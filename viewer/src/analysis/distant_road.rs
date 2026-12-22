@@ -150,9 +150,11 @@ impl DistantRoad {
                     continue;
                 }
             }
-            // A missing tile leaves the background intact.
-            if unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) == Ok(true) {
-                self.mosaic.stamp(&self.data, &p, cx, cz);
+            // A missing tile leaves the background intact; retry once fetched.
+            match unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) {
+                Ok(true) => self.mosaic.stamp(&self.data, &p, cx, cz),
+                Err(_) if log.raster_cache.has_wanted() => self.anchors = 0,
+                _ => {}
             }
         }
     }

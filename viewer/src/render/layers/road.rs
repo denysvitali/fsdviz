@@ -275,6 +275,124 @@ impl Analysis {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+type ReadyBlock = (crate::log::block::Block, Option<Rc<Vec<u8>>>);
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct RasterLoader {
+    ready: Rc<RefCell<Vec<ReadyBlock>>>,
+    in_flight: std::collections::HashSet<u64>,
+    failed: std::collections::HashSet<u64>,
+    had_miss: bool,
+    scratch: Vec<u8>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl RasterLoader {
+    fn reset(&mut self) {
+        self.ready.borrow_mut().clear();
+        self.in_flight.clear();
+        self.failed.clear();
+        self.had_miss = false;
+    }
+
+    fn drain(&mut self, log: &crate::log::model::Log) -> bool {
+        let done: Vec<_> = self.ready.borrow_mut().drain(..).collect();
+        let mut inserted = false;
+        for (block, result) in done {
+            self.in_flight.remove(&block.physical);
+            match result {
+                Some(data) => inserted |= extract_block_rasters(log, block, &data, &mut self.scratch),
+                None => {
+                    self.failed.insert(block.physical);
+                }
+            }
+        }
+        inserted
+    }
+
+    fn fetch(&mut self, file: &crate::render::frame::RecordFile, log: &crate::log::model::Log, time: f64, playing: bool) {
+        let wanted = log.raster_cache.take_wanted();
+        if !wanted.is_empty() {
+            self.had_miss = true;
+        }
+        let mut targets: Vec<u64> = wanted;
+        // Prefetch a few seconds around the playhead so sequential playback stays hit-free.
+        if let Some(start) = log.raster.index_at((time - if playing { 0.5 } else { 1.5 }).max(0.0)) {
+            let until = time + if playing { 6.0 } else { 2.5 };
+            let mut i = start;
+            while i < log.raster.len() && log.raster.time(i) <= until {
+                let scan = log.raster.value(i);
+                for blob in [Some(scan.value), scan.area].into_iter().flatten() {
+                    if let Some((offset, _)) = blob.record() {
+                        if !log.raster_cache.contains(offset) {
+                            targets.push(offset);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        for offset in targets {
+            if self.in_flight.len() >= 2 {
+                break;
+            }
+            let Some(block) = crate::log::block::lookup(&log.blocks, offset) else { continue };
+            if self.in_flight.contains(&block.physical) || self.failed.contains(&block.physical) {
+                continue;
+            }
+            self.in_flight.insert(block.physical);
+            let (file, ready) = (file.clone(), self.ready.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let res = file.read_block(offset).await.ok().map(|(_, data)| data);
+                ready.borrow_mut().push((block, res));
+            });
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn extract_block_rasters(
+    log: &crate::log::model::Log,
+    block: crate::log::block::Block,
+    data: &[u8],
+    scratch: &mut Vec<u8>,
+) -> bool {
+    let end = block.logical + block.size as u64;
+    let n = log.raster.len();
+    let mut lo = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if log.raster.value(mid).value.record().map_or(0, |(o, _)| o) < block.logical {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut inserted = false;
+    for i in lo.saturating_sub(2)..n {
+        let scan = log.raster.value(i);
+        if scan.value.record().is_some_and(|(o, _)| o >= end) {
+            break;
+        }
+        for blob in [Some(scan.value), scan.area].into_iter().flatten() {
+            let crate::log::model::Blob::Record { offset, size, start, len } = blob else { continue };
+            if offset < block.logical || offset + u64::from(size) > end {
+                continue;
+            }
+            let Ok(record) = block.record(data, offset, size as usize) else { continue };
+            let Ok(payload) = crate::log::decode::record_payload(record, scratch) else { continue };
+            if let Some(bytes) = payload.get(start as usize..start as usize + len as usize) {
+                log.raster_cache.insert(offset, bytes);
+                inserted = true;
+            }
+        }
+    }
+    inserted
+}
+
 pub struct Road {
     painter: Option<Rc<RefCell<RoadPainter>>>,
     maps: Option<SharedMaps>,
@@ -283,6 +401,8 @@ pub struct Road {
     parking: Rc<Cell<ParkingPaint>>,
     timeline: Timeline,
     world: World,
+    #[cfg(target_arch = "wasm32")]
+    rasters: RasterLoader,
     section: Option<Section>,
     #[cfg(target_arch = "wasm32")]
     paved: Option<Paved>,
@@ -366,6 +486,8 @@ impl Road {
             parking,
             timeline: Timeline::default(),
             world: World::default(),
+            #[cfg(target_arch = "wasm32")]
+            rasters: RasterLoader::default(),
             section: None,
             #[cfg(target_arch = "wasm32")]
             paved: None,
@@ -467,7 +589,15 @@ impl Road {
         a.slots[slot] = Some((*key).into());
         a.encoded = true;
         let scan = tl.scan(key);
-        let has_area = log.raster.value(scan.raster as usize).area.is_some() && a.averages.read(ScanChannel::Area, log, tl, key, &mut a.area).is_ok();
+        let area_res = if log.raster.value(scan.raster as usize).area.is_some() {
+            Some(a.averages.read(ScanChannel::Area, log, tl, key, &mut a.area))
+        } else {
+            None
+        };
+        let has_area = matches!(area_res, Some(Ok(())));
+        if matches!(area_res, Some(Err(_))) && log.raster_cache.has_wanted() {
+            a.slots[slot] = None;
+        }
         if a.live && has_area {
             // A tracked object is not a new patch of asphalt. Leave the
             // original mask intact and let the contact shadow seat the tyres.
@@ -475,6 +605,9 @@ impl Road {
             return;
         }
         if a.averages.read(ScanChannel::Pixels, log, tl, key, &mut a.pixels).is_err() {
+            if log.raster_cache.has_wanted() {
+                a.slots[slot] = None;
+            }
             a.pixels.fill(0);
         }
         let t = key.time;
@@ -620,7 +753,10 @@ impl SceneLayer for Road {
         self.timeline.reset_history();
         self.barriers.reset_history();
         #[cfg(target_arch = "wasm32")]
-        { self.laid = Default::default(); }
+        {
+            self.laid = Default::default();
+            self.rasters.reset();
+        }
         if let Some(a) = self.analysis.as_mut() {
             // Key IDs start at one again in the successor window.
             a.averages = ScanAverages::new(a.surface.fast);
@@ -639,6 +775,16 @@ impl SceneLayer for Road {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        #[cfg(target_arch = "wasm32")]
+        if self.rasters.drain(f.log) && self.rasters.had_miss {
+            self.rasters.had_miss = false;
+            self.inputs = None;
+            self.laid = Default::default();
+            if let Some(a) = self.analysis.as_mut() {
+                a.slots = [None; 4];
+            }
+            r.request_redraw();
+        }
         let fast = f.quality == Quality::Fast;
         // Replay switches between its look and car mode's live look.
         if let Some(p) = self.painter.take_if(|p| p.borrow().kit.live != r.live.is_some()) {
@@ -938,6 +1084,10 @@ impl SceneLayer for Road {
                     self.view_key = None;
                 }
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if !signals_only && !f.live_edge {
+            self.rasters.fetch(f.file, f.log, f.time, f.playing);
         }
         if changed {
             r.request_redraw();

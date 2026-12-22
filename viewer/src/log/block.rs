@@ -12,7 +12,7 @@ pub struct Block {
     pub physical: u64,
     pub logical: u64,
     pub stored: usize,
-    size: usize,
+    pub size: usize,
     checksum: u32,
 }
 
@@ -43,7 +43,8 @@ impl Block {
 
     pub(crate) fn expand_with(&self, data: &[u8], state: &mut Decoder) -> Result<Vec<u8>, &'static str> {
         // read_to_end probes one more byte to detect overlong frames.
-        let mut result = Vec::with_capacity(self.size + 1);
+        let mut result = Vec::new();
+        result.try_reserve_exact(self.size + 1).map_err(|_| "Browser memory limit reached")?;
         if self.stored == self.size {
             result.extend_from_slice(data);
         } else {

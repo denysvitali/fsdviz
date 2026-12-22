@@ -137,6 +137,42 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
     // Bumped per load; Stop sets `stopped`. A load runs while current.
     let load = StoredValue::new(0u32);
     let stopped = StoredValue::new(false);
+    let heartbeat = StoredValue::new(0.0f64);
+    let active_drive = StoredValue::new_local(None::<Shared>);
+    let now = || window().performance().map_or(0.0, |p| p.now());
+    if let Ok(timer) = set_interval_with_handle(
+        move || {
+            if !busy.get_untracked() || following.get_untracked() {
+                return;
+            }
+            if document().hidden() {
+                heartbeat.set_value(now());
+                return;
+            }
+            if now() - heartbeat.get_value() < 45_000.0 {
+                return;
+            }
+            // Loader stalled or trapped: recover cleanly and keep the decoded prefix.
+            load.update_value(|g| *g += 1);
+            if let Some(d) = active_drive.get_value() {
+                if d.try_finish().is_ok() && d.records() > 0 {
+                    if drive.with_untracked(Option::is_none) {
+                        opened.update(|o| *o += 1);
+                        drive.set(Some(d));
+                    } else {
+                        drive.update(|_| ());
+                    }
+                }
+            }
+            active_drive.set_value(None);
+            busy.set(false);
+            following.set(false);
+            status.set("Loading stopped · read timed out".into());
+        },
+        std::time::Duration::from_secs(2),
+    ) {
+        on_cleanup(move || timer.clear());
+    }
     let input = NodeRef::<leptos::html::Input>::new();
     let api = StoredValue::new(api);
     const PREF: &str = "fsdv2-cache";
@@ -167,7 +203,9 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
         stopped.set_value(false);
         let id = load.get_value();
         drive.set(None);
-        let reading = Rc::new(Drive::new());
+        let reading = Rc::new(Drive::file_backed());
+        active_drive.set_value(Some(reading.clone()));
+        heartbeat.set_value(now());
         let mut recording = match &source {
             Source::File(f) => RecordFile::new(f.clone().into()),
             Source::Remote(r) => remote::record_file(r, &api.get_value()),
@@ -186,7 +224,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
         spawn_local(async move {
             let mine = move || load.try_get_value() == Some(id);
             let current = move || mine() && stopped.try_get_value() == Some(false);
-            let mut loader = load::Loader::new(reading, drive, opened, status, following, current, use_cache);
+            let mut loader = load::Loader::new(reading, drive, opened, status, following, heartbeat, current, use_cache);
             let result = match &source {
                 Source::File(f) => load::read_file(f, &mut loader).await,
                 Source::Remote(r) => remote::read(r, &api.get_value(), &mut loader).await,
@@ -221,6 +259,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
                 Err(_) => {}
             }
             if !stop {
+                active_drive.set_value(None);
                 busy.set(false);
                 following.set(false);
             }
@@ -231,6 +270,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
     }
     let stop = move |_| {
         stopped.set_value(true);
+        active_drive.set_value(None);
         status.set("Stream stopped".into());
         following.set(false);
         busy.set(false);

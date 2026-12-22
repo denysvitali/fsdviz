@@ -103,8 +103,8 @@ impl std::fmt::Display for RasterError {
 /// when the scan lacks that channel).
 pub fn unpack_channel(log: &Log, index: usize, channel: ScanChannel, out: &mut [u8]) -> Result<bool, RasterError> {
     let Some(blob) = channel.blob(log.raster.value(index)) else { return Ok(false) };
-    let bytes = log.blob(blob).ok_or(RasterError)?;
-    match lz4::unpack(bytes, &mut out[..COUNT]) {
+    let unpacked = log.with_blob(blob, |bytes| lz4::unpack(bytes, &mut out[..COUNT])).ok_or(RasterError)?;
+    match unpacked {
         Some(COUNT) => Ok(true),
         _ => Err(RasterError),
     }

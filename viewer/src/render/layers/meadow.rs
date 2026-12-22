@@ -139,10 +139,15 @@ mod gpu {
             let Some(scan) = key.filter(|s| s.pose.is_some()) else { return was != 0 };
             if self.scan.map(|s| s.0) != Some(scan.raster) {
                 self.area.resize(COUNT, 0);
-                if unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.area) != Ok(true) {
+                let ok = unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.area);
+                if ok != Ok(true) {
                     self.area.fill(0);
                 }
-                self.scan = scan.pose.map(|p| (scan.raster, p));
+                self.scan = if ok.is_err() && log.raster_cache.has_wanted() {
+                    None
+                } else {
+                    scan.pose.map(|p| (scan.raster, p))
+                };
             }
             let Some((_, scan_pose)) = self.scan else { return was != 0 };
             let to_scan = relative(Some(pose), Some(&scan_pose));

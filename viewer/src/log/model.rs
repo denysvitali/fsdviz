@@ -412,6 +412,110 @@ impl Blob {
     }
 }
 
+/// Bounded LRU cache of compressed LZ4 Type 21 raster blobs read on demand
+/// from the source file, keeping long drives bounded in WebAssembly memory.
+pub const RASTER_CACHE_BYTES: usize = 16 << 20;
+
+#[derive(Debug, Default)]
+struct RasterStore {
+    entries: std::collections::HashMap<u64, (u64, Vec<u8>)>,
+    tick: u64,
+    bytes: usize,
+    wanted: Vec<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct RasterCache(std::cell::RefCell<RasterStore>);
+
+impl Clone for RasterCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl RasterCache {
+    /// Caches a raster during streaming while within budget (so short drives
+    /// and the start of long drives need zero re-reads).
+    pub(crate) fn warm(&self, offset: u64, data: &[u8]) {
+        let mut s = self.0.borrow_mut();
+        if s.bytes + data.len() > RASTER_CACHE_BYTES || s.entries.contains_key(&offset) {
+            return;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(data.len()).is_err() {
+            return;
+        }
+        buf.extend_from_slice(data);
+        s.tick += 1;
+        let tick = s.tick;
+        s.bytes += buf.len();
+        s.entries.insert(offset, (tick, buf));
+    }
+
+    /// Inserts an on-demand raster, evicting the oldest entries when over budget.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn insert(&self, offset: u64, data: &[u8]) {
+        let mut s = self.0.borrow_mut();
+        s.tick += 1;
+        let tick = s.tick;
+        if let Some(entry) = s.entries.get_mut(&offset) {
+            entry.0 = tick;
+            return;
+        }
+        if data.len() > RASTER_CACHE_BYTES {
+            return;
+        }
+        if s.bytes + data.len() > RASTER_CACHE_BYTES {
+            let target = (RASTER_CACHE_BYTES * 3 / 4).min(RASTER_CACHE_BYTES - data.len());
+            let mut order: Vec<(u64, u64, usize)> = s.entries.iter().map(|(&k, (t, v))| (*t, k, v.len())).collect();
+            order.sort_unstable_by_key(|&(t, _, _)| t);
+            for (_, k, len) in order {
+                if s.bytes <= target {
+                    break;
+                }
+                if s.entries.remove(&k).is_some() {
+                    s.bytes = s.bytes.saturating_sub(len);
+                }
+            }
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(data.len()).is_err() {
+            return;
+        }
+        buf.extend_from_slice(data);
+        s.bytes += buf.len();
+        s.entries.insert(offset, (tick, buf));
+    }
+
+    pub(crate) fn get_or_want<R>(&self, offset: u64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mut s = self.0.borrow_mut();
+        s.tick += 1;
+        let tick = s.tick;
+        if let Some((used, data)) = s.entries.get_mut(&offset) {
+            *used = tick;
+            return Some(f(data));
+        }
+        if s.wanted.len() < 32 && !s.wanted.contains(&offset) {
+            s.wanted.push(offset);
+        }
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn contains(&self, offset: u64) -> bool {
+        self.0.borrow().entries.contains_key(&offset)
+    }
+
+    pub(crate) fn has_wanted(&self) -> bool {
+        !self.0.borrow().wanted.is_empty()
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn take_wanted(&self) -> Vec<u64> {
+        std::mem::take(&mut self.0.borrow_mut().wanted)
+    }
+}
+
 /// Append-only byte arena in fixed chunks: adding never moves earlier blobs
 /// and wastes at most one blob's size per chunk.
 #[derive(Clone, Debug, Default)]
@@ -869,6 +973,8 @@ pub struct Log {
     pub targets: Stream<LatLon>,
 
     pub blobs: Blobs,
+    /// Transient bounded cache of file-backed Type 21 rasters (`Blob::Record`).
+    pub(crate) raster_cache: RasterCache,
     /// Registered parking frame poses by type 29 packet index, for the
     /// inspector (the only details that depend on earlier packets).
     pub(crate) park_poses: Vec<(u32, [f64; 3])>,
@@ -882,6 +988,15 @@ impl Log {
     /// The bytes of a blob kept in memory (`None`: read it from the file).
     pub fn blob(&self, b: Blob) -> Option<&[u8]> {
         self.blobs.get(b)
+    }
+
+    /// Passes the bytes of `b` (from `Blobs` or the transient raster cache) to `f`.
+    /// Records a cache miss for `Blob::Record` so the renderer can fetch its block.
+    pub fn with_blob<R>(&self, b: Blob, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        match b {
+            Blob::Memory { .. } => self.blobs.get(b).map(f),
+            Blob::Record { offset, .. } => self.raster_cache.get_or_want(offset, f),
+        }
     }
 
     /// Last reported gear at `t` (`ape::GEARS` index, 0 = Unknown).

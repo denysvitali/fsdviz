@@ -954,3 +954,61 @@ fn native_live_keeps_tags_and_accounting_on_diagnostic_packets() {
     assert_eq!(live.log().brakes.sample(0.1), Some(&true));
     assert!(live.log().channel(31).is_none());
 }
+
+#[test]
+fn file_backed_rasters_stay_out_of_blobs_and_warm_cache() {
+    let layer = |kind: u8, frame: u16, data: &[u8]| {
+        Tab::new().u8(3, kind).u32(1, 255).u32(2, 384).vector(5, data.len(), data.to_vec()).u16(6, frame)
+    };
+    let bytes = file(&[
+        (0.0, uisv(21, layer(0, 1, &[10, 20, 30]))),
+        (0.02, uisv(21, layer(4, 1, &[40, 50]))),
+        (0.04, uisv(21, layer(9, 1, &[60, 70, 80, 90]))),
+    ]);
+    let mut b = LogBuilder::file_backed();
+    b.push(&bytes);
+    let log = b.finish().unwrap();
+    let scan = *log.raster.value(0);
+    // Pixels and Area stay file-backed; Feature stays in memory.
+    assert!(scan.value.record().is_some());
+    assert!(scan.area.unwrap().record().is_some());
+    assert!(scan.feature.unwrap().record().is_none());
+    assert_eq!(log.with_blob(scan.value, <[u8]>::to_vec), Some(vec![10, 20, 30]));
+    assert_eq!(log.with_blob(scan.area.unwrap(), <[u8]>::to_vec), Some(vec![40, 50]));
+    assert_eq!(log.with_blob(scan.feature.unwrap(), <[u8]>::to_vec), Some(vec![60, 70, 80, 90]));
+    // A fresh clone starts with an empty transient cache and records misses.
+    let cold = log.clone();
+    assert_eq!(cold.with_blob(scan.value, <[u8]>::to_vec), None);
+    assert!(cold.raster_cache.has_wanted());
+    let (off, _) = scan.value.record().unwrap();
+    assert_eq!(cold.raster_cache.take_wanted(), vec![off]);
+    cold.raster_cache.insert(off, &[10, 20, 30]);
+    assert_eq!(cold.with_blob(scan.value, <[u8]>::to_vec), Some(vec![10, 20, 30]));
+}
+
+#[test]
+fn pipelined_blocks_match_sequential_push() {
+    let bytes = file(&[
+        (0.0, vehicle(1, 0)),
+        (0.2, compressed(&vehicle(2, 1))),
+        (0.4, vehicle(0, 1)),
+    ]);
+    let expected = read(&bytes);
+    let mut b = LogBuilder::file_backed();
+    assert!(b.try_queue_into(bytes.len(), |dst| dst.copy_from_slice(&bytes)));
+    let mut queue = Vec::new();
+    while let Some(item) = b.take_block_with(|block, frame| (block, frame.to_vec())) {
+        queue.push(item);
+    }
+    assert_eq!(queue.len(), 3);
+    for (block, raw) in queue {
+        let expanded = block.expand(&raw[block::HEADER..]).unwrap();
+        b.consume_block(block, &raw, Some(&expanded));
+    }
+    let got = b.finish().unwrap();
+    assert_eq!(got.warning, "");
+    assert_eq!(got.records, expected.records);
+    assert_eq!(got.duration, expected.duration);
+    assert_eq!(values(&got.speed), values(&expected.speed));
+    assert_eq!(values(&got.engaged), values(&expected.engaged));
+}

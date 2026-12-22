@@ -36,7 +36,9 @@ pub fn unpack(mut input: &[u8], out: &mut [u8]) -> Option<usize> {
         }
         // Overlapping matches repeat the prefix just written; double the
         // copied prefix each step so long runs take logarithmic copies.
-        if offset == 1 {
+        if offset >= count {
+            out.copy_within(n - offset..n - offset + count, n);
+        } else if offset == 1 {
             let byte = out[n - 1];
             out[n..n + count].fill(byte);
         } else {

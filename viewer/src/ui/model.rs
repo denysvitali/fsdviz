@@ -143,6 +143,19 @@ impl Drive {
         }
     }
 
+    /// An empty drive backed by a random-access source file (Type 21 Pixels
+    /// and Area rasters stay on disk behind `Log::raster_cache`).
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn file_backed() -> Self {
+        Drive {
+            turns: RefCell::default(),
+            traffic_turns: RefCell::default(),
+            source: RefCell::new(Source::Building(Box::new(LogBuilder::file_backed()))),
+            chart: RefCell::default(),
+            cache: RefCell::new(Cache { records: u64::MAX, ..Cache::default() }),
+        }
+    }
+
     /// A drive over a complete log (tests and offscreen benchmarks).
     pub fn from_log(log: Log) -> Self {
         let d = Drive::new();
@@ -191,6 +204,21 @@ impl Drive {
     /// `Err` when nothing decodable arrived.
     pub fn finish(&self) -> Result<(), String> {
         let mut source = self.source.borrow_mut();
+        if matches!(*source, Source::Done(_)) {
+            return Ok(());
+        }
+        if let Source::Building(b) = std::mem::replace(&mut *source, Source::Done(Box::default())) {
+            *source = Source::Done(Box::new(b.finish()?));
+        }
+        Ok(())
+    }
+
+    /// Non-panicking [`Self::finish`] for watchdog recovery.
+    #[cfg(target_arch = "wasm32")]
+    pub fn try_finish(&self) -> Result<(), String> {
+        let Ok(mut source) = self.source.try_borrow_mut() else {
+            return Err("Drive busy".into());
+        };
         if matches!(*source, Source::Done(_)) {
             return Ok(());
         }

@@ -604,8 +604,14 @@ impl TownPlan {
             if self.last.is_some_and(|l| (p.east - l.east).powi(2) + (p.north - l.north).powi(2) < 25.0) {
                 continue;
             }
-            if unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) != Ok(true) {
-                continue;
+            match unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) if log.raster_cache.has_wanted() => {
+                    self.scans -= 1;
+                    return true;
+                }
+                Err(_) => continue,
             }
             self.last = Some(p);
             stamp_scan(&mut self.grid, &self.data, &p);

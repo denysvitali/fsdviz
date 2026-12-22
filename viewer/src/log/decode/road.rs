@@ -66,7 +66,17 @@ pub(super) fn birdseye<S: Sink>(log: &mut Log, mode: &mut Mode, time: f64, b: &[
     };
     let bytes = &b[start..start + count];
     let mut raster = || match mode {
-        Mode::Load { frames, .. } => image(&mut frames.rasters, bytes, || log.blobs.add(bytes)),
+        Mode::Load { frames, record: (offset, size), .. } => {
+            // Keep tiny crosswalk masks (kind 9) in memory for settlement scans;
+            // leave heavy Pixels/Area rasters in the source file behind RasterCache.
+            if frames.file_backed && kind != 9 {
+                let blob = Blob::Record { offset: *offset, size: *size, start: start as u32, len: count as u32 };
+                log.raster_cache.warm(*offset, bytes);
+                blob
+            } else {
+                image(&mut frames.rasters, bytes, || log.blobs.add(bytes))
+            }
+        }
         Mode::Inspect { .. } => log.blobs.add(bytes),
     };
     if kind == 0 {

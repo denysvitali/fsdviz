@@ -55,7 +55,12 @@ async fn fetch(url: &str, range: Option<(u64, Option<u64>)>, token: Option<&str>
         let _ = js_sys::Reflect::set(&headers, &"X-TC-Token".into(), &t.into());
     }
     init.set_headers(&headers);
-    let response = JsFuture::from(window().fetch_with_str_and_init(url, &init)).await.map_err(js)?;
+    let response = crate::render::frame::race_timeout(
+        window().fetch_with_str_and_init(url, &init),
+        30_000,
+        "Network request timed out",
+    )
+    .await?;
     Ok(response.unchecked_into())
 }
 

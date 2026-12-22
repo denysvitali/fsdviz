@@ -1,4 +1,5 @@
 import { inflatePage, type CompressedPage } from "./inflate";
+import { decoder, expandPool } from "./pool";
 import bus from "../assets/models/bus.glb?url";
 import minivan from "../assets/models/minivan.glb?url";
 import pickup from "../assets/models/pickup.glb?url";
@@ -26,61 +27,15 @@ export const modelLoader = (models: Record<string, string>) => async (name: stri
 // Keyed by the viewer's asset names (viewer/src/render/assets.rs).
 const traffic = modelLoader({ carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus });
 
-function decoder(Decoder: new () => Worker) {
-  let worker: Worker | undefined;
-  let disabled = false;
-  let idle: number | undefined;
-  let busy = false;
-  return (module: WebAssembly.Module | null, bytes: Uint8Array | CompressedPage, width?: number, height?: number) => {
-    // A replacement recording may start while the last block is in flight.
-    if (disabled || busy) return;
-    window.clearTimeout(idle);
-    busy = true;
-    return new Promise<Uint8Array>((resolve, reject) => {
-      const fail = () => {
-        disabled = true;
-        worker?.terminate();
-        worker = undefined;
-        reject(new Error("Decoder worker unavailable"));
-      };
-      const timer = window.setTimeout(fail, 10000);
-      try {
-        if (!worker) {
-          worker = new Decoder();
-          if (module) worker.postMessage(module);
-        }
-        worker.onerror = worker.onmessageerror = () => {
-          window.clearTimeout(timer);
-          fail();
-        };
-        worker.onmessage = (event) => {
-          window.clearTimeout(timer);
-          busy = false;
-          idle = window.setTimeout(() => {
-            worker?.terminate();
-            worker = undefined;
-          }, 3000);
-          if (event.data) resolve(event.data);
-          else fail();
-        };
-        if (bytes instanceof Uint8Array)
-          worker.postMessage(module ? bytes : { bytes, width, height }, [bytes.buffer]);
-        else worker.postMessage(bytes);
-      } catch {
-        window.clearTimeout(timer);
-        fail();
-      }
-    });
-  };
-}
-
 export async function startViewer(wasm: string, Decoder: new () => Worker) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
+  const pool = expandPool(Decoder);
   Object.assign(globalThis, {
     __FSDVIZ_TRAFFIC__: traffic,
     __FSDVIZ_UI_BUILD__: uiBuild,
-    __FSDVIZ_EXPAND__: decoder(Decoder),
+    __FSDVIZ_EXPAND__: pool.expand,
+    __FSDVIZ_EXPAND_LIMIT__: pool.limit,
     __FSDVIZ_INFLATE__: (page: CompressedPage) => {
       // Small pages cost more to transfer than to expand locally.
       if (page.size >= 1 << 20) {

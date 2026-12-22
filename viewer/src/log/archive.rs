@@ -7,7 +7,7 @@ use bincode::{config, Decode, Encode};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 /// Bump when the layout *or decoder semantics* change.
-pub const VERSION: u64 = 8;
+pub const VERSION: u64 = 9;
 pub const MAX_PAGE: usize = 64 << 20;
 
 fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {
@@ -82,7 +82,7 @@ macro_rules! columns {
         }
 
         pub fn pack(log: &Log, key: u64, index: usize, page: &mut Vec<u8>) -> Option<()> {
-            let Log { blobs, $($field),+ } = log;
+            let Log { blobs, raster_cache: _, $($field),+ } = log;
             page.clear();
             let mut at = 1;
             if index == 0 {

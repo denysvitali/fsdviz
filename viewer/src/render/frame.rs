@@ -133,7 +133,7 @@ pub struct RecordFile {
 
 struct CachedBlock {
     physical: u64,
-    data: Vec<u8>,
+    data: std::rc::Rc<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -171,17 +171,39 @@ impl RecordFile {
     /// `size` bytes at `offset` (a [`crate::log::model::Packet`]'s or
     /// [`crate::log::model::Blob::record`]'s location).
     pub async fn read(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        let (block, data) = self.read_block(offset).await?;
+        Ok(block.record(&data, offset, size)?.to_vec())
+    }
+
+    /// Reads and expands the FSDLOG block containing logical `offset`.
+    /// Uses the worker pool on WebAssembly when available so seeks don't hitch.
+    pub async fn read_block(&self, offset: u64) -> Result<(crate::log::block::Block, std::rc::Rc<Vec<u8>>), String> {
         let block = crate::log::block::lookup(&self.blocks, offset).ok_or("Unknown block")?;
-        // Parking can read 18 tiles in a single block. Share one expanded
-        // block between clones, without borrowing the cache across await.
+        // Parking and rasters read many records from the same block. Share one
+        // expanded block between clones without borrowing the cache across await.
         if let Some(hit) = self.cache.borrow().as_ref().filter(|c| c.physical == block.physical) {
-            return Ok(block.record(&hit.data, offset, size)?.to_vec());
+            return Ok((block, hit.data.clone()));
+        }
+        let data = self.expand_block(block).await?;
+        let data = std::rc::Rc::new(data);
+        self.cache.replace(Some(CachedBlock { physical: block.physical, data: data.clone() }));
+        Ok((block, data))
+    }
+
+    async fn expand_block(&self, block: crate::log::block::Block) -> Result<Vec<u8>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            use crate::log::block::HEADER;
+            if block.stored >= 32768 && block.physical >= HEADER as u64 {
+                let frame = self.physical(block.physical - HEADER as u64, HEADER + block.stored).await?;
+                if let Some(expanded) = expand_block_in_worker(&frame).await {
+                    return Ok(expanded);
+                }
+                return block.expand(&frame[HEADER..]).map_err(String::from);
+            }
         }
         let bytes = self.physical(block.physical, block.stored).await?;
-        let data = block.expand(&bytes)?;
-        let record = block.record(&data, offset, size)?.to_vec();
-        self.cache.replace(Some(CachedBlock { physical: block.physical, data }));
-        Ok(record)
+        Ok(block.expand(&bytes)?)
     }
 
     async fn physical(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
@@ -195,10 +217,13 @@ impl RecordFile {
                 let part = blob
                     .slice_with_f64_and_f64(offset as f64, (offset + size as u64) as f64)
                     .map_err(|e| format!("{e:?}"))?;
-                let buffer = wasm_bindgen_futures::JsFuture::from(part.array_buffer())
-                    .await
-                    .map_err(|e| format!("{e:?}"))?;
-                js_sys::Uint8Array::new(buffer.unchecked_ref()).to_vec()
+                let buffer = race_timeout(part.array_buffer(), 15_000, "File read timed out").await?;
+                let view = js_sys::Uint8Array::new(buffer.unchecked_ref());
+                let mut out = Vec::new();
+                out.try_reserve_exact(view.length() as usize).map_err(|_| "Browser memory limit reached".to_string())?;
+                out.resize(view.length() as usize, 0);
+                view.copy_to(&mut out);
+                out
             }
         };
         if bytes.len() != size {
@@ -206,4 +231,56 @@ impl RecordFile {
         }
         Ok(bytes)
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn race_timeout(promise: js_sys::Promise, ms: i32, msg: &'static str) -> Result<wasm_bindgen::JsValue, String> {
+    use wasm_bindgen::JsCast;
+    let mut handle = 0i32;
+    let mut callback: Option<wasm_bindgen::closure::Closure<dyn FnMut()>> = None;
+    let timeout = js_sys::Promise::new(&mut |_, reject| {
+        if let Some(w) = web_sys::window() {
+            let cb = wasm_bindgen::closure::Closure::once(move || {
+                let err = js_sys::Error::new(msg);
+                let _ = reject.call1(&wasm_bindgen::JsValue::NULL, &err);
+            });
+            if let Ok(id) = w.set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ms) {
+                handle = id;
+                callback = Some(cb);
+            }
+        }
+    });
+    let pair = js_sys::Array::of2(&promise, &timeout);
+    let res = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&pair))
+        .await
+        .map_err(|e| {
+            e.as_string()
+                .or_else(|| e.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message())))
+                .unwrap_or_else(|| format!("{e:?}"))
+        });
+    if handle != 0 {
+        if let Some(w) = web_sys::window() {
+            w.clear_timeout_with_handle(handle);
+        }
+    }
+    drop(callback);
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn expand_block_in_worker(frame: &[u8]) -> Option<Vec<u8>> {
+    use wasm_bindgen::{JsCast, JsValue};
+    let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_EXPAND__".into()).ok()?;
+    let result = hook
+        .dyn_ref::<js_sys::Function>()?
+        .call2(&JsValue::NULL, &wasm_bindgen::module(), &js_sys::Uint8Array::from(frame))
+        .ok()?;
+    let promise = result.dyn_into::<js_sys::Promise>().ok()?;
+    let val = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
+    let view = val.dyn_into::<js_sys::Uint8Array>().ok()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(view.length() as usize).ok()?;
+    out.resize(view.length() as usize, 0);
+    view.copy_to(&mut out);
+    Some(out)
 }

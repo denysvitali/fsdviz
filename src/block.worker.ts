@@ -25,10 +25,17 @@ async function pixels({ bytes, width, height }: Tile) {
   }
 }
 
+let wasmReady = false;
+
 self.onmessage = async ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | Tile | CompressedPage>) => {
   try {
     if (data instanceof WebAssembly.Module) {
       initSync({ module: data });
+      wasmReady = true;
+      return;
+    }
+    if (data instanceof Uint8Array && !wasmReady) {
+      self.postMessage(null);
       return;
     }
     const bytes = data instanceof Uint8Array ? expandBlock(data) :

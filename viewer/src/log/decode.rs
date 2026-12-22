@@ -22,6 +22,9 @@ struct Frames {
     // Live feeds have no archive to re-read. Keep the surface JPEG for
     // paint, discard disabled voxel images, and budget only retained input.
     live: bool,
+    // Replays with random-access source files leave Type 21 Pixels/Area
+    // rasters in the file and read them on demand through RasterCache.
+    file_backed: bool,
     discarded: u64,
     poses: HashMap<String, (f64, Transform)>,
     tiles: HashMap<u128, Blob>,
@@ -30,7 +33,7 @@ struct Frames {
 
 fn image(index: &mut HashMap<u128, Blob>, bytes: &[u8], store: impl FnOnce() -> Blob) -> Blob {
     // Cap transient metadata even for a recording with all unique images.
-    if index.len() >= 65_536 {
+    if index.len() >= 4_096 {
         index.clear();
     }
     *index.entry(xxhash_rust::xxh3::xxh3_128(bytes)).or_insert_with(store)
@@ -97,6 +100,7 @@ impl Log {
 #[derive(Default)]
 pub struct LogBuilder {
     logical: u64,
+    queued_logical: u64,
     decoder: block::Decoder,
     started: bool,
     pending: Vec<u8>,
@@ -112,6 +116,15 @@ pub struct LogBuilder {
 impl LogBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Streams from a source that supports random-access re-reads: Type 21
+    /// Pixels and Area rasters stay in the file behind `Log::raster_cache`.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn file_backed() -> Self {
+        let mut b = Self::default();
+        b.frames.file_backed = true;
+        b
     }
 
     /// The log decoded so far.
@@ -134,12 +147,52 @@ impl LogBuilder {
         self.log.warning = format!("{why} at byte {at}. Replay ends here.");
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn stop_with(&mut self, why: &str) {
+        if !self.stopped {
+            let at = self.received;
+            self.stop(why, at);
+        }
+    }
+
     /// Decodes every complete record in the bytes received so far.
     pub fn push(&mut self, bytes: &[u8]) {
         self.queue(bytes);
         while let Some((block, _)) = self.next_block() {
             self.consume(block, None);
         }
+    }
+
+    /// Reads `len` bytes directly into the pending buffer without an extra copy.
+    /// Returns `false` if decoding already stopped or memory ran out.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn try_queue_into(&mut self, len: usize, fill: impl FnOnce(&mut [u8])) -> bool {
+        if self.stopped {
+            self.received += len as u64;
+            return false;
+        }
+        if !self.started {
+            let mut tmp = Vec::new();
+            if tmp.try_reserve_exact(len).is_err() {
+                self.stop("Browser memory limit reached", self.received);
+                return false;
+            }
+            tmp.resize(len, 0);
+            fill(&mut tmp);
+            self.queue(&tmp);
+            return !self.stopped;
+        }
+        self.pending.drain(..self.cursor);
+        self.cursor = 0;
+        if self.pending.try_reserve(len).is_err() {
+            self.stop("Browser memory limit reached", self.received);
+            return false;
+        }
+        let start = self.pending.len();
+        self.pending.resize(start + len, 0);
+        fill(&mut self.pending[start..]);
+        self.received += len as u64;
+        true
     }
 
     pub(crate) fn queue(&mut self, bytes: &[u8]) {
@@ -159,12 +212,46 @@ impl LogBuilder {
             }
             self.pending.clear();
             self.started = true;
+            if self.pending.try_reserve(bytes.len() - n).is_err() {
+                self.stop("Browser memory limit reached", self.received);
+                return;
+            }
             self.pending.extend_from_slice(&bytes[n..]);
             return;
         }
         self.pending.drain(..self.cursor);
         self.cursor = 0;
+        if self.pending.try_reserve(bytes.len()).is_err() {
+            self.stop("Browser memory limit reached", self.received);
+            return;
+        }
         self.pending.extend_from_slice(bytes);
+    }
+
+    /// Parses and advances past the next complete block so multiple workers
+    /// can expand consecutive blocks in parallel while `consume_block` still
+    /// commits them strictly in order.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn take_block_with<R>(&mut self, f: impl FnOnce(block::Block, &[u8]) -> R) -> Option<R> {
+        let data = &self.pending[self.cursor..];
+        if self.stopped || !self.started || data.len() < block::HEADER {
+            return None;
+        }
+        let at = self.received - data.len() as u64;
+        match block::Block::parse(data, at + block::HEADER as u64, self.queued_logical) {
+            Ok(b) => {
+                let frame = data.get(..block::HEADER + b.stored)?;
+                let out = f(b, frame);
+                self.cursor += block::HEADER + b.stored;
+                self.queued_logical += b.size as u64;
+                Some(out)
+            }
+            Err(e) => {
+                self.stopped = true;
+                self.log.warning = format!("{e} at byte {at}. Replay ends here.");
+                None
+            }
+        }
     }
 
     /// The async reader can hand one complete frame to a worker. Keep
@@ -187,19 +274,63 @@ impl LogBuilder {
     }
 
     pub(crate) fn consume(&mut self, block: block::Block, expanded: Option<Vec<u8>>) {
-        let at = block.physical - block::HEADER as u64;
         let start = self.cursor + block::HEADER;
         self.cursor = start + block.stored;
-        let data = match expanded {
+        self.queued_logical = block.logical + block.size as u64;
+        let owned = match expanded {
             Some(data) => data,
             None => match block.expand_with(&self.pending[start..self.cursor], &mut self.decoder) {
                 Ok(data) => data,
-                Err(e) => return self.stop(e, at),
-            }
+                Err(e) => return self.stop(e, block.physical - block::HEADER as u64),
+            },
         };
+        self.decode_expanded(block, &owned);
+    }
+
+    /// Consumes a block previously dequeued with [`Self::take_block_with`].
+    /// `expanded` is the worker's output slice; falls back to expanding `raw`.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn consume_block(&mut self, block: block::Block, raw: &[u8], expanded: Option<&[u8]>) {
+        if self.stopped {
+            return;
+        }
+        let at = block.physical - block::HEADER as u64;
+        if let Some(data) = expanded {
+            if data.len() != block.size {
+                return self.stop("Invalid block size", at);
+            }
+            self.decode_expanded(block, data);
+        } else {
+            let Some(payload) = raw.get(block::HEADER..) else {
+                return self.stop("Invalid block size", at);
+            };
+            let owned = match block.expand_with(payload, &mut self.decoder) {
+                Ok(data) => data,
+                Err(e) => return self.stop(e, at),
+            };
+            self.decode_expanded(block, &owned);
+        }
+    }
+
+    fn decode_expanded(&mut self, block: block::Block, data: &[u8]) {
+        if self.stopped {
+            return;
+        }
+        let at = block.physical - block::HEADER as u64;
+        // On WebAssembly, probe contiguous allocation headroom before mutating
+        // columns so hitting a browser memory ceiling stops cleanly with the
+        // decoded prefix instead of trapping the loader task.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let headroom = (data.len() * 2).clamp(2 << 20, 8 << 20);
+            let mut probe = Vec::<u8>::new();
+            if probe.try_reserve_exact(headroom).is_err() {
+                return self.stop("Browser memory limit reached", at);
+            }
+        }
         self.log.blocks.borrow_mut().push(block);
         // V2 blocks never split records. Keep the worker buffer as the only copy.
-        let mut rest = data.as_slice();
+        let mut rest = data;
         while !rest.is_empty() {
             let r = match frame::parse_in_block(rest, self.logical) {
                 Some(Ok(r)) => r,
