@@ -272,6 +272,9 @@ impl SceneLayer for Traffic {
             // Live, better one road user too many than one too few.
             if !f.live_edge {
                 drop_doubles(&mut bodies);
+                if let (true, Some(c), Some(pose)) = (show, f.continuity, f.pose.as_ref()) {
+                    c.complete(f.time, pose, &mut bodies);
+                }
             }
         }
         let arrows = f.layers.has(Toggle::TurnArrows);
@@ -280,7 +283,7 @@ impl SceneLayer for Traffic {
         let eye = r.camera.eye();
         let centre_of = |t: &Track| Vec3::new(-t.y, t.height * 0.5, -t.x);
         for body in &bodies {
-            let wheel = wheels.get(&body.track.id).filter(|_| body.source != Source::Stationary);
+            let wheel = wheels.get(&body.track.id).filter(|_| !matches!(body.source, Source::Stationary | Source::Bridged));
             let yaw = wheel.filter(|_| !signals_only && shape(&body.track) == Shape::Pedestrian).map_or(body.track.yaw, |p| p.yaw as f32);
             let t = &Track { yaw, ..body.track };
             let centre = centre_of(t);
@@ -320,9 +323,9 @@ impl SceneLayer for Traffic {
             const NEUTRALS: [u32; 6] = [0xbec3c8, 0x535c69, 0xe2e4e5, 0x9299a1, 0x343d4c, 0xb9b5ac];
             let finish = |i: Instance| {
                 let base = if f.layers.landscape() {
-                    i.with_track_finish(u32::from(t.id))
+                    i.with_track_finish(u32::from(body.look))
                 } else {
-                    i.with_tint(NEUTRALS[usize::from(t.id) % NEUTRALS.len()])
+                    i.with_tint(NEUTRALS[usize::from(body.look) % NEUTRALS.len()])
                 };
                 traffic_finish(base, t, signaling)
             };

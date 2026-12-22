@@ -7,7 +7,7 @@ use crate::log::model::Track;
 
 /// Ground velocity (m/s, forward/left), compensating the rotating ego
 /// frame with positive-left yaw in rad/s. `None` without rates or ego data.
-fn ground_velocity(t: &Track, speed_kmh: Option<f64>, yaw_rate: Option<f64>) -> Option<(f64, f64)> {
+pub(super) fn ground_velocity(t: &Track, speed_kmh: Option<f64>, yaw_rate: Option<f64>) -> Option<(f64, f64)> {
     let (vx, vy) = t.rates()?;
     let (speed, yaw_rate) = (speed_kmh?, yaw_rate?);
     Some((vx as f64 + speed / 3.6 - yaw_rate * t.y as f64, vy as f64 + yaw_rate * t.x as f64))
@@ -62,7 +62,7 @@ pub struct Phase {
 const TURN: f64 = 0.3;
 
 /// The yaw a pedestrian turns to at this ground velocity.
-fn facing(yaw: f64, (forward, left): (f64, f64)) -> f64 {
+pub(super) fn facing(yaw: f64, (forward, left): (f64, f64)) -> f64 {
     let speed = forward.hypot(left);
     let k = ((speed - 0.4) / 0.6).clamp(0., 1.);
     // Track yaw increases clockwise.

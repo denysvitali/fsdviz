@@ -232,7 +232,7 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
             other.kind != t.kind && Contour::with_at(log, time, |c| c.and_then(|c| fit(other, c)).is_some())
         }) { continue; }
         bodies.retain(|b| !near(&t, &b.track));
-        bodies.push(Body { track: f.track, source: Source::Stationary });
+        bodies.push(Body { track: f.track, source: Source::Stationary, look: f.track.id });
         used.push(t);
     }
 }

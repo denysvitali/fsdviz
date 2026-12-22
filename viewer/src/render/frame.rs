@@ -80,6 +80,8 @@ pub struct Frame<'a> {
     /// The end of a rolling live window rather than a recording.
     pub live_edge: bool,
     pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
+    /// None live, where the next reports aren't known.
+    pub continuity: Option<&'a crate::analysis::continuity::Continuity>,
     /// FSD is driving at `time` (the path ribbon turns grey when not).
     pub engaged: bool,
     /// Highlighted track id.

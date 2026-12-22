@@ -92,12 +92,16 @@ pub enum Source {
     Reported,
     Joined(u16),
     Stationary,
+    /// Between two reports (continuity.rs).
+    Bridged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub track: Track,
     pub source: Source,
+    /// The ID that picks the paint.
+    pub look: u16,
 }
 
 /// APE can split a long truck across two aligned, physically overlapping
@@ -105,7 +109,7 @@ pub struct Body {
 /// pickable, and inspection and motion estimation use the raw tracks.
 /// `inspect` (a track is selected) leaves every track separate.
 pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
-    let plain = || tracks.iter().map(|&track| Body { track, source: Source::Reported }).collect();
+    let plain = || tracks.iter().map(|&track| Body { track, source: Source::Reported, look: track.id }).collect();
     if inspect {
         return plain();
     }
@@ -149,7 +153,7 @@ pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
                 length: (fl + rl - overlap) as f32,
                 ..*front
             };
-            joined[fi] = Some(Some(Body { track, source: Source::Joined(rear.id) }));
+            joined[fi] = Some(Some(Body { track, source: Source::Joined(rear.id), look: track.id }));
             joined[ri] = Some(None);
             break;
         }
@@ -158,14 +162,14 @@ pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
         .iter()
         .zip(joined)
         .filter_map(|(&track, j)| match j {
-            None => Some(Body { track, source: Source::Reported }),
+            None => Some(Body { track, source: Source::Reported, look: track.id }),
             Some(b) => b,
         })
         .collect()
 }
 
 /// Share of `a`'s footprint inside `b`'s.
-fn covered(a: &Track, b: &Track) -> f32 {
+pub(super) fn covered(a: &Track, b: &Track) -> f32 {
     const N: usize = 6;
     let along = |i: usize| (i as f32 + 0.5) / N as f32 - 0.5;
     let ((s, c), (bs, bc)) = (a.yaw.sin_cos(), b.yaw.sin_cos());

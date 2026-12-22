@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::pose::{angle as wrap, crosses_pose_gap, pose_at, relative, PoseSample, Relative};
+use super::pose::{angle as wrap, crosses_pose_gap, pose_at, relative, PoseSample, Relative, REPLAY_BUFFER, REPLAY_INTERVAL};
 use super::route::{route_index, Pose};
 use crate::log::model::{Lists, Track};
 
@@ -94,32 +94,38 @@ fn steady(stream: &Lists<Track>, i: usize) -> Cow<'_, [Track]> {
 }
 
 /// Match relative positions to the buffered replay pose. The current
-/// packet still owns visibility, lights, dimensions and picking. Only
-/// positions of continuously observed, unambiguous IDs are resampled.
+/// packet still owns visibility, lights, dimensions and picking. IDs seen
+/// on both sides are resampled; others follow their reported rates, or a
+/// new road user would stand where the car is about to be.
 fn buffered<'a, P: Pose>(
     stream: &'a Lists<Track>, route: &[P], i: usize, at: f64, current: Cow<'a, [Track]>,
 ) -> Cow<'a, [Track]> {
     let Some(j) = stream.sample(at) else { return current };
-    if j >= i || i - j > 3 || current.is_empty() { return current; }
-    let (ta, tb) = (stream.time(j), stream.time(j + 1));
+    if j > i || i - j > 3 || j + 1 >= stream.len() || current.is_empty() { return current; }
+    let (ta, tb, ti) = (stream.time(j), stream.time(j + 1), stream.time(i));
     let dt = tb - ta;
-    if dt <= 0. || dt > 0.05 || crosses_pose_gap(route, route_index(route, ta), route_index(route, stream.time(i))) {
+    if dt <= 0. || dt > REPLAY_INTERVAL || crosses_pose_gap(route, route_index(route, ta), route_index(route, ti.max(tb))) {
         return current;
     }
-    let left = steady(stream, j);
-    let right = if j + 1 == i { Cow::Borrowed(current.as_ref()) } else { steady(stream, j + 1) };
+    let packet = |k: usize| if k == i { Cow::Borrowed(current.as_ref()) } else { steady(stream, k) };
+    let (left, right) = (packet(j), packet(j + 1));
     let (a, b, now) = (Unique::new(&left), Unique::new(&right), Unique::new(&current));
     let between = (j + 2 < i).then(|| Unique::new(stream.items(j + 2)));
     let k = ((at - ta) / dt) as f32;
+    let drift = |t: &Track| {
+        let (vx, vy) = t.rates().filter(|v| v.0.hypot(v.1) < 90.).unwrap_or_default();
+        let dt = (at - ti) as f32;
+        Track { x: t.x + vx * dt, y: t.y + vy * dt, ..*t }
+    };
     Cow::Owned(current.iter().map(|t| {
-        let (Some(p), Some(q)) = (a.get(t.id), b.get(t.id)) else { return *t };
+        let (Some(p), Some(q)) = (a.get(t.id), b.get(t.id)) else { return drift(t) };
         if now.get(t.id).is_none() || between.as_ref().is_some_and(|m| m.get(t.id).is_none_or(|s| !same(s, t)))
             || !same(p, t) || !same(q, t) {
-            return *t;
+            return drift(t);
         }
         let (dx, dy) = (q.x - p.x, q.y - p.y);
-        if dx.hypot(dy) > 1. + 90. * dt as f32 || (t.x - q.x).hypot(t.y - q.y) > 1. + 90. * (stream.time(i) - tb) as f32 {
-            return *t;
+        if dx.hypot(dy) > 1. + 90. * dt as f32 || (t.x - q.x).hypot(t.y - q.y) > 1. + 90. * (ti - tb).abs() as f32 {
+            return drift(t);
         }
         let turning = (p.yaw - t.yaw).cos() > 0.9 && (q.yaw - t.yaw).cos() > 0.9;
         Track {
@@ -131,7 +137,7 @@ fn buffered<'a, P: Pose>(
 }
 
 /// All the layers, including camera lock, picks and annotations, use
-/// these same tracks. Replay reads only packets through the playhead.
+/// these same tracks. Replay reads one packet past the playhead at most.
 /// Class, size and heading are settled (settle.rs) except in Signals only.
 pub fn display_tracks<'a, P: Pose>(
     stream: &'a Lists<Track>, route: &[P], time: f64, pose: Option<&PoseSample>, live: bool, signals_only: bool,
@@ -143,7 +149,7 @@ pub fn display_tracks<'a, P: Pose>(
         interpolate(stream, route, time, pose, i, a, || steady(stream, i + 1))
     } else {
         match pose {
-            Some(p) if !p.gap && p.time >= time - super::pose::REPLAY_BUFFER && p.time < stream.time(i) => {
+            Some(p) if !p.gap && p.time >= time - REPLAY_BUFFER && p.time != stream.time(i) => {
                 buffered(stream, route, i, p.time, a)
             }
             _ => a,
@@ -303,6 +309,19 @@ mod tests {
         let mut reused = packets;
         reused[0].1[1].x = 95.;
         assert_eq!(show(&lists(&reused))[1].x, current.x);
+    }
+
+    #[test]
+    fn new_road_users_and_late_packets_match_the_buffered_pose() {
+        let route: Vec<_> = [0., 0.02, 0.075, 0.095].map(|t| test_pose(t, 0., 0., 0., false)).into();
+        let car = |id, x| Track { vx: -10., ..car(id, x, 0., 0.) };
+        let stream = lists(&[(0., vec![car(1, 10.)]), (0.02, vec![car(1, 9.8), car(2, 5.)]), (0.075, vec![car(1, 9.25), car(2, 4.45)])]);
+        let show = |time: f64| display_tracks(&stream, &route, time, Some(&test_pose(time - REPLAY_BUFFER, 0., 0., 0., false)), false, false).into_owned();
+        for time in [0.03, 0.06, 0.074, 0.08] {
+            let (drawn, at) = (show(time), (time - REPLAY_BUFFER) as f32);
+            assert!((drawn[0].x - (10. - 10. * at)).abs() < 1e-3, "{time}");
+            assert!((drawn[1].x - (5.2 - 10. * at)).abs() < 1e-3, "{time}");
+        }
     }
 
     #[test]

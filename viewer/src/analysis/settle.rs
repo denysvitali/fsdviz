@@ -15,7 +15,7 @@ use crate::log::model::{Lists, Track};
 const WINDOW: f64 = 2.;
 /// Every fourth packet votes, always the same ones as time goes on.
 const STEP: usize = 4;
-/// An outage of the whole stream that starts every track afresh.
+/// A track, or the whole stream, missing for longer starts afresh.
 const GAP: f64 = 0.3;
 
 struct Class {
@@ -44,14 +44,16 @@ impl Look {
         look
     }
 
-    /// The report before `first`, unless the ID went to someone else.
+    /// The report before `first`, unless the ID went to someone else. A
+    /// short dropout doesn't end the look.
     fn follow(&mut self, t: Option<&Track>, time: f64) {
         let near = |t: &&Track| {
             f64::from((t.x - self.first.x).hypot(t.y - self.first.y)) <= 2. + 70. * (self.since - time)
         };
-        match t.filter(near) {
-            Some(t) => self.add(t, time),
-            None => self.open = false,
+        match t {
+            Some(t) if near(&t) => self.add(t, time),
+            None if self.since - time < GAP => {}
+            _ => self.open = false,
         }
     }
 

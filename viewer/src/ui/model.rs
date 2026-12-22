@@ -13,6 +13,7 @@ use std::cell::{Ref, RefCell};
 use super::events::{Events, Kind, Marker};
 use super::timeline;
 use crate::analysis::autopilot::{self, Autopilot, Span};
+use crate::analysis::continuity::Continuity;
 use crate::analysis::forecast::{self, ForecastPoint, RecordedPoint};
 use crate::analysis::journey::{self, Chapter};
 use crate::analysis::route::{self, Fix};
@@ -123,6 +124,7 @@ pub struct Drive {
     chart: RefCell<timeline::SpeedChart>,
     turns: RefCell<TurnStarts>,
     traffic_turns: RefCell<TrafficTurns>,
+    continuity: RefCell<Continuity>,
 }
 
 impl Default for Drive {
@@ -137,6 +139,7 @@ impl Drive {
         Drive {
             turns: RefCell::default(),
             traffic_turns: RefCell::default(),
+            continuity: RefCell::default(),
             source: RefCell::new(Source::Building(Box::default())),
             chart: RefCell::default(),
             cache: RefCell::new(Cache { records: u64::MAX, ..Cache::default() }),
@@ -150,6 +153,7 @@ impl Drive {
         Drive {
             turns: RefCell::default(),
             traffic_turns: RefCell::default(),
+            continuity: RefCell::default(),
             source: RefCell::new(Source::Building(Box::new(LogBuilder::file_backed()))),
             chart: RefCell::default(),
             cache: RefCell::new(Cache { records: u64::MAX, ..Cache::default() }),
@@ -197,6 +201,7 @@ impl Drive {
         self.chart.take();
         *self.turns.borrow_mut() = TurnStarts::default();
         *self.traffic_turns.borrow_mut() = TrafficTurns::default();
+        *self.continuity.borrow_mut() = Continuity::default();
         *self.source.borrow_mut() = Source::Done(Box::new(log));
     }
 
@@ -353,6 +358,12 @@ impl Drive {
         // Live draws only need the incremental index, never replay chapters.
         self.traffic_turns.borrow_mut().extend(&self.log().tracks);
         self.traffic_turns.borrow()
+    }
+
+    /// Replay only: it looks past the playhead.
+    pub fn continuity(&self) -> Ref<'_, Continuity> {
+        self.continuity.borrow_mut().extend(&self.log());
+        self.continuity.borrow()
     }
 
     pub fn has_motion(&self) -> bool {

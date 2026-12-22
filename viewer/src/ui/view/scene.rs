@@ -537,7 +537,11 @@ impl Scene {
             Self::step_opening(&mut self.opening, &mut r, ready, now);
         }
         // Camera: a chased track, else Director/Roadside per replay time.
-        let target = f.follow.and_then(|id| tracks.iter().find(|o| u32::from(o.id) == id).copied());
+        let continuity = (!f.live_edge).then(|| drive.continuity());
+        let target = f.follow.and_then(|id| {
+            let bridged = || continuity.as_ref()?.bridged(u16::try_from(id).ok()?, f.time, pose.as_ref()?);
+            tracks.iter().find(|o| u32::from(o.id) == id).copied().or_else(bridged)
+        });
         if self.chased.is_some() && target.is_none() {
             let view = r.camera.view();
             if r.live.is_some() {
@@ -675,6 +679,7 @@ impl Scene {
             playing: f.playing,
             live_edge: f.live_edge,
             traffic_turns: &drive.traffic_turns(),
+            continuity: continuity.as_deref(),
             engaged: log.engaged.index_at(f.time).is_some_and(|i| *log.engaged.value(i) == 1),
             selection: f.selection,
             cursor: f.cursor,

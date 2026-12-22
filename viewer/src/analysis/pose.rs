@@ -226,28 +226,33 @@ pub fn display_pose(log: &Log, poses: Poses<'_>, time: f64, raw: bool) -> Option
     Some(p)
 }
 
-/// A replay frame can fall between packets. Keep a small, fixed buffer
-/// so a 60 Hz display can advance between completed observations without
-/// predicting motion or looking past the playhead. Inspection and live
-/// views continue to use the latest sample.
+/// A replay frame can fall between packets. Draw slightly behind the
+/// playhead, so a 60 Hz display advances between observations without
+/// predicting motion. Inspection and live views use the latest sample.
 pub const REPLAY_BUFFER: f64 = 0.024;
+/// Longest interval between packets to draw through, seconds. The recorder
+/// often writes one 50 ms late; a hold there reads as a stutter.
+pub const REPLAY_INTERVAL: f64 = 0.1;
 
+/// The pose `REPLAY_BUFFER` before `time`, between the packets around it.
+/// The later one is past the playhead when a packet came late. Holds at a
+/// gap and at the end of what is loaded.
 pub fn replay_pose(log: &Log, poses: Poses<'_>, time: f64) -> Option<PoseSample> {
     let latest = display_pose(log, poses, time, false)?;
     let Poses::Local(route) = poses else { return Some(latest) };
     let at = time - REPLAY_BUFFER;
-    if latest.gap || latest.time <= at || route.last()?.time != latest.time {
+    if latest.gap || route.last()?.time != latest.time {
         return Some(latest);
     }
     let Some(i) = route_index(route, at) else { return Some(latest) };
-    let tail = &route[i..];
-    if tail.len() > 8 || tail.windows(2).any(|w| w[1].gap || w[1].time <= w[0].time || w[1].time - w[0].time > 0.05) {
+    let Some(around) = log.poses.get(i..route.len().max(i + 2)) else { return Some(latest) };
+    let broken = |w: &[LocalPose]| w[1].gap || w[1].time <= w[0].time || w[1].time - w[0].time > REPLAY_INTERVAL;
+    if around.len() > 8 || around.windows(2).any(broken) {
         return Some(latest);
     }
-    let sample = |j: usize| display_pose(log, Poses::Local(&route[..=j]), route[j].time, false);
-    let Some(a) = sample(i) else { return Some(latest) };
-    let Some(b) = (if tail.len() == 2 { Some(latest) } else { sample(i + 1) }) else { return Some(latest) };
-    if a.gap || a.time >= b.time { return Some(latest); }
+    let sample = |j: usize| display_pose(log, Poses::Local(&log.poses[..=j]), log.poses[j].time, false);
+    let (Some(a), Some(b)) = (sample(i), sample(i + 1)) else { return Some(latest) };
+    if a.gap { return Some(latest); }
     Some(PoseSample { time: at, ..PoseSample::between(&a, &b, (at - a.time) / (b.time - a.time)) })
 }
 
@@ -333,6 +338,17 @@ mod tests {
         assert_eq!(frame(&log, 0.072), mid);
         log.poses[3].gap = true;
         assert_eq!(frame(&log, 0.072), shown(&log, 0.06));
+    }
+
+    #[test]
+    fn replay_draws_through_a_late_packet_but_not_a_dropout() {
+        for (late, moves) in [(0.095, true), (0.2, false)] {
+            let log = drive(&[(0., 0.), (0.02, 0.2), (0.04, 0.4), (late, late as f32 * 10.), (late + 0.02, late as f32 * 10. + 0.2)], 36.);
+            let frame = |t| replay_pose(&log, poses_at(&log.poses, &log.route, t), t).unwrap();
+            let (a, b) = (frame(0.07), frame(0.09));
+            assert_eq!(b.east > a.east + 0.1, moves);
+            assert_eq!(b.time > log.poses[2].time, moves);
+        }
     }
 
     #[test]
