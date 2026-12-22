@@ -417,6 +417,16 @@ pub fn seams(strokes: &[Stroke], other: &LineMatch) -> Vec<[Option<f64>; 2]> {
 /// across the centre line. `to_raster` maps line coordinates into the
 /// scan raster's frame (identity when the lines are the scan's own).
 pub fn cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>) -> Vec<u8> {
+    infer_cycle_lanes(lines, area, to_raster, false)
+}
+
+/// Fitted replay bands vote along the visible line, so a borderline
+/// width can be checked against a cycle lane on the opposite side.
+pub(super) fn fitted_cycle_lanes(lines: &[Line], area: &[u8]) -> Vec<u8> {
+    infer_cycle_lanes(lines, area, None, true)
+}
+
+fn infer_cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>, fitted: bool) -> Vec<u8> {
     let mut flags = vec![0u8; lines.len()];
     if area.len() < COUNT {
         return flags;
@@ -461,7 +471,7 @@ pub fn cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>) -> 
             }
             d += 0.33;
         }
-        let Some(kerb) = kerb.filter(|&k| k >= 0.9) else { continue };
+        let Some(kerb) = kerb.filter(|&k| k >= 0.9 || (fitted && k >= 0.9 - 1. / SCALE)) else { continue };
         // Another longitudinal line inside the strip means a lane, not a bike lane.
         let base = cell(mx + nx * 1.2, mz + nz * 1.2);
         for a in -2..=2 {
@@ -481,7 +491,7 @@ pub fn cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>) -> 
             }
         }
         kerbs[i] = kerb as f32;
-        if kerb <= 2.6 {
+        if (0.9..=2.6).contains(&kerb) {
             flags[i] = 1;
         }
     }
@@ -512,7 +522,21 @@ pub fn cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>) -> 
                 centre = Some(qx);
             }
         }
-        let Some(axis) = centre else { continue };
+        let Some(axis) = centre else {
+            // A two-way street may have no centre line. Allow one cell
+            // of uncertainty on the far kerb only opposite a measured
+            // cycle lane, with room for two traffic lanes between them.
+            if fitted && lx.abs() >= 3. && l.dz.abs() > 0.9 && kerbs[i] as f64 <= 2.6 + 1. / SCALE
+                && near.iter().any(|(f, (fx, fz))| {
+                    (fz - lz).abs() < 2. && fx * lx < 0. && fx.abs() <= 2.5
+                        && (4.5..=6.5).contains(&(fx - lx).abs())
+                        && (f.dx * l.dx + f.dz * l.dz).abs() > 0.95
+                }) {
+                flags[i] = 1;
+            }
+            continue;
+        };
+        if kerbs[i] < 0.9 { continue; }
         let lane = (lx - axis).abs();
         if near.iter().any(|(f, (fx, fz))| {
             (fz - lz).abs() < 6.0
@@ -908,6 +932,19 @@ mod tests {
         let a = area(|u| (COL - 8.0 * SCALE..=COL + 3.0 * SCALE).contains(&u));
         assert_eq!(cycle_lanes(&[lane(-4.8), lane(-1.7), lane(1.5)], &a, None), [1, 0, 1]);
         assert_eq!(cycle_lanes(&[lane(-4.8), lane(-1.7)], &a, None), [0, 0]);
+    }
+
+    #[test]
+    fn a_borderline_far_kerb_needs_a_cycle_lane_across_the_street() {
+        let lines = [lane(-4.), lane(1.5)];
+        for left in [14., 20.] {
+            let a = area(|u| u > COL - left && u < COL + 9.);
+            assert_eq!(cycle_lanes(&lines, &a, None), [0, 1]);
+            assert_eq!(fitted_cycle_lanes(&lines, &a), [1, 1]);
+            assert_eq!(fitted_cycle_lanes(&lines[..1], &a), [0]);
+        }
+        let wide = area(|u| u > COL - 22. && u < COL + 9.);
+        assert_eq!(fitted_cycle_lanes(&lines, &wide), [0, 1]);
     }
 
     #[test]

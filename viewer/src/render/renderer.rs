@@ -47,6 +47,8 @@ pub const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// pass the uniform alone (`Resources::uniform_layout`). Layers bind
 /// group 1 and up themselves and leave group 0 alone.
 pub trait Painter {
+    /// Select geometry against the final camera and sun for this frame.
+    fn cull(&mut self, _frame: &FrameUniform) {}
     /// Exercise pipelines that need an observation before they draw.
     /// Called only inside the discarded native material pass.
     #[cfg(feature = "native")]
@@ -1108,6 +1110,9 @@ impl Renderer {
             }
         }
         self.gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uploaded));
+        for painter in &self.painters {
+            painter.borrow_mut().cull(&uploaded);
+        }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let signals = if !parked && budget.shadow_map == 0 { self.prepare_body(&mut encoder, uniform.for_body()) } else { None };
         let cached = self.body.as_ref().zip(signals);

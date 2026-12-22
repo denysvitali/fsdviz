@@ -28,6 +28,7 @@ use crate::log::{lz4, Blob, Log, Scan};
 pub const WIDTH: usize = 255;
 pub const HEIGHT: usize = 384;
 pub const COUNT: usize = WIDTH * HEIGHT;
+const _: () = assert!(COUNT.is_multiple_of(8));
 pub const COL: f64 = 127.0;
 pub const ROW: f64 = 329.5;
 pub const SCALE: f64 = 3.0;
@@ -478,6 +479,23 @@ impl ScanFilter {
     /// Averages `channel` of `source` into `out` ([`COUNT`] bytes). Scans
     /// without the channel are skipped; cells no scan covers read 0.
     pub fn run(&mut self, log: &Log, source: &[ScanSource], channel: ScanChannel, out: &mut [u8]) -> Result<(), RasterError> {
+        // Most crossing masks are empty. Registering seven empty grids
+        // against each other costs as much as a busy intersection. In a
+        // mixed window keep every empty grid: its weight still counts.
+        if channel == ScanChannel::Feature {
+            let mut empty = true;
+            for s in source {
+                if unpack_channel(log, s.raster as usize, channel, &mut self.input)?
+                    && self.input.as_chunks::<8>().0.iter().any(|b| *b != [0; 8]) {
+                    empty = false;
+                    break;
+                }
+            }
+            if empty {
+                out[..COUNT].fill(0);
+                return Ok(());
+            }
+        }
         let wanted: Vec<_> = source.iter().map(|s| (*s, channel.blob(log.raster.value(s.raster as usize)))).collect();
         let grown = |s: &Sum| s.channel == channel && wanted.starts_with(&s.added);
         // Out of the list until complete: an unreadable scan drops it.
@@ -770,6 +788,20 @@ pub(crate) mod tests {
             tl.update_at(&log, time);
             assert_eq!(tl.scans.len(), count);
             assert!(tl.keys.iter().all(|k| (k.last as usize) < count));
+        }
+    }
+
+    #[test]
+    fn empty_crossing_masks_still_count_in_a_mixed_window() {
+        let mut log = Log::default();
+        let mut filter = ScanFilter::default();
+        let mut out = vec![255; COUNT];
+        for (i, value) in [0, 0, 240].into_iter().enumerate() {
+            push_raster(&mut log, i as f64, &raster(0, None), None);
+            log.raster.last_mut().unwrap().1.feature = Some(log.blobs.add(&raster(value, None)));
+            let sources = (0..=i).map(|k| ScanSource { raster: k as u32, weight: 1., transform: Relative::default() }).collect::<Vec<_>>();
+            filter.run(&log, &sources, ScanChannel::Feature, &mut out).unwrap();
+            assert!(out.iter().all(|&x| x == if i == 2 { 80 } else { 0 }));
         }
     }
 

@@ -364,14 +364,18 @@ fn beside(taken: &Taken, chain: &[([f64; 2], Look)]) -> bool {
     if chain.len() < over(12.0) {
         return false;
     }
-    let (mut lo, mut hi, mut hits) = (f64::INFINITY, f64::NEG_INFINITY, 0);
-    for i in 0..chain.len() {
+    evenly_spaced(over(12.0), (0..chain.len()).filter_map(|i| {
         let dir = unit(chain[i.saturating_sub(1)].0, chain[(i + 1).min(chain.len() - 1)].0);
-        if let Some(d) = taken.gap(chain[i].0, dir, SAME) {
-            (lo, hi, hits) = (lo.min(d), hi.max(d), hits + 1);
-        }
+        taken.gap(chain[i].0, dir, SAME)
+    }))
+}
+
+fn evenly_spaced(min_hits: usize, gaps: impl Iterator<Item = f64>) -> bool {
+    let (mut lo, mut hi, mut hits) = (f64::INFINITY, f64::NEG_INFINITY, 0);
+    for d in gaps {
+        (lo, hi, hits) = (lo.min(d), hi.max(d), hits + 1);
     }
-    hits >= over(12.0) && hi - lo < 0.12 && lo.abs().min(hi.abs()) > 0.18
+    hits >= min_hits && hi - lo < 0.12 && lo.abs().min(hi.abs()) > 0.18
 }
 
 /// Moves samples to the weighted mean of the scans that show the line,
@@ -585,8 +589,10 @@ fn prune(curves: &mut Vec<Curve>) {
     let mut kept = Taken::default();
     curves.retain(|c| {
         let beside = c.iter().filter(|n| kept.near(n.p, n.dir, widened(GHOST, n.p, 1.9))).count();
-        let double = c.len() >= over(12.0) && c.iter().filter(|n| kept.near(n.p, n.dir, SAME)).count() * 10 > c.len() * 9;
-        if beside * 2 > c.len() && !double {
+        // Joining fragments from different scans can create a second
+        // curve that wanders across the first. Apply the same spacing
+        // check as for a double line in one scan.
+        if beside * 2 > c.len() && !evenly_spaced(over(12.0).max(c.len() * 9 / 10 + 1), c.iter().filter_map(|n| kept.gap(n.p, n.dir, SAME))) {
             return false;
         }
         for n in c {
@@ -686,6 +692,21 @@ mod tests {
                 let (d, _) = field.at(q.p, q.dir, 1.0).expect("on the line");
                 assert!(!near || d.abs() <= 0.12, "{radius} {d}");
             }
+        }
+    }
+
+    #[test]
+    fn only_evenly_spaced_double_lines_survive_pooling() {
+        let line = |slope: f64| (0..24).map(|i| Node {
+            p: [0.32 - slope * f64::from(i), -f64::from(i)], dir: [0., -1.], alpha: 1.,
+            look: Look { style: SOLID, yellow: false },
+        }).collect::<Curve>();
+        let mut main = line(0.);
+        for n in &mut main { n.p[0] = 0.; }
+        for (slope, count) in [(0., 2), (0.006, 1), (0.02, 1)] {
+            let mut curves = vec![main.clone(), line(slope)];
+            prune(&mut curves);
+            assert_eq!(curves.len(), count);
         }
     }
 

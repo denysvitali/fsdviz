@@ -7,6 +7,7 @@ use super::env_gpu::{Binding, Kit, Pipe};
 use super::orthophoto::{self, Orthophoto};
 use crate::render::renderer::Painter;
 use crate::scenery::TileId;
+use glam::{Mat4, Vec3, Vec4};
 
 const ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint16x2, 2 => Snorm8x4, 3 => Unorm8x4, 4 => Uint32];
@@ -25,10 +26,55 @@ struct Chunk {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     count: u32,
+    bounds: Bounds,
+    visible: bool,
+    casts: bool,
+}
+
+/// Actual mesh extents in tile coordinates. A roof or a long wall can
+/// extend well outside the grid cell containing its building's centroid.
+struct Bounds {
+    centre: Vec3,
+    half: Vec3,
+}
+
+impl Bounds {
+    fn new(vertices: &[Vertex]) -> Self {
+        let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+        for v in vertices {
+            let p = Vec3::from(v.position);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        // building_world lowers the footings.
+        lo.z -= 0.3;
+        Self { centre: (lo + hi) * 0.5, half: (hi - lo) * 0.5 }
+    }
+
+    fn visible(&self, planes: &[Vec4; 6]) -> bool {
+        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(self.half) >= 0.)
+    }
+}
+
+#[test]
+fn mesh_can_miss_the_camera_and_still_cast_a_shadow() {
+    let mesh = Bounds::new(&[
+        Vertex { position: [2., 0., 0.], ..Default::default() },
+        Vertex { position: [5., 2., 3.], ..Default::default() },
+    ]);
+    let sees = |offset| mesh.visible(&super::meadow::frustum(Mat4::from_translation(offset)));
+    assert!(!sees(Vec3::ZERO));
+    assert!(sees(Vec3::new(-3., 0., 0.)));
+    // Just the far corner of the roof or the sunken footing.
+    assert!(sees(Vec3::new(-5.9, -2.9, -2.9)));
+    assert!(sees(Vec3::new(-3., 0., 1.2)));
+    assert!(!sees(Vec3::new(-3., 0., 1.4)));
 }
 
 struct Tile {
     id: TileId,
+    model: Mat4,
+    shifted: bool,
     uniform: wgpu::Buffer,
     visibility: wgpu::Texture,
     group: wgpu::BindGroup,
@@ -151,7 +197,7 @@ impl BuildingsPainter {
         let visibility = self.kit.mask_texture(ROW * 2, rows, &[128, 0].repeat((ROW * rows) as usize));
         let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
         let group = self.group(&uniform, &visibility);
-        self.tiles.push(Tile { id, uniform, visibility, group, chunks: Vec::new() });
+        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, uniform, visibility, group, chunks: Vec::new() });
     }
 
     pub fn remove_tile(&mut self, id: TileId) {
@@ -159,8 +205,9 @@ impl BuildingsPainter {
     }
 
     /// A cut part is hidden unless it has a safe offset in decimetres.
-    pub fn set_hidden(&self, id: TileId, hidden: &[bool], offsets: &[super::buildings_cut::Placement], blocked: &[usize]) {
-        let Some(t) = self.tiles.iter().find(|t| t.id == id) else { return };
+    pub fn set_hidden(&mut self, id: TileId, hidden: &[bool], offsets: &[super::buildings_cut::Placement], blocked: &[usize]) {
+        let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { return };
+        t.shifted = !offsets.is_empty();
         let size = t.visibility.size();
         let mut bytes = vec![0u8; (size.width * size.height) as usize];
         for (b, &h) in bytes.iter_mut().step_by(2).zip(hidden) {
@@ -177,6 +224,7 @@ impl BuildingsPainter {
     pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
+            t.model = model;
             let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, 0.0, 0.0] };
             queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
         }
@@ -190,7 +238,8 @@ impl BuildingsPainter {
         let indices = self.kit.indices("buildings", &mesh.indices);
         if let Some(t) = self.tile(id) {
             t.chunks.retain(|c| c.index != index);
-            t.chunks.push(Chunk { index, vertices, indices, count: mesh.indices.len() as u32 });
+            t.chunks.push(Chunk { index, vertices, indices, count: mesh.indices.len() as u32,
+                bounds: Bounds::new(&mesh.vertices), visible: true, casts: true });
         }
     }
 
@@ -200,11 +249,15 @@ impl BuildingsPainter {
         }
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
-        pass.set_pipeline(pipeline);
-        for t in self.tiles.iter().filter(|t| !t.chunks.is_empty()) {
-            pass.set_bind_group(1, &t.group, &[]);
-            for c in &t.chunks {
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
+        pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
+        for t in &self.tiles {
+            let mut bound = false;
+            for c in t.chunks.iter().filter(|c| if shadow { c.casts } else { c.visible }) {
+                if !bound {
+                    pass.set_bind_group(1, &t.group, &[]);
+                    bound = true;
+                }
                 pass.set_vertex_buffer(0, c.vertices.slice(..));
                 pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..c.count, 0, 0..1);
@@ -214,6 +267,22 @@ impl BuildingsPainter {
 }
 
 impl Painter for BuildingsPainter {
+    fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
+        if !self.visible { return; }
+        for tile in self.tiles.iter_mut().filter(|t| !t.chunks.is_empty()) {
+            // Satellite can move or compress individual walls in the
+            // shader. Keep those tiles whole. An offscreen building
+            // can still cast a shadow across the road.
+            let planes = |m| super::meadow::frustum(Mat4::from_cols_array_2d(m) * tile.model);
+            let eye = planes(&frame.view_proj);
+            let sun = planes(&frame.shadow);
+            for c in &mut tile.chunks {
+                c.visible = tile.shifted || c.bounds.visible(&eye);
+                c.casts = self.shadows && (tile.shifted || c.bounds.visible(&sun));
+            }
+        }
+    }
+
     fn casts_shadow(&self) -> bool {
         self.visible && (self.shadows || self.bridges.visible())
     }
@@ -221,7 +290,7 @@ impl Painter for BuildingsPainter {
     fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.casts_shadow() {
             if self.shadows {
-                self.draw(pass, &self.shadow);
+                self.draw(pass, true);
             }
             self.bridges.draw(pass, true);
         }
@@ -229,7 +298,7 @@ impl Painter for BuildingsPainter {
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.visible {
-            self.draw(pass, &self.pipeline);
+            self.draw(pass, false);
             self.bridges.draw(pass, false);
         }
     }

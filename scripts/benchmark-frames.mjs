@@ -1,12 +1,10 @@
-// Main-thread time per frame in Car mode while a recording plays.
+// Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--fast] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds]
 //
-// Playback runs on a virtual 60 Hz clock: every animation frame advances the
-// drive by 1/60 s, so every machine rebuilds the same things on the same
-// frames. WebGL calls are counted and dropped: a software renderer would
-// block them for longer than the viewer works. The driver's share grows with
-// `glCalls` and `uploadKB`.
+// Virtual playback advances one refresh at a time (default 60 Hz) and
+// counts WebGL calls without running the draws. --realtime leaves WebGL
+// intact and measures the interval between frames that issued draws.
 // --max-p95 and --max fail the run above a limit. --profile adds the costliest
 // functions, by name in a build without wasm-opt (docs/performance.md).
 import { execFileSync } from "node:child_process";
@@ -20,63 +18,88 @@ const limit = (name) => {
   return text == null ? Infinity : Number(text);
 };
 const [maxP95, max] = [limit("max-p95"), limit("max")];
+const realtime = args.includes("--realtime");
+const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
+if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
+  throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--fast] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
   const libs = new URL("./browser-libs.sh", import.meta.url).pathname;
   env.LD_LIBRARY_PATH = execFileSync("bash", [libs, executablePath], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" }).trim().split("\n").pop();
 }
-const browser = await chromium.launch({ executablePath, env, args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] });
+const browser = await chromium.launch({ executablePath, env, args: [
+  "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
+] });
 try {
-  // Few pixels: only the main thread counts.
+  // Keep the same portrait viewport in both modes.
   const page = await browser.newPage({ viewport: { width: 360, height: 560 }, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(120000);
   let failure;
   page.on("pageerror", (e) => (failure ??= e));
   let mapTiles = 0;
   page.on("response", (r) => (mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"))));
-  await page.addInitScript(() => {
+  await page.addInitScript(({ realtime, hz }) => {
     const real = performance.now.bind(performance);
     const raf = requestAnimationFrame.bind(window);
     let clock = null;
     let ticked = null;
     performance.now = () => clock ?? real();
-    window.frames = null;
-    window.runVirtual = () => {
-      const gl = WebGL2RenderingContext.prototype;
-      window.gl = { calls: 0, draws: 0, uploads: 0, names: {} };
+    // Warm the scene and link shaders without queueing software raster
+    // work that can still be draining when the virtual clock starts.
+    const gl = WebGL2RenderingContext.prototype;
+    const draws = /^draw(Arrays|Elements)/;
+    if (!realtime) {
+      for (const name of Object.getOwnPropertyNames(gl)) {
+        if (draws.test(name)) gl[name] = () => {};
+      }
+    }
+    window.measure = () => {
+      window.gl = { calls: 0, draws: 0, uploads: 0, vertices: 0, names: {} };
+      window.samples = [];
+      window.submitted = [];
       for (const name of Object.getOwnPropertyNames(gl)) {
         const { value } = Object.getOwnPropertyDescriptor(gl, name);
         // Anything returning a value still runs, and programs still link.
         if (typeof value !== "function" || /^(create|get|is|check|fence|client|constructor|shaderSource|compile|attach|detach|link|bindAttrib|transformFeedback)/.test(name)) continue;
-        const draw = /^draw(Arrays|Elements)/.test(name);
+        const draw = draws.test(name);
+        if (realtime && !draw) continue;
         const upload = /^(buffer|tex|compressedTex)(Sub)?(Data|Image)/.test(name);
-        gl[name] = (...given) => {
+        gl[name] = function (...given) {
+          if (realtime) {
+            window.gl.draws++;
+            return value.apply(this, given);
+          }
           window.gl.calls++;
           window.gl.names[name] = (window.gl.names[name] ?? 0) + 1;
-          if (draw) window.gl.draws++;
+          if (draw) {
+            window.gl.draws++;
+            window.gl.vertices += given[name.startsWith("drawArrays") ? 2 : 1] * (name.endsWith("Instanced") ? given.at(-1) : 1);
+          }
           if (upload) window.gl.uploads += given.reduce((n, a) => Math.max(n, a?.byteLength ?? 0), 0);
         };
       }
-      clock = real();
-      window.frames = [];
+      if (!realtime) clock = real();
     };
     window.requestAnimationFrame = (callback) =>
       raf((time) => {
         // Callbacks of one frame share its real timestamp.
-        if (clock != null && ticked !== time) {
+        if (!window.samples) return callback(time);
+        if (ticked !== time) {
           ticked = time;
-          clock += 1000 / 60;
-          window.frames.push(0);
+          if (!realtime) clock += 1000 / hz;
+          window.samples.push(0);
         }
+        const draws = window.gl.draws;
         const before = real();
         callback(clock ?? time);
-        if (clock != null) window.frames[window.frames.length - 1] += real() - before;
+        window.samples[window.samples.length - 1] += real() - before;
+        if (draws !== window.gl.draws && window.submitted.at(-1) !== time) window.submitted.push(time);
       });
-  });
+  }, { realtime, hz });
   await page.goto(new URL("?pin-detail", url).href);
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   await page.waitForFunction(
@@ -87,13 +110,19 @@ try {
   const fast = page.getByLabel("Fast rendering", { exact: true });
   await fast.evaluate((el) => { const group = el.closest("details"); if (group) group.open = true; });
   await fast.setChecked(args.includes("--fast"));
+  if (args.includes("--hybrid"))
+    await page.getByRole("group", { name: "Display mode" }).getByRole("button", { name: "Hybrid", exact: true }).click();
   await layers.click();
-  await page.evaluate((time) => {
+  const renderer = await page.evaluate(({ time, seconds }) => {
     const slider = document.querySelector('[aria-label="Replay time"]');
-    if (time >= Number(slider.max)) throw Error(`The recording ends at ${slider.max} s`);
+    if (time + seconds > Number(slider.max)) throw Error(`The recording ends at ${slider.max} s`);
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, time);
     slider.dispatchEvent(new Event("input", { bubbles: true }));
-  }, start);
+    const gl = document.querySelector('canvas[aria-label="Recorded driving scene"]').getContext("webgl2");
+    if (!gl) throw Error("The benchmark requires a WebGL2 scene");
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    return gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  }, { time: start, seconds });
   // Map tiles and models arrive while paused.
   await page.waitForTimeout(6000);
   const cdp = args.includes("--profile") ? await page.context().newCDPSession(page) : null;
@@ -101,20 +130,26 @@ try {
   await cdp?.send("Profiler.setSamplingInterval", { interval: 500 });
   await cdp?.send("Profiler.start");
   await page.locator(".rp-play").click();
-  await page.evaluate(() => window.runVirtual());
-  await page.waitForFunction((n) => window.frames.length > n, seconds * 60, { timeout: 120000 });
-  const frames = (await page.evaluate(() => window.frames)).slice(1, seconds * 60 + 1);
+  const count = Math.ceil(seconds * hz);
+  await page.evaluate(() => window.measure());
+  if (realtime) await page.waitForTimeout(seconds * 1000);
+  else await page.waitForFunction((n) => window.samples.length >= n, count, { timeout: 120000 + count * 50 });
+  const { samples, submitted, gl } = await page.evaluate(() => ({ samples: window.samples, submitted: window.submitted, gl: window.gl }));
   if (failure) throw failure;
-  const gl = await page.evaluate(() => window.gl);
+  if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
+  const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i]) : samples;
   const each = (n) => Math.round(n / frames.length);
   const sorted = frames.toSorted((a, b) => a - b);
   const at = (q) => Number(sorted[Math.ceil(q * sorted.length) - 1].toFixed(2));
   const result = {
-    start, seconds, quality: args.includes("--fast") ? "fast" : "full", mapTiles, frames: frames.length,
+    start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), mapTiles,
+    frames: submitted.length, callbacks: samples.length,
+    ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
+      : { metric: "callback CPU", hz }),
     meanMs: Number((sorted.reduce((a, b) => a + b) / sorted.length).toFixed(2)),
     p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), maxMs: at(1),
     over8Ms: sorted.filter((ms) => ms > 8).length, over16Ms: sorted.filter((ms) => ms > 1000 / 60).length,
-    glCalls: each(gl.calls), draws: each(gl.draws), uploadKB: each(gl.uploads / 1024),
+    ...(!realtime && { glCalls: each(gl.calls), draws: each(gl.draws), vertices: each(gl.vertices), uploadKB: each(gl.uploads / 1024) }),
   };
   console.log(JSON.stringify(result, null, 2));
   if (cdp) {
@@ -154,7 +189,7 @@ try {
           console.log(`${ms.toFixed(3).padStart(8)}  ${name}`);
       }
     };
-    report("frame", tasks, frames.length);
+    report("frame", tasks, submitted.length);
     const slow = tasks.filter(({ ms, samples }) => ms > 1000 / 60
       && [...samples.keys()].some((id) => stacks.get(id).some((name) => name.includes("SceneLayer"))));
     console.log(`${slow.length} slow frames, mean ${(slow.reduce((sum, { ms }) => sum + ms, 0) / (slow.length || 1)).toFixed(1)} ms`);

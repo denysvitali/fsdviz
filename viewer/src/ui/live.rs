@@ -244,6 +244,10 @@ impl Clock {
         self.pending = true;
         if active {
             self.last_callback = self.last_callback.map(|last| last.max(now - 500.));
+            // The browser already paces playback at display refresh, and
+            // the player waits for pending WebGPU work. The live input
+            // coalescer would throw away frames (even at 60 Hz with jitter).
+            self.deadline = now;
         }
         self.callback(now)
     }
@@ -402,6 +406,21 @@ mod clock_tests {
         }
         assert_eq!(frames, 60);
         assert_eq!(c.budget.detail().lighting, LiveLighting::Full);
+    }
+
+    #[test]
+    fn playing_replay_uses_every_display_callback() {
+        for hz in [60, 90, 120, 144] {
+            let mut clock = Clock::new(Quality::Full);
+            for i in 0..hz {
+                let now = f64::from(i) * 1000. / f64::from(hz) + f64::from(i % 2);
+                assert!(clock.replay(now, true).is_some());
+                assert!(!clock.pending());
+            }
+            // Paused camera easing still observes the live limit.
+            assert!(clock.replay(1100., false).is_some());
+            assert!(clock.replay(1108., false).is_none());
+        }
     }
 
     #[test]

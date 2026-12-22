@@ -591,6 +591,16 @@ fn slow_frames_never_take_the_road_off_the_map() {
 }
 
 #[test]
+fn replay_reacts_to_recurring_missed_refreshes_but_tolerates_one_hitch() {
+    let mut b = LiveBudget::replay(Quality::Full);
+    for i in 0..24 { b.observe(if i == 4 { 34. } else { 16.7 }); }
+    assert_eq!(b.detail().scale, 1.);
+    for i in 0..24 { b.observe(if i % 8 == 4 { 34. } else { 16.7 }); }
+    assert!(b.detail().scale < 1.);
+    assert_eq!(b.detail().lighting, LiveLighting::Full);
+}
+
+#[test]
 fn a_replay_keeps_its_world_however_slow_the_frames_are() {
     for (quality, scenery) in [(Quality::Full, SceneryDetail::Full), (Quality::Fast, SceneryDetail::Near)] {
         for ms in [25., 40., 90., 400.] {

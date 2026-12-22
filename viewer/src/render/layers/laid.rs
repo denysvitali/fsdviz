@@ -83,16 +83,19 @@ impl Track {
     /// unless the other is clearly closer.
     fn locate(&self, p: [f64; 2]) -> Place {
         const CLEARLY: f64 = 1.0;
-        let away = |c: &([f64; 2], f64)| (p[0] - c.0[0]).hypot(p[1] - c.0[1]);
-        let near = self.circles.iter().map(|c| away(c) + c.1).fold(f64::INFINITY, f64::min) + CLEARLY;
+        // A centre is itself on the path, giving an upper bound on
+        // the nearest distance. Work in squared metres until we need
+        // the margin. Coordinates here are local and bounded.
+        let away = |c: &([f64; 2], f64)| (p[0] - c.0[0]).powi(2) + (p[1] - c.0[1]).powi(2);
+        let near = self.circles.iter().map(away).fold(f64::INFINITY, f64::min).sqrt() + CLEARLY;
         let mut best = Place { off: f64::INFINITY, at: self.points.first().map_or(0.0, |s| s.1), right: false, along: [1.0, 0.0] };
-        for (i, _) in self.circles.iter().enumerate().filter(|(_, c)| away(c) - c.1 <= near) {
+        for (i, _) in self.circles.iter().enumerate().filter(|(_, c)| away(c) <= (near + c.1).powi(2)) {
             let from = i * Self::RUN;
             for w in self.points[from..=(from + Self::RUN).min(self.points.len() - 1)].windows(2) {
                 let ((a, from), (b, to)) = (w[0], w[1]);
                 let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
                 let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-9)).clamp(0.0, 1.0);
-                let (off, at) = ((q[0] - t * d[0]).hypot(q[1] - t * d[1]), from + (to - from) * t);
+                let (off, at) = (((q[0] - t * d[0]).powi(2) + (q[1] - t * d[1]).powi(2)).sqrt(), from + (to - from) * t);
                 if off < best.off - if at - best.at > 40.0 { CLEARLY } else { 0.0 } {
                     best = Place { off, at, right: d[0] * q[1] - d[1] * q[0] < 0.0, along: d };
                 }
@@ -131,6 +134,41 @@ fn parallel(own: &Fitted, other: &Fitted, r: &crate::analysis::pose::Relative, n
     ((offset(-2.)? - d).abs() < 0.3 && (offset(2.)? - d).abs() < 0.3).then_some(d)
 }
 
+/// A displaced fit can leave a short tail beside a through line. Only
+/// drop it when it stays alongside that line for most of the band and
+/// neither adjacent fit confirms two distinct stripes there.
+fn spur(curve: &Curve, through: &[&Curve], neighbours: [(&Fitted, &crate::analysis::pose::Relative); 2]) -> bool {
+    let visible = || curve.iter().filter(|n| n.alpha >= 0.5);
+    let len = visible().count();
+    if !(3..=9).contains(&len) || visible().any(|n| n.look.style.dash != 0. || n.dir[1].abs() < 0.9) {
+        return false;
+    }
+    through.iter().any(|main| {
+        let mut matched = 0;
+        let mut confirmed = 0;
+        for n in visible() {
+            let Some(m) = main.iter().find(|m| {
+                let [x, z] = [m.p[0] - n.p[0], m.p[1] - n.p[1]];
+                m.alpha >= 0.5 && m.look == n.look
+                    && (m.dir[0] * n.dir[0] + m.dir[1] * n.dir[1]).abs() > 0.98
+                    && (x * n.dir[0] + z * n.dir[1]).abs() < 0.6
+            }) else { continue };
+            let gap = ((n.p[0] - m.p[0]) * n.dir[1] - (n.p[1] - m.p[1]) * n.dir[0]).abs();
+            if !(PAIR..1.45).contains(&gap) { return false; }
+            matched += 1;
+            let reach = (0.45 * gap).min(0.32);
+            if neighbours.iter().any(|(fit, r)| {
+                [n, m].iter().all(|q| fit.at(moved(r, q.p), turned(r, q.dir), reach)
+                    .is_some_and(|(_, alpha)| alpha >= 0.5))
+            }) {
+                confirmed += 1;
+            }
+        }
+        // Fades at a band boundary can shorten either line by two samples.
+        matched * 4 >= len * 3 && confirmed * 2 < matched
+    })
+}
+
 struct Band {
     index: i64,
     /// Never reused, so tiles know what they were made from.
@@ -151,6 +189,8 @@ struct Band {
 struct Laying {
     /// Whether each side has a neighbour.
     joined: [bool; 2],
+    /// A file-backed kerb mask that wasn't resident when we drew the lines.
+    pending_area: Option<u64>,
     strokes: Vec<Stroke>,
     stripes: Vec<Stripe>,
 }
@@ -200,6 +240,9 @@ pub struct Laid {
     made: u32,
     /// Bumps whenever a band is laid or dropped.
     version: u32,
+    /// No work left while the car stays in this band on the same log.
+    settled: Option<i64>,
+    deferred: bool,
 }
 
 /// The lines of a section as curves in its frame. Weak ones fade out.
@@ -225,6 +268,7 @@ impl Laid {
             return;
         }
         self.known = known;
+        self.settled = None;
         self.timeline.update(log);
         self.spans.clear();
         all_poses!(log, route => for (i, p) in route.iter().enumerate().filter(|(_, p)| p.heading().is_finite()) {
@@ -270,14 +314,20 @@ impl Laid {
         keys[keys.partition_point(|k| k.first <= scan) - 1]
     }
 
+    #[cfg(test)]
+    pub fn advance(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules) -> Option<bool> {
+        self.step(log, pose, rules, true)
+    }
+
     /// Works on the road around `pose`. The bands next to the car are laid
     /// before this returns, which takes one long frame after a seek; the
     /// rest a little per frame. Returns whether this frame did any of that,
     /// or None where the poses have a gap.
-    pub fn advance(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules) -> Option<bool> {
+    pub fn step(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules, idle: bool) -> Option<bool> {
         self.index(log);
         let span = self.span_at(log, pose)?;
         if self.span != Some(span) || self.rules != rules {
+            self.settled = None;
             // A log that is still loading extends its last span.
             if self.span.is_none_or(|s| s.first != span.first) || self.rules != rules {
                 self.bands.clear();
@@ -288,6 +338,8 @@ impl Laid {
         let ends = Self::ends(log, span);
         self.ends = ends;
         let now = ((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]);
+        if self.settled == Some(now) { return Some(false); }
+        self.settled = None;
         let wanted = |k: i64| (ends[0]..=ends[1]).contains(&k) && (now - BEHIND..=now + AHEAD).contains(&k);
         let count = self.bands.len();
         let mut bands = std::mem::take(&mut self.bands);
@@ -298,7 +350,10 @@ impl Laid {
         }
         let mut order: Vec<i64> = (now - BEHIND..=now + AHEAD).filter(|&k| wanted(k)).collect();
         order.sort_by_key(|k| (!NEAR.contains(&(k - now)), (k - now).abs()));
-        let mut budget = FRAME;
+        // Avoid stacking distant road work on a surface average. At high
+        // playback rates every frame can be busy, so defer at most once.
+        self.deferred = !idle && !self.deferred;
+        let mut budget = if self.deferred { 0 } else { FRAME };
         let mut ready = true;
         for k in order {
             if self.band(k).is_some() {
@@ -330,17 +385,33 @@ impl Laid {
             let k = self.bands[i].index;
             let joined = [k > ends[0], k < ends[1]];
             let sides = [k - 1, k + 1];
-            if self.bands[i].laid.as_ref().is_some_and(|l| l.joined == joined) || (0..2).any(|s| joined[s] && self.band(sides[s]).is_none()) {
+            let previous = self.bands[i].laid.as_ref().filter(|l| l.joined == joined);
+            if let Some(l) = previous {
+                // A read may still be queued behind other blocks. Request
+                // it again without making a paused scene spin while waiting.
+                let Some(offset) = l.pending_area else { continue };
+                if log.raster_cache.get_or_want(offset, |_| ()).is_none() { continue; }
+            }
+            if (0..2).any(|s| joined[s] && self.band(sides[s]).is_none()) {
                 continue;
             }
-            if budget == 0 && !NEAR.contains(&(k - now)) {
+            if budget == 0 && (previous.is_some() || !NEAR.contains(&(k - now))) {
                 ready = false;
                 continue;
             }
             budget = 0;
             let laying = self.lay(log, i, joined);
+            if self.bands[i].laid.is_some() {
+                // Pavement protects the actual dashes, which can change
+                // when the kerb arrives.
+                self.made += 1;
+                self.bands[i].id = self.made;
+            }
             self.bands[i].laid = Some(laying);
             self.version += 1;
+        }
+        if ready && !self.bands.iter().any(|b| b.laid.as_ref().is_some_and(|l| l.pending_area.is_some())) {
+            self.settled = Some(now);
         }
         Some(!ready)
     }
@@ -400,7 +471,7 @@ impl Laid {
             Some((other, relative(Some(&band.origin), Some(&other.origin))))
         });
         let owner = |at: f64| ((at / BAND).floor() as i64).clamp(ends[0], ends[1]);
-        let curves: Vec<Curve> = band.fit.curves.iter().map(|curve| {
+        let mut curves: Vec<Curve> = band.fit.curves.iter().map(|curve| {
             let mut out = curve.clone();
             let start = band.index as f64 * BAND;
             let stations: Vec<_> = curve.iter().map(|n| band.track.station(to_plane(&band.origin, n.p))).collect();
@@ -444,6 +515,15 @@ impl Laid {
             }
             out
         }).collect();
+        if let [Some((left, a)), Some((right, b))] = &sides {
+            let through: Vec<_> = curves.iter().filter(|c| c.iter().filter(|n| n.alpha >= 0.5).count() >= 11).collect();
+            if (1..=12).contains(&through.len()) {
+                let drop: Vec<_> = curves.iter().enumerate().filter_map(|(i, c)|
+                    spur(c, &through, [(&left.fit, a), (&right.fit, b)]).then_some(i)
+                ).collect();
+                for i in drop.into_iter().rev() { curves.remove(i); }
+            }
+        }
         let centre = |group: &[Stripe], at: &PoseSample| {
             let n = group.len() as f64;
             to_plane(at, [group.iter().map(|s| s.x).sum::<f64>() / n, group.iter().map(|s| s.z).sum::<f64>() / n])
@@ -461,10 +541,20 @@ impl Laid {
         }).flatten().copied().collect();
         let raster = band.from.scan.map(|s| self.timeline.scan(&self.key(s)).raster as usize);
         let motorway = self.rules.yellow_cycle_lanes && log.speed.sample(band.origin.time).is_some_and(|&v| v >= 70.0);
-        let area = self.rules.yellow_cycle_lanes && !motorway
-            && raster.is_some_and(|i| unpack_channel(log, i, ScanChannel::Area, &mut self.scratch) == Ok(true));
+        let mut pending_area = None;
+        let area = raster.filter(|_| self.rules.yellow_cycle_lanes && !motorway).is_some_and(|i| {
+            let result = unpack_channel(log, i, ScanChannel::Area, &mut self.scratch);
+            if result.is_err() {
+                if let Some((offset, _)) = log.raster.value(i).area.and_then(|a| a.record()) {
+                    if log.raster_cache.get_or_want(offset, |_| ()).is_none() {
+                        pending_area = Some(offset);
+                    }
+                }
+            }
+            result == Ok(true)
+        });
         let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area: area.then_some(&self.scratch[..]) };
-        Laying { joined, strokes: paint(&Fitted::new(curves), &setting), stripes }
+        Laying { joined, pending_area, strokes: paint(&curves, &setting), stripes }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -547,6 +637,41 @@ mod tests {
         }).collect();
         out.sort_by(|a, b| a.partial_cmp(b).unwrap());
         out
+    }
+
+    #[test]
+    fn late_kerbs_repaint_one_band_per_frame_without_refitting_the_road() {
+        use crate::analysis::terrain::{tests::raster, COL, SCALE, WIDTH};
+        use crate::log::model::Blob;
+        let mut log = drive();
+        let mut area = raster(0, None);
+        let start = area.len() - COUNT;
+        for row in area[start..].chunks_mut(WIDTH) {
+            row[(COL + 3. * SCALE) as usize..].fill(200);
+        }
+        for (time, scan) in std::mem::take(&mut log.raster).iter() {
+            let len = area.len() as u32;
+            let blob = Blob::Record { offset: 7, size: len, start: 0, len };
+            log.raster.push(time, crate::log::model::Scan { area: Some(blob), ..*scan });
+        }
+        let pose = at(&log, 5.);
+        let rules = PaintRules { yellow_cycle_lanes: true, ..Default::default() };
+        let mut laid = Laid::default();
+        while laid.advance(&log, &pose, rules) == Some(true) {}
+        assert_eq!(log.raster_cache.take_wanted(), [7]);
+        let revision = laid.revision(&pose);
+        let fits: Vec<_> = laid.bands.iter().map(|b| b.fit.clone()).collect();
+        let yellow = |l: &Laid| l.bands.iter().filter_map(|b| b.laid.as_ref())
+            .filter(|b| b.strokes.iter().any(|s| s.paint == crate::analysis::markings::Paint::Yellow)).count();
+        assert_eq!(yellow(&laid), 0);
+        log.raster_cache.insert(7, &area);
+        assert_eq!(laid.advance(&log, &pose, rules), Some(true));
+        assert_ne!(laid.revision(&pose), revision);
+        assert_eq!(yellow(&laid), 1);
+        while laid.advance(&log, &pose, rules) == Some(true) {}
+        assert!(yellow(&laid) > 1);
+        assert_eq!(laid.bands.len(), fits.len());
+        assert!(laid.bands.iter().zip(fits).all(|(b, fit)| Rc::ptr_eq(&b.fit, &fit)));
     }
 
     #[test]
@@ -679,6 +804,30 @@ mod tests {
         assert_eq!(parallel(&one, &other(0.25, false), &r, &n), None);
         assert_eq!(parallel(&one, &other(0., true), &r, &n), None);
         assert_eq!(parallel(&two, &other(0., false), &r, &n), None);
+    }
+
+    #[test]
+    fn a_short_tail_needs_corroboration_but_real_splits_survive() {
+        let line = |x: f64, n: i32| (0..n).map(|i| Node {
+            p: [x, -f64::from(i)], dir: [0., -1.], alpha: 1.,
+            look: Look { style: Style { dash: 0., gap: 0., width: 0.13 }, yellow: false },
+        }).collect::<Curve>();
+        let main = line(1.3, 14);
+        let tail = line(2.4, 7);
+        let one = Fitted::new(vec![main.clone()]);
+        let two = Fitted::new(vec![main.clone(), tail.clone()]);
+        let r = crate::analysis::pose::Relative::default();
+        let alone = [(&one, &r); 2];
+        assert!(spur(&tail, &[&main], alone));
+        let mut faded = main.clone();
+        for n in &mut faded[..2] { n.alpha = 0.; }
+        assert!(spur(&line(2.4, 8), &[&faded], alone));
+        assert!(!spur(&line(2.4, 5), &[&faded], alone));
+        assert!(!spur(&tail, &[&main], [(&one, &r), (&two, &r)]));
+        assert!(!spur(&line(1.6, 7), &[&main], alone));
+        let mut fork = tail;
+        for n in &mut fork { n.p[0] -= n.p[1] * 0.15; }
+        assert!(!spur(&fork, &[&main], alone));
     }
 
     #[test]

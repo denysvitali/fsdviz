@@ -10,7 +10,7 @@
 //! a slot is re-encoded only when its key changes (playback reuses the
 //! future scan as the next interval's current one), then every slot is
 //! registered to the current pose. Full also prepares the next anchor
-//! (`read_ahead`, one per idle frame) and refines the relief mesh to the
+//! (`read_ahead`, one channel per idle frame) and refines the relief mesh to the
 //! view. With no recorded scans, one world section supplies a registered
 //! mesh, its inferred markings, tyre wear and raised roadside edges.
 use super::barriers::Barriers;
@@ -816,15 +816,13 @@ impl SceneLayer for Road {
         #[cfg(target_arch = "wasm32")]
         {
             let (rasters, contours) = self.rasters.drain(f.log);
-            if (rasters || contours) && self.rasters.had_miss {
+            // Blocks can finish out of order. Revisit missing surface
+            // slots and paint bands, keeping completed work resident.
+            if rasters {
+                self.inputs = None;
+            }
+            if rasters || (contours && self.rasters.had_miss) {
                 self.rasters.had_miss = false;
-                if rasters {
-                    self.inputs = None;
-                    self.laid = Default::default();
-                    if let Some(a) = self.analysis.as_mut() {
-                        a.slots = [None; 4];
-                    }
-                }
                 r.request_redraw();
             }
         }
@@ -959,9 +957,9 @@ impl SceneLayer for Road {
                 // frame between each pair of CPU steps. Distant widths
                 // also affect the kerb beside the car through smoothing.
                 let until = crate::render::now_ms() + 8.;
-                let mut state = self.laid.0.advance(f.log, pose, self.rules);
+                let mut state = self.laid.0.step(f.log, pose, self.rules, !analysis.encoded || !f.playing);
                 while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
-                    state = self.laid.0.advance(f.log, pose, self.rules);
+                    state = self.laid.0.step(f.log, pose, self.rules, true);
                 }
                 self.laid.1 = state == Some(true);
                 state.is_some()
@@ -991,13 +989,14 @@ impl SceneLayer for Road {
             if !drawn {
                 changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
             }
-            // Prepare the next anchor between frames (Full; scan.worker.ts).
+            // WebAssembly prepares an anchor on the main thread. Spread
+            // the channels over frames and give the map its own turn.
             if pair.is_some() && has(Toggle::Contours) && !changed {
-                if let Some(a) = self.analysis.as_mut().filter(|a| !a.averages.direct()) {
-                    if let Some(request) = next_request(f.log, &self.timeline, &a.averages, f.time) {
-                        let mut scratch = std::mem::take(&mut a.scratch);
-                        scan_worker::run(f.log, &self.timeline, &mut a.averages, &request, &mut scratch);
-                        a.scratch = scratch;
+                if let Some(a) = self.analysis.as_mut().filter(|a| !a.averages.direct() && !a.encoded) {
+                    let crossings = !drawn && has(Toggle::Crossings);
+                    if let Some(request) = next_request(f.log, &self.timeline, &a.averages, f.time, a.live, crossings) {
+                        r.turn.take();
+                        scan_worker::run(f.log, &self.timeline, &mut a.averages, &request, &mut a.scratch);
                     }
                 }
             }

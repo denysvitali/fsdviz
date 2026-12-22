@@ -206,6 +206,9 @@ impl LiveBudget {
     pub(crate) const FRAME_MS: f64 = 1000. / Self::MIN_HZ;
     // A 50 FPS floor leaves 20 ms including scheduling and input work.
     const MAX_DRAW_MS: f64 = 19.5;
+    // A replay can spend a little over a refresh interval on scheduling
+    // jitter, but shouldn't settle for the native pane's 50 Hz floor.
+    const REPLAY_MS: f64 = 1000. / Self::TARGET_HZ as f64 + 0.5;
     const MIN_PIXELS: f64 = 800. * 600.;
     const COST_MARGIN: f64 = 1.04;
     // Half size on a wide pane still holds at least an 800×600 image's
@@ -343,6 +346,8 @@ impl LiveBudget {
     }
 
     fn adapt(&mut self, mean: f64) {
+        let limit = if self.replay { Self::REPLAY_MS } else { Self::MAX_DRAW_MS };
+        let quick = if self.replay { 17. } else { 18. };
         if let Some(mut stable) = self.settled {
             if self.probe {
                 self.probe = false;
@@ -357,14 +362,14 @@ impl LiveBudget {
             }
             // A lighter scene may still miss 50 Hz. An immediate trial
             // would have zero spare time and reverse after a single draw.
-            if mean < 0.8 * stable.cost && mean > Self::MAX_DRAW_MS {
+            if mean < 0.8 * stable.cost && mean > limit {
                 self.healthy = 0;
                 self.settled = Some(Settled { cost: mean, ceiling: mean * Self::COST_MARGIN, recheck: true });
                 return;
             }
             // Stay at the measured compromise until load changes. Allow
             // small timing fluctuations without reallocating attachments.
-            if mean >= 18. && (0.8 * stable.cost..=1.15 * stable.cost).contains(&mean) {
+            if mean >= quick && (0.8 * stable.cost..=1.15 * stable.cost).contains(&mean) {
                 if stable.recheck && self.level > self.top && mean < stable.ceiling {
                     self.healthy += 1;
                     if self.healthy >= 8 {
@@ -377,17 +382,17 @@ impl LiveBudget {
             }
             self.settled = None;
             self.healthy = 0;
-            if mean >= 18. && mean < stable.cost && self.level > self.top {
+            if mean >= quick && mean < stable.cost && self.level > self.top {
                 self.level -= 1;
                 self.retry[self.level].before_probe = mean;
                 self.probe = true;
                 return;
             }
         }
-        if self.probe && mean <= Self::MAX_DRAW_MS {
+        if self.probe && mean <= limit {
             self.retry[self.level] = Retry::default();
         }
-        if mean > Self::MAX_DRAW_MS {
+        if mean > limit {
             self.healthy = 0;
             self.quick = 0;
             // Failed trials can last just one draw. Don't let that sample
@@ -417,7 +422,7 @@ impl LiveBudget {
         } else if self.level > self.top {
             self.cost.fill(f64::INFINITY);
             self.healthy += 1;
-            self.quick = if mean < 18. { self.quick + 1 } else { 0 };
+            self.quick = if mean < quick { self.quick + 1 } else { 0 };
             // A transient load can leave us one step down near 50 Hz.
             // Try the higher setting once after a longer stable stretch.
             // If it misses, require actual headroom before probing again.

@@ -41,16 +41,22 @@ Serve a build with `npm run preview`, then play a recording in Car mode at full 
 
 ```sh
 node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15
+node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 --hybrid --hz=120
+node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 --hybrid --realtime
 ```
 
-- Reports main-thread time per frame, frames over 8 and 16.7 ms, WebGL calls, draws and uploads. Playback uses a virtual 60 Hz clock, so runs on one machine compare frame for frame. The numbers are the start and length in seconds.
-- `mapTiles` must not be 0: without network access the map costs nothing. GPU time is not included.
+- The two numbers are the start and length in seconds. Each run uses a 360 × 560 portrait viewport and pins the detail level. Use `--fast` to test Fast rendering.
+- By default the script clocks main-thread animation callbacks at a virtual 60 Hz. `--hz=N` simulates another refresh rate. The script counts WebGL calls, draws, vertex or index counts including instances, and uploads per callback, then drops those calls. Compare `frames` with `callbacks` to spot skipped draws. Virtual playback measures CPU work only.
+- `--realtime` runs the WebGL calls and reports the renderer, FPS and intervals between browser frames containing draws. This includes stalls between frames. It cannot measure the final display scanout. SwiftShader runs on the CPU. Check [the playback overlay](replay.md#check-playback-performance) on the target hardware too.
+- At 60 Hz each frame has 16.67 ms. At 90 Hz it has 11.11 ms and at 120 Hz, 8.33 ms. Compare `p95Ms` and `p99Ms` with the interval for the target display. The `over8Ms` and `over16Ms` counters always use 8 ms and 16.67 ms.
+- Check that `mapTiles` is positive. Without network access the map costs nothing. Compare the same clip, mode and renderer across runs and check that similar amounts of scenery loaded.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
 
 ## Keep frames short
 
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames.
+- [Read ahead](../viewer/src/analysis/read_ahead.rs) one scan channel per idle frame. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. WebGL has no base instance either, so drawing one instance at a time sets every vertex attribute again: find the data by vertex index instead (`Leaf` in aerial.wgsl).
 - Work at every GPS fix must not grow with the length of the drive.

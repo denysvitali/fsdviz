@@ -1,8 +1,7 @@
 //! Paint quads along the fitted lane curves: shared edges at the joints,
 //! dashes cut across the line, and a dash rhythm shared by all fits.
 use super::lane_fit::{lines, Curve, Look, Node, STEP};
-use super::lane_history::Fitted;
-use super::markings::{cycle_lanes, Paint, Stroke, Style, CYCLE_LINE};
+use super::markings::{fitted_cycle_lanes, Paint, Stroke, Style, CYCLE_LINE};
 use super::road_paint::PaintRules;
 
 /// Drawn wider than the 12-15 cm of real paint so it still reads on a phone.
@@ -41,11 +40,11 @@ struct End {
     alpha: f64,
 }
 
-/// Quads for every curve of `fitted`.
-pub fn paint(fitted: &Fitted, set: &Setting) -> Vec<Stroke> {
-    let bikes = bike_runs(&fitted.curves, set);
+/// Quads for the fitted curves. No spatial index is needed after clipping.
+pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
+    let bikes = bike_runs(curves, set);
     let mut out = vec![];
-    for (curve, bike) in fitted.curves.iter().zip(bikes) {
+    for (curve, bike) in curves.iter().zip(bikes) {
         let look = |i: usize| {
             let Look { style, yellow } = curve[i].look;
             if bike {
@@ -128,16 +127,22 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
     }
 }
 
-/// Curves that read as Swiss cycle lanes along most of their length.
+/// Vote only where this band draws paint. The rest of a curve can
+/// extend past the kerb raster or across a completely different street.
 fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
     let Some(area) = set.area.filter(|_| set.rules.yellow_cycle_lanes && !set.motorway) else { return vec![false; curves.len()] };
-    let segments: Vec<_> = curves.iter().flat_map(lines).collect();
-    let flags = cycle_lanes(&segments, area, None);
-    let mut at = 0;
-    curves.iter().map(|c| {
-        let own = &flags[at..at + c.len() - 1];
-        at += own.len();
-        own.iter().filter(|&&f| f != 0).count() * 2 > own.len()
+    let mut segments = vec![];
+    let ranges: Vec<_> = curves.iter().map(|c| {
+        let start = segments.len();
+        segments.extend(lines(c).zip(c.windows(2)).filter_map(|(line, w)| {
+            (w[0].alpha.max(w[1].alpha) >= 0.5).then_some(line)
+        }));
+        start..segments.len()
+    }).collect();
+    let flags = fitted_cycle_lanes(&segments, area);
+    ranges.into_iter().map(|range| {
+        let own = &flags[range];
+        own.len() >= 3 && own.iter().filter(|&&f| f != 0).count() * 2 > own.len()
     }).collect()
 }
 
@@ -176,7 +181,7 @@ mod tests {
             let curve = line(9.0 + 0.17 * step as f64, 100, 1.8, DASHED);
             let back: Curve = curve.iter().rev().map(|n| Node { dir: n.dir.map(|v| -v), ..*n }).collect();
             for (curve, reversed) in [(curve, false), (back, true)] {
-                let now = spans(&paint(&Fitted::new(vec![curve]), &set(meters)), meters);
+                let now = spans(&paint(&[curve], &set(meters)), meters);
                 for s in &now[1..now.len() - 1] {
                     assert!(((s[1] - s[0]).abs() - 3.0).abs() < 1e-6);
                     let start = if reversed { s[1] } else { s[0] };
@@ -188,14 +193,34 @@ mod tests {
 
     #[test]
     fn a_line_that_starts_ahead_joins_the_same_rhythm() {
-        let far = spans(&paint(&Fitted::new(vec![line(-31.3, 80, 1.8, DASHED)]), &set(50.0)), 50.0);
+        let far = spans(&paint(&[line(-31.3, 80, 1.8, DASHED)], &set(50.0)), 50.0);
         assert!((far[1][0] / 9.0 - (far[1][0] / 9.0).round()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clipped_tails_cannot_outvote_the_local_cycle_lane() {
+        use crate::analysis::terrain::{COL, COUNT, ROW, SCALE, WIDTH};
+        let mut area = vec![0; COUNT];
+        for (y, row) in area.chunks_mut(WIDTH).enumerate() {
+            if (y as f64 - ROW).abs() < 9. * SCALE {
+                row[(COL + 3. * SCALE) as usize..].fill(200);
+            }
+        }
+        let mut c = line(35., 110, 1.5, DASHED);
+        for n in &mut c {
+            if n.p[1].abs() > 6. { n.alpha = 0.; }
+        }
+        let mut setting = set(0.);
+        setting.rules.yellow_cycle_lanes = true;
+        setting.area = Some(&area);
+        let centre = line(6., 13, -1.8, DASHED);
+        assert_eq!(bike_runs(&[c, centre], &setting), [true, false]);
     }
 
     #[test]
     fn joints_share_an_edge() {
         let solid = Look { style: Style { dash: 0.0, gap: 0.0, width: 0.13 }, yellow: false };
-        let pieces = paint(&Fitted::new(vec![line(0.0, 60, 1.8, solid)]), &set(0.0));
+        let pieces = paint(&[line(0.0, 60, 1.8, solid)], &set(0.0));
         assert_eq!(pieces.len(), 59);
         for w in pieces.windows(2) {
             assert_eq!((w[0].b, w[0].normals[1]), (w[1].a, w[1].normals[0]));
