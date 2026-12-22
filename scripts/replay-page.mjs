@@ -74,7 +74,7 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
     page.setDefaultTimeout(180000);
     // Cached tiles can cover several adjacent frames. Reject a mixed run
     // and never print request URLs, which include the key and session.
-    let failure;
+    let failure, rendering;
     const stats = { tiles: 0, overtureRanges: 0 };
     let satelliteSession = false;
     if (o.google) {
@@ -99,10 +99,10 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
       failure ??= e;
     });
     page.on("console", (line) => {
-      if (failure || !["warning", "error"].includes(line.type())) return;
+      if (rendering || !["warning", "error"].includes(line.type())) return;
       if (line.text().includes("panicked at")) console.error(line.text().slice(0, 600));
       if (/^wgpu error|Error while parsing WGSL|GPUValidationError|\[Invalid (ShaderModule|RenderPipeline|CommandBuffer)/.test(line.text()))
-        failure = Error(line.text());
+        rendering = Error(line.text());
     });
     if (init) await page.addInitScript(init);
     // Car mode keeps its top live detail (`?pin-detail`): SwiftShader frames
@@ -120,7 +120,11 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
     return {
       browser, page, scene, stats,
       check() {
-        if (failure) throw failure;
+        if (failure ?? rendering) throw failure ?? rendering;
+      },
+      /** Drops renderer errors so far, but never a crash of the page. */
+      forgive() {
+        rendering = undefined;
       },
     };
   } catch (e) {

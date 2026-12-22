@@ -9,7 +9,7 @@ import { openReplay, options, seek } from "./replay-page.mjs";
 const args = process.argv.slice(2);
 const [url, recording] = args.filter((a) => !a.startsWith("--"));
 if (!url || !recording) throw Error("Expected http://localhost:4173/ recording.fsdv2 [--auto]");
-const { browser, page, scene, check } = await openReplay(url, recording, options(args));
+const { browser, page, scene, check, forgive } = await openReplay(url, recording, options(args));
 try {
   await seek(page, 30);
   await page.locator(".rp-play").evaluate((b) => b.click());
@@ -17,9 +17,12 @@ try {
   await plays(30.2);
   await scene.evaluate((canvas) => { canvas.dataset.lost = "true"; });
   const cdp = await browser.newBrowserCDPSession();
+  check();
   await cdp.send("Browser.crashGpuProcess");
   await page.waitForSelector('canvas[aria-label="Recorded driving scene"]:not([data-lost])', { timeout: 20000 });
   await page.waitForFunction(() => !document.querySelector(".rp-loading"), null, { timeout: 60000 });
+  // The crash itself may interrupt WebGL2 calls. Later errors count.
+  forgive();
   const at = Number(await page.getByLabel("Replay time").inputValue());
   if (at < 30.2) throw Error(`Playback went back to ${at}s`);
   await plays(at + 0.5);
