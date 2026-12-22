@@ -1,8 +1,9 @@
-// Command streetview prints a keyless Google Maps link or fetches one Street View tile.
+// Command streetview prints a Maps link or downloads a Street View tile or grid without a key.
 package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"html"
@@ -25,7 +26,7 @@ func main() {
 	pitch := flag.Int("pitch", 0, "camera elevation in degrees")
 	fov := flag.Int("fov", 90, "horizontal field of view in degrees")
 	open := flag.Bool("open", false, "open the raw tile or coordinate view in the default browser")
-	grid := flag.Bool("html", false, "print a browser tile grid (requires -pano, zoom 1–3)")
+	grid := flag.Bool("html", false, "download tiles and print a self-contained HTML grid (requires -pano, zoom 1–3)")
 	out := flag.String("tile", "", "save a raw JPEG tile to a new file (requires -pano)")
 	x := flag.Int("x", 0, "tile column")
 	y := flag.Int("y", 0, "tile row")
@@ -78,17 +79,23 @@ func main() {
 		if *out != "" || *zoom < 1 || *zoom > 3 {
 			fail("-html requires zoom 1..3 and no -tile")
 		}
-		fmt.Printf(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+		var page strings.Builder
+		fmt.Fprintf(&page, `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Street View tiles</title>
 <style>body{background:#17191b;color:white;font:16px system-ui}a{color:#91cbff}main{display:grid;grid-template-columns:repeat(%d,minmax(0,1fr))}img{display:block;width:100%%;aspect-ratio:1}</style>
 <p><a href="%s">Open in Google Maps</a> · Select a tile to open it directly.</p><main>`, cols, html.EscapeString(maps))
 		for row := 0; row < rows; row++ {
 			for col := 0; col < cols; col++ {
-				u := html.EscapeString(tileURL(*pano, col, row, *zoom))
-				fmt.Printf(`<a href="%s"><img src="%s" alt="Tile %d,%d"></a>`, u, u, col, row)
+				u := tileURL(*pano, col, row, *zoom)
+				data, err := fetchTile(u)
+				if err != nil {
+					fail(fmt.Errorf("tile %d,%d: %w", col, row, err))
+				}
+				fmt.Fprintf(&page, `<a href="%s"><img src="data:image/jpeg;base64,%s" alt="Tile %d,%d"></a>`,
+					html.EscapeString(u), base64.StdEncoding.EncodeToString(data), col, row)
 			}
 		}
-		fmt.Println("</main>")
+		fmt.Println(page.String(), "</main>")
 		return
 	}
 	if *x < 0 || *y < 0 || *x >= cols || *y >= rows {
@@ -135,26 +142,41 @@ func fail(err any) {
 	os.Exit(1)
 }
 
-func download(endpoint, path string) error {
-	client := http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Get(endpoint)
+func fetchTile(endpoint string) ([]byte, error) {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	// Street View rejects Go's default User-Agent with HTTP 403.
+	req.Header.Set("User-Agent", "fsdviz/1.0")
+	req.Header.Set("Accept", "image/jpeg")
+	client := http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("tile request returned %s. Open the Maps link above for interactive viewing", resp.Status)
+		return nil, fmt.Errorf("tile request returned %s", resp.Status)
 	}
 	const limit = 4 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
 	if len(data) > limit || err != nil || cfg.Width > 512 || cfg.Height > 512 {
-		return fmt.Errorf("unexpected tile size or format")
+		return nil, fmt.Errorf("unexpected tile size or format")
 	}
 	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func download(endpoint, path string) error {
+	data, err := fetchTile(endpoint)
+	if err != nil {
 		return err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)

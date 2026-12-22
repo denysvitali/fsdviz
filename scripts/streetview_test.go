@@ -24,6 +24,11 @@ func TestDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() != "fsdviz/1.0" || r.Header.Get("Accept") != "image/jpeg" {
+			t.Errorf("unexpected tile request headers: %v", r.Header)
+			http.Error(w, "denied", http.StatusForbidden)
+			return
+		}
 		switch r.URL.Path {
 		case "/denied":
 			http.Error(w, "denied", 403)

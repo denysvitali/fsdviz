@@ -34,7 +34,9 @@ go run scripts/streetview.go -pano "$PANO" -x 0 -y 0 -zoom 2 -tile /tmp/tile.jpg
 go test scripts/streetview*.go
 ```
 
-Set `PANO` to the `panoid` from a Street View tile URL. Use `-open` to navigate directly to the tile in your default browser, where you can save the image. Open the HTML locally for a raw tile grid. Click any tile to view it directly. Camera flags apply only to Maps links. The undocumented tile endpoint can return 403 even for a working panorama. No API key is used. Keep imagery and generated pages outside the repo.
+Set `PANO` to the `panoid` from a Street View tile URL. Use `-tile` to download a JPEG to a new file without an API key. The downloader identifies itself as `fsdviz/1.0` because the undocumented endpoint can reject Go's default user agent with HTTP 403.
+
+`-html` downloads the grid (eight tiles at the default zoom) and embeds the JPEGs for offline comparison. The links in the grid and `-open` load the original tile URLs in your browser. Camera flags apply only to Maps links. Keep imagery and generated pages outside the repo.
 
 ## Replay timing
 
