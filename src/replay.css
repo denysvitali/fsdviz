@@ -110,6 +110,8 @@
 .rp-layers>div {display:flex;align-items:center;gap:6px;color:#162337}
 .rp-layers button {font-size:12px;background:transparent;padding:5px;color:#1466e9}
 .rp-layers b {margin-right:auto}
+.rp-row {display:flex;flex-wrap:wrap;align-items:center;gap:4px}
+.rp-row input[type=number] {width:7em}
 .rp-controls {padding:0 14px 6px}
 .rp-controls .rp-layer-title {position:sticky;top:0;z-index:1;min-height:46px;background:#fcfdff}
 .rp-layer-title b {font-size:16px;letter-spacing:-.35px}

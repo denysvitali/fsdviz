@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 
-/** Synthetic recordings only: see the generators in viewer/src/log/decode. */
+/** Synthetic recordings only: see scripts/zurich.mjs. */
 const RECORDINGS = new Set(["zurich.fsdv2", "speed.fsdv2"]);
 const RULES = [
   ["Google API key", /AIza[0-9A-Za-z_-]{35}/],

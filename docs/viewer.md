@@ -7,12 +7,12 @@ mise exec -- npm run dev
 ```
 
 - Checks: the commands in [`site.yml`](../.github/workflows/site.yml), with `mise exec --`.
-- `viewer/` with `--features native` also builds `fsd-apviz`, the car's own renderer.
+- `viewer/` with `--features native` also builds `fsd-apviz`, the car's own renderer. [Car build](car.md).
 
 ## Models
 
 - The website ships only the generic models from [`scripts/models.mjs`](../scripts/models.mjs) (`npm run models`). Lamps, wheels and hinges sit where the renderer expects them.
-- [`render/assets.rs`](../viewer/src/render/assets.rs) asks the host for models by name through `__FSDVIZ_MODEL__`. Mounted with `firmware: true`, it asks for the car's own set, which the host reads from `/usr/tesla/UI/assets/ap_visualization.zip` on the car. The native renderer gets the same models on stdin. Never add those files here.
+- [`render/assets.rs`](../viewer/src/render/assets.rs) asks the host for models by name through `__FSDVIZ_MODEL__`. With `firmware: true` it asks for the car's own set, which the host reads from `/usr/tesla/UI/assets/ap_visualization.zip` on the car. The native renderer gets the same models on stdin. Never add those files here.
 - **Use my own 3D model** ([`render/garage.rs`](../viewer/src/render/garage.rs)) — a visitor's `.glb`, up to 64 MB, kept in IndexedDB because local storage holds about 5 MB. It is scaled and turned to fit. Nodes named `Wheel_LF`, `Door_LF_Spatial` and so on move.
 - `FSDVIZ_FIRMWARE_MODELS=<dir> cargo test -- --ignored firmware` checks the renderer against real firmware models.
 
@@ -44,7 +44,7 @@ mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ public/exampl
 
 - `--view` — camera (default `Car`). `--phone` — portrait, at 2× unless `--scale=1` asks for a quick draft. `--full` — full detail. `--auto` — automatic graphics API. `--idle` — play until Car mode's overlays fade (`ui/chrome.rs`).
 - Compare the same timestamps in **3D map** (default), `--hybrid` and `--satellite` with separate output directories.
-- `--google` needs a build with a key. It waits for imagery and requires successful Google Maps satellite tiles. Any SWISSIMAGE or Esri imagery fails the run. Nearby frames can reuse tiles. With `--full`, check the Overture range count too. It should increase in mapped cities. Verify the buildings visually because the count includes directory reads.
+- `--google` takes a key from the environment variable `FSDVIZ_GOOGLE_TILES_KEY`. It waits for imagery and requires successful Google Maps satellite tiles. Any SWISSIMAGE or Esri imagery fails the run. Nearby frames can reuse tiles. With `--full`, check the Overture range count too. It should increase in mapped cities. Verify the buildings visually because the count includes directory reads.
 - Car mode keeps its top live detail (`?pin-detail`). Without it, slow SwiftShader frames drop resolution.
 
 ## Video
@@ -103,4 +103,4 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - Real buildings and aerial imagery — [sources and credits](scenery.md).
 - [Poly Haven textures (CC0)](https://polyhaven.com/license): [Golden Gate Hills](https://polyhaven.com/a/golden_gate_hills) by Dimitrios Savva and Jarod Guest, [Kiara 8 Sunset](https://polyhaven.com/a/kiara_8_sunset) and [Kloppenheim 06](https://polyhaven.com/a/kloppenheim_06) by Greg Zaal, [Asphalt 02](https://polyhaven.com/a/asphalt_02) by Rob Tuytel, [Grass Ground](https://polyhaven.com/a/grass_ground) and [Leafy Grass](https://polyhaven.com/a/leafy_grass) by Charlotte Baglioni.
 
-[Replay](replay.md)
+[Replay](replay.md) · [Performance](performance.md)

@@ -6,7 +6,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 
 - Recordings of real drives, their names, dates or places. Demos and tests are synthetic, in central Zurich.
 - Links to private drive folders.
-- API keys. `FSDVIZ_GOOGLE_TILES_KEY` is for private builds only, never for this repository's CI.
+- API keys. A host passes its own at runtime (`__FSDVIZ_GOOGLE_KEY__`).
 - Tesla assets. Models come from `scripts/models.mjs`. The car's host supplies its own.
 
 `npm run check:private` enforces this in CI. Extend it rather than working around it.
@@ -15,6 +15,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 
 - `viewer/` — Rust crate: `log` (decoding), `analysis`, `scenery` (map tiles), `render` (wgpu), `ui` (Leptos). `--features native` builds the car's `fsd-apviz`.
 - `src/` — the web page around it. `scripts/` — wasm build, generators, screenshots.
+- `scripts/car.mjs` — the build the car embeds, released by pushing a `v*` tag (docs/car.md).
 - `assets/models`, `public/examples` — generated: `npm run models`, `npm run demo`.
 - `docs/` — start at `docs/viewer.md`.
 

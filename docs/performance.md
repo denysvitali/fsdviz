@@ -1,0 +1,58 @@
+# Performance
+
+## Profile live input on a workstation
+
+From `viewer/`, point `FSDVIZ_FSDLOG` at a recording outside the repo.
+
+```sh
+FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib --features native \
+  --config 'profile.test.package.ruzstd.opt-level=3' \
+  --config 'profile.test.package.crc32fast.opt-level=3' \
+  --config 'profile.test.package.fsd-viewer.opt-level=3' \
+  benchmark_live_cpu -- --ignored --nocapture
+```
+
+- Compare three runs per clip. The test feeds 4 ms batches into the rolling live window and samples up to 1,800 frames at 60 Hz.
+- Decode includes record checksums and window rollover. File reads and archive decompression are excluded.
+- Layer timings cover poses, traffic, parking reconstruction and held landmarks. Counts total bodies, signs and obstacles across frames. Heap samples cover the current log every 30 frames.
+- Use `live_window_parity` in place of `benchmark_live_cpu` on short clips to check rollover against full replay.
+
+## Profile replay on a workstation
+
+From `viewer/`, use a local recording outside the repo.
+
+```sh
+FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib \
+  --config 'profile.test.package."*".opt-level=3' \
+  --config 'profile.test.package.fsd-viewer.opt-level=3' \
+  benchmark_streaming_timeline -- --ignored --nocapture
+```
+
+- Compare medians on the same file and machine. Decode excludes file reads. The benchmark refreshes the timeline after each 256 KiB read that adds records.
+- Traffic time covers track smoothing, wheel travel and body selection at each recorded packet. For GPU timings use [browser replay](viewer.md#screenshots).
+- `laid_cost` in place of `benchmark_streaming_timeline` times laying the road for every frame of a whole replay, best of five runs. WebAssembly takes about twice as long.
+- The streaming reader reuses its Zstd decoder and borrows records from each expanded block. The block CRC covers every record, so record CRCs are only checked on live input and on packets read again from the file.
+- Optimize every dependency as shown. With only `ruzstd` and the viewer optimized, a recording full of parking scans measured 21 s instead of 4 s.
+- Journey highlights and light intervals resume from their last samples. The speed chart reuses group peaks only when the entire group fits one bin.
+
+## Measure browser frames
+
+Serve a build with `npm run preview`, then play a recording in Car mode at full detail.
+
+```sh
+node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15
+```
+
+- Reports main-thread time per frame, frames over 8 and 16.7 ms, WebGL calls, draws and uploads. Playback uses a virtual 60 Hz clock, so runs on one machine compare frame for frame. The numbers are the start and length in seconds.
+- `mapTiles` must not be 0: without network access the map costs nothing. GPU time is not included.
+- Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
+- `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
+
+## Keep frames short
+
+- Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames.
+- Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
+- Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. WebGL has no base instance either, so drawing one instance at a time sets every vertex attribute again: find the data by vertex index instead (`Leaf` in aerial.wgsl).
+- Work at every GPS fix must not grow with the length of the drive.
+
+[Viewer](viewer.md)

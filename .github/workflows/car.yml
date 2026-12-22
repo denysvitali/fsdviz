@@ -1,0 +1,59 @@
+# The build the car embeds (docs/car.md). Pushing a tag such as v1.2.0 releases it.
+name: Car build
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    # The renderer needs this system's glibc or older: don't raise it without
+    # checking the car.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache here: a release comes from this commit alone.
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+      - run: npm run check:private
+      - run: cargo test --locked --features native
+        working-directory: viewer
+      - run: npm ci --ignore-scripts
+      - run: npm run wasm
+      - run: npm run build:car
+      - run: npm run check:private -- dist-car/files
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: car
+          path: dist-car/fsdviz-car.tar.gz
+          if-no-files-found: error
+          retention-days: 5
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: car
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha256sum fsdviz-car.tar.gz | tee fsdviz-car.tar.gz.sha256
+          gh release create "$TAG" fsdviz-car.tar.gz fsdviz-car.tar.gz.sha256 --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --generate-notes

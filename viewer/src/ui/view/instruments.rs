@@ -81,7 +81,7 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
                     <div class="rp-steer">
                         <div class="rp-wheel">
                             {arrow(Indicator::Left, icons::ARROW_BIG_LEFT_FILLED)}
-                            <Icon icon=icons::STEERING_WHEEL size=31 stroke=1.7 {..} style=move || format!("transform: rotate({}deg);", m().steering) />
+                            <Icon icon=icons::STEERING_WHEEL size=31 stroke=1.7 {..} style:transform=move || format!("rotate({}deg)", m().steering) />
                             {arrow(Indicator::Right, icons::ARROW_BIG_RIGHT_FILLED)}
                         </div>
                         <b>{move || steering(f64::from(m().steering))}</b>

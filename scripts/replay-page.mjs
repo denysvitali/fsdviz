@@ -104,6 +104,11 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
       if (/^wgpu error|Error while parsing WGSL|GPUValidationError|\[Invalid (ShaderModule|RenderPipeline|CommandBuffer)/.test(line.text()))
         rendering = Error(line.text());
     });
+    if (o.google) {
+      const key = process.env.FSDVIZ_GOOGLE_TILES_KEY;
+      if (!key) throw Error("--google needs a key in FSDVIZ_GOOGLE_TILES_KEY");
+      await page.addInitScript((key) => { globalThis.__FSDVIZ_GOOGLE_KEY__ = key; }, key);
+    }
     if (init) await page.addInitScript(init);
     // Car mode keeps its top live detail (`?pin-detail`): SwiftShader frames
     // would otherwise make its adaptive budget drop real scenery and shadows.

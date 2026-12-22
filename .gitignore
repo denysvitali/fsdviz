@@ -1,5 +1,6 @@
 node_modules/
 /dist/
+/dist-car/
 # Recordings hold locations. Only the synthetic ones are tracked.
 *.fsdv2
 *.fsdlog

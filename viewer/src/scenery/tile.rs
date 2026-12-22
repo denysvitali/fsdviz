@@ -106,13 +106,6 @@ pub const SWISSIMAGE: &str = "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swiss
 pub const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 /// Google Map Tiles API (docs/scenery.md § Google).
 pub const GOOGLE: &str = "https://tile.googleapis.com";
-/// A Map Tiles API key baked in by a private build (`FSDVIZ_GOOGLE_TILES_KEY`
-/// at compile time), "" for none. Never set it for the public site and never
-/// commit one: whatever is baked in can be read by every visitor.
-pub const GOOGLE_TILES_KEY: &str = match option_env!("FSDVIZ_GOOGLE_TILES_KEY") {
-    Some(key) => key,
-    None => "",
-};
 const ESRI_PLACEHOLDER: u64 = 0x938a_e222_2ce6_a3c5;
 /// Largest TileJSON document read (it is ~20 KiB).
 pub const MAX_TILEJSON: usize = 1 << 20;

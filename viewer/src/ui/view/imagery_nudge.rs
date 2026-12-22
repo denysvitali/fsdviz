@@ -48,9 +48,8 @@ pub fn ImageryNudge(s: State) -> impl IntoView {
             apply(Nudge { right: n.right + right, forward: n.forward + forward, yaw: n.yaw + yaw }.bounded());
         }
     };
-    let row = "display:flex;flex-wrap:wrap;align-items:center;gap:2px";
     view! {
-        <div role="group" aria-label="Imagery offset" style=row>
+        <div role="group" aria-label="Imagery offset" class="rp-row">
             <small>"Offset"</small>
             <button title="Move imagery left" aria-label="Move imagery left" on:click=step(-STEP, 0.0, 0.0)>"←"</button>
             <button title="Move imagery right" aria-label="Move imagery right" on:click=step(STEP, 0.0, 0.0)>"→"</button>

@@ -36,15 +36,16 @@ fn value(label: &str, data: Value) -> AnyView {
         Value::F32(v) if !v.is_empty() && label.starts_with("Scores ") => {
             let size = v.len() / 7;
             return view! {
-                <div class="ape-scores" style=format!("grid-template-columns: repeat({size}, 1fr);")>
+                <div class="ape-scores" style:grid-template-columns=format!("repeat({size}, 1fr)")>
                     {v.iter()
                         .map(|&s| {
-                            let style = format!(
-                                "background-color: rgba(28,105,222,{}); color: {};",
-                                0.06 + 0.78 * f64::from(s),
-                                if s > 0.55 { "white" } else { "#263b52" },
-                            );
-                            view! { <span title=reading(f64::from(s)) style=style>{format!("{:.1}%", 100.0 * s)}</span> }
+                            let background = format!("rgba(28,105,222,{})", 0.06 + 0.78 * f64::from(s));
+                            let color = if s > 0.55 { "white" } else { "#263b52" };
+                            view! {
+                                <span title=reading(f64::from(s)) style:background-color=background style:color=color>
+                                    {format!("{:.1}%", 100.0 * s)}
+                                </span>
+                            }
                         })
                         .collect_view()}
                 </div>

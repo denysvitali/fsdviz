@@ -156,7 +156,7 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 Optional, with the visitor's own [Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) key. The website has none built in. [`scenery/google.rs`](../viewer/src/scenery/google.rs).
 
 - **Layers → Aerial imagery → Google API key**: kept in local storage, sent only to `tile.googleapis.com`, shown again by its last four characters. **Clear** removes it.
-- `FSDVIZ_GOOGLE_TILES_KEY` at build time puts a key in the bundle, for the car's private build. Anyone with the bundle can read it: never set it for the website. `npm run check:private -- dist` fails on one.
+- A host can supply a key by setting `__FSDVIZ_GOOGLE_KEY__` before it starts the viewer, as the car's dashboard does. The visitor's own wins. None is ever compiled in.
 - Without a usable key, over the daily cap or refused: SWISSIMAGE, then Esri.
 - One session per key, renewed an hour before it expires and after a 400. 401 and 403 switch Google off for 15 min. 429 and unreachable sessions for 1 min, doubling to 30.
 - Daily cap: tiles per UTC day, default 5 000. Set a quota in the Google console too.

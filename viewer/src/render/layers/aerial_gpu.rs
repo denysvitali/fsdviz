@@ -889,7 +889,7 @@ mod snap_replay {
     use super::*;
     use crate::analysis::geo::Registration;
     use crate::analysis::pose::{display_pose, poses_at};
-    use crate::scenery::tile::{around, google_tile_url, imagery_source, GOOGLE_TILES_KEY};
+    use crate::scenery::tile::{around, google_tile_url, imagery_source};
     use crate::scenery::Google;
 
     fn recording() -> crate::log::model::Log {
@@ -932,7 +932,7 @@ mod snap_replay {
                 let path = dir.join(format!("{source:?}-{}-{}-{}.jpg", tile.z, tile.x, tile.y));
                 let Ok(bytes) = std::fs::read(&path) else {
                     let url = match &session {
-                        Some(s) => google_tile_url(tile, s, GOOGLE_TILES_KEY),
+                        Some(s) => google_tile_url(tile, s, &std::env::var("FSDVIZ_GOOGLE_TILES_KEY").unwrap()),
                         None => source.url(tile, None).unwrap(),
                     };
                     need += &format!("{url} {}\n", path.display());

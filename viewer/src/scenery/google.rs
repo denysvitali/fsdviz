@@ -4,7 +4,7 @@
 //! The AP pane's key never reaches the renderer: the Go controller holds
 //! it and answers Google tiles itself.
 use super::cache::Fetched;
-use super::tile::{google_key_ok, google_token_ok, Google, GOOGLE_TILES_KEY};
+use super::tile::{google_key_ok, google_token_ok, Google};
 use std::cell::RefCell;
 
 /// Tiles requested per day (UTC) before falling back to the free sources.
@@ -41,13 +41,13 @@ pub struct Settings {
     /// The user's own key; "" uses `builtin`.
     pub key: String,
     pub cap: u32,
-    /// [`GOOGLE_TILES_KEY`] (tests pass their own).
+    /// The host's key ([`storage::host_key`]), "" on the website.
     pub builtin: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { key: String::new(), cap: DEFAULT_CAP, builtin: GOOGLE_TILES_KEY.to_string() }
+        Settings { key: String::new(), cap: DEFAULT_CAP, builtin: storage::host_key() }
     }
 }
 
@@ -341,6 +341,12 @@ pub mod storage {
     const SETTINGS: &str = "tc-google-tiles";
     const USAGE: &str = "tc-google-usage";
 
+    /// A key the page around the viewer supplies, as the car's dashboard
+    /// does. None is ever compiled in: the bundle is public.
+    pub fn host_key() -> String {
+        js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_GOOGLE_KEY__".into()).ok().and_then(|v| v.as_string()).unwrap_or_default()
+    }
+
     fn store() -> Option<web_sys::Storage> {
         web_sys::window()?.local_storage().ok().flatten()
     }
@@ -393,6 +399,9 @@ pub mod storage {
 pub mod storage {
     //! The AP pane has no settings: the controller holds the key.
     use super::Settings;
+    pub fn host_key() -> String {
+        String::new()
+    }
     pub fn load() -> Settings {
         Settings::default()
     }

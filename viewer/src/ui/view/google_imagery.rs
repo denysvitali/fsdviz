@@ -27,7 +27,6 @@ pub fn GoogleImagery() -> impl IntoView {
             apply(&|s| s.key.clone_from(&key));
         }
     };
-    let row = "display:flex;flex-wrap:wrap;align-items:center;gap:4px";
     let in_use = move || {
         settings.with(|s| match s.active() {
             Some((key, origin)) => format!("{} {}", origin.label(), last4(key)),
@@ -44,7 +43,7 @@ pub fn GoogleImagery() -> impl IntoView {
         }
     };
     view! {
-        <div role="group" aria-label="Google API key" style=row>
+        <div role="group" aria-label="Google API key" class="rp-row">
             <input type="password" autocomplete="off" spellcheck="false" aria-label="Google API key"
                 placeholder=move || format!("Google API key ({})", in_use())
                 prop:value=move || draft.get()
@@ -55,10 +54,10 @@ pub fn GoogleImagery() -> impl IntoView {
                     on:click=move |_| apply(&|s| s.key.clear())>"Clear"</button>
             </Show>
         </div>
-        <div role="group" aria-label="Google daily cap" style=row>
+        <div role="group" aria-label="Google daily cap" class="rp-row">
             <label title="Tiles per day (UTC); beyond, the free sources until tomorrow">
                 "Daily cap"
-                <input type="number" min="1" max="1000000" step="100" style="width:7em"
+                <input type="number" min="1" max="1000000" step="100"
                     prop:value=move || settings.with(|s| s.cap.to_string())
                     on:change=move |e| {
                         if let Ok(cap) = event_target_value(&e).trim().parse::<u32>() {
