@@ -293,8 +293,7 @@ async fn decode_with(
     let mut luma = None;
     #[cfg(target_arch = "wasm32")]
     // Chromium can decode a 16-bit PNG (e.g. an exported plate) but
-    // rejects the bitmap at copyExternalImageToTexture, which panics
-    // inside wgpu. Read back only those images. All others stay on GPU.
+    // rejects the bitmap at copyExternalImageToTexture. Read back only those images. All others stay on GPU.
     if keep || (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(24) == Some(&16)) {
         let rgba = rgba8(&image, size.width, size.height).inspect_err(|_| image.close())?;
         write_pixels(queue, &texture, &rgba);
@@ -302,22 +301,7 @@ async fn decode_with(
             luma = Some(crate::scenery::snap::Luma::from_rgba(size.width, size.height, &rgba));
         }
     } else {
-        queue.copy_external_image_to_texture(
-            &wgpu::CopyExternalImageSourceInfo {
-                source: wgpu::ExternalImageSource::ImageBitmap(image.clone()),
-                origin: wgpu::Origin2d::ZERO,
-                flip_y: false,
-            },
-            wgpu::CopyExternalImageDestInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-                color_space: wgpu::PredefinedColorSpace::Srgb,
-                premultiplied_alpha: false,
-            },
-            size,
-        );
+        super::gpu::copy_image(queue, wgpu::ExternalImageSource::ImageBitmap(image.clone()), &texture).inspect_err(|_| image.close())?;
     }
     // WebGL2 performs the copy at the next submit: close the bitmap after.
     mips.generate(device, queue, &texture);

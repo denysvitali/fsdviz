@@ -6,7 +6,7 @@ use crate::render::material::{MaterialParams, Role};
 use crate::render::model::Bound;
 use crate::render::uniforms::{FrameUniform, Instance};
 use glam::{Mat4, Vec2, Vec3};
-use wgpu::util::DeviceExt;
+use crate::render::gpu::filled_buffer;
 
 pub(super) struct Body {
     pub model: ModelId,
@@ -150,9 +150,7 @@ impl Renderer {
         let lit = texture("body signals", self.gpu.view_format, wgpu::TextureUsages::TEXTURE_BINDING);
         let test = texture("body depth test", DEPTH, wgpu::TextureUsages::empty());
         frame.view_proj = (crop(size, rect) * view).to_cols_array_2d();
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("body projection"), contents: bytemuck::bytes_of(&frame), usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let buffer = filled_buffer(device, &self.gpu.queue, "body projection", bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM);
         let frame = frame_group(device, &self.res, &buffer, &self.shadow_view, &self.street_light);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cache body"),
@@ -194,9 +192,7 @@ impl Renderer {
             }
         }
         drop(pass);
-        let quad = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("body rectangle"), contents: bytemuck::bytes_of(&quad(size, rect)), usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let quad = filled_buffer(device, &self.gpu.queue, "body rectangle", bytemuck::bytes_of(&quad(size, rect)), wgpu::BufferUsages::UNIFORM);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("body image"),
             layout: &body.pipeline.get_bind_group_layout(0),

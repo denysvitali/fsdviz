@@ -3,14 +3,15 @@
 //! it reads the same frame uniform, shadow map and finishing as the
 //! models), pipelines against the renderer's target, buffers, canvas
 //! textures and the anchor that places world-fixed content in the scene.
-use crate::render::gpu::DEPTH;
+#[cfg(target_arch = "wasm32")]
+use crate::render::gpu::copy_image;
+use crate::render::gpu::{filled_buffer, DEPTH};
 use crate::render::model::Resources;
 use crate::render::renderer::{Renderer, Target, SHADOW_FORMAT};
 use crate::render::texture::{self, MipGen};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
-use wgpu::util::DeviceExt;
 
 /// The native AP pane never shows recorded light: its shaders drop those
 /// branches at compile time.
@@ -172,27 +173,15 @@ impl Kit {
     }
 
     pub fn uniform<T: bytemuck::Pod>(&self, label: &str, value: &T) -> wgpu::Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::bytes_of(value),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        })
+        filled_buffer(&self.device, &self.queue, label, bytemuck::bytes_of(value), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST)
     }
 
     pub fn vertices<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        })
+        filled_buffer(&self.device, &self.queue, label, bytemuck::cast_slice(data), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST)
     }
 
     pub fn indices<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
-        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some(label),
-            contents: bytemuck::cast_slice(data),
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        })
+        filled_buffer(&self.device, &self.queue, label, bytemuck::cast_slice(data), wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST)
     }
 
     pub fn write<T: bytemuck::Pod>(&self, buffer: &wgpu::Buffer, value: &T) {
@@ -235,22 +224,8 @@ impl Kit {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.queue.copy_external_image_to_texture(
-            &wgpu::CopyExternalImageSourceInfo {
-                source: wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone()),
-                origin: wgpu::Origin2d::ZERO,
-                flip_y: false,
-            },
-            wgpu::CopyExternalImageDestInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-                color_space: wgpu::PredefinedColorSpace::Srgb,
-                premultiplied_alpha: false,
-            },
-            size,
-        );
+        // Refused only on a lost device: the player rebuilds the scene.
+        let _ = copy_image(&self.queue, wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone()), &texture);
         if mips {
             self.mips.generate(&self.device, &self.queue, &texture);
         }

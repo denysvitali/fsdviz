@@ -1,5 +1,9 @@
 //! Device and surface selection for the browser and native EGL viewer.
 #[cfg(target_arch = "wasm32")]
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
 use web_sys::HtmlCanvasElement;
 
 pub struct Gpu {
@@ -21,10 +25,86 @@ pub struct Gpu {
     pub independent_blend: bool,
     /// Samplers honour anisotropy (else aerial imagery biases its mips).
     pub anisotropic: bool,
+    /// The browser took the WebGPU device away (`Gpu::lost`).
+    #[cfg(target_arch = "wasm32")]
+    device_lost: Arc<AtomicBool>,
+    #[cfg(target_arch = "wasm32")]
+    gl: Option<web_sys::WebGl2RenderingContext>,
 }
 
 /// The footprint of Depth24Plus on most GPUs, with guaranteed precision.
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// A buffer holding `contents`. In the browser, not `create_buffer_init`:
+/// on a lost device its mapped buffer throws, which panics inside wgpu.
+pub fn filled_buffer(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    #[cfg(feature = "native")]
+    {
+        use wgpu::util::DeviceExt;
+        let _ = queue;
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Sizes and writes come in whole words.
+        const WORD: usize = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: contents.len().next_multiple_of(WORD) as u64,
+            usage: usage | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (words, rest) = contents.split_at(contents.len() / WORD * WORD);
+        if !words.is_empty() {
+            queue.write_buffer(&buffer, 0, words);
+        }
+        if !rest.is_empty() {
+            let mut last = [0; WORD];
+            last[..rest.len()].copy_from_slice(rest);
+            queue.write_buffer(&buffer, words.len() as u64, &last);
+        }
+        buffer
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    type ImageQueue;
+    #[wasm_bindgen(method, catch, js_name = copyExternalImageToTexture)]
+    fn copy(this: &ImageQueue, source: &js_sys::Object, to: &js_sys::Object, size: &[u32]) -> Result<(), JsValue>;
+}
+
+/// Copies a browser image into `texture`'s first level. wgpu's own call
+/// panics when the browser refuses, as it does once the GPU is lost.
+#[cfg(target_arch = "wasm32")]
+pub fn copy_image(queue: &wgpu::Queue, source: wgpu::ExternalImageSource, texture: &wgpu::Texture) -> Result<(), String> {
+    let size = texture.size();
+    if let (Some(queue), Some(texture)) = (queue.as_webgpu(), texture.as_webgpu()) {
+        let image: &JsValue = match &source {
+            wgpu::ExternalImageSource::ImageBitmap(i) => i.as_ref(),
+            wgpu::ExternalImageSource::HTMLCanvasElement(c) => c.as_ref(),
+            _ => return Err("Unsupported image source".into()),
+        };
+        let object = |key: &str, value: &JsValue| js_sys::Object::from_entries(&js_sys::Array::of1(&js_sys::Array::of2(&key.into(), value)));
+        return object("source", image)
+            .and_then(|from| queue.unchecked_ref::<ImageQueue>().copy(&from, &object("texture", texture.as_ref())?, &[size.width, size.height]))
+            .map_err(|e| format!("{e:?}"));
+    }
+    queue.copy_external_image_to_texture(
+        &wgpu::CopyExternalImageSourceInfo { source, origin: wgpu::Origin2d::ZERO, flip_y: false },
+        wgpu::CopyExternalImageDestInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+            color_space: wgpu::PredefinedColorSpace::Srgb,
+            premultiplied_alpha: false,
+        },
+        size,
+    );
+    Ok(())
+}
 
 impl Gpu {
     #[cfg(target_arch = "wasm32")]
@@ -47,12 +127,20 @@ impl Gpu {
         }) {
             // If the browser disables WebGL2, software WebGPU can still work.
             if let Ok((gl, surface)) = Self::gl_surface(canvas) {
-                return Self::open(gl, surface, width, height).await;
+                return Self::open_gl(gl, surface, canvas).await;
             }
         }
         let adapter = adapter.ok_or("WebGPU and WebGL2 are unavailable in this browser")?;
         let surface = web.create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone())).map_err(|e| e.to_string())?;
         Self::configure(adapter, surface, width, height).await
+    }
+
+    /// Whether the GPU process crashed, the driver reset or the browser
+    /// reclaimed its memory. Nothing drawn since then shows. Only a new
+    /// `Gpu` on a new canvas recovers.
+    #[cfg(target_arch = "wasm32")]
+    pub fn lost(&self) -> bool {
+        self.device_lost.load(Ordering::Relaxed) || self.gl.as_ref().is_some_and(|gl| gl.is_context_lost())
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -72,7 +160,18 @@ impl Gpu {
     #[cfg(target_arch = "wasm32")]
     pub async fn webgl(canvas: &HtmlCanvasElement) -> Result<Gpu, String> {
         let (instance, surface) = Self::gl_surface(canvas)?;
-        Self::open(instance, surface, canvas.width().max(1), canvas.height().max(1)).await
+        Self::open_gl(instance, surface, canvas).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn open_gl(instance: wgpu::Instance, surface: wgpu::Surface<'static>, canvas: &HtmlCanvasElement) -> Result<Gpu, String> {
+        let mut gpu = Self::open(instance, surface, canvas.width().max(1), canvas.height().max(1)).await?;
+        // By default wgpu panics here, unlike on WebGPU. Losing the context
+        // while pipelines are created is such an error.
+        gpu.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| super::warn(format!("wgpu error: {e}"))));
+        // wgpu doesn't report a lost WebGL context.
+        gpu.gl = canvas.get_context("webgl2").ok().flatten().and_then(|c| c.dyn_into().ok());
+        Ok(gpu)
     }
 
     #[cfg(feature = "native")]
@@ -112,6 +211,13 @@ impl Gpu {
             })
             .await
             .map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        let device_lost = {
+            let lost = Arc::new(AtomicBool::new(false));
+            let flag = lost.clone();
+            device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
+            lost
+        };
         let mut config = surface.get_default_config(&adapter, width, height).ok_or("surface unsupported")?;
         // Shaders encode sRGB into a plain unorm canvas, as three.js does on
         // WebGL: an sRGB view of the canvas texture as an MSAA resolve target
@@ -146,6 +252,10 @@ impl Gpu {
             msaa4,
             independent_blend: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND),
             anisotropic: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING),
+            #[cfg(target_arch = "wasm32")]
+            device_lost,
+            #[cfg(target_arch = "wasm32")]
+            gl: None,
         })
     }
 

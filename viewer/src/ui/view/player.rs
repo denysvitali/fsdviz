@@ -125,10 +125,9 @@ pub fn Player(
 
     // GPU and scene. The renderer owns the canvas once started.
     // A WebGPU canvas can't be rebound to a WebGL2 context.
-    let graphics = RwSignal::new(Graphics::Ready);
-    let retry = Memo::new(move |_| graphics.get() == Graphics::WebGl);
-    let primary = NodeRef::<leptos::html::Canvas>::new();
-    let backup = NodeRef::<leptos::html::Canvas>::new();
+    let graphics = RwSignal::new(Graphics::default());
+    let waiting = RwSignal::new(false);
+    let canvas = NodeRef::<leptos::html::Canvas>::new();
     let overlay = NodeRef::<leptos::html::Canvas>::new();
     let stage = NodeRef::<leptos::html::Section>::new();
     // Car mode's overlays fade while playing (ui/chrome.rs). Scene taps
@@ -146,13 +145,37 @@ pub fn Player(
     let scene = StoredValue::new_local(None::<Scene>);
     let ready = RwSignal::new(false);
     let model_error = RwSignal::new(String::new());
+    // The camera the loop last applied.
+    let applied = StoredValue::new(None::<Camera>);
+    // Drop the scene and start over on a fresh canvas, or give up. The
+    // drive, position, playback rate and controls stay intact.
+    let restart = move |next: Option<Graphics>, reason: &str| {
+        // The recorder holds the old canvas. Save what it has.
+        if let Some(c) = clip.get_value() {
+            c.stop(false);
+        }
+        ready.set(false);
+        waiting.set(false);
+        stats.set(None);
+        scene.set_value(None);
+        applied.set_value(None);
+        s.first_frame.set_value(true);
+        loading.set(next.is_some());
+        if let Some(next) = next {
+            backend.set(if next.webgl { "Switching to WebGL2…" } else { "Restarting graphics…" }.into());
+            graphics.set(next);
+        } else {
+            error.set(format!("3D graphics stopped and could not restart. Reload the page · {reason}"));
+            s.playing.set(false);
+        }
+    };
+    // Runs again when `graphics` mounts a new canvas.
     Effect::new(move |_| {
-        let recover = retry.get();
-        let canvas = if recover { backup } else { primary };
         let (Some(c), Some(o)) = (canvas.get(), overlay.get()) else { return };
+        let Graphics { restarts, webgl, .. } = graphics.get_untracked();
         let source = s.file.get_value();
         spawn_local(async move {
-            let result = if recover {
+            let result = if webgl {
                 Scene::webgl(c, o, source).await
             } else {
                 Scene::new(c, o, source).await
@@ -162,8 +185,12 @@ pub fn Player(
             }
             match result {
                 Ok(mut sc) => {
-                    if !recover && !pinned && !reduced_motion() {
-                        sc.glide_in();
+                    if restarts == 0 {
+                        if !pinned && !reduced_motion() {
+                            sc.glide_in();
+                        }
+                    } else if fast.get_untracked() {
+                        sc.set_fast(true);
                     }
                     fast.set(sc.fast());
                     backend.set(sc.backend().into());
@@ -171,18 +198,16 @@ pub fn Player(
                         ready.set(true);
                     }
                 }
+                Err(e) if restarts > 0 => restart(graphics.get_untracked().lost(now()), &e),
                 Err(e) => {
-                    let reason = if recover { "WebGPU stopped responding and WebGL2 could not start" } else { "Could not start 3D replay" };
-                    error.set(format!("{reason} · {e}"));
+                    error.set(format!("Could not start 3D replay · {e}"));
                     s.playing.set(false);
                     loading.set(false);
                 }
             }
         });
     });
-    // The camera the loop last applied, and car mode's frame clock (live
-    // pacing and detail budget) while it is on.
-    let applied = StoredValue::new(None::<Camera>);
+    // Car mode's frame clock (live pacing and detail budget) while it is on.
     let car_clock = StoredValue::new_local(None::<Clock>);
     // Fast switches quality in place and resets the camera to its preset
     // (car mode also restarts its budget for the new quality).
@@ -207,9 +232,10 @@ pub fn Player(
         let Some(load) = scene.with_value(|sc| sc.as_ref().map(|sc| sc.set_model(m))) else { return };
         loading.set(true);
         model_error.set(String::new());
+        let on = graphics.get_untracked();
         spawn_local(async move {
             let result = load.await;
-            if model.try_get_untracked() != Some(m) {
+            if model.try_get_untracked() != Some(m) || graphics.try_get_untracked() != Some(on) {
                 return;
             }
             if let Err(e) = result {
@@ -239,33 +265,27 @@ pub fn Player(
             fast.set(true);
         }
     };
+    let lost = move || scene.with_value(|sc| sc.as_ref().is_some_and(Scene::lost));
     let pending = move || scene.with_value(|sc| sc.as_ref().and_then(Scene::pending_since));
     // Keep this independent of both requestAnimationFrame and the HUD.
     let watch = move || {
         let t = now();
         adapt(t, false);
-        if pinned || document().hidden() || retry.get_untracked() {
+        if document().hidden() {
+            return;
+        }
+        if lost() {
+            restart(graphics.get_untracked().lost(t), "The browser lost the GPU");
+            return;
+        }
+        if pinned {
             return;
         }
         let wait = pending().map_or(0., |start| t - start.max(visible_since.get_value()));
-        let current = graphics.get_untracked();
-        let next = current.after(wait);
-        if current != next {
-            if next == Graphics::WebGl {
-                // The recorder holds the old canvas. Save what it has and
-                // keep the drive, position, playback rate and controls intact.
-                if let Some(c) = clip.get_value() {
-                    c.stop(false);
-                }
-                ready.set(false);
-                loading.set(true);
-                stats.set(None);
-                scene.set_value(None);
-                applied.set_value(None);
-                s.first_frame.set_value(true);
-                backend.set("Switching to WebGL2…".into());
-            }
-            graphics.set(next);
+        if let Some(next) = graphics.get_untracked().stalled(wait) {
+            restart(Some(next), "");
+        } else if waiting.get_untracked() != (wait >= 2000.) {
+            waiting.set(wait >= 2000.);
         }
     };
     if let Ok(timer) = set_interval_with_handle(watch, std::time::Duration::from_millis(500)) {
@@ -289,11 +309,12 @@ pub fn Player(
         };
         // Skip the whole update, including uploads, until the GPU catches
         // up. Preserve elapsed playback time across skipped callbacks.
-        if pending().is_some() || (retry.get_untracked() && loading.get_untracked()) {
+        // A lost scene waits for `watch` to replace it.
+        if pending().is_some() || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
             return true;
         }
-        if graphics.get_untracked() == Graphics::Waiting {
-            graphics.set(Graphics::Ready);
+        if waiting.get_untracked() {
+            waiting.set(false);
         }
         let mut seconds = Playback::elapsed(t - previous);
         previous = t;
@@ -643,7 +664,7 @@ pub fn Player(
         }
     });
 
-    let scene_canvas = move |canvas: NodeRef<leptos::html::Canvas>| view! {
+    let scene_canvas = move || view! {
         <canvas
             node_ref=canvas
             aria-label="Recorded driving scene"
@@ -713,9 +734,7 @@ pub fn Player(
                 <button class="rp-restore" title="Show controls (H)" on:click=move |_| s.clean.set(false)>
                     <Icon icon=icons::EYE size=18 />
                 </button>
-                <Show when=move || !retry.get() fallback=move || scene_canvas(backup)>
-                    {scene_canvas(primary)}
-                </Show>
+                <For each=move || [graphics.get().restarts] key=|n| *n children=move |_| scene_canvas() />
                 <canvas node_ref=overlay aria-hidden="true" class="rp-overlay"></canvas>
                 <Show when=move || stats.with(Option::is_some)>
                     <span class="rp-fps">{move || stats.get()}</span>
@@ -872,10 +891,10 @@ pub fn Player(
                 <Show when=move || loading.get() && error.with(String::is_empty)>
                     <span class="rp-loading">{move || format!("Loading {}…", model.get().label())}</span>
                 </Show>
-                <Show when=move || graphics.get() == Graphics::Waiting && !loading.get()>
+                <Show when=move || waiting.get() && !loading.get()>
                     <span class="rp-loading">"Waiting for graphics…"</span>
                 </Show>
-                <Show when=move || s.buffering() && !loading.get() && graphics.get() != Graphics::Waiting>
+                <Show when=move || s.buffering() && !loading.get() && !waiting.get()>
                     <span class="rp-loading">"Waiting for more data…"</span>
                 </Show>
                 <Show when=move || s.panel.get() && s.inspect.get()>

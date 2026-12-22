@@ -722,6 +722,12 @@ impl Scene {
         drew
     }
 
+    /// The browser took the GPU away: this scene can't draw again.
+    #[cfg(target_arch = "wasm32")]
+    pub fn lost(&self) -> bool {
+        self.renderer.try_borrow().is_ok_and(|r| r.gpu.lost())
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn pending_since(&self) -> Option<f64> {
         let (start, done) = self.pending.as_ref()?;

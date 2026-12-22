@@ -101,7 +101,7 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
     page.on("console", (line) => {
       if (failure || !["warning", "error"].includes(line.type())) return;
       if (line.text().includes("panicked at")) console.error(line.text().slice(0, 600));
-      if (/Error while parsing WGSL|GPUValidationError|\[Invalid (ShaderModule|RenderPipeline|CommandBuffer)/.test(line.text()))
+      if (/^wgpu error|Error while parsing WGSL|GPUValidationError|\[Invalid (ShaderModule|RenderPipeline|CommandBuffer)/.test(line.text()))
         failure = Error(line.text());
     });
     if (init) await page.addInitScript(init);

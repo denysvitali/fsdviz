@@ -10,10 +10,11 @@ use crate::render::uniforms::Instance;
 use glam::Vec3;
 use std::ops::Range;
 use std::rc::Rc;
-use wgpu::util::DeviceExt;
+use crate::render::gpu::filled_buffer;
 
 /// Layouts, samplers and fallbacks shared by every model.
 pub struct Resources {
+    queue: wgpu::Queue,
     pub frame_layout: wgpu::BindGroupLayout,
     /// The frame uniform alone: the shadow pass can't bind the map it writes.
     pub uniform_layout: wgpu::BindGroupLayout,
@@ -128,6 +129,7 @@ impl Resources {
             ..Default::default()
         });
         Resources {
+            queue: queue.clone(),
             frame_layout,
             uniform_layout,
             material_layout,
@@ -391,11 +393,7 @@ impl Resources {
     }
 
     fn material_group(&self, device: &wgpu::Device, params: &MaterialParams, base: &wgpu::TextureView, orm: &wgpu::TextureView) -> wgpu::BindGroup {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("material"),
-            contents: bytemuck::bytes_of(&params.uniform()),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let uniform = filled_buffer(device, &self.queue, "material", bytemuck::bytes_of(&params.uniform()), wgpu::BufferUsages::UNIFORM);
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material"),
             layout: &self.material_layout,
@@ -472,7 +470,7 @@ fn upload_parts(up: &Uploader, meshes: &[&Part<'_>]) -> (Vec<Streams>, Vec<GpuPa
             positions: buffer("positions", 12, |p| Some(&p.positions)),
             normals: buffer("normals", 4, |p| Some(&p.normals)),
             uvs: buffer("uvs", 8, |p| p.uvs.as_deref()),
-            indices: up.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("indices"), contents, usage: wgpu::BufferUsages::INDEX }),
+            indices: filled_buffer(&up.device, &up.queue, "indices", contents, wgpu::BufferUsages::INDEX),
             index_format,
         });
     }

@@ -4,7 +4,7 @@
 //! Full spends it, and the frame budget drops it with the shadows.
 use super::{Gpu, Renderer};
 use crate::render::quality::LiveLighting;
-use wgpu::util::DeviceExt;
+use crate::render::gpu::filled_buffer;
 
 /// Half resolution to a sixteenth. Wider halos cost little more.
 const LEVELS: usize = 4;
@@ -100,9 +100,7 @@ impl Post {
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("post"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
             }),
-            grade: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("grade"), contents: bytemuck::bytes_of(&[0f32; 4]), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            }),
+            grade: filled_buffer(device, &gpu.queue, "grade", bytemuck::bytes_of(&[0f32; 4]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             layout,
             chain: None,
         }

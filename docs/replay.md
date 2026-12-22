@@ -19,6 +19,7 @@
 - **WASM** is the main viewer’s allocated WebAssembly memory. It can stay high when the viewer reuses space. It excludes JavaScript, workers and graphics memory.
 - Replay switches to **Fast rendering** after two consecutive slow frames (at least 250 ms each) or two seconds without a frame during visible playback. You can switch it back under **Layers → Display**. The automatic switch runs once per opened recording.
 - **Waiting for graphics…** means a WebGPU frame has taken over two seconds. After ten seconds in the foreground, replay tries WebGL2 once at the same position. This saves and stops any active video clip because it uses the old canvas. If WebGL2 is unavailable, replay pauses and shows an error.
+- If the browser loses the GPU (a crash, a driver reset or low memory), replay restarts the graphics at the same position. A second loss within a minute switches to WebGL2. After a third, or if graphics can't restart, it pauses and shows an error.
 
 ## Camera
 

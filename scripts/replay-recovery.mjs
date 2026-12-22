@@ -1,0 +1,33 @@
+// replay-recovery: crashes the browser's GPU process while a recording
+// plays and requires playback to carry on with a picture.
+//
+//   node scripts/replay-recovery.mjs http://localhost:4173/ drive.fsdv2 [--auto]
+//
+// WebGPU, or WebGL2 with --auto (replay-frames.mjs).
+import { openReplay, options, seek } from "./replay-page.mjs";
+
+const args = process.argv.slice(2);
+const [url, recording] = args.filter((a) => !a.startsWith("--"));
+if (!url || !recording) throw Error("Expected http://localhost:4173/ recording.fsdv2 [--auto]");
+const { browser, page, scene, check } = await openReplay(url, recording, options(args));
+try {
+  await seek(page, 30);
+  await page.locator(".rp-play").evaluate((b) => b.click());
+  const plays = (from) => page.waitForFunction((t) => Number(document.querySelector('[aria-label="Replay time"]').value) > t, from, { timeout: 60000 });
+  await plays(30.2);
+  await scene.evaluate((canvas) => { canvas.dataset.lost = "true"; });
+  const cdp = await browser.newBrowserCDPSession();
+  await cdp.send("Browser.crashGpuProcess");
+  await page.waitForSelector('canvas[aria-label="Recorded driving scene"]:not([data-lost])', { timeout: 20000 });
+  await page.waitForFunction(() => !document.querySelector(".rp-loading"), null, { timeout: 60000 });
+  const at = Number(await page.getByLabel("Replay time").inputValue());
+  if (at < 30.2) throw Error(`Playback went back to ${at}s`);
+  await plays(at + 0.5);
+  check();
+  // One flat colour compresses to almost nothing.
+  const picture = (await scene.screenshot()).length;
+  if (picture < 100_000) throw Error(`The scene stayed blank (${picture} bytes)`);
+  console.log(`Recovered from a GPU crash at ${at.toFixed(1)}s`);
+} finally {
+  await browser.close();
+}

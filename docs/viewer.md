@@ -24,6 +24,7 @@ mise exec -- npm run dev
 ## Replay timing
 
 - WebGPU replay waits asynchronously for each submitted frame before preparing another. If a completion never arrives, [replay switches to WebGL2](replay.md#check-playback-performance) on a fresh canvas. It keeps the decoded drive.
+- A lost GPU also gets a fresh canvas (`Graphics` in [`timeline.rs`](../viewer/src/ui/timeline.rs)). Create filled buffers and copy images with the helpers in [`gpu.rs`](../viewer/src/render/gpu.rs): wgpu's own panic on a lost device, which freezes the page. `scripts/replay-recovery.mjs` crashes the GPU to check.
 - During playback, the clock advances by at most 250 ms of wall time per rendered update, scaled by the playback rate. A slow render or a background tab could otherwise skip seconds of the recording.
 - [Playback performance](replay.md#check-playback-performance) samples the main scene pass with WebGPU timestamps or the WebGL2 submission with an elapsed query. Only one query can be pending. The overlay refreshes twice a second when frames arrive.
 - [Replay poses](../viewer/src/analysis/pose.rs) sample 24 ms behind the playhead using completed local pose intervals up to 50 ms. On a gap the viewer holds the latest observation.

@@ -70,6 +70,10 @@ jobs:
           npm run preview -- --port 4173 --strictPort &
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
           node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
+      - name: Survive a GPU crash
+        run: |
+          node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2
+          node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --auto
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

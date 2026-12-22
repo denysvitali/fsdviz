@@ -164,24 +164,32 @@ impl Playback {
     }
 }
 
-/// A WebGPU completion can fail to arrive. Replace the canvas once,
-/// only after a continuous wait in the foreground. WebGL2 has no such fence.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Graphics {
-    Ready,
-    Waiting,
-    WebGl,
+/// Which graphics the scene runs on. A browser can take the GPU away (its
+/// process crashed, the driver reset, memory ran out) and a WebGPU
+/// completion can fail to arrive. Each recovery needs a fresh canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Graphics {
+    /// Canvases replaced so far.
+    pub restarts: u32,
+    /// Only WebGL2 from here on, which has no such completion.
+    pub webgl: bool,
+    lost: Option<f64>,
 }
 
 impl Graphics {
-    pub fn after(self, pending_ms: f64) -> Self {
-        if self == Self::WebGl || pending_ms >= 10_000. {
-            Self::WebGl
-        } else if pending_ms >= 2000. {
-            Self::Waiting
-        } else {
-            Self::Ready
-        }
+    /// A second loss this soon means the same graphics won't last.
+    const AGAIN_MS: f64 = 60_000.;
+
+    /// After losing the GPU: the same graphics once more, then WebGL2,
+    /// then None. Losses far apart each start over.
+    pub fn lost(self, now: f64) -> Option<Self> {
+        let again = self.lost.is_some_and(|t| now - t < Self::AGAIN_MS);
+        (!(again && self.webgl)).then_some(Self { restarts: self.restarts + 1, webgl: self.webgl || again, lost: Some(now) })
+    }
+
+    /// After a continuous wait in the foreground for one WebGPU frame.
+    pub fn stalled(self, pending_ms: f64) -> Option<Self> {
+        (!self.webgl && pending_ms >= 10_000.).then_some(Self { restarts: self.restarts + 1, webgl: true, ..self })
     }
 }
 
@@ -347,14 +355,28 @@ mod tests {
     }
 
     #[test]
-    fn only_a_continuous_graphics_wait_replaces_the_canvas_and_only_once() {
-        use Graphics::*;
-        assert!(Ready.after(1999.) == Ready);
-        assert!(Ready.after(2000.) == Waiting);
-        assert!(Waiting.after(0.) == Ready);
-        assert!(Waiting.after(9999.) == Waiting);
-        assert!(Waiting.after(10_000.) == WebGl);
-        assert!(WebGl.after(0.) == WebGl);
+    fn a_long_graphics_wait_switches_to_webgl_only_once() {
+        let g = Graphics::default();
+        assert_eq!(g.stalled(9999.), None);
+        let next = g.stalled(10_000.).unwrap();
+        assert!(next.webgl && next.restarts == 1);
+        assert_eq!(next.stalled(20_000.), None);
+    }
+
+    #[test]
+    fn repeated_graphics_losses_fall_back_and_then_give_up() {
+        let first = Graphics::default().lost(1000.).unwrap();
+        assert!(!first.webgl && first.restarts == 1);
+        let second = first.lost(5000.).unwrap();
+        assert!(second.webgl && second.restarts == 2);
+        assert_eq!(second.lost(9000.), None);
+        // Hours of a phone switching apps never run out of attempts.
+        let mut g = Graphics::default();
+        for i in 0..50 {
+            g = g.lost(f64::from(i) * 60_000.).unwrap();
+        }
+        assert!(!g.webgl);
+        assert!(second.lost(65_000.).is_some_and(|g| g.webgl));
     }
 
     #[test]
