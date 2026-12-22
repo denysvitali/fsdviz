@@ -211,7 +211,6 @@ struct ViewKey {
     size: (u32, u32),
     inputs: Inputs,
     env: EnvState,
-    parking: [f32; 4],
     mounts: [f32; 4],
     lamps: [u8; 4],
     projected: bool,
@@ -446,7 +445,7 @@ pub struct Road {
     maps: Option<SharedMaps>,
     cpu_maps: Option<SharedCpuMaps>,
     env: EnvLink,
-    parking: Rc<Cell<ParkingPaint>>,
+    parking: Rc<RefCell<ParkingPaint>>,
     timeline: Timeline,
     world: World,
     #[cfg(target_arch = "wasm32")]
@@ -522,7 +521,7 @@ fn swap(p: Option<&Brackets>, slots: &[Option<Held>; 4], base: usize) -> usize {
 }
 
 impl Road {
-    pub fn new(env: EnvLink, parking: Rc<Cell<ParkingPaint>>) -> Road {
+    pub fn new(env: EnvLink, parking: Rc<RefCell<ParkingPaint>>) -> Road {
         Road {
             painter: None,
             maps: None,
@@ -956,7 +955,14 @@ impl SceneLayer for Road {
             self.shown = (pair.is_some() || analysis.estimate.is_some()) && has(Toggle::Contours);
             changed |= p.surface.upload(&analysis.surface);
             let laid = pose.filter(|_| mapped && !f.live_edge && !raw && (pair.is_some() || analysis.estimate.is_some_and(|(_, landscape)| !landscape)) && !has(Toggle::Boundaries)).filter(|pose| {
-                let state = self.laid.0.advance(f.log, pose, self.rules);
+                // At a paused seek, don't make the street wait for a GPU
+                // frame between each pair of CPU steps. Distant widths
+                // also affect the kerb beside the car through smoothing.
+                let until = crate::render::now_ms() + 8.;
+                let mut state = self.laid.0.advance(f.log, pose, self.rules);
+                while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
+                    state = self.laid.0.advance(f.log, pose, self.rules);
+                }
                 self.laid.1 = state == Some(true);
                 state.is_some()
             });
@@ -970,7 +976,8 @@ impl SceneLayer for Road {
                     self.seen = Some((paved.view.clone(), paved.adopt(&kit, &analysis.surface.layers[0], route), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    let done = paved.lay(&kit, &self.laid.0, &pose, !self.laid.1 && !analysis.encoded);
+                    let idle = !self.laid.1 && !analysis.encoded;
+                    let done = paved.lay(&kit, &self.laid.0, &pose, idle, !f.playing && !f.moving);
                     self.laid.1 |= done.is_some_and(|(_, left)| left);
                     self.seen = done.map(|(placement, _)| (paved.view.clone(), placement, true));
                 }
@@ -1008,13 +1015,13 @@ impl SceneLayer for Road {
             r.pavement = shares.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: self.seen.as_ref().is_some_and(|s| s.2), placement });
         }
         let car = f.body_size.unwrap_or_default();
-        let underlay = !has(Toggle::Parking) && p.paint[0].visible && p.paint[0].estimated();
+        let blend = !has(Toggle::Parking) && !has(Toggle::SignalsOnly);
+        self.parking.borrow_mut().apply(r, f, self.shown || scenery, blend, &p.paint[0]);
         let view_key = ViewKey {
             view_proj: r.camera.view_projection(),
             size: r.draw_size,
             inputs,
             env,
-            parking: self.parking.get().apply(r, self.shown || scenery, underlay),
             // Size the light pools to the configured body. Replay can
             // still illuminate the road in the first-person view.
             mounts: [0.32 * car.x, 0.29 * car.x, 0.44 * car.z, f.body_z],
@@ -1078,7 +1085,6 @@ impl SceneLayer for Road {
                     2. / (r.camera.lens().projection().col(1).y * view_key.size.1.max(1) as f32),
                     0.,
                 ];
-                slot.uniform_value.parking = if slot.estimated() { view_key.parking } else { [0.; 4] };
             }
             {
                 let RoadPainter { paint, paint_gpu, .. } = &mut *p;

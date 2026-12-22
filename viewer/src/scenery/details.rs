@@ -72,4 +72,6 @@ pub struct Details {
 pub struct Nearby {
     pub tiles: Vec<(TileId, Rc<Details>)>,
     pub revision: u64,
+    /// The tiles at the car are still being fetched or decoded.
+    pub pending: bool,
 }

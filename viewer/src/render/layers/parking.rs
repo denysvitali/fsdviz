@@ -125,8 +125,6 @@ mod gpu {
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::texture;
     use crate::render::uniforms::Instance;
-    use std::cell::Cell;
-    #[cfg(target_arch = "wasm32")]
     use std::cell::RefCell;
     use std::rc::Rc;
     #[cfg(target_arch = "wasm32")]
@@ -426,13 +424,91 @@ mod gpu {
         surface: Option<(ModelId, wgpu::Texture)>,
     }
 
-    /// Road chooses the tint once it knows if there is pavement this frame.
-    #[derive(Default, Clone, Copy)]
+    /// Remove only paint that follows a drawn stripe. Work in the scan's
+    /// pixels, preserving transverse bars and symbols even inside the tile.
+    fn merge(mask: &mut [u8], original: &[u8], [a, b]: [[f32; 2]; 2]) {
+        use glam::Vec2;
+        let [w, h] = SURFACE;
+        let (a, b) = (Vec2::from(a), Vec2::from(b));
+        let dir = (b - a).normalize_or_zero();
+        if dir == Vec2::ZERO { return; }
+        let size = Vec2::new(w as f32, h as f32);
+        let at = |p: Vec2| ((p.y as usize) * w + p.x as usize) * 4 + 3;
+        let ink = |p: Vec2| p.min_element() >= 0. && p.cmplt(size).all() && original[at(p)] > 60;
+        // 30 cm across the fitted centre. Test along the line so we
+        // don't cut holes in a perpendicular stripe.
+        let lo = (a.min(b) - 8.).max(Vec2::ZERO).to_array().map(|v| v as usize);
+        let hi = (a.max(b) + 9.).min(size).to_array().map(|v| v as usize);
+        for y in lo[1]..hi[1] {
+            for x in lo[0]..hi[0] {
+                let p = Vec2::new(x as f32, y as f32);
+                let k = at(p);
+                if mask[k] == 0 { continue; }
+                let d = p - a;
+                let u = d.dot(dir);
+                if u < -1. || u > (b - a).length() + 1. || d.perp_dot(dir).abs() > 8. { continue; }
+                let side = dir.perp() * 10.;
+                if ink(p - side) || ink(p + side) { continue; }
+                if ink(p - dir * 8.) || ink(p + dir * 8.) { mask[k] = 0; }
+            }
+        }
+    }
+
+    #[test]
+    fn parking_mask_keeps_stop_bars_and_unmatched_stripes() {
+        let [w, h] = SURFACE;
+        let mut image = vec![0; w * h * 4];
+        for y in 100..400 {
+            for x in 70..200 {
+                if (100..109).contains(&x) || (150..159).contains(&x) || (210..223).contains(&y) {
+                    image[4 * (y * w + x) + 3] = 230;
+                }
+            }
+        }
+        let mut out = image.clone();
+        merge(&mut out, &image, [[104., 50.], [104., 450.]]);
+        let alpha = |x: usize, y: usize| out[4 * (y * w + x) + 3];
+        assert_eq!(alpha(104, 170), 0);
+        assert_eq!(alpha(154, 170), 230);
+        assert_eq!(alpha(104, 215), 230);
+    }
+
+    /// Soften coarse mask pixels that spill past both kerbs. With no
+    /// registered map, or during a parking manoeuvre, retain the scan.
+    fn edge_fade(mask: &mut [u8], plane: Mat4, beyond: impl Fn([f32; 2]) -> Option<f32>) {
+        let [w, h] = SURFACE;
+        for (i, pixel) in mask.chunks_exact_mut(4).enumerate() {
+            if pixel[3] == 0 { continue; }
+            let x = (i % w) as f32 - (w - 1) as f32 * 0.5;
+            let z = (i / w) as f32 - (h - 1) as f32 * 0.5;
+            let p = plane.transform_point3(Vec3::new(x, 0., z) * 0.0375);
+            if let Some(d) = beyond([p.x, p.z]) {
+                pixel[3] = (f32::from(pixel[3]) * (0.7 - d * 2.).clamp(0., 1.)) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn stop_bar_ends_at_the_kerb_when_both_roads_agree() {
+        let [w, h] = SURFACE;
+        let mut mask = vec![0; w * h * 4];
+        let at = |x: usize| 4 * (w * (h / 2) + x) + 3;
+        for x in 0..w { mask[at(x)] = 255; }
+        edge_fade(&mut mask, Mat4::IDENTITY, |[x, _]| Some(x.abs() - 3.));
+        assert_eq!((mask[at(100)], mask[at(255)], mask[at(400)]), (0, 255, 0));
+    }
+
+    /// Road knows the fitted geometry when it submits the paint plane.
+    #[derive(Default)]
     pub struct ParkingPaint {
         model: Option<ModelId>,
         plane: Option<Instance>,
         coverage: [f32; 4],
         cells: PaintCells,
+        texture: Option<wgpu::Texture>,
+        original: Vec<u8>,
+        merged: Vec<u8>,
+        uploaded: Option<Option<(u64, u64)>>,
     }
 
     impl ParkingPaint {
@@ -440,16 +516,42 @@ mod gpu {
             self.cells.near(self.coverage, at)
         }
 
-        pub fn apply(self, r: &mut Renderer, asphalt: bool, estimated: bool) -> [f32; 4] {
-            if let Some(id) = self.model {
-                let plane = self.plane.map(|mut p| {
-                    // Keep standalone scans at their recorded coverage.
-                    p.lamps[0] = if estimated && self.coverage != [0.; 4] { 255 } else { 0 };
-                    if asphalt { p } else { p.with_tint(crate::render::layers::paint::GRAPHITE) }
-                });
-                set_instances(r, id, plane.as_slice());
-            }
-            self.coverage
+        pub fn apply(&mut self, r: &mut Renderer, f: &Frame, asphalt: bool, blend: bool, slot: &crate::render::layers::paint::PaintSlot) {
+            let Some(id) = self.model else { return };
+            let plane = self.plane.map(|mut p| {
+                let key = (blend && slot.visible && !slot.lines.is_empty()).then_some((slot.revision, r.street_map.revision));
+                if self.uploaded != Some(key) {
+                    let texture = self.texture.as_ref().expect("a decoded plane has a texture");
+                    let pixels = if key.is_some() {
+                        self.merged.clone_from(&self.original);
+                        let [c, s, x, z] = slot.uniform_value.place;
+                        let local = Mat4::from_cols_array_2d(&p.model).inverse();
+                        for line in &slot.lines {
+                            let ends = line.map(|[u, v]| {
+                                let q = local.transform_point3(Vec3::new(u*c + v*s + x, 0., v*c - u*s + z));
+                                [q.x / 0.0375 + (SURFACE[0] - 1) as f32 * 0.5, q.z / 0.0375 + (SURFACE[1] - 1) as f32 * 0.5]
+                            });
+                            merge(&mut self.merged, &self.original, ends);
+                        }
+                        if let Some((pixels, placement)) = r.pavement.as_ref().and_then(|p| p.laid()) {
+                            if let Some(geo) = r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) {
+                                let rows = r.street_map.placement(&geo);
+                                edge_fade(&mut self.merged, Mat4::from_cols_array_2d(&p.model), |q| {
+                                    let measured = crate::render::layers::street_map::seen::beyond(pixels, placement, q)?;
+                                    Some(measured.min(r.street_map.beyond_kerb(rows, q)?))
+                                });
+                            }
+                        }
+                        &self.merged
+                    } else { &self.original };
+                    texture::write_pixels(&r.gpu.queue, texture, pixels);
+                    self.uploaded = Some(key);
+                    r.request_redraw();
+                }
+                p.lamps[0] = if blend { 255 } else { 0 };
+                if asphalt { p } else { p.with_tint(crate::render::layers::paint::GRAPHITE) }
+            });
+            set_instances(r, id, plane.as_slice());
         }
     }
 
@@ -471,7 +573,7 @@ mod gpu {
         cells: PaintCells,
         painted: bool,
         /// Active, decoded paint plane, for the road estimate underneath.
-        pub paint: Rc<Cell<ParkingPaint>>,
+        pub paint: Rc<RefCell<ParkingPaint>>,
     }
 
     impl SceneLayer for Parking {
@@ -515,6 +617,9 @@ mod gpu {
             let ready = self.pending.borrow_mut().take();
             #[cfg(feature = "native")]
             let ready = self.worker.as_ref().and_then(|worker| worker.ready.try_recv().ok());
+            let mut paint = self.paint.borrow_mut();
+            paint.plane = None;
+            paint.coverage = [0.; 4];
             if let Some(scan) = ready {
                 self.busy = false;
                 self.voxels = scan.voxels;
@@ -523,14 +628,16 @@ mod gpu {
                     self.painted = mask.chunks_exact(4).filter(|px| px[3] > 96).take(64).count() == 64;
                     self.cells = if self.painted { PaintCells::from_mask(&mask) } else { PaintCells::default() };
                     let (_, texture) = models.surface.get_or_insert_with(|| surface_model(r));
-                    texture::write_pixels(&r.gpu.queue, texture, &mask);
+                    paint.texture = Some(texture.clone());
+                    paint.original = mask;
+                    paint.uploaded = None;
                     // At a stop, new pixels can arrive on an unchanged plane.
                     r.request_redraw();
                 }
                 self.shown = Some(scan.key);
             }
             let mut cubes = vec![];
-            let mut paint = ParkingPaint { model: models.surface.as_ref().map(|m| m.0), ..Default::default() };
+            paint.model = models.surface.as_ref().map(|m| m.0);
             if let Some((key, frame)) = frame {
                 // A scan decoded with voxels also serves the paint alone.
                 let covered = self.requested.is_some_and(|(k, v)| (v || !volume) && k.matches(f.log, frame, v));
@@ -595,12 +702,24 @@ mod gpu {
                             paint.cells = self.cells;
                             paint.coverage = [plane.x_axis.x, plane.z_axis.x, plane.w_axis.x, plane.w_axis.z];
                         }
-                        paint.plane = Some(Instance::new(plane));
+                        let mut instance = Instance::new(plane);
+                        // Fade the start of a run once, never on each new packet.
+                        use crate::analysis::terrain::smoothstep;
+                        let time = self.shown.unwrap().time;
+                        let i = f.log.parking.index_at(time).unwrap();
+                        let previous = i.checked_sub(1).map(|j| time - f.log.parking.time(j));
+                        let age = f.time - time;
+                        let rise = if previous.is_none_or(|gap| gap >= 0.5) { smoothstep(age, 0., 0.1) } else { 1. };
+                        let fade = rise * (1. - smoothstep(age, 0.3, 0.5));
+                        // This decal is unlit. Keep it close to the brightness
+                        // of the fitted paint even outside the headlights.
+                        let light = if r.night { 1. } else { f64::from(r.after_dark()) };
+                        instance.lamps[1] = (fade * (200. - 108. * light)).round() as u8;
+                        paint.plane = Some(instance);
                     }
                 }
             }
             set_instances(r, models.cubes, &cubes);
-            self.paint.set(paint);
         }
     }
 }

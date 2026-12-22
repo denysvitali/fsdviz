@@ -5,7 +5,7 @@ use super::clearance::{Contour, FADE_KMH};
 use super::pose::{crosses_pose_gap, interpolate, relative, PoseSample};
 use super::route::route_index;
 use super::track_motion::project;
-use super::traffic_body::{model_box, Body, Source};
+use super::traffic_body::{add_reconstruction, model_box, Body, Source};
 use super::velocity::velocity;
 use crate::log::{Log, Track};
 use glam::Vec2;
@@ -37,7 +37,7 @@ fn overlaps(a: &Track, b: &Track) -> bool {
 fn activity(log: &Log, time: f64) -> impl Fn(&Track) -> bool {
     let speed = log.speed.sample(time).copied().map(f64::from);
     let yaw = log.motion.sample(time).map(|m| f64::from(m.yaw_rate));
-    move |t| t.indicator.is_some() || t.alert.state != 0 || t.alert.headway != 0
+    move |t| t.indicator.is_some() || t.alert.lead || t.alert.state != 0 || t.alert.headway != 0
         || velocity(t, speed, yaw).speed.is_some_and(|v| v > 3.)
 }
 
@@ -232,7 +232,7 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
             other.kind != t.kind && Contour::with_at(log, time, |c| c.and_then(|c| fit(other, c)).is_some())
         }) { continue; }
         bodies.retain(|b| !near(&t, &b.track));
-        bodies.push(Body { track: f.track, source: Source::Stationary, look: f.track.id });
+        add_reconstruction(bodies, Body { track: f.track, source: Source::Stationary, look: f.track.id });
         used.push(t);
     }
 }

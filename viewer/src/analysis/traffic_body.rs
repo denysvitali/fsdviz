@@ -104,6 +104,18 @@ pub struct Body {
     pub look: u16,
 }
 
+/// Reconstructed silhouettes are display-only. A recycled ID still belongs
+/// to its live report, including the rear of a joined truck. Retain the
+/// original paint independently of the unused slot chosen for this frame.
+pub(super) fn add_reconstruction(bodies: &mut Vec<Body>, mut body: Body) {
+    let free = |id| bodies.iter().all(|b| b.track.id != id && b.source != Source::Joined(id));
+    if !free(body.track.id) {
+        let Some(id) = (0..=u16::MAX).rev().find(|&id| free(id)) else { return };
+        body.track.id = id;
+    }
+    bodies.push(body);
+}
+
 /// APE can split a long truck across two aligned, physically overlapping
 /// boxes. Only the rendered silhouette is combined: both IDs stay
 /// pickable, and inspection and motion estimation use the raw tracks.

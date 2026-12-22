@@ -69,6 +69,10 @@ impl StreetMap {
         self.tiles.iter().filter(|_| self.anchor.is_some())
     }
 
+    pub fn redrawing(&self) -> bool {
+        self.redraw.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.anchor = None;
         self.redraw = None;

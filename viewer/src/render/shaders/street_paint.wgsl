@@ -84,7 +84,8 @@ fn past_seen(world: vec2f) -> f32 {
     let pixel = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w) * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
-    let d = 4.0 - 8.0 * fade * textureSampleLevel(seen, seen_sampler, (pixel + 0.5) / size, 0.0).r;
+    let paint = textureSampleLevel(seen, seen_sampler, (pixel + 0.5) / size, 0.0);
+    let d = 4.0 - 8.0 * fade * max(paint.r, paint.b);
     return select(d, 4.0, dot(t.xy, t.xy) < 0.5);
 }
 

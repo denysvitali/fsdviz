@@ -311,6 +311,7 @@ mod decode {
 /// Inputs that change what is drawn; an unchanged frame does nothing.
 #[derive(Clone, Copy, PartialEq)]
 struct Signature {
+    eye: glam::Vec3,
     time: f64,
     pose: Option<(f64, f64, f64)>,
     records: u64,
@@ -326,6 +327,7 @@ struct Signature {
     mode: DisplayMode,
     hybrid_mix: f32,
     preparing: bool,
+    pending: bool,
     /// Paused, waiting for the snap to settle.
     acquiring: bool,
 }
@@ -401,7 +403,9 @@ impl RealBuildings {
     }
 
     fn hide(&mut self, r: &mut Renderer) {
-        r.street_map.clear();
+        if !r.scenery.snap().preparing() || !r.display_mode.uses_map() {
+            r.street_map.clear();
+        }
         r.scenery_haze.report(Source::Buildings, 0.0);
         if let Some(p) = &self.painter {
             let mut p = p.borrow_mut();
@@ -462,6 +466,7 @@ impl SceneLayer for RealBuildings {
         alignment.forward += r.scenery.snap().forward;
         alignment.yaw += r.scenery.snap().yaw;
         let signature = Signature {
+            eye: r.camera.eye(),
             time: f.time,
             pose: f.pose.map(|p| (p.east, p.north, p.heading)),
             records: f.records,
@@ -473,6 +478,7 @@ impl SceneLayer for RealBuildings {
             details: r.scenery.details.revision,
             alignment,
             aerial: f.layers.has(Toggle::Aerial),
+            pending: r.scenery.details.pending,
             preparing: f.layers.render_mode().uses_map() && r.scenery.snap().preparing(),
             acquiring: f.layers.render_mode().uses_map() && r.scenery.snap().acquiring(),
             hybrid_mix,
@@ -545,7 +551,8 @@ impl SceneLayer for RealBuildings {
             #[cfg(target_arch = "wasm32")]
             if let (Quality::Full, Detail::Base(since), Data::Planned(_) | Data::Empty) = (f.quality, &mut t.detail, &t.data) {
                 let now = crate::render::now_ms();
-                if now - *since.get_or_insert(now) > PATIENCE_MS {
+                let patience = if signature.preparing { 900. } else { PATIENCE_MS };
+                if now - *since.get_or_insert(now) > patience {
                     t.detail = Detail::Settled;
                 }
                 self.busy = true;
@@ -584,18 +591,19 @@ impl SceneLayer for RealBuildings {
         r.scenery.settle(&f.log.route, &pose, f.time, street.map(|s| s.estimate));
         // Kerbs, parking and setbacks belong to a town street.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
-        // Decode and survey during a seek, but wait for the final transform
-        // before committing wall clearances or placing bridge decks.
-        if signature.preparing {
-            drop(p);
-            return self.hide(r);
-        }
         if r.display_mode.uses_map() || (cfg!(target_arch = "wasm32") && r.scenery.street.is_some()) {
             let route = || f.pose.map(|p| aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
-            self.busy |= r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
-                Data::Planned(plan) => Some(&**plan),
-                _ => None,
-            }), &r.scenery.details, || r.turn.may(Job::Map, f.playing));
+            let until = crate::render::now_ms() + 10.;
+            loop {
+                let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
+                    Data::Planned(plan) => Some(&**plan),
+                    _ => None,
+                }), &r.scenery.details, || signature.acquiring || r.turn.may(Job::Map, f.playing));
+                if !pending || !signature.acquiring || crate::render::now_ms() >= until {
+                    self.busy |= pending;
+                    break;
+                }
+            }
         } else {
             r.street_map.clear();
         }
@@ -613,9 +621,25 @@ impl SceneLayer for RealBuildings {
             self.busy |= self.grove.borrow_mut().tend(geo.car(), plan, &r.scenery.details);
         }
 
+        // Warm the street texture and nearby plantings while the map
+        // registers. Keep the cached network on a short seek. Distant
+        // tiles and sharper aerial imagery can finish independently.
+        if signature.preparing {
+            let nearby = tile::around(lat, lon, 75., ZOOM, MAX_TILES);
+            let waiting = self.tiles.iter().filter(|t| nearby.contains(&t.id)).any(|t| {
+                #[cfg(target_arch = "wasm32")]
+                if !t.settled(f.quality) { return true; }
+                matches!(t.data, Data::Waiting | Data::Decoding)
+            });
+            r.scenery.wait_for_map(waiting || signature.pending || r.street_map.redrawing());
+            drop(p);
+            return self.hide(r);
+        }
+
         // Placement: tile metres → scene, and pose plane → tile metres.
         let fade = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
         let car = [pose.east, pose.north];
+        let foreground = super::buildings_cut::Foreground::new(signature.eye, f.body_z, f.tracks);
         let fresh = self.evidence.take_fresh();
         let mut rebuilt = false;
         let mut cover = Vec::new();
@@ -660,10 +684,12 @@ impl SceneLayer for RealBuildings {
                         let path = path.get_or_insert_with(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
                         super::buildings_cut::setbacks(plan, model, &t.cut, &self.evidence, &pose, street.half, path)
                     });
-                    if t.cut.changed || t.cut.offsets != offsets {
+                    let blocked = foreground.blockers(plan, model, &t.cut.hidden, &offsets);
+                    if t.cut.changed || t.cut.offsets != offsets || t.cut.blocked != blocked {
+                        t.cut.blocked = blocked;
                         t.cut.offsets = offsets;
                         t.cut.changed = false;
-                        p.set_hidden(t.id, &t.cut.hidden, &t.cut.offsets);
+                        p.set_hidden(t.id, &t.cut.hidden, &t.cut.offsets, &t.cut.blocked);
                     }
                     p.place(t.id, model, fade, f.quality == Quality::Full);
                 }

@@ -58,6 +58,15 @@ fn cube(i: u32) -> Corner {
     }
 }
 
+// A foreground post should not pass through the car as the camera orbits.
+fn obscures_car(foot: vec3f, height: f32) -> bool {
+    let eye = frame.camera.xyz;
+    let ray = vec3f(0., 1., -1.35) - eye;
+    let t = dot(foot.xz - eye.xz, ray.xz) / max(0.01, dot(ray.xz, ray.xz));
+    let p = eye + t * ray;
+    return t > 0. && t < 1. && p.y < height + 0.6 && distance(foot.xz, p.xz) < 0.25 + t * 1.1;
+}
+
 // Local axes: toward the street, up, along it.
 fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
     let c = cube(i % 36u);
@@ -93,7 +102,11 @@ fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
 
 @vertex
 fn vs_mast(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) look: vec4f) -> Mast {
-    return mast(i, at, look);
+    var pole = mast(i, at, look);
+    if (obscures_car((lamps.place * vec4f(at.xy, 0., 1.)).xyz, look.x)) {
+        pole.clip = vec4f(2., 2., 2., 1.);
+    }
+    return pole;
 }
 
 @vertex
@@ -125,7 +138,8 @@ fn vs_halo(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
     let p = centre + toward * 0.4 + (right * uv.x + cross(toward, right) * uv.y) * size;
     // The shade hides most of the lens from above.
     let seen = mix(1., 0.55, smoothstep(0.1, 0.9, toward.y));
-    let far = standing((lamps.place * vec4f(at.xy, 0., 1.)).xz) * step(0.01, look.w) * (1. - smoothstep(190., 235., length(centre.xz)));
+    let foot = (lamps.place * vec4f(at.xy, 0., 1.)).xyz;
+    let far = select(standing(foot.xz), 0., obscures_car(foot, look.x)) * step(0.01, look.w) * (1. - smoothstep(190., 235., length(centre.xz)));
     return Halo(frame.view_proj * vec4f(p, 1.), uv, street_colour(look.z) * (seen * far * lamps.look.y * (1. - 0.6 * haze(centre))));
 }
 

@@ -97,6 +97,25 @@ pub struct Moment<'a> {
     pub arc: Option<Arc>,
     /// `analysis::clearance::presence`.
     pub presence: f32,
+    /// Show uncertainty during a manoeuvre, never for a pending file read.
+    pub status: bool,
+}
+
+impl Moment<'_> {
+    pub fn at<R>(log: &crate::log::Log, time: f64, fp: Footprint, gear: u8, presence: f32,
+        f: impl FnOnce(Moment<'_>) -> R) -> R {
+        let steering = log.motion.sample(time).map_or(0., |m| m.steering);
+        let arc = Arc::new(gear, steering, fp.wheelbase);
+        let correction = crate::analysis::clearance::park_view(&log.gears, time, log.speed.sample(time).copied());
+        let parking = gear != crate::log::ape::DRIVE || correction.lift > 0.;
+        Contour::with_at(log, time, |contour| {
+            // An indexed, fresh record can miss the transient cache on a
+            // seek. Drop the previous reading while that block loads.
+            let pending = contour.is_none() && log.proximity_index_at(time)
+                .is_some_and(|i| time - log.proximity_time(i) < 0.5);
+            f(Moment { fp, contour, arc, presence, status: parking && !pending })
+        })
+    }
 }
 
 /// A run of text at one size, CSS pixels from baseline to cap height.
@@ -394,9 +413,9 @@ impl Overlay {
             o.wall(fp, c);
         }
         match Reading::of(fp, m.contour) {
-            Reading::NoData if full => o.status(fp, reverse, "NO DATA"),
-            Reading::NoReturns if full => o.status(fp, reverse, "NO RETURNS"),
-            Reading::Unconfirmed if full => o.status(fp, reverse, "UNCONFIRMED"),
+            Reading::NoData if full && m.status => o.status(fp, reverse, "NO DATA"),
+            Reading::NoReturns if full && m.status => o.status(fp, reverse, "NO RETURNS"),
+            Reading::Unconfirmed if full && m.status => o.status(fp, reverse, "UNCONFIRMED"),
             Reading::Measured(c) => {
                 o.gaps(fp, &c);
                 if let Some(n) = c.nearest.filter(|_| full) {
@@ -651,14 +670,12 @@ mod gpu {
                 r.request_redraw();
             }
             let overlay = match active {
-                Some((fp, gear, pres)) => Contour::with_at(f.log, f.time, |contour| {
-                    let key = (f.time, f.records, Some((pres.to_bits(), contour.is_some())));
+                Some((fp, gear, pres)) => Moment::at(f.log, f.time, fp, gear, pres, |moment| {
+                    let key = (f.time, f.records, Some((pres.to_bits(), moment.contour.is_some())));
                     if self.drawn == Some(key) {
                         return None;
                     }
                     self.drawn = Some(key);
-                    let steering = f.log.motion.sample(f.time).map_or(0.0, |m| m.steering);
-                    let moment = Moment { fp, contour, arc: Arc::new(gear, steering, fp.wheelbase), presence: pres };
                     Some(Overlay::build(&moment))
                 }),
                 None => {
@@ -742,7 +759,7 @@ mod tests {
                 [(145.0 + 700.0 * a.cos()) as i16, (700.0 * a.sin()) as i16]
             })
             .collect();
-        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence };
+        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true };
         let o = Overlay::build(&moment(Some(Contour::new(&empty)), arc, 1.0));
         assert_eq!(o.labels, ["NO RETURNS"]);
         assert!(!styles(&o).contains(&(Style::Gap as u8)));
@@ -759,7 +776,7 @@ mod tests {
         let ring = [200, 148, 201, 148, 456, -45, 456, -50];
         let contour = Contour { ring: &ring, cm: Some(&[55, 55, 86, 86]) };
         let moment = Moment {
-            fp: CAR, contour: Some(contour), presence: 1.,
+            fp: CAR, contour: Some(contour), presence: 1., status: false,
             arc: Arc::new(crate::log::ape::DRIVE, 0., CAR.wheelbase),
         };
         let o = Overlay::build(&moment);

@@ -41,14 +41,21 @@ fn cell(index: i64, at: f64) -> Option<usize> {
     (0.0..CELLS as f64).contains(&i).then_some(i as usize)
 }
 
+/// A local footprint in pose coordinates. It provides
+/// ground under one car without widening the street along its whole row.
+pub(super) struct Bay {
+    pub ends: [[f64; 2]; 2],
+    pub half: f64,
+}
+
 impl Laid {
     /// Widths of band `index` before they meet their neighbours'. `fit` holds
     /// its lines and the frame they are in.
-    pub(super) fn widths(&self, log: &Log, stretch: Span, index: i64, middle: &PoseSample, track: &Track, (fit, origin): (&Fitted, &PoseSample)) -> Widths {
+    pub(super) fn widths(&self, log: &Log, stretch: Span, index: i64, middle: &PoseSample, track: &Track, (fit, origin): (&Fitted, &PoseSample)) -> (Widths, Vec<Bay>) {
         let mut widths = [[DRIVEN_HALF_WIDTH; 2]; CELLS];
         // Lanes swing with a car that turns on the spot. Its path is enough.
         if manoeuvring(log, middle.time) > 0.5 {
-            return widths;
+            return (widths, vec![]);
         }
         let mut rails = [[f64::INFINITY; 2]; CELLS];
         if let Some(section) = &self.section {
@@ -67,7 +74,7 @@ impl Laid {
                 taken[c][usize::from(p.right)].push([p.off - LANE + BESIDE, p.off + 0.5]);
             }
         }
-        self.vehicles(log, stretch, index, middle, track, &mut taken);
+        let bays = self.vehicles(log, stretch, index, middle, track, &mut taken);
         for ((width, rail), taken) in widths.iter_mut().zip(rails).zip(&mut taken) {
             for side in 0..2 {
                 // From the lanes outwards, as long as each stands beside the last.
@@ -79,10 +86,11 @@ impl Laid {
                 }
             }
         }
-        widths
+        (widths, bays)
     }
 
-    fn vehicles(&self, log: &Log, stretch: Span, index: i64, middle: &PoseSample, track: &Track, taken: &mut Taken) {
+    fn vehicles(&self, log: &Log, stretch: Span, index: i64, middle: &PoseSample, track: &Track, taken: &mut Taken) -> Vec<Bay> {
+        let mut bays = Vec::<Bay>::new();
         all_poses!(log, route => {
             let run = &route[stretch.first..=stretch.last];
             let mut next = middle.meters - WATCHED;
@@ -96,10 +104,23 @@ impl Laid {
                     let (f, l) = (f64::from(t.x), f64::from(t.y));
                     // Cheap: most vehicles are nowhere near this band.
                     if (p.meters() + f - middle.meters).abs() > BAND + 15.0 { continue; }
-                    let Place { off, at, right, along } = track.locate([p.east() + f * cos - l * sin, p.north() + f * sin + l * cos]);
+                    let centre = [p.east() + f * cos - l * sin, p.north() + f * sin + l * cos];
+                    let Place { off, at, right, along } = track.locate(centre);
                     let (ys, yc) = (p.heading() - f64::from(t.yaw)).sin_cos();
-                    if (yc * along[0] + ys * along[1]).abs() < 0.95 * along[0].hypot(along[1]) { continue; }
                     let (half, long) = (0.5 * f64::from(t.width), 0.5 * f64::from(t.length));
+                    // Cross traffic alone cannot establish a side street.
+                    if (yc * along[0] + ys * along[1]).abs() < 0.95 * along[0].hypot(along[1]) { continue; }
+                    // Two observations in the same place. Keep the actual
+                    // footprint even when the driven path stops short of it.
+                    if cell(index, at).is_some() && off > DRIVEN_HALF_WIDTH && off - half < 6. && half < 1.6 && (1.4..=9.).contains(&long) {
+                        let ends = [-long, long].map(|d| [centre[0] + yc * d, centre[1] + ys * d]);
+                        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.6;
+                        if let Some(b) = bays.iter_mut().find(|b| near(b.ends[0], ends[0]) && near(b.ends[1], ends[1])) {
+                            b.half = half.max(b.half);
+                        } else {
+                            bays.push(Bay { ends, half: 0. });
+                        }
+                    }
                     for (c, taken) in taken.iter_mut().enumerate() {
                         let centre = index as f64 * BAND + (c as f64 + 0.5) * GRID;
                         if (centre - at).abs() <= long + 0.5 * GRID {
@@ -109,6 +130,8 @@ impl Laid {
                 }
             }
         });
+        bays.retain(|b| b.half > 0.);
+        bays
     }
 }
 

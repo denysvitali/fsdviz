@@ -36,7 +36,11 @@ impl Paved {
     /// Follows a recording's laid road, working ahead in an `idle` frame.
     /// Returns the tile's placement around the car and whether more work is
     /// left.
-    pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, idle: bool) -> Option<([f32; 4], bool)> {
+    pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, idle: bool, paused: bool) -> Option<([f32; 4], bool)> {
+        if idle && paused {
+            let until = crate::render::now_ms() + 6.;
+            while self.tiles.follow(laid, pose, true)?.1 && crate::render::now_ms() < until {}
+        }
         let (tile, left) = self.tiles.follow(laid, pose, idle)?;
         if self.adopted.take().is_some() || !Rc::ptr_eq(&self.pixels, &tile.pixels) {
             self.pixels = tile.pixels.clone();
@@ -54,7 +58,7 @@ impl Paved {
             let path = placed(placement, path());
             let pixels = Rc::make_mut(&mut self.pixels).as_mut_slice();
             self.outline.trace(estimate.data.chunks_exact(4).map(|c| if c[0] > 120 { 240 } else { 0 }), &path, pixels, 0);
-            pixels.chunks_exact_mut(4).for_each(|p| p[1] = p[0]);
+            pixels.chunks_exact_mut(4).for_each(|p| { p[1] = p[0]; p[2] = 0; });
             kit.write_mask(&self.texture, &self.pixels);
         }
         placement

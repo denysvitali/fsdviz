@@ -159,7 +159,7 @@ impl BuildingsPainter {
     }
 
     /// A cut part is hidden unless it has a safe offset in decimetres.
-    pub fn set_hidden(&self, id: TileId, hidden: &[bool], offsets: &[super::buildings_cut::Placement]) {
+    pub fn set_hidden(&self, id: TileId, hidden: &[bool], offsets: &[super::buildings_cut::Placement], blocked: &[usize]) {
         let Some(t) = self.tiles.iter().find(|t| t.id == id) else { return };
         let size = t.visibility.size();
         let mut bytes = vec![0u8; (size.width * size.height) as usize];
@@ -170,6 +170,7 @@ impl BuildingsPainter {
             bytes[2 * fit.id] = 128u8.saturating_add_signed(fit.dx);
             bytes[2 * fit.id + 1] = fit.dz.map_or(0, |z| 128u8.saturating_add_signed(z));
         }
+        for &id in blocked { bytes[2 * id] = 0; }
         self.kit.write_mask(&t.visibility, &bytes);
     }
 

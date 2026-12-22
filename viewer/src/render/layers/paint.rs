@@ -32,7 +32,6 @@ pub struct FlatUniform {
     pub paint: [f32; 4],
     pub pose: [f32; 4],
     pub mode: [f32; 4],
-    pub parking: [f32; 4],
 }
 
 impl FlatUniform {
@@ -252,8 +251,9 @@ pub struct PaintSlot {
     drawn: Option<[Option<u32>; 4]>,
     /// The version of the laid road drawn instead.
     laid: Option<LaidPaint>,
-    /// Whether that road comes from lanes rather than scans.
-    estimated: bool,
+    /// Centre lines in the slot's coordinates for merging the parking scan.
+    pub lines: Vec<[[f32; 2]; 2]>,
+    pub revision: u64,
     lane_packet: Option<(usize, bool, Option<u64>)>,
     point_packet: Option<usize>,
     traced: Vec<(u32, Rc<Vec<Line>>)>,
@@ -269,7 +269,8 @@ impl PaintSlot {
             vertices: Dynamic::new("paint", PAINT_CAP),
             drawn: None,
             laid: None,
-            estimated: false,
+            lines: vec![],
+            revision: 0,
             lane_packet: None,
             point_packet: None,
             traced: vec![],
@@ -280,6 +281,8 @@ impl PaintSlot {
 
     fn forget_laid(&mut self) {
         self.laid = None;
+        self.lines.clear();
+        self.revision += 1;
     }
 
     pub fn reset_history(&mut self) {
@@ -371,6 +374,7 @@ impl PaintSlot {
             let strokes = strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live);
             let joins = joint.as_ref().map_or_else(|| vec![[None; 2]; strokes.len()], |j| seams(&strokes, j));
             for (s, join) in strokes.iter().zip(joins) {
+                self.remember(s);
                 quad(&mut out, s, join);
             }
         }
@@ -389,12 +393,12 @@ impl PaintSlot {
         self.reset_history();
         let (origin, strokes, stripes) = laid.paint(pose)?;
         self.laid = Some((key, origin));
-        self.estimated = laid.estimated();
         let mut out = vec![];
         for stripe in stripes.iter().filter(|_| crossings) {
             bar(&mut out, stripe, rules);
         }
         for stroke in strokes.iter().filter(|_| lanes) {
+            self.remember(stroke);
             quad(&mut out, stroke, [None; 2]);
         }
         self.vertices.write(kit, &out);
@@ -442,6 +446,7 @@ impl PaintSlot {
         let color = linear(0xe4e8ed).to_array();
         let mut emit = |a: [f64; 2], b: [f64; 2], confidence: f64| {
             let (x, z) = (b[0] - a[0], b[1] - a[1]);
+            self.lines.push([a, b].map(|p| p.map(|v| v as f32)));
             let radius = 0.06 / x.hypot(z).max(0.001);
             for k in QUAD {
                 let p = if k < 2 { a } else { b };
@@ -465,11 +470,10 @@ impl PaintSlot {
         true
     }
 
-    pub fn estimated(&self) -> bool {
-        if self.laid.is_some() {
-            return self.estimated;
+    fn remember(&mut self, s: &Stroke) {
+        if s.alpha[0].max(s.alpha[1]) > 0.4 {
+            self.lines.push([s.a, s.b].map(|p| p.map(|v| v as f32)));
         }
-        self.lane_packet.is_some_and(|(_, _, key)| key.is_some())
     }
 
     pub fn write_uniform(&self, kit: &Kit) {

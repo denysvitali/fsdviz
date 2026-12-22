@@ -509,6 +509,8 @@ const JUMP: f64 = 2.0;
 /// Cached tiles align within a few frames of a seek. Never leave the scene
 /// empty for longer: the GPS fit is within a few metres.
 const PREPARE_MS: f64 = 300.;
+/// Bound cold waits even when an offline provider never replies.
+const MAP_MS: f64 = 1800.;
 /// A cold map can require a provider session and several tile requests.
 const ACQUIRE_MS: f64 = 8000.;
 
@@ -534,6 +536,7 @@ pub struct Snap {
     /// The last estimate's absolute target: the next must agree.
     tracking: Tracking,
     motion: Motion,
+    pub(super) waiting_for_map: bool,
 }
 
 /// After a paused seek, give cached tiles a short chance to align before
@@ -654,7 +657,7 @@ impl Snap {
         if let Motion::Preparing(start) | Motion::Gliding(start) = self.motion {
             if !align || self.at.is_some_and(|(t, _)| time != t) || now - start >= ACQUIRE_MS {
                 self.motion = Motion::Following;
-            } else if now - start >= PREPARE_MS {
+            } else if now - start >= if self.waiting_for_map { MAP_MS } else { PREPARE_MS } {
                 self.motion = Motion::Gliding(start);
             }
         }
@@ -749,7 +752,7 @@ impl Snap {
                 }
                 self.yaw = (self.yaw + approach(e.yaw - self.yaw, 0.009)).clamp(-MAX_YAW, MAX_YAW);
                 let arrived = (e.right - self.right).abs() < 0.03 && (e.yaw - self.yaw).abs() < 5e-4;
-                if arrived || !matches!(self.motion, Motion::Gliding(_)) {
+                if (arrived || !matches!(self.motion, Motion::Gliding(_))) && !(self.preparing() && self.waiting_for_map) {
                     self.motion = Motion::Following;
                 }
             }
@@ -797,6 +800,28 @@ mod tests {
         s.begin_replay(30., 4000., true);
         s.begin_replay(30., 4000. + ACQUIRE_MS, true);
         assert!(!s.acquiring(), "without tiles the wait ends");
+    }
+
+    #[test]
+    fn a_paused_seek_waits_for_nearby_streets_but_never_blocks_playback() {
+        let mut s = Snap::default();
+        let fix = Estimate { right: 1., yaw: 0., confidence: 1. };
+        s.begin_replay(10., 0., true);
+        s.waiting_for_map = true;
+        s.step(10., 100., 1., Observation::Street(fix), Clock::Replay);
+        s.begin_replay(10., PREPARE_MS + 10., true);
+        assert!(s.preparing());
+        s.waiting_for_map = false;
+        s.begin_replay(10., 600., true);
+        assert!(!s.preparing());
+        s.begin_replay(30., 1000., true);
+        s.waiting_for_map = true;
+        s.begin_replay(30., 1000. + MAP_MS, true);
+        assert!(!s.preparing());
+        s.begin_replay(50., 4000., true);
+        s.waiting_for_map = true;
+        s.begin_replay(50.01, 4010., false);
+        assert!(!s.preparing());
     }
 
     #[test]

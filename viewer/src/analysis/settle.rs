@@ -2,13 +2,15 @@
 //!
 //! Reports flicker: a van reads as a car for a few packets, a box near a
 //! size limit changes model with every centimetre, and a parked car turns
-//! end for end. Class, size and front therefore follow the last two seconds
-//! of the same track. Membership, order, positions, lamps and warnings stay
+//! end for end. Class and size follow the last two seconds of the same
+//! road user. A stationary vehicle retains its first credible front.
+//! Membership, order, positions, lamps and warnings stay
 //! the current packet's. Pedestrians turn in velocity.rs.
 use std::borrow::Cow;
 
-use super::pose::angle;
-use super::track_motion::Unique;
+use super::pose::{angle, crosses_pose_gap, interpolate, relative, Relative};
+use super::route::{route_index, Pose};
+use super::track_motion::{project, Unique};
 use super::traffic_body::{shape, Shape};
 use crate::log::model::{Lists, Track};
 
@@ -21,6 +23,7 @@ const GAP: f64 = 0.3;
 struct Class {
     kind: u8,
     count: f64,
+    unknown: bool,
     /// Width, height and length, summed.
     size: [f64; 3],
 }
@@ -35,25 +38,65 @@ struct Look {
     flipped: bool,
     /// Reports facing the current way, less those facing the other.
     ahead: i32,
+    family: Option<Shape>,
+    parked: bool,
+    reverse: bool,
+    recent_class: bool,
 }
 
 impl Look {
     fn new(t: &Track, time: f64, open: bool) -> Self {
-        let mut look = Self { first: *t, since: time, open, classes: Vec::with_capacity(2), flipped: false, ahead: 0 };
+        let body = shape(t);
+        let mut look = Self {
+            first: *t, since: time, open, classes: Vec::with_capacity(2), flipped: false, ahead: 0,
+            family: (body != Shape::Block).then_some(body),
+            parked: body.vehicle().is_some() || body == Shape::Block,
+            reverse: false, recent_class: body != Shape::Block,
+        };
         look.add(t, time);
         look
     }
 
-    /// The report before `first`, unless the ID went to someone else. A
-    /// short dropout doesn't end the look.
-    fn follow(&mut self, t: Option<&Track>, time: f64) {
-        let near = |t: &&Track| {
-            f64::from((t.x - self.first.x).hypot(t.y - self.first.y)) <= 2. + 70. * (self.since - time)
-        };
-        match t {
-            Some(t) if near(&t) => self.add(t, time),
-            None if self.since - time < GAP => {}
-            _ => self.open = false,
+    /// Compare in the current car frame. Unknown is compatible with one
+    /// family, never a way to carry a vehicle vote across to a pedestrian.
+    fn follow(&mut self, t: &Track, time: f64, anchor: &Track, transform: Option<Relative>, vote: bool) {
+        let mut t = *t;
+        if let Some(r) = transform {
+            let (x, y, yaw) = project(&t, r);
+            (t.x, t.y, t.yaw) = (x as f32, y as f32, yaw as f32);
+        }
+        let kind = shape(&t);
+        if kind != Shape::Block {
+            if self.family.is_some_and(|s| s != kind && (s.vehicle().is_none() || kind.vehicle().is_none())) {
+                self.open = false;
+                return;
+            }
+            self.family = Some(kind);
+        }
+        let dt = self.since - time;
+        let jump = f64::from((t.x - self.first.x).hypot(t.y - self.first.y));
+        // Within the same pose plane a recycled ID must also be reachable.
+        if dt > GAP || jump > 2. + 70. * dt {
+            self.open = false;
+            return;
+        }
+        // A noisy parked box wanders as it comes into view. Keep the
+        // oldest unambiguous front on its axis until the centre has
+        // progressed at least half a vehicle length along that axis.
+        let (s, c) = anchor.yaw.sin_cos();
+        let (dx, dy) = (t.x - anchor.x, t.y - anchor.y);
+        let along = (dx * c - dy * s).abs();
+        let across = (dy * c + dx * s).abs();
+        self.parked &= transform.is_some() && along < (anchor.length * 0.5).clamp(2., 4.) && across < 2.;
+        let front = (t.yaw - anchor.yaw).cos();
+        if self.parked && front.abs() > 0.7 && kind.vehicle().is_some() {
+            self.reverse = front < 0.;
+        }
+        if vote {
+            self.add(&t, time);
+        } else {
+            self.open = self.parked;
+            (self.first, self.since) = (t, time);
         }
     }
 
@@ -62,22 +105,26 @@ impl Look {
         self.ahead += if self.flipped { -1 } else { 1 };
         (self.first, self.since) = (*t, time);
         let size = [t.width, t.height, t.length].map(f64::from);
-        match self.classes.iter_mut().find(|c| c.kind == t.kind) {
+        match self.classes.iter_mut().find(|c| c.kind == t.kind && c.unknown == (shape(t) == Shape::Block)) {
             Some(c) => {
                 c.count += 1.;
                 c.size.iter_mut().zip(size).for_each(|(a, b)| *a += b);
             }
-            None => self.classes.push(Class { kind: t.kind, count: 1., size }),
+            None => self.classes.push(Class { kind: t.kind, count: 1., unknown: shape(t) == Shape::Block, size }),
         }
     }
 
     /// `shown` with the usual class of the window and its mean size. The
     /// current class wins a tie.
     fn dress(&self, shown: &Track) -> Track {
-        let c = self.classes.iter().rev().max_by(|a, b| a.count.total_cmp(&b.count)).expect("holds the current report");
+        // Unknown is an abstention. Expire positive evidence promptly
+        // when only unknown boxes have arrived for a while.
+        let c = self.classes.iter().rev().filter(|c| c.unknown != self.recent_class)
+            .max_by(|a, b| a.count.total_cmp(&b.count)).expect("holds the current report");
         let [width, height, length] = c.size.map(|v| (v / c.count) as f32);
         let mut t = Track { kind: c.kind, width, height, length, ..*shown };
-        if self.ahead < 0 && shape(&t) != Shape::Pedestrian {
+        let turn = if self.parked { self.reverse } else { self.ahead < 0 };
+        if turn && shape(&t) != Shape::Pedestrian {
             t.yaw = angle(f64::from(t.yaw) + std::f64::consts::PI) as f32;
         }
         t
@@ -85,19 +132,32 @@ impl Look {
 }
 
 /// Settles `shown`, the tracks of packet `i` in their order.
-pub(super) fn settle<'a>(stream: &Lists<Track>, i: usize, shown: Cow<'a, [Track]>) -> Cow<'a, [Track]> {
+pub(super) fn settle<'a, P: Pose>(stream: &Lists<Track>, route: &[P], i: usize, shown: Cow<'a, [Track]>) -> Cow<'a, [Track]> {
     if shown.is_empty() || i == 0 { return shown; }
     let (now, current) = (stream.time(i), stream.items(i));
     let ids = Unique::new(current);
     let mut looks: Vec<Look> = current.iter().map(|t| Look::new(t, now, ids.get(t.id).is_some())).collect();
+    let origin = interpolate(route, now);
     let mut newer = now;
     for j in (0..i).rev().filter(|j| j.is_multiple_of(STEP)) {
         let time = stream.time(j);
-        if now - time > WINDOW || newer - time > GAP { break; }
+        let vote = now - time <= WINDOW;
+        // Cover a short stop even without a replay index. Continuity
+        // carries the axis through longer stops and gaps.
+        if !vote && (time * 6.).floor() == (newer * 6.).floor() { continue; }
+        if now - time > 2. * WINDOW || newer - time > GAP
+            || crosses_pose_gap(route, route_index(route, time), route_index(route, newer)) { break; }
+        let transform = origin.zip(interpolate(route, time)).map(|(to, from)| relative(Some(&from), Some(&to)));
         let frame = Unique::new(stream.items(j));
         let mut open = false;
-        for look in looks.iter_mut().filter(|l| l.open) {
-            look.follow(frame.get(look.first.id), time);
+        for (look, anchor) in looks.iter_mut().zip(current).filter(|(l, _)| l.open) {
+            if !vote && !look.parked { look.open = false; continue; }
+            if let Some(t) = frame.get(anchor.id) {
+                look.follow(t, time, anchor, transform, vote);
+                if look.open && now - time < 0.35 && shape(t) != Shape::Block { look.recent_class = true; }
+            } else if look.since - time >= GAP || frame.duplicate(anchor.id) {
+                look.open = false;
+            }
             open |= look.open;
         }
         if !open { break; }
@@ -122,7 +182,7 @@ mod tests {
             s.commit(i as f64 * PACKET, ());
         }
         let shown = Cow::Owned(s.items(n - 1).to_vec());
-        settle(&s, n - 1, shown).into_owned()
+        settle::<crate::analysis::route::Fix>(&s, &[], n - 1, shown).into_owned()
     }
 
     fn turned(a: f32, b: f32) -> f32 {
@@ -141,6 +201,18 @@ mod tests {
         let t = last(frames(50))[0];
         assert_eq!(t.kind, 8);
         assert!(turned(t.yaw, odd.yaw) < 1e-3);
+    }
+
+    #[test]
+    fn an_unknown_box_cannot_bridge_a_change_of_road_user() {
+        let car = test_track(3, 1, 12., 3., 0.);
+        let unknown = Track { kind: 0, ..car };
+        let walker = Track { kind: 7, width: 0.6, length: 0.5, ..car };
+        let mut frames = vec![vec![car]; 51];
+        frames.extend(vec![vec![unknown]; 6]);
+        assert_eq!(shape(&last(frames.clone())[0]), Shape::Sedan);
+        frames.push(vec![walker]);
+        assert_eq!(shape(&last(frames)[0]), Shape::Pedestrian);
     }
 
     #[test]

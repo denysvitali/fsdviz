@@ -141,6 +141,9 @@ impl Loader {
                 }
             }
         }
+        out.pending = self.slots.iter().any(|s| {
+            matches!(s.data, Data::Waiting | Data::Decoding(_)) && s.id == TileId::containing(lat, lon, s.theme.zoom())
+        });
         if changed || out.tiles.is_empty() { self.publish(out); }
         busy
     }
@@ -271,6 +274,18 @@ mod tests {
         // Far away both are dropped, and consumers hear of it.
         loader.update(at(46.0, 7.0), &mut near, |_, _| TileState::Pending);
         assert!(near.tiles.is_empty() && near.revision != revision);
+    }
+
+    #[test]
+    fn the_map_waits_only_for_its_own_detail_tiles() {
+        let (mut loader, mut near) = (Loader::default(), Nearby::default());
+        let car = at(47.366, 8.534);
+        loader.update(car, &mut near, |_, _| TileState::Pending);
+        assert!(near.pending);
+        loader.update(car, &mut near, |theme, id| {
+            if id == TileId::containing(car.0, car.1, theme.zoom()) { TileState::Missing } else { TileState::Pending }
+        });
+        assert!(!near.pending);
     }
 
     #[test]

@@ -63,8 +63,15 @@ impl Field {
     }
 
     /// Shift along the normal `(dir.z, -dir.x)` from `p` onto the closest
-    /// aligned segment within `reach` (at most 1 m), and that segment.
+    /// aligned segment within `reach`, and that segment.
     pub fn at(&self, p: [f64; 2], dir: [f64; 2], reach: f64) -> Option<(f64, usize)> {
+        let (shift, k) = self.nearest(p, dir, reach)?;
+        let t = ((reach - shift.abs()) / TAPER.min(reach)).min(1.0);
+        Some((shift * t * t * (3.0 - 2.0 * t), k))
+    }
+
+    /// Signed distance before the edge taper, for reciprocal matching.
+    pub(super) fn nearest(&self, p: [f64; 2], dir: [f64; 2], reach: f64) -> Option<(f64, usize)> {
         let mut best = (reach, 0.0, None);
         // Midpoints lie within half a segment along and a little over
         // `reach` across.
@@ -89,8 +96,7 @@ impl Field {
                 }
             }
         }
-        let t = ((reach - best.0) / TAPER.min(reach)).min(1.0);
-        best.2.map(|k| (best.1 * t * t * (3.0 - 2.0 * t), k))
+        best.2.map(|k| (best.1, k))
     }
 }
 

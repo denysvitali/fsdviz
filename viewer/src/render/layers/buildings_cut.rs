@@ -540,11 +540,75 @@ impl Evidence {
     }
 }
 
+/// A short corridor from the roof to the camera plus the footprints of
+/// nearby reported vehicles. These clear only the current frame. A parked
+/// car on private land must not permanently erase a building from the map.
+#[derive(Default)]
+pub struct Foreground(Vec<(glam::Vec3, f32)>);
+
+impl Foreground {
+    pub fn new(eye: glam::Vec3, centre: f32, tracks: &[Track]) -> Self {
+        use glam::Vec3;
+        let mut samples = Vec::new();
+        let roof = Vec3::new(0., 1., centre);
+        let steps = eye.distance(roof).ceil().clamp(1., 96.) as usize;
+        for i in 0..=steps {
+            let k = i as f32 / steps as f32;
+            let p = roof.lerp(eye, k);
+            if p.y > 60. { break; }
+            samples.push((p, 1.85 - k));
+        }
+        for t in tracks.iter().filter(|t| super::lane_road::vehicle(t) && t.x.abs() < 38. && t.y.abs() < 12.) {
+            let (s, c) = t.yaw.sin_cos();
+            let p = Vec3::new(-t.y, 0.8, -t.x);
+            let axis = Vec3::new(s, 0., -c) * (0.5 * t.length);
+            let steps = t.length.ceil().clamp(1., 32.) as usize;
+            for i in 0..=steps {
+                samples.push((p + axis * (2. * i as f32 / steps as f32 - 1.), t.width * 0.5 + 0.15));
+            }
+        }
+        Self(samples)
+    }
+
+    pub fn blockers(&self, plan: &Plan, model: glam::Mat4, hidden: &[bool], offsets: &[Placement]) -> Vec<usize> {
+        let inverse = model.inverse();
+        let mut blocked = vec![];
+        for &(sample, radius) in &self.0 {
+            let local = inverse.transform_point3(sample);
+            let p = [local.x, local.y];
+            let hit = |i: usize, point, radius| {
+                let part = &plan.parts[i];
+                // Allow for roof pitch and the eaves past the footprint.
+                sample.y >= part.min_height - 0.6 && sample.y < part.height + 3.
+                    && plan.distance(i as u32, point) < radius
+            };
+            plan.near(p, radius, |id| {
+                let i = id as usize;
+                if !hidden[i] && !blocked.contains(&i) && hit(i, p, radius) {
+                    blocked.push(i);
+                }
+            });
+            // Invert buildings.wgsl's optional street setback too.
+            for fit in offsets {
+                if blocked.contains(&fit.id) { continue; }
+                let scale = if fit.dz.is_some() { 0.875 } else { 1. };
+                let shift = glam::Vec3::new(fit.dx as f32, 0., fit.dz.unwrap_or(0) as f32) * 0.1;
+                let q = inverse.transform_point3((sample - shift) / scale);
+                if hit(fit.id, [q.x, q.y], radius / scale) { blocked.push(fit.id); }
+            }
+        }
+        blocked.sort_unstable();
+        blocked
+    }
+}
+
 /// One tile's hidden parts.
 #[derive(Clone, Debug, Default)]
 pub struct TileCut {
     pub hidden: Vec<bool>,
     pub offsets: Vec<Placement>,
+    /// Foreground occlusion is camera-dependent, never route evidence.
+    pub blocked: Vec<usize>,
     /// Pose plane → tile metres the cut was built with.
     basis: Option<Affine2>,
     epoch: u64,
@@ -663,6 +727,20 @@ mod tests {
         let poses = Poses::Local(&log.poses);
         let pose = with_poses!(poses, r => pose_at(through(r, time), time));
         ev.observe(log, poses, pose.as_ref(), &[], time, false);
+    }
+
+    #[test]
+    fn only_the_obstructing_wall_is_removed_when_orbiting() {
+        use glam::{Mat4, Vec3};
+        let buildings = plan(&[([5., -2.], [11., 2.], 0.), ([5., 6.], [11., 10.], 0.)]);
+        let model = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let blocked = |eye, cars: &[Track]| Foreground::new(eye, 0., cars)
+            .blockers(&buildings, model, &[false; 2], &[]);
+        assert_eq!(blocked(Vec3::new(12., 9., 0.), &[]), [0]);
+        assert!(blocked(Vec3::new(-12., 9., 0.), &[]).is_empty());
+        assert!(blocked(Vec3::new(10., 50., 0.), &[]).is_empty());
+        let car = crate::analysis::velocity::test_track(1, 1, 0., -4.5, 0.);
+        assert_eq!(blocked(Vec3::Y * 8., &[car]), [0]);
     }
 
     #[test]

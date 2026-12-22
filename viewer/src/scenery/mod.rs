@@ -288,6 +288,10 @@ impl Scenery {
         self.snap.begin_replay(time, now, align && self.online());
     }
 
+    pub fn wait_for_map(&mut self, waiting: bool) {
+        self.snap.waiting_for_map = waiting;
+    }
+
     /// Feeds the road snap from the original GPS frame.
     /// True when the correction moved visibly (redraw).
     pub fn step_snap(&mut self, time: f64, now: f64, quality: f32, observation: snap::Observation, clock: snap::Clock) -> bool {

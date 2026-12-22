@@ -11,7 +11,7 @@ use super::pose::{angle, crosses_pose_gap, pose_at, PoseSample};
 use super::route::route_index;
 use super::settle::settle;
 use super::track_motion::Unique;
-use super::traffic_body::{covered, shape, Body, Shape, Source};
+use super::traffic_body::{add_reconstruction, covered, shape, Body, Shape, Source};
 use super::velocity::{facing, ground_velocity};
 use crate::log::model::{Log, Track};
 
@@ -65,6 +65,11 @@ impl Place {
 struct Open {
     track: Track,
     place: Place,
+    since: f64,
+    /// Start of continuous forward motion contradicting the old front.
+    opposed: Option<f64>,
+    /// A bus-sized unknown that just received its first bus class.
+    candidate: Option<f64>,
     /// Over the ground, m/s east and north, when reported.
     velocity: Option<(f64, f64)>,
 }
@@ -96,6 +101,9 @@ struct User {
     /// Whose paint this ID wears from a time on.
     looks: Vec<(f64, u16)>,
     jumps: Vec<Jump>,
+    /// Sparse world bearings. The box still supplies its exact axis.
+    fronts: Vec<(f64, f64)>,
+    buses: Vec<(f64, f64, u8)>,
 }
 
 /// Grows with the recording. Holds appearances and jumps, not packets.
@@ -120,6 +128,17 @@ fn kin(a: &Track, b: &Track) -> bool {
         _ => 0,
     };
     group(a) == group(b)
+}
+
+// Reclassify only the uninterrupted, dimensionally consistent approach
+// of a subsequently confirmed bus. Never guess from the box size alone.
+fn bus_box(t: &Track) -> bool {
+    t.length >= 7. && t.height >= 2.5 && t.width >= 1.8
+}
+
+fn old_box_matches(old: &Track, t: &Track) -> bool {
+    (old.length - t.length).abs() < 0.25 * t.length && (old.width - t.width).abs() < 0.6
+        && (old.height - t.height).abs() < 0.6 && (old.yaw - t.yaw).cos().abs() > 0.9
 }
 
 impl Continuity {
@@ -151,10 +170,42 @@ impl Continuity {
         let mut known = std::mem::take(&mut self.open);
         let mut born = vec![];
         for t in items.iter().filter(|t| ids.get(t.id).is_some()) {
-            let place = Place::of(t, &car);
+            let mut place = Place::of(t, &car);
             let velocity = ground_velocity(t, speed, yaw_rate).map(|(f, l)| (f * c - l * s, f * s + l * c));
+            let (mut since, mut opposed, mut candidate) = (time, None, None);
             match known.get(&t.id) {
-                Some(old) if old.place.distance(place) <= 2. + 70. * dt => {
+                Some(old) if kin(&old.track, t) && old.place.distance(place) <= 2. + 70. * dt => {
+                    // A long-lived unknown ID can change size or jump to
+                    // another object before it gets a positive class.
+                    if shape(t) != Shape::Block || (bus_box(&old.track) && old_box_matches(&old.track, t)
+                        && old.place.distance(place) < 0.8 + 35. * dt) {
+                        since = old.since;
+                    }
+                    if shape(t).vehicle().is_some() {
+                        let user = self.users.entry(t.id).or_default();
+                        if let Some(start) = old.candidate.filter(|_| shape(t) == Shape::Bus && bus_box(t) && old_box_matches(&old.track, t)) {
+                            user.buses.push((start, before, t.kind));
+                        }
+                        // Follow gradual turns. A momentary velocity spike
+                        // cannot swap front and rear while standing.
+                        if (place.heading - old.place.heading).cos() < -0.5 {
+                            if velocity.is_some_and(|(e, n)| e * place.heading.cos() + n * place.heading.sin() > 3.) {
+                                opposed = Some(old.opposed.unwrap_or(time));
+                            }
+                            if opposed.is_none_or(|start| time - start < 0.25) {
+                                place.heading = angle(place.heading + std::f64::consts::PI);
+                            } else if time - since < 1. {
+                                // The first clear motion disambiguates the
+                                // initial orientation of a new track.
+                                for (_, h) in user.fronts.iter_mut().rev().take_while(|(at, _)| *at >= since) {
+                                    *h = angle(*h + std::f64::consts::PI);
+                                }
+                            }
+                        }
+                        if user.fronts.last().is_none_or(|&(_, h)| (place.heading - h).cos() < 0.86) {
+                            user.fronts.push((time, place.heading));
+                        }
+                    }
                     if let Some(v) = velocity {
                         let expected = old.place.after(v, dt);
                         if JUMP.contains(&expected.distance(place)) {
@@ -164,9 +215,18 @@ impl Continuity {
                     }
                     known.remove(&t.id);
                 }
-                _ => born.push((*t, place)),
+                previous => {
+                    if let Some(old) = previous.filter(|p| shape(t) == Shape::Bus && shape(&p.track) == Shape::Block
+                        && bus_box(t) && bus_box(&p.track) && old_box_matches(&p.track, t)
+                        && p.place.distance(place) < 0.8 + 35. * dt) {
+                        candidate = Some(old.since.max(time - 3.));
+                        // A class transition did not drop the old box.
+                        known.remove(&t.id);
+                    }
+                    born.push((*t, place));
+                }
             }
-            self.open.insert(t.id, Open { track: *t, place, velocity });
+            self.open.insert(t.id, Open { track: *t, place, velocity, since, opposed, candidate });
         }
         for (id, old) in known {
             self.lost.push(self.dropouts.len());
@@ -179,7 +239,12 @@ impl Continuity {
         self.lost.retain(|&k| time - self.dropouts[k].seen < DROPOUT);
         for (t, place) in &born {
             let look = self.returned(log, t, *place, time).or_else(|| self.twin(t, &born, before)).unwrap_or(t.id);
-            self.users.entry(t.id).or_default().looks.push((time, look));
+            let user = self.users.entry(t.id).or_default();
+            user.looks.push((time, look));
+            if shape(t).vehicle().is_some() {
+                let heading = self.open[&t.id].place.heading;
+                user.fronts.push((time, heading));
+            }
         }
     }
 
@@ -198,12 +263,16 @@ impl Continuity {
         }).min_by(|a, b| a.2.total_cmp(&b.2))?;
         self.lost.swap_remove(n);
         let packet = self.dropouts[k].packet;
-        let settled = settle(&log.tracks, packet, log.tracks.items(packet).into());
+        let settled = settle(&log.tracks, &log.poses, packet, log.tracks.items(packet).into());
         let d = &mut self.dropouts[k];
         if let Some(t) = settled.iter().find(|s| s.id == d.track.id) { d.track = *t; }
         d.track.alert = Default::default();
         d.track.indicator = None;
         (d.end, d.to, d.same) = (time, place, d.track.id == t.id);
+        if shape(t).vehicle().is_some() && (d.from.heading - d.to.heading).cos() < -0.5 {
+            d.to.heading = angle(d.to.heading + std::f64::consts::PI);
+            self.open.get_mut(&t.id).unwrap().place.heading = d.to.heading;
+        }
         if person {
             // East and north, as if the car faced east.
             d.from.heading = -facing(-d.from.heading, d.velocity);
@@ -242,8 +311,24 @@ impl Continuity {
         for body in bodies.iter_mut().filter(|b| b.source != Source::Stationary) {
             body.look = self.look(body.track.id, time);
             let Some(user) = self.users.get(&body.track.id) else { continue };
+            if shape(&body.track) == Shape::Block && bus_box(&body.track) {
+                let k = user.buses.partition_point(|b| b.1 <= time);
+                if let Some(&(_, _, kind)) = user.buses.get(k).filter(|b| b.0 <= time) {
+                    body.track.kind = kind;
+                }
+            }
+            let since = user.looks.partition_point(|l| l.0 <= time).checked_sub(1).map_or(0., |i| user.looks[i].0);
+            if shape(&body.track).vehicle().is_some() {
+                let n = user.fronts.partition_point(|v| v.0 <= time);
+                if let Some(&(at, heading)) = user.fronts[..n].last() {
+                    let yaw = f64::from(body.track.yaw);
+                    if at >= since && (car.heading - yaw - heading).cos() < 0. {
+                        body.track.yaw = angle(yaw + std::f64::consts::PI) as f32;
+                    }
+                }
+            }
             let n = user.jumps.partition_point(|j| j.from <= car.time);
-            for j in user.jumps[..n].iter().rev().take_while(|j| car.time - j.to < 5. * EASE) {
+            for j in user.jumps[..n].iter().rev().take_while(|j| j.from >= since && car.time - j.to < 5. * EASE) {
                 // Positions are interpolated through the jump as well.
                 let k = if car.time < j.to { (car.time - j.from) / (j.to - j.from) } else { ((j.to - car.time) / EASE).exp() };
                 body.track.x += ((j.offset.0 * c + j.offset.1 * s) * k) as f32;
@@ -253,7 +338,7 @@ impl Continuity {
         for d in self.missing(time) {
             let track = d.at(car);
             if bodies.iter().all(|b| covered(&track, &b.track) < 0.3) {
-                bodies.push(Body { track, source: Source::Bridged, look: d.look });
+                add_reconstruction(bodies, Body { track, source: Source::Bridged, look: d.look });
             }
         }
     }
@@ -303,6 +388,18 @@ mod tests {
     const PERSON: u8 = 7;
 
     #[test]
+    fn a_bus_needs_continuous_matching_boxes_and_two_reports() {
+        let bus = Track { length: 11., width: 2.5, height: 3.2, ..still(3, 9, 14., 0.) };
+        let unknown = Track { kind: 0, ..bus };
+        let brief = drive(|t| vec![if (0.8..0.81).contains(&t) { bus } else { unknown }]);
+        assert_eq!(shape(&drawn(&brief, 0.5)[0].track), Shape::Block);
+        let changed = drive(|t| vec![if t < 0.4 { Track { length: 7., ..unknown } }
+            else if t < 0.8 { unknown } else { bus }]);
+        assert_eq!(shape(&drawn(&changed, 0.2)[0].track), Shape::Block);
+        assert_eq!(shape(&drawn(&changed, 0.6)[0].track), Shape::Bus);
+    }
+
+    #[test]
     fn a_dropout_is_bridged_and_the_new_id_wears_the_old_paint() {
         let log = drive(|t| match t {
             t if t < 0.39 => vec![still(3, PERSON, 10., 2.)],
@@ -349,6 +446,17 @@ mod tests {
             assert_eq!(index.bridged(3, 0.59, &car).is_some(), follows);
             assert!(index.bridged(3, 0.3, &car).is_none() && index.bridged(3, 0.9, &car).is_none());
         }
+    }
+
+    #[test]
+    fn jitter_cannot_swap_the_front_but_ground_motion_can() {
+        let pi = std::f32::consts::PI;
+        let log = drive(|t| vec![Track {
+            vx: if t > 1.1 { -5. } else { 0. }, vy: 0.,
+            ..test_track(7, 1, 10. + (t * 12.).sin() as f32, 0., if t < 0.4 { 0. } else { pi })
+        }]);
+        assert!(drawn(&log, 0.9)[0].track.yaw.cos() > 0.99);
+        assert!(drawn(&log, 1.4)[0].track.yaw.cos() < -0.99);
     }
 
     #[test]

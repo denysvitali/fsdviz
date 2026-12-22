@@ -51,11 +51,13 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 - [Replay poses](../viewer/src/analysis/pose.rs) sample 24 ms behind the playhead, between packets up to 100 ms apart. When a packet came late they read the one after the playhead. On a gap the viewer holds the latest observation.
 - [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership and lights. Live and **Signals only** bypass the replay buffer.
 - Replay bridges road users that drop out for less than a second and return, keeps their paint under a new ID and eases jumps ([`continuity.rs`](../viewer/src/analysis/continuity.rs)). Nobody is extended who doesn't return. Live can't know, and inspecting shows the reports.
-- Except in **Signals only**, class, size and front follow the last two seconds of a track ([`settle.rs`](../viewer/src/analysis/settle.rs)), and pedestrians turn towards the way they walk ([`velocity.rs`](../viewer/src/analysis/velocity.rs)). Replay also hides people reported inside a vehicle and second boxes on it (`traffic_body::drop_doubles`). Live shows them all.
+- Outside **Signals only**, [class and size](../viewer/src/analysis/settle.rs) use the last two seconds of compatible reports. Unknown boxes abstain while a positive class is fresh. Replay can extend a confirmed bus model back up to three seconds through a continuous run of matching unknown boxes. Unresolved boxes stay solid and unclassified.
+- Replay holds the front of a stationary vehicle through ambiguous headings. Sustained motion can correct it. [Pedestrians](../viewer/src/analysis/velocity.rs) face the way they walk. Replay hides people reported inside a vehicle and second boxes on it (`traffic_body::drop_doubles`). Live shows them all.
+- Close signal heads facing the same way move apart with their posts so both indications remain visible. **Signals only** keeps the reported positions.
 
 ## Screenshots
 
-[Open visual bugs and synthetic replay tests](../TODO.md)
+[Replay fixes, screenshots and regression tests](../TODO.md)
 
 - Requires `npx playwright install chromium-headless-shell`, and the site served by `npm run preview`.
 - Timestamps accept fractional seconds. Use `--shots=3` to check for drift at each paused timestamp. Repeats wait 700 ms between captures and add a numbered suffix.
@@ -110,7 +112,7 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - Ten zones around the body. A closing zone gets a wash over the space left between body and nearest return, deepening towards it and never crossing it: orange within 1.12 m, red-orange within 64 cm, red within 30 cm (pulsing with replay time). Clear zones draw nothing.
 - The nearest return gets a marker and a distance in cm, on red with **STOP** at 30 cm or less. If a side obstacle is closest, the leading bumper can show a second distance on the opposite side within 1.12 m.
 - Chips keep their screen size and draw over everything (`Painter::overlay`). Their text is the shared stroke font (`lettering.rs`) drawn as anti-aliased capsules.
-- Chips say **NO DATA** (no contour within 0.5 s), **NO RETURNS** (every point at the horizon, as while reversing in recordings) or **UNCONFIRMED**. Empty space never reads as clear.
+- In Drive, **NO DATA**, **NO RETURNS** and **UNCONFIRMED** appear only during a slow forward correction after Reverse. During parking, **NO DATA** means the contour is absent or at least 0.5 s old. A pending read shows no stale distance or missing-data label. **NO RETURNS** means every point is at the horizon. Empty space never reads as clear. Measured warnings stay active in ordinary traffic.
 - In Drive or Reverse, two 3 m guide lines run from the leading bumper corners, with ticks at 1 m and 2 m. They redden towards a bar where the body would first touch a confirmed return. It uses the same bicycle model and 12:1 steering ratio as the wheel rig.
 - Firmware reference (2026.44.3.2): `libApVizGodot` `colorFromRubberbandPoint` and `cluster/rb_*`, `ap_visualization.zip` `bev_sdf_volume_shader`, and the `ParkAssistP2*` camera poses.
 - Recording to try it on: `FSDVIZ_PARK_OUT=/tmp/park.fsdv2 cargo test parking_fixture -- --ignored` (in `viewer/`), then capture [screenshots](#screenshots) with `--view=Car`.

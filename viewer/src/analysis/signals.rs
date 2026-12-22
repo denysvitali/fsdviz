@@ -161,6 +161,33 @@ pub fn directions(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Option<&'s
 /// could hide another lamp.
 pub fn heads(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Head> {
     let matched = directions(lights, fixed);
+    let mut row = lights.to_vec();
+    // Resolve close, co-facing housings sideways in the mast's own
+    // frame. Move both halves, so a pair keeps its measured centre.
+    // Match the arrows first and build the supports at the new positions.
+    for _ in 0..8 {
+        let mut changed = false;
+        for i in 1..row.len() {
+            let (before, tail) = row.split_at_mut(i);
+            let b = &mut tail[0];
+            for a in before {
+                if (a.height - b.height).abs() >= 1.25 || (a.yaw - b.yaw).cos() < 0.94 { continue; }
+                let (s, c) = a.yaw.sin_cos();
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let across = dy * c - dx * s;
+                if (dx * c + dy * s).abs() >= 0.85 || across.abs() >= 0.77 { continue; }
+                let order = if across.abs() < 0.01 { (b.height - a.height).signum() } else { across.signum() };
+                let half = (0.78 * order - across) / 2.;
+                a.x += half * s;
+                a.y -= half * c;
+                b.x -= half * s;
+                b.y += half * c;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    let lights = row.as_slice();
     let mounts = mounts(lights);
     lights
         .iter()
@@ -210,6 +237,19 @@ mod tests {
     }
     fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    }
+
+    #[test]
+    fn stacked_lights_keep_both_colours_and_move_with_their_posts() {
+        let low = MountedLight { x: 14., y: -3., height: 2.4, yaw: 0., state: 2 };
+        let high = MountedLight { height: 3., state: 1, ..low };
+        let pair = heads(&[low, high], &[]);
+        assert_eq!(pair, heads(&[high, low], &[]).into_iter().rev().collect::<Vec<_>>());
+        assert!((pair[0].position[0] - pair[1].position[0]).abs() > 0.7);
+        for (i, head) in pair.iter().enumerate() {
+            assert_eq!(head.position[0], head.post.unwrap().0[0]);
+            assert_eq!(head.lamp.unwrap().slot, if i == 0 { 2 } else { 0 });
+        }
     }
 
     #[test]

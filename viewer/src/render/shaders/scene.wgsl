@@ -998,8 +998,7 @@ fn fs_footprint(in: Footprint) -> @location(0) vec4f {
     return vec4f(in.shade.rgb * alpha + in.shade.w * pool, alpha);
 }
 
-// The plane and fs_paint use the same 3.75 cm cells in local metres.
-// Overlap the ramps so the road doesn't darken between two white stripes.
+// Fade the edge of the parking scan into the fitted street.
 fn paint_interior(local: vec2f) -> f32 {
     let edge = vec2f(510., 622.) * (0.0375 * 0.5) - abs(local);
     return smoothstep(0., 1.8, min(edge.x, edge.y));
@@ -1031,7 +1030,7 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         }
         if (material.lamp.surface == 9u && in.lamps.x > 0.5) {
             let rim = 1. - paint_interior(in.local.xz);
-            base.a *= 1. - rim * rim * rim;
+            base.a *= (1. - rim * rim * rim) * in.lamps.y;
         }
         // Unlit decals, including traffic lamps, use premultiplied alpha.
         let c = finish(mix(base.rgb, air(in.world), fog));

@@ -235,11 +235,24 @@ mod gpu {
                     placed
                 };
                 let fixed = f.log.landmarks.sample(f.time).map_or(&[][..], |i| f.log.landmarks.items(i));
-                for mut h in heads(&lights, fixed) {
+                for (mut h, l) in heads(&lights, fixed).into_iter().zip(&lights) {
                     if signals_only {
+                        h.position = [-l.y, l.height, -l.x];
                         h.bracket = None;
                         h.post = None;
                         h.arm = None;
+                    }
+                    if let Some((post, height)) = h.post {
+                        let eye = r.camera.eye();
+                        let ray = Vec3::new(0., 1., f.body_z) - eye;
+                        let t = ((post[0] as f32 - eye.x) * ray.x + (post[2] as f32 - eye.z) * ray.z)
+                            / (ray.x * ray.x + ray.z * ray.z).max(0.01);
+                        let p = eye + ray * t;
+                        if (0.0..1.).contains(&t) && p.y < height as f32 + 0.6
+                            && (p.x - post[0] as f32).hypot(p.z - post[2] as f32) < 0.25 + t * 1.1 {
+                            h.post = None;
+                            h.bracket = None;
+                        }
                     }
                     parts.add(&h);
                 }

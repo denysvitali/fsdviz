@@ -27,6 +27,10 @@ impl<'a> Unique<'a> {
         index
     }
 
+    pub(super) fn duplicate(&self, id: u16) -> bool {
+        self.slots.get(id as usize).or_else(|| self.extra.get(&id)) == Some(&usize::MAX)
+    }
+
     pub(super) fn get(&self, id: u16) -> Option<&'a Track> {
         let slot = self.slots.get(id as usize).or_else(|| self.extra.get(&id))?;
         self.frame.get(slot.checked_sub(1)?)
@@ -155,7 +159,7 @@ pub fn display_tracks<'a, P: Pose>(
             _ => a,
         }
     };
-    super::settle::settle(stream, i, shown)
+    super::settle::settle(stream, route, i, shown)
 }
 
 /// The tracks to draw at `time`, in the car frame of `pose` (the ego pose

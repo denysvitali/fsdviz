@@ -1,7 +1,7 @@
 //! A short, invented drive for the visual issues in TODO.md. Generate the
 //! same packets for the native checks and browser, never read a recording.
 use super::{file, read, uisv, Tab};
-use crate::analysis::clearance::{presence, Arc, Contour, Footprint, Reading};
+use crate::analysis::clearance::{presence, Contour, Footprint, Reading};
 use crate::analysis::continuity::Continuity;
 use crate::analysis::pose::{poses_at, replay_pose};
 use crate::analysis::track_motion::display_tracks;
@@ -134,8 +134,7 @@ fn overlay(log: &Log, t: f64, gear: u8) -> Overlay {
     let fp = Footprint::from_bounds(-3.7, 1., 1.05, 2.8);
     let contour = Contour::at(log, t);
     assert_eq!(Reading::of(&fp, contour), Reading::NoReturns);
-    let arc = Arc::new(gear, 0., fp.wheelbase);
-    Overlay::build(&Moment { fp, contour, arc, presence: presence(gear, log.speed.sample(t).copied()) })
+    Moment::at(log, t, fp, gear, presence(gear, log.speed.sample(t).copied()), |m| Overlay::build(&m))
 }
 
 #[test]
@@ -172,17 +171,13 @@ fn export_street() {
     std::fs::write(std::env::var_os("FSDVIZ_STREET_OUT").unwrap(), street()).unwrap();
 }
 
-// Open acceptance tests. Run individually with --ignored and remove the
-// corresponding ignore when fixing the issue. See TODO.md for the frames.
 #[test]
-#[ignore = "empty parking status obscures normal forward driving"]
 fn crawl_without_parking_status() {
     let log = read(&street());
     assert!(overlay(&log, 2., log.gear_at(2.)).labels.is_empty());
 }
 
 #[test]
-#[ignore = "a cold contour is presented as absent"]
 fn loading_is_not_missing() {
     let mut b = crate::log::LogBuilder::file_backed();
     b.push(&file(&[(0., horizon())]));
@@ -190,22 +185,27 @@ fn loading_is_not_missing() {
     let cold = log.clone(); // file index intact, decoded cache empty
     assert_eq!(cold.proximity_first_time(), Some(0.));
     let fp = Footprint::from_bounds(-3.7, 1., 1.05, 2.8);
-    let labels = Contour::with_at(&cold, 0., |contour| {
-        Overlay::build(&Moment { fp, contour, arc: Arc::new(ape::REVERSE, 0., fp.wheelbase), presence: 1. }).labels
-    });
-    assert!(!labels.iter().any(|s| s == "NO DATA"), "{labels:?}");
+    let labels = |log, t| Moment::at(log, t, fp, ape::REVERSE, 1., |m| Overlay::build(&m).labels);
+    assert!(labels(&cold, 0.).is_empty());
+    assert_eq!(cold.contour_cache.take_wanted().len(), 1);
+    assert_eq!(labels(&log, 0.), ["NO RETURNS"]);
+    assert_eq!(labels(&cold, 0.5), ["NO DATA"]);
 }
 
 #[test]
-#[ignore = "unknown votes outweigh positive bus observations"]
 fn classified_bus_replaces_unknown() {
     let log = read(&street());
     let bus = displayed(&log, 3.8, false)[0];
     assert_eq!(shape(&bus), Shape::Bus);
+    let mut continuity = Continuity::default();
+    continuity.extend(&log);
+    let pose = replay_pose(&log, poses_at(&log.poses, &log.route, 2.), 2.).unwrap();
+    let mut bodies = traffic_bodies(&displayed(&log, 2., false), false);
+    continuity.complete(2., &pose, &mut bodies);
+    assert_eq!(shape(&bodies[0].track), Shape::Bus);
 }
 
 #[test]
-#[ignore = "the front flips when the vote crosses half"]
 fn stationary_truck_keeps_its_front() {
     let log = read(&street());
     let before = displayed(&log, 12.9, false)[0];
@@ -217,14 +217,12 @@ fn stationary_truck_keeps_its_front() {
 }
 
 #[test]
-#[ignore = "class and size leak through a recycled ID"]
 fn recycled_id_does_not_turn_a_walker_into_a_car() {
     let log = read(&street());
     assert_eq!(shape(&displayed(&log, 17.4, false)[0]), Shape::Pedestrian);
 }
 
 #[test]
-#[ignore = "a bridge claims an ID already in use"]
 fn bridged_car_does_not_share_the_walkers_id() {
     let log = read(&street());
     let t = 17.4;
@@ -239,7 +237,6 @@ fn bridged_car_does_not_share_the_walkers_id() {
 }
 
 #[test]
-#[ignore = "red and green housings intersect"]
 fn distinct_signal_heads_have_room() {
     use crate::analysis::{signal_map::SignalMap, signals::heads};
     let log = read(&street());
@@ -255,7 +252,6 @@ fn distinct_signal_heads_have_room() {
 
 #[cfg(feature = "native")]
 #[test]
-#[ignore = "one displaced estimate breaks the continuous centre stripe"]
 fn solid_paint_survives_a_shifted_scan() {
     use crate::render::layers::Laid;
     let log = read(&street());
@@ -263,6 +259,11 @@ fn solid_paint_survives_a_shifted_scan() {
     let mut laid = Laid::default();
     assert!((0..100).any(|_| laid.advance(&log, &pose, Default::default()) == Some(false)));
     let (origin, strokes, _) = laid.paint(&pose).unwrap();
+    for line in &strokes {
+        if (30.0..=54.0).contains(&(origin.meters - line.a[1])) && line.alpha[0] > 0.5 {
+            assert!((line.a[0].abs() - 1.8).abs() < 0.25, "spurious branch at {:?}", line.a);
+        }
+    }
     // Visible solid strokes either side of the bad estimate. In this
     // straight scene the frame's -z axis is distance along the route.
     for side in [1., -1.] {

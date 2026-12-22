@@ -186,13 +186,9 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
     let riders = [Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal].map(|kind| {
         let t = riders::template(kind);
-        let mut paint = matte(0.91);
-        if kind == Rider::Block {
-            paint.alpha = Alpha::Batched;
-            paint.base[3] = 0.55;
-            paint.casts_shadow = false;
-        }
-        let body = Pools::slot(&mut slots, r, t.body.upload(&up, matte(0.91), paint));
+        // Keep unclassified boxes visibly solid and grounded, even when
+        // they span the road. Only a positive class earns a vehicle model.
+        let body = Pools::slot(&mut slots, r, t.body.upload(&up, matte(0.91), matte(0.91)));
         let wheel = t.wheel.map(|w| Pools::slot(&mut slots, r, w.upload(&up, matte(0.7), matte(0.7))));
         ProcPool { body, wheel, radius: t.radius, axles: t.axles, size: t.size }
     });
@@ -408,7 +404,7 @@ impl SceneLayer for Traffic {
                             pools.push(wheel, Instance::new(m * Mat4::from_translation(Vec3::new(0.0, radius, z)) * Mat4::from_rotation_x(spin)));
                         }
                     }
-                    if wheel.is_some() || kind == Shape::Animal {
+                    if wheel.is_some() || matches!(kind, Shape::Animal | Shape::Block) {
                         let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
                         pools.push(pools.shadow, Instance::new(m * blob));
                     }

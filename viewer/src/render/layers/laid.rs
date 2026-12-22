@@ -108,6 +108,29 @@ fn to_plane(at: &PoseSample, [x, z]: [f64; 2]) -> [f64; 2] {
     [at.east - z * c + x * s, at.north - z * s - x * c]
 }
 
+fn to_scene(at: &PoseSample, [e, n]: [f64; 2]) -> [f64; 2] {
+    let (s, c) = at.heading.sin_cos();
+    let (e, n) = (e - at.east, n - at.north);
+    [e * s - n * c, -e * c - n * s]
+}
+
+/// A whole scan can be displaced by more than PAIR. Only relax the
+/// limit for an isolated solid with the same parallel counterpart on
+/// both sides of the seam. A branch, double line or end fails this test.
+fn parallel(own: &Fitted, other: &Fitted, r: &crate::analysis::pose::Relative, n: &Node) -> Option<f64> {
+    if n.look.style.dash != 0. || n.alpha < 0.5 { return None; }
+    let dir = turned(r, n.dir);
+    let offset = |along: f64| {
+        let p = [n.p[0] + along * n.dir[0], n.p[1] + along * n.dir[1]];
+        let d = other.solid(moved(r, p), dir, n.look)?;
+        let q = [p[0] + d * n.dir[1], p[1] - d * n.dir[0]];
+        let back = own.solid(q, n.dir, n.look)?;
+        ((d + back).abs() < 0.15).then_some(d)
+    };
+    let d = offset(0.)?;
+    ((offset(-2.)? - d).abs() < 0.3 && (offset(2.)? - d).abs() < 0.3).then_some(d)
+}
+
 struct Band {
     index: i64,
     /// Never reused, so tiles know what they were made from.
@@ -119,6 +142,7 @@ struct Band {
     crossings: Vec<Vec<Stripe>>,
     /// Metres paved left and right of the path, every [`GRID`] of the band.
     width: Widths,
+    bays: Vec<kerb::Bay>,
     /// What this band draws, once its neighbours are there to meet.
     laid: Option<Laying>,
 }
@@ -362,9 +386,9 @@ impl Laid {
                 }
             }
         }
-        let width = self.widths(log, span, index, &middle, &track, (&fit, &origin));
+        let (width, bays) = self.widths(log, span, index, &middle, &track, (&fit, &origin));
         self.made += 1;
-        Band { index, id: self.made, from, origin, track, fit, crossings, width, laid: None }
+        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, laid: None }
     }
 
     /// Cuts a band's lines to its own ground and meets the next ones.
@@ -378,25 +402,45 @@ impl Laid {
         let owner = |at: f64| ((at / BAND).floor() as i64).clamp(ends[0], ends[1]);
         let curves: Vec<Curve> = band.fit.curves.iter().map(|curve| {
             let mut out = curve.clone();
-            for n in &mut out {
-                let at = band.track.station(to_plane(&band.origin, n.p));
-                // Solid lines overlap by a node, so that no gap shows.
+            let start = band.index as f64 * BAND;
+            let stations: Vec<_> = curve.iter().map(|n| band.track.station(to_plane(&band.origin, n.p))).collect();
+            // One offset per seam, not a fresh match at each node (which
+            // can leave little tails where a displaced stripe fades out).
+            let corrections = [0, 1].map(|side| {
+                let (other, r) = sides[side].as_ref()?;
+                let edge = start + side as f64 * BAND;
+                let (i, at) = stations.iter().enumerate()
+                    .min_by(|(_, a), (_, b)| (*a - edge).abs().total_cmp(&(*b - edge).abs()))?;
+                if (at - edge).abs() > 0.8 { return None; }
+                let n = curve[i];
+                let d = parallel(&band.fit, &other.fit, r, &n)?;
+                if d.abs() < PAIR { return None; }
+                // Keep the edge nearest the driven path. When both ends
+                // agree on the displacement this corrects the whole band.
+                let off = |p| band.track.locate(to_plane(&band.origin, p)).off;
+                let q = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
+                Some(if off(q) < off(n.p) { d } else { 0. })
+            });
+            for (n, at) in out.iter_mut().zip(stations) {
                 let spare = if n.look.style.dash == 0.0 { 1.0 } else { 0.0 };
                 if ![at, at - spare, at + spare].iter().any(|&m| owner(m) == band.index) {
                     n.alpha = 0.0;
-                    continue;
                 }
-                let past = [at - band.index as f64 * BAND, (band.index + 1) as f64 * BAND - at];
+                let past = [at - start, start + BAND - at];
                 let side = usize::from(past[1] < past[0]);
-                let Some((other, r)) = sides[side].as_ref().filter(|_| past[side] < EASE) else { continue };
-                let meet = 1.0 - smoothstep(past[side].abs(), 0.0, EASE);
-                match other.fit.at(moved(r, n.p), turned(r, n.dir), PAIR) {
-                    Some((d, _)) => {
-                        let d = 0.5 * d * meet;
-                        n.p = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
-                    }
-                    None => n.alpha *= smoothstep(past[side], 0.0, 2.0),
-                }
+                let d = if let [Some(a), Some(b)] = corrections {
+                    a + (b - a) * smoothstep(at, start, start + BAND)
+                } else if let Some(d) = corrections[side] {
+                    d * (1. - smoothstep(past[side], 0., EASE))
+                } else {
+                    let Some((other, r)) = sides[side].as_ref().filter(|_| past[side] < EASE) else { continue };
+                    let Some((d, _)) = other.fit.at(moved(r, n.p), turned(r, n.dir), PAIR) else {
+                        n.alpha *= smoothstep(past[side], 0.0, 2.0);
+                        continue;
+                    };
+                    d * smoothstep(-past[side], -EASE, EASE)
+                };
+                n.p = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
             }
             out
         }).collect();
@@ -439,11 +483,6 @@ impl Laid {
         Some([self.version, self.anchor(pose)?.from.poses[0] as u32])
     }
 
-    /// Whether the lines come from reported lanes rather than scans.
-    pub fn estimated(&self) -> bool {
-        self.bands.iter().all(|b| b.from.scan.is_none())
-    }
-
     /// Lines and crossing stripes, and the frame they are in.
     pub fn paint(&self, pose: &PoseSample) -> Option<(PoseSample, Vec<Stroke>, Vec<Stripe>)> {
         let origin = self.anchor(pose)?.origin;
@@ -472,12 +511,6 @@ mod tests {
     use super::*;
     use crate::analysis::terrain::tests::recording;
     use crate::log::{BevPoint, PointGroup};
-
-    fn to_scene(at: &PoseSample, [e, n]: [f64; 2]) -> [f64; 2] {
-        let (s, c) = at.heading.sin_cos();
-        let (e, n) = (e - at.east, n - at.north);
-        [e * s - n * c, -e * c - n * s]
-    }
 
     /// 200 m at 13 m/s between two lines whose trace wanders by a few
     /// centimetres and stops short in every other scan.
@@ -544,6 +577,48 @@ mod tests {
         assert!((0..200).any(|_| fresh.advance(&log, &pose, rules) == Some(false)));
     }
 
+    #[test]
+    fn a_crossing_vehicle_does_not_pave_a_side_street() {
+        let has_apron = |movement: f32| {
+            let mut log = drive();
+            for (i, y) in [(24, 5.), (25, 5. - movement)] {
+                let p = &log.poses[i];
+                let t = crate::analysis::velocity::test_track(1, 9, 84. - p.meters() as f32, y, std::f32::consts::FRAC_PI_2);
+                log.tracks.stage(crate::log::Track { length: 10., width: 2.5, ..t }).unwrap();
+                log.tracks.commit(p.time(), ());
+            }
+            let mut laid = Laid::default();
+            laid.advance(&log, &at(&log, 5.), PaintRules::default());
+            laid.bands.iter().any(|b| !b.bays.is_empty())
+        };
+        assert!(!has_apron(0.));
+        assert!(!has_apron(2.));
+        assert!(!has_apron(10.));
+    }
+
+    #[test]
+    fn a_parked_car_has_pavement_only_at_its_footprint() {
+        use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
+        let mut log = drive();
+        for p in &log.poses {
+            let t = crate::analysis::velocity::test_track(1, 1, 84. - p.meters() as f32, 3.6, 0.);
+            log.tracks.stage(crate::log::Track { length: 4., width: 1.8, ..t }).unwrap();
+            log.tracks.commit(p.time(), ());
+        }
+        let pose = at(&log, 5.);
+        let mut laid = Laid::default();
+        while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
+        let mut tiles = Tiles::default();
+        let (tile, _) = tiles.follow(&laid, &pose, true).unwrap();
+        let coverage = |m: f64| {
+            let [x, z] = to_scene(&tile.origin, [m, 3.6]);
+            let pixel = (ROW + z * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize;
+            tile.pixels[4 * pixel + 2]
+        };
+        assert!(coverage(84.) > 200);
+        assert_eq!([coverage(78.), coverage(90.)], [0, 0]);
+    }
+
     /// Spread over frames or made at once, a tile is the same.
     #[test]
     fn tiles_are_ready_in_time_and_equal_those_made_at_once() {
@@ -586,6 +661,24 @@ mod tests {
             let place = near.locate(p);
             assert!(place.off <= runs(&all, p) + 1.0 + 1e-9, "{p:?} {}", place.off);
         }
+    }
+
+    #[test]
+    fn wider_pairing_rejects_a_fork_a_second_line_and_a_change_of_colour() {
+        let line = |x: f64, slope: f64, yellow| (-5..=5).map(|z| Node {
+            p: [x + f64::from(z) * slope, f64::from(z)], dir: [0., 1.], alpha: 1.,
+            look: Look { style: Style { dash: 0., gap: 0., width: 0.13 }, yellow },
+        }).collect::<Curve>();
+        let normal = line(0., 0., false);
+        let n = normal[5];
+        let one = Fitted::new(vec![normal.clone()]);
+        let two = Fitted::new(vec![normal, line(1.2, 0., false)]);
+        let other = |slope, yellow| Fitted::new(vec![line(1.2, slope, yellow)]);
+        let r = crate::analysis::pose::Relative::default();
+        assert_eq!(parallel(&one, &other(0., false), &r, &n), Some(1.2));
+        assert_eq!(parallel(&one, &other(0.25, false), &r, &n), None);
+        assert_eq!(parallel(&one, &other(0., true), &r, &n), None);
+        assert_eq!(parallel(&two, &other(0., false), &r, &n), None);
     }
 
     #[test]

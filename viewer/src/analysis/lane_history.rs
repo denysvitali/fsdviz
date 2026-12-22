@@ -34,6 +34,22 @@ impl Fitted {
         Fitted { field: Field::new(segs.collect()), alphas: pairs().map(|w| 0.5 * (w[0].alpha + w[1].alpha)).collect(), curves }
     }
 
+    /// Wider search for parallel solid paint across a replay band seam.
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    pub(crate) fn solid(&self, p: [f64; 2], dir: [f64; 2], look: super::lane_fit::Look) -> Option<f64> {
+        let (d, mut index) = self.field.nearest(p, dir, 1.45)?;
+        if self.alphas[index] < 0.5 { return None; }
+        for c in &self.curves {
+            let count = c.len().saturating_sub(1);
+            if index < count {
+                let other = c[index].look;
+                return (look.yellow == other.yellow && other.style.dash == 0.).then_some(d);
+            }
+            index -= count;
+        }
+        None
+    }
+
     /// Sideways shift onto the matching line and that line's opacity.
     pub fn at(&self, p: [f64; 2], dir: [f64; 2], reach: f64) -> Option<(f64, f64)> {
         self.field.at(p, dir, reach).map(|(d, k)| (d, self.alphas[k]))

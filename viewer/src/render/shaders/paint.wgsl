@@ -12,8 +12,6 @@ struct Flat {
     pose: vec4f,
     // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth
     mode: vec4f,
-    // cos, sin, centre xz of the decoded type 29 mask, zero when absent
-    parking: vec4f,
 }
 
 @group(1) @binding(8) var<uniform> flat: Flat;
@@ -80,14 +78,6 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     // stripes at the 12 m handoff, even while the surfaces blend.
     let behind = step(12.0, in.world.z) * flat.paint.z;
     let slot = select(1.0 - behind, behind, flat.paint.y > 0.5);
-    // Blend the estimate into the observed paint on the registered tile.
-    let mask = flat.parking;
-    if (dot(mask.xy, mask.xy) > 0.5) {
-        let d = in.world.xz - mask.zw;
-        let p = vec2f(d.x * mask.x - d.y * mask.y, d.y * mask.x + d.x * mask.y);
-        let interior = paint_interior(p);
-        coverage *= 1. - interior * interior * interior;
-    }
     let alpha = coverage * slot * (1.0 - smoothstep(61.0, 94.0, length(in.world.xz)));
     if (simple) {
         // White and yellow on asphalt, graphite and cyan on plain ground.

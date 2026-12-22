@@ -2,7 +2,7 @@
 //! band of the path has its own tile. The next one is made while the car is
 //! still on the last, a little per frame.
 use super::kerb::{eased, GRID};
-use super::{to_plane, Laid, BAND};
+use super::{to_plane, to_scene, Laid, BAND};
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::{COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use std::rc::Rc;
@@ -23,12 +23,12 @@ struct Recipe {
     place: (usize, i64),
     ends: [i64; 2],
     /// Ids of the bands in reach, 0 while one is missing.
-    bands: Vec<u32>,
+    bands: Vec<(u32, bool)>,
 }
 
 impl Recipe {
     fn whole(&self) -> bool {
-        !self.bands.contains(&0)
+        self.bands.iter().all(|&(id, ready)| id != 0 && ready)
     }
 }
 
@@ -62,7 +62,11 @@ pub struct Tiles {
 impl Laid {
     fn recipe(&self, index: i64) -> Option<Recipe> {
         let ends = [self.ends[0].max(index + REACH.start()), self.ends[1].min(index + REACH.end())];
-        let bands = (ends[0]..=ends[1]).map(|k| self.band(k).map_or(0, |b| b.id)).collect();
+        let bands = (ends[0]..=ends[1]).map(|k| {
+            // Outermost bands only contribute to the smoothed widths. Their
+            // ink lies beyond the tile and may be waiting for a neighbour.
+            self.band(k).map_or((0, false), |b| (b.id, b.laid.is_some() || !(-2..=9).contains(&(k - index))))
+        }).collect();
         Some(Recipe { place: (self.span?.first, index), ends, bands })
     }
 }
@@ -135,7 +139,7 @@ impl Job {
         let rows = self.step * ROWS..((self.step + 1) * ROWS).min(DOWN);
         self.step += 1;
         if self.done() {
-            return self.fill();
+            return self.fill(laid);
         }
         let origin = &self.tile.origin;
         let Some(band) = laid.band(self.tile.recipe.place.1) else { return };
@@ -152,7 +156,7 @@ impl Job {
         }
     }
 
-    fn fill(&mut self) {
+    fn fill(&mut self, laid: &Laid) {
         let mut pixels = vec![0; 4 * COUNT];
         for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
             let (i, j) = (n % WIDTH, n / WIDTH);
@@ -163,6 +167,50 @@ impl Job {
             let v = (127.5 - past * (127.5 / 4.0)).round().clamp(0.0, 255.0) as u8;
             (pixel[0], pixel[1]) = (v, v);
         }
+        // A kerb smoothed over several metres may cut a tight bend.
+        // Mark a narrow minimum paved strip under the actual fitted ink.
+        for band in &laid.bands {
+            if !(-2..=9).contains(&(band.index - self.tile.recipe.place.1)) { continue; }
+            for bay in &band.bays {
+                let [a, b] = bay.ends.map(|p| to_scene(&self.tile.origin, p));
+                protect(&mut pixels, a, b, bay.half + 0.45);
+            }
+            let Some(lines) = &band.laid else { continue };
+            let r = crate::analysis::pose::relative(Some(&band.origin), Some(&self.tile.origin));
+            for line in &lines.strokes {
+                if line.alpha[0].max(line.alpha[1]) < 0.5 { continue; }
+                let [a, b] = [line.a, line.b].map(|p| super::moved(&r, p));
+                protect(&mut pixels, a, b, 0.7);
+            }
+        }
         self.tile.pixels = Rc::new(pixels);
     }
+}
+
+/// Blue is a local distance to paint or a parked vehicle. Zero elsewhere, so real
+/// islands and side streets keep their own outlines.
+fn protect(pixels: &mut [u8], a: [f64; 2], b: [f64; 2], radius: f64) {
+    let reach = (radius + 0.7) * SCALE;
+    let n = ((b[0] - a[0]).hypot(b[1] - a[1]) * SCALE).ceil().clamp(1., 256.) as usize;
+    for i in 0..=n {
+        let t = i as f64 / n as f64;
+        let u = COL + (a[0] + (b[0] - a[0]) * t) * SCALE;
+        let v = ROW + (a[1] + (b[1] - a[1]) * t) * SCALE;
+        for y in (v - reach) as usize..((v + reach + 1.) as usize).min(HEIGHT) {
+            for x in (u - reach) as usize..((u + reach + 1.) as usize).min(WIDTH) {
+                let q = &mut pixels[4 * (y * WIDTH + x) + 2];
+                let d = ((x as f64 - u).powi(2) + (y as f64 - v).powi(2)).sqrt() / SCALE;
+                *q = (*q).max((176. + 140. * (radius - d)) as u8);
+            }
+        }
+    }
+}
+
+#[test]
+fn ink_protects_a_turn_but_not_the_whole_island() {
+    let mut pixels = vec![0; 4 * COUNT];
+    protect(&mut pixels, [-2., -6.], [-6., -10.], 0.7);
+    let blue = |x: f64, z: f64| pixels[4 * ((ROW + z * SCALE) as usize * WIDTH + (COL + x * SCALE) as usize) + 2];
+    assert!(blue(-4., -8.) > 210);
+    assert_eq!(blue(-2., -10.), 0);
 }

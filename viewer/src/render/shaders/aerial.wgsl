@@ -282,17 +282,17 @@ fn network_smooth(world: vec2f) -> vec2f {
 // past their outline (street_map/seen.rs). On a mapped road outside a
 // surveyed street (`trusted`) only paint, traffic and the driven lane add
 // to the map, not the perceived width: that cannot hold along the path.
-fn observed_edge(world: vec2f, trusted: f32) -> f32 {
+fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
     let t = aerial.lanes;
     if (dot(t.xy, t.xy) < 0.5) {
-        return 4.0;
+        return vec2f(4.0, 0.0);
     }
     let size = vec2f(255.0, 384.0);
     let pixel = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w) * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
-    let seen = textureSampleLevel(lanes, photo_sampler, (pixel + 0.5) / size, 0.0).rg;
-    return 4.0 - 8.0 * fade * mix(seen.r, seen.g, trusted);
+    let seen = textureSampleLevel(lanes, photo_sampler, (pixel + 0.5) / size, 0.0);
+    return vec2f(4.0 - 8.0 * fade * mix(seen.r, seen.g, trusted), seen.b * fade);
 }
 
 fn rounded_union(a: f32, b: f32, k: f32) -> f32 {
@@ -325,12 +325,17 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32) ->
     let trusted = select((1.0 - smoothstep(-1.0, 1.0, network_edge(vec2f(0.0)))) * (1.0 - aerial.overlay.w), 1.0, settled);
     // Manoeuvring, only the map and the driven path stay put.
     let still = aerial.wake.x;
-    let seen = mix(min(observed_edge(world, trusted), handover(offset, -world.y)), 4.0, still);
-    let network = rounded_union(mapped.x, seen + max(1.1 * known, 3.0 * mapped.y), 1.0);
+    let observed = observed_edge(world, trusted);
+    let seen = mix(min(observed.x, handover(offset, -world.y)), 4.0, still);
+    // The replay outline already includes kerb margins and parked rows.
+    // Do not take the live estimate's extra metre back from it.
+    let allowance = select(1.1 * known, 0., settled);
+    let network = rounded_union(mapped.x, seen + max(allowance, 3.0 * mapped.y), 1.0);
     let lane = mix(kerb, max(kerb, across - 2.4), trusted * (1.0 - still));
     let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
     // The laid road (laid.rs) has the driven path and holds still.
-    let d = mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled));
+    let ink = select(4.0, 4.0 - 5.8 * observed.y, settled);
+    let d = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     // The driven path and observed outline both grow with the car. A
     // wider street can still have a kerb if a mapped lane runs along it.
@@ -346,7 +351,9 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32) ->
         let along = 1.0 - smoothstep(-0.5, 0.5, gap);
         street = mix(street, d, along * ahead * (1.0 - still));
     }
-    return Edge(d, width, kerb, street);
+    // An isolated stripe or parked car gets a soft apron, never a
+    // second hard kerb that could read as a detached strip of road.
+    return Edge(d, width, kerb, min(street, ink + 1.0));
 }
 
 // Both the mapped network and the measured road must be clear. Keep

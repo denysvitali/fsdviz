@@ -194,12 +194,12 @@ mod gpu {
     /// The sign and road marking layer.
     #[derive(Default)]
     pub struct Signs {
-        parking: std::rc::Rc<std::cell::Cell<ParkingPaint>>,
+        parking: std::rc::Rc<std::cell::RefCell<ParkingPaint>>,
         models: Option<Models>,
     }
 
     impl Signs {
-        pub fn new(parking: std::rc::Rc<std::cell::Cell<ParkingPaint>>) -> Self {
+        pub fn new(parking: std::rc::Rc<std::cell::RefCell<ParkingPaint>>) -> Self {
             Self { parking, ..Default::default() }
         }
     }
@@ -237,7 +237,7 @@ mod gpu {
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let now = f.pose.as_ref().filter(|_| !signals_only);
                 let items = held_in(&f.log.landmarks, f.poses, f.time, now, |k| is_marking(k) || is_plate(k) || speed_face(k).is_some());
-                let paint = self.parking.get();
+                let paint = self.parking.borrow();
                 parts.collect(&items, signals_only, |p| paint.marked(p));
             }
             let poles: Vec<Instance> = parts.poles.iter().map(|&m| Instance::new(m)).collect();
