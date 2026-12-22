@@ -123,19 +123,23 @@ impl Fit {
     fn supported(&self, log: &Log, time: f64, now: &PoseSample) -> bool {
         if self.confirmed { return true; }
         let end = route_index(&log.poses, time);
-        let Some(last) = log.proximity.index_at(time) else { return false };
+        let Some(last) = log.proximity_index_at(time) else { return false };
         for i in (0..last).rev().take(16) {
-            let t = log.proximity.time(i);
+            let t = log.proximity_time(i);
             if time - t >= 0.5 || crosses_pose_gap(&log.poses, route_index(&log.poses, t), end) { break; }
             let Some(from) = interpolate(&log.poses, t) else { break };
             let r = relative(Some(&from), Some(now));
-            let ring = Contour { ring: log.proximity.value(i), cm: Some(log.proximity_cm.value(i)) };
-            if ring.segments().any(|(k, [[x, z], _], _)| {
-                if !ring.confirmed(k) { return false; }
-                let p = Vec2::new((x * r.s - z * r.c - r.dz) as f32, (-x * r.c - z * r.s - r.dx) as f32);
-                let delta = self.edge - p;
-                delta.dot(self.normal).abs() < 0.2 && delta.dot(self.normal.perp()).abs() < self.span * 0.5
-            }) { return true; }
+            if log.with_proximity(i, |ring, cm| {
+                let ring = Contour { ring, cm: cm.map(|c| c.as_slice()) };
+                ring.segments().any(|(k, [[x, z], _], _)| {
+                    if !ring.confirmed(k) { return false; }
+                    let p = Vec2::new((x * r.s - z * r.c - r.dz) as f32, (-x * r.c - z * r.s - r.dx) as f32);
+                    let delta = self.edge - p;
+                    delta.dot(self.normal).abs() < 0.2 && delta.dot(self.normal.perp()).abs() < self.span * 0.5
+                })
+            }) == Some(true) {
+                return true;
+            }
         }
         false
     }
@@ -206,7 +210,7 @@ fn fit(t: &Track, contour: Contour) -> Option<Fit> {
 pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body>) {
     let Some(speed) = log.speed.sample(time) else { return };
     if !speed.is_finite() || speed.abs() > FADE_KMH[0] || now.gap { return; }
-    let Some(contour) = Contour::at(log, time).filter(|c| c.cm.is_some()) else { return };
+    if !Contour::with_at(log, time, |c| c.is_some_and(|c| c.cm.is_some())) { return; }
     let (Some(last), Some(end)) = (log.tracks.sample(time), route_index(&log.poses, time)) else { return };
     let mut groups = history(log, time, now, last, end);
     groups.sort_by_key(|g| std::cmp::Reverse(g.count));
@@ -215,7 +219,7 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
     let active = activity(log, time);
     for &t in &estimates {
         if used.iter().any(|u| near(u, &t)) { continue; }
-        let Some(f) = fit(&t, contour) else { continue };
+        let Some(f) = Contour::with_at(log, time, |c| c.and_then(|c| fit(&t, c))) else { continue };
         if !f.supported(log, time, now) { continue; }
         if bodies.iter().any(|b| {
             if !near(&t, &b.track) {
@@ -225,7 +229,7 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
             // Compare both classes in the same frame and time window.
             // One jittering box can momentarily touch an unrelated edge.
             let other = estimates.iter().find(|e| e.kind == b.track.kind && near(e, &b.track)).unwrap_or(&b.track);
-            other.kind != t.kind && fit(other, contour).is_some()
+            other.kind != t.kind && Contour::with_at(log, time, |c| c.and_then(|c| fit(other, c)).is_some())
         }) { continue; }
         bodies.retain(|b| !near(&t, &b.track));
         bodies.push(Body { track: f.track, source: Source::Stationary });

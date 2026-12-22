@@ -303,7 +303,11 @@
 }
 @media(max-width:1050px) {
   .rp .rp-fps {font-size:10px;padding:1px 6px;}
+  .rp-credits {right:12px;max-width:calc(100% - 24px);}
+  .rp-stage:has(.rp-credits) :is(.rp-tools,.rp-route:not(.rp-expanded)) {bottom:30px;}
   .rp-stage:has(.rp-fps) :is(.rp-tools,.rp-route:not(.rp-expanded)) {bottom:22px;}
+  .rp-stage:has(.rp-fps) .rp-credits {bottom:20px;}
+  .rp-stage:has(.rp-fps):has(.rp-credits) :is(.rp-tools,.rp-route:not(.rp-expanded)) {bottom:46px;}
 }
 @media(max-width:360px) {
   .rp .rp-fps {font-size:9px;}

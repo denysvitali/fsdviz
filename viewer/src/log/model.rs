@@ -414,7 +414,95 @@ impl Blob {
 
 /// Bounded LRU cache of compressed LZ4 Type 21 raster blobs read on demand
 /// from the source file, keeping long drives bounded in WebAssembly memory.
-pub const RASTER_CACHE_BYTES: usize = 16 << 20;
+pub const RASTER_CACHE_BYTES: usize = 12 << 20;
+
+/// Bounded LRU cache of decoded Type 15 proximity contours read on demand
+/// from the source file (~1,900 samples ≈ 68 s of driving).
+pub const CONTOUR_CACHE_BYTES: usize = 4 << 20;
+
+pub(crate) type ContourData = ([i16; 720], [i16; 360]);
+
+const CONTOUR_CACHE_MAX: usize = CONTOUR_CACHE_BYTES / size_of::<ContourData>();
+
+#[derive(Debug, Default)]
+struct ContourStore {
+    entries: std::collections::HashMap<u64, (u64, Box<ContourData>)>,
+    tick: u64,
+    wanted: Vec<u64>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ContourCache(std::cell::RefCell<ContourStore>);
+
+impl Clone for ContourCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl ContourCache {
+    pub(crate) fn has_room(&self) -> bool {
+        self.0.borrow().entries.len() < CONTOUR_CACHE_MAX
+    }
+
+    pub(crate) fn warm(&self, offset: u64, data: ContourData) {
+        let mut s = self.0.borrow_mut();
+        if s.entries.len() >= CONTOUR_CACHE_MAX || s.entries.contains_key(&offset) {
+            return;
+        }
+        s.tick += 1;
+        let tick = s.tick;
+        s.entries.insert(offset, (tick, Box::new(data)));
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn insert(&self, offset: u64, data: ContourData) {
+        let mut s = self.0.borrow_mut();
+        s.tick += 1;
+        let tick = s.tick;
+        if let Some(entry) = s.entries.get_mut(&offset) {
+            entry.0 = tick;
+            return;
+        }
+        if s.entries.len() >= CONTOUR_CACHE_MAX {
+            let target = CONTOUR_CACHE_MAX * 3 / 4;
+            let mut order: Vec<(u64, u64)> = s.entries.iter().map(|(&k, (t, _))| (*t, k)).collect();
+            order.sort_unstable_by_key(|&(t, _)| t);
+            for (_, k) in order {
+                if s.entries.len() <= target {
+                    break;
+                }
+                s.entries.remove(&k);
+            }
+        }
+        s.entries.insert(offset, (tick, Box::new(data)));
+    }
+
+    pub(crate) fn get_or_want<R>(&self, offset: u64, f: impl FnOnce(&[i16; 720], &[i16; 360]) -> R) -> Option<R> {
+        let mut s = self.0.borrow_mut();
+        s.tick += 1;
+        let tick = s.tick;
+        if let Some((used, data)) = s.entries.get_mut(&offset) {
+            *used = tick;
+            let (ring, cm) = &**data;
+            return Some(f(ring, cm));
+        }
+        if s.wanted.len() < 32 && !s.wanted.contains(&offset) {
+            s.wanted.push(offset);
+        }
+        None
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn contains(&self, offset: u64) -> bool {
+        self.0.borrow().entries.contains_key(&offset)
+    }
+
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn take_wanted(&self) -> Vec<u64> {
+        std::mem::take(&mut self.0.borrow_mut().wanted)
+    }
+}
 
 #[derive(Debug, Default)]
 struct RasterStore {
@@ -949,6 +1037,9 @@ pub struct Log {
     /// flag real obstacles behind the car that way too. Same times and
     /// indices as `proximity`.
     pub proximity_cm: Stream<[i16; 360]>,
+    /// File-backed Type 15 contour record handles (`Blob::Record`), used on
+    /// browser replay instead of holding all 360-point rings in WASM memory.
+    pub(crate) proximity_records: Stream<Blob>,
     /// Type 20 observation layers.
     pub edges: Lists<ObsPoint>,
     pub line_points: Lists<ObsPoint>,
@@ -975,6 +1066,8 @@ pub struct Log {
     pub blobs: Blobs,
     /// Transient bounded cache of file-backed Type 21 rasters (`Blob::Record`).
     pub(crate) raster_cache: RasterCache,
+    /// Transient bounded cache of file-backed Type 15 contours (`Blob::Record`).
+    pub(crate) contour_cache: ContourCache,
     /// Registered parking frame poses by type 29 packet index, for the
     /// inspector (the only details that depend on earlier packets).
     pub(crate) park_poses: Vec<(u32, [f64; 3])>,
@@ -997,6 +1090,52 @@ impl Log {
             Blob::Memory { .. } => self.blobs.get(b).map(f),
             Blob::Record { offset, .. } => self.raster_cache.get_or_want(offset, f),
         }
+    }
+
+    pub fn proximity_first_time(&self) -> Option<f64> {
+        if !self.proximity.is_empty() {
+            Some(self.proximity.time(0))
+        } else if !self.proximity_records.is_empty() {
+            Some(self.proximity_records.time(0))
+        } else {
+            None
+        }
+    }
+
+    pub fn proximity_index_at(&self, t: f64) -> Option<usize> {
+        if !self.proximity.is_empty() {
+            self.proximity.index_at(t)
+        } else {
+            self.proximity_records.index_at(t)
+        }
+    }
+
+    pub fn proximity_time(&self, i: usize) -> f64 {
+        if !self.proximity.is_empty() {
+            self.proximity.time(i)
+        } else {
+            self.proximity_records.time(i)
+        }
+    }
+
+    /// Passes contour `i` (from memory or the transient contour cache) to `f`.
+    /// Records a cache miss for file-backed contours so the renderer can fetch their block.
+    pub fn with_proximity<R>(&self, i: usize, f: impl FnOnce(&[i16; 720], Option<&[i16; 360]>) -> R) -> Option<R> {
+        if !self.proximity.is_empty() {
+            let ring = self.proximity.value(i);
+            let cm = (self.proximity_cm.len() == self.proximity.len()).then(|| self.proximity_cm.value(i));
+            return Some(f(ring, cm));
+        }
+        match *self.proximity_records.value(i) {
+            Blob::Record { offset, .. } => self.contour_cache.get_or_want(offset, |r, c| f(r, Some(c))),
+            Blob::Memory { .. } => None,
+        }
+    }
+
+    /// Passes the proximity contour at or before `t` (within 0.5 s) to `f`.
+    pub fn with_proximity_sample<R>(&self, t: f64, f: impl FnOnce(&[i16; 720], Option<&[i16; 360]>) -> R) -> Option<R> {
+        let i = self.proximity_index_at(t).filter(|&i| t - self.proximity_time(i) < 0.5)?;
+        self.with_proximity(i, f)
     }
 
     /// Last reported gear at `t` (`ape::GEARS` index, 0 = Unknown).
@@ -1059,7 +1198,7 @@ impl Log {
             ("signals", self.signals.heap()),
             ("lanes", self.lanes.packets.heap() + self.lanes.points.heap() + self.lanes.support.heap()),
             ("route", cap(&self.route) + self.remaining.heap() + self.compass.heap() + self.targets.heap()),
-            ("proximity", self.proximity.heap() + self.proximity_cm.heap()),
+            ("proximity", self.proximity.heap() + self.proximity_cm.heap() + self.proximity_records.heap()),
             ("observations", self.edges.heap() + self.line_points.heap() + self.lagu.heap()),
             ("raster", self.raster.heap()),
             ("points", self.points.packets.heap() + self.points.points.heap()),
@@ -1100,6 +1239,7 @@ impl Log {
         self.compass.shrink();
         self.proximity.shrink();
         self.proximity_cm.shrink();
+        self.proximity_records.shrink();
         self.edges.shrink();
         self.line_points.shrink();
         self.nav_states.shrink();

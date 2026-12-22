@@ -152,6 +152,15 @@ impl<'a> Contour<'a> {
         Some(Self { ring, cm })
     }
 
+    /// Reads the contour at `time` from memory or the transient file-backed cache.
+    pub fn with_at<R>(log: &Log, time: f64, f: impl FnOnce(Option<Contour<'_>>) -> R) -> R {
+        let mut f = Some(f);
+        match log.with_proximity_sample(time, |ring, cm| f.take().unwrap()(Some(Contour { ring, cm: cm.map(|c| c.as_slice()) }))) {
+            Some(out) => out,
+            None => f.take().unwrap()(None),
+        }
+    }
+
     pub fn new(ring: &'a [i16]) -> Contour<'a> {
         Contour { ring, cm: None }
     }

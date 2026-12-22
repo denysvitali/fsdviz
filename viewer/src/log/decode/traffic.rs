@@ -185,7 +185,8 @@ fn rates(c: &Table) -> Option<(f32, f32)> {
         return None;
     }
     let (vx, vy) = (c.f32_raw_at(start)?, c.f32_raw_at(start + 4)?);
-    ((vx as f64).hypot(vy as f64) <= 200.0).then_some((vx, vy))
+    let (vx64, vy64) = (vx as f64, vy as f64);
+    (vx64 * vx64 + vy64 * vy64 <= 200.0 * 200.0).then_some((vx, vy))
 }
 
 pub(super) fn lights<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: &mut S) -> Option<()> {
@@ -197,7 +198,8 @@ pub(super) fn lights<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: 
             let class = c.u8(0);
             let Some(p) = c.field(11).filter(|&p| matches!(class, 1 | 5 | 23) && p + 12 <= b.len()) else { continue };
             let [x, y, height] = [p, p + 4, p + 8].map(|q| t.f32_raw_at(q).unwrap());
-            if !((x as f64).hypot(y as f64) < 300.0 && height.abs() < 20.0) {
+            let (x64, y64) = (x as f64, y as f64);
+            if !(x64 * x64 + y64 * y64 < 300.0 * 300.0 && height.abs() < 20.0) {
                 continue;
             }
             if class != 1 {

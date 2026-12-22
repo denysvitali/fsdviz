@@ -1,6 +1,26 @@
 use super::*;
 
-pub(super) fn contour<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: &mut S) -> Option<()> {
+pub(crate) const CONTOUR_BYTES: usize = 4 + 360 * 12;
+
+/// Parses the 360-point Type 15 contour payload starting at the sample count.
+pub(crate) fn parse_contour(bytes: &[u8]) -> Option<ContourData> {
+    if bytes.len() < CONTOUR_BYTES || u32::from_le_bytes(bytes[..4].try_into().ok()?) != 360 {
+        return None;
+    }
+    // Points: u32, i16 forward, i16 left, i16 clearance cm, u8 valid.
+    let (mut ring, mut cm) = ([0i16; 720], [-1i16; 360]);
+    for i in 0..360 {
+        let j = 8 + 12 * i;
+        ring[2 * i] = i16::from_le_bytes([bytes[j], bytes[j + 1]]);
+        ring[2 * i + 1] = i16::from_le_bytes([bytes[j + 2], bytes[j + 3]]);
+        if bytes[j + 6] != 0 {
+            cm[i] = i16::from_le_bytes([bytes[j + 4], bytes[j + 5]]).max(0);
+        }
+    }
+    Some((ring, cm))
+}
+
+pub(super) fn contour<S: Sink>(log: &mut Log, mode: &Mode, time: f64, b: &[u8], t: &Table, s: &mut S) -> Option<()> {
     // In these captures the contour follows RubberbandHealth's inline body.
     let health = t.child(6)?;
     let size = health.inline_size()?;
@@ -8,24 +28,32 @@ pub(super) fn contour<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s:
         return None;
     }
     let p = health.p + size;
-    if p + 4 + 360 * 12 > b.len() || t.u32_at(p)? != 360 {
+    let slice = b.get(p..p + CONTOUR_BYTES)?;
+    if u32::from_le_bytes(slice[..4].try_into().ok()?) != 360 {
         return None;
     }
-    // Points: u32, i16 forward, i16 left, i16 clearance cm, u8 valid.
-    let (mut ring, mut cm) = ([0i16; 720], [-1i16; 360]);
-    for i in 0..360 {
-        let j = p + 8 + 12 * i;
-        ring[2 * i] = t.i16_at(j)?;
-        ring[2 * i + 1] = t.i16_at(j + 2)?;
-        if b[j + 6] != 0 {
-            cm[i] = t.i16_at(j + 4)?.max(0);
+    if let Mode::Load { frames, record: (offset, rec_size), .. } = mode {
+        if frames.file_backed {
+            if log.contour_cache.has_room() {
+                if let Some(parsed) = parse_contour(slice) {
+                    log.contour_cache.warm(*offset, parsed);
+                }
+            }
+            log.proximity_records.push(
+                time,
+                Blob::Record { offset: *offset, size: *rec_size, start: p as u32, len: CONTOUR_BYTES as u32 },
+            );
+            return Some(());
         }
     }
-    let hits = ring.chunks(2).filter(|c| ((c[0] as f64) - 145.0).hypot(c[1] as f64) < 695.0).count();
+    let (ring, cm) = parse_contour(slice)?;
+    if S::ON {
+        let hits = ring.chunks(2).filter(|c| ((c[0] as f64) - 145.0).hypot(c[1] as f64) < 695.0).count();
+        s.num("Contour samples", 360);
+        s.num("Inside horizon", hits as f64);
+    }
     log.proximity.push(time, ring);
     log.proximity_cm.push(time, cm);
-    s.num("Contour samples", 360);
-    s.num("Inside horizon", hits as f64);
     Some(())
 }
 

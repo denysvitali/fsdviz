@@ -44,6 +44,24 @@ pub async fn sleep(ms: i32) {
     let _ = JsFuture::from(promise).await;
 }
 
+/// Yields one macrotask without HTML5's 4 ms nested `setTimeout` clamp,
+/// letting paint, rAF and input handlers run between decode slices.
+async fn yield_now() {
+    let Ok(channel) = web_sys::MessageChannel::new() else {
+        sleep(0).await;
+        return;
+    };
+    let (p1, p2) = (channel.port1(), channel.port2());
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        p1.set_onmessage(Some(&resolve));
+        let _ = p2.post_message(&JsValue::UNDEFINED);
+    });
+    let _ = JsFuture::from(promise).await;
+    p1.set_onmessage(None);
+    p1.close();
+    p2.close();
+}
+
 /// A byte stream: prefetched random-access slices for local files (immune to
 /// ReadableStream BYOB stalls on mobile/SAF and retryable on hiccups), or a
 /// timeout-protected ReadableStream reader for network responses.
@@ -352,7 +370,7 @@ impl<C: Fn() -> bool> Loader<C> {
 
     async fn yield_if_busy(&mut self) {
         if self.work_ms >= SLICE_MS {
-            sleep(0).await;
+            yield_now().await;
             self.work_ms = 0.0;
         }
     }
@@ -421,6 +439,13 @@ impl<C: Fn() -> bool> Loader<C> {
     /// everything pushed so far plus this stream; `follow` marks a growing
     /// recording ("Following recorder" once caught up).
     pub async fn feed(&mut self, chunks: &mut Chunks, total: f64, follow: bool) -> Result<Fed, String> {
+        let res = self.feed_inner(chunks, total, follow).await;
+        self.expanded = Vec::new();
+        self.raw_pool.clear();
+        res
+    }
+
+    async fn feed_inner(&mut self, chunks: &mut Chunks, total: f64, follow: bool) -> Result<Fed, String> {
         let limit = expand_limit();
         let mut queue: VecDeque<InFlight> = VecDeque::with_capacity(limit);
         loop {

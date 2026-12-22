@@ -278,7 +278,7 @@ impl Drive {
             (!l.points.packets.is_empty()).then(|| l.points.packets.time(0)),
             (!l.raster.is_empty()).then(|| l.raster.time(0)),
             (!l.edges.is_empty()).then(|| l.edges.time(0)),
-            (!l.proximity.is_empty()).then(|| l.proximity.time(0)),
+            l.proximity_first_time(),
         ];
         firsts.into_iter().map(|t| t.unwrap_or(0.0)).fold(0.0, f64::max).min(0.5)
     }

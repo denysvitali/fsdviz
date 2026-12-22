@@ -391,14 +391,14 @@ pub(crate) fn auxiliary<S: Sink>(id: u8, t: &Table, fields: &FieldSet, s: &mut S
             let a = f32s(t, &[0, 1, 2, 3, 4])?;
             let b = f32s(t, &[9, 10, 11])?;
             let f12 = match t.field(12) {
-                Some(p) => vec![t.u32_at(p)? as f64, t.u32_at(p + 4)? as f64, t.u32_at(p + 8)? as f64],
-                None => vec![],
+                Some(p) => Some([t.u32_at(p)? as f64, t.u32_at(p + 4)? as f64, t.u32_at(p + 8)? as f64]),
+                None => None,
             };
             let c = f32s(t, &[13, 14, 15, 16])?;
             let f27 = t.bytes(27, 256)?;
             s.nums("Distance counters · 0–4", &a);
             s.nums("Distance counters · 9–11", &b);
-            s.nums("Field 12", &f12);
+            s.nums("Field 12", f12.as_ref().map_or(&[][..], |v| v.as_slice()));
             s.nums("Distance counters · 13–16", &c);
             s.value("Field 27", || Value::U8(f27.to_vec()));
         }
@@ -449,11 +449,11 @@ pub(crate) fn auxiliary<S: Sink>(id: u8, t: &Table, fields: &FieldSet, s: &mut S
                 t.empty_vector(j)?;
             }
             let f15 = match t.field(15) {
-                Some(p) => vec![t.f32_raw_at(p)? as f64, t.f32_raw_at(p + 4)? as f64, t.f32_raw_at(p + 8)? as f64],
-                None => vec![],
+                Some(p) => Some([t.f32_raw_at(p)? as f64, t.f32_raw_at(p + 4)? as f64, t.f32_raw_at(p + 8)? as f64]),
+                None => None,
             };
             flags(t, &[0, 1], s);
-            s.nums("Field 15", &f15);
+            s.nums("Field 15", f15.as_ref().map_or(&[][..], |v| v.as_slice()));
         }
         47 => {
             if !fields.only(&[25, 27, 28]) {

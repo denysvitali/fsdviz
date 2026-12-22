@@ -514,7 +514,7 @@ fn chip_anchor(fp: &Footprint, s: Sector) -> Vec3 {
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-pub use gpu::{inputs, Clearance as Layer};
+pub use gpu::{active, Clearance as Layer};
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
@@ -591,28 +591,21 @@ mod gpu {
         }
     }
 
-    /// The moment to draw when park assist shows at `f.time`.
-    pub fn inputs<'a>(f: &Frame<'a>) -> Option<Moment<'a>> {
-        if !f.layers.has(Toggle::ParkAssist) {
-            return None;
-        }
-        let fp = f.footprint?;
-        let gear = f.log.gear_at(f.time);
-        let presence = presence(gear, f.log.speed.sample(f.time).copied());
-        if presence <= 0.0 {
-            return None;
-        }
-        let steering = f.log.motion.sample(f.time).map_or(0.0, |m| m.steering);
-        let contour = Contour::at(f.log, f.time);
-        Some(Moment { fp, contour, arc: Arc::new(gear, steering, fp.wheelbase), presence })
+    /// Whether park assist is shown at `f.time` (independent of contour arrival).
+    pub fn active(f: &Frame) -> bool {
+        f.layers.has(Toggle::ParkAssist)
+            && f.footprint.is_some()
+            && presence(f.log.gear_at(f.time), f.log.speed.sample(f.time).copied()) > 0.0
     }
+
+    type DrawnKey = (f64, u64, Option<(u32, bool)>);
 
     /// The park assist layer.
     #[derive(Default)]
     pub struct Clearance {
         painter: Option<Rc<RefCell<ParkPainter>>>,
         target: Option<Target>,
-        drawn: Option<(f64, u64, Option<u32>)>,
+        drawn: Option<DrawnKey>,
         uniform: ParkUniform,
     }
 
@@ -641,23 +634,43 @@ mod gpu {
                 p.pipeline = ParkPainter::build(&p.kit, &p.module, &p.layout);
                 r.request_redraw();
             }
-            let inputs = inputs(f);
+            let active = f.layers.has(Toggle::ParkAssist).then(|| {
+                let fp = f.footprint?;
+                let gear = f.log.gear_at(f.time);
+                let pres = presence(gear, f.log.speed.sample(f.time).copied());
+                (pres > 0.0).then_some((fp, gear, pres))
+            }).flatten();
             // Chips keep their CSS size: 2 / viewport, from the drawing
             // buffer's aspect and the CSS height.
             let (w, h) = (r.draw_size.0.max(1) as f32, r.draw_size.1.max(1) as f32);
             let css = r.css_height().max(1.0);
-            let uniform = ParkUniform { clock: [f.time as f32, inputs.map_or(0.0, |m| m.presence), 2.0 * h / (css * w), 2.0 / css] };
+            let uniform = ParkUniform { clock: [f.time as f32, active.map_or(0.0, |(_, _, pres)| pres), 2.0 * h / (css * w), 2.0 / css] };
             if uniform != self.uniform {
                 self.uniform = uniform;
                 p.kit.write(&p.uniform, &uniform);
                 r.request_redraw();
             }
-            let key = (f.time, f.records, inputs.map(|m| m.presence.to_bits()));
-            if self.drawn == Some(key) {
-                return;
-            }
-            self.drawn = Some(key);
-            let overlay = inputs.as_ref().map_or_else(Overlay::default, Overlay::build);
+            let overlay = match active {
+                Some((fp, gear, pres)) => Contour::with_at(f.log, f.time, |contour| {
+                    let key = (f.time, f.records, Some((pres.to_bits(), contour.is_some())));
+                    if self.drawn == Some(key) {
+                        return None;
+                    }
+                    self.drawn = Some(key);
+                    let steering = f.log.motion.sample(f.time).map_or(0.0, |m| m.steering);
+                    let moment = Moment { fp, contour, arc: Arc::new(gear, steering, fp.wheelbase), presence: pres };
+                    Some(Overlay::build(&moment))
+                }),
+                None => {
+                    let key = (f.time, f.records, None);
+                    if self.drawn == Some(key) {
+                        return;
+                    }
+                    self.drawn = Some(key);
+                    Some(Overlay::default())
+                }
+            };
+            let Some(overlay) = overlay else { return };
             let kit = p.kit.clone();
             p.overlay.write(&kit, &overlay.vertices);
             p.screen.write(&kit, &overlay.screen);

@@ -1012,3 +1012,40 @@ fn pipelined_blocks_match_sequential_push() {
     assert_eq!(values(&got.speed), values(&expected.speed));
     assert_eq!(values(&got.engaged), values(&expected.engaged));
 }
+
+#[test]
+fn file_backed_proximity_warms_cache_and_tracks_misses() {
+    let mut ring = uisv(15, Tab::new().table(6, Tab::new().u32(0, 1).u32(1, 2).u32(2, 3)));
+    ring.extend(360u32.to_le_bytes());
+    for i in 0..360u16 {
+        ring.extend([0u8; 4]);
+        ring.extend((i as i16 * 2).to_le_bytes());
+        ring.extend((-(i as i16)).to_le_bytes());
+        ring.extend((50i16).to_le_bytes());
+        ring.extend([1u8, 0]);
+    }
+    let bytes = file(&[(0.2, ring)]);
+    let mut b = LogBuilder::file_backed();
+    b.push(&bytes);
+    let log = b.finish().unwrap();
+    assert!(log.proximity.is_empty());
+    assert_eq!(log.proximity_records.len(), 1);
+    assert_eq!(log.proximity_first_time(), Some(0.0));
+    let sample = log.with_proximity_sample(0.0, |r, cm| (r[0], r[2], r[3], cm.unwrap()[1]));
+    assert_eq!(sample, Some((0, 2, -1, 50)));
+    // Cold clone misses, records wanted offset, and recovers once inserted via parse_contour.
+    let cold = log.clone();
+    assert_eq!(cold.with_proximity_sample(0.0, |r, _| r[2]), None);
+    let Blob::Record { offset, size, start, len } = *cold.proximity_records.value(0) else {
+        panic!("expected Blob::Record");
+    };
+    assert_eq!(cold.contour_cache.take_wanted(), vec![offset]);
+    let block = block::lookup(&cold.blocks, offset).unwrap();
+    let expanded = block.expand(&bytes[block.physical as usize..block.physical as usize + block.stored]).unwrap();
+    let rec = block.record(&expanded, offset, size as usize).unwrap();
+    let mut scratch = vec![];
+    let payload = record_payload(rec, &mut scratch).unwrap();
+    let parsed = parse_contour(&payload[start as usize..start as usize + len as usize]).unwrap();
+    cold.contour_cache.insert(offset, parsed);
+    assert_eq!(cold.with_proximity_sample(0.0, |r, cm| (r[2], cm.unwrap()[1])), Some((2, 50)));
+}

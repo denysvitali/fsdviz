@@ -297,37 +297,59 @@ impl RasterLoader {
         self.had_miss = false;
     }
 
-    fn drain(&mut self, log: &crate::log::model::Log) -> bool {
+    fn drain(&mut self, log: &crate::log::model::Log) -> (bool, bool) {
         let done: Vec<_> = self.ready.borrow_mut().drain(..).collect();
-        let mut inserted = false;
+        let (mut rasters, mut contours) = (false, false);
         for (block, result) in done {
             self.in_flight.remove(&block.physical);
             match result {
-                Some(data) => inserted |= extract_block_rasters(log, block, &data, &mut self.scratch),
+                Some(data) => {
+                    let (r, c) = extract_block_data(log, block, &data, &mut self.scratch);
+                    rasters |= r;
+                    contours |= c;
+                }
                 None => {
                     self.failed.insert(block.physical);
                 }
             }
         }
-        inserted
+        (rasters, contours)
     }
 
-    fn fetch(&mut self, file: &crate::render::frame::RecordFile, log: &crate::log::model::Log, time: f64, playing: bool) {
-        let wanted = log.raster_cache.take_wanted();
-        if !wanted.is_empty() {
+    fn fetch(&mut self, file: &crate::render::frame::RecordFile, log: &crate::log::model::Log, time: f64, playing: bool, signals_only: bool) {
+        let mut targets = log.raster_cache.take_wanted();
+        targets.extend(log.contour_cache.take_wanted());
+        if !targets.is_empty() {
             self.had_miss = true;
         }
-        let mut targets: Vec<u64> = wanted;
         // Prefetch a few seconds around the playhead so sequential playback stays hit-free.
-        if let Some(start) = log.raster.index_at((time - if playing { 0.5 } else { 1.5 }).max(0.0)) {
-            let until = time + if playing { 6.0 } else { 2.5 };
+        let back = if playing { 0.5 } else { 1.5 };
+        let until = time + if playing { 6.0 } else { 2.5 };
+        if !signals_only {
+            if let Some(start) = log.raster.index_at((time - back).max(0.0)) {
+                let mut i = start;
+                while i < log.raster.len() && log.raster.time(i) <= until {
+                    let scan = log.raster.value(i);
+                    for blob in [Some(scan.value), scan.area].into_iter().flatten() {
+                        if let Some((offset, _)) = blob.record() {
+                            if !log.raster_cache.contains(offset) {
+                                targets.push(offset);
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if let Some(start) = log.proximity_records.index_at((time - back).max(0.0)) {
             let mut i = start;
-            while i < log.raster.len() && log.raster.time(i) <= until {
-                let scan = log.raster.value(i);
-                for blob in [Some(scan.value), scan.area].into_iter().flatten() {
-                    if let Some((offset, _)) = blob.record() {
-                        if !log.raster_cache.contains(offset) {
-                            targets.push(offset);
+            let mut skip_before = 0u64;
+            while i < log.proximity_records.len() && log.proximity_records.time(i) <= until {
+                if let Some((offset, _)) = log.proximity_records.value(i).record() {
+                    if offset >= skip_before && !log.contour_cache.contains(offset) {
+                        targets.push(offset);
+                        if let Some(b) = crate::log::block::lookup(&log.blocks, offset) {
+                            skip_before = b.logical + b.size as u64;
                         }
                     }
                 }
@@ -353,12 +375,12 @@ impl RasterLoader {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn extract_block_rasters(
+fn extract_block_data(
     log: &crate::log::model::Log,
     block: crate::log::block::Block,
     data: &[u8],
     scratch: &mut Vec<u8>,
-) -> bool {
+) -> (bool, bool) {
     let end = block.logical + block.size as u64;
     let n = log.raster.len();
     let mut lo = 0;
@@ -371,7 +393,7 @@ fn extract_block_rasters(
             hi = mid;
         }
     }
-    let mut inserted = false;
+    let mut rasters = false;
     for i in lo.saturating_sub(2)..n {
         let scan = log.raster.value(i);
         if scan.value.record().is_some_and(|(o, _)| o >= end) {
@@ -386,11 +408,40 @@ fn extract_block_rasters(
             let Ok(payload) = crate::log::decode::record_payload(record, scratch) else { continue };
             if let Some(bytes) = payload.get(start as usize..start as usize + len as usize) {
                 log.raster_cache.insert(offset, bytes);
-                inserted = true;
+                rasters = true;
             }
         }
     }
-    inserted
+    // Type 15 proximity contours live in the same 2-second blocks: extract them for free.
+    let pn = log.proximity_records.len();
+    let (mut lo, mut hi) = (0, pn);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if log.proximity_records.value(mid).record().map_or(0, |(o, _)| o) < block.logical {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut contours = false;
+    for i in lo..pn {
+        let crate::log::model::Blob::Record { offset, size, start, len } = *log.proximity_records.value(i) else { continue };
+        if offset >= end {
+            break;
+        }
+        if offset < block.logical || offset + u64::from(size) > end {
+            continue;
+        }
+        let Ok(record) = block.record(data, offset, size as usize) else { continue };
+        let Ok(payload) = crate::log::decode::record_payload(record, scratch) else { continue };
+        if let Some(bytes) = payload.get(start as usize..start as usize + len as usize) {
+            if let Some(parsed) = crate::log::decode::parse_contour(bytes) {
+                log.contour_cache.insert(offset, parsed);
+                contours = true;
+            }
+        }
+    }
+    (rasters, contours)
 }
 
 pub struct Road {
@@ -776,14 +827,19 @@ impl SceneLayer for Road {
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
         #[cfg(target_arch = "wasm32")]
-        if self.rasters.drain(f.log) && self.rasters.had_miss {
-            self.rasters.had_miss = false;
-            self.inputs = None;
-            self.laid = Default::default();
-            if let Some(a) = self.analysis.as_mut() {
-                a.slots = [None; 4];
+        {
+            let (rasters, contours) = self.rasters.drain(f.log);
+            if (rasters || contours) && self.rasters.had_miss {
+                self.rasters.had_miss = false;
+                if rasters {
+                    self.inputs = None;
+                    self.laid = Default::default();
+                    if let Some(a) = self.analysis.as_mut() {
+                        a.slots = [None; 4];
+                    }
+                }
+                r.request_redraw();
             }
-            r.request_redraw();
         }
         let fast = f.quality == Quality::Fast;
         // Replay switches between its look and car mode's live look.
@@ -1086,8 +1142,8 @@ impl SceneLayer for Road {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        if !signals_only && !f.live_edge {
-            self.rasters.fetch(f.file, f.log, f.time, f.playing);
+        if !f.live_edge {
+            self.rasters.fetch(f.file, f.log, f.time, f.playing, signals_only);
         }
         if changed {
             r.request_redraw();

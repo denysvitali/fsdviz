@@ -57,6 +57,7 @@ web-sys = { version = "0.3", features = [
   "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamTrack", "CanvasCaptureMediaStreamTrack", "BlobEvent",
   "RecordingState", "RequestInit", "RequestCache", "Headers",
   "Cache", "CacheStorage", "RequestMode", "RequestCredentials", "ReferrerPolicy", "Location", "Navigator",
+  "MessageChannel", "MessagePort",
 ] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
 leptos = { version = "0.8", features = ["csr"] }

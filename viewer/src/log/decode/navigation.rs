@@ -26,12 +26,18 @@ pub(super) fn gps<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: &mu
     if t.has(47) {
         s.num("Raw state 9.47", t.u8(47));
     }
-    let notice = [52, 53].into_iter().filter_map(|j| t.str(j)).filter(|v| !v.is_empty()).collect::<Vec<_>>().join("\n");
-    if !notice.is_empty() {
-        s.text("Notice", &notice);
-    }
-    let present = !notice.is_empty();
+    let n52 = t.str(52).filter(|v| !v.is_empty());
+    let n53 = t.str(53).filter(|v| !v.is_empty());
+    let present = n52.is_some() || n53.is_some();
     if present || log.notices.last().is_some_and(|(_, last)| !last.is_empty()) {
+        let notice = match (n52, n53) {
+            (Some(a), Some(b)) => format!("{a}\n{b}"),
+            (Some(a), None) | (None, Some(a)) => a.to_string(),
+            (None, None) => String::new(),
+        };
+        if present {
+            s.text("Notice", &notice);
+        }
         log.notices.push(time, notice);
     }
     let Some(p) = t.field(26).filter(|&p| p + 16 <= b.len()) else {

@@ -4,6 +4,9 @@ mod parking;
 mod road;
 mod traffic;
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) use parking::parse_contour;
+
 use std::collections::HashMap;
 
 use super::block;
@@ -322,7 +325,7 @@ impl LogBuilder {
         // decoded prefix instead of trapping the loader task.
         #[cfg(target_arch = "wasm32")]
         {
-            let headroom = (data.len() * 2).clamp(2 << 20, 8 << 20);
+            let headroom = (data.len() * 2).clamp(2 << 20, 4 << 20);
             let mut probe = Vec::<u8>::new();
             if probe.try_reserve_exact(headroom).is_err() {
                 return self.stop("Browser memory limit reached", at);
@@ -627,7 +630,7 @@ fn payload<S: Sink>(
             s.num("Compass (°)", degrees % 360.0);
             Some(())
         }
-        15 => parking::contour(log, time, b, t, s),
+        15 => parking::contour(log, mode, time, b, t, s),
         20 => road::observations(log, time, t, s, cfg!(feature = "native") && matches!(mode, Mode::Load { frames, .. } if frames.live)),
         21 => road::birdseye(log, mode, time, b, t, s),
         23 => road::bev_points(log, time, t, s),

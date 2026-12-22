@@ -492,10 +492,10 @@ mod gpu {
             });
             let mut strips: Vec<Instance> = vec![];
             // Park assist redraws the contour tinted by clearance.
-            if f.layers.has(Toggle::Proximity) && crate::render::layers::clearance::inputs(f).is_none() {
-                if let Some(ring) = f.log.proximity.sample(f.time) {
+            if f.layers.has(Toggle::Proximity) && !crate::render::layers::clearance::active(f) {
+                f.log.with_proximity_sample(f.time, |ring, _| {
                     strips.extend(contour_strips(ring).into_iter().map(|m| Instance::new(m).with_tint(CONTOUR_COLOR)));
-                }
+                });
             }
             if f.layers.has(Toggle::Autopark) {
                 if let Some(i) = f.log.autopark.sample(f.time) {
