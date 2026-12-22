@@ -1,0 +1,279 @@
+//! Pointer gestures shared by the browser's orbit and car input
+//! (`render/input.rs`) and the car's Park ease-back, which the native AP
+//! pane uses too. Tap and pinch
+//! limits match the controller's panel reader (Go `display.gesture`).
+use super::camera::{CameraRig, View};
+
+/// A tap lifts within this time (ms) after moving at most `TAP_SLOP` px.
+const TAP_MS: f64 = 250.;
+const TAP_SLOP: f32 = 12.;
+/// A second tap within this time (ms) and distance (px) resets the camera.
+pub const DOUBLE_TAP_MS: f64 = 350.;
+const DOUBLE_TAP_SLOP: f32 = 48.;
+/// Pinch spreads below this (px) are too noisy to zoom with.
+const PINCH_MIN_SPREAD: f32 = 24.;
+
+/// One pointer move: centroid motion and finger spread before and after.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Motion {
+    pub dx: f32,
+    pub dy: f32,
+    pub fingers: usize,
+    pub spread: (f32, f32),
+}
+
+impl Motion {
+    /// Car pinch: previous / current spread, at most 2x per move.
+    pub fn pinch(&self) -> Option<f32> {
+        let (before, after) = self.spread;
+        (self.fingers >= 2 && before >= PINCH_MIN_SPREAD && after >= PINCH_MIN_SPREAD && before != after)
+            .then(|| (before / after).clamp(0.5, 2.))
+    }
+}
+
+/// What lifting the last finger completed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tap {
+    None,
+    /// A quick still tap; it may be the first half of a double tap.
+    Single,
+    /// The second tap of a pair: resets the camera.
+    Double,
+}
+
+/// Active pointers (id, last CSS position) and tap tracking.
+#[derive(Debug, Default)]
+pub struct Gesture {
+    pointers: Vec<(i32, f32, f32)>,
+    /// Orbit input: this drag pans (right button or a modifier).
+    pub pan: bool,
+    /// Press time and position while the current touch can still be a tap.
+    tap: Option<(f64, f32, f32)>,
+    /// Release time and position of the previous tap.
+    last_tap: Option<(f64, f32, f32)>,
+}
+
+impl Gesture {
+    fn centre_and_spread(&self) -> (f32, f32, f32) {
+        match self.pointers.as_slice() {
+            [(_, x, y)] => (*x, *y, 0.0),
+            [(_, ax, ay), (_, bx, by), ..] => ((ax + bx) * 0.5, (ay + by) * 0.5, (ax - bx).hypot(ay - by)),
+            [] => (0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        !self.pointers.is_empty()
+    }
+
+    pub fn down(&mut self, id: i32, x: f32, y: f32, now: f64) {
+        self.pointers.retain(|p| p.0 != id);
+        self.tap = self.pointers.is_empty().then_some((now, x, y));
+        if self.tap.is_none() {
+            self.last_tap = None;
+        }
+        self.pointers.push((id, x, y));
+    }
+
+    /// Moves pointer `id`; `None` for pointers that aren't pressed.
+    pub fn moved(&mut self, id: i32, x: f32, y: f32) -> Option<Motion> {
+        let (cx, cy, spread) = self.centre_and_spread();
+        let p = self.pointers.iter_mut().find(|p| p.0 == id)?;
+        (p.1, p.2) = (x, y);
+        if self.tap.is_some_and(|(_, tx, ty)| (x - tx).hypot(y - ty) > TAP_SLOP) {
+            (self.tap, self.last_tap) = (None, None);
+        }
+        let (nx, ny, after) = self.centre_and_spread();
+        Some(Motion { dx: nx - cx, dy: ny - cy, fingers: self.pointers.len(), spread: (spread, after) })
+    }
+
+    /// Lifts pointer `id`.
+    pub fn up(&mut self, id: i32, now: f64) -> Tap {
+        self.pointers.retain(|p| p.0 != id);
+        if self.held() {
+            return Tap::None;
+        }
+        let Some((start, x, y)) = self.tap.take() else { return Tap::None };
+        if now - start > TAP_MS {
+            return Tap::None;
+        }
+        if self.last_tap.is_some_and(|(t, lx, ly)| now - t <= DOUBLE_TAP_MS && (x - lx).hypot(y - ly) <= DOUBLE_TAP_SLOP) {
+            self.last_tap = None;
+            return Tap::Double;
+        }
+        self.last_tap = Some((now, x, y));
+        Tap::Single
+    }
+
+    /// The browser took the pointer (scroll, system gesture): never a tap.
+    pub fn cancel(&mut self, id: i32) {
+        self.pointers.retain(|p| p.0 != id);
+        (self.tap, self.last_tap) = (None, None);
+    }
+}
+
+/// Park keeps a dragged angle while held. After release, pause briefly,
+/// then ease back to the preset under QtCar's fixed labels. Elapsed time
+/// drives it, so the return takes the same time at any frame rate.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParkSettle {
+    held: bool,
+    /// Release time (ms) and the progress already applied.
+    returning: Option<(f64, f32)>,
+}
+
+impl ParkSettle {
+    const PAUSE_MS: f64 = 750.;
+    const EASE_MS: f64 = 500.;
+
+    /// A finger (or button) is down: keep the current angle.
+    pub fn hold(&mut self) {
+        self.held = true;
+        self.returning = None;
+    }
+
+    /// The last finger lifted at `now` (ms). Starts the return if held.
+    pub fn release(&mut self, now: f64) {
+        if std::mem::take(&mut self.held) {
+            self.returning = Some((now, 0.));
+        }
+    }
+
+    /// Drive, a reset or a hidden warm-up: stop without moving.
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Whether a return is pending or running.
+    pub fn returning(&self) -> bool {
+        self.returning.is_some()
+    }
+
+    /// Advances the return to `now` (ms). Returns whether it continues.
+    /// Leaving Park (any view but Orbit) cancels it.
+    pub fn step(&mut self, now: f64, camera: &mut CameraRig) -> bool {
+        let Some((released, previous)) = self.returning else { return false };
+        if camera.view() != View::Orbit {
+            self.returning = None;
+            return false;
+        }
+        let t = ((now - released - Self::PAUSE_MS) / Self::EASE_MS).clamp(0., 1.) as f32;
+        let progress = t * t * (3. - 2. * t);
+        if progress > previous {
+            camera.settle_park((progress - previous) / (1. - previous));
+        }
+        self.returning = (progress < 1.).then_some((released, progress));
+        self.returning.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn double_tap_needs_two_quick_still_taps_close_together() {
+        let mut g = Gesture::default();
+        let tap = |g: &mut Gesture, at: f64, x: f32| {
+            g.down(1, x, 100., at);
+            g.up(1, at + 50.) == Tap::Double
+        };
+        g.down(1, 100., 100., 0.);
+        assert_eq!(g.up(1, 50.), Tap::Single);
+        g = Gesture::default();
+        assert!(!tap(&mut g, 0., 100.));
+        assert!(tap(&mut g, 200., 110.));
+        // A third tap starts a new pair.
+        assert!(!tap(&mut g, 400., 110.));
+        // Too late, too far, too slow or dragged: no reset.
+        assert!(!tap(&mut g, 1000., 110.));
+        assert!(!tap(&mut g, 1100., 200.));
+        g.down(1, 200., 100., 1200.);
+        assert_eq!(g.up(1, 1500.), Tap::None);
+        assert!(!tap(&mut g, 1600., 200.));
+        g.down(1, 200., 100., 1700.);
+        g.moved(1, 220., 100.);
+        assert_eq!(g.up(1, 1720.), Tap::None);
+        assert!(!tap(&mut g, 1800., 200.));
+        // A second finger turns the touch into a pinch.
+        assert!(!tap(&mut g, 2500., 200.));
+        g.down(1, 200., 100., 2600.);
+        g.down(2, 260., 100., 2610.);
+        assert_eq!(g.up(2, 2650.), Tap::None);
+        assert_eq!(g.up(1, 2660.), Tap::None);
+        assert!(!tap(&mut g, 2700., 200.));
+        // A cancelled pointer is never a tap.
+        g.down(1, 200., 100., 3000.);
+        g.cancel(1);
+        assert!(!g.held());
+        assert!(!tap(&mut g, 3100., 200.));
+    }
+
+    #[test]
+    fn one_finger_rotates_and_two_pinch_within_limits() {
+        let mut g = Gesture::default();
+        assert_eq!(g.moved(1, 5., 5.), None); // hover
+        g.down(1, 100., 100., 0.);
+        let m = g.moved(1, 110., 95.).unwrap();
+        assert_eq!((m.dx, m.dy, m.fingers, m.pinch()), (10., -5., 1, None));
+        g.down(2, 150., 95., 10.);
+        let m = g.moved(2, 210., 95.).unwrap();
+        assert_eq!(m.fingers, 2);
+        assert_eq!(m.pinch(), Some(0.5)); // 40 → 100 px, capped at 2x
+        let m = g.moved(2, 200., 95.).unwrap();
+        assert_eq!(m.pinch(), Some(1.1111112));
+        let m = g.moved(2, 120., 95.).unwrap();
+        assert_eq!(m.pinch(), None); // 10 px spread is noise
+    }
+
+    #[test]
+    fn park_returns_after_release_at_any_frame_rate() {
+        let aspect = 740. / 1100.;
+        let rig = || {
+            let mut rig = CameraRig::new(View::Orbit, aspect);
+            rig.frame_live(aspect);
+            rig
+        };
+        let home = rig().eye();
+        for step in [16.7, 33.3, 100.] {
+            let mut cam = rig();
+            let mut settle = ParkSettle::default();
+            settle.release(0.); // never held: nothing to return from
+            assert!(!settle.returning());
+            settle.hold();
+            cam.orbit_mut().unwrap().rotate(300., 40., 1100.);
+            let turned = cam.eye();
+            assert!(!settle.step(10., &mut cam));
+            settle.release(1000.);
+            let mut now = 1000.;
+            while settle.step(now, &mut cam) {
+                if now < 1750. {
+                    assert_eq!(cam.eye(), turned, "paused at {now}");
+                }
+                now += step;
+                assert!(now < 3000.);
+            }
+            assert!(now >= 2250.);
+            assert!(cam.eye().distance(home) < 1e-3);
+        }
+        // Holding again or leaving Park stops the return in place.
+        let mut cam = rig();
+        let mut settle = ParkSettle::default();
+        settle.hold();
+        cam.orbit_mut().unwrap().rotate(300., 0., 1100.);
+        settle.release(0.);
+        assert!(settle.step(1000., &mut cam));
+        settle.hold();
+        let held = cam.eye();
+        assert!(!settle.step(1100., &mut cam));
+        assert_eq!(cam.eye(), held);
+        settle.release(1200.);
+        cam.set_view(View::Follow);
+        assert!(!settle.step(2500., &mut cam));
+        assert!(!settle.returning());
+    }
+}

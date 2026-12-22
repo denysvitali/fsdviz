@@ -1,0 +1,103 @@
+.rp-forecast {
+  grid-column: 1 / -1;
+  justify-self: start;
+  overflow: auto;
+  min-height: 0;
+  pointer-events: auto;
+  text-shadow: none;
+  border: 1px solid #ffffffab;
+  background: #fbfdffed;
+  backdrop-filter: blur(16px);
+  color: #243951;
+  box-shadow: 0 6px 22px #1235671f;
+  border-radius: 14px;
+  font-size: 12px;
+}
+.rp .rp-forecast button {
+  font-size: 12px;
+  padding: 8px 12px;
+  gap: 6px;
+  background: transparent;
+  border-radius: 14px;
+  width: 100%;
+}
+.rp .rp-forecast button:hover {
+  background: #edf5ff;
+}
+.rp-forecast button b,
+.rp-forecast button svg:first-child {
+  color: #1463ec;
+}
+.rp-forecast button svg:last-child {
+  margin-left: auto;
+}
+.rp-forecast [aria-expanded="true"] svg:last-child {
+  transform: rotate(180deg);
+}
+.rp-forecast section {
+  border-top: 1px solid #d9e4f4;
+  margin: 0 12px;
+  padding: 10px 0;
+  width: 218px;
+}
+.rp-forecast section svg,
+.rp-forecast input {
+  display: block;
+  width: 100%;
+  margin: 0;
+}
+.rp-forecast input {
+  width: calc(100% - 17px);
+  margin-left: 17px;
+  height: 15px;
+  cursor: ew-resize;
+}
+.fc-values,
+.fc-time {
+  display: flex;
+  justify-content: space-between;
+}
+.fc-values span {
+  display: block;
+  font-weight: 600;
+}
+.fc-values div:first-child span {
+  color: #125fdc;
+}
+.fc-values div:last-child span {
+  color: #ae5b02;
+}
+.fc-values b {
+  font-size: 21px;
+  font-weight: 550;
+  line-height: 1.2;
+}
+.fc-values div:last-child {
+  text-align: right;
+}
+.fc-time {
+  margin-top: 6px;
+  font-size: 11px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media (max-width: 1050px) {
+  .rp .rp-forecast button {
+    padding: 8px 6px;
+    gap: 4px;
+    font-size: 11px;
+  }
+}
+@media (max-height: 775px) {
+  .rp-stage:has(.rp-forecast section) .rp-route:not(.rp-expanded) :is(.rp-map, .rp-map-actions) {
+    display: none;
+  }
+}
+@media (max-width: 560px), (max-height: 545px) {
+  .rp-stage:has(.rp-forecast section) :is(.rp-route:not(.rp-expanded), .rp-inst) {
+    display: none;
+  }
+  .rp-forecast section {
+    width: 190px;
+  }
+}

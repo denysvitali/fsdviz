@@ -1,0 +1,256 @@
+# Real scenery
+
+Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around the car in replay, the dashboard Live view and the native AP pane.
+
+## Use
+
+- **Layers → Road & scenery → Real buildings & bridges / Aerial imagery**. On by default.
+- Needs GPS in the recording. Fades in once the GPS track and local poses agree.
+- Real buildings replace the illustrative ones where their tiles loaded.
+- Hidden in **Signals only** and the Park studio. **Car** mode shows them.
+- Live, slow frames drop scenery before anything else, except in **3D map** and **Hybrid**: there it is the road, so it stays at `Near`. A replay keeps its scenery, light and shadows and lowers only the resolution, unless graphics [stall](replay.md) and it switches to **Fast rendering** (`SceneryDetail` in [`render/quality.rs`](../viewer/src/render/quality.rs)).
+
+## Replay backgrounds
+
+- In **Layers** choose **3D map** (default), **Hybrid** or **Satellite**. **M** toggles **Signals only** and restores the last background. Dashboard Live and the native AP pane retain their existing defaults.
+- **3D map** uses mapped footprints, a simplified palette and [ground roads](../viewer/src/render/layers/street_map.rs) from the buildings tiles. [Overture streets](../viewer/src/render/layers/street_map/tiles.rs) replace them where loaded. Unmapped widths follow the road class. Split ways join, coarse bends become splines and one-way loops become [true circles](../viewer/src/render/layers/street_map/network.rs). Bridges and tunnels join this surface only along the driven route, up to 45 m to the side. Surface roads passing [under the deck you drive on](../viewer/src/render/layers/underpass.rs) (or over your tunnel) can't join it: service roads are hidden whole, larger roads are cut back with their paint. Junctions at the abutments stay.
+- A 512² texture covers 384 m around the car. It stores signed distance to the nearest road edge. [Kerbs](../viewer/src/render/layers/street_map/raster.rs) round off where roads meet, and a second channel keeps roundabout islands open. The shader joins the measured street to this network. Lanes and lane paint the car saw are paved too ([`pavement.rs`](../viewer/src/render/layers/pavement.rs)), even before the tiles arrive, within a [smoothed outline](../viewer/src/render/layers/street_map/seen.rs). Near a mapped kerb, the map's edge wins. Where the seen lanes end, their width tapers into the map, over 70 m at the edge of view. Registration, GPS and map coverage limit accuracy.
+- At the end of a local street in town, the map checks for another road just beyond the endpoint. If the street ends there, [the renderer](../viewer/src/render/layers/street_map/land.rs) blends it into a paved area. Its extent is illustrative. Mapped ground cover takes priority.
+- [Kerbs and sidewalks](../viewer/src/render/shaders/ground.wgsl) follow mapped streets. A wider lane can move the kerb if the mapped street continues beside it for 6 m each way. Inferred pavement blends into the ground, so driving forward through a lot leaves no kerb around the path. Service roads through inferred paving or commercial and industrial zones are treated as parking aisles. Explicit ground cover still takes priority.
+- A replay [lays the road once](../viewer/src/render/layers/laid.rs). Every 12 m of the path gets its paint, crossings and width from what the car knew 14 m further on, then keeps them. Trees and lamps keep clear of the same outline. The work is spread over frames, one step each.
+- Its [kerbs](../viewer/src/render/layers/laid/kerb.rs) are widths along the path, so they follow the street. Lanes, lines and rows of parallel vehicles widen it. A gap up to 28 m in a row counts as road, and anything wide for less than 24 m, like one parked car, doesn't.
+- [While manoeuvring](../viewer/src/analysis/manoeuvre.rs) (12 s around a reverse, slowly) the 3D map ignores the lanes seen: they swing with the car. It paves the mapped road and a strip extending 2.8 m either side of the driven path. The kerb should never wrap around the parking path.
+- [Mapped paint](../viewer/src/render/layers/street_map/strokes.rs) is illustrative: centre and lane dashes, edge lines on main roads, give-way lines at roundabouts and larger roads, plus mapped zebras and stop lines at signals. It stops at junctions and [disappears](../viewer/src/render/shaders/street_paint.wgsl) on lanes the car saw, where only recorded paint shows.
+- [Recorded paint](../viewer/src/analysis/lane_fit.rs) pools up to five recent scans, continues each line 52 m behind the car from three earlier ones, bridges short holes, drops lone fragments and smooths each line. Up to 20 m from the car it stays within 12 cm of the current scan's trace averaged over 3 m, more beyond. The work is spread over frames ([budget](../viewer/src/analysis/lane_history.rs)). Recordings without scans use the lane estimate instead. Dash positions are illustrative and [follow the distance driven](../viewer/src/analysis/lane_strokes.rs). **Signals only**, the dashboard and the AP pane keep the plain trace.
+- [Guard rails](../viewer/src/analysis/guard_rail.rs) follow sustained raised edges at least 14 m long. Place and height are measured, the profile is illustrative.
+- **3D map** and **Hybrid** paint [OSM land use](../viewer/src/scenery/mvt/ground.rs) on a second 384 m grid ([`land.rs`](../viewer/src/render/layers/street_map/land.rs)): grass, woodland, fields, water, pitches, railways, parking and pedestrian areas. Unclassified land is meadow in the country, gardens in suburbs and paved lots near buildings in dense or commercial blocks. It never depends on the photo.
+- [`ground.wgsl`](../viewer/src/render/shaders/ground.wgsl) adds turf, gravel and slab detail fixed to the ground. Built-up streets get a kerb, gutter and 2 m sidewalk. Country roads, motorways and trunk roads get a gravel shoulder and a verge. Sidewalks are illustrative, not mapped.
+- **Hybrid** blends satellite pixels into the map beyond the measured road and the mapped kerb. **Satellite imagery** sets the strength from 0% (3D map) to 100% (full detail where GPS and tiles allow). Off-road photos may show parked cars. The asphalt uses only median brightness from five strips through the lanes.
+- With **Fast rendering** off, Hybrid applies the roof mosaic to roof faces and samples a broad local tint for the walls. Windows, kerbs, bridge decks and road paint keep the 3D map style. Missing tiles leave the map visible. Turning **Aerial imagery** off pauses Hybrid detail until you turn it back on.
+- The map uses the selected aerial source for alignment, greenery and fitted town dividers. Turn **Aerial imagery** off to keep just the vector streets and logged data. **Real buildings & bridges** controls the vector tiles. **Satellite** shows photos, detailed facades and textured roofs.
+
+## Imagery
+
+[`render/layers/aerial.rs`](../viewer/src/render/layers/aerial.rs) (plan, mask, budget), `aerial_gpu.rs`, `shaders/aerial.wgsl`.
+
+- Photos lie flat on the ground within 320 m (see § Haze), lit like it: sun, sky, night dimming. Slightly desaturated and flattened to sit with the viewer's muted look, with a mild clamped unsharp mask against bilinear softness (no halos); a −0.5 mip bias where the GPU has no anisotropic filtering.
+- In **Satellite** the road keeps its tyre wear, recorded paint, shadows and traffic. Five strips across the lanes sample the local asphalt every 250 ms. Median brightness sets a translucent grey tint. Isolated highlights and shadows are excluded. At least 80 dark samples outnumbering normal samples by more than two to one indicate a shaded block. Low-contrast greys contribute texture. This covers photographed cars and overhead roads. Imagery fades back in over 3–5 m beyond the perceived lane edges and 110–205 m from the car. Road relief stays under the photo, so raised verges can't hide it.
+- In Full with a confident snap, narrow white strokes along the road can show through. The photo must be darker on both sides and bright along the stroke. In town, both adjoining lanes must also report the divider and the photo must support it over at least 15 m. The viewer fits a 15 cm line to the shared boundary, sampling the paint every metre. A three-sample majority removes speckles and closes small holes while preserving longer gaps. The viewer reserves 2.25 m on either side of recorded paint (1 m for fitted town dividers), including dash gaps, and draws that paint on top. **Signals only** and Fast skip photo stripes. Other roads and parking areas can still show photographed vehicles.
+- The mask follows the driven path and eases into the recorded lane curve over 9 m. During a lane dropout it can reuse up to 0.4 s of earlier geometry, corrected for motion. Pose gaps stop this carryover. Edges within 20 m set its width. It fades over the final 13–38 m of the visible road. When lanes drop out above 20 km/h the mask still clears the driven lane. At lower speeds unmarked parking areas keep the photo. **Layers → Perceived road** outlines the mask in cyan.
+- Photo confidence combines tile coverage, GPS agreement and the road snap where markings are visible. It eases over ~0.6 s. At full confidence the surrounding photo keeps its own shadows.
+- Fades with registration quality and from half to 90 % of its radius (160–288 m), so coverage never shows an edge. Where grazing views stretch a pixel past the sampler's 16× anisotropy, it dissolves into the haze instead of streaking. Where tiles are missing the illustrative ground stays.
+- Zoom by screen density (`plan`, `View`): best first, the tile whose texels are largest on screen splits until a texel is about a screen pixel (16× anisotropy counted for grazing views), the provider's finest level (SWISSIMAGE and Google z20 ≈ 0.1 m/px, Esri z19) or the leaf cap. The phone's Car view gets z20 within ~100 m, z16–z18 beyond; a high top-down view z18–z19. z16 bases stay the fallback while finer tiles load; Fast stops at z18.
+- Leaves: browser 112, AP pane 24 (the finest that fits near the car). Textures: browser 80 MiB, AP pane 16 MiB, least recently used out first; the roof photo's textures come out of it. Decoded off-thread in the browser, two per frame on the AP pane.
+- The AP pane writes Esri's credit bottom-left while Esri tiles are drawn. 
+
+## Town streets
+
+- [Street alignment](../viewer/src/scenery/street.rs) uses the same tiles as buildings. Recordings match it along the [whole drive](#registration). Live it compares the mapped curve with the driven path behind and the recorded lane ahead every 5 m. The longest consistent fit spanning 20–40 m around the car sets the offset and heading. Two roads that fit about equally cancel each other. A bridge or tunnel counts only without a ground road.
+- The [lanes beside the car](../viewer/src/scenery/section.rs) give a range for the centreline: a two-way road's middle, or a one-way carriageway of our lane with or without its neighbours. The map moves only when the held correction leaves that range, and follows a road that splits into carriageways.
+- **3D map** and **Hybrid** match any road but service roads. **Satellite** and the AP pane match only two-way streets near buildings below 75 km/h, which also get the kerbs below.
+- Lane edges within 8 m over the last 0.6 s set the local width. A queue of oncoming vehicles or moving traffic observed near the car over the last 4.5 s can recover an omitted outer lane.
+- A [road snap](#road-snap) from painted edges takes priority within 1.2 m and 0.03 rad of the street fit. A single shared divider can refine the fit by up to 0.875 m with at least ten narrow highlights spanning 15 m. A stripe alone cannot pick a street.
+- On matched streets, live and in **Satellite**, [kerbs and parking](../viewer/src/render/layers/aerial/frontage.rs) follow both sides independently. Every 4 m the viewer checks vehicle widths and angles against the nearest road segment. A parallel queue can widen the street and extend a short lane by up to 25 m along its last heading. A gap over 10 m stops the extension. Angled parking gets a local apron. A quadratic spline rounds transitions between widths for both kerbs and tree clearance. In browser **Satellite** mode mapped streets extending across the full pavement open gaps in it.
+- In **Satellite**, near the kerb, a local average of the aerial photo colours the paving. This softens photographed cars and roofs while retaining gardens. The effect fades between 30 and 60 m from the car. These adjustments leave measured lanes, tracks and forecasts unchanged.
+
+## Overpasses
+
+[`bridges.rs`](../viewer/src/render/layers/bridges.rs) and [`bridges.wgsl`](../viewer/src/render/shaders/bridges.wgsl) share the building tiles and GPS alignment.
+
+- The driven route stays at ground level. Road and path bridges crossing it at an angle rise above it. Parallel ways running along the route stay flat. Adjacent decks share a span. In Full, the bridge shadow fills gaps outside the lanes from imagery on either side of the crossing.
+- A span between the chase camera and the car fades as a whole. On the 3D map, decks leave a soft shade underneath instead of a cast shadow.
+- The map gives centrelines and relative order. Width by road class, 6.5 m per level, ramps, supports and railings are illustrative. Never use these estimates for clearance.
+- Up to eight crossings within 175 m. The camera cuts away the deck where it would hide the car. The Car skyline uses the existing swisstopo elevation grid with shaded detail.
+
+## Buildings
+
+[`render/layers/buildings.rs`](../viewer/src/render/layers/buildings.rs) (tiles, budget), `buildings_mesh.rs` (footprints → meshes), `buildings_cut.rs` (road cut), `buildings_gpu.rs`, `shaders/buildings.wgsl`.
+
+- Full browser views, including replay’s Car mode, start with OpenFreeMap. A tile waits up to 3 s for its [Overture](#sources) buildings. A nonempty tile replaces the building set as a unit. Later answers are ignored, so no block is swapped in view. Streets, bridges, registration and the road cut still apply. Fast and the native AP pane need only OpenFreeMap.
+- Mapped height takes priority, followed by floor count and an estimate based on building type. Attached parts replace parent outlines. Underground features are skipped. Heights, roofs and usage vary in coverage across EMEA.
+- Buildings start with the mapped footprint, base and peak height. Footings extend 0.3 m below ground. Simple rectangular homes support gabled and hipped roofs. Without a mapped shape, small rectangles 4.5–11 m tall and up to 15 × 28 m can get an inferred hip roof. Explicit flat roofs stay flat. These roofs sample the central 44% along each axis to keep adjacent lawns and pavement off the eaves. Other roofs stay flat and preserve courtyards.
+- Wall finishes and openings are illustrative. OSM colours tint the palette by a quarter. Full fits whole rows of windows to each wall, varies glass, blinds and shutters, and adds an entrance on a long outer wall where space allows. Apartments can have projecting balconies, stores have wider glass and canopies, and warehouses have high windows. These details use spare vertices after the main geometry fits.
+- **3D map** and **Hybrid** have [their own mesher](../viewer/src/render/layers/buildings_mesh/map.rs) and [materials](../viewer/src/render/shaders/buildings_map.wgsl). Mapped heights, storeys, roof shapes and colours win. The rest is illustrative and drawn from the position, so it survives a tile change.
+  - Rectangular and L, T or U plans get gabled or hipped wings with eaves. City blocks slope to a flat top. Other roofs are flat behind a parapet.
+  - Buildings of unknown height (5 m default) get one that suits their footprint.
+  - Shops go on taller buildings facing primary, secondary and tertiary roads. Chimneys, balconies, canopies and rooftop units use vertices left after every wall and roof fits.
+  - Windows, tiles and gravel fade to their average before they get finer than a pixel. At night about a quarter of the windows are lit, always the same ones.
+  - Beyond 140 m chunks leave out extras, parapets and fascias. They gain them as the car approaches.
+  - Switching to or from **Satellite** meshes the chunks again.
+- Full **Satellite** views in the browser use an [embedded set of 16 façade panels](../assets/landscape/facades.webp) made with OpenAI image generation. The decoded texture with mipmaps uses 3 MiB. The native viewer and browsers without the texture draw windows procedurally.
+- In **Satellite** at Full, roofs sample the aerial photo. Flat roofs mix in gravel to limit colour bleed. The aerial layer composites its drawn tiles into two textures (`orthophoto.rs`), near over the 3×3 z19 tiles around the car (≈ 160 m, 1024² ≈ 0.15 m/px in the browser, 512² on the AP pane) and far over 3×3 z17 tiles (≈ 625 m, 1024² / 512²), again as tiles load (≤ 5/s) or the car reaches a new block, and places them each frame with the registration, snap and nudge included. Roofs use the near one where it has the photo, else the far one. Our sun shadows still fall on buildings, never on the photo. Walls take the photo's average colour within ~12 m (a low mip) at the palette's brightness and mild saturation, keeping the darker foot and windows; never the photo itself (vertical smears). Slate and clay roof colours where imagery isn't loaded, in Fast, or with imagery off; both ease in with registration.
+- Blended: they fade in with registration quality and out with distance (150–300 m), so hazed walls never stand against the sky.
+- Within 320 m (Full) or 300 m (Near), nearest first. A footprint belongs to the tile holding its centroid.
+- Never on the road: a part within 1 m of the road the car saw (its path ±2.25 m, lane centres ±1.5 m, lane edges, vehicles) is hidden. On the map a recording counts only its driven route, 250 m ahead and behind (±2 m), so every building is settled before the car gets there. Re-checked as the road is observed and when the registration moves 0.5 m. Parts starting 4.5 m up (passages) stay.
+- Live and in **Satellite**, vehicles count only while moving (over 8 km/h). A car parked against a house or in its carport never hides it. Lanes don't count [while manoeuvring](../viewer/src/analysis/manoeuvre.rs) either.
+- In **Satellite** on matched streets a compact building can move sideways. If this fails, a longer block can also shrink horizontally by 12.5% about either end. No corner can move more than 5 m. The nearest path segment sets the kerb direction on bends. The viewer checks each wall against recorded road and traffic positions with the same clearance margin. It skips adjustments on tight turns where a sideways shift would move the building mostly along the street. A setback preserves the original roof photo sampling point.
+- Fades with registration quality. The illustrative town and farmhouses step aside where a tile loaded, or where OSM has no buildings.
+- Budget: decoded off the frame (AP pane worker thread, browser one tile per frame), ~32 k vertices meshed per frame, 640 k (Full) / 320 k (Near) resident, 28 B each. Central Paris: decode 3 ms, plan 3.6 ms, 212 k vertices in 64 chunks of ≤ 0.35 ms, full road cut 1.5 ms. **3D map** meshes ~16 k per frame. Central Paris holds 259 k of 640 k (Full) or 255 k of 320 k (Near), ≤ 2.9 ms per frame on a desktop (`city_centres_fit_the_vertex_budget`, `FSDVIZ_TILES`).
+
+## Greenery
+
+[`greenery.rs`](../viewer/src/render/layers/greenery.rs) (`plant.rs` placement, `grove.rs` chunks, `hedges.rs`), [`canopy.rs`](../viewer/src/render/layers/canopy.rs) and [`canopy.wgsl`](../viewer/src/render/shaders/canopy.wgsl). Browser only.
+
+- Mapped trees, hedges, walls, fences and guard rails stand where OSM has them. Sizes and species are illustrative.
+- A recorded guard rail replaces mapped rails within 5 m and other barriers within 2.5 m.
+- Woodland fills on a jittered 6.5 m grid. Gardens, parks and the photo's mottled green get scattered trees and bushes.
+- Planted once per 100 m chunk from the map and the first photo, two chunks a frame. Zoom and time never move a tree.
+- Clear of roads, footways and buildings. What the recorded road or the drawn kerb covers stays hidden until a seek.
+- **3D map** and **Hybrid** reach 250 m, 130 m in Fast. Woodland thins out with distance. **Satellite** keeps mapped and photo trees within 115 m.
+- One template of leaf cards for every distance, 44 down to 5 by size on the screen. At most 2160 trees. Crowns between the camera and the car dissolve.
+- Sun shadows in Full only.
+
+## Haze
+
+[`render/haze.rs`](../viewer/src/render/haze.rs) (report, ease), `scene.wgsl` `scenery_haze`.
+
+- The stock haze is complete at 106 m, which would hide scenery past it. Drawn scenery opens it toward complete at 320 m (`HAZE_END`).
+- Each layer reports presence: 0 when off, in the Park studio or with nothing loaded. Otherwise registration quality × how near its content is. Buildings count fully within 150 m and not at all past 320 m; imagery counts its covered share of tiles.
+- The renderer takes the strongest report and eases it at 1 per second. Frames keep drawing while it moves, so tiles arriving never pop.
+- Never thicker than stock: with nothing drawn the look is unchanged. With the valley, the opened haze tops out at 82 %.
+
+## Light
+
+[`analysis/celestial.rs`](../viewer/src/analysis/celestial.rs) (positions), [`render/daylight.rs`](../viewer/src/render/daylight.rs) (palette), `scene.wgsl` `recorded_light`.
+
+- Replay only. The log's UTC clock and GPS place the sun and moon, the heading aims the shadows. Without either, daylight. **Signals only**, raw rasters and golden-hour scenery keep their own light.
+- The palette follows the sun's altitude in 0.1° steps, so the cached car body survives. The key light stays above 14° to keep shadows inside the map.
+- `REPLAY` (`env_gpu.rs`) is false in the native build, which compiles these branches out. The dashboard keeps the display light.
+- `glow.rs` blends halos and vehicle light pools in one instanced draw. Traffic and the car share `low_beam` (`scene.wgsl`): dipped, reaching farther to the right. `renderer/post.rs` adds bloom in Full only and stops when the frame budget drops shadows.
+- [`lamps.rs`](../viewer/src/render/layers/lamps.rs) places street lamps in **3D map** and **Hybrid**: mapped ones first, otherwise illustrative rows along built-up streets, never within 45 m of a mapped lamp. Up to 160, off every carriageway and the driven path. Positions follow the tiles.
+- Their pools are baked into a 256² ground texture (384 m) in the frame's bind group ([`street_light.rs`](../viewer/src/render/street_light.rs)), so one sample lights roads, walls, trees and cars. Rebuilt after 45 m or on new tiles. Masts on road the car saw are hidden until the next rebuild.
+- The residential streets in the loaded tiles set the direction and strength of the glow on the night horizon.
+- Asphalt is matte: no reflections. `road_maps.rs` turns the asphalt photo into a level, crack-free aggregate, because repeated cracks read as lane marks. The road and the map share it.
+
+## Privacy
+
+- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, imagery tiles ~200 m. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
+- Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
+- Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Esri and Google use memory and the browser HTTP cache only.
+- The dashboard's CSP allows exactly these five hosts in `connect-src`.
+
+## Sources
+
+| Layer | Where | Provider | Zoom |
+| --- | --- | --- | --- |
+| Buildings, streets and bridges | everywhere | [OpenFreeMap](https://openfreemap.org) vector tiles (OpenMapTiles `building`: `render_height`, `render_min_height`, `colour`, `hide_3d` and [`transportation`](https://openmaptiles.org/schema/#transportation) lines with `brunnel`, `class`, `oneway`, `ramp`, `layer`) | 14 |
+| Building details | worldwide, Full browser views | [Overture Maps Buildings](https://docs.overturemaps.org/examples/overture-tiles/) via PMTiles | 14 |
+| Trees, lamps, crossings, barriers, land use, water | Full browser views with a map | Overture `base` | 13 |
+| Classified roads: width, direction, surface, structure | Full browser views with a map | Overture `transportation` | 14 |
+| Imagery | everywhere | [Google Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) satellite (§ Google) | ≤ 20 |
+| Imagery | fallback: tile wholly inside Switzerland | [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) WMTS, EPSG:3857 | ≤ 20 |
+| Imagery | fallback: elsewhere, or SWISSIMAGE missing | [Esri World Imagery](https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9) | ≤ 19 |
+
+- The browser requests byte ranges from the pinned [Overture archives](../viewer/src/scenery/overture.js) for release `2026-12-16.0`. Reject non-range replies and tiles over 4 MiB compressed or decoded. Keep OpenFreeMap on missing, oversized or invalid tiles and network errors. Recheck the archives when updating the release.
+- `base` and `transportation` tiles are mostly provenance (central Paris: 17 MB decoded). They may take 6 MiB compressed and 24 MiB decoded in the browser. `slim` drops unread layers, features and values in slices of 4 ms, and the viewer gets at most 4 MiB (Paris: 1.4 MB).
+- Skip Overture's `land_cover` layer: ESA WorldCover is CC BY and not credited.
+- OpenFreeMap's current build comes from its TileJSON (`https://tiles.openfreemap.org/planet`, `tiles[0]`), resolved once and again when a tile returns 404.
+- Switzerland is a coarse outline drawn inside the border: SWISSIMAGE outside it is a blurred filler. Out-of-bounds tiles answer 400 → missing → Esri.
+- Esri's grey "Map data not yet available" tile counts as missing.
+- Credits, on the scene and in full in the Layers panel: © OpenStreetMap contributors (ODbL) · OpenFreeMap · OpenMapTiles; SWISSIMAGE © swisstopo; Esri, Vantor, Earthstar Geographics, and the GIS User Community (Esri asks for no offline tile export).
+- Test tiles `base-13-4285-2879.pbf` and `transportation-14-8570-5759.pbf` — cut from Overture at a roundabout in Lucerne without provenance, © OpenStreetMap contributors, ODbL.
+- Test tile [`14-8549-5810.pbf`](../viewer/src/scenery/testdata/14-8549-5810.pbf) — unmodified OpenFreeMap tile, © OpenStreetMap contributors, ODbL.
+
+## Google
+
+Optional, with the visitor's own [Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) key. The website has none built in. [`scenery/google.rs`](../viewer/src/scenery/google.rs).
+
+- **Layers → Aerial imagery → Google API key**: kept in local storage, sent only to `tile.googleapis.com`, shown again by its last four characters. **Clear** removes it.
+- `FSDVIZ_GOOGLE_TILES_KEY` at build time puts a key in the bundle, for the car's private build. Anyone with the bundle can read it: never set it for the website. `npm run check:private -- dist` fails on one.
+- Without a usable key, over the daily cap or refused: SWISSIMAGE, then Esri.
+- One session per key, renewed an hour before it expires and after a 400. 401 and 403 switch Google off for 15 min. 429 and unreachable sessions for 1 min, doubling to 30.
+- Daily cap: tiles per UTC day, default 5 000. Set a quota in the Google console too.
+- Tiles stay in memory for at most an hour, never in a disk or browser cache.
+- Restrict a browser key to the Map Tiles API and to the site's address.
+
+## Registration
+
+The scene follows local poses; GPS only anchors and orients it.
+
+- **Recordings** are solved as a whole ([`analysis/geo/drive.rs`](../viewer/src/analysis/geo/drive.rs)). Local poses barely drift: one rotation and one distance scale put 1.7 km of driving within about 3 m of its GPS fixes. The map therefore moves only as far as the odometry strayed, by distance driven, and stands still when the car does.
+  - A knot every 10 m holds the car's place and rotation. Odometry ties neighbours (6 cm and 0.07° per knot). Bends loosen it, because the tyres slip outwards with the square of the speed and the gyro's scale is not exact. Fixes pull weakly, because a GPS error of 4–5 m can last for hundreds of metres.
+  - [Mapped roads](#town-streets) pull across the driving direction only, and only outside the range the lanes beside the car allow. A short piece drawn metres off loses its vote. A road that disagrees for 100 m or more moves the map, even against GPS.
+  - Solving takes under 10 ms for a 4 minute drive. It runs again when a tile brings new roads or more of the file loads. What that changes near the car eases out over a few replay seconds. Seeks land on the solution directly.
+  - Pose gaps split the drive. Each part is solved alone.
+- **Live** can't look ahead ([`analysis/geo.rs`](../viewer/src/analysis/geo.rs)). Once a second it compares up to 600 fixes from the last 60 s with local motion. Repeated coordinates count once at their first timestamp. Cauchy weights reduce the influence of GPS jumps. GPS headings contribute above 2 m/s. At rest they only orient a map, within about 4°.
+  - Heading and position are refitted with a 3.3 s time constant, blended back to the longer fit when recent motion gives a weak direction. Road snap handles residual lane offsets.
+  - Frames blend the two knots before `t`: continuous and identical in a rolling window. The map fades in as the car moves and never fits across a pose gap.
+- The distance scale is learned from GPS, favours 1× on short tracks and is capped at ±2%. It applies only to the car's displacement. Photos and buildings keep their geographic dimensions.
+- `quality` (0–1) follows the expected error 200 m out (≤ 2 m → 1, ≥ 8 m → 0) and fades 10–60 s from the nearest fix. Photos use it. The 3D map uses `presence`: full up to 18 m, gone at 30 m or 60 s from a fix.
+- Without local poses the pose plane is the GPS route's own: exact.
+- GPS-to-pose latency is assumed zero. The antenna offset is uncalibrated.
+- Measure movement and fit on a recording with [`registration_replay`](../viewer/src/render/layers/registration_replay.rs). It lists the map tiles it needs. Judge a change by the tail of the misfit and by buildings on the road, as well as by movement.
+
+
+## Road snap
+
+[`scenery/snap.rs`](../viewer/src/scenery/snap.rs) — GPS leaves the photo's road a few metres beside our lanes.
+
+- Every 250 ms the viewer checks lane edges from 24 m behind to 64 m ahead against the original GPS photo. Each 8 m section votes for the brightest narrow paint, searching ±8 m in 12.5 cm steps and interpolating the peak. Paint must be darker 0.5 m and 1 m to both sides, so kerbs, verges and concrete strips never count. A rival peak over 1.5 m away within 20 % voids the section.
+- Only edges the car reports as painted (solid or broken) vote; all edges when it reports no styles. Kerbs would otherwise pull the photo a lane over. With fewer than two distinct edges, only the [street fallback](#town-streets) can supply an estimate.
+- Adjacent lanes share one vote for their common divider. The largest group that agrees within 50 cm determines lateral offset and yaw (±3°). Requires five sections spanning at least 20 m, and two edges showing paint at the result (±37.5 cm). A lane over, one usually lies on asphalt or grass.
+- Otherwise each edge is pooled along its length and the edges summed per offset (each capped, so a bright rail can't win alone); two must show paint. Lateral only. Paint repeats every lane, so scores are weighted by a 4 m Gaussian around GPS: a lane-over alias needs clearly more paint.
+- Replay a recording against cached tiles: `snap_replay` in `aerial_gpu.rs` (prints estimates and the lock, writes top-down PNGs).
+- Photo-only alignment takes four agreeing estimates (~1 s) to lock and twelve (~3 s) to move a lock. After a miss, one estimate agreeing with the old lock resumes it. A confirmed street can lock immediately and follow bends. Shifts over 1.5 m still require repeated agreement. Manual nudges apply after matching.
+- Luminance copies of z17+ tiles (64 KiB each, counted in the texture budget) feed it.
+- In a recording the snap refines **Satellite** only, where the photo is the map. In **3D map** and **Hybrid** it just eases out changes of the [solution](#registration).
+- On a paused seek over 2 s, **3D map** and **Hybrid** clear the previous fit before positioning anything. The recorded road stays visible. The viewer surveys the new tiles every 40 ms when lane observations are available, for 0.3 s: cached tiles appear in place. After that the map shows by GPS and the first fix, up to 8 s later, glides it into place once. All layers share one transform.
+- Playback starts immediately. After placement, corrections advance only with replay time, capped at 0.7 m and about 0.5° per replay second. The overview camera compensates for gradual map rotation. Tiles can still load while paused.
+- **Satellite** settles in about a second of wall time. All modes hold through gaps, fade over 30 s without estimates and start over after a large seek or lost registration.
+- `Scenery::geo` applies it: imagery and buildings move together. Nothing measures along-track offsets. The correction stays fixed to the ground through a turn, so the previous street supplies one. It fades over 60 s.
+- **Layers → Aerial imagery → Offset** nudges by hand on top (0.25 m, 0.25°), per recording in local storage, and shows the auto snap. The AP pane: auto only.
+
+## Tiles
+
+[`scenery/`](../viewer/src/scenery/) — API summary in `mod.rs`.
+
+- Web Mercator math, providers, URLs and the Switzerland test — `tile.rs`.
+- Layers ask for every wanted tile every frame, nearest first. Tiles no longer asked for never start.
+- Cache — LRU by count and bytes, one fetch per tile, 30 s timeout, retry after 2 s doubling to 5 min, all fetches pause 5 s–2 min after four failures in a row. Missing tiles are never asked again while cached. Bodies over 4 MiB count as missing.
+
+| | Tiles | Bytes | Concurrent |
+| --- | --- | --- | --- |
+| Browser | 384 | 64 MiB | 6 |
+| AP pane | 192 | 32 MiB | 4 |
+
+- Street details ([`nearby.rs`](../viewer/src/scenery/nearby.rs)) fill `Scenery::details` for the tree, lamp, road and ground layers. Two tiles load at a time after the car's street tile. One decode step runs per frame. Renderers get what lies within 500 m, cut again every 100 m. Without them every layer keeps its fallback.
+- Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. On a segment clipped by the tile they apply when they cover over half of it.
+- Overture has no roundabout flag. [`roundabouts.rs`](../viewer/src/scenery/mvt/roundabouts.rs) follows the drawn direction round a circle. A ring has one road class above service. Without one-way tags it needs two arms. Rings cut by the tile's buffer are missed.
+- Crossings count as zebras only when tagged as marked. Without a colour tag they are yellow in Switzerland and white elsewhere.
+- Overture failures retry after a minute and never pause the other providers.
+- MVT decoder (`mvt.rs`) — building outlines and holes with heights (1 Mi points and 256 Ki rings), bridge lines (8,192 points and 512 lines), streets (16,384 points and 2,048 lines).
+
+## Native protocol
+
+The AP pane asks the controller for tiles; the controller fetches them. Enabled by the renderer's trailing `--scenery` argument, then `--google` when the controller has a usable Google key. Rust — [`scenery/wire.rs`](../viewer/src/scenery/wire.rs). Little-endian.
+
+Request, renderer stdout, 11 bytes, between frame replies (first byte 60) and counters (first byte 0):
+
+| Bytes | Field |
+| --- | --- |
+| 0 | `1` |
+| 1 | source: 0 OpenFreeMap, 1 SWISSIMAGE, 2 Esri, 3 Google |
+| 2 | z (≤ 14, 20, 19, 20 per source) |
+| 3–6 | x, u32 (< 2^z) |
+| 7–10 | y, u32 (< 2^z) |
+
+Response, renderer stdin, between FSD batches. Header shaped like a batch header, which always has width ≥ 200:
+
+| Bytes | Field |
+| --- | --- |
+| 0–3 | `0` (width, height) |
+| 4–7 | payload length, u32: 12 + body |
+| 8 | flags `0x40` exactly |
+| 9–14 | `0` |
+| payload 0 | source |
+| payload 1 | z |
+| payload 2 | status: 0 ok, 1 missing, 2 failed, 3 refused (Google only) |
+| payload 3 | `0` |
+| payload 4–11 | x, y, u32 |
+| payload 12– | body: 1 B–4 MiB when ok, empty otherwise |
+
+- Any other width-0 header ends the stream.
+- Answer every tile request once: ok, missing (404, 204, out of bounds, empty body), failed (network, 5xx, timeout, queue full) or, for Google, refused (no key, off, daily cap, 401/403/429): the renderer then draws the free sources for 5 min. Unanswered requests expire after 30 s.
+- At most 4 requests are outstanding. Answers beyond 8 queued are dropped.
+
+[Viewer](viewer.md)

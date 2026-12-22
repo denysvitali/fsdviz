@@ -1,0 +1,110 @@
+//! Hedges and walls as extruded profiles, fences and guard rails as
+//! upright strips whose posts and rails are drawn in the shader.
+use super::super::env_gpu::{floats, Kit, Pipe};
+use crate::scenery::details::Fence;
+use glam::Vec2;
+
+const LIMIT: usize = 1024;
+/// Along the profile: five faces of a quad, and a fan at either end.
+const FACES: u32 = 5;
+/// a.xz, b.xz; height, half width, kind, metres along the line.
+pub type Strip = [f32; 8];
+const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+
+/// The solid ones, then the see-through ones.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Strips([Vec<Strip>; 2]);
+
+impl Strips {
+    pub fn clear(&mut self) {
+        self.0.iter_mut().for_each(Vec::clear);
+    }
+
+    pub fn push(&mut self, a: Vec2, b: Vec2, kind: Fence, along: f32, grown: f32) {
+        let (height, half) = match kind {
+            Fence::Hedge => (1.45, 0.42),
+            Fence::Wall => (1.15, 0.13),
+            Fence::Fence => (1.2, 0.),
+            Fence::GuardRail => (0.78, 0.),
+        };
+        let list = &mut self.0[usize::from(half == 0.)];
+        if list.len() < LIMIT {
+            list.push([a.x, a.y, b.x, b.y, height * grown, half, f32::from(kind as u8), along]);
+        }
+    }
+}
+
+pub struct Hedges {
+    solid: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    rails: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+    instances: [wgpu::Buffer; 2],
+    indices: (wgpu::Buffer, u32),
+    counts: [u32; 2],
+}
+
+fn template() -> Vec<u32> {
+    let mut out: Vec<u32> = (0..FACES).flat_map(|f| [0, 1, 3, 0, 3, 2].map(|k| f * 4 + k)).collect();
+    for end in 0..2 {
+        out.extend((1..FACES).flat_map(|k| [0, k, k + 1].map(|p| FACES * 4 + end * (FACES + 1) + p)));
+    }
+    out
+}
+
+impl Hedges {
+    pub fn new(kit: &Kit) -> Self {
+        let module = kit.module("hedges", include_str!("../../shaders/hedges.wgsl"));
+        let layout = kit.layout("hedges", &[]);
+        let buffers = [Some(floats(8, wgpu::VertexStepMode::Instance, &ATTRS))];
+        let pipe = |vs, fs, blend: Option<wgpu::BlendState>| Pipe {
+            label: "hedges", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
+        };
+        let indices = template();
+        Self {
+            solid: kit.pipeline(&pipe("vs_hedge", "fs_hedge", None)),
+            shadow: kit.shadow_pipeline(&pipe("vs_hedge_shadow", "fs_shadow", None)),
+            rails: kit.pipeline(&pipe("vs_rail", "fs_rail", Some(wgpu::BlendState::ALPHA_BLENDING))),
+            group: kit.group("hedges", &layout, &[]),
+            instances: [(); 2].map(|()| kit.vertices("hedges", &vec![[0_f32; 8]; LIMIT])),
+            indices: (kit.indices("hedges", &indices), indices.len() as u32),
+            counts: [0; 2],
+        }
+    }
+
+    pub fn update(&mut self, kit: &Kit, strips: &Strips) {
+        for ((list, buffer), count) in strips.0.iter().zip(&self.instances).zip(&mut self.counts) {
+            *count = list.len() as u32;
+            if !list.is_empty() {
+                kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(list));
+            }
+        }
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
+        if self.counts[0] == 0 { return; }
+        pass.set_pipeline(if shadow { &self.shadow } else { &self.solid });
+        pass.set_bind_group(1, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.instances[0].slice(..));
+        pass.set_index_buffer(self.indices.0.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.indices.1, 0, 0..self.counts[0]);
+    }
+
+    pub fn rails(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.counts[1] == 0 { return; }
+        pass.set_pipeline(&self.rails);
+        pass.set_bind_group(1, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.instances[1].slice(..));
+        pass.draw(0..6, 0..self.counts[1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn template_stays_within_the_shaders_vertices() {
+        let t = super::template();
+        assert_eq!(t.len(), 54);
+        assert!(t.iter().all(|&i| i < 32));
+    }
+}

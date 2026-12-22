@@ -1,0 +1,91 @@
+name: Site
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  # Never cut a deployment short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test
+            run: cargo test --locked --features native
+          - name: Lint (native)
+            run: cargo clippy --locked --features native --all-targets -- -D warnings
+          - name: Lint (WebAssembly)
+            run: cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: viewer
+          key: ${{ matrix.name }}
+      - run: ${{ matrix.run }}
+        working-directory: viewer
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: No keys, private recordings or foreign models in the sources
+        run: npm run check:private
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: viewer
+      - run: npm ci --ignore-scripts
+      - run: npm run wasm
+      - run: npm test
+      - run: npm run build
+      - name: None in the website either
+        run: npm run check:private -- dist
+      - name: Open the demo in a browser
+        run: |
+          npx playwright install --with-deps chromium-headless-shell
+          npm run preview -- --port 4173 --strictPort &
+          curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
+          node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

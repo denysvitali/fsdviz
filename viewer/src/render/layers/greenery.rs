@@ -1,0 +1,177 @@
+//! Trees, bushes, hedges, walls and fences around the car
+//! (docs/scenery.md § Greenery). [`grove::Grove`] is shared: the building
+//! layer plants it from the map, the aerial layer adds the photo's greenery
+//! and the recorded street, and this layer, after both, draws it.
+pub mod grove;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub mod hedges;
+pub mod leaves;
+pub mod plant;
+
+/// The grove shared by the layers that plant and draw it.
+pub type Link = std::rc::Rc<std::cell::RefCell<grove::Grove>>;
+
+#[cfg(target_arch = "wasm32")]
+pub use layer::Greenery;
+
+#[cfg(target_arch = "wasm32")]
+mod layer {
+    use super::super::canopy::{Canopy, Trees};
+    use super::super::env_gpu::Kit;
+    use super::grove::{cards, growth, REACH};
+    use super::hedges::{Hedges, Strips};
+    use super::{plant::Plant, Link};
+    use crate::render::camera::Frustum;
+    use crate::render::frame::{Frame, SceneLayer};
+    use crate::render::quality::Quality;
+    use crate::render::renderer::{Painter, Pavement, Renderer};
+    use glam::{Vec2, Vec3};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Fences are too thin to see from farther away.
+    const FENCES: f32 = 130.;
+    /// Fast draws less, closer, with at most the middle level's cards.
+    const FAST: (f32, f32) = (130., 14.);
+    /// Over a photo the crowns only model what it shows close by.
+    const PHOTO: f32 = 115.;
+    /// Casters this close stay while they are off the screen.
+    const SHADOW: f32 = 45.;
+
+    struct GreeneryPainter {
+        kit: Kit,
+        canopy: Canopy,
+        hedges: Hedges,
+        shadows: bool,
+        visible: bool,
+    }
+
+    impl Painter for GreeneryPainter {
+        fn casts_shadow(&self) -> bool {
+            self.visible && self.shadows
+        }
+
+        fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
+            if self.casts_shadow() {
+                self.hedges.draw(pass, true);
+                self.canopy.draw(pass, true);
+            }
+        }
+
+        fn opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+            if self.visible {
+                self.hedges.draw(pass, false);
+                self.canopy.draw(pass, false);
+            }
+        }
+
+        fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
+            if self.visible {
+                self.canopy.ground(pass);
+                self.hedges.rails(pass);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Greenery {
+        grove: Link,
+        painter: Option<Rc<RefCell<GreeneryPainter>>>,
+        /// This frame's instances and those on the GPU.
+        next: (Trees, Strips),
+        drawn: (Trees, Strips),
+    }
+
+    impl Greenery {
+        pub fn new(grove: Link) -> Self {
+            Self { grove, ..Self::default() }
+        }
+
+        fn painter(&mut self, r: &mut Renderer) -> Rc<RefCell<GreeneryPainter>> {
+            let target = r.target();
+            if let Some(p) = self.painter.as_ref().filter(|p| p.borrow().kit.target == target) {
+                return p.clone();
+            }
+            let kit = Kit::new(r);
+            let fresh = GreeneryPainter { canopy: Canopy::new(&kit), hedges: Hedges::new(&kit), kit, shadows: false, visible: false };
+            self.drawn = Default::default();
+            match &self.painter {
+                Some(p) => {
+                    *p.borrow_mut() = fresh;
+                    p.clone()
+                }
+                None => {
+                    let p = Rc::new(RefCell::new(fresh));
+                    r.add_painter(p.clone());
+                    self.painter = Some(p.clone());
+                    p
+                }
+            }
+        }
+
+        fn hide(&mut self, r: &mut Renderer) {
+            if let Some(p) = &self.painter {
+                if std::mem::replace(&mut p.borrow_mut().visible, false) {
+                    r.request_redraw();
+                }
+            }
+        }
+    }
+
+    impl SceneLayer for Greenery {
+        fn name(&self) -> &'static str {
+            "greenery"
+        }
+
+        fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            let geo = match f.pose.filter(|_| self.grove.borrow().road.is_some()) {
+                Some(pose) => r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time),
+                None => None,
+            };
+            let Some(geo) = geo else { return self.hide(r) };
+            let map = r.display_mode.uses_map();
+            let fast = f.quality == Quality::Fast;
+            let (reach, most) = if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };
+            let eye = r.camera.eye();
+            let screen = Frustum::new(r.camera.view_projection());
+            let (trees, strips) = &mut self.next;
+            trees.clear();
+            strips.clear();
+            let plants = |at: Vec2, p: &Plant| {
+                let distance = at.length();
+                if distance > reach || !map && !p.seen { return; }
+                let grown = growth(p.rank, distance, reach);
+                let centre = Vec3::new(at.x, p.height * 0.5, at.y);
+                if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
+                // The thinner far wood closes its gaps with wider crowns.
+                let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
+                let cards = cards(at, p.height, p.radius, eye).min(most);
+                trees.push([at.x, at.y, p.height, radius, f32::from(p.species as u8), p.seed, cards, grown]);
+            };
+            let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece| {
+                let middle = (a + b) * 0.5;
+                let distance = middle.length();
+                if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
+                    strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES));
+                }
+            };
+            let laid = r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid);
+            self.grove.borrow_mut().visit(&geo, (map.then_some(&r.street_map), laid), &r.rails, f.time, plants, pieces);
+
+            let painter = self.painter(r);
+            let mut p = painter.borrow_mut();
+            let changed = self.next != self.drawn;
+            if changed {
+                let GreeneryPainter { kit, canopy, hedges, .. } = &mut *p;
+                canopy.update(kit, &self.next.0);
+                hedges.update(kit, &self.next.1);
+                std::mem::swap(&mut self.next, &mut self.drawn);
+            }
+            let shadows = !fast;
+            if changed || !p.visible || p.shadows != shadows {
+                (p.visible, p.shadows) = (true, shadows);
+                r.request_redraw();
+            }
+        }
+    }
+}

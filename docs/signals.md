@@ -1,0 +1,47 @@
+# APE messages
+
+- Open **Layers → APE messages → All fields**.
+- Zero-based `type.field` notation.
+- Layouts inferred from recordings. [Full field map](../assets/uisv.json).
+
+## Vehicle
+
+- `1.0` gear · `1.1` km/h · `1.2` steering degrees.
+- `1.4` indicator — 1 left, 2 right, 3 hazards.
+- `1.5` FSD engaged when 1. Match disengagements against counter `31.0`.
+- `9.1` behavior · `9.2` status · `9.18` lane-change state.
+- `9.55` can increment while FSD stays engaged. `9.63` last intervention reason. It can persist across events.
+- `1.11` local pose · `9.26` GPS radians · `14.8` compass degrees.
+
+## Scene
+
+- `2.0` tracks — class, highlight, pose, size, motion, ID. Lights in field 12.
+- `2.5` closest in-path index is local to the packet. Track state 1 identifies a control target independently of `2.4` headway tint.
+- `2.1` static objects · `3.0` traffic lights · `24.2` parking bays.
+- `4.0` lanes — center 3, left 4, right 5, ego flag 6.
+- `8.3` lane intervention.
+- `23.4` forecast — forward, left, distance (cm), speed (cm/s).
+- `23.14` timing — ms, heading (mrad), acceleration (cm/s²). Empty means path only.
+
+## Unverified fields
+
+- `9.47` first byte: 1 or 3. Both occur while engaged. Keep the code raw.
+- `Track.12` bit 0: more common while the other car decelerates. This does not establish brake-lamp state. Bits 1 and 2 drive the indicators.
+- `Static.3` — use estimated width, height and length only for obstacles within half to twice the corresponding model dimensions.
+
+## Missing road scans
+
+- **Data sources** shows unsupported messages, gaps and sample age.
+- **First raster gap** finds type 21 gaps over 1 s.
+- Repeated type 23 frame IDs can hide stale paint. It expires after 500 ms.
+- **Estimated road** uses lanes, motion and nearby traffic.
+- **Raw raster** shows individual scans.
+
+## Road markings
+
+- Type 23 point groups carry white and yellow paint.
+- Swiss and Liechtenstein cycle lanes can appear as broken yellow lines.
+- Heuristic — curb distance at speeds below 70 km/h.
+- Speed and border estimates can misclassify shoulders.
+
+[Recording format](format.md) · [Viewer](viewer.md)

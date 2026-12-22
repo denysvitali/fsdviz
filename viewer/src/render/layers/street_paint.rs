@@ -1,0 +1,185 @@
+//! Draws the mapped roads' paint (street_map/strokes.rs) on the replay's
+//! 3D map. One static instance buffer per tile, placed every frame. The
+//! shader leaves out whatever lies on lanes the car has seen: there the
+//! recorded paint is the evidence.
+use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::street_map::{network::Network, strokes::Stroke, tiles};
+use super::underpass::Cuts;
+use crate::render::frame::{Frame, SceneLayer, Toggle};
+use crate::render::renderer::{Painter, Renderer};
+use crate::scenery::TileId;
+use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x2];
+
+/// `Streets` in street_paint.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+struct Uniform {
+    /// Scene x, z of the tile's east and north axes.
+    axes: [f32; 4],
+    /// Scene x, z of its centre, opacity, metres per pixel at one metre.
+    look: [f32; 4],
+    /// `Pavement::placement`.
+    lanes: [f32; 4],
+}
+
+struct Tile {
+    id: TileId,
+    network: Rc<Network>,
+    uniform: wgpu::Buffer,
+    written: Uniform,
+    group: wgpu::BindGroup,
+    strokes: wgpu::Buffer,
+    count: u32,
+    cuts: Cuts,
+}
+
+impl Tile {
+    fn shows(&self, want: &tiles::Tile) -> bool {
+        self.id == want.id && Rc::ptr_eq(&self.network, &want.network) && self.cuts == want.cuts
+    }
+}
+
+struct Paint {
+    kit: Kit,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    /// The seen lanes bound in every tile's group.
+    lanes: wgpu::TextureView,
+    tiles: Vec<Tile>,
+    shown: bool,
+}
+
+impl Paint {
+    fn new(r: &Renderer, lanes: wgpu::TextureView) -> Self {
+        let kit = Kit::new(r);
+        let module = kit.module("street paint", include_str!("../shaders/street_paint.wgsl"));
+        let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
+        let pipeline = kit.pipeline(&Pipe {
+            label: "street paint", module: &module, vs: "vs_street", fs: "fs_street",
+            buffers: &[Some(floats(18, wgpu::VertexStepMode::Instance, &ATTRIBUTES))],
+            layout: &layout, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), cull: None, depth_write: false,
+        });
+        let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+        });
+        Paint { kit, layout, pipeline, sampler, lanes, tiles: vec![], shown: false }
+    }
+
+    fn group(&self, uniform: &wgpu::Buffer) -> wgpu::BindGroup {
+        self.kit.group("street paint", &self.layout, &[
+            (8, uniform.as_entire_binding()),
+            (9, wgpu::BindingResource::TextureView(&self.lanes)),
+            (10, wgpu::BindingResource::Sampler(&self.sampler)),
+        ])
+    }
+
+    /// Uploads new tiles. True when the set changed.
+    fn hold(&mut self, r: &Renderer) -> bool {
+        let wanted: Vec<_> = r.street_map.networks().filter(|t| !t.network.strokes.is_empty()).collect();
+        if wanted.len() == self.tiles.len() && wanted.iter().zip(&self.tiles).all(|(w, t)| t.shows(w)) {
+            return false;
+        }
+        let mut old = std::mem::take(&mut self.tiles);
+        for want in wanted {
+            let tile = match old.iter().position(|t| t.shows(want)) {
+                Some(i) => old.swap_remove(i),
+                None => {
+                    let uniform = self.kit.uniform("street paint", &Uniform::default());
+                    let mut strokes = Cow::from(&want.network.strokes);
+                    if !want.cuts.is_empty() {
+                        strokes.to_mut().retain(|s| !want.cuts.covers((s.ends[0] + s.ends[1]) * 0.5));
+                    }
+                    let count = strokes.len() as u32;
+                    // A buffer can't be empty.
+                    if count == 0 { strokes.to_mut().push(Stroke::zeroed()); }
+                    Tile {
+                        id: want.id, network: want.network.clone(), written: Uniform::default(), group: self.group(&uniform),
+                        strokes: self.kit.vertices::<Stroke>("street paint", &strokes), uniform, count, cuts: want.cuts.clone(),
+                    }
+                }
+            };
+            self.tiles.push(tile);
+        }
+        true
+    }
+}
+
+impl Painter for Paint {
+    fn ground(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if !self.shown || self.tiles.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        for tile in &self.tiles {
+            pass.set_bind_group(1, &tile.group, &[]);
+            pass.set_vertex_buffer(0, tile.strokes.slice(..));
+            pass.draw(0..6, 0..tile.count);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct StreetPaint {
+    painter: Option<Rc<RefCell<Paint>>>,
+}
+
+impl SceneLayer for StreetPaint {
+    fn name(&self) -> &'static str {
+        "street paint"
+    }
+
+    fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        // The buildings layer clears the networks whenever the map is off.
+        let on = r.display_mode.uses_map() && !f.layers.has(Toggle::SignalsOnly) && !r.scenery.snap().preparing();
+        let geo = f.pose.filter(|p| on && p.heading.is_finite()).and_then(|p| r.scenery.geo(&f.log.route, f.poses, Some(&p), f.time));
+        let seen = r.pavement.as_ref().map(|p| (p.lanes.clone(), p.placement));
+        let (Some(geo), Some((lanes, placement))) = (geo.filter(|g| g.presence > 0.), seen) else {
+            if let Some(p) = &self.painter {
+                if std::mem::take(&mut p.borrow_mut().shown) { r.request_redraw(); }
+            }
+            return;
+        };
+        if self.painter.as_ref().is_some_and(|p| p.borrow().kit.target != r.target()) {
+            r.remove_painter(&self.painter.take().expect("checked"));
+        }
+        let painter = self.painter.get_or_insert_with(|| {
+            let p = Rc::new(RefCell::new(Paint::new(r, lanes.clone())));
+            r.add_painter(p.clone());
+            p
+        }).clone();
+        let mut p = painter.borrow_mut();
+        let mut changed = p.hold(r) || !p.shown;
+        p.shown = true;
+        if p.lanes != lanes {
+            p.lanes = lanes;
+            let groups: Vec<_> = p.tiles.iter().map(|t| p.group(&t.uniform)).collect();
+            p.tiles.iter_mut().zip(groups).for_each(|(t, g)| t.group = g);
+            changed = true;
+        }
+        let pixel = 2. * (r.camera.lens().fov_y() * 0.5).tan() / r.draw_size.1.max(1) as f32;
+        let p = &mut *p;
+        for tile in &mut p.tiles {
+            let m = geo.enu_to_scene(tile.id.center());
+            let uniform = Uniform {
+                axes: [m.x_axis.x, m.x_axis.z, m.y_axis.x, m.y_axis.z],
+                look: [m.w_axis.x, m.w_axis.z, geo.presence, pixel],
+                lanes: placement,
+            };
+            if uniform != tile.written {
+                tile.written = uniform;
+                p.kit.write(&tile.uniform, &uniform);
+                changed = true;
+            }
+        }
+        if changed {
+            r.request_redraw();
+        }
+    }
+}

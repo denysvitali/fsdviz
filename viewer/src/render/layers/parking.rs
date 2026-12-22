@@ -1,0 +1,606 @@
+//! Parking scans, Autopark bays and the 360° contour. Geometry comes from
+//! `analysis::parking`; strips are instances of one unit quad, voxels of
+//! one unit cube, all unlit in their layer colours. Recordings keep JPEGs
+//! in the file. Live decodes just the inline surface paint, off-thread.
+use super::traffic_mesh::affine;
+use crate::analysis::parking::{bay_outline, contour, CONTOUR_HEIGHTS};
+use crate::log::model::Bay;
+use glam::{Mat4, Vec3};
+
+/// Contour bands (outer edge low, inner edge high) as unit-quad transforms.
+pub fn contour_strips(ring: &[i16]) -> Vec<Mat4> {
+    let (lo, hi) = (CONTOUR_HEIGHTS[0] as f32, CONTOUR_HEIGHTS[1] as f32);
+    contour(ring)
+        .iter()
+        .map(|[a, a_in, b, _]| {
+            let p = |q: [f64; 2], y: f32| Vec3::new(q[0] as f32, y, q[1] as f32);
+            let origin = p(*a, lo);
+            affine(origin, p(*b, lo) - origin, p(*a_in, hi) - origin)
+        })
+        .collect()
+}
+
+/// Bay outlines: four 9 cm bands each, 10.4 cm up.
+pub fn bay_strips(bays: &[Bay]) -> Vec<Mat4> {
+    let mut out = vec![];
+    for bay in bays {
+        for [a, a_in, b, _] in bay_outline(bay) {
+            let p = |q: [f64; 2]| Vec3::new(q[0] as f32, 0.104, q[1] as f32);
+            out.push(affine(p(a), p(b) - p(a), p(a_in) - p(a)));
+        }
+    }
+    out
+}
+
+/// 0.75 m cells of broad paint in the visible scan. Check for duplicate
+/// symbols in 128 bytes without retaining an image or reading back the GPU.
+#[derive(Default, Clone, Copy)]
+pub struct PaintCells([u32; 32]);
+
+impl PaintCells {
+    pub fn from_mask(rgba: &[u8]) -> Self {
+        let mut cells = Self::default();
+        let [width, height] = crate::analysis::parking::SURFACE;
+        if rgba.len() != width * height * 4 { return cells; }
+        // A thin parking stripe can run next to an arrow. Look for
+        // strokes spanning 7 pixels (26 cm) in both directions, as at
+        // an arrowhead. Sample every other pixel of the alpha mask.
+        let ink = |i: usize| rgba[i * 4 + 3] > 96;
+        for y in (3..height - 3).step_by(2) {
+            let row = &mut cells.0[y / 20];
+            for x in (3..width - 3).step_by(2) {
+                let i = y * width + x;
+                if ink(i) && [i - 3 * width, i, i + 3 * width].iter().all(|&p| ink(p - 3) && ink(p + 3) && ink(p)) {
+                    *row |= 1 << (x / 20);
+                }
+            }
+        }
+        cells
+    }
+
+    pub fn near(&self, [c, s, x, z]: [f32; 4], point: [f64; 3]) -> bool {
+        if c * c + s * s < 0.5 { return false; }
+        let (dx, dz) = (point[0] as f32 - x, point[2] as f32 - z);
+        let [w, h] = crate::analysis::parking::SURFACE;
+        // Inverse of the plane transform, also used by fs_paint.
+        let u = (dx * c - dz * s) / 0.75 + w as f32 / 40.;
+        let v = (dz * c + dx * s) / 0.75 + h as f32 / 40.;
+        // Objects can place the centre over a metre from the paint,
+        // even just outside the scan. Clip the search, not the centre.
+        let span = |v: f32, limit: usize| {
+            let cell = v.floor();
+            ((cell - 2.) as usize).min(limit)..((cell + 3.) as usize).min(limit)
+        };
+        let columns = span(u, w.div_ceil(20));
+        self.0[span(v, h.div_ceil(20))].iter()
+            .any(|row| columns.clone().any(|i| row & (1 << i) != 0))
+    }
+}
+
+#[test]
+fn only_visible_aligned_paint_displaces_an_arrow() {
+    let [w, h] = crate::analysis::parking::SURFACE;
+    let mut mask = vec![0; w * h * 4];
+    // Thin line next to the report, arrowhead farther across the lane.
+    for j in 0..h {
+        for i in 0..5 { mask[4 * (w / 2 + i + j * w) + 3] = 235; }
+    }
+    let index = (h / 2) * w + w / 2 + 80;
+    for j in 0..14 {
+        for i in 0..14 {
+            mask[4 * (index + i + j * w) + 3] = 220;
+            mask[4 * (w / 2 + i + j * w) + 3] = 220;
+        }
+    }
+    let cells = PaintCells::from_mask(&mask);
+    assert!(cells.near([1., 0., 0., 0.], [3., 0., 0.]));
+    assert!(cells.near([1., 0., 0., 0.], [1.6, 0., 0.]));
+    assert!(!cells.near([1., 0., 0., 0.], [0., 0., 0.]));
+    assert!(cells.near([0., 1., 1., 0.], [1., 0., -3.]));
+    assert!(!cells.near([0.; 4], [3., 0., 0.]));
+    // Only the lower part of the arrow is visible across the scan edge.
+    assert!(cells.near([1., 0., 0., 0.], [0., 0., -12.8]));
+    assert!(!cells.near([1., 0., 0., 0.], [0., 0., -14.]));
+}
+
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub use gpu::{Parking, ParkingPaint};
+
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod gpu {
+    use super::*;
+    use crate::analysis::parking::{paint_mask, surface_center, BAY_COLOR, CONTOUR_COLOR, SURFACE};
+    #[cfg(target_arch = "wasm32")]
+    use crate::{analysis::parking::{voxel_color, voxels, MAX_VOXELS}, render::frame::RecordFile};
+    use crate::analysis::pose::{crosses_pose_gap, interpolate, relative, with_poses, PoseSample, Poses};
+    use crate::analysis::route::route_index;
+    use crate::log::model::{Blob, Log, Parking as Keyframe};
+    #[cfg(target_arch = "wasm32")]
+    use crate::log::model::Tile;
+    use crate::render::frame::{Frame, SceneLayer, Toggle};
+    use crate::render::glb::Part;
+    use crate::render::layers::traffic_mesh::{set_instances, unit_box, unit_quad, unlit};
+    use crate::render::material::{Alpha, Lamp, MaterialParams};
+    use crate::render::model::GpuModel;
+    use crate::render::renderer::{ModelId, Renderer};
+    use crate::render::texture;
+    use crate::render::uniforms::Instance;
+    use std::cell::Cell;
+    #[cfg(target_arch = "wasm32")]
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen::JsCast;
+    #[cfg(target_arch = "wasm32")]
+    use wasm_bindgen_futures::JsFuture;
+
+    // Blob offsets are local to one history window. Use the recording
+    // clock and keyframe ID to find a decoded scan in the overlap.
+    #[derive(Clone, Copy, PartialEq)]
+    struct ScanKey {
+        time: f64,
+        id: u32,
+    }
+
+    impl ScanKey {
+        fn at(log: &Log, now: f64, volume: bool) -> Option<(Self, &Keyframe)> {
+            // Only the height slices need time to join the surface packet.
+            let i = log.parking.index_at(if volume { now - 0.1 } else { now })?;
+            let time = log.parking.time(i);
+            let frame = log.parking.value(i);
+            (now - time < 0.5).then_some((Self { time, id: frame.id }, frame))
+        }
+
+        fn frame(self, log: &Log) -> Option<&Keyframe> {
+            let i = log.parking.index_at(self.time)?;
+            let frame = log.parking.value(i);
+            (log.parking.time(i) == self.time && frame.id == self.id).then_some(frame)
+        }
+
+        fn matches(self, log: &Log, current: &Keyframe, volume: bool) -> bool {
+            self.frame(log).is_some_and(|old| {
+                old.surface.jpeg == current.surface.jpeg && (!volume || old.dense == current.dense)
+            })
+        }
+
+        // A decoded surface stays fixed to the road between observations,
+        // including while a new JPEG is pending and when scans stop as
+        // speed increases. Always start from this image's registration.
+        fn registered_paint<'a>(self, log: &'a Log, now: f64, poses: Poses, pose: Option<&PoseSample>) -> Option<(&'a Keyframe, Mat4)> {
+            if !(0.0..0.5).contains(&(now - self.time)) {
+                return None;
+            }
+            let previous = self.frame(log)?;
+            let origin = with_poses!(poses, p => {
+                if crosses_pose_gap(p, route_index(p, self.time), route_index(p, now)) {
+                    return None;
+                }
+                interpolate(p, self.time)
+            });
+            // With no motion sample, limit registration to one nominal
+            // surface interval instead of dragging a stale mask along.
+            if (origin.is_none() || pose.is_none()) && now - self.time > 0.1 {
+                return None;
+            }
+            let transform = relative(origin.as_ref(), pose);
+            let shift = Mat4::from_translation(Vec3::new(transform.dx as f32, 0., transform.dz as f32));
+            Some((previous, shift * Mat4::from_rotation_y(transform.s.atan2(transform.c) as f32)))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::analysis::route::LocalPose;
+        use crate::log::model::{Tile, Transform};
+
+        fn frame(id: u32, start: u32) -> Keyframe {
+            let jpeg = Blob::Memory { chunk: 0, start, len: 10 };
+            let surface = Tile { jpeg, x: 0., y: 0., z: 0., layers: 1, dense: false };
+            Keyframe { id, surface, pose: Transform::default(), dense: [None; crate::log::DENSE_TILES] }
+        }
+
+        #[test]
+        fn pending_scan_keeps_the_registered_paint_through_a_history_swap() {
+            let mut log = Log::default();
+            log.parking.push(1., frame(11, 20));
+            let (shown, _) = ScanKey::at(&log, 1., false).unwrap();
+            assert!(ScanKey::at(&log, 1., true).is_none());
+
+            let mut next = Log::default();
+            // The old JPEG now lives at another offset. The next packet
+            // reuses the old offset for different paint.
+            next.parking.push(1., frame(11, 0));
+            next.parking.push(1.05, frame(12, 20));
+            let (new, pending) = ScanKey::at(&next, 1.06, false).unwrap();
+            assert!(!shown.matches(&next, pending, false));
+            assert!(new.matches(&next, pending, false));
+            let mut poses = [1., 1.06].map(|time| LocalPose {
+                time, frame: 1, east: (time - 1.) * 10., north: 0., ox: 0., oy: 0.,
+                heading: 0., meters: 0., gap: false,
+            });
+            let now = PoseSample::of(&poses[1]);
+            let (previous, placement) = shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now)).unwrap();
+            assert_eq!(previous.id, 11);
+            assert!((placement.w_axis.z - 0.6).abs() < 0.0001);
+            poses[1].gap = true;
+            assert!(shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now)).is_none());
+            assert!(shown.registered_paint(&next, 0.99, Poses::Local(&[]), None).is_none());
+            assert!(shown.registered_paint(&next, 1.5, Poses::Local(&poses), Some(&now)).is_none());
+            assert!(shown.registered_paint(&Log::default(), 1.01, Poses::Local(&[]), None).is_none());
+        }
+
+        #[test]
+        fn last_scan_stays_on_the_road_as_the_car_pulls_away() {
+            let mut log = Log::default();
+            log.parking.push(1., frame(12, 20));
+            let poses = [1., 1.2, 1.4].map(|time| LocalPose {
+                time, frame: 1, east: (time - 1.) * 5., north: 0., ox: 0., oy: 0.,
+                heading: 0., meters: 0., gap: false,
+            });
+            for p in &poses {
+                let (key, _) = ScanKey::at(&log, p.time, false).unwrap();
+                let now = PoseSample::of(p);
+                let (_, placement) = key.registered_paint(&log, p.time, Poses::Local(&poses), Some(&now)).unwrap();
+                assert!((f64::from(placement.w_axis.z) - p.east).abs() < 0.0001);
+            }
+            let (key, _) = ScanKey::at(&log, 1.4, false).unwrap();
+            assert!(key.registered_paint(&log, 1.4, Poses::Local(&[]), None).is_none());
+            assert!(ScanKey::at(&log, 1.5, false).is_none());
+        }
+
+        #[test]
+        fn repeated_surface_can_supply_paint_but_not_another_scans_voxels() {
+            let mut log = Log::default();
+            log.parking.push(0., frame(0, 0));
+            let (shown, _) = ScanKey::at(&log, 0., false).unwrap();
+            let mut other = frame(1, 0);
+            other.dense[0] = Some(Tile { dense: true, ..frame(1, 10).surface });
+            log.parking.push(0.1, other);
+            let (_, current) = ScanKey::at(&log, 0.21, true).unwrap();
+            assert!(shown.matches(&log, current, false));
+            assert!(!shown.matches(&log, current, true));
+            assert!(ScanKey::at(&log, 0.61, false).is_none());
+        }
+    }
+
+    /// Decoded scan of one keyframe.
+    struct Scan {
+        key: ScanKey,
+        /// RGBA of the surface mask (white, alpha = paint).
+        mask: Option<Vec<u8>>,
+        /// Voxel centres (keyframe frame) and linear colours.
+        voxels: Vec<(Vec3, [f32; 3])>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn bytes(file: &RecordFile, blob: Blob, inline: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
+        if let Some(b) = inline {
+            return Ok(b);
+        }
+        let (offset, size) = blob.record().ok_or("Blob is neither in memory nor in the file")?;
+        let record = file.read(offset, size).await?;
+        crate::log::decode::extract(blob, &record)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn offscreen(jpeg: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+        let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_TILE__".into()).ok()?;
+        let task = hook.dyn_ref::<js_sys::Function>()?.call3(
+            &wasm_bindgen::JsValue::NULL, &js_sys::Uint8Array::from(jpeg), &width.into(), &height.into(),
+        ).ok()?;
+        let bytes = JsFuture::from(task.dyn_into::<js_sys::Promise>().ok()?).await.ok()?.dyn_into::<js_sys::Uint8Array>().ok()?;
+        (bytes.length() == width * height * 4).then(|| bytes.to_vec())
+    }
+
+    /// Read pixels on a dedicated worker with a reusable canvas when supported.
+    #[cfg(target_arch = "wasm32")]
+    async fn pixels(jpeg: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        if let Some(rgba) = offscreen(jpeg, width, height).await {
+            return Ok(rgba);
+        }
+        let err = |e: wasm_bindgen::JsValue| format!("{e:?}");
+        let array = js_sys::Array::of1(&js_sys::Uint8Array::from(jpeg));
+        let options = web_sys::BlobPropertyBag::new();
+        options.set_type("image/jpeg");
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&array, &options).map_err(err)?;
+        let window = web_sys::window().ok_or("no window")?;
+        let bitmap: web_sys::ImageBitmap = JsFuture::from(window.create_image_bitmap_with_blob(&blob).map_err(err)?).await.map_err(err)?.unchecked_into();
+        if bitmap.width() != width || bitmap.height() != height {
+            bitmap.close();
+            return Err("Unexpected parking tile size".into());
+        }
+        let data = crate::render::texture::rgba8(&bitmap, width, height);
+        bitmap.close();
+        data
+    }
+
+    /// Surface mask, then (when wanted) every dense slice above 10 cm.
+    #[cfg(target_arch = "wasm32")]
+    async fn scan(file: RecordFile, key: ScanKey, tile: Tile, surface: Option<Vec<u8>>, dense: Vec<(Tile, Option<Vec<u8>>)>) -> Scan {
+        let warn = |e: String| web_sys::console::warn_1(&e.into());
+        let mut out = Scan { key, mask: None, voxels: vec![] };
+        if let Ok(jpeg) = bytes(&file, tile.jpeg, surface).await.map_err(warn) {
+            if let Ok(rgba) = pixels(&jpeg, SURFACE[0] as u32, SURFACE[1] as u32).await.map_err(warn) {
+                out.mask = Some(paint_mask(rgba));
+            }
+        }
+        for (tile, inline) in dense {
+            let Ok(jpeg) = bytes(&file, tile.jpeg, inline).await.map_err(warn) else { continue };
+            let height = 311 * u32::from(tile.layers);
+            let Ok(rgba) = pixels(&jpeg, 255, height).await.map_err(warn) else { continue };
+            voxels(&tile, &rgba, |x, y, z| {
+                if out.voxels.len() < MAX_VOXELS {
+                    out.voxels.push((Vec3::new(-y as f32, z as f32, -x as f32), voxel_color(z)));
+                }
+            });
+        }
+        out
+    }
+
+    #[cfg(feature = "native")]
+    mod native {
+        use super::*;
+        use image::{codecs::jpeg::JpegDecoder, DynamicImage, ImageDecoder};
+        use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+
+        fn decode(jpeg: &[u8]) -> Option<Vec<u8>> {
+            let image = JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
+            // Match the checked scan metadata before allocating pixels.
+            if image.dimensions() != (SURFACE[0] as u32, SURFACE[1] as u32) {
+                return None;
+            }
+            let rgba = DynamicImage::from_decoder(image).ok()?.into_rgba8();
+            Some(paint_mask(rgba.into_raw()))
+        }
+
+        // Lazily start one JPEG worker. The pane only requests a scan
+        // when the previous one has completed, so a busy GPU never queues
+        // a backlog. The worker owns its JPEG across history changes.
+        pub(super) struct Worker {
+            pub submit: SyncSender<(ScanKey, Vec<u8>)>,
+            pub ready: Receiver<Scan>,
+        }
+
+        impl Worker {
+            pub fn new() -> Self {
+                let (submit, jobs) = sync_channel::<(ScanKey, Vec<u8>)>(1);
+                let (send, ready) = sync_channel(1);
+                std::thread::spawn(move || {
+                    while let Ok((key, jpeg)) = jobs.recv() {
+                        let scan = Scan { key, mask: decode(&jpeg), voxels: vec![] };
+                        if send.send(scan).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Self { submit, ready }
+            }
+        }
+
+        #[test]
+        fn worker_rejects_wrong_sizes_and_recovers_after_bad_jpeg() {
+            use image::codecs::jpeg::JpegEncoder;
+            use std::time::Duration;
+            let jpeg = |width, height| {
+                let mut bytes = vec![];
+                JpegEncoder::new(&mut bytes)
+                    .encode(&vec![255; (width * height) as usize], width, height, image::ExtendedColorType::L8)
+                    .unwrap();
+                bytes
+            };
+            let worker = Worker::new();
+            let scan = |bytes: Vec<u8>| {
+                let key = ScanKey { time: 1., id: 42 };
+                assert!(worker.submit.try_send((key, bytes)).is_ok());
+                let result = worker.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(result.key == key && result.voxels.is_empty());
+                result.mask
+            };
+            assert!(scan(vec![0xff, 0xd8, 0xff]).is_none());
+            assert!(scan(jpeg(8, 8)).is_none());
+            let mask = scan(jpeg(510, 622)).unwrap();
+            assert_eq!(mask.len(), 510 * 622 * 4);
+            assert!(mask.chunks_exact(4).all(|p| p == [255, 255, 255, 235]));
+        }
+    }
+
+    /// The surface paint plane, 3.75 cm cells, rows from the far forward bound.
+    fn surface_model(r: &mut Renderer) -> (ModelId, wgpu::Texture) {
+        let (w, h) = (SURFACE[0] as f32 * 0.0375, SURFACE[1] as f32 * 0.0375);
+        let positions = [[-w / 2.0, 0.0, -h / 2.0], [w / 2.0, 0.0, -h / 2.0], [-w / 2.0, 0.0, h / 2.0], [w / 2.0, 0.0, h / 2.0]];
+        let part = Part::from_arrays(&positions, &[[0.0, 1.0, 0.0]; 4], &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], &[0, 2, 1, 1, 2, 3]);
+        let texture = texture::pixel_texture(&r.gpu.device, SURFACE[0] as u32, SURFACE[1] as u32, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let view = texture.create_view(&Default::default());
+        let params = MaterialParams {
+            lamp: Lamp { surface: Lamp::SURFACE_PAINT, ..Lamp::default() },
+            paint: true, alpha: Alpha::Blend, base_texture: Some(0), order: 2, ..unlit(true)
+        };
+        let model = GpuModel::from_parts(&r.uploader(), &[(part, params)], Some(&view));
+        (r.add_model(model), texture)
+    }
+
+    struct Models {
+        strips: ModelId,
+        cubes: ModelId,
+        surface: Option<(ModelId, wgpu::Texture)>,
+    }
+
+    /// Road chooses the tint once it knows if there is pavement this frame.
+    #[derive(Default, Clone, Copy)]
+    pub struct ParkingPaint {
+        model: Option<ModelId>,
+        plane: Option<Instance>,
+        coverage: [f32; 4],
+        cells: PaintCells,
+    }
+
+    impl ParkingPaint {
+        pub fn marked(&self, at: [f64; 3]) -> bool {
+            self.cells.near(self.coverage, at)
+        }
+
+        pub fn apply(self, r: &mut Renderer, asphalt: bool, estimated: bool) -> [f32; 4] {
+            if let Some(id) = self.model {
+                let plane = self.plane.map(|mut p| {
+                    // Keep standalone scans at their recorded coverage.
+                    p.lamps[0] = if estimated && self.coverage != [0.; 4] { 255 } else { 0 };
+                    if asphalt { p } else { p.with_tint(crate::render::layers::paint::GRAPHITE) }
+                });
+                set_instances(r, id, plane.as_slice());
+            }
+            self.coverage
+        }
+    }
+
+    /// Contour, bays and parking scans.
+    #[derive(Default)]
+    pub struct Parking {
+        models: Option<Models>,
+        #[cfg(target_arch = "wasm32")]
+        pending: Rc<RefCell<Option<Scan>>>,
+        #[cfg(feature = "native")]
+        worker: Option<native::Worker>,
+        busy: bool,
+        /// The last keyframe asked for (surface tile, with voxels).
+        requested: Option<(ScanKey, bool)>,
+        /// The keyframe whose scan is on the GPU.
+        shown: Option<ScanKey>,
+        voxels: Vec<(Vec3, [f32; 3])>,
+        has_mask: bool,
+        cells: PaintCells,
+        painted: bool,
+        /// Active, decoded paint plane, for the road estimate underneath.
+        pub paint: Rc<Cell<ParkingPaint>>,
+    }
+
+    impl SceneLayer for Parking {
+        fn name(&self) -> &'static str {
+            "parking"
+        }
+
+        fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            let models = self.models.get_or_insert_with(|| {
+                let up = r.uploader();
+                Models {
+                    strips: r.add_model(GpuModel::from_part(&up, &unit_quad(), MaterialParams { paint: true, ..unlit(true) })),
+                    cubes: r.add_model(GpuModel::from_part(&up, &unit_box(), MaterialParams { paint: true, ..unlit(false) })),
+                    // Include the scan material in the discarded EGL warm-up.
+                    // The first real mask still controls when the plane appears.
+                    surface: cfg!(feature = "native").then(|| surface_model(r)),
+                }
+            });
+            let mut strips: Vec<Instance> = vec![];
+            // Park assist redraws the contour tinted by clearance.
+            if f.layers.has(Toggle::Proximity) && crate::render::layers::clearance::inputs(f).is_none() {
+                if let Some(ring) = f.log.proximity.sample(f.time) {
+                    strips.extend(contour_strips(ring).into_iter().map(|m| Instance::new(m).with_tint(CONTOUR_COLOR)));
+                }
+            }
+            if f.layers.has(Toggle::Autopark) {
+                if let Some(i) = f.log.autopark.sample(f.time) {
+                    strips.extend(bay_strips(f.log.autopark.items(i)).into_iter().map(|m| Instance::new(m).with_tint(BAY_COLOR)));
+                }
+            }
+            set_instances(r, models.strips, &strips);
+
+            // Scans: voxels with Parking scans, paint with Road markings.
+            let (volume, lines) = (f.layers.has(Toggle::Parking), f.layers.has(Toggle::Lanes));
+            let frame = if volume || lines {
+                ScanKey::at(f.log, f.time, volume)
+            } else {
+                None
+            };
+            #[cfg(target_arch = "wasm32")]
+            let ready = self.pending.borrow_mut().take();
+            #[cfg(feature = "native")]
+            let ready = self.worker.as_ref().and_then(|worker| worker.ready.try_recv().ok());
+            if let Some(scan) = ready {
+                self.busy = false;
+                self.voxels = scan.voxels;
+                self.has_mask = scan.mask.is_some();
+                if let Some(mask) = scan.mask {
+                    self.painted = mask.chunks_exact(4).filter(|px| px[3] > 96).take(64).count() == 64;
+                    self.cells = if self.painted { PaintCells::from_mask(&mask) } else { PaintCells::default() };
+                    let (_, texture) = models.surface.get_or_insert_with(|| surface_model(r));
+                    texture::write_pixels(&r.gpu.queue, texture, &mask);
+                    // At a stop, new pixels can arrive on an unchanged plane.
+                    r.request_redraw();
+                }
+                self.shown = Some(scan.key);
+            }
+            let mut cubes = vec![];
+            let mut paint = ParkingPaint { model: models.surface.as_ref().map(|m| m.0), ..Default::default() };
+            if let Some((key, frame)) = frame {
+                // A scan decoded with voxels also serves the paint alone.
+                let covered = self.requested.is_some_and(|(k, v)| (v || !volume) && k.matches(f.log, frame, v));
+                if !covered && !self.busy {
+                    self.requested = Some((key, volume));
+                    let inline = |b: Blob| f.log.blob(b).map(<[u8]>::to_vec);
+                    #[cfg(feature = "native")]
+                    if let Some(jpeg) = inline(frame.surface.jpeg) {
+                        let worker = self.worker.get_or_insert_with(native::Worker::new);
+                        self.busy = worker.submit.try_send((key, jpeg)).is_ok();
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.busy = true;
+                        let dense: Vec<(Tile, Option<Vec<u8>>)> = if volume {
+                            frame
+                                .dense
+                                .iter()
+                                .flatten()
+                                .filter(|t| t.z + t.step() * (f32::from(t.layers) - 1.0) >= 0.1)
+                                .map(|t| (*t, inline(t.jpeg)))
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        let (file, pending, tile) = (f.file.clone(), self.pending.clone(), frame.surface);
+                        let surface = inline(tile.jpeg);
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let s = scan(file, key, tile, surface, dense).await;
+                            *pending.borrow_mut() = Some(s);
+                        });
+                    }
+                }
+                let current = self.shown.is_some_and(|k| k.matches(f.log, frame, volume || !self.voxels.is_empty()));
+                if current {
+                    self.shown = Some(key);
+                }
+                // Only the raw volume pairs paint with the original voxel grid.
+                // Pausing or stepping at the same time must not move the road.
+                let display = if current && volume {
+                    Some((frame, Mat4::IDENTITY))
+                } else if lines && (current || self.busy) {
+                    self.shown.and_then(|k| k.registered_paint(f.log, f.time, f.poses, f.pose.as_ref()))
+                } else {
+                    None
+                };
+                if let Some((frame, placement)) = display {
+                    let group = placement * Mat4::from_translation(Vec3::new(-frame.pose.y as f32, 0.0, -frame.pose.x as f32))
+                        * Mat4::from_rotation_y(frame.pose.angle as f32);
+                    if volume && current {
+                        let cell = Mat4::from_scale(Vec3::new(0.086, 0.051, 0.086));
+                        cubes = self
+                            .voxels
+                            .iter()
+                            .map(|&(p, c)| Instance { tint: [c[0], c[1], c[2], 1.0], ..Instance::new(group * Mat4::from_translation(p) * cell) })
+                            .collect();
+                    }
+                    if lines && self.has_mask {
+                        let c = surface_center(&frame.surface);
+                        let plane = group * Mat4::from_translation(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32));
+                        if self.painted {
+                            paint.cells = self.cells;
+                            paint.coverage = [plane.x_axis.x, plane.z_axis.x, plane.w_axis.x, plane.w_axis.z];
+                        }
+                        paint.plane = Some(Instance::new(plane));
+                    }
+                }
+            }
+            set_instances(r, models.cubes, &cubes);
+            self.paint.set(paint);
+        }
+    }
+}

@@ -1,0 +1,191 @@
+.rp .rp-route.rp-expanded {
+  width: min(94vw, 920px, calc((100dvh - 344px) * 1.38 + 280px));
+  min-width: min(94vw, 560px);
+  background: #fff;
+  padding: 18px;
+  border-radius: 20px;
+  box-shadow:
+    0 18px 70px #0c22434d,
+    0 0 0 100vmax #16273844;
+}
+.rp .rp-expanded .rp-route-title {
+  font-size: 17px;
+  margin-bottom: 15px;
+}
+.rp .rp-expanded .rp-map-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 245px;
+  gap: 16px;
+}
+.rp .rp-expanded .rp-map-board {
+  position: relative;
+  overflow: hidden;
+  background: #eff5fc;
+  border-radius: 13px;
+}
+.rp .rp-expanded .rp-map {
+  margin: 0 auto;
+  min-height: 230px;
+  display: block;
+  width: 100%;
+}
+.rp .rp-expanded .rp-map-scale {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  position: absolute;
+  bottom: 42px;
+  left: 12px;
+  font-size: 11px;
+  pointer-events: none;
+}
+.rp-map-scale i {
+  height: 5px;
+  width: 64px;
+  background: linear-gradient(90deg, hsl(256 79% 46%), hsl(215 79% 46%), hsl(173 79% 46%));
+  border-radius: 4px;
+}
+.rp-map-readout {
+  display: flex;
+  justify-content: space-between;
+  padding: 9px 14px;
+  font-size: 12px;
+  background: #e3edfa;
+}
+.rp .rp-moments {
+  height: 0;
+  min-height: 100%;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.rp-moment-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: white;
+  padding: 8px;
+  color: #243754;
+  position: sticky;
+  top: 0;
+  font-weight: 650;
+}
+.rp-moment-title span {
+  font-size: 12px;
+  color: #2163ea;
+  background: #edf4ff;
+  padding: 1px 6px;
+  border-radius: 6px;
+}
+.rp .rp-moments button {
+  padding: 10px 8px;
+  width: 100%;
+  font-size: 12px;
+  background: white;
+  gap: 8px;
+}
+.rp .rp-moments button svg {
+  color: #1665ec;
+  flex-shrink: 0;
+}
+.rp .rp-moments button span {
+  margin-left: auto;
+  font-size: 11px;
+}
+.rp .rp-moments button:hover {
+  background: #f3f6fa;
+}
+.rp .rp-moments button[aria-current] {
+  color: #165de9;
+  background: #e7f0ff;
+}
+.rp .rp-expanded .rp-map-actions {
+  margin-top: 12px;
+  padding: 0;
+}
+.rp .rp-expanded .rp-map-actions button {
+  gap: 6px;
+  padding: 7px 12px;
+}
+.rp .rp-expanded button.rp-view-3d {
+  background: #1867ee;
+  color: white;
+}
+.rp .rp-expanded button.rp-view-3d:hover {
+  background: #064ecc;
+}
+@media (max-width: 700px) {
+  .rp .rp-route.rp-expanded {
+    width: min(95vw, 460px);
+    min-width: 0;
+    padding: 10px;
+  }
+  .rp .rp-expanded .rp-map-layout {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .rp .rp-expanded .rp-route-title {
+    margin-bottom: 6px;
+    font-size: 15px;
+  }
+  .rp .rp-moments {
+    height: auto;
+    min-height: 0;
+    max-height: min(25vh, 175px);
+  }
+}
+.rp .rp-expanded .rp-map-modes {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  padding: 3px;
+  display: flex;
+  gap: 2px;
+  border-radius: 9px;
+  background: white;
+  box-shadow: 0 3px 10px #27436712;
+}
+.rp .rp-map-modes button {
+  font-size: 11px;
+  padding: 5px 8px;
+  background: transparent;
+  border-radius: 7px;
+}
+.rp .rp-map-modes button[aria-pressed="true"] {
+  color: #fff;
+  background: #1867ee;
+}
+.rp .rp-map-scale:not([data-mode="speed"]) i {
+  background: linear-gradient(90deg, hsl(12 86% 39%), hsl(12 86% 75%), hsl(213 86% 75%), hsl(213 86% 39%));
+}
+.rp .rp-expanded .rp-map-actions {
+  justify-content: flex-start;
+  gap: 9px;
+}
+.rp .rp-expanded .rp-map-actions span {
+  order: 1;
+  margin-left: 5px;
+}
+.rp .rp-expanded .rp-map-actions .rp-view-3d {
+  order: 3;
+}
+.rp .rp-expanded .rp-map-actions button:last-child {
+  order: 2;
+  margin-left: auto;
+}
+@media (max-width: 700px) {
+  .rp .rp-expanded .rp-map-actions span {
+    display: none;
+  }
+  .rp .rp-expanded .rp-map-actions button {
+    padding: 7px;
+  }
+  .rp .rp-expanded .rp-map-actions {
+    gap: 4px;
+  }
+}
+@media (max-width: 365px) {
+  .rp .rp-expanded .rp-map-actions button svg {
+    display: none;
+  }
+}
+.rp-target {color:#924209;background:#fff3df;padding:8px;border-radius:9px;font-size:12px;}

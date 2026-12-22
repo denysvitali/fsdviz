@@ -1,0 +1,383 @@
+//! Footer timeline and playback math (Replay.tsx).
+use crate::analysis::autopilot::Span;
+use crate::log::model::Stream;
+
+/// Bins across the speed chart (`viewBox="0 0 799 40"`).
+const BINS: usize = 800;
+
+/// Rebin exactly when a growing drive changes the chart scale. Most
+/// completed groups fall entirely inside one pixel on long recordings.
+#[derive(Default)]
+pub(crate) struct SpeedChart {
+    peaks: Vec<f32>,
+}
+
+impl SpeedChart {
+    pub fn graph(&mut self, speed: &Stream<f32>, duration: f64) -> String {
+        const GROUP: usize = 16;
+        let mut bins = [-1f32; BINS];
+        let span = if duration > 0. { duration } else { 1. };
+        let bin = |i| ((speed.time(i) * (BINS - 1) as f64) / span).floor();
+        let mut add = |i: f64, v: f32| {
+            if (0.0..BINS as f64).contains(&i) {
+                let b = &mut bins[i as usize];
+                *b = b.max(v);
+            }
+        };
+        for start in (0..speed.len()).step_by(GROUP) {
+            let end = (start + GROUP).min(speed.len());
+            if end - start == GROUP {
+                if start / GROUP == self.peaks.len() {
+                    self.peaks.push((start..end).fold(0f32, |v, i| v.max(speed.value(i).abs())));
+                }
+                let first = bin(start);
+                if first == bin(end - 1) {
+                    add(first, self.peaks[start / GROUP]);
+                    continue;
+                }
+            }
+            for i in start..end {
+                add(bin(i), speed.value(i).abs());
+            }
+        }
+        points(&bins)
+    }
+}
+
+/// Empty bins correspond to missing samples.
+fn points(bins: &[f32; BINS]) -> String {
+    let max = bins.iter().copied().fold(1f32, f32::max);
+    use std::fmt::Write;
+    let mut out = String::with_capacity(10 * BINS);
+    for (i, &v) in bins.iter().enumerate() {
+        if v >= 0.0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            write!(out, "{i},{:.2}", 38.0 - v * 36.0 / max).unwrap();
+        }
+    }
+    out
+}
+
+/// Traffic-light approaches for the timeline, from (time, a light 0–60 m
+/// ahead) per signal update: runs closer than 0.5 s join, flickers under
+/// 0.4 s drop, and approaches within 5 s merge.
+#[derive(Default)]
+pub(crate) struct Approaches {
+    pub packets: usize,
+    current: Option<Span>,
+    pub merged: Vec<Span>,
+}
+
+impl Approaches {
+    pub fn extend(&mut self, updates: impl IntoIterator<Item = (f64, bool)>) {
+        for (time, ahead) in updates {
+            self.packets += 1;
+            if !ahead { continue; }
+            let run = match self.current.as_mut() {
+                Some(r) if time - r.end < 0.5 => r,
+                _ => self.current.insert(Span { start: time, end: time }),
+            };
+            run.end = time;
+            if time - run.start < 0.4 { continue; }
+            match self.merged.last_mut() {
+                Some(last) if run.start - last.end < 5. => last.end = time,
+                _ => self.merged.push(*run),
+            }
+        }
+    }
+}
+
+/// Previous/next speed update from `time`, or a 1/30 s step without one.
+pub fn step(speed: &Stream<f32>, time: f64, direction: f64) -> f64 {
+    let at = speed.index_at(time);
+    let entry = if direction > 0.0 {
+        Some(at.map_or(0, |i| i + 1)).filter(|&i| i < speed.len())
+    } else {
+        // Equal times step back past the playhead.
+        let mut i = at;
+        while let Some(j) = i.filter(|&j| speed.time(j) >= time) {
+            i = j.checked_sub(1);
+        }
+        i
+    };
+    entry.map_or(time + direction / 30.0, |i| speed.time(i))
+}
+
+/// Position on the timeline as a CSS percentage.
+pub fn percent(t: f64, duration: f64) -> f64 {
+    100.0 * t / if duration > 0.0 { duration } else { 1.0 }
+}
+
+/// A stalled renderer can also starve requestAnimationFrame. Measure
+/// intervals between actual draws, independently of the optional meter.
+/// After one automatic fallback, leave a manual switch back to Full alone.
+#[derive(Default)]
+pub enum Playback {
+    #[default]
+    Waiting,
+    Starting(f64),
+    Drawing(f64),
+    Slow(f64),
+    FellBack,
+}
+
+impl Playback {
+    // At four frames per second the regular adaptive budget may take
+    // several seconds to react. A single shader compile can exceed this.
+    const STALL_MS: f64 = 250.;
+
+    pub fn elapsed(ms: f64) -> f64 {
+        ms.clamp(0., Self::STALL_MS) / 1000.
+    }
+
+    pub fn reset(&mut self) {
+        if !matches!(self, Self::FellBack) {
+            *self = Self::Waiting;
+        }
+    }
+
+    /// Chromium can stop delivering animation callbacks when graphics
+    /// work backs up. A separate timer still runs while the tab is visible.
+    pub fn check(&mut self, now: f64) -> bool {
+        match *self {
+            Self::Waiting => *self = Self::Starting(now),
+            Self::Starting(last) | Self::Drawing(last) | Self::Slow(last) if now - last >= 2000. => {
+                *self = Self::FellBack;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// True only on the transition to Fast rendering.
+    pub fn drawn(&mut self, now: f64) -> bool {
+        *self = match *self {
+            Self::Drawing(last) if now - last >= Self::STALL_MS => Self::Slow(now),
+            Self::Slow(last) if now - last >= Self::STALL_MS => Self::FellBack,
+            Self::FellBack => return false,
+            _ => Self::Drawing(now),
+        };
+        matches!(self, Self::FellBack)
+    }
+}
+
+/// A WebGPU completion can fail to arrive. Replace the canvas once,
+/// only after a continuous wait in the foreground. WebGL2 has no such fence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Graphics {
+    Ready,
+    Waiting,
+    WebGl,
+}
+
+impl Graphics {
+    pub fn after(self, pending_ms: f64) -> Self {
+        if self == Self::WebGl || pending_ms >= 10_000. {
+            Self::WebGl
+        } else if pending_ms >= 2000. {
+            Self::Waiting
+        } else {
+            Self::Ready
+        }
+    }
+}
+
+/// Measured frames per second while playing: drawn frames over a rolling
+/// two-second window, read every 500 ms.
+#[derive(Clone, Debug, Default)]
+pub struct FpsMeter {
+    since: f64,
+    read: f64,
+    frames: std::collections::VecDeque<f64>,
+}
+
+impl FpsMeter {
+    pub fn start(now_ms: f64) -> Self {
+        FpsMeter { since: now_ms, read: now_ms, frames: Default::default() }
+    }
+    /// Counts an animation frame (`drew`: the scene drew); returns the rate
+    /// every 500 ms.
+    pub fn frame(&mut self, now_ms: f64, drew: bool) -> Option<f64> {
+        if drew {
+            self.frames.push_back(now_ms);
+        }
+        while self.frames.front().is_some_and(|&t| t <= now_ms - 2000.0) {
+            self.frames.pop_front();
+        }
+        if now_ms - self.read < 500.0 {
+            return None;
+        }
+        self.read = now_ms;
+        let span = (now_ms - self.since).min(2000.0);
+        Some(self.frames.len() as f64 * 1000.0 / span)
+    }
+}
+
+/// Average drawn frames only. GPU results arrive asynchronously and may
+/// take several refreshes. Expire the last sample if the driver stops reporting.
+#[derive(Default)]
+pub struct FrameCosts {
+    cpu: (f64, usize),
+    gpu: Option<(f64, f64)>,
+}
+
+impl FrameCosts {
+    pub fn record(&mut self, now: f64, cpu_ms: Option<f64>, gpu_ms: Option<f64>) {
+        if let Some(ms) = cpu_ms {
+            self.cpu.0 += ms;
+            self.cpu.1 += 1;
+        }
+        if let Some(ms) = gpu_ms.filter(|ms| ms.is_finite() && *ms >= 0.) {
+            self.gpu = Some((now, ms));
+        }
+    }
+
+    pub fn label(&mut self, now: f64, fps: f64, bytes: f64) -> String {
+        let time = |ms: Option<f64>| ms.map_or_else(|| "—".into(), |v| format!("{v:.1} ms"));
+        let (sum, n) = std::mem::take(&mut self.cpu);
+        let cpu = (n > 0).then(|| sum / n as f64);
+        let gpu = self.gpu.filter(|(t, _)| now - t < 2500.).map(|(_, ms)| ms);
+        format!("{} · CPU {} · GPU {} · WASM {:.0} MiB",
+            fps_label(Some(fps)), time(cpu), time(gpu), bytes / 1048576.)
+    }
+}
+
+/// "24", or "7.5" under 10 FPS.
+pub fn fps_label(fps: Option<f64>) -> String {
+    match fps {
+        None => "— FPS".into(),
+        Some(f) if f < 10.0 => format!("{f:.1} FPS"),
+        Some(f) => format!("{f:.0} FPS"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[(f64, f32)]) -> Stream<f32> {
+        crate::analysis::pose::test_stream(items)
+    }
+
+    #[test]
+    fn graph_skips_empty_bins_and_scales_to_peak() {
+        let g = SpeedChart::default().graph(&s(&[(0.0, 10.0), (10.0, -20.0)]), 10.0);
+        assert_eq!(g, "0,20.00 799,2.00");
+        assert_eq!(SpeedChart::default().graph(&s(&[]), 0.0), "");
+    }
+
+    #[test]
+    fn changing_duration_preserves_peaks_on_both_sides_of_bin_edges() {
+        let mut speed = Stream::default();
+        let mut graph = SpeedChart::default();
+        for i in 0..320 {
+            speed.push(i as f64 / 100., -((i * 37) % 101) as f32);
+            if i % 17 != 0 { continue; }
+            let duration = 240. + i as f64;
+            let mut expected = [-1f32; BINS];
+            for (time, v) in speed.iter() {
+                let k = (time * (BINS - 1) as f64 / duration) as usize;
+                expected[k] = expected[k].max(v.abs());
+            }
+            assert_eq!(graph.graph(&speed, duration), points(&expected));
+        }
+    }
+
+    #[test]
+    fn lights_drop_flicker_and_merge_approaches() {
+        let mut u: Vec<(f64, bool)> = (0..10).map(|i| (i as f64 * 0.1, true)).collect();
+        u.push((1.5, true)); // flicker on its own
+        u.extend((0..6).map(|i| (5.0 + i as f64 * 0.1, true)));
+        u.push((5.6, false));
+        u.extend((0..6).map(|i| (20.0 + i as f64 * 0.1, true)));
+        let mut lights = Approaches::default();
+        for update in u { lights.extend([update]); }
+        let l = lights.merged;
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[0].start, 0.0);
+        assert!((l[0].end - 5.5).abs() < 1e-9);
+        assert_eq!(l[1].start, 20.0);
+    }
+
+    #[test]
+    fn steps_between_updates() {
+        let sp = s(&[(1.0, 0.0), (2.0, 0.0)]);
+        assert_eq!(step(&sp, 1.5, 1.0), 2.0);
+        assert_eq!(step(&sp, 1.5, -1.0), 1.0);
+        assert_eq!(step(&sp, 2.0, -1.0), 1.0);
+        assert_eq!(step(&sp, 0.0, 1.0), 1.0);
+        assert!((step(&sp, 1.0, -1.0) - (1.0 - 1.0 / 30.0)).abs() < 1e-9);
+        assert!((step(&sp, 3.0, 1.0) - (3.0 + 1.0 / 30.0)).abs() < 1e-9);
+        assert_eq!(percent(5.0, 0.0), 500.0);
+    }
+
+    #[test]
+    fn replay_recovers_from_repeated_stalls_without_skipping_seconds_or_flapping() {
+        let mut p = Playback::default();
+        assert_eq!(Playback::elapsed(16.), 0.016);
+        assert_eq!(Playback::elapsed(6700.), 0.25);
+        for t in [0., 6700., 6716., 7100.] {
+            assert!(!p.drawn(t));
+        }
+        p.reset(); // pause, hidden tab or buffering
+        assert!(!p.drawn(50_000.));
+        assert!(!p.drawn(51_869.));
+        assert!(p.drawn(53_230.));
+        p.reset();
+        for t in [54_000., 55_000., 56_000.] {
+            assert!(!p.drawn(t));
+        }
+    }
+
+    #[test]
+    fn stalled_animation_callbacks_cannot_disable_the_fallback() {
+        for started in [false, true] {
+            let mut p = Playback::default();
+            assert!(!p.check(10_000.));
+            if started {
+                assert!(!p.drawn(10_000.));
+            }
+            assert!(!p.check(11_999.));
+            assert!(p.check(12_000.));
+            assert!(!p.check(15_000.));
+        }
+    }
+
+    #[test]
+    fn only_a_continuous_graphics_wait_replaces_the_canvas_and_only_once() {
+        use Graphics::*;
+        assert!(Ready.after(1999.) == Ready);
+        assert!(Ready.after(2000.) == Waiting);
+        assert!(Waiting.after(0.) == Ready);
+        assert!(Waiting.after(9999.) == Waiting);
+        assert!(Waiting.after(10_000.) == WebGl);
+        assert!(WebGl.after(0.) == WebGl);
+    }
+
+    #[test]
+    fn frame_costs_count_draws_only_and_expire_missing_gpu_samples() {
+        let mut costs = FrameCosts::default();
+        costs.record(0., Some(2.), None);
+        costs.record(10., Some(4.), None);
+        assert_eq!(costs.label(500., 30., 3145728.), "30 FPS · CPU 3.0 ms · GPU — · WASM 3 MiB");
+        costs.record(700., None, Some(7.));
+        assert_eq!(costs.label(1000., 8., 4194304.), "8.0 FPS · CPU — · GPU 7.0 ms · WASM 4 MiB");
+        assert!(costs.label(3500., 8., 4194304.).contains("GPU —"));
+    }
+
+    #[test]
+    fn fps_meter_reports_every_half_second() {
+        let mut m = FpsMeter::start(0.0);
+        assert_eq!(m.frame(250.0, true), None);
+        assert_eq!(m.frame(500.0, true), Some(4.0));
+        for i in 1..=100 {
+            m.frame(500.0 + f64::from(i) * 30.0, i % 2 == 0);
+        }
+        assert_eq!(m.frame(3600.0, false), Some(16.0));
+        assert_eq!(fps_label(Some(4.0)), "4.0 FPS");
+        assert_eq!(fps_label(Some(30.2)), "30 FPS");
+    }
+}

@@ -1,0 +1,366 @@
+//! GPU plumbing shared by the environment layers: shader assembly (each
+//! layer's WGSL is appended to scene.wgsl and shaders/env_common.wgsl, so
+//! it reads the same frame uniform, shadow map and finishing as the
+//! models), pipelines against the renderer's target, buffers, canvas
+//! textures and the anchor that places world-fixed content in the scene.
+use crate::render::gpu::DEPTH;
+use crate::render::model::Resources;
+use crate::render::renderer::{Renderer, Target, SHADOW_FORMAT};
+use crate::render::texture::{self, MipGen};
+use std::rc::Rc;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::JsCast;
+use wgpu::util::DeviceExt;
+
+/// The native AP pane never shows recorded light: its shaders drop those
+/// branches at compile time.
+#[cfg(target_arch = "wasm32")]
+pub const SCENE: &str = concat!("const REPLAY: bool = true;\n", include_str!("../shaders/scene.wgsl"));
+#[cfg(feature = "native")]
+pub const SCENE: &str = concat!("const REPLAY: bool = false;\n", include_str!("../shaders/scene.wgsl"));
+const COMMON: &str = include_str!("../shaders/env_common.wgsl");
+
+/// Device handles and what pipelines must match; cloned into each layer.
+#[derive(Clone)]
+pub struct Kit {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub res: Rc<Resources>,
+    pub target: Target,
+    pub live: bool,
+    pub mips: Rc<MipGen>,
+}
+
+impl Kit {
+    pub fn new(r: &Renderer) -> Kit {
+        let device = r.gpu.device.clone();
+        Kit {
+            mips: Rc::new(MipGen::new(&device)), queue: r.gpu.queue.clone(), res: r.resources().clone(),
+            target: r.target(), live: r.live.is_some(), device,
+        }
+    }
+
+    /// scene.wgsl + env_common.wgsl + `src`. Layer bindings use group 1
+    /// from binding 8 up (scene.wgsl declares the material's 0–3).
+    pub fn module(&self, label: &str, src: &str) -> wgpu::ShaderModule {
+        self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(format!("{SCENE}\n{COMMON}\n{src}").into()),
+        })
+    }
+
+    /// A group-1 layout from (binding, kind) entries visible to both stages.
+    pub fn layout(&self, label: &str, entries: &[(u32, Binding)]) -> wgpu::BindGroupLayout {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|&(binding, kind)| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: match kind {
+                    Binding::Uniform => wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    Binding::Texture => wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    Binding::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                },
+                count: None,
+            })
+            .collect();
+        self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
+    }
+
+    pub fn group(&self, label: &str, layout: &wgpu::BindGroupLayout, entries: &[(u32, wgpu::BindingResource)]) -> wgpu::BindGroup {
+        let entries: Vec<_> =
+            entries.iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding: *binding, resource: resource.clone() }).collect();
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+    }
+
+    /// A scene-pass pipeline: group 0 the frame, group 1 `layout`.
+    pub fn pipeline(&self, d: &Pipe) -> wgpu::RenderPipeline {
+        self.scene_pipeline(d, None, wgpu::PrimitiveTopology::TriangleList)
+    }
+
+    /// [`Self::pipeline`] with a group 2, for what changes between draws.
+    pub fn pipeline_with(&self, d: &Pipe, extra: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        self.scene_pipeline(d, Some(extra), wgpu::PrimitiveTopology::TriangleList)
+    }
+
+    pub fn pipeline_with_topology(&self, d: &Pipe, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
+        self.scene_pipeline(d, None, topology)
+    }
+
+    fn scene_pipeline(&self, d: &Pipe, extra: Option<&wgpu::BindGroupLayout>, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
+        let groups = [Some(&self.res.frame_layout), Some(d.layout), extra];
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(d.label),
+            bind_group_layouts: &groups[..if extra.is_some() { 3 } else { 2 }],
+            immediate_size: 0,
+        });
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(d.label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: d.module,
+                entry_point: Some(d.vs),
+                compilation_options: Default::default(),
+                buffers: d.buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: d.module,
+                entry_point: Some(d.fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.target.format,
+                    blend: d.blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState { topology, cull_mode: d.cull, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(d.depth_write),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: self.target.samples, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// The sun's depth pass: group 0 the frame uniform alone, group 1 `layout`.
+    pub fn shadow_pipeline(&self, d: &Pipe) -> wgpu::RenderPipeline {
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(d.label),
+            bind_group_layouts: &[Some(&self.res.uniform_layout), Some(d.layout)],
+            immediate_size: 0,
+        });
+        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(d.label),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: d.module,
+                entry_point: Some(d.vs),
+                compilation_options: Default::default(),
+                buffers: d.buffers,
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: d.module,
+                entry_point: Some(d.fs),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    pub fn uniform<T: bytemuck::Pod>(&self, label: &str, value: &T) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::bytes_of(value),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
+    pub fn vertices<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
+    pub fn indices<T: bytemuck::Pod>(&self, label: &str, data: &[T]) -> wgpu::Buffer {
+        self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(data),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        })
+    }
+
+    pub fn write<T: bytemuck::Pod>(&self, buffer: &wgpu::Buffer, value: &T) {
+        self.queue.write_buffer(buffer, 0, bytemuck::bytes_of(value));
+    }
+
+    /// Repeat in u, clamp or repeat in v, trilinear.
+    pub fn sampler(&self, repeat_v: bool) -> wgpu::Sampler {
+        let v = if repeat_v { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+        self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("env"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: v,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        })
+    }
+
+    /// A 1×1 placeholder until an image arrives.
+    pub fn solid(&self, rgba: [u8; 4]) -> wgpu::TextureView {
+        texture::solid(&self.device, &self.queue, rgba, wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
+
+    /// Copies a 2D canvas into an sRGB texture with mips (or a single
+    /// linear level, e.g. a mask).
+    #[cfg(target_arch = "wasm32")]
+    pub fn canvas_texture(&self, canvas: &web_sys::HtmlCanvasElement, srgb: bool, mips: bool) -> wgpu::Texture {
+        let size = wgpu::Extent3d { width: canvas.width().max(1), height: canvas.height().max(1), depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("canvas"),
+            size,
+            mip_level_count: if mips { size.max_mips(wgpu::TextureDimension::D2) } else { 1 },
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.copy_external_image_to_texture(
+            &wgpu::CopyExternalImageSourceInfo {
+                source: wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone()),
+                origin: wgpu::Origin2d::ZERO,
+                flip_y: false,
+            },
+            wgpu::CopyExternalImageDestInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+                color_space: wgpu::PredefinedColorSpace::Srgb,
+                premultiplied_alpha: false,
+            },
+            size,
+        );
+        if mips {
+            self.mips.generate(&self.device, &self.queue, &texture);
+        }
+        texture
+    }
+
+    /// An R8 texture from CPU bytes (masks), one level.
+    pub fn mask_texture(&self, width: u32, height: u32, bytes: &[u8]) -> wgpu::Texture {
+        self.field_texture(width, height, wgpu::TextureFormat::R8Unorm, bytes)
+    }
+
+    pub fn field_texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, bytes: &[u8]) -> wgpu::Texture {
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mask"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.write_mask(&texture, bytes);
+        texture
+    }
+
+    pub fn write_mask(&self, texture: &wgpu::Texture, bytes: &[u8]) {
+        let size = texture.size();
+        self.queue.write_texture(
+            texture.as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * texture.format().block_copy_size(None).unwrap()), rows_per_image: None },
+            size,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Binding {
+    Uniform,
+    Texture,
+    Sampler,
+}
+
+/// What [`Kit::pipeline`] needs beyond the renderer's target.
+pub struct Pipe<'a> {
+    pub label: &'static str,
+    pub module: &'a wgpu::ShaderModule,
+    pub vs: &'static str,
+    pub fs: &'static str,
+    pub buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub layout: &'a wgpu::BindGroupLayout,
+    pub blend: Option<wgpu::BlendState>,
+    pub cull: Option<wgpu::Face>,
+    pub depth_write: bool,
+}
+
+/// A per-vertex buffer of `f32` attributes at consecutive locations.
+pub fn floats(stride_floats: u64, step: wgpu::VertexStepMode, attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout { array_stride: stride_floats * 4, step_mode: step, attributes }
+}
+
+/// A canvas and its 2D context (facade atlases, the interior panorama).
+#[cfg(target_arch = "wasm32")]
+pub fn canvas(width: u32, height: u32) -> Option<(web_sys::HtmlCanvasElement, web_sys::CanvasRenderingContext2d)> {
+    let canvas: web_sys::HtmlCanvasElement = web_sys::window()?.document()?.create_element("canvas").ok()?.dyn_into().ok()?;
+    canvas.set_width(width);
+    canvas.set_height(height);
+    let ctx = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+    Some((canvas, ctx))
+}
+
+/// `fillRect` with a CSS colour.
+#[cfg(target_arch = "wasm32")]
+pub fn fill(ctx: &web_sys::CanvasRenderingContext2d, color: &str, x: f64, y: f64, w: f64, h: f64) {
+    ctx.set_fill_style_str(color);
+    ctx.fill_rect(x, y, w, h);
+}
+
+/// The browser only reports a broken shader as a panic at startup.
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::{COMMON, SCENE};
+    use wgpu::naga::{front::wgsl, valid};
+
+    macro_rules! shaders {
+        ($($label:literal: $($file:literal)+;)+) => { [$(($label, concat!($(include_str!(concat!("../shaders/", $file, ".wgsl")), "\n"),+))),+] };
+    }
+
+    #[test]
+    fn every_layer_shader_validates() {
+        let shaders = shaders! {
+            "aerial": "aerial" "ground"; "bridges": "ortho_sample" "bridges"; "buildings": "ortho_sample" "buildings" "buildings_map";
+            "canopy": "canopy"; "env sky": "env_sky"; "glow": "glow"; "heavens": "heavens"; "hedges": "hedges"; "horizon": "horizon";
+            "lamps": "lamps"; "meadow": "meadow"; "paint": "paint"; "park": "park"; "road": "road"; "street paint": "street_paint";
+            "town": "town"; "valley": "env_sky" "valley";
+        };
+        let mut broken = Vec::new();
+        for (label, src) in shaders {
+            let src = format!("{SCENE}\n{COMMON}\n{src}").replace("REPLAY: bool = false", "REPLAY: bool = true");
+            let checked = wgsl::parse_str(&src).map_err(|e| e.emit_to_string(&src)).and_then(|m| {
+                let mut validator = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
+                validator.validate(&m).map_err(|e| e.emit_to_string(&src))
+            });
+            if let Err(e) = checked {
+                broken.push(format!("{label}: {e}"));
+            }
+        }
+        assert!(broken.is_empty(), "{}", broken.join("\n"));
+    }
+}

@@ -1,0 +1,74 @@
+# Replay a drive
+
+- Drop a `.fsdv2` file, or try the Zurich demo. `?url=<file>` opens one from a server that allows it (CORS).
+- **Layers → Car → Use my own 3D model** replaces the car with your own `.glb`. It stays in this browser.
+- **Stop** preserves loaded data.
+
+## Navigate
+
+- **Space** — play or pause. **← / →** — step.
+- Click the speed trace or route to seek.
+- On phones, use the camera beside the clock for **Time Machine** and the car icon to choose the model. The header shows the UTC start time for recorder filenames.
+- Select a vehicle to inspect or **Follow track**.
+- **L** layers · **M** mode · **T** light · **H** hide · **Esc** restore.
+
+## Check playback performance
+
+- **Layers → Display → Frame rate & resources** shows a small overlay during playback. It stays visible when Car mode hides its controls. Use **H** to hide everything.
+- **FPS** counts frames drawn over the last two seconds. **CPU** shows average time spent on the main thread preparing and submitting a frame, including any waits. **GPU** shows sampled render time. A dash means no recent measurement is available.
+- **WASM** is the main viewer’s allocated WebAssembly memory. It can stay high when the viewer reuses space. It excludes JavaScript, workers and graphics memory.
+- Replay switches to **Fast rendering** after two consecutive slow frames (at least 250 ms each) or two seconds without a frame during visible playback. You can switch it back under **Layers → Display**. The automatic switch runs once per opened recording.
+- **Waiting for graphics…** means a WebGPU frame has taken over two seconds. After ten seconds in the foreground, replay tries WebGL2 once at the same position. This saves and stops any active video clip because it uses the old canvas. If WebGL2 is unavailable, replay pauses and shows an error.
+
+## Camera
+
+- Replay glides down into **Car** and fills the available space. Touch the scene to skip it. Reduced motion turns it off. Park shows the studio, other gears follow behind.
+- While **Car** plays, the overlays fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline stays.
+- Drag rotates. Scroll or pinch zooms. Double-click resets. Park eases back after release.
+- Zoom out in **Car**, **Follow**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
+- **Director**, **Follow**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets: drag orbits, right-drag pans.
+- Mapped scenery works in **Car**. Choose a preset for golden hour. Pick a camera again to reset it.
+
+## Read the scene
+
+- **Layers → Light → Real** (default) shows the sun, moon and stars where they stood during the drive. **Day**, **Dusk** and **Night** override it. Weather isn't recorded: the clouds are decoration.
+- After dark, headlights, tail lights and traffic lights glow and windows light up. **Headlights & tail lights** turns vehicle lamps off.
+- **Layers → 3D map** (default) draws simplified streets, buildings and trees. **Satellite** shows the photo background.
+- **Layers → Hybrid → Satellite imagery** blends the 3D map (0%) with satellite detail on land and roofs (up to 100%). Streets stay in 3D. Switching views keeps the setting. **Reset** restores 80% and selects **3D map**.
+- All three views smooth the car and traffic between recorded positions with a 24 ms buffer. **Signals only** keeps the recorded samples. **Estimated road** marks reconstructed pavement.
+- After a large seek in **3D map** or **Hybrid**, the recorded street and traffic appear first. Surrounding scenery joins them once aligned. Playback never waits for tiles.
+- [Real buildings and aerial imagery](scenery.md) need GPS and network.
+- **Signals only** shows separate tracks and measured points. Press **M** again to restore your previous view.
+- **APE** plan — blue when engaged, grey otherwise.
+- **Path only** lacks timing. Compare timed forecasts with actual travel.
+- **Sensors & parking → Jump to parking scans** shows bays and contours.
+- [Door and panel states](format.md#source-tokens) expire after 2.5 s in replay.
+- **Layers → Car** opens or closes each door, frunk, trunk (liftgate on Model Y) and charge port. A change overrides the recording until **Follow recording** (**Close all** on files without the tag). Doors swing in any view; the Car camera shows them best.
+
+## Inspect the feed
+
+- **Layers** shows the scene counts. With **Display → Telemetry** enabled, tap the steering wheel for lane-change availability. Active maneuvers and aborts stay visible when collapsed. Arrows describe APE state only. The reading expires after 0.5 s.
+- Select a track for its warning, control target state, closest in-path status and nonzero lamp flags. Minivans, buses and animals have distinct shapes. Translucent boxes preserve unclassified geometry.
+- **Road & scenery** — lane centers, recorded lines and 3D road edges. **Display → 5 m grid** gives scale.
+- **Sensors & parking** — LAGU points, BEV3D voxels, planner points (cyan) and destination (pink). Planner dots do not imply a continuous path.
+- Class 1 objects use mint diamonds. Furniture 5 and 23 use amber and violet. Their meaning is unknown.
+- Raw point overlays expire after 0.5 s, or 0.1 s without pose data. [Signal notes](signals.md#unverified-fields)
+
+## Find events
+
+- Blue bands — FSD engaged.
+- Red dots — FSD disengaged. Grey dots — failed engagement. Click either for 3 s of lead-in.
+- Purple dots — intervention counter increased (`9.55`). Hover for a fresh reason and whether FSD stayed on through the surrounding second.
+- Brown diamonds — lane change aborted (`9.18`).
+- Red bars — recorded vehicle warnings. Click to select the track at the first warning. Duration spans the first and last warning samples.
+- Amber marks — traffic lights within 60 m ahead.
+- [Missing data](signals.md#missing-road-scans)
+
+## Save
+
+- **Record clip** — up to 60 s of the scene.
+- **GPX** — loaded route with exact locations and UTC times.
+- **Cache locally** — one drive up to 512 MiB. Off by default.
+- Uncheck to delete. Keep originals for packets and parking images.
+
+[Viewer development](viewer.md)

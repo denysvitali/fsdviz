@@ -1,0 +1,176 @@
+//! APE trajectory forecast (type 23) and the recorded drive it compares
+//! with.
+use super::pose::{drive_poses, pose_at, relative, with_poses, PoseSample};
+use super::route::{route_index, Pose};
+use crate::log::model::{Forecast, Log, Status, FORECAST_STRIDE};
+
+/// One forecast sample in the packet's camera frame (x right, z forward
+/// negative), relative to the first sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ForecastPoint {
+    pub x: f64,
+    pub z: f64,
+    pub meters: f64,
+    /// km/h, negative in reverse.
+    pub speed: f64,
+    pub seconds: f64,
+    /// Radians in (-π, π].
+    pub heading: f64,
+    /// m/s².
+    pub acceleration: f64,
+}
+
+/// Where the car actually was at a forecast sample's time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecordedPoint {
+    pub x: f64,
+    pub z: f64,
+    pub seconds: f64,
+    /// km/h, when a speed sample lies within 0.15 s.
+    pub speed: Option<f64>,
+}
+
+pub fn samples(plan: &Forecast) -> Vec<ForecastPoint> {
+    let d = |i: usize| plan.data[i] as f64;
+    (0..plan.data.len() / FORECAST_STRIDE)
+        .map(|i| {
+            let p = i * FORECAST_STRIDE;
+            let heading = if plan.duration < 0.0 {
+                let a = p.saturating_sub(FORECAST_STRIDE);
+                let b = (p + FORECAST_STRIDE).min(plan.data.len() - FORECAST_STRIDE);
+                (d(b + 1) - d(a + 1)).atan2(d(b) - d(a))
+            } else {
+                d(p + 5) / 1000.0
+            };
+            ForecastPoint {
+                x: -d(p + 1) / 100.0,
+                z: -d(p) / 100.0,
+                meters: (d(p + 2) - d(2)) / 100.0,
+                speed: d(p + 3) * 0.036,
+                seconds: if plan.duration < 0.0 { -1.0 } else { (d(p + 4) - d(4)) / 1000.0 },
+                heading: if heading > std::f64::consts::PI { heading - 2.0 * std::f64::consts::PI } else { heading },
+                acceleration: d(p + 6) / 100.0,
+            }
+        })
+        .collect()
+}
+
+/// The plan shown at `time`: the latest forecast packet if younger than
+/// 0.15 s, unless a later type 23 packet with missing or unsupported
+/// arrays cancelled it. Returns the packet time and plan.
+pub fn current_forecast(log: &Log, time: f64) -> Option<(f64, &Forecast)> {
+    let i = log.forecasts.index_at(time)?;
+    let plan_time = log.forecasts.time(i);
+    if time - plan_time >= 0.15 {
+        return None;
+    }
+    if let Some(c) = log.channel(23) {
+        if let Some(latest) = c.index_at(time).map(|j| c.packets[j]) {
+            if latest.time != plan_time || latest.status() != Status::Read {
+                return None;
+            }
+        }
+    }
+    Some((plan_time, log.forecasts.value(i)))
+}
+
+/// The recorded drive at each forecast sample's time, in the packet's
+/// frame. Compares only within one continuously observed pose segment:
+/// never bridges the end of a live capture or a gap between frames.
+pub fn recorded(log: &Log, plan_time: f64, path: &[ForecastPoint]) -> Vec<RecordedPoint> {
+    if path.first().is_some_and(|p| p.seconds < 0.0) {
+        return vec![];
+    }
+    with_poses!(drive_poses(&log.poses, &log.route), poses => recorded_on(poses, log, plan_time, path))
+}
+
+pub(crate) fn recorded_on<P: Pose>(poses: &[P], log: &Log, plan_time: f64, path: &[ForecastPoint]) -> Vec<RecordedPoint> {
+    let mut result = vec![];
+    let Some(mut i) = route_index(poses, plan_time) else { return result };
+    let Some(origin) = pose_at(poses, plan_time).filter(|o| o.time == plan_time) else { return result };
+    for &ForecastPoint { seconds, .. } in path {
+        let stamp = plan_time + seconds;
+        while i + 1 < poses.len() && poses[i + 1].time() <= stamp {
+            if poses[i + 1].gap() || poses[i + 1].time() - poses[i].time() >= 0.5 {
+                return result;
+            }
+            i += 1;
+        }
+        let Some(pose) = pose_at(poses, stamp).filter(|p| p.time == stamp) else { break };
+        let o = relative::<PoseSample, PoseSample>(Some(&pose), Some(&origin));
+        let speed = log.speed.index_at(stamp).filter(|&j| stamp - log.speed.time(j) < 0.15).map(|j| *log.speed.value(j) as f64);
+        result.push(RecordedPoint { x: o.dx, z: o.dz, seconds, speed });
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::pose::test_stream;
+    use crate::analysis::route::Fix;
+    use crate::log::model::{Channel, Packet, FORECAST_POINTS};
+
+    /// The packet of forecast.test.ts after decoding: 40 points 0.2 m apart.
+    fn plan() -> Forecast {
+        let mut data = [0i16; FORECAST_STRIDE * FORECAST_POINTS];
+        for i in 0..FORECAST_POINTS {
+            let p = i * FORECAST_STRIDE;
+            let row = [i as i16 * 20, -(i as i16) * 2, 35 + i as i16 * 20, 400, 170 + i as i16 * 50, 6183, -170];
+            data[p..p + FORECAST_STRIDE].copy_from_slice(&row);
+        }
+        Forecast { duration: 1.95, data }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 5e-3
+    }
+
+    #[test]
+    fn pairs_ape_geometry_and_kinematics_and_subtracts_the_elapsed_prefix() {
+        let end = *samples(&plan()).last().unwrap();
+        assert!(close(end.x, 0.78) && close(end.z, -7.8) && close(end.meters, 7.8) && close(end.seconds, 1.95));
+        assert!(close(end.acceleration, -1.7) && close(end.speed, 14.4) && close(end.heading, -0.1));
+        let mut log = Log { forecasts: test_stream(&[(1.0, plan())]), ..Log::default() };
+        assert!(current_forecast(&log, 0.9).is_none());
+        assert_eq!(current_forecast(&log, 1.02).map(|p| p.0), Some(1.0));
+        assert!(current_forecast(&log, 1.16).is_none());
+        let mut c = Channel { id: 23, ..Channel::default() };
+        c.packets.push(Packet::new(1.04, 0, 0, Status::Unsupported));
+        log.channels.push(c);
+        assert!(current_forecast(&log, 1.05).is_none());
+    }
+
+    #[test]
+    fn preserves_signed_speed() {
+        let mut p = plan();
+        p.data[3] = -85;
+        assert!(close(samples(&p)[0].speed, -3.06));
+    }
+
+    #[test]
+    fn rotates_the_recorded_track_into_the_packet_frame_and_stops_at_a_pose_gap_or_eof() {
+        let fix = |i: usize| Fix {
+            time: i as f64 * 0.05,
+            lat: 1.0,
+            lon: 1.0,
+            heading: std::f32::consts::FRAC_PI_2,
+            east: 0.0,
+            north: i as f64 * 0.2,
+            meters: i as f64 * 0.2,
+            gap: false,
+        };
+        let mut log = Log { route: (0..41).map(fix).collect(), speed: test_stream(&[(0.0, 14.4f32)]), ..Log::default() };
+        // Kinematics 0.05 s apart, matching the poses.
+        let path = samples(&plan());
+        let points = recorded(&log, 0.0, &path);
+        assert_eq!(points.len(), 40);
+        assert!(close(points[0].speed.unwrap(), 14.4));
+        assert_eq!(points[39].speed, None);
+        assert!(close(points[39].z, -7.8) && close(points[39].x, 0.0));
+        log.route.truncate(25);
+        assert_eq!(recorded(&log, 0.0, &path).len(), 25);
+        log.route[12].gap = true;
+        assert_eq!(recorded(&log, 0.0, &path).len(), 12);
+    }
+}

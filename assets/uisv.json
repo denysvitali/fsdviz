@@ -1,0 +1,108 @@
+{
+  "1": {
+    "0": "u8 Gear", "1": "f32 Speed km/h", "2": "f32 Steering °", "4": "u8 Indicator", "5": "u8 Engaged", "6": "u16",
+    "7": "f32 Longitudinal acceleration", "8": "f32 Rightward acceleration", "11": "u32,f32*3 Frame / X / Y / angle",
+    "12": "u32,f32*3 Frame / X / Y / angle", "13": "u32,f32*3 Frame / X / Y / angle", "14": "f32 Yaw rate"
+  },
+  "2": { "0": "[]@Track Moving objects", "1": "[]@Static Static objects", "4": "f32 Headway tint", "5": "u32 Closest in-path object index" },
+  "Track": {
+    "0": "u8 Class", "1": "u8 Highlight state", "2": "f32*6 Pose", "3": "f32*3 Width / height / length", "4": "f32*6 Motion",
+    "5": "u16 Track ID", "6": "u8", "7": "u8", "8": "f32", "9": "u8", "10": "u8", "11": "u8", "12": "u8 Lamp flags",
+    "14": "u8", "15": "u8", "16": "u8", "17": "u8"
+  },
+  "Static": { "0": "u16 Class", "1": "u8", "2": "f32*6 Pose", "3": "f32*3 Dimensions", "4": "u32", "5": "u8", "6": "u32 Sign value" },
+  "3": { "0": "[]@Furniture Furniture" },
+  "Furniture": {
+    "0": "u8 Class", "1": "u8 State", "2": "u8", "3": "u8", "5": "u8", "6": "f32", "7": "f32*3", "8": "f32*3",
+    "10": "u8", "11": "f32*3 Position XYZ", "12": "f32*2"
+  },
+  "4": { "0": "[]@Lane Lanes", "1": "u32", "2": "u32", "4": "f32 Left severity", "5": "f32 Right severity", "6": "u32", "7": "u32" },
+  "Lane": {
+    "0": "f32", "1": "i32 Relative lane", "2": "f32*4", "3": "[]f32*7 Centre", "4": "[]f32*7 Left boundary", "5": "[]f32*7 Right boundary",
+    "6": "u8 Ego lane", "7": "u64", "8": "u8", "9": "u8", "10": "u8", "11": "u8"
+  },
+  "6": {
+    "0": "u32", "1": "u32", "5": "u8", "9": "f32", "10": "u32", "11": "empty", "12": "[]u64,u32,f32 Candidate ID / code / weight",
+    "13": "u8", "14": "u8", "15": "f32"
+  },
+  "8": { "0": "u8", "1": "@Support Side A", "2": "@Support Side B", "3": "@Intervention Lane support", "4": "u8", "5": "u8", "6": "u8", "8": "u8" },
+  "Intervention": { "0": "u8 Side", "1": "f32", "2": "u8 Intervention type" },
+  "Support": { "0": "u8 State", "1": "f32", "2": "f32", "3": "i64 Interval" },
+  "9": {
+    "1": "u8 Behavior", "2": "u8 Behavior status", "5": "f32 Route remaining m", "7": "u32*6", "8": "u32", "9": "u32", "10": "empty", "11": "i64",
+    "12": "u32*4", "13": "u32*5", "14": "str Clock", "16": "u32*4", "17": "u8", "18": "u8 Auto lane change",
+    "19": "[]u32,f32 Events · code / value", "20": "i32", "21": "i32", "22": "f32", "23": "f32", "25": "u8",
+    "26": "f64*2 Latitude / longitude rad", "27": "f32 Heading rad", "28": "u32,f32,u32 Code / value / flags",
+    "30": "u8", "31": "u8", "32": "u8", "33": "u8", "34": "u8", "35": "f32", "36": "u8", "37": "f32", "39": "u8", "43": "u8", "46": "u8", "47": "u8 Raw state",
+    "52": "str Notice", "53": "str Notice detail", "54": "str Mode", "55": "u32 Intervention count", "56": "u8", "57": "u8", "58": "u8", "59": "u32",
+    "63": "u8 Last intervention reason", "64": "u8", "65": "u8", "66": "f32*2", "69": "u8", "71": "u8", "72": "u8",
+    "73": "f32*2", "76": "u32", "78": "u8 Context flags"
+  },
+  "14": {
+    "0": "f32*3", "2": "u8", "3": "u8", "5": "f32", "6": "f32", "7": "empty",
+    "8": "f32 Compass °", "11": "f64*2 Coordinate pair", "13": "u8"
+  },
+  "15": {
+    "0": "u32*66 Health words", "1": "u32*3", "2": "u32*25", "3": "u8*4,u32,f32*2", "4": "f32*6,u8*4",
+    "5": "u32*15", "6": "@Rubberband RubberbandHealth", "7": "@Clip ClipLoggingHealthExtended"
+  },
+  "Rubberband": {
+    "1": "i16", "4": "u8", "6": "u8", "7": "u16", "8": "u8", "9": "u16", "10": "u8", "13": "u8", "15": "u8", "16": "u8"
+  },
+  "Clip": { "2": "u64", "3": "u64", "4": "u64" },
+  "19": { "0": "[]u16,u16,f32*3 Frame / reserved / X / Y / angle" },
+  "20": {
+    "0": "str Layer", "2": "u8", "3": "empty", "4": "empty", "5": "empty", "6": "empty",
+    "7": "[]f32*3,u8*4,f32 XYZ / RGBA / value", "8": "empty", "9": "u8", "10": "empty", "13": "[]i16*2,u8*4,u16 XY cm / RGBA / value"
+  },
+  "21": {
+    "0": "u8", "1": "u32 Width", "2": "u32 Height", "3": "u8 Layer", "5": "bytes LZ4 raster",
+    "6": "u16,u16,f32*3 Frame / reserved / X / Y / angle", "7": "u16", "8": "u16", "9": "u16 Origin row", "10": "u8 Color"
+  },
+  "23": {
+    "0": "[]@Group Point groups", "1": "empty", "2": "empty", "3": "u16,u16,f32*3 Frame / reserved / X / Y / angle",
+    "4": "[]i16*5 Forward / left / path / speed / word 4", "5": "i16", "6": "i16 Peak speed cm/s", "7": "u16 Path length cm",
+    "8": "empty", "9": "empty", "10": "empty", "11": "empty", "12": "empty", "13": "empty",
+    "14": "[]i16*3 Time ms / angle mrad / acceleration cm/s²"
+  },
+  "Group": { "0": "u8 Class", "1": "u8", "2": "u8 Color", "3": "u8", "4": "[]i16*3,u16 X / Y / direction / word 3" },
+  "24": { "0": "u8", "2": "[]@Bay Parking bays", "3": "u8", "6": "@Notice Parking notice" },
+  "Bay": { "0": "u8", "1": "u8", "2": "u8", "3": "u8", "4": "f32*2 Position", "5": "f32*2 Direction", "6": "f32 Length", "7": "f32 Width", "8": "u32" },
+  "Notice": { "0": "str Title", "1": "str Detail" },
+  "25": { "0": "u8" },
+  "27": { "0": "@Voxels PackedBinaryVoxels", "1": "u16,u16,f32*3 Frame / reserved / X / Y / angle" },
+  "Voxels": {
+    "0": "u16 Width", "1": "u16 Height", "2": "u16 Depth", "3": "u16 X cm", "4": "u16 Y cm", "5": "u16 Z cm",
+    "6": "i16*3 Origin cm", "7": "u8*4 RGBA", "8": "[]u16 Runs", "9": "bytes", "10": "u16", "11": "[]u16"
+  },
+  "29": {
+    "0": "u8", "1": "u32 Keyframe", "2": "u16,u16,f32*3 Frame / reserved / X / Y / angle", "3": "u8", "4": "str Part",
+    "5": "f32*3 Corner A", "6": "f32*3 Corner B", "7": "@Transform Transform", "8": "u8", "9": "@Tile Tile"
+  },
+  "Transform": { "0": "str Parent", "1": "f32*16 Matrix" },
+  "Tile": { "0": "@Image Dense", "1": "@Image Surface" },
+  "Image": { "0": "[]u16 Shape", "1": "u8", "2": "u8", "3": "u32", "4": "bytes JPEG" },
+  "30": {
+    "0": "f32", "1": "f32", "2": "f32", "3": "f32", "4": "f32", "9": "f32", "10": "f32", "11": "f32",
+    "12": "u32*3", "13": "f32", "14": "f32", "15": "f32", "16": "f32", "27": "bytes"
+  },
+  "31": { "0": "u32 Interventions", "1": "u32 Counter 1", "2": "u32 Counter 2" },
+  "34": { "0": "[]f32 Scores 7×3", "1": "[]f32 Scores 7×3", "2": "[]f32 Scores 7×3", "3": "[]f32 Scores 7×4", "4": "u8", "5": "u8", "6": "u8" },
+  "35": { "0": "empty Image quality issues" },
+  "41": { "0": "u8 Engagement", "1": "u8", "9": "empty", "12": "empty", "15": "f32*3", "26": "empty", "31": "u8" },
+  "42": {
+    "0": "@Selection Selected", "1": "[]u8 Available primary", "2": "[]u8 Available secondary",
+    "3": "u8 Primary reason", "4": "u8 Secondary reason", "5": "u8 UI state", "6": "@History History request", "7": "@History Behavior request",
+    "8": "@PoseHistory Pose request", "9": "f64*2,f32,u32 Pin · lat / lon / angle / word", "10": "[]u8 Supported primary",
+    "11": "[]u8 Supported secondary", "12": "u8 Show all", "13": "f64*2,f32,u32 Preferred · lat / lon / angle / word"
+  },
+  "History": { "0": "u8 Write requested", "1": "@Place Place", "2": "@Selection Selection" },
+  "PoseHistory": { "0": "u8 Write requested", "1": "@Place Place", "2": "f64*2,f32,u32 Pose" },
+  "Place": { "0": "u32", "1": "u32" },
+  "Selection": { "0": "u8 Primary", "1": "u8 Secondary" },
+  "47": { "25": "empty", "27": "u8", "28": "empty" },
+  "53": { "0": "u8" },
+  "57": { "0": "[]u8 Profiles A", "1": "[]u8 Profiles B", "3": "u8 Profile" },
+  "58": { "0": "u8" },
+  "59": { "0": "u32 Sequence" }
+}

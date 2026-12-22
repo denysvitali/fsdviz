@@ -1,0 +1,545 @@
+//! Buildings of the 3D map: walls, eaves, ridged or flat roofs, then
+//! chimneys, balconies, shop canopies and rooftop units while the chunk has
+//! room. Satellite and the AP pane keep the plainer mesh of the parent.
+use super::detail::Builder;
+use super::roof::{self, End, Wing};
+use super::style::{Style, Top};
+use super::{area, bounds, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
+use crate::scenery::details::Class;
+use crate::scenery::mvt::overture::Use;
+use glam::{Vec2, Vec3};
+
+// Materials beyond detail.rs's, bits 20–23 of the id (buildings_map.wgsl).
+const TRIM: u32 = 5;
+const TILES: u32 = 7;
+const GABLE: u32 = 8;
+const DECK: u32 = 9;
+const SPILL: u32 = 10;
+/// Wall flags above the storey count (bits 24–29).
+const UNDER_GABLE: u32 = 1 << 30;
+const SHOP: u32 = 1 << 31;
+
+const EAVES: f32 = 0.5;
+const VERGE: f32 = 0.3;
+const FASCIA: f32 = 0.2;
+const PARAPET: f32 = 0.55;
+/// Parts that no longer fit before a full chunk stops trying.
+const MAX_MISSES: usize = 8;
+
+const COPING: [u8; 4] = [196, 193, 186, 255];
+const GUTTER: [u8; 4] = [112, 96, 84, 255];
+const PLANT: [u8; 4] = [158, 162, 164, 255];
+
+fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
+    [r, g, b, 255]
+}
+
+/// What the extras need once every building stands.
+struct Built {
+    id: u32,
+    style: Style,
+    eaves: f32,
+    floors: u8,
+    /// Main ridge, its half width and rise.
+    ridge: Option<([Vec2; 2], f32, f32)>,
+    /// Outer edges with shops below.
+    shops: Vec<usize>,
+}
+
+/// Like [`super::mesh_chunk`], for the 3D map. Far chunks go without `fine`
+/// parts that would be under a pixel or two: extras, parapets and fascias.
+pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> bool {
+    out.vertices.clear();
+    out.indices.clear();
+    let cap = cap.min(CHUNK_VERTICES);
+    let ids = plan.chunks.get(chunk).map_or(&[][..], |c| c.as_slice());
+    let streets = main_streets(plan, ids);
+    let mut built = Vec::with_capacity(ids.len());
+    let mut misses = 0;
+    for &id in ids {
+        let start = (out.vertices.len(), out.indices.len());
+        let b = building(plan, id, &streets, fine, earcut, out);
+        if out.vertices.len() > cap {
+            out.vertices.truncate(start.0);
+            out.indices.truncate(start.1);
+            misses += 1;
+            if misses == MAX_MISSES {
+                break;
+            }
+            continue;
+        }
+        built.push(b);
+    }
+    for b in built.iter().filter(|_| fine) {
+        extras(plan, b, cap, out);
+    }
+    misses == 0
+}
+
+/// The busier streets near the chunk, whose taller houses have shops.
+fn main_streets(plan: &Plan, ids: &[u32]) -> Vec<[Vec2; 2]> {
+    let boxes: Vec<[f32; 2]> = ids.iter().flat_map(|&i| [plan.parts[i as usize].min, plan.parts[i as usize].max]).collect();
+    let (lo, hi) = bounds(&boxes);
+    let (lo, hi) = (Vec2::from(lo) - 20., Vec2::from(hi) + 20.);
+    plan.roads.iter()
+        .filter(|r| matches!(r.class, Class::Tertiary | Class::Secondary | Class::Primary) && !r.structure && !r.link)
+        .flat_map(|r| r.line.windows(2).map(|w| [Vec2::from(w[0]), Vec2::from(w[1])]))
+        .filter(|[a, b]| a.min(*b).cmple(hi).all() && a.max(*b).cmpge(lo).all())
+        .collect()
+}
+
+/// A wall faces a street within 16 m of its middle.
+fn faces_street(a: Vec2, b: Vec2, streets: &[[Vec2; 2]]) -> bool {
+    let mid = (a + b) * 0.5;
+    // Halfway out along the normal: walls round the back stay farther away.
+    let front = mid - (b - a).normalize_or_zero().perp() * 6.;
+    streets.iter().any(|s| {
+        let d = segment_distance(front.into(), s[0].into(), s[1].into());
+        d < 10. && d < segment_distance(mid.into(), s[0].into(), s[1].into())
+    })
+}
+
+fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Built {
+    let part = &plan.parts[id as usize];
+    let rings: Vec<&[[f32; 2]]> = plan.rings[part.rings.clone()].iter().map(|r| &plan.points[r.clone()]).collect();
+    let net = rings.iter().map(|r| area(r)).sum::<f64>() as f32;
+    let style = Style::of(part, net);
+    let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new() };
+    let covering = covering(part, &rings, &style, net, fine);
+    let rise = match &covering {
+        Covering::Wings(_, rise) | Covering::Slopes(_, _, rise) => *rise,
+        Covering::Deck(_) => 0.,
+    };
+    b.eaves -= rise;
+    let height = b.eaves - part.min_height;
+    b.floors = style.floors(part, height);
+    let wings: &[Wing] = if let Covering::Wings(w, _) = &covering { w } else { &[] };
+    if part.min_height == 0. && b.eaves > 3.4 && (style.usage == Use::Commercial || (style.usage == Use::Apartments && b.floors >= 3)) {
+        let n = rings[0].len();
+        b.shops = (0..n).filter(|&i| {
+            let (p, q) = (Vec2::from(rings[0][i]), Vec2::from(rings[0][(i + 1) % n]));
+            p.distance_squared(q) > 36. && faces_street(p, q, streets)
+        }).collect();
+    }
+    walls(part, &rings, &b, wings, out);
+    let mut m = Builder { out, id };
+    match &covering {
+        Covering::Wings(wings, rise) => {
+            let main = &wings[0];
+            b.ridge = Some((main.ridge(), main.width() * 0.5, *rise));
+            for (i, w) in wings.iter().enumerate() {
+                // Narrow annexes stay lower, unless the main ridge ends in one.
+                let own = if i == 0 || main.ends.contains(&End::Open) { *rise } else { rise.min(style.pitch * 0.65 * w.width()) };
+                wing(&mut m, w, b.eaves, own, &style, fine);
+            }
+        }
+        Covering::Slopes(inner, run, rise) => {
+            slopes(&mut m, &rings, inner, (b.eaves, *rise, *run), &style);
+            let top: Vec<Vec<[f32; 2]>> = inner.iter().map(|r| r.iter().map(|&p| p.into()).collect()).collect();
+            cap(&mut m, &top, style.height, TILES, opaque(style.roof), earcut);
+        }
+        Covering::Deck(Some(inner)) => {
+            parapet(&mut m, &rings, inner, style.height, &style);
+            let top: Vec<Vec<[f32; 2]>> = inner.iter().map(|r| r.iter().map(|&p| p.into()).collect()).collect();
+            cap(&mut m, &top, style.height - PARAPET, DECK, opaque(style.roof), earcut);
+        }
+        Covering::Deck(None) => cap(&mut m, &rings, style.height, DECK, opaque(style.roof), earcut),
+    }
+    if part.min_height > 0. {
+        cap(&mut m, &rings, -part.min_height, TRIM, opaque(style.walls), earcut);
+    }
+    b
+}
+
+enum Covering {
+    /// Flat, inside a parapet where the walls leave room for one.
+    Deck(Option<Vec<Vec<Vec2>>>),
+    Wings(Vec<Wing>, f32),
+    /// Inner outline of the slopes, their run and rise.
+    Slopes(Vec<Vec<Vec2>>, f32, f32),
+}
+
+fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: bool) -> Covering {
+    let walls = style.height - part.min_height;
+    // Leave a storey below the eaves.
+    let most = (walls - 2.5).min(walls * 0.45);
+    if most > 0.6 {
+        if let (Top::Pitched(end), 1) = (style.top, rings.len()) {
+            if let Some(wings) = roof::wings(rings[0], end).filter(|w| w[0].width() <= 19.) {
+                let rise = if part.design.rise > 0. { part.design.rise } else { style.pitch * 0.5 * wings[0].width() };
+                return Covering::Wings(wings, rise.min(most));
+            }
+        }
+        if style.top != Top::Flat {
+            for run in [3.2, 2., 1.2] {
+                let rise = (run * (style.pitch + 0.25)).min(most);
+                if let Some(inner) = roof::inset(rings, run) {
+                    return Covering::Slopes(inner, run, rise);
+                }
+            }
+        }
+    }
+    Covering::Deck(if fine && area > 45. && walls > 2.5 { roof::inset(rings, 0.32) } else { None })
+}
+
+/// One quad per edge. Storeys, shops and gables are drawn by the shader.
+fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mut ChunkMesh) {
+    let (lo, hi) = (part.min_height, b.eaves);
+    let kind = match b.style.usage {
+        Use::Unknown => 0,
+        Use::House => 1,
+        Use::Apartments => 2,
+        Use::Commercial => 3,
+        Use::Industrial => 4,
+    };
+    let id = b.id | (kind << 20) | (u32::from(b.floors.min(63)) << 24);
+    let outer = rings[0];
+    let length = |i: usize| Vec2::from(outer[i]).distance_squared(outer[(i + 1) % outer.len()].into());
+    // Shops have their own doors.
+    let entrance = (0..outer.len()).filter(|i| !b.shops.contains(i)).max_by(|&i, &j| length(i).total_cmp(&length(j)));
+    for (r, ring) in rings.iter().enumerate() {
+        for i in 0..ring.len() {
+            let (p, q) = (Vec2::from(ring[i]), Vec2::from(ring[(i + 1) % ring.len()]));
+            let len = p.distance(q);
+            if len < 1e-3 {
+                continue;
+            }
+            let shop = r == 0 && b.shops.contains(&i);
+            let flags = if shop { SHOP } else { 0 } | if under_gable(p, q, wings) { UNDER_GABLE } else { 0 };
+            let u = if lo == 0. && r == 0 && Some(i) == entrance { -127 } else { 127 };
+            let mut normal = snorm([(q.y - p.y) / len, (p.x - q.x) / len, 0.]);
+            let base = out.vertices.len() as u32;
+            for (at, h, u, v) in [(p, lo, 0, 0), (q, lo, u, 0), (q, hi, u, 255), (p, hi, 0, 255)] {
+                normal[3] = u;
+                let [red, green, blue] = b.style.walls;
+                out.vertices.push(Vertex {
+                    position: at.extend(h).to_array(),
+                    wall: [len, hi - lo].map(|m| (100. * m).round() as u16),
+                    normal,
+                    colour: [red, green, blue, v],
+                    id: id | flags,
+                });
+            }
+            out.indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
+        }
+    }
+}
+
+fn under_gable(p: Vec2, q: Vec2, wings: &[Wing]) -> bool {
+    let mid = ((p + q) * 0.5).into();
+    wings.iter().any(|w| (0..2).any(|e| {
+        let (a, b) = (w.quad[2 * e], w.quad[2 * e + 1]);
+        w.ends[e] == End::Gable && segment_distance(mid, a.into(), b.into()) < 0.5
+            && (b - a).normalize_or_zero().dot((q - p).normalize_or_zero()) > 0.9
+    }))
+}
+
+/// A tiled slope: (corner, 0 at the eaves or 255 at the ridge). `length` is
+/// from eaves to ridge along the slope, `centre` keeps the photo off gardens.
+fn slope(m: &mut Builder, corners: &[(Vec3, u8)], length: f32, centre: Vec2, colour: [u8; 3]) {
+    let points = [corners[0].0, corners[1].0, corners[2].0];
+    let Some(normal) = (points[1] - points[0]).cross(points[2] - points[0]).try_normalize() else { return };
+    let kind = (TILES << 20) | (((length * 10.).round() as u32).min(255) << 24);
+    m.fan(corners.iter().map(|&(p, v)| Vertex {
+        position: p.to_array(),
+        wall: (centre - p.truncate()).to_array().map(|d| (32768. + 100. * d).round() as u16),
+        normal: snorm(normal.to_array()),
+        colour: [colour[0], colour[1], colour[2], v],
+        id: kind,
+    }));
+}
+
+/// A gabled, hipped or joined roof over one wing, with projecting eaves.
+fn wing(m: &mut Builder, w: &Wing, eaves: f32, rise: f32, style: &Style, fine: bool) {
+    let [a, b, c, d] = w.quad;
+    let [start, stop] = w.ridge();
+    let half = w.width() * 0.5;
+    let length = start.distance(stop);
+    let Some(along) = (stop - start).try_normalize() else { return };
+    let (right, left) = (-(c - b).normalize_or_zero().perp(), -(a - d).normalize_or_zero().perp());
+    let drop = EAVES * rise / half;
+    let low = eaves - drop;
+    let out = |e: End| match e { End::Gable => VERGE, End::Hip => EAVES, End::Open => 0. };
+    let reach = [-along * out(w.ends[0]), along * out(w.ends[1])];
+    let corner = |p: Vec2, side: Vec2, e: usize| (p + side * EAVES + reach[e]).extend(low);
+    let [a1, b1, c1, d1] = [corner(a, left, 0), corner(b, right, 0), corner(c, right, 1), corner(d, left, 1)];
+    // Equal pitch on every side of a hip.
+    let peak = |p: Vec2, inward: Vec2, e: usize| match w.ends[e] {
+        End::Hip => p + inward * half.min(length * 0.5),
+        _ => p + reach[e],
+    }.extend(eaves + rise);
+    let (p, q) = (peak(start, along, 0), peak(stop, -along, 1));
+    let centre = (start + stop) * 0.5;
+    let run = (half + EAVES).hypot(rise + drop);
+    let edge = |m: &mut Builder, a: Vec3, b: Vec3| if fine { m.strip(a, b, FASCIA, GUTTER) };
+    let hips = w.ends.contains(&End::Hip) && p.distance_squared(q) < 0.01;
+    for (x, y, z, t) in [(b1, c1, q, p), (d1, a1, p, q)] {
+        let corners = [(x, 0), (y, 0), (z, 255), (t, 255)];
+        slope(m, &corners[..if hips { 3 } else { 4 }], run, centre, style.roof);
+        edge(m, x, y);
+    }
+    let underside = Vec3::Z * -FASCIA;
+    for (e, x, y, top, wall) in [(0, a1, b1, p, [a, b]), (1, c1, d1, q, [c, d])] {
+        match w.ends[e] {
+            End::Hip => {
+                slope(m, &[(x, 0), (y, 0), (top, 255)], run, centre, style.roof);
+                edge(m, x, y);
+            }
+            End::Gable => {
+                gable(m, wall, eaves, rise, style.walls);
+                edge(m, x, top);
+                edge(m, top, y);
+            }
+            End::Open => {}
+        }
+    }
+    if !fine {
+        return;
+    }
+    // Seen from the street, up to the gable walls.
+    let back = |p: Vec3, e: usize| p + underside - if w.ends[e] == End::Gable { reach[e].extend(0.) } else { Vec3::ZERO };
+    m.face(&[back(a1, 0), back(d1, 1), back(c1, 1), back(b1, 0)], TRIM, opaque(style.walls));
+}
+
+fn gable(m: &mut Builder, [a, b]: [Vec2; 2], eaves: f32, rise: f32, colour: [u8; 3]) {
+    let size = [a.distance(b) * 0.5, rise];
+    let side = (b - a).normalize_or_zero();
+    let mut normal = snorm([side.y, -side.x, 0.]);
+    let corners = [(a, eaves, -127, 0), (b, eaves, 127, 0), ((a + b) * 0.5, eaves + rise, 0, 255)];
+    m.fan(corners.into_iter().map(|(p, h, u, v)| {
+        normal[3] = u;
+        Vertex {
+            position: p.extend(h).to_array(),
+            wall: size.map(|s| (100. * s).round() as u16),
+            normal,
+            colour: [colour[0], colour[1], colour[2], v],
+            id: GABLE << 20,
+        }
+    }));
+}
+
+/// Tiled slopes from the walls in to `inner`.
+fn slopes(m: &mut Builder, rings: &[&[[f32; 2]]], inner: &[Vec<Vec2>], (eaves, rise, run): (f32, f32, f32), style: &Style) {
+    let (lo, hi) = bounds(rings[0]);
+    let centre = (Vec2::from(lo) + Vec2::from(hi)) * 0.5;
+    for (ring, top) in rings.iter().zip(inner) {
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            let (a, b) = (Vec2::from(ring[i]).extend(eaves), Vec2::from(ring[j]).extend(eaves));
+            let (c, d) = (top[j].extend(eaves + rise), top[i].extend(eaves + rise));
+            slope(m, &[(a, 0), (b, 0), (c, 255), (d, 255)], run.hypot(rise), centre, style.roof);
+        }
+    }
+}
+
+/// A coping round the wall tops and the inner face down to the deck.
+fn parapet(m: &mut Builder, rings: &[&[[f32; 2]]], inner: &[Vec<Vec2>], top: f32, style: &Style) {
+    for (ring, inside) in rings.iter().zip(inner) {
+        for i in 0..ring.len() {
+            let j = (i + 1) % ring.len();
+            let (a, b) = (Vec2::from(ring[i]).extend(top), Vec2::from(ring[j]).extend(top));
+            let (c, d) = (inside[j].extend(top), inside[i].extend(top));
+            m.face(&[a, b, c, d], TRIM, COPING);
+            m.strip(c, d, PARAPET, opaque(style.walls));
+        }
+    }
+}
+
+/// A flat polygon with holes, facing down for a negative height.
+fn cap<R: AsRef<[[f32; 2]]>>(m: &mut Builder, rings: &[R], height: f32, kind: u32, colour: [u8; 4], earcut: &mut earcut::Earcut<f32>) {
+    let mut flat: Vec<[f32; 2]> = Vec::new();
+    let mut holes = Vec::new();
+    for (k, r) in rings.iter().enumerate() {
+        if k > 0 {
+            holes.push(flat.len() as u32);
+        }
+        flat.extend_from_slice(r.as_ref());
+    }
+    let mut triangles: Vec<u32> = Vec::new();
+    earcut.earcut_slice(&flat, &holes, &mut triangles);
+    let up = height >= 0.;
+    let base = m.out.vertices.len() as u32;
+    m.out.vertices.extend(flat.iter().map(|p| Vertex {
+        position: [p[0], p[1], height.abs()],
+        wall: [0; 2],
+        normal: snorm([0., 0., if up { 1. } else { -1. }]),
+        colour,
+        id: m.id | (kind << 20),
+    }));
+    for t in triangles.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|k| Vec2::from(flat[t[k] as usize]));
+        let ccw = (b - a).perp_dot(c - a) > 0.;
+        let (i, j) = if ccw == up { (t[1], t[2]) } else { (t[2], t[1]) };
+        m.out.indices.extend([base + t[0], base + i, base + j]);
+    }
+}
+
+fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
+    let part = &plan.parts[b.id as usize];
+    let ring = &plan.points[plan.rings[part.rings.start].clone()];
+    let mut m = Builder { out, id: b.id };
+    let room = |m: &Builder, vertices: usize| m.out.vertices.len() + vertices <= cap;
+    let edge = |i: usize| (Vec2::from(ring[i]).extend(0.), (Vec2::from(ring[(i + 1) % ring.len()]) - Vec2::from(ring[i])).extend(0.));
+    for &i in &b.shops {
+        if room(&m, 24) {
+            let (a, u) = edge(i);
+            shopfront(&mut m, a, u, b);
+        }
+    }
+    if let Some((ridge, half, rise)) = b.ridge {
+        if b.eaves > 4. && b.style.roll(0) < 0.8 && room(&m, 20) {
+            chimney(&mut m, ridge, half, b.eaves + rise, b.style.roll(1));
+        }
+    } else if b.style.top == Top::Flat && b.eaves > 6. {
+        units(&mut m, plan, part, b, cap);
+    }
+    let floors = u32::from(b.floors);
+    let pitch = b.eaves / floors as f32;
+    if part.min_height == 0. && b.style.usage == Use::Apartments && (2..=12).contains(&floors) && (2.45..4.6).contains(&pitch) && b.style.roll(2) < 0.7 {
+        for i in (0..ring.len()).filter(|i| !b.shops.contains(i)) {
+            let (a, u) = edge(i);
+            if (7.0..=46.0).contains(&u.length()) && room(&m, 36 * (floors as usize - 1)) {
+                m.balconies(a, u, floors, pitch);
+            }
+        }
+    }
+}
+
+/// A canopy, and the light the windows throw on the pavement at night.
+fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built) {
+    const AWNINGS: [[u8; 4]; 5] = [[74, 80, 82, 255], [120, 52, 46, 255], [52, 78, 66, 255], [186, 172, 146, 255], [58, 70, 92, 255]];
+    let v = Vec3::Z.cross(u).normalize();
+    let level = (b.eaves / f32::from(b.floors)).min(3.4) - 0.35;
+    let colour = AWNINGS[(b.style.roll(3) * AWNINGS.len() as f32) as usize % AWNINGS.len()];
+    m.ledge(a + u * 0.04 - v * 0.9 + Vec3::Z * level, u * 0.92, v * 0.9, 0.16, colour);
+    let reach = 3.2;
+    // Above the kerb. Drawn as light only.
+    let ground = a + Vec3::Z * 0.16;
+    let corners = [(ground - v * reach, 0, 255), (ground - v * reach + u, 127, 255), (ground + u, 127, 0), (ground, 0, 0)];
+    m.fan(corners.into_iter().map(|(p, along, out)| Vertex {
+        position: p.to_array(),
+        wall: [u.length(), reach].map(|s| (100. * s).round() as u16),
+        normal: [0, 0, 127, along],
+        colour: [255, 255, 255, out],
+        id: SPILL << 20,
+    }));
+}
+
+fn chimney(m: &mut Builder, [p, q]: [Vec2; 2], half: f32, ridge: f32, roll: f32) {
+    let Some(along) = (q - p).try_normalize() else { return };
+    let length = p.distance(q);
+    // Clear of hipped ends.
+    let at = p + along * (length * 0.5 + (length * 0.5 - half).max(0.) * (roll - 0.5)) + along.perp() * half * 0.28;
+    m.block(at, along * 0.62, 0.5, ridge - half * 0.4, ridge + 0.55, [176, 160, 146, 255]);
+}
+
+/// Lift housings and air handling, clear of the parapet.
+fn units(m: &mut Builder, plan: &Plan, part: &Part, b: &Built, cap: usize) {
+    let (lo, hi) = (Vec2::from(part.min), Vec2::from(part.max));
+    let area = (hi - lo).element_product();
+    let count = match area { a if a < 90. => 0, a if a < 300. => 1, a if a < 900. => 2, _ => 4 };
+    let rings = &plan.rings[part.rings.clone()];
+    let ring = &plan.points[rings[0].clone()];
+    let along = (0..ring.len()).map(|i| Vec2::from(ring[(i + 1) % ring.len()]) - Vec2::from(ring[i]))
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared())).unwrap_or(Vec2::X).normalize_or(Vec2::X);
+    let deck = b.style.height - PARAPET;
+    for k in 0..count {
+        if m.out.vertices.len() + 20 > cap {
+            return;
+        }
+        let roll = |i: u32| b.style.roll(8 + 4 * k + i);
+        let at = lo + (hi - lo) * (0.25 + 0.5 * Vec2::new(roll(0), roll(1)));
+        let housing = k == 0 && b.floors >= 4;
+        let size = if housing { Vec2::new(3.4, 2.8) } else { Vec2::new(1.3 + 1.2 * roll(2), 1.1 + 0.5 * roll(3)) };
+        let clear = size.length() * 0.5 + 0.7;
+        let inside = plan.distance(b.id, at.into()) == 0.;
+        let free = rings.iter().all(|r| {
+            let r = &plan.points[r.clone()];
+            (0..r.len()).all(|i| segment_distance(at.into(), r[i], r[(i + 1) % r.len()]) > clear)
+        });
+        if inside && free {
+            let (height, colour) = if housing { (2.4, opaque(b.style.walls)) } else { (1. + 0.5 * roll(3), PLANT) };
+            m.block(at, along * size.x, size.y, deck, deck + height, colour);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{tests::plan_of, CHUNKS};
+    use super::*;
+    use crate::scenery::mvt::overture::Roof;
+
+    fn mesh(plan: &Plan, cap: usize) -> (ChunkMesh, bool) {
+        let mut out = ChunkMesh::default();
+        let whole = mesh_chunk(plan, plan.parts[0].chunk as usize, cap, true, &mut earcut::Earcut::new(), &mut out);
+        for t in out.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| out.vertices[t[k] as usize]);
+            let [p, q, r] = [a, b, c].map(|v| Vec3::from(v.position));
+            let n = Vec3::new(f32::from(a.normal[0]), f32::from(a.normal[1]), f32::from(a.normal[2])) / 127.;
+            assert!((q - p).cross(r - p).normalize().dot(n) > 0.95, "{a:?} {b:?} {c:?}");
+        }
+        (out, whole)
+    }
+
+    #[test]
+    fn a_gabled_house_keeps_its_peak_and_overhangs_its_walls() {
+        let mut plan = plan_of(&[[0., 0.], [12., 0.], [12., 8.], [0., 8.]], 9.);
+        plan.parts[0].design.roof = Roof::Gable;
+        plan.parts[0].design.rise = 2.5;
+        let (out, whole) = mesh(&plan, CHUNK_VERTICES);
+        assert!(whole);
+        let kind = |k: u32| out.vertices.iter().filter(move |v| (v.id >> 20) & 15 == k);
+        // The chimney is trim: tiles peak at the mapped height.
+        assert!((kind(TILES).map(|v| v.position[2]).fold(0., f32::max) - 9.).abs() < 1e-3);
+        assert_eq!((kind(TILES).count(), kind(GABLE).count()), (8, 6));
+        assert!(kind(TILES).any(|v| v.position[1] < -0.4) && kind(TILES).any(|v| v.position[1] > 8.4));
+        assert!(kind(1).all(|v| v.position[2] <= 6.5));
+        // The two short walls run on into the gables.
+        assert_eq!(kind(1).filter(|v| v.id & UNDER_GABLE != 0).count(), 8);
+    }
+
+    #[test]
+    fn flat_roofs_get_a_parapet_and_full_chunks_drop_whole_buildings() {
+        let mut plan = plan_of(&[[0., 0.], [20., 0.], [20., 14.], [0., 14.]], 12.);
+        plan.parts[0].design.roof = Roof::Flat;
+        let (out, _) = mesh(&plan, CHUNK_VERTICES);
+        let deck: Vec<_> = out.vertices.iter().filter(|v| (v.id >> 20) & 15 == DECK).collect();
+        assert_eq!(deck.len(), 4);
+        assert!(deck.iter().all(|v| (v.position[2] - (12. - PARAPET)).abs() < 1e-3));
+        let (none, whole) = mesh(&plan, 30);
+        assert!(!whole && none.vertices.is_empty() && none.indices.is_empty());
+    }
+
+    #[test]
+    fn shops_face_the_main_street_only() {
+        let mut plan = plan_of(&[[0., 0.], [20., 0.], [20., 12.], [0., 12.]], 14.);
+        plan.parts[0].design.usage = Use::Apartments;
+        let spill = |plan: &Plan| mesh(plan, CHUNK_VERTICES).0.vertices.iter().filter(|v| (v.id >> 20) & 15 == SPILL).map(|v| v.position[1]).fold(f32::NAN, f32::min);
+        assert!(spill(&plan).is_nan());
+        plan.roads.push(crate::scenery::details::Road {
+            line: vec![[-40., -9.], [60., -9.]], class: Class::Primary, width: 0., oneway: false,
+            link: false, structure: false, roundabout: false, unpaved: false,
+        });
+        assert!((spill(&plan) + 3.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_real_tile_fits_the_budget_with_sound_geometry() {
+        let tile = crate::scenery::TileId { z: 14, x: 8549, y: 5810 };
+        let plan = Plan::decode(tile, include_bytes!("../../../scenery/testdata/14-8549-5810.pbf")).unwrap();
+        let (mut out, mut plain, mut ec) = (ChunkMesh::default(), ChunkMesh::default(), earcut::Earcut::new());
+        let mut total = (0, 0);
+        for c in 0..CHUNKS * CHUNKS {
+            mesh_chunk(&plan, c, CHUNK_VERTICES, false, &mut ec, &mut out);
+            let far = out.vertices.len();
+            assert!(mesh_chunk(&plan, c, CHUNK_VERTICES, true, &mut ec, &mut out));
+            assert!(far <= out.vertices.len());
+            super::super::mesh_chunk(&plan, c, CHUNK_VERTICES, &mut ec, &mut plain);
+            total = (total.0 + out.vertices.len(), total.1 + plain.vertices.len());
+            assert!(out.indices.iter().all(|&i| (i as usize) < out.vertices.len()));
+            assert!(out.vertices.iter().all(|v| v.position.iter().all(|x| x.is_finite())));
+        }
+        assert!(total.0 < 5 * total.1, "{total:?}");
+    }
+}

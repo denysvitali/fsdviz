@@ -1,0 +1,313 @@
+//! Registration against the mapped road under the car, for streets with
+//! too little painted detail for the aerial matcher. Never turn a map line into recorded paint.
+use super::section::Section;
+use super::snap::{Estimate, MAX_LATERAL, MAX_YAW};
+use crate::log::Track;
+use glam::{Mat4, Vec2, Vec3Swizzles};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Street {
+    /// Both directions share it: kerbs on both sides are ours to draw.
+    pub twoway: bool,
+    pub half: [f64; 2],
+    pub estimate: Estimate,
+    pub straight: f32,
+}
+
+// Compare both sides of the car over 40 m. At junctions a crossing
+// street or an ambiguous parallel alignment must not pull the map.
+const STATIONS: [f32; 13] = [-20., -15., -10., -5., 0., 5., 10., 15., 20., 30., 40., 50., 60.];
+const CAR: usize = 4;
+
+pub(super) fn path_at(path: &[[f32; 2]], station: f32) -> Option<f32> {
+    path.windows(2).filter_map(|w| {
+        let [[x, a], [y, b]] = [w[0], w[1]];
+        let t = (-station - a) / (b - a);
+        (a > b && (0.0..=1.0).contains(&t)).then_some(x + t * (y - x))
+    }).min_by(|a, b| a.abs().total_cmp(&b.abs()))
+}
+
+/// One straight piece of a mapped road, in its tile's metres.
+#[derive(Clone, Copy, Debug)]
+pub struct Line {
+    pub ends: [Vec2; 2],
+    /// Runs from the first end to the second.
+    pub oneway: bool,
+    /// On a bridge or in a tunnel: another road may run right below.
+    pub raised: bool,
+}
+
+/// A mapped line crossing a station.
+#[derive(Clone, Copy, Debug)]
+struct Pass {
+    x: f32,
+    oneway: bool,
+    raised: bool,
+}
+
+/// Where the map should move so that a pass lies on the road we see:
+/// any shift in the range fits.
+type Shift = [f32; 2];
+
+fn clamp(x: f32, [lo, hi]: Shift) -> f32 {
+    x.clamp(lo, hi)
+}
+
+/// The width of a street, not of a yard or a lane.
+pub fn plausible(half: [f64; 2]) -> bool {
+    (3.0..=16.0).contains(&(half[0] + half[1]))
+}
+
+/// Another road this much worse than the best leaves no doubt, metres.
+const CLEAR: f32 = 3.5;
+/// The centreline may jump this far between stations, as where two
+/// carriageways split.
+const STRAY: f32 = 1.2;
+
+#[derive(Default)]
+pub struct Survey {
+    passes: [Vec<Pass>; STATIONS.len()],
+}
+
+impl Survey {
+    pub fn add<'a>(&mut self, lines: impl Iterator<Item = &'a Line>, model: Mat4) {
+        let local = model.inverse().transform_point3(glam::Vec3::ZERO).xy();
+        for line in lines {
+            let [a, b] = line.ends;
+            let margin = Vec2::splat(64.);
+            if local.cmplt(a.min(b) - margin).any() || local.cmpgt(a.max(b) + margin).any() {
+                continue;
+            }
+            let scene = |p: Vec2| model.transform_point3(p.extend(0.)).xz();
+            self.line(scene(a), scene(b), line.oneway, line.raised);
+        }
+    }
+
+    fn line(&mut self, a: Vec2, b: Vec2, oneway: bool, raised: bool) {
+        let d = b - a;
+        // Ahead is -z. The opposite carriageway is not ours.
+        if d.y.abs() < 0.1 || d.x.abs() > 1.2 * d.y.abs() || oneway && d.y > 0. {
+            return;
+        }
+        for (station, passes) in STATIONS.iter().zip(&mut self.passes) {
+            let t = (-station - a.y) / d.y;
+            let x = a.x + t * d.x;
+            // Neighbouring tiles can repeat the line in their buffers.
+            if (0.0..=1.0).contains(&t) && x.abs() <= 11.0 + 0.3 * station.abs() && passes.len() < 16
+                && passes.iter().all(|p| (p.x - x).abs() > 0.5 || p.oneway != oneway)
+            {
+                passes.push(Pass { x, oneway, raised });
+            }
+        }
+    }
+
+    /// Fit the difference between the mapped centre and the local
+    /// path. Both can bend. Reject competing streets and require
+    /// support ahead and behind, even when a tight bend limits range.
+    /// `held` is the correction in use: nothing moves while it fits.
+    pub fn finish(self, section: Section, half: [f64; 2], path: &[[f32; 2]], held: f32) -> Option<Street> {
+        if !plausible(half) {
+            return None;
+        }
+        let centres = [section.twoway(half), section.oneway()];
+        let shift = |pass: &Pass, lane: f32| centres[usize::from(pass.oneway)].map(|c| c - (pass.x - lane));
+        let (own, right) = self.own(path, held, shift)?;
+        // The part of the range in use, the same for the whole street.
+        let mut pinned = [None; 2];
+        pinned[usize::from(own.oneway)] = Some(right + own.x);
+        let mut moves = [None; STATIONS.len()];
+        moves[CAR] = Some(right);
+        for ahead in [true, false] {
+            let mut last = right;
+            let mut i = CAR;
+            while let Some(next) = if ahead { Some(i + 1).filter(|&i| i < STATIONS.len()) } else { i.checked_sub(1) } {
+                i = next;
+                let Some(lane) = path_at(path, STATIONS[i]) else { break };
+                let best = self.passes[i].iter().map(|p| {
+                    let kind = usize::from(p.oneway);
+                    let x = pinned[kind].map_or_else(|| clamp(last, shift(p, lane)), |c| c - (p.x - lane));
+                    (x, kind, p.x - lane)
+                }).min_by(|a, b| (a.0 - last).abs().total_cmp(&(b.0 - last).abs()));
+                let Some((x, kind, offset)) = best.filter(|b| (b.0 - last).abs() < STRAY) else { break };
+                pinned[kind].get_or_insert(x + offset);
+                moves[i] = Some(x);
+                last = x;
+            }
+        }
+        let (right, slope) = fit(&moves)?;
+        if f64::from(right).abs() > MAX_LATERAL {
+            return None;
+        }
+        // Extrapolate only on a straight. A good fit through a bend
+        // supports registration but cannot justify extending the mask.
+        let mut straight = 0.;
+        for (i, &z) in STATIONS.iter().enumerate().skip(CAR + 1) {
+            if !self.passes[i].iter().any(|p| (p.x - own.x - z * slope).abs() <= 0.85) {
+                break;
+            }
+            straight = z;
+        }
+        let yaw = f64::from(slope.atan()).clamp(-MAX_YAW, MAX_YAW);
+        let estimate = Estimate { right: f64::from(right), yaw, confidence: 0.75 };
+        Some(Street { half, straight, twoway: !own.oneway, estimate })
+    }
+
+    /// The road we are on: the one needing least change, if no other
+    /// comes close. Bridges and tunnels only when nothing else fits.
+    fn own(&self, path: &[[f32; 2]], held: f32, shift: impl Fn(&Pass, f32) -> Shift) -> Option<(Pass, f32)> {
+        let lane = path_at(path, 0.)?;
+        [false, true].into_iter().find_map(|raised| {
+            let mut fits: Vec<_> = self.passes[CAR].iter().filter(|p| p.raised == raised).map(|p| (*p, clamp(held, shift(p, lane)))).collect();
+            fits.sort_by(|a, b| (a.1 - held).abs().total_cmp(&(b.1 - held).abs()));
+            let first = fits.first()?;
+            let clear = fits.get(1).is_none_or(|b| (b.1 - held).abs() - (first.1 - held).abs() >= CLEAR);
+            Some(clear.then_some(*first))
+        })?
+    }
+}
+
+/// Offset at the car and slope of the longest consistent stretch around it.
+fn fit(moves: &[Option<f32>]) -> Option<(f32, f32)> {
+    let mut sum = moves[CAR]?;
+    let mut fit = None;
+    let (mut cross, mut spread) = (0., 0.);
+    for i in 1..=CAR {
+        let (Some(a), Some(b)) = (moves[CAR - i], moves[CAR + i]) else { break };
+        let d = STATIONS[CAR + i];
+        sum += a + b;
+        // The map leans opposite to the correction it needs.
+        cross -= d * (b - a);
+        spread += 2. * d * d;
+        let slope = cross / spread;
+        let mean = sum / (2 * i + 1) as f32;
+        if i >= 2 && slope.abs() < 0.14 && (CAR - i..=CAR + i).all(|j|
+            moves[j].is_some_and(|x| (x - mean + STATIONS[j] * slope).abs() < 1.05)
+        ) {
+            fit = Some((mean, slope));
+        }
+    }
+    fit
+}
+
+/// APE sometimes reports only the inner lanes. Require a row of
+/// oncoming vehicles before widening into an unreported adjacent lane.
+/// Angled parking, isolated objects and separated carriageways don't vote.
+pub fn with_traffic(mut half: [f64; 2], vehicles: impl Iterator<Item = Track>) -> [f64; 2] {
+    let mut rows = [Vec::new(), Vec::new()];
+    for car in vehicles.take(128) {
+        let side = usize::from(car.y < 0.);
+        let x = f64::from(car.y.abs());
+        if car.x.abs() <= 32. && car.yaw.cos() < -0.98 && (2.4..=7.5).contains(&x) && x <= half[side] + 2.4 {
+            rows[side].push((car.x, car.y.abs()));
+        }
+    }
+    for (width, row) in half.iter_mut().zip(rows) {
+        widen(width, &row, 7.);
+    }
+    half
+}
+
+/// Two separated observations of the same traffic lane.
+pub fn widen(width: &mut f64, row: &[(f32, f32)], span: f32) {
+    for &(at, x) in row {
+        if row.iter().any(|&(other, y)| (at - other).abs() >= span && (x - y).abs() < 0.8) {
+            *width = width.max(f64::from(x) + 1.55);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::velocity::test_track;
+
+    fn lanes(lanes: &[(bool, [f32; 2])]) -> Section {
+        Section::of(lanes.iter().copied()).unwrap()
+    }
+
+    /// Our lane and an oncoming one.
+    fn town() -> Section {
+        lanes(&[(true, [-1.8, 1.8]), (false, [-5.4, -1.8])])
+    }
+
+    const PATH: [[f32; 2]; 2] = [[0., 60.], [0., -60.]];
+
+    #[test]
+    fn aligns_split_streets_and_ignores_crossings_and_aliases() {
+        let mut survey = Survey::default();
+        survey.line(Vec2::new(-5.8, 30.), Vec2::new(-6.4, 0.), false, false);
+        assert!(survey.passes[CAR + 1].is_empty());
+        survey.line(Vec2::new(-7., -30.), Vec2::new(-6.4, 0.), false, false);
+        survey.line(Vec2::new(-20., 0.), Vec2::new(20., 0.), false, false);
+        let fit = survey.finish(town(), [5.4, 1.8], &PATH, 0.).unwrap().estimate;
+        assert!((fit.right - 4.6).abs() < 0.01 && (fit.yaw + 0.02).abs() < 0.001, "{fit:?}");
+        let mut survey = Survey::default();
+        survey.line(Vec2::new(-5., 30.), Vec2::new(-5., -30.), false, false);
+        survey.line(Vec2::new(3., 30.), Vec2::new(3., -30.), false, false);
+        assert!(survey.finish(town(), [5.4, 1.8], &PATH, 0.).is_none());
+    }
+
+    #[test]
+    fn a_divided_road_moves_only_as_far_as_the_lanes_require() {
+        let section = lanes(&[(true, [-1.8, 1.7]), (false, [1.7, 5.2])]);
+        let survey = || {
+            let mut s = Survey::default();
+            s.line(Vec2::new(5., 60.), Vec2::new(5., -60.), true, false);
+            s.line(Vec2::new(-4.8, -60.), Vec2::new(-4.8, 60.), true, false);
+            s
+        };
+        let fit = |held| survey().finish(section, [2.2, 5.2], &PATH, held).unwrap();
+        assert!((fit(0.).estimate.right + 3.3).abs() < 0.01 && !fit(0.).twoway);
+        // Our lane alone would fit too: a held correction in between stays.
+        assert!((fit(-4.).estimate.right + 4.).abs() < 0.01);
+        assert!((fit(-7.).estimate.right + 5.05).abs() < 0.01);
+    }
+
+    #[test]
+    fn follows_the_centreline_across_a_split() {
+        let mut survey = Survey::default();
+        // One line behind, the middle of the road. Ahead ours keeps right.
+        survey.line(Vec2::new(0., 60.), Vec2::new(0., -2.), false, false);
+        survey.line(Vec2::new(1.8, -2.), Vec2::new(1.8, -60.), true, false);
+        survey.line(Vec2::new(-1.8, -60.), Vec2::new(-1.8, -2.), true, false);
+        let fit = survey.finish(town(), [5.4, 1.8], &PATH, 0.).unwrap().estimate;
+        assert!((fit.right + 1.8).abs() < 0.05 && fit.yaw.abs() < 0.005, "{fit:?}");
+    }
+
+    #[test]
+    fn a_road_below_a_bridge_wins() {
+        let mut survey = Survey::default();
+        survey.line(Vec2::new(-1.8, 60.), Vec2::new(-1.8, -60.), false, false);
+        survey.line(Vec2::new(-3., 60.), Vec2::new(-3., -60.), false, true);
+        let fit = survey.finish(town(), [5.4, 1.8], &PATH, 0.).unwrap().estimate;
+        assert!(fit.right.abs() < 0.01);
+    }
+
+    #[test]
+    fn fits_offset_on_a_bend_without_extending_the_street() {
+        let path = [-20., -15., -10., -5., 0., 5., 10., 15., 20.].map(|z| [-0.018 * z * z, -z]);
+        let mapped = |[x, z]: [f32; 2]| Vec2::new(x - 6. - 0.02 * z, z);
+        let mut survey = Survey::default();
+        for pair in path.windows(2) {
+            survey.line(mapped(pair[0]), mapped(pair[1]), false, false);
+        }
+        let street = survey.finish(town(), [5.4, 1.8], &path, 0.).unwrap();
+        assert!((street.estimate.right - 4.2).abs() < 0.05, "{street:?}");
+        assert!((street.estimate.yaw - 0.02).abs() < 0.001);
+        assert!(street.straight < 15.);
+        let mut other = Survey::default();
+        other.line(Vec2::new(-7., 20.), Vec2::new(7., -20.), false, false);
+        assert!(other.finish(town(), [5.4, 1.8], &path, 0.).is_none());
+    }
+
+    #[test]
+    fn oncoming_queue_counts_but_parked_cars_do_not() {
+        let car = |x, y| test_track(1, 1, x, y, std::f32::consts::PI);
+        let width = [4.7, 2.25];
+        let parked = test_track(2, 1, 10., -5., 0.8);
+        assert_eq!(with_traffic(width, [car(1., 6.5), parked, car(12., 11.)].into_iter()), width);
+        let expanded = with_traffic(width, [car(1., 6.5), car(10., 6.3), parked].into_iter());
+        assert!((expanded[0] - 8.05).abs() < 0.01);
+        assert_eq!(expanded[1], width[1]);
+    }
+}

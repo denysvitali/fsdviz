@@ -1,0 +1,311 @@
+//! Fills [`Nearby`]: asks for the tiles around the car, decodes them one
+//! step per frame and hands renderers only what is near.
+use super::details::{Details, Nearby, Road};
+use super::mvt::{base, ground, segments};
+use super::tile::{around, TileId};
+use super::{Bytes, TileState};
+use crate::analysis::route::local_position;
+use std::rc::Rc;
+
+/// Detail is complete this far from the car, metres.
+const REACH: f64 = 400.;
+/// The car may drive this far before the cut is renewed.
+const DRIFT: f64 = 100.;
+/// Tiles are dropped this far beyond their use.
+const KEEP: f64 = 150.;
+/// Leaves fetch slots for streets and imagery.
+const PENDING: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theme {
+    Roads,
+    Base,
+}
+
+impl Theme {
+    fn zoom(self) -> u8 {
+        match self {
+            Theme::Roads => 14,
+            Theme::Base => 13,
+        }
+    }
+}
+
+/// One tile, decoded a layer at a time.
+struct Decoder {
+    bytes: Bytes,
+    step: usize,
+    /// Every road is read, roundabouts are next.
+    last: bool,
+    roads: Vec<Road>,
+    out: Details,
+}
+
+impl Decoder {
+    /// True once finished.
+    fn step(&mut self, theme: Theme, id: TileId) -> bool {
+        let step = self.step;
+        self.step += 1;
+        match theme {
+            Theme::Roads if self.last => {
+                segments::finish(std::mem::take(&mut self.roads), id.width_m() as f32, &mut self.out);
+                return true;
+            }
+            Theme::Roads => self.last = !segments::decode(&self.bytes, step, &mut self.roads),
+            Theme::Base => {
+                base::decode(&self.bytes, base::LAYERS[step], id, &mut self.out);
+                return self.step == base::LAYERS.len();
+            }
+        }
+        false
+    }
+}
+
+enum Data {
+    Waiting,
+    Decoding(Box<Decoder>),
+    /// The whole tile in tile units, and the part near the anchor in metres.
+    Ready(Box<Details>, Option<Rc<Details>>),
+    Empty,
+}
+
+struct Slot {
+    theme: Theme,
+    id: TileId,
+    data: Data,
+}
+
+#[derive(Default)]
+pub struct Loader {
+    slots: Vec<Slot>,
+    anchor: Option<(f64, f64)>,
+}
+
+fn wanted(lat: f64, lon: f64, radius: f64) -> Vec<(Theme, TileId)> {
+    let mut all: Vec<(usize, Theme, TileId)> = [Theme::Roads, Theme::Base].into_iter()
+        .flat_map(|t| around(lat, lon, radius, t.zoom(), 4).into_iter().enumerate().map(move |(i, id)| (i, t, id)))
+        .collect();
+    all.sort_by_key(|t| t.0);
+    all.into_iter().map(|(_, theme, id)| (theme, id)).collect()
+}
+
+impl Loader {
+    /// One frame's work around (lat, lon). True while more is waiting.
+    pub fn update(&mut self, (lat, lon): (f64, f64), out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
+        let want = wanted(lat, lon, REACH + DRIFT);
+        let keep = wanted(lat, lon, REACH + DRIFT + KEEP);
+        let mut changed = false;
+        self.slots.retain(|s| {
+            let kept = keep.contains(&(s.theme, s.id));
+            changed |= !kept && matches!(s.data, Data::Ready(..));
+            kept
+        });
+        for &(theme, id) in &want {
+            if !self.slots.iter().any(|s| (s.theme, s.id) == (theme, id)) {
+                self.slots.push(Slot { theme, id, data: Data::Waiting });
+            }
+        }
+        let order = |s: &Slot| want.iter().position(|w| *w == (s.theme, s.id)).unwrap_or(usize::MAX);
+        self.slots.sort_by_key(order);
+
+        let (mut pending, mut busy) = (0, false);
+        for s in self.slots.iter_mut().take(want.len()) {
+            if pending >= PENDING { break; }
+            if !matches!(s.data, Data::Waiting) { continue; }
+            match ask(s.theme, s.id) {
+                TileState::Ready(bytes) => {
+                    s.data = Data::Decoding(Box::new(Decoder { bytes, step: 0, last: false, roads: vec![], out: Details::default() }));
+                }
+                TileState::Missing => s.data = Data::Empty,
+                TileState::Pending => pending += 1,
+                TileState::Failed => {}
+            }
+        }
+        if let Some(s) = self.slots.iter_mut().find(|s| matches!(s.data, Data::Decoding(_))) {
+            busy = true;
+            if let Data::Decoding(d) = &mut s.data {
+                if d.step(s.theme, s.id) { s.data = Data::Ready(Box::new(std::mem::take(&mut d.out)), None); }
+            }
+        }
+
+        let moved = self.anchor.is_none_or(|a| {
+            let (east, north) = local_position(a, (lat, lon));
+            east.hypot(north) > DRIFT
+        });
+        if moved { self.anchor = Some((lat, lon)); }
+        for s in &mut self.slots {
+            if let Data::Ready(all, near) = &mut s.data {
+                if moved || near.is_none() {
+                    *near = Some(Rc::new(cut(all, s.id, (lat, lon))));
+                    changed = true;
+                }
+            }
+        }
+        if changed || out.tiles.is_empty() { self.publish(out); }
+        busy
+    }
+
+    fn publish(&self, out: &mut Nearby) {
+        let empty = out.tiles.is_empty();
+        out.tiles.clear();
+        out.tiles.extend(self.slots.iter().filter_map(|s| match &s.data {
+            Data::Ready(_, Some(near)) => Some((s.id, near.clone())),
+            _ => None,
+        }));
+        if !(empty && out.tiles.is_empty()) { out.revision += 1; }
+    }
+}
+
+/// The square around the car, in tile units.
+struct Window {
+    lo: [f32; 2],
+    hi: [f32; 2],
+}
+
+impl Window {
+    fn new(id: TileId, (lat, lon): (f64, f64)) -> Self {
+        let (x, y) = super::tile::mercator(lat, lon, id.z);
+        let (u, v) = (x - f64::from(id.x), y - f64::from(id.y));
+        let r = (REACH + DRIFT) / id.width_m();
+        Window { lo: [(u - r) as f32, (v - r) as f32], hi: [(u + r) as f32, (v + r) as f32] }
+    }
+
+    fn holds(&self, p: [f32; 2]) -> bool {
+        (0..2).all(|i| (self.lo[i]..=self.hi[i]).contains(&p[i]))
+    }
+
+    /// Whether the points' bounding box reaches the window.
+    fn touches(&self, points: &[[f32; 2]]) -> bool {
+        (0..2).all(|i| points.iter().any(|p| p[i] <= self.hi[i]) && points.iter().any(|p| p[i] >= self.lo[i]))
+    }
+
+    /// The runs of a line that reach the window, whole segments only.
+    fn runs<'a>(&'a self, line: &'a [[f32; 2]]) -> impl Iterator<Item = &'a [[f32; 2]]> + 'a {
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            while start + 1 < line.len() && !self.touches(&line[start..start + 2]) { start += 1; }
+            if start + 1 >= line.len() { return None; }
+            let first = start;
+            while start + 1 < line.len() && self.touches(&line[start..start + 2]) { start += 1; }
+            Some(&line[first..=start])
+        })
+    }
+}
+
+fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
+    let w = Window::new(id, car);
+    let place = |p: [f32; 2]| {
+        let (east, north) = id.local(f64::from(p[0]), f64::from(p[1]));
+        [east as f32, north as f32]
+    };
+    let line = |l: &[[f32; 2]]| l.iter().map(|&p| place(p)).collect::<Vec<_>>();
+    let mut out = Details::default();
+    out.trees.extend(all.trees.iter().filter(|t| w.holds(t.at)).map(|t| super::details::Tree { at: place(t.at), ..*t }));
+    out.lamps.extend(all.lamps.iter().filter(|p| w.holds(**p)).map(|&p| place(p)));
+    out.crossings.extend(all.crossings.iter().filter(|c| w.holds(c.at)).map(|c| super::details::Crossing { at: place(c.at), ..*c }));
+    for (fence, l) in &all.barriers {
+        out.barriers.extend(w.runs(l).map(|l| (*fence, line(l))));
+    }
+    for road in &all.roads {
+        out.roads.extend(w.runs(&road.line).map(|l| Road { line: line(l), ..*road }));
+    }
+    for patch in &all.land.patches {
+        let rings = &all.land.rings[patch.rings.clone()];
+        if !rings.first().is_some_and(|r| w.touches(&all.land.points[r.clone()])) { continue; }
+        let start = out.land.rings.len();
+        for ring in rings {
+            let first = out.land.points.len();
+            out.land.points.extend(all.land.points[ring.clone()].iter().map(|&p| place(p)));
+            out.land.rings.push(first..out.land.points.len());
+        }
+        out.land.patches.push(ground::Patch { rings: start..out.land.rings.len(), surface: patch.surface });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::details::Class;
+    use super::*;
+
+    /// Cut from Overture 2026-12-16.0 in Lucerne, provenance dropped.
+    /// © OpenStreetMap contributors (ODbL).
+    const BASE: &[u8] = include_bytes!("testdata/base-13-4285-2879.pbf");
+    const ROADS: &[u8] = include_bytes!("testdata/transportation-14-8570-5759.pbf");
+
+    fn at(lat: f64, lon: f64) -> (f64, f64) {
+        (lat.to_radians(), lon.to_radians())
+    }
+
+    fn answer(theme: Theme, id: TileId) -> TileState {
+        match (theme, id.x, id.y) {
+            (Theme::Base, 4285, 2879) => TileState::Ready(BASE.into()),
+            (Theme::Roads, 8570, 5759) => TileState::Ready(ROADS.into()),
+            _ => TileState::Missing,
+        }
+    }
+
+    #[test]
+    fn real_tiles_fill_the_surroundings_a_step_per_frame() {
+        let (mut loader, mut near) = (Loader::default(), Nearby::default());
+        let car = at(47.0457, 8.309);
+        let frames = (1..20).find(|_| !loader.update(car, &mut near, answer)).unwrap();
+        assert!((5..12).contains(&frames), "{frames}");
+        assert_eq!(near.tiles.len(), 2);
+        let sum = |f: fn(&Details) -> usize| near.tiles.iter().map(|(_, d)| f(d)).sum::<usize>();
+        assert!(sum(|d| d.trees.len()) > 10 && sum(|d| d.lamps.len()) > 5);
+        assert!(sum(|d| d.crossings.iter().filter(|c| c.zebra && c.yellow).count()) > 0);
+        assert!(sum(|d| d.roads.iter().filter(|r| r.class == Class::Secondary && r.oneway).count()) > 0);
+        assert!(sum(|d| d.roads.iter().filter(|r| r.roundabout).count()) > 0);
+        assert!(sum(|d| d.land.patches.len()) > 0);
+        // Everything lies where the car is, in metres from the tile's centre.
+        for (id, d) in &near.tiles {
+            let here = local_position(id.center(), car);
+            for p in d.trees.iter().map(|t| t.at).chain(d.lamps.iter().copied()) {
+                assert!((f64::from(p[0]) - here.0).hypot(f64::from(p[1]) - here.1) < 750.);
+            }
+        }
+        let revision = near.revision;
+        assert!(!loader.update(car, &mut near, answer));
+        assert_eq!(near.revision, revision, "a parked car changes nothing");
+        // Far away both are dropped, and consumers hear of it.
+        loader.update(at(46.0, 7.0), &mut near, |_, _| TileState::Pending);
+        assert!(near.tiles.is_empty() && near.revision != revision);
+    }
+
+    #[test]
+    fn at_most_two_tiles_load_at_once() {
+        let mut asked = vec![];
+        // A corner shared by four tiles of either theme.
+        let corner = TileId { z: 13, x: 4285, y: 2879 }.lat_lon(0., 0.);
+        Loader::default().update(corner, &mut Nearby::default(), |theme, id| {
+            asked.push((theme, id));
+            TileState::Pending
+        });
+        assert_eq!(asked.iter().map(|a| a.0).collect::<Vec<_>>(), [Theme::Roads, Theme::Base]);
+    }
+
+    #[test]
+    fn corrupt_tiles_end_empty_without_panicking() {
+        for (theme, tile, id) in [(Theme::Base, BASE, TileId { z: 13, x: 4285, y: 2879 }), (Theme::Roads, ROADS, TileId { z: 14, x: 8570, y: 5759 })] {
+            for i in 0..200 {
+                let mut bytes = tile.to_vec();
+                for k in 0..4 {
+                    let at = (i * 7919 + k * 104_729) % bytes.len();
+                    bytes[at] ^= (1 + i + k) as u8;
+                }
+                let mut d = Decoder { bytes: bytes.into(), step: 0, last: false, roads: vec![], out: Details::default() };
+                while !d.step(theme, id) {}
+                cut(&d.out, id, id.center());
+            }
+        }
+    }
+
+    #[test]
+    fn long_lines_keep_only_the_runs_near_the_car() {
+        let w = Window { lo: [0.4; 2], hi: [0.6; 2] };
+        let line = [[0., 0.5], [0.1, 0.5], [0.5, 0.5], [0.9, 0.5], [0.9, 0.9], [0.5, 0.9], [0.5, 0.55]];
+        let runs: Vec<_> = w.runs(&line).map(<[_]>::len).collect();
+        assert_eq!(runs, [3, 2]);
+    }
+}

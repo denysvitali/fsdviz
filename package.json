@@ -1,0 +1,24 @@
+{
+  "name": "fsdviz",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "node scripts/wasm.mjs",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "models": "node scripts/models.mjs",
+    "demo": "node scripts/zurich.mjs",
+    "check:private": "node scripts/check-private.mjs"
+  },
+  "dependencies": {
+    "pmtiles": "^4.5.0"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

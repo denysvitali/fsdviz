@@ -1,0 +1,11 @@
+node_modules/
+/dist/
+# Recordings hold locations. Only the synthetic ones are tracked.
+*.fsdv2
+*.fsdlog
+!/public/examples/zurich.fsdv2
+!/viewer/testdata/speed.fsdv2
+# Car models are proprietary. Only scripts/models.mjs output is tracked.
+*.glb
+!/assets/models/*.glb
+.env*

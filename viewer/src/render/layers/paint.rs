@@ -1,0 +1,523 @@
+//! Road paint (port of scene.ts `paintLayer`): one slot for the front pair
+//! of scans and one for the rear pair. A slot draws the lines of the scan
+//! nearer in the blend (or the live packet), dash-clipped by world
+//! position, coloured by country (`road_paint`), Swiss cycle lanes inferred
+//! from the scan's kerb raster, plus the inferred crossing stripes. Each
+//! end shifts sideways toward the matching line of the other scan, scaled
+//! by the blend weight, so blending never shows two ghosts. The front slot
+//! hides behind 12 m once the rear slot shows (one set of stripes at the
+//! handoff). The rear slot's ends shift onto the front slot's matching
+//! lines at the seam, easing back to their own scan 12 m further back, so
+//! a line stays continuous where two registrations disagree. Geometry
+//! stays in the scan's frame; `place` registers it.
+//!
+//! Replay's map view draws fitted curves instead of the raw trace
+//! (`LanePaint`): several scans pooled, smoothed, with steady dashes.
+use super::env_gpu::{Binding, Kit, Pipe};
+use crate::analysis::crossings::{Crossings, Stripe};
+use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
+use crate::analysis::pose::{relative, PoseSample, Relative};
+use crate::analysis::road_paint::PaintRules;
+use crate::analysis::terrain::{unpack_channel, Key, ScanAverages, ScanChannel, Timeline, COUNT};
+use crate::log::model::Log;
+use crate::render::light::linear;
+use bytemuck::{Pod, Zeroable};
+use std::rc::Rc;
+
+/// `Flat` in paint.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct FlatUniform {
+    pub place: [f32; 4],
+    pub paint: [f32; 4],
+    pub pose: [f32; 4],
+    pub mode: [f32; 4],
+    pub parking: [f32; 4],
+}
+
+impl FlatUniform {
+    pub fn place(r: Relative) -> [f32; 4] {
+        let n = r.c.hypot(r.s).max(1e-9);
+        [(r.c / n) as f32, (r.s / n) as f32, r.dx as f32, r.dz as f32]
+    }
+}
+
+/// A vertex buffer rewritten in place, grown in powers of two up to `cap`.
+pub struct Dynamic {
+    buffer: Option<wgpu::Buffer>,
+    label: &'static str,
+    cap: usize,
+    pub count: u32,
+}
+
+impl Dynamic {
+    pub fn new(label: &'static str, cap: usize) -> Dynamic {
+        Dynamic { buffer: None, label, cap, count: 0 }
+    }
+
+    /// Uploads `data` (truncated to the cap, as scene.ts's `triangles`).
+    pub fn write<T: Pod>(&mut self, kit: &Kit, data: &[T]) {
+        let n = data.len().min(self.cap);
+        let n = n - n % 3;
+        self.count = n as u32;
+        if n == 0 {
+            return;
+        }
+        let bytes = (n * size_of::<T>()) as u64;
+        if self.buffer.as_ref().is_none_or(|b| b.size() < bytes) {
+            let size = (bytes.next_power_of_two()).min((self.cap * size_of::<T>()) as u64).max(bytes);
+            self.buffer = Some(kit.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(self.label),
+                size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let Some(b) = &self.buffer {
+            kit.queue.write_buffer(b, 0, bytemuck::cast_slice(&data[..n]));
+        }
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let (Some(b), true) = (&self.buffer, self.count > 0) {
+            pass.set_vertex_buffer(0, b.slice(..));
+            pass.draw(0..self.count, 0..1);
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, |b| b.size())
+    }
+}
+
+/// Bind the real vertex layout and material before capture. A degenerate
+/// triangle exercises the EGL driver without creating road observations.
+#[cfg(feature = "native")]
+pub(super) fn warm_flat<T: Pod>(kit: &Kit, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, group: &wgpu::BindGroup) {
+    let vertices = kit.vertices("warm", &[T::zeroed(); 3]);
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(1, group, &[]);
+    pass.set_vertex_buffer(0, vertices.slice(..));
+    pass.draw(0..3, 0..1);
+}
+
+/// Blended, double sided, no depth writes (three.js transparent meshes).
+pub fn flat_pipeline(
+    kit: &Kit,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::BindGroupLayout,
+    label: &'static str,
+    stage: (&'static str, &'static str),
+    buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+) -> wgpu::RenderPipeline {
+    kit.pipeline(&Pipe {
+        label,
+        module,
+        vs: stage.0,
+        fs: stage.1,
+        buffers,
+        layout,
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        cull: None,
+        depth_write: false,
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct PaintVertex {
+    position: [f32; 3],
+    // Lateral correction (XZ), then the opacity lost at the scan handoff.
+    shift: [f32; 3],
+    color: [f32; 3],
+    // Offset from line centre and signed side. Zero for filled shapes.
+    edge: [f32; 3],
+    ink: [u8; 4],
+    // Shift (XZ) onto the front slot's line at the seam, then 1 if matched.
+    seam: [f32; 3],
+}
+
+const PAINT_ATTRIBUTES: [wgpu::VertexAttribute; 6] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Unorm8x4, 5 => Float32x3];
+/// scene.ts `triangles(180000, "paint")`.
+const PAINT_CAP: usize = 180_000;
+const QUAD: [usize; 6] = [0, 1, 2, 2, 1, 3];
+
+pub(super) const GRAPHITE: u32 = 0x53637a;
+
+fn graphite(alpha: u8) -> [u8; 4] {
+    (GRAPHITE << 8 | u32::from(alpha)).to_be_bytes()
+}
+
+fn quad(out: &mut Vec<PaintVertex>, s: &Stroke, join: [Option<f64>; 2]) {
+    let (color, ink) = colors(s.paint);
+    for k in QUAD {
+        let end = k / 2;
+        let p = [s.a, s.b][end];
+        let d = s.shift[end];
+        let [nx, nz] = s.normals[end];
+        let seam = join[end].map_or([0.; 3], |j| [(nx * j) as f32, (nz * j) as f32, 1.]);
+        let cross = if k % 2 == 1 { -0.5 } else { 0.5 } * s.width;
+        out.push(PaintVertex {
+            position: [(p[0] + nx * cross) as f32, 0.013, (p[1] + nz * cross) as f32],
+            shift: [(nx * d) as f32, (nz * d) as f32, s.fade[end] as f32],
+            color,
+            edge: [(nx * cross) as f32, (nz * cross) as f32, cross.signum() as f32],
+            ink: [ink[0], ink[1], ink[2], (f64::from(ink[3]) * s.alpha[end]).round() as u8],
+            seam,
+        });
+    }
+}
+
+fn bar(out: &mut Vec<PaintVertex>, stripe: &Stripe, rules: PaintRules) {
+    let (color, ink) = colors(if rules.yellow_crossings { Paint::CrossingYellow } else { Paint::White });
+    let c = stripe.corners();
+    for k in QUAD {
+        out.push(PaintVertex { position: [c[k][0] as f32, 0.018, c[k][1] as f32], shift: [0.; 3], color, edge: [0.; 3], ink, seam: [0.; 3] });
+    }
+}
+
+fn colors(paint: Paint) -> ([f32; 3], [u8; 4]) {
+    let ink = match paint {
+        Paint::White => graphite(255),
+        Paint::Yellow | Paint::CrossingYellow => [223, 144, 6, 255],
+    };
+    (linear(paint.hex()).to_array(), ink)
+}
+
+/// The shared pieces of both slots.
+pub struct PaintGpu {
+    kit: Kit,
+    module: wgpu::ShaderModule,
+    layout: wgpu::BindGroupLayout,
+    pipeline: wgpu::RenderPipeline,
+    pub sampler: wgpu::Sampler,
+}
+
+impl PaintGpu {
+    pub fn new(kit: &Kit) -> PaintGpu {
+        let module = kit.module("paint", include_str!("../shaders/paint.wgsl"));
+        let layout = kit.layout("paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
+        let pipeline = Self::build(kit, &module, &layout);
+        let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("paint tile"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        PaintGpu { kit: kit.clone(), module, layout, pipeline, sampler }
+    }
+
+    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        let buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: size_of::<PaintVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &PAINT_ATTRIBUTES,
+        })];
+        flat_pipeline(kit, module, layout, "paint", ("vs_paint", "fs_paint"), &buffers)
+    }
+
+    pub fn retarget(&mut self, kit: &Kit) {
+        self.kit = kit.clone();
+        self.pipeline = Self::build(kit, &self.module, &self.layout);
+    }
+}
+
+/// What a slot reads besides its own state.
+pub struct PaintSource<'a> {
+    pub log: &'a Log,
+    pub tl: &'a Timeline,
+    pub averages: &'a mut ScanAverages,
+    pub crossings: &'a mut Crossings,
+    pub rules: PaintRules,
+    /// Raster-sized scratch.
+    pub scratch: &'a mut Vec<u8>,
+    /// The scan the front slot draws, for the rear slot to join at the seam.
+    pub seam: Option<&'a Key>,
+}
+
+/// Version of a laid road with the lanes and crossings toggles, and the
+/// frame it was drawn in.
+#[cfg(target_arch = "wasm32")]
+type LaidPaint = (([u32; 2], bool, bool), PoseSample);
+
+/// One paint slot (front or rear pair).
+pub struct PaintSlot {
+    uniform: wgpu::Buffer,
+    group: Option<(u32, wgpu::BindGroup)>,
+    vertices: Dynamic,
+    /// (live or scan packet, crossing, matched, and seam keys) last drawn.
+    drawn: Option<[Option<u32>; 4]>,
+    /// The version of the laid road drawn instead.
+    #[cfg(target_arch = "wasm32")]
+    laid: Option<LaidPaint>,
+    /// Whether that road comes from lanes rather than scans.
+    #[cfg(target_arch = "wasm32")]
+    estimated: bool,
+    lane_packet: Option<(usize, bool, Option<u64>)>,
+    point_packet: Option<usize>,
+    traced: Vec<(u32, Rc<Vec<Line>>)>,
+    pub visible: bool,
+    pub uniform_value: FlatUniform,
+}
+
+impl PaintSlot {
+    pub fn new(kit: &Kit) -> PaintSlot {
+        PaintSlot {
+            uniform: kit.uniform("paint", &FlatUniform::default()),
+            group: None,
+            vertices: Dynamic::new("paint", PAINT_CAP),
+            drawn: None,
+            #[cfg(target_arch = "wasm32")]
+            laid: None,
+            #[cfg(target_arch = "wasm32")]
+            estimated: false,
+            lane_packet: None,
+            point_packet: None,
+            traced: vec![],
+            visible: false,
+            uniform_value: FlatUniform::default(),
+        }
+    }
+
+    fn forget_laid(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        { self.laid = None; }
+    }
+
+    pub fn reset_history(&mut self) {
+        self.forget_laid();
+        self.drawn = None;
+        self.lane_packet = None;
+        self.point_packet = None;
+        self.traced.clear();
+    }
+
+    /// Lines of one points packet, kept for the bracketing scans only.
+    fn trace(&mut self, log: &Log, packet: u32) -> Rc<Vec<Line>> {
+        if let Some((_, lines)) = self.traced.iter().find(|(p, _)| *p == packet) {
+            return lines.clone();
+        }
+        let lines = Rc::new(trace_packet(&log.points, packet as usize));
+        self.traced.push((packet, lines.clone()));
+        lines
+    }
+
+    /// scene.ts `paintLayer.update`: `points` is the packet whose lines to
+    /// draw (in the frame of `origin`), `other` the neighbouring scan to
+    /// match, `key` the scan whose crossings to draw. Returns whether the
+    /// geometry changed.
+    pub fn update(
+        &mut self,
+        kit: &Kit,
+        src: PaintSource<'_>,
+        points: Option<u32>,
+        origin: Option<PoseSample>,
+        other: Option<&Key>,
+        key: Option<&Key>,
+    ) -> bool {
+        let seam_key = src.seam.filter(|_| origin.is_some() && points.is_some());
+        let signature = [points, key.map(|k| k.id), other.map(|k| k.id), seam_key.map(|k| k.id)];
+        if self.drawn == Some(signature) {
+            return false;
+        }
+        self.forget_laid();
+        self.lane_packet = None;
+        self.point_packet = None;
+        self.drawn = Some(signature);
+        let PaintSource { log, tl, averages, crossings, rules, scratch, .. } = src;
+        let key_scan = key.map(|k| *tl.scan(k));
+        // The lane toggle must not change the inferred crosswalk geometry.
+        let boundaries = points.or(key_scan.and_then(|s| s.points));
+        let other_points = other.and_then(|k| tl.scan(k).points);
+        let seam_points = seam_key.and_then(|k| tl.scan(k).points);
+        self.traced.retain(|(p, _)| Some(*p) == boundaries || Some(*p) == other_points || Some(*p) == seam_points);
+        let lines = boundaries.map_or_else(|| Rc::new(vec![]), |p| self.trace(log, p));
+        scratch.resize(COUNT, 0);
+        let mut out: Vec<PaintVertex> = vec![];
+        // The lines can be the live packet's (car frame at `origin`);
+        // register them into the scan whose kerb raster is sampled.
+        let own = key_scan.is_some_and(|s| boundaries.is_some() && boundaries == s.points);
+        let time = key.map(|k| k.time).or_else(|| origin.map(|p| p.time));
+        let motorway = rules.yellow_cycle_lanes && time.and_then(|t| log.speed.sample(t)).is_some_and(|&v| v >= 70.0);
+        let mut cycle = None;
+        if let (true, Some(scan), Some(_)) = (rules.yellow_cycle_lanes && !motorway, key_scan, points) {
+            let raster = log.raster.value(scan.raster as usize);
+            let registered = own || (origin.is_some() && scan.pose.is_some());
+            if raster.area.is_some() && registered && unpack_channel(log, scan.raster as usize, ScanChannel::Area, scratch) == Ok(true) {
+                let to_raster = (!own).then(|| relative(origin.as_ref(), scan.pose.as_ref()));
+                cycle = Some(cycle_lanes(&lines, scratch, to_raster));
+            }
+        }
+        if let (Some(k), Some(scan)) = (key, key_scan) {
+            if log.raster.value(scan.raster as usize).feature.is_some() && averages.read(ScanChannel::Feature, log, tl, k, scratch).is_ok() {
+                for stripe in crossings.stripes(scratch, &lines) {
+                    bar(&mut out, &stripe, rules);
+                }
+            }
+        }
+        let matcher = other.and_then(|o| {
+            let p = tl.scan(o).points?;
+            let lines = self.trace(log, p);
+            Some(LineMatch::new(&lines, relative(tl.scan(o).pose.as_ref(), origin.as_ref())))
+        });
+        // The front slot's lines in this frame (single-colour paint
+        // matches across APE's colour classes, which flip between scans).
+        let joint = seam_key.and_then(|k| {
+            let scan = tl.scan(k);
+            let p = scan.points.filter(|&p| Some(p) != points)?;
+            let lines = self.trace(log, p);
+            Some(LineMatch::new(&lines, relative(scan.pose.as_ref(), origin.as_ref())).reach(SEAM_REACH).any_colour(!rules.yellow_lines))
+        });
+        if points.is_some() {
+            let meters = origin.map_or(0.0, |o| o.meters);
+            let strokes = strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live);
+            let joins = joint.as_ref().map_or_else(|| vec![[None; 2]; strokes.len()], |j| seams(&strokes, j));
+            for (s, join) in strokes.iter().zip(joins) {
+                quad(&mut out, s, join);
+            }
+        }
+        self.vertices.write(kit, &out);
+        true
+    }
+
+    /// The recording's laid road around `pose`. Returns the frame it is
+    /// drawn in and whether the geometry changed.
+    #[cfg(target_arch = "wasm32")]
+    pub fn laid(&mut self, kit: &Kit, laid: &super::laid::Laid, pose: &PoseSample, rules: PaintRules, [lanes, crossings]: [bool; 2]) -> Option<(PoseSample, bool)> {
+        let revision = laid.revision(pose)?;
+        let key = (revision, lanes, crossings);
+        if let Some((_, origin)) = self.laid.filter(|&(k, _)| k == key) {
+            return Some((origin, false));
+        }
+        self.reset_history();
+        let (origin, strokes, stripes) = laid.paint(pose)?;
+        self.laid = Some((key, origin));
+        self.estimated = laid.estimated();
+        let mut out = vec![];
+        for stripe in stripes.iter().filter(|_| crossings) {
+            bar(&mut out, stripe, rules);
+        }
+        for stroke in strokes.iter().filter(|_| lanes) {
+            quad(&mut out, stroke, [None; 2]);
+        }
+        self.vertices.write(kit, &out);
+        Some((origin, true))
+    }
+
+    /// Unconnected BEV samples in their packet's car frame (forward/left cm).
+    pub fn points(&mut self, kit: &Kit, log: &Log, packet: usize) -> bool {
+        if self.point_packet == Some(packet) {
+            return false;
+        }
+        self.forget_laid();
+        self.drawn = None;
+        self.lane_packet = None;
+        self.point_packet = Some(packet);
+        let mut out = vec![];
+        let color = linear(0x69e1ed).to_array();
+        for group in log.points.packets.items(packet) {
+            for p in log.points.points(group) {
+                if out.len() + 6 > PAINT_CAP {
+                    break;
+                }
+                let (x, z) = (-f32::from(p.y) * 0.01, -f32::from(p.x) * 0.01);
+                for k in QUAD {
+                    let dx = if k % 2 == 0 { -0.055 } else { 0.055 };
+                    let dz = if k < 2 { -0.055 } else { 0.055 };
+                    out.push(PaintVertex { position: [x + dx, 0.018, z + dz], shift: [0.; 3], color, edge: [0.; 3], ink: [0, 127, 159, 255], seam: [0.; 3] });
+                }
+            }
+        }
+        self.vertices.write(kit, &out);
+        true
+    }
+
+    pub fn lanes(&mut self, kit: &Kit, log: &Log, packet: usize, meters: f64, all: bool, section: Option<&crate::analysis::world::Section>) -> bool {
+        let key = (packet, all, section.map(|s| s.revision));
+        if self.lane_packet == Some(key) {
+            return false;
+        }
+        self.forget_laid();
+        self.drawn = None;
+        self.point_packet = None;
+        self.lane_packet = Some(key);
+        let mut out = vec![];
+        let color = linear(0xe4e8ed).to_array();
+        let mut emit = |a: [f64; 2], b: [f64; 2], confidence: f64| {
+            let (x, z) = (b[0] - a[0], b[1] - a[1]);
+            let radius = 0.06 / x.hypot(z).max(0.001);
+            for k in QUAD {
+                let p = if k < 2 { a } else { b };
+                let d = if k % 2 == 1 { radius } else { -radius };
+                out.push(PaintVertex {
+                    position: [(p[0] - z * d) as f32, 0.013, (p[1] + x * d) as f32],
+                    shift: [0.0; 3],
+                    color,
+                    edge: [(-z * d) as f32, (x * d) as f32, d.signum() as f32],
+                    ink: graphite((115. + 140. * confidence) as u8),
+                    seam: [0.; 3],
+                });
+            }
+        };
+        if let Some(s) = section {
+            super::lane_road::markings(s, emit);
+        } else {
+            super::lane_road::boundaries(log, packet, meters, all, |a, b| emit(a, b, 1.));
+        }
+        self.vertices.write(kit, &out);
+        true
+    }
+
+    pub fn estimated(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self.laid.is_some() {
+            return self.estimated;
+        }
+        self.lane_packet.is_some_and(|(_, _, key)| key.is_some())
+    }
+
+    pub fn write_uniform(&self, kit: &Kit) {
+        kit.write(&self.uniform, &self.uniform_value);
+    }
+
+    pub fn bind(&mut self, gpu: &PaintGpu, asphalt: &wgpu::TextureView, version: u32) {
+        if self.group.as_ref().is_some_and(|(v, _)| *v == version) {
+            return;
+        }
+        let group = gpu.kit.group(
+            "paint",
+            &gpu.layout,
+            &[(8, self.uniform.as_entire_binding()), (9, wgpu::BindingResource::TextureView(asphalt)), (10, wgpu::BindingResource::Sampler(&gpu.sampler))],
+        );
+        self.group = Some((version, group));
+    }
+
+    pub fn count(&self) -> u32 {
+        self.vertices.count
+    }
+
+    #[cfg(feature = "native")]
+    pub fn warm(&self, gpu: &PaintGpu, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some((_, group)) = &self.group {
+            warm_flat::<PaintVertex>(&gpu.kit, pass, &gpu.pipeline, group);
+        }
+    }
+
+    pub fn draw(&self, gpu: &PaintGpu, pass: &mut wgpu::RenderPass<'_>) {
+        let Some((_, group)) = &self.group else { return };
+        if !self.visible || self.vertices.count == 0 {
+            return;
+        }
+        pass.set_pipeline(&gpu.pipeline);
+        pass.set_bind_group(1, group, &[]);
+        self.vertices.draw(pass);
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.vertices.bytes()
+    }
+}

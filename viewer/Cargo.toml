@@ -1,0 +1,80 @@
+[package]
+name = "fsd-viewer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+publish = false
+description = "FSD replay viewer: log decoding, analysis, wgpu renderer and Leptos UI, built to WebAssembly"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Pure core (log, analysis): no web dependencies, so `cargo test` runs natively.
+[dependencies]
+glam = { version = "0.34", default-features = false, features = ["std", "f64", "bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive", "min_const_generics", "extern_crate_alloc"] }
+# GLB scene graph for the vehicle models (render/glb.rs); no image or URI loaders.
+gltf = { version = "1.4", default-features = false, features = ["names", "extras", "KHR_materials_unlit"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std"] }
+# Roof polygons with courtyards (render/layers/buildings_mesh.rs).
+earcut = "0.4"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bincode = "2.0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+# On-car AP pane. The Go controller owns the window, gear checks and capture.
+[[bin]]
+name = "fsd-apviz"
+path = "src/apviz.rs"
+required-features = ["native"]
+
+[features]
+native = ["dep:crc32fast", "dep:wgpu", "dep:pollster", "dep:image", "dep:raw-window-handle", "dep:x11rb"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crc32fast = { version = "1.5", optional = true }
+wgpu = { version = "31", optional = true, default-features = false, features = ["std", "gles", "wgsl", "counters"] }
+pollster = { version = "0.4", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }
+raw-window-handle = { version = "0.6", optional = true }
+x11rb = { version = "0.13", optional = true }
+
+# Browser layers (web, render, ui). wasm-bindgen must equal the CLI pinned in ../mise.toml.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+  "ExtDisjointTimerQuery", "WebGl2RenderingContext", "WebGlQuery",
+  "Storage", "Window", "MediaQueryList", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "HtmlInputElement", "Blob", "File", "FileList",
+  "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamByobReader", "console", "Performance",
+  "BlobPropertyBag", "ImageBitmap", "ImageBitmapOptions", "PremultiplyAlpha", "ColorSpaceConversion", "Response",
+  "EventTarget", "Event", "MouseEvent", "PointerEvent", "WheelEvent", "AddEventListenerOptions", "CssStyleDeclaration",
+  "KeyboardEvent", "DragEvent", "DataTransfer", "DomRect", "HtmlAnchorElement", "HtmlVideoElement", "HtmlMediaElement", "Url",
+  "CanvasRenderingContext2d", "CanvasGradient", "ImageData", "TextMetrics", "ContextAttributes2d",
+  "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamTrack", "CanvasCaptureMediaStreamTrack", "BlobEvent",
+  "RecordingState", "RequestInit", "RequestCache", "Headers",
+  "Cache", "CacheStorage", "RequestMode", "RequestCredentials", "ReferrerPolicy", "Location", "Navigator",
+] }
+wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
+leptos = { version = "0.8", features = ["csr"] }
+console_error_panic_hook = "0.1"
+
+# scripts/wasm.mjs builds only the cdylib. Cargo skips LTO while an rlib is
+# built too, and real fat LTO needs 2.4 GB for 2 % less: CI runners have 2 GiB.
+# Not "s": it leaves the per-pixel loops half inlined, and saves only 0.4 MB
+# of 5.3 MB compressed.
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 1
+panic = "abort"
+
+# The on-car renderer.
+[profile.apviz]
+inherits = "release"
+strip = true
+lto = "thin"
+codegen-units = 8

@@ -1,0 +1,63 @@
+// Lamp halos and pools of light on the road
+// (render/layers/glow.rs), screen blended over the opaque scene.
+
+struct Glow {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) light: vec3f,
+    @location(2) @interpolate(flat) shape: f32,
+    @location(3) road: vec2f, // metres right of and ahead of a low beam
+}
+
+@vertex
+fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) light: vec4f, @location(2) aim: vec4f) -> Glow {
+    let corner = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u)[i];
+    let uv = vec2f(f32(corner & 1u), f32(corner >> 1u)) * 2. - 1.;
+    let eye = frame.camera.xyz;
+    let ray = at.xyz - eye;
+    let distance = max(length(ray), 0.5);
+    let toward = -ray / distance;
+    // Lenses throw most light ahead and a little to the side.
+    let faced = smoothstep(-0.05, 0.75, dot(vec3f(aim.x, 0., aim.y), toward));
+    var strength = mix(1., faced, aim.w * step(0.01, length(aim.xy))) * (1. - 0.85 * haze(at.xyz));
+    var p: vec3f;
+    var road = vec2f(0.);
+    if (at.w < 0.5) {
+        // Never smaller than a few pixels, dimmer instead.
+        let size = max(light.w, distance * 0.0085);
+        let right = normalize(cross(vec3f(0., 1., 0.), toward));
+        p = at.xyz + toward * 0.45 + (right * uv.x + cross(toward, right) * uv.y) * size;
+    } else {
+        let forward = aim.xy;
+        let start = select(0.46, 0.5, at.w > 1.5);
+        // A follower's beam would flood the view from under the camera.
+        strength *= mix(0.3, 1., smoothstep(8., 30., distance));
+        road = vec2f(uv.x * light.w, (uv.y * 0.5 + 0.5) * aim.z);
+        let q = at.xz + forward * ((uv.y * 0.5 + start) * aim.z) + vec2f(-forward.y, forward.x) * (uv.x * light.w);
+        p = vec3f(q.x, 0.03, q.y);
+    }
+    var clip = frame.view_proj * vec4f(p, 1.);
+    clip.z -= 3e-5 * clip.w;
+    return Glow(clip, uv, light.rgb * strength, at.w, road);
+}
+
+@fragment
+fn fs_glow(in: Glow) -> @location(0) vec4f {
+    var v: f32;
+    if (in.shape < 0.5) {
+        let r = length(in.uv);
+        let edge = saturate(1. - r);
+        v = (exp2(-18. * r * r) * 1.7 + 0.30 * edge * edge) * edge;
+    } else if (in.shape > 1.5) {
+        // The recording car's beam, shortened to the quad.
+        let side = 1. - in.uv.x * in.uv.x;
+        v = low_beam(in.road.x, in.road.y * 1.55) * side * side * (1. - smoothstep(0.4, 1., in.uv.y));
+    } else {
+        // Widens ahead of the lamp and fades to nothing at the quad's edge.
+        let t = in.uv.y * 0.5 + 0.5;
+        let w = in.uv.x / mix(0.34, 1., t);
+        let cone = saturate(1. - w * w);
+        v = cone * cone * smoothstep(0., 0.16, t) * (1. - t) * (1. - t) * 1.9;
+    }
+    return vec4f(finish(in.light * v), 0.);
+}

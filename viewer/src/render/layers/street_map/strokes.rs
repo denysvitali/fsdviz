@@ -1,0 +1,521 @@
+//! Paint of mapped roads (docs/scenery.md): centre, lane and edge
+//! lines, give-way and stop lines, zebras. Everything is a stroke, so one
+//! shader filters it all. Lines never cross another road's surface.
+use super::network::{cell, exits, turn, Cell, Nodes, Ring, Way};
+use crate::scenery::details::{Class, Crossing};
+use bytemuck::{Pod, Zeroable};
+use glam::Vec2;
+use std::collections::HashMap;
+
+/// Per tile, 72 bytes each.
+pub const MAX_STROKES: usize = 24 * 1024;
+/// Straights are cut this often, so a tile's border cuts them too.
+const PIECE: f32 = 12.;
+const SAMPLE: f32 = 1.5;
+/// Shorter lines between two junctions only add clutter.
+const MIN_LINE: f32 = 7.;
+const LINE: f32 = 0.075;
+
+/// One straight piece, also the vertex layout of street_paint.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Stroke {
+    pub ends: [Vec2; 2],
+    /// Unit offsets to the side at both ends, shared with the next piece.
+    pub sides: [Vec2; 2],
+    /// Metres along the whole line at both ends, half width, 1 for a point at the far end.
+    pub along: [f32; 2],
+    pub half: f32,
+    pub taper: f32,
+    /// Paint and period, 0 when solid, and where the line starts and stops.
+    pub dash: [f32; 2],
+    pub span: [f32; 2],
+    pub yellow: f32,
+    pub pad: f32,
+}
+
+/// Local habits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Style {
+    pub yellow_crossings: bool,
+    pub yellow_lines: bool,
+    /// Give-way triangles, else a dashed bar.
+    pub teeth: bool,
+    /// Driving on the left.
+    pub left: bool,
+}
+
+pub(super) struct Input<'a> {
+    pub ways: &'a [Way],
+    /// The ways before smoothing: only these hold the shared vertices.
+    pub raw: &'a [Way],
+    pub nodes: &'a Nodes,
+    pub rings: &'a [Ring],
+    /// The way each end carries on into.
+    pub next: &'a [[Option<usize>; 2]],
+    pub crossings: &'a [Crossing],
+    pub bounds: [Vec2; 2],
+    pub style: Style,
+}
+
+/// Segments of all ways by cell.
+struct Index<'a> {
+    ways: &'a [Way],
+    cells: HashMap<Cell, Vec<(u32, u32)>>,
+}
+
+const CELL: f32 = 24.;
+
+impl<'a> Index<'a> {
+    fn new(ways: &'a [Way]) -> Self {
+        let mut cells: HashMap<Cell, Vec<(u32, u32)>> = HashMap::new();
+        for (w, way) in ways.iter().enumerate().filter(|(_, w)| !w.structure) {
+            for (i, s) in way.line.windows(2).enumerate() {
+                // Long segments cover their box in steps, not all of it.
+                let steps = (s[0].distance(s[1]) / CELL).ceil().clamp(1., 256.) as usize;
+                for k in 0..steps {
+                    let [a, b] = [k, k + 1].map(|k| s[0].lerp(s[1], k as f32 / steps as f32));
+                    let reach = way.half + 2.;
+                    let ([left, low], [right, high]) = (cell(a.min(b) - reach, CELL), cell(a.max(b) + reach, CELL));
+                    for y in low..=high {
+                        for x in left..=right {
+                            let held = cells.entry([x, y]).or_default();
+                            if held.last() != Some(&(w as u32, i as u32)) {
+                                held.push((w as u32, i as u32));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Index { ways, cells }
+    }
+
+    /// (way, segment, distance along it, distance to it), but not from
+    /// past the end of a way.
+    fn near(&self, p: Vec2) -> impl Iterator<Item = (usize, usize, f32, f32)> + '_ {
+        self.cells.get(&cell(p, CELL)).into_iter().flatten().filter_map(move |&(w, i)| {
+            let (w, i) = (w as usize, i as usize);
+            let line = &self.ways[w].line;
+            let (a, ab) = (line[i], line[i + 1] - line[i]);
+            let long = ab.length().max(1e-3);
+            let s = (p - a).dot(ab) / long;
+            if (i == 0 && s < -0.5) || (i + 2 == line.len() && s > long + 0.5) {
+                return None;
+            }
+            let s = s.clamp(0., long);
+            Some((w, i, s, p.distance(a + ab * (s / long))))
+        })
+    }
+
+    fn covered(&self, p: Vec2, margin: f32, ignore: impl Fn(usize) -> bool) -> bool {
+        self.near(p).any(|(w, _, _, d)| d < self.ways[w].half + margin && !ignore(w))
+    }
+}
+
+/// A centreline measured from its start.
+struct Track<'a> {
+    line: &'a [Vec2],
+    at: Vec<f32>,
+}
+
+impl<'a> Track<'a> {
+    fn new(line: &'a [Vec2]) -> Self {
+        let mut at = vec![0.];
+        for w in line.windows(2) {
+            at.push(at[at.len() - 1] + w[0].distance(w[1]));
+        }
+        Track { line, at }
+    }
+
+    fn length(&self) -> f32 {
+        self.at[self.at.len() - 1]
+    }
+
+    /// Point, and the unit side to the left there.
+    fn frame(&self, s: f32) -> (Vec2, Vec2) {
+        let i = self.at.partition_point(|&a| a <= s + 1e-3).clamp(1, self.line.len() - 1) - 1;
+        let (a, b) = (self.line[i], self.line[i + 1]);
+        let t = ((s - self.at[i]) / (self.at[i + 1] - self.at[i]).max(1e-6)).clamp(0., 1.);
+        let dir = (b - a).normalize_or(Vec2::X);
+        let mut side = dir.perp();
+        if t < 1e-3 && i > 0 {
+            side = (side + (a - self.line[i - 1]).normalize_or(dir).perp()).normalize_or(side);
+        }
+        (a.lerp(b, t), side)
+    }
+}
+
+/// What to draw along a way.
+#[derive(Clone, Copy)]
+struct Line {
+    offset: f32,
+    half: f32,
+    dash: [f32; 2],
+    yellow: bool,
+    /// Alleys and drives don't interrupt it.
+    major: bool,
+}
+
+struct Painter<'a> {
+    input: &'a Input<'a>,
+    index: Index<'a>,
+    out: Vec<Stroke>,
+}
+
+pub(super) fn paint(input: &Input) -> Vec<Stroke> {
+    let mut p = Painter { index: Index::new(input.ways), input, out: vec![] };
+    // Few and telling first, in case the budget runs out.
+    let gaps = p.crossings();
+    p.yields();
+    p.junctions();
+    for (w, gaps) in gaps.iter().enumerate() {
+        p.lines(w, gaps);
+    }
+    p.out
+}
+
+/// Lines that suit a way: offsets are to the left of its direction.
+fn layout(way: &Way, style: Style) -> Vec<Line> {
+    let h = way.half;
+    if way.ring.is_some() || way.structure {
+        return vec![];
+    }
+    let fast = matches!(way.class, Class::Motorway | Class::Trunk);
+    let dash = if fast { [6., 18.] } else { [3., 9.] };
+    let solid = |offset| Line { offset, half: LINE, dash: [0.; 2], yellow: false, major: false };
+    let mut out = vec![];
+    if way.oneway || way.link {
+        if !fast && (way.class < Class::Tertiary || h < 2.9) {
+            return out;
+        }
+        // A hard shoulder on the outside.
+        let [mut lo, mut hi] = if fast && !way.link { [1. - h, h - 2.8] } else { [0.35 - h, h - 0.35] };
+        if !style.left {
+            (lo, hi) = (-hi, -lo);
+        }
+        if way.class >= Class::Primary {
+            out.extend([solid(lo), solid(hi)]);
+        }
+        let lanes = if way.link { 1 } else { ((hi - lo) / 3.4).round().clamp(1., 5.) as usize };
+        out.extend((1..lanes).map(|k| Line { offset: lo + (hi - lo) * k as f32 / lanes as f32, half: LINE, dash, yellow: false, major: true }));
+        return out;
+    }
+    if way.class < Class::Unclassified || h < 2.9 {
+        return out;
+    }
+    out.push(Line { offset: 0., half: LINE, dash, yellow: style.yellow_lines, major: true });
+    if way.class >= Class::Primary {
+        out.extend([solid(0.35 - h), solid(h - 0.35)]);
+    }
+    out
+}
+
+impl Painter<'_> {
+    fn push(&mut self, stroke: Stroke) {
+        let mid = (stroke.ends[0] + stroke.ends[1]) * 0.5;
+        let [lo, hi] = self.input.bounds;
+        if self.out.len() < MAX_STROKES && mid.cmpge(lo).all() && mid.cmplt(hi).all() {
+            self.out.push(stroke);
+        }
+    }
+
+    /// One straight stroke of its own.
+    fn bar(&mut self, a: Vec2, b: Vec2, half: f32, taper: bool, yellow: bool) {
+        let side = (b - a).normalize_or(Vec2::X).perp();
+        let long = a.distance(b);
+        self.push(Stroke {
+            ends: [a, b], sides: [side; 2], along: [0., long], half, taper: f32::from(taper),
+            dash: [0.; 2], span: [0., long], yellow: f32::from(yellow), pad: 0.,
+        });
+    }
+
+    fn lines(&mut self, w: usize, gaps: &[f32]) {
+        let ways = self.input.ways;
+        let way = &ways[w];
+        let layout = layout(way, self.input.style);
+        if layout.is_empty() {
+            return;
+        }
+        let track = Track::new(&way.line);
+        let next = self.input.next[w];
+        for line in layout {
+            let steps = (track.length() / SAMPLE).ceil().max(1.) as usize;
+            let mut from: Option<f32> = None;
+            for k in 0..=steps + 1 {
+                let s = track.length() * k as f32 / steps as f32;
+                let open = k <= steps && {
+                    let (p, side) = track.frame(s);
+                    let p = p + side * line.offset;
+                    let ignore = |v: usize| v == w || next.contains(&Some(v)) || (line.major && ways[v].class <= Class::Living && way.class > Class::Living);
+                    !gaps.iter().any(|g| (g - s).abs() < 3.4) && !self.index.covered(p, 0.9, ignore)
+                };
+                match (open, from) {
+                    (true, None) => from = Some(s),
+                    (false, Some(start)) => {
+                        let stop = (track.length() * (k - 1) as f32 / steps as f32).max(start);
+                        self.run(&track, line, start, stop);
+                        from = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// One uninterrupted line. Dashes start and end with paint.
+    fn run(&mut self, track: &Track, line: Line, start: f32, stop: f32) {
+        let long = stop - start;
+        if long < MIN_LINE {
+            return;
+        }
+        let [on, period] = line.dash;
+        let count = if on > 0. { ((long - on) / period).round().max(1.) } else { 1. };
+        let dash = if on > 0. { [on, (long - on) / count] } else { [0.; 2] };
+        let mut s = start;
+        let mut a = track.frame(s);
+        while s < stop - 1e-3 {
+            let bend = track.at[track.at.partition_point(|&v| v <= s + 1e-2).min(track.at.len() - 1)];
+            let e = if bend > s + 1e-2 { bend.min(s + PIECE).min(stop) } else { (s + PIECE).min(stop) };
+            let b = track.frame(e);
+            self.push(Stroke {
+                ends: [a, b].map(|(p, side)| p + side * line.offset),
+                sides: [a.1, b.1],
+                along: [s - start, e - start],
+                half: line.half,
+                taper: 0.,
+                dash,
+                span: [0., long],
+                yellow: f32::from(line.yellow),
+                pad: 0.,
+            });
+            (s, a) = (e, b);
+        }
+    }
+
+    /// Zebras and the stop lines of signals. Returns where along each way
+    /// lines make room.
+    fn crossings(&mut self) -> Vec<Vec<f32>> {
+        let mut gaps = vec![vec![]; self.input.ways.len()];
+        for c in self.input.crossings.iter().filter(|c| c.zebra || c.signals) {
+            let at = Vec2::from(c.at);
+            let Some((w, i, along, _)) = self.index.near(at).filter(|n| n.3 < 2.5).min_by(|a, b| a.3.total_cmp(&b.3)) else { continue };
+            let way = &self.input.ways[w];
+            let track = Track::new(&way.line);
+            let s = track.at[i] + along;
+            if way.ring.is_some() || gaps[w].iter().any(|g: &f32| (g - s).abs() < 4.) {
+                continue;
+            }
+            gaps[w].push(s);
+            let (p, side) = track.frame(s);
+            let dir = -side.perp();
+            if c.zebra {
+                let bars = ((2. * way.half - 0.5) / 1.) as i32;
+                for k in 0..bars {
+                    let q = p + side * (k as f32 - (bars - 1) as f32 * 0.5);
+                    self.bar(q - dir * 1.5, q + dir * 1.5, 0.25, false, c.yellow);
+                }
+            }
+            if c.signals {
+                for travel in [dir, -dir] {
+                    if way.oneway && travel == -dir { continue; }
+                    let (centre, half) = self.lane(way, travel);
+                    let q = p - travel * 2.8 + centre;
+                    let across = travel.perp() * half;
+                    if s > 5. && s < track.length() - 5. {
+                        self.bar(q - across, q + across, 0.2, false, false);
+                    }
+                }
+            }
+        }
+        gaps
+    }
+
+    /// Offset and half width of the lanes heading along `travel`.
+    fn lane(&self, way: &Way, travel: Vec2) -> (Vec2, f32) {
+        if way.oneway {
+            return (Vec2::ZERO, way.half - 0.3);
+        }
+        let side = if self.input.style.left { travel.perp() } else { -travel.perp() };
+        (side * way.half * 0.5, way.half * 0.5 - 0.2)
+    }
+
+    /// A line that gives way, `at` its middle and `across` it. Triangles
+    /// point at whoever waits, coming along `travel`.
+    fn give_way(&mut self, at: impl Fn(f32) -> (Vec2, Vec2), half: f32) {
+        let teeth = self.input.style.teeth;
+        let pitch = if teeth { 0.75 } else { 0.8 };
+        let count = (2. * half / pitch) as i32;
+        for k in 0..count {
+            let (p, travel) = at((k as f32 - (count - 1) as f32 * 0.5) * pitch);
+            if teeth {
+                self.bar(p, p - travel * 0.7, 0.27, true, false);
+            } else {
+                let across = travel.perp() * 0.26;
+                self.bar(p - across, p + across, 0.15, false, false);
+            }
+        }
+    }
+
+    /// Give-way lines around the outside of each roundabout.
+    fn yields(&mut self) {
+        let ways = self.input.ways;
+        for (way, e) in ways.iter().flat_map(|w| [(w, 0), (w, 1)]) {
+            let Some(ring) = way.rings[e].map(|k| self.input.rings[k]) else { continue };
+            if way.structure || way.class < Class::Living || (way.oneway && e == 0) {
+                continue;
+            }
+            // Out along the way until the circle's edge is behind.
+            let radius = ring.radius + ring.half + 0.35;
+            let mut line = way.line.clone();
+            if e == 1 { line.reverse(); }
+            let track = Track::new(&line);
+            let Some(s) = (0..60).map(|k| k as f32 * 0.25).find(|&s| track.frame(s).0.distance(ring.centre) >= radius) else { continue };
+            if s >= track.length() { continue; }
+            let (p, side) = track.frame(s);
+            // Towards the circle; its sense tells the side of the road.
+            let travel = side.perp();
+            let (mut middle, half) = self.lane(way, travel);
+            if ring.left == self.input.style.left { middle = -middle; }
+            let angle = (p + middle - ring.centre).to_angle();
+            self.give_way(|offset| {
+                let out = Vec2::from_angle(angle + offset / radius);
+                (ring.centre + out * radius, -out)
+            }, half);
+        }
+    }
+
+    /// Give-way lines where a street ends at or crosses a larger road.
+    fn junctions(&mut self) {
+        let (ways, raw) = (self.input.ways, self.input.raw);
+        for (w, e) in (0..ways.len()).flat_map(|w| [(w, 0), (w, 1)]) {
+            let way = &ways[w];
+            if way.structure || way.link || way.ring.is_some() || way.rings[e].is_some() || way.class < Class::Living || (way.oneway && e == 0) {
+                continue;
+            }
+            let end = if e == 0 { 0 } else { raw[w].line.len() - 1 };
+            let node = raw[w].line[end];
+            let arms = self.input.nodes.arms_at(node);
+            let Some(major) = arms.iter().map(|a| a.0).filter(|&v| v != w && !ways[v].structure).max_by_key(|&v| ways[v].class) else { continue };
+            let top = ways[major].class;
+            // Only through traffic on a clearly larger road has priority.
+            let through: usize = arms.iter().filter(|a| ways[a.0].class == top).map(|&(v, i)| exits(&raw[v].line, i).count()).sum();
+            if top < Class::Tertiary || top <= way.class || through < 2 || self.input.crossings.iter().any(|c| c.signals && Vec2::from(c.at).distance(node) < 25.) {
+                continue;
+            }
+            let mut line = way.line.clone();
+            if e == 1 { line.reverse(); }
+            let track = Track::new(&line);
+            let out = (track.frame(3f32.min(track.length())).0 - line[0]).normalize_or_zero();
+            let along = arms.iter().filter(|a| a.0 == major).find_map(|&(v, i)| exits(&raw[v].line, i).next()).unwrap_or(Vec2::X);
+            let slant = out.perp_dot(along).abs();
+            let s = (ways[major].half + 0.5) / slant.max(0.1);
+            if slant < 0.6 || s + 4. > track.length() {
+                continue;
+            }
+            let (p, side) = track.frame(s);
+            let travel = side.perp();
+            let (middle, half) = self.lane(way, travel);
+            // Parallel to the road ahead, not square to its own.
+            let lean = turn(travel.perp().to_angle(), along.to_angle());
+            let across = if lean.abs() < std::f32::consts::FRAC_PI_2 { along } else { -along };
+            let facing = -across.perp();
+            if self.index.covered(p + middle, 0., |v| v == w) {
+                continue;
+            }
+            self.give_way(|offset| (p + middle + across * offset, facing), half);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::network::tests::{build, road, roundabout};
+    use super::*;
+
+    fn mid(s: &Stroke) -> Vec2 {
+        (s.ends[0] + s.ends[1]) * 0.5
+    }
+
+    fn inside(p: Vec2, way: &Way) -> bool {
+        let d = way.line.windows(2).map(|w| {
+            let ab = w[1] - w[0];
+            p.distance(w[0] + ab * ((p - w[0]).dot(ab) / ab.length_squared()).clamp(0., 1.))
+        }).fold(f32::MAX, f32::min);
+        d < way.half
+    }
+
+    #[test]
+    fn lines_break_at_junctions_and_dashes_end_with_paint() {
+        let roads = [
+            road(Class::Primary, false, &[[-150., 0.], [0., 0.], [150., 0.]]),
+            road(Class::Tertiary, false, &[[0., 0.], [0., 90.]]),
+            road(Class::Service, false, &[[70., 0.], [70., 50.]]),
+        ];
+        // The service road shares no vertex, but its surface still counts.
+        let n = build(&roads, &[]);
+        let lines: Vec<_> = n.strokes.iter().filter(|s| s.span[1] > 5.).collect();
+        for s in &lines {
+            for k in 0..=8 {
+                let p = s.ends[0].lerp(s.ends[1], k as f32 / 8.);
+                assert!(!(p.x.abs() < 3.5 && p.y > -1. && p.y < 4.3), "{p}");
+            }
+            if s.dash[1] > 0. {
+                let last = s.span[1] % s.dash[1];
+                assert!((last - s.dash[0]).abs() < 0.05, "{last}");
+            }
+        }
+        let crosses = |y: f32| lines.iter().any(|s| (s.ends[0].y - y).abs() < 0.01 && s.ends[0].x.min(s.ends[1].x) < 70. && s.ends[0].x.max(s.ends[1].x) > 70.);
+        assert!(crosses(0.) && crosses(0.35 - 4.5) && !crosses(4.5 - 0.35));
+        // The edge across from the side street runs straight past it.
+        assert!(lines.iter().any(|s| s.ends[0].y < -4. && s.ends[0].x.min(s.ends[1].x) < 1. && s.ends[0].x.max(s.ends[1].x) > 1.));
+    }
+
+    #[test]
+    fn triangles_wait_outside_the_circle_on_the_entry_side() {
+        let n = build(&roundabout(), &[]);
+        let ring = n.rings[0];
+        let teeth: Vec<_> = n.strokes.iter().filter(|s| s.taper > 0.).collect();
+        assert!((4..=14).contains(&teeth.len()), "{}", teeth.len());
+        for t in &teeth {
+            let [a, b] = t.ends.map(|p| p.distance(ring.centre));
+            assert!(a > ring.radius + ring.half && b > a + 0.6);
+        }
+        // From the east, right-hand traffic arrives on the north side.
+        let east: Vec<_> = teeth.iter().filter(|t| t.ends[0].x > 10.).collect();
+        assert!(!east.is_empty() && east.iter().all(|t| t.ends[0].y > 0.));
+        // The south-west road only leaves.
+        assert!(!teeth.iter().any(|t| t.ends[0].y < -8.));
+        let circle = n.ways.iter().find(|w| w.ring.is_some()).unwrap();
+        assert!(n.strokes.iter().all(|s| !inside(mid(s), circle)));
+    }
+
+    #[test]
+    fn a_street_gives_way_to_a_main_road_only() {
+        let main = road(Class::Secondary, false, &[[-90., 0.], [0., 0.], [90., 0.]]);
+        let side = road(Class::Residential, false, &[[0., 0.], [0., -60.]]);
+        let n = build(&[main, side.clone()], &[]);
+        let teeth: Vec<_> = n.strokes.iter().filter(|s| s.taper > 0.).collect();
+        // Heading north on the right: east of the centre, below the kerb.
+        assert!(teeth.len() >= 2);
+        assert!(teeth.iter().all(|t| t.ends[0].x > 0. && t.ends[0].x < 3.1 && t.ends[0].y < -4.5 && t.ends[1].y < t.ends[0].y));
+        let equal = road(Class::Residential, false, &[[-90., 0.], [0., 0.], [90., 0.]]);
+        assert!(build(&[equal, side], &[]).strokes.is_empty());
+    }
+
+    #[test]
+    fn zebras_span_the_road_and_push_lines_aside() {
+        let roads = [road(Class::Tertiary, false, &[[-80., 0.], [80., 0.]])];
+        let crossing = Crossing { at: [20.2, 0.3], zebra: true, yellow: true, signals: true };
+        let n = build(&roads, &[crossing, Crossing { at: [21., 0.], ..crossing }, Crossing { at: [0., 30.], ..crossing }]);
+        let bars: Vec<_> = n.strokes.iter().filter(|s| s.yellow > 0.).collect();
+        assert_eq!(bars.len(), 6);
+        assert!(bars.iter().all(|b| (mid(b).x - 20.2).abs() < 0.1 && mid(b).y.abs() < 3. && (b.span[1] - 3.).abs() < 0.01));
+        let stops: Vec<_> = n.strokes.iter().filter(|s| s.half == 0.2).collect();
+        assert_eq!(stops.len(), 2);
+        // Eastbound traffic waits west of the crossing, on the south side.
+        assert!(stops.iter().any(|s| mid(s).x < 18. && mid(s).y < 0.) && stops.iter().any(|s| mid(s).x > 22. && mid(s).y > 0.));
+        let dashes = n.strokes.iter().filter(|s| s.dash[1] > 0.);
+        assert!(dashes.flat_map(|s| s.ends).all(|p| (p.x - 20.2).abs() > 2.5));
+    }
+}

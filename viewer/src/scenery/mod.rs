@@ -1,0 +1,414 @@
+//! Real scenery core: OSM streets, buildings, bridges and aerial imagery tiles around the
+//! car (docs/scenery.md). Pure and tested natively except the
+//! browser fetcher (`web`).
+//!
+//! # API
+//!
+//! ```ignore
+//! // Renderer.scenery: one hub per renderer, shared by the scenery layers.
+//! let s = &mut r.scenery;                       // Scene::draw pumps it before layers run
+//! let geo = s.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time)?;   // analysis::geo::GeoFrame
+//! let (lat, lon) = geo.car();
+//! let budget = r.scenery_detail();              // quality::SceneryDetail: Off first under load
+//! for tile in tile::around(lat, lon, budget.radius(), 17, 64) {       // nearest first
+//!     match s.tile(TileKind::Imagery, tile) {   // ask every frame for every wanted tile
+//!         (source, TileState::Ready(bytes)) => { /* decode once per (source, tile) */ }
+//!         (_, TileState::Missing) => { /* no data: draw nothing */ }
+//!         _ => { /* pending or failed: keep the fallback look */ }
+//!     }
+//! }
+//! let footprints = mvt::buildings(&bytes)?;     // Buildings tiles: z14 only
+//! let m = geo.enu_to_scene(tile.center());      // mesh in tile.local(u, v) metres, place with m
+//! s.generation();                               // changes when any tile settles
+//! s.step_snap(time, now, geo.quality, observation, clock);  // aerial layer
+//! ```
+//!
+//! `geo` applies the road snap and the manual nudge ([`snap`]): imagery
+//! and mapped structures move together.
+//!
+//! Imagery uses SWISSIMAGE for tiles wholly inside Switzerland and Esri
+//! elsewhere or when SWISSIMAGE has none. With a Google key ([`google`])
+//! Google replaces both while it serves; the source decides when it may. Wanting a tile is per frame:
+//! tiles no longer asked for are never started, and the cache
+//! ([`cache::TileCache`]) bounds memory, concurrency and retries.
+pub mod cache;
+pub mod details;
+pub mod google;
+pub mod mvt;
+pub mod nearby;
+pub mod section;
+pub mod snap;
+pub mod street;
+pub mod tile;
+pub mod wire;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
+use crate::analysis::geo::drive::{Drive, Lanes, Source as DriveSource};
+use crate::analysis::geo::{GeoFrame, Registration};
+use crate::analysis::pose::{PoseSample, Poses};
+use crate::analysis::route::Fix;
+use crate::log::Log;
+pub use cache::{Bytes, CacheStats, Fetched, Limits, TileCache, TileKey, TileSource, TileState};
+pub use tile::{Google, Source, TileId, TileKind};
+
+/// Frames without new records after which a file counts as loaded.
+const SETTLED: u32 = 30;
+
+/// Credit lines, shown wherever the layer is on.
+pub const BUILDINGS_CREDIT: &str = "Buildings · © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles · © Overture Maps Foundation";
+pub const IMAGERY_CREDIT: &str = "Imagery · SWISSIMAGE © swisstopo · Esri, Vantor, Earthstar Geographics, GIS User Community";
+
+/// The renderer's tile hub: one cache and source for every scenery layer,
+/// plus the shared geographic registration.
+pub struct Scenery {
+    cache: TileCache,
+    source: Option<Box<dyn TileSource>>,
+    geo: Registration,
+    /// A recording's registration, solved as a whole. None live.
+    drive: Option<Drive>,
+    /// One from more of the file, waiting for the next frame.
+    reloaded: Option<Drive>,
+    /// The log at the last look and for how many frames it stayed.
+    loading: (DriveSource, u32),
+    solutions: u64,
+    last: Option<((u64, u64, u64), Option<GeoFrame>)>,
+    snap: snap::Snap,
+    /// The building layer matches the street before the aerial pass.
+    pub street: Option<street::Street>,
+    /// Its correction, also on roads whose kerbs we don't know.
+    pub road: Option<snap::Estimate>,
+    /// Trees, lamps, crossings and classified roads around the car.
+    pub details: details::Nearby,
+    /// The source's Google routing, read each pump.
+    google: Google,
+}
+
+// The browser's Layers panel and the renderer share one thread: the
+// manual nudge flows in and the auto snap out without plumbing every
+// frame input through the player. The AP pane never sets a nudge.
+thread_local! {
+    static NUDGE: std::cell::Cell<snap::Nudge> = const { std::cell::Cell::new(snap::Nudge { right: 0.0, forward: 0.0, yaw: 0.0 }) };
+    static AUTO: std::cell::Cell<snap::Snap> = std::cell::Cell::new(snap::Snap::default());
+}
+
+/// Sets the manual imagery nudge (applied from the next frame).
+pub fn set_nudge(n: snap::Nudge) {
+    NUDGE.with(|c| c.set(n));
+}
+
+/// The manual imagery nudge in effect.
+pub fn nudge() -> snap::Nudge {
+    NUDGE.with(std::cell::Cell::get)
+}
+
+/// The last auto snap applied (for display).
+pub fn auto_snap() -> snap::Snap {
+    AUTO.with(std::cell::Cell::get)
+}
+
+impl Scenery {
+    pub fn new(source: Box<dyn TileSource>, limits: Limits) -> Self {
+        Scenery { source: Some(source), ..Self::with(TileCache::new(limits)) }
+    }
+
+    fn with(cache: TileCache) -> Self {
+        Scenery {
+            cache,
+            source: None,
+            geo: Registration::default(),
+            drive: None,
+            reloaded: None,
+            loading: Default::default(),
+            solutions: 0,
+            last: None,
+            snap: snap::Snap::default(),
+            street: None,
+            road: None,
+            details: details::Nearby::default(),
+            google: Google::Off,
+        }
+    }
+
+    /// No network: every tile stays pending, registration still works.
+    pub fn offline() -> Self {
+        Self::with(TileCache::new(Limits::NATIVE))
+    }
+
+    pub fn online(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Collects finished fetches and starts the tiles asked for since the
+    /// last call. True when a tile settled.
+    pub fn pump(&mut self, now_ms: f64) -> bool {
+        let Some(source) = self.source.as_mut() else { return false };
+        let settled = self.cache.pump(source.as_mut(), now_ms);
+        self.google = source.google();
+        settled
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn overture(&mut self, source: Source, tile: TileId) -> TileState {
+        debug_assert!(source.optional());
+        self.cache.state(TileKey { source, tile })
+    }
+
+    /// Asks for `tile` and reports its provider and state. Call it every
+    /// frame for every tile still wanted, nearest first.
+    pub fn tile(&mut self, kind: TileKind, tile: TileId) -> (Source, TileState) {
+        if self.source.is_none() {
+            return (Source::OpenFreeMap, TileState::Pending);
+        }
+        if kind == TileKind::Buildings {
+            return (Source::OpenFreeMap, self.cache.state(TileKey { source: Source::OpenFreeMap, tile }));
+        }
+        // Google where it serves, else SWISSIMAGE, else Esri: each next one
+        // when the previous has no data there.
+        let mut source = tile::imagery_source(tile, self.google);
+        loop {
+            if tile.z > source.max_zoom() {
+                return (source, TileState::Missing);
+            }
+            let state = self.cache.state(TileKey { source, tile });
+            source = match (source, &state) {
+                (Source::Google, TileState::Missing) => tile::imagery_source(tile, Google::Off),
+                (Source::SwissImage, TileState::Missing) => Source::Esri,
+                _ => return (source, state),
+            };
+        }
+    }
+
+    /// Google routing in effect (Off while it declines).
+    pub fn google(&self) -> Google {
+        self.google
+    }
+
+    /// Changes whenever any tile became ready or missing, or the map moved
+    /// under a recording.
+    pub fn generation(&self) -> u64 {
+        self.cache.generation().wrapping_add(self.solutions)
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        self.cache.stats()
+    }
+
+    /// The registered frame (see `analysis::geo`), computed once per
+    /// frame time and pose for all layers, refined by the road snap and
+    /// the manual nudge.
+    pub fn geo(&mut self, route: &[Fix], poses: Poses<'_>, pose: Option<&PoseSample>, time: f64) -> Option<GeoFrame> {
+        let key = (time.to_bits(), pose.map_or(0, |p| p.east.to_bits() ^ p.heading.to_bits().rotate_left(1)), pose.map_or(0, |p| p.north.to_bits()));
+        let frame = match self.last {
+            Some((k, frame)) if k == key => frame,
+            _ => {
+                if let Some(next) = self.reloaded.take() {
+                    self.glide(self.drive.as_ref().zip(pose).and_then(|(d, p)| Some((d.at(route, p, time)?, next.at(route, p, time)?))));
+                    self.drive = Some(next);
+                }
+                // The solution covers local poses only.
+                let drive = self.drive.as_ref().filter(|_| matches!(poses, Poses::Local(_)));
+                let frame = match (drive, pose) {
+                    (Some(d), Some(p)) => d.at(route, p, time),
+                    _ => self.geo.at(route, poses, pose, time),
+                };
+                self.last = Some((key, frame));
+                if let Some(p) = pose.filter(|p| p.heading.is_finite()) {
+                    self.snap.turn(p.heading);
+                }
+                frame
+            }
+        };
+        let n = NUDGE.with(std::cell::Cell::get);
+        frame.map(|f| f.corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
+    }
+
+    /// Registers a recording as a whole. While the file loads, again when
+    /// playback catches up, it grew by half or it stopped growing.
+    pub fn look_ahead(&mut self, log: &Log, time: f64) {
+        let source = DriveSource::of(&log.route, &log.poses);
+        self.loading = if self.loading.0 == source { (source, self.loading.1.saturating_add(1)) } else { (source, 0) };
+        let solved = self.reloaded.as_ref().or(self.drive.as_ref());
+        let due = match solved {
+            None => !log.poses.is_empty() && !log.route.is_empty(),
+            Some(d) if d.source == source => false,
+            Some(d) => !source.extends(&d.source) || self.loading.1 == SETTLED || time >= d.end() || source.poses > d.source.poses * 3 / 2,
+        };
+        if due {
+            if !solved.is_some_and(|d| source.extends(&d.source)) {
+                (self.drive, self.last) = (None, None);
+            }
+            self.reloaded = Some(Drive::new(&log.route, &log.poses));
+            self.solutions += 1;
+        }
+    }
+
+    /// Holds the recording's solution against a tile's mapped roads. Each
+    /// tile counts once; `lanes` reads those beside the car at a time.
+    pub fn survey(&mut self, tile: TileId, lines: &[street::Line], lanes: impl Fn(f64) -> Option<Lanes>) {
+        if let Some(d) = &mut self.drive {
+            d.survey(tile, lines, lanes);
+        }
+    }
+
+    /// Settles the surveyed roads and leaves in `road` how the map should
+    /// still move: for a recording not at all, live by `street`.
+    pub fn settle(&mut self, route: &[Fix], pose: &PoseSample, time: f64, street: Option<snap::Estimate>) {
+        let Some(mut drive) = self.drive.take() else {
+            self.road = street;
+            return;
+        };
+        let before = drive.at(route, pose, time);
+        if drive.solve() {
+            self.glide(before.zip(drive.at(route, pose, time)));
+            if let Some((_, frame)) = &mut self.last {
+                *frame = drive.at(route, pose, time);
+            }
+            self.solutions += 1;
+        }
+        self.road = drive.held(pose, time).then_some(snap::Estimate { right: 0., yaw: 0., confidence: 0.75 });
+        self.drive = Some(drive);
+    }
+
+    /// Whether a whole-recording solution places the map.
+    pub fn solved(&self) -> bool {
+        self.drive.is_some()
+    }
+
+    /// Keeps the picture where it was when the solution changes. The snap
+    /// then eases the difference out.
+    fn glide(&mut self, change: Option<(GeoFrame, GeoFrame)>) {
+        if let Some((before, after)) = change {
+            let (right, forward, yaw) = before.relative(&after);
+            self.snap.rebase(right, forward, yaw);
+        }
+    }
+
+    pub fn begin_replay(&mut self, time: f64, now: f64, align: bool) {
+        self.snap.begin_replay(time, now, align && self.online());
+    }
+
+    /// Feeds the road snap from the original GPS frame.
+    /// True when the correction moved visibly (redraw).
+    pub fn step_snap(&mut self, time: f64, now: f64, quality: f32, observation: snap::Observation, clock: snap::Clock) -> bool {
+        let before = self.snap;
+        self.snap.solved = self.drive.is_some();
+        self.snap.step(time, now, quality, observation, clock);
+        AUTO.with(|c| c.set(self.snap));
+        (self.snap.right - before.right).abs() > 0.0001 || (self.snap.yaw - before.yaw).abs() > 1e-6
+            || (self.snap.forward - before.forward).abs() > 0.001
+    }
+
+    /// The road snap's state (confidence, evidence of markings).
+    pub fn snap(&self) -> snap::Snap {
+        self.snap
+    }
+
+    /// Live history was replaced.
+    pub fn reset_history(&mut self) {
+        self.geo.reset();
+        (self.drive, self.reloaded, self.loading) = (None, None, Default::default());
+        self.last = None;
+        self.snap = snap::Snap::default();
+        self.street = None;
+        self.road = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache::tests::Fake;
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Shares a fake with the test while the hub owns it.
+    struct Shared(Rc<RefCell<Fake>>, Rc<std::cell::Cell<Google>>);
+    impl TileSource for Shared {
+        fn fetch(&mut self, key: TileKey) {
+            self.0.borrow_mut().fetch(key);
+        }
+        fn poll(&mut self, done: &mut Vec<(TileKey, Fetched)>) {
+            self.0.borrow_mut().poll(done);
+        }
+        fn google(&self) -> Google {
+            self.1.get()
+        }
+    }
+
+    /// The hub and the fake's answers and Google routing.
+    fn shared() -> (Scenery, Rc<RefCell<Fake>>, Rc<std::cell::Cell<Google>>) {
+        let (fake, google) = (Rc::default(), Rc::new(std::cell::Cell::new(Google::Off)));
+        let s = Scenery::new(Box::new(Shared(Rc::clone(&fake), Rc::clone(&google))), Limits::BROWSER);
+        (s, fake, google)
+    }
+
+    #[test]
+    fn google_replaces_free_imagery_and_falls_back_while_it_declines() {
+        let (mut s, fake, google) = shared();
+        let at = |lat: f64, lon: f64, z| TileId::containing(lat.to_radians(), lon.to_radians(), z);
+        let (zurich, paris) = (at(47.378, 8.540, 17), at(48.8566, 2.3522, 17));
+        assert_eq!(s.tile(TileKind::Imagery, paris).0, Source::Esri, "no key: today's behaviour");
+        google.set(Google::On);
+        s.pump(0.0);
+        assert_eq!(s.tile(TileKind::Imagery, paris), (Source::Google, TileState::Pending));
+        assert_eq!(s.tile(TileKind::Imagery, zurich).0, Source::Google);
+        s.pump(1.5);
+        // Google has nothing there: SWISSIMAGE, then Esri.
+        fake.borrow_mut().answers.push((TileKey { source: Source::Google, tile: zurich }, Fetched::Missing));
+        s.pump(2.0);
+        assert_eq!(s.tile(TileKind::Imagery, zurich).0, Source::SwissImage);
+        // Declined (403/429/cap): the source switches Google off; free sources draw.
+        fake.borrow_mut().answers.push((TileKey { source: Source::Google, tile: paris }, Fetched::Refused));
+        google.set(Google::Off);
+        s.pump(3.0);
+        assert_eq!(s.tile(TileKind::Imagery, paris).0, Source::Esri);
+        assert!(!s.stats().paused);
+        // Google's z20 where only Esri serves: nothing to ask, ancestors draw.
+        assert_eq!(s.tile(TileKind::Imagery, at(48.8566, 2.3522, 20)), (Source::Esri, TileState::Missing));
+    }
+
+    #[test]
+    fn a_new_solution_leaves_the_picture_in_place() {
+        let fix = |i: i32, north: f64| {
+            let (lat, lon) = crate::analysis::route::geographic((0.8, 0.1), f64::from(i) * 2., north);
+            (f64::from(i) * 0.2, lat, lon)
+        };
+        let (mut route, mut other, mut poses) = (vec![], vec![], vec![]);
+        for i in 0..200 {
+            let (t, lat, lon) = fix(i, 0.);
+            crate::analysis::route::add_fix(&mut route, t, lat, lon, 0.);
+            let (t, lat, lon) = fix(i, 3. + 0.02 * f64::from(i));
+            crate::analysis::route::add_fix(&mut other, t, lat, lon, 0.);
+            crate::analysis::route::add_pose(&mut poses, t, 1, i as f32 * 2., 0., 0.);
+        }
+        let mut s = Scenery::offline();
+        s.snap.rebase(0.5, -0.3, 0.02);
+        let pose = crate::analysis::pose::pose_at(&poses, 20.);
+        let mark = fix(120, 60.);
+        let shown = |s: &mut Scenery, route: &[Fix]| s.geo(route, Poses::Local(&poses), pose.as_ref(), 20.).unwrap().to_scene(mark.1, mark.2);
+        s.drive = Some(Drive::new(&route, &poses));
+        let before = shown(&mut s, &route);
+        (s.reloaded, s.last) = (Some(Drive::new(&other, &poses)), None);
+        assert!(shown(&mut s, &other).distance(before) < 0.02);
+        s.snap = Default::default();
+        assert!(shown(&mut s, &other).distance(before) > 2.);
+    }
+
+    #[test]
+    fn imagery_falls_back_to_esri_where_swissimage_has_nothing() {
+        let (mut s, fake, _) = shared();
+        let zurich = TileId::containing(47.378_f64.to_radians(), 8.540_f64.to_radians(), 17);
+        assert_eq!(s.tile(TileKind::Imagery, zurich), (Source::SwissImage, TileState::Pending));
+        s.pump(0.0);
+        fake.borrow_mut().answers.push((TileKey { source: Source::SwissImage, tile: zurich }, Fetched::Missing));
+        assert!(s.pump(10.0));
+        assert_eq!(s.tile(TileKind::Imagery, zurich), (Source::Esri, TileState::Pending));
+        s.pump(20.0);
+        assert_eq!(fake.borrow().asked.last(), Some(&TileKey { source: Source::Esri, tile: zurich }));
+        assert_eq!(s.tile(TileKind::Buildings, zurich.ancestor(14)).0, Source::OpenFreeMap);
+        let mut off = Scenery::offline();
+        assert_eq!(off.tile(TileKind::Buildings, zurich), (Source::OpenFreeMap, TileState::Pending));
+        assert!(!off.pump(0.0) && !off.online());
+    }
+}

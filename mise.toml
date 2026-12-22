@@ -1,0 +1,7 @@
+[tools]
+node = "22.24.0"
+# Rust viewer (viewer/, docs/viewer.md): wasm-bindgen must
+# match the wasm-bindgen crate version in viewer/Cargo.toml exactly.
+rust = { version = "1.91.1", targets = "wasm32-unknown-unknown", profile = "minimal", components = "clippy" }
+"github:wasm-bindgen/wasm-bindgen" = "0.2.130" # prebuilt (musl): no C toolchain needed
+"github:WebAssembly/binaryen" = "version_125"

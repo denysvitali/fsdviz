@@ -1,0 +1,217 @@
+//! Quick scene controls, grouped overlays, the Car openings and the APE
+//! inspector entry.
+use leptos::prelude::*;
+
+use super::openings_panel::CarOpenings;
+use super::state::State;
+use super::{aria, Icon};
+use crate::render::assets::Asset;
+use crate::render::camera::View;
+use crate::ui::car::Camera;
+use crate::render::frame::{Detail, Status};
+use crate::ui::format::clock;
+use crate::ui::icons;
+use crate::ui::layers::{DisplayMode, Layer, Layers, Light, GROUPS, QUICK};
+
+#[component]
+pub fn LayersPanel(
+    s: State,
+    fast: RwSignal<bool>,
+    loading: RwSignal<bool>,
+    recording: RwSignal<bool>,
+    status: RwSignal<Status>,
+    model: RwSignal<Asset>,
+    custom: RwSignal<Option<String>>,
+    counts: Memo<crate::ui::model::Counts>,
+) -> impl IntoView {
+    let dash = |n: Option<usize>| n.map_or("—".to_string(), |n| n.to_string());
+    let sunset = move || status.with(|st| st.scenery.contains(&"sunset"));
+    let detail = move || status.with(|st| st.detail);
+    let has = move |l: Layer| s.layers.get().has(l);
+    let signals = move || has(Layer::SignalsOnly);
+    let row = move |&k: &Layer| {
+        let hidden = move || {
+            if signals() && k.realism_only() {
+                return true;
+            }
+            match k {
+                Layer::Golden => fast.get() || !has(Layer::Scenery) || sunset(),
+                Layer::Buildings => !has(Layer::Scenery) || !has(Layer::Contours),
+                Layer::Surroundings => fast.get() || !has(Layer::Contours),
+                _ => false,
+            }
+        };
+        view! {
+            <label hidden=hidden title=(k == Layer::VehicleLights).then_some("Illustrative lighting. Turn signals come from the recording.")>
+                {k.label()}
+                <input
+                    type="checkbox"
+                    aria-busy=move || {
+                        (k == Layer::Detail && has(k)).then(|| aria(!matches!(detail(), Detail::Ready | Detail::Missing)))
+                    }
+                    prop:checked=move || has(k)
+                    on:change=move |_| s.layers.update(|l| *l = l.toggle(k))
+                />
+            </label>
+        }
+    };
+    view! {
+        <aside class="rp-layers rp-controls" aria-label="Layers">
+            <div class="rp-layer-title">
+                <b>"Layers"</b>
+                <button on:click=move |_| {
+                    s.layers.set(Layers::replay());
+                    s.cursor.set(None);
+                }>"Reset"</button>
+                <button title="Close layers" aria-label="Close layers" on:click=move |_| s.panel.set(false)>
+                    <Icon icon=icons::X size=18 />
+                </button>
+            </div>
+            <div class="rp-mode" role="group" aria-label="Display mode" title="Switch display mode (M)">
+                {DisplayMode::ALL.into_iter().map(|mode| view! {
+                    <button aria-pressed=move || aria(s.layers.get().mode() == mode)
+                        on:click=move |_| s.layers.update(|l| *l = l.show(mode))>
+                        {mode.label()}
+                    </button>
+                }).collect_view()}
+            </div>
+            <div class="rp-mode rp-light" role="group" aria-label="Light" title="Switch the light (T)">
+                {Light::CHOICES.into_iter().map(|light| view! {
+                    <button aria-pressed=move || aria(s.layers.get().light() == light)
+                        disabled=move || s.layers.get().render_light() == Light::Display
+                        title=(light == Light::Recorded).then_some("The sun and moon as they stood during the drive")
+                        on:click=move |_| s.layers.update(|l| *l = l.with_light(light))>
+                        {light.label()}
+                    </button>
+                }).collect_view()}
+            </div>
+            <Show when=move || s.layers.get().mode() == DisplayMode::Hybrid>
+                <div class="rp-imagery-mix">
+                    <label for="rp-imagery">
+                        "Satellite imagery"
+                        <output for="rp-imagery">{move || format!("{}%", s.layers.get().satellite_percent())}</output>
+                    </label>
+                    <input id="rp-imagery" type="range" min="0" max="100" step="1"
+                        aria-label="Satellite imagery"
+                        prop:value=move || s.layers.get().satellite_percent().to_string()
+                        disabled=move || !has(Layer::Aerial)
+                        on:input=move |e| {
+                            if let Ok(value) = event_target_value(&e).parse::<u8>() {
+                                s.layers.update(|l| *l = l.with_satellite_percent(value));
+                            }
+                        }
+                    />
+                </div>
+                <small>{move || if !has(Layer::Aerial) {
+                    "Enable Aerial imagery in Road & scenery to see satellite detail."
+                } else if fast.get() {
+                    "Satellite detail on land. Turn off Fast rendering for roofs."
+                } else {
+                    "Blends land and roofs. Streets stay in 3D."
+                }}</small>
+            </Show>
+            <div class="rp-count" aria-label="Track, lane and signal counts">
+                <Icon icon=icons::CAR size=16 />
+                {move || dash(counts.get().tracks)} " tracks"
+                <Icon icon=icons::ROAD size=16 />
+                {move || dash(counts.get().lanes)} " lanes"
+                <Icon icon=icons::TRAFFIC_LIGHTS size=16 />
+                {move || dash(counts.get().signals)} " signals"
+            </div>
+            <section class="rp-quick">{QUICK.iter().map(row).collect_view()}</section>
+            {GROUPS.iter().map(|group| {
+                let active = move || {
+                    let layers = s.layers.get();
+                    let count = group.overlays.iter().filter(|&&k| layers.has(k)).count();
+                    (count > 0).then(|| view! { <span class="rp-overlay-count">{count}</span> })
+                };
+                view! {
+                    <details name="replay-layers" on:toggle=move |e| {
+                        // A group near the bottom can otherwise open entirely below the fold.
+                        let el = event_target::<web_sys::Element>(&e);
+                        if el.has_attribute("open") {
+                            el.scroll_into_view_with_bool(true);
+                        }
+                    }>
+                        <summary>
+                            <Icon icon=group.icon size=18 />
+                            {group.title}
+                            {active}
+                            <Icon icon=icons::CHEVRON_DOWN size=16 />
+                        </summary>
+                        {group.scene.contains(&Layer::Detail).then(|| view! {
+                            <label title="Lower resolution and less detail during playback">
+                                "Fast rendering"
+                                <input type="checkbox" prop:checked=move || fast.get()
+                                    disabled=move || loading.get() || recording.get()
+                                    on:change=move |_| {
+                                        s.playing.set(false);
+                                        fast.update(|f| *f = !*f);
+                                    }
+                                />
+                            </label>
+                        })}
+                        {group.scene.iter().map(row).collect_view()}
+                        {group.scene.contains(&Layer::Scenery).then(|| view! {
+                            <Show when=move || s.camera.get() == Camera::Car>
+                                <small>"Select a camera preset to show the optional sky, illustrative buildings and grass."</small>
+                            </Show>
+                            <Show when=move || has(Layer::Scenery)>
+                                <small>"Horizon · DHM25 © swisstopo"</small>
+                            </Show>
+                            <Show when=move || has(Layer::RealBuildings)>
+                                <small>{crate::scenery::BUILDINGS_CREDIT}</small>
+                            </Show>
+                            <Show when=move || has(Layer::Aerial)>
+                                <Show when=move || s.layers.get().mode().uses_map()>
+                                    <small>"3D map uses imagery for alignment, vegetation and road paint. Real buildings & bridges supplies the street map."</small>
+                                </Show>
+                                <super::imagery_nudge::ImageryNudge s />
+                                <super::google_imagery::GoogleImagery />
+                                <small>{crate::scenery::IMAGERY_CREDIT}</small>
+                            </Show>
+                        })}
+                        {group.overlays.iter().map(row).collect_view()}
+                        {group.overlays.contains(&Layer::Parking).then(|| view! { <ParkingJump s /> })}
+                    </details>
+                }
+            }).collect_view()}
+            <CarOpenings s model custom />
+            <button class="rp-messages" on:click=move |_| s.inspect.set(true)>
+                <Icon icon=icons::STACK_2 size=18 />
+                "APE messages"
+                <span>{move || s.drive.with(|d| format!("{} types", d.log().channels.len()))}</span>
+                <Icon icon=icons::CHEVRON_RIGHT size=16 />
+            </button>
+            <Show when=move || has(Layer::Detail) && detail() != Detail::Ready>
+                <small role="status">
+                    {move || if detail() == Detail::Missing {
+                        "Some detailed models are unavailable. Using generic vehicles."
+                    } else {
+                        "Loading detailed traffic…"
+                    }}
+                </small>
+            </Show>
+            {move || {
+                let missing = status.with(|st| st.scenery.join(", "));
+                (!missing.is_empty())
+                    .then(|| view! { <small role="status">{format!("Could not load {missing}. Using simplified scenery.")}</small> })
+            }}
+        </aside>
+    }
+}
+
+#[component]
+fn ParkingJump(s: State) -> impl IntoView {
+    move || s.drive.with(|d| d.parking()).map(|first| {
+        view! {
+            <button on:click=move |_| {
+                s.seek(first);
+                s.selection.set(None);
+                s.layers.update(|l| *l = l.parking());
+                s.camera.set(Camera::Preset(View::Wide));
+                s.panel.set(false);
+            }>{format!("Jump to parking scans · {}", clock(first))}</button>
+        }
+    })
+}

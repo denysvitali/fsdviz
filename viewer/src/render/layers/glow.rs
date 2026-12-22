@@ -1,0 +1,236 @@
+//! Lamps after dark (replay only): halos around lit lenses and the pools
+//! they throw on the road. Asphalt is matte, so nothing mirrors in it.
+//! Traffic and signals leave their lamps in [`Renderer::emitters`] every
+//! frame; one instanced draw blends them all. No light touches a surface
+//! here. The recording car's own beam does (scene.wgsl `headlights`).
+use glam::Vec3;
+
+/// One lit lens or a close pair.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Emitter {
+    pub position: Vec3,
+    /// Horizontal beam direction, zero length for all around.
+    pub facing: Vec3,
+    /// Linear, about 1.
+    pub color: Vec3,
+    /// Halo radius, metres.
+    pub size: f32,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Head,
+    Tail,
+    /// The recording car's tail lamps. scene.wgsl draws their pool.
+    Own,
+    Signal,
+}
+
+pub const HEAD: Vec3 = Vec3::new(1.0, 0.93, 0.80);
+pub const TAIL: Vec3 = Vec3::new(1.0, 0.035, 0.022);
+
+/// A quad: glow.wgsl `Lamp`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Quad {
+    /// Position, shape (0 halo, 1 tail pool, 2 low beam).
+    at: [f32; 4],
+    /// Colour × strength, halo radius or pool half width.
+    light: [f32; 4],
+    /// Facing x, z, pool length, how much facing matters.
+    aim: [f32; 4],
+}
+
+/// Farther lamps are lost in the haze.
+const REACH: f32 = 230.;
+/// Nearest first, two quads each at most.
+const MAX_EMITTERS: usize = 128;
+
+/// The front and rear lamps of a vehicle box standing on the ground:
+/// `forward` is its horizontal heading.
+pub fn vehicle(centre: Vec3, forward: Vec3, size: Vec3, single: bool, strength: f32, out: &mut Vec<Emitter>) {
+    let right = Vec3::new(-forward.z, 0., forward.x);
+    let half = if single { 0. } else { size.x * 0.37 };
+    let front = (size.y * 0.42).clamp(0.55, 0.98);
+    let rear = (size.y * 0.52).clamp(0.62, 1.15);
+    for side in if single { &[0.][..] } else { &[-1., 1.][..] } {
+        let across = Vec3::new(centre.x, 0., centre.z) + right * (half * side);
+        out.push(Emitter {
+            position: across + forward * (size.z * 0.5) + Vec3::Y * front,
+            facing: forward, color: HEAD * strength, size: 0.62, kind: Kind::Head,
+        });
+        out.push(Emitter {
+            position: across - forward * (size.z * 0.5) + Vec3::Y * rear,
+            facing: -forward, color: TAIL * strength, size: 0.34, kind: Kind::Tail,
+        });
+    }
+}
+
+/// Quads for the emitters around `eye`, scaled by `dark` 0..1.
+pub fn quads(emitters: &[Emitter], eye: Vec3, dark: f32, out: &mut Vec<Quad>) {
+    out.clear();
+    let mut near: Vec<_> = emitters.iter()
+        .map(|e| (e.position.distance_squared(eye), e))
+        .filter(|(d, _)| *d < REACH * REACH)
+        .collect();
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    near.truncate(MAX_EMITTERS);
+    for (_, e) in near {
+        let quad = |shape: f32, strength: f32, size: f32, length: f32, aim: f32| Quad {
+            at: e.position.extend(shape).to_array(),
+            light: (e.color * (strength * dark)).extend(size).to_array(),
+            aim: [e.facing.x, e.facing.z, length, aim],
+        };
+        let (halo, pool) = match e.kind {
+            Kind::Head => (0.62, Some((2., 0.055, 7.5, 34.))),
+            Kind::Tail => (0.50, Some((1., 0.17, 1.0, 3.4))),
+            Kind::Own => (0.34, None),
+            Kind::Signal => (0.56, None),
+        };
+        if let Some((shape, strength, width, length)) = pool {
+            out.push(quad(shape, strength, width, length, 0.));
+        }
+        out.push(quad(0., halo, e.size, 0., 1.));
+    }
+}
+
+/// Screen blending: crossing beams brighten without clipping.
+#[cfg(target_arch = "wasm32")]
+pub fn screen() -> wgpu::BlendState {
+    use wgpu::{BlendComponent, BlendFactor, BlendOperation};
+    let add = |src_factor, dst_factor| BlendComponent { src_factor, dst_factor, operation: BlendOperation::Add };
+    wgpu::BlendState { color: add(BlendFactor::One, BlendFactor::OneMinusSrc), alpha: add(BlendFactor::Zero, BlendFactor::One) }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub use gpu::Glow;
+
+#[cfg(target_arch = "wasm32")]
+mod gpu {
+    use super::*;
+    use crate::render::frame::{Frame, SceneLayer, Toggle};
+    use crate::render::layers::env_gpu::{floats, Kit, Pipe};
+    use crate::render::renderer::{Painter, Renderer};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct Lamps {
+        kit: Kit,
+        group: wgpu::BindGroup,
+        pipeline: wgpu::RenderPipeline,
+        buffer: wgpu::Buffer,
+        count: u32,
+    }
+
+    impl Lamps {
+        fn new(r: &Renderer) -> Self {
+            let kit = Kit::new(r);
+            let module = kit.module("glow", include_str!("../shaders/glow.wgsl"));
+            let layout = kit.layout("glow", &[]);
+            let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+            let pipeline = kit.pipeline(&Pipe {
+                label: "glow", module: &module, vs: "vs_glow", fs: "fs_glow",
+                buffers: &[Some(floats(12, wgpu::VertexStepMode::Instance, &attributes))],
+                layout: &layout, blend: Some(screen()), cull: None, depth_write: false,
+            });
+            let buffer = kit.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("glow"),
+                size: (MAX_EMITTERS * 2 * size_of::<Quad>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            Self { group: kit.group("glow", &layout, &[]), pipeline, buffer, count: 0, kit }
+        }
+    }
+
+    impl Painter for Lamps {
+        fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
+            if self.count > 0 {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(1, &self.group, &[]);
+                pass.set_vertex_buffer(0, self.buffer.slice(..));
+                pass.draw(0..6, 0..self.count);
+            }
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Glow {
+        painter: Option<Rc<RefCell<Lamps>>>,
+        quads: Vec<Quad>,
+    }
+
+    impl SceneLayer for Glow {
+        fn name(&self) -> &'static str {
+            "glow"
+        }
+
+        fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            let dark = r.after_dark();
+            // The tail lamps the chase camera looks at.
+            let [_, _, running, rear] = f.body_lamps;
+            if let Some(size) = f.body_size.filter(|_| running != 0 && dark > 0.) {
+                let brake = if rear & crate::render::uniforms::Instance::BRAKE != 0 { 2.2 } else { 0.9 };
+                r.emitters.extend([-0.63, 0.63].map(|x| Emitter {
+                    position: Vec3::new(x, 0.93, f.body_z + size.z * 0.5 - 0.16),
+                    facing: Vec3::Z, color: TAIL * brake, size: 0.30, kind: Kind::Own,
+                }));
+            }
+            quads(&r.emitters, r.camera.eye(), if f.layers.has(Toggle::SignalsOnly) { 0. } else { dark }, &mut self.quads);
+            if dark == 0. {
+                self.quads.clear();
+            }
+            if self.painter.is_none() && self.quads.is_empty() {
+                return;
+            }
+            if self.painter.as_ref().is_some_and(|p| p.borrow().kit.target != r.target()) {
+                r.remove_painter(&self.painter.take().expect("checked"));
+            }
+            let p = self.painter.get_or_insert_with(|| {
+                let p = Rc::new(RefCell::new(Lamps::new(r)));
+                r.add_painter(p.clone());
+                p
+            });
+            let mut p = p.borrow_mut();
+            p.count = self.quads.len() as u32;
+            if p.count > 0 {
+                p.kit.queue.write_buffer(&p.buffer, 0, bytemuck::cast_slice(&self.quads));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lamps_sit_on_the_box_and_face_outwards() {
+        let mut out = vec![];
+        // Facing the camera car from 20 m ahead.
+        vehicle(Vec3::new(3., 0.7, -20.), Vec3::Z, Vec3::new(1.9, 1.5, 4.6), false, 1., &mut out);
+        assert_eq!(out.len(), 4);
+        for e in &out {
+            let ahead = (e.position - Vec3::new(3., 0., -20.)).dot(e.facing);
+            assert!((ahead - 2.3).abs() < 1e-5 && (0.5..1.2).contains(&e.position.y));
+            assert!(((e.position.x - 3.).abs() - 0.703).abs() < 1e-3);
+            assert_eq!(e.kind == Kind::Head, e.facing.z > 0.);
+        }
+        out.clear();
+        vehicle(Vec3::ZERO, Vec3::NEG_Z, Vec3::new(0.8, 1.5, 2.1), true, 1., &mut out);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn keeps_the_nearest_lamps_within_the_buffer() {
+        let lamp = |z: f32| Emitter { position: Vec3::new(0., 1., -z), facing: Vec3::Z, color: HEAD, size: 0.5, kind: Kind::Head };
+        let row: Vec<_> = (0..400).rev().map(|i| lamp(i as f32)).collect();
+        let mut out = vec![];
+        quads(&row, Vec3::ZERO, 1., &mut out);
+        assert_eq!(out.len(), 2 * MAX_EMITTERS);
+        assert!(out.iter().all(|q| q.at[2] > -(MAX_EMITTERS as f32)));
+        quads(&[lamp(400.)], Vec3::ZERO, 1., &mut out);
+        assert!(out.is_empty());
+    }
+}

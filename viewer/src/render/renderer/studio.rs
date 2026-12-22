@@ -1,0 +1,142 @@
+//! Refine only identical Park frames. Start with a centred sample for
+//! motion, then add symmetric subpixel pairs on subsequent live draws.
+use super::{FrameUniform, ModelId, Reflection, Renderer};
+
+const OFFSETS: [[f32; 2]; 9] = [
+    [0., 0.], [-0.38, 0.17], [0.38, -0.17], [0.17, 0.38], [-0.17, -0.38],
+    [-0.39, -0.28], [0.39, 0.28], [-0.26, 0.41], [0.26, -0.41],
+];
+
+#[derive(Default)]
+pub(super) struct Samples {
+    key: Option<([ModelId; 2], FrameUniform)>,
+    count: usize,
+    last_draw: Option<f64>,
+    refine_at: f64,
+}
+
+impl Samples {
+    pub fn invalidate(&mut self, id: ModelId) {
+        if self.key.as_ref().is_some_and(|(ids, _)| ids.contains(&id)) {
+            self.key = None;
+        }
+    }
+
+    pub fn next(&mut self, ids: [ModelId; 2], frame: FrameUniform, now: f64) -> Option<[f32; 2]> {
+        // A slow refinement can trigger a resolution change and discard
+        // the entire average. If a sample missed the 50 Hz deadline, space
+        // out optional samples to spend at most one interval in eight.
+        if let Some(last) = self.last_draw.take() {
+            let elapsed = now - last;
+            if elapsed > 20. {
+                self.refine_at = now + (7. * elapsed).min(1000.);
+            }
+        }
+        if self.key.as_ref() != Some(&(ids, frame)) {
+            self.key = Some((ids, frame));
+            self.count = 0;
+        } else if now < self.refine_at {
+            return None;
+        }
+        let offset = *OFFSETS.get(self.count)?;
+        self.count += 1;
+        self.last_draw = Some(now);
+        Some(offset)
+    }
+}
+
+pub(super) struct Image {
+    pub view: wgpu::TextureView,
+    pub group: wgpu::BindGroup,
+}
+
+pub(super) struct Studio {
+    pub reflection: Reflection,
+    pub samples: Samples,
+    pub current: Image,
+    pub average: Image,
+}
+
+impl Studio {
+    pub fn target(&self) -> &wgpu::TextureView {
+        if self.samples.count == 1 { &self.average.view } else { &self.current.view }
+    }
+
+    // The projection changes only for the geometry draw. Keep the capture
+    // key and the floor's inverse projection stable across all samples.
+    pub fn jitter(frame: &mut FrameUniform, [x, y]: [f32; 2], (w, h): (u32, u32)) {
+        for col in &mut frame.view_proj {
+            col[0] += col[3] * (2. * x / w as f32);
+            col[1] += col[3] * (2. * y / h as f32);
+        }
+    }
+
+    pub fn composite(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        renderer: &Renderer,
+        output: &wgpu::TextureView,
+        updated: bool,
+    ) {
+        let mut draw = |target: &wgpu::TextureView, source: &Image, weight: f64| {
+            let load = if weight == 1. { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("studio resolve"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target, depth_slice: None, resolve_target: None,
+                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &renderer.frame_group, &[]);
+            pass.set_bind_group(1, &source.group, &[]);
+            pass.set_pipeline(&renderer.pipelines.resolve);
+            pass.set_blend_constant(wgpu::Color { r: weight, g: weight, b: weight, a: weight });
+            pass.draw(0..3, 0..1);
+        };
+        if updated && self.samples.count > 1 {
+            draw(&self.average.view, &self.current, 1. / self.samples.count as f64);
+        }
+        draw(output, &self.average, 1.);
+    }
+}
+
+#[test]
+fn stationary_samples_converge_and_changes_restart_at_pixel_center() {
+    use bytemuck::Zeroable;
+    let mut samples = Samples::default();
+    let mut frame = FrameUniform::zeroed();
+    let mut center = [0.; 2];
+    for i in 0..OFFSETS.len() {
+        let [x, y] = samples.next([2, 3], frame, i as f64 * 16.).unwrap();
+        center[0] += x;
+        center[1] += y;
+    }
+    assert_eq!(center, [0., 0.]);
+    samples.invalidate(1);
+    assert_eq!(samples.next([2, 3], frame, 144.), None);
+    for id in [2, 3] {
+        samples.invalidate(id);
+        assert_eq!(samples.next([2, 3], frame, 160.), Some([0., 0.]));
+    }
+    frame.view_proj[0][0] = 1.;
+    assert_eq!(samples.next([2, 3], frame, 176.), Some([0., 0.]));
+}
+
+#[test]
+fn slow_samples_defer_only_refinement_never_model_or_camera_updates() {
+    use bytemuck::Zeroable;
+    let mut samples = Samples::default();
+    let mut frame = FrameUniform::zeroed();
+    let ids = [1, 2];
+    assert_eq!(samples.next(ids, frame, 0.), Some(OFFSETS[0]));
+    for ms in [90., 107., 124., 719.] {
+        assert_eq!(samples.next(ids, frame, ms), None);
+    }
+    assert_eq!(samples.next(ids, frame, 720.), Some(OFFSETS[1]));
+    samples.invalidate(1);
+    assert_eq!(samples.next(ids, frame, 810.), Some(OFFSETS[0]));
+    frame.camera[0] += 0.1;
+    assert_eq!(samples.next(ids, frame, 900.), Some(OFFSETS[0]));
+    assert_eq!(samples.next(ids, frame, 990.), None);
+}

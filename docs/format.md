@@ -1,0 +1,35 @@
+# Recording format
+
+- Each payload is a `UISV` FlatBuffer, sometimes wrapped in `compdat\0` and raw LZ4.
+- Root fields: 0 sequence, 1 type, 2 table, 3 apparent source clock.
+- [`scripts/zurich.mjs`](../scripts/zurich.mjs) writes a complete file from scratch.
+
+## Parking scans
+
+- Type 29, about 40 rounds per second. Part name in table field 4, image in field 9.
+- `origin_N`, `keyframe_N` — frame links to `ego`, without an image. The viewer needs them to place the paint.
+- `surface_part_0000` — painted-line mask, 510 × 622 JPEG, 3.75 cm cells.
+- `dense_part_NNNN` — two or three 7.5 cm height slices, only for the **Parking scans** layer.
+- The APE sends each keyframe three to four times within about 100 ms. Repeats differ only in sequence and clock.
+
+## Files
+
+- `.fsdv2`, little-endian. Header `FSDLOG\0\x02`, then blocks of complete records.
+- Record — Unix ns (i64), source length (u16), payload length (u32), CRC-32 (u32), source, payload.
+- Record CRC covers the first 14 bytes plus source and payload.
+- Block header (3 × u32) — stored size, expanded size, expanded CRC-32.
+- Equal sizes — raw. Otherwise Zstd.
+- Normal block limits — 2 s or 4 MiB. No footer.
+
+## Source tokens
+
+- Source — sender `ip:port`, then optional tags. Ignore unknown keys.
+- `;brake=0|1` — brake lamps or pedal. Refresh 100 ms. Expire 200 ms.
+- `;state=N` — openings as decimal u16 without leading zeros.
+- Poll every 200 ms. Emit changes, refresh each second, expire after 2 s.
+- Bits 0–3 — LF, RF, LR, RR doors.
+- Bits 4–6 — hood, liftgate, charge port. Bit 7 stays clear. APE supplies gear.
+- High byte — liftgate travel (1–255). Zero means binary pose.
+- `;omit=N` — the recorder left out N parking slices since the last such tag. The viewer does not count them as missing sequence IDs.
+
+[Signals](signals.md) · [Viewer](viewer.md)

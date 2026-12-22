@@ -1,0 +1,103 @@
+//! The lanes beside the car, as limits on where the centreline of the
+//! mapped road can run. The map doesn't say which lane the car is in and
+//! the car may not report every lane, so this is a range, not a point.
+use crate::analysis::geo::drive::Lanes;
+use crate::analysis::manoeuvre::manoeuvring;
+use crate::log::Log;
+
+/// Lateral offsets, metres right of the car, at its own cross section.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Section {
+    ego: [f32; 2],
+    /// The ego lane and those adjoining it without a gap.
+    run: [f32; 2],
+}
+
+/// Lanes further apart than this have a median or a verge between them.
+const GAP: f32 = 0.9;
+/// Lane edges are read within this distance along the road, metres.
+const NEAR: f32 = 8.;
+
+impl Section {
+    pub fn at(log: &Log, time: f64) -> Option<Self> {
+        [time, time - 0.3, time - 0.6].into_iter().find_map(|t| {
+            let packet = log.lanes.packets.sample(t)?;
+            Self::of(log.lanes.packets.items(packet).iter().take(16).filter_map(|lane| {
+                let [_, left, right] = log.lanes.lines(lane);
+                let edge = |line: &[crate::log::LanePoint]| {
+                    line.iter().min_by(|a, b| a.x.abs().total_cmp(&b.x.abs())).filter(|p| p.x.abs() < NEAR).map(|p| -p.y)
+                };
+                Some((lane.ego, [edge(left)?, edge(right)?]))
+            }))
+        })
+    }
+
+    /// Both ranges at `time` on a street of these half-widths, None while
+    /// shuffling: the lanes seen there are guesses.
+    pub fn lanes(log: &Log, time: f64, half: [f64; 2]) -> Option<Lanes> {
+        if manoeuvring(log, time) > 0.5 || !super::street::plausible(half) {
+            return None;
+        }
+        let section = Self::at(log, time)?;
+        Some([section.twoway(half), section.oneway()])
+    }
+
+    pub fn of(lanes: impl Iterator<Item = (bool, [f32; 2])>) -> Option<Self> {
+        let mut lanes: Vec<_> = lanes.filter(|(_, [l, r])| (1.8..=6.).contains(&(r - l))).collect();
+        // A lane change reports the car astride, never beyond, its lane.
+        let ego = lanes.iter().filter(|(ego, [l, r])| *ego && *l < 0.5 && *r > -0.5).map(|l| l.1)
+            .min_by(|a, b| (a[0] + a[1]).abs().total_cmp(&(b[0] + b[1]).abs()))?;
+        lanes.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        let mut run = ego;
+        for (_, [l, r]) in &lanes {
+            if *r > run[1] && (l - run[1]).abs() < GAP {
+                run[1] = *r;
+            }
+        }
+        for (_, [l, r]) in lanes.iter().rev() {
+            if *l < run[0] && (r - run[0]).abs() < GAP {
+                run[0] = *l;
+            }
+        }
+        Some(Section { ego, run })
+    }
+
+    /// The centre of a carriageway in our direction: our lane, with the
+    /// adjoining lanes of either side or both.
+    pub fn oneway(&self) -> [f32; 2] {
+        let centres = [self.ego, self.run, [self.ego[0], self.run[1]], [self.run[0], self.ego[1]]].map(|[l, r]| (l + r) * 0.5);
+        [centres.iter().copied().fold(f32::INFINITY, f32::min), centres.iter().copied().fold(f32::NEG_INFINITY, f32::max)]
+    }
+
+    /// The middle of a road with both directions: of all the lanes seen,
+    /// or our left edge when some are missing or parked on.
+    pub fn twoway(&self, half: [f64; 2]) -> [f32; 2] {
+        let middle = (half[1] - half[0]) as f32 * 0.5;
+        [middle.min(self.ego[0]), middle.max(self.ego[0])]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_median_ends_the_carriageway() {
+        let lanes = [(false, [-9., -5.8]), (true, [-1.8, 1.7]), (false, [1.6, 5.2])];
+        let s = Section::of(lanes.into_iter()).unwrap();
+        assert_eq!(s.run, [-1.8, 5.2]);
+        let [lo, hi] = s.oneway();
+        assert!((lo + 0.05).abs() < 1e-3 && (hi - 1.7).abs() < 1e-3);
+        assert!(Section::of([(true, [2., 5.])].into_iter()).is_none(), "beside the car");
+    }
+
+    #[test]
+    fn a_two_way_middle_lies_left_of_us_unless_we_drive_left() {
+        let right = Section::of([(true, [-1.8, 1.7]), (false, [-4.7, -1.8])].into_iter()).unwrap();
+        let [lo, hi] = right.twoway([8., 2.2]);
+        assert!((lo + 2.9).abs() < 1e-3 && (hi + 1.8).abs() < 1e-3);
+        let left = Section::of([(true, [-1.7, 1.8]), (false, [1.8, 4.7])].into_iter()).unwrap();
+        // Lanes on our right are ours or, driving left, oncoming.
+        assert_eq!(left.twoway([2.2, 4.7]), [-1.7, 1.25]);
+    }
+}

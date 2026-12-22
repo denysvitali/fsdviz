@@ -1,0 +1,80 @@
+//! A rolling drive for the car's dashboard. Warm the next window before dropping
+//! the previous one so sparse lanes and pose history survive the transition.
+use super::{
+    scene::{Frame, Scene},
+    RecordFile,
+};
+use crate::{
+    render::camera::View,
+    ui::live::{Clock, Window},
+};
+use wasm_bindgen::prelude::*;
+use web_sys::HtmlCanvasElement;
+
+#[wasm_bindgen]
+pub struct LiveScene {
+    scene: Scene,
+    live: Window,
+    clock: Clock,
+}
+
+#[wasm_bindgen]
+impl LiveScene {
+    pub async fn create(
+        canvas: HtmlCanvasElement,
+        overlay: HtmlCanvasElement,
+        model: &str,
+        finish: &str,
+        night: bool,
+        plate: Vec<u8>,
+    ) -> Result<LiveScene, JsValue> {
+        console_error_panic_hook::set_once();
+        crate::render::assets::set_firmware(true);
+        let mut scene = Scene::new(canvas, overlay, RecordFile::none()).await?;
+        scene.set_car_input(true);
+        let clock = Clock::new(scene.quality());
+        scene.set_live_detail(clock.budget.detail());
+        scene.set_night(night);
+        scene.set_view(View::Follow);
+        scene.set_live_model(model, finish, plate).await?;
+        Ok(Self {
+            scene,
+            live: Window::default(),
+            clock,
+        })
+    }
+
+    pub fn set_state(&mut self, state: u16) {
+        self.scene.set_car_state(state, &mut self.clock);
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.scene.live_camera(self.scene.state & 128 != 0, (0., 0.), 1., true);
+        self.clock.redraw();
+    }
+
+    pub fn push(&mut self, bytes: &[u8], now: f64) -> Result<bool, JsValue> {
+        let updated = self.live.push(bytes)?;
+        if updated {
+            self.clock.receive(self.live.drive.log().duration, now);
+        }
+        Ok(updated)
+    }
+
+    /// Request another animation callback only while a fresh observation
+    /// is pending or the car camera is held or easing back in Park.
+    pub fn draw(&mut self, now: f64) -> bool {
+        let camera = self.scene.step_input(now);
+        if camera {
+            self.clock.redraw();
+        }
+        let Some(time) = self.clock.callback(now) else {
+            return true;
+        };
+        if self.live.take_rollover() {
+            self.scene.reset_history();
+        }
+        self.scene.draw_live(&Frame::live(&self.live.drive, time), &self.live.drive, now, &mut self.clock);
+        self.clock.pending() || camera
+    }
+}

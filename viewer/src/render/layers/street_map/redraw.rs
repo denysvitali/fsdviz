@@ -1,0 +1,169 @@
+//! Draws the next map around a new anchor, one part per frame: a whole
+//! map takes several frames' time and the car needs one every 48 m.
+use super::{follows, land, raster, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
+use crate::render::layers::underpass::Cuts;
+use glam::Mat4;
+
+#[derive(Clone, Copy)]
+enum Part {
+    Built,
+    Soften,
+    Shade(usize),
+    Cover,
+    Roads,
+    Lanes(usize),
+    Ends,
+    Finish,
+}
+
+/// Frames for the roads, the costliest part.
+const BANDS: usize = 4;
+
+pub(super) struct Redraw {
+    pub anchor: (f64, f64),
+    pub tiles: Vec<TileId>,
+    /// Built with the roads. The shown ones stay until the map is done.
+    pub networks: Vec<tiles::Tile>,
+    /// The `Nearby::revision` drawn.
+    pub details: u64,
+    pub pixels: Vec<u8>,
+    pub islands: Vec<u8>,
+    pub painter: land::Painter,
+    /// The driven path about the anchor.
+    route: Vec<Vec2>,
+    highways: Vec<raster::Segment>,
+    roads: Option<raster::Drawing>,
+    part: Part,
+}
+
+fn point(m: &Mat4, p: Vec2) -> Vec2 {
+    m.transform_point3(p.extend(0.)).xy()
+}
+
+fn cell(m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
+    move |p| (point(&m, p) / SPAN + 0.5) * land::SIZE as f32
+}
+
+impl Redraw {
+    pub fn new(geo: &GeoFrame, route: Vec<[f32; 2]>, tiles: Vec<TileId>, networks: Vec<tiles::Tile>, details: u64) -> Self {
+        let anchor = geo.car();
+        let to_map = geo.enu_to_scene(anchor).inverse();
+        Self {
+            anchor, tiles, networks, details,
+            pixels: vec![0; SIZE * SIZE],
+            islands: vec![0; SIZE * SIZE],
+            painter: land::Painter::new(land::Land::default()),
+            route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
+            highways: vec![],
+            roads: None,
+            part: Part::Built,
+        }
+    }
+
+    /// Draws one part. True when the map is complete.
+    pub fn step<'a>(&mut self, geo: &GeoFrame, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) -> bool {
+        // Independent of the car and of the correction in use.
+        let to_map = geo.enu_to_scene(self.anchor).inverse();
+        let model = |tile: TileId| to_map * geo.enu_to_scene(tile.center());
+        self.part = match self.part {
+            Part::Built => {
+                self.built(model, plans, details);
+                Part::Soften
+            }
+            Part::Soften => {
+                self.painter.soften();
+                Part::Shade(0)
+            }
+            Part::Shade(row) => {
+                let end = row + SIZE / 2;
+                self.painter.shade(row..end);
+                if end < SIZE { Part::Shade(end) } else { Part::Roads }
+            }
+            Part::Cover => {
+                for plan in plans {
+                    self.painter.cover(&plan.land, cell(model(plan.tile)));
+                }
+                for (tile, d) in &details.tiles {
+                    self.painter.cover(&d.land, cell(model(*tile)));
+                }
+                Part::Finish
+            }
+            Part::Roads => {
+                tiles::refresh(&mut self.networks, plans, details);
+                self.roads(model);
+                Part::Lanes(0)
+            }
+            Part::Lanes(row) => {
+                let end = (row + SIZE / BANDS).min(SIZE);
+                if let Some(roads) = &mut self.roads { roads.band(row..end, &mut self.pixels); }
+                if end < SIZE { Part::Lanes(end) } else { Part::Ends }
+            }
+            Part::Ends => {
+                // Explicit land polygons painted next take precedence over inferred paving.
+                if let Some(roads) = self.roads.take() {
+                    self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
+                    self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
+                }
+                Part::Cover
+            }
+            Part::Finish => {
+                raster::filter_gaps(&mut self.pixels);
+                self.painter.land.open_highways(&self.highways, &self.pixels, &mut { MAX_WORK });
+                return true;
+            }
+        };
+        false
+    }
+
+    /// Every tile's zones and roofs before any cover: a lot runs across
+    /// the seam between two tiles.
+    fn built<'a>(&mut self, model: impl Fn(TileId) -> Mat4, plans: impl Iterator<Item = &'a Plan>, details: &Nearby) {
+        for plan in plans {
+            let project = cell(model(plan.tile));
+            self.painter.zones(&plan.land, project);
+            for part in plan.parts.iter().filter(|p| p.min_height < 3.) {
+                let centre = project((Vec2::from(part.min) + Vec2::from(part.max)) * 0.5);
+                let reach = Vec2::from(part.min).distance(Vec2::from(part.max)) * (0.5 * land::SIZE as f32 / SPAN);
+                if centre.cmpgt(Vec2::splat(-reach)).all() && centre.cmplt(Vec2::splat(land::SIZE as f32 + reach)).all() {
+                    self.painter.roof(&plan.points, &plan.rings[part.rings.clone()], project);
+                }
+            }
+        }
+        for (tile, d) in &details.tiles {
+            self.painter.zones(&d.land, cell(model(*tile)));
+        }
+    }
+
+    fn roads(&mut self, model: impl Fn(TileId) -> Mat4) {
+        let mut all = vec![];
+        for tile in &self.networks {
+            let m = model(tile.id);
+            for way in &tile.network.ways {
+                let last = way.line.len().saturating_sub(2);
+                all.extend(way.line.windows(2).enumerate().map(|(i, w)| raster::Segment {
+                    a: point(&m, w[0]), b: point(&m, w[1]), half: way.half,
+                    ends: [i == 0, i == last].map(|end| end && way.ring.is_none()), structure: way.structure, class: way.class,
+                }));
+            }
+            for ring in &tile.network.rings {
+                raster::island(&mut self.islands, point(&m, ring.centre), ring.radius - ring.half);
+            }
+        }
+        let cuts = Cuts::under(&mut all, &self.route);
+        let mut segments = vec![];
+        for s in &all {
+            let first = segments.len();
+            if !s.structure {
+                cuts.outside(s.a, s.b, |a, b| segments.push(raster::Segment { a, b, ends: [s.ends[0] || a != s.a, s.ends[1] || b != s.b], ..*s }));
+            } else if follows(s.a, s.b, &self.route) {
+                segments.push(*s);
+            }
+            if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }
+        }
+        for tile in &mut self.networks {
+            let back = model(tile.id).inverse();
+            tile.cuts = cuts.placed(|p| point(&back, p));
+        }
+        self.roads = Some(raster::Drawing::new(segments, MAX_WORK));
+    }
+}

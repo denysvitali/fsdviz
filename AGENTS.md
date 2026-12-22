@@ -1,0 +1,27 @@
+# fsdviz
+
+Public website, and the viewer the car uses. Everything committed or built here is published.
+
+## Never add
+
+- Recordings of real drives, their names, dates or places. Demos and tests are synthetic, in central Zurich.
+- Links to private drive folders.
+- API keys. `FSDVIZ_GOOGLE_TILES_KEY` is for private builds only, never for this repository's CI.
+- Tesla assets. Models come from `scripts/models.mjs`. The car's host supplies its own.
+
+`npm run check:private` enforces this in CI. Extend it rather than working around it.
+
+## Layout
+
+- `viewer/` — Rust crate: `log` (decoding), `analysis`, `scenery` (map tiles), `render` (wgpu), `ui` (Leptos). `--features native` builds the car's `fsd-apviz`.
+- `src/` — the web page around it. `scripts/` — wasm build, generators, screenshots.
+- `assets/models`, `public/examples` — generated: `npm run models`, `npm run demo`.
+- `docs/` — start at `docs/viewer.md`.
+
+## Check
+
+- `cd viewer && mise exec -- cargo test --features native`, plus the clippy commands in `.github/workflows/site.yml`.
+- `mise exec -- npm run wasm && mise exec -- npm test && mise exec -- npm run build`.
+- Look at rendering changes with `scripts/replay-frames.mjs` (docs/viewer.md § Screenshots).
+- The wasm-bindgen versions in `mise.toml` and `viewer/Cargo.toml` must match.
+- `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are used by the car's host. Change both sides together.

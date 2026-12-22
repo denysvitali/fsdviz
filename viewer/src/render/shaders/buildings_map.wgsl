@@ -1,0 +1,312 @@
+// Buildings of the 3D map (render/layers/buildings_mesh/map.rs): painted
+// plaster, storeys of windows, shops, tiled and gravel roofs. Everything is
+// drawn from metres along the wall and fades to its own average before it
+// gets finer than a pixel. Materials: 0–4 walls by use, 5 trim, 7 tiles,
+// 8 gable, 9 deck, 10 light on the pavement.
+
+const MAP_TILES: u32 = 7u;
+const MAP_GABLE: u32 = 8u;
+const MAP_DECK: u32 = 9u;
+const MAP_SPILL: u32 = 10u;
+const WARM: vec3f = vec3f(1.0, 0.61, 0.29);
+
+// Facade coordinates of the map's own materials; walls keep theirs.
+fn map_facade(v: BuildingIn, facade: vec2f) -> vec2f {
+    let kind = (v.id >> 20u) & 15u;
+    if (kind == MAP_TILES) {
+        // Metres along the eaves and up the slope.
+        let eaves = normalize(vec2f(-v.normal.y, v.normal.x) + vec2f(1e-5, 0.0));
+        return vec2f(dot(v.position.xy, eaves), v.colour.a * f32(v.id >> 24u) * 0.1);
+    }
+    if (kind == MAP_GABLE || kind == MAP_SPILL) {
+        return vec2f(v.normal.w, v.colour.a) * vec2f(v.wall) * 0.01;
+    }
+    return facade;
+}
+
+fn hash2(a: f32, b: f32, seed: f32) -> f32 {
+    return cloud_hash(vec2f(a * 3.7 + seed * 91.3, b * 5.9 + seed * 47.1 + 0.37));
+}
+
+// 1 between lo and hi.
+fn span(x: f32, lo: f32, hi: f32, aa: f32) -> f32 {
+    return smoothstep(lo - aa, lo + aa, x) * (1.0 - smoothstep(hi - aa, hi + aa, x));
+}
+
+fn boxed(p: vec2f, lo: vec2f, hi: vec2f, aa: vec2f) -> f32 {
+    return span(p.x, lo.x, hi.x, aa.x) * span(p.y, lo.y, hi.y, aa.y);
+}
+
+fn night() -> f32 {
+    return select(0.0, frame.scenery.w, recorded_light());
+}
+
+// Two neighbouring windows often share a room. Few homes are lit, each
+// with its own lamp. Constant over time.
+fn map_room(bay: vec2f, seed: f32, business: bool) -> vec3f {
+    let share = mix(0.18, 0.40, cloud_hash(vec2f(seed * 57.0, 3.0)));
+    let flat_lit = step(hash2(floor(bay.x * 0.5), bay.y, seed), share * 0.7);
+    let room_lit = step(hash2(bay.x, bay.y, seed + 0.31), share * 0.45);
+    let tone = hash2(bay.x, bay.y, seed + 0.57);
+    let level = hash2(bay.x, bay.y, seed + 0.83);
+    var lamp = mix(vec3f(1.0, 0.50, 0.19), vec3f(1.0, 0.77, 0.50), tone);
+    lamp = select(lamp, vec3f(0.80, 0.88, 0.95), business && tone > 0.4);
+    return lamp * (0.24 + 0.60 * level * level) * max(flat_lit, room_lit);
+}
+
+fn map_glass(input: BuildingOut, level: f32, tone: f32) -> vec3f {
+    let view = normalize(frame.camera.xyz - input.world);
+    let grazing = 1.0 - abs(dot(view, normalize(input.normal)));
+    let sky = mix(vec3f(0.13, 0.17, 0.21), vec3f(0.34, 0.44, 0.54), clamp(0.55 * level + 0.7 * grazing * grazing, 0.0, 1.0));
+    return sky * (0.62 + 0.5 * tone);
+}
+
+// Ground floor of a shop wall: piers, glazing, a sign band.
+fn map_shop(input: BuildingOut, wall: vec3f, x: f32, h: f32, storey: f32, aa: vec2f, seed: f32) -> vec3f {
+    let count = max(1.0, round(input.size.x / 3.6));
+    let pitch = input.size.x / count;
+    let bay = floor(x / pitch);
+    let at = x - bay * pitch;
+    let top = min(storey - 0.75, 2.75);
+    let unit = floor(bay / 2.0);
+    let glazed = boxed(vec2f(at, h), vec2f(0.22, 0.38), vec2f(pitch - 0.22, top), aa);
+    let bars = max(1.0 - smoothstep(0.03, 0.03 + aa.x, abs(at - pitch * 0.5)), 1.0 - smoothstep(0.03, 0.03 + aa.y, abs(h - top + 0.5)));
+    let sign_hue = hash2(unit, 1.0, seed);
+    let accent = mix(mix(vec3f(0.10, 0.13, 0.15), vec3f(0.30, 0.09, 0.07), step(0.55, sign_hue)), vec3f(0.08, 0.18, 0.15), step(0.8, sign_hue));
+    let stone = wall * 0.72;
+    var colour = mix(stone, accent, span(h, top + 0.12, top + 0.58, aa.y));
+    let glass = map_glass(input, h / top, hash2(bay, 2.0, seed));
+    colour = mix(colour, mix(glass, vec3f(0.09), 0.8 * bars), glazed);
+    // Most windows stay dimly lit after closing.
+    let on = step(hash2(unit, 5.0, seed), 0.7);
+    let lamp = mix(WARM, vec3f(0.95, 0.88, 0.76), hash2(unit, 7.0, seed));
+    lamplight = lamp * night() * on * (0.20 + 0.30 * h / top) * glazed * (1.0 - 0.8 * bars);
+    return colour;
+}
+
+fn map_industrial(input: BuildingOut, wall: vec3f, x: f32, h: f32, aa: vec2f, blur: vec2f) -> vec3f {
+    let ribs = 1.0 - smoothstep(0.10, 0.30, blur.x);
+    var colour = wall * (1.0 + 0.10 * ribs * sin(x * 20.94));
+    let size = input.size;
+    let count = max(1.0, round(size.x / 6.0));
+    let pitch = size.x / count;
+    let bay = floor(x / pitch);
+    let at = x - bay * pitch;
+    let seed = input.style;
+    let near = 1.0 - smoothstep(0.10, 0.42, blur.x / pitch);
+    let glass = map_glass(input, h / size.y, hash2(bay, 0.0, seed));
+    let high = span(h, size.y - 1.75, size.y - 0.8, aa.y) * span(at, 0.35, pitch - 0.35, aa.x);
+    colour = mix(colour, glass, high * select(0.0, 1.0, size.y > 4.0) * near);
+    // Loading doors in some of the bays.
+    if (size.y > 4.4 && hash2(bay, 9.0, seed) < 0.3) {
+        let slats = 1.0 - 0.10 * step(0.5, fract(h / 0.45)) * (1.0 - smoothstep(0.1, 0.25, blur.y));
+        colour = mix(colour, vec3f(0.36, 0.39, 0.41) * slats, boxed(vec2f(at, h), vec2f(pitch * 0.5 - 1.7, 0.0), vec2f(pitch * 0.5 + 1.7, 3.4), aa) * near);
+    }
+    lamplight = vec3f(0.75, 0.83, 0.88) * night() * high * near * 0.22 * step(hash2(floor(bay * 0.34), 4.0, seed), 0.2);
+    return colour;
+}
+
+fn map_wall(input: BuildingOut, blur: vec2f) -> vec3f {
+    let size = input.size;
+    let x = abs(input.facade.x);
+    let h = input.facade.y;
+    let kind = input.material & 15u;
+    let bits = input.material >> 4u;
+    let floors = max(1.0, f32(bits & 63u));
+    let under_gable = (bits & 64u) != 0u;
+    let shop = (bits & 128u) != 0u;
+    let seed = fract(input.style + size.x * 0.173);
+    let aa = max(blur * 0.6, vec2f(0.006));
+    let edge = size.y - h;
+
+    // Paler with height, darker where the ground and the eaves shade it.
+    var wall = input.colour * mix(0.84, 1.03, smoothstep(0.0, max(6.0, size.y), h));
+    wall *= mix(0.74, 1.0, smoothstep(0.0, 1.5, h));
+    if (!under_gable) {
+        wall *= mix(0.58, 1.0, smoothstep(0.05, 0.85, edge));
+    }
+    wall *= 1.0 + 0.10 * (cloud_noise(vec2f(x * 0.7 + seed * 40.0, h * 0.35)) - 0.5);
+    if (kind == 4u) {
+        return map_industrial(input, wall, x, h, aa, blur);
+    }
+    let business = kind == 3u;
+    let storey = size.y / floors;
+    let level = min(floor(h / storey), floors - 1.0);
+    let y = h - level * storey;
+    // A stone plinth and, on blocks, a moulding at each floor.
+    let luma = dot(wall, vec3f(0.2126, 0.7152, 0.0722));
+    wall = mix(wall, vec3f(luma) * vec3f(0.70, 0.67, 0.63), 1.0 - smoothstep(0.45 - aa.y, 0.45 + aa.y, h));
+    if (floors >= 3.0 || kind == 2u) {
+        let fine = 1.0 - smoothstep(0.08, 0.35, blur.y);
+        let above = select(1.0, 0.0, level < 0.5);
+        wall *= 1.0 + fine * above * (0.13 * span(y, 0.0, 0.13, aa.y) - 0.16 * span(y, -0.10, 0.0, aa.y));
+    }
+    if (tile.params.y == 0.0 || size.x < 1.9 || size.y < 2.2) {
+        return wall;
+    }
+    if (shop && level < 0.5) {
+        let plain = mix(wall * 0.72, vec3f(0.17, 0.21, 0.25), 0.55);
+        let seen = 1.0 - smoothstep(0.25, 0.9, max(blur.x, blur.y));
+        let front = map_shop(input, wall, x, h, storey, aa, seed);
+        lamplight = mix(WARM * night() * 0.12, lamplight, seen);
+        return mix(plain, front, seen);
+    }
+
+    let spacing = select(2.7 + 0.9 * input.style, 1.9, business);
+    let count = max(1.0, round(size.x / spacing));
+    let pitch = size.x / count;
+    let bay = vec2f(min(floor(x / pitch), count - 1.0), level);
+    let p = vec2f(x - (bay.x + 0.5) * pitch, y);
+    let pick = hash2(bay.x, bay.y, seed);
+    let door = !business && level < 0.5 && input.facade.x < 0.0 && count >= 2.0 && bay.x == floor(count * 0.5);
+    // Homes leave some bays blank; French windows on some upper floors.
+    let blank = !business && !door && count > 2.0 && pick > 0.91;
+    let tall = kind == 2u && level > 0.5 && fract(input.style * 7.3) > 0.45;
+    var half_width = min(0.5 + 0.16 * fract(input.style * 5.1), pitch * 0.30);
+    var foot = 0.31 * storey;
+    if (business) {
+        half_width = pitch * 0.44;
+        foot = 0.27 * storey;
+    }
+    if (tall || door) {
+        foot = 0.10;
+    }
+    var head = min(0.80 * storey, 2.5);
+    if (door) {
+        half_width = 0.55;
+        head = 2.15;
+    }
+    let lo = vec2f(-half_width, foot);
+    let hi = vec2f(half_width, head);
+    let present = select(1.0, 0.0, blank);
+    let opening = boxed(p, lo, hi, aa) * present;
+    let up = (y - foot) / max(head - foot, 0.1);
+
+    // Reveal, frame, mullion, and a roller blind part of the way down.
+    var pane = map_glass(input, up, pick);
+    let blind_draw = hash2(bay.x, bay.y, seed + 0.43);
+    let blind = max(0.0, blind_draw - 0.52) * 2.0;
+    let slats = 1.0 - 0.14 * step(0.5, fract(y / 0.09)) * (1.0 - smoothstep(0.02, 0.045, blur.y));
+    let covered = smoothstep(1.0 - blind - aa.y, 1.0 - blind + aa.y, up) * select(1.0, 0.0, door || blind == 0.0);
+    pane = mix(pane, mix(input.colour, vec3f(0.62, 0.61, 0.58), 0.6) * 0.72 * slats, covered);
+    let bars = 1.0 - boxed(vec2f(abs(p.x), y), vec2f(0.03, foot + 0.07), vec2f(half_width - 0.07, head - 0.07), aa);
+    let frame_colour = select(select(vec3f(0.70, 0.69, 0.66), vec3f(0.20, 0.15, 0.11), fract(input.style * 11.7) > 0.68), vec3f(0.17, 0.18, 0.19), business);
+    pane = mix(pane, frame_colour, bars);
+    if (door) {
+        pane = mix(vec3f(0.16, 0.095, 0.06), vec3f(0.12, 0.15, 0.15), step(0.5, input.style)) * (1.0 - 0.3 * bars);
+    }
+    let reveal = smoothstep(0.0, 0.22, head - y) * mix(0.72, 1.0, smoothstep(0.0, 0.12, p.x + half_width));
+    pane *= mix(0.42, 1.0, reveal);
+
+    // Painted surround, sill with its shadow, shutters on low houses.
+    var finish_near = wall;
+    if (!business) {
+        let trim = boxed(p, lo - vec2f(0.13, 0.0), hi + vec2f(0.13, 0.13), aa) * present;
+        finish_near = mix(finish_near, mix(wall, vec3f(luma) * 1.14, 0.75), trim * step(0.4, fract(input.style * 3.3)));
+        if (floors <= 4.0 && fract(input.style * 13.1) < 0.6 && !door) {
+            let across = abs(p.x) - half_width;
+            let leaf = boxed(vec2f(across, y), vec2f(0.03, foot), vec2f(0.03 + half_width * 0.92, head), aa) * present;
+            let hue = fract(input.style * 17.9);
+            var wood = mix(vec3f(0.075, 0.135, 0.095), vec3f(0.17, 0.085, 0.045), step(0.42, hue));
+            wood = mix(wood, vec3f(0.20, 0.24, 0.27), step(0.78, hue));
+            let louvre = 1.0 - 0.25 * step(0.5, fract(y / 0.11)) * (1.0 - smoothstep(0.02, 0.05, blur.y));
+            finish_near = mix(finish_near, wood * louvre, leaf);
+        }
+    }
+    if (!door && !tall) {
+        finish_near *= 1.0 + present * (0.16 * boxed(p, vec2f(lo.x - 0.1, foot - 0.09), vec2f(hi.x + 0.1, foot), aa)
+            - 0.24 * boxed(p, vec2f(lo.x - 0.1, foot - 0.24), vec2f(hi.x + 0.1, foot - 0.09), aa));
+    }
+    finish_near = mix(finish_near, pane, opening);
+
+    // The same wall from far away, as its average.
+    let cover = 2.0 * half_width * (head - foot) / (pitch * storey) * select(0.9, 1.0, business);
+    let mean = mix(wall, map_glass(input, 0.6, 0.5) * 0.85, cover * 0.8);
+    let seen = 1.0 - smoothstep(0.10, 0.40, max(blur.x / pitch, blur.y / storey));
+    let dark = night();
+    if (dark > 0.0) {
+        // A lamp low in the room: brightest around the middle, less at curtains.
+        let glow = (0.55 + 0.45 * smoothstep(0.0, 0.7, up)) * mix(0.55, 1.0, smoothstep(0.0, 0.3, half_width - abs(p.x)));
+        var lit = map_room(bay, seed, business) * opening * (1.0 - 0.85 * bars) * (1.0 - 0.72 * covered) * glow;
+        if (door) {
+            lit = vec3f(0.0);
+        }
+        // A porch lamp over some of the entrances.
+        if (input.facade.x < 0.0 && level < 0.5 && !business && fract(input.style * 23.0) < 0.5 && count >= 2.0) {
+            let porch = vec2f(x - (floor(count * 0.5) + 0.5) * pitch, h - 2.45);
+            lit += input.colour * WARM * 0.42 * exp2(-1.3 * dot(porch, porch));
+        }
+        let average = WARM * 0.09 * cover;
+        lamplight = mix(average, lit, seen) * dark;
+    }
+    return mix(mean, finish_near, seen);
+}
+
+fn map_tiles(input: BuildingOut, blur: vec2f) -> vec3f {
+    let s = input.facade.y;
+    let slope = f32(input.material >> 4u) * 0.1;
+    // The tone curve's toe deepens dark reds: start greyer.
+    let colour = mix(vec3f(dot(input.colour, vec3f(0.2126, 0.7152, 0.0722))), input.colour, 0.78);
+    let worn = cloud_noise(input.facade * vec2f(0.55, 0.9) + input.style * 60.0) - 0.5;
+    var roof = colour * (0.94 + 0.12 * s / max(slope, 0.5) + 0.16 * worn);
+    // Courses, then single tiles, each gone before it aliases.
+    let course = s / 0.36;
+    let rows = 1.0 - smoothstep(0.09, 0.26, blur.y);
+    let row = fract(course);
+    roof *= 1.0 + rows * (0.10 * row - 0.05 - 0.20 * (1.0 - smoothstep(0.0, 0.18, row)) + 0.024);
+    let columns = 1.0 - smoothstep(0.05, 0.16, max(blur.x, blur.y));
+    let column = input.facade.x / 0.26 + 0.5 * floor(course);
+    roof *= 1.0 + columns * (0.10 * (hash2(floor(column), floor(course), input.style) - 0.5) + 0.07 * sin(column * 6.2832));
+    // Ridge tiles and a dark line under them, the gutter's shade.
+    let aa = max(blur.y * 0.6, 0.01);
+    let top = slope - s;
+    roof *= 1.0 + 0.16 * (1.0 - smoothstep(0.17 - aa, 0.17 + aa, top)) - 0.22 * span(top, 0.17, 0.27, aa) * rows;
+    return roof * mix(0.74, 1.0, smoothstep(0.02, 0.16 + aa, s));
+}
+
+fn map_gable(input: BuildingOut, blur: vec2f) -> vec3f {
+    let rise = input.size.y;
+    let p = input.facade;
+    // Down to the sloping edge above.
+    let edge = (rise - p.y) - abs(p.x) * rise / max(input.size.x, 0.1);
+    var wall = input.colour * mix(0.62, 1.03, smoothstep(0.05, 0.75, edge));
+    if (rise > 1.7 && tile.params.y > 0.0) {
+        let aa = max(blur * 0.6, vec2f(0.006));
+        let seen = 1.0 - smoothstep(0.12, 0.45, max(blur.x, blur.y));
+        let window = boxed(p, vec2f(-0.38, 0.25), vec2f(0.38, min(1.15, rise * 0.5)), aa) * seen;
+        let bar = 1.0 - smoothstep(0.03, 0.03 + aa.x, abs(p.x));
+        wall = mix(wall, mix(map_glass(input, p.y, input.style), vec3f(0.5), bar), window);
+        lamplight = map_room(vec2f(1.0, 77.0), input.style, false) * window * (1.0 - bar) * night();
+    }
+    return wall;
+}
+
+fn map_building(input: BuildingOut, n: vec3f, blur: vec2f) -> vec3f {
+    let kind = input.material & 15u;
+    let dark = night();
+    var colour: vec3f;
+    if (kind == MAP_TILES) {
+        colour = map_tiles(input, blur);
+    } else if (kind == MAP_GABLE) {
+        colour = map_gable(input, blur);
+    } else if (kind == MAP_DECK) {
+        let stones = (grain(input.facade * 5.0) - 0.5) * (1.0 - smoothstep(0.05, 0.2, max(blur.x, blur.y)));
+        colour = input.colour * (0.86 + 0.24 * cloud_noise(input.facade * 0.35) + 0.30 * stones);
+    } else if (kind == 5u) {
+        colour = input.colour * select(0.6, 1.0, n.y > -0.5);
+    } else {
+        colour = map_wall(input, blur);
+    }
+    // Moonlight and the town's own glow keep the outlines off the sky.
+    lamplight += colour * dark * mix(vec3f(0.035, 0.036, 0.042), vec3f(0.085, 0.105, 0.145), max(n.y, 0.0));
+    return colour;
+}
+
+// What a shop window throws on the pavement.
+fn map_spill(input: BuildingOut) -> vec3f {
+    let along = input.facade.x;
+    let out = input.facade.y;
+    let ends = smoothstep(0.0, 1.6, along) * smoothstep(0.0, 1.6, input.size.x - along);
+    let fall = 1.0 - smoothstep(0.0, input.size.y, out);
+    return WARM * night() * 0.10 * ends * fall * fall;
+}

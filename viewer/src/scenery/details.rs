@@ -1,0 +1,75 @@
+//! Street-level OSM detail around the car: single trees, lamps, crossings,
+//! hedges, land use and classified roads. Browser only: it comes from the
+//! Overture `base` (z13) and `transportation` (z14) archives. The AP pane
+//! and tiles still loading have none, so every consumer needs a fallback.
+//! Coordinates are east/north metres from the tile's centre: place them
+//! with `geo.enu_to_scene(tile.center())`, like the buildings.
+use super::mvt::ground::Areas;
+use super::TileId;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tree {
+    pub at: [f32; 2],
+    /// Mapped height in metres, 0 when unknown.
+    pub height: f32,
+    pub conifer: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crossing {
+    pub at: [f32; 2],
+    /// Painted bars. Otherwise only the crossing point is known.
+    pub zebra: bool,
+    /// Swiss zebras are yellow.
+    pub yellow: bool,
+    pub signals: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    Footway, Cycleway, Track, Service, Living, Residential, Unclassified,
+    Tertiary, Secondary, Primary, Trunk, Motorway,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Road {
+    pub line: Vec<[f32; 2]>,
+    pub class: Class,
+    /// Mapped width in metres, 0 when unknown.
+    pub width: f32,
+    pub oneway: bool,
+    /// Slip road or ramp.
+    pub link: bool,
+    /// Bridge or tunnel.
+    pub structure: bool,
+    /// Part of a closed one-way loop around an island.
+    pub roundabout: bool,
+    pub unpaved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    Hedge,
+    Wall,
+    Fence,
+    GuardRail,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Details {
+    pub trees: Vec<Tree>,
+    pub lamps: Vec<[f32; 2]>,
+    pub crossings: Vec<Crossing>,
+    pub barriers: Vec<(Fence, Vec<[f32; 2]>)>,
+    pub roads: Vec<Road>,
+    /// Land use and water, in metres like everything here. Broad areas first.
+    pub land: Areas,
+}
+
+/// Decoded tiles near the car, nearest first. `revision` changes with them.
+#[derive(Default)]
+pub struct Nearby {
+    pub tiles: Vec<(TileId, Rc<Details>)>,
+    pub revision: u64,
+}

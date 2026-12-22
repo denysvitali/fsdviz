@@ -1,0 +1,356 @@
+//! Covered parking and road tunnels from Bev3D edges and travel speed.
+//! See docs/viewer.md for scenery limits.
+use super::pose::{poses_at, with_poses};
+use super::route::{route_index, Pose};
+use crate::log::model::{Lists, Log, ObsPoint};
+
+const SECTORS: usize = 36;
+const REACH: f64 = 20.0;
+const TALL: f64 = 1.0;
+pub const ENCLOSED_SECTORS: u32 = 24;
+/// Seconds of weaker packets tolerated inside a span.
+const BRIDGE: f64 = 4.0;
+/// Seconds without any edge packet end a span.
+const BREAK_GAP: f64 = 3.0;
+const MIN_DURATION: f64 = 8.0;
+/// Metres; rejects parking in a bay between cars.
+const MIN_TRAVEL: f64 = 40.0;
+const FADE: f64 = 3.0;
+const RAMP_WINDOW: f64 = 12.0;
+const CLIMB_TIME: f64 = 5.5;
+
+/// One edge packet's enclosure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sample {
+    /// Sectors with a tall return within reach.
+    pub enclosed: u32,
+    /// Returns above 1.9 m (a rising ramp ahead).
+    pub climb: u32,
+    pub points: u32,
+    pub walls: bool,
+    pub dense: bool,
+}
+
+pub fn enclosure(points: &[ObsPoint]) -> Sample {
+    let mut near = [false; SECTORS];
+    let mut climb = 0;
+    let (mut low, mut mid, mut high) = (0, 0, 0);
+    for p in points {
+        let (x, y, z) = (p.x as f64, p.y as f64, p.z as f64);
+        if x.abs() <= 17.0 {
+            if z >= 1.5 {
+                high += 1;
+            } else if z >= 1.0 {
+                mid += 1;
+            } else if z >= 0.5 {
+                low += 1;
+            }
+        }
+        if z > 1.9 {
+            climb += 1;
+        }
+        if z < TALL || x * x + y * y > REACH * REACH {
+            continue;
+        }
+        let k = ((y.atan2(x) + std::f64::consts::PI) / (2.0 * std::f64::consts::PI) * SECTORS as f64).floor() as usize;
+        near[k % SECTORS] = true;
+    }
+    Sample {
+        enclosed: near.iter().filter(|&&n| n).count() as u32,
+        climb,
+        points: points.len() as u32,
+        walls: high >= 80.max(mid).max(low),
+        dense: mid + high >= 300,
+    }
+}
+
+/// A covered stretch with its entry and exit fades in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub start: f64,
+    pub end: f64,
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub tunnel: bool,
+}
+
+fn travelled<P: Pose>(route: &[P], a: f64, b: f64) -> f64 {
+    let i = route_index(route, a).unwrap_or(0);
+    match route_index(route, b) {
+        Some(j) => route[j].meters() - route[i].meters(),
+        None => 0.0,
+    }
+}
+
+/// Hysteresis: a span opens on an enclosed packet and survives weaker
+/// packets for up to 4 s. Short or stationary spans are dropped.
+/// `samples` yields each edge packet's time and enclosure.
+pub fn covered_spans<P: Pose>(samples: impl Iterator<Item = (f64, Sample)>, route: &[P]) -> Vec<Span> {
+    let mut spans = vec![];
+    #[derive(Default)]
+    struct Run {
+        start: f64,
+        last: f64,
+        ramp: Option<f64>,
+        tunnel: bool,
+        strong: usize,
+        packets: usize,
+    }
+    let mut close = |run: &mut Run| {
+        let r = std::mem::take(run);
+        let mut end = r.last + 0.5;
+        let duration = if r.tunnel { 10.0 } else { MIN_DURATION };
+        if r.packets == 0 || r.strong * 2 < r.packets || end - r.start < duration || travelled(route, r.start, end) < MIN_TRAVEL {
+            return;
+        }
+        let fade = if r.tunnel { 1.0 } else { FADE };
+        let mut out = fade;
+        if let Some(ramp) = r.ramp.filter(|&t| !r.tunnel && end - t <= RAMP_WINDOW) {
+            end = end.min(ramp + CLIMB_TIME);
+            out = out.max(end - ramp);
+        }
+        spans.push(Span { start: r.start, end, tunnel: r.tunnel, fade_in: if r.start == 0.0 { 0.0 } else { fade }, fade_out: out.min((end - r.start) / 2.0) });
+    };
+    let mut run = Run::default();
+    let mut previous = f64::NEG_INFINITY;
+    for (time, s) in samples {
+        let first = !previous.is_finite() && time < BREAK_GAP;
+        if time - previous > BREAK_GAP || time - run.last > BRIDGE {
+            close(&mut run);
+        }
+        previous = time;
+        let fast = travelled(route, time - 1.0, time) >= 10.0;
+        let enclosed = if fast { s.walls && s.enclosed >= 13 } else { s.enclosed >= ENCLOSED_SECTORS };
+        if enclosed {
+            if run.tunnel != fast {
+                close(&mut run);
+            }
+            if run.packets == 0 {
+                run.start = if first { 0.0 } else { time };
+                run.tunnel = fast;
+            }
+            run.packets += 1;
+            run.strong += usize::from(if fast { s.enclosed >= ENCLOSED_SECTORS } else { s.dense || s.enclosed >= 30 });
+            run.last = time;
+        }
+        if run.packets > 0 && s.climb >= 100 && s.climb as f64 >= 0.1 * s.points as f64 {
+            run.ramp = Some(time);
+        }
+    }
+    close(&mut run);
+    spans
+}
+
+fn smooth(x: f64) -> f64 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x * x * (3.0 - 2.0 * x)
+    }
+}
+
+/// 0 outdoors, 1 under the slab, smooth across entry and exit ramps.
+pub fn indoor_at(spans: &[Span], time: f64) -> f64 {
+    for s in spans {
+        if time < s.start || time > s.end {
+            continue;
+        }
+        let enter = if s.fade_in != 0.0 { smooth((time - s.start) / s.fade_in) } else { 1.0 };
+        let leave = if s.fade_out != 0.0 { smooth((s.end - time) / s.fade_out) } else { 1.0 };
+        return enter.min(leave);
+    }
+    0.0
+}
+
+/// Covered spans of a growing log, recomputed only when the edge stream or
+/// the pose track grew. Keeps one [`Sample`] per edge packet.
+#[derive(Clone, Debug, Default)]
+pub struct Indoor {
+    samples: Vec<Sample>,
+    route: usize,
+    through: f64,
+    spans: Vec<Span>,
+}
+
+impl Indoor {
+    pub fn update(&mut self, log: &Log) -> &[Span] {
+        self.update_at(log, f64::INFINITY)
+    }
+
+    pub fn update_at(&mut self, log: &Log, time: f64) -> &[Span] {
+        let poses = poses_at(&log.poses, &log.route, time);
+        let route = with_poses!(poses, r => r.len());
+        let edges: &Lists<ObsPoint> = &log.edges;
+        let count = edges.index_at(time).map_or(0, |i| i + 1);
+        if count < self.samples.len() {
+            self.samples.clear();
+        }
+        if count == self.samples.len() && route == self.route && time == self.through {
+            return &self.spans;
+        }
+        for i in self.samples.len()..count {
+            self.samples.push(enclosure(edges.items(i)));
+        }
+        self.route = route;
+        self.through = time;
+        let times = (0..count).map(|i| (edges.time(i), self.samples[i]));
+        self.spans = with_poses!(poses, r => covered_spans(times, r));
+        // A detector holds its last observation for half a second. Don't
+        // query tunnel edges in that unobserved interval or fade an open exit.
+        if let Some(span) = self.spans.last_mut().filter(|s| s.end >= time) {
+            span.end = time;
+            span.fade_out = 0.0;
+        }
+        &self.spans
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::pose::{test_pose, PoseSample};
+
+    /// A ring of tall returns over the 36 sectors, `open` of them left empty.
+    fn ring(open: usize, radius: f32, height: f32, climb: usize) -> Vec<ObsPoint> {
+        let mut points = vec![];
+        for k in open..36 {
+            let a = (k as f32 + 0.5) / 36.0 * 2.0 * std::f32::consts::PI - std::f32::consts::PI;
+            points.push(ObsPoint { x: radius * a.cos(), y: radius * a.sin(), z: height, color: 0 });
+        }
+        for i in 0..climb {
+            points.push(ObsPoint { x: 8.0 + i as f32 * 0.01, y: 0.0, z: 2.4, color: 0 });
+        }
+        points
+    }
+
+    fn walls(open: usize) -> Vec<ObsPoint> {
+        ring(open, 6.0, 1.5, 0)
+    }
+
+    /// Straight drive at `speed` m/s, one pose per 0.1 s.
+    fn drive(seconds: usize, speed: f64) -> Vec<PoseSample> {
+        (0..=seconds * 10)
+            .map(|i| {
+                let t = i as f64 / 10.0;
+                test_pose(t, t * speed, 0.0, 0.0, i == 0)
+            })
+            .collect()
+    }
+
+    fn edges(from: f64, to: f64, value: impl Fn(f64) -> Vec<ObsPoint>) -> Vec<(f64, Sample)> {
+        let mut out = vec![];
+        let mut t = from;
+        while t <= to {
+            out.push((t, enclosure(&value(t))));
+            t += 1.2;
+        }
+        out
+    }
+
+    #[test]
+    fn counts_sectors_with_tall_returns_within_reach() {
+        assert_eq!(enclosure(&walls(0)).enclosed, 36);
+        assert_eq!(enclosure(&walls(12)).enclosed, 24);
+        assert_eq!(enclosure(&ring(0, 25.0, 1.5, 0)).enclosed, 0);
+        // Curbs are not walls.
+        assert_eq!(enclosure(&ring(0, 6.0, 0.2, 0)).enclosed, 0);
+        assert_eq!(enclosure(&ring(0, 6.0, 1.5, 150)).climb, 150);
+    }
+
+    #[test]
+    fn starts_at_zero_when_the_recording_begins_inside_and_fades_over_the_exit_ramp() {
+        let ramp = |t: f64| t > 42.0 && t < 43.5;
+        let log = edges(1.0, 60.0, |t| {
+            if t < 50.0 {
+                ring(if ramp(t) { 2 } else { 4 }, 6.0, 1.5, if ramp(t) { 300 } else { 0 })
+            } else {
+                walls(20)
+            }
+        });
+        let spans = covered_spans(log.into_iter(), &drive(60, 4.0));
+        assert_eq!(spans.len(), 1);
+        let span = spans[0];
+        assert_eq!((span.start, span.fade_in), (0.0, 0.0));
+        // Ramp seen at 43 s; the walls beside it are ignored after the climb.
+        assert!((span.end - 48.5).abs() < 1e-5);
+        assert_eq!(indoor_at(&spans, 20.0), 1.0);
+        let mid = indoor_at(&spans, 45.0);
+        assert!(mid > 0.3 && mid < 1.0);
+        assert_eq!(indoor_at(&spans, 49.0), 0.0);
+    }
+
+    #[test]
+    fn bridges_a_few_weaker_packets_but_not_an_open_street() {
+        let log = edges(1.0, 80.0, |t| if t > 10.0 && t < 30.0 { walls(if t > 18.0 && t < 21.0 { 16 } else { 2 }) } else { walls(24) });
+        let spans = covered_spans(log.into_iter(), &drive(80, 4.0));
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].start > 10.0 && spans[0].fade_in == 3.0 && spans[0].end < 31.0);
+    }
+
+    #[test]
+    fn rejects_a_bay_between_parked_cars_and_slow_short_enclosures() {
+        // Enclosed for 30 s, but the car only creeps 6 m (parking in a lot).
+        assert!(covered_spans(edges(1.0, 30.0, |_| walls(2)).into_iter(), &drive(30, 0.2)).is_empty());
+        // Enclosed for 5 s at the end of a drive.
+        let late = edges(1.0, 30.0, |t| if t > 25.0 { walls(2) } else { walls(20) });
+        assert!(covered_spans(late.into_iter(), &drive(30, 4.0)).is_empty());
+    }
+
+    #[test]
+    fn ends_a_span_at_a_gap_in_the_edge_stream() {
+        let mut log = edges(1.0, 20.0, |_| walls(2));
+        log.extend(edges(30.0, 50.0, |_| walls(2)));
+        let spans = covered_spans(log.into_iter(), &drive(50, 4.0));
+        assert_eq!(spans.iter().map(|s| (s.start, s.fade_in)).collect::<Vec<_>>(), vec![(0.0, 0.0), (30.0, 3.0)]);
+    }
+
+    #[test]
+    fn distinguishes_tunnel_walls_from_streets_and_barriers() {
+        let packet = |open, h| ring(open, 6.0, h, 0).repeat(6);
+        let road = edges(1.0, 35.0, |t| packet(if t > 12.0 && t < 19.0 { 20 } else { 6 }, 1.6));
+        let spans = covered_spans(road.into_iter(), &drive(35, 21.0));
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].tunnel);
+        for (open, h, speed) in [(6, 1.1, 21.0), (20, 1.6, 21.0), (9, 1.6, 4.0)] {
+            assert!(covered_spans(edges(1.0, 35.0, |_| packet(open, h)).into_iter(), &drive(35, speed)).is_empty());
+        }
+    }
+
+    #[test]
+    fn caches_spans_per_stream_length() {
+        use crate::analysis::route::add_pose;
+        let mut log = Log::default();
+        for p in drive(20, 4.0) {
+            add_pose(&mut log.poses, p.time, 1, p.east as f32, 0.0, 0.0);
+        }
+        let push = |log: &mut Log, t: f64, open: usize| {
+            for p in walls(open) {
+                log.edges.stage(p).unwrap();
+            }
+            log.edges.commit(t, ());
+        };
+        let mut t = 1.0;
+        while t <= 20.0 {
+            push(&mut log, t, 2);
+            t += 1.2;
+        }
+        let mut indoor = Indoor::default();
+        let a = indoor.update(&log).to_vec();
+        assert_eq!(a.len(), 1);
+        assert_eq!(indoor.update(&log), &a[..]);
+        push(&mut log, 21.0, 30);
+        let n = indoor.samples.len();
+        indoor.update(&log);
+        assert_eq!(indoor.samples.len(), n + 1);
+        assert!(indoor.update_at(&log, 2.0).is_empty());
+        let active = indoor.update_at(&log, 19.1).last().unwrap();
+        assert_eq!((active.end, active.fade_out), (19.1, 0.0));
+        assert_eq!(indoor.update(&log), &a[..]);
+    }
+}

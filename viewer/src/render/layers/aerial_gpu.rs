@@ -1,0 +1,996 @@
+//! Aerial imagery layer (plan, mask and budget in aerial.rs): imagery
+//! tiles from `Renderer.scenery`, decoded off the frame in the browser
+//! (createImageBitmap) and with `image` on the AP pane (two per frame),
+//! kept in a texture [`Pool`] and drawn as ground quads in the ground
+//! pass, one instance per tile; composited into the roof photo
+//! (orthophoto.rs) as tiles load. The AP pane draws Esri's credit itself.
+use super::aerial::{
+    credit_triangles, feather, plan, texture_bytes, trust, uv_affine, uv_in, Ease, Pool, RoadMask, View, ANISOTROPY, BASE_ZOOM, ESRI_CREDIT,
+    FADE, FAST_ZOOM, MAX_LEAVES, MAX_POINTS, MAX_ZOOM, POOL_BYTES, REACH, SURFACE_FADE,
+};
+use super::greenery;
+use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::orthophoto::{self, Orthophoto};
+use crate::analysis::manoeuvre::manoeuvring;
+use crate::render::frame::{Frame, SceneLayer, Toggle};
+use crate::render::haze;
+use crate::render::quality::{Quality, SceneryDetail};
+use crate::render::renderer::{Painter, Renderer, Target};
+use crate::render::turn::Job;
+use crate::scenery::snap::{estimate, Clock, Edge, Field, Luma, Observation};
+use crate::scenery::{Source, TileId, TileKey, TileKind, TileState};
+use bytemuck::{Pod, Zeroable};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+/// `Leaf` in aerial.wgsl: north-west, north-east, south-east, south-west
+/// (x, z), uv rectangle, masked flag. In a uniform, found by vertex index:
+/// WebGL2 has no base instance, so every tile would point the vertex
+/// attributes at its own again.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct Leaf {
+    corners: [[f32; 2]; 4],
+    uv: [f32; 4],
+    masked: [f32; 4],
+}
+
+/// The length of `leaves` in aerial.wgsl.
+const SLOTS: usize = 112;
+const _: () = assert!(MAX_LEAVES <= SLOTS);
+
+const ROOF_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+const CREDIT_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32];
+/// Decodes in flight: the browser decodes off the main thread; the AP
+/// pane decodes synchronously, this many per frame.
+#[cfg(target_arch = "wasm32")]
+const DECODING: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
+const DECODING: usize = 2;
+/// Tiles are 256² (some providers 512²); larger images are scaled down.
+const MAX_EDGE: u32 = 512;
+/// Undecodable tiles remembered (never retried while listed).
+const MAX_FAILED: usize = 256;
+/// Tiles at least this fine keep a luminance copy for the road snap.
+const SNAP_ZOOM: u8 = 17;
+/// The road snap looks at tiles this close and runs this often (wall
+/// clock, ms): ~20 k bilinear samples a run.
+const SNAP_REACH: f32 = 90.0;
+const SNAP_EVERY: f64 = 250.0;
+/// The roof photo is composited again at most this often (ms) while
+/// tiles stream in; at once when the car moves to a new block.
+const COMPOSE_EVERY: f64 = 200.0;
+/// Metres of photo averaged into a wall's tint (a low mip around it).
+const WALL_SPAN: f32 = 12.0;
+/// Credit lettering height and inset, CSS pixels.
+const CREDIT_PX: f32 = 8.0;
+const CREDIT_INSET: f32 = 6.0;
+
+/// `Aerial` in aerial.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct Uniform {
+    mask: [f32; 4],
+    look: [f32; 4],
+    road: [f32; 4],
+    overlay: [f32; 4],
+    asphalt: [f32; 4],
+    paint: [[f32; 4]; 2],
+    runs: [[f32; 4]; 16],
+    frontage: super::aerial::frontage::Frontage,
+    points: [[f32; 4]; MAX_POINTS / 2],
+    map_uv: [[f32; 4]; 2],
+    lanes: [f32; 4],
+    pavement: [f32; 4],
+    pose: [f32; 4],
+    wake: [f32; 4],
+}
+
+struct AerialPainter {
+    kit: Kit,
+    module: wgpu::ShaderModule,
+    /// Group 1, the same for every tile, and group 2, the tile's photo.
+    layout: wgpu::BindGroupLayout,
+    photo_layout: wgpu::BindGroupLayout,
+    shared: wgpu::BindGroup,
+    pipeline: wgpu::RenderPipeline,
+    credit_pipeline: wgpu::RenderPipeline,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    /// The road layer's, placeholders until a replay shares them.
+    asphalt: wgpu::TextureView,
+    lanes: wgpu::TextureView,
+    asphalt_sampler: wgpu::Sampler,
+    roads: wgpu::Texture,
+    land: wgpu::Texture,
+    kinds: wgpu::Texture,
+    turf: wgpu::TextureView,
+    road_revision: u64,
+    blank: Option<wgpu::BindGroup>,
+    leaves: wgpu::Buffer,
+    /// Each leaf's photo.
+    draws: Vec<wgpu::BindGroup>,
+    credit: Option<(wgpu::Buffer, u32)>,
+    show_credit: bool,
+    photo: Rc<Orthophoto>,
+    roof_pipeline: wgpu::RenderPipeline,
+    roof_instances: wgpu::Buffer,
+}
+
+impl AerialPainter {
+    fn new(kit: Kit, photo: &orthophoto::Link) -> Self {
+        let module = kit.module("aerial", concat!(include_str!("../shaders/aerial.wgsl"), include_str!("../shaders/ground.wgsl")));
+        let layout = kit.layout("aerial", &[(8, Binding::Uniform), (9, Binding::Uniform), (11, Binding::Texture), (12, Binding::Texture),
+            (13, Binding::Texture), (14, Binding::Sampler), (15, Binding::Texture), (16, Binding::Texture), (17, Binding::Texture)]);
+        let photo_layout = kit.layout("aerial photo", &[(0, Binding::Texture), (1, Binding::Sampler)]);
+        let (pipeline, credit_pipeline) = Self::build(&kit, &module, &layout, &photo_layout);
+        let roof_pipeline = Self::roof_pipeline(&kit, &photo_layout);
+        let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("aerial"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            // Grazing views smear without it; backends clamp to what they have.
+            anisotropy_clamp: ANISOTROPY as u16,
+            ..Default::default()
+        });
+        let asphalt = kit.solid([0; 4]);
+        let asphalt_sampler = super::road_maps::sampler(&kit, ANISOTROPY as u16);
+        let size = if cfg!(target_arch = "wasm32") { super::street_map::SIZE } else { 1 };
+        let land = if cfg!(target_arch = "wasm32") { super::street_map::land::SIZE } else { 1 };
+        let field = || kit.field_texture(land as u32, land as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 4 * land * land]);
+        let roads = kit.field_texture(size as u32, size as u32, wgpu::TextureFormat::Rg8Unorm, &vec![0; 2 * size * size]);
+        let (land, kinds) = (field(), field());
+        let uniform = kit.uniform("aerial", &Uniform::zeroed());
+        let leaves = kit.uniform("aerial tiles", &[Leaf::zeroed(); SLOTS]);
+        let shared = Self::share(&kit, &layout, [&uniform, &leaves], [&roads, &land, &kinds], [&asphalt; 3], &asphalt_sampler);
+        AerialPainter {
+            roads,
+            land,
+            kinds,
+            turf: asphalt.clone(),
+            road_revision: 0,
+            blank: None,
+            uniform,
+            leaves,
+            shared,
+            draws: vec![],
+            credit: None,
+            show_credit: false,
+            photo: Orthophoto::shared(photo, &kit),
+            roof_pipeline,
+            roof_instances: kit.vertices("roof photo tiles", &[0.0_f32; MAX_LEAVES * 8]),
+            kit,
+            module,
+            layout,
+            photo_layout,
+            pipeline,
+            credit_pipeline,
+            sampler,
+            lanes: asphalt.clone(),
+            asphalt,
+            asphalt_sampler,
+        }
+    }
+
+    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, photo: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let pipe = |label, vs, fs, buffers| Pipe {
+            label,
+            module,
+            vs,
+            fs,
+            buffers,
+            layout,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            cull: None,
+            depth_write: false,
+        };
+        (
+            kit.pipeline_with(&pipe("aerial", "vs_aerial", "fs_aerial", &[]), photo),
+            // Clip z 0 passes LessEqual everywhere: the credit is never hidden.
+            kit.pipeline(&pipe("aerial credit", "vs_credit", "fs_credit", &[Some(floats(3, wgpu::VertexStepMode::Vertex, &CREDIT_ATTRS))])),
+        )
+    }
+
+    /// Tiles into the roof photo: no depth, no blending, its own format.
+    fn roof_pipeline(kit: &Kit, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        let module = kit.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("roof photo"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/orthophoto.wgsl").into()),
+        });
+        let pipeline_layout = kit.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("roof photo"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        kit.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("roof photo"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_roof_photo"),
+                compilation_options: Default::default(),
+                buffers: &[Some(floats(8, wgpu::VertexStepMode::Instance, &ROOF_ATTRS))],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_roof_photo"),
+                compilation_options: Default::default(),
+                targets: &[Some(orthophoto::FORMAT.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// Draws `rects` (clip rect, uv rect per tile) with `groups` into
+    /// roof photo `level` and rebuilds its mips.
+    fn compose(&self, level: usize, rects: &[f32], groups: &[wgpu::BindGroup]) {
+        let (device, queue) = (&self.kit.device, &self.kit.queue);
+        let texture = &self.photo.textures[level];
+        queue.write_buffer(&self.roof_instances, 0, bytemuck::cast_slice(rects));
+        let target = texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("roof photo"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.roof_pipeline);
+            pass.set_vertex_buffer(0, self.roof_instances.slice(..));
+            for (i, group) in groups.iter().enumerate() {
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, i as u32..i as u32 + 1);
+            }
+        }
+        queue.submit([encoder.finish()]);
+        self.kit.mips.generate(device, queue, texture);
+    }
+
+    fn blank(&mut self) -> wgpu::BindGroup {
+        if self.blank.is_none() {
+            self.blank = Some(self.group(&self.kit.solid([128, 128, 128, 255])));
+        }
+        self.blank.as_ref().unwrap().clone()
+    }
+
+    /// A tile's photo.
+    fn group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.kit.group("aerial tile", &self.photo_layout, &[
+            (0, wgpu::BindingResource::TextureView(view)),
+            (1, wgpu::BindingResource::Sampler(&self.sampler)),
+        ])
+    }
+
+    fn share(
+        kit: &Kit, layout: &wgpu::BindGroupLayout, [uniform, leaves]: [&wgpu::Buffer; 2], map: [&wgpu::Texture; 3],
+        [asphalt, lanes, turf]: [&wgpu::TextureView; 3], asphalt_sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let [roads, land, kinds] = map.map(|t| t.create_view(&Default::default()));
+        kit.group("aerial", layout, &[
+            (8, uniform.as_entire_binding()),
+            (9, leaves.as_entire_binding()),
+            (11, wgpu::BindingResource::TextureView(&roads)),
+            (12, wgpu::BindingResource::TextureView(&land)),
+            (13, wgpu::BindingResource::TextureView(asphalt)),
+            (14, wgpu::BindingResource::Sampler(asphalt_sampler)),
+            (15, wgpu::BindingResource::TextureView(lanes)),
+            (16, wgpu::BindingResource::TextureView(&kinds)),
+            (17, wgpu::BindingResource::TextureView(turf)),
+        ])
+    }
+}
+
+impl Painter for AerialPainter {
+    // Under the road paint, buildings and traffic: lane lines stay on top.
+    fn ground(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(1, &self.shared, &[]);
+        let mut first = 0;
+        // Neighbours without a photo of their own share one.
+        for run in self.draws.chunk_by(|a, b| a == b) {
+            let end = first + 6 * run.len() as u32;
+            pass.set_bind_group(2, &run[0], &[]);
+            pass.draw(first..end, 0..1);
+            first = end;
+        }
+    }
+
+    fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some((buffer, count)) = self.credit.as_ref().filter(|_| self.show_credit) {
+            pass.set_pipeline(&self.credit_pipeline);
+            pass.set_bind_group(1, &self.shared, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            pass.draw(0..*count, 0..1);
+        }
+    }
+}
+
+type Decoded = Rc<RefCell<Vec<(TileKey, Result<(wgpu::Texture, Option<Luma>), String>)>>>;
+type Entry = (wgpu::BindGroup, wgpu::Texture, Option<Rc<Luma>>);
+
+/// One drawn leaf's photo: scene (x, z) → its texture's uv.
+struct Photo {
+    origin: [f64; 2],
+    /// (dx, dz) → (du, dv).
+    m: [f64; 4],
+    uv0: [f64; 2],
+    luma: Rc<Luma>,
+}
+
+/// The drawn leaves near the car, for the road snap.
+#[derive(Default)]
+struct Photos(Vec<Photo>);
+
+impl Photos {
+    /// Corners NW, NE, SE, SW (scene x, z) and the uv rectangle they show.
+    fn add(&mut self, corners: &[[f32; 2]; 4], uv: [f32; 4], luma: Rc<Luma>) {
+        let p = |k: usize| [f64::from(corners[k][0]), f64::from(corners[k][1])];
+        if let Some((origin, m, uv0)) = uv_affine(p(0), p(1), p(3), uv.map(f64::from)) {
+            self.0.push(Photo { origin, m, uv0, luma });
+        }
+    }
+}
+
+impl Field for Photos {
+    fn luma(&self, x: f64, z: f64) -> Option<f64> {
+        self.0.iter().find_map(|p| {
+            let (dx, dz) = (x - p.origin[0], z - p.origin[1]);
+            let (u, v) = (p.uv0[0] + p.m[0] * dx + p.m[1] * dz, p.uv0[1] + p.m[2] * dx + p.m[3] * dz);
+            p.luma.sample(u, v)
+        })
+    }
+}
+
+/// Our lane edges ahead of the car in the scene frame (x right, −z ahead).
+fn lane_edges(log: &crate::log::model::Log, time: f64) -> Vec<Edge> {
+    let Some(i) = log.lanes.packets.sample(time) else { return vec![] };
+    log.lanes
+        .packets
+        .items(i)
+        .iter()
+        .flat_map(|lane| {
+            // Styles 4 and 6: solid and broken paint (lane_road::boundaries).
+            let [_, left, right] = log.lanes.lines(lane);
+            [left, right].into_iter().zip(lane.styles).map(|(l, style)| Edge {
+                points: l.iter().map(|p| [-f64::from(p.y), -f64::from(p.x)]).collect(),
+                painted: matches!(style, 4 | 6),
+            })
+        })
+        .collect()
+}
+
+struct Divider {
+    offset: f32,
+    metres: f64,
+    runs: [[f32; 4]; 16],
+}
+
+/// The scene layer: plans, asks, decodes and places tiles every frame.
+pub struct Aerial {
+    painter: Option<Rc<RefCell<AerialPainter>>>,
+    photo: orthophoto::Link,
+    grove: greenery::Link,
+    /// Eased confidence for photo coverage and roof colour.
+    road: Ease,
+    roofs: Ease,
+    asphalt: Ease,
+    sampled: f64,
+    divider: Option<Divider>,
+    /// The roof photo levels' blocks, their tiles, and when (wall clock, ms).
+    composed: ([Option<TileId>; 2], Vec<TileKey>, f64),
+    roof_uniform: orthophoto::Uniform,
+    target: Option<Target>,
+    pool: Pool<TileKey, Entry>,
+    /// Wall clock of the last road snap estimate, ms.
+    snapped: f64,
+    decoding: HashSet<TileKey>,
+    done: Decoded,
+    failed: HashSet<TileKey>,
+    /// What was last written, to redraw only on change.
+    written: (Uniform, Vec<Leaf>, Vec<TileKey>),
+    /// CSS height and aspect the credit was laid out for.
+    credit_size: (f32, f32),
+}
+
+impl Aerial {
+    pub fn new(photo: orthophoto::Link, grove: greenery::Link) -> Self {
+        Aerial {
+            painter: None,
+            photo,
+            grove,
+            road: Ease::default(),
+            roofs: Ease::default(),
+            asphalt: Ease::default(),
+            sampled: 0.,
+            divider: None,
+            composed: ([None; 2], vec![], f64::NEG_INFINITY),
+            roof_uniform: orthophoto::Uniform::default(),
+            target: None,
+            pool: Pool::new(POOL_BYTES - orthophoto::BYTES),
+            snapped: f64::NEG_INFINITY,
+            decoding: HashSet::new(),
+            done: Rc::default(),
+            failed: HashSet::new(),
+            written: (Uniform::zeroed(), vec![], vec![]),
+            credit_size: (0.0, 0.0),
+        }
+    }
+}
+
+fn mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else {
+        None
+    }
+}
+
+impl Aerial {
+    /// GPU bytes held by imagery textures.
+    pub fn texture_bytes(&self) -> usize {
+        self.pool.bytes()
+    }
+
+    fn hide(&mut self, r: &mut Renderer, p: &mut AerialPainter) {
+        r.scenery_haze.report(haze::Source::Imagery, 0.0);
+        r.draped = false;
+        // Imagery gone: our asphalt and the roofs' colours at once.
+        (self.road, self.roofs, self.asphalt) = (Ease::default(), Ease::default(), Ease::default());
+        self.sampled = 0.;
+        self.divider = None;
+        self.write_roofs(p, orthophoto::Uniform::default());
+        self.grove.borrow_mut().road = None;
+        if !p.draws.is_empty() || p.show_credit {
+            p.draws.clear();
+            p.show_credit = false;
+            self.written.2.clear();
+            r.request_redraw();
+        }
+    }
+
+    fn write_roofs(&mut self, p: &AerialPainter, u: orthophoto::Uniform) {
+        if u != self.roof_uniform {
+            self.roof_uniform = u;
+            p.kit.write(&p.photo.uniform, &u);
+        }
+    }
+
+    /// Binds the road's textures again when they change.
+    fn share_pavement(&mut self, r: &mut Renderer, p: &mut AerialPainter) {
+        let Some(shared) = r.pavement.as_ref().filter(|s| s.asphalt != p.asphalt || s.lanes != p.lanes || s.turf != p.turf) else { return };
+        (p.asphalt, p.lanes, p.turf) = (shared.asphalt.clone(), shared.lanes.clone(), shared.turf.clone());
+        p.shared = AerialPainter::share(
+            &p.kit, &p.layout, [&p.uniform, &p.leaves], [&p.roads, &p.land, &p.kinds], [&p.asphalt, &p.lanes, &p.turf], &p.asphalt_sampler,
+        );
+        r.request_redraw();
+    }
+
+    /// Moves finished decodes into the pool.
+    fn collect(&mut self, p: &AerialPainter) {
+        for (key, result) in self.done.borrow_mut().drain(..) {
+            self.decoding.remove(&key);
+            match result {
+                Ok((texture, luma)) => {
+                    let bytes = texture_bytes(texture.width(), texture.height()) + luma.as_ref().map_or(0, |l| l.bytes());
+                    let group = p.group(&texture.create_view(&Default::default()));
+                    self.pool.insert(key, (group, texture, luma.map(Rc::new)), bytes);
+                }
+                Err(e) => {
+                    crate::render::warn(format!("aerial tile {key:?}: {e}"));
+                    if self.failed.len() >= MAX_FAILED {
+                        self.failed.clear();
+                    }
+                    self.failed.insert(key);
+                }
+            }
+        }
+    }
+
+    fn decode(&mut self, kit: &Kit, key: TileKey, bytes: crate::scenery::Bytes) {
+        let Some(mime) = mime(&bytes) else {
+            self.failed.insert(key);
+            return;
+        };
+        self.decoding.insert(key);
+        let (device, queue, mips, done) = (kit.device.clone(), kit.queue.clone(), kit.mips.clone(), self.done.clone());
+        let keep = key.tile.z >= SNAP_ZOOM;
+        crate::render::spawn_local(async move {
+            let decoded = if keep {
+                crate::render::texture::decode_luma(&device, &queue, &mips, &bytes, mime, MAX_EDGE).await.map(|(t, l)| (t, Some(l)))
+            } else {
+                crate::render::texture::decode(&device, &queue, &mips, &bytes, mime, true, MAX_EDGE).await.map(|t| (t, None))
+            };
+            done.borrow_mut().push((key, decoded));
+        });
+    }
+
+    /// The finest loaded tile covering `leaf`, from the leaf up to the base.
+    fn cover(&mut self, leaf: TileId) -> Option<(TileKey, TileId, wgpu::BindGroup, Option<Rc<Luma>>)> {
+        (BASE_ZOOM.min(leaf.z)..=leaf.z).rev().find_map(|z| {
+            let outer = leaf.ancestor(z);
+            [Source::Google, Source::SwissImage, Source::Esri].into_iter().find_map(|source| {
+                let key = TileKey { source, tile: outer };
+                self.pool.get(&key).map(|(group, _, luma)| (key, outer, group.clone(), luma.clone()))
+            })
+        })
+    }
+
+    fn layout_credit(&mut self, r: &Renderer, p: &mut AerialPainter) {
+        let size = (r.css_height(), r.camera.lens().aspect);
+        if size == self.credit_size && p.credit.is_some() {
+            return;
+        }
+        self.credit_size = size;
+        let (h, w) = (size.0.max(1.0), (size.0 * size.1).max(1.0));
+        let (tris, _) = credit_triangles(ESRI_CREDIT, CREDIT_PX);
+        let mut vertices = Vec::with_capacity(tris.len() * 6);
+        // Bottom-left corner, y up in clip space; the shadow first.
+        for (offset, shade) in [(1.0, 0.0), (0.0, 1.0)] {
+            for [x, y] in &tris {
+                let px = CREDIT_INSET + x + offset;
+                let py = h - CREDIT_INSET - CREDIT_PX + y + offset;
+                vertices.extend([px / w * 2.0 - 1.0, 1.0 - py / h * 2.0, shade]);
+            }
+        }
+        p.credit = Some((p.kit.vertices("aerial credit", &vertices), (vertices.len() / 3) as u32));
+    }
+}
+
+impl Aerial {
+    /// Composites the roof photo levels when their blocks or tiles
+    /// changed and places them in the scene (every frame: the car and the
+    /// snap move). `drawn`: each leaf, its uv and texture; `None` in Fast.
+    #[allow(clippy::too_many_arguments)]
+    fn roof_photo(
+        &mut self,
+        p: &AerialPainter,
+        geo: &crate::analysis::geo::GeoFrame,
+        drawn: Option<&[(TileId, [f32; 4], wgpu::BindGroup)]>,
+        keys: Vec<TileKey>,
+        now: f64,
+        r: &mut Renderer,
+    ) {
+        let Some(drawn) = drawn else { return self.write_roofs(p, orthophoto::Uniform::default()) };
+        let (lat, lon) = geo.car();
+        let blocks = orthophoto::LEVELS.map(|(level, _)| Some(level.block(lat, lon)));
+        if (blocks, &keys) != (self.composed.0, &self.composed.1) {
+            if blocks == self.composed.0 && now - self.composed.2 < COMPOSE_EVERY && now >= self.composed.2 {
+                // Tiles still streaming in: soon.
+                r.request_redraw();
+            } else {
+                let groups: Vec<_> = drawn.iter().map(|d| d.2.clone()).collect();
+                for (i, (level, _)) in orthophoto::LEVELS.into_iter().enumerate() {
+                    let block = level.block(lat, lon);
+                    let rects: Vec<f32> = drawn.iter().flat_map(|(leaf, uv, _)| level.rect(block, *leaf).into_iter().chain(*uv)).collect();
+                    p.compose(i, &rects, &groups);
+                }
+                self.composed = (blocks, keys, now);
+                r.request_redraw();
+            }
+        }
+        let scene = |(lat, lon): (f64, f64)| {
+            let s = geo.to_scene(lat, lon);
+            [f64::from(s.x), f64::from(s.z)]
+        };
+        let mut u = orthophoto::Uniform::default();
+        for (i, (level, size)) in orthophoto::LEVELS.into_iter().enumerate() {
+            let Some(block) = self.composed.0[i] else { return self.write_roofs(p, orthophoto::Uniform::default()) };
+            let [o, e, s] = level.corners(block).map(scene);
+            let Some((origin, m, _)) = uv_affine(o, e, s, [0.0, 0.0, 1.0, 1.0]) else { return };
+            u.levels[i] = orthophoto::Placement { m: m.map(|v| v as f32), origin: [origin[0] as f32, origin[1] as f32, 0.0, 0.0] };
+            if i == 1 {
+                let metres = (e[0] - o[0]).hypot(e[1] - o[1]) as f32 / size as f32;
+                u.look[2] = (WALL_SPAN / metres.max(0.01)).log2().max(0.0);
+            }
+        }
+        let roofs = self.roofs.value as f32;
+        u.look[0] = roofs;
+        u.look[1] = roofs;
+        self.write_roofs(p, u);
+    }
+}
+
+impl SceneLayer for Aerial {
+    fn name(&self) -> &'static str {
+        "aerial"
+    }
+
+    fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        let painter = self
+            .painter
+            .get_or_insert_with(|| {
+                let p = Rc::new(RefCell::new(AerialPainter::new(Kit::new(r), &self.photo)));
+                r.add_painter(p.clone());
+                p
+            })
+            .clone();
+        let mut p = painter.borrow_mut();
+        if self.target != Some(r.target()) {
+            self.target = Some(r.target());
+            p.kit.target = r.target();
+            (p.pipeline, p.credit_pipeline) = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
+            r.request_redraw();
+        }
+        self.share_pavement(r, &mut p);
+        self.collect(&p);
+        let detail = r.scenery_detail();
+        let pose = f.pose.filter(|q| q.heading.is_finite());
+        let imagery = f.layers.has(Toggle::Aerial);
+        let on = (imagery || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings)) && r.parked.is_none() && detail != SceneryDetail::Off;
+        let geo = pose.filter(|_| on).and_then(|q| r.scenery.geo(&f.log.route, f.poses, Some(&q), f.time));
+        let (Some(pose), Some(geo)) = (pose, geo.filter(|g| if r.display_mode.uses_map() { g.presence } else { g.quality } > 0.0)) else {
+            return self.hide(r, &mut p);
+        };
+        let (lat, lon) = geo.car();
+        let max_zoom = if f.quality == Quality::Fast { FAST_ZOOM } else { MAX_ZOOM };
+        let radius = detail.radius().min(REACH);
+        let eye = r.camera.eye();
+        let view = View {
+            height: f64::from(eye.y),
+            offset: f64::from(eye.x.hypot(eye.z)),
+            per_metre: f64::from(2.0 * (r.camera.lens().fov_y() * 0.5).tan()) / f64::from(r.draw_size.1.max(1)),
+        };
+        let plan = plan(lat, lon, radius, max_zoom, r.scenery.google(), view, MAX_LEAVES);
+
+        // Ask for every wanted tile, bases first, and decode what arrived.
+        self.pool.next_frame();
+        let mut arrived = vec![];
+        for &tile in plan.bases.iter().chain(&plan.leaves).filter(|_| imagery) {
+            let (source, state) = r.scenery.tile(TileKind::Imagery, tile);
+            let key = TileKey { source, tile };
+            if let TileState::Ready(bytes) = state {
+                if !self.pool.contains(&key) && !self.decoding.contains(&key) && !self.failed.contains(&key) {
+                    arrived.push((key, bytes));
+                }
+            }
+        }
+
+        // Place each leaf with the finest texture loaded for it.
+        let mut mask = RoadMask::at(f.log, f.poses, &pose, f.time);
+        let still = if r.display_mode.uses_map() { manoeuvring(f.log, f.time) } else { 0. };
+        mask.settle(still, || RoadMask::route(f.log, f.poses, &pose, f.time));
+        let street = r.scenery.street;
+        if let Some(road) = street {
+            mask.follow_street(road);
+            mask.follow_queue(f.tracks);
+        }
+        // On the map a recording's laid road is all the car saw. Bays around
+        // tracked cars and the lane ahead would come and go beside it.
+        let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.settled);
+        let ground = if settled { RoadMask::on_route(f.log, f.poses, &pose, f.time) } else { mask.clone() };
+        let frontage = if street.is_some() && !settled {
+            ground.frontage(f.tracks)
+        } else {
+            [[ground.half[0] as f32, ground.half[1] as f32, 0., 0.]; super::aerial::frontage::STATIONS]
+        };
+        let feather = feather(geo.error);
+        // The map stays useful a few metres off, a photo does not.
+        let trusted = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
+        let (mut leaves, mut keys, mut groups, mut esri) = (vec![], vec![], vec![], false);
+        let now = crate::render::now_ms();
+        // A paused map seek has a short preparation window. Keep all
+        // four agreement checks and let newly decoded tiles participate.
+        let preparing = r.display_mode.uses_map() && r.scenery.snap().preparing();
+        let interval = if preparing { 40. } else if r.display_mode.uses_map() && r.scenery.snap().acquiring() { 80. } else { SNAP_EVERY };
+        let due = now - self.snapped >= interval || now < self.snapped;
+        let measure = due && r.turn.may(Job::Snap, f.playing);
+        // Match against GPS alone so auto alignment never cancels a manual nudge.
+        let raw = geo.corrected(0., 0., 0.);
+        let mut photos = Photos::default();
+        let mut aligned = Photos::default();
+        // The roof photo: Full only (Fast stays cheap).
+        let fast = f.quality == Quality::Fast;
+        let roofs = !preparing && !fast && imagery && r.display_mode.photo_roofs();
+        let mut drawn = vec![];
+        let foliage = !preparing && cfg!(target_arch = "wasm32") && f.layers.has(Toggle::RealBuildings)
+            && if r.display_mode.uses_map() { trusted > 0.3 } else { trusted > 0.65 && !fast && detail == SceneryDetail::Full && mask.points.len() >= 2 };
+        let link = self.grove.clone();
+        let mut grove = link.borrow_mut();
+        // The seen lanes' width where they run out, ahead and behind.
+        let [handover, wake] = ground.split().map(|path| r.pavement.as_ref().filter(|_| r.display_mode.uses_map())
+            .and_then(|s| super::street_map::seen::handover(s.outline.as_ref()?, s.placement, &path)));
+        let reach_past_kerb = if street.is_some() { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
+        for &leaf in &plan.leaves {
+            // Map geometry remains visible while imagery streams or is disabled.
+            let covered = imagery.then(|| self.cover(leaf)).flatten();
+            let photograph = covered.is_some();
+            let (outer, group, luma) = match covered {
+                Some((key, outer, group, luma)) => {
+                    esri |= key.source == Source::Esri;
+                    keys.push(key);
+                    (outer, group, luma)
+                }
+                None if r.display_mode.uses_map() => (leaf, p.blank(), None),
+                None => continue,
+            };
+            let project = |frame: &crate::analysis::geo::GeoFrame| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
+                let (lat, lon) = leaf.lat_lon(u, v);
+                let s = frame.to_scene(lat, lon);
+                [s.x, s.z]
+            });
+            let corners = project(&geo);
+            let centre = glam::Vec2::from(corners[0]).lerp(glam::Vec2::from(corners[2]), 0.5);
+            let reach = glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[2])) / 2.0;
+            // Tiles wholly past the fade skip the per-pixel path test.
+            // The nearer edge can change sides as a tile crosses a bend.
+            let slack = (ground.half[0] - ground.half[1]).abs();
+            let masked = ground.beyond(centre.x, centre.y) - f64::from(reach) < reach_past_kerb + slack;
+            let uv = uv_in(leaf, outer);
+            if let Some(image) = luma.as_ref().filter(|_| foliage && centre.length() - reach < greenery::grove::REACH) {
+                grove.photo(leaf, uv, image);
+            }
+            if let Some(luma) = luma.filter(|_| measure && centre.length() - reach < SNAP_REACH) {
+                aligned.add(&corners, uv, luma.clone());
+                photos.add(&project(&raw), uv, luma);
+            }
+            leaves.push(Leaf { corners, uv, masked: [f32::from(masked), 0., 0., 0.] });
+            // A missing image has a grey stand-in for the vector ground.
+            // Leave that part of the roof mosaic transparent.
+            if roofs && photograph {
+                drawn.push((leaf, uv, group.clone()));
+            }
+            // Measure the actual photo, but show only the recorded street
+            // until all layers can use the same geographic frame.
+            groups.push(if preparing { p.blank() } else { group });
+        }
+        grove.road = foliage.then(|| (ground.clone(), frontage));
+        drop(grove);
+        // Leaves are nearest first: the covered share opens the haze as tiles stream in.
+        let covered = keys.len() as f32 / plan.leaves.len().max(1) as f32;
+        r.scenery_haze.report(haze::Source::Imagery, if preparing { 0. } else { geo.quality * covered });
+        // Uploading one takes a few milliseconds: not several at a time.
+        let starts = if cfg!(target_arch = "wasm32") && f.playing { 1 } else { DECODING };
+        for (key, bytes) in arrived.into_iter().take(starts) {
+            if self.decoding.len() >= DECODING || !self.pool.make_room(texture_bytes(256, 256)) {
+                break;
+            }
+            let kit = p.kit.clone();
+            self.decode(&kit, key, bytes);
+        }
+
+        // A solved recording's map holds still. The photo only fine-tunes
+        // Satellite, where it is the map.
+        let solved = r.display_mode.uses_map() && r.scenery.solved();
+        let mut observation = if measure {
+            self.snapped = now;
+            self.sampled = mask.asphalt(&aligned).unwrap_or_default();
+            let paint = if photos.0.is_empty() || solved { None } else { estimate(&photos, &lane_edges(f.log, f.time)) };
+            let stripe = street.and_then(|s| {
+                let offset = super::aerial::shared_divider(f.log, f.time)?;
+                let fit = crate::scenery::snap::divider(&photos, &mask.points, offset, s.estimate)?;
+                Some((offset, fit))
+            });
+            self.divider = stripe.map(|(offset, fit)| Divider {
+                offset,
+                metres: pose.meters,
+                runs: crate::scenery::snap::paint_runs(&photos, &mask.points, offset, fit),
+            });
+            Observation::measured(paint.or(stripe.map(|(_, fit)| fit)), r.scenery.road)
+        } else {
+            Observation::Between
+        };
+        if solved {
+            observation = Observation::measured(None, r.scenery.road);
+        }
+        let clock = if r.display_mode.uses_map() { Clock::Replay } else { Clock::Wall };
+        if r.scenery.step_snap(f.time, now, trusted, observation, clock) {
+            r.request_redraw();
+        }
+
+        // Confidence controls off-road coverage and the diagnostic overlay.
+        let snap = r.scenery.snap();
+        if r.display_mode.uses_map() && snap.acquiring() {
+            r.request_redraw();
+        }
+        if preparing {
+            keys.clear();
+            self.road = Ease::default();
+            self.asphalt = Ease::default();
+            self.divider = None;
+        } else {
+            let mut moving = self.road.step(trust(geo.quality, covered, snap.seen, snap.confidence), now);
+            moving |= self.roofs.step(trust(geo.quality, covered, 0.0, 0.0), now);
+            moving |= self.asphalt.step(self.sampled, now);
+            if moving {
+                r.request_redraw();
+            }
+        }
+        let sure = self.road.value;
+        self.roof_photo(&p, &geo, roofs.then_some(&drawn[..]), keys.clone(), now, r);
+
+        let mut uniform = Uniform::zeroed();
+        if p.road_revision != r.street_map.revision {
+            p.kit.write_mask(&p.roads, &r.street_map.texture());
+            p.kit.write_mask(&p.land, bytemuck::cast_slice(&r.street_map.land.cover));
+            p.kit.write_mask(&p.kinds, bytemuck::cast_slice(&r.street_map.land.kinds));
+            p.road_revision = r.street_map.revision;
+            r.request_redraw();
+        }
+        if !preparing {
+            uniform.map_uv = r.street_map.placement(&geo);
+        }
+        if let Some(shared) = &r.pavement {
+            (uniform.lanes, uniform.pavement[0]) = (shared.placement, if settled { 2. } else { 1. });
+            uniform.pavement[1..].copy_from_slice(&handover.unwrap_or_default());
+            // Looking back swaps the sides.
+            let [right, left, far] = wake.unwrap_or_default();
+            uniform.wake = [0., left, right, far];
+        }
+        uniform.wake[0] = if settled { 0. } else { still };
+        uniform.pose = pose.ground();
+        uniform.mask = [ground.points.len() as f32, ground.half[0] as f32, ground.half[1] as f32, feather as f32];
+        uniform.road = [SURFACE_FADE[0] as f32, SURFACE_FADE[1] as f32, sure as f32, pose.meters as f32];
+        // Off our road the photo covers the stock ground fully once sure.
+        let opacity = trusted + (1.0 - trusted) * sure as f32;
+        uniform.look = [opacity, if r.night { 1.0 } else { 0.0 }, (radius * FADE[0]) as f32, (radius * FADE[1]) as f32];
+        uniform.frontage = frontage;
+        let paint = if preparing || fast || !imagery || f.layers.has(Toggle::SignalsOnly) { 0. } else { snap.confidence as f32 };
+        uniform.asphalt = [self.asphalt.value as f32, paint, 1000., 0.];
+        if let Some(d) = &self.divider {
+            uniform.asphalt[2] = d.offset;
+            uniform.asphalt[3] = (pose.meters - d.metres) as f32;
+            uniform.runs = d.runs;
+        }
+        if paint > 0.25 {
+            uniform.paint = super::aerial::painted_offsets(f.log, f.time);
+        }
+        uniform.overlay[2] = ground.points.iter().map(|p| -p[1]).fold(0., f32::max);
+        uniform.overlay[3] = f32::from(street.is_some());
+        uniform.overlay[0] = if f.layers.has(Toggle::PerceivedRoad) { sure as f32 } else { 0.0 };
+        // Without anisotropy grazing views blur: a slightly finer mip.
+        uniform.overlay[1] = if r.gpu.anisotropic { 0.0 } else { -0.5 };
+        for (i, point) in ground.points.iter().enumerate() {
+            uniform.points[i / 2][(i % 2) * 2..(i % 2) * 2 + 2].copy_from_slice(point);
+        }
+        // The AP pane has no Layers panel to carry Esri's credit.
+        let show_credit = cfg!(feature = "native") && esri;
+        if show_credit {
+            self.layout_credit(r, &mut p);
+        }
+        r.draped = !groups.is_empty();
+        if p.draws.len() == groups.len() && show_credit == p.show_credit
+            && (uniform, &leaves, &keys) == (self.written.0, &self.written.1, &self.written.2)
+        {
+            return;
+        }
+        p.kit.write(&p.uniform, &uniform);
+        p.kit.queue.write_buffer(&p.leaves, 0, bytemuck::cast_slice(&leaves));
+        p.draws = groups;
+        p.show_credit = show_credit;
+        self.written = (uniform, leaves, keys);
+        r.request_redraw();
+    }
+}
+
+/// Replays the road snap on a recording against cached imagery:
+/// `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_TILES=dir FSDVIZ_TIMES=59,62 cargo test --release --features native --lib snap_replay -- --ignored --nocapture`.
+/// `FSDVIZ_TIMES=a..b` looks every 250 ms like the viewer; `FSDVIZ_PNG=1` writes
+/// top-down views. Missing tiles go to `$FSDVIZ_TILES/need.txt` (`url path`
+/// per line, z19); fetch them and run again. `FSDVIZ_GOOGLE_SESSION` (from
+/// `createSession` with the built-in key) replays on Google imagery.
+#[cfg(all(test, feature = "native"))]
+mod snap_replay {
+    use super::*;
+    use crate::analysis::geo::Registration;
+    use crate::analysis::pose::{display_pose, poses_at};
+    use crate::scenery::tile::{around, google_tile_url, imagery_source, GOOGLE_TILES_KEY};
+    use crate::scenery::Google;
+
+    fn recording() -> crate::log::model::Log {
+        let bytes = std::fs::read(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap();
+        let mut builder = crate::log::LogBuilder::new();
+        for chunk in bytes.chunks(1 << 20) {
+            builder.push(chunk);
+        }
+        builder.finish().unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_TILES"]
+    fn snap_replay() {
+        let log = recording();
+        let dir = std::path::PathBuf::from(std::env::var("FSDVIZ_TILES").unwrap());
+        let times: Vec<f64> = std::env::var("FSDVIZ_TIMES").unwrap().split(',').filter_map(|t| t.parse().ok()).collect();
+        let mut registration = Registration::default();
+        let mut need = String::new();
+        let session = std::env::var("FSDVIZ_GOOGLE_SESSION").ok();
+        let google = if session.is_some() { Google::On } else { Google::Off };
+        let mut snap = crate::scenery::snap::Snap::default();
+        // FSDVIZ_TIMES=a..b: every 250 ms through the lock, as the viewer looks.
+        let times = match std::env::var("FSDVIZ_TIMES").unwrap().split_once("..") {
+            Some((a, b)) => {
+                let (a, b): (f64, f64) = (a.parse().unwrap(), b.parse().unwrap());
+                (0..((b - a) * 4.) as usize).map(|i| a + i as f64 * 0.25).collect()
+            }
+            None => times,
+        };
+        for t in times {
+            let poses = poses_at(&log.poses, &log.route, t);
+            let Some(pose) = display_pose(&log, poses, t, false) else { eprintln!("{t}: no pose"); continue };
+            let Some(geo) = registration.at(&log.route, poses, Some(&pose), t) else { eprintln!("{t}: no geo"); continue };
+            let raw = geo.corrected(0., 0., 0.);
+            let (lat, lon) = geo.car();
+            let mut photos = Photos::default();
+            for tile in around(lat, lon, 90., 19, 64) {
+                let source = imagery_source(tile, google);
+                let path = dir.join(format!("{source:?}-{}-{}-{}.jpg", tile.z, tile.x, tile.y));
+                let Ok(bytes) = std::fs::read(&path) else {
+                    let url = match &session {
+                        Some(s) => google_tile_url(tile, s, GOOGLE_TILES_KEY),
+                        None => source.url(tile, None).unwrap(),
+                    };
+                    need += &format!("{url} {}\n", path.display());
+                    continue;
+                };
+                let img = image::load_from_memory(&bytes).unwrap().to_rgba8();
+                let luma = Rc::new(Luma::from_rgba(img.width(), img.height(), img.as_raw()));
+                let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
+                    let (lat, lon) = tile.lat_lon(u, v);
+                    let s = raw.to_scene(lat, lon);
+                    [s.x, s.z]
+                });
+                photos.add(&corners, [0., 0., 1., 1.], luma);
+            }
+            let edges = lane_edges(&log, t);
+            let e = estimate(&photos, &edges);
+            snap.step(t, t * 1000., geo.quality, Observation::Sample(e), Clock::Wall);
+            let i = log.lanes.packets.sample(t).unwrap();
+            let styles: Vec<_> = log.lanes.packets.items(i).iter().map(|l| (l.ego, l.styles)).collect();
+            eprintln!("{t}: {lat:.6},{lon:.6} q={:.2} err={:.1} tiles={} styles={styles:?} → {e:?} snap={:.2}/{:.2}", geo.quality, geo.error, photos.0.len(), snap.right, snap.confidence);
+            for edge in &edges {
+                let near = edge.points.iter().min_by(|a, b| a[1].abs().total_cmp(&b[1].abs()));
+                eprintln!("   edge painted={} x@car={:?} n={}", edge.painted, near.map(|p| p[0]), edge.points.len());
+            }
+            if std::env::var("FSDVIZ_PNG").is_err() { continue; }
+            // Top-down view: x −15..15 m, z −70..20 m at 10 cm; edges red
+            // where drawn uncorrected, green where the estimate puts the photo.
+            let (w, h) = (300u32, 900u32);
+            let mut out = image::RgbImage::new(w, h);
+            for py in 0..h {
+                for px in 0..w {
+                    let (x, z) = (f64::from(px) * 0.1 - 15., f64::from(py) * 0.1 - 70.);
+                    let l = photos.luma(x, z).unwrap_or(0.) as u8;
+                    out.put_pixel(px, py, image::Rgb([l, l, l]));
+                }
+            }
+            let mut mark = |x: f64, z: f64, c: [u8; 3]| {
+                let (px, py) = (((x + 15.) * 10.) as i64, ((z + 70.) * 10.) as i64);
+                if (0..i64::from(w)).contains(&px) && (0..i64::from(h)).contains(&py) {
+                    out.put_pixel(px as u32, py as u32, image::Rgb(c));
+                }
+            };
+            for edge in &edges {
+                for w in edge.points.windows(2) {
+                    for s in 0..200 {
+                        let f = f64::from(s) / 200.;
+                        let p = [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f];
+                        mark(p[0], p[1], if edge.painted { [255, 0, 0] } else { [255, 160, 0] });
+                        if let Some(e) = e {
+                            // In uncorrected photo coordinates, lanes sit at x − right.
+                            mark(p[0] - e.right + e.yaw.tan() * -p[1], p[1], [0, 255, 0]);
+                        }
+                    }
+                }
+            }
+            for dz in -10..10 { mark(0., f64::from(dz) * 0.1, [0, 128, 255]); }
+            out.save(dir.join(format!("snap-{t}.png"))).unwrap();
+        }
+        std::fs::write(dir.join("need.txt"), need).unwrap();
+    }
+}

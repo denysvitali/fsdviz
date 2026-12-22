@@ -1,0 +1,40 @@
+import { inflatePage, type CompressedPage } from "./inflate";
+// The page transfers one job at a time per worker. No recording-sized
+// buffers, and no second compilation of the WebAssembly decoder.
+import { initSync, expandBlock } from "../viewer/pkg/fsd_viewer.js";
+
+interface Tile {
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+}
+
+let context: OffscreenCanvasRenderingContext2D | null = null;
+async function pixels({ bytes, width, height }: Tile) {
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+  try {
+    if (bitmap.width !== width || bitmap.height !== height) throw Error("Unexpected tile size");
+    context ??= new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+    if (!context) throw Error("Missing offscreen context");
+    if (context.canvas.width !== width) context.canvas.width = width;
+    if (context.canvas.height !== height) context.canvas.height = height;
+    context.drawImage(bitmap, 0, 0);
+    return new Uint8Array(context.getImageData(0, 0, width, height).data.buffer);
+  } finally {
+    bitmap.close();
+  }
+}
+
+self.onmessage = async ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | Tile | CompressedPage>) => {
+  try {
+    if (data instanceof WebAssembly.Module) {
+      initSync({ module: data });
+      return;
+    }
+    const bytes = data instanceof Uint8Array ? expandBlock(data) :
+      "deflate" in data ? await inflatePage(data) : await pixels(data);
+    self.postMessage(bytes, { transfer: [bytes.buffer] });
+  } catch {
+    self.postMessage(null);
+  }
+};

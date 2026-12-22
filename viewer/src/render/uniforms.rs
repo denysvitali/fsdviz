@@ -1,0 +1,300 @@
+//! GPU-visible structs shared with shaders/scene.wgsl. Pure (bytemuck),
+//! so their layout is tested natively.
+use crate::render::camera::CameraRig;
+use crate::render::daylight::Daylight;
+use crate::render::light::{linear, Lighting};
+use crate::render::quality::Budget;
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use std::f32::consts::PI;
+
+/// `Frame` in scene.wgsl (group 0, binding 0).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct FrameUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub shadow: [[f32; 4]; 4],
+    /// eye xyz, shadow viewport fraction (1 full, 0.5 compact, 0 off)
+    pub camera: [f32; 4],
+    /// unit vector toward the sun, tone mapping on (1) / off (0)
+    pub to_sun: [f32; 4],
+    /// sun colour × intensity, 1 / shadow map size
+    pub sun: [f32; 4],
+    /// hemisphere fill, sky side (irradiance / π), environment scale
+    pub sky: [f32; 4],
+    /// hemisphere fill, ground side (irradiance / π), indoor factor
+    pub ground: [f32; 4],
+    /// Distance haze colour, sRGB encoding (0 hardware, 1 exact, 2 software live).
+    pub fog: [f32; 4],
+    /// sky gradient at the horizon (+ valley) and zenith (0 replay, -1 live day, 1 live night, 2 Park)
+    pub horizon: [f32; 4],
+    pub zenith: [f32; 4],
+    /// cloud shadows: pose east, north, heading, strength
+    pub clouds: [f32; 4],
+    /// Real scenery: haze opening 0..1 (render/haze.rs), 3D map, hybrid imagery, darkness 0..1.
+    pub scenery: [f32; 4],
+    /// Recorded light (render/daylight.rs): toward the drawn sun, on (1).
+    pub solar: [f32; 4],
+    /// Toward the moon, illuminated share of its disk.
+    pub moon: [f32; 4],
+    /// Light scattered around the sun, headlight power.
+    pub glow: [f32; 4],
+    /// Ego front and rear Z, running and brake lights.
+    pub beam: [f32; 4],
+    /// cos/sin of the heading, replay seconds, ground draped (aerial).
+    pub compass: [f32; 4],
+    /// Unlit palettes relative to midday (1 without recorded light).
+    pub tint: [f32; 4],
+    /// Street light (layers/lamps.rs): scene x, z, 1 to field u and v,
+    /// with the lamps' power and the field's span in metres.
+    pub street: [[f32; 4]; 2],
+    /// Toward the built-up area (scene x, z) and its size 0..1.
+    pub city: [f32; 4],
+}
+
+/// The recording car as a light source.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Headlamps {
+    pub front: f32,
+    pub rear: f32,
+    pub running: bool,
+    pub braking: bool,
+}
+
+fn v4(v: Vec3, w: f32) -> [f32; 4] {
+    [v.x, v.y, v.z, w]
+}
+
+impl FrameUniform {
+    pub fn live(camera: &CameraRig, night: bool, budget: &Budget, encode_srgb: bool) -> Self {
+        let mut frame = Self::new(camera, &Lighting::live(night), budget, encode_srgb);
+        frame.zenith[3] = if night { 1. } else { -1. };
+        frame
+    }
+
+    /// `encode_srgb`: the target stores raw values (see Gpu::encode_srgb).
+    pub fn new(camera: &CameraRig, light: &Lighting, budget: &Budget, encode_srgb: bool) -> FrameUniform {
+        let view_proj = camera.view_projection();
+        let shadows = budget.shadow_map > 0;
+        FrameUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+            shadow: if shadows { light.shadow_matrix() } else { Mat4::IDENTITY }.to_cols_array_2d(),
+            camera: v4(camera.eye(), if shadows { 1.0 } else { 0.0 }),
+            to_sun: v4(light.to_sun(), if budget.tone_map { 1.0 } else { 0.0 }),
+            sun: v4(light.sun_color * light.sun_intensity, 1.0 / budget.shadow_map.max(1) as f32),
+            sky: v4(light.sky * light.fill_intensity / PI, light.environment),
+            ground: v4(light.ground * light.fill_intensity / PI, light.indoor),
+            fog: v4(light.haze, if encode_srgb { 1.0 } else { 0.0 }),
+            horizon: v4(light.horizon, light.valley),
+            zenith: v4(light.zenith, 0.0),
+            // Shadows are Full only, and so are the clouds that mask them.
+            clouds: if shadows { light.clouds } else { [0.0; 4] },
+            scenery: [0.0; 4],
+            solar: [0.0; 4],
+            moon: [0.0; 4],
+            glow: [0.0; 4],
+            beam: [0.0; 4],
+            compass: [0.0; 4],
+            tint: [1.0; 4],
+            street: [[0.0; 4]; 2],
+            city: [0.0; 4],
+        }
+    }
+
+    /// `new` under the light of a real time of day. `live` keeps the car
+    /// camera's materials.
+    pub fn recorded(camera: &CameraRig, day: &Daylight, lamps: Headlamps, time: f64, live: bool, budget: &Budget, encode_srgb: bool) -> Self {
+        let on = |b: bool| f32::from(u8::from(b));
+        let (sin, cos) = day.heading.sin_cos();
+        let mut frame = Self::new(camera, &day.lighting, budget, encode_srgb);
+        frame.zenith[3] = if live { -1. } else { 0. };
+        frame.scenery[3] = day.night;
+        frame.solar = v4(day.sun, 1.);
+        frame.moon = v4(day.moon, day.phase);
+        frame.glow = v4(day.glow, day.lamps * on(lamps.running));
+        frame.beam = [lamps.front, lamps.rear, on(lamps.running), on(lamps.braking)];
+        // An f32 clock would step visibly after a few hours.
+        frame.compass = [cos, sin, (time % 4096.) as f32, 0.];
+        frame.tint = v4(day.tint, 1.);
+        frame
+    }
+
+    /// Without what changes on every frame of a drive but hardly shows on
+    /// the car, so the cached body image survives.
+    pub fn for_body(mut self) -> Self {
+        self.solar = [0., 0., 0., self.solar[3]];
+        self.moon = [0.; 4];
+        self.beam[3] = 0.;
+        self.compass = [0.; 4];
+        self.street = [[0.; 4]; 2];
+        self.city = [0.; 4];
+        self
+    }
+}
+
+/// Per-instance vertex data (locations 3–8): model matrix columns and a
+/// paint colour (alpha 0 = keep the material's own).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Instance {
+    pub model: [[f32; 4]; 4],
+    /// Linear paint, zero alpha to use the material. Live roadside
+    /// strips use fractional alpha while changing scans.
+    pub tint: [f32; 4],
+    /// Unorm8x4. Vehicles use left, right, running and rear lights.
+    /// Traffic shells use 1–4 in the last byte for the fascia row; the
+    /// ego car sets [`Instance::BRAKE`] and [`Instance::REVERSE`] bits.
+    /// The first channel selects the directional lens on signals and
+    /// enables blending with estimated lines on the surface paint tile.
+    /// Speed signs carry up to three digits and their count.
+    pub lamps: [u8; 4],
+}
+
+impl Instance {
+    pub const SIZE: u64 = std::mem::size_of::<Instance>() as u64;
+
+    pub fn new(model: Mat4) -> Instance {
+        Instance { model: model.to_cols_array_2d(), tint: [0.0; 4], lamps: [0; 4] }
+    }
+
+    /// Rear lamp bits in `lamps[3]`. BRAKE alone reads above 0.5 in the
+    /// shaders, REVERSE alone below it.
+    pub const BRAKE: u8 = 0x80;
+    pub const REVERSE: u8 = 0x40;
+
+    pub fn with_lamps(mut self, [left, right]: [bool; 2], lights: bool, braking: bool) -> Self {
+        let on = |b: bool| if b { 255 } else { 0 };
+        self.lamps = [on(left), on(right), on(lights), if braking { Self::BRAKE } else { 0 }];
+        self
+    }
+
+    pub fn with_reverse(mut self, reversing: bool) -> Self {
+        self.lamps[3] = (self.lamps[3] & !Self::REVERSE) | if reversing { Self::REVERSE } else { 0 };
+        self
+    }
+
+    /// A tracked object (x forward, y left, yaw clockwise as in UISV) drawn
+    /// with a model whose bounds are `min..max`, scaled to the box like
+    /// scene.ts: centred on X/Z, standing on the ground.
+    pub fn track(x: f32, y: f32, yaw: f32, size: Vec3, min: Vec3, max: Vec3) -> Instance {
+        let extent = (max - min).max(Vec3::splat(1e-3));
+        let centre = Vec3::new((min.x + max.x) * 0.5, min.y, (min.z + max.z) * 0.5);
+        let model = Mat4::from_translation(Vec3::new(-y, 0.012, -x))
+            * Mat4::from_rotation_y(-yaw)
+            * Mat4::from_scale(size / extent)
+            * Mat4::from_translation(-centre);
+        Instance::new(model)
+    }
+
+    /// Track finishes (models.ts `finishes`): illustrative colours keyed
+    /// by track id, separate from the recording vehicle.
+    pub const FINISHES: [u32; 10] =
+        [0xebf1f7, 0x303942, 0x315783, 0x757f85, 0x8e7762, 0x47777b, 0xd1c4b5, 0x556d83, 0x969eac, 0x375d57];
+
+    pub fn with_track_finish(self, id: u32) -> Instance {
+        self.with_tint(Instance::FINISHES[id as usize % Instance::FINISHES.len()])
+    }
+
+    pub fn with_tint(mut self, hex: u32) -> Instance {
+        self.tint = v4(linear(hex), 1.0);
+        self
+    }
+
+    /// Where the model's origin lands (for sorting transparent draws).
+    pub fn position(&self) -> Vec3 {
+        Vec3::from_slice(&self.model[3][..3])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::camera::View;
+    use crate::render::quality::Quality;
+
+    #[test]
+    fn layouts_match_the_shader_inputs() {
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 19 * 16);
+        assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
+        assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
+        assert_eq!(Instance::SIZE, 84);
+        assert_eq!(std::mem::offset_of!(Instance, lamps), 80);
+        let car = Instance::new(Mat4::IDENTITY);
+        assert_eq!(car.with_lamps([true, false], true, false).lamps, [255, 0, 255, 0]);
+        assert_eq!(car.with_lamps([false, true], false, true).lamps, [0, 255, 0, 0x80]);
+        assert_eq!(car.with_lamps([false; 2], false, true).with_reverse(true).lamps, [0, 0, 0, 0xc0]);
+        assert_eq!(car.with_lamps([false; 2], false, true).with_reverse(true).with_reverse(false).lamps[3], 0x80);
+    }
+
+    #[test]
+    fn frame_toggles_follow_quality() {
+        let rig = CameraRig::new(View::Wide, 1.6);
+        let light = Lighting::daylight(0.0, false);
+        let fast = FrameUniform::new(&rig, &light, &Quality::Fast.budget(), true);
+        let full = FrameUniform::new(&rig, &light, &Quality::Full.budget(), false);
+        assert_eq!((fast.fog[3], full.fog[3]), (1.0, 0.0));
+        assert_eq!((fast.camera[3], fast.to_sun[3]), (0.0, 0.0));
+        assert_eq!((full.camera[3], full.to_sun[3]), (1.0, 1.0));
+        assert_eq!(full.sun[3], 1.0 / 2048.0);
+        // The renderer opens the haze only where real scenery is drawn.
+        assert_eq!((fast.scenery, full.scenery), ([0.0; 4], [0.0; 4]));
+    }
+
+    #[test]
+    fn recorded_light_only_adds_to_the_display_frame() {
+        let camera = CameraRig::new(View::Follow, 1.);
+        let budget = Quality::Full.budget();
+        let display = FrameUniform::live(&camera, false, &budget, true);
+        assert_eq!((display.solar, display.glow, display.tint), ([0.; 4], [0.; 4], [1.; 4]));
+        let sky = crate::analysis::celestial::sky(1_797_811_200_000., 0.82, 0.15);
+        let day = Daylight::new(&sky, 1.);
+        let lamps = Headlamps { front: -2.4, rear: 2.3, running: true, braking: true };
+        let night = FrameUniform::recorded(&camera, &day, lamps, 5000., true, &budget, true);
+        assert_eq!((night.view_proj, night.fog[3], night.zenith[3]), (display.view_proj, 1., -1.));
+        assert_eq!((night.scenery[3], night.solar[3], night.glow[3]), (1., 1., 1.));
+        assert_eq!(night.beam, [-2.4, 2.3, 1., 1.]);
+        assert_eq!(night.compass[2], 904.);
+        // The drive's clock and compass never invalidate the body cache.
+        let next = Daylight { heading: 1.01, sun: Vec3::X, ..day };
+        let next = FrameUniform::recorded(&camera, &next, lamps, 5000.1, true, &budget, true);
+        assert_ne!(night, next);
+        assert_eq!(night.for_body(), next.for_body());
+        let dark = Headlamps { running: false, ..lamps };
+        assert_eq!(FrameUniform::recorded(&camera, &day, dark, 0., true, &budget, true).glow[3], 0.);
+    }
+
+    #[test]
+    fn night_does_not_change_the_camera_or_colour_encoding() {
+        let camera = CameraRig::new(View::Follow, 1.);
+        let day = FrameUniform::live(&camera, false, &Quality::Full.budget(), true);
+        let night = FrameUniform::live(&camera, true, &Quality::Full.budget(), true);
+        assert_eq!((day.zenith[3], night.zenith[3]), (-1., 1.));
+        assert_eq!(day.shadow, night.shadow);
+        assert_eq!(day.shadow, Lighting::live(false).shadow_matrix().to_cols_array_2d());
+        assert!(night.sun[0] < day.sun[0] && night.fog[0] < day.fog[0]);
+        assert_eq!(night.fog[3], day.fog[3]);
+        assert_eq!(night.view_proj, day.view_proj);
+    }
+
+    #[test]
+    fn track_instances_fit_the_box() {
+        // A model 2 m wide, 1.5 m tall, 4 m long, offset from the origin.
+        let (min, max) = (Vec3::new(-0.5, 0.2, 1.0), Vec3::new(1.5, 1.7, 5.0));
+        let size = Vec3::new(1.9, 1.5, 4.8);
+        let i = Instance::track(20.0, 3.5, 0.0, size, min, max);
+        let m = Mat4::from_cols_array_2d(&i.model);
+        let lo = m.transform_point3(min);
+        let hi = m.transform_point3(max);
+        assert!(((hi - lo).abs() - size).length() < 1e-4, "{:?}", hi - lo);
+        assert!((lo.y.min(hi.y) - 0.012).abs() < 1e-5);
+        // Track 20 m ahead, 3.5 m left → centred on scene (-3.5, -20).
+        let c = (lo + hi) * 0.5;
+        assert!((c.x + 3.5).abs() < 1e-4 && (c.z + 20.0).abs() < 1e-4);
+        // A quarter turn clockwise points the nose (-Z) to the right (+X).
+        let turned = Mat4::from_cols_array_2d(&Instance::track(0.0, 0.0, std::f32::consts::FRAC_PI_2, size, min, max).model);
+        let nose = turned.transform_vector3(Vec3::NEG_Z);
+        assert!(nose.x > 0.0 && nose.z.abs() < 1e-4);
+    }
+}

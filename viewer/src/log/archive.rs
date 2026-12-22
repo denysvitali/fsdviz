@@ -1,0 +1,224 @@
+//! Disposable, private cache of decoded columns. One page per field keeps
+//! working memory bounded. No packet bytes or parking JPEGs are copied.
+//! The block index still addresses the original FSDLOG, including records
+//! whose contents this version of the decoder doesn't understand.
+use super::Log;
+use bincode::{config, Decode, Encode};
+use xxhash_rust::xxh3::xxh3_128_with_seed;
+
+/// Bump when the layout *or decoder semantics* change.
+pub const VERSION: u64 = 8;
+pub const MAX_PAGE: usize = 64 << 20;
+
+fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {
+    struct Bounded<'a>(&'a mut Vec<u8>);
+    impl bincode::enc::write::Writer for Bounded<'_> {
+        fn write(&mut self, bytes: &[u8]) -> Result<(), bincode::error::EncodeError> {
+            if self.0.len() + bytes.len() > MAX_PAGE - 16 {
+                return Err(bincode::error::EncodeError::UnexpectedEnd);
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+    bincode::encode_into_writer(value, Bounded(page), config::legacy()).ok()?;
+    Some(())
+}
+
+fn decode<T: Decode<()>>(data: &[u8]) -> Option<T> {
+    let (value, n) = bincode::decode_from_slice(data, config::legacy().with_limit::<MAX_PAGE>()).ok()?;
+    (n == data.len()).then_some(value)
+}
+
+// Legacy bincode encodes fixed-width numeric arrays contiguously on
+// little-endian hosts. Copy them a chunk at a time without interpreting
+// millions of i16s individually. Keep the original encoder and format.
+#[cfg(target_endian = "little")]
+fn bulk_stream<T: bytemuck::Pod>(mut data: &[u8]) -> Option<super::Stream<T>> {
+    use super::Column;
+    fn length(data: &mut &[u8]) -> Option<usize> {
+        let (n, rest) = data.split_first_chunk::<8>()?;
+        *data = rest;
+        u64::from_le_bytes(*n).try_into().ok()
+    }
+    fn column<T: bytemuck::Pod>(data: &mut &[u8]) -> Option<Column<T>> {
+        let count = length(data)?;
+        let mut chunks = Vec::new();
+        for i in 0..count {
+            let n = length(data)?;
+            if n == 0 || n > Column::<T>::CAP || (i + 1 < count && n != Column::<T>::CAP) {
+                return None;
+            }
+            let (chunk, rest) = data.split_at_checked(n * size_of::<T>())?;
+            chunks.push(bytemuck::pod_collect_to_vec(chunk));
+            *data = rest;
+        }
+        Some(Column { chunks })
+    }
+    let time = column(&mut data)?;
+    let value = column(&mut data)?;
+    (time.len() == value.len() && data.is_empty()).then_some(super::Stream { time, value })
+}
+
+#[cfg(target_endian = "big")]
+use decode as bulk_stream;
+
+macro_rules! read_field {
+    (proximity, $data:expr) => { bulk_stream($data) };
+    (proximity_cm, $data:expr) => { bulk_stream($data) };
+    (forecasts, $data:expr) => { bulk_stream($data) };
+    ($field:ident, $data:expr) => { decode($data) };
+}
+
+// Assign stable page numbers to both reads and writes. Exhaustive destructuring
+// makes adding a new column a compile error until the layout is updated.
+macro_rules! columns {
+    ($($field:ident),+) => {
+        const NAMES: &[&str] = &["header", $(stringify!($field)),+];
+        const FIXED: usize = NAMES.len();
+
+        pub fn pages(log: &Log) -> usize {
+            FIXED + log.blobs.chunks.len()
+        }
+
+        pub fn pack(log: &Log, key: u64, index: usize, page: &mut Vec<u8>) -> Option<()> {
+            let Log { blobs, $($field),+ } = log;
+            page.clear();
+            let mut at = 1;
+            if index == 0 {
+                encode(blobs.chunks.len(), page)?;
+            } else if index >= FIXED {
+                // Type 21 raster data can exceed the whole rest of the drive.
+                // Reuse the arena's own <=8 MiB allocation boundaries.
+                encode(blobs.chunks.get(index - FIXED)?, page)?;
+            } else {
+                $(
+                    if at == index {
+                        encode($field, page)?;
+                    }
+                    at += 1;
+                )+
+                debug_assert_eq!(at, FIXED);
+            }
+            let hash = xxh3_128_with_seed(page, key ^ index as u64);
+            page.extend(hash.to_le_bytes());
+            Some(())
+        }
+
+        pub fn restore(log: &mut Log, key: u64, index: usize, page: &[u8]) -> Option<()> {
+            let (bytes, check) = page.split_at_checked(page.len().checked_sub(16)?)?;
+            if page.len() > MAX_PAGE || xxh3_128_with_seed(bytes, key ^ index as u64).to_le_bytes() != check {
+                return None;
+            }
+            if index == 0 {
+                let n: usize = decode(bytes)?;
+                if n > 128 {
+                    return None;
+                }
+                log.blobs.chunks = vec![vec![]; n];
+                return Some(());
+            }
+            if index >= FIXED {
+                *log.blobs.chunks.get_mut(index - FIXED)? = decode(bytes)?;
+                return Some(());
+            }
+            let mut at = 1;
+            $(
+                if at == index {
+                    log.$field = read_field!($field, bytes)?;
+                    return Some(());
+                }
+                at += 1;
+            )+
+            debug_assert_eq!(at, FIXED);
+            None
+        }
+    }
+}
+
+columns!(
+    blocks, start_ms, duration, records, sequence, warning, channels, speed, motion, brakes, openings, poses, engaged,
+    interventions, engaging, gears, tracks, landmarks, objects, signals, lanes, route, remaining,
+    nav_states, planner, destination, furniture,
+    notices, compass, proximity, proximity_cm, edges, line_points, lagu, raster, points, forecasts,
+    autopark, texts, volumes, parking, targets, park_poses
+);
+
+/// Queue large independent columns together so decompression of the next
+/// one can overlap restoration of this one. Only the header and the blob
+/// arena have an ordering dependency. Their page numbers stay unchanged.
+pub fn restore_order() -> [usize; FIXED] {
+    let mut order = std::array::from_fn(|i| i);
+    order[1..].sort_by_key(|&i| !matches!(NAMES[i],
+        "channels" | "tracks" | "lanes" | "proximity" | "edges" | "lagu" | "forecasts" | "texts" | "volumes"));
+    order
+}
+
+#[test]
+fn restore_visits_each_fixed_page_once_after_the_header() {
+    let mut order = restore_order();
+    assert_eq!(order[0], 0);
+    order.sort_unstable();
+    assert_eq!(order, std::array::from_fn(|i| i));
+}
+
+#[test]
+fn numeric_pages_match_the_standard_codec_across_chunk_boundaries() {
+    use super::{Forecast, Stream, FORECAST_POINTS, FORECAST_STRIDE};
+    let mut proximity = Stream::default();
+    let mut forecasts = Stream::default();
+    for i in 0..2101 {
+        let t = i as f64 / 20.;
+        proximity.push(t, [i as i16 - 1500; 720]);
+        forecasts.push(t, Forecast { duration: t as f32, data: [i as i16; FORECAST_STRIDE * FORECAST_POINTS] });
+    }
+    let mut page = vec![];
+    encode(&proximity, &mut page).unwrap();
+    let copy: Stream<[i16; 720]> = bulk_stream(&page).unwrap();
+    assert!(copy.iter().eq(proximity.iter()));
+    assert!(bulk_stream::<[i16; 720]>(&page[..page.len() - 1]).is_none());
+    page.clear();
+    encode(&forecasts, &mut page).unwrap();
+    let copy: Stream<Forecast> = bulk_stream(&page).unwrap();
+    assert!(copy.iter().eq(forecasts.iter()));
+    page.push(0);
+    assert!(bulk_stream::<Forecast>(&page).is_none());
+}
+
+#[test]
+#[ignore = "needs FSDVIZ_FSDLOG recording"]
+fn benchmark_cache() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut f = std::fs::File::open(std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG")).unwrap();
+    let mut b = super::LogBuilder::new();
+    let mut page = vec![0; 1 << 20];
+    let started = Instant::now();
+    loop {
+        let n = f.read(&mut page).unwrap();
+        if n == 0 { break; }
+        b.push(&page[..n]);
+    }
+    let source = b.finish().unwrap();
+    assert!(source.warning.is_empty());
+    let cold = started.elapsed();
+    let mut copy = Log::default();
+    let (mut bytes, mut write, mut read) = (0, Duration::ZERO, Duration::ZERO);
+    for i in 0..pages(&source) {
+        let at = Instant::now();
+        pack(&source, 100, i, &mut page).unwrap();
+        write += at.elapsed();
+        bytes += page.len();
+        let at = Instant::now();
+        restore(&mut copy, 100, i, &page).unwrap();
+        read += at.elapsed();
+    }
+    for i in 0..pages(&source) {
+        pack(&source, 100, i, &mut page).unwrap();
+        let check = page[page.len()-16..].to_vec();
+        pack(&copy, 100, i, &mut page).unwrap();
+        assert!(page.ends_with(&check));
+    }
+    eprintln!("{} records, {bytes} bytes, cold {cold:?}, encode {write:?}, restore {read:?}", copy.records);
+}

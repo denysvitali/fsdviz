@@ -1,0 +1,412 @@
+//! What grows in one chunk (a z18 tile, about 100 m) of a building tile.
+//! Depends on the map and photo alone, never on the car, so a tree stays
+//! where it is. Positions are east/north metres from the z14 tile's centre.
+use crate::analysis::route::{geographic, local_position};
+use crate::render::layers::buildings_mesh::Plan;
+use crate::scenery::details::{Class, Details, Fence};
+use crate::scenery::mvt::ground::{Areas, Surface};
+use crate::scenery::TileId;
+use glam::Vec2;
+use std::rc::Rc;
+
+/// Cells along a chunk: the z22 Mercator grid, 6.5 m at 47° north.
+pub const CELLS: usize = 16;
+pub const CHUNK_ZOOM: u8 = 18;
+const PLANTS: usize = 512;
+const PIECES: usize = 768;
+/// Longest straight piece of a hedge or fence: a driveway drops only one.
+const PIECE: f32 = 6.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Species { Broadleaf, Cypress, Conifer, Ornamental, Bush }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plant {
+    pub at: Vec2,
+    pub height: f32,
+    /// Of the crown, metres.
+    pub radius: f32,
+    pub species: Species,
+    pub seed: f32,
+    /// Woodland thins out with distance, highest first. 0 always stays.
+    pub rank: f32,
+    /// Seen, on the map or the photo, not filled in from land use.
+    pub seen: bool,
+    /// On the road the car recorded.
+    pub gone: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    pub a: Vec2,
+    pub b: Vec2,
+    pub kind: Fence,
+    /// Metres from the start of the line, so posts keep their spacing.
+    pub along: f32,
+    pub gone: bool,
+}
+
+/// Greenery in the aerial photo, one bit per cell. The first photo wins.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Photo {
+    pub known: [u16; CELLS],
+    pub green: [u16; CELLS],
+    /// The quarter of each green cell the leaves are in, two bits each.
+    pub quarter: [u32; CELLS],
+}
+
+pub struct Site<'a> {
+    pub plan: &'a Plan,
+    pub details: &'a [(TileId, Rc<Details>)],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cover { Unknown, Garden, Yard, Wood, Scrub, Grass, Paved, Bare }
+
+fn cover(surface: Surface) -> Cover {
+    match surface {
+        Surface::Residential => Cover::Garden,
+        Surface::Campus | Surface::Commercial | Surface::Industrial => Cover::Yard,
+        Surface::Wood => Cover::Wood,
+        Surface::Scrub => Cover::Scrub,
+        Surface::Grass | Surface::Cemetery => Cover::Grass,
+        Surface::Paving | Surface::Playground => Cover::Paved,
+        _ => Cover::Bare,
+    }
+}
+
+/// Four stable random numbers for a cell of the z22 grid.
+fn random(x: u32, y: u32) -> [f32; 4] {
+    let mut h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b);
+    [0; 4].map(|_: u8| {
+        h = (h ^ (h >> 15)).wrapping_mul(0x7feb_352d);
+        h ^= h >> 13;
+        (h & 0xffff) as f32 / 65535.
+    })
+}
+
+/// Position of a cell's tree across its chunk, 0..1 east and south.
+pub fn jitter(chunk: TileId, i: usize, j: usize) -> [f32; 2] {
+    let r = random((chunk.x << 4) + i as u32, (chunk.y << 4) + j as u32);
+    [(i as f32 + 0.14 + 0.72 * r[0]) / CELLS as f32, (j as f32 + 0.14 + 0.72 * r[1]) / CELLS as f32]
+}
+
+/// Position in one quarter of a cell. Small crowns hide between cells'
+/// single points, so the photo is asked four times.
+pub fn spot(chunk: TileId, i: usize, j: usize, quarter: u32) -> [f32; 2] {
+    let r = random(((chunk.x << 4) + i as u32) * 4 + quarter, (chunk.y << 4) + j as u32);
+    let at = |cell: usize, half: u32, r: f32| (cell as f32 + 0.5 * half as f32 + 0.07 + 0.36 * r) / CELLS as f32;
+    [at(i, quarter & 1, r[0]), at(j, quarter >> 1, r[1])]
+}
+
+struct Ground {
+    /// North-west corner and size, metres (south is −y).
+    corner: Vec2,
+    size: Vec2,
+}
+
+impl Ground {
+    fn new(chunk: TileId) -> Self {
+        let tile = chunk.ancestor(14);
+        let at = |u, v| {
+            let (e, n) = local_position(tile.center(), chunk.lat_lon(u, v));
+            Vec2::new(e as f32, n as f32)
+        };
+        let corner = at(0., 0.);
+        Self { corner, size: (at(1., 1.) - corner).abs() }
+    }
+
+    fn at(&self, [u, v]: [f32; 2]) -> Vec2 {
+        self.corner + Vec2::new(u, -v) * self.size
+    }
+
+    fn holds(&self, p: Vec2) -> bool {
+        let d = (p - self.corner) * Vec2::new(1., -1.);
+        d.x >= 0. && d.y >= 0. && d.x < self.size.x && d.y < self.size.y
+    }
+
+    fn near(&self, low: Vec2, high: Vec2, reach: f32) -> bool {
+        high.x > self.corner.x - reach && low.x < self.corner.x + self.size.x + reach
+            && low.y < self.corner.y + reach && high.y > self.corner.y - self.size.y - reach
+    }
+
+    /// Even-odd fill at the cell centres, zones or what covers them.
+    /// Later patches win.
+    fn paint(&self, areas: &Areas, zones: bool, metres: impl Fn([f32; 2]) -> Vec2, out: &mut [[Cover; CELLS]; CELLS]) {
+        let step = self.size / CELLS as f32;
+        let mut rows: [Vec<f32>; CELLS] = Default::default();
+        for patch in areas.patches.iter().filter(|p| p.surface.zone().is_some() == zones) {
+            for ring in &areas.rings[patch.rings.clone()] {
+                let points = &areas.points[ring.clone()];
+                let Some(&last) = points.last() else { continue };
+                let mut a = metres(last);
+                for &p in points {
+                    let b = metres(p);
+                    let row = |y: f32| ((self.corner.y - y) / step.y + 0.5).floor().clamp(0., CELLS as f32) as usize;
+                    for (j, cuts) in rows.iter_mut().enumerate().take(row(a.y.min(b.y))).skip(row(a.y.max(b.y))) {
+                        let y = self.corner.y - (j as f32 + 0.5) * step.y;
+                        cuts.push(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
+                    }
+                    a = b;
+                }
+            }
+            for (cuts, cells) in rows.iter_mut().zip(out.iter_mut()) {
+                cuts.sort_unstable_by(f32::total_cmp);
+                for span in cuts.chunks_exact(2) {
+                    let column = |x: f32| ((x - self.corner.x) / step.x + 0.5).floor().clamp(0., CELLS as f32) as usize;
+                    cells[column(span[0])..column(span[1])].fill(cover(patch.surface));
+                }
+                cuts.clear();
+            }
+        }
+    }
+}
+
+/// Half the carriageway where the map gives no width.
+fn half_width(class: Class) -> f32 {
+    match class {
+        Class::Footway => 1.0,
+        Class::Cycleway => 1.3,
+        Class::Track | Class::Service => 1.8,
+        Class::Living | Class::Residential | Class::Unclassified => 2.8,
+        Class::Tertiary | Class::Secondary | Class::Primary => 3.8,
+        Class::Trunk | Class::Motorway => 5.,
+    }
+}
+
+struct Road { a: Vec2, b: Vec2, half: f32, sidewalk: f32 }
+
+impl Road {
+    fn beyond(&self, p: Vec2) -> f32 {
+        let ab = self.b - self.a;
+        let t = ((p - self.a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
+        p.distance(self.a + ab * t) - self.half
+    }
+}
+
+fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
+    let near = |a: Vec2, b: Vec2, half: f32| ground.near(a.min(b), a.max(b), half + 8.);
+    let mut out = vec![];
+    let sources = site.details.iter().map(|(tile, d)| (*tile, &d.roads)).chain([(site.plan.tile, &site.plan.roads)]);
+    for (tile, roads) in sources {
+        let shift = local(site.plan.tile, tile, [0.; 2]);
+        for road in roads {
+            let half = if road.width > 0. { road.width * 0.5 } else { half_width(road.class) };
+            let sidewalk = if matches!(road.class, Class::Footway | Class::Cycleway | Class::Track) { 0.3 } else { 1.8 };
+            for w in road.line.windows(2) {
+                if near(Vec2::from(w[0]) + shift, Vec2::from(w[1]) + shift, half) {
+                    let [a, b] = [w[0], w[1]].map(|p| local(site.plan.tile, tile, p));
+                    out.push(Road { a, b, half, sidewalk });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Metres from `from`'s centre to metres from `tile`'s.
+fn local(tile: TileId, from: TileId, p: [f32; 2]) -> Vec2 {
+    let (e, n) = local_position(tile.center(), geographic(from.center(), f64::from(p[0]), f64::from(p[1])));
+    Vec2::new(e as f32, n as f32)
+}
+
+/// Kind and size. `wood` stands closer and taller than a garden.
+fn shape(species: Species, r: f32, wood: bool) -> (f32, f32) {
+    let (low, high, slim) = match species {
+        Species::Broadleaf if wood => (8.5, 14., 0.29),
+        Species::Broadleaf => (6.5, 10.5, 0.35),
+        Species::Cypress => (8., 13.5, 0.095),
+        Species::Conifer => (9.5, 17., 0.2),
+        Species::Ornamental => (3.6, 5.4, 0.33),
+        Species::Bush => (1.1, 2.3, 0.62),
+    };
+    let height = low + (high - low) * r;
+    (height, height * slim * (0.88 + 0.24 * (r * 7.).fract()))
+}
+
+pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piece>) {
+    let ground = Ground::new(chunk);
+    let roads = roads(site, &ground);
+    // Cypresses line gardens south of the Alps.
+    let south = chunk.center().0 < 46.55_f64.to_radians();
+    let walls = |p: Vec2, reach: f32| {
+        let mut gap = reach;
+        site.plan.near(p.to_array(), reach, |id| gap = gap.min(site.plan.distance(id, p.to_array())));
+        gap
+    };
+    let mut plants: Vec<Plant> = vec![];
+    // Mapped trees keep their position, often on the pavement itself.
+    for (tile, details) in site.details {
+        let shift = local(site.plan.tile, *tile, [0.; 2]);
+        for tree in &details.trees {
+            let p = Vec2::from(tree.at) + shift;
+            if plants.len() == PLANTS || !ground.near(p, p, 3.) { continue; }
+            let at = local(site.plan.tile, *tile, tree.at);
+            if !ground.holds(at) || walls(at, 0.7) < 0.7 || roads.iter().any(|r| r.sidewalk > 1. && r.beyond(at) < 0.4) { continue; }
+            let r = random((tree.at[0] * 10.) as i32 as u32, (tree.at[1] * 10.) as i32 as u32);
+            let species = if tree.conifer {
+                if south && r[0] < 0.5 { Species::Cypress } else { Species::Conifer }
+            } else if r[0] < 0.22 && tree.height == 0. { Species::Ornamental } else { Species::Broadleaf };
+            let (mut height, mut radius) = shape(species, r[1], false);
+            if tree.height > 1. {
+                radius *= (tree.height / height).clamp(0.4, 1.8);
+                height = tree.height.min(32.);
+            }
+            // Street trees are pruned clear of the facade.
+            radius = radius.min(walls(at, 6.).max(1.2) * 0.9);
+            plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, gone: false });
+        }
+    }
+    let mapped = plants.len();
+
+    let mut land = [[Cover::Unknown; CELLS]; CELLS];
+    for zones in [true, false] {
+        ground.paint(&site.plan.land, zones, Vec2::from, &mut land);
+        for (tile, details) in site.details {
+            let shift = local(site.plan.tile, *tile, [0.; 2]);
+            ground.paint(&details.land, zones, |p| shift + Vec2::from(p), &mut land);
+        }
+    }
+
+    for j in 0..CELLS {
+        for i in 0..CELLS {
+            if plants.len() == PLANTS { break; }
+            let green = photo.green[j] & (1 << i) != 0;
+            let r = random((chunk.x << 4) + i as u32 + 0x5bd1, (chunk.y << 4) + j as u32);
+            let (wood, share) = match land[j][i] {
+                Cover::Wood => (true, 0.94),
+                Cover::Bare => continue,
+                _ if green => (false, 0.95),
+                Cover::Paved => continue,
+                Cover::Scrub => (false, 0.45),
+                Cover::Grass => (false, 0.08),
+                Cover::Garden => (false, 0.3),
+                Cover::Yard => (false, 0.07),
+                Cover::Unknown => (false, 0.18),
+            };
+            if r[0] > share { continue; }
+            let at = ground.at(if green && !wood { spot(chunk, i, j, photo.quarter[j] >> (2 * i) & 3) } else { jitter(chunk, i, j) });
+            let house = walls(at, 32.);
+            // Open country between villages stays open.
+            if !wood && !green && land[j][i] == Cover::Unknown && house >= 32. { continue; }
+            let inside = |di: isize, dj: isize| {
+                let (x, y) = (i.wrapping_add_signed(di), j.wrapping_add_signed(dj));
+                land.get(y).and_then(|l| l.get(x)).is_none_or(|&c| c == Cover::Wood)
+            };
+            let edge = wood && !(inside(-1, 0) && inside(1, 0) && inside(0, -1) && inside(0, 1));
+            // Conifers come in stands of a few dozen metres.
+            let stand = random((chunk.x << 2) + (i as u32 >> 2), (chunk.y << 2) + (j as u32 >> 2))[2];
+            let k = r[1];
+            let species = if wood {
+                if edge && k < 0.3 { Species::Bush } else if stand + k * 0.4 > 0.95 { Species::Conifer } else { Species::Broadleaf }
+            } else if k < 0.2 || land[j][i] == Cover::Scrub && k < 0.9 { Species::Bush }
+                else if k < 0.52 { Species::Ornamental }
+                else if south && k < 0.66 { Species::Cypress }
+                else if k > 0.93 { Species::Conifer }
+                else { Species::Broadleaf };
+            let (height, radius) = shape(species, r[2], wood);
+            if house < radius * 0.75 + 0.9
+                // A tree in the photo may well stand on the sidewalk.
+                || roads.iter().any(|s| s.beyond(at) < s.sidewalk * if green { 0.6 } else { 1. } + radius * 0.4)
+                || plants[..mapped].iter().any(|p| p.at.distance(at) < p.radius + radius) { continue; }
+            let rank = if wood { r[3].max(0.01) } else { 0. };
+            plants.push(Plant { at, height, radius, species, seed: stand * 0.4 + r[3] * 0.6, rank, seen: green, gone: false });
+        }
+    }
+    let pieces = pieces(site, &ground, &roads, &mut plants);
+    (plants, pieces)
+}
+
+fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>) -> Vec<Piece> {
+    let mut out = vec![];
+    for (tile, details) in site.details {
+        let shift = local(site.plan.tile, *tile, [0.; 2]);
+        for (kind, line) in &details.barriers {
+            let mut start = 0.;
+            for w in line.windows(2) {
+                let length = Vec2::from(w[0]).distance(Vec2::from(w[1]));
+                let along = start;
+                start += length;
+                let [low, high] = [Vec2::from(w[0]) + shift, Vec2::from(w[1]) + shift];
+                if !(0.2..2000.).contains(&length) || !ground.near(low.min(high), low.max(high), 3.) { continue; }
+                let [a, b] = [w[0], w[1]].map(|p| local(site.plan.tile, *tile, p));
+                let n = (length / PIECE).ceil();
+                for i in 0..n as usize {
+                    let [a, b] = [i as f32, i as f32 + 1.].map(|k| a.lerp(b, k / n));
+                    let mid = (a + b) * 0.5;
+                    // A rail stands at the edge of an approximate width.
+                    let gap = if *kind == Fence::GuardRail { -1.5 } else { 0.3 };
+                    if !ground.holds(mid) || roads.iter().any(|r| r.beyond(mid) < gap) { continue; }
+                    if out.len() == PIECES { return out; }
+                    out.push(Piece { a, b, kind: *kind, along: along + length * i as f32 / n, gone: false });
+                    let r = random((mid.x * 8.) as i32 as u32, (mid.y * 8.) as i32 as u32);
+                    if *kind == Fence::Hedge && r[0] < 0.4 && plants.len() < PLANTS {
+                        let (at, height) = (a.lerp(b, r[1]), 1.5 + 0.5 * r[2]);
+                        plants.push(Plant { at, height, radius: 0.75 + 0.25 * r[3], species: Species::Bush, seed: r[3], rank: 0., seen: true, gone: false });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::render::layers::street_map::network::tests::road;
+    use crate::scenery::details::Tree;
+    use crate::scenery::mvt::{ground::Patch, Buildings};
+
+    pub const TILE: TileId = TileId { z: 14, x: 8533, y: 5761 };
+    /// The chunk whose north-west corner is the tile's centre.
+    pub const CHUNK: TileId = TileId { z: 18, x: 8533 * 16 + 8, y: 5761 * 16 + 8 };
+
+    /// Woodland west of x = 60 with a road through it, bare to the east.
+    pub fn wood() -> Plan {
+        let mut plan = Plan::new(TILE, &Buildings::default());
+        plan.land = Areas {
+            points: vec![[-300., -300.], [60., -300.], [60., 300.], [-300., 300.]],
+            rings: std::iter::once(0..4).collect(),
+            patches: vec![Patch { rings: 0..1, surface: Surface::Wood }],
+        };
+        plan.roads = vec![road(Class::Residential, false, &[[-200., -50.], [200., -50.]])];
+        plan
+    }
+
+    #[test]
+    fn woodland_is_dense_stable_and_off_the_road() {
+        let plan = wood();
+        let site = Site { plan: &plan, details: &[] };
+        let (plants, _) = plant(CHUNK, &site, &Photo::default());
+        assert_eq!(plants, plant(CHUNK, &site, &Photo::default()).0);
+        assert!((90..160).contains(&plants.len()), "{}", plants.len());
+        assert!(plants.iter().all(|p| p.at.x < 64. && (p.at.y + 50.).abs() > 4.8 && p.at.x >= 0.));
+        // The photo adds trees beyond the mapped wood without moving any.
+        let photo = Photo { known: [u16::MAX; CELLS], green: [u16::MAX; CELLS], ..Default::default() };
+        let (more, _) = plant(CHUNK, &site, &photo);
+        assert!(more.len() > plants.len() + 20);
+        assert!(plants.iter().all(|p| more.iter().any(|q| q.at == p.at)));
+    }
+
+    #[test]
+    fn mapped_trees_and_hedges_stand_where_they_are() {
+        let mut plan = wood();
+        plan.land = Areas::default();
+        let tree = |x, y| Tree { at: [x, y], height: 12., conifer: false };
+        let details = Details {
+            trees: vec![tree(20., -20.), tree(30., -50.), tree(-20., -20.)],
+            barriers: vec![(Fence::Hedge, vec![[10., -30.], [10., -80.]])],
+            ..Default::default()
+        };
+        let details = [(TILE, Rc::new(details))];
+        let (plants, pieces) = plant(CHUNK, &Site { plan: &plan, details: &details }, &Photo::default());
+        // One is on the road and one in the next chunk.
+        let trees: Vec<_> = plants.iter().filter(|p| p.species != Species::Bush).collect();
+        assert_eq!(trees.len(), 1);
+        assert!(trees[0].at.distance(Vec2::new(20., -20.)) < 0.01 && trees[0].height == 12.);
+        assert!((6..9).contains(&pieces.len()), "the road cuts the hedge");
+        assert!(pieces.iter().all(|p| ((p.a.y + p.b.y) * 0.5 + 50.).abs() > 3.));
+    }
+}

@@ -1,0 +1,222 @@
+//! Scene layers: the contract between the replay app and the content drawn
+//! around the recording car (road, traffic, environment).
+//!
+//! # Contract
+//!
+//! The app (ui/view/scene.rs) owns the [`Renderer`] and, every animation
+//! frame before `Renderer::tick`, builds one [`Frame`] and calls
+//! [`SceneLayer::update`] on each layer from [`super::layers::all`]:
+//!
+//! ```ignore
+//! impl SceneLayer for Traffic {
+//!     fn name(&self) -> &'static str { "traffic" }
+//!     fn update(&mut self, r: &mut Renderer, f: &Frame) {
+//!         if f.time == self.drawn && f.records == self.records { return; } // nothing new
+//!         let ids = self.models.get_or_insert_with(|| /* r.add_model(..) once */);
+//!         r.model_mut(ids.sedan).set_instances(&instances);
+//!     }
+//! }
+//! ```
+//!
+//! - A layer adds its `GpuModel`s once (`r.add_model`, keep the ids) and sets
+//!   their instances and `visible` per frame. `r.model_mut` marks the frame
+//!   dirty, so call it only when something changed: paused, unchanged frames
+//!   then draw nothing.
+//! - Async work (GLB fetches, texture decodes, parking JPEGs re-read with
+//!   [`RecordFile`]) goes through `wasm_bindgen_futures::spawn_local` with
+//!   `r.uploader()`; park the result in an `Rc<RefCell<Option<_>>>` and add it
+//!   on a later `update`. Never hold the renderer across an await.
+//! - Read observations only through [`Frame::time`]. A loaded file can
+//!   extend beyond it. Invalidate cached evidence on backward seeks.
+//! - Layer toggles: `f.layers.has(Toggle::Tracks)` (`crate::ui::layers::Layer`,
+//!   the Layers panel); hide models when off.
+//! - Coordinates: the scene frame of `camera.rs` (car at the origin facing
+//!   −Z, +X right, +Y up, metres; a track at (x fwd, y left) sits at
+//!   (−y, 0, −x)). World poses map into it with `analysis::pose::relative`
+//!   from [`Frame::pose`].
+//!
+//! The app draws the recording car (hidden in Driver view), aims the camera
+//! (presets, orbit input, Director, Roadside, track chase) before the
+//! layers run, and projects the debug annotations onto its overlay canvas
+//! (`layers::annotations::frame_overlay`). Layers draw everything else,
+//! including the light (the environment layer sets `r.lighting` every
+//! frame), and report failed assets through [`SceneLayer::status`]. A new
+//! layer is one file in `render/layers/` plus a line in `layers::all`.
+use crate::analysis::pose::{PoseSample, Poses};
+use crate::log::model::Log;
+use crate::render::camera::View;
+use crate::render::quality::Quality;
+pub use crate::ui::layers::{Layer as Toggle, Layers};
+
+/// Everything a layer draws one frame from. Borrowed for the call only.
+pub struct Frame<'a> {
+    /// Replay time, seconds from the first record.
+    pub time: f64,
+    /// The decoded (possibly still growing) log.
+    pub log: &'a Log,
+    /// Positions shared by vehicles, labels, picking and wheel contacts.
+    pub tracks: &'a [crate::log::Track],
+    /// The pose track (chained local poses, else GPS) and the smoothed car
+    /// pose at `time` (`analysis::pose::display_pose`), None in a pose gap.
+    pub poses: Poses<'a>,
+    pub pose: Option<PoseSample>,
+    /// Selected car's body origin relative to the rear axle.
+    pub body_z: f32,
+    /// Visible car dimensions, excluding its ground-plane mesh.
+    pub body_size: Option<glam::Vec3>,
+    /// The selected car's outline, hidden or not (park assist).
+    pub footprint: Option<crate::analysis::clearance::Footprint>,
+    /// Same left, right, running and brake phases used to draw the car.
+    pub body_lamps: [u8; 4],
+    /// Records decoded so far: grows while streaming.
+    pub records: u64,
+    pub layers: Layers,
+    pub quality: Quality,
+    pub view: View,
+    /// Playback or streaming is moving the scene (Fast lowers detail).
+    pub moving: bool,
+    /// Advancing the playhead, independent of background decoding.
+    pub playing: bool,
+    /// The end of a rolling live window rather than a recording.
+    pub live_edge: bool,
+    pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
+    /// FSD is driving at `time` (the path ribbon turns grey when not).
+    pub engaged: bool,
+    /// Highlighted track id.
+    pub selection: Option<u32>,
+    /// Forecast sample to mark on the path (expanded forecast panel).
+    pub cursor: Option<usize>,
+    /// The opened file, for blobs left in it (parking JPEGs).
+    pub file: &'a RecordFile,
+}
+
+/// One kind of scene content. See the module docs for the contract.
+pub trait SceneLayer {
+    /// Short name for diagnostics.
+    fn name(&self) -> &'static str;
+    /// Live history was replaced. Packet indices and blob offsets now
+    /// have new meanings, while the GPU assets and session clock persist.
+    fn reset_history(&mut self) {}
+    /// Brings the layer's models up to date for `frame`.
+    fn update(&mut self, renderer: &mut super::renderer::Renderer, frame: &Frame);
+    /// Track id under a scene-frame ray (`origin`, unit `direction`), with
+    /// its distance along the ray; only the traffic layer answers.
+    fn pick(&self, _origin: glam::Vec3, _direction: glam::Vec3) -> Option<(u32, f32)> {
+        None
+    }
+    /// Adds what the Layers panel should report (failed assets, detailed
+    /// traffic loading). Polled a few times a second.
+    fn status(&self, _out: &mut Status) {}
+}
+
+/// Asset state across layers, for the Layers panel and warnings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// Traffic models that failed to load ("Unavailable traffic assets").
+    pub missing: Vec<&'static str>,
+    /// Scenery images that failed to decode ("sunset" disables Golden hour).
+    pub scenery: Vec<&'static str>,
+    /// Detailed traffic exteriors.
+    pub detail: Detail,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Detail {
+    /// Not asked for yet.
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    /// Some exteriors failed: generic vehicles stand in.
+    Missing,
+}
+
+/// Reads `size` bytes at `offset` from a remote recording.
+pub type RemoteRead = dyn Fn(u64, usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>>>>;
+
+/// The opened recording: records are re-read by offset (`Blob.slice`, or
+/// an HTTP range for a remote recording), so the file is never held in
+/// memory. Cheap to clone.
+#[derive(Clone)]
+pub struct RecordFile {
+    source: Source,
+    pub(crate) blocks: crate::log::block::Index,
+    cache: std::rc::Rc<std::cell::RefCell<Option<CachedBlock>>>,
+}
+
+struct CachedBlock {
+    physical: u64,
+    data: Vec<u8>,
+}
+
+#[derive(Clone)]
+enum Source {
+    None,
+    #[cfg(target_arch = "wasm32")]
+    Blob(web_sys::Blob),
+    Remote(std::rc::Rc<RemoteRead>),
+}
+
+impl std::fmt::Debug for RecordFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.source {
+            Source::None => "RecordFile(none)",
+            #[cfg(target_arch = "wasm32")]
+            Source::Blob(_) => "RecordFile(blob)",
+            Source::Remote(_) => "RecordFile(remote)",
+        })
+    }
+}
+
+impl RecordFile {
+    #[cfg(target_arch = "wasm32")]
+    pub fn new(blob: web_sys::Blob) -> Self {
+        RecordFile { source: Source::Blob(blob), ..Self::none() }
+    }
+    /// A remote recording read through `read` (ui/view/remote.rs).
+    pub fn remote(read: std::rc::Rc<RemoteRead>) -> Self {
+        RecordFile { source: Source::Remote(read), ..Self::none() }
+    }
+    /// No file (tests, demos): every read fails.
+    pub fn none() -> Self {
+        RecordFile { source: Source::None, blocks: Default::default(), cache: Default::default() }
+    }
+    /// `size` bytes at `offset` (a [`crate::log::model::Packet`]'s or
+    /// [`crate::log::model::Blob::record`]'s location).
+    pub async fn read(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        let block = crate::log::block::lookup(&self.blocks, offset).ok_or("Unknown block")?;
+        // Parking can read 18 tiles in a single block. Share one expanded
+        // block between clones, without borrowing the cache across await.
+        if let Some(hit) = self.cache.borrow().as_ref().filter(|c| c.physical == block.physical) {
+            return Ok(block.record(&hit.data, offset, size)?.to_vec());
+        }
+        let bytes = self.physical(block.physical, block.stored).await?;
+        let data = block.expand(&bytes)?;
+        let record = block.record(&data, offset, size)?.to_vec();
+        self.cache.replace(Some(CachedBlock { physical: block.physical, data }));
+        Ok(record)
+    }
+
+    async fn physical(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+        #[cfg(target_arch = "wasm32")]
+        use wasm_bindgen::JsCast;
+        let bytes = match &self.source {
+            Source::None => return Err("No file".into()),
+            Source::Remote(read) => read(offset, size).await?,
+            #[cfg(target_arch = "wasm32")]
+            Source::Blob(blob) => {
+                let part = blob
+                    .slice_with_f64_and_f64(offset as f64, (offset + size as u64) as f64)
+                    .map_err(|e| format!("{e:?}"))?;
+                let buffer = wasm_bindgen_futures::JsFuture::from(part.array_buffer())
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
+                js_sys::Uint8Array::new(buffer.unchecked_ref()).to_vec()
+            }
+        };
+        if bytes.len() != size {
+            return Err("The file changed since it was opened".into());
+        }
+        Ok(bytes)
+    }
+}
