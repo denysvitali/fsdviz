@@ -136,6 +136,13 @@ impl SceneLayer for StreetPaint {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        // The AP pane builds its pipeline while hidden, not on a switch in Drive.
+        #[cfg(feature = "native")]
+        if self.painter.is_none() {
+            let p = Rc::new(RefCell::new(Paint::new(r, Kit::new(r).solid([0; 4]))));
+            r.add_painter(p.clone());
+            self.painter = Some(p);
+        }
         // The buildings layer clears the networks whenever the map is off.
         let on = r.display_mode.uses_map() && !f.layers.has(Toggle::SignalsOnly) && !r.scenery.snap().preparing();
         let geo = f.pose.filter(|p| on && p.heading.is_finite()).and_then(|p| r.scenery.geo(&f.log.route, f.poses, Some(&p), f.time));

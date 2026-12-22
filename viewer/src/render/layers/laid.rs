@@ -435,13 +435,11 @@ impl Laid {
 
     /// Changes when [`Self::paint`] would return something else. The second
     /// number identifies the frame.
-    #[cfg(target_arch = "wasm32")]
     pub fn revision(&self, pose: &PoseSample) -> Option<[u32; 2]> {
         Some([self.version, self.anchor(pose)?.from.poses[0] as u32])
     }
 
     /// Whether the lines come from reported lanes rather than scans.
-    #[cfg(target_arch = "wasm32")]
     pub fn estimated(&self) -> bool {
         self.bands.iter().all(|b| b.from.scan.is_none())
     }

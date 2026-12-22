@@ -156,6 +156,16 @@ impl DisplayMode {
         matches!(self, Self::Hybrid | Self::Satellite)
     }
 
+    /// The names hosts pass for the live views (docs/car.md).
+    pub fn background(name: &str) -> Option<Self> {
+        match name {
+            "map" => Some(Self::Map),
+            "hybrid" => Some(Self::Hybrid),
+            "satellite" => Some(Self::Satellite),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Map => "3D map",

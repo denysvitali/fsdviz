@@ -137,8 +137,7 @@ impl AerialPainter {
         });
         let asphalt = kit.solid([0; 4]);
         let asphalt_sampler = super::road_maps::sampler(&kit, ANISOTROPY as u16);
-        let size = if cfg!(target_arch = "wasm32") { super::street_map::SIZE } else { 1 };
-        let land = if cfg!(target_arch = "wasm32") { super::street_map::land::SIZE } else { 1 };
+        let (size, land) = (super::street_map::SIZE, super::street_map::land::SIZE);
         let field = || kit.field_texture(land as u32, land as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 4 * land * land]);
         let roads = kit.field_texture(size as u32, size as u32, wgpu::TextureFormat::Rg8Unorm, &vec![0; 2 * size * size]);
         let (land, kinds) = (field(), field());
@@ -698,7 +697,7 @@ impl SceneLayer for Aerial {
         let fast = f.quality == Quality::Fast;
         let roofs = !preparing && !fast && imagery && r.display_mode.photo_roofs();
         let mut drawn = vec![];
-        let foliage = !preparing && cfg!(target_arch = "wasm32") && f.layers.has(Toggle::RealBuildings)
+        let foliage = !preparing && (cfg!(target_arch = "wasm32") || r.display_mode.uses_map()) && f.layers.has(Toggle::RealBuildings)
             && if r.display_mode.uses_map() { trusted > 0.3 } else { trusted > 0.65 && !fast && detail == SceneryDetail::Full && mask.points.len() >= 2 };
         let link = self.grove.clone();
         let mut grove = link.borrow_mut();

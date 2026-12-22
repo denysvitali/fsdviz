@@ -24,7 +24,6 @@ use super::road_maps::{self, RoadMaps, SharedCpuMaps, SharedMaps};
 use super::road_wear::WearGpu;
 use crate::analysis::crossings::Crossings;
 use crate::analysis::footprints::footprints;
-#[cfg(target_arch = "wasm32")]
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::read_ahead::next_request;
@@ -38,9 +37,7 @@ use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::Quality;
-#[cfg(target_arch = "wasm32")]
 use super::{laid::Laid, pavement::Paved};
-#[cfg(target_arch = "wasm32")]
 use crate::{render::renderer::Pavement, ui::layers::Light};
 use crate::render::renderer::{Painter, Renderer};
 use std::cell::{Cell, RefCell};
@@ -455,16 +452,13 @@ pub struct Road {
     #[cfg(target_arch = "wasm32")]
     rasters: RasterLoader,
     section: Option<Section>,
-    #[cfg(target_arch = "wasm32")]
     paved: Option<Paved>,
     /// Coverage of the lanes shown, its placement in the scene, and whether
     /// it holds still on the ground.
-    #[cfg(target_arch = "wasm32")]
     seen: Option<(wgpu::TextureView, [f32; 4], bool)>,
     barriers: Barriers,
     rules: PaintRules,
     /// A recording's road, and whether some of it is still to come.
-    #[cfg(target_arch = "wasm32")]
     laid: (Laid, bool),
     analysis: Option<Analysis>,
     inputs: Option<Inputs>,
@@ -540,13 +534,10 @@ impl Road {
             #[cfg(target_arch = "wasm32")]
             rasters: RasterLoader::default(),
             section: None,
-            #[cfg(target_arch = "wasm32")]
             paved: None,
-            #[cfg(target_arch = "wasm32")]
             seen: None,
             barriers: Barriers::default(),
             rules: paint_rules(None),
-            #[cfg(target_arch = "wasm32")]
             laid: Default::default(),
             analysis: None,
             inputs: None,
@@ -681,7 +672,6 @@ impl Road {
     }
 
     /// Paints the laid road with the front slot alone.
-    #[cfg(target_arch = "wasm32")]
     fn lay(laid: &Laid, kit: &Kit, p: &mut RoadPainter, f: &Frame, pose: &PoseSample, rules: PaintRules, changed: &mut bool) -> bool {
         let shown = [Toggle::Lanes, Toggle::Crossings].map(|t| f.layers.has(t));
         let [front, rear] = &mut p.paint;
@@ -803,11 +793,9 @@ impl SceneLayer for Road {
         self.world = World::default();
         self.timeline.reset_history();
         self.barriers.reset_history();
+        self.laid = Default::default();
         #[cfg(target_arch = "wasm32")]
-        {
-            self.laid = Default::default();
-            self.rasters.reset();
-        }
+        self.rasters.reset();
         if let Some(a) = self.analysis.as_mut() {
             // Key IDs start at one again in the successor window.
             a.averages = ScanAverages::new(a.surface.fast);
@@ -880,11 +868,12 @@ impl SceneLayer for Road {
             }
             RoadMaps::live(&p.kit)
         }).clone();
-        #[cfg(target_arch = "wasm32")]
         let replay = !f.layers.has(Toggle::SignalsOnly) && f.layers.light() != Light::Display;
-        #[cfg(target_arch = "wasm32")]
-        if replay {
-            RoadMaps::use_photo(&p.kit, &maps);
+        // The map draws its ground from the pavement, live too.
+        let shares = replay || f.layers.render_mode().uses_map();
+        // The AP pane decodes on this thread: before it shows, not on a switch in Drive.
+        if shares || cfg!(feature = "native") {
+            RoadMaps::use_photos(&p.kit, &maps, replay);
         }
         if p.kit.target != r.target() {
             p.kit.target = r.target();
@@ -908,7 +897,6 @@ impl SceneLayer for Road {
         let env = self.env();
         let analysis = self.analysis.get_or_insert_with(|| Analysis::new(fast, r.live.is_some()));
         let signals_only = f.layers.has(Toggle::SignalsOnly);
-        #[cfg(target_arch = "wasm32")]
         let mapped = !signals_only && r.recorded.is_some();
         if !signals_only {
             self.timeline.update_at(f.log, f.time);
@@ -920,7 +908,6 @@ impl SceneLayer for Road {
         };
         self.pose = f.pose.filter(|p| p.heading.is_finite());
         // A paused seek still lays the rest of the road.
-        #[cfg(target_arch = "wasm32")]
         if mapped && self.laid.1 {
             self.inputs = None;
         }
@@ -968,15 +955,13 @@ impl SceneLayer for Road {
             }
             self.shown = (pair.is_some() || analysis.estimate.is_some()) && has(Toggle::Contours);
             changed |= p.surface.upload(&analysis.surface);
-            #[cfg(target_arch = "wasm32")]
             let laid = pose.filter(|_| mapped && !f.live_edge && !raw && (pair.is_some() || analysis.estimate.is_some_and(|(_, landscape)| !landscape)) && !has(Toggle::Boundaries)).filter(|pose| {
                 let state = self.laid.0.advance(f.log, pose, self.rules);
                 self.laid.1 = state == Some(true);
                 state.is_some()
             });
-            #[cfg(target_arch = "wasm32")]
-            {
-                self.seen = None;
+            self.seen = None;
+            if shares {
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
                 // Lanes guessed while manoeuvring would reshape the street.
                 let guessed = r.display_mode.uses_map() && manoeuvring(f.log, f.time) >= 1.;
@@ -995,10 +980,7 @@ impl SceneLayer for Road {
             // tyre texture follows observed lane centres only.
             p.wear.visible = (env.landscape || (!fast && analysis.estimate.is_some())) && !has(Toggle::Boundaries);
             changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
-            #[cfg(target_arch = "wasm32")]
             let drawn = laid.is_some_and(|pose| Self::lay(&self.laid.0, &kit, &mut p, f, &pose, self.rules, &mut changed));
-            #[cfg(not(target_arch = "wasm32"))]
-            let drawn = false;
             if !drawn {
                 changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
             }
@@ -1020,11 +1002,10 @@ impl SceneLayer for Road {
         let projected = scenery && fast && f.moving && f.view != View::Detail && !estimated;
         let m = maps.borrow();
         // Every frame: the photo may arrive while paused.
-        #[cfg(target_arch = "wasm32")]
         {
             let (lanes, placement) = self.seen.as_ref().map_or_else(|| (p.surface.lanes(), [0.; 4]), |s| (s.0.clone(), s.1));
             let outline = self.paved.as_ref().filter(|_| self.seen.is_some()).map(|p| p.pixels.clone());
-            r.pavement = replay.then(|| Pavement { asphalt: m.asphalt.clone(), turf: m.turf.clone(), lanes, outline, settled: self.seen.as_ref().is_some_and(|s| s.2), placement });
+            r.pavement = shares.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: self.seen.as_ref().is_some_and(|s| s.2), placement });
         }
         let car = f.body_size.unwrap_or_default();
         let underlay = !has(Toggle::Parking) && p.paint[0].visible && p.paint[0].estimated();

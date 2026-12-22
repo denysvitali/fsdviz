@@ -44,7 +44,7 @@ pub mod aerial;
 mod registration_replay;
 pub mod street_map;
 mod underpass;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod street_paint;
 #[cfg(target_arch = "wasm32")]
 mod street_details;
@@ -64,9 +64,9 @@ pub mod ribbon;
 pub mod road;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod road_gpu;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod laid;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod pavement;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod road_maps;
@@ -120,9 +120,7 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         Box::new(buildings),
         Box::new(aerial_gpu::Aerial::new(photo, grove.clone())),
         // On the map's ground, under the recorded paint.
-        #[cfg(target_arch = "wasm32")]
         Box::new(street_paint::StreetPaint::default()),
-        #[cfg(target_arch = "wasm32")]
         Box::new(greenery::Greenery::new(grove)),
         Box::new(ribbon::Ribbon::default()),
         Box::new(traffic::Traffic::default()),

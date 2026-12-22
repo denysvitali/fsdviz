@@ -11,10 +11,10 @@ pub mod plant;
 /// The grove shared by the layers that plant and draw it.
 pub type Link = std::rc::Rc<std::cell::RefCell<grove::Grove>>;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub use layer::Greenery;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod layer {
     use super::super::canopy::{Canopy, Trees};
     use super::super::env_gpu::Kit;
@@ -124,6 +124,9 @@ mod layer {
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            // The AP pane builds its pipelines while hidden, not on a switch in Drive.
+            #[cfg(feature = "native")]
+            self.painter(r);
             let geo = match f.pose.filter(|_| self.grove.borrow().road.is_some()) {
                 Some(pose) => r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time),
                 None => None,

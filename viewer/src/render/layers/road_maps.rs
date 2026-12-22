@@ -17,11 +17,9 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
-#[cfg(target_arch = "wasm32")]
 pub const ASPHALT: &[u8] = include_bytes!("../../../../assets/landscape/asphalt.webp");
 #[cfg(target_arch = "wasm32")]
 pub const GRASS: &[u8] = include_bytes!("../../../../assets/landscape/grass.webp");
-#[cfg(target_arch = "wasm32")]
 pub const TURF: &[u8] = include_bytes!("../../../../assets/landscape/turf.webp");
 
 /// The three tiles on the GPU. `version` bumps when one is replaced.
@@ -31,9 +29,11 @@ pub struct RoadMaps {
     pub turf: wgpu::TextureView,
     /// The asphalt carries packed neighbour heights (Full, decoded).
     pub packed: bool,
-    /// The photo is loading or in place, not the generated aggregate.
-    #[cfg(target_arch = "wasm32")]
-    photo: bool,
+    /// The photos are loading or in place.
+    photos: bool,
+    /// The live look's photographed aggregate, once decoded. The road keeps
+    /// the generated one unless the light is recorded.
+    photo: Option<wgpu::TextureView>,
     pub version: u32,
     /// Images the browser couldn't decode (Layers lists them).
     pub missing: Vec<&'static str>,
@@ -144,6 +144,13 @@ async fn pixels(bytes: &[u8], size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32,
     Ok((data?, w, h))
 }
 
+#[cfg(feature = "native")]
+async fn pixels(bytes: &[u8], _: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).map_err(|e| e.to_string())?.into_rgba8();
+    let (w, h) = image.dimensions();
+    Ok((image.into_raw(), w, h))
+}
+
 // A small seamless height field replaces the landscape photograph in
 // Live. It contains aggregate and mottling only. Repeating cracks in a
 // photograph can look like reported markings across the carriageway.
@@ -191,7 +198,6 @@ const LEVEL: f32 = 91.;
 /// The asphalt photo as a seamless aggregate for recorded light. Its cracks
 /// would repeat along the road and read as markings, so sound cells of the
 /// same photo cover them. Broad stains are levelled for the same reason.
-#[cfg(any(target_arch = "wasm32", test))]
 fn photo_aggregate(rgba: &mut [u8], width: usize, height: usize) {
     const CELL: usize = 8;
     let (cols, rows) = (width / CELL, height / CELL);
@@ -248,45 +254,53 @@ impl RoadMaps {
             turf: asphalt.clone(),
             asphalt,
             packed: true,
-            #[cfg(target_arch = "wasm32")]
-            photo: false,
+            photos: false,
+            photo: None,
             version: 1,
             missing: vec![],
             bytes: tile_bytes(edge, edge),
         }))
     }
 
-    /// Recorded light shows the photographed aggregate in Live too, and
-    /// the 3D map its lawns.
-    #[cfg(target_arch = "wasm32")]
-    pub fn use_photo(kit: &Kit, maps: &SharedMaps) {
-        if std::mem::replace(&mut maps.borrow_mut().photo, true) {
-            return;
+    /// The photographed ground in the live look: the map's asphalt and lawns
+    /// (ground.wgsl) and, under `recorded` light, the road too.
+    pub fn use_photos(kit: &Kit, maps: &SharedMaps, recorded: bool) {
+        {
+            let mut m = maps.borrow_mut();
+            if let Some(photo) = m.photo.clone().filter(|p| recorded && *p != m.asphalt) {
+                m.asphalt = photo;
+                m.version += 1;
+            }
+            if std::mem::replace(&mut m.photos, true) {
+                return;
+            }
         }
         let (kit, maps) = (kit.clone(), maps.clone());
         crate::render::spawn_local(async move {
-            let Ok((mut rgba, w, h)) = pixels(ASPHALT, None).await else {
-                maps.borrow_mut().missing.push("asphalt");
-                return;
-            };
-            photo_aggregate(&mut rgba, w as usize, h as usize);
-            {
-                let mut m = maps.borrow_mut();
-                m.asphalt = tile(&kit, w, h, &rgba);
-                m.bytes += tile_bytes(w, h);
-                m.version += 1;
-            }
-            // The map's lawns (ground.wgsl). Asphalt stands in until then.
+            let asphalt = pixels(ASPHALT, None).await;
             let turf = pixels(TURF, None).await;
             let mut m = maps.borrow_mut();
-            let Ok((rgba, w, h)) = turf else {
-                m.missing.push("turf");
-                return;
-            };
-            m.turf = tile(&kit, w, h, &rgba);
-            m.bytes += tile_bytes(w, h);
-            m.version += 1;
+            match asphalt {
+                Ok((mut rgba, w, h)) => {
+                    photo_aggregate(&mut rgba, w as usize, h as usize);
+                    m.photo = Some(tile(&kit, w, h, &rgba));
+                    m.bytes += tile_bytes(w, h);
+                }
+                Err(_) => m.missing.push("asphalt"),
+            }
+            match turf {
+                Ok((rgba, w, h)) => {
+                    m.turf = tile(&kit, w, h, &rgba);
+                    m.bytes += tile_bytes(w, h);
+                }
+                Err(_) => m.missing.push("turf"),
+            }
         });
+    }
+
+    /// The asphalt beside the recorded road.
+    pub fn ground(&self) -> &wgpu::TextureView {
+        self.photo.as_ref().unwrap_or(&self.asphalt)
     }
 
     /// Noise tiles now; the images replace them as they decode.
@@ -298,7 +312,8 @@ impl RoadMaps {
             grass: noise(88),
             turf: noise(115),
             packed: false,
-            photo: true,
+            photos: true,
+            photo: None,
             version: 0,
             missing: vec![],
             bytes: 3 * tile_bytes(128, 128),

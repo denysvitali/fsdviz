@@ -23,12 +23,12 @@ Locally: `mise exec -- npm run wasm && mise exec -- npm run build:car` writes `d
 Change these together with the controller. Cars run any release of their contract, so additions must be optional. For a breaking change, raise `CONTRACT`: cars get that release only after a controller update.
 
 - `start()` loads the viewer and resolves to `mount(element, options)`. Pass `firmware: true` for the car's models, `{ name, follow }` for a recording, and `apiBase` and `token` for the API.
-- `LiveScene` draws the live feed. `set_night(night)` switches its look while it runs.
+- `LiveScene` draws the live feed. `set_night(night)` and `set_background("map" | "hybrid" | "satellite")` switch its look while it runs. It starts in `satellite`.
 - `globalThis.__FSDVIZ_MODEL__(name)` returns a model as an `ArrayBuffer`: `Model3`, `ModelY`, `Highland`, `Juniper`, and `walking_ped`. Other road users come with the bundle.
 - `globalThis.__FSDVIZ_USB__` lists TeslaCam events for Time Machine. Optional.
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.
 - The dashboard's CSP blocks inline `style` attributes. Use Leptos `style:property=` or a class.
 - `fsd-apviz` still reads the five traffic models on stdin, but draws its own. Send them empty (length 0) to save the time.
-- `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs) and [the tile protocol](scenery.md#native-protocol).
+- `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs) and [the tile and background records](scenery.md#native-protocol).
 
 [Viewer](viewer.md)

@@ -241,7 +241,6 @@ pub struct PaintSource<'a> {
 
 /// Version of a laid road with the lanes and crossings toggles, and the
 /// frame it was drawn in.
-#[cfg(target_arch = "wasm32")]
 type LaidPaint = (([u32; 2], bool, bool), PoseSample);
 
 /// One paint slot (front or rear pair).
@@ -252,10 +251,8 @@ pub struct PaintSlot {
     /// (live or scan packet, crossing, matched, and seam keys) last drawn.
     drawn: Option<[Option<u32>; 4]>,
     /// The version of the laid road drawn instead.
-    #[cfg(target_arch = "wasm32")]
     laid: Option<LaidPaint>,
     /// Whether that road comes from lanes rather than scans.
-    #[cfg(target_arch = "wasm32")]
     estimated: bool,
     lane_packet: Option<(usize, bool, Option<u64>)>,
     point_packet: Option<usize>,
@@ -271,9 +268,7 @@ impl PaintSlot {
             group: None,
             vertices: Dynamic::new("paint", PAINT_CAP),
             drawn: None,
-            #[cfg(target_arch = "wasm32")]
             laid: None,
-            #[cfg(target_arch = "wasm32")]
             estimated: false,
             lane_packet: None,
             point_packet: None,
@@ -284,8 +279,7 @@ impl PaintSlot {
     }
 
     fn forget_laid(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        { self.laid = None; }
+        self.laid = None;
     }
 
     pub fn reset_history(&mut self) {
@@ -386,7 +380,6 @@ impl PaintSlot {
 
     /// The recording's laid road around `pose`. Returns the frame it is
     /// drawn in and whether the geometry changed.
-    #[cfg(target_arch = "wasm32")]
     pub fn laid(&mut self, kit: &Kit, laid: &super::laid::Laid, pose: &PoseSample, rules: PaintRules, [lanes, crossings]: [bool; 2]) -> Option<(PoseSample, bool)> {
         let revision = laid.revision(pose)?;
         let key = (revision, lanes, crossings);
@@ -473,7 +466,6 @@ impl PaintSlot {
     }
 
     pub fn estimated(&self) -> bool {
-        #[cfg(target_arch = "wasm32")]
         if self.laid.is_some() {
             return self.estimated;
         }

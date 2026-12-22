@@ -449,8 +449,7 @@ impl SceneLayer for RealBuildings {
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
         // The mode decides how much slow frames may drop.
-        let mode = if cfg!(target_arch = "wasm32") { f.layers.render_mode() } else { DisplayMode::Satellite };
-        let hybrid_mix = if cfg!(target_arch = "wasm32") { f.layers.hybrid_mix() } else { 0. };
+        let (mode, hybrid_mix) = (f.layers.render_mode(), f.layers.hybrid_mix());
         if r.display_mode != mode || r.hybrid_mix != hybrid_mix {
             (r.display_mode, r.hybrid_mix) = (mode, hybrid_mix);
             r.request_redraw();
@@ -601,7 +600,8 @@ impl SceneLayer for RealBuildings {
             r.street_map.clear();
         }
 
-        if cfg!(target_arch = "wasm32") {
+        // The AP pane plants no trees over the photo.
+        if cfg!(target_arch = "wasm32") || mapped {
             #[cfg(target_arch = "wasm32")]
             let settled = |t: &&Tile| t.settled(f.quality);
             #[cfg(not(target_arch = "wasm32"))]

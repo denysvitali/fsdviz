@@ -371,7 +371,7 @@ fn ground_coords(p: vec2f) -> vec2f {
 }
 
 fn textured() -> bool {
-    return REPLAY && aerial.pavement.x > 0.5;
+    return aerial.pavement.x > 0.5;
 }
 
 // Grey, matte and textured, as road.wgsl draws it beside the map.

@@ -5,6 +5,7 @@
 //! With `--scenery`, stdout also asks for map tiles and stdin answers
 //! between batches (scenery/wire.rs, docs/scenery.md).
 use super::live::{Clock, Window};
+use super::layers::{DisplayMode, Layers};
 use super::scene::{Frame, Scene};
 use crate::log::model::Log;
 use crate::render::{camera::View, quality::{LiveBudget, LiveLighting}, touch::ParkSettle, x11};
@@ -33,6 +34,8 @@ struct Batch {
     reset: bool,
     /// QtCar's AP pane is collapsed (`GUI_clusterTargetState` Normal).
     collapsed: bool,
+    /// What the last background record asked for.
+    background: DisplayMode,
     records: Vec<u8>,
 }
 
@@ -61,14 +64,35 @@ impl Collapse {
 enum Input {
     Batch(Batch),
     Tile(TileKey, Fetched),
+    Background(DisplayMode),
+}
+
+/// Header flags of a background record. No batch or tile answer has them.
+const BACKGROUND_FLAG: u8 = 0x80;
+
+/// A width-0 header with only [`BACKGROUND_FLAG`] and byte 9 set, and no payload.
+fn background(header: &[u8; 15]) -> Option<DisplayMode> {
+    let quiet = header[..8].iter().chain(&header[10..]).all(|&b| b == 0);
+    if !quiet || header[8] != BACKGROUND_FLAG {
+        return None;
+    }
+    match header[9] {
+        0 => Some(DisplayMode::Satellite),
+        1 => Some(DisplayMode::Map),
+        2 => Some(DisplayMode::Hybrid),
+        _ => None,
+    }
 }
 
 impl Input {
     fn read(input: &mut impl Read) -> io::Result<Self> {
         let mut header = [0; 15];
         input.read_exact(&mut header)?;
-        // Tile responses use width 0, which no batch has.
+        // Other records use width 0, which no batch has.
         if header[..4] == [0; 4] {
+            if let Some(mode) = background(&header) {
+                return Ok(Input::Background(mode));
+            }
             let len = wire::response_len(&header).ok_or(io::ErrorKind::InvalidData)?;
             let mut payload = vec![0; len];
             input.read_exact(&mut payload)?;
@@ -118,7 +142,7 @@ impl Batch {
             ((0., 0.), 1.)
         };
         let state = u16::from_le_bytes([header[13], header[14]]);
-        Ok(Self { width, height, state, drag, zoom, reset, night: flags & 1 != 0, preflight, parked, held, collapsed: flags & 64 != 0, records })
+        Ok(Self { width, height, state, drag, zoom, reset, night: flags & 1 != 0, preflight, parked, held, collapsed: flags & 64 != 0, background: DisplayMode::Satellite, records })
     }
 }
 
@@ -151,9 +175,12 @@ fn batches(tiles: Option<mpsc::SyncSender<(TileKey, Fetched)>>) -> mpsc::Receive
     let (tx, rx) = mpsc::sync_channel(QUEUE);
     std::thread::spawn(move || {
         let mut input = io::stdin().lock();
+        let mut background = DisplayMode::Satellite;
         loop {
             match Input::read(&mut input) {
+                Ok(Input::Background(mode)) => background = mode,
                 Ok(Input::Batch(batch)) => {
+                    let batch = Batch { background, ..batch };
                     if tx.send(batch).is_err() {
                         break;
                     }
@@ -221,6 +248,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
     } else {
         (None, None)
     };
+    let online = scenery.is_some();
+    let mut layers = Layers::default();
     let mut live = Window::default();
     // Compile the studio and articulated body before starting capture.
     // The first batch selects the actual Park or Drive camera.
@@ -255,6 +284,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
             scene.resize(batch.width.into(), batch.height.into());
             scene.set_night(batch.night);
             collapsed = batch.collapsed;
+            // The map is made of tiles.
+            layers = layers.show(if online { batch.background } else { DisplayMode::Satellite });
             let parked = batch.parked;
             clock.set_parked(parked);
             if batch.held {
@@ -307,7 +338,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
             }
             startup = false;
             scene.live_camera(false, (0., 0.), 1., true);
-            scene.draw(&Frame::live(&live.drive, time), &live.drive, ms);
+            scene.draw(&Frame { layers, ..Frame::live(&live.drive, time) }, &live.drive, ms);
             scene.live_camera(true, (0., 0.), 1., true);
             scene.fps_meter = None;
             clock.spent(ms, now_ms() - ms);
@@ -318,7 +349,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
         scene.set_live_detail(detail);
         scene.set_collapse(collapse.step(collapsed, ms));
         scene.settle_park(&mut settle, ms);
-        let frame = Frame::live(&live.drive, time);
+        let frame = Frame { layers, ..Frame::live(&live.drive, time) };
         if scene.draw(&frame, &live.drive, ms) {
             // Measure through EGL presentation, excluding packet cadence,
             // deliberate frame pacing, and time blocked on the controller.
@@ -452,6 +483,18 @@ mod tests {
         assert!(matches!(Input::read(&mut input), Ok(Input::Batch(b)) if b.records == b"x"));
         assert!(matches!(Input::read(&mut input), Ok(Input::Tile(_, Fetched::Missing))));
         assert!(Input::read(&mut input).is_err());
+        // Backgrounds: byte 9, and nothing else but the flag.
+        let mut record = [0; 15];
+        record[8] = BACKGROUND_FLAG;
+        for (byte, mode) in [(0, DisplayMode::Satellite), (1, DisplayMode::Map), (2, DisplayMode::Hybrid)] {
+            record[9] = byte;
+            assert!(matches!(Input::read(&mut record.as_slice()), Ok(Input::Background(m)) if m == mode));
+        }
+        for (at, byte) in [(9, 3), (8, BACKGROUND_FLAG | 1), (4, 1), (10, 1), (14, 1)] {
+            let mut bad = record;
+            bad[at] = byte;
+            assert!(Input::read(&mut bad.as_slice()).is_err());
+        }
         // A width-0 header that isn't a valid tile answer stops the stream.
         let mut bad = wire::encode_response(key, &Fetched::Failed);
         bad[13] = 1;

@@ -489,5 +489,8 @@
 .live-viz canvas + canvas { pointer-events: none; }
 .live-viz [role=status] { display: grid; place-items: center; background: #101419; }
 .live-viz button { margin-left: auto; min-height: 44px; padding: 0 16px; border: 1px solid #708090; border-radius: 8px; background: #25303b; color: inherit; cursor: pointer; white-space: nowrap; }
+.live-viz header div { display: flex; gap: 6px; margin-left: auto; }
+.live-viz header div button, .live-viz header div + button { margin-left: 0; }
+.live-viz button[aria-pressed=true] { border-color: #87d6ff; background: #1d5a7d; }
 .live-viz header { display: flex; align-items: center; gap: 10px; position: relative; z-index: 1; padding: 12px 18px; background: #101419dc; font-size: 14px; }
 .live-viz a { margin-right: 20px; color: #87d6ff; }

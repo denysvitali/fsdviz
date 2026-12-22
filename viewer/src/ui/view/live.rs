@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     render::camera::View,
-    ui::live::{Clock, Window},
+    ui::{layers::{DisplayMode, Layers}, live::{Clock, Window}},
 };
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -16,6 +16,7 @@ pub struct LiveScene {
     scene: Scene,
     live: Window,
     clock: Clock,
+    layers: Layers,
 }
 
 #[wasm_bindgen]
@@ -41,6 +42,7 @@ impl LiveScene {
             scene,
             live: Window::default(),
             clock,
+            layers: Layers::default(),
         })
     }
 
@@ -52,6 +54,15 @@ impl LiveScene {
     pub fn set_night(&mut self, night: bool) {
         self.scene.set_night(night);
         self.clock.redraw();
+    }
+
+    /// Shows the `map`, `hybrid` or `satellite` background from the next draw.
+    /// Other names change nothing.
+    pub fn set_background(&mut self, name: &str) {
+        if let Some(mode) = DisplayMode::background(name) {
+            self.layers = self.layers.show(mode);
+            self.clock.redraw();
+        }
     }
 
     pub fn reset_camera(&mut self) {
@@ -80,7 +91,7 @@ impl LiveScene {
         if self.live.take_rollover() {
             self.scene.reset_history();
         }
-        self.scene.draw_live(&Frame::live(&self.live.drive, time), &self.live.drive, now, &mut self.clock);
+        self.scene.draw_live(&Frame { layers: self.layers, ..Frame::live(&self.live.drive, time) }, &self.live.drive, now, &mut self.clock);
         self.clock.pending() || camera
     }
 }
