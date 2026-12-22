@@ -2,14 +2,70 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/jpeg"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestCoordinateLookup(t *testing.T) {
+	target, err := parsePoint("47.36607, 8.533636")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json+protobuf" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected search request: %s %s %v", r.Method, r.URL, r.Header)
+		}
+		var body []json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) < 2 || string(body[1]) != "[[null,null,47.36607,8.533636],25]" {
+			t.Errorf("unexpected coordinate or radius: %s (%v)", body, err)
+		}
+		io.WriteString(w, `[[0],[[1],[2,"demo"],null,null,null,[[[1],[[null,null,47.3661,8.53365]]]]]]`)
+	}))
+	defer server.Close()
+	got, err := findPanorama(server.URL, target, 25)
+	if err != nil || got != (panorama{"demo", point{47.3661, 8.53365}}) {
+		t.Fatalf("unexpected match: %+v (%v)", got, err)
+	}
+}
+
+func TestInvalidCoordinates(t *testing.T) {
+	for _, s := range []string{"47", "47,", "47,8,9", "NaN,8", "47,Inf", "-91,8", "47,181"} {
+		if _, err := parsePoint(s); err == nil {
+			t.Errorf("accepted %q", s)
+		}
+	}
+}
+
+func TestMissingPanorama(t *testing.T) {
+	if _, err := parsePanorama([]byte(`[[5,"generic","Search returned no images."]]`), 15); err == nil || !strings.Contains(err.Error(), "15 m") {
+		t.Errorf("expected no coverage in the search radius, got %v", err)
+	}
+	for _, reply := range []string{`bad json`, `[]`, `[[7]]`, `[[0],null]`, `[[0],[null,[2,"demo"]]]`} {
+		if _, err := parsePanorama([]byte(reply), 50); err == nil {
+			t.Errorf("accepted %s", reply)
+		}
+	}
+}
+
+func TestCameraView(t *testing.T) {
+	u, err := url.Parse(imageURL("demo&id", -90, 15, 70))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if q.Get("panoid") != "demo&id" || q.Get("yaw") != "270" || q.Get("pitch") != "-15" || q.Get("thumbfov") != "70" {
+		t.Fatal(u)
+	}
+}
 
 func TestTileURL(t *testing.T) {
 	want := "https://streetviewpixels-pa.googleapis.com/v1/tile?cb_client=maps_sv.tactile&panoid=test%26id&x=1&y=0&zoom=2"

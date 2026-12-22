@@ -24,19 +24,23 @@ mise exec -- npm run dev
 
 ## Street View comparison
 
-Open the printed [Google Maps link](https://developers.google.com/maps/documentation/urls/get-started) to compare the start of the synthetic Zurich demo with nearby imagery. Heading is clockwise from north. Google may snap to another road.
+Download a 1024×576 JPEG facing along the first street of the synthetic Zurich demo. The Go utility uses no API key.
 
 ```sh
-go run scripts/streetview.go -at 47.36607,8.533636 -heading 62
-go run scripts/streetview.go -pano "$PANO" -open
-go run scripts/streetview.go -pano "$PANO" -html > /tmp/streetview.html
-go run scripts/streetview.go -pano "$PANO" -x 0 -y 0 -zoom 2 -tile /tmp/tile.jpg
+go run scripts/streetview.go -at 47.36607,8.533636 -heading 62 -image /tmp/view.jpg
+```
+
+`-at` takes latitude then longitude. Downloads search within 50 metres by default. Check the camera coordinates printed to stderr, since Google may pick a nearby road. Tighten the search with `-radius 10` or use `-pano "$PANO"` to request a specific panorama ID. Heading is clockwise from north, positive pitch points up and `-fov` sets the horizontal field of view in degrees.
+
+For a full offline grid or one raw tile, use the same coordinates. Camera angles only affect `-image` and the [Google Maps link](https://developers.google.com/maps/documentation/urls/get-started).
+
+```sh
+go run scripts/streetview.go -at 47.36607,8.533636 -html > /tmp/streetview.html
+go run scripts/streetview.go -at 47.36607,8.533636 -x 0 -y 0 -zoom 2 -tile /tmp/tile.jpg
 go test scripts/streetview*.go
 ```
 
-Set `PANO` to the `panoid` from a Street View tile URL. Use `-tile` to download a JPEG to a new file without an API key. The downloader identifies itself as `fsdviz/1.0` because the undocumented endpoint can reject Go's default user agent with HTTP 403.
-
-`-html` downloads the grid (eight tiles at the default zoom) and embeds the JPEGs for offline comparison. The links in the grid and `-open` load the original tile URLs in your browser. Camera flags apply only to Maps links. Keep imagery and generated pages outside the repo.
+With no download flag, the utility prints links locally. Add `-open` to open Maps for coordinates or the raw tile for a panorama ID. Downloads use undocumented Google endpoints that may change. JPEG output requires a new file. Keep images and HTML outside the repo.
 
 ## Replay timing
 
