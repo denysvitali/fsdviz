@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,7 @@ func main() {
 	heading := flag.Int("heading", 0, "camera bearing clockwise from north in degrees")
 	pitch := flag.Int("pitch", 0, "camera elevation in degrees")
 	fov := flag.Int("fov", 90, "horizontal field of view in degrees")
+	open := flag.Bool("open", false, "open the raw tile or coordinate view in the default browser")
 	grid := flag.Bool("html", false, "print a browser tile grid (requires -pano, zoom 1–3)")
 	out := flag.String("tile", "", "save a raw JPEG tile to a new file (requires -pano)")
 	x := flag.Int("x", 0, "tile column")
@@ -32,6 +35,9 @@ func main() {
 	if flag.NArg() != 0 || (*pano == "" && *at == "") {
 		flag.Usage()
 		os.Exit(2)
+	}
+	if *open && (*grid || *out != "") {
+		fail("-open cannot be combined with -html or -tile")
 	}
 	q := url.Values{"api": {"1"}, "map_action": {"pano"}}
 	if *pano != "" {
@@ -58,6 +64,9 @@ func main() {
 			fail("tiles require -pano")
 		}
 		fmt.Println(maps)
+		if *open {
+			openBrowser(maps)
+		}
 		return
 	}
 	if *zoom < 0 || *zoom > 5 {
@@ -88,10 +97,30 @@ func main() {
 	u := tileURL(*pano, *x, *y, *zoom)
 	fmt.Println(maps)
 	fmt.Println(u)
+	if *open {
+		openBrowser(u)
+	}
 	if *out != "" {
 		if err := download(u, *out); err != nil {
 			fail(err)
 		}
+	}
+}
+
+func openBrowser(link string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", link)
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", link)
+	case "android":
+		cmd = exec.Command("am", "start", "-a", "android.intent.action.VIEW", "-d", link)
+	default:
+		cmd = exec.Command("xdg-open", link)
+	}
+	if err := cmd.Run(); err != nil {
+		fail(err)
 	}
 }
 

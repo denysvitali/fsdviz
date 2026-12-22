@@ -28,12 +28,13 @@ Open the printed [Google Maps link](https://developers.google.com/maps/documenta
 
 ```sh
 go run scripts/streetview.go -at 47.36607,8.533636 -heading 62
+go run scripts/streetview.go -pano "$PANO" -open
 go run scripts/streetview.go -pano "$PANO" -html > /tmp/streetview.html
 go run scripts/streetview.go -pano "$PANO" -x 0 -y 0 -zoom 2 -tile /tmp/tile.jpg
 go test scripts/streetview*.go
 ```
 
-Set `PANO` to the `panoid` from a Street View tile URL. Open the HTML locally for a raw tile grid. Click any tile to view it directly. Camera flags apply only to Maps links. The undocumented tile endpoint can return 403 even for a working panorama. No API key is used. Keep imagery and generated pages outside the repo.
+Set `PANO` to the `panoid` from a Street View tile URL. Use `-open` to navigate directly to the tile in your default browser, where you can save the image. Open the HTML locally for a raw tile grid. Click any tile to view it directly. Camera flags apply only to Maps links. The undocumented tile endpoint can return 403 even for a working panorama. No API key is used. Keep imagery and generated pages outside the repo.
 
 ## Replay timing
 
