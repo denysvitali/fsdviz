@@ -1244,7 +1244,7 @@ impl Renderer {
                 if p.alpha == Alpha::Opaque {
                     let kind = if p.lamp.surface == Lamp::SIGN {
                         Kind::Sign
-                    } else if fast && p.lamp.surface == Lamp::FASCIA {
+                    } else if fast && p.lamp.surface == Lamp::SHELL && !p.double_sided {
                         Kind::Shell
                     } else if fast && p.lamp.surface == 0 && (p.unlit ||
                         (p.roughness >= 0.35 && p.clearcoat == 0. && p.orm_texture.is_none())) {

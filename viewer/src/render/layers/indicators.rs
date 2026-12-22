@@ -148,11 +148,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guides_land_on_both_sides_of_the_generic_car() {
-        guides("car", &crate::render::glb::models::generic("car"), false, false);
-    }
-
-    #[test]
     #[ignore = "needs FSDVIZ_FIRMWARE_MODELS"]
     fn guides_land_on_both_sides_of_each_firmware_model() {
         for (name, model_y, refresh) in [
@@ -169,9 +164,7 @@ mod tests {
         {
             let mut data = crate::render::glb::parse(bytes, true).unwrap();
             configure(&mut data, (model_y, refresh));
-            // The generic car has bare lamps: no covers, no lit rear glass.
-            let covers = name != "car";
-            for surface in [Lamp::REFLECTOR, Lamp::GLASS, Lamp::HOUSING].into_iter().filter(|&s| covers || s != Lamp::GLASS) {
+            for surface in [Lamp::REFLECTOR, Lamp::GLASS, Lamp::HOUSING] {
                 assert!(data.parts.iter().any(|p| data.materials[p.material].lamp.surface == surface), "{name}");
             }
             assert!(data.materials.iter().filter(|m| m.paint).all(|m| m.lamp == Lamp::default()));
@@ -197,7 +190,7 @@ mod tests {
                 // The 3's stop lamp glows on the rear glass just above it (scene.wgsl).
                 assert_eq!(near(Lamp::WINDOW, &|x, y, z| {
                     x < 0.19 && (y - 1.148).abs() < 0.02 && z > 1.7
-                }), covers && !model_y, "{name} rear glass {side}");
+                }), !model_y, "{name} rear glass {side}");
                 for end in guide.rear_x {
                     assert!(near(Lamp::REFLECTOR, &|x, y, z| {
                         z > 2. && (x - end).abs() < 0.018 && (y - guide.rear_y).abs() < 0.015

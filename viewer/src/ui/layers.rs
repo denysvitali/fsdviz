@@ -49,7 +49,6 @@ layers! {
     PerceivedRoad = "perceivedRoad", "Perceived road", false;
     Boundaries = "boundaries", "Lane estimates", false;
     VehicleLights = "vehicleLights", "Headlights & tail lights", true;
-    Detail = "detail", "Detailed traffic", false;
     Heading = "heading", "Heading arrows", false;
     Boxes = "boxes", "3D bounds", false;
     Labels = "labels", "Track IDs & range", false;
@@ -90,7 +89,7 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group {
         title: "Display", icon: icons::EYE,
-        scene: &[Thread, VehicleLights, Detail, Instruments, Map, Fps],
+        scene: &[Thread, VehicleLights, Instruments, Map, Fps],
         overlays: &[Grid],
     },
     Group {
@@ -388,7 +387,7 @@ mod tests {
         let thin = d.toggle(Thread);
         assert!(thin.has(Thread) && thin.has(Route));
         assert_eq!(thin.toggle(Route).toggle(Route), thin);
-        assert!(d.has(TurnArrows) && !d.has(Detail) && !d.has(Fps));
+        assert!(d.has(TurnArrows) && !d.has(Fps));
         // Real scenery is on unless turned off; Signals only hides it.
         assert!(d.has(RealBuildings) && d.has(Aerial));
         assert!(!d.toggle(SignalsOnly).has(RealBuildings) && !d.toggle(SignalsOnly).has(Aerial));
@@ -435,16 +434,13 @@ mod tests {
 
     #[test]
     fn switching_modes_preserves_vehicle_models_and_optional_bounds() {
-        for detailed in [false, true] {
-            for boxes in [false, true] {
-                let layers = Layers::default().with(Detail, detailed).with(Boxes, boxes);
-                let signals = layers.toggle(SignalsOnly);
-                assert!(signals.has(Tracks) && signals.has(TurnArrows));
-                assert_eq!(signals.has(Detail), detailed);
-                assert_eq!(signals.has(Boxes), boxes);
-                assert!(!signals.has(Contours));
-                assert_eq!(signals.toggle(SignalsOnly), layers);
-            }
+        for boxes in [false, true] {
+            let layers = Layers::default().with(Boxes, boxes);
+            let signals = layers.toggle(SignalsOnly);
+            assert!(signals.has(Tracks) && signals.has(TurnArrows));
+            assert_eq!(signals.has(Boxes), boxes);
+            assert!(!signals.has(Contours));
+            assert_eq!(signals.toggle(SignalsOnly), layers);
         }
     }
 

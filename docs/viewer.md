@@ -11,8 +11,9 @@ mise exec -- npm run dev
 
 ## Models
 
-- The website ships only the generic models from [`scripts/models.mjs`](../scripts/models.mjs) (`npm run models`). Lamps, wheels and hinges sit where the renderer expects them.
-- [`render/assets.rs`](../viewer/src/render/assets.rs) asks the host for models by name through `__FSDVIZ_MODEL__`. With `firmware: true` it asks for the car's own set, which the host reads from `/usr/tesla/UI/assets/ap_visualization.zip` on the car. The native renderer gets the same models on stdin. Never add those files here.
+- [`scripts/models.mjs`](../scripts/models.mjs) (`npm run models`, or `npm run models -- sedan van`) makes every model here from pinned CC0 downloads. Wheels and hinges are named nodes. A second texture marks paint, glass and lamps, and the colour of a lens says when it lights.
+- Road users always use these models. [`src/viewer.ts`](../src/viewer.ts) serves them to every page through `__FSDVIZ_TRAFFIC__`, and the native renderer has them built in.
+- [`render/assets.rs`](../viewer/src/render/assets.rs) asks the host for the recording car and the pedestrian by name through `__FSDVIZ_MODEL__`. With `firmware: true` it asks for the car's own model, which the host reads from `/usr/tesla/UI/assets/ap_visualization.zip` on the car. The native renderer gets it on stdin, and skips the vehicles its controller also sends (they may be empty). Never add those files here.
 - **Use my own 3D model** ([`render/garage.rs`](../viewer/src/render/garage.rs)) — a visitor's `.glb`, up to 64 MB, kept in IndexedDB because local storage holds about 5 MB. It is scaled and turned to fit. Nodes named `Wheel_LF`, `Door_LF_Spatial` and so on move.
 - `FSDVIZ_FIRMWARE_MODELS=<dir> cargo test -- --ignored firmware` checks the renderer against real firmware models.
 
@@ -99,7 +100,8 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 ## Assets
 
 - Terrain — [DHM25/200](https://www.swisstopo.admin.ch/en/height-model-dhm25-200m) © swisstopo.
-- Façades — made with OpenAI image generation. Truck fronts — drawn for this project.
+- Façades — made with OpenAI image generation.
+- Vehicles — based on [Mint's free 3D models](https://mint.gg/free-3d-models/category/cars) (CC0). Cabin, trailer and pedestrian — made for this project.
 - Real buildings and aerial imagery — [sources and credits](scenery.md).
 - [Poly Haven textures (CC0)](https://polyhaven.com/license): [Golden Gate Hills](https://polyhaven.com/a/golden_gate_hills) by Dimitrios Savva and Jarod Guest, [Kiara 8 Sunset](https://polyhaven.com/a/kiara_8_sunset) and [Kloppenheim 06](https://polyhaven.com/a/kloppenheim_06) by Greg Zaal, [Asphalt 02](https://polyhaven.com/a/asphalt_02) by Rob Tuytel, [Grass Ground](https://polyhaven.com/a/grass_ground) and [Leafy Grass](https://polyhaven.com/a/leafy_grass) by Charlotte Baglioni.
 

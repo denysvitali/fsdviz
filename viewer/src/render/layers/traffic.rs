@@ -1,57 +1,42 @@
-//! Road users (scene.ts's traffic pools, trafficBody.ts, riders.ts): every
-//! track drawn as an instance of its class's model, in a handful of draws
-//! for the whole scene. Vehicles use the firmware GLB shells with mirrors,
-//! spinning alloys and indicator lenses that flash with the track's
-//! turn-signal flags; pedestrians wear track-coloured jackets; two-wheelers
-//! and small boxes are procedural. Detailed traffic swaps the nearest
-//! sedans and SUVs for Model 3 / Y exteriors. See docs/viewer.md.
+//! Road users: every track drawn as an instance of its class's model, in a
+//! handful of draws for the whole scene. Vehicles are textured models whose
+//! axles roll and whose lamps follow the track's turn signals; pedestrians
+//! wear track-coloured jackets; two-wheelers and small boxes are
+//! procedural. See docs/viewer.md.
 use super::{glow, indicators};
 use super::riders::{self, Rider};
 use super::traffic_mesh::{self as tm, matte, set_instances, track_matrix, unlit};
-use super::traffic_fascia;
-use super::traffic_shell::{self, EXTERIOR_JOINTS};
-use crate::render::wheels::Rig;
-use crate::analysis::traffic_body::{lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source, PROFILES};
+use super::traffic_models;
+use crate::analysis::traffic_body::{lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
 use crate::analysis::velocity::WheelTravel;
 use crate::log::model::{Indicator, Track};
 use crate::render::assets::{self, Asset};
-use crate::render::frame::{Detail, Frame, SceneLayer, Status, Toggle};
+use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
 use crate::render::glb;
 use crate::render::material::{Alpha, Lamp, MaterialParams};
 use crate::render::model::{GpuModel, Uploader};
-use crate::render::quality::Quality;
 use crate::render::renderer::{ModelId, Renderer};
 use crate::render::uniforms::Instance;
 use glam::{Mat4, Vec3};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Limit extra geometry by camera distance and measured playback load.
-fn detail_budget(quality: Quality, constrained: bool) -> (f32, usize) {
-    match (quality, constrained) {
-        (Quality::Fast, true) => (0., 0),
-        (Quality::Fast, false) => (16., 1),
-        (Quality::Full, true) => (18., 2),
-        (Quality::Full, false) => (27., 4),
-    }
-}
-
-/// Edge of the baked shell textures (window surround), texels.
-const SHELL_TEXTURE: usize = 512;
+const VEHICLES: usize = Shape::VEHICLES.len();
 
 /// GPU models produced off the frame loop.
-struct VehicleModels {
+struct VehicleModel {
     ground: GpuModel,
-    shell: GpuModel,
-    trim: GpuModel,
-    lenses: [GpuModel; 2],
+    model: GpuModel,
+    axles: Vec<Vec3>,
+    /// The middle of the model on the ground.
+    centre: Vec3,
     size: Vec3,
 }
 
 #[derive(Default)]
 struct Loaded {
-    vehicles: Vec<Option<VehicleModels>>,
+    vehicles: Vec<Option<VehicleModel>>,
     pedestrian: Option<(GpuModel, Vec3)>,
     /// Assets that failed to load.
     missing: Vec<&'static str>,
@@ -65,42 +50,31 @@ struct Slot {
 
 struct VehiclePool {
     ground: usize,
-    shell: usize,
-    trim: usize,
-    lenses: [usize; 2],
+    model: usize,
+    axles: Vec<Vec3>,
+    centre: Vec3,
     size: Vec3,
-    profile: usize,
+    /// This frame's instances of each joint: the body, then the axles.
+    joints: Vec<Vec<Instance>>,
 }
 
 struct ProcPool {
     body: usize,
     wheel: Option<usize>,
-    lenses: Option<[usize; 2]>,
     radius: f32,
     axles: [f32; 2],
-    size: Vec3,
-}
-
-struct DetailPool {
-    model: usize,
-    rig: Rig,
-    poses: Vec<[Instance; EXTERIOR_JOINTS]>,
-    shift: Vec3,
     size: Vec3,
 }
 
 /// The pools once their models are on the GPU.
 struct Pools {
     slots: Vec<Slot>,
-    vehicles: [Option<VehiclePool>; 5],
+    vehicles: [Option<VehiclePool>; VEHICLES],
     pedestrian: Option<(usize, Vec3)>,
-    riders: [ProcPool; 6],
+    riders: [ProcPool; 4],
     parked: [usize; 2],
-    /// Car and truck alloy faces.
-    alloys: [usize; 2],
     shadow: usize,
     turn_arrow: usize,
-    detail: [Option<DetailPool>; 2],
 }
 
 impl Pools {
@@ -117,70 +91,48 @@ impl Pools {
 
 type Cell<T> = Rc<RefCell<Option<T>>>;
 
-/// A detailed exterior with the same wheel mounts and lamps as the ego car.
-struct Exterior {
-    model: GpuModel,
-    rig: Rig,
-    shift: Vec3,
-    size: Vec3,
-}
-
 /// The traffic layer.
 #[derive(Default)]
 pub struct Traffic {
     pools: Option<Pools>,
     loaded: Cell<Loaded>,
     started: bool,
-    detail: Cell<[Option<Exterior>; 2]>,
-    detail_started: bool,
     /// Load state for the Layers panel.
     missing: Vec<&'static str>,
-    detail_state: Detail,
     travel: WheelTravel,
     /// Track positions drawn this frame (picking).
     drawn: Vec<Track>,
 }
 
-async fn vehicle(up: &Uploader, asset: Asset, profile: usize, atlas: Option<&wgpu::TextureView>) -> Result<VehicleModels, String> {
+async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
     let bytes = assets::load(asset).await?;
-    let data = glb::parse(&bytes, false).map_err(|e| format!("{}: {e}", asset.name()))?;
-    let mut v = traffic_shell::vehicle(data, &PROFILES[profile]);
-    let [left, right] = v.lenses;
-    let trim = v.trim.upload(up, unlit(true), unlit(true));
-    let lenses = [left.upload(up, unlit(true), unlit(true)), right.upload(up, unlit(true), unlit(true))];
-    let size = v.size;
-    let baked = traffic_shell::bake(&v.bake, SHELL_TEXTURE);
-    let view = tm::mipped_texture(up, SHELL_TEXTURE as u32, &baked, wgpu::TextureFormat::Rgba8Unorm);
-    // Shell paint uses the second texture slot for the fascia atlas.
-    // Missing assets leave the original paint visible.
-    if atlas.is_none() {
-        v.shell[0].1.lamp = Lamp::default();
-    }
-    let shell = GpuModel::textured_parts(up, &v.shell, Some(&view), atlas);
-    let (quad, shadow) = traffic_shell::footprint(size, &PROFILES[profile]);
-    let texture = tm::mipped_texture(up, traffic_shell::SHADOW_EDGE as u32, &shadow, wgpu::TextureFormat::Rgba8Unorm);
+    let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
+    let (quad, shadow) = traffic_models::footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
+    let texture = tm::mipped_texture(up, traffic_models::SHADOW_EDGE as u32, &shadow, wgpu::TextureFormat::Rgba8Unorm);
     let params = MaterialParams {
         alpha: Alpha::Batched, base_texture: Some(0), order: 18,
         lamp: Lamp { surface: Lamp::FOOTPRINT, ..Lamp::default() },
         ..unlit(true)
     };
     let ground = GpuModel::from_parts(up, &[(quad, params)], Some(&texture));
-    Ok(VehicleModels { ground, shell, trim, lenses, size })
+    let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
+    let mut model = GpuModel::upload(up, v.data).await?;
+    model.bind_joints(v.axles.len() + 1, &v.joints);
+    Ok(VehicleModel { ground, model, axles: v.axles, centre, size: v.size })
 }
 
 async fn pedestrian(up: &Uploader) -> Result<(GpuModel, Vec3), String> {
     let bytes = assets::load(Asset::Pedestrian).await?;
     let data = glb::parse(&bytes, false)?;
-    let (mesh, size) = traffic_shell::pedestrian(&data);
+    let (mesh, size) = traffic_models::pedestrian(&data);
     Ok((mesh.upload(up, matte(0.91), matte(0.91)), size))
 }
 
 async fn load(up: Uploader) -> Loaded {
     let warn = crate::render::warn;
     let mut loaded = Loaded::default();
-    let atlas = up.texture(traffic_fascia::ATLAS, "image/webp", true).await;
-    for (i, asset) in [Asset::Sedan, Asset::Suv, Asset::Pickup, Asset::Van, Asset::Semi].into_iter().enumerate() {
-        let v = vehicle(&up, asset, i, atlas.as_ref()).await.map_err(warn).ok();
+    for asset in Asset::VEHICLES {
+        let v = vehicle(&up, asset).await.map_err(warn).ok();
         if v.is_none() {
             loaded.missing.push(asset.name());
         }
@@ -191,16 +143,6 @@ async fn load(up: Uploader) -> Loaded {
         loaded.missing.push(Asset::Pedestrian.name());
     }
     loaded
-}
-
-/// A detailed exterior: GLB without cabin, its lenses and standing frame.
-async fn detailed(up: &Uploader, asset: Asset) -> Result<Exterior, String> {
-    let bytes = assets::load(asset).await?;
-    let (data, rig) = traffic_shell::exterior(&bytes, asset.layout())?;
-    let (shift, size) = traffic_shell::standing(&data);
-    let mut model = GpuModel::upload(up, data).await?;
-    model.bind_joints(EXTERIOR_JOINTS, &rig.parts);
-    Ok(Exterior { model, rig, shift, size })
 }
 
 impl Traffic {
@@ -221,36 +163,7 @@ impl Traffic {
             self.pools = Some(build(r, loaded));
             r.request_redraw();
         }
-        if let Some(models) = self.detail.borrow_mut().take() {
-            let pools = self.pools.as_mut().expect("pools built above");
-            let wanted = assets::exteriors().iter().flatten().count();
-            self.detail_state = if models.iter().flatten().count() == wanted { Detail::Ready } else { Detail::Missing };
-            for (i, m) in models.into_iter().enumerate() {
-                let Some(Exterior { model, rig, shift, size }) = m else { continue };
-                let model = Pools::slot(&mut pools.slots, r, model);
-                pools.detail[i] = Some(DetailPool { model, rig, poses: Vec::new(), shift, size });
-            }
-            r.request_redraw();
-        }
         true
-    }
-
-    fn load_detail(&mut self, r: &Renderer) {
-        if self.detail_started {
-            return;
-        }
-        self.detail_started = true;
-        self.detail_state = Detail::Loading;
-        let cell = self.detail.clone();
-        let up = r.uploader();
-        crate::render::spawn_local(async move {
-            let mut out = [None, None];
-            for (i, asset) in assets::exteriors().into_iter().enumerate() {
-                let Some(asset) = asset else { continue };
-                out[i] = detailed(&up, asset).await.map_err(crate::render::warn).ok();
-            }
-            *cell.borrow_mut() = Some(out);
-        });
     }
 }
 
@@ -258,23 +171,22 @@ impl Traffic {
 fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     let up = r.uploader();
     let mut slots = vec![];
-    let mut vehicles: [Option<VehiclePool>; 5] = Default::default();
-    for (i, v) in loaded.vehicles.into_iter().enumerate() {
-        let Some(v) = v else { continue };
-        let [left, right] = v.lenses;
-        vehicles[i] = Some(VehiclePool {
-            ground: Pools::slot(&mut slots, r, v.ground),
-            shell: Pools::slot(&mut slots, r, v.shell),
-            trim: Pools::slot(&mut slots, r, v.trim),
-            lenses: [Pools::slot(&mut slots, r, left), Pools::slot(&mut slots, r, right)],
-            size: v.size,
-            profile: i,
+    let mut vehicles: [Option<VehiclePool>; VEHICLES] = Default::default();
+    for (pool, v) in vehicles.iter_mut().zip(loaded.vehicles) {
+        let Some(VehicleModel { ground, model, axles, centre, size }) = v else { continue };
+        *pool = Some(VehiclePool {
+            ground: Pools::slot(&mut slots, r, ground),
+            model: Pools::slot(&mut slots, r, model),
+            joints: vec![vec![]; axles.len() + 1],
+            axles,
+            centre,
+            size,
         });
     }
     let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
-    let riders = [Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Minivan, Rider::Bus, Rider::Animal].map(|kind| {
+    let riders = [Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal].map(|kind| {
         let t = riders::template(kind);
-        let mut paint = matte(if kind == Rider::Minivan { 0.34 } else { 0.91 });
+        let mut paint = matte(0.91);
         if kind == Rider::Block {
             paint.alpha = Alpha::Batched;
             paint.base[3] = 0.55;
@@ -282,23 +194,14 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
         }
         let body = Pools::slot(&mut slots, r, t.body.upload(&up, matte(0.91), paint));
         let wheel = t.wheel.map(|w| Pools::slot(&mut slots, r, w.upload(&up, matte(0.7), matte(0.7))));
-        let lenses = matches!(kind, Rider::Minivan | Rider::Bus).then(|| {
-            [-1., 1.].map(|side| Pools::slot(&mut slots, r, riders::turn_lens(t.size, side).upload(&up, unlit(true), unlit(true))))
-        });
-        ProcPool { body, wheel, lenses, radius: t.radius, axles: t.axles, size: t.size }
+        ProcPool { body, wheel, radius: t.radius, axles: t.axles, size: t.size }
     });
     let parked = riders::parked_two_wheelers().map(|mesh| {
         Pools::slot(&mut slots, r, mesh.upload(&up, matte(0.91), matte(0.91)))
     });
-    let alloys = [false, true].map(|truck| {
-        let (disc, pixels) = traffic_shell::alloy(truck);
-        let map = tm::mipped_texture(&up, traffic_shell::ALLOY_MAP, &pixels, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let metal = MaterialParams { base_texture: Some(0), ..unlit(true) };
-        Pools::slot(&mut slots, r, GpuModel::from_parts(&up, &[(disc, metal)], Some(&map)))
-    });
     let shadow = Pools::slot(&mut slots, r, tm::contact_shadow(&up, 1.0));
     let turn_arrow = Pools::slot(&mut slots, r, indicators::arrow(&up));
-    Pools { slots, vehicles, pedestrian, riders, parked, alloys, shadow, turn_arrow, detail: [None, None] }
+    Pools { slots, vehicles, pedestrian, riders, parked, shadow, turn_arrow }
 }
 
 // Stock warning and minor-warning tints are both red. The independent
@@ -332,10 +235,6 @@ impl SceneLayer for Traffic {
         let signals_only = f.layers.has(Toggle::SignalsOnly);
         let lights = f.layers.has(Toggle::VehicleLights);
         let show = f.layers.has(Toggle::Tracks);
-        let detail = show && f.layers.has(Toggle::Detail);
-        if detail {
-            self.load_detail(r);
-        }
         let tracks = if show { f.tracks } else { &[] };
         let speed = f.log.speed.sample(f.time).map(|&s| f64::from(s));
         let signaling = f.log.signaling(f.time);
@@ -376,36 +275,15 @@ impl SceneLayer for Traffic {
         let frustum = crate::render::camera::Frustum::new(r.camera.view_projection());
         let eye = r.camera.eye();
         let centre_of = |t: &Track| Vec3::new(-t.y, t.height * 0.5, -t.x);
-        // Rank only visible cars. The nearest to the camera can be behind
-        // the recording car in Follow, or far from it in Roadside.
-        let (reach, count) = detail_budget(f.quality, r.constrained());
-        let mut near = vec![];
-        if detail && count > 0 {
-            for (index, b) in bodies.iter().enumerate() {
-                let t = &b.track;
-                let centre = centre_of(t);
-                let distance = centre.distance_squared(eye);
-                if distance < reach * reach && matches!(shape(t), Shape::Sedan | Shape::Suv)
-                    && frustum.visible(centre, t.length * 0.55) {
-                    near.push((distance, index));
-                }
-            }
-            near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-            near.truncate(count);
-        }
-        for (index, body) in bodies.iter().enumerate() {
+        for body in &bodies {
             let t = &body.track;
             let centre = centre_of(t);
             let size = Vec3::new(t.width, t.height, t.length);
             if !frustum.visible(centre, size.length() * 0.6 + t.height * 3.0) {
                 continue;
             }
-            // Small wheel and trim instances contribute little at distance.
-            // Preserve shells, contact shadows and blinkers at every LOD.
-            let reach = if f.quality == Quality::Fast { 38.0 } else { 80.0 };
-            let distance2 = centre.distance_squared(eye);
-            let far = f.moving && distance2 > reach * reach;
             let kind = shape(t);
+            let vehicle = kind.vehicle().filter(|&k| pools.vehicles[k].is_some());
             let mut lit = [false; 2];
             if let Some(direction) = t.indicator {
                 let elapsed = f.traffic_turns.elapsed(f.time, t.id, direction);
@@ -443,7 +321,6 @@ impl SceneLayer for Traffic {
                 };
                 traffic_finish(base, t, signaling)
             };
-            let k = kind as usize;
             // Parked rows stay dark, also when tracking noise in a turn
             // seems to move them. A car that drove up keeps its lamps on
             // through a red light.
@@ -453,8 +330,7 @@ impl SceneLayer for Traffic {
                 let forward = Vec3::new(t.yaw.sin(), 0., -t.yaw.cos());
                 glow::vehicle(centre, forward, size, kind == Shape::Motorcycle, 1., &mut r.emitters);
             }
-            // Share the footprint between the shell and the detailed exterior.
-            if let Some(Some(v)) = pools.vehicles.get(k) {
+            if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The flat quad uses its Y axis to carry the actual track height.
                 let ground = track_matrix(t, Vec3::new(v.size.x, 1., v.size.z));
                 let mut footprint = Instance::new(ground);
@@ -468,63 +344,33 @@ impl SceneLayer for Traffic {
             }
             // A tailgater's roof would fill the picture. Its footprint stays.
             if !f.live_edge && !inspect && hides_car(t, eye) {
-                if pools.vehicles.get(k).is_none_or(Option::is_none) {
+                if vehicle.is_none() {
                     pools.push(pools.shadow, Instance::new(track_matrix(t, Vec3::ONE)));
                 }
                 continue;
             }
-            if k < 2 && near.iter().any(|&(_, i)| i == index) {
-                if let Some(d) = &mut pools.detail[k] {
-                    let m = track_matrix(t, d.size);
-                    let base = m * Mat4::from_translation(-d.shift);
-                    let rolling = distance / f64::from((t.height / d.size.y).max(0.01));
-                    let poses = d.rig.transforms([rolling; 4], 0.);
-                    d.poses.push(std::array::from_fn(|j| {
-                        finish(Instance::new(base * poses[j])).with_lamps(lit, lights, false)
-                    }));
-                    continue;
+            if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_mut()) {
+                let mut body = finish(Instance::new(track_matrix(t, v.size) * Mat4::from_translation(-v.centre)))
+                    .with_lamps(lit, lights, false);
+                if r.live.is_some() && lights {
+                    // A dim lens is still visible by reflected light.
+                    body.lamps[2] = if r.night {
+                        spill.max(32)
+                    } else {
+                        let dark = if driven { 255. } else { 18. };
+                        (92. + (dark - 92.) * dusk) as u8
+                    };
                 }
+                v.joints[0].push(body);
+                let base = Mat4::from_cols_array_2d(&body.model);
+                for (&hub, joint) in v.axles.iter().zip(&mut v.joints[1..]) {
+                    let spin = wheel_spin(distance, f64::from(hub.y), f64::from(t.height / v.size.y)) as f32;
+                    let roll = Mat4::from_translation(hub) * Mat4::from_rotation_x(spin) * Mat4::from_translation(-hub);
+                    joint.push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
+                }
+                continue;
             }
             match kind {
-                Shape::Sedan | Shape::Suv | Shape::Pickup | Shape::SmallTruck | Shape::LargeTruck if pools.vehicles[k].is_some() => {
-                    let v = pools.vehicles[k].as_ref().expect("checked");
-                    let (shell, trim, lenses, size, profile) = (v.shell, v.trim, v.lenses, v.size, &PROFILES[v.profile]);
-                    let m = track_matrix(t, size);
-                    let mut body = finish(Instance::new(m)).with_lamps(lit, lights, false);
-                    if r.live.is_some() && lights {
-                        // A dim lens is still visible by reflected light.
-                        body.lamps[2] = if r.night {
-                            spill.max(32)
-                        } else {
-                            let dark = if driven { 255. } else { 18. };
-                            (92. + (dark - 92.) * dusk) as u8
-                        };
-                    }
-                    // One of three illustrative designs by track id or
-                    // the tractor cab. Zero leaves far silhouettes plain.
-                    if !far || (r.live.is_some() && distance2 <= 80. * 80.) {
-                        body.lamps[3] = if kind == Shape::LargeTruck { 4 } else { (t.id % 3) as u8 + 1 };
-                    }
-                    pools.push(shell, body);
-                    if !far { pools.push(trim, Instance::new(m)); }
-                    for side in 0..2 {
-                        if lit[side] {
-                            pools.push(lenses[side], Instance::new(m));
-                        }
-                    }
-                    if far { continue; }
-                    let truck = kind == Shape::LargeTruck;
-                    let (dx, dz) = traffic_shell::alloy_offset(truck);
-                    let Some(x) = traffic_shell::visible_alloy_x(m, eye, size.x * 0.5 + dx) else { continue };
-                    let r = profile.radius;
-                    let spin = wheel_spin(distance, f64::from(r), f64::from(t.height / size.y)) as f32;
-                    let alloy = pools.alloys[usize::from(truck)];
-                    let wheel = Mat4::from_rotation_x(spin) * Mat4::from_scale(Vec3::splat(r));
-                    for &axle in profile.axles {
-                        let hub = Vec3::new(x, r, axle + dz);
-                        pools.push(alloy, Instance::new(m * Mat4::from_translation(hub) * wheel));
-                    }
-                }
                 Shape::Pedestrian if pools.pedestrian.is_some() => {
                     let (slot, size) = pools.pedestrian.expect("checked");
                     let m = track_matrix(t, size);
@@ -536,9 +382,7 @@ impl SceneLayer for Traffic {
                     let p = match kind {
                         Shape::Bicycle => &pools.riders[0],
                         Shape::Motorcycle => &pools.riders[1],
-                        Shape::Minivan => &pools.riders[3],
-                        Shape::Bus => &pools.riders[4],
-                        Shape::Animal => &pools.riders[5],
+                        Shape::Animal => &pools.riders[3],
                         _ => &pools.riders[2],
                     };
                     let body_slot = match (body.source, kind) {
@@ -549,11 +393,6 @@ impl SceneLayer for Traffic {
                     let (wheel, radius, size) = (p.wheel, p.radius, p.size);
                     let axles = p.axles;
                     let m = track_matrix(t, size);
-                    if let Some(lenses) = p.lenses {
-                        for (side, slot) in lenses.into_iter().enumerate() {
-                            if lit[side] { pools.push(slot, Instance::new(m)); }
-                        }
-                    }
                     pools.push(body_slot, finish(Instance::new(m)));
                     if let Some(wheel) = wheel {
                         let spin = wheel_spin(distance, f64::from(radius), f64::from(t.height / size.y)) as f32;
@@ -568,11 +407,10 @@ impl SceneLayer for Traffic {
                 }
             }
         }
-        for d in pools.detail.iter_mut().flatten() {
-            for joint in 0..EXTERIOR_JOINTS {
-                pools.slots[d.model].instances.extend(d.poses.iter().map(|p| p[joint]));
+        for v in pools.vehicles.iter_mut().flatten() {
+            for joint in &mut v.joints {
+                pools.slots[v.model].instances.append(joint);
             }
-            d.poses.clear();
         }
         for s in &pools.slots {
             set_instances(r, s.id, &s.instances);
@@ -583,7 +421,6 @@ impl SceneLayer for Traffic {
 
     fn status(&self, out: &mut Status) {
         out.missing.extend(&self.missing);
-        out.detail = self.detail_state;
     }
 
     fn pick(&self, origin: Vec3, direction: Vec3) -> Option<(u32, f32)> {

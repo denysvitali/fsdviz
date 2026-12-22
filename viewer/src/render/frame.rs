@@ -104,8 +104,8 @@ pub trait SceneLayer {
     fn pick(&self, _origin: glam::Vec3, _direction: glam::Vec3) -> Option<(u32, f32)> {
         None
     }
-    /// Adds what the Layers panel should report (failed assets, detailed
-    /// traffic loading). Polled a few times a second.
+    /// Adds what the Layers panel should report (failed
+    /// assets). Polled a few times a second.
     fn status(&self, _out: &mut Status) {}
 }
 
@@ -116,19 +116,6 @@ pub struct Status {
     pub missing: Vec<&'static str>,
     /// Scenery images that failed to decode ("sunset" disables Golden hour).
     pub scenery: Vec<&'static str>,
-    /// Detailed traffic exteriors.
-    pub detail: Detail,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Detail {
-    /// Not asked for yet.
-    #[default]
-    Idle,
-    Loading,
-    Ready,
-    /// Some exteriors failed: generic vehicles stand in.
-    Missing,
 }
 
 /// Reads `size` bytes at `offset` from a remote recording.

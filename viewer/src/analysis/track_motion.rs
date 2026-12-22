@@ -57,7 +57,7 @@ fn steady(stream: &Lists<Track>, i: usize) -> Cow<'_, [Track]> {
     if history[0].is_none() { return Cow::Borrowed(current); }
     let ids = Unique::new(current);
     Cow::Owned(current.iter().map(|t| {
-        if ids.get(t.id).is_none() || super::traffic_body::shape(t).profile().is_none() {
+        if ids.get(t.id).is_none() || super::traffic_body::shape(t).vehicle().is_none() {
             return *t;
         }
         let (mut at, mut next) = (now, t);

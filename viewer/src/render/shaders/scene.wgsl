@@ -30,7 +30,7 @@ struct Frame {
 }
 
 struct Lamp {
-    surface: u32, // 1 reflector, 2 glass, 3 camera housing, 4 fascia, 5 diffuser, 6 signal, 7 footprint
+    surface: u32, // 1 reflector, 2 glass, 3 camera housing, 4 shell, 5 diffuser, 6 signal, 7 footprint
     design: u32,  // 0 Model 3, 1 Model Y, 2 Highland, 3 Juniper
     front_y: f32,
     rear_y: f32,
@@ -750,30 +750,39 @@ fn lamp_light(p: vec3f, lens: vec3f, state: vec4f, pixel: f32) -> vec4f {
     return vec4f(result.rgb, min(result.a, 1.));
 }
 
-// Project the atlas in local metres. Mirroring here keeps the lamp
-// guides continuous across triangles spanning the centre line.
-fn fascia_uv(p: vec3f, style: f32) -> vec2f {
-    let lamp = material.lamp;
-    let back = p.z > 0.;
-    let u = abs(p.x) * (508. / lamp.rear_x.y) + select(2., 514., back);
-    let h = select(lamp.front_y, lamp.rear_y, back);
-    let v = select(290. - p.y / h * 200., 128. - (p.y - h) * 184., style > 3.5);
-    return vec2f(u, clamp(v, 2., 254.) + max(0., style - 1.) * 256.) / 1024.;
+// Textured vehicle shells (scripts/models.mjs). The mask holds paint
+// coverage, glass and lamp lenses. Keep glass neutral even on dark paint.
+fn shell_color(texel: vec3f, mask: vec3f, tint: vec4f) -> vec3f {
+    let paint = select(material.base.rgb, tint.rgb, tint.a > 0.);
+    // Paint is stored white. A texel filtered across its edge holds that much
+    // white: tint just this share, or shut lines get a pale rim.
+    let coated = min(texel, vec3f(mask.r));
+    return mix(texel - coated + coated * paint, vec3f(0.009, 0.016, 0.026), mask.g);
 }
 
-// The traffic atlas reserves bright whites for the LED strips/projectors
-// and saturated reds for the rear lenses. Exclude low bumper reflectors.
-fn fascia_light(uv: vec2f, lens: vec3f, lights: f32) -> vec3f {
-    let y = fract(4. * uv.y);
-    let day = frame.tint.rgb;
-    if (uv.x < 0.5) {
-        let white = smoothstep(0.42, 0.82, lens.r);
-        return mix(lens * day, mix(vec3f(0.31, 0.39, 0.47) * day, vec3f(2.1, 2.5, 3.), lights), white);
+// The colour of a lens says what it does: amber flashes, red marks the tail
+// and brakes, clear is a headlight in front and a reverse light behind.
+fn shell_light(p: vec3f, lens: vec3f, mask: f32, state: vec4f) -> vec4f {
+    let bits = u32(round(state.w * 255.));
+    let brake = select(0., 1., (bits & 0x80u) != 0u);
+    let reverse = select(0., 1., (bits & 0x40u) != 0u);
+    let turn = select(state.x, state.y, p.x > 0.);
+    let clear = smoothstep(0.35, 0.75, lens.b / max(lens.r, 0.01));
+    let amber = (1. - clear) * smoothstep(0.10, 0.22, lens.g / max(lens.r, 0.01));
+    let red = 1. - clear - amber;
+    let flash = vec3f(3.4, 1.05, 0.015);
+    var light = amber * turn * flash;
+    if (p.z < 0.) {
+        let side = turn * smoothstep(0.42, 0.48, abs(p.x));
+        light += clear * mix(vec3f(2.1, 2.5, 3.) * state.z, flash, side);
+    } else {
+        // The high stop lamp only brakes.
+        let running = select(state.z, 0., p.y > material.lamp.rear_y);
+        light += clear * reverse * vec3f(3.2, 3.2, 3.);
+        light += red * (vec3f(1.15, 0.045, 0.030) * running + vec3f(4.2, 0.10, 0.03) * brake);
     }
-    let red = smoothstep(0.055, 0.58, lens.r - lens.g) * (1. - smoothstep(0.58, 0.73, y));
-    let core = smoothstep(0.45, 0.92, lens.r);
-    let reflector = lens * day * (1. - red * 0.68);
-    return reflector + vec3f(1.12, 0.016 + 0.085 * core, 0.012 + 0.036 * core) * red * lights;
+    let power = max(light.r, max(light.g, light.b));
+    return vec4f(light, min(1., power)) * smoothstep(0.35, 0.75, mask);
 }
 
 // Signal lens in metres. Filter the luminous core and its falloff together
@@ -901,16 +910,17 @@ fn fs_matte(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
 }
 
 // Fast traffic evaluates the lighting on the existing smooth normals.
-// Keep the material boundaries and projected lamps at pixel resolution.
+// Keep the material boundaries and the lamps at pixel resolution.
 struct Shell {
     @builtin(position) clip: vec4f,
     @location(0) uv: vec2f,
     @location(1) local: vec3f,
-    @location(2) @interpolate(flat) lamps: vec2f,
-    @location(3) paint: vec4f,
+    @location(2) @interpolate(flat) lamps: vec4f,
+    @location(3) light: vec4f,
     @location(4) highlight: vec4f,
     @location(5) glass: vec3f,
     @location(6) world: vec3f,
+    @location(7) @interpolate(flat) tint: vec4f,
 }
 
 @vertex
@@ -934,23 +944,18 @@ fn vs_shell(vertex: VertexIn) -> Shell {
     let window = smoothstep(0.90, 1.54, in.world.y);
     let glass = vec3f(0.005, 0.010, 0.018) + light * (0.032 + 0.064 * window + 0.43 * edge * edge);
     let contact = 0.33 + 0.67 * smoothstep(0., 0.72, in.world.y);
-    let paint = in.tint.rgb * (ambient + light * 0.36 + headlights(in.world, n));
-    return Shell(in.clip, in.uv, in.local, vec2f(in.lamps.z, round(in.lamps.w * 255.)),
-        vec4f(paint, contact), vec4f(coat, haze(in.world)), glass, in.world);
+    let diffuse = ambient + light * 0.36 + headlights(in.world, n);
+    return Shell(in.clip, in.uv, in.local, in.lamps, vec4f(diffuse, contact), vec4f(coat, haze(in.world)), glass, in.world, in.tint);
 }
 
 @fragment
 fn fs_shell(in: Shell) -> @location(0) vec4f {
-    let mask = textureSample(base_texture, texture_sampler, in.uv);
-    let style = in.lamps.y;
-    let uv = fascia_uv(in.local, style);
-    let fascia = textureSample(orm_texture, texture_sampler, uv);
-    let painted = in.paint.rgb * mask.r + in.highlight.rgb;
-    let glass = in.glass;
-    let coat = mix(painted, glass, mask.g);
-    let lens = fascia_light(uv, fascia.rgb, in.lamps.x);
-    let body = mix(coat, lens, select(0., fascia.a * mask.b, style > 0.));
-    return vec4f(finish(mix(body * in.paint.w, air(in.world), in.highlight.w)), 1.);
+    let texel = textureSample(base_texture, texture_sampler, in.uv).rgb;
+    let mask = textureSample(orm_texture, texture_sampler, in.uv).rgb;
+    let lens = shell_light(in.local, texel, mask.b, in.lamps);
+    let coat = shell_color(texel, mask, in.tint) * in.light.rgb + in.highlight.rgb * (0.3 + 0.7 * mask.r);
+    let body = mix(coat, in.glass, mask.g) * in.light.w * (1. - lens.a) + lens.rgb;
+    return vec4f(finish(mix(body, air(in.world), in.highlight.w)), 1.);
 }
 
 // One quad per car. Precompute the fog colour and project the Fast
@@ -1004,12 +1009,11 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     // Sample first: implicit-derivative sampling must stay in uniform control flow.
     let texel = textureSample(base_texture, texture_sampler, in.uv);
     var base = material.base * texel;
-    // Compact traffic shells pack body value and glass coverage into
-    // one mipmapped atlas. Keep glass neutral even on dark paint.
-    var glass = 0.;
+    // Ordinary materials are all paint: their own PBR values apply.
+    var mask = vec3f(1., 0., 0.);
     if (material.flags.y > 1.5) {
-        glass = texel.g;
-        base = vec4f(mix(in.tint.rgb * texel.r, vec3f(0.009, 0.016, 0.026), glass), 1.);
+        mask = textureSample(orm_texture, texture_sampler, in.uv).rgb;
+        base = vec4f(shell_color(texel.rgb, mask, in.tint), 1.);
     } else if (material.flags.y > 0.5 && in.tint.a > 0.0) {
         base = vec4f(in.tint.rgb * texel.rgb, base.a);
     }
@@ -1033,16 +1037,10 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         let c = finish(mix(base.rgb, air(in.world), fog));
         return vec4f(c * base.a, base.a);
     }
-    let fascia = material.lamp.surface == 4u;
-    let style = round(in.lamps.w * 255.);
-    var uv = in.uv;
-    if (fascia) {
-        uv = fascia_uv(in.local, style);
-    }
-    let orm = textureSample(orm_texture, texture_sampler, uv);
+    let orm = textureSample(orm_texture, texture_sampler, in.uv);
     let pbr = select(vec2f(1.0), orm.bg, material.flags.w > 0.5);
-    let metallic = clamp(material.pbr.x * pbr.x, 0.0, 1.0) * (1. - glass);
-    let roughness = mix(clamp(material.pbr.y * pbr.y, 0.045, 1.0), 0.11, glass);
+    let metallic = clamp(material.pbr.x * pbr.x, 0.0, 1.0) * mask.r;
+    let roughness = mix(mix(0.6, clamp(material.pbr.y * pbr.y, 0.045, 1.0), mask.r), 0.11, max(mask.g, mask.b));
     let ao = mix(1.0, orm.r, material.pbr.z);
 
     var n = normalize(in.normal);
@@ -1102,7 +1100,7 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     if (material.flags.z > 0.0) {
         let coat_f = 0.04 + 0.96 * pow(1.0 - n_dot_v, 5.0);
         let spec = ggx(n_dot_h, 0.19) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
-        coat = material.flags.z * coat_f * (probe * env + spec / (1. + spec) * incident);
+        coat = material.flags.z * (mask.r + mask.b) * coat_f * (probe * env + spec / (1. + spec) * incident);
     }
 
     // Premultiplied: glass keeps its reflections while the body shows through.
@@ -1115,16 +1113,15 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         } else if (material.flags.y < -1.5) {
             // Wheel arch occlusion is fixed to the body as the tyres turn.
             lit *= 1.0 - 0.64 * smoothstep(0.45, 0.74, in.world.y);
-        } else if (material.flags.y == 1.) {
+        } else if (material.flags.y >= 1.) {
             // Slightly cooler skylight on the upper clear coat.
             lit += vec3f(0.013, 0.018, 0.023) * smoothstep(0.15, 0.92, n.y) * ao;
         }
     }
     var alpha = clamp(base.a + dot(reflection + coat, vec3f(0.333)), 0.0, 1.0);
-    if (fascia) {
-        let coverage = select(0., orm.a * texel.b, style > 0.);
-        let lens = fascia_light(uv, orm.rgb, in.lamps.z);
-        lit = mix(lit, lens + 0.24 * coat, coverage);
+    if (material.lamp.surface == 4u) {
+        let light = shell_light(in.local, texel.rgb, mask.b, in.lamps);
+        lit = lit * (1. - light.a) + light.rgb;
     } else if (material.lamp.surface != 0u) {
         let pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
         let light = lamp_light(in.local, texel.rgb, in.lamps, pixel);
@@ -1222,11 +1219,15 @@ fn fs_mirror(in: VertexOut) -> @location(0) vec4f {
     let n = normalize(in.normal);
     let v = normalize(frame.camera.xyz * vec3f(1., -1., 1.) - in.world);
     let probe = studio_light(in.world, reflect(-v, n), 0.16);
-    let base = texel.rgb * material.base.rgb;
+    let mask = textureSample(orm_texture, texture_sampler, in.uv).rgb;
+    let shell = material.lamp.surface == 4u;
+    let base = select(texel.rgb * material.base.rgb, shell_color(texel.rgb, mask, in.tint), shell);
     var reflected = base * (0.26 + 0.53 * max(0., dot(n, frame.to_sun.xyz))) + probe * 0.065;
     if (material.lamp.surface == 1u) {
         let light = lamp_light(in.local, texel.rgb, in.lamps, 0.018);
         reflected += light.rgb * 0.48;
+    } else if (shell) {
+        reflected += shell_light(in.local, texel.rgb, mask.b, in.lamps).rgb * 0.48;
     }
     let fade = 1. - smoothstep(0., 1.15, in.world.y);
     let strength = 0.37 * fade * fade * (1. - smoothstep(0.18, 0.75, -v.y));

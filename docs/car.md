@@ -14,7 +14,7 @@ Locally: `mise exec -- npm run wasm && mise exec -- npm run build:car` writes `d
 
 ## Contents
 
-- `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js` — an ES module for a dashboard. It finds the last two through `import.meta.url`.
+- `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js`, and the traffic models (`sedan.glb`, …) — an ES module for a dashboard. It finds all but the first four through `import.meta.url`.
 - `fsd-apviz.gz` — the native renderer, Linux x86-64, glibc and EGL.
 
 ## Contract
@@ -23,10 +23,11 @@ Change these together with the controller.
 
 - `start()` loads the viewer and resolves to `mount(element, options)`. Pass `firmware: true` for the car's models, `{ name, follow }` for a recording, and `apiBase` and `token` for the API.
 - `LiveScene` draws the live feed.
-- `globalThis.__FSDVIZ_MODEL__(name)` returns a model as an `ArrayBuffer`: `Model3`, `ModelY`, `Highland`, `Juniper`, and the traffic names in [`render/assets.rs`](../viewer/src/render/assets.rs).
+- `globalThis.__FSDVIZ_MODEL__(name)` returns a model as an `ArrayBuffer`: `Model3`, `ModelY`, `Highland`, `Juniper`, and `walking_ped`. Other road users come with the bundle.
 - `globalThis.__FSDVIZ_USB__` lists TeslaCam events for Time Machine. Optional.
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.
 - The dashboard's CSP blocks inline `style` attributes. Use Leptos `style:property=` or a class.
+- `fsd-apviz` still reads the five traffic models on stdin, but draws its own. Send them empty (length 0) to save the time.
 - `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs) and [the tile protocol](scenery.md#native-protocol).
 
 [Viewer](viewer.md)

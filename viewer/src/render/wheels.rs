@@ -36,6 +36,8 @@ pub struct Rig {
     radii: [f32; 4],
     column: Option<Mat4>,
     panels: [Option<Hinge>; PANELS],
+    /// Hub height and position of each axle of a road user, joints 1 and up.
+    pub axles: Vec<Vec3>,
     last_ms: Option<f64>,
 }
 
@@ -113,6 +115,10 @@ impl Rig {
     }
 
     pub fn mount(&mut self, name: &str, world: Mat4, parent: usize) -> usize {
+        if name.starts_with("Axle_") {
+            self.axles.push(world.w_axis.truncate());
+            return self.axles.len();
+        }
         let joint = match name {
             "Wheel_LF" => 1,
             "Wheel_RF" => 2,

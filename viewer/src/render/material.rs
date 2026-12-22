@@ -19,8 +19,9 @@ pub enum Role {
     Chrome,
     Interior,
     Trim,
-    /// R is a paint multiplier, G is a glass mask on the shared body mesh.
-    TrafficShell,
+    /// A whole textured vehicle (scripts/models.mjs). A mask holds paint
+    /// coverage in R, glass in G and lamps in B.
+    Shell,
     /// The baked contact shadow quad under each model.
     Ground,
     Other,
@@ -38,6 +39,7 @@ impl Role {
             Some("chrome") => Role::Chrome,
             Some("interior") => Role::Interior,
             Some("trim") => Role::Trim,
+            Some("shell") => Role::Shell,
             Some("ground") => Role::Ground,
             Some(_) => Role::Other,
             None => {
@@ -87,7 +89,7 @@ impl Lamp {
     pub const REFLECTOR: u32 = 1;
     pub const GLASS: u32 = 2;
     pub const HOUSING: u32 = 3;
-    pub const FASCIA: u32 = 4;
+    pub const SHELL: u32 = 4;
     pub const DIFFUSER: u32 = 5;
     pub const SIGNAL: u32 = 6;
     pub const FOOTPRINT: u32 = 7;
@@ -118,7 +120,7 @@ pub struct MaterialParams {
     pub alpha: Alpha,
     pub double_sided: bool,
     /// Takes the instance colour (track finishes) when the instance has one.
-    /// Ego paint, and traffic shells (multiplying their texture).
+    /// Paint and shells.
     pub paint: bool,
     /// Draw order among transparent materials (three.js renderOrder × 10).
     pub order: u8,
@@ -350,12 +352,21 @@ impl MaterialParams {
                 self.order = 18;
                 self.casts_shadow = false;
             }
-            Role::TrafficShell | Role::Other => {}
-        }
-        // Traffic shells (the pack tags them trim): the instance colour
-        // (track finish) multiplies their texture.
-        if !ego && textured && matches!(self.role, Role::Trim | Role::Other) {
-            self.paint = true;
+            Role::Shell => {
+                self.metallic = 0.28;
+                self.roughness = 0.38;
+                self.clearcoat = 0.4;
+                self.env = if ego { 0.6 } else { 0.75 };
+                self.orm_pbr = false;
+                self.paint = true;
+                // Lamps above `rear_y` on the tail only brake.
+                self.lamp = Lamp { surface: Lamp::SHELL, rear_y: if ego { 1.03 } else { f32::MAX }, ..Lamp::default() };
+                if ego {
+                    let c = linear(EGO_PAINT);
+                    self.base = [c.x, c.y, c.z, 1.0];
+                }
+            }
+            Role::Other => {}
         }
         if name == "plates" {
             let c = linear(0xb7bdc5);
@@ -384,7 +395,7 @@ impl MaterialParams {
         // Positive values select instance paint. Negative values identify
         // studio surfaces without changing the shared GPU layout.
         let surface = match self.role {
-            Role::TrafficShell => 2.,
+            Role::Shell => 2.,
             _ if self.paint => 1.,
             Role::Glass if self.order == EXTERIOR_GLASS_ORDER => -1.,
             Role::Wheel => -2.,
@@ -482,10 +493,14 @@ mod tests {
         assert_eq!(fade.env, 0.25); // cabin trim
         let ground = named("Ground_Plane", Some("ground")).restyle(false);
         assert!(ground.unlit && ground.alpha == Alpha::Blend && !ground.casts_shadow);
-        let mut shell = named("carmidsize", Some("trim"));
-        shell.base_texture = Some(0);
-        assert!(shell.clone().restyle(false).paint);
-        assert!(!shell.restyle(true).paint);
+    }
+
+    #[test]
+    fn shells_take_paint_and_only_the_own_car_has_a_high_stop_lamp() {
+        let [own, other] = [true, false].map(|ego| named("shell", Some("shell")).restyle(ego));
+        assert_eq!((own.uniform().flags[1], other.uniform().flags[1]), (2., 2.));
+        assert!((own.base[2] - linear(EGO_PAINT).z).abs() < 1e-6);
+        assert!(own.lamp.rear_y < 1.1 && other.lamp.rear_y > 10.);
     }
 
     #[test]

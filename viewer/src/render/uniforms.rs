@@ -144,8 +144,7 @@ pub struct Instance {
     /// strips use fractional alpha while changing scans.
     pub tint: [f32; 4],
     /// Unorm8x4. Vehicles use left, right, running and rear lights.
-    /// Traffic shells use 1–4 in the last byte for the fascia row; the
-    /// ego car sets [`Instance::BRAKE`] and [`Instance::REVERSE`] bits.
+    /// The ego car sets [`Instance::BRAKE`] and [`Instance::REVERSE`] bits.
     /// The first channel selects the directional lens on signals and
     /// enables blending with estimated lines on the surface paint tile.
     /// Speed signs carry up to three digits and their count.

@@ -8,7 +8,7 @@ use super::{aria, Icon};
 use crate::render::assets::Asset;
 use crate::render::camera::View;
 use crate::ui::car::Camera;
-use crate::render::frame::{Detail, Status};
+use crate::render::frame::Status;
 use crate::ui::format::clock;
 use crate::ui::icons;
 use crate::ui::layers::{DisplayMode, Layer, Layers, Light, GROUPS, QUICK};
@@ -26,7 +26,6 @@ pub fn LayersPanel(
 ) -> impl IntoView {
     let dash = |n: Option<usize>| n.map_or("—".to_string(), |n| n.to_string());
     let sunset = move || status.with(|st| st.scenery.contains(&"sunset"));
-    let detail = move || status.with(|st| st.detail);
     let has = move |l: Layer| s.layers.get().has(l);
     let signals = move || has(Layer::SignalsOnly);
     let row = move |&k: &Layer| {
@@ -46,9 +45,6 @@ pub fn LayersPanel(
                 {k.label()}
                 <input
                     type="checkbox"
-                    aria-busy=move || {
-                        (k == Layer::Detail && has(k)).then(|| aria(!matches!(detail(), Detail::Ready | Detail::Missing)))
-                    }
                     prop:checked=move || has(k)
                     on:change=move |_| s.layers.update(|l| *l = l.toggle(k))
                 />
@@ -139,7 +135,7 @@ pub fn LayersPanel(
                             {active}
                             <Icon icon=icons::CHEVRON_DOWN size=16 />
                         </summary>
-                        {group.scene.contains(&Layer::Detail).then(|| view! {
+                        {group.scene.contains(&Layer::Fps).then(|| view! {
                             <label title="Lower resolution and less detail during playback">
                                 "Fast rendering"
                                 <input type="checkbox" prop:checked=move || fast.get()
@@ -183,15 +179,6 @@ pub fn LayersPanel(
                 <span>{move || s.drive.with(|d| format!("{} types", d.log().channels.len()))}</span>
                 <Icon icon=icons::CHEVRON_RIGHT size=16 />
             </button>
-            <Show when=move || has(Layer::Detail) && detail() != Detail::Ready>
-                <small role="status">
-                    {move || if detail() == Detail::Missing {
-                        "Some detailed models are unavailable. Using generic vehicles."
-                    } else {
-                        "Loading detailed traffic…"
-                    }}
-                </small>
-            </Show>
             {move || {
                 let missing = status.with(|st| st.scenery.join(", "));
                 (!missing.is_empty())

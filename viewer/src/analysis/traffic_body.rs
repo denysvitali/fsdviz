@@ -23,9 +23,13 @@ pub enum Shape {
 }
 
 impl Shape {
-    /// The GLB measurements, for the five vehicle meshes.
-    pub fn profile(self) -> Option<&'static Profile> {
-        PROFILES.get(self as usize)
+    /// Everything drawn from a vehicle model, in the order of the pools.
+    pub const VEHICLES: [Shape; 7] =
+        [Shape::Sedan, Shape::Suv, Shape::Pickup, Shape::SmallTruck, Shape::LargeTruck, Shape::Minivan, Shape::Bus];
+
+    /// Index into [`Shape::VEHICLES`].
+    pub fn vehicle(self) -> Option<usize> {
+        Shape::VEHICLES.iter().position(|&s| s == self)
     }
 }
 
@@ -223,38 +227,6 @@ impl TrafficTurns {
     }
 }
 
-/// Measurements of a bundled vehicle GLB in metres; Z increases toward the
-/// rear. Cabin limits keep paint on the hood, trunk, pickup bed and trailer.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Profile {
-    pub name: &'static str,
-    pub axles: &'static [f32],
-    pub radius: f32,
-    pub sill: f32,
-    pub roof: f32,
-    pub front: f32,
-    pub rear: f32,
-    pub lamps: [f32; 2],
-}
-
-/// Indexed by [`Shape`] (sedan to large truck).
-pub const PROFILES: [Profile; 5] = [
-    Profile { name: "carmidsize", axles: &[-1.576, 1.412], radius: 0.365, sill: 0.99, roof: 1.435, front: -1.18, rear: 1.86, lamps: [0.66, 0.89] },
-    Profile { name: "suv", axles: &[-1.536, 1.34], radius: 0.397, sill: 1.17, roof: 1.7, front: -1.47, rear: 2.4, lamps: [0.88, 1.04] },
-    Profile { name: "pickuptruck", axles: &[-1.816, 1.683], radius: 0.397, sill: 1.3, roof: 1.8, front: -1.56, rear: 0.7, lamps: [1.02, 1.03] },
-    Profile { name: "smalltruck", axles: &[-1.795, 1.632], radius: 0.354, sill: 1.23, roof: 2.02, front: -2.05, rear: 0.01, lamps: [0.82, 1.15] },
-    Profile {
-        name: "largetruck",
-        axles: &[-5.906, -1.843, -0.692, 5.095, 6.246],
-        radius: 0.482,
-        sill: 1.87,
-        roof: 2.66,
-        front: -5.89,
-        rear: -4.28,
-        lamps: [0.91, 0.79],
-    },
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,7 +317,7 @@ mod tests {
     fn spins_wheels_backwards_and_lights_the_indicated_side() {
         assert!(wheel_spin(1.0, 0.365, 1.0) < 0.0);
         assert!(lamp_lit(Some(Indicator::Both), Indicator::Left) && !lamp_lit(Some(Indicator::Right), Indicator::Left));
-        assert_eq!(Shape::LargeTruck.profile().unwrap().axles.len(), 5);
-        assert!(Shape::Block.profile().is_none());
+        assert_eq!(Shape::Bus.vehicle(), Some(6));
+        assert!(Shape::Block.vehicle().is_none());
     }
 }

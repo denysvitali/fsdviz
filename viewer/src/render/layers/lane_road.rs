@@ -294,7 +294,7 @@ pub fn flat(layer: &mut crate::analysis::surface::Layer, log: &Log, section: &Se
 pub(crate) fn vehicle(t: &Track) -> bool {
     use crate::analysis::traffic_body::{shape, Shape};
     let body = shape(t);
-    (body.profile().is_some() || matches!(body, Shape::Motorcycle | Shape::Minivan | Shape::Bus))
+    (body.vehicle().is_some() || body == Shape::Motorcycle)
         && (0.1..=25.).contains(&t.length) && (0.1..=6.).contains(&t.width)
 }
 
@@ -841,7 +841,7 @@ mod tests {
             let speed = log.speed.sample(time).map(|&v| f64::from(v));
             let yaw = log.motion.sample(time).map(|v| f64::from(v.yaw_rate));
             for t in tracks {
-                if shape(t).profile().is_none() || !(-10.0..55.).contains(&t.x) || t.y.abs() > 25. { continue; }
+                if shape(t).vehicle().is_none() || !(-10.0..55.).contains(&t.x) || t.y.abs() > 25. { continue; }
                 let (s, c) = f64::from(t.yaw).sin_cos();
                 let paved = |(side, end): (f64, f64)| {
                     let x = side * 0.4 * f64::from(t.width);

@@ -1,11 +1,13 @@
 //! Vehicle model bytes, fetched on demand and dropped after upload, so
 //! WebAssembly memory never keeps a GLB. No vehicle maker's models ship with
 //! this project. Where they come from:
-//! - The website serves the generic ones (assets/models, scripts/models.mjs)
-//!   and keeps a visitor's own in their browser (garage.rs).
+//! - Road users are ours everywhere (assets/models, scripts/models.mjs):
+//!   src/viewer.ts serves them to a page, the AP pane has them built in.
+//! - The website's own car is ours too, or a visitor's from their browser
+//!   (garage.rs).
 //! - A page on the car registers a `globalThis.__FSDVIZ_MODEL__(name)` that
-//!   reads the car's own files, and mounts with `firmware`.
-//! - The AP pane gets the car's own files on stdin from its controller.
+//!   reads the car's own files, and mounts with `firmware`. The AP pane gets
+//!   them on stdin from its controller. Both also supply the pedestrian.
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue};
 #[cfg(target_arch = "wasm32")]
@@ -26,13 +28,18 @@ pub enum Asset {
     Pickup,
     Van,
     Semi,
+    Minivan,
+    Bus,
     Pedestrian,
 }
 
 impl Asset {
     /// The car's own models, in the replay's model picker order.
     pub const FIRMWARE: [Asset; 4] = [Asset::Model3, Asset::ModelY, Asset::Highland, Asset::Juniper];
-    pub const TRAFFIC: [Asset; 6] = [Asset::Sedan, Asset::Suv, Asset::Pickup, Asset::Van, Asset::Semi, Asset::Pedestrian];
+    /// In the order of `traffic_body::Shape::VEHICLES`. The AP pane's
+    /// controller sends the first five in this order.
+    pub const VEHICLES: [Asset; 7] =
+        [Asset::Sedan, Asset::Suv, Asset::Pickup, Asset::Van, Asset::Semi, Asset::Minivan, Asset::Bus];
 
     /// The name the host page and the AP pane's controller know it by.
     pub fn name(self) -> &'static str {
@@ -48,6 +55,8 @@ impl Asset {
             Asset::Pickup => "pickuptruck",
             Asset::Van => "smalltruck",
             Asset::Semi => "largetruck",
+            Asset::Minivan => "minivan",
+            Asset::Bus => "bus",
             Asset::Pedestrian => "walking_ped",
         }
     }
@@ -92,12 +101,6 @@ pub fn set_firmware(on: bool) {
     FIRMWARE.set(on);
 }
 
-/// Exteriors for nearby sedans and SUVs.
-#[cfg(any(target_arch = "wasm32", feature = "native"))]
-pub fn exteriors() -> [Option<Asset>; 2] {
-    if firmware() { [Some(Asset::Model3), Some(Asset::ModelY)] } else { [Some(Asset::Generic), None] }
-}
-
 /// The model's GLB, copied into WebAssembly memory for parsing only:
 /// drop it once the model is on the GPU.
 #[cfg(target_arch = "wasm32")]
@@ -105,8 +108,9 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
     if asset == Asset::Custom {
         return super::garage::load().await;
     }
+    let hook = if Asset::VEHICLES.contains(&asset) { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" };
     let fail = |e: JsValue| format!("{}: {}", asset.name(), e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())));
-    let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_MODEL__".into()).map_err(fail)?;
+    let hook = js_sys::Reflect::get(&js_sys::global(), &hook.into()).map_err(fail)?;
     let hook = hook.dyn_ref::<js_sys::Function>().ok_or("The page provides no vehicle models")?;
     let promise = hook.call1(&JsValue::NULL, &asset.name().into()).map_err(fail)?;
     let value = JsFuture::from(js_sys::Promise::resolve(&promise)).await.map_err(fail)?;
@@ -121,7 +125,27 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
 /// substitute the wrong model. No network or writable model directory.
 #[cfg(feature = "native")]
 pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
-    read_asset(&mut std::io::stdin().lock(), asset.name(), 12..=16 << 20)
+    macro_rules! model {
+        ($name:literal) => {
+            &include_bytes!(concat!("../../../assets/models/", $name, ".glb"))[..]
+        };
+    }
+    let ours = match asset {
+        Asset::Sedan => model!("sedan"),
+        Asset::Suv => model!("suv"),
+        Asset::Pickup => model!("pickup"),
+        Asset::Van => model!("van"),
+        Asset::Semi => model!("truck"),
+        Asset::Minivan => model!("minivan"),
+        Asset::Bus => model!("bus"),
+        _ => return read_asset(&mut std::io::stdin().lock(), asset.name(), 12..=16 << 20),
+    };
+    // The controller still sends the car's own versions of the first five.
+    // Read past them (they may be empty) to reach what follows.
+    if !matches!(asset, Asset::Minivan | Asset::Bus) {
+        read_asset(&mut std::io::stdin().lock(), asset.name(), 0..=16 << 20)?;
+    }
+    Ok(ours.to_vec())
 }
 
 #[cfg(feature = "native")]

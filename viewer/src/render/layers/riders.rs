@@ -20,8 +20,6 @@ pub enum Rider {
     Motorcycle,
     /// Unclassified tracks and cuboids.
     Block,
-    Minivan,
-    Bus,
     Animal,
 }
 
@@ -193,104 +191,10 @@ fn animal(body: &mut Mesh) -> Vec3 {
     v(0.32, 0.88, 1.14)
 }
 
-// Raked windscreen, rails and a framed tailgate. Keep the rear lamp
-// centres aligned with the separate recorded indicator lenses.
-fn minivan_trim(body: &mut Mesh, size: Vec3, hood: f32) {
-    let (w, h, rear) = (size.x, size.y, size.z * 0.5);
-    let (black, chrome, glass) = (hex(0x242931), hex(0xb5b9bd), hex(0x273745));
-    let top = hood - rear + 0.04;
-    let bottom = top - 0.54;
-    let corner = |side: f32, high: bool| {
-        if high { v(side * 0.84, h - 0.09, top) } else { v(side * 0.92, 0.97, bottom) }
-    };
-    let (a, b, c, d) = (corner(-1., false), corner(1., false), corner(-1., true), corner(1., true));
-    body.quad(b, a, d, c, glass);
-    for side in [-1., 1.] {
-        let (lo, hi) = (corner(side, false), corner(side, true));
-        body.limb(lo, hi, 0.053, PAINT);
-        let at = v(side * 0.94, 1., top + 0.1);
-        let indices = if side > 0. { [0, 1, 2] } else { [0, 2, 1] };
-        body.add(glass, Mat4::IDENTITY, &[lo, hi, at], &[Vec3::X * side; 3], &indices);
-        body.rounded_box(v(side * 0.71, h, 0.5), v(0.048, 0.05, 3.34), black, 0.);
-        body.rounded_box(v(side * 0.962, 0.44, 0.), v(0.038, 0.089, 4.74), black, 0.);
-        for z in [-0.34, 0.19] {
-            body.rounded_box(v(side * 0.97, 0.945, z), v(0.035, 0.053, 0.22), black, 0.);
-        }
-        body.rounded_box(v(side * 0.85, 1.01, rear), v(0.155, 0.74, 0.064), hex(0xab1718), 0.03);
-        body.rounded_box(v(side * 0.85, 0.91, rear + 0.032), v(0.115, 0.094, 0.012), chrome, 0.);
-        body.rounded_box(v(side * 0.71, 0.34, rear + 0.048), v(0.19, 0.045, 0.015), hex(0xbf2022), 0.);
-    }
-    body.rounded_box(v(0., 0.325, rear), v(w * 0.97, 0.20, 0.124), black, 0.054);
-    body.rounded_box(v(0., 0.63, rear), v(0.64, 0.24, 0.044), black, 0.);
-    body.rounded_box(v(0., 0.625, rear + 0.026), v(0.49, 0.125, 0.016), hex(0xd8d9d6), 0.);
-    body.rounded_box(v(0., 0.84, rear), v(1.43, 0.05, 0.08), chrome, 0.);
-    body.rounded_box(v(0., 1.04, rear), v(1.63, 0.12, 0.06), black, 0.);
-    body.rounded_box(v(0., h - 0.085, rear - 0.036), v(1.68, 0.084, 0.24), PAINT, 0.035);
-    body.rounded_box(v(0., h - 0.108, rear + 0.082), v(0.6, 0.052, 0.023), hex(0x992026), 0.);
-}
-
-/// One axle spins both wheels together about X.
-fn passenger_vehicle(mut body: Mesh, bus: bool) -> Template {
-    let (size, r, axles, windows) = if bus {
-        (v(2.5, 3.1, 11.), 0.5, [-3.25, 3.2], 8)
-    } else {
-        (v(1.94, 1.84, 5.), 0.34, [-1.48, 1.48], 3)
-    };
-    let (w, h, l) = (size.x, size.y, size.z);
-    let glass = hex(0x253445);
-    let hood = if bus { 0. } else { 0.87 };
-    let belt = h * 0.55;
-    body.rounded_box(v(0., (belt + 0.2) / 2., 0.), v(w, belt - 0.2, l), PAINT, 0.12);
-    body.rounded_box(v(0., (belt + h) / 2. - 0.05, hood / 2.), v(w * 0.98, h - belt + 0.1, l - hood), PAINT, 0.15);
-    let pane = (l - hood - 0.28) / windows as f32;
-    for i in 0..windows {
-        let z = l / 2. - 0.14 - (i as f32 + 0.5) * pane;
-        body.rounded_box(v(0., 0.76 * h, z), v(w * 0.99, h * 0.34, pane - 0.065), glass, 0.04);
-    }
-    for end in [-1., 1.] {
-        let z = if end < 0. { -l / 2. + hood } else { l / 2. };
-        body.rounded_box(v(0., 0.76 * h, z), v(w * 0.85, h * 0.32, 0.03), glass, 0.01);
-        for side in [-1., 1.] {
-            let lamp = if end < 0. { 0xe6e9ea } else { 0x8c2019 };
-            body.rounded_box(v(side * w * 0.37, h * 0.39, end * l / 2.), v(w * 0.15, 0.13, 0.05), hex(lamp), 0.02);
-        }
-    }
-    if !bus {
-        let trim = hex(0x242931);
-        let front = -l * 0.5;
-        minivan_trim(&mut body, size, hood);
-        // Give the oncoming van a distinct grille, lower intake and mirrors.
-        body.rounded_box(v(0., 0.72, front), v(1.16, 0.23, 0.055), trim, 0.026);
-        body.rounded_box(v(0., 0.36, front), v(1.56, 0.14, 0.052), trim, 0.025);
-        body.rounded_box(v(0., 0.71, front - 0.03), v(1.14, 0.034, 0.012), hex(0x939798), 0.);
-        body.rounded_box(v(0., 0.53, front - 0.01), v(0.48, 0.135, 0.04), hex(0xd2d2c6), 0.);
-        for end in [-1., 1.] {
-            body.rounded_box(v(end * w * 0.53, 1.11, front + hood + 0.13), v(0.22, 0.15, 0.17), trim, 0.06);
-        }
-    }
-    let mut wheel = Mesh::new();
-    for side in [-1., 1.] {
-        let hub = |x| Mat4::from_translation(Vec3::X * side * x) * Mat4::from_rotation_z(PI / 2.);
-        wheel.cylinder(hub(w / 2. - 0.08), [r; 2], 0.22, 20, hex(0x20252a), true);
-        wheel.cylinder(hub(w / 2. + 0.035), [r * 0.58; 2], 0.02, 12, hex(0xa4adb5), true);
-    }
-    Template { body, wheel: Some(wheel), radius: r, axles, size }
-}
-
-pub fn turn_lens(size: Vec3, side: f32) -> Mesh {
-    let mut lens = Mesh::new();
-    for end in [-1., 1.] {
-        let at = v(side * size.x * 0.37, size.y * 0.39, end * size.z / 2.);
-        lens.rounded_box(at, v(size.x * 0.155, 0.14, 0.065), hex(0xffad14), 0.02);
-    }
-    lens
-}
-
 /// Builds a template.
 pub fn template(kind: Rider) -> Template {
     let mut body = Mesh::new();
     match kind {
-        Rider::Minivan | Rider::Bus => passenger_vehicle(body, kind == Rider::Bus),
         Rider::Animal => {
             let size = animal(&mut body);
             Template { body, wheel: None, radius: 0., axles: [0.; 2], size }
@@ -321,12 +225,6 @@ mod tests {
             assert_eq!(t.axles.len(), 2);
             assert!(t.body.triangles() > 500 && t.wheel.as_ref().is_some_and(|w| w.triangles() > 100));
             assert!(t.radius > 0.3 && t.size.z > 1.8);
-        }
-        for kind in [Rider::Bus, Rider::Minivan] {
-            let t = template(kind);
-            assert_eq!(t.axles.len(), 2);
-            assert!(t.wheel.is_some() && !t.body.is_empty());
-            assert!(!turn_lens(t.size, -1.).is_empty());
         }
         let animal = template(Rider::Animal);
         assert!(animal.wheel.is_none() && !animal.body.is_empty());

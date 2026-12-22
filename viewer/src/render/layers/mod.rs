@@ -90,9 +90,8 @@ pub mod signals;
 pub mod signs;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod traffic;
-pub mod traffic_fascia;
 pub mod traffic_mesh;
-pub mod traffic_shell;
+pub mod traffic_models;
 
 /// Fresh layers for a newly opened drive.
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

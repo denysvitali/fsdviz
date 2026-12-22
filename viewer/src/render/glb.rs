@@ -442,8 +442,7 @@ fn bounds(positions: &[u8]) -> (Vec3, Vec3) {
 #[cfg(test)]
 pub mod models {
     pub const CAR: &str = "car";
-    /// Indexed like `analysis::traffic_body::PROFILES`.
-    pub const TRAFFIC: [&str; 5] = ["sedan", "suv", "pickup", "van", "truck"];
+    pub const TRAFFIC: [&str; 7] = ["sedan", "suv", "pickup", "van", "truck", "minivan", "bus"];
 
     pub fn generic(name: &str) -> Vec<u8> {
         read(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/models"), name)
@@ -470,9 +469,11 @@ mod tests {
             let bytes = generic(name);
             let m = parse(&bytes, false).unwrap();
             assert!(!m.parts.is_empty(), "{name}");
+            // All but the wheels, which their axles place.
+            let borrowed = |b: &Cow<[u8]>| matches!(b, Cow::Borrowed(_));
+            let largest = m.parts.iter().max_by_key(|p| p.vertex_count).unwrap();
+            assert!(borrowed(&largest.positions) && borrowed(&largest.normals), "{name} copied");
             for p in &m.parts {
-                assert!(matches!(p.positions, Cow::Borrowed(_)), "{name} positions copied");
-                assert!(matches!(p.normals, Cow::Borrowed(_)), "{name} normals copied");
                 assert_eq!(p.positions.len(), p.vertex_count as usize * 12);
                 assert_eq!(p.normals.len(), p.vertex_count as usize * 4);
                 let isize = if p.index_u32 { 4 } else { 2 };
@@ -484,9 +485,8 @@ mod tests {
             // Vehicles are longer (Z) than wide (X).
             if name != "pedestrian" {
                 assert!(size.z > size.x, "{name} size {size:?}");
-                assert!(m.materials.iter().any(|mat| mat.role == Role::Ground), "{name}: no contact shadow");
             }
-            assert!(m.images.iter().all(|i| i.mime == "image/png" || i.mime == "image/jpeg"));
+            assert!(m.images.iter().all(|i| i.mime == "image/webp"));
         }
     }
 
@@ -502,7 +502,7 @@ mod tests {
             let bytes = firmware(name);
             is_a_car(name, &bytes);
             let m = parse(&bytes, true).unwrap();
-            assert!(m.images.iter().any(|i| i.srgb) && m.images.iter().any(|i| !i.srgb));
+            assert!(m.materials.iter().any(|mat| mat.alpha == Alpha::Blend), "{name}: no glass");
         }
     }
 
@@ -514,9 +514,9 @@ mod tests {
             assert!((4.4..5.1).contains(&size.z), "{name} length {size:?}");
             assert!((1.7..2.4).contains(&size.x), "{name} width {size:?}");
             assert!((1.3..1.8).contains(&size.y), "{name} height {size:?}");
+            assert!(m.images.iter().any(|i| i.srgb) && m.images.iter().any(|i| !i.srgb));
             assert!(m.min.y > -0.1 && m.min.y < 0.1, "{name} not on the ground: {:?}", m.min);
             assert!(m.materials.iter().any(|mat| mat.paint), "{name}: no paint");
-            assert!(m.materials.iter().any(|mat| mat.alpha == Alpha::Blend), "{name}: no glass");
             assert!(m.triangles() > 10_000, "{name}");
         }
     }
@@ -537,11 +537,18 @@ mod tests {
     fn hinges(name: &str, bytes: &[u8]) {
         {
             let mut rig = crate::render::wheels::Rig::default();
-            parse_with_rig(bytes, true, Some(&mut rig)).unwrap();
+            let data = parse_with_rig(bytes, true, Some(&mut rig)).unwrap();
             let mut joints = rig.transforms([0.; 4], 0.);
             rig.articulate(&mut joints, 127, 0.);
             for (i, m) in joints.iter().enumerate().skip(8) {
                 assert!(rig.parts.contains(&i) && m.is_finite() && *m != Mat4::IDENTITY, "{name} joint {i}");
+            }
+            for (door, side) in [(8, -1.), (9, 1.), (10, -1.), (11, 1.)] {
+                let part = rig.parts.iter().position(|&j| j == door).unwrap();
+                let (lo, hi) = data.parts[part].bounds();
+                let middle = (lo + hi) * 0.5;
+                let moved = joints[door].transform_point3(middle).x - middle.x;
+                assert!(moved * side > 0.2, "{name} door {door} swings out, not {moved}");
             }
             let open = joints[13];
             rig.articulate(&mut joints, 128 << 8, 400.);
@@ -561,7 +568,9 @@ mod tests {
         let (data, rig) = parse_custom(&ours, true).unwrap();
         assert!(rig.mounted(), "used as it is, whatever `flip` says");
         assert_eq!((data.min, data.max), { let m = parse(&ours, true).unwrap(); (m.min, m.max) });
-        assert_eq!(crate::render::layers::indicators::detect(&data), Some((false, false)));
+        // Its lamps come with its texture.
+        assert_eq!(crate::render::layers::indicators::detect(&data), None);
+        assert!(data.materials.iter().any(|m| m.lamp.surface == crate::render::material::Lamp::SHELL));
 
         let node = |body: &str| {
             // One box, 100 units wide, 60 high and 200 long, its nose (+Z) lower.

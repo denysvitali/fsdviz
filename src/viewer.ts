@@ -1,4 +1,11 @@
 import { inflatePage, type CompressedPage } from "./inflate";
+import bus from "../assets/models/bus.glb?url";
+import minivan from "../assets/models/minivan.glb?url";
+import pickup from "../assets/models/pickup.glb?url";
+import sedan from "../assets/models/sedan.glb?url";
+import suv from "../assets/models/suv.glb?url";
+import truck from "../assets/models/truck.glb?url";
+import van from "../assets/models/van.glb?url";
 import init, { mount, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
@@ -7,6 +14,17 @@ import "./routeMap.css";
 import "./forecast.css";
 import "./ape.css";
 import "./timeMachine.css";
+
+/** Bytes of one of `models`, for the viewer's hooks. */
+export const modelLoader = (models: Record<string, string>) => async (name: string) => {
+  if (!models[name]) return undefined;
+  const response = await fetch(models[name]);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.arrayBuffer();
+};
+
+// Keyed by the viewer's asset names (viewer/src/render/assets.rs).
+const traffic = modelLoader({ carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus });
 
 function decoder(Decoder: new () => Worker) {
   let worker: Worker | undefined;
@@ -60,6 +78,7 @@ export async function startViewer(wasm: string, Decoder: new () => Worker) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
   Object.assign(globalThis, {
+    __FSDVIZ_TRAFFIC__: traffic,
     __FSDVIZ_UI_BUILD__: uiBuild,
     __FSDVIZ_EXPAND__: decoder(Decoder),
     __FSDVIZ_INFLATE__: (page: CompressedPage) => {
