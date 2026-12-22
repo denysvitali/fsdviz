@@ -521,7 +521,7 @@ fn payload<S: Sink>(
                 log.interventions.change(time, t.u32(0));
             }
             if id == 41 {
-                log.engaging.change(time, t.u8(0) as u32);
+                log.available.change(time, t.u8(0) as u32);
             }
             ape::auxiliary(id, t, f, s)
         }

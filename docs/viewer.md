@@ -29,7 +29,8 @@ mise exec -- npm run dev
 - During playback, the clock advances by at most 250 ms of wall time per rendered update, scaled by the playback rate. A slow render or a background tab could otherwise skip seconds of the recording.
 - [Playback performance](replay.md#check-playback-performance) samples the main scene pass with WebGPU timestamps or the WebGL2 submission with an elapsed query. Only one query can be pending. The overlay refreshes twice a second when frames arrive.
 - [Replay poses](../viewer/src/analysis/pose.rs) sample 24 ms behind the playhead using completed local pose intervals up to 50 ms. On a gap the viewer holds the latest observation.
-- [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership, lights and dimensions. Live and **Signals only** bypass the replay buffer.
+- [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership and lights. Live and **Signals only** bypass the replay buffer.
+- Except in **Signals only**, class, size and front follow the last two seconds of a track ([`settle.rs`](../viewer/src/analysis/settle.rs)), and pedestrians turn towards the way they walk ([`velocity.rs`](../viewer/src/analysis/velocity.rs)). Replay also hides people reported inside a vehicle and second boxes on it (`traffic_body::drop_doubles`). Live shows them all.
 
 ## Screenshots
 

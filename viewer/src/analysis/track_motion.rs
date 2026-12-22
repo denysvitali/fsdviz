@@ -8,14 +8,14 @@ use crate::log::model::{Lists, Track};
 
 /// Most frames have small IDs. Keep those lookups on the stack and
 /// fall back to a map for sparse IDs. Zero is a valid ID.
-struct Unique<'a> {
+pub(super) struct Unique<'a> {
     frame: &'a [Track],
     slots: [usize; 64],
     extra: HashMap<u16, usize>,
 }
 
 impl<'a> Unique<'a> {
-    fn new(frame: &'a [Track]) -> Self {
+    pub(super) fn new(frame: &'a [Track]) -> Self {
         let mut index = Self { frame, slots: [0; 64], extra: HashMap::new() };
         for (i, t) in frame.iter().enumerate() {
             let slot = match index.slots.get_mut(t.id as usize) {
@@ -27,7 +27,7 @@ impl<'a> Unique<'a> {
         index
     }
 
-    fn get(&self, id: u16) -> Option<&'a Track> {
+    pub(super) fn get(&self, id: u16) -> Option<&'a Track> {
         let slot = self.slots.get(id as usize).or_else(|| self.extra.get(&id))?;
         self.frame.get(slot.checked_sub(1)?)
     }
@@ -38,6 +38,13 @@ impl<'a> Unique<'a> {
 pub(super) fn project(t: &Track, r: Relative) -> (f64, f64, f64) {
     let (x, y) = (t.x as f64, t.y as f64);
     (x * r.c - y * r.s - r.dz, x * r.s + y * r.c - r.dx, t.yaw as f64 - r.s.atan2(r.c))
+}
+
+/// Whether two reports of one ID can be the same road user. A vehicle's class
+/// and front flicker without the vehicle moving (settle.rs).
+fn same(a: &Track, b: &Track) -> bool {
+    let vehicle = |t| super::traffic_body::shape(t).vehicle().is_some();
+    a.kind == b.kind || (vehicle(a) && vehicle(b))
 }
 
 /// Reduce position jitter without dragging a moving car behind its
@@ -66,7 +73,7 @@ fn steady(stream: &Lists<Track>, i: usize) -> Cow<'_, [Track]> {
         for (time, frame) in history.iter().flatten() {
             let Some(prev) = frame.get(t.id) else { break };
             let dt = (at - time) as f32;
-            if dt <= 0. || dt > 0.055 || prev.kind != t.kind || (prev.yaw - t.yaw).cos() < 0.97 { break; }
+            if dt <= 0. || dt > 0.055 || !same(prev, t) || (prev.yaw - t.yaw).cos().abs() < 0.97 { break; }
             let (Some((a, b)), Some((c, d))) = (prev.rates(), next.rates()) else { break };
             dx += (a + c) * (0.5 * dt);
             dy += (b + d) * (0.5 * dt);
@@ -106,39 +113,43 @@ fn buffered<'a, P: Pose>(
     let k = ((at - ta) / dt) as f32;
     Cow::Owned(current.iter().map(|t| {
         let (Some(p), Some(q)) = (a.get(t.id), b.get(t.id)) else { return *t };
-        if now.get(t.id).is_none() || between.as_ref().is_some_and(|m| m.get(t.id).is_none_or(|s| s.kind != t.kind))
-            || p.kind != t.kind || q.kind != t.kind || (p.yaw - t.yaw).cos() < 0.9 || (q.yaw - t.yaw).cos() < 0.9 {
+        if now.get(t.id).is_none() || between.as_ref().is_some_and(|m| m.get(t.id).is_none_or(|s| !same(s, t)))
+            || !same(p, t) || !same(q, t) {
             return *t;
         }
         let (dx, dy) = (q.x - p.x, q.y - p.y);
         if dx.hypot(dy) > 1. + 90. * dt as f32 || (t.x - q.x).hypot(t.y - q.y) > 1. + 90. * (stream.time(i) - tb) as f32 {
             return *t;
         }
+        let turning = (p.yaw - t.yaw).cos() > 0.9 && (q.yaw - t.yaw).cos() > 0.9;
         Track {
             x: p.x + dx * k, y: p.y + dy * k,
-            yaw: wrap(f64::from(p.yaw) + wrap(f64::from(q.yaw - p.yaw)) * f64::from(k)) as f32,
+            yaw: if turning { wrap(f64::from(p.yaw) + wrap(f64::from(q.yaw - p.yaw)) * f64::from(k)) as f32 } else { t.yaw },
             ..*t
         }
     }).collect())
 }
 
 /// All the layers, including camera lock, picks and annotations, use
-/// these same positions. Replay reads only packets through the playhead.
+/// these same tracks. Replay reads only packets through the playhead.
+/// Class, size and heading are settled (settle.rs) except in Signals only.
 pub fn display_tracks<'a, P: Pose>(
     stream: &'a Lists<Track>, route: &[P], time: f64, pose: Option<&PoseSample>, live: bool, signals_only: bool,
 ) -> Cow<'a, [Track]> {
     let Some(i) = stream.sample(time) else { return Cow::Borrowed(&[]) };
     if signals_only { return Cow::Borrowed(stream.items(i)); }
     let a = steady(stream, i);
-    if !live {
-        return match pose {
+    let shown = if live {
+        interpolate(stream, route, time, pose, i, a, || steady(stream, i + 1))
+    } else {
+        match pose {
             Some(p) if !p.gap && p.time >= time - super::pose::REPLAY_BUFFER && p.time < stream.time(i) => {
                 buffered(stream, route, i, p.time, a)
             }
             _ => a,
-        };
-    }
-    interpolate(stream, route, time, pose, i, a, || steady(stream, i + 1))
+        }
+    };
+    super::settle::settle(stream, i, shown)
 }
 
 /// The tracks to draw at `time`, in the car frame of `pose` (the ego pose
@@ -287,11 +298,11 @@ mod tests {
         assert_eq!(drawn, show(&lists(&packets[..3])));
         assert_eq!(drawn.len(), 2);
         assert_eq!(drawn[0], new);
-        assert_eq!(drawn[1].width, current.width);
+        assert!(drawn[1].width > 2. && drawn[1].width < current.width, "settled");
         assert!((drawn[1].x - 9.2).abs() < 0.001);
         let mut reused = packets;
         reused[0].1[1].x = 95.;
-        assert_eq!(show(&lists(&reused))[1], current);
+        assert_eq!(show(&lists(&reused))[1].x, current.x);
     }
 
     #[test]
@@ -300,7 +311,7 @@ mod tests {
         let b = car(0, 10.2, 0., 0.);
         for (first, time) in [
             (vec![a], 0.1), (vec![a, a], 0.02), (vec![Track { vx: f32::NAN, ..a }], 0.02),
-            (vec![Track { kind: 2, ..a }], 0.02), (vec![Track { yaw: 2., ..a }], 0.02),
+            (vec![Track { kind: 7, ..a }], 0.02), (vec![Track { yaw: 2., ..a }], 0.02),
         ] {
             let stream = lists(&[(0., first), (time, vec![b])]);
             assert_eq!(steady(&stream, 1).as_ref(), &[b]);

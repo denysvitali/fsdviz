@@ -81,7 +81,7 @@ fn summary(log: &Log, bytes: &dyn Fn(Blob) -> Vec<u8>) -> J {
         "motion": rows(&log.motion, |_, m| vec![f(m.steering), f(m.longitudinal), f(m.lateral), f(m.yaw_rate), ind(m.indicator)]),
         "engaged": rows(&log.engaged, |_, v| vec![json!(v)]),
         "interventions": rows(&log.interventions, |_, v| vec![json!(v)]),
-        "engaging": rows(&log.engaging, |_, v| vec![json!(v)]),
+        "engaging": rows(&log.available, |_, v| vec![json!(v)]),
         "compass": rows(&log.compass, |_, v| vec![f(*v)]),
         "remaining": rows(&log.remaining, |_, v| vec![f(*v)]),
         "targets": rows(&log.targets, |_, v| vec![num(v.lat), num(v.lon)]),

@@ -9,6 +9,7 @@
 - `1.0` gear · `1.1` km/h · `1.2` steering degrees.
 - `1.4` indicator — 1 left, 2 right, 3 hazards.
 - `1.5` FSD engaged when 1. Match disengagements against counter `31.0`.
+- `41.0` FSD can be engaged when 1. Stays 1 for minutes of manual driving.
 - `9.1` behavior · `9.2` status · `9.18` lane-change state.
 - `9.55` can increment while FSD stays engaged. `9.63` last intervention reason. It can persist across events.
 - `1.11` local pose · `9.26` GPS radians · `14.8` compass degrees.
@@ -16,6 +17,7 @@
 ## Scene
 
 - `2.0` tracks — class, highlight, pose, size, motion, ID. Lights in field 12.
+- Track class and size flicker, and a vehicle's yaw can flip by half a turn. A pedestrian's yaw has only four values.
 - `2.5` closest in-path index is local to the packet. Track state 1 identifies a control target independently of `2.4` headway tint.
 - `2.1` static objects · `3.0` traffic lights · `24.2` parking bays.
 - `4.0` lanes — center 3, left 4, right 5, ego flag 6.

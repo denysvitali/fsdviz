@@ -7,7 +7,7 @@ use super::{glow, indicators};
 use super::riders::{self, Rider};
 use super::traffic_mesh::{self as tm, matte, set_instances, track_matrix, unlit};
 use super::traffic_models;
-use crate::analysis::traffic_body::{lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
+use crate::analysis::traffic_body::{drop_doubles, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
 use crate::analysis::velocity::WheelTravel;
 use crate::log::model::{Indicator, Track};
@@ -269,6 +269,10 @@ impl SceneLayer for Traffic {
             for body in &mut bodies {
                 body.track = model_box(&body.track);
             }
+            // Live, better one road user too many than one too few.
+            if !f.live_edge {
+                drop_doubles(&mut bodies);
+            }
         }
         let arrows = f.layers.has(Toggle::TurnArrows);
         let dusk = r.after_dark();
@@ -276,7 +280,9 @@ impl SceneLayer for Traffic {
         let eye = r.camera.eye();
         let centre_of = |t: &Track| Vec3::new(-t.y, t.height * 0.5, -t.x);
         for body in &bodies {
-            let t = &body.track;
+            let wheel = wheels.get(&body.track.id).filter(|_| body.source != Source::Stationary);
+            let yaw = wheel.filter(|_| !signals_only && shape(&body.track) == Shape::Pedestrian).map_or(body.track.yaw, |p| p.yaw as f32);
+            let t = &Track { yaw, ..body.track };
             let centre = centre_of(t);
             let size = Vec3::new(t.width, t.height, t.length);
             if !frustum.visible(centre, size.length() * 0.6 + t.height * 3.0) {
@@ -302,7 +308,6 @@ impl SceneLayer for Traffic {
                     }
                 }
             }
-            let wheel = wheels.get(&t.id).filter(|_| body.source != Source::Stationary);
             let distance = wheel.map_or(0.0, |p| p.distance);
             // The log has turn signals, but no traffic headlight state.
             // Fade illustrative spill with ground motion, so passing a

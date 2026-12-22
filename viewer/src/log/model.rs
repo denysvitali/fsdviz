@@ -816,10 +816,10 @@ pub struct Log {
     /// Type 1 field 11 poses chained across frame resets.
     pub poses: Vec<LocalPose>,
     /// Change-only: type 1 field 5 (FSD engaged), type 31 field 0
-    /// (intervention counter), type 41 field 0 (engaging).
+    /// (intervention counter), type 41 field 0 (FSD available).
     pub engaged: Stream<u32>,
     pub interventions: Stream<u32>,
-    pub engaging: Stream<u32>,
+    pub available: Stream<u32>,
     /// Change-only: type 1 field 0, an index into `ape::GEARS`.
     pub gears: Stream<u8>,
     /// Type 2.
@@ -937,7 +937,7 @@ impl Log {
             ("motion", self.motion.heap()),
             ("brakes", self.brakes.heap() + self.openings.heap()),
             ("poses", cap(&self.poses)),
-            ("autopilot", self.engaged.heap() + self.interventions.heap() + self.engaging.heap() + self.gears.heap()),
+            ("autopilot", self.engaged.heap() + self.interventions.heap() + self.available.heap() + self.gears.heap()),
             ("tracks", self.tracks.heap()),
             ("landmarks", self.landmarks.heap()),
             ("objects", self.objects.heap()),
@@ -970,7 +970,7 @@ impl Log {
         self.poses.shrink_to_fit();
         self.engaged.shrink();
         self.interventions.shrink();
-        self.engaging.shrink();
+        self.available.shrink();
         self.gears.shrink();
         self.tracks.shrink();
         self.landmarks.shrink();

@@ -1,6 +1,8 @@
-//! Inferred track speeds and wheel travel.
+//! Inferred track speeds, wheel travel and where pedestrians face.
 use std::collections::HashMap;
 
+use super::pose::angle;
+use super::traffic_body::{shape, Shape};
 use crate::log::model::Track;
 
 /// Ground velocity (m/s, forward/left), compensating the rotating ego
@@ -42,7 +44,7 @@ pub fn velocity(track: &Track, ego_speed_kmh: Option<f64>, yaw_rate: Option<f64>
     Velocity { closing, speed }
 }
 
-/// Rolling state of one track's wheels.
+/// Rolling state of one track's wheels, or where a pedestrian faces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Phase {
     pub kind: u8,
@@ -50,6 +52,23 @@ pub struct Phase {
     pub speed: f64,
     /// Metres rolled since the track appeared.
     pub distance: f64,
+    /// Track yaw to draw. Pedestrians report only quarter turns, and flicker
+    /// between them. They turn towards the way they walk instead, or after
+    /// the report while they stand.
+    pub yaw: f64,
+}
+
+/// Seconds a pedestrian takes for two thirds of a turn.
+const TURN: f64 = 0.3;
+
+/// The yaw a pedestrian turns to at this ground velocity.
+fn facing(yaw: f64, (forward, left): (f64, f64)) -> f64 {
+    let speed = forward.hypot(left);
+    let k = ((speed - 0.4) / 0.6).clamp(0., 1.);
+    // Track yaw increases clockwise.
+    let way = (-left).atan2(forward);
+    let (x, y) = (yaw.cos() * (1. - k) + way.cos() * k, yaw.sin() * (1. - k) + way.sin() * k);
+    y.atan2(x)
 }
 
 /// Integrates signed ground speed, not camera-relative motion. Keeps phase
@@ -88,11 +107,18 @@ impl WheelTravel {
             let yaw = t.yaw as f64;
             let along = forward * yaw.cos() - left * yaw.sin();
             let v = if along.abs() > 0.45 && along.abs() < 100.0 { along } else { 0.0 };
-            let distance = match self.phase.get(&t.id) {
-                Some(p) if p.kind == t.kind => p.distance + 0.5 * (v + p.speed) * dt,
-                _ => 0.0,
+            let walks = shape(t) == Shape::Pedestrian;
+            let aim = if walks { facing(yaw, (forward, left)) } else { yaw };
+            let (distance, yaw) = match self.phase.get(&t.id) {
+                Some(p) if p.kind == t.kind => {
+                    // As seen from the turning car.
+                    let from = p.yaw + yaw_rate.unwrap_or(0.) * dt;
+                    let turn = angle(aim - from) * (1. - (-dt / TURN).exp());
+                    (p.distance + 0.5 * (v + p.speed) * dt, if walks { angle(from + turn) } else { aim })
+                }
+                _ => (0.0, aim),
             };
-            self.phase.insert(t.id, Phase { kind: t.kind, speed: v, distance });
+            self.phase.insert(t.id, Phase { kind: t.kind, speed: v, distance, yaw });
         }
         self.phase.retain(|id, _| self.active.contains(id));
         &self.phase
@@ -156,5 +182,30 @@ mod tests {
         assert_eq!(read(1.0)[&1].distance, 0.0);
         assert_eq!(read(5.0)[&1].distance, 0.0);
         assert!(travel.update(&[crossing, crossing], 5.1, Some(36.0), Some(0.2)).is_empty());
+    }
+
+    #[test]
+    fn pedestrians_turn_to_where_they_walk_and_never_snap() {
+        // The car drives at 10 m/s. The walker crosses to its left at 1.5 m/s
+        // while the report flickers between ahead and behind.
+        let mut travel = WheelTravel::default();
+        let walker = |i: usize, vy: f32| Track {
+            width: 0.6, height: 1.7, length: 0.5, vx: -10., vy,
+            ..test_track(4, 7, 20., 3., if i % 7 < 3 { 0. } else { std::f32::consts::PI })
+        };
+        let mut yaw = travel.update(&[walker(0, 1.5)], 0., Some(36.), Some(0.))[&4].yaw;
+        assert!((yaw + std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{yaw}");
+        for i in 1..200 {
+            // They stop after two seconds.
+            let vy = if i < 100 { 1.5 } else { 0. };
+            let next = travel.update(&[walker(i, vy)], i as f64 * 0.02, Some(36.), Some(0.))[&4].yaw;
+            assert!(angle(next - yaw).abs() < 0.25, "{yaw} to {next}");
+            if i < 100 { assert!((next + std::f64::consts::FRAC_PI_2).abs() < 1e-6); }
+            yaw = next;
+        }
+        // A seek starts from the report again. A vehicle keeps its own.
+        let car = Track { yaw: 0.7, ..moving(10., 0., 0., 3.) };
+        let wheels = travel.update(&[walker(0, 0.), Track { id: 5, ..car }], 60., Some(36.), Some(0.));
+        assert!(wheels[&4].yaw.abs() < 1e-6 && (wheels[&5].yaw - 0.7).abs() < 1e-6);
     }
 }

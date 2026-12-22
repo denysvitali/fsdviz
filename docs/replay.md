@@ -58,7 +58,8 @@
 ## Find events
 
 - Blue bands — FSD engaged.
-- Red dots — FSD disengaged. Grey dots — failed engagement. Click either for 3 s of lead-in.
+- Red dots — FSD disengaged. Click for 3 s of lead-in.
+- A blue wheel beside **Manual** — FSD was available.
 - Purple dots — intervention counter increased (`9.55`). Hover for a fresh reason and whether FSD stayed on through the surrounding second.
 - Brown diamonds — lane change aborted (`9.18`).
 - Red bars — recorded vehicle warnings. Click to select the track at the first warning. Duration spans the first and last warning samples.

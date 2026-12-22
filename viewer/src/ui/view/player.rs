@@ -554,7 +554,8 @@ pub fn Player(
         let t = s.time.get();
         s.drive.with(|d| d.gear_at(t)).filter(|&g| g != "D")
     });
-    // FSD pill: engaged, a takeover within 5 s, engaging, or manual.
+    // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
+    // available, which only tints the wheel).
     let fsd = Memo::new(move |_| {
         let t = s.time.get();
         s.drive.with(|d| {
@@ -563,8 +564,8 @@ pub fn Player(
                 ("on", "FSD".to_string())
             } else if let Some(e) = ap.takeover_at(t) {
                 ("off", e.describe())
-            } else if d.engaging_at(t) {
-                ("pending", "Engaging…".into())
+            } else if d.available_at(t) {
+                ("ready", "Manual".into())
             } else {
                 ("manual", "Manual".into())
             }
@@ -751,7 +752,12 @@ pub fn Player(
                             </Show>
                         </div>
                         <Show when=move || s.drive.with(|d| d.reports_engagement(s.time.get()))>
-                            <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite">
+                            <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
+                                title=move || match fsd.get().0 {
+                                    "ready" => "FSD is available",
+                                    "manual" => "FSD is not available",
+                                    _ => "",
+                                }>
                                 <Icon icon=icons::STEERING_WHEEL size=14 />
                                 " "
                                 {move || fsd.get().1}

@@ -138,7 +138,7 @@ macro_rules! columns {
 
 columns!(
     blocks, start_ms, duration, records, sequence, warning, channels, speed, motion, brakes, openings, poses, engaged,
-    interventions, engaging, gears, tracks, landmarks, objects, signals, lanes, route, remaining,
+    interventions, available, gears, tracks, landmarks, objects, signals, lanes, route, remaining,
     nav_states, planner, destination, furniture,
     notices, compass, proximity, proximity_cm, edges, line_points, lagu, raster, points, forecasts,
     autopark, texts, volumes, parking, targets, park_poses

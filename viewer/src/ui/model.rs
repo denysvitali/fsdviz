@@ -351,13 +351,13 @@ impl Drive {
     pub fn autopilot(&self) -> Ref<'_, Autopilot> {
         Ref::map(self.cache(), |c| &c.autopilot)
     }
-    /// Type 41 says FSD is about to engage.
-    pub fn engaging_at(&self, t: f64) -> bool {
-        autopilot::engaging_at(&self.log(), t)
+    /// FSD could be engaged.
+    pub fn available_at(&self, t: f64) -> bool {
+        autopilot::available_at(&self.log(), t)
     }
     pub fn reports_engagement(&self, time: f64) -> bool {
         let log = self.log();
-        log.engaged.index_at(time).is_some() || log.engaging.index_at(time).is_some()
+        log.engaged.index_at(time).is_some() || log.available.index_at(time).is_some()
     }
     /// Traffic-light approaches for the timeline.
     pub fn lights(&self) -> Ref<'_, [Span]> {

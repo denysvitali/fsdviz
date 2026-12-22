@@ -268,7 +268,7 @@ fn counts_empty_unknown_and_autopilot_changes() {
     ]);
     let log = read(&bytes);
     assert_eq!(values(&log.interventions), vec![4, 5]);
-    assert_eq!(values(&log.engaging), vec![1]);
+    assert_eq!(values(&log.available), vec![1]);
     assert_eq!(log.channel(59).unwrap().empty, 1);
     assert_eq!(log.channel(200).unwrap().unsupported, 1);
     let ids: Vec<u8> = log.channels.iter().map(|c| c.id).collect();

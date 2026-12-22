@@ -9,6 +9,7 @@ pub mod velocity;
 pub mod manoeuvre;
 pub mod heading;
 pub mod track_motion;
+mod settle;
 pub mod terrain;
 pub mod trails;
 pub mod traffic_body;

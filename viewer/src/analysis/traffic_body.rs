@@ -164,6 +164,50 @@ pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
         .collect()
 }
 
+/// Share of `a`'s footprint inside `b`'s.
+fn covered(a: &Track, b: &Track) -> f32 {
+    const N: usize = 6;
+    let along = |i: usize| (i as f32 + 0.5) / N as f32 - 0.5;
+    let ((s, c), (bs, bc)) = (a.yaw.sin_cos(), b.yaw.sin_cos());
+    let hits = (0..N * N).filter(|i| {
+        let (u, v) = (along(i / N) * a.length, along(i % N) * a.width);
+        // Track yaw is clockwise.
+        let (x, y) = (a.x + u * c + v * s - b.x, a.y - u * s + v * c - b.y);
+        (x * bc - y * bs).abs() < b.length / 2. && (x * bs + y * bc).abs() < b.width / 2.
+    });
+    hits.count() as f32 / (N * N) as f32
+}
+
+/// Removes bodies that stand inside another: people reported in a vehicle or
+/// on the two-wheeler they ride, whose heads would poke through the roof, and
+/// the second box while the APE hands a vehicle over to a new ID. Whatever
+/// the car warns about or follows stays.
+pub fn drop_doubles(bodies: &mut Vec<Body>) {
+    let two_wheeler = |s| matches!(s, Shape::Bicycle | Shape::Motorcycle);
+    let solid = |s: Shape| s.vehicle().is_some() || two_wheeler(s);
+    let gone: Vec<bool> = bodies.iter().enumerate().map(|(i, body)| {
+        let a = &body.track;
+        let kind = shape(a);
+        if a.alert.lead || a.alert.headway != 0 || matches!(a.alert.state, 4 | 7) || !(solid(kind) || kind == Shape::Pedestrian) {
+            return false;
+        }
+        bodies.iter().enumerate().any(|(j, other)| {
+            let b = &other.track;
+            if i == j || !solid(shape(b)) || (a.x - b.x).hypot(a.y - b.y) > (a.length + b.length) / 2. {
+                return false;
+            }
+            if kind == Shape::Pedestrian { return covered(a, b) > 0.6; }
+            // One of the two has to stay, and the same one in every frame:
+            // the larger by far, else the lower ID.
+            let (size, others) = (a.length * a.width, b.length * b.width);
+            let smaller = if size.max(others) > 1.5 * size.min(others) { size < others } else { a.id > b.id };
+            smaller && covered(a, b) > 0.5
+        })
+    }).collect();
+    let mut gone = gone.into_iter();
+    bodies.retain(|_| !gone.next().unwrap_or(false));
+}
+
 /// Wheel rotation (radians about the axle) after rolling `meters`, for a
 /// wheel of `radius` in a model scaled by `scale_y`.
 pub fn wheel_spin(meters: f64, radius: f64, scale_y: f64) -> f64 {
@@ -282,6 +326,28 @@ mod tests {
         ] {
             assert_eq!(traffic_bodies(&[front, change], false).len(), 2);
         }
+    }
+
+    #[test]
+    fn drops_people_in_vehicles_and_second_boxes_but_never_what_the_car_reacts_to() {
+        let car = boxed(9, 1, [12., 3., 0.4], [1.9, 1.5, 4.8]);
+        let person = boxed(4, 7, [12.5, 2.8, 0.], [0.6, 1.7, 0.5]);
+        let left = |tracks: &[Track]| {
+            let mut bodies = traffic_bodies(tracks, false);
+            drop_doubles(&mut bodies);
+            bodies.iter().map(|b| b.track.id).collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[person, car]), [9]);
+        assert_eq!(left(&[Track { y: 5., ..person }, car]), [4, 9], "beside the car");
+        let twin = Track { id: 14, x: 12.8, ..car };
+        assert_eq!(left(&[twin, car]), [9]);
+        assert_eq!(left(&[car, twin]), [9]);
+        assert_eq!(left(&[car, Track { x: 16.5, ..twin }]), [9, 14], "bumper to bumper");
+        let truck = boxed(20, 4, [13., 3., 0.4], [2.6, 3.4, 9.]);
+        assert_eq!(left(&[car, truck]), [20]);
+        let mut warned = person;
+        warned.alert.state = 4;
+        assert_eq!(left(&[warned, car]), [4, 9]);
     }
 
     #[test]

@@ -2,12 +2,12 @@
 //!
 //! Type 1 field 5 is 1 while FSD drives: on the CH sample every 1 → 0
 //! change is matched within 50 ms by the type 31 intervention counter
-//! stepping up, and type 9 code 64 mirrors it. Type 41 field 0 reads 1 for
-//! 1–3 s before each engagement, and once without one while Autopark asked
-//! to centre the wheel, so it's shown as an inferred "engaging" state. The
-//! log doesn't say how the driver took over (wheel, brake or stalk); the
-//! context is what FSD was doing just before.
-use crate::log::model::{Indicator, Log, Stream};
+//! stepping up, and type 9 code 64 mirrors it. Type 41 field 0 reads 1
+//! while FSD can be engaged: before every engagement, but also for minutes
+//! of manual driving, and again a second or two after a takeover. The log
+//! doesn't say how the driver took over (wheel, brake or stalk); the context
+//! is what FSD was doing just before.
+use crate::log::model::{Indicator, Log};
 
 /// A time interval in seconds, `end` exclusive.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -20,8 +20,6 @@ pub struct Span {
 pub enum EngagementKind {
     Engaged,
     Disengaged,
-    /// "Engaging…" that didn't lead to an engagement.
-    Attempt,
 }
 
 impl EngagementKind {
@@ -30,7 +28,6 @@ impl EngagementKind {
         match self {
             EngagementKind::Engaged => "engaged",
             EngagementKind::Disengaged => "disengaged",
-            EngagementKind::Attempt => "attempt",
         }
     }
 }
@@ -69,7 +66,6 @@ impl Engagement {
     pub fn describe(&self) -> String {
         match self.kind {
             EngagementKind::Engaged => "FSD engaged".into(),
-            EngagementKind::Attempt => "Engage attempt".into(),
             EngagementKind::Disengaged if !self.counted => "FSD disengaged".into(),
             EngagementKind::Disengaged => match self.signalled {
                 None => "Driver took over".into(),
@@ -125,25 +121,7 @@ pub fn autopilot(log: &Log) -> Autopilot {
     if let Some(last) = spans.last_mut().filter(|s| s.end == f64::INFINITY) {
         last.end = log.duration;
     }
-    // A pending engagement that didn't lead to one within 1.5 s.
-    let e = &log.engaging;
-    for i in 0..e.len() {
-        let (time, value) = (e.time(i), *e.value(i));
-        if value != 1 {
-            continue;
-        }
-        let end = (i + 1..e.len()).find(|&j| e.time(j) > time && *e.value(j) != 1).map_or(log.duration, |j| e.time(j));
-        if !spans.iter().any(|s| s.start >= time - 0.1 && s.start <= end + 1.5) {
-            events.push(Engagement { kind: EngagementKind::Attempt, time, counted: false, signalled: None, speed: None });
-        }
-    }
-    events.sort_by(|a, b| a.time.total_cmp(&b.time));
     Autopilot { spans, events }
-}
-
-/// Change-only streams hold their value until the next entry.
-fn held(stream: &Stream<u32>, time: f64) -> Option<u32> {
-    stream.index_at(time).map(|i| *stream.value(i))
 }
 
 fn signalled(log: &Log, time: f64) -> Option<Signalled> {
@@ -158,9 +136,9 @@ fn signalled(log: &Log, time: f64) -> Option<Signalled> {
     })
 }
 
-/// "Engaging…" while type 41 says so and FSD isn't driving yet.
-pub fn engaging_at(log: &Log, time: f64) -> bool {
-    held(&log.engaging, time) == Some(1)
+/// Whether type 41 says that FSD could be engaged. Change-only, so it holds.
+pub fn available_at(log: &Log, time: f64) -> bool {
+    log.available.index_at(time).is_some_and(|i| *log.available.value(i) == 1)
 }
 
 #[cfg(test)]
@@ -176,7 +154,7 @@ mod tests {
         Log {
             engaged: stream(&[(0.0, 0), (42.9, 1), (69.95, 0), (78.99, 1)]),
             interventions: stream(&[(0.0, 11), (69.91, 12)]),
-            engaging: stream(&[(0.0, 0), (10.9, 1), (13.9, 0), (75.9, 1), (78.97, 0)]),
+            available: stream(&[(0.0, 0), (10.9, 1), (13.9, 0), (75.9, 1), (78.97, 0)]),
             motion: stream(&[m(60.0, None), m(66.8, Some(Indicator::Right)), m(69.4, None), m(70.0, None)]),
             speed: stream(&[(69.9, 41.0)]),
             duration: 100.0,
@@ -200,18 +178,15 @@ mod tests {
     #[test]
     fn uncorroborated_disengagement_is_neutral() {
         let mut log = log();
-        log.interventions = Stream::default();
+        log.interventions = Default::default();
         let ap = autopilot(&log);
         assert_eq!(ap.takeover_at(70.).unwrap().describe(), "FSD disengaged");
     }
 
     #[test]
-    fn keeps_a_pending_engagement_that_led_nowhere_as_an_attempt() {
+    fn availability_is_not_an_event() {
         let log = log();
-        let ap = autopilot(&log);
-        let attempts: Vec<f64> = ap.events.iter().filter(|e| e.kind == EngagementKind::Attempt).map(|e| e.time).collect();
-        assert_eq!(attempts, vec![10.9]);
-        assert!(engaging_at(&log, 12.0));
-        assert!(!engaging_at(&log, 20.0));
+        assert!(available_at(&log, 12.0) && !available_at(&log, 20.0) && !available_at(&log, -1.0));
+        assert_eq!(autopilot(&log).events.len(), 3);
     }
 }

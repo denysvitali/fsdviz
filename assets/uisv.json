@@ -89,7 +89,7 @@
   "31": { "0": "u32 Interventions", "1": "u32 Counter 1", "2": "u32 Counter 2" },
   "34": { "0": "[]f32 Scores 7×3", "1": "[]f32 Scores 7×3", "2": "[]f32 Scores 7×3", "3": "[]f32 Scores 7×4", "4": "u8", "5": "u8", "6": "u8" },
   "35": { "0": "empty Image quality issues" },
-  "41": { "0": "u8 Engagement", "1": "u8", "9": "empty", "12": "empty", "15": "f32*3", "26": "empty", "31": "u8" },
+  "41": { "0": "u8 FSD available", "1": "u8", "9": "empty", "12": "empty", "15": "f32*3", "26": "empty", "31": "u8" },
   "42": {
     "0": "@Selection Selected", "1": "[]u8 Available primary", "2": "[]u8 Available secondary",
     "3": "u8 Primary reason", "4": "u8 Secondary reason", "5": "u8 UI state", "6": "@History History request", "7": "@History Behavior request",
