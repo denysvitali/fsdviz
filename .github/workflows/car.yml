@@ -1,4 +1,4 @@
-# The build the car embeds (docs/car.md). Pushing a tag such as v1.2.0 releases it.
+# The build the car runs (docs/car.md). Pushing a tag such as v1.2.0 releases it to cars.
 name: Car build
 
 on:

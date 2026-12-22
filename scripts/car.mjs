@@ -7,7 +7,10 @@ import { gzipSync } from "node:zlib";
 import { build } from "vite";
 
 const out = "dist-car/files", archive = "dist-car/fsdviz-car.tar.gz";
-// The dashboard's own bundler hashes these names again, so keep them plain.
+// Bump with any breaking change to docs/car.md § Contract: a car only installs
+// releases of the contract its controller speaks.
+const CONTRACT = 1;
+// The dashboard and the controller open these files by name.
 const names = { entryFileNames: "viewer.js", chunkFileNames: "[name].js", assetFileNames: "[name][extname]" };
 await build({
   publicDir: false,
@@ -17,6 +20,7 @@ await build({
   },
   worker: { format: "es", rollupOptions: { output: { entryFileNames: "worker.js" } } },
 });
+writeFileSync(`${out}/contract`, `${CONTRACT}\n`);
 copyFileSync("viewer/pkg/fsd_viewer.d.ts", `${out}/fsd_viewer.d.ts`);
 writeFileSync(`${out}/viewer.d.ts`, `import type { mount } from "./fsd_viewer";
 export { LiveScene } from "./fsd_viewer";

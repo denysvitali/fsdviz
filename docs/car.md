@@ -1,6 +1,6 @@
 # Car build
 
-The car's controller embeds a released build of this viewer. It compiles none of it.
+The car's controller runs a released build of this viewer. It compiles none of it.
 
 ## Release
 
@@ -8,18 +8,19 @@ The car's controller embeds a released build of this viewer. It compiles none of
 git tag v1.2.0 && git push origin v1.2.0
 ```
 
-[`car.yml`](../.github/workflows/car.yml) tests, builds and publishes `fsdviz-car.tar.gz` with its SHA-256. The controller pins both, so a release reaches no car until it is pinned there. Never replace a published file.
+[`car.yml`](../.github/workflows/car.yml) tests, builds and publishes `fsdviz-car.tar.gz` with its SHA-256. Within the hour the controller's CI signs the latest release and offers it to cars, whose owner installs it from the dashboard. So a tag ships: test it first, and never replace a published file.
 
 Locally: `mise exec -- npm run wasm && mise exec -- npm run build:car` writes `dist-car/`.
 
 ## Contents
 
 - `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js`, and the traffic models (`sedan.glb`, …) — an ES module for a dashboard. It finds all but the first four through `import.meta.url`.
+- `contract` — the version of the contract below. `CONTRACT` in [`car.mjs`](../scripts/car.mjs).
 - `fsd-apviz.gz` — the native renderer, Linux x86-64, glibc and EGL.
 
 ## Contract
 
-Change these together with the controller.
+Change these together with the controller. Cars run any release of their contract, so additions must be optional. For a breaking change, raise `CONTRACT`: cars get that release only after a controller update.
 
 - `start()` loads the viewer and resolves to `mount(element, options)`. Pass `firmware: true` for the car's models, `{ name, follow }` for a recording, and `apiBase` and `token` for the API.
 - `LiveScene` draws the live feed. `set_night(night)` switches its look while it runs.

@@ -15,7 +15,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 
 - `viewer/` — Rust crate: `log` (decoding), `analysis`, `scenery` (map tiles), `render` (wgpu), `ui` (Leptos). `--features native` builds the car's `fsd-apviz`.
 - `src/` — the web page around it. `scripts/` — wasm build, generators, screenshots.
-- `scripts/car.mjs` — the build the car embeds, released by pushing a `v*` tag (docs/car.md).
+- `scripts/car.mjs` — the build the car runs. Pushing a `v*` tag releases it to cars (docs/car.md).
 - `assets/models`, `public/examples` — generated: `npm run models`, `npm run demo`.
 - `docs/` — start at `docs/viewer.md`.
 
@@ -25,4 +25,4 @@ Public website, and the viewer the car uses. Everything committed or built here 
 - `mise exec -- npm run wasm && mise exec -- npm test && mise exec -- npm run build`.
 - Look at rendering changes with `scripts/replay-frames.mjs` (docs/viewer.md § Screenshots).
 - The wasm-bindgen versions in `mise.toml` and `viewer/Cargo.toml` must match.
-- `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are used by the car's host. Change both sides together.
+- `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are the car contract. After a breaking change raise `CONTRACT` in `scripts/car.mjs` (docs/car.md).
