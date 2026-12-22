@@ -2,6 +2,8 @@
 
 Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a WebGL2 fallback.
 
+**[Open it](https://denysvitali.github.io/fsdviz/)**
+
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.
 - **Try it** — the Zurich demo is a simulated drive. Nobody recorded it.
 - **Your car** — a generic model by default. **Layers → Car** takes your own `.glb`.
@@ -16,7 +18,7 @@ mise exec -- npm run wasm
 mise exec -- npm run dev
 ```
 
-Pushes to `main` publish the site to GitHub Pages (**Settings → Pages → Source: GitHub Actions**).
+Pushes to `main` publish the site to GitHub Pages.
 
 ## Read more
 
