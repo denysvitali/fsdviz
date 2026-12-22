@@ -35,6 +35,8 @@ mise exec -- npm run dev
 
 ## Screenshots
 
+[Open visual bugs and synthetic replay tests](../TODO.md)
+
 - Requires `npx playwright install chromium-headless-shell`, and the site served by `npm run preview`.
 - Timestamps accept fractional seconds. Use `--shots=3` to check for drift at each paused timestamp. Repeats wait 700 ms between captures and add a numbered suffix.
 - Set the Hybrid slider with `--hybrid --imagery=50` (0–100).

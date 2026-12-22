@@ -1,3 +1,5 @@
+mod replay_cases;
+
 use super::super::frame::encode;
 use super::super::block::MAGIC;
 use super::super::table::build::{finish, Tab};
