@@ -48,6 +48,12 @@ impl LiveScene {
         self.scene.set_car_state(state, &mut self.clock);
     }
 
+    /// Switches between the day and night look, which shows on the next draw.
+    pub fn set_night(&mut self, night: bool) {
+        self.scene.set_night(night);
+        self.clock.redraw();
+    }
+
     pub fn reset_camera(&mut self) {
         self.scene.live_camera(self.scene.state & 128 != 0, (0., 0.), 1., true);
         self.clock.redraw();
