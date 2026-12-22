@@ -22,6 +22,19 @@ mise exec -- npm run dev
 - Browser preference — hardware WebGPU, WebGL2, software WebGPU.
 - Car gestures and Park return — [`render/touch.rs`](../viewer/src/render/touch.rs), shared by the AP pane and browser (`attach_car`).
 
+## Street View comparison
+
+Open the printed [Google Maps link](https://developers.google.com/maps/documentation/urls/get-started) to compare the start of the synthetic Zurich demo with nearby imagery. Heading is clockwise from north. Google may snap to another road.
+
+```sh
+go run scripts/streetview.go -at 47.36607,8.533636 -heading 62
+go run scripts/streetview.go -pano "$PANO" -html > /tmp/streetview.html
+go run scripts/streetview.go -pano "$PANO" -x 0 -y 0 -zoom 2 -tile /tmp/tile.jpg
+go test scripts/streetview*.go
+```
+
+Set `PANO` to the `panoid` from a Street View tile URL. Open the HTML locally for a raw tile grid. Click any tile to view it directly. Camera flags apply only to Maps links. The undocumented tile endpoint can return 403 even for a working panorama. No API key is used. Keep imagery and generated pages outside the repo.
+
 ## Replay timing
 
 - WebGPU replay waits asynchronously for each submitted frame before preparing another. If a completion never arrives, [replay switches to WebGL2](replay.md#check-playback-performance) on a fresh canvas. It keeps the decoded drive.
