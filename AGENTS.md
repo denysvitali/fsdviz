@@ -15,7 +15,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 
 - `viewer/` — Rust crate: `log` (decoding), `analysis`, `scenery` (map tiles), `render` (wgpu), `ui` (Leptos). `--features native` builds the car's `fsd-apviz`.
 - `src/` — the web page around it. `scripts/` — wasm build, generators, screenshots.
-- `scripts/car.mjs` — the build the car runs. Pushing a `v*` tag releases it to cars (docs/car.md).
+- `scripts/car.mjs` — the build the car runs. Pushes to `main` produce a `car` artifact. A `v*` tag releases it to cars (docs/car.md).
 - `assets/models`, `public/examples` — generated: `npm run models`, `npm run demo`.
 - `docs/` — start at `docs/viewer.md`.
 

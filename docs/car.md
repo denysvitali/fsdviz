@@ -2,6 +2,10 @@
 
 The car's controller runs a released build of this viewer. It compiles none of it.
 
+## Rolling builds
+
+Each push to `main` builds its tip commit. Download the `car` artifact from the corresponding [Car build run](https://github.com/denysvitali/fsdviz/actions/workflows/car.yml?query=branch%3Amain) within five days. It contains `fsdviz-car.tar.gz`. Rolling builds stay in GitHub Actions and never trigger a car update.
+
 ## Release
 
 ```sh
