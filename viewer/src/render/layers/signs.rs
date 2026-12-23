@@ -151,13 +151,16 @@ pub use gpu::Signs;
 mod gpu {
     use super::*;
     use crate::analysis::landmark_hold::held_in;
-    use crate::analysis::signs::{is_marking, is_plate, SIGN_RADIUS};
+    use crate::analysis::markings::Paint;
+    use crate::analysis::road_paint::at_time;
+    use crate::analysis::signs::{is_marking, is_plate, BICYCLE, SIGN_RADIUS};
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::glb::Part;
-    use crate::render::layers::markings::{marking, marking_classes};
+    use crate::render::layers::markings::{marking, marking_classes, INK};
     use crate::render::layers::parking::ParkingPaint;
     use crate::render::layers::plates::{plate, plate_classes};
     use crate::render::layers::traffic_mesh::{matte, set_instances};
+    use crate::render::light::linear;
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::{GpuModel, Uploader};
     use crate::render::renderer::{ModelId, Renderer};
@@ -204,6 +207,12 @@ mod gpu {
         }
     }
 
+    /// Paint as bright as the lines, which glow a little to stay legible
+    /// (paint.wgsl).
+    fn glow(color: u32) -> [f32; 4] {
+        (linear(color) * 2.1).extend(1.).to_array()
+    }
+
     /// Instances for every model in `ids` from (key, transform) pairs.
     fn by_key<K: PartialEq + Copy>(r: &mut Renderer, ids: &[(K, ModelId)], parts: &[(K, Mat4)]) {
         for &(key, id) in ids {
@@ -222,11 +231,12 @@ mod gpu {
                 let up = r.uploader();
                 let steel = MaterialParams { metallic: 0.56, roughness: 0.48, env: 1.0, ..Default::default() };
                 let paint = matte(0.82);
+                let road = MaterialParams { base: glow(INK), ..paint.clone() };
                 let mut add = |m: Mesh, p: &MaterialParams| r.add_model(m.upload(&up, p.clone(), p.clone()));
                 let pole = add(pole(), &steel);
                 let backs = SHAPES.map(|s| (s, add(back(s), &steel))).to_vec();
                 let plates = plate_classes().map(|k| (k, add(plate(k), &paint))).collect();
-                let markings = marking_classes().map(|k| (k, add(marking(k), &paint))).collect();
+                let markings = marking_classes().map(|k| (k, add(marking(k), &road))).collect();
                 let faces = SHAPES.map(|s| (s, r.add_model(face(&up, s)))).to_vec();
                 Models { pole, faces, backs, plates, markings }
             });
@@ -244,7 +254,15 @@ mod gpu {
             set_instances(r, models.pole, &poles);
             by_key(r, &models.backs, &parts.backs);
             by_key(r, &models.plates, &parts.plates);
-            by_key(r, &models.markings, &parts.markings);
+            // The map's ground would cover them. A photo has its own.
+            let lift = Mat4::from_translation(Vec3::Y * if r.display_mode.uses_map() { 0.025 } else { 0. });
+            for (_, at) in &mut parts.markings { *at = lift * *at; }
+            let yellow = at_time(&f.log.route, f.time).yellow_cycle_lanes;
+            for &(kind, id) in &models.markings {
+                let tint = if yellow && kind == BICYCLE { glow(Paint::Yellow.hex()) } else { [0.; 4] };
+                let mine: Vec<Instance> = parts.markings.iter().filter(|p| p.0 == kind).map(|p| Instance { tint, ..Instance::new(p.1) }).collect();
+                set_instances(r, id, &mine);
+            }
             for &(shape, id) in &models.faces {
                 let faces: Vec<_> = parts.faces.iter().filter(|f| f.0 == shape).map(|&(_, style, limit, at)| {
                     let mut sign = Instance::new(at);

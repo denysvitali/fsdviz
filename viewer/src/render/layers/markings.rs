@@ -6,7 +6,7 @@
 //! the reported heading).
 use super::lettering::{polyline, stroke, text};
 use super::traffic_mesh::{hex, Ink, Mesh};
-use crate::analysis::signs::{is_marking, ARROW_SIZE};
+use crate::analysis::signs::{is_marking, ARROW_SIZE, BICYCLE};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::PI;
 
@@ -15,7 +15,8 @@ pub fn marking_classes() -> impl Iterator<Item = u8> {
     (0..=101).filter(|&k| is_marking(k))
 }
 
-const INK: u32 = 0xe5e3d9;
+/// The colour of road paint is up to the instance or the material.
+pub const INK: u32 = 0xe5e3d9;
 
 /// signs.ts's arrow paths in canvas pixels (256 × 512, the head toward
 /// the top = ahead): the straight arrow and the bent right arm.
@@ -85,7 +86,7 @@ fn paint_arrow(m: &mut Mesh, base: Mat4, kind: u8) {
     let Some([forward, left, right, u]) = arrow_parts(kind) else { return };
     let (w, l) = (ARROW_SIZE[0] as f32, ARROW_SIZE[1] as f32);
     let flat = base * Mat4::from_rotation_x(-PI / 2.0);
-    let ink = hex(INK);
+    let ink = Ink::Paint;
     // A lone turn arm is shifted onto the centre line.
     let alone = !forward && !u && (left != right);
     let shift = if alone { [-47.0, -80.0] } else { [0.0; 2] };
@@ -145,7 +146,7 @@ pub fn marking(kind: u8) -> Mesh {
     let mut m = Mesh::new();
     // Draw in the XY plane (Y = ahead), then lay it flat.
     let at = Mat4::from_rotation_x(-PI / 2.0);
-    let ink = hex(INK);
+    let ink = Ink::Paint;
     let v = Vec2::new;
     match kind {
         // UNKNOWN: a thin outline where an unclassified marking was seen.
@@ -179,7 +180,7 @@ pub fn marking(kind: u8) -> Mesh {
             }
         }
         // A bicycle in side view, stretched along the lane.
-        63 => {
+        BICYCLE => {
             let at = at * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0));
             for x in [-0.5f32, 0.5] {
                 m.ring(at * Mat4::from_translation(Vec3::new(x, -0.4, 0.0)), 0.28, 0.34, 24, ink);

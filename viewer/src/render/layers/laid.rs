@@ -14,10 +14,11 @@ use crate::analysis::lane_fit::{lines, moved, turned, Curve, Look, Node};
 use crate::analysis::lane_history::{Fitted, LaneHistory};
 use crate::analysis::lane_strokes::{paint, Setting};
 use crate::analysis::line_class::ShortDashes;
-use crate::analysis::markings::{Line, Stroke, Style};
+use crate::analysis::markings::{line_style, Line, Stroke, Style};
 use crate::analysis::pose::{drive_poses, relative, with_poses, PoseSample};
 use crate::analysis::road_paint::PaintRules;
 use crate::analysis::route::{Pose, Timed};
+use crate::analysis::signs::BICYCLE;
 use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COUNT};
 use crate::analysis::world::{Kind, Section, World, DRIVEN_HALF_WIDTH};
 use crate::log::model::Log;
@@ -221,11 +222,105 @@ struct Laying {
 }
 
 impl Band {
+    /// Which curves are the lines of cycle lanes.
+    fn cycling(&self, marked: &[CycleLine]) -> Vec<bool> {
+        let close = |c: &Curve, p: [f64; 2]| c.iter().filter(|n| n.alpha > 0.4)
+            .map(|n| (n.p[0] - p[0]).hypot(n.p[1] - p[1])).fold(f64::INFINITY, f64::min);
+        // Its place beside the path in this band.
+        let here = |c: &Curve| {
+            let n = c.iter().filter(|n| n.alpha > 0.4).min_by(|a, b| a.p[1].abs().total_cmp(&b.p[1].abs())).filter(|n| n.p[1].abs() < 0.5 * BAND)?;
+            Some(self.track.locate(to_plane(&self.origin, n.p)))
+        };
+        let curves = &self.fit.curves;
+        curves.iter().map(|c| marked.iter().any(|line| {
+            if close(c, to_scene(&self.origin, line.at)) > 0.6 { return false; }
+            // Before it parts from the centre line it is the centre line.
+            !line.outer || here(c).is_some_and(|own| curves.iter().filter_map(here).any(|q| q.right == own.right && q.off < own.off - 0.2))
+        })).collect()
+    }
+
     /// The band a crossing lies in.
     fn owns(&self, c: &Crossing, owner: impl Fn(f64) -> i64) -> i64 {
         let (a, b) = (c.bars[0], c.bars[c.bars.len() - 1]);
         owner(self.track.station(to_plane(&self.origin, [(a.x + b.x) / 2.0, (a.z + b.z) / 2.0])))
     }
+}
+
+/// Poses every few metres of a stretch, however long the car stood there.
+fn marks<P: Pose>(run: &[P], stretch: std::ops::Range<f64>) -> impl Iterator<Item = usize> + '_ {
+    let count = ((stretch.end - stretch.start) / EVERY) as i32;
+    (0..count).map(move |i| run.partition_point(|p| p.meters() < stretch.start + f64::from(i) * EVERY)).filter(|&i| i > 0 && i < run.len())
+}
+
+/// The bicycles painted along `run`, in the pose plane. Seen from a single
+/// place is not enough.
+fn bicycles<P: Pose>(log: &Log, run: &[P], marks: impl Iterator<Item = usize>) -> Vec<[f64; 2]> {
+    let mut found: Vec<([f64; 2], f64, u32)> = vec![];
+    for i in marks {
+        let p = &run[i];
+        let Some(packet) = log.landmarks.index_at(p.time()).filter(|&k| p.time() - log.landmarks.time(k) < 0.3) else { continue };
+        let (s, c) = p.heading().sin_cos();
+        for item in log.landmarks.items(packet).iter().filter(|m| m.kind == BICYCLE && m.x.abs() < 30.) {
+            let (x, y) = (f64::from(item.x), f64::from(item.y));
+            let at = [p.east() + x * c - y * s, p.north() + x * s + y * c];
+            // Reports from afar are the least exact.
+            let weight = 1. / (1. + (x / 8.).powi(2));
+            match found.iter_mut().find(|(q, ..)| (at[0] - q[0]).hypot(at[1] - q[1]) < 3.) {
+                Some((q, sum, n)) => {
+                    *sum += weight;
+                    for k in 0..2 { q[k] += (at[k] - q[k]) * weight / *sum; }
+                    *n += 1;
+                }
+                None => found.push((at, weight, 1)),
+            }
+        }
+    }
+    found.into_iter().filter(|f| f.2 >= 3).map(|f| f.0).collect()
+}
+
+/// The line of a cycle lane abreast of a painted bicycle, in the pose plane.
+struct CycleLine {
+    at: [f64; 2],
+    /// Beyond the road's centre line.
+    outer: bool,
+}
+
+/// Which line divides the lane with a bicycle at `there` from the traffic,
+/// by what was traced beside it while the car went past. To the right that
+/// is the last line before the bicycle. To the left the centre line comes
+/// first, which stays white.
+fn cycle_line<P: Pose>(log: &Log, run: &[P], track: &Track, there: [f64; 2]) -> Option<CycleLine> {
+    const ABREAST: f64 = 16.0;
+    let own = track.locate(there);
+    let long = own.along[0].hypot(own.along[1]).max(1e-9);
+    let (along, side) = (own.along.map(|v| v / long), if own.right { -1. } else { 1. });
+    // Distance of each point beyond the path, on the bicycle's side.
+    let mut offs = vec![];
+    let mut seen = 0;
+    for i in marks(run, own.at - ABREAST..own.at + ABREAST) {
+        let p = &run[i];
+        let Some(packet) = log.points.packets.index_at(p.time()) else { continue };
+        seen += 1;
+        let (s, c) = p.heading().sin_cos();
+        for g in log.points.packets.items(packet).iter().filter(|g| line_style(g.kind).is_some()) {
+            for q in log.points.points(g) {
+                let (x, y) = (f64::from(q.x) * 0.01, f64::from(q.y) * 0.01);
+                let d = [p.east() + x * c - y * s - there[0], p.north() + x * s + y * c - there[1]];
+                if (d[0] * along[0] + d[1] * along[1]).abs() > 1. { continue; }
+                let off = own.off + side * (along[0] * d[1] - along[1] * d[0]);
+                if (0.2..own.off + 2.).contains(&off) { offs.push(off); }
+            }
+        }
+    }
+    offs.sort_by(f64::total_cmp);
+    // About six points of a line per packet. Strays are fewer.
+    let lines: Vec<f64> = offs.chunk_by(|a, b| b - a < 0.12).filter(|l| l.len() > 2 * seen).map(|l| l[l.len() / 2]).collect();
+    let inside = lines.partition_point(|&l| l < own.off);
+    let near = |k: usize| lines.get(k).copied().filter(|l| (0.3..1.9).contains(&(l - own.off).abs()));
+    let before = inside.checked_sub(1).and_then(near);
+    let off = if own.right || inside > 1 { before } else { near(inside).or(before) }?;
+    let d = side * (off - own.off);
+    Some(CycleLine { at: [there[0] - along[1] * d, there[1] + along[0] * d], outer: !own.right && lines[0] < off })
 }
 
 /// Poses `first..=last` without a gap.
@@ -546,13 +641,21 @@ impl Laid {
             }
             out
         }).collect();
+        let cycling = self.rules.yellow_cycle_lanes;
+        let mut early = cycling && self.span.is_some_and(|s| all_poses!(log, route => route[s.last].meters()) < band.origin.meters + KNOWN);
+        let bikes = self.span.filter(|_| cycling).map_or(vec![], |span| all_poses!(log, route => {
+            let run = &route[span.first..=span.last];
+            let seen = bicycles(log, run, marks(run, band.origin.meters - KNOWN..band.origin.meters + KNOWN));
+            seen.into_iter().filter_map(|p| cycle_line(log, run, &band.track, p)).collect()
+        }));
+        let mut cyclists = band.cycling(&bikes);
         if let [Some((left, a)), Some((right, b))] = &sides {
             let through: Vec<_> = curves.iter().filter(|c| c.iter().filter(|n| n.alpha >= 0.5).count() >= 11).collect();
             if (1..=12).contains(&through.len()) {
                 let drop: Vec<_> = curves.iter().enumerate().filter_map(|(i, c)|
                     spur(c, &through, [(&left.fit, a), (&right.fit, b)]).then_some(i)
                 ).collect();
-                for i in drop.into_iter().rev() { curves.remove(i); }
+                for i in drop.into_iter().rev() { curves.remove(i); cyclists.remove(i); }
             }
         }
         // The crossings of either neighbour in this band's frame.
@@ -598,21 +701,14 @@ impl Laid {
         let mut width = kerb::NARROW;
         if let Some(area) = area { band.reach(&curves, area, &mut width); }
         let here = band.origin.meters;
-        let mut early = false;
         // Behind and ahead on their own: a cycle lane starts and ends.
-        let dashes = area.filter(|_| self.rules.yellow_cycle_lanes && !motorway).zip(self.span).map(|(_, span)| {
-            all_poses!(log, route => {
-                let run = &route[span.first..=span.last];
-                early = run[run.len() - 1].meters() < here + KNOWN;
-                [here - KNOWN..here + HINDSIGHT, here - HINDSIGHT..here + KNOWN].map(|stretch| {
-                    // However long the car stood somewhere.
-                    let marks = (0..((stretch.end - stretch.start) / EVERY) as i32).map(|i| stretch.start + f64::from(i) * EVERY);
-                    let at = marks.map(|m| run.partition_point(|p| p.meters() < m)).filter(|&i| i > 0 && i < run.len());
-                    ShortDashes::new(&log.points, at.filter_map(|i| log.points.packets.index_at(run[i].time())))
-                })
-            })
-        });
-        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]) };
+        let dashes = area.filter(|_| cycling && !motorway).zip(self.span).map(|(_, span)| all_poses!(log, route => {
+            let run = &route[span.first..=span.last];
+            [here - KNOWN..here + HINDSIGHT, here - HINDSIGHT..here + KNOWN].map(|stretch|
+                ShortDashes::new(&log.points, marks(run, stretch).filter_map(|i| log.points.packets.index_at(run[i].time()))))
+        }));
+        if motorway { early = false; cyclists.fill(false); }
+        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists };
         let mut strokes = paint(&curves, &setting);
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
         Laying { joined, pending_area, early, width, strokes, stripes, doubtful }
@@ -819,6 +915,38 @@ mod tests {
         for s in &left { assert!(((s[3] - s[1]) / (s[2] - s[0])).abs() < 0.09, "{s:?}"); }
         // One line all along: pieces that overlap agree.
         for w in left.windows(2) { assert!((w[1][1] - w[0][1]).abs() < 0.12, "{w:?}"); }
+    }
+
+    #[test]
+    fn a_painted_bicycle_colours_the_line_between_it_and_the_traffic() {
+        use crate::analysis::markings::Paint;
+        // Yellow lines, by their distance to the left, with a bicycle
+        // painted there halfway.
+        let yellow = |bicycle: f32, extra: Option<f64>| {
+            let mut log = drive();
+            if let Some(left) = extra { line(&mut log, [70., left], [150., left]); }
+            for i in 0..log.poses.len() {
+                let (time, x) = (log.poses[i].time(), 100. - log.poses[i].meters() as f32);
+                log.landmarks.stage(crate::log::Landmark { kind: BICYCLE, x, y: bicycle, dimensions: [0.; 3], height: 0., yaw: 0., value: 0 }).unwrap();
+                log.landmarks.commit(time, ());
+            }
+            let pose = at(&log, 6.);
+            let mut laid = Laid::default();
+            let rules = PaintRules { yellow_cycle_lanes: true, ..Default::default() };
+            while laid.advance(&log, &pose, rules) == Some(true) {}
+            let (origin, strokes, _) = laid.paint(&pose).unwrap();
+            let mut at: Vec<_> = strokes.iter().filter(|s| s.paint == Paint::Yellow && s.alpha[0] > 0.5)
+                .map(|s| (to_plane(&origin, s.a)[1] * 10.).round() / 10.).collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup();
+            at
+        };
+        assert_eq!(yellow(-2.8, None), [-1.8]);
+        // Beyond the centre line, which stays white.
+        assert_eq!(yellow(3., Some(4.2)), [4.2]);
+        // With nothing beyond it, the line before it is the cycle lane's.
+        assert_eq!(yellow(3., None), [1.8]);
+        assert!(yellow(12., None).is_empty());
     }
 
     #[test]

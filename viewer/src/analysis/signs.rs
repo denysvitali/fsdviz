@@ -8,6 +8,8 @@ use crate::log::model::Landmark;
 
 /// Speed sign class (value = the limit).
 pub const SPEED_SIGN: u8 = 68;
+/// A painted bicycle.
+pub const BICYCLE: u8 = 63;
 /// Painted arrow plane, metres (width across, length along the lane).
 pub const ARROW_SIZE: [f64; 2] = [1.8, 4.35];
 /// Sign face radius (the steel back disc is 0.39 m, 5.5 cm thick).

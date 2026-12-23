@@ -7,6 +7,7 @@ use super::road_paint::PaintRules;
 
 /// Drawn wider than the 12-15 cm of real paint so it still reads on a phone.
 const WIDEN: f64 = 1.25;
+const SOLID: Style = Style { dash: 0.0, ..CYCLE_LINE };
 /// The shortest dash worth painting.
 const STUB: f64 = 0.7;
 
@@ -35,6 +36,8 @@ pub struct Setting<'a> {
     pub area: Option<&'a [u8]>,
     /// The lines seen in short dashes, on any stretch around.
     pub dashes: &'a [ShortDashes],
+    /// Per curve, whether painted bicycles show that it is a cycle lane's.
+    pub bicycles: &'a [bool],
 }
 
 #[derive(Clone, Copy)]
@@ -51,8 +54,8 @@ pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
     for (curve, bike) in curves.iter().zip(bikes) {
         let look = |i: usize| {
             let Look { style, yellow } = curve[i].look;
-            if bike {
-                (CYCLE_LINE, true)
+            if let Some(broken) = bike {
+                (if broken { CYCLE_LINE } else { SOLID }, true)
             } else if set.motorway && style.dash == 3.0 && style.gap == 6.0 {
                 (Style { dash: 6.0, gap: 12.0, width: 0.15 }, yellow && set.rules.yellow_lines)
             } else {
@@ -131,10 +134,10 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
     }
 }
 
-/// Vote only where this band draws paint. The rest of a curve can
-/// extend past the kerb raster or across a completely different street.
-fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
-    let Some(area) = set.area.filter(|_| !set.dashes.is_empty()) else { return vec![false; curves.len()] };
+/// Which curves are the line of a cycle lane, and whether it is broken. Vote
+/// only where this band draws paint. The rest of a curve can extend past the
+/// kerb raster or across a completely different street.
+fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<Option<bool>> {
     let mut segments = vec![];
     let ranges: Vec<_> = curves.iter().map(|c| {
         let start = segments.len();
@@ -143,11 +146,15 @@ fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
         }));
         start..segments.len()
     }).collect();
-    let flags = fitted_cycle_lanes(&segments, area);
-    ranges.into_iter().map(|range| {
+    let area = set.area.filter(|_| !set.dashes.is_empty());
+    let flags = area.map_or_else(|| vec![0; segments.len()], |area| fitted_cycle_lanes(&segments, area));
+    ranges.into_iter().enumerate().map(|(i, range)| {
         let (own, line) = (&flags[range.clone()], &segments[range]);
-        let left = || -line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64;
-        own.len() >= 3 && own.iter().filter(|&&f| f != 0).count() * 2 > own.len() && set.dashes.iter().any(|d| d.at(left()))
+        if own.len() < 3 { return None; }
+        let left = -line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64;
+        let broken = set.dashes.iter().any(|d| d.at(left));
+        let strip = own.iter().filter(|&&f| f != 0).count() * 2 > own.len();
+        (strip && broken || set.bicycles.get(i) == Some(&true)).then_some(broken)
     }).collect()
 }
 
@@ -162,7 +169,7 @@ mod tests {
     }
 
     fn set(meters: f64) -> Setting<'static> {
-        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[] }
+        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[], bicycles: &[] }
     }
 
     /// Paint start and end along the road, in ground coordinates.
@@ -220,7 +227,7 @@ mod tests {
         setting.rules.yellow_cycle_lanes = true;
         setting.area = Some(&area);
         let curves = [c, line(6., 13, -1.8, DASHED)];
-        for (seen, bikes) in [(12, [false; 2]), (11, [true, false])] {
+        for (seen, bikes) in [(12, [None; 2]), (11, [Some(true), None])] {
             let mut points = BevPoints::default();
             for (kind, y) in [(12, -150), (12, -150), (seen, -150), (11, 180)] {
                 let start = points.points.len() as u32;
@@ -230,6 +237,10 @@ mod tests {
             points.packets.commit(0., ());
             let dashes = [ShortDashes::new(&points, 0..1)];
             assert_eq!(bike_runs(&curves, &Setting { dashes: &dashes, ..setting }), bikes);
+            // A painted bicycle settles it, whatever the line looks like.
+            let bicycles = Setting { dashes: &dashes, bicycles: &[false, true], ..setting };
+            assert_eq!(bike_runs(&curves, &bicycles), [bikes[0], Some(true)]);
+            assert_eq!(bike_runs(&curves, &Setting { bicycles: &[true, false], ..setting }), [Some(false), None]);
         }
     }
 
