@@ -497,7 +497,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     relax(&mut line, looped, |i| held[i]);
     // Without returns the drivable area is a guess, however crisp. The map's
     // edge is better, and the way over to it takes a few metres.
-    let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([c[0] * h], 1.)).collect();
+    let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([step(c[0] * h, 0.1, 0.4)], 1.)).collect();
     let clear = along(&clear, looped, 8, 0.);
     let normal = normals(&line, looped);
     let centre = SIZE as f32 * CELL * 0.5;
@@ -521,10 +521,8 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     }
     let refuge = island(&line).is_some_and(|area| (0. ..REFUGE).contains(&area));
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
-        .map(|((k, p), ([sure], _))| {
-            let clear = step(*sure, 0.1, 0.4);
-            Lip { at: p - centre, height: if clear < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure, face: Face::Wall }
-        }).collect();
+        .map(|((k, p), &([sure], _))| Lip { at: p - centre, height: if sure < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * sure, sure, face: Face::Wall })
+        .collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
         let mut row = Spread::over(0.4, BACK);
@@ -541,7 +539,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let line: Vec<_> = line.iter().zip(&normal).zip(&mean).map(|((p, out), ([d], _))| *p + *out * *d).collect();
     let face = rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, Rise { height: h, count, .. })| {
         // A fence of posts returns less than the kerb in front of it.
-        let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], 0.25, 0.5)) * step(lip[i].sure, 0.1, 0.4);
+        let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], 0.25, 0.5)) * lip[i].sure;
         Lip { at: line[i] - centre, height: h * there, kerb: 0., sure: lip[i].sure, face: Face::Wall }
     }).collect();
     [lip, face]

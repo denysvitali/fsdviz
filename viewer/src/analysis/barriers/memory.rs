@@ -31,7 +31,9 @@ const STEP: f64 = 1.;
 const TURN: f64 = 0.1;
 /// Scans are used this far out, metres. Their errors grow with distance: at
 /// `NEAR` one counts half as much as alongside, a return at `FAR`.
+/// They fade over the last `FADE`, or their rims would show as rings.
 const REACH: f32 = 28.;
+const FADE: f32 = 6.;
 const NEAR: f32 = 12.;
 const FAR: f32 = 16.;
 /// Seconds over which new knowledge replaces old: one scan interval. It
@@ -182,7 +184,7 @@ impl Evidence {
                 let (u, v) = (COL as f32 - scale * d.dot(left), ROW as f32 - scale * d.dot(ahead));
                 if !(1.0..(WIDTH - 2) as f32).contains(&u) || !(1.0..(HEIGHT - 2) as f32).contains(&v) { continue; }
                 let i = y * SIZE + x;
-                let mut weight = 1. / (1. + (r2 / (NEAR * NEAR)).powi(2));
+                let mut weight = ((REACH - r2.sqrt()) / FADE).min(1.) / (1. + (r2 / (NEAR * NEAR)).powi(2));
                 let mut value = 0.;
                 match covered[i] {
                     3 => weight = 2.,
