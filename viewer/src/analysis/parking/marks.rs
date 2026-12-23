@@ -159,13 +159,13 @@ impl Mark {
     }
 
     /// Whether `new` marks leave out paint that the scans still show, there or
-    /// smeared up to 30 cm to the side.
-    fn lost(&self, new: &[Self], field: &Field) -> bool {
+    /// smeared up to 30 cm to the side. Paint may have moved by `reach`.
+    fn lost(&self, new: &[Self], field: &Field, reach: f32) -> bool {
         let trail = self.trail();
         let (mut gone, mut ink) = (0, 0.);
         for (i, &p) in trail.iter().enumerate() {
             // The gaps of a line now read as dashes are not lost paint.
-            if new.iter().any(|m| if let Mark::Line(l, _) = m { l.off(p) } else { m.distance(p) } <= 0.35) { continue; }
+            if new.iter().any(|m| if let Mark::Line(l, _) = m { l.off(p) } else { m.distance(p) } <= reach) { continue; }
             let side = match self {
                 Mark::Line(..) => (trail[(i + 1).min(trail.len() - 1)] - trail[i.saturating_sub(1)]).normalize_or_zero().perp(),
                 _ => Vec2::ZERO,
@@ -545,8 +545,13 @@ impl Marks {
             let (old, now) = (h.mark.strength(), mark.strength());
             // Dashes that a closer scan resolves were never a solid line.
             let resolved = matches!((&h.mark, &mark), (Mark::Line(a, _), Mark::Line(b, _)) if a.ink.len() < 3 && b.ink.len() > 2);
-            let lost = h.mark.lost(&new, &field);
-            let needed = if h.hits < SETTLED || !same || view > 1.25 * h.view && !lost { 2 }
+            // From afar a line can lie half a metre off.
+            let clearer = view > 1.25 * h.view;
+            let lost = h.mark.lost(&new, &field, if clearer { 0.7 } else { 0.35 });
+            // The whole of what was known in part needs no second opinion.
+            let whole = same && !lost && view >= h.view && now > 1.3 * old && h.mark.within(&mark) > 0.9;
+            let needed = if whole { 1 }
+                else if h.hits < SETTLED || !same || clearer && !lost { 2 }
                 else if mark.figure() && now < old || lost { u32::MAX }
                 else if resolved || now > 1.05 * old { 3 }
                 else { 6 };
@@ -572,7 +577,7 @@ impl Marks {
         // So does one that the scans keep reading as something else.
         let replaced: Vec<bool> = self.held.iter().map(|a| {
             let trail = a.mark.trail();
-            let other = |p: &&Vec2| self.held.iter().any(|b| b.missed == 0 && b.hits >= SHOWN && b.mark.distance(**p) < 0.35);
+            let other = |p: &&Vec2| self.held.iter().any(|b| b.missed == 0 && b.hits >= SHOWN && b.mark.distance(**p) < 0.5);
             a.missed >= 3 && trail.iter().filter(other).count() * 5 > trail.len() * 4
         }).collect();
         let mut i = 0;
