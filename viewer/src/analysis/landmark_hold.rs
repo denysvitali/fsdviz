@@ -10,6 +10,7 @@
 //! growing live log need no invalidation.
 use super::pose::{pose_at, relative, with_poses, PoseSample, Poses};
 use super::route::{route_index, Pose};
+use super::signs::{is_arrow, is_marking};
 use crate::log::model::{Landmark, Lists};
 
 /// How far back reports count, seconds.
@@ -23,6 +24,11 @@ pub const BEHIND: f64 = 30.0;
 /// several metres (a stop sign seen from 60 m projected 4–5 m apart).
 const MATCH: f64 = 2.0;
 const MATCH_PER_METRE: f64 = 0.1;
+/// Road paint of one class this close along (and across) its lane is one
+/// symbol, metres. The car corrects the place of a STOP by several metres
+/// while it creeps up to it, and only then tells which way an arrow points.
+/// Arrows in a row are painted twice as far apart.
+const PAINT: [f64; 2] = [7.0, 1.5];
 /// Most objects returned per frame.
 const MAX_HELD: usize = 512;
 
@@ -32,6 +38,14 @@ struct Seen {
     latest: f64,
     confirmed: bool,
     fresh: bool,
+}
+
+/// Whether two reports in one car frame can be the same symbol on the road.
+fn same_paint(a: &Landmark, [x, y]: [f32; 2], b: &Landmark) -> bool {
+    let (s, c) = f64::from(a.yaw).sin_cos();
+    let (x, y) = (f64::from(x - b.x), f64::from(y - b.y));
+    is_marking(a.kind) && (a.kind == b.kind || is_arrow(a.kind) && is_arrow(b.kind))
+        && (c * x + s * y).abs() < PAINT[0] && (c * y - s * x).abs() < PAINT[1]
 }
 
 impl Seen {
@@ -44,11 +58,14 @@ impl Seen {
         // Its position can also be corrected gradually as we approach.
         // Follow those corrections backwards by at most two matching
         // radii from the newest report. Only the newest report is drawn.
+        let dist = |x: f32, y: f32| f64::from(x - p.x).hypot(f64::from(y - p.y));
+        if same_paint(&self.item, self.previous, p) {
+            return Some(dist(self.previous[0], self.previous[1]));
+        }
         let marker = matches!(p.kind, 34 | 45) && matches!(self.item.kind, 34 | 45);
         if !marker && p.kind != self.item.kind {
             return None;
         }
-        let dist = |x: f32, y: f32| f64::from(x - p.x).hypot(f64::from(y - p.y));
         let mut d = dist(self.item.x, self.item.y);
         if marker && d < 2. * tolerance {
             d = d.min(dist(self.previous[0], self.previous[1]));
@@ -82,6 +99,10 @@ pub fn held<P: Pose>(stream: &Lists<Landmark>, route: &[P], time: f64, now: Opti
     let (Some(now), Some(ni)) = (now, route_index(route, time)) else {
         return seen.into_iter().map(|s| s.item).collect();
     };
+    // For a moment a packet lists paint both where it was thought to be and
+    // where it is, further on.
+    let latest_items: Vec<Landmark> = seen.iter().map(|s| s.item).collect();
+    seen.retain(|s| !latest_items.iter().any(|o| o.x > s.item.x && same_paint(&s.item, [s.item.x, s.item.y], o)));
     // The oldest pose index a report may come from: the last gap before
     // the playhead, or where the hold window ends.
     let mut floor = ni;
@@ -140,11 +161,12 @@ pub fn held<P: Pose>(stream: &Lists<Landmark>, route: &[P], time: f64, now: Opti
                 let p = reports[a].0;
                 let s = &mut seen[b];
                 s.previous = [p.x, p.y];
-                s.confirmed |= s.latest - t >= STEP && s.item.kind == p.kind;
+                s.confirmed |= s.latest - t >= STEP && (s.item.kind == p.kind || is_arrow(p.kind));
             }
         }
         for (a, &(p, _)) in reports.iter().enumerate() {
-            if !used_report[a] && seen.len() < MAX_HELD {
+            let known = |s: &Seen| same_paint(&s.item, s.previous, &p);
+            if !used_report[a] && seen.len() < MAX_HELD && !seen.iter().any(known) {
                 seen.push(Seen::new(p, t, false));
             }
         }
@@ -313,6 +335,54 @@ mod tests {
         }
         assert_eq!(at(&stream, &route, 0.11).len(), 1);
         assert!(at(&stream, &route, 0.13).is_empty());
+    }
+
+    /// A STOP or arrow in our lane, `x` metres ahead.
+    fn paint(kind: u8, x: f32, y: f32) -> Landmark {
+        Landmark { kind, ..cone(x, y) }
+    }
+
+    /// Creeping up at 2 m/s until `end`. `reports` gets the time and how far
+    /// we came. Returns what lies on the road at the end, from the start.
+    fn creep(end: f64, reports: impl Fn(f32, f32) -> Vec<Landmark>) -> Vec<(u8, f32)> {
+        let mut stream = Lists::default();
+        let mut route = vec![];
+        for k in 0..=(end * 50.) as i32 {
+            let (t, came) = (k as f32 * 0.02, k as f32 * 0.04);
+            route.push(test_pose(f64::from(t), 0., f64::from(came), std::f64::consts::FRAC_PI_2, false));
+            for item in reports(t, came) { stream.stage(item).unwrap(); }
+            stream.commit(f64::from(t), ());
+        }
+        let now = pose_at(&route, end);
+        held(&stream, &route, end, now.as_ref(), is_marking).iter().map(|l| (l.kind, (f64::from(l.x) + 2. * end).round() as f32)).collect()
+    }
+
+    #[test]
+    fn paint_whose_place_is_corrected_while_we_creep_up_stays_one_symbol() {
+        // One STOP slides from 10 to 22 m, and for a while both its old and
+        // its new place are listed. The next lane has its own.
+        let place = |t: f32| 10. + 4. * t.floor();
+        let stops = |end| creep(end, |t, came| {
+            let mut all = vec![paint(66, place(t) - came, 0.), paint(66, 20. - came, -3.3)];
+            if t % 1. < 0.3 && t > 1. { all.insert(0, paint(66, place(t) - 4. - came, 0.)); }
+            all
+        });
+        for end in [3.2, 3.9] { assert_eq!(stops(end), [(66, 22.), (66, 20.)], "{end}"); }
+        // An arrow only tells where it points once it is near, and may be
+        // out of sight right after.
+        for gone in [9., 2.1] {
+            let arrow = creep(3.9, |t, came| if t < gone { vec![paint(if t < 2. { 47 } else { 48 }, place(t) - came, 0.)] } else { vec![] });
+            assert_eq!(arrow, [(48, if gone < 3. { 18. } else { 22. })]);
+        }
+    }
+
+    #[test]
+    fn arrows_in_a_row_stay_apart() {
+        // Listed up to 15 m ahead and 5 m behind, 14 m apart in one lane.
+        let seen = |came: f32| [4., 18., 32.].map(|x| x - came).into_iter().filter(|x| (-5. ..15.).contains(x));
+        let mut row = creep(3.9, |_, came| seen(came).map(|x| paint(49, x, 0.)).collect());
+        row.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(row, [(49, 4.), (49, 18.)]);
     }
 
     #[test]
