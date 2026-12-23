@@ -15,6 +15,7 @@ const MIN_BANK: f32 = 4.2;
 pub const SHRUB: f32 = 0.63;
 pub type Mask = Rc<[[u8; 4]]>;
 
+#[derive(Clone)]
 pub struct Placement {
     pub mask: Mask,
     pub banks: Rc<[Bank]>,

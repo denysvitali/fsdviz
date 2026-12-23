@@ -2,11 +2,10 @@
 //! tiles under the street map and shapes the ground again for a new map or
 //! tile, and as the car learns more about the road's edges. Browser only.
 use super::aerial::RoadMask;
-use super::barriers::{packet_frame, verge};
+use super::barriers::verge;
 use super::hillside::{centre, Edge, Field, Level, Relief, Site, SIZE, SPAN, STEP};
-use crate::analysis::barriers::memory::Roadside;
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::pose::{relative, PoseSample};
+use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
@@ -42,7 +41,7 @@ pub struct Ground {
     /// The street map, the tiles and the way driven that `relief` shows.
     of: (u64, usize, usize),
     /// What the shape shown knew: the roadside and the spots.
-    knew: Option<Rc<Roadside>>,
+    knew: Option<verge::Mask>,
     spotted: usize,
     /// When `relief` was last shaped, None if not yet.
     shaped: Option<f64>,
@@ -105,12 +104,11 @@ impl Ground {
         }
     }
 
-    /// The remembered edges on the field's cells.
-    fn edges(&self, side: &Roadside, pose: &PoseSample, place: Mat4) -> Vec<Edge> {
-        let frame = packet_frame(&relative(Some(&side.origin), Some(pose)));
-        let map = verge::Placement { mask: verge::raster(&side.outline.lines, &side.outline.known), banks: Rc::new([]), frame, opacity: 1. };
+    /// The remembered edges on the field's cells, as the walls are drawn: a
+    /// guard rail or the front of a house holds back no land.
+    fn edges(map: &verge::Placement, place: Mat4) -> Vec<Edge> {
         let rows = map.rows();
-        let middle = place.inverse().transform_point3(frame.w_axis.truncate()).xy();
+        let middle = place.inverse().transform_point3(map.frame.w_axis.truncate()).xy();
         let mut out = vec![];
         for cell in 0..SIZE * SIZE {
             let at = centre(cell);
@@ -155,18 +153,18 @@ impl Ground {
             if self.relief.is_none() && !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
         }
         let Some(relief) = &self.relief else { return };
-        let side = {
-            let mut memory = f.roadside.borrow_mut();
-            memory.follow(f.log, f.time);
-            let [old, new] = memory.at(f.time);
-            new.or(old).map(|s| s.0)
-        };
-        let news = side.as_ref().map(Rc::as_ptr) != self.knew.as_ref().map(Rc::as_ptr) || self.spotted != self.spots.len();
-        if self.shaped.is_some() && !(news && waited) { return; }
+        // The state on its way in, once most of it shows.
+        let side = r.kerbs.iter().flatten().max_by(|a, b| a.opacity.total_cmp(&b.opacity)).cloned();
+        let news = side.as_ref().map(|s| Rc::as_ptr(&s.mask)) != self.knew.as_ref().map(Rc::as_ptr) || self.spotted != self.spots.len();
+        if self.shaped.is_some() && !(news && waited) {
+            // Paused, no other frame would come to show it.
+            if news || of != self.of { r.request_redraw(); }
+            return;
+        }
         if !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
-        let seen = side.as_ref().map_or(vec![], |s| self.edges(s, &pose, place));
+        let seen = side.as_ref().map_or(vec![], |s| Self::edges(s, place));
         let field = Field::new(relief, &seen, &levels(&self.spots, false));
-        (self.knew, self.spotted, self.shaped) = (side, self.spots.len(), Some(now));
+        (self.knew, self.spotted, self.shaped) = (side.map(|s| s.mask), self.spots.len(), Some(now));
         if anchor != r.hillside.anchor || field.differs(&r.hillside.field) {
             r.hillside.replace(anchor, field);
             r.request_redraw();
