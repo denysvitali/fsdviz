@@ -1,10 +1,18 @@
-// wasm: builds the Rust viewer to WebAssembly in viewer/pkg. Tools come from
-// mise.toml (`mise exec -- npm run wasm`).
+// Keep local capture bindings separate from the site and dashboard.
 import { execFileSync } from "node:child_process";
 
+const capture = process.argv.includes("--capture");
+const out = capture ? "viewer/target/capture" : "viewer/pkg";
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: "inherit" });
 // No rlib: its metadata alone takes ~300 MB (viewer/Cargo.toml).
-run("cargo", "rustc", "--lib", "--crate-type", "cdylib", "--locked", "--release", "--target", "wasm32-unknown-unknown", "--manifest-path", "viewer/Cargo.toml");
+const build = execFileSync("cargo", [
+  "rustc", "--lib", "--crate-type", "cdylib", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+  "--manifest-path", "viewer/Cargo.toml", "--message-format=json-render-diagnostics",
+  ...(capture ? ["--features", "capture", "--", "-Ccodegen-units=8"] : []),
+], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 16 << 20 });
+const wasm = build.trim().split("\n").map((line) => JSON.parse(line))
+  .find((m) => m.reason === "compiler-artifact" && m.target.name === "fsd_viewer")?.filenames.find((f) => f.endsWith(".wasm"));
+if (!wasm) throw Error("Cargo produced no viewer WebAssembly");
 // Without --omit-default-module-path Vite would emit the module twice.
-run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", "viewer/pkg", "viewer/target/wasm32-unknown-unknown/release/fsd_viewer.wasm");
-run("wasm-opt", "-Os", "--all-features", "viewer/pkg/fsd_viewer_bg.wasm", "-o", "viewer/pkg/fsd_viewer_bg.wasm");
+run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", out, wasm);
+if (!capture) run("wasm-opt", "-Os", "--all-features", `${out}/fsd_viewer_bg.wasm`, "-o", `${out}/fsd_viewer_bg.wasm`);

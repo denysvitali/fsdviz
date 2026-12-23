@@ -8,5 +8,5 @@ export default defineConfig({
   define: { __FSDVIZ_UI_BUILD__: JSON.stringify(buildInfo()) },
   build: { target: "es2022", assetsInlineLimit: 0 },
   worker: { format: "es" },
-  test: { include: ["src/**/*.test.ts"] },
+  test: { include: ["src/**/*.test.ts", "scripts/**/*.test.mjs"] },
 });

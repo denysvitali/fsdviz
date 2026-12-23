@@ -20,6 +20,20 @@ mise exec -- npm run dev
 
 Pushes to `main` publish the site to GitHub Pages.
 
+## Capture the car view
+
+After `mise install` and `npm ci`, give the [capture CLI](docs/viewer.md#capture-the-car-view) a local FSDLOG v2 file. No development server is needed.
+
+```sh
+mise exec -- npm run capture -- /path/to/drive.fsdv2
+mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,23.5 --video 20:25 --offline
+mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,23.5 --background osm --path driven --streetview --links
+```
+
+Open the printed `index.html` for the screenshots, contact sheet and any video. The default follows the dashboard. For a turn from above, `--path driven` draws the path the car actually took in a labeled replay. `--background osm` renders the log over OpenFreeMap vector tiles without using aerial imagery. Exports stay outside the checkout. Map services see the area unless you pass `--offline`.
+
+`--streetview` sends the sampled positions to Google and puts nearby camera views beside the stills. `--links` includes GPS positions in the review. Click **Compare satellite** to load Esri imagery beside any paused frame or open the links in Google Maps. Keep exports private.
+
 ## Read more
 
 - [Replay a drive](docs/replay.md)

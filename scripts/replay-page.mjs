@@ -32,7 +32,7 @@ export function options(args) {
   };
 }
 
-async function launch(auto) {
+export async function launch(auto) {
   const exe = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
   const env = { ...process.env };
   if (process.platform === "linux") {

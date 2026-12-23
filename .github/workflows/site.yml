@@ -32,7 +32,9 @@ jobs:
           - name: Lint (native)
             run: cargo clippy --locked --features native --all-targets -- -D warnings
           - name: Lint (WebAssembly)
-            run: cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
+            run: |
+              cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
+              cargo clippy --locked --lib --target wasm32-unknown-unknown --features capture -- -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +68,7 @@ jobs:
         run: npm run check:private -- dist
       - name: Open the demo in a browser
         run: |
-          npx playwright install --with-deps chromium-headless-shell
+          npx playwright install --with-deps chromium-headless-shell ffmpeg
           npm run preview -- --port 4173 --strictPort &
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
           node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
@@ -74,6 +76,11 @@ jobs:
         run: |
           node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2
           node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --auto
+      - name: Capture the live pane from a local file
+        run: |
+          out="$RUNNER_TEMP/capture"
+          npm run capture -- public/examples/zurich.fsdv2 --offline --size 360x544 --at 30,30.25 --video 30:30.5 --fps 4 --out "$out"
+          for file in frame-30.png frame-30.25.png clip.webm sheet.jpg index.html; do test -s "$out/$file"; done
       - if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:

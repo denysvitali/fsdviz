@@ -52,9 +52,37 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 - [Replay poses](../viewer/src/analysis/pose.rs) sample 24 ms behind the playhead, between packets up to 100 ms apart. When a packet came late they read the one after the playhead. On a gap the viewer holds the latest observation.
 - [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership and lights. Live and **Signals only** bypass the replay buffer.
 - Replay bridges road users that drop out for less than a second and return, keeps their paint under a new ID and eases jumps ([`continuity.rs`](../viewer/src/analysis/continuity.rs)). Nobody is extended who doesn't return. Live can't know, and inspecting shows the reports.
-- Outside **Signals only**, [class and size](../viewer/src/analysis/settle.rs) use the last two seconds of compatible reports. Unknown boxes abstain while a positive class is fresh. Replay can extend a confirmed bus model back up to three seconds through a continuous run of matching unknown boxes. Unresolved boxes stay solid and unclassified.
+- Outside **Signals only**, [class and size](../viewer/src/analysis/settle.rs) use the last two seconds of compatible reports. Unknown boxes abstain while a positive class is fresh. Replay can extend a confirmed bus model back up to three seconds through a continuous run of matching unknown boxes. Unresolved boxes stay solid and unclassified. In the live view a box blocking the camera eases out unless it carries an alert.
 - Replay holds the front of a stationary vehicle through ambiguous headings. Sustained motion can correct it. [Pedestrians](../viewer/src/analysis/velocity.rs) face the way they walk. Replay hides people reported inside a vehicle and second boxes on it (`traffic_body::drop_doubles`). Live shows them all.
 - Close signal heads facing the same way move apart with their posts so both indications remain visible. **Signals only** keeps the reported positions.
+
+## Capture the car view
+
+Run `mise install` and `mise exec -- npm ci --ignore-scripts` once. The [CLI](../scripts/capture.mjs) builds its own viewer and installs Playwright's Chromium and video encoder as needed. No web server, API key or system FFmpeg is required.
+
+```sh
+# Nine PNGs spaced across the file
+mise exec -- npm run capture -- /path/to/drive.fsdv2
+# Specific stills, a short clip, camera comparisons and reference links
+mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,22.75,25 --video 20:25 --streetview --links
+# Inspect the driven bend from above, using only open vector tiles for rendering
+mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 30,32 --background osm --path driven --streetview --links
+# A smaller offline video
+mise exec -- npm run capture -- public/examples/zurich.fsdv2 --video all --fps 5 --size 360x544 --offline
+mise exec -- npm run capture -- --help
+```
+
+- Open the printed **index.html**. Click a still for full size. Choose **Seek** beside a still or click a video thumbnail to pause at that time. Step with ← and →. Append `#t=23.5` to the review URL to open at that recording time. The largest changes in different parts of the clip are useful places to look for a jump. **sheet.jpg** samples up to 16 shots. **clip.webm** is silent VP9. Timestamps are seconds from the first record.
+- `--at` accepts a comma-separated list of seconds and can be repeated. `--video 20:25` includes 20 and stops before 25. Video defaults to 10 fps at 714 × 1080. Software rendering can be much slower than playback. Try a few stills first.
+- `--view car` uses the dashboard camera. `--view overview` looks down into a turn. Both draw the car's forecast as it was known at the time.
+- For an overview with a longer curve, `--path driven` shows the actual path in a **labeled replay**. A separate reader uses at most the next 12 seconds of local poses and stops the ribbon at 36 m, a change of direction or a gap. The other layers still see only the current and earlier records. Without local poses the replay is labeled **no path**.
+- Choose `--background satellite` (the car default), `map`, `hybrid` or `osm`. The dashboard's 3D map can use aerial imagery for road brightness, divider detail and greenery. Vector streets and the log determine alignment. `osm` selects that map with aerial imagery disabled. The only scenery service it contacts is [OpenFreeMap](https://openfreemap.org/). The comparison options are independent. See [what comes from each source](scenery.md#the-live-road).
+- The display switch isn't in the log. The CLI estimates night when the sun is more than 3° below the horizon, otherwise day. It uses the first block's first fix for the startup theme. Override with `--day` or `--night`.
+- `--detail` pins one of the [AP lighting levels](../viewer/src/render/quality.rs) at the chosen resolution. `full` is the default. `compact` reduces shadow and scenery detail. `unshadowed` keeps nearby scenery only on Map and Hybrid. `fast` reproduces the software-renderer setting without online scenery. This setting is independent of `--streetview`.
+- The [capture driver](../viewer/src/ui/view/scene/capture.rs) feeds checksummed FSDLOG v2 records through the car's live window up to each requested timestamp. It advances the camera, models and map for up to 2.4 s before each isolated shot. It waits for traffic models and surface paint to decode before advancing. Chromium uses public models and the native pane's scenery settings. Firmware assets, automatic changes of resolution and lighting, host input and network timing can differ.
+- **Privacy** — the input stays local. The default destination is a fresh private temporary folder. Use `--out` for an empty directory outside the checkout. Keep all exports private. Online scenery requests reveal the area to tile providers. `--offline` disables them. Installing dependencies the first time can still require a network connection.
+- **Side-by-side comparison** — `--streetview` runs the [Street View utility](#street-view-comparison) with Go (via mise if needed). It sends each still's position to Google and aims the camera along the registered local heading where reliable, using GPS course otherwise. Video-only captures sample up to 12 thumbnails. Click a Street View image to enlarge the pair. Use ← and → to browse the saved pairs and Esc to return to the same video frame. Check the camera offset, nearby side streets and the age of the imagery before treating a mismatch as a rendering error. Missing headings, no coverage within 25 m or requests that fail leave the capture intact. This option is incompatible with `--offline`.
+- **Reference imagery** — `--links` writes GPS coordinates for stills and video frames into the local review page. **Compare satellite** pauses on the selected frame and requests the surrounding imagery from Esri. The blue dot marks the GPS fix. Up follows the same heading as Street View, or north if the heading is missing. **Wider view** includes the next junction. The review makes no map requests until you ask. The [Street View and satellite links](https://developers.google.com/maps/documentation/urls/get-started) open the position in Google Maps. Frames without a recent fix have no links.
 
 ## Screenshots
 
@@ -113,7 +141,7 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - Ten zones around the body. A closing zone gets a wash over the space left between body and nearest return, deepening towards it and never crossing it: orange within 1.12 m, red-orange within 64 cm, red within 30 cm (pulsing with replay time). Clear zones draw nothing.
 - The nearest return gets a marker and a distance in cm, on red with **STOP** at 30 cm or less. If a side obstacle is closest, the leading bumper can show a second distance on the opposite side within 1.12 m.
 - Chips keep their screen size and draw over everything (`Painter::overlay`). Their text is the shared stroke font (`lettering.rs`) drawn as anti-aliased capsules.
-- In Drive, **NO DATA**, **NO RETURNS** and **UNCONFIRMED** appear only during a slow forward correction after Reverse. During parking, **NO DATA** means the contour is absent or at least 0.5 s old. A pending read shows no stale distance or missing-data label. **NO RETURNS** means every point is at the horizon. Empty space never reads as clear. Measured warnings stay active in ordinary traffic.
+- In Drive, **NO DATA**, **NO RETURNS** and **UNCONFIRMED** appear only during a slow forward correction after Reverse. During parking, **NO DATA** means the contour is absent or at least 0.5 s old. A pending read shows no stale distance or missing-data label. **NO RETURNS** means every point is at the horizon. Empty space never reads as clear. Measured warnings stay active in ordinary traffic. In the live Follow view these messages sit by the trailing bumper to keep the path visible. Distance and stop markers stay at the obstacle.
 - In Drive or Reverse, two 3 m guide lines run from the leading bumper corners, with ticks at 1 m and 2 m. They redden towards a bar where the body would first touch a confirmed return. It uses the same bicycle model and 12:1 steering ratio as the wheel rig.
 - Firmware reference (2026.44.3.2): `libApVizGodot` `colorFromRubberbandPoint` and `cluster/rb_*`, `ap_visualization.zip` `bev_sdf_volume_shader`, and the `ParkAssistP2*` camera poses.
 - Recording to try it on: `FSDVIZ_PARK_OUT=/tmp/park.fsdv2 cargo test parking_fixture -- --ignored` (in `viewer/`), then capture [screenshots](#screenshots) with `--view=Car`.
@@ -127,6 +155,8 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 ## Assets
 
 - Terrain — [DHM25/200](https://www.swisstopo.admin.ch/en/height-model-dhm25-200m) © swisstopo.
+- Road paint — [swissBOUNDARIES3D](https://www.swisstopo.admin.ch/en/landscape-model-swissboundaries3d) © swisstopo.
+- Driving side — [Natural Earth map units](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-0-details/). See [scenery](scenery.md#the-live-road) for the regional defaults.
 - Façades — made with OpenAI image generation.
 - Vehicles — based on [Mint's free 3D models](https://mint.gg/free-3d-models/category/cars) (CC0). Cabin, trailer and pedestrian — made for this project.
 - Real buildings and aerial imagery — [sources and credits](scenery.md).

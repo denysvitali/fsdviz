@@ -9,10 +9,8 @@
 // replay-frames.mjs. Also writes out.jpg (16 frames) and lists the moments
 // where the picture changed most from one frame to the next: a layer popping
 // in or out shows up there. Needs `npx playwright install chromium-headless-shell ffmpeg`.
-import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { writeFileSync } from "node:fs";
-import pwCore from "playwright-core/lib/coreBundle";
+import { webm } from "./webm.mjs";
 import { openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
@@ -129,6 +127,7 @@ const { browser, page, stats, check } = await openReplay(url, recording, o, {
   init: fakeClock,
   viewport: { width: Number(size[1]), height: Number(size[2]) },
 });
+let encoder;
 try {
   // Fetch the neighbourhood in real time first, as a viewer pausing would.
   await seek(page, start);
@@ -145,13 +144,7 @@ try {
   // A paused scene may not have drawn since the takeover.
   for (let i = 0; !(await step(-1, false, 1)).drawn; i++) if (i === 60) throw Error("The scene never drew");
 
-  const ffmpeg = spawn(pwCore.registry.registry.findExecutable("ffmpeg").executablePath(), [
-    "-loglevel", "error", "-f", "image2pipe", "-c:v", "mjpeg", "-r", String(fps), "-i", "pipe:0",
-    "-y", "-an", "-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "6", "-row-mt", "1", "-threads", "4", out,
-  ], { stdio: ["pipe", "ignore", "inherit"] });
-  const closed = once(ffmpeg, "close");
-  // A dead encoder is reported by its exit code below.
-  ffmpeg.stdin.on("error", () => {});
+  encoder = webm(out, fps, true);
   const changes = [];
   const playing = performance.now();
   let waited = 0;
@@ -160,16 +153,13 @@ try {
     const frame = await step(cell, true);
     check();
     changes.push([frame.at, frame.change]);
-    // Wait for the pipe, so an encoder that died stops the run right away.
-    const failed = await new Promise((done) => ffmpeg.stdin.write(Buffer.from(frame.jpeg, "base64"), done));
-    if (failed) throw Error(`ffmpeg stopped: ${failed.message}`);
+    await encoder.write(Buffer.from(frame.jpeg, "base64"));
     const settling = performance.now();
     await page.evaluate(() => window.__video.settle(3000));
     waited += performance.now() - settling;
   }
-  ffmpeg.stdin.end();
-  const [code] = await closed;
-  if (code) throw Error(`ffmpeg exited with ${code}`);
+  await encoder.finish();
+  encoder = undefined;
   const at = changes.at(-1)[0];
   // The first frame shows `start` itself, and the readout trails by one.
   if (at < end - 3 / fps) throw Error(`Playback stopped at ${at}s instead of ${end}s`);
@@ -183,5 +173,6 @@ try {
   console.log(`Loaded in ${((playing - began) / 1000).toFixed(0)} s, then ${((performance.now() - playing) / frames).toFixed(0)} ms per frame (${(waited / frames).toFixed(0)} ms waiting for tiles)`);
   console.log(`Typical change ${typical.toFixed(2)}. Jumps: ${jumps.map(([t, c]) => `${t.toFixed(2)}s (${c.toFixed(1)})`).join(", ") || "none"}`);
 } finally {
+  await encoder?.abort();
   await browser.close();
 }
