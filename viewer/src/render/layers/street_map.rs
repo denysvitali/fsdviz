@@ -18,8 +18,8 @@ use glam::{Vec2, Vec3, Vec3Swizzles};
 
 pub const SIZE: usize = 512;
 const STEP: f32 = 0.75;
-const SPAN: f32 = SIZE as f32 * STEP;
-const RIM: f32 = 4.;
+pub const SPAN: f32 = SIZE as f32 * STEP;
+pub const RIM: f32 = 4.;
 /// From the driven route to a motorway's opposite carriageway.
 const BESIDE: f32 = 45.;
 const MAX_WORK: usize = 6_000_000;
@@ -57,6 +57,11 @@ pub struct StreetMap {
 impl StreetMap {
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// The middle of the map (lat, lon).
+    pub fn anchor(&self) -> Option<(f64, f64)> {
+        self.anchor
     }
 
     /// Road distance and islands, interleaved for the shader.

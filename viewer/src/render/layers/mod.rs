@@ -28,6 +28,9 @@ pub mod glow;
 pub mod hamlet;
 #[cfg(target_arch = "wasm32")]
 pub mod heavens;
+pub mod hillside;
+#[cfg(target_arch = "wasm32")]
+mod hillside_gpu;
 pub mod horizon;
 pub mod lamps;
 #[cfg(target_arch = "wasm32")]
@@ -122,6 +125,9 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         Box::new(parking),
         Box::new(road),
         Box::new(buildings),
+        // From the map's roads, under everything that stands on it.
+        #[cfg(target_arch = "wasm32")]
+        Box::new(hillside_gpu::Ground::default()),
         Box::new(aerial),
         // On the map's ground, under the recorded paint.
         Box::new(street_paint),

@@ -180,6 +180,7 @@ struct Tile {
     #[cfg(target_arch = "wasm32")]
     detail: Detail,
     fit: TileFit,
+    raised: super::hillside::Raised,
     to_local: Option<Affine2>,
 }
 
@@ -331,6 +332,8 @@ struct Signature {
     pending: bool,
     /// Paused, waiting for the snap to settle.
     acquiring: bool,
+    /// `Hillside::steps`.
+    hills: u64,
 }
 
 #[derive(Default)]
@@ -512,6 +515,7 @@ impl SceneLayer for RealBuildings {
             pending: r.scenery.details.pending,
             preparing: f.layers.render_mode().uses_map() && r.scenery.snap().preparing(),
             acquiring: f.layers.render_mode().uses_map() && r.scenery.snap().acquiring(),
+            hills: r.hillside.steps,
             hybrid_mix,
             mode,
         };
@@ -566,6 +570,7 @@ impl SceneLayer for RealBuildings {
                     #[cfg(target_arch = "wasm32")]
                     detail: if BROWSER_DETAIL { Detail::Base(None) } else { Detail::Settled },
                     fit: TileFit::default(),
+                    raised: Default::default(),
                     to_local: None,
                 });
             }
@@ -589,7 +594,7 @@ impl SceneLayer for RealBuildings {
                     t.detail = Detail::Settled;
                 }
                 self.busy = true;
-                match r.scenery.overture(crate::scenery::Source::Overture, id) {
+                match r.scenery.optional(crate::scenery::Source::Overture, id) {
                     TileState::Ready(bytes) if self.decoder.idle() => self.decoder.upgrade(t, &bytes, &mut decoded),
                     TileState::Ready(_) => self.busy = true,
                     TileState::Missing => t.detail = Detail::Settled,
@@ -608,7 +613,7 @@ impl SceneLayer for RealBuildings {
                 Some(plan) => {
                     self.residency.forget(id);
                     self.grove.borrow_mut().forget(id);
-                    t.fit = TileFit::default();
+                    (t.fit, t.raised) = Default::default();
                     self.busy = true;
                     p.add_tile(id, plan.parts.len());
                     Data::Planned(Box::new(plan))
@@ -632,7 +637,7 @@ impl SceneLayer for RealBuildings {
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
         // Reuse the local road grid to leave junction mouths open in
         // Satellite, including through a turn where alignment drops out.
-        if mapped || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
+        if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
             let route = || f.pose.map(|p| aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
             let until = crate::render::now_ms() + 10.;
             loop {
@@ -741,7 +746,8 @@ impl SceneLayer for RealBuildings {
         let dt = dt.filter(|_| f.playing || f.live_edge);
         for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
             t.fit.ease(dt);
-            if std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit); }
+            let Data::Planned(plan) = &t.data else { continue };
+            if t.raised.follow(&r.hillside, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
         }
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });

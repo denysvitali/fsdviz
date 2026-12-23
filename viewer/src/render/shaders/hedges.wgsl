@@ -39,7 +39,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
     let ground = select(ends.xy, ends.zw, end == 1u) + along * past + side * (p.x * size.y);
 
     var out: Strip;
-    out.world = vec3f(ground.x, p.y * size.x, ground.y);
+    out.world = vec3f(ground.x, lift_at(ground) + p.y * size.x, ground.y);
     let face = i >> 2u;
     // Flat faces, rounded at the shoulders only.
     let flat = (face == 1u && point == 2u) || face == 2u || (face == 3u && point == 3u);
@@ -105,7 +105,7 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     let ground = select(ends.xy, ends.zw, end);
     let run = ends.zw - ends.xy;
     var out: Strip;
-    out.world = vec3f(ground.x, select(0.0, size.x, top), ground.y);
+    out.world = vec3f(ground.x, lift_at(ground) + select(0.0, size.x, top), ground.y);
     let normal = normalize(vec3f(-run.y, 0.0, run.x));
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
     out.at = vec2f(size.w + select(0.0, length(run), end), select(0.0, 1.0, top));

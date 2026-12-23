@@ -15,6 +15,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --path style       forecast (default) or driven for the actual path in overview
   --background mode  satellite (default), map, hybrid or osm (open vector tiles only)
   --detail level     full (default), compact, unshadowed or fast
+  --hills            Raise the ground beside the road (terrain tiles from Mapterhorn)
   --day, --night     Force a theme (default: estimate from GPS and clock)
   --offline          Disable all map requests
   --links            Include GPS-based Street View and satellite links in index.html
@@ -53,7 +54,7 @@ export function parse(args) {
     background: { type: "string", default: "satellite" }, out: { type: "string" },
     detail: { type: "string", default: "full" },
     offline: { type: "boolean" }, night: { type: "boolean" }, day: { type: "boolean" }, links: { type: "boolean" },
-    streetview: { type: "boolean" },
+    streetview: { type: "boolean" }, hills: { type: "boolean" },
   } });
   if (positionals.length !== 1) throw Error(help);
   const at = [...new Set(values.at?.flatMap((s) => s.split(",").map(seconds)))].sort((a, b) => a - b);

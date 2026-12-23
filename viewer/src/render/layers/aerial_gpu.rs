@@ -42,21 +42,23 @@ struct Leaf {
 struct GroundTile {
     group: wgpu::BindGroup,
     corners: [[f32; 2]; 4],
+    /// Squares along each side of its raised mesh, 0 where it is flat.
+    squares: u32,
     visible: bool,
 }
 
 impl GroundTile {
     // Only reject when all corners lie outside the same plane. Leave
     // clearance for AERIAL_Y (4 cm) and floating-point roundoff.
-    fn in_view(corners: &[[f32; 2]; 4], planes: &[glam::Vec4; 6]) -> bool {
-        planes.iter().all(|p| corners.iter().any(|[x, z]| p.x * x + p.z * z + p.w >= -0.05))
+    fn in_view(corners: &[[f32; 2]; 4], rise: f32, planes: &[glam::Vec4; 6]) -> bool {
+        planes.iter().all(|p| corners.iter().any(|[x, z]| p.x * x + p.y.max(0.) * rise + p.z * z + p.w >= -0.05))
     }
 }
 
 #[test]
 fn ground_culling_retains_tiles_crossing_the_view_and_its_margin() {
     let planes = super::meadow::frustum(glam::Mat4::IDENTITY);
-    let visible = |x, z| GroundTile::in_view(&[[x, z], [x + 4., z], [x + 4., z + 4.], [x, z + 4.]], &planes);
+    let visible = |x, z| GroundTile::in_view(&[[x, z], [x + 4., z], [x + 4., z + 4.], [x, z + 4.]], 0., &planes);
     assert!(visible(-2., -2.));
     assert!(visible(1.04, 0.));
     assert!(!visible(1.1, 0.));
@@ -77,6 +79,10 @@ struct RoofTile {
     group: wgpu::BindGroup,
 }
 
+/// Most squares along a leaf's raised mesh (`vs_raised` in aerial.wgsl), and
+/// about how wide one is, metres: the grain of the field.
+const SQUARES: u32 = 128;
+const SQUARE: f32 = 1.6;
 /// The length of `leaves` in aerial.wgsl.
 const SLOTS: usize = 112;
 const _: () = assert!(MAX_LEAVES <= SLOTS);
@@ -136,6 +142,8 @@ struct AerialPainter {
     photo_layout: wgpu::BindGroupLayout,
     shared: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    /// Built for the first hill.
+    raised: Option<wgpu::RenderPipeline>,
     credit_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -220,6 +228,7 @@ impl AerialPainter {
             layout,
             photo_layout,
             pipeline,
+            raised: None,
             credit_pipeline,
             sampler,
             lanes: asphalt.clone(),
@@ -245,6 +254,21 @@ impl AerialPainter {
             // Clip z 0 passes LessEqual everywhere: the credit is never hidden.
             kit.pipeline(&pipe("aerial credit", "vs_credit", "fs_credit", &[Some(floats(3, wgpu::VertexStepMode::Vertex, &CREDIT_ATTRS))])),
         )
+    }
+
+    fn raise(&mut self) {
+        if self.raised.is_some() { return; }
+        self.raised = Some(self.kit.pipeline_with(&Pipe {
+            label: "raised ground",
+            module: &self.module,
+            vs: "vs_raised",
+            fs: "fs_raised",
+            buffers: &[],
+            layout: &self.layout,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            cull: None,
+            depth_write: true,
+        }, &self.photo_layout));
     }
 
     /// Tiles into the roof photo: no depth, no blending, its own format.
@@ -369,7 +393,7 @@ impl Painter for AerialPainter {
         if self.draws.is_empty() { return; }
         let planes = super::meadow::frustum(glam::Mat4::from_cols_array_2d(&frame.view_proj));
         for tile in &mut self.draws {
-            tile.visible = GroundTile::in_view(&tile.corners, &planes);
+            tile.visible = GroundTile::in_view(&tile.corners, if tile.squares > 0 { super::hillside::MOST } else { 0. }, &planes);
         }
     }
 
@@ -389,6 +413,13 @@ impl Painter for AerialPainter {
                 pass.draw(first..end, 0..1);
             }
             first = end;
+        }
+        let Some(raised) = self.raised.as_ref().filter(|_| self.draws.iter().any(|t| t.squares > 0)) else { return };
+        pass.set_pipeline(raised);
+        for (i, t) in self.draws.iter().enumerate().filter(|(_, t)| t.visible && t.squares > 0) {
+            let first = i as u32 * 6 * SQUARES * SQUARES;
+            pass.set_bind_group(2, &t.group, &[]);
+            pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
         }
     }
 
@@ -873,7 +904,11 @@ impl SceneLayer for Aerial {
                 aligned.add(&corners, uv, luma.clone());
                 if measure { photos.add(&project(&raw), uv, luma); }
             }
-            leaves.push(Leaf { corners, uv, masked: [f32::from(masked), 0., 0., 0.] });
+            let squares = match r.raised(&geo, &corners) {
+                true => ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / SQUARE) as u32).clamp(8, SQUARES),
+                false => 0,
+            };
+            leaves.push(Leaf { corners, uv, masked: [f32::from(masked), squares as f32, 0., 0.] });
             // A missing image has a grey stand-in for the vector ground.
             // Leave that part of the roof mosaic transparent.
             if let Some(source) = source.filter(|_| roofs) {
@@ -881,7 +916,7 @@ impl SceneLayer for Aerial {
             }
             // Measure the actual photo, but show only the recorded street
             // until all layers can use the same geographic frame.
-            groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, visible: true });
+            groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, squares, visible: true });
         }
         grove.presence = presence as f32;
         drop(grove);
@@ -1022,6 +1057,7 @@ impl SceneLayer for Aerial {
         if show_credit {
             self.layout_credit(r, &mut p);
         }
+        if groups.iter().any(|t| t.squares > 0) { p.raise(); }
         r.draped = !groups.is_empty();
         if p.draws.len() == groups.len() && show_credit == p.show_credit
             && (uniform, &leaves, &keys) == (self.written.0, &self.written.1, &self.written.2)

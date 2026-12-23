@@ -9,13 +9,14 @@ import { Capture } from "../viewer/pkg/fsd_viewer.js";
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const image = (canvas, type) => canvas.toDataURL("image/" + type, 0.95).split(",")[1];
 
-window.openCapture = async ({ width, height, view, driven, background, detail, night, offline, links }) => {
+window.openCapture = async ({ width, height, view, driven, background, detail, night, hills, offline, links }) => {
   globalThis.__FSDVIZ_MODEL__ = modelLoader({ Generic: car, walking_ped: pedestrian });
   await start();
   const canvas = (width, height) => Object.assign(document.createElement("canvas"), { width, height });
   const scene = canvas(width, height), overlay = canvas(width, height);
   document.body.append(scene, overlay);
   const live = await Capture.open(document.querySelector("input").files[0], scene, overlay, background, detail, night, offline);
+  if (hills) live.hills();
   if (view === "overview") live.overview(driven);
   const frame = canvas(width, height), ctx = frame.getContext("2d");
   const sample = canvas(64, 40).getContext("2d", { willReadFrequently: true });

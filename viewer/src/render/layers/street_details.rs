@@ -47,7 +47,7 @@ impl SceneLayer for StreetDetails {
                     Theme::Roads => Source::OvertureRoads,
                     Theme::Base => Source::OvertureBase,
                 };
-                r.scenery.overture(source, id)
+                r.scenery.optional(source, id)
             });
             if !more || !r.scenery.snap().acquiring() || crate::render::now_ms() >= until { break more; }
         };

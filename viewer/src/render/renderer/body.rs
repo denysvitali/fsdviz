@@ -151,7 +151,7 @@ impl Renderer {
         let test = texture("body depth test", DEPTH, wgpu::TextureUsages::empty());
         frame.view_proj = (crop(size, rect) * view).to_cols_array_2d();
         let buffer = filled_buffer(device, &self.gpu.queue, "body projection", bytemuck::bytes_of(&frame), wgpu::BufferUsages::UNIFORM);
-        let frame = frame_group(device, &self.res, &buffer, &self.shadow_view, &self.street_light);
+        let frame = frame_group(device, &self.res, &buffer, &self.shadow_view, &self.street_light, &self.lift);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cache body"),
             color_attachments: &[&color, &depth, &lit].map(|view| Some(wgpu::RenderPassColorAttachment {

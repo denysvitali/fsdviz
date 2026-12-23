@@ -46,6 +46,7 @@ layers! {
     Buildings = "buildings", "Illustrative buildings", false;
     RealBuildings = "realBuildings", "Real buildings & bridges", true;
     Aerial = "aerial", "Aerial imagery", true;
+    Hills = "hills", "Real ground height", false;
     PerceivedRoad = "perceivedRoad", "Perceived road", false;
     Boundaries = "boundaries", "Lane estimates", false;
     VehicleLights = "vehicleLights", "Headlights & tail lights", true;
@@ -99,7 +100,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         title: "Road & scenery", icon: icons::ROAD,
-        scene: &[Contours, Barriers, Crossings, Scenery, RealBuildings, Aerial, PerceivedRoad, Buildings, Golden, Surroundings],
+        scene: &[Contours, Barriers, Crossings, Scenery, RealBuildings, Aerial, Hills, PerceivedRoad, Buildings, Golden, Surroundings],
         overlays: &[Boundaries, Centers, Edges, LinePoints],
     },
     Group {
@@ -133,7 +134,7 @@ impl Default for Layers {
 
 impl Layer {
     pub fn realism_only(self) -> bool {
-        matches!(self, Buildings | RealBuildings | Aerial | PerceivedRoad | Scenery | Surroundings | Golden | Barriers | Crossings | Contours | Speeds | VehicleLights)
+        matches!(self, Buildings | RealBuildings | Aerial | Hills | PerceivedRoad | Scenery | Surroundings | Golden | Barriers | Crossings | Contours | Speeds | VehicleLights)
     }
 }
 

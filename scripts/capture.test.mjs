@@ -44,6 +44,9 @@ test("a vector-only review needs no imagery or comparison links", () => {
   expect(html).toContain("OpenFreeMap");
   expect(html).not.toContain("Esri");
   expect(html).not.toContain("Google");
+  expect(html).not.toContain("Mapterhorn");
+  expect(o.hills).toBeUndefined();
+  expect(reviewPage(options("--hills"), { start: 0, frames: 0 }, [], [], [])).toContain("Mapterhorn");
 });
 
 test("merge ordered stills with a half-open video interval at nanosecond precision", () => {

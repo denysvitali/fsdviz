@@ -62,8 +62,13 @@ web-sys = { version = "0.3", features = [
   "MessageChannel", "MessagePort",
 ] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
+# Terrain tiles, decoded exactly (scenery/elevation.rs).
+image-webp = { version = "0.2", default-features = false }
 leptos = { version = "0.8", features = ["csr"] }
 console_error_panic_hook = "0.1"
+
+[dev-dependencies]
+image-webp = { version = "0.2", default-features = false }
 
 # scripts/wasm.mjs builds only the cdylib. Cargo skips LTO while an rlib is
 # built too, and real fat LTO needs 2.4 GB for 2 % less: CI runners have 2 GiB.

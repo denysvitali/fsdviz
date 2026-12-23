@@ -73,7 +73,7 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
     let radius = place.w * (0.4 + 0.6 * look.w);
     let base = crown_base(species);
     let half_height = 0.5 * (1.0 - base) * height;
-    let foot = vec3f(place.x, 0.0, place.y);
+    let foot = vec3f(place.x, lift_at(place.xy), place.y);
     let centre = foot + vec3f(0.0, height - half_height, 0.0);
     let toward = select(normalize(frame.camera.xyz - centre), frame.to_sun.xyz, toward_sun);
     let right = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
@@ -240,7 +240,7 @@ fn vs_contact(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @locatio
     var out: Contact;
     out.uv = uv;
     let ground = place.xy + uv * (place.w * 1.12 + 0.25);
-    out.world = vec3f(ground.x, 0.03, ground.y);
+    out.world = vec3f(ground.x, 0.03 + 1.02 * lift_at(ground), ground.y);
     out.strength = 0.46 * look.w * smoothstep(5.0, 9.0, look.z);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;

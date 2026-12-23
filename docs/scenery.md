@@ -137,6 +137,18 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - In **Satellite** on the AP pane, only Full detail uses plants. It keeps those identified in the imagery within 95 m, with up to 18 cards each. It plants one chunk per frame and keeps contact shade.
 - Sun shadows in Full only, except over the satellite photo on the AP pane.
 
+## Hillsides
+
+**Layers → Road & scenery → Real ground height**. Off by default, and no terrain is requested while off. Browser only, with **Real buildings & bridges**. [`hillside.rs`](../viewer/src/render/layers/hillside.rs) (the field), `hillside_gpu.rs`, [`lift.rs`](../viewer/src/render/lift.rs) (its texture), [`elevation.rs`](../viewer/src/scenery/elevation.rs) (tiles).
+
+- The scene stays flat: every road lies at zero, also one that climbs. The ground beside it rises by its height above the nearest road, so terraces, banks and the houses on them stand where they belong. Land below the road isn't lowered. Between two roads of different height the slope shows as a bank above the lower one.
+- One field of 256² cells of 1.5 m, on the street map's anchor. Differences under 0.4 m are ignored.
+- Zero on every mapped road, its kerb and 1.2–2.4 m beside it, on the road's [remembered edge](#roadside-memory), wherever we drove and where vehicles stood. From there it rises at most 1 : 1.5 and steps up only behind a measured wall.
+- A house keeps one height, the ground's at its door. Its footings become a stone cellar down to the bank. At the kerb it stays down.
+- `lift_at` in `scene.wgsl` raises the ground, plants and lamps in the vertex stage. It never rises into the view from the camera to the car. The ground is drawn a second time as a mesh where it rises. That mesh leaves the road and its paint out. On a bank only the map and the remembered edge say where there is road, never a lane estimate.
+- A new field eases in over 0.8 s. A tile that is missing, late or refused leaves the ground flat.
+- Only zoom 15 is used. It resolves a terrace and exists where a fine national survey is open, for example in Zurich, Munich, London, Tokyo and San Francisco. Milan, Amsterdam and Sydney had none in December 2026. Coarser tiles blur the road into the slope, or include the roofs.
+
 ## Haze
 
 [`render/haze.rs`](../viewer/src/render/haze.rs) (report, ease), `scene.wgsl` `scenery_haze`.
@@ -161,10 +173,11 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Privacy
 
-- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, imagery tiles ~200 m. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
+- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, (with **Real ground height**) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, imagery tiles ~200 m. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
+- Mapterhorn [keeps addresses and tile paths](https://mapterhorn.com/privacy-policy) for up to 30 days.
 - Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
 - Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Esri and Google use memory and the browser HTTP cache only.
-- The dashboard's CSP allows exactly these five hosts in `connect-src`.
+- The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn. Its Live view never asks for terrain, and a replay opened there stays flat.
 
 ## Sources
 
@@ -174,6 +187,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 | Building details | worldwide, Full browser views | [Overture Maps Buildings](https://docs.overturemaps.org/examples/overture-tiles/) via PMTiles | 14 |
 | Trees, lamps, crossings, barriers, land use, water | Full browser views with a map | Overture `base` | 13 |
 | Classified roads: width, direction, surface, structure | Full browser views with a map | Overture `transportation` | 14 |
+| Terrain | Browser with **Real ground height**, where zoom 15 exists | [Mapterhorn](https://mapterhorn.com) elevation, 512 px lossless WebP in Terrarium encoding | 15 |
 | Imagery | everywhere | [Google Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) satellite (§ Google) | ≤ 20 |
 | Imagery | fallback: tile wholly inside Switzerland | [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) WMTS, EPSG:3857 | ≤ 20 |
 | Imagery | fallback: elsewhere, or SWISSIMAGE missing | [Esri World Imagery](https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9) | ≤ 19 |
@@ -184,7 +198,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - OpenFreeMap's current build comes from its TileJSON (`https://tiles.openfreemap.org/planet`, `tiles[0]`), resolved once and again when a tile returns 404.
 - Switzerland is a coarse outline drawn inside the border: SWISSIMAGE outside it is a blurred filler. Out-of-bounds tiles answer 400 → missing → Esri.
 - Esri's grey "Map data not yet available" tile counts as missing.
-- Credits, on the scene and in full in the Layers panel: © OpenStreetMap contributors (ODbL) · OpenFreeMap · OpenMapTiles; SWISSIMAGE © swisstopo; Esri, Vantor, Earthstar Geographics, and the GIS User Community (Esri asks for no offline tile export).
+- Credits, on the scene and in full in the Layers panel: © OpenStreetMap contributors (ODbL) · OpenFreeMap · OpenMapTiles; SWISSIMAGE © swisstopo; Esri, Vantor, Earthstar Geographics, and the GIS User Community (Esri asks for no offline tile export); © Mapterhorn with a link to its [national surveys](https://mapterhorn.com/attribution).
 - Test tiles `base-13-4285-2879.pbf` and `transportation-14-8570-5759.pbf` — cut from Overture at a roundabout in Lucerne without provenance, © OpenStreetMap contributors, ODbL.
 - Test tile [`14-8549-5810.pbf`](../viewer/src/scenery/testdata/14-8549-5810.pbf) — unmodified OpenFreeMap tile, © OpenStreetMap contributors, ODbL.
 
@@ -257,7 +271,7 @@ Only the standalone Satellite view with vector scenery explicitly disabled can [
 - Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. On a segment clipped by the tile they apply when they cover over half of it.
 - Overture has no roundabout flag. [`roundabouts.rs`](../viewer/src/scenery/mvt/roundabouts.rs) follows the drawn direction round a circle. A ring has one road class above service. Without one-way tags it needs two arms. Rings cut by the tile's buffer are missed.
 - Crossings count as zebras only when tagged as marked. Without a colour tag they are yellow in Switzerland and white elsewhere.
-- Overture failures retry after a minute and never pause the other providers.
+- Overture and Mapterhorn failures retry after a minute and never pause the other providers.
 - MVT decoder (`mvt.rs`) — building outlines and holes with heights (1 Mi points and 256 Ki rings), bridge lines (8,192 points and 512 lines), streets (16,384 points and 2,048 lines).
 
 ## Native protocol

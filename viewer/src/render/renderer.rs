@@ -12,6 +12,8 @@ use crate::render::touch::ParkSettle;
 use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
+use crate::render::layers::hillside::Hillside;
+use crate::render::lift::Lift;
 use crate::render::street_light::StreetLight;
 use crate::render::uniforms::{FrameUniform, Headlamps};
 use crate::ui::layers::DisplayMode;
@@ -521,6 +523,9 @@ pub struct Renderer {
     pub emitters: Vec<Emitter>,
     /// Set each frame by the lamp layer, dark without it.
     pub street_light: StreetLight,
+    /// The ground beside the road, and its texture. Flat without its layer.
+    pub hillside: Hillside,
+    pub lift: Lift,
     /// Posts of the recorded guard rails (scene x, z). Mapped barriers
     /// give way to them.
     pub rails: Vec<glam::Vec2>,
@@ -575,11 +580,13 @@ impl Renderer {
         });
         let shadow_view = shadow_map(&gpu.device, budget.shadow_map);
         let street_light = StreetLight::new(&gpu.device);
-        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light);
+        let lift = Lift::new(&gpu.device);
+        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift);
+        let [field, sampler] = lift.entries();
         let shadow_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow frame"),
             layout: &res.uniform_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, field, sampler],
         });
         #[cfg(target_arch = "wasm32")]
         let aspect = (canvas.client_width().max(1) as f32) / (canvas.client_height().max(1) as f32);
@@ -627,6 +634,8 @@ impl Renderer {
             driven_path: None,
             kerbs: [None, None],
             street_light,
+            hillside: Hillside::default(),
+            lift,
             pavement: None,
             #[cfg(target_arch = "wasm32")]
             post: None,
@@ -677,7 +686,7 @@ impl Renderer {
         if old.shadow_map != self.budget.shadow_map {
             self.shadow_at = None;
             self.shadow_view = shadow_map(&self.gpu.device, self.budget.shadow_map);
-            self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light);
+            self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light, &self.lift);
         }
         self.refit();
         self.dirty = true;
@@ -744,6 +753,11 @@ impl Renderer {
 
     pub fn constrained(&self) -> bool {
         self.moving && self.live.map_or_else(|| self.slow_frames.constrained(), |d| d.scale < 0.75)
+    }
+
+    /// Whether the ground rises anywhere in this quad of the scene.
+    pub fn raised(&self, geo: &crate::analysis::geo::GeoFrame, corners: &[[f32; 2]; 4]) -> bool {
+        self.lift.placement[0][3] > 0. && self.hillside.raises(geo, corners)
     }
 
     /// Real scenery this frame may draw: live, the first casualty of slow
@@ -1096,6 +1110,9 @@ impl Renderer {
         if recorded.is_some() {
             (uniform.street, uniform.city) = (self.street_light.placement, self.street_light.city);
         }
+        if !parked {
+            uniform.hills = self.lift.placement;
+        }
         if self.live.is_some() && self.quality == Quality::Fast && self.gpu.encode_srgb {
             uniform.fog[3] = 2.;
         }
@@ -1411,7 +1428,7 @@ fn shadow_map(device: &wgpu::Device, size: u32) -> wgpu::TextureView {
         .create_view(&Default::default())
 }
 
-fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, shadow: &wgpu::TextureView, street: &StreetLight) -> wgpu::BindGroup {
+fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, shadow: &wgpu::TextureView, street: &StreetLight, lift: &Lift) -> wgpu::BindGroup {
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("shadow"),
         mag_filter: wgpu::FilterMode::Linear,
@@ -1419,6 +1436,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
         compare: Some(wgpu::CompareFunction::LessEqual),
         ..Default::default()
     });
+    let [field, field_sampler] = lift.entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame"),
         layout: &res.frame_layout,
@@ -1428,6 +1446,8 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&street.view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&street.sampler) },
+            field,
+            field_sampler,
         ],
     })
 }

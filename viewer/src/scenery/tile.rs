@@ -36,6 +36,9 @@ pub enum Source {
     /// Classified roads.
     #[cfg(target_arch = "wasm32")]
     OvertureRoads = 6,
+    /// Terrain heights (elevation.rs), only with their layer on.
+    #[cfg(target_arch = "wasm32")]
+    Mapterhorn = 7,
 }
 
 impl Source {
@@ -52,6 +55,8 @@ impl Source {
             Source::Overture | Source::OvertureRoads => 14,
             #[cfg(target_arch = "wasm32")]
             Source::OvertureBase => 13,
+            #[cfg(target_arch = "wasm32")]
+            Source::Mapterhorn => super::elevation::ZOOM,
             Source::SwissImage => 20,
             Source::Esri => 19,
             Source::Google => 20,
@@ -67,6 +72,8 @@ impl Source {
             Source::Esri => ESRI,
             Source::Google => return None,
             #[cfg(target_arch = "wasm32")]
+            Source::Mapterhorn => MAPTERHORN,
+            #[cfg(target_arch = "wasm32")]
             Source::Overture | Source::OvertureBase | Source::OvertureRoads => return None,
         };
         Some(template.replace("{z}", &tile.z.to_string()).replace("{x}", &tile.x.to_string()).replace("{y}", &tile.y.to_string()))
@@ -80,7 +87,7 @@ impl Source {
     /// Extra detail with a fallback: its failures never pause other providers.
     pub fn optional(self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads);
+        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn);
         #[cfg(not(target_arch = "wasm32"))]
         false
     }
@@ -104,6 +111,8 @@ pub const OPENFREEMAP_TILEJSON: &str = "https://tiles.openfreemap.org/planet";
 const OPENFREEMAP_PREFIX: &str = "https://tiles.openfreemap.org/";
 pub const SWISSIMAGE: &str = "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg";
 pub const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+#[cfg(target_arch = "wasm32")]
+pub const MAPTERHORN: &str = "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp";
 /// Google Map Tiles API (docs/scenery.md § Google).
 pub const GOOGLE: &str = "https://tile.googleapis.com";
 const ESRI_PLACEHOLDER: u64 = 0x938a_e222_2ce6_a3c5;

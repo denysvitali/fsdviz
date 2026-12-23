@@ -1,0 +1,123 @@
+//! Terrain heights from Mapterhorn: 512² lossless WebP tiles in the
+//! Terrarium encoding. Decoded here and not by a canvas, whose pixels some
+//! privacy settings alter: one step of red is 256 m.
+use super::tile::{mercator, TileId};
+
+/// The level that resolves a terrace beside the road, 1.7 m a pixel in
+/// central Europe. Coarser ones are survey data blurred over the road, or a
+/// global surface that includes the roofs. Places without this level stay flat.
+pub const ZOOM: u8 = 15;
+const SIDE: usize = 512;
+/// Heights on land, metres. Anything else is a gap in the source.
+const PLAUSIBLE: std::ops::Range<f32> = -430. ..8900.;
+
+/// One tile's heights in metres above the sea, NaN where unknown.
+pub struct Heights {
+    pub tile: TileId,
+    metres: Vec<f32>,
+}
+
+impl Heights {
+    pub fn decode(tile: TileId, webp: &[u8]) -> Option<Self> {
+        let mut image = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).ok()?;
+        if image.dimensions() != (SIDE as u32, SIDE as u32) || image.is_animated() { return None; }
+        let mut pixels = vec![0; image.output_buffer_size()?];
+        image.read_image(&mut pixels).ok()?;
+        let metres = pixels.chunks_exact(pixels.len() / (SIDE * SIDE)).map(|p| {
+            let metres = f32::from(p[0]) * 256. + f32::from(p[1]) + f32::from(p[2]) / 256. - 32768.;
+            if PLAUSIBLE.contains(&metres) { metres } else { f32::NAN }
+        }).collect();
+        Some(Self { tile, metres })
+    }
+
+    /// Between the four nearest pixels, `u` and `v` in tile coordinates of
+    /// [`ZOOM`]. The rim repeats: half a pixel is less than a metre.
+    fn at(&self, u: f64, v: f64) -> f32 {
+        let axis = |t: f64| {
+            let t = (t * SIDE as f64 - 0.5).clamp(0., (SIDE - 1) as f64);
+            let i = (t as usize).min(SIDE - 2);
+            (i, (t - i as f64) as f32)
+        };
+        let ((x, fx), (y, fy)) = (axis(u), axis(v));
+        let row = |y: usize| {
+            let i = y * SIDE + x;
+            self.metres[i] + (self.metres[i + 1] - self.metres[i]) * fx
+        };
+        row(y) + (row(y + 1) - row(y)) * fy
+    }
+}
+
+/// Heights on a square grid about `anchor` (lat, lon), rows from the south.
+pub fn grid(tiles: &[&Heights], anchor: (f64, f64), side: usize, step: f64) -> Vec<f32> {
+    // Mercator is straight across a few hundred metres.
+    let far = side as f64 * step / 2.;
+    let at = |e: f64, n: f64| {
+        let (lat, lon) = crate::analysis::route::geographic(anchor, e, n);
+        mercator(lat, lon, ZOOM)
+    };
+    let ((x, y), (east, _), (_, north)) = (at(0., 0.), at(far, 0.), at(0., far));
+    let mut out = Vec::with_capacity(side * side);
+    for j in 0..side {
+        let v = y + (north - y) * ((j as f64 + 0.5) * step / far - 1.);
+        for i in 0..side {
+            let u = x + (east - x) * ((i as f64 + 0.5) * step / far - 1.);
+            let tile = tiles.iter().find(|t| (u as u32, v as u32) == (t.tile.x, t.tile.y));
+            out.push(tile.map_or(f32::NAN, |t| t.at(u.fract(), v.fract())));
+        }
+    }
+    out
+}
+
+/// The tiles under that grid, at most four.
+pub fn under(anchor: (f64, f64), span: f64) -> Vec<TileId> {
+    let mut tiles = vec![];
+    for (e, n) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+        let (lat, lon) = crate::analysis::route::geographic(anchor, e * span, n * span);
+        let id = TileId::containing(lat, lon, ZOOM);
+        if !tiles.contains(&id) { tiles.push(id); }
+    }
+    tiles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::route::geographic;
+
+    /// A tile with `metres` at each pixel (column, row from the north).
+    fn encoded(metres: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(SIDE * SIDE * 3);
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let v = ((metres(x, y) + 32768.) * 256.).round() as u32;
+                rgb.extend([(v >> 16) as u8, (v >> 8) as u8, v as u8]);
+            }
+        }
+        let mut webp = vec![];
+        image_webp::WebPEncoder::new(&mut webp).encode(&rgb, SIDE as u32, SIDE as u32, image_webp::ColorType::Rgb8).unwrap();
+        webp
+    }
+
+    #[test]
+    fn heights_survive_the_encoding_and_line_up_across_a_tile_border() {
+        let id = TileId::containing(47.378_f64.to_radians(), 8.54_f64.to_radians(), ZOOM);
+        let east = TileId { x: id.x + 1, ..id };
+        // A slope to the east, through both tiles.
+        let tile = |id: TileId, from: f32| Heights::decode(id, &encoded(|x, _| from + x as f32 * 0.25)).unwrap();
+        let (a, b) = (tile(id, 400.), tile(east, 528.));
+        assert!((a.at(0.5, 0.5) - 463.875).abs() < 0.01 && Heights::decode(id, b"no").is_none());
+        let corner = id.lat_lon(1., 0.5);
+        assert_eq!(under(corner, 384.), [id, east]);
+        let grid = grid(&[&a, &b], corner, 256, 1.5);
+        let pixel = id.width_m() as f32 / SIDE as f32;
+        for (i, j) in [(0, 0), (60, 200), (128, 40), (250, 128)] {
+            let east = (i as f32 + 0.5) * 1.5 - 192.;
+            let expected = 527.875 + east / pixel * 0.25;
+            assert!((grid[j * 256 + i] - expected).abs() < 0.13, "{i} {j}: {} {expected}", grid[j * 256 + i]);
+        }
+        // Off both tiles nothing is known.
+        assert!(super::grid(&[&a], corner, 256, 1.5)[255].is_nan());
+        let nodata = Heights::decode(id, &encoded(|_, _| -32768.)).unwrap();
+        assert!(super::grid(&[&nodata], geographic(corner, -200., 0.), 256, 1.5).iter().all(|h| h.is_nan()));
+    }
+}

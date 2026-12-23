@@ -37,6 +37,7 @@ pub mod model;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod renderer;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub mod lift;
 pub mod street_light;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod texture;

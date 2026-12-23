@@ -8,9 +8,11 @@ pub enum Job {
     Map,
     /// Matching the lanes with the photo, four times a second.
     Snap,
+    /// The raised ground, decoding a tile or building the field.
+    Hills,
 }
 
-const JOBS: usize = 2;
+const JOBS: usize = 3;
 
 impl Job {
     /// Frames to wait before going ahead anyway.
@@ -18,6 +20,7 @@ impl Job {
         match self {
             Job::Map => 1,
             Job::Snap => 6,
+            Job::Hills => 12,
         }
     }
 }
@@ -66,9 +69,9 @@ mod tests {
         for _ in 0..70 {
             turn.next_frame();
             turn.take();
-            for job in [Job::Map, Job::Snap] { ran[job as usize] += u32::from(turn.may(job, true)); }
+            for job in [Job::Map, Job::Snap, Job::Hills] { ran[job as usize] += u32::from(turn.may(job, true)); }
         }
-        assert_eq!(ran, [35, 10]);
+        assert_eq!(ran, [35, 10, 5]);
         turn.next_frame();
         assert!(turn.may(Job::Map, false) && turn.may(Job::Snap, false));
     }

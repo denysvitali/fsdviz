@@ -163,6 +163,11 @@ impl Capture {
         Ok(Self { scene, live: Window::default(), layers, file, blocks, data, cursor: 0, start, previous: start, duration, night, initial_night, overview: None, trace: None })
     }
 
+    /// Raise the ground beside the road, which the dashboard never does.
+    pub fn hills(&mut self) {
+        self.layers = self.layers.with(Layer::Hills, true);
+    }
+
     pub fn overview(&mut self, driven: bool) {
         self.trace = driven.then(trace::Trace::default);
         self.scene.set_view(View::Overhead);

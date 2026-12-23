@@ -36,7 +36,8 @@ struct Mast {
 // share and power (lamps.rs `Lamp`).
 fn lantern(at: vec4f, look: vec4f) -> vec3f {
     let reach = select(0., look.y + 0.22, look.y > 0.);
-    return (lamps.place * vec4f(at.xy + at.zw * reach, look.x + select(0., 0.12, look.y > 0.), 1.)).xyz;
+    return (lamps.place * vec4f(at.xy + at.zw * reach, look.x + select(0., 0.12, look.y > 0.), 1.)).xyz
+        + vec3f(0., lift_at((lamps.place * vec4f(at.xy, 0., 1.)).xz), 0.);
 }
 
 struct Corner {
@@ -92,7 +93,7 @@ fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
     p.y *= standing(foot.xz) * step(0.01, look.w) * lamps.look.x * (1. - smoothstep(215., 245., length(foot.xz)));
     let along = vec2f(-at.w, at.z);
     var out: Mast;
-    out.world = (lamps.place * vec4f(at.xy + at.zw * p.x + along * p.z, p.y, 1.)).xyz;
+    out.world = (lamps.place * vec4f(at.xy + at.zw * p.x + along * p.z, p.y, 1.)).xyz + vec3f(0., lift_at(foot.xz), 0.);
     out.clip = frame.view_proj * vec4f(out.world, 1.);
     out.normal = (lamps.place * vec4f(at.zw * c.normal.x + along * c.normal.z, c.normal.y, 0.)).xyz;
     let lens = select(f32(abs(c.normal.y) < 0.5), f32(c.normal.y < -0.5), arm);

@@ -214,7 +214,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
-    var lit = env_lit(base, vec3f(0.0, 1.0, 0.0), tile.world);
+    var lit = env_lit(base, upward, tile.world);
     lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, smoothstep(-aa, aa, d))));
     let open_water = kind.w * smoothstep(-aa, aa, d);
     if (open_water > 0.004) {

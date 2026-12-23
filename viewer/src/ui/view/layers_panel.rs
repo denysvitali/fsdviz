@@ -158,6 +158,16 @@ pub fn LayersPanel(
                             <Show when=move || has(Layer::RealBuildings)>
                                 <small>{crate::scenery::BUILDINGS_CREDIT}</small>
                             </Show>
+                            <Show when=move || has(Layer::Hills)>
+                                <Show when=move || !has(Layer::RealBuildings)>
+                                    <small>"Real ground height needs Real buildings & bridges."</small>
+                                </Show>
+                                <small>
+                                    "Terrain · "
+                                    <a href=crate::scenery::TERRAIN_SURVEYS target="_blank" rel="noreferrer">{crate::scenery::TERRAIN_CREDIT}</a>
+                                    " · only where a fine survey exists"
+                                </small>
+                            </Show>
                             <Show when=move || has(Layer::Aerial)>
                                 <Show when=move || s.layers.get().mode().uses_map()>
                                     <small>"Real buildings & bridges supplies the street map. Imagery adds greenery and road detail."</small>

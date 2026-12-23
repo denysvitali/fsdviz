@@ -39,13 +39,13 @@ struct BuildingOut {
 
 const HIDDEN: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 
-// How far east and north the part stands off the map, metres, and how much
-// of it shows.
-fn stand(packed_id: u32) -> vec3f {
+// How far east and north the part stands off the map, metres, how much of
+// it shows, and how high its ground lies (hillside.rs MOST).
+fn stand(packed_id: u32) -> vec4f {
     let id = packed_id & 0xfffffu;
     let width = textureDimensions(parts).x;
     let t = textureLoad(parts, vec2u(id % width, id / width), 0);
-    return vec3f((round(t.xy * 255.0) - 128.0) / 40.0, t.z);
+    return vec4f((round(t.xy * 255.0) - 128.0) / 40.0, t.z, 20.0 * t.w * frame.hills[0].w);
 }
 
 // Real buildings are fully transparent from here on (render/haze.rs: the
@@ -53,10 +53,13 @@ fn stand(packed_id: u32) -> vec3f {
 const FADE_NEAR: f32 = 150.0;
 const FADE_FAR: f32 = 300.0;
 
-fn building_world(v: BuildingIn, shift: vec2f) -> vec3f {
-    var world = (tile.model * vec4f(v.position.xy + shift, v.position.z, 1.0)).xyz;
+fn building_world(v: BuildingIn, stands: vec4f) -> vec3f {
+    var world = (tile.model * vec4f(v.position.xy + stands.xy, v.position.z, 1.0)).xyz;
     // Footings reach below the ground: no gap on the valley or a slope.
-    world.y -= select(0.0, 0.3, v.position.z < 0.01);
+    world.y += select(stands.w, -0.3, v.position.z < 0.01);
+    if (((v.id >> 20u) & 15u) == MAP_SPILL && frame.scenery.y > 0.5) {
+        world.y = v.position.z + 1.02 * lift_at(world.xz);
+    }
     return world;
 }
 
@@ -67,7 +70,7 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 @vertex
 fn vs_buildings(v: BuildingIn) -> BuildingOut {
     let stands = stand(v.id);
-    let world = building_world(v, stands.xy);
+    let world = building_world(v, stands);
     var out: BuildingOut;
     out.clip = select(HIDDEN, frame.view_proj * vec4f(world, 1.0), stands.z > 0.0);
     out.world = world;
@@ -89,6 +92,10 @@ fn vs_buildings(v: BuildingIn) -> BuildingOut {
     if (frame.scenery.y > 0.5) {
         out.facade = map_facade(v, out.facade);
     }
+    // The windows ride up with their floors, over a taller plinth.
+    if (v.position.z < 0.01 && v.normal.z < 0.5) {
+        out.facade.y -= stands.w;
+    }
     out.style = fract(f32(v.id & 0xfffffu) * 0.618034 + 0.31);
     out.material = v.id >> 20u;
     return out;
@@ -97,7 +104,7 @@ fn vs_buildings(v: BuildingIn) -> BuildingOut {
 @vertex
 fn vs_buildings_shadow(v: BuildingIn) -> @builtin(position) vec4f {
     let stands = stand(v.id);
-    let world = building_world(v, stands.xy);
+    let world = building_world(v, stands);
     let light_only = frame.scenery.y > 0.5 && ((v.id >> 20u) & 15u) == MAP_SPILL;
     return select(HIDDEN, frame.shadow * vec4f(world, 1.0), stands.z > 0.5 && !light_only);
 }
@@ -362,6 +369,10 @@ fn building(in: BuildingOut) -> vec4f {
         let toned = mix(vec3f(grey), grey * hue, 0.45);
         albedo = mix(albedo, clamp(toned, vec3f(0.0), vec3f(1.0)), 0.6 * around.a * ortho.look.y);
         albedo = wall_finish(in, albedo, blur);
+    }
+    // The cellar of a house above the road faces it in stone.
+    if (in.facade.y < -0.02 && abs(n.y) < 0.5) {
+        return env_out(wall(in.world, n, in.world.y - in.facade.y, 1.5, false, max(blur.x, blur.y)), in.world) * alpha;
     }
     // Contact darkening at footings. Fade it above the plinth.
     albedo *= 0.62 + 0.38 * smoothstep(0.0, 0.65, in.world.y);

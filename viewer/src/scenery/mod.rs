@@ -33,6 +33,8 @@
 //! ([`cache::TileCache`]) bounds memory, concurrency and retries.
 pub mod cache;
 pub mod details;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub mod elevation;
 pub mod google;
 pub mod mvt;
 pub mod nearby;
@@ -57,6 +59,9 @@ const SETTLED: u32 = 30;
 
 /// Credit lines, shown wherever the layer is on.
 pub const BUILDINGS_CREDIT: &str = "Buildings · © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles · © Overture Maps Foundation";
+/// What the provider asks for, and where it names the surveys.
+pub const TERRAIN_CREDIT: &str = "© Mapterhorn";
+pub const TERRAIN_SURVEYS: &str = "https://mapterhorn.com/attribution";
 pub const IMAGERY_CREDIT: &str = "Imagery · SWISSIMAGE © swisstopo · Esri, Vantor, Earthstar Geographics, GIS User Community";
 
 /// The renderer's tile hub: one cache and source for every scenery layer,
@@ -149,7 +154,7 @@ impl Scenery {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn overture(&mut self, source: Source, tile: TileId) -> TileState {
+    pub fn optional(&mut self, source: Source, tile: TileId) -> TileState {
         debug_assert!(source.optional());
         self.cache.state(TileKey { source, tile })
     }

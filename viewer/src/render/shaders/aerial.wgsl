@@ -57,6 +57,76 @@ struct AerialOut {
     @location(3) @interpolate(flat) map: vec4f, // scene metres to tile uv
 }
 
+fn leaf_map(leaf: Leaf) -> vec4f {
+    let east = leaf.north.zw - leaf.north.xy;
+    let down = leaf.south.zw - leaf.north.xy;
+    let det = east.x * down.y - east.y * down.x;
+    return vec4f(down.y, -down.x, -east.y, east.x) * (leaf.uv.zzww - leaf.uv.xxyy) / det;
+}
+
+// The ground's normal, and whether it rises here: no lane guess runs up a
+// bank. The flat ground keeps both.
+var<private> upward: vec3f = vec3f(0., 1., 0.);
+var<private> hill: f32 = 0.;
+// Metres past the kerb the map drew, once `aerial_colour` ran.
+var<private> past_kerb: f32 = 4.;
+
+// Where the ground is raised it is drawn again on top, as a mesh. The flat
+// quads write no depth, so whatever it leaves out looks as before.
+struct RaisedOut {
+    @builtin(position) clip: vec4f,
+    @location(0) world: vec3f,
+    @location(1) uv: vec2f,
+    @location(2) @interpolate(flat) masked: f32,
+    @location(3) @interpolate(flat) map: vec4f,
+    @location(4) normal: vec3f,
+}
+
+// `CELLS`² squares per leaf, six vertices each (aerial_gpu.rs). A leaf uses
+// the first `masked.y`² of them.
+@vertex
+fn vs_raised(@builtin(vertex_index) i: u32) -> RaisedOut {
+    let leaf = leaves[i / (6u * 128u * 128u)];
+    let side = u32(leaf.masked.y);
+    let cell = i / 6u % (128u * 128u);
+    var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
+    let square = vec2u(cell % side, cell / side);
+    let east = (leaf.north.zw - leaf.north.xy) / f32(side);
+    let south = (leaf.south.zw - leaf.north.xy) / f32(side);
+    var out: RaisedOut;
+    let corner = leaf.north.xy + east * f32(square.x) + south * f32(square.y);
+    let rise = vec4f(lift_at(corner), lift_at(corner + east), lift_at(corner + south), lift_at(corner + east + south));
+    if (all(rise < vec4f(0.02))) {
+        out.clip = vec4f(2., 2., 2., 1.);
+        return out;
+    }
+    let t = vec2f(square + order[i % 6u]) / f32(side);
+    let p = leaf.north.xy + (leaf.north.zw - leaf.north.xy) * t.x + (leaf.south.zw - leaf.north.xy) * t.y;
+    let grade = vec2f(lift_at(p + vec2f(1., 0.)) - lift_at(p - vec2f(1., 0.)), lift_at(p + vec2f(0., 1.)) - lift_at(p - vec2f(0., 1.)));
+    out.world = vec3f(p.x, AERIAL_Y + lift_at(p), p.y);
+    out.clip = frame.view_proj * vec4f(out.world, 1.);
+    out.normal = vec3f(-0.5 * grade.x, 1., -0.5 * grade.y);
+    out.uv = mix(leaf.uv.xy, leaf.uv.zw, t);
+    out.masked = leaf.masked.x;
+    out.map = leaf_map(leaf);
+    return out;
+}
+
+@fragment
+fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
+    upward = normalize(in.normal);
+    hill = smoothstep(0.3, 0.8, in.world.y - AERIAL_Y);
+    let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map));
+    // The mesh is coarser than a kerb: the road and its paint stay flat.
+    // Higher up a hole would show what is under the hill.
+    let scan = measured_edge(in.world.xz);
+    let kerb = select(4., min(past_kerb, network_edge(in.world.xz)), hill < 0.6);
+    if (min(kerb, select(4., scan.x, scan.y > 0.5)) < 0.12) {
+        discard;
+    }
+    return colour;
+}
+
 @vertex
 fn vs_aerial(@builtin(vertex_index) i: u32) -> AerialOut {
     let leaf = leaves[i / 6u];
@@ -73,10 +143,7 @@ fn vs_aerial(@builtin(vertex_index) i: u32) -> AerialOut {
     out.world = world;
     out.uv = uvs[k];
     out.masked = leaf.masked.x;
-    let east = north.zw - north.xy;
-    let down = south.zw - north.xy;
-    let det = east.x * down.y - east.y * down.x;
-    out.map = vec4f(down.y, -down.x, -east.y, east.x) * (uv.zzww - uv.xxyy) / det;
+    out.map = leaf_map(leaf);
     return out;
 }
 
@@ -379,7 +446,7 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     let estimate = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
     // The estimated lane can swing across a whole traffic island, and the
     // map can be metres off. What the car remembers is neither.
-    let d = rounded_union(mix(estimate, scan.x, scan.y), marked, 1.35);
+    let d = rounded_union(mix(mix(estimate, mapped.x, hill), scan.x, scan.y), marked, 1.35);
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     // The driven path and observed outline both grow with the car. A
     // wider street can still have a kerb if a mapped lane runs along it.
@@ -476,6 +543,10 @@ fn flags(world: vec2f, pixel: f32, past: f32) -> vec3f {
 
 @fragment
 fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
+    return aerial_colour(in);
+}
+
+fn aerial_colour(in: AerialOut) -> vec4f {
     // Derivatives first, in uniform control flow.
     // A mild unsharp mask against a level-coarser copy offsets bilinear
     // softness; the difference is clamped so edges never ring.
@@ -509,7 +580,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     let ahead = -in.world.z;
     let fade_length = min(38.0, max(13.0, end * mix(0.58, 0.36, aerial.overlay.w)));
     let reach = max(select(0.0, aerial.wake.x, frame.scenery.y > 0.5), 1.0 - smoothstep(max(7.0, end - fade_length), max(10.0, end), ahead));
-    surface *= reach;
+    surface *= reach * (1. - hill);
     // Continue the kerb around the back of a parking bay. Masking it
     // under parked cars would leave a gap in the footway on both sides.
     let bay = select(widths.w, widths.z, offset < 0.0);
@@ -542,6 +613,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.) * aerial.map_uv[0].w;
     if (frame.scenery.y > 0.5 || scans > 0. || aerial.markings[0].w > 0.) {
         let edge = map_edge(in.world.xz, tangent, estimate, select(1e3, offset, in.masked > 0.5), reach, measured, marked);
+        past_kerb = edge.d;
         let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
         let weight = select(max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d))), 1., frame.scenery.y > 0.5);
         if (weight > 0.001) {
@@ -628,7 +700,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
             let stone = vec3f(0.185, 0.177, 0.164) * (0.84 + light * 0.8 + graininess * 0.40) * paver;
             let grass = mix(vec3f(0.085, 0.128, 0.061), albedo, 0.54) * (1.0 + graininess * 0.54);
             let clean = mix(stone, grass, garden);
-            let shadowed = env_lit(clean, vec3f(0.0, 1.0, 0.0), in.world);
+            let shadowed = env_lit(clean, upward, in.world);
             lit = mix(lit, shadowed, frontage);
         }
         color = finish(mix(lit, air(in.world), mist)) * photo_weight;
@@ -649,7 +721,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
                 material = mix(material, flags(in.world.xz, pixel, drive.x), pad);
             }
         }
-        let shade = env_lit(material, vec3f(0.0, 1.0, 0.0), in.world);
+        let shade = env_lit(material, upward, in.world);
         color += finish(mix(shade, air(in.world), haze(in.world))) * solid;
     }
     color *= 1. - 0.24 * measured.y * (1. - smoothstep(0., 0.38 + measured.z, abs(kerb)));

@@ -993,6 +993,7 @@ fn Credits(s: State) -> impl IntoView {
         let google = layers.has(Layer::Aerial) && crate::scenery::google::settings().active().is_some();
         [
             (layers.has(Layer::RealBuildings), "© OpenStreetMap · OpenMapTiles · OpenFreeMap · Overture"),
+            (layers.has(Layer::RealBuildings) && layers.has(Layer::Hills), crate::scenery::TERRAIN_CREDIT),
             (layers.has(Layer::Aerial), "© swisstopo · Esri, Vantor, Earthstar Geographics"),
             (google, "© Google"),
         ].into_iter().filter_map(|(on, text)| on.then_some(text)).collect::<Vec<_>>().join(" · ")

@@ -27,6 +27,7 @@ struct Frame {
     tint: vec4f,     // unlit palettes relative to midday, 1 without recorded light
     street: array<vec4f, 2>, // scene x,z,1 -> light field u, v; lamp power, field span
     city: vec4f,     // toward the built-up area (x, z), its size, -
+    hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
 }
 
 struct Lamp {
@@ -52,6 +53,8 @@ struct Material {
 // 3 and 4 belong to the frame meter.
 @group(0) @binding(5) var light_field: texture_2d<f32>;
 @group(0) @binding(6) var light_sampler: sampler;
+@group(0) @binding(7) var lift_field: texture_2d<f32>;
+@group(0) @binding(8) var lift_sampler: sampler;
 
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var base_texture: texture_2d<f32>;
@@ -211,6 +214,23 @@ fn own_lamps(world: vec3f, n: vec3f) -> vec3f {
 // LED street light, about 3800 K, to old sodium.
 fn street_colour(amber: f32) -> vec3f {
     return mix(vec3f(1., 0.80, 0.56), vec3f(1., 0.52, 0.16), amber);
+}
+
+// Height of the ground beside the road (render/layers/hillside.rs), zero on
+// it. Vertex stage only. The car stays in sight: nothing rises into the view
+// from the camera down to it, nor right beside it.
+fn lift_at(p: vec2f) -> f32 {
+    if (frame.hills[0].w <= 0.) {
+        return 0.;
+    }
+    let at = vec3f(p, 1.);
+    let uv = vec2f(dot(at, frame.hills[0].xyz), dot(at, frame.hills[1].xyz));
+    let field = textureSampleLevel(lift_field, lift_sampler, uv, 0.).xy;
+    let car = vec2f(0., -1.35);
+    let ray = frame.camera.xz - car;
+    let along = saturate(dot(p - car, ray) / max(dot(ray, ray), 0.01));
+    let clear = 0.8 * frame.camera.y * along + 0.67 * max(0., distance(p, car + ray * along) - 4.);
+    return min(mix(field.x, field.y, frame.hills[1].w) * frame.hills[0].w, clear);
 }
 
 // Street lamps after dark, baked around the car (render/layers/lamps.rs):

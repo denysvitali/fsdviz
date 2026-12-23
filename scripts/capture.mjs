@@ -101,7 +101,7 @@ async function capture(o) {
   process.umask(0o077);
   const out = directory(o.out);
   console.log(`Writing to ${out}`);
-  if (scenery && o.background === "osm") console.log("OpenFreeMap can see the area. No aerial imagery used for rendering.");
+  if (scenery && o.background === "osm") console.log(`OpenFreeMap${o.hills ? " and Mapterhorn" : ""} can see the area. No aerial imagery used for rendering.`);
   else if (scenery) console.log("Map providers can see the area. Use --offline to disable map requests.");
   else if (!o.offline) console.log("This detail level omits online scenery.");
   if (o.path === "driven") console.log("Replay overview with the driven path from subsequent local poses.");
@@ -125,7 +125,8 @@ async function capture(o) {
     await page.route("**/*", (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) {
-        const allowed = scenery && (o.background !== "osm" || url.origin === "https://tiles.openfreemap.org");
+        const open = ["https://tiles.openfreemap.org", ...(o.hills ? ["https://tiles.mapterhorn.com"] : [])];
+        const allowed = scenery && (o.background !== "osm" || open.includes(url.origin));
         return allowed ? route.continue() : route.abort();
       }
       const asset = assets.get(url.pathname);
@@ -135,7 +136,7 @@ async function capture(o) {
     if (failure) throw failure;
     await page.setInputFiles("input", recording);
     const duration = await page.evaluate((opts) => window.openCapture(opts), {
-      width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, offline: !scenery, links: !!(o.links || o.streetview),
+      width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, links: !!(o.links || o.streetview),
     });
     const schedule = plan(o, duration);
     console.log(`${duration.toFixed(3)} s recording · ${schedule.stills} PNGs · ${schedule.frames} video frames`);

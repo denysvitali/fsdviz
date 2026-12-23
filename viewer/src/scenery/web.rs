@@ -269,6 +269,8 @@ async fn tile(shared: Rc<RefCell<Shared>>, key: TileKey, url: String, persist: b
             Fetched::Failed
         }
         Ok((204 | 400 | 404 | 410 | 413, _)) => Fetched::Missing,
+        // Optional detail must never trip the other providers' backoff.
+        _ if key.source.optional() => Fetched::Refused,
         _ => Fetched::Failed,
     };
     shared.borrow_mut().done.push((key, fetched));
