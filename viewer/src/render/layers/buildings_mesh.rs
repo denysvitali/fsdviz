@@ -538,7 +538,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenery::mvt::overture::Roof;
+    use crate::scenery::mvt::overture::{Height, Roof};
     use crate::scenery::mvt::{self, Footprint};
 
     const TILE: &[u8] = include_bytes!("../../scenery/testdata/14-8549-5810.pbf");
@@ -593,8 +593,8 @@ mod tests {
         square(&mut b, 0.4, 0.4, 0.003, mvt::DEFAULT_HEIGHT, 0.);
         square(&mut b, 0.5, 0.5, 0.015, mvt::DEFAULT_HEIGHT, 0.);
         square(&mut b, 0.6, 0.6, 0.015, 13., 0.);
-        b.footprints[0].design.default_height = true;
-        b.footprints[1].design.default_height = true;
+        b.footprints[0].design.height = Height::Missing;
+        b.footprints[1].design.height = Height::Missing;
         let plan = Plan::new(tile(), &b);
         assert!(plan.parts[0].height < 3.);
         assert!(plan.parts[1].height > 8.);

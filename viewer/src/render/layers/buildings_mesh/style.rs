@@ -3,7 +3,7 @@
 //! building keeps its look when its tile is replaced or reloaded.
 use super::roof::End;
 use super::Part;
-use crate::scenery::mvt::overture::{Roof, Use};
+use crate::scenery::mvt::overture::{Height, Roof, Use};
 use crate::scenery::mvt::DEFAULT_HEIGHT;
 
 type Colour = [u8; 3];
@@ -111,19 +111,24 @@ impl Style {
     }
 }
 
-/// Neither source knew this height: a garage, a house or a block by its size.
+/// A height nobody mapped: a garage, a house or a block by its size. A model's
+/// estimate can only raise that.
 pub(super) fn height(part: &Part, area: f32) -> f32 {
-    if !part.design.default_height || part.height != DEFAULT_HEIGHT || part.min_height > 0. || part.design.floors > 0 {
-        return part.height;
-    }
+    let least = match part.design.height {
+        Height::Mapped => return part.height,
+        Height::Estimated => part.height,
+        Height::Missing if part.height != DEFAULT_HEIGHT => return part.height,
+        Height::Missing => 0.,
+    };
+    if part.min_height > 0. || part.design.floors > 0 { return part.height; }
     let roll = draw(seed(part), 0);
-    match area {
+    least.max(match area {
         a if a < 40. => 2.9,
         a if a < 80. => 4.6 + roll,
         a if a < 260. => 6.9 + 2. * roll,
         a if a < 900. => 8.4 + 3. * roll,
         _ => 7.5 + 2. * roll,
-    }
+    })
 }
 
 fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
@@ -163,13 +168,17 @@ mod tests {
     }
 
     #[test]
-    fn mapped_values_win_and_only_default_heights_are_guessed() {
+    fn mapped_values_win_and_only_unmapped_heights_are_guessed() {
         assert_eq!(height(&part(12.3, 0.), 100.), 12.3);
         let mut missing = part(DEFAULT_HEIGHT, 0.);
         assert_eq!(height(&missing, 100.), DEFAULT_HEIGHT);
-        missing.design.default_height = true;
+        missing.design.height = Height::Missing;
         assert!(height(&missing, 100.) > 6.);
         assert!(height(&missing, 20.) < 3.);
+        // A model saw a house as tall as a garage, and a tower.
+        let (mut low, mut tower) = (part(3.4, 0.), part(24., 0.));
+        (low.design.height, tower.design.height) = (Height::Estimated, Height::Estimated);
+        assert_eq!((height(&low, 100.), height(&tower, 100.)), (height(&missing, 100.), 24.));
         let mut p = part(9., 0.);
         for (roof, top) in [(Roof::Flat, Top::Flat), (Roof::Gable, Top::Pitched(End::Gable)), (Roof::Hip, Top::Pitched(End::Hip))] {
             p.design.roof = roof;

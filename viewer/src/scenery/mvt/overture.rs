@@ -21,6 +21,19 @@ pub enum Use {
     Industrial,
 }
 
+/// How far to trust a building's height.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Height {
+    /// Mapped or surveyed, or from the mapped floors.
+    #[default]
+    Mapped,
+    /// Read off aerial photos by a model. Against the Swiss surface model
+    /// these are a quarter to a half too low, most of all on a hillside.
+    Estimated,
+    /// The source had no individual height or usable floor count.
+    Missing,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Design {
     pub usage: Use,
@@ -28,8 +41,7 @@ pub struct Design {
     pub rise: f32,
     pub roof_colour: Option<[u8; 3]>,
     pub floors: u8,
-    /// The source had no individual height or usable floor count.
-    pub default_height: bool,
+    pub height: Height,
 }
 
 #[derive(Default)]
@@ -37,6 +49,7 @@ struct Properties<'a> {
     id: Option<&'a [u8]>,
     parent: Option<&'a [u8]>,
     height: Option<f32>,
+    sources: &'a [u8],
     base: Option<f32>,
     bottom: u8,
     walls: Option<[u8; 3]>,
@@ -53,6 +66,7 @@ impl<'a> Properties<'a> {
             (b"is_underground", Value::Bool(b)) => self.underground = b,
             (b"has_parts", Value::Bool(b)) => self.parts = b,
             (b"height", Value::Number(n)) if n.is_finite() && n > 0. => self.height = Some(n as f32),
+            (b"sources", Value::Text(t)) => self.sources = t,
             (b"min_height", Value::Number(n)) if n.is_finite() => self.base = Some(n as f32),
             (b"num_floors", Value::Number(n)) => self.design.floors = n as u8,
             (b"min_floor", Value::Number(n)) => self.bottom = n as u8,
@@ -98,6 +112,13 @@ impl<'a> Properties<'a> {
     }
 }
 
+/// Whether `sources`, a list of JSON objects, credits the height to
+/// Microsoft's model. `@height_source` names OpenStreetMap even then.
+fn estimated(sources: &[u8]) -> bool {
+    let has = |object: &[u8], text: &[u8]| object.windows(text.len()).any(|w| w == text);
+    sources.split(|&b| b == b'}').any(|o| has(o, b"/properties/height") && has(o, b"Microsoft ML"))
+}
+
 pub fn buildings(tile: &[u8]) -> Result<Buildings> {
     let mut out = Buildings::default();
     let parts = layer(tile, b"building_part")?;
@@ -112,6 +133,11 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
             }
             let mut p = Properties::default();
             layer.tags(tags, |k, v| p.read(k, v))?;
+            if p.height.is_some() && estimated(p.sources) {
+                p.design.height = Height::Estimated;
+                // Counted floors tell more.
+                if p.design.floors > 0 { (p.height, p.design.height) = (None, Height::Mapped); }
+            }
             let (height, base) = p.dimensions();
             if p.underground || height <= base || (p.parts && p.id.is_some_and(|id| parents.contains(id))) {
                 continue;
@@ -122,11 +148,26 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
                 parents.insert(id);
             }
             p.design.floors = p.design.floors.saturating_sub(p.bottom);
-            p.design.default_height = p.height.is_none() && height == DEFAULT_HEIGHT;
+            if p.height.is_none() && height == DEFAULT_HEIGHT { p.design.height = Height::Missing; }
             for footprint in &mut out.footprints[start..] {
                 footprint.design = p.design;
             }
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_height_from_the_model_counts_as_an_estimate() {
+        let osm = r#"[{"dataset":"OpenStreetMap","property":""}"#;
+        let model = r#"{"property":"/properties/height","dataset":"Microsoft ML Buildings","confidence":0.97}]"#;
+        assert!(estimated(format!("{osm},{model}").as_bytes()));
+        // An outline from the model, and a height from a survey.
+        let outline = r#"[{"dataset":"Microsoft ML Buildings","property":""},{"dataset":"USGS Lidar","property":"/properties/height"}]"#;
+        assert!(!estimated(outline.as_bytes()) && !estimated(format!("{osm}]").as_bytes()) && !estimated(b""));
+    }
 }

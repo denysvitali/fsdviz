@@ -184,24 +184,48 @@ struct Tile {
     to_local: Option<Affine2>,
 }
 
-#[cfg(target_arch = "wasm32")]
+/// Where a tile stands with its Overture buildings.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Detail {
-    /// Waiting for Overture since this time, ms.
-    Base(Option<f64>),
+    /// Not drawn yet, waiting for them since this time, ms.
+    Awaited(Option<f64>),
+    /// Drawn without them since this time, ms.
+    Late(f64),
     Settled,
 }
 
 /// How long a tile waits for its Overture buildings before it is drawn
-/// without them. It then stays as it is: a swap in view replaces every
-/// building and the trees between them.
+/// without them.
 #[cfg(target_arch = "wasm32")]
 const PATIENCE_MS: f64 = 3000.;
+/// For this long a tile drawn without them still counts as loading. A slow
+/// connection would otherwise keep houses of the wrong height and roof.
+#[cfg(any(test, target_arch = "wasm32"))]
+const LOADING_MS: f64 = 15_000.;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Detail {
+    /// Whether the buildings are welcome now. A swap replaces every building
+    /// of the tile and the trees between them, so a late one happens while
+    /// the tile still loads, or at a `cut`: a pause or a seek.
+    fn welcome(&mut self, now: f64, patience: f64, cut: bool) -> bool {
+        if let Self::Awaited(since) = self {
+            if now - *since.get_or_insert(now) > patience { *self = Self::Late(now); }
+        }
+        match *self {
+            Self::Awaited(_) => true,
+            Self::Late(since) => cut || now - since <= LOADING_MS,
+            Self::Settled => false,
+        }
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 impl Tile {
-    /// Whether its buildings are final.
-    fn settled(&self, quality: Quality) -> bool {
-        quality == Quality::Fast || matches!(self.detail, Detail::Settled)
+    /// Whether its buildings can be drawn.
+    fn ready(&self, quality: Quality) -> bool {
+        quality == Quality::Fast || !matches!(self.detail, Detail::Awaited(_))
     }
 
     /// Swap the footprint set as a unit. Keep the OpenFreeMap land,
@@ -521,6 +545,12 @@ impl SceneLayer for RealBuildings {
             hybrid_mix,
             mode,
         };
+        // The cache drops what a frame doesn't ask for. A paused scene would
+        // never get the buildings that came too late.
+        #[cfg(target_arch = "wasm32")]
+        for t in self.tiles.iter().filter(|t| matches!(t.detail, Detail::Late(_))) {
+            r.scenery.optional(crate::scenery::Source::Overture, t.id);
+        }
         if self.last == Some(signature) && !self.busy && !self.grove.borrow().news {
             return;
         }
@@ -570,7 +600,7 @@ impl SceneLayer for RealBuildings {
                     id,
                     data: Data::Waiting,
                     #[cfg(target_arch = "wasm32")]
-                    detail: if BROWSER_DETAIL { Detail::Base(None) } else { Detail::Settled },
+                    detail: if BROWSER_DETAIL { Detail::Awaited(None) } else { Detail::Settled },
                     fit: TileFit::default(),
                     raised: Default::default(),
                     to_local: None,
@@ -589,18 +619,16 @@ impl SceneLayer for RealBuildings {
             // Full-quality browser scenes upgrade one tile per frame, after
             // base coverage. Range fetches share the normal tile cache limits.
             #[cfg(target_arch = "wasm32")]
-            if let (Quality::Full, Detail::Base(since), Data::Planned(_) | Data::Empty) = (f.quality, &mut t.detail, &t.data) {
-                let now = crate::render::now_ms();
+            if f.quality == Quality::Full && matches!(t.data, Data::Planned(_) | Data::Empty) {
                 let patience = if signature.preparing { 900. } else { PATIENCE_MS };
-                if now - *since.get_or_insert(now) > patience {
-                    t.detail = Detail::Settled;
-                }
-                self.busy = true;
-                match r.scenery.optional(crate::scenery::Source::Overture, id) {
-                    TileState::Ready(bytes) if self.decoder.idle() => self.decoder.upgrade(t, &bytes, &mut decoded),
-                    TileState::Ready(_) => self.busy = true,
-                    TileState::Missing => t.detail = Detail::Settled,
-                    _ => {}
+                if t.detail.welcome(crate::render::now_ms(), patience, sought || !f.playing) {
+                    self.busy |= !t.ready(f.quality);
+                    match r.scenery.optional(crate::scenery::Source::Overture, id) {
+                        TileState::Ready(bytes) if self.decoder.idle() => self.decoder.upgrade(t, &bytes, &mut decoded),
+                        TileState::Ready(_) => self.busy = true,
+                        TileState::Missing => t.detail = Detail::Settled,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -664,10 +692,10 @@ impl SceneLayer for RealBuildings {
         // Keep the live satellite view close and grounded in the image.
         if BROWSER_DETAIL || mapped || (signature.aerial && detail == SceneryDetail::Full) {
             #[cfg(target_arch = "wasm32")]
-            let settled = |t: &&Tile| t.settled(f.quality);
+            let ready = |t: &&Tile| t.ready(f.quality);
             #[cfg(not(target_arch = "wasm32"))]
-            let settled = |_: &&Tile| true;
-            let plan = |id| self.tiles.iter().find(|t| t.id == id).filter(settled).and_then(|t| match &t.data {
+            let ready = |_: &&Tile| true;
+            let plan = |id| self.tiles.iter().find(|t| t.id == id).filter(ready).and_then(|t| match &t.data {
                 Data::Planned(plan) => Some(&**plan),
                 _ => None,
             });
@@ -681,7 +709,7 @@ impl SceneLayer for RealBuildings {
             let nearby = tile::around(lat, lon, 75., ZOOM, MAX_TILES);
             let waiting = self.tiles.iter().filter(|t| nearby.contains(&t.id)).any(|t| {
                 #[cfg(target_arch = "wasm32")]
-                if !t.settled(f.quality) { return true; }
+                if !t.ready(f.quality) { return true; }
                 matches!(t.data, Data::Waiting | Data::Decoding)
             });
             r.scenery.wait_for_map(waiting || signature.pending || r.street_map.redrawing());
@@ -782,7 +810,7 @@ impl SceneLayer for RealBuildings {
         let mut want: Vec<Slot> = Vec::new();
         for t in &self.tiles {
             #[cfg(target_arch = "wasm32")]
-            if !t.settled(f.quality) { continue; }
+            if !t.ready(f.quality) { continue; }
             // Nothing is drawn before the walls were tested once.
             let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.fit.settled()) else { continue };
             let at = to_local.apply(car);
@@ -842,6 +870,21 @@ mod tests {
 
     fn slot(chunk: usize, distance: f64) -> Slot {
         Slot { tile: TileId { z: 14, x: 1, y: 1 }, chunk, distance, fine: false }
+    }
+
+    #[test]
+    fn late_buildings_replace_the_plain_ones_only_while_loading_or_at_a_cut() {
+        let mut tile = Detail::Awaited(None);
+        assert!(tile.welcome(500., 900., false) && tile.welcome(1400., 900., false));
+        assert_eq!(tile, Detail::Awaited(Some(500.)));
+        // Drawn without them from here on, and still welcome for a while.
+        assert!(tile.welcome(1401., 900., false));
+        assert_eq!(tile, Detail::Late(1401.));
+        assert!(tile.welcome(1401. + LOADING_MS, 900., false));
+        // Driving on, nothing changes in view. A pause or a seek hides it.
+        assert!(!tile.welcome(1402. + LOADING_MS, 900., false));
+        assert!(tile.welcome(1e6, 900., true) && !tile.welcome(1e6, 900., false));
+        assert!(!Detail::Settled.welcome(0., 900., true));
     }
 
     #[test]

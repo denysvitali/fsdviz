@@ -439,7 +439,7 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
         let group = &mut out.footprints[start..];
         if missing || (height == DEFAULT_HEIGHT && group.len() > 1) {
             for footprint in group {
-                footprint.design.default_height = true;
+                footprint.design.height = overture::Height::Missing;
             }
         }
     }
@@ -648,8 +648,8 @@ mod tests {
         assert!(buildings(&synthetic(&[3, 3])).unwrap().footprints.is_empty());
         let missing = buildings(&synthetic(&[])).unwrap();
         assert_eq!(missing.footprints[0].height, DEFAULT_HEIGHT);
-        assert!(missing.footprints[0].design.default_height);
-        assert!(!f.design.default_height);
+        assert_eq!(missing.footprints[0].design.height, overture::Height::Missing);
+        assert_eq!(f.design.height, overture::Height::Mapped);
         assert!(buildings(&synthetic(&[9, 0])).is_err());
         assert!(buildings(&synthetic(&[0])).is_err());
         assert_eq!(buildings(&[]).unwrap(), Buildings::default());
