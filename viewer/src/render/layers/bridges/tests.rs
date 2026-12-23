@@ -100,10 +100,40 @@ fn our_own_bridge_and_its_other_carriageway_are_never_lifted() {
 }
 
 #[test]
+fn a_bridge_over_a_stream_stays_on_the_ground_unless_it_joins_one_that_does_not() {
+    let culvert = way(&[[40., -20.], [40., 1.]], 3.6);
+    let roads = [road(&NORTH), road(&[[40., -200.], [40., -20.]]), road(&[[40., 1.], [40., 200.]])];
+    let route = drive(&NORTH);
+    let works = plan(std::slice::from_ref(&culvert), &roads, &route);
+    assert!(works.decks.is_empty() && works.level == [culvert.line.clone()]);
+    // A slip road onto a flyover crosses nothing itself.
+    let over = way(&[[-90., 60.], [40., 60.], [150., 60.]], 5.);
+    let slip = way(&[[60., 0.], [90., 40.], [130., 59.]], 3.6);
+    let works = plan(&[culvert, over, slip], &roads, &route);
+    assert_eq!((works.decks.len(), works.level.len()), (2, 1));
+}
+
+#[test]
+fn a_slip_road_we_pass_stays_on_our_level_unless_it_passes_over_us() {
+    let route = drive(&NORTH);
+    // Leaves our road at y = 0 and crosses another that ends beside us.
+    let slip = road(&[[0., 0.], [6., 40.], [14., 70.]]);
+    let below = road(&[[60., 20.], [40., 85.], [9., 100.]]);
+    let deck = way(&[[14., 70.], [30., 110.]], 3.6);
+    let works = plan(std::slice::from_ref(&deck), &[road(&NORTH), slip.clone(), below], &route);
+    assert_eq!(works.decks.len(), 1);
+    assert_eq!(stands(&works, &route, 150.)[0].0, 0.);
+    // One that turns back over us is a flyover.
+    let over = way(&[[14., 70.], [16., 100.], [0., 125.], [-40., 135.]], 3.6);
+    let works = plan(&[over], &[road(&NORTH), slip], &route);
+    assert_eq!(stands(&works, &route, 150.)[0].0, 1.);
+}
+
+#[test]
 fn the_ground_map_leaves_out_the_decks_above_us_only() {
-    let over = Overhead { anchor: (0.8, 0.1), lines: vec![vec![Vec2::new(0., -100.), Vec2::new(0., 100.)]], version: 0 };
+    let over = Overhead { anchor: (0.8, 0.1), lines: vec![vec![Vec2::new(0., -100.), Vec2::new(0., 100.)]], level: vec![], version: 0 };
     let (lat, lon) = crate::analysis::route::geographic(over.anchor, 50., 0.);
-    let lines = over.about((lat, lon));
+    let [lines, _] = over.about((lat, lon));
     let at = |x: f32, y: f32| Vec2::new(x - 50., y);
     assert!(Overhead::holds(&lines, at(1.5, 0.), at(1., 20.)));
     // Our own road crosses below it, and another runs beside it.
@@ -126,7 +156,7 @@ fn levels_count_the_decks_below_and_a_bridge_over_our_bridge_is_one_up() {
     let route = drive(&NORTH);
     let cross = |y: f32, layer| Way { layer, ..way(&[[-60., y], [60., y]], 4.) };
     let ours = way(&[[0., -60.], [0., 60.]], 4.);
-    let roads = [road(&[[0., -300.], [0., -60.]]), road(&[[0., 60.], [0., 300.]])];
+    let roads = [road(&[[0., -300.], [0., -60.]]), road(&[[0., 60.], [0., 300.]]), road(&[[-90., -30.], [90., -30.]]), road(&[[-15., 20.], [-15., 60.]])];
     // Level 4 on the map, over nothing: a plain bridge.
     let works = plan(&[cross(150., 4), cross(0., 3), ours], &roads, &route);
     let by = |y: f32| works.decks.iter().position(|d| d.line().iter().all(|p| (p.y - y).abs() < 1.)).unwrap();
@@ -145,9 +175,10 @@ fn tiles_repeat_a_way_in_their_buffer_but_it_is_drawn_once() {
     let line = [[-60., 0.], [60., 0.]];
     let half = |x: [f32; 2]| [Vec2::new(x[0], -800.), Vec2::new(x[1], 800.)];
     let ways = [way(&line, 4.)];
+    let below = [road(&[[20., -90.], [20., 90.]])];
     let works = Works::plan(&[
-        Source { offset: Vec2::ZERO, bounds: half([-800., 0.]), ways: &ways, roads: &[] },
-        Source { offset: Vec2::ZERO, bounds: half([0., 800.]), ways: &ways, roads: &[] },
+        Source { offset: Vec2::ZERO, bounds: half([-800., 0.]), ways: &ways, roads: &below },
+        Source { offset: Vec2::ZERO, bounds: half([0., 800.]), ways: &ways, roads: &below },
     ], &[]);
     assert_eq!(works.decks.len(), 1);
     assert!((length(&works.decks[0].line()) - 120.).abs() < 0.1);
@@ -160,7 +191,7 @@ fn neighbours_share_a_structure_and_footways_stay_on_it() {
         Way { kind: Kind::Path, ..way(&[[-60., -7.], [60., -7.]], 1.8) },
         Way { kind: Kind::Railway, ..way(&[[-60., 60.], [60., 60.]], 2.4) },
     ];
-    let works = plan(&ways, &[], &[]);
+    let works = plan(&ways, &[road(&NORTH)], &[]);
     assert_eq!(works.decks.len(), 3);
     let at = |y: f32| { let d = works.decks.iter().find(|d| (d.line()[0].y - y).abs() < 0.1).unwrap(); d.stations[d.mapped.start + 2] };
     let (a, b) = (at(0.), at(11.));
@@ -174,7 +205,7 @@ fn neighbours_share_a_structure_and_footways_stay_on_it() {
 fn a_slip_road_merges_without_a_notch_in_the_edge() {
     let main = way(&[[0., -80.], [0., 80.]], 6.);
     let slip = way(&[[-30., -80.], [-14., -40.], [0., 10.]], 3.6);
-    let works = plan(&[main, slip], &[], &[]);
+    let works = plan(&[main, slip], &[road(&[[-200., -50.], [200., -50.]])], &[]);
     // The left edge of the pair, every metre up to well past the merge.
     let edge = |y: f32| works.decks.iter().flat_map(|d| d.stations.windows(2).map(|w| {
         let left = |s: &Station| { let west = usize::from(s.side.x < 0.); s.at + s.side * (s.half[west] * if west == 1 { 1. } else { -1. }) };
@@ -195,7 +226,7 @@ fn a_slip_road_merges_without_a_notch_in_the_edge() {
 #[test]
 fn live_follows_the_mapped_road_ahead() {
     let bend = [[0., 30.], [0., 100.], [30., 160.], [90., 200.]];
-    let works = plan(&[way(&[[0., -30.], [0., 30.]], 4.)], &[road(&[[0., -200.], [0., -30.]]), road(&bend)], &[]);
+    let works = plan(&[way(&[[0., -30.], [0., 30.]], 4.)], &[road(&[[0., -200.], [0., -30.]]), road(&bend), road(&[[-90., 0.], [90., 0.]])], &[]);
     let ahead = works.ahead(Vec2::new(2., -100.), Vec2::Y, 260.);
     let route = along(&ahead, 0.);
     assert!((length(&ahead) - 260.).abs() < 1.);

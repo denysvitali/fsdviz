@@ -1,5 +1,5 @@
 //! From a tile's loose bridge ways to continuous decks.
-use super::{apart, bounds, foot, length, Deck, Flow, Kind, Source, Station, ALONGSIDE, LEVEL, REACH};
+use super::{apart, bounds, foot, length, Deck, Flow, Kind, Sample, Source, Station, ALONGSIDE, LEVEL, REACH};
 use crate::render::layers::street_map::network::half as half_width;
 use glam::Vec2;
 
@@ -148,23 +148,26 @@ pub fn chains(mut lines: Vec<Line>) -> Vec<Line> {
 }
 
 fn cross(a: &[Vec2], b: &[Vec2]) -> bool {
-    !apart(bounds(a), bounds(b), 0.) && a.windows(2).any(|v| b.windows(2).any(|w| {
-        let (d, e) = (v[1] - v[0], w[1] - w[0]);
-        let norm = d.perp_dot(e);
-        let (t, u) = ((w[0] - v[0]).perp_dot(e) / norm, (w[0] - v[0]).perp_dot(d) / norm);
-        norm.abs() > 1e-6 && (0.0..=1.).contains(&t) && (0.0..=1.).contains(&u)
-    }))
+    !apart(bounds(a), bounds(b), 0.) && a.windows(2).any(|v| b.windows(2).any(|w| meeting([v[0], v[1]], [w[0], w[1]]).is_some()))
+}
+
+/// Where two segments cross.
+fn meeting(v: [Vec2; 2], w: [Vec2; 2]) -> Option<Vec2> {
+    let (d, e) = (v[1] - v[0], w[1] - w[0]);
+    let norm = d.perp_dot(e);
+    let (t, u) = ((w[0] - v[0]).perp_dot(e) / norm, (w[0] - v[0]).perp_dot(d) / norm);
+    (norm.abs() > 1e-6 && (0.0..=1.).contains(&t) && (0.0..=1.).contains(&u)).then(|| v[0] + d * t)
 }
 
 /// Levels above the ground. A deck is one higher than the highest it
 /// crosses over, whatever the map numbers it.
-pub fn ranks(lines: &[Line]) -> Vec<u8> {
+pub fn ranks(lines: &[Line], raised: &[bool]) -> Vec<u8> {
     let mut order: Vec<usize> = (0..lines.len()).collect();
     order.sort_by_key(|&i| lines[i].layer);
     let mut out = vec![1; lines.len()];
     for level in order.chunk_by(|&i, &j| lines[i].layer == lines[j].layer) {
         for &i in level {
-            let below = order.iter().filter(|&&j| lines[j].layer < lines[i].layer && cross(&lines[i].points, &lines[j].points));
+            let below = order.iter().filter(|&&j| raised[j] && lines[j].layer < lines[i].layer && cross(&lines[i].points, &lines[j].points));
             out[i] = 1 + below.map(|&j| out[j]).max().unwrap_or(0);
         }
         // Two carriageways stay level, though only one may cross a path.
@@ -176,6 +179,30 @@ pub fn ranks(lines: &[Line]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Which decks something on the map passes below: a road, our own path or a
+/// lower deck. Those that run into one of these, or beside it as its other
+/// carriageway, are up there with it.
+pub fn raised(lines: &[Line], streets: &[Street], route: &[Sample]) -> Vec<bool> {
+    // The road that leads onto a deck touches its end, too.
+    let inside = |l: &Line, p: Vec2| [l.points[0], l.points[l.points.len() - 1]].iter().all(|e| e.distance(p) > 2. * SAME);
+    let below = |l: &Line, a: Vec2, b: Vec2| l.points.windows(2).any(|w| meeting([w[0], w[1]], [a, b]).is_some_and(|p| inside(l, p)));
+    let mut out: Vec<bool> = lines.iter().map(|l| {
+        let area = bounds(&l.points);
+        lines.iter().any(|o| o.layer < l.layer && cross(&l.points, &o.points))
+            || streets.iter().filter(|s| !apart(area, s.bounds, 0.)).any(|s| s.points.windows(2).any(|w| below(l, w[0], w[1])))
+            || route.windows(2).any(|w| w[0].at.distance(w[1].at) < 20. && below(l, w[0].at, w[1].at))
+    }).collect();
+    let joined = |a: &Line, b: &Line| {
+        let ends = |a: &Line, b: &Line| [a.points[0], a.points[a.points.len() - 1]].iter().any(|&p| foot(p, &b.points).is_some_and(|f| f.0 < 2. * SAME));
+        a.layer == b.layer && a.kind == b.kind && (ends(a, b) || ends(b, a) || beside(&a.points, &b.points))
+    };
+    loop {
+        let more: Vec<usize> = (0..lines.len()).filter(|&i| !out[i] && (0..lines.len()).any(|j| out[j] && joined(&lines[i], &lines[j]))).collect();
+        if more.is_empty() { return out; }
+        more.into_iter().for_each(|i| out[i] = true);
+    }
 }
 
 /// Whether most of `line` runs alongside `of`, no farther than the two
@@ -259,7 +286,7 @@ pub fn deck(line: &Line, rank: u8) -> Option<Deck> {
     if points.len() < 2 { return None; }
     let stations = stations(&smooth(&points), line.half, LEVEL * f32::from(rank));
     // Nothing continues past a cut: it is out of sight.
-    Some(Deck { kind: line.kind, rank, half: line.half, mapped: 0..stations.len(), stations, columns: vec![], cut: line.cut, abutment: [false; 2], flow: line.flow })
+    Some(Deck { kind: line.kind, rank, half: line.half, mapped: 0..stations.len(), stations, columns: vec![], cut: line.cut, abutment: [false; 2], ours: false, flow: line.flow })
 }
 
 /// Lanes, slip roads and carriageways of one level side by side read as one:

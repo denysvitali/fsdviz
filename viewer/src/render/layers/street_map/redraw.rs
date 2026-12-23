@@ -32,8 +32,8 @@ pub(super) struct Redraw {
     pub painter: land::Painter,
     /// The driven path about the anchor.
     route: Vec<Vec2>,
-    /// The decks above it.
-    overhead: Vec<Vec<Vec2>>,
+    /// The decks above it, and the bridges at its level.
+    overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
     part: Part,
@@ -161,7 +161,7 @@ impl Redraw {
             let first = segments.len();
             if !s.structure {
                 cuts.outside(s.a, s.b, |a, b| segments.push(raster::Segment { a, b, ends: [s.ends[0] || a != s.a, s.ends[1] || b != s.b], ..*s }));
-            } else if follows(s.a, s.b, &self.route) && !Overhead::holds(&self.overhead, s.a, s.b) {
+            } else if Overhead::holds(&self.overhead[1], s.a, s.b) || follows(s.a, s.b, &self.route) && !Overhead::holds(&self.overhead[0], s.a, s.b) {
                 segments.push(*s);
             }
             if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }

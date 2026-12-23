@@ -135,7 +135,7 @@ impl Works {
             };
             let at = meeting.or_else(beside);
             let base = at.map_or(0, level);
-            let own = meeting.is_some_and(ours);
+            let own = meeting.map_or(deck.ours, ours);
             let blocked = |part: std::ops::Range<usize>| near.clone().any(|i| owned[i].is_none() && deck.solid_at(route[i].at, part.clone()));
             Stand {
                 presence: f32::from(!own && !twin && deck.rank > base),

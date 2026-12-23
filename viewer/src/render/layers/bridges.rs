@@ -134,6 +134,9 @@ pub struct Deck {
     cut: [bool; 2],
     /// Ends up there on an abutment, for want of room to come down.
     abutment: [bool; 2],
+    /// Our own road leads straight onto it. Unless it passes over us it is
+    /// on our level then, and what it crosses lies lower.
+    ours: bool,
     flow: Flow,
 }
 
@@ -155,19 +158,28 @@ pub struct Stand {
 pub struct Works {
     pub decks: Vec<Deck>,
     streets: Vec<Street>,
+    /// Bridges with nothing on the map below them, over a stream or a
+    /// culvert. They are roads on the ground like any other.
+    level: Vec<Vec<Vec2>>,
 }
 
 impl Works {
     /// `route`: the driven path as far as it is known.
     pub fn plan(sources: &[Source], route: &[Sample]) -> Self {
-        let (lines, streets) = lines::gather(sources);
+        let (lines, mut streets) = lines::gather(sources);
         let chains = lines::chains(lines);
-        let ranks = lines::ranks(&chains);
-        let mut decks: Vec<Deck> = chains.iter().zip(ranks).flat_map(|(c, rank)| lines::deck(c, rank)).collect();
+        let raised = lines::raised(&chains, &streets, route);
+        let ranks = lines::ranks(&chains, &raised);
+        let mut level = vec![];
+        for (chain, _) in chains.iter().zip(&raised).filter(|(c, up)| !**up && c.kind == Kind::Road) {
+            streets.push(Street { bounds: bounds(&chain.points), points: chain.points.clone(), half: chain.half, flow: chain.flow });
+            level.push(chain.points.clone());
+        }
+        let mut decks: Vec<Deck> = chains.iter().zip(ranks).zip(raised).filter(|(_, up)| *up).flat_map(|((c, rank), _)| lines::deck(c, rank)).collect();
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let mut works = Self { decks, streets };
+        let mut works = Self { decks, streets, level };
         let owned = works.owned(route);
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
         lines::meet(&mut works.decks);
@@ -217,21 +229,22 @@ impl Deck {
     }
 }
 
-/// The middles of the decks above our road. The ground map leaves them out:
-/// it has only what is on our own level.
+/// What the ground map needs to know: the middles of the decks above our
+/// road, which it leaves out, and of the bridges at its own level.
 #[derive(Default)]
 pub struct Overhead {
     anchor: (f64, f64),
     lines: Vec<Vec<Vec2>>,
+    level: Vec<Vec<Vec2>>,
     /// Bumps when a deck becomes ours, or no longer is.
     pub version: u64,
 }
 
 impl Overhead {
-    /// The lines in metres about another anchor.
-    pub fn about(&self, anchor: (f64, f64)) -> Vec<Vec<Vec2>> {
+    /// Both in metres about another anchor.
+    pub fn about(&self, anchor: (f64, f64)) -> [Vec<Vec<Vec2>>; 2] {
         let (e, n) = local_position(anchor, self.anchor);
-        self.lines.iter().map(|l| l.iter().map(|&p| p + Vec2::new(e as f32, n as f32)).collect()).collect()
+        [&self.lines, &self.level].map(|lines| lines.iter().map(|l| l.iter().map(|&p| p + Vec2::new(e as f32, n as f32)).collect()).collect())
     }
 
     /// Whether the road a–b is one of those decks. Two maps draw the same
@@ -310,6 +323,11 @@ impl Overpasses {
                 Source { offset: Vec2::new(e as f32, n as f32), bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads }
             }).collect();
             self.works = Works::plan(&sources, &self.route);
+            if live {
+                // Now that the roads are known, so is where ours goes on.
+                self.look_ahead(pose);
+                self.works = Works::plan(&sources, &self.route);
+            }
         }
         // A recording knows its route from the start.
         let read = live && self.read.is_none_or(|t| !(0.0..0.25).contains(&(pose.time - t)));
@@ -317,9 +335,7 @@ impl Overpasses {
             self.read = Some(pose.time);
             if live {
                 self.route = self.driven(look);
-                let (at, heading) = self.place(pose);
-                let ahead = self.works.ahead(at, heading, ride::WINDOW);
-                self.route.extend(ride::along(&ahead, pose.meters as f32));
+                self.look_ahead(pose);
             }
             self.owned = self.works.owned(&self.route);
         }
@@ -328,8 +344,10 @@ impl Overpasses {
             let goals = self.works.stands(&self.route, &self.owned, meters);
             let turned = !plan && goals.iter().zip(&self.goals).any(|(a, b)| a.presence != b.presence);
             if plan || turned {
-                let lines = self.works.decks.iter().zip(&goals).filter(|(_, s)| s.presence > 0.).map(|(d, _)| d.line()).collect();
-                self.overhead = std::rc::Rc::new(Overhead { anchor: self.anchor, lines, version: self.overhead.version + u64::from(turned) });
+                let (up, down): (Vec<_>, Vec<_>) = self.works.decks.iter().zip(&goals).partition(|(_, s)| s.presence > 0.);
+                let lines = up.into_iter().map(|(d, _)| d.line()).collect();
+                let level = self.works.level.iter().cloned().chain(down.into_iter().filter(|(d, _)| d.ours).map(|(d, _)| d.line())).collect();
+                self.overhead = std::rc::Rc::new(Overhead { anchor: self.anchor, lines, level, version: self.overhead.version + u64::from(turned) });
             }
             (self.goals, self.asked) = (goals, meters);
         }
@@ -345,6 +363,11 @@ impl Overpasses {
                 ramps: [0, 1].map(|e| ease(s.ramps[e], to.ramps[e], step)), road: to.road,
             };
         }
+    }
+
+    fn look_ahead(&mut self, pose: &PoseSample) {
+        let (at, heading) = self.place(pose);
+        self.route.extend(ride::along(&self.works.ahead(at, heading, ride::WINDOW), pose.meters as f32));
     }
 
     /// A pose about the anchor, and its heading.

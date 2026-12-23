@@ -9,8 +9,10 @@ const STEP: f32 = 4.;
 /// How far beyond its end a deck may stay up to get clear of roads, and the
 /// road is followed for its ramp, metres.
 const SEEK: f32 = 150.;
+/// Road between ours and a deck too short to climb there, metres.
+const NEARBY: f32 = 120.;
 /// A ramp's length in heights of the deck: the least, and with room.
-const RUN: [f32; 2] = [3., 9.];
+const RUN: [f32; 2] = [3., 14.];
 /// A deck that comes down stands on walls below this height, metres.
 const WALLED: f32 = 3.;
 /// Half the car's own way through, metres.
@@ -70,6 +72,7 @@ pub fn ramps(decks: &mut [Deck], streets: &[Street], route: &[Sample], owned: &[
     for (k, pair) in exits.iter().enumerate() {
         for (e, exit) in pair.iter().enumerate() {
             let Some(exit) = exit else { continue };
+            decks[k].ours |= from_us(&decks[k], exit, others(route, owned, k));
             let (ramp, wall) = ramp(&decks[k], exit, streets, &raised, others(route, owned, k));
             if ramp.is_empty() {
                 let down = descent(&decks[k], e, streets, others(route, owned, k));
@@ -97,6 +100,13 @@ pub fn ramps(decks: &mut [Deck], streets: &[Street], route: &[Sample], owned: &[
             }
         }
     }
+}
+
+/// Whether we drive the road that leads to this end, close to it.
+fn from_us<'a>(deck: &Deck, exit: &Exit, mut route: impl Iterator<Item = &'a Sample>) -> bool {
+    !exit.used.is_empty() && route.any(|r| foot(r.at, &exit.path).is_some_and(|(d, _, dir, along)| {
+        d < deck.half.min(4.) && along < NEARBY && r.heading.perp_dot(dir).abs() < ALONGSIDE
+    }))
 }
 
 /// Cross-sections from just past the end of the deck down to the ground.
