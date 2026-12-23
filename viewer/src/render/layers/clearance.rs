@@ -47,6 +47,8 @@ const FENCE: f32 = 0.4;
 /// Ground overlays float over road paint and parking scans (bay
 /// outlines sit at 10.4 cm), stacked a few mm apart.
 const DECAL: f32 = 0.11;
+/// In ordinary traffic the contour fades out up to here, metres.
+const NEARBY: f64 = 1.5;
 /// Where zone washes start off the body.
 const GAP_BODY: f64 = 0.04;
 /// Where chips float: off the body, above the ground.
@@ -99,6 +101,10 @@ pub struct Moment<'a> {
     pub presence: f32,
     /// Show uncertainty during a manoeuvre, never for a pending file read.
     pub status: bool,
+    /// Reversing or still correcting after it. In ordinary traffic the
+    /// contour only shows what is close: a white or dashed outline of
+    /// everything around would read as road paint.
+    pub parking: bool,
     /// The live camera sees both bumpers, including the trailing one.
     pub follow: bool,
 }
@@ -115,7 +121,7 @@ impl Moment<'_> {
             // seek. Drop the previous reading while that block loads.
             let pending = contour.is_none() && log.proximity_index_at(time)
                 .is_some_and(|i| time - log.proximity_time(i) < 0.5);
-            f(Moment { fp, contour, arc, presence, status: parking && !pending, follow: false })
+            f(Moment { fp, contour, arc, presence, status: parking && !pending, parking, follow: false })
         })
     }
 }
@@ -179,7 +185,8 @@ impl Overlay {
 
     /// The contour: confirmed pairs get a fence and a line on a casing,
     /// each end tinted by its own clearance; unconfirmed ones grey dashes.
-    pub fn wall(&mut self, fp: &Footprint, contour: Contour) {
+    /// Unless `parking`, only pairs about to need a warning.
+    pub fn wall(&mut self, fp: &Footprint, contour: Contour, parking: bool) {
         let lift = |y: f32| Vec3::Y * (DECAL + y);
         let uv = [[0., 0.], [0., 1.], [1., 0.], [1., 1.]];
         let (mut along, mut last) = (0.0, None);
@@ -190,13 +197,18 @@ impl Overlay {
             let (ga, gb) = (v3(a, 0.0), v3(b, 0.0));
             if confirmed {
                 let (da, db) = (contour.distance(fp, k, a), contour.distance(fp, k + 1, b));
-                let (ca, cb) = (ramp(da), ramp(db));
+                let shown = |d: f64| {
+                    let c = ramp(d);
+                    if parking { c } else { c.with_w(c.w * ((NEARBY - d) / (NEARBY - CAUTION)).clamp(0., 1.) as f32) }
+                };
+                let (ca, cb) = (shown(da), shown(db));
+                if ca.w.max(cb.w) <= 0. { last = None; continue; }
                 let up = Vec3::Y * FENCE;
                 let (fa, fb) = (fence(ca, da), fence(cb, db));
                 self.quad(Style::Fence, [ga, ga + up, gb, gb + up], [fa, fa, fb, fb], uv, 0.);
                 self.casing(ga + lift(0.0), gb + lift(0.0), 0.15, 0.32 * ca.w.min(cb.w));
                 self.line(ga + lift(0.004), gb + lift(0.004), 0.1, 0.04, ca, cb);
-            } else {
+            } else if parking {
                 let grey = linear(MUTED).extend(0.7);
                 self.strip(Style::Dash, ga + lift(0.002), gb + lift(0.002), 0.05, grey, grey, along as f32, 0.5);
             }
@@ -412,7 +424,7 @@ impl Overlay {
             o.guides(fp, &arc, m.contour.and_then(|c| arc.impact(fp, c)));
         }
         if let Some(c) = m.contour {
-            o.wall(fp, c);
+            o.wall(fp, c, m.parking);
         }
         let behind = if m.follow { !reverse } else { reverse };
         match Reading::of(fp, m.contour) {
@@ -763,7 +775,7 @@ mod tests {
                 [(145.0 + 700.0 * a.cos()) as i16, (700.0 * a.sin()) as i16]
             })
             .collect();
-        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, follow: true };
+        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, parking: true, follow: true };
         let o = Overlay::build(&moment(Some(Contour::new(&empty)), arc, 1.0));
         assert_eq!(o.labels, ["NO RETURNS"]);
         assert!(o.screen.iter().all(|v| v.position[2] < CAR.front as f32));
@@ -779,11 +791,28 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_traffic_shows_no_outline_that_could_be_road_paint() {
+        // Returns 60 cm beside the mirrors, then 2 m ahead, and one the car
+        // doesn't confirm.
+        let ring = [200, 160, 201, 160, 590, -45, 590, -50, -300, 40, -300, 50];
+        let build = |parking| {
+            let contour = Contour { ring: &ring, cm: Some(&[60, 60, 200, 200, -1, -1]) };
+            let mut o = Overlay::default();
+            o.wall(&CAR, contour, parking);
+            o
+        };
+        let (driving, parking) = (build(false), build(true));
+        assert!(styles(&parking).contains(&(Style::Dash as u8)) && !styles(&driving).contains(&(Style::Dash as u8)));
+        assert!(!driving.vertices.is_empty() && driving.vertices.len() < parking.vertices.len());
+        assert!(driving.vertices.iter().all(|v| v.position[2] > CAR.front as f32));
+    }
+
+    #[test]
     fn a_closer_side_wall_does_not_hide_the_front_gap() {
         let ring = [200, 148, 201, 148, 456, -45, 456, -50];
         let contour = Contour { ring: &ring, cm: Some(&[55, 55, 86, 86]) };
         let moment = Moment {
-            fp: CAR, contour: Some(contour), presence: 1., status: false, follow: true,
+            fp: CAR, contour: Some(contour), presence: 1., status: false, parking: false, follow: true,
             arc: Arc::new(crate::log::ape::DRIVE, 0., CAR.wheelbase),
         };
         let o = Overlay::build(&moment);
