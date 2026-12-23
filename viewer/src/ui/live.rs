@@ -102,13 +102,11 @@ fn live_window_parity() {
         let now = display_pose(log, poses, time, false);
         Registration::default().at(&log.route, poses, now.as_ref(), time)
     }
-    fn roadside(log: &crate::log::Log, time: f64) -> Vec<(f64, &[crate::log::ObsPoint])> {
-        let stream = &log.edges;
-        let end = stream.index_at(time).map_or(0, |i| i + 1);
-        (end.saturating_sub(2)..end)
-            .filter(|&i| time - stream.time(i) < crate::analysis::barriers::edge_lifetime(stream.items(i).len()))
-            .map(|i| (stream.time(i), stream.items(i)))
-            .collect()
+    fn roadside(drive: &Drive, time: f64) -> Option<Vec<Vec<crate::analysis::barriers::outline::Lip>>> {
+        let mut memory = drive.roadside.borrow_mut();
+        memory.follow(&drive.log(), time);
+        let [_, known] = memory.at(time);
+        known.map(|(side, _)| side.outline.lines.clone())
     }
     let mut file = std::fs::File::open(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap();
     let mut magic = [0; 8];
@@ -143,7 +141,7 @@ fn live_window_parity() {
                 min_overlap = min_overlap.min(now - live.since);
                 peak = peak.max(log.heap().iter().map(|v| v.1).sum::<usize>());
                 assert_eq!(ground(&log, now), ground(&archive.log(), now), "ground objects changed at {now:.3}");
-                assert_eq!(roadside(&log, now), roadside(&archive.log(), now), "roadside changed at {now:.3}");
+                assert!(roadside(&live.drive, now) == roadside(&archive, now), "roadside changed at {now:.3}");
                 assert!(registration(&log, now) == registration(&archive.log(), now), "map registration changed at {now:.3}");
                 let camera = |l: &crate::log::Log| crate::analysis::clearance::park_view(&l.gears, now, l.speed.sample(now).copied());
                 assert_eq!(camera(&log), camera(&archive.log()), "park view changed at {now:.3}");

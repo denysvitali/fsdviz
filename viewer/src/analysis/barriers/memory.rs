@@ -561,7 +561,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn playing_seeking_and_a_new_live_window_agree() {
+    fn playing_and_seeking_agree() {
         let log = Hairpin { seed: 11 }.drive();
         let mut played = Memory::default();
         let mut t = 0.;
@@ -586,6 +586,43 @@ pub(crate) mod tests {
         early.follow(&cut, 9.5);
         played.follow(&log, 9.5);
         assert!(known(&early, 9.5).1.outline.lines == known(&played, 9.5).1.outline.lines);
+    }
+
+    /// The packets of `log` received from `since` on, as in a new window.
+    fn later(log: &Log, since: f64) -> Log {
+        let mut next = Log::default();
+        next.poses.extend(log.poses.iter().filter(|p| p.time >= since - 0.2));
+        for i in 0..log.raster.len() {
+            if log.raster.time(i) < since { continue; }
+            let area = log.raster.value(i).area.and_then(|b| log.blob(b)).unwrap();
+            let (value, area) = (next.blobs.add(&[]), next.blobs.add(area));
+            next.raster.push(log.raster.time(i), Scan { frame: 0, value, area: Some(area), feature: None });
+        }
+        for i in (0..log.edges.len()).filter(|&i| log.edges.time(i) >= since) {
+            for &p in log.edges.items(i) { next.edges.stage(p).unwrap(); }
+            for &t in log.tracks.items(i) { next.tracks.stage(t).unwrap(); }
+            next.edges.commit(log.edges.time(i), ());
+            next.tracks.commit(log.tracks.time(i), ());
+        }
+        for i in (0..log.speed.len()).filter(|&i| log.speed.time(i) >= since) {
+            next.speed.push(log.speed.time(i), *log.speed.value(i));
+            next.motion.push(log.speed.time(i), Motion::default());
+        }
+        next
+    }
+
+    #[test]
+    fn a_new_live_window_knows_what_the_last_one_did() {
+        let log = Hairpin { seed: 9 }.drive();
+        let mut whole = Memory::default();
+        whole.follow(&log, 17.);
+        let mut handed = Memory::default();
+        for (from, until) in [(0., 6.4), (5.3, 11.27), (10.2, 17.)] { handed.follow(&later(&log, from), until); }
+        assert!(known(&whole, 17.).1.outline.lines == known(&handed, 17.).1.outline.lines);
+        // The last window alone knows less.
+        let mut alone = Memory::default();
+        alone.follow(&later(&log, 10.2), 17.);
+        assert!(known(&whole, 17.).1.outline.lines != known(&alone, 17.).1.outline.lines);
     }
 
     #[test]

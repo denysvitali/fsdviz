@@ -127,11 +127,9 @@ mod gpu {
             let shown = f.layers.has(if live { Toggle::Contours } else { Toggle::Barriers }) && !f.layers.raw_raster();
             r.rails.clear();
             r.kerbs = [None, None];
-            if shown && (live || mapped && section.is_none()) {
-                self.remembered(r, f, live && !mapped);
-            } else if shown {
-                self.packet(r, f, section, mapped);
-            }
+            // Never infer a Live roadside from lane layout.
+            let known = shown && (live || mapped) && self.remembered(r, f, !mapped);
+            if shown && !live && !known { self.packet(r, f, section, mapped); }
             // Native warms empty instance pools before the first frame.
             if cfg!(feature = "native") || !self.instances.is_empty() || self.model.is_some() {
                 let id = *self.model.get_or_insert_with(|| {
@@ -150,10 +148,11 @@ mod gpu {
         }
 
         /// The walls, kerbs and planting of everything driven past lately.
-        fn remembered(&mut self, r: &mut Renderer, f: &Frame, live: bool) {
-            let Some(pose) = f.pose else { return };
-            // Replay's map lays its own street (laid.rs).
-            let ground = live && !f.layers.has(Toggle::SignalsOnly)
+        /// The car's display can have a bare `floor`. False where the car has
+        /// seen nothing yet.
+        fn remembered(&mut self, r: &mut Renderer, f: &Frame, floor: bool) -> bool {
+            let Some(pose) = f.pose else { return false };
+            let ground = !f.layers.has(Toggle::SignalsOnly)
                 && (f.layers.has(Toggle::Aerial) || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
@@ -162,7 +161,7 @@ mod gpu {
                 // Not yet on its way in: there is time to lay it out next frame.
                 [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
                 [old, Some((new, u))] => (old, new, u),
-                _ => { self.shown = None; return }
+                _ => { self.shown = None; return false }
             };
             let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
             if ground {
@@ -179,8 +178,8 @@ mod gpu {
                     r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(of), opacity });
                 }
             }
-            // Only the bare floor needs its kerbs drawn as well.
-            let low = live && !ground;
+            // Only a bare floor needs its kerbs drawn as well.
+            let low = floor && !ground;
             if !self.shown.as_ref().is_some_and(|(of, on)| Rc::ptr_eq(of, &new) && *on == low) {
                 let before = old.as_ref().map_or(vec![], |(old, _)| {
                     let step = packet_frame(&relative(Some(&old.origin), Some(&new.origin)));
@@ -201,6 +200,8 @@ mod gpu {
             let frame = place(&new);
             r.rails.extend(now.iter().flatten().map(|p| frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32))).map(|p| glam::Vec2::new(p.x, p.z)));
             self.place(&wall_parts(now, f.quality == Quality::Fast), frame);
+            // Without scans the car drives out of what it remembers.
+            (new.origin.east - pose.east).hypot(new.origin.north - pose.north) < 20.
         }
 
         /// Illustrative guard rails of one packet, or of the lane estimate.

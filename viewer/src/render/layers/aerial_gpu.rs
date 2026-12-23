@@ -974,8 +974,8 @@ impl SceneLayer for Aerial {
         let opacity = trusted + (1.0 - trusted) * sure as f32;
         uniform.look = [opacity, if r.night { 1.0 } else { 0.0 }, (radius * FADE[0]) as f32, (radius * FADE[1]) as f32];
         uniform.frontage = frontage;
+        if !preparing { p.project_kerbs(r, &mut uniform); }
         if !settled && !preparing {
-            p.project_kerbs(r, &mut uniform);
             if let Some(paving::Placement { rows, field }) = self.paint.borrow_mut().pavement() {
                 uniform.markings = rows;
                 if p.marked.as_ref().is_none_or(|prev| !Rc::ptr_eq(prev, &field)) {
