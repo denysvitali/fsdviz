@@ -8,7 +8,7 @@ pub(crate) mod verge;
 use crate::analysis::barriers::{BoxPart, EdgePoint, Run};
 use crate::analysis::barriers::outline::{Face, Lip, CEILING, FACE, RAIL};
 use crate::analysis::pose::{PoseSample, Relative};
-use glam::{EulerRot, Mat4, Vec3};
+use glam::{EulerRot, Mat4, Vec2, Vec3};
 
 /// The scene transform of an edges packet seen from the playhead pose
 /// (scene.ts: position (dx, 0, dz), rotation atan2(s, c)).
@@ -70,7 +70,9 @@ fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
             for i in 1..from.len() { from[i] = from[i].or(from[i - 1]); }
             for i in (1..from.len()).rev() { from[i - 1] = from[i - 1].or(from[i]); }
         }
-        Rising { face: run.face, from: from.into_iter().zip(&run.line).map(|(q, p)| q.unwrap_or(foot(p))).collect(), to: run.line.clone() }
+        // Half a wall under a bridge carries nothing: it is there at once.
+        let whole = |p: &EdgePoint| p.h > f64::from(SPANS);
+        Rising { face: run.face, from: from.into_iter().zip(&run.line).map(|(q, p)| if whole(p) { *p } else { q.unwrap_or(foot(p)) }).collect(), to: run.line.clone() }
     }).collect();
     for run in old {
         for gone in run.line.chunk_by(|a, b| nearest(new, a).is_none() && nearest(new, b).is_none()).filter(|c| c.len() > 1) {
@@ -80,10 +82,18 @@ fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
     out
 }
 
-/// Outlines of the buildings near the car, east and north in the pose plane.
+/// A stretch of a bridge above our road: its corners in turn, and how high
+/// its underside is.
+pub struct Soffit {
+    pub corners: Vec<[f64; 2]>,
+    pub height: f32,
+}
+
+/// The buildings and bridges near the car, east and north in the pose plane.
 #[derive(Default)]
-pub struct Facades {
+pub struct Built {
     outlines: Vec<Vec<[f64; 2]>>,
+    soffits: Vec<Soffit>,
     /// Bumps when one arrives, leaves or moves.
     version: u32,
 }
@@ -95,13 +105,83 @@ const FRONT: f64 = 1.6;
 const FOOT: f64 = 0.7;
 /// From this height a face can be a building's.
 const FRONT_HEIGHT: f32 = 1.2;
+/// And this high an abutment. A guard rail under a bridge stays one.
+const TALL: f32 = 1.3;
+/// No bridge above a road is lower, and no other wall as high.
+pub const SPANS: f32 = 3.;
 
-impl Facades {
-    pub fn set(&mut self, outlines: Vec<Vec<[f64; 2]>>) {
+impl Built {
+    pub fn set(&mut self, outlines: Vec<Vec<[f64; 2]>>, soffits: Vec<Soffit>) {
         let same = |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 0.3);
-        if self.outlines.len() == outlines.len() && self.outlines.iter().zip(&outlines).all(|(a, b)| same(a, b)) { return; }
-        self.outlines = outlines;
+        if self.outlines.len() == outlines.len() && self.outlines.iter().zip(&outlines).all(|(a, b)| same(a, b))
+            && self.soffits.len() == soffits.len() && self.soffits.iter().zip(&soffits).all(|(a, b)| same(&a.corners, &b.corners) && (a.height - b.height).abs() < 0.1) { return; }
+        (self.outlines, self.soffits) = (outlines, soffits);
         self.version += 1;
+    }
+
+    /// The underside of the bridge above `p`.
+    fn under(&self, p: [f64; 2]) -> Option<f32> {
+        self.soffits.iter().filter(|s| {
+            let side = |i: usize| {
+                let (a, b) = (s.corners[i], s.corners[(i + 1) % s.corners.len()]);
+                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.
+            };
+            (1..s.corners.len()).all(|i| side(i) == side(0))
+        }).map(|s| s.height).min_by(f32::total_cmp)
+    }
+
+    /// What stands tall under a bridge carries it: a wall right up to it.
+    /// `bare` faces only mean something there.
+    fn carry(&self, line: &mut [Lip], origin: &PoseSample, bare: bool) {
+        let up: Vec<_> = (0..line.len()).map(|i| (line[i].height > TALL).then(|| self.under(heading(line, i, origin).0)).flatten()).collect();
+        let mut from = 0;
+        for run in up.chunk_by(|a, b| a.is_some() == b.is_some()) {
+            let (stretch, long) = (&mut line[from..from + run.len()], run.len() as f32 * 0.5 >= FACE);
+            from += run.len();
+            for (p, up) in stretch.iter_mut().zip(run) {
+                match up {
+                    Some(up) if long => (p.face, p.height) = (Face::Solid, *up),
+                    _ if bare => p.height = 0.,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The rest of the walls `lines` have under bridges. An abutment is as
+    /// long as its bridge is wide, but high returns only come from beside the
+    /// car. So it goes straight on either way, up to a `road` or the next.
+    fn span(&self, lines: &[Vec<Lip>], origin: &PoseSample, road: impl Fn(Vec2) -> bool) -> Vec<Vec<Lip>> {
+        // From one carriageway's bridge to the other's.
+        const APART: usize = 8;
+        const REACH: usize = 50;
+        const STEP: f32 = 0.5;
+        const SAME: f32 = 1.2;
+        let carries = |p: &Lip| p.face == Face::Solid && p.height > SPANS;
+        let walls: Vec<_> = lines.iter().flatten().filter(|p| carries(p)).copied().collect();
+        let mut rest: Vec<Vec<Lip>> = vec![];
+        for run in lines.iter().flat_map(|l| l.chunk_by(|a, b| carries(a) == carries(b))).filter(|r| carries(&r[0]) && r.len() as f32 * STEP >= FACE) {
+            let (first, last) = (run[0], run[run.len() - 1]);
+            let along = (last.at - first.at).normalize_or_zero() * STEP;
+            for (end, along) in [(first, -along), (last, along)] {
+                if rest.iter().flatten().any(|p| p.at.distance(end.at) < SAME) { continue; }
+                let (mut line, mut under) = (vec![end], 0);
+                for i in 1..REACH {
+                    let at = end.at + along * i as f32;
+                    let up = self.under([origin.east + f64::from(at.x), origin.north - f64::from(at.y)]);
+                    if road(at) || up.is_none() && i - under > APART { break; }
+                    let next = walls.iter().filter(|p| i as f32 * STEP > SAME && p.at.distance(at) < SAME).min_by(|a, b| a.at.distance(at).total_cmp(&b.at.distance(at)));
+                    if up.is_some() || next.is_some() { under = i; }
+                    line.push(next.copied().unwrap_or(Lip { at, height: up.unwrap_or(line[i - 1].height), ..end }));
+                    if next.is_some() { break; }
+                }
+                line.truncate(under + 1);
+                // The land stays on the same side.
+                if end.at == first.at { line.reverse(); }
+                if line.len() > 1 { rest.push(line); }
+            }
+        }
+        rest
     }
 
     /// Whether a face of this height at `p` in direction `along` belongs to
@@ -309,10 +389,10 @@ pub use gpu::Barriers;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::barriers::memory::Roadside;
+    use crate::analysis::barriers::memory::{further, Roadside};
     use crate::analysis::barriers::{barrier_parts, faces, off_tracks, rail_parts, wall_parts, CAP, WALL};
     use crate::analysis::guard_rail::{guard_rail, POST};
-    use crate::analysis::pose::{relative, with_poses};
+    use crate::analysis::pose::{pose_at, relative, with_poses};
     use crate::analysis::world::Section;
     use crate::render::frame::{Frame, Toggle};
     use crate::render::layers::greenery::hedges::Strips;
@@ -323,7 +403,7 @@ mod gpu {
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::uniforms::Instance;
     use crate::scenery::details::{Class, Fence};
-    use glam::{Vec2, Vec3Swizzles};
+    use glam::Vec3Swizzles;
     use std::rc::Rc;
 
     /// What the parts were last laid out for.
@@ -362,24 +442,32 @@ mod gpu {
     /// face is a wall.
     #[derive(Clone, Copy)]
     struct Map<'a> {
-        facades: &'a Facades,
+        built: &'a Built,
         mapped: Option<&'a Mapped>,
     }
 
     impl Map<'_> {
         fn tell(&self, of: &Roadside) -> [Vec<Vec<Lip>>; 2] {
-            [&of.outline.lines, &of.outline.faces].map(|lines| {
+            let mut far = of.outline.far.clone();
+            for line in &mut far { self.built.carry(line, &of.origin, true); }
+            let mut told = [&of.outline.lines, &of.outline.faces].map(|lines| {
                 let mut lines = lines.clone();
                 for line in &mut lines {
-                    let taken = self.facades.taken(line, &of.origin);
+                    let taken = self.built.taken(line, &of.origin);
                     open(line, &taken);
                     match self.mapped {
                         Some(mapped) => mapped.tell(line, &of.origin),
                         None => line.iter_mut().for_each(|p| p.face = Face::Solid),
                     }
+                    self.built.carry(line, &of.origin, false);
                 }
                 lines
-            })
+            });
+            told[1].extend(far.into_iter().filter(|line| line.iter().any(|p| p.height > 0.)));
+            let road = |p: Vec2| verge::cell(p).is_some_and(|i| of.outline.known[i] < 0);
+            let rest = self.built.span(&told.concat(), &of.origin, road);
+            told[1].extend(rest);
+            told
         }
     }
 
@@ -435,7 +523,7 @@ mod gpu {
     struct Told {
         low: bool,
         ground: bool,
-        facades: u32,
+        built: u32,
         mapped: u32,
     }
 
@@ -484,17 +572,20 @@ mod gpu {
             }
         }
 
-        /// The walls, kerbs and planting of everything driven past lately.
-        /// The car's display can have a bare `floor`. False where the car has
-        /// seen nothing yet.
-        fn remembered(&mut self, r: &mut Renderer, f: &Frame, floor: bool) -> bool {
+        /// The walls, kerbs and planting of everything driven past lately. A
+        /// replay also knows what the car is just about to see. False where
+        /// it has seen nothing yet.
+        fn remembered(&mut self, r: &mut Renderer, f: &Frame, live: bool) -> bool {
+            // How far a replay looks ahead, metres.
+            const AHEAD: f64 = 16.;
             let Some(pose) = f.pose else { return false };
+            let time = if live { f.time } else { further(&f.log.poses, f.time, AHEAD) };
             let ground = !f.layers.has(Toggle::SignalsOnly)
                 && (f.layers.photos() || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
-            memory.follow(f.log, f.time);
-            let (old, new, u) = match memory.at(f.time) {
+            memory.follow(f.log, time);
+            let (old, new, u) = match memory.at(time) {
                 // Not yet on its way in: there is time to lay it out next frame.
                 [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
                 [old, Some((new, u))] => (old, new, u),
@@ -503,8 +594,8 @@ mod gpu {
             let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
             // Only a bare floor needs its kerbs drawn as well.
             if ground { self.mapped.follow(r, f, &pose); }
-            let key = Told { low: floor && !ground, ground, facades: r.facades.version, mapped: self.mapped.version };
-            let map = Map { facades: &r.facades, mapped: ground.then_some(&self.mapped.near) };
+            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version };
+            let map = Map { built: &r.built, mapped: ground.then_some(&self.mapped.near) };
             if self.shown.as_ref().is_some_and(|(_, k)| *k != key) {
                 self.sides.iter_mut().flatten().for_each(|s| s.retell(map));
             }
@@ -589,7 +680,7 @@ mod gpu {
             }
             self.place(&wall_parts(&walls, f.quality == Quality::Fast), frame);
             // Without scans the car drives out of what it remembers.
-            (new.origin.east - pose.east).hypot(new.origin.north - pose.north) < 20.
+            pose_at(&f.log.poses, time).is_some_and(|p| (new.origin.east - p.east).hypot(new.origin.north - p.north) < 20.)
         }
 
         /// Illustrative guard rails of one packet, or of the lane estimate.
@@ -629,7 +720,7 @@ mod gpu {
                 if matches!(p.color, WALL | CAP) { instance.lamps[3] = 255; }
                 if p.color == WALL { instance.lamps[0] = 255; }
                 let top = m.w_axis.y + 0.5 * m.y_axis.y;
-                instance.lamps[2] = (top * 255. / 4.).round() as u8;
+                instance.lamps[2] = (top * 255. / 8.).round() as u8;
                 instance
             }));
         }
@@ -659,12 +750,12 @@ mod tests {
     #[test]
     fn a_house_front_is_no_wall_wherever_the_map_puts_it_within_reason() {
         // A house 12 m long, its front 6 m east of the origin and facing it.
-        let mut facades = Facades::default();
-        facades.set(vec![vec![[6., -6.], [16., -6.], [16., 6.], [6., 6.]]]);
+        let mut built = Built::default();
+        built.set(vec![vec![[6., -6.], [16., -6.], [16., 6.], [6., 6.]]], vec![]);
         let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
         let wall = |x: f32, height: f32, from: i32, to: i32| (from * 2..=to * 2).map(|y| Lip { at: glam::Vec2::new(x, y as f32 * 0.5), height, kerb: 0., sure: 1., face: Face::Wall }).collect::<Vec<_>>();
         let told = |mut line: Vec<Lip>| {
-            let taken = facades.taken(&line, &origin);
+            let taken = built.taken(&line, &origin);
             open(&mut line, &taken);
             line
         };
@@ -685,6 +776,41 @@ mod tests {
         // One that runs up to the front ends at its foot.
         let across = (-20..=12).map(|x| Lip { at: glam::Vec2::new(x as f32 * 0.5, 0.), height: 2., kerb: 0., sure: 1., face: Face::Wall }).collect();
         assert_eq!(left(across), 31);
+    }
+
+    #[test]
+    fn a_tall_face_under_a_bridge_reaches_up_to_it() {
+        // Its underside is 6 m up, across the road from 4 to 16 m north.
+        let mut built = Built::default();
+        built.set(vec![], vec![Soffit { corners: vec![[-8., 4.], [20., 5.], [20., 17.], [-8., 16.]], height: 6. }]);
+        let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
+        let told = |height: f32, from: i32, bare: bool| {
+            let mut line: Vec<_> = (from..60).map(|i| Lip { at: glam::Vec2::new(5., i as f32 * -0.5), height, ..Default::default() }).collect();
+            built.carry(&mut line, &origin, bare);
+            line
+        };
+        let under = |line: &[Lip]| line.iter().filter(|p| p.face == Face::Solid && p.height == 6.).count();
+        // Along both sides of its edges the wall is what it was.
+        let wall = told(1.5, -20, false);
+        assert_eq!(under(&wall), 24);
+        assert!(wall.iter().filter(|p| p.at.y > -4. || p.at.y < -17.).all(|p| p.face == Face::Wall && p.height == 1.5));
+        assert!(told(1.5, -20, true).iter().all(|p| p.height == 0. || p.face == Face::Solid));
+        // Neither a guard rail nor a pillar.
+        assert_eq!([under(&told(0.8, -20, false)), under(&told(1.5, 26, false))], [0; 2]);
+        // Of one known in part, the rest up to both sides of the bridge, but
+        // not into a road.
+        let seen: Vec<_> = wall.iter().filter(|p| (-10.2..-5.8).contains(&p.at.y)).copied().collect();
+        let ends = |road: fn(Vec2) -> bool| built.span(std::slice::from_ref(&seen), &origin, road).iter().map(|l| {
+            assert!(l.iter().all(|p| p.height == 6. && p.face == Face::Solid));
+            (l[0].at.y, l[l.len() - 1].at.y)
+        }).collect::<Vec<_>>();
+        assert_eq!(ends(|_| false), [(-4.5, -6.), (-10., -16.)]);
+        assert_eq!(ends(|p| p.y < -13.), [(-4.5, -6.), (-10., -13.)]);
+        assert!(built.span(&[wall], &origin, |_| false).is_empty());
+        // Two known in part are one.
+        let parts = [1.5, -5.5].map(|by| seen.iter().map(|p| Lip { at: p.at + Vec2::Y * by, ..*p }).collect::<Vec<_>>());
+        let rest = built.span(&parts, &origin, |_| false);
+        assert_eq!(rest.iter().map(|l| (l[0].at.y, l[l.len() - 1].at.y)).collect::<Vec<_>>(), [(-8.5, -11.5), (-15.5, -16.)]);
     }
 
     #[test]
@@ -773,6 +899,9 @@ mod tests {
         // A rail grows out of its end at full height.
         let rail = |to: i32| Run { face: Face::Rail, line: wall(0, to, 3.).line };
         assert!(rising(&[rail(11)], &[rail(20)])[0].from[10..].iter().all(|p| (p.z, p.h) == (10., 1.4)));
+        // What carries a bridge stands all the way up from the start.
+        let high = Run { face: Face::Solid, line: wall(0, 9, 3.).line.iter().map(|p| EdgePoint { h: 5.5, ..*p }).collect() };
+        assert!(rising(&[wall(0, 4, 3.)], &[high])[0].from.iter().all(|p| p.h == 5.5));
         // One further off is another wall.
         assert_eq!(rising(&[wall(0, 9, 3.)], &[wall(0, 9, 4.)]).len(), 2);
     }

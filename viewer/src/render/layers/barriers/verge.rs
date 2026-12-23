@@ -102,7 +102,8 @@ pub fn banks<'a>(lines: impl Iterator<Item = &'a Vec<Lip>>) -> Rc<[Bank]> {
             let outward = (b - a).normalize_or_zero().perp();
             let offset = outward * SHRUB;
             let end = b + offset;
-            if h > 0.56 && a.distance(b) > 0.25 {
+            // Nothing grows under the bridge an abutment carries.
+            if h > 0.56 && h < super::SPANS && a.distance(b) > 0.25 {
                 banks.push(Bank { a: previous.unwrap_or(a + offset), b: end, height: h + 0.85, along, outward });
             }
             along += a.distance(b);
@@ -110,6 +111,12 @@ pub fn banks<'a>(lines: impl Iterator<Item = &'a Vec<Lip>>) -> Rc<[Bank]> {
         }
     }
     banks.into()
+}
+
+/// The cell at `p`, metres from the middle.
+pub fn cell(p: Vec2) -> Option<usize> {
+    let c = ((p + SPAN * 0.5) / CELL).floor();
+    (c.min_element() >= 0. && c.max_element() < SIZE as f32).then(|| c.y as usize * SIZE + c.x as usize)
 }
 
 /// Distance, confidence, height and kerb in each cell, from the nearest piece

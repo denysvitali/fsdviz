@@ -153,10 +153,11 @@ pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
         for stands in points.chunk_by(|a, b| a.1.h > 0. && b.1.h > 0.).filter(|c| c.len() > 1) {
             let mut from = 0;
             for run in stands.chunk_by(|a, b| a.0 == b.0) {
-                // One ends where the next begins.
-                let to = (from + run.len() + 1).min(stands.len());
-                if to - from > 1 { runs.push(Run { face: run[0].0, line: stands[from..to].iter().map(|p| p.1).collect() }); }
+                // One ends where the next begins, at its own height.
+                let mut line: Vec<_> = run.iter().map(|p| p.1).collect();
                 from += run.len();
+                line.extend(stands.get(from).map(|next| EdgePoint { h: line[line.len() - 1].h, ..next.1 }));
+                if line.len() > 1 { runs.push(Run { face: run[0].0, line }); }
             }
         }
     }

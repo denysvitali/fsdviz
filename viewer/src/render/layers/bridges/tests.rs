@@ -64,6 +64,21 @@ fn neither_walls_nor_columns_stand_on_a_road_or_in_our_way() {
 }
 
 #[test]
+fn only_decks_above_us_have_an_underside() {
+    let route = drive(&NORTH);
+    let works = plan(&[way(&[[-30., 0.], [30., 0.]], 4.)], &[road(&NORTH)], &route);
+    let basis = Affine2::from_points([5., 7.], [6., 7.], [5., 8.]);
+    let mut over = Overpasses { goals: works.stands(&route, &works.owned(&route), 150.), works, basis: Some(basis), ..Default::default() };
+    let here = crate::analysis::pose::test_pose(0., 5., 7., 0., false);
+    let soffits = over.soffits(&here);
+    let reach = |k: usize| soffits.iter().flat_map(|s| &s.corners).fold([f64::MAX, f64::MIN], |[lo, hi], p| [lo.min(p[k]), hi.max(p[k])]);
+    for (a, b) in reach(0).iter().chain(&reach(1)).zip([-39., 29., -11.5, -2.5]) { assert!((a - b).abs() < 1.1, "{a} {b}"); }
+    assert!(soffits.iter().all(|s| s.height == LEVEL - mesh::SLAB));
+    over.goals[0].presence = 0.;
+    assert!(over.soffits(&here).is_empty());
+}
+
+#[test]
 fn a_deck_that_ends_at_a_junction_comes_down_before_it() {
     let route = drive(&NORTH);
     // Streets every 15 m past its end: no room for a ramp there.

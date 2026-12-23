@@ -7,7 +7,7 @@ use glam::{Vec2, Vec3};
 /// out past it. An interchange with five levels of ramps needs a third.
 pub const MAX_VERTICES: usize = 72 * 1024;
 /// Slab, girders below it, parapet over its edge and the rail on top.
-const SLAB: f32 = 0.5;
+pub const SLAB: f32 = 0.5;
 const BEAM: [f32; 2] = [0.36, 0.88];
 const PARAPET: [f32; 2] = [0.42, 0.83];
 const RAIL: f32 = 0.73;

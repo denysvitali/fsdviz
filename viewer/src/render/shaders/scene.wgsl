@@ -1158,8 +1158,11 @@ fn wall(world: vec3f, face: vec3f, top: f32, tall: f32, coping: bool, pixel: f32
     }
     n = normalize(n + vec3f(0., 0.14, 0.));
     let sky = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) + sky_reflection(n, 1.) * frame.sky.w * 0.7;
-    let direct = frame.sun.rgb / PI * max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(world, face);
-    return albedo * (sky + direct + headlights(world, n));
+    // Higher than 3 m it carries a bridge (barriers.rs), which keeps the sun
+    // and half of the sky off it.
+    let under = top > 3.;
+    let direct = select(frame.sun.rgb / PI * max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(world, face), vec3f(0.), under);
+    return albedo * (sky * select(1., 0.5, under) + direct + headlights(world, n));
 }
 
 fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
@@ -1199,7 +1202,7 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         if (in.lamps.w > 0.5) {
             // Measured faces (render/layers/barriers.rs): face or coping and
             // its height. Nothing says what they are made of.
-            let lit = wall(in.world, normalize(in.normal), 4. * in.lamps.z, 0., in.lamps.x < 0.5, pixel);
+            let lit = wall(in.world, normalize(in.normal), 8. * in.lamps.z, 0., in.lamps.x < 0.5, pixel);
             return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
         }
     }

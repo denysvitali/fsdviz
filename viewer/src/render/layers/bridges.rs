@@ -13,6 +13,7 @@ mod lines;
 pub mod mesh;
 mod ride;
 
+use super::barriers::Soffit;
 use super::buildings_fit::Affine2;
 use super::buildings_mesh::{tile_bounds, Plan, TileFrame};
 use crate::analysis::geo::GeoFrame;
@@ -414,6 +415,31 @@ impl Overpasses {
                 (at.length() < REACH).then_some(Sample { at, heading, meters: p.meters() as f32 })
             }).collect()
         })
+    }
+
+    /// The mapped decks above our road near the car, as the walls along it
+    /// know them (`barriers.rs`). They go a little past their ends: a map
+    /// draws the span, and the wall that carries it stands at the end of it.
+    pub fn soffits(&self, pose: &PoseSample) -> Vec<Soffit> {
+        const REACH: f32 = 60.;
+        const PAST: f32 = 4.;
+        const ASIDE: f32 = 0.5;
+        let Some(place) = self.basis.as_ref().and_then(Affine2::inverse) else { return vec![] };
+        let (car, _) = self.place(pose);
+        let mut soffits = vec![];
+        for (deck, stand) in self.works.decks.iter().zip(&self.goals).filter(|(_, s)| s.presence > 0.) {
+            let stations = &deck.stations[deck.mapped.clone()];
+            let last = stations.len().saturating_sub(2);
+            soffits.extend(stations.windows(2).enumerate().filter(|(_, w)| !w[0].solid && w[0].at.distance(car) < REACH).map(|(i, w)| {
+                let along = (w[1].at - w[0].at).normalize_or_zero() * PAST;
+                let (from, to) = (if i == 0 { along } else { Vec2::ZERO }, if i == last { along } else { Vec2::ZERO });
+                let edge = |s: &Station, k: usize, by: Vec2| s.at + by + s.side * (s.half[k] + ASIDE) * if k == 0 { -1. } else { 1. };
+                let corners = [edge(&w[0], 0, -from), edge(&w[0], 1, -from), edge(&w[1], 1, to), edge(&w[1], 0, to)];
+                Soffit { corners: corners.map(|p| place.apply([p.x.into(), p.y.into()])).to_vec(), height: w[0].top.min(w[1].top) - mesh::SLAB - stand.drop }
+            }));
+        }
+        soffits.retain(|s| s.height > 3.);
+        soffits
     }
 
     /// Metres from the car to the nearest deck overhead.

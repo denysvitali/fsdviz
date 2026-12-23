@@ -293,6 +293,20 @@ fn taken(poses: &[LocalPose], received: f64, lag: f64) -> Option<PoseSample> {
     pose_at(known, time).filter(|p| p.heading.is_finite())
 }
 
+/// When the car will have driven some `metres` more. Without them, the last
+/// moment before the poses break or end.
+pub fn further(poses: &[LocalPose], time: f64, metres: f64) -> f64 {
+    let Some(now) = pose_at(poses, time) else { return time };
+    let from = poses.partition_point(|p| p.time <= time);
+    let mut last = (time, now.meters);
+    for p in poses[from..].iter().take_while(|p| !p.gap) {
+        let left = now.meters + metres - last.1;
+        if p.meters - last.1 >= left { return last.0 + (p.time - last.0) * left / (p.meters - last.1).max(1e-9); }
+        last = (p.time, p.meters);
+    }
+    last.0
+}
+
 /// The steps of one stream received in (`after`, `until`], newest first.
 fn steps<'a>(poses: &'a [LocalPose], times: impl Fn(usize) -> f64 + 'a, count: usize, lag: f64, after: f64, raster: bool) -> impl Iterator<Item = Step> + 'a {
     let moved = |a: &PoseSample, b: &PoseSample| {
@@ -829,6 +843,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wall_well_behind_the_kerb_is_kept_apart() {
+        let behind = |height: f32, scatter: f32| {
+            let mut evidence = Evidence::default();
+            for (i, c) in evidence.cells.iter_mut().enumerate() {
+                *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
+            }
+            for k in 0..160 {
+                let (y, off) = (12. + k as f32 * 0.25, scatter * ((k * 37 % 16) as f32 / 8. - 1.));
+                evidence.returns.extend([(32., 0.14), (35.5 + off, height)].map(|(x, height)| Return { at: Vec2::new(x, y), height, weight: 0.9, kind: Kind::Solid }));
+            }
+            let known = outline(&evidence);
+            assert!(known.faces.is_empty() && known.lines.iter().flatten().all(|p| p.height < 0.25));
+            known.far.into_iter().flatten().filter(|p| p.at.y.abs() < 15.).collect::<Vec<_>>()
+        };
+        let wall = behind(1.5, 0.);
+        assert!(wall.len() > 50 && wall.iter().all(|p| (p.at.x - 3.5).abs() < 0.2), "{wall:?}");
+        // A rail or a kerb there is nothing, nor is what grows here and there.
+        assert!(behind(0.8, 0.).is_empty() && behind(1.5, 1.6).is_empty());
+    }
+
+    #[test]
     fn a_wall_is_straight_and_ends_square() {
         // The drivable area wavers and rounds a corner off. Returns fill the
         // land behind the wall, and its kerb goes on.
@@ -895,6 +930,21 @@ pub(crate) mod tests {
         assert_eq!(told(Kind::Loose, 40, Kind::Solid), Face::Wall);
         assert_eq!(told(Kind::Solid, 6, Kind::Edge), Face::Edge);
         assert_eq!(told(Kind::Solid, 2, Kind::Edge), Face::Wall);
+    }
+
+    #[test]
+    fn looking_ahead_waits_out_a_stop_but_not_a_break() {
+        // 5 m/s, but it stands still from 4 to 10 s.
+        let mut poses = vec![];
+        for i in 0..=200 {
+            let t = f64::from(i) * 0.1;
+            add_pose(&mut poses, t, 1, 5. * (t - (t - 4.).clamp(0., 6.)) as f32, 0., 0.);
+        }
+        let ahead = |poses: &[LocalPose], t: f64| (further(poses, t, 16.) * 100.).round() / 100.;
+        assert_eq!([0.5, 3., 4.05, 7., 12., 18.].map(|t| ahead(&poses, t)), [3.7, 12.2, 13.2, 13.2, 15.2, 20.]);
+        poses[85].gap = true;
+        assert_eq!([3., 8.5, 9.].map(|t| ahead(&poses, t)), [8.4, 13.2, 13.2]);
+        assert_eq!(further(&[], 3., 16.), 3.);
     }
 
     #[test]

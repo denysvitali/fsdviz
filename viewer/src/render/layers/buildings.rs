@@ -794,7 +794,7 @@ impl SceneLayer for RealBuildings {
             plan.near(to_local.apply(car).map(|v| v as f32), 40., |id| if !near.contains(&id) { near.push(id); });
             facades.extend(near.into_iter().filter_map(|id| t.fit.outline(plan, id)).map(|ring| ring.map(|p| to_plane.apply(p.map(f64::from))).collect::<Vec<_>>()));
         }
-        r.facades.set(facades);
+        r.built.set(facades, if drawn { self.overpasses.soffits(&pose) } else { vec![] });
 
         // The 3D map's buildings are other meshes than Satellite's.
         let mapped = r.display_mode.uses_map();
