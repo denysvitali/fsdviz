@@ -667,7 +667,7 @@ impl Renderer {
             self.shadow_view = shadow_map(&self.gpu.device, self.budget.shadow_map);
             self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light);
         }
-        self.css = (0.0, 0.0, 0.0);
+        self.refit();
         self.dirty = true;
     }
 
@@ -693,7 +693,7 @@ impl Renderer {
     pub fn set_live_detail(&mut self, detail: LiveDetail) {
         self.set_moving(true);
         if self.live.is_none_or(|old| old.scale != detail.scale) {
-            self.css = (0., 0., 0.);
+            self.refit();
         }
         self.dirty |= self.live != Some(detail);
         let entering = self.live.is_none();
@@ -714,7 +714,7 @@ impl Renderer {
         self.targets = None;
         self.shadow_at = None;
         self.slow_frames = FrameBudget::default();
-        self.css = (0., 0., 0.);
+        self.refit();
         self.dirty = true;
     }
 
@@ -749,7 +749,7 @@ impl Renderer {
         if moving != self.moving {
             self.moving = moving;
             self.slow_frames = FrameBudget::default();
-            self.css = (0.0, 0.0, 0.0);
+            self.refit();
         }
     }
 
@@ -881,6 +881,12 @@ impl Renderer {
         self.canvas.height = height;
     }
 
+    // Invalidate just the pixel ratio. Layers choose detail from the
+    // display height before tick() resizes the drawing buffer.
+    fn refit(&mut self) {
+        self.css.2 = 0.;
+    }
+
     /// Matches the drawing buffer to the canvas's CSS size × pixel ratio.
     fn fit(&mut self) {
         #[cfg(target_arch = "wasm32")]
@@ -992,7 +998,7 @@ impl Renderer {
             return false;
         }
         if self.moving && self.live.is_none() && self.slow_frames.adapt(now, self.quality) {
-            self.css = (0.0, 0.0, 0.0);
+            self.refit();
             self.fit();
         }
         self.dirty = false;

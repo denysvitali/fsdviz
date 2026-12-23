@@ -164,7 +164,7 @@ const MATERIALS = {
  * GLB writer: tightly packed f32×3, snorm8×3 (+pad), f32×2 and u16.
  * `skins` maps a shell material to its encoded [base, mask] textures.
  */
-function glb(name, nodes, skins = {}) {
+function glb(name, nodes, skins = {}, traffic = false) {
   const chunks = [], bufferViews = [], accessors = [], meshes = [], materials = [], images = [], used = new Map(), out = [];
   let size = 0;
   const view = (typed, target, stride) => {
@@ -185,7 +185,7 @@ function glb(name, nodes, skins = {}) {
     if (!used.has(key)) used.set(key, materials.push(skins[key] ? shell(key, skins[key]) : MATERIALS[key]) - 1);
     const axis = (f) => [0, 1, 2].map((i) => Math.fround(m.positions.reduce((v, p) => f(v, Math.fround(p[i])), f === min ? Infinity : -Infinity)));
     const wide = n > 65535;
-    return {
+    const result = {
       attributes: {
         POSITION: accessor({ bufferView: view(new Float32Array(m.positions.flat()), 34962), componentType: 5126, count: n, type: "VEC3", min: axis(min), max: axis(max) }),
         NORMAL: accessor({ bufferView: view(new Int8Array(m.normals.flatMap((v) => [...v.map((x) => Math.round(x * 127)), 0])), 34962, 4), componentType: 5120, normalized: true, count: n, type: "VEC3" }),
@@ -194,6 +194,18 @@ function glb(name, nodes, skins = {}) {
       indices: accessor({ bufferView: view(wide ? new Uint32Array(m.indices) : new Uint16Array(m.indices), 34963), componentType: wide ? 5125 : 5123, count: m.indices.length, type: "SCALAR" }),
       material: used.get(key),
     };
+    // A second triangle list shares the original vertices, UVs and rig.
+    // A 24 mm error projects to about a pixel on an 80 px wide car.
+    if (traffic && key === "shell" && !wide && m.indices.length >= 600) {
+      const attributes = new Float32Array(m.normals.flatMap((v, i) => [...v, ...m.uvs[i]]));
+      const [far] = MeshoptSimplifier.simplifyWithAttributes(
+        new Uint32Array(m.indices), new Float32Array(m.positions.flat()), 3, attributes, 5,
+        [0.08, 0.08, 0.08, 0.8, 0.8], null, 3 * Math.floor(m.indices.length / 12), 0.024, ["Permissive", "ErrorAbsolute"]);
+      if (far.length && far.length < m.indices.length) {
+        result.extras = { farIndices: accessor({ bufferView: view(new Uint16Array(far), 34963), componentType: 5123, count: far.length, type: "SCALAR" }) };
+      }
+    }
+    return result;
   };
   const add = ({ parts = [], children = [], ...node }) => {
     const index = out.push(node) - 1;
@@ -215,7 +227,7 @@ function glb(name, nodes, skins = {}) {
   header.writeUInt32LE(body.length, 12); header.write("JSON", 16);
   bin.writeUInt32LE(size, 0); bin.write("BIN\0", 4);
   writeFileSync(new URL(`../assets/models/${name}.glb`, import.meta.url), Buffer.concat([header, body, bin, ...chunks]));
-  const triangles = accessors.filter((a) => a.type === "SCALAR").reduce((n, a) => n + a.count / 3, 0);
+  const triangles = meshes.flatMap((m) => m.primitives).reduce((n, p) => n + accessors[p.indices].count / 3, 0);
   console.log(`${name}.glb  ${((28 + body.length + size) / 1024).toFixed(0)} KiB, ${triangles} triangles`);
 }
 
@@ -460,7 +472,7 @@ async function vehicle(name, slug, sha256, spec) {
   const nodes = [{ name: "Body", parts: [["shell", cut(parts[-1])]] }];
   axles.forEach(([z, r], i) => nodes.push({ name: `Axle_${i}`, translation: [0, r, z], parts: [["shell", cut(parts[i]).move([0, -r, -z])]] }));
   if (spec.finish) await spec.finish(nodes, skins);
-  glb(name, nodes, skins);
+  glb(name, nodes, skins, true);
 }
 
 /** Seam lines on the flank: vertical at each z, from `y0` to `y1`. */

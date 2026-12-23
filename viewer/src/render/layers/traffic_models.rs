@@ -128,6 +128,36 @@ mod tests {
     use crate::render::material::Role;
 
     #[test]
+    fn distant_vehicles_keep_their_axles_and_drop_over_half_the_triangles() {
+        for name in TRAFFIC {
+            let bytes = generic(name);
+            let v = vehicle(&bytes).unwrap();
+            let (mut near, mut far) = (0, 0);
+            for p in &v.data.parts {
+                near += p.index_count;
+                // The truck's small trailer material keeps its original mesh.
+                if p.index_count < 600 {
+                    far += p.index_count;
+                    continue;
+                }
+                let indices = p.far.unwrap_or_else(|| panic!("{name} missing distant shell"));
+                far += (indices.len() / 2) as u32;
+                let (lo, hi) = p.bounds();
+                let mut min = hi;
+                let mut max = lo;
+                for &i in indices.as_chunks::<2>().0 {
+                    let offset = usize::from(u16::from_le_bytes(i)) * 12;
+                    let point = Vec3::from_array(bytemuck::pod_read_unaligned(&p.positions[offset..offset + 12]));
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+                assert!(min.abs_diff_eq(lo, 0.06) && max.abs_diff_eq(hi, 0.06), "{name} changed bounds {lo}..{hi} to {min}..{max}");
+            }
+            assert!(2 * far < near, "{name} {far}/{near}");
+        }
+    }
+
+    #[test]
     fn every_vehicle_stands_on_its_axles_with_a_footprint_to_match() {
         for name in TRAFFIC {
             let bytes = generic(name);

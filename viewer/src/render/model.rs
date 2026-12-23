@@ -148,6 +148,7 @@ pub struct GpuPart {
     /// Into [`GpuModel::streams`], and the part's indices there.
     stream: usize,
     indices: Range<u32>,
+    far: Option<Range<u32>>,
     pub material: usize,
 }
 
@@ -186,6 +187,8 @@ pub struct GpuModel {
     pub visible: bool,
     streams: Vec<Streams>,
     joints: u32,
+    /// Full-detail copies come first in each traffic joint's instance range.
+    pub(super) near: u32,
     instances: Vec<Instance>,
     instance_buffer: Option<wgpu::Buffer>,
     uploaded: bool,
@@ -272,6 +275,7 @@ impl GpuModel {
             max,
             visible: true,
             joints: 1,
+            near: u32::MAX,
             instances: Vec::new(),
             instance_buffer: None,
             uploaded: false,
@@ -331,11 +335,19 @@ impl GpuModel {
     /// Draws instances `range` of a part. WebGL2 has no base instance, so
     /// the instance buffer is offset instead.
     pub fn draw_part(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, part: &GpuPart, range: Range<u32>) {
-        if self.bind(pass, bound, part, &range, false) {
+        let mut draw = |range: Range<u32>, indices: Range<u32>| {
+            if !self.bind(pass, bound, part, &range, false) { return; }
             if bound.material.replace((self, part.material)) != Some((self, part.material)) {
                 pass.set_bind_group(1, &self.materials[part.material].bind_group, &[]);
             }
-            pass.draw_indexed(part.indices.clone(), 0, 0..range.len() as u32);
+            pass.draw_indexed(indices, 0, 0..range.len() as u32);
+        };
+        if let Some(far) = &part.far {
+            let split = self.part_range(part).start.saturating_add(self.near).clamp(range.start, range.end);
+            draw(range.start..split, part.indices.clone());
+            draw(split..range.end, far.clone());
+        } else {
+            draw(range, part.indices.clone());
         }
     }
 
@@ -343,7 +355,8 @@ impl GpuModel {
     /// together and follow each other in the buffers take one draw.
     pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound) {
         let casters = self.parts.iter().filter(|p| self.materials[p.material].params.casts_shadow);
-        for (part, indices) in merge(casters, |p| (p.stream, p.joint), |p| p.indices.clone()) {
+        // The traffic silhouette is shared by all distances in the sun pass.
+        for (part, indices) in merge(casters, |p| (p.stream, p.joint), |p| p.far.as_ref().unwrap_or(&p.indices).clone()) {
             let range = self.part_range(part);
             if self.bind(pass, bound, part, &range, true) {
                 pass.draw_indexed(indices, 0, 0..range.len() as u32);
@@ -456,7 +469,13 @@ fn upload_parts(up: &Uploader, meshes: &[&Part<'_>]) -> (Vec<Streams>, Vec<GpuPa
                 indices.extend(m.indices.chunks_exact(2).map(|i| first + u32::from(u16::from_le_bytes([i[0], i[1]]))));
             }
             indices.truncate((start + m.index_count) as usize);
-            parts.push(GpuPart { joint: 0, stream, indices: start..indices.len() as u32, material: m.material });
+            let full = start..indices.len() as u32;
+            let far = m.far.map(|bytes| {
+                let start = indices.len() as u32;
+                indices.extend(bytes.as_chunks::<2>().0.iter().map(|&i| first + u32::from(u16::from_le_bytes(i))));
+                start..indices.len() as u32
+            });
+            parts.push(GpuPart { joint: 0, stream, indices: full, far, material: m.material });
         }
         let index_format = if vertices > 65535 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
         let narrow: Vec<u16>;

@@ -35,6 +35,20 @@ FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib \
 - Optimize every dependency as shown. With only `ruzstd` and the viewer optimized, a recording full of parking scans measured 21 s instead of 4 s.
 - Journey highlights and light intervals resume from their last samples. The speed chart reuses group peaks only when the entire group fits one bin.
 
+## Measure standalone frames
+
+On Linux with X11 and EGL, build the native binary and use the local benchmark launcher. It opens a hidden window and supplies the generated car and pedestrian. With no recording the viewer animates eight vehicles. The benchmark runs without the controller or map service.
+
+```sh
+mise exec -- cargo build --locked --manifest-path viewer/Cargo.toml --profile apviz --features native --bin fsd-apviz
+python3 scripts/benchmark-native.py
+python3 scripts/benchmark-native.py --width 480 --height 720 --start 30 /tmp/drive.fsdv2
+```
+
+- Use `--night` for night lighting and `--binary PATH` to compare builds. Supply at least 20 seconds of continuous observations after the starting offset. The launcher streams the file through stdin.
+- After four seconds of warm-up the viewer measures 15 seconds of playback, including decode, pacing and a final GPU drain. Divide `frames` by `seconds` for mean FPS. Check `slowest` (fewest frames in a rolling second) and `p95_ms` against the live clock's 60 Hz target.
+- Compare `smallest`, `native` (frames at window resolution) and `full` (those with full lighting) to spot adaptive quality changes. Check `adapter` and `software` before comparing machines. Xvfb with llvmpipe measures software rendering.
+
 ## Measure browser frames
 
 Serve a build with `npm run preview`, then play a recording in Car mode at full detail.
@@ -47,7 +61,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 
 - The two numbers are the start and length in seconds. Each run uses a 360 × 560 portrait viewport and pins the detail level. Use `--fast` to test Fast rendering.
 - By default the script clocks main-thread animation callbacks at a virtual 60 Hz. `--hz=N` simulates another refresh rate. The script counts WebGL calls, draws, vertex or index counts including instances, and uploads per callback, then drops those calls. Compare `frames` with `callbacks` to spot skipped draws. Virtual playback measures CPU work only.
-- `--realtime` runs the WebGL calls and reports the renderer, FPS and intervals between browser frames containing draws. This includes stalls between frames. It cannot measure the final display scanout. SwiftShader runs on the CPU. Check [the playback overlay](replay.md#check-playback-performance) on the target hardware too.
+- `--realtime` runs the WebGL calls and reports the renderer, FPS, intervals between browser frames containing draws and the average draws and vertices or indices per submitted frame. This includes stalls between frames. It cannot measure the final display scanout. SwiftShader runs on the CPU. Check [the playback overlay](replay.md#check-playback-performance) on the target hardware too.
 - At 60 Hz each frame has 16.67 ms. At 90 Hz it has 11.11 ms and at 120 Hz, 8.33 ms. Compare `p95Ms` and `p99Ms` with the interval for the target display. The `over8Ms` and `over16Ms` counters always use 8 ms and 16.67 ms.
 - Check that `mapTiles` is positive. Without network access the map costs nothing. Compare the same clip, mode and renderer across runs and check that similar amounts of scenery loaded.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
@@ -55,6 +69,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 
 ## Keep frames short
 
+- Generated traffic shells share vertices between two index lists. The sun pass uses the simpler silhouette. The camera pass switches when the projected 24 mm error at the nearest edge is under one display pixel. Inspection keeps the detailed mesh. Keep the simplification tolerance in `scripts/models.mjs` and the distance test in `traffic.rs` in sync.
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames.
 - [Read ahead](../viewer/src/analysis/read_ahead.rs) one scan channel per idle frame. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.

@@ -20,6 +20,8 @@ pub struct Part<'a> {
     /// f32×2 per vertex, None without UVs.
     pub uvs: Option<Cow<'a, [u8]>>,
     pub indices: Cow<'a, [u8]>,
+    /// Optional u16 triangles for distant traffic, using the same vertices.
+    pub far: Option<&'a [u8]>,
     pub index_u32: bool,
     pub index_count: u32,
     pub vertex_count: u32,
@@ -40,6 +42,7 @@ impl Part<'static> {
             } else {
                 indices.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect()
             }),
+            far: None,
             index_u32: wide,
             index_count: indices.len() as u32,
             vertex_count,
@@ -230,7 +233,24 @@ fn parse_placed<'a>(bytes: &'a [u8], ego: bool, mut rig: Option<&mut super::whee
                 continue;
             }
             let material = prim.material().index().unwrap_or(default_material);
-            let part = primitive(&prim, world, material, &view_bytes)?;
+            let mut part = primitive(&prim, world, material, &view_bytes)?;
+            // The generated traffic shells have a second triangle list.
+            // External and older models can always use the regular mesh.
+            if !ego && materials[material].role == Role::Shell && world.determinant() > 0. {
+                part.far = (|| {
+                    #[derive(serde::Deserialize)]
+                    struct Extra {
+                        #[serde(rename = "farIndices")]
+                        far: usize,
+                    }
+                    let extra: Extra = serde_json::from_str(prim.extras().as_ref()?.get()).ok()?;
+                    let accessor = doc.accessors().nth(extra.far)?;
+                    let bytes = stream(&accessor, &view_bytes).ok()?.borrow_as(DataType::U16, 1, false, 2)?;
+                    let valid = !bytes.is_empty() && bytes.len().is_multiple_of(6) && bytes.len() / 2 < part.index_count as usize
+                        && bytes.as_chunks::<2>().0.iter().all(|&i| u32::from(u16::from_le_bytes(i)) < part.vertex_count);
+                    valid.then_some(bytes)
+                })();
+            }
             let (lo, hi) = bounds(&part.positions);
             if let Some(r) = rig.as_deref_mut() {
                 r.part(joint, lo, hi);
@@ -403,6 +423,7 @@ fn primitive<'a>(
         normals,
         uvs,
         indices,
+        far: None,
         index_u32,
         index_count: index_count as u32,
         vertex_count: count as u32,

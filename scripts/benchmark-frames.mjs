@@ -69,16 +69,13 @@ try {
         if (realtime && !draw) continue;
         const upload = /^(buffer|tex|compressedTex)(Sub)?(Data|Image)/.test(name);
         gl[name] = function (...given) {
-          if (realtime) {
-            window.gl.draws++;
-            return value.apply(this, given);
-          }
-          window.gl.calls++;
-          window.gl.names[name] = (window.gl.names[name] ?? 0) + 1;
           if (draw) {
             window.gl.draws++;
             window.gl.vertices += given[name.startsWith("drawArrays") ? 2 : 1] * (name.endsWith("Instanced") ? given.at(-1) : 1);
           }
+          if (realtime) return value.apply(this, given);
+          window.gl.calls++;
+          window.gl.names[name] = (window.gl.names[name] ?? 0) + 1;
           if (upload) window.gl.uploads += given.reduce((n, a) => Math.max(n, a?.byteLength ?? 0), 0);
         };
       }
@@ -138,7 +135,8 @@ try {
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
   const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i]) : samples;
-  const each = (n) => Math.round(n / frames.length);
+  // The first submission contributes work but has no preceding interval.
+  const each = (n) => Math.round(n / (realtime ? submitted.length : samples.length));
   const sorted = frames.toSorted((a, b) => a - b);
   const at = (q) => Number(sorted[Math.ceil(q * sorted.length) - 1].toFixed(2));
   const result = {
@@ -149,7 +147,8 @@ try {
     meanMs: Number((sorted.reduce((a, b) => a + b) / sorted.length).toFixed(2)),
     p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), maxMs: at(1),
     over8Ms: sorted.filter((ms) => ms > 8).length, over16Ms: sorted.filter((ms) => ms > 1000 / 60).length,
-    ...(!realtime && { glCalls: each(gl.calls), draws: each(gl.draws), vertices: each(gl.vertices), uploadKB: each(gl.uploads / 1024) }),
+    draws: each(gl.draws), vertices: each(gl.vertices),
+    ...(!realtime && { glCalls: each(gl.calls), uploadKB: each(gl.uploads / 1024) }),
   };
   console.log(JSON.stringify(result, null, 2));
   if (cdp) {

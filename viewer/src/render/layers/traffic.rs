@@ -54,8 +54,8 @@ struct VehiclePool {
     axles: Vec<Vec3>,
     centre: Vec3,
     size: Vec3,
-    /// This frame's instances of each joint: the body, then the axles.
-    joints: Vec<Vec<Instance>>,
+    /// Full and distant copies of each joint, body first then axles.
+    joints: Vec<[Vec<Instance>; 2]>,
 }
 
 struct ProcPool {
@@ -177,7 +177,7 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
         *pool = Some(VehiclePool {
             ground: Pools::slot(&mut slots, r, ground),
             model: Pools::slot(&mut slots, r, model),
-            joints: vec![vec![]; axles.len() + 1],
+            joints: vec![Default::default(); axles.len() + 1],
             axles,
             centre,
             size,
@@ -275,7 +275,11 @@ impl SceneLayer for Traffic {
         }
         let arrows = f.layers.has(Toggle::TurnArrows);
         let dusk = r.after_dark();
-        let frustum = crate::render::camera::Frustum::new(r.camera.view_projection());
+        let projection = r.camera.view_projection();
+        let frustum = crate::render::camera::Frustum::new(projection);
+        // meshoptimizer's absolute error budget in scripts/models.mjs.
+        // Use the display size so adaptive resolution cannot toggle the mesh.
+        let error = 0.024 * r.css_height() / (2. * (r.camera.lens().fov_y() * 0.5).tan());
         let eye = r.camera.eye();
         let centre_of = |t: &Track| Vec3::new(-t.y, t.height * 0.5, -t.x);
         for body in &bodies {
@@ -365,12 +369,14 @@ impl SceneLayer for Traffic {
                         (92. + (dark - 92.) * dusk) as u8
                     };
                 }
-                v.joints[0].push(body);
+                let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
+                let far = usize::from(!inspect && error > 0. && nearest > error * (size / v.size).max_element());
+                v.joints[0][far].push(body);
                 let base = Mat4::from_cols_array_2d(&body.model);
                 for (&hub, joint) in v.axles.iter().zip(&mut v.joints[1..]) {
                     let spin = wheel_spin(distance, f64::from(hub.y), f64::from(t.height / v.size.y)) as f32;
                     let roll = Mat4::from_translation(hub) * Mat4::from_rotation_x(spin) * Mat4::from_translation(-hub);
-                    joint.push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
+                    joint[far].push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
                 }
                 continue;
             }
@@ -412,8 +418,14 @@ impl SceneLayer for Traffic {
             }
         }
         for v in pools.vehicles.iter_mut().flatten() {
-            for joint in &mut v.joints {
-                pools.slots[v.model].instances.append(joint);
+            let slot = &mut pools.slots[v.model];
+            let count = v.joints[0][0].len() as u32;
+            if r.model(slot.id).near != count {
+                r.model_mut(slot.id).near = count;
+            }
+            for [near, far] in &mut v.joints {
+                slot.instances.append(near);
+                slot.instances.append(far);
             }
         }
         for s in &pools.slots {

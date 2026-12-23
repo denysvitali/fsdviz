@@ -36,6 +36,44 @@ struct Leaf {
     masked: [f32; 4],
 }
 
+struct GroundTile {
+    group: wgpu::BindGroup,
+    corners: [[f32; 2]; 4],
+    visible: bool,
+}
+
+impl GroundTile {
+    // Only reject when all corners lie outside the same plane. Leave
+    // clearance for AERIAL_Y (4 cm) and floating-point roundoff.
+    fn in_view(corners: &[[f32; 2]; 4], planes: &[glam::Vec4; 6]) -> bool {
+        planes.iter().all(|p| corners.iter().any(|[x, z]| p.x * x + p.z * z + p.w >= -0.05))
+    }
+}
+
+#[test]
+fn ground_culling_retains_tiles_crossing_the_view_and_its_margin() {
+    let planes = super::meadow::frustum(glam::Mat4::IDENTITY);
+    let visible = |x, z| GroundTile::in_view(&[[x, z], [x + 4., z], [x + 4., z + 4.], [x, z + 4.]], &planes);
+    assert!(visible(-2., -2.));
+    assert!(visible(1.04, 0.));
+    assert!(!visible(1.1, 0.));
+    assert!(!visible(0., -5.));
+}
+
+#[derive(Default)]
+struct Mosaic {
+    block: Option<TileId>,
+    tiles: Vec<(TileId, TileKey)>,
+    updated: f64,
+}
+
+struct RoofTile {
+    leaf: TileId,
+    source: TileKey,
+    uv: [f32; 4],
+    group: wgpu::BindGroup,
+}
+
 /// The length of `leaves` in aerial.wgsl.
 const SLOTS: usize = 112;
 const _: () = assert!(MAX_LEAVES <= SLOTS);
@@ -110,7 +148,7 @@ struct AerialPainter {
     blank: Option<wgpu::BindGroup>,
     leaves: wgpu::Buffer,
     /// Each leaf's photo.
-    draws: Vec<wgpu::BindGroup>,
+    draws: Vec<GroundTile>,
     credit: Option<(wgpu::Buffer, u32)>,
     show_credit: bool,
     photo: Rc<Orthophoto>,
@@ -291,6 +329,14 @@ impl AerialPainter {
 }
 
 impl Painter for AerialPainter {
+    fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
+        if self.draws.is_empty() { return; }
+        let planes = super::meadow::frustum(glam::Mat4::from_cols_array_2d(&frame.view_proj));
+        for tile in &mut self.draws {
+            tile.visible = GroundTile::in_view(&tile.corners, &planes);
+        }
+    }
+
     // Under the road paint, buildings and traffic: lane lines stay on top.
     fn ground(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.draws.is_empty() {
@@ -300,10 +346,12 @@ impl Painter for AerialPainter {
         pass.set_bind_group(1, &self.shared, &[]);
         let mut first = 0;
         // Neighbours without a photo of their own share one.
-        for run in self.draws.chunk_by(|a, b| a == b) {
+        for run in self.draws.chunk_by(|a, b| a.group == b.group) {
             let end = first + 6 * run.len() as u32;
-            pass.set_bind_group(2, &run[0], &[]);
-            pass.draw(first..end, 0..1);
+            if run.iter().any(|t| t.visible) {
+                pass.set_bind_group(2, &run[0].group, &[]);
+                pass.draw(first..end, 0..1);
+            }
             first = end;
         }
     }
@@ -390,7 +438,7 @@ pub struct Aerial {
     sampled: f64,
     divider: Option<Divider>,
     /// The roof photo levels' blocks, their tiles, and when (wall clock, ms).
-    composed: ([Option<TileId>; 2], Vec<TileKey>, f64),
+    composed: [Mosaic; 2],
     roof_uniform: orthophoto::Uniform,
     target: Option<Target>,
     pool: Pool<TileKey, Entry>,
@@ -416,7 +464,7 @@ impl Aerial {
             asphalt: Ease::default(),
             sampled: 0.,
             divider: None,
-            composed: ([None; 2], vec![], f64::NEG_INFINITY),
+            composed: Default::default(),
             roof_uniform: orthophoto::Uniform::default(),
             target: None,
             pool: Pool::new(POOL_BYTES - orthophoto::BYTES),
@@ -560,28 +608,51 @@ impl Aerial {
         &mut self,
         p: &AerialPainter,
         geo: &crate::analysis::geo::GeoFrame,
-        drawn: Option<&[(TileId, [f32; 4], wgpu::BindGroup)]>,
-        keys: Vec<TileKey>,
+        drawn: Option<&mut [RoofTile]>,
         now: f64,
         r: &mut Renderer,
     ) {
         let Some(drawn) = drawn else { return self.write_roofs(p, orthophoto::Uniform::default()) };
         let (lat, lon) = geo.car();
-        let blocks = orthophoto::LEVELS.map(|(level, _)| Some(level.block(lat, lon)));
-        if (blocks, &keys) != (self.composed.0, &self.composed.1) {
-            if blocks == self.composed.0 && now - self.composed.2 < COMPOSE_EVERY && now >= self.composed.2 {
-                // Tiles still streaming in: soon.
-                r.request_redraw();
-            } else {
-                let groups: Vec<_> = drawn.iter().map(|d| d.2.clone()).collect();
-                for (i, (level, _)) in orthophoto::LEVELS.into_iter().enumerate() {
-                    let block = level.block(lat, lon);
-                    let rects: Vec<f32> = drawn.iter().flat_map(|(leaf, uv, _)| level.rect(block, *leaf).into_iter().chain(*uv)).collect();
-                    p.compose(i, &rects, &groups);
+        // Changes outside one level must not rebuild its entire mip
+        // chain. A leaf and its source together determine both UV rects.
+        // Ground leaves are nearest first. Their order changes as we
+        // drive, but non-overlapping roof tiles still paint the same image.
+        drawn.sort_unstable_by_key(|tile| tile.leaf);
+        let mut refreshed = false;
+        let older = usize::from(self.composed[1].updated < self.composed[0].updated);
+        for i in [older, 1 - older] {
+            let level = orthophoto::LEVELS[i].0;
+            let block = level.block(lat, lon);
+            let previous = &mut self.composed[i];
+            let tiles = || drawn.iter().filter_map(|tile| {
+                let rect = level.rect(block, tile.leaf);
+                let [x0, y0, x1, y1] = rect;
+                (x0 < 1. && x1 > -1. && y1 < 1. && y0 > -1.).then_some(((tile.leaf, tile.source), rect, tile))
+            });
+            if previous.block == Some(block) {
+                if tiles().map(|t| t.0).eq(previous.tiles.iter().copied()) { continue; }
+                // During streaming refresh at most one level per frame,
+                // oldest first. A new block after driving or seeking is immediate.
+                if refreshed || (0.0..COMPOSE_EVERY).contains(&(now - previous.updated)) {
+                    r.request_redraw();
+                    continue;
                 }
-                self.composed = (blocks, keys, now);
-                r.request_redraw();
             }
+            let mut rects = vec![];
+            let mut groups = vec![];
+            previous.tiles.clear();
+            for (id, rect, tile) in tiles() {
+                previous.tiles.push(id);
+                rects.extend(rect);
+                rects.extend(tile.uv);
+                groups.push(tile.group.clone());
+            }
+            p.compose(i, &rects, &groups);
+            previous.block = Some(block);
+            previous.updated = now;
+            refreshed = true;
+            r.request_redraw();
         }
         let scene = |(lat, lon): (f64, f64)| {
             let s = geo.to_scene(lat, lon);
@@ -589,7 +660,7 @@ impl Aerial {
         };
         let mut u = orthophoto::Uniform::default();
         for (i, (level, size)) in orthophoto::LEVELS.into_iter().enumerate() {
-            let Some(block) = self.composed.0[i] else { return self.write_roofs(p, orthophoto::Uniform::default()) };
+            let Some(block) = self.composed[i].block else { return self.write_roofs(p, orthophoto::Uniform::default()) };
             let [o, e, s] = level.corners(block).map(scene);
             let Some((origin, m, _)) = uv_affine(o, e, s, [0.0, 0.0, 1.0, 1.0]) else { return };
             u.levels[i] = orthophoto::Placement { m: m.map(|v| v as f32), origin: [origin[0] as f32, origin[1] as f32, 0.0, 0.0] };
@@ -695,7 +766,7 @@ impl SceneLayer for Aerial {
         let mut aligned = Photos::default();
         // The roof photo: Full only (Fast stays cheap).
         let fast = f.quality == Quality::Fast;
-        let roofs = !preparing && !fast && imagery && r.display_mode.photo_roofs();
+        let roofs = !preparing && !fast && imagery && f.layers.has(Toggle::RealBuildings) && r.display_mode.photo_roofs();
         let mut drawn = vec![];
         let foliage = !preparing && (cfg!(target_arch = "wasm32") || r.display_mode.uses_map()) && f.layers.has(Toggle::RealBuildings)
             && if r.display_mode.uses_map() { trusted > 0.3 } else { trusted > 0.65 && !fast && detail == SceneryDetail::Full && mask.points.len() >= 2 };
@@ -708,7 +779,7 @@ impl SceneLayer for Aerial {
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
             let covered = imagery.then(|| self.cover(leaf)).flatten();
-            let photograph = covered.is_some();
+            let source = covered.as_ref().map(|c| c.0);
             let (outer, group, luma) = match covered {
                 Some((key, outer, group, luma)) => {
                     esri |= key.source == Source::Esri;
@@ -741,12 +812,12 @@ impl SceneLayer for Aerial {
             leaves.push(Leaf { corners, uv, masked: [f32::from(masked), 0., 0., 0.] });
             // A missing image has a grey stand-in for the vector ground.
             // Leave that part of the roof mosaic transparent.
-            if roofs && photograph {
-                drawn.push((leaf, uv, group.clone()));
+            if let Some(source) = source.filter(|_| roofs) {
+                drawn.push(RoofTile { leaf, source, uv, group: group.clone() });
             }
             // Measure the actual photo, but show only the recorded street
             // until all layers can use the same geographic frame.
-            groups.push(if preparing { p.blank() } else { group });
+            groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, visible: true });
         }
         grove.road = foliage.then(|| (ground.clone(), frontage));
         drop(grove);
@@ -811,7 +882,7 @@ impl SceneLayer for Aerial {
             }
         }
         let sure = self.road.value;
-        self.roof_photo(&p, &geo, roofs.then_some(&drawn[..]), keys.clone(), now, r);
+        self.roof_photo(&p, &geo, roofs.then_some(&mut drawn[..]), now, r);
 
         let mut uniform = Uniform::zeroed();
         if p.road_revision != r.street_map.revision {
