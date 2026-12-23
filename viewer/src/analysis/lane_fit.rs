@@ -27,6 +27,8 @@ const SPREAD: f64 = 0.045;
 const BRIDGE: f64 = 4.5;
 
 const POOLED: f64 = 0.55;
+/// Behind the front axle a scan hardly has a say on the look of a line.
+const PASSED: f64 = -1.0;
 
 /// How far a curve may leave the observed line `r` metres from the car.
 /// Perception itself is coarser further out. Pooling and smoothing each
@@ -400,6 +402,8 @@ fn pool(piece: &mut [Sample], sources: &[Source]) {
                 offset += weight * o;
                 hits += weight;
                 s.by |= 1 << age;
+                // Lines lose their dashes once the car has passed them.
+                let weight = if moved(&source.back, s.p)[1] > PASSED { 0.05 * weight } else { weight };
                 let look = source.scan.drawn[k];
                 match votes.iter_mut().find(|v| v.0 == look) {
                     Some(v) => v.1 += weight,
@@ -776,6 +780,19 @@ mod tests {
             prune(&mut curves);
             assert_eq!(curves.len(), count);
         }
+    }
+
+    #[test]
+    fn a_line_keeps_the_dashes_it_had_ahead() {
+        let dashed = Style { dash: 3.0, gap: 6.0, width: 0.13 };
+        let part = |from: i32, to: i32, style| polyline(&(from..=to).map(|i| [1.8, -f64::from(i) * 0.5]).collect::<Vec<_>>(), style);
+        // The newest scan reads what it has passed as solid. The one from
+        // further back still had it ahead.
+        let newest = [part(-32, 0, SOLID), part(0, 12, dashed)].concat();
+        let mut all = sources(vec![newest, part(-4, 40, dashed)]);
+        (all[1].place.dz, all[1].back.dz) = (14.0, -14.0);
+        let curves = fit(all);
+        assert!(curves[0].len() > 18 && curves[0].iter().all(|n| n.look.style == dashed));
     }
 
     #[test]
