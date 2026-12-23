@@ -102,8 +102,6 @@ pub struct BoxPart {
     pub pitch: f64,
     pub roll: f64,
     pub color: u32,
-    /// How much a wall looks like stone, 0..1.
-    pub stone: f64,
 }
 
 /// Instance capacity (barriers.ts's InstancedMesh sizes).
@@ -149,32 +147,13 @@ pub fn walls<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
     runs
 }
 
-/// Whether there is road on both sides of a wall between `a` and `b`.
-fn between_roads(a: EdgePoint, b: EdgePoint, road: &impl Fn(f64, f64) -> bool) -> bool {
-    let (x, z) = ((a.x + b.x) / 2., (a.z + b.z) / 2.);
-    let len = (b.x - a.x).hypot(b.z - a.z).max(1e-6);
-    let (nx, nz) = ((b.z - a.z) / len, (a.x - b.x) / len);
-    [-1., 1.].iter().all(|side| [1.5, 3., 4.5, 6.].iter().any(|d| road(x + nx * d * side, z + nz * d * side)))
-}
-
-/// A face and its cap per section of [`walls`]. The returns don't identify a
-/// material, nor what is above them. What holds up a `road` or parts two is
-/// concrete. Other tall walls mostly hold back a slope: stone, also where
-/// they run out. Low ones are plain.
-pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool, road: impl Fn(f64, f64) -> bool) -> Vec<BoxPart> {
+/// A face and its cap per section of [`walls`]. The returns identify neither
+/// a material nor what is above them, so it is plain. Of nine walls compared
+/// with photos one was stone.
+pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
     let mut parts = vec![];
-    let runs: Vec<_> = runs.into_iter().map(|run| {
-        let parting: Vec<_> = (1..run.len()).map(|i| between_roads(run[i - 1], run[i], &road)).collect();
-        (run, parting)
-    }).collect();
-    for (run, parting, i) in runs.iter().flat_map(|(r, p)| (1..r.len()).map(move |i| (r, p, i))) {
-        let (a, b) = (run[i - 1], run[i]);
-        // Points are a metre apart. A kerb stays one beside a wall.
-        let around = &run[i.saturating_sub(6)..(i + 6).min(run.len())];
-        let tall = if a.h.max(b.h) < 0.25 { 0. } else { around.iter().fold(0., |h, p| p.h.max(h)) };
-        let near = &parting[(i - 1).saturating_sub(10)..(i + 10).min(parting.len())];
-        let share = near.iter().filter(|p| **p).count() as f64 / near.len() as f64;
-        let stone = super::terrain::smoothstep(tall, 0.9, 1.2) * (1. - super::terrain::smoothstep(share, 0.15, 0.4));
+    for w in runs.iter().flat_map(|r| r.windows(2)) {
+        let (a, b) = (w[0], w[1]);
         let len = (a.x - b.x).hypot(a.z - b.z);
         let y = (a.h + b.h) / 2.;
         if len < 0.05 || y < 0.03 { continue; }
@@ -189,7 +168,7 @@ pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool, road: impl Fn(f64, f64)
         // Pitch around the lip. Rotating around the middle would push the
         // top sideways and leave daylight under the cap.
         let dz = 0.5 * h * pitch.sin();
-        let mut part = |position, w, h, color| parts.push(BoxPart { position, scale: [w, h, l], yaw, pitch, roll: 0., color, stone });
+        let mut part = |position, w, h, color| parts.push(BoxPart { position, scale: [w, h, l], yaw, pitch, roll: 0., color });
         part([x - dz * yaw.sin(), y - h * 0.5 * pitch.cos(), z - dz * yaw.cos()], width, h, WALL);
         part([x, y, z], width + 0.035, 0.045, CAP);
     }
@@ -201,7 +180,7 @@ pub fn rail_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
     let cap = capacity(fast);
     let mut part = |p: [f64; 3], w: f64, h: f64, l: f64, yaw: f64, pitch: f64, color: u32, roll: f64| {
         if parts.len() < cap {
-            parts.push(BoxPart { position: p, scale: [w, h, l], yaw, pitch, roll, color, stone: 0. });
+            parts.push(BoxPart { position: p, scale: [w, h, l], yaw, pitch, roll, color });
         }
     };
     for run in runs {
@@ -261,16 +240,6 @@ mod tests {
         let off = [along(5.6, 0.0), along(0.0, 1.8), along(0.0, -1.8)];
         let kept = off_tracks(&[on, off].concat(), &[truck]);
         assert_eq!(kept.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), off.map(|p| (p.x, p.y)));
-    }
-
-    #[test]
-    fn a_wall_between_two_roads_is_not_stone() {
-        let wall = |road: fn(f64, f64) -> bool| {
-            let run = (0..30).map(|z| EdgePoint { x: 0., z: z.into(), h: 2. }).collect();
-            wall_parts(vec![run], false, road).iter().map(|p| p.stone).collect::<Vec<_>>()
-        };
-        assert!(wall(|x, _| x < -1.).iter().all(|s| *s == 1.));
-        assert!(wall(|x, _| x.abs() > 2.).iter().all(|s| *s == 0.));
     }
 
     #[test]

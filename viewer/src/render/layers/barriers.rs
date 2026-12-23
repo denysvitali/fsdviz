@@ -158,7 +158,7 @@ pub use gpu::Barriers;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::barriers::memory::{Roadside, CELL, SIZE};
+    use crate::analysis::barriers::memory::Roadside;
     use crate::analysis::barriers::{barrier_parts, off_tracks, rail_parts, wall_parts, walls, CAP, WALL};
     use crate::analysis::guard_rail::{guard_rail, POST};
     use crate::analysis::pose::{relative, with_poses};
@@ -305,12 +305,7 @@ mod gpu {
             }).collect()).collect();
             let frame = place(&new);
             r.rails.extend(now.iter().flatten().map(|p| frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32))).map(|p| glam::Vec2::new(p.x, p.z)));
-            let road = |x: f64, z: f64| {
-                let [x, y] = [x, z].map(|v| v / f64::from(CELL) + SIZE as f64 / 2.);
-                let on = |v: f64| (0. ..SIZE as f64).contains(&v);
-                on(x) && on(y) && new.outline.known[y as usize * SIZE + x as usize] < -60
-            };
-            self.place(&wall_parts(now, f.quality == Quality::Fast, road), frame);
+            self.place(&wall_parts(now, f.quality == Quality::Fast), frame);
             // Without scans the car drives out of what it remembers.
             (new.origin.east - pose.east).hypot(new.origin.north - pose.north) < 20.
         }
@@ -352,7 +347,7 @@ mod gpu {
                 if matches!(p.color, WALL | CAP) { instance.lamps[3] = 255; }
                 if p.color == WALL { instance.lamps[0] = 255; }
                 let top = m.w_axis.y + 0.5 * m.y_axis.y;
-                [instance.lamps[1], instance.lamps[2]] = [p.stone as f32, top / 4.].map(|v| (v * 255.).round() as u8);
+                instance.lamps[2] = (top * 255. / 4.).round() as u8;
                 instance
             }));
         }

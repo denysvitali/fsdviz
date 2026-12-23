@@ -22,6 +22,8 @@ const BLUR: f32 = 0.35;
 /// A face runs on for at least this long, metres, and so does a kerb.
 pub const FACE: f32 = 4.;
 const KERB: f32 = 8.;
+/// A wall shorter than this in the end is drawn as no wall at all.
+const WALL: f32 = 6.;
 /// A kerbed island is at least this large, square metres, and this wide.
 const ISLAND: [f32; 2] = [2.5, 0.9];
 /// Up to this size it is a refuge: paved, with a kerb all around.
@@ -451,33 +453,36 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     [lip, face]
 }
 
-/// A parked vehicle hides the edge behind it, but returns off a wall there
-/// still pass over it. Where they do, the wall goes on from one side of the
-/// vehicle to the other.
-fn behind(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
+/// Closes gaps of up to `GAP` metres in a wall where returns still show it:
+/// behind a parked vehicle, or where they are few. A driveway has none. It
+/// has to run along the edge, not across the tip of an island.
+fn bridge(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
+    const GAP: f32 = 16.;
     const NEAR: f32 = 3.;
     let centre = SIZE as f32 * CELL * 0.5;
-    let hidden = |p: &Lip| parked.iter().any(|b| b.distance(p.at + centre) < NEAR);
+    // The line bends towards a vehicle next to it.
+    let bent = |p: &Lip| parked.iter().any(|b| b.distance(p.at + centre) < NEAR);
     let mut i = 1;
     while i < line.len() {
         if line[i].height > LOW || line[i - 1].height <= LOW { i += 1; continue; }
         let (mut from, first) = (i - 1, i);
         let Some(end) = line[i..].iter().position(|p| p.height > LOW).map(|n| i + n) else { return };
         i = end;
-        if !line[first..end].iter().all(hidden) { continue; }
-        // From where the wall still stands clear of the vehicle.
+        if (end - first) as f32 * STEP > GAP { continue; }
+        // From where the wall still stands at its height and place.
         let mut to = end;
-        while from > 0 && first - from < 10 && line[from - 1].height > LOW && (hidden(&line[from]) || line[from - 1].height > line[from].height) { from -= 1; }
-        while to + 1 < line.len() && to - end < 10 && line[to + 1].height > LOW && (hidden(&line[to]) || line[to + 1].height > line[to].height) { to += 1; }
+        while from > 0 && first - from < 10 && line[from - 1].height > LOW && (bent(&line[from]) || line[from - 1].height > line[from].height) { from -= 1; }
+        while to + 1 < line.len() && to - end < 10 && line[to + 1].height > LOW && (bent(&line[to]) || line[to + 1].height > line[to].height) { to += 1; }
         let (a, b) = (line[from], line[to]);
         let span = |k: usize| (k - from) as f32 / (to - from) as f32;
+        if (first..end).any(|k| a.at.lerp(b.at, span(k)).distance(line[k].at) > 1.2) { continue; }
         let seen = (first..end).filter(|&k| {
             let p = a.at.lerp(b.at, span(k)) + centre;
             let mut weight = 0.;
             returns.near(p, 0.8, |r| if r.height > HIGH && r.at.distance_squared(p) < 0.64 { weight += r.weight; });
-            weight > 0.5
+            weight > 0.4
         }).count();
-        if seen * 2 < end - first { continue; }
+        if seen * 3 < (end - first) * 2 { continue; }
         for (k, p) in line.iter_mut().enumerate().take(to).skip(from + 1) {
             let mix = |a: f32, b: f32| a + (b - a) * span(k);
             *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), kerb: 0., sure: mix(a.sure, b.sure) };
@@ -503,8 +508,13 @@ pub fn outline(evidence: &Evidence) -> Outline {
     let (mut lines, mut back) = (vec![], vec![]);
     for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
         let speck = speck(&line);
-        let [mut lip, face] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
-        behind(&mut lip, &evidence.parked, &returns);
+        let [mut lip, mut face] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
+        for wall in [&mut lip, &mut face] {
+            bridge(wall, &evidence.parked, &returns);
+            for run in wall.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
+                if run[0].height > LOW && run.len() as f32 * STEP < WALL { run.iter_mut().for_each(|p| p.height = 0.); }
+            }
+        }
         lines.push(lip);
         back.push(face);
     }
@@ -517,7 +527,7 @@ pub fn outline(evidence: &Evidence) -> Outline {
             if walls.iter().any(|w| w.distance_squared(p.at) < 1.2 * 1.2) { p.height = 0.; }
         }
         // Its stretches that stand. The rest of the line means nothing.
-        let stands = |f: &&[Lip]| f.len() as f32 * STEP > FACE && f[0].height > 0.;
+        let stands = |f: &&[Lip]| f.len() as f32 * STEP > WALL && f[0].height > 0.;
         faces.extend(face.chunk_by(|a, b| a.height > 0. && b.height > 0.).filter(stands).map(<[Lip]>::to_vec));
     }
     let known = evidence.cells.iter().zip(&share).map(|([w, _], s)| {

@@ -583,6 +583,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn walls_on_both_arms_leave_the_tip_of_the_island_open() {
+        // Plants all over the island return as much as a wall would.
+        let mut evidence = Evidence::default();
+        for (i, c) in evidence.cells.iter_mut().enumerate() {
+            let p = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - 32.;
+            *c = [1., (0.29 - (if p.y > 0. { p.x.abs() } else { p.length() } - 4.) * 0.8).clamp(0., 1.)];
+        }
+        let mut add = |x: f32, y: f32, height: f32| evidence.returns.extend([Return { at: Vec2::new(x, y) + 32., height, weight: 0.9 }; 2]);
+        for k in 0..60 {
+            let y = 1. + k as f32 * 0.25;
+            for x in [-4., 4.] { add(x, y, 1.2); }
+            for x in -6..=6 { add(x as f32 * 0.5, y - 2.5, 1.3); }
+        }
+        for k in 0..=50 {
+            let (s, c) = (k as f32 * std::f32::consts::PI / 50.).sin_cos();
+            add(-4. * c, -4. * s, 0.12);
+        }
+        let known = outline(&evidence);
+        let line: Vec<_> = known.lines.iter().flatten().collect();
+        assert!(line.iter().any(|p| p.at.y < -3.7));
+        assert!(line.iter().filter(|p| p.at.y < -1.5).all(|p| p.height < 0.25));
+        assert!(line.iter().filter(|p| (4.0..12.).contains(&p.at.y)).all(|p| p.height > 1.));
+    }
+
+    #[test]
     fn both_arms_make_one_island_with_a_wall_only_where_it_was_measured() {
         let log = Hairpin { seed: 3 }.drive();
         let mut memory = Memory::default();
