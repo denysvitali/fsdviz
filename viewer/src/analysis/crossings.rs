@@ -1,6 +1,7 @@
 //! Inferred crossings from channel 255, the crosswalk mask. Sparse blobs span the mouths of junctions: fit
 //! a rectangle around each elongated island, whose long axis runs across the
 //! street. Stripe spacing and colour are illustrative, not part of the mask.
+use super::lane_fit::Curve;
 use super::markings::Line;
 use super::pose::{relative, PoseSample, Relative};
 use super::terrain::{js_round, unpack_channel, Key, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
@@ -23,7 +24,7 @@ pub struct Stripe {
 }
 
 impl Stripe {
-    fn placed(self, to: Relative) -> Self {
+    pub fn placed(self, to: Relative) -> Self {
         Self {
             x: self.x * to.c + self.z * to.s + to.dx,
             z: self.z * to.c - self.x * to.s + to.dz,
@@ -41,7 +42,13 @@ impl Stripe {
         let across = (dx * self.c + dz * self.s).abs() > 0.8 * dx.hypot(dz);
         let reach = self.span / 2. + if across { 0.8 } else { 0. };
         let (x, z) = ((a[0] + b[0]) / 2. - self.x, (a[1] + b[1]) / 2. - self.z);
-        (x * self.c + z * self.s).abs() < 0.8 && (z * self.c - x * self.s).abs() < reach
+        (x * self.c + z * self.s).abs() < if across { 1.6 } else { 0.8 } && (z * self.c - x * self.s).abs() < reach
+    }
+
+    /// Whether another crossing's bar lies on this one's ground.
+    pub fn covers(&self, other: &Stripe) -> bool {
+        let (x, z) = (other.x - self.x, other.z - self.z);
+        (x * self.c + z * self.s).abs() < 1.2 && (z * self.c - x * self.s).abs() < self.span / 2. + 1.5
     }
 
     /// The four corners (u−v−, u−v+, u+v−, u+v+; triangles 0-1-2, 2-1-3).
@@ -50,6 +57,83 @@ impl Stripe {
         let (h, w) = (HALF_STRIPE, self.span / 2.0);
         [at(-h, -w), at(-h, w), at(h, -w), at(h, w)]
     }
+}
+
+/// Whether somebody drove along a crossing instead of over it.
+fn driven(bars: &[Stripe], path: &[[f64; 2]]) -> bool {
+    let Some(&Stripe { c, s, span, .. }) = bars.first() else { return false };
+    let ([x, z], half) = (mid(bars), 0.5 * bars.len() as f64);
+    let inside = path.iter().map(|p| [(p[0] - x) * c + (p[1] - z) * s, (p[1] - z) * c - (p[0] - x) * s])
+        .filter(|p| p[0].abs() < half && p[1].abs() < 0.5 * span);
+    inside.clone().zip(inside.skip(1)).any(|(p, q)| (q[0] - p[0]).abs() > (q[1] - p[1]).abs())
+}
+
+/// The mask of a narrow road's crossing can be longer along the road than
+/// across it. Its bars run the way the road was driven.
+pub fn upright(bars: Vec<Stripe>, path: &[[f64; 2]]) -> Vec<Stripe> {
+    if !driven(&bars, path) { return bars; }
+    let (Stripe { c, s, span, .. }, [x, z]) = (bars[0], mid(&bars));
+    let count = span.round().max(2.);
+    (0..count as i32).map(|k| {
+        let u = f64::from(k) - (count - 1.) / 2.;
+        Stripe { x: x - s * u, z: z + c * u, c: -s, s: c, span: (bars.len() as f64).min(4.) }
+    }).collect()
+}
+
+/// Crossings between two short straight lines side by side: APE traces both
+/// ends of the bars. That places them far better than `mask`, which only
+/// has to fill the space between, and tells where a refuge interrupts them.
+/// `path` are points driven: nobody drives along a crossing, so two lines
+/// on either side of it bound a lane.
+pub fn framed(curves: &[Curve], mask: &[u8], path: &[[f64; 2]]) -> Vec<Vec<Stripe>> {
+    let edges: Vec<([f64; 2], [f64; 2], f64)> = curves.iter().filter_map(|c| {
+        let shown: Vec<_> = c.iter().filter(|n| n.alpha > 0.4).map(|n| n.p).collect();
+        let (a, b) = (*shown.first()?, *shown.last()?);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let straight = length > 0.97 * shown.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>();
+        ((2.5..24.).contains(&length) && straight).then_some((a, [(b[0] - a[0]) / length, (b[1] - a[1]) / length], length))
+    }).collect();
+    let marked = |p: [f64; 2]| {
+        let (u, v) = (js_round(COL + p[0] * SCALE), js_round(ROW + p[1] * SCALE));
+        (0.0..WIDTH as f64).contains(&u) && (0.0..HEIGHT as f64).contains(&v)
+            && mask.get(v as usize * WIDTH + u as usize).is_some_and(|&m| m >= 34)
+    };
+    let mut out: Vec<(f64, Vec<Stripe>)> = vec![];
+    for (i, &(a, [c, s], length)) in edges.iter().enumerate() {
+        for &(b, other, reach) in &edges[i + 1..] {
+            if (c * other[0] + s * other[1]).abs() < 0.985 { continue; }
+            // The second line along and beside the first.
+            let ends = [b, [b[0] + other[0] * reach, b[1] + other[1] * reach]].map(|p| {
+                let d = [p[0] - a[0], p[1] - a[1]];
+                [d[0] * c + d[1] * s, d[1] * c - d[0] * s]
+            });
+            let (from, to) = (ends[0][0].min(ends[1][0]), ends[0][0].max(ends[1][0]));
+            let gap = (ends[0][1] + ends[1][1]) / 2.;
+            let shared = to.min(length) - from.max(0.);
+            if !(2.2..5.5).contains(&gap.abs()) || shared < 2.5 || shared < 0.5 * length.min(reach) { continue; }
+            let (from, to) = (from.min(0.), to.max(length));
+            let count = (to - from) as i32;
+            let first = (from + to - f64::from(count) + 1.) / 2.;
+            let at = |u: f64, v: f64| [a[0] + c * u - s * v, a[1] + s * u + c * v];
+            let on = |k: i32| [0.3, 0.5, 0.7].iter().filter(|&&v| marked(at(first + f64::from(k), gap * v))).count();
+            let sure = (0..count).map(on).sum::<usize>() as f64 / (3. * f64::from(count));
+            if sure < 0.6 { continue; }
+            // Either line can stop short of the kerb.
+            let more = |step: i32, from: i32| (0..12).take_while(|i| on(from + step * i) > 1).count() as i32;
+            let bars = (-more(-1, -1)..count + more(1, count)).filter(|&k| on(k) > 0).map(|k| {
+                let [x, z] = at(first + f64::from(k), gap / 2.);
+                Stripe { x, z, c, s, span: gap.abs() }
+            }).collect::<Vec<_>>();
+            if !driven(&bars, path) { out.push((sure * shared, bars)); }
+        }
+    }
+    // A third line, such as a stop line, can pair up as well.
+    out.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut kept: Vec<Vec<Stripe>> = vec![];
+    for (_, bars) in out {
+        if !bars.iter().any(|b| kept.iter().flatten().any(|k| k.covers(b))) { kept.push(bars); }
+    }
+    kept
 }
 
 /// In the live pane, only show a crossing ahead that also occupies the
@@ -393,6 +477,8 @@ impl Crossings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::lane_fit::{follow, Look};
+    use crate::analysis::markings::Style;
 
     /// Paints a filled rectangle of raster cells.
     fn blob(mask: &mut [u8], u: std::ops::Range<usize>, v: std::ops::Range<usize>) {
@@ -401,6 +487,38 @@ mod tests {
                 mask[row * WIDTH + col] = 200;
             }
         }
+    }
+
+    /// A solid line from `a` to `b`.
+    fn curve(a: [f64; 2], b: [f64; 2]) -> Curve {
+        let look = Look { style: Style { dash: 0., gap: 0., width: 0.13 }, yellow: false };
+        follow(&[(a, look, 1.), (b, look, 1.)]).unwrap()
+    }
+
+    #[test]
+    fn two_lines_along_a_mask_place_the_bars_between_them() {
+        let mut mask = vec![0u8; COUNT];
+        // Blurred: wider than the bars, and with a refuge in the middle.
+        let v = (ROW - 15.7 * SCALE) as usize;
+        blob(&mut mask, 106..124, v..v + 15);
+        blob(&mut mask, 130..151, v..v + 15);
+        let edges = [curve([-6., -15.], [7., -15.]), curve([-5.5, -11.5], [4., -11.5])];
+        // A stop line before it, and a lane line up to it.
+        let others = [curve([0., -9.], [3.5, -9.]), curve([0., 8.], [0., -8.])];
+        let path: Vec<_> = (0..40).map(|i| [1.8, 20. - f64::from(i)]).collect();
+        let all: Vec<_> = edges.iter().chain(&others).cloned().collect();
+        let [bars] = &framed(&all, &mask, &path)[..] else { panic!("one crossing") };
+        assert!(bars.iter().all(|b| (b.z + 13.25).abs() < 0.1 && (b.span - 3.5).abs() < 0.1 && b.c.abs() > 0.99));
+        assert!((11..=13).contains(&bars.len()) && bars.iter().all(|b| b.x.abs() > 0.5), "{bars:?}");
+        assert!(bars.iter().any(|b| b.x > 6.), "past the end of the shorter line");
+        // Without the mask these are just lines.
+        assert!(framed(&all, &vec![0; COUNT], &path).is_empty());
+        // The edges of the lane driven never frame a crossing.
+        let along: Vec<_> = (0..40).map(|i| [20. - f64::from(i), -13.]).collect();
+        assert!(framed(&all, &mask, &along).is_empty());
+        let row = upright(bars.clone(), &along);
+        assert!(row.iter().all(|b| b.s.abs() > 0.99 && b.span <= 4.) && (3..=4).contains(&row.len()));
+        assert_eq!(&upright(bars.clone(), &path), bars);
     }
 
     #[test]

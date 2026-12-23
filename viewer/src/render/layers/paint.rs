@@ -516,7 +516,8 @@ impl PaintSlot {
         let (origin, strokes, stripes) = laid.paint(pose)?;
         self.laid = Some((key, origin));
         let mut out = vec![];
-        for stripe in stripes.iter().filter(|_| crossings) {
+        let [stripes, doubtful] = stripes;
+        for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) {
             bar(&mut out, stripe, rules);
         }
         for stroke in strokes.iter().filter(|_| lanes) {

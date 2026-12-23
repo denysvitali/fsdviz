@@ -9,15 +9,16 @@ pub mod tile;
 
 use self::kerb::Widths;
 use super::lane_road;
-use crate::analysis::crossings::{Crossings, Stripe};
+use crate::analysis::crossings::{framed, upright, Crossings, Stripe};
 use crate::analysis::lane_fit::{lines, moved, turned, Curve, Look, Node};
 use crate::analysis::lane_history::{Fitted, LaneHistory};
 use crate::analysis::lane_strokes::{paint, Setting};
+use crate::analysis::line_class::ShortDashes;
 use crate::analysis::markings::{Line, Stroke, Style};
 use crate::analysis::pose::{drive_poses, relative, with_poses, PoseSample};
 use crate::analysis::road_paint::PaintRules;
 use crate::analysis::route::{Pose, Timed};
-use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanAverages, ScanChannel, Timeline, COUNT};
+use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COUNT};
 use crate::analysis::world::{Kind, Section, World, DRIVEN_HALF_WIDTH};
 use crate::log::model::Log;
 use std::rc::Rc;
@@ -36,10 +37,12 @@ const AHEAD: i64 = 12;
 const NEAR: std::ops::RangeInclusive<i64> = -2..=4;
 /// Two bands meet halfway between their fits, eased in over this far.
 const EASE: f64 = 5.0;
+/// A cycle lane is one for this far after its dashes were seen, judged by a
+/// packet every few metres.
+const KNOWN: f64 = 120.0;
+const EVERY: f64 = 2.0;
 /// Fits of one line this close are the same line.
 const PAIR: f64 = 0.45;
-/// A crossing found from two bands is one crossing within this distance.
-const SAME: f64 = 4.0;
 /// Path considered around a band. Longer than all bands drawn at once.
 const WINDOW: f64 = 200.0;
 /// Fitting per frame in samples, about 0.7 ms on a desktop core.
@@ -169,6 +172,13 @@ fn spur(curve: &Curve, through: &[&Curve], neighbours: [(&Fitted, &crate::analys
     })
 }
 
+/// One crossing as a band sees it.
+struct Crossing {
+    bars: Vec<Stripe>,
+    /// Lines were traced along both its ends.
+    framed: bool,
+}
+
 struct Band {
     index: i64,
     /// Never reused, so tiles know what they were made from.
@@ -177,7 +187,7 @@ struct Band {
     origin: PoseSample,
     track: Track,
     fit: Rc<Fitted>,
-    crossings: Vec<Vec<Stripe>>,
+    crossings: Vec<Crossing>,
     /// Metres paved left and right of the path, every [`GRID`] of the band.
     width: Widths,
     bays: Vec<kerb::Bay>,
@@ -185,14 +195,25 @@ struct Band {
     laid: Option<Laying>,
 }
 
-#[derive(Default)]
 struct Laying {
     /// Whether each side has a neighbour.
     joined: [bool; 2],
     /// A file-backed kerb mask that wasn't resident when we drew the lines.
     pending_area: Option<u64>,
+    /// Metres paved at least, for paint the car could reach.
+    width: Widths,
     strokes: Vec<Stroke>,
     stripes: Vec<Stripe>,
+    /// Bars only one scan's mask shows.
+    doubtful: Vec<Stripe>,
+}
+
+impl Band {
+    /// The band a crossing lies in.
+    fn owns(&self, c: &Crossing, owner: impl Fn(f64) -> i64) -> i64 {
+        let (a, b) = (c.bars[0], c.bars[c.bars.len() - 1]);
+        owner(self.track.station(to_plane(&self.origin, [(a.x + b.x) / 2.0, (a.z + b.z) / 2.0])))
+    }
 }
 
 /// Poses `first..=last` without a gap.
@@ -230,7 +251,6 @@ pub struct Laid {
     ends: [i64; 2],
     bands: Vec<Band>,
     history: LaneHistory,
-    averages: Option<ScanAverages>,
     crossings: Crossings,
     world: World,
     section: Option<Section>,
@@ -446,16 +466,16 @@ impl Laid {
             Rc::new(Fitted::new(curves))
         });
         let mut crossings = vec![];
-        let averages = self.averages.get_or_insert_with(|| ScanAverages::new(false));
-        if key.zip(scan).is_some_and(|(key, scan)| log.raster.value(scan.raster as usize).feature.is_some()
-            && averages.read(ScanChannel::Feature, log, &self.timeline, &key, &mut self.scratch).is_ok()) {
+        if scan.is_some_and(|s| unpack_channel(log, s.raster as usize, ScanChannel::Feature, &mut self.scratch) == Ok(true)) {
+            let path: Vec<_> = track.points.iter().map(|&(p, _)| to_scene(&origin, p)).filter(|p| p[0].hypot(p[1]) < 45.0).collect();
             let painted: Vec<Line> = fit.curves.iter().flat_map(lines).collect();
-            for stripe in self.crossings.stripes(&self.scratch, &painted) {
-                match crossings.last_mut() {
-                    Some(group @ Vec::<Stripe> { .. }) if group[0].c == stripe.c && group[0].s == stripe.s => group.push(stripe),
-                    _ => crossings.push(vec![stripe]),
-                }
-            }
+            let own = framed(&fit.curves, &self.scratch, &path);
+            let masked = self.crossings.stripes(&self.scratch, &painted);
+            crossings = masked.chunk_by(|a, b| a.c == b.c && a.s == b.s).filter_map(|bars| {
+                let bars: Vec<_> = bars.iter().filter(|b| !own.iter().flatten().any(|k| k.covers(b))).copied().collect();
+                (!bars.is_empty()).then(|| Crossing { bars: upright(bars, &path), framed: false })
+            }).collect();
+            crossings.extend(own.into_iter().map(|bars| Crossing { bars, framed: true }));
         }
         let (width, bays) = self.widths(log, span, index, &middle, &track, (&fit, &origin));
         self.made += 1;
@@ -524,25 +544,35 @@ impl Laid {
                 for i in drop.into_iter().rev() { curves.remove(i); }
             }
         }
-        let centre = |group: &[Stripe], at: &PoseSample| {
-            let n = group.len() as f64;
-            to_plane(at, [group.iter().map(|s| s.x).sum::<f64>() / n, group.iter().map(|s| s.z).sum::<f64>() / n])
-        };
-        // Where a neighbour also found the crossing, and who it thinks owns it.
-        let twin = |side: usize, p: [f64; 2]| sides[side].as_ref().and_then(|(o, _)| {
-            o.crossings.iter().map(|g| centre(g, &o.origin)).find(|q| (p[0] - q[0]).hypot(p[1] - q[1]) < SAME).map(|q| owner(o.track.station(q)))
-        });
-        let stripes = band.crossings.iter().filter(|group| {
-            let p = centre(group, &band.origin);
-            let own = owner(band.track.station(p));
-            let claimed = own == band.index && twin(0, p) != Some(band.index - 1);
-            // Each of two bands can place it in the other: the first keeps it.
-            claimed || (own == band.index + 1 && twin(1, p) == Some(band.index))
-        }).flatten().copied().collect();
+        // The crossings of either neighbour in this band's frame.
+        let theirs = sides.each_ref().map(|side| side.as_ref().map_or(vec![], |(other, _)| {
+            let to = relative(Some(&other.origin), Some(&band.origin));
+            other.crossings.iter().map(|c| (c.bars.iter().map(|s| s.placed(to)).collect::<Vec<_>>(), other.owns(c, owner), c.framed)).collect()
+        }));
+        // Who a neighbour that sees it as well thinks owns it.
+        let same = |c: &Crossing, side: usize| theirs[side].iter()
+            .find(|(bars, ..)| bars.iter().any(|b| c.bars.iter().any(|a| a.covers(b)))).map(|t| t.1);
+        // Two scans twelve metres apart don't imagine the same crossing.
+        let sure = |c: &Crossing| c.framed || (0..2).any(|side| same(c, side).is_some());
+        let (mut stripes, mut doubtful) = (vec![], vec![]);
+        for c in &band.crossings {
+            // One band draws it. The one before its place does if they
+            // disagree on that, or if it was the only one to see it.
+            let mine = match band.owns(c, owner) - band.index {
+                0 => same(c, 0) != Some(band.index - 1),
+                1 => same(c, 1).is_none_or(|own| own == band.index),
+                _ => false,
+            };
+            if mine { if sure(c) { &mut stripes } else { &mut doubtful }.extend_from_slice(&c.bars); }
+        }
+        // Lanes stop at a crossing, and the lines along its ends are its own.
+        let bars: Vec<Stripe> = band.crossings.iter().filter(|c| sure(c)).flat_map(|c| c.bars.iter().copied())
+            .chain(theirs.iter().flatten().filter(|t| t.2).flat_map(|t| t.0.iter().copied()))
+            .filter(|s| s.x.hypot(s.z) < BAND + 20.0).collect();
         let raster = band.from.scan.map(|s| self.timeline.scan(&self.key(s)).raster as usize);
         let motorway = self.rules.yellow_cycle_lanes && log.speed.sample(band.origin.time).is_some_and(|&v| v >= 70.0);
         let mut pending_area = None;
-        let area = raster.filter(|_| self.rules.yellow_cycle_lanes && !motorway).is_some_and(|i| {
+        let area = raster.is_some_and(|i| {
             let result = unpack_channel(log, i, ScanChannel::Area, &mut self.scratch);
             if result.is_err() {
                 if let Some((offset, _)) = log.raster.value(i).area.and_then(|a| a.record()) {
@@ -553,8 +583,25 @@ impl Laid {
             }
             result == Ok(true)
         });
-        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area: area.then_some(&self.scratch[..]) };
-        Laying { joined, pending_area, strokes: paint(&curves, &setting), stripes }
+        let area = area.then_some(&self.scratch[..]);
+        let mut width = kerb::NARROW;
+        if let Some(area) = area { band.reach(&curves, area, &mut width); }
+        let dashes = area.filter(|_| self.rules.yellow_cycle_lanes && !motorway).map(|_| {
+            // However long the car stood somewhere.
+            let packets = &log.points.packets;
+            let end = band.origin.meters + HINDSIGHT;
+            ShortDashes::new(&log.points, all_poses!(log, route => {
+                let run = &route[..=band.from.poses[1]];
+                (0..(KNOWN / EVERY) as i32).map_while(|i| {
+                    let at = run.partition_point(|p| p.meters() < end - f64::from(i) * EVERY);
+                    packets.index_at(run[at.min(run.len() - 1)].time()).filter(|_| at > 0)
+                }).collect::<Vec<_>>()
+            }).into_iter())
+        });
+        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref() };
+        let mut strokes = paint(&curves, &setting);
+        strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
+        Laying { joined, pending_area, width, strokes, stripes, doubtful }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -573,10 +620,10 @@ impl Laid {
         Some([self.version, self.anchor(pose)?.from.poses[0] as u32])
     }
 
-    /// Lines and crossing stripes, and the frame they are in.
-    pub fn paint(&self, pose: &PoseSample) -> Option<(PoseSample, Vec<Stroke>, Vec<Stripe>)> {
+    /// Lines, crossing stripes and those in doubt, and the frame they are in.
+    pub fn paint(&self, pose: &PoseSample) -> Option<(PoseSample, Vec<Stroke>, [Vec<Stripe>; 2])> {
         let origin = self.anchor(pose)?.origin;
-        let (mut strokes, mut stripes) = (vec![], vec![]);
+        let (mut strokes, mut stripes) = (vec![], [vec![], vec![]]);
         for band in &self.bands {
             let Some(laid) = &band.laid else { continue };
             let r = relative(Some(&band.origin), Some(&origin));
@@ -586,10 +633,9 @@ impl Laid {
                 normals: s.normals.map(|n| turned(&r, n)),
                 ..*s
             }));
-            stripes.extend(laid.stripes.iter().map(|s| {
-                let ([x, z], [c, d]) = (moved(&r, [s.x, s.z]), turned(&r, [s.c, s.s]));
-                Stripe { x, z, c, s: d, ..*s }
-            }));
+            for (out, own) in stripes.iter_mut().zip([&laid.stripes, &laid.doubtful]) {
+                out.extend(own.iter().map(|s| s.placed(r)));
+            }
         }
         Some((origin, strokes, stripes))
     }
@@ -608,7 +654,8 @@ mod tests {
         let scans = 78;
         let mut log = recording(&(0..scans).map(|i| f64::from(i) * 2.6).collect::<Vec<_>>());
         for i in 0..scans {
-            for (y, kind) in [(180, 12), (-180, 12)] {
+            // Now and then the right one reads as short dashes.
+            for (y, kind) in [(180, 12), (-180, if i % 5 == 0 { 11 } else { 12 })] {
                 let start = log.points.points.len() as u32;
                 let n = if i % 2 == 0 { 150 } else { 60 };
                 for k in 0..n {
@@ -672,6 +719,96 @@ mod tests {
         assert!(yellow(&laid) > 1);
         assert_eq!(laid.bands.len(), fits.len());
         assert!(laid.bands.iter().zip(fits).all(|(b, fit)| Rc::ptr_eq(&b.fit, &fit)));
+    }
+
+    /// Every scan of `log` with these channels: drivable up to `right`
+    /// metres, and a crosswalk around `at` metres along the drive.
+    fn channels(log: &mut Log, right: impl Fn(f64) -> f64, at: f64) {
+        use crate::analysis::terrain::{tests::raster, COL, ROW, SCALE, WIDTH};
+        let poses: Vec<_> = log.poses.iter().map(|p| p.meters()).collect();
+        for (i, (time, scan)) in std::mem::take(&mut log.raster).iter().enumerate() {
+            let mut planes = [raster(0, None), raster(0, None)];
+            let start = planes[0].len() - COUNT;
+            for n in 0..COUNT {
+                let (x, z) = (((n % WIDTH) as f64 - COL) / SCALE, ((n / WIDTH) as f64 - ROW) / SCALE);
+                let m = poses[i] - z;
+                planes[0][start + n] = if x < -2.5 || x > right(m) { 200 } else { 0 };
+                planes[1][start + n] = if x.abs() < 3.5 && (m - at).abs() < 1.9 { 200 } else { 0 };
+            }
+            let [area, feature] = planes.map(|p| Some(log.blobs.add(&p)));
+            log.raster.push(time, crate::log::model::Scan { area, feature, ..*scan });
+        }
+    }
+
+    /// Adds a line of points to every packet, in metres along and left of
+    /// the drive.
+    fn line(log: &mut Log, from: [f64; 2], to: [f64; 2]) {
+        let old = std::mem::take(&mut log.points);
+        for i in 0..old.packets.len() {
+            let mut stage = |points: &[BevPoint], kind| {
+                let start = log.points.points.len() as u32;
+                for p in points { log.points.points.push(*p); }
+                log.points.packets.stage(PointGroup { kind, color: 1, start, len: points.len() as u32 }).unwrap();
+            };
+            for g in old.packets.items(i) { stage(old.points(g), g.kind); }
+            let n = ((to[0] - from[0]).hypot(to[1] - from[1]) / 0.33) as usize;
+            let at = |k: usize, d: usize| from[d] + (to[d] - from[d]) * k as f64 / n as f64;
+            let ahead = |m: f64| m - i as f64 * 2.6;
+            let direction = ((to[1] - from[1]).atan2(to[0] - from[0]) * 1000.) as i16;
+            let points: Vec<_> = (0..=n).filter(|&k| ahead(at(k, 0)).abs() < 40.)
+                .map(|k| BevPoint { x: (ahead(at(k, 0)) * 100.) as i16, y: (at(k, 1) * 100.) as i16, direction }).collect();
+            if points.len() > 2 { stage(&points, 12); }
+            log.points.packets.commit(old.packets.time(i), ());
+        }
+    }
+
+    #[test]
+    fn a_bay_the_car_could_drive_into_is_paved_to_its_line() {
+        let mut log = drive();
+        // Eight metres long, too short for a lane.
+        line(&mut log, [80., -5.], [88., -5.]);
+        let pose = at(&log, 5.);
+        let width = |log: &Log| {
+            let mut laid = Laid::default();
+            while laid.advance(log, &pose, PaintRules::default()) == Some(true) {}
+            let mut tiles = Tiles::default();
+            let (tile, _) = tiles.follow(&laid, &pose, true).unwrap();
+            let paved = |x: f64| {
+                use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
+                let [x, z] = to_scene(&tile.origin, [84., -x]);
+                tile.pixels[4 * ((ROW + z * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize)] > 128
+            };
+            (0..90).map(|i| f64::from(i) * 0.1).take_while(|&x| paved(x)).last().unwrap()
+        };
+        channels(&mut log, |m| if (79.0..89.0).contains(&m) { 5.4 } else { 2.5 }, -500.);
+        assert!((5.2..6.2).contains(&width(&log)), "{}", width(&log));
+        // Beyond a kerb the line belongs to something else.
+        channels(&mut log, |_| 2.5, -500.);
+        assert!(width(&log) < 3.5, "{}", width(&log));
+    }
+
+    #[test]
+    fn a_crossing_framed_by_lines_replaces_them_once() {
+        let mut log = drive();
+        for m in [82.2, 85.8] { line(&mut log, [m, 3.4], [m, -3.4]); }
+        let pose = at(&log, 5.);
+        let laid = |log: &Log| {
+            let mut laid = Laid::default();
+            while laid.advance(log, &pose, PaintRules::default()) == Some(true) {}
+            laid.paint(&pose).unwrap()
+        };
+        let across = |strokes: &[Stroke]| strokes.iter().filter(|s| (s.a[0] - s.b[0]).abs() > (s.a[1] - s.b[1]).abs() && s.alpha[0] > 0.3).count();
+        channels(&mut log, |_| 4., -500.);
+        let (_, strokes, stripes) = laid(&log);
+        assert!(across(&strokes) >= 10 && stripes[0].is_empty());
+        channels(&mut log, |_| 4., 84.);
+        let (origin, strokes, stripes) = laid(&log);
+        assert_eq!(across(&strokes), 0);
+        assert!((6..=8).contains(&stripes[0].len()) && stripes[1].is_empty(), "{stripes:?}");
+        for s in &stripes[0] {
+            let [e, _] = to_plane(&origin, [s.x, s.z]);
+            assert!((e - 84.).abs() < 0.3 && (s.span - 3.6).abs() < 0.3, "{s:?}");
+        }
     }
 
     #[test]
@@ -886,5 +1023,53 @@ mod tests {
         println!("then median {:.2} p99 {:.2} p99.9 {:.2} worst {:.2} ms", at(0.5), at(0.99), at(0.999), at(1.0));
         println!("worst (ms, on a band, frame): {:.2?}", &frames[frames.len() - 6..]);
         println!("worst tile step: {:.2?}", frames.iter().rfind(|f| !f.1));
+    }
+
+    /// What the road of a recording looks like around every second, as text to
+    /// plot over a map: `FSDVIZ_FSDLOG=drive FSDVIZ_OUT=/tmp/x cargo test
+    /// --release --features native --lib laid_dump -- --ignored`.
+    ///
+    /// - `P time east north heading metres`: the pose.
+    /// - `B time band widths least`: metres paved left and right.
+    /// - `S time band start end opacities area around off at right paint`: a
+    ///   stroke in the pose plane, channel 107 under it (999: unknown) and the
+    ///   least within 0.8 m, and its place beside the path.
+    /// - `Z` and `D`, time and corners: bars of a crossing, sure or in doubt.
+    #[test]
+    #[ignore = "needs FSDVIZ_FSDLOG recording"]
+    fn laid_dump() {
+        use crate::analysis::terrain::{COL, HEIGHT, ROW, SCALE, WIDTH};
+        use std::fmt::Write;
+        let mut builder = crate::log::LogBuilder::new();
+        for chunk in std::fs::read(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap().chunks(1 << 20) { builder.push(chunk); }
+        let log = builder.finish().unwrap();
+        let (mut laid, mut out, mut area) = (Laid::default(), String::new(), vec![0; COUNT]);
+        for t in (1..log.duration as usize).map(|t| t as f64) {
+            let Some(pose) = all_poses!(log, route => crate::analysis::pose::pose_at(route, t)) else { continue };
+            let rules = crate::analysis::road_paint::at_time(&log.route, t);
+            while laid.advance(&log, &pose, rules) == Some(true) {}
+            for band in &laid.bands {
+                let Some(l) = &band.laid else { continue };
+                let plane = |p| to_plane(&band.origin, p);
+                writeln!(out, "B {t} {} {:?} {:?}", band.index, band.width, l.width).unwrap();
+                for (s, kind) in l.stripes.iter().map(|s| (s, "Z")).chain(l.doubtful.iter().map(|s| (s, "D"))) {
+                    let c = s.corners().map(plane);
+                    writeln!(out, "{kind} {t} {:.2?} {:.2?} {:.2?} {:.2?}", c[0], c[1], c[3], c[2]).unwrap();
+                }
+                let known = band.from.scan.is_some_and(|s| unpack_channel(&log, laid.timeline.scan(&laid.key(s)).raster as usize, ScanChannel::Area, &mut area) == Ok(true));
+                let at = |x: f64, z: f64| {
+                    let (u, v) = ((COL + x * SCALE).round() as usize, (ROW + z * SCALE).round() as usize);
+                    if known && u < WIDTH && v < HEIGHT { u16::from(area[v * WIDTH + u]) } else { 999 }
+                };
+                for s in &l.strokes {
+                    let [x, z] = [0, 1].map(|k| (s.a[k] + s.b[k]) / 2.);
+                    let around = (0..8).map(|k| (f64::from(k) * 0.785).sin_cos()).map(|(c, d)| at(x + 0.8 * c, z + 0.8 * d)).min().unwrap();
+                    let Place { off, at: station, right, .. } = band.track.locate(plane([x, z]));
+                    writeln!(out, "S {t} {} {:.2?} {:.2?} {:.2?} {} {around} {off:.2} {station:.1} {} {:?}", band.index, plane(s.a), plane(s.b), s.alpha, at(x, z), u8::from(right), s.paint).unwrap();
+                }
+            }
+            writeln!(out, "P {t} {:.2} {:.2} {:.4} {:.1}", pose.east, pose.north, pose.heading, pose.meters).unwrap();
+        }
+        std::fs::write(std::env::var("FSDVIZ_OUT").unwrap(), out).unwrap();
     }
 }

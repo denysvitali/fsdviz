@@ -274,7 +274,7 @@ pub struct Line {
 }
 
 impl Line {
-    fn mid(&self) -> (f64, f64) {
+    pub(super) fn mid(&self) -> (f64, f64) {
         (self.x + self.dx * self.length * 0.5, self.z + self.dz * self.length * 0.5)
     }
 }
@@ -420,8 +420,8 @@ pub fn cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>) -> 
     infer_cycle_lanes(lines, area, to_raster, false)
 }
 
-/// Fitted replay bands vote along the visible line, so a borderline
-/// width can be checked against a cycle lane on the opposite side.
+/// The same for the curve of a replay band, whose kerb may be one cell
+/// closer. [`ShortDashes`](super::line_class::ShortDashes) confirm them.
 pub(super) fn fitted_cycle_lanes(lines: &[Line], area: &[u8]) -> Vec<u8> {
     infer_cycle_lanes(lines, area, None, true)
 }
@@ -522,20 +522,7 @@ fn infer_cycle_lanes(lines: &[Line], area: &[u8], to_raster: Option<Relative>, f
                 centre = Some(qx);
             }
         }
-        let Some(axis) = centre else {
-            // A two-way street may have no centre line. Allow one cell
-            // of uncertainty on the far kerb only opposite a measured
-            // cycle lane, with room for two traffic lanes between them.
-            if fitted && lx.abs() >= 3. && l.dz.abs() > 0.9 && kerbs[i] as f64 <= 2.6 + 1. / SCALE
-                && near.iter().any(|(f, (fx, fz))| {
-                    (fz - lz).abs() < 2. && fx * lx < 0. && fx.abs() <= 2.5
-                        && (4.5..=6.5).contains(&(fx - lx).abs())
-                        && (f.dx * l.dx + f.dz * l.dz).abs() > 0.95
-                }) {
-                flags[i] = 1;
-            }
-            continue;
-        };
+        let Some(axis) = centre else { continue };
         if kerbs[i] < 0.9 { continue; }
         let lane = (lx - axis).abs();
         if near.iter().any(|(f, (fx, fz))| {
@@ -932,19 +919,6 @@ mod tests {
         let a = area(|u| (COL - 8.0 * SCALE..=COL + 3.0 * SCALE).contains(&u));
         assert_eq!(cycle_lanes(&[lane(-4.8), lane(-1.7), lane(1.5)], &a, None), [1, 0, 1]);
         assert_eq!(cycle_lanes(&[lane(-4.8), lane(-1.7)], &a, None), [0, 0]);
-    }
-
-    #[test]
-    fn a_borderline_far_kerb_needs_a_cycle_lane_across_the_street() {
-        let lines = [lane(-4.), lane(1.5)];
-        for left in [14., 20.] {
-            let a = area(|u| u > COL - left && u < COL + 9.);
-            assert_eq!(cycle_lanes(&lines, &a, None), [0, 1]);
-            assert_eq!(fitted_cycle_lanes(&lines, &a), [1, 1]);
-            assert_eq!(fitted_cycle_lanes(&lines[..1], &a), [0]);
-        }
-        let wide = area(|u| u > COL - 22. && u < COL + 9.);
-        assert_eq!(fitted_cycle_lanes(&lines, &wide), [0, 1]);
     }
 
     #[test]

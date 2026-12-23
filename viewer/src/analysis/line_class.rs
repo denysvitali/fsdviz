@@ -2,8 +2,10 @@
 //! packet can flip a whole line from dashed to solid. Behind the car lines
 //! lose their dashes and drift by over a metre. The packets that saw a
 //! stretch ahead decide by majority, and give its place.
-use super::markings::{Cells, Line};
+//! [`ShortDashes`] finds the cycle lanes.
+use super::markings::{line_style, Cells, Line};
 use super::pose::Relative;
+use crate::log::model::BevPoints;
 
 /// Packets this old still have a say, seconds.
 pub const SPAN: f64 = 8.;
@@ -110,6 +112,51 @@ impl Votes {
                 (l.dash, l.gap) = (0., 0.);
             }
         }
+    }
+}
+
+/// Which lines were traced in the short dashes of a cycle lane. APE knows
+/// no cycle lanes: their broken yellow line reads as solid white, but on
+/// and off as such dashes. Edge lines, parking bays and central reserves
+/// can have as narrow a strip beside them, and never do.
+pub struct ShortDashes {
+    /// Points in short dashes and in any line, by their distance to the
+    /// left.
+    bins: [[u32; 2]; BINS],
+}
+
+const BINS: usize = 32;
+/// Bins per metre.
+const FINE: f64 = 4.;
+/// Traced from the car up to so many centimetres ahead: past it lines lose
+/// their dashes, and further on a bend moves them sideways.
+const AHEAD: std::ops::Range<i16> = 0..2000;
+/// A cycle lane runs beside the lane the car is in.
+const BESIDE: f64 = 3.5;
+
+impl ShortDashes {
+    /// As seen in `packets`, best spread evenly over the road driven.
+    pub fn new(points: &BevPoints, packets: impl Iterator<Item = usize>) -> Self {
+        let mut bins = [[0; 2]; BINS];
+        for g in packets.flat_map(|i| points.packets.items(i)) {
+            let Some(style) = line_style(g.kind) else { continue };
+            for p in points.points(g).iter().filter(|p| AHEAD.contains(&p.x)) {
+                let bin = (f64::from(p.y) * 0.01 * FINE).floor() + 0.5 * BINS as f64;
+                if !(0.0..BINS as f64).contains(&bin) { continue; }
+                let [short, all] = &mut bins[bin as usize];
+                *short += u32::from(style.dash == 1.5);
+                *all += 1;
+            }
+        }
+        Self { bins }
+    }
+
+    /// Whether the line `left` of the car was.
+    pub fn at(&self, left: f64) -> bool {
+        if left.abs() > BESIDE { return false; }
+        let middle = ((left * FINE).floor() + 0.5 * BINS as f64) as usize;
+        let [short, all] = self.bins[middle - 2..=middle + 2].iter().fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+        short >= 20 && short * 10 >= all
     }
 }
 

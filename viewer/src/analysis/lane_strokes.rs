@@ -1,6 +1,7 @@
 //! Paint quads along the fitted lane curves: shared edges at the joints,
 //! dashes cut across the line, and a dash rhythm shared by all fits.
 use super::lane_fit::{lines, Curve, Look, Node, STEP};
+use super::line_class::ShortDashes;
 use super::markings::{fitted_cycle_lanes, Paint, Stroke, Style, CYCLE_LINE};
 use super::road_paint::PaintRules;
 
@@ -24,6 +25,7 @@ fn phase(run: &[Node], style: Style, meters: f64) -> f64 {
 }
 
 /// What the strokes are drawn against.
+#[derive(Clone, Copy)]
 pub struct Setting<'a> {
     pub rules: PaintRules,
     pub motorway: bool,
@@ -31,6 +33,8 @@ pub struct Setting<'a> {
     pub meters: f64,
     /// The kerb raster (channel 107) of the fit's own scan.
     pub area: Option<&'a [u8]>,
+    /// The lines around that were seen in short dashes.
+    pub dashes: Option<&'a ShortDashes>,
 }
 
 #[derive(Clone, Copy)]
@@ -130,7 +134,7 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
 /// Vote only where this band draws paint. The rest of a curve can
 /// extend past the kerb raster or across a completely different street.
 fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
-    let Some(area) = set.area.filter(|_| set.rules.yellow_cycle_lanes && !set.motorway) else { return vec![false; curves.len()] };
+    let (Some(area), Some(dashes)) = (set.area, set.dashes) else { return vec![false; curves.len()] };
     let mut segments = vec![];
     let ranges: Vec<_> = curves.iter().map(|c| {
         let start = segments.len();
@@ -141,8 +145,9 @@ fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
     }).collect();
     let flags = fitted_cycle_lanes(&segments, area);
     ranges.into_iter().map(|range| {
-        let own = &flags[range];
+        let (own, line) = (&flags[range.clone()], &segments[range]);
         own.len() >= 3 && own.iter().filter(|&&f| f != 0).count() * 2 > own.len()
+            && dashes.at(-line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64)
     }).collect()
 }
 
@@ -157,7 +162,7 @@ mod tests {
     }
 
     fn set(meters: f64) -> Setting<'static> {
-        Setting { rules: PaintRules::default(), motorway: false, meters, area: None }
+        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: None }
     }
 
     /// Paint start and end along the road, in ground coordinates.
@@ -198,8 +203,9 @@ mod tests {
     }
 
     #[test]
-    fn clipped_tails_cannot_outvote_the_local_cycle_lane() {
+    fn a_local_cycle_lane_seen_in_short_dashes_outvotes_clipped_tails() {
         use crate::analysis::terrain::{COL, COUNT, ROW, SCALE, WIDTH};
+        use crate::log::{model::BevPoints, BevPoint, PointGroup};
         let mut area = vec![0; COUNT];
         for (y, row) in area.chunks_mut(WIDTH).enumerate() {
             if (y as f64 - ROW).abs() < 9. * SCALE {
@@ -213,8 +219,18 @@ mod tests {
         let mut setting = set(0.);
         setting.rules.yellow_cycle_lanes = true;
         setting.area = Some(&area);
-        let centre = line(6., 13, -1.8, DASHED);
-        assert_eq!(bike_runs(&[c, centre], &setting), [true, false]);
+        let curves = [c, line(6., 13, -1.8, DASHED)];
+        for (seen, bikes) in [(12, [false; 2]), (11, [true, false])] {
+            let mut points = BevPoints::default();
+            for (kind, y) in [(12, -150), (12, -150), (seen, -150), (11, 180)] {
+                let start = points.points.len() as u32;
+                for k in 0..60 { points.points.push(BevPoint { x: k * 33, y, direction: 0 }); }
+                points.packets.stage(PointGroup { kind, color: 1, start, len: 60 }).unwrap();
+            }
+            points.packets.commit(0., ());
+            let dashes = ShortDashes::new(&points, 0..1);
+            assert_eq!(bike_runs(&curves, &Setting { dashes: Some(&dashes), ..setting }), bikes);
+        }
     }
 
     #[test]
