@@ -287,6 +287,7 @@ impl Fitting {
             Stage::Prune => {
                 let mut curves = std::mem::take(&mut self.curves);
                 prune(&mut curves);
+                weld(&mut curves);
                 return (curves.iter().map(Vec::len).sum(), Some(curves));
             }
         };
@@ -602,6 +603,73 @@ fn prune(curves: &mut Vec<Curve>) {
     });
 }
 
+/// Another line this close to an end can be the one it parts from.
+const PARTING: f64 = 1.6;
+/// Longest stretch added until the two meet.
+const WELD: f64 = 14.0;
+
+/// Leads a line that parts from another back onto it. Traces keep the two
+/// apart only from about half a metre on, so the branch would start with a
+/// blunt end beside a line it touches in reality.
+fn weld(curves: &mut [Curve]) {
+    for i in 0..curves.len() {
+        for head in [true, false] {
+            let Some(added) = parting(curves, i, head) else { continue };
+            let curve = &mut curves[i];
+            // The end no longer fades.
+            let n = curve.len();
+            let at = |k: usize| if head { k } else { n - 1 - k };
+            for k in (0..(n / 3).min(over(7.0))).rev() {
+                curve[at(k)].alpha = curve[at(k)].alpha.max(curve[at(k + 1)].alpha);
+            }
+            let alpha = curve[at(0)].alpha;
+            let added = added.into_iter().map(|n| Node { alpha, ..n });
+            if head { curve.splice(0..0, added.rev()); } else { curve.extend(added); }
+            let n = curve.len();
+            for k in 0..n {
+                curve[k].dir = unit(curve[k.saturating_sub(1)].p, curve[(k + 1).min(n - 1)].p);
+            }
+        }
+    }
+}
+
+/// What leads one end of a curve onto the line it parts from, outwards.
+fn parting(curves: &[Curve], i: usize, head: bool) -> Option<Vec<Node>> {
+    let curve = &curves[i];
+    let n = curve.len();
+    let inner = over(6.0);
+    if n < inner + 3 { return None; }
+    let at = |k: usize| if head { &curve[k] } else { &curve[n - 1 - k] };
+    let out = at(0).dir.map(|v| if head { -v } else { v });
+    let from = at(0).p;
+    // Signed distance to the side of `line`, and its node there.
+    let beside = |line: &Curve, p: [f64; 2]| {
+        let k = (0..line.len()).min_by(|&a, &b| dist(line[a].p, p).total_cmp(&dist(line[b].p, p)))?;
+        let (q, d) = (line[k].p, line[k].dir);
+        let r = [p[0] - q[0], p[1] - q[1]];
+        (dot(r, d).abs() < 0.8 * STEP).then_some((r[0] * d[1] - r[1] * d[0], k))
+    };
+    let (gap, k, main) = curves.iter().enumerate().filter(|&(j, _)| j != i).filter_map(|(_, line)| {
+        let (gap, k) = beside(line, from)?;
+        (gap.abs() < PARTING && dot(line[k].dir, out).abs() > 0.94).then_some((gap, k, line))
+    }).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))?;
+    // It has to come closer all the way, or it is a double line.
+    let [middle, far] = [inner / 2, inner].map(|k| beside(main, at(k).p).map(|b| b.0 * gap.signum()));
+    let (middle, far) = (middle?, far?);
+    let slope = (far - gap.abs()) / (inner as f64 * STEP);
+    if slope < 0.04 || middle < gap.abs() || far < middle { return None; }
+    let on = dot(main[k].dir, out) > 0.0;
+    let rest = if on { main.len() - 1 - k } else { k };
+    // Starts out with the slope it has and ends along the other line.
+    let steps = over((2.0 * gap.abs() / slope).clamp(3.0, WELD)).min(rest);
+    if steps < over(3.0) { return None; }
+    Some((1..=steps).map(|s| {
+        let q = &main[if on { k + s } else { k - s }];
+        let left = gap * (1.0 - s as f64 / steps as f64).powi(2);
+        Node { p: [q.p[0] + q.dir[1] * left, q.p[1] - q.dir[0] * left], ..*at(0) }
+    }).collect())
+}
+
 /// A curve through points already known to form one line, each with the
 /// opacity there.
 pub fn follow(points: &[([f64; 2], Look, f64)]) -> Option<Curve> {
@@ -707,6 +775,32 @@ mod tests {
             let mut curves = vec![main.clone(), line(slope)];
             prune(&mut curves);
             assert_eq!(curves.len(), count);
+        }
+    }
+
+    #[test]
+    fn a_branch_starts_on_the_line_it_parts_from() {
+        let line = |x: &dyn Fn(f64) -> f64, from: i32, to: i32| {
+            let p = |i: i32| [x(f64::from(i)), -f64::from(i)];
+            (from..=to).map(|i| Node { p: p(i), dir: unit(p(i - 1), p(i + 1)), alpha: 1., look: Look { style: SOLID, yellow: false } }).collect::<Curve>()
+        };
+        let main = line(&|_| 1.8, 0, 60);
+        // Seen apart from half a metre on, driving towards or away from it.
+        let branch = line(&|m| 1.8 - 0.008 * (m - 12.).powi(2), 20, 45);
+        let back: Curve = branch.iter().rev().map(|n| Node { dir: n.dir.map(|v| -v), ..*n }).collect();
+        for branch in [branch, back] {
+            let mut curves = vec![main.clone(), branch.clone()];
+            weld(&mut curves);
+            assert!(curves[0] == main);
+            let nearest = curves[1].iter().map(|n| (n.p[0] - 1.8).abs()).fold(f64::INFINITY, f64::min);
+            assert!(nearest < 0.02 && curves[1].len() > branch.len() + 4, "{nearest}");
+            assert!(turn(&curves[1]) < 0.05, "{}", turn(&curves[1]));
+        }
+        // A double line and one that crosses stay as they are.
+        for other in [line(&|_| 1.2, 20, 45), line(&|m| 1.8 - 0.4 * (m - 20.), 20, 45)] {
+            let mut curves = vec![main.clone(), other.clone()];
+            weld(&mut curves);
+            assert!(curves[1] == other);
         }
     }
 
