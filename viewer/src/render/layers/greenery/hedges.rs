@@ -1,4 +1,4 @@
-//! Hedges and walls as extruded profiles, fences and guard rails as
+//! Hedges, walls and noise barriers as extruded profiles, fences and guard rails as
 //! upright strips whose posts and rails are drawn in the shader.
 use super::super::env_gpu::{floats, Kit, Pipe};
 use crate::scenery::details::Fence;
@@ -50,6 +50,8 @@ impl Strips {
             Fence::Wall => (0.9, 0.13),
             Fence::Fence => (1.2, 0.),
             Fence::GuardRail => (0.78, 0.),
+            // Hardly ever mapped with a height. Two to six metres are common.
+            Fence::Screen => (3.5, 0.08),
         };
         let list = &mut self.0[usize::from(half == 0.)];
         if list.len() < LIMIT {

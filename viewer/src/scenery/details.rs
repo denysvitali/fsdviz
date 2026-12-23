@@ -54,6 +54,8 @@ pub enum Fence {
     Wall,
     Fence,
     GuardRail,
+    /// A noise barrier.
+    Screen,
 }
 
 #[derive(Clone, Debug, Default)]

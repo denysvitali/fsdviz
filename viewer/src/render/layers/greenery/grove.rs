@@ -217,8 +217,8 @@ impl Grove {
                     if covered(place(&model, p.at), gap(p)) { p.root.fate = Fate::Cleared; }
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
-                    let (at, rail) = (place(&model, (p.a + p.b) * 0.5), p.kind == Fence::GuardRail);
-                    if covered(at, if rail { -0.4 } else { 0.3 }) || recorded(at, rail, look.rails) { p.root.fate = Fate::Cleared; }
+                    let at = place(&model, (p.a + p.b) * 0.5);
+                    if covered(at, if p.kind == Fence::GuardRail { -0.4 } else { 0.3 }) || recorded(at, p.kind, look.rails) { p.root.fate = Fate::Cleared; }
                 }
             }
             // A new chunk is far away, where nothing has grown yet.
@@ -276,9 +276,11 @@ fn renew<T: Copy>(old: &[T], next: &mut Vec<T>, same: impl Fn(&T, &T) -> bool, r
     }));
 }
 
-/// Whether the car measured a rail where the map has a barrier.
-fn recorded(at: Vec2, rail: bool, rails: &[Vec2]) -> bool {
-    let reach = SAME[usize::from(rail)];
+/// Whether the car measured a rail where the map has a barrier. One in front
+/// of a noise barrier is another.
+fn recorded(at: Vec2, kind: Fence, rails: &[Vec2]) -> bool {
+    if kind == Fence::Screen { return false; }
+    let reach = SAME[usize::from(kind == Fence::GuardRail)];
     at.length() < RAILS && rails.iter().any(|p| p.distance_squared(at) < reach * reach)
 }
 
@@ -473,11 +475,12 @@ mod tests {
     #[test]
     fn a_recorded_rail_replaces_the_mapped_one_beside_it() {
         let rails: Vec<Vec2> = (0..20).map(|i| Vec2::new(5., -2. * i as f32)).collect();
-        assert!(recorded(Vec2::new(8.5, -11.), true, &rails) && !recorded(Vec2::new(8.5, -11.), false, &rails));
-        assert!(recorded(Vec2::new(6.5, -11.), false, &rails));
+        assert!(recorded(Vec2::new(8.5, -11.), Fence::GuardRail, &rails) && !recorded(Vec2::new(8.5, -11.), Fence::Hedge, &rails));
+        assert!(recorded(Vec2::new(6.5, -11.), Fence::Hedge, &rails));
         // The other side of the road and beyond its end keep theirs.
-        assert!(!recorded(Vec2::new(-6., -11.), true, &rails) && !recorded(Vec2::new(5., -60.), true, &rails));
-        assert!(!recorded(Vec2::ZERO, true, &[]));
+        assert!(!recorded(Vec2::new(-6., -11.), Fence::GuardRail, &rails) && !recorded(Vec2::new(5., -60.), Fence::GuardRail, &rails));
+        assert!(!recorded(Vec2::ZERO, Fence::GuardRail, &[]));
+        assert!(!recorded(rails[0], Fence::Screen, &rails));
     }
 
     #[test]

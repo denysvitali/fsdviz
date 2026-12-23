@@ -2,7 +2,7 @@
 //! boundary of the drivable area gives their course and their side. It can't
 //! cross itself, and it closes around an island by construction. The edge
 //! returns then move it onto the lip and give its height.
-use super::memory::{Evidence, Parked, Return, CELL, SIZE};
+use super::memory::{Evidence, Kind, Parked, Return, CELL, SIZE};
 use glam::Vec2;
 
 /// Non-drivable share at the edge. The channel is soft over a metre: this
@@ -40,7 +40,7 @@ const BACK: f32 = 2.6;
 /// Returns off the kerb and the ground behind it are lower than this.
 const LOW: f32 = 0.3;
 /// Returns stop at this height: whatever is taller reads the same.
-const CEILING: f32 = 1.5;
+pub const CEILING: f32 = 1.5;
 /// Where most of a face reaches the ceiling, only a lower bound is known.
 /// Walls, hedges and buildings beside a road are mostly two to three metres,
 /// so draw half as much again. That is a rule of thumb, not a measurement.
@@ -48,22 +48,35 @@ const TALLER: f32 = 0.75;
 
 /// Guard rails end below this height. Low walls do too, and return just the
 /// same.
-const RAIL: f32 = 1.2;
+pub const RAIL: f32 = 1.2;
 /// So does what grows on a strip of land this wide between two roads. A wall
 /// there is higher or the strip thinner. Behind a garden wall it is wider.
 const SHRUB: f32 = 1.1;
 const STRIP: [f32; 2] = [1.5, 4.2];
 
-/// What a raised face can be, by its height and what is behind it. The class
-/// of the road decides between the last two and a wall (`render`).
+/// Walls return next to nothing off a building site's things. A face with
+/// this share of them is one's fence.
+const LOOSE: f32 = 0.09;
+/// A wall behind a kerb still has this share of returns of its own.
+const OWN: f32 = 0.3;
+
+/// What a raised face can be, by its returns, its height and what is behind
+/// it. The map has the last word (`render`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Face {
+    /// Stands there, but whether as a wall, a fence or a hedge is unknown.
     #[default]
     Wall,
-    /// Low enough for one.
+    /// A wall all the way up. Only the map can tell.
+    Solid,
+    /// Low enough for a guard rail.
     Rail,
     /// Low, on a strip between two roads.
     Planting,
+    /// See-through: a building site's, or mapped.
+    Fence,
+    /// Little but the road's own edge: a guard rail or, in town, nothing.
+    Edge,
 }
 
 /// A point of the outline, metres from the grid's centre (x east, y south).
@@ -216,7 +229,7 @@ impl Hash {
         for k in returns.iter().filter_map(key) { first[k + 1] += 1; }
         for i in 1..first.len() { first[i] += first[i - 1]; }
         let mut slot = first.clone();
-        let mut sorted = vec![Return { at: Vec2::ZERO, height: 0., weight: 0. }; first[first.len() - 1] as usize];
+        let mut sorted = vec![Return { at: Vec2::ZERO, height: 0., weight: 0., kind: Kind::Solid }; first[first.len() - 1] as usize];
         for r in returns {
             let Some(k) = key(r) else { continue };
             sorted[slot[k] as usize] = *r;
@@ -584,21 +597,35 @@ fn bridge(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
 
 /// Tells the faces along `line` apart, each by the twelve metres to either
 /// side. `strip` is whether road follows the land beyond a point.
-fn tell(line: &mut [Lip], strip: impl Fn(Vec2, Vec2) -> bool) {
+fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
     let points: Vec<_> = line.iter().map(|p| p.at).collect();
     let looped = closed(&points);
+    let centre = SIZE as f32 * CELL * 0.5;
     let seen: Vec<_> = line.iter().zip(normals(&points, looped)).map(|(p, out)| {
-        if p.height <= LOW { return ([0.; 2], 0.); }
-        ([p.height, if strip(p.at, out) { 1. } else { 0. }], 1.)
+        if p.height <= LOW { return ([0.; 5], 0.); }
+        let mut kinds = [0.; 3];
+        returns.near(p.at + centre, 1.3, |r| {
+            let d = r.at - p.at - centre;
+            if r.height > LOW && d.perp_dot(out).abs() < 0.45 && (-0.6..1.2).contains(&d.dot(out)) { kinds[r.kind as usize] += r.weight; }
+        });
+        let [solid, edge, loose] = kinds;
+        ([p.height, if strip(p.at, out) { 1. } else { 0. }, solid, edge, loose], 1.)
     }).collect();
-    for (p, ([height, strip], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
+    for (p, ([height, strip, solid, edge, loose], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
         let (low, face) = if strip > 0.5 { (SHRUB, Face::Planting) } else { (RAIL, Face::Rail) };
-        p.face = if p.height > LOW && height < low { face } else { Face::Wall };
+        let all = solid + edge + loose;
+        p.face = if p.height <= LOW { Face::Wall }
+            else if loose > LOOSE * all { Face::Fence }
+            else if edge > (1. - OWN) * all { Face::Edge }
+            else if height < low { face }
+            else { Face::Wall };
     }
     // What carries a wall on is that wall, though lower.
     for run in line.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
         let walls = run.iter().filter(|p| p.face == Face::Wall).count();
-        if walls * 3 >= run.len() { run.iter_mut().for_each(|p| p.face = Face::Wall); }
+        if walls * 3 >= run.len() {
+            for p in run.iter_mut().filter(|p| matches!(p.face, Face::Rail | Face::Planting)) { p.face = Face::Wall; }
+        }
     }
 }
 
@@ -638,8 +665,8 @@ pub fn outline(evidence: &Evidence) -> Outline {
                 if run[0].height > LOW && run.len() as f32 * STEP < WALL { run.iter_mut().for_each(|p| p.height = 0.); }
             }
         }
-        tell(&mut lip, strip);
-        tell(&mut face, strip);
+        tell(&mut lip, &returns, strip);
+        tell(&mut face, &returns, strip);
         lines.push(lip);
         back.push(face);
     }

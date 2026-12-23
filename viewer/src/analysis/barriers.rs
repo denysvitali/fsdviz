@@ -20,9 +20,11 @@ pub fn edge_lifetime(points: usize) -> f64 {
 const NEAR: f64 = 2.0;
 /// Returns this close around a tracked box are off it, metres.
 const HULL: f32 = 0.3;
+/// The colour of returns off road users, also those that were never tracked.
+const USER: u32 = 0xff4d4d;
 
-/// Drops the returns off tracked road users, so a queue alongside can't
-/// pass for a wall. `tracks` are as of the edges packet, in its car frame.
+/// Drops the returns off road users, so a queue alongside can't pass for a
+/// wall. `tracks` are as of the edges packet, in its car frame.
 pub fn off_tracks(points: &[ObsPoint], tracks: &[Track]) -> Vec<ObsPoint> {
     let on = |p: &ObsPoint, t: &Track| {
         let (sin, cos) = t.yaw.sin_cos();
@@ -30,7 +32,7 @@ pub fn off_tracks(points: &[ObsPoint], tracks: &[Track]) -> Vec<ObsPoint> {
         // An implausibly large box mustn't take real walls with it.
         t.length <= 25.0 && t.width <= 10.0 && (x * cos - y * sin).abs() <= t.length / 2.0 + HULL && (x * sin + y * cos).abs() <= t.width / 2.0 + HULL
     };
-    points.iter().copied().filter(|p| !tracks.iter().any(|t| on(p, t))).collect()
+    points.iter().copied().filter(|p| p.color != USER && !tracks.iter().any(|t| on(p, t))).collect()
 }
 
 /// A run sample: lateral `x`, longitudinal `z` and mean height `h`.
@@ -148,8 +150,14 @@ pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
             let h = f64::from(p.height);
             (p.face, EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) })
         }).collect();
-        for run in points.chunk_by(|a, b| a.1.h > 0. && b.1.h > 0. && a.0 == b.0).filter(|c| c.len() > 1) {
-            runs.push(Run { face: run[0].0, line: run.iter().map(|p| p.1).collect() });
+        for stands in points.chunk_by(|a, b| a.1.h > 0. && b.1.h > 0.).filter(|c| c.len() > 1) {
+            let mut from = 0;
+            for run in stands.chunk_by(|a, b| a.0 == b.0) {
+                // One ends where the next begins.
+                let to = (from + run.len() + 1).min(stands.len());
+                if to - from > 1 { runs.push(Run { face: run[0].0, line: stands[from..to].iter().map(|p| p.1).collect() }); }
+                from += run.len();
+            }
         }
     }
     runs
@@ -250,6 +258,8 @@ mod tests {
         let off = [along(5.6, 0.0), along(0.0, 1.8), along(0.0, -1.8)];
         let kept = off_tracks(&[on, off].concat(), &[truck]);
         assert_eq!(kept.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>(), off.map(|p| (p.x, p.y)));
+        // The car says what else is a road user, such as one it doesn't track.
+        assert!(off_tracks(&off.map(|p| ObsPoint { color: USER, ..p }), &[]).is_empty());
     }
 
     #[test]

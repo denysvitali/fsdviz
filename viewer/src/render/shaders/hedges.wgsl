@@ -1,6 +1,7 @@
-// Hedges, walls, fences and guard rails (render/layers/greenery/hedges.rs).
+// Hedges, walls, noise barriers, fences and guard rails (render/layers/greenery/hedges.rs).
 const HEDGE = 0.0;
 const GUARD_RAIL = 3.0;
+const SCREEN = 4.0;
 
 struct Strip {
     @builtin(position) clip: vec4f,
@@ -67,11 +68,25 @@ fn vs_hedge_shadow(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @loc
     return frame.shadow * vec4f(strip_vertex(i, ends, size).world, 1.0);
 }
 
+// Ribbed panels between steel posts, with a coping.
+fn panels(in: Strip, pixel: f32) -> vec3f {
+    let y = in.at.y * in.look.y;
+    let post = bars(in.at.x, 4.0, 0.18, pixel);
+    let joint = bars(y, 0.5, 0.03, pixel);
+    let rib = bars(y, 0.125, 0.05, pixel);
+    let panel = vec3f(0.30, 0.33, 0.31) * (1.0 - 0.45 * joint - 0.18 * rib);
+    let steel = max(post, step(in.look.y - 0.08, y));
+    return mix(panel, vec3f(0.17, 0.18, 0.18), steel) * mix(0.6, 1.0, smoothstep(0.0, 0.5, y));
+}
+
 @fragment
 fn fs_hedge(in: Strip) -> @location(0) vec4f {
     let n = normalize(in.normal);
     // The derivatives come first, in uniform control flow (WGSL requires it).
     let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
+    if (in.look.x == SCREEN) {
+        return env_out(env_lit(panels(in, pixel), n, in.world), in.world);
+    }
     if (in.look.x != HEDGE) {
         return env_out(wall(in.world, n, in.look.y, in.look.y, n.y > 0.6, pixel), in.world);
     }
@@ -143,10 +158,14 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         colour = mix(vec3f(0.30, 0.31, 0.33), vec3f(0.55, 0.57, 0.60), beam);
         bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - foot) * 39.0), 0.0));
     } else {
-        let post = bars(in.at.x, 2.4, 0.07, px.x);
-        let picket = bars(in.at.x, 0.15, 0.028, px.x) * band(y, 0.10, 1.12, px.y);
-        let rail = max(band(y, 0.20, 0.25, px.y), band(y, 1.03, 1.08, px.y));
-        alpha = max(max(post, rail), picket);
+        let top = in.look.y - 0.08;
+        let post = bars(in.at.x, 2.0, 0.07, px.x);
+        let picket = bars(in.at.x, 2.0 / 13.0, 0.028, px.x) * band(y, 0.10, top, px.y);
+        let rail = max(band(y, 0.20, 0.25, px.y), band(y, top - 0.09, top - 0.04, px.y));
+        // A mesh between them, or it would be lost in the shade.
+        let mesh = 0.22 * band(y, 0.10, top, px.y);
+        colour = vec3f(0.40, 0.41, 0.42);
+        alpha = max(max(post, rail), max(picket, mesh));
     }
     return vec4f(env_out(env_lit(colour, bent, in.world), in.world).rgb, alpha);
 }

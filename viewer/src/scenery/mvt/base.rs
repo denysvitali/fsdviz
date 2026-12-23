@@ -71,6 +71,7 @@ impl<'a> Tags<'a> {
         Some(match self.class {
             b"hedge" => Fence::Hedge,
             b"fence" => Fence::Fence,
+            b"wall" if tag(self.json, "wall") == Some("noise_barrier") => Fence::Screen,
             b"wall" | b"retaining_wall" | b"city_wall" => Fence::Wall,
             b"guard_rail" => Fence::GuardRail,
             _ => return None,
@@ -213,6 +214,13 @@ mod tests {
         assert!(!read(r#"{"crossing":"unmarked"}"#).zebra);
         let lights = read(r#"{"crossing":"traffic_signals"}"#);
         assert!(lights.signals && lights.yellow && !lights.zebra);
+    }
+
+    #[test]
+    fn a_noise_barrier_is_no_garden_wall() {
+        let read = |json| Tags { class: b"wall", json, ..Tags::default() }.fence();
+        assert_eq!(read(r#"{"barrier":"wall","wall":"noise_barrier"}"#), Some(Fence::Screen));
+        assert_eq!(read(r#"{"barrier":"wall","wall":"dry_stone"}"#), Some(Fence::Wall));
     }
 
     #[test]

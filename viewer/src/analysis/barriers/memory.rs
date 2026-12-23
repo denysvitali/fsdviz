@@ -44,12 +44,35 @@ const LEAD: f64 = 0.03;
 /// The recording car, from its rear axle: half width, behind and ahead.
 const BODY: [f32; 3] = [1.05, 1., 3.8];
 
+/// What a return is off. The stream's colours are classes without names:
+/// these are from photos of some 130 faces on three drives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Walls, fences, hedges and buildings alike.
+    Solid,
+    /// What lines the road itself: kerbs, verges, guard rails.
+    Edge,
+    /// Boards, cones and other things of a building site.
+    Loose,
+}
+
+impl Kind {
+    fn of(color: u32) -> Self {
+        match color {
+            0x00ff00 | 0xbfe3b4 => Self::Edge,
+            0xffa500 => Self::Loose,
+            _ => Self::Solid,
+        }
+    }
+}
+
 /// One edge return, metres from the corner of its grid.
 #[derive(Clone, Copy, Debug)]
 pub struct Return {
     pub at: Vec2,
     pub height: f32,
     pub weight: f32,
+    pub kind: Kind,
 }
 
 /// Summed evidence on `SIZE` × `SIZE` cells: x east and y south.
@@ -213,7 +236,7 @@ impl Evidence {
             // NaN fails too.
             if !(1.4..REACH * REACH).contains(&r2) || !(-0.8..=3.).contains(&p.z) { continue; }
             let at = car + ahead * p.x + left * p.y;
-            self.returns.push(Return { at, height: p.z, weight: 1. / (1. + r2 / (FAR * FAR)) });
+            self.returns.push(Return { at, height: p.z, weight: 1. / (1. + r2 / (FAR * FAR)), kind: Kind::of(p.color) });
         }
     }
 }
@@ -592,7 +615,7 @@ pub(crate) mod tests {
             let p = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - 32.;
             *c = [1., (0.29 - (if p.y > 0. { p.x.abs() } else { p.length() } - 4.) * 0.8).clamp(0., 1.)];
         }
-        let mut add = |x: f32, y: f32, height: f32| evidence.returns.extend([Return { at: Vec2::new(x, y) + 32., height, weight: 0.9 }; 2]);
+        let mut add = |x: f32, y: f32, height: f32| evidence.returns.extend([Return { at: Vec2::new(x, y) + 32., height, weight: 0.9, kind: Kind::Solid }; 2]);
         for k in 0..60 {
             let y = 1. + k as f32 * 0.25;
             for x in [-4., 4.] { add(x, y, 1.2); }
@@ -736,7 +759,7 @@ pub(crate) mod tests {
         }
         for k in 0..160 {
             let y = 12. + k as f32 * 0.25;
-            evidence.returns.extend(heights(y).into_iter().map(|height| Return { at: Vec2::new(32., y), height, weight: 0.9 }));
+            evidence.returns.extend(heights(y).into_iter().map(|height| Return { at: Vec2::new(32., y), height, weight: 0.9, kind: Kind::Solid }));
         }
         let known = outline(&evidence);
         assert_eq!(known.lines.len(), 1);
@@ -756,7 +779,7 @@ pub(crate) mod tests {
             for k in 0..160 {
                 let y = 12. + k as f32 * 0.25;
                 let hidden = (28.0..36.).contains(&y);
-                if !hidden || behind { evidence.returns.extend([Return { at: Vec2::new(32., y), height: 1.4, weight: 0.9 }; 2]); }
+                if !hidden || behind { evidence.returns.extend([Return { at: Vec2::new(32., y), height: 1.4, weight: 0.9, kind: Kind::Solid }; 2]); }
             }
             evidence.parked.push(Parked { centre: Vec2::new(30.5, 32.), axis: Vec2::Y, half: Vec2::new(2.7, 1.2), range: 0. });
             let line = outline(&evidence).lines[0].clone();
@@ -778,7 +801,7 @@ pub(crate) mod tests {
             }
             for k in 0..400 {
                 let (s, c) = (k as f32 * std::f32::consts::TAU / 400.).sin_cos();
-                evidence.returns.push(Return { at: Vec2::splat(32.) + (Vec2::new(c, s) * 9.).clamp(-half, half), height: 0.1, weight: 0.9 });
+                evidence.returns.push(Return { at: Vec2::splat(32.) + (Vec2::new(c, s) * 9.).clamp(-half, half), height: 0.1, weight: 0.9, kind: Kind::Solid });
             }
             outline(&evidence)
         };
@@ -818,7 +841,7 @@ pub(crate) mod tests {
         for k in 0..240 {
             let y = k as f32 * 0.25 - 30.;
             for row in 0..5 {
-                evidence.returns.push(Return { at: Vec2::new(32. + 0.4 * row as f32, 32. + y), height: if y.abs() < 9. { 1.3 } else { 0.14 }, weight: 0.9 });
+                evidence.returns.push(Return { at: Vec2::new(32. + 0.4 * row as f32, 32. + y), height: if y.abs() < 9. { 1.3 } else { 0.14 }, weight: 0.9, kind: Kind::Solid });
             }
         }
         let known = outline(&evidence);
@@ -840,7 +863,7 @@ pub(crate) mod tests {
                 let x = (i % SIZE) as f32 * CELL + 0.125 - 32.;
                 *c = [1., (0.29 + x.min(wide - x) * 0.8).clamp(0., 1.)];
             }
-            evidence.returns.extend((0..200).map(|k| Return { at: Vec2::new(32., 8. + k as f32 * 0.25), height: heights[k / 100], weight: 0.9 }));
+            evidence.returns.extend((0..200).map(|k| Return { at: Vec2::new(32., 8. + k as f32 * 0.25), height: heights[k / 100], weight: 0.9, kind: Kind::Solid }));
             let known = outline(&evidence);
             let faces: Vec<_> = known.lines.iter().flatten().filter(|p| p.height > 0.5 && p.at.y.abs() < 17.).map(|p| p.face).collect();
             assert!(faces.len() > 60 && faces.iter().all(|f| *f == faces[0]), "{wide} {heights:?}: {faces:?}");
@@ -851,6 +874,27 @@ pub(crate) mod tests {
         assert_eq!(told(2.5, [1.4; 2]), Face::Wall);
         // A wall that runs out low is still that wall.
         assert_eq!(told(2.5, [1.4, 0.8]), Face::Wall);
+    }
+
+    #[test]
+    fn the_returns_class_tells_a_wall_from_a_site_fence_and_a_bare_edge() {
+        // One return in `every` is of another kind.
+        let told = |kind: Kind, every: usize, most: Kind| {
+            let mut evidence = Evidence::default();
+            for (i, c) in evidence.cells.iter_mut().enumerate() {
+                *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
+            }
+            evidence.returns.extend((0..320).map(|k| Return { at: Vec2::new(32., 12. + k as f32 * 0.125), height: 1.5, weight: 0.9, kind: if k % every == 0 { kind } else { most } }));
+            let lines = outline(&evidence).lines;
+            let faces: Vec<_> = lines[0].iter().filter(|p| p.at.y.abs() < 15.).map(|p| p.face).collect();
+            assert!(faces.iter().all(|f| *f == faces[0]) && lines[0].iter().filter(|p| p.at.y.abs() < 15.).all(|p| p.height > 2.));
+            faces[0]
+        };
+        assert_eq!(told(Kind::Solid, 1, Kind::Solid), Face::Wall);
+        assert_eq!(told(Kind::Loose, 6, Kind::Solid), Face::Fence);
+        assert_eq!(told(Kind::Loose, 40, Kind::Solid), Face::Wall);
+        assert_eq!(told(Kind::Solid, 6, Kind::Edge), Face::Edge);
+        assert_eq!(told(Kind::Solid, 2, Kind::Edge), Face::Wall);
     }
 
     #[test]
