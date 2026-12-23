@@ -40,7 +40,8 @@ fn packet<P: crate::analysis::route::Pose>(
 }
 
 /// A remembered wall taking over from the one shown before: where that was,
-/// or the same place at the foot of a new one.
+/// or the same place at the foot of a new one. A rail grows lengthways, out of
+/// the end it had.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 struct Rising {
     face: Face,
@@ -63,7 +64,14 @@ fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
         }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, q)| q)
     };
     let foot = |p: &EdgePoint| EdgePoint { h: 0., ..*p };
-    let mut out: Vec<_> = new.iter().map(|run| Rising { face: run.face, from: run.line.iter().map(|p| nearest(old, p).unwrap_or(foot(p))).collect(), to: run.line.clone() }).collect();
+    let mut out: Vec<_> = new.iter().map(|run| {
+        let mut from: Vec<_> = run.line.iter().map(|p| nearest(old, p)).collect();
+        if run.face == Face::Rail {
+            for i in 1..from.len() { from[i] = from[i].or(from[i - 1]); }
+            for i in (1..from.len()).rev() { from[i - 1] = from[i - 1].or(from[i]); }
+        }
+        Rising { face: run.face, from: from.into_iter().zip(&run.line).map(|(q, p)| q.unwrap_or(foot(p))).collect(), to: run.line.clone() }
+    }).collect();
     for run in old {
         for gone in run.line.chunk_by(|a, b| nearest(new, a).is_none() && nearest(new, b).is_none()).filter(|c| c.len() > 1) {
             out.push(Rising { face: run.face, from: gone.to_vec(), to: gone.iter().map(foot).collect() });
@@ -653,6 +661,9 @@ mod tests {
         assert!(both.from[6..].iter().all(|p| (p.x, p.h) == (3., 1.4)) && both.to.iter().all(|p| p.x == 3.05));
         assert!(both.from[..5].iter().all(|p| (p.x, p.h) == (3.05, 0.)));
         assert!(gone.from.iter().all(|p| p.z > 10. && p.h == 1.4) && gone.to.iter().all(|p| p.h == 0.));
+        // A rail grows out of its end at full height.
+        let rail = |to: i32| Run { face: Face::Rail, line: wall(0, to, 3.).line };
+        assert!(rising(&[rail(11)], &[rail(20)])[0].from[10..].iter().all(|p| (p.z, p.h) == (10., 1.4)));
         // One further off is another wall.
         assert_eq!(rising(&[wall(0, 9, 3.)], &[wall(0, 9, 4.)]).len(), 2);
     }

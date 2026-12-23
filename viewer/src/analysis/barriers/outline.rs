@@ -599,9 +599,8 @@ fn tell(line: &mut [Lip], strip: impl Fn(Vec2, Vec2) -> bool) {
     }
     // What carries a wall on is that wall, though lower.
     for run in line.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
-        let count = |face| run.iter().filter(|p| p.face == face).count();
-        if count(Face::Wall) * 2 < count(Face::Planting) { continue; }
-        run.iter_mut().filter(|p| p.face == Face::Planting).for_each(|p| p.face = Face::Wall);
+        let walls = run.iter().filter(|p| p.face == Face::Wall).count();
+        if walls * 3 >= run.len() { run.iter_mut().for_each(|p| p.face = Face::Wall); }
     }
 }
 
