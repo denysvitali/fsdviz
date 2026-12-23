@@ -1,10 +1,11 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
+// --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
 // --profile adds the costliest functions, by name
@@ -22,13 +23,14 @@ const limit = (name) => {
 };
 const [maxP95, max, maxMB] = [limit("max-p95"), limit("max"), limit("max-mb")];
 const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 0;
+const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?? [];
 const realtime = args.includes("--realtime");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
 if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -157,9 +159,11 @@ try {
   );
   const layers = page.getByRole("button", { name: /Layers/ });
   await layers.click();
-  const fast = page.getByLabel("Fast rendering", { exact: true });
-  await fast.evaluate((el) => { const group = el.closest("details"); if (group) group.open = true; });
-  await fast.setChecked(args.includes("--fast"));
+  for (const [name, on] of [["Fast rendering", args.includes("--fast")], ...extra.map((l) => [l.replace(/^-/, ""), !l.startsWith("-")])]) {
+    const box = page.getByLabel(name, { exact: true });
+    await box.evaluate((el) => { const group = el.closest("details"); if (group) group.open = true; });
+    await box.setChecked(on);
+  }
   if (args.includes("--hybrid"))
     await page.getByRole("group", { name: "Display mode" }).getByRole("button", { name: "Hybrid", exact: true }).click();
   await layers.click();
@@ -200,7 +204,7 @@ try {
   for (let i = 0; i + second <= frames.length; i++)
     slowest = Math.max(slowest, frames.slice(i, i + second).reduce((a, b) => a + b));
   const result = {
-    start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), mapTiles,
+    start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), mapTiles,
     frames: submitted.length, callbacks: samples.length,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
       : { metric: "callback CPU", hz }),
