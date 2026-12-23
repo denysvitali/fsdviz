@@ -8,7 +8,8 @@
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one. --profile adds the costliest functions, by name
 // in a build without wasm-opt (docs/performance.md).
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
 
@@ -33,6 +34,55 @@ if (process.platform === "linux") {
   const libs = new URL("./browser-libs.sh", import.meta.url).pathname;
   env.LD_LIBRARY_PATH = execFileSync("bash", [libs, executablePath], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" }).trim().split("\n").pop();
 }
+// CPU and resident memory of the page ("renderer", with its workers) and of
+// the GPU process, twice a second until the returned function is called.
+const sampleUsage = async (browser) => {
+  const cdp = await browser.newBrowserCDPSession();
+  const samples = [];
+  const take = async () => {
+    const { processInfo } = await cdp.send("SystemInfo.getProcessInfo");
+    const at = performance.now();
+    const { stdout } = await promisify(execFile)("ps", ["-o", "pid=,rss=", "-p", processInfo.map(({ id }) => id).join()]);
+    const rss = new Map(stdout.trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number)));
+    const sum = (type, value) => processInfo.filter((p) => p.type === type).reduce((n, p) => n + value(p), 0);
+    samples.push({ at, ...Object.fromEntries(["renderer", "GPU"].map((type) =>
+      [type, { cpu: sum(type, (p) => p.cpuTime), mb: sum(type, (p) => rss.get(p.id) ?? 0) / 1024 }])) });
+  };
+  await take();
+  let running = true;
+  const loop = (async () => {
+    while (running) {
+      await new Promise((done) => setTimeout(done, 500));
+      await take();
+    }
+  })();
+  // Reported by the final await. A failure must not end the process first.
+  loop.catch(() => {});
+  return async () => {
+    running = false;
+    await loop;
+    const [first, last] = [samples[0], samples.at(-1)];
+    const memory = (type) => ({
+      startMB: Math.round(first[type].mb), endMB: Math.round(last[type].mb),
+      peakMB: Math.round(Math.max(...samples.map((s) => s[type].mb))),
+    });
+    // Software rendering stretches virtual playback, so CPU counts against the
+    // time played, not the time taken. 100% is one core. Without the draws,
+    // the GPU process only burns CPU on emulating a GPU.
+    return (frames) => {
+      const played = realtime ? (last.at - first.at) / 1000 : frames / hz;
+      const cpu = (type) => ({
+        cpuPercent: Math.round(100 * (last[type].cpu - first[type].cpu) / played),
+        cpuMsPerFrame: Number((1000 * (last[type].cpu - first[type].cpu) / frames).toFixed(2)),
+      });
+      return {
+        samples: samples.length,
+        page: { ...cpu("renderer"), ...memory("renderer") },
+        gpuProcess: { ...(realtime && cpu("GPU")), ...memory("GPU") },
+      };
+    };
+  };
+};
 const browser = await chromium.launch({ executablePath, env, args: [
   "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
 ] });
@@ -130,9 +180,11 @@ try {
   await cdp?.send("Profiler.start");
   await page.locator(".rp-play").click();
   const count = Math.ceil(seconds * hz);
+  const stopSampling = await sampleUsage(browser);
   await page.evaluate(() => window.measure());
   if (realtime) await page.waitForTimeout(seconds * 1000);
   else await page.waitForFunction((n) => window.samples.length >= n, count, { timeout: 120000 + count * 50 });
+  const usage = await stopSampling();
   const { samples, submitted, gl } = await page.evaluate(() => ({ samples: window.samples, submitted: window.submitted, gl: window.gl }));
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
@@ -157,6 +209,7 @@ try {
     over8Ms: sorted.filter((ms) => ms > 8).length, over16Ms: sorted.filter((ms) => ms > 1000 / 60).length,
     draws: each(gl.draws), vertices: each(gl.vertices),
     ...(!realtime && { glCalls: each(gl.calls), uploadKB: each(gl.uploads / 1024) }),
+    usage: usage(realtime ? submitted.length : samples.length),
   };
   console.log(JSON.stringify(result, null, 2));
   if (cdp) {
