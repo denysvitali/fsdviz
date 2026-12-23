@@ -6,20 +6,20 @@ struct Strip {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
-    @location(4) leaf_uv: vec2f,
     // Metres along the line, share of the height.
     @location(2) at: vec2f,
     @location(3) @interpolate(flat) look: vec2f, // kind, height
 }
 
-// Half the profile, across and up. A hedge has clipped shoulders.
+// Half the profile, across and up. A hedge is clipped square, with the
+// shoulders just taken off.
 fn profile(k: u32, hedge: bool) -> vec2f {
     let j = min(k, 5u - k);
     var p = vec2f(1.0, 0.0);
     if (j == 1u) {
-        p = select(vec2f(1.0, 1.0), vec2f(1.04, 0.80), hedge);
+        p = select(vec2f(1.0, 1.0), vec2f(1.03, 0.90), hedge);
     } else if (j == 2u) {
-        p = select(vec2f(1.0, 1.0), vec2f(0.62, 1.0), hedge);
+        p = select(vec2f(1.0, 1.0), vec2f(0.84, 1.0), hedge);
     }
     return vec2f(select(p.x, -p.x, k < 3u), p.y);
 }
@@ -41,7 +41,9 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
     var out: Strip;
     out.world = vec3f(ground.x, p.y * size.x, ground.y);
     let face = i >> 2u;
-    var across = vec2f(p.x, (p.y - 0.45) * 1.5);
+    // Flat faces, rounded at the shoulders only.
+    let flat = (face == 1u && point == 2u) || face == 2u || (face == 3u && point == 3u);
+    var across = select(vec2f(sign(p.x), 0.38 * p.y), vec2f(0.45 * sign(p.x), 1.0), flat);
     if (!hedge) {
         across = select(vec2f(select(-1.0, 1.0, face > 2u), 0.0), vec2f(0.0, 1.0), face >= 1u && face <= 3u);
     }
@@ -50,7 +52,6 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
         out.normal = vec3f(along.x, 0.0, along.y) * select(-1.0, 1.0, end == 1u);
     }
     out.at = vec2f(size.w + select(0.0, span, end == 1u), p.y);
-    out.leaf_uv = vec2f(out.at.x + past, p.x * size.y + sign(p.x) * (1. - p.y) * size.x);
     out.look = vec2f(size.z, size.x);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;
@@ -69,24 +70,32 @@ fn vs_hedge_shadow(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @loc
 @fragment
 fn fs_hedge(in: Strip) -> @location(0) vec4f {
     let n = normalize(in.normal);
-    // Clumps on the line's own coordinates, faded before they alias. The
-    // derivatives come first, in uniform control flow (WGSL requires it).
-    let p = in.leaf_uv;
-    let fine = 1.0 - smoothstep(0.04, 0.16, max(fwidth(p.x), fwidth(p.y)));
+    // The derivatives come first, in uniform control flow (WGSL requires it).
+    let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
     if (in.look.x != HEDGE) {
-        // Rendered garden wall with a paler coping.
-        let coping = smoothstep(0.86, 0.90, in.at.y);
-        let wall = mix(vec3f(0.40, 0.39, 0.37), vec3f(0.54, 0.53, 0.50), coping) * (0.75 + 0.25 * smoothstep(0.0, 0.3, in.at.y));
-        return env_out(env_lit(wall, n, in.world), in.world);
+        return env_out(wall(in.world, n, in.look.y, n.y > 0.6, pixel), in.world);
     }
-    let clumps = grain(p * 2.5) - 0.5;
-    let leaves = (cloud_noise(p * 19.0) - 0.5) * fine;
-    let tips = smoothstep(0.04, 0.36, leaves + 0.55 * clumps);
-    let moss = vec3f(0.061, 0.118, 0.018);
-    let green = mix(moss, vec3f(0.194, 0.253, 0.042), saturate(0.24 + clumps + 0.6 * tips));
-    let shade = mix(0.38, 1.06, in.at.y) * (1.0 + 1.0 * clumps + 0.88 * leaves);
-    let soft = normalize(n + vec3f(0.0, 0.35, 0.0) + vec3f(clumps, 0.0, leaves) * 0.85);
-    return env_out(env_lit(green * shade, soft, in.world) * (1.0 + 0.9 * frame.scenery.w), in.world);
+    // Clumps, shoots and leaves, fixed to the ground, each gone before it
+    // is finer than a pixel.
+    let ground = ground_enu(in.world.xz);
+    let y = in.world.y;
+    let clumps = cloud_noise(ground * 2.7 + y * vec2f(1.9, 1.3)) - 0.5;
+    let shoots = (solid_noise(vec3f(ground, y * 0.7) * 11.0) - 0.5) * (1.0 - smoothstep(0.05, 0.16, pixel));
+    let leaves = (solid_noise(vec3f(ground, y) * 34.0) - 0.5) * (1.0 - smoothstep(0.018, 0.06, pixel));
+    // Ragged where the outline turns away from the eye.
+    let facing = dot(n, normalize(frame.camera.xyz - in.world));
+    if (facing > 0.0 && facing < 0.10 + 0.40 * (shoots + leaves)) {
+        discard;
+    }
+    let depth = saturate(0.52 + 0.50 * clumps + 0.72 * shoots + 0.80 * leaves);
+    var green = mix(vec3f(0.018, 0.032, 0.016), vec3f(0.098, 0.160, 0.062), depth * depth * (1.5 - 0.5 * depth));
+    green = mix(green, green * vec3f(1.25, 1.08, 0.85), saturate(clumps + 0.3) * 0.5);
+    // Bare and dark at the foot, new growth on top, black inside.
+    green *= select(0.3, 1.0, facing > 0.0);
+    green *= mix(0.42, 1.0, smoothstep(0.0, 0.55, in.at.y)) * (1.0 + 0.22 * max(n.y, 0.0));
+    let along = vec3f(n.z, 0.0, -n.x);
+    let soft = normalize(n + along * (1.1 * shoots + 0.9 * leaves) + vec3f(0.0, 0.22 + 0.8 * leaves - 0.6 * shoots, 0.0));
+    return env_out(env_lit(green, soft, in.world) * (1.0 + 0.9 * frame.scenery.w), in.world);
 }
 
 @vertex
@@ -100,7 +109,6 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     let normal = normalize(vec3f(-run.y, 0.0, run.x));
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
     out.at = vec2f(size.w + select(0.0, length(run), end), select(0.0, 1.0, top));
-    out.leaf_uv = out.at;
     out.look = vec2f(size.z, size.x);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;

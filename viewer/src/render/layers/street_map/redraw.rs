@@ -103,6 +103,7 @@ impl Redraw {
                 if let Some(roads) = self.roads.take() {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
                     self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
+                    self.painter.land.garden_streets(&roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
                 Part::Cover
             }

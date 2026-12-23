@@ -250,10 +250,9 @@ mod gpu {
                 let mut instance = Instance::new(frame * m).with_tint(c);
                 instance.tint[3] = opacity;
                 if matches!(c, WALL | CAP) { instance.lamps[3] = 255; }
-                if c == WALL {
-                    instance.lamps[0] = 255;
-                    instance.lamps[1] = (m.z_axis.length() * 255. / 4.).round() as u8;
-                }
+                if c == WALL { instance.lamps[0] = 255; }
+                // The height picks the material (scene.wgsl).
+                instance.lamps[2] = ((m.w_axis.y + 0.5 * m.y_axis.y) * 255. / 4.).round() as u8;
                 instance
             }));
         }

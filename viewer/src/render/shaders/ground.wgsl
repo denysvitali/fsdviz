@@ -27,12 +27,25 @@ fn blades(s: Site) -> f32 {
     return (sharp - textureSampleLevel(turf_map, asphalt_sampler, uv, 6.0).g) * (1.0 - smoothstep(0.1, 0.4, s.foot));
 }
 
+// Mown but not manicured: grey-green, with dry spots and darker weeds.
+// The tone curve deepens saturated greens, so they start out pale.
 fn lawn(colour: vec3f, s: Site) -> vec3f {
     let broad = patches(s, 31.0) + 0.6 * patches(s, 9.0);
-    let fine = 0.5 * patches(s, 1.7) + 3.0 * blades(s);
-    let dry = mix(colour, colour * vec3f(1.32, 1.06, 0.88), clamp(0.5 + broad, 0.0, 1.0));
-    let greens = dry * vec3f(0.415, 0.505, 0.225) * (1.0 + 0.46 * patches(s, 0.48) + 0.38 * patches(s, 0.17));
-    return greens * clamp(1.0 + 0.43 * broad + 1.44 * fine, 0.25, 1.85);
+    let tufts = patches(s, 0.48) + 0.8 * patches(s, 0.17);
+    let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.58) * vec3f(0.50, 0.54, 0.40);
+    let straw = vec3f(1.55, 1.12, 0.95);
+    let dry = saturate(0.22 + 0.9 * broad + 0.9 * patches(s, 2.6));
+    let shade = 1.0 + 0.36 * broad + 0.40 * tufts + 0.5 * patches(s, 1.7) + 3.4 * blades(s);
+    return grass * mix(vec3f(0.94, 1.0, 0.98), straw, dry * dry) * clamp(shade, 0.3, 1.8);
+}
+
+// The land grid is 0.75 m wide. Cut its blurred borders half way, so that
+// grass meets paving in a line, a little ragged where it grows over.
+fn crisp(raw: vec4f, s: Site) -> vec4f {
+    let half = clamp(0.75 * s.foot, 0.05, 0.5);
+    let grown = raw.x + (0.24 * patches(s, 0.9) + 0.14 * patches(s, 0.21)) * 4.0 * raw.x * (1.0 - raw.x);
+    let plants = smoothstep(0.5 - half, 0.5 + half, grown);
+    return vec4f(plants, raw.yzw * ((1.0 - plants) / max(1.0 - raw.x, 0.02)));
 }
 
 // Mottled stone and gravel, coarser where nothing is paved.
@@ -41,27 +54,41 @@ fn mineral(colour: vec3f, s: Site, loose: f32) -> vec3f {
     return colour * (1.0 + 0.10 * patches(s, 6.0) + mix(0.16, 0.42, loose) * fine);
 }
 
-// Concrete slabs between the kerb and the back edge. The cross joints
-// follow the mapped road in 15° steps, so they stay put on the ground.
+// Concrete slabs between the kerb and the back edge.
 fn sidewalk(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
-    var stone = mineral(vec3f(0.335, 0.32, 0.292), s, 0.0);
+    var stone = mineral(vec3f(0.238, 0.238, 0.231), s, 0.0);
     let visible = 1.0 - smoothstep(0.05, 0.16, s.foot);
     if (visible > 0.0) {
-        let e = vec2f(0.9, 0.0);
-        let slope = vec2f(network_edge(world + e.xy) - network_edge(world - e.xy), network_edge(world + e.yx) - network_edge(world - e.yx));
-        if (dot(slope, slope) > 0.09) {
-            let q = turned(slope);
-            let angle = round(atan2(q.y, q.x) * 12.0 / PI) * PI / 12.0;
-            let along = dot(s.p, vec2f(-sin(angle), cos(angle))) / 1.6;
-            let row = select(0.0, 0.5, d > 1.14);
-            let cross = abs(fract(along + row) - 0.5) * 1.6;
-            let long = abs(d - 1.14);
-            let joint = 1.0 - smoothstep(0.008, 0.02 + aa, min(cross, long));
-            let tone = cloud_hash(vec2f(floor(along + row), row * 7.0 + angle)) - 0.5;
-            stone *= 1.0 + visible * (0.11 * tone - 0.34 * joint * min(1.0, 0.035 / aa));
-        }
+        let along = kerb_station(s, world);
+        let row = select(0.0, 0.5, d > 1.14);
+        let cross = abs(fract(along.x / 1.6 + row) - 0.5) * 1.6;
+        let long = abs(d - 1.14);
+        let joint = 1.0 - smoothstep(0.006, 0.014 + aa, min(cross, long));
+        let tone = cloud_hash(vec2f(floor(along.x / 1.6 + row), row * 7.0 + along.y)) - 0.5;
+        stone *= 1.0 + visible * (0.16 * tone - 0.42 * joint * min(1.0, 0.03 / aa));
     }
     return stone;
+}
+
+// Metres along the mapped road and its direction in 15° steps: joints
+// across the kerb and the sidewalk stay put on the ground.
+fn kerb_station(s: Site, world: vec2f) -> vec2f {
+    let e = vec2f(0.9, 0.0);
+    let slope = vec2f(network_edge(world + e.xy) - network_edge(world - e.xy), network_edge(world + e.yx) - network_edge(world - e.yx));
+    let q = turned(slope + vec2f(1e-5, 0.0));
+    let angle = round(atan2(q.y, q.x) * 12.0 / PI) * PI / 12.0;
+    return vec2f(dot(s.p, vec2f(-sin(angle), cos(angle))), angle);
+}
+
+// Granite kerbstones: a worn light arris over a shaded face.
+fn kerbstone(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
+    var stone = vec3f(0.420, 0.415, 0.400) * (1.0 + 0.30 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
+    if (s.foot < 0.08) {
+        let along = kerb_station(s, world);
+        let joint = 1.0 - smoothstep(0.004, 0.012 + s.foot, abs(fract(along.x) - 0.5));
+        stone *= 0.92 + 0.16 * cloud_hash(vec2f(floor(along.x), along.y)) - 0.35 * joint * min(1.0, 0.02 / s.foot);
+    }
+    return stone * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa, d));
 }
 
 fn water_lit(lit: vec3f, s: Site, world: vec3f) -> vec3f {
@@ -88,7 +115,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let uv = map_coords(world);
     let cover_here = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0);
     let colour = mix(MEADOW, cover_here.rgb, uv.z);
-    let kind = mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z);
+    let kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z), s);
     // Fade the edging across the metre used to round road joins. A
     // growing path through a lot must never drag a sidewalk along with it.
     let inferred = smoothstep(0.0, 1.0, edge.street - edge.d);
@@ -97,22 +124,30 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let paved = min(1.0, kind.y + kind.z);
     let d = min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street)));
     let apron = max(kind.z, inferred) * (1. - edge.measured);
-    let aa = mix(edge.aa, mix(0.38, 1.5, smoothstep(0., 1.6, edge.marked)), apron);
+    let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);
     let town = cover_here.a * uv.z;
     let built = smoothstep(0.32, 0.52, town);
     let country = 1.0 - smoothstep(0.12, 0.3, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
-    let kerbed = built * edging * (1. - edge.measured * smoothstep(0.2, 0.5, edge.height));
+    // A kerb the car measured near buildings protects a footway, whatever
+    // the map makes of the street. A wall stands on the ground itself.
+    let settled = max(built, smoothstep(0.004, 0.04, town));
+    let kerbed = mix(built * edging, settled * (1. - smoothstep(0.2, 0.5, edge.height)), edge.measured);
+    let lip = max(kerbed, edging * mix(0.45, 1. - smoothstep(0.2, 0.5, edge.height), edge.measured));
 
     var base = vec3f(0.0);
     var bare = 1.0 - kind.x;
     if (d > -aa) {
         var land = colour;
         if (textured()) {
-            land = mineral(colour, s, 1.0 - min(1.0, kind.x + kind.y + hard)) * (1.0 - kind.x);
+            // The colours blur across a border too: no green on the stone.
+            if (kind.x < 0.996) {
+                let grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
+                land = mineral(grey, s, 1.0 - min(1.0, kind.x + kind.y + hard));
+            }
             if (kind.x > 0.004) {
-                land += lawn(colour, s) * kind.x;
+                land = mix(land, lawn(mix(MEADOW, colour, smoothstep(0.0, 0.05, colour.g - colour.r)), s), kind.x);
             }
         }
         // Moonlight leaves little colour.
@@ -125,19 +160,22 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         }
         // Country roads fray into gravel, then longer grass.
         let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
-        let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard);
+        let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
         let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
         bare = max(bare, gravel);
         land = mix(land * (1.0 - 0.16 * verge), mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
         // The lawn or lot meets the back of the sidewalk in its shade.
         land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(WALK, WALK + 0.7, d));
-        let walk = kerbed * (1.0 - smoothstep(WALK - aa, WALK + aa, d));
+        let walk = smoothstep(0.3, 0.6, kerbed) * (1.0 - smoothstep(WALK - aa, WALK + aa, d));
         if (walk > 0.003) {
             land = mix(land, sidewalk(d, aa, s, world), walk);
         }
         let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
         // An edging stone outlines country roads and their islands.
-        base = mix(land, vec3f(0.55, 0.54, 0.505), top * max(kerbed, 0.45 * edging));
+        base = land;
+        if (top * lip > 0.003) {
+            base = mix(land, kerbstone(d, aa, s, world), top * lip);
+        }
     }
     if (d < aa) {
         let gutter = (1.0 - smoothstep(0.0, 0.42, -d)) * mix(0.12 * (1.0 - apron), 0.42, kerbed);
@@ -147,7 +185,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     }
     if (drive > 0.001) {
         let pad = drive * smoothstep(-0.24 - edge.aa, 0.08 + edge.aa, min(edge.street, edge.marked)) * (1. - kind.w);
-        base = mix(base, pavers(world, max(0.005, s.foot)), pad);
+        base = mix(base, flags(world, s.foot), pad);
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));

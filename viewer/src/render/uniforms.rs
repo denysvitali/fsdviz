@@ -30,7 +30,7 @@ pub struct FrameUniform {
     /// sky gradient at the horizon (+ valley) and zenith (0 replay, -1 live day, 1 live night, 2 Park)
     pub horizon: [f32; 4],
     pub zenith: [f32; 4],
-    /// cloud shadows: pose east, north, heading, strength
+    /// Pose east, north and heading, strength of the cloud shadows.
     pub clouds: [f32; 4],
     /// Real scenery: haze opening 0..1 (render/haze.rs), 3D map, hybrid imagery, darkness 0..1.
     pub scenery: [f32; 4],
@@ -124,6 +124,7 @@ impl FrameUniform {
     /// Without what changes on every frame of a drive but hardly shows on
     /// the car, so the cached body image survives.
     pub fn for_body(mut self) -> Self {
+        if self.clouds[3] == 0. { self.clouds = [0.; 4]; }
         self.solar = [0., 0., 0., self.solar[3]];
         self.moon = [0.; 4];
         self.beam[3] = 0.;
@@ -257,7 +258,8 @@ mod tests {
         assert_eq!(night.compass[2], 904.);
         // The drive's clock and compass never invalidate the body cache.
         let next = Daylight { heading: 1.01, sun: Vec3::X, ..day };
-        let next = FrameUniform::recorded(&camera, &next, lamps, 5000.1, true, &budget, true);
+        let mut next = FrameUniform::recorded(&camera, &next, lamps, 5000.1, true, &budget, true);
+        next.clouds = [12., -3., 1.01, 0.];
         assert_ne!(night, next);
         assert_eq!(night.for_body(), next.for_body());
         let dark = Headlamps { running: false, ..lamps };

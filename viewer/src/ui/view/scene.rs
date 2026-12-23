@@ -696,6 +696,7 @@ impl Scene {
             // Keep acknowledging real live observations even at rest.
             r.request_redraw();
         } else {
+            r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
             for layer in &mut self.layers {
                 layer.update(&mut r, &frame);
             }

@@ -10,7 +10,7 @@ use std::ops::Range;
 pub const SIZE: usize = 512;
 /// Unclassified open land, also beyond the grid (ground.wgsl `MEADOW`).
 const MEADOW: [u8; 3] = [54, 80, 33];
-const LOT: [u8; 3] = [78, 75, 69];
+const LOT: [u8; 3] = [47, 45, 42];
 
 /// Vegetation, paving, asphalt and water. Gravel and sand have none.
 type Kind = [u8; 4];
@@ -148,6 +148,21 @@ impl Land {
                     }
                 });
             }
+        }
+    }
+
+    /// Streets up to tertiary meet front gardens directly. A sidewalk needs
+    /// paved ground beside them, or a kerb the car measured (ground.wgsl).
+    pub(super) fn garden_streets(&mut self, segments: &[Segment], roads: &[u8], work: &mut usize) {
+        const EDGED: f32 = 0.31 * 255.;
+        for s in segments.iter().filter(|s| s.class <= Class::Tertiary) {
+            raster::visit(s, work, |i, near| {
+                let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
+                if near.d > nearest + 0.5 { return; }
+                let green = f32::from(self.kinds[i][0]) / 255.;
+                let town = f32::from(self.cover[i][3]);
+                self.cover[i][3] = (town + (town.min(EDGED) - town) * green) as u8;
+            });
         }
     }
 
@@ -495,6 +510,22 @@ mod tests {
         land.open_highways(&[motorway], &roads, &mut { MAX_WORK });
         let town = |y: f32| land.cover[((y / 0.75) as usize + SIZE / 2) * SIZE + SIZE / 2][3];
         assert_eq!([0., 6.5, 8., 12., 16., 20.].map(town), [0, 0, 0, 255, 255, 255]);
+    }
+
+    #[test]
+    fn a_street_between_gardens_has_no_sidewalk_until_the_ground_is_paved() {
+        let street = |y: f32, class| Segment { a: Vec2::new(-90., y), b: Vec2::new(90., y), half: 3., ends: [true; 2], structure: false, class };
+        let segments = [street(0., Class::Residential), street(30., Class::Secondary)];
+        let mut roads = vec![0; SIZE * SIZE];
+        raster::draw(&segments, &mut roads, &mut { MAX_WORK });
+        let beside = |kind, y: f32| {
+            let mut land = Land { cover: vec![[0, 0, 0, 255]; SIZE * SIZE], kinds: vec![kind; SIZE * SIZE] };
+            land.garden_streets(&segments, &roads, &mut { MAX_WORK });
+            land.cover[((y / 0.75) as usize + SIZE / 2) * SIZE + SIZE / 2][3]
+        };
+        // Below ground.wgsl's sidewalk, above its gravel shoulder.
+        assert!((0.3..0.32).contains(&(f32::from(beside(GREEN, 4.)) / 255.)));
+        assert_eq!([beside(PAVED, 4.), beside(GREEN, 34.), beside(GREEN, 15.)], [255; 3]);
     }
 
     #[test]

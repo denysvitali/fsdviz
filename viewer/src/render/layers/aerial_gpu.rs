@@ -825,7 +825,8 @@ impl SceneLayer for Aerial {
         let mut drawn = vec![];
         let foliage = !preparing && f.layers.has(Toggle::RealBuildings)
             && if r.display_mode.uses_map() { trusted > 0.3 } else { trusted > 0.65 && !fast && detail == SceneryDetail::Full && mask.points.len() >= 2 };
-        let banks = foliage && !fast && !settled && r.kerbs.iter().flatten().any(|s| !s.banks.is_empty());
+        // A raised edge doesn't say what grows behind it. Only the photo can.
+        let banks = foliage && imagery && !fast && !settled && r.kerbs.iter().flatten().any(|s| !s.banks.is_empty());
         let link = self.grove.clone();
         let mut grove = link.borrow_mut();
         // The seen lanes' width where they run out, ahead and behind.
@@ -990,12 +991,7 @@ impl SceneLayer for Aerial {
             grove.banks.clear();
             if let Some(scan) = r.kerbs.iter().flatten().max_by(|a, b| a.opacity.total_cmp(&b.opacity)).filter(|s| banks && s.opacity > 0.25) {
                 scan.plant(&mut grove.banks, |centre, behind| {
-                    if super::aerial::frontage::over_parking(uniform.pull_in, centre, 0.45) { return false; }
-                    if imagery { return aligned.foliage(behind); }
-                    // On vectors alone, avoid narrow medians. Require a
-                    // green bank with several metres of land behind it.
-                    r.street_map.grass(uniform.map_uv, behind.into())
-                        && r.street_map.grass(uniform.map_uv, (centre + 3.6 * (behind - centre)).into())
+                    !super::aerial::frontage::over_parking(uniform.pull_in, centre, 0.45) && aligned.foliage(behind)
                 });
             }
         }

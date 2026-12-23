@@ -546,6 +546,8 @@ pub struct Renderer {
     pub street_map: crate::render::layers::street_map::StreetMap,
     /// Real scenery drawn near the car opens the haze; layers report.
     pub scenery_haze: crate::render::haze::SceneryHaze,
+    /// The pose's east, north and heading: pins procedural materials.
+    pub anchor: [f32; 3],
 }
 
 impl Renderer {
@@ -639,6 +641,7 @@ impl Renderer {
             draped: false,
             street_map: Default::default(),
             scenery_haze: Default::default(),
+            anchor: [0.; 3],
         }
     }
 
@@ -1084,6 +1087,7 @@ impl Renderer {
             uniform.scenery[1] = f32::from(self.display_mode.uses_map());
             uniform.scenery[2] = self.hybrid_mix;
             uniform.compass[3] = f32::from(self.draped);
+            uniform.clouds[..3].copy_from_slice(&self.anchor);
             if self.display_mode.uses_map() && !self.night && recorded.is_none() {
                 uniform.fog[..3].copy_from_slice(&[0.64, 0.773, 0.875]);
             }

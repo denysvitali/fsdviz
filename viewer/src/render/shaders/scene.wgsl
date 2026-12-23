@@ -16,7 +16,7 @@ struct Frame {
     fog: vec4f,      // haze colour, sRGB encoding (0 hardware, 1 exact, 2 software live)
     horizon: vec4f,  // sky gradient at the horizon, valley drawn
     zenith: vec4f,   // sky gradient at zenith, 0 replay / -1 live day / 1 live night
-    clouds: vec4f,   // pose east, north, heading, strength
+    clouds: vec4f,   // pose east, north, heading, cloud shadow strength
     scenery: vec4f,  // real scenery haze opening (render/haze.rs), 3D map, hybrid imagery, darkness
     // Recorded light (render/daylight.rs), replay only:
     solar: vec4f,    // toward the drawn sun, on
@@ -429,7 +429,14 @@ fn cloud_noise(p: vec2f) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-// Only while cloud shadows draw: `frame.clouds` is zero otherwise.
+// The same in three dimensions, for grain on faces of any direction.
+fn solid_noise(p: vec3f) -> f32 {
+    let f = fract(p.z);
+    let slice = floor(p.z) * vec2f(37.17, 17.83);
+    return mix(cloud_noise(p.xy + slice), cloud_noise(p.xy + slice + vec2f(37.17, 17.83)), f * f * (3.0 - 2.0 * f));
+}
+
+// Fixed to the ground, for materials and cloud shadows.
 fn ground_enu(ground: vec2f) -> vec2f {
     let s = sin(frame.clouds.z);
     let c = cos(frame.clouds.z);
@@ -1012,25 +1019,120 @@ fn live_enamel(pos: vec2f, shade: f32) -> f32 {
     return exposure * (0.48 + 0.52 * shade);
 }
 
-// Neutral masonry on the taller faces. Stagger joints, vary the blocks
-// slightly and fade the courses below a pixel. Low kerbs keep a plain face.
-fn roadside(in: VertexOut, p: vec2f, pixel: vec2f) -> vec4f {
-    let n = normalize(in.normal + vec3f(0., 0.22, 0.));
-    var albedo = in.tint.rgb;
-    if (in.lamps.x > 0.5) {
-        let courses = vec2f(0.54, 0.235);
-        let cell = p / courses + vec2f(floor(p.y / courses.y) * 0.5, 0.);
-        let seam = abs(fract(cell + 0.5) - 0.5) * courses;
-        let line = (1. - smoothstep(vec2f(0.0), 0.008 + pixel * 0.7, seam)) * min(vec2f(1.), 0.022 / pixel);
-        let block = 0.83 + 0.30 * cloud_hash(floor(cell));
-        let visible = smoothstep(0.18, 0.46, in.world.y) * (1. - smoothstep(0.07, 0.21, max(pixel.x, pixel.y)));
-        let mineral = block * (1. - 0.38 * max(line.x, line.y)) + 0.15 * (cloud_noise(p * 17.) - 0.5);
-        albedo *= mix(1., mineral, visible) * (0.54 + 0.46 * smoothstep(0., 0.42, in.world.y));
+struct Stone {
+    joint: f32, // metres to the nearest joint, up to 5 cm
+    seed: f32,
+}
+
+// Irregular stones fixed to the ground: cells about `size` metres wide. A
+// vertical face cuts through them along `tangent`, so it needs no distance
+// along the wall. A zero tangent measures in all directions, for flags.
+fn stone_cell(p: vec2f, size: f32, tangent: vec2f) -> Stone {
+    let q = p / size;
+    let home = floor(q);
+    var sites: array<vec2f, 9>;
+    var near = vec2f(0.);
+    var best = 1e3;
+    var seed = 0.;
+    for (var i = 0u; i < 9u; i++) {
+        let cell = home + vec2f(f32(i % 3u), f32(i / 3u)) - 1.;
+        let h = cloud_hash(cell);
+        let site = cell + 0.5 + 0.76 * (vec2f(h, fract(h * 57.31)) - 0.5) - q;
+        let d = dot(site, site);
+        sites[i] = site;
+        if (d < best) {
+            best = d;
+            near = site;
+            seed = h;
+        }
     }
+    let flat = dot(tangent, tangent) < 0.5;
+    var edge = 1e3;
+    for (var i = 0u; i < 9u; i++) {
+        let gap = sites[i] - near;
+        let apart = length(gap);
+        if (apart > 1e-4) {
+            let across = select(abs(dot(gap, tangent)), apart, flat);
+            edge = min(edge, 0.5 * (dot(sites[i], sites[i]) - best) / max(across, 0.02));
+        }
+    }
+    return Stone(edge * size, fract(seed * 13.7));
+}
+
+const COURSE: f32 = 0.36;
+
+// Rubble in rough courses. Some stones fill one, most share it with a
+// second or a third.
+fn rubble(p: vec2f, y: f32, tangent: vec2f) -> Stone {
+    let level = y / COURSE + 0.34 * (cloud_noise(p * 1.7) - 0.5);
+    let course = floor(level);
+    var stone = stone_cell(p + course * vec2f(7.31, 4.17), 0.40, tangent);
+    let at = level - course;
+    var low = 0.;
+    var high = 1.;
+    if (stone.seed > 0.24) {
+        let cut = mix(0.32, 0.68, fract(stone.seed * 7.9));
+        let upper = at > cut;
+        low = select(0., cut, upper);
+        high = select(cut, 1., upper);
+        stone.seed = fract(stone.seed * 5.3 + select(0., 0.47, upper));
+    }
+    // Round the corners off.
+    let gap = max(vec2f(0.05) - vec2f(stone.joint, min(at - low, high - at) * COURSE), vec2f(0.));
+    stone.joint = 0.05 - length(gap);
+    return stone;
+}
+
+// A wall by the road, lit. The height is the only clue to what it is made
+// of: a tall one holds back a slope and gets stone, a low one is a rendered
+// plinth under a coping. Everything fades to its average below a pixel.
+fn wall(world: vec3f, face: vec3f, top: f32, coping: bool, pixel: f32) -> vec3f {
+    var n = face;
+    let masonry = smoothstep(0.80, 1.15, top);
+    let ground = ground_enu(world.xz);
+    let y = world.y;
+    let tangent = select(normalize(ground_enu(world.xz + vec2f(n.z, -n.x)) - ground), vec2f(0.), abs(n.y) > 0.6);
+    let near = 1. - smoothstep(0.012, 0.05, pixel);
+    var chips = 0.;
+    var grit = 0.;
+    if (near > 0.) {
+        chips = (solid_noise(vec3f(ground, y) * 19.) - 0.5) * near;
+        grit = (cloud_noise(ground * 47. + y * vec2f(-29., 43.)) - 0.5) * near;
+    }
+    // Streaks run down the face.
+    let stains = cloud_noise(ground * 2.3 + y * vec2f(0.35, -0.2)) - 0.5;
+
+    var stone = vec3f(0.315, 0.312, 0.300);
+    let seen = masonry * (1. - smoothstep(0.05, 0.16, pixel));
+    if (seen > 0.) {
+        let block = rubble(ground, y, tangent);
+        let tone = fract(block.seed * 3.7);
+        let hue = fract(block.seed * 9.1);
+        let proud = smoothstep(0.008 - pixel * 0.5, 0.026 + pixel * 0.5, block.joint + 0.022 * chips);
+        var rock = mix(vec3f(0.345, 0.358, 0.372), vec3f(0.345, 0.320, 0.280), hue * hue);
+        rock *= (0.62 + 0.70 * tone) * (1. + 0.75 * chips + 0.55 * grit);
+        // The bed is set back and shaded by the stones around it.
+        let mortar = vec3f(0.235, 0.205, 0.165) * (0.80 + 0.5 * grit);
+        stone = mix(stone, mix(mortar, rock, proud), seen);
+        // Hewn faces: each stone leans its own way.
+        let lean = (vec2f(tone, fract(block.seed * 17.3)) - 0.5) * 0.75 + vec2f(chips, grit) * 0.9;
+        n = normalize(n + seen * proud * (vec3f(n.z, 0., -n.x) * lean.x + vec3f(0., lean.y + 0.10, 0.)));
+    }
+    let render = vec3f(0.37, 0.355, 0.325) * (1. + 0.22 * stains + 0.20 * chips + 0.14 * grit);
+    var albedo = mix(render, stone, masonry);
+    if (coping) {
+        albedo *= mix(1.16, 0.96, masonry);
+    } else {
+        // Damp and splashed dirt at the foot, runs below the coping.
+        let foot = 1. - smoothstep(0.02, 0.34 + 0.30 * stains, y);
+        albedo = mix(albedo, albedo * vec3f(0.52, 0.53, 0.46), 0.85 * foot);
+        albedo *= 1. - 0.30 * (1. - smoothstep(0., 0.10, top - y)) * (1. - 0.5 * masonry);
+        albedo *= 0.52 + 0.48 * smoothstep(-0.02, 0.22, y - 0.04);
+    }
+    n = normalize(n + vec3f(0., 0.14, 0.));
     let sky = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) + sky_reflection(n, 1.) * frame.sky.w * 0.7;
-    let direct = frame.sun.rgb / PI * max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(in.world, n);
-    let lit = albedo * (sky + direct + headlights(in.world, n));
-    return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
+    let direct = frame.sun.rgb / PI * max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(world, face);
+    return albedo * (sky + direct + headlights(world, n));
 }
 
 fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
@@ -1080,9 +1182,12 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     // it can split a fragment quad between masonry and steel.
     let lamp_pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
     if (material.lamp.surface == 11u) {
-        let p = vec2f(in.local.z * max(1., 4. * in.lamps.y), in.world.y);
-        let pixel = max(fwidth(p), vec2f(0.005));
-        if (in.lamps.w > 0.5) { return roadside(in, p, pixel); }
+        let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
+        if (in.lamps.w > 0.5) {
+            // Measured faces (render/layers/barriers.rs): face or coping, height.
+            let lit = wall(in.world, normalize(in.normal), 4. * in.lamps.z, in.lamps.x < 0.5, pixel);
+            return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
+        }
     }
     let pbr = select(vec2f(1.0), orm.bg, material.flags.w > 0.5);
     let metallic = clamp(material.pbr.x * pbr.x, 0.0, 1.0) * mask.r;
