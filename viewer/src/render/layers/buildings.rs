@@ -3,18 +3,19 @@
 //! frame (a worker thread natively, one tile per frame in the browser),
 //! planned once (buildings_mesh.rs), meshed chunk by chunk nearest first
 //! under a per-frame and a total vertex budget, placed every frame by the
-//! GPS registration and faded by its quality. Parts on the road the car
-//! perceived are cut (buildings_cut.rs). Settled tiles push the
+//! GPS registration and faded by its quality. Walls give way to the road
+//! that was driven (buildings_fit.rs). Settled tiles push the
 //! illustrative town and farmhouses out ([`Cover`]). Shadows in Full
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
 use super::{aerial, bridges};
-use super::buildings_cut::{Affine2, CoverLink, Evidence, StreetFit, TileCut};
+use super::buildings_fit::{self, Affine2, CoverLink, TileFit};
 use super::buildings_gpu::BuildingsPainter;
 use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
 use super::env_gpu::Kit;
 use super::env_mesh::to_world;
 use crate::analysis::manoeuvre::manoeuvring;
+use crate::analysis::open_road::OpenRoad;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze::{nearness, Source};
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
@@ -178,7 +179,7 @@ struct Tile {
     data: Data,
     #[cfg(target_arch = "wasm32")]
     detail: Detail,
-    cut: TileCut,
+    fit: TileFit,
     to_local: Option<Affine2>,
 }
 
@@ -341,8 +342,14 @@ pub struct RealBuildings {
     grove: super::greenery::Link,
     tiles: Vec<Tile>,
     decoder: decode::Decoder,
-    evidence: Evidence,
-    street_fit: Option<StreetFit>,
+    /// The traffic packet last tested against the walls and its time.
+    traffic: Option<(usize, f64)>,
+    /// Replay time the walls eased to.
+    eased: Option<f64>,
+    /// Measured road under the outlines: live scans, or the tile of a
+    /// recording's pavement last looked at.
+    open: OpenRoad,
+    laid: Option<Rc<Vec<u8>>>,
     residency: Residency,
     /// The resident chunks are the 3D map's.
     mapped: bool,
@@ -350,7 +357,7 @@ pub struct RealBuildings {
     earcut: earcut::Earcut<f32>,
     mesh: ChunkMesh,
     last: Option<Signature>,
-    /// Decoding, meshing or cutting is unfinished: keep updating.
+    /// Decoding or meshing is unfinished: keep updating.
     busy: bool,
 }
 
@@ -469,8 +476,9 @@ impl SceneLayer for RealBuildings {
     }
 
     fn reset_history(&mut self) {
-        self.evidence.clear();
-        self.street_fit = None;
+        // The ground stays: only indices and metres driven start over.
+        self.tiles.iter_mut().for_each(|t| t.fit.renew());
+        self.traffic = None;
         self.last = None;
     }
 
@@ -510,23 +518,21 @@ impl SceneLayer for RealBuildings {
         if self.last == Some(signature) && !self.busy && !self.grove.borrow().news {
             return;
         }
-        // Cuts made while the map glided into place are redone once.
-        if self.last.is_some_and(|s| s.acquiring && !signature.acquiring || s.mode.uses_map() != signature.mode.uses_map() || !(0.0..=2.0).contains(&(f.time - s.time))) {
-            for tile in &mut self.tiles {
-                tile.cut.invalidate();
-            }
-            self.street_fit = None;
+        // Walls that gave way while the map glided into place, or before a
+        // seek, start over once.
+        let dt = self.eased.map(|t| f.time - t).filter(|dt| (0.0..=2.0).contains(dt));
+        let sought = dt.is_none() && self.eased.is_some();
+        if sought || self.last.is_some_and(|s| s.acquiring && !signature.acquiring) {
+            self.tiles.iter_mut().for_each(|t| t.fit.restart());
+            self.open.restart();
+            (self.traffic, self.laid) = (None, None);
         }
+        self.eased = Some(f.time);
         self.last = Some(signature);
         (r.scenery.street, r.scenery.road) = (None, None);
         self.busy = false;
         let pose = f.pose.filter(|p| p.heading.is_finite());
         let (true, Some(pose)) = (on, pose) else { return self.hide(r) };
-        let mapped = signature.mode.uses_map();
-        self.evidence.observe(f.log, f.poses, Some(&pose), f.tracks, f.time, mapped && !f.live_edge);
-        if f.live_edge && f.engaged {
-            self.evidence.planned(f.log, f.poses, f.time);
-        }
         let Some(geo) = r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time) else { return self.hide(r) };
         let painter = self.painter(r);
         let mut p = painter.borrow_mut();
@@ -559,7 +565,7 @@ impl SceneLayer for RealBuildings {
                     data: Data::Waiting,
                     #[cfg(target_arch = "wasm32")]
                     detail: if BROWSER_DETAIL { Detail::Base(None) } else { Detail::Settled },
-                    cut: TileCut::default(),
+                    fit: TileFit::default(),
                     to_local: None,
                 });
             }
@@ -591,13 +597,18 @@ impl SceneLayer for RealBuildings {
                 }
             }
         }
+        if !decoded.is_empty() {
+            self.open.restart();
+            self.laid = None;
+            self.tiles.iter_mut().for_each(|t| t.fit.recount());
+        }
         for (id, plan) in decoded {
             let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
             t.data = match plan {
                 Some(plan) => {
                     self.residency.forget(id);
                     self.grove.borrow_mut().forget(id);
-                    t.cut = TileCut::new(plan.parts.len());
+                    t.fit = TileFit::default();
                     self.busy = true;
                     p.add_tile(id, plan.parts.len());
                     Data::Planned(Box::new(plan))
@@ -669,20 +680,19 @@ impl SceneLayer for RealBuildings {
         // Placement: tile metres → scene, and pose plane → tile metres.
         let fade = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
         let car = [pose.east, pose.north];
-        let mut foreground = super::buildings_cut::Foreground::new(signature.eye, f.body_z, f.tracks);
-        if let Some(fp) = f.footprint.filter(|_| f.live_edge) {
-            foreground.body(fp);
-        }
-        let fresh = self.evidence.take_fresh();
-        let mut rebuilt = false;
+        // Live, traffic and the plan of the moment count too. A recording
+        // knows the route itself.
+        let ahead = if f.live_edge && f.engaged { buildings_fit::planned(f.log, f.poses, f.time) } else { vec![] };
+        let packet = f.log.tracks.index_at(f.time).filter(|&i| f.live_edge && self.traffic.is_none_or(|t| t.0 != i));
+        let traffic = packet.map(|i| {
+            let time = f.log.tracks.time(i);
+            let since = self.traffic.map_or(0., |t| (time - t.1).clamp(0., 0.2));
+            self.traffic = Some((i, time));
+            (buildings_fit::traffic(f.log, &pose, f.tracks, f.time), time, since)
+        });
         let mut cover = Vec::new();
         let mut crossings = Vec::new();
         let mut path = None;
-        if mapped || street.is_some() { self.street_fit = None; }
-        let motion = self.street_fit.as_ref().and_then(|fit| fit.motion(&pose, f.time, &self.evidence));
-        if motion.is_none() { self.street_fit = None; }
-        let motion = motion.unwrap_or(glam::Mat4::IDENTITY);
-        let mut shifted = false;
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
             let scene = |e: f64, n: f64| {
@@ -700,46 +710,38 @@ impl SceneLayer for RealBuildings {
                         bridges::collect(&mut crossings, &plan.bridges, model, path);
                     }
                     cover.push((t.id, to_local, tile_bounds(t.id)));
-                    // One full rebuild per frame; others follow new evidence.
-                    if t.cut.stale(&self.evidence, &to_local, car) {
-                        if rebuilt {
-                            self.busy = true;
-                            t.cut.extend(plan, &fresh, &to_local);
-                        } else {
-                            if r.display_mode.uses_map() {
-                                t.cut.follow(plan, &self.evidence, to_local);
-                            } else {
-                                t.cut.rebuild(plan, &self.evidence, to_local);
-                            }
-                            rebuilt = true;
-                        }
-                    } else {
-                        t.cut.extend(plan, &fresh, &to_local);
+                    t.fit.follow(plan, &to_local, f.log, f.poses, &pose, f.live_edge);
+                    t.fit.plan(plan, &to_local, &ahead);
+                    if let Some((vehicles, time, since)) = &traffic {
+                        t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
-                    // The street fit is car-relative: on the map the walls
-                    // would move through every turn.
-                    let offsets = if let Some(street) = street.filter(|_| !mapped) {
-                        let path = path.get_or_insert_with(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
-                        super::buildings_cut::setbacks(plan, model, &t.cut, &self.evidence, &pose, street.half, path)
-                    } else if let Some(fit) = &self.street_fit {
-                        fit.recheck(plan, model, &t.cut, &self.evidence, motion)
-                    } else { vec![] };
-                    shifted |= !offsets.is_empty();
-                    let blocked = foreground.blockers(plan, model, &t.cut.hidden, &offsets, motion);
-                    if t.cut.changed || t.cut.offsets != offsets || t.cut.blocked != blocked {
-                        t.cut.blocked = blocked;
-                        t.cut.offsets = offsets;
-                        t.cut.changed = false;
-                        p.set_hidden(t.id, &t.cut.hidden, &t.cut.offsets, &t.cut.blocked);
-                    }
-                    p.place(t.id, model, fade, f.quality == Quality::Full, motion);
+                    p.place(t.id, model, fade, f.quality == Quality::Full, f.body_z);
                 }
                 Data::Empty => cover.push((t.id, to_local, tile_bounds(t.id))),
                 _ => {}
             }
         }
-        if let (true, Some(street), Some(path)) = (shifted, street, path) {
-            self.street_fit = Some(StreetFit { pose, time: f.time, epoch: self.evidence.epoch, half: street.half, path });
+        let mut look = |certain: bool, open: &dyn Fn([f64; 2]) -> Option<bool>| for t in &mut self.tiles {
+            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) { t.fit.under(plan, to_local, car, certain, open); }
+        };
+        match r.pavement.as_ref().filter(|p| p.settled).and_then(|p| Some((p.outline.as_ref()?, p.placement))) {
+            Some((pixels, _)) if self.laid.as_ref().is_some_and(|old| Rc::ptr_eq(old, pixels)) => {}
+            Some((pixels, placement)) => {
+                look(true, &|[e, n]| {
+                    let (s, c) = pose.heading.sin_cos();
+                    let (e, n) = (e - pose.east, n - pose.north);
+                    let at = [e * s - n * c, -e * c - n * s].map(|v| v as f32);
+                    super::street_map::seen::beyond(pixels, placement, at).map(|d| d < -0.5)
+                });
+                self.laid = Some(pixels.clone());
+            }
+            None => self.open.each(f.log, f.time, |scan| look(false, &|p| scan.at(p))),
+        }
+        // Paused, show the result and not the way there.
+        let dt = dt.filter(|_| f.playing || f.live_edge);
+        for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
+            t.fit.ease(dt);
+            if std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit); }
         }
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
@@ -764,8 +766,8 @@ impl SceneLayer for RealBuildings {
         for t in &self.tiles {
             #[cfg(target_arch = "wasm32")]
             if !t.settled(f.quality) { continue; }
-            // Nothing is drawn before the tile's first road cut.
-            let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.cut.built()) else { continue };
+            // Nothing is drawn before the walls were tested once.
+            let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.fit.settled()) else { continue };
             let at = to_local.apply(car);
             for chunk in 0..CHUNKS * CHUNKS {
                 let distance = to_box(at, plan.chunk_bounds[chunk]);

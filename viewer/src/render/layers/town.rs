@@ -55,7 +55,7 @@ mod gpu {
         pub full: bool,
         pub now_ms: f64,
         /// Real buildings: no lots where their tiles settled.
-        pub cover: &'a crate::render::layers::buildings_cut::Cover,
+        pub cover: &'a crate::render::layers::buildings_fit::Cover,
     }
 
     const MESH_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];

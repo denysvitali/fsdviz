@@ -81,11 +81,11 @@ pub struct Environment {
     /// Shares `state` with the road (road.rs `EnvLink`).
     link: super::road::EnvLink,
     /// Where real buildings settled: no illustrative ones there.
-    cover: super::buildings_cut::CoverLink,
+    cover: super::buildings_fit::CoverLink,
 }
 
 impl Environment {
-    pub fn with_cover(self, cover: super::buildings_cut::CoverLink) -> Self {
+    pub fn with_cover(self, cover: super::buildings_fit::CoverLink) -> Self {
         Environment { cover, ..self }
     }
 

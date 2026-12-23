@@ -1,6 +1,7 @@
 // Real OSM buildings (render/layers/buildings.rs). Vertices are tile
-// metres (east, north, up) placed by the tile's matrix; parts the road cut
-// hides (visibility texel 0) collapse in the vertex stage. Plaster walls
+// metres (east, north, up) placed by the tile's matrix. Parts give way to
+// the driven road (buildings_fit.rs): moved aside in the vertex stage,
+// dissolved in the fragment stage. Plaster walls
 // with fitted rows of windows (Full),
 // softened light, darker at the foot, the environment layers' haze.
 // The 3D map's materials: buildings_map.wgsl.
@@ -8,12 +9,11 @@
 
 struct BuildingsTile {
     model: mat4x4f,
-    params: vec4f, // fade, windows (1 Full), -, -
-    street: vec4f, // matched street frame → scene (cos, sin, x, z)
+    params: vec4f, // fade, windows (1 Full), the car's middle (z), -
 }
 
 @group(1) @binding(8) var<uniform> tile: BuildingsTile;
-@group(1) @binding(9) var visibility: texture_2d<f32>;
+@group(1) @binding(9) var parts: texture_2d<f32>;
 @group(1) @binding(14) var facades: texture_2d<f32>;
 
 struct BuildingIn {
@@ -34,29 +34,18 @@ struct BuildingOut {
     @location(5) @interpolate(flat) style: f32,
     @location(6) photo: vec2f,
     @location(7) @interpolate(flat) material: u32,
+    @location(8) @interpolate(flat) stands: f32, // 0 gone
 }
 
 const HIDDEN: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 
-// A zero first byte hides the part. Pairs with a nonzero second byte
-// store a compacted Satellite fit (buildings_cut.rs).
-fn placement(packed_id: u32) -> vec2f {
-    let id = (packed_id & 0xfffffu) * 2u;
-    let size = textureDimensions(visibility);
-    let uv = vec2u(id % size.x, min(id / size.x, size.y - 1u));
-    let x = textureLoad(visibility, uv, 0).r;
-    let z = textureLoad(visibility, uv + vec2u(1u, 0u), 0).r;
-    return round(vec2f(x, z) * 255.0);
-}
-
-fn placed(world: vec3f, location: vec2f) -> vec3f {
-    let offset = (location - 128.0) * 0.1;
-    let compact = location.y > 0.0;
-    let scale = select(1.0, 0.875, compact);
-    let s = tile.street;
-    let shift = vec2f(s.x, -s.y) * offset.x + s.yx * select(0., offset.y, compact);
-    let p = world.xz * scale + shift + s.zw * (1. - scale);
-    return vec3f(p.x, world.y, p.y);
+// How far east and north the part stands off the map, metres, and how much
+// of it shows.
+fn stand(packed_id: u32) -> vec3f {
+    let id = packed_id & 0xfffffu;
+    let width = textureDimensions(parts).x;
+    let t = textureLoad(parts, vec2u(id % width, id / width), 0);
+    return vec3f((round(t.xy * 255.0) - 128.0) / 40.0, t.z);
 }
 
 // Real buildings are fully transparent from here on (render/haze.rs: the
@@ -64,8 +53,8 @@ fn placed(world: vec3f, location: vec2f) -> vec3f {
 const FADE_NEAR: f32 = 150.0;
 const FADE_FAR: f32 = 300.0;
 
-fn building_world(v: BuildingIn) -> vec3f {
-    var world = (tile.model * vec4f(v.position, 1.0)).xyz;
+fn building_world(v: BuildingIn, shift: vec2f) -> vec3f {
+    var world = (tile.model * vec4f(v.position.xy + shift, v.position.z, 1.0)).xyz;
     // Footings reach below the ground: no gap on the valley or a slope.
     world.y -= select(0.0, 0.3, v.position.z < 0.01);
     return world;
@@ -77,14 +66,14 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 
 @vertex
 fn vs_buildings(v: BuildingIn) -> BuildingOut {
-    var world = building_world(v);
-    let location = placement(v.id);
-    let photo = world.xz;
-    world = placed(world, location);
+    let stands = stand(v.id);
+    let world = building_world(v, stands.xy);
     var out: BuildingOut;
-    out.clip = select(HIDDEN, frame.view_proj * vec4f(world, 1.0), location.x > 0.0);
+    out.clip = select(HIDDEN, frame.view_proj * vec4f(world, 1.0), stands.z > 0.0);
     out.world = world;
-    out.photo = photo;
+    out.stands = stands.z;
+    // The roof keeps its own photo.
+    out.photo = world.xz - (tile.model * vec4f(stands.xy, 0.0, 0.0)).xz;
     out.normal = (tile.model * vec4f(v.normal.xyz, 0.0)).xyz;
     out.colour = srgb_to_linear(v.colour.rgb);
     out.size = vec2f(v.wall) * 0.01;
@@ -107,11 +96,10 @@ fn vs_buildings(v: BuildingIn) -> BuildingOut {
 
 @vertex
 fn vs_buildings_shadow(v: BuildingIn) -> @builtin(position) vec4f {
-    var world = building_world(v);
-    let location = placement(v.id);
-    world = placed(world, location);
+    let stands = stand(v.id);
+    let world = building_world(v, stands.xy);
     let light_only = frame.scenery.y > 0.5 && ((v.id >> 20u) & 15u) == MAP_SPILL;
-    return select(HIDDEN, frame.shadow * vec4f(world, 1.0), location.x > 0.0 && !light_only);
+    return select(HIDDEN, frame.shadow * vec4f(world, 1.0), stands.z > 0.5 && !light_only);
 }
 
 // Lit rooms, set by the facades below and added after the daylight.
@@ -278,8 +266,34 @@ fn hybrid_building(base: vec3f, detail: f32, n: vec3f, roof: vec4f, around: vec4
     return mix(base, base * tint, 0.2 * around.a * ortho.look.y);
 }
 
+// Share to dissolve: a wall between the camera and the car opens around
+// the line of sight, and one that gives way entirely fades.
+fn opened(in: BuildingOut) -> f32 {
+    let car = vec3f(0.0, 0.9, tile.params.z);
+    let ray = frame.camera.xyz - car;
+    let t = clamp(dot(in.world - car, ray) / dot(ray, ray), 0.0, 1.0);
+    let gap = distance(in.world, car + ray * t) - mix(1.5, 1.0, t);
+    // Walls beside the car hide nothing.
+    let sight = (1.0 - smoothstep(0.0, 0.9, gap)) * smoothstep(0.0, 0.2, t);
+    return max(sight, 1.0 - in.stands);
+}
+
 @fragment
 fn fs_buildings(in: BuildingOut) -> @location(0) vec4f {
+    return building(in);
+}
+
+@fragment
+fn fs_buildings_open(in: BuildingOut) -> @location(0) vec4f {
+    let colour = building(in);
+    let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
+    if (grid < opened(in)) {
+        discard;
+    }
+    return colour;
+}
+
+fn building(in: BuildingOut) -> vec4f {
     // Derivatives first, in uniform control flow.
     let blur = fwidth(in.facade);
     let rise = fwidth(in.world.y);

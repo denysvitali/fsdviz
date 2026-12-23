@@ -366,7 +366,7 @@ fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
 
 /// One mesh vertex: (east, north, up) metres, wall dimensions in cm,
 /// normal and sRGB colour (spare bytes carry wall UV, negative U marks the entrance wall)
-/// and the part index (road-cut visibility).
+/// and the part index (buildings_fit.rs).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {

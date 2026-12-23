@@ -17,7 +17,7 @@ pub mod env_mesh;
 pub mod env_sky;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod buildings;
-pub mod buildings_cut;
+pub mod buildings_fit;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod buildings_gpu;
 pub mod buildings_mesh;

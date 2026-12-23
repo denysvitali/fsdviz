@@ -1,7 +1,8 @@
 //! GPU half of the real buildings (buildings.rs): per tile a placement
-//! uniform and a visibility texture (two texels per part, 0 = cut), per
-//! chunk a vertex and index buffer. Shader: shaders/buildings.wgsl.
+//! uniform and a texel per part that says where it stands (buildings_fit.rs),
+//! per chunk a vertex and index buffer. Shader: shaders/buildings.wgsl.
 use super::bridges_gpu::Bridges;
+use super::buildings_fit::{MOST, STANDING};
 use super::buildings_mesh::{ChunkMesh, Vertex};
 use super::env_gpu::{Binding, Kit, Pipe};
 use super::orthophoto::{self, Orthophoto};
@@ -11,7 +12,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 const ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint16x2, 2 => Snorm8x4, 3 => Unorm8x4, 4 => Uint32];
-/// Visibility texture width (texels = part indices).
+/// Width of the texture of parts (a texel each).
 const ROW: u32 = 256;
 
 #[repr(C)]
@@ -19,7 +20,6 @@ const ROW: u32 = 256;
 struct TileUniform {
     model: [[f32; 4]; 4],
     params: [f32; 4],
-    street: [f32; 4],
 }
 
 struct Chunk {
@@ -30,6 +30,8 @@ struct Chunk {
     bounds: Bounds,
     visible: bool,
     casts: bool,
+    /// Between the camera and the car, or fading: needs [`BuildingsPainter::open`].
+    open: bool,
 }
 
 /// Actual mesh extents in tile coordinates. A roof or a long wall can
@@ -52,8 +54,27 @@ impl Bounds {
         Self { centre: (lo + hi) * 0.5, half: (hi - lo) * 0.5 }
     }
 
-    fn visible(&self, planes: &[Vec4; 6]) -> bool {
-        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(self.half) >= 0.)
+    /// `pad`: how far its walls may stand off the mesh, metres.
+    fn visible(&self, planes: &[Vec4; 6], pad: f32) -> bool {
+        let half = self.half + Vec3::new(pad, pad, 0.);
+        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(half) >= 0.)
+    }
+
+    /// Whether a–b passes within `reach` of the box.
+    fn crossed(&self, a: Vec3, b: Vec3, reach: f32) -> bool {
+        let (lo, hi) = (self.centre - self.half - reach, self.centre + self.half + reach);
+        let (mut enter, mut leave) = (0_f32, 1_f32);
+        for i in 0..3 {
+            let d = b[i] - a[i];
+            if d.abs() < 1e-6 {
+                if a[i] < lo[i] || a[i] > hi[i] { return false; }
+                continue;
+            }
+            let (s, t) = ((lo[i] - a[i]) / d, (hi[i] - a[i]) / d);
+            enter = enter.max(s.min(t));
+            leave = leave.min(s.max(t));
+        }
+        enter <= leave
     }
 }
 
@@ -63,21 +84,28 @@ fn mesh_can_miss_the_camera_and_still_cast_a_shadow() {
         Vertex { position: [2., 0., 0.], ..Default::default() },
         Vertex { position: [5., 2., 3.], ..Default::default() },
     ]);
-    let sees = |offset| mesh.visible(&super::meadow::frustum(Mat4::from_translation(offset)));
+    let sees = |offset| mesh.visible(&super::meadow::frustum(Mat4::from_translation(offset)), 0.);
     assert!(!sees(Vec3::ZERO));
     assert!(sees(Vec3::new(-3., 0., 0.)));
     // Just the far corner of the roof or the sunken footing.
     assert!(sees(Vec3::new(-5.9, -2.9, -2.9)));
     assert!(sees(Vec3::new(-3., 0., 1.2)));
     assert!(!sees(Vec3::new(-3., 0., 1.4)));
+    // The sight line from above passes over the roof, a low one doesn't.
+    let line = |eye| mesh.crossed(eye, Vec3::new(-4., 1., 1.), 0.5);
+    assert!(line(Vec3::new(9., 1., 3.)) && !line(Vec3::new(9., 1., 20.)) && !line(Vec3::new(-9., 1., 3.)));
 }
 
 struct Tile {
     id: TileId,
     model: Mat4,
+    /// Some of its walls stand off the map, or are fading.
     shifted: bool,
+    fading: bool,
+    /// Centre of the car in the scene.
+    car: Vec3,
     uniform: wgpu::Buffer,
-    visibility: wgpu::Texture,
+    parts: wgpu::Texture,
     group: wgpu::BindGroup,
     chunks: Vec<Chunk>,
 }
@@ -100,6 +128,9 @@ pub struct BuildingsPainter {
     module: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    /// The same walls dissolving. Only where needed: a shader that
+    /// discards costs the early depth test.
+    open: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     tiles: Vec<Tile>,
     /// Built with the rest: the first bridge comes up mid-drive.
@@ -108,7 +139,7 @@ pub struct BuildingsPainter {
     pub shadows: bool,
 }
 
-fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> [wgpu::RenderPipeline; 3] {
     let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -117,10 +148,12 @@ fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLay
     let pipe = |label, vs, fs, blend| Pipe { label, module, vs, fs, buffers: &buffers, layout, blend, cull: Some(wgpu::Face::Back), depth_write: true };
     // Blended (with depth): they fade into the haze with distance and in
     // with registration quality, over the aerial imagery.
-    (
-        kit.pipeline(&pipe("buildings", "vs_buildings", "fs_buildings", Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))),
+    let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    [
+        kit.pipeline(&pipe("buildings", "vs_buildings", "fs_buildings", blend)),
+        kit.pipeline(&pipe("open buildings", "vs_buildings", "fs_buildings_open", blend)),
         kit.shadow_pipeline(&pipe("buildings shadow", "vs_buildings_shadow", "fs_shadow", None)),
-    )
+    ]
 }
 
 impl BuildingsPainter {
@@ -130,7 +163,7 @@ impl BuildingsPainter {
         bindings.extend(orthophoto::BINDINGS);
         bindings.push((14, Binding::Texture));
         let layout = kit.layout("buildings", &bindings);
-        let (pipeline, shadow) = pipelines(&kit, &module, &layout);
+        let [pipeline, open, shadow] = pipelines(&kit, &module, &layout);
         let photo = Orthophoto::shared(photo, &kit);
         // A single shared atlas for the whole town (3 MiB with mips).
         // Native uploads it once with the rest of the warm-up textures.
@@ -144,7 +177,7 @@ impl BuildingsPainter {
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
             facades,
-            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipeline, shadow,
+            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipeline, open, shadow,
             tiles: Vec::new(), visible: false, shadows: false,
         }
     }
@@ -167,14 +200,14 @@ impl BuildingsPainter {
             self.facades = view;
             for i in 0..self.tiles.len() {
                 let t = &self.tiles[i];
-                self.tiles[i].group = self.group(&t.uniform, &t.visibility);
+                self.tiles[i].group = self.group(&t.uniform, &t.parts);
             }
         }
         false
     }
 
-    fn group(&self, uniform: &wgpu::Buffer, visibility: &wgpu::Texture) -> wgpu::BindGroup {
-        let view = visibility.create_view(&Default::default());
+    fn group(&self, uniform: &wgpu::Buffer, parts: &wgpu::Texture) -> wgpu::BindGroup {
+        let view = parts.create_view(&Default::default());
         let mut entries = vec![(8, uniform.as_entire_binding()), (9, wgpu::BindingResource::TextureView(&view))];
         entries.extend(self.photo.entries());
         entries.push((14, wgpu::BindingResource::TextureView(&self.facades)));
@@ -186,7 +219,7 @@ impl BuildingsPainter {
         if self.kit.target != target {
             self.kit.target = target;
             self.bridges = Bridges::new(&self.kit, &self.photo);
-            (self.pipeline, self.shadow) = pipelines(&self.kit, &self.module, &self.layout);
+            [self.pipeline, self.open, self.shadow] = pipelines(&self.kit, &self.module, &self.layout);
         }
     }
 
@@ -198,43 +231,36 @@ impl BuildingsPainter {
         self.tiles.iter_mut().find(|t| t.id == id)
     }
 
-    /// Starts a tile of `parts` parts, all visible.
+    /// Starts a tile of `parts` parts, all as mapped.
     pub fn add_tile(&mut self, id: TileId, parts: usize) {
         self.remove_tile(id);
         let rows = (parts as u32).div_ceil(ROW).max(1);
-        let visibility = self.kit.mask_texture(ROW * 2, rows, &[128, 0].repeat((ROW * rows) as usize));
-        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4], street: [1., 0., 0., 0.] });
-        let group = self.group(&uniform, &visibility);
-        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, uniform, visibility, group, chunks: Vec::new() });
+        let texture = self.kit.field_texture(ROW, rows, wgpu::TextureFormat::Rgba8Unorm, &STANDING.repeat((ROW * rows) as usize));
+        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
+        let group = self.group(&uniform, &texture);
+        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, fading: false, car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
     }
 
     pub fn remove_tile(&mut self, id: TileId) {
         self.tiles.retain(|t| t.id != id);
     }
 
-    /// A cut part is hidden unless it has a safe offset in decimetres.
-    pub fn set_hidden(&mut self, id: TileId, hidden: &[bool], offsets: &[super::buildings_cut::Placement], blocked: &[usize]) {
+    /// Where the parts stand now.
+    pub fn stand(&mut self, id: TileId, fit: &super::buildings_fit::TileFit) {
         let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { return };
-        t.shifted = !offsets.is_empty();
-        let size = t.visibility.size();
-        let mut bytes = vec![0u8; (size.width * size.height) as usize];
-        for (b, &h) in bytes.iter_mut().step_by(2).zip(hidden) {
-            *b = if h { 0 } else { 128 };
-        }
-        for fit in offsets {
-            bytes[2 * fit.id] = 128u8.saturating_add_signed(fit.dx);
-            bytes[2 * fit.id + 1] = fit.dz.map_or(0, |z| 128u8.saturating_add_signed(z));
-        }
-        for &id in blocked { bytes[2 * id] = 0; }
-        self.kit.write_mask(&t.visibility, &bytes);
+        (t.shifted, t.fading) = (fit.shifted(), fit.fading);
+        let size = t.parts.size();
+        let mut bytes = vec![0u8; (size.width * size.height * 4) as usize];
+        fit.texels(&mut bytes);
+        self.kit.write_mask(&t.parts, &bytes);
     }
 
-    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, motion: Mat4) {
+    /// `car`: metres from the rear axle back to the middle of the car.
+    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, car: f32) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
-            t.model = model;
-            let street = [motion.x_axis.x, motion.z_axis.x, motion.w_axis.x, motion.w_axis.z];
-            let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, 0.0, 0.0], street };
+            (t.model, t.car) = (model, Vec3::new(0., 0.9, car));
+            let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, car, 0.0] };
             queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
         }
     }
@@ -248,7 +274,7 @@ impl BuildingsPainter {
         if let Some(t) = self.tile(id) {
             t.chunks.retain(|c| c.index != index);
             t.chunks.push(Chunk { index, vertices, indices, count: mesh.indices.len() as u32,
-                bounds: Bounds::new(&mesh.vertices), visible: true, casts: true });
+                bounds: Bounds::new(&mesh.vertices), visible: true, casts: true, open: false });
         }
     }
 
@@ -258,14 +284,16 @@ impl BuildingsPainter {
         }
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
-        pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, wanted: impl Fn(&Chunk) -> bool) {
+        let mut ready = false;
         for t in &self.tiles {
             let mut bound = false;
-            for c in t.chunks.iter().filter(|c| if shadow { c.casts } else { c.visible }) {
-                if !bound {
+            for c in t.chunks.iter().filter(|c| wanted(c)) {
+                if !std::mem::replace(&mut ready, true) {
+                    pass.set_pipeline(pipeline);
+                }
+                if !std::mem::replace(&mut bound, true) {
                     pass.set_bind_group(1, &t.group, &[]);
-                    bound = true;
                 }
                 pass.set_vertex_buffer(0, c.vertices.slice(..));
                 pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -279,15 +307,17 @@ impl Painter for BuildingsPainter {
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
         if !self.visible { return; }
         for tile in self.tiles.iter_mut().filter(|t| !t.chunks.is_empty()) {
-            // Satellite can move or compress individual walls in the
-            // shader. Keep those tiles whole. An offscreen building
-            // can still cast a shadow across the road.
+            // An offscreen building can still cast a shadow across the road.
             let planes = |m| super::meadow::frustum(Mat4::from_cols_array_2d(m) * tile.model);
             let eye = planes(&frame.view_proj);
             let sun = planes(&frame.shadow);
+            let pad = if tile.shifted { MOST } else { 0. };
+            let inside = tile.model.inverse();
+            let [from, to] = [Vec4::from(frame.camera).truncate(), tile.car].map(|p| inside.transform_point3(p));
             for c in &mut tile.chunks {
-                c.visible = tile.shifted || c.bounds.visible(&eye);
-                c.casts = self.shadows && (tile.shifted || c.bounds.visible(&sun));
+                c.visible = c.bounds.visible(&eye, pad);
+                c.casts = self.shadows && c.bounds.visible(&sun, pad);
+                c.open = c.visible && (tile.fading || c.bounds.crossed(from, to, 2.5 + pad));
             }
         }
     }
@@ -299,7 +329,7 @@ impl Painter for BuildingsPainter {
     fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.casts_shadow() {
             if self.shadows {
-                self.draw(pass, true);
+                self.draw(pass, &self.shadow, |c| c.casts);
             }
             self.bridges.draw(pass, true);
         }
@@ -307,7 +337,8 @@ impl Painter for BuildingsPainter {
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.visible {
-            self.draw(pass, false);
+            self.draw(pass, &self.pipeline, |c| c.visible && !c.open);
+            self.draw(pass, &self.open, |c| c.open);
             self.bridges.draw(pass, false);
         }
     }

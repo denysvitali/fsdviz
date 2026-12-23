@@ -1,12 +1,14 @@
 //! Measures how the map moves and fits along a recording, from cached
 //! OpenFreeMap tiles (docs/scenery.md § Registration):
 //! `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_TILES=dir cargo test --release --lib registration_replay -- --ignored --nocapture`.
-//! `FSDVIZ_LIVE=1` measures the live registration, which can't look ahead.
+//! `FSDVIZ_LIVE=1` measures the live registration, which can't look ahead,
+//! and how many mapped walls give way to it (buildings_fit.rs).
 //! Missing tiles go to `$FSDVIZ_TILES/need.txt` (`z/x/y` per line). Save them
 //! as `z-x-y.pbf` and run again. Overture buildings, which a replay
 //! prefers, are read from `overture-z-x-y.pbf` if present. Prints no
 //! coordinates.
 use super::aerial::{street_widths, RoadMask};
+use super::buildings_fit::{traffic, Affine2, TileFit};
 use super::buildings_mesh::Plan;
 use super::lane_road::vehicle;
 use crate::analysis::geo::GeoFrame;
@@ -110,6 +112,8 @@ fn registration_replay() {
     let (mut lateral, mut turned, mut looks) = (vec![], vec![], 0);
     // Seen, in a building: moving traffic, then the car itself.
     let mut walls = [[0; 2]; 2];
+    let mut fits = vec![TileFit::default(); tiles.len()];
+    let mut packet = None;
     let mut last: Option<(GeoFrame, PoseSample, [[f64; 2]; 3])> = None;
     let mut trace = String::new();
     for i in 0..(log.duration * RATE) as usize {
@@ -136,6 +140,22 @@ fn registration_replay() {
         let observation = if looking { Observation::measured(None, scenery.road) } else { Observation::Between };
         scenery.step_snap(time, time * 1000., raw.presence, observation, Clock::Replay);
         let Some(geo) = scenery.geo(route, poses, Some(&pose), time) else { continue };
+        let next = log.tracks.index_at(time).filter(|&i| packet != Some(i));
+        let vehicles = next.map(|i| {
+            let since = packet.map_or(0., |k| log.tracks.time(i) - log.tracks.time(k)).clamp(0., 0.2);
+            packet = Some(i);
+            (traffic(&log, &pose, log.tracks.items(i), time), log.tracks.time(i), since)
+        }).filter(|_| live);
+        for (fit, (id, plan)) in fits.iter_mut().zip(&tiles) {
+            let model = geo.enu_to_scene(id.center());
+            let at = |e: f32, n: f32| {
+                let p = model.transform_point3(glam::Vec3::new(e, n, 0.));
+                ground(&pose, p.x.into(), p.z.into())
+            };
+            let Some(to_local) = Affine2::from_points(at(0., 0.), at(1., 0.), at(0., 1.)).inverse() else { continue };
+            fit.follow(plan, &to_local, &log, poses, &pose, live);
+            if let Some((vehicles, time, since)) = &vehicles { fit.traffic(plan, &to_local, vehicles, *time, *since); }
+        }
         let snap = scenery.snap();
         // The same places in this frame and the one before.
         let now = std::array::from_fn(|k| {
@@ -187,6 +207,9 @@ fn registration_replay() {
         quantiles(&format!("jitter at {} m, mm/frame", reach[k]), std::mem::take(&mut jitter[k]));
         eprintln!("travel at {} m: {:.1} m over the drive", reach[k], wander[k]);
     }
+    let walls_moved: Vec<f64> = fits.iter().flat_map(TileFit::moved).collect();
+    eprintln!("walls gone: {}", walls_moved.iter().filter(|m| m.is_infinite()).count());
+    quantiles("walls moved, m", walls_moved.into_iter().filter(|m| m.is_finite()).collect());
     eprintln!("road matched in {}/{looks} looks", lateral.len());
     eprintln!("inside buildings: {}/{} moving vehicles, {}/{} looks at the car", walls[0][1], walls[0][0], walls[1][1], walls[1][0]);
     quantiles("lateral misfit, m", lateral);
