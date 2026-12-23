@@ -37,12 +37,16 @@ const AHEAD: i64 = 12;
 const NEAR: std::ops::RangeInclusive<i64> = -2..=4;
 /// Two bands meet halfway between their fits, eased in over this far.
 const EASE: f64 = 5.0;
-/// A cycle lane is one for this far after its dashes were seen, judged by a
-/// packet every few metres.
-const KNOWN: f64 = 120.0;
+/// A cycle lane is one for this far before and after its dashes were seen,
+/// judged by a packet every few metres.
+const KNOWN: f64 = 80.0;
 const EVERY: f64 = 2.0;
 /// Fits of one line this close are the same line.
 const PAIR: f64 = 0.45;
+/// From here on the match of single nodes fades out.
+const STEADY: f64 = 0.25;
+/// Two lines are rarely this close.
+const NEXT: f64 = 0.9;
 /// Path considered around a band. Longer than all bands drawn at once.
 const WINDOW: f64 = 200.0;
 /// Fitting per frame in samples, about 0.7 ms on a desktop core.
@@ -120,17 +124,23 @@ fn to_scene(at: &PoseSample, [e, n]: [f64; 2]) -> [f64; 2] {
     [e * s - n * c, -e * c - n * s]
 }
 
-/// A whole scan can be displaced by more than PAIR. Only relax the
-/// limit for an isolated solid with the same parallel counterpart on
-/// both sides of the seam. A branch, double line or end fails this test.
+/// A whole scan can be displaced by more than PAIR. Up to a lane marking's
+/// usual distance from another, two lines that are each other's nearest are
+/// one. Beyond, only relax the limit for an isolated solid with the same
+/// parallel counterpart on both sides of the seam. A branch, double line or
+/// end fails this test.
 fn parallel(own: &Fitted, other: &Fitted, r: &crate::analysis::pose::Relative, n: &Node) -> Option<f64> {
-    if n.look.style.dash != 0. || n.alpha < 0.5 { return None; }
+    if n.alpha < 0.5 { return None; }
     let dir = turned(r, n.dir);
+    let beside = |p: [f64; 2], d: f64| [p[0] + d * n.dir[1], p[1] - d * n.dir[0]];
+    if let Some(d) = other.nearest(moved(r, n.p), dir, NEXT) {
+        return own.nearest(beside(n.p, d), n.dir, NEXT + 0.2).filter(|back| (d + back).abs() < 0.15).map(|_| d);
+    }
+    if n.look.style.dash != 0. { return None; }
     let offset = |along: f64| {
         let p = [n.p[0] + along * n.dir[0], n.p[1] + along * n.dir[1]];
         let d = other.solid(moved(r, p), dir, n.look)?;
-        let q = [p[0] + d * n.dir[1], p[1] - d * n.dir[0]];
-        let back = own.solid(q, n.dir, n.look)?;
+        let back = own.solid(beside(p, d), n.dir, n.look)?;
         ((d + back).abs() < 0.15).then_some(d)
     };
     let d = offset(0.)?;
@@ -200,6 +210,8 @@ struct Laying {
     joined: [bool; 2],
     /// A file-backed kerb mask that wasn't resident when we drew the lines.
     pending_area: Option<u64>,
+    /// The log ended too soon to tell its cycle lanes.
+    early: bool,
     /// Metres paved at least, for paint the car could reach.
     width: Widths,
     strokes: Vec<Stroke>,
@@ -401,6 +413,7 @@ impl Laid {
             let band = self.survey(log, span, k, from);
             self.bands.push(band);
         }
+        let loaded = all_poses!(log, route => route[span.last].meters());
         for i in 0..self.bands.len() {
             let k = self.bands[i].index;
             let joined = [k > ends[0], k < ends[1]];
@@ -409,8 +422,9 @@ impl Laid {
             if let Some(l) = previous {
                 // A read may still be queued behind other blocks. Request
                 // it again without making a paused scene spin while waiting.
-                let Some(offset) = l.pending_area else { continue };
-                if log.raster_cache.get_or_want(offset, |_| ()).is_none() { continue; }
+                let arrived = l.pending_area.is_some_and(|offset| log.raster_cache.get_or_want(offset, |_| ()).is_some());
+                let longer = l.early && loaded >= self.bands[i].origin.meters + KNOWN;
+                if !arrived && !longer { continue; }
             }
             if (0..2).any(|s| joined[s] && self.band(sides[s]).is_none()) {
                 continue;
@@ -505,7 +519,7 @@ impl Laid {
                 if (at - edge).abs() > 0.8 { return None; }
                 let n = curve[i];
                 let d = parallel(&band.fit, &other.fit, r, &n)?;
-                if d.abs() < PAIR { return None; }
+                if d.abs() < STEADY { return None; }
                 // Keep the edge nearest the driven path. When both ends
                 // agree on the displacement this corrects the whole band.
                 let off = |p| band.track.locate(to_plane(&band.origin, p)).off;
@@ -586,22 +600,25 @@ impl Laid {
         let area = area.then_some(&self.scratch[..]);
         let mut width = kerb::NARROW;
         if let Some(area) = area { band.reach(&curves, area, &mut width); }
-        let dashes = area.filter(|_| self.rules.yellow_cycle_lanes && !motorway).map(|_| {
-            // However long the car stood somewhere.
-            let packets = &log.points.packets;
-            let end = band.origin.meters + HINDSIGHT;
-            ShortDashes::new(&log.points, all_poses!(log, route => {
-                let run = &route[..=band.from.poses[1]];
-                (0..(KNOWN / EVERY) as i32).map_while(|i| {
-                    let at = run.partition_point(|p| p.meters() < end - f64::from(i) * EVERY);
-                    packets.index_at(run[at.min(run.len() - 1)].time()).filter(|_| at > 0)
-                }).collect::<Vec<_>>()
-            }).into_iter())
+        let here = band.origin.meters;
+        let mut early = false;
+        // Behind and ahead on their own: a cycle lane starts and ends.
+        let dashes = area.filter(|_| self.rules.yellow_cycle_lanes && !motorway).zip(self.span).map(|(_, span)| {
+            all_poses!(log, route => {
+                let run = &route[span.first..=span.last];
+                early = run[run.len() - 1].meters() < here + KNOWN;
+                [here - KNOWN..here + HINDSIGHT, here - HINDSIGHT..here + KNOWN].map(|stretch| {
+                    // However long the car stood somewhere.
+                    let marks = (0..((stretch.end - stretch.start) / EVERY) as i32).map(|i| stretch.start + f64::from(i) * EVERY);
+                    let at = marks.map(|m| run.partition_point(|p| p.meters() < m)).filter(|&i| i > 0 && i < run.len());
+                    ShortDashes::new(&log.points, at.filter_map(|i| log.points.packets.index_at(run[i].time())))
+                })
+            })
         });
-        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref() };
+        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]) };
         let mut strokes = paint(&curves, &setting);
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, width, strokes, stripes, doubtful }
+        Laying { joined, pending_area, early, width, strokes, stripes, doubtful }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -941,6 +958,11 @@ mod tests {
         assert_eq!(parallel(&one, &other(0.25, false), &r, &n), None);
         assert_eq!(parallel(&one, &other(0., true), &r, &n), None);
         assert_eq!(parallel(&two, &other(0., false), &r, &n), None);
+        // Closer, being each other's nearest is enough.
+        let near = Fitted::new(vec![line(0.6, 0.05, true)]);
+        assert!((parallel(&one, &near, &r, &n).unwrap() - 0.6).abs() < 0.02);
+        let double = Fitted::new(vec![line(0., 0., false), line(0.6, 0., false)]);
+        assert_eq!(parallel(&double, &near, &r, &n), None);
     }
 
     #[test]

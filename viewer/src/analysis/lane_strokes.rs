@@ -33,8 +33,8 @@ pub struct Setting<'a> {
     pub meters: f64,
     /// The kerb raster (channel 107) of the fit's own scan.
     pub area: Option<&'a [u8]>,
-    /// The lines around that were seen in short dashes.
-    pub dashes: Option<&'a ShortDashes>,
+    /// The lines seen in short dashes, on any stretch around.
+    pub dashes: &'a [ShortDashes],
 }
 
 #[derive(Clone, Copy)]
@@ -134,7 +134,7 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
 /// Vote only where this band draws paint. The rest of a curve can
 /// extend past the kerb raster or across a completely different street.
 fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
-    let (Some(area), Some(dashes)) = (set.area, set.dashes) else { return vec![false; curves.len()] };
+    let Some(area) = set.area.filter(|_| !set.dashes.is_empty()) else { return vec![false; curves.len()] };
     let mut segments = vec![];
     let ranges: Vec<_> = curves.iter().map(|c| {
         let start = segments.len();
@@ -146,8 +146,8 @@ fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<bool> {
     let flags = fitted_cycle_lanes(&segments, area);
     ranges.into_iter().map(|range| {
         let (own, line) = (&flags[range.clone()], &segments[range]);
-        own.len() >= 3 && own.iter().filter(|&&f| f != 0).count() * 2 > own.len()
-            && dashes.at(-line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64)
+        let left = || -line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64;
+        own.len() >= 3 && own.iter().filter(|&&f| f != 0).count() * 2 > own.len() && set.dashes.iter().any(|d| d.at(left()))
     }).collect()
 }
 
@@ -162,7 +162,7 @@ mod tests {
     }
 
     fn set(meters: f64) -> Setting<'static> {
-        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: None }
+        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[] }
     }
 
     /// Paint start and end along the road, in ground coordinates.
@@ -228,8 +228,8 @@ mod tests {
                 points.packets.stage(PointGroup { kind, color: 1, start, len: 60 }).unwrap();
             }
             points.packets.commit(0., ());
-            let dashes = ShortDashes::new(&points, 0..1);
-            assert_eq!(bike_runs(&curves, &Setting { dashes: Some(&dashes), ..setting }), bikes);
+            let dashes = [ShortDashes::new(&points, 0..1)];
+            assert_eq!(bike_runs(&curves, &Setting { dashes: &dashes, ..setting }), bikes);
         }
     }
 

@@ -50,6 +50,12 @@ impl Fitted {
         None
     }
 
+    /// The visible line closest to `p`, whatever its look.
+    #[cfg(any(feature = "native", target_arch = "wasm32"))]
+    pub(crate) fn nearest(&self, p: [f64; 2], dir: [f64; 2], reach: f64) -> Option<f64> {
+        self.field.nearest(p, dir, reach).filter(|&(_, k)| self.alphas[k] >= 0.5).map(|(d, _)| d)
+    }
+
     /// Sideways shift onto the matching line and that line's opacity.
     pub fn at(&self, p: [f64; 2], dir: [f64; 2], reach: f64) -> Option<(f64, f64)> {
         self.field.at(p, dir, reach).map(|(d, k)| (d, self.alphas[k]))
