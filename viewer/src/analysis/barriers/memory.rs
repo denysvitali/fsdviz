@@ -57,11 +57,34 @@ pub struct Evidence {
     /// Per cell the total weight and the part that saw no road.
     pub cells: Vec<[f32; 2]>,
     pub returns: Vec<Return>,
+    /// Vehicles seen standing.
+    parked: Vec<Parked>,
+}
+
+/// Metres from the corner, the direction it faces and half its size.
+#[derive(Clone, Copy)]
+struct Parked {
+    centre: Vec2,
+    axis: Vec2,
+    half: Vec2,
+}
+
+/// Marks the cells of a box.
+fn stamp(cells: &mut [u8], b: Parked, value: u8) {
+    let reach = b.half.length();
+    let span = |v: f32| (((v - reach) / CELL).clamp(0., SIZE as f32) as usize, ((v + reach) / CELL + 1.).clamp(0., SIZE as f32) as usize);
+    let ((x0, x1), (y0, y1)) = (span(b.centre.x), span(b.centre.y));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let d = (Vec2::new(x as f32, y as f32) + 0.5) * CELL - b.centre;
+            if d.dot(b.axis).abs() <= b.half.x && d.perp_dot(b.axis).abs() <= b.half.y { cells[y * SIZE + x] = value; }
+        }
+    }
 }
 
 impl Default for Evidence {
     fn default() -> Self {
-        Self { corner: [0; 2], cells: vec![[0.; 2]; SIZE * SIZE], returns: vec![] }
+        Self { corner: [0; 2], cells: vec![[0.; 2]; SIZE * SIZE], returns: vec![], parked: vec![] }
     }
 }
 
@@ -72,6 +95,7 @@ impl Evidence {
             .map(|v| (v / f64::from(CELL)).floor() as i32 - SIZE as i32 / 2);
         self.cells.fill([0.; 2]);
         self.returns.clear();
+        self.parked.clear();
     }
 
     /// The pose and its forward direction in metres from the corner.
@@ -94,6 +118,19 @@ impl Evidence {
         }
         let offset = Vec2::new(dx as f32, dy as f32) * CELL;
         self.returns.extend(other.returns.iter().map(|r| Return { at: r.at + offset, ..*r }));
+        self.parked.extend(other.parked.iter().map(|p| Parked { centre: p.centre + offset, ..*p }));
+    }
+
+    /// Drops the returns off vehicles seen standing there at any time, also
+    /// before they were tracked and after.
+    fn unpark(&mut self, covered: &mut Vec<u8>) {
+        covered.clear();
+        covered.resize(SIZE * SIZE, 0);
+        for &p in &self.parked { stamp(covered, p, 1); }
+        self.returns.retain(|r| {
+            let c = r.at / CELL;
+            c.min_element() < 0. || c.max_element() >= SIZE as f32 || covered[c.y as usize * SIZE + c.x as usize] == 0
+        });
     }
 
     /// One drivable area scan. `area` is 0 on the road and 240 off it.
@@ -103,24 +140,16 @@ impl Evidence {
         let left = Vec2::new(ahead.y, -ahead.x);
         covered.clear();
         covered.resize(SIZE * SIZE, 0);
-        let mut stamp = |centre: Vec2, axis: Vec2, half: Vec2, value: u8| {
-            let reach = half.length();
-            let cells = |v: f32| (v / CELL).clamp(0., SIZE as f32) as usize;
-            for y in cells(centre.y - reach)..cells(centre.y + reach + CELL) {
-                for x in cells(centre.x - reach)..cells(centre.x + reach + CELL) {
-                    let d = (Vec2::new(x as f32, y as f32) + 0.5) * CELL - centre;
-                    if d.dot(axis).abs() <= half.x && d.perp_dot(axis).abs() <= half.y { covered[y * SIZE + x] = value; }
-                }
-            }
-        };
         for (t, moving) in tracks {
             if t.length > 25. || t.width > 10. { continue; }
             let (sin, cos) = t.yaw.sin_cos();
             let axis = ahead * cos - left * sin;
-            stamp(car + ahead * t.x + left * t.y, axis, Vec2::new(t.length, t.width) * 0.5 + 0.3, if *moving { 2 } else { 1 });
+            let area = Parked { centre: car + ahead * t.x + left * t.y, axis, half: Vec2::new(t.length, t.width) * 0.5 + 0.3 };
+            stamp(covered, area, if *moving { 2 } else { 1 });
+            if !moving && t.length > 1.5 && !self.parked.iter().any(|p| p.centre.distance_squared(area.centre) < 0.1) { self.parked.push(area); }
         }
         let [half, rear, front] = BODY;
-        stamp(car + ahead * (front - rear) * 0.5, ahead, Vec2::new((front + rear) * 0.5, half), 3);
+        stamp(covered, Parked { centre: car + ahead * (front - rear) * 0.5, axis: ahead, half: Vec2::new((front + rear) * 0.5, half) }, 3);
 
         let first = |v: f32| ((v - REACH) / CELL).clamp(0., SIZE as f32) as usize;
         let last = |v: f32| ((v + REACH) / CELL).clamp(0., SIZE as f32) as usize;
@@ -178,15 +207,6 @@ pub struct Roadside {
     pub outline: Outline,
     /// Seconds: when it starts to replace the one before.
     since: f64,
-}
-
-#[cfg(test)]
-impl Roadside {
-    /// Given lines around a car at the origin.
-    pub fn sketch(lines: Vec<Vec<super::outline::Lip>>) -> Self {
-        let origin = PoseSample { heading: std::f64::consts::FRAC_PI_2, ..Default::default() };
-        Self { origin, outline: Outline { lines, known: vec![0; SIZE * SIZE], ..Default::default() }, since: 0. }
-    }
 }
 
 struct Stretch {
@@ -331,6 +351,7 @@ impl Memory {
         let sum = self.sum.get_or_insert_with(Evidence::default);
         sum.clear(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
+        sum.unpark(&mut self.covered);
         let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
         let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
         self.shown.swap(0, 1);
@@ -627,6 +648,90 @@ pub(crate) mod tests {
         let mut alone = Memory::default();
         alone.follow(&later(&log, 10.2), 17.);
         assert!(known(&whole, 17.).1.outline.lines != known(&alone, 17.).1.outline.lines);
+    }
+
+    #[test]
+    fn without_returns_the_edge_is_left_to_the_map() {
+        let mut log = Hairpin { seed: 2 }.drive();
+        log.edges = Default::default();
+        let mut memory = Memory::default();
+        memory.follow(&log, 13.5);
+        let side = known(&memory, 13.5).1;
+        assert!(side.outline.faces.is_empty() && side.outline.lines.iter().flatten().count() > 100);
+        assert!(side.outline.lines.iter().flatten().all(|p| (p.sure, p.height, p.kerb) == (0., 0., 0.)));
+    }
+
+    #[test]
+    fn a_parked_car_leaves_no_returns_from_before_it_was_tracked() {
+        let whole = Hairpin { seed: 4 }.drive();
+        let mut log = later(&whole, 0.);
+        log.tracks = Default::default();
+        for i in (0..whole.tracks.len()).filter(|&i| whole.tracks.time(i) > 14.) {
+            for &t in whole.tracks.items(i) { log.tracks.stage(t).unwrap(); }
+            log.tracks.commit(whole.tracks.time(i), ());
+        }
+        let mut memory = Memory::default();
+        let mut off_cars = |t: f64| {
+            memory.follow(&log, t);
+            let sum = memory.sum.as_ref().unwrap();
+            let corner = Vec2::new(metres(sum.corner[0]) as f32, metres(sum.corner[1]) as f32);
+            sum.returns.iter().map(|r| r.at + corner).filter(|p| (p.x - HALF - 1.9).abs() < 0.3 && ((20.2..24.2).contains(&p.y) || (26.2..30.2).contains(&p.y))).count()
+        };
+        assert!(off_cars(13.5) > 20);
+        assert_eq!(off_cars(17.), 0);
+    }
+
+    /// A straight edge with land to the east, 32 m in, and returns at it.
+    fn edge(heights: impl Fn(f32) -> Vec<f32>) -> Vec<Lip> {
+        let mut evidence = Evidence::default();
+        for (i, c) in evidence.cells.iter_mut().enumerate() {
+            *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
+        }
+        for k in 0..160 {
+            let y = 12. + k as f32 * 0.25;
+            evidence.returns.extend(heights(y).into_iter().map(|height| Return { at: Vec2::new(32., y), height, weight: 0.9 }));
+        }
+        let known = outline(&evidence);
+        assert_eq!(known.lines.len(), 1);
+        known.lines[0].iter().copied().filter(|p| p.at.y.abs() < 17.).collect()
+    }
+
+    #[test]
+    fn a_refuge_is_kerbed_and_a_speck_is_not_drawn() {
+        let island = |half: Vec2| {
+            let mut evidence = Evidence::default();
+            for (i, c) in evidence.cells.iter_mut().enumerate() {
+                let q = ((Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - 32.).abs() - half;
+                let outside = if q.max_element() < 0. { q.max_element() } else { q.max(Vec2::ZERO).length() };
+                *c = [1., (0.29 - outside * 0.8).clamp(0., 1.)];
+            }
+            for k in 0..400 {
+                let (s, c) = (k as f32 * std::f32::consts::TAU / 400.).sin_cos();
+                evidence.returns.push(Return { at: Vec2::splat(32.) + (Vec2::new(c, s) * 9.).clamp(-half, half), height: 0.1, weight: 0.9 });
+            }
+            outline(&evidence)
+        };
+        let refuge = island(Vec2::new(0.9, 2.5));
+        assert!(refuge.lines.len() == 1 && refuge.lines[0].iter().all(|p| p.sure > 0.9 && p.kerb > 0.9));
+        assert!(island(Vec2::new(0.35, 2.5)).lines.iter().flatten().all(|p| p.sure < 0.1 && p.kerb < 0.1));
+        // A large one is planted unless its own returns show a kerb.
+        assert!(island(Vec2::splat(4.)).lines[0].iter().any(|p| p.kerb > 0.9));
+    }
+
+    #[test]
+    fn a_wall_is_solid_and_people_in_front_of_a_kerb_are_not() {
+        let near = |p: &&Lip| p.at.y.abs() < 1.5;
+        let crowd = |y: f32| (28.5..35.5).contains(&y);
+        let wall = edge(|y| vec![if crowd(y) { 0.8 } else { 0.14 }; 2]);
+        assert!(wall.iter().filter(near).all(|p| (p.height - 0.8).abs() < 0.1 && p.kerb < 0.1));
+        let people = edge(|y| if crowd(y) { vec![0.14, 1.5] } else { vec![0.14; 2] });
+        assert!(people.iter().all(|p| p.height < 0.25), "{:?}", people.iter().map(|p| p.height).collect::<Vec<_>>());
+        // The pavement along a kerb goes on past a gap in the returns, but a
+        // few raised metres are none.
+        let gap = edge(|y| if (30.0..32.5).contains(&y) { vec![] } else { vec![0.14; 2] });
+        assert!(gap.iter().all(|p| p.kerb > 0.9));
+        let few = edge(|y| vec![if (30.0..34.0).contains(&y) { 0.14 } else { 0. }; 2]);
+        assert!(few.iter().all(|p| p.kerb < 0.1));
     }
 
     #[test]

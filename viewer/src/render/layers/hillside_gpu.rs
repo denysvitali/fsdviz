@@ -108,7 +108,7 @@ impl Ground {
     /// The remembered edges on the field's cells.
     fn edges(&self, side: &Roadside, pose: &PoseSample, place: Mat4) -> Vec<Edge> {
         let frame = packet_frame(&relative(Some(&side.origin), Some(pose)));
-        let map = verge::Placement { mask: verge::raster(&side.outline), banks: Rc::new([]), frame, opacity: 1. };
+        let map = verge::Placement { mask: verge::raster(&side.outline.lines, &side.outline.known), banks: Rc::new([]), frame, opacity: 1. };
         let rows = map.rows();
         let middle = place.inverse().transform_point3(frame.w_axis.truncate()).xy();
         let mut out = vec![];
@@ -119,7 +119,8 @@ impl Ground {
             let [u, v] = rows.map(|m| ((p.x * m[0] + p.z * m[1] + m[2]) * verge::SIZE as f32).floor());
             if [u, v].iter().any(|t| !(0. ..verge::SIZE as f32).contains(t)) { continue; }
             let [past, sure, height, _] = map.mask[v as usize * verge::SIZE + u as usize];
-            if sure < 110 { continue; }
+            // From half on returns support it (`verge::raster`).
+            if sure < 180 { continue; }
             out.push(Edge { cell, past: (f32::from(past) - 128.) * (rows[1][3] / 127.), height: f32::from(height) / 127. });
         }
         out

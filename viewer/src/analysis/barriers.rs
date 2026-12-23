@@ -136,10 +136,10 @@ pub const CAP: u32 = 0xcac5bc;
 /// The remembered faces, a point a metre, with the `low` kerbs where nothing
 /// else draws them. A face grows out of its kerb rather than appear at a
 /// threshold.
-pub fn walls(outline: &outline::Outline, low: bool) -> Vec<Vec<EdgePoint>> {
+pub fn walls<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) -> Vec<Vec<EdgePoint>> {
     let (lo, hi) = if low { (0.04, 0.1) } else { (0.25, 0.45) };
     let mut runs = vec![];
-    for line in outline.lines.iter().chain(&outline.faces) {
+    for line in lines {
         let points: Vec<_> = line.iter().step_by(2).chain(line.last().filter(|_| line.len().is_multiple_of(2))).map(|p| {
             let h = f64::from(p.height);
             EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) }

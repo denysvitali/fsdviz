@@ -98,7 +98,7 @@ mise exec -- npm run capture -- --help
 mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --full --auto 23 26.079
 ```
 
-- `--view` — camera (default `Car`). `--phone` — portrait, at 2× unless `--scale=1` asks for a quick draft. `--full` — full detail. `--auto` — automatic graphics API. `--idle` — play until Car mode's overlays fade (`ui/chrome.rs`).
+- `--view` — camera (default `Car`). `--zoom=4` scrolls it out, in Car mode after every seek. `--phone` — portrait, at 2× unless `--scale=1` asks for a quick draft. `--full` — full detail. `--auto` — automatic graphics API. `--idle` — play until Car mode's overlays fade (`ui/chrome.rs`).
 - Compare the same timestamps in **3D map** (default), `--hybrid` and `--satellite` with separate output directories.
 - `--google` takes a key from the environment variable `FSDVIZ_GOOGLE_TILES_KEY`. It waits for imagery and requires successful Google Maps satellite tiles. Any SWISSIMAGE or Esri imagery fails the run. Nearby frames can reuse tiles. With `--full`, check the Overture range count too. It should increase in mapped cities. Verify the buildings visually because the count includes directory reads.
 - Car mode keeps its top live detail (`?pin-detail`). Without it, slow SwiftShader frames drop resolution.

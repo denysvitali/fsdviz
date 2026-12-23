@@ -186,8 +186,10 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
         land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
         // The lawn or lot meets the back of the sidewalk in its shade.
-        land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(WALK, WALK + 0.7, d));
-        let walk = smoothstep(0.3, 0.6, kerbed) * (1.0 - smoothstep(WALK - aa, WALK + aa, d));
+        // Where the kerb ends it narrows away: a cut looks like a lost slab.
+        let width = WALK * smoothstep(0.05, 0.85, kerbed);
+        land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d));
+        let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, d));
         if (walk > 0.003) {
             land = mix(land, sidewalk(d, aa, s, world), walk);
             bare = max(bare, walk);

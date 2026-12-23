@@ -354,8 +354,10 @@ impl RasterLoader {
                 i += 1;
             }
         }
+        // A seek waits for all that the roadside remembers (barriers/memory.rs).
+        let most = if playing { 2 } else { 5 };
         for offset in targets {
-            if self.in_flight.len() >= 2 {
+            if self.in_flight.len() >= most {
                 break;
             }
             let Some(block) = crate::log::block::lookup(&log.blocks, offset) else { continue };

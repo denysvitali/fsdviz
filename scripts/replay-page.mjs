@@ -178,10 +178,15 @@ async function applyView(page, scene, o) {
   const camera = page.getByRole("button", { name: "Camera view", exact: true });
   if (await camera.isVisible()) await camera.click();
   await page.getByRole("button", { name: o.view, exact: true }).click();
+  await zoom(page, scene, o.zoom);
+}
+
+/** Scrolls the view out by `steps`, or in when negative. */
+export async function zoom(page, scene, steps) {
   const box = await scene.boundingBox();
-  for (let i = 0; i < Math.abs(o.zoom); i++) {
+  for (let i = 0; i < Math.abs(steps); i++) {
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.wheel(0, Math.sign(o.zoom) * 200);
+    await page.mouse.wheel(0, Math.sign(steps) * 200);
     await page.waitForTimeout(100);
   }
   await page.mouse.move(0, 0);

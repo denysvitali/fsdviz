@@ -2,8 +2,8 @@
 //! the ground and plant layers: signed distance past the edge of the road,
 //! confidence, height and whether it is a raised kerb. Texels lie on fixed cells of the pose plane, so a
 //! new scan changes only what it taught.
-use crate::analysis::barriers::memory::{Roadside, CELL, SIZE as CELLS};
-use crate::analysis::barriers::outline::{Lip, Outline};
+use crate::analysis::barriers::memory::{CELL, SIZE as CELLS};
+use crate::analysis::barriers::outline::Lip;
 use glam::{Mat4, Vec2};
 use std::rc::Rc;
 
@@ -88,9 +88,9 @@ impl Bank {
     }
 }
 
-pub fn banks(side: &Roadside) -> Rc<[Bank]> {
+pub fn banks<'a>(lines: impl Iterator<Item = &'a Vec<Lip>>) -> Rc<[Bank]> {
     let mut banks = vec![];
-    for line in side.outline.lines.iter().chain(&side.outline.faces) {
+    for line in lines {
         let mut along = 0.;
         let mut previous = None;
         for pair in line.windows(2) {
@@ -110,8 +110,9 @@ pub fn banks(side: &Roadside) -> Rc<[Bank]> {
 }
 
 /// Distance, confidence, height and kerb in each cell, from the nearest piece
-/// of the outline. Further than `RADIUS` from any, just road or land.
-pub fn raster(outline: &Outline) -> Mask {
+/// of the outline. Confidence is up to a half where the drivable area alone
+/// tells road from land, the rest comes with the returns at that piece.
+pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
     struct Piece {
         a: Lip,
         b: Lip,
@@ -122,7 +123,7 @@ pub fn raster(outline: &Outline) -> Mask {
         out: [Vec2; 2],
     }
     let mut pieces = vec![];
-    for line in &outline.lines {
+    for line in lines {
         let n = line.len();
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
         let looped = line[0].at == line[n - 1].at;
@@ -142,7 +143,7 @@ pub fn raster(outline: &Outline) -> Mask {
     };
     // Seed the cells along each piece, then sweep the nearest one outwards.
     const NONE: u32 = u32::MAX;
-    let mut nearest = vec![(RADIUS * RADIUS, NONE); SIZE * SIZE];
+    let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
     let offer = |cell: &mut (f32, u32), i: usize, k: u32| {
         if k == NONE || cell.1 == k { return; }
         let d = project(&pieces[k as usize], centre(i)).1.length_squared();
@@ -169,16 +170,21 @@ pub fn raster(outline: &Outline) -> Mask {
         for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
         for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
     }
-    outline.known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
-        let sure = f32::from(known.unsigned_abs()) * (255. / 127.);
-        if k == NONE { return [if known < 0 { 1 } else { 255 }, sure as u8, 0, 0]; }
+    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
+        let seen = f32::from(known.unsigned_abs()) / 127.;
+        if k == NONE { return [if known < 0 { 1 } else { 255 }, (seen * 127.) as u8, 0, 0]; }
         let p = &pieces[k as usize];
         let (t, delta) = project(p, centre(i));
-        let (mix, d) = (|a: f32, b: f32| a + (b - a) * t, d2.sqrt());
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let d = d2.sqrt().min(RADIUS);
         let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
-        // Doubt about the edge itself wanes with the distance from it.
-        let clear = mix(p.a.sure, p.b.sure).max((d - 1.5) / (RADIUS - 1.5));
-        [(128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8, (sure * clear.min(1.)) as u8, (mix(p.a.height, p.b.height) * 127.).round() as u8, (mix(p.a.kerb, p.b.kerb) * 255.) as u8]
+        let near = |v: f32| if d < RADIUS { v } else { 0. };
+        [
+            (128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8,
+            (seen * (0.5 + 0.5 * mix(p.a.sure, p.b.sure)) * 255.) as u8,
+            near(mix(p.a.height, p.b.height) * 127.).round() as u8,
+            near(mix(p.a.kerb, p.b.kerb) * 255.) as u8,
+        ]
     }).collect()
 }
 
@@ -207,12 +213,12 @@ mod tests {
             lip(6. - 5. * c, -3. - 5. * s, 0.14)
         }));
         line.push(lip(11., 9., 0.14));
-        let known = (0..SIZE * SIZE).map(|i| {
+        let known: Vec<_> = (0..SIZE * SIZE).map(|i| {
             let p = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
             let island = (p.x - 6.).abs() < 5. && p.y > -3. || p.distance(Vec2::new(6., -3.)) < 5.;
             if p.y > 9. { 0 } else if island { 127 } else { -127 }
         }).collect();
-        let map = raster(&Outline { lines: vec![line], known, ..Default::default() });
+        let map = raster(&[line], &known);
         for (x, z) in [(0., 0.), (12., 0.), (6., -9.)] {
             let (d, sure, h) = sample(&map, x, z);
             assert!((d + 1.).abs() < 0.2 && sure == 255 && h == 18, "{x} {z}: {d} {sure} {h}");
@@ -225,15 +231,15 @@ mod tests {
     #[test]
     fn planting_needs_an_extended_green_strip_on_the_far_side_of_a_high_face() {
         // Heading south the land is on the west.
-        let side = |height| Roadside::sketch(vec![(-6..=6).map(|z| lip(4., z as f32, height)).collect()]);
+        let side = |height| vec![(-6..=6).map(|z| lip(4., z as f32, height)).collect::<Vec<_>>()];
         let frame = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let placement = Placement { mask: raster(&Outline::default()), banks: banks(&side(1.)), frame, opacity: 1. };
+        let placement = Placement { mask: raster(&[], &[]), banks: banks(side(1.).iter()), frame, opacity: 1. };
         let mut planted = vec![];
         placement.plant(&mut planted, |_, p| p.y < -3. || p.x.abs() < 1.);
         assert!(planted.is_empty());
         placement.plant(&mut planted, |c, p| c.y > -4. && p.y > -3. && p.x > 1.);
         assert_eq!(planted.len(), 5);
-        assert!(banks(&side(0.14)).is_empty());
+        assert!(banks(side(0.14).iter()).is_empty());
     }
 
     #[test]
@@ -241,7 +247,7 @@ mod tests {
         let from = test_pose(0., 40., 7., std::f64::consts::FRAC_PI_2, false);
         let car = test_pose(0., 43., 3., 0.4, false);
         let frame = super::super::packet_frame(&crate::analysis::pose::relative(Some(&from), Some(&car)));
-        let placement = Placement { mask: raster(&Outline::default()), banks: Rc::new([]), frame, opacity: 0.4 };
+        let placement = Placement { mask: raster(&[], &[]), banks: Rc::new([]), frame, opacity: 0.4 };
         let [u, v] = placement.rows();
         // The car itself, three metres east and four south of the origin.
         let p = Vec4::new(0., 0., 1., 0.);

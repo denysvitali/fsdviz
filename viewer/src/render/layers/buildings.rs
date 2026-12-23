@@ -751,6 +751,16 @@ impl SceneLayer for RealBuildings {
         }
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
+        // For the walls the car measures (barriers.rs).
+        let mut facades = vec![];
+        for t in self.tiles.iter().filter(|_| drawn) {
+            let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) else { continue };
+            let Some(to_plane) = to_local.inverse() else { continue };
+            let mut near = vec![];
+            plan.near(to_local.apply(car).map(|v| v as f32), 40., |id| if !near.contains(&id) { near.push(id); });
+            facades.extend(near.into_iter().filter_map(|id| t.fit.outline(plan, id)).map(|ring| ring.map(|p| to_plane.apply(p.map(f64::from))).collect::<Vec<_>>()));
+        }
+        r.facades.set(facades);
 
         // The 3D map's buildings are other meshes than Satellite's.
         let mapped = r.display_mode.uses_map();

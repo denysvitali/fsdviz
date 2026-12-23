@@ -19,12 +19,19 @@ const SHORTEST: f32 = 5.;
 /// The nearest count most, or a second row behind makes the line jump.
 const ASIDE: f32 = 0.9;
 const BLUR: f32 = 0.35;
-/// A face runs on for at least this long, metres.
-const FACE: f32 = 4.;
+/// A face runs on for at least this long, metres, and so does a kerb.
+pub const FACE: f32 = 4.;
+const KERB: f32 = 8.;
+/// A kerbed island is at least this large, square metres, and this wide.
+const ISLAND: [f32; 2] = [2.5, 0.9];
+/// Up to this size it is a refuge: paved, with a kerb all around.
+const REFUGE: f32 = 30.;
 /// One set back from the edge must be this high, and is at most this far.
 /// Lower things on a verge are mostly plants and posts.
 const HIGH: f32 = 1.;
 const BACK: f32 = 2.6;
+/// Returns off the kerb and the ground behind it are lower than this.
+const LOW: f32 = 0.3;
 /// Returns stop at this height: whatever is taller reads the same.
 const CEILING: f32 = 1.5;
 /// Where most of a face reaches the ceiling, only a lower bound is known.
@@ -41,7 +48,7 @@ pub struct Lip {
     /// Whether this is a raised kerb, 0..1: neither flat ground nor the foot
     /// or the end of a wall.
     pub kerb: f32,
-    /// How well the edge is known here, 0..1.
+    /// How well the edge is known here, 0..1: seen clearly, and with returns.
     pub sure: f32,
 }
 
@@ -267,6 +274,31 @@ fn normals(line: &[Vec2], looped: bool) -> Vec<Vec2> {
     (0..n).map(|i| (line[beside(n, looped, i, 1)] - line[beside(n, looped, i, -1)]).normalize_or_zero().perp()).collect()
 }
 
+/// The lowest value within `length` metres around each point, or the highest,
+/// after one another: `[f32::min, f32::max]` removes shorter peaks.
+fn sustained(values: &mut [f32], looped: bool, length: f32, picks: [fn(f32, f32) -> f32; 2]) {
+    let reach = (length / STEP * 0.5) as isize;
+    for pick in picks {
+        let old = values.to_vec();
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = (-reach..=reach).map(|k| old[beside(old.len(), looped, i, k)]).fold(old[i], pick);
+        }
+    }
+}
+
+/// Draws `line` tight where little holds it: as smooth as a mapped road.
+fn relax(line: &mut [Vec2], looped: bool, held: impl Fn(usize) -> f32) {
+    let (n, seen) = (line.len(), line.to_vec());
+    for _ in 0..24 {
+        let old = line.to_vec();
+        for (i, p) in line.iter_mut().enumerate() {
+            if !looped && (i == 0 || i + 1 == n) { continue; }
+            let between = 0.5 * (old[beside(n, looped, i, -1)] + old[beside(n, looped, i, 1)]);
+            *p = between.lerp(seen[i], 0.03 + 0.4 * held(i).powi(2));
+        }
+    }
+}
+
 /// What rises along a line.
 struct Rise {
     /// 0 where there is no face.
@@ -281,7 +313,7 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     let mut own = vec![];
     let faces: Vec<_> = line.iter().zip(normal).map(|(&p, &out)| {
         let mut heights = Spread::over(-0.9, CEILING);
-        let (mut count, mut full) = (0., 0.);
+        let (mut count, mut full, mut low) = (0., 0., 0.);
         returns.near(p, 1., |r| {
             let d = r.at - p;
             let along = d.perp_dot(out).abs();
@@ -289,18 +321,19 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
                 // A sloping road tilts what is far away.
                 heights.add(r.height, r.weight * r.weight);
                 if r.height > CEILING - 0.02 { full += r.weight * r.weight; }
+                if r.height < LOW { low += r.weight * r.weight; }
                 if along < 0.45 { count += r.weight; }
             }
         });
         own.push(([], count));
-        ([heights.quantile(0.5), full / heights.weight.max(1e-6)], heights.weight.min(0.5))
+        ([heights.quantile(0.5), full / heights.weight.max(1e-6), low / heights.weight.max(1e-6)], heights.weight.min(0.5))
     }).collect();
     // What most of three metres either way agree on. One pillar in a kerb
     // must not pull up its neighbours.
     let middle: Vec<_> = (0..n).map(|i| {
         let (mut height, mut full) = (Spread::over(-0.9, CEILING), Spread::over(0., 1.));
         for s in (-6..=6).filter(|s| looped || (0..n as isize).contains(&(i as isize + s))) {
-            let ([h, f], w) = faces[beside(n, looped, i, s)];
+            let ([h, f, _], w) = faces[beside(n, looped, i, s)];
             height.add(h, w);
             full.add(f, w);
         }
@@ -313,22 +346,49 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     let mut out: Vec<_> = (0..n).map(|i| {
         let [height, full] = heights[i].0;
         let there = step(own[i].1, 0.3, 1.) * step(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4);
-        there * (height.max(0.) + TALLER * step(full, 0.3, 0.6))
+        there * (height.max(0.) + TALLER * step(full, 0.3, 0.6) * step(height, 1., 1.3))
     }).collect();
-    // A post, a sign or a bin is no wall: lower what stands out for less
-    // than `FACE` to its surroundings.
-    let reach = (FACE / STEP * 0.5) as isize;
-    for pick in [f32::min, f32::max] {
-        let old = out.clone();
-        for (i, h) in out.iter_mut().enumerate() {
-            *h = (-reach..=reach).map(|k| old[beside(n, looped, i, k)]).fold(old[i], pick);
-        }
+    // A post, a sign or a bin is no wall.
+    sustained(&mut out, looped, FACE, [f32::min, f32::max]);
+    // What stands on a kerb shows the kerb too: a rail, a fence, people. A
+    // wall is the edge itself: at most a sixth of its returns are low. Judge
+    // each high part as a whole, with the gaps of up to two metres in it.
+    let mut high: Vec<_> = faces.iter().map(|(v, _)| if v[0] > LOW { 1. } else { 0. }).collect();
+    sustained(&mut high, looped, 2., [f32::max, f32::min]);
+    let mut solid = vec![1_f32; n];
+    let mut i = 0;
+    for part in high.chunk_by(|a, b| a == b) {
+        let range = i..i + part.len();
+        i = range.end;
+        if part[0] == 0. { continue; }
+        let (low, all) = faces[range.clone()].iter().fold((0., 0.), |(low, all), (v, w)| (low + v[2] * w, all + w));
+        solid[range].fill(1. - step(low / all.max(1e-6), 0.16, 0.24));
     }
+    // Its height was smoothed past either end.
+    sustained(&mut solid, looped, 3., [f32::min, |v, _| v]);
+    for (h, solid) in out.iter_mut().zip(&solid) { *h *= solid; }
     // A kerb is continuous: judge it by what is known a few metres around,
     // whether or not a wall is about to grow out of it.
-    out.into_iter().zip(&heights).zip(&usual).map(|((height, (seen, _)), (_, count))| {
-        Rise { height, kerb: step(*count, 0.2, 0.5) * step(seen[0], 0.04, 0.09) * (1. - step(seen[0], 0.25, 0.45)), count: *count }
-    }).collect()
+    let mut kerb: Vec<_> = heights.iter().zip(&usual).map(|((seen, _), (_, count))| {
+        step(*count, 0.2, 0.5) * step(seen[0], 0.04, 0.09) * (1. - step(seen[0], 0.25, 0.45))
+    }).collect();
+    sustained(&mut kerb, looped, FACE, [f32::max, f32::min]);
+    sustained(&mut kerb, looped, KERB, [f32::min, f32::max]);
+    // The pavement behind it narrows away over a few metres.
+    let kerb: Vec<_> = kerb.into_iter().map(|k| ([k], 1.)).collect();
+    let kerb = along(&kerb, looped, 5, 0.);
+    out.into_iter().zip(kerb).zip(&usual).map(|((height, ([kerb], _)), (_, count))| Rise { height, kerb, count: *count }).collect()
+}
+
+/// Square metres of land inside a loop, negative for a gap in the land.
+fn island(line: &[Vec2]) -> Option<f32> {
+    closed(line).then(|| 0.5 * line.windows(2).map(|w| (w[0] - line[0]).perp_dot(w[1] - line[0])).sum::<f32>())
+}
+
+/// Whether a loop is too small or thin to be an island, or a gap in one.
+fn speck(line: &[Vec2]) -> bool {
+    let around: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
+    island(line).is_some_and(|area| area.abs() < ISLAND[0] || 4. * area.abs() < ISLAND[1] * around)
 }
 
 /// Moves a boundary onto the lip its returns show. Second, a high face that
@@ -337,6 +397,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let looped = closed(&line);
     let clear: Vec<_> = line.iter().zip(normals(&line, looped)).map(|(&p, out)| ([sure(p, out)], 1.)).collect();
     let clear = along(&clear, looped, 5, 0.);
+    let mut held = vec![];
     // Twice: the first fit can turn the line a little.
     for _ in 0..2 {
         let normal = normals(&line, looped);
@@ -352,14 +413,21 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
         }).collect();
         for ((p, out), ([shift], _)) in line.iter_mut().zip(&normal).zip(along(&shifts, looped, 8, 1.)) { *p += *out * shift; }
         blend(&mut line, 1);
+        held = along(&shifts, looped, 8, 0.).into_iter().map(|(_, count)| step(count, 0.15, 0.5)).collect();
     }
+    relax(&mut line, looped, |i| held[i]);
+    // Without returns the drivable area is a guess, however crisp. The map's
+    // edge is better, and the way over to it takes a few metres.
+    let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([c[0] * h], 1.)).collect();
+    let clear = along(&clear, looped, 8, 0.);
     let normal = normals(&line, looped);
     let centre = SIZE as f32 * CELL * 0.5;
     let kerb = rise(&line, &normal, looped, returns);
+    let refuge = island(&line).is_some_and(|area| (0. ..REFUGE).contains(&area));
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
         .map(|((k, p), ([sure], _))| {
             let clear = step(*sure, 0.1, 0.4);
-            Lip { at: p - centre, height: k.height * clear, kerb: k.kerb * clear, sure: *sure }
+            Lip { at: p - centre, height: k.height * clear, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure }
         }).collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
@@ -400,7 +468,8 @@ pub fn outline(evidence: &Evidence) -> Outline {
     };
     let (mut lines, mut faces) = (vec![], vec![]);
     for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
-        let [lip, face] = fit(line, &returns, sure);
+        let speck = speck(&line);
+        let [lip, face] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
         lines.push(lip);
         // Its stretches that stand. The rest of the line means nothing.
         faces.extend(face.chunk_by(|a, b| a.height > 0. && b.height > 0.).filter(|f| f.len() > 2).map(<[Lip]>::to_vec));

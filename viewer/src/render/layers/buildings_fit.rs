@@ -217,6 +217,15 @@ impl TileFit {
         self.tested.is_some()
     }
 
+    /// Where the outline of `part` stands at ground level, in tile metres.
+    pub fn outline(&self, plan: &Plan, part: u32) -> Option<impl Iterator<Item = [f32; 2]> + '_> {
+        let (stand, base) = (self.stands.get(&part), &plan.parts[part as usize]);
+        if base.min_height >= OVERHEAD || stand.is_some_and(|s| s.gone) { return None; }
+        let shift = stand.map_or(Vec2::ZERO, |s| s.shift);
+        let ring: Vec<_> = plan.points[plan.rings[base.rings.start].clone()].to_vec();
+        Some(ring.into_iter().map(move |[e, n]| [e + shift.x, n + shift.y]))
+    }
+
     /// After a seek: every wall as mapped, until tested again.
     pub fn restart(&mut self) {
         *self = Self { changed: true, ..Self::default() };

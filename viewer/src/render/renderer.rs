@@ -535,6 +535,8 @@ pub struct Renderer {
     /// The remembered roadside for the live ground: the last state and the
     /// one taking over.
     pub kerbs: [Option<crate::render::layers::barriers::verge::Placement>; 2],
+    /// From the buildings layer: what stands around the car.
+    pub facades: crate::render::layers::barriers::Facades,
     /// From the road layer, for the map's streets.
     pub pavement: Option<Pavement>,
     #[cfg(target_arch = "wasm32")]
@@ -633,6 +635,7 @@ impl Renderer {
             #[cfg(feature = "capture")]
             driven_path: None,
             kerbs: [None, None],
+            facades: Default::default(),
             street_light,
             hillside: Hillside::default(),
             lift,

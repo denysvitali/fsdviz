@@ -6,7 +6,8 @@
 pub(crate) mod verge;
 
 use crate::analysis::barriers::{BoxPart, EdgePoint};
-use crate::analysis::pose::Relative;
+use crate::analysis::barriers::outline::{Lip, FACE};
+use crate::analysis::pose::{PoseSample, Relative};
 use glam::{EulerRot, Mat4, Vec3};
 
 /// The scene transform of an edges packet seen from the playhead pose
@@ -70,6 +71,87 @@ fn rising(old: &[Vec<EdgePoint>], new: &[Vec<EdgePoint>]) -> Vec<Rising> {
     out
 }
 
+/// Outlines of the buildings near the car, east and north in the pose plane.
+#[derive(Default)]
+pub struct Facades {
+    outlines: Vec<Vec<[f64; 2]>>,
+    /// Bumps when one arrives, leaves or moves.
+    version: u32,
+}
+
+/// The map and the poses mostly agree to within this, metres. A high face
+/// closer to a mapped front, and along it, is that front. So is anything at
+/// its foot. Two or three metres off stand real garden walls.
+const FRONT: f64 = 1.6;
+const FOOT: f64 = 0.7;
+/// From this height a face can be a building's.
+const FRONT_HEIGHT: f32 = 1.2;
+
+impl Facades {
+    pub fn set(&mut self, outlines: Vec<Vec<[f64; 2]>>) {
+        let same = |a: &[[f64; 2]], b: &[[f64; 2]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 0.3);
+        if self.outlines.len() == outlines.len() && self.outlines.iter().zip(&outlines).all(|(a, b)| same(a, b)) { return; }
+        self.outlines = outlines;
+        self.version += 1;
+    }
+
+    /// Whether a face of this height at `p` in direction `along` belongs to
+    /// a building.
+    fn claims(&self, p: [f64; 2], along: [f64; 2], height: f32) -> bool {
+        self.outlines.iter().any(|ring| {
+            let far = |k: usize| ring.iter().all(|q| q[k] < p[k] - FRONT) || ring.iter().all(|q| q[k] > p[k] + FRONT);
+            if far(0) || far(1) { return false; }
+            let mut inside = false;
+            let mut near = false;
+            for (i, &a) in ring.iter().enumerate() {
+                let b = ring[(i + 1) % ring.len()];
+                let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+                if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + ab[0] * ap[1] / ab[1] { inside = !inside; }
+                let length = ab[0].hypot(ab[1]).max(1e-6);
+                let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (length * length)).clamp(0., 1.);
+                let d = (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t);
+                let parallel = (ab[0] * along[0] + ab[1] * along[1]).abs() > 0.9 * length * along[0].hypot(along[1]);
+                near |= d < FOOT || d < FRONT && parallel && height > FRONT_HEIGHT;
+            }
+            inside || near
+        })
+    }
+
+    /// `lines` around `origin` without the faces that are a building's. The
+    /// road still ends there, and a kerb runs along if it does on both sides.
+    /// What is left of a wall between two fronts has to be as long as any
+    /// other.
+    fn tell(&self, lines: &[Vec<Lip>], origin: &PoseSample) -> Vec<Vec<Lip>> {
+        lines.iter().map(|line| {
+            let mut out = line.clone();
+            let last = line.len() - 1;
+            let mut taken = vec![false; line.len()];
+            for (i, p) in out.iter_mut().enumerate().filter(|(_, p)| p.height > 0.25) {
+                let along = line[(i + 3).min(last)].at - line[i.saturating_sub(3)].at;
+                if self.claims([origin.east + f64::from(p.at.x), origin.north - f64::from(p.at.y)], [along.x, -along.y].map(f64::from), p.height) {
+                    p.height = 0.;
+                    taken[i] = true;
+                }
+            }
+            for run in out.chunk_by_mut(|a, b| (a.height > 0.25) == (b.height > 0.25)) {
+                let length: f32 = run.windows(2).map(|w| w[0].at.distance(w[1].at)).sum();
+                if length < FACE { run.iter_mut().for_each(|p| p.height = p.height.min(0.15)); }
+            }
+            let mut i = 0;
+            for run in taken.chunk_by(|a, b| a == b) {
+                let (from, to) = (i, i + run.len());
+                i = to;
+                if !run[0] { continue; }
+                // The kerb gives way a few metres before a high face.
+                let beside = |r: std::ops::Range<usize>| line[r].iter().fold(0_f32, |k, p| k.max(p.kerb));
+                let kerb = beside(from.saturating_sub(12)..from).min(beside(to..(to + 12).min(line.len())));
+                for p in &mut out[from.saturating_sub(12)..(to + 12).min(line.len())] { p.kerb = p.kerb.max(kerb); }
+            }
+            out
+        }).collect()
+    }
+}
+
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub use gpu::Barriers;
 
@@ -97,11 +179,27 @@ mod gpu {
         Packet(usize),
     }
 
-    /// One state of the roadside as drawn.
+    /// One state of the roadside as drawn, told from the buildings.
     struct Side {
         of: Rc<Roadside>,
+        lines: Vec<Vec<Lip>>,
+        faces: Vec<Vec<Lip>>,
         mask: verge::Mask,
         banks: Rc<[verge::Bank]>,
+    }
+
+    impl Side {
+        fn new(of: &Rc<Roadside>, facades: &Facades) -> Self {
+            let [lines, faces] = [&of.outline.lines, &of.outline.faces].map(|l| facades.tell(l, &of.origin));
+            let (mask, banks) = (verge::raster(&lines, &of.outline.known), verge::banks(lines.iter().chain(&faces)));
+            Self { of: of.clone(), lines, faces, mask, banks }
+        }
+
+        /// Follows the buildings as they load. Mostly nothing changes.
+        fn retell(&mut self, facades: &Facades) {
+            let [lines, faces] = [&self.of.outline.lines, &self.of.outline.faces].map(|l| facades.tell(l, &self.of.origin));
+            if lines != self.lines || faces != self.faces { *self = Self::new(&self.of, facades); }
+        }
     }
 
     #[derive(Default)]
@@ -110,8 +208,9 @@ mod gpu {
         instances: Vec<Instance>,
         rails: Option<((Key, bool, bool), Vec<BoxPart>)>,
         sides: [Option<Side>; 2],
-        /// The state `walls` lead to, and whether they include low kerbs.
-        shown: Option<(Rc<Roadside>, bool)>,
+        /// The state `walls` lead to, whether they include low kerbs, and the
+        /// buildings they were told from.
+        shown: Option<(Rc<Roadside>, (bool, u32))>,
         walls: Vec<Rising>,
     }
 
@@ -164,34 +263,41 @@ mod gpu {
                 _ => { self.shown = None; return false }
             };
             let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
-            if ground {
-                // A state keeps its slot, and with it its texture on the GPU.
-                let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
-                let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
-                for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]).filter(|s| s.1 > 0.) {
-                    let i = slot(&self.sides, of).unwrap_or_else(|| {
-                        self.sides[free] = Some(Side { of: of.clone(), mask: verge::raster(&of.outline), banks: verge::banks(of) });
-                        free
-                    });
-                    free = 1 - i;
-                    let side = self.sides[i].as_ref().unwrap();
+            // Only a bare floor needs its kerbs drawn as well.
+            let key = (floor && !ground, r.facades.version);
+            if self.shown.as_ref().is_some_and(|(_, k)| k.1 != key.1) {
+                self.sides.iter_mut().flatten().for_each(|s| s.retell(&r.facades));
+            }
+            // A state keeps its slot, and with it its texture on the GPU.
+            let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
+            let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
+            for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
+                let i = slot(&self.sides, of).unwrap_or_else(|| {
+                    self.sides[free] = Some(Side::new(of, &r.facades));
+                    free
+                });
+                free = 1 - i;
+                let side = self.sides[i].as_ref().unwrap();
+                if ground && opacity > 0. {
                     r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(of), opacity });
                 }
             }
-            // Only a bare floor needs its kerbs drawn as well.
-            let low = floor && !ground;
-            if !self.shown.as_ref().is_some_and(|(of, on)| Rc::ptr_eq(of, &new) && *on == low) {
+            if !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {
+                let walls = |of: &Rc<Roadside>| {
+                    let side = self.sides[slot(&self.sides, of).unwrap()].as_ref().unwrap();
+                    walls(side.lines.iter().chain(&side.faces), key.0)
+                };
                 let before = old.as_ref().map_or(vec![], |(old, _)| {
                     let step = packet_frame(&relative(Some(&old.origin), Some(&new.origin)));
-                    let mut before = walls(&old.outline, low);
+                    let mut before = walls(old);
                     for p in before.iter_mut().flatten() {
                         let q = step.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
                         (p.x, p.z) = (q.x.into(), q.z.into());
                     }
                     before
                 });
-                self.walls = rising(&before, &walls(&new.outline, low));
-                self.shown = Some((new.clone(), low));
+                self.walls = rising(&before, &walls(&new));
+                self.shown = Some((new.clone(), key));
             }
             let u = f64::from(u);
             let now: Vec<Vec<_>> = self.walls.iter().map(|w| w.from.iter().zip(&w.to).map(|(a, b)| {
@@ -252,7 +358,7 @@ mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::pose::{pose_at, test_pose, PoseSample};
+    use crate::analysis::pose::{pose_at, test_pose};
     use crate::log::{model::Lists, ObsPoint};
 
     #[test]
@@ -267,6 +373,32 @@ mod tests {
         assert!(get(&route, 0.9).is_none() && get(&route, 2.5).is_none());
         route[25].gap = true;
         assert!(get(&route, 1.2).is_some() && get(&route, 1.5).is_none());
+    }
+
+    #[test]
+    fn a_house_front_is_no_wall_wherever_the_map_puts_it_within_reason() {
+        // A house 12 m long, its front 6 m east of the origin and facing it.
+        let mut facades = Facades::default();
+        facades.set(vec![vec![[6., -6.], [16., -6.], [16., 6.], [6., 6.]]]);
+        let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
+        let wall = |x: f32, height: f32, from: i32, to: i32| (from * 2..=to * 2).map(|y| Lip { at: glam::Vec2::new(x, y as f32 * 0.5), height, kerb: 0., sure: 1. }).collect::<Vec<_>>();
+        let left = |line: Vec<Lip>| facades.tell(&[line], &origin)[0].iter().filter(|p| p.height > 0.25).count();
+        for x in [4.5, 5.5, 6.5, 8.] { assert_eq!(left(wall(x, 2., -6, 6)), 0, "{x}"); }
+        // The kerb before and after the house runs on along it.
+        let mut street = wall(5.5, 2., -6, 6);
+        let end = |from, to| wall(5.5, 0.14, from, to).into_iter().map(|p| Lip { kerb: 1., ..p }).collect::<Vec<_>>();
+        street.splice(0..0, end(-12, -7));
+        assert!(facades.tell(&[street.clone()], &origin)[0][20..].iter().all(|p| p.kerb == 0. && p.sure == 1.));
+        street.extend(end(7, 12));
+        assert!(facades.tell(&[street], &origin)[0].iter().all(|p| p.kerb == 1.));
+        // A low garden wall before it stays, and so does a high one further
+        // off or past the corner of the house.
+        assert_eq!(left(wall(5., 0.8, -6, 6)), 25);
+        assert_eq!(left(wall(3.5, 2., -6, 6)), 25);
+        assert_eq!(left(wall(5.5, 2., -3, 20)), 25);
+        // One that runs up to the front ends at its foot.
+        let across = (-20..=12).map(|x| Lip { at: glam::Vec2::new(x as f32 * 0.5, 0.), height: 2., kerb: 0., sure: 1. }).collect();
+        assert_eq!(left(across), 31);
     }
 
     #[test]

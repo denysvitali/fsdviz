@@ -23,6 +23,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 
 - `cd viewer && mise exec -- cargo test --features native`, plus the clippy commands in `.github/workflows/site.yml`.
 - `mise exec -- npm run wasm && mise exec -- npm test && mise exec -- npm run build`.
+- The view people use most is the web replay on a phone: 3D map, Car camera. Check visual changes there first, zoomed out too: `scripts/replay-frames.mjs … --phone --scale=1 --full --auto [--zoom=4]` (docs/viewer.md).
 - Check real drives with `npm run capture -- <file> --streetview` for validation, and replay with `scripts/replay-frames.mjs` (docs/viewer.md). Keep exports private.
 - The wasm-bindgen versions in `mise.toml` and `viewer/Cargo.toml` must match.
 - `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are the car contract. After a breaking change raise `CONTRACT` in `scripts/car.mjs` (docs/car.md).
