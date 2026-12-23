@@ -43,6 +43,8 @@ pub struct Buildings {
     /// Ranges into `points`.
     pub rings: Vec<Range<usize>>,
     pub footprints: Vec<Footprint>,
+    /// Mapped filling stations. Overture's tiles come without.
+    pub fuel: Vec<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -408,9 +410,26 @@ impl<'a> Layer<'a> {
     }
 }
 
+/// The points of the `poi` layer that sell fuel, in tile units.
+fn fuel(tile: &[u8]) -> Result<Vec<[f32; 2]>> {
+    let mut out = vec![];
+    let Some(layer) = layer(tile, b"poi")? else { return Ok(out) };
+    for &f in &layer.features {
+        let (kind, tags, geom) = feature(f)?;
+        let mut sells = false;
+        layer.tags(tags, |key, value| sells |= key == b"class" && matches!(value, Value::Text(b"fuel")))?;
+        let mut at = Reader::packed(geom);
+        // One MoveTo: a command and two zigzag steps.
+        if let (true, 1, Some(_), Some(x), Some(y)) = (sells, kind, at.next(), at.next(), at.next()) {
+            out.push([x?, y?].map(|v| zigzag(v) as f32 * layer.scale));
+        }
+    }
+    Ok(out)
+}
+
 /// Decodes the `building` layer of a tile. A tile without it is empty.
 pub fn buildings(tile: &[u8]) -> Result<Buildings> {
-    let mut out = Buildings::default();
+    let mut out = Buildings { fuel: fuel(tile).unwrap_or_default(), ..Default::default() };
     let Some(layer) = layer(tile, LAYER)? else { return Ok(out) };
     for &f in &layer.features {
         let (kind, tags, geom) = feature(f)?;
@@ -653,6 +672,31 @@ mod tests {
         assert!(buildings(&synthetic(&[9, 0])).is_err());
         assert!(buildings(&synthetic(&[0])).is_err());
         assert_eq!(buildings(&[]).unwrap(), Buildings::default());
+    }
+
+    #[test]
+    fn finds_filling_stations_among_the_points() {
+        let point = |class: u64, at: [i64; 2]| {
+            let mut f = vec![];
+            field(&mut f, 2, &packed(&[0, class]));
+            varint(&mut f, 3 << 3);
+            varint(&mut f, 1);
+            field(&mut f, 4, &packed(&[9, zz(at[0]), zz(at[1])]));
+            f
+        };
+        let mut layer = vec![];
+        field(&mut layer, 1, b"poi");
+        for f in [point(0, [100, 200]), point(1, [300, 400])] { field(&mut layer, 2, &f); }
+        field(&mut layer, 3, b"class");
+        for class in [&b"shop"[..], b"fuel"] {
+            let mut v = vec![];
+            field(&mut v, 1, class);
+            field(&mut layer, 4, &v);
+        }
+        let mut tile = synthetic(&[]);
+        field(&mut tile, 3, &layer);
+        let b = buildings(&tile).unwrap();
+        assert_eq!((b.fuel, b.footprints.len()), (vec![[300. / 4096., 400. / 4096.]], 1));
     }
 
     #[test]

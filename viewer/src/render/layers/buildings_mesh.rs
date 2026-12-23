@@ -9,6 +9,7 @@
 //! `GeoFrame::enu_to_scene(tile.center())`.
 mod detail;
 pub mod map;
+mod open_roof;
 mod roof;
 mod style;
 
@@ -86,6 +87,13 @@ pub struct Part {
     pub max: [f32; 2],
 }
 
+impl Part {
+    /// Open on all sides: nothing at street level but its posts.
+    pub fn canopy(&self) -> bool {
+        self.design.usage == Use::Canopy
+    }
+}
+
 /// A tile's buildings, ready to mesh and to test against the road.
 #[derive(Clone, Debug)]
 pub struct Plan {
@@ -98,6 +106,8 @@ pub struct Plan {
     /// Centrelines in local metres.
     pub roads: Vec<crate::scenery::details::Road>,
     pub land: mvt::ground::Areas,
+    /// Filling stations, in tile units.
+    pub fuel: Vec<[f32; 2]>,
     /// Part indices per chunk, row-major from the north-west.
     pub chunks: Vec<Vec<u32>>,
     /// Chunk bounds, local metres (min, max).
@@ -176,6 +186,7 @@ impl Plan {
             streets,
             roads: ground,
             land,
+            fuel: b.fuel.clone(),
             tile,
             points: Vec::new(),
             rings: Vec::new(),
@@ -194,6 +205,7 @@ impl Plan {
                 plan.chunk_bounds.push(bounds(&corners));
             }
         }
+        let fuel: Vec<_> = b.fuel.iter().map(|p| frame.local(p[0], p[1])).collect();
         let mut ring: Vec<[f32; 2]> = Vec::new();
         for f in &b.footprints {
             let Some(outline) = f.rings.clone().next().and_then(|r| b.rings.get(r)).and_then(|r| b.points.get(r.clone())) else { continue };
@@ -261,6 +273,8 @@ impl Plan {
             // Both views use the same estimate when the source only
             // supplied its five-metre default, very near the camera height.
             part.height = style::height(&part, net as f32);
+            let rings: Vec<_> = plan.rings[start..].iter().map(|r| &plan.points[r.clone()]).collect();
+            open_roof::raise(&mut part, &rings, net as f32, &fuel);
             plan.parts.push(part);
         }
         plan.index();
@@ -457,6 +471,16 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
             continue;
         }
         let colour = facade(id, part.colour);
+        if part.canopy() {
+            let (vertices, indices, top) = (out.vertices.len(), out.indices.len(), detail::roof(id, part, colour));
+            open_roof::mesh(plan, id, (top.id >> 20, top.colour), true, earcut, out);
+            if out.vertices.len() > cap {
+                out.vertices.truncate(vertices);
+                out.indices.truncate(indices);
+                complete = false;
+            }
+            continue;
+        }
         let (lo, hi) = (part.min_height, part.height - roof.as_ref().map_or(0.0, |wings| wings[0].1));
         let wall_id = detail::wall_id(id, part);
         let top = detail::roof(id, part, colour);

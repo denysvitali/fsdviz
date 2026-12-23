@@ -127,7 +127,7 @@ impl Redraw {
         for plan in plans {
             let project = cell(model(plan.tile));
             self.painter.zones(&plan.land, project);
-            for part in plan.parts.iter().filter(|p| p.min_height < 3.) {
+            for part in plan.parts.iter().filter(|p| p.min_height < 3. || p.canopy()) {
                 let centre = project((Vec2::from(part.min) + Vec2::from(part.max)) * 0.5);
                 let reach = Vec2::from(part.min).distance(Vec2::from(part.max)) * (0.5 * land::SIZE as f32 / SPAN);
                 if centre.cmpgt(Vec2::splat(-reach)).all() && centre.cmplt(Vec2::splat(land::SIZE as f32 + reach)).all() {

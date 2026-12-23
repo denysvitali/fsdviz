@@ -232,7 +232,8 @@ impl Tile {
     /// streets and bridges in the same frame as the new footprints.
     fn upgrade(&mut self, bytes: &[u8]) -> Option<Plan> {
         self.detail = Detail::Settled;
-        let buildings = crate::scenery::mvt::overture::buildings(bytes).ok()?;
+        let mut buildings = crate::scenery::mvt::overture::buildings(bytes).ok()?;
+        if let Data::Planned(old) = &self.data { buildings.fuel.clone_from(&old.fuel); }
         let mut plan = Plan::new(self.id, &buildings);
         if plan.parts.is_empty() {
             return None;

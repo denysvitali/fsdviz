@@ -431,7 +431,7 @@ fn stands(field: &Field, plan: &Plan, tile: [f32; 2]) -> Vec<f32> {
     let mut lifts = vec![0.; plan.parts.len()];
     if field.lift.is_empty() { return lifts; }
     let reach = SPAN / 2.;
-    let ground = |p: &super::buildings_mesh::Part| p.min_height < 0.5;
+    let ground = |p: &super::buildings_mesh::Part| p.min_height < 0.5 || p.canopy();
     for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| ground(p)) {
         let (lo, hi) = ([0, 1].map(|k| part.min[k] + tile[k]), [0, 1].map(|k| part.max[k] + tile[k]));
         if lo.iter().any(|&v| v > reach) || hi.iter().any(|&v| v < -reach) { continue; }

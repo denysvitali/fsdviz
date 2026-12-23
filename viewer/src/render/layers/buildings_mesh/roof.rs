@@ -102,6 +102,12 @@ fn quad(p: &[Vec2]) -> Option<[Vec2; 4]> {
 
 /// Small irregular houses: the tightest box, if they nearly fill it.
 fn bounding(p: &[Vec2]) -> Option<[Vec2; 4]> {
+    tightest(p, 16.).filter(|b| b.0 >= 0.8).map(|b| b.1)
+}
+
+/// The tightest box around an outline that is at most `narrow` metres wide,
+/// from one end like [`Wing::quad`], and how much of it the outline fills.
+pub fn tightest(p: &[Vec2], narrow: f32) -> Option<(f32, [Vec2; 4])> {
     let mut best: Option<(f32, [Vec2; 4])> = None;
     for i in 0..p.len() {
         let Some(x) = (p[(i + 1) % p.len()] - p[i]).try_normalize() else { continue };
@@ -111,13 +117,13 @@ fn bounding(p: &[Vec2]) -> Option<[Vec2; 4]> {
             (lo, hi) = (lo.min(at), hi.max(at));
         }
         let size = hi - lo;
-        if best.is_none_or(|b| size.x * size.y < b.0) && size.min_element() <= 16. {
+        if best.is_none_or(|b| size.x * size.y < b.0) && size.min_element() <= narrow {
             best = Some((size.x * size.y, Rect { lo, hi }.quad(usize::from(size.y > size.x), x)));
         }
     }
     let (size, quad) = best?;
     let points: Vec<[f32; 2]> = p.iter().map(|&q| q.into()).collect();
-    (area(&points) as f32 >= 0.8 * size).then_some(quad)
+    Some((area(&points) as f32 / size, quad))
 }
 
 #[derive(Clone, Copy, Debug)]

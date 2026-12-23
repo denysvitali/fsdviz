@@ -19,6 +19,8 @@ pub enum Use {
     Apartments,
     Commercial,
     Industrial,
+    /// A roof without walls.
+    Canopy,
 }
 
 /// How far to trust a building's height.
@@ -87,6 +89,7 @@ impl<'a> Properties<'a> {
                     b"apartments" | b"hotel" | b"dormitory" => Use::Apartments,
                     b"office" | b"commercial" | b"retail" | b"supermarket" => Use::Commercial,
                     b"industrial" | b"warehouse" | b"hangar" | b"factory" => Use::Industrial,
+                    b"roof" | b"carport" => Use::Canopy,
                     _ => Use::Unknown,
                 };
             }
@@ -105,7 +108,7 @@ impl<'a> Properties<'a> {
                 Use::Commercial => 9.6,
                 Use::House => 7.6,
                 Use::Industrial => 6.5,
-                Use::Unknown => DEFAULT_HEIGHT,
+                Use::Unknown | Use::Canopy => DEFAULT_HEIGHT,
             }
         });
         (top.min(MAX_HEIGHT), base)
@@ -160,6 +163,15 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roofs_and_carports_have_no_walls() {
+        for (class, usage) in [(&b"roof"[..], Use::Canopy), (b"carport", Use::Canopy), (b"garage", Use::Unknown)] {
+            let mut p = Properties::default();
+            p.read(b"class", Value::Text(class));
+            assert_eq!(p.design.usage, usage);
+        }
+    }
 
     #[test]
     fn only_a_height_from_the_model_counts_as_an_estimate() {

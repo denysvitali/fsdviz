@@ -4,14 +4,14 @@
 //! that keeps passing through. It moves aside, square to the driving
 //! direction and no further than [`MOST`], and stays there. What the car
 //! drove right through goes, and so does an outline with open road under
-//! much of it: a canopy, or a house below a viaduct. The map tells neither
-//! apart. Lane estimates move nothing: in a turn they swing across whole
+//! much of it: a house below a viaduct, or a canopy the map doesn't call
+//! one. Lane estimates move nothing: in a turn they swing across whole
 //! blocks.
 //!
 //! A recording tests the route it drives next too, so every wall stands
 //! before the car gets there. Live tests the path so far and the first
 //! metres of an engaged plan. Pure and tested natively.
-use super::buildings_mesh::Plan;
+use super::buildings_mesh::{Part, Plan};
 use crate::analysis::forecast::{current_forecast, samples};
 use crate::analysis::open_road::{agreed, TRUSTED};
 use crate::analysis::pose::{drive_poses, pose_at, with_poses, PoseSample, Poses};
@@ -33,6 +33,12 @@ const BODY: [f64; 3] = [0., 1.9, 3.6];
 const STEP: f64 = 0.4;
 /// Parts starting this high bridge the road (passages, skyways).
 const OVERHEAD: f32 = 4.5;
+
+/// The road runs below this part, so nothing on it proves the map wrong.
+fn overhead(part: &Part) -> bool {
+    part.min_height >= OVERHEAD || part.canopy()
+}
+
 /// The route tested behind and ahead of the car, metres.
 const ROUTE: f64 = 250.;
 /// Behind the car live, where the registration still moves.
@@ -220,7 +226,7 @@ impl TileFit {
     /// Where the outline of `part` stands at ground level, in tile metres.
     pub fn outline(&self, plan: &Plan, part: u32) -> Option<impl Iterator<Item = [f32; 2]> + '_> {
         let (stand, base) = (self.stands.get(&part), &plan.parts[part as usize]);
-        if base.min_height >= OVERHEAD || stand.is_some_and(|s| s.gone) { return None; }
+        if overhead(base) || stand.is_some_and(|s| s.gone) { return None; }
         let shift = stand.map_or(Vec2::ZERO, |s| s.shift);
         let ring: Vec<_> = plan.points[plan.rings[base.rings.start].clone()].to_vec();
         Some(ring.into_iter().map(move |[e, n]| [e + shift.x, n + shift.y]))
@@ -306,7 +312,7 @@ impl TileFit {
         for id in near {
             let part = &plan.parts[id as usize];
             let mut votes = self.stands.get(&id).map_or(0, |s| if s.gone { u8::MAX } else { s.votes });
-            if votes == u8::MAX || part.min_height >= OVERHEAD || plan.distance(id, car) > TRUSTED { continue; }
+            if votes == u8::MAX || overhead(part) || plan.distance(id, car) > TRUSTED { continue; }
             let size = Vec2::from(part.max) - Vec2::from(part.min);
             let step = (size.x * size.y / POINTS).sqrt().max(0.75);
             let (mut all, mut clear) = (0, 0);
@@ -333,7 +339,7 @@ impl TileFit {
         let radius = disc.radius + GAP;
         let mut near = vec![];
         plan.near(p.to_array(), radius + MOST, |id| if !near.contains(&id) { near.push(id); });
-        for id in near.into_iter().filter(|&id| plan.parts[id as usize].min_height < OVERHEAD) {
+        for id in near.into_iter().filter(|&id| !overhead(&plan.parts[id as usize])) {
             let old = self.stands.get(&id).copied().unwrap_or_default();
             if old.gone { continue; }
             // Rounding: a wall that just moved clears the disc.
@@ -641,6 +647,12 @@ mod tests {
         let mut settled = TileFit::default();
         settled.under(&plan, &off(0.), [30., 0.], true, |p| Some(p[1] > -10.));
         assert!(north(&settled, 3)[0].is_nan());
+        // The map calls this one a roof: the car drives under it.
+        let mut plan = plan;
+        plan.parts[0].design.usage = crate::scenery::mvt::overture::Use::Canopy;
+        let mut fit = TileFit::default();
+        fit.under(&plan, &off(0.), [30., 0.], true, |p| Some(p[1] > -10.));
+        assert!(north(&fit, 3)[0] == 0. && fit.outline(&plan, 0).is_none());
     }
 
     #[test]

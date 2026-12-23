@@ -4,13 +4,13 @@
 use super::detail::Builder;
 use super::roof::{self, End, Joint, Wing};
 use super::style::{Style, Top};
-use super::{area, bounds, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
+use super::{area, bounds, open_roof, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
 use crate::scenery::details::Class;
 use crate::scenery::mvt::overture::Use;
 use glam::{Vec2, Vec3};
 
 // Materials beyond detail.rs's, bits 20–23 of the id (buildings_map.wgsl).
-const TRIM: u32 = 5;
+pub const TRIM: u32 = 5;
 const TILES: u32 = 7;
 const GABLE: u32 = 8;
 const DECK: u32 = 9;
@@ -29,6 +29,8 @@ const MAX_MISSES: usize = 8;
 const COPING: [u8; 4] = [196, 193, 186, 255];
 const GUTTER: [u8; 4] = [112, 96, 84, 255];
 const PLANT: [u8; 4] = [158, 162, 164, 255];
+/// A canopy's top.
+const FLAT: [u8; 3] = [176, 178, 177];
 
 fn opaque([r, g, b]: [u8; 3]) -> [u8; 4] {
     [r, g, b, 255]
@@ -68,7 +70,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, fine: bool, earcut: &mu
             }
             continue;
         }
-        built.push(b);
+        built.extend(b);
     }
     for b in built.iter().filter(|_| fine) {
         extras(plan, b, cap, out);
@@ -99,8 +101,13 @@ fn faces_street(a: Vec2, b: Vec2, streets: &[[Vec2; 2]]) -> bool {
     })
 }
 
-fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Built {
+fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Option<Built> {
     let part = &plan.parts[id as usize];
+    if part.canopy() {
+        let [r, g, b] = part.design.roof_colour.unwrap_or(FLAT);
+        open_roof::mesh(plan, id, (DECK, [r, g, b, 255]), fine, earcut, out);
+        return None;
+    }
     let rings: Vec<&[[f32; 2]]> = plan.rings[part.rings.clone()].iter().map(|r| &plan.points[r.clone()]).collect();
     let net = rings.iter().map(|r| area(r)).sum::<f64>() as f32;
     let style = Style::of(part, net);
@@ -146,7 +153,7 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     if part.min_height > 0. {
         cap(&mut m, &rings, -part.min_height, TRIM, opaque(style.walls), earcut);
     }
-    b
+    Some(b)
 }
 
 enum Covering {
@@ -203,7 +210,7 @@ fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: 
 fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mut ChunkMesh) {
     let (lo, hi) = (part.min_height, b.eaves);
     let kind = match b.style.usage {
-        Use::Unknown => 0,
+        Use::Unknown | Use::Canopy => 0,
         Use::House => 1,
         Use::Apartments => 2,
         Use::Commercial => 3,
@@ -377,7 +384,7 @@ fn parapet(m: &mut Builder, rings: &[&[[f32; 2]]], inner: &[Vec<Vec2>], top: f32
 }
 
 /// A flat polygon with holes, facing down for a negative height.
-fn cap<R: AsRef<[[f32; 2]]>>(m: &mut Builder, rings: &[R], height: f32, kind: u32, colour: [u8; 4], earcut: &mut earcut::Earcut<f32>) {
+pub fn cap<R: AsRef<[[f32; 2]]>>(m: &mut Builder, rings: &[R], height: f32, kind: u32, colour: [u8; 4], earcut: &mut earcut::Earcut<f32>) {
     let mut flat: Vec<[f32; 2]> = Vec::new();
     let mut holes = Vec::new();
     for (k, r) in rings.iter().enumerate() {
