@@ -2,7 +2,7 @@
 //! boundary of the drivable area gives their course and their side. It can't
 //! cross itself, and it closes around an island by construction. The edge
 //! returns then move it onto the lip and give its height.
-use super::memory::{Evidence, Return, CELL, SIZE};
+use super::memory::{Evidence, Parked, Return, CELL, SIZE};
 use glam::Vec2;
 
 /// Non-drivable share at the edge. The channel is soft over a metre: this
@@ -451,6 +451,40 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     [lip, face]
 }
 
+/// A parked vehicle hides the edge behind it, but returns off a wall there
+/// still pass over it. Where they do, the wall goes on from one side of the
+/// vehicle to the other.
+fn behind(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
+    const NEAR: f32 = 3.;
+    let centre = SIZE as f32 * CELL * 0.5;
+    let hidden = |p: &Lip| parked.iter().any(|b| b.distance(p.at + centre) < NEAR);
+    let mut i = 1;
+    while i < line.len() {
+        if line[i].height > LOW || line[i - 1].height <= LOW { i += 1; continue; }
+        let (mut from, first) = (i - 1, i);
+        let Some(end) = line[i..].iter().position(|p| p.height > LOW).map(|n| i + n) else { return };
+        i = end;
+        if !line[first..end].iter().all(hidden) { continue; }
+        // From where the wall still stands clear of the vehicle.
+        let mut to = end;
+        while from > 0 && first - from < 10 && line[from - 1].height > LOW && (hidden(&line[from]) || line[from - 1].height > line[from].height) { from -= 1; }
+        while to + 1 < line.len() && to - end < 10 && line[to + 1].height > LOW && (hidden(&line[to]) || line[to + 1].height > line[to].height) { to += 1; }
+        let (a, b) = (line[from], line[to]);
+        let span = |k: usize| (k - from) as f32 / (to - from) as f32;
+        let seen = (first..end).filter(|&k| {
+            let p = a.at.lerp(b.at, span(k)) + centre;
+            let mut weight = 0.;
+            returns.near(p, 0.8, |r| if r.height > HIGH && r.at.distance_squared(p) < 0.64 { weight += r.weight; });
+            weight > 0.5
+        }).count();
+        if seen * 2 < end - first { continue; }
+        for (k, p) in line.iter_mut().enumerate().take(to).skip(from + 1) {
+            let mix = |a: f32, b: f32| a + (b - a) * span(k);
+            *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), kerb: 0., sure: mix(a.sure, b.sure) };
+        }
+    }
+}
+
 pub fn outline(evidence: &Evidence) -> Outline {
     let share: Vec<f32> = evidence.cells.iter().map(|[w, v]| if *w < KNOWN { f32::NAN } else { v / w }).collect();
     let returns = Hash::new(&evidence.returns);
@@ -466,13 +500,25 @@ pub fn outline(evidence: &Evidence) -> Outline {
         let rise = at(p + out).1 - at(p - out).1;
         if rise.is_nan() { 0. } else { trust(evidence.cells[at(p).0][0]) * ((rise - 0.15) / 0.3).clamp(0., 1.) }
     };
-    let (mut lines, mut faces) = (vec![], vec![]);
+    let (mut lines, mut back) = (vec![], vec![]);
     for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
         let speck = speck(&line);
-        let [lip, face] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
+        let [mut lip, face] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
+        behind(&mut lip, &evidence.parked, &returns);
         lines.push(lip);
+        back.push(face);
+    }
+    // A wall between two roads is the edge of one and stands back from the
+    // other. Draw it once.
+    let walls: Vec<Vec2> = lines.iter().flatten().filter(|p: &&Lip| p.height > 0.5).map(|p| p.at).collect();
+    let mut faces = vec![];
+    for face in &mut back {
+        for p in face.iter_mut().filter(|p| p.height > 0.) {
+            if walls.iter().any(|w| w.distance_squared(p.at) < 1.2 * 1.2) { p.height = 0.; }
+        }
         // Its stretches that stand. The rest of the line means nothing.
-        faces.extend(face.chunk_by(|a, b| a.height > 0. && b.height > 0.).filter(|f| f.len() > 2).map(<[Lip]>::to_vec));
+        let stands = |f: &&[Lip]| f.len() as f32 * STEP > FACE && f[0].height > 0.;
+        faces.extend(face.chunk_by(|a, b| a.height > 0. && b.height > 0.).filter(stands).map(<[Lip]>::to_vec));
     }
     let known = evidence.cells.iter().zip(&share).map(|([w, _], s)| {
         if s.is_nan() { return 0; }

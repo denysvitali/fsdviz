@@ -1098,13 +1098,11 @@ fn rubble(p: vec2f, y: f32, tangent: vec2f) -> Stone {
     return stone;
 }
 
-// A wall by the road, lit. The height is the only clue to what it is made
-// of: a `tall` one holds back a slope and gets stone, also where it runs
-// out. A low one is a rendered plinth under a coping. Everything fades to
-// its average below a pixel.
-fn wall(world: vec3f, face: vec3f, top: f32, tall: f32, coping: bool, pixel: f32) -> vec3f {
+// A wall by the road, lit: rubble `masonry` or plain with a coping, as
+// `barriers::wall_parts` tells. Everything fades to its average below a
+// pixel.
+fn wall(world: vec3f, face: vec3f, top: f32, masonry: f32, coping: bool, pixel: f32) -> vec3f {
     var n = face;
-    let masonry = smoothstep(0.90, 1.20, tall);
     let ground = ground_enu(world.xz);
     let y = world.y;
     let tangent = select(normalize(ground_enu(world.xz + vec2f(n.z, -n.x)) - ground), vec2f(0.), abs(n.y) > 0.6);
@@ -1188,7 +1186,7 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         if (in.lamps.w > 0.5) {
             // Measured faces (render/layers/barriers.rs): face or coping, the
             // height of the wall around here and of this piece.
-            let lit = wall(in.world, normalize(in.normal), 4. * in.lamps.z, 4. * in.lamps.y, in.lamps.x < 0.5, pixel);
+            let lit = wall(in.world, normalize(in.normal), 4. * in.lamps.z, in.lamps.y, in.lamps.x < 0.5, pixel);
             return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
         }
     }

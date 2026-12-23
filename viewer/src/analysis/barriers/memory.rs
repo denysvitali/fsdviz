@@ -58,15 +58,35 @@ pub struct Evidence {
     pub cells: Vec<[f32; 2]>,
     pub returns: Vec<Return>,
     /// Vehicles seen standing.
-    parked: Vec<Parked>,
+    pub parked: Vec<Parked>,
 }
 
 /// Metres from the corner, the direction it faces and half its size.
 #[derive(Clone, Copy)]
-struct Parked {
+pub struct Parked {
     centre: Vec2,
     axis: Vec2,
     half: Vec2,
+    /// How far away it was then, squared.
+    range: f32,
+}
+
+impl Parked {
+    /// Every scan puts it somewhere else, less so from close by. All of them
+    /// together would cover the wall behind it.
+    fn note(self, all: &mut Vec<Parked>) {
+        const SAME: f32 = 1.6;
+        match all.iter_mut().find(|p| p.centre.distance_squared(self.centre) < SAME * SAME) {
+            Some(known) => if self.range < known.range { *known = self },
+            None => all.push(self),
+        }
+    }
+
+    /// Metres from `p`, 0 inside.
+    pub fn distance(&self, p: Vec2) -> f32 {
+        let d = p - self.centre;
+        (Vec2::new(d.dot(self.axis), d.perp_dot(self.axis)).abs() - self.half).max(Vec2::ZERO).length()
+    }
 }
 
 /// Marks the cells of a box.
@@ -118,7 +138,7 @@ impl Evidence {
         }
         let offset = Vec2::new(dx as f32, dy as f32) * CELL;
         self.returns.extend(other.returns.iter().map(|r| Return { at: r.at + offset, ..*r }));
-        self.parked.extend(other.parked.iter().map(|p| Parked { centre: p.centre + offset, ..*p }));
+        for p in &other.parked { Parked { centre: p.centre + offset, ..*p }.note(&mut self.parked); }
     }
 
     /// Drops the returns off vehicles seen standing there at any time, also
@@ -144,12 +164,12 @@ impl Evidence {
             if t.length > 25. || t.width > 10. { continue; }
             let (sin, cos) = t.yaw.sin_cos();
             let axis = ahead * cos - left * sin;
-            let area = Parked { centre: car + ahead * t.x + left * t.y, axis, half: Vec2::new(t.length, t.width) * 0.5 + 0.3 };
+            let area = Parked { centre: car + ahead * t.x + left * t.y, axis, half: Vec2::new(t.length, t.width) * 0.5 + 0.3, range: t.x * t.x + t.y * t.y };
             stamp(covered, area, if *moving { 2 } else { 1 });
-            if !moving && t.length > 1.5 && !self.parked.iter().any(|p| p.centre.distance_squared(area.centre) < 0.1) { self.parked.push(area); }
+            if !moving && t.length > 1.5 { area.note(&mut self.parked); }
         }
         let [half, rear, front] = BODY;
-        stamp(covered, Parked { centre: car + ahead * (front - rear) * 0.5, axis: ahead, half: Vec2::new((front + rear) * 0.5, half) }, 3);
+        stamp(covered, Parked { centre: car + ahead * (front - rear) * 0.5, axis: ahead, half: Vec2::new((front + rear) * 0.5, half), range: 0. }, 3);
 
         let first = |v: f32| ((v - REACH) / CELL).clamp(0., SIZE as f32) as usize;
         let last = |v: f32| ((v + REACH) / CELL).clamp(0., SIZE as f32) as usize;
@@ -694,6 +714,30 @@ pub(crate) mod tests {
         let known = outline(&evidence);
         assert_eq!(known.lines.len(), 1);
         known.lines[0].iter().copied().filter(|p| p.at.y.abs() < 17.).collect()
+    }
+
+    #[test]
+    fn a_wall_goes_on_behind_a_parked_car_only_where_returns_show_it() {
+        let wall = |behind: bool| {
+            let mut evidence = Evidence::default();
+            for (i, c) in evidence.cells.iter_mut().enumerate() {
+                let (x, y) = ((i % SIZE) as f32 * CELL + 0.125, (i / SIZE) as f32 * CELL + 0.125);
+                // The car hides the edge, so the guess runs in front of it.
+                let shade = if (28.0..36.).contains(&y) { 0.8 } else { 0. };
+                *c = [if shade > 0. { 0.05 } else { 1. }, (0.29 + (x - 32. + shade) * 0.8).clamp(0., 1.)];
+            }
+            for k in 0..160 {
+                let y = 12. + k as f32 * 0.25;
+                let hidden = (28.0..36.).contains(&y);
+                if !hidden || behind { evidence.returns.extend([Return { at: Vec2::new(32., y), height: 1.4, weight: 0.9 }; 2]); }
+            }
+            evidence.parked.push(Parked { centre: Vec2::new(30.5, 32.), axis: Vec2::Y, half: Vec2::new(2.7, 1.2), range: 0. });
+            let line = outline(&evidence).lines[0].clone();
+            line.into_iter().filter(|p| p.at.y.abs() < 14.).collect::<Vec<_>>()
+        };
+        let whole = wall(true);
+        assert!(whole.iter().all(|p| p.height > 1.2 && p.at.x.abs() < 0.3), "{:?}", whole.iter().map(|p| (p.at, p.height)).collect::<Vec<_>>());
+        assert!(wall(false).iter().filter(|p| p.at.y.abs() < 1.5).all(|p| p.height < 0.25));
     }
 
     #[test]
