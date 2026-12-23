@@ -2,7 +2,7 @@
 //! chimneys, balconies, shop canopies and rooftop units while the chunk has
 //! room. Satellite and the AP pane keep the plainer mesh of the parent.
 use super::detail::Builder;
-use super::roof::{self, End, Wing};
+use super::roof::{self, End, Joint, Wing};
 use super::style::{Style, Top};
 use super::{area, bounds, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
 use crate::scenery::details::Class;
@@ -127,9 +127,7 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
         Covering::Wings(wings, rise) => {
             let main = &wings[0];
             b.ridge = Some((main.ridge(), main.width() * 0.5, *rise));
-            for (i, w) in wings.iter().enumerate() {
-                // Narrow annexes stay lower, unless the main ridge ends in one.
-                let own = if i == 0 || main.ends.contains(&End::Open) { *rise } else { rise.min(style.pitch * 0.65 * w.width()) };
+            for (w, own) in wings.iter().zip(rises(wings, *rise, style.pitch)) {
                 wing(&mut m, w, b.eaves, own, &style, fine);
             }
         }
@@ -159,14 +157,33 @@ enum Covering {
     Slopes(Vec<Vec<Vec2>>, f32, f32),
 }
 
+/// Wings over the outline and the rise of the main one.
+fn pitched(part: &Part, ring: &[[f32; 2]], end: End, pitch: f32) -> Option<(Vec<Wing>, f32)> {
+    let wings = roof::wings(ring, end).filter(|w| w[0].width() <= 19.)?;
+    let rise = if part.design.rise > 0. { part.design.rise } else { pitch * 0.5 * wings[0].width() };
+    Some((wings, rise))
+}
+
+/// The same roof for Satellite's own mesher: each wing with its rise, the
+/// highest first. None where the 3D map has no ridge either.
+pub fn ridged(plan: &Plan, part: &Part) -> Option<Vec<(Wing, f32)>> {
+    if part.rings.len() != 1 || part.min_height > 0. { return None; }
+    let ring = &plan.points[plan.rings[part.rings.start].clone()];
+    let style = Style::of(part, area(ring) as f32);
+    let Top::Pitched(end) = style.top else { return None };
+    let most = (style.height - 2.5).min(style.height * 0.45);
+    let (wings, rise) = pitched(part, ring, end, style.pitch).filter(|_| most > 0.6)?;
+    let rises = rises(&wings, rise.min(most), style.pitch);
+    Some(wings.into_iter().zip(rises).collect())
+}
+
 fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: bool) -> Covering {
     let walls = style.height - part.min_height;
     // Leave a storey below the eaves.
     let most = (walls - 2.5).min(walls * 0.45);
     if most > 0.6 {
         if let (Top::Pitched(end), 1) = (style.top, rings.len()) {
-            if let Some(wings) = roof::wings(rings[0], end).filter(|w| w[0].width() <= 19.) {
-                let rise = if part.design.rise > 0. { part.design.rise } else { style.pitch * 0.5 * wings[0].width() };
+            if let Some((wings, rise)) = pitched(part, rings[0], end, style.pitch) {
                 return Covering::Wings(wings, rise.min(most));
             }
         }
@@ -247,6 +264,20 @@ fn slope(m: &mut Builder, corners: &[(Vec3, u8)], length: f32, centre: Vec2, col
         colour: [colour[0], colour[1], colour[2], v],
         id: kind,
     }));
+}
+
+/// How far each wing's ridge is above the eaves. Narrow annexes stay lower.
+fn rises(wings: &[Wing], main: f32, pitch: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(wings.len());
+    for w in wings {
+        let own = main.min(pitch * 0.65 * w.width());
+        out.push(match w.joint {
+            Joint::Free => main,
+            Joint::Under(i) => own.min(out[i]),
+            Joint::Level(i) => out[i],
+        });
+    }
+    out
 }
 
 /// A gabled, hipped or joined roof over one wing, with projecting eaves.
@@ -497,6 +528,44 @@ mod tests {
         assert!(kind(1).all(|v| v.position[2] <= 6.5));
         // The two short walls run on into the gables.
         assert_eq!(kind(1).filter(|v| v.id & UNDER_GABLE != 0).count(), 8);
+    }
+
+    #[test]
+    fn every_roof_slope_starts_at_its_own_walls_eaves_and_moves_with_them() {
+        use crate::render::layers::buildings_mesh::{bounds, segment_distance, tests::plan_of_ring};
+        let plans: [&[[f32; 2]]; 6] = [
+            &[[0., 0.], [14., 0.], [14., 8.], [0., 8.]],
+            // L, T and U.
+            &[[0., 0.], [20., 0.], [20., 8.], [8., 8.], [8., 18.], [0., 18.]],
+            &[[0., 0.], [20., 0.], [20., 8.], [13., 8.], [13., 15.], [6., 15.], [6., 8.], [0., 8.]],
+            &[[0., 0.], [24., 0.], [24., 15.], [17., 15.], [17., 8.], [7., 8.], [7., 15.], [0., 15.]],
+            // A shallow strip across part of the house's end, and past it.
+            &[[0., 0.], [14., 0.], [14., 4.], [15.4, 4.], [15.4, 12.], [14., 12.], [14., 8.], [0., 8.]],
+            // The main ridge ends in a cross wing, and a porch is elsewhere.
+            &[[0., 0.], [16., 0.], [16., -3.], [23., -3.], [23., 11.], [16., 11.], [16., 8.], [6., 8.], [6., 9.4], [4., 9.4], [4., 8.], [0., 8.]],
+        ];
+        for (n, ring) in plans.into_iter().enumerate() {
+            for roof in [Roof::Gable, Roof::Hip] {
+                let mut plan = plan_of_ring(ring, 8.4);
+                (plan.parts[0].min, plan.parts[0].max) = bounds(ring);
+                plan.parts[0].design.roof = roof;
+                let (out, _) = mesh(&plan, CHUNK_VERTICES);
+                let kind = |k: u32| out.vertices.iter().filter(move |v| (v.id >> 20) & 15 == k);
+                let eaves = out.vertices.iter().filter(|v| (v.id >> 20) & 15 < 5).map(|v| v.position[2]).fold(0., f32::max);
+                let low: Vec<_> = kind(TILES).filter(|v| v.colour[3] == 0).collect();
+                assert!(low.len() >= 4 && eaves > 4., "{n} {roof:?}: {} slopes, eaves {eaves}", low.len());
+                for v in low {
+                    let [x, y, z] = v.position;
+                    assert!((eaves - 0.7..=eaves).contains(&z), "{n} {roof:?}: {z} under {eaves}");
+                    // Over a wall, or where it runs on inside the house.
+                    let away = (0..ring.len()).map(|i| segment_distance([x, y], ring[i], ring[(i + 1) % ring.len()])).fold(f32::MAX, f32::min);
+                    assert!(away < 0.8 || plan.distance(0, [x, y]) == 0., "{n} {roof:?}: {away} m off the walls");
+                }
+                assert!(kind(TILES).all(|v| v.position[2] <= 8.401));
+                // Walls and roof find the same shift in buildings.wgsl.
+                assert!(out.vertices.iter().all(|v| v.id & 0xfffff == 0));
+            }
+        }
     }
 
     #[test]

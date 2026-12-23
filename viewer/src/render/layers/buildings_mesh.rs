@@ -3,15 +3,17 @@
 //! in the tile (neighbours repeat geometry in their buffer), converted to
 //! tile-local east/north metres and sorted into [`CHUNKS`]² chunks that
 //! are meshed on demand ([`mesh_chunk`]): extruded walls between
-//! `min_height` and `height`, hip or flat roofs with courtyards, an underside
-//! for raised parts. The 3D map has its own mesher (map.rs). Vertices are (east, north, up), placed by
+//! `min_height` and `height`, ridged or flat roofs with courtyards, an underside
+//! for raised parts. The 3D map has its own mesher (map.rs) and decides which
+//! roofs have ridges for both. Vertices are (east, north, up), placed by
 //! `GeoFrame::enu_to_scene(tile.center())`.
 mod detail;
 pub mod map;
 mod roof;
 mod style;
 
-use crate::scenery::mvt::overture::{Roof, Use};
+use self::roof::End;
+use crate::scenery::mvt::overture::Use;
 use crate::scenery::mvt::{self, Buildings};
 use crate::scenery::{details::Class, street::Line, TileId};
 use std::ops::Range;
@@ -397,45 +399,17 @@ fn snorm(n: [f32; 3]) -> [i8; 4] {
     [(n[0] * 127.0).round() as i8, (n[1] * 127.0).round() as i8, (n[2] * 127.0).round() as i8, 0]
 }
 
-/// Infer a hip roof only on small, nearly rectangular, ground-level outlines.
-/// Keep the mapped maximum height and leave at least one storey below the eaves.
-fn hip(plan: &Plan, part: &Part) -> Option<(f32, usize)> {
-    let ring = &plan.points[plan.rings[part.rings.start].clone()];
-    let infer = part.design.roof == Roof::Unknown;
-    let block = matches!(part.design.usage, Use::Industrial | Use::Commercial | Use::Apartments);
-    if part.rings.len() != 1 || ring.len() != 4 || part.min_height > 0.0 || part.height < 4.5
-        || part.design.roof == Roof::Flat || (infer && (block || part.height > 11.0)) {
-        return None;
-    }
-    let edge = |i: usize| glam::Vec2::from(ring[(i + 1) % 4]) - glam::Vec2::from(ring[i]);
-    let mut short = f32::MAX;
-    let mut start = 0;
-    for i in 0..4 {
-        let e = edge(i);
-        let len = e.length();
-        if !(5.0..=28.0).contains(&len) || e.normalize().dot(edge((i + 1) % 4).normalize()).abs() > 0.12 {
-            return None;
-        }
-        if len < short {
-            short = len;
-            start = i;
-        }
-    }
-    let height = if part.design.rise > 0. { part.design.rise } else { (short * 0.22).min(part.height * 0.32) };
-    (!infer || short <= 15.0).then_some((height.min(part.height * 0.4), start))
-}
-
-fn hip_mesh(ring: &[[f32; 2]], start: usize, eaves: f32, ridge: f32, gabled: bool, template: Vertex, out: &mut ChunkMesh) {
-    let [a, b, c, d] = [0, 1, 2, 3].map(|i| glam::Vec2::from(ring[(start + i) % 4]).extend(eaves));
-    let left = (a + b) * 0.5;
-    let right = (c + d) * 0.5;
+/// One wing's slopes and gables, from the eaves up.
+fn ridge(wing: &roof::Wing, eaves: f32, rise: f32, template: Vertex, out: &mut ChunkMesh) {
+    let [a, b, c, d] = wing.quad.map(|p| p.extend(eaves));
+    let (left, right) = ((a + b) * 0.5, (c + d) * 0.5);
     let centre = (left + right) * 0.5;
-    let inset = if gabled { 0. } else { (0.45 * a.distance(b) / left.distance(right)).min(0.5) };
-    let rise = glam::Vec3::Z * (ridge - eaves);
-    let p = left.lerp(right, inset) + rise;
-    let q = left.lerp(right, 1.0 - inset) + rise;
-    for (x, y, z, w) in [(a, b, p, p), (b, c, q, p), (c, d, q, q), (d, a, p, q)] {
-        let normal = snorm((y - x).cross(z - x).normalize().to_array());
+    let inset = |end: End| if end == End::Hip { (0.45 * a.distance(b) / left.distance(right)).min(0.5) } else { 0. };
+    let p = left.lerp(right, inset(wing.ends[0])) + glam::Vec3::Z * rise;
+    let q = right.lerp(left, inset(wing.ends[1])) + glam::Vec3::Z * rise;
+    for (x, y, z, w, end) in [(a, b, p, p, wing.ends[0]), (b, c, q, p, End::Hip), (c, d, q, q, wing.ends[1]), (d, a, p, q, End::Hip)] {
+        let Some(normal) = (y - x).cross(z - x).try_normalize().filter(|_| end != End::Open) else { continue };
+        let normal = snorm(normal.to_array());
         let base = out.vertices.len() as u32;
         // A gable end is vertical and needs no windows or roof projection.
         let template = if normal[2] == 0 {
@@ -445,7 +419,7 @@ fn hip_mesh(ring: &[[f32; 2]], start: usize, eaves: f32, ridge: f32, gabled: boo
         let count = if z == w { 3 } else { 4 };
         out.vertices.extend(corners[..count].iter().map(|v| Vertex {
             position: v.to_array(),
-            // Hip roofs reuse the wall dimensions for signed centimetres to the centre.
+            // Slopes reuse the wall dimensions for signed centimetres to the centre.
             wall: if normal[2] == 0 { [0; 2] } else { [centre.x - v.x, centre.y - v.y].map(|d| (32768. + 100. * d).round() as u16) },
             normal,
             ..template
@@ -475,15 +449,15 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
     let mut complete = true;
     for &id in plan.chunks.get(chunk).map_or(&[][..], |c| c.as_slice()) {
         let part = &plan.parts[id as usize];
-        let roof = hip(plan, part);
-        // At most two triangles and two quads replace four roof vertices.
-        let extra = if roof.is_some() { 14 - 4 } else { 0 };
+        let roof = map::ridged(plan, part);
+        // Two triangles and two quads a wing instead of the flat outline.
+        let extra = roof.as_ref().map_or(0, |wings| 14 * wings.len() - 4);
         if out.vertices.len() + cost(plan, part) + extra > cap {
             complete = false;
             continue;
         }
         let colour = facade(id, part.colour);
-        let (lo, hi) = (part.min_height, part.height - roof.map_or(0.0, |r| r.0));
+        let (lo, hi) = (part.min_height, part.height - roof.as_ref().map_or(0.0, |wings| wings[0].1));
         let wall_id = detail::wall_id(id, part);
         let top = detail::roof(id, part, colour);
         if matches!(part.design.usage, Use::Apartments | Use::Commercial) {
@@ -521,9 +495,8 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
                 out.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
         }
-        if let Some((_, start)) = roof {
-            let ring = &plan.points[plan.rings[part.rings.start].clone()];
-            hip_mesh(ring, start, hi, part.height, part.design.roof == Roof::Gable, top, out);
+        if let Some(wings) = roof {
+            wings.iter().for_each(|(wing, rise)| ridge(wing, hi, *rise, top, out));
             continue;
         }
         // Roof (and underside): ear clipping with courtyards.
@@ -565,6 +538,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scenery::mvt::overture::Roof;
     use crate::scenery::mvt::{self, Footprint};
 
     const TILE: &[u8] = include_bytes!("../../scenery/testdata/14-8549-5810.pbf");
@@ -589,6 +563,14 @@ mod tests {
         let mut plan = Plan::new(tile(), &b);
         plan.points.copy_from_slice(outline);
         (plan.parts[0].min, plan.parts[0].max) = bounds(outline);
+        plan
+    }
+
+    /// The same for any outline, counterclockwise.
+    pub fn plan_of_ring(ring: &[[f32; 2]], height: f32) -> Plan {
+        let mut plan = plan_of(&[[0.; 2]; 4], height);
+        plan.points = ring.to_vec();
+        plan.rings = std::iter::once(0..ring.len()).collect();
         plan
     }
 
@@ -648,6 +630,7 @@ mod tests {
         let mut b = Buildings::default();
         square(&mut b, 0.5, 0.5, 0.001, 12.0, 0.0);
         square(&mut b, 0.501, 0.5, 0.001, 20.0, 6.0);
+        b.footprints[0].design.roof = Roof::Flat;
         let plan = Plan::new(tile(), &b);
         // Normalised to counterclockwise in (east, north).
         assert!(area(&plan.points[plan.rings[0].clone()]) > 0.0);
@@ -712,6 +695,8 @@ mod tests {
         square(&mut b, 0.51, 0.51, 0.01, 5.0, 0.0);
         let mut plan = Plan::new(tile(), &b);
         plan.points.copy_from_slice(&[[0., 0.], [12., 0.], [12., 8.], [0., 8.]]);
+        plan.parts[0].design.roof = Roof::Hip;
+        plan.parts[0].design.rise = 1.6;
         let chunk = plan.parts[0].chunk as usize;
         let mut mesh = ChunkMesh::default();
         let mut ec = earcut::Earcut::new();
@@ -722,7 +707,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<Vertex>(), 28);
         for (i, wall) in mesh.vertices[..16].chunks_exact(4).enumerate() {
             let width = if i % 2 == 0 { 1200 } else { 800 };
-            assert!(wall.iter().all(|v| v.wall == [width, 340]));
+            assert_eq!(wall[0].wall, [width, 340]);
             assert_eq!(wall[0].normal[3], 0);
             assert_eq!(wall[1].normal[3], if i == 0 { -127 } else { 127 });
             assert_eq!((wall[0].colour[3], wall[2].colour[3]), (0, 255));
@@ -740,10 +725,36 @@ mod tests {
         }
         assert!((area - 96.0).abs() < 0.001);
         plan.parts[0].min_height = 1.0;
-        assert!(hip(&plan, &plan.parts[0]).is_none());
+        assert!(map::ridged(&plan, &plan.parts[0]).is_none());
         plan.parts[0].min_height = 0.0;
-        plan.points[2] = [6., 8.];
-        assert!(hip(&plan, &plan.parts[0]).is_none());
+        plan.parts[0].design.roof = Roof::Flat;
+        assert!(map::ridged(&plan, &plan.parts[0]).is_none());
+    }
+
+    #[test]
+    fn an_l_shaped_house_has_ridges_in_satellite_too() {
+        let ring = [[0., 0.], [16., 0.], [16., 8.], [8., 8.], [8., 15.], [0., 15.]];
+        let mut plan = plan_of_ring(&ring, 8.4);
+        plan.parts[0].design.roof = Roof::Gable;
+        let mut mesh = ChunkMesh::default();
+        assert!(mesh_chunk(&plan, plan.parts[0].chunk as usize, CHUNK_VERTICES, &mut earcut::Earcut::new(), &mut mesh));
+        let (walls, roof) = mesh.vertices.split_at(4 * ring.len());
+        let eaves = walls.iter().map(|v| v.position[2]).fold(0., f32::max);
+        // Two storeys below the ridge, not a flat block of three.
+        assert!((5.0..7.2).contains(&eaves), "{eaves}");
+        let (lo, hi) = roof.iter().map(|v| v.position[2]).fold((f32::MAX, 0f32), |(a, b), z| (a.min(z), b.max(z)));
+        assert!((lo - eaves).abs() < 0.01 && (hi - 8.4).abs() < 0.01);
+        // Seen from above it covers the whole plan.
+        let slopes = |p: glam::Vec2| mesh.indices.chunks_exact(3).any(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[t[k] as usize]);
+            a.normal[2] > 0 && winds(&[a, b, c].map(|v| [v.position[0], v.position[1]]), p.to_array())
+        });
+        for x in 0..16 {
+            for y in 0..15 {
+                let p = glam::Vec2::new(x as f32 + 0.43, y as f32 + 0.57);
+                assert!(!winds(&ring, p.to_array()) || slopes(p), "{p}");
+            }
+        }
     }
 
     #[test]

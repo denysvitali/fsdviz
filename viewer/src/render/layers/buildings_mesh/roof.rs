@@ -8,6 +8,9 @@ const MAX_CORNERS: usize = 48;
 const MAX_WINGS: usize = 4;
 /// Corners closer than this to their neighbours' line don't shape a roof.
 const JOG: f32 = 0.3;
+/// A wing across another's end is at least this share as wide. Its ridge is
+/// as high, so a shallow strip would get a roof as steep as a wall.
+const CROSSING: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
@@ -17,12 +20,23 @@ pub enum End {
     Open,
 }
 
+/// The height of a wing's ridge against that of the earlier wing it meets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Joint {
+    Free,
+    /// Leans on it: no higher, or its open end would show.
+    Under(usize),
+    /// The other's ridge ends in this one: level.
+    Level(usize),
+}
+
 /// Counterclockwise. The ridge runs from the middle of side 0–1 (`ends[0]`)
 /// to the middle of side 2–3.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wing {
     pub quad: [Vec2; 4],
     pub ends: [End; 2],
+    pub joint: Joint,
 }
 
 impl Wing {
@@ -63,12 +77,12 @@ pub fn wings(ring: &[[f32; 2]], end: End) -> Option<Vec<Wing>> {
     let outline = simplify(ring);
     if outline.len() == 4 {
         if let Some(quad) = quad(&outline) {
-            return Some(vec![Wing { quad, ends: [end; 2] }]);
+            return Some(vec![Wing { quad, ends: [end; 2], joint: Joint::Free }]);
         }
     }
     rectilinear(&outline, end).or_else(|| {
         let quad = bounding(&outline)?;
-        Some(vec![Wing { quad, ends: [end; 2] }])
+        Some(vec![Wing { quad, ends: [end; 2], joint: Joint::Free }])
     })
 }
 
@@ -143,6 +157,7 @@ struct Placed {
     roof: Rect,
     along: usize,
     ends: [End; 2],
+    joint: Joint,
 }
 
 fn rectilinear(outline: &[Vec2], end: End) -> Option<Vec<Wing>> {
@@ -165,7 +180,7 @@ fn rectilinear(outline: &[Vec2], end: End) -> Option<Vec<Wing>> {
     for rect in rects {
         place(&mut placed, rect, end)?;
     }
-    Some(placed.iter().map(|p| Wing { quad: p.roof.quad(p.along, x), ends: p.ends }).collect())
+    Some(placed.iter().map(|p| Wing { quad: p.roof.quad(p.along, x), ends: p.ends, joint: p.joint }).collect())
 }
 
 /// Cuts the outline into rectangles, each the largest uncovered one.
@@ -225,7 +240,7 @@ fn place(placed: &mut Vec<Placed>, rect: Rect, end: End) -> Option<()> {
     let size = rect.size();
     let longer = usize::from(size.y > size.x);
     if placed.is_empty() {
-        placed.push(Placed { rect, roof: rect, along: longer, ends: [end; 2] });
+        placed.push(Placed { rect, roof: rect, along: longer, ends: [end; 2], joint: Joint::Free });
         return Some(());
     }
     // (shared length, wing, axis across the shared wall, beyond its high side)
@@ -240,17 +255,24 @@ fn place(placed: &mut Vec<Placed>, rect: Rect, end: End) -> Option<()> {
             }
         }
     }
-    let (_, i, k, high) = joint?;
+    let (shared, i, k, high) = joint?;
     let parent = &mut placed[i];
-    let mut wing = Placed { rect, roof: rect, along: k, ends: [end; 2] };
+    let mut wing = Placed { rect, roof: rect, along: k, ends: [end; 2], joint: Joint::Under(i) };
     let extend = |roof: &mut Rect, low: bool, to: f32| if low { roof.lo[k] = to } else { roof.hi[k] = to };
-    if parent.along != k {
+    let wide = parent.along == k && size[1 - k] > size[k];
+    let crossing = wide && size[k] >= CROSSING * parent.rect.size()[1 - k];
+    if !crossing && (wide || shared < 0.9 * size[1 - k]) {
+        // A low roof of its own: a shallow strip, or one that runs on past
+        // the house. Joined to its ridge it would hang in the air.
+        wing.along = longer;
+    } else if parent.along != k {
         // Into the side of the parent, up to its ridge.
         extend(&mut wing.roof, high, (parent.rect.lo[k] + parent.rect.hi[k]) * 0.5);
         wing.ends[usize::from(!high)] = End::Open;
-    } else if size[1 - k] > size[k] {
+    } else if crossing {
         // Across the parent's end: the parent runs into this one.
         wing.along = 1 - k;
+        wing.joint = Joint::Level(i);
         extend(&mut parent.roof, !high, (rect.lo[k] + rect.hi[k]) * 0.5);
         parent.ends[usize::from(high)] = End::Open;
     } else {
