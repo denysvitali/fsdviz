@@ -8,7 +8,7 @@ use glam::Vec3;
 // remaining bits carry material and storey count, also in buildings.wgsl.
 pub fn wall_id(id: u32, part: &Part) -> u32 {
     let kind = match part.design.usage {
-        Use::Unknown | Use::Canopy => 0,
+        Use::Unknown | Use::Canopy | Use::Shed => 0,
         Use::House => 1,
         Use::Apartments => 2,
         Use::Commercial => 3,

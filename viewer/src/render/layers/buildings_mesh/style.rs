@@ -3,8 +3,7 @@
 //! building keeps its look when its tile is replaced or reloaded.
 use super::roof::End;
 use super::Part;
-use crate::scenery::mvt::overture::{Height, Roof, Use};
-use crate::scenery::mvt::DEFAULT_HEIGHT;
+use crate::scenery::mvt::overture::{Roof, Use};
 
 type Colour = [u8; 3];
 
@@ -45,7 +44,7 @@ pub struct Style {
 }
 
 /// Independent stable draws, 0..1.
-fn draw(seed: u32, k: u32) -> f32 {
+pub(super) fn draw(seed: u32, k: u32) -> f32 {
     let mut h = seed ^ k.wrapping_mul(0x9e37_79b9);
     h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
     h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
@@ -61,7 +60,7 @@ fn blend(a: Colour, b: Colour, share: f32) -> Colour {
     std::array::from_fn(|k| (f32::from(a[k]) + (f32::from(b[k]) - f32::from(a[k])) * share).round() as u8)
 }
 
-fn seed(part: &Part) -> u32 {
+pub(super) fn seed(part: &Part) -> u32 {
     // Two metres absorb the difference between the two tile sources.
     let cell = |k: usize| ((part.min[k] + part.max[k]) * 0.25).round() as i32 as u32;
     cell(0).wrapping_mul(73_856_093) ^ cell(1).wrapping_mul(19_349_663)
@@ -111,26 +110,6 @@ impl Style {
     }
 }
 
-/// A height nobody mapped: a garage, a house or a block by its size. A model's
-/// estimate can only raise that.
-pub(super) fn height(part: &Part, area: f32) -> f32 {
-    let least = match part.design.height {
-        Height::Mapped => return part.height,
-        Height::Estimated => part.height,
-        Height::Missing if part.height != DEFAULT_HEIGHT => return part.height,
-        Height::Missing => 0.,
-    };
-    if part.min_height > 0. || part.design.floors > 0 { return part.height; }
-    let roll = draw(seed(part), 0);
-    least.max(match area {
-        a if a < 40. => 2.9,
-        a if a < 80. => 4.6 + roll,
-        a if a < 260. => 6.9 + 2. * roll,
-        a if a < 900. => 8.4 + 3. * roll,
-        _ => 7.5 + 2. * roll,
-    })
-}
-
 fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
     let end = if roll * 7. % 1. < 0.62 { End::Gable } else { End::Hip };
     match part.design.roof {
@@ -144,7 +123,8 @@ fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
     }
     let pitched = match usage {
         Use::Industrial | Use::Commercial => if area < 350. { 0.4 } else { 0. },
-        Use::Apartments => if area < 700. { 0.7 } else { 0.5 },
+        // From five storeys most are flat, from seven nearly all.
+        Use::Apartments => (0.7 - 0.045 * (height - 9.)).clamp(0.1, if area < 700. { 0.7 } else { 0.5 }),
         _ => if area < 320. { 0.9 } else { 0.7 },
     };
     if roll >= pitched {
@@ -168,17 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn mapped_values_win_and_only_unmapped_heights_are_guessed() {
-        assert_eq!(height(&part(12.3, 0.), 100.), 12.3);
-        let mut missing = part(DEFAULT_HEIGHT, 0.);
-        assert_eq!(height(&missing, 100.), DEFAULT_HEIGHT);
-        missing.design.height = Height::Missing;
-        assert!(height(&missing, 100.) > 6.);
-        assert!(height(&missing, 20.) < 3.);
-        // A model saw a house as tall as a garage, and a tower.
-        let (mut low, mut tower) = (part(3.4, 0.), part(24., 0.));
-        (low.design.height, tower.design.height) = (Height::Estimated, Height::Estimated);
-        assert_eq!((height(&low, 100.), height(&tower, 100.)), (height(&missing, 100.), 24.));
+    fn mapped_roofs_and_storeys_win() {
         let mut p = part(9., 0.);
         for (roof, top) in [(Roof::Flat, Top::Flat), (Roof::Gable, Top::Pitched(End::Gable)), (Roof::Hip, Top::Pitched(End::Hip))] {
             p.design.roof = roof;
@@ -186,6 +156,13 @@ mod tests {
         }
         p.design.floors = 3;
         assert_eq!((Style::of(&p, 100.).floors(&p, 6.), Style::of(&p, 100.).floors(&p, 9.)), (2, 3));
+    }
+
+    #[test]
+    fn tall_blocks_are_mostly_flat_and_low_houses_mostly_pitched() {
+        let flat = |height: f32, area: f32| (0..400).filter(|&i| Style::of(&part(height, 13. * i as f32), area).top == Top::Flat).count();
+        assert!(flat(24., 320.) > 340 && flat(7., 120.) < 80);
+        assert!((160..280).contains(&flat(14., 320.)));
     }
 
     #[test]

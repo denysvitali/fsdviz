@@ -11,6 +11,7 @@ mod detail;
 pub mod map;
 mod open_roof;
 mod roof;
+mod storeys;
 mod style;
 
 use self::roof::End;
@@ -207,6 +208,7 @@ impl Plan {
         }
         let fuel: Vec<_> = b.fuel.iter().map(|p| frame.local(p[0], p[1])).collect();
         let mut ring: Vec<[f32; 2]> = Vec::new();
+        let mut areas = Vec::with_capacity(b.footprints.len());
         for f in &b.footprints {
             let Some(outline) = f.rings.clone().next().and_then(|r| b.rings.get(r)).and_then(|r| b.points.get(r.clone())) else { continue };
             if outline.len() < 3 || outline.len() > MAX_RING {
@@ -270,13 +272,12 @@ impl Plan {
                 min,
                 max,
             };
-            // Both views use the same estimate when the source only
-            // supplied its five-metre default, very near the camera height.
-            part.height = style::height(&part, net as f32);
             let rings: Vec<_> = plan.rings[start..].iter().map(|r| &plan.points[r.clone()]).collect();
             open_roof::raise(&mut part, &rings, net as f32, &fuel);
             plan.parts.push(part);
+            areas.push(net as f32);
         }
+        storeys::guess(&mut plan.parts, &areas);
         plan.index();
         plan
     }
@@ -620,7 +621,7 @@ mod tests {
         b.footprints[0].design.height = Height::Missing;
         b.footprints[1].design.height = Height::Missing;
         let plan = Plan::new(tile(), &b);
-        assert!(plan.parts[0].height < 3.);
+        assert!(plan.parts[0].height < 3.5);
         assert!(plan.parts[1].height > 8.);
         assert_eq!(plan.parts[2].height, 13.);
         for part in &plan.parts {

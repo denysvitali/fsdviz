@@ -210,7 +210,7 @@ fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: 
 fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mut ChunkMesh) {
     let (lo, hi) = (part.min_height, b.eaves);
     let kind = match b.style.usage {
-        Use::Unknown | Use::Canopy => 0,
+        Use::Unknown | Use::Canopy | Use::Shed => 0,
         Use::House => 1,
         Use::Apartments => 2,
         Use::Commercial => 3,

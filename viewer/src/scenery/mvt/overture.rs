@@ -21,6 +21,8 @@ pub enum Use {
     Industrial,
     /// A roof without walls.
     Canopy,
+    /// One low storey: a garage, a kiosk.
+    Shed,
 }
 
 /// How far to trust a building's height.
@@ -29,8 +31,8 @@ pub enum Height {
     /// Mapped or surveyed, or from the mapped floors.
     #[default]
     Mapped,
-    /// Read off aerial photos by a model. Against the Swiss surface model
-    /// these are a quarter to a half too low, most of all on a hillside.
+    /// Read off aerial photos by a model, and often too low
+    /// (render/layers/buildings_mesh/storeys.rs).
     Estimated,
     /// The source had no individual height or usable floor count.
     Missing,
@@ -44,6 +46,8 @@ pub struct Design {
     pub roof_colour: Option<[u8; 3]>,
     pub floors: u8,
     pub height: Height,
+    /// What the model says, metres, also beside a storey count. 0 without.
+    pub model: f32,
 }
 
 #[derive(Default)]
@@ -86,10 +90,11 @@ impl<'a> Properties<'a> {
             (b"class", Value::Text(t)) => {
                 self.design.usage = match t {
                     b"house" | b"detached" | b"semidetached_house" | b"terrace" | b"bungalow" => Use::House,
-                    b"apartments" | b"hotel" | b"dormitory" => Use::Apartments,
+                    b"apartments" | b"residential" | b"hotel" | b"dormitory" => Use::Apartments,
                     b"office" | b"commercial" | b"retail" | b"supermarket" => Use::Commercial,
                     b"industrial" | b"warehouse" | b"hangar" | b"factory" => Use::Industrial,
                     b"roof" | b"carport" => Use::Canopy,
+                    b"garage" | b"garages" | b"shed" | b"outbuilding" | b"kiosk" | b"greenhouse" => Use::Shed,
                     _ => Use::Unknown,
                 };
             }
@@ -100,16 +105,10 @@ impl<'a> Properties<'a> {
     fn dimensions(&self) -> (f32, f32) {
         let base = self.base.unwrap_or(f32::from(self.bottom) * 3.).clamp(0., MAX_HEIGHT);
         let top = self.height.unwrap_or_else(|| {
-            if self.design.floors > 0 {
-                return f32::from(self.design.floors) * 3.1 + self.design.rise;
-            }
-            base + match self.design.usage {
-                Use::Apartments => 12.4,
-                Use::Commercial => 9.6,
-                Use::House => 7.6,
-                Use::Industrial => 6.5,
-                Use::Unknown | Use::Canopy => DEFAULT_HEIGHT,
-            }
+            if self.design.floors == 0 { return base + DEFAULT_HEIGHT; }
+            // Measured, the ground floor and the roof add this to the storeys.
+            let floors = f32::from(self.design.floors);
+            floors * 3.1 + if self.design.rise > 0. { self.design.rise } else { 1.2 * floors.min(2.) }
         });
         (top.min(MAX_HEIGHT), base)
     }
@@ -136,8 +135,8 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
             }
             let mut p = Properties::default();
             layer.tags(tags, |k, v| p.read(k, v))?;
-            if p.height.is_some() && estimated(p.sources) {
-                p.design.height = Height::Estimated;
+            if let Some(model) = p.height.filter(|_| estimated(p.sources)) {
+                (p.design.height, p.design.model) = (Height::Estimated, model);
                 // Counted floors tell more.
                 if p.design.floors > 0 { (p.height, p.design.height) = (None, Height::Mapped); }
             }
@@ -151,7 +150,7 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
                 parents.insert(id);
             }
             p.design.floors = p.design.floors.saturating_sub(p.bottom);
-            if p.height.is_none() && height == DEFAULT_HEIGHT { p.design.height = Height::Missing; }
+            if p.height.is_none() && p.design.floors == 0 { p.design.height = Height::Missing; }
             for footprint in &mut out.footprints[start..] {
                 footprint.design = p.design;
             }
@@ -166,11 +165,22 @@ mod tests {
 
     #[test]
     fn roofs_and_carports_have_no_walls() {
-        for (class, usage) in [(&b"roof"[..], Use::Canopy), (b"carport", Use::Canopy), (b"garage", Use::Unknown)] {
+        for (class, usage) in [(&b"roof"[..], Use::Canopy), (b"carport", Use::Canopy), (b"garage", Use::Shed), (b"church", Use::Unknown)] {
             let mut p = Properties::default();
             p.read(b"class", Value::Text(class));
             assert_eq!(p.design.usage, usage);
         }
+    }
+
+    #[test]
+    fn storeys_come_with_a_roof_and_a_class_alone_gives_no_height() {
+        let mut p = Properties::default();
+        p.read(b"class", Value::Text(b"apartments"));
+        assert_eq!(p.dimensions(), (DEFAULT_HEIGHT, 0.));
+        p.read(b"num_floors", Value::Number(6.));
+        assert!((p.dimensions().0 - 21.).abs() < 0.01);
+        p.read(b"roof_height", Value::Number(1.));
+        assert!((p.dimensions().0 - 19.6).abs() < 0.01);
     }
 
     #[test]

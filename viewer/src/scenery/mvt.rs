@@ -645,7 +645,7 @@ mod tests {
         let floor = polygon(b"building", &[1, 1, 2, 2], keys);
         let b = overture::buildings(&floor).unwrap();
         let f = &b.footprints[0];
-        assert!((f.height - 9.3).abs() < 0.001);
+        assert!((f.height - 11.7).abs() < 0.001);
         assert_eq!(f.design.floors, 3);
         assert_eq!(f.colour, Some([0xa0, 0xb1, 0xc2]));
         assert!(overture::buildings(&polygon(b"building", &[3, 3], keys)).unwrap().footprints.is_empty());
