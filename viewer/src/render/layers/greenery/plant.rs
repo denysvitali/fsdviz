@@ -13,6 +13,12 @@ use std::rc::Rc;
 pub const CELLS: usize = 16;
 pub const CHUNK_ZOOM: u8 = 18;
 const PLANTS: usize = 512;
+/// The share of garden cells with a plant.
+const GARDEN: f32 = 0.5;
+/// The same on land the map says nothing about.
+const WILD: f32 = 0.18;
+/// Unmapped land this close to a small house is its garden, metres.
+const HOME: f32 = 18.;
 const PIECES: usize = 768;
 /// Longest straight piece of a hedge or fence: a driveway drops only one.
 const PIECE: f32 = 6.;
@@ -247,7 +253,7 @@ fn local(tile: TileId, from: TileId, p: [f32; 2]) -> Vec2 {
 fn shape(species: Species, r: f32, wood: bool) -> (f32, f32) {
     let (low, high, slim) = match species {
         Species::Broadleaf if wood => (8.5, 14., 0.29),
-        Species::Broadleaf => (6.5, 10.5, 0.35),
+        Species::Broadleaf => (7., 14., 0.33),
         Species::Cypress => (8., 13.5, 0.095),
         Species::Conifer => (9.5, 17., 0.2),
         Species::Ornamental => (3.6, 5.4, 0.33),
@@ -266,6 +272,17 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         let mut gap = reach;
         site.plan.near(p.to_array(), reach, |id| gap = gap.min(site.plan.distance(id, p.to_array())));
         gap
+    };
+    // Most gardens are not mapped as anything.
+    let home = |p: Vec2| {
+        let mut near = false;
+        site.plan.near(p.to_array(), HOME, |id| {
+            if near { return; }
+            let part = &site.plan.parts[id as usize];
+            let size = (Vec2::from(part.max) - Vec2::from(part.min)).element_product();
+            near = (60. ..450.).contains(&size) && site.plan.distance(id, p.to_array()) < HOME;
+        });
+        near
     };
     let mut plants: Vec<Plant> = vec![];
     // Mapped trees keep their position, often on the pavement itself.
@@ -314,9 +331,10 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 Cover::Paved => continue,
                 Cover::Scrub => (false, 0.45),
                 Cover::Grass => (false, 0.08),
-                Cover::Garden => (false, 0.3),
+                Cover::Garden => (false, GARDEN),
+                Cover::Unknown if (WILD..GARDEN).contains(&r[0]) && home(ground.at(jitter(chunk, i, j))) => (false, GARDEN),
                 Cover::Yard => (false, 0.07),
-                Cover::Unknown => (false, 0.18),
+                Cover::Unknown => (false, WILD),
             };
             if r[0] > share { continue; }
             let at = ground.at(if green && !wood { spot(chunk, i, j, photo.quarter[j] >> (2 * i) & 3) } else { jitter(chunk, i, j) });
@@ -393,7 +411,7 @@ pub mod tests {
     use super::*;
     use crate::render::layers::street_map::network::tests::road;
     use crate::scenery::details::Tree;
-    use crate::scenery::mvt::{ground::Patch, Buildings};
+    use crate::scenery::mvt::{ground::Patch, Buildings, Footprint};
 
     pub const TILE: TileId = TileId { z: 14, x: 8533, y: 5761 };
     /// The chunk whose north-west corner is the tile's centre.
@@ -436,6 +454,37 @@ pub mod tests {
         assert!((VERGE..8.).contains(&edge(&Photo::default())));
         // One in the photo is really there.
         assert!(edge(&photo) < VERGE);
+    }
+
+    /// Trees over 3 m stand in 22–47% of real garden cells
+    /// (docs/scenery.md). Stay below that: ours can hide the road.
+    #[test]
+    fn gardens_are_leafy_but_not_a_wood() {
+        let mut plan = wood();
+        plan.land.patches[0].surface = Surface::Residential;
+        plan.land.points = vec![[-300., -300.], [300., -300.], [300., 300.], [-300., 300.]];
+        let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &[] }, &Photo::default());
+        let crowns: f32 = plants.iter().filter(|p| p.height > 3.).map(|p| std::f32::consts::PI * p.radius * p.radius).sum();
+        let share = f64::from(crowns) / CHUNK.width_m().powi(2);
+        assert!((0.12..0.3).contains(&share), "{share}");
+    }
+
+    #[test]
+    fn unmapped_land_around_a_house_is_its_garden() {
+        // Plants per square metre within 12 m of a building `size` metres wide.
+        let trees = |size: f32| {
+            let s = size * 0.5;
+            let at = |e: f32, n: f32| [0.5 + e / TILE.width_m() as f32, 0.5 - n / TILE.width_m() as f32];
+            let plan = Plan::new(TILE, &Buildings {
+                points: vec![at(50. - s, -50. + s), at(50. + s, -50. + s), at(50. + s, -50. - s), at(50. - s, -50. - s)],
+                rings: std::iter::once(0..4).collect(),
+                footprints: vec![Footprint { rings: 0..1, height: 8., min_height: 0., colour: None, design: Default::default() }],
+                ..Default::default()
+            });
+            let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &[] }, &Photo::default());
+            plants.iter().filter(|p| (s + 1.5..s + 12.).contains(&(p.at - Vec2::new(50., -50.)).abs().max_element())).count() as f32 / ((size + 24.).powi(2) - (size + 3.).powi(2))
+        };
+        assert!(trees(11.) > 1.6 * trees(40.), "{} {}", trees(11.), trees(40.));
     }
 
     #[test]

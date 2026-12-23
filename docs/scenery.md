@@ -145,7 +145,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 - Mapped trees, hedges, walls, fences and guard rails stand where OSM has them. Sizes and species are illustrative.
 - A recorded guard rail replaces mapped rails within 5 m and other barriers within 2.5 m.
-- Woodland fills on a jittered 6.5 m grid. Gardens, parks and the photo's mottled green get scattered trees and bushes.
+- Woodland fills on a jittered 6.5 m grid. Unmapped land within 18 m of a small house counts as its garden. Gardens and parks get scattered trees and bushes, in **Hybrid** and **Satellite** also where the photo is mottled green. In four Swiss places, trees over 3 m, mostly 9–16 m tall, stood in 22–47% of the 6.5 m cells around small houses (swisstopo's surface model). Our gardens stay a little barer to keep the road in view.
 - Planted once per 100 m chunk from the map and the first photo, two chunks a frame. Zoom and time never move a tree.
 - Clear of roads, footways and buildings. Nothing invented grows within about 4 m of a mapped road: kerbs, driveways and junction mouths are not on the map.
 - What the drawn kerb or a recording's pavement covers goes for good, until a seek. Live, eight more [scans](../viewer/src/analysis/open_road.rs) within 35 m must find open road at a trunk than not (at least 1.6 s). One scan alone errs more often than not. Plants fade in and out, also when a photo or a better tile replaces them. Lane estimates and a lost street match hide nothing.
