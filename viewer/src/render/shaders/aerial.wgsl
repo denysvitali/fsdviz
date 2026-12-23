@@ -418,9 +418,9 @@ fn measured_edge(world: vec2f) -> Side {
     return Side(side.d / total, min(side.sure, 1.), min(side.seen, 1.), side.height / total, side.kerb / total);
 }
 
-// Negative on the paved area required by a measured symbol or stripe.
-// A measured kerb takes the shoulder, or it would bulge around every dash
-// beside it, but never turns the paint itself into lawn.
+// Negative on the paved area required by a measured symbol or stripe. Past a
+// measured kerb that is only the paint itself, or the kerb would bulge around
+// every dash beside it.
 fn marked_road(world: vec2f, scan: Side) -> f32 {
     let u = aerial.markings[0];
     let v = aerial.markings[1];
@@ -429,7 +429,7 @@ fn marked_road(world: vec2f, scan: Side) -> f32 {
     let uv = vec2f(dot(u.xyz, p), dot(v.xyz, p));
     if (any(abs(uv - 0.5) > vec2f(0.49))) { return 4.; }
     let distance = textureSampleLevel(markings, photo_sampler, uv, 0.).r * v.w;
-    let bank = scan.sure * smoothstep(-0.2, 0.35, scan.d);
+    let bank = scan.sure * smoothstep(-0.25, 0., scan.d);
     return distance - 1.68 + 1.6 * bank + 2.2 * (1. - u.w);
 }
 
@@ -463,7 +463,7 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     // right at a mapped edge that takes most of a metre.
     let opening = scan.d + 0.8 * (1. - smoothstep(0.5, 2.5, mapped.x));
     let guess = rounded_union(mix(estimate, mapped.x, hill), mix(4., opening, scan.seen), 1.0);
-    let d = rounded_union(mix(guess, scan.d, scan.sure), marked, 1.35);
+    let d = rounded_union(mix(guess, scan.d, scan.sure), marked, mix(1.35, 0.1, scan.sure));
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     // The driven path and observed outline both grow with the car. A
     // wider street can still have a kerb if a mapped lane runs along it.

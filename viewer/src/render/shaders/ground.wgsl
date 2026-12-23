@@ -146,8 +146,9 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let wall = smoothstep(0.2, 0.5, edge.height);
     let kerbed = mix(built * edging, settled * edge.raised, edge.measured);
     let lip = max(kerbed, edging * mix(0.45 * country, edge.raised, edge.measured));
-    // Without a kerb the lawn frays over the tarmac.
-    let frayed = kind.x * (1.0 - max(lip, edge.measured * wall));
+    // Without a kerb the lawn frays over the tarmac. The least kerb is
+    // straight.
+    let frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
     d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
 
     var base = vec3f(0.0);
