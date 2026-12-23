@@ -308,12 +308,13 @@ impl Scenery {
         self.snap
     }
 
-    /// Live history was replaced.
+    /// Invalidate indices into the old live window. The successor keeps
+    /// the same pose plane, so its ground correction must not jump to zero.
+    /// Snap::step handles actual discontinuities and lost registration.
     pub fn reset_history(&mut self) {
         self.geo.reset();
         (self.drive, self.reloaded, self.loading) = (None, None, Default::default());
         self.last = None;
-        self.snap = snap::Snap::default();
         self.street = None;
         self.road = None;
     }
@@ -345,6 +346,17 @@ mod tests {
         let (fake, google) = (Rc::default(), Rc::new(std::cell::Cell::new(Google::Off)));
         let s = Scenery::new(Box::new(Shared(Rc::clone(&fake), Rc::clone(&google))), Limits::BROWSER);
         (s, fake, google)
+    }
+
+    #[test]
+    fn live_rollover_keeps_the_ground_correction_until_registration_is_lost() {
+        let mut s = Scenery::offline();
+        s.step_snap(2., 2000., 1., snap::Observation::Between, snap::Clock::Wall);
+        s.snap.rebase(1.5, -0.5, 0.02);
+        s.reset_history();
+        assert_eq!((s.snap.right, s.snap.forward, s.snap.yaw), (1.5, -0.5, 0.02));
+        s.step_snap(2.1, 2100., 0., snap::Observation::Between, snap::Clock::Wall);
+        assert_eq!((s.snap.right, s.snap.forward, s.snap.yaw), (0., 0., 0.));
     }
 
     #[test]

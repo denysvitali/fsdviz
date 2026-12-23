@@ -108,25 +108,92 @@ fn beside(run: &[EdgePoint], p: &EdgePoint) -> Option<EdgePoint> {
     let t = (p.z - w[0].z) / (w[1].z - w[0].z);
     let mix = |a: f64, b: f64| a + (b - a) * t;
     let q = EdgePoint { x: mix(w[0].x, w[1].x), z: p.z, h: mix(w[0].h, w[1].h) };
-    ((q.x - p.x).abs() < SAME).then_some(q)
+    // The lower guardrail can be immediately in front of a taller wall.
+    ((q.x - p.x).abs() < SAME && (q.h - p.h).abs() < 0.45 && (q.h > 1.05) == (p.h > 1.05)).then_some(q)
+}
+
+// A measured edge may run across the view or turn back on itself. Find
+// the nearest perpendicular projection without extending either end.
+fn nearest(runs: &[Vec<EdgePoint>], p: &EdgePoint) -> Option<EdgePoint> {
+    runs.iter().flat_map(|r| r.windows(2)).filter_map(|w| {
+        let (a, b) = (w[0], w[1]);
+        let (x, z) = (b.x - a.x, b.z - a.z);
+        let t = ((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z);
+        if !(0.0..=1.0).contains(&t) { return None; }
+        let q = EdgePoint { x: a.x + t * x, z: a.z + t * z, h: a.h + t * (b.h - a.h) };
+        let d = (p.x - q.x).powi(2) + (p.z - q.z).powi(2);
+        (d < 0.85 * 0.85 && (q.h - p.h).abs() < 0.45 && (q.h < 0.38) == (p.h < 0.38)).then_some((d, q))
+    }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, q)| q)
+}
+
+type Runs = Vec<Vec<EdgePoint>>;
+
+/// Split a measured contour at the end of the overlap. A match on one
+/// side of a bend must not put the *other* side of the new wall on the
+/// old ground. At the seam both pieces use the same blended vertex.
+fn transition(runs: &[Vec<EdgePoint>], other: &[Vec<EdgePoint>], weight: f64, mut shared: Option<&mut Runs>) -> Runs {
+    let mut separate = vec![];
+    for run in runs.iter().filter(|r| r.len() >= 2) {
+        let mut line = run.clone();
+        let mut start = 0;
+        let mut together = false;
+        let mut matched = false;
+        for (i, p) in run.iter().enumerate() {
+            let q = nearest(other, p);
+            if let Some(q) = q {
+                line[i] = EdgePoint {
+                    x: p.x + weight * (q.x - p.x),
+                    z: p.z + weight * (q.z - p.z),
+                    h: p.h + weight * (q.h - p.h),
+                };
+            }
+            let segment = matched && q.is_some();
+            matched = q.is_some();
+            if i > 1 && together != segment {
+                if !together {
+                    separate.push(line[start..i].to_vec());
+                } else if let Some(out) = &mut shared {
+                    out.push(line[start..i].to_vec());
+                }
+                start = i - 1;
+            }
+            together = segment;
+        }
+        if !together {
+            separate.push(line[start..].to_vec());
+        } else if let Some(out) = &mut shared {
+            out.push(line[start..].to_vec());
+        }
+    }
+    separate
 }
 
 /// The rails while a newer scan takes over, `u` from 0 to 1, both in the
 /// newer scan's frame. A rail in both moves across as one, never doubled.
 /// One in a single scan fades. Returns runs with their opacity.
-pub fn turn_over(old: Vec<Vec<EdgePoint>>, mut new: Vec<Vec<EdgePoint>>, u: f64) -> [(Vec<Vec<EdgePoint>>, f64); 3] {
+pub fn turn_over(old: Runs, mut new: Runs, u: f64, mapped: bool) -> [(Runs, f64); 3] {
+    if !mapped {
+        let mut both = vec![];
+        let fresh = transition(&new, &old, 1. - u, Some(&mut both));
+        let lost = transition(&old, &new, u, None);
+        return [(both, 1.), (fresh, u), (lost, 1. - u)];
+    }
+    let matching = |runs: &[Vec<EdgePoint>], p: &EdgePoint| runs.iter().find_map(|o| beside(o, p));
     let known: Vec<bool> = new.iter_mut().map(|run| {
         let mut shift = None;
-        let from: Vec<_> = run.iter().map(|p| old.iter().find_map(|o| beside(o, p))).collect();
-        for (p, q) in run.iter_mut().zip(from) {
-            // Past the old rail's end its last offset carries on.
-            let (dx, dh) = q.map(|q| (q.x - p.x, q.h - p.h)).or(shift).unwrap_or_default();
-            shift = q.map(|_| (dx, dh)).or(shift);
-            (p.x, p.h) = (p.x + dx * (1.0 - u), p.h + dh * (1.0 - u));
+        for p in run {
+            let q = matching(&old, p);
+            // Carry the offset to the end of the finished map rail.
+            let delta = q.map(|q| (q.x - p.x, q.z - p.z, q.h - p.h));
+            let (dx, dz, dh) = delta.or(shift).unwrap_or_default();
+            shift = delta.or(shift);
+            p.x += dx * (1. - u);
+            p.z += dz * (1. - u);
+            p.h += dh * (1. - u);
         }
         shift.is_some()
     }).collect();
-    let lost = old.into_iter().filter(|o| !o.iter().any(|p| new.iter().any(|n| beside(n, p).is_some()))).collect();
+    let lost = old.into_iter().filter(|o| !o.iter().any(|p| matching(&new, p).is_some())).collect();
     let (mut both, mut fresh) = (vec![], vec![]);
     for (run, known) in new.into_iter().zip(known) {
         if known { both.push(run) } else { fresh.push(run) }
@@ -166,13 +233,38 @@ mod tests {
         let old = || vec![run(0, 20, |_| -3.6), run(0, 12, |_| 9.0)];
         let new = || vec![run(2, 30, |_| -3.0)];
         for u in [0.0, 0.5, 1.0] {
-            let [(both, solid), (fresh, _), (lost, fading)] = turn_over(old(), new(), u);
+            let [(both, solid), (fresh, _), (lost, fading)] = turn_over(old(), new(), u, true);
             assert_eq!((both.len(), solid, fresh.len(), lost.len(), fading), (1, 1.0, 0, 1, 1.0 - u));
             assert!(both[0].iter().all(|p| (p.x + 3.6 - 0.6 * u).abs() < 1e-9), "{u}");
             assert_eq!(lost[0][0].x, 9.0);
         }
-        let [(both, _), (fresh, u), (lost, _)] = turn_over(vec![], new(), 0.3);
+        let [(both, _), (fresh, u), (lost, _)] = turn_over(vec![], new(), 0.3, true);
         assert_eq!((both.len(), fresh.len(), u, lost.len()), (0, 1, 0.3, 0));
+    }
+
+    #[test]
+    fn a_wall_blends_only_with_the_same_face_inside_the_measured_overlap() {
+        let wall = |n, x| {
+            let mut line = run(0, n, |_| x);
+            for p in &mut line { p.h = 1.5; }
+            line
+        };
+        let old = vec![run(0, 12, |_| -2.5), wall(8, -3.5)];
+        let [(both, a), (fresh, _), (lost, b)] = turn_over(old, vec![wall(12, -3.)], 0.5, false);
+        assert_eq!((both.len(), a, fresh.len(), lost.len(), b), (1, 1., 1, 1, 0.5));
+        assert_eq!(lost[0][0].x, -2.5);
+        assert_eq!(both[0][6].x, -3.25);
+        assert_eq!(both[0].len(), 8);
+        assert_eq!(fresh[0][0].x, both[0][7].x);
+        assert_eq!(fresh[0][1].x, -3.);
+    }
+
+    #[test]
+    fn a_transverse_edge_moves_fore_and_aft_without_a_second_face() {
+        let cross = |z| (0..10).map(|i| EdgePoint { x: i as f64 - 5., h: 1.4, z }).collect();
+        let [(both, _), (fresh, _), (lost, _)] = turn_over(vec![cross(-9.)], vec![cross(-9.6)], 0.5, false);
+        assert!(fresh.is_empty() && lost.is_empty());
+        assert!(both[0].iter().all(|p| (p.z + 9.3).abs() < 1e-6));
     }
 
     #[test]

@@ -1004,9 +1004,53 @@ fn paint_interior(local: vec2f) -> f32 {
     return smoothstep(0., 1.8, min(edge.x, edge.y));
 }
 
+// The same headlight falloff on both sides of the near-field handoff.
+fn live_enamel(pos: vec2f, shade: f32) -> f32 {
+    let reach = 1. - smoothstep(2.7, 7.3, abs(pos.x));
+    let beam = reach * smoothstep(-3., 3., -pos.y) * (1. - smoothstep(13., 38., -pos.y));
+    let exposure = select(0.98, 0.40 + 0.56 * beam, frame.zenith.w > 0.);
+    return exposure * (0.48 + 0.52 * shade);
+}
+
+// Neutral masonry on the taller faces. Stagger joints, vary the blocks
+// slightly and fade the courses below a pixel. Low kerbs keep a plain face.
+fn roadside(in: VertexOut) -> vec4f {
+    let n = normalize(in.normal + vec3f(0., 0.22, 0.));
+    let p = vec2f(in.local.z * max(1., 4. * in.lamps.y), in.world.y);
+    let pixel = max(fwidth(p), vec2f(0.005));
+    var albedo = in.tint.rgb;
+    if (in.lamps.x > 0.5) {
+        let courses = vec2f(0.54, 0.235);
+        let cell = p / courses + vec2f(floor(p.y / courses.y) * 0.5, 0.);
+        let seam = abs(fract(cell + 0.5) - 0.5) * courses;
+        let line = (1. - smoothstep(vec2f(0.0), 0.008 + pixel * 0.7, seam)) * min(vec2f(1.), 0.022 / pixel);
+        let block = 0.83 + 0.30 * cloud_hash(floor(cell));
+        let visible = smoothstep(0.18, 0.46, in.world.y) * (1. - smoothstep(0.07, 0.21, max(pixel.x, pixel.y)));
+        let mineral = block * (1. - 0.38 * max(line.x, line.y)) + 0.15 * (cloud_noise(p * 17.) - 0.5);
+        albedo *= mix(1., mineral, visible) * (0.54 + 0.46 * smoothstep(0., 0.42, in.world.y));
+    }
+    let sky = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) + sky_reflection(n, 1.) * frame.sky.w * 0.7;
+    let direct = frame.sun.rgb / PI * max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(in.world, n);
+    let lit = albedo * (sky + direct + headlights(in.world, n));
+    return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
+}
+
 fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
+    if (material.lamp.surface == 11u && in.lamps.w > 0.5) {
+        return roadside(in);
+    }
     // Sample first: implicit-derivative sampling must stay in uniform control flow.
-    let texel = textureSample(base_texture, texture_sampler, in.uv);
+    var texel = textureSample(base_texture, texture_sampler, in.uv);
+    if (material.lamp.surface == 9u) {
+        let zebra = (1. - texel.b) * in.lamps.w;
+        let ink = mix(vec3f(1.), vec3f(0.76, 0.48, 0.045), zebra);
+        let trim = texel.r;
+        texel = vec4f(ink, texel.a);
+        if (texel.a > 0. && live_view() && in.lamps.z > 0.5) {
+            let shade = sun_visibility(in.world, vec3f(0., 1., 0.));
+            texel = vec4f(ink * (0.78 * live_enamel(in.world.xz, shade)), texel.a * trim);
+        }
+    }
     var base = material.base * texel;
     // Ordinary materials are all paint: their own PBR values apply.
     var mask = vec3f(1., 0., 0.);

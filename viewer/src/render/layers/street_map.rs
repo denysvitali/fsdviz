@@ -109,13 +109,23 @@ impl StreetMap {
         false
     }
 
-    /// Metres from the drawn kerb to scene (x, z), up to `RIM`. None off
-    /// the map. `rows` is the [`Self::placement`].
-    pub fn beyond_kerb(&self, rows: [[f32; 4]; 2], [x, z]: [f32; 2]) -> Option<f32> {
+    fn cell(&self, rows: [[f32; 4]; 2], [x, z]: [f32; 2]) -> Option<usize> {
         self.anchor?;
         let [u, v] = rows.map(|r| ((x * r[0] + z * r[1] + r[2]) * SIZE as f32).floor());
         let inside = [u, v].iter().all(|p| (0. ..SIZE as f32).contains(p));
-        inside.then(|| RIM * (1. - f32::from(self.pixels[v as usize * SIZE + u as usize]) * (2. / 255.)))
+        inside.then(|| v as usize * SIZE + u as usize)
+    }
+
+    /// Metres from the drawn kerb to scene (x, z), up to `RIM`. None off
+    /// the map. `rows` is the [`Self::placement`].
+    pub fn beyond_kerb(&self, rows: [[f32; 4]; 2], point: [f32; 2]) -> Option<f32> {
+        let i = self.cell(rows, point)?;
+        Some(RIM * (1. - f32::from(self.pixels[i]) * (2. / 255.)))
+    }
+
+    /// Can this spot support decorative vegetation on the vector map?
+    pub fn grass(&self, rows: [[f32; 4]; 2], point: [f32; 2]) -> bool {
+        self.cell(rows, point).is_some_and(|i| self.land.kinds[i][0] > 180 && self.pixels[i] < 116)
     }
 
     /// Two affine rows from scene (x,z,1) to texture UV.

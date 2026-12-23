@@ -550,6 +550,8 @@ impl Road {
     /// Drops the analysis and tiles a quality or look switch invalidates.
     fn forget_surface(&mut self) {
         self.analysis = None;
+        self.paved = None;
+        self.seen = None;
         self.maps = None;
         self.cpu_maps = None;
         self.inputs = None;
@@ -559,7 +561,8 @@ impl Road {
     /// GPU bytes held by the road (surface, tiles, paint, road view).
     pub fn bytes(&self) -> u64 {
         let maps = self.maps.as_ref().map_or(0, |m| m.borrow().bytes);
-        maps + self.painter.as_ref().map_or(0, |p| {
+        let outline = self.paved.as_ref().map_or(0, |p| p.pixels.len() as u64);
+        maps + outline + self.painter.as_ref().map_or(0, |p| {
             let p = p.borrow();
             p.surface.bytes() + p.paint.iter().map(PaintSlot::bytes).sum::<u64>() + p.wear.bytes() + p.backdrop.bytes()
                 + p.skyline.as_ref().map_or(0, Skyline::bytes)
@@ -728,8 +731,13 @@ impl Road {
             let key = section.map(|s| if later { s.b } else { s.a });
             let neighbor = section.map(|s| if later { s.a } else { s.b });
             let scan = key.map(|k| *tl.scan(&k));
-            let crossing = key.filter(|_| f.layers.has(Toggle::Crossings) && scan.is_some_and(|s| log.raster.value(s.raster as usize).feature.is_some()));
             let source = if lanes && points.is_some() { scan.and_then(|s| s.points) } else { None };
+            let explicit = f.layers.has(Toggle::Crossings);
+            let confirm = !explicit && f.live_edge && !history && !f.layers.raw_raster()
+                && !f.layers.has(Toggle::Boundaries) && !f.layers.has(Toggle::Parking)
+                && source.is_some_and(|i| !log.points.packets.items(i as usize).is_empty())
+                && manoeuvring(log, f.time) == 0.;
+            let crossing = key.filter(|_| confirm || (explicit && scan.is_some_and(|s| log.raster.value(s.raster as usize).feature.is_some())));
             // Never project live paint into an unrelated historical scan.
             let paint_points = source.or(if !history && lanes && crossing.is_none() { points } else { None });
             let slot = &mut p.paint[i];
@@ -760,7 +768,11 @@ impl Road {
             let weight = section.map_or(0.0, |s| s.mix.min(1.0 - s.mix));
             let seam = if history { front } else { None };
             let seam = seam.as_ref();
-            let src = PaintSource { log, tl, averages: &mut a.averages, crossings: &mut a.crossings, rules: self.rules, scratch: &mut a.scratch, seam };
+            let surface = confirm && self.parking.borrow().crossing().is_some();
+            let src = PaintSource {
+                log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm, surface,
+                rules: self.rules, scratch: &mut a.scratch, seam,
+            };
             changed |= slot.update(kit, src, paint_points, origin.or(pose.copied()), other.as_ref(), crossing.as_ref());
             let place = FlatUniform::place(relative(origin.as_ref(), pose));
             slot.uniform_value.place = place;
@@ -801,7 +813,7 @@ impl SceneLayer for Road {
             a.slots = [None; 4];
             a.estimate = None;
             a.bank = None;
-            a.crossings = Crossings::default();
+            // Confirmed crossings hold poses, not packet indices, across windows.
         }
         if let Some(p) = &self.painter {
             let mut p = p.borrow_mut();
@@ -868,8 +880,11 @@ impl SceneLayer for Road {
         let replay = !f.layers.has(Toggle::SignalsOnly) && f.layers.light() != Light::Display;
         // The map draws its ground from the pavement, live too.
         let shares = replay || f.layers.render_mode().uses_map();
+        // Satellite can use the same asphalt and turf at sensed kerbs.
+        // It needs neither the extra lane raster nor its CPU outline.
+        let textures = shares || f.live_edge && !fast && f.layers.has(Toggle::Aerial);
         // The AP pane decodes on this thread: before it shows, not on a switch in Drive.
-        if shares || cfg!(feature = "native") {
+        if textures || cfg!(feature = "native") {
             RoadMaps::use_photos(&p.kit, &maps, replay);
         }
         if p.kit.target != r.target() {
@@ -901,7 +916,7 @@ impl SceneLayer for Road {
         self.rules = if signals_only {
             PaintRules::default()
         } else {
-            paint_rules(f.log.route.first().filter(|x| x.time <= f.time).map(|x| (x.lat, x.lon)))
+            crate::analysis::road_paint::at_time(&f.log.route, f.time)
         };
         self.pose = f.pose.filter(|p| p.heading.is_finite());
         // A paused seek still lays the rest of the road.
@@ -965,13 +980,20 @@ impl SceneLayer for Road {
                 state.is_some()
             });
             self.seen = None;
+            // Release last frame's copy before the next scan writes the
+            // outline, so the pixel buffer can be reused in place.
+            r.pavement = None;
             if shares {
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
                 // Lanes guessed while manoeuvring would reshape the street.
                 let guessed = r.display_mode.uses_map() && manoeuvring(f.log, f.time) >= 1.;
-                if laid.is_none() && analysis.estimate.is_some_and(|(_, landscape)| !landscape) && !guessed {
+                // A live scan already holds the car's drivable area in red.
+                // Without it the map paints through the observed lanes, and
+                // the pavement stops where the short ego spline ends.
+                let scan = analysis.live && pair.is_some() && self.shown && pose.is_some();
+                if laid.is_none() && (scan || (analysis.estimate.is_some_and(|(_, landscape)| !landscape) && !guessed)) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    self.seen = Some((paved.view.clone(), paved.adopt(&kit, &analysis.surface.layers[0], route), false));
+                    self.seen = Some((paved.view.clone(), paved.adopt(&kit, &analysis.surface, route), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
                     let idle = !self.laid.1 && !analysis.encoded;
@@ -1009,13 +1031,15 @@ impl SceneLayer for Road {
         let m = maps.borrow();
         // Every frame: the photo may arrive while paused.
         {
-            let (lanes, placement) = self.seen.as_ref().map_or_else(|| (p.surface.lanes(), [0.; 4]), |s| (s.0.clone(), s.1));
-            let outline = self.paved.as_ref().filter(|_| self.seen.is_some()).map(|p| p.pixels.clone());
-            r.pavement = shares.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: self.seen.as_ref().is_some_and(|s| s.2), placement });
+            let seen = self.seen.as_ref().filter(|_| shares);
+            let (lanes, placement) = seen.map_or_else(|| (p.surface.lanes(), [0.; 4]), |s| (s.0.clone(), s.1));
+            let outline = self.paved.as_ref().filter(|_| seen.is_some()).map(|p| p.pixels.clone());
+            r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: seen.is_some_and(|s| s.2), placement });
         }
         let car = f.body_size.unwrap_or_default();
         let blend = !has(Toggle::Parking) && !has(Toggle::SignalsOnly);
         self.parking.borrow_mut().apply(r, f, self.shown || scenery, blend, &p.paint[0]);
+        let (surface, stencil, opacity) = self.parking.borrow().stripe_mask(blend);
         let view_key = ViewKey {
             view_proj: r.camera.view_projection(),
             size: r.draw_size,
@@ -1034,7 +1058,9 @@ impl SceneLayer for Road {
             vertex_paving: self.shown && !scenery && r.live.is_some_and(|d| d.unshadowed()),
             maps: m.version,
         };
-        if self.view_key != Some(view_key) {
+        // A newly decoded surface can change the cut at a stopped frame.
+        let prev = &p.paint[0].uniform_value;
+        if self.view_key != Some(view_key) || prev.surface != surface || prev.stencil != stencil || prev.mode[3] != opacity {
             self.view_key = Some(view_key);
             changed = true;
             let s = &analysis.surface;
@@ -1078,11 +1104,13 @@ impl SceneLayer for Road {
             for slot in &mut p.paint {
                 slot.uniform_value.pose = u.pose;
                 slot.uniform_value.paint[3] = u.look[0];
+                slot.uniform_value.surface = surface;
+                slot.uniform_value.stencil = stencil;
                 slot.uniform_value.mode = [
                     u.mode[0],
                     if scenery { 0. } else if self.shown { 2. } else { 1. },
                     2. / (r.camera.lens().projection().col(1).y * view_key.size.1.max(1) as f32),
-                    0.,
+                    opacity,
                 ];
             }
             {

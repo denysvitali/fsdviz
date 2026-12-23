@@ -32,6 +32,8 @@ pub struct FlatUniform {
     pub paint: [f32; 4],
     pub pose: [f32; 4],
     pub mode: [f32; 4],
+    pub surface: [f32; 4],
+    pub stencil: [u32; 32],
 }
 
 impl FlatUniform {
@@ -231,6 +233,11 @@ pub struct PaintSource<'a> {
     pub tl: &'a Timeline,
     pub averages: &'a mut ScanAverages,
     pub crossings: &'a mut Crossings,
+    /// Live default requires two matching reports. Replay's optional
+    /// inferred-crossings layer can inspect every detection.
+    pub confirm: bool,
+    /// A registered crossing already covers the near field.
+    pub surface: bool,
     pub rules: PaintRules,
     /// Raster-sized scratch.
     pub scratch: &'a mut Vec<u8>,
@@ -248,7 +255,7 @@ pub struct PaintSlot {
     group: Option<(u32, wgpu::BindGroup)>,
     vertices: Dynamic,
     /// (live or scan packet, crossing, matched, and seam keys) last drawn.
-    drawn: Option<[Option<u32>; 4]>,
+    drawn: Option<([Option<u32>; 4], bool)>,
     /// The version of the laid road drawn instead.
     laid: Option<LaidPaint>,
     /// Centre lines in the slot's coordinates for merging the parking scan.
@@ -317,7 +324,7 @@ impl PaintSlot {
         key: Option<&Key>,
     ) -> bool {
         let seam_key = src.seam.filter(|_| origin.is_some() && points.is_some());
-        let signature = [points, key.map(|k| k.id), other.map(|k| k.id), seam_key.map(|k| k.id)];
+        let signature = ([points, key.map(|k| k.id), other.map(|k| k.id), seam_key.map(|k| k.id)], src.surface);
         if self.drawn == Some(signature) {
             return false;
         }
@@ -325,7 +332,7 @@ impl PaintSlot {
         self.lane_packet = None;
         self.point_packet = None;
         self.drawn = Some(signature);
-        let PaintSource { log, tl, averages, crossings, rules, scratch, .. } = src;
+        let PaintSource { log, tl, averages, crossings, rules, scratch, confirm, .. } = src;
         let key_scan = key.map(|k| *tl.scan(k));
         // The lane toggle must not change the inferred crosswalk geometry.
         let boundaries = points.or(key_scan.and_then(|s| s.points));
@@ -341,7 +348,7 @@ impl PaintSlot {
         let time = key.map(|k| k.time).or_else(|| origin.map(|p| p.time));
         let motorway = rules.yellow_cycle_lanes && time.and_then(|t| log.speed.sample(t)).is_some_and(|&v| v >= 70.0);
         let mut cycle = None;
-        if let (true, Some(scan), Some(_)) = (rules.yellow_cycle_lanes && !motorway, key_scan, points) {
+        if let (true, Some(scan), Some(_)) = (!confirm && rules.yellow_cycle_lanes && !motorway, key_scan, points) {
             let raster = log.raster.value(scan.raster as usize);
             let registered = own || (origin.is_some() && scan.pose.is_some());
             if raster.area.is_some() && registered && unpack_channel(log, scan.raster as usize, ScanChannel::Area, scratch) == Ok(true) {
@@ -350,7 +357,11 @@ impl PaintSlot {
             }
         }
         if let (Some(k), Some(scan)) = (key, key_scan) {
-            if log.raster.value(scan.raster as usize).feature.is_some() && averages.read(ScanChannel::Feature, log, tl, k, scratch).is_ok() {
+            if confirm {
+                for stripe in crossings.live(log, tl, k, &lines, scratch, src.surface) {
+                    bar(&mut out, &stripe, rules);
+                }
+            } else if log.raster.value(scan.raster as usize).feature.is_some() && averages.read(ScanChannel::Feature, log, tl, k, scratch).is_ok() {
                 for stripe in crossings.stripes(scratch, &lines) {
                     bar(&mut out, &stripe, rules);
                 }
@@ -478,6 +489,12 @@ impl PaintSlot {
 
     pub fn write_uniform(&self, kit: &Kit) {
         kit.write(&self.uniform, &self.uniform_value);
+    }
+
+    /// Only lines traced from a recorded points packet can extend the
+    /// pavement. A lane boundary inferred by the renderer is not evidence.
+    pub fn measured(&self) -> bool {
+        self.visible && !self.lines.is_empty() && self.drawn.is_some_and(|(keys, _)| keys[0].is_some())
     }
 
     pub fn bind(&mut self, gpu: &PaintGpu, asphalt: &wgpu::TextureView, version: u32) {

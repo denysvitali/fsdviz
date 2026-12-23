@@ -61,15 +61,19 @@ fn blend(a: Colour, b: Colour, share: f32) -> Colour {
     std::array::from_fn(|k| (f32::from(a[k]) + (f32::from(b[k]) - f32::from(a[k])) * share).round() as u8)
 }
 
+fn seed(part: &Part) -> u32 {
+    // Two metres absorb the difference between the two tile sources.
+    let cell = |k: usize| ((part.min[k] + part.max[k]) * 0.25).round() as i32 as u32;
+    cell(0).wrapping_mul(73_856_093) ^ cell(1).wrapping_mul(19_349_663)
+}
+
 impl Style {
     /// `area` is the footprint's, square metres.
     pub fn of(part: &Part, area: f32) -> Style {
-        // Two metres absorb the difference between the two tile sources.
-        let cell = |k: usize| ((part.min[k] + part.max[k]) * 0.25).round() as i32 as u32;
-        let seed = cell(0).wrapping_mul(73_856_093) ^ cell(1).wrapping_mul(19_349_663);
+        let seed = seed(part);
         let roll = |k| draw(seed, k);
         let design = &part.design;
-        let height = height(part, area, roll(0));
+        let height = part.height;
         let usage = match design.usage {
             Use::Unknown if area < 260. && height < 12. => Use::House,
             Use::Unknown if height >= 8.5 && area < 1500. => Use::Apartments,
@@ -108,10 +112,11 @@ impl Style {
 }
 
 /// Neither source knew this height: a garage, a house or a block by its size.
-fn height(part: &Part, area: f32, roll: f32) -> f32 {
-    if part.height != DEFAULT_HEIGHT || part.min_height > 0. || part.design.floors > 0 {
+pub(super) fn height(part: &Part, area: f32) -> f32 {
+    if !part.design.default_height || part.height != DEFAULT_HEIGHT || part.min_height > 0. || part.design.floors > 0 {
         return part.height;
     }
+    let roll = draw(seed(part), 0);
     match area {
         a if a < 40. => 2.9,
         a if a < 80. => 4.6 + roll,
@@ -159,9 +164,12 @@ mod tests {
 
     #[test]
     fn mapped_values_win_and_only_default_heights_are_guessed() {
-        assert_eq!(Style::of(&part(12.3, 0.), 100.).height, 12.3);
-        assert!(Style::of(&part(DEFAULT_HEIGHT, 0.), 100.).height > 6.);
-        assert!(Style::of(&part(DEFAULT_HEIGHT, 0.), 20.).height < 3.);
+        assert_eq!(height(&part(12.3, 0.), 100.), 12.3);
+        let mut missing = part(DEFAULT_HEIGHT, 0.);
+        assert_eq!(height(&missing, 100.), DEFAULT_HEIGHT);
+        missing.design.default_height = true;
+        assert!(height(&missing, 100.) > 6.);
+        assert!(height(&missing, 20.) < 3.);
         let mut p = part(9., 0.);
         for (roof, top) in [(Roof::Flat, Top::Flat), (Roof::Gable, Top::Pitched(End::Gable)), (Roof::Hip, Top::Pitched(End::Hip))] {
             p.design.roof = roof;

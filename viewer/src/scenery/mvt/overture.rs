@@ -28,6 +28,8 @@ pub struct Design {
     pub rise: f32,
     pub roof_colour: Option<[u8; 3]>,
     pub floors: u8,
+    /// The source had no individual height or usable floor count.
+    pub default_height: bool,
 }
 
 #[derive(Default)]
@@ -120,6 +122,7 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
                 parents.insert(id);
             }
             p.design.floors = p.design.floors.saturating_sub(p.bottom);
+            p.design.default_height = p.height.is_none() && height == DEFAULT_HEIGHT;
             for footprint in &mut out.footprints[start..] {
                 footprint.design = p.design;
             }

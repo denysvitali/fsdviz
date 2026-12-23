@@ -97,6 +97,8 @@ impl Lamp {
     pub const SURFACE_PAINT: u32 = 9;
     /// Outer cabin glass of the 3: carries the stop lamp's glow.
     pub const WINDOW: u32 = 10;
+    /// The first instance channel marks a measured roadside face.
+    pub const ROADSIDE: u32 = 11;
 }
 
 /// A material as the renderer draws it (linear colours).

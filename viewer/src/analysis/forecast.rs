@@ -104,12 +104,57 @@ pub(crate) fn recorded_on<P: Pose>(poses: &[P], log: &Log, plan_time: f64, path:
     result
 }
 
+/// Subsample actual odometry for an explicitly requested replay overlay.
+/// Use the display pose at the rear axle and stop at the first pose gap,
+/// reversal or 36 m. A pause cannot create a loop around the stationary car.
+#[cfg(any(test, feature = "capture"))]
+pub fn driven<P: Pose>(poses: &[P], origin: &PoseSample) -> Vec<ForecastPoint> {
+    let mut path = vec![ForecastPoint::default()];
+    let mut direction = 0.;
+    let first = poses.partition_point(|p| p.time() <= origin.time);
+    for pose in &poses[first..] {
+        if pose.gap() || pose.time() > origin.time + 12. || !pose.heading().is_finite() { break; }
+        let last = path.last().unwrap();
+        let m = relative(Some(pose), Some(origin));
+        let (dx, dz) = (m.dx - last.x, m.dz - last.z);
+        let step = dx.hypot(dz);
+        if step < 0.85 { continue; }
+        let forward = -dx * m.s - dz * m.c;
+        if direction == 0. { direction = forward.signum(); }
+        if forward * direction < 0.3 * step { break; }
+        let meters = last.meters + step;
+        if meters > 36. { break; }
+        path.push(ForecastPoint {
+            x: m.dx, z: m.dz, meters, heading: m.s.atan2(m.c), seconds: pose.time() - origin.time, ..Default::default()
+        });
+        if path.len() == crate::log::FORECAST_POINTS { break; }
+    }
+    path
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analysis::pose::test_stream;
     use crate::analysis::route::Fix;
     use crate::log::model::{Channel, Packet, FORECAST_POINTS};
+
+    #[test]
+    fn driven_turn_uses_the_car_frame_and_stops_at_a_gap_or_reversal() {
+        use crate::analysis::pose::test_pose;
+        let pose = |i: i32, x: f64, y: f64, h: f64| test_pose(i as f64 * 0.1, x, y, h, false);
+        let origin = pose(0, 5., 4., 0.);
+        let mut run = vec![origin, pose(1, 5.2, 4., 0.), pose(2, 6., 4., 0.), pose(3, 7., 3., -0.8),
+            pose(4, 7.5, 2., -1.2), pose(5, 7., 3., -0.8)];
+        let path = driven(&run, &origin);
+        assert_eq!(path.len(), 4);
+        assert_eq!((path[3].x, path[3].z), (2., -2.5));
+        assert!(close(path[3].heading, -1.2));
+        run[3].gap = true;
+        assert_eq!(driven(&run, &origin).len(), 2);
+        let long: Vec<_> = (0..100).map(|i| pose(i, 5. + i as f64, 4., 0.)).collect();
+        assert_eq!(driven(&long, &origin).last().unwrap().meters, 36.);
+    }
 
     /// The packet of forecast.test.ts after decoding: 40 points 0.2 m apart.
     fn plan() -> Forecast {

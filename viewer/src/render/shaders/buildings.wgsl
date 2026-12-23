@@ -9,6 +9,7 @@
 struct BuildingsTile {
     model: mat4x4f,
     params: vec4f, // fade, windows (1 Full), -, -
+    street: vec4f, // matched street frame → scene (cos, sin, x, z)
 }
 
 @group(1) @binding(8) var<uniform> tile: BuildingsTile;
@@ -51,7 +52,10 @@ fn placement(packed_id: u32) -> vec2f {
 fn placed(world: vec3f, location: vec2f) -> vec3f {
     let offset = (location - 128.0) * 0.1;
     let compact = location.y > 0.0;
-    let p = world.xz * select(1.0, 0.875, compact) + vec2f(offset.x, select(0.0, offset.y, compact));
+    let scale = select(1.0, 0.875, compact);
+    let s = tile.street;
+    let shift = vec2f(s.x, -s.y) * offset.x + s.yx * select(0., offset.y, compact);
+    let p = world.xz * scale + shift + s.zw * (1. - scale);
     return vec3f(p.x, world.y, p.y);
 }
 

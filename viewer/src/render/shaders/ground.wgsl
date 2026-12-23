@@ -31,7 +31,8 @@ fn lawn(colour: vec3f, s: Site) -> vec3f {
     let broad = patches(s, 31.0) + 0.6 * patches(s, 9.0);
     let fine = 0.5 * patches(s, 1.7) + 3.0 * blades(s);
     let dry = mix(colour, colour * vec3f(1.32, 1.06, 0.88), clamp(0.5 + broad, 0.0, 1.0));
-    return dry * clamp(1.0 + 0.26 * broad + 0.55 * fine, 0.45, 1.6);
+    let greens = dry * vec3f(0.415, 0.505, 0.225) * (1.0 + 0.46 * patches(s, 0.48) + 0.38 * patches(s, 0.17));
+    return greens * clamp(1.0 + 0.43 * broad + 1.44 * fine, 0.25, 1.85);
 }
 
 // Mottled stone and gravel, coarser where nothing is paved.
@@ -76,9 +77,12 @@ struct Edge {
     aa: f32,
     clearance: f32, // past the measured road alone
     street: f32,    // past the mapped street, including supported widening
+    measured: f32,  // confidence at the observed kerb or wall
+    height: f32,
+    marked: f32,    // past the paving supported by road paint
 }
 
-fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f) -> vec3f {
+fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: f32) -> vec3f {
     let world = tile.world.xz;
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
     let uv = map_coords(world);
@@ -91,15 +95,15 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     // The lot is already driveable. Keep its colour beyond the mapped
     // street instead of laying a dark strip behind the car.
     let paved = min(1.0, kind.y + kind.z);
-    let d = mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street));
-    let apron = max(kind.z, inferred);
-    let aa = mix(edge.aa, 1.5, apron);
+    let d = min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street)));
+    let apron = max(kind.z, inferred) * (1. - edge.measured);
+    let aa = mix(edge.aa, mix(0.38, 1.5, smoothstep(0., 1.6, edge.marked)), apron);
     let hard = min(1.0, kind.z + kind.w);
     let town = cover_here.a * uv.z;
     let built = smoothstep(0.32, 0.52, town);
     let country = 1.0 - smoothstep(0.12, 0.3, town);
-    let edging = (1.0 - hard) * (1.0 - inferred);
-    let kerbed = built * edging;
+    let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
+    let kerbed = built * edging * (1. - edge.measured * smoothstep(0.2, 0.5, edge.height));
 
     var base = vec3f(0.0);
     var bare = 1.0 - kind.x;
@@ -113,7 +117,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         }
         // Moonlight leaves little colour.
         land = mix(land, vec3f(dot(land, LUMA)), 0.3 * aerial.look.y);
-        let clearance = min(d, edge.clearance);
+        let clearance = min(d, edge.clearance) - edge.measured * 1.4;
         if (frame.scenery.z > 0.0 && clearance > 0.35 && textureDimensions(photo).x > 1u) {
             let resolution = length(tile.map.xy) * f32(textureDimensions(photo).x);
             let mean = textureSampleLevel(photo, photo_sampler, tile.uv, log2(max(1.0, 3.0 * resolution))).rgb;
@@ -137,10 +141,16 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     }
     if (d < aa) {
         let gutter = (1.0 - smoothstep(0.0, 0.42, -d)) * mix(0.12 * (1.0 - apron), 0.42, kerbed);
-        let street = mix(tarmac_base(tile.world, step), vec3f(0.175, 0.19, 0.205), parking);
+        let street = mix(tarmac_base(tile.world, step), vec3f(0.13, 0.139, 0.15), parking * 0.10);
         let road = mix(street * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe);
         base = mix(road, base, smoothstep(-aa, aa, d));
     }
+    if (drive > 0.001) {
+        let pad = drive * smoothstep(-0.24 - edge.aa, 0.08 + edge.aa, min(edge.street, edge.marked)) * (1. - kind.w);
+        base = mix(base, pavers(world, max(0.005, s.foot)), pad);
+    }
+    base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
+        * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
     var lit = env_lit(base, vec3f(0.0, 1.0, 0.0), tile.world);
     lit = adapted(lit, mix(0.75, 0.55 * bare, smoothstep(-aa, aa, d)));
     let open_water = kind.w * smoothstep(-aa, aa, d);
@@ -151,7 +161,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
 }
 
 fn tarmac_base(world: vec3f, step: vec4f) -> vec3f {
-    var street = vec3f(0.087, 0.115, 0.152);
+    var street = vec3f(0.116, 0.106, 0.099);
     if (frame.scenery.z > 0.0) {
         // Use the surveyed median across the lanes. No camera pixels enter
         // the asphalt, so a photographed car cannot appear under a track.

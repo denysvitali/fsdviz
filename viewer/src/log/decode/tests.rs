@@ -622,22 +622,78 @@ fn live_roadside_keeps_the_two_latest_fresh_scans_including_an_empty_one() {
 }
 
 #[test]
+fn stopped_live_map_keeps_its_approach_across_rollover() {
+    use crate::analysis::{geo::Registration, pose::{pose_at, Poses}, route::geographic};
+    let mut prior = LogBuilder::new();
+    let origin = (47.377_f64.to_radians(), 8.54_f64.to_radians());
+    for i in 0..=4200 {
+        let t = f64::from(i) / 60.;
+        let east = 8. * t.min(45.);
+        let (lat, lon) = geographic(origin, east, 0.);
+        let log = &mut prior.log;
+        add_fix(&mut log.route, t, lat, lon, 0.);
+        add_pose(&mut log.poses, t, 1, east as f32, 0., 0.);
+        log.duration = t;
+    }
+    let registered = |log: &Log| {
+        let pose = pose_at(&log.poses, log.duration);
+        Registration::default().at(&log.route, Poses::Local(&log.poses), pose.as_ref(), log.duration)
+    };
+    let mut next = LogBuilder::new();
+    next.continue_live(&prior);
+    let before = registered(&prior.log).unwrap();
+    assert!(before.quality > 0.5);
+    assert_eq!(registered(&next.log), Some(before));
+}
+
+#[test]
+fn forward_correction_keeps_its_camera_and_paving_through_live_refreshes() {
+    use crate::analysis::{clearance::park_view, manoeuvre::manoeuvring};
+    use crate::log::ape;
+    let mut prior = LogBuilder::new();
+    prior.log.gears.change(0., ape::DRIVE);
+    prior.log.gears.change(10., ape::REVERSE);
+    prior.log.gears.change(15., ape::DRIVE);
+    for i in 0..=220 {
+        let t = f64::from(i) / 10.;
+        prior.log.speed.push(t, if (10. ..15.).contains(&t) { -3. } else { 2. });
+    }
+    prior.log.duration = 22.;
+    let mut next = LogBuilder::new();
+    next.continue_live(&prior);
+    let camera = |log: &Log| park_view(&log.gears, log.duration, log.speed.sample(log.duration).copied());
+    assert_eq!(camera(&next.log), camera(&prior.log));
+    assert_eq!(camera(&next.log).lift, 1.);
+    assert_eq!(manoeuvring(&next.log, 22.), 1.);
+
+    next.log.gears.change(22., ape::REVERSE);
+    next.log.duration = 22.1;
+    let mut again = LogBuilder::new();
+    again.continue_live(&next);
+    assert_eq!(camera(&again.log).lift, 1.);
+    assert_eq!(camera(&again.log), camera(&next.log));
+    assert_eq!(again.log.gears.len(), 3);
+}
+
+#[test]
 fn stationary_record_clock_cannot_grow_the_retained_history() {
     let mut prior = LogBuilder::new();
-    for i in 0..2200 {
+    for i in 0..4500 {
         let log = &mut prior.log;
         add_pose(&mut log.poses, 0., 1, i as f32 / 100., 0., 0.);
         add_fix(&mut log.route, 0., 0.4, 0.2 + f64::from(i) * 1e-9, 0.);
         log.landmarks.commit(0., ());
+        log.speed.push(0., 0.);
     }
     let mut next = LogBuilder::new();
     next.continue_live(&prior);
-    assert_eq!(next.log.poses.len(), 2048);
+    assert_eq!(next.log.poses.len(), 4096);
     assert_eq!(next.log.poses.last(), prior.log.poses.last());
-    assert_eq!(next.log.route.len(), 2049);
+    assert_eq!(next.log.route.len(), 4097);
     assert_eq!(next.log.route[0], prior.log.route[0]);
     assert!(next.log.route[1].gap);
     assert_eq!(next.log.landmarks.len(), 1024);
+    assert_eq!(next.log.speed.len(), 2048);
 }
 
 #[test]

@@ -17,7 +17,7 @@ impl SceneLayer for StreetDetails {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
-        let on = f.quality == Quality::Full && f.layers.has(Toggle::RealBuildings) && f.layers.render_mode().uses_map()
+        let on = crate::render::quality::BROWSER_DETAIL && f.quality == Quality::Full && f.layers.has(Toggle::RealBuildings) && f.layers.render_mode().uses_map()
             && r.scenery_detail() != SceneryDetail::Off && r.parked.is_none();
         if !on {
             r.scenery.details.pending = false;

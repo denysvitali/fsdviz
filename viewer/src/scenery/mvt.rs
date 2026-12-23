@@ -256,6 +256,8 @@ pub struct Bridge {
     pub line: Vec<[f32; 2]>,
     pub half_width: f32,
     pub layer: u8,
+    pub railway: bool,
+    pub path: bool,
 }
 
 const MAX_BRIDGES: usize = 512;
@@ -413,9 +415,9 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
         if kind != 3 {
             continue;
         }
-        let (mut height, mut min_height, mut colour_value, mut hidden) = (DEFAULT_HEIGHT, 0.0, None, false);
+        let (mut height, mut min_height, mut colour_value, mut hidden) = (None, 0.0, None, false);
         layer.tags(tags, |key, value| match (key, value) {
-            (b"render_height", Value::Number(n)) if n.is_finite() => height = n as f32,
+            (b"render_height", Value::Number(n)) if n.is_finite() => height = Some(n as f32),
             (b"render_min_height", Value::Number(n)) if n.is_finite() => min_height = n as f32,
             (b"hide_3d", Value::Bool(b)) => hidden = b,
             (b"colour", Value::Text(t)) => colour_value = colour(t),
@@ -425,9 +427,19 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
         if hidden {
             continue;
         }
-        let height = height.clamp(0.0, MAX_HEIGHT);
+        let missing = height.is_none();
+        let height = height.unwrap_or(DEFAULT_HEIGHT).clamp(0.0, MAX_HEIGHT);
         let min_height = min_height.clamp(0.0, height);
+        let start = out.footprints.len();
         geometry(&mut out, geom, layer.scale, (height, min_height, colour_value))?;
+        // OpenFreeMap groups the fallback-height buildings of a tile into
+        // one multipolygon. Preserve an individually tagged five-metre roof.
+        let group = &mut out.footprints[start..];
+        if missing || (height == DEFAULT_HEIGHT && group.len() > 1) {
+            for footprint in group {
+                footprint.design.default_height = true;
+            }
+        }
     }
     Ok(out)
 }
@@ -494,6 +506,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
             b"primary" | b"secondary" => 5.1,
             b"tertiary" | b"minor" => 4.2,
             b"service" | b"track" => 2.8,
+            b"rail" => 2.4,
             b"path" => 1.8,
             _ => continue,
         };
@@ -502,7 +515,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
             if out.bridges.len() >= MAX_BRIDGES {
                 return Err(Error::TooLarge);
             }
-            out.bridges.push(Bridge { line, half_width, layer: level });
+            out.bridges.push(Bridge { line, half_width, layer: level, railway: class == b"rail", path: class == b"path" });
             Ok(())
         })?;
     }
@@ -630,7 +643,10 @@ mod tests {
         assert!(area(&b.points[0..4]) > 0.0 && area(&b.points[4..8]) < 0.0);
         // hide_3d outlines are skipped; missing heights take the default.
         assert!(buildings(&synthetic(&[3, 3])).unwrap().footprints.is_empty());
-        assert_eq!(buildings(&synthetic(&[])).unwrap().footprints[0].height, DEFAULT_HEIGHT);
+        let missing = buildings(&synthetic(&[])).unwrap();
+        assert_eq!(missing.footprints[0].height, DEFAULT_HEIGHT);
+        assert!(missing.footprints[0].design.default_height);
+        assert!(!f.design.default_height);
         assert!(buildings(&synthetic(&[9, 0])).is_err());
         assert!(buildings(&synthetic(&[0])).is_err());
         assert_eq!(buildings(&[]).unwrap(), Buildings::default());
@@ -664,6 +680,9 @@ mod tests {
         }
         field(&mut layer, 4, &[6 << 3, 4]); // sint64 2
         field(&mut layer, 4, &[6 << 3, 2]); // sint64 1
+        let mut rail = vec![];
+        field(&mut rail, 1, b"rail");
+        field(&mut layer, 4, &rail);
         for tags in [
             &[0, 0, 1, 1, 2, 3][..], // bridge
             &[0, 0, 1, 2], // tunnel
@@ -671,6 +690,8 @@ mod tests {
             &[0, 0, 3, 4], // one way
             &[0, 0, 4, 4], // ramp
             &[0, 0], // street
+            &[0, 5, 1, 1], // railway bridge, never a street
+            &[0, 5], // surface railway, never a bridge
         ] {
             let mut f = vec![3 << 3, 2];
             field(&mut f, 2, tags);
@@ -686,7 +707,8 @@ mod tests {
         assert_eq!(data.streets.iter().filter(|r| r.align).count(), 2);
         assert!(data.streets.iter().all(|r| r.align != (r.oneway || r.ramp || r.structure)));
         let ways = data.bridges;
-        assert_eq!(ways.len(), 2);
+        assert_eq!(ways.len(), 4);
+        assert!(!ways[0].railway && ways[2].railway);
         assert_eq!(ways[0].layer, 2);
         assert_eq!(ways[1].line, [[20.0 / 4096.0, 30.0 / 4096.0], [0.0, 30.0 / 4096.0]]);
         assert_eq!(buildings(&tile).unwrap().footprints.len(), 1);
@@ -725,7 +747,7 @@ mod tests {
                     break;
                 }
             }
-            let _ = ground::decode(&t);
+            let _ = ground::decode(&t, 1600.);
             if let Ok(data) = transportation(&t) {
                 for align in [true, false] {
                     let streets = data.streets.iter().filter(|r| r.align == align);

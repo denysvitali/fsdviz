@@ -10,6 +10,7 @@
 //! route ([`Evidence::observe`]), known long before the car gets there, so
 //! no building disappears beside it. Pure; tested natively.
 use super::buildings_mesh::Plan;
+use crate::analysis::forecast::{current_forecast, samples};
 use crate::analysis::pose::{drive_poses, pose_at, through, with_poses, PoseSample, Poses};
 use crate::analysis::route::{Pose, Timed};
 use crate::analysis::manoeuvre::manoeuvring;
@@ -39,6 +40,10 @@ const ROUTE_AHEAD: f64 = 250.0;
 /// Registration still moves before the car gets there. Clear only what
 /// the route really crosses, [`MARGIN`] included.
 const AHEAD_HALF: f32 = 1.0;
+/// A parked car can come very close to a wall. The persistent trail
+/// includes MARGIN and half a cell of rounding. Test the body separately
+/// in the current frame to avoid permanently cutting an adjacent wall.
+const PARKING_HALF: f32 = 0.25;
 /// Half a lane: lane centres mark the whole lane.
 const LANE_HALF: f32 = 1.5;
 const EDGE_HALF: f32 = 0.3;
@@ -212,7 +217,6 @@ impl Evidence {
             self.clear();
         }
         self.route_only = route_only;
-        let half = if route_only { AHEAD_HALF } else { DRIVEN_HALF_WIDTH as f32 };
         self.plane = Some(local);
         if self.last.is_some_and(|t| time < t - 0.5) {
             self.rewind(time);
@@ -220,6 +224,7 @@ impl Evidence {
         }
         let since = self.last.filter(|&t| t <= time);
         let driving = !route_only && manoeuvring(log, time) == 0.;
+        let half = if route_only { AHEAD_HALF } else if driving { DRIVEN_HALF_WIDTH as f32 } else { PARKING_HALF };
         with_poses!(poses, route => {
             let route = through(route, time);
             let from = since.map_or(route.len().saturating_sub(BACKFILL), |t| route.partition_point(|p| p.time() < t).saturating_sub(1));
@@ -275,6 +280,26 @@ impl Evidence {
             }
             self.line([w[0].east(), w[0].north()], [w[1].east(), w[1].north()], AHEAD_HALF, time);
             self.foreseen = Some(w[1].time());
+        }
+    }
+
+    /// Live can drive out of a space before its lane estimates settle.
+    /// Keep the immediate, engaged plan clear of mapped walls too. Limit it
+    /// to the car's width and the first few metres of forward travel.
+    pub fn planned(&mut self, log: &Log, poses: Poses<'_>, time: f64) {
+        let Some((stamp, plan)) = current_forecast(log, time) else { return };
+        let Some(at) = with_poses!(poses, r => pose_at(r, stamp)) else { return };
+        if !at.heading.is_finite() || (at.time - stamp).abs() > 0.15 {
+            return;
+        }
+        let mut last = [at.east, at.north];
+        for p in samples(plan) {
+            if p.z > 0. || p.x * p.x + p.z * p.z > 12. * 12. {
+                break;
+            }
+            let next = to_plane(&at, -p.z, -p.x);
+            self.line(last, next, AHEAD_HALF, time);
+            last = next;
         }
     }
 
@@ -350,8 +375,36 @@ impl Cover {
     }
 }
 
+/// Hold the last measured street frame briefly through a junction.
+/// Recheck the same walls against *current* evidence in this frame, so
+/// dropping the street match doesn't take a whole city block with it.
+pub struct StreetFit {
+    pub pose: PoseSample,
+    pub time: f64,
+    pub epoch: u64,
+    pub half: [f64; 2],
+    pub path: Vec<[f32; 2]>,
+}
+
+impl StreetFit {
+    pub fn motion(&self, pose: &PoseSample, time: f64, ev: &Evidence) -> Option<glam::Mat4> {
+        if pose.gap || self.epoch != ev.epoch || !(0. ..5.).contains(&(time - self.time)) { return None; }
+        let r = crate::analysis::pose::relative(Some(&self.pose), Some(pose));
+        if r.dx.hypot(r.dz) > 28. { return None; }
+        let offset = glam::Vec3::new(r.dx as f32, 0., r.dz as f32);
+        Some(glam::Mat4::from_translation(offset) * glam::Mat4::from_rotation_y(r.s.atan2(r.c) as f32))
+    }
+
+    pub fn recheck(&self, plan: &Plan, model: glam::Mat4, cut: &TileCut, ev: &Evidence, motion: glam::Mat4) -> Vec<Placement> {
+        if cut.offsets.is_empty() { return vec![]; }
+        let mut fits = setbacks(plan, motion.inverse() * model, cut, ev, &self.pose, self.half, &self.path);
+        fits.retain(|fit| cut.offsets.iter().any(|p| fit.id == p.id));
+        fits
+    }
+}
+
 /// Decimetres packed into the two visibility texels (buildings.wgsl).
-/// Offsets are in the scene, with a second component only for compacted
+/// Offsets are in the matched street frame. A second component denotes compacted
 /// footprints. The 3D map moves no building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Placement {
@@ -570,7 +623,17 @@ impl Foreground {
         Self(samples)
     }
 
-    pub fn blockers(&self, plan: &Plan, model: glam::Mat4, hidden: &[bool], offsets: &[Placement]) -> Vec<usize> {
+    /// Unlike the rear-axle trail, use the precise position of both
+    /// bumpers as the car swings into a space, even without measured lanes.
+    pub fn body(&mut self, fp: crate::analysis::clearance::Footprint) {
+        let steps = ((fp.rear - fp.front).abs() * 2.).ceil().clamp(1., 32.) as usize;
+        for i in 0..=steps {
+            let z = fp.front + (fp.rear - fp.front) * i as f64 / steps as f64;
+            self.0.push((glam::Vec3::new(0., 0.8, z as f32), fp.half_width as f32 + 0.15));
+        }
+    }
+
+    pub fn blockers(&self, plan: &Plan, model: glam::Mat4, hidden: &[bool], offsets: &[Placement], motion: glam::Mat4) -> Vec<usize> {
         let inverse = model.inverse();
         let mut blocked = vec![];
         for &(sample, radius) in &self.0 {
@@ -593,6 +656,7 @@ impl Foreground {
                 if blocked.contains(&fit.id) { continue; }
                 let scale = if fit.dz.is_some() { 0.875 } else { 1. };
                 let shift = glam::Vec3::new(fit.dx as f32, 0., fit.dz.unwrap_or(0) as f32) * 0.1;
+                let shift = motion.transform_vector3(shift) + motion.w_axis.truncate() * (1. - scale);
                 let q = inverse.transform_point3((sample - shift) / scale);
                 if hit(fit.id, [q.x, q.y], radius / scale) { blocked.push(fit.id); }
             }
@@ -735,7 +799,7 @@ mod tests {
         let buildings = plan(&[([5., -2.], [11., 2.], 0.), ([5., 6.], [11., 10.], 0.)]);
         let model = Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2);
         let blocked = |eye, cars: &[Track]| Foreground::new(eye, 0., cars)
-            .blockers(&buildings, model, &[false; 2], &[]);
+            .blockers(&buildings, model, &[false; 2], &[], glam::Mat4::IDENTITY);
         assert_eq!(blocked(Vec3::new(12., 9., 0.), &[]), [0]);
         assert!(blocked(Vec3::new(-12., 9., 0.), &[]).is_empty());
         assert!(blocked(Vec3::new(10., 50., 0.), &[]).is_empty());
@@ -833,6 +897,58 @@ mod tests {
     }
 
     #[test]
+    fn a_live_plan_protects_only_the_immediate_forward_path() {
+        use crate::log::{Forecast, FORECAST_POINTS, FORECAST_STRIDE};
+        let mut log = Log::default();
+        drive(&mut log, 1);
+        let mut data = [0; FORECAST_POINTS * FORECAST_STRIDE];
+        for (i, row) in data.chunks_exact_mut(FORECAST_STRIDE).enumerate() {
+            row[0] = i as i16 * 100;
+            row[1] = i as i16 * 25;
+        }
+        log.forecasts.push(1., Forecast { duration: 4., data });
+        let plan = plan(&[
+            ([16., 2.], [18., 6.], 0.), ([16., -6.], [18., -3.], 0.),
+            ([27., 2.], [35., 7.], 0.), ([16., 2.], [18., 6.], 5.),
+        ]);
+        let hidden = |time| {
+            let mut ev = Evidence::default();
+            ev.planned(&log, Poses::Local(&log.poses), time);
+            let mut cut = TileCut::new(plan.parts.len());
+            cut.rebuild(&plan, &ev, Affine2::from_points([0., 0.], [1., 0.], [0., 1.]));
+            cut.hidden
+        };
+        assert_eq!(hidden(1.), [true, false, false, false]);
+        assert_eq!(hidden(1.2), [false; 4]);
+    }
+
+    #[test]
+    fn parking_leaves_room_for_both_bumpers_but_keeps_an_adjacent_wall() {
+        let mut log = Log { duration: 1., ..Log::default() };
+        drive(&mut log, 1);
+        log.speed.push(1., -2.);
+        let pose = pose_at(&log.poses, 1.).unwrap();
+        let car = crate::analysis::clearance::Footprint { front: -3.7, rear: 1., half_width: 1., wheelbase: 2.9, mirrors: [-1.9, 1.12] };
+        let mut ev = Evidence::default();
+        observe(&mut ev, &log, 1.);
+        let plan = plan(&[
+            ([2., 2.1], [16., 9.], 0.),
+            ([13.5, -2.], [20., 2.], 0.),
+            ([8., -2.], [9.5, 2.], 0.),
+        ]);
+        let mut cut = TileCut::new(plan.parts.len());
+        cut.rebuild(&plan, &ev, Affine2::from_points([0., 0.], [1., 0.], [0., 1.]));
+        assert!(!cut.hidden[0]);
+        let mut foreground = Foreground::default();
+        foreground.body(car);
+        let model = glam::Mat4::from_cols(
+            (-glam::Vec3::Z).extend(0.), (-glam::Vec3::X).extend(0.), glam::Vec3::Y.extend(0.),
+            glam::Vec3::new(0., 0., pose.east as f32).extend(1.),
+        );
+        assert_eq!(foreground.blockers(&plan, model, &[false; 3], &[], glam::Mat4::IDENTITY), [1, 2]);
+    }
+
+    #[test]
     fn a_parked_car_and_lanes_guessed_in_reverse_keep_the_house() {
         use crate::analysis::velocity::test_track;
         let to_local = Affine2::from_points([0.0, 0.0], [1.0, 0.0], [0.0, 1.0]);
@@ -923,11 +1039,28 @@ mod tests {
         assert_eq!(offsets.len(), 2);
         assert!(offsets.iter().any(|p| p.id == 0 && p.dx >= 35));
         assert!(offsets.iter().any(|p| p.id == 1 && p.dx <= -37));
+        // Lose the match on a right turn. The fit and the camera must
+        // keep testing the same wall, even when its shift is now along z.
+        let frame = StreetFit { pose, time: 3., epoch: ev.epoch, half: [4., 2.25], path: vec![[0., 20.], [0., -20.]] };
+        let next = PoseSample { time: 4., east: 34., heading: -std::f64::consts::FRAC_PI_2, ..pose };
+        let m = frame.motion(&next, 4., &ev).unwrap();
+        cut.offsets = offsets;
+        assert_eq!(frame.recheck(&plan, m * model, &cut, &ev, m), cut.offsets);
+        let sample = m.transform_point3(glam::Vec3::new(16., 0.8, 0.));
+        let foreground = Foreground(vec![(sample, 0.3)]);
+        assert_eq!(foreground.blockers(&plan, m * model, &cut.hidden, &cut.offsets, m), [0]);
+        assert!(frame.motion(&next, 2.9, &ev).is_none());
+        assert!(frame.motion(&next, 9., &ev).is_none());
+        assert!(frame.motion(&PoseSample { gap: true, ..next }, 4., &ev).is_none());
+        assert!(frame.motion(&PoseSample { east: 90., ..next }, 4., &ev).is_none());
         // A vehicle in the way leaves no valid small translation.
         ev.disc(26., -5., 1., 3.);
         let offsets = setbacks(&plan, model, &cut, &ev, &pose, [4., 2.25], &[[0., 20.], [0., -20.]]);
         assert_eq!(offsets.len(), 1);
         assert_eq!(offsets[0].id, 1);
+        assert_eq!(frame.recheck(&plan, m * model, &cut, &ev, m), offsets);
+        ev.clear();
+        assert!(frame.motion(&next, 4., &ev).is_none());
     }
 
     #[test]

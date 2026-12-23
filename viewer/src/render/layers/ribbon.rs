@@ -289,6 +289,18 @@ mod gpu {
                 p.support.count = 0;
                 r.request_redraw();
             }
+            #[cfg(feature = "capture")]
+            if let Some(path) = &r.driven_path {
+                let kit = p.kit.clone();
+                p.ribbon.write(&kit, &ribbon(path, true));
+                p.show_ribbon = p.ribbon.count > 0;
+                p.show_comparison = false;
+                kit.write(&p.uniform, &FlatUniform {
+                    place: [1., 0., 0., 0.], paint: [0., 0., 1., 0.], ..Default::default()
+                });
+                r.request_redraw();
+                return;
+            }
             let plan = f.layers.has(Toggle::Route).then(|| current_forecast(f.log, f.time)).flatten();
             let Some((time, forecast)) = plan else {
                 if p.show_ribbon {

@@ -167,7 +167,7 @@ pub(super) fn parse(rest: &[u8], offset: u64) -> Option<Result<Record<'_>, Error
 
 /// Borrow the next record of an expanded block. The block CRC already covers
 /// these bytes, and checking them again took a quarter of the decode time.
-pub(super) fn parse_in_block(rest: &[u8], offset: u64) -> Option<Result<Record<'_>, Error>> {
+pub(crate) fn parse_in_block(rest: &[u8], offset: u64) -> Option<Result<Record<'_>, Error>> {
     if rest.len() < HEAD {
         return None;
     }

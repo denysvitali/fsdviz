@@ -6,6 +6,8 @@ use crate::log::Log;
 
 /// Seconds around a reverse that belong to the manoeuvre, then fade.
 const HOLD: [f64; 2] = [12., 20.];
+/// Speed history the rolling live window needs for the same fade.
+pub(crate) const HISTORY: f64 = HOLD[1];
 /// km/h within a few seconds: driving on ends it.
 const PACE: [f64; 2] = [10., 18.];
 const PACE_SPAN: f64 = 3.;

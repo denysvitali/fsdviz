@@ -54,9 +54,6 @@ impl Luma {
     /// From RGBA8 pixels (sRGB values: the photo as seen).
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Luma {
         let data = rgba.chunks_exact(4).map(|p| ((u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) >> 8) as u8).collect();
-        #[cfg(not(any(test, target_arch = "wasm32")))]
-        let green = Vec::new();
-        #[cfg(any(test, target_arch = "wasm32"))]
         let green = rgba.chunks(32).map(|pixels| {
             pixels.chunks_exact(4).enumerate().fold(0, |bits, (i, p)| {
                 let [r, g, b] = [i16::from(p[0]), i16::from(p[1]), i16::from(p[2])];
@@ -631,12 +628,10 @@ pub enum Observation {
 }
 
 impl Observation {
-    /// A centreline supported on both sides of the car resolves repeated
-    /// paint one lane over. Prefer the photo when the two agree locally.
+    /// A centreline supported on both sides of the car owns registration,
+    /// even when the nearby photo has a slightly different offset.
     pub fn measured(paint: Option<Estimate>, street: Option<Estimate>) -> Self {
-        let Some(road) = street else { return Self::Sample(paint) };
-        let close = paint.filter(|p| (p.right - road.right).abs() <= 1.2 && (p.yaw - road.yaw).abs() <= 0.03);
-        Self::Street(close.unwrap_or(road))
+        street.map_or(Self::Sample(paint), Self::Street)
     }
 }
 
@@ -1120,7 +1115,7 @@ mod tests {
     }
 
     #[test]
-    fn street_tracks_a_bend_and_rejects_a_photo_one_lane_over() {
+    fn street_tracks_a_bend_independently_of_near_or_far_photo_paint() {
         let mut snap = Snap::default();
         let road = Estimate { right: 3., yaw: -0.02, confidence: 0.75 };
         let alias = Estimate { right: -0.2, ..road };
@@ -1129,9 +1124,9 @@ mod tests {
         let paint = Estimate { right: 3.2, yaw: 0.01, confidence: 0.8 };
         let turn = Estimate { yaw: 0., ..road };
         snap.step(0.25, 250., 1., Observation::measured(Some(paint), Some(turn)), Clock::Wall);
-        assert_eq!(snap.tracking, Tracking::Locked(paint, None));
+        assert_eq!(snap.tracking, Tracking::Locked(turn, None));
         snap.step(0.5, 500., 1., Observation::measured(None, Some(alias)), Clock::Wall);
-        assert_eq!(snap.tracking, Tracking::Locked(paint, Some((alias, 1))));
+        assert_eq!(snap.tracking, Tracking::Locked(turn, Some((alias, 1))));
     }
 
     #[test]

@@ -14,10 +14,8 @@ use std::rc::Rc;
 /// (level, texture edge): near ≈ 0.15 m per pixel at 47° N in the browser
 /// (z19, 3×3 over ≈ 160 m), 0.3 m on the AP pane (oblique views); far ≈
 /// 0.6 / 1.2 m over ≈ 625 m.
-#[cfg(target_arch = "wasm32")]
-pub const LEVELS: [(RoofLevel, u32); 2] = [(RoofLevel { zoom: 19, tiles: 3 }, 1024), (RoofLevel { zoom: 17, tiles: 3 }, 1024)];
-#[cfg(not(target_arch = "wasm32"))]
-pub const LEVELS: [(RoofLevel, u32); 2] = [(RoofLevel { zoom: 19, tiles: 3 }, 512), (RoofLevel { zoom: 17, tiles: 3 }, 512)];
+const EDGE: u32 = if crate::render::quality::BROWSER_DETAIL { 1024 } else { 512 };
+pub const LEVELS: [(RoofLevel, u32); 2] = [(RoofLevel { zoom: 19, tiles: 3 }, EDGE), (RoofLevel { zoom: 17, tiles: 3 }, EDGE)];
 /// GPU bytes, taken from the aerial texture budget.
 pub const BYTES: usize = texture_bytes(LEVELS[0].1, LEVELS[0].1) + texture_bytes(LEVELS[1].1, LEVELS[1].1);
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;

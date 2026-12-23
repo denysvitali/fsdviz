@@ -280,7 +280,7 @@ impl Painter {
                 let near = f32::from(near[x]) / 255.;
                 // Gardens fill a suburb. Commercial blocks and old towns are
                 // paved from wall to wall.
-                let lot = ease(0.36, 0.56, near + 1.15 * dense + 0.62 * (zone - 0.45).max(0.));
+                let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * (zone - 0.45).max(0.));
                 if lot > 0. {
                     let alpha = (lot * 256.) as u16;
                     blend(&mut cover[..3], &LOT, alpha);

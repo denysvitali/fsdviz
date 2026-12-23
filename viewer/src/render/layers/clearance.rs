@@ -99,6 +99,8 @@ pub struct Moment<'a> {
     pub presence: f32,
     /// Show uncertainty during a manoeuvre, never for a pending file read.
     pub status: bool,
+    /// The live camera sees both bumpers, including the trailing one.
+    pub follow: bool,
 }
 
 impl Moment<'_> {
@@ -113,7 +115,7 @@ impl Moment<'_> {
             // seek. Drop the previous reading while that block loads.
             let pending = contour.is_none() && log.proximity_index_at(time)
                 .is_some_and(|i| time - log.proximity_time(i) < 0.5);
-            f(Moment { fp, contour, arc, presence, status: parking && !pending })
+            f(Moment { fp, contour, arc, presence, status: parking && !pending, follow: false })
         })
     }
 }
@@ -394,9 +396,9 @@ impl Overlay {
         }
     }
 
-    /// The honest empty states, beyond the leading bumper.
-    pub fn status(&mut self, fp: &Footprint, reverse: bool, text: &str) {
-        let at = chip_anchor(fp, if reverse { Sector::Rear } else { Sector::Front });
+    /// Keep warnings about missing data clear of the steering guides.
+    pub fn status(&mut self, fp: &Footprint, behind: bool, text: &str) {
+        let at = chip_anchor(fp, if behind { Sector::Rear } else { Sector::Front });
         self.chip(at, MUTED, false, &[(&[(text, 13.0)], 0xdde3ea)]);
     }
 
@@ -412,10 +414,11 @@ impl Overlay {
         if let Some(c) = m.contour {
             o.wall(fp, c);
         }
+        let behind = if m.follow { !reverse } else { reverse };
         match Reading::of(fp, m.contour) {
-            Reading::NoData if full && m.status => o.status(fp, reverse, "NO DATA"),
-            Reading::NoReturns if full && m.status => o.status(fp, reverse, "NO RETURNS"),
-            Reading::Unconfirmed if full && m.status => o.status(fp, reverse, "UNCONFIRMED"),
+            Reading::NoData if full && m.status => o.status(fp, behind, "NO DATA"),
+            Reading::NoReturns if full && m.status => o.status(fp, behind, "NO RETURNS"),
+            Reading::Unconfirmed if full && m.status => o.status(fp, behind, "UNCONFIRMED"),
             Reading::Measured(c) => {
                 o.gaps(fp, &c);
                 if let Some(n) = c.nearest.filter(|_| full) {
@@ -617,7 +620,7 @@ mod gpu {
             && presence(f.log.gear_at(f.time), f.log.speed.sample(f.time).copied()) > 0.0
     }
 
-    type DrawnKey = (f64, u64, Option<(u32, bool)>);
+    type DrawnKey = (f64, u64, Option<(u32, bool, bool)>);
 
     /// The park assist layer.
     #[derive(Default)]
@@ -670,8 +673,9 @@ mod gpu {
                 r.request_redraw();
             }
             let overlay = match active {
-                Some((fp, gear, pres)) => Moment::at(f.log, f.time, fp, gear, pres, |moment| {
-                    let key = (f.time, f.records, Some((pres.to_bits(), moment.contour.is_some())));
+                Some((fp, gear, pres)) => Moment::at(f.log, f.time, fp, gear, pres, |mut moment| {
+                    moment.follow = r.live.is_some() && f.view == crate::render::camera::View::Follow;
+                    let key = (f.time, f.records, Some((pres.to_bits(), moment.contour.is_some(), moment.follow)));
                     if self.drawn == Some(key) {
                         return None;
                     }
@@ -759,13 +763,16 @@ mod tests {
                 [(145.0 + 700.0 * a.cos()) as i16, (700.0 * a.sin()) as i16]
             })
             .collect();
-        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true };
+        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, follow: true };
         let o = Overlay::build(&moment(Some(Contour::new(&empty)), arc, 1.0));
         assert_eq!(o.labels, ["NO RETURNS"]);
+        assert!(o.screen.iter().all(|v| v.position[2] < CAR.front as f32));
         assert!(!styles(&o).contains(&(Style::Gap as u8)));
         // The corridor still shows where the car will go.
         assert!(o.vertices.iter().any(|v| v.position[2] > CAR.rear as f32 + 2.0));
-        assert_eq!(Overlay::build(&moment(None, None, 1.0)).labels, ["NO DATA"]);
+        let stopped = Overlay::build(&moment(None, None, 1.0));
+        assert_eq!(stopped.labels, ["NO DATA"]);
+        assert!(stopped.screen.iter().all(|v| v.position[2] > CAR.rear as f32));
         // Fading out with speed: no chips or corridor.
         let o = Overlay::build(&moment(None, arc, 0.5));
         assert!(o.labels.is_empty() && o.vertices.is_empty() && o.screen.is_empty());
@@ -776,7 +783,7 @@ mod tests {
         let ring = [200, 148, 201, 148, 456, -45, 456, -50];
         let contour = Contour { ring: &ring, cm: Some(&[55, 55, 86, 86]) };
         let moment = Moment {
-            fp: CAR, contour: Some(contour), presence: 1., status: false,
+            fp: CAR, contour: Some(contour), presence: 1., status: false, follow: true,
             arc: Arc::new(crate::log::ape::DRIVE, 0., CAR.wheelbase),
         };
         let o = Overlay::build(&moment);

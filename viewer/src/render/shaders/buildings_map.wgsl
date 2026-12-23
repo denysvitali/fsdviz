@@ -120,7 +120,8 @@ fn map_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let edge = size.y - h;
 
     // Paler with height, darker where the ground and the eaves shade it.
-    var wall = input.colour * mix(0.84, 1.03, smoothstep(0.0, max(6.0, size.y), h));
+    let plaster = mix(input.colour, vec3f(0.46, 0.41, 0.35), 0.20);
+    var wall = plaster * mix(0.76, 1.01, smoothstep(0.0, max(6.0, size.y), h));
     wall *= mix(0.74, 1.0, smoothstep(0.0, 1.5, h));
     if (!under_gable) {
         wall *= mix(0.58, 1.0, smoothstep(0.05, 0.85, edge));
@@ -162,6 +163,17 @@ fn map_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     // Homes leave some bays blank; French windows on some upper floors.
     let blank = !business && !door && count > 2.0 && pick > 0.91;
     let tall = kind == 2u && level > 0.5 && fract(input.style * 7.3) > 0.45;
+    // The same recessed bays as the photo view, sized to each mapped
+    // wall. Leave the shop, entrance and plain industrial bays alone.
+    if (textureDimensions(facades).x > 1u && !business && !door && !blank && pitch >= 2.1 && storey >= 2.45) {
+        let row = select(select(0., 1., input.style < 0.29), 2., floors > 3. || kind == 2u);
+        let uv = vec2f(p.x / pitch + 0.5, y / storey);
+        let pixel = blur / vec2f(pitch, storey);
+        let light = map_room(bay, seed, false) * night();
+        let detail = 1. - smoothstep(0.09, 0.30, max(pixel.x, pixel.y));
+        let finish = facade_bay(input, wall, uv, row, pick, pixel, light * detail);
+        return mix(wall * 0.87, finish, detail);
+    }
     var half_width = min(0.5 + 0.16 * fract(input.style * 5.1), pitch * 0.30);
     var foot = 0.31 * storey;
     if (business) {

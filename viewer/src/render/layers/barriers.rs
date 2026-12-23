@@ -1,7 +1,10 @@
 //! Inferred guardrails: `analysis::barriers::barrier_parts` lays out posts, the
 //! folded W-section, bolts and reflectors as unit boxes; this draws them
 //! as instanced boxes. Live places the last two observed strips in the
-//! current pose and blends their visibility. Never cross a pose gap.
+//! current pose and blends overlapping faces. Never cross a pose gap.
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+pub(crate) mod verge;
+
 use crate::analysis::barriers::BoxPart;
 use crate::analysis::pose::Relative;
 use glam::{EulerRot, Mat4, Vec3};
@@ -21,21 +24,24 @@ pub fn part_matrix(p: &BoxPart) -> Mat4 {
 }
 
 /// Register the two scans separately so a moving camera cannot drag an
-/// old strip with it. Blending changes only visibility at measured points.
+/// old strip with it. Blend in the newer packet’s frame.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 fn packets<P: crate::analysis::route::Pose>(
     stream: &crate::log::model::Lists<crate::log::ObsPoint>, poses: &[P], now: f64,
     pose: Option<&crate::analysis::pose::PoseSample>, live: bool,
 ) -> [Option<(usize, Mat4, f32)>; 2] {
-    use crate::analysis::barriers::EDGE_LIFETIME;
+    use crate::analysis::barriers::edge_lifetime;
     use crate::analysis::pose::{crosses_pose_gap, pose_at, relative};
     use crate::analysis::route::route_index;
     const FADE: f64 = 0.16;
     let Some(i) = stream.index_at(now) else { return [None; 2] };
+    // Slow dense scans can be nearly two seconds apart on turns. Only
+    // hold them longer if both poses are known in the same segment.
+    let life = |j| edge_lifetime(if live { stream.items(j).len() } else { 0 });
     let frame = |j| {
         let stamp = stream.time(j);
         let age = now - stamp;
-        if age >= EDGE_LIFETIME { return None; }
+        if age >= life(j) { return None; }
         match route_index(poses, stamp) {
             None if age >= 0.1 => return None,
             Some(k) if crosses_pose_gap(poses, Some(k), route_index(poses, now)) => return None,
@@ -45,7 +51,7 @@ fn packets<P: crate::analysis::route::Pose>(
         let registered = source.is_some() && pose.is_some();
         if !registered && (j != i || (live && age >= 0.1)) { return None; }
         let m = packet_frame(&relative(source.as_ref(), pose));
-        let opacity = if live { ((EDGE_LIFETIME - age) / FADE).min(1.) as f32 } else { 1. };
+        let opacity = if live { ((life(j) - age) / FADE).min(1.) as f32 } else { 1. };
         Some((m, opacity, registered))
     };
     let Some((m, opacity, registered)) = frame(i) else { return [None; 2] };
@@ -55,11 +61,12 @@ fn packets<P: crate::analysis::route::Pose>(
         return current;
     }
     let interval = stream.time(i) - stream.time(i - 1);
-    if !(FADE..EDGE_LIFETIME).contains(&interval) { return current; }
+    let previous_life = life(i - 1);
+    if !(FADE..previous_life).contains(&interval) { return current; }
     let Some((old, alpha, _)) = frame(i - 1) else { return current };
     // Two linear alpha ramps expose 25% of the asphalt halfway through
     // a continuous strip. Cubic ramps keep the leak below 2%.
-    let u = (age / FADE.min(EDGE_LIFETIME - interval)).min(1.) as f32;
+    let u = (age / FADE.min(previous_life - interval)).min(1.) as f32;
     let t = u * u * (3. - 2. * u);
     [Some((i - 1, old, alpha * (1. - t.powi(3)))), Some((i, m, 1. - (1. - t).powi(3)))]
 }
@@ -70,13 +77,13 @@ pub use gpu::Barriers;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::barriers::{barrier_parts, observed_parts, off_tracks, rail_parts, raised_edges};
+    use crate::analysis::barriers::{barrier_parts, observed_bands, observed_edges, off_tracks, rail_parts, raised_edges, street_edges, EdgePoint, CAP, WALL};
     use crate::analysis::guard_rail::{guard_rail, turn_over, POST};
     use crate::analysis::pose::{relative, with_poses};
     use crate::analysis::world::Section;
     use crate::render::frame::{Frame, Toggle};
     use crate::render::layers::traffic_mesh::{set_instances, unit_box, unit_strip};
-    use crate::render::material::{Alpha, MaterialParams};
+    use crate::render::material::{Alpha, Lamp, MaterialParams};
     use crate::render::model::GpuModel;
     use crate::render::quality::Quality;
     use crate::render::renderer::{ModelId, Renderer};
@@ -96,9 +103,10 @@ mod gpu {
             let id = *self.model.get_or_insert_with(|| {
                 let up = r.uploader();
                 // Galvanised and dull, so it still reads at night.
-                let (metallic, roughness) = if cfg!(target_arch = "wasm32") { (0.12, 0.5) } else { (0.35, 0.42) };
+                let (metallic, roughness) = if crate::render::quality::BROWSER_DETAIL { (0.12, 0.5) } else { (0.35, 0.42) };
                 let steel = MaterialParams {
-                    paint: true, metallic, roughness, env: 1.0, alpha, ..Default::default()
+                    paint: true, metallic, roughness, env: 1.0, alpha,
+                    lamp: Lamp { surface: Lamp::ROADSIDE, ..Default::default() }, ..Default::default()
                 };
                 let mesh = if alpha == Alpha::Batched { unit_strip() } else { unit_box() };
                 r.add_model(GpuModel::from_part(&up, &mesh, steel))
@@ -108,9 +116,22 @@ mod gpu {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    struct ScanKey {
+        i: usize,
+        fast: bool,
+        revision: Option<u64>,
+        live: bool,
+        mapped: bool,
+        ground: bool,
+    }
+
     #[derive(Default)]
     struct Layout {
-        key: Option<(usize, bool, Option<u64>, bool, bool)>,
+        key: Option<ScanKey>,
+        kerb: Option<verge::Mask>,
+        banks: std::rc::Rc<[verge::Bank]>,
+        runs: Vec<Vec<EdgePoint>>,
         parts: Vec<(Mat4, u32)>,
     }
 
@@ -143,41 +164,73 @@ mod gpu {
             // Finished rails for Replay's map, bare bands on the car's display.
             let mapped = cfg!(target_arch = "wasm32") && r.recorded.is_some();
             r.rails.clear();
+            r.kerbs = [None, None];
+            let ground = live && !mapped && !f.layers.has(Toggle::SignalsOnly)
+                && (f.layers.has(Toggle::Aerial) || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
+                && r.scenery_detail() != crate::render::quality::SceneryDetail::Off
+                && f.pose.is_some() && !f.log.route.is_empty();
             // Edge returns as of their packet, without those off road users.
             let returns = |i| {
                 let tracks = f.log.tracks.sample(stream.time(i)).map_or(&[][..], |j| f.log.tracks.items(j));
                 off_tracks(stream.items(i), tracks)
             };
-            let mut visible = visible;
-            if let (true, [Some((i, was, _)), Some((j, frame, u))]) = (mapped, visible) {
-                // Two crossfading scans would show one rail twice.
-                visible = [None; 2];
+            // Bin each scan only once, including during the transition.
+            let build = |runs, measured| if mapped { guard_rail(runs) } else { observed_bands(runs, measured) };
+            for (i, _, _) in visible.into_iter().flatten() {
+                let layout = &mut self.scans[i % 2];
+                let key = ScanKey { i, fast, revision: section.map(|s| s.revision), live, mapped, ground };
+                if layout.key == Some(key) { continue; }
+                layout.key = Some(key);
+                layout.kerb = None;
+                let parts = match section {
+                    Some(s) if mapped => guard_rail(crate::render::layers::lane_road::rails(s)),
+                    Some(s) => rail_parts(crate::render::layers::lane_road::rails(s), fast),
+                    None if live || mapped => {
+                        let points = returns(i);
+                        layout.runs = if mapped {
+                            raised_edges(&points)
+                        } else {
+                            let slow = f.log.speed.sample(stream.time(i)).is_some_and(|v| v.abs() < 54.);
+                            let dense = if slow { street_edges(&points) } else { vec![] };
+                            if dense.is_empty() {
+                                observed_edges(&points)
+                            } else {
+                                if ground {
+                                    layout.kerb = Some(verge::raster(&dense));
+                                    layout.banks = verge::banks(&dense);
+                                }
+                                dense
+                            }
+                        };
+                        build(layout.runs.clone(), layout.kerb.is_some())
+                    }
+                    None => barrier_parts(&returns(i), fast),
+                };
+                layout.parts = parts.iter().map(|p| (part_matrix(p), p.color)).collect();
+            }
+            for (i, frame, opacity) in visible.into_iter().flatten() {
+                let layout = &self.scans[i % 2];
+                if let Some(mask) = &layout.kerb {
+                    r.kerbs[i % 2] = Some(verge::Placement { mask: mask.clone(), banks: layout.banks.clone(), frame, opacity });
+                }
+            }
+            if let [Some((i, was, a)), Some((j, frame, b))] = visible {
+                // Fading both scans would show the same lip twice. Put
+                // them in one frame before matching their shared faces.
                 let step = frame.inverse() * was;
-                let mut old = raised_edges(&returns(i));
+                let mut old = self.scans[i % 2].runs.clone();
                 for p in old.iter_mut().flatten() {
                     let q = step.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
                     (p.x, p.z) = (q.x.into(), q.z.into());
                 }
-                for (runs, opacity) in turn_over(old, raised_edges(&returns(j)), u.into()) {
-                    let parts: Vec<_> = guard_rail(runs).iter().map(|p| (part_matrix(p), p.color)).collect();
-                    self.place(r, &parts, frame, opacity as f32, true);
+                let new = self.scans[j % 2].runs.clone();
+                for (runs, opacity) in turn_over(old, new, (b / (a + b)).into(), mapped) {
+                    if runs.is_empty() || opacity <= 0. { continue; }
+                    let parts: Vec<_> = build(runs, r.kerbs.iter().any(Option::is_some)).iter().map(|p| (part_matrix(p), p.color)).collect();
+                    self.place(r, &parts, frame, opacity as f32, mapped);
                 }
-            }
-            for (i, frame, opacity) in visible.into_iter().flatten() {
-                if opacity <= 0. { continue; }
-                let layout = &mut self.scans[i % 2];
-                let key = (i, fast, section.map(|s| s.revision), live, mapped);
-                if layout.key != Some(key) {
-                    layout.key = Some(key);
-                    let parts = match section {
-                        _ if mapped => guard_rail(section.map_or_else(|| raised_edges(&returns(i)), crate::render::layers::lane_road::rails)),
-                        Some(s) => rail_parts(crate::render::layers::lane_road::rails(s), fast),
-                        None if live => observed_parts(&returns(i)),
-                        None => barrier_parts(&returns(i), fast),
-                    };
-                    layout.parts = parts.iter().map(|p| (part_matrix(p), p.color)).collect();
-                }
-                let parts = std::mem::take(&mut layout.parts);
+            } else if let Some((i, frame, opacity)) = visible[1] {
+                let parts = std::mem::take(&mut self.scans[i % 2].parts);
                 self.place(r, &parts, frame, opacity, mapped);
                 self.scans[i % 2].parts = parts;
             }
@@ -196,6 +249,11 @@ mod gpu {
             batch.instances.extend(parts.iter().map(|&(m, c)| {
                 let mut instance = Instance::new(frame * m).with_tint(c);
                 instance.tint[3] = opacity;
+                if matches!(c, WALL | CAP) { instance.lamps[3] = 255; }
+                if c == WALL {
+                    instance.lamps[0] = 255;
+                    instance.lamps[1] = (m.z_axis.length() * 255. / 4.).round() as u8;
+                }
                 instance
             }));
         }

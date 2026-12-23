@@ -1,19 +1,18 @@
 //! Lanes the car has seen, as a tile of distances to their outline for the
-//! map (aerial.wgsl `observed_edge`, street_paint.wgsl). Lane estimates
-//! bring their coverage. Recorded relief scans take its place in the road
-//! layer, so this keeps its own.
+//! map (aerial.wgsl `observed_edge`, street_paint.wgsl). Both lane estimates
+//! and live scans carry coverage. A replay with recorded relief lays its own.
 use super::env_gpu::Kit;
 use super::laid::{tile::Tiles, Laid};
 use super::street_map::seen::Outline;
 use crate::analysis::pose::{relative, PoseSample};
-use crate::analysis::surface::Layer;
+use crate::analysis::surface::Surface;
 use crate::analysis::terrain::{COUNT, HEIGHT, WIDTH};
 use std::rc::Rc;
 
 pub struct Paved {
     tiles: Tiles,
-    /// The estimate's version instead.
-    adopted: Option<u32>,
+    /// Front slot and its version. The two scan slots count independently.
+    adopted: Option<(usize, u32)>,
     outline: Outline,
     pub pixels: Rc<Vec<u8>>,
     texture: wgpu::Texture,
@@ -50,14 +49,18 @@ impl Paved {
         Some(([r.c, r.s, r.dx, r.dz].map(|v| v as f32), left))
     }
 
-    /// Outlines a lane estimate's own coverage.
-    pub fn adopt(&mut self, kit: &Kit, estimate: &Layer, path: impl FnOnce() -> Vec<[f32; 2]>) -> [f32; 4] {
-        let placement = estimate.transform.map(|v| v as f32);
-        if self.adopted != Some(estimate.version) {
-            self.adopted = Some(estimate.version);
+    /// Use the same registered scan as the foreground paint. The outline
+    /// stays in scan coordinates between uploads, even as the car turns.
+    pub fn adopt(&mut self, kit: &Kit, surface: &Surface, path: impl FnOnce() -> Vec<[f32; 2]>) -> [f32; 4] {
+        let slot = usize::from(surface.front > 0.5);
+        let layer = &surface.layers[slot];
+        let placement = layer.transform.map(|v| v as f32);
+        let key = (slot, layer.version);
+        if self.adopted != Some(key) {
+            self.adopted = Some(key);
             let path = placed(placement, path());
             let pixels = Rc::make_mut(&mut self.pixels).as_mut_slice();
-            self.outline.trace(estimate.data.chunks_exact(4).map(|c| if c[0] > 120 { 240 } else { 0 }), &path, pixels, 0);
+            self.outline.trace(layer.data.chunks_exact(4).map(|c| c[0]), &path, pixels, 0);
             pixels.chunks_exact_mut(4).for_each(|p| { p[1] = p[0]; p[2] = 0; });
             kit.write_mask(&self.texture, &self.pixels);
         }

@@ -2,7 +2,7 @@
 use super::network::Network;
 use super::strokes::Style;
 use crate::render::layers::underpass::Cuts;
-use crate::analysis::road_paint::paint_rules;
+use crate::analysis::road_paint::{left_hand, paint_rules};
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::{tile_bounds, Plan};
 use crate::scenery::details::{Class, Crossing, Details, Nearby, Road};
@@ -21,18 +21,6 @@ pub struct Tile {
     pub network: Rc<Network>,
     /// Where the roads and paint give way to the deck we drive, in this tile's metres.
     pub cuts: Cuts,
-}
-
-/// South, west, north, east, degrees: Britain and Ireland, Japan,
-/// Australia and New Zealand, southern Africa, India.
-const LEFT: [[f64; 4]; 5] = [[49.9, -10.7, 60.9, 1.8], [30., 129.5, 45.6, 146.], [-48., 110., -9., 180.], [-35., 16., -17., 36.], [7., 68., 30., 89.]];
-
-/// Whether traffic keeps left at `lat`, `lon` (radians).
-pub fn left_hand((lat, lon): (f64, f64)) -> bool {
-    let (y, x) = (lat.to_degrees(), lon.to_degrees());
-    // Calais and Cherbourg share the box of southern England.
-    let france = x < 2. && (y > 49. && y < 51.1 && x > 1.4 || y > 49. && y < 50. && x > -2.);
-    !france && LEFT.iter().any(|b| (b[0]..=b[2]).contains(&y) && (b[1]..=b[3]).contains(&x))
 }
 
 fn style(tile: TileId) -> Style {

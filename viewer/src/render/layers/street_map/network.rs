@@ -55,6 +55,10 @@ fn half(r: &Road) -> f32 {
         Class::Trunk if !r.link => 5.,
         Class::Motorway | Class::Trunk => 2.8,
         Class::Primary | Class::Secondary if !single => 4.5,
+        // A divided arterial ordinarily has two through lanes or a
+        // traffic lane and parking. Slip roads keep the narrow fallback.
+        Class::Primary if !r.link => 3.9,
+        Class::Secondary if !r.link => 3.35,
         Class::Tertiary if !single => 3.6,
         Class::Unclassified if !single => 3.2,
         Class::Residential if !single => 3.1,

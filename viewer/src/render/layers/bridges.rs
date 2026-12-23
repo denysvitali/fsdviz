@@ -1,8 +1,8 @@
 //! Mapped overpasses. The viewer's ground plane follows the driven road.
-//! Only lift ways that actually cross it: a bridge we're driving along
-//! belongs at ground level too.
+//! A bridge we drive along belongs at ground level too. Railways and
+//! nearby narrow decks can also cross other mapped roads.
 use super::buildings_mesh::TileFrame;
-use crate::scenery::mvt::Bridge;
+use crate::scenery::{mvt::Bridge, street::Line};
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
 
 pub const LIMIT: usize = 8;
@@ -19,6 +19,8 @@ pub struct Crossing {
     hit: Vec2,
     road: Vec2,
     lanes: [f32; 2],
+    railway: bool,
+    presence: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -26,20 +28,117 @@ pub struct Way {
     line: Vec<Vec2>,
     width: f32,
     height: f32,
+    railway: bool,
+    /// A ground road under this bridge, in tile metres.
+    under: Option<[Vec2; 2]>,
+}
+
+// Crossing point, distance along the deck and sine of the crossing angle.
+// Near-parallel ways and nearly stationary GPS jitter must never lift
+// the car's own carriageway.
+fn intersection(a: Vec2, dir: Vec2, length: f32, p: Vec2, road: Vec2) -> Option<(Vec2, f32, f32)> {
+    let sine = dir.perp_dot(road.normalize_or_zero()).abs();
+    if sine < ALONGSIDE || road.length_squared() < 0.25 { return None; }
+    let t = dir.perp_dot(a - p) / dir.perp_dot(road);
+    if !(0.0..=1.0).contains(&t) { return None; }
+    let hit = p + t * road;
+    let along = (hit - a).dot(dir);
+    (0.0..=length).contains(&along).then_some((hit, along, sine))
 }
 
 impl Way {
-    pub fn new(frame: &TileFrame, bridge: Bridge) -> Self {
+    pub fn tile(frame: &TileFrame, bridges: Vec<Bridge>, streets: &[Line]) -> Vec<Self> {
+        let mut budget = 256 * 1024;
+        let mut ways = vec![];
+        let mut paths = vec![];
+        for bridge in bridges {
+            let list = if bridge.path { &mut paths } else { &mut ways };
+            list.push(Self::new(frame, bridge, streets, &mut budget));
+        }
+        paths.retain(|path| !path.on_deck(&ways, &mut budget));
+        ways.extend(paths);
+        ways
+    }
+
+    // Footways crossing a road on the same bridge are often themselves
+    // tagged as bridges. They belong on that deck, not over the traffic.
+    fn on_deck(&self, ways: &[Self], budget: &mut usize) -> bool {
+        for segment in self.line.windows(2) {
+            let edge = segment[1] - segment[0];
+            let dir = edge.normalize_or_zero();
+            for way in ways {
+                if way.railway || way.height != self.height { continue; }
+                for road in way.line.windows(2) {
+                    if *budget == 0 { return false; }
+                    *budget -= 1;
+                    if intersection(segment[0], dir, edge.length(), road[0], road[1] - road[0]).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn new(frame: &TileFrame, bridge: Bridge, streets: &[Line], budget: &mut usize) -> Self {
         let line = bridge.line.into_iter().map(|[x, y]| Vec2::from(frame.local(x, y))).collect();
         // Relative drawing order only. Height includes the girders.
-        Self {
+        let mut way = Self {
             line,
             width: bridge.half_width,
             height: 6.5 * f32::from(bridge.layer),
+            railway: bridge.railway,
+            under: None,
+        };
+        // A service road or a path can bridge the next carriageway.
+        // Keep the large road junctions tied to the driven route.
+        if way.railway || way.width <= 3. {
+            way.under = way.underpass(streets, budget);
         }
+        way
+    }
+
+    // A rail deck stays overhead through a turn. Before our short live
+    // path even reaches it, find an at-grade road passing beneath it.
+    // Bound the per-tile work and fall back to the observed path.
+    fn underpass(&self, streets: &[Line], budget: &mut usize) -> Option<[Vec2; 2]> {
+        for segment in self.line.windows(2) {
+            let a = segment[0];
+            let edge = segment[1] - a;
+            let dir = edge.normalize_or_zero();
+            let length = edge.length();
+            for street in streets {
+                *budget = budget.checked_sub(1)?;
+                let [p, q] = street.ends;
+                if !street.raised && intersection(a, dir, length, p, q - p).is_some() {
+                    return Some(street.ends);
+                }
+            }
+        }
+        None
     }
 
     fn crossing(&self, model: Mat4, path: &[[f32; 2]]) -> Option<Crossing> {
+        if self.under.is_none() { return self.span(model, path); }
+        if !self.railway {
+            if let Some(crossing) = self.span(model, path) { return Some(crossing); }
+        }
+        let mut road = self.under?.map(|v| model.transform_point3(v.extend(0.)).xz().to_array());
+        if road[0][1] < road[1][1] { road.reverse(); }
+        let mut span = self.span(model, &road)?;
+        if !self.railway {
+            // Don't raise a road the car might be on. Use distance to the
+            // deck axis including the ramps. The rolling path can gain or
+            // lose a long segment at once as the lane estimate changes.
+            let axis = (span.end - span.start).normalize();
+            let clearance = axis.perp_dot(span.hit).abs() - span.width;
+            if clearance <= 6. { return None; }
+            span.presence = crate::analysis::terrain::smoothstep(f64::from(clearance), 6., 16.) as f32;
+        }
+        Some(span)
+    }
+
+    fn span(&self, model: Mat4, path: &[[f32; 2]]) -> Option<Crossing> {
         let scene = |p: Vec2| model.transform_point3(p.extend(0.0)).xz();
         for segment in self.line.windows(2) {
             let (a, b) = (scene(segment[0]), scene(segment[1]));
@@ -52,26 +151,20 @@ impl Way {
             for pair in path.windows(2) {
                 let (p, q) = (Vec2::from(pair[0]), Vec2::from(pair[1]));
                 let road = q - p;
-                let sine = dir.perp_dot(road.normalize_or_zero()).abs();
-                // Near-parallel or nearly stationary GPS jitter must never
-                // lift the car's own carriageway.
-                if sine < ALONGSIDE || road.length_squared() < 0.25 {
-                    continue;
-                }
-                let t = dir.perp_dot(a - p) / dir.perp_dot(road);
-                if !(0.0..=1.0).contains(&t) {
-                    continue;
-                }
-                let hit = p + t * road;
-                let along = (hit - a).dot(dir);
-                if !(0.0..=length).contains(&along) || hit.length() > REACH {
-                    continue;
-                }
+                let Some((hit, along, sine)) = intersection(a, dir, length, p, road) else { continue };
+                if hit.length() > REACH { continue; }
                 // Approximate the local span by its crossing tangent. Keep
                 // supports clear even when the map splits a way at the median.
                 let clear = (15.0 + self.width) / sine;
-                let left = along.max(clear).min(75.0);
-                let right = (length - along).max(clear).min(75.0);
+                // A bridge can cross several carriageways. Keep its
+                // abutments outside the mapped span, clear of the median.
+                let (left, right) = if self.under.is_some() || self.railway {
+                    ((hit - scene(self.line[0])).dot(dir), (scene(*self.line.last()?) - hit).dot(dir))
+                } else {
+                    (along, length - along)
+                };
+                let left = left.max(clear).min(75.0);
+                let right = right.max(clear).min(75.0);
                 return Some(Crossing {
                     start: hit - left * dir,
                     end: hit + right * dir,
@@ -81,6 +174,8 @@ impl Way {
                     hit,
                     road: road.normalize(),
                     lanes: [crate::analysis::world::DRIVEN_HALF_WIDTH as f32; 2],
+                    railway: self.railway,
+                    presence: 1.,
                 });
             }
         }
@@ -122,6 +217,7 @@ pub struct Vertex {
 enum Finish {
     Concrete,
     Asphalt,
+    Railway,
     Rail,
     Shade,
 }
@@ -184,7 +280,7 @@ impl Crossing {
         let aligned = axis.dot((other.end - other.start).normalize()).abs() > 0.985;
         let delta = other.hit - self.hit;
         let offset = axis.perp_dot(delta);
-        if !aligned || self.height != other.height || delta.length() > 28.0 || offset.abs() > self.width + other.width + 1.0 {
+        if !aligned || self.height != other.height || self.railway != other.railway || delta.length() > 28.0 || offset.abs() > self.width + other.width + 1.0 {
             return false;
         }
         let lo = (-self.width).min(offset - other.width);
@@ -200,6 +296,7 @@ impl Crossing {
         self.start = hit - axis * (hit - self.start).dot(axis).max(clear);
         self.end = hit + axis * (self.end - hit).dot(axis).max(clear);
         self.hit = hit;
+        self.presence = self.presence.max(other.presence);
         true
     }
 
@@ -216,7 +313,7 @@ impl Crossing {
             centre: Vec3::new(centre.x, 0.0, centre.y),
             axis,
             side: axis.cross(Vec3::Y),
-            params: [w, h, fade],
+            params: [w, h, fade * self.presence],
             vertices,
         };
         let ground = |x, z| Vec3::new(x, 0.055, z);
@@ -238,7 +335,7 @@ impl Crossing {
         let ramp = 5.5 * h;
         // Retaining walls carry the ramps down into the ground.
         for (x, y, depth) in [([-l - ramp, -l], [-0.1, h], h), ([-l, l], [h, h], 0.5), ([l, l + ramp], [h, -0.1], h)] {
-            deck.section(x, y, [-w, w], depth, Finish::Asphalt);
+            deck.section(x, y, [-w, w], depth, if self.railway { Finish::Railway } else { Finish::Asphalt });
             for sign in [-1.0, 1.0] {
                 // The parapet hangs over the edge of the slab.
                 let z = sign * (w - 0.1);
@@ -263,10 +360,62 @@ mod tests {
             line: vec![Vec2::new(-30., at), Vec2::new(30., at)],
             width: 5.,
             height: 6.5,
+            railway: false,
+            under: None,
         }
     }
 
     const DRIVE: [[f32; 2]; 2] = [[0., 100.], [0., -200.]];
+
+    #[test]
+    fn a_footway_across_a_bridge_does_not_make_an_extra_deck() {
+        let road = Way { line: vec![Vec2::ZERO, Vec2::new(0., 20.)], ..way(0.) };
+        let footway = Way { width: 1.8, ..way(19.) };
+        let mut budget = 8;
+        assert!(footway.on_deck(std::slice::from_ref(&road), &mut budget));
+        assert!(!way(35.).on_deck(std::slice::from_ref(&road), &mut budget));
+        assert!(!footway.on_deck(&[Way { height: 13., ..road }], &mut budget));
+    }
+
+    #[test]
+    fn mapped_rail_deck_is_in_place_before_the_car_turns_under_it() {
+        let mut rail = Way { railway: true, ..way(25.) };
+        let street = Line { ends: [Vec2::ZERO, Vec2::new(0., 45.)], raised: false, oneway: true, residential: false };
+        let mut budget = 2;
+        rail.under = rail.underpass(&[Line { raised: true, ..street }, street], &mut budget);
+        assert_eq!(rail.under, Some(street.ends));
+        assert_eq!(rail.underpass(&[street], &mut budget), None);
+        let before = rail.crossing(model(), &[[-20., 0.], [-10., 0.]]).unwrap();
+        let after = rail.crossing(model(), &DRIVE).unwrap();
+        assert!(before.hit.distance(Vec2::new(0., -25.)) < 1e-4);
+        assert_eq!((before.start, before.end), (after.start, after.end));
+    }
+
+    #[test]
+    fn adjacent_tracks_share_a_rail_deck_without_lane_markings() {
+        let track = |at| Way { width: 2.4, railway: true, ..way(at) };
+        let mut spans = Vec::new();
+        collect(&mut spans, &[track(20.), track(24.)], model(), &DRIVE);
+        assert_eq!(spans.len(), 1);
+        assert!((spans[0].width - 4.4).abs() < 0.01);
+        let mut vertices = Vec::new();
+        spans[0].mesh(1., &mut vertices);
+        let has = |finish: Finish| vertices.iter().any(|v| v.params[3] == finish as u8 as f32);
+        assert!(has(Finish::Railway) && !has(Finish::Asphalt));
+    }
+
+    #[test]
+    fn a_neighbouring_span_never_lifts_our_own_road() {
+        let under = Some([Vec2::ZERO, Vec2::new(0., 50.)]);
+        let side = Way { width: 2.8, under, ..way(25.) };
+        assert_eq!(side.crossing(model(), &[[-20., 0.], [20., 0.]]).unwrap().presence, 1.);
+        let across = [[-10., 0.], [10., 0.]];
+        let shift = |z| Mat4::from_translation(Vec3::Z * z) * model();
+        assert!(side.crossing(shift(25.), &across).is_none());
+        let near = side.crossing(shift(10.), &across).unwrap();
+        assert!(near.presence > 0. && near.presence < 1.);
+        assert_eq!(side.crossing(model(), &DRIVE).unwrap().presence, 1.);
+    }
 
     #[test]
     fn only_lift_a_crossing_not_our_own_road() {

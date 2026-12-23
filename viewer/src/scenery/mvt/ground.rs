@@ -1,6 +1,7 @@
 //! Ground polygons in the same OpenMapTiles data as the 3D buildings.
 //! Keep a separate budget so land cover can never crowd out a street.
-use super::{feature, layer, polygon_rings, Range, Value};
+use super::{feature, layer, lines, polygon_rings, Range, Value};
+use glam::Vec2;
 
 const POINTS: usize = 32_768;
 const RINGS: usize = 4096;
@@ -71,12 +72,39 @@ fn classify(layer: &[u8], class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Su
     })
 }
 
-pub fn decode(tile: &[u8]) -> Areas {
+impl Areas {
+    /// Widen a paved centreline into one ring. Limit the mitre at sharp
+    /// bends so a hairpin never throws paving across the adjacent street.
+    fn path(&mut self, mut line: Vec<[f32; 2]>, half: f32) {
+        line.dedup();
+        let n = line.len();
+        if n < 2 || self.rings.len() == RINGS || self.points.len() + 2 * n > POINTS { return; }
+        let start = self.points.len();
+        self.points.resize(start + 2 * n, [0.; 2]);
+        let normal = |i| (Vec2::from(line[i + 1]) - Vec2::from(line[i])).normalize_or_zero().perp();
+        let mut prev = normal(0);
+        for (i, &point) in line.iter().enumerate() {
+            let next = if i + 1 < n { normal(i) } else { prev };
+            let dir = (prev + next).try_normalize().unwrap_or(next);
+            let side = dir * (half / dir.dot(next).max(0.5));
+            self.points[start + i] = (Vec2::from(point) + side).to_array();
+            self.points[start + 2 * n - 1 - i] = (Vec2::from(point) - side).to_array();
+            prev = next;
+        }
+        let ring = self.rings.len();
+        self.rings.push(start..self.points.len());
+        self.patches.push(Patch { rings: ring..ring + 1, surface: Surface::Paving });
+    }
+}
+
+pub fn decode(tile: &[u8], width_m: f32) -> Areas {
     let mut out = Areas::default();
     for name in [b"landcover".as_slice(), b"water", b"landuse", b"transportation"] {
         let Ok(Some(layer)) = layer(tile, name) else { continue };
+        let mut paths = Vec::new();
         for f in &layer.features {
-            let Ok((3, tags, geom)) = feature(f) else { continue };
+            let Ok((kind, tags, geom)) = feature(f) else { continue };
+            if kind != 3 && !(kind == 2 && name == b"transportation") { continue; }
             let (mut class, mut sub, mut surface) = (&[][..], &[][..], &[][..]);
             let mut raised = false;
             let result = layer.tags(tags, |key, value| match (key, value) {
@@ -88,6 +116,16 @@ pub fn decode(tile: &[u8]) -> Areas {
                 _ => {}
             });
             if raised || result.is_err() { continue; }
+            if kind == 2 {
+                if class == b"path" && matches!(sub, b"footway" | b"cycleway" | b"pedestrian")
+                    && matches!(surface, b"paved" | b"asphalt" | b"concrete" | b"paving_stones")
+                    && paths.len() < RINGS
+                {
+                    let half = if sub == b"footway" { 1.15 } else { 1.65 };
+                    paths.push((geom, half / width_m.max(1.)));
+                }
+                continue;
+            }
             let Some(surface) = classify(name, class, sub, surface) else { continue };
             let first = out.points.len();
             let start = out.rings.len();
@@ -103,6 +141,15 @@ pub fn decode(tile: &[u8]) -> Areas {
             out.rings.extend(rings.into_iter().map(|(range, _)| range));
             out.patches.push(Patch { rings: start..out.rings.len(), surface });
         }
+        // Spend only the space left over after decoding the mapped areas.
+        let mut remaining = ((POINTS - out.points.len()) / 2).min(8192);
+        for (geom, half) in paths {
+            if remaining < 2 || out.rings.len() == RINGS { break; }
+            let _ = lines(geom, layer.scale, &mut remaining, |line| {
+                out.path(line, half);
+                Ok(())
+            });
+        }
     }
     out.patches.sort_by_key(|p| p.surface);
     out
@@ -115,13 +162,28 @@ mod tests {
     #[test]
     fn mapped_cover_is_specific_to_the_ground() {
         use Surface::*;
-        let land = decode(include_bytes!("../testdata/14-8549-5810.pbf"));
+        let land = decode(include_bytes!("../testdata/14-8549-5810.pbf"), 1650.);
         let types: Vec<_> = land.patches.iter().map(|p| p.surface).collect();
-        assert_eq!(types, [Residential, Meadow, Meadow, Meadow, Wood, Rock, Rock, Rock, Pitch, Pitch, Playground, Water, Water]);
+        assert!(types.contains(&Paving));
+        let rest: Vec<_> = types.into_iter().filter(|&t| t != Paving).collect();
+        assert_eq!(rest, [Residential, Meadow, Meadow, Meadow, Wood, Rock, Rock, Rock, Pitch, Pitch, Playground, Water, Water]);
         assert_eq!(classify(b"landuse", b"school", b"", b""), Some(Campus));
         assert_eq!(classify(b"landuse", b"dam", b"", b""), None);
         assert_eq!(classify(b"landuse", b"parking", b"", b"asphalt"), Some(Asphalt));
         assert_eq!(classify(b"transportation", b"path", b"footway", b""), Some(Paving));
         assert_eq!(classify(b"transportation", b"bridge", b"", b"paved"), None);
+    }
+
+    #[test]
+    fn paved_paths_follow_the_bend_without_spikes_or_extra_vertices() {
+        let mut area = Areas::default();
+        area.path(vec![[0., 0.], [10., 0.], [10., 0.], [10., 9.]], 1.);
+        assert_eq!(area.points.len(), 6);
+        assert_eq!([area.points[0], area.points[5]], [[0., 1.], [0., -1.]]);
+        assert!(Vec2::from(area.points[1]).distance(Vec2::new(9., 1.)) < 1e-5);
+        area.path(vec![[0., 0.], [12., 0.], [0., 0.01]], 1.);
+        assert!(Vec2::from(area.points[7]).distance(Vec2::new(12., 0.)) <= 2.001);
+        area.path(vec![[1., 1.]; 3], 1.);
+        assert_eq!(area.rings.len(), 2);
     }
 }

@@ -32,6 +32,8 @@ required-features = ["native"]
 
 [features]
 native = ["dep:crc32fast", "dep:wgpu", "dep:pollster", "dep:image", "dep:raw-window-handle", "dep:x11rb"]
+# Local CLI only. Neither the site nor the car ships the capture driver.
+capture = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crc32fast = { version = "1.5", optional = true }

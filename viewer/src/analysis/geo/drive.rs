@@ -473,7 +473,7 @@ mod tests {
             let p = local_position(tile().center(), (lat, lon));
             Vec2::new(p.0 as f32, p.1 as f32)
         };
-        times.map(|i| Line { ends: [at(i), at(i + 1)], oneway: false, raised: false }).collect()
+        times.map(|i| Line { ends: [at(i), at(i + 1)], oneway: false, raised: false, residential: false }).collect()
     }
 
     /// A drive whose tile sits at its origin.
@@ -586,7 +586,7 @@ mod tests {
                 path.push(real);
             }
         }
-        let lines: Vec<_> = lines.windows(2).map(|w| Line { ends: [w[0], w[1]], oneway: false, raised: false }).collect();
+        let lines: Vec<_> = lines.windows(2).map(|w| Line { ends: [w[0], w[1]], oneway: false, raised: false, residential: false }).collect();
         let mut d = Drive::new(&route, &poses);
         d.survey(tile(), &lines, |_| Some([[-0.1, 0.1]; 2]));
         d.solve();

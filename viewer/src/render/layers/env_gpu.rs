@@ -15,10 +15,11 @@ use wasm_bindgen::JsCast;
 
 /// The native AP pane never shows recorded light: its shaders drop those
 /// branches at compile time.
-#[cfg(target_arch = "wasm32")]
-pub const SCENE: &str = concat!("const REPLAY: bool = true;\n", include_str!("../shaders/scene.wgsl"));
-#[cfg(feature = "native")]
-pub const SCENE: &str = concat!("const REPLAY: bool = false;\n", include_str!("../shaders/scene.wgsl"));
+pub const SCENE: &str = if crate::render::quality::BROWSER_DETAIL {
+    concat!("const REPLAY: bool = true;\n", include_str!("../shaders/scene.wgsl"))
+} else {
+    concat!("const REPLAY: bool = false;\n", include_str!("../shaders/scene.wgsl"))
+};
 const COMMON: &str = include_str!("../shaders/env_common.wgsl");
 
 /// Device handles and what pipelines must match; cloned into each layer.

@@ -12,7 +12,7 @@ struct Span {
 fn vs_bridge(@location(0) position: vec3f, @location(1) normal: vec3f,
     @location(2) local: vec2f, @location(3) params: vec4f, @location(4) under: vec4f) -> Span {
     var span = params;
-    if (params.w < 2.5) {
+    if (params.w < 3.5) {
         span.z *= cutaway(under, params);
     }
     return Span(frame.view_proj * vec4f(position, 1.0), position, normal, local, span, under);
@@ -22,7 +22,7 @@ fn vs_bridge(@location(0) position: vec3f, @location(1) normal: vec3f,
 fn vs_bridge_shadow(@location(0) position: vec3f, @location(3) params: vec4f) -> @builtin(position) vec4f {
     // Only the solid structure casts shadows. On the 3D map a low sun would
     // sweep a hard edge far along the road: the soft shade below is enough.
-    let solid = params.w < 2.0 && params.z > 0.5 && frame.scenery.y < 0.5;
+    let solid = params.w < 3.0 && params.z > 0.5 && frame.scenery.y < 0.5;
     return select(vec4f(2.0, 2.0, 2.0, 1.0), frame.shadow * vec4f(position, 1.0), solid);
 }
 
@@ -77,7 +77,7 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     let finish_id = u32(in.params.w);
     var opacity = in.params.z * (1.0 - smoothstep(120.0, 175.0, length(in.world.xz)));
     // Soft contact shade across the ground, including the flat photographed span.
-    if (finish_id == 3u) {
+    if (finish_id == 4u) {
         let ground = beneath(in, opacity);
         if (ground.a < 0.003) { discard; }
         return ground;
@@ -88,6 +88,15 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     if (finish_id == 1u) {
         base = deck_top(in.local, width, aa, noise);
     } else if (finish_id == 2u) {
+        // One or more tracks across a shared bed of ballast.
+        let count = max(1.0, round(2.0 * width / 4.4));
+        let spacing = 2.0 * width / count;
+        let d = abs(fract((in.local.y + width) / spacing) - 0.5) * spacing;
+        let tie = bar(abs(fract(in.local.x / 0.62) - 0.5) * 0.62, 0.11, aa.x) * bar(d, 1.27, aa.y);
+        let steel = bar(abs(d - 0.72), 0.04, aa.y);
+        base = mix(vec3f(0.14, 0.12, 0.105) * (1.0 + 0.46 * noise), vec3f(0.25), tie);
+        base = mix(base, vec3f(0.43, 0.45, 0.46), steel);
+    } else if (finish_id == 3u) {
         opacity *= railing(in, aa);
         if (opacity < 0.02) { discard; }
         base = vec3f(0.30, 0.32, 0.34);

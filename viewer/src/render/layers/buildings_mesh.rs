@@ -13,7 +13,7 @@ mod style;
 
 use crate::scenery::mvt::overture::{Roof, Use};
 use crate::scenery::mvt::{self, Buildings};
-use crate::scenery::{street::Line, TileId};
+use crate::scenery::{details::Class, street::Line, TileId};
 use std::ops::Range;
 
 /// Chunks per tile side (z14: 70–190 m each).
@@ -138,7 +138,9 @@ impl Plan {
     pub fn decode(tile: TileId, bytes: &[u8]) -> Option<Self> {
         let buildings = mvt::buildings(bytes).unwrap_or_default();
         let roads = mvt::transportation(bytes).unwrap_or_default();
-        let land = if cfg!(any(target_arch = "wasm32", test)) { mvt::ground::decode(bytes) } else { Default::default() };
+        // OpenFreeMap is also the AP pane's only source of water and
+        // pedestrian areas. Keep them across switches from Satellite.
+        let land = mvt::ground::decode(bytes, tile.width_m() as f32);
         if buildings.footprints.is_empty() && roads.bridges.is_empty() && roads.streets.is_empty() && land.patches.is_empty() {
             return None;
         }
@@ -159,11 +161,15 @@ impl Plan {
         let mut ground = Vec::new();
         for road in roads.streets {
             let line: Vec<_> = road.line.iter().map(|&[x, y]| frame.local(x, y)).collect();
-            if road.class != crate::scenery::details::Class::Service {
-                streets.extend(line.windows(2).map(|w| Line { ends: [w[0].into(), w[1].into()], oneway: road.oneway, raised: road.structure }));
+            if road.class != Class::Service {
+                streets.extend(line.windows(2).map(|w| Line {
+                    ends: [w[0].into(), w[1].into()], oneway: road.oneway, raised: road.structure,
+                    residential: road.class == Class::Residential && !road.ramp,
+                }));
             }
             ground.push(road.placed(line));
         }
+        let bridges = super::bridges::Way::tile(&frame, roads.bridges, &streets);
         let mut plan = Plan {
             streets,
             roads: ground,
@@ -172,7 +178,7 @@ impl Plan {
             points: Vec::new(),
             rings: Vec::new(),
             parts: Vec::new(),
-            bridges: roads.bridges.into_iter().map(|way| super::bridges::Way::new(&frame, way)).collect(),
+            bridges,
             chunks: vec![Vec::new(); CHUNKS * CHUNKS],
             chunk_bounds: Vec::with_capacity(CHUNKS * CHUNKS),
             buckets: Vec::new(),
@@ -198,6 +204,7 @@ impl Plan {
                 continue;
             }
             let start = plan.rings.len();
+            let mut net = 0.;
             for (k, r) in f.rings.clone().enumerate() {
                 let Some(src) = b.rings.get(r).and_then(|r| b.points.get(r.clone())) else { continue };
                 if src.len() > MAX_RING {
@@ -224,6 +231,7 @@ impl Plan {
                     continue;
                 }
                 // Outline counterclockwise from above, holes clockwise.
+                net += if k == 0 { a.abs() } else { -a.abs() };
                 if (a > 0.0) != (k == 0) {
                     ring.reverse();
                 }
@@ -238,7 +246,7 @@ impl Plan {
             let chunk = ((cv * CHUNKS as f64) as usize).min(CHUNKS - 1) * CHUNKS + ((cu * CHUNKS as f64) as usize).min(CHUNKS - 1);
             let id = plan.parts.len() as u32;
             plan.chunks[chunk].push(id);
-            plan.parts.push(Part {
+            let mut part = Part {
                 rings: start..plan.rings.len(),
                 height: f.height.max(f.min_height + 0.5),
                 min_height: f.min_height.max(0.0),
@@ -247,7 +255,11 @@ impl Plan {
                 chunk: chunk as u16,
                 min,
                 max,
-            });
+            };
+            // Both views use the same estimate when the source only
+            // supplied its five-metre default, very near the camera height.
+            part.height = style::height(&part, net as f32);
+            plan.parts.push(part);
         }
         plan.index();
         plan
@@ -594,6 +606,23 @@ mod tests {
     }
 
     #[test]
+    fn both_views_estimate_unspecified_heights_from_the_footprint() {
+        let mut b = Buildings::default();
+        square(&mut b, 0.4, 0.4, 0.003, mvt::DEFAULT_HEIGHT, 0.);
+        square(&mut b, 0.5, 0.5, 0.015, mvt::DEFAULT_HEIGHT, 0.);
+        square(&mut b, 0.6, 0.6, 0.015, 13., 0.);
+        b.footprints[0].design.default_height = true;
+        b.footprints[1].design.default_height = true;
+        let plan = Plan::new(tile(), &b);
+        assert!(plan.parts[0].height < 3.);
+        assert!(plan.parts[1].height > 8.);
+        assert_eq!(plan.parts[2].height, 13.);
+        for part in &plan.parts {
+            assert_eq!(style::Style::of(part, 500.).height, part.height);
+        }
+    }
+
+    #[test]
     fn keeps_only_footprints_whose_centroid_is_inside_the_tile() {
         let mut b = Buildings::default();
         square(&mut b, 0.4, 0.4, 0.01, 10.0, 0.0); // inside
@@ -769,7 +798,8 @@ mod tests {
 
     #[test]
     fn real_tile_meshes_within_budget_and_finds_parts_near_points() {
-        let plan = Plan::new(tile(), &mvt::buildings(TILE).unwrap());
+        let plan = Plan::decode(tile(), TILE).unwrap();
+        assert!(plan.land.patches.iter().any(|p| p.surface == mvt::ground::Surface::Water));
         assert!(plan.parts.len() > 20);
         let mut mesh = ChunkMesh::default();
         let mut ec = earcut::Earcut::new();

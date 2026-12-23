@@ -19,6 +19,7 @@ use crate::analysis::pose::{with_poses, PoseSample, Poses};
 use crate::analysis::route::{route_index, Pose};
 use crate::analysis::world::DRIVEN_HALF_WIDTH;
 use crate::log::model::Log;
+use crate::render::quality::BROWSER_DETAIL;
 use crate::scenery::tile::{imagery_source, mercator, Google, TileId};
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -41,17 +42,11 @@ pub const ANISOTROPY: f64 = 16.0;
 /// Leaves drawn at most: the browser covers the car's surroundings at
 /// screen resolution; the AP pane keeps the finest levels near the car
 /// within its texture budget.
-#[cfg(target_arch = "wasm32")]
-pub const MAX_LEAVES: usize = 112;
-#[cfg(not(target_arch = "wasm32"))]
-pub const MAX_LEAVES: usize = 24;
+pub const MAX_LEAVES: usize = if BROWSER_DETAIL { 112 } else { 24 };
 
 /// GPU texture budget: a 256² tile with mips is 341 KiB.
-#[cfg(target_arch = "wasm32")]
-pub const POOL_BYTES: usize = 80 << 20;
 /// The AP pane shares the MCU with QtCar.
-#[cfg(not(target_arch = "wasm32"))]
-pub const POOL_BYTES: usize = 16 << 20;
+pub const POOL_BYTES: usize = if BROWSER_DETAIL { 80 << 20 } else { 16 << 20 };
 
 /// Our road surface fades into the photo over this many metres past the
 /// perceived lane edges (plus [`feather`]'s share of registration error).
@@ -280,8 +275,8 @@ impl RoadMask {
     }
 
     /// Median road brightness from the aligned tiles. Sample five strips
-    /// through the lanes. Reject shadows and highlights before taking the
-    /// median so individual vehicles and paint cannot set the road colour.
+    /// through the lanes. Blend the sunlit and shaded medians so neither
+    /// an isolated car nor a few samples changing sides can cause a flash.
     pub fn asphalt(&self, field: &dyn crate::scenery::snap::Field) -> Option<f64> {
         let mut samples = Vec::with_capacity(205);
         let mut shade = Vec::new();
@@ -303,18 +298,18 @@ impl RoadMask {
                 }
             }
         }
-        // Cars and isolated shadows should not darken a sunny street.
-        // A whole block in shade has a different road colour, though.
-        let floor = if shade.len() >= 80 && shade.len() > 2 * samples.len() {
-            samples = shade;
-            46.
-        } else if samples.len() >= 40 {
-            95.
-        } else {
+        let total = samples.len() + shade.len();
+        if samples.len() < 40 && total < 80 {
             return None;
-        };
-        let mid = samples.len() / 2;
-        let srgb = samples.select_nth_unstable_by(mid, f64::total_cmp).1.clamp(floor, 165.) / 255.;
+        }
+        fn median(values: &mut [f64], floor: f64) -> f64 {
+            if values.is_empty() { return floor; }
+            let mid = values.len() / 2;
+            values.select_nth_unstable_by(mid, f64::total_cmp).1.clamp(floor, 165.)
+        }
+        let shadow = crate::analysis::terrain::smoothstep(shade.len() as f64 / total as f64, 0.4, 0.8);
+        let light = median(&mut samples, 95.);
+        let srgb = (light + shadow * (median(&mut shade, 46.) - light)) / 255.;
         Some(((srgb + 0.055) / 1.055).powf(2.4))
     }
 
@@ -930,6 +925,18 @@ mod tests {
     }
 
     #[test]
+    fn parking_keeps_the_same_pad_when_guessed_lanes_drop_out() {
+        let path = vec![[0., 12.], [0., 0.]];
+        let mut seen = RoadMask { points: path.clone(), half: [3.5, 5.] };
+        let mut gap = RoadMask { points: vec![], half: [0.; 2] };
+        seen.settle(1., || panic!("already have the path"));
+        gap.settle(1., || path);
+        assert_eq!(seen, gap);
+        assert!(gap.beyond(0., 1.) < 0.);
+        assert!(gap.beyond(4., 1.) > 0.);
+    }
+
+    #[test]
     fn a_short_lane_dropout_preserves_the_bend_in_the_new_pose_only_within_a_run() {
         use crate::log::{Lane, LanePoint};
         let mut log = Log::default();
@@ -1003,6 +1010,20 @@ mod tests {
     }
 
     #[test]
+    fn moving_into_shade_does_not_switch_the_whole_road_at_once() {
+        struct Edge(i32);
+        impl crate::scenery::snap::Field for Edge {
+            fn luma(&self, _: f64, z: f64) -> Option<f64> {
+                Some(if z < f64::from(self.0) { 48. } else { 128. })
+            }
+        }
+        let mask = RoadMask { points: vec![[0., 20.], [0., -30.]], half: [6., 2.] };
+        let tint: Vec<_> = (-24..=17).map(|row| mask.asphalt(&Edge(row)).unwrap()).collect();
+        assert!(tint[0] > 0.21 && tint[41] < 0.04);
+        assert!(tint.windows(2).all(|t| (0.0..0.025).contains(&(t[0] - t[1]))));
+    }
+
+    #[test]
     fn asphalt_matches_the_street_without_sampling_bright_cars_or_the_verge() {
         struct Road;
         impl crate::scenery::snap::Field for Road {
@@ -1027,7 +1048,7 @@ mod tests {
         let model = Mat4::from_cols(Vec3::X.extend(0.), (-Vec3::Z).extend(0.), Vec3::Y.extend(0.), Vec3::ZERO.extend(1.));
         let a = Vec2::new(-5., -25.);
         let b = Vec2::new(-5., 54.);
-        let lines = [[a, b], [b, Vec2::new(-17., 61.)]].map(|ends| Line { ends, oneway: false, raised: false });
+        let lines = [[a, b], [b, Vec2::new(-17., 61.)]].map(|ends| Line { ends, oneway: false, raised: false, residential: false });
         survey.add(lines.iter(), model);
         let section = Section::of([(true, [-1.8, 1.8])].into_iter()).unwrap();
         let street = survey.finish(section, [8., 2.25], &[[0., 25.], [0., -40.]], 0.).unwrap();

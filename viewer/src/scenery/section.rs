@@ -62,6 +62,12 @@ impl Section {
         Some(Section { ego, run })
     }
 
+    /// A single observed lane with a plausible width. A wide, unsplit
+    /// report through a junction is too ambiguous to centre a street.
+    pub fn single_lane(self) -> bool {
+        self.run == self.ego && (2.25..=4.75).contains(&(self.ego[1] - self.ego[0]))
+    }
+
     /// The centre of a carriageway in our direction: our lane, with the
     /// adjoining lanes of either side or both.
     pub fn oneway(&self) -> [f32; 2] {
@@ -89,6 +95,14 @@ mod tests {
         let [lo, hi] = s.oneway();
         assert!((lo + 0.05).abs() < 1e-3 && (hi - 1.7).abs() < 1e-3);
         assert!(Section::of([(true, [2., 5.])].into_iter()).is_none(), "beside the car");
+    }
+
+    #[test]
+    fn an_isolated_lane_excludes_broad_junctions_and_neighbours() {
+        let lane = (true, [-1.7, 1.8]);
+        assert!(Section::of([lane].into_iter()).unwrap().single_lane());
+        assert!(!Section::of([(true, [-1.5, 4.4])].into_iter()).unwrap().single_lane());
+        assert!(!Section::of([lane, (false, [1.8, 5.])].into_iter()).unwrap().single_lane());
     }
 
     #[test]

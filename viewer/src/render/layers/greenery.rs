@@ -18,12 +18,12 @@ pub use layer::Greenery;
 mod layer {
     use super::super::canopy::{Canopy, Trees};
     use super::super::env_gpu::Kit;
-    use super::grove::{cards, growth, REACH};
+    use super::grove::{cards, growth, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
     use super::{plant::Plant, Link};
     use crate::render::camera::Frustum;
     use crate::render::frame::{Frame, SceneLayer};
-    use crate::render::quality::Quality;
+    use crate::render::quality::{Quality, BROWSER_DETAIL};
     use crate::render::renderer::{Painter, Pavement, Renderer};
     use glam::{Vec2, Vec3};
     use std::cell::RefCell;
@@ -134,12 +134,16 @@ mod layer {
             let Some(geo) = geo else { return self.hide(r) };
             let map = r.display_mode.uses_map();
             let fast = f.quality == Quality::Fast;
-            let (reach, most) = if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };
+            let photo_only = !BROWSER_DETAIL && !map;
+            let (reach, most) = if photo_only { (PHOTO_REACH, 18.) } else if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };
             let eye = r.camera.eye();
             let screen = Frustum::new(r.camera.view_projection());
             let (trees, strips) = &mut self.next;
             trees.clear();
             strips.clear();
+            for bank in &self.grove.borrow().banks {
+                strips.plant(bank);
+            }
             let plants = |at: Vec2, p: &Plant| {
                 let distance = at.length();
                 if distance > reach || !map && !p.seen { return; }
@@ -170,7 +174,9 @@ mod layer {
                 hedges.update(kit, &self.next.1);
                 std::mem::swap(&mut self.next, &mut self.drawn);
             }
-            let shadows = !fast;
+            // The photo already includes shadows. Keep just contact shade
+            // on the AP pane and leave its sun pass to the road users.
+            let shadows = !fast && !photo_only;
             if changed || !p.visible || p.shadows != shadows {
                 (p.visible, p.shadows) = (true, shadows);
                 r.request_redraw();

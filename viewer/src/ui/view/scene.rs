@@ -42,6 +42,9 @@ use crate::ui::live::Clock;
 use super::overlay::Annotations;
 use crate::ui::model::Drive;
 
+#[cfg(all(target_arch = "wasm32", feature = "capture"))]
+mod capture;
+
 /// What the player asks the scene to draw this animation frame.
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
@@ -490,6 +493,10 @@ impl Scene {
     /// Updates camera, car and layers for `f`, then draws if anything
     /// changed; returns whether it drew.
     pub fn draw(&mut self, f: &Frame, drive: &Drive, now: f64) -> bool {
+        self.update(f, drive, now, true)
+    }
+
+    fn update(&mut self, f: &Frame, drive: &Drive, now: f64, present: bool) -> bool {
         let Ok(mut r) = self.renderer.try_borrow_mut() else { return false };
         r.set_moving(f.moving);
         // Settle tile fetches and start those the layers asked for last frame.
@@ -695,6 +702,20 @@ impl Scene {
         }
         if self.fps_meter.is_none() {
             r.fps = None;
+        }
+        // The capture driver will retry this timestamp after the assets
+        // arrive. Don't submit a second full frame just to discard it.
+        #[cfg(feature = "capture")]
+        let present = present && {
+            let status = self.status();
+            !status.loading_surface && !status.loading_traffic
+        };
+        if !present {
+            // Capture pre-roll needs the layer history and texture uploads,
+            // but no pixels. Flush queued writes to bound staging memory.
+            r.prepare(now);
+            r.gpu.queue.submit([]);
+            return true;
         }
         let drew = r.tick(now);
         // Chromium can accept several full-detail frames before the first

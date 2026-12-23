@@ -1,5 +1,5 @@
-//! Registration against the mapped road under the car, for streets with
-//! too little painted detail for the aerial matcher. Never turn a map line into recorded paint.
+//! Registration against the mapped road under the car. Never turn a map
+//! line into recorded paint.
 use super::section::Section;
 use super::snap::{Estimate, MAX_LATERAL, MAX_YAW};
 use crate::log::Track;
@@ -35,6 +35,16 @@ pub struct Line {
     pub oneway: bool,
     /// On a bridge or in a tunnel: another road may run right below.
     pub raised: bool,
+    /// A minor road, excluding ramps and service roads.
+    pub residential: bool,
+}
+
+impl Line {
+    /// Avoid divided roads in the satellite view. A narrow one-way
+    /// street through town can still anchor the buildings on either side.
+    pub fn in_town(&self, single_lane: bool) -> bool {
+        !self.raised && (!self.oneway || (self.residential && single_lane))
+    }
 }
 
 /// A mapped line crossing a station.
@@ -60,6 +70,8 @@ pub fn plausible(half: [f64; 2]) -> bool {
 
 /// Another road this much worse than the best leaves no doubt, metres.
 const CLEAR: f32 = 3.5;
+/// Limit a live residential one-way correction to one lane.
+pub const ONE_WAY_LIMIT: f64 = 3.5;
 /// The centreline may jump this far between stations, as where two
 /// carriageways split.
 const STRAY: f32 = 1.2;
@@ -99,6 +111,50 @@ impl Survey {
                 passes.push(Pass { x, oneway, raised });
             }
         }
+    }
+
+    /// Leaving a parking space, the trail behind the car may be across
+    /// the street and the lane beside it may include the whole apron.
+    /// Use only a unique one-way line through the next 20 m, with an
+    /// engaged plan and both measured edges agreeing on the way out.
+    /// This is a registration hint only. It cannot generate kerbs.
+    pub fn departure(&self, [mid, left, right]: [&[crate::log::LanePoint]; 3], plan: &crate::log::Forecast) -> Option<Estimate> {
+        let ahead: Vec<_> = crate::analysis::forecast::samples(plan).into_iter()
+            .take_while(|p| p.z <= 0.).map(|p| [p.x as f32, p.z as f32]).collect();
+        let lane = |knots: &[crate::log::LanePoint], d: f32| {
+            knots.windows(2).find_map(|w| {
+                let [a, b] = [w[0], w[1]];
+                (a.x <= d && d <= b.x && b.x > a.x).then(|| -a.y + (a.y - b.y) * (d - a.x) / (b.x - a.x))
+            })
+        };
+        let mut shifts = [0.; 5];
+        for (i, shift) in shifts.iter_mut().enumerate() {
+            let d = STATIONS[CAR + i];
+            let mut near = self.passes[CAR + i].iter().filter(|p| p.x.abs() < 7.);
+            let mapped = near.next()?;
+            if !mapped.oneway || mapped.raised || near.next().is_some() { return None; }
+            let x = match i {
+                0 => 0.,
+                1 => path_at(&ahead, d)?,
+                _ => {
+                    let (l, c, r) = (lane(left, d)?, lane(mid, d)?, lane(right, d)?);
+                    if !(2.25..=4.75).contains(&(r - l)) || (c - (l + r) * 0.5).abs() > 0.5
+                        || (i == 2 && (c - path_at(&ahead, d)?).abs() > 0.8) {
+                        return None;
+                    }
+                    c
+                }
+            };
+            *shift = x - mapped.x;
+        }
+        let slope = (shifts[0] - shifts[4]) / 20.;
+        if f64::from(shifts[0]).abs() > ONE_WAY_LIMIT || slope.abs() > 0.14 || shifts.iter().enumerate().any(|(i, &x)|
+            (x - shifts[0] + STATIONS[CAR + i] * slope).abs() > 0.65
+        ) {
+            return None;
+        }
+        let yaw = f64::from(slope.atan()).clamp(-MAX_YAW, MAX_YAW);
+        Some(Estimate { right: f64::from(shifts[0]), yaw, confidence: 0.6 })
     }
 
     /// Fit the difference between the mapped centre and the local
@@ -230,7 +286,41 @@ mod tests {
         lanes(&[(true, [-1.8, 1.8]), (false, [-5.4, -1.8])])
     }
 
+    #[test]
+    fn only_a_residential_oneway_can_anchor_a_single_lane_in_town() {
+        let line = Line { ends: [Vec2::ZERO, Vec2::ONE], oneway: true, raised: false, residential: true };
+        assert!(line.in_town(true));
+        assert!(!line.in_town(false));
+        assert!(!Line { raised: true, ..line }.in_town(true));
+        assert!(!Line { residential: false, ..line }.in_town(true));
+        assert!(Line { residential: false, oneway: false, ..line }.in_town(false));
+    }
+
     const PATH: [[f32; 2]; 2] = [[0., 60.], [0., -60.]];
+
+    #[test]
+    fn leaving_a_space_requires_a_single_street_and_a_confirmed_lane_ahead() {
+        use crate::log::{Forecast, LanePoint, FORECAST_POINTS, FORECAST_STRIDE};
+        let mut survey = Survey::default();
+        survey.line(Vec2::new(-2., 0.), Vec2::new(-3., -25.), true, false);
+        let mut plan = Forecast { duration: 4., data: [0; FORECAST_POINTS * FORECAST_STRIDE] };
+        for (i, row) in plan.data.chunks_exact_mut(FORECAST_STRIDE).enumerate() {
+            row[0] = i as i16 * 100;
+        }
+        let edge = |y| [8., 14., 25.].map(|x| LanePoint { x, y, dx: 1., dy: 0. });
+        let (mid, left, right) = (edge(0.), edge(1.8), edge(-1.8));
+        let lane = [&mid[..], &left, &right];
+        let e = survey.departure(lane, &plan).unwrap();
+        assert_eq!(e.right, 2.);
+        assert!((e.yaw + 0.04).abs() < 0.001);
+        assert!(survey.departure([&mid, &left, &edge(-4.)], &plan).is_none());
+        assert!(survey.departure([&mid, &left, &right[..2]], &plan).is_none());
+        let mut turn = plan;
+        for row in turn.data.chunks_exact_mut(FORECAST_STRIDE) { row[1] = 150; }
+        assert!(survey.departure(lane, &turn).is_none());
+        survey.line(Vec2::new(4., 0.), Vec2::new(4., -25.), false, false);
+        assert!(survey.departure(lane, &plan).is_none());
+    }
 
     #[test]
     fn aligns_split_streets_and_ignores_crossings_and_aliases() {

@@ -190,7 +190,7 @@ impl StreetLamps {
             .into_iter().map(|[x, z]| to_anchor.transform_point3(Vec3::new(x, 0., z)).xy()).collect();
         let map = to_anchor.inverse();
         let rows = r.street_map.placement(geo);
-        let lamps = plan(&tiles, &route, super::street_map::tiles::left_hand(anchor), |p| {
+        let lamps = plan(&tiles, &route, crate::analysis::road_paint::left_hand(anchor), |p| {
             let s = map.transform_point3(p.extend(0.));
             r.street_map.beyond_kerb(rows, [s.x, s.z])
         });

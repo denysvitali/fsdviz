@@ -21,6 +21,9 @@ struct Aerial {
     pavement: vec4f, // photographed asphalt (0 off, 1 on, 2 on the laid road of a replay); seen half widths and metres ahead where they end
     pose: vec4f, // car heading (cos, sin), east, north (metres)
     wake: vec4f, // manoeuvring 0..1, seen half widths and metres behind where they end
+    pull_in: array<vec4f, 2>, // centre and axis, then half widths and fade
+    kerbs: array<vec4f, 4>, // two scans, two rows per scene-to-packet transform
+    markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
 }
 
 // Corners north-west, north-east, south-east, south-west; uv (u0, v0, u1, v1).
@@ -35,11 +38,13 @@ struct Leaf {
 @group(1) @binding(9) var<uniform> leaves: array<Leaf, 112>; // aerial_gpu.rs SLOTS
 @group(2) @binding(0) var photo: texture_2d<f32>;
 @group(2) @binding(1) var photo_sampler: sampler;
+@group(1) @binding(10) var markings: texture_2d<f32>;
 @group(1) @binding(11) var roads: texture_2d<f32>;
 @group(1) @binding(12) var cover: texture_2d<f32>;
 @group(1) @binding(13) var asphalt_map: texture_2d<f32>;
 @group(1) @binding(14) var asphalt_sampler: sampler;
 @group(1) @binding(15) var lanes: texture_2d<f32>;
+@group(1) @binding(18) var kerbs: texture_2d<f32>;
 
 // Above the road floor (y ≤ 0.006 off the bank) and the valley (−0.085).
 const AERIAL_Y: f32 = 0.04;
@@ -313,7 +318,44 @@ fn handover(across: f32, ahead: f32) -> f32 {
     return clamp(abs(across) - half + 5.0 * smoothstep(0.9, 1.0, t), -4.0, 4.0);
 }
 
-fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32) -> Edge {
+// Signed distance to a measured face, confidence and height above grade.
+// Keep both placements fixed to the road as a new scan comes in.
+fn measured_edge(world: vec2f) -> vec3f {
+    var accum = vec3f(0.);
+    let p = vec3f(world, 1.);
+    for (var i = 0u; i < 2u; i++) {
+        let u = aerial.kerbs[2u * i];
+        let v = aerial.kerbs[2u * i + 1u];
+        if (u.w <= 0.) { continue; }
+        let xy = vec2f(dot(p, u.xyz), dot(p, v.xyz));
+        if (any(abs(xy - 0.5) > vec2f(0.495))) { continue; }
+        let uv = vec2f(xy.x, (xy.y + f32(i)) * 0.5);
+        let sample = textureSampleLevel(kerbs, photo_sampler, uv, 0.).rgb;
+        let metres = (255. * sample.r - 128.) * (v.w / 127.);
+        let weight = smoothstep(0.12, 0.92, sample.g) * u.w;
+        accum += vec3f(metres, 1., 2. * sample.b) * weight;
+    }
+    let values = accum.xz / max(0.001, accum.y);
+    // An isolated kerb may not cut back into the car.
+    let free = smoothstep(1.1, 1.65, length(world));
+    return vec3f(values.x, min(accum.y, 1.) * free, values.y);
+}
+
+// Negative on the paved area required by a measured symbol or stripe.
+// A kerb can narrow the shoulder but cannot turn paint into lawn.
+fn marked_road(world: vec2f, scan: vec3f) -> f32 {
+    let u = aerial.markings[0];
+    let v = aerial.markings[1];
+    if (u.w <= 0.) { return 4.; }
+    let p = vec3f(world, 1.);
+    let uv = vec2f(dot(u.xyz, p), dot(v.xyz, p));
+    if (any(abs(uv - 0.5) > vec2f(0.49))) { return 4.; }
+    let distance = textureSampleLevel(markings, photo_sampler, uv, 0.).r * v.w;
+    let bank = scan.y * smoothstep(-0.2, 0.35, scan.x);
+    return distance - 1.68 + 0.52 * bank + 2.2 * (1. - u.w);
+}
+
+fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, scan: vec3f, marked: f32) -> Edge {
     let across = abs(offset);
     let mapped = network_smooth(world);
     // Where the map has the road, its kerb wins over a seen edge a little
@@ -335,7 +377,18 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32) ->
     let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
     // The laid road (laid.rs) has the driven path and holds still.
     let ink = select(4.0, 4.0 - 5.8 * observed.y, settled);
-    let d = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
+    // Inside a turn the estimated lane can swing across a whole
+    // traffic island. Once we have both the network and a dense scan,
+    // narrow the extension and fit the near edge to the measured lip.
+    let original = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
+    let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.);
+    let support = scans * (1. - smoothstep(-0.3, 1.2, network_edge(vec2f(0.))))
+        * (1. - smoothstep(17., 27., length(world)));
+    let bounded = min(max(original, mapped.x - 0.55), length(world) - 1.85);
+    let estimate = mix(original, bounded, support);
+    let strength = scan.y * (1. - smoothstep(2.3, 3.85, original));
+    let fitted = clamp(scan.x, original - 2.35, mapped.x + 1.35);
+    let d = rounded_union(mix(estimate, fitted, strength), marked, 1.35);
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     // The driven path and observed outline both grow with the car. A
     // wider street can still have a kerb if a mapped lane runs along it.
@@ -353,7 +406,7 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32) ->
     }
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
-    return Edge(d, width, kerb, min(street, ink + 1.0));
+    return Edge(d, width, mix(kerb, fitted, strength), mix(min(street, ink + 1.0), fitted, strength), strength, scan.z, marked);
 }
 
 // Both the mapped network and the measured road must be clear. Keep
@@ -384,7 +437,36 @@ fn textured() -> bool {
 // Grey, matte and textured, as road.wgsl draws it beside the map.
 fn tarmac(colour: vec3f, world: vec3f, step: vec4f) -> vec3f {
     let grain = asphalt_grain(asphalt_map, asphalt_sampler, ground_coords(world.xz), step);
-    return dot(colour, LUMA) * vec3f(0.93, 1.0, 1.09) * (1.0 + grain);
+    return dot(colour, LUMA) * vec3f(1.04, 0.965, 0.937) * (1.0 + grain);
+}
+
+// A measured row of stationary cars can be well outside the street fit.
+// Keep the paving under the tyres as the car turns across the entrance.
+fn driveway(world: vec2f, pixel: f32, measured: vec3f, mark: f32) -> f32 {
+    let size = aerial.pull_in[1];
+    if (size.z <= 0.) { return 0.; }
+    let row = aerial.pull_in[0];
+    let d = world - row.xy;
+    let edge = abs(vec2f(dot(d, vec2f(-row.w, row.z)), dot(d, row.zw))) - size.xy;
+    let outside = length(max(edge + 0.35, vec2f(0.))) - 0.35;
+    // Bridge only short gaps between the parked row and the street.
+    // The extra paving stops at an observed kerb or wall.
+    let access = min(mark, min(network_edge(world), mix(4., measured.x, measured.y)));
+    let gap = max(access, 0.) + max(outside, 0.);
+    let link = (1. - smoothstep(3.1, 3.85, gap)) * (1. - smoothstep(2.5, 3.1, outside));
+    let clear = 1. - measured.y * smoothstep(-0.15, 0.06, measured.x);
+    let footprint = 1. - smoothstep(-0.18 - pixel, 0.35 + pixel, outside);
+    return size.z * max(footprint, link * clear);
+}
+
+fn pavers(world: vec2f, pixel: f32) -> vec3f {
+    let p = ground_coords(world);
+    let size = vec2f(0.45, 0.25);
+    let row = p / size + vec2f(0.5 * floor(p.y / size.y), 0.);
+    let d = abs(fract(row + 0.5) - 0.5) * size;
+    let joint = (1. - smoothstep(0.002, 0.01 + pixel, min(d.x, d.y))) * min(1., 0.018 / pixel);
+    let detail = 0.90 + 0.15 * cloud_hash(floor(row)) + 0.26 * (grain(p * 6.) - 0.5);
+    return vec3f(0.25, 0.231, 0.211) * (mix(detail, 1., smoothstep(0.075, 0.19, pixel)) - 0.32 * joint);
 }
 
 @fragment
@@ -398,6 +480,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     let streaks = smear(in.uv);
     let ground = turned(in.world.xz);
     let step = vec4f(dpdx(ground), dpdy(ground));
+    let pixel = max(0.005, max(length(step.xy), length(step.zw)));
     let r = length(in.world.xz);
     var alpha = aerial.look.x * (1.0 - smoothstep(aerial.look.z, aerial.look.w, r));
     // Keep the renderer's road through the lanes even with perfect
@@ -425,7 +508,12 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     // Continue the kerb around the back of a parking bay. Masking it
     // under parked cars would leave a gap in the footway on both sides.
     let bay = select(widths.w, widths.z, offset < 0.0);
-    let kerb = select(beyond, min(beyond, abs(offset) - bay), bay > 0.0);
+    let estimate = select(beyond, min(beyond, abs(offset) - bay), bay > 0.0);
+    let measured = measured_edge(in.world.xz);
+    let marked = marked_road(in.world.xz, measured);
+    let drive = driveway(in.world.xz, pixel, measured, marked);
+    let paving_weight = 1. - smoothstep(-0.25, 0.9, marked);
+    let kerb = mix(estimate, measured.x, measured.y);
     let aa = clamp(fwidth(vec2f(kerb, in.world.z)), vec2f(0.008), vec2f(1.0));
     let parking = smoothstep(-0.3, 0.0, beyond) * (1.0 - smoothstep(-0.26, -0.12, kerb))
         * smoothstep(0.0, 0.35, beyond - kerb) * reach;
@@ -442,10 +530,22 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
         let fill = select(0.0, 0.14, beyond < 0.0);
         tint = max(line * 0.75, fill) * aerial.overlay.x * (1.0 - haze(in.world));
     }
-    if (frame.scenery.y > 0.5) {
-        let edge = map_edge(in.world.xz, tangent, kerb, select(1e3, offset, in.masked > 0.5), reach);
-        let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step);
-        return vec4f(mix(map, PERCEIVED, tint) * coverage, coverage);
+    // On Satellite use the same surface at a mapped, scanned junction
+    // as on the map. A second, unrelated photographic road and footway
+    // must not cross an island. Ease back to the image beyond its edges.
+    var local = vec4f(0.);
+    let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.) * aerial.map_uv[0].w;
+    if (frame.scenery.y > 0.5 || scans > 0. || aerial.markings[0].w > 0.) {
+        let edge = map_edge(in.world.xz, tangent, estimate, select(1e3, offset, in.masked > 0.5), reach, measured, marked);
+        let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
+        let weight = select(max(paving_weight, sensed * max(drive, 1. - smoothstep(2., 5., edge.d))), 1., frame.scenery.y > 0.5);
+        if (weight > 0.001) {
+            let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step, drive);
+            local = vec4f(map * coverage, weight);
+            if (weight > 0.999) {
+                return vec4f(mix(map, PERCEIVED, tint) * coverage, coverage);
+            }
+        }
     }
     // Only open the pavement where the street continues past its full
     // width. A small mismatch between parallel edges cannot make a gap.
@@ -458,9 +558,18 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
         let street = 1.0 - smoothstep(-0.27, 0.35, network_edge(in.world.xz));
         junction = entrance * street * (1.0 - smoothstep(12.0, 20.0, kerb));
     }
-    let foot = near * (1.0 - junction)
-        * smoothstep(-0.24 - aa.x, -0.13 + aa.x, kerb) * (1.0 - smoothstep(1.75, 2.7, kerb));
-    let apron = max(parking, near * junction * smoothstep(-0.4, -0.04, kerb));
+    // At a measured face, let the paving terminate at its foot. Keep
+    // the photographed land beyond the lip of a traffic island.
+    junction *= 1. - measured.y;
+    let walk = mix(near * (1.0 - junction), 1., measured.y);
+    let outer = mix(2.2, 0.22, measured.y);
+    let foot = walk * smoothstep(-0.24 - aa.x, -0.13 + aa.x, kerb)
+        * (1.0 - smoothstep(outer - aa.x, outer + aa.x + 0.3, kerb));
+    let inside = 1. - smoothstep(-0.26 - aa.x, -0.12 + aa.x, kerb);
+    surface = mix(surface, inside, measured.y);
+    let pad = drive * smoothstep(-0.8, 0.12, beyond);
+    let extension = max(parking, near * junction * smoothstep(-0.4, -0.04, kerb));
+    let apron = max(pad, mix(extension, inside, measured.y));
     let paving = min(1.0, foot + apron);
     // Between pavement and facade, parallax can leave part of the same
     // photographed roof on the ground. Blend hard surfaces into the local
@@ -469,12 +578,15 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
         * smoothstep(0.9, 1.8, beyond) * (1.0 - smoothstep(14.0, 28.0, beyond));
     // The original road supplies grain, tyre wear and lane paint. Lay
     // translucent, shadow-receiving asphalt over it to match the photo.
-    let tint_weight = mix(0.92, 0.57, smoothstep(0.04, 0.115, base));
+    // Shade baked into the daytime photo isn't the current sun shadow.
+    // Keep enough of the underlying road to avoid darkening it twice.
+    let shaded = mix(0.68, 0.92, aerial.look.y);
+    let tint_weight = mix(shaded, 0.57, smoothstep(0.04, 0.115, base));
     let asphalt = surface * (1.0 - paving) * confidence * mix(tint_weight, 0.94, stripe);
     let photo_weight = (1.0 - surface) * (1.0 - paving);
     alpha *= photo_weight + asphalt + paving;
     alpha += (coverage - alpha) * tint;
-    if (alpha <= 0.003) {
+    if (alpha <= 0.003 && local.w <= 0.) {
         discard;
     }
     // Photos carry their own daylight and saturation: keep them a little
@@ -526,13 +638,17 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
         var material = mix(grey, white, stripe);
         if (paving > 0.001) {
             let pavement = footway(kerb, in.world, aa);
-            let bay_colour = mix(vec3f(0.134, 0.132, 0.13), grey, confidence) * (0.82 + 0.36 * grain(vec2f(beyond, aerial.road.w + ahead) * 3.0));
+            let bay_colour = mix(mix(vec3f(0.134, 0.132, 0.13), grey, confidence) * (0.82 + 0.36 * grain(vec2f(beyond, aerial.road.w + ahead) * 3.0)), grey, measured.y);
             material = mix(material, mix(pavement, bay_colour, apron / paving), paving / solid);
+            if (pad > 0.001) {
+                material = mix(material, pavers(in.world.xz, pixel), pad);
+            }
         }
         let shade = env_lit(material, vec3f(0.0, 1.0, 0.0), in.world);
         color += finish(mix(shade, air(in.world), haze(in.world))) * solid;
     }
-    return vec4f(mix(color, PERCEIVED, tint) * coverage, alpha);
+    color *= 1. - 0.24 * measured.y * (1. - smoothstep(0., 0.38 + measured.z, abs(kerb)));
+    return mix(vec4f(mix(color, PERCEIVED, tint) * coverage, alpha), vec4f(mix(local.xyz, PERCEIVED * coverage, tint), coverage), local.w);
 }
 
 // Layers → Perceived road: a light cyan apart from asphalt and grass.

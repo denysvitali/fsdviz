@@ -524,6 +524,11 @@ pub struct Renderer {
     /// Posts of the recorded guard rails (scene x, z). Mapped barriers
     /// give way to them.
     pub rails: Vec<glam::Vec2>,
+    /// Only an explicitly marked replay overview can supply a driven path.
+    #[cfg(feature = "capture")]
+    pub driven_path: Option<Vec<crate::analysis::forecast::ForecastPoint>>,
+    /// Roadside scan placements for the live ground, in packet parity order.
+    pub kerbs: [Option<crate::render::layers::barriers::verge::Placement>; 2],
     /// From the road layer, for the map's streets.
     pub pavement: Option<Pavement>,
     #[cfg(target_arch = "wasm32")]
@@ -615,6 +620,9 @@ impl Renderer {
             recorded: None,
             emitters: Vec::new(),
             rails: Vec::new(),
+            #[cfg(feature = "capture")]
+            driven_path: None,
+            kerbs: [None, None],
             street_light,
             pavement: None,
             #[cfg(target_arch = "wasm32")]
@@ -988,12 +996,17 @@ impl Renderer {
         }
     }
 
-    /// Per animation frame: resize, then draw if anything changed.
-    /// `now` is performance.now() in ms. Returns whether it drew.
-    pub fn tick(&mut self, now: f64) -> bool {
+    /// Also advance work spread over several frames during capture pre-roll.
+    pub(crate) fn prepare(&mut self, now: f64) {
         self.turn.next_frame();
         self.fit();
         self.dirty |= self.scenery_haze.step(now);
+    }
+
+    /// Per animation frame: resize, then draw if anything changed.
+    /// `now` is performance.now() in ms. Returns whether it drew.
+    pub fn tick(&mut self, now: f64) -> bool {
+        self.prepare(now);
         if !self.dirty {
             return false;
         }

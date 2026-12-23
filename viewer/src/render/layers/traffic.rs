@@ -72,6 +72,7 @@ struct Pools {
     vehicles: [Option<VehiclePool>; VEHICLES],
     pedestrian: Option<(usize, Vec3)>,
     riders: [ProcPool; 4],
+    foreground_block: usize,
     parked: [usize; 2],
     shadow: usize,
     turn_arrow: usize,
@@ -192,12 +193,19 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
         let wheel = t.wheel.map(|w| Pools::slot(&mut slots, r, w.upload(&up, matte(0.7), matte(0.7))));
         ProcPool { body, wheel, radius: t.radius, axles: t.axles, size: t.size }
     });
+    // Only boxes cutting through the live camera ray need a blend pass.
+    // Keep all other objects in the ordinary depth and shadow passes.
+    let mut translucent = matte(0.91);
+    translucent.alpha = Alpha::Batched;
+    translucent.casts_shadow = false;
+    let foreground_block = Pools::slot(&mut slots, r,
+        riders::template(Rider::Block).body.upload(&up, matte(0.91), translucent));
     let parked = riders::parked_two_wheelers().map(|mesh| {
         Pools::slot(&mut slots, r, mesh.upload(&up, matte(0.91), matte(0.91)))
     });
     let shadow = Pools::slot(&mut slots, r, tm::contact_shadow(&up, 1.0));
     let turn_arrow = Pools::slot(&mut slots, r, indicators::arrow(&up));
-    Pools { slots, vehicles, pedestrian, riders, parked, shadow, turn_arrow }
+    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, turn_arrow }
 }
 
 // Stock warning and minor-warning tints are both red. The independent
@@ -395,7 +403,7 @@ impl SceneLayer for Traffic {
                         Shape::Animal => &pools.riders[3],
                         _ => &pools.riders[2],
                     };
-                    let body_slot = match (body.source, kind) {
+                    let mut body_slot = match (body.source, kind) {
                         (Source::Stationary, Shape::Bicycle) => pools.parked[0],
                         (Source::Stationary, Shape::Motorcycle) => pools.parked[1],
                         _ => p.body,
@@ -403,7 +411,15 @@ impl SceneLayer for Traffic {
                     let (wheel, radius, size) = (p.wheel, p.radius, p.size);
                     let axles = p.axles;
                     let m = track_matrix(t, size);
-                    pools.push(body_slot, finish(Instance::new(m)));
+                    let mut object = finish(Instance::new(m));
+                    if f.live_edge && !inspect && kind == Shape::Block {
+                        let opacity = block_opacity(t, eye);
+                        if opacity < 1. {
+                            object.tint[3] = opacity;
+                            body_slot = pools.foreground_block;
+                        }
+                    }
+                    pools.push(body_slot, object);
                     if let Some(wheel) = wheel {
                         let spin = wheel_spin(distance, f64::from(radius), f64::from(t.height / size.y)) as f32;
                         for z in axles {
@@ -436,6 +452,7 @@ impl SceneLayer for Traffic {
     }
 
     fn status(&self, out: &mut Status) {
+        out.loading_traffic = self.started && self.pools.is_none();
         out.missing.extend(&self.missing);
     }
 
@@ -452,6 +469,21 @@ fn hides_car(t: &Track, eye: Vec3) -> bool {
     // The scene's origin is the rear axle.
     let bumper = Vec3::new(0., 0.3, 1.);
     t.x < 0. && box_hit(t, eye, bumper - eye).is_some_and(|d| d < 1.)
+}
+
+/// An unclassified truck-sized box can fill the chase camera with a
+/// translucent roof. Keep the track, easing just its opacity with the
+/// length of the camera-to-bumper segment inside it. Alerts stay vivid.
+fn block_opacity(t: &Track, eye: Vec3) -> f32 {
+    if t.x >= 0. || t.alert.state != 0 || t.alert.headway != 0 || t.alert.lead {
+        return 1.;
+    }
+    let bumper = Vec3::new(0., 0.3, 1.);
+    let ray = bumper - eye;
+    let Some(entry) = box_hit(t, eye, ray).filter(|&d| d < 1.) else { return 1. };
+    let exit = 1. - box_hit(t, bumper, -ray).unwrap_or(1.);
+    let thickness = (exit - entry) * ray.length();
+    1. - 0.82 * (thickness / 1.5).clamp(0., 1.)
 }
 
 /// Ray distance to a track's box (slab test in the box's frame).
@@ -486,6 +518,20 @@ fn only_a_vehicle_between_camera_and_car_hides_it() {
     assert!(!hides_car(&car(8., 0.), chase), "ahead");
     assert!(!hides_car(&car(-14., 0.), chase), "behind the camera");
     assert!(!hides_car(&car(-5.5, 0.), Vec3::new(0., 60., 2.)), "seen from above");
+}
+
+#[test]
+fn a_block_behind_the_camera_cannot_wash_out_the_car_or_mute_alerts() {
+    let mut block = crate::analysis::velocity::test_track(1, 0, -8., 0., 0.);
+    (block.length, block.width, block.height) = (10., 2.6, 3.2);
+    let eye = Vec3::new(0., 4., 10.);
+    assert!((0.15..0.25).contains(&block_opacity(&block, eye)));
+    assert_eq!(block_opacity(&block, Vec3::new(0., 12., 1.)), 1.);
+    block.y = 3.;
+    assert_eq!(block_opacity(&block, eye), 1.);
+    block.y = 0.;
+    block.alert.state = 4;
+    assert_eq!(block_opacity(&block, eye), 1.);
 }
 
 #[test]

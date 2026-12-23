@@ -4,6 +4,9 @@ mod parking;
 mod road;
 mod traffic;
 
+#[cfg(all(target_arch = "wasm32", feature = "capture"))]
+pub(crate) use traffic::vehicle_pose;
+
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) use parking::parse_contour;
 
@@ -51,15 +54,18 @@ const MAX_EXPANDED: usize = 1 << 20;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 impl Log {
     fn continue_ground(&mut self, old: &Log) {
-        use crate::analysis::{barriers::EDGE_LIFETIME, landmark_hold::HOLD, pose::POSE_HALF_WINDOW};
+        use crate::analysis::{barriers::edge_lifetime, geo, landmark_hold::HOLD, pose::POSE_HALF_WINDOW};
         let cutoff = old.duration - HOLD;
         // Keep a bracketing sample for pose interpolation and smoothing.
         // Count limits also bound retention if timestamps stop advancing.
         fn first<T: Timed>(poses: &[T], from: f64) -> usize {
             let i = poses.partition_point(|p| p.time() < from).saturating_sub(1);
-            i.max(poses.len().saturating_sub(2048))
+            // Over a minute even at 60 Hz. A stalled timestamp is bounded too.
+            i.max(poses.len().saturating_sub(4096))
         }
-        let from = cutoff - POSE_HALF_WINDOW;
+        // Stopped GPS often repeats exactly. The moving fixes that establish
+        // heading must survive a stop, even after the landmarks expire.
+        let from = (cutoff - POSE_HALF_WINDOW).min(old.duration - geo::HISTORY);
         self.poses.extend_from_slice(&old.poses[first(&old.poses, from)..]);
         // The first GPS fix defines the tangent plane for every later fix.
         let start = first(&old.route, from);
@@ -73,13 +79,13 @@ impl Log {
 
         // Only copy complete packets. Empty packets matter for the
         // timing of the hold and for the latest observed signal state.
-        fn recent<T: Copy>(stream: &Lists<T>, next: &mut Lists<T>, cutoff: f64, limit: usize) {
+        fn recent<T: Copy>(stream: &Lists<T>, next: &mut Lists<T>, cutoff: impl Fn(usize) -> f64, limit: usize) {
             let mut begin = stream.len();
             let mut room = Column::<T>::CAP;
             while begin > stream.len().saturating_sub(limit) {
                 let i = begin - 1;
                 let n = stream.items(i).len();
-                if stream.time(i) < cutoff || n > room {
+                if stream.time(i) < cutoff(n) || n > room {
                     break;
                 }
                 begin = i;
@@ -92,10 +98,10 @@ impl Log {
                 next.commit(stream.time(i), ());
             }
         }
-        recent(&old.landmarks, &mut self.landmarks, cutoff, 1024);
+        recent(&old.landmarks, &mut self.landmarks, |_| cutoff, 1024);
         // Raised edges can be more than a second apart. The overlap
         // alone can lose a still-visible roadside until the next scan.
-        recent(&old.edges, &mut self.edges, old.duration - EDGE_LIFETIME, 2);
+        recent(&old.edges, &mut self.edges, |n| old.duration - edge_lifetime(n), 2);
     }
 }
 
@@ -358,8 +364,13 @@ impl LogBuilder {
         self.log.start_ms = old.start_ms;
         self.log.duration = old.duration;
         self.log.continue_ground(old);
-        if let Some((time, &v)) = old.speed.last() {
-            self.log.speed.push(time, v);
+        // A slow forward correction still belongs to the reverse. Retain
+        // its speed history for the map and the last three gear changes
+        // for the camera (Reverse, Drive, Reverse).
+        let from = old.duration - crate::analysis::manoeuvre::HISTORY;
+        let first = old.speed.index_at(from).unwrap_or(0).max(old.speed.len().saturating_sub(2048));
+        for i in first..old.speed.len() {
+            self.log.speed.push(old.speed.time(i), *old.speed.value(i));
         }
         if let Some((time, &motion)) = old.motion.last() {
             self.log.motion.push(time, motion);
@@ -373,8 +384,8 @@ impl LogBuilder {
         if let Some((time, &state)) = old.engaged.last() {
             self.log.engaged.push(time, state);
         }
-        if let Some((time, &gear)) = old.gears.last() {
-            self.log.gears.push(time, gear);
+        for i in old.gears.len().saturating_sub(3)..old.gears.len() {
+            self.log.gears.push(old.gears.time(i), *old.gears.value(i));
         }
         self.frames.poses.extend(prior.frames.poses.iter()
             .filter(|(_, (at, _))| old.duration - at <= 0.1)

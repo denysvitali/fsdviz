@@ -167,6 +167,7 @@ mod gpu {
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            if !crate::render::quality::BROWSER_DETAIL { return; }
             let dark = r.after_dark();
             // The tail lamps the chase camera looks at.
             let [_, _, running, rear] = f.body_lamps;

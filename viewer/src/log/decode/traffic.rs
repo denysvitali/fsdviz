@@ -25,6 +25,11 @@ fn indicator(bits: u8) -> Option<Indicator> {
     }
 }
 
+pub(crate) fn vehicle_pose(t: &Table, j: usize) -> Option<(u32, f32, f32, f32)> {
+    let p = t.field(j).filter(|&p| p + 16 <= t.d.len())?;
+    Some((t.u32_at(p)?, t.f32_raw_at(p + 4)?, t.f32_raw_at(p + 8)?, t.f32_raw_at(p + 12)?))
+}
+
 pub(super) fn vehicle<S: Sink>(log: &mut Log, time: f64, t: &Table, f: &FieldSet, s: &mut S) -> Option<()> {
     if !f.any(&[0, 1, 2, 4, 5, 6, 7, 8, 11, 12, 13, 14]) {
         return None;
@@ -33,8 +38,7 @@ pub(super) fn vehicle<S: Sink>(log: &mut Log, time: f64, t: &Table, f: &FieldSet
     let dynamics = motion(t)?;
     let mut poses = [None; 3];
     for (k, j) in [11, 12, 13].into_iter().enumerate() {
-        let Some(p) = t.field(j).filter(|&p| p + 16 <= t.d.len()) else { continue };
-        let (frame, x, y, angle) = (t.u32_at(p)?, t.f32_raw_at(p + 4)?, t.f32_raw_at(p + 8)?, t.f32_raw_at(p + 12)?);
+        let Some((frame, x, y, angle)) = vehicle_pose(t, j) else { continue };
         poses[k] = Some([frame as f64, x as f64, y as f64, angle as f64]);
         if j == 11 {
             add_pose(&mut log.poses, time, frame, x, y, angle);

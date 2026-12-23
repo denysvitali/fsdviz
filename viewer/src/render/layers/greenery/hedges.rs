@@ -20,6 +20,13 @@ impl Strips {
         self.0.iter_mut().for_each(Vec::clear);
     }
 
+    pub fn plant(&mut self, bank: &super::super::barriers::verge::Bank) {
+        let (a, b) = (bank.a, bank.b);
+        if self.0[0].len() < LIMIT {
+            self.0[0].push([a.x, a.y, b.x, b.y, bank.height, 0.53, f32::from(Fence::Hedge as u8), bank.along]);
+        }
+    }
+
     pub fn push(&mut self, a: Vec2, b: Vec2, kind: Fence, along: f32, grown: f32) {
         let (height, half) = match kind {
             Fence::Hedge => (1.45, 0.42),

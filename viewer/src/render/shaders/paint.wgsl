@@ -6,12 +6,15 @@
 struct Flat {
     // c, s, dx, dz: local x, z → scene x·c + z·s + dx, z·c − x·s + dz
     place: vec4f,
-    // paint shift weight (ribbon: metres since forecast), slot (ribbon: Thread style), rear paint shown, warmth
+    // paint shift weight (ribbon: metres since forecast), slot (ribbon: Thread style), rear paint shown (ribbon: driven path), warmth
     paint: vec4f,
     // cos/sin of the car heading, east, north (ground texture coordinates)
     pose: vec4f,
-    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth
+    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth, surface opacity
     mode: vec4f,
+    // Parking plane, then the 32 rows of 0.75 m stencil cells.
+    surface: vec4f,
+    stencil: array<vec4u, 8>,
 }
 
 @group(1) @binding(8) var<uniform> flat: Flat;
@@ -57,6 +60,21 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     return out;
 }
 
+// Fitted dashes can continue through a painted symbol or crossing. Yield
+// only around measured bars and yield triangles and fade with the visible scan.
+fn stencil_coverage(world: vec2f) -> f32 {
+    let p = flat.surface;
+    let d = world - p.zw;
+    let local = vec2f(d.x * p.x - d.y * p.y, d.y * p.x + d.x * p.y);
+    let cell = local / 0.75 + vec2f(510., 622.) / 40.;
+    if (any(cell < vec2f(0.)) || any(cell >= vec2f(32.))) { return 0.; }
+    let index = vec2u(cell);
+    let row = flat.stencil[index.y / 4u][index.y % 4u];
+    if ((row & (1u << index.x)) == 0u) { return 0.; }
+    let edge = 1. - paint_interior(local);
+    return flat.mode.w * (1. - edge * edge * edge);
+}
+
 @fragment
 fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     let fast = flat.mode.x > 0.5;
@@ -66,6 +84,9 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     let half_width = max(in.edge.y, aa * select(0.42, 0.72, recorded_light()));
     let line = clamp((half_width - abs(in.edge.x)) / aa + 0.5, 0.0, 1.0);
     var coverage = select(1.0, line, in.edge.y > 0.0);
+    if (flat.mode.w > 0. && in.edge.y > 0.) {
+        coverage *= 1. - stencil_coverage(in.world.xz);
+    }
     if (!fast && !simple) {
         // The stripes pick up the road's cracks (surface.ts paintCoverage).
         let o = flat.pose.xy;
@@ -96,10 +117,7 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
                 let xy = vec2f(pos.x * o.y - pos.y * o.x, -pos.x * o.x - pos.y * o.y) + flat.pose.zw;
                 let grain = textureSample(asphalt_map, tile_sampler, asphalt_uv(xy)).r;
                 let enamel = clamp(0.51 + grain * 1.35, 0.6, 1.18);
-                let reach = 1. - smoothstep(2.7, 7.3, abs(pos.x));
-                let beam = reach * smoothstep(-3., 3., -pos.y) * (1. - smoothstep(13., 38., -pos.y));
-                let exposure = select(0.98, 0.40 + 0.56 * beam, frame.zenith.w > 0.);
-                paint = in.color * enamel * exposure * (0.48 + 0.52 * shade);
+                paint = in.color * enamel * live_enamel(pos, shade);
             }
         }
         if (recorded_light()) {
@@ -184,7 +202,9 @@ fn forecast_path(x: f32, distance: f32, aa: f32) -> vec4f {
 fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     let at = in.guide.y;
     let remaining = in.guide.z - at;
-    let fade = smoothstep(0., clamp(in.guide.z * 0.24, 0.01, 8.), remaining);
+    let replay = flat.paint.z > 0.5;
+    let reach_end = select(8., 2.5, replay);
+    let fade = smoothstep(0., clamp(in.guide.z * 0.24, 0.01, reach_end), remaining);
     let distance = at - flat.paint.x;
     let side = abs(in.guide.x);
     let width = mix(0.08, 1., sqrt(fade));
@@ -198,7 +218,26 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     var alpha = in.color.a;
     // Interpolation leaves the style a hair off its value.
     let path_style = abs(abs(in.guide.w) - 1.) < 0.4;
-    if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
+    if (replay && path_style) {
+        // A single direction arrow on the actual path through the bend.
+        // Keep this visually distinct from an engaged blue forecast.
+        let edge = abs(across - 1.018);
+        let lip = 1. - smoothstep(0.018, 0.063 + aa, edge);
+        let halo = 1. - smoothstep(0., 0.41, edge);
+        let body = 1. - smoothstep(1.009 - aa, 1.038 + aa, across);
+        color = mix(rgb(0x87b8e0u), rgb(0xdff1ffu), 0.34 * body + 0.60 * halo);
+        color = mix(color, rgb(0xf6fcffu), lip);
+        alpha = max(0.57 * halo, mix(0.73, 0.99, max(lip, 0.35 * halo)) * body);
+        let tip = min(in.guide.z * 0.70, 18.5);
+        let back = tip - at;
+        let head = 1. - smoothstep(-aa, 0.01 + aa, across - back * 0.65);
+        let stem = 1. - smoothstep(0.147 - aa, 0.165 + aa, across);
+        let arrow = max(head * (1. - smoothstep(0.76 - pixel, 0.76 + pixel, back)),
+            stem * smoothstep(0.26 - pixel, 0.26 + pixel, back) * (1. - smoothstep(1.91 - pixel, 1.91 + pixel, back)))
+            * smoothstep(4., 7., in.guide.z);
+        color = mix(color, rgb(0x07518eu), arrow);
+        alpha = mix(alpha, 0.98, arrow) * fade * smoothstep(0., 1.8, at);
+    } else if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
         // Narrows to a rounded tip and dissolves over the same stretch.
         let reach = clamp(in.guide.z * 0.42, 0.01, 14.);
         let left = saturate(remaining / reach);

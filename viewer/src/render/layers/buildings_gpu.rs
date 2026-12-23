@@ -19,6 +19,7 @@ const ROW: u32 = 256;
 struct TileUniform {
     model: [[f32; 4]; 4],
     params: [f32; 4],
+    street: [f32; 4],
 }
 
 struct Chunk {
@@ -81,7 +82,6 @@ struct Tile {
     chunks: Vec<Chunk>,
 }
 
-#[cfg(any(target_arch = "wasm32", test))]
 const FACADES: &[u8] = include_bytes!("../../../../assets/landscape/facades.webp");
 
 #[cfg(target_arch = "wasm32")]
@@ -132,10 +132,18 @@ impl BuildingsPainter {
         let layout = kit.layout("buildings", &bindings);
         let (pipeline, shadow) = pipelines(&kit, &module, &layout);
         let photo = Orthophoto::shared(photo, &kit);
+        // A single shared atlas for the whole town (3 MiB with mips).
+        // Native uploads it once with the rest of the warm-up textures.
+        #[cfg(feature = "native")]
+        let facades = pollster::block_on(crate::render::texture::decode(
+            &kit.device, &kit.queue, &kit.mips, FACADES, "image/webp", true, 768,
+        )).map_or_else(|_| kit.solid([255; 4]), |t| t.create_view(&Default::default()));
+        #[cfg(target_arch = "wasm32")]
+        let facades = kit.solid([255; 4]);
         BuildingsPainter {
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
-            facades: kit.solid([255; 4]),
+            facades,
             bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipeline, shadow,
             tiles: Vec::new(), visible: false, shadows: false,
         }
@@ -195,7 +203,7 @@ impl BuildingsPainter {
         self.remove_tile(id);
         let rows = (parts as u32).div_ceil(ROW).max(1);
         let visibility = self.kit.mask_texture(ROW * 2, rows, &[128, 0].repeat((ROW * rows) as usize));
-        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
+        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4], street: [1., 0., 0., 0.] });
         let group = self.group(&uniform, &visibility);
         self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, uniform, visibility, group, chunks: Vec::new() });
     }
@@ -221,11 +229,12 @@ impl BuildingsPainter {
         self.kit.write_mask(&t.visibility, &bytes);
     }
 
-    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool) {
+    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, motion: Mat4) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
             t.model = model;
-            let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, 0.0, 0.0] };
+            let street = [motion.x_axis.x, motion.z_axis.x, motion.w_axis.x, motion.w_axis.z];
+            let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, 0.0, 0.0], street };
             queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
         }
     }

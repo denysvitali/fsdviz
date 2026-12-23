@@ -6,6 +6,7 @@ struct Strip {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
+    @location(4) leaf_uv: vec2f,
     // Metres along the line, share of the height.
     @location(2) at: vec2f,
     @location(3) @interpolate(flat) look: vec2f, // kind, height
@@ -49,6 +50,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
         out.normal = vec3f(along.x, 0.0, along.y) * select(-1.0, 1.0, end == 1u);
     }
     out.at = vec2f(size.w + select(0.0, span, end == 1u), p.y);
+    out.leaf_uv = vec2f(out.at.x + past, p.x * size.y + sign(p.x) * (1. - p.y) * size.x);
     out.look = vec2f(size.z, size.x);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;
@@ -69,7 +71,7 @@ fn fs_hedge(in: Strip) -> @location(0) vec4f {
     let n = normalize(in.normal);
     // Clumps on the line's own coordinates, faded before they alias. The
     // derivatives come first, in uniform control flow (WGSL requires it).
-    let p = vec2f(in.at.x, in.at.y * in.look.y + n.y);
+    let p = in.leaf_uv;
     let fine = 1.0 - smoothstep(0.04, 0.16, max(fwidth(p.x), fwidth(p.y)));
     if (in.look.x != HEDGE) {
         // Rendered garden wall with a paler coping.
@@ -77,11 +79,13 @@ fn fs_hedge(in: Strip) -> @location(0) vec4f {
         let wall = mix(vec3f(0.40, 0.39, 0.37), vec3f(0.54, 0.53, 0.50), coping) * (0.75 + 0.25 * smoothstep(0.0, 0.3, in.at.y));
         return env_out(env_lit(wall, n, in.world), in.world);
     }
-    let clumps = grain(p * 3.4) - 0.5;
-    let leaves = (cloud_noise(p * 17.0) - 0.5) * fine;
-    let green = mix(vec3f(0.062, 0.190, 0.078), vec3f(0.115, 0.245, 0.080), saturate(0.5 + clumps));
-    let shade = mix(0.45, 1.15, in.at.y) * (1.0 + 0.55 * clumps + 0.75 * leaves);
-    let soft = normalize(n + vec3f(0.0, 0.35, 0.0) + vec3f(clumps, 0.0, leaves) * 0.5);
+    let clumps = grain(p * 2.5) - 0.5;
+    let leaves = (cloud_noise(p * 19.0) - 0.5) * fine;
+    let tips = smoothstep(0.04, 0.36, leaves + 0.55 * clumps);
+    let moss = vec3f(0.061, 0.118, 0.018);
+    let green = mix(moss, vec3f(0.194, 0.253, 0.042), saturate(0.24 + clumps + 0.6 * tips));
+    let shade = mix(0.38, 1.06, in.at.y) * (1.0 + 1.0 * clumps + 0.88 * leaves);
+    let soft = normalize(n + vec3f(0.0, 0.35, 0.0) + vec3f(clumps, 0.0, leaves) * 0.85);
     return env_out(env_lit(green * shade, soft, in.world) * (1.0 + 0.9 * frame.scenery.w), in.world);
 }
 
@@ -96,6 +100,7 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     let normal = normalize(vec3f(-run.y, 0.0, run.x));
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
     out.at = vec2f(size.w + select(0.0, length(run), end), select(0.0, 1.0, top));
+    out.leaf_uv = out.at;
     out.look = vec2f(size.z, size.x);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;

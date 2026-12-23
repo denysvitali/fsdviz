@@ -7,6 +7,9 @@ use crate::analysis::parking::{bay_outline, contour, CONTOUR_HEIGHTS};
 use crate::log::model::Bay;
 use glam::{Mat4, Vec3};
 
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+pub(super) mod paving;
+
 /// Contour bands (outer edge low, inner edge high) as unit-quad transforms.
 pub fn contour_strips(ring: &[i16]) -> Vec<Mat4> {
     let (lo, hi) = (CONTOUR_HEIGHTS[0] as f32, CONTOUR_HEIGHTS[1] as f32);
@@ -33,9 +36,15 @@ pub fn bay_strips(bays: &[Bay]) -> Vec<Mat4> {
 }
 
 /// 0.75 m cells of broad paint in the visible scan. Check for duplicate
-/// symbols in 128 bytes without retaining an image or reading back the GPU.
+/// symbols without retaining an image or reading back the GPU.
 #[derive(Default, Clone, Copy)]
-pub struct PaintCells([u32; 32]);
+pub struct PaintCells {
+    ink: [u32; 32],
+    // In the same grid, areas where the observed paint replaces fitted strokes.
+    stencil: [u32; 32],
+    // Widest row of recognised zebra bars, in scan pixels.
+    zebra: [u16; 3],
+}
 
 impl PaintCells {
     pub fn from_mask(rgba: &[u8]) -> Self {
@@ -45,17 +54,44 @@ impl PaintCells {
         // A thin parking stripe can run next to an arrow. Look for
         // strokes spanning 7 pixels (26 cm) in both directions, as at
         // an arrowhead. Sample every other pixel of the alpha mask.
-        let ink = |i: usize| rgba[i * 4 + 3] > 96;
         for y in (3..height - 3).step_by(2) {
-            let row = &mut cells.0[y / 20];
+            let row = &mut cells.ink[y / 20];
+            let (mut left, mut right) = (width, 0);
             for x in (3..width - 3).step_by(2) {
                 let i = y * width + x;
-                if ink(i) && [i - 3 * width, i, i + 3 * width].iter().all(|&p| ink(p - 3) && ink(p + 3) && ink(p)) {
+                if rgba[i * 4 + 3] > 96 && crate::analysis::parking::broad_ink(rgba, i, 96) {
                     *row |= 1 << (x / 20);
+                    if rgba[i * 4 + 2] == 0 {
+                        cells.stencil[y / 20] |= 1 << (x / 20);
+                        left = left.min(x);
+                        right = right.max(x);
+                    }
                 }
             }
+            let [a, b, _] = cells.zebra;
+            if right.saturating_sub(left) > usize::from(b - a).max(80) {
+                cells.zebra = [left as u16, right as u16, y as u16];
+            }
+        }
+        // Close single-cell gaps between the bars. Keep clear space at
+        // the ends of the crossing and a traffic island in the middle.
+        let bars = cells.stencil;
+        for (i, row) in cells.stencil.iter_mut().enumerate() {
+            *row |= (bars[i] << 1) & (bars[i] >> 1);
+            if i > 0 && i + 1 < bars.len() { *row |= bars[i - 1] & bars[i + 1]; }
         }
         cells
+    }
+
+    fn crossing(&self, [c, s, x, z]: [f32; 4]) -> Option<[glam::Vec2; 2]> {
+        let [left, right, y] = self.zebra;
+        if right == 0 || c * c + s * s < 0.5 { return None; }
+        let [w, h] = crate::analysis::parking::SURFACE;
+        Some([left, right].map(|u| {
+            let a = (f32::from(u) - (w - 1) as f32 * 0.5) * 0.0375;
+            let b = (f32::from(y) - (h - 1) as f32 * 0.5) * 0.0375;
+            glam::Vec2::new(x + a * c + b * s, z + b * c - a * s)
+        }))
     }
 
     pub fn near(&self, [c, s, x, z]: [f32; 4], point: [f64; 3]) -> bool {
@@ -72,9 +108,28 @@ impl PaintCells {
             ((cell - 2.) as usize).min(limit)..((cell + 3.) as usize).min(limit)
         };
         let columns = span(u, w.div_ceil(20));
-        self.0[span(v, h.div_ceil(20))].iter()
+        self.ink[span(v, h.div_ceil(20))].iter()
             .any(|row| columns.clone().any(|i| row & (1 << i) != 0))
     }
+}
+
+#[test]
+fn the_registered_crossing_follows_the_scan_plane() {
+    let [w, h] = crate::analysis::parking::SURFACE;
+    let mut mask = vec![0; w * h * 4];
+    for y in 180..260 {
+        for x in [160, 188, 216, 244, 272, 300, 328] {
+            for u in x..x + 14 { mask[(y * w + u) * 4] = 230; }
+        }
+    }
+    let cells = PaintCells::from_mask(&crate::analysis::parking::paint_mask(mask));
+    assert_eq!(cells.stencil[11], 0b1_1111_1111 << 8);
+    assert_eq!(cells.stencil[8] | cells.stencil[13], 0);
+    assert!(cells.crossing([0.; 4]).is_none());
+    let [a, b] = cells.crossing([1., 0., 0., 0.]).unwrap();
+    assert!(a.x < -3. && b.x > 3.);
+    let [c, d] = cells.crossing([0., 1., 2., 1.]).unwrap();
+    assert!((c.x - 2. - a.y).abs() < 1e-4 && (d.y - 1. + b.x).abs() < 1e-4);
 }
 
 #[test]
@@ -109,7 +164,7 @@ pub use gpu::{Parking, ParkingPaint};
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::parking::{paint_mask, surface_center, BAY_COLOR, CONTOUR_COLOR, SURFACE};
+    use crate::analysis::parking::{fitted_mask, surface_center, Bars, Triangle, BAY_COLOR, CONTOUR_COLOR, SURFACE};
     #[cfg(target_arch = "wasm32")]
     use crate::{analysis::parking::{voxel_color, voxels, MAX_VOXELS}, render::frame::RecordFile};
     use crate::analysis::pose::{crosses_pose_gap, interpolate, relative, with_poses, PoseSample, Poses};
@@ -140,13 +195,16 @@ mod gpu {
         id: u32,
     }
 
+    const PAINT_LIFE: f64 = 0.5;
+    const CROSSING_LIFE: f64 = 2.;
+
     impl ScanKey {
         fn at(log: &Log, now: f64, volume: bool) -> Option<(Self, &Keyframe)> {
             // Only the height slices need time to join the surface packet.
             let i = log.parking.index_at(if volume { now - 0.1 } else { now })?;
             let time = log.parking.time(i);
             let frame = log.parking.value(i);
-            (now - time < 0.5).then_some((Self { time, id: frame.id }, frame))
+            (now - time < PAINT_LIFE).then_some((Self { time, id: frame.id }, frame))
         }
 
         fn frame(self, log: &Log) -> Option<&Keyframe> {
@@ -164,8 +222,8 @@ mod gpu {
         // A decoded surface stays fixed to the road between observations,
         // including while a new JPEG is pending and when scans stop as
         // speed increases. Always start from this image's registration.
-        fn registered_paint<'a>(self, log: &'a Log, now: f64, poses: Poses, pose: Option<&PoseSample>) -> Option<(&'a Keyframe, Mat4)> {
-            if !(0.0..0.5).contains(&(now - self.time)) {
+        fn registered_paint<'a>(self, log: &'a Log, now: f64, poses: Poses, pose: Option<&PoseSample>, life: f64) -> Option<(&'a Keyframe, Mat4)> {
+            if !(0.0..life).contains(&(now - self.time)) {
                 return None;
             }
             let previous = self.frame(log)?;
@@ -178,6 +236,10 @@ mod gpu {
             // With no motion sample, limit registration to one nominal
             // surface interval instead of dragging a stale mask along.
             if (origin.is_none() || pose.is_none()) && now - self.time > 0.1 {
+                return None;
+            }
+            if now - self.time >= PAINT_LIFE
+                && (!matches!(poses, Poses::Local(_)) || now - pose?.time > 0.1 || self.time - origin?.time > 0.1) {
                 return None;
             }
             let transform = relative(origin.as_ref(), pose);
@@ -218,14 +280,14 @@ mod gpu {
                 heading: 0., meters: 0., gap: false,
             });
             let now = PoseSample::of(&poses[1]);
-            let (previous, placement) = shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now)).unwrap();
+            let (previous, placement) = shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now), PAINT_LIFE).unwrap();
             assert_eq!(previous.id, 11);
             assert!((placement.w_axis.z - 0.6).abs() < 0.0001);
             poses[1].gap = true;
-            assert!(shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now)).is_none());
-            assert!(shown.registered_paint(&next, 0.99, Poses::Local(&[]), None).is_none());
-            assert!(shown.registered_paint(&next, 1.5, Poses::Local(&poses), Some(&now)).is_none());
-            assert!(shown.registered_paint(&Log::default(), 1.01, Poses::Local(&[]), None).is_none());
+            assert!(shown.registered_paint(&next, 1.06, Poses::Local(&poses), Some(&now), PAINT_LIFE).is_none());
+            assert!(shown.registered_paint(&next, 0.99, Poses::Local(&[]), None, PAINT_LIFE).is_none());
+            assert!(shown.registered_paint(&next, 1.5, Poses::Local(&poses), Some(&now), PAINT_LIFE).is_none());
+            assert!(shown.registered_paint(&Log::default(), 1.01, Poses::Local(&[]), None, PAINT_LIFE).is_none());
         }
 
         #[test]
@@ -239,12 +301,31 @@ mod gpu {
             for p in &poses {
                 let (key, _) = ScanKey::at(&log, p.time, false).unwrap();
                 let now = PoseSample::of(p);
-                let (_, placement) = key.registered_paint(&log, p.time, Poses::Local(&poses), Some(&now)).unwrap();
+                let (_, placement) = key.registered_paint(&log, p.time, Poses::Local(&poses), Some(&now), PAINT_LIFE).unwrap();
                 assert!((f64::from(placement.w_axis.z) - p.east).abs() < 0.0001);
             }
             let (key, _) = ScanKey::at(&log, 1.4, false).unwrap();
-            assert!(key.registered_paint(&log, 1.4, Poses::Local(&[]), None).is_none());
+            assert!(key.registered_paint(&log, 1.4, Poses::Local(&[]), None, PAINT_LIFE).is_none());
             assert!(ScanKey::at(&log, 1.5, false).is_none());
+        }
+
+        #[test]
+        fn crossing_survives_a_speed_cutoff_only_with_continuous_motion() {
+            let mut log = Log::default();
+            log.parking.push(1., frame(12, 20));
+            let (key, _) = ScanKey::at(&log, 1., false).unwrap();
+            let mut poses = [1., 1.3, 1.6, 1.9, 2.2].map(|time| LocalPose {
+                time, frame: 1, east: (time - 1.) * 5., north: 0., ox: 0., oy: 0.,
+                heading: 0., meters: 0., gap: false,
+            });
+            let now = PoseSample::of(&poses[4]);
+            let paint = |poses: &[LocalPose], time| key.registered_paint(&log, time, Poses::Local(poses), Some(&now), CROSSING_LIFE);
+            let (_, placement) = paint(&poses, 2.2).unwrap();
+            assert!((placement.w_axis.z - 6.).abs() < 1e-4);
+            assert!(paint(&poses, 2.5).is_none());
+            assert!(paint(&poses, 3.).is_none());
+            poses[2].gap = true;
+            assert!(paint(&poses, 2.2).is_none());
         }
 
         #[test]
@@ -262,11 +343,13 @@ mod gpu {
         }
     }
 
+    type Paint = (Vec<u8>, Option<Bars>);
+
     /// Decoded scan of one keyframe.
     struct Scan {
         key: ScanKey,
-        /// RGBA of the surface mask (white, alpha = paint).
-        mask: Option<Vec<u8>>,
+        /// RGBA of the surface mask and the strongest fitted crossing.
+        mask: Option<Paint>,
         /// Voxel centres (keyframe frame) and linear colours.
         voxels: Vec<(Vec3, [f32; 3])>,
     }
@@ -320,7 +403,7 @@ mod gpu {
         let mut out = Scan { key, mask: None, voxels: vec![] };
         if let Ok(jpeg) = bytes(&file, tile.jpeg, surface).await.map_err(warn) {
             if let Ok(rgba) = pixels(&jpeg, SURFACE[0] as u32, SURFACE[1] as u32).await.map_err(warn) {
-                out.mask = Some(paint_mask(rgba));
+                out.mask = Some(fitted_mask(rgba));
             }
         }
         for (tile, inline) in dense {
@@ -342,14 +425,14 @@ mod gpu {
         use image::{codecs::jpeg::JpegDecoder, DynamicImage, ImageDecoder};
         use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
-        fn decode(jpeg: &[u8]) -> Option<Vec<u8>> {
+        fn decode(jpeg: &[u8]) -> Option<Paint> {
             let image = JpegDecoder::new(std::io::Cursor::new(jpeg)).ok()?;
             // Match the checked scan metadata before allocating pixels.
             if image.dimensions() != (SURFACE[0] as u32, SURFACE[1] as u32) {
                 return None;
             }
             let rgba = DynamicImage::from_decoder(image).ok()?.into_rgba8();
-            Some(paint_mask(rgba.into_raw()))
+            Some(fitted_mask(rgba.into_raw()))
         }
 
         // Lazily start one JPEG worker. The pane only requests a scan
@@ -397,7 +480,7 @@ mod gpu {
             };
             assert!(scan(vec![0xff, 0xd8, 0xff]).is_none());
             assert!(scan(jpeg(8, 8)).is_none());
-            let mask = scan(jpeg(510, 622)).unwrap();
+            let (mask, _) = scan(jpeg(510, 622)).unwrap();
             assert_eq!(mask.len(), 510 * 622 * 4);
             assert!(mask.chunks_exact(4).all(|p| p == [255, 255, 255, 235]));
         }
@@ -426,7 +509,7 @@ mod gpu {
 
     /// Remove only paint that follows a drawn stripe. Work in the scan's
     /// pixels, preserving transverse bars and symbols even inside the tile.
-    fn merge(mask: &mut [u8], original: &[u8], [a, b]: [[f32; 2]; 2]) {
+    fn merge(mask: &mut [u8], original: &[u8], stencil: &[u32; 32], [a, b]: [[f32; 2]; 2]) {
         use glam::Vec2;
         let [w, h] = SURFACE;
         let (a, b) = (Vec2::from(a), Vec2::from(b));
@@ -443,7 +526,7 @@ mod gpu {
             for x in lo[0]..hi[0] {
                 let p = Vec2::new(x as f32, y as f32);
                 let k = at(p);
-                if mask[k] == 0 { continue; }
+                if mask[k] == 0 || original[k - 1] == 0 || stencil[y / 20] & (1 << (x / 20)) != 0 { continue; }
                 let d = p - a;
                 let u = d.dot(dir);
                 if u < -1. || u > (b - a).length() + 1. || d.perp_dot(dir).abs() > 8. { continue; }
@@ -457,7 +540,7 @@ mod gpu {
     #[test]
     fn parking_mask_keeps_stop_bars_and_unmatched_stripes() {
         let [w, h] = SURFACE;
-        let mut image = vec![0; w * h * 4];
+        let mut image = [255, 255, 255, 0].repeat(w * h);
         for y in 100..400 {
             for x in 70..200 {
                 if (100..109).contains(&x) || (150..159).contains(&x) || (210..223).contains(&y) {
@@ -465,12 +548,18 @@ mod gpu {
                 }
             }
         }
+        // A measured crossing runs parallel to part of the fit.
+        image[4 * (300 * w + 104) + 2] = 0;
         let mut out = image.clone();
-        merge(&mut out, &image, [[104., 50.], [104., 450.]]);
+        let mut stencil = [0; 32];
+        stencil[13] = 1 << 5;
+        merge(&mut out, &image, &stencil, [[104., 50.], [104., 450.]]);
         let alpha = |x: usize, y: usize| out[4 * (y * w + x) + 3];
         assert_eq!(alpha(104, 170), 0);
         assert_eq!(alpha(154, 170), 230);
         assert_eq!(alpha(104, 215), 230);
+        assert_eq!(alpha(104, 300), 230);
+        assert_eq!(alpha(104, 264), 230);
     }
 
     /// Soften coarse mask pixels that spill past both kerbs. With no
@@ -507,16 +596,59 @@ mod gpu {
         cells: PaintCells,
         texture: Option<wgpu::Texture>,
         original: Vec<u8>,
+        paving: Option<Rc<[u8]>>,
+        strokes: Option<(u64, paving::Placement)>,
         merged: Vec<u8>,
         uploaded: Option<Option<(u64, u64)>>,
     }
 
     impl ParkingPaint {
+        /// The live surface decal takes precedence over traced strokes.
+        /// The cached field is in the same coordinates as the paint, so
+        /// registration and fade can change without another upload.
+        pub fn pavement(&mut self) -> Option<paving::Placement> {
+            if let Some((_, p)) = &self.strokes {
+                return Some(paving::Placement { rows: p.rows, field: p.field.clone() });
+            }
+            let p = self.plane.as_ref()?;
+            if self.coverage == [0.; 4] || p.lamps[2] == 0 || p.lamps[1] == 0 { return None; }
+            let rows = paving::rows(self.coverage, f32::from(p.lamps[1]) / 255.);
+            let mask = self.paving.get_or_insert_with(|| paving::distance(&self.original).into());
+            Some(paving::Placement { rows, field: mask.clone() })
+        }
+
+        /// The same plane and opacity as the visible surface decal. A
+        /// missing, expired or raw scan must never cut a fitted stripe.
+        pub fn stripe_mask(&self, blend: bool) -> ([f32; 4], [u32; 32], f32) {
+            let Some(p) = self.plane.filter(|p| blend && p.lamps[2] != 0 && p.lamps[1] != 0) else {
+                return Default::default();
+            };
+            if self.coverage == [0.; 4] || self.cells.stencil == [0; 32] { return Default::default(); }
+            (self.coverage, self.cells.stencil, f32::from(p.lamps[1]) / 255.)
+        }
+
+        pub fn crossing(&self) -> Option<[glam::Vec2; 2]> {
+            self.cells.crossing(self.coverage)
+        }
+
         pub fn marked(&self, at: [f64; 3]) -> bool {
             self.cells.near(self.coverage, at)
         }
 
         pub fn apply(&mut self, r: &mut Renderer, f: &Frame, asphalt: bool, blend: bool, slot: &crate::render::layers::paint::PaintSlot) {
+            if self.coverage == [0.; 4] && f.live_edge && blend && !f.layers.raw_raster()
+                && f.layers.render_mode().uses_map() && slot.measured() {
+                let rows = paving::rows(slot.uniform_value.place, 1.);
+                match &mut self.strokes {
+                    Some((key, p)) if *key == slot.revision => p.rows = rows,
+                    _ => {
+                        let field = paving::strokes(&slot.lines).into();
+                        self.strokes = Some((slot.revision, paving::Placement { rows, field }));
+                    }
+                }
+            } else {
+                self.strokes = None;
+            }
             let Some(id) = self.model else { return };
             let plane = self.plane.map(|mut p| {
                 let key = (blend && slot.visible && !slot.lines.is_empty()).then_some((slot.revision, r.street_map.revision));
@@ -531,7 +663,7 @@ mod gpu {
                                 let q = local.transform_point3(Vec3::new(u*c + v*s + x, 0., v*c - u*s + z));
                                 [q.x / 0.0375 + (SURFACE[0] - 1) as f32 * 0.5, q.z / 0.0375 + (SURFACE[1] - 1) as f32 * 0.5]
                             });
-                            merge(&mut self.merged, &self.original, ends);
+                            merge(&mut self.merged, &self.original, &self.cells.stencil, ends);
                         }
                         if let Some((pixels, placement)) = r.pavement.as_ref().and_then(|p| p.laid()) {
                             if let Some(geo) = r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) {
@@ -555,6 +687,26 @@ mod gpu {
         }
     }
 
+    fn keyframe(frame: &Keyframe) -> Mat4 {
+        Mat4::from_translation(Vec3::new(-frame.pose.y as f32, 0., -frame.pose.x as f32))
+            * Mat4::from_rotation_y(frame.pose.angle as f32)
+    }
+
+    fn surface(frame: &Keyframe) -> Mat4 {
+        let [x, y, z] = surface_center(&frame.surface);
+        Mat4::from_translation(Vec3::new(x as f32, y as f32, z as f32))
+    }
+
+    /// Transform from one surface image to a newer one. Use both the
+    /// packet's local frame and its keyframe offset inside the scan.
+    fn register(f: &Frame, was: ScanKey, now: ScanKey) -> Option<Mat4> {
+        let Poses::Local(poses) = f.poses else { return None };
+        let pose = interpolate(poses, now.time)?;
+        let (previous, placement) = was.registered_paint(f.log, now.time, f.poses, Some(&pose), CROSSING_LIFE)?;
+        let current = now.frame(f.log)?;
+        Some((keyframe(current) * surface(current)).inverse() * placement * keyframe(previous) * surface(previous))
+    }
+
     /// Contour, bays and parking scans.
     #[derive(Default)]
     pub struct Parking {
@@ -572,6 +724,10 @@ mod gpu {
         has_mask: bool,
         cells: PaintCells,
         painted: bool,
+        /// A directly measured row. Restoring a weaker scan never extends
+        /// its lifetime, and never changes the raw opacity.
+        bars: Option<(ScanKey, Bars)>,
+        triangle: Option<(ScanKey, Triangle)>,
         /// Active, decoded paint plane, for the road estimate underneath.
         pub paint: Rc<RefCell<ParkingPaint>>,
     }
@@ -579,6 +735,11 @@ mod gpu {
     impl SceneLayer for Parking {
         fn name(&self) -> &'static str {
             "parking"
+        }
+
+        #[cfg(feature = "capture")]
+        fn status(&self, out: &mut crate::render::frame::Status) {
+            out.loading_surface = self.busy;
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
@@ -624,12 +785,48 @@ mod gpu {
                 self.busy = false;
                 self.voxels = scan.voxels;
                 self.has_mask = scan.mask.is_some();
-                if let Some(mask) = scan.mask {
+                if let Some((mut mask, bars)) = scan.mask {
+                    let mut symbol = None;
+                    if !volume && f.live_edge && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
+                        if let Some(bars) = bars {
+                            self.bars = Some((scan.key, bars));
+                        } else if let Some((was, row)) = self.bars {
+                            if let Some(m) = register(f, was, scan.key) {
+                                row.restore(&mut mask, m);
+                            } else {
+                                self.bars = None;
+                            }
+                        }
+                        let prior = self.triangle.and_then(|(was, triangle)| {
+                            if scan.key.time - was.time > 0.45 { return None; }
+                            Some(triangle.registered(register(f, was, scan.key)?))
+                        });
+                        if let Some(triangle) = Triangle::refine(&mut mask, prior) {
+                            self.triangle = Some((scan.key, triangle));
+                            symbol = Some(triangle);
+                        } else {
+                            symbol = prior;
+                            if prior.is_none() { self.triangle = None; }
+                        }
+                    } else {
+                        self.bars = None;
+                        self.triangle = None;
+                    }
                     self.painted = mask.chunks_exact(4).filter(|px| px[3] > 96).take(64).count() == 64;
                     self.cells = if self.painted { PaintCells::from_mask(&mask) } else { PaintCells::default() };
+                    if let Some(triangle) = symbol {
+                        // A weak scan can still show two sides. Reserve the
+                        // patch only while this scan sees broad paint there.
+                        let area = triangle.cells();
+                        let supported = area.iter().zip(self.cells.ink).map(|(a, b)| (a & b).count_ones()).sum::<u32>();
+                        if supported >= 3 {
+                            for (row, cut) in self.cells.stencil.iter_mut().zip(area) { *row |= cut; }
+                        }
+                    }
                     let (_, texture) = models.surface.get_or_insert_with(|| surface_model(r));
                     paint.texture = Some(texture.clone());
                     paint.original = mask;
+                    paint.paving = None;
                     paint.uploaded = None;
                     // At a stop, new pixels can arrive on an unchanged plane.
                     r.request_redraw();
@@ -638,6 +835,16 @@ mod gpu {
             }
             let mut cubes = vec![];
             paint.model = models.surface.as_ref().map(|m| m.0);
+            // Surface packets stop as the car accelerates. A measured
+            // crossing can still be under the wheels. Hold only an already
+            // decoded scan and only while local motion can place it.
+            let crossing = lines && !volume && f.live_edge && self.has_mask && self.cells.zebra[1] != 0
+                && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster();
+            let life = if crossing { CROSSING_LIFE } else { PAINT_LIFE };
+            let frame = frame.or_else(|| {
+                let key = self.shown.filter(|k| crossing && f.time - k.time < life)?;
+                Some((key, key.frame(f.log)?))
+            });
             if let Some((key, frame)) = frame {
                 // A scan decoded with voxels also serves the paint alone.
                 let covered = self.requested.is_some_and(|(k, v)| (v || !volume) && k.matches(f.log, frame, v));
@@ -680,13 +887,12 @@ mod gpu {
                 let display = if current && volume {
                     Some((frame, Mat4::IDENTITY))
                 } else if lines && (current || self.busy) {
-                    self.shown.and_then(|k| k.registered_paint(f.log, f.time, f.poses, f.pose.as_ref()))
+                    self.shown.and_then(|k| k.registered_paint(f.log, f.time, f.poses, f.pose.as_ref(), life))
                 } else {
                     None
                 };
                 if let Some((frame, placement)) = display {
-                    let group = placement * Mat4::from_translation(Vec3::new(-frame.pose.y as f32, 0.0, -frame.pose.x as f32))
-                        * Mat4::from_rotation_y(frame.pose.angle as f32);
+                    let group = placement * keyframe(frame);
                     if volume && current {
                         let cell = Mat4::from_scale(Vec3::new(0.086, 0.051, 0.086));
                         cubes = self
@@ -696,8 +902,7 @@ mod gpu {
                             .collect();
                     }
                     if lines && self.has_mask {
-                        let c = surface_center(&frame.surface);
-                        let plane = group * Mat4::from_translation(Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32));
+                        let plane = group * surface(frame);
                         if self.painted {
                             paint.cells = self.cells;
                             paint.coverage = [plane.x_axis.x, plane.z_axis.x, plane.w_axis.x, plane.w_axis.z];
@@ -710,11 +915,18 @@ mod gpu {
                         let previous = i.checked_sub(1).map(|j| time - f.log.parking.time(j));
                         let age = f.time - time;
                         let rise = if previous.is_none_or(|gap| gap >= 0.5) { smoothstep(age, 0., 0.1) } else { 1. };
-                        let fade = rise * (1. - smoothstep(age, 0.3, 0.5));
-                        // This decal is unlit. Keep it close to the brightness
-                        // of the fitted paint even outside the headlights.
-                        let light = if r.night { 1. } else { f64::from(r.after_dark()) };
-                        instance.lamps[1] = (fade * (200. - 108. * light)).round() as u8;
+                        let fade = rise * (1. - smoothstep(age, life - 0.2, life));
+                        // In the live view the shader lights the enamel, including
+                        // the same headlight falloff as the fitted lines.
+                        if f.live_edge && !volume && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
+                            let rules = crate::analysis::road_paint::at_time(&f.log.route, f.time);
+                            instance.lamps[1] = (fade * 255.).round() as u8;
+                            instance.lamps[2] = 255;
+                            instance.lamps[3] = if rules.yellow_crossings { 255 } else { 0 };
+                        } else {
+                            let light = if r.night { 1. } else { f64::from(r.after_dark()) };
+                            instance.lamps[1] = (fade * (200. - 108. * light)).round() as u8;
+                        }
                         paint.plane = Some(instance);
                     }
                 }

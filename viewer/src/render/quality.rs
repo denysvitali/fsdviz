@@ -1,5 +1,9 @@
 //! Fast and Full rendering budgets. Pure, tested natively.
 
+/// The browser can afford extra scenery and effects. A local car capture
+/// uses the AP pane's settings even though Chromium supplies its GPU.
+pub(crate) const BROWSER_DETAIL: bool = cfg!(all(target_arch = "wasm32", not(feature = "capture")));
+
 /// The replay's rendering switch: Full detail, or Fast for weak and
 /// software renderers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

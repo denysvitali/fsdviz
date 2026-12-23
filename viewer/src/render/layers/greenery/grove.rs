@@ -2,13 +2,15 @@
 //! nearest first, then placed in the scene by the map's registration.
 use super::plant::{plant, spot, Photo, Piece, Plant, Site, CELLS, CHUNK_ZOOM};
 use crate::analysis::geo::GeoFrame;
-use crate::render::layers::aerial::{frontage::Frontage, RoadMask};
+use crate::render::layers::aerial::{frontage::{over_parking, Frontage, PullIn}, RoadMask};
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::{seen::beyond, StreetMap};
 use crate::scenery::{details::{Fence, Nearby}, snap::Luma, tile, TileId};
 use glam::{Mat4, Vec2, Vec3};
 
 pub const REACH: f32 = 250.;
+/// Close vegetation over the satellite photo in the full-detail AP pane.
+pub const PHOTO_REACH: f32 = 95.;
 const CHUNKS: usize = 64;
 /// While playing, a chunk is checked against the road every so many frames.
 const SHARES: usize = 4;
@@ -37,11 +39,16 @@ struct Chunk {
 pub struct Grove {
     chunks: Vec<Chunk>,
     details: u64,
+    photo_only: bool,
     /// A photo changed a chunk since the last [`Self::tend`]. It can arrive
     /// long after the map, while the replay is paused.
     pub news: bool,
-    /// The recorded street, from the aerial layer. None hides everything.
-    pub road: Option<(RoadMask, Frontage)>,
+    /// The recorded street, its kerbs and any blended shoulder, in metres.
+    /// None hides everything.
+    pub road: Option<(RoadMask, Frontage, f32)>,
+    pub pull_in: PullIn,
+    #[cfg(any(target_arch = "wasm32", feature = "native"))]
+    pub banks: Vec<crate::render::layers::barriers::verge::Bank>,
     time: f64,
     /// The share of the chunks checked in this frame.
     share: usize,
@@ -61,24 +68,35 @@ impl Grove {
     }
 
     /// Follows the car. True while chunks are left to plant.
-    pub fn tend<'a>(&mut self, (lat, lon): (f64, f64), plan: impl Fn(TileId) -> Option<&'a Plan>, details: &Nearby) -> bool {
+    pub fn tend<'a>(&mut self, (lat, lon): (f64, f64), plan: impl Fn(TileId) -> Option<&'a Plan>, details: &Nearby, photo_only: bool) -> bool {
         self.news = false;
-        if self.details != details.revision {
+        if self.details != details.revision || self.photo_only != photo_only {
             self.details = details.revision;
+            self.photo_only = photo_only;
             self.chunks.iter_mut().for_each(|c| c.stale = true);
         }
-        let wanted = tile::around(lat, lon, f64::from(REACH), CHUNK_ZOOM, CHUNKS);
-        let keep = tile::around(lat, lon, f64::from(REACH) + 100., CHUNK_ZOOM, 2 * CHUNKS);
+        let reach = f64::from(if photo_only { PHOTO_REACH + 20. } else { REACH });
+        let wanted = tile::around(lat, lon, reach, CHUNK_ZOOM, CHUNKS);
+        let keep = tile::around(lat, lon, reach + 100., CHUNK_ZOOM, 2 * CHUNKS);
         self.chunks.retain(|c| keep.contains(&c.id));
+        let budget = if photo_only { 1 } else { PER_FRAME };
         let mut planted = 0;
         for id in wanted {
             let old = self.chunks.iter().position(|c| c.id == id);
             if old.is_some_and(|i| !self.chunks[i].stale) { continue; }
             let Some(plan) = plan(id.ancestor(14)) else { continue };
-            if planted == PER_FRAME { return true; }
-            planted += 1;
             let photo = old.map(|i| self.chunks[i].photo).unwrap_or_default();
-            let (mut plants, pieces) = plant(id, &Site { plan, details: &details.tiles }, &photo);
+            // A photo can arrive after planting. Leave room for its mask
+            // without walking the entire map or generating unseen woodland.
+            let (mut plants, pieces) = if photo_only && photo.green == [0; CELLS] {
+                (vec![], vec![])
+            } else {
+                if planted == budget { return true; }
+                planted += 1;
+                let (mut plants, pieces) = plant(id, &Site { plan, details: &details.tiles }, &photo);
+                if photo_only { plants.retain(|p| p.seen); }
+                (plants, pieces)
+            };
             let fresh = |plants, pieces| Chunk { id, plants, pieces, photo, stale: false, checked: false };
             match old {
                 Some(i) => {
@@ -145,14 +163,14 @@ impl Grove {
                 c.pieces.iter_mut().for_each(|p| p.gone = false);
             }
         }
-        let Some((mask, frontage)) = &self.road else { return };
+        let Some((mask, frontage, shoulder)) = &self.road else { return };
         let rows = streets.map(|s| (s, s.placement(geo)));
         let clear = |p: Vec2, gap: f32| {
             let recorded = match laid {
                 Some((pixels, placement)) => beyond(pixels, placement, p.to_array()).is_some_and(|d| d < gap),
                 None => p.length() < RECORDED && mask.points.len() > 1 && mask.past_kerb(p.x, p.y, frontage) < f64::from(gap),
             };
-            recorded || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
+            recorded || over_parking(self.pull_in, p, gap) || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
         };
         for c in &mut self.chunks {
             // By place: the order changes as the car moves.
@@ -161,7 +179,8 @@ impl Grove {
             c.checked = true;
             let model = geo.enu_to_scene(c.id.ancestor(14).center());
             for p in c.plants.iter_mut().filter(|p| !p.gone) {
-                p.gone = clear(place(&model, p.at), (p.radius * 0.6 + 0.5).min(1.6));
+                let gap = (p.radius * 0.6 + 0.5).min(1.6).max(*shoulder);
+                p.gone = clear(place(&model, p.at), gap);
             }
             for p in c.pieces.iter_mut().filter(|p| !p.gone) {
                 let (at, rail) = (place(&model, (p.a + p.b) * 0.5), p.kind == Fence::GuardRail);
@@ -222,16 +241,16 @@ mod tests {
         let nearby = Nearby::default();
         let at = CHUNK.center();
         let mut frames = 0;
-        while grove.tend(at, |t| (t == TILE).then_some(&plan), &nearby) {
+        while grove.tend(at, |t| (t == TILE).then_some(&plan), &nearby, false) {
             frames += 1;
             assert!(frames < CHUNKS);
         }
         assert!((20..=CHUNKS).contains(&grove.chunks.len()));
-        assert!(!grove.tend(at, |_| None, &nearby));
+        assert!(!grove.tend(at, |_| None, &nearby, false));
         // A new map plants again in place, a far seek drops everything.
         grove.forget(TILE);
         assert!(grove.chunks.iter().all(|c| c.stale));
-        assert!(!grove.tend(TileId { x: 9000, ..TILE }.center(), |_| None, &nearby));
+        assert!(!grove.tend(TileId { x: 9000, ..TILE }.center(), |_| None, &nearby, false));
         assert!(grove.chunks.is_empty());
     }
 
@@ -245,7 +264,7 @@ mod tests {
         let grey = Luma::from_rgba(256, 256, &[90; 4 * 256 * 256]);
         let plan = wood();
         let mut grove = Grove::default();
-        while grove.tend(CHUNK.center(), |_| Some(&plan), &Nearby::default()) {}
+        while grove.tend(CHUNK.center(), |_| Some(&plan), &Nearby::default(), false) {}
         let uv = [0., 0., 1., 1.];
         // A quarter of the chunk, then its parent for the rest.
         grove.photo(TileId { z: 19, x: CHUNK.x * 2 + 1, y: CHUNK.y * 2 }, uv, &green);
@@ -253,6 +272,24 @@ mod tests {
         let c = grove.chunks.iter().find(|c| c.id == CHUNK).unwrap();
         assert!(grove.news && c.stale && c.photo.known == [u16::MAX; CELLS]);
         assert!(c.photo.green[2] & 0xff == 0 && c.photo.green[2] >> 8 != 0 && c.photo.green[12] == 0);
+    }
+
+    #[test]
+    fn live_satellite_uses_only_photographed_trees_and_switches_back_to_map() {
+        let plan = wood();
+        let mut grove = Grove::default();
+        let details = Nearby::default();
+        let at = CHUNK.center();
+        assert!(!grove.tend(at, |_| Some(&plan), &details, true));
+        assert!(grove.chunks.iter().all(|c| c.plants.is_empty()));
+        let chunk = grove.chunks.iter_mut().find(|c| c.id == CHUNK).unwrap();
+        chunk.photo.green = [0xff; CELLS];
+        chunk.stale = true;
+        assert!(!grove.tend(at, |_| Some(&plan), &details, true));
+        let plants = &grove.chunks.iter().find(|c| c.id == CHUNK).unwrap().plants;
+        assert!(!plants.is_empty() && plants.iter().all(|p| p.seen));
+        while grove.tend(at, |_| Some(&plan), &details, false) {}
+        assert!(grove.chunks.iter().any(|c| c.plants.iter().any(|p| !p.seen)));
     }
 
     #[test]

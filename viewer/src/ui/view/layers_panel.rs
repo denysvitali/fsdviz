@@ -153,14 +153,14 @@ pub fn LayersPanel(
                                 <small>"Select a camera preset to show the optional sky, illustrative buildings and grass."</small>
                             </Show>
                             <Show when=move || has(Layer::Scenery)>
-                                <small>"Horizon · DHM25 © swisstopo"</small>
+                                <small>"Horizon and road colours · DHM25 and swissBOUNDARIES3D © swisstopo"</small>
                             </Show>
                             <Show when=move || has(Layer::RealBuildings)>
                                 <small>{crate::scenery::BUILDINGS_CREDIT}</small>
                             </Show>
                             <Show when=move || has(Layer::Aerial)>
                                 <Show when=move || s.layers.get().mode().uses_map()>
-                                    <small>"3D map uses imagery for alignment, vegetation and road paint. Real buildings & bridges supplies the street map."</small>
+                                    <small>"Real buildings & bridges supplies the street map. Imagery adds greenery and road detail."</small>
                                 </Show>
                                 <super::imagery_nudge::ImageryNudge s />
                                 <super::google_imagery::GoogleImagery />

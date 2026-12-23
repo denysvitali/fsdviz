@@ -3,7 +3,7 @@
 use super::ground::{Areas, Patch, Surface};
 use super::{feature, layer, lines, polygon_rings, Value};
 use crate::scenery::details::{Crossing, Details, Fence, Tree};
-use crate::scenery::tile::{in_switzerland, TileId};
+use crate::scenery::tile::TileId;
 
 /// One is decoded per frame.
 pub const LAYERS: [&[u8]; 4] = [b"land", b"land_use", b"water", b"infrastructure"];
@@ -149,8 +149,7 @@ fn row(out: &mut Vec<Tree>, line: &[[f32; 2]], tree: Tree, width: f32) {
 /// Adds one of [`LAYERS`]. Malformed features are skipped.
 pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
     let Ok(Some(layer)) = layer(tile, name) else { return };
-    let (lat, lon) = id.center();
-    let (swiss, width) = (in_switzerland(lat, lon), id.width_m() as f32);
+    let width = id.width_m() as f32;
     let mut line_points = LINE_POINTS;
     for f in &layer.features {
         let Ok((kind, raw, geom)) = feature(f) else { continue };
@@ -160,7 +159,11 @@ pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
             (1, b"tree") if out.trees.len() < MAX_POINTS => out.trees.extend(first_point(geom, layer.scale).map(|at| tags.tree(at))),
             (1, b"street_lamp") if out.lamps.len() < MAX_POINTS => out.lamps.extend(first_point(geom, layer.scale)),
             (1, b"crossing") if out.crossings.len() < MAX_POINTS => {
-                out.crossings.extend(first_point(geom, layer.scale).map(|at| tags.crossing(at, swiss)));
+                out.crossings.extend(first_point(geom, layer.scale).map(|at| {
+                    let location = id.lat_lon(f64::from(at[0]), f64::from(at[1]));
+                    let rules = crate::analysis::road_paint::paint_rules(Some(location));
+                    tags.crossing(at, rules.yellow_crossings)
+                }));
             }
             (2, b"tree_row") => {
                 let tree = tags.tree([0.; 2]);

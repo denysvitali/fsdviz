@@ -9,7 +9,7 @@
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
 use super::{aerial, bridges};
-use super::buildings_cut::{Affine2, CoverLink, Evidence, TileCut};
+use super::buildings_cut::{Affine2, CoverLink, Evidence, StreetFit, TileCut};
 use super::buildings_gpu::BuildingsPainter;
 use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
 use super::env_gpu::Kit;
@@ -17,7 +17,7 @@ use super::env_mesh::to_world;
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze::{nearness, Source};
-use crate::render::quality::{Quality, SceneryDetail};
+use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
 use crate::render::renderer::Renderer;
 use crate::render::turn::Job;
 use crate::scenery::{section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
@@ -342,6 +342,7 @@ pub struct RealBuildings {
     tiles: Vec<Tile>,
     decoder: decode::Decoder,
     evidence: Evidence,
+    street_fit: Option<StreetFit>,
     residency: Residency,
     /// The resident chunks are the 3D map's.
     mapped: bool,
@@ -378,28 +379,49 @@ impl RealBuildings {
         if manoeuvring(f.log, f.time) > 0.5 { return None; }
         let half = aerial::street_widths(f.log, f.time)?;
         let section = Section::at(f.log, f.time)?;
-        let raw = geo.corrected(0., 0., 0.);
-        let mut survey = street::Survey::default();
-        for t in &self.tiles {
-            if let Data::Planned(plan) = &t.data {
-                let lines = plan.streets.iter().filter(|l| mapped || !(l.oneway || l.raised));
-                survey.add(lines, raw.enu_to_scene(t.id.center()));
-            }
-        }
+        let single_lane = f.live_edge && section.single_lane() && half[0] + half[1] <= 7.5;
+        let survey = self.survey(geo, mapped, single_lane);
         let vehicles = f.tracks.iter().filter(|t| super::lane_road::vehicle(t)).copied();
         let path = aerial::RoadMask::route(f.log, f.poses, &f.pose?, f.time);
         survey.finish(section, street::with_traffic(half, vehicles), &path, held as f32)
+            .filter(|s| mapped || s.twoway || (s.estimate.right.abs() <= street::ONE_WAY_LIMIT && s.half == half))
     }
 
     /// Roadside buildings signal an urban street, where the kerb is meaningful.
     fn urban(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame) -> bool {
-        f.layers.has(Toggle::Aerial) && f.log.speed.sample(f.time).is_some_and(|&v| v < 75.) && self.tiles.iter().any(|t| {
+        f.log.speed.sample(f.time).is_some_and(|&v| v < 75.) && self.tiles.iter().any(|t| {
             let Data::Planned(plan) = &t.data else { return false };
             let at = geo.corrected(0., 0., 0.).enu_to_scene(t.id.center()).inverse().transform_point3(glam::Vec3::ZERO);
             let mut near = false;
             plan.near([at.x, at.y], 30., |_| near = true);
             near
         })
+    }
+
+    fn departure(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame) -> Option<crate::scenery::snap::Estimate> {
+        if !f.live_edge || !f.engaged || !(10. ..18.).contains(f.log.speed.sample(f.time)?)
+            || manoeuvring(f.log, f.time) == 0. || !self.urban(geo, f) {
+            return None;
+        }
+        let lanes = &f.log.lanes;
+        let [lane] = lanes.packets.items(lanes.packets.sample(f.time)?) else { return None };
+        let vehicles = f.tracks.iter().filter(|t| super::lane_road::vehicle(t)).copied();
+        let half = [crate::analysis::world::DRIVEN_HALF_WIDTH; 2];
+        if !lane.ego || street::with_traffic(half, vehicles) != half { return None; }
+        let (_, plan) = crate::analysis::forecast::current_forecast(f.log, f.time)?;
+        self.survey(geo, false, true).departure(lanes.lines(lane), plan)
+    }
+
+    fn survey(&self, geo: crate::analysis::geo::GeoFrame, mapped: bool, single_lane: bool) -> street::Survey {
+        let raw = geo.corrected(0., 0., 0.);
+        let mut survey = street::Survey::default();
+        for t in &self.tiles {
+            if let Data::Planned(plan) = &t.data {
+                let lines = plan.streets.iter().filter(|l| mapped || l.in_town(single_lane));
+                survey.add(lines, raw.enu_to_scene(t.id.center()));
+            }
+        }
+        survey
     }
 
     fn hide(&mut self, r: &mut Renderer) {
@@ -448,6 +470,7 @@ impl SceneLayer for RealBuildings {
 
     fn reset_history(&mut self) {
         self.evidence.clear();
+        self.street_fit = None;
         self.last = None;
     }
 
@@ -492,6 +515,7 @@ impl SceneLayer for RealBuildings {
             for tile in &mut self.tiles {
                 tile.cut.invalidate();
             }
+            self.street_fit = None;
         }
         self.last = Some(signature);
         (r.scenery.street, r.scenery.road) = (None, None);
@@ -500,6 +524,9 @@ impl SceneLayer for RealBuildings {
         let (true, Some(pose)) = (on, pose) else { return self.hide(r) };
         let mapped = signature.mode.uses_map();
         self.evidence.observe(f.log, f.poses, Some(&pose), f.tracks, f.time, mapped && !f.live_edge);
+        if f.live_edge && f.engaged {
+            self.evidence.planned(f.log, f.poses, f.time);
+        }
         let Some(geo) = r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time) else { return self.hide(r) };
         let painter = self.painter(r);
         let mut p = painter.borrow_mut();
@@ -531,7 +558,7 @@ impl SceneLayer for RealBuildings {
                     id,
                     data: Data::Waiting,
                     #[cfg(target_arch = "wasm32")]
-                    detail: Detail::Base(None),
+                    detail: if BROWSER_DETAIL { Detail::Base(None) } else { Detail::Settled },
                     cut: TileCut::default(),
                     to_local: None,
                 });
@@ -588,10 +615,13 @@ impl SceneLayer for RealBuildings {
                 r.scenery.survey(t.id, &plan.streets, |time| Section::lanes(f.log, time, aerial::street_widths(f.log, time)?));
             }
         }
-        r.scenery.settle(&f.log.route, &pose, f.time, street.map(|s| s.estimate));
-        // Kerbs, parking and setbacks belong to a town street.
+        let estimate = street.map(|s| s.estimate).or_else(|| if mapped { None } else { self.departure(geo, f) });
+        r.scenery.settle(&f.log.route, &pose, f.time, estimate);
+        // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
-        if r.display_mode.uses_map() || (cfg!(target_arch = "wasm32") && r.scenery.street.is_some()) {
+        // Reuse the local road grid to leave junction mouths open in
+        // Satellite, including through a turn where alignment drops out.
+        if mapped || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
             let route = || f.pose.map(|p| aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
             let until = crate::render::now_ms() + 10.;
             loop {
@@ -608,8 +638,8 @@ impl SceneLayer for RealBuildings {
             r.street_map.clear();
         }
 
-        // The AP pane plants no trees over the photo.
-        if cfg!(target_arch = "wasm32") || mapped {
+        // Keep the live satellite view close and grounded in the image.
+        if BROWSER_DETAIL || mapped || (signature.aerial && detail == SceneryDetail::Full) {
             #[cfg(target_arch = "wasm32")]
             let settled = |t: &&Tile| t.settled(f.quality);
             #[cfg(not(target_arch = "wasm32"))]
@@ -618,7 +648,7 @@ impl SceneLayer for RealBuildings {
                 Data::Planned(plan) => Some(&**plan),
                 _ => None,
             });
-            self.busy |= self.grove.borrow_mut().tend(geo.car(), plan, &r.scenery.details);
+            self.busy |= self.grove.borrow_mut().tend(geo.car(), plan, &r.scenery.details, !BROWSER_DETAIL && !mapped);
         }
 
         // Warm the street texture and nearby plantings while the map
@@ -639,12 +669,20 @@ impl SceneLayer for RealBuildings {
         // Placement: tile metres → scene, and pose plane → tile metres.
         let fade = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
         let car = [pose.east, pose.north];
-        let foreground = super::buildings_cut::Foreground::new(signature.eye, f.body_z, f.tracks);
+        let mut foreground = super::buildings_cut::Foreground::new(signature.eye, f.body_z, f.tracks);
+        if let Some(fp) = f.footprint.filter(|_| f.live_edge) {
+            foreground.body(fp);
+        }
         let fresh = self.evidence.take_fresh();
         let mut rebuilt = false;
         let mut cover = Vec::new();
         let mut crossings = Vec::new();
         let mut path = None;
+        if mapped || street.is_some() { self.street_fit = None; }
+        let motion = self.street_fit.as_ref().and_then(|fit| fit.motion(&pose, f.time, &self.evidence));
+        if motion.is_none() { self.street_fit = None; }
+        let motion = motion.unwrap_or(glam::Mat4::IDENTITY);
+        let mut shifted = false;
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
             let scene = |e: f64, n: f64| {
@@ -680,22 +718,28 @@ impl SceneLayer for RealBuildings {
                     }
                     // The street fit is car-relative: on the map the walls
                     // would move through every turn.
-                    let offsets = r.scenery.street.filter(|_| !mapped).map_or_else(Vec::new, |street| {
+                    let offsets = if let Some(street) = street.filter(|_| !mapped) {
                         let path = path.get_or_insert_with(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
                         super::buildings_cut::setbacks(plan, model, &t.cut, &self.evidence, &pose, street.half, path)
-                    });
-                    let blocked = foreground.blockers(plan, model, &t.cut.hidden, &offsets);
+                    } else if let Some(fit) = &self.street_fit {
+                        fit.recheck(plan, model, &t.cut, &self.evidence, motion)
+                    } else { vec![] };
+                    shifted |= !offsets.is_empty();
+                    let blocked = foreground.blockers(plan, model, &t.cut.hidden, &offsets, motion);
                     if t.cut.changed || t.cut.offsets != offsets || t.cut.blocked != blocked {
                         t.cut.blocked = blocked;
                         t.cut.offsets = offsets;
                         t.cut.changed = false;
                         p.set_hidden(t.id, &t.cut.hidden, &t.cut.offsets, &t.cut.blocked);
                     }
-                    p.place(t.id, model, fade, f.quality == Quality::Full);
+                    p.place(t.id, model, fade, f.quality == Quality::Full, motion);
                 }
                 Data::Empty => cover.push((t.id, to_local, tile_bounds(t.id))),
                 _ => {}
             }
+        }
+        if let (true, Some(street), Some(path)) = (shifted, street, path) {
+            self.street_fit = Some(StreetFit { pose, time: f.time, epoch: self.evidence.epoch, half: street.half, path });
         }
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
@@ -773,7 +817,7 @@ impl SceneLayer for RealBuildings {
         let near = self.residency.nearest().map_or(bridge, |d| nearness(d).max(bridge));
         r.scenery_haze.report(Source::Buildings, if drawn { fade * near } else { 0.0 });
         p.shadows = f.quality == Quality::Full && fade > 0.5
-            && (r.live.is_none() || (cfg!(target_arch = "wasm32") && detail == SceneryDetail::Full));
+            && (r.live.is_none() || (BROWSER_DETAIL && detail == SceneryDetail::Full));
         drop(p);
         r.request_redraw();
     }

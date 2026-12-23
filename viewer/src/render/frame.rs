@@ -114,6 +114,11 @@ pub trait SceneLayer {
 /// Asset state across layers, for the Layers panel and warnings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
+    /// The asynchronous traffic loader has started, but cannot draw yet.
+    pub loading_traffic: bool,
+    /// Local captures can wait for the latest surface mask at a stop.
+    #[cfg(feature = "capture")]
+    pub loading_surface: bool,
     /// Traffic models that failed to load ("Unavailable traffic assets").
     pub missing: Vec<&'static str>,
     /// Scenery images that failed to decode ("sunset" disables Golden hour).
@@ -192,7 +197,7 @@ impl RecordFile {
         Ok((block, data))
     }
 
-    async fn expand_block(&self, block: crate::log::block::Block) -> Result<Vec<u8>, String> {
+    pub(crate) async fn expand_block(&self, block: crate::log::block::Block) -> Result<Vec<u8>, String> {
         #[cfg(target_arch = "wasm32")]
         {
             use crate::log::block::HEADER;
@@ -208,7 +213,7 @@ impl RecordFile {
         Ok(block.expand(&bytes)?)
     }
 
-    async fn physical(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
+    pub(crate) async fn physical(&self, offset: u64, size: usize) -> Result<Vec<u8>, String> {
         #[cfg(target_arch = "wasm32")]
         use wasm_bindgen::JsCast;
         let bytes = match &self.source {

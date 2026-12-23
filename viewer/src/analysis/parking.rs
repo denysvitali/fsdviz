@@ -75,13 +75,135 @@ fn hsl(h: f64, s: f64, l: f64) -> [f32; 3] {
     [hue(h + 1.0 / 3.0) as f32, hue(h) as f32, hue(h - 1.0 / 3.0) as f32]
 }
 
-/// Reuse the decoded pixels for the white paint mask. Alpha is red − 20.
-pub fn paint_mask(mut rgba: Vec<u8>) -> Vec<u8> {
+mod stripes;
+mod triangles;
+pub use stripes::Bars;
+pub use triangles::Triangle;
+
+const CELL: f32 = 0.0375;
+const ORIGIN: glam::Vec2 = glam::Vec2::new((SURFACE[0] - 1) as f32 / 2., (SURFACE[1] - 1) as f32 / 2.);
+
+/// Register a pixel offset from the centre of an earlier surface.
+fn reproject(p: glam::Vec2, placement: glam::Mat4) -> glam::Vec2 {
+    let q = placement.transform_point3(glam::Vec3::new(p.x * CELL, 0., p.y * CELL));
+    glam::Vec2::new(q.x, q.z) / CELL
+}
+
+/// Reuse the decoded pixels for the paint mask. Alpha is always the
+/// reported red − 20. The blue channel identifies possible zebra bars
+/// for regional colouring. Red stencils fitted paint in the live view.
+pub fn paint_mask(rgba: Vec<u8>) -> Vec<u8> {
+    fitted_mask(rgba).0
+}
+
+pub fn fitted_mask(mut rgba: Vec<u8>) -> (Vec<u8>, Option<Bars>) {
     for p in rgba.chunks_exact_mut(4) {
         let alpha = p[0].saturating_sub(20);
         p.copy_from_slice(&[255, 255, 255, alpha]);
     }
-    rgba
+    let [w, h] = SURFACE;
+    if rgba.len() == w * h * 4 {
+        // Overlapping cuts revisit the same core many times. One bit
+        // per centre avoids repainting its whole neighbourhood.
+        let mut bars = vec![0_u64; (w * h).div_ceil(64)];
+        zebra(&mut rgba, &mut bars, w, h, false, |x, y| Some(y * w + x));
+        zebra(&mut rgba, &mut bars, h, w, false, |x, y| Some(x * w + y));
+        // A turn puts the bars up to 45° from either axis. Walk both
+        // diagonals without resampling the image or its opacity.
+        let n = (w + h) / 2;
+        for flip in [false, true] {
+            zebra(&mut rgba, &mut bars, n, n, true, |x, y| {
+                let u = (x + y).wrapping_sub(h / 2);
+                let v = (x + h / 2).wrapping_sub(y);
+                (u < w && v < h).then(|| v * w + if flip { w - 1 - u } else { u })
+            });
+        }
+        if bars.iter().any(|&b| b != 0) {
+            let fit = stripes::refine(&mut rgba);
+            return (rgba, fit);
+        }
+    }
+    (rgba, None)
+}
+
+/// Find at least three broad, regularly spaced bars in two cuts about
+/// a metre apart. A cell is 3.75 cm, a diagonal step sqrt(2) times that.
+/// Test centre spacing as well as the gap to reject hatched islands.
+fn zebra(mask: &mut [u8], bars: &mut [u64], width: usize, height: usize, diagonal: bool, at: impl Fn(usize, usize) -> Option<usize>) {
+    // Centres are doubled to keep the half-cell for odd widths.
+    let (bar, gap, pitch, depth, overlap) = if diagonal {
+        (6..=16, 4..=17, 26..=52, 16, 32)
+    } else {
+        (9..=22, 6..=24, 36..=72, 20, 45)
+    };
+    let mut bands = Vec::new();
+    for y in (0..height).step_by(4) {
+        let ink = |x| at(x, y).is_some_and(|i| mask[i * 4 + 3] > 96);
+        let (mut x, mut start, mut end, mut centre, mut count) = (0, 0, 0, 0, 0);
+        while x < width {
+            if !ink(x) { x += 1; continue; }
+            let left = x;
+            while x < width && ink(x) { x += 1; }
+            if !bar.contains(&(x - left)) { continue; }
+            if count == 0 || !gap.contains(&(left - end)) || !pitch.contains(&(left + x - centre)) {
+                if count >= 3 { bands.push((y, start, end)); }
+                start = left;
+                count = 0;
+            }
+            end = x;
+            centre = left + x;
+            count += 1;
+        }
+        if count >= 3 { bands.push((y, start, end)); }
+    }
+    // Prefer the widest baseline. Rounded ends or merged outer bars
+    // can leave only a few matching cuts in the middle of a crossing.
+    let mut next = 0;
+    for &(y, left, right) in &bands {
+        while next < bands.len() && bands[next].0 < y + depth { next += 1; }
+        let end = next + bands[next..].partition_point(|r| r.0 <= y + depth + 12);
+        let Some(&(z, a, b)) = bands[next..end].iter().rev()
+            .find(|&&(_, a, b)| right.min(b) >= left.max(a) + overlap)
+        else { continue };
+        // Include the outer strokes, but follow the measured paint only
+        // to its first gap. A nearby white arrow must keep its own colour.
+        let mid = (y + z) / 2;
+        let (pad, reach) = if diagonal { (44, 32) } else { (48, 48) };
+        for u in (left.min(a).saturating_sub(pad)..(right.max(b) + pad).min(width)).step_by(3) {
+            let ink = |v| at(u, v).is_some_and(|i| mask[i * 4 + 3] > 64);
+            if !ink(mid) { continue; }
+            let (mut lo, mut hi) = (mid, mid);
+            while lo > y.saturating_sub(reach) && ink(lo - 1) { lo -= 1; }
+            while hi < (z + reach).min(height) && ink(hi) { hi += 1; }
+            if hi - lo < depth { continue; }
+            for v in (lo..hi).step_by(3) {
+                if let Some(i) = at(u, v) { colour_bar(mask, bars, i); }
+            }
+        }
+    }
+}
+
+/// A 7 × 7 core (26 cm) excludes thin lines. Cover its antialiased
+/// fringe too, including cells between the two diagonal sample grids.
+fn colour_bar(mask: &mut [u8], bars: &mut [u64], i: usize) {
+    let [w, h] = SURFACE;
+    let (x, y) = (i % w, i / w);
+    let bit = 1 << (i % 64);
+    let word = &mut bars[i / 64];
+    if *word & bit != 0 || x < 3 || y < 3 || x + 3 >= w || y + 3 >= h || !broad_ink(mask, i, 64) { return; }
+    *word |= bit;
+    for row in y.saturating_sub(9)..(y + 10).min(h) {
+        for col in x.saturating_sub(9)..(x + 10).min(w) {
+            mask[(row * w + col) * 4 + 2] = 0;
+        }
+    }
+}
+
+/// The caller leaves a three-pixel margin on each side.
+pub(crate) fn broad_ink(mask: &[u8], i: usize, threshold: u8) -> bool {
+    let stride = SURFACE[0] * 3;
+    let ink = |j: usize| mask[j * 4 + 3] > threshold;
+    [i - stride, i, i + stride].into_iter().all(|p| ink(p - 3) && ink(p) && ink(p + 3))
 }
 
 /// Centre of the surface plane (510 × 622 cells, 3.75 cm) in the
@@ -192,6 +314,65 @@ mod tests {
         let band = contour(&ring)[0];
         // The first return sits 2 m ahead of the reference, 1.45 m ahead of the origin.
         assert!((band[0][1] + 3.45).abs() < 1e-9 && (band[1][1] + 1.45 + 2.0 * 0.968).abs() < 1e-9);
+    }
+
+    #[test]
+    fn turning_keeps_the_crossing_colour_but_not_on_widely_spaced_hatching() {
+        let [w, h] = SURFACE;
+        for angle in [-60_f32, -45., -30., 30., 45., 60.] {
+            let (s, c) = angle.to_radians().sin_cos();
+            let mut scan = vec![0; w * h * 4];
+            let at = |x: usize, y: usize| (y * w + x) * 4;
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = (x as f32 - 255., y as f32 - 311.);
+                    let (u, v) = (dx * c + dy * s, dy * c - dx * s);
+                    if v.abs() < 42. && [-52., -26., 0., 26., 52.].iter().any(|p| (u - p).abs() <= 7.) {
+                        scan[at(x, y)] = 220;
+                    }
+                }
+            }
+            let mask = paint_mask(scan.clone());
+            for (p, m) in scan.chunks_exact(4).zip(mask.chunks_exact(4)) {
+                assert_eq!(m[3], p[0].saturating_sub(20));
+                if p[0] > 0 { assert_eq!(m[2], 0, "bar at {angle} degrees"); }
+            }
+        }
+
+        let mut island = vec![0; w * h * 4];
+        for y in 100..180 {
+            for x in [104, 144, 184, 224] {
+                for u in x..x + 18 { island[4 * (y * w + u)] = 220; }
+            }
+        }
+        assert!(paint_mask(island).chunks_exact(4).all(|p| p[2] == 255));
+    }
+
+    #[test]
+    fn zebra_colour_needs_repeated_broad_strokes_and_never_adds_opacity() {
+        let [w, h] = SURFACE;
+        for across in [false, true] {
+            let mut scan = vec![0; w * h * 4];
+            let at = |x: usize, y: usize| 4 * if across { x * w + y } else { x + y * w };
+            let mut stripe = |x, width, height| {
+                for y in 0..height {
+                    for u in x..x + width { scan[at(u + y / 8, y)] = 235; }
+                }
+            };
+            for x in [0, 28, 56, 84] { stripe(x, 14, 88); }
+            // Only two bars, a thin parking grid and a short pattern.
+            for x in [160, 188] { stripe(x, 14, 88); }
+            for x in [230, 258, 286] { stripe(x, 5, 88); }
+            for x in [340, 368, 396] { stripe(x, 14, 20); }
+            for y in 95..152 {
+                for x in 43..49 { scan[at(x, y)] = 235; }
+            }
+            let mask = paint_mask(scan.clone());
+            assert!(mask.chunks_exact(4).zip(scan.chunks_exact(4)).all(|(m, s)| m[3] == s[0].saturating_sub(20)));
+            for x in [10, 38, 66, 94] { assert_eq!(mask[at(x, 40) + 2], 0); }
+            assert_eq!(mask[at(45, 95) + 2], 255);
+            for x in [166, 194, 232, 260, 288, 346, 374, 402] { assert_eq!(mask[at(x, 10) + 2], 255); }
+        }
     }
 
     #[test]

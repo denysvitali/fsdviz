@@ -69,6 +69,11 @@ const REACH: f64 = 200.0;
 const LOST: [f64; 2] = [18.0, 30.0];
 /// Moving: headings are independent from this speed (m/s).
 const MOVING: f64 = 2.0;
+/// Pair each GPS fix with the distance travelled in this many seconds.
+const SPEED_SPAN: f64 = 0.5;
+/// A live rollover must still be able to fit both knots of the next
+/// frame, including the speed sample before their oldest fix.
+pub const HISTORY: f64 = WINDOW + 2. * KNOT + SPEED_SPAN;
 
 /// The registered transform at one time. Cheap to copy.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -369,7 +374,7 @@ fn segment_start(poses: &[LocalPose], time: f64) -> f64 {
 fn plane_at(poses: Poses<'_>, time: f64) -> Option<(PoseSample, f64)> {
     with_poses!(poses, p => {
         let now = interpolate(p, time)?;
-        let speed = interpolate(p, time - 0.5).filter(|b| !now.gap && b.meters <= now.meters).map_or(0.0, |b| (now.meters - b.meters) / 0.5);
+        let speed = interpolate(p, time - SPEED_SPAN).filter(|b| !now.gap && b.meters <= now.meters).map_or(0.0, |b| (now.meters - b.meters) / SPEED_SPAN);
         Some((now, speed))
     })
 }
