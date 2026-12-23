@@ -92,7 +92,7 @@ pub fn visit(s: &Segment, work: &mut usize, cell: impl FnMut(usize, Near)) {
     visit_rows(s, 0..SIZE, work, cell);
 }
 
-fn visit_rows(s: &Segment, rows: Range<usize>, work: &mut usize, mut cell: impl FnMut(usize, Near)) {
+pub fn visit_rows(s: &Segment, rows: Range<usize>, work: &mut usize, mut cell: impl FnMut(usize, Near)) {
     let (a, b) = (s.a, s.b);
     let ab = b - a;
     let norm = ab.length_squared();

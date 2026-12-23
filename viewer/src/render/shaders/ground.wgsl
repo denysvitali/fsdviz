@@ -6,7 +6,7 @@
 @group(1) @binding(17) var turf_map: texture_2d<f32>;
 
 const MEADOW: vec3f = vec3f(54.0, 80.0, 33.0) / 255.0; // land.rs
-const WALK: f32 = 2.1; // kerb and sidewalk, metres
+const WALK: f32 = 1.9; // kerb and sidewalk, metres
 
 struct Site {
     p: vec2f,    // ground metres
@@ -54,24 +54,13 @@ fn mineral(colour: vec3f, s: Site, loose: f32) -> vec3f {
     return colour * (1.0 + 0.10 * patches(s, 6.0) + mix(0.16, 0.42, loose) * fine);
 }
 
-// Concrete slabs between the kerb and the back edge.
-fn sidewalk(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
-    var stone = mineral(vec3f(0.238, 0.238, 0.231), s, 0.0);
-    let visible = 1.0 - smoothstep(0.05, 0.16, s.foot);
-    if (visible > 0.0) {
-        let along = kerb_station(s, world);
-        let row = select(0.0, 0.5, d > 1.14);
-        let cross = abs(fract(along.x / 1.6 + row) - 0.5) * 1.6;
-        let long = abs(d - 1.14);
-        let joint = 1.0 - smoothstep(0.006, 0.014 + aa, min(cross, long));
-        let tone = cloud_hash(vec2f(floor(along.x / 1.6 + row), row * 7.0 + along.y)) - 0.5;
-        stone *= 1.0 + visible * (0.16 * tone - 0.42 * joint * min(1.0, 0.03 / aa));
-    }
-    return stone;
+// Pale worn asphalt or concrete between the kerb and the back edge.
+fn sidewalk(s: Site, world: vec3f, step: vec4f) -> vec3f {
+    return tarmac(vec3f(0.300), world, step) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
 }
 
 // Metres along the mapped road and its direction in 15° steps: joints
-// across the kerb and the sidewalk stay put on the ground.
+// across the kerb stay put on the ground.
 fn kerb_station(s: Site, world: vec2f) -> vec2f {
     let e = vec2f(0.9, 0.0);
     let slope = vec2f(network_edge(world + e.xy) - network_edge(world - e.xy), network_edge(world + e.yx) - network_edge(world - e.yx));
@@ -109,7 +98,7 @@ struct Edge {
     height: f32,
     marked: f32,    // past the paving supported by road paint
     face: f32,      // past the measured kerb or wall itself
-    raised: f32,    // whether the measured edge is a kerb
+    foot: f32,      // 1 at a raised kerb, 0 along a wall, a half in the open
 }
 
 fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
@@ -139,13 +128,16 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let built = smoothstep(0.32, 0.52, town);
     let country = 1.0 - smoothstep(0.12, 0.3, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
-    // A kerb the car measured near buildings protects a footway, whatever
-    // the map makes of the street. Nothing raised, no footway. A wall
-    // stands on the ground itself.
+    // The map says which streets have sidewalks (land.rs). They go on past
+    // dropped kerbs, and most kerbs give no returns, so only a wall at the
+    // edge rules one out. A kerb the car measured near buildings protects
+    // a footway, whatever the map makes of the street.
     let settled = max(built, smoothstep(0.004, 0.04, town));
     let wall = smoothstep(0.2, 0.5, edge.height);
-    let kerbed = mix(built * edging, settled * edge.raised, edge.measured);
-    let lip = max(kerbed, edging * mix(0.45 * country, edge.raised, edge.measured));
+    let raised = smoothstep(0.6, 0.95, edge.foot);
+    let open = smoothstep(0.15, 0.4, edge.foot);
+    let kerbed = mix(built * edging, max(built * open * (1.0 - hard), settled * raised), edge.measured);
+    let lip = max(kerbed, edging * mix(0.45 * country, raised, edge.measured));
     // Without a kerb the lawn frays over the tarmac. The least kerb is
     // straight.
     let frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
@@ -192,7 +184,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d));
         let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, d));
         if (walk > 0.003) {
-            land = mix(land, sidewalk(d, aa, s, world), walk);
+            land = mix(land, sidewalk(s, tile.world, step), walk);
             bare = max(bare, walk);
         }
         let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);

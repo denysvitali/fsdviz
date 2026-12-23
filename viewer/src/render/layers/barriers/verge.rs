@@ -1,6 +1,6 @@
 //! The remembered roadside (`analysis::barriers::memory`) as a texture for
 //! the ground and plant layers: signed distance past the edge of the road,
-//! confidence, height and whether it is a raised kerb. Texels lie on fixed cells of the pose plane, so a
+//! confidence, height and what it is to people on foot ([`footing`]). Texels lie on fixed cells of the pose plane, so a
 //! new scan changes only what it taught.
 use crate::analysis::barriers::memory::{CELL, SIZE as CELLS};
 use crate::analysis::barriers::outline::Lip;
@@ -114,6 +114,22 @@ pub fn banks<'a>(lines: impl Iterator<Item = &'a Vec<Lip>>) -> Rc<[Bank]> {
 /// Distance, confidence, height and kerb in each cell, from the nearest piece
 /// of the outline. Confidence is up to a half where the drivable area alone
 /// tells road from land, the rest comes with the returns at that piece.
+/// 1 at a raised kerb, 0 along a wall and a half where the edge is open. A
+/// pavement goes on past a dropped kerb and where no returns show one. A
+/// wall that lines the road leaves no room for it, nor do its gaps.
+fn footing(line: &[Lip]) -> Vec<f32> {
+    const WALL: f32 = 0.45;
+    // Points are half a metre apart: 15 m either way.
+    const AROUND: usize = 30;
+    let mut walls = vec![0; line.len() + 1];
+    for (i, p) in line.iter().enumerate() { walls[i + 1] = walls[i] + usize::from(p.height > WALL); }
+    line.iter().enumerate().map(|(i, p)| {
+        let (from, to) = (i.saturating_sub(AROUND), (i + AROUND + 1).min(line.len()));
+        let lined = p.height > WALL || 2 * (walls[to] - walls[from]) > to - from;
+        if lined { p.kerb } else { 0.5 + 0.5 * p.kerb }
+    }).collect()
+}
+
 pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
     struct Piece {
         a: Lip,
@@ -123,10 +139,12 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
         scale: Vec2,
         /// Towards the land at either end, between both neighbours.
         out: [Vec2; 2],
+        foot: [f32; 2],
     }
     let mut pieces = vec![];
     for line in lines {
         let n = line.len();
+        let foot = footing(line);
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
         let looped = line[0].at == line[n - 1].at;
         for i in 0..n - 1 {
@@ -134,7 +152,7 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
             let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
             let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
             let ab = line[i + 1].at - line[i].at;
-            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
+            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]] });
         }
     }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
@@ -185,7 +203,7 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
             (128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8,
             (seen * (0.5 + 0.5 * mix(p.a.sure, p.b.sure)) * 255.) as u8,
             near(mix(p.a.height, p.b.height) * 127.).round() as u8,
-            near(mix(p.a.kerb, p.b.kerb) * 255.) as u8,
+            near(mix(p.foot[0], p.foot[1]) * 255.) as u8,
         ]
     }).collect()
 }
@@ -193,6 +211,19 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pavement_runs_on_past_a_dropped_kerb_but_not_through_the_gaps_of_a_wall() {
+        // Half a metre apart: 30 m of kerb with a 4 m driveway in it, 30 m of
+        // open edge, then a wall with a 4 m gap.
+        let line: Vec<Lip> = (0..240).map(|i| {
+            let (height, kerb) = match i { 0..30 | 38..60 => (0.13, 1.), 120..176 | 184..240 => (1.4, 0.), _ => (0., 0.) };
+            Lip { at: Vec2::new(0., i as f32 * 0.5), height, kerb, sure: 1., ..Default::default() }
+        }).collect();
+        let foot = footing(&line);
+        assert!([10, 50].iter().all(|&i| foot[i] == 1.) && [34, 80, 100].iter().all(|&i| foot[i] == 0.5));
+        assert!([130, 180, 230].iter().all(|&i| foot[i] == 0.), "{:?}", &foot[170..190]);
+    }
     use crate::analysis::pose::test_pose;
     use glam::{Vec3, Vec4};
 

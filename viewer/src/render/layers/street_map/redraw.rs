@@ -13,9 +13,12 @@ enum Part {
     Roads,
     Lanes(usize),
     Ends,
+    Walks(usize),
     Finish,
 }
 
+/// Metres between marks along a footway.
+const WALK: f32 = 12.;
 /// Frames for the roads, the costliest part.
 const BANDS: usize = 4;
 
@@ -105,12 +108,27 @@ impl Redraw {
             }
             Part::Ends => {
                 // Explicit land polygons painted next take precedence over inferred paving.
-                if let Some(roads) = self.roads.take() {
+                if let Some(roads) = &self.roads {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
                     self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
-                    self.painter.land.garden_streets(&roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
-                Part::Cover
+                Part::Walks(0)
+            }
+            Part::Walks(row) => {
+                let end = row + SIZE / 2;
+                if let Some(roads) = &self.roads {
+                    let walked = details.tiles.iter().any(|(_, d)| !d.roads.is_empty()).then(|| details.tiles.iter().flat_map(|(tile, d)| {
+                        let project = cell(model(*tile));
+                        let paths = d.roads.iter().filter(|r| r.class == Class::Footway).flat_map(|r| r.line.windows(2)).flat_map(|w| {
+                            let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
+                            let steps = (a.distance(b) / WALK).ceil().min(200.);
+                            (0..=steps as usize).map(move |k| a.lerp(b, k as f32 / steps.max(1.)))
+                        });
+                        d.crossings.iter().map(|c| Vec2::from(c.at)).chain(paths).map(project)
+                    }));
+                    self.painter.sidewalks(row..end, &roads.segments, &self.pixels, walked, &mut { MAX_WORK });
+                }
+                if end < SIZE { Part::Walks(end) } else { Part::Cover }
             }
             Part::Finish => {
                 raster::filter_gaps(&mut self.pixels);

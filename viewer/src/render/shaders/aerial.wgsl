@@ -391,7 +391,7 @@ struct Side {
     sure: f32,   // confidence where returns support it
     seen: f32,   // confidence in the drivable area alone
     height: f32, // above grade
-    kerb: f32,   // whether it is a raised kerb
+    foot: f32,   // 1 at a raised kerb, 0 along a wall, a half in the open
 }
 
 // The two placements share the cells of the pose plane, so their blend
@@ -410,12 +410,12 @@ fn measured_edge(world: vec2f) -> Side {
         let weight = smoothstep(0.08, 0.45, sample.g) * u.w;
         side.d += (255. * sample.r - 128.) * (v.w / 127.) * weight;
         side.height += 2. * sample.b * weight;
-        side.kerb += sample.a * weight;
+        side.foot += sample.a * weight;
         side.seen += weight;
         side.sure += smoothstep(0.55, 0.95, sample.g) * u.w;
     }
     let total = max(0.001, side.seen);
-    return Side(side.d / total, min(side.sure, 1.), min(side.seen, 1.), side.height / total, side.kerb / total);
+    return Side(side.d / total, min(side.sure, 1.), min(side.seen, 1.), side.height / total, side.foot / total);
 }
 
 // Negative on the paved area required by a measured symbol or stripe. Past a
@@ -482,7 +482,7 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
     let mapped_edge = min(street, ink + 1.0);
-    return Edge(d, width, mix(kerb, scan.d, scan.sure), mix(mapped_edge, scan.d, scan.sure), mapped_edge, scan.sure, scan.height, marked, scan.d, scan.kerb);
+    return Edge(d, width, mix(kerb, scan.d, scan.sure), mix(mapped_edge, scan.d, scan.sure), mapped_edge, scan.sure, scan.height, marked, scan.d, scan.foot);
 }
 
 // Both the mapped network and the measured road must be clear. Keep
