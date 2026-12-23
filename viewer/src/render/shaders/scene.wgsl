@@ -1014,10 +1014,8 @@ fn live_enamel(pos: vec2f, shade: f32) -> f32 {
 
 // Neutral masonry on the taller faces. Stagger joints, vary the blocks
 // slightly and fade the courses below a pixel. Low kerbs keep a plain face.
-fn roadside(in: VertexOut) -> vec4f {
+fn roadside(in: VertexOut, p: vec2f, pixel: vec2f) -> vec4f {
     let n = normalize(in.normal + vec3f(0., 0.22, 0.));
-    let p = vec2f(in.local.z * max(1., 4. * in.lamps.y), in.world.y);
-    let pixel = max(fwidth(p), vec2f(0.005));
     var albedo = in.tint.rgb;
     if (in.lamps.x > 0.5) {
         let courses = vec2f(0.54, 0.235);
@@ -1036,9 +1034,6 @@ fn roadside(in: VertexOut) -> vec4f {
 }
 
 fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
-    if (material.lamp.surface == 11u && in.lamps.w > 0.5) {
-        return roadside(in);
-    }
     // Sample first: implicit-derivative sampling must stay in uniform control flow.
     var texel = textureSample(base_texture, texture_sampler, in.uv);
     if (material.lamp.surface == 9u) {
@@ -1081,6 +1076,14 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         return vec4f(c * base.a, base.a);
     }
     let orm = textureSample(orm_texture, texture_sampler, in.uv);
+    // The wall flag varies per instance. Finish every derivative before
+    // it can split a fragment quad between masonry and steel.
+    let lamp_pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
+    if (material.lamp.surface == 11u) {
+        let p = vec2f(in.local.z * max(1., 4. * in.lamps.y), in.world.y);
+        let pixel = max(fwidth(p), vec2f(0.005));
+        if (in.lamps.w > 0.5) { return roadside(in, p, pixel); }
+    }
     let pbr = select(vec2f(1.0), orm.bg, material.flags.w > 0.5);
     let metallic = clamp(material.pbr.x * pbr.x, 0.0, 1.0) * mask.r;
     let roughness = mix(mix(0.6, clamp(material.pbr.y * pbr.y, 0.045, 1.0), mask.r), 0.11, max(mask.g, mask.b));
@@ -1166,8 +1169,7 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         let light = shell_light(in.local, texel.rgb, mask.b, in.lamps);
         lit = lit * (1. - light.a) + light.rgb;
     } else if (material.lamp.surface != 0u) {
-        let pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
-        let light = lamp_light(in.local, texel.rgb, in.lamps, pixel);
+        let light = lamp_light(in.local, texel.rgb, in.lamps, lamp_pixel);
         lit = lit * (1. - light.a) + light.rgb;
         alpha = min(1., alpha + light.a);
     }
