@@ -1,13 +1,14 @@
-//! A local signed distance field for the ground and plant layers. Keep
-//! the two live scans in their own frames like the vertical faces, so
-//! moving the camera only changes their texture coordinates.
-use crate::analysis::barriers::EdgePoint;
+//! The remembered roadside (`analysis::barriers::memory`) as a texture for
+//! the ground and plant layers: signed distance past the edge of the road,
+//! confidence and height. Texels lie on fixed cells of the pose plane, so a
+//! new scan changes only what it taught.
+use crate::analysis::barriers::memory::{Roadside, CELL, SIZE as CELLS};
+use crate::analysis::barriers::outline::{Lip, Outline};
 use glam::{Mat4, Vec2};
 use std::rc::Rc;
 
-pub const SIZE: usize = 256;
-const SPAN: f32 = 64.;
-const UNIT: f32 = SPAN / SIZE as f32;
+pub const SIZE: usize = CELLS;
+const SPAN: f32 = CELL * SIZE as f32;
 const RADIUS: f32 = 4.;
 const MIN_BANK: f32 = 4.2;
 pub type Mask = Rc<[[u8; 4]]>;
@@ -66,23 +67,6 @@ impl Placement {
     }
 }
 
-fn point(p: EdgePoint) -> Vec2 {
-    Vec2::new(p.x as f32, p.z as f32)
-}
-
-/// The visible side faces the scanner. Vote once per run, favouring
-/// nearby segments. The far side of a hairpin island faces away from
-/// the car but must still have positive distance *inside* the island.
-fn outside(line: &[EdgePoint]) -> f32 {
-    let mut vote = 0.;
-    for w in line.windows(2) {
-        let (a, b) = (point(w[0]), point(w[1]));
-        let mid = (a + b) * 0.5;
-        vote += (b - a).perp_dot(mid) / (1. + mid.length_squared()).powi(2);
-    }
-    vote.signum()
-}
-
 /// Room for low planting immediately behind a sustained high face.
 /// This is a candidate only. The land or the photo must also be green.
 #[derive(Clone, Copy)]
@@ -104,16 +88,15 @@ impl Bank {
     }
 }
 
-pub fn banks(runs: &[Vec<EdgePoint>]) -> Rc<[Bank]> {
+pub fn banks(side: &Roadside) -> Rc<[Bank]> {
     let mut banks = vec![];
-    for line in runs {
-        let sign = outside(line);
+    for line in side.outline.lines.iter().chain(&side.outline.faces) {
         let mut along = 0.;
         let mut previous = None;
         for pair in line.windows(2) {
-            let (a, b) = (point(pair[0]), point(pair[1]));
-            let h = ((pair[0].h + pair[1].h) * 0.5) as f32;
-            let outward = (b - a).normalize_or_zero().perp() * sign;
+            let (a, b) = (pair[0].at, pair[1].at);
+            let h = (pair[0].height + pair[1].height) * 0.5;
+            let outward = (b - a).normalize_or_zero().perp();
             let offset = outward * 0.63;
             let end = b + offset;
             if h > 0.56 && a.distance(b) > 0.25 {
@@ -126,121 +109,136 @@ pub fn banks(runs: &[Vec<EdgePoint>]) -> Rc<[Bank]> {
     banks.into()
 }
 
-/// Store signed distance, confidence and height. Only trace a four
-/// metre neighbourhood of each segment. No continuation past an end.
-pub fn raster(runs: &[Vec<EdgePoint>]) -> Mask {
-    let mut out = vec![[128, 0, 0, 0]; SIZE * SIZE];
-    for line in runs {
-        let sign = outside(line);
-        let length: f32 = line.windows(2).map(|w| point(w[0]).distance(point(w[1]))).sum();
-        let mut station = 0.;
-        for w in line.windows(2) {
-            let (a, b) = (point(w[0]), point(w[1]));
-            let ab = b - a;
-            let len = ab.length();
-            if len < 0.05 { continue; }
-            let scale = ab / ab.length_squared();
-            let cell = |p: Vec2| (p / UNIT + SIZE as f32 * 0.5).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32));
-            let lo = cell(a.min(b) - RADIUS);
-            let hi = cell(a.max(b) + (RADIUS + UNIT));
-            for y in lo.y as usize..hi.y as usize {
-                for x in lo.x as usize..hi.x as usize {
-                    let p = (Vec2::new(x as f32, y as f32) + 0.5) * UNIT - SPAN * 0.5;
-                    let t = (p - a).dot(scale).clamp(0., 1.);
-                    let delta = p - (a + ab * t);
-                    let d2 = delta.length_squared();
-                    if d2 >= RADIUS * RADIUS { continue; }
-                    let s = station + len * t;
-                    let confidence = (s.min(length - s) / 1.65).clamp(0., 1.);
-                    // A zero weight still wins the distance test here.
-                    // Otherwise the penultimate segment projects a
-                    // second lip into the opening past the endpoint.
-                    let d = d2.sqrt();
-                    let texel: &mut [u8; 4] = &mut out[y * SIZE + x];
-                    let units = d * (127. / RADIUS);
-                    if texel[3] != 0 && texel[0].abs_diff(128) as f32 <= units { continue; }
-                    let h = w[0].h as f32 + (w[1].h - w[0].h) as f32 * t;
-                    let side = ab.perp_dot(delta).signum() * sign;
-                    let fade = ((RADIUS - d) * 0.5).min(1.) * confidence;
-                    *texel = [(128. + side * units).round() as u8, (fade * 255.) as u8, (h * 127.).round() as u8, 255];
-                }
-            }
-            station += len;
+/// Distance, confidence and height in each cell, from the nearest piece of
+/// the outline. Further than `RADIUS` from any, just road or land.
+pub fn raster(outline: &Outline) -> Mask {
+    struct Piece {
+        a: Lip,
+        b: Lip,
+        /// Towards the land at either end, between both neighbours.
+        out: [Vec2; 2],
+    }
+    let mut pieces = vec![];
+    for line in &outline.lines {
+        let n = line.len();
+        let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
+        let looped = line[0].at == line[n - 1].at;
+        for i in 0..n - 1 {
+            let own = normal(&line[i..]);
+            let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
+            let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
+            pieces.push(Piece { a: line[i], b: line[i + 1], out: [own + before, own + after] });
         }
     }
-    // Ease confidence over half a metre. The distance stays sharp.
-    let mut taps = vec![0_u8; SIZE * SIZE];
-    for (src, dst) in out.chunks_exact(SIZE).zip(taps.chunks_exact_mut(SIZE)) {
-        for (patch, tap) in src.windows(5).zip(&mut dst[2..]) {
-            let g = |j: usize| patch[j][1] as u16;
-            *tap = ((g(0) + g(1) * 4 + g(2) * 6 + g(3) * 4 + g(4) + 8) / 16) as u8;
+    let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
+    let project = |p: &Piece, at: Vec2| {
+        let ab = p.b.at - p.a.at;
+        let t = ((at - p.a.at).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
+        (t, at - (p.a.at + ab * t))
+    };
+    // Seed the cells along each piece, then sweep the nearest one outwards.
+    const NONE: u32 = u32::MAX;
+    let mut nearest = vec![(RADIUS * RADIUS, NONE); SIZE * SIZE];
+    let offer = |cell: &mut (f32, u32), i: usize, k: u32| {
+        if k == NONE || cell.1 == k { return; }
+        let d = project(&pieces[k as usize], centre(i)).1.length_squared();
+        if d < cell.0 { *cell = (d, k); }
+    };
+    for (k, p) in pieces.iter().enumerate() {
+        let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
+        let (lo, hi) = (cell(p.a.at.min(p.b.at) - CELL), cell(p.a.at.max(p.b.at) + CELL));
+        for y in lo.y as usize..=hi.y as usize {
+            for i in y * SIZE + lo.x as usize..=y * SIZE + hi.x as usize { offer(&mut nearest[i], i, k as u32); }
         }
     }
-    for i in 2 * SIZE..out.len() - 2 * SIZE {
-        if out[i][1] == 0 { continue; }
-        let g = |j: usize| taps[j] as u16;
-        let mean = (g(i-2*SIZE) + g(i-SIZE) * 4 + g(i) * 6 + g(i+SIZE) * 4 + g(i+2*SIZE) + 8) / 16;
-        out[i][1] = mean as u8;
+    let n = SIZE as isize;
+    let mut visit = |i: usize, around: [isize; 4]| {
+        let mut cell = nearest[i];
+        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize].1); }
+        nearest[i] = cell;
+    };
+    for _ in 0..2 {
+        for y in 1..SIZE - 1 { for x in 1..SIZE - 1 { visit(y * SIZE + x, [-1, -n, -n - 1, -n + 1]); } }
+        for y in (1..SIZE - 1).rev() { for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, [1, n, n + 1, n - 1]); } }
     }
-    out.into()
+    outline.known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
+        let sure = f32::from(known.unsigned_abs()) * (255. / 127.);
+        if k == NONE { return [if known < 0 { 1 } else { 255 }, sure as u8, 0, 255]; }
+        let p = &pieces[k as usize];
+        let (t, delta) = project(p, centre(i));
+        let (mix, d) = (|a: f32, b: f32| a + (b - a) * t, d2.sqrt());
+        let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
+        // Doubt about the edge itself wanes with the distance from it.
+        let clear = mix(p.a.sure, p.b.sure).max((d - 1.5) / (RADIUS - 1.5));
+        [(128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8, (sure * clear.min(1.)) as u8, (mix(p.a.height, p.b.height) * 127.).round() as u8, 255]
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::pose::test_pose;
     use glam::{Vec3, Vec4};
 
     fn sample(mask: &Mask, x: f32, z: f32) -> (f32, u8, u8) {
-        let cell = |x: f32| (SIZE as f32 * 0.5 + x / UNIT) as usize;
+        let cell = |x: f32| (SIZE as f32 * 0.5 + x / CELL) as usize;
         let [d, strength, height, _] = mask[cell(x) + SIZE * cell(z)];
         ((d as f32 - 128.) * RADIUS / 127., strength, height)
     }
 
+    fn lip(x: f32, z: f32, height: f32) -> Lip {
+        Lip { at: Vec2::new(x, z), height, sure: 1. }
+    }
+
     #[test]
-    fn across_a_turn_the_carriageway_is_outside_the_island_on_both_sides() {
-        let mut line: Vec<_> = (0..=20).map(|i| {
-            let (s, c) = (i as f64 * std::f64::consts::PI / 20.).sin_cos();
-            EdgePoint { x: 4. - 2. * c, h: 0.14, z: -3. - 2. * s }
+    fn an_island_is_land_all_the_way_in_and_road_all_around() {
+        // Two arms and a round tip, open at the far end. The land is known.
+        let mut line = vec![lip(1., 9., 0.14)];
+        line.extend((0..=20).map(|i| {
+            let (s, c) = (i as f32 * std::f32::consts::PI / 20.).sin_cos();
+            lip(6. - 5. * c, -3. - 5. * s, 0.14)
+        }));
+        line.push(lip(11., 9., 0.14));
+        let known = (0..SIZE * SIZE).map(|i| {
+            let p = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
+            let island = (p.x - 6.).abs() < 5. && p.y > -3. || p.distance(Vec2::new(6., -3.)) < 5.;
+            if p.y > 9. { 0 } else if island { 127 } else { -127 }
         }).collect();
-        line.insert(0, EdgePoint { x: 2., z: 6., h: 0.14 });
-        line.push(EdgePoint { x: 6., z: 6., h: 0.14 });
-        for _ in 0..2 {
-            let map = raster(std::slice::from_ref(&line));
-            for (x, z) in [(1., 0.), (7., 0.), (4., -6.)] {
-                let (d, a, h) = sample(&map, x, z);
-                assert!((d + 1.).abs() < 0.2 && a == 255 && h == 18);
-            }
-            assert!(sample(&map, 4., 0.).0 > 1.75);
-            assert_eq!(sample(&map, 1., 7.).1, 0);
-            line.reverse();
+        let map = raster(&Outline { lines: vec![line], known, ..Default::default() });
+        for (x, z) in [(0., 0.), (12., 0.), (6., -9.)] {
+            let (d, sure, h) = sample(&map, x, z);
+            assert!((d + 1.).abs() < 0.2 && sure == 255 && h == 18, "{x} {z}: {d} {sure} {h}");
         }
+        for (x, z) in [(2.5, 0.), (9.5, 2.), (6., -6.5)] { assert!((sample(&map, x, z).0 - 1.5).abs() < 0.2); }
+        assert!(sample(&map, 6., 0.).0 > 3.9 && sample(&map, -9., 0.).0 < -3.9);
+        assert_eq!(sample(&map, 6., 12.).1, 0);
     }
 
     #[test]
     fn planting_needs_an_extended_green_strip_on_the_far_side_of_a_high_face() {
-        let mut line: Vec<_> = (-6..=6).map(|z| EdgePoint { x: 4., h: 1., z: z.into() }).collect();
-        for _ in 0..2 {
-            let frame = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
-            let placement = Placement { mask: raster(&[]), banks: banks(std::slice::from_ref(&line)), frame, opacity: 1. };
-            let mut planted = vec![];
-            placement.plant(&mut planted, |_, p| p.y > -5. || p.x.abs() < 1.);
-            assert!(planted.is_empty());
-            placement.plant(&mut planted, |c, p| c.y < -4. && p.y < -5. && p.x > 1.);
-            assert_eq!(planted.len(), 5);
-            line.reverse();
-        }
-        line.iter_mut().for_each(|p| p.h = 0.14);
-        assert!(banks(&[line]).is_empty());
+        // Heading south the land is on the west.
+        let side = |height| Roadside::sketch(vec![(-6..=6).map(|z| lip(4., z as f32, height)).collect()]);
+        let frame = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let placement = Placement { mask: raster(&Outline::default()), banks: banks(&side(1.)), frame, opacity: 1. };
+        let mut planted = vec![];
+        placement.plant(&mut planted, |_, p| p.y < -3. || p.x.abs() < 1.);
+        assert!(planted.is_empty());
+        placement.plant(&mut planted, |c, p| c.y > -4. && p.y > -3. && p.x > 1.);
+        assert_eq!(planted.len(), 5);
+        assert!(banks(&side(0.14)).is_empty());
     }
 
     #[test]
-    fn registration_is_in_the_scan_frame() {
-        let frame = Mat4::from_translation(Vec3::new(-5., 0., 9.)) * Mat4::from_rotation_y(1.4);
-        let placement = Placement { mask: raster(&[]), banks: banks(&[]), frame, opacity: 0.4 };
+    fn registration_is_in_the_memory_frame() {
+        let from = test_pose(0., 40., 7., std::f64::consts::FRAC_PI_2, false);
+        let car = test_pose(0., 43., 3., 0.4, false);
+        let frame = super::super::packet_frame(&crate::analysis::pose::relative(Some(&from), Some(&car)));
+        let placement = Placement { mask: raster(&Outline::default()), banks: Rc::new([]), frame, opacity: 0.4 };
         let [u, v] = placement.rows();
-        let p = frame.transform_point3(Vec3::new(8., 0., -9.));
-        let w = Vec4::new(p.x, p.z, 1., 0.);
-        assert!((w.dot(u.into()) - 0.625).abs() < 1e-5 && (w.dot(v.into()) - (0.5 - 9. / SPAN)).abs() < 1e-5);
+        // The car itself, three metres east and four south of the origin.
+        let p = Vec4::new(0., 0., 1., 0.);
+        assert!((p.dot(u.into()) - (0.5 + 3. / SPAN)).abs() < 1e-5 && (p.dot(v.into()) - (0.5 + 4. / SPAN)).abs() < 1e-5);
         assert_eq!(u[3], 0.4);
+        assert!((frame.transform_point3(Vec3::new(3., 0., 4.))).length() < 1e-4);
     }
 }

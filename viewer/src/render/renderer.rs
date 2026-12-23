@@ -527,7 +527,8 @@ pub struct Renderer {
     /// Only an explicitly marked replay overview can supply a driven path.
     #[cfg(feature = "capture")]
     pub driven_path: Option<Vec<crate::analysis::forecast::ForecastPoint>>,
-    /// Roadside scan placements for the live ground, in packet parity order.
+    /// The remembered roadside for the live ground: the last state and the
+    /// one taking over.
     pub kerbs: [Option<crate::render::layers::barriers::verge::Placement>; 2],
     /// From the road layer, for the map's streets.
     pub pavement: Option<Pavement>,

@@ -7,7 +7,7 @@ use crate::log::model::Track;
 
 /// Ground velocity (m/s, forward/left), compensating the rotating ego
 /// frame with positive-left yaw in rad/s. `None` without rates or ego data.
-pub(super) fn ground_velocity(t: &Track, speed_kmh: Option<f64>, yaw_rate: Option<f64>) -> Option<(f64, f64)> {
+pub(crate) fn ground_velocity(t: &Track, speed_kmh: Option<f64>, yaw_rate: Option<f64>) -> Option<(f64, f64)> {
     let (vx, vy) = t.rates()?;
     let (speed, yaw_rate) = (speed_kmh?, yaw_rate?);
     Some((vx as f64 + speed / 3.6 - yaw_rate * t.y as f64, vy as f64 + yaw_rate * t.x as f64))

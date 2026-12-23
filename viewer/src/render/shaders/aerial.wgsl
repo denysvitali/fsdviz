@@ -22,7 +22,7 @@ struct Aerial {
     pose: vec4f, // car heading (cos, sin), east, north (metres)
     wake: vec4f, // manoeuvring 0..1, seen half widths and metres behind where they end
     pull_in: array<vec4f, 2>, // centre and axis, then half widths and fade
-    kerbs: array<vec4f, 4>, // two scans, two rows per scene-to-packet transform
+    kerbs: array<vec4f, 4>, // two states of the roadside, two rows per scene-to-memory transform
     markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
 }
 
@@ -318,8 +318,9 @@ fn handover(across: f32, ahead: f32) -> f32 {
     return clamp(abs(across) - half + 5.0 * smoothstep(0.9, 1.0, t), -4.0, 4.0);
 }
 
-// Signed distance to a measured face, confidence and height above grade.
-// Keep both placements fixed to the road as a new scan comes in.
+// Signed distance past the remembered edge of the road, confidence and
+// height above grade. The two placements share the cells of the pose plane,
+// so their blend moves a line instead of showing it twice.
 fn measured_edge(world: vec2f) -> vec3f {
     var accum = vec3f(0.);
     let p = vec3f(world, 1.);
@@ -336,9 +337,7 @@ fn measured_edge(world: vec2f) -> vec3f {
         accum += vec3f(metres, 1., 2. * sample.b) * weight;
     }
     let values = accum.xz / max(0.001, accum.y);
-    // An isolated kerb may not cut back into the car.
-    let free = smoothstep(1.1, 1.65, length(world));
-    return vec3f(values.x, min(accum.y, 1.) * free, values.y);
+    return vec3f(values.x, min(accum.y, 1.), values.y);
 }
 
 // Negative on the paved area required by a measured symbol or stripe.
@@ -377,18 +376,10 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
     // The laid road (laid.rs) has the driven path and holds still.
     let ink = select(4.0, 4.0 - 5.8 * observed.y, settled);
-    // Inside a turn the estimated lane can swing across a whole
-    // traffic island. Once we have both the network and a dense scan,
-    // narrow the extension and fit the near edge to the measured lip.
-    let original = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
-    let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.);
-    let support = scans * (1. - smoothstep(-0.3, 1.2, network_edge(vec2f(0.))))
-        * (1. - smoothstep(17., 27., length(world)));
-    let bounded = min(max(original, mapped.x - 0.55), length(world) - 1.85);
-    let estimate = mix(original, bounded, support);
-    let strength = scan.y * (1. - smoothstep(2.3, 3.85, original));
-    let fitted = clamp(scan.x, original - 2.35, mapped.x + 1.35);
-    let d = rounded_union(mix(estimate, fitted, strength), marked, 1.35);
+    let estimate = min(ink, mix(network, rounded_union(network, driven, 1.0), select(reach, 0.0, settled)));
+    // The estimated lane can swing across a whole traffic island, and the
+    // map can be metres off. What the car remembers is neither.
+    let d = rounded_union(mix(estimate, scan.x, scan.y), marked, 1.35);
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     // The driven path and observed outline both grow with the car. A
     // wider street can still have a kerb if a mapped lane runs along it.
@@ -406,7 +397,7 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     }
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
-    return Edge(d, width, mix(kerb, fitted, strength), mix(min(street, ink + 1.0), fitted, strength), strength, scan.z, marked);
+    return Edge(d, width, mix(kerb, scan.x, scan.y), mix(min(street, ink + 1.0), scan.x, scan.y), scan.y, scan.z, marked);
 }
 
 // Both the mapped network and the measured road must be clear. Keep

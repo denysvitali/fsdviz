@@ -689,6 +689,7 @@ impl Scene {
             live_edge: f.live_edge,
             parked: &parked,
             traffic_turns: &drive.traffic_turns(),
+            roadside: &drive.roadside,
             continuity: continuity.as_deref(),
             engaged: log.engaged.index_at(f.time).is_some_and(|i| *log.engaged.value(i) == 1),
             selection: f.selection,

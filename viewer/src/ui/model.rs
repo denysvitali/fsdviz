@@ -13,6 +13,7 @@ use std::cell::{Ref, RefCell};
 use super::events::{Events, Kind, Marker};
 use super::timeline;
 use crate::analysis::autopilot::{self, Autopilot, Span};
+use crate::analysis::barriers::memory::Memory;
 use crate::analysis::continuity::Continuity;
 use crate::analysis::forecast::{self, ForecastPoint, RecordedPoint};
 use crate::analysis::journey::{self, Chapter};
@@ -124,6 +125,8 @@ pub struct Drive {
     chart: RefCell<timeline::SpeedChart>,
     turns: RefCell<TurnStarts>,
     traffic_turns: RefCell<TrafficTurns>,
+    /// Follows the log on demand (render/layers/barriers.rs).
+    pub roadside: RefCell<Memory>,
     continuity: RefCell<Continuity>,
 }
 
@@ -139,6 +142,7 @@ impl Drive {
         Drive {
             turns: RefCell::default(),
             traffic_turns: RefCell::default(),
+            roadside: RefCell::default(),
             continuity: RefCell::default(),
             source: RefCell::new(Source::Building(Box::default())),
             chart: RefCell::default(),
@@ -153,6 +157,7 @@ impl Drive {
         Drive {
             turns: RefCell::default(),
             traffic_turns: RefCell::default(),
+            roadside: RefCell::default(),
             continuity: RefCell::default(),
             source: RefCell::new(Source::Building(Box::new(LogBuilder::file_backed()))),
             chart: RefCell::default(),
@@ -201,6 +206,7 @@ impl Drive {
         self.chart.take();
         *self.turns.borrow_mut() = TurnStarts::default();
         *self.traffic_turns.borrow_mut() = TrafficTurns::default();
+        *self.roadside.borrow_mut() = Memory::default();
         *self.continuity.borrow_mut() = Continuity::default();
         *self.source.borrow_mut() = Source::Done(Box::new(log));
     }
@@ -318,10 +324,19 @@ impl Drive {
         Ref::map(self.turns.borrow(), |index| &index.times)
     }
 
+    /// What the live window before this one knew and can't be read again.
+    #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+    pub(super) fn inherit(&self, old: &Drive) {
+        let mut roadside = old.roadside.take();
+        roadside.follow(&old.log(), old.duration());
+        *self.roadside.borrow_mut() = roadside;
+        self.inherit_turns(old);
+    }
+
     /// The first samples in the overlap can be mid-flash. Only inherit
     /// starts for lamps actually selected in those same observations.
     #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
-    pub(super) fn inherit_turns(&self, old: &Drive) {
+    fn inherit_turns(&self, old: &Drive) {
         let log = self.log();
         if !log.motion.is_empty() && log.motion.value(0).indicator.is_some() {
             let t = log.motion.time(0);

@@ -34,7 +34,7 @@ impl Window {
                     })
                 })?;
                 if ready {
-                    next.inherit_turns(&self.drive);
+                    next.inherit(&self.drive);
                     (self.drive, self.since) = self.next.take().unwrap();
                     self.changed = true;
                 }

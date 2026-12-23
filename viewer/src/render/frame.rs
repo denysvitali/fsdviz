@@ -82,6 +82,8 @@ pub struct Frame<'a> {
     /// Live, parked vehicles missing from `tracks` (analysis::parking_objects).
     pub parked: &'a [crate::log::Track],
     pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
+    /// What the drive knows of the edges of the road.
+    pub roadside: &'a std::cell::RefCell<crate::analysis::barriers::memory::Memory>,
     /// None live, where the next reports aren't known.
     pub continuity: Option<&'a crate::analysis::continuity::Continuity>,
     /// FSD is driving at `time` (the path ribbon turns grey when not).

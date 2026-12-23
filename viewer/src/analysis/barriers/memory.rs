@@ -1,0 +1,643 @@
+//! What the car has learned about the edges of the road, kept in the plane
+//! of its local poses. The inverse drivable area (channel 107) says which
+//! side is road, five times a second. The sparse edge returns say where the
+//! lip is and how high (`outline`).
+//!
+//! Evidence is summed per stretch of road driven and whole stretches are
+//! forgotten together. What is known at a time depends only on the packets
+//! of the last [`KEPT`] stretches, however the viewer got there: playing, a
+//! seek and a capture agree exactly. Standing still adds and loses nothing.
+use super::outline::{outline, Outline};
+use super::{off_tracks, ObsPoint};
+use crate::analysis::pose::{pose_at, through, PoseSample};
+use crate::analysis::route::LocalPose;
+use crate::analysis::terrain::{smoothstep, unpack_channel, ScanChannel, COL, COUNT, HEIGHT, LAG, ROW, SCALE, SCAN_CLOSE, WIDTH};
+use crate::analysis::velocity::ground_velocity;
+use crate::log::{Log, Track};
+use glam::Vec2;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+/// Cells lie on multiples of this in the pose plane, metres.
+pub const CELL: f32 = 0.25;
+pub const SIZE: usize = 256;
+const SPAN: f64 = CELL as f64 * SIZE as f64;
+/// Metres driven per stretch, and how many are kept. Both arms of a hairpin
+/// fit in with room to spare.
+const STRETCH: f64 = 12.;
+const KEPT: i64 = 7;
+/// A scan counts once the car has moved to another metre or turned to
+/// another tenth of a radian since the one before.
+const STEP: f64 = 1.;
+const TURN: f64 = 0.1;
+/// Scans are used this far out, metres. Their errors grow with distance: at
+/// `NEAR` one counts half as much as alongside, a return at `FAR`.
+const REACH: f32 = 28.;
+const NEAR: f32 = 12.;
+const FAR: f32 = 16.;
+/// Seconds over which new knowledge replaces old: one scan interval.
+const EASE: f64 = 0.2;
+/// The recording car, from its rear axle: half width, behind and ahead.
+const BODY: [f32; 3] = [1.05, 1., 3.8];
+
+/// One edge return, metres from the corner of its grid.
+#[derive(Clone, Copy, Debug)]
+pub struct Return {
+    pub at: Vec2,
+    pub height: f32,
+    pub weight: f32,
+}
+
+/// Summed evidence on `SIZE` × `SIZE` cells: x east and y south.
+pub struct Evidence {
+    /// World cell of the first one.
+    corner: [i32; 2],
+    /// Per cell the total weight and the part that saw no road.
+    pub cells: Vec<[f32; 2]>,
+    pub returns: Vec<Return>,
+}
+
+impl Default for Evidence {
+    fn default() -> Self {
+        Self { corner: [0; 2], cells: vec![[0.; 2]; SIZE * SIZE], returns: vec![] }
+    }
+}
+
+impl Evidence {
+    fn clear(&mut self, pose: &PoseSample) {
+        self.corner = corner(pose);
+        self.cells.fill([0.; 2]);
+        self.returns.clear();
+    }
+
+    /// The pose and its forward direction in metres from the corner.
+    fn place(&self, pose: &PoseSample) -> (Vec2, Vec2) {
+        let [x, y] = self.corner.map(metres);
+        (Vec2::new((pose.east - x) as f32, (-pose.north - y) as f32), Vec2::new(pose.heading.cos() as f32, -pose.heading.sin() as f32))
+    }
+
+    fn add(&mut self, other: &Evidence) {
+        let n = SIZE as i32;
+        let [dx, dy] = [0, 1].map(|k| other.corner[k] - self.corner[k]);
+        let (left, right) = (dx.max(0), (dx + n).min(n));
+        if left >= right { return; }
+        for y in dy.max(0)..(dy + n).min(n) {
+            let src = &other.cells[((y - dy) * n + left - dx) as usize..][..(right - left) as usize];
+            for (a, b) in self.cells[(y * n + left) as usize..].iter_mut().zip(src) {
+                a[0] += b[0];
+                a[1] += b[1];
+            }
+        }
+        let offset = Vec2::new(dx as f32, dy as f32) * CELL;
+        self.returns.extend(other.returns.iter().map(|r| Return { at: r.at + offset, ..*r }));
+    }
+
+    /// One drivable area scan. `area` is 0 on the road and 240 off it.
+    /// Ground under a parked vehicle is a guess, under a moving one road.
+    pub fn scan(&mut self, area: &[u8], tracks: &[(Track, bool)], pose: &PoseSample, covered: &mut Vec<u8>) {
+        let (car, ahead) = self.place(pose);
+        let left = Vec2::new(ahead.y, -ahead.x);
+        covered.clear();
+        covered.resize(SIZE * SIZE, 0);
+        let mut stamp = |centre: Vec2, axis: Vec2, half: Vec2, value: u8| {
+            let reach = half.length();
+            let cells = |v: f32| (v / CELL).clamp(0., SIZE as f32) as usize;
+            for y in cells(centre.y - reach)..cells(centre.y + reach + CELL) {
+                for x in cells(centre.x - reach)..cells(centre.x + reach + CELL) {
+                    let d = (Vec2::new(x as f32, y as f32) + 0.5) * CELL - centre;
+                    if d.dot(axis).abs() <= half.x && d.perp_dot(axis).abs() <= half.y { covered[y * SIZE + x] = value; }
+                }
+            }
+        };
+        for (t, moving) in tracks {
+            if t.length > 25. || t.width > 10. { continue; }
+            let (sin, cos) = t.yaw.sin_cos();
+            let axis = ahead * cos - left * sin;
+            stamp(car + ahead * t.x + left * t.y, axis, Vec2::new(t.length, t.width) * 0.5 + 0.3, if *moving { 2 } else { 1 });
+        }
+        let [half, rear, front] = BODY;
+        stamp(car + ahead * (front - rear) * 0.5, ahead, Vec2::new((front + rear) * 0.5, half), 3);
+
+        let first = |v: f32| ((v - REACH) / CELL).clamp(0., SIZE as f32) as usize;
+        let last = |v: f32| ((v + REACH) / CELL).clamp(0., SIZE as f32) as usize;
+        let scale = SCALE as f32;
+        for y in first(car.y)..last(car.y) {
+            for x in first(car.x)..last(car.x) {
+                let d = (Vec2::new(x as f32, y as f32) + 0.5) * CELL - car;
+                let r2 = d.length_squared();
+                if r2 > REACH * REACH { continue; }
+                let (u, v) = (COL as f32 - scale * d.dot(left), ROW as f32 - scale * d.dot(ahead));
+                if !(1.0..(WIDTH - 2) as f32).contains(&u) || !(1.0..(HEIGHT - 2) as f32).contains(&v) { continue; }
+                let i = y * SIZE + x;
+                let mut weight = 1. / (1. + (r2 / (NEAR * NEAR)).powi(2));
+                let mut value = 0.;
+                match covered[i] {
+                    3 => weight = 2.,
+                    2 => {}
+                    parked => {
+                        let (a, b) = (u as usize, v as usize);
+                        let (s, t) = (u - a as f32, v - b as f32);
+                        let g = |k: usize| f32::from(area[k]);
+                        let k = b * WIDTH + a;
+                        let (top, low) = (g(k) + (g(k + 1) - g(k)) * s, g(k + WIDTH) + (g(k + WIDTH + 1) - g(k + WIDTH)) * s);
+                        value = (top + (low - top) * t) * (1. / 240.);
+                        if parked == 1 { weight *= 0.04; }
+                    }
+                }
+                self.cells[i][0] += weight;
+                self.cells[i][1] += weight * value;
+            }
+        }
+    }
+
+    pub fn edges(&mut self, points: &[ObsPoint], pose: &PoseSample) {
+        let (car, ahead) = self.place(pose);
+        let left = Vec2::new(ahead.y, -ahead.x);
+        for p in points {
+            let r2 = p.x * p.x + p.y * p.y;
+            // NaN fails too.
+            if !(1.4..REACH * REACH).contains(&r2) || !(-0.8..=3.).contains(&p.z) { continue; }
+            let at = car + ahead * p.x + left * p.y;
+            self.returns.push(Return { at, height: p.z, weight: 1. / (1. + r2 / (FAR * FAR)) });
+        }
+    }
+}
+
+/// The first cell of a grid around `pose`.
+fn corner(pose: &PoseSample) -> [i32; 2] {
+    [pose.east, -pose.north].map(|v| (v / f64::from(CELL)).floor() as i32 - SIZE as i32 / 2)
+}
+
+fn metres(cell: i32) -> f64 {
+    f64::from(cell) * f64::from(CELL)
+}
+
+/// The roadside as known after one scan. Lines and cells are in the scene
+/// frame of `origin`, a north-up pose at the centre of the grid.
+pub struct Roadside {
+    pub origin: PoseSample,
+    pub outline: Outline,
+    /// Seconds: when it starts to replace the one before.
+    since: f64,
+}
+
+#[cfg(test)]
+impl Roadside {
+    /// Given lines around a car at the origin.
+    pub fn sketch(lines: Vec<Vec<super::outline::Lip>>) -> Self {
+        let origin = PoseSample { heading: std::f64::consts::FRAC_PI_2, ..Default::default() };
+        Self { origin, outline: Outline { lines, known: vec![0; SIZE * SIZE], ..Default::default() }, since: 0. }
+    }
+}
+
+struct Stretch {
+    number: i64,
+    evidence: Evidence,
+}
+
+/// A packet waiting to be added.
+#[derive(Clone, Copy)]
+struct Step {
+    /// Received, seconds.
+    time: f64,
+    index: usize,
+    pose: PoseSample,
+    raster: bool,
+}
+
+fn stretch(pose: &PoseSample) -> i64 {
+    (pose.meters / STRETCH).floor() as i64
+}
+
+#[derive(Default)]
+pub struct Memory {
+    stretches: VecDeque<Stretch>,
+    /// Packets received up to here have been looked at.
+    until: Option<f64>,
+    shown: [Option<Rc<Roadside>>; 2],
+    sum: Option<Evidence>,
+    pixels: Vec<u8>,
+    covered: Vec<u8>,
+    spare: Vec<Evidence>,
+}
+
+/// The pose a packet was taken at. Later poses can refine it for as long as
+/// a scan stays open, never after.
+fn taken(poses: &[LocalPose], received: f64, lag: f64) -> Option<PoseSample> {
+    let known = through(poses, received + SCAN_CLOSE);
+    let time = received.min(known.first()?.time.max(received - lag));
+    pose_at(known, time).filter(|p| p.heading.is_finite())
+}
+
+/// The steps of one stream received in (`after`, `until`], newest first.
+fn steps<'a>(poses: &'a [LocalPose], times: impl Fn(usize) -> f64 + 'a, count: usize, lag: f64, after: f64, raster: bool) -> impl Iterator<Item = Step> + 'a {
+    let moved = |a: &PoseSample, b: &PoseSample| {
+        let differ = |a: f64, b: f64, step: f64| (a / step).floor() != (b / step).floor();
+        differ(a.meters, b.meters, STEP) || differ(a.heading, b.heading, TURN)
+    };
+    let mut next = count.checked_sub(1).map(|i| (i, taken(poses, times(i), lag)));
+    std::iter::from_fn(move || loop {
+        let (index, pose) = next?;
+        let time = times(index);
+        if time <= after { return None; }
+        next = index.checked_sub(1).map(|i| (i, taken(poses, times(i), lag)));
+        let Some(pose) = pose else { continue };
+        if next.and_then(|n| n.1).is_none_or(|p| moved(&p, &pose)) {
+            return Some(Step { time, index, pose, raster });
+        }
+    })
+}
+
+impl Memory {
+    /// Adds what has arrived by `time`, or starts over from the packets that
+    /// still count. Stops short at a raster that has yet to load.
+    pub fn follow(&mut self, log: &Log, time: f64) {
+        let now = time - SCAN_CLOSE;
+        if self.until.is_some_and(|t| now < t) { self.forget(); }
+        let poses = through(&log.poses, time);
+        // Packets before a break in the poses can't be placed.
+        let from = self.until.unwrap_or(f64::NEG_INFINITY);
+        let begin = poses.iter().rev().take_while(|p| p.time > from).find(|p| p.gap).map(|p| p.time);
+        if begin.is_some() { self.forget(); }
+        let after = begin.unwrap_or(from);
+        let count = |last: Option<usize>| last.map_or(0, |i| i + 1);
+        let scans = count(log.raster.index_at(now));
+        let edges = count(log.edges.index_at(now));
+        let mut todo: Vec<Step> = vec![];
+        let mut oldest = i64::MIN;
+        for s in steps(poses, |i| log.raster.time(i), scans, LAG, after, true) {
+            // The last two are shown, so keep all that counts for the first.
+            if todo.len() < 2 { oldest = stretch(&s.pose) - KEPT + 1; }
+            if stretch(&s.pose) < oldest { break; }
+            todo.push(s);
+        }
+        let mut left = todo.len();
+        for s in steps(poses, |i| log.edges.time(i), edges, 0., after, false) {
+            if oldest == i64::MIN { oldest = stretch(&s.pose) - KEPT; }
+            if stretch(&s.pose) < oldest { break; }
+            todo.push(s);
+        }
+        todo.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.raster.cmp(&b.raster)));
+        for (k, s) in todo.iter().enumerate() {
+            if s.raster {
+                self.pixels.resize(COUNT, 0);
+                left -= 1;
+                match unpack_channel(log, s.index, ScanChannel::Area, &mut self.pixels) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(_) => {
+                        // Ask for the rest as well, or a seek loads one per frame.
+                        for s in todo[k..].iter().filter(|s| s.raster) {
+                            if let Some(blob) = log.raster.value(s.index).area { log.with_blob(blob, |_| ()); }
+                        }
+                        return;
+                    }
+                }
+            }
+            self.until = Some(s.time);
+            let number = stretch(&s.pose);
+            if self.stretches.back().is_none_or(|b| b.number < number) {
+                while self.stretches.front().is_some_and(|b| b.number <= number - KEPT) {
+                    self.spare.extend(self.stretches.pop_front().map(|b| b.evidence));
+                }
+                let mut evidence = self.spare.pop().unwrap_or_default();
+                evidence.clear(&s.pose);
+                self.stretches.push_back(Stretch { number, evidence });
+            }
+            // A scan lags the returns, so it can still belong to the one before.
+            let Some(part) = self.stretches.iter_mut().rfind(|b| b.number == number) else { continue };
+            let tracks = log.tracks.sample(s.time).map_or(&[][..], |j| log.tracks.items(j));
+            if s.raster {
+                let speed = log.speed.sample(s.time).map(|&v| f64::from(v));
+                let yaw = log.motion.sample(s.time).map(|m| f64::from(m.yaw_rate));
+                let moving = |t: &Track| ground_velocity(t, speed, yaw).is_some_and(|(f, l)| f.hypot(l) > 2.);
+                let around: Vec<_> = tracks.iter().map(|t| (*t, moving(t))).collect();
+                part.evidence.scan(&self.pixels, &around, &s.pose, &mut self.covered);
+                // Only the last change can still be on its way in.
+                if left < 2 { self.learn(s); }
+            } else {
+                part.evidence.edges(&off_tracks(log.edges.items(s.index), tracks), &s.pose);
+            }
+        }
+        self.until = Some(now.max(after));
+    }
+
+    fn forget(&mut self) {
+        self.spare.extend(self.stretches.drain(..).map(|s| s.evidence));
+        self.until = None;
+        self.shown = [None, None];
+    }
+
+    fn learn(&mut self, s: &Step) {
+        let sum = self.sum.get_or_insert_with(Evidence::default);
+        sum.clear(&s.pose);
+        for part in &self.stretches { sum.add(&part.evidence); }
+        let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
+        let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
+        self.shown.swap(0, 1);
+        self.shown[1] = Some(Rc::new(Roadside { origin, outline: outline(sum), since: s.time + SCAN_CLOSE }));
+    }
+
+    /// The roadside at `time` and the one it replaces, with their weights.
+    pub fn at(&self, time: f64) -> [Option<(Rc<Roadside>, f32)>; 2] {
+        let [old, new] = &self.shown;
+        let t = new.as_ref().map_or(0., |n| smoothstep(time - n.since, 0., EASE)) as f32;
+        [old.clone().filter(|_| t < 1.).map(|r| (r, 1. - t)), new.clone().map(|r| (r, t))]
+    }
+}
+
+const _: () = assert!(SPAN / 2. > REACH as f64);
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::analysis::barriers::outline::Lip;
+    use crate::analysis::route::add_pose;
+    use crate::log::model::{Motion, Scan};
+
+    /// An 11 m wide island between the arms of a hairpin, the road 7 m wide
+    /// around it. A wall lines the outside of the first arm, but for a 5 m
+    /// driveway. The island has a kerb.
+    struct Hairpin {
+        seed: u32,
+    }
+
+    const SPEED: f64 = 5.;
+    const HALF: f32 = 5.5;
+    const ROAD: f32 = 7.;
+    const WALL_TOP: f32 = 1.2;
+
+    /// Metres past the inner edge of the road, x east and y south. The tip
+    /// points north at the origin.
+    fn past(p: Vec2) -> f32 {
+        if p.y > 0. { p.x.abs() - HALF } else { p.length() - HALF }
+    }
+
+    /// Not road, metres past the nearest edge.
+    fn land(p: Vec2) -> f32 {
+        let d = past(p);
+        (-d).max(d - ROAD)
+    }
+
+    impl Hairpin {
+        fn random(&mut self) -> f32 {
+            self.seed = self.seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (self.seed >> 8) as f32 / (1 << 24) as f32
+        }
+
+        fn noise(&mut self, size: f32) -> f32 {
+            (self.random() + self.random() + self.random() - 1.5) * size
+        }
+
+        /// Where the car is at `t`: north up the west arm, around the tip and
+        /// south down the east one.
+        fn pose(t: f64) -> PoseSample {
+            use std::f64::consts::{FRAC_PI_2, PI};
+            let centre = f64::from(HALF + ROAD * 0.5);
+            let s = t * SPEED;
+            let around = (s - 40.) / centre;
+            let [east, north, heading] = if around < 0. {
+                [-centre, s - 40., FRAC_PI_2]
+            } else if around < PI {
+                [-centre * around.cos(), centre * around.sin(), FRAC_PI_2 - around]
+            } else {
+                [centre, 40. + PI * centre - s, -FRAC_PI_2]
+            };
+            PoseSample { time: t, east, north, heading, meters: s, gap: false }
+        }
+
+        fn drive(&mut self) -> Log {
+            let mut log = Log::default();
+            let (mut raster, mut edges) = (0.2, 0.4);
+            for i in 0..1080 {
+                let t = i as f64 * 0.02;
+                let at = Self::pose(t);
+                add_pose(&mut log.poses, t, 1, at.east as f32, at.north as f32, at.heading as f32);
+                log.speed.push(t, 3.6 * SPEED as f32);
+                log.motion.push(t, Motion::default());
+                if t >= raster {
+                    self.scan(&mut log, t);
+                    raster += 0.22;
+                }
+                if t >= edges {
+                    self.edges(&mut log, t, &at);
+                    edges += 1.2;
+                }
+                log.duration = t;
+            }
+            log
+        }
+
+        fn world(at: &PoseSample, forward: f32, left: f32) -> Vec2 {
+            let (s, c) = (at.heading.sin() as f32, at.heading.cos() as f32);
+            Vec2::new(at.east as f32 + c * forward - s * left, -(at.north as f32 + s * forward + c * left))
+        }
+
+        fn scan(&mut self, log: &mut Log, t: f64) {
+            // The channel is soft over a metre, and softer and off by more
+            // the further out. Taken a little before it arrives.
+            let at = Self::pose(t - LAG);
+            let (bias, tilt) = (self.noise(0.25), self.noise(0.03));
+            let mut area = vec![0u8; COUNT];
+            for row in 0..HEIGHT {
+                for col in 0..WIDTH {
+                    let (f, l) = ((ROW as f32 - row as f32) / SCALE as f32, (COL as f32 - col as f32) / SCALE as f32);
+                    let p = Self::world(&at, f, l);
+                    let far = f.hypot(l);
+                    let wrong = bias * (0.3 + far / 12.) + tilt * far * (l * 0.3).sin();
+                    area[row * WIDTH + col] = (70. + (land(p) + wrong + self.noise(0.1)) * 200. / (1. + far * 0.03)).clamp(0., 240.) as u8;
+                }
+            }
+            // One literal run is a valid block.
+            let mut packed = vec![0xf0];
+            let mut rest = COUNT - 15;
+            while rest >= 255 { packed.push(255); rest -= 255; }
+            packed.push(rest as u8);
+            packed.extend(area);
+            let (value, area) = (log.blobs.add(&[]), log.blobs.add(&packed));
+            log.raster.push(t, Scan { frame: 0, value, area: Some(area), feature: None });
+        }
+
+        fn edges(&mut self, log: &mut Log, t: f64, at: &PoseSample) {
+            let mut add = |s: &mut Self, p: Vec2, z: f32| {
+                let d = p - Self::world(at, 0., 0.);
+                let (sin, cos) = (at.heading.sin() as f32, at.heading.cos() as f32);
+                // A fifth of the returns are missing, sometimes a stretch.
+                if d.length() > 26. || s.random() < 0.2 || (p.y * 0.3 + t as f32 * 2.).sin() > 0.9 { return; }
+                let (e, n) = (d.x + s.noise(0.15), -d.y + s.noise(0.15));
+                log.edges.stage(ObsPoint { x: cos * e + sin * n, y: cos * n - sin * e, z: z + s.noise(0.08), color: 0 }).unwrap();
+            };
+            for i in 0..100 {
+                let y = i as f32 * 0.4;
+                for x in [-HALF, HALF] { add(self, Vec2::new(x, y), 0.14); }
+                if !(12.0..17.).contains(&y) { add(self, Vec2::new(-HALF - ROAD, y), WALL_TOP); }
+            }
+            for i in 0..44 {
+                let a = i as f32 * std::f32::consts::PI / 44.;
+                add(self, HALF * Vec2::new(a.cos(), -a.sin()), 0.14);
+            }
+            // Cars parked against the kerb of the island, a little into the road.
+            for y in [20., 26.] {
+                for i in 0..12 { add(self, Vec2::new(HALF + 1.9, y + i as f32 * 0.4), 0.9); }
+                let d = Vec2::new(HALF + 0.95, y + 2.2) - Self::world(at, 0., 0.);
+                let (sin, cos) = (at.heading.sin() as f32, at.heading.cos() as f32);
+                log.tracks.stage(Track {
+                    x: cos * d.x - sin * d.y, y: -cos * d.y - sin * d.x, yaw: (at.heading - std::f64::consts::FRAC_PI_2) as f32,
+                    width: 1.9, height: 1.5, length: 4.6, vx: -5., vy: 0., id: y as u16, alert: Default::default(), kind: 1, indicator: None,
+                }).unwrap();
+            }
+            log.edges.commit(t, ());
+            log.tracks.commit(t, ());
+        }
+    }
+
+    fn known(memory: &Memory, time: f64) -> (Vec2, Rc<Roadside>) {
+        let side = memory.at(time)[1].clone().unwrap().0;
+        (Vec2::new(side.origin.east as f32, -side.origin.north as f32), side)
+    }
+
+    fn quantile(values: &mut [f32], part: f32) -> f32 {
+        values.sort_by(f32::total_cmp);
+        values[((values.len() - 1) as f32 * part) as usize]
+    }
+
+    /// The nearest distance from `p` to a line of `side`.
+    fn off(p: Vec2, shift: Vec2, side: &Roadside) -> f32 {
+        side.outline.lines.iter().flat_map(|l| l.windows(2)).map(|w| {
+            let (a, ab) = (w[0].at + shift, w[1].at - w[0].at);
+            p.distance(a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.))
+        }).fold(f32::INFINITY, f32::min)
+    }
+
+    /// How far the outline within `reach` moves with each scan, and how far
+    /// it is from the truth.
+    #[test]
+    fn a_noisy_hairpin_holds_still_and_true() {
+        let log = Hairpin { seed: 7 }.drive();
+        let mut memory = Memory::default();
+        let mut last: Option<(Vec2, Rc<Roadside>)> = None;
+        let (mut moved, mut wrong, mut scans) = (vec![], vec![], 0);
+        let mut t = 0.;
+        while t < log.duration {
+            memory.follow(&log, t);
+            t += 0.02;
+            if memory.shown[1].is_none() { continue; }
+            let (shift, side) = known(&memory, t);
+            if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.1, &side)) { continue; }
+            let car = pose_at(&log.poses, t).map(|p| Vec2::new(p.east as f32, -p.north as f32)).unwrap();
+            for p in side.outline.lines.iter().flatten().filter(|p| p.sure > 0.5 && (p.at + shift).distance(car) < 16.) {
+                let at = p.at + shift;
+                // The parked cars hide the kerb behind them.
+                let parked = at.x > 0. && (18. ..33.).contains(&at.y);
+                if !parked { wrong.push(land(at).abs()); }
+                if let Some((shift, last)) = last.as_ref().filter(|_| scans > 10) { moved.push(off(at, *shift, last)); }
+            }
+            scans += 1;
+            last = Some((shift, side));
+        }
+        assert!(scans > 80);
+        let [m, m95, m99, w, w95] = [quantile(&mut moved, 0.5), quantile(&mut moved, 0.95), quantile(&mut moved, 0.99), quantile(&mut wrong, 0.5), quantile(&mut wrong, 0.95)];
+        eprintln!("moves {:.1} cm a scan (95 %: {:.1}, 99 %: {:.1}), off by {:.1} cm (95 %: {:.1})", m * 100., m95 * 100., m99 * 100., w * 100., w95 * 100.);
+        assert!(m < 0.01 && m95 < 0.05 && m99 < 0.12);
+        assert!(w < 0.06 && w95 < 0.15);
+    }
+
+    #[test]
+    fn both_arms_make_one_island_with_a_wall_only_where_it_was_measured() {
+        let log = Hairpin { seed: 3 }.drive();
+        let mut memory = Memory::default();
+        memory.follow(&log, 13.5);
+        let (shift, side) = known(&memory, 13.5);
+        // One line runs down both sides of the island.
+        let inner = side.outline.lines.iter().find(|l| l.iter().any(|p| past(p.at + shift).abs() < 0.4 && p.at.y + shift.y < -4.)).unwrap();
+        let reaches = |x: f32| inner.iter().any(|p| ((p.at + shift) - Vec2::new(x, 8.)).length() < 0.6);
+        assert!(reaches(-HALF) && reaches(HALF));
+        assert!(inner.iter().all(|p| p.height < 0.25));
+        let wall: Vec<Lip> = side.outline.lines.iter().flatten().filter(|p| p.height > 0.25).copied().collect();
+        assert!(wall.iter().all(|p| (past(p.at + shift) - ROAD).abs() < 0.3 && p.at.x + shift.x < 0.));
+        let along = |lo: f32, hi: f32| wall.iter().filter(|p| (lo..hi).contains(&(p.at.y + shift.y))).map(|p| p.height).collect::<Vec<_>>();
+        let solid = along(2., 11.);
+        assert!(solid.len() > 14 && solid.iter().all(|h| (h - WALL_TOP).abs() < 0.12), "{solid:?}");
+        assert!(along(13., 16.).is_empty());
+    }
+
+    #[test]
+    fn playing_seeking_and_a_new_live_window_agree() {
+        let log = Hairpin { seed: 11 }.drive();
+        let mut played = Memory::default();
+        let mut t = 0.;
+        for at in [6.03, 9.5, 13.31, 17.9] {
+            while t < at {
+                played.follow(&log, t);
+                t += 0.05;
+            }
+            played.follow(&log, at);
+            let mut sought = Memory::default();
+            sought.follow(&log, at);
+            for (a, b) in played.at(at).into_iter().zip(sought.at(at)) {
+                assert_eq!(a.is_some(), b.is_some());
+                let (Some((a, u)), Some((b, v))) = (a, b) else { continue };
+                assert!(u == v && a.origin == b.origin && a.outline.lines == b.outline.lines && a.outline.known == b.outline.known);
+            }
+        }
+        // Nothing yet to come shows.
+        let mut early = Memory::default();
+        let mut cut = Hairpin { seed: 11 }.drive();
+        cut.poses.retain(|p| p.time <= 9.5);
+        early.follow(&cut, 9.5);
+        played.follow(&log, 9.5);
+        assert!(known(&early, 9.5).1.outline.lines == known(&played, 9.5).1.outline.lines);
+    }
+
+    #[test]
+    fn a_break_in_the_poses_forgets_and_a_stop_does_not() {
+        let mut log = Hairpin { seed: 5 }.drive();
+        let (last, end) = (*log.poses.last().unwrap(), log.duration);
+        for i in 1..=600 { log.poses.push(LocalPose { time: end + i as f64 * 0.1, ..last }); }
+        let mut memory = Memory::default();
+        memory.follow(&log, end + 0.1);
+        let before = known(&memory, end + 0.1).1;
+        memory.follow(&log, end + 60.);
+        assert!(Rc::ptr_eq(&before, &known(&memory, end + 60.).1));
+        log.poses.push(LocalPose { time: end + 60.1, gap: true, ..last });
+        memory.follow(&log, end + 60.1);
+        assert!(memory.at(end + 60.1)[1].is_none());
+    }
+
+    /// `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_RANGE=60..90`: how far the outline
+    /// within 16 m moves from scan to scan, what an update costs, and whether
+    /// a seek agrees with playing.
+    #[test]
+    #[ignore = "needs FSDVIZ_FSDLOG recording"]
+    fn roadside_of_a_recording() {
+        let mut builder = crate::log::LogBuilder::new();
+        for chunk in std::fs::read(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap().chunks(1 << 20) { builder.push(chunk); }
+        let log = builder.finish().unwrap();
+        let range = std::env::var("FSDVIZ_RANGE").unwrap();
+        let (mut t, end) = range.split_once("..").map(|(a, b)| (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap())).unwrap();
+        let mut memory = Memory::default();
+        let mut last: Option<(Vec2, Rc<Roadside>)> = None;
+        let (mut moved, mut cost) = (vec![], vec![]);
+        while t < end {
+            let start = std::time::Instant::now();
+            memory.follow(&log, t);
+            let ms = start.elapsed().as_secs_f32() * 1e3;
+            if let Some((new, _)) = memory.at(t)[1].clone().filter(|(n, _)| last.as_ref().is_none_or(|l| !Rc::ptr_eq(&l.1, n))) {
+                let at = |s: &Roadside| Vec2::new(s.origin.east as f32, -s.origin.north as f32);
+                if let Some((_, old)) = &last {
+                    cost.push(ms);
+                    let shift = at(&new) - at(old);
+                    moved.extend(new.outline.lines.iter().flatten().filter(|p| p.sure > 0.5 && p.at.length() < 16.).map(|p| off(p.at + shift, Vec2::ZERO, old)));
+                }
+                last = Some((Vec2::ZERO, new));
+            }
+            t += 0.02;
+        }
+        let mut sought = Memory::default();
+        sought.follow(&log, t);
+        memory.follow(&log, t);
+        assert!(known(&memory, t).1.outline.lines == known(&sought, t).1.outline.lines);
+        println!("{} updates: {:.1} ms, 95 % {:.1}", cost.len(), quantile(&mut cost, 0.5), quantile(&mut cost, 0.95));
+        println!("moves {:.1} cm, 90 % {:.1}, 95 % {:.1}, 99 % {:.1}", 100. * quantile(&mut moved, 0.5), 100. * quantile(&mut moved, 0.9), 100. * quantile(&mut moved, 0.95), 100. * quantile(&mut moved, 0.99));
+    }
+}

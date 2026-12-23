@@ -37,7 +37,7 @@ pub const SCALE: f64 = 3.0;
 /// turns, their static edges register best ~160 ms before MCU receipt.
 /// Only compensate when a local pose is available. Never delay traffic.
 pub const LAG: f64 = 0.16;
-pub(super) const SCAN_CLOSE: f64 = 0.1;
+pub(crate) const SCAN_CLOSE: f64 = 0.1;
 
 /// Anchors cached per channel (three channels stay under 7 MiB).
 pub const CACHED_ANCHORS: usize = 24;
