@@ -520,8 +520,9 @@ impl Laid {
                 let n = curve[i];
                 let d = parallel(&band.fit, &other.fit, r, &n)?;
                 if d.abs() < STEADY { return None; }
-                // Keep the edge nearest the driven path. When both ends
-                // agree on the displacement this corrects the whole band.
+                // Meet halfway. A whole displaced scan leaves the edge
+                // nearest the driven path where it is instead.
+                if d.abs() < NEXT { return Some(0.5 * d); }
                 let off = |p| band.track.locate(to_plane(&band.origin, p)).off;
                 let q = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
                 Some(if off(q) < off(n.p) { d } else { 0. })
@@ -533,18 +534,14 @@ impl Laid {
                 }
                 let past = [at - start, start + BAND - at];
                 let side = usize::from(past[1] < past[0]);
-                let d = if let [Some(a), Some(b)] = corrections {
-                    a + (b - a) * smoothstep(at, start, start + BAND)
-                } else if let Some(d) = corrections[side] {
-                    d * (1. - smoothstep(past[side], 0., EASE))
-                } else {
-                    let Some((other, r)) = sides[side].as_ref().filter(|_| past[side] < EASE) else { continue };
-                    let Some((d, _)) = other.fit.at(moved(r, n.p), turned(r, n.dir), PAIR) else {
-                        n.alpha *= smoothstep(past[side], 0.0, 2.0);
-                        continue;
-                    };
-                    d * smoothstep(-past[side], -EASE, EASE)
-                };
+                // Lean over along the whole band: faster would show as a bend.
+                let mut d: f64 = (0..2).filter_map(|s| Some(corrections[s]? * (1. - smoothstep(past[s], 0., BAND)))).sum();
+                if let Some((other, r)) = sides[side].as_ref().filter(|_| corrections[side].is_none() && past[side] < EASE) {
+                    match other.fit.at(moved(r, n.p), turned(r, n.dir), PAIR) {
+                        Some((near, _)) => d += near * smoothstep(-past[side], -EASE, EASE),
+                        None => n.alpha *= smoothstep(past[side], 0.0, 2.0),
+                    }
+                }
                 n.p = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
             }
             out
@@ -668,11 +665,16 @@ mod tests {
     /// 200 m at 13 m/s between two lines whose trace wanders by a few
     /// centimetres and stops short in every other scan.
     fn drive() -> Log {
+        drive_past(|_| 180)
+    }
+
+    /// The same with the left line where each scan puts it, in centimetres.
+    fn drive_past(left: impl Fn(i32) -> i16) -> Log {
         let scans = 78;
         let mut log = recording(&(0..scans).map(|i| f64::from(i) * 2.6).collect::<Vec<_>>());
         for i in 0..scans {
             // Now and then the right one reads as short dashes.
-            for (y, kind) in [(180, 12), (-180, if i % 5 == 0 { 11 } else { 12 })] {
+            for (y, kind) in [(left(i), 12), (-180, if i % 5 == 0 { 11 } else { 12 })] {
                 let start = log.points.points.len() as u32;
                 let n = if i % 2 == 0 { 150 } else { 60 };
                 for k in 0..n {
@@ -802,6 +804,21 @@ mod tests {
         // Beyond a kerb the line belongs to something else.
         channels(&mut log, |_| 2.5, -500.);
         assert!(width(&log) < 3.5, "{}", width(&log));
+    }
+
+    #[test]
+    fn a_line_seen_forty_centimetres_off_leans_over_gently() {
+        let log = drive_past(|scan| if scan < 32 { 180 } else { 220 });
+        let pose = at(&log, 6.);
+        let mut laid = Laid::default();
+        while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
+        let mut left: Vec<_> = ground(&laid, &pose).into_iter().filter(|s| s[1] > 0.).collect();
+        left.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let ends = [left[0][1], left[left.len() - 1][1]];
+        assert!((ends[0] - 1.8).abs() < 0.1 && (ends[1] - 2.2).abs() < 0.1, "{ends:?}");
+        for s in &left { assert!(((s[3] - s[1]) / (s[2] - s[0])).abs() < 0.09, "{s:?}"); }
+        // One line all along: pieces that overlap agree.
+        for w in left.windows(2) { assert!((w[1][1] - w[0][1]).abs() < 0.12, "{w:?}"); }
     }
 
     #[test]

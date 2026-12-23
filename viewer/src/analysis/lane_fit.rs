@@ -532,9 +532,9 @@ fn finish(line: &[Sample], sources: usize) -> Option<Curve> {
     let length = (n - 1) as f64 * STEP;
     let seen: f64 = line.iter().map(|s| s.seen).sum::<f64>() / n as f64;
     // Each scan may trace only a part of a stop line: three that saw any of
-    // it settle the matter. A stray fragment is short and seen once.
+    // it settle the matter. What only one of several saw isn't there.
     let scans = line.iter().fold(0, |by, s| by | s.by).count_ones();
-    if length < 2.0 || (scans < 2 && sources > 2 && length < 12.0) || (scans < 3 && seen < 0.55 - 0.04 * length.min(10.0)) {
+    if length < 2.0 || (scans < 2 && sources > 2) || (scans < 3 && seen < 0.55 - 0.04 * length.min(10.0)) {
         return None;
     }
     let raw: Vec<[f64; 2]> = line.iter().map(|s| s.p).collect();
@@ -814,6 +814,10 @@ mod tests {
         let curves = fit(sources(vec![newest.clone(), main(1.85), main(1.75), main(1.8)]));
         assert_eq!(curves.len(), 1);
         assert!(curves[0].iter().all(|n| (n.p[0] - 1.8).abs() < 0.06));
+        // However long, one scan of several is not enough.
+        let far = polyline(&(0..40).map(|i| [-6.0, -20.0 - i as f64 * 0.5]).collect::<Vec<_>>(), SOLID);
+        let curves = fit(sources(vec![[main(1.8), far].concat(), main(1.85), main(1.75), main(1.8)]));
+        assert_eq!(curves.len(), 1);
         // A second observation keeps a short line, such as a stop line.
         let curves = fit(sources(vec![newest.clone(), newest, main(1.85), main(1.75)]));
         assert!(curves.iter().any(|c| c.iter().all(|n| (n.p[1] + 9.0).abs() < 0.01)));
