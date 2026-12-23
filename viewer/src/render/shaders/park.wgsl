@@ -28,6 +28,8 @@ const CHIP: f32 = 5.;
 const DOT: f32 = 6.;
 const CASING: f32 = 7.;
 const STROKE: f32 = 8.;
+// Chips have their full size from this many CSS pixels per metre.
+const CHIP_FULL: f32 = 32.;
 
 @vertex
 fn vs_park(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) shape: vec4f, @location(3) screen: vec2f) -> ParkOut {
@@ -35,8 +37,12 @@ fn vs_park(@location(0) position: vec3f, @location(1) color: vec4f, @location(2)
     var clip = frame.view_proj * vec4f(position, 1.0);
     let style = round(shape.z);
     if (style == CHIP || style == STROKE) {
+        // CSS pixels per metre at the anchor. Zoomed out, the chip shrinks
+        // with the car instead of covering it.
+        let row = vec3f(frame.view_proj[0].y, frame.view_proj[1].y, frame.view_proj[2].y);
+        let scale = min(length(row) / (max(clip.w, 0.01) * park.clock.w * CHIP_FULL), 1.);
         // Behind the camera: off screen. Else in front of everything.
-        clip = select(vec4f(clip.xy + screen * park.clock.zw * clip.w, 0., clip.w), vec4f(2., 2., 2., 1.), clip.w <= 0.);
+        clip = select(vec4f(clip.xy + screen * scale * park.clock.zw * clip.w, 0., clip.w), vec4f(2., 2., 2., 1.), clip.w <= 0.);
     }
     out.clip = clip;
     out.color = color;
