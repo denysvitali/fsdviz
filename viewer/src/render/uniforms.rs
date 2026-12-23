@@ -140,8 +140,8 @@ impl FrameUniform {
     }
 }
 
-/// Per-instance vertex data (locations 3–8): model matrix columns and a
-/// paint colour (alpha 0 = keep the material's own).
+/// `Instance` in scene.wgsl (group 2): model matrix columns and a paint
+/// colour (alpha 0 = keep the material's own).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Instance {
@@ -155,13 +155,15 @@ pub struct Instance {
     /// enables blending with estimated lines on the surface paint tile.
     /// Speed signs carry up to three digits and their count.
     pub lamps: [u8; 4],
+    /// Uniform array elements are multiples of 16 bytes.
+    pub pad: [u32; 3],
 }
 
 impl Instance {
     pub const SIZE: u64 = std::mem::size_of::<Instance>() as u64;
 
     pub fn new(model: Mat4) -> Instance {
-        Instance { model: model.to_cols_array_2d(), tint: [0.0; 4], lamps: [0; 4] }
+        Instance { model: model.to_cols_array_2d(), tint: [0.0; 4], lamps: [0; 4], pad: [0; 3] }
     }
 
     /// Rear lamp bits in `lamps[3]`. BRAKE alone reads above 0.5 in the
@@ -224,7 +226,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 21 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
-        assert_eq!(Instance::SIZE, 84);
+        assert_eq!(Instance::SIZE, 96);
         assert_eq!(std::mem::offset_of!(Instance, lamps), 80);
         let car = Instance::new(Mat4::IDENTITY);
         assert_eq!(car.with_lamps([true, false], true, false).lamps, [255, 0, 255, 0]);

@@ -2,7 +2,8 @@
 //! an instance buffer, so one model draws any number of copies (traffic
 //! pools) with one draw per part. On WebGL every vertex buffer change costs
 //! about four calls per attribute, so parts share buffers and [`Bound`]
-//! skips what the previous draw left bound.
+//! skips what the previous draw left bound. Instances are a uniform array
+//! indexed by the shader: moving on to other copies sets no attributes.
 use crate::render::glb::{ModelData, Part};
 use crate::render::material::MaterialParams;
 use crate::render::texture::{self, MipGen};
@@ -19,6 +20,8 @@ pub struct Resources {
     /// The frame uniform alone: the shadow pass can't bind the map it writes.
     pub uniform_layout: wgpu::BindGroupLayout,
     pub material_layout: wgpu::BindGroupLayout,
+    /// A [`WINDOW`] of a model's instances.
+    pub instance_layout: wgpu::BindGroupLayout,
     pub glyphs: wgpu::TextureView,
     sampler: wgpu::Sampler,
     white_srgb: wgpu::TextureView,
@@ -122,6 +125,13 @@ impl Resources {
                 },
             ],
         });
+        let instance_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("instances"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
+                ..uniform_entry(INSTANCES, wgpu::ShaderStages::VERTEX)
+            }],
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -136,6 +146,7 @@ impl Resources {
             frame_layout,
             uniform_layout,
             material_layout,
+            instance_layout,
             glyphs: texture::pixels(device, queue, 13 * 16, 24, &super::layers::signs::glyph_atlas(), wgpu::TextureFormat::R8Unorm),
             sampler,
             white_srgb: texture::solid(device, queue, [255; 4], wgpu::TextureFormat::Rgba8UnormSrgb),
@@ -166,11 +177,20 @@ struct Streams {
     index_format: wgpu::IndexFormat,
 }
 
+/// Instances a draw can reach: `array<Instance, 160>` in scene.wgsl. Fits
+/// WebGL2's 16 KiB uniform blocks and starts on its 256 byte alignment.
+const WINDOW: u32 = 160;
+const WINDOW_BYTES: u64 = WINDOW as u64 * Instance::SIZE;
+
+/// Their binding in group 2 (scene.wgsl).
+const INSTANCES: u32 = 2;
+
 /// What a pass has bound for model draws. Start a new one after anything
-/// else set buffers or group 1.
+/// else set buffers or groups 1 and 2.
 #[derive(Default)]
 pub struct Bound {
     stream: Option<(*const GpuModel, usize)>,
+    /// The model and its [`WINDOW`].
     instances: Option<(*const GpuModel, u32)>,
     material: Option<(*const GpuModel, usize)>,
 }
@@ -193,7 +213,7 @@ pub struct GpuModel {
     /// Full-detail copies come first in each traffic joint's instance range.
     pub(super) near: u32,
     instances: Vec<Instance>,
-    instance_buffer: Option<wgpu::Buffer>,
+    instance_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     uploaded: bool,
 }
 
@@ -315,35 +335,42 @@ impl GpuModel {
     }
 
     /// Writes changed instances, growing the buffer by powers of two.
-    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub fn sync(&mut self, device: &wgpu::Device, res: &Resources) {
         if self.uploaded || self.instances.is_empty() {
             return;
         }
         let bytes: &[u8] = bytemuck::cast_slice(&self.instances);
         let needed = bytes.len() as u64;
-        if self.instance_buffer.as_ref().is_none_or(|b| b.size() < needed) {
-            self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        if self.instance_buffer.as_ref().is_none_or(|(b, _)| b.size() < needed) {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instances"),
-                size: needed.next_power_of_two().max(Instance::SIZE * 4),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                // Whole windows: the last one is bound at full size too.
+                size: needed.div_ceil(WINDOW_BYTES).next_power_of_two() * WINDOW_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
+            });
+            let window = wgpu::BufferBinding { buffer: &buffer, offset: 0, size: wgpu::BufferSize::new(WINDOW_BYTES) };
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("instances"),
+                layout: &res.instance_layout,
+                entries: &[wgpu::BindGroupEntry { binding: INSTANCES, resource: wgpu::BindingResource::Buffer(window) }],
+            });
+            self.instance_buffer = Some((buffer, group));
         }
-        if let Some(buffer) = &self.instance_buffer {
-            queue.write_buffer(buffer, 0, bytes);
+        if let Some((buffer, _)) = &self.instance_buffer {
+            res.queue.write_buffer(buffer, 0, bytes);
         }
         self.uploaded = true;
     }
 
-    /// Draws instances `range` of a part. WebGL2 has no base instance, so
-    /// the instance buffer is offset instead.
+    /// Draws instances `range` of a part.
     pub fn draw_part(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, part: &GpuPart, range: Range<u32>) {
         let mut draw = |range: Range<u32>, indices: Range<u32>| {
-            if !self.bind(pass, bound, part, &range, false) { return; }
+            if range.is_empty() { return; }
             if bound.material.replace((self, part.material)) != Some((self, part.material)) {
                 pass.set_bind_group(1, &self.materials[part.material].bind_group, &[]);
             }
-            pass.draw_indexed(indices, 0, 0..range.len() as u32);
+            self.draw_windows(pass, bound, part, range, indices, false);
         };
         if let Some(far) = &part.far {
             let split = self.part_range(part).start.saturating_add(self.near).clamp(range.start, range.end);
@@ -360,16 +387,12 @@ impl GpuModel {
         let casters = self.parts.iter().filter(|p| self.materials[p.material].params.casts_shadow);
         // The traffic silhouette is shared by all distances in the sun pass.
         for (part, indices) in merge(casters, |p| (p.stream, p.joint), |p| p.far.as_ref().unwrap_or(&p.indices).clone()) {
-            let range = self.part_range(part);
-            if self.bind(pass, bound, part, &range, true) {
-                pass.draw_indexed(indices, 0, 0..range.len() as u32);
-            }
+            self.draw_windows(pass, bound, part, self.part_range(part), indices, true);
         }
     }
 
-    /// Whether there is anything to draw.
-    fn bind(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, part: &GpuPart, range: &Range<u32>, shadow: bool) -> bool {
-        let Some(instances) = self.instance_buffer.as_ref().filter(|_| !range.is_empty()) else { return false };
+    fn draw_windows(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, part: &GpuPart, range: Range<u32>, indices: Range<u32>, shadow: bool) {
+        let Some((_, instances)) = self.instance_buffer.as_ref().filter(|_| !range.is_empty()) else { return };
         if bound.stream.replace((self, part.stream)) != Some((self, part.stream)) {
             let s = &self.streams[part.stream];
             pass.set_vertex_buffer(0, s.positions.slice(..));
@@ -379,12 +402,21 @@ impl GpuModel {
             }
             pass.set_index_buffer(s.indices.slice(..), s.index_format);
         }
-        if bound.instances.replace((self, range.start)) != Some((self, range.start)) {
-            let offset = u64::from(range.start) * Instance::SIZE;
-            pass.set_vertex_buffer(if shadow { 1 } else { 3 }, instances.slice(offset..));
+        for (window, copies) in windows(range) {
+            if bound.instances.replace((self, window)) != Some((self, window)) {
+                pass.set_bind_group(2, instances, &[window * WINDOW_BYTES as u32]);
+            }
+            pass.draw_indexed(indices.clone(), 0, copies);
         }
-        true
     }
+}
+
+/// Splits instances into windows, each with its range counted from there.
+fn windows(range: Range<u32>) -> impl Iterator<Item = (u32, Range<u32>)> {
+    (range.start / WINDOW..range.end.div_ceil(WINDOW)).map(move |window| {
+        let first = window * WINDOW;
+        (window, range.start.max(first) - first..range.end.min(first + WINDOW) - first)
+    })
 }
 
 /// Joins neighbours with the same key and adjoining ranges.
@@ -499,30 +531,20 @@ fn upload_parts(up: &Uploader, meshes: &[&Part<'_>]) -> (Vec<Streams>, Vec<GpuPa
     (streams, parts)
 }
 
-/// Vertex layouts (scene.wgsl `VertexIn`): positions, normals, UVs, instances.
-pub const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Unorm8x4
-];
+/// Vertex layouts (scene.wgsl `VertexIn`): positions, normals, UVs.
 pub const POSITION_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
 pub const NORMAL_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Snorm8x4];
 pub const UV_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Float32x2];
 
 pub fn vertex_layouts(shadow: bool) -> Vec<Option<wgpu::VertexBufferLayout<'static>>> {
-    let layout = |stride: u64, step_mode, attributes: &'static [wgpu::VertexAttribute]| {
-        Some(wgpu::VertexBufferLayout { array_stride: stride, step_mode, attributes })
+    let layout = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| {
+        Some(wgpu::VertexBufferLayout { array_stride: stride, step_mode: wgpu::VertexStepMode::Vertex, attributes })
     };
-    let position = layout(12, wgpu::VertexStepMode::Vertex, &POSITION_ATTRIBUTES);
-    let instance = layout(Instance::SIZE, wgpu::VertexStepMode::Instance, &INSTANCE_ATTRIBUTES);
-    if shadow {
-        vec![position, instance]
-    } else {
-        vec![
-            position,
-            layout(4, wgpu::VertexStepMode::Vertex, &NORMAL_ATTRIBUTES),
-            layout(8, wgpu::VertexStepMode::Vertex, &UV_ATTRIBUTES),
-            instance,
-        ]
+    let mut layouts = vec![layout(12, &POSITION_ATTRIBUTES)];
+    if !shadow {
+        layouts.extend([layout(4, &NORMAL_ATTRIBUTES), layout(8, &UV_ATTRIBUTES)]);
     }
+    layouts
 }
 
 #[cfg(test)]
@@ -535,6 +557,16 @@ mod tests {
         assert_eq!(share(&[65_000, 535, 1]), [(0, 0), (0, 65_000), (1, 0)]);
         assert_eq!(share(&[5, 90_000, 5]), [(0, 0), (1, 0), (2, 0)]);
         assert!(share(&[]).is_empty());
+    }
+
+    #[test]
+    fn windows_cover_every_instance_once() {
+        assert_eq!(windows(3..9).collect::<Vec<_>>(), [(0, 3..9)]);
+        assert_eq!(windows(150..330).collect::<Vec<_>>(), [(0, 150..160), (1, 0..160), (2, 0..10)]);
+        assert_eq!(windows(160..320).collect::<Vec<_>>(), [(1, 0..160)]);
+        assert!(include_str!("shaders/scene.wgsl").contains(&format!("array<Instance, {WINDOW}>")));
+        // WebGL2's guaranteed limits.
+        assert!(WINDOW_BYTES <= 16 << 10 && WINDOW_BYTES.is_multiple_of(256));
     }
 
     #[test]

@@ -63,16 +63,25 @@ struct Material {
 
 const PI: f32 = 3.14159265;
 
+struct Instance {
+    model: mat4x4f,
+    tint: vec4f,
+    lamps: u32, // four bytes, 0..1 each
+}
+
+// The copies of a model (render/model.rs). Bindings 0 and 1 are aerial.wgsl's.
+@group(2) @binding(2) var<uniform> instances: array<Instance, 160>;
+
+fn instance_lamps(i: u32) -> vec4f {
+    let lamps = instances[i].lamps;
+    return vec4f((vec4u(lamps) >> vec4u(0u, 8u, 16u, 24u)) & vec4u(255u)) / 255.;
+}
+
 struct VertexIn {
     @location(0) position: vec3f,
     @location(1) normal: vec4f,
     @location(2) uv: vec2f,
-    @location(3) m0: vec4f,
-    @location(4) m1: vec4f,
-    @location(5) m2: vec4f,
-    @location(6) m3: vec4f,
-    @location(7) tint: vec4f,
-    @location(8) lamps: vec4f,
+    @builtin(instance_index) instance: u32,
 }
 
 struct VertexOut {
@@ -91,20 +100,20 @@ fn vs_main(v: VertexIn) -> VertexOut {
 }
 
 fn model_vertex(v: VertexIn) -> VertexOut {
-    let model = mat4x4f(v.m0, v.m1, v.m2, v.m3);
+    let model = instances[v.instance].model;
     let world = model * vec4f(v.position, 1.0);
     // Inverse transpose of rotation × scale without an inverse: divide by
     // the squared column lengths (instances never shear).
-    let inv_scale2 = vec3f(1.0 / dot(v.m0.xyz, v.m0.xyz), 1.0 / dot(v.m1.xyz, v.m1.xyz), 1.0 / dot(v.m2.xyz, v.m2.xyz));
-    let normal = mat3x3f(v.m0.xyz, v.m1.xyz, v.m2.xyz) * (v.normal.xyz * inv_scale2);
+    let inv_scale2 = vec3f(1.0 / dot(model[0].xyz, model[0].xyz), 1.0 / dot(model[1].xyz, model[1].xyz), 1.0 / dot(model[2].xyz, model[2].xyz));
+    let normal = mat3x3f(model[0].xyz, model[1].xyz, model[2].xyz) * (v.normal.xyz * inv_scale2);
     var out: VertexOut;
     out.clip = frame.view_proj * world;
     out.world = world.xyz;
     out.normal = normal;
     out.uv = v.uv;
-    out.tint = v.tint;
+    out.tint = instances[v.instance].tint;
     out.local = v.position;
-    out.lamps = v.lamps;
+    out.lamps = instance_lamps(v.instance);
     return out;
 }
 
@@ -997,10 +1006,12 @@ struct Footprint {
 
 @vertex
 fn vs_footprint(v: VertexIn) -> Footprint {
-    let p = v.m3.xyz + v.position.x * v.m0.xyz + v.position.z * v.m2.xyz;
-    let span_x = v.m0.xz * (2. * abs(v.position.x));
-    let span_z = v.m2.xz * (2. * abs(v.position.z));
-    let height = min(1.42, v.m1.y * 0.54);
+    let model = instances[v.instance].model;
+    let lamps = instance_lamps(v.instance);
+    let p = model[3].xyz + v.position.x * model[0].xyz + v.position.z * model[2].xyz;
+    let span_x = model[0].xz * (2. * abs(v.position.x));
+    let span_z = model[2].xz * (2. * abs(v.position.z));
+    let height = min(1.42, model[1].y * 0.54);
     let offset = -frame.to_sun.xz * (height / max(frame.to_sun.y, 0.3));
     let delta = vec2f(dot(offset, span_x), dot(offset, span_z)) / max(vec2f(0.01), vec2f(dot(span_x, span_x), dot(span_z, span_z)));
     // Limit the offset to the baked overscan minus the penumbra. Even
@@ -1009,8 +1020,8 @@ fn vs_footprint(v: VertexIn) -> Footprint {
     let projected = v.uv - clamp(delta, -limit, limit);
     let fog = haze(p);
     let shade = finish(mix(vec3f(0.0044, 0.0060, 0.0123), air(p), fog));
-    let glow = select(0., v.lamps.z * (1. - fog), frame.zenith.w > 0.);
-    return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., v.lamps.w > 0.));
+    let glow = select(0., lamps.z * (1. - fog), frame.zenith.w > 0.);
+    return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.));
 }
 
 @fragment
@@ -1340,19 +1351,16 @@ fn fs_body_glass(in: VertexOut, @builtin(front_facing) front: bool) -> BodyPixel
 // Depth-only pass from the sun: positions and instances only.
 struct ShadowIn {
     @location(0) position: vec3f,
-    @location(3) m0: vec4f,
-    @location(4) m1: vec4f,
-    @location(5) m2: vec4f,
-    @location(6) m3: vec4f,
-    @location(7) tint: vec4f,
+    @builtin(instance_index) instance: u32,
 }
 
 @vertex
 fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4f {
-    let model = mat4x4f(v.m0, v.m1, v.m2, v.m3);
+    let model = instances[v.instance].model;
+    let tint = instances[v.instance].tint;
     // Shorten just the projected shadow as a roadside strip fades.
     let p = model * vec4f(v.position, 1.0);
-    let height = select(1., v.tint.a, v.tint.a > 0.);
+    let height = select(1., tint.a, tint.a > 0.);
     return frame.shadow * vec4f(p.x, p.y * height, p.zw);
 }
 

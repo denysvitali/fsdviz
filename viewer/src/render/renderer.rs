@@ -47,8 +47,9 @@ pub const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm
 /// than instanced models (render/layers/env*: sky, terrain, buildings).
 /// The renderer calls it inside its passes with group 0 bound: the frame uniform,
 /// shadow map and sampler (`Resources::frame_layout`), or in the shadow
-/// pass the uniform alone (`Resources::uniform_layout`). Layers bind
-/// group 1 and up themselves and leave group 0 alone.
+/// pass the uniform alone (`Resources::uniform_layout`). Layers set their
+/// pipeline and group 1 and up themselves. They must leave group 0 alone:
+/// nothing restores it, as binding it again costs 16 WebGL calls.
 pub trait Painter {
     /// Select geometry against the final camera and sun for this frame.
     fn cull(&mut self, _frame: &FrameUniform) {}
@@ -123,7 +124,7 @@ impl Pipelines {
         let device = &gpu.device;
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
-            bind_group_layouts: &[Some(&res.frame_layout), Some(&res.material_layout)],
+            bind_group_layouts: &[Some(&res.frame_layout), Some(&res.material_layout), Some(&res.instance_layout)],
             immediate_size: 0,
         });
         let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
@@ -206,7 +207,8 @@ impl Pipelines {
         });
         let uniform_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("shadow"),
-            bind_group_layouts: &[Some(&res.uniform_layout)],
+            // Group 1 is the material's.
+            bind_group_layouts: &[Some(&res.uniform_layout), None, Some(&res.instance_layout)],
             immediate_size: 0,
         });
         let studio_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1137,7 +1139,7 @@ impl Renderer {
             uniform.zenith[3] = 2.; // studio backdrop
         }
         for m in &mut self.models {
-            m.sync(&self.gpu.device, &self.gpu.queue);
+            m.sync(&self.gpu.device, &self.res);
         }
         let Some(frame) = self.gpu.frame() else {
             self.dirty = true;
@@ -1193,8 +1195,6 @@ impl Renderer {
             }
             for painter in &self.painters {
                 painter.borrow().shadow(&mut pass);
-                pass.set_pipeline(&self.pipelines.shadow);
-                pass.set_bind_group(0, &self.shadow_group, &[]);
             }
         }
 
@@ -1332,13 +1332,11 @@ impl Renderer {
         let painters: Vec<_> = self.painters.iter().filter(|_| !parked).map(|p| p.borrow()).collect();
         for painter in &painters {
             painter.opaque(&mut pass);
-            pass.set_bind_group(0, &self.frame_group, &[]);
         }
         // The sky after opaque geometry: depth rejects it under the scene.
         let mut drawn = false;
         for painter in &painters {
             drawn |= painter.sky(&mut pass);
-            pass.set_bind_group(0, &self.frame_group, &[]);
         }
         if let Some(studio) = &targets.studio {
             pass.set_pipeline(&self.pipelines.studio);
@@ -1350,7 +1348,6 @@ impl Renderer {
         }
         for painter in &painters {
             painter.ground(&mut pass);
-            pass.set_bind_group(0, &self.frame_group, &[]);
         }
         // Resolve the cached silhouette over the real scene colour and
         // test against its depth before the remaining transparent layers.
@@ -1360,14 +1357,12 @@ impl Renderer {
         }
         for painter in &painters {
             painter.blend(&mut pass);
-            pass.set_bind_group(0, &self.frame_group, &[]);
         }
         drop(painters);
         #[cfg(feature = "native")]
         if _warm {
             for painter in &self.painters {
                 painter.borrow_mut().warm(&mut pass);
-                pass.set_bind_group(0, &self.frame_group, &[]);
             }
         }
         let mut current = None;
@@ -1379,7 +1374,6 @@ impl Renderer {
             let m = &self.models[draw.model];
             m.draw_part(&mut pass, &mut bound, &m.parts[draw.part], draw.instances);
         }
-        pass.set_bind_group(0, &self.frame_group, &[]);
         for painter in self.painters.iter().filter(|_| !parked) {
             painter.borrow().overlay(&mut pass);
         }
