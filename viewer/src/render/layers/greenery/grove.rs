@@ -1,8 +1,13 @@
 //! The chunks of vegetation around the car: planted a few per frame,
 //! nearest first, then placed in the scene by the map's registration.
-use super::plant::{plant, spot, Photo, Piece, Plant, Site, CELLS, CHUNK_ZOOM};
+use super::plant::{plant, spot, Fate, Photo, Piece, Plant, Root, Site, CELLS, CHUNK_ZOOM};
 use crate::analysis::geo::GeoFrame;
-use crate::render::layers::aerial::{frontage::{over_parking, Frontage, PullIn}, RoadMask};
+use crate::analysis::open_road::{agreed, OpenRoad, TRUSTED};
+use crate::analysis::pose::PoseSample;
+use crate::analysis::route::local_position;
+use crate::log::Log;
+use crate::render::layers::aerial::{distance, frontage::{over_parking, PullIn}};
+use crate::render::layers::env_mesh::to_world;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::{seen::beyond, StreetMap};
 use crate::scenery::{details::{Fence, Nearby}, snap::Luma, tile, TileId};
@@ -19,8 +24,13 @@ const PER_FRAME: usize = 2;
 /// A recorded rail replaces mapped barriers this near. The map often puts
 /// one rail a few metres off.
 const SAME: [f32; 2] = [2.5, 5.];
-/// The recorded road is only known this close.
-const RECORDED: f32 = 75.;
+/// Metres within which a recorded rail counts.
+const RAILS: f32 = 150.;
+/// Half the width the car itself sweeps, and its ends about the rear axle.
+const SWEPT: f32 = 1.2;
+const LENGTH: [f32; 2] = [-3.9, 1.2];
+/// Seconds to grow in or go.
+const EASE: f64 = 0.7;
 
 /// A tile of distances (street_map/seen.rs) and its placement.
 pub type Laid<'a> = (&'a [u8], [f32; 4]);
@@ -35,6 +45,21 @@ struct Chunk {
     checked: bool,
 }
 
+/// What the grove is checked against.
+pub struct Look<'a> {
+    pub log: &'a Log,
+    pub pose: &'a PoseSample,
+    pub time: f64,
+    /// Time stands still: show the result, not the way there.
+    pub paused: bool,
+    /// Only while the map draws them.
+    pub streets: Option<&'a StreetMap>,
+    /// A recording's own pavement. It holds still and reaches far ahead,
+    /// so what it covers goes while it is small.
+    pub laid: Option<Laid<'a>>,
+    pub rails: &'a [Vec2],
+}
+
 #[derive(Default)]
 pub struct Grove {
     chunks: Vec<Chunk>,
@@ -43,10 +68,12 @@ pub struct Grove {
     /// A photo changed a chunk since the last [`Self::tend`]. It can arrive
     /// long after the map, while the replay is paused.
     pub news: bool,
-    /// The recorded street, its kerbs and any blended shoulder, in metres.
-    /// None hides everything.
-    pub road: Option<(RoadMask, Frontage, f32)>,
+    /// How much of the vegetation shows, 0..1, by the map's registration.
+    pub presence: f32,
     pub pull_in: PullIn,
+    open: OpenRoad,
+    /// Something new near the car missed the last scans.
+    recount: bool,
     #[cfg(any(target_arch = "wasm32", feature = "native"))]
     pub banks: Vec<crate::render::layers::barriers::verge::Bank>,
     time: f64,
@@ -88,7 +115,7 @@ impl Grove {
             let photo = old.map(|i| self.chunks[i].photo).unwrap_or_default();
             // A photo can arrive after planting. Leave room for its mask
             // without walking the entire map or generating unseen woodland.
-            let (mut plants, pieces) = if photo_only && photo.green == [0; CELLS] {
+            let (mut plants, mut pieces) = if photo_only && photo.green == [0; CELLS] {
                 (vec![], vec![])
             } else {
                 if planted == budget { return true; }
@@ -97,15 +124,15 @@ impl Grove {
                 if photo_only { plants.retain(|p| p.seen); }
                 (plants, pieces)
             };
-            let fresh = |plants, pieces| Chunk { id, plants, pieces, photo, stale: false, checked: false };
+            self.recount |= distance(lat, lon, id) < f64::from(TRUSTED);
             match old {
                 Some(i) => {
-                    for p in &mut plants {
-                        p.gone = self.chunks[i].plants.iter().any(|q| q.gone && q.at == p.at);
-                    }
-                    self.chunks[i] = fresh(plants, pieces);
+                    let c = &mut self.chunks[i];
+                    renew(&c.plants, &mut plants, |a, b| a.at == b.at, |p| &mut p.root);
+                    renew(&c.pieces, &mut pieces, |a, b| a.a == b.a && a.b == b.b, |p| &mut p.root);
+                    (c.plants, c.pieces, c.stale) = (plants, pieces, false);
                 }
-                None => self.chunks.push(fresh(plants, pieces)),
+                None => self.chunks.push(Chunk { id, plants, pieces, photo, stale: false, checked: false }),
             }
         }
         false
@@ -148,70 +175,115 @@ impl Grove {
         }
     }
 
-    /// Hides what stands on the recorded or the drawn road. It stays
-    /// hidden until a seek: the kerb estimate moves with the traffic.
-    /// `laid` is the recording's own pavement and its placement. It holds
-    /// still and reaches far ahead, so what it covers goes while it is small.
-    fn clear(&mut self, geo: &GeoFrame, (streets, laid): (Option<&StreetMap>, Option<Laid>), rails: &[Vec2], time: f64) {
-        let jumped = !(0.0..=2.).contains(&(time - self.time));
-        let playing = !jumped && time != self.time;
-        self.time = time;
+    /// Clears what stands on the road, for good. The map and a recording's
+    /// pavement hold still. Live scans don't, so they have to agree.
+    fn clear(&mut self, geo: &GeoFrame, look: &Look) {
+        let dt = look.time - self.time;
+        let jumped = !(0.0..=2.).contains(&dt);
+        self.time = look.time;
         self.share = (self.share + 1) % SHARES;
-        if jumped {
-            for c in &mut self.chunks {
-                c.plants.iter_mut().for_each(|p| p.gone = false);
-                c.pieces.iter_mut().for_each(|p| p.gone = false);
-            }
+        if std::mem::take(&mut self.recount) || jumped {
+            self.open.restart();
+            self.chunks.iter_mut().flat_map(Chunk::roots).for_each(|r| if jumped { *r = Root::default() } else { r.votes = 0 });
         }
-        let Some((mask, frontage, shoulder)) = &self.road else { return };
-        let rows = streets.map(|s| (s, s.placement(geo)));
-        let clear = |p: Vec2, gap: f32| {
-            let recorded = match laid {
-                Some((pixels, placement)) => beyond(pixels, placement, p.to_array()).is_some_and(|d| d < gap),
-                None => p.length() < RECORDED && mask.points.len() > 1 && mask.past_kerb(p.x, p.y, frontage) < f64::from(gap),
-            };
-            recorded || over_parking(self.pull_in, p, gap) || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
+        let rows = look.streets.map(|s| (s, s.placement(geo)));
+        let covered = |p: Vec2, gap: f32| {
+            let recorded = look.laid.and_then(|(pixels, placement)| beyond(pixels, placement, p.to_array())).is_some_and(|d| d < gap);
+            recorded || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
+                || p.x.abs() < SWEPT && (LENGTH[0]..LENGTH[1]).contains(&p.y)
         };
+        let gap = |p: &Plant| (p.radius * 0.6 + 0.5).min(1.6);
+        if look.laid.is_none() {
+            let (chunks, pull_in) = (&mut self.chunks, self.pull_in);
+            self.open.each(look.log, look.time, |scan| {
+                let vote = |root: &mut Root, p: Vec2, gap: f32| {
+                    if root.fate != Fate::Stands || p.length() > TRUSTED { return; }
+                    let (e, n) = to_world(look.pose, p.x.into(), p.y.into());
+                    let open = over_parking(pull_in, p, gap).then_some(true).or_else(|| scan.at([e, n]));
+                    if open.is_some_and(|open| agreed(&mut root.votes, open)) { root.fate = Fate::Cleared; }
+                };
+                for c in chunks.iter_mut() {
+                    let model = geo.enu_to_scene(c.id.ancestor(14).center());
+                    if place(&model, c.middle()).length() > TRUSTED + c.id.width_m() as f32 { continue; }
+                    for p in &mut c.plants { let gap = gap(p); vote(&mut p.root, place(&model, p.at), gap); }
+                    for p in &mut c.pieces { vote(&mut p.root, place(&model, (p.a + p.b) * 0.5), 0.3); }
+                }
+            });
+        }
+        let step = if jumped || look.paused { 1. } else { (dt / EASE) as f32 };
         for c in &mut self.chunks {
             // By place: the order changes as the car moves.
             let due = (c.id.x + c.id.y) as usize % SHARES == self.share;
-            if playing && !due && std::mem::replace(&mut c.checked, true) { continue; }
-            c.checked = true;
-            let model = geo.enu_to_scene(c.id.ancestor(14).center());
-            for p in c.plants.iter_mut().filter(|p| !p.gone) {
-                let gap = (p.radius * 0.6 + 0.5).min(1.6).max(*shoulder);
-                p.gone = clear(place(&model, p.at), gap);
+            let first = !std::mem::replace(&mut c.checked, true);
+            if due || first || jumped || look.paused {
+                let model = geo.enu_to_scene(c.id.ancestor(14).center());
+                for p in c.plants.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
+                    if covered(place(&model, p.at), gap(p)) { p.root.fate = Fate::Cleared; }
+                }
+                for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
+                    let (at, rail) = (place(&model, (p.a + p.b) * 0.5), p.kind == Fence::GuardRail);
+                    if covered(at, if rail { -0.4 } else { 0.3 }) || recorded(at, rail, look.rails) { p.root.fate = Fate::Cleared; }
+                }
             }
-            for p in c.pieces.iter_mut().filter(|p| !p.gone) {
-                let (at, rail) = (place(&model, (p.a + p.b) * 0.5), p.kind == Fence::GuardRail);
-                p.gone = clear(at, if rail { -0.4 } else { 0.3 }) || recorded(at, rail, rails);
+            // A new chunk is far away, where nothing has grown yet.
+            let step = if first { 1. } else { step };
+            for root in c.roots() {
+                let to = if root.fate == Fate::Stands { step } else { -step };
+                root.shown = (root.shown + to).clamp(0., 1.);
             }
         }
     }
 
-    /// Visits the standing plants and pieces in the scene, chunks nearest
-    /// first. `streets` only while the map draws them.
-    pub fn visit(
-        &mut self, geo: &GeoFrame, (streets, laid): (Option<&StreetMap>, Option<Laid>), rails: &[Vec2], time: f64,
-        mut plants: impl FnMut(Vec2, &Plant), mut pieces: impl FnMut(Vec2, Vec2, &Piece),
-    ) {
-        self.clear(geo, (streets, laid), rails, time);
+    /// Visits what shows of the plants and pieces in the scene, chunks
+    /// nearest first, with how much of each.
+    pub fn visit(&mut self, geo: &GeoFrame, look: &Look, mut plants: impl FnMut(Vec2, &Plant, f32), mut pieces: impl FnMut(Vec2, Vec2, &Piece, f32)) {
+        self.clear(geo, look);
         self.chunks.sort_by_cached_key(|c| {
             let (lat, lon) = c.id.center();
             geo.to_scene(lat, lon).length() as u32
         });
         for c in &self.chunks {
             let model = geo.enu_to_scene(c.id.ancestor(14).center());
-            c.plants.iter().filter(|p| !p.gone).for_each(|p| plants(place(&model, p.at), p));
-            c.pieces.iter().filter(|p| !p.gone).for_each(|p| pieces(place(&model, p.a), place(&model, p.b), p));
+            let shown = |root: &Root| self.presence * crate::analysis::terrain::smoothstep(root.shown.into(), 0., 1.) as f32;
+            c.plants.iter().filter(|p| p.root.shown > 0.).for_each(|p| plants(place(&model, p.at), p, shown(&p.root)));
+            c.pieces.iter().filter(|p| p.root.shown > 0.).for_each(|p| pieces(place(&model, p.a), place(&model, p.b), p, shown(&p.root)));
         }
     }
+}
+
+impl Chunk {
+    fn roots(&mut self) -> impl Iterator<Item = &mut Root> {
+        self.plants.iter_mut().map(|p| &mut p.root).chain(self.pieces.iter_mut().map(|p| &mut p.root))
+    }
+
+    fn middle(&self) -> Vec2 {
+        let (e, n) = local_position(self.id.ancestor(14).center(), self.id.center());
+        Vec2::new(e as f32, n as f32)
+    }
+}
+
+/// Carries over what `next` keeps of `old`. New ones grow in, and the rest
+/// stay until they have gone.
+fn renew<T: Copy>(old: &[T], next: &mut Vec<T>, same: impl Fn(&T, &T) -> bool, root: impl Fn(&mut T) -> &mut Root) {
+    for p in next.iter_mut() {
+        let Some(mut q) = old.iter().copied().find(|q| same(q, p)) else { continue };
+        let mut kept = *root(&mut q);
+        if kept.fate == Fate::Dropped { kept.fate = Fate::Stands; }
+        *root(p) = kept;
+    }
+    let left: Vec<T> = old.iter().copied().filter(|q| !next.iter().any(|p| same(q, p))).collect();
+    next.extend(left.into_iter().filter_map(|mut q| {
+        let r = root(&mut q);
+        if r.shown <= 0. { return None; }
+        r.fate = Fate::Dropped;
+        Some(q)
+    }));
 }
 
 /// Whether the car measured a rail where the map has a barrier.
 fn recorded(at: Vec2, rail: bool, rails: &[Vec2]) -> bool {
     let reach = SAME[usize::from(rail)];
-    at.length() < 2. * RECORDED && rails.iter().any(|p| p.distance_squared(at) < reach * reach)
+    at.length() < RAILS && rails.iter().any(|p| p.distance_squared(at) < reach * reach)
 }
 
 /// How much of a plant shows at `distance` from the car, 0..1. Woodland
@@ -290,6 +362,83 @@ mod tests {
         assert!(!plants.is_empty() && plants.iter().all(|p| p.seen));
         while grove.tend(at, |_| Some(&plan), &details, false) {}
         assert!(grove.chunks.iter().any(|c| c.plants.iter().any(|p| !p.seen)));
+    }
+
+    /// A grove around the car of `log` at `time`, planted and checked.
+    fn look(grove: &mut Grove, log: &Log, time: f64, paused: bool) -> Vec<(Vec2, f32)> {
+        use crate::analysis::{geo::Registration, pose::{pose_at, poses_at}};
+        let pose = pose_at(&log.poses, time).unwrap();
+        let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, time), Some(&pose), time).unwrap();
+        let look = Look { log, pose: &pose, time, paused, streets: None, laid: None, rails: &[] };
+        let mut seen = vec![];
+        grove.presence = 1.;
+        grove.visit(&geo, &look, |_, p, shown| seen.push((p.at, shown)), |_, _, _, _| {});
+        seen
+    }
+
+    #[test]
+    fn trees_on_the_road_go_once_many_scans_agree_and_none_without_lanes() {
+        use crate::analysis::{open_road::tests::scans, route::{add_fix, geographic}};
+        let plan = wood();
+        let drive = |open: fn(f64, f64) -> bool| {
+            let mut log = scans(12., open);
+            for i in 0..=120 {
+                let (lat, lon) = geographic(CHUNK.center(), f64::from(i) - 60., 0.);
+                add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
+            }
+            let mut grove = Grove::default();
+            while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false) {}
+            (log, grove)
+        };
+        // Nothing but the trees in the car's own way goes without a road.
+        let (log, mut grove) = drive(|_, _| false);
+        let all = look(&mut grove, &log, 4., false).len();
+        assert!(all > 400);
+        assert_eq!(look(&mut grove, &log, 6., false).len(), all);
+        // One scan changes nothing. Then they fade, none pops, none returns.
+        let (log, mut grove) = drive(|right, ahead| (0.0..30.).contains(&right) && ahead > -5.);
+        let mut last: Vec<(Vec2, f32)> = vec![];
+        let mut gone = 0;
+        for i in 0..=80 {
+            // Seven scans so far: one too few.
+            let time = 1.5 + f64::from(i) * 0.1;
+            let now = look(&mut grove, &log, time, false);
+            for &(at, shown) in &last {
+                if let Some(&(_, next)) = now.iter().find(|p| p.0 == at) {
+                    assert!((next - shown).abs() < 0.3 && next <= shown, "{time}");
+                    gone += usize::from(next < 0.1 && shown >= 0.1);
+                }
+            }
+            last = now;
+        }
+        assert!(gone > 5, "{gone}");
+        // Seeking there shows the same trees.
+        let playing: Vec<_> = last.iter().filter(|p| p.1 == 1.).map(|p| p.0).collect();
+        assert!(playing.len() + gone == all);
+        let (_, mut fresh) = drive(|_, _| false);
+        let sought: Vec<_> = look(&mut fresh, &log, 9.5, true).iter().map(|p| p.0).collect();
+        let differ = playing.iter().filter(|p| !sought.contains(p)).count() + sought.iter().filter(|p| !playing.contains(p)).count();
+        assert!(differ * 10 <= playing.len(), "{differ} of {}", playing.len());
+    }
+
+    #[test]
+    fn replanting_keeps_what_stays_and_eases_the_rest() {
+        let plan = wood();
+        let mut plants = plant(CHUNK, &Site { plan: &plan, details: &[] }, &Photo::default()).0;
+        plants.iter_mut().for_each(|p| p.root.shown = 1.);
+        plants[0].root.fate = Fate::Cleared;
+        let mut next: Vec<_> = plants[..plants.len() - 1].to_vec();
+        next.iter_mut().for_each(|p| p.root = Root::default());
+        next.push(Plant { at: Vec2::splat(-5.), root: Root::default(), ..plants[0] });
+        let same = |a: &Plant, b: &Plant| a.at == b.at;
+        renew(&plants, &mut next, same, |p| &mut p.root);
+        assert_eq!(next.len(), plants.len() + 1);
+        assert_eq!((next[0].root.fate, next[1].root.shown, next[plants.len() - 1].root.shown), (Fate::Cleared, 1., 0.));
+        assert_eq!(next.last().unwrap().root, Root { fate: Fate::Dropped, votes: 0, shown: 1. });
+        // It comes back with the next map, and a cleared one doesn't.
+        let mut again = plants.clone();
+        renew(&next, &mut again, same, |p| &mut p.root);
+        assert!(again[1..plants.len()].iter().all(|p| p.root.fate == Fate::Stands) && again[0].root.fate == Fate::Cleared);
     }
 
     #[test]

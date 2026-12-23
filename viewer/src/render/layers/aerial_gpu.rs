@@ -14,6 +14,7 @@ use super::greenery;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::orthophoto::{self, Orthophoto};
 use crate::analysis::manoeuvre::manoeuvring;
+use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze;
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
@@ -548,7 +549,7 @@ impl Aerial {
         self.sampled = 0.;
         self.divider = None;
         self.write_roofs(p, orthophoto::Uniform::default());
-        self.grove.borrow_mut().road = None;
+        self.grove.borrow_mut().presence = 0.;
         if !p.draws.is_empty() || p.show_credit {
             p.draws.clear();
             p.show_credit = false;
@@ -823,8 +824,14 @@ impl SceneLayer for Aerial {
         let fast = f.quality == Quality::Fast;
         let roofs = !preparing && !fast && imagery && f.layers.has(Toggle::RealBuildings) && r.display_mode.photo_roofs();
         let mut drawn = vec![];
-        let foliage = !preparing && f.layers.has(Toggle::RealBuildings)
-            && if r.display_mode.uses_map() { trusted > 0.3 } else { trusted > 0.65 && !fast && detail == SceneryDetail::Full && mask.points.len() >= 2 };
+        // Fades with the registration, whatever the lanes do.
+        let presence = match r.display_mode.uses_map() {
+            _ if preparing || !f.layers.has(Toggle::RealBuildings) => 0.,
+            true => smoothstep(trusted.into(), 0.2, 0.4),
+            false if fast || detail != SceneryDetail::Full => 0.,
+            false => smoothstep(trusted.into(), 0.55, 0.75),
+        };
+        let foliage = presence > 0.;
         // A raised edge doesn't say what grows behind it. Only the photo can.
         let banks = foliage && imagery && !fast && !settled && r.kerbs.iter().flatten().any(|s| !s.banks.is_empty());
         let link = self.grove.clone();
@@ -876,10 +883,7 @@ impl SceneLayer for Aerial {
             // until all layers can use the same geographic frame.
             groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, visible: true });
         }
-        // Without a kerb the asphalt fades into the photo over several
-        // metres. A trunk in that blend appears to grow out of the road.
-        let shoulder = if !r.display_mode.uses_map() && street.is_none() { 0.8 * feather as f32 } else { 0. };
-        grove.road = foliage.then(|| (ground.clone(), frontage, shoulder));
+        grove.presence = presence as f32;
         drop(grove);
         // Leaves are nearest first: the covered share opens the haze as tiles stream in.
         let covered = keys.len() as f32 / plan.leaves.len().max(1) as f32;

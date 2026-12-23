@@ -16,6 +16,10 @@ const PLANTS: usize = 512;
 const PIECES: usize = 768;
 /// Longest straight piece of a hedge or fence: a driveway drops only one.
 const PIECE: f32 = 6.;
+/// Nothing invented grows this near a mapped road, metres. Kerbs, driveways
+/// and junction mouths are not on the map: on recorded drives one in seven
+/// of the trees put closer stood on asphalt, and one in fifty beyond.
+const VERGE: f32 = 3.4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -33,8 +37,28 @@ pub struct Plant {
     pub rank: f32,
     /// Seen, on the map or the photo, not filled in from land use.
     pub seen: bool,
-    /// On the road the car recorded.
-    pub gone: bool,
+    pub root: Root,
+}
+
+/// What became of something planted (grove.rs). It never comes back from
+/// the road, and never changes at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Root {
+    pub fate: Fate,
+    /// Scans that saw open road here, less those that did not.
+    pub votes: u8,
+    /// Drawn now, 0..1, on the way to its fate.
+    pub shown: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fate {
+    #[default]
+    Stands,
+    /// It stood on the road.
+    Cleared,
+    /// A better map or the first photo has none here.
+    Dropped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,7 +68,7 @@ pub struct Piece {
     pub kind: Fence,
     /// Metres from the start of the line, so posts keep their spacing.
     pub along: f32,
-    pub gone: bool,
+    pub root: Root,
 }
 
 /// Greenery in the aerial photo, one bit per cell. The first photo wins.
@@ -255,7 +279,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             }
             // Street trees are pruned clear of the facade.
             radius = radius.min(walls(at, 6.).max(1.2) * 0.9);
-            plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, gone: false });
+            plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, root: Root::default() });
         }
     }
     let mapped = plants.len();
@@ -308,10 +332,13 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             let (height, radius) = shape(species, r[2], wood);
             if house < radius * 0.75 + 0.9
                 // A tree in the photo may well stand on the sidewalk.
-                || roads.iter().any(|s| s.beyond(at) < s.sidewalk * if green { 0.6 } else { 1. } + radius * 0.4)
+                || roads.iter().any(|s| {
+                    let verge = if green { s.sidewalk * 0.6 } else if wood || s.sidewalk < 1. { s.sidewalk } else { VERGE };
+                    s.beyond(at) < verge + radius * 0.4
+                })
                 || plants[..mapped].iter().any(|p| p.at.distance(at) < p.radius + radius) { continue; }
             let rank = if wood { r[3].max(0.01) } else { 0. };
-            plants.push(Plant { at, height, radius, species, seed: stand * 0.4 + r[3] * 0.6, rank, seen: green, gone: false });
+            plants.push(Plant { at, height, radius, species, seed: stand * 0.4 + r[3] * 0.6, rank, seen: green, root: Root::default() });
         }
     }
     let pieces = pieces(site, &ground, &roads, &mut plants);
@@ -339,11 +366,11 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                     let gap = if *kind == Fence::GuardRail { -1.5 } else { 0.3 };
                     if !ground.holds(mid) || roads.iter().any(|r| r.beyond(mid) < gap) { continue; }
                     if out.len() == PIECES { return out; }
-                    out.push(Piece { a, b, kind: *kind, along: along + length * i as f32 / n, gone: false });
+                    out.push(Piece { a, b, kind: *kind, along: along + length * i as f32 / n, root: Root::default() });
                     let r = random((mid.x * 8.) as i32 as u32, (mid.y * 8.) as i32 as u32);
                     if *kind == Fence::Hedge && r[0] < 0.4 && plants.len() < PLANTS {
                         let (at, height) = (a.lerp(b, r[1]), 1.5 + 0.5 * r[2]);
-                        plants.push(Plant { at, height, radius: 0.75 + 0.25 * r[3], species: Species::Bush, seed: r[3], rank: 0., seen: true, gone: false });
+                        plants.push(Plant { at, height, radius: 0.75 + 0.25 * r[3], species: Species::Bush, seed: r[3], rank: 0., seen: true, root: Root::default() });
                     }
                 }
             }
@@ -388,6 +415,18 @@ pub mod tests {
         let (more, _) = plant(CHUNK, &site, &photo);
         assert!(more.len() > plants.len() + 20);
         assert!(plants.iter().all(|p| more.iter().any(|q| q.at == p.at)));
+    }
+
+    #[test]
+    fn invented_garden_trees_keep_off_the_verge() {
+        let mut plan = wood();
+        plan.land.patches[0].surface = Surface::Residential;
+        plan.roads = vec![road(Class::Residential, false, &[[-200., -50.], [200., -50.]]), road(Class::Footway, false, &[[30., -200.], [30., 200.]])];
+        let photo = Photo { known: [u16::MAX; CELLS], green: [u16::MAX; CELLS], quarter: [u32::MAX; CELLS] };
+        let edge = |photo: &Photo| plant(CHUNK, &Site { plan: &plan, details: &[] }, photo).0.iter().map(|p| (p.at.y + 50.).abs() - 2.8).fold(f32::MAX, f32::min);
+        assert!((VERGE..8.).contains(&edge(&Photo::default())));
+        // One in the photo is really there.
+        assert!(edge(&photo) < VERGE);
     }
 
     #[test]

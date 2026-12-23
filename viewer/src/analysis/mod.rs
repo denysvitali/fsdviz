@@ -33,6 +33,7 @@ pub mod signal_map;
 pub mod signals;
 pub mod signs;
 pub mod obstacles;
+pub mod open_road;
 pub mod landmark_hold;
 pub mod barriers;
 pub mod guard_rail;

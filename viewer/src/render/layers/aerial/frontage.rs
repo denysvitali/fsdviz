@@ -165,9 +165,10 @@ impl RoadMask {
         })
     }
 
-    /// Trees must also clear parking and the extra lane. Use the same
-    /// quadratic spline as the ground shader to round parking transitions.
-    pub fn past_kerb(&self, x: f32, z: f32, rows: &Frontage) -> f64 {
+    /// Metres past the kerb and any bay, by the quadratic spline of the
+    /// ground shader.
+    #[cfg(test)]
+    fn past_kerb(&self, x: f32, z: f32, rows: &Frontage) -> f64 {
         let station = ((-z - START) / STEP).clamp(0., (STATIONS - 1) as f32);
         let i = station.round() as usize;
         let t = station - i as f32;

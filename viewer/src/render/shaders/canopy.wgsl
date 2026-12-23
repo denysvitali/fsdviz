@@ -136,10 +136,13 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
         let level = saturate((out.world.y - (height - 2.0 * half_height)) / (2.0 * half_height));
         out.tint = colour * mix(0.56, 1.24, level) * (0.86 + 0.28 * fract(k * 0.273 + seed * 5.0));
     }
-    // Nothing right in front of the lens.
+    // Nothing right in front of the lens. It dissolves on the way there.
     let near = distance(frame.camera.xyz, centre) - max(radius, half_height);
-    if (!toward_sun && near < 0.8) {
-        out.world = foot;
+    if (!toward_sun) {
+        out.part.y = max(through, 1.0 - smoothstep(0.8, 2.6, near));
+        if (near < 0.8) {
+            out.world = foot;
+        }
     }
     if (toward_sun) {
         out.clip = frame.shadow * vec4f(out.world, 1.0);

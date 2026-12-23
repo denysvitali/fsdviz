@@ -1,7 +1,7 @@
 //! Trees, bushes, hedges, walls and fences around the car
 //! (docs/scenery.md § Greenery). [`grove::Grove`] is shared: the building
-//! layer plants it from the map, the aerial layer adds the photo's greenery
-//! and the recorded street, and this layer, after both, draws it.
+//! layer plants it from the map, the aerial layer adds the photo's greenery,
+//! and this layer, after both, clears the road and draws it.
 pub mod grove;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod hedges;
@@ -18,7 +18,7 @@ pub use layer::Greenery;
 mod layer {
     use super::super::canopy::{Canopy, Trees};
     use super::super::env_gpu::Kit;
-    use super::grove::{cards, growth, PHOTO_REACH, REACH};
+    use super::grove::{cards, growth, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
     use super::{plant::Plant, Link};
     use crate::render::camera::Frustum;
@@ -127,11 +127,9 @@ mod layer {
             // The AP pane builds its pipelines while hidden, not on a switch in Drive.
             #[cfg(feature = "native")]
             self.painter(r);
-            let geo = match f.pose.filter(|_| self.grove.borrow().road.is_some()) {
-                Some(pose) => r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time),
-                None => None,
-            };
-            let Some(geo) = geo else { return self.hide(r) };
+            let pose = f.pose.filter(|_| self.grove.borrow().presence > 0.);
+            let geo = pose.and_then(|pose| r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time));
+            let (Some(pose), Some(geo)) = (pose, geo) else { return self.hide(r) };
             let map = r.display_mode.uses_map();
             let fast = f.quality == Quality::Fast;
             let photo_only = !BROWSER_DETAIL && !map;
@@ -144,10 +142,10 @@ mod layer {
             for bank in &self.grove.borrow().banks {
                 strips.plant(bank);
             }
-            let plants = |at: Vec2, p: &Plant| {
+            let plants = |at: Vec2, p: &Plant, shown: f32| {
                 let distance = at.length();
                 if distance > reach || !map && !p.seen { return; }
-                let grown = growth(p.rank, distance, reach);
+                let grown = growth(p.rank, distance, reach) * shown;
                 let centre = Vec3::new(at.x, p.height * 0.5, at.y);
                 if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
                 // The thinner far wood closes its gaps with wider crowns.
@@ -155,15 +153,18 @@ mod layer {
                 let cards = cards(at, p.height, p.radius, eye).min(most);
                 trees.push([at.x, at.y, p.height, radius, f32::from(p.species as u8), p.seed, cards, grown]);
             };
-            let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece| {
+            let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                 let middle = (a + b) * 0.5;
                 let distance = middle.length();
                 if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
-                    strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES));
+                    strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
                 }
             };
-            let laid = r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid);
-            self.grove.borrow_mut().visit(&geo, (map.then_some(&r.street_map), laid), &r.rails, f.time, plants, pieces);
+            let look = Look {
+                log: f.log, pose: &pose, time: f.time, paused: !f.playing && !f.live_edge, streets: map.then_some(&r.street_map),
+                laid: r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid), rails: &r.rails,
+            };
+            self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
 
             let painter = self.painter(r);
             let mut p = painter.borrow_mut();

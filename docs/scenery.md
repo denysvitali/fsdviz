@@ -115,8 +115,9 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 - A recorded guard rail replaces mapped rails within 5 m and other barriers within 2.5 m.
 - Woodland fills on a jittered 6.5 m grid. Gardens, parks and the photo's mottled green get scattered trees and bushes.
 - Planted once per 100 m chunk from the map and the first photo, two chunks a frame. Zoom and time never move a tree.
-- Clear of roads, footways and buildings. What the recorded road or the drawn kerb covers stays hidden until a seek.
-- **3D map** and **Hybrid** reach 250 m, 130 m in Fast. Woodland thins out with distance. **Satellite** keeps mapped and photo trees within 115 m. Where there is no matched kerb, trunks clear 80% of the band where the road blends into the photo.
+- Clear of roads, footways and buildings. Nothing invented grows within about 4 m of a mapped road: kerbs, driveways and junction mouths are not on the map.
+- What the drawn kerb or a recording's pavement covers goes for good, until a seek. Live, eight more [scans](../viewer/src/analysis/open_road.rs) within 35 m must find open road at a trunk than not (at least 1.6 s). One scan alone errs more often than not. Plants fade in and out, also when a photo or a better tile replaces them. Lane estimates and a lost street match hide nothing.
+- **3D map** and **Hybrid** reach 250 m, 130 m in Fast. Woodland thins out with distance. **Satellite** keeps mapped and photo trees within 115 m.
 - One template of leaf cards for every distance, 44 down to 5 by size on the screen. At most 2160 trees. Crowns between the camera and the car dissolve.
 - In **Satellite** on the AP pane, only Full detail uses plants. It keeps those identified in the imagery within 95 m, with up to 18 cards each. It plants one chunk per frame and keeps contact shade.
 - Sun shadows in Full only, except over the satellite photo on the AP pane.
