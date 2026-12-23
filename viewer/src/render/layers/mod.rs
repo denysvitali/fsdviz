@@ -123,6 +123,8 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         #[cfg(target_arch = "wasm32")]
         Box::new(heavens::Heavens::default()),
         Box::new(parking),
+        // Tells the road which outlines are arrows.
+        Box::new(signs),
         Box::new(road),
         Box::new(buildings),
         // From the map's roads, under everything that stands on it.
@@ -135,7 +137,6 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         Box::new(ribbon::Ribbon::default()),
         Box::new(traffic::Traffic::default()),
         Box::new(signals::Signals::default()),
-        Box::new(signs),
         Box::new(obstacles::Obstacles::default()),
         Box::new(clearance::Layer::default()),
         // After the buildings, which map the kerbs.

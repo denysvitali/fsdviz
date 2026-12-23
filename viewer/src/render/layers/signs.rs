@@ -64,7 +64,7 @@ impl SignParts {
     /// The reported centres of two opposing lane markings can coincide.
     /// Defer to visible paint and skip overlapping illustrative shapes
     /// in Realism. Keep separated markings and raw observations intact.
-    pub fn collect(&mut self, items: &[Landmark], signals_only: bool, painted: impl Fn([f64; 3]) -> bool) {
+    pub fn collect(&mut self, items: &[Landmark], signals_only: bool, mut painted: impl FnMut(&Symbol) -> bool) {
         let symbols = road_symbols(items);
         for a in &symbols {
             if !signals_only && a.marking() {
@@ -78,7 +78,7 @@ impl SignParts {
                     let (x, y) = (a.x - b.x, a.y - b.y);
                     (c * x + s * y).abs() < ARROW_SIZE[1] * 0.7 && (c * y - s * x).abs() < ARROW_SIZE[0] * 0.5
                 });
-                if conflict || painted(a.position()) { continue; }
+                if conflict || painted(a) { continue; }
             }
             self.add(a);
         }
@@ -247,8 +247,11 @@ mod gpu {
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let now = f.pose.as_ref().filter(|_| !signals_only);
                 let items = held_in(&f.log.landmarks, f.poses, f.time, now, |k| is_marking(k) || is_plate(k) || speed_face(k).is_some());
-                let paint = self.parking.borrow();
-                parts.collect(&items, signals_only, |p| paint.marked(p));
+                let mut paint = self.parking.borrow_mut();
+                paint.arrows.clear();
+                parts.collect(&items, signals_only, |s| paint.shows(s));
+            } else {
+                self.parking.borrow_mut().arrows.clear();
             }
             let poles: Vec<Instance> = parts.poles.iter().map(|&m| Instance::new(m)).collect();
             set_instances(r, models.pole, &poles);

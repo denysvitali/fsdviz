@@ -338,7 +338,7 @@ pub struct PaintSlot {
     /// (live or scan packet, crossing, matched, and seam keys) last drawn.
     drawn: Option<[Option<u32>; 4]>,
     /// The version of the remembered paint drawn, and its colours.
-    remembered: Option<(u64, PaintRules)>,
+    remembered: Option<(u64, Vec<usize>, PaintRules)>,
     /// The version of the laid road drawn instead.
     laid: Option<LaidPaint>,
     /// Centre lines in the slot's coordinates for merging the parking scan.
@@ -594,16 +594,16 @@ impl PaintSlot {
     }
 
     /// The markings read from the surface scans, in the memory's frame.
-    pub fn remembered(&mut self, kit: &Kit, trace: &Trace, rules: PaintRules) -> bool {
-        let key = (trace.revision, rules);
-        if self.remembered == Some(key) {
+    pub fn remembered(&mut self, kit: &Kit, trace: &Trace, except: Vec<usize>, rules: PaintRules) -> bool {
+        let key = (trace.revision, except, rules);
+        if self.remembered.as_ref() == Some(&key) {
             return false;
         }
-        self.remembered = Some(key);
         let mut out = vec![];
-        for mark in trace.marks.iter() {
+        for (_, mark) in trace.marks.iter().enumerate().filter(|(i, _)| !key.1.contains(i)) {
             marking(&mut out, mark, rules);
         }
+        self.remembered = Some(key);
         self.vertices.write(kit, &out);
         true
     }

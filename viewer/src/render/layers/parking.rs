@@ -51,6 +51,7 @@ mod gpu {
     use crate::{analysis::parking::{feed::Source, voxel_color, voxels, MAX_VOXELS}, render::frame::RecordFile};
     use crate::analysis::pose::{crosses_pose_gap, interpolate, relative, with_poses};
     use crate::analysis::route::route_index;
+    use crate::analysis::signs::{is_arrow, Symbol};
     use crate::log::model::{Log, Parking as Keyframe};
     #[cfg(target_arch = "wasm32")]
     use crate::log::model::{Blob, Tile};
@@ -464,6 +465,9 @@ mod gpu {
         surface: Option<(ModelId, wgpu::Texture)>,
     }
 
+    /// An outline this close to a reported symbol is that symbol, metres.
+    const SYMBOL: f32 = 2.5;
+
     /// The revision and centre that a field under the markings is for.
     type Under = (u64, Vec2);
 
@@ -479,6 +483,8 @@ mod gpu {
         raw: Option<(ModelId, Option<Instance>)>,
         /// Where the scans have looked, as last uploaded.
         seen: Option<(wgpu::Texture, Arc<[u8]>)>,
+        /// Arrows reported around the car, in the memory.
+        pub arrows: Vec<Vec2>,
     }
 
     /// What a shader needs to yield to remembered paint (`remembered` in
@@ -490,8 +496,9 @@ mod gpu {
     }
 
     impl ParkingPaint {
-        pub fn remembered(&self) -> Option<&Trace> {
-            self.place.map(|_| &self.trace)
+        /// The paint to draw, and which of its marks to leave out.
+        pub fn remembered(&self) -> Option<(&Trace, Vec<usize>)> {
+            self.place.map(|_| (&self.trace, self.named()))
         }
 
         /// The map of observed ground. The texture stays the same one.
@@ -541,11 +548,22 @@ mod gpu {
                 .min_by(|a, b| (a[0] + a[1]).length().total_cmp(&(b[0] + b[1]).length()))
         }
 
-        /// Whether the scans already show the symbol reported at `at`.
-        pub fn marked(&self, at: [f64; 3]) -> bool {
+        /// Whether the scans already show a reported symbol. Not an arrow
+        /// they only have the blurred outline of: that gives way.
+        pub fn shows(&mut self, s: &Symbol) -> bool {
             let Some(place) = self.place else { return false };
+            let at = s.position();
             let p = place.inverse().point(Vec2::new(at[0] as f32, at[2] as f32));
-            self.trace.marks.iter().any(|m| m.symbol().is_some_and(|c| c.distance(p) < 2.5))
+            let near = |m: &&Mark| m.symbol().is_some_and(|c| c.distance(p) < SYMBOL);
+            if !is_arrow(s.kind) { return self.trace.marks.iter().any(|m| near(&m)); }
+            self.arrows.push(p);
+            self.trace.marks.iter().filter(near).any(|m| !matches!(m, Mark::Shape(_)))
+        }
+
+        /// The marks to leave out, because an arrow is drawn there.
+        fn named(&self) -> Vec<usize> {
+            let arrow = |m: &Mark| matches!(m, Mark::Shape(_)) && m.symbol().is_some_and(|c| self.arrows.iter().any(|p| c.distance(*p) < SYMBOL));
+            (0..self.trace.marks.len()).filter(|&i| arrow(&self.trace.marks[i])).collect()
         }
 
         pub fn apply(&mut self, r: &mut Renderer, f: &Frame, asphalt: bool, slot: &crate::render::layers::paint::PaintSlot) {
@@ -689,6 +707,30 @@ mod gpu {
             self.paint.borrow_mut().raw = models.surface.as_ref().map(|m| (m.0, plane));
             set_instances(r, models.cubes, &cubes);
             if self.waiting { r.request_redraw(); }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::analysis::{parking::marks::Shape, signs::road_symbols};
+        use crate::log::Landmark;
+
+        #[test]
+        fn a_reported_arrow_replaces_its_blurred_outline_alone() {
+            let marks = [Vec2::new(0., -10.), Vec2::new(3.4, -10.)].map(|c| Mark::Shape(Shape::at(c)));
+            let mut paint = ParkingPaint { trace: Trace { marks: marks.into(), ..Default::default() }, place: Some(Place::default()), ..Default::default() };
+            // In the lane ahead, `x` metres away.
+            let mut report = |kind, x| {
+                let item = Landmark { kind, x, y: 0., dimensions: [0.; 3], height: 0., yaw: 0., value: 0 };
+                paint.arrows.clear();
+                let shown = paint.shows(&road_symbols(&[item])[0]);
+                (shown, paint.remembered().unwrap().1)
+            };
+            assert_eq!(report(49, 11.), (false, vec![0]));
+            assert_eq!(report(49, 20.), (false, vec![]));
+            // What the car can't name stays as the scans saw it.
+            assert_eq!(report(0, 11.), (true, vec![]));
         }
     }
 }

@@ -1056,8 +1056,9 @@ impl SceneLayer for Road {
             let mut parking = self.parking.borrow_mut();
             parking.seen_map(&kit);
             let shown = parking.remembered();
-            if let Some(trace) = shown { changed |= p.memory.remembered(&kit, trace, self.rules); }
-            p.memory.visible = shown.is_some() && p.memory.count() > 0;
+            p.memory.visible = shown.is_some();
+            if let Some((trace, named)) = shown { changed |= p.memory.remembered(&kit, trace, named, self.rules); }
+            p.memory.visible &= p.memory.count() > 0;
             let yielding = parking.yielding();
             p.memory.uniform_value.place = yielding.memory;
             yielding

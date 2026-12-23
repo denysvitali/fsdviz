@@ -46,6 +46,15 @@ pub struct Shape {
     clear: f32,
 }
 
+#[cfg(test)]
+impl Shape {
+    /// A square of paint.
+    pub fn at(centre: Vec2) -> Self {
+        let ring = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y].map(|p| centre + p - 0.5).to_vec();
+        Self { rings: vec![ring], centre, area: 1., clear: 1. }
+    }
+}
+
 /// Why a line might be yellow. The country decides which of them count.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Hue {
