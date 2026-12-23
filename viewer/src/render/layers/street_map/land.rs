@@ -35,7 +35,7 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
         Wetland => ([46, 70, 41], GREEN),
         Rail => ([78, 71, 64], LOOSE),
         Asphalt => ([40, 42, 45], TAR),
-        Paving => ([90, 86, 78], PAVED),
+        Paving => ([62, 60, 56], PAVED),
         Pitch => ([42, 92, 36], GREEN),
         Playground => ([128, 92, 60], LOOSE),
         Water => ([18, 52, 74], WET),

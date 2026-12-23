@@ -104,25 +104,33 @@ struct Edge {
     aa: f32,
     clearance: f32, // past the measured road alone
     street: f32,    // past the mapped street, including supported widening
+    mapped: f32,    // the same without what was measured
     measured: f32,  // confidence at the observed kerb or wall
     height: f32,
     marked: f32,    // past the paving supported by road paint
+    face: f32,      // past the measured kerb or wall itself
 }
 
-fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: f32) -> vec3f {
+fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
     let world = tile.world.xz;
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
     let uv = map_coords(world);
     let cover_here = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0);
-    let colour = mix(MEADOW, cover_here.rgb, uv.z);
-    let kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z), s);
+    var colour = mix(MEADOW, cover_here.rgb, uv.z);
+    var kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z), s);
+    // Nobody mows the last metres between the street and a wall.
+    let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
+    if (foot * kind.x > 0.0) {
+        colour = mix(colour, vec3f(0.18), foot * kind.x);
+        kind = mix(kind, vec4f(0.0, 1.0, 0.0, 0.0), foot);
+    }
     // Fade the edging across the metre used to round road joins. A
     // growing path through a lot must never drag a sidewalk along with it.
     let inferred = smoothstep(0.0, 1.0, edge.street - edge.d);
     // The lot is already driveable. Keep its colour beyond the mapped
     // street instead of laying a dark strip behind the car.
     let paved = min(1.0, kind.y + kind.z);
-    let d = min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street)));
+    var d = min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street)));
     let apron = max(kind.z, inferred) * (1. - edge.measured);
     let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);
@@ -134,7 +142,10 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     // the map makes of the street. A wall stands on the ground itself.
     let settled = max(built, smoothstep(0.004, 0.04, town));
     let kerbed = mix(built * edging, settled * (1. - smoothstep(0.2, 0.5, edge.height)), edge.measured);
-    let lip = max(kerbed, edging * mix(0.45, 1. - smoothstep(0.2, 0.5, edge.height), edge.measured));
+    let lip = max(kerbed, edging * mix(0.45 * country, 1. - smoothstep(0.2, 0.5, edge.height), edge.measured));
+    // Without a kerb the lawn frays over the tarmac.
+    let frayed = kind.x * (1.0 - lip) * (1.0 - edge.measured);
+    d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
 
     var base = vec3f(0.0);
     var bare = 1.0 - kind.x;
@@ -156,7 +167,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
             }
         }
         // Moonlight leaves little colour.
-        land = mix(land, vec3f(dot(land, LUMA)), 0.3 * aerial.look.y);
+        land = mix(land, vec3f(dot(land, LUMA)) * vec3f(1.06, 1.0, 0.90), 0.62 * aerial.look.y);
         let clearance = min(d, edge.clearance) - edge.measured * 1.4;
         if (frame.scenery.z > 0.0 && clearance > 0.35 && textureDimensions(photo).x > 1u) {
             let resolution = length(tile.map.xy) * f32(textureDimensions(photo).x);
@@ -169,11 +180,14 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
         bare = max(bare, gravel);
         land = mix(land * (1.0 - 0.16 * verge), mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
+        let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
+        land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
         // The lawn or lot meets the back of the sidewalk in its shade.
         land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(WALK, WALK + 0.7, d));
         let walk = smoothstep(0.3, 0.6, kerbed) * (1.0 - smoothstep(WALK - aa, WALK + aa, d));
         if (walk > 0.003) {
             land = mix(land, sidewalk(d, aa, s, world), walk);
+            bare = max(bare, walk);
         }
         let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
         // An edging stone outlines country roads and their islands.
@@ -188,14 +202,17 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         let road = mix(street * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe);
         base = mix(road, base, smoothstep(-aa, aa, d));
     }
-    if (drive > 0.001) {
-        let pad = drive * smoothstep(-0.24 - edge.aa, 0.08 + edge.aa, min(edge.street, edge.marked)) * (1. - kind.w);
-        base = mix(base, flags(world, s.foot), pad);
+    // The apron ends at the street in the same edging as at the lawn.
+    let apart = max(drive.x, -edge.mapped);
+    let pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w);
+    if (pad > 0.001) {
+        base = mix(base, flags(world, s.foot, apart), pad);
+        bare = max(bare, pad);
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
     var lit = env_lit(base, vec3f(0.0, 1.0, 0.0), tile.world);
-    lit = adapted(lit, mix(0.75, 0.55 * bare, smoothstep(-aa, aa, d)));
+    lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, smoothstep(-aa, aa, d))));
     let open_water = kind.w * smoothstep(-aa, aa, d);
     if (open_water > 0.004) {
         lit = mix(lit, water_lit(lit, s, tile.world), open_water);

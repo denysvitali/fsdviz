@@ -397,7 +397,8 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     }
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
-    return Edge(d, width, mix(kerb, scan.x, scan.y), mix(min(street, ink + 1.0), scan.x, scan.y), scan.y, scan.z, marked);
+    let mapped_edge = min(street, ink + 1.0);
+    return Edge(d, width, mix(kerb, scan.x, scan.y), mix(mapped_edge, scan.x, scan.y), mapped_edge, scan.y, scan.z, marked, scan.x);
 }
 
 // Both the mapped network and the measured road must be clear. Keep
@@ -433,36 +434,43 @@ fn tarmac(colour: vec3f, world: vec3f, step: vec4f) -> vec3f {
 
 // A measured row of stationary cars can be well outside the street fit.
 // Keep the paving under the tyres as the car turns across the entrance.
-fn driveway(world: vec2f, pixel: f32, measured: vec3f, mark: f32) -> f32 {
+// Metres past the apron's outline, negative on it, and its strength.
+fn driveway(world: vec2f, measured: vec3f, mark: f32) -> vec2f {
     let size = aerial.pull_in[1];
-    if (size.z <= 0.) { return 0.; }
+    if (size.z <= 0.) { return vec2f(4., 0.); }
     let row = aerial.pull_in[0];
     let d = world - row.xy;
     let edge = abs(vec2f(dot(d, vec2f(-row.w, row.z)), dot(d, row.zw))) - size.xy;
-    let outside = length(max(edge + 0.35, vec2f(0.))) - 0.35;
+    let outside = length(max(edge + 0.6, vec2f(0.))) + min(max(edge.x, edge.y) + 0.6, 0.) - 0.6;
     // Bridge only short gaps between the parked row and the street.
     // The extra paving stops at an observed kerb or wall.
     let access = min(mark, min(network_edge(world), mix(4., measured.x, measured.y)));
     let gap = max(access, 0.) + max(outside, 0.);
-    let soft = max(pixel, 0.05);
-    let link = (1. - smoothstep(3.5 - soft, 3.5 + soft, gap)) * (1. - smoothstep(2.8 - soft, 2.8 + soft, outside));
-    let clear = 1. - measured.y * smoothstep(-0.15, 0.06, measured.x);
-    let footprint = 1. - smoothstep(-soft, soft, outside);
-    return size.z * max(footprint, link * clear);
+    let link = max(gap - 3.5, outside - 2.8);
+    // Right up to the foot of a wall beside it, leaving no sliver of lawn.
+    let foot = max(-1.8 - measured.x, outside - 4.5) + 4. * (1. - measured.y * smoothstep(0.35, 0.55, measured.z));
+    let clear = 4. * measured.y - 4. + measured.x;
+    return vec2f(max(rounded_union(rounded_union(outside, link, 3.), foot, 1.), clear), size.z);
 }
 
-// Natural stone flags around buildings and in front of garages.
-fn flags(world: vec2f, pixel: f32) -> vec3f {
+fn on_apron(drive: vec2f, pixel: f32) -> f32 {
+    let soft = max(0.6 * pixel, 0.02);
+    return drive.y * (1. - smoothstep(-soft, soft, drive.x));
+}
+
+// Natural stone flags in front of garages, inside a course of edging.
+fn flags(world: vec2f, pixel: f32, past: f32) -> vec3f {
     let p = ground_coords(world);
-    let mean = vec3f(0.196, 0.190, 0.178);
-    let seen = 1. - smoothstep(0.07, 0.22, pixel);
+    let mean = vec3f(0.186, 0.184, 0.178);
+    let seen = 1. - smoothstep(0.06, 0.18, pixel);
     if (seen <= 0.) { return mean; }
-    let flag = stone_cell(p, 0.55, vec2f(0.));
-    let joint = (1. - smoothstep(0.006, 0.020 + 0.7 * pixel, flag.joint)) * min(1., 0.045 / pixel);
+    let flag = stone_cell(p, 0.40, vec2f(0.));
+    let joint = (1. - smoothstep(0.004, 0.012 + 0.7 * pixel, flag.joint)) * min(1., 0.035 / pixel);
     let grit = (grain(p * 13.) - 0.5) * (1. - smoothstep(0.02, 0.08, pixel));
-    let warm = mix(vec3f(0.95, 0.99, 1.04), vec3f(1.06, 1., 0.90), fract(flag.seed * 5.1));
-    let tone = 0.80 + 0.46 * flag.seed + 0.5 * grit + 0.25 * (cloud_noise(p * 0.8) - 0.5);
-    return mean * mix(vec3f(1.), warm * tone * (1. - 0.36 * joint), seen);
+    let tone = 0.90 + 0.22 * flag.seed + 0.35 * grit + 0.22 * (cloud_noise(p * 0.8) - 0.5);
+    let edging = smoothstep(-0.13 - pixel, -0.13 + pixel, past);
+    let laid = mix(tone * (1. - 0.24 * joint), 1.32 + 0.3 * grit, edging);
+    return mean * mix(1., laid, seen);
 }
 
 @fragment
@@ -507,7 +515,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     let estimate = select(beyond, min(beyond, abs(offset) - bay), bay > 0.0);
     let measured = measured_edge(in.world.xz);
     let marked = marked_road(in.world.xz, measured);
-    let drive = driveway(in.world.xz, pixel, measured, marked);
+    let drive = driveway(in.world.xz, measured, marked);
     let paving_weight = 1. - smoothstep(-0.25, 0.9, marked);
     let kerb = mix(estimate, measured.x, measured.y);
     let aa = clamp(fwidth(vec2f(kerb, in.world.z)), vec2f(0.008), vec2f(1.0));
@@ -534,7 +542,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     if (frame.scenery.y > 0.5 || scans > 0. || aerial.markings[0].w > 0.) {
         let edge = map_edge(in.world.xz, tangent, estimate, select(1e3, offset, in.masked > 0.5), reach, measured, marked);
         let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
-        let weight = select(max(paving_weight, sensed * max(drive, 1. - smoothstep(2., 5., edge.d))), 1., frame.scenery.y > 0.5);
+        let weight = select(max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d))), 1., frame.scenery.y > 0.5);
         if (weight > 0.001) {
             let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step, drive);
             local = vec4f(map * coverage, weight);
@@ -563,7 +571,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
         * (1.0 - smoothstep(outer - aa.x, outer + aa.x + 0.3, kerb));
     let inside = 1. - smoothstep(-0.26 - aa.x, -0.12 + aa.x, kerb);
     surface = mix(surface, inside, measured.y);
-    let pad = drive * smoothstep(-0.8, 0.12, beyond);
+    let pad = on_apron(drive, pixel) * smoothstep(-0.8, 0.12, beyond);
     let extension = max(parking, near * junction * smoothstep(-0.4, -0.04, kerb));
     let apron = max(pad, mix(extension, inside, measured.y));
     let paving = min(1.0, foot + apron);
@@ -637,7 +645,7 @@ fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
             let bay_colour = mix(mix(vec3f(0.134, 0.132, 0.13), grey, confidence) * (0.82 + 0.36 * grain(vec2f(beyond, aerial.road.w + ahead) * 3.0)), grey, measured.y);
             material = mix(material, mix(pavement, bay_colour, apron / paving), paving / solid);
             if (pad > 0.001) {
-                material = mix(material, flags(in.world.xz, pixel), pad);
+                material = mix(material, flags(in.world.xz, pixel, drive.x), pad);
             }
         }
         let shade = env_lit(material, vec3f(0.0, 1.0, 0.0), in.world);
