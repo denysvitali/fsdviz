@@ -8,7 +8,7 @@
 //! Roads, footways and whatever was driven or seen as road stay at zero, and
 //! from there the ground rises no steeper than [`SLOPE`]: the tiles can be a
 //! metre or two off the kerb. It steps up only behind a wall the car measured
-//! (`analysis::barriers::memory`). Land below the road isn't lowered.
+//! (`analysis::barriers::memory`), which is drawn as high as the ground there. Land below the road isn't lowered.
 //! Pure and tested natively.
 use super::buildings_mesh::Plan;
 use super::street_map::{self, StreetMap, RIM};
@@ -152,6 +152,15 @@ fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+/// `field` at (east, north) metres from its middle.
+fn between(field: &[f32], p: [f32; 2]) -> f32 {
+    let [x, y] = p.map(|v| v / STEP + SIZE as f32 / 2. - 0.5);
+    if field.is_empty() || [x, y].iter().any(|v| !(0. ..(SIZE - 1) as f32).contains(v)) { return 0.; }
+    let (i, fx, fy) = (y as usize * SIZE + x as usize, x.fract(), y.fract());
+    let row = |i: usize| field[i] + (field[i + 1] - field[i]) * fx;
+    row(i) + (row(i + SIZE) - row(i)) * fy
+}
+
 /// Small differences don't count.
 fn felt(raw: f32, noise: [f32; 2]) -> f32 {
     (raw * smoothstep(noise[0], noise[1], raw)).clamp(0., MOST)
@@ -271,7 +280,8 @@ impl Field {
             let wall = e.height > WALL;
             let start = if wall { FOOT } else { WALK };
             if e.past < start { lift[e.cell] = 0.; } else if e.past < Site::RIM { lift[e.cell] = relief.rise[e.cell]; }
-            if wall && e.past >= start { step[e.cell] = e.height.min(1.5 * e.past); }
+            // The scans stop at 1.5 m, so the wall takes its height from here.
+            if wall && e.past >= start { step[e.cell] = relief.rise[e.cell].min(2.5 * e.past); }
         }
         for l in level { around(l, |i| lift[i] = 0.); }
         bank(&mut lift, &step);
@@ -284,12 +294,8 @@ impl Field {
     }
 
     /// The lift at (east, north) metres from the anchor.
-    pub fn at(&self, [e, n]: [f32; 2]) -> f32 {
-        let [x, y] = [e, n].map(|v| v / STEP + SIZE as f32 / 2. - 0.5);
-        if self.lift.is_empty() || !(0. ..(SIZE - 1) as f32).contains(&x) || !(0. ..(SIZE - 1) as f32).contains(&y) { return 0.; }
-        let (i, fx, fy) = (y as usize * SIZE + x as usize, x.fract(), y.fract());
-        let row = |i: usize| self.lift[i] + (self.lift[i + 1] - self.lift[i]) * fx;
-        row(i) + (row(i + SIZE) - row(i)) * fy
+    pub fn at(&self, p: [f32; 2]) -> f32 {
+        between(&self.lift, p)
     }
 
     /// How high a house stands with this ground (east, north) under it. One
@@ -352,6 +358,12 @@ impl Hillside {
         if self.eased >= 1. || self.before.is_empty() { return after; }
         let Some(before) = cell(p.into()).map(|i| self.before[i]) else { return after };
         before + (after - before) * self.eased
+    }
+
+    /// The land there by the tiles alone, before anything keeps it down.
+    pub fn land(&self, p: [f32; 2]) -> f32 {
+        let land = self.field.relief.as_ref().map_or(0., |r| between(&r.rise, p));
+        if self.rising { land * self.eased } else { land }
     }
 
     /// Two affine rows from scene (x, z, 1) to the field's uv.
@@ -550,8 +562,12 @@ mod tests {
         };
         let [bare, wall] = [0.1, 1.9].map(|h| Field::new(&relief, &edges(h), &[]));
         for e in [0., 3., 5., 6.] { assert_eq!((lift(&wall, e), lift(&bare, e)), (0., 0.), "{e}"); }
-        assert!(lift(&wall, 9.) > 2. && lift(&bare, 9.) < 1., "{} {}", lift(&wall, 9.), lift(&bare, 9.));
+        assert!(lift(&wall, 9.) > 3. && lift(&bare, 9.) < 1., "{} {}", lift(&wall, 9.), lift(&bare, 9.));
         assert!((lift(&wall, 14.) - 4.).abs() < 0.2);
+        let mut hills = Hillside::default();
+        hills.replace((0., 0.), wall);
+        hills.ease(None);
+        assert!((hills.land([8., 0.]) - 4.).abs() < 0.1 && hills.land([3., 0.]) == 0.);
     }
 
     #[test]

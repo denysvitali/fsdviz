@@ -193,6 +193,32 @@ impl Expressways {
     }
 }
 
+/// Raises a wall to the land right behind it, which it holds back.
+fn hold(wall: &mut [EdgePoint], land: impl Fn(&EdgePoint) -> f64) {
+    // The terrain tiles have a point every 1.7 m or so. Closer, they blur the
+    // step, and further back a bank would count.
+    const BEHIND: f64 = 2.;
+    const MOST: f64 = 4.;
+    /// Metres up per metre along the top.
+    const CLIMB: f64 = 0.35;
+    let last = wall.len() - 1;
+    let land: Vec<_> = (0..=last).map(|i| {
+        let (p, a, b) = (wall[i], wall[i.saturating_sub(1)], wall[(i + 1).min(last)]);
+        let by = BEHIND / (b.x - a.x).hypot(b.z - a.z).max(1e-6);
+        land(&EdgePoint { x: p.x - (b.z - a.z) * by, z: p.z + (b.x - a.x) * by, h: 0. }).min(MOST)
+    }).collect();
+    for (i, p) in wall.iter_mut().enumerate() {
+        let near = &land[i.saturating_sub(2)..=(i + 2).min(last)];
+        p.h = p.h.max(near.iter().sum::<f64>() / near.len() as f64);
+    }
+    let mut climb = |i: usize, from: usize| {
+        let (a, b) = (wall[from], wall[i]);
+        wall[i].h = b.h.max(a.h - CLIMB * (b.x - a.x).hypot(b.z - a.z));
+    };
+    for i in 1..=last { climb(i, i - 1); }
+    for i in (0..last).rev() { climb(i, i + 1); }
+}
+
 /// A guard rail in sections with a post in the middle of each. They are cut
 /// at fixed places of the pose plane, so posts stand still while the rail
 /// grows. `origin` is that of the run. Each has its height and how far its
@@ -239,7 +265,7 @@ mod gpu {
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::uniforms::Instance;
     use crate::scenery::details::{Class, Fence};
-    use glam::Vec2;
+    use glam::{Vec2, Vec3Swizzles};
     use std::rc::Rc;
 
     /// What the parts were last laid out for.
@@ -446,14 +472,24 @@ mod gpu {
                 let q = frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
                 Vec2::new(q.x, q.z)
             };
+            let hills = r.lift.placement[0][3];
+            let hills = if hills > 0. { r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time).map(|g| (g.enu_to_scene(r.hillside.anchor).inverse(), hills)) } else { None };
             let mut walls = vec![];
             for w in &self.faces {
-                let now: Vec<_> = w.from.iter().zip(&w.to).map(|(a, b)| {
+                let mut now: Vec<_> = w.from.iter().zip(&w.to).map(|(a, b)| {
                     EdgePoint { x: a.x + (b.x - a.x) * u, z: a.z + (b.z - a.z) * u, h: a.h + (b.h - a.h) * u }
                 }).collect();
                 r.rails.extend(now.iter().map(scene));
                 match w.face {
-                    Face::Wall => walls.push(now),
+                    Face::Wall => {
+                        if let Some((place, strength)) = hills {
+                            hold(&mut now, |p| {
+                                let p = place.transform_point3(scene(p).extend(0.).xzy());
+                                f64::from(r.hillside.land([p.x, p.y]) * strength)
+                            });
+                        }
+                        walls.push(now);
+                    }
                     Face::Rail => for ([a, b], along) in sections(&now, [new.origin.east, -new.origin.north]) {
                         r.roadside.measured(Fence::GuardRail, [scene(&a), scene(&b)], 0.5 * (a.h + b.h) as f32, along as f32);
                     },
@@ -576,6 +612,15 @@ mod tests {
         for line in [|s| glam::Vec2::new(s, 9.), |s| glam::Vec2::new(0., s - 10.)] {
             assert_eq!([told(Face::Rail, line), told(Face::Planting, line)], [Face::Wall, Face::Planting]);
         }
+    }
+
+    #[test]
+    fn a_wall_is_as_high_as_the_land_it_holds() {
+        // Going south with the land in the west. It rises to 3 m at once.
+        let mut wall: Vec<_> = (0..20).map(|z| EdgePoint { x: 5., z: z.into(), h: 0.9 }).collect();
+        hold(&mut wall, |p| if p.x > 4. { 9. } else if p.z < 10. { 0. } else { 3. });
+        assert!(wall[0].h == 0.9 && wall[12..].iter().all(|p| (p.h - 3.).abs() < 1e-9));
+        assert!(wall.windows(2).all(|w| (0. ..0.351).contains(&(w[1].h - w[0].h))), "{wall:?}");
     }
 
     #[test]
