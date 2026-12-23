@@ -175,6 +175,11 @@ impl Ground {
                 let mut a = metres(last);
                 for &p in points {
                     let b = metres(p);
+                    // Most of the tile lies north or south of the chunk.
+                    if a.y.min(b.y) >= self.corner.y || a.y.max(b.y) <= self.corner.y - self.size.y {
+                        a = b;
+                        continue;
+                    }
                     let row = |y: f32| ((self.corner.y - y) / step.y + 0.5).floor().clamp(0., CELLS as f32) as usize;
                     for (j, cuts) in rows.iter_mut().enumerate().take(row(a.y.min(b.y))).skip(row(a.y.max(b.y))) {
                         let y = self.corner.y - (j as f32 + 0.5) * step.y;

@@ -3,7 +3,7 @@
 //! holds how built up the neighbourhood is. `kinds` weighs the materials.
 use super::raster::{self, Segment};
 use super::{Class, Vec2, MAX_WORK, RIM, STEP};
-use crate::scenery::mvt::ground::{Areas, Surface};
+use crate::scenery::mvt::ground::{Areas, Patch, Surface};
 use std::ops::Range;
 
 /// The grid spans the same square as the road distance (street_map.rs).
@@ -134,16 +134,34 @@ fn spread(field: &mut Vec<u8>, reach: usize) {
 /// Whether people walk at `p`: near one of `places`, or on the way from one
 /// to another, bends included.
 fn walked(p: Vec2, places: &[Vec2]) -> bool {
+    if places.iter().any(|q| (*q - p).length_squared() < WALKED * WALKED) { return true; }
     let mut around = [f32::INFINITY; 12];
     for d in places.iter().map(|q| *q - p) {
         let far = d.length_squared();
-        if far < WALKED * WALKED { return true; }
         if far < BETWEEN * BETWEEN {
             let k = (d.to_angle().rem_euclid(std::f32::consts::TAU) * (12. / std::f32::consts::TAU)) as usize % 12;
             around[k] = around[k].min(far.sqrt());
         }
     }
     (0..12).any(|k| (4..9).any(|across| around[k] + around[(k + across) % 12] < BETWEEN))
+}
+
+/// Whether a place at `p`, give or take `slack` cells, can matter to a
+/// street on the grid.
+pub(super) fn matters(p: Vec2, slack: f32) -> bool {
+    // The middle of a piece can lie this far off the grid.
+    let reach = Vec2::splat(BETWEEN + 60. / STEP + slack);
+    p.cmpgt(-reach).all() && p.cmplt(reach + SIZE as f32).all()
+}
+
+/// Whether the bounds of a patch meet the grid. Most of a tile is off it.
+fn on_grid(areas: &Areas, patch: &Patch, project: impl Fn(Vec2) -> Vec2) -> bool {
+    let points = areas.rings[patch.rings.clone()].iter().flat_map(|r| &areas.points[r.clone()]);
+    let (lo, hi) = points.fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), &p| (lo.min(p.into()), hi.max(p.into())));
+    if lo.x > hi.x { return false; }
+    let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)].map(project);
+    let (low, high) = corners.iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    low.cmplt(Vec2::splat(SIZE as f32 + 1.)).all() && high.cmpgt(Vec2::splat(-1.)).all()
 }
 
 /// How built up a block is, from its softened share of roofs and its zone.
@@ -236,6 +254,14 @@ pub(super) struct Painter {
     work: usize,
 }
 
+/// The streets piece by piece, those with sidewalks last.
+#[derive(Default)]
+pub(super) struct Walks {
+    /// Dense blocks, spread to the streets around them.
+    town: Vec<u8>,
+    pieces: Vec<(bool, Segment)>,
+}
+
 const MAX_CROSSINGS: usize = 2 * SIZE * SIZE;
 
 /// Zones and roofs first, then [`Painter::settle`], then the cover.
@@ -255,7 +281,7 @@ impl Painter {
 
     pub fn zones(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
         for patch in &areas.patches {
-            if let Some(level) = patch.surface.zone() {
+            if let Some(level) = patch.surface.zone().filter(|_| on_grid(areas, patch, &project)) {
                 self.trace(&areas.points, &areas.rings[patch.rings.clone()], &project, Brush::Zone((level * 255.) as u8));
             }
         }
@@ -293,16 +319,14 @@ impl Painter {
     /// mapped crossings and footways (`places`, in cells, or None before the
     /// details load). Elsewhere a minor road needs paved ground beside it or
     /// a kerb the car measured (ground.wgsl).
-    pub fn sidewalks(&mut self, rows: Range<usize>, segments: &[Segment], roads: &[u8], places: Option<impl Iterator<Item = Vec2>>, work: &mut usize) {
-        // Of ground.wgsl's limits: no sidewalk, but no gravel shoulder either.
-        const EDGED: f32 = 0.31 * 255.;
+    pub fn walks(&self, segments: &[Segment], places: Option<impl Iterator<Item = Vec2>>) -> Walks {
         let mut town: Vec<u8> = self.blocks[0].iter().zip(&self.blocks[1])
             .map(|(&d, &z)| (level(f32::from(d) / 255., f32::from(z) / 255.) * 255.) as u8).collect();
         spread(&mut town, TOWN);
         // One of several within a few metres is enough.
         let places = places.map(|points| {
             let spot = |p: &Vec2| (*p / 12.).to_array().map(|v| v.floor() as i32);
-            let mut places: Vec<Vec2> = points.collect();
+            let mut places: Vec<Vec2> = points.filter(|&p| matters(p, 0.)).collect();
             places.sort_unstable_by_key(spot);
             places.dedup_by_key(|p| spot(p));
             places
@@ -312,16 +336,24 @@ impl Painter {
             let n = (s.a.distance(s.b) / PIECE).ceil().max(1.) as usize;
             let homes = matches!(s.class, Class::Living | Class::Residential);
             let places = places.as_ref();
-            (0..n).map(move |k| {
+            (0..n).filter_map(move |k| {
                 let at = |k: usize| s.a.lerp(s.b, k as f32 / n as f32);
                 let piece = Segment { a: at(k), b: at(k + 1), ends: [s.ends[0] && k == 0, s.ends[1] && k + 1 == n], ..*s };
+                if !piece.on_grid() { return None; }
                 let middle = (piece.a + piece.b) * 0.5 / STEP + SIZE as f32 * 0.5;
-                (s.class >= Class::Living && (homes || places.is_none_or(|places| walked(middle, places))), piece)
+                Some((s.class >= Class::Living && (homes || places.is_none_or(|places| walked(middle, places))), piece))
             })
         }).collect();
         // Where they meet, the sidewalk goes on.
         pieces.sort_by_key(|p| p.0);
-        for (used, s) in &pieces {
+        Walks { town, pieces }
+    }
+
+    /// Lays the sidewalks of `rows`.
+    pub fn sidewalks(&mut self, rows: Range<usize>, Walks { town, pieces }: &Walks, roads: &[u8], work: &mut usize) {
+        // Of ground.wgsl's limits: no sidewalk, but no gravel shoulder either.
+        const EDGED: f32 = 0.31 * 255.;
+        for (used, s) in pieces {
             raster::visit_rows(s, rows.clone(), work, |i, near| {
                 // Wide streets go on well past the mapped edge.
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
@@ -339,7 +371,7 @@ impl Painter {
     }
 
     pub fn cover(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
-        for patch in areas.patches.iter().filter(|p| p.surface.zone().is_none()) {
+        for patch in areas.patches.iter().filter(|p| p.surface.zone().is_none() && on_grid(areas, p, &project)) {
             let (colour, kind) = style(patch.surface);
             self.trace(&areas.points, &areas.rings[patch.rings.clone()], &project, Brush::Cover(colour, kind));
         }
@@ -485,7 +517,6 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scenery::mvt::ground::Patch;
 
     fn square(low: f32, high: f32) -> Vec<[f32; 2]> {
         vec![[low, low], [high, low], [high, high], [low, high]]
@@ -649,8 +680,9 @@ mod tests {
             }
             painter.settle();
             painter.land.kinds.fill(GREEN);
+            let walks = painter.walks(segments, walked.map(|w| w.iter().map(|&p| Vec2::from(p) / STEP + SIZE as f32 * 0.5)));
             for rows in [0..200, 200..SIZE] {
-                painter.sidewalks(rows, segments, &roads, walked.map(|w| w.iter().map(|&p| Vec2::from(p) / STEP + SIZE as f32 * 0.5)), &mut { MAX_WORK });
+                painter.sidewalks(rows, &walks, &roads, &mut { MAX_WORK });
             }
             move |x: f32, y: f32| f32::from(painter.land.cover[((y / STEP) as isize + SIZE as isize / 2) as usize * SIZE + ((x / STEP) as isize + SIZE as isize / 2) as usize][3]) / 255.
         };
@@ -671,6 +703,16 @@ mod tests {
         assert!(homes(60., -56.) == 1. && homes(60., 154.) < 0.1);
         let service = paint(&[street(-60., Class::Service)], None);
         assert!(service(60., -56.) < 0.32);
+    }
+
+    #[test]
+    fn only_patches_that_meet_the_grid_are_traced() {
+        let meets = |low, high| {
+            let areas = areas(square(low, high), Surface::Water);
+            on_grid(&areas, &areas.patches[0], |p| p)
+        };
+        assert!(meets(-900., 900.) && meets(-9., 3.) && meets(500., 900.));
+        assert!(!meets(-90., -5.) && !meets(520., 900.));
     }
 
     #[test]

@@ -76,6 +76,12 @@ fn gap(p: Vec2, w: &Way) -> (f32, Vec2) {
     (p.distance(foot), foot)
 }
 
+/// Whether `p` can be within `reach` of the way, by its bounds. Few are.
+fn beside(p: Vec2, w: &Way, reach: f32) -> bool {
+    p.x >= w.a.x.min(w.b.x) - reach && p.x <= w.a.x.max(w.b.x) + reach
+        && p.y >= w.a.y.min(w.b.y) - reach && p.y <= w.a.y.max(w.b.y) + reach
+}
+
 fn half_width(class: Class, width: f32) -> f32 {
     let usual = match class {
         Class::Footway | Class::Cycleway => 1.2,
@@ -136,13 +142,14 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
         }
         for _ in 0..2 {
             for w in ways.iter().filter(carriageway) {
+                if !beside(at, w, w.half + 1.) { continue; }
                 let (d, foot) = gap(at, w);
                 if d < w.half + 0.6 {
                     at = foot + (at - foot).normalize_or(Vec2::Y) * (w.half + 0.9);
                 }
             }
         }
-        let clear = |p: Vec2| ways.iter().filter(carriageway).all(|w| gap(p, w).0 >= w.half + 0.5)
+        let clear = |p: Vec2| ways.iter().filter(carriageway).all(|w| !beside(p, w, w.half + 1.) || gap(p, w).0 >= w.half + 0.5)
             && clearance(p).is_none_or(|d| d > 0.3)
             && driven(p).is_none_or(|(d, need, _)| d >= need);
         clear(at).then_some(at)
@@ -153,7 +160,7 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
         for &p in &d.lamps {
             let at = place.point(p);
             if at.length() > REACH { continue; }
-            let street = ways.iter().map(|w| (gap(at, w), w)).filter(|((d, _), w)| *d < w.half + 9.)
+            let street = ways.iter().filter(|w| beside(at, w, w.half + 10.)).map(|w| (gap(at, w), w)).filter(|((d, _), w)| *d < w.half + 9.)
                 .min_by(|a, b| (a.0.0 - a.1.half).total_cmp(&(b.0.0 - b.1.half)));
             let (toward, class) = street.map_or((Vec2::Y, Class::Footway), |((_, foot), w)| ((foot - at).normalize_or(Vec2::Y), w.class));
             if let Some(moved) = settle(at).filter(|q| q.distance(at) < 5.) {
@@ -188,7 +195,7 @@ fn lined(class: Class) -> bool {
 /// Through roads are lit where homes are near.
 fn built_up(at: Vec2, class: Class, ways: &[Way]) -> bool {
     matches!(class, Class::Living | Class::Residential)
-        || ways.iter().any(|w| matches!(w.class, Class::Living | Class::Residential) && gap(at, w).0 < 60.)
+        || ways.iter().any(|w| matches!(w.class, Class::Living | Class::Residential) && beside(at, w, 61.) && gap(at, w).0 < 60.)
 }
 
 /// Mast positions beside one street, with the direction back to it. Small

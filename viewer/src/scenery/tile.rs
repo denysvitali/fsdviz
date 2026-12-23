@@ -211,6 +211,12 @@ impl TileId {
         unmercator(f64::from(self.x) + u, f64::from(self.y) + v, self.z)
     }
 
+    /// (lat, lon) of the corners, clockwise from the north-west.
+    pub fn corners(self) -> [(f64, f64); 4] {
+        let ((north, west), (south, east)) = (self.lat_lon(0.0, 0.0), self.lat_lon(1.0, 1.0));
+        [(north, west), (north, east), (south, east), (south, west)]
+    }
+
     pub fn center(self) -> (f64, f64) {
         self.lat_lon(0.5, 0.5)
     }
@@ -305,12 +311,7 @@ pub fn imagery_source(tile: TileId, google: Google) -> Source {
 }
 
 fn free_source(tile: TileId) -> Source {
-    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
-    let swiss = tile.z <= Source::SwissImage.max_zoom()
-        && corners.iter().all(|&(u, v)| {
-            let (lat, lon) = tile.lat_lon(u, v);
-            in_switzerland(lat, lon)
-        });
+    let swiss = tile.z <= Source::SwissImage.max_zoom() && tile.corners().iter().all(|&(lat, lon)| in_switzerland(lat, lon));
     if swiss {
         Source::SwissImage
     } else {
@@ -324,6 +325,12 @@ mod tests {
 
     fn deg(lat: f64, lon: f64) -> (f64, f64) {
         (lat.to_radians(), lon.to_radians())
+    }
+
+    #[test]
+    fn corners_are_those_of_the_tile() {
+        let t = TileId { z: 18, x: 137_274, y: 91_812 };
+        assert_eq!(t.corners(), [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| t.lat_lon(u, v)));
     }
 
     #[test]

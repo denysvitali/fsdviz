@@ -83,6 +83,8 @@ pub struct Scenery {
     pub street: Option<street::Street>,
     /// Its correction, also on roads whose kerbs we don't know.
     pub road: Option<snap::Estimate>,
+    /// The driven path about the car it matched them along (`RoadMask::route`).
+    pub path: Option<Vec<[f32; 2]>>,
     /// Trees, lamps, crossings and classified roads around the car.
     pub details: details::Nearby,
     /// The source's Google routing, read each pump.
@@ -130,6 +132,7 @@ impl Scenery {
             snap: snap::Snap::default(),
             street: None,
             road: None,
+            path: None,
             details: details::Nearby::default(),
             google: Google::Off,
         }
@@ -322,6 +325,7 @@ impl Scenery {
         self.last = None;
         self.street = None;
         self.road = None;
+        self.path = None;
     }
 }
 

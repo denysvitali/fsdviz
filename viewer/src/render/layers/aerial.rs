@@ -103,11 +103,17 @@ impl View {
 
 /// Metres from (lat, lon) to the nearest point of `tile`.
 pub fn distance(lat: f64, lon: f64, tile: TileId) -> f64 {
-    let (cx, cy) = mercator(lat, lon, tile.z);
+    apart(mercator(lat, lon, 0), tile, tile.width_m())
+}
+
+/// The same from the car's place on the world (0..1) and the tile's width.
+fn apart((cx, cy): (f64, f64), tile: TileId, width: f64) -> f64 {
+    let n = f64::from(1u32 << tile.z);
+    let (cx, cy) = (cx * n, cy * n);
     let (x, y) = (f64::from(tile.x), f64::from(tile.y));
     let ex = (x - cx).max(cx - (x + 1.0)).max(0.0);
     let ey = (y - cy).max(cy - (y + 1.0)).max(0.0);
-    ex.hypot(ey) * tile.width_m()
+    ex.hypot(ey) * width
 }
 
 /// The quadtree within `radius` metres (≤ [`REACH`]) at screen density:
@@ -122,10 +128,12 @@ pub fn plan(lat: f64, lon: f64, radius: f64, max_zoom: u8, google: Google, view:
     }
     let max_zoom = max_zoom.clamp(BASE_ZOOM, MAX_ZOOM);
     let bases = crate::scenery::tile::around(lat, lon, radius, BASE_ZOOM, 16);
+    let car = mercator(lat, lon, 0);
     // (tile, distance, texel / pixel; 0 once final)
     let entry = |t: TileId| {
-        let d = distance(lat, lon, t);
-        let need = if t.z < max_zoom { t.width_m() / 256.0 / view.pixel(d) } else { 0.0 };
+        let width = t.width_m();
+        let d = apart(car, t, width);
+        let need = if t.z < max_zoom { width / 256.0 / view.pixel(d) } else { 0.0 };
         (t, d, need)
     };
     let mut leaves: Vec<(TileId, f64, f64)> = bases.iter().map(|&t| entry(t)).filter(|e| e.1 <= radius).take(max_leaves).collect();
@@ -242,10 +250,15 @@ impl RoadMask {
 
     /// The mask at `time` for the car at `pose`.
     pub fn at(log: &Log, poses: Poses<'_>, pose: &PoseSample, time: f64) -> RoadMask {
+        Self::along(log, time, || Self::route(log, poses, pose, time))
+    }
+
+    /// The mask at `time` about the [`Self::route`] there.
+    pub fn along(log: &Log, time: f64, route: impl FnOnce() -> Vec<[f32; 2]>) -> RoadMask {
         let Some(half) = half_widths(log, time) else {
             return RoadMask { points: vec![], half: [0.0; 2] };
         };
-        RoadMask { points: Self::route(log, poses, pose, time), half }
+        RoadMask { points: route(), half }
     }
 
     /// Manoeuvring (`still`), a pad along the driven path alone. It stays
@@ -314,8 +327,8 @@ impl RoadMask {
     }
 
     /// About the driven path alone, which holds still.
-    pub fn on_route(log: &Log, poses: Poses<'_>, pose: &PoseSample, time: f64) -> Self {
-        Self { points: Self::route(log, poses, pose, time), half: [PAD; 2] }
+    pub fn on_route(route: Vec<[f32; 2]>) -> Self {
+        Self { points: route, half: [PAD; 2] }
     }
 
     /// The driven path is also useful for bridge crossings without lane data.

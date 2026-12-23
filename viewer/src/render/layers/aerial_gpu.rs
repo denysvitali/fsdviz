@@ -810,12 +810,13 @@ impl SceneLayer for Aerial {
         }
 
         // Place each leaf with the finest texture loaded for it.
-        let mut mask = RoadMask::at(f.log, f.poses, &pose, f.time);
+        let route = r.scenery.path.clone().unwrap_or_else(|| RoadMask::route(f.log, f.poses, &pose, f.time));
+        let mut mask = RoadMask::along(f.log, f.time, || route.clone());
         // Parking lane guesses can come and go for seconds as we turn.
         // Keep the driven path clear of photographed shadows and cars
         // in Satellite too, even between lane packets.
         let still = manoeuvring(f.log, f.time);
-        mask.settle(still, || RoadMask::route(f.log, f.poses, &pose, f.time));
+        mask.settle(still, || route.clone());
         let street = r.scenery.street;
         if let Some(road) = street {
             mask.follow_street(road);
@@ -824,7 +825,7 @@ impl SceneLayer for Aerial {
         // On the map a recording's laid road is all the car saw. Bays around
         // tracked cars and the lane ahead would come and go beside it.
         let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.settled);
-        let ground = if settled { RoadMask::on_route(f.log, f.poses, &pose, f.time) } else { mask.clone() };
+        let ground = if settled { RoadMask::on_route(route) } else { mask.clone() };
         let frontage = if street.is_some() && !settled {
             let mut rows = ground.frontage(&[f.tracks, f.parked].concat());
             if f.live_edge && still == 0. && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
@@ -884,8 +885,8 @@ impl SceneLayer for Aerial {
                 None if r.display_mode.uses_map() => (leaf, p.blank(), None),
                 None => continue,
             };
-            let project = |frame: &crate::analysis::geo::GeoFrame| [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| {
-                let (lat, lon) = leaf.lat_lon(u, v);
+            let outline = leaf.corners();
+            let project = |frame: &crate::analysis::geo::GeoFrame| outline.map(|(lat, lon)| {
                 let s = frame.to_scene(lat, lon);
                 [s.x, s.z]
             });

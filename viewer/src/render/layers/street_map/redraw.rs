@@ -14,6 +14,7 @@ enum Part {
     Roads,
     Lanes(usize),
     Ends,
+    Paths,
     Walks(usize),
     Finish,
 }
@@ -40,6 +41,7 @@ pub(super) struct Redraw {
     overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
+    walks: land::Walks,
     part: Part,
 }
 
@@ -75,6 +77,7 @@ impl Redraw {
             route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
             highways: vec![],
             roads: None,
+            walks: Default::default(),
             part: Part::Built,
         }
     }
@@ -123,22 +126,30 @@ impl Redraw {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
                     self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
-                Part::Walks(0)
+                Part::Paths
             }
-            Part::Walks(row) => {
-                let end = row + SIZE / 2;
+            Part::Paths => {
                 if let Some(roads) = &self.roads {
                     let walked = details.tiles.iter().any(|(_, d)| !d.roads.is_empty()).then(|| details.tiles.iter().flat_map(|(tile, d)| {
                         let project = cell(model(*tile));
-                        let paths = d.roads.iter().filter(|r| r.class == Class::Footway).flat_map(|r| r.line.windows(2)).flat_map(|w| {
+                        let paths = d.roads.iter().filter(|r| r.class == Class::Footway).flat_map(|r| r.line.windows(2)).filter(move |w| {
+                            // Most of a tile is out of reach.
+                            let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
+                            land::matters(project((a + b) * 0.5), a.distance(b) * (land::SIZE as f32 / SPAN))
+                        }).flat_map(|w| {
                             let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
                             let steps = (a.distance(b) / WALK).ceil().min(200.);
                             (0..=steps as usize).map(move |k| a.lerp(b, k as f32 / steps.max(1.)))
                         });
                         d.crossings.iter().map(|c| Vec2::from(c.at)).chain(paths).map(project)
                     }));
-                    self.painter.sidewalks(row..end, &roads.segments, &self.pixels, walked, &mut { MAX_WORK });
+                    self.walks = self.painter.walks(&roads.segments, walked);
                 }
+                Part::Walks(0)
+            }
+            Part::Walks(row) => {
+                let end = row + SIZE / 2;
+                self.painter.sidewalks(row..end, &self.walks, &self.pixels, &mut { MAX_WORK });
                 if end < SIZE { Part::Walks(end) } else { Part::Cover }
             }
             Part::Finish => {
@@ -199,6 +210,8 @@ impl Redraw {
             let back = model(tile.id).inverse();
             tile.cuts = cuts.placed(|p| point(&back, p));
         }
+        // Whole tiles so far, several times the map.
+        segments.retain(raster::Segment::on_grid);
         self.roads = Some(raster::Drawing::new(segments, MAX_WORK));
     }
 }

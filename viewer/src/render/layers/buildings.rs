@@ -23,7 +23,7 @@ use crate::render::renderer::Renderer;
 use crate::render::turn::Job;
 use crate::scenery::{section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
 use crate::ui::layers::DisplayMode;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 const ZOOM: u8 = 14;
@@ -408,7 +408,7 @@ impl RealBuildings {
     // Use the uncorrected frame, like the imagery matcher. The map also
     // matches divided roads and those outside towns: it has no photo to
     // hide a carriageway beside our lanes.
-    fn street(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame, held: f64, mapped: bool) -> Option<street::Street> {
+    fn street(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame, held: f64, mapped: bool, path: &OnceCell<Vec<[f32; 2]>>) -> Option<street::Street> {
         if !mapped && !self.urban(geo, f) {
             return None;
         }
@@ -418,8 +418,9 @@ impl RealBuildings {
         let single_lane = f.live_edge && section.single_lane() && half[0] + half[1] <= 7.5;
         let survey = self.survey(geo, mapped, single_lane);
         let vehicles = f.tracks.iter().filter(|t| super::lane_road::vehicle(t)).copied();
-        let path = aerial::RoadMask::route(f.log, f.poses, &f.pose?, f.time);
-        survey.finish(section, street::with_traffic(half, vehicles), &path, held as f32)
+        let pose = f.pose?;
+        let path = path.get_or_init(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
+        survey.finish(section, street::with_traffic(half, vehicles), path, held as f32)
             .filter(|s| mapped || s.twoway || (s.estimate.right.abs() <= street::ONE_WAY_LIMIT && s.half == half))
     }
 
@@ -566,7 +567,7 @@ impl SceneLayer for RealBuildings {
         }
         self.eased = Some(f.time);
         self.last = Some(signature);
-        (r.scenery.street, r.scenery.road) = (None, None);
+        (r.scenery.street, r.scenery.road, r.scenery.path) = (None, None, None);
         self.busy = false;
         let pose = f.pose.filter(|p| p.heading.is_finite());
         let (true, Some(pose)) = (on, pose) else { return self.hide(r) };
@@ -656,7 +657,9 @@ impl SceneLayer for RealBuildings {
 
         let mapped = r.display_mode.uses_map();
         let held = if r.scenery.solved() { 0. } else { r.scenery.snap().right };
-        let street = self.street(geo, f, held, mapped);
+        let path = OnceCell::new();
+        let street = self.street(geo, f, held, mapped, &path);
+        r.scenery.path = path.into_inner();
         for t in &self.tiles {
             if let Data::Planned(plan) = &t.data {
                 r.scenery.survey(t.id, &plan.streets, |time| Section::lanes(f.log, time, aerial::street_widths(f.log, time)?));
@@ -674,7 +677,8 @@ impl SceneLayer for RealBuildings {
         // Reuse the local road grid to leave junction mouths open in
         // Satellite, including through a turn where alignment drops out.
         if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
-            let route = || f.pose.map(|p| aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
+            let path = &r.scenery.path;
+            let route = || path.clone().unwrap_or_else(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
             let until = crate::render::now_ms() + 10.;
             loop {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
