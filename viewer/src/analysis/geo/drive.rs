@@ -10,10 +10,10 @@
 //! metres) and mapped centrelines across the driving direction only.
 //! Reweighted Gauss-Newton on a block tridiagonal system: linear in the
 //! drive's length.
-use super::super::pose::{angle, interpolate, PoseSample};
+use super::super::pose::{angle, PoseSample, Poses};
 use super::super::route::{geographic, local_position, Fix, LocalPose, RADIUS};
 use super::super::terrain::smoothstep;
-use super::{fit, presence, Fit, Fix2, GeoFrame, Pair, MAX_BIAS, MAX_FIXES, MOVING, WINDOW};
+use super::{antenna, fit, plane_at, presence, Fit, Fix2, GeoFrame, Pair, MAX_BIAS, MAX_FIXES, MOVING, WINDOW};
 use crate::scenery::street::Line;
 use crate::scenery::TileId;
 use glam::{DMat3, DVec2, DVec3};
@@ -259,14 +259,13 @@ impl Segment {
             if i > 0 && (f.lat, f.lon) == (fixes[i - 1].lat, fixes[i - 1].lon) {
                 continue;
             }
-            let Some(p) = interpolate(poses, f.time) else { continue };
+            let Some((p, speed)) = plane_at(Poses::Local(poses), f.time) else { continue };
             let k = (((p.meters - first.meters) / SPACING).round() as usize).min(knots.len().checked_sub(1)?);
-            let (a, b) = (local_position(origin, (f.lat, f.lon)), DVec2::new(p.east, p.north));
+            let (a, b) = (local_position(origin, (f.lat, f.lon)), DVec2::from(antenna(&p, speed)));
             let sum = &mut knots[k].fixes;
             *sum = (sum.0 + 1., sum.1 + DVec2::from(a), sum.2 + b);
-            let moving = interpolate(poses, f.time - 0.5).is_some_and(|q| p.meters - q.meters >= 0.5 * MOVING);
             let heading = (f.heading.is_finite() && p.heading.is_finite()).then_some((f64::from(f.heading), p.heading));
-            pairs.push((k, Pair { a, b: (b.x, b.y), heading, moving, weight: 1. }));
+            pairs.push((k, Pair { a, b: (b.x, b.y), heading, moving: speed >= MOVING, weight: 1. }));
         }
         for k in &mut knots {
             if k.fixes.0 > 0. {

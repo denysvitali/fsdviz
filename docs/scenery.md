@@ -242,7 +242,8 @@ The scene follows local poses; GPS only anchors and orients it.
 - The distance scale is learned from GPS, favours 1× on short tracks and is capped at ±2%. It applies only to the car's displacement. Photos and buildings keep their geographic dimensions.
 - `quality` (0–1) follows the expected error 200 m out (≤ 2 m → 1, ≥ 8 m → 0) and fades 10–60 s from the nearest fix. Photos use it. The 3D map uses `presence`: full up to 18 m, gone at 30 m or 60 s from a fix.
 - Without local poses the pose plane is the GPS route's own: exact.
-- GPS-to-pose latency is assumed zero. The antenna offset is uncalibrated.
+- Fixes lie ahead of the rear axle: 0.8 m, plus 40 ms of travel (`antenna` in [`geo.rs`](../viewer/src/analysis/geo.rs), recordings and live alike). Turns and changes of speed tell the two apart without a map: three drives gave 0.7–0.9 m and 30–50 ms. That is one car, so another model may differ by some decimetres.
+- After that a drive's fixes still lie about 1.4 m off the map, the same way for the whole drive. That is probably the map's datum. Learning it from the roads gained recordings under 5 cm, and holding a live correction for longer than a minute gained nothing, so it stays.
 - Measure movement and fit on a recording with [`registration_replay`](../viewer/src/render/layers/registration_replay.rs). It lists the map tiles it needs. Judge a change by the tail of the misfit and by buildings on the road, as well as by movement.
 
 

@@ -46,8 +46,10 @@ const MAX_BIAS: f64 = 0.02;
 const MAX_FIXES: usize = 600;
 /// Bound each backwards scan of the pose or GPS stream.
 const MAX_STEPS: usize = 8192;
-/// GPS time minus pose time for the same place. Not yet measured on a car.
-const LAG: f64 = 0.0;
+/// Fixes lie this far ahead of the rear axle, metres, and this many seconds
+/// of travel further (docs/scenery.md § Registration).
+const AHEAD: f64 = 0.8;
+const LEAD: f64 = 0.04;
 /// Cauchy scale for position residuals, metres.
 const SCALE: f64 = 4.0;
 /// Cauchy scale for heading residuals, radians.
@@ -370,6 +372,13 @@ fn segment_start(poses: &[LocalPose], time: f64) -> f64 {
     poses[i].time
 }
 
+/// Where a fix taken at `p` belongs in the pose plane.
+fn antenna(p: &PoseSample, speed: f64) -> (f64, f64) {
+    if !p.heading.is_finite() { return (p.east, p.north); }
+    let (ahead, (sin, cos)) = (AHEAD + LEAD * speed, p.heading.sin_cos());
+    (p.east + ahead * cos, p.north + ahead * sin)
+}
+
 /// Pose-plane position, heading and speed at `time`, within one segment.
 fn plane_at(poses: Poses<'_>, time: f64) -> Option<(PoseSample, f64)> {
     with_poses!(poses, p => {
@@ -412,9 +421,9 @@ fn knot(route: &[Fix], poses: Poses<'_>, time: f64) -> Option<Knot> {
         let a = local_position(anchor, (f.lat, f.lon));
         let (b, heading, moving) = match poses {
             Poses::Local(_) => {
-                let Some((p, speed)) = plane_at(poses, f.time - LAG) else { continue };
+                let Some((p, speed)) = plane_at(poses, f.time) else { continue };
                 let heading = (f.heading.is_finite() && p.heading.is_finite()).then_some((f64::from(f.heading), p.heading));
-                ((p.east, p.north), heading, speed >= MOVING)
+                (antenna(&p, speed), heading, speed >= MOVING)
             }
             // The pose plane is the route's own tangent plane.
             Poses::Gps(_) => ((f.east, f.north), None, true),
@@ -553,7 +562,8 @@ pub(crate) mod tests {
         (c * e - s * n + OFFSET.0, s * e + c * n + OFFSET.1)
     }
 
-    /// 50 Hz local poses (rotated, offset) and 10 Hz noisy GPS with jumps.
+    /// 50 Hz local poses (rotated, offset) and 10 Hz noisy GPS with jumps,
+    /// ahead of the rear axle as in a car.
     pub(super) fn drive(seconds: f64, noise: f64) -> (Vec<LocalPose>, Vec<Fix>) {
         let (mut poses, mut route, mut rng) = (vec![], vec![], Rng(0x9e37_79b9_7f4a_7c15));
         let mut path = (0.0_f64, 0.0_f64, 0.3_f64);
@@ -570,7 +580,8 @@ pub(crate) mod tests {
             }
             if i % 10 == 0 {
                 let jump = if i % 370 == 0 && i > 0 { 60.0 } else { 0.0 };
-                let (e, n) = (path.0 + noise * rng.normal() + jump, path.1 + noise * rng.normal());
+                let ahead = AHEAD + LEAD * 15.;
+                let (e, n) = (path.0 + ahead * path.2.cos() + noise * rng.normal() + jump, path.1 + ahead * path.2.sin() + noise * rng.normal());
                 let (lat, lon) = geographic(ORIGIN, e, n);
                 add_fix(&mut route, t, lat, lon, (path.2 + 0.02 * rng.normal()) as f32);
             }
@@ -597,7 +608,7 @@ pub(crate) mod tests {
         let mut route = vec![];
         for i in 0..=3000 {
             let t = i as f64 / 50.;
-            let (lat, lon) = geographic(ORIGIN, (i / 5) as f64 * 2., 0.);
+            let (lat, lon) = geographic(ORIGIN, (i / 5) as f64 * 2. + AHEAD + LEAD * 20., 0.);
             add_pose(&mut poses, t, 1, (t * 20.2) as f32, 0., 0.);
             add_fix(&mut route, t, lat, lon, 0.);
         }
@@ -613,6 +624,38 @@ pub(crate) mod tests {
         assert!((at(1300.).distance(at(1200.)) - 100.).abs() < 0.001);
         route.dedup_by(|a, b| a.lon == b.lon);
         assert_eq!(knot(&route, local, 60.), Some(k));
+    }
+
+    /// Around blocks with stops. The fixes run ahead of the car, whichever
+    /// way it drives: an offset in the map could not absorb that.
+    #[test]
+    fn the_car_stands_behind_its_fixes_live_and_in_a_recording() {
+        let (mut poses, mut route, mut cars) = (vec![], vec![], vec![]);
+        let (mut e, mut n, mut h) = (0_f64, 0_f64, 0.3_f64);
+        for i in 0..=6000 {
+            let t = f64::from(i) * 0.02;
+            let (speed, turn) = match t % 30. { p if p < 16. => (12., 0.), p if p < 22. => (5., 0.2618), p if p < 26. => (0., 0.), _ => (8., 0.) };
+            h += turn * 0.02;
+            (e, n) = (e + speed * 0.02 * h.cos(), n + speed * 0.02 * h.sin());
+            let (x, y) = to_local((e, n));
+            add_pose(&mut poses, t, 1, x as f32, y as f32, angle(h + THETA) as f32);
+            if i % 5 == 0 {
+                let ahead = AHEAD + LEAD * speed;
+                let (lat, lon) = geographic(ORIGIN, e + ahead * h.cos(), n + ahead * h.sin());
+                add_fix(&mut route, t, lat, lon, angle(h) as f32);
+            }
+            cars.push((e, n));
+        }
+        let solved = drive::Drive::new(&route, &poses);
+        for t in [40., 57., 71., 90., 110.] {
+            let live = frame(&mut Registration::default(), &poses, &route, t).unwrap();
+            let replay = solved.at(&route, &pose_at(&poses, t).unwrap(), t).unwrap();
+            for geo in [live, replay] {
+                let (x, y) = local_position(ORIGIN, geo.car());
+                let car = cars[(t * 50.) as usize];
+                assert!((x - car.0).hypot(y - car.1) < 0.2, "t={t}: {:.2} {:.2}", x - car.0, y - car.1);
+            }
+        }
     }
 
     #[test]
