@@ -1,6 +1,7 @@
 //! Draws the next map around a new anchor, one part per frame: a whole
 //! map takes several frames' time and the car needs one every 48 m.
 use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
+use crate::analysis::route::{geographic, local_position};
 use crate::render::layers::underpass::Cuts;
 use glam::Mat4;
 
@@ -50,9 +51,19 @@ fn cell(m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
     move |p| (point(&m, p) / SPAN + 0.5) * land::SIZE as f32
 }
 
+/// The nearest place to put an anchor. All maps in a tile share their pixels
+/// (and the cells of hillside.rs), so a new one draws the same kerbs and the
+/// same ground: rounding never moves a house.
+fn lattice(at: (f64, f64)) -> (f64, f64) {
+    const STEP: f64 = 2. * SPAN as f64 / SIZE as f64;
+    let from = TileId::containing(at.0, at.1, 14).center();
+    let (e, n) = local_position(from, at);
+    geographic(from, (e / STEP).round() * STEP, (n / STEP).round() * STEP)
+}
+
 impl Redraw {
     pub fn new(geo: &GeoFrame, route: Vec<[f32; 2]>, tiles: Vec<TileId>, networks: Vec<tiles::Tile>, details: u64, overhead: &Overhead) -> Self {
-        let anchor = geo.car();
+        let anchor = lattice(geo.car());
         let to_map = geo.enu_to_scene(anchor).inverse();
         Self {
             anchor, tiles, networks, details,

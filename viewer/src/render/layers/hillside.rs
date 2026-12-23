@@ -487,14 +487,18 @@ mod tests {
         TileId::containing(47.3769_f64.to_radians(), 8.5417_f64.to_radians(), 14)
     }
 
-    /// Going north, now at the middle of the tile.
+    /// Going north at 10 m/s, now at the middle of the tile.
     fn frame() -> GeoFrame {
+        frame_at(30.)
+    }
+
+    fn frame_at(time: f64) -> GeoFrame {
         let mut route = vec![];
         for i in 0..=300 {
             let (lat, lon) = geographic(place().center(), 0., f64::from(i) - 300.);
             add_fix(&mut route, f64::from(i) / 10., lat, lon, std::f32::consts::FRAC_PI_2);
         }
-        Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap()
+        Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, time).as_ref(), time).unwrap()
     }
 
     /// Houses as boxes (min, max, height above ground of their underside).
@@ -598,6 +602,26 @@ mod tests {
         assert!((house - 8.1).abs() < 0.6 && tower == house, "{house} {tower}");
         assert_eq!((front, across), (0., 0.));
         assert!((raised.most() - house).abs() < 0.1);
+    }
+
+    /// A house on a slope halfway between a low and a high street: which one
+    /// is nearer is a matter of centimetres.
+    #[test]
+    fn a_house_stands_as_high_wherever_the_map_was_drawn_from() {
+        let house = plan(&[([30., -46.], [42., -34.], 0.)]);
+        let mut streets = plan(&[]);
+        streets.roads = [-60., -20.].map(|n| super::street_map::network::tests::road(Class::Residential, false, &[[-300., n], [300., n]])).into();
+        let mut stood = vec![];
+        for k in 0..12 {
+            let mut map = StreetMap::default();
+            map.update(&frame_at(18. + f64::from(k) * 0.37), Vec::new, std::iter::once(&streets), &Nearby::default(), || true);
+            let anchor = map.anchor().unwrap();
+            let (e, n) = local_position(place().center(), anchor);
+            let height = (0..SIZE * SIZE).map(|i| { let p = centre(i) + Vec2::new(e as f32, n as f32); 400. + 0.3 * (p.y + 60.).clamp(0., 40.) }).collect();
+            let field = Field::new(&Relief::new(Site::new(&map, anchor, height, &[])).unwrap(), &[], &[]);
+            stood.push(stands(&field, &house, [-e as f32, -n as f32])[0]);
+        }
+        assert!(stood.iter().all(|h| (h - stood[0]).abs() < 0.05), "{stood:?}");
     }
 
     #[test]
