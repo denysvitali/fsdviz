@@ -9,7 +9,7 @@ pub mod seen;
 pub mod strokes;
 pub mod tiles;
 
-use super::bridges::ALONGSIDE;
+use super::bridges::{Overhead, ALONGSIDE};
 use super::buildings_mesh::Plan;
 use crate::analysis::geo::GeoFrame;
 use crate::scenery::details::{Class, Nearby};
@@ -49,8 +49,11 @@ pub struct StreetMap {
     pub land: land::Land,
     /// The next map, drawn a part per frame.
     redraw: Option<redraw::Redraw>,
-    /// The `Nearby::revision` drawn.
+    /// The `Nearby::revision` and [`Overhead::version`] drawn.
     details: u64,
+    decks: u64,
+    /// Bridges above our road, which are not part of this map.
+    pub overhead: std::rc::Rc<Overhead>,
     pub revision: u64,
 }
 
@@ -90,12 +93,12 @@ impl StreetMap {
     pub fn update<'a>(&mut self, geo: &GeoFrame, route: impl FnOnce() -> Vec<[f32; 2]>, features: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby, turn: impl FnOnce() -> bool) -> bool {
         let away = |anchor: Option<(f64, f64)>| anchor.map_or(f32::INFINITY, |a| geo.to_scene(a.0, a.1).length());
         let ids = || features.clone().map(|p| p.tile);
-        if away(self.anchor) < 48. && self.details == details.revision && self.tiles.iter().map(|t| t.id).eq(ids()) {
+        if away(self.anchor) < 48. && self.details == details.revision && self.decks == self.overhead.version && self.tiles.iter().map(|t| t.id).eq(ids()) {
             self.redraw = None;
             return false;
         }
-        if self.redraw.as_ref().is_none_or(|r| away(Some(r.anchor)) > 48. || r.details != details.revision || !r.tiles.iter().copied().eq(ids())) {
-            self.redraw = Some(redraw::Redraw::new(geo, route(), ids().collect(), self.tiles.clone(), details.revision));
+        if self.redraw.as_ref().is_none_or(|r| away(Some(r.anchor)) > 48. || r.details != details.revision || r.decks != self.overhead.version || !r.tiles.iter().copied().eq(ids())) {
+            self.redraw = Some(redraw::Redraw::new(geo, route(), ids().collect(), self.tiles.clone(), details.revision, &self.overhead));
         }
         // Nothing useful on screen: don't wait.
         let whole = away(self.anchor) > SPAN * 0.25;
@@ -103,7 +106,7 @@ impl StreetMap {
         while let Some(mut next) = self.redraw.take() {
             if next.step(geo, features.clone(), details) {
                 self.anchor = Some(next.anchor);
-                (self.tiles, self.details) = (next.networks, next.details);
+                (self.tiles, self.details, self.decks) = (next.networks, next.details, next.decks);
                 (self.pixels, self.islands, self.land) = (next.pixels, next.islands, next.painter.land);
                 self.revision += 1;
                 return false;

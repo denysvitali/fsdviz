@@ -92,12 +92,17 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Overpasses
 
-[`bridges.rs`](../viewer/src/render/layers/bridges.rs) and [`bridges.wgsl`](../viewer/src/render/shaders/bridges.wgsl) share the building tiles and GPS alignment.
+[`bridges.rs`](../viewer/src/render/layers/bridges.rs) plans the decks around the car from the building tiles (`lines.rs` decks, `ride.rs` ours or overhead, `ends.rs` ramps and columns, `mesh.rs`). [`bridges.wgsl`](../viewer/src/render/shaders/bridges.wgsl) and `bridges_gpu.rs` draw them.
 
-- The driven route stays at ground level. Road, path and rail bridges crossing it at an angle rise above it. A footpath crossing a road on the same bridge level stays on its deck. Railways and narrow service bridges can also use a mapped street beneath them, so they stay in place on a curving approach. Adjacent railway tracks share a deck with sleepers and rails. Parallel ways running along the route stay flat. Adjacent decks share a span. In Full, the bridge shadow fills gaps outside the lanes from imagery on either side of the crossing.
-- A span between the chase camera and the car fades as a whole. On the 3D map, decks leave a soft shade underneath instead of a cast shadow.
-- The map gives centrelines and relative order. Width by road class, 6.5 m per level, ramps, supports and railings are illustrative. Never use these estimates for clearance.
-- Up to eight crossings within 175 m. The camera cuts away the deck where it would hide the car. The Car skyline uses the existing swisstopo elevation grid with shaded detail.
+- The road we drive stays at ground level, also on a bridge. So does its other carriageway. Every other deck stands above that, however it bends and at whatever angle it passes over us.
+- Which deck is ours comes from [matching the whole route](../viewer/src/render/layers/bridges/ride.rs) to the map. We only change between roads that meet, so a street below a viaduct is not mistaken for the viaduct, even where it is nearer. On a loop that leads up to the deck it passes under, whichever comes sooner counts. Live reads the path so far and follows the mapped road ahead.
+- Decks follow their mapped line and end where it ends. Neighbours on one level share a structure, and a footway beside a road stays on its deck. A deck is one level above the highest it crosses. The map's own level numbers only order them.
+- Beyond the end the road comes down a ramp between walls, along the mapped road, once no other road and not our path is in the way. Without room it comes down before its end, or ends on an abutment. Columns stand clear of every road and of our path.
+- From above, a deck opens around the car and leaves its edges, columns and shade. From below it is overhead. On the 3D map, decks leave a soft shade instead of a cast shadow. In Full, the shade also fills gaps outside the lanes from imagery on either side.
+- The map gives centrelines and relative order. Width by road class, 6.5 m per level, ramps, columns and railings are illustrative. Never use these estimates for clearance.
+- Up to 32 decks within 340 m, planned again every 90 m: at most 2.5 ms on a desktop in the densest interchange recorded, and 38 k of 72 k vertices. Between plans a frame costs 0.02 ms.
+- Trees whose crown would grow into a deck and lamps below one are left out.
+- The Car skyline uses the existing swisstopo elevation grid with shaded detail.
 
 ## Buildings
 

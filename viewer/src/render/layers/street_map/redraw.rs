@@ -1,6 +1,6 @@
 //! Draws the next map around a new anchor, one part per frame: a whole
 //! map takes several frames' time and the car needs one every 48 m.
-use super::{follows, land, raster, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
+use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
 use crate::render::layers::underpass::Cuts;
 use glam::Mat4;
 
@@ -26,11 +26,14 @@ pub(super) struct Redraw {
     pub networks: Vec<tiles::Tile>,
     /// The `Nearby::revision` drawn.
     pub details: u64,
+    pub decks: u64,
     pub pixels: Vec<u8>,
     pub islands: Vec<u8>,
     pub painter: land::Painter,
     /// The driven path about the anchor.
     route: Vec<Vec2>,
+    /// The decks above it.
+    overhead: Vec<Vec<Vec2>>,
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
     part: Part,
@@ -45,11 +48,13 @@ fn cell(m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
 }
 
 impl Redraw {
-    pub fn new(geo: &GeoFrame, route: Vec<[f32; 2]>, tiles: Vec<TileId>, networks: Vec<tiles::Tile>, details: u64) -> Self {
+    pub fn new(geo: &GeoFrame, route: Vec<[f32; 2]>, tiles: Vec<TileId>, networks: Vec<tiles::Tile>, details: u64, overhead: &Overhead) -> Self {
         let anchor = geo.car();
         let to_map = geo.enu_to_scene(anchor).inverse();
         Self {
             anchor, tiles, networks, details,
+            decks: overhead.version,
+            overhead: overhead.about(anchor),
             pixels: vec![0; SIZE * SIZE],
             islands: vec![0; SIZE * SIZE],
             painter: land::Painter::new(land::Land::default()),
@@ -156,7 +161,7 @@ impl Redraw {
             let first = segments.len();
             if !s.structure {
                 cuts.outside(s.a, s.b, |a, b| segments.push(raster::Segment { a, b, ends: [s.ends[0] || a != s.a, s.ends[1] || b != s.b], ..*s }));
-            } else if follows(s.a, s.b, &self.route) {
+            } else if follows(s.a, s.b, &self.route) && !Overhead::holds(&self.overhead, s.a, s.b) {
                 segments.push(*s);
             }
             if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }

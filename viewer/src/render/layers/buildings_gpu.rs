@@ -226,8 +226,8 @@ impl BuildingsPainter {
         }
     }
 
-    pub fn bridges(&mut self, spans: &[super::bridges::Crossing], fade: f32) {
-        self.bridges.update(&self.kit, spans, fade);
+    pub fn bridges(&mut self, over: &super::bridges::Overpasses, model: Mat4, lanes: [f64; 2], fade: f32) {
+        self.bridges.update(&self.kit, over, model, lanes, fade);
     }
 
     fn tile(&mut self, id: TileId) -> Option<&mut Tile> {

@@ -258,6 +258,8 @@ pub struct Bridge {
     pub layer: u8,
     pub railway: bool,
     pub path: bool,
+    /// One way, along the line.
+    pub oneway: bool,
 }
 
 const MAX_BRIDGES: usize = 512;
@@ -511,11 +513,12 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
             _ => continue,
         };
         let level = order.unwrap_or(1.0).clamp(1.0, 3.0) as u8;
-        lines(geom, layer.scale, &mut bridges, |line| {
+        lines(geom, layer.scale, &mut bridges, |mut line| {
             if out.bridges.len() >= MAX_BRIDGES {
                 return Err(Error::TooLarge);
             }
-            out.bridges.push(Bridge { line, half_width, layer: level, railway: class == b"rail", path: class == b"path" });
+            if one_way < 0.0 { line.reverse(); }
+            out.bridges.push(Bridge { line, half_width, layer: level, railway: class == b"rail", path: class == b"path", oneway: one_way != 0.0 });
             Ok(())
         })?;
     }

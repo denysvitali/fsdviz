@@ -171,7 +171,7 @@ impl Plan {
             }
             ground.push(road.placed(line));
         }
-        let bridges = super::bridges::Way::tile(&frame, roads.bridges, &streets);
+        let bridges = super::bridges::Way::tile(&frame, roads.bridges);
         let mut plan = Plan {
             streets,
             roads: ground,

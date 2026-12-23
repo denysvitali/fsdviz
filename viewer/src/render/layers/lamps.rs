@@ -20,6 +20,8 @@ const APART: f32 = 13.;
 /// oncoming one. Bends and junctions are wider than mapped.
 const KERB_SIDE: f32 = 4.4;
 const FAR_SIDE: f32 = 7.2;
+/// A bridge's deck past the road on it, with room for the lantern's arm.
+const DECK: f32 = 2.;
 
 /// One mast, east/north metres about the anchor.
 #[repr(C)]
@@ -108,7 +110,8 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
     let mut ways = vec![];
     for (place, d) in tiles {
         for road in &d.roads {
-            let half = half_width(road.class, road.width);
+            // A mast by a bridge clears the parapet, one below it the deck.
+            let half = half_width(road.class, road.width) + if road.structure { DECK } else { 0. };
             let mut last = None;
             for &p in &road.line {
                 let p = place.point(p);

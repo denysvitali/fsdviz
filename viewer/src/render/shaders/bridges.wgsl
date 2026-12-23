@@ -1,93 +1,153 @@
-// Local coordinates run along and across the deck in metres.
+// Decks in metres about an anchor (render/layers/bridges/mesh.rs): local
+// coordinates run along and across the deck, right positive.
+struct Works {
+    model: mat4x4f,
+    lanes: vec4f, // our carriageway's half widths left and right, opacity
+    slots: array<vec4f, 96>, // presence, metres to lower the deck
+    roads: array<vec4f, 32>, // our road nearest to a deck: point, direction
+}
+
+@group(1) @binding(8) var<uniform> works: Works;
+
+const CONCRETE = 0u;
+const ASPHALT = 1u;
+const RAILWAY = 2u;
+const RAIL = 3u;
+const SHADE = 4u;
+const EDGE = 5u;
+const COLUMN = 6u;
+
 struct Span {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) local: vec2f,
-    @location(3) @interpolate(flat) params: vec4f,
-    @location(4) under: vec4f,
+    // Half width on this side, height of the surface, presence.
+    @location(3) size: vec3f,
+    @location(4) @interpolate(flat) finish: u32,
+    // Metres right of the middle of our carriageway, and its half width.
+    @location(5) lane: vec2f,
+}
+
+struct SpanIn {
+    @location(0) position: vec3f,
+    @location(1) normal: vec4f,
+    @location(2) local: vec2f,
+    @location(3) size: vec2f,
+    @location(4) kind: u32,
+}
+
+const NOWHERE: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
+
+fn raised(v: SpanIn) -> vec3f {
+    let drop = select(works.slots[v.kind & 255u].y, 0.0, v.kind >> 8u == SHADE);
+    return (works.model * vec4f(v.position.xy, v.position.z - drop, 1.0)).xyz;
 }
 
 @vertex
-fn vs_bridge(@location(0) position: vec3f, @location(1) normal: vec3f,
-    @location(2) local: vec2f, @location(3) params: vec4f, @location(4) under: vec4f) -> Span {
-    var span = params;
-    if (params.w < 3.5) {
-        span.z *= cutaway(under, params);
-    }
-    return Span(frame.view_proj * vec4f(position, 1.0), position, normal, local, span, under);
+fn vs_bridge(v: SpanIn) -> Span {
+    let slot = works.slots[v.kind & 255u];
+    let world = raised(v);
+    let road = works.roads[(v.kind & 255u) / 3u];
+    let off = v.position.xy - road.xy;
+    let right = off.x * road.w - off.y * road.z;
+    let lanes = works.lanes;
+    var out: Span;
+    out.clip = select(NOWHERE, frame.view_proj * vec4f(world, 1.0), slot.x > 0.0);
+    out.world = world;
+    out.normal = (works.model * vec4f(v.normal.xyz, 0.0)).xyz;
+    out.local = v.local;
+    out.size = vec3f(v.size.x, v.size.y - slot.y, slot.x);
+    out.finish = v.kind >> 8u;
+    out.lane = vec2f(right - (lanes.y - lanes.x) * 0.5, (lanes.x + lanes.y) * 0.5);
+    return out;
 }
 
 @vertex
-fn vs_bridge_shadow(@location(0) position: vec3f, @location(3) params: vec4f) -> @builtin(position) vec4f {
+fn vs_bridge_shadow(v: SpanIn) -> @builtin(position) vec4f {
     // Only the solid structure casts shadows. On the 3D map a low sun would
     // sweep a hard edge far along the road: the soft shade below is enough.
-    let solid = params.w < 3.0 && params.z > 0.5 && frame.scenery.y < 0.5;
-    return select(vec4f(2.0, 2.0, 2.0, 1.0), frame.shadow * vec4f(position, 1.0), solid);
+    let finish = v.kind >> 8u;
+    let solid = finish != RAIL && finish != SHADE && works.slots[v.kind & 255u].x > 0.5 && frame.scenery.y < 0.5;
+    return select(NOWHERE, frame.shadow * vec4f(raised(v), 1.0), solid);
 }
 
-// Fades the whole span while it stands between the chase camera and the
-// car, or right beside that line. A hole would leave loose slabs around it.
-fn cutaway(under: vec4f, params: vec4f) -> f32 {
-    let centre = under.xy;
-    let normal = vec2f(-under.w, under.z);
-    let top = params.y;
+// Share to dissolve. From above, a deck opens around the car below it and
+// its edges only where they cover the car. From below it is simply overhead.
+fn opened(in: Span) -> f32 {
+    let car = vec3f(0.0, 0.9, 0.0);
     let eye = frame.camera.xyz;
-    var gap = 1e3;
-    for (var k = 0u; k <= 8u; k++) {
-        let p = mix(vec3f(0.0, 0.9, 0.0), eye, f32(k) / 8.0);
-        let across = max(abs(dot(p.xz - centre, normal)) - params.x, 0.0) / 3.0;
-        let above = max(abs(p.y - top + 0.3) - 1.0, 0.0);
-        gap = min(gap, max(across, above));
-    }
-    return smoothstep(0.4, 3.4, gap);
+    let ray = eye - car;
+    let k = clamp(dot(in.world - car, ray) / dot(ray, ray), 0.0, 1.0);
+    let sight = (1.0 - smoothstep(0.0, 1.0, distance(in.world, car + ray * k) - mix(1.6, 0.9, k))) * smoothstep(0.0, 0.15, k)
+        * (1.0 - smoothstep(-0.2, 0.2, in.world.y - eye.y));
+    let under = in.size.y - 1.4;
+    let over = smoothstep(under - 0.2, under + 0.5, eye.y) * smoothstep(2.4, 4.4, in.size.y);
+    let t = clamp((under - car.y) / max(ray.y, 0.1), 0.0, 1.0);
+    let slim = in.finish == EDGE || in.finish == RAIL || in.finish == COLUMN;
+    let reach = mix(8.5, 3.0, t) * select(1.0, 0.4, slim);
+    let hole = 1.0 - smoothstep(reach, reach * 1.6, distance(in.world.xz, mix(car.xz, eye.xz, t)));
+    return max(sight, over * hole);
+}
+
+fn visible(world: vec3f) -> f32 {
+    return works.lanes.z * (1.0 - smoothstep(150.0, 235.0, length(world.xz)));
+}
+
+// Dissolving, not blending: what stays writes depth, and nothing behind a
+// see-through deck may go missing.
+fn dissolves(in: Span, share: f32) -> bool {
+    return fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715)))) < share;
 }
 
 // The aerial photo contains the deck, hiding both carriageways beneath.
-// Outside the recorded lanes continue the verges and road from either
-// side of the span. The far mosaic crosses tile boundaries and softens cars.
+// Outside the recorded lanes continue the ground from either side of the
+// span. The far mosaic crosses tile boundaries and softens cars.
 fn beneath(in: Span, opacity: f32) -> vec4f {
-    let w = in.params.x;
+    let w = in.size.x;
     let d = in.local.y;
     let map = frame.scenery.y > 0.5;
     let shade = select(1.0 - smoothstep(w - 0.8, w + 3.8, abs(d)), 1.0 - smoothstep(w - 3.0, w + 6.8, abs(d)), map);
     let strength = select(select(0.54, 0.35, frame.camera.w > 0.0), 0.5, map);
     let contact = vec4f(0.022, 0.032, 0.046, 1.0) * (strength * shade);
-    let outside = smoothstep(0.1, 2.8, abs(in.under.z) - in.under.w);
+    let outside = smoothstep(0.1, 2.8, abs(in.lane.x) - in.lane.y);
     let cover = outside * (1.0 - smoothstep(w + 0.3, w + 3.9, abs(d)));
     if (map || cover * ortho.look.x < 0.001) { return contact * opacity; }
-    let centre = in.world.xz - d * in.under.xy;
-    let delta = in.under.xy * (w + 6.0);
+    let centre = in.world.xz - d * in.normal.xz;
+    // A side that runs on into the next deck has no width of its own.
+    let half = min(w, 12.0);
+    let delta = in.normal.xz * (half + 6.0);
     let a = ortho_uv(ortho.far, centre - delta);
     let b = ortho_uv(ortho.far, centre + delta);
     let before = textureSampleLevel(ortho_far, ortho_sampler, a, 0.5) * inside(a);
     let after = textureSampleLevel(ortho_far, ortho_sampler, b, 0.5) * inside(b);
-    let photo = mix(before, after, smoothstep(-w - 4.0, w + 4.0, d));
+    let photo = mix(before, after, smoothstep(-half - 4.0, half + 4.0, d));
     let base = photo_albedo(photo.rgb / max(photo.a, 0.001));
     let lit = env_lit(base, vec3f(0.0, 1.0, 0.0), in.world) * (1.0 - 0.45 * shade);
     let ground = finish(mix(lit, air(in.world), haze(in.world)));
     return mix(contact, vec4f(ground, 1.0), cover * ortho.look.x * photo.a) * opacity;
 }
 
+// Soft contact shade across the ground, including the flat photographed span.
+@fragment
+fn fs_shade(in: Span) -> @location(0) vec4f {
+    let ground = beneath(in, visible(in.world) * in.size.z * smoothstep(2.0, 4.5, in.size.y));
+    if (ground.a < 0.003) { discard; }
+    return ground;
+}
+
 @fragment
 fn fs_bridge(in: Span) -> @location(0) vec4f {
     let aa = max(fwidth(in.local), vec2f(0.01));
-    let width = in.params.x;
+    let width = in.size.x;
     let side = abs(in.local.y);
-    let finish_id = u32(in.params.w);
-    var opacity = in.params.z * (1.0 - smoothstep(120.0, 175.0, length(in.world.xz)));
-    // Soft contact shade across the ground, including the flat photographed span.
-    if (finish_id == 4u) {
-        let ground = beneath(in, opacity);
-        if (ground.a < 0.003) { discard; }
-        return ground;
-    }
-    if (opacity < 0.01) { discard; }
+    var opacity = visible(in.world);
+    if (opacity < 0.01 || dissolves(in, max(opened(in), 1.0 - in.size.z))) { discard; }
     let noise = grain(in.local + vec2f(0.0, in.world.y)) - 0.5;
     var base = vec3f(0.40, 0.39, 0.365) * (1.0 + 0.16 * noise);
-    if (finish_id == 1u) {
+    if (in.finish == ASPHALT) {
         base = deck_top(in.local, width, aa, noise);
-    } else if (finish_id == 2u) {
+    } else if (in.finish == RAILWAY) {
         // One or more tracks across a shared bed of ballast.
         let count = max(1.0, round(2.0 * width / 4.4));
         let spacing = 2.0 * width / count;
@@ -96,13 +156,13 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         let steel = bar(abs(d - 0.72), 0.04, aa.y);
         base = mix(vec3f(0.14, 0.12, 0.105) * (1.0 + 0.46 * noise), vec3f(0.25), tie);
         base = mix(base, vec3f(0.43, 0.45, 0.46), steel);
-    } else if (finish_id == 3u) {
+    } else if (in.finish == RAIL) {
         opacity *= railing(in, aa);
         if (opacity < 0.02) { discard; }
         base = vec3f(0.30, 0.32, 0.34);
     } else {
         let joint = abs(fract(in.local.x / 4.0) - 0.5) * 4.0;
-        let seam = 1.0 - smoothstep(0.015, 0.035 + aa.x, joint);
+        let seam = select(1.0 - smoothstep(0.015, 0.035 + aa.x, joint), 0.0, in.finish == COLUMN);
         base *= 1.0 - 0.28 * seam * min(1.0, 0.05 / aa.x);
         if (abs(in.normal.y) < 0.5) {
             // Rain streaks run down from the coping.
@@ -111,11 +171,11 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         }
         if (in.normal.y < -0.8) {
             // Occlusion where the girders meet the underside of the slab.
-            let girder = abs(side - 0.64 * width);
+            let girder = abs(side - 0.64 * min(width, 6.0));
             base *= mix(0.46, 0.84, smoothstep(0.28, 1.2, girder));
         }
         // The slab's overhang shades the girders and the abutments.
-        let below = in.params.y - 0.82 - in.world.y;
+        let below = in.size.y - 0.82 - in.world.y;
         base *= mix(1.0, mix(0.5, 0.88, smoothstep(0.0, 3.0, below)), smoothstep(-0.03, 0.03, below));
         base *= mix(0.6, 1.0, smoothstep(0.0, 1.8, in.world.y));
     }

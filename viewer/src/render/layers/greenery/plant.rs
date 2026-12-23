@@ -16,6 +16,8 @@ const PLANTS: usize = 512;
 const PIECES: usize = 768;
 /// Longest straight piece of a hedge or fence: a driveway drops only one.
 const PIECE: f32 = 6.;
+/// Bushes below this height fit under a deck, metres.
+const CLEARANCE: f32 = 4.;
 /// Nothing invented grows this near a mapped road, metres. Kerbs, driveways
 /// and junction mouths are not on the map: on recorded drives one in seven
 /// of the trees put closer stood on asphalt, and one in fifty beyond.
@@ -199,7 +201,7 @@ fn half_width(class: Class) -> f32 {
     }
 }
 
-struct Road { a: Vec2, b: Vec2, half: f32, sidewalk: f32 }
+struct Road { a: Vec2, b: Vec2, half: f32, sidewalk: f32, bridge: bool }
 
 impl Road {
     fn beyond(&self, p: Vec2) -> f32 {
@@ -221,12 +223,18 @@ fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
             for w in road.line.windows(2) {
                 if near(Vec2::from(w[0]) + shift, Vec2::from(w[1]) + shift, half) {
                     let [a, b] = [w[0], w[1]].map(|p| local(site.plan.tile, tile, p));
-                    out.push(Road { a, b, half, sidewalk });
+                    out.push(Road { a, b, half, sidewalk, bridge: road.structure });
                 }
             }
         }
     }
     out
+}
+
+/// Whether a crown would grow into a deck, on the bridge or from below.
+/// Drawn decks are up to a metre wider than the road on them.
+fn under_deck(roads: &[Road], at: Vec2, height: f32, radius: f32) -> bool {
+    height > CLEARANCE && roads.iter().any(|r| r.bridge && r.beyond(at) < radius + 1.5)
 }
 
 /// Metres from `from`'s centre to metres from `tile`'s.
@@ -279,6 +287,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             }
             // Street trees are pruned clear of the facade.
             radius = radius.min(walls(at, 6.).max(1.2) * 0.9);
+            if under_deck(&roads, at, height, radius) { continue; }
             plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, root: Root::default() });
         }
     }
@@ -330,7 +339,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 else if k > 0.93 { Species::Conifer }
                 else { Species::Broadleaf };
             let (height, radius) = shape(species, r[2], wood);
-            if house < radius * 0.75 + 0.9
+            if house < radius * 0.75 + 0.9 || under_deck(&roads, at, height, radius)
                 // A tree in the photo may well stand on the sidewalk.
                 || roads.iter().any(|s| {
                     let verge = if green { s.sidewalk * 0.6 } else if wood || s.sidewalk < 1. { s.sidewalk } else { VERGE };
@@ -427,6 +436,20 @@ pub mod tests {
         assert!((VERGE..8.).contains(&edge(&Photo::default())));
         // One in the photo is really there.
         assert!(edge(&photo) < VERGE);
+    }
+
+    #[test]
+    fn no_crown_grows_into_a_deck_but_bushes_fit_below() {
+        let mut plan = wood();
+        let deck = |structure| crate::scenery::details::Road { structure, ..road(Class::Motorway, true, &[[-200., -30.], [200., -60.]]) };
+        plan.roads = vec![deck(true)];
+        let tree = |x, y| Tree { at: [x, y], height: 12., conifer: false };
+        let details = [(TILE, Rc::new(Details { trees: vec![tree(20., -38.), tree(20., -80.)], ..Default::default() }))];
+        let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &details }, &Photo::default());
+        let gap = |p: &Plant| (p.at - Vec2::new(0., -45.)).perp_dot(Vec2::new(400., -30.).normalize()).abs() - 5.;
+        assert!(plants.iter().filter(|p| p.height > CLEARANCE).all(|p| gap(p) > p.radius + 1.));
+        assert_eq!(plants.iter().filter(|p| p.height == 12.).count(), 1);
+        assert!(plants.len() > 40);
     }
 
     #[test]

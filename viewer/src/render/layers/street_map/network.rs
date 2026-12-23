@@ -44,7 +44,7 @@ pub struct Network {
 }
 
 /// Half the paved width: mapped, or usual for the class.
-fn half(r: &Road) -> f32 {
+pub fn half(r: &Road) -> f32 {
     if (2.5..=30.).contains(&r.width) {
         return (r.width * 0.5).max(1.6);
     }

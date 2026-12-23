@@ -8,7 +8,7 @@
 //! illustrative town and farmhouses out ([`Cover`]). Shadows in Full
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
-use super::{aerial, bridges};
+use super::{aerial, bridges::{Look, Overpasses}};
 use super::buildings_fit::{self, Affine2, CoverLink, TileFit};
 use super::buildings_gpu::BuildingsPainter;
 use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
@@ -353,6 +353,7 @@ pub struct RealBuildings {
     /// recording's pavement last looked at.
     open: OpenRoad,
     laid: Option<Rc<Vec<u8>>>,
+    overpasses: Overpasses,
     residency: Residency,
     /// The resident chunks are the 3D map's.
     mapped: bool,
@@ -481,6 +482,7 @@ impl SceneLayer for RealBuildings {
     fn reset_history(&mut self) {
         // The ground stays: only indices and metres driven start over.
         self.tiles.iter_mut().for_each(|t| t.fit.renew());
+        self.overpasses.renew();
         self.traffic = None;
         self.last = None;
     }
@@ -635,6 +637,11 @@ impl SceneLayer for RealBuildings {
         r.scenery.settle(&f.log.route, &pose, f.time, estimate);
         // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
+        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt }, self.tiles.iter().filter_map(|t| match &t.data {
+            Data::Planned(plan) => Some(&**plan),
+            _ => None,
+        }));
+        r.street_map.overhead = self.overpasses.overhead.clone();
         // Reuse the local road grid to leave junction mouths open in
         // Satellite, including through a turn where alignment drops out.
         if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
@@ -696,8 +703,6 @@ impl SceneLayer for RealBuildings {
             (buildings_fit::traffic(f.log, &pose, f.tracks, f.time), time, since)
         });
         let mut cover = Vec::new();
-        let mut crossings = Vec::new();
-        let mut path = None;
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
             let scene = |e: f64, n: f64| {
@@ -710,10 +715,6 @@ impl SceneLayer for RealBuildings {
             let Some(to_local) = to_local else { continue };
             match &t.data {
                 Data::Planned(plan) => {
-                    if !plan.bridges.is_empty() {
-                        let path = path.get_or_insert_with(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
-                        bridges::collect(&mut crossings, &plan.bridges, model, path);
-                    }
                     cover.push((t.id, to_local, tile_bounds(t.id)));
                     t.fit.follow(plan, &to_local, f.log, f.poses, &pose, f.live_edge);
                     t.fit.plan(plan, &to_local, &ahead);
@@ -823,15 +824,9 @@ impl SceneLayer for RealBuildings {
         // More to mesh, unless the budget is spent.
         self.busy |= changed && want.iter().any(|w| !self.residency.holds(w));
         p.visible = drawn;
-        if !crossings.is_empty() {
-            if let Some(half) = aerial::half_widths(f.log, f.time) {
-                for span in &mut crossings {
-                    span.set_lanes(half);
-                }
-            }
-        }
-        p.bridges(&crossings, fade);
-        let bridge = crossings.first().map_or(0.0, |s| nearness(f64::from(s.distance)));
+        let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);
+        p.bridges(&self.overpasses, geo.enu_to_scene(self.overpasses.anchor), lanes, fade);
+        let bridge = self.overpasses.nearest(&geo).map_or(0.0, |d| nearness(d.into()));
         let near = self.residency.nearest().map_or(bridge, |d| nearness(d).max(bridge));
         r.scenery_haze.report(Source::Buildings, if drawn { fade * near } else { 0.0 });
         p.shadows = f.quality == Quality::Full && fade > 0.5
