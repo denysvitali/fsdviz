@@ -135,9 +135,9 @@ pub struct Relief {
     /// Height of the nearest road there, and metres past its kerb.
     road: Vec<f32>,
     gap: Vec<f32>,
-    /// Lift by the tiles alone, and where the map keeps it level.
+    /// Lift by the tiles alone, and the most a bank from the mapped kerb allows.
     rise: Vec<f32>,
-    level: Vec<bool>,
+    bank: Vec<f32>,
 }
 
 #[derive(Clone, Default)]
@@ -212,6 +212,13 @@ fn nearest(seeds: impl Fn(usize) -> bool) -> Vec<u32> {
     from
 }
 
+/// How high a bank gets `past` metres from its foot.
+/// Exact near a kerb, so that the foot runs as straight as the kerb does and
+/// not in steps from cell to cell.
+fn from_foot(past: f32) -> f32 {
+    past.max(0.) * SLOPE
+}
+
 /// The highest ground under `want` that rises no steeper than [`SLOPE`], and
 /// by a further `step` behind a wall.
 fn bank(want: &mut [f32], step: &[f32]) {
@@ -263,8 +270,8 @@ impl Relief {
             if edge || height[i].is_nan() { continue; }
             rise[i] = felt(height[i] - road[i] - (soft[i] - road[i]) * smoothstep(4., 16., away), NOISE);
         }
-        let level = (0..height.len()).map(|i| beyond[i] < walk[i]).collect();
-        rise.iter().any(|&v| v > 0.05).then(|| Rc::new(Self { height, road, gap, rise, level }))
+        let bank = (0..height.len()).map(|i| if beyond[i] < Site::RIM { from_foot(beyond[i] - walk[i]) } else { MOST }).collect();
+        rise.iter().any(|&v| v > 0.05).then(|| Rc::new(Self { height, road, gap, rise, bank }))
     }
 }
 
@@ -272,14 +279,16 @@ impl Field {
     /// `seen` is what the car remembers of the road's edges, `level` other
     /// ground that something stood on.
     pub fn new(relief: &Rc<Relief>, seen: &[Edge], level: &[Level]) -> Self {
-        let mut lift: Vec<f32> = relief.rise.iter().zip(&relief.level).map(|(&v, &l)| if l { 0. } else { v }).collect();
+        let mut lift: Vec<f32> = relief.rise.iter().zip(&relief.bank).map(|(&v, &b)| v.min(b)).collect();
         let mut step = vec![0.; lift.len()];
         for e in seen {
             // The mapped kerb can be metres off. The measured one holds, and
             // the map draws a footway behind a low one.
             let wall = e.height > WALL;
             let start = if wall { FOOT } else { WALK };
-            if e.past < start { lift[e.cell] = 0.; } else if e.past < Site::RIM { lift[e.cell] = relief.rise[e.cell]; }
+            if e.past < start { lift[e.cell] = 0.; } else if e.past < Site::RIM {
+                lift[e.cell] = relief.rise[e.cell].min(if wall { MOST } else { from_foot(e.past - start) });
+            }
             // The scans stop at 1.5 m, so the wall takes its height from here.
             if wall && e.past >= start { step[e.cell] = relief.rise[e.cell].min(2.5 * e.past); }
         }
@@ -556,6 +565,26 @@ mod tests {
         // A parked car on the bank stands on level ground.
         let parked = Field::new(&relief, &[], &[Level { at: Vec2::new(16., 10.), radius: 2. }]);
         assert!(lift(&field, 16.) > 4. && lift(&parked, 16.) < 0.4 && lift(&parked, 30.) > 5.5);
+    }
+
+    /// The pavement ends at the foot of the bank. Cells there are as wide as
+    /// the pavement, so their steps would show.
+    #[test]
+    fn a_bank_begins_in_a_line_along_a_street_that_runs_askew() {
+        let across = Vec2::new(0.8, -0.6);
+        let mut streets = plan(&[]);
+        streets.roads = vec![super::street_map::network::tests::road(Class::Residential, false, &[[-180., -240.], [180., 240.]])];
+        let mut map = StreetMap::default();
+        map.update(&frame(), Vec::new, std::iter::once(&streets), &Nearby::default(), || true);
+        let height = |i| if centre(i).dot(across) > 4. { 405. } else { 400. };
+        let site = Site::new(&map, map.anchor().unwrap(), (0..SIZE * SIZE).map(height).collect(), &[]);
+        let field = Field::new(&Relief::new(site).unwrap(), &[], &[]);
+        let foot: Vec<f32> = (-120..120).map(|k| {
+            let on = -across.perp() * k as f32 * 0.5;
+            (0..400).map(|d| d as f32 * 0.05).find(|&d| field.at((on + across * d).into()) > 0.3).unwrap()
+        }).collect();
+        let (lo, hi) = foot.iter().fold((f32::MAX, 0_f32), |(a, b), &d| (a.min(d), b.max(d)));
+        assert!(hi - lo < 0.45, "{lo}..{hi}");
     }
 
     #[test]
