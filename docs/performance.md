@@ -65,6 +65,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - At 60 Hz each frame has 16.67 ms. At 90 Hz it has 11.11 ms and at 120 Hz, 8.33 ms. Compare `p95Ms` and `p99Ms` with the interval for the target display. The `over8Ms` and `over16Ms` counters always use 8 ms and 16.67 ms.
 - Check that `mapTiles` is positive. Without network access the map costs nothing. Compare the same clip, mode and renderer across runs and check that similar amounts of scenery loaded.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
+- `slowestFps` is the rate that the slowest second's worth of consecutive frames could sustain. `--min-fps=N` fails a run below it. CI requires 60 on the demo ([`site.yml`](../.github/workflows/site.yml)). Its runners have no GPU, so this catches slow CPU work per frame but not slow shaders or overdraw. Check those with `--realtime` on real hardware.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
 
 ## Keep frames short

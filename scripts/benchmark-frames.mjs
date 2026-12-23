@@ -1,12 +1,13 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
-// --max-p95 and --max fail the run above a limit. --profile adds the costliest
-// functions, by name in a build without wasm-opt (docs/performance.md).
+// --max-p95 and --max fail the run above a limit, --min-fps when the slowest
+// second falls below one. --profile adds the costliest functions, by name
+// in a build without wasm-opt (docs/performance.md).
 import { execFileSync } from "node:child_process";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
@@ -14,17 +15,18 @@ import { chromium } from "playwright";
 const args = process.argv.slice(2);
 const limit = (name) => {
   const text = args.find((a) => a.startsWith(`--${name}=`))?.split("=")[1];
-  if (text != null && !(Number(text) > 0)) throw Error(`--${name} needs milliseconds`);
+  if (text != null && !(Number(text) > 0)) throw Error(`--${name} needs a positive number`);
   return text == null ? Infinity : Number(text);
 };
 const [maxP95, max] = [limit("max-p95"), limit("max")];
+const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 0;
 const realtime = args.includes("--realtime");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
 if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -139,12 +141,18 @@ try {
   const each = (n) => Math.round(n / (realtime ? submitted.length : samples.length));
   const sorted = frames.toSorted((a, b) => a - b);
   const at = (q) => Number(sorted[Math.ceil(q * sorted.length) - 1].toFixed(2));
+  // The frame rate that the slowest second's worth of frames could sustain.
+  const second = Math.min(realtime ? 60 : hz, frames.length);
+  let slowest = 0;
+  for (let i = 0; i + second <= frames.length; i++)
+    slowest = Math.max(slowest, frames.slice(i, i + second).reduce((a, b) => a + b));
   const result = {
     start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), mapTiles,
     frames: submitted.length, callbacks: samples.length,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
       : { metric: "callback CPU", hz }),
     meanMs: Number((sorted.reduce((a, b) => a + b) / sorted.length).toFixed(2)),
+    slowestFps: Number((1000 * second / slowest).toFixed(1)),
     p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), maxMs: at(1),
     over8Ms: sorted.filter((ms) => ms > 8).length, over16Ms: sorted.filter((ms) => ms > 1000 / 60).length,
     draws: each(gl.draws), vertices: each(gl.vertices),
@@ -195,6 +203,7 @@ try {
     if (slow.length) report("slow frame", slow, slow.length);
   }
   if (result.p95Ms > maxP95 || result.maxMs > max) throw Error(`Over the limit: p95 ${result.p95Ms} ms, max ${result.maxMs} ms`);
+  if (result.slowestFps < minFps) throw Error(`The slowest second sustains ${result.slowestFps} fps, below ${minFps}`);
 } finally {
   await browser.close();
 }

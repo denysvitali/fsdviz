@@ -72,6 +72,9 @@ jobs:
           npm run preview -- --port 4173 --strictPort &
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
           node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
+      # Runners have no GPU: this times the page's own work per frame, not drawing.
+      - name: Keep up with 60 fps
+        run: node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 30 12 --min-fps=60
       - name: Survive a GPU crash
         run: |
           node scripts/replay-recovery.mjs http://localhost:4173/ public/examples/zurich.fsdv2
