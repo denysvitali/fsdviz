@@ -804,6 +804,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wall_is_straight_and_ends_square() {
+        // The drivable area wavers and rounds a corner off. Returns fill the
+        // land behind the wall, and its kerb goes on.
+        let mut evidence = Evidence::default();
+        for (i, c) in evidence.cells.iter_mut().enumerate() {
+            let at = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - 32.;
+            let edge = 0.3 * (at.y * 0.7).sin() + 0.08 * (at.y.abs() - 6.).max(0.);
+            *c = [1., (0.29 + (at.x - edge) * 0.6).clamp(0., 1.)];
+        }
+        for k in 0..240 {
+            let y = k as f32 * 0.25 - 30.;
+            for row in 0..5 {
+                evidence.returns.push(Return { at: Vec2::new(32. + 0.4 * row as f32, 32. + y), height: if y.abs() < 9. { 1.3 } else { 0.14 }, weight: 0.9 });
+            }
+        }
+        let known = outline(&evidence);
+        let wall: Vec<_> = known.lines.iter().flatten().filter(|p| p.height > 0.3).collect();
+        let reach = |pick: fn(f32, f32) -> f32| wall.iter().map(|p| p.at.y).reduce(pick).unwrap();
+        assert!((reach(f32::min) + 9.).abs() < 1.1 && (reach(f32::max) - 9.).abs() < 1.1, "{wall:?}");
+        assert!(wall.iter().all(|p| p.at.x.abs() < 0.2 && p.height > 1.1), "{wall:?}");
+        let bends = wall.windows(3).map(|w| (w[0].at - 2. * w[1].at + w[2].at).length()).fold(0., f32::max);
+        assert!(bends < 0.03, "{bends}");
+    }
+
+    #[test]
     fn a_low_face_on_a_strip_between_two_roads_is_no_wall() {
         // Land from 32 m in the east on, `wide` metres of it, with one height
         // to either side of the car.

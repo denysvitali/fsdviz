@@ -140,7 +140,6 @@ pub struct Run {
 }
 
 /// The remembered faces, with the `low` kerbs where nothing else draws them.
-/// A face grows out of its kerb rather than appear at a threshold.
 pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) -> Vec<Run> {
     let (lo, hi) = if low { (0.04, 0.1) } else { (0.25, 0.45) };
     let mut runs = vec![];
@@ -149,11 +148,9 @@ pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
             let h = f64::from(p.height);
             (p.face, EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) })
         }).collect();
-        let runs_on = |a: &(outline::Face, EdgePoint), b: &(outline::Face, EdgePoint)| (a.1.h > 0. || b.1.h > 0.) && (a.0 == b.0 || a.1.h.min(b.1.h) <= 0.);
-        runs.extend(points.chunk_by(runs_on).filter(|c| c.len() > 1).map(|c| {
-            let face = c.iter().max_by(|a, b| a.1.h.total_cmp(&b.1.h)).unwrap().0;
-            Run { face, line: c.iter().map(|p| p.1).collect() }
-        }));
+        for run in points.chunk_by(|a, b| a.1.h > 0. && b.1.h > 0. && a.0 == b.0).filter(|c| c.len() > 1) {
+            runs.push(Run { face: run[0].0, line: run.iter().map(|p| p.1).collect() });
+        }
     }
     runs
 }
@@ -167,20 +164,23 @@ pub fn wall_parts(runs: &[Vec<EdgePoint>], fast: bool) -> Vec<BoxPart> {
         let len = (a.x - b.x).hypot(a.z - b.z);
         let y = (a.h + b.h) / 2.;
         if len < 0.05 || y < 0.03 { continue; }
-        if parts.len() + 2 > capacity(fast) { break; }
+        if parts.len() + 3 > capacity(fast) { break; }
         let yaw = (a.x - b.x).atan2(a.z - b.z);
         let pitch = (b.h - a.h).atan2(len);
         let (x, z) = ((a.x + b.x) / 2., (a.z + b.z) / 2.);
         let l = len.hypot(b.h - a.h) + 0.06;
-        // Run the face down past grade even at the taller end.
-        let h = a.h.max(b.h) + 0.08;
         let width = 0.16 + 0.09 * super::terrain::smoothstep(y, 0.2, 0.5);
-        // Pitch around the lip. Rotating around the middle would push the
-        // top sideways and leave daylight under the cap.
-        let dz = 0.5 * h * pitch.sin();
-        let mut part = |position, w, h, color| parts.push(BoxPart { position, scale: [w, h, l], yaw, pitch, roll: 0., color });
-        part([x - dz * yaw.sin(), y - h * 0.5 * pitch.cos(), z - dz * yaw.cos()], width, h, WALL);
-        part([x, y, z], width + 0.035, 0.045, CAP);
+        let mut part = |position, scale, pitch, color| parts.push(BoxPart { position, scale, yaw, pitch, roll: 0., color });
+        // It stands upright from below grade to the lower end. Only what is
+        // above that slopes, turned around the lip or the top would shift.
+        let low = a.h.min(b.h);
+        part([x, (low - 0.08) / 2., z], [width, low + 0.08, len + 0.06], 0., WALL);
+        let h = (b.h - a.h).abs();
+        if h > 0.02 {
+            let dz = 0.5 * h * pitch.sin();
+            part([x - dz * yaw.sin(), y - h * 0.5 * pitch.cos(), z - dz * yaw.cos()], [width, h, l], pitch, WALL);
+        }
+        part([x, y, z], [width + 0.035, 0.045, l], pitch, CAP);
     }
     parts
 }

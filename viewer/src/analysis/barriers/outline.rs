@@ -22,6 +22,11 @@ const BLUR: f32 = 0.35;
 /// A face runs on for at least this long, metres, and so does a kerb.
 pub const FACE: f32 = 4.;
 const KERB: f32 = 8.;
+/// A wall stands where the first of its tall returns are, this far from the
+/// boundary towards the land. The soft channel cuts corners by a metre.
+const FRONT: [f32; 2] = [-1.2, 0.4];
+/// What a wall's bends cost against the distance to its returns.
+const STIFF: f64 = 10.;
 /// A wall shorter than this in the end is drawn as no wall at all.
 const WALL: f32 = 6.;
 /// A kerbed island is at least this large, square metres, and this wide.
@@ -322,6 +327,44 @@ fn relax(line: &mut [Vec2], looped: bool, held: impl Fn(usize) -> f32) {
     }
 }
 
+/// Draws a wall in straight pieces, as built: least total turning, by
+/// reweighted least squares. `held` is how much each point counts.
+fn straighten(line: &mut [Vec2], held: &[f32]) {
+    let n = line.len();
+    let mut wall: Vec<_> = line.iter().map(|p| p.as_dvec2()).collect();
+    let held: Vec<_> = held.iter().map(|w| f64::from(w.clamp(0.02, 1.))).collect();
+    let seen: Vec<_> = wall.iter().zip(&held).map(|(p, w)| p * *w).collect();
+    for _ in 0..6 {
+        // The normal equations have two diagonals to either side.
+        let mut rows: Vec<_> = held.iter().map(|w| [*w, 0., 0.]).collect();
+        for (i, w) in wall.windows(3).enumerate() {
+            let bend = STIFF / ((w[0] - 2. * w[1] + w[2]).length() + 0.004);
+            for (row, by) in rows[i..].iter_mut().zip([[1., -2., 1.], [4., -2., 0.], [1., 0., 0.]]) {
+                for (to, by) in row.iter_mut().zip(by) { *to += bend * by; }
+            }
+        }
+        let mut sum = seen.clone();
+        for i in 0..n {
+            let [d, a, b] = rows[i];
+            if i + 1 < n {
+                rows[i + 1][0] -= a * a / d;
+                rows[i + 1][1] -= a * b / d;
+                sum[i + 1] = sum[i + 1] - sum[i] * (a / d);
+            }
+            if i + 2 < n {
+                rows[i + 2][0] -= b * b / d;
+                sum[i + 2] = sum[i + 2] - sum[i] * (b / d);
+            }
+        }
+        for i in (0..n).rev() {
+            let [d, a, b] = rows[i];
+            let after = |k: usize| wall.get(i + k).copied().unwrap_or_default();
+            wall[i] = (sum[i] - after(1) * a - after(2) * b) / d;
+        }
+    }
+    for (p, w) in line.iter_mut().zip(wall) { *p = w.as_vec2(); }
+}
+
 /// What rises along a line.
 struct Rise {
     /// 0 where there is no face.
@@ -366,10 +409,13 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     // It needs returns of its own, as many as along the rest of it. A
     // driveway has none.
     let (own, usual) = (along::<0>(&own, looped, 1, 0.), along::<0>(&own, looped, 8, 0.));
+    // It ends where its own returns get low, not where the average does.
+    let mut tall: Vec<_> = faces.iter().zip(&heights).map(|((own, _), (mean, _))| own[0] / mean[0].max(LOW)).collect();
+    sustained(&mut tall, looped, 3., [f32::max, f32::min]);
     let mut out: Vec<_> = (0..n).map(|i| {
         let [height, full] = heights[i].0;
-        let there = step(own[i].1, 0.3, 1.) * step(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4);
-        there * (height.max(0.) + TALLER * step(full, 0.3, 0.6) * step(height, 1., 1.3))
+        let there = step(own[i].1, 0.3, 1.) * step(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4) * step(tall[i], 0.3, 0.7);
+        if there < 0.5 { 0. } else { height.max(0.) + TALLER * step(full, 0.3, 0.6) * step(height, 1., 1.3) }
     }).collect();
     // A post, a sign or a bin is no wall.
     sustained(&mut out, looped, FACE, [f32::min, f32::max]);
@@ -389,7 +435,17 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     }
     // Its height was smoothed past either end.
     sustained(&mut solid, looped, 3., [f32::min, |v, _| v]);
-    for (h, solid) in out.iter_mut().zip(&solid) { *h *= solid; }
+    for (h, solid) in out.iter_mut().zip(&solid) { if *solid < 0.5 { *h = 0.; } }
+    // Nor does it sink towards an end whose own returns are as high.
+    let mut from = 0;
+    for part in out.chunk_by_mut(|a, b| (*a > 0.) == (*b > 0.)) {
+        let last = part.len() - 1;
+        for i in (0..=last).filter(|_| last >= 6) {
+            let inner = part[i.clamp(3, last - 3)];
+            if faces[from + i].0[0] > 0.8 * inner.min(CEILING) { part[i] = part[i].max(inner); }
+        }
+        from += part.len();
+    }
     // A kerb is continuous: judge it by what is known a few metres around,
     // whether or not a wall is about to grow out of it.
     let mut kerb: Vec<_> = heights.iter().zip(&usual).map(|((seen, _), (_, count))| {
@@ -446,11 +502,28 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let normal = normals(&line, looped);
     let centre = SIZE as f32 * CELL * 0.5;
     let kerb = rise(&line, &normal, looped, returns);
+    let mut from = 0;
+    for run in kerb.chunk_by(|a, b| (a.height > LOW) == (b.height > LOW)) {
+        let wall = from..from + run.len();
+        from = wall.end;
+        if run[0].height <= LOW { continue; }
+        let held: Vec<_> = line[wall.clone()].iter_mut().zip(&normal[wall.clone()]).zip(run).map(|((p, out), rise)| {
+            let mut row = Spread::over(FRONT[0], FRONT[1]);
+            returns.near(*p, 1.4, |r| {
+                let d = r.at - *p;
+                let (across, along) = (d.dot(*out), d.perp_dot(*out).abs());
+                if along < 0.6 && (FRONT[0]..FRONT[1]).contains(&across) && r.height > 0.5 * rise.height.min(CEILING) { row.add(across, r.weight); }
+            });
+            *p += *out * row.quantile(0.2);
+            row.weight
+        }).collect();
+        straighten(&mut line[wall], &held);
+    }
     let refuge = island(&line).is_some_and(|area| (0. ..REFUGE).contains(&area));
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
         .map(|((k, p), ([sure], _))| {
             let clear = step(*sure, 0.1, 0.4);
-            Lip { at: p - centre, height: k.height * clear, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure, face: Face::Wall }
+            Lip { at: p - centre, height: if clear < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure, face: Face::Wall }
         }).collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
