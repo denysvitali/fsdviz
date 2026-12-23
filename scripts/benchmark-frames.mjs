@@ -1,12 +1,13 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
-// second falls below one. --profile adds the costliest functions, by name
+// second falls below one, --max-mb when the page's memory peaks above one.
+// --profile adds the costliest functions, by name
 // in a build without wasm-opt (docs/performance.md).
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
@@ -19,7 +20,7 @@ const limit = (name) => {
   if (text != null && !(Number(text) > 0)) throw Error(`--${name} needs a positive number`);
   return text == null ? Infinity : Number(text);
 };
-const [maxP95, max] = [limit("max-p95"), limit("max")];
+const [maxP95, max, maxMB] = [limit("max-p95"), limit("max"), limit("max-mb")];
 const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 0;
 const realtime = args.includes("--realtime");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
@@ -27,7 +28,7 @@ if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) =>
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -257,6 +258,7 @@ try {
   }
   if (result.p95Ms > maxP95 || result.maxMs > max) throw Error(`Over the limit: p95 ${result.p95Ms} ms, max ${result.maxMs} ms`);
   if (result.slowestFps < minFps) throw Error(`The slowest second sustains ${result.slowestFps} fps, below ${minFps}`);
+  if (result.usage.page.peakMB > maxMB) throw Error(`The page peaks at ${result.usage.page.peakMB} MB, above ${maxMB}`);
 } finally {
   await browser.close();
 }
