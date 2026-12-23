@@ -38,6 +38,9 @@ pub struct Lip {
     pub at: Vec2,
     /// Of the face above the road. 0 where no returns support one.
     pub height: f32,
+    /// Whether this is a raised kerb, 0..1: neither flat ground nor the foot
+    /// or the end of a wall.
+    pub kerb: f32,
     /// How well the edge is known here, 0..1.
     pub sure: f32,
 }
@@ -264,9 +267,16 @@ fn normals(line: &[Vec2], looped: bool) -> Vec<Vec2> {
     (0..n).map(|i| (line[beside(n, looped, i, 1)] - line[beside(n, looped, i, -1)]).normalize_or_zero().perp()).collect()
 }
 
-/// Height of the face along `line`, 0 where there is none, and how many
-/// returns there are around each point.
-fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<(f32, f32)> {
+/// What rises along a line.
+struct Rise {
+    /// 0 where there is no face.
+    height: f32,
+    kerb: f32,
+    /// How many returns there are around this point.
+    count: f32,
+}
+
+fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Rise> {
     let n = line.len();
     let mut own = vec![];
     let faces: Vec<_> = line.iter().zip(normal).map(|(&p, &out)| {
@@ -314,7 +324,11 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<(f3
             *h = (-reach..=reach).map(|k| old[beside(n, looped, i, k)]).fold(old[i], pick);
         }
     }
-    out.into_iter().zip(usual.iter().map(|u| u.1)).collect()
+    // A kerb is continuous: judge it by what is known a few metres around,
+    // whether or not a wall is about to grow out of it.
+    out.into_iter().zip(&heights).zip(&usual).map(|((height, (seen, _)), (_, count))| {
+        Rise { height, kerb: step(*count, 0.2, 0.5) * step(seen[0], 0.04, 0.09) * (1. - step(seen[0], 0.25, 0.45)), count: *count }
+    }).collect()
 }
 
 /// Moves a boundary onto the lip its returns show. Second, a high face that
@@ -343,7 +357,10 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let centre = SIZE as f32 * CELL * 0.5;
     let kerb = rise(&line, &normal, looped, returns);
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
-        .map(|(((h, _), p), ([sure], _))| Lip { at: p - centre, height: h * step(*sure, 0.1, 0.4), sure: *sure }).collect();
+        .map(|((k, p), ([sure], _))| {
+            let clear = step(*sure, 0.1, 0.4);
+            Lip { at: p - centre, height: k.height * clear, kerb: k.kerb * clear, sure: *sure }
+        }).collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
         let mut row = Spread::over(0.4, BACK);
@@ -358,10 +375,10 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let spread: Vec<_> = back.iter().zip(&mean).map(|(b, m)| ([(b.0[0] - m.0[0]).abs()], b.1)).collect();
     let spread = along(&spread, looped, 8, 0.);
     let line: Vec<_> = line.iter().zip(&normal).zip(&mean).map(|((p, out), ([d], _))| *p + *out * *d).collect();
-    let face = rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, (h, count))| {
+    let face = rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, Rise { height: h, count, .. })| {
         // A fence of posts returns less than the kerb in front of it.
-        let there = step(count / kerb[i].1.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], 0.25, 0.5)) * step(lip[i].sure, 0.1, 0.4);
-        Lip { at: line[i] - centre, height: h * there, sure: lip[i].sure }
+        let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], 0.25, 0.5)) * step(lip[i].sure, 0.1, 0.4);
+        Lip { at: line[i] - centre, height: h * there, kerb: 0., sure: lip[i].sure }
     }).collect();
     [lip, face]
 }

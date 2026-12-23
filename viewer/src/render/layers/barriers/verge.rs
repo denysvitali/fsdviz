@@ -1,6 +1,6 @@
 //! The remembered roadside (`analysis::barriers::memory`) as a texture for
 //! the ground and plant layers: signed distance past the edge of the road,
-//! confidence and height. Texels lie on fixed cells of the pose plane, so a
+//! confidence, height and whether it is a raised kerb. Texels lie on fixed cells of the pose plane, so a
 //! new scan changes only what it taught.
 use crate::analysis::barriers::memory::{Roadside, CELL, SIZE as CELLS};
 use crate::analysis::barriers::outline::{Lip, Outline};
@@ -109,8 +109,8 @@ pub fn banks(side: &Roadside) -> Rc<[Bank]> {
     banks.into()
 }
 
-/// Distance, confidence and height in each cell, from the nearest piece of
-/// the outline. Further than `RADIUS` from any, just road or land.
+/// Distance, confidence, height and kerb in each cell, from the nearest piece
+/// of the outline. Further than `RADIUS` from any, just road or land.
 pub fn raster(outline: &Outline) -> Mask {
     struct Piece {
         a: Lip,
@@ -126,17 +126,12 @@ pub fn raster(outline: &Outline) -> Mask {
         let n = line.len();
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
         let looped = line[0].at == line[n - 1].at;
-        // Where a wall runs out it passes the height of a kerb: no kerb.
-        let lip = |i: usize| {
-            let wall = line[i.saturating_sub(5)..(i + 6).min(n)].iter().any(|p| p.height > 0.5);
-            Lip { height: if wall && line[i].height < 0.3 { 0. } else { line[i].height }, ..line[i] }
-        };
         for i in 0..n - 1 {
             let own = normal(&line[i..]);
             let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
             let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
             let ab = line[i + 1].at - line[i].at;
-            pieces.push(Piece { a: lip(i), b: lip(i + 1), ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
+            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
         }
     }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
@@ -176,14 +171,14 @@ pub fn raster(outline: &Outline) -> Mask {
     }
     outline.known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
         let sure = f32::from(known.unsigned_abs()) * (255. / 127.);
-        if k == NONE { return [if known < 0 { 1 } else { 255 }, sure as u8, 0, 255]; }
+        if k == NONE { return [if known < 0 { 1 } else { 255 }, sure as u8, 0, 0]; }
         let p = &pieces[k as usize];
         let (t, delta) = project(p, centre(i));
         let (mix, d) = (|a: f32, b: f32| a + (b - a) * t, d2.sqrt());
         let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
         // Doubt about the edge itself wanes with the distance from it.
         let clear = mix(p.a.sure, p.b.sure).max((d - 1.5) / (RADIUS - 1.5));
-        [(128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8, (sure * clear.min(1.)) as u8, (mix(p.a.height, p.b.height) * 127.).round() as u8, 255]
+        [(128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8, (sure * clear.min(1.)) as u8, (mix(p.a.height, p.b.height) * 127.).round() as u8, (mix(p.a.kerb, p.b.kerb) * 255.) as u8]
     }).collect()
 }
 
@@ -200,7 +195,7 @@ mod tests {
     }
 
     fn lip(x: f32, z: f32, height: f32) -> Lip {
-        Lip { at: Vec2::new(x, z), height, sure: 1. }
+        Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1. }
     }
 
     #[test]

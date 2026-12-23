@@ -109,6 +109,7 @@ struct Edge {
     height: f32,
     marked: f32,    // past the paving supported by road paint
     face: f32,      // past the measured kerb or wall itself
+    raised: f32,    // whether the measured edge is a kerb
 }
 
 fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
@@ -143,9 +144,8 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     // stands on the ground itself.
     let settled = max(built, smoothstep(0.004, 0.04, town));
     let wall = smoothstep(0.2, 0.5, edge.height);
-    let raised = smoothstep(0.04, 0.09, edge.height) * (1.0 - wall);
-    let kerbed = mix(built * edging, settled * raised, edge.measured);
-    let lip = max(kerbed, edging * mix(0.45 * country, raised, edge.measured));
+    let kerbed = mix(built * edging, settled * edge.raised, edge.measured);
+    let lip = max(kerbed, edging * mix(0.45 * country, edge.raised, edge.measured));
     // Without a kerb the lawn frays over the tarmac.
     let frayed = kind.x * (1.0 - max(lip, edge.measured * wall));
     d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));

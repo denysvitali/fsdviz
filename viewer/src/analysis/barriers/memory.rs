@@ -552,6 +552,10 @@ pub(crate) mod tests {
         let reaches = |x: f32| inner.iter().any(|p| ((p.at + shift) - Vec2::new(x, 8.)).length() < 0.6);
         assert!(reaches(-HALF) && reaches(HALF));
         assert!(inner.iter().all(|p| p.height < 0.25));
+        // One kerb all the way, and none at the wall, its ends or its gap.
+        let past_wall = |p: &&Lip| (past(p.at + shift) - ROAD).abs() < 0.3 && p.at.x + shift.x < 0. && (2.0..22.).contains(&(p.at.y + shift.y));
+        assert!(inner.iter().filter(|p| p.at.y + shift.y < 14.).all(|p| p.kerb > 0.9));
+        assert!(side.outline.lines.iter().flatten().filter(past_wall).all(|p| p.kerb < 0.1));
         let wall: Vec<Lip> = side.outline.lines.iter().flatten().filter(|p| p.height > 0.25).copied().collect();
         assert!(wall.iter().all(|p| (past(p.at + shift) - ROAD).abs() < 0.3 && p.at.x + shift.x < 0.));
         let along = |lo: f32, hi: f32| wall.iter().filter(|p| (lo..hi).contains(&(p.at.y + shift.y))).map(|p| p.height).collect::<Vec<_>>();
