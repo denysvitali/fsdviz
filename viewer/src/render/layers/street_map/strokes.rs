@@ -2,6 +2,7 @@
 //! lines, give-way and stop lines, zebras. Everything is a stroke, so one
 //! shader filters it all. Lines never cross another road's surface.
 use super::network::{cell, exits, turn, Cell, Nodes, Ring, Way};
+use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -161,10 +162,12 @@ struct Painter<'a> {
     input: &'a Input<'a>,
     index: Index<'a>,
     out: Vec<Stroke>,
+    zebras: Vec<Zebra>,
 }
 
-pub(super) fn paint(input: &Input) -> Vec<Stroke> {
-    let mut p = Painter { index: Index::new(input.ways), input, out: vec![] };
+/// The paint of a tile, and where its zebras are.
+pub(super) fn paint(input: &Input) -> (Vec<Stroke>, Vec<Zebra>) {
+    let mut p = Painter { index: Index::new(input.ways), input, out: vec![], zebras: vec![] };
     // Few and telling first, in case the budget runs out.
     let gaps = p.crossings();
     p.yields();
@@ -172,7 +175,7 @@ pub(super) fn paint(input: &Input) -> Vec<Stroke> {
     for (w, gaps) in gaps.iter().enumerate() {
         p.lines(w, gaps);
     }
-    p.out
+    (p.out, p.zebras)
 }
 
 /// Lines that suit a way: offsets are to the left of its direction.
@@ -310,6 +313,7 @@ impl Painter<'_> {
             let (p, side) = track.frame(s);
             let dir = -side.perp();
             if c.zebra {
+                self.zebras.push(Zebra { at: p.as_dvec2().into(), along: dir.as_dvec2().into(), half: way.half.into() });
                 let bars = ((2. * way.half - 0.5) / 1.) as i32;
                 for k in 0..bars {
                     let q = p + side * (k as f32 - (bars - 1) as f32 * 0.5);
@@ -510,6 +514,7 @@ mod tests {
         let n = build(&roads, &[crossing, Crossing { at: [21., 0.], ..crossing }, Crossing { at: [0., 30.], ..crossing }]);
         let bars: Vec<_> = n.strokes.iter().filter(|s| s.yellow > 0.).collect();
         assert_eq!(bars.len(), 6);
+        assert!(matches!(n.zebras[..], [Zebra { at: [x, y], along: [e, _], half }] if (x - 20.2).abs() < 0.1 && y.abs() < 0.1 && e.abs() > 0.99 && (half - 3.6).abs() < 0.01), "{:?}", n.zebras);
         assert!(bars.iter().all(|b| (mid(b).x - 20.2).abs() < 0.1 && mid(b).y.abs() < 3. && (b.span[1] - 3.).abs() < 0.01));
         let stops: Vec<_> = n.strokes.iter().filter(|s| s.half == 0.2).collect();
         assert_eq!(stops.len(), 2);

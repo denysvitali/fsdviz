@@ -44,7 +44,7 @@ const EASE: usize = 5;
 /// Ground to one side taken by a line or a vehicle: near and far edge.
 type Taken = [[Vec<[f64; 2]>; 2]; CELLS];
 
-fn cell(index: i64, at: f64) -> Option<usize> {
+pub(super) fn cell(index: i64, at: f64) -> Option<usize> {
     let i = ((at - index as f64 * BAND) / GRID).floor();
     (0.0..CELLS as f64).contains(&i).then_some(i as usize)
 }

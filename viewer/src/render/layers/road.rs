@@ -37,7 +37,7 @@ use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::Quality;
-use super::{laid::Laid, pavement::Paved};
+use super::{laid::{self, Laid}, pavement::Paved};
 use crate::{render::renderer::Pavement, ui::layers::Light};
 use crate::render::renderer::{Painter, Renderer};
 use std::cell::{Cell, RefCell};
@@ -984,9 +984,11 @@ impl SceneLayer for Road {
                 // frame between each pair of CPU steps. Distant widths
                 // also affect the kerb beside the car through smoothing.
                 let until = crate::render::now_ms() + 8.;
-                let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing);
+                let zebras = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).map_or(vec![], |g| r.street_map.zebras(&g));
+                let map = laid::Map { version: r.street_map.revision << 32 | r.scenery.solutions(), zebras: &zebras };
+                let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
                 while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
-                    state = self.laid.0.step(f.log, pose, self.rules, true);
+                    state = self.laid.0.step(f.log, pose, self.rules, true, &map);
                 }
                 self.laid.1 = state == Some(true);
                 state.is_some()

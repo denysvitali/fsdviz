@@ -59,6 +59,14 @@ impl Stripe {
     }
 }
 
+/// A mapped zebra: its middle, and the direction and half width of its road.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Zebra {
+    pub at: [f64; 2],
+    pub along: [f64; 2],
+    pub half: f64,
+}
+
 /// Whether somebody drove along a crossing instead of over it.
 fn driven(bars: &[Stripe], path: &[[f64; 2]]) -> bool {
     let Some(&Stripe { c, s, span, .. }) = bars.first() else { return false };

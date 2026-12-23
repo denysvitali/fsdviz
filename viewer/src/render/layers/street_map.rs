@@ -11,6 +11,7 @@ pub mod tiles;
 
 use super::bridges::{Overhead, ALONGSIDE};
 use super::buildings_mesh::Plan;
+use crate::analysis::crossings::Zebra;
 use crate::analysis::geo::GeoFrame;
 use crate::scenery::details::{Class, Nearby};
 use crate::scenery::TileId;
@@ -75,6 +76,18 @@ impl StreetMap {
     /// Each tile's roads and paint, while the map is drawn.
     pub fn networks(&self) -> impl Iterator<Item = &tiles::Tile> {
         self.tiles.iter().filter(|_| self.anchor.is_some())
+    }
+
+    /// The zebras within a few car lengths, in the scene of `geo`.
+    pub fn zebras(&self, geo: &GeoFrame) -> Vec<Zebra> {
+        self.networks().filter(|t| !t.network.zebras.is_empty()).flat_map(|t| {
+            let to = geo.enu_to_scene(t.id.center()).as_dmat4();
+            t.network.zebras.iter().map(move |z| {
+                let at = to.transform_point3(glam::dvec3(z.at[0], z.at[1], 0.));
+                let along = to.transform_vector3(glam::dvec3(z.along[0], z.along[1], 0.));
+                Zebra { at: [at.x, at.z], along: [along.x, along.z], half: z.half }
+            })
+        }).filter(|z| z.at[0].hypot(z.at[1]) < 30.).collect()
     }
 
     pub fn redrawing(&self) -> bool {

@@ -3,6 +3,7 @@
 //! and coarse bends become splines. Independent of the car, so it is
 //! built once per tile and never shifts while driving.
 use super::strokes::{self, Stroke, Style};
+use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing, Road};
 use glam::Vec2;
 use std::collections::HashMap;
@@ -41,6 +42,7 @@ pub struct Network {
     pub ways: Vec<Way>,
     pub rings: Vec<Ring>,
     pub strokes: Vec<Stroke>,
+    pub zebras: Vec<Zebra>,
 }
 
 /// Half the paved width: mapped, or usual for the class.
@@ -364,8 +366,8 @@ impl Network {
             }
         }
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
-        let strokes = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, bounds, style });
-        Network { ways, rings, strokes }
+        let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, bounds, style });
+        Network { ways, rings, strokes, zebras }
     }
 }
 

@@ -7,11 +7,14 @@
 mod court;
 mod kerb;
 pub mod tile;
+mod zebras;
 
 use self::court::{Beside, Court};
 use self::kerb::Widths;
+pub use self::zebras::Map;
+use self::zebras::{agree, Zebras, SAME};
 use super::lane_road;
-use crate::analysis::crossings::{framed, upright, Crossings, Stripe};
+use crate::analysis::crossings::{framed, upright, Crossings, Stripe, Zebra};
 use crate::analysis::lane_fit::{lines, moved, turned, Curve, Look, Node};
 use crate::analysis::lane_history::{Fitted, LaneHistory};
 use crate::analysis::lane_strokes::{paint, Setting};
@@ -72,8 +75,28 @@ struct Place {
     along: [f64; 2],
 }
 
+impl Place {
+    /// The direction of the path, one metre long.
+    fn unit(&self) -> [f64; 2] {
+        let long = self.along[0].hypot(self.along[1]).max(1e-9);
+        self.along.map(|v| v / long)
+    }
+}
+
 impl Track {
     const RUN: usize = 12;
+
+    /// What `run` drove from `reach` before `middle` until as far after it.
+    fn around<P: Pose>(run: &[P], middle: f64, reach: f64) -> Self {
+        let near = |m: f64| run.partition_point(|p| p.meters() < m);
+        let mut points: Vec<([f64; 2], f64)> = vec![];
+        for p in &run[near(middle - reach)..near(middle + reach)] {
+            if points.last().is_none_or(|l| p.meters() - l.1 >= 1.5) {
+                points.push(([p.east(), p.north()], p.meters()));
+            }
+        }
+        Self::new(points)
+    }
 
     fn new(points: Vec<([f64; 2], f64)>) -> Self {
         let circles = (0..points.len().saturating_sub(1)).step_by(Self::RUN).map(|i| {
@@ -224,6 +247,8 @@ struct Laying {
     doubtful: Vec<Stripe>,
     /// Paved ground beside the road.
     court: Option<Court>,
+    /// What the map said about zebras here.
+    zebras: Vec<Zebra>,
 }
 
 impl Band {
@@ -297,8 +322,7 @@ struct CycleLine {
 fn cycle_line<P: Pose>(log: &Log, run: &[P], track: &Track, there: [f64; 2]) -> Option<CycleLine> {
     const ABREAST: f64 = 16.0;
     let own = track.locate(there);
-    let long = own.along[0].hypot(own.along[1]).max(1e-9);
-    let (along, side) = (own.along.map(|v| v / long), if own.right { -1. } else { 1. });
+    let (along, side) = (own.unit(), if own.right { -1. } else { 1. });
     // Distance of each point beyond the path, on the bicycle's side.
     let mut offs = vec![];
     let mut seen = 0;
@@ -364,6 +388,7 @@ pub struct Laid {
     bands: Vec<Band>,
     history: LaneHistory,
     crossings: Crossings,
+    zebras: Zebras,
     world: World,
     section: Option<Section>,
     rules: PaintRules,
@@ -448,14 +473,14 @@ impl Laid {
 
     #[cfg(test)]
     pub fn advance(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules) -> Option<bool> {
-        self.step(log, pose, rules, true)
+        self.step(log, pose, rules, true, &Map::NONE)
     }
 
     /// Works on the road around `pose`. The bands next to the car are laid
     /// before this returns, which takes one long frame after a seek; the
     /// rest a little per frame. Returns whether this frame did any of that,
     /// or None where the poses have a gap.
-    pub fn step(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules, idle: bool) -> Option<bool> {
+    pub fn step(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules, idle: bool, map: &Map) -> Option<bool> {
         self.index(log);
         let span = self.span_at(log, pose)?;
         if self.span != Some(span) || self.rules != rules {
@@ -470,8 +495,10 @@ impl Laid {
         let ends = Self::ends(log, span);
         self.ends = ends;
         let now = ((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]);
+        if self.zebras.renew(map) { self.settled = None; }
         if self.settled == Some(now) { return Some(false); }
         self.settled = None;
+        self.zebras.find(log, span, now - BEHIND - 2..=now + AHEAD + 2, map);
         let wanted = |k: i64| (ends[0]..=ends[1]).contains(&k) && (now - BEHIND..=now + AHEAD).contains(&k);
         let count = self.bands.len();
         let mut bands = std::mem::take(&mut self.bands);
@@ -524,7 +551,8 @@ impl Laid {
                 // it again without making a paused scene spin while waiting.
                 let arrived = l.pending_area.is_some_and(|offset| log.raster_cache.get_or_want(offset, |_| ()).is_some());
                 let longer = l.early && loaded >= self.bands[i].origin.meters + KNOWN;
-                if !arrived && !longer { continue; }
+                let mapped = !agree(&l.zebras, &self.zebras.near(k).copied().collect::<Vec<_>>());
+                if !arrived && !longer && !mapped { continue; }
             }
             if (0..2).any(|s| joined[s] && self.band(sides[s]).is_none()) {
                 continue;
@@ -559,15 +587,7 @@ impl Laid {
         self.scratch.resize(COUNT, 0);
         let (middle, track) = all_poses!(log, route => {
             let middle = PoseSample::of(&route[from.poses[0]]);
-            let mut track: Vec<([f64; 2], f64)> = vec![];
-            let run = &route[span.first..=span.last];
-            let near = |m: f64| run.partition_point(|p| p.meters() < m);
-            for p in &run[near(middle.meters - WINDOW)..near(middle.meters + WINDOW)] {
-                if track.last().is_none_or(|l| p.meters() - l.1 >= 1.5) {
-                    track.push(([p.east(), p.north()], p.meters()));
-                }
-            }
-            (middle, Track::new(track))
+            (middle, Track::around(&route[span.first..=span.last], middle.meters, WINDOW))
         });
         let key = from.scan.map(|s| self.key(s));
         let scan = key.map(|k| *self.timeline.scan(&k));
@@ -664,16 +684,24 @@ impl Laid {
                 for i in drop.into_iter().rev() { curves.remove(i); cyclists.remove(i); }
             }
         }
+        // The map knows some crossings, by metres driven.
+        let zebras: Vec<Zebra> = self.zebras.near(band.index).copied().collect();
+        let known: Vec<f64> = zebras.iter().map(|z| band.track.station(z.at)).collect();
+        let mapped = |bars: &[Stripe]| band.crossed(bars).is_some_and(|at| known.iter().any(|k| (k - at).abs() < SAME));
         // The crossings of either neighbour in this band's frame.
         let theirs = sides.each_ref().map(|side| side.as_ref().map_or(vec![], |(other, _)| {
             let to = relative(Some(&other.origin), Some(&band.origin));
-            other.crossings.iter().map(|c| (c.bars.iter().map(|s| s.placed(to)).collect::<Vec<_>>(), other.owns(c, owner), c.framed)).collect()
+            other.crossings.iter().map(|c| {
+                let bars: Vec<_> = c.bars.iter().map(|s| s.placed(to)).collect();
+                let sure = c.framed || mapped(&bars);
+                (bars, other.owns(c, owner), sure)
+            }).collect()
         }));
         // Who a neighbour that sees it as well thinks owns it.
         let same = |c: &Crossing, side: usize| theirs[side].iter()
             .find(|(bars, ..)| bars.iter().any(|b| c.bars.iter().any(|a| a.covers(b)))).map(|t| t.1);
         // Two scans twelve metres apart don't imagine the same crossing.
-        let sure = |c: &Crossing| c.framed || (0..2).any(|side| same(c, side).is_some());
+        let sure = |c: &Crossing| c.framed || (0..2).any(|side| same(c, side).is_some()) || mapped(&c.bars);
         let (mut stripes, mut doubtful) = (vec![], vec![]);
         for c in &band.crossings {
             // One band draws it. The one before its place does if they
@@ -685,8 +713,14 @@ impl Laid {
             };
             if mine { if sure(c) { &mut stripes } else { &mut doubtful }.extend_from_slice(&c.bars); }
         }
+        // Only the band after saw it: this is its place all the same.
+        let covered = |bars: &[Stripe]| band.crossings.iter().map(|c| &c.bars).chain(theirs[0].iter().map(|t| &t.0))
+            .any(|own| own.iter().any(|a| bars.iter().any(|b| a.covers(b))));
+        for (bars, ..) in theirs[1].iter().filter(|t| t.1 == band.index && t.2 && !covered(&t.0)) {
+            stripes.extend_from_slice(bars);
+        }
         // Lanes stop at a crossing, and the lines along its ends are its own.
-        let bars: Vec<Stripe> = band.crossings.iter().filter(|c| sure(c)).flat_map(|c| c.bars.iter().copied())
+        let mut bars: Vec<Stripe> = band.crossings.iter().filter(|c| sure(c)).flat_map(|c| c.bars.iter().copied())
             .chain(theirs.iter().flatten().filter(|t| t.2).flat_map(|t| t.0.iter().copied()))
             .filter(|s| s.x.hypot(s.z) < BAND + 20.0).collect();
         let raster = band.from.scan.map(|s| self.timeline.scan(&self.key(s)).raster as usize);
@@ -707,6 +741,12 @@ impl Laid {
         let mut width = kerb::NARROW;
         if let Some(area) = area { band.reach(&curves, area, &mut width); }
         let court = area.and_then(|a| band.beside.court(&band.origin, a));
+        let seen: Vec<f64> = band.crossings.iter().map(|c| &c.bars).chain(theirs.iter().flatten().map(|t| &t.0)).filter_map(|b| band.crossed(b)).collect();
+        for (zebra, &at) in zebras.iter().zip(&known).filter(|(_, at)| !seen.iter().any(|s| (s - *at).abs() < SAME)) {
+            let missed = band.zebra(zebra, [&band.width, &width]);
+            if owner(at) == band.index { stripes.extend_from_slice(&missed); }
+            bars.extend(missed);
+        }
         let here = band.origin.meters;
         // Behind and ahead on their own: a cycle lane starts and ends.
         let dashes = area.filter(|_| cycling && !motorway).zip(self.span).map(|(_, span)| all_poses!(log, route => {
@@ -718,7 +758,7 @@ impl Laid {
         let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists };
         let mut strokes = paint(&curves, &setting);
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court }
+        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, zebras }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -845,7 +885,7 @@ mod tests {
 
     /// Every scan of `log` with these channels: drivable up to `right`
     /// metres, and a crosswalk around `at` metres along the drive.
-    fn channels(log: &mut Log, right: impl Fn(f64) -> f64, at: f64) {
+    pub(super) fn channels(log: &mut Log, right: impl Fn(f64) -> f64, at: f64) {
         use crate::analysis::terrain::{tests::raster, COL, ROW, SCALE, WIDTH};
         let poses: Vec<_> = log.poses.iter().map(|p| p.meters()).collect();
         for (i, (time, scan)) in std::mem::take(&mut log.raster).iter().enumerate() {

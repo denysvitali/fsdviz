@@ -231,6 +231,16 @@ impl Scenery {
         frame.map(|f| f.corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
     }
 
+    /// Where the map lies around any `pose` of the recording, once it was
+    /// registered as a whole. Changes with [`Self::solutions`].
+    pub fn placed(&self, route: &[Fix], pose: &PoseSample) -> Option<GeoFrame> {
+        self.drive.as_ref()?.at(route, pose, pose.time)
+    }
+
+    pub fn solutions(&self) -> u64 {
+        self.solutions
+    }
+
     /// Registers a recording as a whole. While the file loads, again when
     /// playback catches up, it grew by half or it stopped growing.
     pub fn look_ahead(&mut self, log: &Log, time: f64) {
