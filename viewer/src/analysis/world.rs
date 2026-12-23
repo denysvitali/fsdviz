@@ -3,10 +3,11 @@
 //! The index stops at the playhead; only a few recent sections are retained.
 //! A section is a function of its observations, independent of seek order.
 use super::barriers::{raised_edges, EdgePoint};
-use super::pose::{pose_at, poses_at, relative, with_poses, PoseSample, Poses, Relative};
+use super::pose::{pose_at, poses_at, with_poses, PoseSample, Poses, Relative};
 use super::route::{route_index, Pose};
 use super::velocity::velocity;
 use crate::log::{LanePoint, Log};
+use std::cell::LazyCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const STEP: f64 = 2.;
@@ -29,6 +30,7 @@ pub struct World {
     gaps: Vec<usize>,
     recent: VecDeque<Section>,
     edges: HashMap<usize, EdgeReturns>,
+    votes: Vec<Votes>, // emptied for each section, for their allocations
 }
 
 /// Coordinates in the local scene frame of `pose`. Extents are [left,
@@ -143,7 +145,7 @@ impl World {
         let r = &route[span..=through];
         let mut next = match self.recent.iter().position(|s| s.through == through) {
             Some(i) => self.recent.remove(i).unwrap(),
-            None => build(log, r, through, &mut self.edges),
+            None => build(log, r, through, &mut self.edges, &mut self.votes),
         };
         if let Some(old) = shown.take() {
             self.recent.push_front(old);
@@ -177,15 +179,19 @@ fn station_pose<P: Pose>(r: &[P], m: f64) -> PoseSample {
 // Evaluate the logged cubic Hermite spline at a cross-section through
 // the target station. Only accept crossings inside the measured segment.
 fn crossing(knots: &[LanePoint], t: Relative, z: f64) -> Option<f64> {
+    let depth = |p: &LanePoint| t.dz + t.c * -f64::from(p.x) - t.s * -f64::from(p.y) - z;
     let transform = |p: &LanePoint| {
         let (x, y, dx, dy) = (-f64::from(p.y), -f64::from(p.x), -f64::from(p.dy), -f64::from(p.dx));
-        [t.dx + t.c * x + t.s * y, t.dz + t.c * y - t.s * x - z, t.c * dx + t.s * dy, t.c * dy - t.s * dx]
+        [t.dx + t.c * x + t.s * y, depth(p), t.c * dx + t.s * dy, t.c * dy - t.s * dx]
     };
+    // Few segments reach the station. Transform the rest of a knot only then.
+    let mut end = depth(knots.first()?);
     for pair in knots.windows(2) {
-        let (a, b) = (transform(&pair[0]), transform(&pair[1]));
-        if !(a[1] >= 0. && b[1] <= 0. && (0.01..160.).contains(&(a[1] - b[1]))) {
+        let start = std::mem::replace(&mut end, depth(&pair[1]));
+        if !(start >= 0. && end <= 0. && (0.01..160.).contains(&(start - end))) {
             continue;
         }
+        let (a, b) = (transform(&pair[0]), transform(&pair[1]));
         let at = |u: f64, i: usize| {
             let v = 1. - u;
             a[i] * (1. + 2. * u) * v * v + b[i] * (1. + 2. * v) * u * u + u * v * (v * a[i + 2] - u * b[i + 2])
@@ -224,9 +230,9 @@ struct Frame {
     packet: usize,
 }
 
-fn lines<const EDGES: bool>(log: &Log, f: Frame, to: &PoseSample, z: f64, mut emit: impl FnMut(f64, Kind)) {
+fn lines<const EDGES: bool>(log: &Log, f: Frame, to: &Axes, z: f64, mut emit: impl FnMut(f64, Kind)) {
     let packet = f.packet;
-    let t = relative(Some(&f.pose), Some(to));
+    let t = to.relative(&f.pose);
     if t.c < 0.7 {
         return;
     }
@@ -261,9 +267,10 @@ fn register(log: &Log, frames: &mut [Frame]) {
     let raw = frames.to_vec();
     for (i, f) in frames.iter_mut().enumerate() {
         let (mut a, mut b, mut c, mut x, mut y) = (5., 0., 1500., 0., 0.);
+        let axes = Axes::new(f.pose);
         for z in [-5., 5.] {
             let mut own = Vec::new();
-            lines::<false>(log, raw[i], &f.pose, z, |x, k| {
+            lines::<false>(log, raw[i], &axes, z, |x, k| {
                 if k == Kind::Centre {
                     own.push(x)
                 }
@@ -272,7 +279,7 @@ fn register(log: &Log, frames: &mut [Frame]) {
                 if other.packet == f.packet {
                     continue;
                 }
-                lines::<false>(log, *other, &f.pose, z, |v, k| {
+                lines::<false>(log, *other, &axes, z, |v, k| {
                     if k != Kind::Centre {
                         return;
                     }
@@ -308,7 +315,18 @@ struct Votes {
     signalled: usize,
 }
 
-fn lane_votes(log: &Log, frames: &[Frame], s: &mut Station, votes: &mut Votes) {
+impl Votes {
+    fn clear(&mut self) {
+        let Self { lanes, total, edges, rail, traffic, parallel, queue, signalled } = self;
+        lanes.clear();
+        queue.clear();
+        rail.iter_mut().for_each(Vec::clear);
+        edges.iter_mut().chain(traffic).chain(parallel).for_each(Vec::clear);
+        (*total, *signalled) = (0., 0);
+    }
+}
+
+fn lane_votes(log: &Log, frames: &[Frame], axes: &Axes, s: &mut Station, votes: &mut Votes) {
     let mut last = None;
     for &f in frames {
         let distance = (f.pose.meters - s.pose.meters).abs();
@@ -320,7 +338,7 @@ fn lane_votes(log: &Log, frames: &[Frame], s: &mut Station, votes: &mut Votes) {
         let w = 1. / (1. + (distance / 7.).powi(2));
         votes.total += w;
         let start = votes.lanes.len();
-        lines::<true>(log, f, &s.pose, 0., |x, k| {
+        lines::<true>(log, f, axes, 0., |x, k| {
             // Adjacent lanes typically report the same edge twice.
             if !votes.lanes[start..].iter().any(|&(u, kind, _)| (kind == Kind::Centre) == (k == Kind::Centre) && (x - u).abs() < 0.25) {
                 votes.lanes.push((x, k, w));
@@ -401,9 +419,18 @@ impl Axes {
         let (sin, cos) = pose.heading.sin_cos();
         Self { pose, sin, cos }
     }
+
+    /// `pose::relative` to this station, to the last bit.
+    fn relative(&self, from: &PoseSample) -> Relative {
+        let (e, n) = (from.east - self.pose.east, from.north - self.pose.north);
+        let delta = from.heading - self.pose.heading;
+        Relative { dx: e * self.sin - n * self.cos, dz: -e * self.cos - n * self.sin, c: delta.cos(), s: delta.sin() }
+    }
 }
 
-fn transforms(axes: &[Axes], p: &PoseSample) -> [(Relative, f64); STATIONS] {
+type Table = [(Relative, f64); STATIONS];
+
+fn transforms(axes: &[Axes], p: &PoseSample) -> Table {
     let (s, c) = p.heading.sin_cos();
     std::array::from_fn(|i| {
         let q = &axes[i];
@@ -476,7 +503,7 @@ fn edges<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], votes: &mut [Votes
 // queued in the same direction provide evidence of a continuous surface
 // even where the lane stream is empty. Reject isolated parked vehicles,
 // opposing traffic and side streets. Never infer paint from this.
-fn queue(tracks: &[crate::log::Track], table: &[(Relative, f64)], votes: &mut [Votes], lights: bool) {
+fn queue(tracks: &[crate::log::Track], table: &LazyCell<Table, impl FnOnce() -> Table>, votes: &mut [Votes], lights: bool) {
     let mut cars = vec![0.0];
     let (mut back, mut front) = (-4.0f64, 4.0f64);
     let mut inline = false;
@@ -537,7 +564,8 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
             continue;
         }
         let Some(p) = pose_at(r, time) else { continue };
-        let table = transforms(axes, &p);
+        // Most packets of a quiet road have no car to place.
+        let table = LazyCell::new(|| transforms(axes, &p));
         let speed = log.speed.sample(time).map(|&v| f64::from(v));
         let yaw = log.motion.sample(time).map(|v| f64::from(v.yaw_rate));
         let (sin, cos) = p.heading.sin_cos();
@@ -591,16 +619,17 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
                     }
                 }
             }
-            let Some((k, x, z)) = project(&table, f, l) else { continue };
+            let Some((k, x, z)) = project(&table[..], f, l) else { continue };
             let angle = p.heading - section.samples[k].pose.heading - f64::from(t.yaw);
-            if angle.cos().abs() > 0.93 && table[k].0.c > 0.75 {
-                if angle.cos() > 0. && (1.5..13.).contains(&x.abs()) && z.abs() < 2. {
+            let along = angle.cos();
+            if along.abs() > 0.93 && table[k].0.c > 0.75 {
+                if along > 0. && (1.5..13.).contains(&x.abs()) && z.abs() < 2. {
                     let width = f64::from(t.width).clamp(1.5, 3.);
                     let side = usize::from(x > 0.);
                     for bin in votes.iter_mut().take(k + 3).skip(k.saturating_sub(2)) {
                         bin.parallel[side].push(x.abs() + 0.5 * width + 0.85);
                     }
-                } else if angle.cos() < 0. && x.abs() > 3. && z.abs() < 2. && v > 15. {
+                } else if along < 0. && x.abs() > 3. && z.abs() < 2. && v > 15. {
                     // Use each vehicle's yaw for a short interpolation at
                     // speed. Keep opposite lanes separate from the median.
                     let radius = if v > 55. { 7 } else { 2 };
@@ -660,8 +689,8 @@ fn resolve(s: &mut Station, votes: &mut Votes) {
         let marked = boundary(Kind::Solid) || (s.multilane() && !boundary(Kind::Broken));
         let parallel = &mut votes.parallel[side];
         if parallel.len() >= 4 {
-            parallel.sort_unstable_by(f64::total_cmp);
-            let span = parallel[parallel.len() - 1 - parallel.len() / 10];
+            let at = parallel.len() - 1 - parallel.len() / 10;
+            let span = *parallel.select_nth_unstable_by(at, f64::total_cmp).1;
             let limit = if marked { 1.0 } else { 4.5 };
             if (0.0..limit).contains(&(span - edge)) {
                 bounds[side] = sign * span;
@@ -684,9 +713,10 @@ fn resolve(s: &mut Station, votes: &mut Votes) {
         }
         let cars = &mut votes.traffic[side];
         if cars.len() >= 4 {
-            cars.sort_unstable_by(f64::total_cmp);
             let trim = cars.len() / 10;
-            let (lo, hi) = (cars[trim], cars[cars.len() - 1 - trim]);
+            let top = cars.len() - 1 - trim;
+            let hi = *cars.select_nth_unstable_by(top, f64::total_cmp).1;
+            let lo = *cars[..top].select_nth_unstable_by(trim, f64::total_cmp).1;
             if hi - lo < 12. {
                 s.opposing[side] = Some([lo - 2.55, hi + 2.55]);
             }
@@ -721,7 +751,7 @@ fn lane_frames<P: Pose>(log: &Log, r: &[P], first: usize) -> Vec<Frame> {
     frames
 }
 
-fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize, EdgeReturns>) -> Section {
+fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize, EdgeReturns>, votes: &mut Vec<Votes>) -> Section {
     let origin = PoseSample::of(r.last().unwrap());
     let start = r[0].meters();
     // The live window drops old poses but keeps cumulative distance.
@@ -737,15 +767,16 @@ fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize,
     let min = section.samples[0].pose.meters - REACH;
     let first = r.partition_point(|p| p.meters() < min);
     let frames = lane_frames(log, r, first);
-    let mut votes: Vec<Votes> = (0..STATIONS).map(|_| Votes::default()).collect();
-    for (s, v) in section.samples.iter_mut().zip(&mut votes) {
-        lane_votes(log, &frames, s, v);
+    let axes: Vec<_> = section.samples.iter().map(|s| Axes::new(s.pose)).collect();
+    votes.resize_with(STATIONS, Votes::default);
+    votes.iter_mut().for_each(Votes::clear);
+    for ((s, v), axes) in section.samples.iter_mut().zip(&mut *votes).zip(&axes) {
+        lane_votes(log, &frames, axes, s, v);
     }
     let t0 = r[first].time();
-    let axes: Vec<_> = section.samples.iter().map(|s| Axes::new(s.pose)).collect();
-    edges(log, r, t0, &axes, &mut votes, cache);
-    traffic(log, r, t0, &axes, &mut section, &mut votes);
-    for (s, v) in section.samples.iter_mut().zip(&mut votes) {
+    edges(log, r, t0, &axes, votes, cache);
+    traffic(log, r, t0, &axes, &mut section, votes);
+    for (s, v) in section.samples.iter_mut().zip(votes) {
         resolve(s, v)
     }
     section
@@ -754,6 +785,7 @@ fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::pose::relative;
     use crate::analysis::route::add_pose;
     use crate::analysis::velocity::test_track;
     use crate::log::{Lane, Motion, ObsPoint};
@@ -897,6 +929,7 @@ mod tests {
         for (i, &(actual, d)) in table.iter().enumerate() {
             let q = axes[i].pose;
             let expected = relative(Some(&p), Some(&q));
+            assert_eq!(axes[i].relative(&p), expected);
             assert_eq!((actual.dx, actual.dz), (expected.dx, expected.dz));
             assert!((actual.c - expected.c).abs() < 1e-12);
             assert!((actual.s - expected.s).abs() < 1e-12);

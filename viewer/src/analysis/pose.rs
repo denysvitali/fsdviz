@@ -110,7 +110,11 @@ pub fn angle(a: f64) -> f64 {
 /// Linear interpolation in one uninterrupted pose segment, including
 /// headings that wrap through ±π. Never extrapolates through a dropout.
 pub fn interpolate<P: Pose>(route: &[P], time: f64) -> Option<PoseSample> {
-    let i = route_index(route, time)?;
+    interpolate_after(route, route_index(route, time)?, time)
+}
+
+/// [`interpolate`] with the index of the last pose at or before `time`.
+fn interpolate_after<P: Pose>(route: &[P], i: usize, time: f64) -> Option<PoseSample> {
     let a = &route[i];
     if !a.heading().is_finite() || time - a.time() >= 0.5 {
         return None;
@@ -129,22 +133,24 @@ pub const POSE_HALF_WINDOW: f64 = 0.04;
 /// The pose at `time`, smoothed by a short symmetric kernel: consecutive
 /// motion records often repeat a pose before jumping two samples.
 pub fn pose_at<P: Pose>(route: &[P], time: f64) -> Option<PoseSample> {
-    let center = interpolate(route, time)?;
-    if center.time != time {
+    let i = route_index(route, time)?;
+    let center = interpolate_after(route, i, time)?;
+    if center.time != time || time + POSE_HALF_WINDOW > route[route.len() - 1].time() {
         return Some(center);
     }
-    let start = route_index(route, time - POSE_HALF_WINDOW);
-    let end = route_index(route, time + POSE_HALF_WINDOW);
+    // The window may span MOST poses. Search only as far as that takes.
+    const MOST: usize = 16;
+    let near = &route[i.saturating_sub(MOST + 1)..(i + MOST + 2).min(route.len())];
+    let start = route_index(near, time - POSE_HALF_WINDOW);
+    let end = route_index(near, time + POSE_HALF_WINDOW);
     let (Some(start), Some(end)) = (start, end) else { return Some(center) };
-    if end - start > 16 || time + POSE_HALF_WINDOW > route[route.len() - 1].time() {
+    if end - start > MOST || near[start + 1..=end].iter().any(|p| p.gap()) {
         return Some(center);
     }
-    if (start + 1..=end).any(|i| route[i].gap()) {
-        return Some(center);
-    }
+    let near = &near[start..(end + 2).min(near.len())];
     let mut result = center;
     for offset in [-POSE_HALF_WINDOW, -0.02, 0.02, POSE_HALF_WINDOW] {
-        match interpolate(route, time + offset) {
+        match interpolate(near, time + offset) {
             Some(p) if p.time == time + offset => {
                 let w = if offset.abs() == 0.02 { 2.0 / 9.0 } else { 1.0 / 9.0 };
                 result.east += (p.east - center.east) * w;
@@ -434,5 +440,39 @@ mod tests {
         assert!((r.dz + 0.0).abs() < 1e-12 && (r.dx + 5.0).abs() < 1e-12);
         assert!(crosses_pose_gap(&route, Some(0), Some(200)));
         assert!(!crosses_pose_gap(&route, Some(0), Some(9)));
+    }
+
+    #[test]
+    fn smooths_the_same_from_any_length_of_route() {
+        // Bursts, repeated stamps, dropouts and breaks.
+        let steps = [0.02, 0.028, 0., 0.004, 0.036, 0.001, 0.05, 0.002, 0.001, 0.3, 0.02, 0.6];
+        let mut time = 0.;
+        let route: Vec<_> = (0..600).map(|i| {
+            time += if (200..260).contains(&i) { 0.002 } else { steps[i * i % 11 + usize::from(i % 97 == 0)] };
+            test_pose(time, i as f64 * 0.3, (i as f64 * 0.7).sin(), (i as f64 * 0.05).sin() * 4., i % 83 == 0)
+        }).collect();
+        let whole = |time: f64| {
+            let center = interpolate(&route, time)?;
+            let (Some(start), Some(end)) = (route_index(&route, time - POSE_HALF_WINDOW), route_index(&route, time + POSE_HALF_WINDOW)) else { return Some(center) };
+            if center.time != time || end - start > 16 || time + POSE_HALF_WINDOW > route[route.len() - 1].time || route[start + 1..=end].iter().any(|p| p.gap) {
+                return Some(center);
+            }
+            let mut result = center;
+            for (offset, w) in [(-POSE_HALF_WINDOW, 1. / 9.), (-0.02, 2. / 9.), (0.02, 2. / 9.), (POSE_HALF_WINDOW, 1. / 9.)] {
+                let Some(p) = interpolate(&route, time + offset).filter(|p| p.time == time + offset) else { return Some(center) };
+                result.east += (p.east - center.east) * w;
+                result.north += (p.north - center.north) * w;
+                result.meters += (p.meters - center.meters) * w;
+                result.heading += angle(p.heading - center.heading) * w;
+            }
+            Some(result)
+        };
+        let between = (0..5000).map(|i| i as f64 * time / 4900. - 0.05);
+        let mut smoothed = 0;
+        for t in route.iter().map(|p| p.time).chain(between) {
+            assert_eq!(pose_at(&route, t), whole(t), "{t}");
+            smoothed += usize::from(whole(t) != interpolate(&route, t));
+        }
+        assert!(smoothed > 100);
     }
 }
