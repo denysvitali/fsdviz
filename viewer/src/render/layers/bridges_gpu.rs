@@ -7,10 +7,14 @@ const ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x
 
 pub struct Bridges {
     pipeline: wgpu::RenderPipeline,
+    /// Writes no depth, unlike the structure.
+    shade: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     buffer: wgpu::Buffer,
+    /// The shade of every span, then `ground` onwards their structure.
     mesh: Vec<Vertex>,
+    ground: u32,
 }
 
 impl Bridges {
@@ -33,6 +37,7 @@ impl Bridges {
             depth_write: true,
         };
         let pipeline = kit.pipeline(&pipe);
+        let shade = kit.pipeline(&Pipe { depth_write: false, ..pipe });
         let shadow = kit.shadow_pipeline(&Pipe {
             vs: "vs_bridge_shadow",
             fs: "fs_shadow",
@@ -46,15 +51,21 @@ impl Bridges {
         });
         Self {
             pipeline,
+            shade,
             shadow,
             group,
             buffer,
             mesh: Vec::new(),
+            ground: 0,
         }
     }
 
     pub fn update(&mut self, kit: &Kit, spans: &[Crossing], fade: f32) {
         self.mesh.clear();
+        for s in spans {
+            s.shade(fade, &mut self.mesh);
+        }
+        self.ground = self.mesh.len() as u32;
         for s in spans {
             s.mesh(fade, &mut self.mesh);
         }
@@ -71,9 +82,13 @@ impl Bridges {
         if self.mesh.is_empty() {
             return;
         }
-        pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
         pass.set_bind_group(1, &self.group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
-        pass.draw(0..self.mesh.len() as u32, 0..1);
+        if !shadow {
+            pass.set_pipeline(&self.shade);
+            pass.draw(0..self.ground, 0..1);
+        }
+        pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
+        pass.draw(self.ground..self.mesh.len() as u32, 0..1);
     }
 }

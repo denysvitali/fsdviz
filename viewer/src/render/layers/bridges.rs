@@ -304,28 +304,39 @@ impl Crossing {
         self.lanes = half.map(|v| v as f32);
     }
 
-    pub fn mesh(&self, fade: f32, vertices: &mut Vec<Vertex>) {
+    fn deck<'a>(&self, fade: f32, vertices: &'a mut Vec<Vertex>) -> (Deck<'a>, f32) {
         let axis = (self.end - self.start).normalize();
         let axis = Vec3::new(axis.x, 0.0, axis.y);
         let centre = (self.start + self.end) * 0.5;
-        let (w, l, h) = (self.width, self.start.distance(self.end) * 0.5, self.height);
-        let mut deck = Deck {
+        let deck = Deck {
             centre: Vec3::new(centre.x, 0.0, centre.y),
             axis,
             side: axis.cross(Vec3::Y),
-            params: [w, h, fade * self.presence],
+            params: [self.width, self.height, fade * self.presence],
             vertices,
         };
+        (deck, self.start.distance(self.end) * 0.5)
+    }
+
+    /// The soft shade on the ground. A film over the road, never a surface:
+    /// it must not hide the path, paint or light pools drawn after it.
+    pub fn shade(&self, fade: f32, vertices: &mut Vec<Vertex>) {
+        let (mut deck, l) = self.deck(fade, vertices);
         let ground = |x, z| Vec3::new(x, 0.055, z);
-        let edge = w + 7.0;
+        let edge = self.width + 7.0;
         let first = deck.vertices.len();
         deck.face([ground(-l, -edge), ground(-l, edge), ground(l, edge), ground(l, -edge)], Finish::Shade);
-        let step = self.road / axis.xz().perp_dot(self.road);
+        let step = self.road / deck.axis.xz().perp_dot(self.road);
         let [left, right] = self.lanes;
         for v in &mut deck.vertices[first..] {
             let lateral = self.road.perp_dot(Vec3::from(v.position).xz() - self.hit);
             v.under = [step.x, step.y, lateral - (right - left) * 0.5, (left + right) * 0.5];
         }
+    }
+
+    pub fn mesh(&self, fade: f32, vertices: &mut Vec<Vertex>) {
+        let (mut deck, l) = self.deck(fade, vertices);
+        let (w, h) = (self.width, self.height);
         for sign in [-1.0, 1.0] {
             let x = sign * (l - 0.9);
             deck.section([x - 0.8, x + 0.8], [h - 0.5; 2], [-w, w], h, Finish::Concrete);
@@ -441,15 +452,19 @@ mod tests {
         assert_eq!(span.width, 9.5);
         assert_eq!(span.hit.y, -24.5);
         let mut vertices = Vec::new();
-        span.mesh(1., &mut vertices);
-        assert_eq!(vertices.len(), MAX_VERTICES / LIMIT);
-        for v in &vertices[..6] {
+        span.shade(1., &mut vertices);
+        assert_eq!(vertices.len(), 6);
+        for v in &vertices {
             let [dx, dz, lateral, half] = v.under;
             let sample = Vec2::new(v.position[0], v.position[2]) - Vec2::new(dx, dz) * v.local[1];
             assert_eq!(sample.y, span.hit.y);
             assert_eq!(lateral, sample.x - 2.);
             assert_eq!(half, 4.);
         }
+        span.mesh(1., &mut vertices);
+        assert_eq!(vertices.len(), MAX_VERTICES / LIMIT);
+        // The shade is drawn on its own. The structure must not repeat it.
+        assert!(vertices[6..].iter().all(|v| v.params[3] != Finish::Shade as u8 as f32));
         for v in vertices {
             assert!(Vec3::from(v.normal).is_normalized());
             if v.params[3] == Finish::Asphalt as u8 as f32 {
