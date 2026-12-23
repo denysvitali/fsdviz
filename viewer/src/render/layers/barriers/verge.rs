@@ -11,6 +11,8 @@ pub const SIZE: usize = CELLS;
 const SPAN: f32 = CELL * SIZE as f32;
 const RADIUS: f32 = 4.;
 const MIN_BANK: f32 = 4.2;
+/// From the edge to the middle of what grows along it, metres.
+pub const SHRUB: f32 = 0.63;
 pub type Mask = Rc<[[u8; 4]]>;
 
 pub struct Placement {
@@ -97,7 +99,7 @@ pub fn banks<'a>(lines: impl Iterator<Item = &'a Vec<Lip>>) -> Rc<[Bank]> {
             let (a, b) = (pair[0].at, pair[1].at);
             let h = (pair[0].height + pair[1].height) * 0.5;
             let outward = (b - a).normalize_or_zero().perp();
-            let offset = outward * 0.63;
+            let offset = outward * SHRUB;
             let end = b + offset;
             if h > 0.56 && a.distance(b) > 0.25 {
                 banks.push(Bank { a: previous.unwrap_or(a + offset), b: end, height: h + 0.85, along, outward });
@@ -201,7 +203,7 @@ mod tests {
     }
 
     fn lip(x: f32, z: f32, height: f32) -> Lip {
-        Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1. }
+        Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1., ..Default::default() }
     }
 
     #[test]

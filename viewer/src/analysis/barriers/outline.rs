@@ -41,6 +41,26 @@ const CEILING: f32 = 1.5;
 /// so draw half as much again. That is a rule of thumb, not a measurement.
 const TALLER: f32 = 0.75;
 
+/// Guard rails end below this height. Low walls do too, and return just the
+/// same.
+const RAIL: f32 = 1.2;
+/// So does what grows on a strip of land this wide between two roads. A wall
+/// there is higher or the strip thinner. Behind a garden wall it is wider.
+const SHRUB: f32 = 1.1;
+const STRIP: [f32; 2] = [1.5, 4.2];
+
+/// What a raised face can be, by its height and what is behind it. The class
+/// of the road decides between the last two and a wall (`render`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Face {
+    #[default]
+    Wall,
+    /// Low enough for one.
+    Rail,
+    /// Low, on a strip between two roads.
+    Planting,
+}
+
 /// A point of the outline, metres from the grid's centre (x east, y south).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lip {
@@ -52,6 +72,7 @@ pub struct Lip {
     pub kerb: f32,
     /// How well the edge is known here, 0..1: seen clearly, and with returns.
     pub sure: f32,
+    pub face: Face,
 }
 
 #[derive(Default)]
@@ -429,7 +450,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
         .map(|((k, p), ([sure], _))| {
             let clear = step(*sure, 0.1, 0.4);
-            Lip { at: p - centre, height: k.height * clear, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure }
+            Lip { at: p - centre, height: k.height * clear, kerb: if refuge { 1. } else { k.kerb } * clear, sure: *sure, face: Face::Wall }
         }).collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
@@ -448,7 +469,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let face = rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, Rise { height: h, count, .. })| {
         // A fence of posts returns less than the kerb in front of it.
         let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], 0.25, 0.5)) * step(lip[i].sure, 0.1, 0.4);
-        Lip { at: line[i] - centre, height: h * there, kerb: 0., sure: lip[i].sure }
+        Lip { at: line[i] - centre, height: h * there, kerb: 0., sure: lip[i].sure, face: Face::Wall }
     }).collect();
     [lip, face]
 }
@@ -485,8 +506,29 @@ fn bridge(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
         if seen * 3 < (end - first) * 2 { continue; }
         for (k, p) in line.iter_mut().enumerate().take(to).skip(from + 1) {
             let mix = |a: f32, b: f32| a + (b - a) * span(k);
-            *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), kerb: 0., sure: mix(a.sure, b.sure) };
+            *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), kerb: 0., sure: mix(a.sure, b.sure), face: Face::Wall };
         }
+    }
+}
+
+/// Tells the faces along `line` apart, each by the twelve metres to either
+/// side. `strip` is whether road follows the land beyond a point.
+fn tell(line: &mut [Lip], strip: impl Fn(Vec2, Vec2) -> bool) {
+    let points: Vec<_> = line.iter().map(|p| p.at).collect();
+    let looped = closed(&points);
+    let seen: Vec<_> = line.iter().zip(normals(&points, looped)).map(|(p, out)| {
+        if p.height <= LOW { return ([0.; 2], 0.); }
+        ([p.height, if strip(p.at, out) { 1. } else { 0. }], 1.)
+    }).collect();
+    for (p, ([height, strip], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
+        let (low, face) = if strip > 0.5 { (SHRUB, Face::Planting) } else { (RAIL, Face::Rail) };
+        p.face = if p.height > LOW && height < low { face } else { Face::Wall };
+    }
+    // What carries a wall on is that wall, though lower.
+    for run in line.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
+        let count = |face| run.iter().filter(|p| p.face == face).count();
+        if count(Face::Wall) * 2 < count(Face::Planting) { continue; }
+        run.iter_mut().filter(|p| p.face == Face::Planting).for_each(|p| p.face = Face::Wall);
     }
 }
 
@@ -505,6 +547,17 @@ pub fn outline(evidence: &Evidence) -> Outline {
         let rise = at(p + out).1 - at(p - out).1;
         if rise.is_nan() { 0. } else { trust(evidence.cells[at(p).0][0]) * ((rise - 0.15) / 0.3).clamp(0., 1.) }
     };
+    let centre = SIZE as f32 * CELL * 0.5;
+    let strip = |p: Vec2, out: Vec2| {
+        let mut land = false;
+        for d in (1..=(STRIP[1] / CELL) as usize).map(|k| k as f32 * CELL) {
+            let share = at(p + centre + out * d).1;
+            if share.is_nan() { return false; }
+            if share <= LEVEL && land { return d >= STRIP[0]; }
+            land |= share > LEVEL;
+        }
+        false
+    };
     let (mut lines, mut back) = (vec![], vec![]);
     for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
         let speck = speck(&line);
@@ -515,6 +568,8 @@ pub fn outline(evidence: &Evidence) -> Outline {
                 if run[0].height > LOW && run.len() as f32 * STEP < WALL { run.iter_mut().for_each(|p| p.height = 0.); }
             }
         }
+        tell(&mut lip, strip);
+        tell(&mut face, strip);
         lines.push(lip);
         back.push(face);
     }

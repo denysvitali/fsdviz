@@ -136,11 +136,12 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
     var bent = n;
     if (in.look.x == GUARD_RAIL) {
         // Two waves of galvanised steel on posts.
-        let beam = band(y, 0.44, 0.76, px.y);
-        let post = bars(in.at.x, 2.0, 0.12, px.x) * band(y, 0.0, 0.5, px.y);
+        let foot = in.look.y - 0.34;
+        let beam = band(y, foot, foot + 0.32, px.y);
+        let post = bars(in.at.x, 2.0, 0.12, px.x) * band(y, 0.0, foot + 0.06, px.y);
         alpha = max(beam, post);
         colour = mix(vec3f(0.30, 0.31, 0.33), vec3f(0.55, 0.57, 0.60), beam);
-        bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - 0.44) * 39.0), 0.0));
+        bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - foot) * 39.0), 0.0));
     } else {
         let post = bars(in.at.x, 2.4, 0.07, px.x);
         let picket = bars(in.at.x, 0.15, 0.028, px.x) * band(y, 0.10, 1.12, px.y);

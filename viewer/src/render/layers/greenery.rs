@@ -129,7 +129,9 @@ mod layer {
             self.painter(r);
             let pose = f.pose.filter(|_| self.grove.borrow().presence > 0.);
             let geo = pose.and_then(|pose| r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time));
-            let (Some(pose), Some(geo)) = (pose, geo) else { return self.hide(r) };
+            let grown = pose.zip(geo);
+            // What the car measured doesn't wait for the map's plants.
+            if grown.is_none() && r.roadside.is_empty() { return self.hide(r); }
             let map = r.display_mode.uses_map();
             let fast = f.quality == Quality::Fast;
             let photo_only = !BROWSER_DETAIL && !map;
@@ -139,32 +141,35 @@ mod layer {
             let (trees, strips) = &mut self.next;
             trees.clear();
             strips.clear();
+            strips.extend(&r.roadside);
             for bank in &self.grove.borrow().banks {
                 strips.plant(bank);
             }
-            let plants = |at: Vec2, p: &Plant, shown: f32| {
-                let distance = at.length();
-                if distance > reach || !map && !p.seen { return; }
-                let grown = growth(p.rank, distance, reach) * shown;
-                let centre = Vec3::new(at.x, p.height * 0.5, at.y);
-                if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
-                // The thinner far wood closes its gaps with wider crowns.
-                let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
-                let cards = cards(at, p.height, p.radius, eye).min(most);
-                trees.push([at.x, at.y, p.height, radius, f32::from(p.species as u8), p.seed, cards, grown]);
-            };
-            let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
-                let middle = (a + b) * 0.5;
-                let distance = middle.length();
-                if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
-                    strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
-                }
-            };
-            let look = Look {
-                log: f.log, pose: &pose, time: f.time, paused: !f.playing && !f.live_edge, streets: map.then_some(&r.street_map),
-                laid: r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid), rails: &r.rails,
-            };
-            self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
+            if let Some((pose, geo)) = grown {
+                let plants = |at: Vec2, p: &Plant, shown: f32| {
+                    let distance = at.length();
+                    if distance > reach || !map && !p.seen { return; }
+                    let grown = growth(p.rank, distance, reach) * shown;
+                    let centre = Vec3::new(at.x, p.height * 0.5, at.y);
+                    if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
+                    // The thinner far wood closes its gaps with wider crowns.
+                    let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
+                    let cards = cards(at, p.height, p.radius, eye).min(most);
+                    trees.push([at.x, at.y, p.height, radius, f32::from(p.species as u8), p.seed, cards, grown]);
+                };
+                let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
+                    let middle = (a + b) * 0.5;
+                    let distance = middle.length();
+                    if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
+                        strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
+                    }
+                };
+                let look = Look {
+                    log: f.log, pose: &pose, time: f.time, paused: !f.playing && !f.live_edge, streets: map.then_some(&r.street_map),
+                    laid: r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid), rails: &r.rails,
+                };
+                self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
+            }
 
             let painter = self.painter(r);
             let mut p = painter.borrow_mut();

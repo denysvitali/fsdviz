@@ -526,9 +526,11 @@ pub struct Renderer {
     /// The ground beside the road, and its texture. Flat without its layer.
     pub hillside: Hillside,
     pub lift: Lift,
-    /// Posts of the recorded guard rails (scene x, z). Mapped barriers
-    /// give way to them.
+    /// Points along the measured walls and rails (scene x, z). Mapped
+    /// barriers give way to them.
     pub rails: Vec<glam::Vec2>,
+    /// The measured guard rails and planting, for the greenery layer to draw.
+    pub roadside: crate::render::layers::greenery::hedges::Strips,
     /// Only an explicitly marked replay overview can supply a driven path.
     #[cfg(feature = "capture")]
     pub driven_path: Option<Vec<crate::analysis::forecast::ForecastPoint>>,
@@ -632,6 +634,7 @@ impl Renderer {
             recorded: None,
             emitters: Vec::new(),
             rails: Vec::new(),
+            roadside: Default::default(),
             #[cfg(feature = "capture")]
             driven_path: None,
             kerbs: [None, None],

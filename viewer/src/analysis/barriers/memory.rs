@@ -391,7 +391,7 @@ const _: () = assert!(CELL * SIZE as f32 / 2. > REACH);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::barriers::outline::Lip;
+    use crate::analysis::barriers::outline::{Face, Lip};
     use crate::analysis::route::add_pose;
     use crate::log::model::{Motion, Scan};
 
@@ -801,6 +801,29 @@ pub(crate) mod tests {
         assert!(gap.iter().all(|p| p.kerb > 0.9));
         let few = edge(|y| vec![if (30.0..34.0).contains(&y) { 0.14 } else { 0. }; 2]);
         assert!(few.iter().all(|p| p.kerb < 0.1));
+    }
+
+    #[test]
+    fn a_low_face_on_a_strip_between_two_roads_is_no_wall() {
+        // Land from 32 m in the east on, `wide` metres of it, with one height
+        // to either side of the car.
+        let told = |wide: f32, heights: [f32; 2]| {
+            let mut evidence = Evidence::default();
+            for (i, c) in evidence.cells.iter_mut().enumerate() {
+                let x = (i % SIZE) as f32 * CELL + 0.125 - 32.;
+                *c = [1., (0.29 + x.min(wide - x) * 0.8).clamp(0., 1.)];
+            }
+            evidence.returns.extend((0..200).map(|k| Return { at: Vec2::new(32., 8. + k as f32 * 0.25), height: heights[k / 100], weight: 0.9 }));
+            let known = outline(&evidence);
+            let faces: Vec<_> = known.lines.iter().flatten().filter(|p| p.height > 0.5 && p.at.y.abs() < 17.).map(|p| p.face).collect();
+            assert!(faces.len() > 60 && faces.iter().all(|f| *f == faces[0]), "{wide} {heights:?}: {faces:?}");
+            faces[0]
+        };
+        assert_eq!(told(2.5, [0.8; 2]), Face::Planting);
+        assert_eq!(told(12., [0.8; 2]), Face::Rail);
+        assert_eq!(told(2.5, [1.4; 2]), Face::Wall);
+        // A wall that runs out low is still that wall.
+        assert_eq!(told(2.5, [1.4, 0.8]), Face::Wall);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! Barriers from Bev3D edges. The car's view and Replay's map draw the
-//! [`walls`] of the [`memory`]. The plain replay infers short guardrail
+//! [`faces`] of the [`memory`]. The plain replay infers short guardrail
 //! sections from one packet: sustained runs of returns 46–105 cm high beside
 //! the car. The folded steel profile, posts, bolts and reflectors are
 //! illustrative. Coordinates are Three's in the packet's car frame (x right,
@@ -131,26 +131,36 @@ fn smooth(run: &[EdgePoint]) -> Vec<EdgePoint> {
 pub const WALL: u32 = 0xbeb7ab;
 pub const CAP: u32 = 0xcac5bc;
 
-/// The remembered faces, a point a metre, with the `low` kerbs where nothing
-/// else draws them. A face grows out of its kerb rather than appear at a
-/// threshold.
-pub fn walls<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) -> Vec<Vec<EdgePoint>> {
+/// One remembered face, a point a metre, with the land along each step's
+/// `perp()`.
+#[derive(Clone, Debug)]
+pub struct Run {
+    pub face: outline::Face,
+    pub line: Vec<EdgePoint>,
+}
+
+/// The remembered faces, with the `low` kerbs where nothing else draws them.
+/// A face grows out of its kerb rather than appear at a threshold.
+pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) -> Vec<Run> {
     let (lo, hi) = if low { (0.04, 0.1) } else { (0.25, 0.45) };
     let mut runs = vec![];
     for line in lines {
         let points: Vec<_> = line.iter().step_by(2).chain(line.last().filter(|_| line.len().is_multiple_of(2))).map(|p| {
             let h = f64::from(p.height);
-            EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) }
+            (p.face, EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) })
         }).collect();
-        runs.extend(points.chunk_by(|a, b| a.h > 0. || b.h > 0.).filter(|c| c.len() > 1).map(|c| c.to_vec()));
+        let runs_on = |a: &(outline::Face, EdgePoint), b: &(outline::Face, EdgePoint)| (a.1.h > 0. || b.1.h > 0.) && (a.0 == b.0 || a.1.h.min(b.1.h) <= 0.);
+        runs.extend(points.chunk_by(runs_on).filter(|c| c.len() > 1).map(|c| {
+            let face = c.iter().max_by(|a, b| a.1.h.total_cmp(&b.1.h)).unwrap().0;
+            Run { face, line: c.iter().map(|p| p.1).collect() }
+        }));
     }
     runs
 }
 
-/// A face and its cap per section of [`walls`]. The returns identify neither
-/// a material nor what is above them, so it is plain. Of nine walls compared
-/// with photos one was stone.
-pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
+/// A face and its cap per section of a wall. The returns identify neither
+/// a material nor what is above them, so it is plain.
+pub fn wall_parts(runs: &[Vec<EdgePoint>], fast: bool) -> Vec<BoxPart> {
     let mut parts = vec![];
     for w in runs.iter().flat_map(|r| r.windows(2)) {
         let (a, b) = (w[0], w[1]);

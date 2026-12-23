@@ -20,10 +20,26 @@ impl Strips {
         self.0.iter_mut().for_each(Vec::clear);
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Vec::is_empty)
+    }
+
     pub fn plant(&mut self, bank: &super::super::barriers::verge::Bank) {
-        let (a, b) = (bank.a, bank.b);
-        if self.0[0].len() < LIMIT {
-            self.0[0].push([a.x, a.y, b.x, b.y, bank.height, 0.53, f32::from(Fence::Hedge as u8), bank.along]);
+        self.measured(Fence::Hedge, [bank.a, bank.b], bank.height, bank.along);
+    }
+
+    /// One the car saw, with its height.
+    pub fn measured(&mut self, kind: Fence, [a, b]: [Vec2; 2], height: f32, along: f32) {
+        let half = if kind == Fence::Hedge { 0.53 } else { 0. };
+        let list = &mut self.0[usize::from(half == 0.)];
+        if height > 0.05 && list.len() < LIMIT {
+            list.push([a.x, a.y, b.x, b.y, height, half, f32::from(kind as u8), along]);
+        }
+    }
+
+    pub fn extend(&mut self, other: &Strips) {
+        for (list, more) in self.0.iter_mut().zip(&other.0) {
+            list.extend(&more[..more.len().min(LIMIT - list.len())]);
         }
     }
 
