@@ -65,6 +65,8 @@ mod gpu {
     use crate::render::uniforms::Instance;
     use glam::Vec2;
     use std::cell::RefCell;
+    #[cfg(target_arch = "wasm32")]
+    use std::collections::VecDeque;
     use std::rc::Rc;
     use std::sync::Arc;
     #[cfg(target_arch = "wasm32")]
@@ -72,6 +74,8 @@ mod gpu {
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_futures::JsFuture;
 
+    /// Scans to fold at once while catching up after a seek.
+    const BATCH: usize = 8;
     /// Raw scans show for this long.
     const RAW_LIFE: f64 = 0.5;
 
@@ -123,8 +127,8 @@ mod gpu {
     enum Want {
         /// The latest scan as recorded.
         Raw(ScanKey),
-        /// The next scan of the memory, and whether to start over.
-        Fold(bool, Box<Shot>),
+        /// The next scans of the memory, and whether to start over.
+        Fold(bool, Vec<Shot>),
     }
 
     enum Done {
@@ -188,7 +192,9 @@ mod gpu {
     #[derive(Default)]
     struct Decoder {
         busy: bool,
-        pending: Rc<RefCell<Option<Decoded>>>,
+        pending: Rc<RefCell<VecDeque<Decoded>>>,
+        /// Scans of the batch still to read.
+        batch: usize,
         tracer: Tracer,
         /// What is left to do for the last scan.
         left: Left,
@@ -225,24 +231,27 @@ mod gpu {
                     let surface = inline(tile.jpeg);
                     wasm_bindgen_futures::spawn_local(async move {
                         let raw = raw(file, key, tile, surface, dense).await;
-                        *pending.borrow_mut() = Some(Decoded::Raw(raw));
+                        pending.borrow_mut().push_back(Decoded::Raw(raw));
                     });
                 }
-                Want::Fold(restart, shot) => {
+                Want::Fold(restart, shots) => {
+                    self.batch = shots.len();
                     wasm_bindgen_futures::spawn_local(async move {
                         let read = |s: &Source| bytes(&file, s.blob, s.bytes.as_ref().map(|b| b.to_vec()));
-                        let kerb = match &shot.kerb {
-                            Some(kerb) => read(kerb).await.ok(),
-                            None => None,
-                        };
-                        let grey = match read(&shot.jpeg).await {
-                            Ok(jpeg) => pixels(&jpeg, SURFACE[0] as u32, SURFACE[1] as u32).await,
-                            Err(e) => Err(e),
-                        };
-                        // A damaged scan counts as folded, but adds nothing.
-                        let grey = grey.map_err(|e| web_sys::console::warn_1(&e.into())).unwrap_or_default();
-                        let grey = grey.chunks_exact(4).map(|p| p[0]).collect();
-                        *pending.borrow_mut() = Some(Decoded::Fold(restart, shot, grey, kerb));
+                        for (i, shot) in shots.into_iter().enumerate() {
+                            let kerb = match &shot.kerb {
+                                Some(kerb) => read(kerb).await.ok(),
+                                None => None,
+                            };
+                            let grey = match read(&shot.jpeg).await {
+                                Ok(jpeg) => pixels(&jpeg, SURFACE[0] as u32, SURFACE[1] as u32).await,
+                                Err(e) => Err(e),
+                            };
+                            // A damaged scan counts as folded, but adds nothing.
+                            let grey = grey.map_err(|e| web_sys::console::warn_1(&e.into())).unwrap_or_default();
+                            let grey = grey.chunks_exact(4).map(|p| p[0]).collect();
+                            pending.borrow_mut().push_back(Decoded::Fold(restart && i == 0, Box::new(shot), grey, kerb));
+                        }
                     });
                 }
             }
@@ -252,7 +261,8 @@ mod gpu {
         fn step(&mut self, until: f64) -> Option<Done> {
             loop {
                 let done = self.poll();
-                if done.is_some() || self.left == Left::Nothing || crate::render::now_ms() >= until { return done; }
+                let idle = self.left == Left::Nothing && self.pending.borrow().is_empty();
+                if done.is_some() || idle || crate::render::now_ms() >= until { return done; }
             }
         }
 
@@ -265,11 +275,15 @@ mod gpu {
                     return None;
                 }
                 Left::Reading => {
-                    (self.left, self.busy) = (Left::Nothing, false);
-                    return Some(Done::Trace(self.tracer.read()));
+                    let trace = self.tracer.read();
+                    self.left = Left::Nothing;
+                    self.batch -= 1;
+                    self.busy = self.batch > 0;
+                    return (!self.busy).then_some(Done::Trace(trace));
                 }
             }
-            match self.pending.borrow_mut().take()? {
+            let next = self.pending.borrow_mut().pop_front()?;
+            match next {
                 Decoded::Raw(raw) => {
                     self.busy = false;
                     Some(Done::Raw(raw))
@@ -315,7 +329,7 @@ mod gpu {
 
         enum Job {
             Raw(ScanKey, Vec<u8>),
-            Fold(bool, Box<Shot>),
+            Fold(bool, Vec<Shot>),
         }
 
         fn decode(jpeg: &[u8]) -> Option<DynamicImage> {
@@ -333,12 +347,16 @@ mod gpu {
                     let mask = decode(&jpeg).map(|i| raw_mask(i.into_rgba8().into_raw()));
                     Done::Raw(Raw { key, mask, voxels: vec![] })
                 }
-                Job::Fold(restart, shot) => {
-                    // A damaged scan counts as folded, but adds nothing.
-                    let grey = shot.jpeg.bytes.as_deref().and_then(decode).map(|i| i.into_luma8().into_raw());
-                    let kerb = shot.kerb.as_ref().and_then(|k| k.bytes.as_deref());
-                    tracer.fold(restart, shot.time, shot.scan(grey.unwrap_or_default(), kerb));
-                    Done::Trace(tracer.read())
+                Job::Fold(restart, shots) => {
+                    let mut trace = Trace::default();
+                    for (i, shot) in shots.iter().enumerate() {
+                        // A damaged scan counts as folded, but adds nothing.
+                        let grey = shot.jpeg.bytes.as_deref().and_then(decode).map(|i| i.into_luma8().into_raw());
+                        let kerb = shot.kerb.as_ref().and_then(|k| k.bytes.as_deref());
+                        tracer.fold(restart && i == 0, shot.time, shot.scan(grey.unwrap_or_default(), kerb));
+                        trace = tracer.read();
+                    }
+                    Done::Trace(trace)
                 }
             }
         }
@@ -354,7 +372,7 @@ mod gpu {
         impl Decoder {
             pub fn submit(&mut self, f: &Frame, want: Want) {
                 let job = match want {
-                    Want::Fold(restart, shot) => Job::Fold(restart, shot),
+                    Want::Fold(restart, shots) => Job::Fold(restart, shots),
                     Want::Raw(key) => {
                         let Some(jpeg) = key.frame(f.log).and_then(|k| f.log.blob(k.surface.jpeg)) else { return };
                         Job::Raw(key, jpeg.to_vec())
@@ -567,17 +585,17 @@ mod gpu {
     impl Parking {
         /// Folds the next scan, and shows the memory once it is up to date.
         fn remember(&mut self, f: &Frame, want: bool) {
-            let next = self.feed.next(self.latest.done);
-            self.waiting = want && next.is_some();
+            let (restart, rest) = self.feed.rest(self.latest.done);
+            self.waiting = want && !rest.is_empty();
             let mut paint = self.paint.borrow_mut();
             let ready = !self.waiting && self.feed.owns(self.latest.done) || !self.feed.owns(paint.trace.done);
             if ready && paint.trace.done != self.latest.done { paint.trace = self.latest.clone(); }
             let origin = self.feed.origin(f.log).filter(|_| want && self.feed.owns(paint.trace.done));
             paint.place = origin.filter(|_| f.pose.is_some())
                 .map(|o| paint.trace.place.then(relative(Some(&o), f.pose.as_ref()).into()));
-            if let (Some((restart, shot)), true) = (next, want && !self.decoder.busy) {
-                let want = Want::Fold(restart, Box::new(shot.clone()));
-                self.decoder.submit(f, want);
+            if self.waiting && !self.decoder.busy {
+                let batch = rest[..rest.len().min(BATCH)].to_vec();
+                self.decoder.submit(f, Want::Fold(restart, batch));
             }
         }
     }
@@ -622,8 +640,10 @@ mod gpu {
             // Diagnostics show the latest scan, Road markings the memory.
             let (volume, lines) = (f.layers.has(Toggle::Parking), f.layers.has(Toggle::Lanes));
             let raw = volume || lines && (f.layers.has(Toggle::SignalsOnly) || f.layers.raw_raster());
-            // A paused view catches up at once, playback a step per frame.
-            let until = crate::render::now_ms() + if f.playing || f.live_edge { 0. } else { 8. };
+            // A paused view catches up in its idle time, playback a step per
+            // frame. A capture only ever waits for the result.
+            let spare = if cfg!(feature = "capture") { f64::INFINITY } else if f.playing || f.live_edge { 0. } else { 24. };
+            let until = crate::render::now_ms() + spare;
             while let Some(done) = self.decoder.step(until) {
                 match done {
                     Done::Raw(scan) => {

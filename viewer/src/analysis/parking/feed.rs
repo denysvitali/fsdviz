@@ -172,12 +172,11 @@ impl Feed {
         Some((blob, pose))
     }
 
-    /// The next scan to fold after `done`, and whether to start over.
-    pub fn next(&self, done: Folded) -> Option<(bool, &Shot)> {
+    /// The scans to fold after `done`, and whether to start over.
+    pub fn rest(&self, done: Folded) -> (bool, &[Shot]) {
         let same = done.count > 0 && self.shots.first().is_some_and(|s| s.time == done.first)
             && self.shots.get(done.count - 1).is_some_and(|s| s.time == done.last);
-        let shot = self.shots.get(if same { done.count } else { 0 })?;
-        Some((!same, shot))
+        (!same, &self.shots[if same { done.count } else { 0 }..])
     }
 
     /// Whether `done` belongs to this run, complete or not.

@@ -164,7 +164,7 @@ fn benchmark_live_cpu() {
         samples.push(start.elapsed());
         // The pane's worker does this off-thread.
         feed.follow(&log, time, true);
-        while let Some((restart, shot)) = feed.next(trace.done) {
+        while let (restart, [shot, ..]) = feed.rest(trace.done) {
             let start = Instant::now();
             let mask = image::load_from_memory(shot.jpeg.bytes.as_ref().unwrap()).unwrap().into_luma8().into_raw();
             tracer.fold(restart, shot.time, shot.scan(mask, shot.kerb.as_ref().and_then(|k| k.bytes.as_deref())));

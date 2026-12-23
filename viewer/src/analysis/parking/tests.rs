@@ -247,16 +247,16 @@ fn drive(from: f64, to: f64, gap: Option<f64>) -> Log {
     log
 }
 
-/// Everything a memory would fold at the feed's time.
+/// Everything a memory would fold at the feed's time, three at a time.
 fn folded(feed: &Feed) -> Vec<f64> {
     let (mut done, mut out) = (Folded::default(), vec![]);
-    while let Some((restart, shot)) = feed.next(done) {
+    loop {
+        let (restart, rest) = feed.rest(done);
         assert_eq!(restart, out.is_empty());
-        if out.is_empty() { done.first = shot.time; }
-        out.push(shot.time);
-        (done.last, done.count) = (shot.time, out.len());
+        if rest.is_empty() { return out; }
+        out.extend(rest.iter().take(3).map(|s| s.time));
+        done = Folded { first: out[0], last: out[out.len() - 1], count: out.len() };
     }
-    out
 }
 
 #[test]
