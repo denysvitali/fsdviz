@@ -128,7 +128,7 @@ impl Recording {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG recording"]
 fn benchmark_live_cpu() {
-    use crate::analysis::{landmark_hold::held_in, obstacles::Obstacle, parking_objects,
+    use crate::analysis::{landmark_hold::held_in, obstacles::Obstacle, parking::{feed::Feed, tracer::{Trace, Tracer}}, parking_objects,
         pose::{display_pose, drive_poses, with_poses}, signs::{is_marking, is_plate, speed_face},
         track_motion::display_tracks, traffic_body::traffic_bodies};
     use std::time::Instant;
@@ -139,6 +139,7 @@ fn benchmark_live_cpu() {
     let mut samples = vec![];
     let mut peak = 0;
     let mut counts = [0; 3];
+    let (mut feed, mut tracer, mut trace, mut paint) = (Feed::default(), Tracer::default(), Trace::default(), vec![]);
     let result = pump(file, 0, |batch| {
         let start = Instant::now();
         window.push(&batch.frames).unwrap();
@@ -161,6 +162,15 @@ fn benchmark_live_cpu() {
         counts[2] += obstacles.len();
         std::hint::black_box((bodies, signs, obstacles));
         samples.push(start.elapsed());
+        // The pane's worker does this off-thread.
+        feed.follow(&log, time, true);
+        while let Some((restart, shot)) = feed.next(trace.done) {
+            let start = Instant::now();
+            let mask = image::load_from_memory(shot.jpeg.bytes.as_ref().unwrap()).unwrap().into_luma8().into_raw();
+            tracer.fold(restart, shot.time, shot.scan(mask, shot.kerb.as_ref().and_then(|k| k.bytes.as_deref())));
+            trace = tracer.read();
+            paint.push(start.elapsed());
+        }
         if samples.len() % 30 == 1 { peak = peak.max(log.heap().iter().map(|(_, n)| n).sum::<usize>()); }
         samples.len() < 1800
     });
@@ -168,6 +178,9 @@ fn benchmark_live_cpu() {
     samples.sort_unstable();
     eprintln!("{} frames, {counts:?} objects, decode {decode:?}, layers {:?} p95 {:?}, peak heap {peak}",
         samples.len(), samples.iter().sum::<Duration>(), samples[samples.len() * 95 / 100]);
+    if paint.is_empty() { return; }
+    paint.sort_unstable();
+    eprintln!("{} surface scans, paint {:?} each, p95 {:?}", paint.len(), paint.iter().sum::<Duration>() / paint.len() as u32, paint[paint.len() * 95 / 100]);
 }
 
 #[cfg(test)]

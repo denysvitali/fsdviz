@@ -86,7 +86,7 @@ fn scan(j: Junction, car: Place, noise: &mut Noise) -> Scan {
         let gone = noise.1 > 0. && ((i % w) as f32 - hole).abs() < 25. && i / w < h / 3;
         if gone { 0 } else { (20. + 200. * v + 40. * noise.1 * noise.next()).clamp(0., 255.) as u8 }
     }).collect();
-    Scan { mask, plane: Scan::plane(TILE, Place::default(), car), car, bodies: vec![], colours: vec![] }
+    Scan { mask, plane: Scan::plane(TILE, Place::default(), car), car, bodies: vec![], colours: vec![], kerb: None }
 }
 
 /// Drive straight up to the junction, 35 cm per scan.
@@ -94,7 +94,7 @@ fn approach(j: Junction, from: f32, scans: usize, mut look: impl FnMut(usize, &T
     let (mut tracer, mut noise, mut last) = (Tracer::default(), Noise(7, 1.), Trace::default());
     for i in 0..scans {
         let car = Place { at: Vec2::new(1.7, from - 0.35 * i as f32), ..Place::default() };
-        tracer.fold(i == 0, i as f64 * 0.1, &scan(j, car, &mut noise));
+        tracer.fold(i == 0, i as f64 * 0.1, scan(j, car, &mut noise));
         last = tracer.read();
         look(i, &last);
     }
@@ -127,7 +127,7 @@ fn perfect_scans_never_move_the_paint() {
     let (mut tracer, mut noise) = (Tracer::default(), Noise(1, 0.));
     for i in 0..10 {
         let car = Place { at: Vec2::new(1.7 - 0.2 * i as f32, 2. - 0.35 * i as f32), ..Place::new(0.05 * i as f32, Vec2::ZERO) };
-        tracer.fold(i == 0, f64::from(i), &scan(Junction { crossing: true, arrow: true, ..Default::default() }, car, &mut noise));
+        tracer.fold(i == 0, f64::from(i), scan(Junction { crossing: true, arrow: true, ..Default::default() }, car, &mut noise));
         let place = tracer.read().place;
         for p in [Vec2::new(-3., -3.), Vec2::new(3., -3.)] { assert!(place.point(p).distance(p) < 0.01, "scan {i}: {:?}", place.point(p)); }
     }
@@ -187,6 +187,27 @@ fn a_dash_keeps_its_length_and_a_smear_draws_nothing() {
 }
 
 #[test]
+fn a_line_with_a_narrow_strip_before_the_kerb_marks_a_cycle_lane() {
+    use crate::analysis::terrain::{COL, COUNT, SCALE, WIDTH};
+    // The centre line at x = 0 with the kerb 1.6 m or 4 m beyond it.
+    let flagged = |kerb: f64| {
+        let (mut tracer, mut noise, mut last) = (Tracer::default(), Noise(7, 1.), Trace::default());
+        for i in 0..8 {
+            let car = Place { at: Vec2::new(1.7, 8. - 0.35 * i as f32), ..Place::default() };
+            let area = (0..COUNT).map(|k| if ((k % WIDTH) as f64 - COL) / SCALE + 1.7 < -kerb { 200 } else { 0 }).collect();
+            let s = Scan { kerb: Some((area, car)), ..scan(Junction::default(), car, &mut noise) };
+            tracer.fold(i == 0, f64::from(i), s);
+            last = tracer.read();
+        }
+        let lines: Vec<_> = last.marks.iter().filter_map(|m| if let Mark::Line(_, hue) = m { Some(hue.cycle_lane) } else { None }).collect();
+        assert!(!lines.is_empty());
+        lines.into_iter().all(|f| f)
+    };
+    assert!(flagged(1.6));
+    assert!(!flagged(4.));
+}
+
+#[test]
 fn a_car_on_the_paint_does_not_erase_it() {
     let j = Junction { crossing: true, ..Default::default() };
     let (mut tracer, mut noise) = (Tracer::default(), Noise(3, 1.));
@@ -202,7 +223,7 @@ fn a_car_on_the_paint_does_not_erase_it() {
             }
             s.bodies = vec![Body { at: car.inverse().point(at), along: Vec2::Y, half: Vec2::new(2.3, 0.9) }];
         }
-        tracer.fold(i == 0, f64::from(i), &s);
+        tracer.fold(i == 0, f64::from(i), s);
         let z = zebra(&tracer.read());
         if i > 8 { assert_eq!(z.map(|z| z.count), Some(BARS), "scan {i}"); }
     }
@@ -271,8 +292,9 @@ fn a_standstill_and_a_long_crawl_stay_bounded() {
     let mut log = drive(0., 24., None);
     let mut feed = Feed::default();
     feed.follow(&log, 24., false);
-    // 72 m, one scan per 30 cm.
-    assert!(folded(&feed).len() <= 320);
+    // 72 m, one scan per 40 cm.
+    let first = folded(&feed).len();
+    assert!((100..=200).contains(&first), "{first}");
     let last = *log.poses.last().unwrap();
     for i in 0..600 {
         let time = 24.1 + f64::from(i) * 0.1;
@@ -280,8 +302,7 @@ fn a_standstill_and_a_long_crawl_stay_bounded() {
         let frame = *log.parking.value(0);
         log.parking.push(time, Parking { id: 5000 + i as u32, ..frame });
     }
-    let before = folded(&feed).len();
     feed.follow(&log, 84., true);
-    assert!(folded(&feed).len() <= before + 61);
+    assert!(folded(&feed).len() <= first.max(200));
     assert!(feed.origin(&log).is_some());
 }

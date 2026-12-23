@@ -87,12 +87,45 @@ fn same_row(a: &Stripe, b: &Stripe) -> bool {
     a.c == b.c && a.s == b.s && (a.x - b.x).abs() < 4. && (a.z - b.z).abs() < 4.
 }
 
-/// A confirmed row stays in its original pose frame, even through a
-/// missing scan. Updating the confirmation time does not move the bars.
+/// A confirmed row stays in the pose frame of its first report. Reports from
+/// afar are metres off and count too many bars, so all of them vote, near
+/// ones more, and the bars move only when the outcome really changes.
 struct Row {
     pose: PoseSample,
     seen: f64,
     bars: Vec<Stripe>,
+    votes: Vec<(Vec<Stripe>, f64)>,
+}
+
+fn mid(bars: &[Stripe]) -> [f64; 2] {
+    let (a, b) = (&bars[0], &bars[bars.len() - 1]);
+    [(a.x + b.x) / 2., (a.z + b.z) / 2.]
+}
+
+impl Row {
+    const VOTES: usize = 24;
+    /// Shifts below this are noise, metres.
+    const STILL: f64 = 0.4;
+
+    /// `bars` in this row's frame, reported from `distance` metres.
+    fn vote(&mut self, bars: Vec<Stripe>, distance: f64) {
+        if self.votes.len() == Self::VOTES { self.votes.remove(0); }
+        self.votes.push((bars, 1. / (1. + (distance / 10.).powi(2))));
+        let median = |value: &dyn Fn(&[Stripe]) -> f64| {
+            let mut all: Vec<_> = self.votes.iter().map(|(b, w)| (value(b), *w)).collect();
+            all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let mut left = all.iter().map(|v| v.1).sum::<f64>() / 2.;
+            all.iter().find(|v| { left -= v.1; left <= 0. }).map_or(all[0].0, |v| v.0)
+        };
+        let count = median(&|b| b.len() as f64) as usize;
+        let [x, z] = [median(&|b| mid(b)[0]), median(&|b| mid(b)[1])];
+        let old = mid(&self.bars);
+        if count == self.bars.len() && (x - old[0]).hypot(z - old[1]) < Self::STILL { return; }
+        // The latest report with this many bars keeps its angle and refuge.
+        let Some((bars, _)) = self.votes.iter().rev().find(|(b, _)| b.len() == count) else { return };
+        let [dx, dz] = { let m = mid(bars); [x - m[0], z - m[1]] };
+        self.bars = bars.iter().map(|b| Stripe { x: b.x + dx, z: b.z + dz, ..*b }).collect();
+    }
 }
 
 struct Bar {
@@ -159,20 +192,20 @@ impl Crossings {
         });
         for bars in fresh.chunk_by(same_row) {
             let a = centre(bars);
+            let distance = a.x.hypot(a.z);
             // A wider report moves the centre sideways, sometimes by
             // several bars. Match the strip across the lane by depth.
             if let Some(row) = self.rows.iter_mut().find(|r| {
                 let b = centre(&r.bars).placed(transform(r));
                 ((a.z - b.z) * a.c - (a.x - b.x) * a.s).abs() < 4.
             }) {
-                let b = centre(&row.bars).placed(transform(row));
-                if (a.x - b.x).hypot(a.z - b.z) > 1.5 {
-                    row.pose = pose;
-                    row.bars = bars.to_vec();
-                }
+                let back = relative(Some(&pose), Some(&row.pose));
+                row.vote(bars.iter().map(|p| p.placed(back)).collect(), distance);
                 row.seen = pose.time;
             } else {
-                self.rows.push(Row { pose, seen: pose.time, bars: bars.to_vec() });
+                let mut row = Row { pose, seen: pose.time, bars: bars.to_vec(), votes: vec![] };
+                row.vote(bars.to_vec(), distance);
+                self.rows.push(row);
             }
         }
         self.rows.iter().flat_map(|r| {
@@ -416,10 +449,6 @@ mod tests {
         assert_eq!(crossings.hold(at(2.3, 12.), &[]), [Stripe { z: -13., ..bar }]);
         assert_eq!(crossings.hold(at(2.7, 18.), &[]).len(), 1, "held while we drive over it");
         assert!(crossings.hold(at(2.9, 38.), &[]).is_empty());
-        let mut crossings = Crossings::default();
-        crossings.hold(at(4., 22.), &[bar]);
-        let wider = Stripe { x: -1., ..bar };
-        assert_eq!(crossings.hold(at(4.2, 22.), &[wider]), [wider]);
         assert!(crossings.hold(at(1., 1.), &[]).is_empty());
     }
 
@@ -431,6 +460,26 @@ mod tests {
         assert!(!bar.absorbs([0.5, -7.4], [1.5, -7.4]), "a stop line before it");
         assert!(!bar.absorbs([1.2, -8.], [1.2, -5.]), "the lane up to it");
         assert!(!bar.absorbs([3., -11.], [3., -9.5]), "beside the bar");
+    }
+
+    #[test]
+    fn near_reports_outvote_the_first_distant_one() {
+        use super::super::pose::test_pose;
+        let row = |n: i32, z: f64| -> Vec<_> { (0..n).map(|i| Stripe { x: f64::from(i) - f64::from(n - 1) / 2., z, c: 1., s: 0., span: 3. }).collect() };
+        let mut crossings = Crossings::default();
+        // Really 6 bars at 40 m. From 30 m away: 8 of them, 1.5 m too far.
+        let mut seen = vec![];
+        for i in 0..8 {
+            let driven = 10. + 3. * f64::from(i);
+            let (bars, off) = if i < 3 { (8, 1.5) } else { (6, 0.1 * f64::from(i % 3 - 1)) };
+            let shown = crossings.hold(test_pose(f64::from(i) * 0.3, driven, 0., 0., false), &row(bars, -(40. + off - driven)));
+            seen.push((shown.len(), 40. - driven + shown[0].z));
+        }
+        let (count, error) = seen[7];
+        assert_eq!(count, 6);
+        assert!(error.abs() < 0.2, "{seen:?}");
+        // It settled once instead of following every report.
+        assert!(seen.windows(2).filter(|w| w[0].0 != w[1].0 || (w[0].1 - w[1].1).abs() > 1e-6).count() <= 2, "{seen:?}");
     }
 
     #[test]

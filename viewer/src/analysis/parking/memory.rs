@@ -72,7 +72,7 @@ impl Place {
 
 /// A vehicle standing on the road: its centre and heading, half its length
 /// and half its width, in the car's frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Body {
     pub at: Vec2,
     pub along: Vec2,
@@ -98,6 +98,8 @@ pub struct Scan {
     pub bodies: Vec<Body>,
     /// Reported line points in the car's frame, and whether they are yellow.
     pub colours: Vec<(Vec2, bool)>,
+    /// The kerb raster (channel 107) and its place in the memory.
+    pub kerb: Option<(Vec<u8>, Place)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -121,6 +123,10 @@ pub struct Memory {
     /// Yellow minus white reports in half-metre squares.
     hues: BTreeMap<[i32; 2], i32>,
     pub crossings: Crossings,
+    /// The last scan on the grid, still to vote on crossings.
+    latest: Option<(Field, Scan)>,
+    /// The last kerb raster and its place, until the markings read it.
+    pub kerb: Option<(Vec<u8>, Place)>,
 }
 
 /// How well the cameras resolve paint at `p` in the car's frame. Marks merge
@@ -141,6 +147,11 @@ fn rhythm(p: Vec2) -> f32 {
     clarity(p).powi(2) * (0.2 + 0.8 * (away / 1.5).min(1.).powi(2))
 }
 
+/// Ink of a grey level. The JPEG's black reaches 20.
+fn ink(v: u8) -> f32 {
+    (f32::from(v) - 20.).clamp(0., 200.) / 200.
+}
+
 impl Scan {
     /// Where the first pixel lies: `tile` is its forward and left offset in
     /// the keyframe, `key` the keyframe in the car's frame.
@@ -153,7 +164,7 @@ impl Scan {
     fn grey(&self, x: i32, y: i32) -> f32 {
         let [w, h] = SURFACE.map(|n| n as i32);
         if x < 0 || y < 0 || x >= w || y >= h { return 0.; }
-        ((f32::from(self.mask[(y * w + x) as usize]) - 20.) / 200.).clamp(0., 1.)
+        ink(self.mask[(y * w + x) as usize])
     }
 }
 
@@ -180,12 +191,27 @@ impl Memory {
         Some(((a * (1. - f.x) + b * f.x) * (1. - f.y) + (c * (1. - f.x) + d * f.x) * f.y, slope / CELL))
     }
 
-    pub fn fold(&mut self, scan: &Scan) {
+    pub fn fold(&mut self, scan: Scan) {
+        self.vote();
         if scan.mask.len() != SURFACE[0] * SURFACE[1] { return; }
-        self.align(scan);
+        self.align(&scan);
         self.shown = if self.scans == 0 { self.drift } else { self.shown.towards(self.drift, 0.35) };
         self.scans += 1;
-        let latest = self.add(scan);
+        let latest = self.add(&scan);
+        let to_memory = scan.car.then(self.drift);
+        for &(p, yellow) in &scan.colours {
+            *self.hues.entry(Self::hue(to_memory.point(p))).or_default() += if yellow { 1 } else { -1 };
+        }
+        let car = to_memory.at;
+        self.crossings.forget(car, REACH);
+        self.chunks.retain(|k, _| (Vec2::new(k[0] as f32 + 0.5, k[1] as f32 + 0.5) * SIDE as f32 * CELL).distance(car) < REACH);
+        self.kerb = scan.kerb.as_ref().map(|(area, at)| (area.clone(), at.then(self.drift))).or(self.kerb.take());
+        self.latest = Some((latest, scan));
+    }
+
+    /// Let the last scan vote on crossings, if it hasn't yet.
+    pub fn vote(&mut self) {
+        let Some((latest, scan)) = self.latest.take() else { return };
         let to_car = scan.car.then(self.drift).inverse();
         let to_pixel = scan.plane.then(self.drift).inverse();
         let size = Vec2::new(SURFACE[0] as f32, SURFACE[1] as f32);
@@ -194,13 +220,6 @@ impl Memory {
             if q.min(size - q).min_element() < 4. || scan.bodies.iter().any(|b| b.hides(c)) { return 0.; }
             rhythm(c)
         });
-        let to_memory = scan.car.then(self.drift);
-        for &(p, yellow) in &scan.colours {
-            *self.hues.entry(Self::hue(to_memory.point(p))).or_default() += if yellow { 1 } else { -1 };
-        }
-        let car = to_memory.at;
-        self.crossings.forget(car, REACH);
-        self.chunks.retain(|k, _| (Vec2::new(k[0] as f32 + 0.5, k[1] as f32 + 0.5) * SIDE as f32 * CELL).distance(car) < REACH);
     }
 
     /// Slide the scan onto the paint already known: a few centimetres of pose
@@ -278,7 +297,21 @@ impl Memory {
         // Walk the rows with fixed steps. Clarity changes slowly, so one value
         // serves four cells.
         let (step, stride) = (to_pixel.dir(Vec2::X * CELL) / PIXEL, SURFACE[0]);
-        let grey = |i: usize| (f32::from(scan.mask[i]) - 20.).clamp(0., 200.) / 200.;
+        let grey: Vec<f32> = scan.mask.iter().map(|&v| ink(v)).collect();
+        // The cells of a row inside the scan, less a rim of two pixels.
+        let inside = |first: Vec2| {
+            let (mut lo, mut hi) = (0f32, SIDE as f32 - 1.);
+            for (q, d, end) in [(first.x, step.x, size.x), (first.y, step.y, size.y)] {
+                let (a, b) = ((2. - q) / d, (end - 3. - q) / d);
+                if d.abs() < 1e-6 {
+                    if !(2. ..=end - 3.).contains(&q) { hi = -1.; }
+                } else {
+                    lo = lo.max(a.min(b));
+                    hi = hi.min(a.max(b));
+                }
+            }
+            lo.ceil().max(0.) as usize..(hi.floor() + 1.).max(0.) as usize
+        };
         for cy in chunk(lo.y)..=chunk(hi.y) {
             for cx in chunk(lo.x)..=chunk(hi.x) {
                 let cells = self.chunks.entry([cx, cy]).or_insert_with(|| vec![Cell::default(); (SIDE * SIDE) as usize]);
@@ -287,17 +320,17 @@ impl Memory {
                     let first = to_pixel.point(start) / PIXEL;
                     let out = ((cy - from[1]) * SIDE) as usize + row;
                     let out = out * w + ((cx - from[0]) * SIDE) as usize;
-                    let mut view = 0.;
-                    for (x, cell) in cells.iter_mut().enumerate() {
+                    let (mut view, mut block) = (0., usize::MAX);
+                    for x in inside(first) {
+                        let cell = &mut cells[x];
                         let c = || to_car.point(start + Vec2::X * (x as f32 * CELL));
-                        if x % 4 == 0 { view = clarity(c()); }
+                        if x / 4 != block { (view, block) = (clarity(c()), x / 4); }
                         let q = first + step * x as f32;
                         let rim = q.min(size - 1. - q).min_element();
-                        if rim < 2. { continue; }
                         let f = q.fract();
                         let i = q.y as usize * stride + q.x as usize;
-                        let ink = (grey(i) * (1. - f.x) + grey(i + 1) * f.x) * (1. - f.y)
-                            + (grey(i + stride) * (1. - f.x) + grey(i + stride + 1) * f.x) * f.y;
+                        let ink = (grey[i] * (1. - f.x) + grey[i + 1] * f.x) * (1. - f.y)
+                            + (grey[i + stride] * (1. - f.x) + grey[i + stride + 1] * f.x) * f.y;
                         latest.ink[out + x] = ink;
                         let clear = view * (rim / 20.).min(1.);
                         if clear < 0.5 * cell.best || clear < 0.02 { continue; }

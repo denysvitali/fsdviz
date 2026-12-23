@@ -62,3 +62,15 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
     let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
     return clamp(2.0 * stones + 2.4 * coarse + 0.28 * wear, -0.55, 0.8);
 }
+
+// How far the surface scans have settled what is painted at a place in the
+// scene. Traced lanes, inferred crossings and mapped paint yield to them,
+// also where they show bare road. `place` moves the remembered paint into the
+// scene; `seen` is the map's corner, one over its side, and whether it's on.
+fn remembered(map: texture_2d<f32>, clamped: sampler, place: vec4f, seen: vec4f, world: vec2f) -> f32 {
+    if (seen.w < 0.5) { return 0.; }
+    let d = world - place.zw;
+    let uv = (vec2f(d.x * place.x - d.y * place.y, d.y * place.x + d.x * place.y) - seen.xy) * seen.z;
+    if (any(uv < vec2f(0.)) || any(uv > vec2f(1.))) { return 0.; }
+    return textureSampleLevel(map, clamped, uv, 0.).r;
+}

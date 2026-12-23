@@ -15,17 +15,18 @@
 //! (`LanePaint`): several scans pooled, smoothed, with steady dashes.
 use super::env_gpu::{Binding, Kit, Pipe};
 use crate::analysis::crossings::{Crossings, Stripe};
-use crate::analysis::parking::{marks::Mark, tracer::{Trace, SEEN}};
+use crate::analysis::parking::{marks::Mark, tracer::Trace};
 use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
-use crate::analysis::pose::{relative, PoseSample, Relative};
+use crate::analysis::line_class::{Votes, SPAN};
+use crate::analysis::pose::{interpolate, relative, PoseSample, Relative};
 use crate::analysis::road_paint::PaintRules;
+use crate::analysis::route::LocalPose;
 use crate::analysis::terrain::{unpack_channel, Key, ScanAverages, ScanChannel, Timeline, COUNT};
 use crate::log::model::Log;
 use crate::render::light::linear;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::rc::Rc;
-use std::sync::Arc;
 
 /// `Flat` in paint.wgsl.
 #[repr(C)]
@@ -149,6 +150,12 @@ const QUAD: [usize; 6] = [0, 1, 2, 2, 1, 3];
 
 pub(super) const GRAPHITE: u32 = 0x53637a;
 
+/// Whether local motion is unknown somewhere between two times.
+fn crosses_gap(poses: &[LocalPose], from: f64, to: f64) -> bool {
+    let [a, b] = [from, to].map(|t| poses.partition_point(|p| p.time <= t));
+    poses[a..b].iter().any(|p| p.gap)
+}
+
 fn graphite(alpha: u8) -> [u8; 4] {
     (GRAPHITE << 8 | u32::from(alpha)).to_be_bytes()
 }
@@ -223,8 +230,9 @@ fn marking(out: &mut Vec<PaintVertex>, mark: &Mark, rules: PaintRules) {
                 quad(out, &stroke((a + c) * 0.5, (b + d) * 0.5, [side; 2], z.width, paint), [None; 2]);
             }
         }
-        Mark::Line(l, yellow) => {
-            let paint = if *yellow && rules.yellow_lines { Paint::Yellow } else { Paint::White };
+        Mark::Line(l, hue) => {
+            let yellow = hue.reported && rules.yellow_lines || hue.cycle_lane && rules.yellow_cycle_lanes;
+            let paint = if yellow { Paint::Yellow } else { Paint::White };
             let width = if l.width < SLIM { 0.16 } else { l.width };
             for &[from, to] in &l.ink {
                 // Bends in a road stay within millimetres of 40 cm chords.
@@ -255,12 +263,12 @@ pub struct PaintGpu {
     pipeline: wgpu::RenderPipeline,
     pub sampler: wgpu::Sampler,
     clamp: wgpu::Sampler,
-    /// Where remembered paint overrules traced lanes.
-    seen: (wgpu::Texture, Arc<[u8]>),
+    /// Where remembered paint overrules traced lanes (`ParkingPaint::seen_map`).
+    seen: wgpu::TextureView,
 }
 
 impl PaintGpu {
-    pub fn new(kit: &Kit) -> PaintGpu {
+    pub fn new(kit: &Kit, seen: wgpu::TextureView) -> PaintGpu {
         let module = kit.module("paint", include_str!("../shaders/paint.wgsl"));
         let layout = kit.layout("paint", &[
             (8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (12, Binding::Sampler), (13, Binding::Texture),
@@ -281,8 +289,6 @@ impl PaintGpu {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let blank: Arc<[u8]> = vec![0; SEEN * SEEN].into();
-        let seen = (kit.mask_texture(SEEN as u32, SEEN as u32, &blank), blank);
         PaintGpu { kit: kit.clone(), module, layout, pipeline, sampler, clamp, seen }
     }
 
@@ -293,14 +299,6 @@ impl PaintGpu {
             attributes: &PAINT_ATTRIBUTES,
         })];
         flat_pipeline(kit, module, layout, "paint", ("vs_paint", "fs_paint"), &buffers)
-    }
-
-    /// Upload the map of observed ground when it changed.
-    pub fn observe(&mut self, seen: &Arc<[u8]>) {
-        if seen.len() == SEEN * SEEN && !Arc::ptr_eq(&self.seen.1, seen) {
-            self.kit.write_mask(&self.seen.0, seen);
-            self.seen.1 = seen.clone();
-        }
     }
 
     pub fn retarget(&mut self, kit: &Kit) {
@@ -393,6 +391,26 @@ impl PaintSlot {
         lines
     }
 
+    /// The lines of a packet with the class most earlier packets gave them.
+    /// Live, there is no later packet to fit them with.
+    fn settled(&mut self, log: &Log, packet: u32) -> Rc<Vec<Line>> {
+        let mut lines = self.trace(log, packet);
+        let packets = &log.points.packets;
+        let time = packets.time(packet as usize);
+        let Some(pose) = interpolate(&log.poses, time) else { return lines };
+        let mut votes = Votes::default();
+        for i in (0..packet).rev() {
+            let at = packets.time(i as usize);
+            if time - at > SPAN { break; }
+            let Some(from) = interpolate(&log.poses, at) else { break };
+            if crosses_gap(&log.poses, at, time) { break; }
+            votes.add(i, &self.trace(log, i), relative(Some(&from), Some(&pose)));
+        }
+        let own: &mut Vec<Line> = Rc::make_mut(&mut lines);
+        votes.settle(own);
+        lines
+    }
+
     /// scene.ts `paintLayer.update`: `points` is the packet whose lines to
     /// draw (in the frame of `origin`), `other` the neighbouring scan to
     /// match, `key` the scan whose crossings to draw. Returns whether the
@@ -421,8 +439,12 @@ impl PaintSlot {
         let boundaries = points.or(key_scan.and_then(|s| s.points));
         let other_points = other.and_then(|k| tl.scan(k).points);
         let seam_points = seam_key.and_then(|k| tl.scan(k).points);
-        self.traced.retain(|(p, _)| Some(*p) == boundaries || Some(*p) == other_points || Some(*p) == seam_points);
-        let lines = boundaries.map_or_else(|| Rc::new(vec![]), |p| self.trace(log, p));
+        let recent = boundaries.filter(|_| kit.live).map(|p| log.points.packets.time(p as usize) - SPAN);
+        self.traced.retain(|(p, _)| {
+            Some(*p) == boundaries || Some(*p) == other_points || Some(*p) == seam_points
+                || recent.is_some_and(|t| log.points.packets.time(*p as usize) >= t)
+        });
+        let lines = boundaries.map_or_else(|| Rc::new(vec![]), |p| if kit.live { self.settled(log, p) } else { self.trace(log, p) });
         scratch.resize(COUNT, 0);
         let mut out: Vec<PaintVertex> = vec![];
         let mut bars = vec![];
@@ -606,7 +628,7 @@ impl PaintSlot {
             "paint",
             &gpu.layout,
             &[(8, self.uniform.as_entire_binding()), (9, wgpu::BindingResource::TextureView(asphalt)), (10, wgpu::BindingResource::Sampler(&gpu.sampler)),
-                (12, wgpu::BindingResource::Sampler(&gpu.clamp)), (13, wgpu::BindingResource::TextureView(&gpu.seen.0.create_view(&Default::default())))],
+                (12, wgpu::BindingResource::Sampler(&gpu.clamp)), (13, wgpu::BindingResource::TextureView(&gpu.seen))],
         );
         self.group = Some((version, group));
     }

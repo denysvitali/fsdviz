@@ -25,7 +25,6 @@ use super::road_wear::WearGpu;
 use crate::analysis::crossings::Crossings;
 use crate::analysis::footprints::footprints;
 use crate::analysis::manoeuvre::manoeuvring;
-use crate::analysis::parking::tracer::{SEEN, SEEN_STEP};
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::read_ahead::next_request;
 use crate::analysis::relief::{Frustum, ReliefLayer, ReliefMesh};
@@ -852,7 +851,7 @@ impl SceneLayer for Road {
                 let kit = Kit::new(r);
                 let p = Rc::new(RefCell::new(RoadPainter {
                     surface: SurfaceGpu::new(&kit, fast),
-                    paint_gpu: PaintGpu::new(&kit),
+                    paint_gpu: PaintGpu::new(&kit, self.parking.borrow_mut().seen_map(&kit)),
                     paint: [PaintSlot::new(&kit), PaintSlot::new(&kit)],
                     memory: PaintSlot::new(&kit),
                     wear: WearGpu::new(&kit),
@@ -1042,19 +1041,15 @@ impl SceneLayer for Road {
         }
         let car = f.body_size.unwrap_or_default();
         self.parking.borrow_mut().apply(r, f, self.shown || scenery, &p.paint[0]);
-        let memory = {
-            let parking = self.parking.borrow();
-            let p = &mut *p;
+        let yielding = {
+            let mut parking = self.parking.borrow_mut();
+            parking.seen_map(&kit);
             let shown = parking.remembered();
-            let (memory, seen) = shown.map_or_else(Default::default, |(trace, place)| {
-                p.paint_gpu.observe(&trace.seen);
-                changed |= p.memory.remembered(&kit, trace, self.rules);
-                let side = 1. / (SEEN as f32 * SEEN_STEP);
-                ([place.turn.x, place.turn.y, place.at.x, place.at.y], [trace.corner.x, trace.corner.y, side, 0.])
-            });
+            if let Some(trace) = shown { changed |= p.memory.remembered(&kit, trace, self.rules); }
             p.memory.visible = shown.is_some() && p.memory.count() > 0;
-            p.memory.uniform_value.place = memory;
-            (memory, seen, shown.is_some())
+            let yielding = parking.yielding();
+            p.memory.uniform_value.place = yielding.memory;
+            yielding
         };
         let view_key = ViewKey {
             view_proj: r.camera.view_projection(),
@@ -1076,7 +1071,7 @@ impl SceneLayer for Road {
         };
         // A newly folded scan can change the paint at a stopped frame.
         let prev = &p.paint[0].uniform_value;
-        if changed || self.view_key != Some(view_key) || (prev.memory, prev.seen) != (memory.0, memory.1) {
+        if changed || self.view_key != Some(view_key) || (prev.memory, prev.seen) != (yielding.memory, yielding.seen) {
             self.view_key = Some(view_key);
             changed = true;
             let s = &analysis.surface;
@@ -1118,15 +1113,15 @@ impl SceneLayer for Road {
             p.surface.write(&u);
             p.surface.bind(&m);
             let RoadPainter { paint: [front, rear], memory: own, .. } = &mut *p;
-            for (slot, yields) in [(front, memory.2), (rear, memory.2), (own, false)] {
+            for (slot, seen) in [(front, yielding.seen), (rear, yielding.seen), (own, [0.; 4])] {
                 slot.uniform_value.pose = u.pose;
                 slot.uniform_value.paint[3] = u.look[0];
-                (slot.uniform_value.memory, slot.uniform_value.seen) = (memory.0, memory.1);
+                (slot.uniform_value.memory, slot.uniform_value.seen) = (yielding.memory, seen);
                 slot.uniform_value.mode = [
                     u.mode[0],
                     if scenery { 0. } else if self.shown { 2. } else { 1. },
                     2. / (r.camera.lens().projection().col(1).y * view_key.size.1.max(1) as f32),
-                    f32::from(u8::from(yields)),
+                    0.,
                 ];
             }
             {

@@ -7,11 +7,14 @@ struct Streets {
     axes: vec4f,  // scene x, z of the tile's east and north axes
     look: vec4f,  // scene x, z of its centre, opacity, metres per pixel at 1 m
     lanes: vec4f, // scene to the seen lanes, or zero
+    memory: vec4f, // of `remembered`
+    scanned: vec4f,
 }
 
 @group(1) @binding(8) var<uniform> streets: Streets;
 @group(1) @binding(9) var seen: texture_2d<f32>;
 @group(1) @binding(10) var seen_sampler: sampler;
+@group(1) @binding(11) var scanned_map: texture_2d<f32>;
 
 // Just over the map's ground (aerial.wgsl AERIAL_Y).
 const PAINT_Y: f32 = 0.045;
@@ -106,6 +109,7 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     }
     // Recorded paint is the evidence on every lane the car saw.
     let r = length(in.world.xz);
+    cover *= 1.0 - remembered(scanned_map, seen_sampler, streets.memory, streets.scanned, in.world.xz);
     cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * streets.look.z * (1.0 - smoothstep(FAR.x, FAR.y, r));
     if (cover < 0.004) {
         discard;

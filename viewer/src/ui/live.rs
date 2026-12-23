@@ -83,6 +83,7 @@ fn fragmented_live_feed_rolls_over_without_losing_the_current_sample() {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG recording"]
 fn live_window_parity() {
+    use crate::analysis::parking::feed::Feed;
     use crate::log::block::{Block, HEADER, MAGIC};
     use std::io::{Read, ErrorKind};
     fn ground(log: &crate::log::model::Log, time: f64) -> Vec<crate::log::model::Landmark> {
@@ -117,6 +118,7 @@ fn live_window_parity() {
     let mut live = Window::default();
     let (mut samples, mut swaps, mut peak) = (0, 0, 0);
     let mut min_overlap = f64::INFINITY;
+    let mut paint = Feed::default();
     let mut prev = 0.;
     let mut header = [0; HEADER];
     loop {
@@ -136,6 +138,7 @@ fn live_window_parity() {
             prev = now;
             let rolled = live.take_rollover();
             let log = live.drive.log();
+            paint.follow(&log, now, true);
             if rolled {
                 swaps += 1;
                 min_overlap = min_overlap.min(now - live.since);
@@ -143,6 +146,9 @@ fn live_window_parity() {
                 assert_eq!(ground(&log, now), ground(&archive.log(), now), "ground objects changed at {now:.3}");
                 assert!(roadside(&live.drive, now) == roadside(&archive, now), "roadside changed at {now:.3}");
                 assert!(registration(&log, now) == registration(&archive.log(), now), "map registration changed at {now:.3}");
+                let mut sought = Feed::default();
+                sought.follow(&archive.log(), now, false);
+                assert!(paint == sought, "remembered paint changed at {now:.3}");
                 let camera = |l: &crate::log::Log| crate::analysis::clearance::park_view(&l.gears, now, l.speed.sample(now).copied());
                 assert_eq!(camera(&log), camera(&archive.log()), "park view changed at {now:.3}");
                 if log.raster.sample(now).is_none() && log.lanes.packets.index_at(now).is_some() {

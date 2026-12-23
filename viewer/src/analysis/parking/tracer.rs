@@ -36,20 +36,28 @@ pub struct Tracer {
 }
 
 impl Tracer {
-    pub fn fold(&mut self, restart: bool, time: f64, scan: &Scan) {
+    pub fn fold(&mut self, restart: bool, time: f64, scan: Scan) {
         if restart {
             let revision = self.marks.revision + 1;
             *self = Self { marks: Marks::after(revision), ..Self::default() };
         }
+        let car = scan.car;
         self.memory.fold(scan);
-        self.car = scan.car.then(self.memory.place().inverse()).at;
+        self.car = car.then(self.memory.place().inverse()).at;
         if self.done.count == 0 { self.done.first = time; }
         self.done.last = time;
         self.done.count += 1;
     }
 
+    /// The second step of a scan. `read` makes up for it when left out.
+    pub fn vote(&mut self) {
+        self.memory.vote();
+    }
+
+    /// Reads the markings, on every other scan once there are a few.
     pub fn read(&mut self) -> Trace {
-        self.marks.update(&self.memory);
+        self.vote();
+        if self.done.count <= 10 || self.done.count.is_multiple_of(2) { self.marks.update(&mut self.memory); }
         let marks: Arc<[Mark]> = self.marks.shown().cloned().collect();
         let first = (self.car / SEEN_STEP).round() - SEEN as f32 * 0.5;
         let mut seen = vec![0u8; SEEN * SEEN];

@@ -110,6 +110,7 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
     let road = road::Road::new(env.link(), parking.paint.clone());
     let signs = signs::Signs::new(parking.paint.clone());
     let aerial = aerial_gpu::Aerial::new(photo, grove.clone(), parking.paint.clone());
+    let street_paint = street_paint::StreetPaint::new(parking.paint.clone());
     vec![
         // Before every layer that draws from `scenery.details`.
         #[cfg(target_arch = "wasm32")]
@@ -123,7 +124,7 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         Box::new(buildings),
         Box::new(aerial),
         // On the map's ground, under the recorded paint.
-        Box::new(street_paint::StreetPaint::default()),
+        Box::new(street_paint),
         Box::new(greenery::Greenery::new(grove)),
         Box::new(ribbon::Ribbon::default()),
         Box::new(traffic::Traffic::default()),

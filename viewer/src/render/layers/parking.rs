@@ -41,14 +41,14 @@ pub fn bay_strips(bays: &[Bay]) -> Vec<Mat4> {
 }
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-pub use gpu::{Parking, ParkingPaint};
+pub use gpu::{Parking, ParkingPaint, Yielding};
 
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::parking::{feed::{Feed, Shot}, marks::Mark, memory::Place, raw_mask, surface_center, tracer::{Trace, Tracer}, BAY_COLOR, CONTOUR_COLOR, SURFACE};
+    use crate::analysis::parking::{feed::{Feed, Shot}, marks::Mark, memory::Place, raw_mask, surface_center, tracer::{Trace, Tracer, SEEN, SEEN_STEP}, BAY_COLOR, CONTOUR_COLOR, SURFACE};
     #[cfg(target_arch = "wasm32")]
-    use crate::{analysis::parking::{voxel_color, voxels, MAX_VOXELS}, render::frame::RecordFile};
+    use crate::{analysis::parking::{feed::Source, voxel_color, voxels, MAX_VOXELS}, render::frame::RecordFile};
     use crate::analysis::pose::{crosses_pose_gap, interpolate, relative, with_poses};
     use crate::analysis::route::route_index;
     use crate::log::model::{Log, Parking as Keyframe};
@@ -56,6 +56,7 @@ mod gpu {
     use crate::log::model::{Blob, Tile};
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::glb::Part;
+    use crate::render::layers::env_gpu::Kit;
     use crate::render::layers::traffic_mesh::{set_instances, unit_box, unit_quad, unlit};
     use crate::render::material::{Alpha, MaterialParams};
     use crate::render::model::GpuModel;
@@ -65,6 +66,7 @@ mod gpu {
     use glam::Vec2;
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::Arc;
     #[cfg(target_arch = "wasm32")]
     use wasm_bindgen::JsCast;
     #[cfg(target_arch = "wasm32")]
@@ -188,14 +190,23 @@ mod gpu {
         busy: bool,
         pending: Rc<RefCell<Option<Decoded>>>,
         tracer: Tracer,
-        /// The last scan is folded but not read yet.
-        folded: bool,
+        /// What is left to do for the last scan.
+        left: Left,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[derive(Default, PartialEq)]
+    enum Left {
+        #[default]
+        Nothing,
+        Voting,
+        Reading,
     }
 
     #[cfg(target_arch = "wasm32")]
     enum Decoded {
         Raw(Raw),
-        Fold(bool, Box<Shot>, Vec<u8>),
+        Fold(bool, Box<Shot>, Vec<u8>, Option<Vec<u8>>),
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -219,39 +230,53 @@ mod gpu {
                 }
                 Want::Fold(restart, shot) => {
                     wasm_bindgen_futures::spawn_local(async move {
-                        let inline = shot.bytes.as_ref().map(|b| b.to_vec());
-                        let grey = match bytes(&file, shot.jpeg, inline).await {
+                        let read = |s: &Source| bytes(&file, s.blob, s.bytes.as_ref().map(|b| b.to_vec()));
+                        let kerb = match &shot.kerb {
+                            Some(kerb) => read(kerb).await.ok(),
+                            None => None,
+                        };
+                        let grey = match read(&shot.jpeg).await {
                             Ok(jpeg) => pixels(&jpeg, SURFACE[0] as u32, SURFACE[1] as u32).await,
                             Err(e) => Err(e),
                         };
                         // A damaged scan counts as folded, but adds nothing.
                         let grey = grey.map_err(|e| web_sys::console::warn_1(&e.into())).unwrap_or_default();
                         let grey = grey.chunks_exact(4).map(|p| p[0]).collect();
-                        *pending.borrow_mut() = Some(Decoded::Fold(restart, shot, grey));
+                        *pending.borrow_mut() = Some(Decoded::Fold(restart, shot, grey, kerb));
                     });
                 }
             }
         }
 
-        /// Folding and reading take a frame each, both while there is time.
+        /// Folding, voting and reading take a frame each, or go on `until`.
         fn step(&mut self, until: f64) -> Option<Done> {
-            let done = self.poll();
-            if done.is_none() && self.folded && crate::render::now_ms() < until { self.poll() } else { done }
+            loop {
+                let done = self.poll();
+                if done.is_some() || self.left == Left::Nothing || crate::render::now_ms() >= until { return done; }
+            }
         }
 
         fn poll(&mut self) -> Option<Done> {
-            if std::mem::take(&mut self.folded) {
-                self.busy = false;
-                return Some(Done::Trace(self.tracer.read()));
+            match self.left {
+                Left::Nothing => {}
+                Left::Voting => {
+                    self.tracer.vote();
+                    self.left = Left::Reading;
+                    return None;
+                }
+                Left::Reading => {
+                    (self.left, self.busy) = (Left::Nothing, false);
+                    return Some(Done::Trace(self.tracer.read()));
+                }
             }
             match self.pending.borrow_mut().take()? {
                 Decoded::Raw(raw) => {
                     self.busy = false;
                     Some(Done::Raw(raw))
                 }
-                Decoded::Fold(restart, shot, grey) => {
-                    self.tracer.fold(restart, shot.time, &shot.scan(grey));
-                    self.folded = true;
+                Decoded::Fold(restart, shot, grey, kerb) => {
+                    self.tracer.fold(restart, shot.time, shot.scan(grey, kerb.as_deref()));
+                    self.left = Left::Voting;
                     None
                 }
             }
@@ -310,8 +335,9 @@ mod gpu {
                 }
                 Job::Fold(restart, shot) => {
                     // A damaged scan counts as folded, but adds nothing.
-                    let grey = shot.bytes.as_deref().and_then(decode).map(|i| i.into_luma8().into_raw());
-                    tracer.fold(restart, shot.time, &shot.scan(grey.unwrap_or_default()));
+                    let grey = shot.jpeg.bytes.as_deref().and_then(decode).map(|i| i.into_luma8().into_raw());
+                    let kerb = shot.kerb.as_ref().and_then(|k| k.bytes.as_deref());
+                    tracer.fold(restart, shot.time, shot.scan(grey.unwrap_or_default(), kerb));
                     Done::Trace(tracer.read())
                 }
             }
@@ -431,11 +457,42 @@ mod gpu {
         strokes: Option<(u64, paving::Placement)>,
         /// A raw scan's plane, drawn on the ground the road decides.
         raw: Option<(ModelId, Option<Instance>)>,
+        /// Where the scans have looked, as last uploaded.
+        seen: Option<(wgpu::Texture, Arc<[u8]>)>,
+    }
+
+    /// What a shader needs to yield to remembered paint (`remembered` in
+    /// env_common.wgsl).
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Yielding {
+        pub memory: [f32; 4],
+        pub seen: [f32; 4],
     }
 
     impl ParkingPaint {
-        pub fn remembered(&self) -> Option<(&Trace, Place)> {
-            Some((&self.trace, self.place?))
+        pub fn remembered(&self) -> Option<&Trace> {
+            self.place.map(|_| &self.trace)
+        }
+
+        /// The map of observed ground. The texture stays the same one.
+        pub fn seen_map(&mut self, kit: &Kit) -> wgpu::TextureView {
+            let blank = || Arc::from(vec![0; SEEN * SEEN]);
+            let (texture, held) = self.seen.get_or_insert_with(|| {
+                let blank = blank();
+                (kit.mask_texture(SEEN as u32, SEEN as u32, &blank), blank)
+            });
+            if self.trace.seen.len() == SEEN * SEEN && !Arc::ptr_eq(held, &self.trace.seen) {
+                *held = self.trace.seen.clone();
+                kit.write_mask(texture, held);
+            }
+            texture.create_view(&Default::default())
+        }
+
+        pub fn yielding(&self) -> Yielding {
+            self.place.map_or_else(Yielding::default, |p| Yielding {
+                memory: [p.turn.x, p.turn.y, p.at.x, p.at.y],
+                seen: [self.trace.corner.x, self.trace.corner.y, 1. / (SEEN as f32 * SEEN_STEP), 1.],
+            })
         }
 
         /// Markings are evidence of paving. Between scans, lanes traced from

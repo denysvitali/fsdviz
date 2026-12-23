@@ -3,6 +3,7 @@
 //! shader leaves out whatever lies on lanes the car has seen: there the
 //! recorded paint is the evidence.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::parking::ParkingPaint;
 use super::street_map::{network::Network, strokes::Stroke, tiles};
 use super::underpass::Cuts;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -26,6 +27,9 @@ struct Uniform {
     look: [f32; 4],
     /// `Pavement::placement`.
     lanes: [f32; 4],
+    /// `Yielding`.
+    memory: [f32; 4],
+    seen: [f32; 4],
 }
 
 struct Tile {
@@ -52,15 +56,17 @@ struct Paint {
     sampler: wgpu::Sampler,
     /// The seen lanes bound in every tile's group.
     lanes: wgpu::TextureView,
+    /// Where surface scans have looked.
+    scanned: wgpu::TextureView,
     tiles: Vec<Tile>,
     shown: bool,
 }
 
 impl Paint {
-    fn new(r: &Renderer, lanes: wgpu::TextureView) -> Self {
+    fn new(r: &Renderer, lanes: wgpu::TextureView, scanned: wgpu::TextureView) -> Self {
         let kit = Kit::new(r);
         let module = kit.module("street paint", include_str!("../shaders/street_paint.wgsl"));
-        let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
+        let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (11, Binding::Texture)]);
         let pipeline = kit.pipeline(&Pipe {
             label: "street paint", module: &module, vs: "vs_street", fs: "fs_street",
             buffers: &[Some(floats(18, wgpu::VertexStepMode::Instance, &ATTRIBUTES))],
@@ -69,7 +75,7 @@ impl Paint {
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         });
-        Paint { kit, layout, pipeline, sampler, lanes, tiles: vec![], shown: false }
+        Paint { kit, layout, pipeline, sampler, lanes, scanned, tiles: vec![], shown: false }
     }
 
     fn group(&self, uniform: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -77,6 +83,7 @@ impl Paint {
             (8, uniform.as_entire_binding()),
             (9, wgpu::BindingResource::TextureView(&self.lanes)),
             (10, wgpu::BindingResource::Sampler(&self.sampler)),
+            (11, wgpu::BindingResource::TextureView(&self.scanned)),
         ])
     }
 
@@ -125,9 +132,15 @@ impl Painter for Paint {
     }
 }
 
-#[derive(Default)]
 pub struct StreetPaint {
     painter: Option<Rc<RefCell<Paint>>>,
+    parking: Rc<RefCell<ParkingPaint>>,
+}
+
+impl StreetPaint {
+    pub fn new(parking: Rc<RefCell<ParkingPaint>>) -> Self {
+        Self { painter: None, parking }
+    }
 }
 
 impl SceneLayer for StreetPaint {
@@ -139,7 +152,7 @@ impl SceneLayer for StreetPaint {
         // The AP pane builds its pipeline while hidden, not on a switch in Drive.
         #[cfg(feature = "native")]
         if self.painter.is_none() {
-            let p = Rc::new(RefCell::new(Paint::new(r, Kit::new(r).solid([0; 4]))));
+            let p = Rc::new(RefCell::new(Paint::new(r, Kit::new(r).solid([0; 4]), self.parking.borrow_mut().seen_map(&Kit::new(r)))));
             r.add_painter(p.clone());
             self.painter = Some(p);
         }
@@ -157,7 +170,7 @@ impl SceneLayer for StreetPaint {
             r.remove_painter(&self.painter.take().expect("checked"));
         }
         let painter = self.painter.get_or_insert_with(|| {
-            let p = Rc::new(RefCell::new(Paint::new(r, lanes.clone())));
+            let p = Rc::new(RefCell::new(Paint::new(r, lanes.clone(), self.parking.borrow_mut().seen_map(&Kit::new(r)))));
             r.add_painter(p.clone());
             p
         }).clone();
@@ -171,6 +184,7 @@ impl SceneLayer for StreetPaint {
             changed = true;
         }
         let pixel = 2. * (r.camera.lens().fov_y() * 0.5).tan() / r.draw_size.1.max(1) as f32;
+        let yielding = self.parking.borrow().yielding();
         let p = &mut *p;
         for tile in &mut p.tiles {
             let m = geo.enu_to_scene(tile.id.center());
@@ -178,6 +192,8 @@ impl SceneLayer for StreetPaint {
                 axes: [m.x_axis.x, m.x_axis.z, m.y_axis.x, m.y_axis.z],
                 look: [m.w_axis.x, m.w_axis.z, geo.presence, pixel],
                 lanes: placement,
+                memory: yielding.memory,
+                seen: yielding.seen,
             };
             if uniform != tile.written {
                 tile.written = uniform;

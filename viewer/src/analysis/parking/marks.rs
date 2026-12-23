@@ -1,9 +1,10 @@
 //! Turns the accumulated paint into markings and keeps them steady. A
 //! marking changes only when several observations in a row agree on it.
 use super::bars::Zebra;
-use super::memory::{Field, Memory, CELL};
+use super::memory::{Field, Memory, Place, CELL};
 use super::symbol::Yield;
 use super::trace::{lines, patches, Line, BAND};
+use crate::analysis::markings::{cycle_lanes, Line as Segment};
 use glam::Vec2;
 
 /// A row of give-way triangles.
@@ -45,13 +46,21 @@ pub struct Shape {
     clear: f32,
 }
 
+/// Why a line might be yellow. The country decides which of them count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hue {
+    /// The points stream calls it yellow.
+    pub reported: bool,
+    /// It leaves a strip as wide as a cycle lane before the kerb.
+    pub cycle_lane: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
     Zebra(Zebra),
     Yield(Yield),
     Teeth(Teeth),
-    /// A line, and whether the points stream calls it yellow.
-    Line(Line, bool),
+    Line(Line, Hue),
     Shape(Shape),
 }
 
@@ -164,7 +173,8 @@ impl Mark {
             gone += 1;
             ink += (-2..=2).map(|k| field.sample(p + side * (k as f32 * 0.15))).fold(0., f32::max);
         }
-        gone > 1 && ink > 0.2 * gone as f32
+        // Bare road reads as nothing at all.
+        gone > 1 && ink > 0.08 * gone as f32
     }
 
     /// Share of this marking that a larger one of another kind explains.
@@ -210,7 +220,7 @@ impl Mark {
             (Mark::Line(a, x), Mark::Line(b, y)) => {
                 let ends = |l: &Line| -> Vec<[Vec2; 2]> { l.ink.iter().map(|i| i.map(|s| l.at(s))).collect() };
                 let (p, mut q) = (ends(a), ends(b));
-                if p.len() != q.len() || x != y || (a.width - b.width).abs() > 0.08 { return false; }
+                if p.len() != q.len() || x.reported != y.reported || (a.width - b.width).abs() > 0.08 { return false; }
                 if p[0][0].distance(q[0][0]) > p[0][0].distance(q[q.len() - 1][1]) {
                     q.reverse();
                     q.iter_mut().for_each(|e| e.reverse());
@@ -416,7 +426,7 @@ fn recognise(memory: &Memory, field: &Field, held: &[Held]) -> Vec<Mark> {
         if let Some(s) = shape(&field, cells) {
             let inside = |p: Vec2| field.index(p).is_some_and(|i| cells.contains(&i));
             found.retain(|l| {
-                let trail = Mark::Line(l.clone(), false).trail();
+                let trail = Mark::Line(l.clone(), Hue::default()).trail();
                 trail.iter().filter(|&&p| inside(p)).count() * 10 < trail.len() * 7
             });
             out.push(Mark::Shape(s));
@@ -426,8 +436,8 @@ fn recognise(memory: &Memory, field: &Field, held: &[Held]) -> Vec<Mark> {
         match teeth(&field, &l, &own).filter(|_| l.width > BAND) {
             Some(t) => out.push(Mark::Teeth(t)),
             None => {
-                let yellow = memory.yellow(&l.path);
-                out.push(Mark::Line(l, yellow));
+                let hue = Hue { reported: memory.yellow(&l.path), cycle_lane: false };
+                out.push(Mark::Line(l, hue));
             }
         }
     }
@@ -442,6 +452,8 @@ struct Held {
     against: Option<(Mark, u32)>,
     missed: u32,
     view: f32,
+    /// Kerb rasters that place a cycle lane beside the line, and all of them.
+    kerbs: [u32; 2],
 }
 
 /// The markings on display.
@@ -464,7 +476,36 @@ impl Marks {
         self.held.iter().filter(|h| h.hits >= SHOWN).map(|h| &h.mark)
     }
 
-    pub fn update(&mut self, memory: &Memory) {
+    /// A cycle lane is a line with a narrow strip of road before the kerb.
+    /// Most rasters must agree: parked cars and driveways fake such strips.
+    fn cycle_lanes(&mut self, (area, place): (Vec<u8>, Place)) {
+        let to_raster = place.inverse();
+        let (mut pieces, mut owner) = (vec![], vec![]);
+        for (i, h) in self.held.iter().enumerate() {
+            let Mark::Line(l, _) = &h.mark else { continue };
+            for &[a, b] in &l.ink {
+                let n = ((b - a) / 0.5).ceil().max(1.) as usize;
+                for k in 0..n {
+                    let [p, q] = [k, k + 1].map(|k| to_raster.point(l.at(a + (b - a) * k as f32 / n as f32)).as_dvec2());
+                    let d = (q - p).normalize_or_zero();
+                    let style = Segment { x: p.x, z: p.y, dx: d.x, dz: d.y, length: p.distance(q), width: 0.13, dash: 0., gap: 0., yellow: false };
+                    pieces.push(style);
+                    owner.push(i);
+                }
+            }
+        }
+        let flags = cycle_lanes(&pieces, &area, None);
+        for (i, h) in self.held.iter_mut().enumerate() {
+            let own = || owner.iter().zip(&flags).filter(|(&o, _)| o == i);
+            let (all, yes) = (own().count(), own().filter(|(_, &f)| f != 0).count());
+            let Mark::Line(_, hue) = &mut h.mark else { continue };
+            if all == 0 { continue; }
+            h.kerbs = [h.kerbs[0] + u32::from(yes * 2 > all), h.kerbs[1] + 1];
+            hue.cycle_lane = h.kerbs[0] >= 3 && h.kerbs[0] * 5 > h.kerbs[1] * 3;
+        }
+    }
+
+    pub fn update(&mut self, memory: &mut Memory) {
         let before: Vec<Mark> = self.shown().cloned().collect();
         let field = memory.field();
         let mut new = recognise(memory, &field, &self.held);
@@ -480,7 +521,7 @@ impl Marks {
                 let view = mark.view(&field);
                 // The scans have voted on a crossing already.
                 let hits = if matches!(mark, Mark::Zebra(_)) { SHOWN } else { 1 };
-                self.held.push(Held { mark, hits, against: None, missed: 0, view });
+                self.held.push(Held { mark, hits, against: None, missed: 0, view, kerbs: [0; 2] });
                 continue;
             };
             // Another part of a line that hasn't given way yet.
@@ -513,6 +554,7 @@ impl Marks {
                 h.against = Some((mark, count));
                 continue;
             }
+            if !same { h.kerbs = [0; 2]; }
             (h.mark, h.against, h.view) = (mark, None, view);
         }
         for (i, met) in met.into_iter().enumerate() {
@@ -538,6 +580,7 @@ impl Marks {
             i += 1;
             !inside[i - 1] && !replaced[i - 1] && if h.hits < SETTLED { h.missed < 2 } else { h.missed < 3 || h.mark.supported(&field) }
         });
+        if let Some(kerb) = memory.kerb.take() { self.cycle_lanes(kerb); }
         if !self.shown().eq(before.iter()) { self.revision += 1; }
     }
 }

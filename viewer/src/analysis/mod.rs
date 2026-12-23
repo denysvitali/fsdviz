@@ -28,6 +28,7 @@ pub mod lane_field;
 pub mod lane_fit;
 pub mod lane_history;
 pub mod lane_strokes;
+pub mod line_class;
 pub mod crossings;
 pub mod signal_map;
 pub mod signals;
