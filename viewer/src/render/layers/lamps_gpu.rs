@@ -4,6 +4,7 @@
 //! arrived; each frame just places it.
 use super::aerial::RoadMask;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::street_map::seen;
 use super::lamps::{bake, plan, town, Lamp, Place, LIMIT, SPAN};
 use crate::analysis::geo::GeoFrame;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -17,6 +18,8 @@ use std::rc::Rc;
 /// The field covers the car's surroundings until it has moved this far.
 const REBUILD: f32 = 45.;
 const EASE_MS: f64 = 700.;
+/// From the road to where a made up mast leaves the sidewalk free, metres.
+const ON_FOOT: f32 = 1.6;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -127,6 +130,8 @@ pub struct StreetLamps {
     noticed: (u64, u64),
     texels: Vec<[u8; 4]>,
     lamps: Vec<Lamp>,
+    /// How many of them are the map's. They come first.
+    mapped: usize,
     /// Replay time the masts were last checked against the road seen.
     checked: Option<f64>,
     /// Town direction (east, north about the anchor) and size.
@@ -163,11 +168,14 @@ impl StreetLamps {
         let laid = r.pavement.as_ref().and_then(Pavement::laid);
         let place = geo.enu_to_scene(anchor);
         let mut changed = false;
-        for lamp in self.lamps.iter_mut().filter(|l| l.power > 0.) {
+        for (i, lamp) in self.lamps.iter_mut().enumerate().filter(|(_, l)| l.power > 0.) {
+            // A real one may stand at the kerb. A made up one not even in
+            // the middle of the sidewalk.
+            let gap = if i < self.mapped { 0.5 } else { ON_FOOT };
             let p = place.transform_point3(Vec2::from(lamp.at).extend(0.));
             let on_road = match laid {
-                Some(laid) => laid.takes([p.x, p.z], 0.5),
-                None => p.length_squared() < 80. * 80. && mask.beyond(p.x, p.z) < 0.5,
+                Some(laid) => laid.takes([p.x, p.z], gap),
+                None => p.length_squared() < 80. * 80. && mask.beyond(p.x, p.z) < f64::from(gap),
             };
             if on_road {
                 lamp.power = 0.;
@@ -191,12 +199,14 @@ impl StreetLamps {
             .into_iter().map(|[x, z]| to_anchor.transform_point3(Vec3::new(x, 0., z)).xy()).collect();
         let map = to_anchor.inverse();
         let rows = r.street_map.placement(geo);
-        let lamps = plan(&tiles, &route, crate::analysis::road_paint::left_hand(anchor), |p| {
+        let laid = r.pavement.as_ref().and_then(Pavement::laid);
+        let (lamps, mapped) = plan(&tiles, &route, crate::analysis::road_paint::left_hand(anchor), |p| {
             let s = map.transform_point3(p.extend(0.));
-            r.street_map.beyond_kerb(rows, [s.x, s.z])
+            let seen = laid.and_then(|l| if l.beside([s.x, s.z], ON_FOOT) { Some(0.) } else { seen::beyond(l.tile, l.placement, [s.x, s.z]) });
+            r.street_map.beyond_kerb(rows, [s.x, s.z]).into_iter().chain(seen).min_by(f32::total_cmp)
         });
         self.town = town(&tiles);
-        (self.lamps, self.checked) = (lamps, None);
+        (self.lamps, self.mapped, self.checked) = (lamps, mapped, None);
     }
 }
 
