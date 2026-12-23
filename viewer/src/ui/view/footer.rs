@@ -12,7 +12,7 @@ use crate::ui::events::Kind;
 use crate::render::assets::{self, Asset};
 use crate::ui::layers::{Layer, RATES};
 use crate::analysis::autopilot::EngagementKind;
-use crate::ui::timeline::percent;
+use crate::ui::timeline::{percent, playhead};
 
 #[component]
 pub fn Footer(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<String>>) -> impl IntoView {
@@ -20,6 +20,7 @@ pub fn Footer(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<String>>
     super::imagery_nudge::restore(s);
     let hover = RwSignal::new(None::<f64>);
     let graph = Memo::new(move |_| s.drive.with(|d| d.speed_graph()));
+    let played = Memo::new(move |shown: Option<&f64>| playhead(shown.copied(), s.time.get(), s.duration(), s.playing.get()));
     let preview = move || {
         let h = hover.get()?;
         let d = s.duration();
@@ -122,7 +123,7 @@ pub fn Footer(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<String>>
                         </span>
                     </div>
                 </Show>
-                <div class="rp-playhead" style:left=move || format!("{}%", percent(s.time.get(), s.duration()))></div>
+                <div class="rp-playhead" style:left=move || format!("{}%", percent(played.get(), s.duration()))></div>
                 <svg viewBox="0 0 799 40" preserveAspectRatio="none" aria-label="Speed over time">
                     <defs>
                         <linearGradient id="velocity" x1="0" x2="0" y1="0" y2="1">
@@ -131,7 +132,7 @@ pub fn Footer(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<String>>
                         </linearGradient>
                     </defs>
                     <clipPath id="played">
-                        <rect width=move || 7.99 * percent(s.time.get(), s.duration()) height="40"></rect>
+                        <rect width=move || 7.99 * percent(played.get(), s.duration()) height="40"></rect>
                     </clipPath>
                     <polygon points=move || format!("0,40 {} 799,40", graph.get()) fill="url(#velocity)" clip-path="url(#played)"></polygon>
                     <polyline points=move || graph.get() fill="none" stroke="#7a90aa" stroke-width="1.3" vector-effect="non-scaling-stroke"></polyline>
@@ -143,7 +144,7 @@ pub fn Footer(s: State, model: RwSignal<Asset>, custom: RwSignal<Option<String>>
                     min="0"
                     max=move || s.duration()
                     step="any"
-                    prop:value=move || s.time.get()
+                    prop:value=move || played.get()
                     on:input=move |e| {
                         if let Ok(t) = event_target_value(&e).parse() {
                             s.seek(t);

@@ -110,6 +110,13 @@ pub fn percent(t: f64, duration: f64) -> f64 {
     100.0 * t / if duration > 0.0 { duration } else { 1.0 }
 }
 
+/// Where the playhead shows. During playback it holds until `t` is a visible
+/// step from `shown`: moving it repaints the whole chart.
+pub fn playhead(shown: Option<f64>, t: f64, duration: f64, playing: bool) -> f64 {
+    const STEP: f64 = 1. / 5000.;
+    shown.filter(|s| playing && (t - s).abs() < duration * STEP).unwrap_or(t)
+}
+
 /// A stalled renderer can also starve requestAnimationFrame. Measure
 /// intervals between actual draws, independently of the optional meter.
 /// After one automatic fallback, leave a manual switch back to Full alone.
@@ -268,6 +275,16 @@ mod tests {
 
     fn s(items: &[(f64, f32)]) -> Stream<f32> {
         crate::analysis::pose::test_stream(items)
+    }
+
+    #[test]
+    fn playhead_skips_invisible_steps_while_playing() {
+        assert_eq!(playhead(None, 5., 100., true), 5.);
+        assert_eq!(playhead(Some(5.), 5.01, 100., true), 5.);
+        assert_eq!(playhead(Some(5.), 5.03, 100., true), 5.03);
+        assert_eq!(playhead(Some(5.), 4.9, 100., true), 4.9);
+        // Pausing and seeking show the exact time.
+        assert_eq!(playhead(Some(5.), 5.01, 100., false), 5.01);
     }
 
     #[test]

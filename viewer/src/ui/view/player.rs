@@ -80,10 +80,18 @@ pub fn Player(
         }
     });
     let file = StoredValue::new_local(file);
+    // Car mode's overlays fade while playing (ui/chrome.rs).
+    let hidden = RwSignal::new(false);
+    let faded = RwSignal::new(false);
+    let time = RwSignal::new(first);
     let s = State {
         drive: current,
         file,
-        time: RwSignal::new(first),
+        time,
+        hud: Memo::new(move |held: Option<&f64>| match held {
+            Some(&t) if hidden.get() && faded.get() => t,
+            _ => time.get(),
+        }),
         playing: RwSignal::new(false),
         first_frame: StoredValue::new(false),
         rate: RwSignal::new(1.0),
@@ -130,11 +138,9 @@ pub fn Player(
     let canvas = NodeRef::<leptos::html::Canvas>::new();
     let overlay = NodeRef::<leptos::html::Canvas>::new();
     let stage = NodeRef::<leptos::html::Section>::new();
-    // Car mode's overlays fade while playing (ui/chrome.rs). Scene taps
-    // are classified like the car input's, so double taps never count.
+    // Scene taps are classified like the car input's, so double taps never count.
     let chrome = StoredValue::new(Chrome::default());
     let taps = StoredValue::new(Gesture::default());
-    let hidden = RwSignal::new(false);
     let views_open = RwSignal::new(false);
     // Asset state polled from the layers (Layers panel, warning).
     let status = RwSignal::new(Status::default());
@@ -459,8 +465,14 @@ pub fn Player(
         if hidden.get_untracked() != h {
             hidden.set(h);
         }
+        let gone = chrome.with_value(|c| c.faded(t));
+        if faded.get_untracked() != gone {
+            faded.set(gone);
+        }
         if playing {
-            s.time.set(next);
+            if next != time {
+                s.time.set(next);
+            }
             if !streaming && next >= duration {
                 s.playing.set(false);
             }
@@ -544,20 +556,20 @@ pub fn Player(
     on_cleanup(move || fs.remove());
 
     let speed_text = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive
             .with(|d| d.speed_at(t))
             .map_or("—".to_string(), |v| format!("{:.1}", v.abs()))
     });
     // Drive is the default: show the gear only when it is not.
     let gear = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| d.gear_at(t)).filter(|&g| g != "D")
     });
     // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
     // available, which only tints the wheel).
     let fsd = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| {
             let ap = d.autopilot();
             if ap.engaged_at(t) {
@@ -576,14 +588,14 @@ pub fn Player(
         s.drive.with(|d| d.counts_at(t))
     });
     let selected = Memo::new(move |_| {
-        let (t, id) = (s.time.get(), s.selection.get()?);
+        let (id, t) = (s.selection.get()?, s.time.get());
         s.drive.with(|d| d.track(t, id))
     });
     let autopark = Memo::new(move |_| {
         if !s.layers.get().has(Layer::Autopark) {
             return None;
         }
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| d.autopark_at(t))
     });
     // Recording plays from the playhead until paused or 60 s pass.
@@ -751,7 +763,7 @@ pub fn Player(
                                 <span class="rp-gear" data-gear=move || gear.get() title="Selected gear">{move || gear.get()}</span>
                             </Show>
                         </div>
-                        <Show when=move || s.drive.with(|d| d.reports_engagement(s.time.get()))>
+                        <Show when=move || s.drive.with(|d| d.reports_engagement(s.hud.get()))>
                             <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
                                 title=move || match fsd.get().0 {
                                     "ready" => "FSD is available",

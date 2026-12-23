@@ -14,6 +14,8 @@ pub struct State {
     /// The opened file, for records re-read on demand (inspector, scans).
     pub file: StoredValue<RecordFile, LocalStorage>,
     pub time: RwSignal<f64>,
+    /// `time` for the stage overlays. It holds once they have faded.
+    pub hud: Memo<f64>,
     pub playing: RwSignal<bool>,
     pub first_frame: StoredValue<bool>,
     pub rate: RwSignal<f64>,

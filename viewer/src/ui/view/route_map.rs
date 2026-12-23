@@ -65,7 +65,7 @@ pub fn RouteMap(s: State) -> impl IntoView {
     // Only the expanded replay inspector can show the complete route.
     // Fit the compact map to received fixes, including its scale and bounds.
     let count = Memo::new(move |_| {
-        let through = if large.get() { f64::INFINITY } else { s.time.get() };
+        let through = if large.get() { f64::INFINITY } else { s.hud.get() };
         s.drive.with(|d| d.route().partition_point(|p| p.time <= through))
     });
     let shape = Memo::new_owning(move |shown: Option<RouteShape>| {
@@ -93,7 +93,7 @@ pub fn RouteMap(s: State) -> impl IntoView {
             .unwrap_or_default()
     };
     let at = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive
             .with(|d| position(&d.route(), t).copied())
             .unwrap_or_default()
@@ -109,7 +109,7 @@ pub fn RouteMap(s: State) -> impl IntoView {
         }
         hover.get().map(route)
     });
-    let focus_time = move || spot.get().map_or_else(|| s.time.get(), |p| p.time);
+    let focus_time = move || spot.get().map_or_else(|| s.hud.get(), |p| p.time);
     let x = move |p: &Fix| shape.with(|sh| sh.projection.x(p.east));
     let y = move |p: &Fix| shape.with(|sh| sh.projection.y(p.north));
     let max = Memo::new(move |_| {
@@ -142,7 +142,7 @@ pub fn RouteMap(s: State) -> impl IntoView {
             .with(|d| shape.with(|sh| sh.nearest(&d.route(), px, py)))
     };
     let active = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| {
             d.chapters()
                 .iter()
@@ -259,7 +259,7 @@ pub fn RouteMap(s: State) -> impl IntoView {
                             ></rect>
                             <g transform=move || {
                                 let a = at.get();
-                                let t = s.time.get();
+                                let t = s.hud.get();
                                 let course = s.drive.with(|d| d.compass_at(t));
                                 format!(
                                     "translate({} {}) scale({}) rotate({})",

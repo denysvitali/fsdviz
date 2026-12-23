@@ -11,7 +11,7 @@ use crate::ui::icons;
 pub fn ForecastPanel(s: State) -> impl IntoView {
     let expanded = move || s.cursor.get().is_some();
     let plan = Memo::new(move |_| {
-        let (t, compare) = (s.time.get(), s.cursor.get().is_some());
+        let (t, compare) = (s.hud.get(), s.cursor.get().is_some());
         s.drive.with(|d| d.forecast_at(t, compare))
     });
     let index = move || s.cursor.get().unwrap_or(LAST);

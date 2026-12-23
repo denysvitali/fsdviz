@@ -5,6 +5,8 @@ use crate::render::touch::DOUBLE_TAP_MS;
 
 /// Overlays fade after this long without interaction.
 pub const IDLE_MS: f64 = 3000.;
+/// Longer than the CSS fade (replay.css), which can start a frame late.
+const FADE_MS: f64 = 1000.;
 
 /// Whether the stage overlays show.
 #[derive(Debug, Default)]
@@ -19,6 +21,11 @@ pub struct Chrome {
 impl Chrome {
     pub fn hidden(&self) -> bool {
         self.hidden
+    }
+
+    /// Hidden and done fading: nothing of them shows.
+    pub fn faded(&self, now: f64) -> bool {
+        self.hidden && now - self.awake_at >= IDLE_MS + FADE_MS
     }
 
     /// Pointer movement, a key or focus: show and restart the timer.
@@ -66,9 +73,10 @@ mod tests {
         assert!(!c.tick(10_000., false));
         assert!(!c.tick(12_000., true));
         assert!(c.tick(13_000., true));
+        assert!(!c.faded(13_600.) && c.faded(14_000.));
         // Movement, keys and focus show it at once and restart the timer.
         c.wake(13_500.);
-        assert!(!c.hidden());
+        assert!(!c.hidden() && !c.faded(20_000.));
         assert!(!c.tick(16_000., true));
         assert!(c.tick(16_500., true));
         // Pausing shows it.

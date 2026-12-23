@@ -8,6 +8,9 @@ use crate::ui::format::{heading, signed, steering};
 use crate::ui::icons;
 use crate::log::model::Indicator;
 
+/// Dots in the g-g plot's trail, the last one now.
+const DOTS: usize = 24;
+
 /// Acceleration as a fraction of the plot radius (half a g).
 fn clamp(g: f32) -> f64 {
     (f64::from(g) / 4.905).clamp(-1.0, 1.0)
@@ -27,45 +30,43 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
     };
     let expanded = RwSignal::new(false);
     let motion = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| d.motion_at(t))
     });
     let nav = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| d.log().nav_states.sample(t).copied())
     });
     let m = move || motion.get().unwrap_or_default();
-    // 24 fixed dots updated in place, hidden where motion is missing.
+    // Fixed dots updated in place, hidden where motion is missing.
     let trail = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| {
-            (0..24)
-                .map(|i| {
-                    d.motion_at(t - f64::from(23 - i) * 0.075)
-                        .map(|v| (-23.0 * clamp(v.lateral), -23.0 * clamp(v.longitudinal)))
-                })
-                .collect::<Vec<_>>()
+            std::array::from_fn::<_, DOTS, _>(|i| {
+                d.motion_at(t - (DOTS - 1 - i) as f64 * 0.075)
+                    .map(|v| (-23.0 * clamp(v.lateral), -23.0 * clamp(v.longitudinal)))
+            })
         })
     });
+    // One effect for them all: nearly every dot moves on every frame.
     let dots = move || {
-        (0..24usize)
-            .map(|i| {
-                let at = move || trail.with(|tr| tr[i]);
-                view! {
-                    <circle
-                        cx=move || at().map_or(0.0, |p| p.0)
-                        cy=move || at().map_or(0.0, |p| p.1)
-                        r=if i == 23 { "3.6" } else { "1.9" }
-                        fill="#1366ee"
-                        opacity=(i + 1) as f64 / 24.0
-                        display=move || at().is_none().then_some("none")
-                    ></circle>
-                }
-            })
-            .collect_view()
+        let trail = trail.get();
+        std::array::from_fn::<_, DOTS, _>(|i| {
+            let (x, y) = trail[i].unwrap_or_default();
+            view! {
+                <circle
+                    cx=x
+                    cy=y
+                    r=if i == DOTS - 1 { "3.6" } else { "1.9" }
+                    fill="#1366ee"
+                    opacity=(i + 1) as f64 / DOTS as f64
+                    display=trail[i].is_none().then_some("none")
+                ></circle>
+            }
+        })
     };
     let course = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| d.compass_at(t))
     });
     view! {
@@ -93,7 +94,7 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
                                 <circle r="12"></circle>
                                 <path d="M-26 0H26M0 -26V26"></path>
                             </g>
-                            {dots()}
+                            {dots}
                         </svg>
                         <b>{move || format!("{:.2} g", f64::from(m().longitudinal).hypot(f64::from(m().lateral)) / 9.81)}</b>
                     </div>
@@ -136,7 +137,7 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
 fn SignalJumps(s: State, traffic: bool) -> impl IntoView {
     let (label, target) = if traffic { ("Traffic", "traffic turn signal") } else { ("Your car", "turn signal") };
     let jumps = Memo::new(move |_| {
-        let t = s.time.get();
+        let t = s.hud.get();
         s.drive.with(|d| if traffic { d.traffic_turns().adjacent(t) } else { d.adjacent_signals(t) })
     });
     let button = move |i: usize, action: &'static str, icon| {
