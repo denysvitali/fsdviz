@@ -92,7 +92,7 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 - **3D map** and **Hybrid** have [their own mesher](../viewer/src/render/layers/buildings_mesh/map.rs) and [materials](../viewer/src/render/shaders/buildings_map.wgsl). Mapped heights, storeys, roof shapes and colours win. The rest is illustrative and drawn from the position, so it survives a tile change.
   - Rectangular and L, T or U plans get gabled or hipped wings with eaves. City blocks slope to a flat top. Other roofs are flat behind a parapet.
   - Shops go on taller buildings facing primary, secondary and tertiary roads. Chimneys, balconies, canopies and rooftop units use vertices left after every wall and roof fits.
-  - Windows, tiles and gravel fade to their average before they get finer than a pixel. At night about a quarter of the windows are lit, always the same ones.
+  - Windows, tiles and gravel fade to their average before they get finer than a pixel. At night about a quarter of the windows are lit, always the same ones, on the car's display too.
   - Beyond 140 m chunks leave out extras, parapets and fascias. They gain them as the car approaches.
   - Switching to or from **Satellite** meshes the chunks again.
 - Full **Satellite** views in the browser use an [embedded set of 16 façade panels](../assets/landscape/facades.webp) made with OpenAI image generation. The decoded texture with mipmaps uses 3 MiB. The native viewer and browsers without the texture draw windows procedurally.
@@ -134,7 +134,7 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 [`analysis/celestial.rs`](../viewer/src/analysis/celestial.rs) (positions), [`render/daylight.rs`](../viewer/src/render/daylight.rs) (palette), `scene.wgsl` `recorded_light`.
 
 - Replay only. The log's UTC clock and GPS place the sun and moon, the heading aims the shadows. Without either, daylight. **Signals only**, raw rasters and golden-hour scenery keep their own light.
-- The palette follows the sun's altitude in 0.1° steps, so the cached car body survives. The key light stays above 14° to keep shadows inside the map.
+- The palette follows the sun's altitude in 0.1° steps, so the cached car body survives. Exposure drops as the sun climbs, or paving and plaster would bleach. The key light stays above 14° to keep shadows inside the map.
 - `REPLAY` (`env_gpu.rs`) is false in the native build, which compiles these branches out. The dashboard keeps the display light.
 - `glow.rs` blends halos and vehicle light pools in one instanced draw. Traffic and the car share `low_beam` (`scene.wgsl`): dipped, reaching farther to the right. `renderer/post.rs` adds bloom in Full only and stops when the frame budget drops shadows.
 - [`lamps.rs`](../viewer/src/render/layers/lamps.rs) places street lamps in **3D map** and **Hybrid**: mapped ones first, otherwise illustrative rows along built-up streets, never within 45 m of a mapped lamp. Up to 160, off every carriageway and the driven path. Positions follow the tiles.

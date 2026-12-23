@@ -270,6 +270,7 @@ impl SceneLayer for Traffic {
                     parking_objects::reconstruct(f.log, f.time, pose, &mut bodies);
                 }
             }
+            if show { parking_objects::keep(f.parked, &mut bodies); }
             for body in &mut bodies {
                 body.track = model_box(&body.track);
             }

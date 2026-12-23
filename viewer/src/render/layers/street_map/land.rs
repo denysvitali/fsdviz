@@ -302,7 +302,7 @@ impl Painter {
                     blend(kinds, &PAVED, alpha);
                 }
                 if near > 0.05 {
-                    let shade = 1. - 0.32 * ease(0.05, 0.6, near);
+                    let shade = 1. - 0.24 * ease(0.05, 0.6, near) - 0.26 * ease(0.34, 0.55, near);
                     for c in &mut cover[..3] {
                         *c = (f32::from(*c) * shade) as u8;
                     }

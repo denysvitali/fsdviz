@@ -142,3 +142,49 @@ fn current_evidence_wins_and_seeks_do_not_borrow_future_sightings() {
     reconstruct(&log, 1., &PoseSample::of(log.poses.last().unwrap()), &mut bodies);
     assert!(bodies.is_empty());
 }
+
+/// A car driving straight at 5 m/s past `reports` (seconds, ground x, y and
+/// ID) for ten seconds, with a packet every 100 ms.
+fn street(reports: impl Fn(f64) -> Vec<(u16, f32, f32)>) -> Log {
+    let mut log = Log::default();
+    for i in 0..=100 {
+        let (at, travel) = (f64::from(i) * 0.1, i as f32 * 0.5);
+        add_pose(&mut log.poses, at, 1, travel, 0., 0.);
+        for (id, x, y) in reports(at) {
+            // Nothing moves over the ground: rates mirror our own speed.
+            log.tracks.stage(Track { vx: -5., vy: 0., ..test_track(id, 1, x - travel, y, 0.) }).unwrap();
+        }
+        log.tracks.commit(at, ());
+        log.speed.push(at, 18.);
+    }
+    log
+}
+
+fn kept(log: &Log, time: f64) -> Vec<[f32; 2]> {
+    let now = interpolate(&log.poses, time).unwrap();
+    let tracks = log.tracks.items(log.tracks.sample(time).unwrap());
+    parked(log, time, &now, tracks).iter().map(|t| [t.x + time as f32 * 5., t.y].map(|v| (v * 10.).round() / 10.)).collect()
+}
+
+#[test]
+fn a_parked_car_outlasts_a_dropout_but_not_for_ever() {
+    let log = street(|t| if t < 2.95 { vec![(3, 30., 5.)] } else { vec![] });
+    assert!(kept(&log, 2.9).is_empty(), "still reported");
+    for t in [3.1, 4.33, 7.5] { assert_eq!(kept(&log, t), [[30., 5.]], "{t}"); }
+    assert!(kept(&log, 8.2).is_empty());
+    // A glimpse is no parked car, and a queue ahead moves on.
+    assert!(kept(&street(|t| if (2. ..2.85).contains(&t) { vec![(3, 30., 5.)] } else { vec![] }), 3.1).is_empty());
+    assert!(kept(&street(|t| if t < 2.95 { vec![(3, 30., 0.4)] } else { vec![] }), 3.1).is_empty());
+}
+
+#[test]
+fn a_car_seen_elsewhere_or_replaced_is_gone() {
+    // Pulls out under its own ID, then drops out as well.
+    let left = street(|t| if t < 2. { vec![(3, 30., 5.)] } else if t < 3. { vec![(3, 30. + (t as f32 - 1.6) * 9., 2.5)] } else { vec![] });
+    assert!([2.5, 3.5].iter().all(|&t| kept(&left, t).is_empty()));
+    let replaced = street(|t| if t < 2. { vec![(3, 30., 5.)] } else { vec![(8, 31.5, 5.2)] });
+    assert!(kept(&replaced, 3.).is_empty());
+    let mut gap = street(|t| if t < 2. { vec![(3, 30., 5.)] } else { vec![] });
+    gap.poses[25].gap = true;
+    assert!(kept(&gap, 3.).is_empty());
+}

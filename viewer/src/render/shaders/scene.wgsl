@@ -392,12 +392,13 @@ fn srgb(c: vec3f) -> vec3f {
     return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
 
-// A low winter sun leaves the streets in shade: open up by day.
+// A low winter sun leaves the streets in shade: open up. A high one would
+// bleach paving and plaster.
 fn exposure() -> f32 {
     if (!recorded_light()) {
         return 1.;
     }
-    return mix(1.55, 1., frame.scenery.w);
+    return mix(mix(1.55, 1.2, smoothstep(0.25, 0.65, frame.to_sun.y)), 1., frame.scenery.w);
 }
 
 // Tone mapping (Full) or clamping (Fast), then the output encoding.
@@ -1088,7 +1089,7 @@ fn rubble(p: vec2f, y: f32, tangent: vec2f) -> Stone {
 // plinth under a coping. Everything fades to its average below a pixel.
 fn wall(world: vec3f, face: vec3f, top: f32, coping: bool, pixel: f32) -> vec3f {
     var n = face;
-    let masonry = smoothstep(0.80, 1.15, top);
+    let masonry = smoothstep(0.90, 1.20, top);
     let ground = ground_enu(world.xz);
     let y = world.y;
     let tangent = select(normalize(ground_enu(world.xz + vec2f(n.z, -n.x)) - ground), vec2f(0.), abs(n.y) > 0.6);
@@ -1097,7 +1098,7 @@ fn wall(world: vec3f, face: vec3f, top: f32, coping: bool, pixel: f32) -> vec3f 
     var grit = 0.;
     if (near > 0.) {
         chips = (solid_noise(vec3f(ground, y) * 19.) - 0.5) * near;
-        grit = (cloud_noise(ground * 47. + y * vec2f(-29., 43.)) - 0.5) * near;
+        grit = (solid_noise(vec3f(ground, y) * 47.) - 0.5) * near;
     }
     // Streaks run down the face.
     let stains = cloud_noise(ground * 2.3 + y * vec2f(0.35, -0.2)) - 0.5;

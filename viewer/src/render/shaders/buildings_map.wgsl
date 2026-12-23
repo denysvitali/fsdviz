@@ -37,8 +37,9 @@ fn boxed(p: vec2f, lo: vec2f, hi: vec2f, aa: vec2f) -> f32 {
     return span(p.x, lo.x, hi.x, aa.x) * span(p.y, lo.y, hi.y, aa.y);
 }
 
+// 0 day to 1 night, by the recorded sun or the car's display.
 fn night() -> f32 {
-    return select(0.0, frame.scenery.w, recorded_light());
+    return select(select(0.0, 1.0, frame.zenith.w == 1.0), frame.scenery.w, recorded_light());
 }
 
 // Two neighbouring windows often share a room. Few homes are lit, each
@@ -122,7 +123,7 @@ fn map_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     // Paler with height, darker where the ground and the eaves shade it.
     let plaster = mix(input.colour, vec3f(0.46, 0.41, 0.35), 0.20);
     var wall = plaster * mix(0.76, 1.01, smoothstep(0.0, max(6.0, size.y), h));
-    wall *= mix(0.74, 1.0, smoothstep(0.0, 1.5, h));
+    wall *= mix(0.74, 1.0, smoothstep(0.0, 1.5, h)) * mix(0.62, 1.0, smoothstep(0.0, 0.30, h));
     if (!under_gable) {
         wall *= mix(0.58, 1.0, smoothstep(0.05, 0.85, edge));
     }
@@ -310,7 +311,7 @@ fn map_building(input: BuildingOut, n: vec3f, blur: vec2f) -> vec3f {
         colour = map_wall(input, blur);
     }
     // Moonlight and the town's own glow keep the outlines off the sky.
-    lamplight += colour * dark * mix(vec3f(0.035, 0.036, 0.042), vec3f(0.085, 0.105, 0.145), max(n.y, 0.0));
+    lamplight += colour * select(0.0, dark, recorded_light()) * mix(vec3f(0.035, 0.036, 0.042), vec3f(0.085, 0.105, 0.145), max(n.y, 0.0));
     return colour;
 }
 

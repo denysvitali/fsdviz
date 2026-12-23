@@ -668,6 +668,8 @@ impl Scene {
         let recorded = None;
         r.set_recorded(recorded);
 
+        let parked = pose.as_ref().filter(|_| f.live_edge && !studio)
+            .map_or_else(Vec::new, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks));
         let frame = frame::Frame {
             time: f.time,
             log: &log,
@@ -685,6 +687,7 @@ impl Scene {
             moving: f.moving,
             playing: f.playing,
             live_edge: f.live_edge,
+            parked: &parked,
             traffic_turns: &drive.traffic_turns(),
             continuity: continuity.as_deref(),
             engaged: log.engaged.index_at(f.time).is_some_and(|i| *log.engaged.value(i) == 1),

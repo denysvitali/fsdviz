@@ -30,7 +30,8 @@ impl Strips {
     pub fn push(&mut self, a: Vec2, b: Vec2, kind: Fence, along: f32, grown: f32) {
         let (height, half) = match kind {
             Fence::Hedge => (1.45, 0.42),
-            Fence::Wall => (1.15, 0.13),
+            // Unmeasured: low enough for a plain garden wall (scene.wgsl).
+            Fence::Wall => (0.9, 0.13),
             Fence::Fence => (1.2, 0.),
             Fence::GuardRail => (0.78, 0.),
         };

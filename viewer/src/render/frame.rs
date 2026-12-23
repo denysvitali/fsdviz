@@ -79,6 +79,8 @@ pub struct Frame<'a> {
     pub playing: bool,
     /// The end of a rolling live window rather than a recording.
     pub live_edge: bool,
+    /// Live, parked vehicles missing from `tracks` (analysis::parking_objects).
+    pub parked: &'a [crate::log::Track],
     pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
     /// None live, where the next reports aren't known.
     pub continuity: Option<&'a crate::analysis::continuity::Continuity>,

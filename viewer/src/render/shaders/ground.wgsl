@@ -144,7 +144,12 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
             // The colours blur across a border too: no green on the stone.
             if (kind.x < 0.996) {
                 let grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
-                land = mineral(grey, s, 1.0 - min(1.0, kind.x + kind.y + hard));
+                let sealed = min(1.0, kind.y + hard) / max(1.0 - kind.x, 0.02);
+                land = mineral(grey, s, 1.0 - sealed);
+                if (sealed > 0.01) {
+                    // Lots are worn asphalt, paler than the street.
+                    land = mix(land, tarmac(grey, tile.world, step) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
+                }
             }
             if (kind.x > 0.004) {
                 land = mix(land, lawn(mix(MEADOW, colour, smoothstep(0.0, 0.05, colour.g - colour.r)), s), kind.x);

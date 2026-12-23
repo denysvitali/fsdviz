@@ -1,16 +1,32 @@
-//! Reconstruct stationary silhouettes for display only. Cluster observations
-//! in the current car frame, independently of recycled IDs. A cluster must
-//! still have a matching edge on the car's recent parking contour.
+//! Stationary vehicles missing from the current packet, for display only.
+//! Cluster observations in the current car frame, independently of recycled
+//! IDs. Beside the car a cluster must still have a matching edge on its
+//! recent parking contour ([`reconstruct`]). Farther out a parked vehicle
+//! stays for a few seconds unless something suggests it left ([`parked`]).
 use super::clearance::{Contour, FADE_KMH};
 use super::pose::{crosses_pose_gap, interpolate, relative, PoseSample};
 use super::route::route_index;
 use super::track_motion::project;
-use super::traffic_body::{add_reconstruction, model_box, Body, Source};
+use super::traffic_body::{add_reconstruction, model_box, shape, Body, Source};
 use super::velocity::velocity;
 use crate::log::{Log, Track};
 use glam::Vec2;
 
-const HOLD: f64 = 20.;
+/// How far back to look, how densely and how far from the car. Seconds
+/// and metres.
+struct Search {
+    hold: f64,
+    step: f64,
+    reach: f64,
+    /// Speed noise of a parked vehicle while we turn, km/h per metre away.
+    noise: f64,
+}
+
+const BESIDE: Search = Search { hold: 20., step: 0.08, reach: 7., noise: 0. };
+const STREET: Search = Search { hold: ABSENT + 4., step: 0.24, reach: 36., noise: 0.12 };
+/// Longest a parked vehicle stays without a report. Dropouts of a row in
+/// view last up to about three seconds.
+const ABSENT: f64 = 5.;
 const MAX_PACKETS: usize = 800;
 const MAX_GROUPS: usize = 32;
 
@@ -34,11 +50,11 @@ fn overlaps(a: &Track, b: &Track) -> bool {
     [u, u.perp(), v, v.perp()].into_iter().all(|n| delta.dot(n).abs() < radius(a, u, n) + radius(b, v, n))
 }
 
-fn activity(log: &Log, time: f64) -> impl Fn(&Track) -> bool {
+fn activity(log: &Log, time: f64, noise: f64) -> impl Fn(&Track) -> bool {
     let speed = log.speed.sample(time).copied().map(f64::from);
     let yaw = log.motion.sample(time).map(|m| f64::from(m.yaw_rate));
     move |t| t.indicator.is_some() || t.alert.lead || t.alert.state != 0 || t.alert.headway != 0
-        || velocity(t, speed, yaw).speed.is_some_and(|v| v > 3.)
+        || velocity(t, speed, yaw).speed.is_some_and(|v| v > 3. + noise * f64::from(t.x.hypot(t.y)))
 }
 
 struct Group {
@@ -48,6 +64,8 @@ struct Group {
     count: usize,
     sum: Vec2,
     axis: Vec2,
+    /// Its ID was elsewhere later.
+    left: bool,
 }
 
 impl Group {
@@ -69,44 +87,80 @@ impl Group {
     }
 }
 
-/// Sample at most one packet per 80 ms interval. Don't follow an object
+/// Sample at most one packet per step, newest first. Don't follow an object
 /// through a pose reset, or chain a row of nearby reports into one.
-fn history(log: &Log, time: f64, now: &PoseSample, last: usize, end: usize) -> Vec<Group> {
+fn history(log: &Log, time: f64, now: &PoseSample, last: usize, end: usize, search: &Search) -> Vec<Group> {
     let mut floor = end;
-    while floor > end.saturating_sub(MAX_PACKETS) && !log.poses[floor].gap && log.poses[floor].time > time - HOLD {
+    while floor > end.saturating_sub(MAX_PACKETS) && !log.poses[floor].gap && log.poses[floor].time > time - search.hold {
         floor -= 1;
     }
-    let since = log.poses[floor].time.max(time - HOLD);
+    let since = log.poses[floor].time.max(time - search.hold);
     let mut groups: Vec<Group> = vec![];
+    // Where each ID was last.
+    let mut later: Vec<Track> = vec![];
     let mut slot = f64::INFINITY;
     for i in (0..=last).rev().take(MAX_PACKETS) {
         let at = log.tracks.time(i);
         if at < since { break; }
-        let bucket = (at / 0.08).floor();
+        let bucket = (at / search.step).floor();
         if slot == bucket { continue; }
         slot = bucket;
         let Some(from) = interpolate(&log.poses, at) else { break };
         let transform = relative(Some(&from), Some(now));
         let mut active = None;
+        let newer = later.len();
         for t in log.tracks.items(i) {
             let (x, y, yaw) = project(t, transform);
-            let radius = 7. + f64::from(t.length.min(20.)) * 0.5;
+            let radius = search.reach + f64::from(t.length.min(20.)) * 0.5;
             if (x - 1.45).abs() >= radius || y.abs() >= radius { continue; }
             if !((x - 1.45).hypot(y) < radius
                 && yaw.is_finite() && t.width > 0. && t.length > 0.) { continue; }
-            if active.get_or_insert_with(|| activity(log, at))(t) { continue; }
             let track = Track { x: x as f32, y: y as f32, yaw: yaw as f32, ..*t };
+            if !later[..newer].iter().any(|l| l.id == t.id) { later.push(track); }
+            if active.get_or_insert_with(|| activity(log, at, search.noise))(t) { continue; }
             let found = groups.iter_mut().find(|g| g.anchor.kind == track.kind && near(&g.anchor, &track)
                 && (g.anchor.yaw - track.yaw).cos().abs() > 0.85);
             if let Some(group) = found {
                 group.add(track, at);
             } else if groups.len() < MAX_GROUPS {
+                let left = later[..newer].iter().any(|l| l.id == t.id && center(l).distance(center(&track)) > 1.5);
                 groups.push(Group { anchor: track, latest: at, oldest: at, count: 1,
-                    sum: center(&track), axis: Vec2::from_angle(2. * track.yaw) });
+                    sum: center(&track), axis: Vec2::from_angle(2. * track.yaw), left });
             }
         }
     }
     groups
+}
+
+/// Parked vehicles that dropped out of the packets, nobody having seen them
+/// leave. `tracks` are the ones shown now. Uses nothing after `time`.
+pub fn parked(log: &Log, time: f64, now: &PoseSample, tracks: &[Track]) -> Vec<Track> {
+    let (Some(last), Some(end)) = (log.tracks.sample(time), route_index(&log.poses, time)) else { return vec![] };
+    if now.gap { return vec![]; }
+    let speed = log.speed.sample(time).map_or(0., |v| v / 3.6);
+    let yaw_rate = log.motion.sample(time).map_or(0., |m| m.yaw_rate);
+    
+    let mut kept: Vec<Track> = vec![];
+    for g in history(log, time, now, last, end, &STREET) {
+        if g.left || g.count < 5 || g.latest - g.oldest < 1.2 || time - g.latest > ABSENT { continue; }
+        let Some(t) = g.estimate().filter(|t| shape(t).vehicle().is_some()) else { continue };
+        // The car ahead in a queue drives on sooner or later. Nor can we
+        // stand in anyone.
+        if t.x > 0. && t.y.abs() < 2. && t.yaw.cos().abs() > 0.9 { continue; }
+        if overlaps(&Track { x: 1.45, y: 0., yaw: 0., length: 5.4, width: 2.4, ..t }, &t) { continue; }
+        if tracks.iter().chain(&kept).any(|o| near(o, &t) || overlaps(o, &t)) { continue; }
+        // At rest on the ground, seen from the moving car.
+        kept.push(Track { vx: yaw_rate * t.y - speed, vy: -yaw_rate * t.x, indicator: None, ..t });
+    }
+    kept
+}
+
+/// Add [`parked`] vehicles where nothing else stands.
+pub fn keep(parked: &[Track], bodies: &mut Vec<Body>) {
+    for &t in parked {
+        if bodies.iter().any(|b| near(&b.track, &t) || overlaps(&b.track, &t)) { continue; }
+        add_reconstruction(bodies, Body { track: t, source: Source::Stationary, look: t.id });
+    }
 }
 
 struct Fit {
@@ -212,11 +266,11 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
     if !speed.is_finite() || speed.abs() > FADE_KMH[0] || now.gap { return; }
     if !Contour::with_at(log, time, |c| c.is_some_and(|c| c.cm.is_some())) { return; }
     let (Some(last), Some(end)) = (log.tracks.sample(time), route_index(&log.poses, time)) else { return };
-    let mut groups = history(log, time, now, last, end);
+    let mut groups = history(log, time, now, last, end, &BESIDE);
     groups.sort_by_key(|g| std::cmp::Reverse(g.count));
     let estimates: Vec<_> = groups.iter().filter_map(Group::estimate).collect();
     let mut used = vec![];
-    let active = activity(log, time);
+    let active = activity(log, time, 0.);
     for &t in &estimates {
         if used.iter().any(|u| near(u, &t)) { continue; }
         let Some(f) = Contour::with_at(log, time, |c| c.and_then(|c| fit(&t, c))) else { continue };

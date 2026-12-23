@@ -795,7 +795,7 @@ impl SceneLayer for Aerial {
         let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.settled);
         let ground = if settled { RoadMask::on_route(f.log, f.poses, &pose, f.time) } else { mask.clone() };
         let frontage = if street.is_some() && !settled {
-            let mut rows = ground.frontage(f.tracks);
+            let mut rows = ground.frontage(&[f.tracks, f.parked].concat());
             if f.live_edge && still == 0. && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
                 if let Some(ends) = self.paint.borrow().crossing() {
                     ground.crossing(&mut rows, ends);
@@ -986,7 +986,7 @@ impl SceneLayer for Aerial {
             }
         }
         if !settled && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
-            uniform.pull_in = super::aerial::frontage::pull_in(f.tracks, f.log.speed.sample(f.time).copied().map(f64::from),
+            uniform.pull_in = super::aerial::frontage::pull_in(&[f.tracks, f.parked].concat(), f.log.speed.sample(f.time).copied().map(f64::from),
                 f.log.motion.sample(f.time).map(|m| f64::from(m.yaw_rate)), super::aerial::frontage::earlier(f.log, f.time, f.pose.as_ref()));
         }
         {
