@@ -9,7 +9,7 @@ use crate::log::Log;
 use crate::render::layers::aerial::{distance, frontage::{over_parking, PullIn}};
 use crate::render::layers::env_mesh::to_world;
 use crate::render::layers::buildings_mesh::Plan;
-use crate::render::layers::street_map::{seen::beyond, StreetMap};
+use crate::render::layers::street_map::{seen::Laid, StreetMap};
 use crate::scenery::{details::{Fence, Nearby}, snap::Luma, tile, TileId};
 use glam::{Mat4, Vec2, Vec3};
 
@@ -31,9 +31,6 @@ const SWEPT: f32 = 1.2;
 const LENGTH: [f32; 2] = [-3.9, 1.2];
 /// Seconds to grow in or go.
 const EASE: f64 = 0.7;
-
-/// A tile of distances (street_map/seen.rs) and its placement.
-pub type Laid<'a> = (&'a [u8], [f32; 4]);
 
 struct Chunk {
     id: TileId,
@@ -188,8 +185,7 @@ impl Grove {
         }
         let rows = look.streets.map(|s| (s, s.placement(geo)));
         let covered = |p: Vec2, gap: f32| {
-            let recorded = look.laid.and_then(|(pixels, placement)| beyond(pixels, placement, p.to_array())).is_some_and(|d| d < gap);
-            recorded || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
+            look.laid.is_some_and(|laid| laid.takes(p.to_array(), gap)) || rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array())).is_some_and(|d| d < gap)
                 || p.x.abs() < SWEPT && (LENGTH[0]..LENGTH[1]).contains(&p.y)
         };
         let gap = |p: &Plant| (p.radius * 0.6 + 0.5).min(1.6);
@@ -439,6 +435,39 @@ mod tests {
         let mut again = plants.clone();
         renew(&next, &mut again, same, |p| &mut p.root);
         assert!(again[1..plants.len()].iter().all(|p| p.root.fate == Fate::Stands) && again[0].root.fate == Fate::Cleared);
+    }
+
+    #[test]
+    fn nothing_grows_on_a_forecourt_or_through_a_parked_vehicle() {
+        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}, terrain::{COL, COUNT, ROW, SCALE, WIDTH}};
+        let plan = wood();
+        let mut log = scans(12., |_, _| false);
+        for i in 0..=120 {
+            let (lat, lon) = geographic(CHUNK.center(), f64::from(i) - 60., 0.);
+            add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
+        }
+        let grown = |laid: Option<Laid>| {
+            let mut grove = Grove::default();
+            while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false) {}
+            let pose = pose_at(&log.poses, 6.).unwrap();
+            let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, 6.), Some(&pose), 6.).unwrap();
+            let look = Look { log: &log, pose: &pose, time: 6., paused: true, streets: None, laid, rails: &[] };
+            let mut seen = vec![];
+            grove.presence = 1.;
+            grove.visit(&geo, &look, |at, _, shown| if shown > 0. { seen.push(at) }, |_, _, _, _| {});
+            seen
+        };
+        let before = grown(None);
+        let nearest = |to: Vec2| *before.iter().min_by(|a, b| a.distance(to).total_cmp(&b.distance(to))).unwrap();
+        let (yard, van) = (nearest(Vec2::new(15., -25.)), nearest(Vec2::new(-20., -25.)));
+        let tile: Vec<u8> = (0..COUNT).flat_map(|i| {
+            let p = Vec2::new(((i % WIDTH) as f64 - COL) as f32, ((i / WIDTH) as f64 - ROW) as f32) / SCALE as f32;
+            [0, 0, 0, if p.distance(yard) < 6. { 255 } else { 0 }]
+        }).collect();
+        let after = grown(Some(Laid { tile: &tile, placement: [1., 0., 0., 0.], stood: &[[van.x + 1.5, van.y, 1., 0., 2.3, 0.9]] }));
+        assert!(after.iter().all(|p| p.distance(yard) > 6. && *p != van));
+        // Beside them they stay.
+        assert!(before.iter().filter(|p| p.distance(yard) > 8. && p.distance(van) > 6.).all(|p| after.contains(p)));
     }
 
     #[test]

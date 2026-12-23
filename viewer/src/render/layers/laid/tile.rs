@@ -5,6 +5,8 @@ use super::kerb::{eased, GRID, NARROW};
 use super::{to_plane, to_scene, Laid, BAND};
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::{COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
+use crate::analysis::world::DRIVEN_HALF_WIDTH;
+use crate::render::layers::street_map::seen::Hull;
 use std::rc::Rc;
 
 /// Bands that shape a tile, from its own.
@@ -39,8 +41,11 @@ pub struct Tile {
     recipe: Recipe,
     /// The frame the texels are in.
     pub origin: PoseSample,
-    /// Distance to the kerb as in street_map/seen.rs, in both channels.
+    /// Distance to the kerb as in street_map/seen.rs in red and green, to
+    /// the edge of paved ground beside the road in alpha.
     pub pixels: Rc<Vec<u8>>,
+    /// Vehicles beside the road.
+    pub stood: Rc<Vec<Hull>>,
 }
 
 struct Job {
@@ -48,8 +53,8 @@ struct Job {
     /// Kerbs to the left and right from metre `start` on.
     kerbs: [Vec<f64>; 2],
     start: f64,
-    /// Metres past the kerb at the corners of the blocks.
-    past: Vec<f32>,
+    /// Metres past the kerb and off the path at the corners of the blocks.
+    past: Vec<[f32; 2]>,
     step: usize,
 }
 
@@ -126,10 +131,10 @@ impl Job {
         }
         let start = recipe.ends[0] as f64 * BAND;
         Some(Self {
-            tile: Tile { recipe, origin, pixels: Rc::default() },
+            tile: Tile { recipe, origin, pixels: Rc::default(), stood: Rc::default() },
             kerbs: [0, 1].map(|side| eased(&raw[side], &least[side])),
             start,
-            past: vec![0.0; ACROSS * DOWN],
+            past: vec![[0.0; 2]; ACROSS * DOWN],
             step: 0,
         })
     }
@@ -154,31 +159,37 @@ impl Job {
                 let s = ((p.at - self.start) / GRID - 0.5).clamp(0.0, (kerb.len() - 1) as f64);
                 let (k, t) = (s as usize, s.fract());
                 let width = kerb[k] + (kerb[(k + 1).min(kerb.len() - 1)] - kerb[k]) * t;
-                self.past[j * ACROSS + i] = (p.off - width) as f32;
+                self.past[j * ACROSS + i] = [p.off - width, p.off].map(|v| v as f32);
             }
         }
     }
 
     fn fill(&mut self, laid: &Laid) {
-        let mut pixels = vec![0; 4 * COUNT];
-        for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        let past = |which: usize, n: usize| {
             let (i, j) = (n % WIDTH, n / WIDTH);
             let (x, y) = ((i % BLOCK) as f32 / BLOCK as f32, (j % BLOCK) as f32 / BLOCK as f32);
             let c = j / BLOCK * ACROSS + i / BLOCK;
-            let row = |c: usize| self.past[c] + (self.past[c + 1] - self.past[c]) * x;
-            let past = row(c) + (row((c + ACROSS).min(self.past.len() - ACROSS + i / BLOCK)) - row(c)) * y;
-            let v = (127.5 - past * (127.5 / 4.0)).round().clamp(0.0, 255.0) as u8;
+            let row = |c: usize| self.past[c][which] + (self.past[c + 1][which] - self.past[c][which]) * x;
+            row(c) + (row((c + ACROSS).min(self.past.len() - ACROSS + i / BLOCK)) - row(c)) * y
+        };
+        let level = |past: f32| (127.5 - past * (127.5 / 4.0)).round().clamp(0.0, 255.0) as u8;
+        let mut pixels = vec![0; 4 * COUNT];
+        for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+            let v = level(past(0, n));
             (pixel[0], pixel[1]) = (v, v);
         }
         // A kerb smoothed over several metres may cut a tight bend.
         // Mark a narrow minimum paved strip under the actual fitted ink.
+        let mut stood = vec![];
         for band in &laid.bands {
             if !INKED.contains(&(band.index - self.tile.recipe.place.1)) { continue; }
+            stood.extend(band.beside.own().map(|s| s.hull(&self.tile.origin)));
             for bay in &band.bays {
                 let [a, b] = bay.ends.map(|p| to_scene(&self.tile.origin, p));
                 protect(&mut pixels, a, b, bay.half + 0.45);
             }
             let Some(lines) = &band.laid else { continue };
+            if let Some(court) = &lines.court { court.stamp(&self.tile.origin, &mut pixels); }
             let r = crate::analysis::pose::relative(Some(&band.origin), Some(&self.tile.origin));
             for line in &lines.strokes {
                 if line.alpha[0].max(line.alpha[1]) < 0.5 { continue; }
@@ -190,7 +201,11 @@ impl Job {
                 protect(&mut pixels, a, b, 0.9);
             }
         }
-        self.tile.pixels = Rc::new(pixels);
+        // The lane driven stays road, however near the vehicles stand.
+        for (n, pixel) in pixels.chunks_exact_mut(4).enumerate().filter(|(_, p)| p[3] > 0) {
+            pixel[3] = pixel[3].min(level(DRIVEN_HALF_WIDTH as f32 - past(1, n)));
+        }
+        (self.tile.pixels, self.tile.stood) = (Rc::new(pixels), Rc::new(stood));
     }
 }
 

@@ -165,13 +165,47 @@ fn taper(level: &mut [u16], path: &[[f32; 2]]) {
     }
 }
 
+/// What a recording laid around the car: a tile of distances and its
+/// placement, and the vehicles that stand beside the road. It holds still.
+#[derive(Clone, Copy)]
+pub struct Laid<'a> {
+    pub tile: &'a [u8],
+    pub placement: [f32; 4],
+    pub stood: &'a [Hull],
+}
+
+/// Middle, axis, and half the length and width in the tile's metres.
+pub type Hull = [f32; 6];
+
+impl Laid<'_> {
+    /// Whether something `gap` wide at a scene point reaches the road, or
+    /// what lies beside it.
+    pub fn takes(&self, p: [f32; 2], gap: f32) -> bool {
+        beyond(self.tile, self.placement, p).is_some_and(|d| d < gap) || self.beside(p, gap)
+    }
+
+    /// The same for a forecourt or a vehicle beside the road.
+    pub fn beside(&self, [x, z]: [f32; 2], gap: f32) -> bool {
+        let [c, s, dx, dz] = self.placement;
+        let (u, v) = (x * c + z * s + dx, z * c - x * s + dz);
+        past(self.tile, self.placement, [x, z], 3).is_some_and(|d| d < gap) || self.stood.iter().any(|&[a, b, ax, az, long, wide]| {
+            let (p, q) = (u - a, v - b);
+            (p * ax + q * az).abs() < long + gap && (p * az - q * ax).abs() < wide + gap
+        })
+    }
+}
+
 /// Metres past the outline of the driven and painted road at a scene point,
 /// None off the tile.
-pub fn beyond(distances: &[u8], [c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2]) -> Option<f32> {
+pub fn beyond(distances: &[u8], placement: [f32; 4], p: [f32; 2]) -> Option<f32> {
+    past(distances, placement, p, 1)
+}
+
+fn past(distances: &[u8], [c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2], channel: usize) -> Option<f32> {
     let u = COL as f32 + SCALE as f32 * (x * c + z * s + dx) + 0.5;
     let v = ROW as f32 + SCALE as f32 * (z * c - x * s + dz) + 0.5;
     let inside = (0. ..WIDTH as f32).contains(&u) && (0. ..HEIGHT as f32).contains(&v);
-    inside.then(|| 4. - f32::from(distances[(v as usize * WIDTH + u as usize) * 4 + 1]) * 8. / 255.)
+    inside.then(|| 4. - f32::from(distances[(v as usize * WIDTH + u as usize) * 4 + channel]) * 8. / 255.)
 }
 
 /// Where the outline runs out along `path` (scene x, z, away from the car,
@@ -244,7 +278,7 @@ fn blur_columns(from: &[u16], to: &mut [u16], columns: &Range<usize>) {
 
 /// Inverse of the normal distribution, within 0.005 (Shore 1982 style
 /// rational fit; Abramowitz and Stegun 26.2.23).
-fn quantile(p: f64) -> f64 {
+pub fn quantile(p: f64) -> f64 {
     let tail = p.min(1. - p).max(1e-4);
     let t = (-2. * tail.ln()).sqrt();
     let z = t - (2.515517 + t * (0.802853 + t * 0.010328)) / (1. + t * (1.432788 + t * (0.189269 + t * 0.001308)));

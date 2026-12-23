@@ -18,7 +18,7 @@ use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze;
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
-use crate::render::renderer::{Painter, Renderer, Target};
+use crate::render::renderer::{Painter, Pavement, Renderer, Target};
 use crate::render::turn::Job;
 use crate::scenery::snap::{estimate, Clock, Edge, Field, Luma, Observation};
 use crate::scenery::{Source, TileId, TileKey, TileKind, TileState};
@@ -1029,8 +1029,9 @@ impl SceneLayer for Aerial {
             grove.pull_in = uniform.pull_in;
             grove.banks.clear();
             if let Some(scan) = r.kerbs.iter().flatten().max_by(|a, b| a.opacity.total_cmp(&b.opacity)).filter(|s| banks && s.opacity > 0.25) {
+                let laid = r.pavement.as_ref().and_then(Pavement::laid);
                 scan.plant(&mut grove.banks, |centre, behind| {
-                    !super::aerial::frontage::over_parking(uniform.pull_in, centre, 0.45) && aligned.foliage(behind)
+                    !laid.is_some_and(|l| l.beside(centre.into(), 0.45)) && !super::aerial::frontage::over_parking(uniform.pull_in, centre, 0.45) && aligned.foliage(behind)
                 });
             }
         }

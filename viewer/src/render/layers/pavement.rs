@@ -3,7 +3,7 @@
 //! and live scans carry coverage. A replay with recorded relief lays its own.
 use super::env_gpu::Kit;
 use super::laid::{tile::Tiles, Laid};
-use super::street_map::seen::Outline;
+use super::street_map::seen::{Hull, Outline};
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::surface::Surface;
 use crate::analysis::terrain::{COUNT, HEIGHT, WIDTH};
@@ -15,6 +15,8 @@ pub struct Paved {
     adopted: Option<(usize, u32)>,
     outline: Outline,
     pub pixels: Rc<Vec<u8>>,
+    /// Vehicles beside a recording's road.
+    pub stood: Rc<Vec<Hull>>,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -27,6 +29,7 @@ impl Paved {
             adopted: None,
             outline: Outline::default(),
             pixels: Rc::new(vec![0; 4 * COUNT]),
+            stood: Rc::default(),
             view: texture.create_view(&Default::default()),
             texture,
         }
@@ -42,7 +45,7 @@ impl Paved {
         }
         let (tile, left) = self.tiles.follow(laid, pose, idle)?;
         if self.adopted.take().is_some() || !Rc::ptr_eq(&self.pixels, &tile.pixels) {
-            self.pixels = tile.pixels.clone();
+            (self.pixels, self.stood) = (tile.pixels.clone(), tile.stood.clone());
             kit.write_mask(&self.texture, &self.pixels);
         }
         let r = relative(Some(pose), Some(&tile.origin));
@@ -61,7 +64,7 @@ impl Paved {
             let path = placed(placement, path());
             let pixels = Rc::make_mut(&mut self.pixels).as_mut_slice();
             self.outline.trace(layer.data.chunks_exact(4).map(|c| c[0]), &path, pixels, 0);
-            pixels.chunks_exact_mut(4).for_each(|p| { p[1] = p[0]; p[2] = 0; });
+            pixels.chunks_exact_mut(4).for_each(|p| { (p[1], p[2], p[3]) = (p[0], 0, 0); });
             kit.write_mask(&self.texture, &self.pixels);
         }
         placement

@@ -13,6 +13,7 @@ use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
 use crate::render::layers::hillside::Hillside;
+use crate::render::layers::street_map::seen::{Hull, Laid};
 use crate::render::lift::Lift;
 use crate::render::street_light::StreetLight;
 use crate::render::uniforms::{FrameUniform, Headlamps};
@@ -463,6 +464,7 @@ pub struct Pavement {
     /// (street_map/seen.rs), and its texels.
     pub lanes: wgpu::TextureView,
     pub outline: Option<Rc<Vec<u8>>>,
+    pub stood: Rc<Vec<Hull>>,
     /// The tile holds still on the ground (layers/laid.rs).
     pub settled: bool,
     /// Scene to that tile, zero while it holds something else.
@@ -470,9 +472,10 @@ pub struct Pavement {
 }
 
 impl Pavement {
-    /// The outline's texels and their placement while it holds still.
-    pub fn laid(&self) -> Option<(&[u8], [f32; 4])> {
-        Some((self.outline.as_ref().filter(|_| self.settled)?.as_slice(), self.placement))
+    /// What a recording laid, while the tile holds still.
+    pub fn laid(&self) -> Option<Laid<'_>> {
+        let tile = self.outline.as_ref().filter(|_| self.settled)?;
+        Some(Laid { tile, placement: self.placement, stood: &self.stood })
     }
 }
 

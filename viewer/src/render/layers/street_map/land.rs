@@ -106,6 +106,8 @@ const TOWN: usize = 10;
 /// such places up to so far apart, in cells.
 const WALKED: f32 = 60. / STEP;
 const BETWEEN: f32 = 300. / STEP;
+/// Forecourts are this near a building, in blocks.
+const HOME: usize = 20;
 /// Metres of street judged at once.
 const PIECE: f32 = 24.;
 
@@ -149,13 +151,17 @@ fn level(dense: f32, zone: f32) -> f32 {
     ease(0.03, 0.2, dense + 0.3 * zone)
 }
 
-/// Block means softened over about 30 m.
-fn neighbourhood(fine: &[u8]) -> Vec<u8> {
+fn means(fine: &[u8]) -> Vec<u8> {
     let mut sums = vec![0u32; BLOCKS * BLOCKS];
     for (i, &v) in fine.iter().enumerate() {
         sums[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] += u32::from(v);
     }
-    let mut mean: Vec<u8> = sums.into_iter().map(|s| (s / (BLOCK * BLOCK) as u32) as u8).collect();
+    sums.into_iter().map(|s| (s / (BLOCK * BLOCK) as u32) as u8).collect()
+}
+
+/// Block means softened over about 30 m.
+fn neighbourhood(fine: &[u8]) -> Vec<u8> {
+    let mut mean = means(fine);
     for _ in 0..4 {
         box_blur(&mut mean, BLOCKS, 4);
     }
@@ -202,13 +208,14 @@ impl Land {
 
     /// Motorways and trunk roads have a shoulder and a verge, never a
     /// sidewalk, however dense the town. `roads` is the distance to any
-    /// road: a street beside the highway keeps its own.
+    /// road: a street beside the highway keeps its own. The trace that
+    /// forecourts need stays.
     pub(super) fn open_highways(&mut self, highways: &[Segment], roads: &[u8], work: &mut usize) {
         for s in highways {
             raster::visit(s, work, |i, near| {
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
                 if near.d <= nearest + 0.5 || nearest > RIM - 0.1 {
-                    self.cover[i][3] = 0;
+                    self.cover[i][3] = self.cover[i][3].min(1);
                 }
             });
         }
@@ -221,6 +228,9 @@ pub(super) struct Painter {
     zones: Vec<u8>,
     /// Built-up and zoned levels per block, once softened.
     blocks: [Vec<u8>; 2],
+    /// The least town level per block: a trace around every building, for
+    /// its forecourt (ground.wgsl).
+    least: Vec<u8>,
     rows: Vec<Vec<f32>>,
     crossings: usize,
     work: usize,
@@ -238,7 +248,7 @@ impl Painter {
             pixels.resize(SIZE * SIZE, value);
         }
         Self {
-            land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(),
+            land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
             rows: vec![vec![]; ROWS], crossings: MAX_CROSSINGS, work: MAX_WORK,
         }
     }
@@ -350,6 +360,8 @@ impl Painter {
     pub fn soften(&mut self) {
         (self.crossings, self.work) = (MAX_CROSSINGS, MAX_WORK);
         self.blocks = [neighbourhood(&self.roofs), neighbourhood(&self.zones)];
+        self.least = means(&self.roofs);
+        spread(&mut self.least, HOME);
         for _ in 0..4 {
             box_blur(&mut self.roofs, SIZE, 2);
         }
@@ -372,8 +384,9 @@ impl Painter {
             });
             let cells = y * SIZE..(y + 1) * SIZE;
             let near = &self.roofs[cells.clone()];
+            let least = &self.least[y / BLOCK * BLOCKS..][..BLOCKS];
             // Open country is already painted.
-            if near.iter().all(|&v| v == 0) && dense.iter().chain(&zone).all(|&v| v == 0.) { continue; }
+            if near.iter().chain(least).all(|&v| v == 0) && dense.iter().chain(&zone).all(|&v| v == 0.) { continue; }
             for (x, (cover, kinds)) in self.land.cover[cells.clone()].iter_mut().zip(&mut self.land.kinds[cells]).enumerate() {
                 let (i, u) = axis(x);
                 let [dense, zone] = [&dense, &zone].map(|line| line[i] * (1. - u) + line[i + 1] * u);
@@ -392,7 +405,7 @@ impl Painter {
                         *c = (f32::from(*c) * shade) as u8;
                     }
                 }
-                cover[3] = (level(dense, zone) * 255.) as u8;
+                cover[3] = ((level(dense, zone) * 255.) as u8).max(least[x / BLOCK].min(1));
             }
         }
     }
@@ -540,6 +553,17 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_house_leaves_a_trace_of_town_without_paving() {
+        let mut painter = Painter::new(Land::default());
+        let (a, b) = (SIZE as f32 / 2., SIZE as f32 / 2. + 14.);
+        painter.roof(&[[a, a], [b, a], [b, b], [a, b]], std::slice::from_ref(&(0..4)), |p| p);
+        painter.settle();
+        let at = |metres: usize| (SIZE / 2 + 7) * SIZE + SIZE / 2 + 14 + metres * 4 / 3;
+        assert_eq!([20, 40, 55, 75].map(|m| painter.land.cover[at(m)][3]), [1, 1, 1, 0]);
+        assert!([20, 40, 55].iter().all(|&m| painter.land.kinds[at(m)] == GREEN));
+    }
+
+    #[test]
     fn parking_aisles_open_onto_paving_but_leave_grass_and_the_next_street_alone() {
         let aisle = Segment { a: Vec2::new(-30., 0.), b: Vec2::new(30., 0.), half: 2.1, ends: [false; 2], structure: false, class: Class::Service };
         let shift = Vec2::new(0., 9.);
@@ -594,7 +618,7 @@ mod tests {
         raster::draw(&[motorway, street], &mut roads, &mut { MAX_WORK });
         land.open_highways(&[motorway], &roads, &mut { MAX_WORK });
         let town = |y: f32| land.cover[((y / 0.75) as usize + SIZE / 2) * SIZE + SIZE / 2][3];
-        assert_eq!([0., 6.5, 8., 12., 16., 20.].map(town), [0, 0, 0, 255, 255, 255]);
+        assert_eq!([0., 6.5, 8., 12., 16., 20.].map(town), [1, 1, 1, 255, 255, 255]);
     }
 
     #[test]

@@ -5,7 +5,6 @@
 use super::aerial::RoadMask;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::lamps::{bake, plan, town, Lamp, Place, LIMIT, SPAN};
-use super::street_map::seen::beyond;
 use crate::analysis::geo::GeoFrame;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
@@ -165,7 +164,7 @@ impl StreetLamps {
         for lamp in self.lamps.iter_mut().filter(|l| l.power > 0.) {
             let p = place.transform_point3(Vec2::from(lamp.at).extend(0.));
             let on_road = match laid {
-                Some((pixels, placement)) => beyond(pixels, placement, [p.x, p.z]).is_some_and(|d| d < 0.5),
+                Some(laid) => laid.takes([p.x, p.z], 0.5),
                 None => p.length_squared() < 80. * 80. && mask.beyond(p.x, p.z) < 0.5,
             };
             if on_road {

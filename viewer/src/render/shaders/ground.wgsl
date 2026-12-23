@@ -93,7 +93,7 @@ struct Edge {
     aa: f32,
     clearance: f32, // past the measured road alone
     street: f32,    // past the mapped street, including supported widening
-    mapped: f32,    // the same without what was measured
+    yard: f32,      // past the street a forecourt ends at
     measured: f32,  // confidence at the observed kerb or wall
     height: f32,
     marked: f32,    // past the paving supported by road paint
@@ -108,6 +108,10 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let cover_here = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0);
     var colour = mix(MEADOW, cover_here.rgb, uv.z);
     var kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z), s);
+    // Nobody paves a bank. The map only knows a yard around the houses.
+    let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
+    colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
+    kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
     // Nobody mows the last metres between the street and a wall.
     let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
     if (foot * kind.x > 0.0) {
@@ -200,9 +204,10 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         let road = mix(street * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe);
         base = mix(road, base, smoothstep(-aa, aa, d));
     }
-    // The apron ends at the street in the same edging as at the lawn.
-    let apart = max(drive.x, -mix(edge.street, edge.mapped, edge.measured * wall));
-    let pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w);
+    // The apron ends at the street in the same edging as at the lawn. Open
+    // country keeps its meadow, whoever parks there.
+    let apart = max(drive.x, -mix(edge.yard, edge.face, edge.measured * (1. - wall)));
+    let pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w) * smoothstep(0., 0.004, town);
     if (pad > 0.001) {
         base = mix(base, flags(world, s.foot, apart), pad);
         bare = max(bare, pad);

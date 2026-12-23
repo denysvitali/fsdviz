@@ -4,12 +4,13 @@
 use super::aerial::RoadMask;
 use super::barriers::verge;
 use super::hillside::{centre, Edge, Field, Level, Relief, Site, SIZE, SPAN, STEP};
+use super::street_map::seen::Laid;
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
-use crate::render::renderer::Renderer;
+use crate::render::renderer::{Pavement, Renderer};
 use crate::render::turn::Job;
 use crate::scenery::elevation::{grid, under, Heights};
 use crate::scenery::{Source, TileId, TileState};
@@ -24,6 +25,8 @@ const PATIENCE: f64 = 1000.;
 const DRIVEN: f32 = 2.2;
 /// Traffic is measured well this near, metres.
 const NEAR: f32 = 35.;
+/// The laid road's tile reaches this far, metres.
+const LAID: f32 = 64.;
 
 /// Something stood or drove here, in the pose plane.
 struct Spot {
@@ -40,9 +43,11 @@ pub struct Ground {
     relief: Option<Rc<Relief>>,
     /// The street map, the tiles and the way driven that `relief` shows.
     of: (u64, usize, usize),
-    /// What the shape shown knew: the roadside and the spots.
+    /// What the shape shown knew: the roadside, the spots and a recording's
+    /// forecourts.
     knew: Option<verge::Mask>,
     spotted: usize,
+    paved: Option<Rc<Vec<u8>>>,
     /// When `relief` was last shaped, None if not yet.
     shaped: Option<f64>,
     clock: f64,
@@ -124,11 +129,18 @@ impl Ground {
         out
     }
 
+    /// Forecourts are as level as the road, up to the cells around them.
+    fn courts<'a>(laid: &'a Laid<'a>, place: Mat4) -> impl Iterator<Item = Level> + 'a {
+        let middle = place.inverse().transform_point3(Vec3::ZERO).xy();
+        (0..SIZE * SIZE).map(centre).filter(move |at| (at - middle).abs().max_element() < LAID && laid.beside(place.transform_point3(at.extend(0.)).xz().into(), STEP))
+            .map(|at| Level { at, radius: 0. })
+    }
+
     fn follow(&mut self, r: &mut Renderer, f: &Frame, geo: &GeoFrame, on: bool, now: f64) {
         let pose = f.pose.filter(|p| p.heading.is_finite());
         let (Some(anchor), Some(pose), true) = (r.street_map.anchor(), pose, on) else {
             if !r.hillside.field.lift.is_empty() { r.hillside.replace(r.hillside.anchor, Field::default()); }
-            (self.relief, self.of, self.knew, self.shaped) = Default::default();
+            (self.relief, self.of, self.knew, self.paved, self.shaped) = Default::default();
             return;
         };
         if !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
@@ -155,7 +167,9 @@ impl Ground {
         let Some(relief) = &self.relief else { return };
         // The state on its way in, once most of it shows.
         let side = r.kerbs.iter().flatten().max_by(|a, b| a.opacity.total_cmp(&b.opacity)).cloned();
-        let news = side.as_ref().map(|s| Rc::as_ptr(&s.mask)) != self.knew.as_ref().map(Rc::as_ptr) || self.spotted != self.spots.len();
+        let paved = r.pavement.as_ref().filter(|p| p.settled).and_then(|p| p.outline.clone());
+        let news = side.as_ref().map(|s| Rc::as_ptr(&s.mask)) != self.knew.as_ref().map(Rc::as_ptr) || self.spotted != self.spots.len()
+            || paved.as_ref().map(Rc::as_ptr) != self.paved.as_ref().map(Rc::as_ptr);
         if self.shaped.is_some() && !(news && waited) {
             // Paused, no other frame would come to show it.
             if news || of != self.of { r.request_redraw(); }
@@ -163,8 +177,10 @@ impl Ground {
         }
         if !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
         let seen = side.as_ref().map_or(vec![], |s| Self::edges(s, place));
-        let field = Field::new(relief, &seen, &levels(&self.spots, false));
-        (self.knew, self.spotted, self.shaped) = (side.map(|s| s.mask), self.spots.len(), Some(now));
+        let mut level = levels(&self.spots, false);
+        if let Some(laid) = r.pavement.as_ref().and_then(Pavement::laid) { level.extend(Self::courts(&laid, place)); }
+        let field = Field::new(relief, &seen, &level);
+        (self.knew, self.spotted, self.paved, self.shaped) = (side.map(|s| s.mask), self.spots.len(), paved, Some(now));
         if anchor != r.hillside.anchor || field.differs(&r.hillside.field) {
             r.hillside.replace(anchor, field);
             r.request_redraw();

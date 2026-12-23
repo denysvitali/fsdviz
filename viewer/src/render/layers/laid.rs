@@ -4,9 +4,11 @@
 //! point on the ground belongs to one band, so what is drawn there never
 //! depends on the playhead. Live has no such future and keeps drawing its
 //! newest scan.
+mod court;
 mod kerb;
 pub mod tile;
 
+use self::court::{Beside, Court};
 use self::kerb::Widths;
 use super::lane_road;
 use crate::analysis::crossings::{framed, upright, Crossings, Stripe};
@@ -202,6 +204,7 @@ struct Band {
     /// Metres paved left and right of the path, every [`GRID`] of the band.
     width: Widths,
     bays: Vec<kerb::Bay>,
+    beside: Beside,
     /// What this band draws, once its neighbours are there to meet.
     laid: Option<Laying>,
 }
@@ -219,6 +222,8 @@ struct Laying {
     stripes: Vec<Stripe>,
     /// Bars only one scan's mask shows.
     doubtful: Vec<Stripe>,
+    /// Paved ground beside the road.
+    court: Option<Court>,
 }
 
 impl Band {
@@ -587,8 +592,9 @@ impl Laid {
             crossings.extend(own.into_iter().map(|bars| Crossing { bars, framed: true }));
         }
         let (width, bays) = self.widths(log, span, index, &middle, &track, (&fit, &origin));
+        let beside = Beside::look(log, span, index, &middle, &track);
         self.made += 1;
-        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, laid: None }
+        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, beside, laid: None }
     }
 
     /// Cuts a band's lines to its own ground and meets the next ones.
@@ -700,6 +706,7 @@ impl Laid {
         let area = area.then_some(&self.scratch[..]);
         let mut width = kerb::NARROW;
         if let Some(area) = area { band.reach(&curves, area, &mut width); }
+        let court = area.and_then(|a| band.beside.court(&band.origin, a));
         let here = band.origin.meters;
         // Behind and ahead on their own: a cycle lane starts and ends.
         let dashes = area.filter(|_| cycling && !motorway).zip(self.span).map(|(_, span)| all_poses!(log, route => {
@@ -711,7 +718,7 @@ impl Laid {
         let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists };
         let mut strokes = paint(&curves, &setting);
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, early, width, strokes, stripes, doubtful }
+        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -760,7 +767,7 @@ mod tests {
 
     /// 200 m at 13 m/s between two lines whose trace wanders by a few
     /// centimetres and stops short in every other scan.
-    fn drive() -> Log {
+    pub(super) fn drive() -> Log {
         drive_past(|_| 180)
     }
 
@@ -783,7 +790,7 @@ mod tests {
         log
     }
 
-    fn at(log: &Log, time: f64) -> PoseSample {
+    pub(super) fn at(log: &Log, time: f64) -> PoseSample {
         all_poses!(log, route => crate::analysis::pose::pose_at(route, time)).unwrap()
     }
 

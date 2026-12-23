@@ -355,16 +355,20 @@ fn network_smooth(world: vec2f) -> vec2f {
 // surveyed street (`trusted`) only paint, traffic and the driven lane add
 // to the map, not the perceived width: that cannot hold along the path.
 fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
+    let seen = observed(world);
+    return vec2f(4.0 - 8.0 * mix(seen.r, seen.g, trusted), seen.b);
+}
+
+fn observed(world: vec2f) -> vec4f {
     let t = aerial.lanes;
     if (dot(t.xy, t.xy) < 0.5) {
-        return vec2f(4.0, 0.0);
+        return vec4f(0.0);
     }
     let size = vec2f(255.0, 384.0);
     let pixel = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w) * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
-    let seen = textureSampleLevel(lanes, photo_sampler, (pixel + 0.5) / size, 0.0);
-    return vec2f(4.0 - 8.0 * fade * mix(seen.r, seen.g, trusted), seen.b * fade);
+    return fade * textureSampleLevel(lanes, photo_sampler, (pixel + 0.5) / size, 0.0);
 }
 
 fn rounded_union(a: f32, b: f32, k: f32) -> f32 {
@@ -482,7 +486,9 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
     let mapped_edge = min(street, ink + 1.0);
-    return Edge(d, width, mix(kerb, scan.d, scan.sure), mix(mapped_edge, scan.d, scan.sure), mapped_edge, scan.sure, scan.height, marked, scan.d, scan.foot);
+    // The laid road itself knows how far a forecourt reaches into it.
+    let yard = select(mapped_edge, min(mapped.x, ink + 1.0), settled);
+    return Edge(d, width, mix(kerb, scan.d, scan.sure), mix(mapped_edge, scan.d, scan.sure), yard, scan.sure, scan.height, marked, scan.d, scan.foot);
 }
 
 // Both the mapped network and the measured road must be clear. Keep
@@ -520,6 +526,10 @@ fn tarmac(colour: vec3f, world: vec3f, step: vec4f) -> vec3f {
 // Keep the paving under the tyres as the car turns across the entrance.
 // Metres past the apron's outline, negative on it, and its strength.
 fn driveway(world: vec2f, measured: Side, mark: f32) -> vec2f {
+    let wall = measured.sure * smoothstep(0.35, 0.55, measured.height);
+    let clear = measured.d - 8. * (1. - wall);
+    // A replay has laid every forecourt along the road (laid/court.rs).
+    if (aerial.pavement.x > 1.5) { return vec2f(max(4. - 8. * observed(world).a, clear), 1.); }
     let size = aerial.pull_in[1];
     if (size.z <= 0.) { return vec2f(4., 0.); }
     let row = aerial.pull_in[0];
@@ -532,9 +542,7 @@ fn driveway(world: vec2f, measured: Side, mark: f32) -> vec2f {
     let gap = max(access, 0.) + max(outside, 0.);
     let link = max(gap - 3.5, outside - 2.8);
     // Right up to the foot of a wall beside it, leaving no sliver of lawn.
-    let wall = measured.sure * smoothstep(0.35, 0.55, measured.height);
     let foot = max(-1.8 - measured.d, outside - 4.5) + 8. * (1. - wall);
-    let clear = measured.d - 8. * (1. - wall);
     return vec2f(max(rounded_union(rounded_union(outside, link, 3.), foot, 1.), clear), size.z);
 }
 

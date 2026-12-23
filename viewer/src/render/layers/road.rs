@@ -1038,8 +1038,8 @@ impl SceneLayer for Road {
         {
             let seen = self.seen.as_ref().filter(|_| shares);
             let (lanes, placement) = seen.map_or_else(|| (p.surface.lanes(), [0.; 4]), |s| (s.0.clone(), s.1));
-            let outline = self.paved.as_ref().filter(|_| seen.is_some()).map(|p| p.pixels.clone());
-            r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: seen.is_some_and(|s| s.2), placement });
+            let (outline, stood) = self.paved.as_ref().filter(|_| seen.is_some()).map(|p| (p.pixels.clone(), p.stood.clone())).unzip();
+            r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, stood: stood.unwrap_or_default(), settled: seen.is_some_and(|s| s.2), placement });
         }
         let car = f.body_size.unwrap_or_default();
         self.parking.borrow_mut().apply(r, f, self.shown || scenery, &p.paint[0]);
