@@ -11,9 +11,10 @@
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::road_maps::{self, RoadMaps};
 use crate::analysis::relief::{Frustum, BANK_ROWS};
-use crate::analysis::surface::{within_scan, Surface};
+use crate::analysis::surface::{within_scan, Layer, Surface};
 use crate::analysis::terrain::{HEIGHT, ROW, SCALE, WIDTH};
 use bytemuck::{Pod, Zeroable};
+use std::ops::Range;
 
 /// `Road` in road.wgsl.
 #[repr(C)]
@@ -405,6 +406,28 @@ impl SurfaceGpu {
             changed = true;
         }
         changed
+    }
+
+    /// Uploads the columns and rows of a slot that its last version changed.
+    /// Leaves it to [`Self::upload`] if the one before isn't resident.
+    pub fn patch(&mut self, slot: usize, layer: &Layer, [columns, rows]: [Range<usize>; 2]) -> bool {
+        if self.versions[slot].wrapping_add(1) != layer.version {
+            return false;
+        }
+        self.versions[slot] = layer.version;
+        let mut to = self.layers[slot].as_image_copy();
+        to.origin = wgpu::Origin3d { x: columns.start as u32, y: rows.start as u32, z: 0 };
+        self.kit.queue.write_texture(
+            to,
+            &layer.data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 4 * (rows.start * WIDTH + columns.start) as u64,
+                bytes_per_row: Some(4 * WIDTH as u32),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d { width: columns.len() as u32, height: rows.len() as u32, depth_or_array_layers: 1 },
+        );
+        true
     }
 
     pub fn lanes(&self) -> wgpu::TextureView {

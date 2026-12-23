@@ -463,6 +463,8 @@ pub struct Road {
     rules: PaintRules,
     /// A recording's road, and whether some of it is still to come.
     laid: (Laid, bool),
+    /// The last frame put off laying the road for a new section.
+    waited: bool,
     analysis: Option<Analysis>,
     inputs: Option<Inputs>,
     view_key: Option<ViewKey>,
@@ -542,6 +544,7 @@ impl Road {
             barriers: Barriers::default(),
             rules: paint_rules(None),
             laid: Default::default(),
+            waited: false,
             analysis: None,
             inputs: None,
             view_key: None,
@@ -944,11 +947,12 @@ impl SceneLayer for Road {
             // Recorded scans take priority. A missing lane packet at a
             // junction must not erase the driven path or crossing traffic.
             let infer = pose.filter(|_| !signals_only && !raw && pair.is_none() && f.log.lanes.packets.index_at(f.time).is_some());
-            if infer.is_some() {
-                self.world.section(f.log, f.time, &mut self.section);
-            }
+            let renewed = infer.is_some() && self.world.section(f.log, f.time, &mut self.section);
+            // Fast playback renews the section every frame: wait only once.
+            self.waited = renewed && f.playing && !self.waited;
+            let busy = analysis.encoded || self.waited;
             let section = infer.and(self.section.as_ref());
-            if analysis.encoded { r.turn.take(); }
+            if analysis.encoded || renewed { r.turn.take(); }
             self.barriers.update(r, f, section);
             if let Some(s) = section.filter(|_| has(Toggle::Contours)) {
                 let key = (s.revision, env.landscape);
@@ -965,7 +969,10 @@ impl SceneLayer for Road {
                 }
                 analysis.surface.align(0, pose.as_ref(), Some(&s.origin));
                 if !env.landscape {
-                    super::lane_road::aprons(&mut analysis.surface.layers[0], f.tracks, &mut analysis.area, &mut analysis.pixels);
+                    let layer = &mut analysis.surface.layers[0];
+                    if let Some(part) = super::lane_road::aprons(layer, f.tracks, &mut analysis.area, &mut analysis.pixels) {
+                        changed |= p.surface.patch(0, layer, part);
+                    }
                 }
             } else {
                 analysis.estimate = None;
@@ -977,7 +984,7 @@ impl SceneLayer for Road {
                 // frame between each pair of CPU steps. Distant widths
                 // also affect the kerb beside the car through smoothing.
                 let until = crate::render::now_ms() + 8.;
-                let mut state = self.laid.0.step(f.log, pose, self.rules, !analysis.encoded || !f.playing);
+                let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing);
                 while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
                     state = self.laid.0.step(f.log, pose, self.rules, true);
                 }
@@ -1001,7 +1008,7 @@ impl SceneLayer for Road {
                     self.seen = Some((paved.view.clone(), paved.adopt(&kit, &analysis.surface, route), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    let idle = !self.laid.1 && !analysis.encoded;
+                    let idle = !self.laid.1 && !busy;
                     let done = paved.lay(&kit, &self.laid.0, &pose, idle, !f.playing && !f.moving);
                     self.laid.1 |= done.is_some_and(|(_, left)| left);
                     self.seen = done.map(|(placement, _)| (paved.view.clone(), placement, true));

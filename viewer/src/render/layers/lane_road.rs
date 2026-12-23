@@ -7,6 +7,7 @@ use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::terrain::{COL, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::world::{Kind, Line, Section, Station, DRIVEN_HALF_WIDTH};
 use crate::log::model::{Log, Track};
+use std::ops::Range;
 
 fn disk(area: &mut [u8], x: f64, z: f64, r: f64) {
     let (x, z, r) = (COL + SCALE * x, ROW + SCALE * z, r * SCALE);
@@ -179,6 +180,13 @@ impl Shoulder {
         let offset = (column - self.position).abs() / (SCALE as f32 * 9.);
         self.weight * (1.25 - offset).clamp(0., 1.)
     }
+
+    /// Every column with some strength.
+    fn columns(self) -> Range<usize> {
+        if self.weight == 0. { return 0..0; }
+        let reach = SCALE as f32 * 9. * 1.25 + 1.;
+        ((self.position - reach) as usize).min(WIDTH)..((self.position + reach + 1.) as usize).min(WIDTH)
+    }
 }
 
 /// Spread lane evidence longitudinally. The triangular window tapers at
@@ -214,19 +222,29 @@ fn shoulders(origin: &PoseSample, samples: &[Station]) -> [[Shoulder; 2]; HEIGHT
     rows
 }
 
+/// Writes the stronger of a row's two shoulders to its cleared alpha.
+fn define(row: &mut [u8], edges: [Shoulder; 2]) {
+    for edge in edges {
+        let columns = edge.columns();
+        for (i, p) in columns.clone().zip(row[4 * columns.start..4 * columns.end].chunks_exact_mut(4)) {
+            p[3] = p[3].max((255. * edge.strength(i as f32)) as u8);
+        }
+    }
+}
+
 /// In the flat estimate only, use the two unused slope channels for
 /// surrounding pavement density and shoulder definition. A separable
 /// running sum costs the same for any footprint. Keep the result in the
 /// section texture so camera moves and individual track updates are free.
-fn surroundings(pixels: &mut [u8], section: &Section, scratch: &mut [u8]) {
+fn surroundings(pixels: &mut [u8], area: &[u8], section: &Section, scratch: &mut [u8]) {
     const R: usize = 21; // 7 m in each direction
     const N: u16 = (2 * R + 1) as u16;
     let shoulders = shoulders(&section.origin, &section.samples);
-    for (row, dst) in pixels.chunks_exact(WIDTH * 4).zip(scratch.chunks_exact_mut(WIDTH)) {
-        let mut sum: u16 = row.chunks_exact(4).take(R).map(|p| u16::from(p[0])).sum();
+    for (row, dst) in area.chunks_exact(WIDTH).zip(scratch.chunks_exact_mut(WIDTH)) {
+        let mut sum: u16 = row.iter().take(R).map(|&v| u16::from(v)).sum();
         for (i, d) in dst.iter_mut().enumerate() {
-            if i + R < WIDTH { sum += u16::from(row[(i + R) * 4]); }
-            if i > R { sum -= u16::from(row[(i - R - 1) * 4]); }
+            if i + R < WIDTH { sum += u16::from(row[i + R]); }
+            if i > R { sum -= u16::from(row[i - R - 1]); }
             *d = (sum / N) as u8;
         }
     }
@@ -234,18 +252,17 @@ fn surroundings(pixels: &mut [u8], section: &Section, scratch: &mut [u8]) {
     for row in scratch.chunks_exact(WIDTH).take(R) {
         for (s, &v) in sums.iter_mut().zip(row) { *s += u16::from(v); }
     }
-    for (j, row) in pixels.chunks_exact_mut(WIDTH * 4).enumerate() {
+    for (j, (row, own)) in pixels.chunks_exact_mut(WIDTH * 4).zip(area.chunks_exact(WIDTH)).enumerate() {
         if j + R < HEIGHT {
             for (s, &v) in sums.iter_mut().zip(&scratch[(j + R) * WIDTH..]) { *s += u16::from(v); }
         }
         if j > R {
             for (s, &v) in sums.iter_mut().zip(&scratch[(j - R - 1) * WIDTH..]) { *s -= u16::from(v); }
         }
-        let [left, right] = shoulders[j];
-        for (i, (p, sum)) in row.chunks_exact_mut(4).zip(&sums).enumerate() {
-            p[2] = (sum / N) as u8;
-            p[3] = (255. * left.strength(i as f32).max(right.strength(i as f32))) as u8;
+        for ((p, &opacity), sum) in row.chunks_exact_mut(4).zip(own).zip(&sums) {
+            p.copy_from_slice(&[opacity, 0, (sum / N) as u8, 0]);
         }
+        define(row, shoulders[j]);
     }
 }
 
@@ -282,10 +299,7 @@ fn cover(log: &Log, section: &Section, area: &mut [u8], scratch: &mut [u8]) {
 /// [`cover`] as a surface layer with its surroundings.
 pub fn flat(layer: &mut crate::analysis::surface::Layer, log: &Log, section: &Section, area: &mut [u8], scratch: &mut [u8]) {
     cover(log, section, area, scratch);
-    for (pixel, &opacity) in layer.data.chunks_exact_mut(4).zip(area.iter()) {
-        pixel.copy_from_slice(&[opacity, 0, 0, 0]);
-    }
-    surroundings(&mut layer.data, section, scratch);
+    surroundings(&mut layer.data, area, section, scratch);
     layer.version = layer.version.wrapping_add(1);
     // Reuse both work buffers for the current and previous apron.
     area.fill(0);
@@ -301,12 +315,13 @@ pub(crate) fn vehicle(t: &Track) -> bool {
 /// A vehicle can be stopped or have just entered the frame since the
 /// last road fit. Keep this evidence separate from the persistent road.
 /// G is a soft apron around unsupported tyres, with no painted boundary.
+/// Returns the columns and rows it changed.
 pub fn aprons(
     layer: &mut crate::analysis::surface::Layer,
     tracks: &[Track],
     previous: &mut [u8],
     apron: &mut [u8],
-) {
+) -> Option<[Range<usize>; 2]> {
     apron.fill(0);
     let [c, s, dx, dz] = layer.transform;
     let mut support = |x: f64, z: f64, yaw: f64, length: f64, width: f64| {
@@ -362,13 +377,21 @@ pub fn aprons(
             support(-f64::from(t.y), -f64::from(t.x), f64::from(t.yaw), f64::from(t.length), f64::from(t.width));
         }
     }
-    if previous != apron {
-        previous.copy_from_slice(apron);
-        for (pixel, &opacity) in layer.data.chunks_exact_mut(4).zip(apron.iter()) {
+    let mut part: Option<[Range<usize>; 2]> = None;
+    for (j, (old, new)) in previous.chunks_exact_mut(WIDTH).zip(apron.chunks_exact(WIDTH)).enumerate() {
+        if old == new { continue; }
+        let differs = |i: &usize| old[*i] != new[*i];
+        let (Some(from), Some(last)) = ((0..WIDTH).find(differs), (0..WIDTH).rfind(differs)) else { continue };
+        for (pixel, &opacity) in layer.data[4 * (j * WIDTH + from)..=4 * (j * WIDTH + last) + 3].chunks_exact_mut(4).zip(&new[from..=last]) {
             pixel[1] = opacity;
         }
-        layer.version = layer.version.wrapping_add(1);
+        old[from..=last].copy_from_slice(&new[from..=last]);
+        let [columns, rows] = part.get_or_insert([from..last + 1, j..j + 1]);
+        *columns = columns.start.min(from)..columns.end.max(last + 1);
+        rows.end = j + 1;
     }
+    if part.is_some() { layer.version = layer.version.wrapping_add(1); }
+    part
 }
 
 pub fn estimate(area: &mut [u8], log: &Log, section: &Section) {
@@ -684,6 +707,40 @@ mod tests {
         assert!(strong[row][0].strength(at(-15.)) < 0.01);
         assert_eq!(strong[row][1].weight, weak[row][1].weight);
         assert_eq!(strong[0][0].weight, 0.);
+    }
+
+    #[test]
+    fn shoulders_are_drawn_wherever_they_have_strength() {
+        for k in 0..400 {
+            let at = |s: f32| Shoulder { position: 128. + 190. * (k as f32 * s).sin(), weight: (k % 7) as f32 / 6. };
+            let edges = [at(1.3), at(0.7)];
+            let mut row = vec![0; 4 * WIDTH];
+            define(&mut row, edges);
+            for (i, p) in row.chunks_exact(4).enumerate() {
+                let [a, b] = edges.map(|e| e.strength(i as f32));
+                assert_eq!(p, [0, 0, 0, (255. * a.max(b)) as u8]);
+            }
+        }
+    }
+
+    #[test]
+    fn aprons_change_nothing_outside_the_part_they_report() {
+        let mut layer = crate::analysis::surface::Layer::coverage();
+        let (mut previous, mut apron) = (vec![0; WIDTH * HEIGHT], vec![0; WIDTH * HEIGHT]);
+        let mut resident = layer.data.clone();
+        for k in 0..12 {
+            let x = 10. + 0.3 * k as f32;
+            let tracks = [crate::analysis::velocity::test_track(1, 1, x, 8., 0.), crate::analysis::velocity::test_track(2, 1, 40., -9., 0.)];
+            let part = aprons(&mut layer, &tracks[..k % 3], &mut previous, &mut apron);
+            if let Some([columns, rows]) = part {
+                for j in rows {
+                    let row = 4 * (j * WIDTH + columns.start)..4 * (j * WIDTH + columns.end);
+                    resident[row.clone()].copy_from_slice(&layer.data[row]);
+                }
+            }
+            assert!(resident == layer.data && previous == apron);
+            assert!(layer.data.chunks_exact(4).zip(&apron).all(|(p, &v)| p[1] == v));
+        }
     }
 
     #[test]
