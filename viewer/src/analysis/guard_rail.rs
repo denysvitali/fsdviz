@@ -85,14 +85,14 @@ pub fn guard_rail(runs: Vec<Vec<EdgePoint>>) -> Vec<BoxPart> {
             let mid = [(a.x + b.x) / 2.0, (a.h + b.h) / 2.0 - 0.16, (a.z + b.z) / 2.0];
             let long = flat.hypot(b.h - a.h) + 0.03;
             let mut beam = |lift: f64, out: f64, w: f64, h: f64, color: u32| parts.push(BoxPart {
-                position: [mid[0] - dx * out, mid[1] + lift, mid[2] - dz * out], scale: [w, h, long], yaw, pitch, roll: 0.0, color,
+                position: [mid[0] - dx * out, mid[1] + lift, mid[2] - dz * out], scale: [w, h, long], yaw, pitch, roll: 0.0, color, tall: 0.0,
             });
             beam(0.0, 0.0, 0.05, 0.3, BEAM);
             // A pale upper lip. Two thin ridges would shimmer at phone size.
             beam(0.1, 0.02, 0.09, 0.12, RIDGE);
             if i > 0 {
                 let top = (a.h - 0.06).max(0.1);
-                parts.push(BoxPart { position: [a.x + dx * 0.1, top / 2.0, a.z + dz * 0.1], scale: [0.1, top, 0.07], yaw, pitch: 0.0, roll: 0.0, color: POST });
+                parts.push(BoxPart { position: [a.x + dx * 0.1, top / 2.0, a.z + dz * 0.1], scale: [0.1, top, 0.07], yaw, pitch: 0.0, roll: 0.0, color: POST, tall: 0.0 });
             }
         }
     }

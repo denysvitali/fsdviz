@@ -73,7 +73,7 @@ fn fs_hedge(in: Strip) -> @location(0) vec4f {
     // The derivatives come first, in uniform control flow (WGSL requires it).
     let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
     if (in.look.x != HEDGE) {
-        return env_out(wall(in.world, n, in.look.y, n.y > 0.6, pixel), in.world);
+        return env_out(wall(in.world, n, in.look.y, in.look.y, n.y > 0.6, pixel), in.world);
     }
     // Clumps, shoots and leaves, fixed to the ground, each gone before it
     // is finer than a pixel.

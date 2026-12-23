@@ -139,12 +139,15 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let country = 1.0 - smoothstep(0.12, 0.3, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
     // A kerb the car measured near buildings protects a footway, whatever
-    // the map makes of the street. A wall stands on the ground itself.
+    // the map makes of the street. Nothing raised, no footway. A wall
+    // stands on the ground itself.
     let settled = max(built, smoothstep(0.004, 0.04, town));
-    let kerbed = mix(built * edging, settled * (1. - smoothstep(0.2, 0.5, edge.height)), edge.measured);
-    let lip = max(kerbed, edging * mix(0.45 * country, 1. - smoothstep(0.2, 0.5, edge.height), edge.measured));
+    let wall = smoothstep(0.2, 0.5, edge.height);
+    let raised = smoothstep(0.04, 0.09, edge.height) * (1.0 - wall);
+    let kerbed = mix(built * edging, settled * raised, edge.measured);
+    let lip = max(kerbed, edging * mix(0.45 * country, raised, edge.measured));
     // Without a kerb the lawn frays over the tarmac.
-    let frayed = kind.x * (1.0 - lip) * (1.0 - edge.measured);
+    let frayed = kind.x * (1.0 - max(lip, edge.measured * wall));
     d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
 
     var base = vec3f(0.0);
@@ -203,7 +206,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         base = mix(road, base, smoothstep(-aa, aa, d));
     }
     // The apron ends at the street in the same edging as at the lawn.
-    let apart = max(drive.x, -edge.mapped);
+    let apart = max(drive.x, -mix(edge.street, edge.mapped, edge.measured * wall));
     let pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w);
     if (pad > 0.001) {
         base = mix(base, flags(world, s.foot, apart), pad);

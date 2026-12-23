@@ -102,6 +102,8 @@ pub struct BoxPart {
     pub pitch: f64,
     pub roll: f64,
     pub color: u32,
+    /// The wall's greatest height within a few metres, 0 for a rail.
+    pub tall: f64,
 }
 
 /// Instance capacity (barriers.ts's InstancedMesh sizes).
@@ -151,8 +153,11 @@ pub fn walls(outline: &outline::Outline, low: bool) -> Vec<Vec<EdgePoint>> {
 /// a material nor what is above them.
 pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
     let mut parts = vec![];
-    for w in runs.iter().flat_map(|r| r.windows(2)) {
-        let (a, b) = (w[0], w[1]);
+    for (run, i) in runs.iter().flat_map(|r| (1..r.len()).map(move |i| (r, i))) {
+        let (a, b) = (run[i - 1], run[i]);
+        // Points are a metre apart. A kerb stays one beside a wall.
+        let around = &run[i.saturating_sub(6)..(i + 6).min(run.len())];
+        let tall = if a.h.max(b.h) < 0.25 { 0. } else { around.iter().fold(0., |h, p| p.h.max(h)) };
         let len = (a.x - b.x).hypot(a.z - b.z);
         let y = (a.h + b.h) / 2.;
         if len < 0.05 || y < 0.03 { continue; }
@@ -167,7 +172,7 @@ pub fn wall_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
         // Pitch around the lip. Rotating around the middle would push the
         // top sideways and leave daylight under the cap.
         let dz = 0.5 * h * pitch.sin();
-        let mut part = |position, w, h, color| parts.push(BoxPart { position, scale: [w, h, l], yaw, pitch, roll: 0., color });
+        let mut part = |position, w, h, color| parts.push(BoxPart { position, scale: [w, h, l], yaw, pitch, roll: 0., color, tall });
         part([x - dz * yaw.sin(), y - h * 0.5 * pitch.cos(), z - dz * yaw.cos()], width, h, WALL);
         part([x, y, z], width + 0.035, 0.045, CAP);
     }
@@ -179,7 +184,7 @@ pub fn rail_parts(runs: Vec<Vec<EdgePoint>>, fast: bool) -> Vec<BoxPart> {
     let cap = capacity(fast);
     let mut part = |p: [f64; 3], w: f64, h: f64, l: f64, yaw: f64, pitch: f64, color: u32, roll: f64| {
         if parts.len() < cap {
-            parts.push(BoxPart { position: p, scale: [w, h, l], yaw, pitch, roll, color });
+            parts.push(BoxPart { position: p, scale: [w, h, l], yaw, pitch, roll, color, tall: 0. });
         }
     };
     for run in runs {

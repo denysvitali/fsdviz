@@ -240,7 +240,8 @@ mod gpu {
                 if matches!(p.color, WALL | CAP) { instance.lamps[3] = 255; }
                 if p.color == WALL { instance.lamps[0] = 255; }
                 // The height picks the material (scene.wgsl).
-                instance.lamps[2] = ((m.w_axis.y + 0.5 * m.y_axis.y) * 255. / 4.).round() as u8;
+                let top = m.w_axis.y + 0.5 * m.y_axis.y;
+                [instance.lamps[1], instance.lamps[2]] = [p.tall as f32, top].map(|h| (h * 255. / 4.).round() as u8);
                 instance
             }));
         }

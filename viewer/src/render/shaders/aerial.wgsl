@@ -443,13 +443,14 @@ fn driveway(world: vec2f, measured: vec3f, mark: f32) -> vec2f {
     let edge = abs(vec2f(dot(d, vec2f(-row.w, row.z)), dot(d, row.zw))) - size.xy;
     let outside = length(max(edge + 0.6, vec2f(0.))) + min(max(edge.x, edge.y) + 0.6, 0.) - 0.6;
     // Bridge only short gaps between the parked row and the street.
-    // The extra paving stops at an observed kerb or wall.
+    // The extra paving stops at an observed wall. A lip was driven over.
     let access = min(mark, min(network_edge(world), mix(4., measured.x, measured.y)));
     let gap = max(access, 0.) + max(outside, 0.);
     let link = max(gap - 3.5, outside - 2.8);
     // Right up to the foot of a wall beside it, leaving no sliver of lawn.
-    let foot = max(-1.8 - measured.x, outside - 4.5) + 4. * (1. - measured.y * smoothstep(0.35, 0.55, measured.z));
-    let clear = 4. * measured.y - 4. + measured.x;
+    let wall = measured.y * smoothstep(0.35, 0.55, measured.z);
+    let foot = max(-1.8 - measured.x, outside - 4.5) + 8. * (1. - wall);
+    let clear = measured.x - 8. * (1. - wall);
     return vec2f(max(rounded_union(rounded_union(outside, link, 3.), foot, 1.), clear), size.z);
 }
 

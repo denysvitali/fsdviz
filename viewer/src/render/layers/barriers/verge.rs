@@ -126,12 +126,17 @@ pub fn raster(outline: &Outline) -> Mask {
         let n = line.len();
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
         let looped = line[0].at == line[n - 1].at;
+        // Where a wall runs out it passes the height of a kerb: no kerb.
+        let lip = |i: usize| {
+            let wall = line[i.saturating_sub(5)..(i + 6).min(n)].iter().any(|p| p.height > 0.5);
+            Lip { height: if wall && line[i].height < 0.3 { 0. } else { line[i].height }, ..line[i] }
+        };
         for i in 0..n - 1 {
             let own = normal(&line[i..]);
             let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
             let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
             let ab = line[i + 1].at - line[i].at;
-            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
+            pieces.push(Piece { a: lip(i), b: lip(i + 1), ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
         }
     }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
