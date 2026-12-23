@@ -33,6 +33,17 @@ impl Stripe {
         }
     }
 
+    /// Whether paint from `a` to `b` belongs to this crossing. Lanes stop at
+    /// it, and a stop line keeps at least a metre away: a line traced along
+    /// the ends of the bars is their edge.
+    pub fn absorbs(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+        let across = (dx * self.c + dz * self.s).abs() > 0.8 * dx.hypot(dz);
+        let reach = self.span / 2. + if across { 0.8 } else { 0. };
+        let (x, z) = ((a[0] + b[0]) / 2. - self.x, (a[1] + b[1]) / 2. - self.z);
+        (x * self.c + z * self.s).abs() < 0.8 && (z * self.c - x * self.s).abs() < reach
+    }
+
     /// The four corners (u−v−, u−v+, u+v−, u+v+; triangles 0-1-2, 2-1-3).
     pub fn corners(&self) -> [[f64; 2]; 4] {
         let at = |u: f64, v: f64| [self.x + self.c * u - self.s * v, self.z + self.s * u + self.c * v];
@@ -43,8 +54,7 @@ impl Stripe {
 
 /// In the live pane, only show a crossing ahead that also occupies the
 /// same part of a second scan. Keep or reject a row of bars together.
-/// Leave the near field to the detailed surface scan when one is present.
-fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, near_field: bool) -> Vec<Stripe> {
+fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64) -> Vec<Stripe> {
     let supported = |p: &Stripe| {
         let q = p.placed(to);
         let (u, v) = (js_round(COL + q.x * SCALE), js_round(ROW + q.z * SCALE));
@@ -58,12 +68,11 @@ fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, near_field
     for row in stripes.chunk_by(same_row) {
         // A transverse row spanning the approach lane. Ignore short blobs,
         // side streets and diagonal hatching during a parking manoeuvre.
-        let reach = if near_field { 17. } else { 0. };
         // A long crossing on the exit of a turn is still oblique.
         // Allow that angle only when turning towards its normal.
         let turning = row[0].c >= 0.72 && row[0].s * yaw_rate < -0.1;
         if row.len() < 5 || (!turning && row[0].c.abs() < 0.8)
-            || !row.iter().any(|p| p.x.abs() < 1.8 && (reach..=45.).contains(&-p.z)) {
+            || !row.iter().any(|p| p.x.abs() < 1.8 && (0. ..=45.).contains(&-p.z)) {
             continue;
         }
         let n = row.iter().filter(|p| p.span >= 2.2 && supported(p)).count();
@@ -110,7 +119,7 @@ impl Default for Crossings {
 impl Crossings {
     /// The live pane has no future scans for averaging. Confirm each
     /// crossing against a different, already received mask.
-    pub fn live(&mut self, log: &Log, tl: &Timeline, key: &Key, lines: &[Line], mask: &mut [u8], surface: bool) -> Vec<Stripe> {
+    pub fn live(&mut self, log: &Log, tl: &Timeline, key: &Key, lines: &[Line], mask: &mut [u8]) -> Vec<Stripe> {
         let scan = tl.scan(key);
         let Some(pose) = scan.pose else {
             self.rows.clear();
@@ -119,32 +128,34 @@ impl Crossings {
         if scan.gap && key.first > 0 {
             self.rows.clear();
         }
-        let near = surface || log.parking.sample(scan.time).is_some();
         let i = key.first as usize;
         let witness = if key.last > key.first { tl.scans.get(i + 1) } else {
             i.checked_sub(1).filter(|_| !scan.gap).map(|j| &tl.scans[j])
         };
         let feature = |i, mask: &mut [u8]| unpack_channel(log, i as usize, ScanChannel::Feature, mask) == Ok(true);
         let Some(prev) = witness.filter(|p| p.pose.is_some() && (p.time - scan.time).abs() < 0.5) else {
-            return self.hold(pose, &[], near);
+            return self.hold(pose, &[]);
         };
         if !feature(scan.raster, mask) {
-            return self.hold(pose, &[], near);
+            return self.hold(pose, &[]);
         }
         let bars = self.stripes(mask, lines);
         if bars.is_empty() || !feature(prev.raster, mask) {
-            return self.hold(pose, &[], near);
+            return self.hold(pose, &[]);
         }
-        let fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time, near);
-        self.hold(pose, &fresh, near)
+        let fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time);
+        self.hold(pose, &fresh)
     }
 
-    fn hold(&mut self, pose: PoseSample, fresh: &[Stripe], near: bool) -> Vec<Stripe> {
+    fn hold(&mut self, pose: PoseSample, fresh: &[Stripe]) -> Vec<Stripe> {
         let centre = |bars: &[Stripe]| bars[bars.len() / 2];
         let transform = |r: &Row| relative(Some(&r.pose), Some(&pose));
         self.rows.retain(|r| {
             let p = centre(&r.bars).placed(transform(r));
-            (0. ..=2.).contains(&(pose.time - r.seen)) && p.x.abs() < 20. && p.z < (if near { -17. } else { 12. })
+            // Nothing ahead can confirm a crossing once the car is on it. The
+            // surface scans take over, or it drops out of view behind.
+            let age = pose.time - r.seen;
+            age >= 0. && (age <= 2. || p.z > -8.) && p.x.abs() < 20. && p.z < 12.
         });
         for bars in fresh.chunk_by(same_row) {
             let a = centre(bars);
@@ -360,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn live_crossings_need_a_registered_second_report_and_yield_to_the_near_field() {
+    fn live_crossings_need_a_registered_second_report() {
         let mut mask = vec![0u8; COUNT];
         let v = (ROW - 13.5 * SCALE) as usize;
         blob(&mut mask, 114..141, v..v + 9);
@@ -369,11 +380,10 @@ mod tests {
         let mut other = vec![0u8; COUNT];
         blob(&mut other, 114..141, v - 15..v - 6);
         let shift = Relative { dz: -5., ..Default::default() };
-        assert!(confirmed(&stripes, &other, Relative::default(), 0.2, false).is_empty());
-        assert_eq!(confirmed(&stripes, &other, shift, 0.2, false), stripes);
-        assert!(confirmed(&stripes, &other, shift, 0.2, true).is_empty());
-        assert!(confirmed(&stripes[..4], &other, shift, 0.2, false).is_empty());
-        assert!(confirmed(&stripes, &[], shift, 0.2, false).is_empty());
+        assert!(confirmed(&stripes, &other, Relative::default(), 0.2).is_empty());
+        assert_eq!(confirmed(&stripes, &other, shift, 0.2), stripes);
+        assert!(confirmed(&stripes[..4], &other, shift, 0.2).is_empty());
+        assert!(confirmed(&stripes, &[], shift, 0.2).is_empty());
     }
 
     #[test]
@@ -388,29 +398,39 @@ mod tests {
             let q = p.placed(shift);
             other[js_round(ROW + q.z * SCALE) as usize * WIDTH + js_round(COL + q.x * SCALE) as usize] = 128;
         }
-        assert_eq!(confirmed(&bars, &other, shift, 0.2, false), bars);
-        assert!(confirmed(&bars, &other, shift, -0.2, false).is_empty());
-        assert!(confirmed(&bars, &other, shift, 0., false).is_empty());
-        assert!(confirmed(&bars[..7], &other, shift, 0.2, false).is_empty());
+        assert_eq!(confirmed(&bars, &other, shift, 0.2), bars);
+        assert!(confirmed(&bars, &other, shift, -0.2).is_empty());
+        assert!(confirmed(&bars, &other, shift, 0.).is_empty());
+        assert!(confirmed(&bars[..7], &other, shift, 0.2).is_empty());
     }
 
     #[test]
-    fn confirmed_rows_stay_on_the_road_until_missing_for_two_seconds() {
+    fn confirmed_rows_stay_on_the_road_until_missing_or_behind() {
         use super::super::pose::test_pose;
         let at = |time, distance| test_pose(time, distance, 0., 0., false);
         let bar = Stripe { x: 1., z: -25., c: 1., s: 0., span: 3. };
         let mut crossings = Crossings::default();
-        assert_eq!(crossings.hold(at(0., 0.), &[bar], false), [bar]);
+        assert_eq!(crossings.hold(at(0., 0.), &[bar]), [bar]);
         let jitter = Stripe { x: 1.3, z: -20.2, ..bar };
-        assert_eq!(crossings.hold(at(0.6, 5.), &[jitter], false), [Stripe { z: -20., ..bar }]);
-        assert_eq!(crossings.hold(at(2.3, 12.), &[], false), [Stripe { z: -13., ..bar }]);
-        assert!(crossings.hold(at(2.7, 12.), &[], false).is_empty());
-        crossings.hold(at(3., 12.), &[bar], false);
-        assert!(crossings.hold(at(4., 22.), &[], true).is_empty());
-        crossings.hold(at(4., 22.), &[bar], false);
+        assert_eq!(crossings.hold(at(0.6, 5.), &[jitter]), [Stripe { z: -20., ..bar }]);
+        assert_eq!(crossings.hold(at(2.3, 12.), &[]), [Stripe { z: -13., ..bar }]);
+        assert_eq!(crossings.hold(at(2.7, 18.), &[]).len(), 1, "held while we drive over it");
+        assert!(crossings.hold(at(2.9, 38.), &[]).is_empty());
+        let mut crossings = Crossings::default();
+        crossings.hold(at(4., 22.), &[bar]);
         let wider = Stripe { x: -1., ..bar };
-        assert_eq!(crossings.hold(at(4.2, 22.), &[wider], false), [wider]);
-        assert!(crossings.hold(at(1., 1.), &[], false).is_empty());
+        assert_eq!(crossings.hold(at(4.2, 22.), &[wider]), [wider]);
+        assert!(crossings.hold(at(1., 1.), &[]).is_empty());
+    }
+
+    #[test]
+    fn lines_on_a_crossing_or_along_its_ends_belong_to_it() {
+        let bar = Stripe { x: 1., z: -10., c: 1., s: 0., span: 3. };
+        assert!(bar.absorbs([1.2, -11.], [1.2, -9.5]), "a lane through the bars");
+        assert!(bar.absorbs([0.5, -8.], [1.5, -8.]), "their near edge");
+        assert!(!bar.absorbs([0.5, -7.4], [1.5, -7.4]), "a stop line before it");
+        assert!(!bar.absorbs([1.2, -8.], [1.2, -5.]), "the lane up to it");
+        assert!(!bar.absorbs([3., -11.], [3., -9.5]), "beside the bar");
     }
 
     #[test]

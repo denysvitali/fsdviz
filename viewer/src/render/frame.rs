@@ -103,6 +103,9 @@ pub trait SceneLayer {
     /// Live history was replaced. Packet indices and blob offsets now
     /// have new meanings, while the GPU assets and session clock persist.
     fn reset_history(&mut self) {}
+    /// Take what is needed from the log up to `time` without drawing. Called
+    /// before live history is dropped, when frames are far apart.
+    fn observe(&mut self, _log: &crate::log::model::Log, _time: f64, _live: bool) {}
     /// Brings the layer's models up to date for `frame`.
     fn update(&mut self, renderer: &mut super::renderer::Renderer, frame: &Frame);
     /// Track id under a scene-frame ray (`origin`, unit `direction`), with

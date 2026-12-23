@@ -1006,13 +1006,7 @@ fn fs_footprint(in: Footprint) -> @location(0) vec4f {
     return vec4f(in.shade.rgb * alpha + in.shade.w * pool, alpha);
 }
 
-// Fade the edge of the parking scan into the fitted street.
-fn paint_interior(local: vec2f) -> f32 {
-    let edge = vec2f(510., 622.) * (0.0375 * 0.5) - abs(local);
-    return smoothstep(0., 1.8, min(edge.x, edge.y));
-}
-
-// The same headlight falloff on both sides of the near-field handoff.
+// Headlight falloff on painted lines.
 fn live_enamel(pos: vec2f, shade: f32) -> f32 {
     let reach = 1. - smoothstep(2.7, 7.3, abs(pos.x));
     let beam = reach * smoothstep(-3., 3., -pos.y) * (1. - smoothstep(13., 38., -pos.y));
@@ -1138,17 +1132,7 @@ fn wall(world: vec3f, face: vec3f, top: f32, coping: bool, pixel: f32) -> vec3f 
 
 fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     // Sample first: implicit-derivative sampling must stay in uniform control flow.
-    var texel = textureSample(base_texture, texture_sampler, in.uv);
-    if (material.lamp.surface == 9u) {
-        let zebra = (1. - texel.b) * in.lamps.w;
-        let ink = mix(vec3f(1.), vec3f(0.76, 0.48, 0.045), zebra);
-        let trim = texel.r;
-        texel = vec4f(ink, texel.a);
-        if (texel.a > 0. && live_view() && in.lamps.z > 0.5) {
-            let shade = sun_visibility(in.world, vec3f(0., 1., 0.));
-            texel = vec4f(ink * (0.78 * live_enamel(in.world.xz, shade)), texel.a * trim);
-        }
-    }
+    let texel = textureSample(base_texture, texture_sampler, in.uv);
     var base = material.base * texel;
     // Ordinary materials are all paint: their own PBR values apply.
     var mask = vec3f(1., 0., 0.);
@@ -1169,10 +1153,6 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     if (decal || material.flags.x > 0.5) {
         if (material.lamp.surface == 6u) {
             return signal_lens(in.local.xy, in.lamps.x, in.tint.rgb, air(in.world), fog);
-        }
-        if (material.lamp.surface == 9u && in.lamps.x > 0.5) {
-            let rim = 1. - paint_interior(in.local.xz);
-            base.a *= (1. - rim * rim * rim) * in.lamps.y;
         }
         // Unlit decals, including traffic lamps, use premultiplied alpha.
         let c = finish(mix(base.rgb, air(in.world), fog));

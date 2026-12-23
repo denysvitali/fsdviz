@@ -248,6 +248,14 @@ impl Scene {
         }
     }
 
+    /// Let the layers keep what they need before the live window moves on.
+    #[cfg(feature = "capture")]
+    pub fn observe(&mut self, log: &crate::log::Log) {
+        for layer in &mut self.layers {
+            layer.observe(log, log.duration, true);
+        }
+    }
+
     pub fn reset_history(&mut self) {
         for layer in &mut self.layers {
             layer.reset_history();

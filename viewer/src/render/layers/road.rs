@@ -25,6 +25,7 @@ use super::road_wear::WearGpu;
 use crate::analysis::crossings::Crossings;
 use crate::analysis::footprints::footprints;
 use crate::analysis::manoeuvre::manoeuvring;
+use crate::analysis::parking::tracer::{SEEN, SEEN_STEP};
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::read_ahead::next_request;
 use crate::analysis::relief::{Frustum, ReliefLayer, ReliefMesh};
@@ -155,6 +156,8 @@ struct RoadPainter {
     surface: SurfaceGpu,
     paint_gpu: PaintGpu,
     paint: [PaintSlot; 2],
+    /// Markings read from the surface scans.
+    memory: PaintSlot,
     wear: WearGpu,
     backdrop: Backdrop,
     skyline: Option<Skyline>,
@@ -188,7 +191,7 @@ impl Painter for RoadPainter {
             skyline.draw(pass);
         }
         self.wear.draw(pass);
-        for slot in &self.paint {
+        for slot in self.paint.iter().chain([&self.memory]) {
             slot.draw(&self.paint_gpu, pass);
         }
     }
@@ -564,7 +567,7 @@ impl Road {
         let outline = self.paved.as_ref().map_or(0, |p| p.pixels.len() as u64);
         maps + outline + self.painter.as_ref().map_or(0, |p| {
             let p = p.borrow();
-            p.surface.bytes() + p.paint.iter().map(PaintSlot::bytes).sum::<u64>() + p.wear.bytes() + p.backdrop.bytes()
+            p.surface.bytes() + p.paint.iter().chain([&p.memory]).map(PaintSlot::bytes).sum::<u64>() + p.wear.bytes() + p.backdrop.bytes()
                 + p.skyline.as_ref().map_or(0, Skyline::bytes)
         })
     }
@@ -768,9 +771,8 @@ impl Road {
             let weight = section.map_or(0.0, |s| s.mix.min(1.0 - s.mix));
             let seam = if history { front } else { None };
             let seam = seam.as_ref();
-            let surface = confirm && self.parking.borrow().crossing().is_some();
             let src = PaintSource {
-                log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm, surface,
+                log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm,
                 rules: self.rules, scratch: &mut a.scratch, seam,
             };
             changed |= slot.update(kit, src, paint_points, origin.or(pose.copied()), other.as_ref(), crossing.as_ref());
@@ -852,6 +854,7 @@ impl SceneLayer for Road {
                     surface: SurfaceGpu::new(&kit, fast),
                     paint_gpu: PaintGpu::new(&kit),
                     paint: [PaintSlot::new(&kit), PaintSlot::new(&kit)],
+                    memory: PaintSlot::new(&kit),
                     wear: WearGpu::new(&kit),
                     backdrop: Backdrop::new(&kit),
                     skyline: None,
@@ -868,6 +871,7 @@ impl SceneLayer for Road {
             p.surface = SurfaceGpu::new(&p.kit, fast);
             // Crossings come from averaged (Full) or direct (Fast) masks.
             p.paint = [PaintSlot::new(&p.kit), PaintSlot::new(&p.kit)];
+            p.memory = PaintSlot::new(&p.kit);
             self.forget_surface();
         }
         let maps = self.maps.get_or_insert_with(|| {
@@ -1037,9 +1041,21 @@ impl SceneLayer for Road {
             r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, settled: seen.is_some_and(|s| s.2), placement });
         }
         let car = f.body_size.unwrap_or_default();
-        let blend = !has(Toggle::Parking) && !has(Toggle::SignalsOnly);
-        self.parking.borrow_mut().apply(r, f, self.shown || scenery, blend, &p.paint[0]);
-        let (surface, stencil, opacity) = self.parking.borrow().stripe_mask(blend);
+        self.parking.borrow_mut().apply(r, f, self.shown || scenery, &p.paint[0]);
+        let memory = {
+            let parking = self.parking.borrow();
+            let p = &mut *p;
+            let shown = parking.remembered();
+            let (memory, seen) = shown.map_or_else(Default::default, |(trace, place)| {
+                p.paint_gpu.observe(&trace.seen);
+                changed |= p.memory.remembered(&kit, trace, self.rules);
+                let side = 1. / (SEEN as f32 * SEEN_STEP);
+                ([place.turn.x, place.turn.y, place.at.x, place.at.y], [trace.corner.x, trace.corner.y, side, 0.])
+            });
+            p.memory.visible = shown.is_some() && p.memory.count() > 0;
+            p.memory.uniform_value.place = memory;
+            (memory, seen, shown.is_some())
+        };
         let view_key = ViewKey {
             view_proj: r.camera.view_projection(),
             size: r.draw_size,
@@ -1058,9 +1074,9 @@ impl SceneLayer for Road {
             vertex_paving: self.shown && !scenery && r.live.is_some_and(|d| d.unshadowed()),
             maps: m.version,
         };
-        // A newly decoded surface can change the cut at a stopped frame.
+        // A newly folded scan can change the paint at a stopped frame.
         let prev = &p.paint[0].uniform_value;
-        if self.view_key != Some(view_key) || prev.surface != surface || prev.stencil != stencil || prev.mode[3] != opacity {
+        if changed || self.view_key != Some(view_key) || (prev.memory, prev.seen) != (memory.0, memory.1) {
             self.view_key = Some(view_key);
             changed = true;
             let s = &analysis.surface;
@@ -1101,21 +1117,21 @@ impl SceneLayer for Road {
             };
             p.surface.write(&u);
             p.surface.bind(&m);
-            for slot in &mut p.paint {
+            let RoadPainter { paint: [front, rear], memory: own, .. } = &mut *p;
+            for (slot, yields) in [(front, memory.2), (rear, memory.2), (own, false)] {
                 slot.uniform_value.pose = u.pose;
                 slot.uniform_value.paint[3] = u.look[0];
-                slot.uniform_value.surface = surface;
-                slot.uniform_value.stencil = stencil;
+                (slot.uniform_value.memory, slot.uniform_value.seen) = (memory.0, memory.1);
                 slot.uniform_value.mode = [
                     u.mode[0],
                     if scenery { 0. } else if self.shown { 2. } else { 1. },
                     2. / (r.camera.lens().projection().col(1).y * view_key.size.1.max(1) as f32),
-                    opacity,
+                    f32::from(u8::from(yields)),
                 ];
             }
             {
-                let RoadPainter { paint, paint_gpu, .. } = &mut *p;
-                for slot in paint.iter_mut() {
+                let RoadPainter { paint, memory, paint_gpu, .. } = &mut *p;
+                for slot in paint.iter_mut().chain([memory]) {
                     slot.bind(paint_gpu, &m.asphalt, m.version);
                     slot.write_uniform(&kit);
                 }

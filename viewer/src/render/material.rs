@@ -94,7 +94,6 @@ impl Lamp {
     pub const SIGNAL: u32 = 6;
     pub const FOOTPRINT: u32 = 7;
     pub const SIGN: u32 = 8;
-    pub const SURFACE_PAINT: u32 = 9;
     /// Outer cabin glass of the 3: carries the stop lamp's glow.
     pub const WINDOW: u32 = 10;
     /// The first instance channel marks a measured roadside face.

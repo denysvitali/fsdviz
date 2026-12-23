@@ -193,7 +193,10 @@ impl Capture {
                 self.previous = r.time_ns;
                 self.cursor += r.size();
             }
-            if begin < self.cursor { self.live.push(&self.data[begin..self.cursor])?; }
+            if begin < self.cursor {
+                self.live.push(&self.data[begin..self.cursor])?;
+                self.scene.observe(&self.live.drive.log());
+            }
             if self.cursor < self.data.len() { break; }
             let Some(block) = self.blocks.next() else { break };
             self.data = self.file.expand_block(block).await?;

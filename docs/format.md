@@ -8,7 +8,7 @@
 
 - Type 29, about 40 rounds per second. Part name in table field 4, image in field 9.
 - `origin_N`, `keyframe_N` — frame links to `ego`, without an image. The viewer needs them to place the paint.
-- `surface_part_0000` — painted-line mask, 510 × 622 JPEG, 3.75 cm cells.
+- `surface_part_0000` — painted-line mask, 510 × 622 JPEG, 3.75 cm cells. Sent below about 13 km/h. Paint appears [5 % too close](scenery.md#remembered-paint).
 - `dense_part_NNNN` — two or three 7.5 cm height slices, only for the **Parking scans** layer.
 - The APE sends each keyframe three to four times within about 100 ms. Repeats differ only in sequence and clock.
 

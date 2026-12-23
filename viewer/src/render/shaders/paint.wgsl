@@ -10,16 +10,17 @@ struct Flat {
     paint: vec4f,
     // cos/sin of the car heading, east, north (ground texture coordinates)
     pose: vec4f,
-    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth, surface opacity
+    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth, yields to remembered paint
     mode: vec4f,
-    // Parking plane, then the 32 rows of 0.75 m stencil cells.
-    surface: vec4f,
-    stencil: array<vec4u, 8>,
+    // Remembered paint to scene, then the corner of its map and one over the map's side.
+    memory: vec4f,
+    seen: vec4f,
 }
 
 @group(1) @binding(8) var<uniform> flat: Flat;
 @group(1) @binding(9) var asphalt_map: texture_2d<f32>;
 @group(1) @binding(10) var tile_sampler: sampler;
+@group(1) @binding(13) var seen_map: texture_2d<f32>;
 
 fn place(p: vec3f) -> vec3f {
     let t = flat.place;
@@ -60,19 +61,15 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     return out;
 }
 
-// Fitted dashes can continue through a painted symbol or crossing. Yield
-// only around measured bars and yield triangles and fade with the visible scan.
-fn stencil_coverage(world: vec2f) -> f32 {
-    let p = flat.surface;
+// How far the surface scans have settled what is painted here. Traced lanes
+// and inferred crossings yield to them, also where they show bare road.
+fn remembered(world: vec2f) -> f32 {
+    if (flat.mode.w < 0.5) { return 0.; }
+    let p = flat.memory;
     let d = world - p.zw;
-    let local = vec2f(d.x * p.x - d.y * p.y, d.y * p.x + d.x * p.y);
-    let cell = local / 0.75 + vec2f(510., 622.) / 40.;
-    if (any(cell < vec2f(0.)) || any(cell >= vec2f(32.))) { return 0.; }
-    let index = vec2u(cell);
-    let row = flat.stencil[index.y / 4u][index.y % 4u];
-    if ((row & (1u << index.x)) == 0u) { return 0.; }
-    let edge = 1. - paint_interior(local);
-    return flat.mode.w * (1. - edge * edge * edge);
+    let uv = (vec2f(d.x * p.x - d.y * p.y, d.y * p.x + d.x * p.y) - flat.seen.xy) * flat.seen.z;
+    if (any(uv < vec2f(0.)) || any(uv > vec2f(1.))) { return 0.; }
+    return textureSampleLevel(seen_map, clamp_sampler, uv, 0.).r;
 }
 
 @fragment
@@ -84,9 +81,7 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     let half_width = max(in.edge.y, aa * select(0.42, 0.72, recorded_light()));
     let line = clamp((half_width - abs(in.edge.x)) / aa + 0.5, 0.0, 1.0);
     var coverage = select(1.0, line, in.edge.y > 0.0);
-    if (flat.mode.w > 0. && in.edge.y > 0.) {
-        coverage *= 1. - stencil_coverage(in.world.xz);
-    }
+    coverage *= 1. - remembered(in.world.xz);
     if (!fast && !simple) {
         // The stripes pick up the road's cracks (surface.ts paintCoverage).
         let o = flat.pose.xy;
