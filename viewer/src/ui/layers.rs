@@ -243,6 +243,11 @@ impl Layers {
         }
     }
 
+    /// Whether aerial photos are loaded and used. The 3D map never does.
+    pub fn photos(self) -> bool {
+        self.has(Aerial) && self.render_mode() != DisplayMode::Map
+    }
+
     pub fn satellite_percent(self) -> u8 {
         self.satellite_percent
     }
@@ -383,6 +388,8 @@ mod tests {
         let hybrid = map.show(DisplayMode::Hybrid);
         assert!(hybrid.render_mode().uses_map() && hybrid.render_mode().photo_roofs());
         assert!(map.render_mode().uses_map() && !map.render_mode().photo_roofs());
+        assert!(!map.photos() && hybrid.photos() && map.show(DisplayMode::Satellite).photos());
+        assert!(!hybrid.with_satellite_percent(0).photos() && !map.show(DisplayMode::Satellite).toggle(Aerial).photos());
         let offline = hybrid.toggle(Aerial);
         assert_eq!(offline.mode(), DisplayMode::Hybrid);
         assert_eq!(offline.render_mode(), DisplayMode::Map);

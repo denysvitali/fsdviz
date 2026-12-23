@@ -17,6 +17,7 @@ export function options(args) {
   const scale = Number(flag("scale") ?? 2);
   if (!(scale >= 0.5 && scale <= 3)) throw Error("Use --scale=0.5 to 3");
   const imagery = flag("imagery");
+  if (args.includes("--google") && !["Hybrid", "Satellite"].includes(mode)) throw Error("Use --google with --hybrid or --satellite");
   if (imagery != null && (mode !== "Hybrid" || !/^(100|[1-9]?\d)$/.test(imagery)))
     throw Error("Use --hybrid with --imagery=0 to 100");
   return {

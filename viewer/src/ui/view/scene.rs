@@ -531,7 +531,7 @@ impl Scene {
         }
         if !f.live_edge && f.layers.render_mode().uses_map() {
             let align = !f.playing && (f.layers.has(frame::Toggle::RealBuildings)
-                || (f.layers.has(frame::Toggle::Aerial) && log.lanes.packets.sample(f.time).is_some()));
+                || (f.layers.photos() && log.lanes.packets.sample(f.time).is_some()));
             r.scenery.begin_replay(f.time, now, align);
         }
         let index = with_poses!(poses, p => route_index(p, f.time));

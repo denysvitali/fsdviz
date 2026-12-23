@@ -537,7 +537,7 @@ impl SceneLayer for RealBuildings {
             generation: r.scenery.generation(),
             details: r.scenery.details.revision,
             alignment,
-            aerial: f.layers.has(Toggle::Aerial),
+            aerial: f.layers.photos(),
             pending: r.scenery.details.pending,
             preparing: f.layers.render_mode().uses_map() && r.scenery.snap().preparing(),
             acquiring: f.layers.render_mode().uses_map() && r.scenery.snap().acquiring(),

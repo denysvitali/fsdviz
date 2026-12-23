@@ -33,7 +33,7 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 - [`ground.wgsl`](../viewer/src/render/shaders/ground.wgsl) adds turf, gravel, asphalt and slab detail fixed to the ground, and cuts the blurred borders of the land grid into lines. Built-up streets get a kerb, gutter and 2 m sidewalk. Up to tertiary roads that needs paved surroundings (`garden_streets`) or a low kerb measured by the car. Country roads, motorways and trunk roads get a gravel shoulder and a verge. Sidewalks are illustrative, not mapped.
 - **Hybrid** blends satellite pixels into the map beyond the measured road and the mapped kerb. **Satellite imagery** sets the strength from 0% (3D map) to 100% (full detail where GPS and tiles allow). Off-road photos may show parked cars. The asphalt uses only median brightness from five strips through the lanes.
 - With **Fast rendering** off, Hybrid applies the roof mosaic to roof faces and samples a broad local tint for the walls. Windows, kerbs, bridge decks and road paint keep the 3D map style. Missing tiles leave the map visible. Turning **Aerial imagery** off pauses Hybrid detail until you turn it back on.
-- The map uses the selected aerial source for greenery, road brightness and fitted town dividers. Turn **Aerial imagery** off to keep just the vector streets and logged data. **Real buildings & bridges** controls the vector tiles. **Satellite** shows photos, detailed facades and textured roofs.
+- **3D map** loads no aerial photos (`Layers::photos`): vector tiles and logged data only, in the replay, the dashboard and the car. **Real buildings & bridges** controls the vector tiles. **Satellite** shows photos, detailed facades and textured roofs.
 
 ## The live road
 

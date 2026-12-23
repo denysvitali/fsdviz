@@ -169,8 +169,8 @@ pub fn LayersPanel(
                                 </small>
                             </Show>
                             <Show when=move || has(Layer::Aerial)>
-                                <Show when=move || s.layers.get().mode().uses_map()>
-                                    <small>"Real buildings & bridges supplies the street map. Imagery adds greenery and road detail."</small>
+                                <Show when=move || s.layers.get().mode() == DisplayMode::Map>
+                                    <small>"3D map uses no aerial photos. Hybrid and Satellite do."</small>
                                 </Show>
                                 <super::imagery_nudge::ImageryNudge s />
                                 <super::google_imagery::GoogleImagery />

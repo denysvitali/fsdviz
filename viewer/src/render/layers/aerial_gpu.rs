@@ -779,7 +779,7 @@ impl SceneLayer for Aerial {
         self.collect(&p);
         let detail = r.scenery_detail();
         let pose = f.pose.filter(|q| q.heading.is_finite());
-        let imagery = f.layers.has(Toggle::Aerial);
+        let imagery = f.layers.photos();
         let on = (imagery || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings)) && r.parked.is_none() && detail != SceneryDetail::Off;
         let geo = pose.filter(|_| on).and_then(|q| r.scenery.geo(&f.log.route, f.poses, Some(&q), f.time));
         let (Some(pose), Some(geo)) = (pose, geo.filter(|g| if r.display_mode.uses_map() { g.presence } else { g.quality } > 0.0)) else {

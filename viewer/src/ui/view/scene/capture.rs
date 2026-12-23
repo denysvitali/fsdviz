@@ -153,13 +153,9 @@ impl Capture {
         scene.set_live_detail(detail);
         scene.set_view(View::Follow);
         scene.set_model(Asset::Generic).await?;
-        // Map on the car can still use aerial imagery for road colour and
-        // planting. The explicit vector-only export disables it altogether.
-        let layers = if background == "osm" {
-            Layers::default().show(DisplayMode::Map).with(Layer::Aerial, false)
-        } else {
-            Layers::default().show(DisplayMode::background(background).ok_or("Unknown background")?)
-        };
+        // `osm` is the map with its requests limited to OpenFreeMap (capture.mjs).
+        let background = if background == "osm" { "map" } else { background };
+        let layers = Layers::default().show(DisplayMode::background(background).ok_or("Unknown background")?);
         Ok(Self { scene, live: Window::default(), layers, file, blocks, data, cursor: 0, start, previous: start, duration, night, initial_night, overview: None, trace: None })
     }
 

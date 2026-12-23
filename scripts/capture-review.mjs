@@ -167,7 +167,7 @@ ${compare ? "<br>Click a Street View image to enlarge the pair. Use ← and → 
 <p id="map"></p>${jumps.length ? `<p>Largest frame changes<br>${jumps.map(({ time }) => `<a ${clip(time)}>${time.toFixed(3)} s</a>`).join(" · ")}</p>` : ""}
 </aside>` : ""}<div>${gallery}</div></main>
 <footer>Crossing colours · swissBOUNDARIES3D © swisstopo${o.scenery ? "<br>Map data © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles · Natural Earth" : ""}${o.scenery && o.hills ? " · Terrain © Mapterhorn" : ""}
-${o.scenery && o.background !== "osm" ? "<br>Imagery · SWISSIMAGE © swisstopo · Esri, Vantor, Earthstar Geographics, GIS User Community" : ""}</footer>
+${o.scenery && !["map", "osm"].includes(o.background) ? "<br>Imagery · SWISSIMAGE © swisstopo · Esri, Vantor, Earthstar Geographics, GIS User Community" : ""}</footer>
 ${frames ? `<script>(${player})(${start},${o.fps},${frames},${JSON.stringify(points)},${o.links ? mapLinks : "null"})</script>` : ""}
 ${o.links ? satelliteDialog() : ""}${compare ? cameraDialog() : ""}</html>`;
 }

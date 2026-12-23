@@ -391,7 +391,7 @@ mod gpu {
         fn remembered(&mut self, r: &mut Renderer, f: &Frame, floor: bool) -> bool {
             let Some(pose) = f.pose else { return false };
             let ground = !f.layers.has(Toggle::SignalsOnly)
-                && (f.layers.has(Toggle::Aerial) || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
+                && (f.layers.photos() || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
             memory.follow(f.log, f.time);

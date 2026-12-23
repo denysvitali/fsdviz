@@ -101,7 +101,7 @@ async function capture(o) {
   process.umask(0o077);
   const out = directory(o.out);
   console.log(`Writing to ${out}`);
-  if (scenery && o.background === "osm") console.log(`OpenFreeMap${o.hills ? " and Mapterhorn" : ""} can see the area. No aerial imagery used for rendering.`);
+  if (scenery && o.background === "osm") console.log(`OpenFreeMap${o.hills ? " and Mapterhorn" : ""} can see the area.`);
   else if (scenery) console.log("Map providers can see the area. Use --offline to disable map requests.");
   else if (!o.offline) console.log("This detail level omits online scenery.");
   if (o.path === "driven") console.log("Replay overview with the driven path from subsequent local poses.");

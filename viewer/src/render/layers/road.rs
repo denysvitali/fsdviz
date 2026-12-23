@@ -887,7 +887,7 @@ impl SceneLayer for Road {
         let shares = replay || f.layers.render_mode().uses_map();
         // Satellite can use the same asphalt and turf at sensed kerbs.
         // It needs neither the extra lane raster nor its CPU outline.
-        let textures = shares || f.live_edge && !fast && f.layers.has(Toggle::Aerial);
+        let textures = shares || f.live_edge && !fast && f.layers.photos();
         // The AP pane decodes on this thread: before it shows, not on a switch in Drive.
         if textures || cfg!(feature = "native") {
             RoadMaps::use_photos(&p.kit, &maps, replay);
