@@ -121,7 +121,7 @@ fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     // Higher up a hole would show what is under the hill.
     let scan = measured_edge(in.world.xz);
     let kerb = select(4., min(past_kerb, network_edge(in.world.xz)), hill < 0.6);
-    if (min(kerb, select(4., scan.x, scan.y > 0.5)) < 0.12) {
+    if (min(kerb, select(4., scan.d, scan.sure > 0.5)) < 0.12) {
         discard;
     }
     return colour;
