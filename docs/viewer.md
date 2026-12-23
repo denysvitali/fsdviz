@@ -118,7 +118,7 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 
 - [`ui/car.rs`](../viewer/src/ui/car.rs) — replay's **Car** camera: `Scene.state` from the recorded gear and openings.
 - The look is `Renderer::live` (live detail, lighting, no sky or grass; [real scenery](scenery.md) shows). `Frame::live_edge` marks a rolling live window, so car mode still seeks.
-- Road relief's walls come from raised 3D road edges. Returns off tracked road users don't count ([`barriers.rs`](../viewer/src/analysis/barriers.rs)).
+- Road relief's walls come from the [roadside memory](scenery.md#roadside-memory).
 - A road user between the chase camera and the car loses its body and keeps its footprint. Live, **Signals only** and track inspection still draw it.
 - Layers with look-specific GPU state drop it when the look switches (`Renderer::remove_painter`).
 - With **Park assist** on, Reverse raises the camera behind the car over 0.9 s. A shift back to Drive pans forward for up to 10 s at a crawl. The camera lowers as speed rises from 8 to 14 km/h. Gear and speed determine the view on seek (`clearance::park_view`, `CameraRig::frame_park`).

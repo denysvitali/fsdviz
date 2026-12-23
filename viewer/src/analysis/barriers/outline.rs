@@ -159,18 +159,19 @@ fn blend(line: &mut [Vec2], passes: usize) {
     }
 }
 
-/// The returns by square metre.
+/// The returns in squares of half a metre.
 struct Hash {
     first: Vec<u32>,
     sorted: Vec<Return>,
 }
 
 impl Hash {
-    const N: usize = (SIZE as f32 * CELL) as usize;
+    const PER_METRE: f32 = 2.;
+    const N: usize = (SIZE as f32 * CELL * Self::PER_METRE) as usize;
 
     fn new(returns: &[Return]) -> Self {
         let key = |r: &Return| {
-            let p = r.at;
+            let p = r.at * Self::PER_METRE;
             (p.min_element() >= 0. && p.max_element() < Self::N as f32).then(|| p.y as usize * Self::N + p.x as usize)
         };
         let mut first = vec![0; Self::N * Self::N + 1];
@@ -186,26 +187,52 @@ impl Hash {
         Self { first, sorted }
     }
 
-    fn near(&self, p: Vec2, mut visit: impl FnMut(&Return)) {
-        let span = |v: f32| (v.max(1.) as usize - 1)..(v.max(0.) as usize + 2).min(Self::N);
-        for y in span(p.y) {
-            for x in span(p.x) {
-                let k = y * Self::N + x;
-                for r in &self.sorted[self.first[k] as usize..self.first[k + 1] as usize] { visit(r); }
-            }
+    /// Visits at least those within `reach` of `p` either way.
+    fn near(&self, p: Vec2, reach: f32, mut visit: impl FnMut(&Return)) {
+        let cell = |v: f32| (v * Self::PER_METRE).clamp(0., Self::N as f32 - 1.) as usize;
+        let (lo, hi) = (p - reach, p + reach);
+        for y in cell(lo.y)..=cell(hi.y) {
+            let row = |x: f32| y * Self::N + cell(x);
+            for r in &self.sorted[self.first[row(lo.x)] as usize..self.first[row(hi.x) + 1] as usize] { visit(r); }
         }
     }
 }
 
-/// The value below which `part` of the weight lies.
-fn quantile(values: &mut [(f32, f32)], part: f32) -> f32 {
-    values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut left = part * values.iter().map(|v| v.1).sum::<f32>();
-    for &(v, w) in values.iter() {
-        left -= w;
-        if left <= 0. { return v; }
+/// Weighted values between two limits, binned: no sorting, and a value on a
+/// bin's edge can't make the result jump.
+struct Spread {
+    lo: f32,
+    size: f32,
+    bins: [f32; Self::N + 1],
+    weight: f32,
+}
+
+impl Spread {
+    const N: usize = 48;
+
+    fn over(lo: f32, hi: f32) -> Self {
+        Self { lo, size: (hi - lo) / Self::N as f32, bins: [0.; Self::N + 1], weight: 0. }
     }
-    values.last().map_or(0., |v| v.0)
+
+    fn add(&mut self, value: f32, weight: f32) {
+        let at = ((value - self.lo) / self.size).clamp(0., Self::N as f32 - 0.001);
+        let (k, t) = (at as usize, at.fract());
+        self.bins[k] += weight * (1. - t);
+        self.bins[k + 1] += weight * t;
+        self.weight += weight;
+    }
+
+    /// The value below which `part` of the weight lies, 0 without any.
+    fn quantile(&self, part: f32) -> f32 {
+        if self.weight <= 0. { return 0.; }
+        let mut left = part * self.weight;
+        for (k, &w) in self.bins.iter().enumerate() {
+            // Each bin spreads half a bin to either side.
+            if left <= w { return (self.lo + (k as f32 - 0.5 + left / w.max(1e-9)) * self.size).clamp(self.lo, self.lo + Self::N as f32 * self.size); }
+            left -= w;
+        }
+        self.lo + Self::N as f32 * self.size
+    }
 }
 
 /// Average along the line of `values` with their weights, `reach` points to
@@ -241,36 +268,33 @@ fn normals(line: &[Vec2], looped: bool) -> Vec<Vec2> {
 /// returns there are around each point.
 fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<(f32, f32)> {
     let n = line.len();
-    let (mut near, mut own) = (vec![], vec![]);
+    let mut own = vec![];
     let faces: Vec<_> = line.iter().zip(normal).map(|(&p, &out)| {
-        near.clear();
-        let mut count = 0.;
-        returns.near(p, |r| {
+        let mut heights = Spread::over(-0.9, CEILING);
+        let (mut count, mut full) = (0., 0.);
+        returns.near(p, 1., |r| {
             let d = r.at - p;
             let along = d.perp_dot(out).abs();
             if along < 0.9 && (-0.45..0.4).contains(&d.dot(out)) {
                 // A sloping road tilts what is far away.
-                near.push((r.height.min(CEILING), r.weight * r.weight));
+                heights.add(r.height, r.weight * r.weight);
+                if r.height > CEILING - 0.02 { full += r.weight * r.weight; }
                 if along < 0.45 { count += r.weight; }
             }
         });
         own.push(([], count));
-        let weight: f32 = near.iter().map(|v| v.1).sum();
-        let full: f32 = near.iter().filter(|v| v.0 > CEILING - 0.02).map(|v| v.1).sum();
-        ([quantile(&mut near, 0.5), full / weight.max(1e-6)], weight.min(0.5))
+        ([heights.quantile(0.5), full / heights.weight.max(1e-6)], heights.weight.min(0.5))
     }).collect();
     // What most of three metres either way agree on. One pillar in a kerb
     // must not pull up its neighbours.
     let middle: Vec<_> = (0..n).map(|i| {
-        let mut pick = |k: usize| {
-            near.clear();
-            near.extend((-6..=6).filter(|s| looped || (0..n as isize).contains(&(i as isize + s))).map(|s| {
-                let (v, w) = faces[beside(n, looped, i, s)];
-                (v[k], w)
-            }));
-            quantile(&mut near, 0.5)
-        };
-        ([pick(0), pick(1)], 1.)
+        let (mut height, mut full) = (Spread::over(-0.9, CEILING), Spread::over(0., 1.));
+        for s in (-6..=6).filter(|s| looped || (0..n as isize).contains(&(i as isize + s))) {
+            let ([h, f], w) = faces[beside(n, looped, i, s)];
+            height.add(h, w);
+            full.add(f, w);
+        }
+        ([height.quantile(0.5), full.quantile(0.5)], 1.)
     }).collect();
     let heights = along(&middle, looped, 3, 0.);
     // It needs returns of its own, as many as along the rest of it. A
@@ -297,22 +321,20 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<(f3
 /// stands back from it across a pavement or a parking bay, if there is one.
 fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 2] {
     let looped = closed(&line);
-    let mut near = vec![];
     let clear: Vec<_> = line.iter().zip(normals(&line, looped)).map(|(&p, out)| ([sure(p, out)], 1.)).collect();
     let clear = along(&clear, looped, 5, 0.);
     // Twice: the first fit can turn the line a little.
     for _ in 0..2 {
         let normal = normals(&line, looped);
         let shifts: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
-            near.clear();
-            returns.near(p, |r| {
+            let mut row = Spread::over(-ASIDE, ASIDE);
+            returns.near(p, 1., |r| {
                 let d = r.at - p;
                 let (across, along) = (d.dot(out), d.perp_dot(out).abs());
-                if along < 0.6 && across.abs() < ASIDE { near.push((across, r.weight * (-(across / BLUR).powi(2)).exp())); }
+                if along < 0.6 && across.abs() < ASIDE { row.add(across, r.weight * (-(across / BLUR).powi(2)).exp()); }
             });
-            let weight: f32 = near.iter().map(|v| v.1).sum();
             // The front row, not what stands behind it.
-            ([quantile(&mut near, 0.4)], weight.min(1.))
+            ([row.quantile(0.4)], row.weight.min(1.))
         }).collect();
         for ((p, out), ([shift], _)) in line.iter_mut().zip(&normal).zip(along(&shifts, looped, 8, 1.)) { *p += *out * shift; }
         blend(&mut line, 1);
@@ -324,13 +346,12 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
         .map(|(((h, _), p), ([sure], _))| Lip { at: p - centre, height: h * step(*sure, 0.1, 0.4), sure: *sure }).collect();
 
     let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
-        near.clear();
-        returns.near(p + out * 1.5, |r| {
+        let mut row = Spread::over(0.4, BACK);
+        returns.near(p + out * 0.5 * (0.4 + BACK), 1.2, |r| {
             let d = r.at - p;
-            if d.perp_dot(out).abs() < 0.6 && (0.4..BACK).contains(&d.dot(out)) && r.height > HIGH { near.push((d.dot(out), r.weight)); }
+            if d.perp_dot(out).abs() < 0.6 && (0.4..BACK).contains(&d.dot(out)) && r.height > HIGH { row.add(d.dot(out), r.weight); }
         });
-        let weight: f32 = near.iter().map(|v| v.1).sum();
-        ([quantile(&mut near, 0.25)], weight.min(1.))
+        ([row.quantile(0.25)], row.weight.min(1.))
     }).collect();
     let mean = along(&back, looped, 8, 0.);
     // Scattered plants lie at any distance, a wall keeps its own.

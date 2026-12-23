@@ -131,11 +131,11 @@ fn smooth(run: &[EdgePoint]) -> Vec<EdgePoint> {
 pub const WALL: u32 = 0xbeb7ab;
 pub const CAP: u32 = 0xcac5bc;
 
-/// The remembered faces that stand above the ground, a point a metre. Where
-/// the `ground` follows the memory too, it draws the low kerbs itself. A
-/// face grows out of a kerb, so neither appears at a threshold.
-pub fn walls(outline: &outline::Outline, ground: bool) -> Vec<Vec<EdgePoint>> {
-    let (lo, hi) = if ground { (0.25, 0.45) } else { (0.04, 0.1) };
+/// The remembered faces, a point a metre, with the `low` kerbs where nothing
+/// else draws them. A face grows out of its kerb rather than appear at a
+/// threshold.
+pub fn walls(outline: &outline::Outline, low: bool) -> Vec<Vec<EdgePoint>> {
+    let (lo, hi) = if low { (0.04, 0.1) } else { (0.25, 0.45) };
     let mut runs = vec![];
     for line in outline.lines.iter().chain(&outline.faces) {
         let points: Vec<_> = line.iter().step_by(2).chain(line.last().filter(|_| line.len().is_multiple_of(2))).map(|p| {

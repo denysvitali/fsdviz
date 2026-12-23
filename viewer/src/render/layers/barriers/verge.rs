@@ -115,6 +115,9 @@ pub fn raster(outline: &Outline) -> Mask {
     struct Piece {
         a: Lip,
         b: Lip,
+        ab: Vec2,
+        /// Of `ab`, over its length squared.
+        scale: Vec2,
         /// Towards the land at either end, between both neighbours.
         out: [Vec2; 2],
     }
@@ -127,14 +130,15 @@ pub fn raster(outline: &Outline) -> Mask {
             let own = normal(&line[i..]);
             let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
             let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
-            pieces.push(Piece { a: line[i], b: line[i + 1], out: [own + before, own + after] });
+            let ab = line[i + 1].at - line[i].at;
+            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after] });
         }
     }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
     let project = |p: &Piece, at: Vec2| {
-        let ab = p.b.at - p.a.at;
-        let t = ((at - p.a.at).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
-        (t, at - (p.a.at + ab * t))
+        let from = at - p.a.at;
+        let t = from.dot(p.scale).clamp(0., 1.);
+        (t, from - p.ab * t)
     };
     // Seed the cells along each piece, then sweep the nearest one outwards.
     const NONE: u32 = u32::MAX;
@@ -148,18 +152,22 @@ pub fn raster(outline: &Outline) -> Mask {
         let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
         let (lo, hi) = (cell(p.a.at.min(p.b.at) - CELL), cell(p.a.at.max(p.b.at) + CELL));
         for y in lo.y as usize..=hi.y as usize {
-            for i in y * SIZE + lo.x as usize..=y * SIZE + hi.x as usize { offer(&mut nearest[i], i, k as u32); }
+            for x in lo.x as usize..=hi.x as usize { offer(&mut nearest[y * SIZE + x], y * SIZE + x, k as u32); }
         }
     }
     let n = SIZE as isize;
-    let mut visit = |i: usize, around: [isize; 4]| {
+    let mut visit = |i: usize, around: &[isize]| {
         let mut cell = nearest[i];
         for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize].1); }
         nearest[i] = cell;
     };
-    for _ in 0..2 {
-        for y in 1..SIZE - 1 { for x in 1..SIZE - 1 { visit(y * SIZE + x, [-1, -n, -n - 1, -n + 1]); } }
-        for y in (1..SIZE - 1).rev() { for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, [1, n, n + 1, n - 1]); } }
+    for y in 1..SIZE - 1 {
+        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1, -n, -n - 1, -n + 1]); }
+        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1]); }
+    }
+    for y in (1..SIZE - 1).rev() {
+        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
+        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
     }
     outline.known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
         let sure = f32::from(known.unsigned_abs()) * (255. / 127.);

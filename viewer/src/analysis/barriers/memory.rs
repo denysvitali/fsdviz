@@ -21,7 +21,6 @@ use std::rc::Rc;
 /// Cells lie on multiples of this in the pose plane, metres.
 pub const CELL: f32 = 0.25;
 pub const SIZE: usize = 256;
-const SPAN: f64 = CELL as f64 * SIZE as f64;
 /// Metres driven per stretch, and how many are kept. Both arms of a hairpin
 /// fit in with room to spare.
 const STRETCH: f64 = 12.;
@@ -35,8 +34,11 @@ const TURN: f64 = 0.1;
 const REACH: f32 = 28.;
 const NEAR: f32 = 12.;
 const FAR: f32 = 16.;
-/// Seconds over which new knowledge replaces old: one scan interval.
+/// Seconds over which new knowledge replaces old: one scan interval. It
+/// starts `LEAD` late, so that fitting the lines and laying them out for the
+/// GPU fall on different frames.
 const EASE: f64 = 0.2;
+const LEAD: f64 = 0.03;
 /// The recording car, from its rear axle: half width, behind and ahead.
 const BODY: [f32; 3] = [1.05, 1., 3.8];
 
@@ -64,8 +66,10 @@ impl Default for Evidence {
 }
 
 impl Evidence {
-    fn clear(&mut self, pose: &PoseSample) {
-        self.corner = corner(pose);
+    /// Empties the grid and centres it `ahead` metres in front of `pose`.
+    fn clear(&mut self, pose: &PoseSample, ahead: f64) {
+        self.corner = [pose.east + ahead * pose.heading.cos(), -pose.north - ahead * pose.heading.sin()]
+            .map(|v| (v / f64::from(CELL)).floor() as i32 - SIZE as i32 / 2);
         self.cells.fill([0.; 2]);
         self.returns.clear();
     }
@@ -161,11 +165,6 @@ impl Evidence {
             self.returns.push(Return { at, height: p.z, weight: 1. / (1. + r2 / (FAR * FAR)) });
         }
     }
-}
-
-/// The first cell of a grid around `pose`.
-fn corner(pose: &PoseSample) -> [i32; 2] {
-    [pose.east, -pose.north].map(|v| (v / f64::from(CELL)).floor() as i32 - SIZE as i32 / 2)
 }
 
 fn metres(cell: i32) -> f64 {
@@ -301,7 +300,7 @@ impl Memory {
                     self.spare.extend(self.stretches.pop_front().map(|b| b.evidence));
                 }
                 let mut evidence = self.spare.pop().unwrap_or_default();
-                evidence.clear(&s.pose);
+                evidence.clear(&s.pose, STRETCH * 0.5);
                 self.stretches.push_back(Stretch { number, evidence });
             }
             // A scan lags the returns, so it can still belong to the one before.
@@ -330,12 +329,12 @@ impl Memory {
 
     fn learn(&mut self, s: &Step) {
         let sum = self.sum.get_or_insert_with(Evidence::default);
-        sum.clear(&s.pose);
+        sum.clear(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
         let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
         self.shown.swap(0, 1);
-        self.shown[1] = Some(Rc::new(Roadside { origin, outline: outline(sum), since: s.time + SCAN_CLOSE }));
+        self.shown[1] = Some(Rc::new(Roadside { origin, outline: outline(sum), since: s.time + SCAN_CLOSE + LEAD }));
     }
 
     /// The roadside at `time` and the one it replaces, with their weights.
@@ -346,7 +345,7 @@ impl Memory {
     }
 }
 
-const _: () = assert!(SPAN / 2. > REACH as f64);
+const _: () = assert!(CELL * SIZE as f32 / 2. > REACH);
 
 #[cfg(test)]
 pub(crate) mod tests {

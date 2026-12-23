@@ -110,9 +110,9 @@ mod gpu {
         instances: Vec<Instance>,
         rails: Option<((Key, bool, bool), Vec<BoxPart>)>,
         sides: [Option<Side>; 2],
+        /// The state `walls` lead to, and whether they include low kerbs.
+        shown: Option<(Rc<Roadside>, bool)>,
         walls: Vec<Rising>,
-        /// Walls stand on the scanned ground rather than in the relief.
-        ground: bool,
     }
 
     impl Barriers {
@@ -152,41 +152,47 @@ mod gpu {
         /// The walls, kerbs and planting of everything driven past lately.
         fn remembered(&mut self, r: &mut Renderer, f: &Frame, live: bool) {
             let Some(pose) = f.pose else { return };
+            // Replay's map lays its own street (laid.rs).
             let ground = live && !f.layers.has(Toggle::SignalsOnly)
                 && (f.layers.has(Toggle::Aerial) || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
             memory.follow(f.log, f.time);
-            let [old, new] = memory.at(f.time);
-            let Some((new, u)) = new else { self.sides = [None, None]; return };
-            let same = |side: &Option<Side>, of: &Rc<Roadside>| side.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of));
-            if !same(&self.sides[1], &new) || self.ground != ground {
-                let side = |of: &Rc<Roadside>| Side { of: of.clone(), mask: verge::raster(&of.outline), banks: verge::banks(of) };
-                self.sides.swap(0, 1);
-                match &old {
-                    Some((old, _)) if !same(&self.sides[0], old) => self.sides[0] = Some(side(old)),
-                    Some(_) => {}
-                    None => self.sides[0] = None,
+            let (old, new, u) = match memory.at(f.time) {
+                // Not yet on its way in: there is time to lay it out next frame.
+                [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
+                [old, Some((new, u))] => (old, new, u),
+                _ => { self.shown = None; return }
+            };
+            let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
+            if ground {
+                // A state keeps its slot, and with it its texture on the GPU.
+                let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
+                let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
+                for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]).filter(|s| s.1 > 0.) {
+                    let i = slot(&self.sides, of).unwrap_or_else(|| {
+                        self.sides[free] = Some(Side { of: of.clone(), mask: verge::raster(&of.outline), banks: verge::banks(of) });
+                        free
+                    });
+                    free = 1 - i;
+                    let side = self.sides[i].as_ref().unwrap();
+                    r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(of), opacity });
                 }
-                self.sides[1] = Some(side(&new));
-                self.ground = ground;
+            }
+            // Only the bare floor needs its kerbs drawn as well.
+            let low = live && !ground;
+            if !self.shown.as_ref().is_some_and(|(of, on)| Rc::ptr_eq(of, &new) && *on == low) {
                 let before = old.as_ref().map_or(vec![], |(old, _)| {
                     let step = packet_frame(&relative(Some(&old.origin), Some(&new.origin)));
-                    let mut before = walls(&old.outline, ground);
+                    let mut before = walls(&old.outline, low);
                     for p in before.iter_mut().flatten() {
                         let q = step.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
                         (p.x, p.z) = (q.x.into(), q.z.into());
                     }
                     before
                 });
-                self.walls = rising(&before, &walls(&new.outline, ground));
-            }
-            let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
-            if ground {
-                r.kerbs = [old.map(|o| o.1), Some(u)].map(|w| w.filter(|w| *w > 0.)).into_iter().zip(&self.sides).map(|(opacity, side)| {
-                    let (opacity, side) = (opacity?, side.as_ref()?);
-                    Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&side.of), opacity })
-                }).collect::<Vec<_>>().try_into().unwrap_or_default();
+                self.walls = rising(&before, &walls(&new.outline, low));
+                self.shown = Some((new.clone(), low));
             }
             let u = f64::from(u);
             let now: Vec<Vec<_>> = self.walls.iter().map(|w| w.from.iter().zip(&w.to).map(|(a, b)| {
