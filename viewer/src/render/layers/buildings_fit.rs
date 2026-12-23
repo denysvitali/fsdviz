@@ -96,25 +96,19 @@ pub struct Disc {
     radius: f32,
 }
 
-/// One vehicle of the current packet.
-pub struct Vehicle {
-    discs: [Disc; 3],
-    moving: bool,
-}
-
-/// Vehicles near enough to trust, in the pose plane of `pose`.
-pub fn traffic(log: &Log, pose: &PoseSample, tracks: &[Track], time: f64) -> Vec<Vehicle> {
+/// Moving vehicles near enough to trust, in the pose plane of `pose`. Parked
+/// ones stand in driveways and carports, and their noise would push a house
+/// a little further with every car.
+pub fn traffic(log: &Log, pose: &PoseSample, tracks: &[Track], time: f64) -> Vec<Disc> {
     let speed = log.speed.sample(time).copied().map(f64::from);
     let turn = log.motion.sample(time).map(|m| f64::from(m.yaw_rate));
-    tracks.iter().filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < TRAFFIC).map(|t| {
+    let moving = |t: &&Track| velocity(t, speed, turn).speed.is_some_and(|kmh| kmh > MOVING);
+    tracks.iter().filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < TRAFFIC).filter(moving).flat_map(|t| {
         // World heading increases counterclockwise, track yaw clockwise.
         let (s, c) = (pose.heading - f64::from(t.yaw)).sin_cos();
         let centre = to_plane(pose, f64::from(t.x), f64::from(t.y));
         let reach = f64::from((t.length - t.width).max(0.)) * 0.5;
-        Vehicle {
-            discs: [-1., 0., 1.].map(|k| Disc { at: [centre[0] + k * reach * c, centre[1] + k * reach * s], along: [c, s], radius: 0.5 * t.width }),
-            moving: velocity(t, speed, turn).speed.is_some_and(|kmh| kmh > MOVING),
-        }
+        [-1., 0., 1.].map(|k| Disc { at: [centre[0] + k * reach * c, centre[1] + k * reach * s], along: [c, s], radius: 0.5 * t.width })
     }).collect()
 }
 
@@ -258,25 +252,23 @@ impl TileFit {
         });
     }
 
-    /// Vehicles of a new packet, `dt` seconds after the one before. They
-    /// may be off for a moment, or parked in a carport.
-    pub fn traffic(&mut self, plan: &Plan, to_local: &Affine2, vehicles: &[Vehicle], time: f64, dt: f64) {
-        for v in vehicles {
-            for disc in v.discs {
-                self.press(plan, to_local, disc, |stand, push| {
-                    if stand.seen < time {
-                        let since = if stand.seen > 0. { time - stand.seen } else { f64::INFINITY };
-                        stand.against = if since > LAPSE { 0. } else { stand.against + dt };
-                        stand.seen = time;
-                    }
-                    let to = stand.shift + push;
-                    if to.length() > MOST {
-                        stand.gone |= v.moving && stand.against > SUSTAINED[1];
-                    } else if stand.against > SUSTAINED[0] {
-                        stand.shift = to;
-                    }
-                });
-            }
+    /// Traffic of a new packet, `dt` seconds after the one before. It may
+    /// be off for a moment.
+    pub fn traffic(&mut self, plan: &Plan, to_local: &Affine2, traffic: &[Disc], time: f64, dt: f64) {
+        for &disc in traffic {
+            self.press(plan, to_local, disc, |stand, push| {
+                if stand.seen < time {
+                    let since = if stand.seen > 0. { time - stand.seen } else { f64::INFINITY };
+                    stand.against = if since > LAPSE { 0. } else { stand.against + dt };
+                    stand.seen = time;
+                }
+                let to = stand.shift + push;
+                if to.length() > MOST {
+                    stand.gone |= stand.against > SUSTAINED[1];
+                } else if stand.against > SUSTAINED[0] {
+                    stand.shift = to;
+                }
+            });
         }
     }
 
@@ -574,11 +566,10 @@ mod tests {
         // Its side reaches 0.9 m into the first wall.
         assert_eq!(after(0.5, 30., 4.), [0.; 2]);
         assert!((after(2., 30., 4.)[0] - 1.2).abs() < 0.15);
-        assert!((after(2., 0., 4.)[0] - 1.2).abs() < 0.15);
-        // Deep inside, a parked car is in a garage. A moving one is on a road.
-        assert_eq!(after(6., 0., 8.), [0.; 2]);
         assert_eq!(after(2., 30., 8.), [0.; 2]);
         assert!(after(6., 30., 8.)[0].is_nan());
+        // A parked one is in the drive, a carport or a garage.
+        assert_eq!([after(6., 0., 4.), after(6., 0., 8.)], [[0.; 2]; 2]);
     }
 
     #[test]
