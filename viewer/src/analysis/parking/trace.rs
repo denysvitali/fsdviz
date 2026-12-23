@@ -20,6 +20,8 @@ pub struct Line {
     /// Painted stretches in metres along `path`, in order.
     pub ink: Vec<[f32; 2]>,
     pub width: f32,
+    /// Two lines side by side, `width` over both.
+    pub double: bool,
     /// Where the line keeps most of its width. Far ends taper to a guess.
     pub full: [f32; 2],
     pub bounds: [Vec2; 2],
@@ -32,6 +34,30 @@ impl Line {
         let u = (s / STEP).clamp(0., (self.path.len() - 1) as f32);
         let i = (u as usize).min(self.path.len() - 2);
         self.path[i].lerp(self.path[i + 1], u - i as f32)
+    }
+
+    /// Whether the ink thins out along the middle. The slit of a double line
+    /// is narrower than the scans resolve, but over metres it shows. Stop
+    /// lines are as wide and evenly filled.
+    fn hollow(&self, field: &Field) -> bool {
+        const LONG: f32 = 4.;
+        const FINE: f32 = 0.05;
+        if !(BAND..0.7).contains(&self.width) || self.ink.iter().all(|[a, b]| b - a < LONG) { return false; }
+        let half = (self.width * 0.5 / FINE) as usize;
+        let mut rows = vec![0.; 2 * half + 1];
+        let mut count = 0.;
+        for &[a, b] in self.ink.iter().filter(|[a, b]| b - a >= LONG) {
+            for k in 1..((b - a) / 0.2) as usize {
+                let s = a + k as f32 * 0.2;
+                let (p, side) = (self.at(s), self.dir(s).perp());
+                for (i, r) in rows.iter_mut().enumerate() { *r += field.sample(p + side * ((i as f32 - half as f32) * FINE)); }
+                count += 1.;
+            }
+        }
+        let peak = |rows: &[f32]| rows.iter().copied().fold(0., f32::max);
+        let middle = rows[half - 1..=half + 1].iter().copied().fold(f32::MAX, f32::min);
+        let shoulder = peak(&rows[..half]).min(peak(&rows[half + 1..]));
+        shoulder > 0.65 * count && shoulder - middle > 0.045 * count
     }
 
     pub fn dir(&self, s: f32) -> Vec2 {
@@ -639,7 +665,9 @@ fn read(field: &Field, row: &[Piece]) -> Vec<Line> {
         let first = (0..cuts.len()).find(whole).unwrap_or(0) as f32 * STEP;
         let last = (0..cuts.len()).rev().find(whole).unwrap_or(0) as f32 * STEP;
         regular(&mut ink);
-        Some(Line { path: path.clone(), ink, width: usual, full: [first, last], bounds, clear })
+        let mut line = Line { path: path.clone(), ink, width: usual, double: false, full: [first, last], bounds, clear };
+        line.double = line.hollow(field);
+        Some(line)
     }).collect()
 }
 

@@ -233,14 +233,17 @@ fn marking(out: &mut Vec<PaintVertex>, mark: &Mark, rules: PaintRules) {
         Mark::Line(l, hue) => {
             let yellow = hue.reported && rules.yellow_lines || hue.cycle_lane && rules.yellow_cycle_lanes;
             let paint = if yellow { Paint::Yellow } else { Paint::White };
-            let width = if l.width < SLIM { 0.16 } else { l.width };
+            let width = if l.double || l.width < SLIM { 0.16 } else { l.width };
+            let apart = 0.5 * (l.width - width);
+            let sides: &[f32] = if l.double { &[-apart, apart] } else { &[0.] };
             for &[from, to] in &l.ink {
                 // Bends in a road stay within millimetres of 40 cm chords.
                 let n = ((to - from) / 0.4).ceil().max(1.) as usize;
                 let at = |i: usize| from + (to - from) * i as f32 / n as f32;
-                for i in 0..n {
+                for (i, side) in (0..n).flat_map(|i| sides.iter().map(move |s| (i, *s))) {
                     let s = [at(i), at(i + 1)];
-                    quad(out, &stroke(l.at(s[0]), l.at(s[1]), s.map(|s| l.dir(s).perp()), width, paint), [None; 2]);
+                    let across = s.map(|s| l.dir(s).perp());
+                    quad(out, &stroke(l.at(s[0]) + across[0] * side, l.at(s[1]) + across[1] * side, across, width, paint), [None; 2]);
                 }
             }
         }

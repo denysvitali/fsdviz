@@ -24,6 +24,8 @@ struct Junction {
     triangle: bool,
     arrow: bool,
     text: bool,
+    /// A line this wide on the left, with a slit too narrow for the scans or without.
+    side: Option<(f32, bool)>,
 }
 
 const BARS: usize = 7;
@@ -50,7 +52,11 @@ impl Junction {
             (0. ..3.).contains(&d.y) && d.x.abs() < 0.08 || (-1.2..0.).contains(&d.y) && d.x.abs() < 0.45 * (1. + d.y / 1.2)
         };
         let text = self.text && inside(Vec2::new(-5., -5.), Vec2::new(0.6, 1.4));
-        if text { 0.4 } else { f32::from(u8::from(dash || zebra || tooth || band || wedge || arrow)) }
+        let side = self.side.is_some_and(|(width, slit)| {
+            let x = (p.x + 3.2).abs();
+            p.y > -1. && x < width * 0.5 && !(slit && x < 0.05)
+        });
+        if text { 0.4 } else { f32::from(u8::from(side || dash || zebra || tooth || band || wedge || arrow)) }
     }
 }
 
@@ -187,24 +193,39 @@ fn a_dash_keeps_its_length_and_a_smear_draws_nothing() {
 }
 
 #[test]
-fn a_line_with_a_narrow_strip_before_the_kerb_marks_a_cycle_lane() {
+fn a_double_line_is_not_one_wide_line() {
+    for (side, width) in [((0.5, true), 0.5), ((0.5, false), 0.5), ((0.16, false), 0.2)] {
+        let t = approach(Junction { side: Some(side), ..Junction::default() }, 6., 25, |_, _| ());
+        let line = t.marks.iter().find_map(|m| match m {
+            Mark::Line(l, _) if (road(&t, l.at(1.)).x + 3.2).abs() < 0.3 => Some(l.clone()),
+            _ => None,
+        }).expect("the side line");
+        assert_eq!(line.double, side.1, "{side:?} {}", line.width);
+        assert!((line.width - width).abs() < 0.12, "{side:?} {}", line.width);
+    }
+}
+
+#[test]
+fn a_broken_line_with_a_narrow_strip_before_the_kerb_marks_a_cycle_lane() {
     use crate::analysis::terrain::{COL, COUNT, SCALE, WIDTH};
-    // The centre line at x = 0 with the kerb 1.6 m or 4 m beyond it.
-    let flagged = |kerb: f64| {
+    let flagged = |junction: Junction, kerb: f64| {
         let (mut tracer, mut noise, mut last) = (Tracer::default(), Noise(7, 1.), Trace::default());
         for i in 0..8 {
             let car = Place { at: Vec2::new(1.7, 8. - 0.35 * i as f32), ..Place::default() };
             let area = (0..COUNT).map(|k| if ((k % WIDTH) as f64 - COL) / SCALE + 1.7 < -kerb { 200 } else { 0 }).collect();
-            let s = Scan { kerb: Some((area, car)), ..scan(Junction::default(), car, &mut noise) };
+            let s = Scan { kerb: Some((area, car)), ..scan(junction, car, &mut noise) };
             tracer.fold(i == 0, f64::from(i), s);
             last = tracer.read();
         }
         let lines: Vec<_> = last.marks.iter().filter_map(|m| if let Mark::Line(_, hue) = m { Some(hue.cycle_lane) } else { None }).collect();
         assert!(!lines.is_empty());
-        lines.into_iter().all(|f| f)
+        lines.contains(&true)
     };
-    assert!(flagged(1.6));
-    assert!(!flagged(4.));
+    // The broken centre line at x = 0 with the kerb 1.6 m or 4 m beyond it.
+    assert!(flagged(Junction::default(), 1.6));
+    assert!(!flagged(Junction::default(), 4.));
+    // A solid line as close to the kerb is the edge of the road.
+    assert!(!flagged(Junction { side: Some((0.16, false)), ..Junction::default() }, 4.8));
 }
 
 #[test]

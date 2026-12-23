@@ -64,6 +64,9 @@ pub enum Mark {
     Shape(Shape),
 }
 
+/// Longer paint is a solid line.
+const DASH: f32 = 4.;
+
 /// Teeth are 50 cm wide, 25 cm apart where the scans can't separate them.
 const TOOTH: f32 = 0.5;
 const TOOTH_PITCH: f32 = 0.75;
@@ -220,7 +223,7 @@ impl Mark {
             (Mark::Line(a, x), Mark::Line(b, y)) => {
                 let ends = |l: &Line| -> Vec<[Vec2; 2]> { l.ink.iter().map(|i| i.map(|s| l.at(s))).collect() };
                 let (p, mut q) = (ends(a), ends(b));
-                if p.len() != q.len() || x.reported != y.reported || (a.width - b.width).abs() > 0.08 { return false; }
+                if p.len() != q.len() || x.reported != y.reported || a.double != b.double || (a.width - b.width).abs() > 0.08 { return false; }
                 if p[0][0].distance(q[0][0]) > p[0][0].distance(q[q.len() - 1][1]) {
                     q.reverse();
                     q.iter_mut().for_each(|e| e.reverse());
@@ -476,7 +479,8 @@ impl Marks {
         self.held.iter().filter(|h| h.hits >= SHOWN).map(|h| &h.mark)
     }
 
-    /// A cycle lane is a line with a narrow strip of road before the kerb.
+    /// A cycle lane is a broken line with a narrow strip of road before the
+    /// kerb. An edge line is solid.
     /// Most rasters must agree: parked cars and driveways fake such strips.
     fn cycle_lanes(&mut self, (area, place): (Vec<u8>, Place)) {
         let to_raster = place.inverse();
@@ -498,10 +502,10 @@ impl Marks {
         for (i, h) in self.held.iter_mut().enumerate() {
             let own = || owner.iter().zip(&flags).filter(|(&o, _)| o == i);
             let (all, yes) = (own().count(), own().filter(|(_, &f)| f != 0).count());
-            let Mark::Line(_, hue) = &mut h.mark else { continue };
+            let Mark::Line(line, hue) = &mut h.mark else { continue };
             if all == 0 { continue; }
             h.kerbs = [h.kerbs[0] + u32::from(yes * 2 > all), h.kerbs[1] + 1];
-            hue.cycle_lane = h.kerbs[0] >= 3 && h.kerbs[0] * 5 > h.kerbs[1] * 3;
+            hue.cycle_lane = h.kerbs[0] >= 3 && h.kerbs[0] * 5 > h.kerbs[1] * 3 && line.ink.iter().all(|[a, b]| b - a < DASH);
         }
     }
 
