@@ -76,6 +76,8 @@ mod gpu {
 
     /// Scans to fold at once while catching up after a seek.
     const BATCH: usize = 8;
+    /// While driving, folding can be a scan or two late.
+    const BEHIND: usize = 3;
     /// Raw scans show for this long.
     const RAW_LIFE: f64 = 0.5;
 
@@ -583,12 +585,13 @@ mod gpu {
     }
 
     impl Parking {
-        /// Folds the next scan, and shows the memory once it is up to date.
+        /// Folds the next scans, and shows the memory once it is up to date.
+        /// Half of the scans would show half a marking after a seek.
         fn remember(&mut self, f: &Frame, want: bool) {
             let (restart, rest) = self.feed.rest(self.latest.done);
             self.waiting = want && !rest.is_empty();
             let mut paint = self.paint.borrow_mut();
-            let ready = !self.waiting && self.feed.owns(self.latest.done) || !self.feed.owns(paint.trace.done);
+            let ready = self.feed.owns(self.latest.done) && rest.len() < BEHIND;
             if ready && paint.trace.done != self.latest.done { paint.trace = self.latest.clone(); }
             let origin = self.feed.origin(f.log).filter(|_| want && self.feed.owns(paint.trace.done));
             paint.place = origin.filter(|_| f.pose.is_some())
