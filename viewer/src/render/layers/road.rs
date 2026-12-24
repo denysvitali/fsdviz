@@ -1018,7 +1018,6 @@ impl SceneLayer for Road {
                 // At a paused seek, don't make the street wait for a GPU
                 // frame between each pair of CPU steps. Distant widths
                 // also affect the kerb beside the car through smoothing.
-                let until = crate::render::now_ms() + 8.;
                 let zebras = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).map_or(vec![], |g| r.street_map.zebras(&g));
                 let streets = |pose: &PoseSample| r.scenery.at_rest(&f.log.route, pose).filter(|g| g.presence > 0.5).and_then(|g| r.street_map.around(&g));
                 let sides = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).and_then(|g| r.street_map.town.driven(&g));
@@ -1028,7 +1027,7 @@ impl SceneLayer for Road {
                     known: r.street_map.town.version << 32 | solved, sides: &sides,
                 };
                 let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
-                while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
+                while state == Some(true) && r.turn.more(crate::render::now_ms()) {
                     state = self.laid.0.step(f.log, pose, self.rules, true, &map);
                 }
                 self.laid.1 = state == Some(true);
@@ -1064,7 +1063,7 @@ impl SceneLayer for Road {
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
                     let idle = !self.laid.1 && !busy;
-                    let done = paved.lay(&kit, &self.laid.0, &pose, idle, !f.playing && !f.moving);
+                    let done = paved.lay(&kit, &self.laid.0, &pose, || idle && r.turn.more(crate::render::now_ms()));
                     self.laid.1 |= done.is_some_and(|(_, left)| left);
                     self.seen = done.map(|(placement, _)| (placement, true));
                 }

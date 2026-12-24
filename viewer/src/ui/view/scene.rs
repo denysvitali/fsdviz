@@ -719,6 +719,7 @@ impl Scene {
             r.request_redraw();
         } else {
             r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
+            r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));
             for layer in &mut self.layers {
                 layer.update(&mut r, &frame);
             }

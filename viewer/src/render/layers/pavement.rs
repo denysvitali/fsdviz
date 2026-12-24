@@ -39,18 +39,17 @@ impl Paved {
         }
     }
 
-    /// Follows a recording's laid road, a band per `idle` frame. Returns the
+    /// Follows a recording's laid road, a band and then while `more`. Returns the
     /// scene's place on it and whether more work is left.
-    pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, idle: bool, paused: bool) -> Option<([f32; 4], bool)> {
+    pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, more: impl Fn() -> bool) -> Option<([f32; 4], bool)> {
         let road = self.laid.get_or_insert_with(|| {
             let course = Rc::new(Course::default());
             let texture = kit.field_texture(course::SIZE as u32, course::SIZE as u32, wgpu::TextureFormat::Rgba8Unorm, None);
             Road { course, view: texture.create_view(&Default::default()), texture }
         });
         let course = Rc::make_mut(&mut road.course);
-        let until = crate::render::now_ms() + 6.;
         let mut left = course.follow(laid, pose)?;
-        while left && idle && paused && crate::render::now_ms() < until { left = course.follow(laid, pose)?; }
+        while left && more() { left = course.follow(laid, pose)?; }
         for [x, y, width, height] in course.dirty.drain(..) {
             let mut dst = road.texture.as_image_copy();
             dst.origin = wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 };

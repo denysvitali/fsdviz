@@ -9,6 +9,7 @@ use crate::analysis::geo::GeoFrame;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
 use crate::render::renderer::{Painter, Pavement, Renderer};
+use crate::render::turn::Job;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 use std::cell::RefCell;
@@ -125,8 +126,6 @@ pub struct StreetLamps {
     anchor: Option<(f64, f64)>,
     /// Details and street map the plan was made from.
     revision: (u64, u64),
-    /// The same as of the last frame.
-    noticed: (u64, u64),
     texels: Vec<[u8; 4]>,
     lamps: Vec<Lamp>,
     /// How many of them are the map's. They come first.
@@ -240,10 +239,8 @@ impl SceneLayer for StreetLamps {
         let mut p = painter.borrow_mut();
         let mut changed = false;
         let current = (r.scenery.details.revision, r.street_map.revision());
-        // The frame a map is finished in uploads it too: plan in the next.
-        let busy = std::mem::replace(&mut self.noticed, current) != current && f.playing && self.anchor.is_some();
         let due = self.revision != current || self.anchor.is_none_or(|a| geo.to_scene(a.0, a.1).length() > REBUILD);
-        if due && busy {
+        if due && self.anchor.is_some() && !r.turn.may(Job::Lamps) {
             r.request_redraw();
         } else if due {
             self.rebuild(r, &geo, f);

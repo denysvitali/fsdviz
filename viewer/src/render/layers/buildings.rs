@@ -699,14 +699,13 @@ impl SceneLayer for RealBuildings {
                 let reach = f64::from(reach);
                 path.clone().filter(|_| reach <= aerial::PATH).unwrap_or_else(|| aerial::RoadMask::route_within(reach.max(aerial::PATH), f.log, f.poses, &pose, f.time))
             };
-            let until = crate::render::now_ms() + 10.;
             loop {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
                     Data::Planned(plan) => Some((t.id, Some(&**plan))),
                     Data::Empty => Some((t.id, None)),
                     Data::Waiting | Data::Decoding => None,
-                }), &r.scenery.details, || signature.acquiring || r.turn.may(Job::Map, f.playing));
-                if !pending || !signature.acquiring || crate::render::now_ms() >= until {
+                }), &r.scenery.details, || r.turn.may(Job::Map));
+                if !pending || !r.turn.more(crate::render::now_ms()) {
                     self.busy |= pending;
                     break;
                 }

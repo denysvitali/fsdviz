@@ -932,7 +932,7 @@ impl SceneLayer for Aerial {
         let preparing = r.display_mode.uses_map() && r.scenery.snap().preparing();
         let interval = if preparing { 40. } else if r.display_mode.uses_map() && r.scenery.snap().acquiring() { 80. } else { SNAP_EVERY };
         let due = now - self.snapped >= interval || now < self.snapped;
-        let measure = due && r.turn.may(Job::Snap, f.playing);
+        let measure = due && r.turn.may(Job::Snap);
         // Match against GPS alone so auto alignment never cancels a manual nudge.
         let raw = geo.corrected(0., 0., 0.);
         let mut photos = Photos::default();

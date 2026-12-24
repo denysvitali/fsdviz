@@ -763,14 +763,14 @@ mod gpu {
             if !live && f.playing {
                 let after = memory.next(time).filter(|of| !ground || rest(&of.origin).is_some()).cloned();
                 let begun = after.as_ref().and_then(|of| self.next.take_if(|s| Rc::ptr_eq(&s.of, of)));
-                if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside, true)) {
+                if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside)) {
                     self.next = Some(match begun {
                         Some(mut side) => { side.step(); side }
                         None => Side::begin(&of, map, streets),
                     });
                 } else {
                     self.next = begun;
-                    if let Some(scan) = memory.due(f.log, time).filter(|_| r.turn.may(Job::Roadside, true)) { memory.prepare(f.log, scan); }
+                    if let Some(scan) = memory.due(f.log, time).filter(|_| r.turn.may(Job::Roadside)) { memory.prepare(f.log, scan); }
                 }
             }
             if !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {

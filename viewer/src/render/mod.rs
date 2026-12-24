@@ -58,11 +58,11 @@ fn spawn_local(task: impl std::future::Future<Output = ()>) {
 
 /// Wall clock, milliseconds (smoothing that must settle while paused).
 #[cfg(target_arch = "wasm32")]
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
 }
 #[cfg(feature = "native")]
-fn now_ms() -> f64 {
+pub(crate) fn now_ms() -> f64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }

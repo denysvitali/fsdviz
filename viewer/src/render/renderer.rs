@@ -1070,7 +1070,6 @@ impl Renderer {
 
     /// Also advance work spread over several frames during capture pre-roll.
     pub(crate) fn prepare(&mut self, now: f64) {
-        self.turn.next_frame();
         self.fit();
         self.dirty |= self.scenery_haze.step(now);
     }

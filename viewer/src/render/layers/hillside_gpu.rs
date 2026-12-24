@@ -78,14 +78,14 @@ fn to_scene(pose: &PoseSample, [e, n]: [f64; 2]) -> Vec3 {
 
 impl Ground {
     /// Asks for the tiles under the map. True while one is on its way.
-    fn load(&mut self, r: &mut Renderer, anchor: (f64, f64), playing: bool) -> bool {
+    fn load(&mut self, r: &mut Renderer, anchor: (f64, f64)) -> bool {
         let wanted = under(anchor, 2. * f64::from(REACH));
         self.tiles.retain(|t| wanted.contains(&t.0));
         let mut waiting = false;
         for id in wanted {
             if self.tiles.iter().any(|t| t.0 == id) { continue; }
             match r.scenery.optional(Source::Mapterhorn, id) {
-                TileState::Ready(bytes) if r.turn.may(Job::Hills, playing) => self.tiles.push((id, Heights::decode(id, &bytes))),
+                TileState::Ready(bytes) if r.turn.may(Job::Hills) => self.tiles.push((id, Heights::decode(id, &bytes))),
                 TileState::Missing => self.tiles.push((id, None)),
                 TileState::Ready(_) | TileState::Pending => waiting = true,
                 TileState::Failed => {}
@@ -161,7 +161,7 @@ impl Ground {
             return;
         };
         if !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
-        if self.load(r, anchor, f.playing) { return r.request_redraw(); }
+        if self.load(r, anchor) { return r.request_redraw(); }
 
         let place = geo.enu_to_scene(anchor);
         let inverse = place.inverse();
@@ -173,7 +173,7 @@ impl Ground {
             spots.iter().filter(|s| s.driven == driven).map(|s| Level { at: inverse.transform_point3(to_scene(&pose, s.at)).xy(), radius: s.radius }).collect()
         };
         if another || waited && of != self.of {
-            if !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
+            if !r.turn.may(Job::Hills) { return r.request_redraw(); }
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
             let land = || Land::new(grid(&heights, anchor, WIDE, f64::from(STEP)), ways(&r.street_map, anchor), &Self::route(r, f, geo, &pose, anchor));
             self.half = if heights.is_empty() { None } else { land().map(|land| Half::Land(Rc::new(land))) };
@@ -183,7 +183,7 @@ impl Ground {
                 if !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
             }
         }
-        if self.half.is_some() && !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
+        if self.half.is_some() && !r.turn.may(Job::Hills) { return r.request_redraw(); }
         match self.half.take() {
             Some(Half::Land(land)) => {
                 self.half = Some(Half::Site(Site::new(&r.street_map, land, &levels(&self.spots, true))));
@@ -203,7 +203,7 @@ impl Ground {
             if news || of != self.of { r.request_redraw(); }
             return;
         }
-        if !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
+        if !r.turn.may(Job::Hills) { return r.request_redraw(); }
         let seen = side.as_ref().map_or(vec![], |s| Self::edges(s, place));
         let mut level = levels(&self.spots, false);
         if let Some(laid) = r.pavement.as_ref().and_then(Pavement::laid) { level.extend(Self::courts(&laid, place)); }

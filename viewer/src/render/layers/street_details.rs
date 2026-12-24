@@ -42,8 +42,7 @@ impl SceneLayer for StreetDetails {
         let mut details = std::mem::take(&mut r.scenery.details);
         let old = (details.revision, details.loaded, details.pending);
         // A paused phone can take hundreds of milliseconds per GPU
-        // frame. Decode available layers together within a CPU budget.
-        let until = crate::render::now_ms() + 8.;
+        // frame. Decode available layers together while there is time.
         let busy = loop {
             let more = self.loader.update(car, &road, &mut details, |theme, id| {
                 let source = match theme {
@@ -52,10 +51,11 @@ impl SceneLayer for StreetDetails {
                 };
                 r.scenery.optional(source, id)
             });
-            if !more || f.playing && !r.scenery.snap().acquiring() || crate::render::now_ms() >= until { break more; }
+            if !more || !r.turn.more(crate::render::now_ms()) { break more; }
         };
         let changed = (details.revision, details.loaded, details.pending) != old;
         r.scenery.details = details;
+        if changed { r.turn.take(); }
         if busy || changed { r.request_redraw(); }
     }
 }
