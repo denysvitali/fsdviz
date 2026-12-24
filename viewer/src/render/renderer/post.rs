@@ -26,9 +26,11 @@ struct Chain {
 }
 
 pub(super) struct Post {
-    layout: wgpu::BindGroupLayout,
+    /// One texture for the blur, and the bloom too for the last pass: in
+    /// WebGL every bound texture costs five calls.
+    layouts: [wgpu::BindGroupLayout; 2],
     sampler: wgpu::Sampler,
-    grade: wgpu::Buffer,
+    grade: (wgpu::Buffer, [f32; 4]),
     bright: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     up: wgpu::RenderPipeline,
@@ -50,31 +52,20 @@ impl Post {
             },
             count: None,
         };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("post"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                    count: None,
-                },
-                texture(1),
-                texture(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("post"), bind_group_layouts: &[Some(&layout)], immediate_size: 0,
-        });
+        let grade = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let filter = wgpu::BindGroupLayoutEntry { binding: 3, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), ..grade };
+        let entries = [grade, texture(1), filter, texture(2)];
+        let layouts = [3, 4].map(|count| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post"), entries: &entries[..count] }));
         let pipeline = |entry, format, blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(entry),
-            layout: Some(&pipeline_layout),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("post"), bind_group_layouts: &[Some(&layouts[usize::from(entry == "fs_finish")])], immediate_size: 0,
+            })),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_post"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -100,23 +91,20 @@ impl Post {
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("post"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
             }),
-            grade: filled_buffer(device, &gpu.queue, "grade", bytemuck::bytes_of(&[0f32; 4]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
-            layout,
+            grade: (filled_buffer(device, &gpu.queue, "grade", bytemuck::bytes_of(&[0f32; 4]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST), [0.; 4]),
+            layouts,
             chain: None,
         }
     }
 
-    fn group(&self, device: &wgpu::Device, source: &wgpu::TextureView, bloom: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("post"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.grade.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(bloom) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        })
+    fn group(&self, device: &wgpu::Device, source: &wgpu::TextureView, bloom: Option<&wgpu::TextureView>) -> wgpu::BindGroup {
+        let mut entries = vec![
+            wgpu::BindGroupEntry { binding: 0, resource: self.grade.0.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(source) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+        ];
+        entries.extend(bloom.map(|view| wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view) }));
+        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("post"), layout: &self.layouts[usize::from(bloom.is_some())], entries: &entries })
     }
 
     fn fit(&mut self, gpu: &Gpu, size: (u32, u32)) {
@@ -137,10 +125,10 @@ impl Post {
                 texture_binding_view_dimension: None,
             }).create_view(&Default::default())
         };
-        let image = |view: wgpu::TextureView| Image { group: self.group(device, &view, &view), view };
+        let image = |view: wgpu::TextureView| Image { group: self.group(device, &view, None), view };
         let scene = image(view(size, gpu.view_format));
         let levels: Vec<_> = (1..=LEVELS).map(|i| image(view(((size.0 >> i).max(1), (size.1 >> i).max(1)), BLOOM))).collect();
-        let combine = self.group(device, &scene.view, &levels[0].view);
+        let combine = self.group(device, &scene.view, Some(&levels[0].view));
         self.chain = Some(Chain { size, scene, levels, combine });
     }
 
@@ -200,7 +188,9 @@ impl Renderer {
         let night = recorded.day.night;
         // Strength, threshold, vignette.
         let grade = [0.24 + 0.42 * night, 0.92 - 0.32 * night, 0.05 + 0.11 * night, 0.];
-        gpu.queue.write_buffer(&post.grade, 0, bytemuck::bytes_of(&grade));
+        if std::mem::replace(&mut post.grade.1, grade) != grade {
+            gpu.queue.write_buffer(&post.grade.0, 0, bytemuck::bytes_of(&grade));
+        }
         true
     }
 }
