@@ -362,6 +362,10 @@ impl Memory {
         // Walk the rows with fixed steps. Clarity changes slowly, so one value
         // serves four cells.
         let (step, stride) = (to_pixel.dir(Vec2::X * CELL) / PIXEL, SURFACE[0]);
+        // A turned scan can leave nearly half its bounding box empty.
+        // Project a whole chunk onto both pixel axes before allocating it.
+        let half = SIDE as f32 * 0.5;
+        let reach = half * (step.x.abs() + step.y.abs());
         let grey: [f32; 256] = std::array::from_fn(|v| ink(v as u8));
         let sample = |i: usize| grey[usize::from(scan.mask[i])];
         // The cells of a row inside the scan, less a rim of two pixels.
@@ -380,8 +384,11 @@ impl Memory {
         };
         for cy in chunk(lo.y)..=chunk(hi.y) {
             for cx in chunk(lo.x)..=chunk(hi.x) {
+                let origin = Vec2::new((cx * SIDE) as f32, (cy * SIDE) as f32);
+                let centre = to_pixel.point((origin + half) * CELL) / PIXEL;
+                if centre.min(size - centre).min_element() < -reach { continue; }
                 let cells = self.chunks.entry([cx, cy]).or_insert_with(|| vec![Cell::default(); (SIDE * SIDE) as usize]);
-                let hidden = hidden(&scan.bodies, car, Vec2::new((cx * SIDE) as f32, (cy * SIDE) as f32));
+                let hidden = hidden(&scan.bodies, car, origin);
                 for (row, cells) in cells.chunks_exact_mut(SIDE as usize).enumerate() {
                     let start = Vec2::new((cx * SIDE) as f32, (cy * SIDE + row as i32) as f32) * CELL;
                     let first = to_pixel.point(start) / PIXEL;
@@ -459,6 +466,26 @@ impl Memory {
                     if c.seen > 0. { emit([cx * SIDE + x, cy * SIDE + y], c.seen); }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_turned_scan_keeps_every_interior_cell_without_allocating_empty_corners() {
+    let [w, h] = SURFACE;
+    let size = Vec2::new(w as f32, h as f32);
+    for angle in [0.78, -1.13] {
+        let mut memory = Memory::default();
+        let plane = Place::new(angle, Vec2::new(-11.3, -8.2));
+        let field = memory.add(&Scan {
+            mask: vec![220; w * h], plane, car: Place::default(), bodies: vec![], colours: vec![], kerb: None,
+        });
+        assert!(memory.chunks.len() * ((SIDE * SIDE) as usize) < field.ink.len());
+        for (i, &ink) in field.ink.iter().enumerate() {
+            let pixel = plane.inverse().point(field.point(i)) / PIXEL;
+            let rim = pixel.min(size - 1. - pixel).min_element();
+            if rim > 2.01 { assert!(ink > 0.99, "{pixel:?}"); }
+            if rim < 1.99 { assert_eq!(ink, 0.); }
         }
     }
 }
