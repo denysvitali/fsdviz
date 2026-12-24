@@ -170,6 +170,17 @@ impl GeoFrame {
         Mat4::from_cols(axis(STEP, 0.0), axis(0.0, STEP), Vec4::Y, Vec4::new(ox as f32, 0.0, oz as f32, 1.0))
     }
 
+    /// What the map shows at a point of the pose plane, (lat, lon) radians.
+    pub fn ground(&self, east: f64, north: f64) -> (f64, f64) {
+        let (de, dn) = (east - self.car.0, north - self.car.1);
+        let (s, c) = self.car.2.sin_cos();
+        let f = &self.fix;
+        let (x, z) = (de * s - dn * c - f.right, -de * c - dn * s + f.forward);
+        let (x, z) = (f.cos * x - f.sin * z, f.sin * x + f.cos * z);
+        let (x, y) = (x * s - z * c + self.car.0 - self.tx, -x * c - z * s + self.car.1 - self.ty);
+        geographic(self.anchor, self.cos * x + self.sin * y, -self.sin * x + self.cos * y)
+    }
+
     /// The car's registered position (lat, lon radians).
     pub fn car(&self) -> (f64, f64) {
         let (x, y) = (self.car.0 - self.tx, self.car.1 - self.ty);
@@ -720,6 +731,10 @@ pub(crate) mod tests {
         assert!((q.x - (p.x - 100.0 * yaw as f32 + 2.0)).abs() < 0.05, "{p} → {q}");
         assert!((q.z - (p.z - 0.5)).abs() < 0.05, "{p} → {q}");
         assert_eq!(geo.corrected(0.0, 0.0, 0.0).to_scene(lat, lon), p);
+        // And back: what lies 100 m ahead of the car in the pose plane.
+        let geo = geo.corrected(2.0, 0.5, yaw);
+        let ahead = geo.ground(geo.car.0 + 100.0 * geo.car.2.cos(), geo.car.1 + 100.0 * geo.car.2.sin());
+        assert!(geo.to_scene(ahead.0, ahead.1).distance(Vec3::new(0.0, 0.0, -100.0)) < 1e-3);
     }
 
     #[test]

@@ -8,17 +8,20 @@
 //! one. Lane estimates move nothing: in a turn they swing across whole
 //! blocks.
 //!
-//! A recording tests the route it drives next too, so every wall stands
-//! before the car gets there. Live tests the path so far and the first
-//! metres of an engaged plan. Pure and tested natively.
+//! A recording tests its whole route ([`Driven`]) with the registration its
+//! map comes to rest at, each place as the car will pass it. So every wall
+//! stands before the car gets there, and nothing depends on which tile came
+//! first or where the replay started. Live tests the path so far and the
+//! first metres of an engaged plan. Pure and tested natively.
 use super::buildings_mesh::{Part, Plan};
 use crate::analysis::forecast::{current_forecast, samples};
 use crate::analysis::open_road::{agreed, TRUSTED};
+use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{drive_poses, pose_at, with_poses, PoseSample, Poses};
-use crate::analysis::route::Pose;
+use crate::analysis::route::{local_position, Pose};
 use crate::analysis::velocity::velocity;
 use crate::log::{Log, Track};
-use crate::scenery::TileId;
+use crate::scenery::{snap::Nudge, TileId};
 use glam::Vec2;
 use std::collections::BTreeMap;
 
@@ -39,12 +42,12 @@ fn overhead(part: &Part) -> bool {
     part.min_height >= OVERHEAD || part.canopy()
 }
 
-/// The route tested behind and ahead of the car, metres.
-const ROUTE: f64 = 250.;
-/// Behind the car live, where the registration still moves.
+/// Tested behind the car live, where the registration still moves, metres.
 const TRAIL: f64 = 40.;
-/// Registration shift that tests the route again, metres.
+/// Registration shift that tests the route again, metres: live, and in a
+/// recording that only has GPS, whose map keeps moving to the streets.
 const DRIFT: f64 = 0.15;
+const LOOSE: f64 = 0.5;
 /// Traffic is measured well this near, metres.
 const TRAFFIC: f32 = 30.;
 /// Slower vehicles may be parked anywhere, km/h.
@@ -102,6 +105,14 @@ pub struct Disc {
     radius: f32,
 }
 
+impl Disc {
+    /// Where it lies on a tile, and square to the way it moves.
+    fn on(&self, to_local: &Affine2) -> (Vec2, Vec2) {
+        let at = |k: f64| Vec2::from(to_local.apply([self.at[0] + k * self.along[0], self.at[1] + k * self.along[1]]).map(|v| v as f32));
+        (at(0.), (at(1.) - at(0.)).normalize_or_zero().perp())
+    }
+}
+
 /// Moving vehicles near enough to trust, in the pose plane of `pose`. Parked
 /// ones stand in driveways and carports, and their noise would push a house
 /// a little further with every car.
@@ -136,16 +147,52 @@ fn to_plane(p: &PoseSample, x: f64, y: f64) -> [f64; 2] {
     [p.east + x * c - y * s, p.north + x * s + y * c]
 }
 
-/// The car's body between `from` and `to` metres driven, within the
-/// stretch without a gap around `time`. Returns how far it got.
-fn driven<P: Pose>(route: &[P], time: f64, from: f64, to: f64, mut visit: impl FnMut(Disc)) -> f64 {
+/// Where a recording's car passes, on the ground.
+#[derive(Default)]
+pub struct Driven {
+    /// The rear and front disc of its body, (lat, lon) radians.
+    bodies: Vec<[(f64, f64); 2]>,
+    /// What placed them: solution, correction by hand and poses. Without a
+    /// solution, what the map looked like.
+    solution: Option<(u64, Nudge, usize)>,
+    drawn: Option<GeoFrame>,
+    /// Changes with them.
+    pub version: u64,
+}
+
+impl Driven {
+    /// `at_rest` places the map around a pose, `drawn` around the car now:
+    /// GPS alone has one plane for the whole route.
+    pub fn follow(&mut self, log: &Log, solution: Option<(u64, Nudge)>, drawn: &GeoFrame, pose: &PoseSample, at_rest: impl Fn(&PoseSample) -> Option<GeoFrame>) {
+        let solution = solution.map(|(n, by_hand)| (n, by_hand, log.poses.len()));
+        let still = |old: &GeoFrame| [[0., 0.], [60., 0.], [0., 60.]].iter().all(|d| {
+            let [a, b] = [old, drawn].map(|g| g.ground(pose.east + d[0], pose.north + d[1]));
+            let (e, n) = local_position(a, b);
+            e.hypot(n) < LOOSE
+        });
+        if self.version > 0 && self.solution == solution && (solution.is_some() || self.drawn.as_ref().is_some_and(still)) { return; }
+        (self.solution, self.drawn, self.version) = (solution, Some(*drawn), self.version + 1);
+        self.bodies.clear();
+        let mut last = f64::NEG_INFINITY;
+        let mut visit = |p: PoseSample| {
+            if p.meters - last < STEP && !p.gap || !p.heading.is_finite() { return; }
+            let Some(frame) = (if solution.is_some() { at_rest(&p) } else { Some(*drawn) }) else { return };
+            last = p.meters;
+            self.bodies.push([BODY[0], BODY[2]].map(|x| { let [e, n] = to_plane(&p, x, 0.); frame.ground(e, n) }));
+        };
+        with_poses!(drive_poses(&log.poses, &log.route), r => r.iter().for_each(|p| visit(PoseSample::of(p))));
+    }
+}
+
+/// The car's body from `from` metres driven up to `time`, since the last
+/// gap. Returns how far it got.
+fn driven<P: Pose>(route: &[P], time: f64, from: f64, mut visit: impl FnMut(Disc)) -> f64 {
     let here = route.partition_point(|p| p.time() <= time).saturating_sub(1);
     let mut i = route.partition_point(|p| p.meters() < from).min(route.len());
     if let Some(gap) = (i..=here).rev().find(|&k| route[k].gap()) { i = gap; }
     let mut last = f64::NEG_INFINITY;
     let mut end = from;
-    for (k, p) in route.iter().enumerate().skip(i) {
-        if p.meters() > to || k > here && p.gap() { break; }
+    for p in route.iter().take(here + 1).skip(i) {
         end = p.meters();
         if end - last < STEP || !p.heading().is_finite() { continue; }
         last = end;
@@ -193,6 +240,8 @@ fn aside(plan: &Plan, id: u32, p: Vec2, across: Vec2, radius: f32) -> Option<f32
 struct Stand {
     shift: Vec2,
     gone: bool,
+    /// Gone for the open road under it, whatever drove there.
+    open: bool,
     /// Drawn now, on the way there. `faded` is 1 when gone.
     shown: Vec2,
     faded: f32,
@@ -203,13 +252,21 @@ struct Stand {
     votes: u8,
 }
 
+impl Stand {
+    fn away(&self) -> bool {
+        self.gone || self.open
+    }
+}
+
 /// The parts of a tile that give way. All others stand as mapped.
 #[derive(Clone, Debug, Default)]
 pub struct TileFit {
     stands: BTreeMap<u32, Stand>,
-    /// Pose plane → tile metres of the last test, and the metres driven
-    /// it reached.
+    /// Live: pose plane → tile metres of the last test, and the metres
+    /// driven it reached.
     tested: Option<(Affine2, f64)>,
+    /// The [`Driven::version`] a recording was tested with.
+    version: u64,
     /// What is drawn changed. The owner clears it after uploading.
     pub changed: bool,
     pub fading: bool,
@@ -220,21 +277,23 @@ pub struct TileFit {
 impl TileFit {
     /// Tested against the route at least once.
     pub fn settled(&self) -> bool {
-        self.tested.is_some()
+        self.tested.is_some() || self.version > 0
     }
 
     /// Where the outline of `part` stands at ground level, in tile metres.
     pub fn outline(&self, plan: &Plan, part: u32) -> Option<impl Iterator<Item = [f32; 2]> + '_> {
         let (stand, base) = (self.stands.get(&part), &plan.parts[part as usize]);
-        if overhead(base) || stand.is_some_and(|s| s.gone) { return None; }
+        if overhead(base) || stand.is_some_and(Stand::away) { return None; }
         let shift = stand.map_or(Vec2::ZERO, |s| s.shift);
         let ring: Vec<_> = plan.points[plan.rings[base.rings.start].clone()].to_vec();
         Some(ring.into_iter().map(move |[e, n]| [e + shift.x, n + shift.y]))
     }
 
-    /// After a seek: every wall as mapped, until tested again.
+    /// After a seek. What a recording's route says holds at any time.
     pub fn restart(&mut self) {
-        *self = Self { changed: true, ..Self::default() };
+        if self.version == 0 { self.stands.clear(); self.tested = None; }
+        self.stands.values_mut().for_each(|s| (s.open, s.votes) = (false, 0));
+        (self.changed, self.eased) = (true, false);
     }
 
     /// Metres driven start over in a new live window. The walls stay.
@@ -242,25 +301,48 @@ impl TileFit {
         if let Some((_, reached)) = &mut self.tested { *reached = f64::NAN; }
     }
 
-    /// Moves walls off the driven route: `poses` live, all of the
-    /// recording otherwise. A gap in the poses starts a new stretch.
-    pub fn follow(&mut self, plan: &Plan, to_local: &Affine2, log: &Log, poses: Poses<'_>, pose: &PoseSample, live: bool) {
+    /// Moves a recording's walls off its whole route. A new solution starts
+    /// over, but what the road looked like stays unless `cut`. By GPS alone
+    /// the map moves all the time, so there everything stays.
+    pub fn settle(&mut self, plan: &Plan, route: &Driven, cut: bool) {
+        if self.version == route.version { return; }
+        self.version = route.version;
+        for s in self.stands.values_mut() {
+            if cut || route.solution.is_some() { (s.shift, s.gone) = (Vec2::ZERO, false); }
+            if cut { (s.open, s.votes) = (false, 0); }
+        }
+        let centre = plan.tile.center();
+        // Most of a long drive runs elsewhere. Outlines may cross the edge.
+        let (corner, margin) = (plan.tile.lat_lon(0., 0.), 1.2);
+        let half = [(corner.0 - centre.0).abs() * margin, (corner.1 - centre.1).abs() * margin];
+        let here = |p: (f64, f64)| (p.0 - centre.0).abs() < half[0] && (p.1 - centre.1).abs() < half[1];
+        for body in route.bodies.iter().filter(|b| here(b[0])) {
+            let [rear, front] = body.map(|p| { let (e, n) = local_position(centre, p); Vec2::new(e as f32, n as f32) });
+            let across = (front - rear).normalize_or_zero().perp();
+            for x in BODY { self.drive(plan, rear.lerp(front, (x / BODY[2]) as f32), across); }
+        }
+    }
+
+    /// Moves walls off the way driven so far, live. A gap in the poses
+    /// starts a new stretch.
+    pub fn follow(&mut self, plan: &Plan, to_local: &Affine2, poses: Poses<'_>, pose: &PoseSample) {
         let car = [pose.east, pose.north];
         let moved = |basis: &Affine2| [[0., 0.], [60., 0.], [0., 60.]].iter().any(|d| {
             let p = [car[0] + d[0], car[1] + d[1]];
             let (a, b) = (basis.apply(p), to_local.apply(p));
             (a[0] - b[0]).hypot(a[1] - b[1]) > DRIFT
         });
-        let (behind, ahead) = if live { (TRAIL, 0.) } else { (ROUTE, ROUTE) };
         let old = self.tested.filter(|(basis, _)| !moved(basis));
-        let from = old.map(|t| t.1).filter(|m| m.is_finite()).unwrap_or(pose.meters - behind);
-        let route = if live { poses } else { drive_poses(&log.poses, &log.route) };
-        let end = with_poses!(route, r => driven(r, pose.time, from, pose.meters + ahead, |disc| self.drive(plan, to_local, disc)));
+        let from = old.map(|t| t.1).filter(|m| m.is_finite()).unwrap_or(pose.meters - TRAIL);
+        let end = with_poses!(poses, r => driven(r, pose.time, from, |disc| {
+            let (p, across) = disc.on(to_local);
+            self.drive(plan, p, across);
+        }));
         self.tested = Some((old.map_or(*to_local, |t| t.0), end));
     }
 
-    fn drive(&mut self, plan: &Plan, to_local: &Affine2, disc: Disc) {
-        self.press(plan, to_local, disc, |stand, push| {
+    fn drive(&mut self, plan: &Plan, p: Vec2, across: Vec2) {
+        self.press(plan, p, across, HALF, |stand, push| {
             let to = stand.shift + push;
             // Further off, the map is wrong here and not just inexact.
             if to.length() > MOST { stand.gone = true; } else { stand.shift = to; }
@@ -270,8 +352,9 @@ impl TileFit {
     /// Traffic of a new packet, `dt` seconds after the one before. It may
     /// be off for a moment.
     pub fn traffic(&mut self, plan: &Plan, to_local: &Affine2, traffic: &[Disc], time: f64, dt: f64) {
-        for &disc in traffic {
-            self.press(plan, to_local, disc, |stand, push| {
+        for disc in traffic {
+            let (p, across) = disc.on(to_local);
+            self.press(plan, p, across, disc.radius, |stand, push| {
                 if stand.seen < time {
                     let since = if stand.seen > 0. { time - stand.seen } else { f64::INFINITY };
                     stand.against = if since > LAPSE { 0. } else { stand.against + dt };
@@ -289,8 +372,9 @@ impl TileFit {
 
     /// Plans change: they move a wall, but never take it away.
     pub fn plan(&mut self, plan: &Plan, to_local: &Affine2, ahead: &[Disc]) {
-        for &disc in ahead {
-            self.press(plan, to_local, disc, |stand, push| {
+        for disc in ahead {
+            let (p, across) = disc.on(to_local);
+            self.press(plan, p, across, disc.radius, |stand, push| {
                 let to = stand.shift + push;
                 if to.length() <= MOST { stand.shift = to; }
             });
@@ -311,7 +395,7 @@ impl TileFit {
         plan.near(car, TRUSTED, |id| if !near.contains(&id) { near.push(id); });
         for id in near {
             let part = &plan.parts[id as usize];
-            let mut votes = self.stands.get(&id).map_or(0, |s| if s.gone { u8::MAX } else { s.votes });
+            let mut votes = self.stands.get(&id).map_or(0, |s| if s.away() { u8::MAX } else { s.votes });
             if votes == u8::MAX || overhead(part) || plan.distance(id, car) > TRUSTED { continue; }
             let size = Vec2::from(part.max) - Vec2::from(part.min);
             let step = (size.x * size.y / POINTS).sqrt().max(0.75);
@@ -326,22 +410,19 @@ impl TileFit {
             }
             let found = all > 0 && clear as f32 > OPEN * all as f32;
             if !found && votes == 0 { continue; }
-            let gone = agreed(&mut votes, found) || certain && found;
+            let open = agreed(&mut votes, found) || certain && found;
             let stand = self.stands.entry(id).or_default();
-            (stand.votes, stand.gone) = (votes, gone);
+            (stand.votes, stand.open) = (votes, open);
         }
     }
 
-    fn press(&mut self, plan: &Plan, to_local: &Affine2, disc: Disc, mut push: impl FnMut(&mut Stand, Vec2)) {
-        let p = to_local.apply(disc.at).map(|v| v as f32);
-        let q = to_local.apply([disc.at[0] + disc.along[0], disc.at[1] + disc.along[1]]).map(|v| v as f32);
-        let (p, across) = (Vec2::from(p), (Vec2::from(q) - Vec2::from(p)).normalize_or_zero().perp());
-        let radius = disc.radius + GAP;
+    fn press(&mut self, plan: &Plan, p: Vec2, across: Vec2, radius: f32, mut push: impl FnMut(&mut Stand, Vec2)) {
+        let radius = radius + GAP;
         let mut near = vec![];
         plan.near(p.to_array(), radius + MOST, |id| if !near.contains(&id) { near.push(id); });
         for id in near.into_iter().filter(|&id| !overhead(&plan.parts[id as usize])) {
             let old = self.stands.get(&id).copied().unwrap_or_default();
-            if old.gone { continue; }
+            if old.away() { continue; }
             // Rounding: a wall that just moved clears the disc.
             let Some(amount) = aside(plan, id, p - old.shift, across, radius).filter(|a| a.abs() > 0.01) else { continue };
             push(self.stands.entry(id).or_default(), across * amount);
@@ -358,7 +439,7 @@ impl TileFit {
             let before = (s.shown, s.faded);
             let left = s.shift - s.shown;
             s.shown = if left.length() < 0.02 { s.shift } else { s.shown + (left * k).clamp_length_max(most) };
-            s.faded = (s.faded + if s.gone { step } else { 0. }).min(1.);
+            s.faded = (s.faded + if s.away() { step } else { -step }).clamp(0., 1.);
             self.changed |= before != (s.shown, s.faded);
             self.fading |= s.faded > 0. && s.faded < 1.;
         }
@@ -377,7 +458,7 @@ impl TileFit {
     /// Metres each wall gave way, infinite for those gone.
     #[cfg(test)]
     pub fn moved(&self) -> impl Iterator<Item = f64> + '_ {
-        self.stands.values().filter(|s| s.gone || s.shift != Vec2::ZERO).map(|s| if s.gone { f64::INFINITY } else { s.shift.length().into() })
+        self.stands.values().filter(|s| s.away() || s.shift != Vec2::ZERO).map(|s| if s.away() { f64::INFINITY } else { s.shift.length().into() })
     }
 
     pub fn shifted(&self) -> bool {
@@ -467,14 +548,14 @@ mod tests {
         Affine2::from_points([0., north], [1., north], [0., 1. + north])
     }
 
-    fn followed(fit: &mut TileFit, plan: &Plan, at: &Affine2, log: &Log, time: f64, live: bool) {
+    fn followed(fit: &mut TileFit, plan: &Plan, at: &Affine2, log: &Log, time: f64) {
         let pose = pose_at(&log.poses, time).unwrap();
-        fit.follow(plan, at, log, Poses::Local(crate::analysis::pose::through(&log.poses, time)), &pose, live);
+        fit.follow(plan, at, Poses::Local(crate::analysis::pose::through(&log.poses, time)), &pose);
     }
 
     /// Where each part stands: metres north, NaN when gone.
     fn north(fit: &TileFit, parts: usize) -> Vec<f32> {
-        (0..parts as u32).map(|i| fit.stands.get(&i).map_or(0., |s| if s.gone { f32::NAN } else { s.shift.y })).collect()
+        (0..parts as u32).map(|i| fit.stands.get(&i).map_or(0., |s| if s.away() { f32::NAN } else { s.shift.y })).collect()
     }
 
     #[test]
@@ -490,7 +571,7 @@ mod tests {
         drive(&mut log, 10);
         let mut fit = TileFit::default();
         for i in 0..=100 {
-            followed(&mut fit, &plan, &off(0.), &log, f64::from(i) * 0.1, true);
+            followed(&mut fit, &plan, &off(0.), &log, f64::from(i) * 0.1);
             if i == 0 { fit.ease(None); }
         }
         let at = north(&fit, 5);
@@ -509,25 +590,94 @@ mod tests {
         assert_eq!((texels[10], &texels[12..16]), (0, &STANDING[..]));
     }
 
-    #[test]
-    fn a_recording_settles_its_walls_before_the_car_is_there_and_a_seek_agrees() {
-        let plan = plan(&[([200., 0.], [240., 9.], 0.), ([150., 2.6], [160., 9.], 0.), ([420., -1.], [430., 9.], 0.)]);
+    /// A paused replay at `time` of a drive east along a street that crosses
+    /// from [`TILE`] into the next, with GPS 5 m too far north and local
+    /// poses that bend 5 m aside. Only the next tile maps the street. Each
+    /// arrives some seconds after the seek. Returns where the houses of
+    /// both stand, and how far north of the truth the map is drawn.
+    fn loaded(arrival: [f64; 2], time: f64) -> ([Vec<f32>; 2], f64) {
+        use crate::analysis::route::{add_fix, geographic};
+        use crate::scenery::{snap::{Clock, Observation}, street::Line, Scenery};
+        let east = TileId { x: TILE.x + 1, ..TILE };
+        // The street runs along north = 0 of the first tile.
+        let ground = |e: f64, n: f64| geographic(TILE.center(), 550. + e, n);
         let mut log = Log::default();
-        drive(&mut log, 60);
-        let mut playing = TileFit::default();
-        for i in 0..=350 {
-            let time = f64::from(i) * 0.1;
-            followed(&mut playing, &plan, &off(0.), &log, time, false);
-            let at = north(&playing, 3);
-            assert!((at[0] - 1.3).abs() < 0.02 && at[1] == 0., "{time}: {at:?}");
-            let mut sought = TileFit::default();
-            followed(&mut sought, &plan, &off(0.), &log, time, false);
-            assert_eq!(north(&sought, 3), at);
+        for i in 0..=600 {
+            let (e, bend) = (i as f32, 2.8e-5);
+            add_pose(&mut log.poses, f64::from(i) * 0.1, 0, e, 0.5 * bend * e * e, bend * e);
+            let (lat, lon) = ground(f64::from(i), 5.);
+            add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
         }
-        // Live doesn't know.
-        let mut live = TileFit::default();
-        followed(&mut live, &plan, &off(0.), &log, 10., true);
-        assert_eq!(north(&live, 3), [0.; 3]);
+        let tiles = [(TILE, 550.), (east, 550. - local_position(TILE.center(), east.center()).0)].map(|(id, from)| {
+            let from = from as f32;
+            // Beside the street and over it by a metre in the first tile,
+            // beside it and right across it in the next.
+            let houses = [([40., 2.], [60., 12.], 0.), ([90., 0.3], [110., 12.], 0.), ([450., 2.], [470., 12.], 0.), ([500., -9.], [510., 9.], 0.)];
+            let houses = houses.map(|(a, b, h): ([f32; 2], [f32; 2], f32)| ([from + a[0], a[1]], [from + b[0], b[1]], h));
+            let mut plan = plan(&houses);
+            plan.tile = id;
+            let at = |e: usize| Vec2::new(from + e as f32, 0.);
+            (id, plan, (0..if id == TILE { 0 } else { 60 }).map(|i| Line { ends: [at(i * 10), at(i * 10 + 10)], oneway: false, raised: false, residential: false }).collect::<Vec<_>>())
+        });
+        let pose = pose_at(&log.poses, time).unwrap();
+        let poses = Poses::Local(crate::analysis::pose::through(&log.poses, time));
+        let (mut scenery, mut driven, mut fits) = (Scenery::offline(), Driven::default(), [TileFit::default(), TileFit::default()]);
+        for i in 0..500 {
+            let now = f64::from(i) * 0.04;
+            scenery.look_ahead(&log, time);
+            scenery.begin_replay(time, now * 1000., true);
+            let geo = scenery.geo(&log.route, poses, Some(&pose), time).unwrap();
+            for (_, (id, _, lines)) in arrival.iter().zip(&tiles).filter(|(t, _)| now >= **t) { scenery.survey(*id, lines, &log, |_| Some([[-0.1, 0.1]; 2])); }
+            scenery.settle(&log.route, &pose, time, None);
+            driven.follow(&log, Some((scenery.solutions(), Nudge::default())), &geo, &pose, |p| scenery.at_rest(&log.route, p));
+            for (k, fit) in fits.iter_mut().enumerate().filter(|(k, _)| now >= arrival[*k]) { fit.settle(&tiles[k].1, &driven, true); }
+            scenery.step_snap(time, now * 1000., 1., Observation::measured(None, scenery.road), Clock::Replay);
+        }
+        let geo = scenery.geo(&log.route, poses, Some(&pose), time).unwrap();
+        let shown = local_position(TILE.center(), geo.ground(pose.east, pose.north));
+        (fits.map(|f| north(&f, 2)), shown.1)
+    }
+
+    #[test]
+    fn a_paused_recording_ends_alike_whatever_order_its_tiles_arrive_in() {
+        for time in [5., 45.] {
+            let (at_once, shown) = loaded([0., 0.], time);
+            assert!(shown.abs() < 0.5, "{time}: drawn {shown} m off");
+            let [near, far] = &at_once;
+            assert!(near[0] == 0. && (near[1] - 1.).abs() < 0.3 && far[0] == 0. && far[1].is_nan(), "{at_once:?}");
+            // Long after the map may still glide into place, too.
+            for arrival in [[0., 2.], [2., 0.], [0., 12.], [12., 0.], [12., 12.]] {
+                let (stands, drawn) = loaded(arrival, time);
+                assert!((drawn - shown).abs() < 0.01, "{time} {arrival:?}: drawn {:.2} m elsewhere", drawn - shown);
+                let alike = |a: &f32, b: &f32| (a - b).abs() < 1e-3 || a.is_nan() && b.is_nan();
+                assert!(stands.iter().flatten().zip(at_once.iter().flatten()).all(|(a, b)| alike(a, b)), "{time} {arrival:?}: {stands:?} {at_once:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn by_gps_alone_a_playing_recording_keeps_what_it_learned() {
+        use crate::analysis::route::{add_fix, geographic};
+        let plan = plan(&[([20., 0.3], [30., 15.], 0.)]);
+        let mut log = Log::default();
+        for i in 0..=100 {
+            let (lat, lon) = geographic(TILE.center(), f64::from(i), 0.);
+            add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
+        }
+        let pose = PoseSample::of(&log.route[50]);
+        let geo = crate::scenery::Scenery::offline().geo(&log.route, Poses::Gps(&log.route), Some(&pose), 5.).unwrap();
+        let (mut fit, mut driven) = (TileFit::default(), Driven::default());
+        let mut stand = |right: f64, cut: bool| {
+            driven.follow(&log, None, &geo.corrected(right, 0., 0.), &pose, |_| None);
+            fit.settle(&plan, &driven, cut);
+            north(&fit, 1)[0]
+        };
+        let first = stand(0., false);
+        assert!((first - 1.).abs() < 0.05, "{first}");
+        // The map moves left of the car, so the car drives further right.
+        assert_eq!(stand(-0.3, false), first);
+        assert_eq!(stand(-1., false), first);
+        assert_eq!(stand(-1.6, true), 0.);
     }
 
     #[test]
@@ -537,14 +687,14 @@ mod tests {
         drive(&mut log, 5);
         let mut fit = TileFit::default();
         // The first registration has the road 2 m further north.
-        followed(&mut fit, &plan, &off(2.), &log, 4., true);
+        followed(&mut fit, &plan, &off(2.), &log, 4.);
         let moved = north(&fit, 1)[0];
         assert!((moved - 1.3).abs() < 0.02);
-        followed(&mut fit, &plan, &off(0.), &log, 4.2, true);
+        followed(&mut fit, &plan, &off(0.), &log, 4.2);
         fit.renew();
-        followed(&mut fit, &plan, &off(0.), &log, 4.4, true);
+        followed(&mut fit, &plan, &off(0.), &log, 4.4);
         assert_eq!(north(&fit, 1), [moved]);
-        followed(&mut fit, &plan, &off(2.5), &log, 4.6, true);
+        followed(&mut fit, &plan, &off(2.5), &log, 4.6);
         assert!((north(&fit, 1)[0] - 1.8).abs() < 0.02);
     }
 
@@ -555,7 +705,7 @@ mod tests {
         drive(&mut log, 5);
         log.poses[40].gap = true;
         let mut fit = TileFit::default();
-        followed(&mut fit, &plan, &off(0.), &log, 5., true);
+        followed(&mut fit, &plan, &off(0.), &log, 5.);
         assert_eq!(north(&fit, 1), [0.]);
     }
 
@@ -599,7 +749,7 @@ mod tests {
         log.lanes.packets.stage(crate::log::Lane { ego: true, start: 0, len: [2; 3], styles: [4, 6] }).unwrap();
         log.lanes.packets.commit(1., ());
         let mut fit = TileFit::default();
-        followed(&mut fit, &plan, &off(0.), &log, 1., true);
+        followed(&mut fit, &plan, &off(0.), &log, 1.);
         assert!(fit.stands.is_empty());
     }
 

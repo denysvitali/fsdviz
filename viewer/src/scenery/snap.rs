@@ -703,6 +703,9 @@ impl Snap {
             Clock::Wall => dt,
             Clock::Replay => self.at.map_or(0., |(t, _)| (time - t).abs().min(0.5)),
         };
+        // A tile that comes late in a paused replay moves the solution too.
+        // Replay time stands still, so the map would keep the old place.
+        let paused = self.solved && elapsed == 0. && clock == Clock::Replay;
         // A late tile can supply the first fix mid-turn. Once the
         // playhead has advanced, even that fix must ease in.
         if elapsed > 0. {
@@ -732,6 +735,7 @@ impl Snap {
                 let ease = if self.solved { REFINE } else { 1.2 };
                 let approach = |delta: f64, speed: f64| match (clock, self.motion) {
                     (Clock::Wall, _) => delta * k,
+                    _ if paused => delta * if matches!(self.motion, Motion::Acquiring | Motion::Preparing(_)) { 1. } else { k },
                     (Clock::Replay, Motion::Acquiring | Motion::Preparing(_)) => delta,
                     (Clock::Replay, Motion::Gliding(_)) => delta * k,
                     (Clock::Replay, Motion::Following) => {
@@ -753,7 +757,7 @@ impl Snap {
             }
             Tracking::Gap | Tracking::Held(_) | Tracking::Candidate(..) => {
                 self.confidence *= (-dt / FADE).exp();
-                let hold = (-elapsed / HOLD).exp();
+                let hold = if paused { (-dt / SETTLE).exp() } else { (-elapsed / HOLD).exp() };
                 self.right *= hold;
                 self.forward *= hold;
                 self.yaw *= hold;

@@ -237,6 +237,13 @@ impl Scenery {
         self.drive.as_ref()?.at(route, pose, pose.time)
     }
 
+    /// The same with the manual correction: where a recording's map comes to
+    /// rest, whatever still eases there.
+    pub fn at_rest(&self, route: &[Fix], pose: &PoseSample) -> Option<GeoFrame> {
+        let n = nudge();
+        Some(self.placed(route, pose)?.corrected(n.right, n.forward, n.yaw))
+    }
+
     pub fn solutions(&self) -> u64 {
         self.solutions
     }

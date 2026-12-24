@@ -8,7 +8,7 @@
 //! prefers, are read from `overture-z-x-y.pbf` if present. Prints no
 //! coordinates.
 use super::aerial::{street_widths, RoadMask};
-use super::buildings_fit::{traffic, Affine2, TileFit};
+use super::buildings_fit::{traffic, Affine2, Driven, TileFit};
 use super::buildings_mesh::Plan;
 use super::lane_road::vehicle;
 use crate::analysis::geo::GeoFrame;
@@ -113,6 +113,7 @@ fn registration_replay() {
     // Seen, in a building: moving traffic, then the car itself.
     let mut walls = [[0; 2]; 2];
     let mut fits = vec![TileFit::default(); tiles.len()];
+    let mut driven = Driven::default();
     let mut packet = None;
     let mut last: Option<(GeoFrame, PoseSample, [[f64; 2]; 3])> = None;
     let mut trace = String::new();
@@ -146,6 +147,7 @@ fn registration_replay() {
             packet = Some(i);
             (traffic(&log, &pose, log.tracks.items(i), time), log.tracks.time(i), since)
         }).filter(|_| live);
+        if !live { driven.follow(&log, scenery.at_rest(route, &pose).map(|_| (scenery.solutions(), Default::default())), &geo, &pose, |p| scenery.at_rest(route, p)); }
         for (fit, (id, plan)) in fits.iter_mut().zip(&tiles) {
             let model = geo.enu_to_scene(id.center());
             let at = |e: f32, n: f32| {
@@ -153,7 +155,7 @@ fn registration_replay() {
                 ground(&pose, p.x.into(), p.z.into())
             };
             let Some(to_local) = Affine2::from_points(at(0., 0.), at(1., 0.), at(0., 1.)).inverse() else { continue };
-            fit.follow(plan, &to_local, &log, poses, &pose, live);
+            if live { fit.follow(plan, &to_local, poses, &pose); } else { fit.settle(plan, &driven, false); }
             if let Some((vehicles, time, since)) = &vehicles { fit.traffic(plan, &to_local, vehicles, *time, *since); }
         }
         let snap = scenery.snap();

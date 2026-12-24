@@ -68,6 +68,14 @@ struct Road {
     ours: bool,
 }
 
+impl Road {
+    fn nearest(&self, at: DVec2) -> DVec2 {
+        let [a, b] = self.ends;
+        let d = b - a;
+        a + d * ((at - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Knot {
     time: f64,
@@ -76,7 +84,9 @@ struct Knot {
     /// The solution: the car in the ground plane, and the rotation from
     /// the pose plane to it.
     at: DVec3,
-    start: f64,
+    /// The same by GPS alone. Solving starts here, so the order in which
+    /// tiles arrive makes no difference.
+    start: DVec3,
     /// Fixes nearest this knot, summed as (fix, pose offset from here).
     fixes: (f64, DVec2, DVec2),
     roads: Vec<Road>,
@@ -166,22 +176,22 @@ impl Drive {
             });
             let Some((lo, hi)) = bounds else { continue };
             for k in &mut s.knots {
-                let at = k.at.truncate();
+                let at = k.start.truncate();
                 if at.cmplt(lo - REACH).any() || at.cmpgt(hi + REACH).any() {
                     continue;
                 }
                 let matched = edge(k.time).map(|e| Matched::new(e, |p| DVec2::from(local_position(s.origin, (p.lat, p.lon)))));
                 let near = roads.iter().filter_map(|r| {
-                    let [a, b] = r.ends;
-                    let d = b - a;
-                    let p = a + d * ((at - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
+                    let p = r.nearest(at);
                     (p.distance_squared(at) < REACH * REACH)
-                        .then(|| Road { ours: matched.as_ref().is_some_and(|m| m.is(p, d, r.raised)), ..*r })
+                        .then(|| Road { ours: matched.as_ref().is_some_and(|m| m.is(p, r.ends[1] - r.ends[0], r.raised)), ..*r })
                 });
-                let room = MAX_ROADS - k.roads.len();
                 let before = k.roads.len();
-                k.roads.extend(near.take(room));
+                k.roads.extend(near);
                 if k.roads.len() > before {
+                    let order = |r: &Road| [r.nearest(at).distance_squared(at), r.ends[0].x, r.ends[0].y, r.ends[1].x, r.ends[1].y];
+                    k.roads.sort_by(|a, b| order(a).partial_cmp(&order(b)).unwrap_or(std::cmp::Ordering::Equal));
+                    k.roads.truncate(MAX_ROADS);
                     k.lanes = k.lanes.or_else(|| lanes(k.time));
                     self.stale = true;
                 }
@@ -250,7 +260,7 @@ impl Segment {
                     time: p.time,
                     pose: DVec3::new(p.east, p.north, p.heading),
                     at: DVec3::ZERO,
-                    start: 0.,
+                    start: DVec3::ZERO,
                     fixes: (0., DVec2::ZERO, DVec2::ZERO),
                     roads: vec![],
                     lanes: None,
@@ -302,13 +312,14 @@ impl Segment {
                 }
                 for k in &mut knots[start..] {
                     let at = turned(k.pose.truncate() - DVec2::from(f.t), -f.theta) * scale;
-                    (k.at, k.start) = (at.extend(-f.theta), -f.theta);
+                    k.start = at.extend(-f.theta);
+                    k.at = k.start;
                 }
             }
         }
         let found = found?;
         // Nothing before the first stretch that fits.
-        if knots[0].at == DVec3::ZERO && knots[0].start == 0. {
+        if knots[0].start == DVec3::ZERO {
             return None;
         }
         Some(Segment {
@@ -346,6 +357,7 @@ impl Segment {
     }
 
     fn solve(&mut self) {
+        self.knots.iter_mut().for_each(|k| k.at = k.start);
         let n = self.knots.len();
         for round in 0..ROUNDS {
             let mut diagonal = vec![DMat3::ZERO; n];
@@ -356,7 +368,7 @@ impl Segment {
                 let at = k.at.truncate();
                 let start = START.powi(-2);
                 diagonal[i].z_axis.z += start;
-                right[i].z -= start * angle(k.at.z - k.start);
+                right[i].z -= start * angle(k.at.z - k.start.z);
                 if k.fixes.0 > 0. {
                     let e = at + self.step(k, k.fixes.2) - k.fixes.1;
                     let w = GPS.powi(-2) / (1. + e.length_squared() / GPS_SCALE.powi(2));
@@ -580,6 +592,32 @@ mod tests {
         };
         assert!(solve(None).iter().all(|&m| m > 3.), "{:?}", solve(None));
         assert!(solve(Some(&bridge)).iter().all(|&m| m < 0.7), "{:?}", solve(Some(&bridge)));
+    }
+
+    #[test]
+    fn the_order_of_the_tiles_makes_no_difference() {
+        let (poses, mut route) = drive(60., 0.5);
+        for f in &mut route {
+            (f.lat, f.lon) = geographic((f.lat, f.lon), 3. * truth(f.time).2.sin(), -3. * truth(f.time).2.cos());
+        }
+        // Next door a parallel street lies where GPS puts the car.
+        let next = TileId { x: tile().x + 1, ..tile() };
+        let by = local_position(next.center(), tile().center());
+        let by = Vec2::new(by.0 as f32, by.1 as f32);
+        let rival = road(3.5, 10..50).into_iter().map(|l| Line { ends: l.ends.map(|p| p + by), ..l }).collect::<Vec<_>>();
+        let tiles = [(tile(), road(-1.8, 15..45)), (next, rival)];
+        let solved = |order: [usize; 2]| {
+            let mut d = Drive::new(&route, &poses);
+            for k in order {
+                d.survey(tiles[k].0, &tiles[k].1, |_| Some([[-1.9, -1.7], [-0.1, 0.1]]), |_| None);
+                d.solve();
+            }
+            [5., 20., 30., 40., 55.].map(|t| frame(&d, &poses, &route, t).car())
+        };
+        for (a, b) in solved([0, 1]).into_iter().zip(solved([1, 0])) {
+            let (e, n) = local_position(a, b);
+            assert!(e.hypot(n) < 1e-6, "{e} {n}");
+        }
     }
 
     #[test]

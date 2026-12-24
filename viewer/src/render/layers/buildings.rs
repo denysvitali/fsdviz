@@ -9,11 +9,12 @@
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
 use super::{aerial, bridges::{Look, Overpasses}};
-use super::buildings_fit::{self, Affine2, CoverLink, TileFit};
+use super::buildings_fit::{self, Affine2, CoverLink, Driven, TileFit};
 use super::buildings_gpu::BuildingsPainter;
 use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
 use super::env_gpu::Kit;
 use super::env_mesh::to_world;
+use crate::analysis::geo::GeoFrame;
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::analysis::open_road::OpenRoad;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -378,6 +379,8 @@ pub struct RealBuildings {
     /// recording's pavement last looked at.
     open: OpenRoad,
     laid: Option<Rc<Vec<u8>>>,
+    /// A recording's whole route on the map.
+    driven: Driven,
     overpasses: Overpasses,
     residency: Residency,
     /// The resident chunks are the 3D map's.
@@ -408,7 +411,7 @@ impl RealBuildings {
     // Use the uncorrected frame, like the imagery matcher. The map also
     // matches divided roads and those outside towns: it has no photo to
     // hide a carriageway beside our lanes.
-    fn street(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame, held: f64, mapped: bool, path: &OnceCell<Vec<[f32; 2]>>) -> Option<street::Street> {
+    fn street(&self, geo: GeoFrame, f: &Frame, held: f64, mapped: bool, path: &OnceCell<Vec<[f32; 2]>>) -> Option<street::Street> {
         if !mapped && !self.urban(geo, f) {
             return None;
         }
@@ -425,7 +428,7 @@ impl RealBuildings {
     }
 
     /// Roadside buildings signal an urban street, where the kerb is meaningful.
-    fn urban(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame) -> bool {
+    fn urban(&self, geo: GeoFrame, f: &Frame) -> bool {
         f.log.speed.sample(f.time).is_some_and(|&v| v < 75.) && self.tiles.iter().any(|t| {
             let Data::Planned(plan) = &t.data else { return false };
             let at = geo.corrected(0., 0., 0.).enu_to_scene(t.id.center()).inverse().transform_point3(glam::Vec3::ZERO);
@@ -435,7 +438,7 @@ impl RealBuildings {
         })
     }
 
-    fn departure(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame) -> Option<crate::scenery::snap::Estimate> {
+    fn departure(&self, geo: GeoFrame, f: &Frame) -> Option<crate::scenery::snap::Estimate> {
         if !f.live_edge || !f.engaged || !(10. ..18.).contains(f.log.speed.sample(f.time)?)
             || manoeuvring(f.log, f.time) == 0. || !self.urban(geo, f) {
             return None;
@@ -449,7 +452,7 @@ impl RealBuildings {
         self.survey(geo, f, false, true).departure(lanes.lines(lane), plan)
     }
 
-    fn survey(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame, mapped: bool, single_lane: bool) -> street::Survey {
+    fn survey(&self, geo: GeoFrame, f: &Frame, mapped: bool, single_lane: bool) -> street::Survey {
         let raw = geo.corrected(0., 0., 0.);
         let mut survey = street::Survey::on(f.log.map_edge(f.time), &raw);
         for t in &self.tiles {
@@ -556,11 +559,10 @@ impl SceneLayer for RealBuildings {
         if self.last == Some(signature) && !self.busy && !self.grove.borrow().news {
             return;
         }
-        // Walls that gave way while the map glided into place, or before a
-        // seek, start over once.
+        // After a seek nothing is on its way, and the road looks new.
         let dt = self.eased.map(|t| f.time - t).filter(|dt| (0.0..=2.0).contains(dt));
         let sought = dt.is_none() && self.eased.is_some();
-        if sought || self.last.is_some_and(|s| s.acquiring && !signature.acquiring) {
+        if sought {
             self.tiles.iter_mut().for_each(|t| t.fit.restart());
             self.open.restart();
             (self.traffic, self.laid) = (None, None);
@@ -735,21 +737,36 @@ impl SceneLayer for RealBuildings {
             self.traffic = Some((i, time));
             (buildings_fit::traffic(f.log, &pose, f.tracks, f.time), time, since)
         });
-        let mut cover = Vec::new();
-        for t in &mut self.tiles {
-            let model = geo.enu_to_scene(t.id.center());
+        let route = &f.log.route;
+        let rest = if f.live_edge { None } else { r.scenery.at_rest(route, &pose) };
+        if !f.live_edge {
+            let solution = rest.map(|_| (r.scenery.solutions(), crate::scenery::nudge()));
+            let before = self.driven.version;
+            self.driven.follow(f.log, solution, &geo, &pose, |p| r.scenery.at_rest(route, p));
+            if self.driven.version != before && !f.playing {
+                self.open.restart();
+                self.laid = None;
+            }
+        }
+        let onto = |geo: &GeoFrame, id: TileId| {
+            let model = geo.enu_to_scene(id.center());
             let scene = |e: f64, n: f64| {
                 let s = model.transform_point3(glam::Vec3::new(e as f32, n as f32, 0.0));
                 let (we, wn) = to_world(&pose, f64::from(s.x), f64::from(s.z));
                 [we, wn]
             };
-            let to_local = Affine2::from_points(scene(0.0, 0.0), scene(1.0, 0.0), scene(0.0, 1.0)).inverse();
+            Affine2::from_points(scene(0.0, 0.0), scene(1.0, 0.0), scene(0.0, 1.0)).inverse()
+        };
+        let mut cover = Vec::new();
+        for t in &mut self.tiles {
+            let model = geo.enu_to_scene(t.id.center());
+            let to_local = onto(&geo, t.id);
             t.to_local = to_local;
             let Some(to_local) = to_local else { continue };
             match &t.data {
                 Data::Planned(plan) => {
                     cover.push((t.id, to_local, tile_bounds(t.id)));
-                    t.fit.follow(plan, &to_local, f.log, f.poses, &pose, f.live_edge);
+                    if f.live_edge { t.fit.follow(plan, &to_local, f.poses, &pose); } else { t.fit.settle(plan, &self.driven, !f.playing); }
                     t.fit.plan(plan, &to_local, &ahead);
                     if let Some((vehicles, time, since)) = &traffic {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
@@ -761,7 +778,8 @@ impl SceneLayer for RealBuildings {
             }
         }
         let mut look = |certain: bool, open: &dyn Fn([f64; 2]) -> Option<bool>| for t in &mut self.tiles {
-            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) { t.fit.under(plan, to_local, car, certain, open); }
+            let to_local = rest.map_or(t.to_local, |rest| onto(&rest, t.id));
+            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &to_local) { t.fit.under(plan, to_local, car, certain, open); }
         };
         match r.pavement.as_ref().filter(|p| p.settled).and_then(|p| Some((p.outline.as_ref()?, p.placement))) {
             Some((pixels, _)) if self.laid.as_ref().is_some_and(|old| Rc::ptr_eq(old, pixels)) => {}
