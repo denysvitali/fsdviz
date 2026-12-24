@@ -556,20 +556,32 @@ fn accumulate(src: &[u8], t: &Relative, w: f64, sum: &mut [f32], weights: &mut [
     let (across, down) = ((c * ONE).round() as i32, (-s * ONE).round() as i32);
     // The runs get too short to be worth it.
     let turned = (across - 65536).abs() + down.abs() > 16000;
-    // The texel of a cell and how far in it is. The steps' rounding can end a
-    // hair outside: clamp to the border.
+    // The steps' rounding can overshoot the scan. Beyond the final
+    // texel take the last pair with all the weight on its right end.
+    let coordinate = |value: i32, size: usize| {
+        let end = (size as i32 - 1) << 16;
+        if (0..end).contains(&value) {
+            ((value >> 16) as usize, value as u32 & 0xffff)
+        } else if value < 0 {
+            (0, 0)
+        } else {
+            (size - 2, 65536)
+        }
+    };
     let texel = |u: i32, v: i32| {
-        let (x, y) = (u.max(0) as u32, v.max(0) as u32);
-        let (col, row) = ((x >> 16).min(WIDTH as u32 - 2), (y >> 16).min(HEIGHT as u32 - 2));
-        ([col as usize, row as usize], [x - (col << 16), y - (row << 16)])
+        let (col, fx) = coordinate(u, WIDTH);
+        let (row, fy) = coordinate(v, HEIGHT);
+        ([col, row], [fx, fy])
     };
     let sample = |([col, row], at): ([usize; 2], [u32; 2])| {
-        let [fx, fy] = at.map(|v| (v >> 8).min(256));
+        let [fx, fy] = at.map(|v| (v >> 8) as i32);
         let k = row * WIDTH + col;
         let cells = &src[k..k + WIDTH + 2];
-        let [a, b, c, d] = [cells[0], cells[1], cells[WIDTH], cells[WIDTH + 1]].map(u32::from);
-        let (top, bottom) = (a * (256 - fx) + b * fx, c * (256 - fx) + d * fx);
-        (top * (256 - fy) + bottom * fy) as f32 / 65536.0
+        let [a, b, c, d] = [cells[0], cells[1], cells[WIDTH], cells[WIDTH + 1]].map(i32::from);
+        if (a | b | c | d) == 0 { return 0.; }
+        let top = a * 256 + (b - a) * fx;
+        let bottom = c * 256 + (d - c) * fx;
+        (top * 256 + (bottom - top) * fy) as f32 / 65536.0
     };
     for (i, (sum, weights)) in sum.chunks_exact_mut(WIDTH).zip(weights.chunks_exact_mut(WIDTH)).enumerate() {
         let (x, y) = (x0 + i as f64 * s, y0 + i as f64 * c);
@@ -782,6 +794,20 @@ pub(crate) mod tests {
         let mut out = vec![0; COUNT];
         avg.read(ch, log, tl, key, &mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn translated_scan_includes_the_last_texel_and_weights_empty_paint() {
+        let mut src = vec![0; COUNT];
+        src[COUNT - 1] = 255;
+        let shift = Relative { c: 1., s: 0., dx: 1. / SCALE, dz: 1. / SCALE };
+        let (mut sum, mut weights) = (vec![1.; COUNT], vec![2.; COUNT]);
+        accumulate(&src, &shift, 0.5, &mut sum, &mut weights);
+        for i in 0..COUNT {
+            let covered = i % WIDTH < WIDTH - 1 && i / WIDTH < HEIGHT - 1;
+            assert_eq!(weights[i], if covered { 2.5 } else { 2. });
+            assert_eq!(sum[i], if i == COUNT - WIDTH - 2 { 128.5 } else { 1. });
+        }
     }
 
     #[test]

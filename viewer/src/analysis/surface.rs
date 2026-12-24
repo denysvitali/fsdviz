@@ -58,32 +58,35 @@ fn divider(area: &[u8], i: usize, edge: f64) -> f64 {
 // Two chamfer sweeps approximate the distance (raster pixels) to the
 // nearest zero cell, without wrapping across rows.
 fn distance(d: &mut [f32]) {
-    let w = WIDTH;
-    for i in w..COUNT {
-        if d[i] == 0.0 {
-            continue;
+    // All entries start at 0 or 100. Their minima are finite, and taking
+    // the smaller diagonal first needs only one double-precision addition.
+    let lesser = |a: f32, b: f32| if a < b { a } else { b };
+    let step = |row: &mut [f32; WIDTH], other: &[f32; WIDTH], back: bool| {
+        // The three neighbours across the row boundary are independent
+        // of the horizontal sweep. Process them together for vectorisation.
+        let update = |at: &mut f32, straight: f32, diagonal: f32| {
+            *at = lesser(*at, lesser(straight + 1., (f64::from(diagonal) + 1.414) as f32));
+        };
+        update(&mut row[0], other[0], other[1]);
+        for x in 1..WIDTH - 1 {
+            update(&mut row[x], other[x], lesser(other[x - 1], other[x + 1]));
         }
-        let x = i % w;
-        let g = |k: usize| d[k] as f64;
-        let m = g(i)
-            .min(g(i - w) + 1.0)
-            .min(if x > 0 { g(i - 1) + 1.0 } else { 100.0 })
-            .min(if x > 0 { g(i - w - 1) + 1.414 } else { 100.0 })
-            .min(if x + 1 < w { g(i - w + 1) + 1.414 } else { 100.0 });
-        d[i] = m as f32;
+        update(&mut row[WIDTH - 1], other[WIDTH - 1], other[WIDTH - 2]);
+        let mut last = 100.;
+        for i in 0..WIDTH {
+            let x = if back { WIDTH - 1 - i } else { i };
+            if row[x] > last + 1. { row[x] = last + 1.; }
+            last = row[x];
+        }
+    };
+    let rows = d.as_chunks_mut::<WIDTH>().0;
+    for i in 1..HEIGHT {
+        let (before, after) = rows.split_at_mut(i);
+        step(&mut after[0], &before[i - 1], false);
     }
-    for i in (0..COUNT - w).rev() {
-        if d[i] == 0.0 {
-            continue;
-        }
-        let x = i % w;
-        let g = |k: usize| d[k] as f64;
-        let m = g(i)
-            .min(g(i + w) + 1.0)
-            .min(if x + 1 < w { g(i + 1) + 1.0 } else { 100.0 })
-            .min(if x + 1 < w { g(i + w + 1) + 1.414 } else { 100.0 })
-            .min(if x > 0 { g(i + w - 1) + 1.414 } else { 100.0 });
-        d[i] = m as f32;
+    for i in (1..HEIGHT).rev() {
+        let (before, after) = rows.split_at_mut(i);
+        step(&mut before[i - 1], &after[0], true);
     }
 }
 
@@ -382,6 +385,27 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_row_sweeps_match_all_four_neighbours_at_once() {
+        let mut grid = vec![100_f32; COUNT];
+        for i in [0, WIDTH + 1, COUNT / 2, COUNT - WIDTH - 1, COUNT - 1] { grid[i] = 0.; }
+        for y in 20..140 { grid[y * WIDTH + 27 + y / 3] = 0.; }
+        let mut reference = grid.clone();
+        for _ in 0..2 {
+            for i in WIDTH..COUNT {
+                let x = i % WIDTH;
+                let at = |k| f64::from(reference[k]);
+                let mut best = at(i).min(at(i - WIDTH) + 1.);
+                if x > 0 { best = best.min(at(i - 1) + 1.).min(at(i - WIDTH - 1) + 1.414); }
+                if x + 1 < WIDTH { best = best.min(at(i - WIDTH + 1) + 1.414); }
+                reference[i] = best as f32;
+            }
+            reference.reverse();
+        }
+        distance(&mut grid);
+        assert!(grid == reference);
+    }
 
     #[test]
     fn live_grid_matches_the_edges_and_height_of_the_recorded_surfaces() {
