@@ -11,8 +11,11 @@ const RINGS: usize = 4096;
 pub enum Surface {
     // Zones say how built up the land is, not what covers it.
     Residential, Campus, Commercial, Industrial,
-    Field, Meadow, Wood, Scrub, Grass, Cemetery, Sand, Rock, Wetland, Rail,
-    Asphalt, Paving, Pitch, Playground, Water,
+    // Verges and embankments: what is mapped on railway land covers it, and
+    // the ballast of its tracks covers everything.
+    Railway,
+    Field, Meadow, Wood, Scrub, Grass, Cemetery, Sand, Rock, Wetland,
+    Asphalt, Paving, Pitch, Playground, Water, Ballast,
 }
 
 impl Surface {
@@ -67,15 +70,15 @@ fn classify(layer: &[u8], class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Su
         (b"landuse", b"cemetery", _, _) => Cemetery,
         (b"landuse", b"pitch" | b"track" | b"stadium", _, _) => Pitch,
         (b"landuse", b"playground", _, _) => Playground,
-        (b"landuse", b"railway", _, _) => Rail,
+        (b"landuse", b"railway", _, _) => Railway,
         _ => return None,
     })
 }
 
 impl Areas {
-    /// Widen a paved centreline into one ring. Limit the mitre at sharp
-    /// bends so a hairpin never throws paving across the adjacent street.
-    fn path(&mut self, mut line: Vec<[f32; 2]>, half: f32) {
+    /// Widen a centreline into one ring. Limit the mitre at sharp bends so
+    /// a hairpin never throws paving across the adjacent street.
+    fn path(&mut self, mut line: Vec<[f32; 2]>, half: f32, surface: Surface) {
         line.dedup();
         let n = line.len();
         if n < 2 || self.rings.len() == RINGS || self.points.len() + 2 * n > POINTS { return; }
@@ -93,7 +96,32 @@ impl Areas {
         }
         let ring = self.rings.len();
         self.rings.push(start..self.points.len());
-        self.patches.push(Patch { rings: ring..ring + 1, surface: Surface::Paving });
+        self.patches.push(Patch { rings: ring..ring + 1, surface });
+    }
+
+    /// Railway tracks at ground level: the ends of each piece and half the
+    /// width of its ballast.
+    pub fn tracks(&self) -> impl Iterator<Item = (Vec2, Vec2, f32)> + '_ {
+        let ballast = self.patches.iter().filter(|p| p.surface == Surface::Ballast);
+        ballast.flat_map(|p| &self.rings[p.rings.clone()]).flat_map(|ring| {
+            // The two sides of the line, as `path` lays them out.
+            let ring = &self.points[ring.clone()];
+            let side = move |i: usize| (Vec2::from(ring[i]), Vec2::from(ring[ring.len() - 1 - i]));
+            (1..ring.len() / 2).map(move |i| {
+                let ((a, b), (c, d)) = (side(i - 1), side(i));
+                (a.midpoint(b), c.midpoint(d), a.distance(b) * 0.5)
+            })
+        })
+    }
+}
+
+/// Half the width of what is laid along a line, metres.
+fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<(f32, Surface)> {
+    match (class, sub, surface) {
+        (b"rail", b"rail" | b"narrow_gauge" | b"preserved", _) => Some((2.4, Surface::Ballast)),
+        (b"path", b"footway", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Some((1.15, Surface::Paving)),
+        (b"path", b"cycleway" | b"pedestrian", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Some((1.65, Surface::Paving)),
+        _ => None,
     }
 }
 
@@ -117,12 +145,8 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             });
             if raised || result.is_err() { continue; }
             if kind == 2 {
-                if class == b"path" && matches!(sub, b"footway" | b"cycleway" | b"pedestrian")
-                    && matches!(surface, b"paved" | b"asphalt" | b"concrete" | b"paving_stones")
-                    && paths.len() < RINGS
-                {
-                    let half = if sub == b"footway" { 1.15 } else { 1.65 };
-                    paths.push((geom, half / width_m.max(1.)));
+                if let Some((half, surface)) = laid(class, sub, surface).filter(|_| paths.len() < RINGS) {
+                    paths.push((geom, half / width_m.max(1.), surface));
                 }
                 continue;
             }
@@ -142,11 +166,13 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             out.patches.push(Patch { rings: start..out.rings.len(), surface });
         }
         // Spend only the space left over after decoding the mapped areas.
+        // Tracks are few, footways can be many.
         let mut remaining = ((POINTS - out.points.len()) / 2).min(8192);
-        for (geom, half) in paths {
+        paths.sort_by_key(|p| p.2 != Surface::Ballast);
+        for (geom, half, surface) in paths {
             if remaining < 2 || out.rings.len() == RINGS { break; }
             let _ = lines(geom, layer.scale, &mut remaining, |line| {
-                out.path(line, half);
+                out.path(line, half, surface);
                 Ok(())
             });
         }
@@ -177,13 +203,13 @@ mod tests {
     #[test]
     fn paved_paths_follow_the_bend_without_spikes_or_extra_vertices() {
         let mut area = Areas::default();
-        area.path(vec![[0., 0.], [10., 0.], [10., 0.], [10., 9.]], 1.);
+        area.path(vec![[0., 0.], [10., 0.], [10., 0.], [10., 9.]], 1., Surface::Paving);
         assert_eq!(area.points.len(), 6);
         assert_eq!([area.points[0], area.points[5]], [[0., 1.], [0., -1.]]);
         assert!(Vec2::from(area.points[1]).distance(Vec2::new(9., 1.)) < 1e-5);
-        area.path(vec![[0., 0.], [12., 0.], [0., 0.01]], 1.);
+        area.path(vec![[0., 0.], [12., 0.], [0., 0.01]], 1., Surface::Paving);
         assert!(Vec2::from(area.points[7]).distance(Vec2::new(12., 0.)) <= 2.001);
-        area.path(vec![[1., 1.]; 3], 1.);
+        area.path(vec![[1., 1.]; 3], 1., Surface::Paving);
         assert_eq!(area.rings.len(), 2);
     }
 }

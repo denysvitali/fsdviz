@@ -607,6 +607,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn ballast_lies_along_the_tracks_on_the_ground() {
+        let mut layer = vec![];
+        field(&mut layer, 1, b"transportation");
+        let words: [&[u8]; 6] = [b"rail", b"narrow_gauge", b"funicular", b"bridge", b"transit", b"tram"];
+        // Class, subclass and perhaps a bridge, at y = 1000, 1100…
+        let tracks: [&[u64]; 5] = [&[0, 0, 1, 0], &[0, 0, 1, 1], &[0, 0, 1, 2], &[0, 0, 1, 0, 2, 3], &[0, 4, 1, 5]];
+        for (i, tags) in tracks.iter().enumerate() {
+            let mut line = vec![];
+            field(&mut line, 2, &packed(tags));
+            line.extend([3 << 3, 2]);
+            field(&mut line, 4, &packed(&[9, zz(0), zz(1000 + 100 * i as i64), 2 << 3 | 2, zz(2048), zz(0), zz(2048), zz(0)]));
+            field(&mut layer, 2, &line);
+        }
+        [&b"class"[..], b"subclass", b"brunnel"].iter().for_each(|k| field(&mut layer, 3, k));
+        for word in words {
+            let mut v = vec![];
+            field(&mut v, 1, word);
+            field(&mut layer, 4, &v);
+        }
+        let mut tile = vec![];
+        field(&mut tile, 3, &layer);
+        let land = ground::decode(&tile, 1024.);
+        assert!(land.patches.iter().all(|p| p.surface == ground::Surface::Ballast));
+        let tracks: Vec<_> = land.tracks().collect();
+        assert_eq!(tracks.iter().map(|t| (t.0.y * 4096.).round()).collect::<Vec<_>>(), [1000., 1000., 1100., 1100.]);
+        assert!(tracks.iter().all(|t| (t.1.x - t.0.x - 0.5).abs() < 1e-4 && (t.2 * 1024. - 2.4).abs() < 0.01));
+    }
+
+    #[test]
     fn overture_draws_parts_once_and_preserves_heights_and_colours() {
         let mut tile = polygon(b"building", &[2, 2, 3, 3], [b"height", b"min_height", b"id", b"has_parts"]);
         // Keep the outline if the provider has omitted the parts layer.

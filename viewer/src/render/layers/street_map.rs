@@ -267,6 +267,41 @@ mod tests {
     }
 
     #[test]
+    fn railway_land_is_green_but_for_the_ballast_of_its_tracks() {
+        use crate::analysis::geo::Registration;
+        use crate::analysis::pose::{pose_at, Poses};
+        use crate::analysis::route::{add_fix, geographic};
+        use crate::scenery::details::Details;
+        use crate::scenery::mvt::ground::{Areas, Patch, Surface};
+        let id = TileId::containing(0.82, 0.3, 14);
+        let mut route = vec![];
+        for i in 0..=300 {
+            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
+            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
+        }
+        let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
+        // Both maps know the land, one knows the track along y = 20.
+        let land = Areas {
+            points: vec![[-90., 5.], [90., 5.], [90., 60.], [-90., 60.], [-90., 22.4], [90., 22.4], [90., 17.6], [-90., 17.6]],
+            rings: vec![0..4, 4..8],
+            patches: vec![Patch { rings: 0..1, surface: Surface::Railway }, Patch { rings: 1..2, surface: Surface::Ballast }],
+        };
+        let again = Areas { patches: land.patches[..1].to_vec(), ..land.clone() };
+        let mut plan = Plan::new(id, &Default::default());
+        plan.land = land;
+        let details = Nearby { tiles: vec![(id, std::rc::Rc::new(Details { land: again, ..Default::default() }))], revision: 1, pending: false };
+        let mut field = StreetMap::default();
+        field.update(&geo, Vec::new, std::iter::once(&plan), &details, || true);
+        let green = |north| {
+            let (lat, lon) = geographic(id.center(), 10., north);
+            let p = geo.to_scene(lat, lon);
+            let [x, y] = field.placement(&geo).map(|[a, b, c, _]| ((a * p.x + b * p.z + c) * SIZE as f32) as usize);
+            field.land.kinds[x + SIZE * y][0]
+        };
+        assert_eq!([10., 16., 20., 24., 50.].map(green), [255, 255, 0, 255, 255]);
+    }
+
+    #[test]
     fn a_bridge_joins_the_ground_only_along_the_route() {
         let route: Vec<_> = (0..20).map(|i| Vec2::new(i as f32 * 10., 0.)).collect();
         let deck = |a: [f32; 2], b: [f32; 2]| follows(a.into(), b.into(), &route);

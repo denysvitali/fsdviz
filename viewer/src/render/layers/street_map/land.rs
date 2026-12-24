@@ -24,6 +24,7 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
     use Surface::*;
     match surface {
         Residential | Campus | Commercial | Industrial => (LOT, PAVED),
+        Railway => ([58, 74, 34], GREEN),
         Field => ([98, 94, 45], GREEN),
         Meadow => ([62, 88, 34], GREEN),
         Wood => ([31, 49, 23], GREEN),
@@ -33,12 +34,12 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
         Sand => ([142, 119, 82], LOOSE),
         Rock => ([98, 96, 92], LOOSE),
         Wetland => ([46, 70, 41], GREEN),
-        Rail => ([78, 71, 64], LOOSE),
         Asphalt => ([40, 42, 45], TAR),
         Paving => ([62, 60, 56], PAVED),
         Pitch => ([42, 92, 36], GREEN),
         Playground => ([128, 92, 60], LOOSE),
         Water => ([5, 15, 19], WET),
+        Ballast => ([46, 41, 36], LOOSE),
     }
 }
 
@@ -372,7 +373,17 @@ impl Painter {
     }
 
     pub fn cover(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
-        for patch in areas.patches.iter().filter(|p| p.surface.zone().is_none() && on_grid(areas, p, &project)) {
+        self.fill(areas, project, |s| s.zone().is_none() && s != Surface::Ballast);
+    }
+
+    /// The ballast of railway tracks, once all maps have painted their cover:
+    /// a second one of the same railway land would bury it.
+    pub fn tracks(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
+        self.fill(areas, project, |s| s == Surface::Ballast);
+    }
+
+    fn fill(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2, chosen: impl Fn(Surface) -> bool) {
+        for patch in areas.patches.iter().filter(|p| chosen(p.surface) && on_grid(areas, p, &project)) {
             let (colour, kind) = style(patch.surface);
             self.trace(&areas.points, &areas.rings[patch.rings.clone()], &project, Brush::Cover(colour, kind));
         }
@@ -543,7 +554,7 @@ mod tests {
     #[test]
     fn water_is_darker_than_any_land() {
         let light = |s: Surface| style(s).0.iter().map(|&v| u32::from(v)).sum::<u32>();
-        let land = [Surface::Rail, Surface::Wood, Surface::Scrub, Surface::Asphalt, Surface::Paving];
+        let land = [Surface::Railway, Surface::Wood, Surface::Scrub, Surface::Asphalt, Surface::Paving, Surface::Ballast];
         assert!(land.into_iter().all(|s| light(s) > 2 * light(Surface::Water)));
     }
 

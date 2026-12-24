@@ -102,11 +102,14 @@ impl Redraw {
                 if end < SIZE { Part::Shade(end) } else { Part::Roads }
             }
             Part::Cover => {
-                for plan in plans {
+                for plan in plans.clone() {
                     self.painter.cover(&plan.land, cell(model(plan.tile)));
                 }
                 for (tile, d) in &details.tiles {
                     self.painter.cover(&d.land, cell(model(*tile)));
+                }
+                for plan in plans {
+                    self.painter.tracks(&plan.land, cell(model(plan.tile)));
                 }
                 Part::Finish
             }

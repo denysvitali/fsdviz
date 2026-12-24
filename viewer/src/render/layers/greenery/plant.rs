@@ -101,7 +101,7 @@ fn cover(surface: Surface) -> Cover {
         Surface::Residential => Cover::Garden,
         Surface::Campus | Surface::Commercial | Surface::Industrial => Cover::Yard,
         Surface::Wood => Cover::Wood,
-        Surface::Scrub => Cover::Scrub,
+        Surface::Scrub | Surface::Railway => Cover::Scrub,
         Surface::Grass | Surface::Cemetery => Cover::Grass,
         Surface::Paving | Surface::Playground => Cover::Paved,
         _ => Cover::Bare,
@@ -239,6 +239,9 @@ fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
             }
         }
     }
+    // Trains need as much room as cars.
+    let tracks = site.plan.land.tracks().filter(|&(a, b, half)| near(a, b, half));
+    out.extend(tracks.map(|(a, b, half)| Road { a, b, half, sidewalk: 1.8, bridge: false }));
     out
 }
 
@@ -459,6 +462,20 @@ pub mod tests {
         assert!((VERGE..8.).contains(&edge(&Photo::default())));
         // One in the photo is really there.
         assert!(edge(&photo) < VERGE);
+    }
+
+    #[test]
+    fn bushes_grow_on_railway_land_clear_of_the_trains() {
+        let mut plan = wood();
+        plan.roads.clear();
+        plan.land.patches[0].surface = Surface::Railway;
+        plan.land.points.extend([[-300., -47.6], [300., -47.6], [300., -52.4], [-300., -52.4]]);
+        plan.land.rings.push(4..8);
+        plan.land.patches.push(Patch { rings: 1..2, surface: Surface::Ballast });
+        let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &[] }, &Photo::default());
+        assert!((20..80).contains(&plants.len()), "{}", plants.len());
+        assert!(plants.iter().filter(|p| p.species == Species::Bush).count() * 5 > plants.len() * 4);
+        assert!(plants.iter().all(|p| (p.at.y + 50.).abs() - 0.4 * p.radius > 5.));
     }
 
     /// Trees over 3 m stand in 22–47% of real garden cells

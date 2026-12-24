@@ -105,7 +105,7 @@ fn surface(layer: &[u8], subtype: &[u8], class: &[u8]) -> Option<Surface> {
         (b"land_use", b"recreation", b"playground") => Playground,
         (b"land_use", b"recreation", b"recreation_ground") => Grass,
         (b"land_use", b"managed" | b"golf" | b"park", _) => Grass,
-        (b"land_use", b"transportation", b"railway") => Rail,
+        (b"land_use", b"transportation", b"railway") => Railway,
         (b"land_use", b"pedestrian", _) => Paving,
         _ => return None,
     })
