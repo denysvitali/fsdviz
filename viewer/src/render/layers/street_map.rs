@@ -134,10 +134,11 @@ impl StreetMap {
     /// the map. `rows` is the [`Self::placement`].
     pub fn beyond_kerb(&self, rows: [[f32; 4]; 2], [x, z]: [f32; 2]) -> Option<f32> {
         self.anchor?;
-        let [u, v] = rows.map(|r| ((x * r[0] + z * r[1] + r[2]) * SIZE as f32).floor());
-        if ![u, v].iter().all(|p| (0. ..SIZE as f32).contains(p)) { return None; }
+        let [u, v] = rows.map(|r| (x * r[0] + z * r[1] + r[2]) * SIZE as f32 - 0.5);
+        if ![u, v].iter().all(|p| (0. ..SIZE as f32 - 1.).contains(p)) { return None; }
         let i = v as usize * SIZE + u as usize;
-        Some(RIM * (1. - f32::from(self.pixels[i]) * (2. / 255.)))
+        let row = |i: usize| f32::from(self.pixels[i]) * (1. - u.fract()) + f32::from(self.pixels[i + 1]) * u.fract();
+        Some(RIM * (1. - (row(i) * (1. - v.fract()) + row(i + SIZE) * v.fract()) * (2. / 255.)))
     }
 
     /// Two affine rows from scene (x,z,1) to texture UV.

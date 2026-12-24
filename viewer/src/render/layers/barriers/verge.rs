@@ -8,7 +8,7 @@ use glam::{Mat4, Vec2};
 use std::rc::Rc;
 
 pub const SIZE: usize = CELLS;
-const SPAN: f32 = CELL * SIZE as f32;
+pub const SPAN: f32 = CELL * SIZE as f32;
 const RADIUS: f32 = 4.;
 const MIN_BANK: f32 = 4.2;
 /// From the edge to the middle of what grows along it, metres.
@@ -119,9 +119,13 @@ pub fn cell(p: Vec2) -> Option<usize> {
     (c.min_element() >= 0. && c.max_element() < SIZE as f32).then(|| c.y as usize * SIZE + c.x as usize)
 }
 
+/// Metres either side of a kerb carried on (`onward.rs`) that go by it.
+const GIVEN: f32 = 3.;
+
 /// Distance, confidence, height and kerb in each cell, from the nearest piece
 /// of the outline. Confidence is up to a half where the drivable area alone
-/// tells road from land, the rest comes with the returns at that piece.
+/// tells road from land, the rest comes with the returns at that piece. Along
+/// an `onward` kerb it is whole.
 /// 1 at a raised kerb, 0 along a wall and a half where the edge is open. A
 /// pavement goes on past a dropped kerb and where no returns show one. A
 /// wall that lines the road leaves no room for it, nor do its gaps.
@@ -138,7 +142,7 @@ fn footing(line: &[Lip]) -> Vec<f32> {
     }).collect()
 }
 
-pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
+pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     struct Piece {
         a: Lip,
         b: Lip,
@@ -148,9 +152,10 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
         /// Towards the land at either end, between both neighbours.
         out: [Vec2; 2],
         foot: [f32; 2],
+        given: bool,
     }
     let mut pieces = vec![];
-    for line in lines {
+    for (line, given) in lines.iter().map(|l| (l, false)).chain(onward.iter().map(|l| (l, true))) {
         let n = line.len();
         let foot = footing(line);
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
@@ -160,7 +165,7 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
             let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
             let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
             let ab = line[i + 1].at - line[i].at;
-            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]] });
+            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], given });
         }
     }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
@@ -207,6 +212,7 @@ pub fn raster(lines: &[Vec<Lip>], known: &[i8]) -> Mask {
         let d = d2.sqrt().min(RADIUS);
         let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
         let near = |v: f32| if d < RADIUS { v } else { 0. };
+        let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
         [
             (128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8,
             (seen * (0.5 + 0.5 * mix(p.a.sure, p.b.sure)) * 255.) as u8,
@@ -259,7 +265,7 @@ mod tests {
             let island = (p.x - 6.).abs() < 5. && p.y > -3. || p.distance(Vec2::new(6., -3.)) < 5.;
             if p.y > 9. { 0 } else if island { 127 } else { -127 }
         }).collect();
-        let map = raster(&[line], &known);
+        let map = raster(&[line], &[], &known);
         for (x, z) in [(0., 0.), (12., 0.), (6., -9.)] {
             let (d, sure, h) = sample(&map, x, z);
             assert!((d + 1.).abs() < 0.2 && sure == 255 && h == 18, "{x} {z}: {d} {sure} {h}");
@@ -274,7 +280,7 @@ mod tests {
         // Heading south the land is on the west.
         let side = |height| vec![(-6..=6).map(|z| lip(4., z as f32, height)).collect::<Vec<_>>()];
         let frame = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let placement = Placement { mask: raster(&[], &[]), banks: banks(side(1.).iter()), frame, opacity: 1. };
+        let placement = Placement { mask: raster(&[], &[], &[]), banks: banks(side(1.).iter()), frame, opacity: 1. };
         let mut planted = vec![];
         placement.plant(&mut planted, |_, p| p.y < -3. || p.x.abs() < 1.);
         assert!(planted.is_empty());
@@ -288,7 +294,7 @@ mod tests {
         let from = test_pose(0., 40., 7., std::f64::consts::FRAC_PI_2, false);
         let car = test_pose(0., 43., 3., 0.4, false);
         let frame = super::super::packet_frame(&crate::analysis::pose::relative(Some(&from), Some(&car)));
-        let placement = Placement { mask: raster(&[], &[]), banks: Rc::new([]), frame, opacity: 0.4 };
+        let placement = Placement { mask: raster(&[], &[], &[]), banks: Rc::new([]), frame, opacity: 0.4 };
         let [u, v] = placement.rows();
         // The car itself, three metres east and four south of the origin.
         let p = Vec4::new(0., 0., 1., 0.);

@@ -3,6 +3,8 @@
 //! The plain replay shows inferred guardrails: `barrier_parts` lays out
 //! posts, the folded W-section, bolts and reflectors.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+mod onward;
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub(crate) mod verge;
 
 use crate::analysis::barriers::{BoxPart, EdgePoint, Run};
@@ -396,6 +398,7 @@ mod gpu {
     use crate::analysis::world::Section;
     use crate::render::frame::{Frame, Toggle};
     use crate::render::layers::greenery::hedges::Strips;
+    use crate::render::layers::street_map::StreetMap;
     use crate::render::layers::traffic_mesh::{set_instances, unit_box};
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::GpuModel;
@@ -423,18 +426,39 @@ mod gpu {
     }
 
     impl Side {
-        fn new(of: &Rc<Roadside>, map: Map) -> Self {
+        fn new(of: &Rc<Roadside>, map: Map, streets: Streets) -> Self {
             let lines = map.tell(of);
             // Only a wall ends the ground and has a hedge behind it.
             let mut walls = lines.clone();
             for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
-            let (mask, banks) = (verge::raster(&walls[0], &of.outline.known), verge::banks(walls.iter().flatten()));
+            let banks = verge::banks(walls.iter().flatten());
+            let onward = onward::onward(&mut walls[0], &of.outline.known, streets.beyond(&of.origin));
+            let mask = verge::raster(&walls[0], &onward, &of.outline.known);
             Self { of: of.clone(), lines, mask, banks }
         }
 
         /// Follows the map as it loads. Mostly nothing changes.
-        fn retell(&mut self, map: Map) {
-            if map.tell(&self.of) != self.lines { *self = Self::new(&self.of, map); }
+        fn retell(&mut self, map: Map, streets: Streets, redrawn: bool) {
+            if redrawn || map.tell(&self.of) != self.lines { *self = Self::new(&self.of, map, streets); }
+        }
+    }
+
+    /// The mapped kerbs as they are drawn now, if they are.
+    #[derive(Clone, Copy)]
+    struct Streets<'a> {
+        map: &'a StreetMap,
+        pose: &'a PoseSample,
+        rows: Option<[[f32; 4]; 2]>,
+    }
+
+    impl<'a> Streets<'a> {
+        /// Metres beyond one of a place in a memory's frame.
+        fn beyond(self, origin: &PoseSample) -> impl Fn(Vec2) -> Option<f32> + 'a {
+            let place = packet_frame(&relative(Some(origin), Some(self.pose)));
+            move |p| {
+                let p = place.transform_point3(Vec3::new(p.x, 0., p.y));
+                self.map.beyond_kerb(self.rows?, [p.x, p.z])
+            }
         }
     }
 
@@ -525,6 +549,7 @@ mod gpu {
         ground: bool,
         built: u32,
         mapped: u32,
+        streets: u64,
     }
 
     #[derive(Default)]
@@ -594,17 +619,19 @@ mod gpu {
             let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
             // Only a bare floor needs its kerbs drawn as well.
             if ground { self.mapped.follow(r, f, &pose); }
-            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version };
+            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { r.street_map.revision } else { 0 } };
             let map = Map { built: &r.built, mapped: ground.then_some(&self.mapped.near) };
-            if self.shown.as_ref().is_some_and(|(_, k)| *k != key) {
-                self.sides.iter_mut().flatten().for_each(|s| s.retell(map));
+            let rows = if ground { r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time).map(|g| r.street_map.placement(&g)) } else { None };
+            let streets = Streets { map: &r.street_map, pose: &pose, rows };
+            if let Some((_, k)) = self.shown.as_ref().filter(|(_, k)| *k != key) {
+                self.sides.iter_mut().flatten().for_each(|s| s.retell(map, streets, k.streets != key.streets));
             }
             // A state keeps its slot, and with it its texture on the GPU.
             let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
             let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
             for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
                 let i = slot(&self.sides, of).unwrap_or_else(|| {
-                    self.sides[free] = Some(Side::new(of, map));
+                    self.sides[free] = Some(Side::new(of, map, streets));
                     free
                 });
                 free = 1 - i;

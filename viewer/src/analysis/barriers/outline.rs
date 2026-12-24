@@ -332,25 +332,18 @@ fn sustained(values: &mut [f32], looped: bool, length: f32, picks: [fn(f32, f32)
     }
 }
 
-/// Draws `line` tight where little holds it: as smooth as a mapped road.
-fn relax(line: &mut [Vec2], looped: bool, held: impl Fn(usize) -> f32) {
-    let (n, seen) = (line.len(), line.to_vec());
-    for _ in 0..24 {
-        let old = line.to_vec();
-        for (i, p) in line.iter_mut().enumerate() {
-            if !looped && (i == 0 || i + 1 == n) { continue; }
-            let between = 0.5 * (old[beside(n, looped, i, -1)] + old[beside(n, looped, i, 1)]);
-            *p = between.lerp(seen[i], 0.03 + 0.4 * held(i).powi(2));
-        }
-    }
-}
-
-/// Draws a wall in straight pieces, as built: least total turning, by
-/// reweighted least squares. `held` is how much each point counts.
-fn straighten(line: &mut [Vec2], held: &[f32]) {
-    let n = line.len();
-    let mut wall: Vec<_> = line.iter().map(|p| p.as_dvec2()).collect();
-    let held: Vec<_> = held.iter().map(|w| f64::from(w.clamp(0.02, 1.))).collect();
+/// Draws a kerb or a wall as built, in straight pieces and plain bends: least
+/// total turning, by reweighted least squares. A bend costs what it turns
+/// however wide it is, a wave costs every swing. `held` is how much each
+/// point counts.
+fn straighten(line: &mut [Vec2], looped: bool, held: &[f32]) {
+    // A loop goes on past its ends.
+    let over = if looped { 24 } else { 0 };
+    let n = line.len() + 2 * over;
+    if n < 3 { return; }
+    let at = |i: usize| if looped { (i + (line.len() - 1) * over - over) % (line.len() - 1) } else { i };
+    let mut wall: Vec<_> = (0..n).map(|i| line[at(i)].as_dvec2()).collect();
+    let held: Vec<_> = (0..n).map(|i| f64::from(held[at(i)].clamp(0.02, 1.))).collect();
     let seen: Vec<_> = wall.iter().zip(&held).map(|(p, w)| p * *w).collect();
     for _ in 0..6 {
         // The normal equations have two diagonals to either side.
@@ -380,7 +373,8 @@ fn straighten(line: &mut [Vec2], held: &[f32]) {
             wall[i] = (sum[i] - after(1) * a - after(2) * b) / d;
         }
     }
-    for (p, w) in line.iter_mut().zip(wall) { *p = w.as_vec2(); }
+    for (p, w) in line.iter_mut().zip(&wall[over..]) { *p = w.as_vec2(); }
+    if looped { line[line.len() - 1] = line[0]; }
 }
 
 /// What rises along a line.
@@ -513,7 +507,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
         blend(&mut line, 1);
         held = along(&shifts, looped, 8, 0.).into_iter().map(|(_, count)| step(count, 0.15, 0.5)).collect();
     }
-    relax(&mut line, looped, |i| held[i]);
+    straighten(&mut line, looped, &held);
     // Without returns the drivable area is a guess, however crisp. The map's
     // edge is better, and the way over to it takes a few metres.
     let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([step(c[0] * h, 0.1, 0.4)], 1.)).collect();
@@ -536,7 +530,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
             *p += *out * row.quantile(0.2);
             row.weight
         }).collect();
-        straighten(&mut line[wall], &held);
+        straighten(&mut line[wall], false, &held);
     }
     let refuge = island(&line).is_some_and(|area| (0. ..REFUGE).contains(&area));
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
