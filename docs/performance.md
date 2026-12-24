@@ -15,7 +15,7 @@ FSDVIZ_FSDLOG=/tmp/drive.fsdv2 mise exec -- cargo test --locked --lib --features
 - Compare three runs per clip. The test feeds 4 ms batches into the rolling live window and samples up to 1,800 frames at 60 Hz.
 - Decode includes record checksums and window rollover. File reads and archive decompression are excluded.
 - Layer timings cover poses, traffic, parking reconstruction and held landmarks. Counts total bodies, signs and obstacles across frames. Heap samples cover the current log every 30 frames.
-- Use `live_window_parity` in place of `benchmark_live_cpu` to compare each rollover with the full log, including map registration and parking camera position. This test holds the decoded recording in memory.
+- Use `live_window_parity` in place of `benchmark_live_cpu` to compare each rollover with the recording decoded up to the same record, including map registration and parking camera position. This matters for cones and posts, whose class in replay can depend on later reports. The test keeps the decoded history in memory.
 
 ## Profile replay on a workstation
 

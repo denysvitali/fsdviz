@@ -129,11 +129,26 @@ fn live_window_parity() {
         let block = Block::parse(&header, 8, 0).unwrap();
         let mut data = vec![0; block.stored];
         file.read_exact(&mut data).unwrap();
-        archive.push(&header);
-        archive.push(&data);
-        for part in block.expand(&data).unwrap().chunks(64 << 10) {
-            if !live.push(part).unwrap() { continue; }
+        let records = block.expand(&data).unwrap();
+        let base = live.wire.offset();
+        let mut sent = 0;
+        for part in records.chunks(64 << 10) {
+            let updated = live.push(part).unwrap();
+            // Replay votes on object classes using future reports too.
+            // Give both decoders the same prefix, including at rollovers
+            // inside a block. Repack only complete records as a raw block.
+            let end = (live.wire.offset() - base) as usize;
+            if end > sent {
+                let batch = &records[sent..end];
+                let size = batch.len() as u32;
+                let crc = crate::log::frame::crc32(batch);
+                archive.push(&[size, size, crc].map(u32::to_le_bytes).concat());
+                archive.push(batch);
+                sent = end;
+            }
+            if !updated { continue; }
             let now = live.drive.duration();
+            assert_eq!(now, archive.duration());
             assert!(now >= prev);
             prev = now;
             let rolled = live.take_rollover();
@@ -172,6 +187,7 @@ fn live_window_parity() {
             }
             samples += 1;
         }
+        assert_eq!(sent, records.len());
     }
     assert!(samples > 0);
     eprintln!("{samples} samples, {swaps} swaps, minimum overlap {min_overlap:.3} s, peak new history {peak} bytes");
