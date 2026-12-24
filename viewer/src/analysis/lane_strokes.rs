@@ -77,7 +77,7 @@ pub fn paint(curves: &[Curve], set: &Setting) -> Vec<Stroke> {
             }
             let (style, yellow) = kind;
             let mut quad = |a: End, b: End| {
-                if a.alpha.max(b.alpha) > 0.01 {
+                if a.alpha.max(b.alpha) > 0.01 && a.p != b.p {
                     out.push(Stroke {
                         a: a.p,
                         b: b.p,

@@ -174,6 +174,26 @@ fn parallel(own: &Fitted, other: &Fitted, r: &crate::analysis::pose::Relative, n
     ((offset(-2.)? - d).abs() < 0.3 && (offset(2.)? - d).abs() < 0.3).then_some(d)
 }
 
+/// The part of a curve on this band's ground. A solid line ends right at the
+/// seam: running on beside the next band's would show as a barb.
+fn cut(curve: &Curve, stations: &[f64], seams: [f64; 2], ours: impl Fn(f64) -> bool) -> Curve {
+    // Enough for no gap to shine through.
+    const LAP: f64 = 0.05;
+    let mut out = Vec::with_capacity(curve.len() + 4);
+    for (i, n) in curve.iter().enumerate() {
+        let mine = ours(stations[i]);
+        out.push(Node { alpha: if mine { n.alpha } else { 0. }, ..*n });
+        let Some(next) = curve.get(i + 1).filter(|m| m.look == n.look && n.look.style.dash == 0. && ours(stations[i + 1]) != mine) else { continue };
+        let (from, to) = (stations[i], stations[i + 1]);
+        let Some(seam) = seams.into_iter().find(|s| (from.min(to)..=from.max(to)).contains(s)) else { continue };
+        let t = ((seam - from) / (to - from) + if mine { LAP } else { -LAP }).clamp(0., 1.);
+        let end = Node { p: [0, 1].map(|k| n.p[k] + (next.p[k] - n.p[k]) * t), alpha: n.alpha + (next.alpha - n.alpha) * t, ..*n };
+        let gone = Node { alpha: 0., ..end };
+        out.extend(if mine { [end, gone] } else { [gone, end] });
+    }
+    out
+}
+
 /// A displaced fit can leave a short tail beside a through line. Only
 /// drop it when it stays alongside that line for most of the band and
 /// neither adjacent fit confirms two distinct stripes there.
@@ -656,11 +676,7 @@ impl Laid {
                 let q = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
                 Some(if off(q) < off(n.p) { d } else { 0. })
             });
-            for (n, at) in out.iter_mut().zip(stations) {
-                let spare = if n.look.style.dash == 0.0 { 1.0 } else { 0.0 };
-                if ![at, at - spare, at + spare].iter().any(|&m| owner(m) == band.index) {
-                    n.alpha = 0.0;
-                }
+            for (n, &at) in out.iter_mut().zip(&stations) {
                 let past = [at - start, start + BAND - at];
                 let side = usize::from(past[1] < past[0]);
                 // Lean over along the whole band: faster would show as a bend.
@@ -1193,6 +1209,23 @@ mod tests {
         let mut fork = tail;
         for n in &mut fork { n.p[0] -= n.p[1] * 0.15; }
         assert!(!spur(&fork, &[&main], alone));
+    }
+
+    #[test]
+    fn a_line_never_runs_beside_itself() {
+        // Neighbouring scans disagree on its place.
+        let log = drive_past(|scan| 180 + 12 * (scan / 5 % 2) as i16);
+        let mut laid = Laid::default();
+        let pose = at(&log, 7.);
+        while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
+        let left: Vec<_> = ground(&laid, &pose).into_iter().filter(|s| s[1] > 0.).collect();
+        let covered = |x: f64| left.iter().filter(|s| s[0].min(s[2]) < x && x < s[0].max(s[2])).count();
+        let (mut twice, mut all) = (0, 0);
+        for x in (400..1000).map(|x| f64::from(x) * 0.1) {
+            all += usize::from(covered(x) > 0);
+            twice += usize::from(covered(x) > 1);
+        }
+        assert!(all > 350 && twice < 8, "{twice} of {all}");
     }
 
     #[test]
