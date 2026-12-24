@@ -189,7 +189,7 @@ impl Built {
     }
 
     /// Whether a tall face at `p` in direction `along` belongs to a building.
-    fn claims(&self, p: [f64; 2], along: [f64; 2]) -> bool {
+    pub fn claims(&self, p: [f64; 2], along: [f64; 2]) -> bool {
         self.outlines.iter().any(|ring| {
             let far = |k: usize| ring.iter().all(|q| q[k] < p[k] - FRONT) || ring.iter().all(|q| q[k] > p[k] + FRONT);
             if far(0) || far(1) { return false; }

@@ -220,7 +220,7 @@ fn blend(line: &mut [Vec2], passes: usize) {
 }
 
 /// The returns in squares of half a metre.
-struct Hash {
+pub struct Hash {
     first: Vec<u32>,
     sorted: Vec<Return>,
 }
@@ -229,7 +229,7 @@ impl Hash {
     const PER_METRE: f32 = 2.;
     const N: usize = (SIZE as f32 * CELL * Self::PER_METRE) as usize;
 
-    fn new(returns: &[Return]) -> Self {
+    pub fn new(returns: &[Return]) -> Self {
         let key = |r: &Return| {
             let p = r.at * Self::PER_METRE;
             (p.min_element() >= 0. && p.max_element() < Self::N as f32).then(|| p.y as usize * Self::N + p.x as usize)
@@ -248,7 +248,7 @@ impl Hash {
     }
 
     /// Visits at least those within `reach` of `p` either way.
-    fn near(&self, p: Vec2, reach: f32, mut visit: impl FnMut(&Return)) {
+    pub fn near(&self, p: Vec2, reach: f32, mut visit: impl FnMut(&Return)) {
         let cell = |v: f32| (v * Self::PER_METRE).clamp(0., Self::N as f32 - 1.) as usize;
         let (lo, hi) = (p - reach, p + reach);
         for y in cell(lo.y)..=cell(hi.y) {
@@ -488,10 +488,17 @@ fn speck(line: &[Vec2]) -> bool {
     island(line).is_some_and(|area| area.abs() < ISLAND[0] || 4. * area.abs() < ISLAND[1] * around)
 }
 
-/// Moves a boundary onto the lip its returns show. Second, a high face that
-/// stands back from it across a pavement or a parking bay, if there is one.
-/// Third, one as far back as an abutment.
-fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
+/// A line moved onto its lip: the points, metres from the corner, the way to
+/// the land, and what rises there.
+struct Front {
+    line: Vec<Vec2>,
+    normal: Vec<Vec2>,
+    rise: Vec<Rise>,
+    lip: Vec<Lip>,
+}
+
+/// Moves a line onto the lip its returns show.
+fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> Front {
     let looped = closed(&line);
     let clear: Vec<_> = line.iter().zip(normals(&line, looped)).map(|(&p, out)| ([sure(p, out)], 1.)).collect();
     let clear = along(&clear, looped, 5, 0.);
@@ -542,7 +549,16 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
         .map(|((k, p), &([sure], _))| Lip { at: p - centre, height: if sure < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * sure, sure, ..Default::default() })
         .collect();
+    Front { line, normal, rise: kerb, lip }
+}
 
+/// Moves a boundary onto the lip its returns show. Second, a high face that
+/// stands back from it across a pavement or a parking bay, if there is one.
+/// Third, one as far back as an abutment.
+fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
+    let looped = closed(&line);
+    let Front { line, normal, rise: kerb, lip } = front(line, returns, sure);
+    let centre = SIZE as f32 * CELL * 0.5;
     // `part` of its returns are in front of it. `loose`: how far it wavers.
     let set_back = |[from, to]: [f32; 2], part: f32, loose: [f32; 2], high: f32| {
         let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
@@ -578,16 +594,12 @@ fn mend(wall: &mut [Lip], parked: &[Parked], returns: &Hash) {
     }
 }
 
-/// The lips along two known edges of a road. Each has its land to the right
-/// and points `STEP` apart, metres from the corner of the grid.
-pub fn along_edges(evidence: &Evidence, edges: [Vec<Vec2>; 2]) -> [Vec<Lip>; 2] {
-    let returns = Hash::new(&evidence.returns);
-    edges.map(|edge| {
-        if edge.len() < 3 { return vec![]; }
-        let [mut lip, ..] = fit(edge, &returns, |_, _| 1.);
-        mend(&mut lip, &evidence.parked, &returns);
-        lip
-    })
+/// The lip along a known edge of a road, with its land to the right and
+/// points `STEP` apart, metres from the corner of the grid.
+pub fn lip_along(edge: Vec<Vec2>, parked: &[Parked], returns: &Hash) -> Vec<Lip> {
+    let mut lip = front(edge, returns, |_, _| 1.).lip;
+    mend(&mut lip, parked, returns);
+    lip
 }
 
 /// Closes gaps of up to `GAP` metres in a wall where returns still show it:

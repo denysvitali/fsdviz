@@ -425,19 +425,28 @@ pub(super) mod tests {
     use crate::analysis::terrain::{tests::raster, COUNT};
     use crate::analysis::velocity::test_track;
     use crate::log::model::{Motion, ObsPoint, Scan, Track as Vehicle};
-    use crate::render::layers::laid::{tests::{at, drive}, tile::Tiles, Laid};
+    use crate::render::layers::laid::{tests::{at, drive}, tile::Tiles, trunks::Trunk, Laid};
     use crate::render::layers::street_map::seen;
     use std::f32::consts::FRAC_PI_2;
     use std::rc::Rc;
 
     /// Beside a straight road 7 m wide: vehicles as metres along and left of
-    /// the drive, yaw and speed, walls between two points, and how closed
-    /// the ground looks there.
+    /// the drive, yaw and speed, walls between two points, posts, and how
+    /// closed the ground looks there.
     #[derive(Default)]
     pub struct Scene<'a> {
         pub vehicles: &'a [[f32; 4]],
         pub walls: &'a [[[f32; 2]; 2]],
+        pub posts: &'a [[f32; 2]],
         pub closed: Option<fn(f64, f64) -> f64>,
+    }
+
+    /// The tile after playing between two times, and its placement.
+    pub struct Played {
+        pub pixels: Rc<Vec<u8>>,
+        pub placement: [f32; 4],
+        pub stood: Rc<Vec<Hull>>,
+        pub trunks: Rc<Vec<Trunk>>,
     }
 
     impl Scene<'_> {
@@ -471,15 +480,16 @@ pub(super) mod tests {
                         log.edges.stage(ObsPoint { x: a[0] + (b[0] - a[0]) * k - east as f32, y: a[1] + (b[1] - a[1]) * k, z: 1.1, color: 0 }).unwrap();
                     }
                 }
+                for [x, y] in self.posts.iter().filter(|p| (p[0] - east as f32).abs() < 20.) {
+                    for z in [0.8, 1.2, 1.5, 1.5] { log.edges.stage(ObsPoint { x: x - east as f32 + 0.1 * z, y: y - 0.1 * z, z, color: 0 }).unwrap(); }
+                }
                 log.tracks.commit(t, ());
                 log.edges.commit(t, ());
             }
             log
         }
 
-        /// The tile after playing between two times, its placement and the
-        /// vehicles beside the road.
-        pub fn play(&self, from: f64, to: f64) -> (Rc<Vec<u8>>, [f32; 4], Rc<Vec<Hull>>) {
+        pub fn play(&self, from: f64, to: f64) -> Played {
             let log = self.log();
             let (mut laid, mut tiles) = (Laid::default(), Tiles::default());
             for i in 0..=((to - from) * 10.) as usize {
@@ -490,13 +500,13 @@ pub(super) mod tests {
             let pose = at(&log, to);
             let tile = tiles.follow(&laid, &pose, true).unwrap().0;
             let r = relative(Some(&pose), Some(&tile.origin));
-            (Rc::clone(&tile.pixels), [r.c, r.s, r.dx, r.dz].map(|v| v as f32), Rc::clone(&tile.stood))
+            Played { pixels: tile.pixels.clone(), placement: [r.c, r.s, r.dx, r.dz].map(|v| v as f32), stood: tile.stood.clone(), trunks: tile.trunks.clone() }
         }
 
         /// Whether the ground is paved or taken by a vehicle, seven seconds
         /// and 91 m into the drive.
         fn taken(&self, from: f64) -> impl Fn(f32, f32) -> [bool; 2] {
-            let (pixels, placement, stood) = self.play(from, 7.);
+            let Played { pixels, placement, stood, .. } = self.play(from, 7.);
             move |along, left| {
                 let on = |stood: &[Hull]| seen::Laid { tile: &pixels, placement, stood }.beside([-left, 91. - along], 0.);
                 let paved = on(&[]);
@@ -512,6 +522,7 @@ pub(super) mod tests {
         let scene = Scene {
             vehicles: &[[88.5, 7.5, ACROSS, 0.], [93., 7.3, ACROSS, 0.]],
             walls: &[[[82., 11.], [99., 11.]]],
+            posts: &[],
             closed: Some(|x, y| if (85. ..97.).contains(&x) && (0. ..10.).contains(&y) { 0.55 } else { 1. }),
         };
         let taken = scene.taken(7.);

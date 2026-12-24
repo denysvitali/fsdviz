@@ -2,7 +2,7 @@
 //! map (aerial.wgsl `observed_edge`, street_paint.wgsl). Both lane estimates
 //! and live scans carry coverage. A replay with recorded relief lays its own.
 use super::env_gpu::Kit;
-use super::laid::{tile::Tiles, Laid};
+use super::laid::{tile::Tiles, trunks::Trunk, Laid};
 use super::street_map::seen::{Hull, Outline};
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::surface::Surface;
@@ -17,6 +17,7 @@ pub struct Paved {
     pub pixels: Rc<Vec<u8>>,
     /// Vehicles beside a recording's road.
     pub stood: Rc<Vec<Hull>>,
+    pub trunks: Rc<Vec<Trunk>>,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -30,6 +31,7 @@ impl Paved {
             outline: Outline::default(),
             pixels: Rc::new(vec![0; 4 * COUNT]),
             stood: Rc::default(),
+            trunks: Rc::default(),
             view: texture.create_view(&Default::default()),
             texture,
         }
@@ -45,7 +47,7 @@ impl Paved {
         }
         let (tile, left) = self.tiles.follow(laid, pose, idle)?;
         if self.adopted.take().is_some() || !Rc::ptr_eq(&self.pixels, &tile.pixels) {
-            (self.pixels, self.stood) = (tile.pixels.clone(), tile.stood.clone());
+            (self.pixels, self.stood, self.trunks) = (tile.pixels.clone(), tile.stood.clone(), tile.trunks.clone());
             kit.write_mask(&self.texture, &self.pixels);
         }
         let r = relative(Some(pose), Some(&tile.origin));

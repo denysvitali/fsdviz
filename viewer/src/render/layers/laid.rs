@@ -9,6 +9,7 @@ mod hatch;
 mod kerb;
 mod lined;
 pub mod tile;
+pub mod trunks;
 mod zebras;
 
 use self::court::{Beside, Court};

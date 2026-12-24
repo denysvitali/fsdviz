@@ -363,9 +363,10 @@ impl Painter {
         }
         for s in pieces {
             raster::visit_rows(s, rows.clone(), work, |i, near| {
-                // Wide streets go on well past the mapped edge.
+                // Wide streets go on well past the mapped edge. In a corner
+                // the rounded kerb is nearer than either street's own.
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
-                if (near.d <= nearest + 0.5 || nearest >= RIM - 0.1) && town[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] > 127 {
+                if (near.d <= nearest + raster::ROUNDED + 0.1 || nearest >= RIM - 0.1) && town[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] > 127 {
                     self.land.cover[i][3] = 255;
                 }
             });
@@ -721,6 +722,13 @@ mod tests {
         assert!(none.contains(&paint(&minor, Some(&[]))(60., -56.)));
         let homes = paint(&[street(-60., Class::Residential), street(150., Class::Residential)], Some(&[]));
         assert!(homes(60., -56.) == 1. && homes(60., 154.) < 0.1);
+        // Around the corner of two streets, a metre behind the rounded kerb.
+        let across = Segment { a: Vec2::new(0., -180.), b: Vec2::new(0., -60.), ..street(0., Class::Residential) };
+        let corner = paint(&[street(-60., Class::Residential), across], Some(&[]));
+        for i in 0..40 {
+            let (x, y) = (3.5 + 0.25 * (i % 7) as f32, -63.5 - 0.25 * (i / 7) as f32);
+            assert_eq!(corner(x, y), 1., "{x} {y}");
+        }
         let service = paint(&[street(-60., Class::Service)], None);
         assert!(service(60., -56.) < 0.32);
     }

@@ -9,8 +9,9 @@ use std::ops::Range;
 /// The largest kerb radius, metres.
 const FILLET: f32 = 7.;
 /// A nearest road farther than this leaves a cell empty, fillets included:
-/// they take at most a quarter of `FILLET` off (`joined`).
-const SEEN: f32 = RIM + FILLET * 0.25;
+/// they take at most this much off (`joined`).
+pub const ROUNDED: f32 = FILLET * 0.25;
+const SEEN: f32 = RIM + ROUNDED;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Segment {

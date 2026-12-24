@@ -45,6 +45,9 @@ pub struct Plant {
     pub rank: f32,
     /// Seen, on the map or the photo, not filled in from land use.
     pub seen: bool,
+    /// Its trunk stands right here, however far the crown reaches over the
+    /// road. Any other place is a guess and keeps clear of it.
+    pub placed: bool,
     pub root: Root,
 }
 
@@ -57,6 +60,13 @@ pub struct Root {
     pub votes: u8,
     /// Drawn now, 0..1, on the way to its fate.
     pub shown: f32,
+}
+
+impl Root {
+    pub fn grow(&mut self, step: f32) {
+        let to = if self.fate == Fate::Stands { step } else { -step };
+        self.shown = (self.shown + to).clamp(0., 1.);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,6 +281,29 @@ fn shape(species: Species, r: f32, wood: bool) -> (f32, f32) {
     (height, height * slim * (0.88 + 0.24 * (r * 7.).fract()))
 }
 
+/// How far traffic lets a crown reach over the kerb, metres, and the least
+/// one that is left.
+const OVER: f32 = 1.2;
+const LEAST: f32 = 1.5;
+/// Kerbs are known this far.
+const KERB: f32 = 3.5;
+
+impl Plant {
+    /// Prunes a tree that stands `past` metres behind the kerb.
+    pub fn prune(&mut self, past: f32) {
+        if past < KERB && self.height > CLEARANCE { self.radius = self.radius.min((past + OVER).max(LEAST)); }
+    }
+}
+
+/// A street tree with its trunk measured `apart` metres from the next. They
+/// are cut alike, and clear of each other.
+pub fn street_tree([east, north]: [f64; 2], apart: f64) -> Plant {
+    let r = random((east * 2.) as i32 as u32, (north * 2.) as i32 as u32);
+    let height = 8. + 1.5 * r[0];
+    let radius = (height * 0.3).min(0.46 * apart as f32);
+    Plant { at: Vec2::ZERO, height, radius, species: Species::Broadleaf, seed: r[1], rank: 0., seen: true, placed: true, root: Root::default() }
+}
+
 pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piece>) {
     let ground = Ground::new(chunk);
     let roads = roads(site, &ground);
@@ -313,7 +346,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             // Street trees are pruned clear of the facade.
             radius = radius.min(walls(at, 6.).max(1.2) * 0.9);
             if under_deck(&roads, at, height, radius) { continue; }
-            plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, root: Root::default() });
+            plants.push(Plant { at, height, radius, species, seed: r[2], rank: 0., seen: true, placed: true, root: Root::default() });
         }
     }
     let mapped = plants.len();
@@ -373,7 +406,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 })
                 || plants[..mapped].iter().any(|p| p.at.distance(at) < p.radius + radius) { continue; }
             let rank = if wood { r[3].max(0.01) } else { 0. };
-            plants.push(Plant { at, height, radius, species, seed: stand * 0.4 + r[3] * 0.6, rank, seen: green, root: Root::default() });
+            plants.push(Plant { at, height, radius, species, seed: stand * 0.4 + r[3] * 0.6, rank, seen: green, placed: false, root: Root::default() });
         }
     }
     let pieces = pieces(site, &ground, &roads, &mut plants);
@@ -405,7 +438,7 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                     let r = random((mid.x * 8.) as i32 as u32, (mid.y * 8.) as i32 as u32);
                     if *kind == Fence::Hedge && r[0] < 0.4 && plants.len() < PLANTS {
                         let (at, height) = (a.lerp(b, r[1]), 1.5 + 0.5 * r[2]);
-                        plants.push(Plant { at, height, radius: 0.75 + 0.25 * r[3], species: Species::Bush, seed: r[3], rank: 0., seen: true, root: Root::default() });
+                        plants.push(Plant { at, height, radius: 0.75 + 0.25 * r[3], species: Species::Bush, seed: r[3], rank: 0., seen: true, placed: false, root: Root::default() });
                     }
                 }
             }
@@ -417,6 +450,16 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn traffic_prunes_a_crown_near_the_kerb() {
+        let pruned = |past| { let mut tree = street_tree([10., 20.], 8.); tree.prune(past); tree.radius };
+        let free = street_tree([10., 20.], 8.).radius;
+        assert!((pruned(0.6) - 1.8).abs() < 1e-5 && pruned(-1.) == LEAST && pruned(3.) == free);
+        // Neighbours don't touch.
+        assert!(street_tree([10., 20.], 5.).radius < 2.5);
+    }
+
     use crate::render::layers::street_map::network::tests::road;
     use crate::scenery::details::Tree;
     use crate::scenery::mvt::{ground::Patch, Buildings, Footprint};

@@ -68,7 +68,7 @@ pub mod road;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod road_gpu;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod laid;
+pub(crate) mod laid;
 #[cfg(all(test, feature = "native"))]
 pub(crate) use laid::Laid;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

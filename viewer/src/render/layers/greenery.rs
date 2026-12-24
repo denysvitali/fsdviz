@@ -164,9 +164,10 @@ mod layer {
                         strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
                     }
                 };
+                let paved = r.pavement.as_ref().filter(|_| map);
                 let look = Look {
                     log: f.log, pose: &pose, time: f.time, paused: !f.playing && !f.live_edge, streets: map.then_some(&r.street_map),
-                    laid: r.pavement.as_ref().filter(|_| map).and_then(Pavement::laid), rails: &r.rails,
+                    laid: paved.and_then(Pavement::laid), trunks: paved.map_or(&[], |p| &p.trunks), built: &r.built, rails: &r.rails,
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
             }

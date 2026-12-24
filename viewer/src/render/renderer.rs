@@ -13,6 +13,7 @@ use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
 use crate::render::layers::hillside::Hillside;
+use crate::render::layers::laid::trunks::Trunk;
 use crate::render::layers::street_map::seen::{Hull, Laid};
 use crate::render::lift::Lift;
 use crate::render::street_light::StreetLight;
@@ -467,6 +468,8 @@ pub struct Pavement {
     pub lanes: wgpu::TextureView,
     pub outline: Option<Rc<Vec<u8>>>,
     pub stood: Rc<Vec<Hull>>,
+    /// Trees the car measured beside a recording's road.
+    pub trunks: Rc<Vec<Trunk>>,
     /// The tile holds still on the ground (layers/laid.rs).
     pub settled: bool,
     /// Scene to that tile, zero while it holds something else.

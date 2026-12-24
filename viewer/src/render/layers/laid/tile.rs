@@ -3,6 +3,7 @@
 //! still on the last, a little per frame.
 use super::kerb::{eased, GRID, NARROW};
 use super::lined::POINTS;
+use super::trunks::{rows, Trunk};
 use super::{to_plane, to_scene, Laid, BAND};
 use crate::analysis::barriers::outline::Lip;
 use crate::analysis::pose::PoseSample;
@@ -50,6 +51,8 @@ pub struct Tile {
     pub pixels: Rc<Vec<u8>>,
     /// Vehicles beside the road.
     pub stood: Rc<Vec<Hull>>,
+    /// Trees in rows along it.
+    pub trunks: Rc<Vec<Trunk>>,
 }
 
 struct Job {
@@ -133,7 +136,7 @@ impl Job {
             let reached = laying.map_or(NARROW, |l| l.width);
             for side in 0..2 {
                 match laying {
-                    Some(l) => lined[side].extend_from_slice(&l.lined[side]),
+                    Some(l) => lined[side].extend_from_slice(&l.lined.kerbs[side]),
                     None => lined[side].resize(lined[side].len() + POINTS, Lip::default()),
                 }
                 raw[side].extend(widths.iter().map(|w| w[side]));
@@ -143,7 +146,7 @@ impl Job {
         }
         let start = recipe.ends[0] as f64 * BAND;
         Some(Self {
-            tile: Tile { recipe, origin, pixels: Rc::default(), stood: Rc::default() },
+            tile: Tile { recipe, origin, pixels: Rc::default(), stood: Rc::default(), trunks: Rc::default() },
             kerbs: [0, 1].map(|side| eased(&raw[side], &least[side])),
             start,
             lined: lined.map(|line| footing(&line)),
@@ -190,11 +193,13 @@ impl Job {
         let level = |past: f32| (127.5 - past * (127.5 / 4.0)).round().clamp(0.0, 255.0) as u8;
         let mut pixels = vec![0; 4 * COUNT];
         for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-            (pixel[0], pixel[1]) = (level(past(0, n)), (255.0 * past(2, n)).round() as u8);
+            pixel[0] = level(past(0, n));
+            // Nobody asks away from the kerb.
+            if (1..255).contains(&pixel[0]) { pixel[1] = (255.0 * past(2, n)).round() as u8; }
         }
         // A kerb smoothed over several metres may cut a tight bend.
         // Mark a narrow minimum paved strip under the actual fitted ink.
-        let mut stood = vec![];
+        let (mut stood, mut posts) = (vec![], [vec![], vec![]]);
         for band in &laid.bands {
             if !INKED.contains(&(band.index - self.tile.recipe.place.1)) { continue; }
             stood.extend(band.beside.own().map(|s| s.hull(&self.tile.origin)));
@@ -203,6 +208,7 @@ impl Job {
                 protect(&mut pixels, a, b, bay.half + 0.45);
             }
             let Some(lines) = &band.laid else { continue };
+            for (all, own) in posts.iter_mut().zip(&lines.lined.posts) { all.extend_from_slice(own); }
             if let Some(court) = &lines.court { court.stamp(&self.tile.origin, &mut pixels); }
             let r = crate::analysis::pose::relative(Some(&band.origin), Some(&self.tile.origin));
             let mut last: Option<[[f64; 2]; 2]> = None;
@@ -224,6 +230,7 @@ impl Job {
             pixel[3] = pixel[3].min(level(DRIVEN_HALF_WIDTH as f32 - past(1, n)));
         }
         (self.tile.pixels, self.tile.stood) = (Rc::new(pixels), Rc::new(stood));
+        self.tile.trunks = Rc::new(posts.into_iter().flat_map(rows).collect());
     }
 }
 

@@ -162,7 +162,8 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 [`greenery.rs`](../viewer/src/render/layers/greenery.rs) (`plant.rs` placement, `grove.rs` chunks, `hedges.rs`), [`canopy.rs`](../viewer/src/render/layers/canopy.rs) and [`canopy.wgsl`](../viewer/src/render/shaders/canopy.wgsl).
 
-- Mapped trees, hedges, walls, fences and guard rails stand where OSM has them. Sizes and species are illustrative.
+- Mapped trees, hedges, walls, fences and guard rails stand where OSM has them. Sizes and species are illustrative. A mapped trunk may stand right at the kerb with its crown over the road.
+- Few street trees are mapped. A recording shows their trunks: [narrow things](../viewer/src/render/layers/laid/trunks.rs) at least 1.5 m high, where returns stop. So are lamp posts, signs and gates, so it takes five or more in a row within 3 m of the kerb, evenly 4.5 to 12 m apart and away from mapped buildings. Each tree stands where its trunk was measured, and gaps stay open for driveways. On three drives that found two avenues, both real, and missed rows of up to four trees.
 - A recorded guard rail replaces mapped rails within 5 m and other barriers within 2.5 m.
 - Woodland fills on a jittered 6.5 m grid. Unmapped land within 18 m of a small house counts as its garden. Gardens and parks get scattered trees and bushes, in **Hybrid** and **Satellite** also where the photo is mottled green. In four Swiss places, trees over 3 m, mostly 9–16 m tall, stood in 22–47% of the 6.5 m cells around small houses (swisstopo's surface model). Our gardens stay a little barer to keep the road in view.
 - Planted once per 100 m chunk from the map and the first photo, two chunks a frame. Zoom and time never move a tree.

@@ -5,17 +5,19 @@
 //! there.
 use super::kerb::rank;
 use super::{all_poses, texel, to_scene, Band, Span, BAND, DRIVEN_HALF_WIDTH};
-use crate::analysis::barriers::memory::beside;
-use crate::analysis::barriers::outline::{Lip, STEP};
+use super::trunks::{posts, Stood};
+use crate::analysis::barriers::memory::{gather, CELL, SIZE};
+use crate::analysis::barriers::outline::{lip_along, Hash, Lip, STEP};
 use crate::analysis::pose::{drive_poses, with_poses};
 use crate::analysis::route::{Pose, Timed};
 use crate::log::model::Log;
+use glam::Vec2;
 
 /// Points to either side of a band, as far apart as those of an outline.
 pub(super) const POINTS: usize = (BAND / STEP as f64) as usize;
 /// Metres past either end of the band that shape the lines within.
 const MARGIN: f64 = 8.0;
-const AROUND: usize = (MARGIN / STEP as f64) as usize;
+pub(super) const AROUND: usize = (MARGIN / STEP as f64) as usize;
 /// Returns count from this far before the band.
 const BEFORE: f64 = 20.0;
 /// The first ground this hard to drive on, of 255, is the edge of the road.
@@ -26,8 +28,14 @@ const NEAR: [f64; 2] = [1.5, 2.5];
 /// Points over which a vehicle narrows the road or a driveway widens it.
 const LONE: usize = 6;
 
-/// The edges of the road along a band, left and right.
-pub(super) type Lined = [Vec<Lip>; 2];
+/// Along a band, left and right.
+#[derive(Default)]
+pub(super) struct Lined {
+    /// Its kerbs, `POINTS` each.
+    pub kerbs: [Vec<Lip>; 2],
+    /// Narrow and tall things behind them.
+    pub posts: [Vec<Stood>; 2],
+}
 
 /// `width` is that of the road at a station, left and right. `area` is the
 /// scan of where the car could drive.
@@ -54,18 +62,33 @@ pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) ->
             let near = &off[i.saturating_sub(3)..(i + 4).min(off.len())];
             at(places[i].0, near.iter().sum::<f64>() / near.len() as f64)
         });
-        // An outline has its land to the right.
-        if side == 1 { line.collect() } else { line.rev().collect::<Vec<_>>() }
+        line.collect::<Vec<_>>()
     });
-    let [mut left, right] = beside(log, &band.origin, times, lines);
-    left.reverse();
-    [left, right].map(|line| line.get(AROUND..AROUND + POINTS).map_or_else(|| vec![Lip::default(); POINTS], <[Lip]>::to_vec))
+    let far = lines.iter().flatten().map(|p| (p[0] - band.origin.east).hypot(p[1] - band.origin.north)).fold(0., f64::max);
+    let evidence = gather(log, &band.origin, far as f32 + 4., times);
+    let returns = Hash::new(&evidence.returns);
+    let mut lined = Lined::default();
+    for (side, line) in lines.into_iter().enumerate() {
+        // An outline has its land to the right.
+        let mut edge: Vec<_> = line.into_iter().map(|p| evidence.local(p)).collect();
+        if side == 0 { edge.reverse(); }
+        let mut lips = lip_along(edge, &evidence.parked, &returns);
+        let centre = Vec2::splat(0.5 * CELL * SIZE as f32);
+        let edge: Vec<_> = lips.iter().map(|p| p.at + centre).collect();
+        lined.posts[side] = posts(&edge, &returns).into_iter().map(|p| {
+            let point = if side == 0 { POINTS - 1 - p.point } else { p.point };
+            (start + MARGIN + (point as f64 + 0.5) * f64::from(STEP), p.behind, evidence.plane(p.at))
+        }).collect();
+        if side == 0 { lips.reverse(); }
+        lined.kerbs[side] = lips[AROUND..AROUND + POINTS].to_vec();
+    }
+    lined
 }
 
 #[cfg(test)]
 mod tests {
     use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
-    use crate::render::layers::laid::court::tests::Scene;
+    use crate::render::layers::laid::court::tests::{Played, Scene};
 
     #[test]
     fn a_wall_ahead_is_known_before_the_car_has_seen_it() {
@@ -73,7 +96,7 @@ mod tests {
         let scene = Scene { walls: &[[[70., -3.7], [110., -3.7]], [[80., 3.7], [84., 3.7]]], ..Scene::default() };
         // The tile starts a few metres behind the car.
         let foot = |time: f64, side: f32| {
-            let (pixels, [c, s, dx, dz], _) = scene.play(time, time);
+            let Played { pixels, placement: [c, s, dx, dz], .. } = scene.play(time, time);
             let car = 13. * time as f32;
             (50..130).filter(|&x| x as f32 > car - 8.).map(|x| {
                 let (x, z) = (3.7 * side, car - x as f32);

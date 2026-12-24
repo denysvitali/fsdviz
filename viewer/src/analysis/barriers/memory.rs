@@ -7,7 +7,7 @@
 //! forgotten together. What is known at a time depends only on the packets
 //! of the last [`KEPT`] stretches, however the viewer got there: playing, a
 //! seek and a capture agree exactly. Standing still adds and loses nothing.
-use super::outline::{along_edges, outline, Lip, Outline};
+use super::outline::{outline, Outline};
 use super::{off_tracks, ObsPoint};
 use crate::analysis::pose::{pose_at, through, PoseSample};
 use crate::analysis::route::LocalPose;
@@ -144,10 +144,20 @@ impl Evidence {
         self.parked.clear();
     }
 
+    /// Metres from the corner to a place in the pose plane (east, north).
+    pub fn local(&self, [east, north]: [f64; 2]) -> Vec2 {
+        let [x, y] = self.corner.map(metres);
+        Vec2::new((east - x) as f32, (-north - y) as f32)
+    }
+
+    pub fn plane(&self, p: Vec2) -> [f64; 2] {
+        let [x, y] = self.corner.map(metres);
+        [x + f64::from(p.x), -y - f64::from(p.y)]
+    }
+
     /// The pose and its forward direction in metres from the corner.
     fn place(&self, pose: &PoseSample) -> (Vec2, Vec2) {
-        let [x, y] = self.corner.map(metres);
-        (Vec2::new((pose.east - x) as f32, (-pose.north - y) as f32), Vec2::new(pose.heading.cos() as f32, -pose.heading.sin() as f32))
+        (self.local([pose.east, pose.north]), Vec2::new(pose.heading.cos() as f32, -pose.heading.sin() as f32))
     }
 
     fn add(&mut self, other: &Evidence) {
@@ -349,21 +359,23 @@ fn around(log: &Log, time: f64) -> Vec<(Track, bool)> {
     tracks(log, time).iter().map(|t| (*t, ground_velocity(t, speed, yaw).is_some_and(|(f, l)| f.hypot(l) > 2.))).collect()
 }
 
-/// What lines a road whose edges are known, by the returns between two times.
-/// Each edge is a line in the pose plane (east, north) near `centre`, with its
-/// land to the right and points `outline::STEP` apart.
-pub fn beside(log: &Log, centre: &PoseSample, [after, until]: [f64; 2], edges: [Vec<[f64; 2]>; 2]) -> [Vec<Lip>; 2] {
-    let mut evidence = Evidence::default();
+/// The returns between two times up to `reach` metres from `centre`, without
+/// those off vehicles. No cells.
+pub fn gather(log: &Log, centre: &PoseSample, reach: f32, [after, until]: [f64; 2]) -> Evidence {
+    let mut evidence = Evidence { corner: [0; 2], cells: vec![], returns: vec![], parked: vec![] };
     evidence.clear(centre, 0.);
+    let middle = evidence.local([centre.east, centre.north]);
     let count = log.edges.index_at(until).map_or(0, |i| i + 1);
     for s in steps(through(&log.poses, until), |i| log.edges.time(i), count, 0., after, false) {
-        evidence.edges(&off_tracks(log.edges.items(s.index), tracks(log, s.time)), &s.pose);
+        let (car, ahead) = evidence.place(&s.pose);
+        let to = middle - car;
+        let to = Vec2::new(to.dot(ahead), to.perp_dot(ahead));
+        let near: Vec<_> = log.edges.items(s.index).iter().filter(|p| to.distance_squared(Vec2::new(p.x, p.y)) < reach * reach).copied().collect();
+        evidence.edges(&off_tracks(&near, tracks(log, s.time)), &s.pose);
         evidence.park(&around(log, s.time), &s.pose);
     }
     evidence.unpark(&mut vec![]);
-    let [x, y] = evidence.corner.map(metres);
-    let edges = edges.map(|edge| edge.into_iter().map(|[east, north]| Vec2::new((east - x) as f32, (-north - y) as f32)).collect());
-    along_edges(&evidence, edges)
+    evidence
 }
 
 impl Memory {
@@ -467,7 +479,7 @@ const _: () = assert!(CELL * SIZE as f32 / 2. > REACH);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::barriers::outline::Face;
+    use crate::analysis::barriers::outline::{Face, Lip};
     use crate::analysis::route::add_pose;
     use crate::log::model::{Motion, Scan};
 
