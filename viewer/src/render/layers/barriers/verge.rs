@@ -130,7 +130,7 @@ const GIVEN: f32 = 3.;
 /// pavement goes on past a dropped kerb and where no returns show one. A
 /// wall that lines the road leaves no room for it, nor do its gaps. It narrows
 /// over the last metres before a wall.
-fn footing(line: &[Lip]) -> Vec<f32> {
+pub fn footing(line: &[Lip]) -> Vec<f32> {
     const WALL: f32 = 0.45;
     // Points are half a metre apart: 15 m either way.
     const AROUND: usize = 30;

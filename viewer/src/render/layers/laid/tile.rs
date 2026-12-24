@@ -2,10 +2,13 @@
 //! band of the path has its own tile. The next one is made while the car is
 //! still on the last, a little per frame.
 use super::kerb::{eased, GRID, NARROW};
+use super::lined::POINTS;
 use super::{to_plane, to_scene, Laid, BAND};
+use crate::analysis::barriers::outline::Lip;
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::{COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::world::DRIVEN_HALF_WIDTH;
+use crate::render::layers::barriers::verge::footing;
 use crate::render::layers::street_map::seen::Hull;
 use std::rc::Rc;
 
@@ -41,8 +44,9 @@ pub struct Tile {
     recipe: Recipe,
     /// The frame the texels are in.
     pub origin: PoseSample,
-    /// Distance to the kerb as in street_map/seen.rs in red and green, to
-    /// the edge of paved ground beside the road in alpha.
+    /// Distance to the kerb as in street_map/seen.rs in red, what lines that
+    /// kerb (barriers/verge.rs `footing`) in green, paint in blue and the
+    /// distance to the edge of paved ground beside the road in alpha.
     pub pixels: Rc<Vec<u8>>,
     /// Vehicles beside the road.
     pub stood: Rc<Vec<Hull>>,
@@ -53,8 +57,11 @@ struct Job {
     /// Kerbs to the left and right from metre `start` on.
     kerbs: [Vec<f64>; 2],
     start: f64,
-    /// Metres past the kerb and off the path at the corners of the blocks.
-    past: Vec<[f32; 2]>,
+    /// What lines them, from there on too.
+    lined: [Vec<f32>; 2],
+    /// Metres past the kerb and off the path at the corners of the blocks,
+    /// and what lines the kerb there.
+    past: Vec<[f32; 3]>,
     step: usize,
 }
 
@@ -118,12 +125,17 @@ impl Job {
     fn new(laid: &Laid, recipe: Recipe) -> Option<Self> {
         let origin = laid.band(recipe.place.1)?.origin;
         // A band that is still missing has the width of the last before it.
-        let (mut raw, mut least) = ([vec![], vec![]], [vec![], vec![]]);
+        let (mut raw, mut least, mut lined) = ([vec![], vec![]], [vec![], vec![]], [vec![], vec![]]);
         let mut last = laid.band(recipe.place.1)?.width[0];
         for k in recipe.ends[0]..=recipe.ends[1] {
             let widths = laid.band(k).map_or([last; (BAND / GRID) as usize], |b| b.width);
-            let reached = laid.band(k).filter(|_| INKED.contains(&(k - recipe.place.1))).and_then(|b| b.laid.as_ref()).map_or(NARROW, |l| l.width);
+            let laying = laid.band(k).filter(|_| INKED.contains(&(k - recipe.place.1))).and_then(|b| b.laid.as_ref());
+            let reached = laying.map_or(NARROW, |l| l.width);
             for side in 0..2 {
+                match laying {
+                    Some(l) => lined[side].extend_from_slice(&l.lined[side]),
+                    None => lined[side].resize(lined[side].len() + POINTS, Lip::default()),
+                }
                 raw[side].extend(widths.iter().map(|w| w[side]));
                 least[side].extend(reached.iter().map(|w| w[side]));
             }
@@ -134,7 +146,8 @@ impl Job {
             tile: Tile { recipe, origin, pixels: Rc::default(), stood: Rc::default() },
             kerbs: [0, 1].map(|side| eased(&raw[side], &least[side])),
             start,
-            past: vec![[0.0; 2]; ACROSS * DOWN],
+            lined: lined.map(|line| footing(&line)),
+            past: vec![[0.0; 3]; ACROSS * DOWN],
             step: 0,
         })
     }
@@ -159,7 +172,9 @@ impl Job {
                 let s = ((p.at - self.start) / GRID - 0.5).clamp(0.0, (kerb.len() - 1) as f64);
                 let (k, t) = (s as usize, s.fract());
                 let width = kerb[k] + (kerb[(k + 1).min(kerb.len() - 1)] - kerb[k]) * t;
-                self.past[j * ACROSS + i] = [p.off - width, p.off].map(|v| v as f32);
+                let lined = &self.lined[usize::from(p.right)];
+                let foot = lined[(((p.at - self.start) * POINTS as f64 / BAND) as usize).min(lined.len() - 1)];
+                self.past[j * ACROSS + i] = [(p.off - width) as f32, p.off as f32, foot];
             }
         }
     }
@@ -175,8 +190,7 @@ impl Job {
         let level = |past: f32| (127.5 - past * (127.5 / 4.0)).round().clamp(0.0, 255.0) as u8;
         let mut pixels = vec![0; 4 * COUNT];
         for (n, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-            let v = level(past(0, n));
-            (pixel[0], pixel[1]) = (v, v);
+            (pixel[0], pixel[1]) = (level(past(0, n)), (255.0 * past(2, n)).round() as u8);
         }
         // A kerb smoothed over several metres may cut a tight bend.
         // Mark a narrow minimum paved strip under the actual fitted ink.

@@ -356,7 +356,19 @@ fn network_smooth(world: vec2f) -> vec2f {
 // to the map, not the perceived width: that cannot hold along the path.
 fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
     let seen = observed(world);
-    return vec2f(4.0 - 8.0 * mix(seen.r, seen.g, trusted), seen.b);
+    let width = select(mix(seen.r, seen.g, trusted), seen.r, aerial.pavement.x > 1.5);
+    return vec2f(4.0 - 8.0 * width, seen.b);
+}
+
+// What people on foot find at a place on the road edge: 1 is a raised kerb,
+// 0 a wall and a half open or unknown. Along the kerb of a laid road that is
+// settled for good (laid/lined.rs). Elsewhere it is what the car remembers.
+fn footing(at: vec2f) -> f32 {
+    let scan = measured_edge(at);
+    let known = mix(0.5, scan.foot, scan.sure);
+    if (aerial.pavement.x < 1.5) { return known; }
+    let laid = observed(at);
+    return mix(laid.g, known, smoothstep(2.5, 3.5, abs(4.0 - 8.0 * laid.r)));
 }
 
 fn observed(world: vec2f) -> vec4f {

@@ -7,7 +7,7 @@
 //! forgotten together. What is known at a time depends only on the packets
 //! of the last [`KEPT`] stretches, however the viewer got there: playing, a
 //! seek and a capture agree exactly. Standing still adds and loses nothing.
-use super::outline::{outline, Outline};
+use super::outline::{along_edges, outline, Lip, Outline};
 use super::{off_tracks, ObsPoint};
 use crate::analysis::pose::{pose_at, through, PoseSample};
 use crate::analysis::route::LocalPose;
@@ -179,6 +179,19 @@ impl Evidence {
         });
     }
 
+    /// The ground under vehicles, and whether they move. Remembers the others.
+    fn park(&mut self, tracks: &[(Track, bool)], pose: &PoseSample) -> Vec<(Parked, bool)> {
+        let (car, ahead) = self.place(pose);
+        let left = Vec2::new(ahead.y, -ahead.x);
+        tracks.iter().filter(|(t, _)| t.length <= 25. && t.width <= 10.).map(|&(t, moving)| {
+            let (sin, cos) = t.yaw.sin_cos();
+            let axis = ahead * cos - left * sin;
+            let area = Parked { centre: car + ahead * t.x + left * t.y, axis, half: Vec2::new(t.length, t.width) * 0.5 + 0.3, range: t.x * t.x + t.y * t.y };
+            if !moving && t.length > 1.5 { area.note(&mut self.parked); }
+            (area, moving)
+        }).collect()
+    }
+
     /// One drivable area scan. `area` is 0 on the road and 240 off it.
     /// Ground under a parked vehicle is a guess, under a moving one road.
     pub fn scan(&mut self, area: &[u8], tracks: &[(Track, bool)], pose: &PoseSample, covered: &mut Vec<u8>) {
@@ -186,14 +199,7 @@ impl Evidence {
         let left = Vec2::new(ahead.y, -ahead.x);
         covered.clear();
         covered.resize(SIZE * SIZE, 0);
-        for (t, moving) in tracks {
-            if t.length > 25. || t.width > 10. { continue; }
-            let (sin, cos) = t.yaw.sin_cos();
-            let axis = ahead * cos - left * sin;
-            let area = Parked { centre: car + ahead * t.x + left * t.y, axis, half: Vec2::new(t.length, t.width) * 0.5 + 0.3, range: t.x * t.x + t.y * t.y };
-            stamp(covered, area, if *moving { 2 } else { 1 });
-            if !moving && t.length > 1.5 { area.note(&mut self.parked); }
-        }
+        for (area, moving) in self.park(tracks, pose) { stamp(covered, area, if moving { 2 } else { 1 }); }
         let [half, rear, front] = BODY;
         stamp(covered, Parked { centre: car + ahead * (front - rear) * 0.5, axis: ahead, half: Vec2::new((front + rear) * 0.5, half), range: 0. }, 3);
 
@@ -332,6 +338,34 @@ fn steps<'a>(poses: &'a [LocalPose], times: impl Fn(usize) -> f64 + 'a, count: u
     })
 }
 
+fn tracks(log: &Log, time: f64) -> &[Track] {
+    log.tracks.sample(time).map_or(&[], |j| log.tracks.items(j))
+}
+
+/// The tracks at `time`, and whether each moves.
+fn around(log: &Log, time: f64) -> Vec<(Track, bool)> {
+    let speed = log.speed.sample(time).map(|&v| f64::from(v));
+    let yaw = log.motion.sample(time).map(|m| f64::from(m.yaw_rate));
+    tracks(log, time).iter().map(|t| (*t, ground_velocity(t, speed, yaw).is_some_and(|(f, l)| f.hypot(l) > 2.))).collect()
+}
+
+/// What lines a road whose edges are known, by the returns between two times.
+/// Each edge is a line in the pose plane (east, north) near `centre`, with its
+/// land to the right and points `outline::STEP` apart.
+pub fn beside(log: &Log, centre: &PoseSample, [after, until]: [f64; 2], edges: [Vec<[f64; 2]>; 2]) -> [Vec<Lip>; 2] {
+    let mut evidence = Evidence::default();
+    evidence.clear(centre, 0.);
+    let count = log.edges.index_at(until).map_or(0, |i| i + 1);
+    for s in steps(through(&log.poses, until), |i| log.edges.time(i), count, 0., after, false) {
+        evidence.edges(&off_tracks(log.edges.items(s.index), tracks(log, s.time)), &s.pose);
+        evidence.park(&around(log, s.time), &s.pose);
+    }
+    evidence.unpark(&mut vec![]);
+    let [x, y] = evidence.corner.map(metres);
+    let edges = edges.map(|edge| edge.into_iter().map(|[east, north]| Vec2::new((east - x) as f32, (-north - y) as f32)).collect());
+    along_edges(&evidence, edges)
+}
+
 impl Memory {
     /// Adds what has arrived by `time`, or starts over from the packets that
     /// still count. Stops short at a raster that has yet to load.
@@ -390,17 +424,12 @@ impl Memory {
             }
             // A scan lags the returns, so it can still belong to the one before.
             let Some(part) = self.stretches.iter_mut().rfind(|b| b.number == number) else { continue };
-            let tracks = log.tracks.sample(s.time).map_or(&[][..], |j| log.tracks.items(j));
             if s.raster {
-                let speed = log.speed.sample(s.time).map(|&v| f64::from(v));
-                let yaw = log.motion.sample(s.time).map(|m| f64::from(m.yaw_rate));
-                let moving = |t: &Track| ground_velocity(t, speed, yaw).is_some_and(|(f, l)| f.hypot(l) > 2.);
-                let around: Vec<_> = tracks.iter().map(|t| (*t, moving(t))).collect();
-                part.evidence.scan(&self.pixels, &around, &s.pose, &mut self.covered);
+                part.evidence.scan(&self.pixels, &around(log, s.time), &s.pose, &mut self.covered);
                 // Only the last change can still be on its way in.
                 if left < 2 { self.learn(s); }
             } else {
-                part.evidence.edges(&off_tracks(log.edges.items(s.index), tracks), &s.pose);
+                part.evidence.edges(&off_tracks(log.edges.items(s.index), tracks(log, s.time)), &s.pose);
             }
         }
         self.until = Some(now.max(after));
@@ -438,7 +467,7 @@ const _: () = assert!(CELL * SIZE as f32 / 2. > REACH);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::barriers::outline::{Face, Lip};
+    use crate::analysis::barriers::outline::Face;
     use crate::analysis::route::add_pose;
     use crate::log::model::{Motion, Scan};
 

@@ -7,11 +7,13 @@
 mod court;
 mod hatch;
 mod kerb;
+mod lined;
 pub mod tile;
 mod zebras;
 
 use self::court::{Beside, Court};
 use self::kerb::Widths;
+use self::lined::Lined;
 pub use self::zebras::Map;
 use self::zebras::{agree, Zebras, SAME};
 use super::lane_road;
@@ -25,7 +27,7 @@ use crate::analysis::pose::{drive_poses, relative, with_poses, PoseSample};
 use crate::analysis::road_paint::PaintRules;
 use crate::analysis::route::{Pose, Timed};
 use crate::analysis::signs::BICYCLE;
-use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COUNT};
+use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::world::{Kind, Section, World, DRIVEN_HALF_WIDTH};
 use crate::log::model::Log;
 use std::rc::Rc;
@@ -113,6 +115,20 @@ impl Track {
         self.locate(p).at
     }
 
+    /// Where the path is after `at` metres, and its direction there.
+    fn place(&self, at: f64) -> ([f64; 2], [f64; 2]) {
+        const EITHER: f64 = 2.0;
+        let point = |at: f64| {
+            let k = self.points.partition_point(|p| p.1 <= at).clamp(1, self.points.len() - 1);
+            let ((a, from), (b, to)) = (self.points[k - 1], self.points[k]);
+            let t = (at - from) / (to - from).max(1e-9);
+            [0, 1].map(|i| a[i] + (b[i] - a[i]) * t)
+        };
+        let (a, b) = (point(at - EITHER), point(at + EITHER));
+        let along = [b[0] - a[0], b[1] - a[1]];
+        (point(at), Place { off: 0., at, right: false, along }.unit())
+    }
+
     /// The point of the path nearest to `p`. Of two passes the first wins
     /// unless the other is clearly closer.
     fn locate(&self, p: [f64; 2]) -> Place {
@@ -149,6 +165,12 @@ fn to_scene(at: &PoseSample, [e, n]: [f64; 2]) -> [f64; 2] {
     let (s, c) = at.heading.sin_cos();
     let (e, n) = (e - at.east, n - at.north);
     [e * s - n * c, -e * c - n * s]
+}
+
+/// The texel of a scan at a point of its scene.
+fn texel([x, z]: [f64; 2]) -> Option<usize> {
+    let (u, v) = ((COL + x * SCALE).round(), (ROW + z * SCALE).round());
+    ((0.0..WIDTH as f64).contains(&u) && (0.0..HEIGHT as f64).contains(&v)).then(|| v as usize * WIDTH + u as usize)
 }
 
 /// A whole scan can be displaced by more than PAIR. Up to a lane marking's
@@ -287,6 +309,8 @@ struct Laying {
     doubtful: Vec<Stripe>,
     /// Paved ground beside the road.
     court: Option<Court>,
+    /// What stands at its kerbs.
+    lined: Lined,
     /// What the map said about zebras here.
     zebras: Vec<Zebra>,
 }
@@ -672,6 +696,7 @@ impl Laid {
             let other = joined[s].then(|| self.band(band.index + 2 * s as i64 - 1)).flatten()?;
             Some((other, relative(Some(&band.origin), Some(&other.origin))))
         });
+        let widths = [0, 1].map(|s| sides[s].as_ref().map(|(other, _)| (other.index, other.width)));
         let owner = |at: f64| ((at / BAND).floor() as i64).clamp(ends[0], ends[1]);
         let mut curves: Vec<Curve> = band.fit.curves.iter().map(|curve| {
             let mut out = curve.clone();
@@ -786,6 +811,10 @@ impl Laid {
         let mut width = kerb::NARROW;
         if let Some(area) = area { band.reach(&curves, area, &mut width); }
         let court = area.and_then(|a| band.beside.court(&band.origin, a));
+        let lined = self.span.map_or_else(Lined::default, |span| lined::look(log, span, band, |at| {
+            let next = || widths[usize::from(at > (band.index as f64 + 0.5) * BAND)];
+            std::iter::once((band.index, width)).chain(next()).find_map(|(k, w)| Some(w[kerb::cell(k, at)?])).unwrap_or(kerb::NARROW[0])
+        }, area));
         let seen: Vec<f64> = band.crossings.iter().map(|c| &c.bars).chain(theirs.iter().flatten().map(|t| &t.0)).filter_map(|b| band.crossed(b)).collect();
         for (zebra, &at) in zebras.iter().zip(&known).filter(|(_, at)| !seen.iter().any(|s| (s - *at).abs() < SAME)) {
             let missed = band.zebra(zebra, [&band.width, &width]);
@@ -806,7 +835,7 @@ impl Laid {
             strokes.extend(band.hatch(&whole, area, self.rules, |at| owner(at) == band.index, dashed));
         }
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, zebras }
+        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, lined, zebras }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.

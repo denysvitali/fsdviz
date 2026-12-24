@@ -195,10 +195,9 @@ impl Laid<'_> {
     }
 }
 
-/// Metres past the outline of the driven and painted road at a scene point,
-/// None off the tile.
+/// Metres past the kerb of a laid road at a scene point, None off the tile.
 pub fn beyond(distances: &[u8], placement: [f32; 4], p: [f32; 2]) -> Option<f32> {
-    past(distances, placement, p, 1)
+    past(distances, placement, p, 0)
 }
 
 fn past(distances: &[u8], [c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2], channel: usize) -> Option<f32> {
@@ -342,9 +341,7 @@ mod tests {
         // Behind the car, looking back: left and right swap.
         let [left, right, end] = handover(&pixels, [1., 0., 0., 0.], &[[0., 0.], [0., 90.]]).unwrap();
         assert!((left - 6.).abs() < 0.6 && (right - 15.).abs() < 0.6 && (end - 10.).abs() < 2., "{left} {right} {end}");
-        let mut both = pixels.clone();
-        both.chunks_exact_mut(4).for_each(|c| c[1] = c[0]);
-        let past = |x| beyond(&both, [1., 0., 2., 0.], [x, -20.]);
+        let past = |x| beyond(&pixels, [1., 0., 2., 0.], [x, -20.]);
         assert!(past(0.).unwrap() < -3.9 && past(5.).unwrap() > 3.9 && past(60.).is_none());
         // A path that stops short or nothing seen there.
         assert_eq!(handover(&pixels, [1., 0., 0., 0.], &path[..2]), None);

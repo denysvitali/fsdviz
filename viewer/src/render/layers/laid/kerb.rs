@@ -2,13 +2,12 @@
 //! an area, so that the kerb runs along the street by construction. The
 //! lanes, lines and rows of vehicles beside the path widen it. Side streets
 //! are the map's.
-use super::{all_poses, to_plane, to_scene, Laid, Place, Span, Track, BAND, DRIVEN_HALF_WIDTH};
+use super::{all_poses, texel, to_plane, to_scene, Laid, Place, Span, Track, BAND, DRIVEN_HALF_WIDTH};
 use crate::analysis::lane_fit::Curve;
 use crate::analysis::lane_history::Fitted;
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample};
 use crate::analysis::route::{Pose, Timed};
-use crate::analysis::terrain::{COL, HEIGHT, ROW, SCALE, WIDTH};
 use crate::log::model::Log;
 use crate::render::layers::lane_road::{span, vehicle};
 
@@ -148,10 +147,7 @@ impl super::Band {
     /// drive, runs up to without a break. A bus bay or a turning lane is
     /// that wide for a few metres only, and maps rarely know them.
     pub(super) fn reach(&self, curves: &[Curve], area: &[u8], width: &mut Widths) {
-        let drivable = |[x, z]: [f64; 2]| {
-            let (u, v) = ((COL + x * SCALE).round(), (ROW + z * SCALE).round());
-            (0.0..WIDTH as f64).contains(&u) && (0.0..HEIGHT as f64).contains(&v) && area[v as usize * WIDTH + u as usize] < OFF
-        };
+        let drivable = |p| texel(p).is_some_and(|i| area[i] < OFF);
         for n in curves.iter().flatten().filter(|n| n.alpha > 0.4) {
             let p = to_plane(&self.origin, n.p);
             let Place { off, at, right, along } = self.track.locate(p);
@@ -175,7 +171,7 @@ impl super::Band {
 }
 
 /// The widest or narrowest value within `reach`.
-fn rank(v: &[f64], reach: usize, pick: fn(f64, f64) -> f64) -> Vec<f64> {
+pub(super) fn rank(v: &[f64], reach: usize, pick: fn(f64, f64) -> f64) -> Vec<f64> {
     (0..v.len()).map(|i| v[i.saturating_sub(reach)..(i + reach + 1).min(v.len())].iter().copied().fold(v[i], pick)).collect()
 }
 

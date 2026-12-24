@@ -418,7 +418,7 @@ impl Court {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::analysis::pose::relative;
     use crate::analysis::road_paint::PaintRules;
@@ -434,10 +434,10 @@ mod tests {
     /// the drive, yaw and speed, walls between two points, and how closed
     /// the ground looks there.
     #[derive(Default)]
-    struct Scene<'a> {
-        vehicles: &'a [[f32; 4]],
-        walls: &'a [[[f32; 2]; 2]],
-        closed: Option<fn(f64, f64) -> f64>,
+    pub struct Scene<'a> {
+        pub vehicles: &'a [[f32; 4]],
+        pub walls: &'a [[[f32; 2]; 2]],
+        pub closed: Option<fn(f64, f64) -> f64>,
     }
 
     impl Scene<'_> {
@@ -477,21 +477,26 @@ mod tests {
             log
         }
 
-        /// Whether the ground is paved or taken by a vehicle, seven seconds
-        /// and 91 m into the drive.
-        fn taken(&self, from: f64) -> impl Fn(f32, f32) -> [bool; 2] {
+        /// The tile after playing between two times, its placement and the
+        /// vehicles beside the road.
+        pub fn play(&self, from: f64, to: f64) -> (Rc<Vec<u8>>, [f32; 4], Rc<Vec<Hull>>) {
             let log = self.log();
             let (mut laid, mut tiles) = (Laid::default(), Tiles::default());
-            for i in 0..=((7. - from) * 10.) as usize {
+            for i in 0..=((to - from) * 10.) as usize {
                 let pose = at(&log, from + i as f64 / 10.);
                 while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
                 while tiles.follow(&laid, &pose, true).unwrap().1 {}
             }
-            let pose = at(&log, 7.);
+            let pose = at(&log, to);
             let tile = tiles.follow(&laid, &pose, true).unwrap().0;
             let r = relative(Some(&pose), Some(&tile.origin));
-            let placement = [r.c, r.s, r.dx, r.dz].map(|v| v as f32);
-            let (pixels, stood) = (Rc::clone(&tile.pixels), Rc::clone(&tile.stood));
+            (Rc::clone(&tile.pixels), [r.c, r.s, r.dx, r.dz].map(|v| v as f32), Rc::clone(&tile.stood))
+        }
+
+        /// Whether the ground is paved or taken by a vehicle, seven seconds
+        /// and 91 m into the drive.
+        fn taken(&self, from: f64) -> impl Fn(f32, f32) -> [bool; 2] {
+            let (pixels, placement, stood) = self.play(from, 7.);
             move |along, left| {
                 let on = |stood: &[Hull]| seen::Laid { tile: &pixels, placement, stood }.beside([-left, 91. - along], 0.);
                 let paved = on(&[]);

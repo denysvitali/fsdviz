@@ -12,7 +12,7 @@ const LEVEL: f32 = 0.29;
 const KNOWN: f32 = 0.015;
 const SURE: f32 = 0.15;
 /// Distance between points, metres.
-const STEP: f32 = 0.5;
+pub const STEP: f32 = 0.5;
 /// Shorter outlines are noise or a post.
 const SHORTEST: f32 = 5.;
 /// Returns this far to either side of the boundary can belong to its lip.
@@ -570,6 +570,26 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     [lip, face, far]
 }
 
+/// Closes the gaps in a wall and drops one that is too short.
+fn mend(wall: &mut [Lip], parked: &[Parked], returns: &Hash) {
+    bridge(wall, parked, returns);
+    for run in wall.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
+        if run[0].height > LOW && run.len() as f32 * STEP < WALL { run.iter_mut().for_each(|p| p.height = 0.); }
+    }
+}
+
+/// The lips along two known edges of a road. Each has its land to the right
+/// and points `STEP` apart, metres from the corner of the grid.
+pub fn along_edges(evidence: &Evidence, edges: [Vec<Vec2>; 2]) -> [Vec<Lip>; 2] {
+    let returns = Hash::new(&evidence.returns);
+    edges.map(|edge| {
+        if edge.len() < 3 { return vec![]; }
+        let [mut lip, ..] = fit(edge, &returns, |_, _| 1.);
+        mend(&mut lip, &evidence.parked, &returns);
+        lip
+    })
+}
+
 /// Closes gaps of up to `GAP` metres in a wall where returns still show it:
 /// behind a parked vehicle, or where they are few. A driveway has none. It
 /// has to run along the edge, not across the tip of an island.
@@ -687,12 +707,7 @@ pub fn outline(evidence: &Evidence) -> Outline {
     for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
         let speck = speck(&line);
         let [mut lip, mut face, mut behind] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
-        for wall in [&mut lip, &mut face, &mut behind] {
-            bridge(wall, &evidence.parked, &returns);
-            for run in wall.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
-                if run[0].height > LOW && run.len() as f32 * STEP < WALL { run.iter_mut().for_each(|p| p.height = 0.); }
-            }
-        }
+        for wall in [&mut lip, &mut face, &mut behind] { mend(wall, &evidence.parked, &returns); }
         tell(&mut lip, &returns, strip);
         if !face.is_empty() { tell(&mut face, &returns, strip); }
         lines.push(lip);
