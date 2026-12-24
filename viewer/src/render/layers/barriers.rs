@@ -55,15 +55,21 @@ struct Rising {
 /// new one. They differ by centimetres where both know a wall.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
+    const SAME: f64 = 0.8;
     let nearest = |runs: &[Run], p: &EdgePoint| {
-        runs.iter().flat_map(|r| r.line.windows(2)).filter_map(|w| {
-            let (a, b) = (w[0], w[1]);
+        let mut best = (SAME * SAME, None);
+        for w in runs.iter().flat_map(|r| r.line.windows(2)) {
+            let (a, b) = (&w[0], &w[1]);
+            // Nearly all are out of reach.
+            let apart = |p: f64, a: f64, b: f64| a - p > SAME && b - p > SAME || p - a > SAME && p - b > SAME;
+            if apart(p.x, a.x, b.x) || apart(p.z, a.z, b.z) { continue; }
             let (x, z) = (b.x - a.x, b.z - a.z);
             let t = (((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z).max(1e-9)).clamp(0., 1.);
             let q = EdgePoint { x: a.x + t * x, z: a.z + t * z, h: a.h + t * (b.h - a.h) };
-            let d = (p.x - q.x).hypot(p.z - q.z);
-            (d < 0.8).then_some((d, q))
-        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, q)| q)
+            let d = (p.x - q.x).powi(2) + (p.z - q.z).powi(2);
+            if d < best.0 { best = (d, Some(q)); }
+        }
+        best.1
     };
     let foot = |p: &EdgePoint| EdgePoint { h: 0., ..*p };
     let mut out: Vec<_> = new.iter().map(|run| {
@@ -77,8 +83,10 @@ fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
         Rising { face: run.face, from: from.into_iter().zip(&run.line).map(|(q, p)| if whole(p) { *p } else { q.unwrap_or(foot(p)) }).collect(), to: run.line.clone() }
     }).collect();
     for run in old {
-        for gone in run.line.chunk_by(|a, b| nearest(new, a).is_none() && nearest(new, b).is_none()).filter(|c| c.len() > 1) {
-            out.push(Rising { face: run.face, from: gone.to_vec(), to: gone.iter().map(foot).collect() });
+        let line: Vec<_> = run.line.iter().map(|p| (nearest(new, p).is_none(), *p)).collect();
+        for gone in line.chunk_by(|a, b| a.0 && b.0).filter(|c| c.len() > 1) {
+            let from: Vec<_> = gone.iter().map(|p| p.1).collect();
+            out.push(Rising { face: run.face, to: from.iter().map(foot).collect(), from });
         }
     }
     out

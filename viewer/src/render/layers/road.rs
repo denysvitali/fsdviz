@@ -497,13 +497,15 @@ pub struct Road {
 fn live_coverage(layer: &mut crate::analysis::surface::Layer, area: &[u8], work: &mut [u8], scratch: &mut [u8]) {
     const R: usize = 2;
     const SIDE: u16 = 2 * R as u16 + 1;
+    // Five loads a pixel: unlike a running sum they fit in vectors.
     fn along(src: &[u8], dst: &mut [u8]) {
-        for (row, out) in src.chunks_exact(WIDTH).zip(dst.chunks_exact_mut(WIDTH)) {
-            let mut sum = R as u16 * u16::from(row[0]) + row[..=R].iter().copied().map(u16::from).sum::<u16>();
-            for (x, o) in out.iter_mut().enumerate() {
-                *o = ((sum + R as u16) / SIDE) as u8;
-                sum += u16::from(row[(x + R + 1).min(WIDTH - 1)]);
-                sum -= u16::from(row[x.saturating_sub(R)]);
+        let mut wide = [0u16; WIDTH + 2 * R];
+        for (row, out) in src.as_chunks::<WIDTH>().0.iter().zip(dst.as_chunks_mut::<WIDTH>().0) {
+            wide[..R].fill(row[0].into());
+            wide[R..].iter_mut().zip(row).for_each(|(w, &v)| *w = v.into());
+            wide[R + WIDTH..].fill(row[WIDTH - 1].into());
+            for x in 0..WIDTH {
+                out[x] = ((wide[x] + wide[x + 1] + wide[x + 2] + wide[x + 3] + wide[x + 4] + R as u16) / SIDE) as u8;
             }
         }
     }
@@ -526,8 +528,8 @@ fn live_coverage(layer: &mut crate::analysis::surface::Layer, area: &[u8], work:
     across(scratch, work);
     along(work, scratch);
     across(scratch, work);
-    for (pixel, &inverse) in layer.data.chunks_exact_mut(4).zip(work.iter()) {
-        pixel.copy_from_slice(&[240u8.saturating_sub(inverse), 0, 0, 0]);
+    for (pixel, &inverse) in layer.data.as_chunks_mut::<4>().0.iter_mut().zip(work.iter()) {
+        *pixel = u32::from(240u8.saturating_sub(inverse)).to_le_bytes();
     }
     layer.version = layer.version.wrapping_add(1);
 }

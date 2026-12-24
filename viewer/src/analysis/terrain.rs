@@ -527,8 +527,8 @@ impl ScanFilter {
             return Ok(false);
         }
         for ((o, &s), &w) in out[..COUNT].iter_mut().zip(&own.sum).zip(&own.weights) {
-            // No scan: 0 / 0 casts to 0.
-            *o = (s / w + 0.5) as u8;
+            // No scan: 0 / 0 casts to 0. A cast straight to u8 is ten times slower.
+            *o = (s / w + 0.5) as u32 as u8;
         }
         self.sums.push(own);
         Ok(true)
@@ -537,7 +537,8 @@ impl ScanFilter {
 
 // Inverse warp of a scan into the key's grid, bilinear. A key averages
 // several scans while the car drives, so the inner loop is in 1/65536 texel
-// integers and runs only over the columns that land in the scan.
+// integers and runs only over the columns that land in the scan. Between
+// two scans it hardly turns, and long runs step from texel to texel.
 fn accumulate(src: &[u8], t: &Relative, w: f64, sum: &mut [f32], weights: &mut [f32]) {
     const ONE: f64 = 65536.0;
     let Relative { c, s, dx, dz } = *t;
@@ -553,6 +554,23 @@ fn accumulate(src: &[u8], t: &Relative, w: f64, sum: &mut [f32], weights: &mut [
     let y0 = ROW + SCALE * dz + s * COL - c * ROW;
     let (wm, hm) = ((WIDTH - 1) as f64, (HEIGHT - 1) as f64);
     let (across, down) = ((c * ONE).round() as i32, (-s * ONE).round() as i32);
+    // The runs get too short to be worth it.
+    let turned = (across - 65536).abs() + down.abs() > 16000;
+    // The texel of a cell and how far in it is. The steps' rounding can end a
+    // hair outside: clamp to the border.
+    let texel = |u: i32, v: i32| {
+        let (x, y) = (u.max(0) as u32, v.max(0) as u32);
+        let (col, row) = ((x >> 16).min(WIDTH as u32 - 2), (y >> 16).min(HEIGHT as u32 - 2));
+        ([col as usize, row as usize], [x - (col << 16), y - (row << 16)])
+    };
+    let sample = |([col, row], at): ([usize; 2], [u32; 2])| {
+        let [fx, fy] = at.map(|v| (v >> 8).min(256));
+        let k = row * WIDTH + col;
+        let cells = &src[k..k + WIDTH + 2];
+        let [a, b, c, d] = [cells[0], cells[1], cells[WIDTH], cells[WIDTH + 1]].map(u32::from);
+        let (top, bottom) = (a * (256 - fx) + b * fx, c * (256 - fx) + d * fx);
+        (top * (256 - fy) + bottom * fy) as f32 / 65536.0
+    };
     for (i, (sum, weights)) in sum.chunks_exact_mut(WIDTH).zip(weights.chunks_exact_mut(WIDTH)).enumerate() {
         let (x, y) = (x0 + i as f64 * s, y0 + i as f64 * c);
         // Columns where 0 <= start + step * column <= end.
@@ -567,21 +585,56 @@ fn accumulate(src: &[u8], t: &Relative, w: f64, sum: &mut [f32], weights: &mut [
         let mut u = ((x + lo * c) * ONE).round() as i32;
         let mut v = ((y - lo * s) * ONE).round() as i32;
         let columns = lo as usize..hi as usize + 1;
-        for (sum, weight) in sum[columns.clone()].iter_mut().zip(&mut weights[columns]) {
-            // The steps' rounding can end a hair outside: clamp to the border.
-            let (x, y) = (u.max(0) as u32, v.max(0) as u32);
-            let (col, row) = (((x >> 16) as usize).min(WIDTH - 2), ((y >> 16) as usize).min(HEIGHT - 2));
-            let fx = ((x - ((col as u32) << 16)) >> 8).min(256);
-            let fy = ((y - ((row as u32) << 16)) >> 8).min(256);
-            let k = row * WIDTH + col;
-            let cells = &src[k..k + WIDTH + 2];
-            let [a, b, c, d] = [cells[0], cells[1], cells[WIDTH], cells[WIDTH + 1]].map(u32::from);
-            let (top, bottom) = (a * (256 - fx) + b * fx, c * (256 - fx) + d * fx);
-            *sum += w * ((top * (256 - fy) + bottom * fy) as f32 / 65536.0);
-            *weight += w;
-            u += across;
-            v += down;
+        weights[columns.clone()].iter_mut().for_each(|v| *v += w);
+        let mut sum = &mut sum[columns];
+        if turned {
+            for sum in sum {
+                *sum += w * sample(texel(u, v));
+                u += across;
+                v += down;
+            }
+            continue;
         }
+        while !sum.is_empty() {
+            let at @ ([col, row], [fx, fy]) = texel(u, v);
+            let run = if u < 0 || v < 0 { 1 } else { stays(fx, across - 65536).min(stays(fy, down)).min(WIDTH - 1 - col).min(sum.len()) };
+            let (now, rest) = sum.split_at_mut(run);
+            if run > 1 {
+                let k = row * WIDTH + col;
+                blend(now, &src[k..=k + run], &src[k + WIDTH..=k + WIDTH + run], [fx, fy].map(|v| v as u16), [across, down].map(|v| v as u16), w);
+            } else {
+                now[0] += w * sample(at);
+            }
+            sum = rest;
+            u += across * run as i32;
+            v += down * run as i32;
+        }
+    }
+}
+
+/// How many cells from `at`, in 1/65536 texel, stay in its texel when each
+/// goes `step` further.
+fn stays(at: u32, step: i32) -> usize {
+    match step {
+        _ if at >= 65536 => 1,
+        0 => usize::MAX,
+        1.. => ((65535 - at) / step as u32) as usize + 1,
+        _ => (at / step.unsigned_abs()) as usize + 1,
+    }
+}
+
+/// The cells of a run between two rows of texels, in wrapping 16-bit steps so
+/// that eight fit in a vector.
+#[inline(never)]
+fn blend(sum: &mut [f32], top: &[u8], low: &[u8], [fx, fy]: [u16; 2], [across, down]: [u16; 2], w: f32) {
+    let n = sum.len();
+    let (a, b, c, d) = (&top[..n], &top[1..=n], &low[..n], &low[1..=n]);
+    for i in 0..n {
+        let x = fx.wrapping_add(across.wrapping_mul(i as u16)) >> 8;
+        let y = fy.wrapping_add(down.wrapping_mul(i as u16)) >> 8;
+        let mix = |a: u8, b: u8| u16::from(a) * (256 - x) + u16::from(b) * x;
+        let (top, low) = (mix(a[i], b[i]), mix(c[i], d[i]));
+        sum[i] += w * ((u32::from(top) * u32::from(256 - y) + u32::from(low) * u32::from(y)) as f32 / 65536.0);
     }
 }
 
@@ -734,7 +787,8 @@ pub(crate) mod tests {
     #[test]
     fn a_turned_scan_warps_to_within_a_level_of_exact_bilinear_sampling() {
         let src: Vec<u8> = (0..COUNT).map(|i| (127.0 + 60.0 * ((i % WIDTH) as f64 / 9.0).sin() + 60.0 * ((i / WIDTH) as f64 / 7.0).cos()) as u8).collect();
-        for (yaw, dx, dz) in [(0.0, 0.4, -7.3), (0.2, 3.0, 5.0), (-1.4, -9.0, 20.0), (3.0, 1.0, -60.0), (0.0, 500.0, 0.0)] {
+        // Also so little that most of a row steps from texel to texel.
+        for (yaw, dx, dz) in [(0.0, 0.4, -7.3), (0.0, -2.0, 5.0), (0.002, 0.3, -2.7), (-0.03, -0.6, -1.9), (0.2, 3.0, 5.0), (-1.4, -9.0, 20.0), (3.0, 1.0, -60.0), (0.0, 500.0, 0.0)] {
             let t = Relative { dx, dz, c: f64::cos(yaw), s: f64::sin(yaw) };
             let (mut sum, mut weights) = (vec![0.0; COUNT], vec![0.0; COUNT]);
             accumulate(&src, &t, 0.7, &mut sum, &mut weights);

@@ -398,7 +398,9 @@ impl Painter {
                 let near = f32::from(near) / 255.;
                 // Gardens fill a suburb. Commercial blocks and old towns are
                 // paved from wall to wall.
-                let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * (zone - 0.45).max(0.));
+                // `max` is a call in WebAssembly.
+                let zoned = if zone > 0.45 { zone - 0.45 } else { 0. };
+                let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * zoned);
                 if lot >= 1. {
                     cover[..3].copy_from_slice(&LOT);
                     *kinds = PAVED;

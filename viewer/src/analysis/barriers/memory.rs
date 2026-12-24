@@ -167,10 +167,7 @@ impl Evidence {
         if left >= right { return; }
         for y in dy.max(0)..(dy + n).min(n) {
             let src = &other.cells[((y - dy) * n + left - dx) as usize..][..(right - left) as usize];
-            for (a, b) in self.cells[(y * n + left) as usize..].iter_mut().zip(src) {
-                a[0] += b[0];
-                a[1] += b[1];
-            }
+            for (a, b) in self.cells[(y * n + left) as usize..].as_flattened_mut().iter_mut().zip(src.as_flattened()) { *a += b; }
         }
         let offset = Vec2::new(dx as f32, dy as f32) * CELL;
         self.returns.extend(other.returns.iter().map(|r| Return { at: r.at + offset, ..*r }));
@@ -216,15 +213,25 @@ impl Evidence {
         let first = |v: f32| ((v - REACH) / CELL).clamp(0., SIZE as f32) as usize;
         let last = |v: f32| ((v + REACH) / CELL).clamp(0., SIZE as f32) as usize;
         let scale = SCALE as f32;
+        let columns = first(car.x)..last(car.x);
+        let mut weights = [0.; SIZE];
         for y in first(car.y)..last(car.y) {
-            for x in first(car.x)..last(car.x) {
+            // In vectors, unlike what follows.
+            let down = (y as f32 + 0.5) * CELL - car.y;
+            for (x, weight) in weights.iter_mut().enumerate() {
+                let across = (x as f32 + 0.5) * CELL - car.x;
+                let r2 = across * across + down * down;
+                // `min` is a call in WebAssembly.
+                let rim = (REACH - r2.sqrt()) / FADE;
+                *weight = if rim < 1. { rim } else { 1. } / (1. + (r2 / (NEAR * NEAR)).powi(2));
+            }
+            for (x, &full) in columns.clone().zip(&weights[columns.clone()]) {
                 let d = (Vec2::new(x as f32, y as f32) + 0.5) * CELL - car;
-                let r2 = d.length_squared();
-                if r2 > REACH * REACH { continue; }
+                if d.length_squared() > REACH * REACH { continue; }
                 let (u, v) = (COL as f32 - scale * d.dot(left), ROW as f32 - scale * d.dot(ahead));
                 if !(1.0..(WIDTH - 2) as f32).contains(&u) || !(1.0..(HEIGHT - 2) as f32).contains(&v) { continue; }
                 let i = y * SIZE + x;
-                let mut weight = ((REACH - r2.sqrt()) / FADE).min(1.) / (1. + (r2 / (NEAR * NEAR)).powi(2));
+                let mut weight = full;
                 let mut value = 0.;
                 match covered[i] {
                     3 => weight = 2.,
@@ -232,9 +239,9 @@ impl Evidence {
                     parked => {
                         let (a, b) = (u as usize, v as usize);
                         let (s, t) = (u - a as f32, v - b as f32);
-                        let g = |k: usize| f32::from(area[k]);
-                        let k = b * WIDTH + a;
-                        let (top, low) = (g(k) + (g(k + 1) - g(k)) * s, g(k + WIDTH) + (g(k + WIDTH + 1) - g(k + WIDTH)) * s);
+                        let area = &area[b * WIDTH + a..][..WIDTH + 2];
+                        let [a, b, c, d] = [area[0], area[1], area[WIDTH], area[WIDTH + 1]].map(f32::from);
+                        let (top, low) = (a + (b - a) * s, c + (d - c) * s);
                         value = (top + (low - top) * t) * (1. / 240.);
                         if parked == 1 { weight *= 0.04; }
                     }
