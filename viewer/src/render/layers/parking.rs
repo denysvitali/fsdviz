@@ -4,8 +4,8 @@
 //! in the file.
 //!
 //! With **Road markings** the surface scans feed the paint memory
-//! (`analysis::parking::tracer`), off-thread on the car and a step per frame
-//! in the browser. The road draws its markings. The diagnostic views show
+//! (`analysis::parking::tracer`) on a worker when available. The road
+//! draws its markings. The diagnostic views show
 //! the latest scan as recorded.
 use super::traffic_mesh::affine;
 use crate::analysis::parking::{bay_outline, contour, CONTOUR_HEIGHTS};
@@ -189,13 +189,69 @@ mod gpu {
         data
     }
 
-    /// Decodes in the browser's worker, then works on the main thread in
-    /// steps of a few milliseconds.
+    /// One worker owns the memory for this viewer. Older hosts only offer
+    /// JPEG decoding, so keep a frame-budgeted local tracer as a fallback.
+    #[cfg(target_arch = "wasm32")]
+    struct PaintWorker(Option<js_sys::Function>);
+
+    #[cfg(target_arch = "wasm32")]
+    impl Default for PaintWorker {
+        fn default() -> Self {
+            let worker = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_PARKING__".into()).ok()
+                .and_then(|factory| factory.dyn_ref::<js_sys::Function>()?.call0(&wasm_bindgen::JsValue::NULL).ok())
+                .and_then(|run| run.dyn_into().ok());
+            Self(worker)
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    enum Retry {
+        Expired,
+        Local,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    async fn trace_batch(run: js_sys::Function, file: &RecordFile, restart: bool, shots: Vec<Shot>) -> Result<Trace, Retry> {
+        use crate::analysis::parking::worker::{decode, encode, Request};
+        use js_sys::{Promise, Uint8Array};
+        let count = shots.len();
+        for (i, shot) in shots.into_iter().enumerate() {
+            let read = |s: &Source| bytes(file, s.blob, s.bytes.as_ref().map(|b| b.to_vec()));
+            let jpeg = read(&shot.jpeg).await.map_err(|_| Retry::Local)?;
+            let kerb = match &shot.kerb {
+                Some(kerb) => read(kerb).await.ok(),
+                None => None,
+            };
+            let last = i + 1 == count;
+            let reset = restart && i == 0;
+            let request = Request { restart: reset, last, time: shot.time, scan: shot.scan(vec![], kerb.as_deref()) };
+            let request = encode(request).map_err(|_| Retry::Local)?;
+            let task = run.call5(
+                &wasm_bindgen::JsValue::NULL, &wasm_bindgen::module(),
+                &Uint8Array::from(request.as_slice()), &Uint8Array::from(jpeg.as_slice()),
+                &(SURFACE[0] as u32).into(), &(SURFACE[1] as u32).into(),
+            ).and_then(|task| task.dyn_into::<Promise>()).map_err(|_| Retry::Local)?;
+            let result = JsFuture::from(task).await.and_then(|data| data.dyn_into::<Uint8Array>()).map_err(|_| Retry::Local)?;
+            if result.length() == 0 && !reset { return Err(Retry::Expired); }
+            let trace: Option<Trace> = decode(&result.to_vec()).map_err(|_| Retry::Local)?;
+            match (last, trace) {
+                (true, Some(trace)) => return Ok(trace),
+                (false, None) => {}
+                _ => return Err(Retry::Local),
+            }
+        }
+        Err(Retry::Local)
+    }
+
     #[cfg(target_arch = "wasm32")]
     #[derive(Default)]
     struct Decoder {
         busy: bool,
         pending: Rc<RefCell<VecDeque<Decoded>>>,
+        worker: PaintWorker,
+        /// Independent workers can repeat a revision. Keep the paint cache
+        /// distinct across restarts, including a switch to local tracing.
+        epoch: u64,
         /// Scans of the batch still to read.
         batch: usize,
         tracer: Tracer,
@@ -215,6 +271,7 @@ mod gpu {
     #[cfg(target_arch = "wasm32")]
     enum Decoded {
         Raw(Raw),
+        Traced(Result<Trace, Retry>),
         Fold(bool, Box<Shot>, Vec<u8>, Option<Vec<u8>>),
     }
 
@@ -238,6 +295,14 @@ mod gpu {
                     });
                 }
                 Want::Fold(restart, shots) => {
+                    if restart { self.epoch += 1 << 32; }
+                    if let Some(run) = self.worker.0.clone() {
+                        wasm_bindgen_futures::spawn_local(async move {
+                            let trace = trace_batch(run, &file, restart, shots).await;
+                            pending.borrow_mut().push_back(Decoded::Traced(trace));
+                        });
+                        return;
+                    }
                     self.batch = shots.len();
                     wasm_bindgen_futures::spawn_local(async move {
                         let read = |s: &Source| bytes(&file, s.blob, s.bytes.as_ref().map(|b| b.to_vec()));
@@ -263,7 +328,10 @@ mod gpu {
         /// Folding, voting and reading take a frame each, or go on `until`.
         fn step(&mut self, until: f64) -> Option<Done> {
             loop {
-                let done = self.poll();
+                let mut done = self.poll();
+                if let Some(Done::Trace(trace)) = &mut done {
+                    trace.revision += self.epoch;
+                }
                 let idle = self.left == Left::Nothing && self.pending.borrow().is_empty();
                 if done.is_some() || idle || crate::render::now_ms() >= until { return done; }
             }
@@ -278,15 +346,25 @@ mod gpu {
                     return None;
                 }
                 Left::Reading => {
-                    let trace = self.tracer.read();
                     self.left = Left::Nothing;
                     self.batch -= 1;
                     self.busy = self.batch > 0;
-                    return (!self.busy).then_some(Done::Trace(trace));
+                    if self.busy {
+                        self.tracer.finish_scan();
+                        return None;
+                    }
+                    return Some(Done::Trace(self.tracer.read()));
                 }
             }
             let next = self.pending.borrow_mut().pop_front()?;
             match next {
+                Decoded::Traced(result) => {
+                    self.busy = false;
+                    if matches!(result, Err(Retry::Local)) { self.worker.0 = None; }
+                    // An empty result asks Feed to replay the retained shots.
+                    // The previous paint stays on screen while they catch up.
+                    Some(Done::Trace(result.unwrap_or_default()))
+                }
                 Decoded::Raw(raw) => {
                     self.busy = false;
                     Some(Done::Raw(raw))
@@ -357,7 +435,11 @@ mod gpu {
                         let grey = shot.jpeg.bytes.as_deref().and_then(decode).map(|i| i.into_luma8().into_raw());
                         let kerb = shot.kerb.as_ref().and_then(|k| k.bytes.as_deref());
                         tracer.fold(restart && i == 0, shot.time, shot.scan(grey.unwrap_or_default(), kerb));
-                        trace = tracer.read();
+                        if i + 1 == shots.len() {
+                            trace = tracer.read();
+                        } else {
+                            tracer.finish_scan();
+                        }
                     }
                     Done::Trace(trace)
                 }

@@ -2,12 +2,19 @@ import type { CompressedPage } from "./inflate";
 
 export type WorkerLike = Pick<Worker, "postMessage" | "terminate" | "onmessage" | "onerror" | "onmessageerror">;
 
+export interface ParkingScan {
+  parking: Uint8Array<ArrayBuffer>;
+  bytes: Uint8Array<ArrayBuffer>;
+  width: number;
+  height: number;
+}
+
 export function decoder(Decoder: new () => WorkerLike, timeoutMs = 15000, idleMs = 3000) {
   let worker: WorkerLike | undefined;
   let failures = 0;
   let idle: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
-  return (module: WebAssembly.Module | null, bytes: Uint8Array | CompressedPage, width?: number, height?: number) => {
+  return (module: WebAssembly.Module | null, bytes: Uint8Array | CompressedPage | ParkingScan, width?: number, height?: number) => {
     // A replacement recording may start while the last block is in flight.
     if (failures >= 3 || busy) return;
     clearTimeout(idle);
@@ -51,6 +58,8 @@ export function decoder(Decoder: new () => WorkerLike, timeoutMs = 15000, idleMs
         };
         if (bytes instanceof Uint8Array)
           worker.postMessage(module ? bytes : { bytes, width, height }, [bytes.buffer]);
+        else if ("parking" in bytes)
+          worker.postMessage(bytes, [bytes.parking.buffer, bytes.bytes.buffer]);
         else worker.postMessage(bytes);
       } catch {
         clearTimeout(timer);

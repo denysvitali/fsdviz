@@ -58,6 +58,13 @@ export async function startViewer(wasm: string, Decoder: new () => Worker) {
     },
     __FSDVIZ_TILE__: typeof OffscreenCanvas === "undefined" ? undefined :
       (bytes: Uint8Array, width: number, height: number) => tile(null, bytes, width, height),
+    // A paint memory belongs to one viewer. Allocate its worker on the
+    // first scan and release it after leaving the parking area.
+    __FSDVIZ_PARKING__: typeof OffscreenCanvas === "undefined" ? undefined : () => {
+      const run = decoder(Decoder, 15000, 15000);
+      return (module: WebAssembly.Module, parking: Uint8Array<ArrayBuffer>, bytes: Uint8Array<ArrayBuffer>, width: number, height: number) =>
+        run(module, { parking, bytes, width, height });
+    },
     wasmMemory,
   });
   await init({ module_or_path: wasm });

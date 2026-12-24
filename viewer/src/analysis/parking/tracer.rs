@@ -14,6 +14,7 @@ pub const SEEN_STEP: f32 = BLOCK as f32 * CELL;
 
 /// The paint after some scans, ready to draw.
 #[derive(Clone, Default)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Trace {
     pub done: Folded,
     /// Changes with the markings.
@@ -54,10 +55,15 @@ impl Tracer {
         self.memory.vote();
     }
 
-    /// Reads the markings, on every other scan once there are a few.
-    pub fn read(&mut self) -> Trace {
+    /// Stabilise marks on the usual scans even while catching up after a
+    /// seek. Only the last scan in a batch needs to build the display mask.
+    pub fn finish_scan(&mut self) {
         self.vote();
         if self.done.count <= 10 || self.done.count.is_multiple_of(2) { self.marks.update(&mut self.memory); }
+    }
+
+    pub fn read(&mut self) -> Trace {
+        self.finish_scan();
         let marks: Arc<[Mark]> = self.marks.shown().cloned().collect();
         let first = (self.car / SEEN_STEP).round() - SEEN as f32 * 0.5;
         let mut seen = vec![0u8; SEEN * SEEN];

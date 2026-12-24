@@ -83,6 +83,8 @@ pub mod memory;
 pub mod symbol;
 pub mod trace;
 pub mod tracer;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod worker;
 #[cfg(test)]
 #[path = "parking/tests.rs"]
 mod paint_tests;

@@ -4,6 +4,7 @@ use super::memory::{Field, CELL};
 use glam::Vec2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Yield {
     /// Middle of the short side.
     pub base: Vec2,

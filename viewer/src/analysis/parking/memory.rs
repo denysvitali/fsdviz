@@ -24,6 +24,7 @@ const FULL: f32 = 1.5;
 
 /// A rigid move on the ground: x right, z back.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Place {
     /// Cosine and sine, rotating like three.js `rotation.y`.
     pub turn: Vec2,
@@ -73,6 +74,7 @@ impl Place {
 /// A vehicle standing on the road: its centre and heading, half its length
 /// and half its width, in the car's frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Body {
     pub at: Vec2,
     pub along: Vec2,
@@ -80,14 +82,69 @@ pub struct Body {
 }
 
 impl Body {
+    const MARGIN: f32 = 0.3;
+
     /// The paint around the wheels is hidden too.
     fn hides(&self, p: Vec2) -> bool {
         let d = p - self.at;
-        d.dot(self.along).abs() < self.half.x + 0.3 && d.perp_dot(self.along).abs() < self.half.y + 0.3
+        d.dot(self.along).abs() < self.half.x + Self::MARGIN && d.perp_dot(self.along).abs() < self.half.y + Self::MARGIN
+    }
+}
+
+/// One bit per cell in a chunk. Walk just the rectangles under vehicles
+/// instead of testing every vehicle at every visible cell of a scan.
+fn hidden(bodies: &[Body], car: Place, origin: Vec2) -> [u64; SIDE as usize] {
+    const _: () = assert!(SIDE == u64::BITS as i32);
+    let mut rows = [0; SIDE as usize];
+    let to_car = car.inverse();
+    for body in bodies {
+        let at = car.point(body.at) / CELL - origin;
+        let along = car.dir(body.along);
+        // Round outwards by a cell. Do the exact test in the car's frame
+        // even at the border of a chunk or a tyre.
+        let half = (along.abs() * (body.half.x + Body::MARGIN)
+            + along.perp().abs() * (body.half.y + Body::MARGIN)) / CELL + 1.;
+        let lo = at - half;
+        let hi = at + half;
+        let x = lo.x as usize..(hi.x as usize).min(SIDE as usize);
+        if x.is_empty() { continue; }
+        for (y, row) in rows.iter_mut().enumerate().take(hi.y as usize).skip(lo.y as usize) {
+            let start = (origin + Vec2::Y * y as f32) * CELL;
+            for x in x.clone() {
+                if body.hides(to_car.point(start + Vec2::X * (x as f32 * CELL))) {
+                    *row |= 1 << x;
+                }
+            }
+        }
+    }
+    rows
+}
+
+#[test]
+fn chunk_masks_match_each_wheel_clearance_across_borders() {
+    for turn in [0., 0.65, -1.1, 2.8] {
+        let car = Place::new(turn, Vec2::new(-3.2, 0.5));
+        let bodies = [0., 1.2, 2.9].map(|angle| Body {
+            at: Vec2::new(angle * 2. - 3., angle - 1.), along: Vec2::from_angle(angle), half: Vec2::new(2.3, 0.9),
+        });
+        for x in -3..=0 {
+            for y in -2..=1 {
+                let origin = Vec2::new(x as f32, y as f32) * SIDE as f32;
+                let rows = hidden(&bodies, car, origin);
+                for (j, row) in rows.iter().enumerate() {
+                    let start = (origin + Vec2::Y * j as f32) * CELL;
+                    for i in 0..SIDE {
+                        let p = car.inverse().point(start + Vec2::X * (i as f32 * CELL));
+                        assert_eq!(row & (1 << i) != 0, bodies.iter().any(|body| body.hides(p)));
+                    }
+                }
+            }
+        }
     }
 }
 
 /// One surface scan with everything needed to place it.
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Scan {
     /// Grey levels, `SURFACE` pixels, the first row furthest ahead.
     pub mask: Vec<u8>,
@@ -174,24 +231,29 @@ impl Memory {
         self.shown.inverse()
     }
 
-    fn cell(&self, x: i32, y: i32) -> Option<&Cell> {
-        let chunk = self.chunks.get(&[x.div_euclid(SIDE), y.div_euclid(SIDE)])?;
-        Some(&chunk[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize])
-    }
-
     /// Ink at a point and its slope per metre, from the four cells around it.
     fn ink(&self, p: Vec2) -> Option<(f32, Vec2)> {
         // Not `fract`, which is negative left of the origin.
         let (a, p) = ((p / CELL).floor(), p / CELL);
         let f = p - a;
         let (x, y) = (a.x as i32, a.y as i32);
-        let at = |dx, dy| self.cell(x + dx, y + dy).filter(|c| c.seen > 0.).map(|c| c.ink / c.seen);
+        let key = |x: i32, y: i32| [x.div_euclid(SIDE), y.div_euclid(SIDE)];
+        // Nearly every four-cell stencil lies in one chunk.
+        let here = key(x, y);
+        let chunk = self.chunks.get(&here)?;
+        let at = |dx, dy| {
+            let (x, y) = (x + dx, y + dy);
+            let k = key(x, y);
+            let cells = if k == here { chunk } else { self.chunks.get(&k)? };
+            let c = cells[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize];
+            (c.seen > 0.).then(|| c.ink / c.seen)
+        };
         let (a, b, c, d) = (at(0, 0)?, at(1, 0)?, at(0, 1)?, at(1, 1)?);
         let slope = Vec2::new((b - a) * (1. - f.y) + (d - c) * f.y, (c - a) * (1. - f.x) + (d - b) * f.x);
         Some(((a * (1. - f.x) + b * f.x) * (1. - f.y) + (c * (1. - f.x) + d * f.x) * f.y, slope / CELL))
     }
 
-    pub fn fold(&mut self, scan: Scan) {
+    pub fn fold(&mut self, mut scan: Scan) {
         self.vote();
         if scan.mask.len() != SURFACE[0] * SURFACE[1] { return; }
         self.align(&scan);
@@ -205,7 +267,9 @@ impl Memory {
         let car = to_memory.at;
         self.crossings.forget(car, REACH);
         self.chunks.retain(|k, _| (Vec2::new(k[0] as f32 + 0.5, k[1] as f32 + 0.5) * SIDE as f32 * CELL).distance(car) < REACH);
-        self.kerb = scan.kerb.as_ref().map(|(area, at)| (area.clone(), at.then(self.drift))).or(self.kerb.take());
+        if let Some((area, at)) = scan.kerb.take() {
+            self.kerb = Some((area, at.then(self.drift)));
+        }
         self.latest = Some((latest, scan));
     }
 
@@ -289,15 +353,17 @@ impl Memory {
         let lo = corners.iter().fold(Vec2::MAX, |a, &b| a.min(b));
         let hi = corners.iter().fold(Vec2::MIN, |a, &b| a.max(b));
         let to_pixel = plane.inverse();
-        let to_car = scan.car.then(self.drift).inverse();
+        let car = scan.car.then(self.drift);
+        let to_car = car.inverse();
         let chunk = |v: f32| (v.floor() as i32).div_euclid(SIDE);
         let from = [chunk(lo.x), chunk(lo.y)];
         let [w, h] = [chunk(hi.x) + 1 - from[0], chunk(hi.y) + 1 - from[1]].map(|n| (n * SIDE) as usize);
-        let mut latest = Field { from: from.map(|v| v * SIDE), w, h, ink: vec![0.; w * h], ..Field::default() };
+        let mut latest = Field { from: from.map(|v| v * SIDE), w, h, ink: vec![0.; w * h] };
         // Walk the rows with fixed steps. Clarity changes slowly, so one value
         // serves four cells.
         let (step, stride) = (to_pixel.dir(Vec2::X * CELL) / PIXEL, SURFACE[0]);
-        let grey: Vec<f32> = scan.mask.iter().map(|&v| ink(v)).collect();
+        let grey: [f32; 256] = std::array::from_fn(|v| ink(v as u8));
+        let sample = |i: usize| grey[usize::from(scan.mask[i])];
         // The cells of a row inside the scan, less a rim of two pixels.
         let inside = |first: Vec2| {
             let (mut lo, mut hi) = (0f32, SIDE as f32 - 1.);
@@ -315,6 +381,7 @@ impl Memory {
         for cy in chunk(lo.y)..=chunk(hi.y) {
             for cx in chunk(lo.x)..=chunk(hi.x) {
                 let cells = self.chunks.entry([cx, cy]).or_insert_with(|| vec![Cell::default(); (SIDE * SIDE) as usize]);
+                let hidden = hidden(&scan.bodies, car, Vec2::new((cx * SIDE) as f32, (cy * SIDE) as f32));
                 for (row, cells) in cells.chunks_exact_mut(SIDE as usize).enumerate() {
                     let start = Vec2::new((cx * SIDE) as f32, (cy * SIDE + row as i32) as f32) * CELL;
                     let first = to_pixel.point(start) / PIXEL;
@@ -329,13 +396,13 @@ impl Memory {
                         let rim = q.min(size - 1. - q).min_element();
                         let f = q.fract();
                         let i = q.y as usize * stride + q.x as usize;
-                        let ink = (grey[i] * (1. - f.x) + grey[i + 1] * f.x) * (1. - f.y)
-                            + (grey[i + stride] * (1. - f.x) + grey[i + stride + 1] * f.x) * f.y;
+                        let ink = (sample(i) * (1. - f.x) + sample(i + 1) * f.x) * (1. - f.y)
+                            + (sample(i + stride) * (1. - f.x) + sample(i + stride + 1) * f.x) * f.y;
                         latest.ink[out + x] = ink;
                         let clear = view * (rim / 20.).min(1.);
                         if clear < 0.5 * cell.best || clear < 0.02 { continue; }
                         // A vehicle hides the road. That says nothing about paint.
-                        if scan.bodies.iter().any(|b| b.hides(c())) { continue; }
+                        if hidden[row] & (1 << x) != 0 { continue; }
                         // A closer look outweighs any number of distant ones.
                         let keep = (cell.best / clear).min(1.).powi(2) * (FULL / cell.seen.max(FULL));
                         let w = clear * clear;
@@ -366,7 +433,7 @@ impl Memory {
         let lo = keys.iter().fold(first, |a, k| [a[0].min(k[0]), a[1].min(k[1])]).map(|v| v - 1);
         let hi = keys.iter().fold(first, |a, k| [a[0].max(k[0]), a[1].max(k[1])]).map(|v| v + 2);
         let [w, h] = [0, 1].map(|i| ((hi[i] - lo[i]) * SIDE) as usize);
-        let mut field = Field { from: lo.map(|v| v * SIDE), w, h, ink: vec![0.; w * h], seen: vec![0.; w * h], view: vec![0.; w * h] };
+        let mut field = Field { from: lo.map(|v| v * SIDE), w, h, ink: vec![0.; w * h] };
         for (&[cx, cy], chunk) in self.chunks.range([lo[0], i32::MIN]..[hi[0], i32::MIN]) {
             if cy < lo[1] || cy >= hi[1] { continue; }
             let (x, y) = (((cx - lo[0]) * SIDE) as usize, ((cy - lo[1]) * SIDE) as usize);
@@ -375,8 +442,6 @@ impl Memory {
                 for (i, c) in cells.iter().enumerate() {
                     if c.seen > 0. {
                         field.ink[at + i] = c.ink / c.seen;
-                        field.seen[at + i] = c.seen;
-                        field.view[at + i] = c.best;
                     }
                 }
             }
@@ -425,9 +490,6 @@ pub struct Field {
     pub w: usize,
     pub h: usize,
     pub ink: Vec<f32>,
-    pub seen: Vec<f32>,
-    /// The clearest view of each cell.
-    pub view: Vec<f32>,
 }
 
 impl Field {
@@ -450,9 +512,23 @@ impl Field {
         row(i) * (1. - f.y) + row(i + self.w) * f.y
     }
 
+    // Recognition erases pixels in a copy of the ink. Only the resulting
+    // trails need the evidence, so read it in place in the original chunks.
+    fn cell(&self, memory: &Memory, p: Vec2) -> Option<Cell> {
+        let i = self.index(p)?;
+        let x = self.from[0] + (i % self.w) as i32;
+        let y = self.from[1] + (i / self.w) as i32;
+        let chunk = memory.chunks.get(&[x.div_euclid(SIDE), y.div_euclid(SIDE)])?;
+        Some(chunk[(y.rem_euclid(SIDE) * SIDE + x.rem_euclid(SIDE)) as usize])
+    }
+
     /// Whether the scans looked here well enough to miss paint.
-    pub fn known(&self, p: Vec2) -> bool {
-        self.index(p).is_some_and(|i| self.seen[i] > 0.02)
+    pub fn known(&self, memory: &Memory, p: Vec2) -> bool {
+        self.cell(memory, p).is_some_and(|c| c.seen > 0.02)
+    }
+
+    pub fn view(&self, memory: &Memory, p: Vec2) -> f32 {
+        self.cell(memory, p).map_or(0., |c| c.best)
     }
 
     /// Erase what a recognised marking explains.

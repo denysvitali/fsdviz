@@ -338,3 +338,36 @@ fn a_standstill_and_a_long_crawl_stay_bounded() {
     assert!(folded(&feed).len() <= first.max(200));
     assert!(feed.origin(&log).is_some());
 }
+
+#[test]
+fn worker_batches_match_local_paint_and_detect_lost_memory() {
+    use super::worker::{decode, encode, fold, Request};
+    let junction = Junction { crossing: true, arrow: true, ..Default::default() };
+    let mut noise = Noise(7, 1.);
+    let mut worker = None;
+    let mut replies = 0;
+    approach(junction, 6., 12, |i, expected| {
+        let car = Place { at: Vec2::new(1.7, 6. - 0.35 * i as f32), ..Place::default() };
+        let mut scan = scan(junction, car, &mut noise);
+        let rgba: Vec<u8> = scan.mask.drain(..).flat_map(|p| [p, p, p, 255]).collect();
+        let last = i % 4 == 3;
+        let request = encode(Request { restart: i == 0, last, time: i as f64 * 0.1, scan }).unwrap();
+        if i == 4 {
+            assert!(fold(&mut None, &request, &rgba).unwrap().is_empty());
+            assert!(fold(&mut worker, &request, &[]).is_err());
+        }
+        let result = fold(&mut worker, &request, &rgba).unwrap();
+        let reply: Option<Trace> = decode(&result).unwrap();
+        assert_eq!(reply.is_some(), last);
+        if let Some(trace) = reply {
+            assert_eq!(trace.done, expected.done);
+            assert_eq!(trace.revision, expected.revision);
+            assert_eq!(trace.place, expected.place);
+            assert_eq!(trace.corner, expected.corner);
+            assert_eq!(trace.marks, expected.marks);
+            assert_eq!(trace.seen, expected.seen);
+            replies += 1;
+        }
+    });
+    assert_eq!(replies, 3);
+}

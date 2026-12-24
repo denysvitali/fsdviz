@@ -62,6 +62,7 @@ impl Shot {
 
 /// The scans folded so far: the first and last, and how many.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Folded {
     pub first: f64,
     pub last: f64,

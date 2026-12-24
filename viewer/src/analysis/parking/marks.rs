@@ -9,6 +9,7 @@ use glam::Vec2;
 
 /// A row of give-way triangles.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Teeth {
     /// Middle of the first triangle's base.
     pub first: Vec2,
@@ -39,6 +40,7 @@ impl Teeth {
 
 /// Crisp paint of no known kind, such as an arrow: its measured outline.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Shape {
     pub rings: Vec<Vec<Vec2>>,
     centre: Vec2,
@@ -57,6 +59,7 @@ impl Shape {
 
 /// Why a line might be yellow. The country decides which of them count.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Hue {
     /// The points stream calls it yellow.
     pub reported: bool,
@@ -65,6 +68,7 @@ pub struct Hue {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub enum Mark {
     Zebra(Zebra),
     Yield(Yield),
@@ -171,9 +175,9 @@ impl Mark {
     }
 
     /// How clearly the paint was seen at best, averaged along the marking.
-    fn view(&self, field: &Field) -> f32 {
+    fn view(&self, memory: &Memory, field: &Field) -> f32 {
         let trail = self.trail();
-        trail.iter().filter_map(|&p| Some(field.view[field.index(p)?])).sum::<f32>() / trail.len() as f32
+        trail.iter().map(|&p| field.view(memory, p)).sum::<f32>() / trail.len() as f32
     }
 
     /// Whether `new` marks leave out paint that the scans still show, there or
@@ -210,11 +214,11 @@ impl Mark {
     }
 
     /// Whether the scans still show paint under most of this marking.
-    fn supported(&self, field: &Field) -> bool {
+    fn supported(&self, memory: &Memory, field: &Field) -> bool {
         let trail = self.trail();
         let (mut seen, mut ink) = (0, 0.);
         for &p in &trail {
-            if field.known(p) { (seen, ink) = (seen + 1, ink + field.sample(p)); }
+            if field.known(memory, p) { (seen, ink) = (seen + 1, ink + field.sample(p)); }
         }
         ink >= 0.4 * seen as f32
     }
@@ -551,7 +555,7 @@ impl Marks {
                 (i, mark.within(h).max(h.within(&mark)))
             }).max_by(|a, b| a.1.total_cmp(&b.1)).filter(|b| b.1 > 0.5);
             let Some((i, _)) = best else {
-                let view = mark.view(&field);
+                let view = mark.view(memory, &field);
                 // The scans have voted on a crossing already.
                 let hits = if matches!(mark, Mark::Zebra(_)) { SHOWN } else { 1 };
                 self.held.push(Held { mark, hits, against: None, missed: 0, view, kerbs: [0; 2] });
@@ -570,7 +574,7 @@ impl Marks {
             }
             // A clearer look, or more of the marking, may correct it.
             let same = std::mem::discriminant(&h.mark) == std::mem::discriminant(&mark);
-            let view = mark.view(&field);
+            let view = mark.view(memory, &field);
             let count = match &h.against {
                 Some((m, n)) if m.resembles(&mark) => n + 1,
                 _ => 1,
@@ -616,7 +620,7 @@ impl Marks {
         let mut i = 0;
         self.held.retain(|h| {
             i += 1;
-            !inside[i - 1] && !replaced[i - 1] && if h.hits < SETTLED { h.missed < 2 } else { h.missed < 3 || h.mark.supported(&field) }
+            !inside[i - 1] && !replaced[i - 1] && if h.hits < SETTLED { h.missed < 2 } else { h.missed < 3 || h.mark.supported(memory, &field) }
         });
         if let Some(kerb) = memory.kerb.take() { self.cycle_lanes(kerb); }
         if !self.shown().eq(before.iter()) { self.revision += 1; }
@@ -647,7 +651,6 @@ mod tests {
                 let line = (0..4).any(|n| dash(p, Vec2::Y * (n as f32 * 2.), Vec2::Y * (n as f32 * 2. + 1.)));
                 f32::from(u8::from(line || [Vec2::Y, Vec2::from_angle(0.5)].iter().any(|&d| dash(p, fork, fork + d * 0.7))))
             }).collect();
-            (field.seen, field.view) = (vec![9.; field.ink.len()], vec![1.; field.ink.len()]);
             recognise(&Memory::default(), &field, &[]).iter().filter(|m| matches!(m, Mark::Shape(_))).count()
         };
         assert_eq!(shapes(Vec2::Y * 8.), 0);

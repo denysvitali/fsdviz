@@ -6,6 +6,7 @@ use std::f32::consts::{PI, TAU};
 
 /// Bars painted `width` wide every `pitch` metres along `axis`.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Zebra {
     /// Middle of the first bar.
     pub first: Vec2,

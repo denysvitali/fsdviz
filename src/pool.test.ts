@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { decoder, expandPool, type WorkerLike } from "./pool";
 
 class FakeWorker implements WorkerLike {
@@ -12,7 +12,9 @@ class FakeWorker implements WorkerLike {
   constructor() {
     FakeWorker.instances.push(this);
   }
-  postMessage(data: unknown) {
+  transfers?: Transferable[] | StructuredSerializeOptions;
+  postMessage(data: unknown, transfers?: Transferable[] | StructuredSerializeOptions) {
+    this.transfers = transfers;
     FakeWorker.handler(this, data);
   }
   terminate() {
@@ -21,6 +23,31 @@ class FakeWorker implements WorkerLike {
 }
 
 const mod = {} as WebAssembly.Module;
+
+it("transfers both scan buffers and starts a fresh worker after an idle period", async () => {
+  vi.useFakeTimers();
+  try {
+    FakeWorker.instances = [];
+    const jobs: unknown[] = [];
+    FakeWorker.handler = (worker, job) => {
+      jobs.push(job);
+      if (job !== mod) worker.onmessage?.({ data: new Uint8Array() } as MessageEvent);
+    };
+    const run = decoder(FakeWorker, 100, 50);
+    const scan = { bytes: new Uint8Array(4), parking: new Uint8Array(3), width: 1, height: 1 };
+    await expect(run(mod, scan)).resolves.toHaveLength(0);
+    expect(FakeWorker.instances[0].transfers).toEqual([scan.parking.buffer, scan.bytes.buffer]);
+    await run(mod, scan);
+    expect(FakeWorker.instances).toHaveLength(1);
+    vi.advanceTimersByTime(50);
+    expect(FakeWorker.instances[0].terminated).toBe(true);
+    await run(mod, scan);
+    expect(jobs).toEqual([mod, scan, scan, mod, scan]);
+    expect(FakeWorker.instances).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it("rejects null replies, recovers on retry, and disables after three failures", async () => {
   FakeWorker.instances = [];

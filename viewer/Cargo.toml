@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 # Pure core (log, analysis): no web dependencies, so `cargo test` runs natively.
 [dependencies]
-glam = { version = "0.34", default-features = false, features = ["std", "f64", "bytemuck"] }
+glam = { version = "0.34", default-features = false, features = ["std", "f64", "bytemuck", "serde"] }
 bytemuck = { version = "1.25", features = ["derive", "min_const_generics", "extern_crate_alloc"] }
 # GLB scene graph for the vehicle models (render/glb.rs); no image or URI loaders.
 gltf = { version = "1.4", default-features = false, features = ["names", "extras", "KHR_materials_unlit"] }
@@ -19,9 +19,9 @@ ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 # Roof polygons with courtyards (render/layers/buildings_mesh.rs).
 earcut = "0.4"
 
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-bincode = "2.0.1"
+bincode = { version = "2.0.1", features = ["serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 # On-car AP pane. The Go controller owns the window, gear checks and capture.

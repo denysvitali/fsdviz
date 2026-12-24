@@ -14,6 +14,7 @@ pub const BAND: f32 = 0.36;
 
 /// One marking along a centreline.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(any(test, target_arch = "wasm32"), derive(serde::Serialize, serde::Deserialize))]
 pub struct Line {
     /// Points every `STEP` metres.
     pub path: Vec<Vec2>,
