@@ -307,7 +307,7 @@ Only the standalone Satellite view with vector scenery explicitly disabled can [
 - Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. Where they lie on a segment that crosses tiles follows from its length, added up over them ([`segments.rs`](../viewer/src/scenery/mvt/segments.rs)); a tile decoded too early is read once more. Until then, or with an end out of reach, they apply when they cover over half of it.
 - Overture has no roundabout flag. [`roundabouts.rs`](../viewer/src/scenery/mvt/roundabouts.rs) follows the drawn direction round a circle. A ring has one road class above service. Without one-way tags it needs two arms. Rings cut by the tile's buffer are missed.
 - Crossings count as zebras only when tagged as marked. Without a colour tag they are yellow in Switzerland and white elsewhere.
-- Overture and Mapterhorn failures retry after a minute and never pause the other providers.
+- Overture and Mapterhorn failures retry after 2 s, doubling to 5 min, and never pause the other providers. A replay takes late buildings for only 15 s, so a long wait would leave the plain ones standing.
 - MVT decoder (`mvt.rs`) — building outlines and holes with heights (1 Mi points and 256 Ki rings), bridge lines (8,192 points and 512 lines), streets (16,384 points and 2,048 lines).
 
 ## Native protocol

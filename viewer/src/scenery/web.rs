@@ -90,8 +90,7 @@ impl TileSource for WebSource {
                 let result = match overture_tile(theme, key.tile.z, key.tile.x, key.tile.y).await {
                     Ok(value) if !value.is_undefined() => Fetched::Ok(js_sys::Uint8Array::new(&value).to_vec()),
                     Ok(_) => Fetched::Missing,
-                    // Optional detail must never trip the imagery provider's backoff.
-                    Err(_) => Fetched::Refused,
+                    Err(_) => Fetched::Failed,
                 };
                 shared.borrow_mut().done.push((key, result));
             });
@@ -269,8 +268,6 @@ async fn tile(shared: Rc<RefCell<Shared>>, key: TileKey, url: String, persist: b
             Fetched::Failed
         }
         Ok((204 | 400 | 404 | 410 | 413, _)) => Fetched::Missing,
-        // Optional detail must never trip the other providers' backoff.
-        _ if key.source.optional() => Fetched::Refused,
         _ => Fetched::Failed,
     };
     shared.borrow_mut().done.push((key, fetched));

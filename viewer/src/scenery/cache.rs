@@ -213,9 +213,11 @@ impl TileCache {
         self.bytes = self.bytes - old + slot.cost();
     }
 
-    fn fail(&mut self, key: TileKey) {
-        self.streak += 1;
-        if self.streak >= STREAK {
+    /// `alone`: extra detail with a fallback, so a run of failures says
+    /// nothing about the other providers and pauses none of them.
+    fn fail(&mut self, key: TileKey, alone: bool) {
+        self.streak += u32::from(!alone);
+        if !alone && self.streak >= STREAK {
             let pause = (5000.0 * f64::from(1u32 << (self.streak - STREAK).min(5))).min(120_000.0);
             self.paused_until = self.now + pause;
         }
@@ -238,7 +240,7 @@ impl TileCache {
         }
         let entry = match fetched {
             Fetched::Failed => {
-                self.fail(key);
+                self.fail(key, key.source.optional());
                 return false;
             }
             Fetched::Refused => {
@@ -296,11 +298,7 @@ impl TileCache {
             .collect();
         for key in stalled {
             self.in_flight -= 1;
-            if key.source.optional() {
-                self.settle(key, Entry::Failed { retry: now + REFUSED_MS });
-            } else {
-                self.fail(key);
-            }
+            self.fail(key, key.source.optional());
         }
         // Settled entries may push the cache over its limits.
         self.make_room(0);
@@ -438,6 +436,24 @@ pub(crate) mod tests {
         }
         cache.pump(&mut src, 11_600.0);
         assert!(src.asked.len() > before);
+    }
+
+    #[test]
+    fn extra_detail_retries_soon_and_pauses_nothing() {
+        let mut cache = TileCache::new(Limits { tiles: 100, bytes: 1 << 20, in_flight: 8 });
+        let mut src = Fake::default();
+        cache.pump(&mut src, 0.0);
+        // As many failures in a row as pause everything elsewhere.
+        (0..STREAK + 2).for_each(|x| cache.fail(key(x), true));
+        assert!(!cache.stats().paused);
+        for (now, asked) in [(1900.0, 0), (2100.0, 1)] {
+            cache.state(key(1));
+            cache.pump(&mut src, now);
+            assert_eq!(src.asked.len(), asked, "at {now} ms");
+        }
+        // One lost answer elsewhere isn't a streak either.
+        cache.fail(key(50), false);
+        assert!(!cache.stats().paused);
     }
 
     #[test]
