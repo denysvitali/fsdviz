@@ -1315,8 +1315,6 @@ impl Renderer {
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
-            #[cfg(target_arch = "wasm32")]
-            timestamp_writes: self.timer.as_ref().and_then(|timer| timer.timestamps()),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: color,
                 depth_slice: None,
