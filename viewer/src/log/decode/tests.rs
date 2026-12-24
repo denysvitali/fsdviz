@@ -593,7 +593,7 @@ fn grounded_objects_cross_live_window_boundaries_without_a_new_report() {
         let east = (4. * t) as f32;
         add_pose(&mut log.poses, t, 1, east, 0., 0.);
         if (300..=320).contains(&i) {
-            log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 50. - east, y: 1., height: 0., yaw: 0., value: 0, kind: 34 }).unwrap();
+            log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 50. - east, y: 1., height: 0., yaw: 0., value: 0, id: 0, kind: 34 }).unwrap();
         }
         log.landmarks.commit(t, ());
         log.duration = t;
@@ -879,6 +879,26 @@ fn the_demo_drive_reads_whole_and_stays_in_zurich() {
     assert!((0..log.tracks.len()).any(|i| log.tracks.items(i).len() > 8), "traffic");
 }
 
+/// It is where people see what the viewer can draw.
+#[test]
+fn the_demo_drive_shows_every_obstacle_and_road_user() {
+    use crate::analysis::{obstacles::Obstacle, traffic_body::{shape, Shape}};
+    use crate::render::layers::riders::Rider;
+    let log = read(include_bytes!("../../../../public/examples/zurich.fsdv2"));
+    let near = |x: f32, y: f32| (0. ..40.).contains(&x) && y.abs() < 12.;
+    let fixed: Vec<_> = (0..log.landmarks.len()).flat_map(|i| log.landmarks.items(i)).filter(|l| near(l.x, l.y)).collect();
+    for kind in Obstacle::ALL {
+        assert!(fixed.iter().any(|l| Obstacle::from_class(l.kind) == Some(kind)), "{kind:?}");
+    }
+    let tracks: Vec<_> = (0..log.tracks.len()).flat_map(|i| log.tracks.items(i)).filter(|t| near(t.x, t.y)).collect();
+    for rider in Rider::ALL {
+        assert!(tracks.iter().any(|t| Rider::of(t) == rider), "{rider:?}");
+    }
+    for body in Shape::VEHICLES.into_iter().chain([Shape::Pedestrian]) {
+        assert!(tracks.iter().any(|t| shape(t) == body && Rider::special(t).is_none()), "{body:?}");
+    }
+}
+
 /// Dev tool for park assist screenshots (docs/viewer.md § Park assist):
 /// a 16 s reverse into a bay between two parked cars, ending 25 cm from
 /// a wall. 20 Hz type 1 (Reverse, then Park), 10 Hz type 2 tracks for the
@@ -1006,12 +1026,13 @@ fn lead_identity_survives_zero_tint_and_lamp_bits_remain_independent() {
 #[test]
 fn preserves_static_dimensions_and_unidentified_furniture() {
     let furniture = |kind| Tab::new().u8(0, kind).f32s(11, &[11., -3., 0.]);
-    let cone = Tab::new().u8(0, 34).f32s(2, &[11., -3., 0., 0., 0., 0.]).f32s(3, &[0.4, 0.8, 0.4]);
+    let cone = Tab::new().u8(0, 34).f32s(2, &[11., -3., 0., 0., 0., 0.]).f32s(3, &[0.4, 0.8, 0.4]).u32(4, 51);
     let log = read(&file(&[
         (0., uisv(2, Tab::new().tables(1, vec![cone]))),
         (0.1, uisv(3, Tab::new().tables(0, vec![furniture(5), furniture(23), furniture(3)]))),
     ]));
-    assert_eq!(log.landmarks.items(0)[0].dimensions, [0.4, 0.8, 0.4]);
+    let cone = log.landmarks.items(0)[0];
+    assert_eq!((cone.dimensions, cone.id, cone.label().as_str()), ([0.4, 0.8, 0.4], 51, "Cone"));
     assert_eq!(log.furniture.items(0).iter().map(|o| o.color).collect::<Vec<_>>(), [5, 23]);
 }
 

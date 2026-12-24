@@ -321,7 +321,7 @@ mod tests {
     fn reads_speed_signs_people_and_lights_from_a_log_and_ramps_at_changes() {
         let speed: Vec<_> = (0..200).map(|i| (i as f64 * 0.5, if i < 100 { 45.0f32 } else { 95.0 })).collect();
         let mut log = Log { speed: test_stream(&speed), ..Log::default() };
-        log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 0.0, y: 0.0, height: 0.0, yaw: 0.0, value: 50, kind: 68 }).unwrap();
+        log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 0.0, y: 0.0, height: 0.0, yaw: 0.0, value: 50, id: 0, kind: 68 }).unwrap();
         log.landmarks.commit(1.0, ());
         for i in 0..50 {
             log.signals.stage(Signal { x: 0.0, y: 0.0, height: 0.0, state: 0 }).unwrap();

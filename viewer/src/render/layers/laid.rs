@@ -1194,7 +1194,7 @@ mod tests {
             if let Some(left) = extra { line(&mut log, [70., left], [150., left]); }
             for i in 0..log.poses.len() {
                 let (time, x) = (log.poses[i].time(), 100. - log.poses[i].meters() as f32);
-                log.landmarks.stage(crate::log::Landmark { kind: BICYCLE, x, y: bicycle, dimensions: [0.; 3], height: 0., yaw: 0., value: 0 }).unwrap();
+                log.landmarks.stage(crate::log::Landmark { kind: BICYCLE, x, y: bicycle, dimensions: [0.; 3], height: 0., yaw: 0., value: 0, id: 0 }).unwrap();
                 log.landmarks.commit(time, ());
             }
             let pose = at(&log, 6.);

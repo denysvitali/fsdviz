@@ -725,6 +725,9 @@ pub struct Landmark {
     pub yaw: f32,
     /// Field 6, e.g. a speed sign's limit.
     pub value: u32,
+    /// Field 4: cones, posts, bins and the like keep it while they are in
+    /// view, whatever their class. 0 is none.
+    pub id: u16,
     pub kind: u8,
 }
 

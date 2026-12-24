@@ -1,10 +1,13 @@
-//! Procedural road users. Two-wheelers and a neutral block. The traffic pack has no bicycle or motorcycle
-//! scene, so these stand-ins share the pedestrian palette: only the jacket
-//! (and the motorcycle's tank and tail) takes the track colour. Each type
-//! is a body (palette + paint part) and one wheel centred on its hub,
-//! drawn once per axle with the spin in the instance matrix. Metres, Z
-//! toward the rear like the firmware templates.
+//! Procedural road users: two-wheelers, a neutral block, and the classes a
+//! truck or a walker would misrepresent. The traffic pack has no scene for
+//! them, so these stand-ins share the pedestrian palette: only the jacket
+//! (or the bodywork) takes the track colour. Each type is a body (palette +
+//! paint part). Two-wheelers have one wheel centred on its hub too, drawn
+//! once per axle with the spin in the instance matrix. Metres, Z toward the
+//! rear like the firmware templates.
 use super::traffic_mesh::{hex, Ink, Mesh, PAINT};
+use crate::analysis::traffic_body::{shape, Shape};
+use crate::log::model::Track;
 use glam::{Mat4, Vec3};
 use std::f32::consts::{PI, TAU};
 
@@ -21,6 +24,47 @@ pub enum Rider {
     /// Unclassified tracks and cuboids.
     Block,
     Animal,
+    /// Golf carts and three-wheelers.
+    Cart,
+    Trailer,
+    /// Trams and trains.
+    Rail,
+    Scooter,
+    Skateboard,
+    Wheelchair,
+    Stroller,
+}
+
+impl Rider {
+    pub const ALL: [Rider; 11] = [
+        Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal, Rider::Cart, Rider::Trailer,
+        Rider::Rail, Rider::Scooter, Rider::Skateboard, Rider::Wheelchair, Rider::Stroller,
+    ];
+
+    /// The classes (`ape::OBJECTS`) drawn from here although their
+    /// [`Shape`], which decides how they behave, has a model of its own.
+    pub fn special(t: &Track) -> Option<Rider> {
+        Some(match t.kind {
+            21 | 27 => Rider::Cart,
+            22 => Rider::Trailer,
+            23 | 26 => Rider::Rail,
+            28 if shape(t) == Shape::Pedestrian => Rider::Scooter,
+            29 => Rider::Skateboard,
+            30 => Rider::Wheelchair,
+            31 => Rider::Stroller,
+            _ => return None,
+        })
+    }
+
+    /// What stands in for a track without a model.
+    pub fn of(t: &Track) -> Rider {
+        Rider::special(t).unwrap_or(match shape(t) {
+            Shape::Bicycle => Rider::Bicycle,
+            Shape::Motorcycle => Rider::Motorcycle,
+            Shape::Animal => Rider::Animal,
+            _ => Rider::Block,
+        })
+    }
 }
 
 /// A built template.
@@ -191,9 +235,142 @@ fn animal(body: &mut Mesh) -> Vec3 {
     v(0.32, 0.88, 1.14)
 }
 
+/// A pair of wheels across the body, each `width` wide.
+fn axle(b: &mut Mesh, z: f32, half_track: f32, r: f32, width: f32) {
+    for side in [-1.0f32, 1.0] {
+        let hub = Mat4::from_translation(v(side * half_track, r, z)) * Mat4::from_rotation_z(PI / 2.0);
+        b.cylinder(hub, [r; 2], width, 20, hex(0x15171c), true);
+        b.cylinder(hub, [r * 0.55; 2], width + 0.02, 14, hex(0x9aa3ab), true);
+    }
+}
+
+/// An open cart with a roof and its driver.
+fn cart(b: &mut Mesh) {
+    let dark = hex(0x1b2128);
+    b.rounded_box(v(0., 0.42, 0.05), v(1.15, 0.26, 2.1), PAINT, 0.1);
+    b.rounded_box(v(0., 0.66, -0.8), v(1.1, 0.4, 0.42), PAINT, 0.12);
+    b.rounded_box(v(0., 0.68, 0.4), v(1.0, 0.26, 0.5), dark, 0.06);
+    b.rounded_box(v(0., 1.0, 0.68), v(1.0, 0.5, 0.12), dark, 0.05);
+    b.rounded_box(v(0., 1.86, 0.05), v(1.2, 0.07, 1.75), hex(0xe6e8e6), 0.03);
+    for side in [-1.0f32, 1.0] {
+        b.limb(v(side * 0.52, 0.8, -0.72), v(side * 0.55, 1.84, -0.55), 0.022, dark);
+        b.limb(v(side * 0.52, 0.6, 0.8), v(side * 0.55, 1.84, 0.7), 0.022, dark);
+        b.rounded_box(v(side * 0.4, 0.68, -1.01), v(0.16, 0.12, 0.04), hex(0xe8eef2), 0.02);
+    }
+    rider(b, v(0., 0.86, 0.42), v(0., 1.3, 0.48), v(0.16, 1.08, -0.18), [v(0.12, 0.6, -0.42); 2], [v(0.13, 0.9, -0.08); 2], 0.12);
+    axle(b, -0.78, 0.52, 0.24, 0.18);
+    axle(b, 0.78, 0.52, 0.24, 0.18);
+}
+
+/// A box trailer with its drawbar, and no cab.
+fn trailer(b: &mut Mesh) {
+    let dark = hex(0x22272d);
+    b.rounded_box(v(0., 2.1, 0.6), v(2.5, 2.5, 7.2), PAINT, 0.05);
+    b.rounded_box(v(0., 0.78, 0.6), v(2.2, 0.2, 7.1), dark, 0.03);
+    b.rounded_box(v(0., 0.95, 4.2), v(2.5, 0.16, 0.06), hex(0x7d858c), 0.02);
+    for side in [-1.0f32, 1.0] {
+        b.limb(v(side * 0.8, 0.72, -2.9), v(0., 0.62, -4.4), 0.06, dark);
+        b.rounded_box(v(side * 1.05, 0.78, 4.22), v(0.3, 0.14, 0.05), hex(0xd0202a), 0.02);
+        b.limb(v(side * 0.02, 0.9, 4.21), v(side * 0.02, 3.25, 4.21), 0.015, dark);
+    }
+    for z in [1.6, 2.7] { axle(b, z, 1.05, 0.48, 0.32); }
+}
+
+/// One tram or railway car, the same at both ends but for its lamps.
+fn rail(b: &mut Mesh) {
+    let (dark, light) = (hex(0x1a2027), hex(0xe4e6e3));
+    b.rounded_box(v(0., 0.3, 0.), v(2.0, 0.4, 12.4), dark, 0.05);
+    b.rounded_box(v(0., 1.05, 0.), v(2.3, 1.2, 14.), PAINT, 0.16);
+    b.rounded_box(v(0., 2.1, 0.), v(2.24, 1.1, 13.86), dark, 0.16);
+    b.rounded_box(v(0., 2.86, 0.), v(2.3, 0.5, 14.), light, 0.16);
+    b.rounded_box(v(0., 3.2, 1.), v(1.5, 0.28, 5.), hex(0xa9aeb0), 0.06);
+    for i in 0..7 {
+        let z = -6. + 2. * i as f32;
+        b.rounded_box(v(0., 2.1, z), v(2.3, 1.1, 0.16), light, 0.02);
+    }
+    // Doors reach down through the coloured skirt.
+    for z in [-4., 0., 4.] { b.rounded_box(v(0., 1.45, z + 1.), v(2.32, 1.9, 1.2), dark, 0.04); }
+    for (z, lamp) in [(-7., 0xf4f6f0), (7., 0xd0202a)] {
+        for side in [-0.8, 0.8] { b.rounded_box(v(side, 0.95, z), v(0.26, 0.16, 0.05), hex(lamp), 0.02); }
+    }
+    for z in [-4.6, -3., 3., 4.6] { axle(b, z, 0.72, 0.32, 0.12); }
+}
+
+/// Standing on a kick scooter, or on a board without the `bar`.
+fn stander(b: &mut Mesh, bar: bool) {
+    let dark = hex(0x22272d);
+    let deck = if bar { 0.13 } else { 0.11 };
+    b.rounded_box(v(0., deck, 0.02), v(0.18, 0.04, 0.8), dark, 0.018);
+    let wheel = if bar { 0.1 } else { 0.04 };
+    for z in [-0.46, 0.46] {
+        let half = if bar { 0. } else { 0.07 };
+        let z = if bar { z } else { z * 0.65 };
+        for side in [-half, half] {
+            b.cylinder(Mat4::from_translation(v(side, wheel, z)) * Mat4::from_rotation_z(PI / 2.0), [wheel; 2], 0.045, 14, hex(0x15171c), true);
+        }
+    }
+    let hand = if bar { v(0.24, 1.06, -0.42) } else { v(0.44, 1.12, -0.04) };
+    if bar {
+        b.limb(v(0., 0.12, -0.46), v(0., 1.05, -0.42), 0.022, dark);
+        b.limb(v(-0.27, 1.06, -0.42), v(0.27, 1.06, -0.42), 0.017, dark);
+    }
+    let feet = [v(0.04, deck + 0.07, 0.2), v(0.04, deck + 0.07, -0.16)];
+    rider(b, v(0., 0.98, 0.04), v(0., 1.45, 0.), hand, feet, [v(0.09, 0.58, 0.06), v(0.09, 0.58, -0.1)], 0.12);
+}
+
+fn wheelchair(b: &mut Mesh) {
+    let (dark, metal) = (hex(0x22272d), hex(0x8c959e));
+    b.rounded_box(v(0., 0.48, 0.02), v(0.46, 0.07, 0.46), dark, 0.03);
+    b.rounded_box(v(0., 0.76, 0.27), v(0.46, 0.5, 0.05), dark, 0.02);
+    for side in [-1.0f32, 1.0] {
+        let hub = Mat4::from_translation(v(side * 0.31, 0.31, 0.14)) * Mat4::from_rotation_y(PI / 2.0);
+        b.torus(hub, 0.29, 0.02, hex(0x15171c));
+        b.torus(hub, 0.25, 0.01, metal);
+        for i in 0..4 {
+            let a = i as f32 * PI / 4.;
+            let tip = v(0., 0.27 * a.cos(), 0.27 * a.sin());
+            let hub = v(side * 0.31, 0.31, 0.14);
+            b.limb(hub - tip, hub + tip, 0.005, metal);
+        }
+        b.cylinder(Mat4::from_translation(v(side * 0.22, 0.07, -0.32)) * Mat4::from_rotation_z(PI / 2.0), [0.07; 2], 0.04, 12, dark, true);
+        b.limb(v(side * 0.22, 0.1, -0.32), v(side * 0.22, 0.46, -0.2), 0.014, metal);
+        b.limb(v(side * 0.22, 0.98, 0.28), v(side * 0.22, 0.99, 0.42), 0.017, dark);
+        b.limb(v(side * 0.24, 0.68, 0.24), v(side * 0.24, 0.68, -0.14), 0.02, dark);
+    }
+    b.rounded_box(v(0., 0.12, -0.5), v(0.34, 0.03, 0.2), metal, 0.01);
+    rider(b, v(0., 0.6, 0.12), v(0., 1.05, 0.16), v(0.26, 0.72, -0.08), [v(0.1, 0.19, -0.46); 2], [v(0.1, 0.62, -0.32); 2], 0.12);
+}
+
+/// Whoever pushes it has a track of their own.
+fn stroller(b: &mut Mesh) {
+    let (dark, metal) = (hex(0x22272d), hex(0x8c959e));
+    b.rounded_box(v(0., 0.6, -0.04), v(0.42, 0.26, 0.72), PAINT, 0.1);
+    b.rounded_box(v(0., 0.74, -0.2), v(0.36, 0.06, 0.38), hex(0xd9d4c8), 0.03);
+    b.ball(v(0., 0.74, 0.14), 0.23, PAINT, 1.1);
+    for side in [-1.0f32, 1.0] {
+        b.limb(v(side * 0.23, 0.14, -0.36), v(side * 0.23, 1.02, 0.48), 0.015, metal);
+        b.limb(v(side * 0.23, 0.14, 0.36), v(side * 0.23, 0.56, -0.1), 0.015, metal);
+    }
+    b.limb(v(-0.23, 1.02, 0.48), v(0.23, 1.02, 0.48), 0.02, dark);
+    b.rounded_box(v(0., 0.27, 0.04), v(0.36, 0.12, 0.44), dark, 0.04);
+    axle(b, -0.36, 0.25, 0.12, 0.05);
+    axle(b, 0.36, 0.25, 0.14, 0.05);
+}
+
 /// Builds a template.
 pub fn template(kind: Rider) -> Template {
     let mut body = Mesh::new();
+    let build: fn(&mut Mesh) = match kind {
+        Rider::Cart => cart,
+        Rider::Trailer => trailer,
+        Rider::Rail => rail,
+        Rider::Scooter => |b: &mut Mesh| stander(b, true),
+        Rider::Skateboard => |b: &mut Mesh| stander(b, false),
+        Rider::Wheelchair => wheelchair,
+        Rider::Stroller => stroller,
+        _ => |_: &mut Mesh| (),
+    };
+    build(&mut body);
     match kind {
         Rider::Animal => {
             let size = animal(&mut body);
@@ -210,6 +387,10 @@ pub fn template(kind: Rider) -> Template {
                 (motorcycle(&mut body, false), v(0.85, 1.6, 2.1))
             };
             Template { body, wheel: Some(wheel(&w)), radius: w.r, axles: w.axles, size }
+        }
+        _ => {
+            let size = body.stand();
+            Template { body, wheel: None, radius: 0., axles: [0.; 2], size }
         }
     }
 }
@@ -230,5 +411,31 @@ mod tests {
         assert!(animal.wheel.is_none() && !animal.body.is_empty());
         let block = template(Rider::Block);
         assert!(block.wheel.is_none() && block.size == Vec3::ONE);
+    }
+
+    #[test]
+    fn special_classes_have_a_body_of_their_size() {
+        let of = |kind, length| Rider::of(&Track {
+            kind, length, width: 0.7, height: 1.7, x: 0., y: 0., yaw: 0., vx: 0., vy: 0., id: 1, alert: Default::default(), indicator: None,
+        });
+        for (kind, length, rider, size) in [
+            (21, 2.4, Rider::Cart, v(1.3, 1.9, 2.3)),
+            (27, 2.4, Rider::Cart, v(1.3, 1.9, 2.3)),
+            (22, 8., Rider::Trailer, v(2.5, 3.35, 8.7)),
+            (23, 14., Rider::Rail, v(2.3, 3.35, 14.)),
+            (26, 14., Rider::Rail, v(2.3, 3.35, 14.)),
+            (28, 1.1, Rider::Scooter, v(0.6, 1.8, 1.1)),
+            (28, 1.8, Rider::Motorcycle, v(0.85, 1.6, 2.1)),
+            (29, 0.8, Rider::Skateboard, v(1., 1.8, 0.8)),
+            (30, 1., Rider::Wheelchair, v(0.7, 1.4, 1.1)),
+            (31, 1., Rider::Stroller, v(0.6, 1.05, 1.)),
+            (20, 1., Rider::Block, Vec3::ONE),
+            (19, 1., Rider::Animal, v(0.32, 0.88, 1.14)),
+        ] {
+            assert_eq!(of(kind, length), rider, "{kind}");
+            let t = template(rider);
+            assert!(t.body.triangles() > 100, "{rider:?}");
+            assert!((t.size / size - 1.).abs().max_element() < 0.15, "{rider:?} {}", t.size);
+        }
     }
 }

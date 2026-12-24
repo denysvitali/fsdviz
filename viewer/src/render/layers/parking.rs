@@ -722,7 +722,7 @@ mod gpu {
             let mut paint = ParkingPaint { trace: Trace { marks: marks.into(), ..Default::default() }, place: Some(Place::default()), ..Default::default() };
             // In the lane ahead, `x` metres away.
             let mut report = |kind, x| {
-                let item = Landmark { kind, x, y: 0., dimensions: [0.; 3], height: 0., yaw: 0., value: 0 };
+                let item = Landmark { kind, x, y: 0., dimensions: [0.; 3], height: 0., yaw: 0., value: 0, id: 0 };
                 paint.arrows.clear();
                 let shown = paint.shows(&road_symbols(&[item])[0]);
                 (shown, paint.remembered().unwrap().1)

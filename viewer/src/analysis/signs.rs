@@ -192,7 +192,7 @@ mod tests {
     use super::*;
 
     fn item(kind: u8, value: u32, x: f32, y: f32, height: f32, yaw: f32) -> Landmark {
-        Landmark { dimensions: [0.; 3], x, y, height, yaw, value, kind }
+        Landmark { dimensions: [0.; 3], x, y, height, yaw, value, id: 0, kind }
     }
 
     #[test]

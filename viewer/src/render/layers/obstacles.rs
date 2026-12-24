@@ -34,12 +34,16 @@ fn barrier(m: &mut Mesh) {
     m.rounded_box(v(0.0, 0.62, 0.0), v(1.01, 0.14, 0.51), hex(WHITE), 0.03);
 }
 
-/// A low scatter of dark lumps.
+/// A lost load: a cardboard box, a tyre and two planks, all paler than the
+/// road.
 fn debris(m: &mut Mesh) {
-    let ink = hex(0x4c4945);
-    m.rounded_box(v(0.0, 0.07, 0.0), v(0.45, 0.14, 0.32), ink, 0.05);
-    m.rounded_box(v(0.22, 0.04, 0.16), v(0.2, 0.08, 0.18), ink, 0.03);
-    m.rounded_box(v(-0.2, 0.05, -0.14), v(0.16, 0.1, 0.22), hex(0x6a645c), 0.03);
+    let (card, wood) = (hex(0xb98a55), hex(0xd8b983));
+    m.rounded_box(v(-0.22, 0.16, -0.08), v(0.42, 0.32, 0.34), card, 0.015);
+    m.rounded_box(v(-0.22, 0.322, -0.08), v(0.07, 0.006, 0.342), hex(0xe5d3ad), 0.002);
+    m.torus(Mat4::from_translation(v(0.28, 0.08, -0.05)) * Mat4::from_rotation_x(PI / 2.0), 0.2, 0.075, hex(0x33363a));
+    for (a, b) in [(v(-0.5, 0.03, 0.2), v(0.42, 0.03, 0.3)), (v(-0.3, 0.09, 0.32), v(0.5, 0.17, 0.02))] {
+        m.limb(a, b, 0.03, wood);
+    }
 }
 
 /// A wheelie bin: dark body, lid, two wheels at the back.
@@ -101,9 +105,11 @@ fn bump(m: &mut Mesh) {
 
 /// Static.3 is optional. Accept only complete triples near the template
 /// dimensions so malformed or differently ordered fields cannot stretch it.
+/// Cones, bins and posts always claim a length of exactly 1 m, and a height
+/// of 1.6 times their width: nothing there is measured.
 pub fn scale(nominal: Vec3, dimensions: [f32; 3]) -> Vec3 {
     let ratio = Vec3::from_array(dimensions) / nominal;
-    if ratio.is_finite() && ratio.min_element() >= 0.5 && ratio.max_element() <= 2. {
+    if dimensions[2] != 1. && ratio.is_finite() && ratio.min_element() >= 0.5 && ratio.max_element() <= 2. {
         ratio
     } else {
         Vec3::ONE
@@ -187,6 +193,7 @@ mod tests {
         for dims in [[0.; 3], [0.38, 0., 0.38], [0.38, 100., 0.38], [0.38, f32::NAN, 0.38]] {
             assert_eq!(scale(v(0.38, 0.7, 0.38), dims), Vec3::ONE);
         }
+        assert_eq!(scale(v(0.62, 1., 0.76), [0.42, 0.61, 1.]), Vec3::ONE);
         assert_eq!(scale(v(0.38, 0.7, 0.38), [0.38, 1.4, 0.38]), Vec3::new(1., 2., 1.));
     }
 

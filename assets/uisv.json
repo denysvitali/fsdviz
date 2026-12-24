@@ -10,7 +10,7 @@
     "5": "u16 Track ID", "6": "u8", "7": "u8", "8": "f32", "9": "u8", "10": "u8", "11": "u8", "12": "u8 Lamp flags",
     "14": "u8", "15": "u8", "16": "u8", "17": "u8"
   },
-  "Static": { "0": "u16 Class", "1": "u8", "2": "f32*6 Pose", "3": "f32*3 Dimensions", "4": "u32", "5": "u8", "6": "u32 Sign value" },
+  "Static": { "0": "u16 Class", "1": "u8", "2": "f32*6 Pose", "3": "f32*3 Width / height / length", "4": "u32 Object ID", "5": "u8", "6": "u32 Sign value" },
   "3": { "0": "[]@Furniture Furniture" },
   "Furniture": {
     "0": "u8 Class", "1": "u8 State", "2": "u8", "3": "u8", "5": "u8", "6": "f32", "7": "f32*3", "8": "f32*3",

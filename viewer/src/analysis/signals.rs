@@ -330,7 +330,7 @@ mod tests {
     }
 
     fn fixed(kind: u8, x: f32, y: f32) -> Landmark {
-        Landmark { dimensions: [0.; 3], x, y, height: 3.0, yaw: 0.0, value: 0, kind }
+        Landmark { dimensions: [0.; 3], x, y, height: 3.0, yaw: 0.0, value: 0, id: 0, kind }
     }
     // Green right: type 3 + 5·2 (right) + 2 (green).
     const GREEN_RIGHT: u8 = 15;

@@ -31,6 +31,14 @@ const MATCH_PER_METRE: f64 = 0.1;
 const PAINT: [f64; 2] = [7.0, 1.5];
 /// Most objects returned per frame.
 const MAX_HELD: usize = 512;
+/// Cone, bins and post: the car takes one for another from afar.
+const UPRIGHT: [u8; 4] = [34, 41, 42, 45];
+/// Every upright object keeps its ID until it is out of view, and the ID
+/// rests for at least 9 s before another gets it. Silence this long ends it.
+const ID_GAP: f64 = 1.0;
+/// How far around an object's latest report its class counts, seconds. The
+/// longest-lived ID lasted 24 s.
+const VOTES: f64 = 12.0;
 
 struct Seen {
     item: Landmark,
@@ -42,10 +50,11 @@ struct Seen {
 
 /// Whether two reports in one car frame can be the same symbol on the road.
 fn same_paint(a: &Landmark, [x, y]: [f32; 2], b: &Landmark) -> bool {
+    // Called for every pair of reports: the sines wait.
+    if !(is_marking(a.kind) && (a.kind == b.kind || is_arrow(a.kind) && is_arrow(b.kind))) { return false; }
     let (s, c) = f64::from(a.yaw).sin_cos();
     let (x, y) = (f64::from(x - b.x), f64::from(y - b.y));
-    is_marking(a.kind) && (a.kind == b.kind || is_arrow(a.kind) && is_arrow(b.kind))
-        && (c * x + s * y).abs() < PAINT[0] && (c * y - s * x).abs() < PAINT[1]
+    (c * x + s * y).abs() < PAINT[0] && (c * y - s * x).abs() < PAINT[1]
 }
 
 impl Seen {
@@ -54,15 +63,17 @@ impl Seen {
     }
 
     fn distance(&self, p: &Landmark, tolerance: f64) -> Option<f64> {
-        // The same roadside marker can alternate between cone and post.
+        // The same roadside marker can alternate between cone and post,
+        // and with its ID between any upright classes.
         // Its position can also be corrected gradually as we approach.
         // Follow those corrections backwards by at most two matching
         // radii from the newest report. Only the newest report is drawn.
-        let dist = |x: f32, y: f32| f64::from(x - p.x).hypot(f64::from(y - p.y));
+        let dist = |x: f32, y: f32| f64::from((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
         if same_paint(&self.item, self.previous, p) {
             return Some(dist(self.previous[0], self.previous[1]));
         }
-        let marker = matches!(p.kind, 34 | 45) && matches!(self.item.kind, 34 | 45);
+        let marker = matches!(p.kind, 34 | 45) && matches!(self.item.kind, 34 | 45)
+            || p.id != 0 && p.id == self.item.id && UPRIGHT.contains(&p.kind) && UPRIGHT.contains(&self.item.kind);
         if !marker && p.kind != self.item.kind {
             return None;
         }
@@ -86,11 +97,48 @@ fn project(p: &Landmark, r: &super::pose::Relative, angle: f64) -> Landmark {
     }
 }
 
+/// Gives upright objects the class they had most of the time under their
+/// ID, close reports counting more. A cone is often a post until it is 10
+/// or 20 m away. A replay knows better from the start.
+fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
+    struct Votes { seen: usize, last: f64, weight: [f64; UPRIGHT.len()] }
+    let mut votes: Vec<Votes> = seen.iter().enumerate()
+        .filter(|(_, s)| s.item.id != 0 && UPRIGHT.contains(&s.item.kind))
+        .map(|(seen, s)| Votes { seen, last: s.latest, weight: [0.; UPRIGHT.len()] })
+        .collect();
+    if votes.is_empty() { return; }
+    let from = stream.time(latest);
+    let mut count = |packets: &mut dyn Iterator<Item = usize>| {
+        for v in &mut votes { v.last = seen[v.seen].latest; }
+        let mut slot = f64::NAN;
+        for i in packets {
+            let t = stream.time(i);
+            if (t - from).abs() > VOTES { break; }
+            if (t * STEP.recip()).floor() == slot { continue; }
+            slot = (t * STEP.recip()).floor();
+            for it in stream.items(i) {
+                let Some(class) = UPRIGHT.iter().position(|&k| k == it.kind) else { continue };
+                let Some(v) = votes.iter_mut().find(|v| seen[v.seen].item.id == it.id) else { continue };
+                if (t - v.last).abs() > ID_GAP { continue; }
+                v.last = t;
+                v.weight[class] += 1. / (5. + f64::from(it.x.hypot(it.y)));
+            }
+        }
+    };
+    count(&mut (0..=latest).rev());
+    count(&mut (latest + 1..stream.len()));
+    for v in votes {
+        let (class, weight) = v.weight.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        if weight > 0. { seen[v.seen].item.kind = UPRIGHT[class]; }
+    }
+}
+
 /// The latest packet's objects of the classes `keep` accepts, plus those
 /// reported in at least two sampled packets of the last [`HOLD`] seconds
 /// that are no longer listed, as long as no pose gap lies in between and
 /// they are less than [`BEHIND`] metres behind. The newest report of each
-/// object wins (reports sharpen as the car approaches). Without a pose
+/// object wins (reports sharpen as the car approaches), except for the
+/// class of upright objects ([`settle_classes`]). Without a pose
 /// only the latest packet is returned.
 pub fn held<P: Pose>(stream: &Lists<Landmark>, route: &[P], time: f64, now: Option<&PoseSample>, keep: impl Fn(u8) -> bool) -> Vec<Landmark> {
     let Some(latest) = stream.sample(time) else { return vec![] };
@@ -171,6 +219,7 @@ pub fn held<P: Pose>(stream: &Lists<Landmark>, route: &[P], time: f64, now: Opti
             }
         }
     }
+    settle_classes(stream, latest, &mut seen);
     seen.into_iter().filter(|s| s.fresh || (s.confirmed && s.item.x as f64 > -BEHIND)).map(|s| s.item).collect()
 }
 
@@ -185,7 +234,7 @@ mod tests {
     use crate::analysis::pose::test_pose;
 
     fn cone(x: f32, y: f32) -> Landmark {
-        Landmark { dimensions: [0.; 3], x, y, height: 0.0, yaw: 0.0, value: 0, kind: 34 }
+        Landmark { dimensions: [0.; 3], x, y, height: 0.0, yaw: 0.0, value: 0, id: 0, kind: 34 }
     }
 
     /// The car drives north at 10 m/s past a cone 30 m ahead of the
@@ -320,6 +369,38 @@ mod tests {
         stream.stage(cone(12.6, 1.)).unwrap();
         stream.commit(0.7, ());
         assert_eq!(markers(&stream, 0.7), [post(12.), cone(12.6, 1.)]);
+    }
+
+    /// A cone is a post until we are 15 m away, and one flash of a bin.
+    /// Then its ID goes to a post.
+    #[test]
+    fn an_upright_object_keeps_one_class_under_its_id() {
+        let mut stream = Lists::default();
+        let mut route = vec![];
+        for k in 0..=800 {
+            let t = f64::from(k) * 0.02;
+            let came = 10. * t as f32;
+            route.push(test_pose(t, 0., f64::from(came), std::f64::consts::FRAC_PI_2, false));
+            for (kind, ahead) in [(if k == 210 { 41 } else if came < 35. { 45 } else { 34 }, 50. - came), (45, 200. - came)] {
+                if ahead > -20. && (kind != 45 || ahead < 60.) { stream.stage(Landmark { kind, id: 7, ..cone(ahead, 1.) }).unwrap(); }
+            }
+            stream.commit(t, ());
+        }
+        let kinds = |stream: &Lists<Landmark>, t: f64| -> Vec<u8> {
+            held(stream, &route, t, pose_at(&route, t).as_ref(), |k| UPRIGHT.contains(&k)).iter().map(|l| l.kind).collect()
+        };
+        for t in [0.5, 2., 3.4, 3.6, 4.2, 6.] { assert_eq!(kinds(&stream, t), [34], "at {t}"); }
+        assert_eq!(kinds(&stream, 15.), [45]);
+        // Live knows only the past, and turns once.
+        let mut live = Lists::default();
+        let mut shown = vec![];
+        for i in 0..350 {
+            for &it in stream.items(i) { live.stage(it).unwrap(); }
+            live.commit(stream.time(i), ());
+            shown.extend(kinds(&live, stream.time(i)));
+        }
+        shown.dedup();
+        assert_eq!(shown, [45, 34]);
     }
 
     #[test]

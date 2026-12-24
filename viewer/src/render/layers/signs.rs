@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn opposing_lanes_do_not_create_double_heads() {
-        let arrow = |x, y, yaw: f32| Landmark { dimensions: [0.; 3], x, y, yaw: yaw.to_radians(), height: 0., kind: 49, value: 0 };
+        let arrow = |x, y, yaw: f32| Landmark { dimensions: [0.; 3], x, y, yaw: yaw.to_radians(), height: 0., kind: 49, value: 0, id: 0 };
         let items = [
             arrow(-5.8, -0.3, -178.), arrow(-4.7, -0.6, -1.),
             arrow(10.5, 1.5, 177.), arrow(10.2, -1.8, -1.),

@@ -172,7 +172,10 @@ impl Landmark {
             (None, 68) => format!("Speed sign · {}", self.value),
             _ => match arrow {
                 Some(a) => format!("Arrow · {a}"),
-                None => format!("Class {}", self.kind),
+                None => match super::fields::label("Static", 0, self.kind.into()) {
+                    Some(name) => name[..1].to_string() + &name[1..].to_lowercase().replace('_', " "),
+                    None => format!("Class {}", self.kind),
+                },
             },
         }
     }
@@ -191,6 +194,7 @@ pub(crate) fn landmarks(t: &Table, mut each: impl FnMut(Landmark) -> Option<()>)
             dimensions,
             kind: c.u8(0),
             value,
+            id: u16::try_from(c.u32(4)).unwrap_or(0),
             x: c.f32_at(p)?,
             y: c.f32_at(p + 4)?,
             height: c.f32_at(p + 8)?,

@@ -71,7 +71,8 @@ struct Pools {
     slots: Vec<Slot>,
     vehicles: [Option<VehiclePool>; VEHICLES],
     pedestrian: Option<(usize, Vec3)>,
-    riders: [ProcPool; 4],
+    /// In the order of `Rider::ALL`.
+    riders: [ProcPool; Rider::ALL.len()],
     foreground_block: usize,
     parked: [usize; 2],
     shadow: usize,
@@ -185,7 +186,7 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
         });
     }
     let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
-    let riders = [Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal].map(|kind| {
+    let riders = Rider::ALL.map(|kind| {
         let t = riders::template(kind);
         // Keep unclassified boxes visibly solid and grounded, even when
         // they span the road. Only a positive class earns a vehicle model.
@@ -304,7 +305,8 @@ impl SceneLayer for Traffic {
                 continue;
             }
             let kind = shape(t);
-            let vehicle = kind.vehicle().filter(|&k| pools.vehicles[k].is_some());
+            let special = Rider::special(t).is_some();
+            let vehicle = kind.vehicle().filter(|&k| !special && pools.vehicles[k].is_some());
             let mut lit = [false; 2];
             if let Some(direction) = t.indicator {
                 let elapsed = f.traffic_turns.elapsed(f.time, t.id, direction);
@@ -392,7 +394,7 @@ impl SceneLayer for Traffic {
                 continue;
             }
             match kind {
-                Shape::Pedestrian if pools.pedestrian.is_some() => {
+                Shape::Pedestrian if !special && pools.pedestrian.is_some() => {
                     let (slot, size) = pools.pedestrian.expect("checked");
                     let m = stood(size);
                     pools.push(slot, finish(Instance::new(m)));
@@ -400,12 +402,7 @@ impl SceneLayer for Traffic {
                     pools.push(pools.shadow, Instance::new(m * shade));
                 }
                 _ => {
-                    let p = match kind {
-                        Shape::Bicycle => &pools.riders[0],
-                        Shape::Motorcycle => &pools.riders[1],
-                        Shape::Animal => &pools.riders[3],
-                        _ => &pools.riders[2],
-                    };
+                    let p = &pools.riders[Rider::of(t) as usize];
                     let mut body_slot = match (body.source, kind) {
                         (Source::Stationary, Shape::Bicycle) => pools.parked[0],
                         (Source::Stationary, Shape::Motorcycle) => pools.parked[1],
@@ -429,10 +426,8 @@ impl SceneLayer for Traffic {
                             pools.push(wheel, Instance::new(m * Mat4::from_translation(Vec3::new(0.0, radius, z)) * Mat4::from_rotation_x(spin)));
                         }
                     }
-                    if wheel.is_some() || matches!(kind, Shape::Animal | Shape::Block) {
-                        let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
-                        pools.push(pools.shadow, Instance::new(m * blob));
-                    }
+                    let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
+                    pools.push(pools.shadow, Instance::new(m * blob));
                 }
             }
         }

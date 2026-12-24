@@ -20,6 +20,7 @@
 - Track class and size flicker, and a vehicle's yaw can flip by half a turn. A pedestrian's yaw has only four values.
 - `2.5` closest in-path index is local to the packet. Track state 1 identifies a control target independently of `2.4` headway tint.
 - `2.1` static objects · `3.0` traffic lights · `24.2` parking bays.
+- `Static.4` — ID of a cone, bin or post, kept while it is in view (about 110 m ahead to 30 m behind) and reused after 9 s at the earliest. Its class can change: three in ten cones start as a post. [`settle_classes`](../viewer/src/analysis/landmark_hold.rs) takes a vote per ID.
 - `4.0` lanes — center 3, left 4, right 5, ego flag 6.
 - `8.3` lane intervention.
 - `23.4` forecast — forward, left, distance (cm), speed (cm/s).
@@ -29,7 +30,7 @@
 
 - `9.47` first byte: 1 or 3. Both occur while engaged. Keep the code raw.
 - `Track.12` bit 0: more common while the other car decelerates. This does not establish brake-lamp state. Bits 1 and 2 drive the indicators.
-- `Static.3` — use estimated width, height and length only for obstacles within half to twice the corresponding model dimensions.
+- `Static.3` — use estimated width, height and length only for obstacles within half to twice the corresponding model dimensions. Cones, bins and posts always have length 1 and a fixed ratio of width to height, so theirs are ignored.
 
 ## Missing road scans
 
