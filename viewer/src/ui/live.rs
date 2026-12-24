@@ -505,6 +505,16 @@ mod clock_tests {
     }
 
     #[test]
+    fn only_a_gpu_short_of_time_lowers_a_replays_resolution() {
+        let phone = Phone { hz: 60., cpu: 4., gpu: 8. };
+        // Slow frames on the main thread, then uploads while a clip loads.
+        assert_eq!(phone.play(|n| (if n % 9 == 0 { 25. } else { 0. }, 0.)).1, 0);
+        assert_eq!(phone.play(|n| (0., if n % 6 == 0 && n < 180 { 40. } else { 0. })).1, 0);
+        let (fps, steps, scale) = Phone { gpu: 20., ..phone }.play(|_| (0., 0.));
+        assert!(fps > 55. && steps < 5 && scale < 1., "{fps} FPS, {steps} steps to {scale}");
+    }
+
+    #[test]
     fn heavy_load_does_not_cap_recovery_at_thirty() {
         let mut c = Clock::new(Quality::Fast);
         for _ in 0..240 {

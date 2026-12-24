@@ -180,6 +180,8 @@ pub struct LiveBudget {
     draws: [f64; 24],
     healthy: u32,
     quick: u32,
+    // The last window of a replay missed the target.
+    missed: bool,
     probe: bool,
     // A successful trial at one size says nothing about a more expensive
     // size that failed earlier in the same scene.
@@ -247,6 +249,7 @@ impl LiveBudget {
             draws: [0.; 24],
             healthy: 0,
             quick: 0,
+            missed: false,
             probe: false,
             retry: [Retry::default(); Self::SCALES.len()],
         }
@@ -320,11 +323,11 @@ impl LiveBudget {
         // Two 25 ms frames and a third over budget already put the
         // first second behind pace. A trial has its own delay limit.
         let group = &self.draws[self.samples.saturating_sub(8)..self.samples];
-        let overloaded = self.samples == 3 && !self.probe
+        let overloaded = self.samples == 3 && !self.probe && !self.replay
             && group.iter().all(|&t| t > Self::MAX_DRAW_MS)
             && group.iter().filter(|&&t| t >= 1.25 * Self::FRAME_MS).count() >= 2;
         let recent = cost(group);
-        let limit = if self.samples == 3 { 2. * Self::FRAME_MS } else { Self::FRAME_MS };
+        let limit = if self.samples == 3 || self.replay { 2. * Self::FRAME_MS } else { Self::FRAME_MS };
         let adapting = self.settled.is_none_or(|stable| self.probe && recent > stable.ceiling);
         let mean = if adapting && (overloaded || recent > limit) {
             recent
@@ -352,6 +355,13 @@ impl LiveBudget {
     fn adapt(&mut self, mean: f64) {
         let limit = if self.replay { Self::REPLAY_MS } else { Self::MAX_DRAW_MS };
         let quick = if self.replay { 17. } else { 18. };
+        // A new street or photo takes a replay a few slow frames to load.
+        // Unless it crawls, wait for a second slow window in a row.
+        let again = std::mem::replace(&mut self.missed, mean > limit);
+        if self.replay && !self.probe && self.missed && !again && mean < 2. * Self::FRAME_MS {
+            (self.healthy, self.quick) = (0, 0);
+            return;
+        }
         if let Some(mut stable) = self.settled {
             if self.probe {
                 self.probe = false;
@@ -405,7 +415,8 @@ impl LiveBudget {
                 let (base, spare) = self.probe_budget();
                 let retry = &mut self.retry[self.level];
                 retry.costly = retry.backoff != 0 && mean - base >= spare;
-                retry.backoff = (retry.backoff + 8).min(24);
+                // In a replay each trial shows as a change in sharpness.
+                retry.backoff = if self.replay { (2 * retry.backoff).clamp(16, 128) } else { (retry.backoff + 8).min(24) };
             } else {
                 self.cost[self.level] = mean;
             }
@@ -433,7 +444,8 @@ impl LiveBudget {
             let retry = &mut self.retry[self.level - 1];
             let lighter = mean <= 0.75 * retry.before_probe;
             let spare = mean < 13. && (retry.backoff == 0 || lighter);
-            let ready = self.quick >= 2 + retry.backoff || (retry.backoff == 0 && self.healthy >= 8);
+            let wait = if self.replay { retry.backoff.max(8) } else { 2 + retry.backoff };
+            let ready = self.quick >= wait || (retry.backoff == 0 && self.healthy >= 8);
             if spare || (ready && (!retry.costly || lighter)) {
                 retry.before_probe = mean;
                 self.level -= 1;
@@ -451,7 +463,9 @@ impl LiveBudget {
 }
 
 /// Quantized resolution control. Keep textures and pipelines resident.
-/// Recover only after three good windows to avoid cycling at a threshold.
+/// Recover only after three good windows to avoid cycling at a threshold,
+/// and after twice as many each time that fails. Every step shows: it
+/// changes the sharpness, and at Full the first one drops the bloom.
 #[derive(Clone, Debug, Default)]
 pub struct FrameBudget {
     last: f64,
@@ -459,6 +473,10 @@ pub struct FrameBudget {
     elapsed: f64,
     good: u32,
     level: usize,
+    /// The window under way is the first after a step up.
+    trial: bool,
+    /// Good windows before the next step up, at least three.
+    wait: u32,
 }
 
 impl FrameBudget {
@@ -503,18 +521,23 @@ impl FrameBudget {
         self.frames = 0;
         self.elapsed = 0.0;
         let before = self.level;
+        let trial = std::mem::take(&mut self.trial);
         let (slow, fast, max) = match quality {
             Quality::Full => (24.0, 18.0, 3),
             Quality::Fast => (38.0, 25.0, 3),
         };
+        if trial {
+            self.wait = if mean > slow { (2 * self.wait).clamp(6, 96) } else { 0 };
+        }
         if mean > slow {
             self.level = (self.level + 1).min(max);
             self.good = 0;
         } else if mean < fast && self.level > 0 {
             self.good += 1;
-            if self.good == 3 {
+            if self.good >= self.wait.max(3) {
                 self.level -= 1;
                 self.good = 0;
+                self.trial = true;
             }
         } else {
             self.good = 0;

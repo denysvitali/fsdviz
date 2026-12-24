@@ -552,6 +552,23 @@ fn frame_budget_recovers_after_sustained_headroom() {
 }
 
 #[test]
+fn frame_budget_rarely_retries_a_size_that_keeps_failing() {
+    let (mut b, mut now, mut steps) = (FrameBudget::default(), 1., 0);
+    // Five minutes in a scene that only fits the first step down.
+    while now < 300_000. {
+        now += if b.level == 0 { 28. } else { 16.7 };
+        steps += u32::from(b.adapt(now, Quality::Full));
+    }
+    assert!(steps < 20, "{steps} steps");
+    // A lighter scene gets its pixels back.
+    for _ in 0..32 * 100 {
+        now += 12.;
+        b.adapt(now, Quality::Full);
+    }
+    assert_eq!((b.level, b.wait), (0, 0));
+}
+
+#[test]
 fn frame_rate() {
     let mut r = FrameRate::new(0.0);
     for _ in 0..30 {
@@ -591,13 +608,26 @@ fn slow_frames_never_take_the_road_off_the_map() {
 }
 
 #[test]
-fn replay_reacts_to_recurring_missed_refreshes_but_tolerates_one_hitch() {
+fn replay_reacts_to_recurring_missed_refreshes_but_tolerates_a_few_hitches() {
     let mut b = LiveBudget::replay(Quality::Full);
-    for i in 0..24 { b.observe(if i == 4 { 34. } else { 16.7 }); }
+    for i in 0..240 { b.observe(if i % 24 == 4 || i % 48 < 10 { 34. } else { 16.7 }); }
     assert_eq!(b.detail().scale, 1.);
-    for i in 0..24 { b.observe(if i % 8 == 4 { 34. } else { 16.7 }); }
+    for i in 0..48 { b.observe(if i % 8 == 4 { 34. } else { 16.7 }); }
     assert!(b.detail().scale < 1.);
     assert_eq!(b.detail().lighting, LiveLighting::Full);
+}
+
+#[test]
+fn a_replay_rarely_retries_a_resolution_that_keeps_failing() {
+    let mut b = LiveBudget::replay(Quality::Full);
+    let (mut steps, mut scale) = (0, 1.);
+    // Five minutes at 60 Hz.
+    for i in 0..5 * 60 * 60 {
+        b.observe(if scale == 1. && i % 8 == 4 { 34. } else { 16.7 });
+        steps += u32::from(b.detail().scale != scale);
+        scale = b.detail().scale;
+    }
+    assert!(scale == 0.94 && steps < 20, "{steps} steps to {scale}");
 }
 
 #[test]
