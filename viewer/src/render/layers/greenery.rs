@@ -167,7 +167,7 @@ mod layer {
                 let paved = r.pavement.as_ref().filter(|_| map);
                 let look = Look {
                     log: f.log, pose: &pose, time: f.time, paused: !f.playing && !f.live_edge, streets: map.then_some(&r.street_map),
-                    laid: paved.and_then(Pavement::laid), trunks: paved.map_or(&[], |p| &p.trunks), built: &r.built, rails: &r.rails,
+                    laid: paved.and_then(Pavement::laid), trunks: paved.and_then(|p| p.course.as_ref()).map_or(&[], |c| &c.trunks), built: &r.built, rails: &r.rails,
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
             }

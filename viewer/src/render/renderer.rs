@@ -13,8 +13,7 @@ use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
 use crate::render::layers::hillside::Hillside;
-use crate::render::layers::laid::trunks::Trunk;
-use crate::render::layers::street_map::seen::{Hull, Laid};
+use crate::render::layers::laid::course::{Course, Seen};
 use crate::render::lift::Lift;
 use crate::render::street_light::StreetLight;
 use crate::render::uniforms::{FrameUniform, Headlamps};
@@ -464,23 +463,18 @@ pub struct Pavement {
     pub asphalt: wgpu::TextureView,
     pub turf: wgpu::TextureView,
     /// Distance to the outline of the lanes the car has seen
-    /// (street_map/seen.rs), and its texels.
+    /// (street_map/seen.rs) and its texels, or a recording's whole road.
     pub lanes: wgpu::TextureView,
     pub outline: Option<Rc<Vec<u8>>>,
-    pub stood: Rc<Vec<Hull>>,
-    /// Trees the car measured beside a recording's road.
-    pub trunks: Rc<Vec<Trunk>>,
-    /// The tile holds still on the ground (layers/laid.rs).
-    pub settled: bool,
-    /// Scene to that tile, zero while it holds something else.
+    pub course: Option<Rc<Course>>,
+    /// Scene to that texture, zero while it holds something else.
     pub placement: [f32; 4],
 }
 
 impl Pavement {
-    /// What a recording laid, while the tile holds still.
-    pub fn laid(&self) -> Option<Laid<'_>> {
-        let tile = self.outline.as_ref().filter(|_| self.settled)?;
-        Some(Laid { tile, placement: self.placement, stood: &self.stood })
+    /// The road a recording laid. It holds still on the ground.
+    pub fn laid(&self) -> Option<Seen<'_>> {
+        Some(Seen { course: self.course.as_ref()?, placement: self.placement })
     }
 }
 

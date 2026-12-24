@@ -1,23 +1,27 @@
 //! Lanes the car has seen, as a tile of distances to their outline for the
 //! map (aerial.wgsl `observed_edge`, street_paint.wgsl). Both lane estimates
-//! and live scans carry coverage. A replay with recorded relief lays its own.
+//! and live scans carry coverage. A replay lays its whole road (laid/course.rs).
 use super::env_gpu::Kit;
-use super::laid::{tile::Tiles, trunks::Trunk, Laid};
-use super::street_map::seen::{Hull, Outline};
-use crate::analysis::pose::{relative, PoseSample};
+use super::laid::{course::{self, Course}, Laid};
+use super::street_map::seen::Outline;
+use crate::analysis::pose::PoseSample;
 use crate::analysis::surface::Surface;
 use crate::analysis::terrain::{COUNT, HEIGHT, WIDTH};
 use std::rc::Rc;
 
 pub struct Paved {
-    tiles: Tiles,
     /// Front slot and its version. The two scan slots count independently.
     adopted: Option<(usize, u32)>,
     outline: Outline,
     pub pixels: Rc<Vec<u8>>,
-    /// Vehicles beside a recording's road.
-    pub stood: Rc<Vec<Hull>>,
-    pub trunks: Rc<Vec<Trunk>>,
+    texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub laid: Option<Road>,
+}
+
+/// A recording's road, made when the first one is laid.
+pub struct Road {
+    pub course: Rc<Course>,
     texture: wgpu::Texture,
     pub view: wgpu::TextureView,
 }
@@ -26,32 +30,38 @@ impl Paved {
     pub fn new(kit: &Kit) -> Self {
         let texture = kit.field_texture(WIDTH as u32, HEIGHT as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 4 * COUNT]);
         Self {
-            tiles: Tiles::default(),
             adopted: None,
             outline: Outline::default(),
             pixels: Rc::new(vec![0; 4 * COUNT]),
-            stood: Rc::default(),
-            trunks: Rc::default(),
             view: texture.create_view(&Default::default()),
             texture,
+            laid: None,
         }
     }
 
-    /// Follows a recording's laid road, working ahead in an `idle` frame.
-    /// Returns the tile's placement around the car and whether more work is
-    /// left.
+    /// Follows a recording's laid road, a band per `idle` frame. Returns the
+    /// scene's place on it and whether more work is left.
     pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, idle: bool, paused: bool) -> Option<([f32; 4], bool)> {
-        if idle && paused {
-            let until = crate::render::now_ms() + 6.;
-            while self.tiles.follow(laid, pose, true)?.1 && crate::render::now_ms() < until {}
+        let road = self.laid.get_or_insert_with(|| {
+            let course = Rc::new(Course::default());
+            let texture = kit.field_texture(course::SIZE as u32, course::SIZE as u32, wgpu::TextureFormat::Rgba8Unorm, &course.texels);
+            Road { course, view: texture.create_view(&Default::default()), texture }
+        });
+        let course = Rc::make_mut(&mut road.course);
+        let until = crate::render::now_ms() + 6.;
+        let mut left = course.follow(laid, pose)?;
+        while left && idle && paused && crate::render::now_ms() < until { left = course.follow(laid, pose)?; }
+        for [x, y, width, height] in course.dirty.drain(..) {
+            let mut dst = road.texture.as_image_copy();
+            dst.origin = wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 };
+            let row = 4 * course::SIZE;
+            kit.queue.write_texture(
+                dst, &course.texels[y * row + 4 * x..],
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: None },
+                wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
+            );
         }
-        let (tile, left) = self.tiles.follow(laid, pose, idle)?;
-        if self.adopted.take().is_some() || !Rc::ptr_eq(&self.pixels, &tile.pixels) {
-            (self.pixels, self.stood, self.trunks) = (tile.pixels.clone(), tile.stood.clone(), tile.trunks.clone());
-            kit.write_mask(&self.texture, &self.pixels);
-        }
-        let r = relative(Some(pose), Some(&tile.origin));
-        Some(([r.c, r.s, r.dx, r.dz].map(|v| v as f32), left))
+        Some((Course::placement(pose), left))
     }
 
     /// Use the same registered scan as the foreground paint. The outline

@@ -10,8 +10,7 @@ use crate::render::layers::aerial::{distance, frontage::{over_parking, PullIn}};
 use crate::render::layers::env_mesh::to_world;
 use crate::render::layers::barriers::Built;
 use crate::render::layers::buildings_mesh::Plan;
-use crate::render::layers::laid::trunks::Trunk;
-use crate::render::layers::street_map::{seen::{beyond, Laid}, StreetMap};
+use crate::render::layers::{laid::{course::Seen, trunks::Trunk}, street_map::StreetMap};
 use crate::scenery::{details::{Fence, Nearby}, snap::Luma, tile, TileId};
 use glam::{Mat4, Vec2, Vec3};
 
@@ -59,7 +58,7 @@ pub struct Look<'a> {
     pub streets: Option<&'a StreetMap>,
     /// A recording's own pavement. It holds still and reaches far ahead,
     /// so what it covers goes while it is small.
-    pub laid: Option<Laid<'a>>,
+    pub laid: Option<Seen<'a>>,
     /// Rows of trees the car measured along it, and the buildings there.
     pub trunks: &'a [Trunk],
     pub built: &'a Built,
@@ -204,7 +203,7 @@ impl Grove {
         let rows = look.streets.map(|s| (s, s.placement(geo)));
         // Metres past the nearest kerb.
         let past = |p: Vec2| {
-            let laid = look.laid.and_then(|laid| beyond(laid.tile, laid.placement, p.to_array()));
+            let laid = look.laid.and_then(|laid| laid.beyond(p.to_array()));
             laid.into_iter().chain(rows.and_then(|(s, rows)| s.beyond_kerb(rows, p.to_array()))).min_by(f32::total_cmp)
         };
         let covered = |p: Vec2, gap: f32| {
@@ -487,14 +486,15 @@ mod tests {
 
     #[test]
     fn nothing_grows_on_a_forecourt_or_through_a_parked_vehicle() {
-        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}, terrain::{COL, COUNT, ROW, SCALE, WIDTH}};
+        use crate::render::layers::laid::course::Course;
+        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}};
         let plan = wood();
         let mut log = scans(12., |_, _| false);
         for i in 0..=120 {
             let (lat, lon) = geographic(CHUNK.center(), f64::from(i) - 60., 0.);
             add_fix(&mut log.route, f64::from(i) * 0.1, lat, lon, 0.);
         }
-        let grown = |laid: Option<Laid>| {
+        let grown = |laid: Option<Seen>| {
             let mut grove = Grove::default();
             while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false) {}
             let pose = pose_at(&log.poses, 6.).unwrap();
@@ -508,11 +508,9 @@ mod tests {
         let before = grown(None);
         let nearest = |to: Vec2| *before.iter().min_by(|a, b| a.distance(to).total_cmp(&b.distance(to))).unwrap();
         let (yard, van) = (nearest(Vec2::new(15., -25.)), nearest(Vec2::new(-20., -25.)));
-        let tile: Vec<u8> = (0..COUNT).flat_map(|i| {
-            let p = Vec2::new(((i % WIDTH) as f64 - COL) as f32, ((i / WIDTH) as f64 - ROW) as f32) / SCALE as f32;
-            [0, 0, 0, if p.distance(yard) < 6. { 255 } else { 0 }]
-        }).collect();
-        let after = grown(Some(Laid { tile: &tile, placement: [1., 0., 0., 0.], stood: &[[van.x + 1.5, van.y, 1., 0., 2.3, 0.9]] }));
+        let hull = |p: Vec2| ((p.x - van.x - 1.5).abs() - 2.3).max((p.y - van.y).abs() - 0.9);
+        let course = Course::of(|p| [4., hull(p).min(p.distance(yard) - 6.)]);
+        let after = grown(Some(Seen { course: &course, placement: [1., 0., 0., 0.] }));
         assert!(after.iter().all(|p| p.distance(yard) > 6. && *p != van));
         // Beside them they stay.
         assert!(before.iter().filter(|p| p.distance(yard) > 8. && p.distance(van) > 6.).all(|p| after.contains(p)));
@@ -520,7 +518,7 @@ mod tests {
 
     #[test]
     fn measured_trees_stand_where_the_map_has_neither_tree_nor_house() {
-        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}, terrain::COUNT};
+        use crate::analysis::{geo::Registration, open_road::tests::scans, pose::{pose_at, poses_at}, route::{add_fix, geographic}};
         let mut log = scans(12., |_, _| false);
         for i in 0..=120 {
             let (lat, lon) = geographic(CHUNK.center(), f64::from(i) - 60., 0.);
@@ -533,10 +531,10 @@ mod tests {
         // A house at the second.
         let mut built = Built::default();
         built.set(vec![[(4., -26.), (9., -26.), (9., -30.), (4., -30.)].map(|(x, z)| world(x, z)).to_vec()], vec![]);
-        let tile = vec![0; 4 * COUNT];
+        let course = crate::render::layers::laid::course::Course::of(|_| [9.; 2]);
         let mut grove = Grove { presence: 1., ..Grove::default() };
         let mut seen = |time, trunks: &[Trunk], laid: bool| {
-            let laid = laid.then_some(Laid { tile: &tile, placement: [1., 0., 0., 0.], stood: &[] });
+            let laid = laid.then_some(Seen { course: &course, placement: [1., 0., 0., 0.] });
             let look = Look { log: &log, pose: &pose, time, paused: false, streets: None, laid, trunks, built: &built, rails: &[] };
             let mut seen = vec![];
             grove.visit(&geo, &look, |at, p, shown| if shown > 0. { seen.push((at, p.radius)) }, |_, _, _, _| {});
@@ -545,7 +543,7 @@ mod tests {
         let first = seen(6., &trunks, true);
         assert_eq!(first.iter().map(|(at, _)| at.y.round() as i32).collect::<Vec<_>>(), [-20, -36, -44, -52]);
         assert!(first.iter().all(|(at, r)| (at.x - 5.).abs() < 0.01 && (2. ..3.7).contains(r)));
-        // They stay when the tile moves on, but not after a seek or live.
+        // They stay when the road moves on, but not after a seek or live.
         assert_eq!(seen(6.1, &[], true).len(), 4);
         assert_eq!(seen(6.2, &trunks[..1], true).len(), 4);
         assert_eq!(seen(60., &trunks[..1], true).len(), 1);

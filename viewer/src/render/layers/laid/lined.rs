@@ -87,22 +87,15 @@ pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) ->
 
 #[cfg(test)]
 mod tests {
-    use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
-    use crate::render::layers::laid::court::tests::{Played, Scene};
+    use crate::render::layers::laid::court::tests::Scene;
 
     #[test]
     fn a_wall_ahead_is_known_before_the_car_has_seen_it() {
         // On the right from 70 to 110 m. One vehicle long is no wall.
         let scene = Scene { walls: &[[[70., -3.7], [110., -3.7]], [[80., 3.7], [84., 3.7]]], ..Scene::default() };
-        // The tile starts a few metres behind the car.
-        let foot = |time: f64, side: f32| {
-            let Played { pixels, placement: [c, s, dx, dz], .. } = scene.play(time, time);
-            let car = 13. * time as f32;
-            (50..130).filter(|&x| x as f32 > car - 8.).map(|x| {
-                let (x, z) = (3.7 * side, car - x as f32);
-                let [u, v] = [COL as f32 + SCALE as f32 * (x * c + z * s + dx), ROW as f32 + SCALE as f32 * (z * c - x * s + dz)].map(f32::round);
-                i32::from(pixels[4 * (v as usize * WIDTH + u as usize) + 1])
-            }).collect::<Vec<_>>()
+        let foot = |time: f64, side: f64| {
+            let road = scene.play(time, time);
+            (50..130).map(|x| i32::from(road.texel([x.into(), -3.7 * side])[1])).collect::<Vec<_>>()
         };
         // At 26 m it is out of sight. Its last metres are still to come.
         let known = foot(2., 1.);
@@ -114,7 +107,7 @@ mod tests {
         // The same beside it and past most of it.
         for time in [6.5, 8.5] {
             let now = foot(time, 1.);
-            assert!(now.iter().zip(&known[known.len() - now.len()..]).all(|(a, b)| (a - b).abs() < 12), "{now:?} {known:?}");
+            assert!(now.iter().zip(&known).all(|(a, b)| (a - b).abs() < 12), "{now:?} {known:?}");
         }
     }
 }

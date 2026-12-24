@@ -165,48 +165,6 @@ fn taper(level: &mut [u16], path: &[[f32; 2]]) {
     }
 }
 
-/// What a recording laid around the car: a tile of distances and its
-/// placement, and the vehicles that stand beside the road. It holds still.
-#[derive(Clone, Copy)]
-pub struct Laid<'a> {
-    pub tile: &'a [u8],
-    pub placement: [f32; 4],
-    pub stood: &'a [Hull],
-}
-
-/// Middle, axis, and half the length and width in the tile's metres.
-pub type Hull = [f32; 6];
-
-impl Laid<'_> {
-    /// Whether something `gap` wide at a scene point reaches the road, or
-    /// what lies beside it.
-    pub fn takes(&self, p: [f32; 2], gap: f32) -> bool {
-        beyond(self.tile, self.placement, p).is_some_and(|d| d < gap) || self.beside(p, gap)
-    }
-
-    /// The same for a forecourt or a vehicle beside the road.
-    pub fn beside(&self, [x, z]: [f32; 2], gap: f32) -> bool {
-        let [c, s, dx, dz] = self.placement;
-        let (u, v) = (x * c + z * s + dx, z * c - x * s + dz);
-        past(self.tile, self.placement, [x, z], 3).is_some_and(|d| d < gap) || self.stood.iter().any(|&[a, b, ax, az, long, wide]| {
-            let (p, q) = (u - a, v - b);
-            (p * ax + q * az).abs() < long + gap && (p * az - q * ax).abs() < wide + gap
-        })
-    }
-}
-
-/// Metres past the kerb of a laid road at a scene point, None off the tile.
-pub fn beyond(distances: &[u8], placement: [f32; 4], p: [f32; 2]) -> Option<f32> {
-    past(distances, placement, p, 0)
-}
-
-fn past(distances: &[u8], [c, s, dx, dz]: [f32; 4], [x, z]: [f32; 2], channel: usize) -> Option<f32> {
-    let u = COL as f32 + SCALE as f32 * (x * c + z * s + dx) + 0.5;
-    let v = ROW as f32 + SCALE as f32 * (z * c - x * s + dz) + 0.5;
-    let inside = (0. ..WIDTH as f32).contains(&u) && (0. ..HEIGHT as f32).contains(&v);
-    inside.then(|| 4. - f32::from(distances[(v as usize * WIDTH + u as usize) * 4 + channel]) * 8. / 255.)
-}
-
 /// Where the outline runs out along `path` (scene x, z, away from the car,
 /// ahead or behind): half widths left and right of its direction and metres
 /// from the car. The map tapers from there instead of stepping.
@@ -341,8 +299,6 @@ mod tests {
         // Behind the car, looking back: left and right swap.
         let [left, right, end] = handover(&pixels, [1., 0., 0., 0.], &[[0., 0.], [0., 90.]]).unwrap();
         assert!((left - 6.).abs() < 0.6 && (right - 15.).abs() < 0.6 && (end - 10.).abs() < 2., "{left} {right} {end}");
-        let past = |x| beyond(&pixels, [1., 0., 2., 0.], [x, -20.]);
-        assert!(past(0.).unwrap() < -3.9 && past(5.).unwrap() > 3.9 && past(60.).is_none());
         // A path that stops short or nothing seen there.
         assert_eq!(handover(&pixels, [1., 0., 0., 0.], &path[..2]), None);
         assert_eq!(handover(&vec![0; COUNT * 4], [1., 0., 0., 0.], &path), None);

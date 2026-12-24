@@ -824,7 +824,7 @@ impl SceneLayer for Aerial {
         }
         // On the map a recording's laid road is all the car saw. Bays around
         // tracked cars and the lane ahead would come and go beside it.
-        let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.settled);
+        let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.course.is_some());
         let ground = if settled { RoadMask::on_route(route) } else { mask.clone() };
         let frontage = if street.is_some() && !settled {
             let mut rows = ground.frontage(&[f.tracks, f.parked].concat());
@@ -868,10 +868,11 @@ impl SceneLayer for Aerial {
         let banks = foliage && imagery && !fast && !settled && r.kerbs.iter().flatten().any(|s| !s.banks.is_empty());
         let link = self.grove.clone();
         let mut grove = link.borrow_mut();
-        // The seen lanes' width where they run out, ahead and behind.
-        let [handover, wake] = ground.split().map(|path| r.pavement.as_ref().filter(|_| r.display_mode.uses_map())
+        // The seen lanes' width where they run out, ahead and behind. A
+        // recording's road doesn't within sight.
+        let [handover, wake] = ground.split().map(|path| r.pavement.as_ref().filter(|_| r.display_mode.uses_map() && !settled)
             .and_then(|s| super::street_map::seen::handover(s.outline.as_ref()?, s.placement, &path)));
-        let reach_past_kerb = if street.is_some() { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
+        let reach_past_kerb = if street.is_some() || settled { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
             let covered = imagery.then(|| self.cover(leaf)).flatten();

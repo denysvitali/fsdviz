@@ -4,7 +4,7 @@
 use super::aerial::RoadMask;
 use super::barriers::verge;
 use super::hillside::{centre, Edge, Field, Level, Relief, Site, SIZE, SPAN, STEP};
-use super::street_map::seen::Laid;
+use super::laid::course::Seen;
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::smoothstep;
@@ -47,7 +47,7 @@ pub struct Ground {
     /// forecourts.
     knew: Option<verge::Mask>,
     spotted: usize,
-    paved: Option<Rc<Vec<u8>>>,
+    paved: Option<u32>,
     /// When `relief` was last shaped, None if not yet.
     shaped: Option<f64>,
     clock: f64,
@@ -130,7 +130,7 @@ impl Ground {
     }
 
     /// Forecourts are as level as the road, up to the cells around them.
-    fn courts<'a>(laid: &'a Laid<'a>, place: Mat4) -> impl Iterator<Item = Level> + 'a {
+    fn courts<'a>(laid: &'a Seen<'a>, place: Mat4) -> impl Iterator<Item = Level> + 'a {
         let middle = place.inverse().transform_point3(Vec3::ZERO).xy();
         (0..SIZE * SIZE).map(centre).filter(move |at| (at - middle).abs().max_element() < LAID && laid.beside(place.transform_point3(at.extend(0.)).xz().into(), STEP))
             .map(|at| Level { at, radius: 0. })
@@ -167,9 +167,9 @@ impl Ground {
         let Some(relief) = &self.relief else { return };
         // The state on its way in, once most of it shows.
         let side = r.kerbs.iter().flatten().max_by(|a, b| a.opacity.total_cmp(&b.opacity)).cloned();
-        let paved = r.pavement.as_ref().filter(|p| p.settled).and_then(|p| p.outline.clone());
+        let paved = r.pavement.as_ref().and_then(|p| Some(p.course.as_ref()?.version));
         let news = side.as_ref().map(|s| Rc::as_ptr(&s.mask)) != self.knew.as_ref().map(Rc::as_ptr) || self.spotted != self.spots.len()
-            || paved.as_ref().map(Rc::as_ptr) != self.paved.as_ref().map(Rc::as_ptr);
+            || paved != self.paved;
         if self.shaped.is_some() && !(news && waited) {
             // Paused, no other frame would come to show it.
             if news || of != self.of { r.request_redraw(); }

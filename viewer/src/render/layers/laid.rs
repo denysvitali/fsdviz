@@ -4,11 +4,11 @@
 //! point on the ground belongs to one band, so what is drawn there never
 //! depends on the playhead. Live has no such future and keeps drawing its
 //! newest scan.
+pub mod course;
 mod court;
 mod hatch;
 mod kerb;
 mod lined;
-pub mod tile;
 pub mod trunks;
 mod zebras;
 
@@ -39,10 +39,12 @@ const BAND: f64 = 12.0;
 /// Lanes are judged this far past the middle of the band: by then every
 /// station in it has been seen from both sides.
 const HINDSIGHT: f64 = 14.0;
-/// Bands kept ready behind the car and ahead: past the paint's fade and
-/// the pavement tile after next.
-const BEHIND: i64 = 4;
-const AHEAD: i64 = 12;
+/// Bands laid ahead of the car: all the road up to the haze, and what gives
+/// the last of it its shape. Behind it a seek lays what the camera can see.
+const AHEAD: i64 = course::DRAWN + course::SHAPED + 1;
+const BEHIND: i64 = 20;
+/// Those with paint: past its fade.
+const PAINTED: std::ops::RangeInclusive<i64> = -4..=12;
 /// Without these a frame would show a hole next to the car.
 const NEAR: std::ops::RangeInclusive<i64> = -2..=4;
 /// Two bands meet halfway between their fits, eased in over this far.
@@ -59,8 +61,13 @@ const STEADY: f64 = 0.25;
 const NEXT: f64 = 0.9;
 /// Path considered around a band. Longer than all bands drawn at once.
 const WINDOW: f64 = 200.0;
-/// Fitting per frame in samples, about 0.7 ms on a desktop core.
-const FRAME: usize = 2600;
+/// Fitting per piece of work in samples, about 0.7 ms on a desktop core.
+/// Everything else done for a band is a piece as well, about a dozen in all.
+const PIECE: usize = 2600;
+/// A frame does one piece, and another for every few bands that are missing:
+/// after a seek, and at speed.
+const BACKLOG: usize = 3;
+const MOST: usize = 6;
 
 /// The driven path near a band, in the pose plane, with metres driven.
 struct Track {
@@ -89,13 +96,16 @@ impl Place {
 
 impl Track {
     const RUN: usize = 12;
+    /// Metres by which a later pass has to be nearer.
+    const CLEARLY: f64 = 1.0;
 
     /// What `run` drove from `reach` before `middle` until as far after it.
     fn around<P: Pose>(run: &[P], middle: f64, reach: f64) -> Self {
         let near = |m: f64| run.partition_point(|p| p.meters() < m);
         let mut points: Vec<([f64; 2], f64)> = vec![];
         for p in &run[near(middle - reach)..near(middle + reach)] {
-            if points.last().is_none_or(|l| p.meters() - l.1 >= 1.5) {
+            // The same points for every window: bands agree on whose ground is whose.
+            if points.last().is_none_or(|l| (p.meters() / 1.5).floor() > (l.1 / 1.5).floor()) {
                 points.push(([p.east(), p.north()], p.meters()));
             }
         }
@@ -135,21 +145,38 @@ impl Track {
     /// The point of the path nearest to `p`. Of two passes the first wins
     /// unless the other is clearly closer.
     fn locate(&self, p: [f64; 2]) -> Place {
-        const CLEARLY: f64 = 1.0;
+        self.search(p, || 0..self.circles.len())
+    }
+
+    /// The circles that can hold the nearest point to any place within
+    /// `reach` of `middle`, as long as the path comes that close to it.
+    fn near(&self, middle: [f64; 2], reach: f64) -> Vec<usize> {
+        (0..self.circles.len()).filter(|&i| {
+            let (c, r) = self.circles[i];
+            (c[0] - middle[0]).hypot(c[1] - middle[1]) < r + 2. * reach + Self::CLEARLY
+        }).collect()
+    }
+
+    /// [`Self::locate`] among the circles from [`Self::near`].
+    fn locate_in(&self, near: &[usize], p: [f64; 2]) -> Place {
+        self.search(p, || near.iter().copied())
+    }
+
+    fn search<I: Iterator<Item = usize>>(&self, p: [f64; 2], among: impl Fn() -> I) -> Place {
         // A centre is itself on the path, giving an upper bound on
         // the nearest distance. Work in squared metres until we need
         // the margin. Coordinates here are local and bounded.
         let away = |c: &([f64; 2], f64)| (p[0] - c.0[0]).powi(2) + (p[1] - c.0[1]).powi(2);
-        let near = self.circles.iter().map(away).fold(f64::INFINITY, f64::min).sqrt() + CLEARLY;
+        let near = among().map(|i| away(&self.circles[i])).fold(f64::INFINITY, f64::min).sqrt() + Self::CLEARLY;
         let mut best = Place { off: f64::INFINITY, at: self.points.first().map_or(0.0, |s| s.1), right: false, along: [1.0, 0.0] };
-        for (i, _) in self.circles.iter().enumerate().filter(|(_, c)| away(c) <= (near + c.1).powi(2)) {
+        for i in among().filter(|&i| away(&self.circles[i]) <= (near + self.circles[i].1).powi(2)) {
             let from = i * Self::RUN;
             for w in self.points[from..=(from + Self::RUN).min(self.points.len() - 1)].windows(2) {
                 let ((a, from), (b, to)) = (w[0], w[1]);
                 let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
                 let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-9)).clamp(0.0, 1.0);
                 let (off, at) = (((q[0] - t * d[0]).powi(2) + (q[1] - t * d[1]).powi(2)).sqrt(), from + (to - from) * t);
-                if off < best.off - if at - best.at > 40.0 { CLEARLY } else { 0.0 } {
+                if off < best.off - if at - best.at > 40.0 { Self::CLEARLY } else { 0.0 } {
                     best = Place { off, at, right: d[0] * q[1] - d[1] * q[0] < 0.0, along: d };
                 }
             }
@@ -282,7 +309,7 @@ struct Crossing {
 
 struct Band {
     index: i64,
-    /// Never reused, so tiles know what they were made from.
+    /// Never reused, so the course knows what it was drawn from.
     id: u32,
     from: Source,
     origin: PoseSample,
@@ -443,6 +470,13 @@ struct Source {
     scan: Option<u32>,
 }
 
+/// Whether the masks of a scan are in memory. Asks for them if not.
+fn loaded(log: &Log, raster: usize) -> bool {
+    let scan = log.raster.value(raster);
+    [Some(scan.value), scan.area].into_iter().flatten().filter_map(|b| b.record())
+        .fold(true, |all, (offset, _)| log.raster_cache.get_or_want(offset, |_| ()).is_some() && all)
+}
+
 /// Runs `$body` with `$p` bound to all poses of a log.
 macro_rules! all_poses {
     ($log:expr, $p:ident => $body:expr) => {
@@ -459,6 +493,7 @@ pub struct Laid {
     spans: Vec<Span>,
     span: Option<Span>,
     ends: [i64; 2],
+    /// In order along the path.
     bands: Vec<Band>,
     history: LaneHistory,
     crossings: Crossings,
@@ -582,60 +617,88 @@ impl Laid {
             self.version += 1;
         }
         let mut order: Vec<i64> = (now - BEHIND..=now + AHEAD).filter(|&k| wanted(k)).collect();
-        order.sort_by_key(|k| (!NEAR.contains(&(k - now)), (k - now).abs()));
+        // The road ahead matters most.
+        order.sort_by_key(|k| (!NEAR.contains(&(k - now)), if *k < now { 2 * (now - k) } else { k - now }));
         // Avoid stacking distant road work on a surface average. At high
         // playback rates every frame can be busy, so defer at most once.
         self.deferred = !idle && !self.deferred;
-        let mut budget = if self.deferred { 0 } else { FRAME };
-        let mut ready = true;
-        for k in order {
+        let missing = order.iter().filter(|&&k| k >= now && self.band(k).is_none_or(|b| b.laid.is_none())).count();
+        let mut pieces = if self.deferred { 0 } else { (1 + missing / BACKLOG).min(MOST) };
+        // What was surveyed is laid before more is, or at speed nothing is.
+        let mut ready = self.lay_some(log, now, &order, &mut pieces, false);
+        let mut waiting = 0;
+        for &k in &order {
             if self.band(k).is_some() {
                 continue;
             }
             let near = NEAR.contains(&(k - now));
-            if !near && budget == 0 {
+            if !near && pieces == 0 {
                 ready = false;
                 break;
             }
             let from = self.source(log, span, k);
             let key = from.scan.map(|s| self.key(s));
-            if key.is_some_and(|key| !self.history.advance(log, &self.timeline, &key, if near { usize::MAX } else { budget })) {
+            // Far ahead there is time to read all of its scan first.
+            if !near && key.is_some_and(|key| !loaded(log, self.timeline.scan(&key).raster as usize)) {
+                waiting += 1;
+                if waiting < 6 { continue; } else { break; }
+            }
+            let mut fitted = |samples| key.is_none_or(|key| self.history.advance(log, &self.timeline, &key, samples));
+            let mut done = fitted(if near { usize::MAX } else { 0 });
+            while !done && pieces > 0 {
+                pieces -= 1;
+                done = fitted(PIECE);
+            }
+            if !done {
                 ready = false;
                 break;
             }
-            // The lane estimate and the rest of a band are a frame's work
-            // each. Asked again, the estimate is there.
-            budget = 0;
+            // Asked again, the lane estimate is there.
             let later = all_poses!(log, route => route[from.poses[1]].time());
             if self.world.section(log, later, &mut self.section) && !near {
-                ready = false;
-                break;
+                pieces = pieces.saturating_sub(1);
+                if pieces == 0 {
+                    ready = false;
+                    break;
+                }
             }
+            pieces = pieces.saturating_sub(1);
             let band = self.survey(log, span, k, from);
-            self.bands.push(band);
+            self.bands.insert(self.bands.partition_point(|b| b.index < k), band);
         }
-        let loaded = all_poses!(log, route => route[span.last].meters());
-        for i in 0..self.bands.len() {
-            let k = self.bands[i].index;
-            let joined = [k > ends[0], k < ends[1]];
-            let sides = [k - 1, k + 1];
+        ready &= self.lay_some(log, now, &order, &mut pieces, true);
+        if ready && waiting == 0 && !self.bands.iter().any(|b| b.laid.as_ref().is_some_and(|l| l.pending_area.is_some())) {
+            self.settled = Some(now);
+        }
+        Some(!ready)
+    }
+
+    /// Lays the bands of `order` that can be, as far as the work for this frame
+    /// goes, and changes one at most, unless one has `changed` in this frame.
+    /// Returns whether that was all.
+    fn lay_some(&mut self, log: &Log, now: i64, order: &[i64], pieces: &mut usize, mut changed: bool) -> bool {
+        let until = all_poses!(log, route => route[self.span.unwrap().last].meters());
+        let mut all = true;
+        for &k in order {
+            let Ok(i) = self.bands.binary_search_by_key(&k, |b| b.index) else { continue };
+            let joined = [k > self.ends[0], k < self.ends[1]];
             let previous = self.bands[i].laid.as_ref().filter(|l| l.joined == joined);
             if let Some(l) = previous {
                 // A read may still be queued behind other blocks. Request
                 // it again without making a paused scene spin while waiting.
                 let arrived = l.pending_area.is_some_and(|offset| log.raster_cache.get_or_want(offset, |_| ()).is_some());
-                let longer = l.early && loaded >= self.bands[i].origin.meters + KNOWN;
+                let longer = l.early && until >= self.bands[i].origin.meters + KNOWN;
                 let mapped = !agree(&l.zebras, &self.zebras.near(k).copied().collect::<Vec<_>>());
                 if !arrived && !longer && !mapped { continue; }
             }
-            if (0..2).any(|s| joined[s] && self.band(sides[s]).is_none()) {
+            if joined[0] && self.band(k - 1).is_none() || joined[1] && self.band(k + 1).is_none() { continue; }
+            let (near, again) = (NEAR.contains(&(k - now)), previous.is_some());
+            if again && changed || *pieces == 0 && !near {
+                all = false;
                 continue;
             }
-            if budget == 0 && (previous.is_some() || !NEAR.contains(&(k - now))) {
-                ready = false;
-                continue;
-            }
-            budget = 0;
+            changed |= again;
+            *pieces = pieces.saturating_sub(1);
             let laying = self.lay(log, i, joined);
             if self.bands[i].laid.is_some() {
                 // Pavement protects the actual dashes, which can change
@@ -646,14 +709,11 @@ impl Laid {
             self.bands[i].laid = Some(laying);
             self.version += 1;
         }
-        if ready && !self.bands.iter().any(|b| b.laid.as_ref().is_some_and(|l| l.pending_area.is_some())) {
-            self.settled = Some(now);
-        }
-        Some(!ready)
+        all
     }
 
     fn band(&self, index: i64) -> Option<&Band> {
-        self.bands.iter().find(|b| b.index == index)
+        self.bands.binary_search_by_key(&index, |b| b.index).ok().map(|i| &self.bands[i])
     }
 
     /// Everything seen at band `index`, before it is cut to size.
@@ -851,17 +911,26 @@ impl Laid {
         Some(((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]))
     }
 
+    /// The bands with paint around `pose`.
+    fn shown(&self, pose: &PoseSample) -> Option<impl Iterator<Item = &Band>> {
+        let now = self.under(pose)?;
+        Some(self.bands.iter().filter(move |b| b.laid.is_some() && PAINTED.contains(&(b.index - now))))
+    }
+
     /// Changes when [`Self::paint`] would return something else. The second
     /// number identifies the frame.
     pub fn revision(&self, pose: &PoseSample) -> Option<[u32; 2]> {
-        Some([self.version, self.anchor(pose)?.from.poses[0] as u32])
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut of = DefaultHasher::new();
+        self.shown(pose)?.for_each(|b| b.id.hash(&mut of));
+        Some([of.finish() as u32, self.anchor(pose)?.from.poses[0] as u32])
     }
 
     /// Lines, crossing stripes and those in doubt, and the frame they are in.
     pub fn paint(&self, pose: &PoseSample) -> Option<(PoseSample, Vec<Stroke>, [Vec<Stripe>; 2])> {
         let origin = self.anchor(pose)?.origin;
         let (mut strokes, mut stripes) = (vec![], [vec![], vec![]]);
-        for band in &self.bands {
+        for band in self.shown(pose)? {
             let Some(laid) = &band.laid else { continue };
             let r = relative(Some(&band.origin), Some(&origin));
             strokes.extend(laid.strokes.iter().map(|s| Stroke {
@@ -880,7 +949,7 @@ impl Laid {
 
 #[cfg(test)]
 mod tests {
-    use super::tile::Tiles;
+    use super::course::Course;
     use super::*;
     use crate::analysis::terrain::tests::recording;
     use crate::log::{BevPoint, PointGroup};
@@ -893,7 +962,10 @@ mod tests {
 
     /// The same with the left line where each scan puts it, in centimetres.
     fn drive_past(left: impl Fn(i32) -> i16) -> Log {
-        let scans = 78;
+        drive_for(78, left)
+    }
+
+    fn drive_for(scans: i32, left: impl Fn(i32) -> i16) -> Log {
         let mut log = recording(&(0..scans).map(|i| f64::from(i) * 2.6).collect::<Vec<_>>());
         for i in 0..scans {
             // Now and then the right one reads as short dashes.
@@ -908,6 +980,14 @@ mod tests {
             log.points.packets.commit(f64::from(i) * 0.2 + 0.16, ());
         }
         log
+    }
+
+    /// All of the road around `pose`, made at once.
+    pub(super) fn whole(log: &Log, pose: &PoseSample) -> Course {
+        let (mut laid, mut course) = (Laid::default(), Course::default());
+        while laid.advance(log, pose, PaintRules::default()) == Some(true) {}
+        while course.follow(&laid, pose).unwrap() {}
+        course
     }
 
     pub(super) fn at(log: &Log, time: f64) -> PoseSample {
@@ -949,7 +1029,7 @@ mod tests {
         while laid.advance(&log, &pose, rules) == Some(true) {}
         assert_eq!(log.raster_cache.take_wanted(), [7]);
         let revision = laid.revision(&pose);
-        let fits: Vec<_> = laid.bands.iter().map(|b| b.fit.clone()).collect();
+        let fits: Vec<_> = laid.bands.iter().map(|b| (b.index, b.fit.clone())).collect();
         let yellow = |l: &Laid| l.bands.iter().filter_map(|b| b.laid.as_ref())
             .filter(|b| b.strokes.iter().any(|s| s.paint == crate::analysis::markings::Paint::Yellow)).count();
         assert_eq!(yellow(&laid), 0);
@@ -959,8 +1039,9 @@ mod tests {
         assert_eq!(yellow(&laid), 1);
         while laid.advance(&log, &pose, rules) == Some(true) {}
         assert!(yellow(&laid) > 1);
-        assert_eq!(laid.bands.len(), fits.len());
-        assert!(laid.bands.iter().zip(fits).all(|(b, fit)| Rc::ptr_eq(&b.fit, &fit)));
+        // Those further ahead waited for the whole of their scans.
+        assert!(fits.len() == NEAR.count() && laid.bands.len() > fits.len());
+        assert!(fits.iter().all(|(k, fit)| Rc::ptr_eq(&laid.band(*k).unwrap().fit, fit)));
     }
 
     /// Every scan of `log` with these channels: drivable up to `right`
@@ -1011,16 +1092,8 @@ mod tests {
         line(&mut log, [80., -5.], [88., -5.]);
         let pose = at(&log, 5.);
         let width = |log: &Log| {
-            let mut laid = Laid::default();
-            while laid.advance(log, &pose, PaintRules::default()) == Some(true) {}
-            let mut tiles = Tiles::default();
-            let (tile, _) = tiles.follow(&laid, &pose, true).unwrap();
-            let paved = |x: f64| {
-                use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
-                let [x, z] = to_scene(&tile.origin, [84., -x]);
-                tile.pixels[4 * ((ROW + z * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize)] > 128
-            };
-            (0..90).map(|i| f64::from(i) * 0.1).take_while(|&x| paved(x)).last().unwrap()
+            let road = whole(log, &pose);
+            (0..90).map(|i| f64::from(i) * 0.1).take_while(|&x| road.past([84., -x]) < 0.).last().unwrap()
         };
         channels(&mut log, |m| if (79.0..89.0).contains(&m) { 5.4 } else { 2.5 }, -500.);
         assert!((5.2..6.2).contains(&width(&log)), "{}", width(&log));
@@ -1151,7 +1224,6 @@ mod tests {
 
     #[test]
     fn a_parked_car_has_pavement_only_at_its_footprint() {
-        use crate::analysis::terrain::{COL, ROW, SCALE, WIDTH};
         let mut log = drive();
         for p in &log.poses {
             let t = crate::analysis::velocity::test_track(1, 1, 84. - p.meters() as f32, 3.6, 0.);
@@ -1159,40 +1231,50 @@ mod tests {
             log.tracks.commit(p.time(), ());
         }
         let pose = at(&log, 5.);
-        let mut laid = Laid::default();
-        while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
-        let mut tiles = Tiles::default();
-        let (tile, _) = tiles.follow(&laid, &pose, true).unwrap();
-        let coverage = |m: f64| {
-            let [x, z] = to_scene(&tile.origin, [m, 3.6]);
-            let pixel = (ROW + z * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize;
-            tile.pixels[4 * pixel + 2]
-        };
+        let road = whole(&log, &pose);
+        let coverage = |m: f64| road.texel([m, 3.6])[2];
         assert!(coverage(84.) > 200);
         assert_eq!([coverage(78.), coverage(90.)], [0, 0]);
     }
 
-    /// Spread over frames or made at once, a tile is the same.
+    /// Metres to either side where the kerb is, `m` along the drive.
+    fn kerb(road: &Course, m: f64) -> [f64; 2] {
+        [1., -1.].map(|side| (0..160).map(|i| f64::from(i) * 0.05).find(|w| road.past([m, side * w]) > 0.).unwrap_or(8.))
+    }
+
+    /// The whole promise of a laid road: its kerb is there before anyone can
+    /// look closely, and stays where it is.
     #[test]
-    fn tiles_are_ready_in_time_and_equal_those_made_at_once() {
-        let log = drive();
-        let (mut laid, mut tiles) = (Laid::default(), Tiles::default());
-        let mut checked = 0;
-        for i in 0..300 {
-            let pose = at(&log, 3.0 + f64::from(i) / 30.0);
-            let idle = laid.advance(&log, &pose, PaintRules::default()) == Some(false);
-            let (tile, _) = tiles.follow(&laid, &pose, idle).unwrap();
-            // The first tile is partial, its bands still being laid.
-            if i < 75 || i % 25 != 24 { continue; }
-            let mut whole = Laid::default();
-            while whole.advance(&log, &pose, PaintRules::default()) == Some(true) {}
-            let mut once = Tiles::default();
-            let (other, _) = once.follow(&whole, &pose, false).unwrap();
-            assert!(tile.origin == other.origin && tile.pixels == other.pixels, "{i} {}", tiles.rushed);
-            checked += 1;
+    fn no_kerb_moves_as_the_car_drives_up_to_it_and_past() {
+        // It gets wider, a row of cars stands along it and a line wanders.
+        let mut log = drive_for(400, |scan| if scan < 200 { 180 } else { 420 + (scan % 7) as i16 * 3 });
+        for p in &log.poses {
+            for (k, along) in (0..7).map(|k| (k, 420. + 9. * f64::from(k))) {
+                let t = crate::analysis::velocity::test_track(k, 1, (along - p.meters()) as f32, -4., 0.);
+                log.tracks.stage(crate::log::Track { length: 4.5, width: 1.8, ..t }).unwrap();
+            }
+            log.tracks.commit(p.time(), ());
         }
-        assert_eq!(checked, 9);
-        assert!(tiles.rushed <= 2, "only the first tiles take a frame: {}", tiles.rushed);
+        let (mut laid, mut road) = (Laid::default(), Course::default());
+        let marks: Vec<f64> = (0..30).map(|i| 400. + 10. * f64::from(i)).collect();
+        let mut seen: Vec<Option<[f64; 2]>> = vec![None; marks.len()];
+        let mut widths = [f64::INFINITY, 0.];
+        // 26 frames a second at twice the speed.
+        let mut pose = at(&log, 1.);
+        for i in 0..840 {
+            pose = at(&log, 1. + f64::from(i) / 13.);
+            laid.advance(&log, &pose, PaintRules::default()).unwrap();
+            road.follow(&laid, &pose).unwrap();
+            for (seen, &m) in seen.iter_mut().zip(&marks).filter(|(_, m)| (-150. ..250.).contains(&(*m - pose.meters))) {
+                let now = kerb(&road, m);
+                widths = [widths[0].min(now[0]), widths[1].max(now[0])];
+                assert!(*seen.get_or_insert(now) == now, "{m} from {:.0}: {seen:?} {now:?}", pose.meters);
+            }
+        }
+        assert!(widths[0] < 3. && widths[1] > 4., "{widths:?}");
+        // It is the same road as after a seek.
+        let (played, sought) = (road, whole(&log, &pose));
+        for m in (0..56).map(|i| pose.meters - 100. + 5. * f64::from(i)) { assert_eq!(kerb(&played, m), kerb(&sought, m), "{m}"); }
     }
 
     #[test]
@@ -1327,34 +1409,38 @@ mod tests {
         builder.push(&std::fs::read(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap());
         let log = builder.finish().unwrap();
         println!("{} scans, {} poses, {} fixes, {} points, {:.0} s", log.raster.len(), log.poses.len(), log.route.len(), log.points.packets.len(), log.duration);
+        // Seconds of the recording per frame: double speed on a slow phone.
+        let step = std::env::var("FSDVIZ_STEP").map_or(2. / 26., |v| v.parse().unwrap());
         // The same work every time, so the quickest of a few runs is what a
         // frame takes on an idle machine.
         let mut frames: Vec<(f64, bool, usize)> = vec![];
-        let mut rushed = 0;
-        for run in 0..5 {
-            let (mut laid, mut tiles, mut n) = (Laid::default(), Tiles::default(), 0);
-            for i in 0..(log.duration * 30.0) as usize {
-                let Some(pose) = all_poses!(log, route => crate::analysis::pose::pose_at(route, i as f64 / 30.0)) else { continue };
+        let mut ahead = vec![];
+        for run in 0..3 {
+            let (mut laid, mut road, mut n) = (Laid::default(), Course::default(), 0);
+            for i in 0..(log.duration / step) as usize {
+                let Some(pose) = all_poses!(log, route => crate::analysis::pose::pose_at(route, i as f64 * step)) else { continue };
                 let started = std::time::Instant::now();
-                let version = laid.version;
                 let Some(worked) = laid.advance(&log, &pose, PaintRules::default()) else { continue };
-                if laid.version != version {
-                    std::hint::black_box(laid.paint(&pose));
-                }
-                tiles.follow(&laid, &pose, !worked);
+                road.follow(&laid, &pose);
                 let ms = started.elapsed().as_secs_f64() * 1e3;
-                if run == 0 { frames.push((ms, worked, i)); } else { frames[n].0 = frames[n].0.min(ms); }
+                if run == 0 {
+                    frames.push((ms, worked, i));
+                    ahead.push(road.ahead(&laid, &pose));
+                } else { frames[n].0 = frames[n].0.min(ms); }
                 n += 1;
             }
-            rushed = tiles.rushed;
         }
-        println!("first frame {:.2} ms, {rushed} tiles rushed", frames[0].0);
+        println!("first frame {:.2} ms", frames[0].0);
         frames.drain(..60);
+        println!("on average {:.3} ms", frames.iter().map(|f| f.0).sum::<f64>() / frames.len() as f64);
         frames.sort_by(|a, b| a.0.total_cmp(&b.0));
         let at = |q: f64| frames[(q * (frames.len() - 1) as f64) as usize].0;
-        println!("then median {:.2} p99 {:.2} p99.9 {:.2} worst {:.2} ms", at(0.5), at(0.99), at(0.999), at(1.0));
+        println!("median {:.2} p99 {:.2} p99.9 {:.2} worst {:.2} ms", at(0.5), at(0.99), at(0.999), at(1.0));
         println!("worst (ms, on a band, frame): {:.2?}", &frames[frames.len() - 6..]);
-        println!("worst tile step: {:.2?}", frames.iter().rfind(|f| !f.1));
+        println!("frames until the road reaches the haze: {:?}", ahead.iter().position(|&m| m > 300.));
+        ahead.drain(..600.min(ahead.len()));
+        ahead.sort_by(f64::total_cmp);
+        println!("metres of road ahead: least {:.0} p1 {:.0} p10 {:.0} median {:.0}", ahead[0], ahead[ahead.len() / 100], ahead[ahead.len() / 10], ahead[ahead.len() / 2]);
     }
 
     /// What the road of a recording looks like around every second, as text to

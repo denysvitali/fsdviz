@@ -10,7 +10,7 @@ use crate::analysis::terrain::{COL, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::velocity::ground_velocity;
 use crate::log::model::Log;
 use crate::render::layers::lane_road::vehicle;
-use crate::render::layers::street_map::seen::{quantile, Hull};
+use crate::render::layers::street_map::seen::quantile;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -61,7 +61,7 @@ impl Stood {
     }
 
     /// Metres past its outline.
-    fn past(&self, p: [f64; 2]) -> f64 {
+    pub(super) fn past(&self, p: [f64; 2]) -> f64 {
         let [u, v] = self.local(p);
         let (u, v) = (u.abs() - self.half[0], v.abs() - self.half[1]);
         u.max(0.).hypot(v.max(0.)) + u.max(v).min(0.)
@@ -88,10 +88,13 @@ impl Stood {
         10 * on < 3 * N * N || !self.along && behind() > 0.5 * (N * N) as f32
     }
 
-    /// Middle, axis and half size in the scene of `origin`.
-    pub(super) fn hull(&self, origin: &PoseSample) -> Hull {
-        let ([x, z], [a, b]) = (to_scene(origin, self.at), to_scene(origin, self.point(1., 0.)));
-        [x, z, a - x, b - z, self.half[0], self.half[1]].map(|v| v as f32)
+    /// Its middle in the pose plane, and how far it reaches from there.
+    pub(super) fn at(&self) -> [f64; 2] {
+        self.at
+    }
+
+    pub(super) fn reach(&self) -> f64 {
+        self.half[0].hypot(self.half[1])
     }
 }
 
@@ -391,44 +394,26 @@ pub(super) struct Court {
 }
 
 impl Court {
-    /// Adds it to the alpha of a tile about `origin`.
-    pub(super) fn stamp(&self, origin: &PoseSample, pixels: &mut [u8]) {
+    /// The level of a place in the pose plane, 0 off the grid.
+    pub(super) fn level(&self, p: [f64; 2]) -> u8 {
         let [wide, tall] = self.grid.size;
-        let far = [0, 1].map(|k| self.grid.corner[k] + self.grid.size[k] as f64 * CELL);
-        let corners = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|c| {
-            let [x, z] = to_scene(origin, [0, 1].map(|k| if c[k] == 0 { self.grid.corner[k] } else { far[k] }));
-            [COL + x * SCALE, ROW + z * SCALE]
-        });
-        let span = |k: usize, most: usize| {
-            let (low, high) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| (a.min(c[k]), b.max(c[k])));
-            low.clamp(0., most as f64) as usize..(high + 1.).clamp(0., most as f64) as usize
-        };
-        for j in span(1, HEIGHT) {
-            for i in span(0, WIDTH) {
-                let p = to_plane(origin, [(i as f64 - COL) / SCALE, (j as f64 - ROW) / SCALE]);
-                let [u, v] = [0, 1].map(|k| (p[k] - self.grid.corner[k]) / CELL - 0.5);
-                if !(0. ..(wide - 1) as f64).contains(&u) || !(0. ..(tall - 1) as f64).contains(&v) { continue; }
-                let (n, x, y) = (v as usize * wide + u as usize, u.fract() as f32, v.fract() as f32);
-                let row = |n: usize| f32::from(self.texels[n]) * (1. - x) + f32::from(self.texels[n + 1]) * x;
-                let alpha = &mut pixels[4 * (j * WIDTH + i) + 3];
-                *alpha = (*alpha).max((row(n) * (1. - y) + row(n + wide) * y) as u8);
-            }
-        }
+        let [u, v] = [0, 1].map(|k| (p[k] - self.grid.corner[k]) / CELL - 0.5);
+        if !(0. ..(wide - 1) as f64).contains(&u) || !(0. ..(tall - 1) as f64).contains(&v) { return 0; }
+        let (n, x, y) = (v as usize * wide + u as usize, u.fract() as f32, v.fract() as f32);
+        let row = |n: usize| f32::from(self.texels[n]) * (1. - x) + f32::from(self.texels[n + 1]) * x;
+        (row(n) * (1. - y) + row(n + wide) * y) as u8
     }
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::analysis::pose::relative;
     use crate::analysis::road_paint::PaintRules;
     use crate::analysis::terrain::{tests::raster, COUNT};
     use crate::analysis::velocity::test_track;
     use crate::log::model::{Motion, ObsPoint, Scan, Track as Vehicle};
-    use crate::render::layers::laid::{tests::{at, drive}, tile::Tiles, trunks::Trunk, Laid};
-    use crate::render::layers::street_map::seen;
+    use crate::render::layers::laid::{course::{Course, Seen}, tests::{at, drive}, Laid};
     use std::f32::consts::FRAC_PI_2;
-    use std::rc::Rc;
 
     /// Beside a straight road 7 m wide: vehicles as metres along and left of
     /// the drive, yaw and speed, walls between two points, posts, and how
@@ -439,14 +424,6 @@ pub(super) mod tests {
         pub walls: &'a [[[f32; 2]; 2]],
         pub posts: &'a [[f32; 2]],
         pub closed: Option<fn(f64, f64) -> f64>,
-    }
-
-    /// The tile after playing between two times, and its placement.
-    pub struct Played {
-        pub pixels: Rc<Vec<u8>>,
-        pub placement: [f32; 4],
-        pub stood: Rc<Vec<Hull>>,
-        pub trunks: Rc<Vec<Trunk>>,
     }
 
     impl Scene<'_> {
@@ -489,28 +466,26 @@ pub(super) mod tests {
             log
         }
 
-        pub fn play(&self, from: f64, to: f64) -> Played {
+        /// The road after playing between two times.
+        pub fn play(&self, from: f64, to: f64) -> Course {
             let log = self.log();
-            let (mut laid, mut tiles) = (Laid::default(), Tiles::default());
+            let (mut laid, mut road) = (Laid::default(), Course::default());
             for i in 0..=((to - from) * 10.) as usize {
                 let pose = at(&log, from + i as f64 / 10.);
                 while laid.advance(&log, &pose, PaintRules::default()) == Some(true) {}
-                while tiles.follow(&laid, &pose, true).unwrap().1 {}
+                while road.follow(&laid, &pose).unwrap() {}
             }
-            let pose = at(&log, to);
-            let tile = tiles.follow(&laid, &pose, true).unwrap().0;
-            let r = relative(Some(&pose), Some(&tile.origin));
-            Played { pixels: tile.pixels.clone(), placement: [r.c, r.s, r.dx, r.dz].map(|v| v as f32), stood: tile.stood.clone(), trunks: tile.trunks.clone() }
+            road
         }
 
         /// Whether the ground is paved or taken by a vehicle, seven seconds
         /// and 91 m into the drive.
         fn taken(&self, from: f64) -> impl Fn(f32, f32) -> [bool; 2] {
-            let Played { pixels, placement, stood, .. } = self.play(from, 7.);
+            let road = self.play(from, 7.);
+            let placement = Course::placement(&at(&drive(), 7.));
             move |along, left| {
-                let on = |stood: &[Hull]| seen::Laid { tile: &pixels, placement, stood }.beside([-left, 91. - along], 0.);
-                let paved = on(&[]);
-                [paved, on(&stood)]
+                let paved = road.texel([along.into(), left.into()])[3] > 127;
+                [paved, Seen { course: &road, placement }.beside([-left, 91. - along], 0.)]
             }
         }
     }

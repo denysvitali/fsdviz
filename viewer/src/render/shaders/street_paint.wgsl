@@ -83,8 +83,14 @@ fn painted(s: f32, on: f32, period: f32) -> f32 {
 // Metres past the lanes the car has seen (aerial.wgsl observed_edge).
 fn past_seen(world: vec2f) -> f32 {
     let t = streets.lanes;
+    let at = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w);
+    // A recording's whole road is a square that wraps around.
+    if (textureDimensions(seen).x == textureDimensions(seen).y) {
+        let laid = textureSampleLevel(seen, seen_sampler, at / 768.0, 0.0);
+        return 4.0 - 8.0 * max(laid.r, laid.b);
+    }
     let size = vec2f(255.0, 384.0);
-    let pixel = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w) * 3.0 + vec2f(127.0, 329.5);
+    let pixel = at * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
     let paint = textureSampleLevel(seen, seen_sampler, (pixel + 0.5) / size, 0.0);
@@ -163,7 +169,9 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     }
     // Recorded paint is the evidence on every lane the car saw.
     cover *= 1.0 - remembered(scanned_map, seen_sampler, streets.memory, streets.scanned, in.world.xz);
-    cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * near;
+    // It ends sooner than the road that was laid.
+    let recorded = 1.0 - smoothstep(94.0, 110.0, r);
+    cover *= mix(1.0, smoothstep(0.6, 2.6, past_seen(in.world.xz)), recorded) * near;
     if (cover < 0.004) {
         discard;
     }

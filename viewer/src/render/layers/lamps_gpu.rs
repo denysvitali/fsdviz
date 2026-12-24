@@ -4,7 +4,6 @@
 //! arrived; each frame just places it.
 use super::aerial::RoadMask;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
-use super::street_map::seen;
 use super::lamps::{bake, plan, town, Lamp, Place, LIMIT, SPAN};
 use crate::analysis::geo::GeoFrame;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -202,7 +201,7 @@ impl StreetLamps {
         let laid = r.pavement.as_ref().and_then(Pavement::laid);
         let (lamps, mapped) = plan(&tiles, &route, crate::analysis::road_paint::left_hand(anchor), |p| {
             let s = map.transform_point3(p.extend(0.));
-            let seen = laid.and_then(|l| if l.beside([s.x, s.z], ON_FOOT) { Some(0.) } else { seen::beyond(l.tile, l.placement, [s.x, s.z]) });
+            let seen = laid.and_then(|l| if l.beside([s.x, s.z], ON_FOOT) { Some(0.) } else { l.beyond([s.x, s.z]) });
             r.street_map.beyond_kerb(rows, [s.x, s.z]).into_iter().chain(seen).min_by(f32::total_cmp)
         });
         self.town = town(&tiles);

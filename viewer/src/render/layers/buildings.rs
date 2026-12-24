@@ -20,7 +20,7 @@ use crate::analysis::open_road::OpenRoad;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze::{nearness, Source};
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
-use crate::render::renderer::Renderer;
+use crate::render::renderer::{Pavement, Renderer};
 use crate::render::turn::Job;
 use crate::scenery::{section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
 use crate::ui::layers::DisplayMode;
@@ -375,10 +375,10 @@ pub struct RealBuildings {
     traffic: Option<(usize, f64)>,
     /// Replay time the walls eased to.
     eased: Option<f64>,
-    /// Measured road under the outlines: live scans, or the tile of a
-    /// recording's pavement last looked at.
+    /// Measured road under the outlines: live scans, or the version of a
+    /// recording's road last looked at and where along it.
     open: OpenRoad,
-    laid: Option<Rc<Vec<u8>>>,
+    laid: Option<(u32, i64)>,
     /// A recording's whole route on the map.
     driven: Driven,
     overpasses: Overpasses,
@@ -781,16 +781,16 @@ impl SceneLayer for RealBuildings {
             let to_local = rest.map_or(t.to_local, |rest| onto(&rest, t.id));
             if let (Data::Planned(plan), Some(to_local)) = (&t.data, &to_local) { t.fit.under(plan, to_local, car, certain, open); }
         };
-        match r.pavement.as_ref().filter(|p| p.settled).and_then(|p| Some((p.outline.as_ref()?, p.placement))) {
-            Some((pixels, _)) if self.laid.as_ref().is_some_and(|old| Rc::ptr_eq(old, pixels)) => {}
-            Some((pixels, placement)) => {
+        match r.pavement.as_ref().and_then(Pavement::laid).map(|road| (road, (road.course.version, (pose.meters / 12.) as i64))) {
+            Some((_, of)) if self.laid == Some(of) => {}
+            Some((road, of)) => {
                 look(true, &|[e, n]| {
                     let (s, c) = pose.heading.sin_cos();
                     let (e, n) = (e - pose.east, n - pose.north);
                     let at = [e * s - n * c, -e * c - n * s].map(|v| v as f32);
-                    super::street_map::seen::beyond(pixels, placement, at).map(|d| d < -0.5)
+                    road.beyond(at).map(|d| d < -0.5)
                 });
-                self.laid = Some(pixels.clone());
+                self.laid = Some(of);
             }
             None => self.open.each(f.log, f.time, |scan| look(false, &|p| scan.at(p))),
         }

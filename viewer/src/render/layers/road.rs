@@ -458,7 +458,7 @@ pub struct Road {
     paved: Option<Paved>,
     /// Coverage of the lanes shown, its placement in the scene, and whether
     /// it holds still on the ground.
-    seen: Option<(wgpu::TextureView, [f32; 4], bool)>,
+    seen: Option<([f32; 4], bool)>,
     barriers: Barriers,
     rules: PaintRules,
     /// A recording's road, and whether some of it is still to come.
@@ -1007,13 +1007,13 @@ impl SceneLayer for Road {
                 let scan = analysis.live && pair.is_some() && self.shown && pose.is_some();
                 if laid.is_none() && (scan || (analysis.estimate.is_some_and(|(_, landscape)| !landscape) && !guessed)) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    self.seen = Some((paved.view.clone(), paved.adopt(&kit, &analysis.surface, route), false));
+                    self.seen = Some((paved.adopt(&kit, &analysis.surface, route), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
                     let idle = !self.laid.1 && !busy;
                     let done = paved.lay(&kit, &self.laid.0, &pose, idle, !f.playing && !f.moving);
                     self.laid.1 |= done.is_some_and(|(_, left)| left);
-                    self.seen = done.map(|(placement, _)| (paved.view.clone(), placement, true));
+                    self.seen = done.map(|(placement, _)| (placement, true));
                 }
                 if self.laid.1 { r.turn.take(); }
             }
@@ -1045,12 +1045,22 @@ impl SceneLayer for Road {
         let m = maps.borrow();
         // Every frame: the photo may arrive while paused.
         {
-            let seen = self.seen.as_ref().filter(|_| shares);
-            let (lanes, placement) = seen.map_or_else(|| (p.surface.lanes(), [0.; 4]), |s| (s.0.clone(), s.1));
-            let paved = self.paved.as_ref().filter(|_| seen.is_some());
-            let outline = paved.map(|p| p.pixels.clone());
-            let (stood, trunks) = paved.map(|p| (p.stood.clone(), p.trunks.clone())).unwrap_or_default();
-            r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, stood, trunks, settled: seen.is_some_and(|s| s.2), placement });
+            let seen = self.seen.filter(|_| shares).and_then(|(placement, laid)| Some((self.paved.as_ref()?, placement, laid)));
+            let (mut outline, mut course) = (None, None);
+            let (lanes, placement) = match seen {
+                None => (p.surface.lanes(), [0.; 4]),
+                Some((paved, placement, laid)) => (match paved.laid.as_ref().filter(|_| laid) {
+                    Some(road) => {
+                        course = Some(road.course.clone());
+                        road.view.clone()
+                    }
+                    None => {
+                        outline = Some(paved.pixels.clone());
+                        paved.view.clone()
+                    }
+                }, placement),
+            };
+            r.pavement = textures.then(|| Pavement { asphalt: m.ground().clone(), turf: m.turf.clone(), lanes, outline, course, placement });
         }
         let car = f.body_size.unwrap_or_default();
         self.parking.borrow_mut().apply(r, f, self.shown || scenery, &p.paint[0]);

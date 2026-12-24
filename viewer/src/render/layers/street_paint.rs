@@ -74,7 +74,8 @@ impl Paint {
             layout: &layout, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), cull: None, depth_write: false,
         });
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
+            label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default()
         });
         Paint { kit, layout, pipeline, sampler, lanes, scanned, tiles: vec![], shown: false }
     }

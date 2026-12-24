@@ -354,6 +354,7 @@ fn network_smooth(world: vec2f) -> vec2f {
 // past their outline (street_map/seen.rs). On a mapped road outside a
 // surveyed street (`trusted`) only paint, traffic and the driven lane add
 // to the map, not the perceived width: that cannot hold along the path.
+// A recording's laid road holds more: laid/course.rs.
 fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
     let seen = observed(world);
     let width = select(mix(seen.r, seen.g, trusted), seen.r, aerial.pavement.x > 1.5);
@@ -376,11 +377,17 @@ fn observed(world: vec2f) -> vec4f {
     if (dot(t.xy, t.xy) < 0.5) {
         return vec4f(0.0);
     }
+    let at = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w);
+    // WebGL2 allows one sampler per texture, so both use the repeating one.
+    if (aerial.pavement.x > 1.5) {
+        // Fixed to the ground, it wraps around past the haze.
+        return textureSampleLevel(lanes, asphalt_sampler, at / 768.0, 0.0);
+    }
     let size = vec2f(255.0, 384.0);
-    let pixel = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w) * 3.0 + vec2f(127.0, 329.5);
+    let pixel = at * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
-    return fade * textureSampleLevel(lanes, photo_sampler, (pixel + 0.5) / size, 0.0);
+    return fade * textureSampleLevel(lanes, asphalt_sampler, (pixel + 0.5) / size, 0.0);
 }
 
 fn rounded_union(a: f32, b: f32, k: f32) -> f32 {
