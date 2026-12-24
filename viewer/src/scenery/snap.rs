@@ -499,6 +499,9 @@ const REFINE: f64 = 4.;
 /// held correction over [`HOLD`].
 const FADE: f64 = 5.0;
 const HOLD: f64 = 30.0;
+/// Metres and radians nobody sees. An exponential never quite arrives, and
+/// a paused page would redraw for minutes.
+const ARRIVED: f64 = 1e-6;
 /// Nothing measures along the road: that part of the correction expires.
 const DRIFT: f64 = 60.0;
 /// A replay jump larger than this (seek, pose gap) starts over.
@@ -734,6 +737,7 @@ impl Snap {
                 self.confidence += (e.confidence - self.confidence) * k;
                 let ease = if self.solved { REFINE } else { 1.2 };
                 let approach = |delta: f64, speed: f64| match (clock, self.motion) {
+                    _ if delta.abs() < ARRIVED => delta,
                     (Clock::Wall, _) => delta * k,
                     _ if paused => delta * if matches!(self.motion, Motion::Acquiring | Motion::Preparing(_)) { 1. } else { k },
                     (Clock::Replay, Motion::Acquiring | Motion::Preparing(_)) => delta,
@@ -758,9 +762,9 @@ impl Snap {
             Tracking::Gap | Tracking::Held(_) | Tracking::Candidate(..) => {
                 self.confidence *= (-dt / FADE).exp();
                 let hold = if paused { (-dt / SETTLE).exp() } else { (-elapsed / HOLD).exp() };
-                self.right *= hold;
-                self.forward *= hold;
-                self.yaw *= hold;
+                for v in [&mut self.right, &mut self.forward, &mut self.yaw] {
+                    *v = if v.abs() < ARRIVED { 0. } else { *v * hold };
+                }
             }
         }
     }
@@ -821,6 +825,21 @@ mod tests {
         s.waiting_for_map = true;
         s.begin_replay(50.01, 4010., false);
         assert!(!s.preparing());
+    }
+
+    #[test]
+    fn a_paused_map_comes_to_rest() {
+        for street in [Some(Estimate { right: 0., yaw: 0., confidence: 0.75 }), None] {
+            let mut s = Snap { solved: true, ..Snap::default() };
+            let seen = || street.map_or(Observation::Between, Observation::Street);
+            s.step(10., 0., 1., seen(), Clock::Replay);
+            s.step(10.1, 100., 1., seen(), Clock::Replay);
+            s.rebase(3., -1.5, 0.02);
+            for i in 0..480 {
+                s.step(10.1, 100. + f64::from(i) * 1000. / 60., 1., seen(), Clock::Replay);
+            }
+            assert_eq!((s.right, s.forward, s.yaw), (0., 0., 0.), "{street:?}");
+        }
     }
 
     #[test]
