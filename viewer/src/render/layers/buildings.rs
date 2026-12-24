@@ -699,6 +699,7 @@ impl SceneLayer for RealBuildings {
                 let reach = f64::from(reach);
                 path.clone().filter(|_| reach <= aerial::PATH).unwrap_or_else(|| aerial::RoadMask::route_within(reach.max(aerial::PATH), f.log, f.poses, &pose, f.time))
             };
+            let _span = crate::render::trace::span("street map");
             loop {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
                     Data::Planned(plan) => Some((t.id, Some(&**plan))),

@@ -1,6 +1,7 @@
 //! Footer timeline and playback math (Replay.tsx).
 use crate::analysis::autopilot::Span;
 use crate::log::model::Stream;
+use crate::render::trace::Slowest;
 
 /// Bins across the speed chart (`viewBox="0 0 799 40"`).
 const BINS: usize = 800;
@@ -304,12 +305,14 @@ impl FrameCosts {
         }
     }
 
-    pub fn label(&mut self, now: f64, fps: f64, bytes: f64) -> String {
+    /// Names the stage behind the slowest recent frame if that missed 60 Hz.
+    pub fn label(&mut self, now: f64, fps: f64, bytes: f64, slowest: Option<Slowest>) -> String {
         let time = |ms: Option<f64>| ms.map_or_else(|| "—".into(), |v| format!("{v:.1} ms"));
         let (sum, n) = std::mem::take(&mut self.cpu);
         let cpu = (n > 0).then(|| sum / n as f64);
         let gpu = self.gpu.filter(|(t, _)| now - t < 2500.).map(|(_, ms)| ms);
-        format!("{} · CPU {} · GPU {} · WASM {:.0} MiB",
+        let slowest = slowest.filter(|s| s.ms > 1000. / 60.).map_or_else(String::new, |s| format!(", max {:.0} {}", s.ms, s.stage));
+        format!("{} · CPU {}{slowest} · GPU {} · WASM {:.0} MiB",
             fps_label(Some(fps)), time(cpu), time(gpu), bytes / 1048576.)
     }
 }
@@ -535,10 +538,16 @@ mod tests {
         let mut costs = FrameCosts::default();
         costs.record(0., Some(2.), None);
         costs.record(10., Some(4.), None);
-        assert_eq!(costs.label(500., 30., 3145728.), "30 FPS · CPU 3.0 ms · GPU — · WASM 3 MiB");
+        assert_eq!(costs.label(500., 30., 3145728., None), "30 FPS · CPU 3.0 ms · GPU — · WASM 3 MiB");
         costs.record(700., None, Some(7.));
-        assert_eq!(costs.label(1000., 8., 4194304.), "8.0 FPS · CPU — · GPU 7.0 ms · WASM 4 MiB");
-        assert!(costs.label(3500., 8., 4194304.).contains("GPU —"));
+        assert_eq!(costs.label(1000., 8., 4194304., None), "8.0 FPS · CPU — · GPU 7.0 ms · WASM 4 MiB");
+        assert!(costs.label(3500., 8., 4194304., None).contains("GPU —"));
+        let mut slow = |ms| {
+            costs.record(3600., Some(3.), None);
+            costs.label(4000., 58., 4194304., Some(Slowest { ms, stage: "road" }))
+        };
+        assert_eq!(slow(21.4), "58 FPS · CPU 3.0 ms, max 21 road · GPU — · WASM 4 MiB");
+        assert_eq!(slow(16.), "58 FPS · CPU 3.0 ms · GPU — · WASM 4 MiB");
     }
 
     #[test]

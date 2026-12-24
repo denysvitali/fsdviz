@@ -4,7 +4,8 @@
 //! (Fast/Full budgets), `light` (sun rig, shadow camera), `daylight`
 //! (light for a time of day), `haze` (real scenery opens the distance
 //! haze), `material` (restyle rules), `glb` (GLB → vertex streams), `uniforms` (GPU structs),
-//! `touch` (pointer gestures, Park ease-back), `turn` (spreads heavy work).
+//! `touch` (pointer gestures, Park ease-back), `trace` (time per stage),
+//! `turn` (spreads heavy work).
 //! The browser and native AP pane share the GPU scene, glTF assets,
 //! materials, draw passes and the Park ease-back. The browser also has
 //! pointer input (`input`: car touch controls or orbit) and a visitor's own car model (`garage`).
@@ -16,6 +17,7 @@ pub mod light;
 pub mod material;
 pub mod quality;
 pub mod touch;
+pub mod trace;
 pub mod turn;
 pub mod uniforms;
 pub mod wheels;

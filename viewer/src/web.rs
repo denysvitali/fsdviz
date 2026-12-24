@@ -1,5 +1,6 @@
 //! JavaScript entry points (wasm-bindgen).
 use wasm_bindgen::prelude::*;
+use crate::render::trace;
 
 /// Mounts the viewer UI into `element` (the website's #root, or a container
 /// in the car's dashboard). Safe to call once per element. `options` (all
@@ -41,6 +42,23 @@ pub fn wasm_memory() -> f64 {
     use wasm_bindgen::JsCast;
     let memory: js_sys::WebAssembly::Memory = wasm_bindgen::memory().unchecked_into();
     memory.buffer().unchecked_into::<js_sys::ArrayBuffer>().byte_length() as f64
+}
+
+/// Starts or stops timing the stages of a frame (render/trace.rs), by
+/// `clock` if given, and showing them in the profiler.
+#[wasm_bindgen(js_name = traceFrames)]
+pub fn trace_frames(on: bool, clock: Option<js_sys::Function>) {
+    trace::set_clock(clock);
+    trace::enable(trace::Reader::Page, on);
+    trace::take();
+}
+
+/// `{ frames, stages: [{ name, ms, worst }] }` since the last call.
+#[wasm_bindgen(js_name = takeTrace)]
+pub fn take_trace() -> String {
+    let r = trace::take();
+    let stages: Vec<_> = r.stages.iter().map(|s| serde_json::json!({ "name": s.name, "ms": s.ms, "worst": s.worst })).collect();
+    serde_json::json!({ "frames": r.frames, "stages": stages }).to_string()
 }
 
 /// Worker entry point for a single FSDLOG block including its header.

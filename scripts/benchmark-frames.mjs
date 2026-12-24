@@ -1,6 +1,6 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--stages] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
@@ -9,6 +9,7 @@
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
+// --stages adds the time in each layer and part of the renderer.
 // --profile adds the costliest functions, by name
 // in a build without wasm-opt (docs/performance.md).
 import { execFile, execFileSync } from "node:child_process";
@@ -27,13 +28,14 @@ const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 
 const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?? [];
 const realtime = args.includes("--realtime");
 const threadTime = args.includes("--thread-time");
+const stages = args.includes("--stages");
 if (threadTime && realtime) throw Error("--thread-time requires virtual playback");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
 if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--stages] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -133,7 +135,7 @@ try {
   let mapTiles = 0;
   page.on("response", (r) => (mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"))));
   const count = Math.ceil(seconds * hz);
-  await page.addInitScript(({ realtime, hz, threadTime, count }) => {
+  await page.addInitScript(({ realtime, hz, threadTime, stages, count }) => {
     const real = performance.now.bind(performance);
     const raf = requestAnimationFrame.bind(window);
     let clock = null;
@@ -170,6 +172,7 @@ try {
           if (upload) window.gl.uploads += given.reduce((n, a) => Math.max(n, a?.byteLength ?? 0), 0);
         };
       }
+      if (stages) window.traceFrames(true, real);
       if (!realtime) clock = real();
     };
     window.requestAnimationFrame = (callback) =>
@@ -193,7 +196,7 @@ try {
         if (threadTime) performance.mark(`fsdviz-end-${index}`);
         if (draws !== window.gl.draws && window.submitted.at(-1) !== time) window.submitted.push(time);
       });
-  }, { realtime, hz, threadTime, count });
+  }, { realtime, hz, threadTime, stages, count });
   await page.goto(new URL("?pin-detail", url).href);
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   await page.waitForFunction(
@@ -219,6 +222,9 @@ try {
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
     return gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
   }, { time: start, seconds });
+  // A software GPU paints the panels on every core, for longer than a frame.
+  // Their callbacks are timed all the same.
+  if (!realtime) await page.addStyleTag({ content: "html { visibility: hidden }" });
   // Map tiles and models arrive while paused.
   await page.waitForTimeout(6000);
   const cdp = args.includes("--profile") ? await page.context().newCDPSession(page) : null;
@@ -236,10 +242,10 @@ try {
   if (realtime) await page.waitForTimeout(seconds * 1000);
   else await page.waitForFunction((n) => window.samples.length >= n, count, { polling: 50, timeout: 120000 + count * 50 });
   const usage = await stopSampling();
-  const { samples, submitted, gl, wasmMB } = await page.evaluate(() => ({
-    samples: window.samples, submitted: window.submitted, gl: window.gl,
+  const { samples, submitted, gl, trace, wasmMB } = await page.evaluate((stages) => ({
+    samples: window.samples, submitted: window.submitted, gl: window.gl, trace: stages && JSON.parse(window.takeTrace()),
     wasmMB: window.wasmMemory && Math.round(window.wasmMemory() / 1048576),
-  }));
+  }), stages);
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
   const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
@@ -267,6 +273,11 @@ try {
     usage: usage(realtime ? submitted.length : samples.length),
   };
   console.log(JSON.stringify(result, null, 2));
+  if (trace) {
+    console.log("Stage ms per frame, and the longest");
+    for (const { name, ms, worst } of trace.stages.toSorted((a, b) => b.ms - a.ms))
+      console.log(`${(ms / trace.frames).toFixed(3).padStart(8)} ${worst.toFixed(2).padStart(7)}  ${name}`);
+  }
   if (cdp) {
     console.log("WebGL calls per frame");
     for (const [name, count] of Object.entries(gl.names).sort((a, b) => b[1] - a[1]).slice(0, 15))

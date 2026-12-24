@@ -25,6 +25,7 @@ use crate::ui::chrome::Chrome;
 use crate::render::{assets::{self, Asset}, garage};
 use crate::ui::layers::{Layer, Layers};
 use crate::ui::live::Clock;
+use crate::render::trace;
 use crate::ui::timeline::{FpsMeter, FrameCosts, Graphics, Playback};
 use wasm_bindgen::{closure::Closure, JsCast};
 
@@ -312,6 +313,8 @@ pub fn Player(
     let mut polled = 0.0;
     let mut preview_at = None;
     schedule(move |t| {
+        trace::end_frame();
+        let _span = trace::span("player");
         let began = now();
         // Stop once the player is gone.
         let Some(playing) = s.playing.try_get_untracked() else {
@@ -459,12 +462,16 @@ pub fn Player(
             adapt(t, true);
         }
         if measuring {
-            let (frames, costs) = meter.get_or_insert_with(|| (FpsMeter::start(t), FrameCosts::default()));
+            let (frames, costs) = meter.get_or_insert_with(|| {
+                trace::enable(trace::Reader::Overlay, true);
+                (FpsMeter::start(t), FrameCosts::default())
+            });
             costs.record(t, drew.then(|| now() - began), gpu_ms);
             if let Some(rate) = frames.frame(t, drew) {
-                stats.set(Some(costs.label(t, rate, crate::web::wasm_memory())));
+                stats.set(Some(costs.label(t, rate, crate::web::wasm_memory(), trace::slowest())));
             }
         } else if meter.take().is_some() {
+            trace::enable(trace::Reader::Overlay, false);
             stats.set(None);
         }
         let auto = playing

@@ -14,7 +14,7 @@ import suv from "../assets/models/suv.glb?url";
 import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
-import init, { mount, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
+import init, { mount, takeTrace, traceFrames, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
 import "./instruments.css";
@@ -65,7 +65,7 @@ export async function startViewer(wasm: string, Decoder: new () => Worker) {
       return (module: WebAssembly.Module, parking: Uint8Array<ArrayBuffer>, bytes: Uint8Array<ArrayBuffer>, width: number, height: number) =>
         run(module, { parking, bytes, width, height });
     },
-    wasmMemory,
+    wasmMemory, traceFrames, takeTrace,
   });
   await init({ module_or_path: wasm });
   return mount;

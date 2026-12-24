@@ -32,6 +32,7 @@ use crate::render::quality::{LiveDetail, Quality};
 #[cfg(feature = "native")]
 use crate::render::touch::ParkSettle;
 use crate::render::renderer::{ModelId, Renderer};
+use crate::render::trace;
 use crate::render::uniforms::Instance;
 use crate::render::wheels::{Rig, Travel, JOINTS};
 use crate::ui::layers::Layers;
@@ -516,6 +517,7 @@ impl Scene {
 
     fn update(&mut self, f: &Frame, drive: &Drive, now: f64, present: bool) -> bool {
         let Ok(mut r) = self.renderer.try_borrow_mut() else { return false };
+        let _span = trace::span("scene");
         r.set_moving(f.moving);
         // Settle tile fetches and start those the layers asked for last frame.
         r.scenery.pump(now);
@@ -721,6 +723,7 @@ impl Scene {
             r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
             r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));
             for layer in &mut self.layers {
+                let _span = trace::span(layer.name());
                 layer.update(&mut r, &frame);
             }
         }
@@ -764,6 +767,7 @@ impl Scene {
         #[cfg(target_arch = "wasm32")]
         if let Some(a) = self.annotations.as_mut().filter(|_| drew || self.annotated != key) {
             self.annotated = key;
+            let _span = trace::span("overlay");
             let overlay = if r.parked.is_some() { Default::default() } else { frame_overlay(&frame) };
             a.draw(&overlay, r.camera.view_projection());
         }

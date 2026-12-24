@@ -9,6 +9,7 @@ use crate::render::material::{Alpha, Lamp, Role};
 use crate::render::model::{vertex_layouts, Bound, GpuModel, Resources, Uploader};
 use crate::render::quality::{Budget, FrameBudget, LiveDetail, LiveLighting, Quality, SceneryDetail};
 use crate::render::touch::ParkSettle;
+use crate::render::trace;
 use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
@@ -1199,9 +1200,12 @@ impl Renderer {
             uniform.to_sun[3] = 1.; // roll off softbox highlights on Fast too
             uniform.zenith[3] = 2.; // studio backdrop
         }
+        let span = trace::span("instances");
         for m in &mut self.models {
             m.sync(&self.gpu.device, &self.res);
         }
+        drop(span);
+        let span = trace::span("acquire");
         let Some(frame) = self.gpu.frame() else {
             self.dirty = true;
             return;
@@ -1210,6 +1214,7 @@ impl Renderer {
             format: Some(self.gpu.view_format),
             ..Default::default()
         });
+        drop(span);
         self.targets();
         #[cfg(target_arch = "wasm32")]
         let bloom = self.prepare_post();
@@ -1223,9 +1228,12 @@ impl Renderer {
             }
         }
         self.gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uploaded));
+        let span = trace::span("cull");
         for painter in &self.painters {
             painter.borrow_mut().cull(&uploaded);
         }
+        drop(span);
+        let encoding = trace::span("encode");
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         let signals = if !parked && budget.shadow_map == 0 { self.prepare_body(&mut encoder, uniform.for_body()) } else { None };
         let cached = self.body.as_ref().zip(signals);
@@ -1288,6 +1296,8 @@ impl Renderer {
         if let Some(rate) = self.fps {
             self.draw_meter(&mut encoder, &view, rate);
         }
+        drop(encoding);
+        let _span = trace::span("submit");
         #[cfg(target_arch = "wasm32")]
         match &self.timer {
             Some(timer) => timer.submit(&self.gpu.queue, encoder),

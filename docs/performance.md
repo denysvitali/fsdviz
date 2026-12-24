@@ -61,7 +61,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 ```
 
 - The two numbers are the start and length in seconds. Each run uses a 360 × 560 portrait viewport and pins the detail level. Use `--fast` to test Fast rendering.
-- By default the script clocks main-thread animation callbacks at a virtual 60 Hz. `--hz=N` simulates another refresh rate. The script counts WebGL calls, draws, vertex or index counts including instances, and uploads per callback, then drops those calls. Compare `frames` with `callbacks` to spot skipped draws. Virtual playback measures CPU work only.
+- By default the script clocks main-thread animation callbacks at a virtual 60 Hz. `--hz=N` simulates another refresh rate. The script counts WebGL calls, draws, vertex or index counts including instances, and uploads per callback, then drops those calls and hides the page, whose panels a software GPU would paint on every core. Compare `frames` with `callbacks` to spot skipped draws. Virtual playback measures CPU work only.
 - On a shared machine, repeat both virtual runs with `--thread-time`. Chromium's trace timestamps count CPU time inside the callbacks and exclude time waiting for a core. This also changes the clock for the timing thresholds. Use the default clock for the CI check and `--realtime` for visible hitches.
 - `--realtime` runs the WebGL calls and reports the renderer, FPS, intervals between browser frames containing draws and the average draws and vertices or indices per submitted frame. This includes stalls between frames. It cannot measure the final display scanout. SwiftShader runs on the CPU. Check [the playback overlay](replay.md#check-playback-performance) on the target hardware too.
 - At 60 Hz each frame has 16.67 ms. At 90 Hz it has 11.11 ms and at 120 Hz, 8.33 ms. Compare `p95Ms` and `p99Ms` with the interval for the target display. The `over8Ms` and `over16Ms` counters always use 8 ms and 16.67 ms.
@@ -70,7 +70,16 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - Check that `mapTiles` is positive. Without network access the map costs nothing. Compare the same clip, mode and renderer across runs and check that similar amounts of scenery loaded.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
 - `slowestFps` is the rate that the slowest second's worth of consecutive frames could sustain. `--min-fps=N` fails a run below it. CI requires 60 on the demo ([`site.yml`](../.github/workflows/site.yml)). Its runners have no GPU, so this catches slow CPU work per frame but not slow shaders or overdraw. Check those with `--realtime` on real hardware.
+- `--stages` lists the time in each [stage of a frame](#trace-a-frame), on average and at worst. It adds a little time to every frame, so leave it out when checking limits.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
+
+## Trace a frame
+
+[`trace.rs`](../viewer/src/render/trace.rs) times every scene layer and the renderer's own steps: `instances`, `acquire`, `cull`, `encode` and `submit`. `street map` is the part of `buildings` that draws the next map. `scene` and `player` hold what is left around the layers. Wrap other work in `trace::span("name")`. Stages count their own time without the spans inside them, so they add up to the frame.
+
+- **In the viewer** — the [playback overlay](replay.md#check-playback-performance) names the stage behind a frame that missed 60 Hz.
+- **In the console** — `traceFrames(true)`, then `JSON.parse(takeTrace())` for the milliseconds since the last call.
+- **In Chromium's Performance panel** — `traceFrames(true)` in the console, then record. The spans show in the **fsdviz** track.
 
 ## Keep frames short
 
