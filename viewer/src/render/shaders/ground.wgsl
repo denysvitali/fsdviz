@@ -110,6 +110,28 @@ struct Edge {
     marked: f32,    // past the paving supported by road paint
     face: f32,      // past the measured kerb or wall itself
     foot: f32,      // 1 at a raised kerb, 0 along a wall, a half in the open
+    kerb: vec2f,    // the nearest place on the road edge
+    outward: vec2f, // from there to the land
+    beside: f32,    // 1 if a mapped street runs along it
+}
+
+// How far the edge at a point is one with a sidewalk, 0..1. Asked at the
+// kerb and not at the pixel, or the back of the sidewalk would be as ragged
+// as what is known of each. The map says which streets have them (land.rs).
+// They go on past dropped kerbs, and most kerbs give no returns, so only a
+// wall at the edge rules one out. In town a kerb the car measured protects a
+// footway, whatever the map makes of the street.
+fn walked(edge: Edge) -> f32 {
+    let uv = map_coords(edge.kerb + 0.9 * edge.outward);
+    let town = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0).a * uv.z;
+    if (town < 0.15) { return 0.0; }
+    let ground = textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0);
+    let soft = 1.0 - min(1.0, ground.z + ground.w);
+    let built = smoothstep(0.32, 0.52, town) * soft;
+    let scan = measured_edge(edge.kerb);
+    let open = built * smoothstep(0.15, 0.4, scan.foot);
+    let raised = smoothstep(0.15, 0.3, town) * smoothstep(0.6, 0.95, scan.foot);
+    return edge.beside * mix(built, max(open, raised), scan.sure);
 }
 
 fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
@@ -134,7 +156,8 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     }
     // Fade the edging across the metre used to round road joins. A
     // growing path through a lot must never drag a sidewalk along with it.
-    let inferred = smoothstep(0.0, 1.0, edge.street - edge.d);
+    // A laid road doesn't grow, and is often wider than its map.
+    let inferred = select(smoothstep(0.0, 1.0, edge.street - edge.d), 0.0, aerial.pavement.x > 1.5);
     // The lot is already driveable. Keep its colour beyond the mapped
     // street instead of laying a dark strip behind the car.
     let paved = min(1.0, kind.y + kind.z);
@@ -143,19 +166,14 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);
     let town = cover_here.a * uv.z;
-    let built = smoothstep(0.32, 0.52, town);
     let country = 1.0 - smoothstep(0.12, 0.3, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
-    // The map says which streets have sidewalks (land.rs). They go on past
-    // dropped kerbs, and most kerbs give no returns, so only a wall at the
-    // edge rules one out. A kerb the car measured near buildings protects
-    // a footway, whatever the map makes of the street.
-    let settled = max(built, smoothstep(0.004, 0.04, town));
     let wall = smoothstep(0.2, 0.5, edge.height);
-    let raised = smoothstep(0.6, 0.95, edge.foot);
-    let open = smoothstep(0.15, 0.4, edge.foot);
-    let kerbed = mix(built * edging, max(built * open * (1.0 - hard), settled * raised), edge.measured);
-    let lip = max(kerbed, edging * mix(0.45 * country, raised, edge.measured));
+    var kerbed = 0.0;
+    if (abs(d) < WALK + 1.0) {
+        kerbed = walked(edge) * (1.0 - inferred * (1.0 - edge.measured));
+    }
+    let lip = max(kerbed, edging * mix(0.45 * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
     // Without a kerb the lawn frays over the tarmac. The least kerb is
     // straight.
     let frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));

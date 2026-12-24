@@ -97,7 +97,7 @@ fn ease(low: f32, high: f32, v: f32) -> f32 {
 }
 
 /// Coarse cells for the neighbourhood, in land cells.
-const BLOCK: usize = 4;
+pub(super) const BLOCK: usize = 4;
 const BLOCKS: usize = SIZE / BLOCK;
 
 /// Sidewalks reach this far from the nearest dense block, in blocks of 3 m.
@@ -254,12 +254,12 @@ pub(super) struct Painter {
     work: usize,
 }
 
-/// The streets piece by piece, those with sidewalks last.
+/// The pieces of street with sidewalks.
 #[derive(Default)]
 pub(super) struct Walks {
     /// Dense blocks, spread to the streets around them.
     town: Vec<u8>,
-    pieces: Vec<(bool, Segment)>,
+    pieces: Vec<Segment>,
 }
 
 const MAX_CROSSINGS: usize = 2 * SIZE * SIZE;
@@ -317,11 +317,12 @@ impl Painter {
     /// or a lake lies across from the town, gardens hide behind a footway.
     /// So streets with homes have them in town, and through roads near
     /// mapped crossings and footways (`places`, in cells, or None before the
-    /// details load). Elsewhere a minor road needs paved ground beside it or
-    /// a kerb the car measured (ground.wgsl).
+    /// details load) or, main roads, between buildings. Elsewhere it takes a
+    /// kerb the car measured (ground.wgsl).
     pub fn walks(&self, segments: &[Segment], places: Option<impl Iterator<Item = Vec2>>) -> Walks {
         let mut town: Vec<u8> = self.blocks[0].iter().zip(&self.blocks[1])
             .map(|(&d, &z)| (level(f32::from(d) / 255., f32::from(z) / 255.) * 255.) as u8).collect();
+        let built = town.clone();
         spread(&mut town, TOWN);
         // One of several within a few metres is enough.
         let places = places.map(|points| {
@@ -332,39 +333,39 @@ impl Painter {
             places
         });
         // Long straight pieces are judged bit by bit.
-        let mut pieces: Vec<(bool, Segment)> = segments.iter().filter(|s| s.class < Class::Trunk).flat_map(|s| {
+        let pieces = segments.iter().filter(|s| (Class::Living..Class::Trunk).contains(&s.class)).flat_map(|s| {
             let n = (s.a.distance(s.b) / PIECE).ceil().max(1.) as usize;
             let homes = matches!(s.class, Class::Living | Class::Residential);
-            let places = places.as_ref();
+            let (places, built) = (places.as_ref(), &built);
             (0..n).filter_map(move |k| {
                 let at = |k: usize| s.a.lerp(s.b, k as f32 / n as f32);
                 let piece = Segment { a: at(k), b: at(k + 1), ends: [s.ends[0] && k == 0, s.ends[1] && k + 1 == n], ..*s };
                 if !piece.on_grid() { return None; }
                 let middle = (piece.a + piece.b) * 0.5 / STEP + SIZE as f32 * 0.5;
-                Some((s.class >= Class::Living && (homes || places.is_none_or(|places| walked(middle, places))), piece))
+                let between = || {
+                    let [x, y] = middle.to_array().map(|v| (v as usize).min(SIZE - 1) / BLOCK);
+                    built[y * BLOCKS + x] > 127
+                };
+                (homes || s.class > Class::Tertiary && between() || places.is_none_or(|places| walked(middle, places))).then_some(piece)
             })
         }).collect();
-        // Where they meet, the sidewalk goes on.
-        pieces.sort_by_key(|p| p.0);
         Walks { town, pieces }
     }
 
-    /// Lays the sidewalks of `rows`.
+    /// Lays the sidewalks of `rows`. A yard or a lot has none, however dense
+    /// the town around it.
     pub fn sidewalks(&mut self, rows: Range<usize>, Walks { town, pieces }: &Walks, roads: &[u8], work: &mut usize) {
         // Of ground.wgsl's limits: no sidewalk, but no gravel shoulder either.
-        const EDGED: f32 = 0.31 * 255.;
-        for (used, s) in pieces {
+        const EDGED: u8 = 79;
+        for cover in &mut self.land.cover[rows.start * SIZE..rows.end * SIZE] {
+            cover[3] = cover[3].min(EDGED);
+        }
+        for s in pieces {
             raster::visit_rows(s, rows.clone(), work, |i, near| {
                 // Wide streets go on well past the mapped edge.
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
-                if near.d > nearest + 0.5 && nearest < RIM - 0.1 { return; }
-                let block = i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK;
-                let level = &mut self.land.cover[i][3];
-                if *used && town[block] > 127 {
-                    *level = 255;
-                } else if s.class <= Class::Tertiary && near.d <= RIM {
-                    let (green, own) = (f32::from(self.land.kinds[i][0]) / 255., f32::from(*level));
-                    *level = (own + (own.min(EDGED) - own) * green) as u8;
+                if (near.d <= nearest + 0.5 || nearest >= RIM - 0.1) && town[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] > 127 {
+                    self.land.cover[i][3] = 255;
                 }
             });
         }

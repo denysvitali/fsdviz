@@ -55,9 +55,9 @@ fn cell(m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
 
 /// The nearest place to put an anchor. All maps in a tile share their pixels
 /// (and the cells of hillside.rs), so a new one draws the same kerbs and the
-/// same ground: rounding never moves a house.
+/// same ground: rounding never moves a house, nor a block of the town.
 fn lattice(at: (f64, f64)) -> (f64, f64) {
-    const STEP: f64 = 2. * SPAN as f64 / SIZE as f64;
+    const STEP: f64 = land::BLOCK as f64 * SPAN as f64 / SIZE as f64;
     let from = TileId::containing(at.0, at.1, 14).center();
     let (e, n) = local_position(from, at);
     geographic(from, (e / STEP).round() * STEP, (n / STEP).round() * STEP)

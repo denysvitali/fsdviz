@@ -128,18 +128,23 @@ const GIVEN: f32 = 3.;
 /// an `onward` kerb it is whole.
 /// 1 at a raised kerb, 0 along a wall and a half where the edge is open. A
 /// pavement goes on past a dropped kerb and where no returns show one. A
-/// wall that lines the road leaves no room for it, nor do its gaps.
+/// wall that lines the road leaves no room for it, nor do its gaps. It narrows
+/// over the last metres before a wall.
 fn footing(line: &[Lip]) -> Vec<f32> {
     const WALL: f32 = 0.45;
     // Points are half a metre apart: 15 m either way.
     const AROUND: usize = 30;
+    const NARROWS: usize = 6;
     let mut walls = vec![0; line.len() + 1];
     for (i, p) in line.iter().enumerate() { walls[i + 1] = walls[i] + usize::from(p.height > WALL); }
-    line.iter().enumerate().map(|(i, p)| {
-        let (from, to) = (i.saturating_sub(AROUND), (i + AROUND + 1).min(line.len()));
+    let near = |i: usize, reach: usize| (i.saturating_sub(reach), (i + reach + 1).min(line.len()));
+    let foot: Vec<f32> = line.iter().enumerate().map(|(i, p)| {
+        let (from, to) = near(i, AROUND);
         let lined = p.height > WALL || 2 * (walls[to] - walls[from]) > to - from;
         if lined { p.kerb } else { 0.5 + 0.5 * p.kerb }
-    }).collect()
+    }).collect();
+    let least: Vec<f32> = (0..foot.len()).map(|i| { let (from, to) = near(i, NARROWS); foot[from..to].iter().copied().fold(1., f32::min) }).collect();
+    (0..foot.len()).map(|i| { let (from, to) = near(i, NARROWS); least[from..to].iter().sum::<f32>() / (to - from) as f32 }).collect()
 }
 
 pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
@@ -235,8 +240,9 @@ mod tests {
             Lip { at: Vec2::new(0., i as f32 * 0.5), height, kerb, sure: 1., ..Default::default() }
         }).collect();
         let foot = footing(&line);
-        assert!([10, 50].iter().all(|&i| foot[i] == 1.) && [34, 80, 100].iter().all(|&i| foot[i] == 0.5));
-        assert!([130, 180, 230].iter().all(|&i| foot[i] == 0.), "{:?}", &foot[170..190]);
+        assert!(foot[10] == 1. && [34, 80, 100].iter().all(|&i| foot[i] == 0.5));
+        assert!([120, 130, 180, 230].iter().all(|&i| foot[i] == 0.), "{:?}", &foot[170..190]);
+        assert!((0.15..0.35).contains(&foot[114]) && foot[106..121].windows(2).all(|w| w[1] <= w[0]), "{:?}", &foot[100..124]);
     }
     use crate::analysis::pose::test_pose;
     use glam::{Vec3, Vec4};
