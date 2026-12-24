@@ -55,7 +55,7 @@ const MAX_EXPANDED: usize = 1 << 20;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 impl Log {
     fn continue_ground(&mut self, old: &Log) {
-        use crate::analysis::{barriers::edge_lifetime, geo, landmark_hold::HOLD, pose::POSE_HALF_WINDOW};
+        use crate::analysis::{barriers::edge_lifetime, geo, landmark_hold::{HOLD, VOTES}, pose::POSE_HALF_WINDOW};
         let cutoff = old.duration - HOLD;
         // Keep a bracketing sample for pose interpolation and smoothing.
         // Count limits also bound retention if timestamps stop advancing.
@@ -99,7 +99,11 @@ impl Log {
                 next.commit(stream.time(i), ());
             }
         }
-        recent(&old.landmarks, &mut self.landmarks, |_| cutoff, 1024);
+        // Class votes reach further back than placement. They start at the
+        // latest object packet, which can precede the live edge.
+        let latest = old.landmarks.sample(old.duration).map_or(old.duration, |i| old.landmarks.time(i));
+        let objects = cutoff.min(latest - VOTES);
+        recent(&old.landmarks, &mut self.landmarks, |_| objects, 1024);
         // Raised edges can be more than a second apart. The overlap
         // alone can lose a still-visible roadside until the next scan.
         recent(&old.edges, &mut self.edges, |n| old.duration - edge_lifetime(n), 2);

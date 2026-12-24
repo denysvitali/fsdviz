@@ -620,6 +620,33 @@ fn grounded_objects_cross_live_window_boundaries_without_a_new_report() {
 }
 
 #[test]
+fn live_rollover_preserves_the_full_vote_for_a_ground_object() {
+    use crate::analysis::{landmark_hold::held, pose::pose_at};
+    let mut prior = LogBuilder::new();
+    // The oldest vote breaks the tie between cone and post. The last
+    // packet is still current when the next window starts.
+    for i in 0..=48 {
+        let t = f64::from(i) * 0.25;
+        add_pose(&mut prior.log.poses, t, 1, 0., 0., 0.);
+        let kind = if i < 25 { 34 } else { 45 };
+        prior.log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 12., y: 0., height: 0., yaw: 0., value: 0, id: 7, kind }).unwrap();
+        prior.log.landmarks.commit(t, ());
+    }
+    prior.log.duration = 12.25;
+    add_pose(&mut prior.log.poses, prior.log.duration, 1, 0., 0., 0.);
+    let mut next = LogBuilder::new();
+    next.continue_live(&prior);
+    let objects = |log: &Log| {
+        let now = pose_at(&log.poses, log.duration);
+        held(&log.landmarks, &log.poses, log.duration, now.as_ref(), |_| true)
+    };
+    let expected = objects(&prior.log);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].kind, 34);
+    assert_eq!(objects(&next.log), expected);
+}
+
+#[test]
 fn live_roadside_keeps_the_two_latest_fresh_scans_including_an_empty_one() {
     let mut prior = LogBuilder::new();
     let point = ObsPoint { x: 4., y: 5., z: 0.8, color: 0 };

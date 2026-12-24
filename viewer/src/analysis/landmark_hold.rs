@@ -38,7 +38,7 @@ const UPRIGHT: [u8; 4] = [34, 41, 42, 45];
 const ID_GAP: f64 = 1.0;
 /// How far around an object's latest report its class counts, seconds. The
 /// longest-lived ID lasted 24 s.
-const VOTES: f64 = 12.0;
+pub(crate) const VOTES: f64 = 12.0;
 
 struct Seen {
     item: Landmark,
