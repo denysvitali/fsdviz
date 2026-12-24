@@ -1,6 +1,7 @@
 //! Signed distance to paved road, with kerbs rounded where two roads meet
 //! at an angle. Two passes: the nearest road of each cell first, then the
 //! fillets of every other road against it, so drawing order is irrelevant.
+use super::super::rounded_byte;
 use super::{Grid, RIM, SIZE};
 use crate::scenery::details::Class;
 use glam::Vec2;
@@ -26,6 +27,11 @@ pub struct Segment {
 }
 
 impl Segment {
+    fn direction(&self) -> Vec2 {
+        let ab = self.b - self.a;
+        ab / ab.length_squared().max(1e-6).sqrt() * self.half
+    }
+
     /// Whether any cell of the grid is within its reach.
     pub fn on_grid(&self, grid: Grid) -> bool {
         let edge = Vec2::splat(grid.span() * 0.5 + self.half + FILLET.max(RIM));
@@ -43,7 +49,7 @@ impl Segment {
         if (t < 0. && self.ends[0]) || (t > 1. && self.ends[1]) {
             d += 0.6 * (t.max(1. - t) - 1.) * norm.sqrt();
         }
-        Near { d: d - self.half, road: ab / norm.sqrt() * self.half, beside: (0. ..=1.).contains(&t) }
+        Near { d: d - self.half, road: self.direction(), beside: (0. ..=1.).contains(&t) }
     }
 }
 
@@ -61,37 +67,82 @@ pub fn union(roads: &[Near]) -> f32 {
     roads.iter().fold(first.d, |d, n| d.min(joined(*first, *n)))
 }
 
-/// Draws `segments`, a band of rows at a time.
+/// Only a cell beside a road and within reach of a rounded kerb
+/// needs a second pass. Else the distance alone determines its colour.
+const CLOSED: usize = usize::MAX;
+
+#[derive(Clone, Copy)]
+struct Nearest {
+    d: f32,
+    segment: usize,
+}
+
+/// Draws `segments`, a band of rows at a time. Both scratch buffers
+/// only need space for the largest band.
 pub struct Drawing {
     grid: Grid,
     pub segments: Vec<Segment>,
-    near: Vec<Near>,
+    near: Vec<Nearest>,
+    depth: Vec<f32>,
     /// Cells left to visit in each pass, over all bands.
     work: [usize; 2],
 }
 
 impl Drawing {
     pub fn new(grid: Grid, segments: Vec<Segment>, work: usize) -> Self {
-        Self { grid, segments, work: [work / 2; 2], near: vec![Near { d: f32::MAX, road: Vec2::ZERO, beside: false }; SIZE * SIZE] }
+        Self { grid, segments, work: [work / 2; 2], near: Vec::new(), depth: Vec::new() }
     }
 
     /// Distances of `rows` in `out`: 255 is `RIM` inside, 0 `RIM` outside.
     pub fn band(&mut self, rows: Range<usize>, out: &mut [u8]) {
-        let near = &mut self.near;
+        let cells = rows.start * SIZE..rows.end * SIZE;
+        let first = cells.start;
         let [first_pass, second_pass] = &mut self.work;
-        for s in &self.segments {
-            scan(self.grid, s, SEEN, rows.clone(), first_pass, |_| true, |i, n| if n.d < near[i].d { near[i] = n });
+        let near = &mut self.near;
+        near.clear();
+        near.resize(cells.len(), Nearest { d: f32::MAX, segment: CLOSED });
+        for (index, s) in self.segments.iter().enumerate() {
+            scan(self.grid, s, SEEN, rows.clone(), first_pass, |_| true, |i, n| {
+                let best = &mut near[i - first];
+                if n.d < best.d {
+                    let open = n.beside && n.d > -RIM && n.d < SEEN;
+                    *best = Nearest { d: n.d, segment: if open { index } else { CLOSED } };
+                }
+            });
         }
-        let first = rows.start * SIZE;
-        let cells = first..rows.end * SIZE;
-        let mut depth: Vec<f32> = near[cells.clone()].iter().map(|n| n.d).collect();
-        for s in &self.segments {
-            // No other road changes a cell off the ends of its nearest.
-            let open = |i: usize| near[i].beside && near[i].d < SEEN;
-            scan(self.grid, s, FILLET, rows.clone(), second_pass, open, |i, n| depth[i - first] = depth[i - first].min(joined(near[i], n)));
+        let depth = &mut self.depth;
+        depth.clear();
+        depth.extend(near.iter().map(|n| n.d));
+        for (index, s) in self.segments.iter().enumerate() {
+            let open = |i: usize| {
+                let other = near[i - first].segment;
+                other != CLOSED && other != index
+            };
+            // A run of cells between the same two roads shares one radius.
+            let (mut previous, mut radius) = (CLOSED, 0.);
+            scan(self.grid, s, FILLET, rows.clone(), second_pass, open, |i, n| {
+                let i = i - first;
+                // Beyond an end there is no arc. Unless the first pass
+                // ran out of work it already found the closer road.
+                if !n.beside {
+                    if *first_pass == 0 { depth[i] = depth[i].min(n.d); }
+                    return;
+                }
+                let a = near[i];
+                let least = a.d.min(n.d);
+                let gap = (a.d - n.d).abs();
+                let d = if gap >= FILLET { least } else {
+                    if previous != a.segment {
+                        previous = a.segment;
+                        radius = fillet(self.segments[previous].direction(), n.road);
+                    }
+                    rounded(least, gap, radius)
+                };
+                depth[i] = depth[i].min(d);
+            });
         }
-        for (cell, d) in out[cells].iter_mut().zip(depth) {
-            *cell = ((RIM - d) * (255. / (2. * RIM))).round() as u8;
+        for (cell, &d) in out[cells].iter_mut().zip(depth.iter()) {
+            *cell = rounded_byte((RIM - d) * (255. / (2. * RIM)));
         }
     }
 }
@@ -111,13 +162,20 @@ fn joined(a: Near, b: Near) -> f32 {
     if !a.beside || !b.beside || (a.d - b.d).abs() >= FILLET {
         return least;
     }
-    let (ha, hb) = (a.road.length(), b.road.length());
-    let sine = (a.road.perp_dot(b.road) / (ha * hb).max(1e-6)).abs();
-    let k = (1.8 * ha.min(hb)).min(FILLET) * ((sine - 0.12) / 0.88).max(0.);
+    rounded(least, (a.d - b.d).abs(), fillet(a.road, b.road))
+}
+
+fn fillet(a: Vec2, b: Vec2) -> f32 {
+    let (ha, hb) = (a.length(), b.length());
+    let sine = (a.perp_dot(b) / (ha * hb).max(1e-6)).abs();
+    (1.8 * ha.min(hb)).min(FILLET) * ((sine - 0.12) / 0.88).max(0.)
+}
+
+fn rounded(least: f32, gap: f32, k: f32) -> f32 {
     if k < 0.05 {
         return least;
     }
-    let h = (k - (a.d - b.d).abs()).max(0.) / k;
+    let h = (k - gap).max(0.) / k;
     least - h * h * k * 0.25
 }
 
@@ -148,12 +206,15 @@ fn scan(grid: Grid, s: &Segment, reach: f32, rows: Range<usize>, work: &mut usiz
             let x = |d: f32| a.x + ab.x * ((north + d - a.y) / ab.y).clamp(0., 1.);
             (x(-r), x(r))
         };
-        for x in index(lo.min(hi) - r)..stop(lo.max(hi) + r) {
-            if *work == 0 { return; }
-            *work -= 1;
-            if !wanted(y * SIZE + x) { continue; }
-            cell(y * SIZE + x, s.near(Vec2::new(coord(x), north)));
+        let left = index(lo.min(hi) - r);
+        let right = stop(lo.max(hi) + r);
+        let count = right.saturating_sub(left).min(*work);
+        *work -= count;
+        for x in left..left + count {
+            let i = y * SIZE + x;
+            if wanted(i) { cell(i, s.near(Vec2::new(coord(x), north))); }
         }
+        if *work == 0 { return; }
     }
 }
 
@@ -164,18 +225,24 @@ fn scan(grid: Grid, s: &Segment, reach: f32, rows: Range<usize>, work: &mut usiz
 // road away: only close the gaps.
 pub fn filter_gaps(pixels: &mut [u8], whole: bool) {
     let mean = |a, b, c| (((u16::from(a) + u16::from(b) + u16::from(c) + 1) / 3) as u8).max(if whole { b } else { 0 });
+    // Read each triplet from a saved row. Neighbouring cells no longer
+    // depend on the previous write, so the compiler can vectorise both passes.
+    let mut last = [0; SIZE];
     for row in pixels.chunks_exact_mut(SIZE) {
-        let mut last = row[0];
+        last.copy_from_slice(row);
         for x in 1..SIZE - 1 {
-            let next = mean(last, row[x], row[x + 1]);
-            last = std::mem::replace(&mut row[x], next);
+            row[x] = mean(last[x - 1], last[x], last[x + 1]);
         }
     }
-    let mut last = [0; SIZE];
     last.copy_from_slice(&pixels[..SIZE]);
-    for i in SIZE..pixels.len() - SIZE {
-        let next = mean(last[i % SIZE], pixels[i], pixels[i + SIZE]);
-        last[i % SIZE] = std::mem::replace(&mut pixels[i], next);
+    for y in 1..SIZE - 1 {
+        let (rows, rest) = pixels.split_at_mut((y + 1) * SIZE);
+        let row = &mut rows[y * SIZE..][..SIZE];
+        let next = &rest[..SIZE];
+        for x in 0..SIZE {
+            let value = mean(last[x], row[x], next[x]);
+            last[x] = std::mem::replace(&mut row[x], value);
+        }
     }
 }
 
@@ -238,6 +305,8 @@ mod tests {
         draw(&roads, &mut whole, &mut { WORK });
         let mut drawing = Drawing::new(NEAR, roads, WORK);
         for rows in [200..SIZE, 0..199, 199..200] { drawing.band(rows, &mut bands); }
+        assert_eq!(drawing.near.len(), SIZE);
+        assert_eq!(drawing.depth.len(), SIZE);
         assert!(bands == whole);
     }
 
@@ -292,6 +361,27 @@ mod tests {
         let lanes = [2., -2.].map(|y| [Vec2::new(-90., y), Vec2::new(90., y)]);
         let both = field(&lanes, 3.);
         assert!((at(&both, 0., 6.) - at(&field(&lanes[..1], 3.), 0., 6.)).abs() < 0.05);
+    }
+
+    #[test]
+    fn gap_filter_matches_two_independent_passes_including_the_edges() {
+        let source: Vec<_> = (0..SIZE * SIZE).map(|i| ((i * 27 + i / SIZE * 43 + i % 17 * 5) & 255) as u8).collect();
+        for whole in [false, true] {
+            let mut expected = source.clone();
+            for stride in [1, SIZE] {
+                let old = expected.clone();
+                for (i, value) in expected.iter_mut().enumerate() {
+                    if (1..SIZE - 1).contains(&(i / stride % SIZE)) {
+                        let sum = [i - stride, i, i + stride].map(|j| u16::from(old[j])).iter().sum::<u16>();
+                        let mean = ((sum + 1) / 3) as u8;
+                        *value = if whole { mean.max(old[i]) } else { mean };
+                    }
+                }
+            }
+            let mut actual = source.clone();
+            filter_gaps(&mut actual, whole);
+            assert!(actual == expected);
+        }
     }
 
     #[test]

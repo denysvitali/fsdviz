@@ -212,7 +212,7 @@ fn rings(ways: &mut Vec<Way>) -> Vec<Ring> {
         let n = (ring.radius * 3.).clamp(24., 72.) as usize;
         let turn = if ring.left { TAU } else { -TAU };
         let line = (0..=n).map(|i| ring.centre + Vec2::from_angle(turn * i as f32 / n as f32) * ring.radius).collect();
-        let circle = Way { line, half: ring.half, class, ring: Some(found.len()), ..way.clone() };
+        let circle = Way { line, half: ring.half, class, ring: Some(found.len()), ..*way };
         path.iter().for_each(|&w| used[w] = true);
         found.push((ring, points, circle));
     }
@@ -262,7 +262,7 @@ fn stitch(ways: &[Way]) -> Vec<Way> {
                 if seen[w] || (open && links[w][e].is_some()) || (ways[w].oneway && e == 1) {
                     continue;
                 }
-                let mut chain = Way { line: vec![], rings: [ways[w].rings[e], None], ..ways[w].clone() };
+                let mut chain = Way { line: vec![], rings: [ways[w].rings[e], None], ..ways[w] };
                 let (mut at, mut from) = (w, e);
                 while !seen[at] {
                     seen[at] = true;
@@ -305,7 +305,8 @@ pub(super) fn onward(ways: &[Way], nodes: &Nodes, w: usize, e: usize) -> Option<
 /// line at its two ends.
 fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
     let last = line.len() - 1;
-    let mut points = vec![line[0]];
+    let mut points = Vec::with_capacity(line.len());
+    points.push(line[0]);
     for (i, &p) in line.iter().enumerate().skip(1) {
         if points[points.len() - 1].distance(p) > 1.5 {
             points.push(p);
@@ -314,18 +315,19 @@ fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
             points.push(p);
         }
     }
-    let raw = points.clone();
+    let mut a = points[0];
     for w in 1..points.len() - 1 {
-        let (a, p, b) = (raw[w - 1], raw[w], raw[w + 1]);
+        let (p, b) = (points[w], points[w + 1]);
         let pull = (a + b) * 0.5 - p;
         // Long straights know their corner well enough.
         let weight = 0.5 * (1. - (a.distance(b) / 60.).min(1.));
         points[w] = p + (pull * weight).clamp_length_max(0.35);
+        a = p;
     }
     // A short loop or a turn back over the same tile cell can collapse
     // to two identical endpoints. Keep the original bend: a zero chord
     // has no direction and would leave the paint with just one point.
-    if points.windows(2).any(|p| p[0] == p[1]) {
+    if points.len() < 2 || points.windows(2).any(|p| p[0] == p[1]) {
         return line.to_vec();
     }
     let n = points.len();
@@ -340,18 +342,22 @@ fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
         let (la, lb) = (points[i].distance(points[i - 1]), points[i].distance(points[i + 1]));
         [(a * la + b * lb).normalize_or(a); 2]
     };
-    let mut out = vec![points[0]];
+    let mut out = Vec::with_capacity(n);
+    out.push(points[0]);
+    let mut leaving = tangent(0)[0];
     for i in 0..n - 1 {
         let (p, q) = (points[i], points[i + 1]);
-        let (m, k, chord) = (tangent(i)[0], tangent(i + 1)[1], p.distance(q));
-        let bend = m.angle_to(dir(i)).abs() + k.angle_to(dir(i)).abs();
+        let (m, chord, direction) = (leaving, p.distance(q), dir(i));
+        let [next, k] = tangent(i + 1);
+        leaving = next;
+        let bend = m.angle_to(direction).abs() + k.angle_to(direction).abs();
         // Long chords only bend near their ends: a mapper drew a straight.
         let steps = (bend / 0.07).ceil().clamp(1., 12.) as usize;
         let reach = chord.min(45.);
         for s in 1..=steps {
             let t = s as f32 / steps as f32;
             let (t2, t3) = (t * t, t * t * t);
-            let lift = (m - dir(i)) * (reach * (t3 - 2. * t2 + t)) + (k - dir(i)) * (reach * (t3 - t2));
+            let lift = (m - direction) * (reach * (t3 - 2. * t2 + t)) + (k - direction) * (reach * (t3 - t2));
             out.push(p.lerp(q, t) + lift);
         }
     }
@@ -369,15 +375,13 @@ impl Network {
     pub fn build(roads: impl Iterator<Item = Road>, crossings: &[Crossing], land: &Areas, decks: &Decks, bounds: [Vec2; 2], style: Style) -> Self {
         let mut ways = ways(roads);
         let rings = rings(&mut ways);
-        let mut ways = stitch(&ways);
-        let nodes = Nodes::of(&ways);
-        let onwards: Vec<_> = (0..ways.len()).map(|w| [0, 1].map(|e| onward(&ways, &nodes, w, e))).collect();
-        let raw = ways.clone();
-        for (way, next) in ways.iter_mut().zip(&onwards) {
-            if way.ring.is_none() {
-                way.line = smooth(&way.line, next.map(|n| n.map(|(_, d)| d)));
-            }
-        }
+        let raw = stitch(&ways);
+        let nodes = Nodes::of(&raw);
+        let onwards: Vec<_> = (0..raw.len()).map(|w| [0, 1].map(|e| onward(&raw, &nodes, w, e))).collect();
+        let ways: Vec<_> = raw.iter().zip(&onwards).map(|(way, next)| {
+            if way.ring.is_some() { return way.clone(); }
+            Way { line: smooth(&way.line, next.map(|n| n.map(|(_, d)| d))), ..*way }
+        }).collect();
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
         let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
         Network { ways, rings, strokes, zebras }

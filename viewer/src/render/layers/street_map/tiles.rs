@@ -54,8 +54,8 @@ fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
         Some((id, d)) => {
             let by = moved(*id);
             d.roads.iter()
-                .map(|r| Road { line: r.line.iter().map(|&p| (Vec2::from(p) + by).into()).collect(), ..r.clone() })
-                .filter(|r| r.line.iter().any(|&p| within(p.into())))
+                .filter(|r| r.line.iter().any(|&p| within(Vec2::from(p) + by)))
+                .map(|r| Road { line: r.line.iter().map(|&p| (Vec2::from(p) + by).into()).collect(), ..*r })
                 .collect()
         }
         None => plan.roads.clone(),

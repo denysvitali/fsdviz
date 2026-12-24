@@ -13,6 +13,7 @@ enum Part {
     Soften,
     Shade(usize),
     Cover(usize),
+    Networks,
     Roads,
     Lanes(usize),
     Ends,
@@ -97,7 +98,7 @@ impl Redraw {
             Part::Shade(row) => {
                 let end = row + SIZE / 2;
                 self.painter.shade(row..end);
-                if end < SIZE { Part::Shade(end) } else { Part::Roads }
+                if end < SIZE { Part::Shade(end) } else { Part::Networks }
             }
             Part::Cover(done) => {
                 let before = self.painter.traced();
@@ -114,10 +115,15 @@ impl Redraw {
                 }
                 next.map_or(Part::Finish, Part::Cover)
             }
-            Part::Roads => {
-                tiles::refresh(&mut self.networks, plans, details);
-                self.roads(model);
-                Part::Lanes(0)
+            Part::Networks | Part::Roads => {
+                // A fresh tile can spend the frame stitching and painting
+                // streets. Otherwise project the existing roads right away.
+                if matches!(self.part, Part::Networks) && tiles::refresh(&mut self.networks, plans, details) {
+                    Part::Roads
+                } else {
+                    self.roads(model);
+                    Part::Lanes(0)
+                }
             }
             Part::Lanes(row) => {
                 let end = (row + SIZE / BANDS).min(SIZE);
@@ -138,9 +144,11 @@ impl Redraw {
                 let (tiles, walks) = (&self.networks, &mut self.walks);
                 let town = town.about(self.anchor);
                 let mut places = 0;
-                let ways = tiles.iter().flat_map(|t| t.network.ways.iter().map(move |w| (t.id, w)));
-                let next = ways.enumerate().skip(done).find_map(|(i, (id, way))| {
-                    let m = model(id);
+                let ways = tiles.iter().flat_map(|t| {
+                    let m = model(t.id);
+                    t.network.ways.iter().map(move |w| (m, w))
+                });
+                let next = ways.enumerate().skip(done).find_map(|(i, (m, way))| {
                     if places > PLACES { return Some(i); }
                     places += pieces(&town, grid, way, |p| point(&m, p), walks);
                     None
