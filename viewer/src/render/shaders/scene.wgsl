@@ -91,7 +91,7 @@ struct VertexOut {
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
-    @location(3) tint: vec4f,
+    @location(3) @interpolate(flat) tint: vec4f,
     @location(4) local: vec3f,
     @location(5) @interpolate(flat) lamps: vec4f,
 }
@@ -297,9 +297,13 @@ fn headlights(world: vec3f, n: vec3f) -> vec3f {
 // Indoors the environment is the dark interior panorama (garage.ts), not
 // the bright fill: lean on the reflected gradient there.
 fn sky_reflection(dir: vec3f, roughness: f32) -> vec3f {
+    return mix(sky_color(dir), sky_average(), roughness * roughness);
+}
+
+// What is left of that sky at a roughness of 1, whatever the direction.
+fn sky_average() -> vec3f {
     let open = mix(frame.ground.rgb, frame.sky.rgb, 0.5) * PI * 1.1;
-    let average = mix(open, mix(frame.horizon.rgb, frame.zenith.rgb, 0.5), frame.ground.w);
-    return mix(sky_color(dir), average, roughness * roughness);
+    return mix(open, mix(frame.horizon.rgb, frame.zenith.rgb, 0.5), frame.ground.w);
 }
 
 // Intersect reflected rays with finite studio panels. The highlight moves
@@ -834,6 +838,9 @@ fn shell_color(texel: vec3f, mask: vec3f, tint: vec4f) -> vec3f {
 // The colour of a lens says what it does: amber flashes, red marks the tail
 // and brakes, clear is a headlight in front and a reverse light behind.
 fn shell_light(p: vec3f, lens: vec3f, mask: f32, state: vec4f) -> vec4f {
+    if (mask <= 0.35) {
+        return vec4f(0.);
+    }
     let bits = u32(round(state.w * 255.));
     let brake = select(0., 1., (bits & 0x80u) != 0u);
     let reverse = select(0., 1., (bits & 0x40u) != 0u);
@@ -1191,7 +1198,7 @@ fn wall(world: vec3f, face: vec3f, top: f32, tall: f32, coping: bool, pixel: f32
         albedo *= 0.52 + 0.48 * smoothstep(-0.02, 0.22, y - 0.04);
     }
     n = normalize(n + vec3f(0., 0.14, 0.));
-    let sky = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) + sky_reflection(n, 1.) * frame.sky.w * 0.7;
+    let sky = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) + sky_average() * frame.sky.w * 0.7;
     // Higher than 3 m it carries a bridge (barriers.rs), which keeps the sun
     // and half of the sky off it.
     let under = top > 3.;
@@ -1282,29 +1289,33 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
         n = -n;
     }
     let v = normalize(frame.camera.xyz - in.world);
-    let l = frame.to_sun.xyz;
-    let h = normalize(l + v);
-    let n_dot_l = max(dot(n, l), 0.0);
     let n_dot_v = max(dot(n, v), 1e-3);
-    let n_dot_h = max(dot(n, h), 0.0);
-
     let diffuse_color = base.rgb * (1.0 - metallic);
     let f0 = mix(vec3f(0.04), base.rgb, metallic);
-    var shadow = 1.;
+
+    // The sun, and its glint in the clear coat. Half of a body faces away.
+    let l = frame.to_sun.xyz;
+    let n_dot_l = dot(n, l);
+    var direct = vec3f(0.);
+    var glint = vec3f(0.);
     if (n_dot_l > 0.) {
-        shadow = sun_visibility(in.world, n);
+        let h = normalize(l + v);
+        let n_dot_h = max(dot(n, h), 0.0);
+        let fresnel = f0 + (1.0 - f0) * schlick(dot(h, v));
+        // Smith visibility (approximate, Kelemen) with GGX distribution.
+        let visibility = 0.25 / max(dot(l, h) * dot(l, h), 0.1);
+        let specular = fresnel * ggx(n_dot_h, roughness) * visibility;
+        // A point sun on a small glossy mesh otherwise produces flashing
+        // single-pixel highlights, especially on the Fast renderer.
+        let incident = frame.sun.rgb * n_dot_l * sun_visibility(in.world, n);
+        direct = (diffuse_color / PI + specular / (1.0 + 2.8 * specular)) * incident;
+        let spec = ggx(n_dot_h, 0.19) * visibility;
+        glint = spec / (1. + spec) * incident;
     }
-    let fresnel = f0 + (1.0 - f0) * schlick(dot(h, v));
-    // Smith visibility (approximate, Kelemen) with GGX distribution.
-    let specular = fresnel * ggx(n_dot_h, roughness) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
-    // A point sun on a small glossy mesh otherwise produces flashing
-    // single-pixel highlights, especially on the Fast renderer.
-    let incident = frame.sun.rgb * n_dot_l * shadow;
-    let direct = (diffuse_color / PI + specular / (1.0 + 2.8 * specular)) * incident;
 
     let fill = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     // The sky dome lights diffuse surfaces too (three.js's environment probe).
-    let sky_light = sky_reflection(n, 1.0) * frame.sky.w / PI;
+    let sky_light = sky_average() * frame.sky.w / PI;
     let ambient = diffuse_color * (fill + sky_light * PI * 0.7 + headlights(in.world, n)) * ao;
 
     let r = reflect(-v, n);
@@ -1336,8 +1347,7 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
     var coat = vec3f(0.0);
     if (material.flags.z > 0.0) {
         let coat_f = 0.04 + 0.96 * schlick(n_dot_v);
-        let spec = ggx(n_dot_h, 0.19) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
-        coat = material.flags.z * (mask.r + mask.b) * coat_f * (probe * env + spec / (1. + spec) * incident);
+        coat = material.flags.z * (mask.r + mask.b) * coat_f * (probe * env + glint);
     }
 
     // Premultiplied: glass keeps its reflections while the body shows through.
@@ -1364,8 +1374,11 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
         alpha = min(1., alpha + lamp.a);
     }
     // Tone map and encode straight colour, then premultiply again.
-    let straight = mix(lit, air(in.world) * alpha, haze(in.world)) / max(alpha, 1e-3);
-    return vec4f(finish(straight) * alpha, alpha);
+    let fog = haze(in.world);
+    if (fog > 0.) {
+        lit = mix(lit, air(in.world) * alpha, fog);
+    }
+    return vec4f(finish(lit / max(alpha, 1e-3)) * alpha, alpha);
 }
 
 @fragment
