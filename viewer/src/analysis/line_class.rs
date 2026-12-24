@@ -151,12 +151,17 @@ impl ShortDashes {
         Self { bins }
     }
 
-    /// Whether the line `left` of the car was.
-    pub fn at(&self, left: f64) -> bool {
-        if left.abs() > BESIDE { return false; }
+    /// The share of a line `left` of the car that was.
+    pub fn share(&self, left: f64) -> f64 {
+        if left.abs() > BESIDE { return 0.; }
         let middle = ((left * FINE).floor() + 0.5 * BINS as f64) as usize;
         let [short, all] = self.bins[middle - 2..=middle + 2].iter().fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
-        short >= 20 && short * 5 >= all
+        if short < 20 { 0. } else { f64::from(short) / f64::from(all) }
+    }
+
+    /// Whether it is short dashes, and not a few strays.
+    pub fn at(&self, left: f64) -> bool {
+        self.share(left) >= 0.2
     }
 }
 

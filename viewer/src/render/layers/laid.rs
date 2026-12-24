@@ -5,6 +5,7 @@
 //! depends on the playhead. Live has no such future and keeps drawing its
 //! newest scan.
 mod court;
+mod hatch;
 mod kerb;
 pub mod tile;
 mod zebras;
@@ -280,6 +281,11 @@ impl Band {
 fn marks<P: Pose>(run: &[P], stretch: std::ops::Range<f64>) -> impl Iterator<Item = usize> + '_ {
     let count = ((stretch.end - stretch.start) / EVERY) as i32;
     (0..count).map(move |i| run.partition_point(|p| p.meters() < stretch.start + f64::from(i) * EVERY)).filter(|&i| i > 0 && i < run.len())
+}
+
+/// The lines seen in short dashes from a stretch of `run`.
+fn short_dashes<P: Pose>(log: &Log, run: &[P], stretch: std::ops::Range<f64>) -> ShortDashes {
+    ShortDashes::new(&log.points, marks(run, stretch).filter_map(|i| log.points.packets.index_at(run[i].time())))
 }
 
 /// The bicycles painted along `run`, in the pose plane. Seen from a single
@@ -667,7 +673,7 @@ impl Laid {
                 }
                 n.p = [n.p[0] + n.dir[1] * d, n.p[1] - n.dir[0] * d];
             }
-            out
+            cut(&out, &stations, [start, start + BAND], |at| owner(at) == band.index)
         }).collect();
         let cycling = self.rules.yellow_cycle_lanes;
         let mut early = cycling && self.span.is_some_and(|s| all_poses!(log, route => route[s.last].meters()) < band.origin.meters + KNOWN);
@@ -754,12 +760,15 @@ impl Laid {
         // Behind and ahead on their own: a cycle lane starts and ends.
         let dashes = area.filter(|_| cycling && !motorway).zip(self.span).map(|(_, span)| all_poses!(log, route => {
             let run = &route[span.first..=span.last];
-            [here - KNOWN..here + HINDSIGHT, here - HINDSIGHT..here + KNOWN].map(|stretch|
-                ShortDashes::new(&log.points, marks(run, stretch).filter_map(|i| log.points.packets.index_at(run[i].time()))))
+            [here - KNOWN..here + HINDSIGHT, here - HINDSIGHT..here + KNOWN].map(|stretch| short_dashes(log, run, stretch))
         }));
         if motorway { early = false; cyclists.fill(false); }
         let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists, whole: &whole };
         let mut strokes = paint(&curves, &setting);
+        if let Some((area, span)) = area.zip(self.span) {
+            let dashed = |stretch, left| all_poses!(log, route => short_dashes(log, &route[span.first..=span.last], stretch).share(left));
+            strokes.extend(band.hatch(&whole, area, self.rules, |at| owner(at) == band.index, dashed));
+        }
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
         Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, zebras }
     }
@@ -907,7 +916,7 @@ mod tests {
 
     /// Adds a line of points to every packet, in metres along and left of
     /// the drive.
-    fn line(log: &mut Log, from: [f64; 2], to: [f64; 2]) {
+    pub(super) fn line(log: &mut Log, from: [f64; 2], to: [f64; 2]) {
         let old = std::mem::take(&mut log.points);
         for i in 0..old.packets.len() {
             let mut stage = |points: &[BevPoint], kind| {
@@ -1284,7 +1293,8 @@ mod tests {
                     let [x, z] = [0, 1].map(|k| (s.a[k] + s.b[k]) / 2.);
                     let around = (0..8).map(|k| (f64::from(k) * 0.785).sin_cos()).map(|(c, d)| at(x + 0.8 * c, z + 0.8 * d)).min().unwrap();
                     let Place { off, at: station, right, .. } = band.track.locate(plane([x, z]));
-                    writeln!(out, "S {t} {} {:.2?} {:.2?} {:.2?} {} {around} {off:.2} {station:.1} {} {:?}", band.index, plane(s.a), plane(s.b), s.alpha, at(x, z), u8::from(right), s.paint).unwrap();
+                    let kind = if s.width > 0.5 { "H" } else { "S" };
+                    writeln!(out, "{kind} {t} {} {:.2?} {:.2?} {:.2?} {} {around} {off:.2} {station:.1} {} {:?}", band.index, plane(s.a), plane(s.b), s.alpha, at(x, z), u8::from(right), s.paint).unwrap();
                 }
             }
             writeln!(out, "P {t} {:.2} {:.2} {:.4} {:.1}", pose.east, pose.north, pose.heading, pose.meters).unwrap();
