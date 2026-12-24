@@ -2,7 +2,7 @@
 //! dashes cut across the line, and a dash rhythm shared by all fits.
 use super::lane_fit::{lines, Curve, Look, Node, STEP};
 use super::line_class::ShortDashes;
-use super::markings::{fitted_cycle_lanes, Paint, Stroke, Style, CYCLE_LINE};
+use super::markings::{fitted_cycle_lanes, Line, Paint, Stroke, Style, CYCLE_LINE};
 use super::road_paint::PaintRules;
 
 /// Drawn wider than the 12-15 cm of real paint so it still reads on a phone.
@@ -10,6 +10,9 @@ const WIDEN: f64 = 1.25;
 const SOLID: Style = Style { dash: 0.0, ..CYCLE_LINE };
 /// The shortest dash worth painting.
 const STUB: f64 = 0.7;
+/// Where the kerb has a say, metres along the road: from a little ahead to
+/// where the raster ends behind the car. A real strip fills most of it.
+const STRIP: std::ops::Range<f64> = -30.0..18.0;
 
 /// Distance into the dash period at the start of `run`. APE traces the line
 /// without its gaps, so the rhythm is illustrative: it counts the distance
@@ -38,6 +41,8 @@ pub struct Setting<'a> {
     pub dashes: &'a [ShortDashes],
     /// Per curve, whether painted bicycles show that it is a cycle lane's.
     pub bicycles: &'a [bool],
+    /// Per curve, all of it, also what another band draws.
+    pub whole: &'a [&'a Curve],
 }
 
 #[derive(Clone, Copy)]
@@ -134,28 +139,36 @@ fn dashes(run: &[End], style: Style, phase: f64, mut quad: impl FnMut(End, End))
     }
 }
 
-/// Which curves are the line of a cycle lane, and whether it is broken. Vote
-/// only where this band draws paint. The rest of a curve can extend past the
-/// kerb raster or across a completely different street.
+/// Which curves are the line of a cycle lane, and whether it is broken. The
+/// kerb votes beyond this band's own paint: a bay or a side street beside a
+/// single band is not a strip.
 fn bike_runs(curves: &[Curve], set: &Setting) -> Vec<Option<bool>> {
+    let strips = set.area.filter(|_| !set.dashes.is_empty()).map_or(vec![], |area| strips(set.whole, area));
+    curves.iter().enumerate().map(|(i, c)| {
+        let own: Vec<f64> = shown(c).map(|l| l.mid().0).collect();
+        if own.len() < 3 { return None; }
+        let left = -own.iter().sum::<f64>() / own.len() as f64;
+        let broken = set.dashes.iter().any(|d| d.at(left));
+        let strip = strips.get(i) == Some(&true);
+        (strip && broken || set.bicycles.get(i) == Some(&true)).then_some(broken)
+    }).collect()
+}
+
+/// Which curves have the kerb a cycle lane's width beyond them.
+fn strips(curves: &[&Curve], area: &[u8]) -> Vec<bool> {
     let mut segments = vec![];
     let ranges: Vec<_> = curves.iter().map(|c| {
         let start = segments.len();
-        segments.extend(lines(c).zip(c.windows(2)).filter_map(|(line, w)| {
-            (w[0].alpha.max(w[1].alpha) >= 0.5).then_some(line)
-        }));
+        segments.extend(shown(c).filter(|l| STRIP.contains(&l.mid().1)));
         start..segments.len()
     }).collect();
-    let area = set.area.filter(|_| !set.dashes.is_empty());
-    let flags = area.map_or_else(|| vec![0; segments.len()], |area| fitted_cycle_lanes(&segments, area));
-    ranges.into_iter().enumerate().map(|(i, range)| {
-        let (own, line) = (&flags[range.clone()], &segments[range]);
-        if own.len() < 3 { return None; }
-        let left = -line.iter().map(|l| l.mid().0).sum::<f64>() / line.len() as f64;
-        let broken = set.dashes.iter().any(|d| d.at(left));
-        let strip = own.iter().filter(|&&f| f != 0).count() * 2 > own.len();
-        (strip && broken || set.bicycles.get(i) == Some(&true)).then_some(broken)
-    }).collect()
+    let flags = fitted_cycle_lanes(&segments, area);
+    ranges.into_iter().map(|r| flags[r.clone()].iter().filter(|&&f| f != 0).count() * 2 > r.len()).collect()
+}
+
+/// The visible part of a curve.
+fn shown(curve: &Curve) -> impl Iterator<Item = Line> + '_ {
+    lines(curve).zip(curve.windows(2)).filter_map(|(line, w)| (w[0].alpha.max(w[1].alpha) >= 0.5).then_some(line))
 }
 
 #[cfg(test)]
@@ -169,7 +182,7 @@ mod tests {
     }
 
     fn set(meters: f64) -> Setting<'static> {
-        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[], bicycles: &[] }
+        Setting { rules: PaintRules::default(), motorway: false, meters, area: None, dashes: &[], bicycles: &[], whole: &[] }
     }
 
     /// Paint start and end along the road, in ground coordinates.
@@ -213,23 +226,31 @@ mod tests {
     fn a_local_cycle_lane_seen_in_short_dashes_outvotes_clipped_tails() {
         use crate::analysis::terrain::{COL, COUNT, ROW, SCALE, WIDTH};
         use crate::log::{model::BevPoints, BevPoint, PointGroup};
-        let mut area = vec![0; COUNT];
-        for (y, row) in area.chunks_mut(WIDTH).enumerate() {
-            if (y as f64 - ROW).abs() < 9. * SCALE {
-                row[(COL + 3. * SCALE) as usize..].fill(200);
+        // A kerb 1.5 m beyond the line, along so many metres of road.
+        let kerb = |z: std::ops::Range<f64>| {
+            let mut area = vec![0; COUNT];
+            for (y, row) in area.chunks_mut(WIDTH).enumerate() {
+                if z.contains(&((y as f64 - ROW) / SCALE)) { row[(COL + 3. * SCALE) as usize..].fill(200); }
             }
-        }
-        let mut c = line(35., 110, 1.5, DASHED);
-        for n in &mut c {
+            area
+        };
+        let area = kerb(-20. ..9.);
+        let whole = [line(35., 110, 1.5, DASHED), line(6., 13, -1.8, DASHED)];
+        // The band draws a few metres of it.
+        let mut curves = whole.clone();
+        for n in &mut curves[0] {
             if n.p[1].abs() > 6. { n.alpha = 0.; }
         }
         let mut setting = set(0.);
         setting.rules.yellow_cycle_lanes = true;
         setting.area = Some(&area);
-        let curves = [c, line(6., 13, -1.8, DASHED)];
-        for (seen, bikes) in [(12, [None; 2]), (11, [Some(true), None])] {
+        let whole = [&whole[0], &whole[1]];
+        setting.whole = &whole;
+        // Solid and short dashed views of the line. A few strays are no lane.
+        for (solid, short, bikes) in [(3, 0, [None; 2]), (2, 1, [Some(true), None]), (6, 1, [None; 2])] {
             let mut points = BevPoints::default();
-            for (kind, y) in [(12, -150), (12, -150), (seen, -150), (11, 180)] {
+            let views = std::iter::repeat_n((12, -150), solid).chain(std::iter::repeat_n((11, -150), short));
+            for (kind, y) in views.chain([(11, 180)]) {
                 let start = points.points.len() as u32;
                 for k in 0..60 { points.points.push(BevPoint { x: k * 33, y, direction: 0 }); }
                 points.packets.stage(PointGroup { kind, color: 1, start, len: 60 }).unwrap();
@@ -237,6 +258,9 @@ mod tests {
             points.packets.commit(0., ());
             let dashes = [ShortDashes::new(&points, 0..1)];
             assert_eq!(bike_runs(&curves, &Setting { dashes: &dashes, ..setting }), bikes);
+            // A strip beside this band alone is a bay.
+            let bay = kerb(-9. ..9.);
+            assert_eq!(bike_runs(&curves, &Setting { dashes: &dashes, area: Some(&bay), ..setting }), [None; 2]);
             // A painted bicycle settles it, whatever the line looks like.
             let bicycles = Setting { dashes: &dashes, bicycles: &[false, true], ..setting };
             assert_eq!(bike_runs(&curves, &bicycles), [bikes[0], Some(true)]);

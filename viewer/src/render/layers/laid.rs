@@ -321,6 +321,8 @@ struct CycleLine {
 /// first, which stays white.
 fn cycle_line<P: Pose>(log: &Log, run: &[P], track: &Track, there: [f64; 2]) -> Option<CycleLine> {
     const ABREAST: f64 = 16.0;
+    // A bicycle further from the line is on a shared lane.
+    const LANE: f64 = 1.3;
     let own = track.locate(there);
     let (along, side) = (own.unit(), if own.right { -1. } else { 1. });
     // Distance of each point beyond the path, on the bicycle's side.
@@ -345,7 +347,7 @@ fn cycle_line<P: Pose>(log: &Log, run: &[P], track: &Track, there: [f64; 2]) -> 
     // About six points of a line per packet. Strays are fewer.
     let lines: Vec<f64> = offs.chunk_by(|a, b| b - a < 0.12).filter(|l| l.len() > 2 * seen).map(|l| l[l.len() / 2]).collect();
     let inside = lines.partition_point(|&l| l < own.off);
-    let near = |k: usize| lines.get(k).copied().filter(|l| (0.3..1.9).contains(&(l - own.off).abs()));
+    let near = |k: usize| lines.get(k).copied().filter(|l| (0.3..LANE).contains(&(l - own.off).abs()));
     let before = inside.checked_sub(1).and_then(near);
     let off = if own.right || inside > 1 { before } else { near(inside).or(before) }?;
     let d = side * (off - own.off);
@@ -675,13 +677,14 @@ impl Laid {
             seen.into_iter().filter_map(|p| cycle_line(log, run, &band.track, p)).collect()
         }));
         let mut cyclists = band.cycling(&bikes);
+        let mut whole: Vec<&Curve> = band.fit.curves.iter().collect();
         if let [Some((left, a)), Some((right, b))] = &sides {
             let through: Vec<_> = curves.iter().filter(|c| c.iter().filter(|n| n.alpha >= 0.5).count() >= 11).collect();
             if (1..=12).contains(&through.len()) {
                 let drop: Vec<_> = curves.iter().enumerate().filter_map(|(i, c)|
                     spur(c, &through, [(&left.fit, a), (&right.fit, b)]).then_some(i)
                 ).collect();
-                for i in drop.into_iter().rev() { curves.remove(i); cyclists.remove(i); }
+                for i in drop.into_iter().rev() { curves.remove(i); cyclists.remove(i); whole.remove(i); }
             }
         }
         // The map knows some crossings, by metres driven.
@@ -755,7 +758,7 @@ impl Laid {
                 ShortDashes::new(&log.points, marks(run, stretch).filter_map(|i| log.points.packets.index_at(run[i].time()))))
         }));
         if motorway { early = false; cyclists.fill(false); }
-        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists };
+        let setting = Setting { rules: self.rules, motorway, meters: band.origin.meters, area, dashes: dashes.as_ref().map_or(&[], |d| &d[..]), bicycles: &cyclists, whole: &whole };
         let mut strokes = paint(&curves, &setting);
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
         Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, zebras }
@@ -993,6 +996,8 @@ mod tests {
         assert_eq!(yellow(3., Some(4.2)), [4.2]);
         // With nothing beyond it, the line before it is the cycle lane's.
         assert_eq!(yellow(3., None), [1.8]);
+        // In the middle of a lane it is for everyone.
+        assert!(yellow(3.5, None).is_empty());
         assert!(yellow(12., None).is_empty());
     }
 

@@ -156,7 +156,7 @@ impl ShortDashes {
         if left.abs() > BESIDE { return false; }
         let middle = ((left * FINE).floor() + 0.5 * BINS as f64) as usize;
         let [short, all] = self.bins[middle - 2..=middle + 2].iter().fold([0; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
-        short >= 20 && short * 10 >= all
+        short >= 20 && short * 5 >= all
     }
 }
 
