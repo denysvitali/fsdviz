@@ -20,6 +20,7 @@ mise exec -- npm run dev
 ## Graphics
 
 - Browser preference — hardware WebGPU, WebGL2, software WebGPU.
+- The WebAssembly uses SIMD ([`.cargo/config.toml`](../.cargo/config.toml)): Chrome 91, Firefox 89 or Safari 16.4 at least.
 - Car gestures and Park return — [`render/touch.rs`](../viewer/src/render/touch.rs), shared by the AP pane and browser (`attach_car`).
 
 ## Street View comparison

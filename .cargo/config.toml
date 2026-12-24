@@ -1,0 +1,4 @@
+# The viewer's per-pixel loops run several times faster with SIMD. Needs
+# Chrome 91, Firefox 89 or Safari 16.4.
+[target.wasm32-unknown-unknown]
+rustflags = ["-Ctarget-feature=+simd128"]
