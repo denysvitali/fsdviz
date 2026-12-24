@@ -37,9 +37,9 @@ const REFUGE: f32 = 30.;
 /// Lower things on a verge are mostly plants and posts.
 const HIGH: f32 = 1.;
 const BACK: f32 = 2.6;
-/// Abutments stand up to this far behind the edge. So do house fronts, yards
-/// and trees, so it takes a mapped bridge above to believe in one.
-const FAR: [f32; 2] = [1.8, 5.5];
+/// Abutments stand up to this far behind the edge. So do house fronts, hedges
+/// and trees, so it takes the map to tell.
+const FAR: [f32; 2] = [1., 5.5];
 /// Returns off the kerb and the ground behind it are lower than this.
 const LOW: f32 = 0.3;
 /// Returns stop at this height: whatever is taller reads the same.
@@ -49,9 +49,17 @@ pub const CEILING: f32 = 1.5;
 /// so draw half as much again. That is a rule of thumb, not a measurement.
 const TALLER: f32 = 0.75;
 
-/// Guard rails end below this height. Low walls do too, and return just the
-/// same.
+/// Guard rails end below this height. Low walls do too.
 pub const RAIL: f32 = 1.2;
+/// Beams stand at much the same height everywhere and return little from
+/// below. A face with this share of its returns there is a guard rail: in
+/// photos of 33 rails and 24 low walls, banks and beds, 10 rails and no other.
+const BEAM: std::ops::Range<f32> = 0.5..0.85;
+const RAILS: f32 = 0.7;
+/// Some have more to them. But walls this low stop at every gate and drive,
+/// so one that runs on for `LONG` metres is a rail: 20 of 23 in photos.
+const LONG: f32 = 30.;
+const HEIGHTS: std::ops::Range<f32> = 0.6..0.93;
 /// So does what grows on a strip of land this wide between two roads. A wall
 /// there is higher or the strip thinner. Behind a garden wall it is wider.
 const SHRUB: f32 = 1.1;
@@ -73,8 +81,10 @@ pub enum Face {
     /// A wall all the way up. Only the map can tell.
     Solid,
     /// Low enough for a guard rail.
+    Low,
+    /// A guard rail.
     Rail,
-    /// Low, on a strip between two roads.
+    /// Low on a strip between two roads, or tall well back from the edge.
     Planting,
     /// See-through: a building site's, or mapped.
     Fence,
@@ -107,7 +117,8 @@ pub struct Outline {
     pub lines: Vec<Vec<Lip>>,
     /// High faces set back from the edge.
     pub faces: Vec<Vec<Lip>>,
-    /// Tall ones set back farther, which only mean something under a bridge.
+    /// Tall ones set back farther. Most that are no houses are hedges, bushes
+    /// and trees: 40 of 64 in photos, and 14 walls.
     pub far: Vec<Vec<Lip>>,
     /// Per cell: known road (negative) or land (positive), by confidence.
     pub known: Vec<i8>,
@@ -554,36 +565,70 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
 
 /// Moves a boundary onto the lip its returns show. Second, a high face that
 /// stands back from it across a pavement or a parking bay, if there is one.
-/// Third, one as far back as an abutment.
+/// Third, what is high farther behind.
 fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
     let looped = closed(&line);
     let Front { line, normal, rise: kerb, lip } = front(line, returns, sure);
-    let centre = SIZE as f32 * CELL * 0.5;
-    // `part` of its returns are in front of it. `loose`: how far it wavers.
-    let set_back = |[from, to]: [f32; 2], part: f32, loose: [f32; 2], high: f32| {
-        let back: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
-            let mut row = Spread::over(from, to);
-            returns.near(p + out * 0.5 * (from + to), 0.5 * (to - from) + 0.1, |r| {
-                let d = r.at - p;
-                if d.perp_dot(out).abs() < 0.6 && (from..to).contains(&d.dot(out)) && r.height > high { row.add(d.dot(out), r.weight); }
-            });
-            ([row.quantile(part)], row.weight.min(1.))
-        }).collect();
-        if back.iter().filter(|b| b.1 > 0.1).count() as f32 * STEP < WALL { return vec![]; }
-        let mean = along(&back, looped, 8, 0.);
-        // Scattered plants lie at any distance, a wall keeps its own.
-        let spread: Vec<_> = back.iter().zip(&mean).map(|(b, m)| ([(b.0[0] - m.0[0]).abs()], b.1)).collect();
-        let spread = along(&spread, looped, 8, 0.);
-        let line: Vec<_> = line.iter().zip(&normal).zip(&mean).map(|((p, out), ([d], _))| *p + *out * *d).collect();
-        rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, Rise { height: h, count, .. })| {
+    let face = set_back(&line, |i| {
+        let (p, out) = (line[i], normal[i]);
+        let mut row = Spread::over(0.4, BACK);
+        returns.near(p + out * 0.5 * (0.4 + BACK), 0.5 * (BACK - 0.4) + 0.1, |r| {
+            let d = r.at - p;
+            if d.perp_dot(out).abs() < 0.6 && (0.4..BACK).contains(&d.dot(out)) && r.height > HIGH { row.add(d.dot(out), r.weight); }
+        });
+        // Few returns get past the front row.
+        (row.quantile(0.25), row.weight.min(1.))
+    }, &normal, [0.25, 0.5]);
+    let face = face.map_or(vec![], |(line, even)| {
+        rise(&line, &normals(&line, looped), looped, returns).into_iter().zip(even).enumerate().map(|(i, (Rise { height: h, count, .. }, even))| {
             // A fence of posts returns less than the kerb in front of it.
-            let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, high, high + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], loose[0], loose[1])) * lip[i].sure;
-            Lip { at: line[i] - centre, height: h * there, sure: lip[i].sure, ..Default::default() }
+            let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
+            (line[i], if there < 0.25 { 0. } else { h })
         }).collect()
-    };
-    // Few returns get past the front row, but an abutment's reach farther in.
-    let (face, far) = (set_back([0.4, BACK], 0.25, [0.25, 0.5], HIGH), set_back(FAR, 0.5, [0.5, 0.9], RAIL));
+    });
+    // Behind the front row returns are a height map a metre apart. What
+    // stands there begins where most of the next metre is high.
+    let far: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
+        const ROW: f32 = 0.5;
+        let middle = 0.5 * (FAR[0] + FAR[1]);
+        let mut rows = [[0.; 4]; ((FAR[1] - FAR[0]) / ROW) as usize];
+        returns.near(p + out * middle, middle, |r| {
+            let (d, aside) = ((r.at - p).dot(out), (r.at - p).perp_dot(out).abs());
+            if aside > 0.8 || !(FAR[0]..FAR[1]).contains(&d) { return; }
+            let row = &mut rows[((d - FAR[0]) / ROW) as usize];
+            row[0] += r.weight;
+            if r.height > RAIL { for (sum, v) in row[1..].iter_mut().zip([1., d, r.height]) { *sum += r.weight * v; } }
+        });
+        let deep = rows.windows(2).map(|w| [0, 1, 2, 3].map(|k| w[0][k] + w[1][k])).find(|[all, high, ..]| *all > 0.8 && *high > 0.75 * all);
+        deep.map_or((0., 0., 0.), |[_, high, d, h]| (d / high, h / high, 1.))
+    }).collect();
+    let height: Vec<_> = far.iter().map(|&(_, h, there)| ([h, there], 1.)).collect();
+    let height = along(&height, looped, 3, 0.);
+    let far = set_back(&line, |i| (far[i].0, far[i].2), &normal, [0.5, 0.9]).map_or(vec![], |(line, even)| {
+        line.into_iter().zip(even).enumerate().map(|(i, (p, even))| {
+            let [h, there] = height[i].0;
+            let h = h / there.max(1e-6);
+            let there = step(there, 0.3, 0.7) * (1. - step(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
+            (p, if there < 0.5 { 0. } else { h + TALLER * step(h, CEILING - 0.15, CEILING - 0.05) })
+        }).collect()
+    });
+    let centre = SIZE as f32 * CELL * 0.5;
+    let lips = |face: Vec<(Vec2, f32)>| face.into_iter().zip(&lip).map(|((p, height), lip)| Lip { at: p - centre, height, sure: lip.sure, ..Default::default() }).collect();
+    let (face, far) = (lips(face), lips(far));
     [lip, face, far]
+}
+
+/// The line `back` metres behind each point, by its weight there, and how
+/// well it keeps that distance: scattered plants lie at any, up to the
+/// second of `loose` from their mean. None where there is next to nothing.
+fn set_back(line: &[Vec2], back: impl Fn(usize) -> (f32, f32), normal: &[Vec2], loose: [f32; 2]) -> Option<(Vec<Vec2>, Vec<f32>)> {
+    let looped = closed(line);
+    let back: Vec<_> = (0..line.len()).map(|i| { let (d, weight) = back(i); ([d], weight) }).collect();
+    if back.iter().filter(|b| b.1 > 0.1).count() as f32 * STEP < WALL { return None; }
+    let mean = along(&back, looped, 8, 0.);
+    let spread: Vec<_> = back.iter().zip(&mean).map(|(b, m)| ([(b.0[0] - m.0[0]).abs()], b.1)).collect();
+    let even = along(&spread, looped, 8, 0.).iter().map(|s| 1. - step(s.0[0], loose[0], loose[1])).collect();
+    Some((line.iter().zip(normal).zip(&mean).map(|((p, out), ([d], _))| *p + *out * *d).collect(), even))
 }
 
 /// Closes the gaps in a wall and drops one that is too short.
@@ -646,24 +691,26 @@ fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
     let looped = closed(&points);
     let centre = SIZE as f32 * CELL * 0.5;
     let seen: Vec<_> = line.iter().zip(normals(&points, looped)).map(|(p, out)| {
-        if p.height <= LOW { return ([0.; 6], 0.); }
-        let (mut kinds, mut high) = ([0.; 3], 0.);
+        if p.height <= LOW { return ([0.; 7], 0.); }
+        let (mut kinds, mut high, mut beam) = ([0.; 3], 0., 0.);
         returns.near(p.at + centre, 1.3, |r| {
             let d = r.at - p.at - centre;
             if r.height > LOW && d.perp_dot(out).abs() < 0.45 && (-0.6..1.2).contains(&d.dot(out)) {
                 kinds[r.kind as usize] += r.weight;
                 if r.height > CEILING - 0.02 { high += r.weight; }
+                if BEAM.contains(&r.height) { beam += r.weight; }
             }
         });
         let [solid, edge, loose] = kinds;
-        ([p.height, if strip(p.at, out) { 1. } else { 0. }, solid, edge, loose, high], 1.)
+        ([p.height, if strip(p.at, out) { 1. } else { 0. }, solid, edge, loose, high, beam], 1.)
     }).collect();
-    for (p, ([height, strip, solid, edge, loose, high], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
-        let (low, face) = if strip > 0.5 { (SHRUB, Face::Planting) } else { (RAIL, Face::Rail) };
+    for (p, ([height, strip, solid, edge, loose, high, beam], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
+        let (low, face) = if strip > 0.5 { (SHRUB, Face::Planting) } else { (RAIL, Face::Low) };
         let all = solid + edge + loose;
         p.tall = high / all.max(1e-6);
         p.face = if p.height <= LOW { Face::Wall }
             else if loose > LOOSE * all { Face::Fence }
+            else if beam > RAILS * all { Face::Rail }
             else if edge > (1. - OWN) * all { Face::Edge }
             else if height < low { face }
             else { Face::Wall };
@@ -672,7 +719,16 @@ fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
     for run in line.chunk_by_mut(|a, b| (a.height > LOW) == (b.height > LOW)) {
         let walls = run.iter().filter(|p| p.face == Face::Wall).count();
         if walls * 3 >= run.len() {
-            for p in run.iter_mut().filter(|p| matches!(p.face, Face::Rail | Face::Planting)) { p.face = Face::Wall; }
+            for p in run.iter_mut().filter(|p| matches!(p.face, Face::Low | Face::Planting)) { p.face = Face::Wall; }
+        }
+        // What is a rail for the most part is one all along.
+        let railed = |p: &Lip| matches!(p.face, Face::Low | Face::Rail | Face::Edge);
+        for part in run.chunk_by_mut(|a, b| railed(a) == railed(b)).filter(|p| railed(&p[0])) {
+            let count = |face: Face| part.iter().filter(|p| p.face == face).count() * 2;
+            let mut heights: Vec<_> = part.iter().map(|p| p.height).collect();
+            let height = *heights.select_nth_unstable_by(part.len() / 2, f32::total_cmp).1;
+            let long = part.len() as f32 * STEP >= LONG && HEIGHTS.contains(&height);
+            if count(Face::Rail) > part.len() || long && count(Face::Edge) < part.len() { part.iter_mut().for_each(|p| p.face = Face::Rail); }
         }
         // A part between two of a site's fence, and shorter than they are, is
         // that fence too, however little of it returns as a site's.
@@ -722,6 +778,7 @@ pub fn outline(evidence: &Evidence) -> Outline {
         for wall in [&mut lip, &mut face, &mut behind] { mend(wall, &evidence.parked, &returns); }
         tell(&mut lip, &returns, strip);
         if !face.is_empty() { tell(&mut face, &returns, strip); }
+        if !behind.is_empty() { tell(&mut behind, &returns, strip); }
         lines.push(lip);
         back.push(face);
         far.push(behind);
@@ -732,19 +789,24 @@ pub fn outline(evidence: &Evidence) -> Outline {
         line.chunk_by(|a, b| a.height > 0. && b.height > 0.).filter(stands).map(<[Lip]>::to_vec).collect()
     };
     // A wall between two roads is the edge of one and stands back from the
-    // other. Draw it once.
-    let walls: Vec<Vec2> = lines.iter().flatten().filter(|p: &&Lip| p.height > 0.5).map(|p| p.at).collect();
-    let mut faces = vec![];
-    for face in &mut back {
-        for p in face.iter_mut().filter(|p| p.height > 0.) {
-            if walls.iter().any(|w| w.distance_squared(p.at) < 1.2 * 1.2) { p.height = 0.; }
+    // other, and the two ranges behind an edge overlap. Draw it once.
+    let mut walls: Vec<Vec2> = lines.iter().flatten().filter(|p: &&Lip| p.height > 0.5).map(|p| p.at).collect();
+    let mut once = |back: &mut [Vec<Lip>]| {
+        let mut faces = vec![];
+        for face in back {
+            for p in face.iter_mut().filter(|p| p.height > 0.) {
+                if walls.iter().any(|w| w.distance_squared(p.at) < 1.2 * 1.2) { p.height = 0.; }
+            }
+            faces.extend(standing(face));
         }
-        faces.extend(standing(face));
-    }
+        walls.extend(faces.iter().flatten().map(|p| p.at));
+        faces
+    };
+    let (faces, mut far) = (once(&mut back), once(&mut far));
+    far.iter_mut().flatten().filter(|p| p.face != Face::Fence).for_each(|p| p.face = Face::Planting);
     let known = evidence.cells.iter().zip(&share).map(|([w, _], s)| {
         if s.is_nan() { return 0; }
         (127. * trust(*w) * if *s > LEVEL { 1. } else { -1. }) as i8
     }).collect();
-    let far = far.iter().flat_map(|line| standing(line)).collect();
     Outline { lines, faces, far, known }
 }

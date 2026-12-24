@@ -893,7 +893,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wall_well_behind_the_kerb_is_kept_apart() {
-        let behind = |height: f32, scatter: f32| {
+        // One row of returns 3.5 m behind it, and a height map a metre apart.
+        let behind = |height: f32, scatter: f32, ground: fn(f32) -> Option<f32>| {
             let mut evidence = Evidence::default();
             for (i, c) in evidence.cells.iter_mut().enumerate() {
                 *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
@@ -902,14 +903,20 @@ pub(crate) mod tests {
                 let (y, off) = (12. + k as f32 * 0.25, scatter * ((k * 37 % 16) as f32 / 8. - 1.));
                 evidence.returns.extend([(32., 0.14), (35.5 + off, height)].map(|(x, height)| Return { at: Vec2::new(x, y), height, weight: 0.9, kind: Kind::Solid }));
             }
+            for (y, d) in (0..40).flat_map(|y| (0..6).map(move |d| (y as f32, d as f32))) {
+                evidence.returns.extend(ground(d).map(|height| Return { at: Vec2::new(32.4 + d, 12. + y), height, weight: 0.9, kind: Kind::Solid }));
+            }
             let known = outline(&evidence);
             assert!(known.faces.is_empty() && known.lines.iter().flatten().all(|p| p.height < 0.25));
             known.far.into_iter().flatten().filter(|p| p.at.y.abs() < 15.).collect::<Vec<_>>()
         };
-        let wall = behind(1.5, 0.);
+        let wall = behind(1.5, 0., |_| None);
         assert!(wall.len() > 50 && wall.iter().all(|p| (p.at.x - 3.5).abs() < 0.2), "{wall:?}");
         // A rail or a kerb there is nothing, nor is what grows here and there.
-        assert!(behind(0.8, 0.).is_empty() && behind(1.5, 1.6).is_empty());
+        assert!(behind(0.8, 0., |_| None).is_empty() && behind(1.5, 1.6, |_| Some(0.2)).is_empty());
+        // A bank or a pier shows on the map alone.
+        let bank = behind(0.2, 0., |d| Some(if d < 2. { 0.2 } else { 1.5 }));
+        assert!(bank.len() > 50 && bank.iter().all(|p| (p.at.x - 2.6).abs() < 0.4 && p.height > 2.), "{bank:?}");
     }
 
     #[test]
@@ -973,11 +980,14 @@ pub(crate) mod tests {
             assert!(faces.len() > 60 && faces.iter().all(|f| *f == faces[0]), "{wide} {heights:?}: {faces:?}");
             faces[0]
         };
-        assert_eq!(told(2.5, [0.8; 2]), Face::Planting);
-        assert_eq!(told(12., [0.8; 2]), Face::Rail);
+        assert_eq!(told(2.5, [1.; 2]), Face::Planting);
+        assert_eq!(told(12., [1.; 2]), Face::Low);
+        // At the height of a beam it is a guard rail, and so is any that low
+        // that runs on this far.
+        assert_eq!([told(2.5, [0.7; 2]), told(12., [0.9; 2])], [Face::Rail; 2]);
         assert_eq!(told(2.5, [1.4; 2]), Face::Wall);
         // A wall that runs out low is still that wall.
-        assert_eq!(told(2.5, [1.4, 0.8]), Face::Wall);
+        assert_eq!(told(2.5, [1.4, 1.]), Face::Wall);
     }
 
     #[test]
