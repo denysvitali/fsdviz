@@ -63,8 +63,15 @@ pub struct Near {
 
 /// Metres past the kerb of all these roads together.
 pub fn union(roads: &[Near]) -> f32 {
-    let Some(first) = roads.iter().min_by(|a, b| a.d.total_cmp(&b.d)) else { return f32::MAX };
-    roads.iter().fold(first.d, |d, n| d.min(joined(*first, *n)))
+    match roads {
+        [] => f32::MAX,
+        [only] => only.d,
+        [a, b] => joined(*a, *b),
+        _ => {
+            let first = roads.iter().min_by(|a, b| a.d.total_cmp(&b.d)).unwrap();
+            roads.iter().fold(first.d, |d, n| d.min(joined(*first, *n)))
+        }
+    }
 }
 
 /// Only a cell beside a road and within reach of a rounded kerb

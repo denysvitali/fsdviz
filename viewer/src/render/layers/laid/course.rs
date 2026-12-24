@@ -142,12 +142,12 @@ struct Patch {
 }
 
 impl Patch {
-    /// The texels within `reach` metres of a place, with their centres.
-    fn around(&self, [x, y]: [f64; 2], reach: f64) -> impl Iterator<Item = (usize, [f64; 2])> {
+    /// Texel centres within `reach` metres on each axis.
+    fn around(&self, [x, y]: [f64; 2], reach: [f64; 2]) -> impl Iterator<Item = (usize, [f64; 2])> {
         let (corner, size) = (self.corner, self.size);
         let span = |k: usize, v: f64| {
             let at = |d: f64| ((v + d) * SCALE - 0.5 - f64::from(corner[k])).clamp(0., size[k] as f64);
-            at(-reach).ceil() as usize..(at(reach) + 1.) as usize
+            at(-reach[k]).ceil() as usize..(at(reach[k]) + 1.) as usize
         };
         let (across, down) = (span(0, x), span(1, y));
         down.filter(move |j| *j < size[1]).flat_map(move |j| across.clone().filter(move |i| *i < size[0]).map(move |i| {
@@ -160,7 +160,10 @@ impl Patch {
         let d = [b[0] - a[0], b[1] - a[1]];
         let long = d[0].hypot(d[1]);
         let middle = [a[0] + d[0] / 2., a[1] + d[1] / 2.];
-        for (i, p) in self.around(middle, long / 2. + radius + 0.7) {
+        // Bound the stripe by its endpoints and caps. A long straight
+        // dash needs only a few rows or columns across its width.
+        let reach = d.map(|v| v.abs() * 0.5 + radius + 0.7);
+        for (i, p) in self.around(middle, reach) {
             let q = [p[0] - a[0], p[1] - a[1]];
             let t = ((q[0] * d[0] + q[1] * d[1]) / (long * long).max(1e-9)).clamp(0., 1.);
             let off = (q[0] - t * d[0]).hypot(q[1] - t * d[1]);
@@ -434,7 +437,7 @@ impl Course {
         for other in (band.index - 2..=band.index + 2).filter_map(|k| laid.band(k)) {
             for s in other.beside.own() {
                 let [x, y] = south(s.at());
-                for (i, [px, py]) in patch.around([x, y], s.reach() + RIM) {
+                for (i, [px, py]) in patch.around([x, y], [s.reach() + RIM; 2]) {
                     taken[i] = taken[i].max(level(s.past([px, -py])));
                 }
             }
@@ -578,5 +581,24 @@ impl Seen<'_> {
     /// The same for a forecourt or a vehicle beside the road.
     pub fn beside(&self, p: [f32; 2], gap: f32) -> bool {
         self.at(p).is_some_and(|i| metres(self.course.taken[i].into()) < gap)
+    }
+}
+
+#[test]
+fn stripe_bounds_cover_the_ends_even_across_the_patch_edge() {
+    use glam::DVec2;
+    let size = [60, 52];
+    for (a, b) in [
+        ([-19., 1.3], [11., 1.3]), ([0., 16.], [1.2, -8.]), ([13., 11.], [-11., -8.]), ([0.; 2], [0.; 2]),
+    ] {
+        let mut patch = Patch { corner: [-30, -26], size, pixels: vec![[0; 4]; size[0] * size[1]] };
+        patch.protect(a, b, 0.7);
+        let (a, b) = (DVec2::from(a), DVec2::from(b));
+        let d = b - a;
+        for (i, pixel) in patch.pixels.iter().enumerate() {
+            let at = DVec2::new((i % size[0]) as f64 - 29.5, (i / size[0]) as f64 - 25.5) / SCALE;
+            let t = ((at - a).dot(d) / d.length_squared().max(1e-9)).clamp(0., 1.);
+            assert_eq!(pixel[2] != 0, at.distance(a + t * d) < 1.4);
+        }
     }
 }

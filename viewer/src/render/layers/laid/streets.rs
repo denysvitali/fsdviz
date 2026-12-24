@@ -25,12 +25,19 @@ pub struct Mapped {
     pub islands: Vec<(Vec2, f32)>,
 }
 
+struct Street {
+    segment: Segment,
+    /// Rectangle in which a texel can see this kerb.
+    bounds: [Vec2; 2],
+    /// How far to the right of the path its middle is in each cell
+    /// of the band, if it can be our own road there.
+    own: [Option<f32>; CELLS],
+}
+
 pub(super) struct Streets {
     /// What the places below count from in the pose plane.
     about: [f64; 2],
-    /// With how far to the right of the path its middle is in each cell of the
-    /// band, if it can be our own road there.
-    roads: Vec<(Segment, [Option<f32>; CELLS])>,
+    roads: Vec<Street>,
     islands: Vec<(Vec2, f32)>,
     /// Metres of our own road left and right of the path, 0 off the map.
     pub width: Widths,
@@ -78,7 +85,10 @@ impl Streets {
                 own[c] = Some(right);
                 for (w, d) in width[c].iter_mut().zip([-right, right]) { *w = f64::max(*w, (s.half + d).into()); }
             }
-            (Segment { a: plane(s.a), b: plane(s.b), ..s }, own)
+            let segment = Segment { a: plane(s.a), b: plane(s.b), ..s };
+            let reach = Vec2::splat(segment.half + FAR);
+            let bounds = [segment.a.min(segment.b) - reach, segment.a.max(segment.b) + reach];
+            Street { segment, bounds, own }
         }).collect();
         Self { about, roads, islands: mapped.islands.into_iter().map(|(p, r)| (plane(p), r)).collect(), width }
     }
@@ -87,7 +97,10 @@ impl Streets {
     pub fn agrees(&self, other: &Self) -> bool {
         let same = |a: Vec2, b: Vec2| a.distance_squared(b) < 0.1 * 0.1;
         self.roads.len() == other.roads.len() && self.islands.len() == other.islands.len()
-            && self.roads.iter().zip(&other.roads).all(|((a, _), (b, _))| same(a.a, b.a) && same(a.b, b.b) && (a.half - b.half).abs() < 0.05)
+            && self.roads.iter().zip(&other.roads).all(|(a, b)| {
+                let (a, b) = (&a.segment, &b.segment);
+                same(a.a, b.a) && same(a.b, b.b) && (a.half - b.half).abs() < 0.05
+            })
     }
 
     /// Metres past the kerb at a place `off` metres to the right of `cell` of
@@ -100,11 +113,13 @@ impl Streets {
         let mut own = Near { d: laid.d + 3. * island, ..laid };
         let mut meet = [own; 8];
         let mut count = 1;
-        for (s, own_at) in &self.roads {
-            let reach = Vec2::splat(s.half + FAR);
-            if p.cmplt(s.a.min(s.b) - reach).any() || p.cmpgt(s.a.max(s.b) + reach).any() { continue; }
-            let near = s.near(p);
-            let middle = own_at[cell];
+        for street in &self.roads {
+            let [lo, hi] = street.bounds;
+            if (p.y < lo.y) | (p.y > hi.y) | (p.x < lo.x) | (p.x > hi.x) { continue; }
+            // Once the junction is full only our own road can still change.
+            let middle = street.own[cell];
+            if middle.is_none() && count == meet.len() { continue; }
+            let near = street.segment.near(p);
             if middle.is_some() { own.d = own.d.min(near.d); }
             // The other half of a road with a median starts past our kerb.
             let other = middle.is_none_or(|m| sure > 0. && m * off.signum() > off.abs() - lip);
@@ -171,11 +186,11 @@ mod tests {
         let deck = Segment { structure: true, ..road([0., 40.], [0., -40.], 4.) };
         let below = road([-60., 0.], [60., 0.], 3.);
         let map = streets(vec![deck, below]);
-        let own = |of: &[Option<f32>]| of.iter().any(Option::is_some);
-        assert_eq!(map.roads.iter().filter(|(_, of)| own(of)).count(), 1);
-        assert!(map.roads.iter().all(|(s, of)| own(of) || s.near(Vec2::ZERO).d > 10.));
+        let own = |s: &Street| s.own.iter().any(Option::is_some);
+        assert_eq!(map.roads.iter().filter(|s| own(s)).count(), 1);
+        assert!(map.roads.iter().all(|s| own(s) || s.segment.near(Vec2::ZERO).d > 10.));
         // Nor does a bridge over the street we are on.
         let map = streets(vec![Segment { structure: false, ..deck }, Segment { structure: true, ..below }]);
-        assert!(map.roads.len() == 1 && own(&map.roads[0].1));
+        assert!(map.roads.len() == 1 && own(&map.roads[0]));
     }
 }
