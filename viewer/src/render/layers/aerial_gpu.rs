@@ -18,7 +18,7 @@ use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze;
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
-use crate::render::renderer::{Painter, Pavement, Renderer, Target};
+use crate::render::renderer::{Painter, Pavement, Renderer};
 use crate::render::turn::Job;
 use crate::scenery::snap::{estimate, Clock, Edge, Field, Luma, Observation};
 use crate::scenery::{Source, TileId, TileKey, TileKind, TileState};
@@ -593,7 +593,6 @@ pub struct Aerial {
     /// The roof photo levels' blocks, their tiles, and when (wall clock, ms).
     composed: [Mosaic; 2],
     roof_uniform: orthophoto::Uniform,
-    target: Option<Target>,
     pool: Pool<TileKey, Entry>,
     /// Wall clock of the last road snap estimate, ms.
     snapped: f64,
@@ -620,7 +619,6 @@ impl Aerial {
             divider: None,
             composed: Default::default(),
             roof_uniform: orthophoto::Uniform::default(),
-            target: None,
             pool: Pool::new(POOL_BYTES - orthophoto::BYTES),
             snapped: f64::NEG_INFINITY,
             decoding: HashSet::new(),
@@ -847,13 +845,11 @@ impl SceneLayer for Aerial {
                 p.raise();
                 let p = Rc::new(RefCell::new(p));
                 r.add_painter(p.clone());
-                self.target = Some(r.target());
                 p
             })
             .clone();
         let mut p = painter.borrow_mut();
-        if self.target != Some(r.target()) {
-            self.target = Some(r.target());
+        if p.kit.target != r.target() {
             p.kit.target = r.target();
             [p.pipeline, p.map_pipeline, p.credit_pipeline] = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
             if p.raised.take().is_some() { p.raise(); }

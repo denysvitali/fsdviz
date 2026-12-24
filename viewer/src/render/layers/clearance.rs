@@ -548,7 +548,7 @@ mod gpu {
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::layers::env_gpu::{floats, Binding, Kit};
     use crate::render::layers::paint::{flat_pipeline, Dynamic};
-    use crate::render::renderer::{Painter, Renderer, Target};
+    use crate::render::renderer::{Painter, Renderer};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -629,7 +629,6 @@ mod gpu {
     #[derive(Default)]
     pub struct Clearance {
         painter: Option<Rc<RefCell<ParkPainter>>>,
-        target: Option<Target>,
         drawn: Option<DrawnKey>,
         uniform: ParkUniform,
     }
@@ -653,8 +652,7 @@ mod gpu {
                 })
                 .clone();
             let mut p = painter.borrow_mut();
-            if self.target != Some(r.target()) {
-                self.target = Some(r.target());
+            if p.kit.target != r.target() {
                 p.kit.target = r.target();
                 p.pipeline = ParkPainter::build(&p.kit, &p.module, &p.layout);
                 r.request_redraw();

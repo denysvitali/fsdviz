@@ -144,7 +144,7 @@ mod gpu {
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::layers::env_gpu::{floats, Binding, Kit};
     use crate::render::layers::paint::{flat_pipeline, Dynamic, FlatUniform};
-    use crate::render::renderer::{Painter, Renderer, Target};
+    use crate::render::renderer::{Painter, Renderer};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -236,7 +236,6 @@ mod gpu {
     #[derive(Default)]
     pub struct Ribbon {
         painter: Option<Rc<RefCell<RibbonPainter>>>,
-        target: Option<Target>,
         drawn: Option<(f64, bool)>,
         compared: Option<(f64, usize, usize)>,
         place: Option<([f32; 4], f32, bool)>,
@@ -272,8 +271,7 @@ mod gpu {
                 })
                 .clone();
             let mut p = painter.borrow_mut();
-            if self.target != Some(r.target()) {
-                self.target = Some(r.target());
+            if p.kit.target != r.target() {
                 p.kit.target = r.target();
                 p.pipeline = RibbonPainter::build(&p.kit, &p.module, &p.layout);
                 r.request_redraw();
