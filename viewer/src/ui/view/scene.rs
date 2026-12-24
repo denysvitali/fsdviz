@@ -506,6 +506,14 @@ impl Scene {
         self.update(f, drive, now, true)
     }
 
+    /// Run replay pre-roll only for the first model. A change of model
+    /// keeps the previous car visible and interactive until its replacement.
+    #[cfg(target_arch = "wasm32")]
+    pub fn prepare_opening(&mut self, f: &Frame, drive: &Drive, now: f64) -> bool {
+        if self.ego.borrow().is_some() { return false; }
+        self.update(f, drive, now, false)
+    }
+
     fn update(&mut self, f: &Frame, drive: &Drive, now: f64, present: bool) -> bool {
         let Ok(mut r) = self.renderer.try_borrow_mut() else { return false };
         r.set_moving(f.moving);
@@ -726,7 +734,7 @@ impl Scene {
             !status.loading_surface && !status.loading_traffic
         };
         if !present {
-            // Capture pre-roll needs the layer history and texture uploads,
+            // Pre-roll needs the layer history and texture uploads,
             // but no pixels. Flush queued writes to bound staging memory.
             r.prepare(now);
             r.gpu.queue.submit([]);

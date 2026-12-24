@@ -310,6 +310,7 @@ pub fn Player(
     }
     let ego_lamps = RwSignal::new(None);
     let mut polled = 0.0;
+    let mut preview_at = None;
     schedule(move |t| {
         let began = now();
         // Stop once the player is gone.
@@ -419,6 +420,15 @@ pub fn Player(
                     sc.enter_car(clock);
                 }
                 car_clock.set_value(clock);
+            }
+            // An empty scene can fill the GPU queue just before the first
+            // car textures arrive. Start the layers together and leave room
+            // for the car. Still show a preview on a slow connection.
+            if loading.get_untracked() && !playing && preview_at.is_none_or(|at| t < at)
+                && sc.prepare_opening(&frame, &d, t)
+            {
+                preview_at.get_or_insert_with(|| now() + 500.);
+                return;
             }
             car_clock.update_value(|clock| match clock {
                 Some(clock) => {
