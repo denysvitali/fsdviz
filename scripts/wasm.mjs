@@ -15,4 +15,4 @@ const wasm = build.trim().split("\n").map((line) => JSON.parse(line))
 if (!wasm) throw Error("Cargo produced no viewer WebAssembly");
 // Without --omit-default-module-path Vite would emit the module twice.
 run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", out, wasm);
-if (!capture) run("wasm-opt", "-Os", "--all-features", `${out}/fsd_viewer_bg.wasm`, "-o", `${out}/fsd_viewer_bg.wasm`);
+if (!capture) run("wasm-opt", "-O3", "--all-features", `${out}/fsd_viewer_bg.wasm`, "-o", `${out}/fsd_viewer_bg.wasm`);
