@@ -19,11 +19,17 @@ fn disk(area: &mut [u8], x: f64, z: f64, r: f64) {
     // far inside the edge and 240 as far outside.
     const RIM: f64 = 1.71;
     let half = |r: f64, dz2: f64| (r > 0. && r * r > dz2).then(|| (r * r - dz2).sqrt());
-    for j in (z - r - RIM).ceil().max(0.) as usize..=((z + r + RIM) as usize).min(HEIGHT - 1) {
+    let column = |x: f64| (x.ceil() as usize).min(WIDTH);
+    let left = (x - (r + RIM)) as usize;
+    let right = column(x + (r + RIM));
+    if left >= right { return; }
+    for j in (z - r - RIM).ceil() as usize..=((z + r + RIM) as usize).min(HEIGHT - 1) {
+        let row = &mut area[j * WIDTH..(j + 1) * WIDTH];
+        // Repeated sweeps of a lane often land entirely on pavement.
+        // Zero is final, so check the widest span before finding the rim.
+        if row[left..right] == [0; WIDTH][left..right] { continue; }
         let dz2 = (j as f64 - z).powi(2);
         let Some(outer) = half(r + RIM, dz2) else { continue };
-        let row = &mut area[j * WIDTH..(j + 1) * WIDTH];
-        let column = |x: f64| x.ceil().clamp(0., WIDTH as f64) as usize;
         let (lo, hi) = (column(x - outer), column(x + outer));
         let (from, to) = half(r - RIM, dz2).map_or((hi, hi), |inner| (column(x - inner), column(x + inner)));
         row[from..to].fill(0);
