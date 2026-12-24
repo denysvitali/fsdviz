@@ -204,9 +204,10 @@ struct Inputs {
     layers: crate::render::frame::Layers,
     quality: Quality,
     landscape: bool,
-    /// The map, the houses, the registration and the hills. The walls and the
-    /// laid road follow them, and they may arrive while paused.
-    around: [u64; 4],
+    /// The map, its sidewalks, the houses, the registration and the hills.
+    /// The walls and the laid road follow them, and they may arrive while
+    /// paused.
+    around: [u64; 5],
     hills: [[f32; 4]; 2],
 }
 
@@ -944,7 +945,7 @@ impl SceneLayer for Road {
         let image = f.log.raster.sample(f.time).is_some();
         let inputs = Inputs {
             time: f.time, records: f.records, layers: f.layers, quality: f.quality, landscape: env.landscape,
-            around: [r.street_map.revision(), r.built.version.into(), r.scenery.solutions(), r.hillside.steps], hills: r.lift.placement,
+            around: [r.street_map.revision(), r.street_map.town.version, r.built.version.into(), r.scenery.solutions(), r.hillside.steps], hills: r.lift.placement,
         };
         let mut changed = false;
         if self.inputs != Some(inputs) {
@@ -992,7 +993,9 @@ impl SceneLayer for Road {
                 // also affect the kerb beside the car through smoothing.
                 let until = crate::render::now_ms() + 8.;
                 let zebras = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).map_or(vec![], |g| r.street_map.zebras(&g));
-                let map = laid::Map { version: r.street_map.revision() << 32 | r.scenery.solutions(), zebras: &zebras };
+                let sides = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).and_then(|g| r.street_map.town.driven(&g));
+                let solved = r.scenery.solutions();
+                let map = laid::Map { version: r.street_map.revision() << 32 | solved, zebras: &zebras, known: r.street_map.town.version << 32 | solved, sides: &sides };
                 let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
                 while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
                     state = self.laid.0.step(f.log, pose, self.rules, true, &map);

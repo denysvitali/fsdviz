@@ -45,25 +45,28 @@ fn metres(level: f32) -> f32 {
     RIM as f32 * (1. - level * (2. / 255.))
 }
 
+/// The ids of the bands a stretch is drawn from, 0 for one still missing, and
+/// the sidewalks along it.
+type Made = (Vec<u32>, Vec<[f32; 2]>);
+
 /// What a band's stretch was last drawn from.
 #[derive(Clone)]
 struct Drawn {
     index: i64,
-    /// Its id and those of the bands that shape it.
-    of: Vec<u32>,
+    of: Made,
     id: u32,
     kerbs: [Vec<f64>; 2],
-    /// What lines them, from a band before this one to one after.
-    lined: [Vec<f32>; 2],
+    /// Their sidewalks, from a band before this one to one after.
+    walks: [Vec<f32>; 2],
     /// The first and last cell of its ground.
     cells: [[i32; 2]; 2],
 }
 
 #[derive(Clone)]
 pub struct Course {
-    /// Distance to the kerb in red as in street_map/seen.rs, what lines that
-    /// kerb (barriers/verge.rs `footing`) in green, paint in blue and the
-    /// distance to paved ground beside the road in alpha.
+    /// Distance to the kerb in red as in street_map/seen.rs, how much of a
+    /// sidewalk that kerb has in green, paint in blue and the distance to paved
+    /// ground beside the road in alpha.
     pub texels: Vec<u8>,
     /// Trees in rows along it.
     pub trunks: Vec<Trunk>,
@@ -171,22 +174,26 @@ impl Laid {
         }))
     }
 
-    /// What lines a band's kerbs and those of its neighbours, left and right.
-    fn lined(&self, index: i64) -> [Vec<f32>; 2] {
+    /// How much of a sidewalk the kerbs of a band and of its neighbours have,
+    /// left and right. It ends at a wall.
+    fn sidewalks(&self, index: i64) -> [Vec<f32>; 2] {
         const AROUND: i64 = 3;
         [0, 1].map(|side| {
             let line: Vec<Lip> = (index - AROUND..=index + AROUND).flat_map(|k| match self.band(k).and_then(|b| b.laid.as_ref()) {
                 Some(l) => l.lined.kerbs[side].clone(),
                 None => vec![Lip::default(); POINTS],
             }).collect();
-            footing(&line)[(AROUND as usize - 1) * POINTS..(AROUND as usize + 2) * POINTS].to_vec()
+            let foot = &footing(&line)[(AROUND as usize - 1) * POINTS..(AROUND as usize + 2) * POINTS];
+            foot.iter().enumerate().map(|(i, foot)| {
+                let at = (index - 1) as f64 * BAND + (i as f64 + 0.5) * (BAND / POINTS as f64);
+                self.walks.share(at, side) * (2.2 * foot - 0.1).clamp(0., 1.)
+            }).collect()
         })
     }
 
-    /// The ids of the bands a stretch is drawn from, 0 for one still missing.
-    fn made_of(&self, index: i64) -> Vec<u32> {
-        (self.ends[0].max(index - SHAPED)..=self.ends[1].min(index + SHAPED))
-            .map(|k| self.band(k).filter(|b| b.laid.is_some()).map_or(0, |b| b.id)).collect()
+    fn made_of(&self, index: i64) -> Made {
+        let bands = self.ends[0].max(index - SHAPED)..=self.ends[1].min(index + SHAPED);
+        (bands.map(|k| self.band(k).filter(|b| b.laid.is_some()).map_or(0, |b| b.id)).collect(), self.walks.around(index))
     }
 }
 
@@ -257,7 +264,7 @@ impl Course {
                 if laid.band(k).is_none_or(|b| b.laid.is_none()) { return false; }
                 let old = self.drawn.iter().find(|d| d.index == k);
                 let of = laid.made_of(k);
-                old.is_none_or(|d| d.of != of) && (!of.contains(&0) || near(k) && old.is_none())
+                old.is_none_or(|d| d.of != of) && (!of.0.contains(&0) || near(k) && old.is_none())
             }).collect();
             self.queue.sort_by_key(|&k| std::cmp::Reverse((!near(k), (k - now).abs())));
             let laid = || (now - BEHIND..=now + DRAWN).filter_map(|k| laid.band(k)?.laid.as_ref());
@@ -267,11 +274,11 @@ impl Course {
         while let Some(&k) = self.queue.last().filter(|&&k| !drew || near(k)) {
             self.queue.pop();
             let (Some(band), Some(kerbs)) = (laid.band(k), laid.kerbs(k)) else { continue };
-            let (of, lined) = (laid.made_of(k), laid.lined(k));
-            match self.drawn.iter_mut().find(|d| d.index == k && d.id == band.id && d.kerbs == kerbs && d.lined == lined) {
+            let (of, walks) = (laid.made_of(k), laid.sidewalks(k));
+            match self.drawn.iter_mut().find(|d| d.index == k && d.id == band.id && d.kerbs == kerbs && d.walks == walks) {
                 Some(same) => same.of = of,
                 None => {
-                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, lined, cells: [[0; 2]; 2] });
+                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, walks, cells: [[0; 2]; 2] });
                     drew = true;
                 }
             }
@@ -339,7 +346,7 @@ impl Course {
             p.off - (kerb[k] + (kerb[(k + 1).min(kerb.len() - 1)] - kerb[k]) * s.fract())
         };
         let foot = |p: &Place| {
-            let line = &drawn.lined[usize::from(p.right)];
+            let line = &drawn.walks[usize::from(p.right)];
             f64::from(line[(((p.at - start) / BAND + 1.) * POINTS as f64).clamp(0., line.len() as f64 - 1.) as usize])
         };
         let corners: Vec<[f64; 4]> = (0..grid[0] * grid[1]).map(|n| {

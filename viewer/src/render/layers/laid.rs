@@ -10,11 +10,13 @@ mod hatch;
 mod kerb;
 mod lined;
 pub mod trunks;
+mod walks;
 mod zebras;
 
 use self::court::{Beside, Court};
 use self::kerb::Widths;
 use self::lined::Lined;
+use self::walks::Walks;
 pub use self::zebras::Map;
 use self::zebras::{agree, Zebras, SAME};
 use super::lane_road;
@@ -31,6 +33,8 @@ use crate::analysis::signs::BICYCLE;
 use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::world::{Kind, Section, World, DRIVEN_HALF_WIDTH};
 use crate::log::model::Log;
+#[cfg(test)]
+use crate::render::layers::street_map::walks::Side;
 use std::rc::Rc;
 
 /// Metres of path per band. Its scan is taken halfway, so every line is
@@ -40,8 +44,9 @@ const BAND: f64 = 12.0;
 /// station in it has been seen from both sides.
 const HINDSIGHT: f64 = 14.0;
 /// Bands laid ahead of the car: all the road up to the haze, and what gives
-/// the last of it its shape. Behind it a seek lays what the camera can see.
-const AHEAD: i64 = course::DRAWN + course::SHAPED + 1;
+/// the last of it its shape and its sidewalks. Behind it a seek lays what the camera can see.
+const AHEAD: i64 = course::DRAWN + walks::SAY + 1;
+const _: () = assert!(walks::SAY >= course::SHAPED);
 const BEHIND: i64 = 20;
 /// Those with paint: past its fade.
 const PAINTED: std::ops::RangeInclusive<i64> = -4..=12;
@@ -498,6 +503,7 @@ pub struct Laid {
     history: LaneHistory,
     crossings: Crossings,
     zebras: Zebras,
+    walks: Walks,
     world: World,
     section: Option<Section>,
     rules: PaintRules,
@@ -582,7 +588,7 @@ impl Laid {
 
     #[cfg(test)]
     pub fn advance(&mut self, log: &Log, pose: &PoseSample, rules: PaintRules) -> Option<bool> {
-        self.step(log, pose, rules, true, &Map::NONE)
+        self.step(log, pose, rules, true, &Map { sides: &|_| Some([Side::Town; 2]), ..Map::NONE })
     }
 
     /// Works on the road around `pose`. The bands next to the car are laid
@@ -597,6 +603,7 @@ impl Laid {
             // A log that is still loading extends its last span.
             if self.span.is_none_or(|s| s.first != span.first) || self.rules != rules {
                 self.bands.clear();
+                self.walks = Walks::default();
             }
             (self.span, self.rules) = (Some(span), rules);
             self.version += 1;
@@ -605,7 +612,9 @@ impl Laid {
         self.ends = ends;
         let now = ((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]);
         if self.zebras.renew(map) { self.settled = None; }
-        if self.settled == Some(now) { return Some(false); }
+        let told = self.walks.ask(log, span, (now - BEHIND - walks::SAY).max(ends[0])..=(now + course::DRAWN + walks::SAY).min(ends[1]), map);
+        if self.settled == Some(now) && !told { return Some(false); }
+        let before = self.version;
         self.settled = None;
         self.zebras.find(log, span, now - BEHIND - 2..=now + AHEAD + 2, map);
         let wanted = |k: i64| (ends[0]..=ends[1]).contains(&k) && (now - BEHIND..=now + AHEAD).contains(&k);
@@ -667,6 +676,17 @@ impl Laid {
             self.bands.insert(self.bands.partition_point(|b| b.index < k), band);
         }
         ready &= self.lay_some(log, now, &order, &mut pieces, true);
+        if told || self.version != before {
+            let mut walks = std::mem::take(&mut self.walks);
+            // Bands behind the last one laid never come.
+            let kerbs = |k: i64| match self.band(k).and_then(|b| b.laid.as_ref()) {
+                Some(l) => Some(l.lined.foot),
+                None => (k < now - BEHIND).then_some([[0.5; walks::EACH]; 2]),
+            };
+            let changed = walks.settle(ends, kerbs);
+            self.version += u32::from(changed);
+            self.walks = walks;
+        }
         if ready && waiting == 0 && !self.bands.iter().any(|b| b.laid.as_ref().is_some_and(|l| l.pending_area.is_some())) {
             self.settled = Some(now);
         }

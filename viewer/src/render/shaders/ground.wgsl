@@ -117,14 +117,16 @@ struct Edge {
 
 // How far the edge at a point is one with a sidewalk, 0..1. Asked at the
 // kerb and not at the pixel, or the back of the sidewalk would be as ragged
-// as what is known of each. The map says which streets have them (land.rs).
-// They go on past dropped kerbs, and most kerbs give no returns, so only a
-// wall at the edge rules one out. In town a kerb the car measured protects a
-// footway, whatever the map makes of the street.
+// as what is known of each. A recording's own road knows for itself. Elsewhere
+// the map says which streets have them (land.rs). They go on past dropped
+// kerbs, and most kerbs give no returns, so only a wall at the edge rules one
+// out. In town a kerb the car measured protects a footway, whatever the map
+// makes of the street.
 fn walked(edge: Edge) -> f32 {
     let at = map_coords(edge.kerb + 0.9 * edge.outward);
     let town = map_at(cover, at).a;
-    if (town < 0.24) { return 0.0; }
+    let own = laid_walk(edge.kerb);
+    if (max(town - 0.24, own.x * own.y) <= 0.0) { return 0.0; }
     let ground = map_at(kinds, at);
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
@@ -132,7 +134,7 @@ fn walked(edge: Edge) -> f32 {
     let foot = footing(edge.kerb);
     let open = built * clamp(2.2 * foot - 0.1, 0.0, 1.0);
     let raised = smoothstep(0.25, 0.3, town) * smoothstep(0.6, 0.95, foot);
-    return edge.beside * max(open, raised);
+    return edge.beside * mix(max(open, raised), own.x * soft, own.y);
 }
 
 fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {

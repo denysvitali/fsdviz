@@ -19,6 +19,7 @@ impl SceneLayer for StreetDetails {
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
         let on = crate::render::quality::BROWSER_DETAIL && f.quality == Quality::Full && f.layers.has(Toggle::RealBuildings) && f.layers.render_mode().uses_map()
             && r.scenery_detail() != SceneryDetail::Off && r.parked.is_none();
+        r.scenery.details.coming = on;
         if !on {
             r.scenery.details.pending = false;
             // Keep the decoded tiles: slow frames can switch this briefly.
@@ -36,22 +37,24 @@ impl SceneLayer for StreetDetails {
             r.scenery.details.pending = true;
             return;
         }
+        // Only a recording knows its road, and only the map lays it.
+        let road = if r.display_mode.uses_map() && !f.live_edge { crate::scenery::course(&f.log.route, f.time) } else { vec![] };
         let mut details = std::mem::take(&mut r.scenery.details);
-        let old = (details.revision, details.pending);
+        let old = (details.revision, details.loaded, details.pending);
         // A paused phone can take hundreds of milliseconds per GPU
         // frame. Decode available layers together within a CPU budget.
         let until = crate::render::now_ms() + 8.;
         let busy = loop {
-            let more = self.loader.update(car, &mut details, |theme, id| {
+            let more = self.loader.update(car, &road, &mut details, |theme, id| {
                 let source = match theme {
                     Theme::Roads => Source::OvertureRoads,
                     Theme::Base => Source::OvertureBase,
                 };
                 r.scenery.optional(source, id)
             });
-            if !more || !r.scenery.snap().acquiring() || crate::render::now_ms() >= until { break more; }
+            if !more || f.playing && !r.scenery.snap().acquiring() || crate::render::now_ms() >= until { break more; }
         };
-        let changed = (details.revision, details.pending) != old;
+        let changed = (details.revision, details.loaded, details.pending) != old;
         r.scenery.details = details;
         if busy || changed { r.request_redraw(); }
     }

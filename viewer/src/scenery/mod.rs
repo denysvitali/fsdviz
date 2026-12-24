@@ -54,6 +54,24 @@ use crate::log::Log;
 pub use cache::{Bytes, CacheStats, Fetched, Limits, TileCache, TileKey, TileSource, TileState};
 pub use tile::{Google, Source, TileId, TileKind};
 
+/// How far along the road a recording is laid ahead and what lies beside it
+/// has a say in it, metres (render/layers/laid/walks.rs).
+pub const COURSE: f64 = 500.;
+
+/// Places a recording comes through within [`COURSE`] of now, dense enough
+/// that no tile lies between two. None ahead of a live car.
+pub fn course(route: &[Fix], time: f64) -> Vec<(f64, f64)> {
+    const STEP: f64 = 100.;
+    let Some(now) = route.get(route.partition_point(|f| f.time <= time).saturating_sub(1)) else { return vec![] };
+    let steps = (COURSE / STEP) as i32;
+    (-steps..=steps).filter_map(|k| {
+        let at = now.meters + f64::from(k) * STEP;
+        // The last one stands for the end of the drive.
+        let i = route.partition_point(|f| f.meters < at).min(route.len() - 1);
+        ((route[i].meters - at).abs() < STEP).then_some((route[i].lat, route[i].lon))
+    }).collect()
+}
+
 /// Frames without new records after which a file counts as loaded.
 const SETTLED: u32 = 30;
 

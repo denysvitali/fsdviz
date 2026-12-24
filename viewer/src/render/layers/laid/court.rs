@@ -427,7 +427,7 @@ pub(super) mod tests {
     }
 
     impl Scene<'_> {
-        fn log(&self) -> Log {
+        pub fn log(&self) -> Log {
             let mut log = drive();
             let poses: Vec<_> = log.poses.iter().map(|p| (p.time(), p.east())).collect();
             for (i, (time, scan)) in std::mem::take(&mut log.raster).iter().enumerate() {

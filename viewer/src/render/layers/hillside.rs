@@ -599,7 +599,7 @@ mod tests {
     /// The map as drawn from `frame`, on the same land.
     fn built(frame: &GeoFrame, plan: &Plan, height: impl Fn(f32, f32) -> f32, route: impl Fn((f64, f64)) -> Vec<Vec2>) -> (Site, (f64, f64)) {
         let mut map = StreetMap::default();
-        map.update(frame, |_| vec![], std::iter::once(plan), &Nearby::default(), || true);
+        map.update(frame, |_| vec![], street_map::loaded([plan]), &Nearby::default(), || true);
         let anchor = map.anchor().unwrap();
         let (e, n) = local_position(place().center(), anchor);
         let height = (0..WIDE * WIDE).map(|i| {

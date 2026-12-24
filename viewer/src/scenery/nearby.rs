@@ -1,5 +1,5 @@
-//! Fills [`Nearby`]: asks for the tiles around the car, decodes them one
-//! step per frame and hands renderers only what is near.
+//! Fills [`Nearby`]: asks for the tiles around the car and along its road,
+//! decodes them one step per frame and hands renderers only what is near.
 use super::details::{Details, Nearby, Road};
 use super::mvt::{base, ground, segments::{self, Borders}};
 use super::tile::{around, TileId};
@@ -27,6 +27,15 @@ impl Theme {
         match self {
             Theme::Roads => 14,
             Theme::Base => 13,
+        }
+    }
+
+    /// Its tiles are loaded this far to either side of the road ahead: what
+    /// people on foot use there, and the land beside it (street_map/town.rs).
+    pub const fn beside(self) -> f64 {
+        match self {
+            Theme::Roads => 300.,
+            Theme::Base => 65.,
         }
     }
 }
@@ -69,7 +78,7 @@ enum Data {
     Waiting,
     Decoding(Box<Decoder>),
     /// The whole tile in tile units, and the part near the anchor in metres.
-    Ready(Box<Details>, Option<Rc<Details>>),
+    Ready(Rc<Details>, Option<Rc<Details>>),
     Empty,
 }
 
@@ -85,27 +94,36 @@ pub struct Loader {
     anchor: Option<(f64, f64)>,
     /// Kept for the drive: a few dozen roads per tile.
     borders: Borders,
+    /// Those of which something is near.
+    shown: Vec<Rc<Details>>,
     /// A tile read again, now that its neighbours are known.
     again: Option<(TileId, Box<Decoder>)>,
 }
 
-fn wanted(lat: f64, lon: f64, radius: f64) -> Vec<(Theme, TileId)> {
-    let mut all: Vec<(usize, Theme, TileId)> = [Theme::Roads, Theme::Base].into_iter()
-        .flat_map(|t| around(lat, lon, radius, t.zoom(), 4).into_iter().enumerate().map(move |(i, id)| (i, t, id)))
-        .collect();
+/// Nearest first, then along the `road`.
+fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64) -> Vec<(Theme, TileId)> {
+    // Its radius bounds their number: tiles are smaller to the far north.
+    let near = |(lat, lon), radius, t: Theme| around(lat, lon, radius, t.zoom(), 16).into_iter().enumerate().map(move |(i, id)| (i, t, id));
+    let mut all: Vec<_> = [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near((lat, lon), REACH + DRIFT + more, t)).collect();
     all.sort_by_key(|t| t.0);
+    for &at in road {
+        for (i, t, id) in [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near(at, t.beside() + more, t)) {
+            if !all.iter().any(|a| (a.1, a.2) == (t, id)) { all.push((i, t, id)); }
+        }
+    }
     all.into_iter().map(|(_, theme, id)| (theme, id)).collect()
 }
 
 impl Loader {
-    /// One frame's work around (lat, lon). True while more is waiting.
-    pub fn update(&mut self, (lat, lon): (f64, f64), out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
-        let want = wanted(lat, lon, REACH + DRIFT);
-        let keep = wanted(lat, lon, REACH + DRIFT + KEEP);
-        let (mut changed, mut fresh) = (false, false);
+    /// One frame's work around (lat, lon) and the places the `road` goes
+    /// through. True while more is waiting.
+    pub fn update(&mut self, (lat, lon): (f64, f64), road: &[(f64, f64)], out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
+        let want = wanted((lat, lon), road, 0.);
+        let keep = wanted((lat, lon), road, KEEP);
+        let mut changed = false;
         self.slots.retain(|s| {
             let kept = keep.contains(&(s.theme, s.id));
-            fresh |= !kept && matches!(s.data, Data::Ready(..));
+            changed |= !kept && matches!(s.data, Data::Ready(..) | Data::Empty);
             kept
         });
         for &(theme, id) in &want {
@@ -124,7 +142,7 @@ impl Loader {
                 TileState::Ready(bytes) => {
                     s.data = Data::Decoding(Box::new(Decoder::new(bytes)));
                 }
-                TileState::Missing => s.data = Data::Empty,
+                TileState::Missing => (s.data, changed) = (Data::Empty, true),
                 TileState::Pending => pending += 1,
                 TileState::Failed => {}
             }
@@ -132,7 +150,7 @@ impl Loader {
         if let Some(s) = self.slots.iter_mut().find(|s| matches!(s.data, Data::Decoding(_))) {
             busy = true;
             if let Data::Decoding(d) = &mut s.data {
-                if d.step(s.theme, s.id, &mut self.borders) { s.data = Data::Ready(Box::new(std::mem::take(&mut d.out)), None); }
+                if d.step(s.theme, s.id, &mut self.borders) { s.data = Data::Ready(Rc::new(std::mem::take(&mut d.out)), None); }
             }
         }
 
@@ -146,7 +164,6 @@ impl Loader {
         for s in &mut self.slots {
             if let Data::Ready(all, near) = &mut s.data {
                 if moved || near.is_none() {
-                    fresh |= near.is_none();
                     *near = Some(Rc::new(cut(all, s.id, (lat, lon))));
                     changed = true;
                 }
@@ -155,8 +172,7 @@ impl Loader {
         out.pending = self.slots.iter().any(|s| {
             matches!(s.data, Data::Waiting | Data::Decoding(_)) && s.id == TileId::containing(lat, lon, s.theme.zoom())
         });
-        out.content += u64::from(fresh);
-        if changed || fresh || out.tiles.is_empty() { self.publish(out); }
+        if changed || out.tiles.is_empty() { self.publish(out); }
         busy
     }
 
@@ -168,7 +184,7 @@ impl Loader {
             let (id, decoder) = self.again.take().unwrap();
             if let Some(s) = self.slots.iter_mut().find(|s| ready(s, id)) {
                 let same = matches!(&s.data, Data::Ready(old, _) if old.roads == decoder.out.roads);
-                if !same { s.data = Data::Ready(Box::new(decoder.out), None); }
+                if !same { s.data = Data::Ready(Rc::new(decoder.out), None); }
             }
         } else if let Some(id) = self.borders.outdated.pop() {
             self.borders.outdated.retain(|t| *t != id);
@@ -183,15 +199,32 @@ impl Loader {
         self.again.is_some() || !self.borders.outdated.is_empty()
     }
 
-    fn publish(&self, out: &mut Nearby) {
-        let empty = out.tiles.is_empty();
-        out.tiles.clear();
-        out.tiles.extend(self.slots.iter().filter_map(|s| match &s.data {
-            Data::Ready(_, Some(near)) => Some((s.id, near.clone())),
+    fn publish(&mut self, out: &mut Nearby) {
+        let whole: Vec<_> = self.slots.iter().filter_map(|s| match &s.data {
+            Data::Ready(all, _) => Some((s.theme, s.id, Some(all.clone()))),
+            Data::Empty => Some((s.theme, s.id, None)),
             _ => None,
-        }));
-        if !(empty && out.tiles.is_empty()) { out.revision += 1; }
+        }).collect();
+        let of = |(theme, id, all): &(Theme, TileId, Option<Rc<Details>>)| (*theme, *id, all.as_ref().map(Rc::as_ptr));
+        out.loaded += u64::from(!whole.iter().map(of).eq(out.whole.iter().map(of)));
+        out.whole = whole;
+        let old = (std::mem::take(&mut self.shown), std::mem::take(&mut out.tiles));
+        // Far along the road nothing of a tile is near.
+        for s in &self.slots {
+            if let Data::Ready(all, Some(near)) = &s.data {
+                if near.is_empty() { continue; }
+                self.shown.push(all.clone());
+                out.tiles.push((s.id, near.clone()));
+            }
+        }
+        out.content += u64::from(!same(old.0.iter(), self.shown.iter()));
+        out.revision += u64::from(!same(old.1.iter().map(|t| &t.1), out.tiles.iter().map(|t| &t.1)));
     }
+}
+
+/// Whether both hold the same tiles. Their order changes on the way.
+fn same<'a>(a: impl ExactSizeIterator<Item = &'a Rc<Details>>, b: impl ExactSizeIterator<Item = &'a Rc<Details>> + Clone) -> bool {
+    a.len() == b.len() && a.into_iter().all(|a| b.clone().any(|b| Rc::ptr_eq(a, b)))
 }
 
 /// The square around the car, in tile units.
@@ -292,7 +325,7 @@ mod tests {
     fn real_tiles_fill_the_surroundings_a_step_per_frame() {
         let (mut loader, mut near) = (Loader::default(), Nearby::default());
         let car = at(47.0457, 8.309);
-        let frames = (1..20).find(|_| !loader.update(car, &mut near, answer)).unwrap();
+        let frames = (1..20).find(|_| !loader.update(car, &[], &mut near, answer)).unwrap();
         assert!((5..12).contains(&frames), "{frames}");
         assert_eq!(near.tiles.len(), 2);
         let sum = |f: fn(&Details) -> usize| near.tiles.iter().map(|(_, d)| f(d)).sum::<usize>();
@@ -309,11 +342,24 @@ mod tests {
             }
         }
         let revision = near.revision;
-        assert!(!loader.update(car, &mut near, answer));
+        assert!(!loader.update(car, &[], &mut near, answer));
         assert_eq!(near.revision, revision, "a parked car changes nothing");
         // Far away both are dropped, and consumers hear of it.
-        loader.update(at(46.0, 7.0), &mut near, |_, _| TileState::Pending);
+        loader.update(at(46.0, 7.0), &[], &mut near, |_, _| TileState::Pending);
         assert!(near.tiles.is_empty() && near.revision != revision);
+    }
+
+    #[test]
+    fn a_tile_far_along_the_road_counts_as_loaded() {
+        let (mut loader, mut near) = (Loader::default(), Nearby::default());
+        let (car, road) = (at(47.0457, 8.28), [at(47.0457, 8.309)]);
+        assert!((0..20).any(|_| !loader.update(car, &road, &mut near, answer)));
+        assert_eq!(near.whole.iter().filter(|w| w.2.is_some()).count(), 2);
+        // Nothing of it is near.
+        assert!(near.tiles.is_empty() && near.revision == 0 && near.loaded > 0);
+        let loaded = near.loaded;
+        assert!(!loader.update(car, &road, &mut near, answer));
+        assert_eq!(near.loaded, loaded);
     }
 
     #[test]
@@ -338,7 +384,7 @@ mod tests {
                     (Theme::Roads, Some(0 | 1), 5759) => TileState::Pending,
                     _ => TileState::Missing,
                 };
-                assert!((0..30).any(|_| !loader.update(car, &mut near, answer)));
+                assert!((0..30).any(|_| !loader.update(car, &[], &mut near, answer)));
                 covered(&near)
             };
             // Most of it is covered, and nothing tells where.
@@ -353,9 +399,9 @@ mod tests {
     fn the_map_waits_only_for_its_own_detail_tiles() {
         let (mut loader, mut near) = (Loader::default(), Nearby::default());
         let car = at(47.366, 8.534);
-        loader.update(car, &mut near, |_, _| TileState::Pending);
+        loader.update(car, &[], &mut near, |_, _| TileState::Pending);
         assert!(near.pending);
-        loader.update(car, &mut near, |theme, id| {
+        loader.update(car, &[], &mut near, |theme, id| {
             if id == TileId::containing(car.0, car.1, theme.zoom()) { TileState::Missing } else { TileState::Pending }
         });
         assert!(!near.pending);
@@ -366,7 +412,7 @@ mod tests {
         let mut asked = vec![];
         // A corner shared by four tiles of either theme.
         let corner = TileId { z: 13, x: 4285, y: 2879 }.lat_lon(0., 0.);
-        Loader::default().update(corner, &mut Nearby::default(), |theme, id| {
+        Loader::default().update(corner, &[], &mut Nearby::default(), |theme, id| {
             asked.push((theme, id));
             TileState::Pending
         });

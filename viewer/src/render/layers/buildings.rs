@@ -22,7 +22,7 @@ use crate::render::haze::{nearness, Source};
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
 use crate::render::renderer::{Pavement, Renderer};
 use crate::render::turn::Job;
-use crate::scenery::{section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
+use crate::scenery::{course, nearby::Theme, section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
 use crate::ui::layers::DisplayMode;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -348,8 +348,8 @@ struct Signature {
     quality: Quality,
     live: bool,
     generation: u64,
-    /// `Nearby::revision`.
-    details: u64,
+    /// `Nearby::revision` and `loaded`.
+    details: [u64; 2],
     alignment: Nudge,
     aerial: bool,
     mode: DisplayMode,
@@ -539,7 +539,7 @@ impl SceneLayer for RealBuildings {
             quality: f.quality,
             live: r.live.is_some(),
             generation: r.scenery.generation(),
-            details: r.scenery.details.revision,
+            details: [r.scenery.details.revision, r.scenery.details.loaded],
             alignment,
             aerial: f.layers.photos(),
             pending: r.scenery.details.pending,
@@ -583,8 +583,18 @@ impl SceneLayer for RealBuildings {
 
         // Tiles: ask for every wanted one each frame, nearest first.
         let (lat, lon) = geo.car();
-        let wanted = tile::around(lat, lon, detail.radius(), ZOOM, MAX_TILES);
-        let keep = tile::around(lat, lon, detail.radius() + HYSTERESIS, ZOOM, MAX_TILES);
+        // The land beside the road of a recording tells its sidewalks, long
+        // before it is drawn.
+        let road = if r.display_mode.uses_map() && !f.live_edge { course(&f.log.route, f.time) } else { vec![] };
+        let along = |radius: f64, more: f64| {
+            let mut all = tile::around(lat, lon, radius + more, ZOOM, MAX_TILES);
+            for id in road.iter().flat_map(|p| tile::around(p.0, p.1, Theme::Base.beside() + more, ZOOM, MAX_TILES)) {
+                if !all.contains(&id) { all.push(id); }
+            }
+            all
+        };
+        let wanted = along(detail.radius(), 0.);
+        let keep = along(detail.radius(), HYSTERESIS);
         let residency = &mut self.residency;
         self.tiles.retain(|t| {
             let kept = keep.contains(&t.id);
@@ -687,8 +697,9 @@ impl SceneLayer for RealBuildings {
             let until = crate::render::now_ms() + 10.;
             loop {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
-                    Data::Planned(plan) => Some(&**plan),
-                    _ => None,
+                    Data::Planned(plan) => Some((t.id, Some(&**plan))),
+                    Data::Empty => Some((t.id, None)),
+                    Data::Waiting | Data::Decoding => None,
                 }), &r.scenery.details, || signature.acquiring || r.turn.may(Job::Map, f.playing));
                 if !pending || !signature.acquiring || crate::render::now_ms() >= until {
                     self.busy |= pending;

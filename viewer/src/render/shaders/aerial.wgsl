@@ -388,14 +388,18 @@ fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
 }
 
 // What people on foot find at a place on the road edge: 1 is a raised kerb,
-// 0 a wall and a half open or unknown. Along the kerb of a laid road that is
-// settled for good (laid/lined.rs). Elsewhere it is what the car remembers.
+// 0 a wall and a half open or unknown, as the car remembers it.
 fn footing(at: vec2f) -> f32 {
     let scan = measured_edge(at);
-    let known = mix(0.5, scan.foot, scan.sure);
-    if (aerial.pavement.x < 1.5) { return known; }
+    return mix(0.5, scan.foot, scan.sure);
+}
+
+// How much of a sidewalk the kerb of a laid road has there, settled for good
+// (laid/walks.rs), and how far a place on the road edge is on that kerb.
+fn laid_walk(at: vec2f) -> vec2f {
+    if (aerial.pavement.x < 1.5) { return vec2f(0.0); }
     let laid = observed(at);
-    return mix(laid.g, known, smoothstep(2.5, 3.5, abs(4.0 - 8.0 * laid.r)));
+    return vec2f(laid.g, 1.0 - smoothstep(2.5, 3.5, abs(4.0 - 8.0 * laid.r)));
 }
 
 fn observed(world: vec2f) -> vec4f {

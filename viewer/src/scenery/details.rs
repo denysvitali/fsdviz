@@ -5,6 +5,7 @@
 //! Coordinates are east/north metres from the tile's centre: place them
 //! with `geo.enu_to_scene(tile.center())`, like the buildings.
 use super::mvt::ground::Areas;
+use super::nearby::Theme;
 use super::TileId;
 use std::rc::Rc;
 
@@ -71,10 +72,23 @@ pub struct Details {
     pub land: Areas,
 }
 
+impl Details {
+    pub fn is_empty(&self) -> bool {
+        self.trees.is_empty() && self.lamps.is_empty() && self.crossings.is_empty() && self.barriers.is_empty() && self.roads.is_empty() && self.land.patches.is_empty()
+    }
+}
+
 /// Decoded tiles near the car, nearest first. `revision` changes with them.
 #[derive(Default)]
 pub struct Nearby {
     pub tiles: Vec<(TileId, Rc<Details>)>,
+    /// Every loaded tile whole, in tile units, also far along the road. None
+    /// where there is no data.
+    pub whole: Vec<(Theme, TileId, Option<Rc<Details>>)>,
+    /// Changes with `whole`.
+    pub loaded: u64,
+    /// Whether `whole` will hold what is still missing.
+    pub coming: bool,
     pub revision: u64,
     /// Changes with what is loaded, but not when the same tiles are cut
     /// anew about the car.

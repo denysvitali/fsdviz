@@ -1,6 +1,7 @@
 //! Draws the next map around a new anchor, one part per frame: a whole
 //! map takes several frames' time and the car needs one every 48 m.
-use super::walks::{Footways, Piece, Town, REACH};
+use super::town::Town;
+use super::walks::{pieces, Piece};
 use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, Grid, MAX_WORK, Nearby, Plan, SIZE, Source, TileId, Vec2, Vec3, Vec3Swizzles};
 use crate::analysis::route::{geographic, local_position};
 use crate::render::layers::underpass::{Cuts, Decks};
@@ -15,7 +16,6 @@ enum Part {
     Roads,
     Lanes(usize),
     Ends,
-    Footways,
     /// Past this many of them.
     Streets(usize),
     Walks(usize),
@@ -42,7 +42,6 @@ pub(super) struct Redraw {
     overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
-    footways: Footways,
     walks: Vec<Piece>,
     part: Part,
 }
@@ -78,14 +77,13 @@ impl Redraw {
             route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
             highways: vec![],
             roads: None,
-            footways: Footways::default(),
             walks: vec![],
             part: Part::Built(0),
         }
     }
 
     /// Draws one part. True when the map is complete.
-    pub fn step<'a>(&mut self, geo: &GeoFrame, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) -> bool {
+    pub fn step<'a>(&mut self, geo: &GeoFrame, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby, town: &Town) -> bool {
         // Independent of the car and of the correction in use.
         let to_map = geo.enu_to_scene(self.anchor).inverse();
         let model = |tile: TileId| to_map * geo.enu_to_scene(tile.center());
@@ -132,24 +130,19 @@ impl Redraw {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
                     self.painter.land.street_ends(grid, &roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
-                Part::Footways
-            }
-            Part::Footways => {
-                self.footways = Footways::new(self.anchor, grid.span() * 0.5 + REACH, details);
                 Part::Streets(0)
             }
             Part::Streets(done) => {
                 // Places looked up per frame.
                 const PLACES: usize = 1000;
                 let (tiles, walks) = (&self.networks, &mut self.walks);
-                let networks = || tiles.iter().map(|t| (t.id, &t.network.ways[..]));
-                let town = Town::new(self.anchor, grid.span() * 0.5 + REACH, plans, details, &self.footways, networks());
+                let town = town.about(self.anchor);
                 let mut places = 0;
-                let ways = networks().flat_map(|(id, ways)| ways.iter().map(move |w| (id, w)));
+                let ways = tiles.iter().flat_map(|t| t.network.ways.iter().map(move |w| (t.id, w)));
                 let next = ways.enumerate().skip(done).find_map(|(i, (id, way))| {
                     let m = model(id);
                     if places > PLACES { return Some(i); }
-                    places += town.pieces(grid, way, |p| point(&m, p), walks);
+                    places += pieces(&town, grid, way, |p| point(&m, p), walks);
                     None
                 });
                 next.map_or(Part::Walks(0), Part::Streets)

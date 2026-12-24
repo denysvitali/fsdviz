@@ -9,6 +9,7 @@ pub mod raster;
 pub mod seen;
 pub mod strokes;
 pub mod tiles;
+pub mod town;
 pub mod walks;
 
 use super::bridges::{Overhead, ALONGSIDE};
@@ -16,7 +17,7 @@ use super::buildings_mesh::Plan;
 use crate::analysis::crossings::Zebra;
 use crate::analysis::geo::GeoFrame;
 use crate::scenery::details::{Class, Nearby};
-use crate::scenery::TileId;
+use crate::scenery::{tile::around, TileId};
 use glam::{Vec2, Vec3, Vec3Swizzles};
 
 pub const SIZE: usize = 512;
@@ -40,6 +41,8 @@ const NEAR: Grid = Grid { step: STEP, pitch: walks::PITCH, leash: 48. };
 const FAR: Grid = Grid { step: 2., pitch: 12., leash: 130. };
 /// The haze is complete there (haze.rs).
 const FAR_REACH: f32 = crate::render::haze::HAZE_END as f32;
+/// Metres past that before a tile is let go, or it would come and go.
+const HELD: f64 = 120.;
 const _: () = assert!(FAR.leash + FAR_REACH < 0.96 * 0.5 * SIZE as f32 * FAR.step);
 
 impl Grid {
@@ -144,6 +147,8 @@ pub struct StreetMap {
     pub far: Level,
     /// The networks of the near map.
     tiles: Vec<tiles::Tile>,
+    /// What the sidewalks of both maps and of our own road go by.
+    pub town: town::Town,
     /// Bridges above our road, which are not part of this map.
     pub overhead: std::rc::Rc<Overhead>,
 }
@@ -188,14 +193,22 @@ impl StreetMap {
         for level in [&mut self.near, &mut self.far] {
             (level.anchor, level.redraw) = (None, None);
         }
+        self.town = town::Town::default();
     }
 
     /// Tile geometry is immutable and survives a building detail upgrade.
     /// Redraw only on tile changes or when we leave the middle of a map.
     /// `route` is the driven path in the scene, up to so many metres each
-    /// way. True while a next map is being drawn: call again next frame.
-    /// `turn` puts a part off.
-    pub fn update<'a>(&mut self, geo: &GeoFrame, route: impl Fn(f32) -> Vec<[f32; 2]>, features: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby, turn: impl FnOnce() -> bool) -> bool {
+    /// way. A tile that loaded without a plan has nothing on the map. True
+    /// while a next map is being drawn: call again next frame. `turn` puts a
+    /// part off.
+    pub fn update<'a>(&mut self, geo: &GeoFrame, route: impl Fn(f32) -> Vec<[f32; 2]>, loaded: impl Iterator<Item = (TileId, Option<&'a Plan>)> + Clone, details: &Nearby, turn: impl FnOnce() -> bool) -> bool {
+        self.town.learn(loaded.clone(), details);
+        // Those far along the road come in time.
+        let (lat, lon) = geo.car();
+        let [near, held] = [0., HELD].map(|more| around(lat, lon, f64::from(FAR_REACH) + more, 14, 16));
+        let old = self.near.source.tiles.clone();
+        let features = loaded.filter_map(|(_, plan)| plan).filter(move |p| near.contains(&p.tile) || held.contains(&p.tile) && old.contains(&p.tile));
         let mut tiles: Vec<_> = features.clone().map(|p| p.tile).collect();
         tiles.sort_unstable();
         // Not one from before the first tile came, nor of another place.
@@ -224,7 +237,7 @@ impl StreetMap {
             let whole = grid.step == NEAR.step && !near;
             if !whole && !turn() { return true; }
             while let Some(mut next) = level.redraw.take() {
-                if next.step(geo, features.clone(), details) {
+                if next.step(geo, features.clone(), details, &self.town) {
                     if grid.step == NEAR.step { self.tiles = next.networks; }
                     *level = Level { anchor: Some(next.anchor), source: next.source, pixels: next.pixels, islands: next.islands, land: next.painter.land, redraw: None, revision: level.revision + 1 };
                     break;
@@ -251,6 +264,12 @@ impl StreetMap {
     pub fn beyond(&self, geo: &GeoFrame) -> [[f32; 4]; 2] {
         self.far.placement(FAR, geo)
     }
+}
+
+/// What [`StreetMap::update`] takes.
+#[cfg(test)]
+pub fn loaded<'a>(plans: impl IntoIterator<Item = &'a Plan>) -> impl Iterator<Item = (TileId, Option<&'a Plan>)> + Clone {
+    plans.into_iter().map(|p| (p.tile, Some(p))).collect::<Vec<_>>().into_iter()
 }
 
 #[cfg(test)]
@@ -281,7 +300,7 @@ mod tests {
             };
             let mut plan = Plan::new(id, &Default::default());
             (plan.roads, plan.land) = (lines, land);
-            let tiles = std::iter::once(&plan);
+            let tiles = loaded([&plan]);
             let details = Nearby::default();
             let mut field = StreetMap::default();
             field.update(&geo, |_| vec![], tiles.clone(), &details, || true);
@@ -312,9 +331,11 @@ mod tests {
         use crate::analysis::pose::{pose_at, Poses};
         use crate::analysis::route::{add_fix, geographic};
         let id = TileId::containing(0.82, 0.3, 14);
+        // We stop at the border of the next one.
+        let border = id.width_m() as f32 / 2.;
         let mut route = vec![];
         for i in 0..=300 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
+            let (lat, lon) = geographic(id.center(), f64::from(i) - 300. + f64::from(border), 0.);
             add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
         }
         let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
@@ -323,23 +344,22 @@ mod tests {
             plan.roads = vec![network::tests::road(Class::Residential, false, line)];
             plan
         };
-        let side = id.width_m() as f32;
-        let plans = [plan(id, &[[-90., 9.], [90., 30.]]), plan(TileId { x: id.x + 1, ..id }, &[[-60. - side, -50.], [60. - side, -50.]])];
+        let plans = [plan(id, &[[border - 90., 9.], [border + 90., 30.]]), plan(TileId { x: id.x + 1, ..id }, &[[-60. - border, -50.], [60. - border, -50.]])];
         let details = Nearby::default();
         let mut paused = StreetMap::default();
-        paused.update(&geo, |_| vec![], plans[..0].iter(), &details, || true);
+        paused.update(&geo, |_| vec![], loaded(&plans[..0]), &details, || true);
         assert_eq!((paused.revision(), paused.networks().count()), (1, 0));
-        paused.update(&geo, |_| vec![], plans[..1].iter(), &details, || true);
+        paused.update(&geo, |_| vec![], loaded(&plans[..1]), &details, || true);
         assert_eq!((paused.revision(), paused.networks().count()), (2, 1), "the first tile shows at once");
         let mut frames = 0;
-        while paused.update(&geo, |_| vec![], plans.iter(), &details, || true) {
+        while paused.update(&geo, |_| vec![], loaded(&plans), &details, || true) {
             // The paint shown belongs to the map shown.
             assert_eq!(paused.networks().count() as u64, paused.revision() - 1);
             frames += 1;
             assert!(frames < 80);
         }
         let mut whole = StreetMap::default();
-        whole.update(&geo, |_| vec![], plans.iter(), &details, || true);
+        whole.update(&geo, |_| vec![], loaded(&plans), &details, || true);
         assert_eq!((paused.revision(), paused.networks().count()), (3, 2));
         assert!(paused.near.pixels == whole.near.pixels && paused.near.land.cover == whole.near.land.cover);
     }
@@ -360,19 +380,19 @@ mod tests {
         plan.roads = vec![network::tests::road(crate::scenery::details::Class::Residential, false, &[[-90., 9.], [90., 30.]])];
         let details = Nearby::default();
         let mut moving = StreetMap::default();
-        moving.update(&at(30.), |_| vec![], std::iter::once(&plan), &details, || true);
+        moving.update(&at(30.), |_| vec![], loaded([&plan]), &details, || true);
         assert!(moving.revision() == 1 && !moving.redrawing(), "the first map is whole");
-        while moving.update(&at(30.), |_| vec![], std::iter::once(&plan), &details, || true) {}
+        while moving.update(&at(30.), |_| vec![], loaded([&plan]), &details, || true) {}
         let (before, geo) = (moving.placement(&at(36.)), at(36.));
         let mut frames = 1;
-        while moving.update(&geo, |_| vec![], std::iter::once(&plan), &details, || true) && moving.redrawing() {
+        while moving.update(&geo, |_| vec![], loaded([&plan]), &details, || true) && moving.redrawing() {
             // The old map stays until the new one is complete.
             assert!(moving.revision() == 1 && moving.placement(&geo) == before);
             frames += 1;
         }
         assert!((4..20).contains(&frames) && moving.revision() == 2, "{frames}");
         let mut whole = StreetMap::default();
-        whole.update(&geo, |_| vec![], std::iter::once(&plan), &details, || true);
+        whole.update(&geo, |_| vec![], loaded([&plan]), &details, || true);
         assert!(moving.near.pixels == whole.near.pixels && moving.near.land.cover == whole.near.land.cover);
     }
 
@@ -403,7 +423,7 @@ mod tests {
         plan.land.track(vec![[-90., 20.], [90., 20.]], 1.435, true, 1.);
         let details = Nearby { tiles: vec![(id, std::rc::Rc::new(Details { land: again, ..Default::default() }))], revision: 1, ..Default::default() };
         let mut field = StreetMap::default();
-        field.update(&geo, |_| vec![], std::iter::once(&plan), &details, || true);
+        field.update(&geo, |_| vec![], loaded([&plan]), &details, || true);
         let green = |north| {
             let (lat, lon) = geographic(id.center(), 10., north);
             let p = geo.to_scene(lat, lon);
@@ -453,7 +473,7 @@ mod tests {
         };
         let mut details = Nearby { revision: 1, ..Default::default() };
         let mut map = StreetMap::default();
-        let settle = |map: &mut StreetMap, geo: &GeoFrame, details: &Nearby| while map.update(geo, |_| vec![], std::iter::once(&plan), details, || true) {};
+        let settle = |map: &mut StreetMap, geo: &GeoFrame, details: &Nearby| while map.update(geo, |_| vec![], loaded([&plan]), details, || true) {};
         settle(&mut map, &at(30.), &details);
         assert_eq!([map.near.revision, map.far.revision], [1; 2]);
         let geo = at(30.);
@@ -507,7 +527,7 @@ mod tests {
         for frame in 0..90 {
             // Something new every few frames, sooner than a map is drawn.
             if frame % 7 == 0 { details.revision += 1; details.content += 1; }
-            map.update(&geo, |_| vec![], std::iter::once(&plan), &details, || true);
+            map.update(&geo, |_| vec![], loaded([&plan]), &details, || true);
             done.push((map.near.revision, map.far.revision));
         }
         assert_eq!(done[0], (1, 0));

@@ -7,6 +7,7 @@ use crate::analysis::crossings::{Stripe, Zebra};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample};
 use crate::analysis::route::Pose;
 use crate::log::model::Log;
+use crate::render::layers::street_map::walks::Side;
 
 /// A seen crossing this close along the road is the mapped one, metres.
 pub(super) const SAME: f64 = 9.0;
@@ -24,10 +25,14 @@ pub struct Map<'a> {
     pub version: u64,
     /// The zebras around a pose of the recording, in its scene.
     pub zebras: &'a dyn Fn(&PoseSample) -> Vec<Zebra>,
+    /// Changes when `sides` can tell more.
+    pub known: u64,
+    /// The sides of the street it drove along at a pose, None until known.
+    pub sides: &'a dyn Fn(&PoseSample) -> Option<[Side; 2]>,
 }
 
 impl Map<'_> {
-    pub const NONE: Map<'static> = Map { version: 0, zebras: &|_| vec![] };
+    pub const NONE: Map<'static> = Map { version: 0, zebras: &|_| vec![], known: 0, sides: &|_| None };
 }
 
 /// The zebras on our road by the band they lie in, in the pose plane. Each
@@ -132,7 +137,7 @@ mod tests {
         }).collect();
         let mut laid = Laid::default();
         // Tiles arrive once the road is laid.
-        for map in [Map::NONE, Map { version: 1, zebras: &place }] {
+        for map in [Map::NONE, Map { version: 1, zebras: &place, ..Map::NONE }] {
             while laid.step(log, &pose, PaintRules::default(), true, &map) == Some(true) {}
         }
         let (origin, strokes, [bars, _]) = laid.paint(&pose).unwrap();
