@@ -6,7 +6,7 @@
 use super::clearance::{Contour, FADE_KMH};
 use super::pose::{crosses_pose_gap, interpolate, relative, PoseSample};
 use super::route::route_index;
-use super::track_motion::project;
+use super::track_motion::Projection;
 use super::traffic_body::{add_reconstruction, model_box, shape, Body, Source};
 use super::velocity::velocity;
 use crate::log::{Log, Track};
@@ -106,11 +106,11 @@ fn history(log: &Log, time: f64, now: &PoseSample, last: usize, end: usize, sear
         if slot == bucket { continue; }
         slot = bucket;
         let Some(from) = interpolate(&log.poses, at) else { break };
-        let transform = relative(Some(&from), Some(now));
+        let transform = Projection::from(relative(Some(&from), Some(now)));
         let mut active = None;
         let newer = later.len();
         for t in log.tracks.items(i) {
-            let (x, y, yaw) = project(t, transform);
+            let (x, y, yaw) = transform.project(t);
             let radius = search.reach + f64::from(t.length.min(20.)) * 0.5;
             if (x - 1.45).abs() >= radius || y.abs() >= radius { continue; }
             if !((x - 1.45).hypot(y) < radius

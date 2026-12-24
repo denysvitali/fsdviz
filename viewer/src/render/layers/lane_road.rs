@@ -359,14 +359,19 @@ pub fn aprons(
         let weight = (f64::from(185 - least) / 35.).min(1.);
         // Rounded falloff, accumulated across a row of parked cars.
         // A lone observation must not draw a rectangular island.
+        let from = (u - rx) as usize;
+        let end = ((u + rx) as usize).min(WIDTH - 1);
         for j in (v - ry) as usize..=((v + ry) as usize).min(HEIGHT - 1) {
-            for i in (u - rx) as usize..=((u + rx) as usize).min(WIDTH - 1) {
-                let (x, z) = (i as f64 - u, j as f64 - v);
-                let along = ((z * b - x * a).abs() - half).max(0.);
-                let d2 = (x * b + z * a).powi(2) + along * along;
+            let row = &mut apron[j * WIDTH..(j + 1) * WIDTH];
+            let z = j as f64 - v;
+            let (za, zb) = (z * a, z * b);
+            for (i, pixel) in row[from..=end].iter_mut().enumerate() {
+                if *pixel == 255 { continue; }
+                let x = (from + i) as f64 - u;
+                let along = ((zb - x * a).abs() - half).max(0.);
+                let d2 = (x * b + za).powi(2) + along * along;
                 if d2 >= outer * outer { continue; }
                 let f = ((outer - d2.sqrt()) / (outer - radius)).min(1.);
-                let pixel = &mut apron[j * WIDTH + i];
                 *pixel = pixel.saturating_add((255. * weight * f * f * (3. - 2. * f)) as u8);
             }
         }

@@ -964,7 +964,13 @@ impl SceneLayer for Road {
             self.waited = renewed && f.playing && !self.waited;
             let busy = analysis.encoded || self.waited;
             let section = infer.and(self.section.as_ref());
-            if analysis.encoded || renewed { r.turn.take(); }
+            if analysis.encoded || renewed {
+                r.turn.take();
+            } else if f.playing && !f.live_edge {
+                if let Some(shown) = section {
+                    self.world.prepare(f.log, f.time, shown);
+                }
+            }
             self.barriers.update(r, f, section);
             if let Some(s) = section.filter(|_| has(Toggle::Contours)) {
                 let key = (s.revision, env.landscape);

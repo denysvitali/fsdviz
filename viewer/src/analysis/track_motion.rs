@@ -37,11 +37,24 @@ impl<'a> Unique<'a> {
     }
 }
 
-/// UISV positions are forward/left. Track yaw is clockwise, the opposite
-/// of the pose rotation used to align road samples.
-pub(super) fn project(t: &Track, r: Relative) -> (f64, f64, f64) {
-    let (x, y) = (t.x as f64, t.y as f64);
-    (x * r.c - y * r.s - r.dz, x * r.s + y * r.c - r.dx, t.yaw as f64 - r.s.atan2(r.c))
+/// One transform per packet, including its change of heading.
+#[derive(Clone, Copy)]
+pub(super) struct Projection(Relative, f64);
+
+impl From<Relative> for Projection {
+    fn from(r: Relative) -> Self {
+        Self(r, r.s.atan2(r.c))
+    }
+}
+
+impl Projection {
+    /// UISV positions are forward/left. Track yaw is clockwise, the opposite
+    /// of the pose rotation used to align road samples.
+    pub(super) fn project(self, t: &Track) -> (f64, f64, f64) {
+        let (x, y) = (t.x as f64, t.y as f64);
+        let Self(r, angle) = self;
+        (x * r.c - y * r.s - r.dz, x * r.s + y * r.c - r.dx, t.yaw as f64 - angle)
+    }
 }
 
 /// Whether two reports of one ID can be the same road user. A vehicle's class
@@ -195,8 +208,8 @@ fn interpolate<'a, P: Pose>(
     if start.time != ta || end.time != tb {
         return a;
     }
-    let from = relative(Some(&start), Some(pose));
-    let to = relative(Some(&end), Some(pose));
+    let from = Projection::from(relative(Some(&start), Some(pose)));
+    let to = Projection::from(relative(Some(&end), Some(pose)));
     let b = after();
     let (old, next) = (Unique::new(&a), Unique::new(&b));
     let k = (time - ta) / dt;
@@ -207,7 +220,7 @@ fn interpolate<'a, P: Pose>(
                 if old.get(track.id).is_none() || m.kind != track.kind {
                     return *track;
                 }
-                let (p, q) = (project(track, from), project(m, to));
+                let (p, q) = (from.project(track), to.project(m));
                 let (dx, dy, turn) = (q.0 - p.0, q.1 - p.1, wrap(q.2 - p.2));
                 // Reject ID reuse and heading flips, with the trails' allowance.
                 if dx.hypot(dy) > 2.0 + 70.0 * dt || turn.abs() > std::f64::consts::FRAC_PI_2 {

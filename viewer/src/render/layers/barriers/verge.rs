@@ -173,6 +173,8 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
             pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], given });
         }
     }
+    let bare = |known: i8| [if known < 0 { 1 } else { 255 }, known.unsigned_abs(), 0, 0];
+    if pieces.is_empty() { return known.iter().copied().map(bare).collect(); }
     let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
     let project = |p: &Piece, at: Vec2| {
         let from = at - p.a.at;
@@ -182,35 +184,48 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     // Seed the cells along each piece, then sweep the nearest one outwards.
     const NONE: u32 = u32::MAX;
     let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
-    let offer = |cell: &mut (f32, u32), i: usize, k: u32| {
+    let offer = |cell: &mut (f32, u32), at: Vec2, k: u32| {
         if k == NONE || cell.1 == k { return; }
-        let d = project(&pieces[k as usize], centre(i)).1.length_squared();
+        let d = project(&pieces[k as usize], at).1.length_squared();
         if d < cell.0 { *cell = (d, k); }
     };
     for (k, p) in pieces.iter().enumerate() {
         let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
         let (lo, hi) = (cell(p.a.at.min(p.b.at) - CELL), cell(p.a.at.max(p.b.at) + CELL));
         for y in lo.y as usize..=hi.y as usize {
-            for x in lo.x as usize..=hi.x as usize { offer(&mut nearest[y * SIZE + x], y * SIZE + x, k as u32); }
+            for x in lo.x as usize..=hi.x as usize {
+                let i = y * SIZE + x;
+                offer(&mut nearest[i], centre(i), k as u32);
+            }
         }
     }
-    let n = SIZE as isize;
-    let mut visit = |i: usize, around: &[isize]| {
-        let mut cell = nearest[i];
-        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize].1); }
-        nearest[i] = cell;
-    };
-    for y in 1..SIZE - 1 {
-        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1, -n, -n - 1, -n + 1]); }
-        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1]); }
-    }
-    for y in (1..SIZE - 1).rev() {
-        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
-        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
+    // Neighbours usually point at the same piece. Project each different
+    // candidate once, in the same order in both directions (ties matter).
+    for reverse in [false, true] {
+        let at = |i: usize| if reverse { SIZE * SIZE - 1 - i } else { i };
+        for y in 1..SIZE - 1 {
+            let row = y * SIZE;
+            for x in 1..SIZE - 1 {
+                let i = row + x;
+                let [a, b, c, d] = [i - 1, i - SIZE, i - SIZE - 1, i - SIZE + 1].map(|j| nearest[at(j)].1);
+                let i = at(i);
+                let p = centre(i);
+                let cell = &mut nearest[i];
+                offer(cell, p, a);
+                if b != a { offer(cell, p, b); }
+                if c != a && c != b { offer(cell, p, c); }
+                if d != a && d != b && d != c { offer(cell, p, d); }
+            }
+            for x in (1..SIZE - 1).rev() {
+                let k = nearest[at(row + x + 1)].1;
+                let i = at(row + x);
+                offer(&mut nearest[i], centre(i), k);
+            }
+        }
     }
     known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
         let seen = f32::from(known.unsigned_abs()) / 127.;
-        if k == NONE { return [if known < 0 { 1 } else { 255 }, (seen * 127.) as u8, 0, 0]; }
+        if k == NONE { return bare(known); }
         let p = &pieces[k as usize];
         let (t, delta) = project(p, centre(i));
         let mix = |a: f32, b: f32| a + (b - a) * t;

@@ -6,7 +6,7 @@ use super::route::route_index;
 use super::terrain::{Key, ScanAverages, ScanChannel, Timeline};
 use crate::log::Log;
 
-/// One channel of one anchor per idle frame.
+/// One channel of one anchor, prepared across idle frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Request {
     pub key: Key,
@@ -62,7 +62,10 @@ mod tests {
         let next = |cache: &ScanAverages, coverage, crossings| next_request(&log, &tl, cache, 0.2, coverage, crossings).unwrap();
         let r = next(&caches, true, false);
         assert_eq!(r.channel, ScanChannel::Area);
-        crate::analysis::scan_worker::run(&log, &tl, &mut caches, &r, &mut vec![]);
+        let mut scratch = vec![];
+        for _ in 0..2 {
+            crate::analysis::scan_worker::run(&log, &tl, &mut caches, &r, &mut scratch);
+        }
         assert_eq!(next(&caches, true, false).key, tl.anchors[2]);
         assert_eq!(next(&caches, true, true).channel, ScanChannel::Feature);
         assert_eq!(next(&caches, false, true).channel, ScanChannel::Pixels);

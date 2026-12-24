@@ -144,13 +144,15 @@ fn old_box_matches(old: &Track, t: &Track) -> bool {
 impl Continuity {
     pub fn extend(&mut self, log: &Log) {
         let Some(end) = log.poses.last().map(|p| p.time - SETTLED) else { return };
+        // Swap and drain a pair of tables across the whole batch.
+        let mut known = HashMap::new();
         while self.packets < log.tracks.len() && log.tracks.time(self.packets) <= end {
-            self.add(log, self.packets);
+            self.add(log, self.packets, &mut known);
             self.packets += 1;
         }
     }
 
-    fn add(&mut self, log: &Log, i: usize) {
+    fn add(&mut self, log: &Log, i: usize, known: &mut HashMap<u16, Open>) {
         let (time, items) = (log.tracks.time(i), log.tracks.items(i));
         let index = route_index(&log.poses, time);
         let broken = self.last.is_some_and(|(t, j)| time - t > 0.3 || crosses_pose_gap(&log.poses, j, index));
@@ -167,7 +169,7 @@ impl Continuity {
         let (s, c) = car.heading.sin_cos();
 
         let ids = Unique::new(items);
-        let mut known = std::mem::take(&mut self.open);
+        std::mem::swap(&mut self.open, known);
         let mut born = vec![];
         for t in items.iter().filter(|t| ids.get(t.id).is_some()) {
             let mut place = Place::of(t, &car);
@@ -228,7 +230,8 @@ impl Continuity {
             }
             self.open.insert(t.id, Open { track: *t, place, velocity, since, opposed, candidate });
         }
-        for (id, old) in known {
+        let first = self.dropouts.len();
+        for (id, old) in known.drain() {
             self.lost.push(self.dropouts.len());
             self.dropouts.push(Dropout {
                 seen: before, start: time, end: f64::INFINITY, packet: i.saturating_sub(1), track: old.track,
@@ -236,6 +239,9 @@ impl Continuity {
                 look: self.look(id, before), same: false,
             });
         }
+        // Overlapping bridges suppress one another. Give simultaneous
+        // dropouts the same order on every replay, independent of hashing.
+        self.dropouts[first..].sort_unstable_by_key(|d| d.track.id);
         self.lost.retain(|&k| time - self.dropouts[k].seen < DROPOUT);
         for (t, place) in &born {
             let look = self.returned(log, t, *place, time).or_else(|| self.twin(t, &born, before)).unwrap_or(t.id);
@@ -386,6 +392,17 @@ mod tests {
     }
 
     const PERSON: u8 = 7;
+
+    #[test]
+    fn simultaneous_dropouts_have_a_stable_order() {
+        let log = drive(|t| {
+            if (0.4..0.8).contains(&t) { return vec![]; }
+            [5, 2, 8, 3].map(|id| still(id, PERSON, 10., f32::from(id))).to_vec()
+        });
+        let mut index = Continuity::default();
+        index.extend(&log);
+        assert_eq!(index.missing(0.6).map(|d| d.track.id).collect::<Vec<_>>(), [8, 5, 3, 2]);
+    }
 
     #[test]
     fn a_bus_needs_continuous_matching_boxes_and_two_reports() {

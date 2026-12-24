@@ -8,9 +8,9 @@
 //! the current packet's. Pedestrians turn in velocity.rs.
 use std::borrow::Cow;
 
-use super::pose::{angle, crosses_pose_gap, interpolate, relative, Relative};
+use super::pose::{angle, crosses_pose_gap, interpolate, relative};
 use super::route::{route_index, Pose};
-use super::track_motion::{project, Unique};
+use super::track_motion::{Projection, Unique};
 use super::traffic_body::{shape, Shape};
 use crate::log::model::{Lists, Track};
 
@@ -40,6 +40,7 @@ struct Look {
     ahead: i32,
     family: Option<Shape>,
     parked: bool,
+    axis: (f32, f32),
     reverse: bool,
     recent_class: bool,
 }
@@ -51,18 +52,19 @@ impl Look {
             first: *t, since: time, open, classes: Vec::with_capacity(2), flipped: false, ahead: 0,
             family: (body != Shape::Block).then_some(body),
             parked: body.vehicle().is_some() || body == Shape::Block,
+            axis: t.yaw.sin_cos(),
             reverse: false, recent_class: body != Shape::Block,
         };
-        look.add(t, time);
+        look.add(t, time, body);
         look
     }
 
     /// Compare in the current car frame. Unknown is compatible with one
     /// family, never a way to carry a vehicle vote across to a pedestrian.
-    fn follow(&mut self, t: &Track, time: f64, anchor: &Track, transform: Option<Relative>, vote: bool) {
+    fn follow(&mut self, t: &Track, time: f64, anchor: &Track, transform: Option<Projection>, vote: bool) {
         let mut t = *t;
         if let Some(r) = transform {
-            let (x, y, yaw) = project(&t, r);
+            let (x, y, yaw) = r.project(&t);
             (t.x, t.y, t.yaw) = (x as f32, y as f32, yaw as f32);
         }
         let kind = shape(&t);
@@ -83,34 +85,37 @@ impl Look {
         // A noisy parked box wanders as it comes into view. Keep the
         // oldest unambiguous front on its axis until the centre has
         // progressed at least half a vehicle length along that axis.
-        let (s, c) = anchor.yaw.sin_cos();
-        let (dx, dy) = (t.x - anchor.x, t.y - anchor.y);
-        let along = (dx * c - dy * s).abs();
-        let across = (dy * c + dx * s).abs();
-        self.parked &= transform.is_some() && along < (anchor.length * 0.5).clamp(2., 4.) && across < 2.;
-        let front = (t.yaw - anchor.yaw).cos();
-        if self.parked && front.abs() > 0.7 && kind.vehicle().is_some() {
-            self.reverse = front < 0.;
+        if self.parked {
+            let (s, c) = self.axis;
+            let (dx, dy) = (t.x - anchor.x, t.y - anchor.y);
+            let along = (dx * c - dy * s).abs();
+            let across = (dy * c + dx * s).abs();
+            self.parked = transform.is_some() && along < (anchor.length * 0.5).clamp(2., 4.) && across < 2.;
+            if self.parked && kind.vehicle().is_some() {
+                let front = (t.yaw - anchor.yaw).cos();
+                if front.abs() > 0.7 { self.reverse = front < 0.; }
+            }
         }
         if vote {
-            self.add(&t, time);
+            self.add(&t, time, kind);
         } else {
             self.open = self.parked;
             (self.first, self.since) = (t, time);
         }
     }
 
-    fn add(&mut self, t: &Track, time: f64) {
+    fn add(&mut self, t: &Track, time: f64, kind: Shape) {
         self.flipped ^= (t.yaw - self.first.yaw).cos() < 0.;
         self.ahead += if self.flipped { -1 } else { 1 };
         (self.first, self.since) = (*t, time);
         let size = [t.width, t.height, t.length].map(f64::from);
-        match self.classes.iter_mut().find(|c| c.kind == t.kind && c.unknown == (shape(t) == Shape::Block)) {
+        let unknown = kind == Shape::Block;
+        match self.classes.iter_mut().find(|c| c.kind == t.kind && c.unknown == unknown) {
             Some(c) => {
                 c.count += 1.;
                 c.size.iter_mut().zip(size).for_each(|(a, b)| *a += b);
             }
-            None => self.classes.push(Class { kind: t.kind, count: 1., unknown: shape(t) == Shape::Block, size }),
+            None => self.classes.push(Class { kind: t.kind, count: 1., unknown, size }),
         }
     }
 
@@ -147,7 +152,7 @@ pub(super) fn settle<'a, P: Pose>(stream: &Lists<Track>, route: &[P], i: usize, 
         if !vote && (time * 6.).floor() == (newer * 6.).floor() { continue; }
         if now - time > 2. * WINDOW || newer - time > GAP
             || crosses_pose_gap(route, route_index(route, time), route_index(route, newer)) { break; }
-        let transform = origin.zip(interpolate(route, time)).map(|(to, from)| relative(Some(&from), Some(&to)));
+        let transform = origin.zip(interpolate(route, time)).map(|(to, from)| Projection::from(relative(Some(&from), Some(&to))));
         let frame = Unique::new(stream.items(j));
         let mut open = false;
         for (look, anchor) in looks.iter_mut().zip(current).filter(|(l, _)| l.open) {

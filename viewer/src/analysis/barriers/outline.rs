@@ -306,22 +306,39 @@ impl Spread {
     }
 }
 
+/// For a closed line copy through the seam once, including the repeated
+/// endpoint. On an open line clip the kernel at each end. Either way the
+/// inner filters read a contiguous slice, even on a very short island.
+fn neighbourhoods<T: Copy>(values: &[T], looped: bool, reach: usize, mut visit: impl FnMut(usize, usize, &[T])) {
+    let n = values.len();
+    if looped {
+        let padded: Vec<_> = (0..n + 2 * reach)
+            .map(|i| values[beside(n, true, i, -(reach as isize))]).collect();
+        for (i, window) in padded.windows(2 * reach + 1).enumerate() {
+            visit(i, 0, window);
+        }
+    } else {
+        for i in 0..n {
+            visit(i, reach.saturating_sub(i), &values[i.saturating_sub(reach)..(i + reach + 1).min(n)]);
+        }
+    }
+}
+
 /// Average along the line of `values` with their weights, `reach` points to
 /// either side. `rest` is the weight of 0 at every point.
-fn along<const N: usize>(values: &[([f32; N], f32)], looped: bool, reach: isize, rest: f32) -> Vec<([f32; N], f32)> {
-    let n = values.len();
-    (0..n).map(|i| {
+fn along<const N: usize>(values: &[([f32; N], f32)], looped: bool, reach: usize, rest: f32) -> Vec<([f32; N], f32)> {
+    let weights: Vec<_> = (0..=2 * reach).map(|i| 1. - (i.abs_diff(reach) as f32 / (reach + 1) as f32).powi(2)).collect();
+    let mut out = Vec::with_capacity(values.len());
+    neighbourhoods(values, looped, reach, |_, start, window| {
         let (mut sum, mut weight, mut kernel) = ([0.; N], 0., 0.);
-        for step in -reach..=reach {
-            if !looped && !(0..n as isize).contains(&(i as isize + step)) { continue; }
-            let (v, w) = values[beside(n, looped, i, step)];
-            let k = 1. - (step as f32 / (reach + 1) as f32).powi(2);
+        for (&(v, w), &k) in window.iter().zip(&weights[start..]) {
             for (s, v) in sum.iter_mut().zip(v) { *s += k * w * v; }
             weight += k * w;
             kernel += k;
         }
-        (sum.map(|s| s / (weight + rest * kernel).max(1e-6)), weight / kernel)
-    }).collect()
+        out.push((sum.map(|s| s / (weight + rest * kernel).max(1e-6)), weight / kernel));
+    });
+    out
 }
 
 fn step(v: f32, lo: f32, hi: f32) -> f32 {
@@ -335,14 +352,41 @@ fn normals(line: &[Vec2], looped: bool) -> Vec<Vec2> {
     (0..n).map(|i| (line[beside(n, looped, i, 1)] - line[beside(n, looped, i, -1)]).normalize_or_zero().perp()).collect()
 }
 
-/// The lowest value within `length` metres around each point, or the highest,
-/// after one another: `[f32::min, f32::max]` removes shorter peaks.
-fn sustained(values: &mut [f32], looped: bool, length: f32, picks: [fn(f32, f32) -> f32; 2]) {
-    let reach = (length / STEP * 0.5) as isize;
-    for pick in picks {
-        let old = values.to_vec();
-        for (i, v) in values.iter_mut().enumerate() {
-            *v = (-reach..=reach).map(|k| old[beside(old.len(), looped, i, k)]).fold(old[i], pick);
+fn extrema(input: &[f32], output: &mut [f32], looped: bool, length: f32, pick: impl Fn(f32, f32) -> f32) {
+    let reach = (length / STEP * 0.5) as usize;
+    neighbourhoods(input, looped, reach, |i, _, window| {
+        output[i] = window.iter().copied().fold(input[i], &pick);
+    });
+}
+
+/// Min then max removes short peaks. Max then min fills short dips.
+/// Keep both operators inline in the inner loop, including in Wasm.
+fn sustained(values: &mut [f32], looped: bool, length: f32, first: impl Fn(f32, f32) -> f32, second: impl Fn(f32, f32) -> f32) {
+    let mut scratch = vec![0.; values.len()];
+    extrema(values, &mut scratch, looped, length, first);
+    extrema(&scratch, values, looped, length, second);
+}
+
+#[test]
+fn filters_keep_the_same_weights_and_extrema_across_a_short_seam() {
+    let raw = [4., 9., 6., 2., 4.];
+    let samples = raw.map(|x| ([x], 0.5));
+    for looped in [false, true] {
+        let smooth = along(&samples, looped, 8, 1.);
+        let mut low = [0.; 5];
+        extrema(&raw, &mut low, looped, KERB, f32::min);
+        for i in 0..raw.len() {
+            let (mut sum, mut weight, mut least) = (0., 0., raw[i]);
+            for step in -8..=8 {
+                if !looped && !(0..raw.len() as isize).contains(&(i as isize + step)) { continue; }
+                let v = raw[beside(raw.len(), looped, i, step)];
+                let k = 1. - (step as f32 / 9.).powi(2);
+                sum += k * 0.5 * v;
+                weight += k;
+                least = least.min(v);
+            }
+            assert_eq!(smooth[i], ([sum / (weight * 0.5 + weight)], 0.5));
+            assert_eq!(low[i], least);
         }
     }
 }
@@ -440,19 +484,19 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     let (own, usual) = (along::<0>(&own, looped, 1, 0.), along::<0>(&own, looped, 8, 0.));
     // It ends where its own returns get low, not where the average does.
     let mut tall: Vec<_> = faces.iter().zip(&heights).map(|((own, _), (mean, _))| own[0] / mean[0].max(LOW)).collect();
-    sustained(&mut tall, looped, 3., [f32::max, f32::min]);
+    sustained(&mut tall, looped, 3., f32::max, f32::min);
     let mut out: Vec<_> = (0..n).map(|i| {
         let [height, full] = heights[i].0;
         let there = step(own[i].1, 0.3, 1.) * step(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4) * step(tall[i], 0.3, 0.7);
         if there < 0.5 { 0. } else { height.max(0.) + TALLER * step(full, 0.3, 0.6) * step(height, 1., 1.3) }
     }).collect();
     // A post, a sign or a bin is no wall.
-    sustained(&mut out, looped, FACE, [f32::min, f32::max]);
+    sustained(&mut out, looped, FACE, f32::min, f32::max);
     // What stands on a kerb shows the kerb too: a rail, a fence, people. A
     // wall is the edge itself: at most a sixth of its returns are low. Judge
     // each high part as a whole, with the gaps of up to two metres in it.
     let mut high: Vec<_> = faces.iter().map(|(v, _)| if v[0] > LOW { 1. } else { 0. }).collect();
-    sustained(&mut high, looped, 2., [f32::max, f32::min]);
+    sustained(&mut high, looped, 2., f32::max, f32::min);
     let mut solid = vec![1_f32; n];
     let mut i = 0;
     for part in high.chunk_by(|a, b| a == b) {
@@ -463,8 +507,8 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
         solid[range].fill(1. - step(low / all.max(1e-6), 0.16, 0.24));
     }
     // Its height was smoothed past either end.
-    sustained(&mut solid, looped, 3., [f32::min, |v, _| v]);
-    for (h, solid) in out.iter_mut().zip(&solid) { if *solid < 0.5 { *h = 0.; } }
+    extrema(&solid, &mut high, looped, 3., f32::min);
+    for (h, solid) in out.iter_mut().zip(&high) { if *solid < 0.5 { *h = 0.; } }
     // Nor does it sink towards an end whose own returns are as high.
     let mut from = 0;
     for part in out.chunk_by_mut(|a, b| (*a > 0.) == (*b > 0.)) {
@@ -480,8 +524,8 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     let mut kerb: Vec<_> = heights.iter().zip(&usual).map(|((seen, _), (_, count))| {
         step(*count, 0.2, 0.5) * step(seen[0], 0.04, 0.09) * (1. - step(seen[0], 0.25, 0.45))
     }).collect();
-    sustained(&mut kerb, looped, FACE, [f32::max, f32::min]);
-    sustained(&mut kerb, looped, KERB, [f32::min, f32::max]);
+    sustained(&mut kerb, looped, FACE, f32::max, f32::min);
+    sustained(&mut kerb, looped, KERB, f32::min, f32::max);
     // The pavement behind it narrows away over a few metres.
     let kerb: Vec<_> = kerb.into_iter().map(|k| ([k], 1.)).collect();
     let kerb = along(&kerb, looped, 5, 0.);
@@ -527,9 +571,12 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
             // The front row, not what stands behind it.
             ([row.quantile(0.4)], row.weight.min(1.))
         }).collect();
-        for ((p, out), ([shift], _)) in line.iter_mut().zip(&normal).zip(along(&shifts, looped, 8, 1.)) { *p += *out * shift; }
+        held.clear();
+        for ((p, out), ([shift], count)) in line.iter_mut().zip(&normal).zip(along(&shifts, looped, 8, 1.)) {
+            *p += *out * shift;
+            held.push(step(count, 0.15, 0.5));
+        }
         blend(&mut line, 1);
-        held = along(&shifts, looped, 8, 0.).into_iter().map(|(_, count)| step(count, 0.15, 0.5)).collect();
     }
     straighten(&mut line, looped, &held);
     // Without returns the drivable area is a guess, however crisp. The map's

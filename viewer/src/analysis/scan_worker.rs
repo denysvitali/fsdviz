@@ -1,15 +1,13 @@
-//! The read-ahead job: averages the
-//! requested channel of one anchor and stores it in the cache.
-//! WebAssembly runs it synchronously, e.g. between frames when idle.
+//! Read ahead between frames, a few scans of one anchor at a time.
 use super::read_ahead::Request;
 use super::terrain::{ScanAverages, Timeline, COUNT};
 use crate::log::Log;
 
-/// Fills the caches for `request`. Malformed channels are skipped and
+/// Advances `request`. Malformed channels are skipped and
 /// left to the normal on-demand error handling.
 pub fn run(log: &Log, tl: &Timeline, caches: &mut ScanAverages, request: &Request, scratch: &mut Vec<u8>) {
     scratch.resize(COUNT, 0);
-    let _ = caches.read(request.channel, log, tl, &request.key, scratch);
+    caches.prepare(request.channel, log, tl, &request.key, scratch);
 }
 
 #[cfg(test)]
@@ -25,11 +23,20 @@ mod tests {
         let tl = Timeline::new(&log);
         let mut caches = ScanAverages::new(false);
         let request = next_request(&log, &tl, &caches, 0.2, false, true).unwrap();
-        run(&log, &tl, &mut caches, &request, &mut vec![]);
+        let mut scratch = vec![];
+        run(&log, &tl, &mut caches, &request, &mut scratch);
+        assert!(!caches.has(ScanChannel::Pixels, &request.key));
+        run(&log, &tl, &mut caches, &request, &mut scratch);
         assert!(caches.has(ScanChannel::Pixels, &request.key));
         let (mut a, mut b) = (vec![0; COUNT], vec![0; COUNT]);
         caches.read(ScanChannel::Pixels, &log, &tl, &request.key, &mut a).unwrap();
         ScanAverages::new(false).read(ScanChannel::Pixels, &log, &tl, &request.key, &mut b).unwrap();
         assert_eq!(a, b);
+
+        // A seek into the unfinished window must publish the full result.
+        let mut interrupted = ScanAverages::new(false);
+        run(&log, &tl, &mut interrupted, &request, &mut scratch);
+        interrupted.read(ScanChannel::Pixels, &log, &tl, &request.key, &mut scratch).unwrap();
+        assert_eq!(scratch, b);
     }
 }

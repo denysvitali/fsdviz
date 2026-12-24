@@ -29,7 +29,9 @@ pub struct World {
     indexed: usize,
     gaps: Vec<usize>,
     recent: VecDeque<Section>,
+    next: Option<Survey>,
     edges: HashMap<usize, EdgeReturns>,
+    traffic: HashMap<usize, Observations>,
     votes: Vec<Votes>, // emptied for each section, for their allocations
 }
 
@@ -118,13 +120,43 @@ impl World {
         with_poses!(poses, r => self.select(log, r, time, shown)) || cleared
     }
 
+    /// Use spare replay frames to fit the next tenth of a second. Never
+    /// publish it here. A seek, new input or a pose break invalidates work
+    /// in progress. Live and paused views still compute sections on demand.
+    pub fn prepare(&mut self, log: &Log, time: f64, shown: &Section) {
+        let cutoff = ((time * 10.).floor() + 1.) / 10.;
+        let poses = poses_at(&log.poses, &log.route, cutoff);
+        if matches!(poses, Poses::Local(_)) != self.local { return; }
+        with_poses!(poses, route => self.advance(log, route, shown));
+    }
+
+    fn advance<P: Pose>(&mut self, log: &Log, route: &[P], shown: &Section) {
+        let Some(&span) = self.gaps.last() else { return };
+        let Some(through) = route.len().checked_sub(1) else { return };
+        if through <= shown.through || self.indexed > route.len() || !route[through].heading().is_finite()
+            || self.recent.iter().any(|s| s.through == through)
+            || (self.indexed..route.len()).any(|i| gap(route, i)) {
+            return;
+        }
+        let r = &route[span..];
+        let mut next = match self.next.take().filter(|s| s.matches(log, span, through)) {
+            Some(next) => next,
+            None => {
+                self.next = Some(survey(log, r, span, through, &mut self.votes));
+                return;
+            }
+        };
+        next.step(log, r, self);
+        self.next = Some(next);
+    }
+
     fn select<P: Pose>(&mut self, log: &Log, route: &[P], time: f64, shown: &mut Option<Section>) -> bool {
         if self.indexed > route.len() {
             self.gaps.truncate(self.gaps.partition_point(|&i| i < route.len()));
             self.indexed = route.len();
         }
         for i in self.indexed..route.len() {
-            if i == 0 || route[i].gap() || route[i].time() - route[i - 1].time() >= 0.5 || !route[i - 1].heading().is_finite() {
+            if gap(route, i) {
                 self.gaps.push(i);
             }
         }
@@ -145,7 +177,12 @@ impl World {
         let r = &route[span..=through];
         let mut next = match self.recent.iter().position(|s| s.through == through) {
             Some(i) => self.recent.remove(i).unwrap(),
-            None => build(log, r, through, &mut self.edges, &mut self.votes),
+            None => {
+                let mut next = self.next.take().filter(|s| s.matches(log, span, through))
+                    .unwrap_or_else(|| survey(log, r, span, through, &mut self.votes));
+                while next.stage != Stage::Ready { next.step(log, r, self); }
+                next.section
+            }
         };
         if let Some(old) = shown.take() {
             self.recent.push_front(old);
@@ -156,6 +193,10 @@ impl World {
         *shown = Some(next);
         true
     }
+}
+
+fn gap<P: Pose>(route: &[P], i: usize) -> bool {
+    i == 0 || route[i].gap() || route[i].time() - route[i - 1].time() >= 0.5 || !route[i - 1].heading().is_finite()
 }
 
 fn station_pose<P: Pose>(r: &[P], m: f64) -> PoseSample {
@@ -503,7 +544,7 @@ fn edges<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], votes: &mut [Votes
 // queued in the same direction provide evidence of a continuous surface
 // even where the lane stream is empty. Reject isolated parked vehicles,
 // opposing traffic and side streets. Never infer paint from this.
-fn queue(tracks: &[crate::log::Track], table: &LazyCell<Table, impl FnOnce() -> Table>, votes: &mut [Votes], lights: bool) {
+fn queue(tracks: &[crate::log::Track]) -> Option<[f64; 4]> {
     let mut cars = vec![0.0];
     let (mut back, mut front) = (-4.0f64, 4.0f64);
     let mut inline = false;
@@ -517,30 +558,48 @@ fn queue(tracks: &[crate::log::Track], table: &LazyCell<Table, impl FnOnce() -> 
         front = front.max(f64::from(t.x) + 3.0);
     }
     if !inline || cars.len() < 3 {
-        return;
+        return None;
     }
     cars.sort_unstable_by(f64::total_cmp);
     let mut lo = cars.partition_point(|x| *x < 0.0);
     let mut hi = lo;
     while lo > 0 && cars[lo] - cars[lo - 1] < 4.6 { lo -= 1; }
     while hi + 1 < cars.len() && cars[hi + 1] - cars[hi] < 4.6 { hi += 1; }
-    for ((r, offset), v) in table.iter().zip(votes) {
-        if r.c < 0.96 || !(back..=front).contains(offset) {
-            continue;
-        }
-        let x = r.dx - offset * r.s;
-        v.signalled += usize::from(lights);
-        v.queue.push([x + cars[lo] * r.c - 2.0, x + cars[hi] * r.c + 2.0]);
+    Some([back, front, cars[lo], cars[hi]])
+}
+
+fn eligible(t: &crate::log::Track) -> bool {
+    matches!(t.kind, 1..=5 | 8..=18) && (-84.0..=REACH as f32).contains(&t.x) && t.y.abs() <= 48.
+}
+
+// Consecutive sections reuse most of the same packets. Velocities, duplicate
+// IDs and queue extents are local to the packet. The pose, lane votes and
+// every projection are still recomputed from the current prefix.
+struct Observations {
+    queue: Option<[f64; 4]>,
+    moving: Vec<(usize, f64, bool)>,
+}
+
+impl Observations {
+    fn new(packet: &[crate::log::Track], speed: Option<f64>, yaw: Option<f64>) -> Self {
+        let queue = speed.filter(|&v| v < 10.).and_then(|_| queue(packet));
+        let moving = packet.iter().enumerate().filter_map(|(i, t)| {
+            if !eligible(t) { return None; }
+            let v = velocity(t, speed, yaw).speed.filter(|v| (7.0..185.).contains(v))?;
+            let unique = packet.iter().filter(|o| o.id == t.id).nth(1).is_none();
+            Some((i, v, unique))
+        }).collect();
+        Self { queue, moving }
     }
 }
 
-fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Section, votes: &mut [Votes]) {
+fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Section, votes: &mut [Votes], cache: &mut HashMap<usize, Observations>) {
     let t1 = section.origin.time;
     let stream = &log.tracks;
     let first = stream.index_at(t0).unwrap_or(0);
     let end = stream.index_at(t1).map_or(0, |i| i + 1);
     let mut last = f64::NEG_INFINITY;
-    let mut previous: Vec<(u16, u8, [f64; 2])> = Vec::new();
+    let mut previous: Option<(&[crate::log::Track], PoseSample)> = None;
     // Count repeated crossings once per metre of observed ground.
     let mut seen = HashSet::new();
     // Keep crossing support local. Traffic on a neighbouring ramp
@@ -548,7 +607,6 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
     let mut approaches = Vec::new();
     let mut crossings = [0usize; STATIONS.div_ceil(ZONE) + 1];
     let shift = (section.samples[0].pose.meters / STEP).round().rem_euclid(ZONE as f64) as usize;
-    let mut current = Vec::new();
     if first >= end {
         return;
     }
@@ -557,6 +615,7 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
     let latest = end - 1;
     let tail = stream.index_at(t1 - 0.5).unwrap_or(first).max(first).min(latest);
     let stride = (tail - first).div_ceil(1600).max(1);
+    cache.retain(|&i, _| (tail..end).contains(&i) || ((first..tail).contains(&i) && (i - first).is_multiple_of(stride)));
     for i in (first..tail).step_by(stride).chain(tail..end) {
         let time = stream.time(i);
         let interval = if i < tail { 0.105 } else { 0.05 };
@@ -567,26 +626,30 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
         // Most packets of a quiet road have no car to place.
         let table = LazyCell::new(|| transforms(axes, &p));
         let speed = log.speed.sample(time).map(|&v| f64::from(v));
-        let yaw = log.motion.sample(time).map(|v| f64::from(v.yaw_rate));
+        let packet = stream.items(i);
+        let packet = &packet[..packet.len().min(64)];
+        let observed = cache.entry(i).or_insert_with(|| Observations::new(packet, speed, log.motion.sample(time).map(|v| f64::from(v.yaw_rate))));
         let (sin, cos) = p.heading.sin_cos();
-        current.clear();
         // Multiple lanes also occur at lights. A nearby signal and a
         // slow approach distinguish that case from a motorway queue.
         let lights = speed.is_some_and(|v| v < 55.) && log.signals.sample(time).is_some_and(|j| {
             log.signals.items(j).iter().any(|s| (0.0..60.).contains(&s.x) && s.y.abs() < 20.)
         });
-        if speed.is_some_and(|v| v < 10.) {
-            queue(stream.items(i), &table, votes, lights);
-        }
-        let packet = stream.items(i);
-        for t in packet.iter().take(64) {
-            if !matches!(t.kind, 1..=5 | 8..=18) || !(-84.0..=REACH as f32).contains(&t.x) || t.y.abs() > 48. {
-                continue;
+        if let Some([back, front, lo, hi]) = observed.queue {
+            for ((r, offset), v) in table.iter().zip(&mut *votes) {
+                if r.c < 0.96 || !(back..=front).contains(offset) {
+                    continue;
+                }
+                let x = r.dx - offset * r.s;
+                v.signalled += usize::from(lights);
+                v.queue.push([x + lo * r.c - 2.0, x + hi * r.c + 2.0]);
             }
+        }
+        let prior_axes = LazyCell::new(|| previous.map(|(_, p)| p.heading.sin_cos()));
+        for &(index, v, unique) in &observed.moving {
+            let t = &packet[index];
             let (f, l) = (f64::from(t.x), f64::from(t.y));
             let point = [p.east + f * cos - l * sin, p.north + f * sin + l * cos];
-            current.push((t.id, t.kind, point));
-            let Some(v) = velocity(t, speed, yaw).speed.filter(|v| (7.0..185.).contains(v)) else { continue };
             // Assign the path by along-track distance, independently of
             // the tangent projection below. An oblique crossing on a bend
             // need not project onto any of the nearby lane normals.
@@ -595,15 +658,19 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
             let recent = t1 - time <= 4.;
             if (0.0..STEP * STATIONS as f64).contains(&station)
                 && time - last <= 0.4 && seen.len() < 4096
-                && packet.iter().take(64).filter(|o| o.id == t.id).nth(1).is_none()
+                && unique
             {
                 let index = (station / STEP) as usize;
                 let zone = (index + shift) / ZONE;
                 let expected = v / 3.6 * (time - last);
-                let mut prior = previous.iter().filter(|(id, _, _)| *id == t.id);
-                let leg = prior.next()
-                    .filter(|&&(_, kind, _)| kind == t.kind && prior.next().is_none())
-                    .and_then(|&(_, _, a)| Branch::sweep(t, p.heading, a, point, expected));
+                let leg = previous.and_then(|(packet, pose)| {
+                    let mut prior = packet.iter().filter(|o| o.id == t.id && eligible(o));
+                    let old = prior.next().filter(|o| o.kind == t.kind && prior.next().is_none())?;
+                    let (s, c) = (*prior_axes)?;
+                    let (x, y) = (f64::from(old.x), f64::from(old.y));
+                    let a = [pose.east + x * c - y * s, pose.north + x * s + y * c];
+                    Branch::sweep(t, p.heading, a, point, expected)
+                });
                 if let Some(path) = leg {
                     if seen.insert((point[0].round() as i32, point[1].round() as i32)) {
                         if crossing {
@@ -646,7 +713,7 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
                 }
             }
         }
-        std::mem::swap(&mut previous, &mut current);
+        previous = Some((packet, p));
         last = time;
     }
     // Require several metres of observed crossing traffic before joining
@@ -751,7 +818,47 @@ fn lane_frames<P: Pose>(log: &Log, r: &[P], first: usize) -> Vec<Frame> {
     frames
 }
 
-fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize, EdgeReturns>, votes: &mut Vec<Votes>) -> Section {
+#[derive(PartialEq)]
+enum Stage {
+    Edges,
+    Traffic,
+    Ready,
+}
+
+/// Only one unfinished section can own the votes in World.
+struct Survey {
+    section: Section,
+    axes: Vec<Axes>,
+    t0: f64,
+    span: usize,
+    records: u64,
+    stage: Stage,
+}
+
+impl Survey {
+    fn matches(&self, log: &Log, span: usize, through: usize) -> bool {
+        self.records == log.records && self.span == span && self.section.through == through
+    }
+
+    fn step<P: Pose>(&mut self, log: &Log, r: &[P], world: &mut World) {
+        match self.stage {
+            Stage::Edges => {
+                edges(log, r, self.t0, &self.axes, &mut world.votes, &mut world.edges);
+                self.stage = Stage::Traffic;
+            }
+            Stage::Traffic => {
+                traffic(log, r, self.t0, &self.axes, &mut self.section, &mut world.votes, &mut world.traffic);
+                for (s, v) in self.section.samples.iter_mut().zip(&mut world.votes) {
+                    resolve(s, v);
+                }
+                self.stage = Stage::Ready;
+            }
+            Stage::Ready => {}
+        }
+    }
+}
+
+fn survey<P: Pose>(log: &Log, r: &[P], span: usize, through: usize, votes: &mut Vec<Votes>) -> Survey {
     let origin = PoseSample::of(r.last().unwrap());
     let start = r[0].meters();
     // The live window drops old poses but keeps cumulative distance.
@@ -773,13 +880,7 @@ fn build<P: Pose>(log: &Log, r: &[P], through: usize, cache: &mut HashMap<usize,
     for ((s, v), axes) in section.samples.iter_mut().zip(&mut *votes).zip(&axes) {
         lane_votes(log, &frames, axes, s, v);
     }
-    let t0 = r[first].time();
-    edges(log, r, t0, &axes, votes, cache);
-    traffic(log, r, t0, &axes, &mut section, votes);
-    for (s, v) in section.samples.iter_mut().zip(votes) {
-        resolve(s, v)
-    }
-    section
+    Survey { section, axes, t0: r[first].time(), span, records: log.records, stage: Stage::Edges }
 }
 
 #[cfg(test)]
@@ -815,6 +916,27 @@ mod tests {
         let mut out = None;
         assert!(w.section(log, log.poses[i].time, &mut out));
         out.unwrap()
+    }
+
+    #[test]
+    fn preparing_replay_never_shows_later_observations_or_changes_a_seek() {
+        let mut log = Log::default();
+        drive(&mut log, 0..80);
+        let mut world = World::default();
+        let mut shown = None;
+        for tick in (10..62).chain([17, 18, 45, 24, 25, 70]) {
+            let time = tick as f64 * 0.1 + 0.01;
+            world.section(&log, time, &mut shown);
+            let mut fresh = None;
+            World::default().section(&log, time, &mut fresh);
+            let expected = fresh.unwrap();
+            let current = shown.as_ref().unwrap();
+            // Exercise partial, completed and discarded preparation.
+            for _ in 0..tick % 5 { world.prepare(&log, time, current); }
+            assert_eq!(current.origin, expected.origin);
+            assert_eq!(current.samples, expected.samples);
+            assert_eq!(current.branches, expected.branches);
+        }
     }
 
     #[test]

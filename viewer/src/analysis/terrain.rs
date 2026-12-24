@@ -479,6 +479,12 @@ impl ScanFilter {
     /// Averages `channel` of `source` into `out` ([`COUNT`] bytes). Scans
     /// without the channel are skipped; cells no scan covers read 0.
     pub fn run(&mut self, log: &Log, source: &[ScanSource], channel: ScanChannel, out: &mut [u8]) -> Result<(), RasterError> {
+        self.advance(log, source, channel, out, source.len()).map(|_| ())
+    }
+
+    /// Register up to `limit` more scans. Only a complete sum can be
+    /// normalised and published. A seek can finish a partial sum on demand.
+    fn advance(&mut self, log: &Log, source: &[ScanSource], channel: ScanChannel, out: &mut [u8], limit: usize) -> Result<bool, RasterError> {
         // Most crossing masks are empty. Registering seven empty grids
         // against each other costs as much as a busy intersection. In a
         // mixed window keep every empty grid: its weight still counts.
@@ -493,10 +499,10 @@ impl ScanFilter {
             }
             if empty {
                 out[..COUNT].fill(0);
-                return Ok(());
+                return Ok(true);
             }
         }
-        let wanted: Vec<_> = source.iter().map(|s| (*s, channel.blob(log.raster.value(s.raster as usize)))).collect();
+        let mut wanted: Vec<_> = source.iter().map(|s| (*s, channel.blob(log.raster.value(s.raster as usize)))).collect();
         let grown = |s: &Sum| s.channel == channel && wanted.starts_with(&s.added);
         // Out of the list until complete: an unreadable scan drops it.
         let mut own = match self.sums.iter().rposition(grown) {
@@ -509,18 +515,23 @@ impl ScanFilter {
                 Sum { added: vec![], channel, ..old }
             }
         };
+        wanted.truncate(own.added.len() + limit);
         for (s, _) in &wanted[own.added.len()..] {
             if unpack_channel(log, s.raster as usize, channel, &mut self.input)? {
                 accumulate(&self.input, &s.transform, s.weight, &mut own.sum, &mut own.weights);
             }
         }
         own.added = wanted;
+        if own.added.len() < source.len() {
+            self.sums.push(own);
+            return Ok(false);
+        }
         for ((o, &s), &w) in out[..COUNT].iter_mut().zip(&own.sum).zip(&own.weights) {
             // No scan: 0 / 0 casts to 0.
             *o = (s / w + 0.5) as u8;
         }
         self.sums.push(own);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -625,19 +636,34 @@ impl ScanAverages {
                 false => Err(RasterError),
             };
         }
-        let recent = &mut self.recent[channel as usize];
-        if let Some(hit) = recent.get(key.id) {
+        if let Some(hit) = self.recent[channel as usize].get(key.id) {
             out[..COUNT].copy_from_slice(hit);
             return Ok(());
         }
+        self.filter(tl).run(log, &tl.scan_window(key), channel, out)?;
+        self.recent[channel as usize].store(key.id, out);
+        Ok(())
+    }
+
+    /// Spend only part of a frame on speculative work. Keep the sums in
+    /// the same bounded cache used by ordinary reads, including after seeks.
+    pub(super) fn prepare(&mut self, channel: ScanChannel, log: &Log, tl: &Timeline, key: &Key, out: &mut [u8]) {
+        if self.direct || self.has(channel, key) { return; }
+        let window = tl.scan_window(key);
+        // Crossing masks already have a cheap whole-window emptiness test.
+        let limit = if channel == ScanChannel::Feature { window.len() } else { 3 };
+        if let Ok(true) = self.filter(tl).advance(log, &window, channel, out, limit) {
+            self.recent[channel as usize].store(key.id, out);
+        }
+    }
+
+    fn filter(&mut self, tl: &Timeline) -> &mut ScanFilter {
         let filter = self.filter.get_or_insert_with(ScanFilter::default);
         if self.epoch != tl.epoch {
             self.epoch = tl.epoch;
             filter.sums.clear();
         }
-        filter.run(log, &tl.scan_window(key), channel, out)?;
-        recent.store(key.id, out);
-        Ok(())
+        filter
     }
 
     pub fn has(&self, channel: ScanChannel, key: &Key) -> bool {

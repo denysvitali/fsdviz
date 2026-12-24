@@ -455,19 +455,31 @@ mod gpu {
 
     impl Side {
         fn new(of: &Rc<Roadside>, map: Map, streets: Streets) -> Self {
-            let lines = map.tell(of);
+            let mut side = Self { of: of.clone(), lines: map.tell(of), mask: Rc::default(), banks: Rc::default() };
+            if map.mapped.is_some() { side.ground(streets); }
+            side
+        }
+
+        fn ground(&mut self, streets: Streets) {
             // Only a wall ends the ground and has a hedge behind it.
-            let mut walls = lines.clone();
+            let mut walls = self.lines.clone();
             for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
-            let banks = verge::banks(walls.iter().flatten());
-            let onward = onward::onward(&mut walls[0], &of.outline.known, streets(&of.origin));
-            let mask = verge::raster(&walls[0], &onward, &of.outline.known);
-            Self { of: of.clone(), lines, mask, banks }
+            self.banks = verge::banks(walls.iter().flatten());
+            let onward = onward::onward(&mut walls[0], &self.of.outline.known, streets(&self.of.origin));
+            self.mask = verge::raster(&walls[0], &onward, &self.of.outline.known);
         }
 
         /// Follows the map as it loads. Mostly nothing changes.
         fn retell(&mut self, map: Map, streets: Streets, redrawn: bool) {
-            if redrawn || map.tell(&self.of) != self.lines { *self = Self::new(&self.of, map, streets); }
+            let lines = map.tell(&self.of);
+            if !redrawn && lines == self.lines && self.mask.is_empty() == map.mapped.is_none() { return; }
+            self.lines = lines;
+            if map.mapped.is_some() {
+                self.ground(streets);
+            } else {
+                self.mask = Rc::default();
+                self.banks = Rc::default();
+            }
         }
     }
 
@@ -692,7 +704,17 @@ mod gpu {
             };
             let streets: Streets = &streets;
             if let Some((_, k)) = self.shown.as_ref().filter(|(_, k)| *k != key) {
-                self.sides.iter_mut().flatten().for_each(|s| s.retell(map, streets, k.streets != key.streets));
+                // A seek or a scan transition can replace both slots. Avoid
+                // rasterising the old roadside just before throwing it out.
+                for side in &mut self.sides {
+                    if let Some(s) = side {
+                        if Rc::ptr_eq(&s.of, &new) || old.as_ref().is_some_and(|(o, _)| Rc::ptr_eq(&s.of, o)) {
+                            s.retell(map, streets, k.streets != key.streets);
+                        } else {
+                            *side = None;
+                        }
+                    }
+                }
             }
             // A state keeps its slot, and with it its texture on the GPU.
             let slot = |sides: &[Option<Side>; 2], of: &Rc<Roadside>| sides.iter().position(|s| s.as_ref().is_some_and(|s| Rc::ptr_eq(&s.of, of)));
