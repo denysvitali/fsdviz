@@ -139,7 +139,7 @@ fn walked(edge: Edge) -> f32 {
     return edge.beside * mix(max(open, raised), own.x * soft, own.y);
 }
 
-fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
+fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f, hybrid: bool) -> vec3f {
     let world = tile.world.xz;
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
     let at = map_coords(world);
@@ -210,7 +210,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
         // Moonlight leaves little colour.
         land = mix(land, vec3f(dot(land, LUMA)) * vec3f(1.06, 1.0, 0.90), 0.62 * aerial.look.y);
         let clearance = min(d, edge.clearance) - edge.measured * 1.4;
-        if (frame.scenery.z > 0.0 && clearance > 0.35 && textureDimensions(photo).x > 1u) {
+        if (hybrid && clearance > 0.35 && textureDimensions(photo).x > 1u) {
             let resolution = length(tile.map.xy) * f32(textureDimensions(photo).x);
             let mean = textureSampleLevel(photo, photo_sampler, tile.uv, log2(max(1.0, 3.0 * resolution))).rgb;
             land = hybrid_land(land, mean, texel, clearance, streaks);
@@ -248,7 +248,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     }
     if (d < aa) {
         let gutter = (1.0 - smoothstep(0.0, 0.42, -d)) * mix(0.12 * (1.0 - apron), 0.42, kerbed);
-        let street = mix(tarmac_base(tile.world, step), vec3f(0.13, 0.139, 0.15), parking * 0.10);
+        let street = mix(tarmac_base(tile.world, step, hybrid), vec3f(0.13, 0.139, 0.15), parking * 0.10);
         let road = mix(street * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe);
         base = mix(road, base, smoothstep(-aa, aa, d));
     }
@@ -271,9 +271,9 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
 
-fn tarmac_base(world: vec3f, step: vec4f) -> vec3f {
+fn tarmac_base(world: vec3f, step: vec4f, hybrid: bool) -> vec3f {
     var street = vec3f(0.116, 0.106, 0.099);
-    if (frame.scenery.z > 0.0) {
+    if (hybrid) {
         // Use the surveyed median across the lanes. No camera pixels enter
         // the asphalt, so a photographed car cannot appear under a track.
         let shade = aerial.asphalt.x;

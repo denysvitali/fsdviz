@@ -31,7 +31,7 @@ struct Chunk {
     parts: Vec<Part>,
     visible: Vec<Range<u32>>,
     casts: Vec<Range<u32>>,
-    /// Between the camera and the car, or fading: needs [`BuildingsPainter::open`].
+    /// Between the camera and the car, or fading: dissolve along the sight line.
     open: bool,
 }
 
@@ -192,11 +192,8 @@ pub struct BuildingsPainter {
     photo: std::rc::Rc<Orthophoto>,
     module: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    /// The same walls dissolving. Only where needed: a shader that
-    /// discards costs the early depth test.
-    open: wgpu::RenderPipeline,
-    shadow: wgpu::RenderPipeline,
+    pipelines: Pipelines,
+    map_only: bool,
     tiles: Vec<Tile>,
     /// Built with the rest: the first bridge comes up mid-drive.
     bridges: Bridges,
@@ -204,7 +201,14 @@ pub struct BuildingsPainter {
     pub shadows: bool,
 }
 
-fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> [wgpu::RenderPipeline; 3] {
+struct Pipelines {
+    // Each pair draws solid walls first, then those that dissolve.
+    photo: [wgpu::RenderPipeline; 2],
+    map: [wgpu::RenderPipeline; 2],
+    shadow: wgpu::RenderPipeline,
+}
+
+fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> Pipelines {
     let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
@@ -214,11 +218,12 @@ fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLay
     // Blended (with depth): they fade into the haze with distance and in
     // with registration quality, over the aerial imagery.
     let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-    [
-        kit.pipeline(&pipe("buildings", "vs_buildings", "fs_buildings", blend)),
-        kit.pipeline(&pipe("open buildings", "vs_buildings", "fs_buildings_open", blend)),
-        kit.shadow_pipeline(&pipe("buildings shadow", "vs_buildings_shadow", "fs_shadow", None)),
-    ]
+    let walls = |label, fs| kit.pipeline(&pipe(label, "vs_buildings", fs, blend));
+    Pipelines {
+        photo: [walls("buildings", "fs_buildings"), walls("open buildings", "fs_buildings_open")],
+        map: [walls("map buildings", "fs_map_buildings"), walls("open map buildings", "fs_map_buildings_open")],
+        shadow: kit.shadow_pipeline(&pipe("buildings shadow", "vs_buildings_shadow", "fs_shadow", None)),
+    }
 }
 
 impl BuildingsPainter {
@@ -228,7 +233,7 @@ impl BuildingsPainter {
         bindings.extend(orthophoto::BINDINGS);
         bindings.push((14, Binding::Texture));
         let layout = kit.layout("buildings", &bindings);
-        let [pipeline, open, shadow] = pipelines(&kit, &module, &layout);
+        let pipelines = pipelines(&kit, &module, &layout);
         let photo = Orthophoto::shared(photo, &kit);
         // A single shared atlas for the whole town (3 MiB with mips).
         // Native uploads it once with the rest of the warm-up textures.
@@ -242,7 +247,7 @@ impl BuildingsPainter {
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
             facades,
-            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipeline, open, shadow,
+            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines, map_only: false,
             tiles: Vec::new(), visible: false, shadows: false,
         }
     }
@@ -284,7 +289,7 @@ impl BuildingsPainter {
         if self.kit.target != target {
             self.kit.target = target;
             self.bridges = Bridges::new(&self.kit, &self.photo);
-            [self.pipeline, self.open, self.shadow] = pipelines(&self.kit, &self.module, &self.layout);
+            self.pipelines = pipelines(&self.kit, &self.module, &self.layout);
         }
     }
 
@@ -380,7 +385,7 @@ impl Painter for BuildingsPainter {
         let uniform = self.kit.uniform("buildings warm", &<TileUniform as bytemuck::Zeroable>::zeroed());
         let parts = self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, &STANDING);
         let group = self.group(&uniform, &parts);
-        for pipeline in [&self.pipeline, &self.open] {
+        for pipeline in self.pipelines.photo.iter().chain(&self.pipelines.map) {
             super::paint::warm_flat::<Vertex>(&self.kit, pass, pipeline, &group);
         }
         self.bridges.warm(&self.kit, pass);
@@ -389,6 +394,7 @@ impl Painter for BuildingsPainter {
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
         if !self.visible { return; }
         let map = frame.scenery[1] > 0.5;
+        self.map_only = map && frame.scenery[2] == 0.;
         // Light pools follow the terrain directly, independent of their building.
         // Footings can extend to the bed below a bridge even when a
         // building itself stands on the bank.
@@ -431,7 +437,7 @@ impl Painter for BuildingsPainter {
     fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.casts_shadow() {
             if self.shadows {
-                self.draw(pass, &self.shadow, |c| &c.casts);
+                self.draw(pass, &self.pipelines.shadow, |c| &c.casts);
             }
             self.bridges.draw(pass, true);
         }
@@ -443,8 +449,9 @@ impl Painter for BuildingsPainter {
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.visible {
-            self.draw(pass, &self.pipeline, |c| if c.open { &[] } else { &c.visible });
-            self.draw(pass, &self.open, |c| if c.open { &c.visible } else { &[] });
+            let [solid, open] = if self.map_only { &self.pipelines.map } else { &self.pipelines.photo };
+            self.draw(pass, solid, |c| if c.open { &[] } else { &c.visible });
+            self.draw(pass, open, |c| if c.open { &c.visible } else { &[] });
             self.bridges.draw(pass, false);
         }
     }

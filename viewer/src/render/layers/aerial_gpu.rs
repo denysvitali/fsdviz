@@ -198,6 +198,9 @@ struct AerialPainter {
     photo_layout: wgpu::BindGroupLayout,
     shared: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
+    map_pipeline: wgpu::RenderPipeline,
+    map_only: bool,
+    road_photo: bool,
     /// Built for the first hill: the mesh, and what is left of the flat
     /// ground above sunken land.
     raised: Option<[wgpu::RenderPipeline; 2]>,
@@ -236,7 +239,7 @@ impl AerialPainter {
         let layout = kit.layout("aerial", &[(8, Binding::Uniform), (9, Binding::Uniform), (10, Binding::Texture), (11, Binding::Texture), (12, Binding::Texture),
             (13, Binding::Texture), (14, Binding::Sampler), (15, Binding::Texture), (16, Binding::Texture), (17, Binding::Texture), (18, Binding::Texture)]);
         let photo_layout = kit.layout("aerial photo", &[(0, Binding::Texture), (1, Binding::Sampler)]);
-        let (pipeline, credit_pipeline) = Self::build(&kit, &module, &layout, &photo_layout);
+        let [pipeline, map_pipeline, credit_pipeline] = Self::build(&kit, &module, &layout, &photo_layout);
         let roof_pipeline = Self::roof_pipeline(&kit, &photo_layout);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("aerial"),
@@ -287,6 +290,9 @@ impl AerialPainter {
             layout,
             photo_layout,
             pipeline,
+            map_pipeline,
+            map_only: false,
+            road_photo: false,
             raised: None,
             sunk: false,
             credit_pipeline,
@@ -297,7 +303,7 @@ impl AerialPainter {
         }
     }
 
-    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, photo: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, photo: &wgpu::BindGroupLayout) -> [wgpu::RenderPipeline; 3] {
         let pipe = |label, vs, fs, buffers| Pipe {
             label,
             module,
@@ -309,11 +315,12 @@ impl AerialPainter {
             cull: None,
             depth_write: false,
         };
-        (
+        [
             kit.pipeline_with(&pipe("aerial", "vs_aerial", "fs_aerial", &[]), photo),
+            kit.pipeline_with(&pipe("map ground", "vs_aerial", "fs_map", &[]), photo),
             // Clip z 0 passes LessEqual everywhere: the credit is never hidden.
             kit.pipeline(&pipe("aerial credit", "vs_credit", "fs_credit", &[Some(floats(3, wgpu::VertexStepMode::Vertex, &CREDIT_ATTRS))])),
-        )
+        ]
     }
 
     fn raise(&mut self) {
@@ -446,7 +453,7 @@ impl Painter for AerialPainter {
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         let blank = self.blank();
         pass.set_bind_group(2, &blank, &[]);
-        for pipeline in [&self.pipeline].into_iter().chain(self.raised.iter().flatten()) {
+        for pipeline in [&self.pipeline, &self.map_pipeline].into_iter().chain(self.raised.iter().flatten()) {
             super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, pipeline, &self.shared);
         }
         super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, &self.credit_pipeline, &self.shared);
@@ -454,6 +461,8 @@ impl Painter for AerialPainter {
 
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
         if self.draws.is_empty() { return; }
+        // A road can retain some photographic paint while coverage fades.
+        self.map_only = frame.scenery[1] > 0.5 && frame.scenery[2] == 0. && !self.road_photo;
         let planes = super::meadow::frustum(glam::Mat4::from_cols_array_2d(&frame.view_proj));
         for tile in &mut self.draws {
             let reach = if tile.squares > 0 { [-super::bridges::hollow::MOST, super::hillside::MOST] } else { [0.; 2] };
@@ -477,7 +486,7 @@ impl Painter for AerialPainter {
                 pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
             }
         }
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(if self.map_only { &self.map_pipeline } else { &self.pipeline });
         let mut first = 0;
         // Neighbours without a photo of their own share one.
         for run in self.draws.chunk_by(|a, b| a.group == b.group) {
@@ -846,7 +855,7 @@ impl SceneLayer for Aerial {
         if self.target != Some(r.target()) {
             self.target = Some(r.target());
             p.kit.target = r.target();
-            (p.pipeline, p.credit_pipeline) = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
+            [p.pipeline, p.map_pipeline, p.credit_pipeline] = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
             if p.raised.take().is_some() { p.raise(); }
             r.request_redraw();
         }
@@ -1153,6 +1162,7 @@ impl SceneLayer for Aerial {
         {
             return;
         }
+        p.road_photo = uniform.road[2] != 0.;
         p.kit.write(&p.uniform, &uniform);
         p.kit.queue.write_buffer(&p.leaves, 0, bytemuck::cast_slice(&leaves));
         p.draws = groups;

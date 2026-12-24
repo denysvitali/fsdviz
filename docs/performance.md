@@ -72,9 +72,12 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 
 ## Keep frames short
 
+- Cull the camera and sun passes separately. Offscreen cars and buildings can cast visible shadows. Bounds include spinning tyres, moving building parts, raised ground and land below bridges. Keep neighbouring building draws together across short gaps in the index buffer.
 - Generated traffic shells share vertices between two index lists. The sun pass uses the simpler silhouette. The camera pass switches when the projected 24 mm error at the nearest edge is under one display pixel. Inspection keeps the detailed mesh. Keep the simplification tolerance in `scripts/models.mjs` and the distance test in `traffic.rs` in sync.
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames.
-- [Read ahead](../viewer/src/analysis/read_ahead.rs) one scan channel per idle frame. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
+- [Read ahead](../viewer/src/analysis/read_ahead.rs) up to three scans of an area or paint channel per idle frame. A seek completes any unfinished average before showing it. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
+- Without a current scan, replay can [fit the next road section](../viewer/src/analysis/world.rs) over several frames. Only publish it at the usual tenth of a second, with the same pose prefix as an immediate seek.
+- In the browser, a [parking worker](../viewer/src/analysis/parking/worker.rs) decodes the JPEGs, accumulates the paint and returns the last result of each batch. A viewer gets its own worker on the first scan. After 15 seconds idle the next request rebuilds from retained scans. Hosts without the worker and browsers without OffscreenCanvas use the local tracer.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
 - The AP pane must build and draw every pipeline before it reports ready. The controller hands back to stock after a second without a frame, and compiling for the first map tiles took longer. Create it on the layer's first `update`, whatever that shows, and draw it once in `Painter::warm`.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in scene.wgsl), or by vertex index (`Leaf` in aerial.wgsl).

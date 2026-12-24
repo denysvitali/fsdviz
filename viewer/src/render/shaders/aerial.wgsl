@@ -153,7 +153,7 @@ fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     // bank: higher up a line of equal depth shows the field's cells.
     sunk = low && in.world.y < BED - 1.2;
     hill = select(smoothstep(0.3, 0.8, in.world.y - AERIAL_Y), smoothstep(0.4, 1.2, BED - in.world.y), low);
-    let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map));
+    let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map), false);
     if (low) { return colour; }
     // The mesh is coarser than a kerb: our road and its paint stay flat, also
     // where a bank reaches over it. Higher up a hole would show what is under
@@ -705,17 +705,28 @@ fn flags(world: vec2f, pixel: f32, past: f32) -> vec3f {
 @fragment
 fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
     if (sunk_at(in.world.xz) > 0.03) { discard; }
-    return aerial_colour(in);
+    return aerial_colour(in, false);
 }
 
-fn aerial_colour(in: AerialOut) -> vec4f {
+// Keep the same kerbs, material, shadows and coverage. A constant here
+// lets the driver remove all the photo processing from the 3D map.
+@fragment
+fn fs_map(in: AerialOut) -> @location(0) vec4f {
+    if (sunk_at(in.world.xz) > 0.03) { discard; }
+    return aerial_colour(in, true);
+}
+
+fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
+    let mapped = map_only || frame.scenery.y > 0.5;
+    let hybrid = !map_only && frame.scenery.z > 0.;
+    let trust = select(aerial.road.z, 0., map_only);
     // Derivatives first, in uniform control flow.
     // A mild unsharp mask against a level-coarser copy offsets bilinear
     // softness; the difference is clamped so edges never ring.
     var sharp = vec3f(0.);
     var texel = vec3f(0.);
     var streaks = 0.;
-    if (frame.scenery.y < 0.5 || frame.scenery.z > 0. || aerial.road.z > 0.) {
+    if (!mapped || hybrid || trust > 0.) {
         sharp = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y).rgb;
         let soft = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y + 1.5).rgb;
         texel = clamp(sharp + clamp(sharp - soft, vec3f(-0.06), vec3f(0.06)) * 0.6, vec3f(0.0), vec3f(1.0));
@@ -746,7 +757,7 @@ fn aerial_colour(in: AerialOut) -> vec4f {
     let end = aerial.overlay.z;
     let ahead = -in.world.z;
     let fade_length = min(38.0, max(13.0, end * mix(0.58, 0.36, aerial.overlay.w)));
-    let reach = max(select(0.0, aerial.wake.x, frame.scenery.y > 0.5), 1.0 - smoothstep(max(7.0, end - fade_length), max(10.0, end), ahead));
+    let reach = max(select(0.0, aerial.wake.x, mapped), 1.0 - smoothstep(max(7.0, end - fade_length), max(10.0, end), ahead));
     surface *= reach * (1. - hill);
     // Continue the kerb around the back of a parking bay. Masking it
     // under parked cars would leave a gap in the footway on both sides.
@@ -762,7 +773,7 @@ fn aerial_colour(in: AerialOut) -> vec4f {
         * smoothstep(0.0, 0.35, beyond - kerb) * reach;
     let coverage = alpha;
     let base = aerial.asphalt.x;
-    let confidence = smoothstep(0.009, 0.026, base) * aerial.road.z;
+    let confidence = smoothstep(0.009, 0.026, base) * trust;
     var stripe = 0.0;
     if (surface * confidence > 0.05 && beyond < 0.0 && r < 80.0) {
         stripe = white_paint(in, tangent, offset, sharp, base, aa);
@@ -778,16 +789,16 @@ fn aerial_colour(in: AerialOut) -> vec4f {
     // must not cross an island. Ease back to the image beyond its edges.
     var local = vec4f(0.);
     let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.) * aerial.map_uv[0].w;
-    if (frame.scenery.y > 0.5 || scans > 0. || aerial.markings[0].w > 0.) {
+    if (mapped || scans > 0. || aerial.markings[0].w > 0.) {
         let edge = map_edge(in.world.xz, tangent, estimate, select(1e3, offset, in.masked > 0.5), reach, measured, marked);
         past_kerb = edge.d;
         var weight = 1.;
-        if (frame.scenery.y < 0.5) {
+        if (!mapped) {
             let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
             weight = max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d)));
         }
         if (weight > 0.001) {
-            let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step, drive);
+            let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step, drive, hybrid);
             local = vec4f(map * coverage, weight);
             if (weight > 0.999) {
                 return vec4f(mix(map, PERCEIVED, tint) * coverage, coverage);

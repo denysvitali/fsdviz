@@ -286,28 +286,39 @@ fn opened(in: BuildingOut) -> f32 {
     return max(sight, 1.0 - in.stands);
 }
 
+fn dissolved(in: BuildingOut) -> bool {
+    let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
+    return grid < opened(in);
+}
+
 @fragment
 fn fs_buildings(in: BuildingOut) -> @location(0) vec4f {
-    return building(in);
+    return building(in, false, false);
 }
 
 @fragment
 fn fs_buildings_open(in: BuildingOut) -> @location(0) vec4f {
-    let colour = building(in);
-    let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
-    if (grid < opened(in)) {
-        discard;
-    }
-    return colour;
+    return building(in, false, dissolved(in));
 }
 
-fn building(in: BuildingOut) -> vec4f {
+// The plain map needs neither the roof photos nor the satellite materials.
+@fragment
+fn fs_map_buildings(in: BuildingOut) -> @location(0) vec4f {
+    return building(in, true, false);
+}
+
+@fragment
+fn fs_map_buildings_open(in: BuildingOut) -> @location(0) vec4f {
+    return building(in, true, dissolved(in));
+}
+
+fn building(in: BuildingOut, map_only: bool, hidden: bool) -> vec4f {
     // Derivatives first, in uniform control flow.
     let blur = fwidth(in.facade);
     let rise = fwidth(in.world.y);
     var around = vec4f(0.);
     var roof_photo = vec4f(0.);
-    if (frame.scenery.y < 0.5 || frame.scenery.z > 0.) {
+    if (!map_only) {
         let near_uv = ortho_uv(ortho.near, in.photo);
         let far_uv = ortho_uv(ortho.far, in.photo);
         let near = textureSample(ortho_near, ortho_sampler, near_uv) * inside(near_uv);
@@ -317,14 +328,14 @@ fn building(in: BuildingOut) -> vec4f {
         roof_photo = near + far * (1.0 - near.a);
     }
     let alpha = tile.params.x * (1.0 - smoothstep(FADE_NEAR, FADE_FAR, length(in.world.xz)));
-    if (alpha <= 0.003) {
+    if (hidden || alpha <= 0.003) {
         discard;
     }
     let n = normalize(in.normal);
     var albedo = in.colour;
     let grey = dot(albedo, vec3f(0.2126, 0.7152, 0.0722));
     let kind = in.material & 15u;
-    if (frame.scenery.y > 0.5) {
+    if (map_only || frame.scenery.y > 0.5) {
         if (kind == MAP_SPILL) {
             let spill = map_spill(in) * (1.0 - haze(in.world));
             if (spill.r < 0.004) {
@@ -333,7 +344,7 @@ fn building(in: BuildingOut) -> vec4f {
             return vec4f(finish(spill) * alpha, 0.0);
         }
         albedo = map_building(in, n, blur);
-        if (frame.scenery.z > 0.0 && kind != 5u) {
+        if (!map_only && frame.scenery.z > 0.0 && kind != 5u) {
             let luma = vec3f(0.2126, 0.7152, 0.0722);
             let detail = dot(albedo, luma) / max(dot(in.colour, luma), 0.01);
             albedo = mix(albedo, hybrid_building(albedo, detail, n, roof_photo, around), frame.scenery.z);
