@@ -429,7 +429,6 @@ impl Overlay {
         let behind = if m.follow { !reverse } else { reverse };
         match Reading::of(fp, m.contour) {
             Reading::NoData if full && m.status => o.status(fp, behind, "NO DATA"),
-            Reading::NoReturns if full && m.status => o.status(fp, behind, "NO RETURNS"),
             Reading::Unconfirmed if full && m.status => o.status(fp, behind, "UNCONFIRMED"),
             Reading::Measured(c) => {
                 o.gaps(fp, &c);
@@ -724,7 +723,7 @@ mod tests {
 
     #[test]
     fn chip_text_has_glyphs_and_sets_proportionally() {
-        for text in ["STOP", "NO DATA", "NO RETURNS", "UNCONFIRMED", "0123456789 cm"] {
+        for text in ["STOP", "NO DATA", "UNCONFIRMED", "0123456789 cm"] {
             assert!(text.chars().all(|c| c == ' ' || glyph(c).is_some()), "{text}");
         }
         // A 1 is narrower than an 8; a trailing space counts.
@@ -767,7 +766,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_states_say_so_and_draw_no_zones() {
+    fn missing_data_says_so_and_empty_space_draws_no_zones() {
         let arc = Arc::new(crate::log::ape::REVERSE, 0.0, CAR.wheelbase);
         let empty: Vec<i16> = (0..360)
             .flat_map(|k| {
@@ -777,11 +776,13 @@ mod tests {
             .collect();
         let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, parking: true, follow: true };
         let o = Overlay::build(&moment(Some(Contour::new(&empty)), arc, 1.0));
-        assert_eq!(o.labels, ["NO RETURNS"]);
-        assert!(o.screen.iter().all(|v| v.position[2] < CAR.front as f32));
+        assert!(o.labels.is_empty() && o.screen.is_empty());
         assert!(!styles(&o).contains(&(Style::Gap as u8)));
         // The corridor still shows where the car will go.
         assert!(o.vertices.iter().any(|v| v.position[2] > CAR.rear as f32 + 2.0));
+        let reversing = Overlay::build(&moment(None, arc, 1.0));
+        assert_eq!(reversing.labels, ["NO DATA"]);
+        assert!(reversing.screen.iter().all(|v| v.position[2] < CAR.front as f32));
         let stopped = Overlay::build(&moment(None, None, 1.0));
         assert_eq!(stopped.labels, ["NO DATA"]);
         assert!(stopped.screen.iter().all(|v| v.position[2] > CAR.rear as f32));

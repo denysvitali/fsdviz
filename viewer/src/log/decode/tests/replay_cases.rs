@@ -152,7 +152,7 @@ fn synthetic_street() {
     let heads = log.signals.items(log.signals.sample(8.).unwrap());
     assert_eq!(heads.iter().map(|h| h.state).collect::<Vec<_>>(), [1, 2]);
     assert_eq!(log.gear_at(2.), ape::DRIVE);
-    assert_eq!(overlay(&log, 2., ape::REVERSE).labels, ["NO RETURNS"]);
+    assert!(overlay(&log, 2., ape::REVERSE).labels.is_empty());
     assert!(overlay(&log, 8., ape::DRIVE).labels.is_empty());
     assert_eq!(shape(&displayed(&log, 2., true)[0]), Shape::Block);
     assert_eq!(shape(&displayed(&log, 3.4, true)[0]), Shape::Bus);
@@ -172,12 +172,6 @@ fn export_street() {
 }
 
 #[test]
-fn crawl_without_parking_status() {
-    let log = read(&street());
-    assert!(overlay(&log, 2., log.gear_at(2.)).labels.is_empty());
-}
-
-#[test]
 fn loading_is_not_missing() {
     let mut b = crate::log::LogBuilder::file_backed();
     b.push(&file(&[(0., horizon())]));
@@ -185,11 +179,12 @@ fn loading_is_not_missing() {
     let cold = log.clone(); // file index intact, decoded cache empty
     assert_eq!(cold.proximity_first_time(), Some(0.));
     let fp = Footprint::from_bounds(-3.7, 1., 1.05, 2.8);
-    let labels = |log, t| Moment::at(log, t, fp, ape::REVERSE, 1., |m| Overlay::build(&m).labels);
-    assert!(labels(&cold, 0.).is_empty());
+    let labels = |log, t, gear| Moment::at(log, t, fp, gear, 1., |m| Overlay::build(&m).labels);
+    assert!(labels(&cold, 0., ape::REVERSE).is_empty());
     assert_eq!(cold.contour_cache.take_wanted().len(), 1);
-    assert_eq!(labels(&log, 0.), ["NO RETURNS"]);
-    assert_eq!(labels(&cold, 0.5), ["NO DATA"]);
+    assert_eq!(labels(&cold, 0.5, ape::REVERSE), ["NO DATA"]);
+    // Crawling forward in traffic isn't parking.
+    assert!(labels(&cold, 0.5, ape::DRIVE).is_empty());
 }
 
 #[test]

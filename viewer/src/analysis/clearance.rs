@@ -227,7 +227,7 @@ pub enum Reading {
     /// No contour within the last 0.5 s.
     NoData,
     /// A contour with every return at the horizon. Recordings show this
-    /// while reversing into a bay, so it must not read as clear.
+    /// while reversing into a bay, so nothing may call it clear.
     NoReturns,
     /// Returns the car doesn't confirm (flag clear): drawn, not measured.
     Unconfirmed,
