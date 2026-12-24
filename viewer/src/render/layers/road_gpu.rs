@@ -215,6 +215,7 @@ pub struct SurfaceGpu {
     fast: bool,
     /// What draws this frame.
     pub show_bank: bool,
+    /// The floor over the bank is out of sight: a plain colour will do.
     pub covered: bool,
     pub hidden: bool,
 }
@@ -493,7 +494,7 @@ impl SurfaceGpu {
         }
         pass.set_vertex_buffer(0, self.floor_vertices.slice(..));
         pass.set_index_buffer(self.floor_indices.slice(..), wgpu::IndexFormat::Uint32);
-        let sealed = self.show_bank && self.covered;
+        let sealed = self.covered;
         pass.draw_indexed(0..if sealed { self.floor_perimeter } else { self.floor_total }, 0, 0..1);
         if sealed {
             pass.set_pipeline(&self.seal);

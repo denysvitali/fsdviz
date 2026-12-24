@@ -36,7 +36,7 @@ use crate::analysis::terrain::{Brackets, Key, ScanAverages, ScanChannel, Timelin
 use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
-use crate::render::quality::Quality;
+use crate::render::quality::{Quality, SceneryDetail};
 use super::{laid::{self, Laid}, pavement::Paved};
 use crate::{render::renderer::Pavement, ui::layers::Light};
 use crate::render::renderer::{Painter, Renderer};
@@ -212,6 +212,8 @@ struct Inputs {
     /// The walls and the laid road follow them, and they may arrive while
     /// paused.
     around: [u64; 5],
+    /// The map covers what a scan does.
+    covered: bool,
     hills: [[f32; 4]; 2],
 }
 
@@ -255,6 +257,8 @@ struct Analysis {
     /// This frame averaged a scan.
     encoded: bool,
     estimate: Option<(u64, bool)>,
+    /// The estimate the first slot holds.
+    drawn: Option<(u64, bool)>,
     bank: Option<(u64, bool)>,
     pixels: Vec<u8>,
     area: Vec<u8>,
@@ -273,6 +277,7 @@ impl Analysis {
             refining: false,
             encoded: false,
             estimate: None,
+            drawn: None,
             bank: None,
             pixels: vec![0; COUNT],
             area: vec![0; COUNT],
@@ -479,6 +484,8 @@ pub struct Road {
     view_key: Option<ViewKey>,
     /// Surface state the relief mesh was refined for.
     shown: bool,
+    /// The map covers the scans and the floor below them.
+    unseen: bool,
     pose: Option<PoseSample>,
     road_view: RoadView,
 }
@@ -558,6 +565,7 @@ impl Road {
             inputs: None,
             view_key: None,
             shown: false,
+            unseen: false,
             pose: None,
             road_view: RoadView::default(),
         }
@@ -597,8 +605,9 @@ impl Road {
     /// scene.ts `staticRoad.update`'s surface half: fills and registers the
     /// four slots. Returns the front brackets when the surface shows.
     /// While playing, a slot keeps an outdated average of its scan until a
-    /// frame has nothing else to average: two at once miss a frame.
-    fn surfaces(a: &mut Analysis, tl: &Timeline, f: &Frame, pose: Option<&PoseSample>, show: bool) -> Option<Brackets> {
+    /// frame has nothing else to average: two at once miss a frame. Leaves
+    /// them all as they are where nothing shows them (`unseen`).
+    fn surfaces(a: &mut Analysis, tl: &Timeline, f: &Frame, pose: Option<&PoseSample>, show: bool, unseen: bool) -> Option<Brackets> {
         let log = f.log;
         let pair = if !show {
             None
@@ -619,6 +628,7 @@ impl Road {
         let contours = f.layers.has(Toggle::Contours);
         a.refining = false;
         a.encoded = false;
+        if unseen { return pair; }
         let mut outdated = vec![];
         for slot in 0..4 {
             let history = slot >= 2;
@@ -687,6 +697,26 @@ impl Road {
             }
             live_coverage(&mut a.surface.layers[slot], &a.area, &mut a.pixels, &mut a.scratch);
         }
+    }
+
+    /// Fills the first slot from the lanes where there is no scan.
+    fn estimated(a: &mut Analysis, gpu: &mut SurfaceGpu, f: &Frame, s: &Section) -> bool {
+        let layer = &mut a.surface.layers[0];
+        let landscape = a.estimate.is_some_and(|(_, landscape)| landscape);
+        if a.drawn != a.estimate {
+            if landscape {
+                super::lane_road::estimate(&mut a.area, f.log, s);
+                super::lane_road::encode(layer, &a.area, &mut a.pixels);
+            } else {
+                super::lane_road::flat(layer, f.log, s, &mut a.area, &mut a.pixels);
+            }
+            a.slots[0] = None;
+            a.drawn = a.estimate;
+        }
+        a.surface.align(0, f.pose.as_ref(), Some(&s.origin));
+        if landscape { return false; }
+        let layer = &mut a.surface.layers[0];
+        super::lane_road::aprons(layer, f.tracks, &mut a.area, &mut a.pixels).is_some_and(|part| gpu.patch(0, layer, part))
     }
 
     /// Paints the laid road with the front slot alone.
@@ -826,7 +856,7 @@ impl SceneLayer for Road {
             // Key IDs start at one again in the successor window.
             a.averages = ScanAverages::new(a.surface.fast);
             a.slots = [None; 4];
-            a.estimate = None;
+            (a.estimate, a.drawn) = (None, None);
             a.bank = None;
             // Confirmed crossings hold poses, not packet indices, across windows.
         }
@@ -947,15 +977,22 @@ impl SceneLayer for Road {
         let has = |t: Toggle| f.layers.has(t);
         let raw = f.layers.raw_raster();
         let image = f.log.raster.sample(f.time).is_some();
+        // Its ground is opaque farther out than any scan reaches (aerial_gpu.rs).
+        let covered = r.draped && r.display_mode.uses_map() && f.layers.render_mode().uses_map() && has(Toggle::RealBuildings)
+            && r.parked.is_none() && r.scenery_detail() != SceneryDetail::Off
+            && r.scenery.geo(&f.log.route, f.poses, self.pose.as_ref(), f.time).is_some_and(|g| g.presence >= 1.);
         let inputs = Inputs {
             time: f.time, records: f.records, layers: f.layers, quality: f.quality, landscape: env.landscape,
-            around: [r.street_map.revision(), r.street_map.town.version, r.built.version.into(), r.scenery.solutions(), r.hillside.steps], hills: r.lift.placement,
+            around: [r.street_map.revision(), r.street_map.town.version, r.built.version.into(), r.scenery.solutions(), r.hillside.steps], covered, hills: r.lift.placement,
         };
         let mut changed = false;
         if self.inputs != Some(inputs) {
             self.inputs = Some(inputs);
             let pose = f.pose;
-            let pair = Self::surfaces(analysis, &self.timeline, f, pose.as_ref(), !signals_only && image && !raw);
+            // The map draws the laid road, and nothing shows the scan itself.
+            self.unseen = covered && self.seen.is_some_and(|(_, laid)| laid);
+            let show = !signals_only && image && !raw;
+            let pair = Self::surfaces(analysis, &self.timeline, f, pose.as_ref(), show, self.unseen);
             // Recorded scans take priority. A missing lane packet at a
             // junction must not erase the driven path or crossing traffic.
             let infer = pose.filter(|_| !signals_only && !raw && pair.is_none() && f.log.lanes.packets.index_at(f.time).is_some());
@@ -972,31 +1009,9 @@ impl SceneLayer for Road {
                 }
             }
             self.barriers.update(r, f, section);
-            if let Some(s) = section.filter(|_| has(Toggle::Contours)) {
-                let key = (s.revision, env.landscape);
-                if analysis.estimate != Some(key) {
-                    let layer = &mut analysis.surface.layers[0];
-                    if env.landscape {
-                        super::lane_road::estimate(&mut analysis.area, f.log, s);
-                        super::lane_road::encode(layer, &analysis.area, &mut analysis.pixels);
-                    } else {
-                        super::lane_road::flat(layer, f.log, s, &mut analysis.area, &mut analysis.pixels);
-                    }
-                    analysis.slots[0] = None;
-                    analysis.estimate = Some(key);
-                }
-                analysis.surface.align(0, pose.as_ref(), Some(&s.origin));
-                if !env.landscape {
-                    let layer = &mut analysis.surface.layers[0];
-                    if let Some(part) = super::lane_road::aprons(layer, f.tracks, &mut analysis.area, &mut analysis.pixels) {
-                        changed |= p.surface.patch(0, layer, part);
-                    }
-                }
-            } else {
-                analysis.estimate = None;
-            }
+            let estimate = section.filter(|_| has(Toggle::Contours));
+            analysis.estimate = estimate.map(|s| (s.revision, env.landscape));
             self.shown = (pair.is_some() || analysis.estimate.is_some()) && has(Toggle::Contours);
-            changed |= p.surface.upload(&analysis.surface);
             let laid = pose.filter(|_| mapped && !f.live_edge && !raw && (pair.is_some() || analysis.estimate.is_some_and(|(_, landscape)| !landscape)) && !has(Toggle::Boundaries)).filter(|pose| {
                 // At a paused seek, don't make the street wait for a GPU
                 // frame between each pair of CPU steps. Distant widths
@@ -1017,14 +1032,26 @@ impl SceneLayer for Road {
                 self.laid.1 = state == Some(true);
                 state.is_some()
             });
+            // Lanes guessed while manoeuvring would reshape the street.
+            let guessed = r.display_mode.uses_map() && manoeuvring(f.log, f.time) >= 1.;
+            // The laid road just ended.
+            if self.unseen && (laid.is_none() || guessed || !replay) {
+                Self::surfaces(analysis, &self.timeline, f, pose.as_ref(), show, false);
+                self.unseen = false;
+            }
+            if !self.unseen {
+                match estimate {
+                    Some(s) => changed |= Self::estimated(analysis, &mut p.surface, f, s),
+                    None => analysis.drawn = None,
+                }
+                changed |= p.surface.upload(&analysis.surface);
+            }
             self.seen = None;
             // Release last frame's copy before the next scan writes the
             // outline, so the pixel buffer can be reused in place.
             r.pavement = None;
             if shares {
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
-                // Lanes guessed while manoeuvring would reshape the street.
-                let guessed = r.display_mode.uses_map() && manoeuvring(f.log, f.time) >= 1.;
                 // A live scan already holds the car's drivable area in red.
                 // Without it the map paints through the observed lanes, and
                 // the pavement stops where the short ego spline ends.
@@ -1051,7 +1078,7 @@ impl SceneLayer for Road {
             }
             // WebAssembly prepares an anchor on the main thread. Spread
             // the channels over frames and give the map its own turn.
-            if pair.is_some() && has(Toggle::Contours) && !changed {
+            if pair.is_some() && has(Toggle::Contours) && !changed && !self.unseen {
                 if let Some(a) = self.analysis.as_mut().filter(|a| !a.averages.direct() && !a.encoded) {
                     let crossings = !drawn && has(Toggle::Crossings);
                     if let Some(request) = next_request(f.log, &self.timeline, &a.averages, f.time, a.live, crossings) {
@@ -1114,7 +1141,7 @@ impl SceneLayer for Road {
                 [0, 0, if has(Toggle::VehicleLights) { 255 } else { 0 }, f.body_lamps[3] & crate::render::uniforms::Instance::REVERSE]
             },
             projected,
-            vertex_paving: self.shown && !scenery && r.live.is_some_and(|d| d.unshadowed()),
+            vertex_paving: self.shown && !self.unseen && !scenery && r.live.is_some_and(|d| d.unshadowed()),
             maps: m.version,
         };
         // A newly folded scan can change the paint at a stopped frame.
@@ -1127,8 +1154,8 @@ impl SceneLayer for Road {
             // An inferred curb can occlude a reported lane at a merge.
             // Keep the estimate flat unless decorative scenery is requested.
             p.surface.vertex_paving(view_key.vertex_paving.then_some(view_key.view_proj));
-            p.surface.show_bank = self.shown && !analysis.live && (!estimated || scenery);
-            p.surface.covered = !estimated && SurfaceGpu::over_bank(eye);
+            p.surface.show_bank = self.shown && !analysis.live && (!estimated || scenery) && !self.unseen;
+            p.surface.covered = self.unseen || p.surface.show_bank && !estimated && SurfaceGpu::over_bank(eye);
             // Tessellate in the section frame once. The vertex shader
             // registers that mesh at each pose without new index uploads.
             if let (Some(relief), true) = (analysis.relief.as_mut(), p.surface.show_bank && (!estimated || analysis.bank != analysis.estimate)) {
