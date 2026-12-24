@@ -2,12 +2,17 @@
 //! lots around buildings, then the mapped classes, all in linear RGB. Alpha
 //! holds how built up the neighbourhood is. `kinds` weighs the materials.
 use super::raster::{self, Segment};
-use super::{Class, Vec2, MAX_WORK, RIM, STEP};
+use super::walks::Piece;
+use super::{Class, Vec2, MAX_WORK, RIM, SPAN, STEP};
 use crate::scenery::mvt::ground::{Areas, Patch, Surface};
 use std::ops::Range;
 
 /// The grid spans the same square as the road distance (street_map.rs).
 pub const SIZE: usize = 512;
+/// Levels of ground.wgsl. Neither has a sidewalk nor a gravel shoulder, but
+/// at the higher one a kerb the car measured makes a sidewalk.
+const BARE: u8 = 60;
+const EDGED: u8 = 79;
 /// Unclassified open land, also beyond the grid (ground.wgsl `MEADOW`).
 const MEADOW: [u8; 3] = [54, 80, 33];
 const LOT: [u8; 3] = [47, 45, 42];
@@ -101,16 +106,8 @@ fn ease(low: f32, high: f32, v: f32) -> f32 {
 pub(super) const BLOCK: usize = 4;
 const BLOCKS: usize = SIZE / BLOCK;
 
-/// Sidewalks reach this far from the nearest dense block, in blocks of 3 m.
-const TOWN: usize = 10;
-/// And this far from what people on foot use, or all the way between two
-/// such places up to so far apart, in cells.
-const WALKED: f32 = 60. / STEP;
-const BETWEEN: f32 = 300. / STEP;
 /// Forecourts are this near a building, in blocks.
 const HOME: usize = 20;
-/// Metres of street judged at once.
-const PIECE: f32 = 24.;
 
 /// The highest level within `reach` blocks. Growing steps cover that without
 /// a gap, as long as none is longer than what is already covered.
@@ -130,29 +127,6 @@ fn spread(field: &mut Vec<u8>, reach: usize) {
         }
         *field = (0..BLOCKS * BLOCKS).map(|i| field[i % BLOCKS * BLOCKS + i / BLOCKS]).collect();
     }
-}
-
-/// Whether people walk at `p`: near one of `places`, or on the way from one
-/// to another, bends included.
-fn walked(p: Vec2, places: &[Vec2]) -> bool {
-    if places.iter().any(|q| (*q - p).length_squared() < WALKED * WALKED) { return true; }
-    let mut around = [f32::INFINITY; 12];
-    for d in places.iter().map(|q| *q - p) {
-        let far = d.length_squared();
-        if far < BETWEEN * BETWEEN {
-            let k = (d.to_angle().rem_euclid(std::f32::consts::TAU) * (12. / std::f32::consts::TAU)) as usize % 12;
-            around[k] = around[k].min(far.sqrt());
-        }
-    }
-    (0..12).any(|k| (4..9).any(|across| around[k] + around[(k + across) % 12] < BETWEEN))
-}
-
-/// Whether a place at `p`, give or take `slack` cells, can matter to a
-/// street on the grid.
-pub(super) fn matters(p: Vec2, slack: f32) -> bool {
-    // The middle of a piece can lie this far off the grid.
-    let reach = Vec2::splat(BETWEEN + 60. / STEP + slack);
-    p.cmpgt(-reach).all() && p.cmplt(reach + SIZE as f32).all()
 }
 
 /// Whether the bounds of a patch meet the grid. Most of a tile is off it.
@@ -255,14 +229,6 @@ pub(super) struct Painter {
     work: usize,
 }
 
-/// The pieces of street with sidewalks.
-#[derive(Default)]
-pub(super) struct Walks {
-    /// Dense blocks, spread to the streets around them.
-    town: Vec<u8>,
-    pieces: Vec<Segment>,
-}
-
 const MAX_CROSSINGS: usize = 2 * SIZE * SIZE;
 
 /// Zones and roofs first, then [`Painter::settle`], then the cover.
@@ -314,62 +280,35 @@ impl Painter {
         }
     }
 
-    /// Where a street has sidewalks. The lot beside it says little: a park
-    /// or a lake lies across from the town, gardens hide behind a footway.
-    /// So streets with homes have them in town, and through roads near
-    /// mapped crossings and footways (`places`, in cells, or None before the
-    /// details load) or, main roads, between buildings. Elsewhere it takes a
-    /// kerb the car measured (ground.wgsl).
-    pub fn walks(&self, segments: &[Segment], places: Option<impl Iterator<Item = Vec2>>) -> Walks {
-        let mut town: Vec<u8> = self.blocks[0].iter().zip(&self.blocks[1])
-            .map(|(&d, &z)| (level(f32::from(d) / 255., f32::from(z) / 255.) * 255.) as u8).collect();
-        let built = town.clone();
-        spread(&mut town, TOWN);
-        // One of several within a few metres is enough.
-        let places = places.map(|points| {
-            let spot = |p: &Vec2| (*p / 12.).to_array().map(|v| v.floor() as i32);
-            let mut places: Vec<Vec2> = points.filter(|&p| matters(p, 0.)).collect();
-            places.sort_unstable_by_key(spot);
-            places.dedup_by_key(|p| spot(p));
-            places
-        });
-        // Long straight pieces are judged bit by bit.
-        let pieces = segments.iter().filter(|s| (Class::Living..Class::Trunk).contains(&s.class)).flat_map(|s| {
-            let n = (s.a.distance(s.b) / PIECE).ceil().max(1.) as usize;
-            let homes = matches!(s.class, Class::Living | Class::Residential);
-            let (places, built) = (places.as_ref(), &built);
-            (0..n).filter_map(move |k| {
-                let at = |k: usize| s.a.lerp(s.b, k as f32 / n as f32);
-                let piece = Segment { a: at(k), b: at(k + 1), ends: [s.ends[0] && k == 0, s.ends[1] && k + 1 == n], ..*s };
-                if !piece.on_grid() { return None; }
-                let middle = (piece.a + piece.b) * 0.5 / STEP + SIZE as f32 * 0.5;
-                let between = || {
-                    let [x, y] = middle.to_array().map(|v| (v as usize).min(SIZE - 1) / BLOCK);
-                    built[y * BLOCKS + x] > 127
-                };
-                (homes || s.class > Class::Tertiary && between() || places.is_none_or(|places| walked(middle, places))).then_some(piece)
-            })
-        }).collect();
-        Walks { town, pieces }
-    }
-
-    /// Lays the sidewalks of `rows`. A yard or a lot has none, however dense
-    /// the town around it.
-    pub fn sidewalks(&mut self, rows: Range<usize>, Walks { town, pieces }: &Walks, roads: &[u8], work: &mut usize) {
-        // Of ground.wgsl's limits: no sidewalk, but no gravel shoulder either.
-        const EDGED: u8 = 79;
+    /// Lays the sidewalks of `rows` along the streets that have them.
+    pub fn sidewalks(&mut self, rows: Range<usize>, pieces: &[Piece], roads: &[u8], work: &mut usize) {
         for cover in &mut self.land.cover[rows.start * SIZE..rows.end * SIZE] {
             cover[3] = cover[3].min(EDGED);
         }
-        for s in pieces {
-            raster::visit_rows(s, rows.clone(), work, |i, near| {
-                // Wide streets go on well past the mapped edge. In a corner
-                // the rounded kerb is nearer than either street's own.
-                let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
-                if (near.d <= nearest + raster::ROUNDED + 0.1 || nearest >= RIM - 0.1) && town[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] > 127 {
-                    self.land.cover[i][3] = 255;
-                }
-            });
+        // One street's sidewalk goes on across the mouth of the next.
+        for laid in [false, true] {
+            for Piece { road, sides } in pieces.iter().filter(|p| p.sides.iter().any(|s| if laid { s.width != [0.; 2] } else { s.never })) {
+                let along = road.b - road.a;
+                let long = along.length_squared().max(1e-6);
+                raster::visit_rows(road, rows.clone(), work, |i, near| {
+                    let p = Vec2::new((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5) * STEP - SPAN * 0.5 - road.a;
+                    let t = p.dot(along) / long;
+                    // Wide streets go on well past the mapped edge. In a corner
+                    // the rounded kerb is nearer than either street's own.
+                    // Past the end of a piece the next one tells.
+                    let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
+                    let corner = if (0. ..=1.).contains(&t) { raster::ROUNDED } else { 0. };
+                    if near.d > nearest + corner + 0.1 && nearest < RIM - 0.1 { return; }
+                    let side = &sides[usize::from(along.perp_dot(p) < 0.)];
+                    let level = &mut self.land.cover[i][3];
+                    if !laid {
+                        if side.never { *level = (*level).min(BARE); }
+                        return;
+                    }
+                    let width = side.width[0] + (side.width[1] - side.width[0]) * t.clamp(0., 1.);
+                    if width > 0. { *level = (*level).max(EDGED + (width * f32::from(255 - EDGED)) as u8); }
+                });
+            }
         }
     }
 
@@ -675,7 +614,7 @@ mod tests {
 
     #[test]
     fn a_level_spreads_as_far_as_asked_and_no_further() {
-        for reach in [1, 4, TOWN, 20] {
+        for reach in [1, 4, 10, HOME] {
             let mut field = vec![0; BLOCKS * BLOCKS];
             (field[60 * BLOCKS + 50], field[3]) = (9, 7);
             spread(&mut field, reach);
@@ -688,49 +627,31 @@ mod tests {
     }
 
     #[test]
-    fn sidewalks_follow_streets_where_people_walk() {
-        let street = |y: f32, class| Segment { a: Vec2::new(-180., y), b: Vec2::new(180., y), half: 3., ends: [true; 2], structure: false, class };
-        // Houses with gardens along the southern half of the map.
-        let paint = |segments: &[Segment], walked: Option<&[[f32; 2]]>| {
-            let mut roads = vec![0; SIZE * SIZE];
-            raster::draw(segments, &mut roads, &mut { MAX_WORK });
-            let mut painter = Painter::new(Land::default());
-            for (i, j) in (0..12).flat_map(|i| (0..5).map(move |j| (i, j))) {
-                let (x, y) = (i as f32 * 40. + 10., j as f32 * 40. + 20.);
-                painter.roof(&[[x, y], [x + 16., y], [x + 16., y + 16.], [x, y + 16.]], std::slice::from_ref(&(0..4)), |p| p);
-            }
-            painter.settle();
-            painter.land.kinds.fill(GREEN);
-            let walks = painter.walks(segments, walked.map(|w| w.iter().map(|&p| Vec2::from(p) / STEP + SIZE as f32 * 0.5)));
-            for rows in [0..200, 200..SIZE] {
-                painter.sidewalks(rows, &walks, &roads, &mut { MAX_WORK });
-            }
-            move |x: f32, y: f32| f32::from(painter.land.cover[((y / STEP) as isize + SIZE as isize / 2) as usize * SIZE + ((x / STEP) as isize + SIZE as isize / 2) as usize][3]) / 255.
-        };
-        let minor = [street(-60., Class::Tertiary), street(150., Class::Residential)];
-        // Below ground.wgsl's sidewalk, above its gravel shoulder.
-        let none = 0.29..0.32;
-        let by_crossing = paint(&minor, Some(&[[-100., -60.], [-100., 150.]]));
-        assert!([-140., -100., -60.].iter().all(|&x| by_crossing(x, -56.) == 1. && by_crossing(x, -64.) == 1.), "on both sides");
-        assert!(none.contains(&by_crossing(60., -56.)));
-        // Midway between two crossings, but not far past the last.
-        let between = paint(&minor, Some(&[[-150., -60.], [90., -60.]]));
-        assert!([-110., -30., 40., 130.].iter().all(|&x| between(x, -56.) == 1.));
-        assert!(between(170., -56.) < 0.32);
-        assert!(by_crossing(-100., 154.) < 0.1, "a crossing in the country");
-        assert_eq!(paint(&minor, None)(60., -56.), 1., "no details to ask");
-        assert!(none.contains(&paint(&minor, Some(&[]))(60., -56.)));
-        let homes = paint(&[street(-60., Class::Residential), street(150., Class::Residential)], Some(&[]));
-        assert!(homes(60., -56.) == 1. && homes(60., 154.) < 0.1);
-        // Around the corner of two streets, a metre behind the rounded kerb.
-        let across = Segment { a: Vec2::new(0., -180.), b: Vec2::new(0., -60.), ..street(0., Class::Residential) };
-        let corner = paint(&[street(-60., Class::Residential), across], Some(&[]));
+    fn a_sidewalk_tapers_away_and_takes_the_corner() {
+        use super::super::walks::Beside;
+        let street = |a: [f32; 2], b: [f32; 2]| Segment { a: a.into(), b: b.into(), half: 3., ends: [true; 2], structure: false, class: Class::Residential };
+        let none = Beside { width: [0.; 2], never: true };
+        let along = |width: [f32; 2]| Beside { width, never: false };
+        // Along the north until 4 m past the middle, and none along the south.
+        let pieces = [
+            Piece { road: street([-180., 0.], [0., 0.]), sides: [along([1.; 2]), none] },
+            Piece { road: street([0., 0.], [4., 0.]), sides: [along([1., 0.]), none] },
+            Piece { road: street([4., 0.], [180., 0.]), sides: [along([0.; 2]), none] },
+            Piece { road: street([-60., 180.], [-60., 0.]), sides: [along([1.; 2]); 2] },
+        ];
+        let mut roads = vec![0; SIZE * SIZE];
+        raster::draw(&pieces.map(|p| p.road), &mut roads, &mut { MAX_WORK });
+        let mut painter = Painter::new(Land { cover: vec![], kinds: vec![] });
+        painter.land.cover.fill([0, 0, 0, 200]);
+        for rows in [0..200, 200..SIZE] { painter.sidewalks(rows, &pieces, &roads, &mut { MAX_WORK }); }
+        let at = |x: f32, y: f32| painter.land.cover[((y / STEP) as isize + SIZE as isize / 2) as usize * SIZE + ((x / STEP) as isize + SIZE as isize / 2) as usize][3];
+        assert_eq!([-100., -30., -2., 7., 90.].map(|x| at(x, 4.)), [255, 255, 255, EDGED, EDGED]);
+        assert!((130..220).contains(&at(2., 4.)), "{}", at(2., 4.));
+        assert_eq!([-100., 90.].map(|x| at(x, -4.)), [BARE; 2]);
         for i in 0..40 {
-            let (x, y) = (3.5 + 0.25 * (i % 7) as f32, -63.5 - 0.25 * (i / 7) as f32);
-            assert_eq!(corner(x, y), 1., "{x} {y}");
+            let (x, y) = (-56.5 + 0.25 * (i % 7) as f32, 3.5 + 0.25 * (i / 7) as f32);
+            assert_eq!(at(x, y), 255, "{x} {y}");
         }
-        let service = paint(&[street(-60., Class::Service)], None);
-        assert!(service(60., -56.) < 0.32);
     }
 
     #[test]

@@ -124,14 +124,14 @@ struct Edge {
 fn walked(edge: Edge) -> f32 {
     let uv = map_coords(edge.kerb + 0.9 * edge.outward);
     let town = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0).a * uv.z;
-    if (town < 0.15) { return 0.0; }
+    if (town < 0.24) { return 0.0; }
     let ground = textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0);
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
-    let built = smoothstep(0.32, 0.52, town) * soft;
+    let built = clamp((town - 0.31) / 0.69, 0.0, 1.0) * soft;
     let foot = footing(edge.kerb);
     let open = built * clamp(2.2 * foot - 0.1, 0.0, 1.0);
-    let raised = smoothstep(0.15, 0.3, town) * smoothstep(0.6, 0.95, foot);
+    let raised = smoothstep(0.25, 0.3, town) * smoothstep(0.6, 0.95, foot);
     return edge.beside * max(open, raised);
 }
 
@@ -167,7 +167,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);
     let town = cover_here.a * uv.z;
-    let country = 1.0 - smoothstep(0.12, 0.3, town);
+    let country = 1.0 - smoothstep(0.1, 0.22, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
     let wall = smoothstep(0.2, 0.5, edge.height);
     var kerbed = 0.0;

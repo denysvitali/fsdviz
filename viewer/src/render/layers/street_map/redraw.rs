@@ -1,5 +1,6 @@
 //! Draws the next map around a new anchor, one part per frame: a whole
 //! map takes several frames' time and the car needs one every 48 m.
+use super::walks::{Piece, Town, REACH};
 use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
 use crate::analysis::route::{geographic, local_position};
 use crate::render::layers::underpass::{Cuts, Decks};
@@ -14,13 +15,12 @@ enum Part {
     Roads,
     Lanes(usize),
     Ends,
-    Paths,
+    /// Past this many of them.
+    Streets(usize),
     Walks(usize),
     Finish,
 }
 
-/// Metres between marks along a footway.
-const WALK: f32 = 12.;
 /// Frames for the roads, the costliest part.
 const BANDS: usize = 4;
 
@@ -41,7 +41,7 @@ pub(super) struct Redraw {
     overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
-    walks: land::Walks,
+    walks: Vec<Piece>,
     part: Part,
 }
 
@@ -77,7 +77,7 @@ impl Redraw {
             route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
             highways: vec![],
             roads: None,
-            walks: Default::default(),
+            walks: vec![],
             part: Part::Built,
         }
     }
@@ -129,26 +129,23 @@ impl Redraw {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
                     self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
-                Part::Paths
+                Part::Streets(0)
             }
-            Part::Paths => {
-                if let Some(roads) = &self.roads {
-                    let walked = details.tiles.iter().any(|(_, d)| !d.roads.is_empty()).then(|| details.tiles.iter().flat_map(|(tile, d)| {
-                        let project = cell(model(*tile));
-                        let paths = d.roads.iter().filter(|r| r.class == Class::Footway).flat_map(|r| r.line.windows(2)).filter(move |w| {
-                            // Most of a tile is out of reach.
-                            let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
-                            land::matters(project((a + b) * 0.5), a.distance(b) * (land::SIZE as f32 / SPAN))
-                        }).flat_map(|w| {
-                            let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
-                            let steps = (a.distance(b) / WALK).ceil().min(200.);
-                            (0..=steps as usize).map(move |k| a.lerp(b, k as f32 / steps.max(1.)))
-                        });
-                        d.crossings.iter().map(|c| Vec2::from(c.at)).chain(paths).map(project)
-                    }));
-                    self.walks = self.painter.walks(&roads.segments, walked);
-                }
-                Part::Walks(0)
+            Part::Streets(done) => {
+                // Places looked up per frame.
+                const PLACES: usize = 250;
+                let (tiles, walks) = (&self.networks, &mut self.walks);
+                let networks = || tiles.iter().map(|t| (t.id, &t.network.ways[..]));
+                let town = Town::new(self.anchor, SPAN * 0.5 + REACH, plans, details, networks());
+                let mut places = 0;
+                let ways = networks().flat_map(|(id, ways)| ways.iter().map(move |w| (id, w)));
+                let next = ways.enumerate().skip(done).find_map(|(i, (id, way))| {
+                    let m = model(id);
+                    if places > PLACES { return Some(i); }
+                    places += town.pieces(way, |p| point(&m, p), walks);
+                    None
+                });
+                next.map_or(Part::Walks(0), Part::Streets)
             }
             Part::Walks(row) => {
                 let end = row + SIZE / 2;

@@ -363,7 +363,7 @@ fn bounds(points: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
 }
 
 /// Even-odd point in ring.
-fn winds(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
+pub(super) fn winds(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
     let mut inside = false;
     for (i, a) in ring.iter().enumerate() {
         let b = ring[(i + 1) % ring.len()];

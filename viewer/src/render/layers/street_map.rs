@@ -8,6 +8,7 @@ pub mod raster;
 pub mod seen;
 pub mod strokes;
 pub mod tiles;
+pub mod walks;
 
 use super::bridges::{Overhead, ALONGSIDE};
 use super::buildings_mesh::Plan;
