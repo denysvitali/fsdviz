@@ -172,8 +172,9 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     let side = abs(in.local.y);
     var opacity = visible(in);
     if (opacity < 0.01 || dissolves(in, max(opened(in), 1.0 - in.size.z))) { discard; }
-    // Our lanes begin where the road's floor ends (road.wgsl).
-    if (in.finish == LAID && sunk_at(in.world.xz) < 0.028) { discard; }
+    // Our lanes begin before the road's floor ends (road.wgsl), and before the
+    // map above it does: at a low angle one sees in under its edge.
+    if (in.finish == LAID && sunk_at(in.world.xz) < 0.01) { discard; }
     let noise = grain(in.local + vec2f(0.0, in.world.y)) - 0.5;
     var base = vec3f(0.40, 0.39, 0.365) * (1.0 + 0.16 * noise);
     if (in.finish == ASPHALT) {

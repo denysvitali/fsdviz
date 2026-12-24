@@ -52,8 +52,6 @@ const AERIAL_Y: f32 = 0.04;
 // Land below our own bridge starts lower, just under the paint on our lanes
 // (paint.rs), which run over its rim.
 const BED: f32 = 0.005;
-// Down to here the flat ground shows (fs_aerial, with a little overlap).
-const RIM: f32 = 0.028;
 
 struct AerialOut {
     @builtin(position) clip: vec4f,
@@ -150,9 +148,10 @@ fn fs_lid() -> @location(0) vec4f {
 fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     upward = normalize(in.normal);
     let low = in.world.y < BED + 0.005;
-    // The rim looks like the flat ground it meets.
-    sunk = low && sunk_at(in.world.xz) > RIM;
-    hill = select(smoothstep(0.3, 0.8, in.world.y - AERIAL_Y), smoothstep(0.05, 0.4, BED - in.world.y), low);
+    // The rim looks like the flat ground it meets. That gives way down on the
+    // bank: higher up a line of equal depth shows the field's cells.
+    sunk = low && in.world.y < BED - 1.2;
+    hill = select(smoothstep(0.3, 0.8, in.world.y - AERIAL_Y), smoothstep(0.4, 1.2, BED - in.world.y), low);
     let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map));
     if (low) { return colour; }
     // The mesh is coarser than a kerb: our road and its paint stay flat, also
