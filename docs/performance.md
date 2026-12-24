@@ -85,6 +85,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - In WebAssembly `f32::min`, `max` and `round` are function calls, and a cast from `f32` to `u8` stays out of vectors. In per-pixel loops compare, add a half, and cast through `u32`.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
 - The AP pane must build and draw every pipeline before it reports ready. The controller hands back to stock after a second without a frame, and compiling for the first map tiles took longer. Create it on the layer's first `update`, whatever that shows, and draw it once in `Painter::warm` or `warm_shadow`.
+- In a big shader look up what few pixels need only where they need it, and once (`route_at`, `map_ground`). SwiftShader runs both sides of every branch: its timings follow the length of a shader and don't show what a branch saves. Count texture reads instead.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in scene.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
 - Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden.
 - Work at every GPS fix must not grow with the length of the drive.

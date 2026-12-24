@@ -16,12 +16,15 @@ struct Site {
 
 // Soft patches `size` metres wide, about -0.5..0.5.
 fn patches(s: Site, size: f32) -> f32 {
-    return (cloud_noise(s.p / size) - 0.5) * (1.0 - smoothstep(0.25, 0.9, s.foot / size));
+    let fade = 1.0 - smoothstep(0.25, 0.9, s.foot / size);
+    if (fade <= 0.0) { return 0.0; }
+    return (cloud_noise(s.p / size) - 0.5) * fade;
 }
 
 // Blades and leaf litter, 0 on average. Levelling the photo against its
 // own blur hides the repeats.
 fn blades(s: Site) -> f32 {
+    if (s.foot >= 0.4) { return 0.0; }
     let uv = s.p / 3.7;
     let sharp = textureSampleGrad(turf_map, asphalt_sampler, uv, s.step.xy / 3.7, s.step.zw / 3.7).g;
     return (sharp - textureSampleLevel(turf_map, asphalt_sampler, uv, 6.0).g) * (1.0 - smoothstep(0.1, 0.4, s.foot));
@@ -57,8 +60,8 @@ fn mineral(colour: vec3f, s: Site, loose: f32) -> vec3f {
 }
 
 // Pale worn asphalt or concrete between the kerb and the back edge.
-fn sidewalk(s: Site, world: vec3f, step: vec4f) -> vec3f {
-    return tarmac(vec3f(0.300), world, step) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
+fn sidewalk(s: Site, aggregate: f32) -> vec3f {
+    return tarmac(vec3f(0.300), aggregate) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
 }
 
 // Metres along the mapped road and its direction in 15° steps: joints
@@ -105,8 +108,9 @@ struct Edge {
     d: f32,         // metres past the road edge, negative on the road
     aa: f32,
     clearance: f32, // past the measured road alone
-    street: f32,    // past the mapped street, including supported widening
-    yard: f32,      // past the street a forecourt ends at
+    mapped: f32,    // past the mapped street
+    ink: f32,       // the most `street_edge` can be, near recorded paint
+    known: f32,     // 1 where a recording laid the kerb, for good
     measured: f32,  // confidence at the observed kerb or wall
     height: f32,
     marked: f32,    // past the paving supported by road paint
@@ -114,7 +118,6 @@ struct Edge {
     foot: f32,      // 1 at a raised kerb, 0 along a wall, a half in the open
     kerb: vec2f,    // the nearest place on the road edge
     outward: vec2f, // from there to the land
-    beside: f32,    // 1 if a mapped street runs along it
 }
 
 // How far the edge at a point is one with a sidewalk, 0..1. Asked at the
@@ -124,154 +127,189 @@ struct Edge {
 // kerbs, and most kerbs give no returns, so only a wall at the edge rules one
 // out. In town a kerb the car measured protects a footway, whatever the map
 // makes of the street.
-fn walked(edge: Edge) -> f32 {
+fn walked(edge: Edge, world: vec2f) -> f32 {
     let at = map_coords(edge.kerb + 0.9 * edge.outward);
     let town = map_at(cover, at).a;
-    let own = laid_walk(edge.kerb);
+    let here = observed(edge.kerb);
+    let road = laid(here);
+    let own = laid_walk(here, road);
     if (max(town - 0.24, own.x * own.y) <= 0.0) { return 0.0; }
     let ground = map_at(kinds, at);
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
     let built = clamp((town - 0.31) / 0.69, 0.0, 1.0) * soft;
-    let foot = footing(edge.kerb);
+    let foot = footing(edge.kerb, road);
     let open = built * clamp(2.2 * foot - 0.1, 0.0, 1.0);
     let raised = smoothstep(0.25, 0.3, town) * smoothstep(0.6, 0.95, foot);
-    return edge.beside * mix(max(open, raised), own.x * soft, own.y);
+    return beside_street(edge, world) * mix(max(open, raised), own.x * soft, own.y);
 }
 
-fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f, hybrid: bool) -> vec3f {
+fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f, hybrid: bool) -> vec3f {
     let world = tile.world.xz;
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
-    let at = map_coords(world);
-    let cover_here = map_at(cover, at);
-    // Meadow until the map is there.
-    let missing = 1.0 - at.share.x - at.share.y;
-    var colour = MEADOW * missing + cover_here.rgb;
-    var kind = crisp(vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at), s);
-    // Nobody paves a bank. The map only knows a yard around the houses.
-    let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
-    colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
-    kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
+    let wall = smoothstep(0.2, 0.5, edge.height);
+    let sure = scan.sure * (1.0 - edge.known);
+    var yard = min(edge.mapped, edge.ink);
+    // The most it can be on a laid road, which rarely needs to know better.
+    var street = min(mix(edge.mapped, edge.d, edge.known), edge.ink);
+    if (!settled()) {
+        street = street_edge(edge, world, reach);
+        yard = street;
+    }
+    // The apron ends at the street in the same edging as at the lawn.
+    let apart = max(drive.x, -mix(yard, edge.face, edge.measured * (1. - wall)));
+    let court = drive.y > 0.0 && apart < max(0.6 * s.foot, 0.02);
     // Nor does a road tilt this much: that is the bank between two of them.
     let between = 1.0 - smoothstep(0.91, 0.94, upward.y);
-    // Nobody mows the last metres between the street and a wall.
-    let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
-    if (foot * kind.x > 0.0) {
-        colour = mix(colour, vec3f(0.18), foot * kind.x);
-        kind = mix(kind, vec4f(0.0, 1.0, 0.0, 0.0), foot);
-    }
-    // Fade the edging across the metre used to round road joins. A
-    // growing path through a lot must never drag a sidewalk along with it.
-    // A laid road doesn't grow, and is often wider than its map.
-    let inferred = select(smoothstep(0.0, 1.0, edge.street - edge.d), 0.0, aerial.pavement.x > 1.5);
-    // The lot is already driveable. Keep its colour beyond the mapped
-    // street instead of laying a dark strip behind the car.
-    let paved = min(1.0, kind.y + kind.z);
-    var d = mix(min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street))), 4.0, between);
-    let apron = max(kind.z, inferred) * (1. - edge.measured);
-    let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
-    let hard = min(1.0, kind.z + kind.w);
-    let town = cover_here.a;
-    let country = 1.0 - smoothstep(0.1, 0.22, town);
-    let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
-    let wall = smoothstep(0.2, 0.5, edge.height);
-    var kerbed = 0.0;
-    if (abs(d) < WALK + 1.0) {
-        kerbed = walked(edge) * (1.0 - inferred * (1.0 - edge.measured));
-    }
-    let lip = max(kerbed, edging * mix(0.45 * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
-    // Without a kerb the lawn frays over the tarmac. The least kerb is
-    // straight.
-    let frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
-    if (frayed > 0.) {
-        d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
-    }
+    street = mix(street, scan.d, sure);
 
+    var d = min(edge.marked, edge.d);
+    var aa = edge.aa;
     var base = vec3f(0.0);
-    var bare = 1.0 - kind.x - kind.w;
-    if (d > -aa) {
-        var land = colour;
-        if (textured()) {
-            // The colours blur across a border too: no green on the stone.
-            if (kind.x < 0.996) {
-                let grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
-                let sealed = min(1.0, kind.y + hard) / max(1.0 - kind.x, 0.02);
-                land = mineral(grey, s, 1.0 - sealed);
-                if (sealed > 0.01) {
-                    // Lots are worn asphalt, paler than the street.
-                    land = mix(land, tarmac(grey, tile.world, step) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
+    var kind = vec4f(0.0);
+    var town = 0.0;
+    var bare = 0.0;
+    var kerbed = 0.0;
+    var apron = 0.0;
+    var aggregate = 0.0;
+    // Well inside the road nothing of the land shows.
+    if (d > -0.7 - 2.0 * max(aa, 0.06) || street > 0.0 || between > 0.0 || court) {
+        let cover_here = map_at(cover, at);
+        town = cover_here.a;
+        // Meadow until the map is there.
+        let missing = 1.0 - at.share.x - at.share.y;
+        var colour = MEADOW * missing + cover_here.rgb;
+        kind = crisp(vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at), s);
+        // Nobody paves a bank. The map only knows a yard around the houses.
+        let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
+        colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
+        kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
+        // Nobody mows the last metres between the street and a wall.
+        let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
+        if (foot * kind.x > 0.0) {
+            colour = mix(colour, vec3f(0.18), foot * kind.x);
+            kind = mix(kind, vec4f(0.0, 1.0, 0.0, 0.0), foot);
+        }
+        // The lot is already driveable. Keep its colour beyond the mapped
+        // street instead of laying a dark strip behind the car.
+        let paved = min(1.0, kind.y + kind.z);
+        if (settled() && edge.known < 1.0 && paved > 0.0 && street > 0.0) { street = mix(street_edge(edge, world, reach), scan.d, sure); }
+        // Fade the edging across the metre used to round road joins. A
+        // growing path through a lot must never drag a sidewalk along with it.
+        // A laid road doesn't grow, and is often wider than its map.
+        let inferred = select(smoothstep(0.0, 1.0, street - edge.d), 0.0, settled());
+        d = mix(min(edge.marked, mix(edge.d, street, paved * smoothstep(0.0, 1.5, street))), 4.0, between);
+        apron = max(kind.z, inferred) * (1. - edge.measured);
+        aa = mix(edge.aa, max(edge.aa, 0.06), apron);
+        let hard = min(1.0, kind.z + kind.w);
+        let country = 1.0 - smoothstep(0.1, 0.22, town);
+        // Kerb, sidewalk, gravel and what grows over the edge end here.
+        let near = d < WALK + 1.0;
+        var lip = 0.0;
+        var frayed = 0.0;
+        if (near && d > -0.7 - aa) {
+            kerbed = walked(edge, world) * (1.0 - inferred * (1.0 - edge.measured));
+            let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
+            lip = max(kerbed, edging * mix(0.45 * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
+            // Without a kerb the lawn frays over the tarmac. The least kerb is
+            // straight.
+            frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
+            if (frayed > 0.0) { d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19)); }
+        }
+
+        bare = 1.0 - kind.x - kind.w;
+        let sealed = min(1.0, kind.y + hard) / max(1.0 - kind.x, 0.02);
+        if (kerbed > 0.05 || (textured() && (d < aa || (kind.x < 0.996 && sealed > 0.01)))) {
+            aggregate = grain_at(tile.world, step);
+        }
+        if (d > -aa) {
+            // Where the kerb ends the sidewalk narrows away: a cut looks like a
+            // lost slab.
+            let width = WALK * smoothstep(0.05, 0.85, kerbed);
+            let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, d));
+            if (walk < 1.0) {
+                var land = colour;
+                if (textured()) {
+                    // The colours blur across a border too: no green on the stone.
+                    if (kind.x < 0.996) {
+                        let grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
+                        land = mineral(grey, s, 1.0 - sealed);
+                        if (sealed > 0.01) {
+                            // Lots are worn asphalt, paler than the street.
+                            land = mix(land, tarmac(grey, aggregate) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
+                        }
+                        land = mix(land, colour, kind.w / max(1.0 - kind.x, 0.02));
+                    }
+                    if (kind.x > 0.004) {
+                        land = mix(land, lawn(mix(MEADOW, colour, smoothstep(0.0, 0.05, colour.g - colour.r)), s), kind.x);
+                    }
                 }
-                land = mix(land, colour, kind.w / max(1.0 - kind.x, 0.02));
+                // Moonlight leaves little colour.
+                land = mix(land, vec3f(dot(land, LUMA)) * vec3f(1.06, 1.0, 0.90), 0.62 * aerial.look.y);
+                let clearance = min(d, edge.clearance) - edge.measured * 1.4;
+                if (hybrid && clearance > 0.35 && textureDimensions(photo).x > 1u) {
+                    let resolution = length(tile.map.xy) * f32(textureDimensions(photo).x);
+                    let mean = textureSampleLevel(photo, photo_sampler, tile.uv, log2(max(1.0, 3.0 * resolution))).rgb;
+                    land = hybrid_land(land, mean, texel, clearance, streaks);
+                }
+                if (near && country > 0.0) {
+                    // Country roads fray into gravel, then longer grass.
+                    let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
+                    let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
+                    let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
+                    land *= 1.0 - 0.16 * verge;
+                    if (gravel > 0.0) {
+                        bare = max(bare, gravel);
+                        land = mix(land, mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
+                    }
+                }
+                if (frayed > 0.0 && d < 0.3) {
+                    let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
+                    land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
+                }
+                // The lawn or lot meets the back of the sidewalk in its shade.
+                base = land * (1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d)));
             }
-            if (kind.x > 0.004) {
-                land = mix(land, lawn(mix(MEADOW, colour, smoothstep(0.0, 0.05, colour.g - colour.r)), s), kind.x);
+            if (walk > 0.003) {
+                base = mix(base, sidewalk(s, aggregate), walk);
+                bare = max(bare, walk);
+            }
+            // An edging stone outlines country roads and their islands.
+            let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
+            if (top * lip > 0.003) {
+                base = mix(base, kerbstone(d, aa, s, world), top * lip);
             }
         }
-        // Moonlight leaves little colour.
-        land = mix(land, vec3f(dot(land, LUMA)) * vec3f(1.06, 1.0, 0.90), 0.62 * aerial.look.y);
-        let clearance = min(d, edge.clearance) - edge.measured * 1.4;
-        if (hybrid && clearance > 0.35 && textureDimensions(photo).x > 1u) {
-            let resolution = length(tile.map.xy) * f32(textureDimensions(photo).x);
-            let mean = textureSampleLevel(photo, photo_sampler, tile.uv, log2(max(1.0, 3.0 * resolution))).rgb;
-            land = hybrid_land(land, mean, texel, clearance, streaks);
-        }
-        // Country roads fray into gravel, then longer grass.
-        if (country > 0.) {
-            let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
-            let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
-            let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
-            bare = max(bare, gravel);
-            land *= 1.0 - 0.16 * verge;
-            if (gravel > 0.) {
-                land = mix(land, mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
-            }
-        }
-        if (frayed > 0.) {
-            let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
-            land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
-        }
-        // The lawn or lot meets the back of the sidewalk in its shade.
-        // Where the kerb ends it narrows away: a cut looks like a lost slab.
-        let width = WALK * smoothstep(0.05, 0.85, kerbed);
-        land *= 1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d));
-        let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, d));
-        if (walk > 0.003) {
-            land = mix(land, sidewalk(s, tile.world, step), walk);
-            bare = max(bare, walk);
-        }
-        let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
-        // An edging stone outlines country roads and their islands.
-        base = land;
-        if (top * lip > 0.003) {
-            base = mix(land, kerbstone(d, aa, s, world), top * lip);
-        }
+    } else if (textured()) {
+        aggregate = grain_at(tile.world, step);
     }
+    let ashore = smoothstep(-aa, aa, d);
     if (d < aa) {
         let gutter = (1.0 - smoothstep(0.0, 0.42, -d)) * mix(0.12 * (1.0 - apron), 0.42, kerbed);
-        let street = mix(tarmac_base(tile.world, step, hybrid), vec3f(0.13, 0.139, 0.15), parking * 0.10);
-        let road = mix(street * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe);
-        base = mix(road, base, smoothstep(-aa, aa, d));
+        let paving = mix(tarmac_base(tile.world, aggregate, hybrid), vec3f(0.13, 0.139, 0.15), parking * 0.10);
+        base = mix(mix(paving * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe), base, ashore);
     }
-    // The apron ends at the street in the same edging as at the lawn. Open
-    // country keeps its meadow, whoever parks there.
-    let apart = max(drive.x, -mix(edge.yard, edge.face, edge.measured * (1. - wall)));
-    let pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w) * smoothstep(0., 0.004, town);
-    if (pad > 0.001) {
-        base = mix(base, flags(world, s.foot, apart), pad);
-        bare = max(bare, pad);
+    // Open country keeps its meadow, whoever parks there.
+    var pad = 0.0;
+    if (court) {
+        pad = on_apron(vec2f(apart, drive.y), s.foot) * (1. - kind.w) * smoothstep(0., 0.004, town);
+        if (pad > 0.001) {
+            base = mix(base, flags(world, s.foot, apart), pad);
+            bare = max(bare, pad);
+        }
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
     var lit = env_lit(base, upward, tile.world);
-    lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, smoothstep(-aa, aa, d))));
-    let open_water = kind.w * smoothstep(-aa, aa, d);
+    lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, ashore)));
+    let open_water = kind.w * ashore;
     if (open_water > 0.004) {
         lit = mix(lit, water_lit(lit, s, tile.world), open_water);
     }
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
 
-fn tarmac_base(world: vec3f, step: vec4f, hybrid: bool) -> vec3f {
+fn tarmac_base(world: vec3f, aggregate: f32, hybrid: bool) -> vec3f {
     var street = vec3f(0.116, 0.106, 0.099);
     if (hybrid) {
         // Use the surveyed median across the lanes. No camera pixels enter
@@ -286,7 +324,7 @@ fn tarmac_base(world: vec3f, step: vec4f, hybrid: bool) -> vec3f {
         }
     }
     if (textured()) {
-        street = tarmac(street * 1.12, world, step);
+        street = tarmac(street * 1.12, aggregate);
     }
     return street;
 }
