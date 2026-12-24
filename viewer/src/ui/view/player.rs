@@ -26,7 +26,7 @@ use crate::render::{assets::{self, Asset}, garage};
 use crate::ui::layers::{Layer, Layers};
 use crate::ui::live::Clock;
 use crate::ui::timeline::{FpsMeter, FrameCosts, Graphics, Playback};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{closure::Closure, JsCast};
 
 pub(super) fn now() -> f64 {
     window().performance().map_or(0.0, |p| p.now())
@@ -298,17 +298,20 @@ pub fn Player(
         on_cleanup(move || timer.clear());
     }
     let mut previous = now();
-    fn schedule(mut frame: impl FnMut() -> bool + 'static) {
-        request_animation_frame(move || {
-            if frame() {
+    // The browser's own time for a frame is even. When its callback runs
+    // depends on what else the page is doing, which would show as judder.
+    fn schedule(mut frame: impl FnMut(f64) -> bool + 'static) {
+        let next = Closure::once_into_js(move |t: f64| {
+            if frame(t) {
                 schedule(frame);
             }
         });
+        let _ = window().request_animation_frame(next.unchecked_ref());
     }
     let ego_lamps = RwSignal::new(None);
     let mut polled = 0.0;
-    schedule(move || {
-        let t = now();
+    schedule(move |t| {
+        let began = now();
         // Stop once the player is gone.
         let Some(playing) = s.playing.try_get_untracked() else {
             return false;
@@ -316,7 +319,7 @@ pub fn Player(
         // Skip the whole update, including uploads, while enough waits for
         // the GPU. Preserve elapsed playback time across skipped callbacks.
         // A lost scene waits for `watch` to replace it.
-        let room = scene.with_value(|sc| sc.as_ref().is_none_or(|sc| sc.in_flight().room(t)));
+        let room = scene.with_value(|sc| sc.as_ref().is_none_or(|sc| sc.in_flight().room(began)));
         if !room || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
             return true;
         }
@@ -447,7 +450,7 @@ pub fn Player(
         }
         if measuring {
             let (frames, costs) = meter.get_or_insert_with(|| (FpsMeter::start(t), FrameCosts::default()));
-            costs.record(t, drew.then(|| now() - t), gpu_ms);
+            costs.record(t, drew.then(|| now() - began), gpu_ms);
             if let Some(rate) = frames.frame(t, drew) {
                 stats.set(Some(costs.label(t, rate, crate::web::wasm_memory())));
             }
