@@ -59,6 +59,11 @@ pub enum Kind {
 }
 
 impl Way {
+    /// The ends of each piece of a road's deck, and half its width.
+    pub fn pieces(&self) -> impl Iterator<Item = ([Vec2; 2], f32)> + '_ {
+        self.line.windows(2).filter(|_| self.kind == Kind::Road).map(|w| ([w[0], w[1]], self.half))
+    }
+
     pub fn tile(frame: &TileFrame, bridges: Vec<Bridge>) -> Vec<Self> {
         bridges.into_iter().map(|b| Self {
             line: b.line.into_iter().map(|[x, y]| Vec2::from(frame.local(x, y))).collect(),

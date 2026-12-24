@@ -5,6 +5,8 @@ use glam::Vec2;
 
 const POINTS: usize = 32_768;
 const RINGS: usize = 4096;
+/// Half the width of a track's ballast, metres. Closes between two tracks 4.7 m apart.
+const BALLAST: f32 = 3.;
 
 // Broad cover first. A path through a park and a pond in a field win.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,11 +39,22 @@ pub struct Patch {
     pub surface: Surface,
 }
 
+/// Rails at ground level: a range of points, unlike a ring open at the ends.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub line: Range<usize>,
+    /// Between the rails, metres. The map only tells narrow from other.
+    pub gauge: f32,
+    /// On sleepers. Without, the rails lie flush in the street.
+    pub ballast: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Areas {
     pub points: Vec<[f32; 2]>,
     pub rings: Vec<Range<usize>>,
     pub patches: Vec<Patch>,
+    pub tracks: Vec<Track>,
 }
 
 fn classify(layer: &[u8], class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Surface> {
@@ -99,30 +112,39 @@ impl Areas {
         self.patches.push(Patch { rings: ring..ring + 1, surface });
     }
 
-    /// Railway tracks at ground level: the ends of each piece and half the
-    /// width of its ballast.
+    /// The rails of a line, and its ballast unless it runs in a street.
+    /// `metres` is the length of a unit.
+    pub fn track(&mut self, mut line: Vec<[f32; 2]>, gauge: f32, ballast: bool, metres: f32) {
+        line.dedup();
+        if line.len() < 2 || self.tracks.len() == RINGS || self.points.len() + line.len() > POINTS { return; }
+        let start = self.points.len();
+        self.points.extend(&line);
+        self.tracks.push(Track { line: start..self.points.len(), gauge, ballast });
+        if ballast { self.path(line, BALLAST / metres, Surface::Ballast); }
+    }
+
+    /// Each straight piece of the tracks and half its width.
     pub fn tracks(&self) -> impl Iterator<Item = (Vec2, Vec2, f32)> + '_ {
-        let ballast = self.patches.iter().filter(|p| p.surface == Surface::Ballast);
-        ballast.flat_map(|p| &self.rings[p.rings.clone()]).flat_map(|ring| {
-            // The two sides of the line, as `path` lays them out.
-            let ring = &self.points[ring.clone()];
-            let side = move |i: usize| (Vec2::from(ring[i]), Vec2::from(ring[ring.len() - 1 - i]));
-            (1..ring.len() / 2).map(move |i| {
-                let ((a, b), (c, d)) = (side(i - 1), side(i));
-                (a.midpoint(b), c.midpoint(d), a.distance(b) * 0.5)
-            })
+        self.tracks.iter().flat_map(|t| {
+            let half = if t.ballast { BALLAST } else { t.gauge };
+            self.points[t.line.clone()].windows(2).map(move |w| (w[0].into(), w[1].into(), half))
         })
     }
 }
 
-/// Half the width of what is laid along a line, metres.
-fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<(f32, Surface)> {
-    match (class, sub, surface) {
-        (b"rail", b"rail" | b"narrow_gauge" | b"preserved", _) => Some((2.4, Surface::Ballast)),
-        (b"path", b"footway", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Some((1.15, Surface::Paving)),
-        (b"path", b"cycleway" | b"pedestrian", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Some((1.65, Surface::Paving)),
-        _ => None,
-    }
+/// What lies along a line.
+#[derive(Clone, Copy)]
+enum Laid { Paving { half: f32 }, Track { gauge: f32, ballast: bool } }
+
+fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Laid> {
+    Some(match (class, sub, surface) {
+        (b"rail", b"rail" | b"preserved", _) => Laid::Track { gauge: 1.435, ballast: true },
+        (b"rail", b"narrow_gauge", _) => Laid::Track { gauge: 1., ballast: true },
+        (b"transit", b"tram" | b"light_rail", _) => Laid::Track { gauge: 1.435, ballast: false },
+        (b"path", b"footway", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Laid::Paving { half: 1.15 },
+        (b"path", b"cycleway" | b"pedestrian", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Laid::Paving { half: 1.65 },
+        _ => return None,
+    })
 }
 
 pub fn decode(tile: &[u8], width_m: f32) -> Areas {
@@ -134,22 +156,24 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             let Ok((kind, tags, geom)) = feature(f) else { continue };
             if kind != 3 && !(kind == 2 && name == b"transportation") { continue; }
             let (mut class, mut sub, mut surface) = (&[][..], &[][..], &[][..]);
-            let mut raised = false;
+            let (mut raised, mut level) = (false, 0.);
             let result = layer.tags(tags, |key, value| match (key, value) {
                 (b"class", Value::Text(t)) => class = t,
                 (b"subclass", Value::Text(t)) => sub = t,
                 (b"surface", Value::Text(t)) => surface = t,
                 (b"brunnel", Value::Text(_)) => raised = true,
-                (b"layer", Value::Number(n)) if n != 0. => raised = true,
+                (b"layer", Value::Number(n)) => level = n,
                 _ => {}
             });
-            if raised || result.is_err() { continue; }
+            if raised || level < 0. || result.is_err() { continue; }
             if kind == 2 {
-                if let Some((half, surface)) = laid(class, sub, surface).filter(|_| paths.len() < RINGS) {
-                    paths.push((geom, half / width_m.max(1.), surface));
+                if let Some(laid) = laid(class, sub, surface).filter(|_| paths.len() < RINGS) {
+                    // Railways often carry a layer without any bridge.
+                    if level == 0. || matches!(laid, Laid::Track { .. }) { paths.push((geom, laid)); }
                 }
                 continue;
             }
+            if level > 0. { continue; }
             let Some(surface) = classify(name, class, sub, surface) else { continue };
             let first = out.points.len();
             let start = out.rings.len();
@@ -168,11 +192,15 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
         // Spend only the space left over after decoding the mapped areas.
         // Tracks are few, footways can be many.
         let mut remaining = ((POINTS - out.points.len()) / 2).min(8192);
-        paths.sort_by_key(|p| p.2 != Surface::Ballast);
-        for (geom, half, surface) in paths {
+        paths.sort_by_key(|p| matches!(p.1, Laid::Paving { .. }));
+        let metres = width_m.max(1.);
+        for (geom, laid) in paths {
             if remaining < 2 || out.rings.len() == RINGS { break; }
             let _ = lines(geom, layer.scale, &mut remaining, |line| {
-                out.path(line, half, surface);
+                match laid {
+                    Laid::Paving { half } => out.path(line, half / metres, Surface::Paving),
+                    Laid::Track { gauge, ballast } => out.track(line, gauge, ballast, metres),
+                }
                 Ok(())
             });
         }

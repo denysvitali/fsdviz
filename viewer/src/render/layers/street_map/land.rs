@@ -39,7 +39,7 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
         Pitch => ([42, 92, 36], GREEN),
         Playground => ([128, 92, 60], LOOSE),
         Water => ([5, 15, 19], WET),
-        Ballast => ([46, 41, 36], LOOSE),
+        Ballast => ([40, 35, 30], LOOSE),
     }
 }
 
@@ -536,7 +536,7 @@ mod tests {
 
     fn areas(points: Vec<[f32; 2]>, surface: Surface) -> Areas {
         let rings: Vec<_> = (0..points.len().div_ceil(4)).map(|i| i * 4..((i + 1) * 4).min(points.len())).collect();
-        Areas { points, patches: vec![Patch { rings: 0..rings.len(), surface }], rings }
+        Areas { points, patches: vec![Patch { rings: 0..rings.len(), surface }], rings, tracks: vec![] }
     }
 
     #[test]

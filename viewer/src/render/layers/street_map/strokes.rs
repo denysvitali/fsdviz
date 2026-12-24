@@ -4,6 +4,8 @@
 use super::network::{cell, exits, turn, Cell, Nodes, Ring, Way};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing};
+use crate::scenery::mvt::ground::Areas;
+use crate::render::layers::underpass::Decks;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
 use std::collections::HashMap;
@@ -27,12 +29,45 @@ pub struct Stroke {
     /// Metres along the whole line at both ends, half width, 1 for a point at the far end.
     pub along: [f32; 2],
     pub half: f32,
+    /// Of a track, half the distance between its rails.
     pub taper: f32,
     /// Paint and period, 0 when solid, and where the line starts and stops.
     pub dash: [f32; 2],
     pub span: [f32; 2],
-    pub yellow: f32,
+    pub ink: Ink,
     pub pad: f32,
+}
+
+/// What a stroke is made of.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct Ink(f32);
+
+impl Ink {
+    pub const WHITE: Self = Self(0.);
+    pub const YELLOW: Self = Self(1.);
+    /// Rails on sleepers.
+    pub const SLEEPERS: Self = Self(2.);
+    /// Rails let into a street.
+    pub const FLUSH: Self = Self(3.);
+
+    pub fn is_rail(self) -> bool {
+        self.0 >= Self::SLEEPERS.0
+    }
+
+    fn paint(yellow: bool) -> Self {
+        if yellow { Self::YELLOW } else { Self::WHITE }
+    }
+}
+
+impl Stroke {
+    /// From one share of its length to another.
+    pub fn part(&self, part: [f32; 2]) -> Self {
+        let ends = part.map(|t| self.ends[0].lerp(self.ends[1], t));
+        let sides = part.map(|t| self.sides[0].lerp(self.sides[1], t));
+        let along = part.map(|t| self.along[0] + (self.along[1] - self.along[0]) * t);
+        Self { ends, sides, along, ..*self }
+    }
 }
 
 /// Local habits.
@@ -55,6 +90,10 @@ pub(super) struct Input<'a> {
     /// The way each end carries on into.
     pub next: &'a [[Option<usize>; 2]],
     pub crossings: &'a [Crossing],
+    /// For its railway tracks.
+    pub land: &'a Areas,
+    /// Every road bridge the map knows. A way can lack the short ones.
+    pub decks: &'a Decks,
     pub bounds: [Vec2; 2],
     pub style: Style,
 }
@@ -152,8 +191,9 @@ impl<'a> Track<'a> {
 struct Line {
     offset: f32,
     half: f32,
+    taper: f32,
     dash: [f32; 2],
-    yellow: bool,
+    ink: Ink,
     /// Alleys and drives don't interrupt it.
     major: bool,
 }
@@ -175,6 +215,7 @@ pub(super) fn paint(input: &Input) -> (Vec<Stroke>, Vec<Zebra>) {
     for (w, gaps) in gaps.iter().enumerate() {
         p.lines(w, gaps);
     }
+    p.rails();
     (p.out, p.zebras)
 }
 
@@ -186,7 +227,7 @@ fn layout(way: &Way, style: Style) -> Vec<Line> {
     }
     let fast = matches!(way.class, Class::Motorway | Class::Trunk);
     let dash = if fast { [6., 18.] } else { [3., 9.] };
-    let solid = |offset| Line { offset, half: LINE, dash: [0.; 2], yellow: false, major: false };
+    let solid = |offset| Line { offset, half: LINE, taper: 0., dash: [0.; 2], ink: Ink::WHITE, major: false };
     let mut out = vec![];
     if way.oneway || way.link {
         if !fast && (way.class < Class::Tertiary || h < 2.9) {
@@ -201,13 +242,13 @@ fn layout(way: &Way, style: Style) -> Vec<Line> {
             out.extend([solid(lo), solid(hi)]);
         }
         let lanes = if way.link { 1 } else { ((hi - lo) / 3.4).round().clamp(1., 5.) as usize };
-        out.extend((1..lanes).map(|k| Line { offset: lo + (hi - lo) * k as f32 / lanes as f32, half: LINE, dash, yellow: false, major: true }));
+        out.extend((1..lanes).map(|k| Line { offset: lo + (hi - lo) * k as f32 / lanes as f32, half: LINE, taper: 0., dash, ink: Ink::WHITE, major: true }));
         return out;
     }
     if way.class < Class::Unclassified || h < 2.9 {
         return out;
     }
-    out.push(Line { offset: 0., half: LINE, dash, yellow: style.yellow_lines, major: true });
+    out.push(Line { offset: 0., half: LINE, taper: 0., dash, ink: Ink::paint(style.yellow_lines), major: true });
     if way.class >= Class::Primary {
         out.extend([solid(0.35 - h), solid(h - 0.35)]);
     }
@@ -229,7 +270,7 @@ impl Painter<'_> {
         let long = a.distance(b);
         self.push(Stroke {
             ends: [a, b], sides: [side; 2], along: [0., long], half, taper: f32::from(taper),
-            dash: [0.; 2], span: [0., long], yellow: f32::from(yellow), pad: 0.,
+            dash: [0.; 2], span: [0., long], ink: Ink::paint(yellow), pad: 0.,
         });
     }
 
@@ -257,7 +298,7 @@ impl Painter<'_> {
                     (true, None) => from = Some(s),
                     (false, Some(start)) => {
                         let stop = (track.length() * (k - 1) as f32 / steps as f32).max(start);
-                        self.run(&track, line, start, stop);
+                        if stop - start >= MIN_LINE { self.run(&track, line, start, stop); }
                         from = None;
                     }
                     _ => {}
@@ -266,12 +307,44 @@ impl Painter<'_> {
         }
     }
 
+    /// Railway tracks: a ribbon of sleepers and rails each, the rails
+    /// alone where a street crosses or carries them, nothing under a road
+    /// that bridges them.
+    fn rails(&mut self) {
+        /// Metres.
+        const EDGE: f32 = 25.;
+        let Input { land, decks, .. } = *self.input;
+        for t in &land.tracks {
+            let line: Vec<Vec2> = land.points[t.line.clone()].iter().map(|&p| p.into()).collect();
+            let track = Track::new(&line);
+            let steps = (track.length() / SAMPLE).ceil().max(1.) as usize;
+            let at = |k: usize| track.length() * k as f32 / steps as f32;
+            // By the middle of each step. No sleeper reaches into the street.
+            let laid = |k: usize| {
+                let [from, to] = [k, k + 1].map(|k| track.frame(at(k)).0);
+                if !t.ballast { return Some(Ink::FLUSH); }
+                if !self.index.covered((from + to) * 0.5, 0.7, |_| false) { return Some(Ink::SLEEPERS); }
+                (!decks.cover([from, to])).then_some(Ink::FLUSH)
+            };
+            let steps: Vec<_> = (0..steps).map(laid).collect();
+            let runs: Vec<_> = steps.chunk_by(|a, b| a == b).collect();
+            let mut k = 0;
+            for (i, run) in runs.iter().enumerate() {
+                let (start, stop) = (at(k), at(k + run.len()));
+                k += run.len();
+                let Some(ink) = run[0] else { continue };
+                // The bridge and the lanes on it never match exactly.
+                let edge = [i.wrapping_sub(1), i + 1].iter().any(|&i| runs.get(i).is_some_and(|run| run[0].is_none()));
+                if ink == Ink::FLUSH && edge && stop - start < EDGE { continue; }
+                let half = 0.5 * t.gauge + if ink == Ink::FLUSH { 0.12 } else { 0.58 };
+                self.run(&track, Line { offset: 0., half, taper: 0.5 * t.gauge + 0.035, dash: [0.; 2], ink, major: false }, start, stop);
+            }
+        }
+    }
+
     /// One uninterrupted line. Dashes start and end with paint.
     fn run(&mut self, track: &Track, line: Line, start: f32, stop: f32) {
         let long = stop - start;
-        if long < MIN_LINE {
-            return;
-        }
         let [on, period] = line.dash;
         let count = if on > 0. { ((long - on) / period).round().max(1.) } else { 1. };
         let dash = if on > 0. { [on, (long - on) / count] } else { [0.; 2] };
@@ -286,10 +359,10 @@ impl Painter<'_> {
                 sides: [a.1, b.1],
                 along: [s - start, e - start],
                 half: line.half,
-                taper: 0.,
+                taper: line.taper,
                 dash,
                 span: [0., long],
-                yellow: f32::from(line.yellow),
+                ink: line.ink,
                 pad: 0.,
             });
             (s, a) = (e, b);
@@ -476,6 +549,32 @@ mod tests {
     }
 
     #[test]
+    fn rails_lie_on_sleepers_but_for_streets_and_trams() {
+        let mut land = Areas::default();
+        land.track(vec![[-50., 0.], [50., 0.]], 1.435, true, 1.);
+        land.track(vec![[-50., 30.], [50., 30.]], 1.435, false, 1.);
+        // A bridge a little off the lanes it belongs to.
+        land.track(vec![[-50., -30.], [50., -30.]], 1.435, true, 1.);
+        let decks = Decks::new(std::iter::once(([Vec2::new(2.5, -38.), Vec2::new(2.5, -22.)], 3.)));
+        let street = road(Class::Residential, false, &[[0., -60.], [0., 60.]]);
+        let style = Style { yellow_crossings: false, yellow_lines: false, teeth: false, left: false };
+        let n = super::super::network::Network::build(std::iter::once(street), &[], &land, &decks, [Vec2::splat(-40.), Vec2::splat(40.)], style);
+        let run = |ink: Ink, y: f32| {
+            let mut x: Vec<_> = n.strokes.iter().filter(|s| s.ink == ink && s.ends[0].y == y).map(|s| [s.ends[0].x, s.ends[1].x]).collect();
+            x.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            x
+        };
+        let (rail, crossing) = (run(Ink::SLEEPERS, 0.), run(Ink::FLUSH, 0.));
+        let (from, to) = (crossing[0][0], crossing[crossing.len() - 1][1]);
+        assert!((-5. ..-3.).contains(&from) && (3. ..5.).contains(&to), "{from} {to}");
+        // Nothing doubled or missing, up to the border of the tile.
+        let all: Vec<_> = rail.iter().take_while(|s| s[0] < 0.).chain(&crossing).chain(rail.iter().skip_while(|s| s[0] < 0.)).collect();
+        assert!(all.windows(2).all(|w| w[0][1] == w[1][0]) && all[0][0] < -33. && all[all.len() - 1][1] > 33.);
+        assert!(run(Ink::SLEEPERS, 30.).is_empty() && run(Ink::FLUSH, 30.).len() > 5);
+        assert!(run(Ink::SLEEPERS, -30.).len() >= rail.len() - 1 && run(Ink::FLUSH, -30.).is_empty());
+    }
+
+    #[test]
     fn triangles_wait_outside_the_circle_on_the_entry_side() {
         let n = build(&roundabout(), &[]);
         let ring = n.rings[0];
@@ -512,7 +611,7 @@ mod tests {
         let roads = [road(Class::Tertiary, false, &[[-80., 0.], [80., 0.]])];
         let crossing = Crossing { at: [20.2, 0.3], zebra: true, yellow: true, signals: true };
         let n = build(&roads, &[crossing, Crossing { at: [21., 0.], ..crossing }, Crossing { at: [0., 30.], ..crossing }]);
-        let bars: Vec<_> = n.strokes.iter().filter(|s| s.yellow > 0.).collect();
+        let bars: Vec<_> = n.strokes.iter().filter(|s| s.ink == Ink::YELLOW).collect();
         assert_eq!(bars.len(), 6);
         assert!(matches!(n.zebras[..], [Zebra { at: [x, y], along: [e, _], half }] if (x - 20.2).abs() < 0.1 && y.abs() < 0.1 && e.abs() > 0.99 && (half - 3.6).abs() < 0.01), "{:?}", n.zebras);
         assert!(bars.iter().all(|b| (mid(b).x - 20.2).abs() < 0.1 && mid(b).y.abs() < 3. && (b.span[1] - 3.).abs() < 0.01));

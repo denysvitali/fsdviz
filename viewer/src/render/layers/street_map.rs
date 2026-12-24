@@ -173,6 +173,7 @@ mod tests {
                 points: vec![[10., 5.], [20., 5.], [20., 15.], [10., 15.]],
                 rings: std::iter::once(0..4).collect(),
                 patches: vec![Patch { rings: 0..1, surface: Surface::Water }],
+                ..Default::default()
             };
             let mut plan = Plan::new(id, &Default::default());
             (plan.roads, plan.land) = (lines, land);
@@ -282,13 +283,15 @@ mod tests {
         let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
         // Both maps know the land, one knows the track along y = 20.
         let land = Areas {
-            points: vec![[-90., 5.], [90., 5.], [90., 60.], [-90., 60.], [-90., 22.4], [90., 22.4], [90., 17.6], [-90., 17.6]],
-            rings: vec![0..4, 4..8],
-            patches: vec![Patch { rings: 0..1, surface: Surface::Railway }, Patch { rings: 1..2, surface: Surface::Ballast }],
+            points: vec![[-90., 5.], [90., 5.], [90., 60.], [-90., 60.]],
+            rings: std::iter::once(0..4).collect(),
+            patches: vec![Patch { rings: 0..1, surface: Surface::Railway }],
+            ..Default::default()
         };
-        let again = Areas { patches: land.patches[..1].to_vec(), ..land.clone() };
+        let again = land.clone();
         let mut plan = Plan::new(id, &Default::default());
         plan.land = land;
+        plan.land.track(vec![[-90., 20.], [90., 20.]], 1.435, true, 1.);
         let details = Nearby { tiles: vec![(id, std::rc::Rc::new(Details { land: again, ..Default::default() }))], revision: 1, pending: false };
         let mut field = StreetMap::default();
         field.update(&geo, Vec::new, std::iter::once(&plan), &details, || true);

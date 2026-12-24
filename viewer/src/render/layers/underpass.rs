@@ -179,6 +179,63 @@ impl Cuts {
     }
 }
 
+/// Bridges drawn as part of the ground, piece by piece: the railway they
+/// span must not come through.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decks(Vec<([Vec2; 2], f32)>);
+
+impl Decks {
+    /// Hides the railway this far beyond the lanes, metres: the shoulder, and
+    /// what is left between two carriageways.
+    const SHOULDER: f32 = 2.5;
+
+    /// From the ends of each piece and half its width.
+    pub fn new(pieces: impl Iterator<Item = ([Vec2; 2], f32)>) -> Self {
+        Self(pieces.map(|(ends, half)| (ends, half + Self::SHOULDER)).collect())
+    }
+
+    pub fn cover(&self, line: [Vec2; 2]) -> bool {
+        self.0.iter().any(|deck| Self::under(deck, line).is_some())
+    }
+
+    /// Those over any of `lines`, in another frame of the same scale.
+    pub fn over(&self, lines: impl Iterator<Item = [Vec2; 2]> + Clone, to: impl Fn(Vec2) -> Vec2) -> Self {
+        let decks = self.0.iter().map(|&(ends, half)| (ends.map(&to), half));
+        Self(decks.filter(|deck| lines.clone().any(|line| Self::under(deck, line).is_some())).collect())
+    }
+
+    /// The part of a line below a deck, 0..1 along it.
+    fn under(&([from, to], half): &([Vec2; 2], f32), [a, b]: [Vec2; 2]) -> Option<[f32; 2]> {
+        let along = (to - from).normalize_or_zero();
+        let [p, q] = [a, b].map(|p| Vec2::new((p - from).dot(along), (p - from).dot(along.perp())));
+        let (low, high) = (Vec2::new(0., -half), Vec2::new(from.distance(to), half));
+        let mut part = [0f32, 1.];
+        for k in 0..2 {
+            let step = q[k] - p[k];
+            if step.abs() < 1e-6 {
+                if p[k] <= low[k] || p[k] >= high[k] { return None; }
+                continue;
+            }
+            let (s, t) = ((low[k] - p[k]) / step, (high[k] - p[k]) / step);
+            part = [part[0].max(s.min(t)), part[1].min(s.max(t))];
+        }
+        (part[1] > part[0]).then_some(part)
+    }
+
+    /// Calls `keep` with each part of the line that no deck covers, 0..1
+    /// along it.
+    pub fn outside(&self, line: [Vec2; 2], mut keep: impl FnMut([f32; 2])) {
+        let mut under: Vec<_> = self.0.iter().filter_map(|deck| Self::under(deck, line)).collect();
+        under.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut from = 0.;
+        for [lo, hi] in under {
+            if lo > from { keep([from, lo]); }
+            from = hi.max(from);
+        }
+        if from < 1. { keep([from, 1.]); }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +260,26 @@ mod tests {
         let mut out = Vec::new();
         cuts.outside(r.a, r.b, |a, b| out.push([a.x, b.x]));
         out
+    }
+
+    #[test]
+    fn a_railway_goes_under_the_deck_we_drive_and_comes_out_again() {
+        let motorway = road([0., -40.], [0., 40.], true);
+        let rails = [[Vec2::new(-20., 0.), Vec2::new(20., 0.)], [Vec2::new(-20., 60.), Vec2::new(20., 60.)]];
+        let decks = Decks::new(std::iter::once(([motorway.a, motorway.b], motorway.half)));
+        let part = |line| {
+            let mut parts = vec![];
+            decks.outside(line, |[a, b]| parts.push([a * 40. - 20., b * 40. - 20.].map(f32::round)));
+            parts
+        };
+        assert_eq!(part(rails[0]), [[-20., -8.], [8., 20.]]);
+        assert_eq!(part(rails[1]), [[-20., 20.]]);
+        // Beside the deck, and along the whole of it.
+        assert_eq!(part([Vec2::new(9., -20.), Vec2::new(9., 20.)]).len(), 1);
+        assert!(part([Vec2::new(1., -20.), Vec2::new(1., 20.)]).is_empty());
+        assert_eq!(rails.map(|line| decks.cover(line)), [true, false]);
+        assert_eq!(decks.over(rails[1..].iter().copied(), |p| p), Decks::default());
+        assert_ne!(decks.over(rails.iter().copied(), |p| p + Vec2::X), Decks::default());
     }
 
     #[test]

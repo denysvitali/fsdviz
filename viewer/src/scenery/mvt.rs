@@ -611,8 +611,10 @@ pub(super) mod tests {
         let mut layer = vec![];
         field(&mut layer, 1, b"transportation");
         let words: [&[u8]; 6] = [b"rail", b"narrow_gauge", b"funicular", b"bridge", b"transit", b"tram"];
-        // Class, subclass and perhaps a bridge, at y = 1000, 1100…
-        let tracks: [&[u64]; 5] = [&[0, 0, 1, 0], &[0, 0, 1, 1], &[0, 0, 1, 2], &[0, 0, 1, 0, 2, 3], &[0, 4, 1, 5]];
+        // Class, subclass and perhaps a bridge or layer, at y = 1000, 1100…
+        let tracks: [&[u64]; 7] = [
+            &[0, 0, 1, 0, 3, 6], &[0, 0, 1, 1], &[0, 0, 1, 2], &[0, 0, 1, 0, 2, 3, 3, 6], &[0, 4, 1, 5], &[0, 0, 1, 0, 3, 7], &[0, 4, 1, 5, 2, 3],
+        ];
         for (i, tags) in tracks.iter().enumerate() {
             let mut line = vec![];
             field(&mut line, 2, &packed(tags));
@@ -620,19 +622,24 @@ pub(super) mod tests {
             field(&mut line, 4, &packed(&[9, zz(0), zz(1000 + 100 * i as i64), 2 << 3 | 2, zz(2048), zz(0), zz(2048), zz(0)]));
             field(&mut layer, 2, &line);
         }
-        [&b"class"[..], b"subclass", b"brunnel"].iter().for_each(|k| field(&mut layer, 3, k));
+        [&b"class"[..], b"subclass", b"brunnel", b"layer"].iter().for_each(|k| field(&mut layer, 3, k));
         for word in words {
             let mut v = vec![];
             field(&mut v, 1, word);
             field(&mut layer, 4, &v);
         }
+        for level in [1, -4] {
+            field(&mut layer, 4, &packed(&[6 << 3, zz(level)]));
+        }
         let mut tile = vec![];
         field(&mut tile, 3, &layer);
         let land = ground::decode(&tile, 1024.);
-        assert!(land.patches.iter().all(|p| p.surface == ground::Surface::Ballast));
-        let tracks: Vec<_> = land.tracks().collect();
-        assert_eq!(tracks.iter().map(|t| (t.0.y * 4096.).round()).collect::<Vec<_>>(), [1000., 1000., 1100., 1100.]);
-        assert!(tracks.iter().all(|t| (t.1.x - t.0.x - 0.5).abs() < 1e-4 && (t.2 * 1024. - 2.4).abs() < 0.01));
+        // A layer alone lifts no railway, but a negative one is underground.
+        let tracks: Vec<_> = land.tracks.iter().map(|t| ((land.points[t.line.start][1] * 4096.).round(), t.line.len(), t.gauge, t.ballast)).collect();
+        assert_eq!(tracks, [(1000., 3, 1.435, true), (1100., 3, 1., true), (1400., 3, 1.435, false)]);
+        assert_eq!(land.patches.iter().map(|p| p.surface).collect::<Vec<_>>(), [ground::Surface::Ballast; 2]);
+        let ring = &land.points[land.rings[0].clone()];
+        assert!(((ring[0][1] - ring[5][1]).abs() * 1024. - 6.).abs() < 0.01);
     }
 
     #[test]

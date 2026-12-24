@@ -5,6 +5,8 @@
 use super::strokes::{self, Stroke, Style};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing, Road};
+use crate::scenery::mvt::ground::Areas;
+use crate::render::layers::underpass::Decks;
 use glam::Vec2;
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -351,9 +353,14 @@ fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
 }
 
 impl Network {
-    /// `roads` and `crossings` in metres from the tile's centre. Paint
-    /// stays within `bounds`: the neighbour draws its own.
-    pub fn build(roads: impl Iterator<Item = Road>, crossings: &[Crossing], bounds: [Vec2; 2], style: Style) -> Self {
+    pub fn rails(&self) -> impl Iterator<Item = &Stroke> + Clone {
+        // Painted last.
+        self.strokes.iter().rev().take_while(|s| s.ink.is_rail())
+    }
+
+    /// `roads`, `crossings` and the tracks of `land` in metres from the
+    /// tile's centre. Paint stays within `bounds`: the neighbour draws its own.
+    pub fn build(roads: impl Iterator<Item = Road>, crossings: &[Crossing], land: &Areas, decks: &Decks, bounds: [Vec2; 2], style: Style) -> Self {
         let mut ways = ways(roads);
         let rings = rings(&mut ways);
         let mut ways = stitch(&ways);
@@ -366,7 +373,7 @@ impl Network {
             }
         }
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
-        let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, bounds, style });
+        let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
         Network { ways, rings, strokes, zebras }
     }
 }
@@ -387,7 +394,7 @@ pub mod tests {
     pub const STYLE: Style = Style { yellow_crossings: true, yellow_lines: false, teeth: true, left: false };
 
     pub fn build(roads: &[Road], crossings: &[Crossing]) -> Network {
-        Network::build(roads.iter().cloned(), crossings, [Vec2::splat(-800.), Vec2::splat(800.)], STYLE)
+        Network::build(roads.iter().cloned(), crossings, &Areas::default(), &Decks::default(), [Vec2::splat(-800.), Vec2::splat(800.)], STYLE)
     }
 
     /// A ring of three ways, drawn with eight coarse vertices.

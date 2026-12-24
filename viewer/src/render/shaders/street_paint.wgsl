@@ -1,5 +1,5 @@
-// Paint of mapped roads (render/layers/street_paint.rs), appended to
-// scene.wgsl + env_common.wgsl. One instance per straight stroke. Every
+// Paint of mapped roads and the rails of mapped tracks
+// (render/layers/street_paint.rs), appended to scene.wgsl + env_common.wgsl. One instance per straight stroke. Every
 // edge is filtered over the pixel's own footprint, so thin lines and far
 // dashes fade instead of flickering.
 
@@ -25,7 +25,7 @@ struct Stroke {
     @location(0) world: vec3f,
     @location(1) at: vec2f, // across, along
     @location(2) @interpolate(flat) shape: vec4f, // half width, taper, start, end
-    @location(3) @interpolate(flat) dash: vec3f, // paint, period, yellow
+    @location(3) @interpolate(flat) dash: vec3f, // paint, period, ink
     @location(4) tile: vec2f, // ground metres
 }
 
@@ -34,7 +34,7 @@ fn vs_street(
     @builtin(vertex_index) i: u32,
     @location(0) ends: vec4f,
     @location(1) sides: vec4f,
-    @location(2) line: vec4f, // along at both ends, half width, taper
+    @location(2) line: vec4f, // along at both ends, half width, taper or half between rails
     @location(3) dash: vec4f, // paint, period, start, end
     @location(4) ink: vec2f,
 ) -> Stroke {
@@ -92,11 +92,65 @@ fn past_seen(world: vec2f) -> f32 {
     return select(d, 4.0, dot(t.xy, t.xy) < 0.5);
 }
 
+struct Ink {
+    colour: vec3f,
+    cover: f32,
+    steel: f32, // share of it that is polished
+}
+
+fn over(below: Ink, colour: vec3f, share: f32) -> Ink {
+    let cover = below.cover * (1.0 - share) + share;
+    return Ink(mix(below.colour * below.cover, colour, share) / max(cover, 0.001), cover, below.steel * (1.0 - share));
+}
+
+// Sleepers and rails in one ribbon, so that far away they blend into one
+// tone and not into each other's gaps. In a street there are only the
+// rails, in their grooves.
+fn railway(in: Stroke, foot: vec2f) -> Ink {
+    let gauge = in.shape.y;
+    var ink = Ink(vec3f(0.0), 0.0, 0.0);
+    let flush = in.dash.z > 2.5;
+    if (!flush) {
+        let period = 0.6;
+        let even = 0.25 / period;
+        let each = (painted(in.at.y + 0.5 * foot.y + 60.0, 0.25, period) - painted(in.at.y - 0.5 * foot.y + 60.0, 0.25, period)) / foot.y;
+        // Finer than two pixels they would only shimmer.
+        let beam = mix(each, even, smoothstep(0.18, 0.4, foot.y));
+        let close = 1.0 - smoothstep(0.15, 0.5, foot.y);
+        let old = 1.0 + close * (0.4 * cloud_hash(vec2f(floor(in.at.y / period), 7.0)) - 0.2 + 0.5 * (grain(in.tile * 9.0) - 0.5));
+        ink = over(ink, vec3f(0.27, 0.258, 0.235) * old, beam * share(in.at.x, foot.x, -in.shape.x, in.shape.x));
+    }
+    let side = array<f32, 2>(-gauge, gauge);
+    for (var k = 0; k < 2; k++) {
+        let x = side[k];
+        ink = over(ink, vec3f(0.050, 0.040, 0.034), 0.9 * share(in.at.x, foot.x, x - 0.11, x + 0.11));
+        let head = share(in.at.x, foot.x, x - 0.036, x + 0.036);
+        ink = over(ink, vec3f(0.38, 0.37, 0.36), head);
+        ink.steel += head;
+    }
+    return ink;
+}
+
 @fragment
 fn fs_street(in: Stroke) -> @location(0) vec4f {
     let dx = dpdx(in.at);
     let dy = dpdy(in.at);
     let foot = max(vec2f(length(vec2f(dx.x, dy.x)), length(vec2f(dx.y, dy.y))), vec2f(0.004));
+    let r = length(in.world.xz);
+    let near = streets.look.z * (1.0 - smoothstep(FAR.x, FAR.y, r));
+    if (in.dash.z > 1.5) {
+        let track = railway(in, foot);
+        // The photo of Hybrid has rails of its own.
+        let cover = track.cover * near * (1.0 - select(frame.scenery.z, 0.0, in.dash.z > 2.5));
+        if (cover < 0.004) {
+            discard;
+        }
+        let up = vec3f(0.0, 1.0, 0.0);
+        let away = normalize(in.world - frame.camera.xyz);
+        let sky = sky_reflection(reflect(away, up), 0.4) * 0.35 * track.steel / max(track.cover, 0.001);
+        let lit = env_lit(track.colour, up, in.world) + sky;
+        return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * cover, cover);
+    }
     let length_ = in.shape.w - in.shape.z;
     let half = in.shape.x * (1.0 - in.shape.y * clamp((in.at.y - in.shape.z) / max(length_, 0.01), 0.0, 1.0));
     var cover = share(in.at.x, foot.x, -half, half);
@@ -108,9 +162,8 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
         cover *= share(in.at.y, foot.y, in.shape.z, in.shape.w);
     }
     // Recorded paint is the evidence on every lane the car saw.
-    let r = length(in.world.xz);
     cover *= 1.0 - remembered(scanned_map, seen_sampler, streets.memory, streets.scanned, in.world.xz);
-    cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * streets.look.z * (1.0 - smoothstep(FAR.x, FAR.y, r));
+    cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * near;
     if (cover < 0.004) {
         discard;
     }

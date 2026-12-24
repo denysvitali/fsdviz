@@ -1,7 +1,7 @@
 //! A [`Network`] per loaded tile, rebuilt only when its own data changes.
 use super::network::Network;
 use super::strokes::Style;
-use crate::render::layers::underpass::Cuts;
+use crate::render::layers::underpass::{Cuts, Decks};
 use crate::analysis::road_paint::{left_hand, paint_rules};
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::{tile_bounds, Plan};
@@ -21,6 +21,8 @@ pub struct Tile {
     pub network: Rc<Network>,
     /// Where the roads and paint give way to the deck we drive, in this tile's metres.
     pub cuts: Cuts,
+    /// Bridges on the ground over its railways.
+    pub decks: Decks,
 }
 
 fn style(tile: TileId) -> Style {
@@ -58,7 +60,8 @@ fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
         }
         None => plan.roads.clone(),
     };
-    Network::build(roads.into_iter(), &crossings, [lo, hi], style(plan.tile))
+    let decks = Decks::new(plan.bridges.iter().flat_map(|b| b.pieces()));
+    Network::build(roads.into_iter(), &crossings, &plan.land, &decks, [lo, hi], style(plan.tile))
 }
 
 /// Brings `tiles` in line with `plans`. True when any network changed.
@@ -74,7 +77,7 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
             Some(t) if same(&t) => t,
             _ => {
                 changed = true;
-                Tile { id: plan.tile, network: Rc::new(build(plan, &near)), sources: near.into_iter().map(|n| n.1).collect(), cuts: Cuts::default() }
+                Tile { id: plan.tile, network: Rc::new(build(plan, &near)), sources: near.into_iter().map(|n| n.1).collect(), cuts: Cuts::default(), decks: Decks::default() }
             }
         });
     }

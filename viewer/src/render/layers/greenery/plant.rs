@@ -432,6 +432,7 @@ pub mod tests {
             points: vec![[-300., -300.], [60., -300.], [60., 300.], [-300., 300.]],
             rings: std::iter::once(0..4).collect(),
             patches: vec![Patch { rings: 0..1, surface: Surface::Wood }],
+            ..Default::default()
         };
         plan.roads = vec![road(Class::Residential, false, &[[-200., -50.], [200., -50.]])];
         plan
@@ -469,9 +470,7 @@ pub mod tests {
         let mut plan = wood();
         plan.roads.clear();
         plan.land.patches[0].surface = Surface::Railway;
-        plan.land.points.extend([[-300., -47.6], [300., -47.6], [300., -52.4], [-300., -52.4]]);
-        plan.land.rings.push(4..8);
-        plan.land.patches.push(Patch { rings: 1..2, surface: Surface::Ballast });
+        plan.land.track(vec![[-300., -50.], [300., -50.]], 1.435, true, 1.);
         let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &[] }, &Photo::default());
         assert!((20..80).contains(&plants.len()), "{}", plants.len());
         assert!(plants.iter().filter(|p| p.species == Species::Bush).count() * 5 > plants.len() * 4);

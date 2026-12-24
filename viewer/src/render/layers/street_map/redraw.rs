@@ -2,7 +2,7 @@
 //! map takes several frames' time and the car needs one every 48 m.
 use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
 use crate::analysis::route::{geographic, local_position};
-use crate::render::layers::underpass::Cuts;
+use crate::render::layers::underpass::{Cuts, Decks};
 use glam::Mat4;
 
 #[derive(Clone, Copy)]
@@ -200,18 +200,22 @@ impl Redraw {
         }
         let cuts = Cuts::under(&mut all, &self.route);
         let mut segments = vec![];
+        let mut joined = vec![];
         for s in &all {
             let first = segments.len();
             if !s.structure {
                 cuts.outside(s.a, s.b, |a, b| segments.push(raster::Segment { a, b, ends: [s.ends[0] || a != s.a, s.ends[1] || b != s.b], ..*s }));
             } else if Overhead::holds(&self.overhead[1], s.a, s.b) || follows(s.a, s.b, &self.route) && !Overhead::holds(&self.overhead[0], s.a, s.b) {
                 segments.push(*s);
+                joined.push(s);
             }
             if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }
         }
+        let decks = Decks::new(joined.into_iter().filter(|s| s.on_grid()).map(|s| ([s.a, s.b], s.half)));
         for tile in &mut self.networks {
             let back = model(tile.id).inverse();
             tile.cuts = cuts.placed(|p| point(&back, p));
+            tile.decks = decks.over(tile.network.rails().map(|s| s.ends), |p| point(&back, p));
         }
         // Whole tiles so far, several times the map.
         segments.retain(raster::Segment::on_grid);

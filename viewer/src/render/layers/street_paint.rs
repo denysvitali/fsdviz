@@ -1,11 +1,11 @@
-//! Draws the mapped roads' paint (street_map/strokes.rs) on the replay's
+//! Draws the mapped roads' paint and railway tracks (street_map/strokes.rs) on the
 //! 3D map. One static instance buffer per tile, placed every frame. The
 //! shader leaves out whatever lies on lanes the car has seen: there the
 //! recorded paint is the evidence.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::parking::ParkingPaint;
 use super::street_map::{network::Network, strokes::Stroke, tiles};
-use super::underpass::Cuts;
+use super::underpass::{Cuts, Decks};
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::renderer::{Painter, Renderer};
 use crate::scenery::TileId;
@@ -41,11 +41,12 @@ struct Tile {
     strokes: wgpu::Buffer,
     count: u32,
     cuts: Cuts,
+    decks: Decks,
 }
 
 impl Tile {
     fn shows(&self, want: &tiles::Tile) -> bool {
-        self.id == want.id && Rc::ptr_eq(&self.network, &want.network) && self.cuts == want.cuts
+        self.id == want.id && Rc::ptr_eq(&self.network, &want.network) && self.cuts == want.cuts && self.decks == want.decks
     }
 }
 
@@ -103,12 +104,19 @@ impl Paint {
                     if !want.cuts.is_empty() {
                         strokes.to_mut().retain(|s| !want.cuts.covers((s.ends[0] + s.ends[1]) * 0.5));
                     }
+                    if want.decks != Decks::default() {
+                        let mut kept = Vec::with_capacity(strokes.len());
+                        for s in strokes.iter() {
+                            if s.ink.is_rail() { want.decks.outside(s.ends, |part| kept.push(s.part(part))) } else { kept.push(*s) }
+                        }
+                        strokes = kept.into();
+                    }
                     let count = strokes.len() as u32;
                     // A buffer can't be empty.
                     if count == 0 { strokes.to_mut().push(Stroke::zeroed()); }
                     Tile {
                         id: want.id, network: want.network.clone(), written: Uniform::default(), group: self.group(&uniform),
-                        strokes: self.kit.vertices::<Stroke>("street paint", &strokes), uniform, count, cuts: want.cuts.clone(),
+                        strokes: self.kit.vertices::<Stroke>("street paint", &strokes), uniform, count, cuts: want.cuts.clone(), decks: want.decks.clone(),
                     }
                 }
             };
