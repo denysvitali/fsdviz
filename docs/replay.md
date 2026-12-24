@@ -15,9 +15,9 @@
 ## Check playback performance
 
 - **Layers → Display → Frame rate & resources** shows a small overlay during playback. It stays visible when Car mode hides its controls. Use **H** to hide everything.
-- **FPS** counts frames drawn over the last two seconds. **CPU** shows average time spent on the main thread preparing and submitting a frame, including any waits. **GPU** shows sampled render time. A dash means no recent measurement is available.
+- **FPS** counts frames drawn over the last two seconds. **CPU** shows average time spent on the main thread preparing and submitting a frame, including any waits. It leaves out loading the map, updating the page and the browser's own graphics process. **GPU** shows sampled render time. The two overlap, so don't add them up. A dash means no recent measurement is available.
 - **WASM** is the main viewer’s allocated WebAssembly memory. It can stay high when the viewer reuses space. It excludes JavaScript, workers and graphics memory.
-- Replay switches to **Fast rendering** after two consecutive slow frames (at least 250 ms each) or two seconds without a frame during visible playback. You can switch it back under **Layers → Display**. The automatic switch runs once per opened recording.
+- Replay switches to **Fast rendering** when slow frames (at least 250 ms each) add up to three seconds, or after six seconds without a frame during visible playback. One frame counts for at most a second, and smooth playback works the total off. You can switch it back under **Layers → Display**. The automatic switch runs once per opened recording.
 - **Waiting for graphics…** means a WebGPU frame has taken over two seconds. After ten seconds in the foreground, replay tries WebGL2 once at the same position. This saves and stops any active video clip because it uses the old canvas. If WebGL2 is unavailable, replay pauses and shows an error.
 - If the browser loses the GPU (a crash, a driver reset or low memory), replay restarts the graphics at the same position. A second loss within a minute switches to WebGL2. After a third, or if graphics can't restart, it pauses and shows an error.
 

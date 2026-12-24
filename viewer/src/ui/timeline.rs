@@ -117,57 +117,50 @@ pub fn playhead(shown: Option<f64>, t: f64, duration: f64, playing: bool) -> f64
     shown.filter(|s| playing && (t - s).abs() < duration * STEP).unwrap_or(t)
 }
 
-/// A stalled renderer can also starve requestAnimationFrame. Measure
-/// intervals between actual draws, independently of the optional meter.
-/// After one automatic fallback, leave a manual switch back to Full alone.
+/// Turns Fast rendering on when a replay keeps stalling, once: a manual
+/// switch back to Full stays. Measures the time between actual draws.
 #[derive(Default)]
-pub enum Playback {
-    #[default]
-    Waiting,
-    Starting(f64),
-    Drawing(f64),
-    Slow(f64),
-    FellBack,
+pub struct Playback {
+    last: Option<f64>,
+    /// Time lost to slow frames. Smooth playback works it off.
+    stalled: f64,
+    fell_back: bool,
 }
 
 impl Playback {
-    // At four frames per second the regular adaptive budget may take
-    // several seconds to react. A single shader compile can exceed this.
-    const STALL_MS: f64 = 250.;
+    /// At four frames per second the regular adaptive budget may take
+    /// several seconds to react.
+    const SLOW_MS: f64 = 250.;
+    /// The most one frame counts. New shaders or a new part of the map can
+    /// hold one up for seconds on hardware that then runs at full speed.
+    const HITCH_MS: f64 = 1000.;
+    const STALLED_MS: f64 = 3000.;
+    const STUCK_MS: f64 = 6000.;
 
     pub fn elapsed(ms: f64) -> f64 {
-        ms.clamp(0., Self::STALL_MS) / 1000.
+        ms.clamp(0., Self::SLOW_MS) / 1000.
     }
 
     pub fn reset(&mut self) {
-        if !matches!(self, Self::FellBack) {
-            *self = Self::Waiting;
-        }
+        *self = Self { fell_back: self.fell_back, ..Self::default() };
     }
 
     /// Chromium can stop delivering animation callbacks when graphics
     /// work backs up. A separate timer still runs while the tab is visible.
     pub fn check(&mut self, now: f64) -> bool {
-        match *self {
-            Self::Waiting => *self = Self::Starting(now),
-            Self::Starting(last) | Self::Drawing(last) | Self::Slow(last) if now - last >= 2000. => {
-                *self = Self::FellBack;
-                return true;
-            }
-            _ => {}
-        }
-        false
+        let last = *self.last.get_or_insert(now);
+        self.fall_back(now - last >= Self::STUCK_MS)
     }
 
     /// True only on the transition to Fast rendering.
     pub fn drawn(&mut self, now: f64) -> bool {
-        *self = match *self {
-            Self::Drawing(last) if now - last >= Self::STALL_MS => Self::Slow(now),
-            Self::Slow(last) if now - last >= Self::STALL_MS => Self::FellBack,
-            Self::FellBack => return false,
-            _ => Self::Drawing(now),
-        };
-        matches!(self, Self::FellBack)
+        let gap = self.last.replace(now).map_or(0., |last| now - last);
+        self.stalled = if gap < Self::SLOW_MS { (self.stalled - gap).max(0.) } else { self.stalled + gap.min(Self::HITCH_MS) };
+        self.fall_back(self.stalled >= Self::STALLED_MS)
+    }
+
+    fn fall_back(&mut self, slow: bool) -> bool {
+        slow && !std::mem::replace(&mut self.fell_back, true)
     }
 }
 
@@ -404,17 +397,43 @@ mod tests {
         let mut p = Playback::default();
         assert_eq!(Playback::elapsed(16.), 0.016);
         assert_eq!(Playback::elapsed(6700.), 0.25);
-        for t in [0., 6700., 6716., 7100.] {
+        for t in [0., 1869., 3230.] {
             assert!(!p.drawn(t));
         }
         p.reset(); // pause, hidden tab or buffering
-        assert!(!p.drawn(50_000.));
-        assert!(!p.drawn(51_869.));
-        assert!(p.drawn(53_230.));
-        p.reset();
-        for t in [54_000., 55_000., 56_000.] {
+        for t in [50_000., 51_869., 53_230.] {
             assert!(!p.drawn(t));
         }
+        assert!(p.drawn(54_600.));
+        p.reset();
+        for t in 0..20 {
+            assert!(!p.drawn(60_000. + f64::from(t) * 1000.));
+        }
+    }
+
+    #[test]
+    fn loading_hitches_keep_full_detail_but_steady_stalls_do_not() {
+        // The fall back, if any, within ten seconds of these gaps in turn.
+        let falls = |gaps: &[f64]| {
+            let (mut p, mut t) = (Playback::default(), 0.);
+            gaps.iter().cycle().find_map(|gap| {
+                t += gap;
+                (p.drawn(t) || t > 10_000.).then_some(t)
+            }).filter(|&t| t <= 10_000.)
+        };
+        // A start: shaders, then the map, then 60 Hz.
+        let mut start = vec![5000., 900., 16.7, 16.7, 400., 300., 16.7, 300.];
+        start.extend([16.7; 600]);
+        assert_eq!(falls(&start), None);
+        // A seek every second.
+        let mut seeks = vec![600.];
+        seeks.extend([16.7; 40]);
+        assert_eq!(falls(&seeks), None);
+        for slow in [260., 650., 1500.] {
+            assert!(falls(&[slow]).is_some_and(|t| t <= 6000.), "{slow}");
+        }
+        // Slow for most of the time counts too.
+        assert!(falls(&[600., 16.7, 16.7]).is_some_and(|t| t < 5000.));
     }
 
     #[test]
@@ -425,9 +444,9 @@ mod tests {
             if started {
                 assert!(!p.drawn(10_000.));
             }
-            assert!(!p.check(11_999.));
-            assert!(p.check(12_000.));
-            assert!(!p.check(15_000.));
+            assert!(!p.check(15_999.));
+            assert!(p.check(16_000.));
+            assert!(!p.check(25_000.));
         }
     }
 
