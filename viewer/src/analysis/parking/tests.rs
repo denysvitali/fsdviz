@@ -24,6 +24,8 @@ struct Junction {
     triangle: bool,
     arrow: bool,
     text: bool,
+    /// Two ovals of ink that could be anything, half a metre wide.
+    ovals: bool,
     /// A line this wide on the left, with a slit too narrow for the scans or without.
     side: Option<(f32, bool)>,
 }
@@ -56,7 +58,8 @@ impl Junction {
             let x = (p.x + 3.2).abs();
             p.y > -1. && x < width * 0.5 && !(slit && x < 0.05)
         });
-        if text { 0.4 } else { f32::from(u8::from(side || dash || zebra || tooth || band || wedge || arrow)) }
+        let oval = self.ovals && [(Vec2::new(-1.8, -3.), 1.1), (Vec2::new(4.5, -4.), 0.55)].iter().any(|&(c, long)| ((p - c) / Vec2::new(0.28, long)).length() < 1.);
+        if text { 0.4 } else { f32::from(u8::from(oval || side || dash || zebra || tooth || band || wedge || arrow)) }
     }
 }
 
@@ -190,6 +193,14 @@ fn a_dash_keeps_its_length_and_a_smear_draws_nothing() {
     let near = |c: Vec2| t.marks.iter().any(|m| m.spine().iter().any(|s| road(&t, s[0]).distance(c) < 1.5));
     assert!(near(Vec2::new(5., -4.)), "the arrow stays");
     assert!(!near(Vec2::new(-5., -5.)), "unreadable text is left out");
+}
+
+#[test]
+fn ovals_draw_nothing() {
+    approach(Junction { ovals: true, ..Default::default() }, 6., 20, |i, t| {
+        let near = |p: Vec2| (road(t, p).x + 1.8).abs() < 0.5 || (road(t, p).x - 4.5).abs() < 0.5;
+        assert!(t.marks.iter().all(|m| m.spine().iter().flatten().all(|&p| !near(p)) && !m.symbol().is_some_and(near)), "scan {i}");
+    });
 }
 
 #[test]

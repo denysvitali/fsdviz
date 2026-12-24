@@ -91,6 +91,19 @@ impl Line {
         self.nearest(p, &self.ink)
     }
 
+    /// Whether a broken line runs through `p`, or would after a dash or two.
+    pub fn leads_to(&self, p: Vec2, reach: f32) -> bool {
+        let n = self.ink.len();
+        if n < 3 { return false; }
+        let (first, last) = (self.ink[0][0], self.ink[n - 1][1]);
+        let on = (last - first) / n as f32 * 2.;
+        self.off(p) < reach || [(first, first + on), (last, last - on)].iter().any(|&(end, inner)| {
+            let (end, inner) = (self.at(end), self.at(inner));
+            let (d, q) = ((end - inner).normalize_or_zero(), p - end);
+            (0. ..on).contains(&q.dot(d)) && q.perp_dot(d).abs() < reach
+        })
+    }
+
     /// Distance from the whole line, gaps included.
     pub fn off(&self, p: Vec2) -> f32 {
         self.nearest(p, &[[self.ink[0][0], self.ink[self.ink.len() - 1][1]]])

@@ -76,6 +76,12 @@ pub enum Mark {
 /// Longer paint is a solid line.
 const DASH: f32 = 4.;
 
+/// A stop line keeps its width for this many times as long. An oval smear
+/// tapers.
+const EVEN: f32 = 3.6;
+/// Dashes and smears fill more of an ellipse than any symbol does.
+const OVAL: f32 = 0.75;
+
 /// Teeth are 50 cm wide, 25 cm apart where the scans can't separate them.
 const TOOTH: f32 = 0.5;
 const TOOTH_PITCH: f32 = 0.75;
@@ -378,12 +384,21 @@ fn ring_area(ring: &[Vec2]) -> f32 {
     (0..ring.len()).map(|i| ring[i].perp_dot(ring[(i + 1) % ring.len()])).sum::<f32>() * 0.5
 }
 
+/// The area of a patch over that of an ellipse with the same spread.
+fn filled(points: impl Iterator<Item = Vec2> + Clone) -> f32 {
+    let n = points.clone().count() as f32;
+    let middle = points.clone().sum::<Vec2>() / n;
+    let [xx, yy, xy] = points.map(|p| p - middle).fold([0.; 3], |[a, b, c], d| [a + d.x * d.x, b + d.y * d.y, c + d.x * d.y]).map(|v| v / n);
+    n * CELL * CELL / (4. * std::f32::consts::PI * (xx * yy - xy * xy).max(1e-9).sqrt())
+}
+
 fn shape(field: &Field, cells: &[usize]) -> Option<Shape> {
     let strong = cells.iter().filter(|&&i| field.ink[i] > 0.5).count();
     let sure = cells.iter().filter(|&&i| field.ink[i] > 0.75).count();
     let area = strong as f32 * CELL * CELL;
     // Text and half-seen symbols smear out. Leave them out.
     if area < 0.12 || sure * 2 < cells.len() { return None; }
+    if filled(cells.iter().filter(|&&i| field.ink[i] > 0.5).map(|&i| field.point(i))) > OVAL { return None; }
     let rings = outline(field, cells);
     let size = rings.iter().map(|r| ring_area(r).abs()).fold(0., f32::max);
     if size < 0.1 { return None; }
@@ -426,7 +441,9 @@ fn recognise(memory: &Memory, field: &Field, held: &[Held]) -> Vec<Mark> {
         let longest = l.ink.iter().map(|[a, b]| b - a).fold(0., f32::max);
         l.clear > if l.width > 0.4 { 0.7 } else { 0.55 } && l.width < 0.85
             && (l.ink.len() > 2 || longest > 0.8f32.max(2.5 * l.width))
+            && (l.width < 0.4 || l.ink.len() > 1 || l.full[1] - l.full[0] > EVEN * l.width)
     });
+    let broken: Vec<_> = found.iter().filter(|l| l.ink.len() > 2).cloned().collect();
     // What the lines leave unexplained is a symbol, or nothing.
     let mut explained = vec![false; field.ink.len()];
     for l in &found { l.cover(&field, l.width * 0.5 + 0.12, &mut explained); }
@@ -435,6 +452,9 @@ fn recognise(memory: &Memory, field: &Field, held: &[Held]) -> Vec<Mark> {
         if odd * 6 < cells.len() || (odd as f32) * CELL * CELL < 0.1 { continue; }
         let (lo, hi) = cells.iter().fold((Vec2::MAX, Vec2::MIN), |(a, b), &i| (a.min(field.point(i)), b.max(field.point(i))));
         if (hi - lo).length() > 8. { continue; }
+        // Where two broken lines meet, their dashes touch. That is no symbol.
+        let along = cells.iter().filter(|&&i| broken.iter().any(|b| b.leads_to(field.point(i), 0.3))).count();
+        if along * 3 > cells.len() { continue; }
         if let Some(s) = shape(&field, cells) {
             let inside = |p: Vec2| field.index(p).is_some_and(|i| cells.contains(&i));
             found.retain(|l| {
@@ -607,5 +627,30 @@ impl Held {
     /// Teeth say more than a band. Otherwise the stronger marking stays.
     fn rank(&self) -> (bool, u32) {
         (matches!(self.mark, Mark::Teeth(_)), (self.mark.strength() * 1000.) as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashes_that_touch_where_two_lines_part_are_no_symbol() {
+        // Metre dashes a metre apart. The next touches a dash that turns off.
+        let shapes = |fork: Vec2| {
+            let mut field = Field { from: [-100, -50], w: 200, h: 400, ..Field::default() };
+            let dash = |p: Vec2, from: Vec2, to: Vec2| {
+                let (d, q) = (to - from, p - from);
+                q.distance(d * (q.dot(d) / d.length_squared()).clamp(0., 1.)) < 0.09
+            };
+            field.ink = (0..field.w * field.h).map(|i| field.point(i)).map(|p| {
+                let line = (0..4).any(|n| dash(p, Vec2::Y * (n as f32 * 2.), Vec2::Y * (n as f32 * 2. + 1.)));
+                f32::from(u8::from(line || [Vec2::Y, Vec2::from_angle(0.5)].iter().any(|&d| dash(p, fork, fork + d * 0.7))))
+            }).collect();
+            (field.seen, field.view) = (vec![9.; field.ink.len()], vec![1.; field.ink.len()]);
+            recognise(&Memory::default(), &field, &[]).iter().filter(|m| matches!(m, Mark::Shape(_))).count()
+        };
+        assert_eq!(shapes(Vec2::Y * 8.), 0);
+        assert_eq!(shapes(Vec2::new(2., 5.)), 1, "beside the line it is one");
     }
 }
