@@ -132,7 +132,8 @@ try {
   page.on("pageerror", (e) => (failure ??= e));
   let mapTiles = 0;
   page.on("response", (r) => (mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"))));
-  await page.addInitScript(({ realtime, hz, threadTime }) => {
+  const count = Math.ceil(seconds * hz);
+  await page.addInitScript(({ realtime, hz, threadTime, count }) => {
     const real = performance.now.bind(performance);
     const raf = requestAnimationFrame.bind(window);
     let clock = null;
@@ -176,6 +177,9 @@ try {
         // Callbacks of one frame share its real timestamp.
         if (!window.samples) return callback(time);
         if (ticked !== time) {
+          // Finish every callback of the last refresh, then freeze while
+          // the driver collects memory samples and trace events.
+          if (!realtime && window.samples.length >= count) return;
           ticked = time;
           if (!realtime) clock += 1000 / hz;
           window.samples.push(0);
@@ -189,7 +193,7 @@ try {
         if (threadTime) performance.mark(`fsdviz-end-${index}`);
         if (draws !== window.gl.draws && window.submitted.at(-1) !== time) window.submitted.push(time);
       });
-  }, { realtime, hz, threadTime });
+  }, { realtime, hz, threadTime, count });
   await page.goto(new URL("?pin-detail", url).href);
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   await page.waitForFunction(
@@ -222,12 +226,15 @@ try {
   await cdp?.send("Profiler.setSamplingInterval", { interval: 500 });
   await cdp?.send("Profiler.start");
   const threadTimes = threadTime && await traceCallbacks(page);
-  await page.locator(".rp-play").click();
-  const count = Math.ceil(seconds * hz);
   const stopSampling = await sampleUsage(browser);
-  await page.evaluate(() => window.measure());
+  // Start the clock and playback together. A round trip to the driver
+  // between them can skip a different stretch of the drive on every run.
+  await page.locator(".rp-play").evaluate((button) => {
+    window.measure();
+    button.click();
+  });
   if (realtime) await page.waitForTimeout(seconds * 1000);
-  else await page.waitForFunction((n) => window.samples.length >= n, count, { timeout: 120000 + count * 50 });
+  else await page.waitForFunction((n) => window.samples.length >= n, count, { polling: 50, timeout: 120000 + count * 50 });
   const usage = await stopSampling();
   const { samples, submitted, gl } = await page.evaluate(() => ({ samples: window.samples, submitted: window.submitted, gl: window.gl }));
   if (failure) throw failure;
