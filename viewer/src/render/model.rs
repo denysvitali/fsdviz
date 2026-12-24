@@ -5,9 +5,10 @@
 //! skips what the previous draw left bound. Instances are a uniform array
 //! indexed by the shader: moving on to other copies sets no attributes.
 use crate::render::glb::{ModelData, Part};
-use crate::render::material::MaterialParams;
+use crate::render::material::{MaterialParams, Role};
 use crate::render::texture::{self, MipGen};
 use crate::render::uniforms::Instance;
+use crate::render::wheels::{FIRST_PANEL, JOINTS};
 use glam::Vec3;
 use std::ops::Range;
 use std::rc::Rc;
@@ -228,6 +229,9 @@ pub struct GpuModel {
     pub max: Vec3,
     pub visible: bool,
     streams: Vec<Streams>,
+    /// A car's shell with its windows painted on (material.rs), all doors
+    /// shut: nothing shows of the cabin.
+    closed: bool,
     joints: u32,
     pub(super) traffic: Option<TrafficCopies>,
     instances: Vec<Instance>,
@@ -315,6 +319,7 @@ impl GpuModel {
             min,
             max,
             visible: true,
+            closed: false,
             joints: 1,
             traffic: None,
             instances: Vec::new(),
@@ -329,7 +334,14 @@ impl GpuModel {
             self.instances.clear();
             self.instances.extend_from_slice(instances);
             self.uploaded = false;
+            let role = |role| self.materials.iter().any(|m| m.params.role == role);
+            self.closed = self.joints == JOINTS as u32 && role(Role::Shell) && !role(Role::Glass)
+                && instances.iter().skip(FIRST_PANEL).all(|panel| panel.model == instances[0].model);
         }
+    }
+
+    fn hidden(&self, part: &GpuPart) -> bool {
+        self.closed && self.materials[part.material].params.role == Role::Interior
     }
 
     pub fn instances(&self) -> &[Instance] {
@@ -387,6 +399,7 @@ impl GpuModel {
 
     /// Draws instances `range` of a part.
     pub fn draw_part(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, part: &GpuPart, range: Range<u32>) {
+        if self.hidden(part) { return; }
         let mut draw = |range: Range<u32>, indices: Range<u32>| {
             if range.is_empty() { return; }
             if bound.material.replace((self, part.material)) != Some((self, part.material)) {
@@ -407,7 +420,7 @@ impl GpuModel {
     /// Draws every shadow caster into the sun's depth map. Parts that move
     /// together and follow each other in the buffers take one draw.
     pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound) {
-        let casters = self.parts.iter().filter(|p| self.materials[p.material].params.casts_shadow);
+        let casters = self.parts.iter().filter(|p| self.materials[p.material].params.casts_shadow && !self.hidden(p));
         // The traffic silhouette is shared by all distances in the sun pass.
         for (part, indices) in merge(casters, |p| (p.stream, p.joint), |p| p.far.as_ref().unwrap_or(&p.indices).clone()) {
             self.draw_windows(pass, bound, part, self.copies(part, true), indices, true);

@@ -20,7 +20,7 @@ pub struct Part<'a> {
     /// f32×2 per vertex, None without UVs.
     pub uvs: Option<Cow<'a, [u8]>>,
     pub indices: Cow<'a, [u8]>,
-    /// Optional u16 triangles for distant traffic, using the same vertices.
+    /// Fewer u16 triangles on the same vertices, for distant traffic and shadows.
     pub far: Option<&'a [u8]>,
     pub index_u32: bool,
     pub index_count: u32,
@@ -234,9 +234,9 @@ fn parse_placed<'a>(bytes: &'a [u8], ego: bool, mut rig: Option<&mut super::whee
             }
             let material = prim.material().index().unwrap_or(default_material);
             let mut part = primitive(&prim, world, material, &view_bytes)?;
-            // The generated traffic shells have a second triangle list.
-            // External and older models can always use the regular mesh.
-            if !ego && materials[material].role == Role::Shell && world.determinant() > 0. {
+            // The generated shells have a second triangle list. External
+            // and older models can always use the regular mesh.
+            if materials[material].role == Role::Shell && world.determinant() > 0. {
                 part.far = (|| {
                     #[derive(serde::Deserialize)]
                     struct Extra {
@@ -515,7 +515,13 @@ mod tests {
 
     #[test]
     fn generic_car_is_a_car() {
-        is_a_car(CAR, &generic(CAR));
+        let bytes = generic(CAR);
+        is_a_car(CAR, &bytes);
+        // It casts its shadow with far fewer triangles.
+        let m = parse(&bytes, true).unwrap();
+        let shells = || m.parts.iter().filter(|p| m.materials[p.material].role == Role::Shell);
+        let cast: u32 = shells().map(|p| p.far.map_or(p.index_count, |far| far.len() as u32 / 2)).sum();
+        assert!(3 * cast < shells().map(|p| p.index_count).sum(), "{cast}");
     }
 
     #[test]
