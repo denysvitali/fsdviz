@@ -95,6 +95,13 @@ impl Bridges {
         kit.write(&self.uniform, &u);
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        for pipeline in [&self.pipeline, &self.shade] {
+            super::paint::warm_flat::<Vertex>(kit, pass, pipeline, &self.group);
+        }
+    }
+
     pub fn visible(&self) -> bool {
         self.shown && self.mesh.as_ref().is_some_and(|m| m.3[2] > 0)
     }

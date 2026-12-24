@@ -309,6 +309,17 @@ impl BuildingsPainter {
 }
 
 impl Painter for BuildingsPainter {
+    #[cfg(feature = "native")]
+    fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        let uniform = self.kit.uniform("buildings warm", &<TileUniform as bytemuck::Zeroable>::zeroed());
+        let parts = self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, &STANDING);
+        let group = self.group(&uniform, &parts);
+        for pipeline in [&self.pipeline, &self.open] {
+            super::paint::warm_flat::<Vertex>(&self.kit, pass, pipeline, &group);
+        }
+        self.bridges.warm(&self.kit, pass);
+    }
+
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
         if !self.visible { return; }
         for tile in self.tiles.iter_mut().filter(|t| !t.chunks.is_empty()) {

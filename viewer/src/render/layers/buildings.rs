@@ -517,6 +517,10 @@ impl SceneLayer for RealBuildings {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        // The AP pane builds its pipelines while hidden. They take over a
+        // second on the car, and the first map tile arrives in Drive.
+        #[cfg(feature = "native")]
+        self.painter(r);
         // The mode decides how much slow frames may drop.
         let (mode, hybrid_mix) = (f.layers.render_mode(), f.layers.hybrid_mix());
         if r.display_mode != mode || r.hybrid_mix != hybrid_mix {

@@ -86,6 +86,13 @@ impl Canopy {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        for pipeline in [&self.pipeline, &self.contact] {
+            super::paint::warm_flat::<Tree>(kit, pass, pipeline, &self.group);
+        }
+    }
+
     pub fn visible(&self) -> bool {
         self.counts.iter().any(|&n| n > 0)
     }

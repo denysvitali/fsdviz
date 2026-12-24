@@ -388,6 +388,16 @@ impl AerialPainter {
 }
 
 impl Painter for AerialPainter {
+    #[cfg(feature = "native")]
+    fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        let blank = self.blank();
+        pass.set_bind_group(2, &blank, &[]);
+        for pipeline in [&self.pipeline].into_iter().chain(self.raised.iter().flatten()) {
+            super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, pipeline, &self.shared);
+        }
+        super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, &self.credit_pipeline, &self.shared);
+    }
+
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {
         if self.draws.is_empty() { return; }
         let planes = super::meadow::frustum(glam::Mat4::from_cols_array_2d(&frame.view_proj));
@@ -766,8 +776,15 @@ impl SceneLayer for Aerial {
         let painter = self
             .painter
             .get_or_insert_with(|| {
-                let p = Rc::new(RefCell::new(AerialPainter::new(Kit::new(r), &self.photo)));
+                #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+                let mut p = AerialPainter::new(Kit::new(r), &self.photo);
+                // The AP pane builds these while hidden: our first bridge
+                // over sunken land comes up mid-drive.
+                #[cfg(feature = "native")]
+                p.raise();
+                let p = Rc::new(RefCell::new(p));
                 r.add_painter(p.clone());
+                self.target = Some(r.target());
                 p
             })
             .clone();
@@ -776,6 +793,7 @@ impl SceneLayer for Aerial {
             self.target = Some(r.target());
             p.kit.target = r.target();
             (p.pipeline, p.credit_pipeline) = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
+            if p.raised.take().is_some() { p.raise(); }
             r.request_redraw();
         }
         self.share_pavement(r, &mut p);

@@ -76,6 +76,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames.
 - [Read ahead](../viewer/src/analysis/read_ahead.rs) one scan channel per idle frame. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
 - Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
+- The AP pane must build and draw every pipeline before it reports ready. The controller hands back to stock after a second without a frame, and compiling for the first map tiles took longer. Create it on the layer's first `update`, whatever that shows, and draw it once in `Painter::warm`.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in scene.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
 - Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden.
 - Work at every GPS fix must not grow with the length of the drive.

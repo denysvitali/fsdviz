@@ -169,6 +169,10 @@ impl Painter for RoadPainter {
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         self.surface.warm_paving(pass);
         self.paint[0].warm(&self.paint_gpu, pass);
+        self.wear.warm(&self.kit, pass);
+        if let Some(skyline) = &self.skyline {
+            skyline.warm(&self.kit, pass);
+        }
     }
 
     fn opaque(&self, pass: &mut wgpu::RenderPass<'_>) {

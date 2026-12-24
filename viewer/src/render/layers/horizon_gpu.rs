@@ -126,6 +126,11 @@ impl Skyline {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        super::paint::warm_flat::<[f32; 4]>(kit, pass, &self.pipeline, &self.group);
+    }
+
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.heading.is_some() {
             pass.set_pipeline(&self.pipeline);

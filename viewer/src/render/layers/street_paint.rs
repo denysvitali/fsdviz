@@ -128,6 +128,12 @@ impl Paint {
 }
 
 impl Painter for Paint {
+    #[cfg(feature = "native")]
+    fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        let group = self.group(&self.kit.uniform("street paint", &Uniform::default()));
+        super::paint::warm_flat::<Stroke>(&self.kit, pass, &self.pipeline, &group);
+    }
+
     fn ground(&self, pass: &mut wgpu::RenderPass<'_>) {
         if !self.shown || self.tiles.is_empty() {
             return;

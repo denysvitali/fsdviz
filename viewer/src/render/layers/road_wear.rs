@@ -149,6 +149,11 @@ mod gpu {
             true
         }
 
+        #[cfg(feature = "native")]
+        pub fn warm(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+            crate::render::layers::paint::warm_flat::<WearVertex>(kit, pass, &self.pipeline, &self.group);
+        }
+
         pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
             if self.visible && self.vertices.count > 0 {
                 pass.set_pipeline(&self.pipeline);

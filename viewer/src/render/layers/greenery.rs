@@ -47,6 +47,12 @@ mod layer {
     }
 
     impl Painter for GreeneryPainter {
+        #[cfg(feature = "native")]
+        fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+            self.canopy.warm(&self.kit, pass);
+            self.hedges.warm(&self.kit, pass);
+        }
+
         fn casts_shadow(&self) -> bool {
             self.visible && self.shadows
         }
