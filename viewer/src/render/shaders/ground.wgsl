@@ -80,12 +80,23 @@ fn kerbstone(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
     return stone * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa, d));
 }
 
-fn water_lit(lit: vec3f, s: Site, world: vec3f) -> vec3f {
-    let swell = vec2f(patches(s, 2.3), patches(Site(s.p.yx + 17.0, s.step, s.foot), 2.9)) * 0.05;
+// Open water in a breeze. Waves turn the facets one sees far out towards the
+// eye: they mirror less than still water does and a higher, darker part of
+// the sky, never the bright band at the horizon (Bruneton et al. 2010 with a
+// slope of 0.15). Gusts leave broad dull and shiny lanes.
+fn water_lit(body: vec3f, s: Site, world: vec3f) -> vec3f {
+    let swell = vec2f(patches(s, 2.3), patches(Site(s.p.yx + 17.0, s.step, s.foot), 2.9)) * 0.12;
     let n = normalize(vec3f(swell.x, 1.0, swell.y));
     let to_eye = normalize(frame.camera.xyz - world);
-    let fresnel = 0.03 + 0.75 * pow(1.0 - max(dot(n, to_eye), 0.0), 5.0);
-    return mix(lit, sky_reflection(reflect(-to_eye, n), 0.2), fresnel);
+    let gust = 1.0 + 0.55 * patches(s, 70.0) + 0.45 * patches(s, 19.0);
+    let fresnel = 0.02 + 0.42 * gust * pow(1.0 - max(dot(n, to_eye), 0.0), 3.3);
+    let r = reflect(-to_eye, n);
+    let up = normalize(vec3f(r.x, abs(r.y) + 0.26, r.z));
+    var sky = sky_reflection(up, 0.2);
+    if (recorded_light()) {
+        sky = heavens(up);
+    }
+    return mix(body, sky, fresnel);
 }
 
 struct Edge {
@@ -106,8 +117,11 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
     let uv = map_coords(world);
     let cover_here = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0);
-    var colour = mix(MEADOW, cover_here.rgb, uv.z);
-    var kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0), uv.z), s);
+    let mapped = textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0);
+    // Meadow beyond the grid, but a lake or river runs on into the haze.
+    let known = mix(uv.z, aerial.map_uv[0].w, mapped.w);
+    var colour = mix(MEADOW, cover_here.rgb, known);
+    var kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), mapped, known), s);
     // Nobody paves a bank. The map only knows a yard around the houses.
     let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
     colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
@@ -148,7 +162,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
 
     var base = vec3f(0.0);
-    var bare = 1.0 - kind.x;
+    var bare = 1.0 - kind.x - kind.w;
     if (d > -aa) {
         var land = colour;
         if (textured()) {
@@ -161,6 +175,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
                     // Lots are worn asphalt, paler than the street.
                     land = mix(land, tarmac(grey, tile.world, step) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
                 }
+                land = mix(land, colour, kind.w / max(1.0 - kind.x, 0.02));
             }
             if (kind.x > 0.004) {
                 land = mix(land, lawn(mix(MEADOW, colour, smoothstep(0.0, 0.05, colour.g - colour.r)), s), kind.x);

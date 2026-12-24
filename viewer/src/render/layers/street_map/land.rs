@@ -38,7 +38,7 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
         Paving => ([62, 60, 56], PAVED),
         Pitch => ([42, 92, 36], GREEN),
         Playground => ([128, 92, 60], LOOSE),
-        Water => ([18, 52, 74], WET),
+        Water => ([5, 15, 19], WET),
     }
 }
 
@@ -536,6 +536,14 @@ mod tests {
         let water = |i: usize| land.kinds[i][3];
         assert_eq!([1, SIZE + 1, SIZE + 2, SIZE + 3, SIZE + 4].map(water), [191, 255, 183, 8, 0]);
         assert_eq!(land.cover[SIZE + 1][..3], style(Surface::Water).0);
+    }
+
+    /// Its light comes from the sky it mirrors (`water_lit`).
+    #[test]
+    fn water_is_darker_than_any_land() {
+        let light = |s: Surface| style(s).0.iter().map(|&v| u32::from(v)).sum::<u32>();
+        let land = [Surface::Rail, Surface::Wood, Surface::Scrub, Surface::Asphalt, Surface::Paving];
+        assert!(land.into_iter().all(|s| light(s) > 2 * light(Surface::Water)));
     }
 
     #[test]
