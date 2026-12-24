@@ -2,6 +2,7 @@
 //! the ground and plant layers: signed distance past the edge of the road,
 //! confidence, height and what it is to people on foot ([`footing`]). Texels lie on fixed cells of the pose plane, so a
 //! new scan changes only what it taught.
+use super::super::rounded_byte;
 use crate::analysis::barriers::memory::{CELL, SIZE as CELLS};
 use crate::analysis::barriers::outline::Lip;
 use glam::{Mat4, Vec2};
@@ -184,13 +185,13 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     };
     // Seed the cells along each piece, then sweep the nearest one outwards.
     const NONE: u32 = u32::MAX;
-    let mut nearest = vec![NONE; SIZE * SIZE];
-    // Most cells inherit a single piece. Only project when two different
-    // pieces compete, preserving the first one on a tie.
-    let offer = |cell: &mut u32, i: usize, k: u32| {
-        if k == NONE || *cell == k { return; }
-        let d2 = |j: u32| project(&pieces[j as usize], centre(i)).1.length_squared();
-        if *cell == NONE || d2(k) < d2(*cell) { *cell = k; }
+    // A cell can see several competing pieces in both sweeps. Retain
+    // the winning distance for the next comparison and the final blend.
+    let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
+    let offer = |cell: &mut (f32, u32), i: usize, k: u32| {
+        if k == NONE || cell.1 == k { return; }
+        let d2 = project(&pieces[k as usize], centre(i)).1.length_squared();
+        if d2 < cell.0 { *cell = (d2, k); }
     };
     for (k, p) in pieces.iter().enumerate() {
         let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
@@ -205,7 +206,7 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     let n = SIZE as isize;
     let mut visit = |i: usize, around: &[isize]| {
         let mut cell = nearest[i];
-        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize]); }
+        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize].1); }
         nearest[i] = cell;
     };
     for y in 1..SIZE - 1 {
@@ -216,7 +217,7 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
         for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
         for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
     }
-    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &k))| {
+    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
         let seen = f32::from(known.unsigned_abs()) / 127.;
         if k == NONE { return bare(known); }
         let p = &pieces[k as usize];
@@ -226,16 +227,15 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
         let confidence = 0.5 + 0.5 * mix(p.a.sure, p.b.sure);
         // Beyond the blend the distance saturates. Keep which side and
         // how sure, but no height or footway reaches that far.
-        let d2 = delta.length_squared();
         if d2 >= RADIUS * RADIUS {
             return [if land { 255 } else { 1 }, (seen * confidence * 255.) as u8, 0, 0];
         }
         let d = d2.sqrt();
         let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
         [
-            (128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8,
+            rounded_byte(128. + if land { d } else { -d } * (127. / RADIUS)),
             (seen * confidence * 255.) as u8,
-            (mix(p.a.height, p.b.height) * 127.).round() as u8,
+            rounded_byte(mix(p.a.height, p.b.height) * 127.),
             (mix(p.foot[0], p.foot[1]) * 255.) as u8,
         ]
     }).collect()

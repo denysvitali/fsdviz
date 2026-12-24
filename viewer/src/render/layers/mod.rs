@@ -151,3 +151,21 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
         Box::new(diagnostics::gpu::Diagnostics::default()),
     ]
 }
+
+/// Equivalent to `v.round() as u8` without a round call per channel on
+/// WebAssembly. The float just below 0.5 would round up on adding 0.5.
+fn rounded_byte(v: f32) -> u8 {
+    if v < 0.5 { 0 } else { (v + 0.5) as u8 }
+}
+
+#[test]
+fn byte_rounding_matches_every_halfway_transition() {
+    for half in (0..=255).map(|i| i as f32 + 0.5) {
+        for v in [half.next_down(), half, half.next_up()] {
+            assert_eq!(rounded_byte(v), v.round() as u8, "{v}");
+        }
+    }
+    for v in [-1., 0., 255., f32::INFINITY, f32::NAN] {
+        assert_eq!(rounded_byte(v), v.round() as u8);
+    }
+}

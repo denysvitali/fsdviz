@@ -469,15 +469,16 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     }).collect();
     // What most of three metres either way agree on. One pillar in a kerb
     // must not pull up its neighbours.
-    let middle: Vec<_> = (0..n).map(|i| {
+    let mut middle = Vec::with_capacity(n);
+    neighbourhoods(&faces, looped, 6, |_, _, samples| {
         let (mut height, mut full) = (Spread::over(-0.9, CEILING), Spread::over(0., 1.));
-        for s in (-6..=6).filter(|s| looped || (0..n as isize).contains(&(i as isize + s))) {
-            let ([h, f, _], w) = faces[beside(n, looped, i, s)];
+        for &([h, f, _], w) in samples {
+            if w == 0. { continue; }
             height.add(h, w);
             full.add(f, w);
         }
-        ([height.quantile(0.5), full.quantile(0.5)], 1.)
-    }).collect();
+        middle.push(([height.quantile(0.5), full.quantile(0.5)], 1.));
+    });
     let heights = along(&middle, looped, 3, 0.);
     // It needs returns of its own, as many as along the rest of it. A
     // driveway has none.
@@ -635,13 +636,17 @@ fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Ve
     });
     // Behind the front row returns are a height map a metre apart. What
     // stands there begins where most of the next metre is high.
+    const HALF_STRIP: f32 = 0.8;
+    // Search the box containing the rotated strip, with a millimetre
+    // of slack for the unit normal. The exact test below is unchanged.
+    let reach = Vec2::new(0.5 * (FAR[1] - FAR[0]), HALF_STRIP).length() + 0.001;
     let far: Vec<_> = line.iter().zip(&normal).map(|(&p, &out)| {
         const ROW: f32 = 0.5;
         let middle = 0.5 * (FAR[0] + FAR[1]);
         let mut rows = [[0.; 4]; ((FAR[1] - FAR[0]) / ROW) as usize];
-        returns.near(p + out * middle, middle, |r| {
+        returns.near(p + out * middle, reach, |r| {
             let (d, aside) = ((r.at - p).dot(out), (r.at - p).perp_dot(out).abs());
-            if aside > 0.8 || !(FAR[0]..FAR[1]).contains(&d) { return; }
+            if aside > HALF_STRIP || !(FAR[0]..FAR[1]).contains(&d) { return; }
             let row = &mut rows[((d - FAR[0]) / ROW) as usize];
             row[0] += r.weight;
             if r.height > RAIL { for (sum, v) in row[1..].iter_mut().zip([1., d, r.height]) { *sum += r.weight * v; } }
@@ -649,9 +654,9 @@ fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Ve
         let deep = rows.windows(2).map(|w| [0, 1, 2, 3].map(|k| w[0][k] + w[1][k])).find(|[all, high, ..]| *all > 0.8 && *high > 0.75 * all);
         deep.map_or((0., 0., 0.), |[_, high, d, h]| (d / high, h / high, 1.))
     }).collect();
-    let height: Vec<_> = far.iter().map(|&(_, h, there)| ([h, there], 1.)).collect();
-    let height = along(&height, looped, 3, 0.);
     let far = set_back(&line, |i| (far[i].0, far[i].2), &normal, [0.5, 0.9]).map_or(vec![], |(line, even)| {
+        let height: Vec<_> = far.iter().map(|&(_, h, there)| ([h, there], 1.)).collect();
+        let height = along(&height, looped, 3, 0.);
         line.into_iter().zip(even).enumerate().map(|(i, (p, even))| {
             let [h, there] = height[i].0;
             let h = h / there.max(1e-6);
