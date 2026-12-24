@@ -8,6 +8,8 @@ use crate::log::model::Landmark;
 
 /// Lens colours, top to bottom: red, amber, green (sRGB hex).
 pub const LAMP_COLORS: [u32; 3] = [0xff1030, 0xffad00, 0x00f778];
+/// A tram's or bus's signal, in the middle.
+pub const WHITE_LAMP: u32 = 0xe9efff;
 /// Lens centres above the housing centre, top to bottom.
 pub const LAMP_SPACING: f64 = 0.38;
 /// Heads at or above this height hang from an arm.
@@ -193,7 +195,10 @@ pub fn heads(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Head> {
         .iter()
         .enumerate()
         .map(|(i, light)| {
-            let slot = [1u8, 3, 2].iter().position(|&s| s == light.state);
+            let lit = match light.state {
+                4 => Some((1, WHITE_LAMP)),
+                state => [1u8, 3, 2].iter().position(|&s| s == state).map(|slot| (slot, LAMP_COLORS[slot])),
+            };
             let direction = matched[i];
             let lens = match direction {
                 Some("left") => Lens::Arrow(std::f64::consts::FRAC_PI_2),
@@ -202,7 +207,7 @@ pub fn heads(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Head> {
                 Some("U-turn") => Lens::UTurn,
                 _ => Lens::Round,
             };
-            let lamp = slot.map(|s| Lamp { slot: s as u8, y: (1.0 - s as f64) * LAMP_SPACING, color: LAMP_COLORS[s], lens });
+            let lamp = lit.map(|(s, color)| Lamp { slot: s as u8, y: (1.0 - s as f64) * LAMP_SPACING, color, lens });
             let mut head = Head {
                 position: [-light.y, light.height, -light.x],
                 yaw: light.yaw,

@@ -30,6 +30,13 @@ pub enum Asset {
     Semi,
     Minivan,
     Bus,
+    Ambulance,
+    Police,
+    SchoolBus,
+    FireEngine,
+    Loader,
+    GarbageTruck,
+    Sweeper,
     Pedestrian,
 }
 
@@ -40,6 +47,18 @@ impl Asset {
     /// controller sends the first five in this order.
     pub const VEHICLES: [Asset; 7] =
         [Asset::Sedan, Asset::Suv, Asset::Pickup, Asset::Van, Asset::Semi, Asset::Minivan, Asset::Bus];
+    /// Track classes (`ape::OBJECTS`) with a livery or a body of their own.
+    /// They are rare: each is fetched when the first of its class turns up.
+    pub const SERVICE: [(u8, Asset); 7] = [
+        (10, Asset::Ambulance), (11, Asset::Police), (12, Asset::SchoolBus), (13, Asset::FireEngine),
+        (14, Asset::Loader), (24, Asset::GarbageTruck), (25, Asset::Sweeper),
+    ];
+
+    /// Ours, not the car's: the page serves it, the AP pane has it built in.
+    #[cfg(target_arch = "wasm32")]
+    fn traffic(self) -> bool {
+        Asset::VEHICLES.contains(&self) || Asset::SERVICE.iter().any(|s| s.1 == self)
+    }
 
     /// The name the host page and the AP pane's controller know it by.
     pub fn name(self) -> &'static str {
@@ -57,6 +76,13 @@ impl Asset {
             Asset::Semi => "largetruck",
             Asset::Minivan => "minivan",
             Asset::Bus => "bus",
+            Asset::Ambulance => "ambulance",
+            Asset::Police => "police",
+            Asset::SchoolBus => "schoolbus",
+            Asset::FireEngine => "fire",
+            Asset::Loader => "construction",
+            Asset::GarbageTruck => "garbage",
+            Asset::Sweeper => "sweeper",
             Asset::Pedestrian => "walking_ped",
         }
     }
@@ -108,7 +134,7 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
     if asset == Asset::Custom {
         return super::garage::load().await;
     }
-    let hook = if Asset::VEHICLES.contains(&asset) { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" };
+    let hook = if asset.traffic() { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" };
     let fail = |e: JsValue| format!("{}: {}", asset.name(), e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())));
     let hook = js_sys::Reflect::get(&js_sys::global(), &hook.into()).map_err(fail)?;
     let hook = hook.dyn_ref::<js_sys::Function>().ok_or("The page provides no vehicle models")?;
@@ -138,11 +164,18 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
         Asset::Semi => model!("truck"),
         Asset::Minivan => model!("minivan"),
         Asset::Bus => model!("bus"),
+        Asset::Ambulance => model!("ambulance"),
+        Asset::Police => model!("police"),
+        Asset::SchoolBus => model!("schoolbus"),
+        Asset::FireEngine => model!("fire"),
+        Asset::Loader => model!("construction"),
+        Asset::GarbageTruck => model!("garbage"),
+        Asset::Sweeper => model!("sweeper"),
         _ => return read_asset(&mut std::io::stdin().lock(), asset.name(), 12..=16 << 20),
     };
     // The controller still sends the car's own versions of the first five.
     // Read past them (they may be empty) to reach what follows.
-    if !matches!(asset, Asset::Minivan | Asset::Bus) {
+    if Asset::VEHICLES[..5].contains(&asset) {
         read_asset(&mut std::io::stdin().lock(), asset.name(), 0..=16 << 20)?;
     }
     Ok(ours.to_vec())

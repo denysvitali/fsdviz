@@ -56,6 +56,15 @@ fn bin(m: &mut Mesh) {
     }
 }
 
+/// A water-filled crash barrel: yellow, with a black lid and foot.
+fn drum(m: &mut Mesh) {
+    let (yellow, black) = (hex(0xf0bd18), hex(BLACK));
+    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.42, 0.0), Vec2::new(0.42, 0.06), Vec2::new(0.4, 0.08)], 24, black);
+    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.39, 0.08), Vec2::new(0.43, 0.32), Vec2::new(0.39, 0.36), Vec2::new(0.43, 0.6), Vec2::new(0.39, 0.84)], 24, yellow);
+    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.43, 0.84), Vec2::new(0.43, 0.9), Vec2::new(0.3, 0.95), Vec2::new(0.0, 0.95)], 24, black);
+    m.cylinder(Mat4::from_translation(Vec3::Y * 0.46), [0.418; 2], 0.12, 24, hex(WHITE), false);
+}
+
 /// A 1 m roadside delineator post with a black band.
 fn pole(m: &mut Mesh) {
     m.cylinder(Mat4::from_translation(Vec3::Y * 0.5), [0.055, 0.06], 1.0, 12, hex(WHITE), true);
@@ -128,6 +137,7 @@ pub fn template(kind: Obstacle) -> Mesh {
         Obstacle::Gate => gate(&mut m),
         Obstacle::Bump => bump(&mut m),
         Obstacle::Bin => bin(&mut m),
+        Obstacle::Drum => drum(&mut m),
         Obstacle::Pole => pole(&mut m),
     }
     m
@@ -205,7 +215,7 @@ mod tests {
             let before = m.triangles();
             let size = m.stand();
             assert_eq!(m.triangles(), before);
-            assert!(size.y > 0.05 && size.y < 1.25 && size.x < 3.8 && size.z < 0.8, "{kind:?} {size}");
+            assert!(size.y > 0.05 && size.y < 1.25 && size.x < 3.8 && size.z < 0.9, "{kind:?} {size}");
         }
     }
 }

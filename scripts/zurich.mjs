@@ -90,28 +90,33 @@ const END = drive.at(-1).t;
 const state = (t) => drive[max(0, min(drive.length - 1, round(t * HZ)))];
 
 // ── Everyone else. ──
-// Every model the viewer has, by a class drawn with it (ape::OBJECTS).
+// Every class there is (ape::OBJECTS), and further down every StaticObjectType.
 const SIZES = {
   1: [1.85, 1.45, 4.6], 17: [1.95, 1.68, 4.75], 8: [1.95, 1.75, 4.8], 3: [2, 1.84, 5.4], 2: [2.05, 2.4, 5.9], 4: [2.5, 3.4, 9.5], 9: [2.55, 3.1, 12],
+  15: [1.95, 1.43, 4.95], 16: [1.85, 1.44, 4.7], 18: [1.92, 1.62, 4.75], 10: [2.05, 2.75, 5.9], 11: [1.92, 1.75, 4.6], 12: [2.5, 3.1, 9], 13: [2.5, 3.5, 7], 14: [2.45, 3.2, 6.6],
+  24: [2.5, 3.5, 7], 25: [1.6, 2.2, 4.6], 23: [2.8, 4.1, 20], 27: [1.3, 1.8, 2.5], 0: [1.2, 1.1, 1.2],
   26: [2.4, 3.5, 18], 22: [2.4, 3.2, 7.5], 21: [1.3, 1.85, 2.4], 5: [0.85, 1.6, 2.1], 6: [0.6, 1.7, 1.8], 28: [0.6, 1.75, 1.1], 29: [0.9, 1.8, 0.8],
   7: [0.55, 1.74, 0.5], 30: [0.68, 1.35, 1.1], 31: [0.55, 1.05, 0.95], 19: [0.35, 0.85, 1.1], 20: [2, 1.4, 3.4],
 };
 const others = [];
-const add = (kind, pose) => others.push({ id: others.length + 1, kind, pose });
+const add = (kind, pose, lamps = 0) => others.push({ id: others.length + 1, kind, pose, lamps });
 // A car ahead crosses before the light changes; another leads after it.
 add(17, (t) => { const s = state(min(t + 4, END)).s; return t < 66 ? [...at(s + 16), 1] : null; });
 add(1, (t) => { const s = 70 + state(t).s + 11 * sin(t / 19); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, LANE), 1] : null; });
 // Oncoming, in the lane left of our two.
 for (let i = 0; i < 16; i++) {
-  const kind = [1, 17, 8, 2, 3, 9, 5, 4][i % 8], speed = 8.5 + (i % 3);
+  const kind = [1, 17, 8, 2, 3, 9, 5, 4, 11, 10, 13, 12, 24, 15, 18, 27][i], speed = 8.5 + (i % 3);
   add(kind, (t) => { const s = LENGTH - 4 - speed * (t - i * 11 + 28); return s > 4 && s < LENGTH - 4 ? [...at(s, 2 * LANE), -1] : null; });
 }
 // A tram meets us on Quaibrücke, in a gap between them.
 add(26, (t) => { const s = 800 - 9.5 * (t - 106); return s > 700 && s < 1000 ? [...at(s, 2 * LANE), -1] : null; });
-// Parked along Dreikönigstrasse and Talstrasse.
-for (let i = 0; i < 26; i++) {
+// A train beside the lake road.
+add(23, (t) => { const s = 1270 - 9 * (t - 145); return s > 1000 && s < LENGTH - 15 ? [...at(s, 13), -1] : null; });
+// Parked along Dreikönigstrasse and Talstrasse, the ambulance with its hazard lights on.
+const PARKED = [1, 15, 8, 11, null, 17, 2, 10, 16, 24, 1, 3, 25, 18, 13, 17, 12, 1, 27, 2, 11, 1, 8, 10, 17, 1];
+for (const [i, kind] of PARKED.entries()) {
   const s = 24 + i * 17.5;
-  if (i !== 4 && abs(bend(s)) < 0.004 && s < STOP - 40) add([1, 17, 1, 1, 2][i % 5], () => [...at(s, -3.15), 1]);
+  if (kind !== null && abs(bend(s)) < 0.004 && s < STOP - 40) add(kind, () => [...at(s, -3.15), 1], kind === 10 ? 6 : 0);
 }
 // People cross while the light is red, others walk along the lake.
 for (let i = 0; i < 5; i++) add(7, (t) => {
@@ -120,6 +125,8 @@ for (let i = 0; i < 5; i++) add(7, (t) => {
   const [x, y, h] = at(STOP + 7.5 + 0.7 * (i % 3), left);
   return [x, y, h + PI / 2, 1];
 });
+/** `x` metres ahead of where we wait and `y` to the left. */
+const across = (x, y, turn = 0) => { const [e, n, h] = at(STOP); return [e + x * cos(h) - y * sin(h), n + x * sin(h) + y * cos(h), h + turn]; };
 /** Over the same crossing from second `from`, `speed` m/s, `ahead` metres past the stop. */
 const cross = (kind, from, speed, ahead) => add(kind, (t) => {
   const left = 10 - speed * (t - from);
@@ -137,8 +144,9 @@ cross(19, 77.5, 1.35, 8.3);
 // Along the lake too.
 add(21, (t) => [...at(1290 - 2.5 * (t - 145), -5.2), -1]);
 add(28, (t) => { const s = 1100 + 4 * (t - 130); return s > 1000 && s < LENGTH - 5 ? [...at(s, -5), 1] : null; });
-// At the roadworks: a truck, its trailer and a skip nobody has a class for.
-for (const [kind, s] of [[20, 661], [22, 671], [4, 681]]) add(kind, () => [...at(s, -5), 1]);
+// At the roadworks: a trailer, a skip, something the car can't name and a loader.
+for (const [kind, s, left] of [[20, 661, -5], [0, 655, -4.6], [22, 671, -5]]) add(kind, () => [...at(s, left), 1]);
+add(14, () => [...across(32, -5.5, 2.2), 1]);
 for (let i = 0; i < 9; i++) add(7, (t) => [...at(min(LENGTH - 2, 640 + i * 62 + 1.25 * t * (i % 2 ? -1 : 1)), -5.4 - (i % 3) * 0.6), i % 2 ? -1 : 1]);
 add(6, (t) => { const s = 560 + 4.6 * t; return s < LENGTH - 5 ? [...at(s, -2.9), 1] : null; });
 
@@ -150,7 +158,7 @@ const put = (kind, s, left, { turn = 0, value = 0, height = 0 } = {}) => {
   things.push({ id: things.length + 1, kind, value, height, pose: [x, y, h + turn] });
 };
 /** On a post beside the kerb. Speed signs count only at a plausible height. */
-const sign = (kind, s, value) => put(kind, s, -4.9, { value, height: 2.2 });
+const sign = (kind, s, value, height = 2.2) => put(kind, s, -4.9, { value, height });
 const row = (kind, from, to, step, left, o) => { for (let s = from; s <= to; s += step) put(kind, s, left, o); };
 const SIDEWAYS = { turn: PI / 2 };
 // Dreikönigstrasse: a delivery behind cones, bins, bollards, a garage, a gate and speed bumps.
@@ -160,20 +168,28 @@ row(34, 86, 102, 4, -2.2); put(37, 92, -3.3); put(37, 96, -3.5);
 row(45, 110, 140, 3, -4.4);
 put(38, 158, -5, SIDEWAYS); put(40, 172, -5.2, SIDEWAYS);
 sign(74, 180, 30); put(80, 196, 0); put(80, 196, 3.7);
-sign(94, 240); sign(95, 420); sign(28, 446);
+sign(94, 240); sign(95, 420); sign(28, 446); put(30, 444, 0);
+// All the zones and limits, some of them foreign.
+sign(88, 80); sign(81, 108, 50); sign(72, 142, 30); sign(100, 210); sign(101, 270); sign(98, 300); sign(99, 330); sign(96, 360); sign(97, 390);
 // Talstrasse: arrows, the stop line and the crossing.
-for (const s of [540, 590]) { put(49, s, 0); put(50, s, LANE); }
+put(31, 476, 0); put(32, 505, LANE); for (const s of [540, 590]) { put(49, s, 0); put(50, s, LANE); }
+sign(69, 480); sign(73, 510, 30); sign(1, 540); sign(44, 570);
 put(43, STOP + 5.4, 0); put(43, STOP + 5.4, LANE); sign(33, STOP + 6); put(29, STOP + 8.2, LANE / 2);
 // Roadworks at Bürkliplatz, in full view from the red light.
 sign(82, STOP + 13, 30); put(39, STOP + 16, -3);
 for (let i = 0; i < 3; i++) put(34, STOP + 18 + 2.5 * i, -3.2 + 0.4 * i);
 row(34, STOP + 26, STOP + 62, 4, -2.2); row(36, STOP + 28, STOP + 56, 1.15, -3.1, SIDEWAYS);
-put(37, STOP + 24, -4.4); put(37, STOP + 26, -5.4); put(40, STOP + 64, -4.4);
+put(37, STOP + 19, -4.6); put(37, STOP + 22, -5.6); put(40, STOP + 64, -4.4);
 sign(71, STOP + 80, 30);
 // Quaibrücke, then bins, bollards and bicycles along the lake.
 row(45, 736, 910, 6, -2.6);
+sign(83, 745, 30); sign(84, 777, 50); sign(70, 809, 40); sign(75, 841, 40); sign(76, 873, 50, 4.6); sign(78, 905, 50);
 sign(68, 985, 50);
 row(63, 1010, 1430, 60, -2.8); row(45, 1040, 1420, 10, -4.3); row(41, 1065, 1420, 90, -4.8); sign(35, 1120); sign(77, 1200, 50);
+sign(85, 1020, 25); sign(86, 1055, 25); sign(87, 1090, 35); sign(79, 1155, 30); sign(90, 1235); sign(91, 1270); sign(92, 1305); sign(93, 1340); sign(89, 1375);
+// Every other marking, in the lane beside ours. The last one is just paint.
+[46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66].forEach((kind, i) => put(kind, 1000 + 16 * i, LANE));
+put(67, 1325, -3.1); put(0, 1350, 0);
 
 // ── FlatBuffers, as in viewer/src/log/table.rs `build`. ──
 const num = (size, write) => (...v) => { const b = Buffer.alloc(size * v.length); v.forEach((x, i) => b[write](x, i * size)); return b; };
@@ -231,7 +247,24 @@ const ask = (t, path, position) => {
   const body = mapService(path, position), name = Buffer.from(path);
   send(t, 200, { 0: vector(name.length, name), 1: vector(body.length, body) });
 };
-const signalAt = (t) => (t < GO ? 1 : 2); // red, green
+// The lights at the red light: [metres ahead of us, to the left, height, what they show from when on]. From afar the
+// car sees first a light, then where it points, then its colour. White is for the tram, whose lamp takes turns.
+const ours = (way) => [[0, `red ${way}`], [GO - 1.5, `amber ${way}`], [GO, `green ${way}`]];
+const HEADS = [
+  [5, -3.4, 3.2, ours("any")], [5, LANE * 2.5 + 1, 3.2, ours("any")], [23, -1.9, 3.6, ours("straight")],
+  [23, -3.1, 3.6, [[0, "green right"], [68, "amber right"], [70, "red right"], [84, "amber right"], [85.5, "green right"]]],
+  [23, 0.5, 3.6, [[0, "red left"], [70, "amber left"], [71.5, "green left"], [79, "amber left"], [81, "red left"]]],
+  [23, -0.7, 3.6, [[0, "red u"], [76, "amber u"], [77.5, "green u"], [86, "amber u"], [88, "red u"]]],
+  [23, -4.6, 3.6, [[0, "white straight"], [69, "white left"], [74, "white right"], [79, "white u"], [84, "white any"]]],
+];
+const [WAYS, COLOURS] = [["left", "straight", "right", "u", "any"], ["other", "red", "green", "amber", "white"]];
+/** Each head as Furniture and Objects tell it. */
+const heads = (t, s) => HEADS.flatMap(([ahead, left, height, shows]) => {
+  const [colour, way] = shows.findLast(([from]) => t >= from)[1].split(" "), [x, y] = local(at(s), across(ahead, left));
+  if (x < -10 || x > 95) return [];
+  const known = x < 50 ? COLOURS.indexOf(colour) : 0;
+  return [{ x, y, height, state: x > 75 ? 0 : known || 5, kind: x > 75 ? 2 : 3 + 5 * WAYS.indexOf(way) + known }];
+});
 /** A lane's centre and edges, as seen from the car. */
 const lane = (me, s, left, ego, styles) => {
   const edge = (offset) => {
@@ -260,7 +293,7 @@ drive.forEach(({ t, s, v, a }, i) => {
   if (i % HZ === 0) ask(t + 0.002, "/tm_server/getMapMatchResultProto", position.map((v) => v / RAD));
   if (i % 2) return;
   // Cars see about 100 m; the closest one ahead in lane is the lead.
-  const seen = others.flatMap(({ id, kind, pose }) => {
+  const seen = others.flatMap(({ id, kind, pose, lamps }) => {
     const p = pose(t);
     if (!p) return [];
     const [x, y] = local(me, p);
@@ -268,13 +301,14 @@ drive.forEach(({ t, s, v, a }, i) => {
     const q = pose(t + 0.1), later = q ? local(at(state(t + 0.1).s), q) : [x, y];
     // UISV yaw increases clockwise.
     const yaw = -wrap(p[2] + (p[3] < 0 ? PI : 0) - me[2]);
-    return [{ 0: u8(kind), 2: f32(x, y, 0, 0, 0, yaw), 3: f32(...SIZES[kind]), 4: f32((later[0] - x) * 10, (later[1] - y) * 10, 0, 0, 0, 0), 5: u16(id) }];
+    return [{ 0: u8(kind), 2: f32(x, y, 0, 0, 0, yaw), 3: f32(...SIZES[kind]), 4: f32((later[0] - x) * 10, (later[1] - y) * 10, 0, 0, 0, 0), 5: u16(id), ...(lamps && { 12: u8(lamps) }) }];
   });
   const fixed = things.flatMap(({ id, kind, value, height, pose }) => {
     const [x, y] = local(me, pose);
     // Unlike the tracks', this yaw increases to the left.
     return x < -30 || x > 90 || abs(y) > 25 ? [] : [{ 0: u16(kind), 2: f32(x, y, height, 0, 0, wrap(pose[2] - me[2])), 4: u32(id), 6: u32(value) }];
   });
+  for (const { x, y, height, kind } of heads(t, s)) fixed.push({ 0: u16(kind), 2: f32(x, y, height, 0, 0, 0) });
   send(t + 0.004, 2, { 0: seen, 1: fixed, 4: f32(-1), 5: u32(65535) });
   // The plan: 40 points over the next three seconds. Plans expire after 150 ms.
   const ahead = [], timing = [];
@@ -286,10 +320,7 @@ drive.forEach(({ t, s, v, a }, i) => {
   send(t + 0.016, 23, { 3: u16(i / 2 + 1), 4: vector(40, Buffer.concat(ahead)), 14: vector(40, Buffer.concat(timing)) });
   if (i % 4) return;
   send(t + 0.008, 4, { 0: [lane(me, s, 0, 1, [6, 4]), lane(me, s, LANE, 0, [4, 6]), lane(me, s, 2 * LANE, 0, [4, 4])] });
-  const lights = [-3.4, LANE * 2.5 + 1].flatMap((left) => {
-    const [x, y] = local(me, at(STOP + 5, left));
-    return x > -10 && x < 90 ? [{ 0: u8(3), 1: u8(signalAt(t)), 11: f32(x, y, 3.2) }] : [];
-  });
+  const lights = heads(t, s).map(({ x, y, height, state }) => ({ 0: u8(3), 1: u8(state), 11: f32(x, y, height) }));
   send(t + 0.012, 3, { 0: lights });
   send(t + 0.02, 9, {
     1: u8(0), 5: f32(LENGTH - 45 - s), 26: f64(...position), 27: f32(wrap(me[2])),

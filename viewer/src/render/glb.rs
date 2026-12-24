@@ -463,7 +463,9 @@ fn bounds(positions: &[u8]) -> (Vec3, Vec3) {
 #[cfg(test)]
 pub mod models {
     pub const CAR: &str = "car";
-    pub const TRAFFIC: [&str; 7] = ["sedan", "suv", "pickup", "van", "truck", "minivan", "bus"];
+    pub const TRAFFIC: [&str; 12] = ["sedan", "suv", "pickup", "van", "truck", "minivan", "bus", "police", "ambulance", "schoolbus", "fire", "garbage"];
+    /// Built from scratch, without a distant copy.
+    pub const MACHINES: [&str; 2] = ["construction", "sweeper"];
 
     pub fn generic(name: &str) -> Vec<u8> {
         read(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/models"), name)
@@ -482,11 +484,11 @@ pub mod models {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::models::{firmware, generic, CAR, TRAFFIC};
+    use super::models::{firmware, generic, CAR, MACHINES, TRAFFIC};
 
     #[test]
     fn traffic_models_borrow_their_streams() {
-        for name in TRAFFIC.into_iter().chain(["pedestrian"]) {
+        for name in TRAFFIC.into_iter().chain(MACHINES).chain(["pedestrian"]) {
             let bytes = generic(name);
             let m = parse(&bytes, false).unwrap();
             assert!(!m.parts.is_empty(), "{name}");

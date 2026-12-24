@@ -149,14 +149,9 @@ impl Landmark {
     pub fn direction(&self) -> Option<&'static str> {
         (3..=27).contains(&self.kind).then(|| DIRECTIONS[(self.kind as usize - 3) / 5])
     }
-    /// Light colour 0–3 (other, red, green, amber); 0 for non-lights.
+    /// Light colour 0–4 (other, red, green, amber, white); 0 for non-lights.
     pub fn state(&self) -> u8 {
-        let color = (self.kind as i32 - 3).rem_euclid(5) as u8;
-        if self.direction().is_some() && color <= 3 {
-            color
-        } else {
-            0
-        }
+        if self.direction().is_some() { (self.kind - 3) % 5 } else { 0 }
     }
     pub fn label(&self) -> String {
         let arrow = match self.kind {

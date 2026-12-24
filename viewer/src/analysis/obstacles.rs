@@ -22,8 +22,10 @@ pub enum Obstacle {
     CrushMarker,
     /// GATE (40).
     Gate,
-    /// TRASH_BIN (41), WATER_BIN (42).
+    /// TRASH_BIN (41).
     Bin,
+    /// WATER_BIN (42): a barrel that cushions a crash.
+    Drum,
     /// POLE (45): bollards and roadside delineator posts.
     Pole,
     /// SPEED_BUMP (80): a hump across the lane.
@@ -31,7 +33,7 @@ pub enum Obstacle {
 }
 
 impl Obstacle {
-    pub const ALL: [Obstacle; 9] = [
+    pub const ALL: [Obstacle; 10] = [
         Obstacle::Cone,
         Obstacle::Barrier,
         Obstacle::Debris,
@@ -39,6 +41,7 @@ impl Obstacle {
         Obstacle::CrushMarker,
         Obstacle::Gate,
         Obstacle::Bin,
+        Obstacle::Drum,
         Obstacle::Pole,
         Obstacle::Bump,
     ];
@@ -51,7 +54,8 @@ impl Obstacle {
             38 => Obstacle::Arm,
             39 => Obstacle::CrushMarker,
             40 => Obstacle::Gate,
-            41 | 42 => Obstacle::Bin,
+            41 => Obstacle::Bin,
+            42 => Obstacle::Drum,
             45 => Obstacle::Pole,
             80 => Obstacle::Bump,
             _ => return None,
@@ -119,7 +123,7 @@ mod tests {
             item(37, f32::NAN, 0.0, 0.0),
         ];
         let got = road_obstacles(&items);
-        assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [Obstacle::Cone, Obstacle::Pole, Obstacle::Bin]);
+        assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [Obstacle::Cone, Obstacle::Pole, Obstacle::Drum]);
         let p = got[0].position();
         assert!((p[0] + 3.66).abs() < 1e-5 && p[1] == 0.0 && (p[2] + 43.75).abs() < 1e-5);
     }

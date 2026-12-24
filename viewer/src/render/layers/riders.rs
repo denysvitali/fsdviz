@@ -24,11 +24,12 @@ pub enum Rider {
     /// Unclassified tracks and cuboids.
     Block,
     Animal,
-    /// Golf carts and three-wheelers.
+    /// Golf carts.
     Cart,
+    ThreeWheeler,
     Trailer,
-    /// Trams and trains.
-    Rail,
+    Tram,
+    Train,
     Scooter,
     Skateboard,
     Wheelchair,
@@ -36,18 +37,20 @@ pub enum Rider {
 }
 
 impl Rider {
-    pub const ALL: [Rider; 11] = [
-        Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal, Rider::Cart, Rider::Trailer,
-        Rider::Rail, Rider::Scooter, Rider::Skateboard, Rider::Wheelchair, Rider::Stroller,
+    pub const ALL: [Rider; 13] = [
+        Rider::Bicycle, Rider::Motorcycle, Rider::Block, Rider::Animal, Rider::Cart, Rider::ThreeWheeler,
+        Rider::Trailer, Rider::Tram, Rider::Train, Rider::Scooter, Rider::Skateboard, Rider::Wheelchair, Rider::Stroller,
     ];
 
     /// The classes (`ape::OBJECTS`) drawn from here although their
     /// [`Shape`], which decides how they behave, has a model of its own.
     pub fn special(t: &Track) -> Option<Rider> {
         Some(match t.kind {
-            21 | 27 => Rider::Cart,
+            21 => Rider::Cart,
             22 => Rider::Trailer,
-            23 | 26 => Rider::Rail,
+            23 => Rider::Train,
+            26 => Rider::Tram,
+            27 => Rider::ThreeWheeler,
             28 if shape(t) == Shape::Pedestrian => Rider::Scooter,
             29 => Rider::Skateboard,
             30 => Rider::Wheelchair,
@@ -276,11 +279,58 @@ fn trailer(b: &mut Mesh) {
     for z in [1.6, 2.7] { axle(b, z, 1.05, 0.48, 0.32); }
 }
 
-/// One tram or railway car, the same at both ends but for its lamps.
-fn rail(b: &mut Mesh) {
-    let (dark, light) = (hex(0x1a2027), hex(0xe4e6e3));
+/// A covered three-wheeler, its driver behind the single front wheel.
+fn three_wheeler(b: &mut Mesh) {
+    let (dark, light) = (hex(0x1b2128), hex(0xe8eef2));
+    b.rounded_box(v(0., 0.42, 0.35), v(1.3, 0.36, 1.8), PAINT, 0.08);
+    b.rounded_box(v(0., 0.72, 1.12), v(1.3, 0.62, 0.28), PAINT, 0.08);
+    b.rounded_box(v(0., 0.62, -0.86), v(0.72, 0.72, 0.3), PAINT, 0.12);
+    b.rounded_box(v(0., 0.72, -1.03), v(0.2, 0.2, 0.06), light, 0.03);
+    b.rounded_box(v(0., 1.7, 0.2), v(1.32, 0.1, 2.1), dark, 0.05);
+    b.rounded_box(v(0., 1.32, 1.2), v(1.24, 0.66, 0.05), dark, 0.02);
+    b.rounded_box(v(0., 0.72, 0.62), v(1.1, 0.22, 0.45), dark, 0.05);
+    for side in [-1.0f32, 1.0] {
+        b.limb(v(side * 0.36, 0.95, -0.86), v(side * 0.56, 1.68, -0.62), 0.024, dark);
+        b.limb(v(side * 0.6, 0.6, 0.3), v(side * 0.6, 1.68, 0.3), 0.02, dark);
+        b.rounded_box(v(side * 0.52, 0.62, 1.27), v(0.14, 0.12, 0.04), hex(0xd0202a), 0.02);
+    }
+    rider(b, v(0., 0.72, 0.0), v(0., 1.2, 0.04), v(0.24, 1.0, -0.56), [v(0.18, 0.5, -0.5); 2], [v(0.18, 0.78, -0.4); 2], 0.12);
+    axle(b, 0.95, 0.56, 0.22, 0.13);
+    axle(b, -0.98, 0., 0.22, 0.13);
+}
+
+/// A railway car: taller than a tram, on bogies. White, with red doors and
+/// fronts, as in Switzerland.
+fn train(b: &mut Mesh) {
+    let (dark, light, red, steel) = (hex(0x1a2027), hex(0xe9ebea), hex(0xd01a1f), hex(0x9aa0a4));
+    b.rounded_box(v(0., 2.0, 0.), v(2.8, 2.0, 20.), light, 0.12);
+    b.rounded_box(v(0., 2.45, 0.), v(2.84, 0.85, 18.4), dark, 0.05);
+    b.rounded_box(v(0., 1.2, 0.), v(2.84, 0.3, 19.6), hex(0x3c444c), 0.04);
+    b.rounded_box(v(0., 3.2, 0.), v(2.7, 0.5, 19.9), steel, 0.2);
+    for i in 0..10 { b.rounded_box(v(0., 2.45, -8.1 + 1.8 * i as f32), v(2.86, 0.86, 0.3), light, 0.02); }
+    for z in [-6., 6.] { b.rounded_box(v(0., 2.05, z), v(2.88, 1.85, 1.3), red, 0.03); }
+    for (end, lamp) in [(-1.0f32, 0xf4f6f0), (1.0, 0xd0202a)] {
+        b.rounded_box(v(0., 1.55, end * 9.97), v(2.6, 0.9, 0.12), red, 0.04);
+        b.rounded_box(v(0., 2.55, end * 9.97), v(2.3, 0.85, 0.12), dark, 0.05);
+        b.rounded_box(v(0., 0.75, end * 9.6), v(2.4, 0.4, 0.7), dark, 0.05);
+        for side in [-0.95, 0.95] { b.rounded_box(v(side, 1.5, end * 10.03), v(0.3, 0.2, 0.05), hex(lamp), 0.02); }
+        for z in [5.6, 7.8] { axle(b, end * z, 0.75, 0.42, 0.12); }
+        b.rounded_box(v(0., 0.62, end * 6.7), v(2.1, 0.35, 3.0), dark, 0.05);
+    }
+    // The pantograph, up.
+    for side in [-0.5, 0.5] {
+        b.limb(v(side, 3.45, -4.0), v(side, 3.8, -3.2), 0.03, dark);
+        b.limb(v(side, 3.8, -3.2), v(side, 4.15, -3.9), 0.025, dark);
+    }
+    b.limb(v(-0.8, 4.15, -3.9), v(0.8, 4.15, -3.9), 0.03, dark);
+}
+
+/// A tram in Zurich's blue and white, the same at both ends but for its
+/// lamps.
+fn tram(b: &mut Mesh) {
+    let (dark, light, blue) = (hex(0x1a2027), hex(0xe9ebea), hex(0x1259a8));
     b.rounded_box(v(0., 0.3, 0.), v(2.0, 0.4, 12.4), dark, 0.05);
-    b.rounded_box(v(0., 1.05, 0.), v(2.3, 1.2, 14.), PAINT, 0.16);
+    b.rounded_box(v(0., 1.05, 0.), v(2.3, 1.2, 14.), blue, 0.16);
     b.rounded_box(v(0., 2.1, 0.), v(2.24, 1.1, 13.86), dark, 0.16);
     b.rounded_box(v(0., 2.86, 0.), v(2.3, 0.5, 14.), light, 0.16);
     b.rounded_box(v(0., 3.2, 1.), v(1.5, 0.28, 5.), hex(0xa9aeb0), 0.06);
@@ -288,7 +338,7 @@ fn rail(b: &mut Mesh) {
         let z = -6. + 2. * i as f32;
         b.rounded_box(v(0., 2.1, z), v(2.3, 1.1, 0.16), light, 0.02);
     }
-    // Doors reach down through the coloured skirt.
+    // Doors reach down through the skirt.
     for z in [-4., 0., 4.] { b.rounded_box(v(0., 1.45, z + 1.), v(2.32, 1.9, 1.2), dark, 0.04); }
     for (z, lamp) in [(-7., 0xf4f6f0), (7., 0xd0202a)] {
         for side in [-0.8, 0.8] { b.rounded_box(v(side, 0.95, z), v(0.26, 0.16, 0.05), hex(lamp), 0.02); }
@@ -362,8 +412,10 @@ pub fn template(kind: Rider) -> Template {
     let mut body = Mesh::new();
     let build: fn(&mut Mesh) = match kind {
         Rider::Cart => cart,
+        Rider::ThreeWheeler => three_wheeler,
         Rider::Trailer => trailer,
-        Rider::Rail => rail,
+        Rider::Tram => tram,
+        Rider::Train => train,
         Rider::Scooter => |b: &mut Mesh| stander(b, true),
         Rider::Skateboard => |b: &mut Mesh| stander(b, false),
         Rider::Wheelchair => wheelchair,
@@ -420,10 +472,10 @@ mod tests {
         });
         for (kind, length, rider, size) in [
             (21, 2.4, Rider::Cart, v(1.3, 1.9, 2.3)),
-            (27, 2.4, Rider::Cart, v(1.3, 1.9, 2.3)),
+            (27, 2.6, Rider::ThreeWheeler, v(1.3, 1.75, 2.5)),
             (22, 8., Rider::Trailer, v(2.5, 3.35, 8.7)),
-            (23, 14., Rider::Rail, v(2.3, 3.35, 14.)),
-            (26, 14., Rider::Rail, v(2.3, 3.35, 14.)),
+            (23, 20., Rider::Train, v(2.88, 4.18, 20.)),
+            (26, 14., Rider::Tram, v(2.3, 3.35, 14.)),
             (28, 1.1, Rider::Scooter, v(0.6, 1.8, 1.1)),
             (28, 1.8, Rider::Motorcycle, v(0.85, 1.6, 2.1)),
             (29, 0.8, Rider::Skateboard, v(1., 1.8, 0.8)),

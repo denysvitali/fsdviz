@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 const VEHICLES: usize = Shape::VEHICLES.len();
+const SERVICE: usize = Asset::SERVICE.len();
 
 /// GPU models produced off the frame loop.
 struct VehicleModel {
@@ -69,7 +70,8 @@ struct ProcPool {
 /// The pools once their models are on the GPU.
 struct Pools {
     slots: Vec<Slot>,
-    vehicles: [Option<VehiclePool>; VEHICLES],
+    /// By shape, then those of `Asset::SERVICE` seen so far.
+    vehicles: [Option<VehiclePool>; VEHICLES + SERVICE],
     pedestrian: Option<(usize, Vec3)>,
     /// In the order of `Rider::ALL`.
     riders: [ProcPool; Rider::ALL.len()],
@@ -86,6 +88,18 @@ impl Pools {
         slots.len() - 1
     }
 
+    fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, v: VehicleModel) -> VehiclePool {
+        let VehicleModel { ground, model, axles, centre, size } = v;
+        VehiclePool {
+            ground: Pools::slot(slots, r, ground),
+            model: Pools::slot(slots, r, model),
+            joints: vec![Default::default(); axles.len() + 1],
+            axles,
+            centre,
+            size,
+        }
+    }
+
     fn push(&mut self, slot: usize, instance: Instance) {
         self.slots[slot].instances.push(instance);
     }
@@ -99,6 +113,9 @@ pub struct Traffic {
     pools: Option<Pools>,
     loaded: Cell<Loaded>,
     started: bool,
+    /// Rare models on their way or here, and how many are on their way.
+    service: [Option<Cell<Option<VehicleModel>>>; SERVICE],
+    awaited: usize,
     /// Load state for the Layers panel.
     missing: Vec<&'static str>,
     travel: WheelTravel,
@@ -167,23 +184,42 @@ impl Traffic {
         }
         true
     }
+
+    /// Fetches the model of a rare class when the first one turns up.
+    fn enlist(&mut self, r: &mut Renderer, tracks: &[Track]) {
+        let Some(pools) = &mut self.pools else { return };
+        for (i, (kind, asset)) in Asset::SERVICE.into_iter().enumerate() {
+            let Some(cell) = &self.service[i] else {
+                if tracks.iter().any(|t| t.kind == kind) {
+                    let cell = Cell::default();
+                    self.service[i] = Some(cell.clone());
+                    self.awaited += 1;
+                    let up = r.uploader();
+                    crate::render::spawn_local(async move {
+                        let model = vehicle(&up, asset).await.map_err(crate::render::warn).ok();
+                        *cell.borrow_mut() = Some(model);
+                    });
+                }
+                continue;
+            };
+            let Some(model) = cell.borrow_mut().take() else { continue };
+            self.awaited -= 1;
+            match model {
+                Some(v) => pools.vehicles[VEHICLES + i] = Some(Pools::vehicle(&mut pools.slots, r, v)),
+                None => self.missing.push(asset.name()),
+            }
+            r.request_redraw();
+        }
+    }
 }
 
 /// Uploads the procedural templates and registers every model.
 fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     let up = r.uploader();
     let mut slots = vec![];
-    let mut vehicles: [Option<VehiclePool>; VEHICLES] = Default::default();
+    let mut vehicles: [Option<VehiclePool>; VEHICLES + SERVICE] = Default::default();
     for (pool, v) in vehicles.iter_mut().zip(loaded.vehicles) {
-        let Some(VehicleModel { ground, model, axles, centre, size }) = v else { continue };
-        *pool = Some(VehiclePool {
-            ground: Pools::slot(&mut slots, r, ground),
-            model: Pools::slot(&mut slots, r, model),
-            joints: vec![Default::default(); axles.len() + 1],
-            axles,
-            centre,
-            size,
-        });
+        *pool = v.map(|v| Pools::vehicle(&mut slots, r, v));
     }
     let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
     let riders = Rider::ALL.map(|kind| {
@@ -244,6 +280,7 @@ impl SceneLayer for Traffic {
         let speed = f.log.speed.sample(f.time).map(|&s| f64::from(s));
         let signaling = f.log.signaling(f.time);
         let yaw_rate = f.log.motion.sample(f.time).map(|m| f64::from(m.yaw_rate));
+        self.enlist(r, tracks);
         let wheels = self.travel.update(tracks, f.time, speed, yaw_rate);
         let pools = self.pools.as_mut().expect("polled");
         for s in &mut pools.slots {
@@ -306,7 +343,9 @@ impl SceneLayer for Traffic {
             }
             let kind = shape(t);
             let special = Rider::special(t).is_some();
-            let vehicle = kind.vehicle().filter(|&k| !special && pools.vehicles[k].is_some());
+            let service = Asset::SERVICE.iter().position(|s| s.0 == t.kind)
+                .map(|i| VEHICLES + i).filter(|&k| pools.vehicles[k].is_some());
+            let vehicle = service.or(kind.vehicle().filter(|&k| !special && pools.vehicles[k].is_some()));
             let mut lit = [false; 2];
             if let Some(direction) = t.indicator {
                 let elapsed = f.traffic_turns.elapsed(f.time, t.id, direction);
@@ -336,7 +375,9 @@ impl SceneLayer for Traffic {
             // These neutral finishes are illustrative and stable per ID.
             const NEUTRALS: [u32; 6] = [0xbec3c8, 0x535c69, 0xe2e4e5, 0x9299a1, 0x343d4c, 0xb9b5ac];
             let finish = |i: Instance| {
-                let base = if f.layers.landscape() {
+                let base = if service.is_some() {
+                    i.with_tint(0xffffff) // the livery has the colours
+                } else if f.layers.landscape() {
                     i.with_track_finish(u32::from(body.look))
                 } else {
                     i.with_tint(NEUTRALS[usize::from(body.look) % NEUTRALS.len()])
@@ -450,7 +491,7 @@ impl SceneLayer for Traffic {
     }
 
     fn status(&self, out: &mut Status) {
-        out.loading_traffic = self.started && self.pools.is_none();
+        out.loading_traffic = self.started && self.pools.is_none() || self.awaited > 0;
         out.missing.extend(&self.missing);
     }
 

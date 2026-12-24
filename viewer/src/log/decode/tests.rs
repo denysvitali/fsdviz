@@ -879,24 +879,26 @@ fn the_demo_drive_reads_whole_and_stays_in_zurich() {
     assert!((0..log.tracks.len()).any(|i| log.tracks.items(i).len() > 8), "traffic");
 }
 
-/// It is where people see what the viewer can draw.
+/// It is where people see what the viewer can draw: every class of road
+/// user and object the car can report passes close by.
 #[test]
-fn the_demo_drive_shows_every_obstacle_and_road_user() {
-    use crate::analysis::{obstacles::Obstacle, traffic_body::{shape, Shape}};
-    use crate::render::layers::riders::Rider;
+fn the_demo_drive_shows_everything() {
     let log = read(include_bytes!("../../../../public/examples/zurich.fsdv2"));
-    let near = |x: f32, y: f32| (0. ..40.).contains(&x) && y.abs() < 12.;
-    let fixed: Vec<_> = (0..log.landmarks.len()).flat_map(|i| log.landmarks.items(i)).filter(|l| near(l.x, l.y)).collect();
-    for kind in Obstacle::ALL {
-        assert!(fixed.iter().any(|l| Obstacle::from_class(l.kind) == Some(kind)), "{kind:?}");
+    let near = |x: f32, y: f32| (0. ..40.).contains(&x) && y.abs() < 14.;
+    let missing = |seen: &dyn Fn(u8) -> bool, classes: usize| (0..classes as u8).filter(|&k| !seen(k)).collect::<Vec<_>>();
+    let mut fixed = [false; 102];
+    // The car can't tell what a light shows until it is close.
+    for i in 0..log.landmarks.len() {
+        for l in log.landmarks.items(i) { fixed[usize::from(l.kind)] |= near(l.x, l.y) || l.state() == 0 && (2..=27).contains(&l.kind); }
     }
-    let tracks: Vec<_> = (0..log.tracks.len()).flat_map(|i| log.tracks.items(i)).filter(|t| near(t.x, t.y)).collect();
-    for rider in Rider::ALL {
-        assert!(tracks.iter().any(|t| Rider::of(t) == rider), "{rider:?}");
+    assert_eq!(missing(&|k| fixed[usize::from(k)], fixed.len()), [0u8; 0]);
+    let mut tracks = [false; ape::OBJECTS.len()];
+    for i in 0..log.tracks.len() {
+        for t in log.tracks.items(i) { tracks[usize::from(t.kind)] |= near(t.x, t.y); }
     }
-    for body in Shape::VEHICLES.into_iter().chain([Shape::Pedestrian]) {
-        assert!(tracks.iter().any(|t| shape(t) == body && Rider::special(t).is_none()), "{body:?}");
-    }
+    assert_eq!(missing(&|k| tracks[usize::from(k)], tracks.len()), [0u8; 0]);
+    let states: Vec<_> = (0..log.signals.len()).flat_map(|i| log.signals.items(i)).map(|s| s.state).collect();
+    assert_eq!(missing(&|k| states.contains(&k), 6), [0u8; 0]);
 }
 
 /// Dev tool for park assist screenshots (docs/viewer.md § Park assist):

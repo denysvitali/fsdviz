@@ -124,7 +124,7 @@ pub fn pedestrian(data: &ModelData) -> (Mesh, Vec3) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::glb::models::{generic, TRAFFIC};
+    use crate::render::glb::models::{generic, MACHINES, TRAFFIC};
     use crate::render::material::Role;
 
     #[test]
@@ -135,8 +135,8 @@ mod tests {
             let (mut near, mut far) = (0, 0);
             for p in &v.data.parts {
                 near += p.index_count;
-                // The truck's small trailer material keeps its original mesh.
-                if p.index_count < 600 {
+                // The trailer and other bodywork keep their few triangles.
+                if p.index_count < 600 || p.far.is_none() && p.index_count < 3000 && v.data.materials.len() > 1 && p.material > 0 {
                     far += p.index_count;
                     continue;
                 }
@@ -159,16 +159,16 @@ mod tests {
 
     #[test]
     fn every_vehicle_stands_on_its_axles_with_a_footprint_to_match() {
-        for name in TRAFFIC {
+        for name in TRAFFIC.into_iter().chain(MACHINES) {
             let bytes = generic(name);
             let v = vehicle(&bytes).unwrap();
             assert_eq!(v.axles.len(), if name == "truck" { 5 } else { 2 }, "{name}");
             assert_eq!(v.joints.len(), v.data.parts.len());
             assert!(v.data.min.y.abs() < 0.03 && (v.data.min.z + v.data.max.z).abs() < 0.05, "{name}");
-            assert!((1.7..2.7).contains(&v.size.x) && v.size.x <= v.data.size().x + 0.01, "{name} {:?}", v.size);
+            assert!((1.5..2.7).contains(&v.size.x) && v.size.x <= v.data.size().x + 0.01, "{name} {:?}", v.size);
             assert!(v.data.materials.iter().any(|m| m.role == Role::Shell && m.base_texture.is_some() && m.orm_texture.is_some()));
             for (i, axle) in v.axles.iter().enumerate() {
-                assert!((0.3..0.6).contains(&axle.y) && axle.z.abs() < v.size.z / 2., "{name} {axle}");
+                assert!((0.3..0.75).contains(&axle.y) && axle.z.abs() < v.size.z / 2., "{name} {axle}");
                 let (lo, hi) = v.data.parts.iter().zip(&v.joints).filter(|(_, &j)| j == i + 1).map(|(p, _)| p.bounds())
                     .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap();
                 // Round, about the hub, so it can spin.

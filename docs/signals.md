@@ -21,6 +21,7 @@
 - `2.5` closest in-path index is local to the packet. Track state 1 identifies a control target independently of `2.4` headway tint.
 - `2.1` static objects · `3.0` traffic lights · `24.2` parking bays.
 - `Static.4` — ID of a cone, bin or post, kept while it is in view (about 110 m ahead to 30 m behind) and reused after 9 s at the earliest. Its class can change: three in ten cones start as a post. [`settle_classes`](../viewer/src/analysis/landmark_hold.rs) takes a vote per ID.
+- `3.0.1` light state — 1 red, 2 green, 3 amber, 5 lit in a colour the car can't tell. 4 never occurred in four hours of driving. `Static.0` has white in that place, so it is drawn white, as on tram signals.
 - `4.0` lanes — center 3, left 4, right 5, ego flag 6.
 - `8.3` lane intervention.
 - `23.4` forecast — forward, left, distance (cm), speed (cm/s).

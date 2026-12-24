@@ -1,10 +1,17 @@
 import { inflatePage, type CompressedPage } from "./inflate";
 import { decoder, expandPool } from "./pool";
+import ambulance from "../assets/models/ambulance.glb?url";
 import bus from "../assets/models/bus.glb?url";
+import construction from "../assets/models/construction.glb?url";
+import fire from "../assets/models/fire.glb?url";
+import garbage from "../assets/models/garbage.glb?url";
 import minivan from "../assets/models/minivan.glb?url";
 import pickup from "../assets/models/pickup.glb?url";
+import police from "../assets/models/police.glb?url";
+import schoolbus from "../assets/models/schoolbus.glb?url";
 import sedan from "../assets/models/sedan.glb?url";
 import suv from "../assets/models/suv.glb?url";
+import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
 import init, { mount, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
@@ -25,7 +32,10 @@ export const modelLoader = (models: Record<string, string>) => async (name: stri
 };
 
 // Keyed by the viewer's asset names (viewer/src/render/assets.rs).
-const traffic = modelLoader({ carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus });
+const traffic = modelLoader({
+  carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus,
+  ambulance, police, schoolbus, fire, construction, garbage, sweeper,
+});
 
 export async function startViewer(wasm: string, Decoder: new () => Worker) {
   const tile = decoder(Decoder);
