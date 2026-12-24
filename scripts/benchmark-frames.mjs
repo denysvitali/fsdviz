@@ -236,7 +236,10 @@ try {
   if (realtime) await page.waitForTimeout(seconds * 1000);
   else await page.waitForFunction((n) => window.samples.length >= n, count, { polling: 50, timeout: 120000 + count * 50 });
   const usage = await stopSampling();
-  const { samples, submitted, gl } = await page.evaluate(() => ({ samples: window.samples, submitted: window.submitted, gl: window.gl }));
+  const { samples, submitted, gl, wasmMB } = await page.evaluate(() => ({
+    samples: window.samples, submitted: window.submitted, gl: window.gl,
+    wasmMB: window.wasmMemory && Math.round(window.wasmMemory() / 1048576),
+  }));
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
   const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
@@ -252,7 +255,7 @@ try {
     slowest = Math.max(slowest, frames.slice(i, i + second).reduce((a, b) => a + b));
   const result = {
     start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), mapTiles,
-    frames: submitted.length, callbacks: samples.length,
+    frames: submitted.length, callbacks: samples.length, wasmMB,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
       : { metric: threadTime ? "callback thread CPU" : "callback CPU", hz }),
     meanMs: Number((sorted.reduce((a, b) => a + b) / sorted.length).toFixed(2)),
