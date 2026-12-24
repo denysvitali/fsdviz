@@ -70,7 +70,7 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
     let species = u32(look.x);
     let seed = look.y;
     let height = place.z * look.w;
-    let radius = place.w * (0.4 + 0.6 * look.w);
+    let radius = place.w;
     let base = crown_base(species);
     let half_height = 0.5 * (1.0 - base) * height;
     let foot = vec3f(place.x, lift_at(place.xy), place.y);

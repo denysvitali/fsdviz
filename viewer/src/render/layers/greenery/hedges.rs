@@ -5,6 +5,8 @@ use crate::scenery::details::Fence;
 use glam::Vec2;
 
 const LIMIT: usize = 1024;
+/// Lower ones are not drawn, metres.
+const LEAST: f32 = 0.05;
 /// Along the profile: five faces of a quad, and a fan at either end.
 const FACES: u32 = 5;
 /// a.xz, b.xz; height, half width, kind, metres along the line.
@@ -32,7 +34,7 @@ impl Strips {
     pub fn measured(&mut self, kind: Fence, [a, b]: [Vec2; 2], height: f32, along: f32) {
         let half = if kind == Fence::Hedge { 0.53 } else { 0. };
         let list = &mut self.0[usize::from(half == 0.)];
-        if height > 0.05 && list.len() < LIMIT {
+        if height > LEAST && list.len() < LIMIT {
             list.push([a.x, a.y, b.x, b.y, height, half, f32::from(kind as u8), along]);
         }
     }
@@ -54,7 +56,8 @@ impl Strips {
             Fence::Screen => (3.5, 0.08),
         };
         let list = &mut self.0[usize::from(half == 0.)];
-        if list.len() < LIMIT {
+        // Sprouting from nothing, all but the posts would be too thin to show.
+        if height * grown > LEAST && list.len() < LIMIT {
             list.push([a.x, a.y, b.x, b.y, height * grown, half, f32::from(kind as u8), along]);
         }
     }

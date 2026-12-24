@@ -18,7 +18,7 @@ pub use layer::Greenery;
 mod layer {
     use super::super::canopy::{Canopy, Trees};
     use super::super::env_gpu::Kit;
-    use super::grove::{cards, growth, Look, PHOTO_REACH, REACH};
+    use super::grove::{cards, growth, spread, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
     use super::{plant::Plant, Link};
     use crate::render::camera::Frustum;
@@ -167,7 +167,7 @@ mod layer {
                     // The thinner far wood closes its gaps with wider crowns.
                     let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
                     let cards = cards(at, p.height, p.radius, eye).min(most);
-                    trees.push([at.x, at.y, p.height, radius, f32::from(p.species as u8), p.seed, cards, grown]);
+                    trees.push([at.x, at.y, p.height, radius * spread(grown), f32::from(p.species as u8), p.seed, cards, grown]);
                 };
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                     let middle = (a + b) * 0.5;

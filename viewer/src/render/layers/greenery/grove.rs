@@ -343,6 +343,13 @@ pub fn growth(rank: f32, distance: f32, reach: f32) -> f32 {
     thin * (1. - smooth(reach * 0.86, reach))
 }
 
+/// Width of a plant `grown` this far, as a share of its own. Saplings are
+/// wide for their height, but start from a point: a crown without height is a
+/// green disc on the street.
+pub fn spread(grown: f32) -> f32 {
+    (0.4 + 0.6 * grown).min(1.6 * grown)
+}
+
 /// Leaf cards for a plant seen from `eye`, by its size on the screen.
 pub fn cards(at: Vec2, height: f32, radius: f32, eye: Vec3) -> f32 {
     let size = (height * 0.5 + radius) / eye.distance(Vec3::new(at.x, height * 0.5, at.y)).max(1.);
@@ -353,6 +360,14 @@ pub fn cards(at: Vec2, height: f32, radius: f32, eye: Vec3) -> f32 {
 mod tests {
     use super::super::plant::tests::{wood, CHUNK, TILE};
     use super::*;
+
+    #[test]
+    fn a_sprouting_crown_is_never_flat() {
+        assert_eq!((spread(0.), spread(1.)), (0., 1.));
+        let steps: Vec<f32> = (1..=100).map(|i| i as f32 / 100.).collect();
+        assert!(steps.iter().all(|&g| spread(g) <= 1.61 * g && spread(g) > spread(g - 0.01)));
+        assert!((spread(0.5) - 0.7).abs() < 1e-6);
+    }
 
     #[test]
     fn chunks_follow_the_car_within_the_frame_budget() {
