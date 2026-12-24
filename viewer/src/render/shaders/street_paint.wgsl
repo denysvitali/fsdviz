@@ -170,6 +170,10 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     } else {
         cover *= share(in.at.y, foot.y, in.shape.z, in.shape.w);
     }
+    // Most of a thin stroke's quad is room for the filter.
+    if (cover * near < 0.004) {
+        discard;
+    }
     // Recorded paint is the evidence on every lane the car saw.
     cover *= 1.0 - remembered(scanned_map, seen_sampler, streets.memory, streets.scanned, in.world.xz);
     cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * near;
