@@ -10,12 +10,14 @@ use glam::Mat4;
 #[derive(Clone, Copy)]
 enum Part {
     Built(usize),
-    Soften,
+    Survey,
+    /// This often so far.
+    Soften(usize),
     Shade(usize),
     Cover(usize),
     Networks,
-    Roads,
     Lanes(usize),
+    Aisles,
     Ends,
     /// Past this many of them.
     Streets(usize),
@@ -24,7 +26,9 @@ enum Part {
 }
 
 /// Frames for the roads, the costliest part.
-const BANDS: usize = 4;
+const BANDS: usize = 8;
+/// Frames for the ground between the houses, and for the sidewalks.
+const SHADES: usize = 4;
 /// Scanlines crossed by the outlines of one frame: no tile is added after.
 const TRACED: usize = 25_000;
 
@@ -90,13 +94,16 @@ impl Redraw {
         let model = |tile: TileId| to_map * geo.enu_to_scene(tile.center());
         let grid = self.grid;
         self.part = match self.part {
-            Part::Built(done) => self.built(done, model, plans, details).map_or(Part::Soften, Part::Built),
-            Part::Soften => {
-                self.painter.soften();
-                Part::Shade(0)
+            Part::Built(done) => self.built(done, model, plans, details).map_or(Part::Survey, Part::Built),
+            Part::Survey => {
+                self.painter.survey();
+                Part::Soften(0)
+            }
+            Part::Soften(times) => {
+                if self.painter.soften(times) { Part::Soften(times + 1) } else { Part::Shade(0) }
             }
             Part::Shade(row) => {
-                let end = row + SIZE / 2;
+                let end = row + SIZE / SHADES;
                 self.painter.shade(row..end);
                 if end < SIZE { Part::Shade(end) } else { Part::Networks }
             }
@@ -115,11 +122,11 @@ impl Redraw {
                 }
                 next.map_or(Part::Finish, Part::Cover)
             }
-            Part::Networks | Part::Roads => {
+            Part::Networks => {
                 // A fresh tile can spend the frame stitching and painting
                 // streets. Otherwise project the existing roads right away.
-                if matches!(self.part, Part::Networks) && tiles::refresh(&mut self.networks, plans, details) {
-                    Part::Roads
+                if tiles::refresh(&mut self.networks, plans, details) {
+                    Part::Networks
                 } else {
                     self.roads(model);
                     Part::Lanes(0)
@@ -128,12 +135,17 @@ impl Redraw {
             Part::Lanes(row) => {
                 let end = (row + SIZE / BANDS).min(SIZE);
                 if let Some(roads) = &mut self.roads { roads.band(row..end, &mut self.pixels); }
-                if end < SIZE { Part::Lanes(end) } else { Part::Ends }
+                if end < SIZE { Part::Lanes(end) } else { Part::Aisles }
             }
-            Part::Ends => {
+            Part::Aisles => {
                 // Explicit land polygons painted next take precedence over inferred paving.
                 if let Some(roads) = &self.roads {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
+                }
+                Part::Ends
+            }
+            Part::Ends => {
+                if let Some(roads) = &self.roads {
                     self.painter.land.street_ends(grid, &roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
                 Part::Streets(0)
@@ -156,7 +168,7 @@ impl Redraw {
                 next.map_or(Part::Walks(0), Part::Streets)
             }
             Part::Walks(row) => {
-                let end = row + SIZE / 2;
+                let end = row + SIZE / SHADES;
                 self.painter.sidewalks(row..end, &self.walks, &self.pixels, &mut { MAX_WORK });
                 if end < SIZE { Part::Walks(end) } else { Part::Cover(0) }
             }

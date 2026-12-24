@@ -64,7 +64,8 @@ fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
     Network::build(roads.into_iter(), &crossings, &plan.land, &decks, [lo, hi], style(plan.tile))
 }
 
-/// Brings `tiles` in line with `plans`. True when any network changed.
+/// Brings `tiles` in line with `plans`, one new network at a time. True until
+/// there is nothing left to change.
 pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>, details: &Nearby) -> bool {
     let mut changed = false;
     let mut old = std::mem::take(tiles);
@@ -74,7 +75,9 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
         // Details withdrawn under load still describe the same streets.
         let same = |t: &Tile| near.iter().all(|(_, d)| t.sources.iter().any(|s| Rc::ptr_eq(s, d)));
         tiles.push(match kept {
-            Some(t) if same(&t) => t,
+            // Another new one is up to the next call.
+            Some(t) if changed || same(&t) => t,
+            None if changed => continue,
             _ => {
                 changed = true;
                 Tile { id: plan.tile, network: Rc::new(build(plan, &near)), sources: near.into_iter().map(|n| n.1).collect(), cuts: Cuts::default(), decks: Decks::default() }
@@ -111,6 +114,9 @@ mod tests {
         assert!(ways[0].line[0].distance(Vec2::new(10., 0.)) < 1.);
         assert!(!refresh(&mut tiles, std::iter::once(&plan), &near));
         assert!(refresh(&mut tiles, std::iter::empty(), &near) && tiles.is_empty());
+        let other = Plan::new(TileId { y: id.y + 1, ..id }, &Default::default());
+        let mut step = || (refresh(&mut tiles, [&plan, &other].into_iter(), &near), tiles.len());
+        assert_eq!([step(), step(), step()], [(true, 1), (true, 2), (false, 2)]);
     }
 
     #[test]

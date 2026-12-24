@@ -356,19 +356,25 @@ impl Painter {
     /// soft contact shading along the walls. Cover gets a budget of its own.
     #[cfg(test)]
     pub fn settle(&mut self) {
-        self.soften();
+        self.survey();
+        for times in 0.. { if !self.soften(times) { break; } }
         self.shade(0..SIZE);
     }
 
-    pub fn soften(&mut self) {
+    pub fn survey(&mut self) {
         (self.crossings, self.work) = (MAX_CROSSINGS, MAX_WORK);
         self.blocks = [&self.roofs, &self.zones].map(|field| neighbourhood(self.grid, field));
         self.least = means(&self.roofs);
         spread(&mut self.least, self.grid.in_blocks(HOME));
-        // About 3 m each way, or the least a coarser grid can do.
-        for _ in 0..if self.grid.step < 1. { 4 } else { 2 } {
-            box_blur(&mut self.roofs, SIZE, (1.5 / self.grid.step).round().max(1.) as usize);
-        }
+    }
+
+    /// Blurs the roofs along both sides, done `times` before. In the end
+    /// about 3 m each way, or the least a coarser grid can do. True if that
+    /// takes another time.
+    pub fn soften(&mut self, times: usize) -> bool {
+        let reach = (1.5 / self.grid.step).round().max(1.) as usize;
+        for _ in 0..2 { box_blur(&mut self.roofs, SIZE, reach); }
+        self.grid.step < 1. && times == 0
     }
 
     pub fn shade(&mut self, rows: Range<usize>) {

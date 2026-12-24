@@ -195,6 +195,24 @@ enum Source {
     Details(Theme, Option<Rc<Details>>),
 }
 
+impl Source {
+    /// None for a tile's plan.
+    fn theme(&self) -> Option<Theme> {
+        match self {
+            Self::Plan(_) => None,
+            Self::Details(theme, _) => Some(*theme),
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Plan(a), Self::Plan(b)) => a == b,
+            (Self::Details(s, a), Self::Details(t, b)) => s == t && a.as_ref().map(Rc::as_ptr) == b.as_ref().map(Rc::as_ptr),
+            _ => false,
+        }
+    }
+}
+
 /// One loaded tile, in metres from its centre.
 struct Quarter {
     id: TileId,
@@ -255,10 +273,7 @@ impl Quarter {
     }
 
     fn of(&self, theme: Option<Theme>) -> bool {
-        match &self.source {
-            Source::Plan(_) => theme.is_none(),
-            Source::Details(own, _) => theme == Some(*own),
-        }
+        self.source.theme() == theme
     }
 }
 
@@ -274,28 +289,32 @@ pub struct Town {
 
 impl Town {
     /// Takes in the tiles that have loaded, None where the map has nothing,
-    /// and forgets those that are gone.
-    pub fn learn<'a>(&mut self, plans: impl Iterator<Item = (TileId, Option<&'a Plan>)>, details: &Nearby) {
+    /// and forgets those that are gone. Asks `turn` before each new one. One
+    /// that has to wait stays as it was, or still on its way. True once all
+    /// are in.
+    pub fn learn<'a>(&mut self, plans: impl Iterator<Item = (TileId, Option<&'a Plan>)>, details: &Nearby, mut turn: impl FnMut() -> bool) -> bool {
         let mut old = std::mem::take(&mut self.quarters);
         let before = (old.len(), self.coming);
-        let mut kept = 0;
-        for (id, plan) in plans {
-            let same = |q: &Quarter| q.id == id && matches!(q.source, Source::Plan(of) if of == plan.map(|p| p.points.len()));
-            let known = old.iter().position(same).map(|i| old.swap_remove(i));
-            kept += usize::from(known.is_some());
-            self.quarters.push(known.unwrap_or_else(|| Quarter::of_plan(id, plan)));
+        let (mut kept, mut ready) = (0, true);
+        let plans = plans.map(|(id, plan)| (id, plan, Source::Plan(plan.map(|p| p.points.len()))));
+        let details_of = details.whole.iter().map(|(theme, id, all)| (*id, None, Source::Details(*theme, all.clone())));
+        for (id, plan, source) in plans.chain(details_of) {
+            let same = old.iter().position(|q| q.id == id && q.source.same(&source));
+            ready &= same.is_some() || ready && turn();
+            let stale = || old.iter().position(|q| !ready && q.id == id && q.of(source.theme()));
+            if let Some(i) = same.or_else(stale) {
+                kept += 1;
+                self.quarters.push(old.swap_remove(i));
+            } else if ready {
+                self.quarters.push(match &source {
+                    Source::Plan(_) => Quarter::of_plan(id, plan),
+                    Source::Details(theme, all) => Quarter::of_details(*theme, id, all.as_ref()),
+                });
+            }
         }
-        for (theme, id, all) in &details.whole {
-            let same = |q: &Quarter| q.id == *id && matches!(&q.source, Source::Details(t, of) if t == theme && match (of, all) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-                (a, b) => a.is_none() && b.is_none(),
-            });
-            let known = old.iter().position(same).map(|i| old.swap_remove(i));
-            kept += usize::from(known.is_some());
-            self.quarters.push(known.unwrap_or_else(|| Quarter::of_details(*theme, *id, all.as_ref())));
-        }
-        self.coming = details.coming;
+        self.coming = details.coming || !ready;
         self.version += u64::from((kept, self.coming) != before || kept != self.quarters.len());
+        ready
     }
 
     /// The town in metres east and north of an origin.
@@ -471,11 +490,12 @@ fn places(crossings: impl Iterator<Item = Vec2>, paths: impl Iterator<Item = [Ve
         let steps = (a.distance(b) / 12.).ceil().clamp(1., 200.);
         (0..=steps as usize).map(move |k| a.lerp(b, k as f32 / steps))
     });
-    let spot = |p: &Vec2| (*p / SPOT).to_array().map(|v| v.floor() as i32);
-    let mut places: Vec<Vec2> = crossings.chain(paths).collect();
-    places.sort_unstable_by(|a, b| spot(a).cmp(&spot(b)).then(a.x.total_cmp(&b.x)).then(a.y.total_cmp(&b.y)));
-    places.dedup_by_key(|p| spot(p));
-    places
+    // Tens of thousands in a city: sort plain numbers.
+    let spot = |p: Vec2| (p / SPOT).to_array().map(|v| (v.floor() as i32).clamp(-0x8000, 0x7fff) + 0x8000);
+    let mut places: Vec<(u32, Vec2)> = crossings.chain(paths).map(|p| { let [x, y] = spot(p); ((x << 16 | y) as u32, p) }).collect();
+    places.sort_unstable_by_key(|p| p.0);
+    // The same one whatever the order they came in.
+    places.chunk_by(|a, b| a.0 == b.0).filter_map(|same| same.iter().map(|p| p.1).min_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)))).collect()
 }
 
 #[cfg(test)]
@@ -521,7 +541,7 @@ mod tests {
         plan.roads = roads.to_vec();
         let details = Nearby { whole: vec![(Theme::Roads, TILE, Some(Rc::new(crossings(zebras))))], ..Default::default() };
         let mut town = Town::default();
-        town.learn(std::iter::once((TILE, Some(&*plan))), &details);
+        town.learn(std::iter::once((TILE, Some(&*plan))), &details, || true);
         let town = town.about(TILE.center());
         roads.iter().map(|r| town.driven((Vec2::from(r.line[0]) + Vec2::from(r.line[1])) * 0.5, Vec2::X).unwrap()).collect()
     }
@@ -548,6 +568,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_that_waits_for_its_turn_counts_as_on_its_way() {
+        let small = plan(&[[0., 0.]], &[]);
+        let large = plan(&[[0., 0.], [30., 0.]], &[]);
+        let next = TileId { x: TILE.x + 1, ..TILE };
+        let mut town = Town::default();
+        let mut turns = |plans: [(TileId, Option<&Plan>); 2], turns: usize| {
+            let mut left = turns;
+            let done = town.learn(plans.into_iter(), &Nearby::default(), || { left = left.wrapping_sub(1); left < turns });
+            (done, town.coming, town.quarters.iter().map(|q| q.houses.items.len()).collect::<Vec<_>>())
+        };
+        assert_eq!(turns([(TILE, Some(&small)), (next, Some(&large))], 1), (false, true, vec![1]));
+        assert_eq!(turns([(TILE, Some(&small)), (next, Some(&large))], 1), (true, false, vec![1, 2]));
+        // Until then it stays as it was.
+        assert_eq!(turns([(TILE, Some(&large)), (next, Some(&large))], 0), (false, true, vec![1, 2]));
+        assert_eq!(turns([(TILE, Some(&large)), (next, Some(&large))], 1), (true, false, vec![2, 2]));
+    }
+
+    #[test]
     fn nothing_is_told_before_all_that_matters_has_loaded() {
         let side = TILE.width_m() as f32;
         let mut land = plan(&[], &[(Surface::Residential, [-0.5 * side, -60., 0.5 * side, 60.])]);
@@ -555,9 +593,9 @@ mod tests {
         let next = TileId { x: TILE.x + 1, ..TILE };
         let mut town = Town::default();
         let mut ask = |plans: &[(TileId, Option<&Plan>)], details: &Nearby| {
-            town.learn(plans.iter().copied(), details);
+            assert!(town.learn(plans.iter().copied(), details, || true));
             let version = town.version;
-            town.learn(plans.iter().copied(), details);
+            assert!(town.learn(plans.iter().copied(), details, || panic!("nothing new")));
             assert_eq!(town.version, version, "nothing new");
             let town = town.about(TILE.center());
             [0., 0.5 * side - 30.].map(|x| town.driven(Vec2::new(x, 2.), Vec2::X))
@@ -589,7 +627,7 @@ mod tests {
     fn people_walk_between_two_crossings_but_not_far_past_the_last() {
         let details = Nearby { whole: vec![(Theme::Roads, TILE, Some(Rc::new(crossings(&[[0., 0.], [240., 0.]]))))], ..Default::default() };
         let mut town = Town::default();
-        town.learn(std::iter::empty(), &details);
+        town.learn(std::iter::empty(), &details, || true);
         let town = town.about(TILE.center());
         assert_eq!([-90., -50., 100., 140., 290., 310.].map(|x| town.walked(Vec2::new(x, 0.)).unwrap()), [false, true, true, true, true, false]);
     }

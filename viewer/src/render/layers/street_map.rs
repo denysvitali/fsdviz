@@ -232,18 +232,19 @@ impl StreetMap {
     /// way. A tile that loaded without a plan has nothing on the map. True
     /// while a next map is being drawn: call again next frame. `turn` puts a
     /// part off.
-    pub fn update<'a>(&mut self, geo: &GeoFrame, route: impl Fn(f32) -> Vec<[f32; 2]>, loaded: impl Iterator<Item = (TileId, Option<&'a Plan>)> + Clone, details: &Nearby, turn: impl FnOnce() -> bool) -> bool {
-        self.town.learn(loaded.clone(), details);
+    pub fn update<'a>(&mut self, geo: &GeoFrame, route: impl Fn(f32) -> Vec<[f32; 2]>, loaded: impl Iterator<Item = (TileId, Option<&'a Plan>)> + Clone, details: &Nearby, mut turn: impl FnMut() -> bool) -> bool {
         // Those far along the road come in time.
         let (lat, lon) = geo.car();
         let [near, held] = [0., HELD].map(|more| around(lat, lon, f64::from(FAR_REACH) + more, 14, 16));
         let old = self.near.source.tiles.clone();
-        let features = loaded.filter_map(|(_, plan)| plan).filter(move |p| near.contains(&p.tile) || held.contains(&p.tile) && old.contains(&p.tile));
+        let features = loaded.clone().filter_map(|(_, plan)| plan).filter(move |p| near.contains(&p.tile) || held.contains(&p.tile) && old.contains(&p.tile));
         let mut tiles: Vec<_> = features.clone().map(|p| p.tile).collect();
         tiles.sort_unstable();
         // Not one from before the first tile came, nor of another place.
         let useful = |level: &Level, grid: Grid| level.away(geo) < grid.span() * 0.25 && (tiles.is_empty() || !level.source.tiles.is_empty());
         let near = useful(&self.near, NEAR);
+        // The next map asks the town about its sidewalks.
+        if !self.town.learn(loaded, details, || !near || turn()) { return true; }
         // The far map shares the networks of the near one and waits for it,
         // unless there is none yet. The details are cut anew every so often:
         // it lies within the first cut.
@@ -266,7 +267,11 @@ impl StreetMap {
             // far map is late.
             let whole = grid.step == NEAR.step && !near;
             if !whole && !turn() { return true; }
+            // At several times the speed the car would outrun one part per frame.
+            let late = (1.5 * grid.leash..f32::INFINITY).contains(&level.away(geo));
+            let mut parts = if whole { usize::MAX } else if late { 3 } else { 1 };
             while let Some(mut next) = level.redraw.take() {
+                parts -= 1;
                 if next.step(geo, features.clone(), details, &self.town) {
                     if grid.step == NEAR.step {
                         let same = self.tiles.iter().map(|t| Rc::as_ptr(&t.network)).eq(next.networks.iter().map(|t| Rc::as_ptr(&t.network)));
@@ -277,7 +282,7 @@ impl StreetMap {
                     break;
                 }
                 level.redraw = Some(next);
-                if !whole { break; }
+                if parts == 0 { break; }
             }
             return true;
         }
@@ -424,10 +429,16 @@ mod tests {
             assert!(moving.revision() == 1 && moving.placement(&geo) == before);
             frames += 1;
         }
-        assert!((4..20).contains(&frames) && moving.revision() == 2, "{frames}");
+        // At 130 km/h the next one is due after 80. Each part may wait for one.
+        assert!((4..30).contains(&frames) && moving.revision() == 2, "{frames}");
         let mut whole = StreetMap::default();
         whole.update(&geo, |_| vec![], loaded([&plan]), &details, || true);
         assert!(moving.near.pixels == whole.near.pixels && moving.near.land.cover == whole.near.land.cover);
+        // Nearly outrun, it takes fewer.
+        while moving.update(&geo, |_| vec![], loaded([&plan]), &details, || true) {}
+        let (geo, mut late) = (at(44.), 1);
+        while moving.update(&geo, |_| vec![], loaded([&plan]), &details, || true) && moving.redrawing() { late += 1; }
+        assert!((2..=frames / 2).contains(&late) && moving.revision() == 3, "{late}");
     }
 
     #[test]
@@ -566,7 +577,7 @@ mod tests {
         }
         assert_eq!(done[0], (1, 0));
         // The far map comes before a better near one.
-        assert!(done.iter().position(|d| d.1 == 1).unwrap() < 25 && done.contains(&(1, 1)), "{done:?}");
+        assert!(done.iter().position(|d| d.1 == 1).unwrap() < 30 && done.contains(&(1, 1)), "{done:?}");
         assert!(done[89].0 >= 3, "{done:?}");
     }
 }
