@@ -42,6 +42,11 @@ struct Bounds {
     half: Vec3,
 }
 
+/// The length of the sun's box (render/light.rs), and how far beside itself
+/// a surface may look for its shade: foliage does.
+const SHADE: f32 = 125.;
+const ASIDE: f32 = 8.;
+
 impl Bounds {
     fn new<'a>(vertices: impl IntoIterator<Item = &'a Vertex>) -> Self {
         let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
@@ -60,8 +65,15 @@ impl Bounds {
     /// `pad`: how far its walls may stand off the mesh, metres.
     /// `rise`: how much lower and higher they may stand.
     fn visible(&self, planes: &[Vec4; 6], pad: f32, rise: [f32; 2]) -> bool {
+        self.swept(planes, pad, rise, Vec3::ZERO)
+    }
+
+    /// Whether any of it shows on its way along `sweep`.
+    fn swept(&self, planes: &[Vec4; 6], pad: f32, rise: [f32; 2], sweep: Vec3) -> bool {
         let half = self.half + Vec3::new(pad, pad, 0.);
-        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(half) + (p.z * rise[0]).max(p.z * rise[1]) >= 0.)
+        planes.iter().all(|p| {
+            p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(half) + (p.z * rise[0]).max(p.z * rise[1]) + p.truncate().dot(sweep).max(0.) >= 0.
+        })
     }
 
     /// Whether a–b passes within `reach` of the box.
@@ -154,6 +166,9 @@ fn mesh_can_miss_the_camera_and_still_cast_a_shadow() {
     assert!(sees(Vec3::new(-5.9, -2.9, -2.9)));
     assert!(sees(Vec3::new(-3., 0., 1.2)));
     assert!(!sees(Vec3::new(-3., 0., 1.4)));
+    // Out of view on the right: its shade falls into view, or away from it.
+    let shades = |x| mesh.swept(&super::meadow::frustum(Mat4::IDENTITY), 0., [0.; 2], Vec3::new(x, 0., -1.));
+    assert!(shades(-1.5) && !shades(-0.5) && !shades(3.));
     // The sight line from above passes over the roof, a low one doesn't.
     let line = |eye| mesh.crossed(eye, Vec3::new(-4., 1., 1.), 0.5);
     assert!(line(Vec3::new(9., 1., 3.)) && !line(Vec3::new(9., 1., 20.)) && !line(Vec3::new(-9., 1., 3.)));
@@ -418,6 +433,7 @@ impl Painter for BuildingsPainter {
             let sun = planes(&frame.shadow);
             let pad = if tile.shifted { MOST } else { 0. };
             let inside = tile.model.inverse();
+            let shade = inside.transform_vector3(Vec4::from(frame.to_sun).truncate() * -SHADE);
             let [from, to] = [Vec4::from(frame.camera).truncate(), tile.car].map(|p| inside.transform_point3(p));
             let rise = [tile.rise[0].min(sunk), tile.rise[1]];
             let all = [rise[0], if map { rise[1].max(spill[1]) } else { rise[1] }];
@@ -425,14 +441,14 @@ impl Painter for BuildingsPainter {
                 c.visible.clear();
                 c.casts.clear();
                 let visible = c.bounds.visible(&eye, pad, all);
-                let casts = self.shadows && c.bounds.visible(&sun, pad, rise);
+                let shades = |b: &Bounds| b.visible(&sun, pad, rise) && b.swept(&eye, pad + ASIDE, rise, shade);
+                let casts = self.shadows && shades(&c.bounds);
                 if !visible && !casts { continue; }
                 for part in &c.parts {
-                    let rise = if map && part.spill { spill } else { rise };
-                    if visible && part.bounds.visible(&eye, pad, rise) {
+                    if visible && part.bounds.visible(&eye, pad, if map && part.spill { spill } else { rise }) {
                         include(&mut c.visible, part);
                     }
-                    if casts && !(map && part.spill) && part.bounds.visible(&sun, pad, rise) {
+                    if casts && !(map && part.spill) && shades(&part.bounds) {
                         include(&mut c.casts, part);
                     }
                 }
