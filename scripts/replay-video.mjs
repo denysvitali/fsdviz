@@ -34,6 +34,7 @@ function fakeClock() {
   let id = 0;
   let inflight = 0;
   let drawn = false;
+  let rest = 0;
   Performance.prototype.now = () => time ?? realNow();
   // One queue all along: nothing is left behind in the browser's own when
   // the clock is taken over.
@@ -51,6 +52,8 @@ function fakeClock() {
     if (time != null) return;
     realRaf(pump);
     flush(now);
+    rest = drawn || inflight ? 0 : rest + 1;
+    drawn = false;
   });
   window.fetch = async (...a) => {
     inflight++;
@@ -73,6 +76,8 @@ function fakeClock() {
   let canvas, small, last, sheet;
   window.__video = {
     take() { time = realNow(); },
+    /** Frames since something was drawn or on its way. */
+    rest: () => rest,
     async settle(ms) {
       const until = realNow() + ms;
       do await sleep(4); while (inflight && realNow() < until);
@@ -132,6 +137,8 @@ try {
   // Fetch the neighbourhood in real time first, as a viewer pausing would.
   await seek(page, start);
   await page.waitForTimeout(o.google ? 8800 : 5000);
+  // The map takes a number of frames, and here they can take seconds.
+  await page.waitForFunction(() => window.__video.rest() > 30, null, { timeout: 90000 }).catch(() => console.warn("The paused scene never came to rest"));
   check();
   const step = (cell, encode, ms = 1000 / fps) => page.evaluate(
     ([ms, cell, columns, rows, encode]) => window.__video.step(ms, cell, columns, rows, encode),
