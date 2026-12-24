@@ -122,10 +122,10 @@ struct Edge {
 // wall at the edge rules one out. In town a kerb the car measured protects a
 // footway, whatever the map makes of the street.
 fn walked(edge: Edge) -> f32 {
-    let uv = map_coords(edge.kerb + 0.9 * edge.outward);
-    let town = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0).a * uv.z;
+    let at = map_coords(edge.kerb + 0.9 * edge.outward);
+    let town = map_at(cover, at).a;
     if (town < 0.24) { return 0.0; }
-    let ground = textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0);
+    let ground = map_at(kinds, at);
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
     let built = clamp((town - 0.31) / 0.69, 0.0, 1.0) * soft;
@@ -138,13 +138,12 @@ fn walked(edge: Edge) -> f32 {
 fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f) -> vec3f {
     let world = tile.world.xz;
     let s = Site(ground_coords(world), step, max(length(step.xy), length(step.zw)));
-    let uv = map_coords(world);
-    let cover_here = textureSampleLevel(cover, photo_sampler, uv.xy, 0.0);
-    let mapped = textureSampleLevel(kinds, photo_sampler, uv.xy, 0.0);
-    // Meadow beyond the grid, but a lake or river runs on into the haze.
-    let known = mix(uv.z, aerial.map_uv[0].w, mapped.w);
-    var colour = mix(MEADOW, cover_here.rgb, known);
-    var kind = crisp(mix(vec4f(1.0, 0.0, 0.0, 0.0), mapped, known), s);
+    let at = map_coords(world);
+    let cover_here = map_at(cover, at);
+    // Meadow until the map is there.
+    let missing = 1.0 - at.share.x - at.share.y;
+    var colour = MEADOW * missing + cover_here.rgb;
+    var kind = crisp(vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at), s);
     // Nobody paves a bank. The map only knows a yard around the houses.
     let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
     colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
@@ -166,7 +165,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let apron = max(kind.z, inferred) * (1. - edge.measured);
     let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);
-    let town = cover_here.a * uv.z;
+    let town = cover_here.a;
     let country = 1.0 - smoothstep(0.1, 0.22, town);
     let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
     let wall = smoothstep(0.2, 0.5, edge.height);

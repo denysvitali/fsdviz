@@ -132,6 +132,7 @@ struct Uniform {
     pull_in: super::aerial::frontage::PullIn,
     kerbs: [[f32; 4]; 4],
     markings: [[f32; 4]; 2],
+    far_uv: [[f32; 4]; 2],
 }
 
 struct AerialPainter {
@@ -159,7 +160,8 @@ struct AerialPainter {
     marked: Option<Rc<[u8]>>,
     uploaded: [Option<verge::Mask>; 2],
     turf: wgpu::TextureView,
-    road_revision: u64,
+    /// Of the near map and the far one, the halves of each map texture.
+    drawn: [u64; 2],
     blank: Option<wgpu::BindGroup>,
     leaves: wgpu::Buffer,
     /// Each leaf's photo.
@@ -191,8 +193,8 @@ impl AerialPainter {
         let asphalt = kit.solid([0; 4]);
         let asphalt_sampler = super::road_maps::sampler(&kit, ANISOTROPY as u16);
         let (size, land) = (super::street_map::SIZE, super::street_map::land::SIZE);
-        let field = || kit.field_texture(land as u32, land as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 4 * land * land]);
-        let roads = kit.field_texture(size as u32, size as u32, wgpu::TextureFormat::Rg8Unorm, &vec![0; 2 * size * size]);
+        let field = || kit.field_texture(land as u32, 2 * land as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 8 * land * land]);
+        let roads = kit.field_texture(size as u32, 2 * size as u32, wgpu::TextureFormat::Rg8Unorm, &vec![0; 4 * size * size]);
         let (land, kinds) = (field(), field());
         // One sampler for the current and fading scans. Keep the halves
         // independent so turning does not force a new upload each frame.
@@ -212,7 +214,7 @@ impl AerialPainter {
             marked: None,
             uploaded: [None, None],
             turf: asphalt.clone(),
-            road_revision: 0,
+            drawn: [0; 2],
             blank: None,
             uniform,
             leaves,
@@ -351,18 +353,11 @@ impl AerialPainter {
     }
 
     fn project_kerbs(&mut self, r: &Renderer, uniform: &mut Uniform) {
-        let size = verge::SIZE as u32;
         for (i, scan) in r.kerbs.iter().enumerate() {
             let Some(scan) = scan else { continue };
             uniform.kerbs[2 * i..2 * i + 2].copy_from_slice(&scan.rows());
             if self.uploaded[i].as_ref().is_some_and(|m| Rc::ptr_eq(m, &scan.mask)) { continue; }
-            let mut dst = self.kerbs.as_image_copy();
-            dst.origin.y = size * i as u32;
-            self.kit.queue.write_texture(
-                dst, bytemuck::cast_slice(&scan.mask),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: None },
-                wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-            );
+            self.kit.write_part(&self.kerbs, i as u32, bytemuck::cast_slice(&scan.mask));
             self.uploaded[i] = Some(scan.mask.clone());
         }
     }
@@ -986,15 +981,19 @@ impl SceneLayer for Aerial {
         self.roof_photo(&p, &geo, roofs.then_some(&mut drawn[..]), now, r);
 
         let mut uniform = Uniform::zeroed();
-        if p.road_revision != r.street_map.revision {
-            p.kit.write_mask(&p.roads, &r.street_map.texture());
-            p.kit.write_mask(&p.land, bytemuck::cast_slice(&r.street_map.land.cover));
-            p.kit.write_mask(&p.kinds, bytemuck::cast_slice(&r.street_map.land.kinds));
-            p.road_revision = r.street_map.revision;
+        let maps = [r.street_map.near.revision, r.street_map.far.revision];
+        for (i, map) in [&r.street_map.near, &r.street_map.far].into_iter().enumerate() {
+            if p.drawn[i] == maps[i] { continue; }
+            p.kit.write_part(&p.roads, i as u32, &map.texture());
+            p.kit.write_part(&p.land, i as u32, bytemuck::cast_slice(&map.land.cover));
+            p.kit.write_part(&p.kinds, i as u32, bytemuck::cast_slice(&map.land.kinds));
+        }
+        if p.drawn != maps {
+            p.drawn = maps;
             r.request_redraw();
         }
         if !preparing {
-            uniform.map_uv = r.street_map.placement(&geo);
+            (uniform.map_uv, uniform.far_uv) = (r.street_map.placement(&geo), r.street_map.beyond(&geo));
         }
         if let Some(shared) = &r.pavement {
             (uniform.lanes, uniform.pavement[0]) = (shared.placement, if settled { 2. } else { 1. });

@@ -24,6 +24,7 @@ struct Aerial {
     pull_in: array<vec4f, 2>, // centre and axis, then half widths and fade
     kerbs: array<vec4f, 4>, // two states of the roadside, two rows per scene-to-memory transform
     markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
+    far_uv: array<vec4f, 2>, // as map_uv, to the coarser map around it
 }
 
 // Corners north-west, north-east, south-east, south-west; uv (u0, v0, u1, v1).
@@ -317,26 +318,49 @@ fn footway(d: f32, world: vec3f, aa: vec2f) -> vec3f {
 // The network supplies junctions and the road beyond the sensor range.
 // Join signed distances, so a side road opens a gap in the kerb and
 // overlapping segments never put a second line through a carriageway.
-fn map_coords(world: vec2f) -> vec3f {
+// Two maps share each texture, one below the other: a fine one about the car
+// and a coarse one that goes on into the haze (street_map.rs).
+struct Place {
+    near: vec2f,
+    far: vec2f,
+    share: vec2f, // of the near map and the far one, together 1 on the map
+}
+
+fn map_coords(world: vec2f) -> Place {
     let p = vec3f(world, 1.0);
-    let uv = vec2f(dot(p, aerial.map_uv[0].xyz), dot(p, aerial.map_uv[1].xyz));
-    let edge = min(uv, 1.0 - uv);
-    let valid = aerial.map_uv[0].w * smoothstep(0.0, 0.05, min(edge.x, edge.y));
-    return vec3f(uv, valid);
+    let near = vec2f(dot(p, aerial.map_uv[0].xyz), dot(p, aerial.map_uv[1].xyz));
+    let edge = min(near, 1.0 - near);
+    let here = aerial.map_uv[0].w * smoothstep(0.0, 0.05, min(edge.x, edge.y));
+    if (here >= 1.0) { return Place(near * vec2f(1.0, 0.5), vec2f(0.0), vec2f(1.0, 0.0)); }
+    let far = vec2f(dot(p, aerial.far_uv[0].xyz), dot(p, aerial.far_uv[1].xyz));
+    let rim = min(far, 1.0 - far);
+    let beyond = aerial.far_uv[0].w * smoothstep(0.0, 0.02, min(rim.x, rim.y));
+    return Place(near * vec2f(1.0, 0.5), far * vec2f(1.0, 0.5) + vec2f(0.0, 0.5), vec2f(here, (1.0 - here) * beyond));
+}
+
+fn far_map(map: texture_2d<f32>, at: Place) -> vec4f {
+    if (at.share.y <= 0.0) { return vec4f(0.0); }
+    return at.share.y * textureSampleLevel(map, photo_sampler, at.far, 0.0);
+}
+
+fn map_at(map: texture_2d<f32>, at: Place) -> vec4f {
+    if (at.share.x >= 1.0) { return textureSampleLevel(map, photo_sampler, at.near, 0.0); }
+    return at.share.x * textureSampleLevel(map, photo_sampler, at.near, 0.0) + far_map(map, at);
 }
 
 fn network_edge(world: vec2f) -> f32 {
-    let uv = map_coords(world);
-    return 4.0 - 8.0 * uv.z * textureSampleLevel(roads, photo_sampler, uv.xy, 0.0).r;
+    return 4.0 - 8.0 * map_at(roads, map_coords(world)).r;
 }
 
 // The network through a cubic filter, four bilinear taps: no trace of the
 // 0.75 m grid in the kerbs. Metres past the edge, and how far inside a
-// roundabout's island.
+// roundabout's island. The coarse map lies too far off to show its own.
 fn network_smooth(world: vec2f) -> vec2f {
-    let uv = map_coords(world);
+    let at = map_coords(world);
+    let around = far_map(roads, at).rg;
+    if (at.share.x <= 0.0) { return vec2f(4.0 - 8.0 * around.r, around.g); }
     let size = vec2f(textureDimensions(roads));
-    let p = uv.xy * size - 0.5;
+    let p = at.near * size - 0.5;
     let f = fract(p);
     let g = 1.0 - f;
     let far = (4.0 - 6.0 * g * g + 3.0 * g * g * g) / 6.0 + f * f * f / 6.0;
@@ -345,7 +369,7 @@ fn network_smooth(world: vec2f) -> vec2f {
     let b = (floor(p) + 1.5 + f * f * f / 6.0 / far) / size;
     let low = mix(textureSampleLevel(roads, photo_sampler, a, 0.0).rg, textureSampleLevel(roads, photo_sampler, vec2f(b.x, a.y), 0.0).rg, far.x);
     let high = mix(textureSampleLevel(roads, photo_sampler, vec2f(a.x, b.y), 0.0).rg, textureSampleLevel(roads, photo_sampler, b, 0.0).rg, far.x);
-    let field = mix(low, high, far.y) * uv.z;
+    let field = mix(low, high, far.y) * at.share.x + around;
     return vec2f(4.0 - 8.0 * field.r, field.g);
 }
 

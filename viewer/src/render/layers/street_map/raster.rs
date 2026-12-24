@@ -1,7 +1,7 @@
 //! Signed distance to paved road, with kerbs rounded where two roads meet
 //! at an angle. Two passes: the nearest road of each cell first, then the
 //! fillets of every other road against it, so drawing order is irrelevant.
-use super::{RIM, SIZE, SPAN, STEP};
+use super::{Grid, RIM, SIZE};
 use crate::scenery::details::Class;
 use glam::Vec2;
 use std::ops::Range;
@@ -27,8 +27,8 @@ pub struct Segment {
 
 impl Segment {
     /// Whether any cell of the grid is within its reach.
-    pub fn on_grid(&self) -> bool {
-        let edge = Vec2::splat(SPAN * 0.5 + self.half + FILLET.max(RIM));
+    pub fn on_grid(&self, grid: Grid) -> bool {
+        let edge = Vec2::splat(grid.span() * 0.5 + self.half + FILLET.max(RIM));
         self.a.min(self.b).cmple(edge).all() && self.a.max(self.b).cmpge(-edge).all()
     }
 }
@@ -43,6 +43,7 @@ pub struct Near {
 
 /// Draws `segments`, a band of rows at a time.
 pub struct Drawing {
+    grid: Grid,
     pub segments: Vec<Segment>,
     near: Vec<Near>,
     /// Cells left to visit in each pass, over all bands.
@@ -50,8 +51,8 @@ pub struct Drawing {
 }
 
 impl Drawing {
-    pub fn new(segments: Vec<Segment>, work: usize) -> Self {
-        Self { segments, work: [work / 2; 2], near: vec![Near { d: f32::MAX, road: Vec2::ZERO, beside: false }; SIZE * SIZE] }
+    pub fn new(grid: Grid, segments: Vec<Segment>, work: usize) -> Self {
+        Self { grid, segments, work: [work / 2; 2], near: vec![Near { d: f32::MAX, road: Vec2::ZERO, beside: false }; SIZE * SIZE] }
     }
 
     /// Distances of `rows` in `out`: 255 is `RIM` inside, 0 `RIM` outside.
@@ -59,7 +60,7 @@ impl Drawing {
         let near = &mut self.near;
         let [first_pass, second_pass] = &mut self.work;
         for s in &self.segments {
-            scan(s, SEEN, rows.clone(), first_pass, |_| true, |i, n| if n.d < near[i].d { near[i] = n });
+            scan(self.grid, s, SEEN, rows.clone(), first_pass, |_| true, |i, n| if n.d < near[i].d { near[i] = n });
         }
         let first = rows.start * SIZE;
         let cells = first..rows.end * SIZE;
@@ -67,7 +68,7 @@ impl Drawing {
         for s in &self.segments {
             // No other road changes a cell off the ends of its nearest.
             let open = |i: usize| near[i].beside && near[i].d < SEEN;
-            scan(s, FILLET, rows.clone(), second_pass, open, |i, n| depth[i - first] = depth[i - first].min(joined(near[i], n)));
+            scan(self.grid, s, FILLET, rows.clone(), second_pass, open, |i, n| depth[i - first] = depth[i - first].min(joined(near[i], n)));
         }
         for (cell, d) in out[cells].iter_mut().zip(depth) {
             *cell = ((RIM - d) * (255. / (2. * RIM))).round() as u8;
@@ -77,7 +78,7 @@ impl Drawing {
 
 #[cfg(test)]
 pub fn draw(segments: &[Segment], out: &mut [u8], work: &mut usize) {
-    let mut drawing = Drawing::new(segments.to_vec(), *work);
+    let mut drawing = Drawing::new(super::NEAR, segments.to_vec(), *work);
     drawing.band(0..SIZE, out);
     *work = drawing.work.iter().sum();
 }
@@ -102,24 +103,24 @@ fn joined(a: Near, b: Near) -> f32 {
 
 // Bound each scanline by the segment's overlap with a horizontal strip.
 // A long diagonal should cost about the same as a horizontal road.
-pub fn visit(s: &Segment, work: &mut usize, cell: impl FnMut(usize, Near)) {
-    visit_rows(s, 0..SIZE, work, cell);
+pub fn visit(grid: Grid, s: &Segment, work: &mut usize, cell: impl FnMut(usize, Near)) {
+    visit_rows(grid, s, 0..SIZE, work, cell);
 }
 
-pub fn visit_rows(s: &Segment, rows: Range<usize>, work: &mut usize, cell: impl FnMut(usize, Near)) {
-    scan(s, FILLET.max(RIM), rows, work, |_| true, cell);
+pub fn visit_rows(grid: Grid, s: &Segment, rows: Range<usize>, work: &mut usize, cell: impl FnMut(usize, Near)) {
+    scan(grid, s, FILLET.max(RIM), rows, work, |_| true, cell);
 }
 
 /// Visits the cells within `reach` of the kerb that are `wanted`.
-fn scan(s: &Segment, reach: f32, rows: Range<usize>, work: &mut usize, wanted: impl Fn(usize) -> bool, mut cell: impl FnMut(usize, Near)) {
+fn scan(grid: Grid, s: &Segment, reach: f32, rows: Range<usize>, work: &mut usize, wanted: impl Fn(usize) -> bool, mut cell: impl FnMut(usize, Near)) {
     let (a, b) = (s.a, s.b);
     let ab = b - a;
     let norm = ab.length_squared();
-    if norm < 0.0001 || !norm.is_finite() || !s.on_grid() { return; }
+    if norm < 0.0001 || !norm.is_finite() || !s.on_grid(grid) { return; }
     let r = s.half + reach;
     let road = ab / norm.sqrt() * s.half;
-    let index = |m: f32| ((m + SPAN * 0.5) / STEP).clamp(0., SIZE as f32) as usize;
-    let coord = |i: usize| (i as f32 + 0.5) * STEP - SPAN * 0.5;
+    let index = |m: f32| grid.cell(m).clamp(0., SIZE as f32) as usize;
+    let coord = |i: usize| grid.metres(i as f32 + 0.5);
     let stop = |x| (index(x) + 1).min(SIZE);
     for y in index(a.y.min(b.y) - r).max(rows.start)..stop(a.y.max(b.y) + r).min(rows.end) {
         let north = coord(y);
@@ -147,8 +148,10 @@ fn scan(s: &Segment, reach: f32, rows: Range<usize>, work: &mut usize, wanted: i
 // A narrow median can fall between successive pixel centres on a bend.
 // Average signed distances before thresholding. Straight kerbs keep their
 // zero crossing and gaps smaller than one pixel close instead of flickering.
-pub fn filter_gaps(pixels: &mut [u8]) {
-    let mean = |a, b, c| ((u16::from(a) + u16::from(b) + u16::from(c) + 1) / 3) as u8;
+// Where a cell is as large as a narrow road (`whole`), that would wear the
+// road away: only close the gaps.
+pub fn filter_gaps(pixels: &mut [u8], whole: bool) {
+    let mean = |a, b, c| (((u16::from(a) + u16::from(b) + u16::from(c) + 1) / 3) as u8).max(if whole { b } else { 0 });
     for row in pixels.chunks_exact_mut(SIZE) {
         let mut last = row[0];
         for x in 1..SIZE - 1 {
@@ -166,13 +169,14 @@ pub fn filter_gaps(pixels: &mut [u8]) {
 
 /// A disc rising to 255 within a metre across its rim, so a kerb line the
 /// car saw there does not bite into it.
-pub fn island(out: &mut [u8], centre: Vec2, radius: f32) {
+pub fn island(grid: Grid, out: &mut [u8], centre: Vec2, radius: f32) {
     if radius < 1. { return; }
     let radius = radius + 0.6;
-    let cell = |m: f32| ((m + SPAN * 0.5) / STEP).clamp(0., SIZE as f32) as usize;
+    let cell = |m: f32| grid.cell(m).clamp(0., SIZE as f32) as usize;
     for y in cell(centre.y - radius)..cell(centre.y + radius) {
         for x in cell(centre.x - radius)..cell(centre.x + radius) {
-            let p = (Vec2::new(x as f32, y as f32) + 0.5) * STEP - SPAN * 0.5;
+            let p = Vec2::new(x as f32, y as f32) + 0.5;
+            let p = Vec2::new(grid.metres(p.x), grid.metres(p.y));
             let value = ((radius - p.distance(centre)) * 255.) as u8;
             out[y * SIZE + x] = out[y * SIZE + x].max(value);
         }
@@ -182,6 +186,7 @@ pub fn island(out: &mut [u8], centre: Vec2, radius: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::layers::street_map::{NEAR, SPAN, STEP};
 
     const WORK: usize = 4_000_000;
 
@@ -219,7 +224,7 @@ mod tests {
         let roads = vec![line([-150., -90.], [170., 60.]), line([-20., 120.], [10., -140.]), line([0., 0.3], [90., 1.])];
         let (mut whole, mut bands) = (vec![0; SIZE * SIZE], vec![0; SIZE * SIZE]);
         draw(&roads, &mut whole, &mut { WORK });
-        let mut drawing = Drawing::new(roads, WORK);
+        let mut drawing = Drawing::new(NEAR, roads, WORK);
         for rows in [200..SIZE, 0..199, 199..200] { drawing.band(rows, &mut bands); }
         assert!(bands == whole);
     }
@@ -232,11 +237,11 @@ mod tests {
             line([-150., -90.], [170., 60.], 3.), line([-20., 120.], [10., -140.], 5.6), line([0., 0.3], [90., 1.], 2.),
             line([185., -230.], [230., -150.], 4.), line([-60., -205.], [60., -196.], 3.), line([-60., -400.], [60., -390.], 3.),
         ];
-        assert_eq!(roads.map(|s| s.on_grid()), [true, true, true, true, true, false]);
+        assert_eq!(roads.map(|s| s.on_grid(NEAR)), [true, true, true, true, true, false]);
         let mut drawn = vec![0; SIZE * SIZE];
         draw(&roads, &mut drawn, &mut { WORK });
         let visit = |cell: &mut dyn FnMut(usize, Near)| for s in &roads {
-            scan(s, FILLET, 0..SIZE, &mut { WORK }, |_| true, &mut *cell);
+            scan(NEAR, s, FILLET, 0..SIZE, &mut { WORK }, |_| true, &mut *cell);
         };
         let mut near = vec![Near { d: f32::MAX, road: Vec2::ZERO, beside: false }; SIZE * SIZE];
         visit(&mut |i, n| if n.d < near[i].d { near[i] = n });
@@ -285,7 +290,7 @@ mod tests {
             [offset - along, offset + along]
         });
         let mut p = field(&lines, 5.6);
-        filter_gaps(&mut p);
+        filter_gaps(&mut p, false);
         for i in -120..120 {
             let point = along.normalize() * i as f32;
             assert!(at(&p, point.x, point.y) < 0.);

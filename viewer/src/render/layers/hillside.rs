@@ -85,7 +85,7 @@ impl Site {
         for (i, &p) in map.pixels().iter().enumerate() {
             let cell = i / street_map::SIZE / MAP * SIZE + i % street_map::SIZE / MAP;
             site.beyond[cell] = site.beyond[cell].min(RIM * (1. - f32::from(p) * (2. / 255.)));
-            site.walk[cell] = VERGE + (WALK - VERGE) * f32::from(map.land.cover[i][3]) / 255.;
+            site.walk[cell] = VERGE + (WALK - VERGE) * f32::from(map.near.land.cover[i][3]) / 255.;
         }
         for tile in map.networks() {
             let (e, n) = local_position(anchor, tile.id.center());
@@ -530,7 +530,7 @@ mod tests {
         let mut plan = plan(&[]);
         plan.roads = vec![super::street_map::network::tests::road(Class::Residential, false, &[[0., -300.], [0., 300.]])];
         let mut map = StreetMap::default();
-        map.update(&frame(), Vec::new, std::iter::once(&plan), &Nearby::default(), || true);
+        map.update(&frame(), |_| vec![], std::iter::once(&plan), &Nearby::default(), || true);
         let anchor = map.anchor().unwrap();
         let (e, n) = local_position(place().center(), anchor);
         let height = (0..SIZE * SIZE).map(|i| { let p = centre(i); height(p.x + e as f32, p.y + n as f32) }).collect();
@@ -575,7 +575,7 @@ mod tests {
         let mut streets = plan(&[]);
         streets.roads = vec![super::street_map::network::tests::road(Class::Residential, false, &[[-180., -240.], [180., 240.]])];
         let mut map = StreetMap::default();
-        map.update(&frame(), Vec::new, std::iter::once(&streets), &Nearby::default(), || true);
+        map.update(&frame(), |_| vec![], std::iter::once(&streets), &Nearby::default(), || true);
         let height = |i| if centre(i).dot(across) > 4. { 405. } else { 400. };
         let site = Site::new(&map, map.anchor().unwrap(), (0..SIZE * SIZE).map(height).collect(), &[]);
         let field = Field::new(&Relief::new(site).unwrap(), &[], &[]);
@@ -643,7 +643,7 @@ mod tests {
         let mut stood = vec![];
         for k in 0..12 {
             let mut map = StreetMap::default();
-            map.update(&frame_at(18. + f64::from(k) * 0.37), Vec::new, std::iter::once(&streets), &Nearby::default(), || true);
+            map.update(&frame_at(18. + f64::from(k) * 0.37), |_| vec![], std::iter::once(&streets), &Nearby::default(), || true);
             let anchor = map.anchor().unwrap();
             let (e, n) = local_position(place().center(), anchor);
             let height = (0..SIZE * SIZE).map(|i| { let p = centre(i) + Vec2::new(e as f32, n as f32); 400. + 0.3 * (p.y + 60.).clamp(0., 40.) }).collect();

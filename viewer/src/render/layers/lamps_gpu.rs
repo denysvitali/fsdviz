@@ -188,7 +188,7 @@ impl StreetLamps {
     fn rebuild(&mut self, r: &Renderer, geo: &GeoFrame, f: &Frame) {
         let anchor = geo.car();
         self.anchor = Some(anchor);
-        self.revision = (r.scenery.details.revision, r.street_map.revision);
+        self.revision = (r.scenery.details.revision, r.street_map.revision());
         let to_anchor = geo.enu_to_scene(anchor).inverse();
         let tiles: Vec<_> = r.scenery.details.tiles.iter().map(|(id, d)| {
             let m = to_anchor * geo.enu_to_scene(id.center());
@@ -237,7 +237,7 @@ impl SceneLayer for StreetLamps {
         if r.scenery.details.tiles.is_empty() { return self.hide(r); }
         let mut p = painter.borrow_mut();
         let mut changed = false;
-        let current = (r.scenery.details.revision, r.street_map.revision);
+        let current = (r.scenery.details.revision, r.street_map.revision());
         // The frame a map is finished in uploads it too: plan in the next.
         let busy = std::mem::replace(&mut self.noticed, current) != current && f.playing && self.anchor.is_some();
         let due = self.revision != current || self.anchor.is_none_or(|a| geo.to_scene(a.0, a.1).length() > REBUILD);

@@ -256,12 +256,20 @@ impl Kit {
     }
 
     pub fn write_mask(&self, texture: &wgpu::Texture, bytes: &[u8]) {
-        let size = texture.size();
+        self.write_part(texture, 0, bytes);
+    }
+
+    /// Part `i` of a texture of equal ones, one below the other.
+    pub fn write_part(&self, texture: &wgpu::Texture, i: u32, bytes: &[u8]) {
+        let row = texture.width() * texture.format().block_copy_size(None).unwrap();
+        let height = bytes.len() as u32 / row;
+        let mut to = texture.as_image_copy();
+        to.origin.y = i * height;
         self.queue.write_texture(
-            texture.as_image_copy(),
+            to,
             bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * texture.format().block_copy_size(None).unwrap()), rows_per_image: None },
-            size,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            wgpu::Extent3d { width: texture.width(), height, depth_or_array_layers: 1 },
         );
     }
 }

@@ -680,7 +680,10 @@ impl SceneLayer for RealBuildings {
         // Satellite, including through a turn where alignment drops out.
         if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
             let path = &r.scenery.path;
-            let route = || path.clone().unwrap_or_else(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
+            let route = |reach: f32| {
+                let reach = f64::from(reach);
+                path.clone().filter(|_| reach <= aerial::PATH).unwrap_or_else(|| aerial::RoadMask::route_within(reach.max(aerial::PATH), f.log, f.poses, &pose, f.time))
+            };
             let until = crate::render::now_ms() + 10.;
             loop {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {

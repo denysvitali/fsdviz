@@ -149,7 +149,7 @@ impl Ground {
         let place = geo.enu_to_scene(anchor);
         let inverse = place.inverse();
         self.spots.retain(|s| (s.at[0] - pose.east).hypot(s.at[1] - pose.north) < f64::from(SPAN));
-        let of = (r.street_map.revision, self.tiles.len(), self.spots.iter().filter(|s| s.driven).count());
+        let of = (r.street_map.revision(), self.tiles.len(), self.spots.iter().filter(|s| s.driven).count());
         let another = (of.0, of.1) != (self.of.0, self.of.1);
         let waited = self.shaped.is_none_or(|at| (now - at).abs() >= PATIENCE);
         let levels = |spots: &[Spot], driven: bool| -> Vec<Level> {

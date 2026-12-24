@@ -1,20 +1,21 @@
 //! Draws the next map around a new anchor, one part per frame: a whole
 //! map takes several frames' time and the car needs one every 48 m.
-use super::walks::{Piece, Town, REACH};
-use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, MAX_WORK, Nearby, Plan, SIZE, SPAN, TileId, Vec2, Vec3, Vec3Swizzles};
+use super::walks::{Footways, Piece, Town, REACH};
+use super::{follows, land, raster, Overhead, tiles, Class, GeoFrame, Grid, MAX_WORK, Nearby, Plan, SIZE, Source, TileId, Vec2, Vec3, Vec3Swizzles};
 use crate::analysis::route::{geographic, local_position};
 use crate::render::layers::underpass::{Cuts, Decks};
 use glam::Mat4;
 
 #[derive(Clone, Copy)]
 enum Part {
-    Built,
+    Built(usize),
     Soften,
     Shade(usize),
-    Cover,
+    Cover(usize),
     Roads,
     Lanes(usize),
     Ends,
+    Footways,
     /// Past this many of them.
     Streets(usize),
     Walks(usize),
@@ -23,15 +24,15 @@ enum Part {
 
 /// Frames for the roads, the costliest part.
 const BANDS: usize = 4;
+/// Scanlines crossed by the outlines of one frame: no tile is added after.
+const TRACED: usize = 25_000;
 
 pub(super) struct Redraw {
+    grid: Grid,
     pub anchor: (f64, f64),
-    pub tiles: Vec<TileId>,
+    pub source: Source,
     /// Built with the roads. The shown ones stay until the map is done.
     pub networks: Vec<tiles::Tile>,
-    /// The `Nearby::revision` drawn.
-    pub details: u64,
-    pub decks: u64,
     pub pixels: Vec<u8>,
     pub islands: Vec<u8>,
     pub painter: land::Painter,
@@ -41,6 +42,7 @@ pub(super) struct Redraw {
     overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
+    footways: Footways,
     walks: Vec<Piece>,
     part: Part,
 }
@@ -49,36 +51,36 @@ fn point(m: &Mat4, p: Vec2) -> Vec2 {
     m.transform_point3(p.extend(0.)).xy()
 }
 
-fn cell(m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
-    move |p| (point(&m, p) / SPAN + 0.5) * land::SIZE as f32
+fn cell(grid: Grid, m: Mat4) -> impl Fn(Vec2) -> Vec2 + Copy {
+    move |p| grid.place(point(&m, p))
 }
 
 /// The nearest place to put an anchor. All maps in a tile share their pixels
 /// (and the cells of hillside.rs), so a new one draws the same kerbs and the
 /// same ground: rounding never moves a house, nor a block of the town.
-fn lattice(at: (f64, f64)) -> (f64, f64) {
-    const STEP: f64 = land::BLOCK as f64 * SPAN as f64 / SIZE as f64;
+fn lattice(grid: Grid, at: (f64, f64)) -> (f64, f64) {
+    let step = land::BLOCK as f64 * f64::from(grid.step);
     let from = TileId::containing(at.0, at.1, 14).center();
     let (e, n) = local_position(from, at);
-    geographic(from, (e / STEP).round() * STEP, (n / STEP).round() * STEP)
+    geographic(from, (e / step).round() * step, (n / step).round() * step)
 }
 
 impl Redraw {
-    pub fn new(geo: &GeoFrame, route: Vec<[f32; 2]>, tiles: Vec<TileId>, networks: Vec<tiles::Tile>, details: u64, overhead: &Overhead) -> Self {
-        let anchor = lattice(geo.car());
+    pub fn new(grid: Grid, geo: &GeoFrame, route: Vec<[f32; 2]>, source: Source, networks: Vec<tiles::Tile>, overhead: &Overhead) -> Self {
+        let anchor = lattice(grid, geo.car());
         let to_map = geo.enu_to_scene(anchor).inverse();
         Self {
-            anchor, tiles, networks, details,
-            decks: overhead.version,
+            grid, anchor, source, networks,
             overhead: overhead.about(anchor),
             pixels: vec![0; SIZE * SIZE],
             islands: vec![0; SIZE * SIZE],
-            painter: land::Painter::new(land::Land::default()),
+            painter: land::Painter::new(grid, land::Land::default()),
             route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
             highways: vec![],
             roads: None,
+            footways: Footways::default(),
             walks: vec![],
-            part: Part::Built,
+            part: Part::Built(0),
         }
     }
 
@@ -87,11 +89,9 @@ impl Redraw {
         // Independent of the car and of the correction in use.
         let to_map = geo.enu_to_scene(self.anchor).inverse();
         let model = |tile: TileId| to_map * geo.enu_to_scene(tile.center());
+        let grid = self.grid;
         self.part = match self.part {
-            Part::Built => {
-                self.built(model, plans, details);
-                Part::Soften
-            }
+            Part::Built(done) => self.built(done, model, plans, details).map_or(Part::Soften, Part::Built),
             Part::Soften => {
                 self.painter.soften();
                 Part::Shade(0)
@@ -101,17 +101,20 @@ impl Redraw {
                 self.painter.shade(row..end);
                 if end < SIZE { Part::Shade(end) } else { Part::Roads }
             }
-            Part::Cover => {
-                for plan in plans.clone() {
-                    self.painter.cover(&plan.land, cell(model(plan.tile)));
+            Part::Cover(done) => {
+                let before = self.painter.traced();
+                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(details.tiles.iter().map(|(id, d)| (*id, &d.land)));
+                let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
+                    if self.painter.traced() - before > TRACED { return Some(i); }
+                    self.painter.cover(land, cell(grid, model(tile)));
+                    None
+                });
+                if next.is_none() {
+                    for plan in plans {
+                        self.painter.tracks(&plan.land, cell(grid, model(plan.tile)));
+                    }
                 }
-                for (tile, d) in &details.tiles {
-                    self.painter.cover(&d.land, cell(model(*tile)));
-                }
-                for plan in plans {
-                    self.painter.tracks(&plan.land, cell(model(plan.tile)));
-                }
-                Part::Finish
+                next.map_or(Part::Finish, Part::Cover)
             }
             Part::Roads => {
                 tiles::refresh(&mut self.networks, plans, details);
@@ -127,22 +130,26 @@ impl Redraw {
                 // Explicit land polygons painted next take precedence over inferred paving.
                 if let Some(roads) = &self.roads {
                     self.painter.aisles(&roads.segments, &self.pixels, &mut { MAX_WORK });
-                    self.painter.land.street_ends(&roads.segments, &self.pixels, &mut { MAX_WORK });
+                    self.painter.land.street_ends(grid, &roads.segments, &self.pixels, &mut { MAX_WORK });
                 }
+                Part::Footways
+            }
+            Part::Footways => {
+                self.footways = Footways::new(self.anchor, grid.span() * 0.5 + REACH, details);
                 Part::Streets(0)
             }
             Part::Streets(done) => {
                 // Places looked up per frame.
-                const PLACES: usize = 250;
+                const PLACES: usize = 1000;
                 let (tiles, walks) = (&self.networks, &mut self.walks);
                 let networks = || tiles.iter().map(|t| (t.id, &t.network.ways[..]));
-                let town = Town::new(self.anchor, SPAN * 0.5 + REACH, plans, details, networks());
+                let town = Town::new(self.anchor, grid.span() * 0.5 + REACH, plans, details, &self.footways, networks());
                 let mut places = 0;
                 let ways = networks().flat_map(|(id, ways)| ways.iter().map(move |w| (id, w)));
                 let next = ways.enumerate().skip(done).find_map(|(i, (id, way))| {
                     let m = model(id);
                     if places > PLACES { return Some(i); }
-                    places += town.pieces(way, |p| point(&m, p), walks);
+                    places += town.pieces(grid, way, |p| point(&m, p), walks);
                     None
                 });
                 next.map_or(Part::Walks(0), Part::Streets)
@@ -150,11 +157,11 @@ impl Redraw {
             Part::Walks(row) => {
                 let end = row + SIZE / 2;
                 self.painter.sidewalks(row..end, &self.walks, &self.pixels, &mut { MAX_WORK });
-                if end < SIZE { Part::Walks(end) } else { Part::Cover }
+                if end < SIZE { Part::Walks(end) } else { Part::Cover(0) }
             }
             Part::Finish => {
-                raster::filter_gaps(&mut self.pixels);
-                self.painter.land.open_highways(&self.highways, &self.pixels, &mut { MAX_WORK });
+                raster::filter_gaps(&mut self.pixels, grid.step > 1.);
+                self.painter.land.open_highways(grid, &self.highways, &self.pixels, &mut { MAX_WORK });
                 return true;
             }
         };
@@ -162,29 +169,41 @@ impl Redraw {
     }
 
     /// Every tile's zones and roofs before any cover: a lot runs across
-    /// the seam between two tiles.
-    fn built<'a>(&mut self, model: impl Fn(TileId) -> Mat4, plans: impl Iterator<Item = &'a Plan>, details: &Nearby) {
-        for plan in plans {
-            let project = cell(model(plan.tile));
+    /// the seam between two tiles. Returns the tile to go on with.
+    fn built<'a>(&mut self, done: usize, model: impl Fn(TileId) -> Mat4, plans: impl Iterator<Item = &'a Plan>, details: &Nearby) -> Option<usize> {
+        let grid = self.grid;
+        let before = self.painter.traced();
+        for (i, plan) in plans.enumerate().skip(done) {
+            if self.painter.traced() - before > TRACED { return Some(i); }
+            let project = cell(grid, model(plan.tile));
             self.painter.zones(&plan.land, project);
             for part in plan.parts.iter().filter(|p| p.min_height < 3. || p.canopy()) {
                 let centre = project((Vec2::from(part.min) + Vec2::from(part.max)) * 0.5);
-                let reach = Vec2::from(part.min).distance(Vec2::from(part.max)) * (0.5 * land::SIZE as f32 / SPAN);
+                let reach = Vec2::from(part.min).distance(Vec2::from(part.max)) * (0.5 / grid.step);
                 if centre.cmpgt(Vec2::splat(-reach)).all() && centre.cmplt(Vec2::splat(land::SIZE as f32 + reach)).all() {
                     self.painter.roof(&plan.points, &plan.rings[part.rings.clone()], project);
                 }
             }
         }
         for (tile, d) in &details.tiles {
-            self.painter.zones(&d.land, cell(model(*tile)));
+            self.painter.zones(&d.land, cell(grid, model(*tile)));
         }
+        None
     }
 
     fn roads(&mut self, model: impl Fn(TileId) -> Mat4) {
         let mut all = vec![];
         for tile in &self.networks {
             let m = model(tile.id);
+            // Most of a tile is off the grid. Our own paint is cut by the
+            // roads a little past it.
+            let limit = Vec2::splat(self.grid.span() * 0.5 + 60.);
             for way in &tile.network.ways {
+                let (low, high) = way.line.iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), &p| {
+                    let p = point(&m, p);
+                    (lo.min(p), hi.max(p))
+                });
+                if !(low.cmple(limit).all() && high.cmpge(-limit).all()) { continue; }
                 let last = way.line.len().saturating_sub(2);
                 all.extend(way.line.windows(2).enumerate().map(|(i, w)| raster::Segment {
                     a: point(&m, w[0]), b: point(&m, w[1]), half: way.half,
@@ -192,7 +211,7 @@ impl Redraw {
                 }));
             }
             for ring in &tile.network.rings {
-                raster::island(&mut self.islands, point(&m, ring.centre), ring.radius - ring.half);
+                raster::island(self.grid, &mut self.islands, point(&m, ring.centre), ring.radius - ring.half);
             }
         }
         let cuts = Cuts::under(&mut all, &self.route);
@@ -208,14 +227,14 @@ impl Redraw {
             }
             if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }
         }
-        let decks = Decks::new(joined.into_iter().filter(|s| s.on_grid()).map(|s| ([s.a, s.b], s.half)));
+        let decks = Decks::new(joined.into_iter().filter(|s| s.on_grid(self.grid)).map(|s| ([s.a, s.b], s.half)));
         for tile in &mut self.networks {
             let back = model(tile.id).inverse();
             tile.cuts = cuts.placed(|p| point(&back, p));
             tile.decks = decks.over(tile.network.rails().map(|s| s.ends), |p| point(&back, p));
         }
         // Whole tiles so far, several times the map.
-        segments.retain(raster::Segment::on_grid);
-        self.roads = Some(raster::Drawing::new(segments, MAX_WORK));
+        segments.retain(|s| s.on_grid(self.grid));
+        self.roads = Some(raster::Drawing::new(self.grid, segments, MAX_WORK));
     }
 }

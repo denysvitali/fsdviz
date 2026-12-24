@@ -641,7 +641,7 @@ mod gpu {
             self.laid.follow(at_rest.map(|_| (scenery.solutions(), nudge())), geo, &pose);
             // Only a bare floor needs its kerbs drawn as well.
             if let Some(geo) = &geo { self.mapped.follow(&scenery.details, geo, self.laid.moves, &pose); }
-            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { (r.street_map.revision, self.laid.moves) } else { (0, 0) } };
+            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { (r.street_map.revision(), self.laid.moves) } else { (0, 0) } };
             let map = Map { built: &r.built, mapped: ground.then_some(&self.mapped.near) };
             let kerbs = &r.street_map;
             let streets = |origin: &PoseSample| -> Box<dyn Fn(Vec2) -> Option<f32> + '_> {

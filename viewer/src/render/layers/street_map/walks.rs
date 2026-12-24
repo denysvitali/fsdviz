@@ -3,7 +3,7 @@
 //! along it. It never asks where the car is or where a map grid begins.
 use super::network::Way;
 use super::raster::Segment;
-use super::{Plan, Vec2};
+use super::{Grid, Plan, Vec2};
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::winds;
 use crate::scenery::details::{Class, Nearby, Road};
@@ -143,28 +143,44 @@ impl Lane {
     }
 }
 
+/// What people on foot use about an origin. Reading it off a whole tile takes
+/// longer than the rest of a [`Town`]: keep it. None before the details load.
+#[derive(Default)]
+pub struct Footways(Option<Vec<Vec2>>);
+
+impl Footways {
+    /// For a [`Town`] with the same origin and reach.
+    pub fn new(origin: (f64, f64), reach: f32, details: &Nearby) -> Self {
+        let reach = Vec2::splat(reach + BETWEEN);
+        Self(details.tiles.iter().any(|(_, d)| !d.roads.is_empty()).then(|| details.tiles.iter().flat_map(|(id, d)| {
+            let (e, n) = local_position(origin, id.center());
+            let by = Vec2::new(e as f32, n as f32);
+            places(d.crossings.iter().map(|c| c.at.into()), &d.roads).into_iter().map(move |p| p + by)
+        }).filter(|p| p.abs().cmple(reach).all()).collect()))
+    }
+}
+
 /// The map about a place, in metres east and north of an origin.
 pub struct Town<'a> {
     /// Lots, and what leaves no room for a sidewalk.
     lots: Vec<Shape<'a>>,
     bars: Vec<Shape<'a>>,
     plans: Vec<(Vec2, &'a Plan)>,
-    /// What people on foot use. None before the details load.
-    places: Option<Vec<Vec2>>,
+    footways: &'a Footways,
     lanes: Vec<Lane>,
 }
 
 impl<'a> Town<'a> {
     /// Holds what matters to streets up to `reach` east, west, north or south
     /// of the origin.
-    pub fn new<'p: 'a>(origin: (f64, f64), reach: f32, plans: impl Iterator<Item = &'p Plan>, details: &'a Nearby, networks: impl Iterator<Item = (TileId, &'a [Way])>) -> Self {
+    pub fn new<'p: 'a>(origin: (f64, f64), reach: f32, plans: impl Iterator<Item = &'p Plan>, details: &'a Nearby, footways: &'a Footways, networks: impl Iterator<Item = (TileId, &'a [Way])>) -> Self {
         let by = |tile: TileId| {
             let (e, n) = local_position(origin, tile.center());
             Vec2::new(e as f32, n as f32)
         };
         let near = |low: Vec2, high: Vec2, more: f32| low.cmple(Vec2::splat(reach + more)).all() && high.cmpge(Vec2::splat(-reach - more)).all();
         let plans: Vec<(Vec2, &'a Plan)> = plans.map(|p| (by(p.tile), p)).collect();
-        let mut town = Self { lots: vec![], bars: vec![], plans, places: None, lanes: vec![] };
+        let mut town = Self { lots: vec![], bars: vec![], plans, footways, lanes: vec![] };
         let lands = town.plans.iter().map(|(by, p)| (*by, &p.land)).chain(details.tiles.iter().map(|(id, d)| (by(*id), &d.land)));
         for (by, land) in lands.collect::<Vec<_>>() {
             for patch in &land.patches {
@@ -177,12 +193,6 @@ impl<'a> Town<'a> {
                 if bars { town.bars.push(shape) } else { town.lots.push(shape) }
             }
         }
-        if details.tiles.iter().any(|(_, d)| !d.roads.is_empty()) {
-            town.places = Some(details.tiles.iter().flat_map(|(id, d)| {
-                let by = by(*id);
-                places(d.crossings.iter().map(|c| c.at.into()), &d.roads).into_iter().map(move |p| p + by)
-            }).filter(|&p| near(p, p, BETWEEN)).collect());
-        }
         for (id, ways) in networks {
             let by = by(id);
             for way in ways.iter().filter(|w| w.class >= Class::Service) {
@@ -192,8 +202,18 @@ impl<'a> Town<'a> {
         town
     }
 
-    /// Left and right of `lane` at `at`, seen along it.
-    fn beside(&self, at: Vec2, along: Vec2, lane: &Lane) -> [Side; 2] {
+    /// The one-way carriageways that can lie beside a place between `low`
+    /// and `high`. Picked once for a whole street: there are thousands.
+    fn carriageways(&self, low: Vec2, high: Vec2) -> Vec<Lane> {
+        const OFF: f32 = 40.;
+        self.lanes.iter().filter(|l| {
+            l.oneway && l.class != Class::Service && l.a.min(l.b).cmple(high + OFF).all() && l.a.max(l.b).cmpge(low - OFF).all()
+        }).copied().collect()
+    }
+
+    /// Left and right of `lane` at `at`, seen along it, with the
+    /// [`Self::carriageways`] there.
+    fn beside(&self, at: Vec2, along: Vec2, lane: &Lane, others: &[Lane]) -> [Side; 2] {
         let &Lane { half, class, oneway, structure, .. } = lane;
         if !(Class::Living..Class::Trunk).contains(&class) { return [Side::Never; 2]; }
         // There is no verge up there: what is behind the kerb is for walking.
@@ -209,7 +229,7 @@ impl<'a> Town<'a> {
         };
         if !lots.contains(&true) && !settled() { return [Side::Never; 2]; }
         let barred = [left, -left].map(|out| self.bars.iter().any(|s| s.holds(at + out * (half + VERGE))));
-        let walked = class <= Class::Residential || self.places.as_ref().is_none_or(|places| walked(at, places));
+        let walked = class <= Class::Residential || self.footways.0.as_ref().is_none_or(|places| walked(at, places));
         [0, 1].map(|side| {
             // On both sides the road only crosses it.
             if barred[side] && !barred[1 - side] { return Side::Never; }
@@ -217,11 +237,11 @@ impl<'a> Town<'a> {
             let divided = |l: &Lane| {
                 let (a, b) = (l.a - at, l.b - at);
                 let (from, to) = (a.dot(along), b.dot(along));
-                if !l.oneway || l.class == Class::Service || from.max(to) < 0. || from.min(to) > 0. || (b - a).normalize_or_zero().dot(along).abs() < 0.9 { return false; }
+                if from.max(to) < 0. || from.min(to) > 0. || (b - a).normalize_or_zero().dot(along).abs() < 0.9 { return false; }
                 let gap = a.lerp(b, from / (from - to)).dot(out) - half - l.half;
                 (-half..ISLAND).contains(&gap)
             };
-            if oneway && self.lanes.iter().any(divided) { return Side::Never; }
+            if oneway && others.iter().any(divided) { return Side::Never; }
             match lots[side] {
                 _ if walked => Side::Town,
                 true if class > Class::Tertiary => Side::Town,
@@ -257,7 +277,7 @@ impl<'a> Town<'a> {
             let run = ab.normalize_or_zero();
             (off < OFF && run.dot(along).abs() > 0.8).then(|| (off + 12. * run.perp_dot(along).abs(), foot, run * run.dot(along).signum(), l))
         }).min_by(|a, b| a.0.total_cmp(&b.0));
-        lane.map_or([Side::Never; 2], |(_, foot, run, l)| self.beside(foot, run, l))
+        lane.map_or([Side::Never; 2], |(_, foot, run, l)| self.beside(foot, run, l, &self.carriageways(foot, foot)))
     }
 }
 
@@ -279,12 +299,12 @@ pub struct Beside {
 impl Town<'_> {
     /// The pieces of `way` that meet the grid about the origin, by the map
     /// alone. `place` moves the way there. Returns the places looked up.
-    pub fn pieces(&self, way: &Way, place: impl Fn(Vec2) -> Vec2, out: &mut Vec<Piece>) -> usize {
+    pub fn pieces(&self, grid: Grid, way: &Way, place: impl Fn(Vec2) -> Vec2, out: &mut Vec<Piece>) -> usize {
         let line: Vec<Vec2> = way.line.iter().map(|&p| place(p)).collect();
         let mut long = vec![0_f32];
         for w in line.windows(2) { long.push(long[long.len() - 1] + w[0].distance(w[1])); }
         let segment = |a: Vec2, b: Vec2| Segment { a, b, half: way.half, ends: [false; 2], structure: way.structure, class: way.class };
-        let drawn = |i: usize| segment(line[i], line[i + 1]).on_grid();
+        let drawn = |i: usize| segment(line[i], line[i + 1]).on_grid(grid);
         let Some(first) = (0..line.len().saturating_sub(1)).find(|&i| drawn(i)) else { return 0 };
         let last = (first..line.len() - 1).rfind(|&i| drawn(i)).unwrap_or(first);
         let (from, to) = (long[first] - REACH, long[last + 1] + REACH);
@@ -292,7 +312,7 @@ impl Town<'_> {
         let mut places = vec![];
         for i in (0..line.len() - 1).filter(|&i| long[i + 1] >= from && long[i] <= to) {
             let (a, b) = (line[i], line[i + 1]);
-            let steps = ((long[i + 1] - long[i]) / PITCH).ceil().max(1.) as usize;
+            let steps = ((long[i + 1] - long[i]) / grid.pitch).ceil().max(1.) as usize;
             let along = (b - a).normalize_or_zero();
             let end = usize::from(i + 2 == line.len() || long[i + 1] > to);
             places.extend((0..steps + end).map(|k| {
@@ -302,13 +322,15 @@ impl Town<'_> {
         }
         if places.len() < 2 { return 0; }
         let lane = Lane::of(way, line[first], line[first + 1]);
-        let told: Vec<[Side; 2]> = places.iter().map(|&(_, p, along)| self.beside(p, along, &lane)).collect();
+        let (low, high) = places.iter().fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+        let others = if way.oneway { self.carriageways(low, high) } else { vec![] };
+        let told: Vec<[Side; 2]> = places.iter().map(|&(_, p, along)| self.beside(p, along, &lane, &others)).collect();
         let widths = [0, 1].map(|side| sidewalk(&places.iter().zip(&told).map(|(p, t)| Station { at: p.0, side: t[side], lined: 0.5 }).collect::<Vec<_>>()));
         let first = out.len();
         for i in 1..places.len() {
             let road = segment(places[i - 1].1, places[i].1);
             let sides = [0, 1].map(|s| Beside { width: [widths[s][i - 1], widths[s][i]], never: told[i - 1][s] == Side::Never && told[i][s] == Side::Never });
-            if !road.on_grid() { continue; }
+            if !road.on_grid(grid) { continue; }
             // An even stretch of a straight line is one piece.
             let even = sides.iter().all(|s| s.width[0] == s.width[1]);
             match out[first..].last_mut() {
@@ -339,10 +361,11 @@ fn places(crossings: impl Iterator<Item = Vec2>, roads: &[Road]) -> Vec<Vec2> {
 /// Whether people walk at `p`: near one of `places`, or on the way from one
 /// to another, bends included.
 fn walked(p: Vec2, places: &[Vec2]) -> bool {
+    // Settles most streets in town, without an angle for every place.
+    if places.iter().any(|q| q.distance_squared(p) < WALKED * WALKED) { return true; }
     let mut around = [f32::INFINITY; 12];
     for d in places.iter().map(|q| *q - p) {
         let far = d.length_squared();
-        if far < WALKED * WALKED { return true; }
         if far < BETWEEN * BETWEEN {
             let k = (d.to_angle().rem_euclid(std::f32::consts::TAU) * (12. / std::f32::consts::TAU)) as usize % 12;
             around[k] = around[k].min(far.sqrt());
@@ -430,7 +453,8 @@ mod tests {
         let details = Details { roads: roads.to_vec(), crossings: crossings.iter().map(|&at| Crossing { at, zebra: true, yellow: true, signals: false }).collect(), ..Default::default() };
         let nearby = Nearby { tiles: vec![(TILE, Rc::new(details))], ..Default::default() };
         let network = build(roads, &[]);
-        let town = Town::new(TILE.center(), 600., std::iter::once(plan), &nearby, std::iter::once((TILE, &network.ways[..])));
+        let footways = Footways::new(TILE.center(), 600., &nearby);
+        let town = Town::new(TILE.center(), 600., std::iter::once(plan), &nearby, &footways, std::iter::once((TILE, &network.ways[..])));
         roads.iter().map(|r| town.driven((Vec2::from(r.line[0]) + Vec2::from(r.line[1])) * 0.5, Vec2::X)).collect()
     }
 
@@ -460,7 +484,7 @@ mod tests {
         let land = plan(&[], &[(Surface::Residential, [-150., -60., 130., 60.]), (Surface::Railway, [-60., 5., 0., 60.])]);
         let details = Nearby::default();
         let network = build(&[road(Class::Secondary, false, &[[-900., 0.], [900., 0.]])], &[]);
-        let town = Town::new(TILE.center(), 600., std::iter::once(&land), &details, std::iter::once((TILE, &network.ways[..])));
+        let town = Town::new(TILE.center(), 600., std::iter::once(&land), &details, &Footways(None), std::iter::once((TILE, &network.ways[..])));
         // Three metres beside the mapped line, and a wall on the right.
         let ask = |stretch| town.along(stretch, |at| (Vec2::new(at, 3.), Vec2::X), |at| [0.5, if (20. ..70.).contains(&at) { 0. } else { 0.5 }]);
         let whole = ask(-300. ..300.);

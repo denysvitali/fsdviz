@@ -61,7 +61,7 @@ pub const FADE: [f64; 2] = [0.5, 0.9];
 /// Path points sent to the shader (aerial.wgsl `Aerial.points`).
 pub const MAX_POINTS: usize = 48;
 /// The path reaches this far behind and ahead of the car.
-const PATH: f64 = 220.0;
+pub const PATH: f64 = 220.0;
 /// Paved either side of the path while manoeuvring, metres.
 const PAD: f64 = 2.8;
 /// Pose samples walked from the car each way (50 Hz × 80 s).
@@ -333,8 +333,13 @@ impl RoadMask {
 
     /// The driven path is also useful for bridge crossings without lane data.
     pub fn route(log: &Log, poses: Poses<'_>, pose: &PoseSample, time: f64) -> Vec<[f32; 2]> {
-        let mut ahead = with_poses!(poses, route => path(route, pose, time, 1));
-        let behind = with_poses!(poses, route => path(route, pose, time, -1));
+        Self::route_within(PATH, log, poses, pose, time)
+    }
+
+    /// Up to `reach` metres each way.
+    pub fn route_within(reach: f64, log: &Log, poses: Poses<'_>, pose: &PoseSample, time: f64) -> Vec<[f32; 2]> {
+        let mut ahead = with_poses!(poses, route => path(route, pose, time, 1, reach));
+        let behind = with_poses!(poses, route => path(route, pose, time, -1, reach));
         // Live has no future poses: the ego lane shows the road ahead.
         if ahead.last().is_none_or(|p| -p[1] < 40.0) && manoeuvring(log, time) < 0.5 {
             let lane = with_poses!(poses, route => ego_lane(log, route, pose, time));
@@ -356,9 +361,9 @@ impl RoadMask {
     }
 }
 
-/// Scene-frame (x, z) of poses from the car's run within [`PATH`]
+/// Scene-frame (x, z) of poses from the car's run within `reach`
 /// metres, walking `dir` (+1 ahead, −1 behind), nearest first.
-fn path<P: Pose>(route: &[P], pose: &PoseSample, time: f64, dir: i64) -> Vec<[f32; 2]> {
+fn path<P: Pose>(route: &[P], pose: &PoseSample, time: f64, dir: i64, reach: f64) -> Vec<[f32; 2]> {
     let Some(i) = route_index(route, time) else { return vec![] };
     let (s, c) = pose.heading.sin_cos();
     let mut out = vec![];
@@ -367,7 +372,7 @@ fn path<P: Pose>(route: &[P], pose: &PoseSample, time: f64, dir: i64) -> Vec<[f3
         let Some(p) = usize::try_from(j).ok().and_then(|j| route.get(j)) else { break };
         // A gap starts a new run: it ends the path either way.
         let next_gap = if dir > 0 { p.gap() } else { route.get(j as usize + 1).is_some_and(|q| q.gap()) && j as usize != i };
-        if next_gap || (p.meters() - pose.meters).abs() > PATH {
+        if next_gap || (p.meters() - pose.meters).abs() > reach {
             break;
         }
         let (e, n) = (p.east() - pose.east, p.north() - pose.north);
@@ -922,8 +927,8 @@ mod tests {
         // No lane or speed evidence: leave parking areas alone.
         let mask = RoadMask::at(&log, Poses::Gps(&[]), &car, car.time);
         assert!(mask.points.is_empty() && mask.beyond(0.0, 0.0) == f64::INFINITY);
-        let path_ahead = path(&poses, &car, car.time, 1);
-        let path_behind = path(&poses, &car, car.time, -1);
+        let path_ahead = path(&poses, &car, car.time, 1, PATH);
+        let path_behind = path(&poses, &car, car.time, -1, PATH);
         assert!(path_ahead.iter().all(|p| p[0].abs() < 1e-3 && p[1] < 0.0));
         assert!(path_behind.iter().all(|p| p[1] >= 0.0));
         assert!(-path_ahead.last().unwrap()[1] <= PATH as f32 + 0.5 && -path_ahead.last().unwrap()[1] > 200.0);

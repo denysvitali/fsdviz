@@ -102,10 +102,10 @@ impl Loader {
     pub fn update(&mut self, (lat, lon): (f64, f64), out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
         let want = wanted(lat, lon, REACH + DRIFT);
         let keep = wanted(lat, lon, REACH + DRIFT + KEEP);
-        let mut changed = false;
+        let (mut changed, mut fresh) = (false, false);
         self.slots.retain(|s| {
             let kept = keep.contains(&(s.theme, s.id));
-            changed |= !kept && matches!(s.data, Data::Ready(..));
+            fresh |= !kept && matches!(s.data, Data::Ready(..));
             kept
         });
         for &(theme, id) in &want {
@@ -146,6 +146,7 @@ impl Loader {
         for s in &mut self.slots {
             if let Data::Ready(all, near) = &mut s.data {
                 if moved || near.is_none() {
+                    fresh |= near.is_none();
                     *near = Some(Rc::new(cut(all, s.id, (lat, lon))));
                     changed = true;
                 }
@@ -154,7 +155,8 @@ impl Loader {
         out.pending = self.slots.iter().any(|s| {
             matches!(s.data, Data::Waiting | Data::Decoding(_)) && s.id == TileId::containing(lat, lon, s.theme.zoom())
         });
-        if changed || out.tiles.is_empty() { self.publish(out); }
+        out.content += u64::from(fresh);
+        if changed || fresh || out.tiles.is_empty() { self.publish(out); }
         busy
     }
 

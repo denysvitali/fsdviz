@@ -3,7 +3,7 @@
 //! holds how built up the neighbourhood is. `kinds` weighs the materials.
 use super::raster::{self, Segment};
 use super::walks::Piece;
-use super::{Class, Vec2, MAX_WORK, RIM, SPAN, STEP};
+use super::{Class, Grid, Vec2, MAX_WORK, RIM};
 use crate::scenery::mvt::ground::{Areas, Patch, Surface};
 use std::ops::Range;
 
@@ -106,8 +106,8 @@ fn ease(low: f32, high: f32, v: f32) -> f32 {
 pub(super) const BLOCK: usize = 4;
 const BLOCKS: usize = SIZE / BLOCK;
 
-/// Forecourts are this near a building, in blocks.
-const HOME: usize = 20;
+/// Forecourts are this near a building, metres.
+const HOME: f32 = 60.;
 
 /// The highest level within `reach` blocks. Growing steps cover that without
 /// a gap, as long as none is longer than what is already covered.
@@ -153,10 +153,10 @@ fn means(fine: &[u8]) -> Vec<u8> {
 }
 
 /// Block means softened over about 30 m.
-fn neighbourhood(fine: &[u8]) -> Vec<u8> {
+fn neighbourhood(grid: Grid, fine: &[u8]) -> Vec<u8> {
     let mut mean = means(fine);
     for _ in 0..4 {
-        box_blur(&mut mean, BLOCKS, 4);
+        box_blur(&mut mean, BLOCKS, grid.in_blocks(11.));
     }
     mean
 }
@@ -174,7 +174,7 @@ const _: () = assert!(SIZE == super::SIZE);
 impl Land {
     /// A local street centreline can stop in an open forecourt. Its rounded
     /// raster cap is no evidence of a raised sidewalk across the entrance.
-    pub(super) fn street_ends(&mut self, segments: &[Segment], roads: &[u8], work: &mut usize) {
+    pub(super) fn street_ends(&mut self, grid: Grid, segments: &[Segment], roads: &[u8], work: &mut usize) {
         for s in segments {
             if s.structure || s.class > Class::Unclassified || !s.ends.contains(&true) { continue; }
             for (end, a, b) in [(s.ends[0], s.a, s.b), (s.ends[1], s.b, s.a)] {
@@ -182,11 +182,11 @@ impl Land {
                 let Some(dir) = (a - b).try_normalize() else { continue };
                 // Probe just beyond the blunt cap (half / 1.6). A split
                 // way, tile seam or junction still has road there.
-                let probe = (a + dir * (0.85 * s.half)) / STEP + Vec2::splat(SIZE as f32 * 0.5);
+                let probe = grid.place(a + dir * (0.85 * s.half));
                 if !probe.cmpge(Vec2::ZERO).all() || !probe.cmplt(Vec2::splat(SIZE as f32)).all() { continue; }
                 if roads[probe.y as usize * SIZE + probe.x as usize] >= 128 { continue; }
                 let apron = Segment { a, b: a + dir * s.half, ends: [false; 2], ..*s };
-                raster::visit(&apron, work, |i, near| {
+                raster::visit(grid, &apron, work, |i, near| {
                     let town = ease(0.32, 0.52, f32::from(self.cover[i][3]) / 255.);
                     let weight = town * (1. - ease(2.1, 4., near.d));
                     if weight > 0. {
@@ -203,9 +203,9 @@ impl Land {
     /// sidewalk, however dense the town. `roads` is the distance to any
     /// road: a street beside the highway keeps its own. The trace that
     /// forecourts need stays.
-    pub(super) fn open_highways(&mut self, highways: &[Segment], roads: &[u8], work: &mut usize) {
+    pub(super) fn open_highways(&mut self, grid: Grid, highways: &[Segment], roads: &[u8], work: &mut usize) {
         for s in highways {
-            raster::visit(s, work, |i, near| {
+            raster::visit(grid, s, work, |i, near| {
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
                 if near.d <= nearest + 0.5 || nearest > RIM - 0.1 {
                     self.cover[i][3] = self.cover[i][3].min(1);
@@ -216,6 +216,7 @@ impl Land {
 }
 
 pub(super) struct Painter {
+    grid: Grid,
     pub land: Land,
     roofs: Vec<u8>,
     zones: Vec<u8>,
@@ -234,14 +235,14 @@ const MAX_CROSSINGS: usize = 2 * SIZE * SIZE;
 /// Zones and roofs first, then [`Painter::settle`], then the cover.
 impl Painter {
     /// Reuses the buffers of `land`.
-    pub fn new(mut land: Land) -> Self {
+    pub fn new(grid: Grid, mut land: Land) -> Self {
         let [r, g, b] = MEADOW;
         for (pixels, value) in [(&mut land.cover, [r, g, b, 0]), (&mut land.kinds, GREEN)] {
             pixels.clear();
             pixels.resize(SIZE * SIZE, value);
         }
         Self {
-            land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
+            grid, land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
             rows: vec![vec![]; ROWS], crossings: MAX_CROSSINGS, work: MAX_WORK,
         }
     }
@@ -260,7 +261,7 @@ impl Painter {
     pub fn aisles(&mut self, segments: &[Segment], roads: &[u8], work: &mut usize) {
         let commercial = (Surface::Commercial.zone().unwrap() * 255.) as u8;
         for s in segments.iter().filter(|s| s.class == Class::Service && !s.structure) {
-            raster::visit(s, work, |i, near| {
+            raster::visit(self.grid, s, work, |i, near| {
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
                 if nearest < RIM && near.d > nearest + 0.5 { return; }
                 let kind = &mut self.land.kinds[i];
@@ -285,13 +286,14 @@ impl Painter {
         for cover in &mut self.land.cover[rows.start * SIZE..rows.end * SIZE] {
             cover[3] = cover[3].min(EDGED);
         }
+        let grid = self.grid;
         // One street's sidewalk goes on across the mouth of the next.
         for laid in [false, true] {
             for Piece { road, sides } in pieces.iter().filter(|p| p.sides.iter().any(|s| if laid { s.width != [0.; 2] } else { s.never })) {
                 let along = road.b - road.a;
                 let long = along.length_squared().max(1e-6);
-                raster::visit_rows(road, rows.clone(), work, |i, near| {
-                    let p = Vec2::new((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5) * STEP - SPAN * 0.5 - road.a;
+                raster::visit_rows(grid, road, rows.clone(), work, |i, near| {
+                    let p = Vec2::new((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5) * grid.step - grid.span() * 0.5 - road.a;
                     let t = p.dot(along) / long;
                     // Wide streets go on well past the mapped edge. In a corner
                     // the rounded kerb is nearer than either street's own.
@@ -329,6 +331,11 @@ impl Painter {
         }
     }
 
+    /// How much was traced so far, in scanlines crossed.
+    pub fn traced(&self) -> usize {
+        MAX_CROSSINGS - self.crossings
+    }
+
     pub fn roof(&mut self, points: &[[f32; 2]], rings: &[Range<usize>], project: impl Fn(Vec2) -> Vec2) {
         self.trace(points, rings, &project, Brush::Roof);
     }
@@ -343,11 +350,12 @@ impl Painter {
 
     pub fn soften(&mut self) {
         (self.crossings, self.work) = (MAX_CROSSINGS, MAX_WORK);
-        self.blocks = [neighbourhood(&self.roofs), neighbourhood(&self.zones)];
+        self.blocks = [&self.roofs, &self.zones].map(|field| neighbourhood(self.grid, field));
         self.least = means(&self.roofs);
-        spread(&mut self.least, HOME);
-        for _ in 0..4 {
-            box_blur(&mut self.roofs, SIZE, 2);
+        spread(&mut self.least, self.grid.in_blocks(HOME));
+        // About 3 m each way, or the least a coarser grid can do.
+        for _ in 0..if self.grid.step < 1. { 4 } else { 2 } {
+            box_blur(&mut self.roofs, SIZE, (1.5 / self.grid.step).round().max(1.) as usize);
         }
     }
 
@@ -378,7 +386,10 @@ impl Painter {
                 // Gardens fill a suburb. Commercial blocks and old towns are
                 // paved from wall to wall.
                 let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * (zone - 0.45).max(0.));
-                if lot > 0. {
+                if lot >= 1. {
+                    cover[..3].copy_from_slice(&LOT);
+                    *kinds = PAVED;
+                } else if lot > 0. {
                     let alpha = (lot * 256.) as u16;
                     blend(&mut cover[..3], &LOT, alpha);
                     blend(kinds, &PAVED, alpha);
@@ -469,6 +480,7 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::layers::street_map::{NEAR, STEP};
 
     fn square(low: f32, high: f32) -> Vec<[f32; 2]> {
         vec![[low, low], [high, low], [high, high], [low, high]]
@@ -482,7 +494,7 @@ mod tests {
     #[test]
     fn diagonal_and_flat_borders_have_fractional_coverage() {
         let areas = areas(vec![[0., 0.25], [4., 0.25], [0., 4.25]], Surface::Water);
-        let mut painter = Painter::new(Land::default());
+        let mut painter = Painter::new(NEAR, Land::default());
         painter.cover(&areas, |p| p);
         let land = painter.land;
         let water = |i: usize| land.kinds[i][3];
@@ -503,11 +515,11 @@ mod tests {
         let mut points = square(-3., 9.);
         points.extend(square(3., 6.));
         let areas = areas(points, Surface::Water);
-        let mut painter = Painter::new(Land::default());
+        let mut painter = Painter::new(NEAR, Land::default());
         painter.cover(&areas, |p| p);
         let land = painter.land;
         assert_eq!([0, 4 * SIZE + 5, 4 * SIZE + 6, 9].map(|i| land.kinds[i]), [WET, GREEN, WET, GREEN]);
-        let mut limited = Painter::new(land);
+        let mut limited = Painter::new(NEAR, land);
         limited.crossings = 1;
         limited.cover(&areas, |p| p);
         assert!(limited.land.kinds.iter().all(|&k| k == GREEN));
@@ -516,7 +528,7 @@ mod tests {
     #[test]
     fn farms_keep_their_meadow_and_town_blocks_are_paved() {
         let paint = |step: usize, zone: Option<Surface>| {
-            let mut painter = Painter::new(Land::default());
+            let mut painter = Painter::new(NEAR, Land::default());
             if let Some(zone) = zone {
                 painter.zones(&areas(square(0., SIZE as f32), zone), |p| p);
             }
@@ -545,7 +557,7 @@ mod tests {
 
     #[test]
     fn a_lone_house_leaves_a_trace_of_town_without_paving() {
-        let mut painter = Painter::new(Land::default());
+        let mut painter = Painter::new(NEAR, Land::default());
         let (a, b) = (SIZE as f32 / 2., SIZE as f32 / 2. + 14.);
         painter.roof(&[[a, a], [b, a], [b, b], [a, b]], std::slice::from_ref(&(0..4)), |p| p);
         painter.settle();
@@ -563,7 +575,7 @@ mod tests {
         let mut roads = vec![0; SIZE * SIZE];
         raster::draw(&segments, &mut roads, &mut { MAX_WORK });
         let at = |row| (SIZE / 2 + row) * SIZE + SIZE / 2;
-        let mut painter = Painter::new(Land::default());
+        let mut painter = Painter::new(NEAR, Land::default());
         painter.land.kinds.fill(PAVED);
         painter.land.kinds[at(4)] = GREEN;
         painter.aisles(&segments, &roads, &mut { MAX_WORK });
@@ -587,7 +599,7 @@ mod tests {
             let mut land = Land { cover: vec![[0, 0, 0, town]; SIZE * SIZE], kinds: vec![GREEN; SIZE * SIZE] };
             let mut roads = vec![0; SIZE * SIZE];
             raster::draw(segments, &mut roads, &mut { MAX_WORK });
-            land.street_ends(segments, &roads, &mut { MAX_WORK });
+            land.street_ends(NEAR, segments, &roads, &mut { MAX_WORK });
             let at = |x: isize, y: usize| land.kinds[(SIZE / 2 + y) * SIZE + (SIZE as isize / 2 + x) as usize];
             [at(4, 0), at(0, 5), at(-20, 5)]
         };
@@ -607,14 +619,14 @@ mod tests {
         let (motorway, street) = (road(0., 5.6), road(16., 3.));
         let mut roads = vec![0; SIZE * SIZE];
         raster::draw(&[motorway, street], &mut roads, &mut { MAX_WORK });
-        land.open_highways(&[motorway], &roads, &mut { MAX_WORK });
+        land.open_highways(NEAR, &[motorway], &roads, &mut { MAX_WORK });
         let town = |y: f32| land.cover[((y / 0.75) as usize + SIZE / 2) * SIZE + SIZE / 2][3];
         assert_eq!([0., 6.5, 8., 12., 16., 20.].map(town), [1, 1, 1, 255, 255, 255]);
     }
 
     #[test]
     fn a_level_spreads_as_far_as_asked_and_no_further() {
-        for reach in [1, 4, 10, HOME] {
+        for reach in [1, 4, 10, 20] {
             let mut field = vec![0; BLOCKS * BLOCKS];
             (field[60 * BLOCKS + 50], field[3]) = (9, 7);
             spread(&mut field, reach);
@@ -641,7 +653,7 @@ mod tests {
         ];
         let mut roads = vec![0; SIZE * SIZE];
         raster::draw(&pieces.map(|p| p.road), &mut roads, &mut { MAX_WORK });
-        let mut painter = Painter::new(Land { cover: vec![], kinds: vec![] });
+        let mut painter = Painter::new(NEAR, Land { cover: vec![], kinds: vec![] });
         painter.land.cover.fill([0, 0, 0, 200]);
         for rows in [0..200, 200..SIZE] { painter.sidewalks(rows, &pieces, &roads, &mut { MAX_WORK }); }
         let at = |x: f32, y: f32| painter.land.cover[((y / STEP) as isize + SIZE as isize / 2) as usize * SIZE + ((x / STEP) as isize + SIZE as isize / 2) as usize][3];
