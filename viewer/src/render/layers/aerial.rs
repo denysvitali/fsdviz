@@ -143,7 +143,8 @@ pub fn plan(lat: f64, lon: f64, radius: f64, max_zoom: u8, google: Google, view:
         let t = leaves[i].0;
         let (x, y, z) = (t.x * 2, t.y * 2, t.z + 1);
         let kids: Vec<_> = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| entry(TileId { z, x: x + dx, y: y + dy })).into_iter().filter(|e| e.1 <= radius).collect();
-        if imagery_source(kids[0].0, google).max_zoom() < z || leaves.len() - 1 + kids.len() > max_leaves {
+        // No kids: rounding put all of them just past the radius.
+        if kids.first().is_none_or(|k| imagery_source(k.0, google).max_zoom() < z) || leaves.len() - 1 + kids.len() > max_leaves {
             leaves[i].2 = 0.0;
             continue;
         }
@@ -754,6 +755,20 @@ mod tests {
 
     fn disjoint(p: &Plan) -> bool {
         p.leaves.iter().enumerate().all(|(i, a)| p.leaves[i + 1..].iter().all(|b| a != b && a.ancestor(a.z.min(b.z)) != b.ancestor(a.z.min(b.z))))
+    }
+
+    #[test]
+    fn a_tile_right_at_the_radius_has_no_nearer_children() {
+        // Rounding can place all four children just past a radius that
+        // still reaches their parent.
+        let view = View { height: 2.0, offset: 0.0, per_metre: 0.0001 };
+        for i in 0..4000 {
+            let (lat, lon) = (ZURICH.0 + f64::from(i) * 2.4e-7, ZURICH.1 + f64::from(i) * 3.7e-7);
+            for base in crate::scenery::tile::around(lat, lon, REACH, BASE_ZOOM, 16) {
+                let radius = distance(lat, lon, base);
+                plan(lat, lon, radius, MAX_ZOOM, Google::Off, view, MAX_LEAVES);
+            }
+        }
     }
 
     #[test]
