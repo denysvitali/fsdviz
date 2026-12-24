@@ -191,10 +191,14 @@ impl Job {
             let Some(lines) = &band.laid else { continue };
             if let Some(court) = &lines.court { court.stamp(&self.tile.origin, &mut pixels); }
             let r = crate::analysis::pose::relative(Some(&band.origin), Some(&self.tile.origin));
+            let mut last: Option<[[f64; 2]; 2]> = None;
             for line in &lines.strokes {
                 if line.alpha[0].max(line.alpha[1]) < 0.5 { continue; }
-                let [a, b] = [line.a, line.b].map(|p| super::moved(&r, p));
-                protect(&mut pixels, a, b, 0.7);
+                let dash = [line.a, line.b].map(|p| super::moved(&r, p));
+                // The road goes on between two dashes of a line.
+                let from = last.filter(|last| follows(*last, dash)).map_or(dash[0], |last| last[1]);
+                protect(&mut pixels, from, dash[1], 0.7);
+                last = Some(dash);
             }
             for bar in &lines.stripes {
                 let [_, _, a, b] = bar.corners().map(|p| super::moved(&r, p));
@@ -207,6 +211,20 @@ impl Job {
         }
         (self.tile.pixels, self.tile.stood) = (Rc::new(pixels), Rc::new(stood));
     }
+}
+
+/// Whether `b` is the next dash of the same line. A bend turns little from
+/// one to the next.
+fn follows(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> bool {
+    const GAP: f64 = 13.;
+    let along = |p: [f64; 2], q: [f64; 2]| {
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let length = d[0].hypot(d[1]);
+        (d.map(|v| v / length.max(1e-9)), length)
+    };
+    let ((u, _), (v, gap), (w, _)) = (along(a[0], a[1]), along(a[1], b[0]), along(b[0], b[1]));
+    let cos = |a: [f64; 2], b: [f64; 2]| a[0] * b[0] + a[1] * b[1];
+    gap < 0.05 || gap < GAP && cos(u, v) > 0.9 && cos(v, w) > 0.9
 }
 
 /// Blue is a local distance to paint or a parked vehicle. Zero elsewhere, so real
@@ -226,6 +244,14 @@ fn protect(pixels: &mut [u8], a: [f64; 2], b: [f64; 2], radius: f64) {
             }
         }
     }
+}
+
+#[test]
+fn a_line_goes_on_to_its_next_dash_but_not_to_another_line() {
+    let dash = |x: f64, z: f64| [[x, z], [x, z - 3.]];
+    assert!(follows(dash(4., 0.), dash(4., -9.)) && follows(dash(4., 0.), [[4.4, -9.], [5.2, -12.]]));
+    // The next one over, one far ahead, and back to the start of the next line.
+    assert!(!follows(dash(4., 0.), dash(7.5, -9.)) && !follows(dash(4., 0.), dash(4., -20.)) && !follows(dash(4., -60.), dash(4., -50.)));
 }
 
 #[test]
