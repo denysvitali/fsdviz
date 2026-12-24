@@ -255,6 +255,11 @@ pub struct Roadside {
     since: f64,
 }
 
+#[cfg(test)]
+pub(crate) fn test_roadside(origin: PoseSample, outline: Outline) -> Roadside {
+    Roadside { origin, outline, since: 0. }
+}
+
 struct Stretch {
     number: i64,
     evidence: Evidence,

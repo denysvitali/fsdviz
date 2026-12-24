@@ -93,6 +93,10 @@ pub struct Lip {
     pub kerb: f32,
     /// How well the edge is known here, 0..1: seen clearly, and with returns.
     pub sure: f32,
+    /// The part of its face's returns at the ceiling, 0..1, by the twelve
+    /// metres to either side. A house goes on far above it, a garden wall
+    /// ends near it.
+    pub tall: f32,
     pub face: Face,
 }
 
@@ -536,7 +540,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
     }
     let refuge = island(&line).is_some_and(|area| (0. ..REFUGE).contains(&area));
     let lip: Vec<_> = kerb.iter().zip(&line).zip(&clear)
-        .map(|((k, p), &([sure], _))| Lip { at: p - centre, height: if sure < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * sure, sure, face: Face::Wall })
+        .map(|((k, p), &([sure], _))| Lip { at: p - centre, height: if sure < 0.5 { 0. } else { k.height }, kerb: if refuge { 1. } else { k.kerb } * sure, sure, ..Default::default() })
         .collect();
 
     // `part` of its returns are in front of it. `loose`: how far it wavers.
@@ -558,7 +562,7 @@ fn fit(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) ->
         rise(&line, &normals(&line, looped), looped, returns).into_iter().enumerate().map(|(i, Rise { height: h, count, .. })| {
             // A fence of posts returns less than the kerb in front of it.
             let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, high, high + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * (1. - step(spread[i].0[0], loose[0], loose[1])) * lip[i].sure;
-            Lip { at: line[i] - centre, height: h * there, kerb: 0., sure: lip[i].sure, face: Face::Wall }
+            Lip { at: line[i] - centre, height: h * there, sure: lip[i].sure, ..Default::default() }
         }).collect()
     };
     // Few returns get past the front row, but an abutment's reach farther in.
@@ -598,7 +602,7 @@ fn bridge(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
         if seen * 3 < (end - first) * 2 { continue; }
         for (k, p) in line.iter_mut().enumerate().take(to).skip(from + 1) {
             let mix = |a: f32, b: f32| a + (b - a) * span(k);
-            *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), kerb: 0., sure: mix(a.sure, b.sure), face: Face::Wall };
+            *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), sure: mix(a.sure, b.sure), ..Default::default() };
         }
     }
 }
@@ -610,18 +614,22 @@ fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
     let looped = closed(&points);
     let centre = SIZE as f32 * CELL * 0.5;
     let seen: Vec<_> = line.iter().zip(normals(&points, looped)).map(|(p, out)| {
-        if p.height <= LOW { return ([0.; 5], 0.); }
-        let mut kinds = [0.; 3];
+        if p.height <= LOW { return ([0.; 6], 0.); }
+        let (mut kinds, mut high) = ([0.; 3], 0.);
         returns.near(p.at + centre, 1.3, |r| {
             let d = r.at - p.at - centre;
-            if r.height > LOW && d.perp_dot(out).abs() < 0.45 && (-0.6..1.2).contains(&d.dot(out)) { kinds[r.kind as usize] += r.weight; }
+            if r.height > LOW && d.perp_dot(out).abs() < 0.45 && (-0.6..1.2).contains(&d.dot(out)) {
+                kinds[r.kind as usize] += r.weight;
+                if r.height > CEILING - 0.02 { high += r.weight; }
+            }
         });
         let [solid, edge, loose] = kinds;
-        ([p.height, if strip(p.at, out) { 1. } else { 0. }, solid, edge, loose], 1.)
+        ([p.height, if strip(p.at, out) { 1. } else { 0. }, solid, edge, loose, high], 1.)
     }).collect();
-    for (p, ([height, strip, solid, edge, loose], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
+    for (p, ([height, strip, solid, edge, loose, high], _)) in line.iter_mut().zip(along(&seen, looped, 24, 0.)) {
         let (low, face) = if strip > 0.5 { (SHRUB, Face::Planting) } else { (RAIL, Face::Rail) };
         let all = solid + edge + loose;
+        p.tall = high / all.max(1e-6);
         p.face = if p.height <= LOW { Face::Wall }
             else if loose > LOOSE * all { Face::Fence }
             else if edge > (1. - OWN) * all { Face::Edge }

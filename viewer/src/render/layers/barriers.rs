@@ -100,14 +100,16 @@ pub struct Built {
     version: u32,
 }
 
-/// The map and the poses mostly agree to within this, metres. A high face
-/// closer to a mapped front, and along it, is that front. So is anything at
-/// its foot. Two or three metres off stand real garden walls.
+/// A house's face lies within this of its mapped front and along it, metres,
+/// or right at its foot.
 const FRONT: f64 = 1.6;
 const FOOT: f64 = 0.7;
-/// From this height a face can be a building's.
-const FRONT_HEIGHT: f32 = 1.2;
-/// And this high an abutment. A guard rail under a bridge stays one.
+/// And is this tall ([`Lip::tall`]). The map can be metres off and put a
+/// house on the wall before it, but what was measured stays. In photos of 18
+/// faces that near a house no wall or fence passed 0.67, nor did 7 of 10
+/// fronts: some get a wall.
+const FRONT_TALL: f32 = 0.7;
+/// An abutment is this high. A guard rail under a bridge stays one.
 const TALL: f32 = 1.3;
 /// No bridge above a road is lower, and no other wall as high.
 pub const SPANS: f32 = 3.;
@@ -186,9 +188,8 @@ impl Built {
         rest
     }
 
-    /// Whether a face of this height at `p` in direction `along` belongs to
-    /// a building.
-    fn claims(&self, p: [f64; 2], along: [f64; 2], height: f32) -> bool {
+    /// Whether a tall face at `p` in direction `along` belongs to a building.
+    fn claims(&self, p: [f64; 2], along: [f64; 2]) -> bool {
         self.outlines.iter().any(|ring| {
             let far = |k: usize| ring.iter().all(|q| q[k] < p[k] - FRONT) || ring.iter().all(|q| q[k] > p[k] + FRONT);
             if far(0) || far(1) { return false; }
@@ -202,7 +203,7 @@ impl Built {
                 let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (length * length)).clamp(0., 1.);
                 let d = (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t);
                 let parallel = (ab[0] * along[0] + ab[1] * along[1]).abs() > 0.9 * length * along[0].hypot(along[1]);
-                near |= d < FOOT || d < FRONT && parallel && height > FRONT_HEIGHT;
+                near |= d < FOOT || d < FRONT && parallel;
             }
             inside || near
         })
@@ -210,9 +211,9 @@ impl Built {
 
     /// Which points of `line` around `origin` are a building's.
     fn taken(&self, line: &[Lip], origin: &PoseSample) -> Vec<bool> {
-        (0..line.len()).map(|i| line[i].height > 0.25 && {
+        (0..line.len()).map(|i| line[i].height > 0.25 && line[i].tall > FRONT_TALL && {
             let (p, along) = heading(line, i, origin);
-            self.claims(p, along, line[i].height)
+            self.claims(p, along)
         }).collect()
     }
 }
@@ -394,18 +395,19 @@ mod gpu {
     use crate::analysis::barriers::memory::{further, Roadside, EASE};
     use crate::analysis::barriers::{barrier_parts, faces, off_tracks, rail_parts, wall_parts, CAP, WALL};
     use crate::analysis::guard_rail::{guard_rail, POST};
+    use crate::analysis::geo::GeoFrame;
     use crate::analysis::pose::{pose_at, relative, with_poses};
+    use crate::analysis::route::local_position;
     use crate::analysis::world::Section;
     use crate::render::frame::{Frame, Toggle};
     use crate::render::layers::greenery::hedges::Strips;
-    use crate::render::layers::street_map::StreetMap;
     use crate::render::layers::traffic_mesh::{set_instances, unit_box};
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::GpuModel;
     use crate::render::quality::{Quality, SceneryDetail};
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::uniforms::Instance;
-    use crate::scenery::details::{Class, Fence};
+    use crate::scenery::{details::{Class, Fence, Nearby}, nudge, snap::Nudge};
     use glam::Vec3Swizzles;
     use std::rc::Rc;
 
@@ -432,7 +434,7 @@ mod gpu {
             let mut walls = lines.clone();
             for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
             let banks = verge::banks(walls.iter().flatten());
-            let onward = onward::onward(&mut walls[0], &of.outline.known, streets.beyond(&of.origin));
+            let onward = onward::onward(&mut walls[0], &of.outline.known, streets(&of.origin));
             let mask = verge::raster(&walls[0], &onward, &of.outline.known);
             Self { of: of.clone(), lines, mask, banks }
         }
@@ -443,22 +445,33 @@ mod gpu {
         }
     }
 
-    /// The mapped kerbs as they are drawn now, if they are.
-    #[derive(Clone, Copy)]
-    struct Streets<'a> {
-        map: &'a StreetMap,
-        pose: &'a PoseSample,
-        rows: Option<[[f32; 4]; 2]>,
+    /// Metres beyond the mapped kerb, if drawn, of a place in the frame of a
+    /// memory's origin.
+    type Streets<'a> = &'a dyn Fn(&PoseSample) -> Box<dyn Fn(Vec2) -> Option<f32> + 'a>;
+
+    /// Counts how often the map moved under the roadside. What is told of a
+    /// recording goes by where its solution puts the map at rest, so it
+    /// doesn't depend on which tile came first. Live, the map drifts.
+    #[derive(Default)]
+    struct Laid {
+        solution: Option<(u64, Nudge)>,
+        geo: Option<GeoFrame>,
+        moves: u32,
     }
 
-    impl<'a> Streets<'a> {
-        /// Metres beyond one of a place in a memory's frame.
-        fn beyond(self, origin: &PoseSample) -> impl Fn(Vec2) -> Option<f32> + 'a {
-            let place = packet_frame(&relative(Some(origin), Some(self.pose)));
-            move |p| {
-                let p = place.transform_point3(Vec3::new(p.x, 0., p.y));
-                self.map.beyond_kerb(self.rows?, [p.x, p.z])
-            }
+    impl Laid {
+        fn follow(&mut self, solution: Option<(u64, Nudge)>, geo: Option<GeoFrame>, pose: &PoseSample) {
+            const DRIFT: f64 = 0.3;
+            let still = |old: &GeoFrame, new: &GeoFrame| [[0., 0.], [60., 0.], [0., 60.]].iter().all(|d| {
+                let [a, b] = [old, new].map(|g| g.ground(pose.east + d[0], pose.north + d[1]));
+                let (e, n) = local_position(a, b);
+                e.hypot(n) < DRIFT
+            });
+            let same = solution == self.solution && match (&self.geo, &geo) {
+                (Some(old), Some(new)) => solution.is_some() || still(old, new),
+                (old, new) => old.is_none() && new.is_none(),
+            };
+            if !same { (self.solution, self.geo, self.moves) = (solution, geo, self.moves + 1); }
         }
     }
 
@@ -500,19 +513,18 @@ mod gpu {
     struct Surroundings {
         near: Mapped,
         /// The tiles they came from and where the car was.
-        of: Option<(u64, [f64; 2])>,
+        of: Option<((u64, u32), [f64; 2])>,
         version: u32,
     }
 
     impl Surroundings {
-        fn follow(&mut self, r: &mut Renderer, f: &Frame, pose: &PoseSample) {
+        fn follow(&mut self, all: &Nearby, geo: &GeoFrame, moves: u32, pose: &PoseSample) {
             const REACH: f64 = 160.;
-            let revision = r.scenery.details.revision;
-            if self.of.is_some_and(|(of, [e, n])| of == revision && (pose.east - e).hypot(pose.north - n) < 0.4 * REACH) { return; }
-            let Some(geo) = r.scenery.geo(&f.log.route, f.poses, Some(pose), f.time) else { return };
+            let of = (all.revision, moves);
+            if self.of.is_some_and(|(old, [e, n])| old == of && (pose.east - e).hypot(pose.north - n) < 0.4 * REACH) { return; }
             let (s, c) = pose.heading.sin_cos();
             let mut near = Mapped::default();
-            for (tile, details) in &r.scenery.details.tiles {
+            for (tile, details) in &all.tiles {
                 let model = geo.enu_to_scene(tile.center());
                 let segments = |line: &[[f32; 2]]| {
                     let line: Vec<_> = line.iter().map(|p| {
@@ -538,7 +550,7 @@ mod gpu {
                 }
             }
             if near != self.near { self.version += 1; }
-            (self.near, self.of) = (near, Some((revision, [pose.east, pose.north])));
+            (self.near, self.of) = (near, Some((of, [pose.east, pose.north])));
         }
     }
 
@@ -549,7 +561,8 @@ mod gpu {
         ground: bool,
         built: u32,
         mapped: u32,
-        streets: u64,
+        /// The drawing, and how often it moved.
+        streets: (u64, u32),
     }
 
     #[derive(Default)]
@@ -557,6 +570,7 @@ mod gpu {
         model: Option<ModelId>,
         instances: Vec<Instance>,
         rails: Option<((Key, bool, bool), Vec<BoxPart>)>,
+        laid: Laid,
         mapped: Surroundings,
         sides: [Option<Side>; 2],
         /// The state `faces` lead to.
@@ -617,13 +631,31 @@ mod gpu {
                 [old, Some((new, u))] => (old, new, u),
                 _ => { self.shown = None; return false }
             };
-            let place = |of: &Roadside| packet_frame(&relative(Some(&of.origin), Some(&pose)));
+            let place = |origin: &PoseSample| packet_frame(&relative(Some(origin), Some(&pose)));
+            let route = &f.log.route;
+            let eased = if ground { r.scenery.geo(route, f.poses, Some(&pose), f.time) } else { None };
+            let scenery = &r.scenery;
+            let rest = |p: &PoseSample| if live || !ground { None } else { scenery.at_rest(route, p) };
+            let at_rest = rest(&pose);
+            let geo = at_rest.or(eased);
+            self.laid.follow(at_rest.map(|_| (scenery.solutions(), nudge())), geo, &pose);
             // Only a bare floor needs its kerbs drawn as well.
-            if ground { self.mapped.follow(r, f, &pose); }
-            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { r.street_map.revision } else { 0 } };
+            if let Some(geo) = &geo { self.mapped.follow(&scenery.details, geo, self.laid.moves, &pose); }
+            let key = Told { low: live && !ground, ground, built: r.built.version, mapped: self.mapped.version, streets: if ground { (r.street_map.revision, self.laid.moves) } else { (0, 0) } };
             let map = Map { built: &r.built, mapped: ground.then_some(&self.mapped.near) };
-            let rows = if ground { r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time).map(|g| r.street_map.placement(&g)) } else { None };
-            let streets = Streets { map: &r.street_map, pose: &pose, rows };
+            let kerbs = &r.street_map;
+            let streets = |origin: &PoseSample| -> Box<dyn Fn(Vec2) -> Option<f32> + '_> {
+                let lie = match rest(origin) {
+                    Some(geo) => Some((Mat4::IDENTITY, kerbs.placement(&geo))),
+                    None => eased.map(|geo| (place(origin), kerbs.placement(&geo))),
+                };
+                Box::new(move |p| {
+                    let (place, rows) = lie?;
+                    let p = place.transform_point3(Vec3::new(p.x, 0., p.y));
+                    kerbs.beyond_kerb(rows, [p.x, p.z])
+                })
+            };
+            let streets: Streets = &streets;
             if let Some((_, k)) = self.shown.as_ref().filter(|(_, k)| *k != key) {
                 self.sides.iter_mut().flatten().for_each(|s| s.retell(map, streets, k.streets != key.streets));
             }
@@ -638,7 +670,7 @@ mod gpu {
                 free = 1 - i;
                 let side = self.sides[i].as_ref().unwrap();
                 if ground && opacity > 0. {
-                    r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(of), opacity });
+                    r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&of.origin), opacity });
                 }
             }
             if !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {
@@ -659,7 +691,7 @@ mod gpu {
                 self.shown = Some((new.clone(), key));
             }
             let u = f64::from(u);
-            let frame = place(&new);
+            let frame = place(&new.origin);
             let scene = |p: &EdgePoint| {
                 let q = frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
                 Vec2::new(q.x, q.z)
@@ -753,6 +785,50 @@ mod gpu {
             }));
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::analysis::barriers::{memory::test_roadside, outline::Outline};
+        use crate::analysis::pose::test_pose;
+
+        /// A paused recording's garden wall 5.5 m to the east and the kerb
+        /// up to it, once each solution has put the map at rest that far off:
+        /// a house right behind the wall and the kerb a metre before it.
+        fn ends(solutions: &[f64]) -> Side {
+            let wall = |north: i32| Lip { height: 1.4, sure: 1., tall: 0.6, at: Vec2::new(5.5, -0.5 * north as f32), ..Default::default() };
+            let kerb = |north: i32| Lip { height: 0.14, kerb: 1., tall: 0., ..wall(north) };
+            let line = (-20..=0).map(kerb).chain((1..=24).map(wall)).collect();
+            let known = vec![0; verge::SIZE * verge::SIZE];
+            let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
+            let of = Rc::new(test_roadside(origin, Outline { lines: vec![line], known, ..Default::default() }));
+            let (mut built, mut laid, mut side) = (Built::default(), Laid::default(), None::<Side>);
+            for (i, &off) in solutions.iter().enumerate() {
+                let (front, before) = (5.6 + off, laid.moves);
+                built.set(vec![vec![[front, 0.], [front + 9., 0.], [front + 9., 12.], [front, 12.]]], vec![]);
+                laid.follow(Some((i as u64, Nudge::default())), None, &origin);
+                let map = Map { built: &built, mapped: Some(&Mapped::default()) };
+                let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
+                match &mut side {
+                    Some(side) => side.retell(map, streets, laid.moves != before),
+                    None => side = Some(Side::new(&of, map, streets)),
+                }
+            }
+            side.unwrap()
+        }
+
+        #[test]
+        fn a_measured_wall_stands_and_its_kerb_goes_on_alike_whatever_order_the_map_arrives_in() {
+            let at_once = ends(&[0.]);
+            assert_eq!(at_once.lines[0][0].iter().filter(|p| p.height > 1.).count(), 24);
+            for solutions in [&[3.3, 0.][..], &[-0.2, 0.], &[-2., 3.3, 0.]] {
+                let side = ends(solutions);
+                assert!(side.lines == at_once.lines && side.mask == at_once.mask, "{solutions:?}");
+            }
+            // The map does count.
+            assert!(ends(&[0., -0.2]).mask != at_once.mask);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -781,7 +857,7 @@ mod tests {
         let mut built = Built::default();
         built.set(vec![vec![[6., -6.], [16., -6.], [16., 6.], [6., 6.]]], vec![]);
         let origin = test_pose(0., 0., 0., std::f64::consts::FRAC_PI_2, false);
-        let wall = |x: f32, height: f32, from: i32, to: i32| (from * 2..=to * 2).map(|y| Lip { at: glam::Vec2::new(x, y as f32 * 0.5), height, kerb: 0., sure: 1., face: Face::Wall }).collect::<Vec<_>>();
+        let wall = |x: f32, height: f32, from: i32, to: i32| (from * 2..=to * 2).map(|y| Lip { at: glam::Vec2::new(x, y as f32 * 0.5), height, sure: 1., tall: if height > 1.5 { 0.9 } else { 0. }, ..Default::default() }).collect::<Vec<_>>();
         let told = |mut line: Vec<Lip>| {
             let taken = built.taken(&line, &origin);
             open(&mut line, &taken);
@@ -796,13 +872,13 @@ mod tests {
         assert!(told(street.clone())[20..].iter().all(|p| p.kerb == 0. && p.sure == 1.));
         street.extend(end(7, 12));
         assert!(told(street).iter().all(|p| p.kerb == 1.));
-        // A low garden wall before it stays, and so does a high one further
-        // off or past the corner of the house.
-        assert_eq!(left(wall(5., 0.8, -6, 6)), 25);
+        // A garden wall before it stays, even where the map puts the house
+        // right on it. So does a tall one further off or past the corner.
+        for x in [5., 5.9, 6.1, 9.] { assert_eq!(left(wall(x, 1.4, -6, 6)), 25); }
         assert_eq!(left(wall(3.5, 2., -6, 6)), 25);
         assert_eq!(left(wall(5.5, 2., -3, 20)), 25);
         // One that runs up to the front ends at its foot.
-        let across = (-20..=12).map(|x| Lip { at: glam::Vec2::new(x as f32 * 0.5, 0.), height: 2., kerb: 0., sure: 1., face: Face::Wall }).collect();
+        let across = (-20..=12).map(|x| Lip { at: glam::Vec2::new(x as f32 * 0.5, 0.), height: 2., sure: 1., tall: 0.9, ..Default::default() }).collect();
         assert_eq!(left(across), 31);
     }
 
