@@ -47,8 +47,6 @@ const FENCE: f32 = 0.4;
 /// Ground overlays float over road paint and parking scans (bay
 /// outlines sit at 10.4 cm), stacked a few mm apart.
 const DECAL: f32 = 0.11;
-/// In ordinary traffic the contour fades out up to here, metres.
-const NEARBY: f64 = 1.5;
 /// Where zone washes start off the body.
 const GAP_BODY: f64 = 0.04;
 /// Where chips float: off the body, above the ground.
@@ -102,8 +100,8 @@ pub struct Moment<'a> {
     /// Show uncertainty during a manoeuvre, never for a pending file read.
     pub status: bool,
     /// Reversing or still correcting after it. In ordinary traffic the
-    /// contour only shows what is close: a white or dashed outline of
-    /// everything around would read as road paint.
+    /// contour stays away: a line around everything, or a scrap of one on
+    /// the sidewalk, reads as road paint. The washes warn without it.
     pub parking: bool,
     /// The live camera sees both bumpers, including the trailing one.
     pub follow: bool,
@@ -185,8 +183,7 @@ impl Overlay {
 
     /// The contour: confirmed pairs get a fence and a line on a casing,
     /// each end tinted by its own clearance; unconfirmed ones grey dashes.
-    /// Unless `parking`, only pairs about to need a warning.
-    pub fn wall(&mut self, fp: &Footprint, contour: Contour, parking: bool) {
+    pub fn wall(&mut self, fp: &Footprint, contour: Contour) {
         let lift = |y: f32| Vec3::Y * (DECAL + y);
         let uv = [[0., 0.], [0., 1.], [1., 0.], [1., 1.]];
         let (mut along, mut last) = (0.0, None);
@@ -197,18 +194,13 @@ impl Overlay {
             let (ga, gb) = (v3(a, 0.0), v3(b, 0.0));
             if confirmed {
                 let (da, db) = (contour.distance(fp, k, a), contour.distance(fp, k + 1, b));
-                let shown = |d: f64| {
-                    let c = ramp(d);
-                    if parking { c } else { c.with_w(c.w * ((NEARBY - d) / (NEARBY - CAUTION)).clamp(0., 1.) as f32) }
-                };
-                let (ca, cb) = (shown(da), shown(db));
-                if ca.w.max(cb.w) <= 0. { last = None; continue; }
+                let (ca, cb) = (ramp(da), ramp(db));
                 let up = Vec3::Y * FENCE;
                 let (fa, fb) = (fence(ca, da), fence(cb, db));
                 self.quad(Style::Fence, [ga, ga + up, gb, gb + up], [fa, fa, fb, fb], uv, 0.);
                 self.casing(ga + lift(0.0), gb + lift(0.0), 0.15, 0.32 * ca.w.min(cb.w));
                 self.line(ga + lift(0.004), gb + lift(0.004), 0.1, 0.04, ca, cb);
-            } else if parking {
+            } else {
                 let grey = linear(MUTED).extend(0.7);
                 self.strip(Style::Dash, ga + lift(0.002), gb + lift(0.002), 0.05, grey, grey, along as f32, 0.5);
             }
@@ -423,8 +415,8 @@ impl Overlay {
         if let Some(arc) = m.arc.filter(|_| full) {
             o.guides(fp, &arc, m.contour.and_then(|c| arc.impact(fp, c)));
         }
-        if let Some(c) = m.contour {
-            o.wall(fp, c, m.parking);
+        if let Some(c) = m.contour.filter(|_| m.parking) {
+            o.wall(fp, c);
         }
         let behind = if m.follow { !reverse } else { reverse };
         match Reading::of(fp, m.contour) {
@@ -796,16 +788,16 @@ mod tests {
         // Returns 60 cm beside the mirrors, then 2 m ahead, and one the car
         // doesn't confirm.
         let ring = [200, 160, 201, 160, 590, -45, 590, -50, -300, 40, -300, 50];
-        let build = |parking| {
-            let contour = Contour { ring: &ring, cm: Some(&[60, 60, 200, 200, -1, -1]) };
-            let mut o = Overlay::default();
-            o.wall(&CAR, contour, parking);
-            o
-        };
+        let build = |parking| Overlay::build(&Moment {
+            fp: CAR, contour: Some(Contour { ring: &ring, cm: Some(&[60, 60, 200, 200, -1, -1]) }),
+            presence: 1., status: false, parking, follow: false, arc: None,
+        });
+        let outline = |o: &Overlay| styles(o).iter().any(|&s| s == Style::Fence as u8 || s == Style::Dash as u8);
         let (driving, parking) = (build(false), build(true));
-        assert!(styles(&parking).contains(&(Style::Dash as u8)) && !styles(&driving).contains(&(Style::Dash as u8)));
-        assert!(!driving.vertices.is_empty() && driving.vertices.len() < parking.vertices.len());
-        assert!(driving.vertices.iter().all(|v| v.position[2] > CAR.front as f32));
+        assert!(outline(&parking) && !outline(&driving));
+        // The wash and its distance still warn.
+        assert!(styles(&driving).contains(&(Style::Gap as u8)));
+        assert_eq!(driving.labels, ["60 cm"]);
     }
 
     #[test]

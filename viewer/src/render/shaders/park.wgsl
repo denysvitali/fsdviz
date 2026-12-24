@@ -7,7 +7,7 @@
 
 struct Park {
     // replay seconds (drives the STOP pulse, so paused frames hold still),
-    // presence (fades everything out between 8 and 32 km/h),
+    // presence (fades everything out between 8 and 12 km/h),
     // 2 / CSS viewport width and height
     clock: vec4f,
 }

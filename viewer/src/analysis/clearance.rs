@@ -15,9 +15,10 @@ use crate::log::model::{Log, Stream};
 pub const CAUTION: f64 = 1.12;
 pub const CLOSE: f64 = 0.64;
 pub const STOP: f64 = 0.3;
-/// Park assist shows fully in Reverse or at or below 8 km/h, and its
-/// contour fades out by 32 km/h (firmware `rb_vel_fade_*_kph`).
-pub const FADE_KMH: [f32; 2] = [8.0, 32.2];
+/// Park assist shows fully in Reverse or at or below 8 km/h, and is gone at
+/// 12. The firmware fades it until 32 (`rb_vel_fade_*_kph`), but without its
+/// distances the orange wash reads as smeared road paint.
+pub const FADE_KMH: [f32; 2] = [8.0, 12.0];
 /// Guideline length along the path.
 pub const GUIDE: f64 = 3.0;
 const GUIDE_STEP: f64 = 0.05;
@@ -251,7 +252,7 @@ impl Reading {
 }
 
 /// How much of park assist shows: 1 in Reverse, slow or of unknown
-/// speed, fading to 0 by 32 km/h. Labels and guidelines need 1.
+/// speed, fading to 0 by 12 km/h. Labels and guidelines need 1.
 pub fn presence(gear: u8, kmh: Option<f32>) -> f32 {
     let [lo, hi] = FADE_KMH;
     match kmh {
@@ -517,8 +518,9 @@ mod tests {
         assert_eq!(presence(ape::REVERSE, Some(20.0)), 1.0);
         assert_eq!(presence(ape::DRIVE, Some(5.0)), 1.0);
         assert_eq!(presence(ape::DRIVE, None), 1.0);
-        assert!((presence(ape::DRIVE, Some(20.1)) - 0.5).abs() < 1e-3);
-        assert_eq!(presence(ape::DRIVE, Some(40.0)), 0.0);
+        assert_eq!(presence(ape::DRIVE, Some(10.0)), 0.5);
+        // Nothing to mistake for road paint at driving speed.
+        assert_eq!(presence(ape::DRIVE, Some(12.1)), 0.0);
         // Recordings report reverse speed as negative.
         assert_eq!(presence(ape::PARK, Some(-3.2)), 1.0);
     }
