@@ -326,6 +326,37 @@ mod tests {
         ($($label:literal: $($file:literal)+;)+) => { [$(($label, concat!($(include_str!(concat!("../shaders/", $file, ".wgsl")), "\n"),+))),+] };
     }
 
+    /// Lines that mix `||` with `&&` outside parentheses. Naga and WebGL take
+    /// them. Chrome's WebGPU rejects the whole shader.
+    fn mixed(src: &str) -> impl Iterator<Item = &str> {
+        let mut seen = vec![[false; 2]];
+        src.lines().filter(move |line| {
+            let code = line.split("//").next().unwrap_or("").as_bytes();
+            let mut bad = false;
+            for (i, c) in code.iter().enumerate() {
+                match c {
+                    b'(' | b'[' => seen.push([false; 2]),
+                    b')' | b']' if seen.len() > 1 => { seen.pop(); }
+                    b',' | b';' | b'{' | b'}' => *seen.last_mut().unwrap() = [false; 2],
+                    b'|' | b'&' if code.get(i + 1) == Some(c) => {
+                        let ops = seen.last_mut().unwrap();
+                        ops[usize::from(*c == b'&')] = true;
+                        bad |= *ops == [true; 2];
+                    }
+                    _ => {}
+                }
+            }
+            bad
+        })
+    }
+
+    #[test]
+    fn mixed_logic_needs_parentheses() {
+        assert_eq!(mixed("if (a || b && c) {").count(), 1);
+        assert_eq!(mixed("let x = a &&\n    b || c;").count(), 1);
+        assert_eq!(mixed("if (a || (b && c)) {\nlet x = f(a || b, c && d); // a || b && c\nlet y = e && g;").count(), 0);
+    }
+
     #[test]
     fn every_layer_shader_validates() {
         let shaders = shaders! {
@@ -344,6 +375,7 @@ mod tests {
             if let Err(e) = checked {
                 broken.push(format!("{label}: {e}"));
             }
+            broken.extend(mixed(&src).map(|line| format!("{label}: WebGPU wants parentheses: {line}")));
         }
         assert!(broken.is_empty(), "{}", broken.join("\n"));
     }
