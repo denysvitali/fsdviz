@@ -97,7 +97,7 @@ pub struct Built {
     outlines: Vec<Vec<[f64; 2]>>,
     soffits: Vec<Soffit>,
     /// Bumps when one arrives, leaves or moves.
-    version: u32,
+    pub(super) version: u32,
 }
 
 /// A house's face lies within this of its mapped front and along it, metres,

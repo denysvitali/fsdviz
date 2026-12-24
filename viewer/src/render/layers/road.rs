@@ -204,6 +204,10 @@ struct Inputs {
     layers: crate::render::frame::Layers,
     quality: Quality,
     landscape: bool,
+    /// The map, the houses, the registration and the hills. The walls and the
+    /// laid road follow them, and they may arrive while paused.
+    around: [u64; 4],
+    hills: [[f32; 4]; 2],
 }
 
 /// Inputs of the camera-dependent work (relief refinement, road view).
@@ -938,7 +942,10 @@ impl SceneLayer for Road {
         let has = |t: Toggle| f.layers.has(t);
         let raw = f.layers.raw_raster();
         let image = f.log.raster.sample(f.time).is_some();
-        let inputs = Inputs { time: f.time, records: f.records, layers: f.layers, quality: f.quality, landscape: env.landscape };
+        let inputs = Inputs {
+            time: f.time, records: f.records, layers: f.layers, quality: f.quality, landscape: env.landscape,
+            around: [r.street_map.revision(), r.built.version.into(), r.scenery.solutions(), r.hillside.steps], hills: r.lift.placement,
+        };
         let mut changed = false;
         if self.inputs != Some(inputs) {
             self.inputs = Some(inputs);
