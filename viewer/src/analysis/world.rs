@@ -573,15 +573,23 @@ fn eligible(t: &crate::log::Track) -> bool {
 }
 
 // Consecutive sections reuse most of the same packets. Velocities, duplicate
-// IDs and queue extents are local to the packet. The pose, lane votes and
+// IDs, lights and queues are local to the packet. The pose, lane votes and
 // every projection are still recomputed from the current prefix.
 struct Observations {
+    lights: bool,
     queue: Option<[f64; 4]>,
     moving: Vec<(usize, f64, bool)>,
 }
 
 impl Observations {
-    fn new(packet: &[crate::log::Track], speed: Option<f64>, yaw: Option<f64>) -> Self {
+    fn new(log: &Log, time: f64, packet: &[crate::log::Track]) -> Self {
+        let speed = log.speed.sample(time).map(|&v| f64::from(v));
+        let yaw = log.motion.sample(time).map(|v| f64::from(v.yaw_rate));
+        // Multiple lanes also occur at lights. A nearby signal and a
+        // slow approach distinguish that case from a motorway queue.
+        let lights = speed.is_some_and(|v| v < 55.) && log.signals.sample(time).is_some_and(|j| {
+            log.signals.items(j).iter().any(|s| (0.0..60.).contains(&s.x) && s.y.abs() < 20.)
+        });
         let queue = speed.filter(|&v| v < 10.).and_then(|_| queue(packet));
         let moving = packet.iter().enumerate().filter_map(|(i, t)| {
             if !eligible(t) { return None; }
@@ -589,7 +597,7 @@ impl Observations {
             let unique = packet.iter().filter(|o| o.id == t.id).nth(1).is_none();
             Some((i, v, unique))
         }).collect();
-        Self { queue, moving }
+        Self { lights, queue, moving }
     }
 }
 
@@ -625,23 +633,24 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
         let Some(p) = pose_at(r, time) else { continue };
         // Most packets of a quiet road have no car to place.
         let table = LazyCell::new(|| transforms(axes, &p));
-        let speed = log.speed.sample(time).map(|&v| f64::from(v));
         let packet = stream.items(i);
         let packet = &packet[..packet.len().min(64)];
-        let observed = cache.entry(i).or_insert_with(|| Observations::new(packet, speed, log.motion.sample(time).map(|v| f64::from(v.yaw_rate))));
+        // Live input may still append speed, yaw or signals at the last timestamp.
+        let pending;
+        let observed: &Observations = if time < log.duration {
+            cache.entry(i).or_insert_with(|| Observations::new(log, time, packet))
+        } else {
+            pending = Observations::new(log, time, packet);
+            &pending
+        };
         let (sin, cos) = p.heading.sin_cos();
-        // Multiple lanes also occur at lights. A nearby signal and a
-        // slow approach distinguish that case from a motorway queue.
-        let lights = speed.is_some_and(|v| v < 55.) && log.signals.sample(time).is_some_and(|j| {
-            log.signals.items(j).iter().any(|s| (0.0..60.).contains(&s.x) && s.y.abs() < 20.)
-        });
         if let Some([back, front, lo, hi]) = observed.queue {
             for ((r, offset), v) in table.iter().zip(&mut *votes) {
                 if r.c < 0.96 || !(back..=front).contains(offset) {
                     continue;
                 }
                 let x = r.dx - offset * r.s;
-                v.signalled += usize::from(lights);
+                v.signalled += usize::from(observed.lights);
                 v.queue.push([x + lo * r.c - 2.0, x + hi * r.c + 2.0]);
             }
         }
@@ -680,7 +689,7 @@ fn traffic<P: Pose>(log: &Log, r: &[P], t0: f64, axes: &[Axes], section: &mut Se
                             // Pave only the strip the vehicle occupied, never
                             // the space between it and the ego carriageway.
                             section.branches.push(path);
-                        } else if lights || !(section.samples[index].motorway || section.samples[index].multilane()) {
+                        } else if observed.lights || !(section.samples[index].motorway || section.samples[index].multilane()) {
                             approaches.push((zone, path));
                         }
                     }
@@ -1084,6 +1093,26 @@ mod tests {
         assert!(s.samples.iter().all(|p| p.lines.is_empty()));
         assert!(s.samples.iter().any(|p| p.driven));
         assert!(log.raster.is_empty() && log.points.packets.is_empty());
+    }
+
+    #[test]
+    fn traffic_accepts_speed_arriving_after_a_packet_at_the_same_time() {
+        let mut log = Log::default();
+        let mut world = World::default();
+        drive(&mut log, 0..3);
+        log.duration = 0.2;
+        log.tracks.stage(test_track(1, 1, 14., 0., 0.)).unwrap();
+        log.tracks.stage(test_track(2, 1, 8., -3.6, 0.)).unwrap();
+        log.tracks.commit(0.2, ());
+        at(&log, &mut world, 2);
+        assert!(world.traffic.is_empty());
+
+        log.speed.push(0.2, 0.);
+        drive(&mut log, 3..5);
+        log.duration = 0.4;
+        let after = at(&log, &mut world, 4);
+        assert!(world.traffic[&0].queue.is_some());
+        assert_eq!(after.samples, at(&log, &mut World::default(), 4).samples);
     }
 
     #[test]
