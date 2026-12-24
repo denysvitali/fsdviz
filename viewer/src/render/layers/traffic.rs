@@ -12,10 +12,11 @@ use crate::analysis::parking_objects;
 use crate::analysis::velocity::WheelTravel;
 use crate::log::model::{Indicator, Track};
 use crate::render::assets::{self, Asset};
+use crate::render::camera::Frustum;
 use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
 use crate::render::glb;
 use crate::render::material::{Alpha, Lamp, MaterialParams};
-use crate::render::model::{GpuModel, Uploader};
+use crate::render::model::{GpuModel, TrafficCopies, Uploader};
 use crate::render::renderer::{ModelId, Renderer};
 use crate::render::uniforms::Instance;
 use glam::{Mat4, Vec2, Vec3};
@@ -33,6 +34,7 @@ struct VehicleModel {
     /// The middle of the model on the ground.
     centre: Vec3,
     size: Vec3,
+    half: Vec3,
 }
 
 #[derive(Default)]
@@ -55,8 +57,9 @@ struct VehiclePool {
     axles: Vec<Vec3>,
     centre: Vec3,
     size: Vec3,
-    /// Full and distant copies of each joint, body first then axles.
-    joints: Vec<[Vec<Instance>; 2]>,
+    half: Vec3,
+    /// Near, distant and shadow copies of each joint, body first then axles.
+    joints: Vec<[Vec<Instance>; 3]>,
 }
 
 struct ProcPool {
@@ -89,7 +92,7 @@ impl Pools {
     }
 
     fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, v: VehicleModel) -> VehiclePool {
-        let VehicleModel { ground, model, axles, centre, size } = v;
+        let VehicleModel { ground, model, axles, centre, size, half } = v;
         VehiclePool {
             ground: Pools::slot(slots, r, ground),
             model: Pools::slot(slots, r, model),
@@ -97,6 +100,7 @@ impl Pools {
             axles,
             centre,
             size,
+            half,
         }
     }
 
@@ -137,7 +141,7 @@ async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
     let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
     let mut model = GpuModel::upload(up, v.data).await?;
     model.bind_joints(v.axles.len() + 1, &v.joints);
-    Ok(VehicleModel { ground, model, axles: v.axles, centre, size: v.size })
+    Ok(VehicleModel { ground, model, axles: v.axles, centre, size: v.size, half: v.half })
 }
 
 async fn pedestrian(up: &Uploader) -> Result<(GpuModel, Vec3), String> {
@@ -323,7 +327,8 @@ impl SceneLayer for Traffic {
         let arrows = f.layers.has(Toggle::TurnArrows);
         let dusk = r.after_dark();
         let projection = r.camera.view_projection();
-        let frustum = crate::render::camera::Frustum::new(projection);
+        let frustum = Frustum::new(projection);
+        let sun = r.sun_frustum();
         // meshoptimizer's absolute error budget in scripts/models.mjs.
         // Use the display size so adaptive resolution cannot toggle the mesh.
         let error = 0.024 * r.css_height() / (2. * (r.camera.lens().fov_y() * 0.5).tan());
@@ -398,11 +403,6 @@ impl SceneLayer for Traffic {
                 let mut footprint = Instance::new(stood(Vec3::new(v.size.x, 1., v.size.z)));
                 footprint.lamps[2] = spill;
                 pools.push(v.ground, footprint);
-                // Keep the wider footprint and any turn arrow. The body
-                // only needs the extra shadow margin for a sun pass.
-                if r.live.is_some_and(|d| d.unshadowed()) && !frustum.visible(centre, size.length() * 0.62) {
-                    continue;
-                }
             }
             // A tailgater's roof would fill the picture. Its footprint stays.
             if !f.live_edge && !inspect && hides_car(t, eye) {
@@ -412,8 +412,14 @@ impl SceneLayer for Traffic {
                 continue;
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_mut()) {
-                let mut body = finish(Instance::new(stood(v.size) * Mat4::from_translation(-v.centre)))
-                    .with_lamps(lit, lights, false);
+                // The footprint, lights and arrows have their own reach.
+                // A car behind us may still cast a shadow into the picture.
+                let base = stood(v.size) * Mat4::from_translation(-v.centre);
+                let middle = v.centre + Vec3::Y * (v.size.y * 0.5);
+                let visible = frustum.intersects(base, middle, v.half);
+                let casts = sun.as_ref().is_some_and(|view| view.intersects(base, middle, v.half));
+                if !visible && !casts { continue; }
+                let mut body = finish(Instance::new(base)).with_lamps(lit, lights, false);
                 if r.live.is_some() && lights {
                     // A dim lens is still visible by reflected light.
                     body.lamps[2] = if r.night {
@@ -425,12 +431,15 @@ impl SceneLayer for Traffic {
                 }
                 let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
                 let far = usize::from(!inspect && error > 0. && nearest > error * (size / v.size).max_element());
-                v.joints[0][far].push(body);
-                let base = Mat4::from_cols_array_2d(&body.model);
+                let push = |joint: &mut [Vec<Instance>; 3], instance: Instance| {
+                    if visible { joint[far].push(instance); }
+                    if casts { joint[2].push(instance); }
+                };
+                push(&mut v.joints[0], body);
                 for (&hub, joint) in v.axles.iter().zip(&mut v.joints[1..]) {
                     let spin = wheel_spin(distance, f64::from(hub.y), f64::from(t.height / v.size.y)) as f32;
                     let roll = Mat4::from_translation(hub) * Mat4::from_rotation_x(spin) * Mat4::from_translation(-hub);
-                    joint[far].push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
+                    push(joint, Instance { model: (base * roll).to_cols_array_2d(), ..body });
                 }
                 continue;
             }
@@ -474,13 +483,13 @@ impl SceneLayer for Traffic {
         }
         for v in pools.vehicles.iter_mut().flatten() {
             let slot = &mut pools.slots[v.model];
-            let count = v.joints[0][0].len() as u32;
-            if r.model(slot.id).near != count {
-                r.model_mut(slot.id).near = count;
+            let near = v.joints[0][0].len() as u32;
+            let split = Some(TrafficCopies { near, visible: near + v.joints[0][1].len() as u32 });
+            if r.model(slot.id).traffic != split {
+                r.model_mut(slot.id).traffic = split;
             }
-            for [near, far] in &mut v.joints {
-                slot.instances.append(near);
-                slot.instances.append(far);
+            for copies in v.joints.iter_mut().flatten() {
+                slot.instances.append(copies);
             }
         }
         for s in &pools.slots {

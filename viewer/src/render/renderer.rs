@@ -2,7 +2,7 @@
 //! materials back to front, into a multisampled (Full) or direct (Fast)
 //! sRGB target. Draws only when something changed (`request_redraw`).
 use glam::Vec3;
-use crate::render::camera::{CameraRig, Lens, Orbit, View};
+use crate::render::camera::{CameraRig, Frustum, Lens, Orbit, View};
 use crate::render::gpu::{Gpu, DEPTH};
 use crate::render::light::Lighting;
 use crate::render::material::{Alpha, Lamp, Role};
@@ -91,6 +91,7 @@ pub struct Target {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Opaque { double: bool },
+    Painted { double: bool },
     Matte { double: bool },
     Shell,
     Sign,
@@ -103,6 +104,7 @@ enum Kind {
 
 struct Pipelines {
     opaque: [wgpu::RenderPipeline; 2],
+    painted: [wgpu::RenderPipeline; 2],
     matte: [wgpu::RenderPipeline; 2],
     blend: [wgpu::RenderPipeline; 2],
     decal: wgpu::RenderPipeline,
@@ -131,7 +133,7 @@ impl Pipelines {
         let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         move |kind: Kind| {
             let (double, blend) = match kind {
-                Kind::Opaque { double } | Kind::Matte { double } => (double, None),
+                Kind::Opaque { double } | Kind::Painted { double } | Kind::Matte { double } => (double, None),
                 Kind::Shell | Kind::Sign | Kind::Mirror => (false, None),
                 Kind::Blend { double } => (double, Some(premultiplied)),
                 Kind::Decal | Kind::Footprint => (true, Some(premultiplied)),
@@ -164,6 +166,7 @@ impl Pipelines {
                     entry_point: Some(match (cache, kind) {
                         (true, Kind::Blend { .. }) => "fs_body_glass",
                         (true, _) => "fs_body",
+                        (false, Kind::Painted { .. }) => "fs_painted",
                         (false, Kind::Mirror) => "fs_mirror",
                         (false, Kind::Decal) => "fs_decal",
                         (false, Kind::Shell) => "fs_shell",
@@ -298,6 +301,7 @@ impl Pipelines {
         Pipelines {
             resolve: screen("resolve", "vs_sky", "fs_resolve",
                 Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), Some(&studio_layout), true),
+            painted: [false, true].map(|double| scene(Kind::Painted { double })),
             opaque: [scene(Kind::Opaque { double: false }), scene(Kind::Opaque { double: true })],
             matte: [scene(Kind::Matte { double: false }), scene(Kind::Matte { double: true })],
             blend: [scene(Kind::Blend { double: false }), scene(Kind::Blend { double: true })],
@@ -316,6 +320,7 @@ impl Pipelines {
 
     fn get(&self, kind: Kind) -> &wgpu::RenderPipeline {
         match kind {
+            Kind::Painted { double } => &self.painted[usize::from(double)],
             Kind::Opaque { double } => &self.opaque[usize::from(double)],
             Kind::Matte { double } => &self.matte[usize::from(double)],
             Kind::Blend { double } => &self.blend[usize::from(double)],
@@ -876,6 +881,26 @@ impl Renderer {
         self.budget
     }
 
+    fn draw_budget(&self) -> Budget {
+        let mut budget = self.budget;
+        if self.parked.is_some() || self.live.is_some_and(LiveDetail::unshadowed) {
+            budget.shadow_map = 0;
+        }
+        budget
+    }
+
+    /// Keep offscreen casters in the same light volume used by the depth
+    /// pass. A compact shadow map changes its viewport, not the projection.
+    pub(super) fn sun_frustum(&self) -> Option<Frustum> {
+        if self.draw_budget().shadow_map == 0 { return None; }
+        let light = match self.recorded {
+            Some(Recorded { day, .. }) => day.lighting,
+            None if self.live.is_some() => Lighting::live(self.night),
+            None => self.lighting,
+        };
+        Some(Frustum::new(light.shadow_matrix()))
+    }
+
     pub fn request_redraw(&mut self) {
         self.dirty = true;
     }
@@ -1085,19 +1110,11 @@ impl Renderer {
 
     fn render(&mut self, present_at: Option<f64>) {
         let present = present_at.is_some();
-        let mut budget = self.budget;
-        let compact = match self.live.map(|d| d.lighting) {
-            Some(LiveLighting::Compact) => true,
-            Some(LiveLighting::Fast | LiveLighting::Unshadowed) => {
-                budget.shadow_map = 0;
-                false
-            }
-            _ => false,
-        };
+        let budget = self.draw_budget();
+        let compact = self.live.is_some_and(|d| d.lighting == LiveLighting::Compact);
         let parked = self.parked.is_some();
         let mut light = self.lighting;
         if parked {
-            budget.shadow_map = 0;
             light = Lighting::daylight(0., false);
             light.sun_position = Vec3::new(-4., 6., -5.);
             light.sun_color = Vec3::new(0.95, 0.97, 1.);
@@ -1318,6 +1335,8 @@ impl Renderer {
                     } else if fast && p.lamp.surface == 0 && (p.unlit ||
                         (p.roughness >= 0.35 && p.clearcoat == 0. && p.orm_texture.is_none())) {
                         Kind::Matte { double: p.double_sided }
+                    } else if !p.unlit && matches!(p.lamp.surface, 0 | Lamp::SHELL) {
+                        Kind::Painted { double: p.double_sided }
                     } else {
                         Kind::Opaque { double: p.double_sided }
                     };

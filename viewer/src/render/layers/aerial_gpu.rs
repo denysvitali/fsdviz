@@ -134,6 +134,60 @@ struct Uniform {
     kerbs: [[f32; 4]; 4],
     markings: [[f32; 4]; 2],
     far_uv: [[f32; 4]; 2],
+    segments: [[u32; 4]; 64],
+}
+
+/// Bounds on the nearest path segment per 4 m square around the car.
+/// Distance to any segment changes by at most the distance travelled.
+/// At the centre, a segment more than a cell diagonal behind the winner
+/// therefore cannot win anywhere in that cell. Keep ties in path order.
+/// See road_at in aerial.wgsl for the matching grid and byte packing.
+fn segments(points: &[[f32; 2]]) -> [[u32; 4]; 64] {
+    let mut grid = [[0; 4]; 64];
+    if points.len() <= 8 { return grid; }
+    let mut distances = [0.; MAX_POINTS - 1];
+    let distances = &mut distances[..points.len() - 1];
+    for (i, cell) in grid.iter_mut().flatten().enumerate() {
+        let centre = glam::Vec2::new((i % 16) as f32 * 4. - 30., (i / 16) as f32 * 4. - 42.);
+        let mut best = f32::INFINITY;
+        for (d, pair) in distances.iter_mut().zip(points.windows(2)) {
+            let a = glam::Vec2::from(pair[0]);
+            let ab = glam::Vec2::from(pair[1]) - a;
+            let ap = centre - a;
+            let t = (ap.dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
+            *d = (ap - ab * t).length_squared();
+            best = best.min(*d);
+        }
+        let limit = (best.sqrt() + 4. * std::f32::consts::SQRT_2 + 0.01).powi(2);
+        let candidate = |d: &f32| *d <= limit;
+        let first = distances.iter().position(candidate).unwrap_or(0);
+        let last = distances.iter().rposition(candidate).unwrap_or(distances.len() - 1);
+        *cell = first as u32 | ((last + 2) as u32) << 8;
+    }
+    grid
+}
+
+#[test]
+fn path_grid_keeps_nearest_segments_at_corners_and_on_a_hairpin() {
+    let points: Vec<_> = (0..MAX_POINTS).map(|i| {
+        let angle = i as f32 * 0.17;
+        [angle.sin() * 13., (angle * 2.).sin() * 27. - 12.]
+    }).collect();
+    let path = RoadMask { points, half: [2., 4.] };
+    let grid = segments(&path.points);
+    let mut saved = 0;
+    for (i, &cell) in grid.iter().flatten().enumerate() {
+        let range = (cell & 255) as usize..(cell >> 8) as usize;
+        saved += MAX_POINTS - range.len();
+        let local = RoadMask { points: path.points[range].to_vec(), half: path.half };
+        for x in 0..=4 {
+            for z in 0..=4 {
+                let p = ((i % 16 * 4 + x) as f32 - 32., (i / 16 * 4 + z) as f32 - 44.);
+                assert_eq!(local.beyond(p.0, p.1), path.beyond(p.0, p.1));
+            }
+        }
+    }
+    assert!(saved > MAX_POINTS * 64);
 }
 
 struct AerialPainter {
@@ -1085,6 +1139,7 @@ impl SceneLayer for Aerial {
         for (i, point) in ground.points.iter().enumerate() {
             uniform.points[i / 2][(i % 2) * 2..(i % 2) * 2 + 2].copy_from_slice(point);
         }
+        uniform.segments = segments(&ground.points);
         // The AP pane has no Layers panel to carry Esri's credit.
         let show_credit = !BROWSER_DETAIL && esri;
         if show_credit {

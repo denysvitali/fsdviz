@@ -201,6 +201,23 @@ pub struct GpuMaterial {
     bind_group: wgpu::BindGroup,
 }
 
+/// Each joint of a traffic model holds the same three groups, in order.
+/// Other models use the same instances in the camera and shadow passes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TrafficCopies {
+    pub near: u32,
+    pub visible: u32,
+}
+
+fn joint_range(joint: u32, count: u32, traffic: Option<TrafficCopies>, shadow: bool) -> Range<u32> {
+    let start = joint * count;
+    match traffic {
+        Some(copies) if shadow => start + copies.visible.min(count)..start + count,
+        Some(copies) => start..start + copies.visible.min(count),
+        None => start..start + count,
+    }
+}
+
 /// A model on the GPU and the copies of it to draw this frame.
 pub struct GpuModel {
     pub parts: Vec<GpuPart>,
@@ -211,8 +228,7 @@ pub struct GpuModel {
     pub visible: bool,
     streams: Vec<Streams>,
     joints: u32,
-    /// Full-detail copies come first in each traffic joint's instance range.
-    pub(super) near: u32,
+    pub(super) traffic: Option<TrafficCopies>,
     instances: Vec<Instance>,
     instance_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
     uploaded: bool,
@@ -299,7 +315,7 @@ impl GpuModel {
             max,
             visible: true,
             joints: 1,
-            near: u32::MAX,
+            traffic: None,
             instances: Vec::new(),
             instance_buffer: None,
             uploaded: false,
@@ -331,8 +347,12 @@ impl GpuModel {
     }
 
     pub fn part_range(&self, part: &GpuPart) -> Range<u32> {
+        self.copies(part, false)
+    }
+
+    fn copies(&self, part: &GpuPart, shadow: bool) -> Range<u32> {
         let count = self.instances.len() as u32 / self.joints;
-        part.joint * count..(part.joint + 1) * count
+        joint_range(part.joint, count, self.traffic, shadow)
     }
 
     /// Writes changed instances, growing the buffer by powers of two.
@@ -374,7 +394,8 @@ impl GpuModel {
             self.draw_windows(pass, bound, part, range, indices, false);
         };
         if let Some(far) = &part.far {
-            let split = self.part_range(part).start.saturating_add(self.near).clamp(range.start, range.end);
+            let near = self.traffic.map_or(u32::MAX, |copies| copies.near);
+            let split = self.part_range(part).start.saturating_add(near).clamp(range.start, range.end);
             draw(range.start..split, part.indices.clone());
             draw(split..range.end, far.clone());
         } else {
@@ -388,7 +409,7 @@ impl GpuModel {
         let casters = self.parts.iter().filter(|p| self.materials[p.material].params.casts_shadow);
         // The traffic silhouette is shared by all distances in the sun pass.
         for (part, indices) in merge(casters, |p| (p.stream, p.joint), |p| p.far.as_ref().unwrap_or(&p.indices).clone()) {
-            self.draw_windows(pass, bound, part, self.part_range(part), indices, true);
+            self.draw_windows(pass, bound, part, self.copies(part, true), indices, true);
         }
     }
 
@@ -568,6 +589,19 @@ mod tests {
         assert!(include_str!("shaders/scene.wgsl").contains(&format!("array<Instance, {WINDOW}>")));
         // WebGL2's guaranteed limits.
         assert!(WINDOW_BYTES <= 16 << 10 && WINDOW_BYTES.is_multiple_of(256));
+    }
+
+    #[test]
+    fn each_axle_draws_its_own_camera_and_sun_copies() {
+        let split = Some(TrafficCopies { near: 1, visible: 3 });
+        assert_eq!(joint_range(0, 5, split, false), 0..3);
+        assert_eq!(joint_range(1, 5, split, false), 5..8);
+        assert_eq!(joint_range(1, 5, split, true), 8..10);
+        assert!(joint_range(2, 3, split, true).is_empty());
+        assert!(joint_range(2, 4, Some(TrafficCopies { near: 0, visible: 0 }), false).is_empty());
+        for sun in [false, true] {
+            assert_eq!(joint_range(2, 4, None, sun), 8..12);
+        }
     }
 
     #[test]

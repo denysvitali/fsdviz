@@ -1192,14 +1192,27 @@ fn wall(world: vec3f, face: vec3f, top: f32, tall: f32, coping: bool, pixel: f32
     return albedo * (sky * select(1., 0.5, under) + direct + headlights(world, n));
 }
 
-fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
+struct ModelPaint {
+    base: vec4f,
+    texel: vec3f,
+    orm: vec4f,
+    mask: vec3f,
+}
+
+fn model_paint(in: VertexOut) -> ModelPaint {
     // Sample first: implicit-derivative sampling must stay in uniform control flow.
     let texel = textureSample(base_texture, texture_sampler, in.uv);
     var base = material.base * texel;
+    // A traffic shell uses this texture as its paint mask as well.
+    // The many solid materials have neither a mask nor an ORM map.
+    var orm = vec4f(1.);
+    if (material.flags.y > 1.5 || material.flags.w > 0.5 || material.pbr.z != 0.) {
+        orm = textureSample(orm_texture, texture_sampler, in.uv);
+    }
     // Ordinary materials are all paint: their own PBR values apply.
     var mask = vec3f(1., 0., 0.);
     if (material.flags.y > 1.5) {
-        mask = textureSample(orm_texture, texture_sampler, in.uv).rgb;
+        mask = orm.rgb;
         base = vec4f(shell_color(texel.rgb, mask, in.tint), 1.);
     } else if (material.flags.y > 0.5 && in.tint.a > 0.0) {
         base = vec4f(in.tint.rgb * texel.rgb, base.a);
@@ -1211,16 +1224,24 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
         let red = smoothstep(0.03, 0.24, texel.r - texel.g);
         base = vec4f(base.rgb * (0.12 + 0.26 * silver + 0.40 * red), base.a);
     }
+    return ModelPaint(base, texel.rgb, orm, mask);
+}
+
+fn unlit_model(in: VertexOut, base: vec4f) -> vec4f {
     let fog = haze(in.world);
-    if (decal || material.flags.x > 0.5) {
-        if (material.lamp.surface == 6u) {
-            return signal_lens(in.local.xy, in.lamps.x, in.tint.rgb, air(in.world), fog);
-        }
-        // Unlit decals, including traffic lamps, use premultiplied alpha.
-        let c = finish(mix(base.rgb, air(in.world), fog));
-        return vec4f(c * base.a, base.a);
+    if (material.lamp.surface == 6u) {
+        return signal_lens(in.local.xy, in.lamps.x, in.tint.rgb, air(in.world), fog);
     }
-    let orm = textureSample(orm_texture, texture_sampler, in.uv);
+    // Unlit decals, including traffic lamps, use premultiplied alpha.
+    let c = finish(mix(base.rgb, air(in.world), fog));
+    return vec4f(c * base.a, base.a);
+}
+
+fn shade_model(in: VertexOut, front: bool) -> vec4f {
+    let paint = model_paint(in);
+    if (material.flags.x > 0.5) {
+        return unlit_model(in, paint.base);
+    }
     // The wall flag varies per instance. Finish every derivative before
     // it can split a fragment quad between masonry and steel.
     let lamp_pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
@@ -1233,6 +1254,17 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
             return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
         }
     }
+    var lamp = vec4f(0.);
+    if (material.lamp.surface != 0u && material.lamp.surface != 4u) {
+        lamp = lamp_light(in.local, paint.texel, in.lamps, lamp_pixel);
+    }
+    return lit_model(in, front, paint, lamp);
+}
+
+fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4f {
+    let base = paint.base;
+    let mask = paint.mask;
+    let orm = paint.orm;
     let pbr = select(vec2f(1.0), orm.bg, material.flags.w > 0.5);
     let metallic = clamp(material.pbr.x * pbr.x, 0.0, 1.0) * mask.r;
     let roughness = mix(mix(0.6, clamp(material.pbr.y * pbr.y, 0.045, 1.0), mask.r), 0.11, max(mask.g, mask.b));
@@ -1251,7 +1283,10 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
 
     let diffuse_color = base.rgb * (1.0 - metallic);
     let f0 = mix(vec3f(0.04), base.rgb, metallic);
-    let shadow = sun_visibility(in.world, n);
+    var shadow = 1.;
+    if (n_dot_l > 0.) {
+        shadow = sun_visibility(in.world, n);
+    }
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
     // Smith visibility (approximate, Kelemen) with GGX distribution.
     let specular = fresnel * ggx(n_dot_h, roughness) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
@@ -1315,15 +1350,14 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
     }
     var alpha = clamp(base.a + dot(reflection + coat, vec3f(0.333)), 0.0, 1.0);
     if (material.lamp.surface == 4u) {
-        let light = shell_light(in.local, texel.rgb, mask.b, in.lamps);
+        let light = shell_light(in.local, paint.texel, mask.b, in.lamps);
         lit = lit * (1. - light.a) + light.rgb;
     } else if (material.lamp.surface != 0u) {
-        let light = lamp_light(in.local, texel.rgb, in.lamps, lamp_pixel);
-        lit = lit * (1. - light.a) + light.rgb;
-        alpha = min(1., alpha + light.a);
+        lit = lit * (1. - lamp.a) + lamp.rgb;
+        alpha = min(1., alpha + lamp.a);
     }
     // Tone map and encode straight colour, then premultiply again.
-    let straight = mix(lit, air(in.world) * alpha, fog) / max(alpha, 1e-3);
+    let straight = mix(lit, air(in.world) * alpha, haze(in.world)) / max(alpha, 1e-3);
     return vec4f(finish(straight) * alpha, alpha);
 }
 
@@ -1331,13 +1365,22 @@ fn shade_model(in: VertexOut, front: bool, decal: bool) -> vec4f {
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     // A zero tint selects the material. Tinted instances can fade the
     // complete premultiplied surface, including its specular highlights.
-    return shade_model(in, front, false) * select(1., in.tint.a, in.tint.a > 0.);
+    return shade_model(in, front) * select(1., in.tint.a, in.tint.a > 0.);
+}
+
+// Ordinary opaque parts and textured traffic shells share the same PBR
+// shading. Keep the detailed lamp optics and procedural masonry out of
+// this pipeline, even on drivers that cannot optimise uniform branches.
+@fragment
+fn fs_painted(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let colour = lit_model(in, front, model_paint(in), vec4f(0.));
+    return colour * select(1., in.tint.a, in.tint.a > 0.);
 }
 
 // Unlit decals need no PBR work.
 @fragment
 fn fs_decal(in: VertexOut) -> @location(0) vec4f {
-    return shade_model(in, true, true);
+    return unlit_model(in, model_paint(in).base);
 }
 
 // GLSL cannot textureLoad a depth texture. Save the exact depth bits in
@@ -1353,11 +1396,11 @@ fn capture_body(in: VertexOut, front: bool, glass: bool) -> BodyPixel {
     // side in local model space, even when the camera is off centre.
     var body = in;
     body.lamps = vec4f(0., 0., in.lamps.zw);
-    var color = shade_model(body, front, false);
+    var color = shade_model(body, front);
     var lit = color;
     if (material.lamp.surface != 0u && material.lamp.surface != 5u) {
         body.lamps = vec4f(1., 1., in.lamps.zw);
-        lit = shade_model(body, front, false);
+        lit = shade_model(body, front);
     }
     if (!glass) {
         color.a = 1.;

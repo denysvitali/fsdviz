@@ -14,7 +14,7 @@ pub const TRIM: u32 = 5;
 const TILES: u32 = 7;
 const GABLE: u32 = 8;
 const DECK: u32 = 9;
-const SPILL: u32 = 10;
+pub const SPILL: u32 = 10;
 /// Wall flags above the storey count (bits 24–29).
 const UNDER_GABLE: u32 = 1 << 30;
 const SHOP: u32 = 1 << 31;

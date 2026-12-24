@@ -305,13 +305,17 @@ fn building(in: BuildingOut) -> vec4f {
     // Derivatives first, in uniform control flow.
     let blur = fwidth(in.facade);
     let rise = fwidth(in.world.y);
-    let near_uv = ortho_uv(ortho.near, in.photo);
-    let far_uv = ortho_uv(ortho.far, in.photo);
-    let near = textureSample(ortho_near, ortho_sampler, near_uv) * inside(near_uv);
-    let far = textureSample(ortho_far, ortho_sampler, far_uv) * inside(far_uv);
-    let around = textureSampleLevel(ortho_far, ortho_sampler, far_uv, ortho.look.z) * inside(far_uv);
-    // Near where it has the photo, else far (premultiplied: rgb·a).
-    let roof_photo = near + far * (1.0 - near.a);
+    var around = vec4f(0.);
+    var roof_photo = vec4f(0.);
+    if (frame.scenery.y < 0.5 || frame.scenery.z > 0.) {
+        let near_uv = ortho_uv(ortho.near, in.photo);
+        let far_uv = ortho_uv(ortho.far, in.photo);
+        let near = textureSample(ortho_near, ortho_sampler, near_uv) * inside(near_uv);
+        let far = textureSample(ortho_far, ortho_sampler, far_uv) * inside(far_uv);
+        around = textureSampleLevel(ortho_far, ortho_sampler, far_uv, ortho.look.z) * inside(far_uv);
+        // Near where it has the photo, else far (premultiplied: rgb·a).
+        roof_photo = near + far * (1.0 - near.a);
+    }
     let alpha = tile.params.x * (1.0 - smoothstep(FADE_NEAR, FADE_FAR, length(in.world.xz)));
     if (alpha <= 0.003) {
         discard;

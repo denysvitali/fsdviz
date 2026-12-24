@@ -42,6 +42,8 @@ fn lawn(colour: vec3f, s: Site) -> vec3f {
 // The land grid is 0.75 m wide. Cut its blurred borders half way, so that
 // grass meets paving in a line, a little ragged where it grows over.
 fn crisp(raw: vec4f, s: Site) -> vec4f {
+    if (raw.x == 0.) { return raw; }
+    if (raw.x == 1.) { return vec4f(1., 0., 0., 0.); }
     let half = clamp(0.75 * s.foot, 0.05, 0.5);
     let grown = raw.x + (0.24 * patches(s, 0.9) + 0.14 * patches(s, 0.21)) * 4.0 * raw.x * (1.0 - raw.x);
     let plants = smoothstep(0.5 - half, 0.5 + half, grown);
@@ -181,7 +183,9 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     // Without a kerb the lawn frays over the tarmac. The least kerb is
     // straight.
     let frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
-    d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
+    if (frayed > 0.) {
+        d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19));
+    }
 
     var base = vec3f(0.0);
     var bare = 1.0 - kind.x - kind.w;
@@ -212,13 +216,20 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
             land = hybrid_land(land, mean, texel, clearance, streaks);
         }
         // Country roads fray into gravel, then longer grass.
-        let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
-        let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
-        let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
-        bare = max(bare, gravel);
-        land = mix(land * (1.0 - 0.16 * verge), mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
-        let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
-        land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
+        if (country > 0.) {
+            let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
+            let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
+            let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
+            bare = max(bare, gravel);
+            land *= 1.0 - 0.16 * verge;
+            if (gravel > 0.) {
+                land = mix(land, mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
+            }
+        }
+        if (frayed > 0.) {
+            let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
+            land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
+        }
         // The lawn or lot meets the back of the sidewalk in its shade.
         // Where the kerb ends it narrows away: a cut looks like a lost slab.
         let width = WALK * smoothstep(0.05, 0.85, kerbed);

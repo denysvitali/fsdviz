@@ -25,6 +25,7 @@ struct Aerial {
     kerbs: array<vec4f, 4>, // two states of the roadside, two rows per scene-to-memory transform
     markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
     far_uv: array<vec4f, 2>, // as map_uv, to the coarser map around it
+    segments: array<vec4u, 64>, // 16 x 16 cells, first and exclusive last path point
 }
 
 // Corners north-west, north-east, south-east, south-west; uv (u0, v0, u1, v1).
@@ -205,10 +206,18 @@ fn frontage_at(ahead: f32) -> vec4f {
 fn road_at(p: vec2f, widths: vec2f) -> vec4f {
     var across = 0.0;
     var tangent = vec2f(0.0, -1.0);
-    let n = u32(aerial.mask.x);
+    var n = u32(aerial.mask.x);
+    var first = 0u;
+    let cell = floor(p * 0.25 + vec2f(8., 11.));
+    if (n > 8u && all(cell >= vec2f(0.)) && all(cell < vec2f(16.))) {
+        let index = u32(cell.y) * 16u + u32(cell.x);
+        let span = aerial.segments[index / 4u][index % 4u];
+        first = span & 255u;
+        n = span >> 8u;
+    }
     var best = 1e6;
-    var a = path_point(0u);
-    for (var k = 1u; k < n; k++) {
+    var a = path_point(first);
+    for (var k = first + 1u; k < n; k++) {
         let b = path_point(k);
         let ab = b - a;
         let ap = p - a;
@@ -703,10 +712,15 @@ fn aerial_colour(in: AerialOut) -> vec4f {
     // Derivatives first, in uniform control flow.
     // A mild unsharp mask against a level-coarser copy offsets bilinear
     // softness; the difference is clamped so edges never ring.
-    let sharp = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y).rgb;
-    let soft = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y + 1.5).rgb;
-    let texel = clamp(sharp + clamp(sharp - soft, vec3f(-0.06), vec3f(0.06)) * 0.6, vec3f(0.0), vec3f(1.0));
-    let streaks = smear(in.uv);
+    var sharp = vec3f(0.);
+    var texel = vec3f(0.);
+    var streaks = 0.;
+    if (frame.scenery.y < 0.5 || frame.scenery.z > 0. || aerial.road.z > 0.) {
+        sharp = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y).rgb;
+        let soft = textureSampleBias(photo, photo_sampler, in.uv, aerial.overlay.y + 1.5).rgb;
+        texel = clamp(sharp + clamp(sharp - soft, vec3f(-0.06), vec3f(0.06)) * 0.6, vec3f(0.0), vec3f(1.0));
+        streaks = smear(in.uv);
+    }
     let ground = turned(in.world.xz);
     let step = vec4f(dpdx(ground), dpdy(ground));
     let pixel = max(0.005, max(length(step.xy), length(step.zw)));
@@ -767,8 +781,11 @@ fn aerial_colour(in: AerialOut) -> vec4f {
     if (frame.scenery.y > 0.5 || scans > 0. || aerial.markings[0].w > 0.) {
         let edge = map_edge(in.world.xz, tangent, estimate, select(1e3, offset, in.masked > 0.5), reach, measured, marked);
         past_kerb = edge.d;
-        let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
-        let weight = select(max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d))), 1., frame.scenery.y > 0.5);
+        var weight = 1.;
+        if (frame.scenery.y < 0.5) {
+            let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
+            weight = max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d)));
+        }
         if (weight > 0.001) {
             let map = map_ground(in, edge, parking, stripe * aerial.overlay.w, texel, streaks, step, drive);
             local = vec4f(map * coverage, weight);

@@ -724,11 +724,31 @@ impl Frustum {
     pub fn visible(&self, centre: Vec3, radius: f32) -> bool {
         self.0.iter().all(|p| p.dot(centre.extend(1.0)) >= -radius)
     }
+
+    /// Test a local box without inflating it as a long vehicle turns.
+    /// Each plane's projected radius includes the instance's scale.
+    pub fn intersects(&self, model: Mat4, centre: Vec3, half: Vec3) -> bool {
+        let at = model * centre.extend(1.);
+        let axes = glam::Mat3::from_mat4(model).transpose();
+        self.0.iter().all(|&p| p.dot(at) + (axes * p.truncate()).abs().dot(half) >= -0.01)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_vehicle_only_reaches_the_view_when_turned() {
+        let view = Frustum::new(Mat4::IDENTITY);
+        let body = Mat4::from_translation(Vec3::X * 4.);
+        let half = Vec3::new(1., 1., 2.);
+        let turned = body * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(!view.intersects(body, Vec3::ZERO, half));
+        assert!(!view.intersects(turned, Vec3::ZERO, half));
+        assert!(view.intersects(turned * Mat4::from_scale(Vec3::new(1., 1., 1.6)), Vec3::ZERO, half));
+        assert!(view.intersects(turned, -Vec3::Z, half));
+    }
 
     #[test]
     fn keep_partly_visible_traffic() {

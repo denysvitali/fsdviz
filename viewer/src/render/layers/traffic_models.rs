@@ -15,6 +15,8 @@ pub struct Vehicle<'a> {
     pub axles: Vec<Vec3>,
     /// The body without its mirrors: what a reported box measures.
     pub size: Vec3,
+    /// Half extents around the model centre including mirrors and rolling wheels.
+    pub half: Vec3,
 }
 
 pub fn vehicle(bytes: &[u8]) -> Result<Vehicle<'_>, String> {
@@ -27,7 +29,17 @@ pub fn vehicle(bytes: &[u8]) -> Result<Vehicle<'_>, String> {
         .filter(|p| p[1] < 0.45 * size.y)
         .fold(0f32, |x, p| x.max(p[0].abs()));
     size.x = 2. * half;
-    Ok(Vehicle { data, joints: rig.parts, axles: rig.axles, size })
+    let centre = (data.min + data.max) * 0.5;
+    let mut half = data.size() * 0.5;
+    for (part, &joint) in data.parts.iter().zip(&rig.parts) {
+        if joint == 0 { continue; }
+        let hub = rig.axles[joint - 1];
+        let r = part.positions.chunks_exact(12).map(bytemuck::pod_read_unaligned::<[f32; 3]>)
+            .map(|p| (p[1] - hub.y).hypot(p[2] - hub.z)).fold(0., f32::max);
+        half.y = half.y.max((hub.y - centre.y).abs() + r);
+        half.z = half.z.max((hub.z - centre.z).abs() + r);
+    }
+    Ok(Vehicle { data, joints: rig.parts, axles: rig.axles, size, half })
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
