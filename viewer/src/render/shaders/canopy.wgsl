@@ -16,10 +16,30 @@ struct Leaf {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(3) tint: vec3f,
-    // Quad (0 trunk, 1 inside, 2 card), veil before the car, reach of the crown.
-    @location(4) @interpolate(flat) part: vec3f,
-    // Where this card asks for shade.
-    @location(5) @interpolate(flat) spot: vec3f,
+    // Quad (0 trunk, 1 inside, 2 card), veil before the car.
+    @location(4) @interpolate(flat) part: vec2f,
+    // The air's colour and its share.
+    @location(5) air: vec4f,
+    @location(6) sunlit: f32,
+}
+
+struct Shade {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) quad: f32,
+}
+
+// A corner of a card.
+struct Corner {
+    world: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    tint: vec3f,
+    quad: f32,
+    veil: f32,
+    // Where this card asks for shade, and the reach of the crown.
+    spot: vec3f,
+    radius: f32,
 }
 
 // Bottom of the crown as a share of the height.
@@ -64,7 +84,7 @@ fn veil(centre: vec3f, radius: f32) -> f32 {
     return 0.86 * (1.0 - smoothstep(0.3, 1.6, gap));
 }
 
-fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
+fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
     let quad = i / 4u;
     let corner = vec2f(select(-1.0, 1.0, (i & 3u) == 1u || (i & 3u) == 2u), select(-1.0, 1.0, (i & 3u) >= 2u));
     let species = u32(look.x);
@@ -79,11 +99,12 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
     let right = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
     let up = cross(toward, right);
 
-    var out: Leaf;
+    var out: Corner;
     out.uv = corner;
     out.spot = centre;
     let through = select(veil(centre, max(radius, half_height * 0.7)), 0.0, toward_sun);
-    out.part = vec3f(min(f32(quad), 2.0), through, radius);
+    out.quad = min(f32(quad), 2.0);
+    out.radius = radius;
     let colour = crown_colour(species, seed);
     if (quad == 0u) {
         let top = height * (max(base, 0.0) + 0.3 * (1.0 - base));
@@ -139,15 +160,10 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Leaf {
     // Nothing right in front of the lens. It dissolves on the way there.
     let near = distance(frame.camera.xyz, centre) - max(radius, half_height);
     if (!toward_sun) {
-        out.part.y = max(through, 1.0 - smoothstep(0.8, 2.6, near));
+        out.veil = max(through, 1.0 - smoothstep(0.8, 2.6, near));
         if (near < 0.8) {
             out.world = foot;
         }
-    }
-    if (toward_sun) {
-        out.clip = frame.shadow * vec4f(out.world, 1.0);
-    } else {
-        out.clip = frame.view_proj * vec4f(out.world, 1.0);
     }
     return out;
 }
@@ -158,12 +174,23 @@ fn spread_top(y: f32) -> f32 {
 
 @vertex
 fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Leaf {
-    return canopy_vertex(i, place, look, false);
+    let c = canopy_vertex(i, place, look, false);
+    var out = Leaf(frame.view_proj * vec4f(c.world, 1.0), c.world, c.normal, c.uv, c.tint, vec2f(c.quad, c.veil), vec4f(air(c.world), haze(c.world)), 1.0);
+    // Here and not per pixel: cards overlap many times over.
+    if (c.quad > 0.5) {
+        // From outside the crown, or its own cards would speckle it.
+        // Leaves scatter light into a shadow: never black, never a hard line.
+        let spot = c.spot + frame.to_sun.xyz * c.radius * 1.3;
+        let apart = vec3f(0.0, c.radius * 0.3, 0.0);
+        out.sunlit = 0.28 + 0.36 * (sun_visibility(spot + apart, c.normal) + sun_visibility(spot - apart, c.normal));
+    }
+    return out;
 }
 
 @vertex
-fn vs_canopy_shadow(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Leaf {
-    return canopy_vertex(i, place, look, true);
+fn vs_canopy_shadow(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Shade {
+    let c = canopy_vertex(i, place, look, true);
+    return Shade(frame.shadow * vec4f(c.world, 1.0), c.uv, c.quad);
 }
 
 fn outside(part: f32, uv: vec2f, cover: f32) -> bool {
@@ -171,8 +198,8 @@ fn outside(part: f32, uv: vec2f, cover: f32) -> bool {
 }
 
 @fragment
-fn fs_canopy_shadow(in: Leaf) {
-    if (outside(in.part.x, in.uv, textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5).r)) {
+fn fs_canopy_shadow(in: Shade) {
+    if (outside(in.quad, in.uv, textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5).r)) {
         discard;
     }
 }
@@ -182,17 +209,12 @@ fn fs_canopy_shadow(in: Leaf) {
 fn leaf_light(albedo: vec3f, n: vec3f, in: Leaf) -> vec3f {
     let sun = frame.to_sun.xyz;
     let eye = normalize(frame.camera.xyz - in.world);
-    // From outside the crown, or its own cards would speckle it.
-    // Leaves scatter light into a shadow: never black, never a hard line.
-    let spot = in.spot + sun * in.part.z * 1.3;
-    let apart = vec3f(0.0, in.part.z * 0.3, 0.0);
-    let lit = 0.28 + 0.36 * (sun_visibility(spot + apart, n) + sun_visibility(spot - apart, n));
     let wrap = saturate((dot(n, sun) + 0.4) / 1.4);
     let behind = saturate(-dot(eye, sun));
     let glow = behind * behind * (0.25 + 0.75 * saturate(1.0 - dot(n, eye)));
-    let direct = frame.sun.rgb / PI * lit * (0.85 * wrap * wrap + glow * vec3f(0.60, 0.62, 0.24));
+    let direct = frame.sun.rgb / PI * in.sunlit * (0.85 * wrap * wrap + glow * vec3f(0.60, 0.62, 0.24));
     let fill = mix(frame.ground.rgb, frame.sky.rgb, saturate(n.y * 0.5 + 0.5 + 0.35 * frame.scenery.w));
-    let sky = sky_reflection(n, 1.0) * frame.sky.w * 0.7;
+    let sky = sky_average() * frame.sky.w * 0.7;
     let edge = 1.0 - saturate(dot(n, eye));
     let rim = frame.sky.rgb * edge * edge * (0.25 + 1.35 * frame.scenery.w) * saturate(0.55 + 0.45 * n.y);
     // Low beams cut off below the crown: the road throws some back up.
@@ -214,7 +236,7 @@ fn fs_canopy(in: Leaf) -> @location(0) vec4f {
     }
     let n = normalize(in.normal);
     if (in.part.x < 0.5) {
-        return env_out(env_lit(in.tint, n, in.world), in.world);
+        return leaf_out(env_lit(in.tint, n, in.world), in);
     }
     var albedo = in.tint;
     if (in.part.x > 1.5) {
@@ -224,7 +246,11 @@ fn fs_canopy(in: Leaf) -> @location(0) vec4f {
         // Over a photo: its muted, darker green.
         albedo = mix(vec3f(dot(albedo, vec3f(0.3, 0.6, 0.1))), albedo, 0.7) * 0.55;
     }
-    return env_out(leaf_light(albedo, n, in), in.world);
+    return leaf_out(leaf_light(albedo, n, in), in);
+}
+
+fn leaf_out(color: vec3f, in: Leaf) -> vec4f {
+    return vec4f(finish(mix(color, in.air.rgb, in.air.w)), 1.0);
 }
 
 struct Contact {
