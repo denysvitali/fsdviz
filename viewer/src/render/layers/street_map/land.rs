@@ -5,6 +5,7 @@ use super::raster::{self, Segment};
 use super::walks::Piece;
 use super::{Class, Grid, Vec2, MAX_WORK, RIM};
 use crate::scenery::mvt::ground::{Areas, Patch, Surface};
+use std::cell::Cell;
 use std::ops::Range;
 
 /// The grid spans the same square as the road distance (street_map.rs).
@@ -85,13 +86,20 @@ fn blend(dst: &mut [u8], src: &[u8], alpha: u16) {
 /// blurs both axes and restores the layout.
 fn box_blur(field: &mut Vec<u8>, size: usize, reach: usize) {
     let side = 2 * reach + 1;
+    // As exact as a division for less than 64 cells, and far cheaper.
+    debug_assert!(side < 64);
+    let share = (1 << 20) / side as u32 + 1;
     let mut out = vec![0; size * size];
+    // A row with its ends drawn out.
+    let mut line = vec![0; size + 2 * reach + 1];
     for (y, row) in field.chunks_exact(size).enumerate() {
-        let at = |x: isize| u32::from(row[x.clamp(0, size as isize - 1) as usize]);
-        let mut sum: u32 = (0..side).map(|k| at(k as isize - reach as isize)).sum();
-        for x in 0..size {
-            out[x * size + y] = (sum / side as u32) as u8;
-            sum = sum + at((x + reach + 1) as isize) - at(x as isize - reach as isize);
+        line[..reach].fill(row[0]);
+        line[reach..reach + size].copy_from_slice(row);
+        line[reach + size..].fill(row[size - 1]);
+        let mut sum: u32 = line[..side].iter().map(|&v| u32::from(v)).sum();
+        for (out, (&last, &next)) in out[y..].iter_mut().step_by(size).zip(line.iter().zip(&line[side..])) {
+            *out = ((sum * share) >> 20) as u8;
+            sum = sum + u32::from(next) - u32::from(last);
         }
     }
     *field = out;
@@ -287,12 +295,17 @@ impl Painter {
             cover[3] = cover[3].min(EDGED);
         }
         let grid = self.grid;
+        // Nobody asks for the middle of a road (ground.wgsl `walked`).
+        let inside = ((1. + 3. * grid.step / RIM) * 127.5).min(255.) as u8;
+        let levels = Cell::from_mut(&mut self.land.cover[..]).as_slice_of_cells();
+        let tell = |i: usize, level: u8| { let [r, g, b, _] = levels[i].get(); levels[i].set([r, g, b, level]); };
         // One street's sidewalk goes on across the mouth of the next.
         for laid in [false, true] {
+            let open = |i: usize| roads[i] < inside && if laid { levels[i].get()[3] < 255 } else { levels[i].get()[3] > BARE };
             for Piece { road, sides } in pieces.iter().filter(|p| p.sides.iter().any(|s| if laid { s.width != [0.; 2] } else { s.never })) {
                 let along = road.b - road.a;
                 let long = along.length_squared().max(1e-6);
-                raster::visit_rows(grid, road, rows.clone(), work, |i, near| {
+                raster::visit_rows(grid, road, rows.clone(), work, open, |i, near| {
                     let p = Vec2::new((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5) * grid.step - grid.span() * 0.5 - road.a;
                     let t = p.dot(along) / long;
                     // Wide streets go on well past the mapped edge. In a corner
@@ -302,13 +315,12 @@ impl Painter {
                     let corner = if (0. ..=1.).contains(&t) { raster::ROUNDED } else { 0. };
                     if near.d > nearest + corner + 0.1 && nearest < RIM - 0.1 { return; }
                     let side = &sides[usize::from(along.perp_dot(p) < 0.)];
-                    let level = &mut self.land.cover[i][3];
                     if !laid {
-                        if side.never { *level = (*level).min(BARE); }
+                        if side.never { tell(i, BARE); }
                         return;
                     }
                     let width = side.width[0] + (side.width[1] - side.width[0]) * t.clamp(0., 1.);
-                    if width > 0. { *level = (*level).max(EDGED + (width * f32::from(255 - EDGED)) as u8); }
+                    if width > 0. { tell(i, levels[i].get()[3].max(EDGED + (width * f32::from(255 - EDGED)) as u8)); }
                 });
             }
         }
@@ -364,6 +376,7 @@ impl Painter {
             let p = ((v as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0., BLOCKS as f32 - 1.001);
             (p as usize, p.fract())
         };
+        let columns: Vec<_> = (0..SIZE).map(axis).collect();
         for y in rows {
             let (j, v) = axis(y);
             let [dense, zone] = [0, 1].map(|k| {
@@ -379,10 +392,10 @@ impl Painter {
             let least = &self.least[y / BLOCK * BLOCKS..][..BLOCKS];
             // Open country is already painted.
             if near.iter().chain(least).all(|&v| v == 0) && dense.iter().chain(&zone).all(|&v| v == 0.) { continue; }
-            for (x, (cover, kinds)) in self.land.cover[cells.clone()].iter_mut().zip(&mut self.land.kinds[cells]).enumerate() {
-                let (i, u) = axis(x);
+            let pixels = self.land.cover[cells.clone()].iter_mut().zip(&mut self.land.kinds[cells]);
+            for (x, (((cover, kinds), &near), &(i, u))) in pixels.zip(near).zip(&columns).enumerate() {
                 let [dense, zone] = [&dense, &zone].map(|line| line[i] * (1. - u) + line[i + 1] * u);
-                let near = f32::from(near[x]) / 255.;
+                let near = f32::from(near) / 255.;
                 // Gardens fill a suburb. Commercial blocks and old towns are
                 // paved from wall to wall.
                 let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * (zone - 0.45).max(0.));
@@ -686,5 +699,16 @@ mod tests {
         box_blur(&mut line, 32, 1);
         box_blur(&mut line, 32, 1);
         assert!(line[5 * 32 + 9] > 60 && line[9 * 32 + 5] == 0);
+        // The mean of a row, as an exact division rounds it.
+        let rough: Vec<u8> = (0..32 * 32).map(|i| (i * i * 37 % 256) as u8).collect();
+        for reach in [1, 4, 9, 31] {
+            let mut soft = rough.clone();
+            box_blur(&mut soft, 32, reach);
+            for (x, y) in [(0, 0), (7, 3), (31, 31), (12, 30)] {
+                let row = |k: isize| usize::from(rough[y * 32 + k.clamp(0, 31) as usize]);
+                let sum: usize = (0..2 * reach as isize + 1).map(|k| row(x as isize + k - reach as isize)).sum();
+                assert_eq!(usize::from(soft[x * 32 + y]), sum / (2 * reach + 1), "{reach} {x} {y}");
+            }
+        }
     }
 }

@@ -360,8 +360,9 @@ fn bounds(points: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {
 /// Even-odd point in ring.
 pub(super) fn winds(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
     let mut inside = false;
-    for (i, a) in ring.iter().enumerate() {
-        let b = ring[(i + 1) % ring.len()];
+    let Some(mut b) = ring.first() else { return false };
+    for a in ring.iter().rev() {
+        let b = std::mem::replace(&mut b, a);
         if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) {
             inside = !inside;
         }

@@ -104,11 +104,12 @@ fn joined(a: Near, b: Near) -> f32 {
 // Bound each scanline by the segment's overlap with a horizontal strip.
 // A long diagonal should cost about the same as a horizontal road.
 pub fn visit(grid: Grid, s: &Segment, work: &mut usize, cell: impl FnMut(usize, Near)) {
-    visit_rows(grid, s, 0..SIZE, work, cell);
+    visit_rows(grid, s, 0..SIZE, work, |_| true, cell);
 }
 
-pub fn visit_rows(grid: Grid, s: &Segment, rows: Range<usize>, work: &mut usize, cell: impl FnMut(usize, Near)) {
-    scan(grid, s, FILLET.max(RIM), rows, work, |_| true, cell);
+/// Only cells that are `wanted` cost more than the asking.
+pub fn visit_rows(grid: Grid, s: &Segment, rows: Range<usize>, work: &mut usize, wanted: impl Fn(usize) -> bool, cell: impl FnMut(usize, Near)) {
+    scan(grid, s, FILLET.max(RIM), rows, work, wanted, cell);
 }
 
 /// Visits the cells within `reach` of the kerb that are `wanted`.
