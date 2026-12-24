@@ -91,5 +91,6 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
 - Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden.
 - Work at every GPS fix must not grow with the length of the drive.
+- Search once per packet and only project per frame, as [held landmarks](../viewer/src/analysis/landmark_hold.rs) do.
 
 [Viewer](viewer.md)

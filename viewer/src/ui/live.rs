@@ -87,10 +87,10 @@ fn live_window_parity() {
     use crate::log::block::{Block, HEADER, MAGIC};
     use std::io::{Read, ErrorKind};
     fn ground(log: &crate::log::model::Log, time: f64) -> Vec<crate::log::model::Landmark> {
-        use crate::analysis::{landmark_hold::held_in, pose::{display_pose, poses_at}};
+        use crate::analysis::{landmark_hold::held, pose::{display_pose, poses_at}};
         let poses = poses_at(&log.poses, &log.route, time);
         let now = display_pose(log, poses, time, false);
-        held_in(&log.landmarks, poses, time, now.as_ref(), |k| !(2..=27).contains(&k))
+        held(&log.landmarks, poses, time, now.as_ref(), |k| !(2..=27).contains(&k))
     }
     fn road_grid(log: &crate::log::model::Log, time: f64) -> Option<f64> {
         let mut shown = None;

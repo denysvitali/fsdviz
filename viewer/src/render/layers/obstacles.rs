@@ -149,7 +149,7 @@ pub use gpu::Obstacles;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::landmark_hold::held_in;
+    use crate::analysis::landmark_hold::Held;
     use crate::analysis::obstacles::road_obstacles;
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::layers::traffic_mesh::{matte, set_instances, v3};
@@ -157,9 +157,15 @@ mod gpu {
     use crate::render::uniforms::Instance;
 
     /// The obstacle layer.
-    #[derive(Default)]
     pub struct Obstacles {
         models: Option<Vec<(Obstacle, ModelId, Vec3)>>,
+        held: Held,
+    }
+
+    impl Default for Obstacles {
+        fn default() -> Self {
+            Self { models: None, held: Held::new(|k| Obstacle::from_class(k).is_some()) }
+        }
     }
 
     impl SceneLayer for Obstacles {
@@ -179,7 +185,7 @@ mod gpu {
             let placed = if f.layers.has(Toggle::Obstacles) {
                 // Held on the ground after the last report, except in Signals only.
                 let now = f.pose.as_ref().filter(|_| !f.layers.has(Toggle::SignalsOnly));
-                road_obstacles(&held_in(&f.log.landmarks, f.poses, f.time, now, |k| Obstacle::from_class(k).is_some()))
+                road_obstacles(&self.held.at(&f.log.landmarks, f.poses, f.time, now))
             } else {
                 vec![]
             };

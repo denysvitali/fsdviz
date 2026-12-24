@@ -128,7 +128,7 @@ impl Recording {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG recording"]
 fn benchmark_live_cpu() {
-    use crate::analysis::{landmark_hold::held_in, obstacles::Obstacle, parking::{feed::Feed, tracer::{Trace, Tracer}}, parking_objects,
+    use crate::analysis::{landmark_hold::Held, obstacles::Obstacle, parking::{feed::Feed, tracer::{Trace, Tracer}}, parking_objects,
         pose::{display_pose, drive_poses, with_poses}, signs::{is_marking, is_plate, speed_face},
         track_motion::display_tracks, traffic_body::traffic_bodies};
     use std::time::Instant;
@@ -139,6 +139,7 @@ fn benchmark_live_cpu() {
     let mut samples = vec![];
     let mut peak = 0;
     let mut counts = [0; 3];
+    let mut held = [Held::new(|k| is_marking(k) || is_plate(k) || speed_face(k).is_some()), Held::new(|k| Obstacle::from_class(k).is_some())];
     let (mut feed, mut tracer, mut trace, mut paint) = (Feed::default(), Tracer::default(), Trace::default(), vec![]);
     let result = pump(file, 0, |batch| {
         let start = Instant::now();
@@ -155,8 +156,8 @@ fn benchmark_live_cpu() {
         let tracks = with_poses!(poses, route => display_tracks(&log.tracks, route, time, now, true, false));
         let mut bodies = traffic_bodies(&tracks, false);
         if let Some(p) = now { parking_objects::reconstruct(&log, time, p, &mut bodies); }
-        let signs = held_in(&log.landmarks, poses, time, now, |k| is_marking(k) || is_plate(k) || speed_face(k).is_some());
-        let obstacles = held_in(&log.landmarks, poses, time, now, |k| Obstacle::from_class(k).is_some());
+        let signs = held[0].at(&log.landmarks, poses, time, now);
+        let obstacles = held[1].at(&log.landmarks, poses, time, now);
         counts[0] += bodies.len();
         counts[1] += signs.len();
         counts[2] += obstacles.len();

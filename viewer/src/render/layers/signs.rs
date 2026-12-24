@@ -150,7 +150,7 @@ pub use gpu::Signs;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::landmark_hold::held_in;
+    use crate::analysis::landmark_hold::Held;
     use crate::analysis::markings::Paint;
     use crate::analysis::road_paint::at_time;
     use crate::analysis::signs::{is_marking, is_plate, BICYCLE, SIGN_RADIUS};
@@ -195,15 +195,15 @@ mod gpu {
     }
 
     /// The sign and road marking layer.
-    #[derive(Default)]
     pub struct Signs {
         parking: std::rc::Rc<std::cell::RefCell<ParkingPaint>>,
         models: Option<Models>,
+        held: Held,
     }
 
     impl Signs {
         pub fn new(parking: std::rc::Rc<std::cell::RefCell<ParkingPaint>>) -> Self {
-            Self { parking, ..Default::default() }
+            Self { parking, models: None, held: Held::new(|k| is_marking(k) || is_plate(k) || speed_face(k).is_some()) }
         }
     }
 
@@ -246,7 +246,7 @@ mod gpu {
                 // last report; Signals only shows the latest packet.
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let now = f.pose.as_ref().filter(|_| !signals_only);
-                let items = held_in(&f.log.landmarks, f.poses, f.time, now, |k| is_marking(k) || is_plate(k) || speed_face(k).is_some());
+                let items = self.held.at(&f.log.landmarks, f.poses, f.time, now);
                 let mut paint = self.parking.borrow_mut();
                 paint.arrows.clear();
                 parts.collect(&items, signals_only, |s| paint.shows(s));

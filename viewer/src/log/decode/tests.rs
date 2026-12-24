@@ -586,7 +586,7 @@ fn images_follow_content_and_repeated_packets_keep_their_own_addresses() {
 
 #[test]
 fn grounded_objects_cross_live_window_boundaries_without_a_new_report() {
-    use crate::analysis::{landmark_hold::held, pose::pose_at};
+    use crate::analysis::{landmark_hold::held, pose::{pose_at, Poses}};
     let mut prior = LogBuilder::new();
     let append = |log: &mut Log, i: u32| {
         let t = f64::from(i) * 0.02;
@@ -609,7 +609,7 @@ fn grounded_objects_cross_live_window_boundaries_without_a_new_report() {
     }
     let cones = |log: &Log| {
         let now = pose_at(&log.poses, log.duration);
-        held(&log.landmarks, &log.poses, log.duration, now.as_ref(), |k| k == 34)
+        held(&log.landmarks, Poses::Local(&log.poses), log.duration, now.as_ref(), |k| k == 34)
     };
     let expected = cones(&prior.log);
     assert_eq!(expected.len(), 1);
@@ -621,7 +621,7 @@ fn grounded_objects_cross_live_window_boundaries_without_a_new_report() {
 
 #[test]
 fn live_rollover_preserves_the_full_vote_for_a_ground_object() {
-    use crate::analysis::{landmark_hold::held, pose::pose_at};
+    use crate::analysis::{landmark_hold::held, pose::{pose_at, Poses}};
     let mut prior = LogBuilder::new();
     // The oldest vote breaks the tie between cone and post. The last
     // packet is still current when the next window starts.
@@ -638,7 +638,7 @@ fn live_rollover_preserves_the_full_vote_for_a_ground_object() {
     next.continue_live(&prior);
     let objects = |log: &Log| {
         let now = pose_at(&log.poses, log.duration);
-        held(&log.landmarks, &log.poses, log.duration, now.as_ref(), |_| true)
+        held(&log.landmarks, Poses::Local(&log.poses), log.duration, now.as_ref(), |_| true)
     };
     let expected = objects(&prior.log);
     assert_eq!(expected.len(), 1);
