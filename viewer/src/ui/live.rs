@@ -269,13 +269,16 @@ impl Clock {
 
     /// In visible replay, even multi-second frame gaps are real overload.
     /// Live packets and background tabs can go quiet for unrelated reasons.
+    /// `behind`: the GPU was late, not the main thread. Fewer pixels only
+    /// help the GPU, so without it the frame counts as on time.
     #[cfg(any(test, target_arch = "wasm32"))]
-    pub fn replay(&mut self, now: f64, active: bool) -> Option<f64> {
+    pub fn replay(&mut self, now: f64, active: bool, behind: bool) -> Option<f64> {
         self.pending = true;
         if active {
-            self.last_callback = self.last_callback.map(|last| last.max(now - 500.));
+            let most = if behind { 500. } else { 1000. / f64::from(LiveBudget::TARGET_HZ) };
+            self.last_callback = self.last_callback.map(|last| last.max(now - most));
             // The browser already paces playback at display refresh, and
-            // the player waits for pending WebGPU work. The live input
+            // the player waits for a slow GPU (`InFlight`). The live input
             // coalescer would throw away frames (even at 60 Hz with jitter).
             self.deadline = now;
         }
@@ -352,7 +355,8 @@ impl Clock {
 
 #[cfg(test)]
 mod clock_tests {
-    use super::{Clock, Quality};
+    use super::{Clock, LiveBudget, Quality};
+    use crate::ui::timeline::InFlight;
 
     #[test]
     fn overloaded_draws_leave_the_gpu_idle_time() {
@@ -444,12 +448,59 @@ mod clock_tests {
             let mut clock = Clock::new(Quality::Full);
             for i in 0..hz {
                 let now = f64::from(i) * 1000. / f64::from(hz) + f64::from(i % 2);
-                assert!(clock.replay(now, true).is_some());
+                assert!(clock.replay(now, true, false).is_some());
                 assert!(!clock.pending());
             }
             // Paused camera easing still observes the live limit.
-            assert!(clock.replay(1100., false).is_some());
-            assert!(clock.replay(1108., false).is_none());
+            assert!(clock.replay(1100., false, false).is_some());
+            assert!(clock.replay(1108., false, false).is_none());
+        }
+    }
+
+    /// The player's loop on a phone. Times in ms, the GPU's at full
+    /// resolution. The page hears of a finished frame 3 ms later.
+    struct Phone { hz: f64, cpu: f64, gpu: f64 }
+
+    impl Phone {
+        /// Ten seconds of playback: frames per second, resolution steps and
+        /// the last scale. `hitch`: extra ms on the main thread and the GPU
+        /// for the nth frame.
+        fn play(&self, hitch: impl Fn(u32) -> (f64, f64)) -> (f64, u32, f64) {
+            let mut clock = Clock { budget: LiveBudget::replay(Quality::Full), ..Clock::new(Quality::Full) };
+            let (mut flight, mut replies) = (InFlight::default(), std::collections::VecDeque::new());
+            let (mut drawn, mut steps, mut scale) = (0, 0, 1.);
+            let (mut idle, mut done) = (0_f64, 0_f64);
+            for i in 0..(10. * self.hz) as u32 {
+                let t = f64::from(i) * 1000. / self.hz;
+                if t < idle { continue; }
+                while let Some(&at) = replies.front().filter(|&&at| at <= t) {
+                    flight.finish(f64::max(at, idle));
+                    replies.pop_front();
+                }
+                if !flight.room(t) { continue; }
+                clock.replay(t, true, flight.take_behind()).unwrap();
+                let now = clock.budget.detail().scale;
+                steps += u32::from(now != scale);
+                scale = now;
+                let (cpu, gpu) = hitch(drawn);
+                drawn += 1;
+                idle = t + self.cpu + cpu;
+                flight.submit(idle);
+                done = done.max(idle) + self.gpu * scale * scale + gpu;
+                replies.push_back(done + 3.);
+            }
+            (f64::from(drawn) / 10., steps, scale)
+        }
+    }
+
+    #[test]
+    fn replay_draws_at_every_refresh_that_cpu_and_gpu_each_fit_in() {
+        for hz in [60., 90., 120.] {
+            for (cpu, gpu) in [(0.2, 0.9), (0.6, 0.6), (0.9, 0.4), (0.85, 0.85)] {
+                let phone = Phone { hz, cpu: cpu * 1000. / hz, gpu: gpu * 1000. / hz };
+                let (fps, steps, _) = phone.play(|_| (0., 0.));
+                assert!(fps > 0.98 * hz && steps == 0, "{hz} Hz, {cpu} + {gpu}: {fps} FPS, {steps} steps");
+            }
         }
     }
 
@@ -501,7 +552,7 @@ mod clock_tests {
     fn even_fast_replay_scales_down_on_repeated_multi_second_frames() {
         let mut c = Clock::new(Quality::Fast);
         for i in 0..4 {
-            assert!(c.replay(f64::from(i) * 1500., true).is_some());
+            assert!(c.replay(f64::from(i) * 1500., true, true).is_some());
             // Report the scaled draw size, as Scene::draw_live does.
             let scale = c.budget.detail().scale;
             c.budget.drawn(((1280. * scale) as u32, (800. * scale) as u32));

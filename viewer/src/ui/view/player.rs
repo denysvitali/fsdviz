@@ -28,7 +28,7 @@ use crate::ui::live::Clock;
 use crate::ui::timeline::{FpsMeter, FrameCosts, Graphics, Playback};
 use wasm_bindgen::JsCast;
 
-fn now() -> f64 {
+pub(super) fn now() -> f64 {
     window().performance().map_or(0.0, |p| p.now())
 }
 
@@ -272,7 +272,6 @@ pub fn Player(
         }
     };
     let lost = move || scene.with_value(|sc| sc.as_ref().is_some_and(Scene::lost));
-    let pending = move || scene.with_value(|sc| sc.as_ref().and_then(Scene::pending_since));
     // Keep this independent of both requestAnimationFrame and the HUD.
     let watch = move || {
         let t = now();
@@ -287,7 +286,8 @@ pub fn Player(
         if pinned {
             return;
         }
-        let wait = pending().map_or(0., |start| t - start.max(visible_since.get_value()));
+        let drawing = scene.with_value(|sc| sc.as_ref().and_then(|sc| sc.in_flight().since()));
+        let wait = drawing.map_or(0., |start| t - start.max(visible_since.get_value()));
         if let Some(next) = graphics.get_untracked().stalled(wait) {
             restart(Some(next), "");
         } else if waiting.get_untracked() != (wait >= 2000.) {
@@ -313,10 +313,11 @@ pub fn Player(
         let Some(playing) = s.playing.try_get_untracked() else {
             return false;
         };
-        // Skip the whole update, including uploads, until the GPU catches
-        // up. Preserve elapsed playback time across skipped callbacks.
+        // Skip the whole update, including uploads, while enough waits for
+        // the GPU. Preserve elapsed playback time across skipped callbacks.
         // A lost scene waits for `watch` to replace it.
-        if pending().is_some() || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
+        let room = scene.with_value(|sc| sc.as_ref().is_none_or(|sc| sc.in_flight().room(t)));
+        if !room || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
             return true;
         }
         if waiting.get_untracked() {
@@ -421,7 +422,7 @@ pub fn Player(
                     sc.set_car_state(state, clock);
                     // A held or easing camera needs frames while paused.
                     sc.step_input(t);
-                    if clock.replay(t, visible_playback && seconds > 0.).is_some() {
+                    if clock.replay(t, visible_playback && seconds > 0., sc.behind()).is_some() {
                         drew = sc.draw_live(&frame, &d, t, clock);
                     }
                 }

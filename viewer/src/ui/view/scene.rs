@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{Arc, Mutex};
 
 use glam::{Mat4, Vec3};
 #[cfg(target_arch = "wasm32")]
@@ -39,7 +39,9 @@ use crate::ui::layers::Layers;
 use crate::ui::live::Clock;
 
 #[cfg(target_arch = "wasm32")]
-use super::overlay::Annotations;
+use super::{overlay::Annotations, player};
+#[cfg(target_arch = "wasm32")]
+use crate::ui::timeline::InFlight;
 use crate::ui::model::Drive;
 
 #[cfg(all(target_arch = "wasm32", feature = "capture"))]
@@ -128,7 +130,7 @@ pub struct Scene {
     #[cfg(target_arch = "wasm32")]
     canvas: HtmlCanvasElement,
     #[cfg(target_arch = "wasm32")]
-    pending: Option<(f64, Arc<AtomicBool>)>,
+    in_flight: Arc<Mutex<InFlight>>,
     #[cfg(target_arch = "wasm32")]
     input: Input,
     ego: Rc<RefCell<Option<Ego>>>,
@@ -208,7 +210,7 @@ impl Scene {
         Scene {
             renderer,
             canvas,
-            pending: None,
+            in_flight: Default::default(),
             input,
             state: 0,
             fps_meter: None,
@@ -731,14 +733,12 @@ impl Scene {
             return true;
         }
         let drew = r.tick(now);
-        // Chromium can accept several full-detail frames before the first
-        // finishes. They still have to run even after switching to Fast.
-        // Keep just the completion flag alive if the recording is replaced.
+        // WebGL2 can't tell: wgpu only asks at the next submission.
         #[cfg(target_arch = "wasm32")]
         if drew && !f.live_edge && r.gpu.backend == "WebGPU" {
-            let done = Arc::new(AtomicBool::new(false));
-            self.pending = Some((now, done.clone()));
-            r.gpu.queue.on_submitted_work_done(move || done.store(true, Ordering::Relaxed));
+            let frames = self.in_flight.clone();
+            frames.lock().unwrap().submit(player::now());
+            r.gpu.queue.on_submitted_work_done(move || frames.lock().unwrap().finish(player::now()));
         }
         if f.live_edge {
             if let Some(meter) = &mut self.fps_meter {
@@ -767,10 +767,16 @@ impl Scene {
         self.renderer.try_borrow().is_ok_and(|r| r.gpu.lost())
     }
 
+    /// WebGPU frames on their way. Always empty on WebGL2.
     #[cfg(target_arch = "wasm32")]
-    pub fn pending_since(&self) -> Option<f64> {
-        let (start, done) = self.pending.as_ref()?;
-        (!done.load(Ordering::Relaxed)).then_some(*start)
+    pub fn in_flight(&self) -> std::sync::MutexGuard<'_, InFlight> {
+        self.in_flight.lock().unwrap()
+    }
+
+    /// Whether the GPU held up this frame, as far as the backend can tell.
+    #[cfg(target_arch = "wasm32")]
+    pub fn behind(&self) -> bool {
+        self.backend() != "WebGPU" || self.in_flight().take_behind()
     }
 
     #[cfg(target_arch = "wasm32")]

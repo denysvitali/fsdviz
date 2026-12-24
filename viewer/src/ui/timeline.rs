@@ -200,6 +200,66 @@ impl Graphics {
     }
 }
 
+/// WebGPU frames submitted and not yet finished. A frame takes the main
+/// thread, then the browser's GPU process, then the GPU, so the next ones
+/// start while the last is still on its way. But the browser accepts frames
+/// faster than a slow GPU draws them, and they all still have to run after
+/// a switch to Fast: what waits for the GPU stays under `AHEAD_MS`.
+pub struct InFlight {
+    submitted: std::collections::VecDeque<f64>,
+    finished: f64,
+    /// How long the last two took, each from its submission or from the
+    /// frame before it, whichever came later. The page may only hear of a
+    /// frame after some long work of its own, which delays one, not two.
+    costs: [f64; 2],
+    behind: bool,
+}
+
+impl Default for InFlight {
+    fn default() -> Self {
+        Self { submitted: Default::default(), finished: 0., costs: [f64::INFINITY; 2], behind: false }
+    }
+}
+
+impl InFlight {
+    const MAX: usize = 3;
+    const AHEAD_MS: f64 = 1000. / 30.;
+    /// A GPU this slow has little of a 60 Hz refresh to spare.
+    const STRAINED_MS: f64 = 12.;
+
+    pub fn submit(&mut self, now: f64) {
+        self.submitted.push_back(now);
+    }
+
+    pub fn finish(&mut self, now: f64) {
+        if let Some(start) = self.since() {
+            self.submitted.pop_front();
+            self.costs = [now - start, self.costs[0]];
+            self.finished = now;
+        }
+    }
+
+    /// When the GPU turned to the frame it is drawing.
+    pub fn since(&self) -> Option<f64> {
+        self.submitted.front().map(|&t| t.max(self.finished))
+    }
+
+    /// Whether another frame may start.
+    pub fn room(&mut self, now: f64) -> bool {
+        let Some(start) = self.since() else { return true };
+        let (n, cost) = (self.submitted.len(), self.costs[0].min(self.costs[1]));
+        let room = n < Self::MAX && n as f64 * cost.max(now - start) < Self::AHEAD_MS;
+        self.behind |= !room && cost.is_finite() && cost > Self::STRAINED_MS;
+        room
+    }
+
+    /// Whether the GPU held up the frame that now starts because it is slow
+    /// frame after frame. Uploads and new shaders hold up single ones.
+    pub fn take_behind(&mut self) -> bool {
+        std::mem::take(&mut self.behind)
+    }
+}
+
 /// Measured frames per second while playing: drawn frames over a rolling
 /// two-second window, read every 500 ms.
 #[derive(Clone, Debug, Default)]
@@ -369,6 +429,48 @@ mod tests {
             assert!(p.check(12_000.));
             assert!(!p.check(15_000.));
         }
+    }
+
+    #[test]
+    fn frames_overlap_only_while_the_gpu_keeps_up() {
+        // The most frames on their way when the page always wants another.
+        let most = |gpu: f64| {
+            let (mut frames, mut done, mut most) = (InFlight::default(), std::collections::VecDeque::new(), 0);
+            for t in (0..2000).map(f64::from) {
+                while done.front().is_some_and(|&at| at <= t) {
+                    frames.finish(done.pop_front().unwrap());
+                }
+                if frames.room(t) {
+                    frames.submit(t);
+                    done.push_back(done.back().map_or(t, |&last| f64::max(last, t)) + gpu);
+                    most = most.max(done.len());
+                }
+            }
+            most
+        };
+        assert_eq!([5., 15., 25., 40., 400.].map(most), [3, 3, 2, 1, 1]);
+    }
+
+    #[test]
+    fn the_wait_for_a_frame_starts_when_the_gpu_gets_to_it() {
+        let mut frames = InFlight::default();
+        assert_eq!(frames.since(), None);
+        frames.submit(10.);
+        // The first can hide shader compiles: nothing joins it.
+        assert!(!frames.room(11.));
+        frames.finish(1000.);
+        frames.submit(1010.);
+        frames.finish(1015.);
+        frames.submit(1020.);
+        assert!(frames.room(1022.));
+        frames.submit(1025.);
+        assert_eq!(frames.since(), Some(1020.));
+        frames.finish(1030.);
+        assert_eq!(frames.since(), Some(1030.));
+        // A frame that suddenly takes long lets no more join it.
+        assert!(frames.room(1040.) && !frames.room(1070.));
+        // It isn't slow frame after frame.
+        assert!(!frames.take_behind());
     }
 
     #[test]
