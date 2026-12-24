@@ -398,10 +398,14 @@ pub fn aprons(
             for (i, pixel) in row[from..=end].iter_mut().enumerate() {
                 if *pixel == 255 { continue; }
                 let x = (from + i) as f64 - u;
-                let along = ((zb - x * a).abs() - half).max(0.);
+                // Comparisons let WebAssembly use select for both clamps.
+                // Its floating-point min/max must also handle signed zero.
+                let past = (zb - x * a).abs() - half;
+                let along = if past > 0. { past } else { 0. };
                 let d2 = (x * b + za).powi(2) + along * along;
                 if d2 >= outer * outer { continue; }
-                let f = ((outer - d2.sqrt()) / (outer - radius)).min(1.);
+                let fade = (outer - d2.sqrt()) / (outer - radius);
+                let f = if fade < 1. { fade } else { 1. };
                 *pixel = pixel.saturating_add((255. * weight * f * f * (3. - 2. * f)) as u8);
             }
         }
