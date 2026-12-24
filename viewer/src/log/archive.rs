@@ -7,7 +7,7 @@ use bincode::{config, Decode, Encode};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 /// Bump when the layout *or decoder semantics* change.
-pub const VERSION: u64 = 12;
+pub const VERSION: u64 = 13;
 pub const MAX_PAGE: usize = 64 << 20;
 
 fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {

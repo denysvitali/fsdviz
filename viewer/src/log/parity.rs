@@ -61,17 +61,17 @@ fn lists<H, T>(s: &Series<H, T>, f: impl Fn(&H, &[T]) -> Vec<J>) -> J {
 /// The same summaries as the TypeScript dumper.
 fn summary(log: &Log, bytes: &dyn Fn(Blob) -> Vec<u8>) -> J {
     let f = |v: f32| num(v as f64);
-    let obs = |s: &Lists<ObsPoint>| {
+    fn obs<T: Copy + Into<ObsPoint>>(s: &Lists<T>) -> J {
         lists(s, |_, p| {
             vec![
                 json!(p.len()),
-                num(sum(p, |o| o.x as f64)),
-                num(sum(p, |o| o.y as f64)),
-                num(sum(p, |o| o.z as f64)),
-                num(sum(p, |o| o.color as f64)),
+                num(sum(p, |&o| o.into().x as f64)),
+                num(sum(p, |&o| o.into().y as f64)),
+                num(sum(p, |&o| o.into().z as f64)),
+                num(sum(p, |&o| o.into().color as f64)),
             ]
         })
-    };
+    }
     json!({
         "records": log.records,
         "duration": log.duration,

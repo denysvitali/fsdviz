@@ -2,7 +2,7 @@
 use super::barriers::packet_frame;
 use crate::analysis::pose::{crosses_pose_gap, pose_at, relative, PoseSample};
 use crate::analysis::route::{route_index, Pose};
-use crate::log::{Log, Series, VolumeHead};
+use crate::log::{Lists, Log, ObsPoint, Series, VolumeHead};
 use crate::render::uniforms::Instance;
 use crate::ui::layers::{Layer, Layers};
 use glam::{Mat4, Vec3};
@@ -32,6 +32,22 @@ impl<P: Pose> Sample<'_, P> {
         Some((i, packet_frame(&relative(at.as_ref(), self.pose))))
     }
 
+    fn observations<T: Copy + Into<ObsPoint>>(&self, layers: Layers, layer: Layer, stream: &Lists<T>, out: &mut Vec<Instance>) {
+        if !layers.has(layer) { return; }
+        let Some((i, frame)) = self.packet(stream) else { return };
+        for &point in stream.items(i) {
+            let p = point.into();
+            let (size, color) = match layer {
+                Layer::Planner => (0.12, 0x18e6ff),
+                Layer::Destination => (0.42, 0xff68ea),
+                Layer::Furniture if p.color == 5 => (0.3, 0xffbb38),
+                Layer::Furniture => (0.3, 0xab75ff),
+                _ => (0.11, p.color),
+            };
+            dot(out, frame, Vec3::new(-p.y, p.z.max(0.07), -p.x), size, color);
+        }
+    }
+
     fn draw(&self, log: &Log, layers: Layers, out: &mut Vec<Instance>) {
         use Layer::*;
         if layers.has(Grid) {
@@ -48,23 +64,12 @@ impl<P: Pose> Sample<'_, P> {
                 }
             }
         }
-        for (layer, stream) in [
-            (LinePoints, &log.line_points), (Lagu, &log.lagu), (Edges, &log.edges),
-            (Planner, &log.planner), (Destination, &log.destination), (Furniture, &log.furniture),
-        ] {
-            if !layers.has(layer) { continue; }
-            let Some((i, frame)) = self.packet(stream) else { continue };
-            for p in stream.items(i) {
-                let (size, color) = match layer {
-                    Planner => (0.12, 0x18e6ff),
-                    Destination => (0.42, 0xff68ea),
-                    Furniture if p.color == 5 => (0.3, 0xffbb38),
-                    Furniture => (0.3, 0xab75ff),
-                    _ => (0.11, p.color),
-                };
-                dot(out, frame, Vec3::new(-p.y, p.z.max(0.07), -p.x), size, color);
-            }
-        }
+        self.observations(layers, LinePoints, &log.line_points, out);
+        self.observations(layers, Lagu, &log.lagu, out);
+        self.observations(layers, Edges, &log.edges, out);
+        self.observations(layers, Planner, &log.planner, out);
+        self.observations(layers, Destination, &log.destination, out);
+        self.observations(layers, Furniture, &log.furniture, out);
         if layers.has(Objects) {
             if let Some((i, frame)) = self.packet(&log.objects) {
                 for p in log.objects.items(i) {
@@ -174,12 +179,12 @@ pub(super) mod gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::ObsPoint;
+    use crate::log::PlanarPoint;
 
     #[test]
     fn diagnostics_are_opt_in_and_expire_on_seek() {
         let mut log = Log::default();
-        log.planner.stage(ObsPoint { x: 2., y: 1., z: 0., color: 0 }).unwrap();
+        log.planner.stage(PlanarPoint { x_cm: 200, y_cm: 100, color: 0 }).unwrap();
         log.planner.commit(1., ());
         let view = |now, layers| {
             let mut dots = vec![];

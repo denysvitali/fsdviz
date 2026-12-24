@@ -898,6 +898,21 @@ pub struct Bay {
     pub width: f32,
 }
 
+/// Planar type 20 layers report whole centimetres. Keep them that way
+/// until a diagnostic layer actually draws a packet.
+#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanarPoint {
+    pub x_cm: i16,
+    pub y_cm: i16,
+    pub color: u32,
+}
+
+impl From<PlanarPoint> for ObsPoint {
+    fn from(p: PlanarPoint) -> Self {
+        Self { x: (f64::from(p.x_cm) / 100.) as f32, y: (f64::from(p.y_cm) / 100.) as f32, z: 0., color: p.color }
+    }
+}
+
 /// Type 20 observation point (metres) with its 0xRRGGBB colour.
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq)]
 pub struct ObsPoint {
@@ -1045,12 +1060,12 @@ pub struct Log {
     pub(crate) proximity_records: Stream<Blob>,
     /// Type 20 observation layers.
     pub edges: Lists<ObsPoint>,
-    pub line_points: Lists<ObsPoint>,
-    pub planner: Lists<ObsPoint>,
+    pub line_points: Lists<PlanarPoint>,
+    pub planner: Lists<PlanarPoint>,
     pub destination: Lists<ObsPoint>,
     /// Raw furniture classes, with the class code in color.
     pub furniture: Lists<ObsPoint>,
-    pub lagu: Lists<ObsPoint>,
+    pub lagu: Lists<PlanarPoint>,
     /// Type 21.
     pub raster: Stream<Scan>,
     /// Type 23.
