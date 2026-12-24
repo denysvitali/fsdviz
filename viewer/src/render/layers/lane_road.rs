@@ -236,30 +236,39 @@ fn define(row: &mut [u8], edges: [Shoulder; 2]) {
 /// surrounding pavement density and shoulder definition. A separable
 /// running sum costs the same for any footprint. Keep the result in the
 /// section texture so camera moves and individual track updates are free.
-fn surroundings(pixels: &mut [u8], area: &[u8], section: &Section, scratch: &mut [u8]) {
+fn surroundings(pixels: &mut [u8], area: &[u8], section: &Section, scratch: &mut [u8], span: Range<usize>) {
     const R: usize = 21; // 7 m in each direction
     const N: u16 = (2 * R + 1) as u16;
     let shoulders = shoulders(&section.origin, &section.samples);
-    for (row, dst) in area.chunks_exact(WIDTH).zip(scratch.chunks_exact_mut(WIDTH)) {
+    let columns = span.start.saturating_sub(R)..(span.end + R).min(WIDTH);
+    let width = columns.len();
+    let scratch = &mut scratch[..width * HEIGHT];
+    // A zero border on both ends keeps the running sum branchless.
+    let mut padded = [0; WIDTH + 2 * R + 1];
+    for (row, dst) in area.chunks_exact(WIDTH).zip(scratch.chunks_exact_mut(width)) {
+        let row = &row[columns.clone()];
+        padded[R + 1..R + 1 + width].copy_from_slice(row);
         let mut sum: u16 = row.iter().take(R).map(|&v| u16::from(v)).sum();
-        for (i, d) in dst.iter_mut().enumerate() {
-            if i + R < WIDTH { sum += u16::from(row[i + R]); }
-            if i > R { sum -= u16::from(row[i - R - 1]); }
+        for ((d, &enter), &leave) in dst.iter_mut().zip(&padded[2 * R + 1..]).zip(&padded) {
+            sum = sum + u16::from(enter) - u16::from(leave);
             *d = (sum / N) as u8;
         }
     }
     let mut sums = [0u16; WIDTH];
-    for row in scratch.chunks_exact(WIDTH).take(R) {
+    let sums = &mut sums[..width];
+    for row in scratch.chunks_exact(width).take(R) {
         for (s, &v) in sums.iter_mut().zip(row) { *s += u16::from(v); }
     }
+    if width < WIDTH { pixels.fill(0); }
     for (j, (row, own)) in pixels.chunks_exact_mut(WIDTH * 4).zip(area.chunks_exact(WIDTH)).enumerate() {
         if j + R < HEIGHT {
-            for (s, &v) in sums.iter_mut().zip(&scratch[(j + R) * WIDTH..]) { *s += u16::from(v); }
+            for (s, &v) in sums.iter_mut().zip(&scratch[(j + R) * width..]) { *s += u16::from(v); }
         }
         if j > R {
-            for (s, &v) in sums.iter_mut().zip(&scratch[(j - R - 1) * WIDTH..]) { *s -= u16::from(v); }
+            for (s, &v) in sums.iter_mut().zip(&scratch[(j - R - 1) * width..]) { *s -= u16::from(v); }
         }
-        for ((p, &opacity), sum) in row.chunks_exact_mut(4).zip(own).zip(&sums) {
+        let strip = &mut row[4 * columns.start..4 * columns.end];
+        for ((p, &opacity), sum) in strip.chunks_exact_mut(4).zip(&own[columns.clone()]).zip(sums.iter()) {
             p.copy_from_slice(&[opacity, 0, (sum / N) as u8, 0]);
         }
         define(row, shoulders[j]);
@@ -268,38 +277,59 @@ fn surroundings(pixels: &mut [u8], area: &[u8], section: &Section, scratch: &mut
 
 /// R is coverage, not confidence. Use the same surface on both sides
 /// of a divider and wherever moving traffic crosses the lane envelope.
-/// Leaves 0..=240 in `area`.
-fn cover(log: &Log, section: &Section, area: &mut [u8], scratch: &mut [u8]) {
+/// Leaves 0..=240 in `area` and returns all columns the filter can reach.
+fn cover(log: &Log, section: &Section, area: &mut [u8], scratch: &mut [u8]) -> Range<usize> {
     roads(area, section);
     if let Some(i) = log.autopark.sample(section.origin.time) {
         footprints(area, &[], log.autopark.items(i), None, None, None);
     }
+    filter_coverage(area, scratch)
+}
+
+// Most of the grid is empty on straight roads. Reduce whole rows so
+// SIMD can find the occupied columns, including junctions and aprons.
+// Use a compact scratch row for each pass, including its filter radius.
+fn filter_coverage(area: &mut [u8], scratch: &mut [u8]) -> Range<usize> {
+    let mut columns = [240u8; WIDTH];
+    for row in area.chunks_exact(WIDTH) {
+        for (v, &p) in columns.iter_mut().zip(row) { *v = (*v).min(p); }
+    }
+    let lo = columns.iter().position(|&p| p < 240).unwrap_or(0);
+    let hi = columns.iter().rposition(|&p| p < 240).map_or(0, |i| i + 1);
+    let span = lo.saturating_sub(2).max(2)..(hi + 2).min(WIDTH - 2);
     // Separable five-tap filter at three samples per metre. Keep this
     // smoothing in the section frame, independent of orbit and zoom.
     let smooth = |taps: [u8; 5]| {
         let [a, b, c, d, e] = taps.map(u16::from);
         ((a + 4 * b + 6 * c + 4 * d + e) / 16) as u8
     };
-    scratch.fill(0);
-    for (row, dst) in area.chunks_exact(WIDTH).zip(scratch.chunks_exact_mut(WIDTH)) {
-        for (taps, value) in row.windows(5).zip(&mut dst[2..]) {
+    let width = span.len();
+    if width == 0 {
+        area.fill(0);
+        return span;
+    }
+    let scratch = &mut scratch[..width * HEIGHT];
+    for (row, dst) in area.chunks_exact(WIDTH).zip(scratch.chunks_exact_mut(width)) {
+        let source = &row[span.start - 2..span.end + 2];
+        for (taps, value) in source.windows(5).zip(dst) {
             *value = 240 - smooth([taps[0], taps[1], taps[2], taps[3], taps[4]]);
         }
     }
     area.fill(0);
-    for (rows, dst) in scratch.windows(5 * WIDTH).step_by(WIDTH).zip(area.chunks_exact_mut(WIDTH).skip(2)) {
-        let mut rows = rows.chunks_exact(WIDTH);
+    for (rows, dst) in scratch.windows(5 * width).step_by(width).zip(area.chunks_exact_mut(WIDTH).skip(2)) {
+        let mut rows = rows.chunks_exact(width);
         let [a, b, c, d, e] = std::array::from_fn(|_| rows.next().expect("five rows"));
-        for ((((v, a), b), (c, d)), e) in dst.iter_mut().zip(a).zip(b).zip(c.iter().zip(d)).zip(e) {
+        for ((((v, a), b), (c, d)), e) in dst[span.clone()].iter_mut().zip(a).zip(b).zip(c.iter().zip(d)).zip(e) {
             *v = smooth([*a, *b, *c, *d, *e]);
         }
     }
+    span
 }
 
 /// [`cover`] as a surface layer with its surroundings.
 pub fn flat(layer: &mut crate::analysis::surface::Layer, log: &Log, section: &Section, area: &mut [u8], scratch: &mut [u8]) {
-    cover(log, section, area, scratch);
-    surroundings(&mut layer.data, area, section, scratch);
+    let span = cover(log, section, area, scratch);
+    surroundings(&mut layer.data, area, section, scratch, span);
     layer.version = layer.version.wrapping_add(1);
     // Reuse both work buffers for the current and previous apron.
     area.fill(0);
@@ -630,6 +660,35 @@ mod tests {
             assert_eq!(area[row * WIDTH + edge], 0);
             assert_eq!(area[(row - 6) * WIDTH + edge], 120);
             assert!(area.chunks_exact(WIDTH).all(|r| r[other] == 240));
+        }
+    }
+
+    #[test]
+    fn cropped_coverage_keeps_the_full_blur_at_either_edge_and_clears_old_pixels() {
+        let mut log = Log::default();
+        crate::analysis::route::add_pose(&mut log.poses, 0., 0, 0., 0., 0.);
+        let mut shown = None;
+        crate::analysis::world::World::default().section(&log, 0., &mut shown);
+        let section = shown.unwrap();
+        let mut scratch = vec![99; WIDTH * HEIGHT];
+        let mut image = vec![255; 4 * WIDTH * HEIGHT];
+        for col in [0, WIDTH / 2, WIDTH - 1, WIDTH] {
+            let mut area = vec![240; WIDTH * HEIGHT];
+            if col < WIDTH {
+                for row in area.chunks_exact_mut(WIDTH) { row[col] = 0; }
+            }
+            let span = filter_coverage(&mut area, &mut scratch);
+            let centre = &area[WIDTH * 8..WIDTH * 9];
+            for (x, &v) in centre.iter().enumerate() {
+                let want = if col < WIDTH && (2..WIDTH - 2).contains(&x) && x.abs_diff(col) <= 2 {
+                    [90, 60, 15][x.abs_diff(col)]
+                } else { 0 };
+                assert_eq!(v, want, "line at {col}, sample {x}");
+            }
+            surroundings(&mut image, &area, &section, &mut scratch, span);
+            let mut full = vec![0; image.len()];
+            surroundings(&mut full, &area, &section, &mut scratch, 0..WIDTH);
+            assert!(full == image, "line at {col}");
         }
     }
 

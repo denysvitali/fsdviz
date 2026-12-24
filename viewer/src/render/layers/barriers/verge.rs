@@ -162,6 +162,7 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     let mut pieces = vec![];
     for (line, given) in lines.iter().map(|l| (l, false)).chain(onward.iter().map(|l| (l, true))) {
         let n = line.len();
+        if n < 2 { continue; }
         let foot = footing(line);
         let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
         let looped = line[0].at == line[n - 1].at;
@@ -183,11 +184,13 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
     };
     // Seed the cells along each piece, then sweep the nearest one outwards.
     const NONE: u32 = u32::MAX;
-    let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
-    let offer = |cell: &mut (f32, u32), at: Vec2, k: u32| {
-        if k == NONE || cell.1 == k { return; }
-        let d = project(&pieces[k as usize], at).1.length_squared();
-        if d < cell.0 { *cell = (d, k); }
+    let mut nearest = vec![NONE; SIZE * SIZE];
+    // Most cells inherit a single piece. Only project when two different
+    // pieces compete, preserving the first one on a tie.
+    let offer = |cell: &mut u32, i: usize, k: u32| {
+        if k == NONE || *cell == k { return; }
+        let d2 = |j: u32| project(&pieces[j as usize], centre(i)).1.length_squared();
+        if *cell == NONE || d2(k) < d2(*cell) { *cell = k; }
     };
     for (k, p) in pieces.iter().enumerate() {
         let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
@@ -195,49 +198,45 @@ pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
         for y in lo.y as usize..=hi.y as usize {
             for x in lo.x as usize..=hi.x as usize {
                 let i = y * SIZE + x;
-                offer(&mut nearest[i], centre(i), k as u32);
+                offer(&mut nearest[i], i, k as u32);
             }
         }
     }
-    // Neighbours usually point at the same piece. Project each different
-    // candidate once, in the same order in both directions (ties matter).
-    for reverse in [false, true] {
-        let at = |i: usize| if reverse { SIZE * SIZE - 1 - i } else { i };
-        for y in 1..SIZE - 1 {
-            let row = y * SIZE;
-            for x in 1..SIZE - 1 {
-                let i = row + x;
-                let [a, b, c, d] = [i - 1, i - SIZE, i - SIZE - 1, i - SIZE + 1].map(|j| nearest[at(j)].1);
-                let i = at(i);
-                let p = centre(i);
-                let cell = &mut nearest[i];
-                offer(cell, p, a);
-                if b != a { offer(cell, p, b); }
-                if c != a && c != b { offer(cell, p, c); }
-                if d != a && d != b && d != c { offer(cell, p, d); }
-            }
-            for x in (1..SIZE - 1).rev() {
-                let k = nearest[at(row + x + 1)].1;
-                let i = at(row + x);
-                offer(&mut nearest[i], centre(i), k);
-            }
-        }
+    let n = SIZE as isize;
+    let mut visit = |i: usize, around: &[isize]| {
+        let mut cell = nearest[i];
+        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize]); }
+        nearest[i] = cell;
+    };
+    for y in 1..SIZE - 1 {
+        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1, -n, -n - 1, -n + 1]); }
+        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1]); }
     }
-    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
+    for y in (1..SIZE - 1).rev() {
+        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
+        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
+    }
+    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &k))| {
         let seen = f32::from(known.unsigned_abs()) / 127.;
         if k == NONE { return bare(known); }
         let p = &pieces[k as usize];
         let (t, delta) = project(p, centre(i));
         let mix = |a: f32, b: f32| a + (b - a) * t;
-        let d = d2.sqrt().min(RADIUS);
         let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
-        let near = |v: f32| if d < RADIUS { v } else { 0. };
+        let confidence = 0.5 + 0.5 * mix(p.a.sure, p.b.sure);
+        // Beyond the blend the distance saturates. Keep which side and
+        // how sure, but no height or footway reaches that far.
+        let d2 = delta.length_squared();
+        if d2 >= RADIUS * RADIUS {
+            return [if land { 255 } else { 1 }, (seen * confidence * 255.) as u8, 0, 0];
+        }
+        let d = d2.sqrt();
         let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
         [
             (128. + if land { d } else { -d } * (127. / RADIUS)).round() as u8,
-            (seen * (0.5 + 0.5 * mix(p.a.sure, p.b.sure)) * 255.) as u8,
-            near(mix(p.a.height, p.b.height) * 127.).round() as u8,
-            near(mix(p.foot[0], p.foot[1]) * 255.) as u8,
+            (seen * confidence * 255.) as u8,
+            (mix(p.a.height, p.b.height) * 127.).round() as u8,
+            (mix(p.foot[0], p.foot[1]) * 255.) as u8,
         ]
     }).collect()
 }
@@ -270,6 +269,20 @@ mod tests {
 
     fn lip(x: f32, z: f32, height: f32) -> Lip {
         Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1., ..Default::default() }
+    }
+
+    #[test]
+    fn the_blend_ends_at_four_metres_but_land_and_confidence_continue() {
+        let known = vec![64; SIZE * SIZE];
+        let line = vec![lip(0.125, -10., 0.25), lip(0.125, 10., 0.25)];
+        let mask = raster(&[line], &[], &known);
+        let centre = (SIZE / 2) * SIZE + SIZE / 2;
+        assert_eq!(mask[centre - 15], [247, 128, 32, 127]);
+        assert_eq!(mask[centre - 16], [255, 128, 0, 0]);
+        assert_eq!(mask[centre + 24], [1, 128, 0, 0]);
+
+        let bare = raster(&[vec![], vec![Lip::default()]], &[], &[-63, 0, 72]);
+        assert_eq!(&*bare, &[[1, 63, 0, 0], [255, 0, 0, 0], [255, 72, 0, 0]]);
     }
 
     #[test]
