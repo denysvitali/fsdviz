@@ -1,10 +1,11 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
+// --thread-time uses Chromium's thread clock during virtual playback.
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
@@ -25,12 +26,14 @@ const [maxP95, max, maxMB] = [limit("max-p95"), limit("max"), limit("max-mb")];
 const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 0;
 const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?? [];
 const realtime = args.includes("--realtime");
+const threadTime = args.includes("--thread-time");
+if (threadTime && realtime) throw Error("--thread-time requires virtual playback");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
 if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -86,6 +89,38 @@ const sampleUsage = async (browser) => {
     };
   };
 };
+// On a busy host a frame can spend most of its elapsed time waiting
+// to run. Chromium's trace includes a thread timestamp (µs) for each
+// user timing mark. Sum every callback sharing a refresh, even if the
+// trace delivers the marks in separate batches or out of order.
+async function traceCallbacks(page) {
+  const session = await page.context().newCDPSession(page);
+  const frames = [];
+  session.on("Tracing.dataCollected", ({ value }) => {
+    for (const event of value) {
+      const match = /^fsdviz-(start|end)-(\d+)$/.exec(event.name);
+      if (!match) continue;
+      const sign = match[1] === "end" ? 1 : -1;
+      const frame = frames[Number(match[2])] ??= { us: 0, balance: 0 };
+      frame.us += sign * event.tts;
+      frame.balance += sign;
+    }
+  });
+  await session.send("Tracing.start", { categories: "-*,blink.user_timing" });
+  return async (count) => {
+    const done = new Promise((resolve) => session.once("Tracing.tracingComplete", resolve));
+    await session.send("Tracing.end");
+    await done;
+    await session.detach();
+    return Array.from({ length: count }, (_, i) => {
+      const frame = frames[i];
+      if (!frame || frame.balance || !(frame.us > 0))
+        throw Error("Missing callback CPU timestamps. Try Chromium on Linux or omit --thread-time.");
+      return frame.us / 1000;
+    });
+  };
+}
+
 const browser = await chromium.launch({ executablePath, env, args: [
   "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
 ] });
@@ -97,7 +132,7 @@ try {
   page.on("pageerror", (e) => (failure ??= e));
   let mapTiles = 0;
   page.on("response", (r) => (mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"))));
-  await page.addInitScript(({ realtime, hz }) => {
+  await page.addInitScript(({ realtime, hz, threadTime }) => {
     const real = performance.now.bind(performance);
     const raf = requestAnimationFrame.bind(window);
     let clock = null;
@@ -146,12 +181,15 @@ try {
           window.samples.push(0);
         }
         const draws = window.gl.draws;
+        const index = window.samples.length - 1;
+        if (threadTime) performance.mark(`fsdviz-start-${index}`);
         const before = real();
         callback(clock ?? time);
-        window.samples[window.samples.length - 1] += real() - before;
+        window.samples[index] += real() - before;
+        if (threadTime) performance.mark(`fsdviz-end-${index}`);
         if (draws !== window.gl.draws && window.submitted.at(-1) !== time) window.submitted.push(time);
       });
-  }, { realtime, hz });
+  }, { realtime, hz, threadTime });
   await page.goto(new URL("?pin-detail", url).href);
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   await page.waitForFunction(
@@ -183,6 +221,7 @@ try {
   await cdp?.send("Profiler.enable");
   await cdp?.send("Profiler.setSamplingInterval", { interval: 500 });
   await cdp?.send("Profiler.start");
+  const threadTimes = threadTime && await traceCallbacks(page);
   await page.locator(".rp-play").click();
   const count = Math.ceil(seconds * hz);
   const stopSampling = await sampleUsage(browser);
@@ -193,7 +232,8 @@ try {
   const { samples, submitted, gl } = await page.evaluate(() => ({ samples: window.samples, submitted: window.submitted, gl: window.gl }));
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
-  const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i]) : samples;
+  const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
+    : threadTimes ? await threadTimes(samples.length) : samples;
   // The first submission contributes work but has no preceding interval.
   const each = (n) => Math.round(n / (realtime ? submitted.length : samples.length));
   const sorted = frames.toSorted((a, b) => a - b);
@@ -207,7 +247,7 @@ try {
     start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), mapTiles,
     frames: submitted.length, callbacks: samples.length,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
-      : { metric: "callback CPU", hz }),
+      : { metric: threadTime ? "callback thread CPU" : "callback CPU", hz }),
     meanMs: Number((sorted.reduce((a, b) => a + b) / sorted.length).toFixed(2)),
     slowestFps: Number((1000 * second / slowest).toFixed(1)),
     p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), maxMs: at(1),
