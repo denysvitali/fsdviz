@@ -322,6 +322,12 @@ fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
         let weight = 0.5 * (1. - (a.distance(b) / 60.).min(1.));
         points[w] = p + (pull * weight).clamp_length_max(0.35);
     }
+    // A short loop or a turn back over the same tile cell can collapse
+    // to two identical endpoints. Keep the original bend: a zero chord
+    // has no direction and would leave the paint with just one point.
+    if points.windows(2).any(|p| p[0] == p[1]) {
+        return line.to_vec();
+    }
     let n = points.len();
     let dir = |i: usize| (points[i + 1] - points[i]).normalize_or_zero();
     // Directions leaving and arriving at each point.
@@ -453,6 +459,17 @@ pub mod tests {
         // A right angle stays one.
         let corner = build(&[road(Class::Service, false, &[[0., 0.], [40., 0.], [40., 40.]])], &[]);
         assert_eq!(corner.ways[0].line.len(), 3);
+    }
+
+    #[test]
+    fn a_short_return_to_the_same_tile_cell_keeps_a_paintable_line() {
+        for x in [0.5, 2.] {
+            let line = [[0., 0.], [x, 0.], [1., 0.], [0., 0.]];
+            let network = build(&[road(Class::Primary, false, &line)], &[]);
+            let points = &network.ways[0].line;
+            assert!(points.len() >= 2 && points.windows(2).all(|p| p[0] != p[1]));
+            assert_eq!(points.first(), points.last());
+        }
     }
 
     #[test]
