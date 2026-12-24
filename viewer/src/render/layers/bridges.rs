@@ -169,6 +169,8 @@ pub struct Works {
     /// culvert. They are roads on the ground like any other.
     level: Vec<Vec<Vec2>>,
     pub galleries: Vec<gallery::Gallery>,
+    /// Columns that a measured wall stands in for.
+    spare: Vec<Vec2>,
 }
 
 impl Works {
@@ -187,7 +189,7 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let mut works = Self { decks, streets, level, galleries: vec![] };
+        let mut works = Self { decks, streets, level, ..Self::default() };
         let owned = works.owned(route);
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
         lines::meet(&mut works.decks);
@@ -301,6 +303,19 @@ pub struct Look<'a> {
 }
 
 impl Overpasses {
+    /// Columns are a guess. None stands beside a wall measured to carry the
+    /// deck.
+    pub fn carried(&mut self, walls: &[[f64; 2]]) {
+        const BESIDE: f32 = 4.;
+        let Some(basis) = &self.basis else { return };
+        let walls: Vec<_> = walls.iter().map(|&p| { let [x, y] = basis.apply(p); Vec2::new(x as f32, y as f32) }).collect();
+        let spare: Vec<_> = self.works.decks.iter().flat_map(|d| &d.columns).map(|c| c.0).filter(|c| walls.iter().any(|w| w.distance(*c) < BESIDE)).collect();
+        if spare != self.works.spare {
+            self.works.spare = spare;
+            self.revision += 1;
+        }
+    }
+
     /// Metres driven start over in a new live window. The decks stay.
     pub fn renew(&mut self) {
         self.read = None;

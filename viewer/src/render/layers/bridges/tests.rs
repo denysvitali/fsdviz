@@ -64,6 +64,20 @@ fn neither_walls_nor_columns_stand_on_a_road_or_in_our_way() {
 }
 
 #[test]
+fn no_column_stands_beside_a_wall_that_carries_the_deck() {
+    let route = drive(&NORTH);
+    let works = plan(&[way(&[[-60., 0.], [60., 0.]], 4.)], &[road(&NORTH)], &route);
+    let (all, [x, y]) = (works.mesh().vertices.len(), works.decks[0].columns[0].0.to_array());
+    let mut over = Overpasses { works, basis: Some(Affine2::from_points([5., 7.], [6., 7.], [5., 8.])), ..Default::default() };
+    let mut left = |walls: &[[f64; 2]]| { over.carried(walls); (over.works.mesh().vertices.len(), over.revision) };
+    let wall = [f64::from(x) - 3., f64::from(y) - 7.];
+    let (some, _) = left(&[wall]);
+    assert!(some < all);
+    // The mesh is made again only when that changes.
+    assert_eq!([left(&[wall, wall]), left(&[]), left(&[[500., 0.]])], [(some, 1), (all, 2), (all, 2)]);
+}
+
+#[test]
 fn only_decks_above_us_have_an_underside() {
     let route = drive(&NORTH);
     let works = plan(&[way(&[[-30., 0.], [30., 0.]], 4.)], &[road(&NORTH)], &route);

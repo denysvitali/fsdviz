@@ -98,6 +98,8 @@ pub struct Built {
     soffits: Vec<Soffit>,
     /// Bumps when one arrives, leaves or moves.
     pub(super) version: u32,
+    /// Where measured walls carry a bridge, for its columns.
+    pub carrying: Vec<[f64; 2]>,
 }
 
 /// A house's face lies within this of its mapped front and along it, metres,
@@ -615,6 +617,7 @@ mod gpu {
             r.kerbs = [None, None];
             // Never infer a Live roadside from lane layout.
             let known = shown && (live || mapped) && self.remembered(r, f, !mapped);
+            if !known { r.built.carrying.clear(); }
             if shown && !live && !known { self.packet(r, f, section, mapped); }
             // Native warms empty instance pools before the first frame.
             if cfg!(feature = "native") || !self.instances.is_empty() || self.model.is_some() {
@@ -710,6 +713,8 @@ mod gpu {
                     before
                 });
                 self.faces = rising(&before, &runs(&new));
+                let side = self.sides[slot(&self.sides, &new).unwrap()].as_ref().unwrap();
+                r.built.carrying = side.lines.iter().flatten().flat_map(|line| (0..line.len()).filter(|&i| carries(&line[i])).map(|i| heading(line, i, &new.origin).0)).collect();
                 self.shown = Some((new.clone(), key));
             }
             let u = f64::from(u);

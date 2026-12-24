@@ -121,7 +121,7 @@ impl Works {
         for g in &self.galleries { g.frame(&mut Builder { out: &mut out, slot: 0 }); }
         for (k, deck) in self.decks.iter().enumerate() {
             let before = (out.vertices.len(), out.indices.len());
-            deck.mesh(k, &mut out);
+            deck.mesh(k, &self.spare, &mut out);
             if out.vertices.len() > MAX_VERTICES {
                 out.vertices.truncate(before.0);
                 out.indices.truncate(before.1);
@@ -141,7 +141,7 @@ impl Deck {
         }
     }
 
-    fn mesh(&self, k: usize, out: &mut Mesh) {
+    fn mesh(&self, k: usize, spare: &[Vec2], out: &mut Mesh) {
         let mut b = Builder { out, slot: 0 };
         let top = match self.kind { Kind::Railway => Finish::Railway, _ => Finish::Asphalt };
         let mut wall = None;
@@ -196,7 +196,7 @@ impl Deck {
             end(&mut b, &self.stations[i], e == 0);
             if self.abutment[e] { [true, false].iter().for_each(|&side| cap(&mut b, &self.stations[i], side)); }
         }
-        for &(at, top) in &self.columns { column(&mut b, at, top); }
+        for &(at, top) in self.columns.iter().filter(|c| !spare.contains(&c.0)) { column(&mut b, at, top); }
     }
 }
 

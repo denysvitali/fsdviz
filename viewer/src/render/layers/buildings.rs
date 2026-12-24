@@ -674,6 +674,7 @@ impl SceneLayer for RealBuildings {
             Data::Planned(plan) => Some(&**plan),
             _ => None,
         }), &r.scenery.details);
+        self.overpasses.carried(&r.built.carrying);
         r.street_map.overhead = self.overpasses.overhead.clone();
         // Reuse the local road grid to leave junction mouths open in
         // Satellite, including through a turn where alignment drops out.
