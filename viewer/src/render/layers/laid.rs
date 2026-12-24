@@ -174,6 +174,25 @@ fn parallel(own: &Fitted, other: &Fitted, r: &crate::analysis::pose::Relative, n
     ((offset(-2.)? - d).abs() < 0.3 && (offset(2.)? - d).abs() < 0.3).then_some(d)
 }
 
+/// The car can report one line twice, once in dashes. Where two lie on the
+/// same ink, only the longer stays. The two of a double line are further apart.
+fn thin(curves: &mut [Curve]) {
+    const INK: f64 = 0.12;
+    let len = |c: &Curve| c.iter().filter(|n| n.alpha >= 0.5).count();
+    let on = |n: &Node, main: &Curve| main.windows(2).any(|w| {
+        let ([x, z], [dx, dz]) = ([n.p[0] - w[0].p[0], n.p[1] - w[0].p[1]], [w[1].p[0] - w[0].p[0], w[1].p[1] - w[0].p[1]]);
+        let long = dx.hypot(dz);
+        w.iter().all(|m| m.alpha >= 0.5) && (0. ..=long * long).contains(&(x * dx + z * dz)) && long > 0.
+            && (x * dz - z * dx).abs() < INK * long && (n.dir[0] * dx + n.dir[1] * dz).abs() > 0.95 * long
+    });
+    let mut order: Vec<_> = (0..curves.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(len(&curves[i])));
+    for (k, &i) in order.iter().enumerate() {
+        let hidden: Vec<_> = curves[i].iter().map(|n| order[..k].iter().any(|&j| on(n, &curves[j]))).collect();
+        for (n, _) in curves[i].iter_mut().zip(hidden).filter(|(_, h)| *h) { n.alpha = 0.; }
+    }
+}
+
 /// The part of a curve on this band's ground. A solid line ends right at the
 /// seam: running on beside the next band's would show as a barb.
 fn cut(curve: &Curve, stations: &[f64], seams: [f64; 2], ours: impl Fn(f64) -> bool) -> Curve {
@@ -709,6 +728,7 @@ impl Laid {
                 for i in drop.into_iter().rev() { curves.remove(i); cyclists.remove(i); whole.remove(i); }
             }
         }
+        thin(&mut curves);
         // The map knows some crossings, by metres driven.
         let zebras: Vec<Zebra> = self.zebras.near(band.index).copied().collect();
         let known: Vec<f64> = zebras.iter().map(|z| band.track.station(z.at)).collect();
@@ -1209,6 +1229,20 @@ mod tests {
         let mut fork = tail;
         for n in &mut fork { n.p[0] -= n.p[1] * 0.15; }
         assert!(!spur(&fork, &[&main], alone));
+    }
+
+    #[test]
+    fn a_line_reported_twice_is_drawn_once() {
+        let line = |x: [f64; 2], n: i32, dash: f64| (0..n).map(|i| Node {
+            p: [x[0] + (x[1] - x[0]) * f64::from(i), -f64::from(i)], dir: [0., -1.], alpha: 1.,
+            look: Look { style: Style { dash, gap: dash, width: 0.13 }, yellow: false },
+        }).collect::<Curve>();
+        let shown = |c: &Curve| c.iter().filter(|n| n.alpha > 0.).count();
+        // Dashes on a solid line, the other line of a double one, and one
+        // that leaves the first after two metres.
+        let mut all = [line([1.35, 1.35], 8, 1.), line([1.3, 1.3], 14, 0.), line([1.55, 1.55], 13, 0.), line([1.3, 1.25], 10, 0.)];
+        thin(&mut all);
+        assert_eq!(all.each_ref().map(shown), [0, 14, 13, 7]);
     }
 
     #[test]
