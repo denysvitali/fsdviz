@@ -93,6 +93,11 @@ impl Canopy {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm_shadow(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        super::paint::warm_flat::<Tree>(kit, pass, &self.shadow, &self.group);
+    }
+
     pub fn visible(&self) -> bool {
         self.counts.iter().any(|&n| n > 0)
     }

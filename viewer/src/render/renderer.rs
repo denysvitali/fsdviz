@@ -58,6 +58,9 @@ pub trait Painter {
     /// Called only inside the discarded native material pass.
     #[cfg(feature = "native")]
     fn warm(&mut self, _pass: &mut wgpu::RenderPass<'_>) {}
+    /// The same for the pipelines of `shadow`, in a sun pass.
+    #[cfg(feature = "native")]
+    fn warm_shadow(&mut self, _pass: &mut wgpu::RenderPass<'_>) {}
     /// Geometry outside the model list needs its own shadow draw.
     fn casts_shadow(&self) -> bool { false }
     /// Depth from the sun (Full only).
@@ -1106,6 +1109,32 @@ impl Renderer {
         for id in empty {
             self.models[id].set_instances(&[]);
         }
+        self.warm_shadows();
+    }
+
+    /// The first tree or building can cast its shadow mid-drive.
+    #[cfg(feature = "native")]
+    fn warm_shadows(&mut self) {
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("warm shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.shadow_group, &[]);
+            for painter in &self.painters {
+                painter.borrow_mut().warm_shadow(&mut pass);
+            }
+        }
+        self.gpu.queue.submit([encoder.finish()]);
+        // The map was cleared: draw it again before anyone reads it.
+        self.shadow_at = None;
     }
 
     fn render(&mut self, present_at: Option<f64>) {
@@ -1400,6 +1429,17 @@ impl Renderer {
         }
         let mut current = None;
         let mut bound = Bound::default();
+        // One part through every material pipeline Full draws, whichever the
+        // resident models use: a sign or an obstacle can bring another.
+        #[cfg(feature = "native")]
+        if let Some(draw) = blended.first().filter(|_| _warm) {
+            let sides = [false, true].into_iter().flat_map(|double| [Kind::Opaque { double }, Kind::Painted { double }, Kind::Blend { double }]);
+            for kind in sides.chain([Kind::Sign, Kind::Footprint, Kind::Decal]) {
+                use_pipeline(&mut pass, &mut current, kind);
+                let m = &self.models[draw.model];
+                m.draw_part(&mut pass, &mut bound, &m.parts[draw.part], draw.instances.clone());
+            }
+        }
         // Contact shadows first, then glass layers, each far to near.
         batch_blends(blended);
         for draw in blended.drain(..) {

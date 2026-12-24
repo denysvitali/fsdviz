@@ -114,6 +114,11 @@ impl Hedges {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm_shadow(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        super::super::paint::warm_flat::<Strip>(kit, pass, &self.shadow, &self.group);
+    }
+
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
         if self.counts[0] == 0 { return; }
         pass.set_pipeline(if shadow { &self.shadow } else { &self.solid });

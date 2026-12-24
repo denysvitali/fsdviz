@@ -842,7 +842,12 @@ impl SceneLayer for Aerial {
                 // The AP pane builds these while hidden: our first bridge
                 // over sunken land comes up mid-drive.
                 #[cfg(feature = "native")]
-                p.raise();
+                {
+                    p.raise();
+                    // Also its roof photo and the mips of every tile.
+                    let blank = p.blank();
+                    p.compose(0, &[0.; 8], &[blank]);
+                }
                 let p = Rc::new(RefCell::new(p));
                 r.add_painter(p.clone());
                 p

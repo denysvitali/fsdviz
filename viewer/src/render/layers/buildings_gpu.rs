@@ -284,6 +284,13 @@ impl BuildingsPainter {
         self.kit.group("buildings", &self.layout, &entries)
     }
 
+    /// A tile without buildings.
+    #[cfg(feature = "native")]
+    fn warm_group(&self) -> wgpu::BindGroup {
+        let uniform = self.kit.uniform("buildings warm", &<TileUniform as bytemuck::Zeroable>::zeroed());
+        self.group(&uniform, &self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, &STANDING))
+    }
+
     /// Rebuilds the pipelines when the scene target changed.
     pub fn retarget(&mut self, target: crate::render::renderer::Target) {
         if self.kit.target != target {
@@ -382,13 +389,17 @@ impl BuildingsPainter {
 impl Painter for BuildingsPainter {
     #[cfg(feature = "native")]
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
-        let uniform = self.kit.uniform("buildings warm", &<TileUniform as bytemuck::Zeroable>::zeroed());
-        let parts = self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, &STANDING);
-        let group = self.group(&uniform, &parts);
+        let group = self.warm_group();
         for pipeline in self.pipelines.photo.iter().chain(&self.pipelines.map) {
             super::paint::warm_flat::<Vertex>(&self.kit, pass, pipeline, &group);
         }
         self.bridges.warm(&self.kit, pass);
+    }
+
+    #[cfg(feature = "native")]
+    fn warm_shadow(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+        super::paint::warm_flat::<Vertex>(&self.kit, pass, &self.pipelines.shadow, &self.warm_group());
+        self.bridges.warm_shadow(&self.kit, pass);
     }
 
     fn cull(&mut self, frame: &crate::render::uniforms::FrameUniform) {

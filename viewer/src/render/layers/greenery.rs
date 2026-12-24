@@ -53,6 +53,12 @@ mod layer {
             self.hedges.warm(&self.kit, pass);
         }
 
+        #[cfg(feature = "native")]
+        fn warm_shadow(&mut self, pass: &mut wgpu::RenderPass<'_>) {
+            self.canopy.warm_shadow(&self.kit, pass);
+            self.hedges.warm_shadow(&self.kit, pass);
+        }
+
         fn casts_shadow(&self) -> bool {
             self.visible && self.shadows
         }

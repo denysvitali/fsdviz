@@ -102,6 +102,11 @@ impl Bridges {
         }
     }
 
+    #[cfg(feature = "native")]
+    pub fn warm_shadow(&self, kit: &Kit, pass: &mut wgpu::RenderPass<'_>) {
+        super::paint::warm_flat::<Vertex>(kit, pass, &self.shadow, &self.group);
+    }
+
     pub fn visible(&self) -> bool {
         self.shown && self.mesh.as_ref().is_some_and(|m| m.3[2] > 0)
     }
