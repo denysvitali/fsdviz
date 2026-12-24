@@ -82,7 +82,8 @@ fn shade(c: vec3f, a: f32, s: vec4f, aa: vec2f) -> vec4f {
     }
     if (style == FENCE) {
         // v up the fence (0…1): a gradient that dies out by the top.
-        let v = s.y;
+        // Multisampling can ask for it just past an edge.
+        let v = saturate(s.y);
         let body = 0.5 * pow(1. - v, 2.4);
         let foot = 1. - smoothstep(0., 0.06, v);
         return vec4f(c, min(1., body + 0.5 * foot) * a);
@@ -99,7 +100,7 @@ fn shade(c: vec3f, a: f32, s: vec4f, aa: vec2f) -> vec4f {
         // parted from the next zone.
         let len = abs(s.w);
         let ends = smoothstep(0.03, 0.08, min(s.y, len - s.y));
-        let wash = 0.05 + 0.55 * pow(s.x, 1.4) + 0.5 * inside(abs(s.x - 0.975), 0.025, aa.x);
+        let wash = 0.05 + 0.55 * pow(saturate(s.x), 1.4) + 0.5 * inside(abs(s.x - 0.975), 0.025, aa.x);
         return vec4f(c, min(wash, 1.) * inside(s.x, 1., aa.x) * ends * a * pulse(s.w < 0.));
     }
     if (style == CHIP) {

@@ -94,7 +94,7 @@ fn fs_town(in: TownOut) -> @location(0) vec4f {
     var color = env_lit(albedo * select(1.0, 0.65, glass), n, in.world);
     if (glass) {
         let view = normalize(frame.camera.xyz - in.world);
-        let fresnel = 0.06 + 0.5 * pow(1.0 - max(dot(n, view), 0.0), 5.0);
+        let fresnel = 0.06 + 0.5 * schlick(dot(n, view));
         color += sky_reflection(reflect(-view, n), 0.12) * fresnel * frame.sky.w;
     }
     return env_out(color, in.world);

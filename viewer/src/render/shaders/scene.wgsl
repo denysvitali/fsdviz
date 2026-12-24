@@ -572,6 +572,13 @@ fn haze(world: vec3f) -> f32 {
     return mix(scenery_haze(open, r), smoothstep(5.0, 44.0, r) * 0.94, frame.ground.w);
 }
 
+// Schlick's (1 - cosine)⁵. The cosine of two unit vectors can round to more
+// than 1, and `pow` of a negative number is NaN: a stray pixel for the bloom.
+fn schlick(cosine: f32) -> f32 {
+    let x = saturate(1.0 - cosine);
+    return x * x * x * x * x;
+}
+
 fn ggx(n_dot_h: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
     let a2 = a * a;
@@ -1287,7 +1294,7 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
     if (n_dot_l > 0.) {
         shadow = sun_visibility(in.world, n);
     }
-    let fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+    let fresnel = f0 + (1.0 - f0) * schlick(dot(h, v));
     // Smith visibility (approximate, Kelemen) with GGX distribution.
     let specular = fresnel * ggx(n_dot_h, roughness) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
     // A point sun on a small glossy mesh otherwise produces flashing
@@ -1328,7 +1335,7 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
 
     var coat = vec3f(0.0);
     if (material.flags.z > 0.0) {
-        let coat_f = 0.04 + 0.96 * pow(1.0 - n_dot_v, 5.0);
+        let coat_f = 0.04 + 0.96 * schlick(n_dot_v);
         let spec = ggx(n_dot_h, 0.19) * 0.25 / max(dot(l, h) * dot(l, h), 0.1);
         coat = material.flags.z * (mask.r + mask.b) * coat_f * (probe * env + spec / (1. + spec) * incident);
     }

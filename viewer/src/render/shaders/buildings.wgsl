@@ -145,7 +145,7 @@ fn facade_bay(input: BuildingOut, wall: vec3f, uv: vec2f, row: f32, variant: f32
     // glass, wood and metal colours and add a cool reflection at grazing angles.
     let value = dot(sample, vec3f(0.2126, 0.7152, 0.0722));
     let stucco = smoothstep(0.29, 0.69, value);
-    let glass = sample * vec3f(0.80, 0.89, 1.04) + vec3f(0.06, 0.085, 0.12) * pow(1.0 - facing, 3.0);
+    let glass = sample * vec3f(0.80, 0.89, 1.04) + vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
     let finish = mix(glass, wall * (value / 0.76), stucco);
     let border = min(uv, 1.0 - uv);
     let feather = smoothstep(0.0, 0.06, min(border.x, select(border.y, 1.0 - uv.y, row == 3.0)));
