@@ -216,7 +216,9 @@ impl Default for InFlight {
 
 impl InFlight {
     const MAX: usize = 3;
-    const AHEAD_MS: f64 = 1000. / 30.;
+    /// Leaves room for two that each seem to take a 60 Hz refresh, as they
+    /// do when the page is too busy to hear of them any sooner.
+    const AHEAD_MS: f64 = 40.;
     /// A GPU this slow has little of a 60 Hz refresh to spare.
     const STRAINED_MS: f64 = 12.;
 
@@ -238,10 +240,9 @@ impl InFlight {
     }
 
     /// Whether another frame may start.
-    pub fn room(&mut self, now: f64) -> bool {
-        let Some(start) = self.since() else { return true };
+    pub fn room(&mut self) -> bool {
         let (n, cost) = (self.submitted.len(), self.costs[0].min(self.costs[1]));
-        let room = n < Self::MAX && n as f64 * cost.max(now - start) < Self::AHEAD_MS;
+        let room = n == 0 || (n < Self::MAX && n as f64 * cost < Self::AHEAD_MS);
         self.behind |= !room && cost.is_finite() && cost > Self::STRAINED_MS;
         room
     }
@@ -459,7 +460,7 @@ mod tests {
                 while done.front().is_some_and(|&at| at <= t) {
                     frames.finish(done.pop_front().unwrap());
                 }
-                if frames.room(t) {
+                if frames.room() {
                     frames.submit(t);
                     done.push_back(done.back().map_or(t, |&last| f64::max(last, t)) + gpu);
                     most = most.max(done.len());
@@ -468,6 +469,15 @@ mod tests {
             most
         };
         assert_eq!([5., 15., 25., 40., 400.].map(most), [3, 3, 2, 1, 1]);
+        // A page too busy to hear of light frames before its next callback
+        // must not take them for slow ones.
+        let mut frames = InFlight::default();
+        for t in (0..10).map(|i| f64::from(i) * 16.7) {
+            frames.submit(t);
+            if t > 0. { frames.finish(t + 1.); }
+        }
+        frames.submit(167.);
+        assert!(frames.room() && !frames.take_behind());
     }
 
     #[test]
@@ -476,20 +486,23 @@ mod tests {
         assert_eq!(frames.since(), None);
         frames.submit(10.);
         // The first can hide shader compiles: nothing joins it.
-        assert!(!frames.room(11.));
+        assert!(!frames.room());
         frames.finish(1000.);
         frames.submit(1010.);
         frames.finish(1015.);
         frames.submit(1020.);
-        assert!(frames.room(1022.));
+        assert!(frames.room());
         frames.submit(1025.);
         assert_eq!(frames.since(), Some(1020.));
         frames.finish(1030.);
         assert_eq!(frames.since(), Some(1030.));
-        // A frame that suddenly takes long lets no more join it.
-        assert!(frames.room(1040.) && !frames.room(1070.));
-        // It isn't slow frame after frame.
-        assert!(!frames.take_behind());
+        // A single long one doesn't count as a slow GPU. Two do.
+        frames.finish(1130.);
+        frames.submit(1130.);
+        assert!(frames.room() && !frames.take_behind());
+        frames.finish(1230.);
+        frames.submit(1230.);
+        assert!(!frames.room() && frames.take_behind() && !frames.take_behind());
     }
 
     #[test]

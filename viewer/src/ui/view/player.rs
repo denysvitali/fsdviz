@@ -319,7 +319,7 @@ pub fn Player(
         // Skip the whole update, including uploads, while enough waits for
         // the GPU. Preserve elapsed playback time across skipped callbacks.
         // A lost scene waits for `watch` to replace it.
-        let room = scene.with_value(|sc| sc.as_ref().is_none_or(|sc| sc.in_flight().room(began)));
+        let room = scene.with_value(|sc| sc.as_ref().is_none_or(|sc| sc.in_flight().room()));
         if !room || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
             return true;
         }

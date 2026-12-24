@@ -477,7 +477,7 @@ mod clock_tests {
                     flight.finish(f64::max(at, idle));
                     replies.pop_front();
                 }
-                if !flight.room(t) { continue; }
+                if !flight.room() { continue; }
                 clock.replay(t, true, flight.take_behind()).unwrap();
                 let now = clock.budget.detail().scale;
                 steps += u32::from(now != scale);
