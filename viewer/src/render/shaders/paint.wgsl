@@ -10,7 +10,7 @@ struct Flat {
     paint: vec4f,
     // cos/sin of the car heading, east, north (ground texture coordinates)
     pose: vec4f,
-    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth
+    // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth, laid road
     mode: vec4f,
     // Of `remembered` in env_common.wgsl.
     memory: vec4f,
@@ -83,7 +83,12 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     // stripes at the 12 m handoff, even while the surfaces blend.
     let behind = step(12.0, in.world.z) * flat.paint.z;
     let slot = select(1.0 - behind, behind, flat.paint.y > 0.5);
-    let alpha = coverage * slot * (1.0 - smoothstep(61.0, 94.0, length(in.world.xz)));
+    let r = length(in.world.xz);
+    // The paint of a laid road goes on until its dashes are finer than the
+    // pixels, wherever the camera is.
+    let pixel = max(length(dpdx(in.world.xz)), length(dpdy(in.world.xz)));
+    let laid = (1.0 - smoothstep(1.2, 3.0, pixel)) * (1.0 - smoothstep(240.0, 310.0, r));
+    let alpha = coverage * slot * select(1.0 - smoothstep(61.0, 94.0, r), laid, flat.mode.w > 0.5);
     if (simple) {
         // White and yellow on asphalt, graphite and cyan on plain ground.
         // The alpha carries the same lane confidence in both palettes.

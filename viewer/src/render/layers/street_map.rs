@@ -14,11 +14,13 @@ pub mod walks;
 
 use super::bridges::{Overhead, ALONGSIDE};
 use super::buildings_mesh::Plan;
+use super::laid::streets::{Mapped, REACH};
 use crate::analysis::crossings::Zebra;
 use crate::analysis::geo::GeoFrame;
 use crate::scenery::details::{Class, Nearby};
 use crate::scenery::{tile::around, TileId};
 use glam::{Vec2, Vec3, Vec3Swizzles};
+use std::rc::Rc;
 
 pub const SIZE: usize = 512;
 const STEP: f32 = 0.75;
@@ -150,7 +152,9 @@ pub struct StreetMap {
     /// What the sidewalks of both maps and of our own road go by.
     pub town: town::Town,
     /// Bridges above our road, which are not part of this map.
-    pub overhead: std::rc::Rc<Overhead>,
+    pub overhead: Rc<Overhead>,
+    /// Grows with the tiles, but not when the map around the car is drawn anew.
+    pub known: u64,
 }
 
 impl StreetMap {
@@ -170,6 +174,32 @@ impl StreetMap {
     /// Each tile's roads and paint, while the map is drawn.
     pub fn networks(&self) -> impl Iterator<Item = &tiles::Tile> {
         self.tiles.iter().filter(|_| self.near.anchor.is_some())
+    }
+
+    /// The streets around the car, in the scene of `geo`. None without a map
+    /// there.
+    pub fn around(&self, geo: &GeoFrame) -> Option<Mapped> {
+        let car = geo.car();
+        self.networks().find(|t| TileId::containing(car.0, car.1, t.id.z) == t.id)?;
+        let mut found = Mapped::default();
+        for t in self.networks() {
+            let to = geo.enu_to_scene(t.id.center());
+            let place = |p: Vec2| to.transform_point3(p.extend(0.)).xz();
+            let here = to.inverse().transform_point3(Vec3::ZERO).xy();
+            for way in &t.network.ways {
+                let reach = Vec2::splat(REACH + way.half);
+                let near = |w: &[Vec2]| w[0].min(w[1]).cmple(here + reach).all() && w[0].max(w[1]).cmpge(here - reach).all();
+                // A deck only makes sense as a whole.
+                if way.structure && !way.line.windows(2).any(near) { continue; }
+                let last = way.line.len().saturating_sub(2);
+                found.roads.extend(way.line.windows(2).enumerate().filter(|(_, w)| way.structure || near(w)).map(|(i, w)| raster::Segment {
+                    a: place(w[0]), b: place(w[1]), half: way.half,
+                    ends: [i == 0, i == last].map(|end| end && way.ring.is_none()), structure: way.structure, class: way.class,
+                }));
+            }
+            found.islands.extend(t.network.rings.iter().map(|r| (place(r.centre), r.radius - r.half)).filter(|(p, r)| *r >= 1. && p.length() < REACH + r));
+        }
+        Some(found)
     }
 
     /// The zebras within a few car lengths, in the scene of `geo`.
@@ -238,7 +268,11 @@ impl StreetMap {
             if !whole && !turn() { return true; }
             while let Some(mut next) = level.redraw.take() {
                 if next.step(geo, features.clone(), details, &self.town) {
-                    if grid.step == NEAR.step { self.tiles = next.networks; }
+                    if grid.step == NEAR.step {
+                        let same = self.tiles.iter().map(|t| Rc::as_ptr(&t.network)).eq(next.networks.iter().map(|t| Rc::as_ptr(&t.network)));
+                        self.known += u64::from(!same);
+                        self.tiles = next.networks;
+                    }
                     *level = Level { anchor: Some(next.anchor), source: next.source, pixels: next.pixels, islands: next.islands, land: next.painter.land, redraw: None, revision: level.revision + 1 };
                     break;
                 }

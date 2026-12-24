@@ -2,12 +2,14 @@
 //! a crossing, and a blob in a single scan can be anything: the map settles
 //! both. Where the car saw one, that is its exact place.
 use super::kerb::{cell, Widths};
+use super::streets::Mapped;
 use super::{all_poses, to_plane, to_scene, Band, Place, Span, Track, BAND};
 use crate::analysis::crossings::{Stripe, Zebra};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample};
 use crate::analysis::route::Pose;
 use crate::log::model::Log;
 use crate::render::layers::street_map::walks::Side;
+use crate::scenery::snap::Nudge;
 
 /// A seen crossing this close along the road is the mapped one, metres.
 pub(super) const SAME: f64 = 9.0;
@@ -23,8 +25,12 @@ const WIDER: f64 = 2.0;
 pub struct Map<'a> {
     /// Changes with the map and its place.
     pub version: u64,
+    /// The user's own correction of that place.
+    pub by_hand: Nudge,
     /// The zebras around a pose of the recording, in its scene.
     pub zebras: &'a dyn Fn(&PoseSample) -> Vec<Zebra>,
+    /// The streets there, None while they aren't known.
+    pub streets: &'a dyn Fn(&PoseSample) -> Option<Mapped>,
     /// Changes when `sides` can tell more.
     pub known: u64,
     /// The sides of the street it drove along at a pose, None until known.
@@ -32,7 +38,10 @@ pub struct Map<'a> {
 }
 
 impl Map<'_> {
-    pub const NONE: Map<'static> = Map { version: 0, zebras: &|_| vec![], known: 0, sides: &|_| None };
+    pub const NONE: Map<'static> = Map {
+        version: 0, by_hand: Nudge { right: 0., forward: 0., yaw: 0. }, zebras: &|_| vec![], streets: &|_| None,
+        known: 0, sides: &|_| None,
+    };
 }
 
 /// The zebras on our road by the band they lie in, in the pose plane. Each

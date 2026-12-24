@@ -35,6 +35,8 @@ const LONE: usize = 6;
 pub(super) struct Lined {
     /// Its kerbs, `POINTS` each.
     pub kerbs: [Vec<Lip>; 2],
+    /// How far they are from the path, and how sure that is.
+    pub off: [Vec<[f32; 2]>; 2],
     /// What people on foot find there (barriers/verge.rs `footing`), by the
     /// stations of a sidewalk.
     pub foot: [[f32; EACH]; 2],
@@ -42,9 +44,9 @@ pub(super) struct Lined {
     pub posts: [Vec<Stood>; 2],
 }
 
-/// `width` is that of the road at a station, left and right. `area` is the
-/// scan of where the car could drive.
-pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) -> [f64; 2], area: Option<&[u8]>) -> Lined {
+/// `width` is that of the road at a station, left and right, as the car saw it
+/// and as mapped. `area` is the scan of where the car could drive.
+pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) -> [[f64; 2]; 2], area: Option<&[u8]>) -> Lined {
     let start = band.index as f64 * BAND - MARGIN;
     let times = all_poses!(log, route => {
         let run = &route[stretch.first..=stretch.last];
@@ -53,15 +55,18 @@ pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) ->
     });
     let stations = (0..POINTS + 2 * AROUND).map(|i| start + (i as f64 + 0.5) * f64::from(STEP));
     let places: Vec<_> = stations.map(|s| (band.track.place(s), width(s))).collect();
+    let mut found = [vec![], vec![]];
     let lines = [0, 1].map(|side| {
         let sign = if side == 1 { 1. } else { -1. };
         let at = |(p, u): ([f64; 2], [f64; 2]), off: f64| [p[0] + sign * u[1] * off, p[1] - sign * u[0] * off];
-        let mut off: Vec<_> = places.iter().map(|&(place, width)| {
+        let first: Vec<_> = places.iter().map(|&(place, [width, mapped])| {
             let from = (width[side] - NEAR[0]).max(DRIVEN_HALF_WIDTH - 0.5);
-            let steps = ((width[side] + NEAR[1] - from) / 0.25) as usize;
+            let steps = ((width[side].max(mapped[side]) + NEAR[1] - from) / 0.25) as usize;
             let blocked = |off: &f64| area.zip(texel(to_scene(&band.origin, at(place, *off)))).is_some_and(|(a, i)| a[i] > EDGE);
-            (0..=steps).map(|k| from + 0.25 * k as f64).find(blocked).unwrap_or(width[side])
+            (0..=steps).map(|k| from + 0.25 * k as f64).find(blocked)
         }).collect();
+        let mut off: Vec<_> = first.iter().zip(&places).map(|(first, (_, [width, _]))| first.unwrap_or(width[side])).collect();
+        found[side] = first.iter().map(Option::is_some).collect();
         for pick in [f64::max, f64::min, f64::min, f64::max] { off = rank(&off, LONE, pick); }
         let line = (0..off.len()).map(|i| {
             let near = &off[i.saturating_sub(3)..(i + 4).min(off.len())];
@@ -88,7 +93,14 @@ pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) ->
         const RUN: usize = POINTS / EACH;
         let foot = footing(&lips);
         lined.foot[side] = std::array::from_fn(|k| foot[AROUND + k * RUN..][..RUN].iter().sum::<f32>() / RUN as f32);
-        lined.kerbs[side] = lips[AROUND..AROUND + POINTS].to_vec();
+        let own = AROUND..AROUND + POINTS;
+        lined.off[side] = own.clone().map(|i| {
+            let place = band.track.locate(evidence.plane(lips[i].at + centre));
+            let sure = found[side][i] && place.right == (side == 1);
+            // Where the car drove is road.
+            [place.off.max(DRIVEN_HALF_WIDTH) as f32, if sure { lips[i].sure } else { 0. }]
+        }).collect();
+        lined.kerbs[side] = lips[own].to_vec();
     }
     lined
 }
@@ -105,10 +117,11 @@ mod tests {
             let road = scene.play(time, time);
             (50..130).map(|x| i32::from(road.texel([x.into(), -3.7 * side])[1])).collect::<Vec<_>>()
         };
-        // At 26 m it is out of sight. No sidewalk passes it.
+        // Green is 64 at a wall and 255 along a sidewalk, which passes none.
+        // At 26 m it is out of sight.
         let known = foot(2., 1.);
         for (x, v) in (50..).zip(&known) {
-            if (71..110).contains(&x) { assert!(*v < 10, "{x} {v}"); }
+            if (71..110).contains(&x) { assert!(*v < 72, "{x} {v}"); }
             if !(58..122).contains(&x) { assert!(*v > 253, "{x} {v}"); }
         }
         assert!(foot(2., -1.).iter().all(|v| *v > 253));

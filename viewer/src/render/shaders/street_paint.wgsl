@@ -90,7 +90,7 @@ fn past_seen(world: vec2f) -> f32 {
     // A recording's whole road is a square that wraps around.
     if (textureDimensions(seen).x == textureDimensions(seen).y) {
         let laid = textureSampleLevel(seen, seen_sampler, at / 768.0, 0.0);
-        return 4.0 - 8.0 * max(laid.r, laid.b);
+        return 4.0 - 5.8 * laid.b;
     }
     let size = vec2f(255.0, 384.0);
     let pixel = at * 3.0 + vec2f(127.0, 329.5);
@@ -172,9 +172,7 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     }
     // Recorded paint is the evidence on every lane the car saw.
     cover *= 1.0 - remembered(scanned_map, seen_sampler, streets.memory, streets.scanned, in.world.xz);
-    // It ends sooner than the road that was laid.
-    let recorded = 1.0 - smoothstep(94.0, 110.0, r);
-    cover *= mix(1.0, smoothstep(0.6, 2.6, past_seen(in.world.xz)), recorded) * near;
+    cover *= smoothstep(0.6, 2.6, past_seen(in.world.xz)) * near;
     if (cover < 0.004) {
         discard;
     }

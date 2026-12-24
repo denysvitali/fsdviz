@@ -3,7 +3,7 @@
 //! Every band writes its own stretch once, far ahead, and it stays as it is
 //! until the car is out of reach. So no kerb moves as the car gets near, and
 //! playing costs a band at a time however far the road is laid.
-use super::kerb::{eased, GRID, NARROW};
+use super::kerb::{eased, measured, GRID, NARROW};
 use super::lined::POINTS;
 use super::trunks::{rows, Trunk};
 use super::{to_plane, Band, Laid, Place, Track, BAND, BEHIND, NEAR};
@@ -11,6 +11,7 @@ use crate::analysis::barriers::outline::Lip;
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::world::DRIVEN_HALF_WIDTH;
 use crate::render::layers::barriers::verge::footing;
+use crate::render::layers::street_map::raster::Near;
 use std::f64::consts::FRAC_PI_2;
 
 /// Texels to a side and per metre. Its half reaches past the haze.
@@ -28,6 +29,8 @@ pub(super) const DRAWN: i64 = 27;
 pub(super) const SHAPED: i64 = 7;
 /// Metres to either side of the path a band speaks for.
 const SIDE: f64 = 24.;
+/// And past its ground, for the texels that are filtered with the last of it.
+const MARGIN: f64 = 1.;
 /// The kerb is worked out every few texels.
 const BLOCK: i32 = 4;
 const CORNER: f64 = BLOCK as f64 / SCALE;
@@ -36,14 +39,33 @@ const PAST: usize = 2;
 /// Distances reach this far to either side of an edge, metres.
 const RIM: f64 = 4.;
 
+/// The least green of ground that was laid (aerial.wgsl `laid`).
+const KNOWN: f32 = 64.;
+
 /// Metres to a level: 255 well inside, 0 well outside.
 fn level(past: f64) -> u8 {
     (127.5 - past * (127.5 / RIM)).round().clamp(0., 255.) as u8
 }
 
+/// The same for our own road, steeper as aerial.wgsl and street_paint.wgsl
+/// read it.
+fn own(past: f64) -> u8 {
+    ((4. - past) * (255. / 5.8)).round().clamp(0., 255.) as u8
+}
+
 fn metres(level: f32) -> f32 {
     RIM as f32 * (1. - level * (2. / 255.))
 }
+
+/// What lines a kerb, 0 to 1. Up to a half it is what people on foot find
+/// there (barriers/verge.rs `footing`), from there on the share of a sidewalk.
+fn lining(foot: f32, walk: f32) -> f32 {
+    if walk > 0. { 0.5 + 0.5 * walk } else { 0.5 * foot }
+}
+
+/// Metres to the measured kerb and how sure that is, and what lines it
+/// ([`lining`]), every half metre from a band before the one drawn to one after.
+type Measured = [f32; 3];
 
 /// The ids of the bands a stretch is drawn from, 0 for one still missing, and
 /// the sidewalks along it.
@@ -56,17 +78,19 @@ struct Drawn {
     of: Made,
     id: u32,
     kerbs: [Vec<f64>; 2],
-    /// Their sidewalks, from a band before this one to one after.
-    walks: [Vec<f32>; 2],
+    /// What was measured along them.
+    lined: [Vec<Measured>; 2],
     /// The first and last cell of its ground.
     cells: [[i32; 2]; 2],
 }
 
 #[derive(Clone)]
 pub struct Course {
-    /// Distance to the kerb in red as in street_map/seen.rs, how much of a
-    /// sidewalk that kerb has in green, paint in blue and the distance to paved
-    /// ground beside the road in alpha.
+    /// Distance to the kerb in red as in street_map/seen.rs, of the mapped
+    /// streets around it too. In green what lines that kerb ([`lining`]) from
+    /// [`KNOWN`] up, or less where nothing was laid. In blue the distance to
+    /// our own road and its paint alone ([`own`]) and in alpha that to paved
+    /// ground beside it.
     pub texels: Vec<u8>,
     /// Trees in rows along it.
     pub trunks: Vec<Trunk>,
@@ -174,19 +198,30 @@ impl Laid {
         }))
     }
 
-    /// How much of a sidewalk the kerbs of a band and of its neighbours have,
-    /// left and right. It ends at a wall.
-    fn sidewalks(&self, index: i64) -> [Vec<f32>; 2] {
+    /// What was measured along a band's kerbs, left and right.
+    fn lined(&self, index: i64) -> [Vec<Measured>; 2] {
         const AROUND: i64 = 3;
         [0, 1].map(|side| {
-            let line: Vec<Lip> = (index - AROUND..=index + AROUND).flat_map(|k| match self.band(k).and_then(|b| b.laid.as_ref()) {
-                Some(l) => l.lined.kerbs[side].clone(),
-                None => vec![Lip::default(); POINTS],
-            }).collect();
-            let foot = &footing(&line)[(AROUND as usize - 1) * POINTS..(AROUND as usize + 2) * POINTS];
-            foot.iter().enumerate().map(|(i, foot)| {
+            let (mut line, mut off) = (vec![], vec![]);
+            for k in index - AROUND..=index + AROUND {
+                match self.band(k).and_then(|b| b.laid.as_ref()).map(|l| &l.lined).filter(|l| l.kerbs[side].len() == POINTS) {
+                    Some(l) => {
+                        line.extend_from_slice(&l.kerbs[side]);
+                        off.extend_from_slice(&l.off[side]);
+                    }
+                    None => {
+                        line.extend([Lip::default(); POINTS]);
+                        off.extend([[0.; 2]; POINTS]);
+                    }
+                }
+            }
+            let own = (AROUND as usize - 1) * POINTS..(AROUND as usize + 2) * POINTS;
+            let kerb = &measured(&off)[own.clone()];
+            kerb.iter().zip(&footing(&line)[own]).enumerate().map(|(i, (&[off, sure], &foot))| {
                 let at = (index - 1) as f64 * BAND + (i as f64 + 0.5) * (BAND / POINTS as f64);
-                self.walks.share(at, side) * (2.2 * foot - 0.1).clamp(0., 1.)
+                // A sidewalk ends at a wall.
+                let walk = self.walks.share(at, side) * (2.2 * foot - 0.1).clamp(0., 1.);
+                [off, sure, lining(foot, walk)]
             }).collect()
         })
     }
@@ -274,11 +309,11 @@ impl Course {
         while let Some(&k) = self.queue.last().filter(|&&k| !drew || near(k)) {
             self.queue.pop();
             let (Some(band), Some(kerbs)) = (laid.band(k), laid.kerbs(k)) else { continue };
-            let (of, walks) = (laid.made_of(k), laid.sidewalks(k));
-            match self.drawn.iter_mut().find(|d| d.index == k && d.id == band.id && d.kerbs == kerbs && d.walks == walks) {
+            let (of, lined) = (laid.made_of(k), laid.lined(k));
+            match self.drawn.iter_mut().find(|d| d.index == k && d.id == band.id && d.kerbs == kerbs && d.lined == lined) {
                 Some(same) => same.of = of,
                 None => {
-                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, walks, cells: [[0; 2]; 2] });
+                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, lined, cells: [[0; 2]; 2] });
                     drew = true;
                 }
             }
@@ -306,7 +341,7 @@ impl Course {
             let mut used = false;
             for row in y..y + CELL as usize {
                 let texels = row * SIZE + x..row * SIZE + x + CELL as usize;
-                used |= self.owner[texels.clone()].iter().any(|&o| o != 0);
+                used |= self.texels[4 * texels.start..4 * texels.end].iter().any(|&t| t != 0);
                 self.owner[texels.clone()].fill(0);
                 self.taken[texels.clone()].fill(0);
                 self.texels[4 * texels.start..4 * texels.end].fill(0);
@@ -345,17 +380,21 @@ impl Course {
             let k = s as usize;
             p.off - (kerb[k] + (kerb[(k + 1).min(kerb.len() - 1)] - kerb[k]) * s.fract())
         };
-        let foot = |p: &Place| {
-            let line = &drawn.walks[usize::from(p.right)];
-            f64::from(line[(((p.at - start) / BAND + 1.) * POINTS as f64).clamp(0., line.len() as f64 - 1.) as usize])
+        let lined = |p: &Place| {
+            let line = &drawn.lined[usize::from(p.right)];
+            let s = (((p.at - start) / BAND + 1.) * POINTS as f64 - 0.5).clamp(0., line.len() as f64 - 1.);
+            let (a, b, t) = (line[s as usize], line[(s as usize + 1).min(line.len() - 1)], s.fract() as f32);
+            [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t)
         };
-        let corners: Vec<[f64; 4]> = (0..grid[0] * grid[1]).map(|n| {
+        let corners: Vec<[f64; 9]> = (0..grid[0] * grid[1]).map(|n| {
             // Where a texel's middle would be.
             let p = locate([first[0] + (n % grid[0]) as i32, first[1] + (n / grid[0]) as i32].map(|v| f64::from(v) * CORNER + 0.5 / SCALE));
-            [past(&p), p.off, p.at, foot(&p)]
+            let ([lip, sure, lining], [e, n]) = (lined(&p), p.unit());
+            [past(&p), p.off, p.at, lining.into(), p.off - f64::from(lip), sure.into(), e, n, if p.right { p.off } else { -p.off }]
         }).collect();
         let owner = |at: f64| ((at / BAND).floor() as i64).clamp(laid.ends[0], laid.ends[1]);
         let mut mine = vec![false; patch.pixels.len()];
+        let mut margin = vec![];
         let mut offs = vec![0_f32; patch.pixels.len()];
         for j in 0..size[1] {
             for i in 0..size[0] {
@@ -370,10 +409,23 @@ impl Course {
                 let n = j * size[0] + i;
                 offs[n] = mix(1) as f32;
                 mine[n] = mix(1) < SIDE && owner(at) == band.index;
-                if !mine[n] { continue; }
-                patch.pixels[n][0] = level(mix(0));
-                // Nobody asks away from the kerb.
-                if mix(0).abs() < RIM { patch.pixels[n][1] = (255. * mix(3)).round() as u8; }
+                if !mine[n] {
+                    if mix(1) >= SIDE + MARGIN || !(start - MARGIN..start + BAND + MARGIN).contains(&at) { continue; }
+                    margin.push(n);
+                }
+                let past = mix(0) as f32;
+                let kerb = [mix(4) as f32, mix(5) as f32];
+                let past = if let Some(streets) = &band.streets {
+                    let [x, y] = t.map(|v| (f64::from(v) + 0.5) / SCALE);
+                    let road = glam::DVec2::new(mix(6), mix(7)).as_vec2() * (offs[n] - past).max(1.);
+                    let cell = (((at - start) / GRID).max(0.) as usize).min(NARROW.len() - 1);
+                    streets.past([x, -y], (cell, mix(8) as f32), Near { d: past, road, beside: true }, kerb)
+                } else {
+                    [past + (kerb[0] - past) * kerb[1]; 2]
+                };
+                patch.pixels[n][0] = level(past[0].into());
+                patch.pixels[n][2] = own(past[1].into());
+                patch.pixels[n][1] = (KNOWN + (255. - KNOWN) * mix(3) as f32).round() as u8;
             }
         }
 
@@ -412,6 +464,12 @@ impl Course {
             }
         }
 
+        for n in margin {
+            let i = slot([corner[0] + (n % size[0]) as i32, corner[1] + (n / size[0]) as i32]);
+            // Nobody's ground yet, so it doesn't count as laid.
+            let [past, _, own, _] = patch.pixels[n];
+            if self.owner[i] == 0 { self.texels[4 * i..4 * i + 4].copy_from_slice(&[past, 0, own, 0]); }
+        }
         let own = tag(band.index);
         for (n, pixel) in patch.pixels.iter_mut().enumerate().filter(|(n, _)| mine[*n]) {
             // The lane driven stays road, however near the vehicles stand.
@@ -464,7 +522,7 @@ fn extent(track: &Track, stretch: std::ops::Range<f64>) -> Option<([f64; 2], [f6
     for w in points.get(from..to)?.windows(2) {
         let (a, b) = (south(w[0].0), south(w[1].0));
         let long = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-        let across = [(a[1] - b[1]) / long * SIDE, (b[0] - a[0]) / long * SIDE];
+        let across = [a[1] - b[1], b[0] - a[0]].map(|v| v / long * (SIDE + MARGIN));
         for (p, s) in [(a, -1.), (a, 1.), (b, -1.), (b, 1.)] {
             for k in 0..2 {
                 low[k] = low[k].min(p[k] + s * across[k]);

@@ -416,26 +416,40 @@ fn network_smooth(world: vec2f) -> vec2f {
 // past their outline (street_map/seen.rs). On a mapped road outside a
 // surveyed street (`trusted`) only paint, traffic and the driven lane add
 // to the map, not the perceived width: that cannot hold along the path.
-// A recording's laid road holds more: laid/course.rs.
-fn observed_edge(world: vec2f, trusted: f32) -> vec2f {
-    let seen = observed(world);
+fn observed_edge(seen: vec4f, trusted: f32) -> vec2f {
     let width = select(mix(seen.r, seen.g, trusted), seen.r, aerial.pavement.x > 1.5);
     return vec2f(4.0 - 8.0 * width, seen.b);
 }
 
+// What a recording laid here (laid/course.rs). Its kerb is final: our road,
+// measured where it could be, and the mapped streets that meet it.
+struct Laid {
+    known: f32, // whether it did
+    foot: f32,  // what lines the kerb, as in Side
+    walk: f32,  // how much of a sidewalk it has
+}
+
+fn laid(seen: vec4f) -> Laid {
+    let known = select(0.0, smoothstep(0.1, 0.24, seen.g), aerial.pavement.x > 1.5);
+    let lining = 2.0 * clamp((seen.g * 255.0 - 64.0) / 191.0, 0.0, 1.0);
+    return Laid(known, min(lining, 1.0), max(lining - 1.0, 0.0));
+}
+
 // What people on foot find at a place on the road edge: 1 is a raised kerb,
-// 0 a wall and a half open or unknown, as the car remembers it.
+// 0 a wall and a half open or unknown, as the car remembers it. That comes and
+// goes with the car, so nothing on ground that was laid goes by it.
 fn footing(at: vec2f) -> f32 {
     let scan = measured_edge(at);
-    return mix(0.5, scan.foot, scan.sure);
+    return mix(0.5, scan.foot, scan.sure * (1.0 - laid(observed(at)).known));
 }
 
 // How much of a sidewalk the kerb of a laid road has there, settled for good
-// (laid/walks.rs), and how far a place on the road edge is on that kerb.
+// (laid/walks.rs), and how far a place on the road edge is on that kerb. The
+// streets that meet it go by the map.
 fn laid_walk(at: vec2f) -> vec2f {
-    if (aerial.pavement.x < 1.5) { return vec2f(0.0); }
-    let laid = observed(at);
-    return vec2f(laid.g, 1.0 - smoothstep(2.5, 3.5, abs(4.0 - 8.0 * laid.r)));
+    let here = observed(at);
+    let road = laid(here);
+    return vec2f(road.walk, road.known * (1.0 - smoothstep(2.5, 3.5, 4.0 - 5.8 * here.b)));
 }
 
 fn observed(world: vec2f) -> vec4f {
@@ -524,6 +538,9 @@ fn marked_road(world: vec2f, scan: Side) -> f32 {
 
 fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, scan: Side, marked: f32) -> Edge {
     let across = abs(offset);
+    let here = observed(world);
+    let road = laid(here);
+    let sure = scan.sure * (1.0 - road.known);
     let mapped = network_smooth(world);
     // Where the map has the road, its kerb wins over a seen edge a little
     // past it. Ease off slowly: a flat stretch would fray the kerb.
@@ -534,13 +551,13 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     let trusted = select((1.0 - smoothstep(-1.0, 1.0, network_edge(vec2f(0.0)))) * (1.0 - aerial.overlay.w), 1.0, settled);
     // Manoeuvring, only the map and the driven path stay put.
     let still = aerial.wake.x;
-    let observed = observed_edge(world, trusted);
+    let observed = observed_edge(here, trusted);
     let seen = mix(min(observed.x, handover(offset, -world.y)), 4.0, still);
     // The replay outline already includes kerb margins and parked rows.
     // One live scan is noisier than the map: next to a mapped road only
     // several metres of it add to the width.
     let allowance = select(4.0 * known, 0., settled);
-    let network = rounded_union(mapped.x, seen + max(allowance, 3.0 * mapped.y), 1.0);
+    let network = mix(rounded_union(mapped.x, seen + max(allowance, 3.0 * mapped.y), 1.0), observed.x, road.known);
     let lane = mix(kerb, max(kerb, across - 2.4), trusted * (1.0 - still));
     let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
     // The laid road (laid.rs) has the driven path and holds still.
@@ -551,8 +568,8 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
     // returns it only adds to the map, such as a yard or the way into it:
     // right at a mapped edge that takes most of a metre.
     let opening = scan.d + 0.8 * (1. - smoothstep(0.5, 2.5, mapped.x));
-    let guess = rounded_union(mix(estimate, mapped.x, hill), mix(4., opening, scan.seen), 1.0);
-    let d = rounded_union(mix(guess, scan.d, scan.sure), marked, mix(1.35, 0.1, scan.sure));
+    let guess = rounded_union(mix(estimate, mapped.x, hill), mix(4., opening, scan.seen * (1.0 - road.known)), 1.0);
+    let d = rounded_union(mix(guess, scan.d, sure), marked, mix(1.35, 0.1, scan.sure));
     let width = clamp(fwidth(d) * 0.55, 0.012, 0.7);
     let right = dpdx(world);
     let down = dpdy(world);
@@ -585,12 +602,20 @@ fn map_edge(world: vec2f, tangent: vec2f, kerb: f32, offset: f32, reach: f32, sc
             beside = max(beside, (1.0 - smoothstep(1.0, 2.5, network_edge(middle))) * (1.0 - smoothstep(0.35, 0.65, abs(dot(outward, tangent)))));
         }
     }
+    // All of a laid kerb is the street's, wherever the car is.
+    street = mix(street, d, road.known);
+    beside = mix(beside, 1.0, road.known);
     // An isolated stripe or parked car gets a soft apron, never a
     // second hard kerb that could read as a detached strip of road.
     let mapped_edge = min(street, ink + 1.0);
     // The laid road itself knows how far a forecourt reaches into it.
     let yard = select(mapped_edge, min(mapped.x, ink + 1.0), settled);
-    return Edge(d, width, mix(kerb, scan.d, scan.sure), mix(mapped_edge, scan.d, scan.sure), yard, scan.sure, scan.height, marked, scan.d, scan.foot, world - d * outward, outward, beside);
+    // What the kerb looks like is settled with it. Only walls come and go.
+    let bare = 1.0 - smoothstep(0.0, 0.2, road.walk);
+    let measured = mix(scan.sure, bare * abs(2.0 * road.foot - 1.0), road.known);
+    let height = scan.height * mix(1.0, scan.sure, road.known);
+    let face = mix(scan.d, d, road.known);
+    return Edge(d, width, mix(kerb, scan.d, sure), mix(mapped_edge, scan.d, sure), yard, measured, height, marked, face, mix(scan.foot, road.foot, road.known), world - d * outward, outward, beside);
 }
 
 // Both the mapped network and the measured road must be clear. Keep

@@ -147,11 +147,12 @@ mod tests {
             while laid.step(&log, &pose, PaintRules::default(), true, &map) == Some(true) {}
             while road.follow(&laid, &pose).unwrap() {}
             for x in ((pose.meters as i32 - 20).max(0)..180).step_by(3) {
-                let [left, right] = [3.7, -3.7].map(|y| road.texel([x.into(), y])[1]);
+                // Green up to 160 is a kerb without one (`course::lining`).
+                let [left, right] = [3.7, -3.7].map(|y| road.texel([x.into(), y])[1].max(160) - 160);
                 assert_eq!(right, 0, "{i} {x}");
                 let old = shown.insert(x, left).unwrap_or(0);
                 assert!(left >= old, "{i} {x}: {old} to {left}");
-                if !late || x < 100 { assert_eq!(left, 255, "{i} {x}"); } else if x > 126 { assert_eq!(left, 0, "{i} {x}"); }
+                if !late || x < 100 { assert_eq!(left, 95, "{i} {x}"); } else if x > 126 { assert_eq!(left, 0, "{i} {x}"); }
             }
         }
     }

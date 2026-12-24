@@ -13,7 +13,7 @@ use crate::render::layers::lane_road::{span, vehicle};
 
 /// Metres between widths, and widths in a band.
 pub const GRID: f64 = 2.0;
-const CELLS: usize = (BAND / GRID) as usize;
+pub const CELLS: usize = (BAND / GRID) as usize;
 /// Left and right of the path.
 pub type Widths = [[f64; 2]; CELLS];
 
@@ -192,6 +192,41 @@ pub fn eased(raw: &[f64], least: &[f64]) -> Vec<f64> {
     out
 }
 
+/// The kerb measured along one side, points half a metre apart: metres from
+/// the path, and how much of it to believe. Short pieces are left out and
+/// gaps closed where it goes on beyond: a kerb runs on past a parked car and
+/// across the mouth of a side street. It ends over a few metres.
+pub fn measured(line: &[[f32; 2]]) -> Vec<[f32; 2]> {
+    const SHORT: usize = 16;
+    const GAP: usize = 48;
+    const BLUR: usize = 5;
+    const FADE: usize = 8;
+    let mut out: Vec<_> = line.iter().map(|&[off, sure]| [off, if sure > 0.5 { 1. } else { 0. }]).collect();
+    let drop_short = |out: &mut [[f32; 2]]| for run in out.chunk_by_mut(|a, b| a[1] == b[1] && (a[0] - b[0]).abs() < 0.6) {
+        if run.len() < SHORT { run.iter_mut().for_each(|p| p[1] = 0.); }
+    };
+    drop_short(&mut out);
+    let mut last: Option<usize> = None;
+    for i in 0..out.len() {
+        if out[i][1] == 0. { continue; }
+        if let Some(from) = last.filter(|from| (2..=GAP).contains(&(i - from))) {
+            let (a, b) = (out[from][0], out[i][0]);
+            if (a - b).abs() < 0.7 {
+                for (k, p) in out[from + 1..i].iter_mut().enumerate() { *p = [a + (b - a) * (k + 1) as f32 / (i - from) as f32, 1.]; }
+            }
+        }
+        last = Some(i);
+    }
+    let around = |i: usize, reach: usize| i.saturating_sub(reach)..(i + reach + 1).min(line.len());
+    let least: Vec<f32> = (0..out.len()).map(|i| out[around(i, FADE)].iter().map(|p| p[1]).fold(1., f32::min)).collect();
+    (0..out.len()).map(|i| {
+        let near = around(i, BLUR);
+        let (sum, count) = out[near].iter().fold((0., 0.), |(s, n), p| (s + p[0] * p[1], n + p[1]));
+        let fade = around(i, FADE);
+        [if count > 0. { sum / count } else { out[i][0] }, least[fade.clone()].iter().sum::<f32>() / fade.len() as f32]
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +246,17 @@ mod tests {
         let mut least = vec![2.25; 80];
         least[8..11].fill(6.0);
         assert!(eased(&raw, &least)[8..11].iter().all(|w| (5.5..6.5).contains(w)));
+    }
+
+    #[test]
+    fn a_measured_kerb_goes_on_past_a_driveway_and_ends_gently() {
+        let mut line = vec![[4., 1.]; 200];
+        line[60..80].fill([5.5, 0.]);
+        line[130..].fill([4., 0.]);
+        line[150..158].fill([3., 1.]);
+        let kerb = measured(&line);
+        assert!(kerb[20..110].iter().all(|k| (k[0] - 4.).abs() < 0.01 && k[1] > 0.99), "{kerb:?}");
+        assert!(kerb[135..].iter().all(|k| k[1] == 0.));
+        assert!(kerb.windows(2).all(|w| (w[1][1] - w[0][1]).abs() < 0.07));
     }
 }

@@ -993,9 +993,13 @@ impl SceneLayer for Road {
                 // also affect the kerb beside the car through smoothing.
                 let until = crate::render::now_ms() + 8.;
                 let zebras = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).map_or(vec![], |g| r.street_map.zebras(&g));
+                let streets = |pose: &PoseSample| r.scenery.at_rest(&f.log.route, pose).filter(|g| g.presence > 0.5).and_then(|g| r.street_map.around(&g));
                 let sides = |pose: &PoseSample| r.scenery.placed(&f.log.route, pose).filter(|g| g.presence > 0.5).and_then(|g| r.street_map.town.driven(&g));
                 let solved = r.scenery.solutions();
-                let map = laid::Map { version: r.street_map.revision() << 32 | solved, zebras: &zebras, known: r.street_map.town.version << 32 | solved, sides: &sides };
+                let map = laid::Map {
+                    version: r.street_map.known << 32 | solved, by_hand: crate::scenery::nudge(), zebras: &zebras, streets: &streets,
+                    known: r.street_map.town.version << 32 | solved, sides: &sides,
+                };
                 let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
                 while state == Some(true) && !f.playing && !f.moving && crate::render::now_ms() < until {
                     state = self.laid.0.step(f.log, pose, self.rules, true, &map);
@@ -1155,7 +1159,7 @@ impl SceneLayer for Road {
                     u.mode[0],
                     if scenery { 0. } else if self.shown { 2. } else { 1. },
                     2. / (r.camera.lens().projection().col(1).y * view_key.size.1.max(1) as f32),
-                    0.,
+                    if slot.is_laid() { 1. } else { 0. },
                 ];
             }
             {

@@ -31,14 +31,34 @@ impl Segment {
         let edge = Vec2::splat(grid.span() * 0.5 + self.half + FILLET.max(RIM));
         self.a.min(self.b).cmple(edge).all() && self.a.max(self.b).cmpge(-edge).all()
     }
+
+    /// Its kerb from `p`, and which way it runs there.
+    pub fn near(&self, p: Vec2) -> Near {
+        let (ab, delta) = (self.b - self.a, p - self.a);
+        let norm = ab.length_squared().max(1e-6);
+        let t = delta.dot(ab) / norm;
+        let mut d = (delta - ab * t.clamp(0., 1.)).length();
+        // Blunt ends: a wide road must not poke out past a narrow one
+        // it runs into.
+        if (t < 0. && self.ends[0]) || (t > 1. && self.ends[1]) {
+            d += 0.6 * (t.max(1. - t) - 1.) * norm.sqrt();
+        }
+        Near { d: d - self.half, road: ab / norm.sqrt() * self.half, beside: (0. ..=1.).contains(&t) }
+    }
 }
 
 #[derive(Clone, Copy)]
 pub struct Near {
     pub d: f32,
     /// Direction times half width: opposite signs are the same road.
-    road: Vec2,
-    beside: bool,
+    pub road: Vec2,
+    pub beside: bool,
+}
+
+/// Metres past the kerb of all these roads together.
+pub fn union(roads: &[Near]) -> f32 {
+    let Some(first) = roads.iter().min_by(|a, b| a.d.total_cmp(&b.d)) else { return f32::MAX };
+    roads.iter().fold(first.d, |d, n| d.min(joined(*first, *n)))
 }
 
 /// Draws `segments`, a band of rows at a time.
@@ -119,7 +139,6 @@ fn scan(grid: Grid, s: &Segment, reach: f32, rows: Range<usize>, work: &mut usiz
     let norm = ab.length_squared();
     if norm < 0.0001 || !norm.is_finite() || !s.on_grid(grid) { return; }
     let r = s.half + reach;
-    let road = ab / norm.sqrt() * s.half;
     let index = |m: f32| grid.cell(m).clamp(0., SIZE as f32) as usize;
     let coord = |i: usize| grid.metres(i as f32 + 0.5);
     let stop = |x| (index(x) + 1).min(SIZE);
@@ -133,15 +152,7 @@ fn scan(grid: Grid, s: &Segment, reach: f32, rows: Range<usize>, work: &mut usiz
             if *work == 0 { return; }
             *work -= 1;
             if !wanted(y * SIZE + x) { continue; }
-            let delta = Vec2::new(coord(x), north) - a;
-            let t = delta.dot(ab) / norm;
-            let mut d = (delta - ab * t.clamp(0., 1.)).length();
-            // Blunt ends: a wide road must not poke out past a narrow one
-            // it runs into.
-            if (t < 0. && s.ends[0]) || (t > 1. && s.ends[1]) {
-                d += 0.6 * (t.max(1. - t) - 1.) * norm.sqrt();
-            }
-            cell(y * SIZE + x, Near { d: d - s.half, road, beside: (0. ..=1.).contains(&t) });
+            cell(y * SIZE + x, s.near(Vec2::new(coord(x), north)));
         }
     }
 }

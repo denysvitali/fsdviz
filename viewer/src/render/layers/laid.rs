@@ -9,6 +9,7 @@ mod court;
 mod hatch;
 mod kerb;
 mod lined;
+pub mod streets;
 pub mod trunks;
 mod walks;
 mod zebras;
@@ -16,6 +17,7 @@ mod zebras;
 use self::court::{Beside, Court};
 use self::kerb::Widths;
 use self::lined::Lined;
+use self::streets::Streets;
 use self::walks::Walks;
 pub use self::zebras::Map;
 use self::zebras::{agree, Zebras, SAME};
@@ -33,6 +35,7 @@ use crate::analysis::signs::BICYCLE;
 use crate::analysis::terrain::{smoothstep, unpack_channel, Key, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use crate::analysis::world::{Kind, Section, World, DRIVEN_HALF_WIDTH};
 use crate::log::model::Log;
+use crate::scenery::snap::Nudge;
 #[cfg(test)]
 use crate::render::layers::street_map::walks::Side;
 use std::rc::Rc;
@@ -47,9 +50,12 @@ const HINDSIGHT: f64 = 14.0;
 /// the last of it its shape and its sidewalks. Behind it a seek lays what the camera can see.
 const AHEAD: i64 = course::DRAWN + walks::SAY + 1;
 const _: () = assert!(walks::SAY >= course::SHAPED);
-const BEHIND: i64 = 20;
-/// Those with paint: past its fade.
-const PAINTED: std::ops::RangeInclusive<i64> = -4..=12;
+const BEHIND: i64 = 27;
+/// From this band ahead the road may still follow a map that moved.
+const SETTLED: i64 = 9;
+/// Those with paint, and more than there can be at once.
+const PAINTED: std::ops::RangeInclusive<i64> = -BEHIND..=course::DRAWN;
+pub const ROOMS: usize = 64;
 /// Without these a frame would show a hole next to the car.
 const NEAR: std::ops::RangeInclusive<i64> = -2..=4;
 /// Two bands meet halfway between their fits, eased in over this far.
@@ -64,7 +70,8 @@ const PAIR: f64 = 0.45;
 const STEADY: f64 = 0.25;
 /// Two lines are rarely this close.
 const NEXT: f64 = 0.9;
-/// Path considered around a band. Longer than all bands drawn at once.
+/// Path considered around a band: which of two passes along a street is
+/// nearer. One further away in the drive only adds to the road.
 const WINDOW: f64 = 200.0;
 /// Fitting per piece of work in samples, about 0.7 ms on a desktop core.
 /// Everything else done for a band is a piece as well, about a dozen in all.
@@ -325,6 +332,9 @@ struct Band {
     width: Widths,
     bays: Vec<kerb::Bay>,
     beside: Beside,
+    /// The map there, and the version of it last looked at.
+    streets: Option<Rc<Streets>>,
+    asked: Option<u64>,
     /// What this band draws, once its neighbours are there to meet.
     laid: Option<Laying>,
 }
@@ -346,8 +356,9 @@ struct Laying {
     court: Option<Court>,
     /// What stands at its kerbs.
     lined: Lined,
-    /// What the map said about zebras here.
+    /// What the map said about zebras and streets here.
     zebras: Vec<Zebra>,
+    streets: Option<Rc<Streets>>,
 }
 
 impl Band {
@@ -475,6 +486,11 @@ struct Source {
     scan: Option<u32>,
 }
 
+fn streets_of(log: &Log, index: i64, from: &Source, track: &Track, map: &Map) -> Option<Rc<Streets>> {
+    let middle = all_poses!(log, route => PoseSample::of(&route[from.poses[0]]));
+    (map.streets)(&middle).map(|mapped| Rc::new(Streets::new(mapped, index, &middle, track)))
+}
+
 /// Whether the masks of a scan are in memory. Asks for them if not.
 fn loaded(log: &Log, raster: usize) -> bool {
     let scan = log.raster.value(raster);
@@ -515,6 +531,7 @@ pub struct Laid {
     /// No work left while the car stays in this band on the same log.
     settled: Option<i64>,
     deferred: bool,
+    by_hand: Nudge,
 }
 
 /// The lines of a section as curves in its frame. Weak ones fade out.
@@ -612,6 +629,11 @@ impl Laid {
         self.ends = ends;
         let now = ((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]);
         if self.zebras.renew(map) { self.settled = None; }
+        if self.by_hand != map.by_hand {
+            self.by_hand = map.by_hand;
+            self.settled = None;
+            for b in &mut self.bands { b.asked = None; }
+        }
         let told = self.walks.ask(log, span, (now - BEHIND - walks::SAY).max(ends[0])..=(now + course::DRAWN + walks::SAY).min(ends[1]), map);
         if self.settled == Some(now) && !told { return Some(false); }
         let before = self.version;
@@ -625,6 +647,7 @@ impl Laid {
         if self.bands.len() != count {
             self.version += 1;
         }
+        let abreast = self.ask(log, now, map);
         let mut order: Vec<i64> = (now - BEHIND..=now + AHEAD).filter(|&k| wanted(k)).collect();
         // The road ahead matters most.
         order.sort_by_key(|k| (!NEAR.contains(&(k - now)), if *k < now { 2 * (now - k) } else { k - now }));
@@ -672,10 +695,11 @@ impl Laid {
                 }
             }
             pieces = pieces.saturating_sub(1);
-            let band = self.survey(log, span, k, from);
+            let band = self.survey(log, span, k, from, map);
             self.bands.insert(self.bands.partition_point(|b| b.index < k), band);
         }
         ready &= self.lay_some(log, now, &order, &mut pieces, true);
+        ready &= abreast;
         if told || self.version != before {
             let mut walks = std::mem::take(&mut self.walks);
             // Bands behind the last one laid never come.
@@ -693,6 +717,25 @@ impl Laid {
         Some(!ready)
     }
 
+    /// Asks a few bands at a time for their streets again after the map got
+    /// more tiles or moved. What the car is near stays as it was drawn,
+    /// unless no map was there. Returns whether all have.
+    fn ask(&mut self, log: &Log, now: i64, map: &Map) -> bool {
+        let mut left = 4;
+        for b in &mut self.bands {
+            if b.asked == Some(map.version) { continue; }
+            if b.asked.is_some() && b.streets.is_some() && b.index - now < SETTLED {
+                b.asked = Some(map.version);
+                continue;
+            }
+            if left == 0 { return false; }
+            left -= 1;
+            b.asked = Some(map.version);
+            if let Some(new) = streets_of(log, b.index, &b.from, &b.track, map).filter(|new| b.streets.as_ref().is_none_or(|old| !old.agrees(new))) { b.streets = Some(new); }
+        }
+        true
+    }
+
     /// Lays the bands of `order` that can be, as far as the work for this frame
     /// goes, and changes one at most, unless one has `changed` in this frame.
     /// Returns whether that was all.
@@ -708,7 +751,8 @@ impl Laid {
                 // it again without making a paused scene spin while waiting.
                 let arrived = l.pending_area.is_some_and(|offset| log.raster_cache.get_or_want(offset, |_| ()).is_some());
                 let longer = l.early && until >= self.bands[i].origin.meters + KNOWN;
-                let mapped = !agree(&l.zebras, &self.zebras.near(k).copied().collect::<Vec<_>>());
+                let mapped = l.streets.as_ref().map(Rc::as_ptr) != self.bands[i].streets.as_ref().map(Rc::as_ptr)
+                    || !agree(&l.zebras, &self.zebras.near(k).copied().collect::<Vec<_>>());
                 if !arrived && !longer && !mapped { continue; }
             }
             if joined[0] && self.band(k - 1).is_none() || joined[1] && self.band(k + 1).is_none() { continue; }
@@ -737,7 +781,7 @@ impl Laid {
     }
 
     /// Everything seen at band `index`, before it is cut to size.
-    fn survey(&mut self, log: &Log, span: Span, index: i64, from: Source) -> Band {
+    fn survey(&mut self, log: &Log, span: Span, index: i64, from: Source, map: &Map) -> Band {
         self.scratch.resize(COUNT, 0);
         let (middle, track) = all_poses!(log, route => {
             let middle = PoseSample::of(&route[from.poses[0]]);
@@ -767,8 +811,9 @@ impl Laid {
         }
         let (width, bays) = self.widths(log, span, index, &middle, &track, (&fit, &origin));
         let beside = Beside::look(log, span, index, &middle, &track);
+        let streets = streets_of(log, index, &from, &track, map);
         self.made += 1;
-        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, beside, laid: None }
+        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, beside, streets, asked: Some(map.version), laid: None }
     }
 
     /// Cuts a band's lines to its own ground and meets the next ones.
@@ -779,7 +824,8 @@ impl Laid {
             let other = joined[s].then(|| self.band(band.index + 2 * s as i64 - 1)).flatten()?;
             Some((other, relative(Some(&band.origin), Some(&other.origin))))
         });
-        let widths = [0, 1].map(|s| sides[s].as_ref().map(|(other, _)| (other.index, other.width)));
+        let roads = |b: &Band| b.streets.as_ref().map_or([[0.; 2]; kerb::CELLS], |s| s.width);
+        let widths = [0, 1].map(|s| sides[s].as_ref().map(|(other, _)| (other.index, other.width, roads(other))));
         let owner = |at: f64| ((at / BAND).floor() as i64).clamp(ends[0], ends[1]);
         let mut curves: Vec<Curve> = band.fit.curves.iter().map(|curve| {
             let mut out = curve.clone();
@@ -896,7 +942,8 @@ impl Laid {
         let court = area.and_then(|a| band.beside.court(&band.origin, a));
         let lined = self.span.map_or_else(Lined::default, |span| lined::look(log, span, band, |at| {
             let next = || widths[usize::from(at > (band.index as f64 + 0.5) * BAND)];
-            std::iter::once((band.index, width)).chain(next()).find_map(|(k, w)| Some(w[kerb::cell(k, at)?])).unwrap_or(kerb::NARROW[0])
+            std::iter::once((band.index, width, roads(band))).chain(next())
+                .find_map(|(k, w, m)| kerb::cell(k, at).map(|c| [w[c], m[c]])).unwrap_or([kerb::NARROW[0]; 2])
         }, area));
         let seen: Vec<f64> = band.crossings.iter().map(|c| &c.bars).chain(theirs.iter().flatten().map(|t| &t.0)).filter_map(|b| band.crossed(b)).collect();
         for (zebra, &at) in zebras.iter().zip(&known).filter(|(_, at)| !seen.iter().any(|s| (s - *at).abs() < SAME)) {
@@ -918,10 +965,11 @@ impl Laid {
             strokes.extend(band.hatch(&whole, area, self.rules, |at| owner(at) == band.index, dashed));
         }
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, lined, zebras }
+        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, lined, zebras, streets: band.streets.clone() }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
+    #[cfg(test)]
     fn anchor(&self, pose: &PoseSample) -> Option<&Band> {
         self.band(self.under(pose)?)
     }
@@ -931,37 +979,36 @@ impl Laid {
         Some(((pose.meters / BAND).floor() as i64).clamp(ends[0], ends[1]))
     }
 
-    /// The bands with paint around `pose`.
-    fn shown(&self, pose: &PoseSample) -> Option<impl Iterator<Item = &Band>> {
+    /// The bands with paint around `pose` by their ids, 0 for none. Each has
+    /// the same of the [`ROOMS`] for as long as it is among them.
+    pub fn painted(&self, pose: &PoseSample) -> Option<[u32; ROOMS]> {
         let now = self.under(pose)?;
-        Some(self.bands.iter().filter(move |b| b.laid.is_some() && PAINTED.contains(&(b.index - now))))
+        let mut rooms = [0; ROOMS];
+        for b in self.bands.iter().filter(|b| b.laid.is_some() && PAINTED.contains(&(b.index - now))) {
+            rooms[b.index.rem_euclid(ROOMS as i64) as usize] = b.id;
+        }
+        Some(rooms)
     }
 
-    /// Changes when [`Self::paint`] would return something else. The second
-    /// number identifies the frame.
-    pub fn revision(&self, pose: &PoseSample) -> Option<[u32; 2]> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut of = DefaultHasher::new();
-        self.shown(pose)?.for_each(|b| b.id.hash(&mut of));
-        Some([of.finish() as u32, self.anchor(pose)?.from.poses[0] as u32])
+    /// Lines, crossing stripes and those in doubt of a band in the frame of
+    /// `origin`.
+    pub fn ink(&self, band: u32, origin: &PoseSample) -> (Vec<Stroke>, [Vec<Stripe>; 2]) {
+        let Some((band, laid)) = self.bands.iter().find(|b| b.id == band).and_then(|b| Some((b, b.laid.as_ref()?))) else { return Default::default() };
+        let r = relative(Some(&band.origin), Some(origin));
+        let strokes = laid.strokes.iter().map(|s| Stroke { a: moved(&r, s.a), b: moved(&r, s.b), normals: s.normals.map(|n| turned(&r, n)), ..*s });
+        (strokes.collect(), [&laid.stripes, &laid.doubtful].map(|own| own.iter().map(|s| s.placed(r)).collect()))
     }
 
-    /// Lines, crossing stripes and those in doubt, and the frame they are in.
+    /// All of it at once, in the frame of the band under the car.
+    #[cfg(test)]
     pub fn paint(&self, pose: &PoseSample) -> Option<(PoseSample, Vec<Stroke>, [Vec<Stripe>; 2])> {
         let origin = self.anchor(pose)?.origin;
         let (mut strokes, mut stripes) = (vec![], [vec![], vec![]]);
-        for band in self.shown(pose)? {
-            let Some(laid) = &band.laid else { continue };
-            let r = relative(Some(&band.origin), Some(&origin));
-            strokes.extend(laid.strokes.iter().map(|s| Stroke {
-                a: moved(&r, s.a),
-                b: moved(&r, s.b),
-                normals: s.normals.map(|n| turned(&r, n)),
-                ..*s
-            }));
-            for (out, own) in stripes.iter_mut().zip([&laid.stripes, &laid.doubtful]) {
-                out.extend(own.iter().map(|s| s.placed(r)));
-            }
+        let mut bands: Vec<_> = self.painted(pose)?.into_iter().filter(|b| *b != 0).collect();
+        bands.sort_by_key(|id| self.bands.iter().position(|b| b.id == *id));
+        for (own, bars) in bands.into_iter().map(|b| self.ink(b, &origin)) {
+            strokes.extend(own);
+            for (all, own) in stripes.iter_mut().zip(bars) { all.extend(own); }
         }
         Some((origin, strokes, stripes))
     }
@@ -1048,14 +1095,14 @@ mod tests {
         let mut laid = Laid::default();
         while laid.advance(&log, &pose, rules) == Some(true) {}
         assert_eq!(log.raster_cache.take_wanted(), [7]);
-        let revision = laid.revision(&pose);
+        let painted = laid.painted(&pose);
         let fits: Vec<_> = laid.bands.iter().map(|b| (b.index, b.fit.clone())).collect();
         let yellow = |l: &Laid| l.bands.iter().filter_map(|b| b.laid.as_ref())
             .filter(|b| b.strokes.iter().any(|s| s.paint == crate::analysis::markings::Paint::Yellow)).count();
         assert_eq!(yellow(&laid), 0);
         log.raster_cache.insert(7, &area);
         assert_eq!(laid.advance(&log, &pose, rules), Some(true));
-        assert_ne!(laid.revision(&pose), revision);
+        assert_ne!(laid.painted(&pose), painted);
         assert_eq!(yellow(&laid), 1);
         while laid.advance(&log, &pose, rules) == Some(true) {}
         assert!(yellow(&laid) > 1);
@@ -1254,7 +1301,8 @@ mod tests {
         let road = whole(&log, &pose);
         let coverage = |m: f64| road.texel([m, 3.6])[2];
         assert!(coverage(84.) > 200);
-        assert_eq!([coverage(78.), coverage(90.)], [0, 0]);
+        // Up to 176 is outside.
+        assert!([coverage(78.), coverage(90.)].iter().all(|c| *c < 150));
     }
 
     /// Metres to either side where the kerb is, `m` along the drive.
@@ -1295,6 +1343,10 @@ mod tests {
         // It is the same road as after a seek.
         let (played, sought) = (road, whole(&log, &pose));
         for m in (0..56).map(|i| pose.meters - 100. + 5. * f64::from(i)) { assert_eq!(kerb(&played, m), kerb(&sought, m), "{m}"); }
+        // Behind, the shader filters the last of it with more of the same road.
+        let texel = |m: f64| sought.texel([m, 0.]);
+        let end = (1..700).map(|i| pose.meters - 0.5 * f64::from(i)).find(|&m| texel(m)[1] == 0).unwrap();
+        assert!(end < pose.meters - 200. && texel(end)[0].abs_diff(texel(end + 0.5)[0]) < 3 && texel(end - 3.) == [0; 4], "{end} {:?}", texel(end));
     }
 
     #[test]

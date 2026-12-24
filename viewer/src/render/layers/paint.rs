@@ -14,6 +14,7 @@
 //! Replay's map view draws fitted curves instead of the raw trace
 //! (`LanePaint`): several scans pooled, smoothed, with steady dashes.
 use super::env_gpu::{Binding, Kit, Pipe};
+use super::laid::{self, Laid};
 use crate::analysis::crossings::{Crossings, Stripe};
 use crate::analysis::parking::{marks::Mark, tracer::Trace};
 use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
@@ -58,6 +59,12 @@ pub struct Dynamic {
 impl Dynamic {
     pub fn new(label: &'static str, cap: usize) -> Dynamic {
         Dynamic { buffer: None, label, cap, count: 0 }
+    }
+
+    /// Replaces some of what was written, from element `first` on.
+    pub fn patch<T: Pod>(&self, kit: &Kit, first: usize, data: &[T]) {
+        let Some(buffer) = &self.buffer else { return };
+        kit.queue.write_buffer(buffer, (first * size_of::<T>()) as u64, bytemuck::cast_slice(data));
     }
 
     /// Uploads `data` (truncated to the cap, as scene.ts's `triangles`).
@@ -326,9 +333,25 @@ pub struct PaintSource<'a> {
     pub seam: Option<&'a Key>,
 }
 
-/// Version of a laid road with the lanes and crossings toggles, and the
-/// frame it was drawn in.
-type LaidPaint = (([u32; 2], bool, bool), PoseSample);
+/// A laid road among the vertices. Each band keeps a room there, so driving
+/// on uploads the new ones only.
+struct LaidPaint {
+    /// Toggles of lanes and crossings, and the colours.
+    of: ([bool; 2], PaintRules),
+    /// The frame it is drawn in, somewhere within [`Self::REACH`].
+    origin: PoseSample,
+    /// Vertices to a room.
+    room: usize,
+    /// The band in each room, 0 for none.
+    bands: [u32; laid::ROOMS],
+}
+
+impl LaidPaint {
+    /// Metres from the origin at which numbers still tell tenths of a
+    /// millimetre.
+    const REACH: f64 = 1500.;
+    const MOST: usize = PAINT_CAP / laid::ROOMS / 6 * 6;
+}
 
 /// One paint slot (front or rear pair).
 pub struct PaintSlot {
@@ -506,26 +529,56 @@ impl PaintSlot {
 
     /// The recording's laid road around `pose`. Returns the frame it is
     /// drawn in and whether the geometry changed.
-    pub fn laid(&mut self, kit: &Kit, laid: &super::laid::Laid, pose: &PoseSample, rules: PaintRules, [lanes, crossings]: [bool; 2]) -> Option<(PoseSample, bool)> {
-        let revision = laid.revision(pose)?;
-        let key = (revision, lanes, crossings);
-        if let Some((_, origin)) = self.laid.filter(|&(k, _)| k == key) {
-            return Some((origin, false));
+    pub fn laid(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, rules: PaintRules, shown: [bool; 2]) -> Option<(PoseSample, bool)> {
+        let bands = laid.painted(pose)?;
+        let of = (shown, rules);
+        let near = |o: &PoseSample| (o.east - pose.east).hypot(o.north - pose.north) < LaidPaint::REACH;
+        let mut state = match self.laid.take().filter(|l| l.of == of && near(&l.origin)) {
+            Some(state) if state.bands == bands => {
+                let origin = state.origin;
+                self.laid = Some(state);
+                return Some((origin, false));
+            }
+            Some(state) => state,
+            None => {
+                self.reset_history();
+                LaidPaint { of, origin: *pose, room: 0, bands: [0; laid::ROOMS] }
+            }
+        };
+        let [lanes, crossings] = shown;
+        let draw = |band: u32| {
+            let mut out = vec![];
+            let (strokes, [stripes, doubtful]) = laid.ink(band, &state.origin);
+            for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) { bar(&mut out, stripe, rules); }
+            for stroke in strokes.iter().filter(|_| lanes) { quad(&mut out, stroke, [None; 2]); }
+            out.truncate(LaidPaint::MOST);
+            out
+        };
+        let new: Vec<_> = (0..laid::ROOMS).filter(|&i| bands[i] != state.bands[i]).map(|i| (i, draw(bands[i]))).collect();
+        let most = new.iter().map(|(_, v)| v.len()).max().unwrap_or(0);
+        if most > state.room {
+            state.room = (most + most / 2).next_multiple_of(6).min(LaidPaint::MOST);
+            let mut all = vec![PaintVertex::zeroed(); laid::ROOMS * state.room];
+            for (room, &band) in all.chunks_exact_mut(state.room).zip(&bands).filter(|(_, b)| **b != 0) {
+                let own = draw(band);
+                room[..own.len()].copy_from_slice(&own);
+            }
+            self.vertices.write(kit, &all);
+        } else {
+            for (i, mut own) in new {
+                own.resize(state.room, PaintVertex::zeroed());
+                self.vertices.patch(kit, i * state.room, &own);
+            }
         }
-        self.reset_history();
-        let (origin, strokes, stripes) = laid.paint(pose)?;
-        self.laid = Some((key, origin));
-        let mut out = vec![];
-        let [stripes, doubtful] = stripes;
-        for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) {
-            bar(&mut out, stripe, rules);
-        }
-        for stroke in strokes.iter().filter(|_| lanes) {
-            self.remember(stroke);
-            quad(&mut out, stroke, [None; 2]);
-        }
-        self.vertices.write(kit, &out);
+        state.bands = bands;
+        let origin = state.origin;
+        self.laid = Some(state);
+        self.revision += 1;
         Some((origin, true))
+    }
+
+    pub fn is_laid(&self) -> bool {
+        self.laid.is_some()
     }
 
     /// Unconnected BEV samples in their packet's car frame (forward/left cm).
