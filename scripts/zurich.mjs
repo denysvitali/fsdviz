@@ -96,10 +96,10 @@ const add = (kind, pose) => others.push({ id: others.length + 1, kind, pose });
 // A car ahead crosses before the light changes; another leads after it.
 add(17, (t) => { const s = state(min(t + 4, END)).s; return t < 66 ? [...at(s + 16), 1] : null; });
 add(1, (t) => { const s = 70 + state(t).s + 11 * sin(t / 19); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, LANE), 1] : null; });
-// Oncoming, on the far side.
+// Oncoming, in the lane left of our two.
 for (let i = 0; i < 16; i++) {
   const kind = [1, 17, 1, 2, 17, 9, 1, 4][i % 8], speed = 8.5 + (i % 3);
-  add(kind, (t) => { const s = LENGTH - 4 - speed * (t - i * 11 + 28); return s > 4 && s < LENGTH - 4 ? [...at(s, 2 * LANE + 0.6), -1] : null; });
+  add(kind, (t) => { const s = LENGTH - 4 - speed * (t - i * 11 + 28); return s > 4 && s < LENGTH - 4 ? [...at(s, 2 * LANE), -1] : null; });
 }
 // Parked along Dreikönigstrasse and Talstrasse.
 for (let i = 0; i < 26; i++) {
@@ -221,8 +221,8 @@ drive.forEach(({ t, s, v, a }, i) => {
   }
   send(t + 0.016, 23, { 3: u16(i / 2 + 1), 4: vector(40, Buffer.concat(ahead)), 14: vector(40, Buffer.concat(timing)) });
   if (i % 4) return;
-  send(t + 0.008, 4, { 0: [lane(me, s, 0, 1, [6, 4]), lane(me, s, LANE, 0, [4, 6])] });
-  const lights = [-3.4, LANE * 1.5 + 1].flatMap((left) => {
+  send(t + 0.008, 4, { 0: [lane(me, s, 0, 1, [6, 4]), lane(me, s, LANE, 0, [4, 6]), lane(me, s, 2 * LANE, 0, [4, 4])] });
+  const lights = [-3.4, LANE * 2.5 + 1].flatMap((left) => {
     const [x, y] = local(me, at(STOP + 5, left));
     return x > -10 && x < 90 ? [{ 0: u8(3), 1: u8(signalAt(t)), 11: f32(x, y, 3.2) }] : [];
   });
