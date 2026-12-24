@@ -245,9 +245,10 @@ fn thin(curves: &mut [Curve]) {
     let len = |c: &Curve| c.iter().filter(|n| n.alpha >= 0.5).count();
     let on = |n: &Node, main: &Curve| main.windows(2).any(|w| {
         let ([x, z], [dx, dz]) = ([n.p[0] - w[0].p[0], n.p[1] - w[0].p[1]], [w[1].p[0] - w[0].p[0], w[1].p[1] - w[0].p[1]]);
-        let long = dx.hypot(dz);
-        w.iter().all(|m| m.alpha >= 0.5) && (0. ..=long * long).contains(&(x * dx + z * dz)) && long > 0.
-            && (x * dz - z * dx).abs() < INK * long && (n.dir[0] * dx + n.dir[1] * dz).abs() > 0.95 * long
+        // Every node meets every other line: squares spare the roots.
+        let long2 = dx * dx + dz * dz;
+        w.iter().all(|m| m.alpha >= 0.5) && (0. ..=long2).contains(&(x * dx + z * dz)) && long2 > 0.
+            && (x * dz - z * dx).powi(2) < INK * INK * long2 && (n.dir[0] * dx + n.dir[1] * dz).powi(2) > 0.95 * 0.95 * long2
     });
     let mut order: Vec<_> = (0..curves.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(len(&curves[i])));
@@ -685,15 +686,15 @@ impl Laid {
                 ready = false;
                 break;
             }
-            // Asked again, the lane estimate is there.
             let later = all_poses!(log, route => route[from.poses[1]].time());
-            if self.world.section(log, later, &mut self.section) && !near {
-                pieces = pieces.saturating_sub(1);
-                if pieces == 0 {
-                    ready = false;
-                    break;
-                }
+            while !near && pieces > 0 && !self.world.approach(log, later, &self.section) {
+                pieces -= 1;
             }
+            if !near && pieces == 0 {
+                ready = false;
+                break;
+            }
+            self.world.section(log, later, &mut self.section);
             pieces = pieces.saturating_sub(1);
             let band = self.survey(log, span, k, from, map);
             self.bands.insert(self.bands.partition_point(|b| b.index < k), band);

@@ -18,6 +18,9 @@ const STATIONS: usize = (BEHIND + AHEAD + 1) as usize;
 // The 384-row surface extends 110 m forward. Keep enough range for a
 // vehicle entering the surface to have a previous measured position.
 const REACH: f64 = 125.;
+/// Voting on the lanes takes most of a survey. In this many steps
+/// [`World::prepare`] still finishes one between two at 60 Hz.
+const LANE_STEPS: usize = 2;
 const ZONE: usize = 24; // 48 m of road
 const EDGE_PACKETS: usize = 60;
 const CACHE: usize = 4;
@@ -138,19 +141,40 @@ impl World {
             || (self.indexed..route.len()).any(|i| gap(route, i)) {
             return;
         }
-        let r = &route[span..];
-        let mut next = match self.next.take().filter(|s| s.matches(log, span, through)) {
-            Some(next) => next,
-            None => {
-                self.next = Some(survey(log, r, span, through, &mut self.votes));
-                return;
-            }
-        };
-        next.step(log, r, self);
-        self.next = Some(next);
+        self.fit(log, &route[span..], span, through);
     }
 
-    fn select<P: Pose>(&mut self, log: &Log, route: &[P], time: f64, shown: &mut Option<Section>) -> bool {
+    /// One step of a survey.
+    fn fit<P: Pose>(&mut self, log: &Log, r: &[P], span: usize, through: usize) {
+        self.next = Some(match self.next.take().filter(|s| s.matches(log, span, through)) {
+            Some(mut next) => { next.step(log, r, self); next }
+            None => survey(log, r, span, through, &mut self.votes),
+        });
+    }
+
+    /// Whether [`Self::section`] has the one at `time` ready. If not, takes
+    /// a step towards it, for callers that can wait for several frames.
+    pub fn approach(&mut self, log: &Log, time: f64, shown: &Option<Section>) -> bool {
+        let poses = poses_at(&log.poses, &log.route, time);
+        if matches!(poses, Poses::Local(_)) != self.local { return true; }
+        with_poses!(poses, route => {
+            let Some((span, through)) = self.locate(route, time) else { return true };
+            // More of the log arrived since the last step: don't start over
+            // with every block.
+            let growing = |s: &Survey| s.section.through == through && s.records != log.records;
+            if shown.as_ref().is_some_and(|s| s.revision == self.revision && s.through == through)
+                || self.recent.iter().any(|s| s.through == through)
+                || self.next.as_ref().is_some_and(|s| growing(s) || s.stage == Stage::Ready && s.matches(log, span, through)) {
+                return true;
+            }
+            self.fit(log, &route[span..=through], span, through);
+            false
+        })
+    }
+
+    /// The first pose of the drive at `time`, and the last one a section
+    /// may use.
+    fn locate<P: Pose>(&mut self, route: &[P], time: f64) -> Option<(usize, usize)> {
         if self.indexed > route.len() {
             self.gaps.truncate(self.gaps.partition_point(|&i| i < route.len()));
             self.indexed = route.len();
@@ -161,13 +185,17 @@ impl World {
             }
         }
         self.indexed = route.len();
-        let Some(&span) = self.gaps.last() else { return shown.take().is_some() };
-        let latest = route.last().unwrap();
+        let &span = self.gaps.last()?;
+        let latest = route.last()?;
         if !latest.heading().is_finite() || time - latest.time() >= 0.5 {
-            return shown.take().is_some();
+            return None;
         }
         let cutoff = (time * 10.).floor() / 10.;
-        let through = route_index(route, cutoff).unwrap_or(span).max(span);
+        Some((span, route_index(route, cutoff).unwrap_or(span).max(span)))
+    }
+
+    fn select<P: Pose>(&mut self, log: &Log, route: &[P], time: f64, shown: &mut Option<Section>) -> bool {
+        let Some((span, through)) = self.locate(route, time) else { return shown.take().is_some() };
         if shown.as_ref().is_some_and(|s| s.revision == self.revision && s.through == through) {
             return false;
         }
@@ -265,19 +293,18 @@ fn crossing(knots: &[LanePoint], t: Relative, z: f64) -> Option<f64> {
     None
 }
 
-#[derive(Clone, Copy)]
+/// One lane packet.
 struct Frame {
-    pose: PoseSample,
+    axes: Axes,
     packet: usize,
 }
 
-fn lines<const EDGES: bool>(log: &Log, f: Frame, to: &Axes, z: f64, mut emit: impl FnMut(f64, Kind)) {
-    let packet = f.packet;
-    let t = to.relative(&f.pose);
+fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: impl FnMut(f64, Kind)) {
+    let t = to.relative(&f.axes);
     if t.c < 0.7 {
         return;
     }
-    for l in log.lanes.packets.items(packet).iter().take(10) {
+    for l in log.lanes.packets.items(f.packet).iter().take(10) {
         let [mid, left, right] = log.lanes.lines(l);
         if let Some(x) = crossing(mid, t, z) {
             emit(x, Kind::Centre)
@@ -305,25 +332,16 @@ fn lines<const EDGES: bool>(log: &Log, f: Frame, to: &Axes, z: f64, mut emit: im
 // normal equations with an odometry prior; longitudinal drift cannot be
 // determined from parallel stripes. Never alter the recorded ego trace.
 fn register(log: &Log, frames: &mut [Frame]) {
-    let raw = frames.to_vec();
-    for (i, f) in frames.iter_mut().enumerate() {
+    let moved: Vec<_> = frames.iter().enumerate().map(|(i, f)| {
         let (mut a, mut b, mut c, mut x, mut y) = (5., 0., 1500., 0., 0.);
-        let axes = Axes::new(f.pose);
         for z in [-5., 5.] {
             let mut own = Vec::new();
-            lines::<false>(log, raw[i], &axes, z, |x, k| {
-                if k == Kind::Centre {
-                    own.push(x)
-                }
-            });
-            for other in &raw[i.saturating_sub(3)..(i + 4).min(raw.len())] {
+            lines::<false>(log, f, &f.axes, z, |x, _| own.push(x));
+            for other in &frames[i.saturating_sub(3)..(i + 4).min(frames.len())] {
                 if other.packet == f.packet {
                     continue;
                 }
-                lines::<false>(log, *other, &axes, z, |v, k| {
-                    if k != Kind::Centre {
-                        return;
-                    }
+                lines::<false>(log, other, &f.axes, z, |v, _| {
                     let Some(delta) = own.iter().map(|&u| v - u).min_by(|u, v| u.abs().total_cmp(&v.abs())) else { return };
                     let w = (1. - (delta / 0.75).powi(2)).max(0.);
                     a += w;
@@ -337,11 +355,10 @@ fn register(log: &Log, frames: &mut [Frame]) {
         let den = a * c - b * b;
         let dx = ((c * x - b * y) / den).clamp(-0.35, 0.35);
         let angle = ((a * y - b * x) / den).clamp(-0.018, 0.018);
-        let (s, cos) = f.pose.heading.sin_cos();
-        f.pose.east += s * dx;
-        f.pose.north -= cos * dx;
-        f.pose.heading += angle;
-    }
+        let Axes { pose, sin, cos } = f.axes;
+        PoseSample { east: pose.east + sin * dx, north: pose.north - cos * dx, heading: pose.heading + angle, ..pose }
+    }).collect();
+    for (f, pose) in frames.iter_mut().zip(moved) { f.axes = Axes::new(pose); }
 }
 
 #[derive(Default)]
@@ -369,8 +386,8 @@ impl Votes {
 
 fn lane_votes(log: &Log, frames: &[Frame], axes: &Axes, s: &mut Station, votes: &mut Votes) {
     let mut last = None;
-    for &f in frames {
-        let distance = (f.pose.meters - s.pose.meters).abs();
+    for f in frames {
+        let distance = (f.axes.pose.meters - s.pose.meters).abs();
         let reach = if s.driven { 20. } else { 95. };
         if distance > reach || Some(f.packet) == last {
             continue;
@@ -449,6 +466,7 @@ fn project(transforms: &[(Relative, f64)], forward: f64, left: f64) -> Option<(u
 
 // The station axes are fixed for the entire reconstruction. Rotate
 // each packet against them with one sin_cos instead of two per station.
+#[derive(Clone, Copy)]
 struct Axes {
     pose: PoseSample,
     sin: f64,
@@ -461,29 +479,23 @@ impl Axes {
         Self { pose, sin, cos }
     }
 
-    /// `pose::relative` to this station, to the last bit.
-    fn relative(&self, from: &PoseSample) -> Relative {
-        let (e, n) = (from.east - self.pose.east, from.north - self.pose.north);
-        let delta = from.heading - self.pose.heading;
-        Relative { dx: e * self.sin - n * self.cos, dz: -e * self.cos - n * self.sin, c: delta.cos(), s: delta.sin() }
+    /// `pose::relative` to this station.
+    fn relative(&self, from: &Axes) -> Relative {
+        let (e, n) = (from.pose.east - self.pose.east, from.pose.north - self.pose.north);
+        Relative {
+            dx: e * self.sin - n * self.cos,
+            dz: -e * self.cos - n * self.sin,
+            c: from.cos * self.cos + from.sin * self.sin,
+            s: from.sin * self.cos - from.cos * self.sin,
+        }
     }
 }
 
 type Table = [(Relative, f64); STATIONS];
 
 fn transforms(axes: &[Axes], p: &PoseSample) -> Table {
-    let (s, c) = p.heading.sin_cos();
-    std::array::from_fn(|i| {
-        let q = &axes[i];
-        let (e, n) = (p.east - q.pose.east, p.north - q.pose.north);
-        let transform = Relative {
-            dx: e * q.sin - n * q.cos,
-            dz: -e * q.cos - n * q.sin,
-            c: c * q.cos + s * q.sin,
-            s: s * q.cos - c * q.sin,
-        };
-        (transform, q.pose.meters - p.meters)
-    })
+    let from = Axes::new(*p);
+    std::array::from_fn(|i| (axes[i].relative(&from), axes[i].pose.meters - p.meters))
 }
 
 // Only the packet-local filter is reusable. Project returns again for
@@ -817,7 +829,7 @@ fn lane_frames<P: Pose>(log: &Log, r: &[P], first: usize) -> Vec<Frame> {
         let Some(pose) = pose_at(r, stream.time(packet)) else { continue };
         meters = p.meters();
         time = p.time();
-        frames.push(Frame { pose, packet });
+        frames.push(Frame { axes: Axes::new(pose), packet });
         if frames.len() >= 384 {
             break;
         }
@@ -829,6 +841,8 @@ fn lane_frames<P: Pose>(log: &Log, r: &[P], first: usize) -> Vec<Frame> {
 
 #[derive(PartialEq)]
 enum Stage {
+    /// From this station on.
+    Lanes(usize),
     Edges,
     Traffic,
     Ready,
@@ -838,6 +852,7 @@ enum Stage {
 struct Survey {
     section: Section,
     axes: Vec<Axes>,
+    frames: Vec<Frame>,
     t0: f64,
     span: usize,
     records: u64,
@@ -851,6 +866,13 @@ impl Survey {
 
     fn step<P: Pose>(&mut self, log: &Log, r: &[P], world: &mut World) {
         match self.stage {
+            Stage::Lanes(from) => {
+                let to = (from + STATIONS.div_ceil(LANE_STEPS)).min(STATIONS);
+                for i in from..to {
+                    lane_votes(log, &self.frames, &self.axes[i], &mut self.section.samples[i], &mut world.votes[i]);
+                }
+                self.stage = if to < STATIONS { Stage::Lanes(to) } else { Stage::Edges };
+            }
             Stage::Edges => {
                 edges(log, r, self.t0, &self.axes, &mut world.votes, &mut world.edges);
                 self.stage = Stage::Traffic;
@@ -879,17 +901,14 @@ fn survey<P: Pose>(log: &Log, r: &[P], span: usize, through: usize, votes: &mut 
         let motorway = log.speed.sample(pose.time).is_some_and(|&v| v > 70.);
         samples.push(Station { pose, motorway, driven: pose.meters >= start && pose.meters <= origin.meters, ..Default::default() });
     }
-    let mut section = Section { origin, through, samples, branches: vec![], revision: 0 };
+    let section = Section { origin, through, samples, branches: vec![], revision: 0 };
     let min = section.samples[0].pose.meters - REACH;
     let first = r.partition_point(|p| p.meters() < min);
     let frames = lane_frames(log, r, first);
     let axes: Vec<_> = section.samples.iter().map(|s| Axes::new(s.pose)).collect();
     votes.resize_with(STATIONS, Votes::default);
     votes.iter_mut().for_each(Votes::clear);
-    for ((s, v), axes) in section.samples.iter_mut().zip(&mut *votes).zip(&axes) {
-        lane_votes(log, &frames, axes, s, v);
-    }
-    Survey { section, axes, t0: r[first].time(), span, records: log.records, stage: Stage::Edges }
+    Survey { section, axes, frames, t0: r[first].time(), span, records: log.records, stage: Stage::Lanes(0) }
 }
 
 #[cfg(test)]
@@ -941,11 +960,32 @@ mod tests {
             let expected = fresh.unwrap();
             let current = shown.as_ref().unwrap();
             // Exercise partial, completed and discarded preparation.
-            for _ in 0..tick % 5 { world.prepare(&log, time, current); }
+            for _ in 0..tick % 7 { world.prepare(&log, time, current); }
             assert_eq!(current.origin, expected.origin);
             assert_eq!(current.samples, expected.samples);
             assert_eq!(current.branches, expected.branches);
         }
+    }
+
+    #[test]
+    fn a_section_approached_in_steps_is_the_same() {
+        let mut log = Log::default();
+        drive(&mut log, 0..80);
+        let mut world = World::default();
+        let mut shown = None;
+        world.section(&log, 0.5, &mut shown);
+        // The one shown before last is still there.
+        for (time, steps) in [(3.01, 3 + LANE_STEPS), (6.01, 3 + LANE_STEPS), (3.01, 0), (7.01, 3 + LANE_STEPS)] {
+            assert_eq!((0..20).take_while(|_| !world.approach(&log, time, &shown)).count(), steps, "{time}");
+            world.section(&log, time, &mut shown);
+            let mut fresh = None;
+            World::default().section(&log, time, &mut fresh);
+            assert_eq!(shown.as_ref().unwrap().samples, fresh.unwrap().samples);
+        }
+        // A log that keeps growing isn't started over with every block.
+        assert!(!world.approach(&log, 5.01, &shown));
+        log.records += 1;
+        assert!(world.approach(&log, 5.01, &shown));
     }
 
     #[test]
@@ -1060,7 +1100,6 @@ mod tests {
         for (i, &(actual, d)) in table.iter().enumerate() {
             let q = axes[i].pose;
             let expected = relative(Some(&p), Some(&q));
-            assert_eq!(axes[i].relative(&p), expected);
             assert_eq!((actual.dx, actual.dz), (expected.dx, expected.dz));
             assert!((actual.c - expected.c).abs() < 1e-12);
             assert!((actual.s - expected.s).abs() < 1e-12);
@@ -1197,12 +1236,12 @@ mod tests {
     fn lateral_registration_is_bounded_and_preserves_odometry() {
         let mut log = Log::default();
         drive(&mut log, 0..7);
-        let mut frames: Vec<_> = log.poses.iter().enumerate().map(|(i, p)| Frame { pose: PoseSample::of(p), packet: i }).collect();
-        frames[3].pose.north = 0.4;
-        frames[3].pose.heading = 0.01;
+        let mut frames: Vec<_> = log.poses.iter().enumerate().map(|(i, p)| Frame { axes: Axes::new(PoseSample::of(p)), packet: i }).collect();
+        frames[3].axes = Axes::new(PoseSample { north: 0.4, heading: 0.01, ..frames[3].axes.pose });
         register(&log, &mut frames);
-        assert!((0.05..0.35).contains(&frames[3].pose.north));
-        assert!(frames[3].pose.heading.abs() < 0.01);
+        let pose = frames[3].axes.pose;
+        assert!((0.05..0.35).contains(&pose.north));
+        assert!(pose.heading.abs() < 0.01);
         assert_eq!(log.poses[3].north, 0.);
     }
 
