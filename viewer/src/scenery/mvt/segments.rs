@@ -1,8 +1,9 @@
 //! Overture `transportation`: classified roads. Attributes apply to parts
 //! of a segment (`between`, fractions of its length), so it is cut there.
-use super::{feature, layer, lines, Value};
-use crate::scenery::details::{Class, Details, Road};
+use super::{feature, id, layer, lines, Value};
+use crate::scenery::{details::{Class, Details, Road}, TileId};
 use serde::Deserialize;
+use std::collections::HashMap;
 
 pub const LAYER: &[u8] = b"segment";
 /// Features decoded per frame, and their points.
@@ -83,6 +84,7 @@ fn class(name: &[u8]) -> Option<Class> {
 struct Rules<'a> {
     flags: Parts<Vec<&'a str>>,
     surface: Parts<&'a str>,
+    level: Parts<f32>,
     width: Parts<f32>,
     closed: Parts<bool>,
 }
@@ -92,7 +94,7 @@ impl<'a> Rules<'a> {
         fn ends<T>(parts: &Parts<T>) -> impl Iterator<Item = f32> + '_ {
             parts.iter().flat_map(|p| p.0)
         }
-        let mut cuts: Vec<f32> = ends(&self.flags).chain(ends(&self.surface)).chain(ends(&self.width))
+        let mut cuts: Vec<f32> = ends(&self.flags).chain(ends(&self.surface)).chain(ends(&self.level)).chain(ends(&self.width))
             .chain(ends(&self.closed)).chain([0., 1.])
             .filter(|c| (0.0..=1.).contains(c)).collect();
         cuts.sort_unstable_by(f32::total_cmp);
@@ -101,8 +103,35 @@ impl<'a> Rules<'a> {
     }
 }
 
-/// What holds at a fraction of the segment, or over most of it when the
-/// tile clipped the line and fractions no longer locate anything.
+/// The segments that cross tile borders and have rules for a part of them.
+/// Only the tiles together tell how long one is, so where its parts lie.
+#[derive(Default)]
+pub struct Borders {
+    /// By feature: metres inside a tile, and which of its ends are there.
+    seen: HashMap<u64, Vec<(TileId, f32, [bool; 2])>>,
+    /// Tiles read before a neighbour changed the length of one of theirs.
+    pub outdated: Vec<TileId>,
+}
+
+impl Borders {
+    fn whole(&self, feature: u64) -> Option<f32> {
+        let seen = self.seen.get(&feature)?;
+        [0, 1].iter().all(|&e| seen.iter().any(|s| s.2[e])).then(|| seen.iter().map(|s| s.1).sum())
+    }
+
+    /// The length of the whole segment in metres, once both ends were seen.
+    fn note(&mut self, feature: u64, tile: TileId, metres: f32, ends: [bool; 2]) -> Option<f32> {
+        let before = self.whole(feature);
+        let seen = self.seen.entry(feature).or_default();
+        if !seen.iter().any(|s| s.0 == tile) { seen.push((tile, metres, ends)); }
+        let whole = self.whole(feature);
+        if whole != before { self.outdated.extend(self.seen[&feature].iter().map(|s| s.0).filter(|t| *t != tile)); }
+        whole
+    }
+}
+
+/// What holds at a fraction of the segment, or over most of it while nothing
+/// tells which part of it the tile shows.
 #[derive(Clone, Copy)]
 enum At {
     Fraction(f32),
@@ -142,20 +171,36 @@ fn road(line: Line, class: Class, soft: bool, rules: &Rules, at: At) -> Road {
         structure: flag("is_bridge") || flag("is_tunnel"),
         roundabout: false,
         unpaved: unpaved || (soft && !paved),
+        covered: flag("is_covered") && !flag("is_bridge") && !flag("is_tunnel") && !at.any(&rules.level, |l| *l < 0.),
     };
     // A one-way line runs with its traffic.
     if ahead && !back { road.line.reverse(); }
     road
 }
 
+fn step(w: &[[f32; 2]]) -> f32 {
+    (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])
+}
+
+fn length(line: &[[f32; 2]]) -> f32 {
+    line.windows(2).map(step).sum()
+}
+
+/// The roads of a line that is this part of its segment.
+fn roads(line: &[[f32; 2]], [from, to]: [f32; 2], class: Class, soft: bool, rules: &Rules) -> Vec<Road> {
+    let mut cuts: Vec<f32> = rules.cuts().into_iter().filter(|c| (from..to).contains(c)).map(|c| (c - from) / (to - from)).collect();
+    if cuts.first().is_none_or(|c| *c > 0.) { cuts.insert(0, 0.); }
+    cuts.push(1.);
+    split(line, &cuts).into_iter().map(move |(at, line)| road(line, class, soft, rules, At::Fraction(from + at * (to - from)))).collect()
+}
+
 /// Cuts `line` at sorted fractions of its length, 0 and 1 included.
 fn split(line: &[[f32; 2]], cuts: &[f32]) -> Vec<(f32, Line)> {
-    let length = |w: &[[f32; 2]]| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
-    let total: f32 = line.windows(2).map(length).sum();
+    let total = length(line);
     let mut out = vec![];
     let (mut piece, mut done, mut next) = (vec![line[0]], 0., 1);
     for w in line.windows(2) {
-        let step = length(w);
+        let step = step(w);
         while next + 1 < cuts.len() && cuts[next] * total <= done + step {
             let t = if step > 0. { ((cuts[next] * total - done) / step).clamp(0., 1.) } else { 0. };
             let p = [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t];
@@ -200,11 +245,11 @@ pub fn clip(line: &[[f32; 2]]) -> Vec<Line> {
 }
 
 /// Adds the roads of one [`BATCH`] of features. False after the last.
-pub fn decode(tile: &[u8], batch: usize, roads: &mut Vec<Road>) -> bool {
+pub fn decode(tile: &[u8], at: TileId, batch: usize, borders: &mut Borders, out: &mut Vec<Road>) -> bool {
     let Ok(Some(layer)) = layer(tile, LAYER) else { return false };
     let mut points = POINTS;
     for f in layer.features.iter().skip(batch * BATCH).take(BATCH) {
-        if roads.len() >= ROADS || points == 0 { break; }
+        if out.len() >= ROADS || points == 0 { break; }
         let Ok((2, tags, geom)) = feature(f) else { continue };
         let (mut kind, mut soft, mut crosswalk) = (None, false, false);
         let mut rule = Rules::default();
@@ -216,6 +261,7 @@ pub fn decode(tile: &[u8], batch: usize, roads: &mut Vec<Road>) -> bool {
                 b"road_flags" => rule.flags = rules(t),
                 b"road_surface" => rule.surface = rules(t),
                 b"width_rules" => rule.width = rules(t),
+                b"level_rules" => rule.level = rules(t),
                 b"access_restrictions" => rule.closed = closed(t),
                 _ => {}
             }
@@ -228,13 +274,28 @@ pub fn decode(tile: &[u8], batch: usize, roads: &mut Vec<Road>) -> bool {
             Ok(())
         });
         let inside = |p: Option<&[f32; 2]>| p.is_some_and(|p| p.iter().all(|v| (0.0..=1.).contains(v)));
-        if parts.len() == 1 && inside(parts[0].first()) && inside(parts[0].last()) {
-            roads.extend(split(&parts[0], &rule.cuts()).into_iter().map(|(at, line)| road(line, kind, soft, &rule, At::Fraction(at))));
-        } else {
-            roads.extend(parts.into_iter().map(|line| road(line, kind, soft, &rule, At::Mostly)));
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else { continue };
+        let ends = [inside(first.first()), inside(last.last())];
+        if parts.len() == 1 && ends == [true; 2] {
+            out.extend(roads(first, [0., 1.], kind, soft, &rule));
+            continue;
+        }
+        // Only a rule for a part of it asks where that part is.
+        let width = at.width_m() as f32;
+        let whole = (rule.cuts().len() > 2).then(|| id(f)).flatten().and_then(|id| {
+            let shown: f32 = parts.iter().flat_map(|l| clip(l)).map(|l| length(&l)).sum();
+            borders.note(id, at, shown * width, ends)
+        });
+        for (k, line) in parts.iter().enumerate() {
+            let share = whole.map(|w| (length(line) * width / w).min(1.));
+            match share {
+                Some(s) if k == 0 && ends[0] => out.extend(roads(line, [0., s], kind, soft, &rule)),
+                Some(s) if k + 1 == parts.len() && ends[1] => out.extend(roads(line, [1. - s, 1.], kind, soft, &rule)),
+                _ => out.push(road(line.clone(), kind, soft, &rule, At::Mostly)),
+            }
         }
     }
-    roads.len() < ROADS && layer.features.len() > (batch + 1) * BATCH
+    out.len() < ROADS && layer.features.len() > (batch + 1) * BATCH
 }
 
 /// The last step marks roundabouts, then clips: loops need the tile's
@@ -265,6 +326,31 @@ mod tests {
         assert!(roads.iter().all(|r| r.oneway && r.width == 4.5));
         assert!(!road(line.to_vec(), Class::Service, false, &rule, At::Mostly).structure);
         assert!(rules::<f32>(b"[{").is_empty());
+    }
+
+    #[test]
+    fn a_tile_is_read_again_only_when_a_neighbour_tells_more() {
+        let [a, b, c] = [0, 1, 2].map(|x| TileId { z: 14, x, y: 0 });
+        let mut borders = Borders::default();
+        assert_eq!(borders.note(7, a, 100., [true, false]), None);
+        assert_eq!(borders.note(7, c, 50., [false, true]), Some(150.));
+        assert_eq!(std::mem::take(&mut borders.outdated), [a]);
+        // The one between them came last.
+        assert_eq!(borders.note(7, b, 1700., [false; 2]), Some(1850.));
+        assert_eq!(std::mem::take(&mut borders.outdated), [a, c]);
+        for tile in [a, b, c] { assert_eq!(borders.note(7, tile, 1., [true; 2]), Some(1850.)); }
+        assert!(borders.outdated.is_empty());
+    }
+
+    #[test]
+    fn covered_is_neither_in_a_tunnel_nor_on_a_lower_level() {
+        let covered = |flags: &str, level: &str| {
+            let rule = Rules { flags: rules(flags.as_bytes()), level: rules(level.as_bytes()), ..Rules::default() };
+            split(&[[0., 0.], [1., 0.]], &rule.cuts()).into_iter().map(|(at, l)| road(l, Class::Primary, false, &rule, At::Fraction(at)).covered).collect::<Vec<_>>()
+        };
+        assert_eq!(covered(r#"[{"between":[0.1,0.8],"values":["is_covered"]}]"#, ""), [false, true, false]);
+        assert_eq!(covered(r#"[{"values":["is_covered","is_tunnel"]}]"#, ""), [false]);
+        assert_eq!(covered(r#"[{"values":["is_covered"]}]"#, r#"[{"value":-1,"between":[0.0,0.5]}]"#), [false, true]);
     }
 
     #[test]

@@ -46,6 +46,8 @@ pub struct Road {
     /// Part of a closed one-way loop around an island.
     pub roundabout: bool,
     pub unpaved: bool,
+    /// Below something, on the ground: no bridge, tunnel or lower level.
+    pub covered: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

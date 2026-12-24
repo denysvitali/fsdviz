@@ -291,7 +291,7 @@ impl GroundRoad {
     pub fn placed(&self, line: Vec<[f32; 2]>) -> Road {
         Road {
             line, class: self.class, width: 0., oneway: self.oneway, link: self.ramp,
-            structure: self.structure, roundabout: false, unpaved: false,
+            structure: self.structure, roundabout: false, unpaved: false, covered: false,
         }
     }
 }
@@ -395,6 +395,18 @@ fn feature(f: &[u8]) -> Result<(u64, &[u8], &[u8])> {
         }
     }
     Ok((kind, tags, geom))
+}
+
+/// The feature's number, which it has in every tile.
+fn id(f: &[u8]) -> Option<u64> {
+    let mut r = Reader::new(f);
+    while !r.done() {
+        match r.key().ok()? {
+            (1, 0) => return r.varint().ok(),
+            (_, wire) => r.skip(wire).ok()?,
+        }
+    }
+    None
 }
 
 impl<'a> Layer<'a> {
@@ -545,7 +557,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// OpenFreeMap z14/8549/5810 (Valais, near Visp), unmodified.
@@ -570,6 +582,26 @@ mod tests {
         let mut out = vec![];
         values.iter().for_each(|&v| varint(&mut out, v));
         out
+    }
+
+    /// A tile of one primary road.
+    pub fn way(id: u64, points: &[[i64; 2]], flags: &str) -> Vec<u8> {
+        let mut geom = vec![9, zz(points[0][0]), zz(points[0][1]), (points.len() as u64 - 1) << 3 | 2];
+        geom.extend(points.windows(2).flat_map(|w| [zz(w[1][0] - w[0][0]), zz(w[1][1] - w[0][1])]));
+        let (mut feature, mut layer, mut tile) = (packed(&[1 << 3, id]), vec![], vec![]);
+        field(&mut feature, 2, &packed(&[0, 0, 1, 1]));
+        feature.extend([3 << 3, 2]);
+        field(&mut feature, 4, &packed(&geom));
+        field(&mut layer, 1, segments::LAYER);
+        field(&mut layer, 2, &feature);
+        for (key, value) in [("class", "primary"), ("road_flags", flags)] {
+            field(&mut layer, 3, key.as_bytes());
+            let mut text = vec![];
+            field(&mut text, 1, value.as_bytes());
+            field(&mut layer, 4, &text);
+        }
+        field(&mut tile, 3, &layer);
+        tile
     }
 
     fn zz(v: i64) -> u64 {

@@ -8,6 +8,7 @@
 //! The decks around the car are planned and meshed once ([`Works`]), in
 //! metres about an anchor. Each frame only places them ([`crate::render::layers::bridges_gpu`]).
 mod ends;
+mod gallery;
 mod lines;
 pub mod mesh;
 mod ride;
@@ -18,7 +19,7 @@ use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample, Poses};
 use crate::analysis::route::{local_position, Pose};
 use crate::log::Log;
-use crate::scenery::{details::Road, mvt::Bridge, TileId};
+use crate::scenery::{details::{Nearby, Road}, mvt::Bridge, TileId};
 use glam::Vec2;
 use lines::Street;
 pub use ride::Sample;
@@ -161,6 +162,7 @@ pub struct Works {
     /// Bridges with nothing on the map below them, over a stream or a
     /// culvert. They are roads on the ground like any other.
     level: Vec<Vec<Vec2>>,
+    pub galleries: Vec<gallery::Gallery>,
 }
 
 impl Works {
@@ -179,7 +181,7 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let mut works = Self { decks, streets, level };
+        let mut works = Self { decks, streets, level, galleries: vec![] };
         let owned = works.owned(route);
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
         lines::meet(&mut works.decks);
@@ -267,6 +269,8 @@ pub struct Overpasses {
     /// Bumps with every plan.
     pub revision: u64,
     tiles: Vec<TileId>,
+    /// The `Nearby::revision` the galleries were found in.
+    details: u64,
     /// Pose plane to metres about the anchor.
     basis: Option<Affine2>,
     route: Vec<Sample>,
@@ -296,7 +300,7 @@ impl Overpasses {
         self.read = None;
     }
 
-    pub fn update<'a>(&mut self, look: &Look, plans: impl Iterator<Item = &'a Plan> + Clone) {
+    pub fn update<'a>(&mut self, look: &Look, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) {
         let Look { geo, pose, live, dt, .. } = *look;
         let car = Vec2::new(pose.east as f32, pose.north as f32);
         let away = geo.to_scene(self.anchor.0, self.anchor.1).length();
@@ -317,7 +321,7 @@ impl Overpasses {
             self.tiles = plans.clone().map(|p| p.tile).collect();
             self.revision += 1;
             self.route = self.driven(look);
-            let sources: Vec<Source> = plans.map(|plan| {
+            let sources: Vec<Source> = plans.clone().map(|plan| {
                 let (e, n) = local_position(anchor, plan.tile.center());
                 let (lo, hi) = tile_bounds(plan.tile);
                 Source { offset: Vec2::new(e as f32, n as f32), bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads }
@@ -328,6 +332,14 @@ impl Overpasses {
                 self.look_ahead(pose);
                 self.works = Works::plan(&sources, &self.route);
             }
+        }
+        if plan || self.details != details.revision {
+            let covered = details.tiles.iter().any(|(_, d)| d.roads.iter().any(|r| r.covered));
+            if covered || !self.works.galleries.is_empty() {
+                self.works.galleries = self.galleries(plans, details);
+                self.revision += 1;
+            }
+            self.details = details.revision;
         }
         // A recording knows its route from the start.
         let read = live && self.read.is_none_or(|t| !(0.0..0.25).contains(&(pose.time - t)));
@@ -363,6 +375,17 @@ impl Overpasses {
                 ramps: [0, 1].map(|e| ease(s.ramps[e], to.ramps[e], step)), road: to.road,
             };
         }
+    }
+
+    fn galleries<'a>(&self, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) -> Vec<gallery::Gallery> {
+        let about = |tile: TileId| { let (e, n) = local_position(self.anchor, tile.center()); Vec2::new(e as f32, n as f32) };
+        let roads = details.tiles.iter().flat_map(|(tile, d)| { let by = about(*tile); d.roads.iter().map(move |r| (by, r)) });
+        let below = gallery::below(&self.works.decks);
+        gallery::find(roads, |p| below(p) || plans.clone().any(|plan| {
+            let (at, mut inside) = (p - about(plan.tile), false);
+            plan.near(at.into(), 0., |id| inside |= plan.distance(id, at.into()) == 0.);
+            inside
+        }))
     }
 
     fn look_ahead(&mut self, pose: &PoseSample) {

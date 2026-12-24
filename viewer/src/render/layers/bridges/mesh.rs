@@ -15,7 +15,7 @@ const COLUMN: f32 = 0.55;
 /// The soft shade reaches this far past an edge, metres.
 const SHADE: f32 = 7.;
 /// Past any real half width: the side runs on into a neighbouring deck.
-const OPEN: f32 = 100.;
+pub const OPEN: f32 = 100.;
 
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -41,6 +41,10 @@ pub enum Finish {
     Shade,
     Edge,
     Column,
+    Steel,
+    Glass,
+    /// Steel across the road.
+    Roof,
 }
 
 #[derive(Default)]
@@ -51,9 +55,9 @@ pub struct Mesh {
     pub shade: u32,
 }
 
-struct Builder<'a> {
-    out: &'a mut Mesh,
-    slot: u32,
+pub struct Builder<'a> {
+    pub out: &'a mut Mesh,
+    pub slot: u32,
 }
 
 /// A corner: where, metres along and across, half width there and surface.
@@ -61,7 +65,7 @@ type Corner = (Vec3, [f32; 2], [f32; 2]);
 
 impl Builder<'_> {
     /// Four corners, counterclockwise from outside.
-    fn face(&mut self, corners: [Corner; 4], finish: Finish, normal: Option<Vec3>) {
+    pub fn face(&mut self, corners: [Corner; 4], finish: Finish, normal: Option<Vec3>) {
         let [a, b, c, d] = corners.map(|c| c.0);
         let Some(normal) = normal.or_else(|| (c - a).cross(d - b).try_normalize()) else { return };
         let base = self.out.vertices.len() as u32;
@@ -70,6 +74,18 @@ impl Builder<'_> {
             position: p.to_array(), normal: [n.x as i8, n.y as i8, n.z as i8, 0], local, size, kind: self.slot | (finish as u32) << 8,
         }));
         self.out.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// The four sides of a steel member from `a` to `c`, so wide and high.
+    pub fn beam(&mut self, a: Vec3, c: Vec3, [width, height]: [f32; 2], finish: Finish) {
+        let Some(along) = (c - a).try_normalize() else { return };
+        let across = along.cross(Vec3::Z).try_normalize().unwrap_or(Vec3::X) * (width * 0.5);
+        let up = across.cross(along).normalize_or_zero() * (height * 0.5);
+        let ring = [across - up, across + up, -across + up, -across - up];
+        for k in 0..4 {
+            let (p, q) = (ring[k], ring[(k + 1) % 4]);
+            self.face([a + p, c + p, c + q, a + q].map(|v| (v, [0.; 2], [OPEN, a.z.max(c.z)])), finish, None);
+        }
     }
 
     /// A band between two cross-sections: `from` and `to` are metres across
@@ -100,7 +116,9 @@ impl Works {
                 shade(&mut b, pair);
             });
         }
+        for g in &self.galleries { g.film(&mut Builder { out: &mut out, slot: 0 }); }
         out.shade = out.indices.len() as u32;
+        for g in &self.galleries { g.frame(&mut Builder { out: &mut out, slot: 0 }); }
         for (k, deck) in self.decks.iter().enumerate() {
             let before = (out.vertices.len(), out.indices.len());
             deck.mesh(k, &mut out);
@@ -208,7 +226,7 @@ fn column(b: &mut Builder, at: Vec2, top: f32) {
 }
 
 /// The ground under a deck, out to where its shade ends.
-fn shade(b: &mut Builder, [s, t]: [&Station; 2]) {
+pub fn shade(b: &mut Builder, [s, t]: [&Station; 2]) {
     if s.solid || s.top < 2. { return; }
     let side = s.side.extend(0.);
     for k in [0, 1] {

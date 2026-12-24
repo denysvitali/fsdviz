@@ -142,6 +142,14 @@ class Writer {
     this.b.set(bytes, this.n);
     this.n += bytes.length;
   }
+  /** Copies what `r` reads in `step`. */
+  copy(r, step) {
+    const from = r.at;
+    step();
+    this.room(r.at - from);
+    this.b.set(r.b.subarray(from, r.at), this.n);
+    this.n += r.at - from;
+  }
   bytes() {
     return this.b.subarray(0, this.n);
   }
@@ -207,10 +215,15 @@ async function slimLayer(r, pause) {
   for (let i = 0; i < features.length; i++) {
     if (i % 128 === 0) await pause();
     const f = features[i];
+    const feature = new Writer();
     let [type, tags, geometry] = [0, undefined, undefined];
     while (f.at < f.end) {
       const key = f.varint();
-      if (key === 18) tags = f.sub();
+      // Names the segment in every tile it crosses, in more bits than a number has.
+      if (key === 8 && name === "segment") {
+        feature.varint(key);
+        feature.copy(f, () => f.varint());
+      } else if (key === 18) tags = f.sub();
       else if (key === 24) type = f.varint();
       else if (key === 34) geometry = f.sub();
       else f.skip(key & 7);
@@ -228,7 +241,7 @@ async function slimLayer(r, pause) {
     if (rule.classes && !rule.classes.has(cls)) continue;
     if (name === "segment" && sub !== "road") continue;
     if (name === "water" && type !== 3) continue;
-    const [feature, packed] = [new Writer(), new Writer()];
+    const packed = new Writer();
     for (let p = 0; p < pairs.length; p += 2) {
       const v = pairs[p + 1];
       if (!renamed.has(v)) {

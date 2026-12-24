@@ -3,8 +3,8 @@
 struct Works {
     model: mat4x4f,
     lanes: vec4f, // our carriageway's half widths left and right, opacity
-    slots: array<vec4f, 96>, // presence, metres to lower the deck
-    roads: array<vec4f, 32>, // our road nearest to a deck: point, direction
+    slots: array<vec4f, 99>, // presence, metres to lower the deck
+    roads: array<vec4f, 33>, // our road nearest to a deck: point, direction
 }
 
 @group(1) @binding(8) var<uniform> works: Works;
@@ -16,6 +16,9 @@ const RAIL = 3u;
 const SHADE = 4u;
 const EDGE = 5u;
 const COLUMN = 6u;
+const STEEL = 7u;
+const GLASS = 8u;
+const ROOF = 9u;
 
 struct Span {
     @builtin(position) clip: vec4f,
@@ -73,7 +76,8 @@ fn vs_bridge_shadow(v: SpanIn) -> @builtin(position) vec4f {
 }
 
 // Share to dissolve. From above, a deck opens around the car below it and
-// its edges only where they cover the car. From below it is simply overhead.
+// its edges only where they cover the car. A gallery follows our road, so its
+// roof opens along it. From below it is simply overhead.
 fn opened(in: Span) -> f32 {
     let car = vec3f(0.0, 0.9, 0.0);
     let eye = frame.camera.xyz;
@@ -84,8 +88,9 @@ fn opened(in: Span) -> f32 {
     let under = in.size.y - 1.4;
     let over = smoothstep(under - 0.2, under + 0.5, eye.y) * smoothstep(2.4, 4.4, in.size.y);
     let t = clamp((under - car.y) / max(ray.y, 0.1), 0.0, 1.0);
-    let slim = in.finish == EDGE || in.finish == RAIL || in.finish == COLUMN;
-    let reach = mix(8.5, 3.0, t) * select(1.0, 0.4, slim);
+    let slim = in.finish == EDGE || in.finish == RAIL || in.finish == COLUMN || in.finish == STEEL;
+    let light = in.finish == ROOF || in.finish == GLASS;
+    let reach = select(mix(8.5, 3.0, t) * select(1.0, 0.4, slim), 45.0, light);
     let hole = 1.0 - smoothstep(reach, reach * 1.6, distance(in.world.xz, mix(car.xz, eye.xz, t)));
     return max(sight, over * hole);
 }
@@ -131,6 +136,11 @@ fn beneath(in: Span, opacity: f32) -> vec4f {
 // Soft contact shade across the ground, including the flat photographed span.
 @fragment
 fn fs_shade(in: Span) -> @location(0) vec4f {
+    if (in.finish == GLASS) {
+        let film = 0.20 * visible(in.world) * (1.0 - opened(in));
+        let pane = env_lit(vec3f(0.42, 0.50, 0.50), vec3f(0.0, 1.0, 0.0), in.world);
+        return vec4f(finish(mix(pane, air(in.world), haze(in.world))) * film, film);
+    }
     let ground = beneath(in, visible(in.world) * in.size.z * smoothstep(2.0, 4.5, in.size.y));
     if (ground.a < 0.003) { discard; }
     return ground;
@@ -160,6 +170,8 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         opacity *= railing(in, aa);
         if (opacity < 0.02) { discard; }
         base = vec3f(0.30, 0.32, 0.34);
+    } else if (in.finish == STEEL || in.finish == ROOF) {
+        base = vec3f(0.27, 0.29, 0.30) * mix(0.75, 1.0, smoothstep(0.0, 1.5, in.world.y));
     } else {
         let joint = abs(fract(in.local.x / 4.0) - 0.5) * 4.0;
         let seam = select(1.0 - smoothstep(0.015, 0.035 + aa.x, joint), 0.0, in.finish == COLUMN);

@@ -39,7 +39,7 @@ pub struct Street {
 }
 
 /// The parts of a polyline inside a box, and whether each end was cut.
-fn clip(line: &[Vec2], [lo, hi]: [Vec2; 2]) -> Vec<(Vec<Vec2>, [bool; 2])> {
+pub fn clip(line: &[Vec2], [lo, hi]: [Vec2; 2]) -> Vec<(Vec<Vec2>, [bool; 2])> {
     let mut out: Vec<(Vec<Vec2>, [bool; 2])> = vec![];
     let mut open = false;
     for w in line.windows(2) {

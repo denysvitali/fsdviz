@@ -390,7 +390,7 @@ mod tests {
     const HERE: Place = Place { x: Vec2::X, y: Vec2::Y, origin: Vec2::ZERO };
 
     fn road(class: Class, line: &[[f32; 2]]) -> Road {
-        Road { line: line.to_vec(), class, width: 0., oneway: false, link: false, structure: false, roundabout: false, unpaved: false }
+        Road { line: line.to_vec(), class, width: 0., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
     }
 
     fn crossroads() -> Details {

@@ -118,6 +118,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - The map gives centrelines and relative order. Width by road class, 6.5 m per level, ramps, columns and railings are illustrative. Never use these estimates for clearance.
 - Up to 32 decks within 340 m, planned again every 90 m: at most 2.5 ms on a desktop in the densest interchange recorded, 3.7 ms live, and 32 k of 72 k vertices. Between plans a frame costs 0.02 ms, 0.06 ms live.
 - Trees whose crown would grow into a deck and lamps below one are left out.
+- [Galleries](../viewer/src/render/layers/bridges/gallery.rs), light roofs on posts against noise or snow, come from Overture roads marked as covered, so only the browser has them. The mark says nothing about what is above: in a sample of 339 such stretches 238 lie below a building, others below a viaduct or on a lower level. Only 100 m or more in the open become a gallery. It has slats towards houses and stands open towards a parallel through road. Its height and frames are illustrative. A 680 m one adds 30 k vertices at most.
 - The Car skyline uses the existing swisstopo elevation grid with shaded detail.
 
 ## Buildings
@@ -218,7 +219,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 | Buildings, streets and bridges | everywhere | [OpenFreeMap](https://openfreemap.org) vector tiles (OpenMapTiles `building`: `render_height`, `render_min_height`, `colour`, `hide_3d` and [`transportation`](https://openmaptiles.org/schema/#transportation) lines with `brunnel`, `class`, `oneway`, `ramp`, `layer`) | 14 |
 | Building details | worldwide, Full browser views | [Overture Maps Buildings](https://docs.overturemaps.org/examples/overture-tiles/) via PMTiles | 14 |
 | Trees, lamps, crossings, barriers, land use, water | Full browser views with a map | Overture `base` | 13 |
-| Classified roads: width, direction, surface, structure | Full browser views with a map | Overture `transportation` | 14 |
+| Classified roads: width, direction, surface, structure, cover | Full browser views with a map | Overture `transportation` | 14 |
 | Terrain | Browser with **Real ground height**, where zoom 15 exists | [Mapterhorn](https://mapterhorn.com) elevation, 512 px lossless WebP in Terrarium encoding | 15 |
 | Imagery | everywhere | [Google Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) satellite (§ Google) | ≤ 20 |
 | Imagery | fallback: tile wholly inside Switzerland | [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) WMTS, EPSG:3857 | ≤ 20 |
@@ -301,7 +302,7 @@ Only the standalone Satellite view with vector scenery explicitly disabled can [
 | AP pane | 192 | 32 MiB | 4 |
 
 - Street details ([`nearby.rs`](../viewer/src/scenery/nearby.rs)) fill `Scenery::details` for the tree, lamp, road and ground layers. Two tiles load at a time after the car's street tile. One decode step runs per frame. Renderers get what lies within 500 m, cut again every 100 m. Without them every layer keeps its fallback.
-- Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. On a segment clipped by the tile they apply when they cover over half of it.
+- Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. Where they lie on a segment that crosses tiles follows from its length, added up over them ([`segments.rs`](../viewer/src/scenery/mvt/segments.rs)); a tile decoded too early is read once more. Until then, or with an end out of reach, they apply when they cover over half of it.
 - Overture has no roundabout flag. [`roundabouts.rs`](../viewer/src/scenery/mvt/roundabouts.rs) follows the drawn direction round a circle. A ring has one road class above service. Without one-way tags it needs two arms. Rings cut by the tile's buffer are missed.
 - Crossings count as zebras only when tagged as marked. Without a colour tag they are yellow in Switzerland and white elsewhere.
 - Overture and Mapterhorn failures retry after a minute and never pause the other providers.

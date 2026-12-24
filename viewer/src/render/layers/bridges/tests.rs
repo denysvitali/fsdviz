@@ -9,7 +9,7 @@ fn way(line: &[[f32; 2]], half: f32) -> Way {
 }
 
 fn road(line: &[[f32; 2]]) -> Road {
-    Road { line: line.to_vec(), class: Class::Residential, width: 7., oneway: false, link: false, structure: false, roundabout: false, unpaved: false }
+    Road { line: line.to_vec(), class: Class::Residential, width: 7., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
 }
 
 fn plan(ways: &[Way], roads: &[Road], route: &[Sample]) -> Works {

@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     fn road(line: Vec<[f32; 2]>) -> Road {
-        Road { line, class: Class::Tertiary, width: 0., oneway: true, link: false, structure: false, roundabout: false, unpaved: false }
+        Road { line, class: Class::Tertiary, width: 0., oneway: true, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
     }
 
     /// Anticlockwise seen from above, 15 m radius on a 1 km tile.
