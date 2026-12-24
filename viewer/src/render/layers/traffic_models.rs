@@ -140,6 +140,27 @@ mod tests {
     use crate::render::material::Role;
 
     #[test]
+    fn culling_box_includes_the_mirrors_and_rolling_tyres() {
+        for name in TRAFFIC.into_iter().chain(MACHINES) {
+            let bytes = generic(name);
+            let v = vehicle(&bytes).unwrap();
+            let centre = (v.data.min + v.data.max) * 0.5;
+            for (part, &joint) in v.data.parts.iter().zip(&v.joints) {
+                let hub = joint.checked_sub(1).map(|i| v.axles[i]);
+                let rotations = if hub.is_some() { 12 } else { 1 };
+                for step in 0..rotations {
+                    let roll = glam::Quat::from_rotation_x(step as f32 * std::f32::consts::TAU / 12.);
+                    for vertex in part.positions.chunks_exact(12) {
+                        let p = Vec3::from_array(bytemuck::pod_read_unaligned(vertex));
+                        let p = hub.map_or(p, |h| h + roll * (p - h));
+                        assert!((p - centre).abs().cmple(v.half + 1e-5).all(), "{name} part {joint} at {p}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn distant_vehicles_keep_their_axles_and_drop_over_half_the_triangles() {
         for name in TRAFFIC {
             let bytes = generic(name);
