@@ -119,6 +119,8 @@ impl Track {
     /// Where the path is after `at` metres, and its direction there.
     fn place(&self, at: f64) -> ([f64; 2], [f64; 2]) {
         const EITHER: f64 = 2.0;
+        // Parked for the whole stretch.
+        if self.points.len() < 2 { return (self.points.first().map_or([0.; 2], |p| p.0), [1., 0.]); }
         let point = |at: f64| {
             let k = self.points.partition_point(|p| p.1 <= at).clamp(1, self.points.len() - 1);
             let ((a, from), (b, to)) = (self.points[k - 1], self.points[k]);
@@ -1191,6 +1193,11 @@ mod tests {
         }
         assert_eq!(checked, 9);
         assert!(tiles.rushed <= 2, "only the first tiles take a frame: {}", tiles.rushed);
+    }
+
+    #[test]
+    fn a_path_of_one_point_has_a_place() {
+        assert_eq!(Track::new(vec![([3., 4.], 7.)]).place(9.), ([3., 4.], [1., 0.]));
     }
 
     #[test]
