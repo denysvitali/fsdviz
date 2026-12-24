@@ -57,7 +57,7 @@ fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
 
 fn street(log: &Log, tiles: &[(TileId, Plan)], geo: &GeoFrame, pose: &PoseSample, time: f64, held: f64) -> Option<Street> {
     if manoeuvring(log, time) > 0.5 { return None; }
-    let mut survey = Survey::default();
+    let mut survey = Survey::on(log.map_edge(time), geo);
     for (id, plan) in tiles {
         survey.add(plan.streets.iter(), geo.enu_to_scene(id.center()));
     }
@@ -132,7 +132,7 @@ fn registration_replay() {
             let (lat, lon) = raw.car();
             for id in around(lat, lon, 320., 14, 9) {
                 if let Some((_, plan)) = tiles.iter().find(|t| t.0 == id) {
-                    scenery.survey(id, &plan.streets, |t| Section::lanes(&log, t, street_widths(&log, t)?));
+                    scenery.survey(id, &plan.streets, &log, |t| Section::lanes(&log, t, street_widths(&log, t)?));
                 }
             }
             scenery.settle(route, &pose, time, street.map(|s| s.estimate));

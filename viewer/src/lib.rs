@@ -6,6 +6,7 @@
 //! Only the browser builds `web` and the Leptos components.
 pub mod analysis;
 pub mod log;
+mod protobuf;
 pub mod render;
 pub mod scenery;
 pub mod ui;

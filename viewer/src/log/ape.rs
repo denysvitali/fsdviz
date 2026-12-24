@@ -70,8 +70,15 @@ pub const MESSAGES: [&str; 64] = [
     "ContextualMaxSpeedActivation",
 ];
 
+/// Not from the APE: the recorder wraps the replies of the car's map
+/// service as this type (docs/format.md).
+pub const MAP_REPLY: u8 = 200;
+
 /// The message type's name, if known.
 pub fn message_name(id: u8) -> Option<&'static str> {
+    if id == MAP_REPLY {
+        return Some("MapReply");
+    }
     MESSAGES.get(id as usize).copied()
 }
 

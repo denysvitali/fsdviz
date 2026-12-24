@@ -566,6 +566,10 @@ pub fn Player(
         let t = s.hud.get();
         s.drive.with(|d| d.gear_at(t)).filter(|&g| g != "D")
     });
+    let limit = Memo::new(move |_| {
+        let t = s.hud.get();
+        s.drive.with(|d| d.log().map_edge(t).map(|e| e.limit)).filter(|&l| l > 0)
+    });
     // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
     // available, which only tints the wheel).
     let fsd = Memo::new(move |_| {
@@ -761,6 +765,9 @@ pub fn Player(
                             " km/h"
                             <Show when=move || gear.get().is_some()>
                                 <span class="rp-gear" data-gear=move || gear.get() title="Selected gear">{move || gear.get()}</span>
+                            </Show>
+                            <Show when=move || limit.get().is_some()>
+                                <span class="rp-limit" title="Speed limit on the car's map">{move || limit.get()}</span>
                             </Show>
                         </div>
                         <Show when=move || s.drive.with(|d| d.reports_engagement(s.hud.get()))>

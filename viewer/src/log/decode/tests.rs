@@ -548,6 +548,27 @@ fn cache_restores_columns_and_original_record_addresses() {
 }
 
 #[test]
+fn map_replies_stay_out_of_the_apes_sequence_and_cross_live_windows() {
+    use super::super::map::tests::{on, path, MATCH, PATH};
+    let reply = |name: &str, body: Vec<u8>| {
+        finish(&Tab::new().u8(1, ape::MAP_REPLY).table(2, Tab::new().str(0, name).vector(1, body.len(), body)), Some(b"UISV"))
+    };
+    let bytes = file(&[(0., vehicle(0, 1)), (0.1, reply(PATH, path(&[7]))), (11., reply(PATH, path(&[8]))), (11.1, reply(MATCH, on(1, 8))),
+        (11.2, reply("/tm_server/getVehicleState", vec![1])), (11.3, reply(PATH, vec![0x3a, 9]))]);
+    let mut b = LogBuilder::new();
+    b.push(&bytes);
+    let c = b.log.channel(ape::MAP_REPLY).unwrap();
+    assert_eq!((b.log.warning.as_str(), c.packets.len(), c.unsupported, b.log.sequence.absent), ("", 5, 2, 0));
+    let mut next = LogBuilder::new();
+    next.continue_live(&b);
+    for log in [&b.log, &next.log] {
+        assert_eq!(log.map_edge(11.5).map(|e| e.id), Some(8));
+    }
+    // Roads described long ago are left behind.
+    assert_eq!([&b.log, &next.log].map(|l| l.map_edges.len()), [2, 1]);
+}
+
+#[test]
 fn images_follow_content_and_repeated_packets_keep_their_own_addresses() {
     let tile = |n| uisv(29, part("surface_part_0000", Some(("ego", [1.0, 0.0, 1.0, 0.0])), Some((false, 1, jpeg(n)))));
     let scan = || uisv(21, Tab::new().u8(3, 0).u32(1, 255).u32(2, 384).vector(5, 3, vec![1, 2, 3]));
@@ -831,10 +852,17 @@ fn the_demo_drive_reads_whole_and_stays_in_zurich() {
     let log = read(include_bytes!("../../../../public/examples/zurich.fsdv2"));
     assert_eq!(log.warning, "");
     assert!(log.duration > 120., "{}", log.duration);
-    for id in [1, 2, 3, 4, 9, 23] {
+    for id in [1, 2, 3, 4, 9, 23, ape::MAP_REPLY] {
         let c = log.channel(id).unwrap();
         assert_eq!((c.empty, c.unsupported), (0, 0), "type {id}");
     }
+    assert_eq!((log.sequence.missing, log.sequence.absent), (0, 0));
+    // The mocked map service has it on a road all along, once over a bridge.
+    let roads: Vec<_> = (1..log.duration as u32).map(|t| log.map_edge(t.into()).unwrap()).collect();
+    assert!(roads.iter().all(|e| e.limit == 50 && e.class.is_some() && e.line.len() > 1));
+    let mut bridge: Vec<_> = roads.iter().map(|e| e.bridge).collect();
+    bridge.dedup();
+    assert_eq!(bridge, [false, true, false]);
     assert!(log.route.len() > 500);
     for f in &log.route {
         let (lat, lon) = (f.lat.to_degrees(), f.lon.to_degrees());

@@ -7,7 +7,7 @@ use bincode::{config, Decode, Encode};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 /// Bump when the layout *or decoder semantics* change.
-pub const VERSION: u64 = 10;
+pub const VERSION: u64 = 11;
 pub const MAX_PAGE: usize = 64 << 20;
 
 fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {
@@ -141,7 +141,7 @@ columns!(
     interventions, available, gears, tracks, landmarks, objects, signals, lanes, route, remaining,
     nav_states, planner, destination, furniture,
     notices, compass, proximity, proximity_cm, proximity_records, edges, line_points, lagu, raster, points, forecasts,
-    autopark, texts, volumes, parking, targets, park_poses
+    autopark, texts, volumes, parking, targets, matches, map_edges, park_poses
 );
 
 /// Queue large independent columns together so decompression of the next

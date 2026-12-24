@@ -4,6 +4,7 @@
 // invented traffic. No recorded data is involved. Format: docs/format.md.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { constants, crc32, zstdCompressSync } from "node:zlib";
+import { tmServer } from "./tm-server.mjs";
 
 const { PI, abs, atan2, cos, exp, floor, hypot, max, min, round, sin, sqrt } = Math;
 /** Street line, lat/lon degrees. © OpenStreetMap contributors (ODbL). */
@@ -15,6 +16,14 @@ const STREETS = [
   [47.366615, 8.542109], [47.366697, 8.542401], [47.366965, 8.543956], [47.366947, 8.544201], [47.366909, 8.544388],
   [47.366754, 8.544578], [47.366539, 8.544774], [47.366327, 8.544933], [47.366085, 8.545137], [47.365156, 8.545682],
   [47.364424, 8.546094], [47.363818, 8.546451], [47.362475, 8.547253],
+];
+/** The mocked map: where each street starts in STREETS, RoadClass and lanes. */
+const ROADS = [
+  { from: 0, class: 6, lanes: 1 }, // Dreikönigstrasse
+  { from: 8, class: 3, lanes: 2 }, // Talstrasse
+  { from: 18, class: 2, lanes: 2, bridge: true }, // Quaibrücke
+  { from: 22, class: 2, lanes: 2 }, // Bellevue
+  { from: 25, class: 2, lanes: 2 }, // Utoquai
 ];
 const START = Date.UTC(2026, 5, 15, 8, 30); // 10:30 in Zurich
 const RADIUS = 6_371_000, RAD = PI / 180, LANE = 3.3;
@@ -157,6 +166,12 @@ const local = ([x, y, h], [px, py]) => {
   const [c, s] = [cos(h), sin(h)], [e, n] = [px - x, py - y];
   return [e * c + n * s, n * c - e * s];
 };
+const mapService = tmServer(ROADS.map((r, i) => ({ ...r, limit: 50, line: STREETS.slice(r.from, (ROADS[i + 1]?.from ?? STREETS.length) + 1) })));
+/** A reply as the recorder wraps it: docs/format.md § Map replies. */
+const ask = (t, path, position) => {
+  const body = mapService(path, position), name = Buffer.from(path);
+  send(t, 200, { 0: vector(name.length, name), 1: vector(body.length, body) });
+};
 const signalAt = (t) => (t < GO ? 1 : 2); // red, green
 /** A lane's centre and edges, as seen from the car. */
 const lane = (me, s, left, ego, styles) => {
@@ -180,6 +195,10 @@ drive.forEach(({ t, s, v, a }, i) => {
   };
   if (abs(turning) > 0.75) vehicle[4] = u8(turning > 0 ? 1 : 2);
   send(t, 1, vehicle);
+  const position = [LAT + me[1] / RADIUS, LON + me[0] / (RADIUS * cos(LAT))];
+  // As often as the car's own computer asks.
+  if (i % (2 * HZ) === 0) ask(t + 0.001, "/tm_server/probable_path", position.map((v) => v / RAD));
+  if (i % HZ === 0) ask(t + 0.002, "/tm_server/getMapMatchResultProto", position.map((v) => v / RAD));
   if (i % 2) return;
   // Cars see about 100 m; the closest one ahead in lane is the lead.
   const seen = others.flatMap(({ id, kind, pose }) => {
@@ -209,7 +228,7 @@ drive.forEach(({ t, s, v, a }, i) => {
   });
   send(t + 0.012, 3, { 0: lights });
   send(t + 0.02, 9, {
-    1: u8(0), 5: f32(LENGTH - 45 - s), 26: f64(LAT + me[1] / RADIUS, LON + me[0] / (RADIUS * cos(LAT))), 27: f32(wrap(me[2])),
+    1: u8(0), 5: f32(LENGTH - 45 - s), 26: f64(...position), 27: f32(wrap(me[2])),
   });
 });
 
@@ -217,7 +236,10 @@ drive.forEach(({ t, s, v, a }, i) => {
 records.sort((a, b) => a[0] - b[0]);
 const blocks = new Map();
 for (const [t, id, payload] of records) {
-  const body = message({ 0: Buffer.concat([u32(sequence), u32(0)]), 1: u8(id), 2: payload, 3: Buffer.concat([u32(sequence++), u32(0)]) });
+  // Only the APE's own messages are numbered.
+  const count = () => Buffer.concat([u32(sequence), u32(0)]);
+  const body = message(id === 200 ? { 1: u8(id), 2: payload } : { 0: count(), 1: u8(id), 2: payload, 3: count() });
+  if (id !== 200) sequence++;
   const head = Buffer.alloc(14), source = Buffer.from("zurich.mjs");
   head.writeBigInt64LE(BigInt(START) * 1_000_000n + BigInt(round(t * 1000)) * 1_000_000n);
   head.writeUInt16LE(source.length, 8); head.writeUInt32LE(body.length, 10);

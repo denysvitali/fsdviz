@@ -17,6 +17,7 @@ use super::ape::{self, BIRDSEYE, GEARS, MESSAGES};
 use super::details::{Details, Put, Sink, Skip, Value};
 use super::frame;
 use super::lz4;
+use super::map;
 use super::model::*;
 use super::table::{FieldSet, Table};
 use crate::analysis::route::{add_fix, add_pose};
@@ -387,6 +388,11 @@ impl LogBuilder {
         for i in old.gears.len().saturating_sub(3)..old.gears.len() {
             self.log.gears.push(old.gears.time(i), *old.gears.value(i));
         }
+        if let Some((time, &m)) = old.matches.last() {
+            self.log.matches.push(time, m);
+        }
+        // The roads around the car are described every few seconds.
+        self.log.map_edges.extend(old.map_edges.iter().filter(|e| old.duration - e.seen < 10.).cloned());
         self.frames.poses.extend(prior.frames.poses.iter()
             .filter(|(_, (at, _))| old.duration - at <= 0.1)
             .map(|(k, &v)| (k.clone(), v)));
@@ -555,11 +561,13 @@ enum Mode<'a> {
 
 fn message(log: &mut Log, frames: &mut Frames, time: f64, b: &[u8], offset: u64, size: usize) -> Result<(), &'static str> {
     let (envelope, t, id) = root(b)?;
-    log.sequence.observe(envelope.u64(0));
+    if id != ape::MAP_REPLY {
+        log.sequence.observe(envelope.u64(0));
+    }
     // Native Live has no packet inspector or diagnostic layers. Keep
     // validated record timing, source tags and rollover accounting even
     // when there is no scene data to extract. Forecast needs channel 23.
-    if cfg!(feature = "native") && frames.live && !matches!(id, 1..=4 | 8 | 9 | 15 | 20 | 21 | 23 | 24 | 29) {
+    if cfg!(feature = "native") && frames.live && !matches!(id, 1..=4 | 8 | 9 | 15 | 20 | 21 | 23 | 24 | 29 | ape::MAP_REPLY) {
         return Ok(());
     }
     let channel = log.channel_index(id);
@@ -661,6 +669,7 @@ fn payload<S: Sink>(
         }
         29 => parking::tile(log, mode, time, b, t, s),
         42 => navigation::destination(log, time, t, s),
+        ape::MAP_REPLY => map::reply(log, time, t.str(0)?, t.bytes(1, MAX_EXPANDED)?, s),
         _ => {
             if id == 31 && f.has(0) {
                 log.interventions.change(time, t.u32(0));

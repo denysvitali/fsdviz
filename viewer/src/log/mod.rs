@@ -9,11 +9,13 @@ pub mod fields;
 pub mod frame;
 pub mod health;
 pub mod lz4;
+pub mod map;
 pub mod model;
 pub mod table;
 
 pub use decode::LogBuilder;
 pub use details::{Details, Inspection, Value};
+pub use map::{MapEdge, MapMatch};
 pub use model::*;
 
 #[cfg(test)]

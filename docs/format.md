@@ -12,6 +12,12 @@
 - `dense_part_NNNN` — two or three 7.5 cm height slices, only for the **Parking scans** layer.
 - The APE sends each keyframe three to four times within about 100 ms. Repeats differ only in sequence and clock.
 
+## Map replies
+
+- Type 200 is ours, not the APE's: a reply of the car's [map service](map-service.md), wrapped so that it travels with the drive.
+- Table field 0 — the request path as sent, with its query. Field 1 — the reply body, byte for byte.
+- No sequence and no clock. Older viewers count it as an unknown message.
+
 ## Files
 
 - `.fsdv2`, little-endian. Header `FSDLOG\0\x02`, then blocks of complete records.
@@ -32,4 +38,4 @@
 - High byte — liftgate travel (1–255). Zero means binary pose.
 - `;omit=N` — the recorder left out N parking slices since the last such tag. The viewer does not count them as missing sequence IDs.
 
-[Signals](signals.md) · [Viewer](viewer.md)
+[Signals](signals.md) · [Map service](map-service.md) · [Viewer](viewer.md)

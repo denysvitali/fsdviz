@@ -112,7 +112,7 @@ fn surface(layer: &[u8], subtype: &[u8], class: &[u8]) -> Option<Surface> {
 }
 
 fn first_point(geom: &[u8], scale: f32) -> Option<[f32; 2]> {
-    let mut ints = super::Reader::packed(geom);
+    let mut ints = crate::protobuf::Reader::packed(geom);
     let command = ints.next()?.ok()?;
     if command & 7 != 1 { return None; }
     let mut next = || Some(super::zigzag(ints.next()?.ok()?) as f32 * scale);

@@ -164,4 +164,4 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - Real buildings and aerial imagery — [sources and credits](scenery.md).
 - [Poly Haven textures (CC0)](https://polyhaven.com/license): [Golden Gate Hills](https://polyhaven.com/a/golden_gate_hills) by Dimitrios Savva and Jarod Guest, [Kiara 8 Sunset](https://polyhaven.com/a/kiara_8_sunset) and [Kloppenheim 06](https://polyhaven.com/a/kloppenheim_06) by Greg Zaal, [Asphalt 02](https://polyhaven.com/a/asphalt_02) by Rob Tuytel, [Grass Ground](https://polyhaven.com/a/grass_ground) and [Leafy Grass](https://polyhaven.com/a/leafy_grass) by Charlotte Baglioni.
 
-[Replay](replay.md) · [Performance](performance.md)
+[Replay](replay.md) · [Map service](map-service.md) · [Performance](performance.md)

@@ -2,6 +2,7 @@
 //! Untrusted input: every length is checked,
 //! nothing panics and output is capped ([`MAX_POINTS`], [`MAX_RINGS`]).
 use super::details::{Class, Road};
+use crate::protobuf::{Malformed, Reader};
 use std::ops::Range;
 
 pub mod base;
@@ -57,65 +58,9 @@ pub enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-struct Reader<'a> {
-    b: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Reader<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        Reader { b, pos: 0 }
-    }
-
-    fn done(&self) -> bool {
-        self.pos >= self.b.len()
-    }
-
-    fn varint(&mut self) -> Result<u64> {
-        let mut v = 0u64;
-        for shift in (0..64).step_by(7) {
-            let byte = *self.b.get(self.pos).ok_or(Error::Malformed("truncated varint"))?;
-            self.pos += 1;
-            v |= u64::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Ok(v);
-            }
-        }
-        Err(Error::Malformed("varint too long"))
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).filter(|&e| e <= self.b.len()).ok_or(Error::Malformed("truncated field"))?;
-        let s = &self.b[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-
-    /// The next (field, wire type).
-    fn key(&mut self) -> Result<(u64, u8)> {
-        let k = self.varint()?;
-        Ok((k >> 3, (k & 7) as u8))
-    }
-
-    fn bytes(&mut self) -> Result<&'a [u8]> {
-        let n = usize::try_from(self.varint()?).map_err(|_| Error::Malformed("length"))?;
-        self.take(n)
-    }
-
-    fn skip(&mut self, wire: u8) -> Result<()> {
-        match wire {
-            0 => self.varint().map(drop),
-            1 => self.take(8).map(drop),
-            2 => self.bytes().map(drop),
-            5 => self.take(4).map(drop),
-            _ => Err(Error::Malformed("wire type")),
-        }
-    }
-
-    /// A packed repeated varint field, visited lazily.
-    fn packed(b: &'a [u8]) -> impl Iterator<Item = Result<u64>> + 'a {
-        let mut r = Reader::new(b);
-        std::iter::from_fn(move || (!r.done()).then(|| r.varint()))
+impl From<Malformed> for Error {
+    fn from(Malformed(why): Malformed) -> Self {
+        Error::Malformed(why)
     }
 }
 
@@ -318,7 +263,7 @@ fn lines(data: &[u8], scale: f32, remaining: &mut usize, mut emit: impl FnMut(Ve
         }
         for _ in 0..count {
             *remaining = remaining.checked_sub(1).ok_or(Error::TooLarge)?;
-            let mut delta = || ints.next().ok_or(Error::Malformed("truncated line"))?.map(zigzag);
+            let mut delta = || ints.next().ok_or(Malformed("truncated line"))?.map(zigzag);
             x = x.saturating_add(delta()?);
             y = y.saturating_add(delta()?);
             let p = [x as f32 * scale, y as f32 * scale];

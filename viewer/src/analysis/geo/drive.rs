@@ -14,7 +14,8 @@ use super::super::pose::{angle, PoseSample, Poses};
 use super::super::route::{geographic, local_position, Fix, LocalPose, RADIUS};
 use super::super::terrain::smoothstep;
 use super::{antenna, fit, plane_at, presence, Fit, Fix2, GeoFrame, Pair, MAX_BIAS, MAX_FIXES, MOVING, WINDOW};
-use crate::scenery::street::Line;
+use crate::log::MapEdge;
+use crate::scenery::street::{Line, Matched};
 use crate::scenery::TileId;
 use glam::{DMat3, DVec2, DVec3};
 
@@ -63,6 +64,8 @@ struct Road {
     ends: [DVec2; 2],
     oneway: bool,
     raised: bool,
+    /// The one the car's own map had it on.
+    ours: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -144,8 +147,9 @@ impl Drive {
     }
 
     /// Adds a tile's roads (metres around its centre), once. `lanes` reads
-    /// the lanes beside the car at a time. Call [`Self::solve`] after.
-    pub fn survey(&mut self, tile: TileId, lines: &[Line], lanes: impl Fn(f64) -> Option<Lanes>) {
+    /// the lanes beside the car at a time, `edge` the road the car's own map
+    /// had it on. Call [`Self::solve`] after.
+    pub fn survey<'a>(&mut self, tile: TileId, lines: &[Line], lanes: impl Fn(f64) -> Option<Lanes>, edge: impl Fn(f64) -> Option<&'a MapEdge>) {
         if self.surveyed.contains(&tile) {
             return;
         }
@@ -156,7 +160,7 @@ impl Drive {
                 let (lat, lon) = geographic(centre, p.x.into(), p.y.into());
                 DVec2::from(local_position(s.origin, (lat, lon)))
             };
-            let roads: Vec<_> = lines.iter().map(|l| Road { ends: l.ends.map(ground), oneway: l.oneway, raised: l.raised }).collect();
+            let roads: Vec<_> = lines.iter().map(|l| Road { ends: l.ends.map(ground), oneway: l.oneway, raised: l.raised, ours: false }).collect();
             let bounds = roads.iter().flat_map(|r| r.ends).fold(None, |b: Option<(DVec2, DVec2)>, p| {
                 Some(b.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))))
             });
@@ -166,11 +170,13 @@ impl Drive {
                 if at.cmplt(lo - REACH).any() || at.cmpgt(hi + REACH).any() {
                     continue;
                 }
-                let near = roads.iter().filter(|r| {
+                let matched = edge(k.time).map(|e| Matched::new(e, |p| DVec2::from(local_position(s.origin, (p.lat, p.lon)))));
+                let near = roads.iter().filter_map(|r| {
                     let [a, b] = r.ends;
                     let d = b - a;
-                    let t = ((at - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
-                    (a + d * t).distance_squared(at) < REACH * REACH
+                    let p = a + d * ((at - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
+                    (p.distance_squared(at) < REACH * REACH)
+                        .then(|| Road { ours: matched.as_ref().is_some_and(|m| m.is(p, d, r.raised)), ..*r })
                 });
                 let room = MAX_ROADS - k.roads.len();
                 let before = k.roads.len();
@@ -416,8 +422,8 @@ impl Knot {
     fn road(&self, loose: bool) -> Option<(DVec2, f64)> {
         let lanes = self.lanes?;
         let ahead = DVec2::from_angle(self.pose.z + self.at.z);
-        let fits = |raised: bool| {
-            let mut fits: Vec<_> = self.roads.iter().filter(|r| r.raised == raised).filter_map(|r| {
+        let fits = |ours: bool, raised: bool| {
+            let mut fits: Vec<_> = self.roads.iter().filter(|r| r.ours == ours && r.raised == raised).filter_map(|r| {
                 let [a, b] = r.ends;
                 let length = a.distance(b);
                 let mut u = (b - a) / length.max(1e-6);
@@ -437,7 +443,8 @@ impl Knot {
             fits.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
             fits
         };
-        let fits = [false, true].map(fits).into_iter().find(|f| !f.is_empty())?;
+        // What the car's own map says, else a bridge only if nothing else fits.
+        let fits = [(true, false), (true, true), (false, false), (false, true)].into_iter().map(|(ours, raised)| fits(ours, raised)).find(|f| !f.is_empty())?;
         let (normal, e, x) = fits[0];
         let clear = CLEAR[usize::from(!loose)];
         let rival = fits[1..].iter().any(|f| (f.2 - x).abs() > SAME && f.1.abs() - e.abs() < clear);
@@ -535,7 +542,7 @@ mod tests {
         let centre = [[-1.9, -1.7], [-0.1, 0.1]];
         // The tile covers part of the drive.
         let lines = road(-1.8, 15..45);
-        d.survey(tile(), &lines, |_| Some(centre));
+        d.survey(tile(), &lines, |_| Some(centre), |_| None);
         assert!(d.solve() && !d.solve());
         for t in [20., 30., 37.] {
             assert!(miss(&d, &poses, &route, t) < 0.7, "t={t}: {}", miss(&d, &poses, &route, t));
@@ -544,10 +551,35 @@ mod tests {
         // Without lanes, or between two roads alike, GPS decides.
         for (lines, lanes) in [(lines.clone(), None), ([road(2.7, 15..45), road(-0.3, 15..45)].concat(), Some(centre))] {
             let mut d = Drive::new(&route, &poses);
-            d.survey(tile(), &lines, |_| lanes);
+            d.survey(tile(), &lines, |_| lanes, |_| None);
             d.solve();
             assert!(!d.held(&pose_at(&poses, 30.).unwrap(), 30.));
         }
+    }
+
+    /// GPS 3 m off, where a street beside our viaduct fits better.
+    #[test]
+    fn the_cars_own_map_puts_it_on_the_viaduct() {
+        use crate::log::LatLon;
+        let beside = |from: (f64, f64), t: f64, right: f64| geographic(from, right * truth(t).2.sin(), -right * truth(t).2.cos());
+        let (poses, mut route) = drive(60., 0.5);
+        for f in &mut route {
+            (f.lat, f.lon) = beside((f.lat, f.lon), f.time, 3.);
+        }
+        let mut lines = road(-1.8, 15..45);
+        lines.iter_mut().for_each(|l| l.raised = true);
+        lines.extend(road(1.7, 15..45));
+        // The other map draws it 2 m further left.
+        let line = (15..=45).map(f64::from).map(|t| beside(geographic(ORIGIN, truth(t).0, truth(t).1), t, -3.8)).map(|(lat, lon)| LatLon { lat, lon }).collect();
+        let bridge = MapEdge { id: 1, line, bridge: true, ..Default::default() };
+        let solve = |edge: Option<&MapEdge>| {
+            let mut d = Drive::new(&route, &poses);
+            d.survey(tile(), &lines, |_| Some([[-1.9, -1.7], [-0.1, 0.1]]), |_| edge);
+            d.solve();
+            [20., 30., 37.].map(|t| miss(&d, &poses, &route, t))
+        };
+        assert!(solve(None).iter().all(|&m| m > 3.), "{:?}", solve(None));
+        assert!(solve(Some(&bridge)).iter().all(|&m| m < 0.7), "{:?}", solve(Some(&bridge)));
     }
 
     #[test]
@@ -555,7 +587,7 @@ mod tests {
         let (poses, route) = drive(80., 0.5);
         let mut d = Drive::new(&route, &poses);
         let lines = [road(0., 0..30), road(6., 32..38), road(0., 40..80)].concat();
-        d.survey(tile(), &lines, |_| Some([[-0.1, 0.1]; 2]));
+        d.survey(tile(), &lines, |_| Some([[-0.1, 0.1]; 2]), |_| None);
         d.solve();
         assert!(miss(&d, &poses, &route, 35.) < 0.8, "{}", miss(&d, &poses, &route, 35.));
     }
@@ -587,7 +619,7 @@ mod tests {
         }
         let lines: Vec<_> = lines.windows(2).map(|w| Line { ends: [w[0], w[1]], oneway: false, raised: false, residential: false }).collect();
         let mut d = Drive::new(&route, &poses);
-        d.survey(tile(), &lines, |_| Some([[-0.1, 0.1]; 2]));
+        d.survey(tile(), &lines, |_| Some([[-0.1, 0.1]; 2]), |_| None);
         d.solve();
         for (t, real) in path.iter().enumerate().skip(5).take(51) {
             let car = DVec2::from(local_position(ORIGIN, frame(&d, &poses, &route, t as f64).car()));

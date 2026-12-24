@@ -1062,6 +1062,10 @@ pub struct Log {
     pub parking: Stream<Parking>,
     /// Type 42: navigation destination.
     pub targets: Stream<LatLon>,
+    /// The recorder's map replies (`super::map`): matched edges, and the
+    /// edges described so far by ascending id.
+    pub matches: Held<super::map::MapMatch>,
+    pub map_edges: Vec<super::map::MapEdge>,
 
     pub blobs: Blobs,
     /// Transient bounded cache of file-backed Type 21 rasters (`Blob::Record`).
@@ -1206,6 +1210,7 @@ impl Log {
             ("autopark", self.autopark.heap() + self.texts.iter().map(|s| s.capacity()).sum::<usize>()),
             ("volumes", self.volumes.heap()),
             ("parking", self.parking.heap() + cap(&self.park_poses)),
+            ("map", self.matches.heap() + cap(&self.map_edges) + self.map_edges.iter().map(|e| cap(&e.line)).sum::<usize>()),
             ("blobs", self.blobs.heap()),
         ];
         v.sort_by(|a, b| b.1.cmp(&a.1));
@@ -1255,6 +1260,8 @@ impl Log {
         self.volumes.shrink();
         self.parking.shrink();
         self.targets.shrink();
+        self.matches.shrink();
+        self.map_edges.shrink_to_fit();
         self.park_poses.shrink_to_fit();
     }
 }

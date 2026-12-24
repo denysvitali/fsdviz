@@ -40,6 +40,7 @@
 - After a large seek in **3D map** or **Hybrid**, the recorded street and traffic appear first. Surrounding scenery joins them once aligned. Playback never waits for tiles.
 - [Real buildings and aerial imagery](scenery.md) need GPS and network.
 - **Signals only** shows separate tracks and measured points. Press **M** again to restore your previous view.
+- Red ring beside the speed — the limit on [the car's map](map-service.md), if the recording has it. The road is in the expanded motion readings.
 - **APE** plan — blue when engaged, grey otherwise.
 - **Path only** lacks timing. Compare timed forecasts with actual travel.
 - **Sensors & parking → Jump to parking scans** shows bays and contours.

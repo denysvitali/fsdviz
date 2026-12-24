@@ -1,0 +1,271 @@
+//! Replies of the car's map service, `QtCarTMServer` (docs/map-service.md):
+//! which road edge the car is on and what the car's map knows about it.
+//! Field numbers and the coordinate scale are from 2026.44.3.2.
+use super::details::{Put, Sink, Value};
+use super::model::{LatLon, Log};
+use crate::protobuf::{Malformed, Reader};
+
+type Result<T> = std::result::Result<T, Malformed>;
+
+/// Most edges and points per edge read from one reply, and edges kept.
+const MAX_EDGES: usize = 1024;
+const MAX_POINTS: usize = 1024;
+const MAX_KEPT: usize = 1 << 14;
+/// Radians per unit: ±180° east and ±90° north span ±(2³¹ − 8).
+const LONGITUDE: f64 = std::f64::consts::PI / 2_147_483_640.;
+const LATITUDE: f64 = LONGITUDE / 2.;
+/// Valhalla's mark for a road without a speed limit.
+const UNLIMITED: u16 = 255;
+
+/// `valhalla.api.MapMatchResult`.
+#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, Default, PartialEq)]
+pub struct MapMatch {
+    /// `Type`: 1 matched, 2 interpolated, 3 unmatched, 4 dead reckoning.
+    pub kind: u8,
+    pub edge: u64,
+    /// GPS to matched point, metres.
+    pub off: f32,
+}
+
+/// `valhalla.api.Edge`: one road between two junctions.
+#[derive(bincode::Encode, bincode::Decode, Clone, Debug, Default, PartialEq)]
+pub struct MapEdge {
+    pub id: u64,
+    /// When a reply last described it.
+    pub seen: f64,
+    pub line: Vec<LatLon>,
+    /// An index into [`CLASSES`].
+    pub class: Option<u8>,
+    pub lanes: u8,
+    /// km/h, 0 when unknown or unlimited.
+    pub limit: u16,
+    pub bridge: bool,
+    pub tunnel: bool,
+}
+
+/// `valhalla.api.RoadClass`.
+pub const CLASSES: [&str; 8] = ["Motorway", "Trunk road", "Primary road", "Secondary road", "Tertiary road", "Minor road", "Residential street", "Service road"];
+const KINDS: [&str; 5] = ["Unknown", "Matched", "Interpolated", "Unmatched", "Dead reckoning"];
+
+impl MapEdge {
+    /// "Primary road · 2 lanes · bridge".
+    pub fn describe(&self) -> String {
+        let class = self.class.and_then(|c| CLASSES.get(usize::from(c))).copied().unwrap_or("Road");
+        let lanes = match self.lanes {
+            0 => String::new(),
+            1 => " · 1 lane".into(),
+            n => format!(" · {n} lanes"),
+        };
+        let place = if self.tunnel { " · tunnel" } else if self.bridge { " · bridge" } else { "" };
+        format!("{class}{lanes}{place}")
+    }
+}
+
+/// The reply `body` to a request for `path`. None when we don't read that
+/// endpoint or the reply is damaged.
+pub(super) fn reply<S: Sink>(log: &mut Log, time: f64, path: &str, body: &[u8], s: &mut S) -> Option<()> {
+    s.text("Endpoint", path);
+    match path.split('?').next()? {
+        "/tm_server/getMapMatchResultProto" => {
+            let m = matched(body).ok()?;
+            s.text("Match", KINDS.get(usize::from(m.kind)).copied().unwrap_or(KINDS[0]));
+            s.text_with("Edge", || m.edge.to_string());
+            s.num("GPS to road (m)", m.off);
+            log.matches.push(time, m);
+        }
+        "/tm_server/trace_attributes" => edges(log, time, attributes(body).ok()?, s),
+        // HovSubgraph.ap_attributes.
+        "/tm_server/probable_path" | "/tm_server/getActiveHOVSubgraph" => edges(log, time, attributes(message(body, 7).ok()?).ok()?, s),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn edges<S: Sink>(log: &mut Log, time: f64, edges: Vec<MapEdge>, s: &mut S) {
+    s.num("Edges", edges.len() as f64);
+    for (i, mut edge) in edges.into_iter().enumerate() {
+        s.value_with(|| format!("Edge {}", i + 1), || Value::Text(format!("{} · {} · {} km/h", edge.id, edge.describe(), edge.limit)));
+        edge.seen = time;
+        log.keep_edge(edge);
+    }
+}
+
+impl Log {
+    /// The road edge the car's map service has the car on.
+    pub fn map_edge(&self, time: f64) -> Option<&MapEdge> {
+        let m = self.matches.sample(time).filter(|m| m.kind != 3)?;
+        self.map_edges.binary_search_by_key(&m.edge, |e| e.id).ok().map(|i| &self.map_edges[i])
+    }
+
+    fn keep_edge(&mut self, edge: MapEdge) {
+        match self.map_edges.binary_search_by_key(&edge.id, |e| e.id) {
+            Ok(i) => self.map_edges[i] = edge,
+            Err(i) if self.map_edges.len() < MAX_KEPT => self.map_edges.insert(i, edge),
+            Err(_) => {}
+        }
+    }
+}
+
+/// The last embedded message in `field`, empty when absent.
+fn message(b: &[u8], field: u64) -> Result<&[u8]> {
+    let (mut r, mut found) = (Reader::new(b), &b[..0]);
+    while !r.done() {
+        match r.key()? {
+            (f, 2) if f == field => found = r.bytes()?,
+            (_, wire) => r.skip(wire)?,
+        }
+    }
+    Ok(found)
+}
+
+fn float(r: &mut Reader) -> Result<f32> {
+    Ok(f32::from_le_bytes(r.take(4)?.try_into().unwrap_or_default()))
+}
+
+fn matched(b: &[u8]) -> Result<MapMatch> {
+    let (mut r, mut m) = (Reader::new(b), MapMatch::default());
+    while !r.done() {
+        match r.key()? {
+            (1, 0) => m.kind = r.varint()?.try_into().unwrap_or(0),
+            (3, 0) => m.edge = r.varint()?,
+            (5, 5) => m.off = float(&mut r)?,
+            (_, wire) => r.skip(wire)?,
+        }
+    }
+    Ok(m)
+}
+
+/// `Attributes.attributes.edges`.
+fn attributes(b: &[u8]) -> Result<Vec<MapEdge>> {
+    let (mut r, mut out) = (Reader::new(message(b, 1)?), vec![]);
+    while !r.done() {
+        match r.key()? {
+            (4, 2) if out.len() < MAX_EDGES => out.push(edge(r.bytes()?)?),
+            (_, wire) => r.skip(wire)?,
+        }
+    }
+    Ok(out)
+}
+
+fn edge(b: &[u8]) -> Result<MapEdge> {
+    let (mut r, mut e) = (Reader::new(b), MapEdge::default());
+    while !r.done() {
+        match r.key()? {
+            (4, 0) => e.class = r.varint()?.try_into().ok(),
+            (13, 0) => e.tunnel = r.varint()? != 0,
+            (14, 0) => e.bridge = r.varint()? != 0,
+            (26, 0) => e.id = r.varint()?,
+            (31, 0) => e.lanes = r.varint()?.try_into().unwrap_or(0),
+            (36, 0) => e.limit = r.varint()?.try_into().ok().filter(|&l| l < UNLIMITED).unwrap_or(0),
+            (64, 2) if e.line.len() < MAX_POINTS => e.line.push(point(r.bytes()?)?),
+            (_, wire) => r.skip(wire)?,
+        }
+    }
+    Ok(e)
+}
+
+/// `CompactGeoPoint`.
+fn point(b: &[u8]) -> Result<LatLon> {
+    let (mut r, mut p) = (Reader::new(b), LatLon { lat: 0., lon: 0. });
+    while !r.done() {
+        let key = r.key()?;
+        let to = match key {
+            (1, 5) => (&mut p.lat, LATITUDE),
+            (2, 5) => (&mut p.lon, LONGITUDE),
+            (_, wire) => {
+                r.skip(wire)?;
+                continue;
+            }
+        };
+        *to.0 = f64::from(i32::from_le_bytes(r.take(4)?.try_into().unwrap_or_default())) * to.1;
+    }
+    Ok(p)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::log::details::{Details, Skip};
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = vec![];
+        while v > 0x7f {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    fn uint(field: u64, v: u64) -> Vec<u8> {
+        [varint(field << 3), varint(v)].concat()
+    }
+
+    fn nested(field: u64, body: &[u8]) -> Vec<u8> {
+        [varint(field << 3 | 2), varint(body.len() as u64), body.to_vec()].concat()
+    }
+
+    fn fixed(field: u64, v: [u8; 4]) -> Vec<u8> {
+        [varint(field << 3 | 5), v.to_vec()].concat()
+    }
+
+    pub(crate) const MATCH: &str = "/tm_server/getMapMatchResultProto";
+    pub(crate) const PATH: &str = "/tm_server/probable_path";
+
+    pub(crate) fn on(kind: u64, edge: u64) -> Vec<u8> {
+        // An unread field (correlated_edges) comes between.
+        [uint(1, kind), uint(3, edge), fixed(5, 1.5f32.to_le_bytes()), nested(8, &uint(1, edge))].concat()
+    }
+
+    /// A `HovSubgraph` with one bridge per id, along the equator.
+    pub(crate) fn path(ids: &[u64]) -> Vec<u8> {
+        let point = |lon: i32| nested(64, &[fixed(1, 0i32.to_le_bytes()), fixed(2, lon.to_le_bytes())].concat());
+        let edges: Vec<u8> = ids.iter().flat_map(|&id| {
+            nested(4, &[uint(4, 2), uint(14, 1), uint(26, id), uint(31, 2), uint(36, 50), point(0), point(1_073_741_820)].concat())
+        }).collect();
+        [uint(2, 9), nested(7, &nested(1, &edges))].concat()
+    }
+
+    #[test]
+    fn a_match_finds_its_edge_until_it_goes_stale() {
+        let mut log = Log::default();
+        reply(&mut log, 1., PATH, &path(&[1 << 45, 7]), &mut Skip).unwrap();
+        reply(&mut log, 1.1, MATCH, &on(1, 7), &mut Skip).unwrap();
+        let e = log.map_edge(1.2).unwrap();
+        assert_eq!((e.id, e.class, e.lanes, e.limit, e.bridge, e.tunnel), (7, Some(2), 2, 50, true, false));
+        assert_eq!(e.describe(), "Primary road · 2 lanes · bridge");
+        // Half of the longitude range is 90°.
+        assert!((e.line[1].lon - std::f64::consts::FRAC_PI_2).abs() < 1e-12 && e.line[1].lat == 0.);
+        assert!(log.map_edge(1.).is_none() && log.map_edge(4.).is_none());
+        reply(&mut log, 5., MATCH, &on(1, 1 << 45), &mut Skip).unwrap();
+        assert_eq!(log.map_edge(5.).unwrap().id, 1 << 45);
+        // Off the road network the last edge is still named.
+        reply(&mut log, 6., MATCH, &on(3, 7), &mut Skip).unwrap();
+        assert!(log.map_edge(6.).is_none());
+        // Described again: replaced, not added.
+        reply(&mut log, 7., PATH, &path(&[7]), &mut Skip).unwrap();
+        assert_eq!(log.map_edges.iter().map(|e| (e.id, e.seen)).collect::<Vec<_>>(), [(7, 7.), (1 << 45, 1.)]);
+    }
+
+    #[test]
+    fn damaged_and_unknown_replies_change_nothing() {
+        for (name, whole) in [(MATCH, on(1, 300)), (PATH, path(&[7, 8]))] {
+            for n in 0..whole.len() {
+                let mut log = Log::default();
+                // A cut between two fields reads as a shorter reply.
+                reply(&mut log, 0., name, &whole[..n], &mut Skip);
+                assert!(log.map_edges.is_empty(), "{n}");
+            }
+        }
+        let mut log = Log::default();
+        assert!(reply(&mut log, 0., "/tm_server/getVehicleState", &on(1, 7), &mut Skip).is_none());
+        assert!(log.matches.is_empty());
+    }
+
+    #[test]
+    fn the_inspector_names_what_it_read() {
+        let mut d = Details::new();
+        reply(&mut Log::default(), 0., PATH, &path(&[7]), &mut d).unwrap();
+        assert!(d.iter().any(|(l, v)| l == "Edge 1" && format!("{v:?}").contains("7 · Primary road · 2 lanes · bridge · 50 km/h")), "{d:?}");
+    }
+}

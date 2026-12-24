@@ -69,6 +69,10 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
         let t = s.hud.get();
         s.drive.with(|d| d.compass_at(t))
     });
+    let road = Memo::new(move |_| {
+        let t = s.hud.get();
+        s.drive.with(|d| d.log().map_edge(t).map(crate::log::MapEdge::describe))
+    });
     view! {
         <Show when=move || motion.with(Option::is_some) || nav.with(Option::is_some)>
             <div class="rp-inst">
@@ -121,6 +125,10 @@ pub fn Instruments(s: State, ego_lamps: RwSignal<Option<Indicator>>) -> impl Int
                         <Show when=move || course.with(Option::is_some)>
                             <dt>"Heading"</dt>
                             <dd>{move || course.get().map(|c| heading(f64::from(c)))}</dd>
+                        </Show>
+                        <Show when=move || road.with(Option::is_some)>
+                            <dt>"Road"</dt>
+                            <dd>{move || road.get()}</dd>
                         </Show>
                         <dt>"Turn signal"</dt>
                         <dd>{move || m().indicator.map_or("off", Indicator::as_str)}</dd>

@@ -2,8 +2,9 @@
 //! line into recorded paint.
 use super::section::Section;
 use super::snap::{Estimate, MAX_LATERAL, MAX_YAW};
-use crate::log::Track;
-use glam::{Mat4, Vec2, Vec3Swizzles};
+use crate::analysis::geo::GeoFrame;
+use crate::log::{LatLon, MapEdge, Track};
+use glam::{DVec2, Mat4, Vec2, Vec3Swizzles};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Street {
@@ -47,12 +48,44 @@ impl Line {
     }
 }
 
+/// The road the car's own map has it on (`log::map`). It is held against
+/// our map's lines, so GPS errors cancel out: it says which of two roads we
+/// are on, not where that road lies.
+pub struct Matched {
+    line: Vec<DVec2>,
+    raised: bool,
+}
+
+impl Matched {
+    /// How far apart two maps draw the same road, metres, and the sine
+    /// between their directions.
+    const APART: f64 = 6.;
+    const ASKEW: f64 = 0.35;
+
+    /// `place` puts a point in the frame of the lines to compare.
+    pub fn new(edge: &MapEdge, place: impl Fn(&LatLon) -> DVec2) -> Self {
+        Matched { line: edge.line.iter().map(place).collect(), raised: edge.bridge || edge.tunnel }
+    }
+
+    /// Whether a mapped road running `along` through `at` is this one.
+    pub fn is(&self, at: DVec2, along: DVec2, raised: bool) -> bool {
+        let along = along.normalize_or_zero();
+        raised == self.raised && self.line.windows(2).any(|w| {
+            let d = w[1] - w[0];
+            let t = ((at - w[0]).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
+            at.distance(w[0] + d * t) < Self::APART && along.perp_dot(d.normalize_or_zero()).abs() < Self::ASKEW
+        })
+    }
+}
+
 /// A mapped line crossing a station.
 #[derive(Clone, Copy, Debug)]
 struct Pass {
     x: f32,
     oneway: bool,
     raised: bool,
+    /// [`Matched`], beside the car only.
+    ours: bool,
 }
 
 /// Where the map should move so that a pass lies on the road we see:
@@ -78,10 +111,18 @@ const STRAY: f32 = 1.2;
 
 #[derive(Default)]
 pub struct Survey {
+    /// In scene x and z.
+    matched: Option<Matched>,
     passes: [Vec<Pass>; STATIONS.len()],
 }
 
 impl Survey {
+    /// `edge`: where the car's own map has it. Add lines placed by `geo`.
+    pub fn on(edge: Option<&MapEdge>, geo: &GeoFrame) -> Self {
+        let place = |p: &LatLon| geo.to_scene(p.lat, p.lon).xz().as_dvec2();
+        Survey { matched: edge.map(|e| Matched::new(e, place)), ..Self::default() }
+    }
+
     pub fn add<'a>(&mut self, lines: impl Iterator<Item = &'a Line>, model: Mat4) {
         let local = model.inverse().transform_point3(glam::Vec3::ZERO).xy();
         for line in lines {
@@ -101,14 +142,15 @@ impl Survey {
         if d.y.abs() < 0.1 || d.x.abs() > 1.2 * d.y.abs() || oneway && d.y > 0. {
             return;
         }
-        for (station, passes) in STATIONS.iter().zip(&mut self.passes) {
+        for (i, (station, passes)) in STATIONS.iter().zip(&mut self.passes).enumerate() {
             let t = (-station - a.y) / d.y;
             let x = a.x + t * d.x;
             // Neighbouring tiles can repeat the line in their buffers.
             if (0.0..=1.0).contains(&t) && x.abs() <= 11.0 + 0.3 * station.abs() && passes.len() < 16
-                && passes.iter().all(|p| (p.x - x).abs() > 0.5 || p.oneway != oneway)
+                && passes.iter().all(|p| (p.x - x).abs() > 0.5 || p.oneway != oneway || p.raised != raised)
             {
-                passes.push(Pass { x, oneway, raised });
+                let ours = i == CAR && self.matched.as_ref().is_some_and(|m| m.is(DVec2::new(x.into(), 0.), d.as_dvec2(), raised));
+                passes.push(Pass { x, oneway, raised, ours });
             }
         }
     }
@@ -209,11 +251,13 @@ impl Survey {
     }
 
     /// The road we are on: the one needing least change, if no other
-    /// comes close. Bridges and tunnels only when nothing else fits.
+    /// comes close. The car's own map narrows them down. Without it, bridges
+    /// and tunnels only when nothing else fits.
     fn own(&self, path: &[[f32; 2]], held: f32, shift: impl Fn(&Pass, f32) -> Shift) -> Option<(Pass, f32)> {
         let lane = path_at(path, 0.)?;
+        let known = self.passes[CAR].iter().any(|p| p.ours);
         [false, true].into_iter().find_map(|raised| {
-            let mut fits: Vec<_> = self.passes[CAR].iter().filter(|p| p.raised == raised).map(|p| (*p, clamp(held, shift(p, lane)))).collect();
+            let mut fits: Vec<_> = self.passes[CAR].iter().filter(|p| p.raised == raised && p.ours == known).map(|p| (*p, clamp(held, shift(p, lane)))).collect();
             fits.sort_by(|a, b| (a.1 - held).abs().total_cmp(&(b.1 - held).abs()));
             let first = fits.first()?;
             let clear = fits.get(1).is_none_or(|b| (b.1 - held).abs() - (first.1 - held).abs() >= CLEAR);
@@ -297,6 +341,31 @@ mod tests {
     }
 
     const PATH: [[f32; 2]; 2] = [[0., 60.], [0., -60.]];
+
+    #[test]
+    fn the_cars_own_map_tells_which_road_it_is_on() {
+        let own = |edge: Option<(f64, bool)>, lines: &[(f32, bool)]| {
+            let edge = edge.map(|(lon, bridge)| MapEdge { line: [30., -60.].map(|lat| LatLon { lat, lon }).into(), bridge, ..Default::default() });
+            let matched = edge.map(|e| Matched::new(&e, |p| DVec2::new(p.lon, p.lat)));
+            let mut survey = Survey { matched, ..Default::default() };
+            for &(x, raised) in lines {
+                survey.line(Vec2::new(x, 30.), Vec2::new(x, -60.), false, raised);
+            }
+            survey.own(&PATH, 0., |p, lane| [lane - p.x; 2]).map(|(p, _)| (p.x, p.raised))
+        };
+        // A street right below a viaduct.
+        let stacked = [(0., false), (0.2, true)];
+        assert_eq!(own(None, &stacked), Some((0., false)));
+        assert_eq!(own(Some((1.5, false)), &stacked), Some((0., false)));
+        assert_eq!(own(Some((1.5, true)), &stacked), Some((0.2, true)));
+        // Two streets as far from us.
+        let beside = [(-4., false), (4., false)];
+        assert_eq!(own(None, &beside), None);
+        assert_eq!(own(Some((5., false)), &beside), Some((4., false)));
+        // Nothing where it says: as without it.
+        assert_eq!(own(Some((40., false)), &stacked), Some((0., false)));
+        assert_eq!(own(Some((5., true)), &beside), None);
+    }
 
     #[test]
     fn leaving_a_space_requires_a_single_street_and_a_confirmed_lane_ahead() {

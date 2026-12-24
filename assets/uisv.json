@@ -104,5 +104,6 @@
   "53": { "0": "u8" },
   "57": { "0": "[]u8 Profiles A", "1": "[]u8 Profiles B", "3": "u8 Profile" },
   "58": { "0": "u8" },
-  "59": { "0": "u32 Sequence" }
+  "59": { "0": "u32 Sequence" },
+  "200": { "0": "str Endpoint", "1": "bytes Reply" }
 }

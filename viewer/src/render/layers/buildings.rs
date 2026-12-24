@@ -416,7 +416,7 @@ impl RealBuildings {
         let half = aerial::street_widths(f.log, f.time)?;
         let section = Section::at(f.log, f.time)?;
         let single_lane = f.live_edge && section.single_lane() && half[0] + half[1] <= 7.5;
-        let survey = self.survey(geo, mapped, single_lane);
+        let survey = self.survey(geo, f, mapped, single_lane);
         let vehicles = f.tracks.iter().filter(|t| super::lane_road::vehicle(t)).copied();
         let pose = f.pose?;
         let path = path.get_or_init(|| aerial::RoadMask::route(f.log, f.poses, &pose, f.time));
@@ -446,12 +446,12 @@ impl RealBuildings {
         let half = [crate::analysis::world::DRIVEN_HALF_WIDTH; 2];
         if !lane.ego || street::with_traffic(half, vehicles) != half { return None; }
         let (_, plan) = crate::analysis::forecast::current_forecast(f.log, f.time)?;
-        self.survey(geo, false, true).departure(lanes.lines(lane), plan)
+        self.survey(geo, f, false, true).departure(lanes.lines(lane), plan)
     }
 
-    fn survey(&self, geo: crate::analysis::geo::GeoFrame, mapped: bool, single_lane: bool) -> street::Survey {
+    fn survey(&self, geo: crate::analysis::geo::GeoFrame, f: &Frame, mapped: bool, single_lane: bool) -> street::Survey {
         let raw = geo.corrected(0., 0., 0.);
-        let mut survey = street::Survey::default();
+        let mut survey = street::Survey::on(f.log.map_edge(f.time), &raw);
         for t in &self.tiles {
             if let Data::Planned(plan) = &t.data {
                 let lines = plan.streets.iter().filter(|l| mapped || l.in_town(single_lane));
@@ -662,7 +662,7 @@ impl SceneLayer for RealBuildings {
         r.scenery.path = path.into_inner();
         for t in &self.tiles {
             if let Data::Planned(plan) = &t.data {
-                r.scenery.survey(t.id, &plan.streets, |time| Section::lanes(f.log, time, aerial::street_widths(f.log, time)?));
+                r.scenery.survey(t.id, &plan.streets, f.log, |time| Section::lanes(f.log, time, aerial::street_widths(f.log, time)?));
             }
         }
         let estimate = street.map(|s| s.estimate).or_else(|| if mapped { None } else { self.departure(geo, f) });
