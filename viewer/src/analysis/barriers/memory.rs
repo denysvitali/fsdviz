@@ -7,7 +7,7 @@
 //! forgotten together. What is known at a time depends only on the packets
 //! of the last [`KEPT`] stretches, however the viewer got there: playing, a
 //! seek and a capture agree exactly. Standing still adds and loses nothing.
-use super::outline::{outline, Outline};
+use super::outline::{Fitting, Outline};
 use super::{off_tracks, ObsPoint};
 use crate::analysis::pose::{pose_at, through, PoseSample};
 use crate::analysis::route::LocalPose;
@@ -42,6 +42,10 @@ const FAR: f32 = 16.;
 /// GPU fall on different frames.
 pub const EASE: f64 = 0.2;
 const LEAD: f64 = 0.03;
+/// A recording's next scan is learned up to this much early, seconds, and
+/// lines of so many points at a time: one to two milliseconds on a desktop core.
+const SOON: f64 = 0.3;
+const POINTS: usize = 200;
 /// The recording car, from its rear axle: half width, behind and ahead.
 const BODY: [f32; 3] = [1.05, 1., 3.8];
 
@@ -274,13 +278,13 @@ fn metres(cell: i32) -> f64 {
 pub struct Roadside {
     pub origin: PoseSample,
     pub outline: Outline,
-    /// Seconds: when it starts to replace the one before.
-    since: f64,
+    /// When its scan came in, seconds.
+    received: f64,
 }
 
 #[cfg(test)]
 pub(crate) fn test_roadside(origin: PoseSample, outline: Outline) -> Roadside {
-    Roadside { origin, outline, since: 0. }
+    Roadside { origin, outline, received: 0. }
 }
 
 struct Stretch {
@@ -307,7 +311,14 @@ pub struct Memory {
     stretches: VecDeque<Stretch>,
     /// Packets received up to here have been looked at.
     until: Option<f64>,
-    shown: [Option<Rc<Roadside>>; 2],
+    /// After each of the last scans, oldest first.
+    states: VecDeque<Rc<Roadside>>,
+    /// There were others before them.
+    more: bool,
+    /// Some came after them that nobody asked for.
+    skipped: bool,
+    /// The next one, from the evidence in `sum`: its origin and scan.
+    fitting: Option<(Fitting, PoseSample, f64)>,
     sum: Option<Evidence>,
     pixels: Vec<u8>,
     covered: Vec<u8>,
@@ -390,7 +401,47 @@ impl Memory {
     /// still count. Stops short at a raster that has yet to load.
     pub fn follow(&mut self, log: &Log, time: f64) {
         let now = time - SCAN_CLOSE;
-        if self.until.is_some_and(|t| now < t) { self.forget(); }
+        // What it learned early doesn't count yet.
+        if self.until.is_some_and(|t| now < t) && self.more && self.count(time) < 2 { self.forget(); }
+        if self.until.is_none_or(|t| now >= t) { self.advance(log, time, now); }
+        if self.fitting.as_ref().is_some_and(|f| f.2 <= now) { self.fit(usize::MAX); }
+        while self.count(time) > 2 {
+            self.states.pop_front();
+            self.more = true;
+        }
+    }
+
+    /// The scan of a recording to [`Self::prepare`] for, and when it came in.
+    /// After a break in the poses all starts over, but not before.
+    pub fn due(&self, log: &Log, time: f64) -> Option<f64> {
+        if self.next(time).is_some() { return None; }
+        if let Some((_, _, received)) = self.fitting { return Some(received); }
+        let until = self.until?;
+        let i = log.raster.index_at(until).map_or(0, |i| i + 1);
+        let received = (i < log.raster.len()).then(|| log.raster.time(i)).filter(|t| *t < time + SOON)?;
+        // A file still loading has it all up to a little before its last pose.
+        let loaded = log.poses.last().is_some_and(|p| p.time > received + 2. * SCAN_CLOSE);
+        let gap = through(&log.poses, received + SCAN_CLOSE).iter().rev().take_while(|p| p.time > until).any(|p| p.gap);
+        (loaded && !gap).then_some(received)
+    }
+
+    /// One step towards the state after a scan that is [`Self::due`].
+    pub fn prepare(&mut self, log: &Log, received: f64) {
+        if self.fitting.is_some() { self.fit(POINTS); } else { self.advance(log, received + SCAN_CLOSE, received); }
+    }
+
+    /// How many states were known at `time`.
+    fn count(&self, time: f64) -> usize {
+        self.states.partition_point(|s| s.received <= time - SCAN_CLOSE)
+    }
+
+    /// The state that comes after `time`, if it's [prepared](Self::prepare).
+    pub fn next(&self, time: f64) -> Option<&Rc<Roadside>> {
+        self.states.get(self.count(time))
+    }
+
+    /// Looks at what came in by `now`, with the poses up to `time`.
+    fn advance(&mut self, log: &Log, time: f64, now: f64) {
         let poses = through(&log.poses, time);
         // Packets before a break in the poses can't be placed.
         let from = self.until.unwrap_or(f64::NEG_INFINITY);
@@ -446,7 +497,7 @@ impl Memory {
             if s.raster {
                 part.evidence.scan(&self.pixels, &around(log, s.time), &s.pose, &mut self.covered);
                 // Only the last change can still be on its way in.
-                if left < 2 { self.learn(s); }
+                if left < 2 { self.learn(s); } else { (self.skipped, self.fitting) = (true, None); }
             } else {
                 part.evidence.edges(&off_tracks(log.edges.items(s.index), tracks(log, s.time)), &s.pose);
             }
@@ -457,27 +508,43 @@ impl Memory {
     fn forget(&mut self) {
         self.spare.extend(self.stretches.drain(..).map(|s| s.evidence));
         self.until = None;
-        self.shown = [None, None];
+        self.states.clear();
+        (self.more, self.skipped, self.fitting) = (false, false, None);
     }
 
     fn learn(&mut self, s: &Step) {
+        self.fit(usize::MAX);
         let sum = self.sum.get_or_insert_with(Evidence::default);
         sum.clear(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         sum.unpark(&mut self.covered);
         let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
         let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
-        self.shown.swap(0, 1);
-        self.shown[1] = Some(Rc::new(Roadside { origin, outline: outline(sum), since: s.time + SCAN_CLOSE + LEAD }));
+        self.fitting = Some((Fitting::new(sum), origin, s.time));
+    }
+
+    /// Goes on with the state of the last scan, by lines of so many `points`.
+    fn fit(&mut self, points: usize) {
+        let (Some(sum), Some((mut fitting, origin, received))) = (&self.sum, self.fitting.take()) else { return };
+        if !fitting.step(sum, points) {
+            self.fitting = Some((fitting, origin, received));
+            return;
+        }
+        if std::mem::take(&mut self.skipped) {
+            self.states.clear();
+            self.more = true;
+        }
+        self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), received }));
     }
 
     /// The roadside at `time` and the one it replaces, with their weights.
     /// `passed` is how far `time` came in the last [`EASE`] seconds of the
     /// viewer: looking ahead, it hardly moves while the car creeps.
     pub fn at(&self, time: f64, passed: f64) -> [Option<(Rc<Roadside>, f32)>; 2] {
-        let [old, new] = &self.shown;
-        let t = new.as_ref().map_or(0., |n| smoothstep(time - n.since, 0., passed)) as f32;
-        [old.clone().filter(|_| t < 1.).map(|r| (r, 1. - t)), new.clone().map(|r| (r, t))]
+        let count = self.count(time);
+        let [old, new] = [2, 1].map(|back| count.checked_sub(back).map(|i| self.states[i].clone()));
+        let t = new.as_ref().map_or(0., |n| smoothstep(time - (n.received + SCAN_CLOSE + LEAD), 0., passed)) as f32;
+        [old.filter(|_| t < 1.).map(|r| (r, 1. - t)), new.map(|r| (r, t))]
     }
 }
 
@@ -486,7 +553,7 @@ const _: () = assert!(CELL * SIZE as f32 / 2. > REACH);
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::analysis::barriers::outline::{Face, Lip};
+    use crate::analysis::barriers::outline::{outline, Face, Lip};
     use crate::analysis::route::add_pose;
     use crate::log::model::{Motion, Scan};
 
@@ -656,7 +723,7 @@ pub(crate) mod tests {
         while t < log.duration {
             memory.follow(&log, t);
             t += 0.02;
-            if memory.shown[1].is_none() { continue; }
+            if memory.states.is_empty() { continue; }
             let (shift, side) = known(&memory, t);
             if last.as_ref().is_some_and(|l| Rc::ptr_eq(&l.1, &side)) { continue; }
             let car = pose_at(&log.poses, t).map(|p| Vec2::new(p.east as f32, -p.north as f32)).unwrap();
@@ -744,6 +811,23 @@ pub(crate) mod tests {
                 assert!(u == v && a.origin == b.origin && a.outline.lines == b.outline.lines && a.outline.known == b.outline.known);
             }
         }
+        // So does one that learns early, also after steps back and jumps.
+        let (mut early, mut plain) = (Memory::default(), Memory::default());
+        let mut ready = 0;
+        for i in 0..700 {
+            let t = match i { 0..300 => 0.05 * i as f64, 300..320 => 14. - 0.05 * (i - 300) as f64, 320..400 => 13. + 0.02 * (i - 320) as f64, _ => 4. + 0.04 * (i - 400) as f64 };
+            for memory in [&mut early, &mut plain] { memory.follow(&log, t); }
+            for (a, b) in early.at(t, EASE).into_iter().zip(plain.at(t, EASE)) {
+                assert_eq!(a.as_ref().map(|a| a.1), b.as_ref().map(|b| b.1), "{t}");
+                let (Some((a, _)), Some((b, _))) = (a, b) else { continue };
+                assert!(a.received == b.received && a.outline.lines == b.outline.lines && a.outline.known == b.outline.known, "{t}");
+            }
+            for _ in 0..i % 4 {
+                if let Some(scan) = early.due(&log, t) { early.prepare(&log, scan); }
+            }
+            ready += usize::from(early.next(t).is_some());
+        }
+        assert!(ready > 300, "{ready}");
         // Nothing yet to come shows.
         let mut early = Memory::default();
         let mut cut = Hairpin { seed: 11 }.drive();
@@ -1054,8 +1138,8 @@ pub(crate) mod tests {
             add_pose(&mut poses, t, 1, (t + 9. * (t - 20.).max(0.)) as f32, 0., 0.);
         }
         let (began, ahead) = (10., |t: f64| further(&poses, t, 16.));
-        let state = |since| Some(Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), since }));
-        let memory = Memory { shown: [state(0.), state(ahead(began))], ..Default::default() };
+        let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), received: since - SCAN_CLOSE - LEAD });
+        let memory = Memory { states: [0., ahead(began)].map(state).into(), ..Default::default() };
         let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref().unwrap().1;
         assert!(ahead(began + EASE) - ahead(began) < 0.03);
         assert!(weight(began - 0.01) == 0. && (weight(began + EASE / 2.) - 0.5).abs() < 0.05 && weight(began + EASE + 0.01) == 1.);

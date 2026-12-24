@@ -148,97 +148,145 @@ pub fn footing(line: &[Lip]) -> Vec<f32> {
     (0..foot.len()).map(|i| { let (from, to) = near(i, NARROWS); least[from..to].iter().sum::<f32>() / (to - from) as f32 }).collect()
 }
 
+#[cfg(test)]
 pub fn raster(lines: &[Vec<Lip>], onward: &[Vec<Lip>], known: &[i8]) -> Mask {
-    struct Piece {
-        a: Lip,
-        b: Lip,
-        ab: Vec2,
-        /// Of `ab`, over its length squared.
-        scale: Vec2,
-        /// Towards the land at either end, between both neighbours.
-        out: [Vec2; 2],
-        foot: [f32; 2],
-        given: bool,
+    Raster::new(lines, onward).finish(known)
+}
+
+/// From one point of a line to the next.
+struct Piece {
+    a: Lip,
+    b: Lip,
+    ab: Vec2,
+    /// Of `ab`, over its length squared.
+    scale: Vec2,
+    /// Towards the land at either end, between both neighbours.
+    out: [Vec2; 2],
+    foot: [f32; 2],
+    given: bool,
+}
+
+impl Piece {
+    /// How far along it a place is, and the way there from it.
+    fn project(&self, at: Vec2) -> (f32, Vec2) {
+        let from = at - self.a.at;
+        let t = from.dot(self.scale).clamp(0., 1.);
+        (t, from - self.ab * t)
     }
-    let mut pieces = vec![];
-    for (line, given) in lines.iter().map(|l| (l, false)).chain(onward.iter().map(|l| (l, true))) {
-        let n = line.len();
-        if n < 2 { continue; }
-        let foot = footing(line);
-        let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
-        let looped = line[0].at == line[n - 1].at;
-        for i in 0..n - 1 {
-            let own = normal(&line[i..]);
-            let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
-            let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
-            let ab = line[i + 1].at - line[i].at;
-            pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], given });
-        }
-    }
-    let bare = |known: i8| [if known < 0 { 1 } else { 255 }, known.unsigned_abs(), 0, 0];
-    if pieces.is_empty() { return known.iter().copied().map(bare).collect(); }
-    let centre = |i: usize| (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5;
-    let project = |p: &Piece, at: Vec2| {
-        let from = at - p.a.at;
-        let t = from.dot(p.scale).clamp(0., 1.);
-        (t, from - p.ab * t)
-    };
-    // Seed the cells along each piece, then sweep the nearest one outwards.
-    const NONE: u32 = u32::MAX;
-    // A cell can see several competing pieces in both sweeps. Retain
-    // the winning distance for the next comparison and the final blend.
-    let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
-    let offer = |cell: &mut (f32, u32), i: usize, k: u32| {
-        if k == NONE || cell.1 == k { return; }
-        let d2 = project(&pieces[k as usize], centre(i)).1.length_squared();
-        if d2 < cell.0 { *cell = (d2, k); }
-    };
-    for (k, p) in pieces.iter().enumerate() {
-        let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
-        let (lo, hi) = (cell(p.a.at.min(p.b.at) - CELL), cell(p.a.at.max(p.b.at) + CELL));
-        for y in lo.y as usize..=hi.y as usize {
-            for x in lo.x as usize..=hi.x as usize {
-                let i = y * SIZE + x;
-                offer(&mut nearest[i], i, k as u32);
+}
+
+fn centre(i: usize) -> Vec2 {
+    (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * CELL - SPAN * 0.5
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Offers cell `i` a piece, preserving the first one on a tie. A cell can see
+/// several competing pieces in both sweeps. Retain the winning distance for
+/// the next comparison and the final blend.
+#[inline(always)]
+fn offer(pieces: &[Piece], cell: &mut (f32, u32), i: usize, k: u32) {
+    if k == NONE || cell.1 == k { return; }
+    let d2 = pieces[k as usize].project(centre(i)).1.length_squared();
+    if d2 < cell.0 { *cell = (d2, k); }
+}
+
+/// Offers it the pieces of the cells `around`, a loop for each set of them.
+#[inline(always)]
+fn visit<const N: usize>(pieces: &[Piece], nearest: &mut [(f32, u32)], i: usize, around: [isize; N]) {
+    let mut cell = nearest[i];
+    for step in around { offer(pieces, &mut cell, i, nearest[(i as isize + step) as usize].1); }
+    nearest[i] = cell;
+}
+
+/// A mask in the making. Both sweeps and the finish are much the same work.
+pub struct Raster {
+    pieces: Vec<Piece>,
+    /// The nearest piece to each cell so far, and its distance squared.
+    nearest: Vec<(f32, u32)>,
+    sweeps: u8,
+}
+
+impl Raster {
+    pub fn new(lines: &[Vec<Lip>], onward: &[Vec<Lip>]) -> Self {
+        let mut pieces = vec![];
+        for (line, given) in lines.iter().map(|l| (l, false)).chain(onward.iter().map(|l| (l, true))) {
+            let n = line.len();
+            if n < 2 { continue; }
+            let foot = footing(line);
+            let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
+            let looped = line[0].at == line[n - 1].at;
+            for i in 0..n - 1 {
+                let own = normal(&line[i..]);
+                let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
+                let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
+                let ab = line[i + 1].at - line[i].at;
+                pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], given });
             }
         }
-    }
-    let n = SIZE as isize;
-    let mut visit = |i: usize, around: &[isize]| {
-        let mut cell = nearest[i];
-        for step in around { offer(&mut cell, i, nearest[(i as isize + step) as usize].1); }
-        nearest[i] = cell;
-    };
-    for y in 1..SIZE - 1 {
-        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1, -n, -n - 1, -n + 1]); }
-        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1]); }
-    }
-    for y in (1..SIZE - 1).rev() {
-        for x in (1..SIZE - 1).rev() { visit(y * SIZE + x, &[1, n, n + 1, n - 1]); }
-        for x in 1..SIZE - 1 { visit(y * SIZE + x, &[-1]); }
-    }
-    known.iter().zip(&nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
-        let seen = f32::from(known.unsigned_abs()) / 127.;
-        if k == NONE { return bare(known); }
-        let p = &pieces[k as usize];
-        let (t, delta) = project(p, centre(i));
-        let mix = |a: f32, b: f32| a + (b - a) * t;
-        let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
-        let confidence = 0.5 + 0.5 * mix(p.a.sure, p.b.sure);
-        // Beyond the blend the distance saturates. Keep which side and
-        // how sure, but no height or footway reaches that far.
-        if d2 >= RADIUS * RADIUS {
-            return [if land { 255 } else { 1 }, (seen * confidence * 255.) as u8, 0, 0];
+        // Seed the cells along each piece, to sweep the nearest one outwards.
+        let mut nearest = vec![(f32::INFINITY, NONE); SIZE * SIZE];
+        for (k, p) in pieces.iter().enumerate() {
+            let cell = |v: Vec2| ((v + SPAN * 0.5) / CELL).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.));
+            let (lo, hi) = (cell(p.a.at.min(p.b.at) - CELL), cell(p.a.at.max(p.b.at) + CELL));
+            for y in lo.y as usize..=hi.y as usize {
+                for x in lo.x as usize..=hi.x as usize {
+                    let i = y * SIZE + x;
+                    offer(&pieces, &mut nearest[i], i, k as u32);
+                }
+            }
         }
-        let d = d2.sqrt();
-        let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
-        [
-            rounded_byte(128. + if land { d } else { -d } * (127. / RADIUS)),
-            (seen * confidence * 255.) as u8,
-            rounded_byte(mix(p.a.height, p.b.height) * 127.),
-            (mix(p.foot[0], p.foot[1]) * 255.) as u8,
-        ]
-    }).collect()
+        Self { pieces, nearest, sweeps: 0 }
+    }
+
+    /// Down the grid, then up again. False once it did both.
+    pub fn sweep(&mut self) -> bool {
+        const N: isize = SIZE as isize;
+        if self.pieces.is_empty() { return false; }
+        let (pieces, nearest) = (&self.pieces[..], &mut self.nearest[..]);
+        match self.sweeps {
+            0 => for y in 1..SIZE - 1 {
+                for x in 1..SIZE - 1 { visit(pieces, nearest, y * SIZE + x, [-1, -N, -N - 1, -N + 1]); }
+                for x in (1..SIZE - 1).rev() { visit(pieces, nearest, y * SIZE + x, [1]); }
+            },
+            1 => for y in (1..SIZE - 1).rev() {
+                for x in (1..SIZE - 1).rev() { visit(pieces, nearest, y * SIZE + x, [1, N, N + 1, N - 1]); }
+                for x in 1..SIZE - 1 { visit(pieces, nearest, y * SIZE + x, [-1]); }
+            },
+            _ => return false,
+        }
+        self.sweeps += 1;
+        true
+    }
+
+    /// With what the car `known` of each cell.
+    pub fn finish(mut self, known: &[i8]) -> Mask {
+        while self.sweep() {}
+        let bare = |known: i8| [if known < 0 { 1 } else { 255 }, known.unsigned_abs(), 0, 0];
+        if self.pieces.is_empty() { return known.iter().copied().map(bare).collect(); }
+        known.iter().zip(&self.nearest).enumerate().map(|(i, (&known, &(d2, k)))| {
+            let seen = f32::from(known.unsigned_abs()) / 127.;
+            if k == NONE { return bare(known); }
+            let p = &self.pieces[k as usize];
+            let (t, delta) = p.project(centre(i));
+            let mix = |a: f32, b: f32| a + (b - a) * t;
+            let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
+            let confidence = 0.5 + 0.5 * mix(p.a.sure, p.b.sure);
+            // Beyond the blend the distance saturates. Keep which side and
+            // how sure, but no height or footway reaches that far.
+            if d2 >= RADIUS * RADIUS {
+                return [if land { 255 } else { 1 }, (seen * confidence * 255.) as u8, 0, 0];
+            }
+            let d = d2.sqrt();
+            let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
+            [
+                rounded_byte(128. + if land { d } else { -d } * (127. / RADIUS)),
+                (seen * confidence * 255.) as u8,
+                rounded_byte(mix(p.a.height, p.b.height) * 127.),
+                (mix(p.foot[0], p.foot[1]) * 255.) as u8,
+            ]
+        }).collect()
+    }
 }
 
 #[cfg(test)]

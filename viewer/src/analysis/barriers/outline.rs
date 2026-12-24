@@ -797,44 +797,92 @@ fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
     }
 }
 
+#[cfg(test)]
 pub fn outline(evidence: &Evidence) -> Outline {
-    let share: Vec<f32> = evidence.cells.iter().map(|[w, v]| if *w < KNOWN { f32::NAN } else { v / w }).collect();
-    let returns = Hash::new(&evidence.returns);
-    let trust = |w: f32| ((w - KNOWN) / (SURE - KNOWN)).clamp(0., 1.);
-    let at = |p: Vec2| {
+    let mut fitting = Fitting::new(evidence);
+    fitting.step(evidence, usize::MAX);
+    fitting.finish(evidence)
+}
+
+fn trust(weight: f32) -> f32 {
+    ((weight - KNOWN) / (SURE - KNOWN)).clamp(0., 1.)
+}
+
+/// An outline in the making.
+pub struct Fitting {
+    /// Of each cell, how much is no road.
+    share: Vec<f32>,
+    returns: Hash,
+    /// Lines yet to fit, the next one last.
+    left: Vec<Vec<Vec2>>,
+    lines: Vec<Vec<Lip>>,
+    /// High faces behind each line, and those farther back.
+    back: [Vec<Vec<Lip>>; 2],
+}
+
+impl Fitting {
+    pub fn new(evidence: &Evidence) -> Self {
+        let share: Vec<f32> = evidence.cells.iter().map(|[w, v]| if *w < KNOWN { f32::NAN } else { v / w }).collect();
+        let left = trace(&share).iter().rev().map(|l| even(l)).filter(|l| l.len() > 2).collect();
+        Self { share, returns: Hash::new(&evidence.returns), left, lines: vec![], back: [vec![], vec![]] }
+    }
+
+    /// The share around `p` and the first of its cells.
+    fn at(&self, p: Vec2) -> (usize, f32) {
         let c = (p / CELL - 0.5).clamp(Vec2::ZERO, Vec2::splat(SIZE as f32 - 1.001));
         let (i, t) = (c.y as usize * SIZE + c.x as usize, c.fract());
         let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let share = &self.share;
         (i, mix(mix(share[i], share[i + 1], t.x), mix(share[i + SIZE], share[i + SIZE + 1], t.x), t.y))
-    };
-    let sure = |p: Vec2, out: Vec2| {
-        // A gentle rise from road to land says there is no clear edge.
-        let rise = at(p + out).1 - at(p - out).1;
-        if rise.is_nan() { 0. } else { trust(evidence.cells[at(p).0][0]) * ((rise - 0.15) / 0.3).clamp(0., 1.) }
-    };
-    let centre = SIZE as f32 * CELL * 0.5;
-    let strip = |p: Vec2, out: Vec2| {
-        let mut land = false;
-        for d in (1..=(STRIP[1] / CELL) as usize).map(|k| k as f32 * CELL) {
-            let share = at(p + centre + out * d).1;
-            if share.is_nan() { return false; }
-            if share <= LEVEL && land { return d >= STRIP[0]; }
-            land |= share > LEVEL;
-        }
-        false
-    };
-    let (mut lines, mut back, mut far) = (vec![], vec![], vec![]);
-    for line in trace(&share).iter().map(|l| even(l)).filter(|l| l.len() > 2) {
-        let speck = speck(&line);
-        let [mut lip, mut face, mut behind] = fit(line, &returns, |p, out| if speck { 0. } else { sure(p, out) });
-        for wall in [&mut lip, &mut face, &mut behind] { mend(wall, &evidence.parked, &returns); }
-        tell(&mut lip, &returns, strip);
-        if !face.is_empty() { tell(&mut face, &returns, strip); }
-        if !behind.is_empty() { tell(&mut behind, &returns, strip); }
-        lines.push(lip);
-        back.push(face);
-        far.push(behind);
     }
+
+    /// Fits lines until they come to `points`. True when none are left.
+    pub fn step(&mut self, evidence: &Evidence, points: usize) -> bool {
+        let mut done = 0;
+        while let Some(line) = self.left.pop_if(|_| done < points) {
+            done += line.len();
+            self.line(evidence, line);
+        }
+        self.left.is_empty()
+    }
+
+    fn line(&mut self, evidence: &Evidence, line: Vec<Vec2>) {
+        let sure = |p: Vec2, out: Vec2| {
+            // A gentle rise from road to land says there is no clear edge.
+            let rise = self.at(p + out).1 - self.at(p - out).1;
+            if rise.is_nan() { 0. } else { trust(evidence.cells[self.at(p).0][0]) * ((rise - 0.15) / 0.3).clamp(0., 1.) }
+        };
+        let centre = SIZE as f32 * CELL * 0.5;
+        let strip = |p: Vec2, out: Vec2| {
+            let mut land = false;
+            for d in (1..=(STRIP[1] / CELL) as usize).map(|k| k as f32 * CELL) {
+                let share = self.at(p + centre + out * d).1;
+                if share.is_nan() { return false; }
+                if share <= LEVEL && land { return d >= STRIP[0]; }
+                land |= share > LEVEL;
+            }
+            false
+        };
+        let returns = &self.returns;
+        let speck = speck(&line);
+        let [mut lip, mut face, mut behind] = fit(line, returns, |p, out| if speck { 0. } else { sure(p, out) });
+        for wall in [&mut lip, &mut face, &mut behind] { mend(wall, &evidence.parked, returns); }
+        tell(&mut lip, returns, strip);
+        if !face.is_empty() { tell(&mut face, returns, strip); }
+        if !behind.is_empty() { tell(&mut behind, returns, strip); }
+        self.lines.push(lip);
+        self.back[0].push(face);
+        self.back[1].push(behind);
+    }
+
+    pub fn finish(self, evidence: &Evidence) -> Outline {
+        let Self { share, lines, back: [back, far], .. } = self;
+        settle(evidence, &share, lines, back, far)
+    }
+}
+
+/// Puts the fitted lines and what stands behind them together.
+fn settle(evidence: &Evidence, share: &[f32], lines: Vec<Vec<Lip>>, mut back: Vec<Vec<Lip>>, mut far: Vec<Vec<Lip>>) -> Outline {
     // Its stretches that stand. The rest of the line means nothing.
     let standing = |line: &[Lip]| -> Vec<Vec<Lip>> {
         let stands = |f: &&[Lip]| f.len() as f32 * STEP > WALL && f[0].height > 0.;
@@ -856,7 +904,7 @@ pub fn outline(evidence: &Evidence) -> Outline {
     };
     let (faces, mut far) = (once(&mut back), once(&mut far));
     far.iter_mut().flatten().filter(|p| p.face != Face::Fence).for_each(|p| p.face = Face::Planting);
-    let known = evidence.cells.iter().zip(&share).map(|([w, _], s)| {
+    let known = evidence.cells.iter().zip(share).map(|([w, _], s)| {
         if s.is_nan() { return 0; }
         (127. * trust(*w) * if *s > LEVEL { 1. } else { -1. }) as i8
     }).collect();

@@ -4,6 +4,9 @@
 /// Work a layer can put off, by how long it may wait.
 #[derive(Clone, Copy, Debug)]
 pub enum Job {
+    /// What the next scan of a recording shows of the roadside, in half a
+    /// dozen steps by the time it's due.
+    Roadside,
     /// One part of the next street map, due within 48 m of driving.
     Map,
     /// Matching the lanes with the photo, four times a second.
@@ -12,13 +15,13 @@ pub enum Job {
     Hills,
 }
 
-const JOBS: usize = 3;
+const JOBS: usize = 4;
 
 impl Job {
     /// Frames to wait before going ahead anyway.
     fn patience(self) -> u8 {
         match self {
-            Job::Map => 1,
+            Job::Roadside | Job::Map => 1,
             Job::Snap => 6,
             Job::Hills => 12,
         }
@@ -71,7 +74,7 @@ mod tests {
             turn.take();
             for job in [Job::Map, Job::Snap, Job::Hills] { ran[job as usize] += u32::from(turn.may(job, true)); }
         }
-        assert_eq!(ran, [35, 10, 5]);
+        assert_eq!([Job::Map, Job::Snap, Job::Hills].map(|job| ran[job as usize]), [35, 10, 5]);
         turn.next_frame();
         assert!(turn.may(Job::Map, false) && turn.may(Job::Snap, false));
     }

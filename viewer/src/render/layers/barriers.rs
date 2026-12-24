@@ -440,6 +440,7 @@ mod gpu {
     use crate::render::model::GpuModel;
     use crate::render::quality::{Quality, SceneryDetail};
     use crate::render::renderer::{ModelId, Renderer};
+    use crate::render::turn::Job;
     use crate::render::uniforms::Instance;
     use crate::scenery::{details::{Class, Fence, Nearby}, nudge, snap::Nudge};
     use glam::Vec3Swizzles;
@@ -458,14 +459,25 @@ mod gpu {
         /// The edges of the road, then the faces set back from them.
         lines: [Vec<Vec<Lip>>; 2],
         mask: verge::Mask,
+        /// The mask in the making.
+        raster: Option<verge::Raster>,
         banks: Rc<[verge::Bank]>,
     }
 
     impl Side {
-        fn new(of: &Rc<Roadside>, map: Map, streets: Streets) -> Self {
-            let mut side = Self { of: of.clone(), lines: map.tell(of), mask: Rc::default(), banks: Rc::default() };
+        /// It has no mask until [`Self::step`] was called three times.
+        fn begin(of: &Rc<Roadside>, map: Map, streets: Streets) -> Self {
+            let mut side = Self { of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default() };
             if map.mapped.is_some() { side.ground(streets); }
             side
+        }
+
+        fn step(&mut self) {
+            if let Some(raster) = self.raster.take_if(|r| !r.sweep()) { self.mask = raster.finish(&self.of.outline.known); }
+        }
+
+        fn finish(&mut self) {
+            while self.raster.is_some() { self.step(); }
         }
 
         fn ground(&mut self, streets: Streets) {
@@ -474,7 +486,9 @@ mod gpu {
             for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
             self.banks = verge::banks(walls.iter().flatten());
             let onward = onward::onward(&mut walls[0], &self.of.outline.known, streets(&self.of.origin));
-            self.mask = verge::raster(&walls[0], &onward, &self.of.outline.known);
+            let mut raster = verge::Raster::new(&walls[0], &onward);
+            raster.sweep();
+            self.raster = Some(raster);
         }
 
         /// Follows the map as it loads. Mostly nothing changes.
@@ -484,6 +498,7 @@ mod gpu {
             self.lines = lines;
             if map.mapped.is_some() {
                 self.ground(streets);
+                self.finish();
             } else {
                 self.mask = Rc::default();
                 self.banks = Rc::default();
@@ -627,6 +642,8 @@ mod gpu {
         laid: Laid,
         mapped: Surroundings,
         sides: [Option<Side>; 2],
+        /// The one after them, in the making.
+        next: Option<Side>,
         /// The state `faces` lead to.
         shown: Option<(Rc<Roadside>, Told)>,
         faces: Vec<Rising>,
@@ -684,7 +701,7 @@ mod gpu {
                 // Not yet on its way in: there is time to lay it out next frame.
                 [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
                 [old, Some((new, u))] => (old, new, u),
-                _ => { self.shown = None; return false }
+                _ => { (self.shown, self.next) = (None, None); return false }
             };
             let place = |origin: &PoseSample| packet_frame(&relative(Some(origin), Some(&pose)));
             let route = &f.log.route;
@@ -712,6 +729,7 @@ mod gpu {
             };
             let streets: Streets = &streets;
             if let Some((_, k)) = self.shown.as_ref().filter(|(_, k)| *k != key) {
+                self.next = None;
                 // A seek or a scan transition can replace both slots. Avoid
                 // rasterising the old roadside just before throwing it out.
                 for side in &mut self.sides {
@@ -729,13 +747,30 @@ mod gpu {
             let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
             for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
                 let i = slot(&self.sides, of).unwrap_or_else(|| {
-                    self.sides[free] = Some(Side::new(of, map, streets));
+                    let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets));
+                    side.finish();
+                    self.sides[free] = Some(side);
                     free
                 });
                 free = 1 - i;
                 let side = self.sides[i].as_ref().unwrap();
                 if ground && opacity > 0. {
                     r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&of.origin), opacity });
+                }
+            }
+            // A recording's next state gets ready before its time, a step a
+            // frame. Where the map isn't at rest it tells more by then.
+            if !live && f.playing {
+                let after = memory.next(time).filter(|of| !ground || rest(&of.origin).is_some()).cloned();
+                let begun = after.as_ref().and_then(|of| self.next.take_if(|s| Rc::ptr_eq(&s.of, of)));
+                if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside, true)) {
+                    self.next = Some(match begun {
+                        Some(mut side) => { side.step(); side }
+                        None => Side::begin(&of, map, streets),
+                    });
+                } else {
+                    self.next = begun;
+                    if let Some(scan) = memory.due(f.log, time).filter(|_| r.turn.may(Job::Roadside, true)) { memory.prepare(f.log, scan); }
                 }
             }
             if !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {
@@ -878,7 +913,7 @@ mod gpu {
                 let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
                 match &mut side {
                     Some(side) => side.retell(map, streets, laid.moves != before),
-                    None => side = Some(Side::new(&of, map, streets)),
+                    None => side.insert(Side::begin(&of, map, streets)).finish(),
                 }
             }
             side.unwrap()
