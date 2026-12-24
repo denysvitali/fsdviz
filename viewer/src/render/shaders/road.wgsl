@@ -360,6 +360,7 @@ struct PavingOut {
     @builtin(position) clip: vec4f,
     @location(0) color: vec3f,
     @location(1) uv: vec2f,
+    @location(2) at: vec2f,
 }
 
 @vertex
@@ -367,11 +368,12 @@ fn vs_paving(@location(0) xz: vec2f) -> PavingOut {
     // The blended Live mask contains coverage, not elevation.
     let s = profile_at(xz);
     let world = vec3f(xz.x, -0.014, xz.y);
-    return PavingOut(frame.view_proj * vec4f(world, 1.), finish(paving(world, 0., 1., s)), asphalt_uv(ground_coords(world)));
+    return PavingOut(frame.view_proj * vec4f(world, 1.), finish(paving(world, 0., 1., s)), asphalt_uv(ground_coords(world)), xz);
 }
 
 @fragment
 fn fs_paving(in: PavingOut) -> @location(0) vec4f {
+    if (sunk_at(in.at) > 0.03) { discard; }
     return vec4f(in.color * road_detail(in.uv), 1.);
 }
 
@@ -394,6 +396,8 @@ fn recorded_road(world: vec3f) -> vec4f {
 // software GL driver on narrow triangles along measured kerbs.
 @fragment
 fn fs_live_road(in: RoadOut) -> @location(0) vec4f {
+    // Our own bridge has lanes of its own, and nothing beside them.
+    if (sunk_at(in.world.xz) > 0.03) { discard; }
     if (recorded_light()) {
         return recorded_road(in.world);
     }
@@ -411,6 +415,7 @@ fn fs_live_road(in: RoadOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_road(in: RoadOut) -> @location(0) vec4f {
+    if (sunk_at(in.world.xz) > 0.03) { discard; }
     let fast = road.mode.x > 0.5;
     // Without decorative scenery, use a quiet, continuous ground plane.
     // Retain measured curbs. Soften the silhouette of weak estimates.
@@ -518,5 +523,6 @@ fn fs_road(in: RoadOut) -> @location(0) vec4f {
 // plateau meets finer triangles: the floor under the bank is unlit asphalt.
 @fragment
 fn fs_seal(in: RoadOut) -> @location(0) vec4f {
+    if (sunk_at(in.world.xz) > 0.03) { discard; }
     return vec4f(finish(select(rgb(0x4a4d51u), rgb(0x75757bu), road.mode.z < 0.5) * frame.tint.rgb), 1.0);
 }

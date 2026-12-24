@@ -55,9 +55,12 @@ fn vs_street(
     p += tangent * extend + select(sides.xy, sides.zw, far) * sign * (line.z + pad);
     along += extend;
     let ground = streets.axes.xy * p.x + streets.axes.zw * p.y + origin;
-    let world = vec3f(ground.x, PAINT_Y, ground.y);
+    let low = sunk_at(ground);
+    let world = vec3f(ground.x, PAINT_Y - low, ground.y);
     var out: Stroke;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    // Down a slope it is straighter than the ground: nearer on the same line
+    // of sight, nothing gets in between.
+    out.clip = frame.view_proj * vec4f(mix(world, frame.camera.xyz, select(0.0, 0.012, low > 0.0)), 1.0);
     if (length(here) > FAR.y + 14.0) {
         out.clip = vec4f(0.0, 0.0, -1.0, 1.0);
     }

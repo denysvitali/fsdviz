@@ -28,6 +28,7 @@ struct Frame {
     street: array<vec4f, 2>, // scene x,z,1 -> light field u, v; lamp power, field span
     city: vec4f,     // toward the built-up area (x, z), its size, -
     hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
+    hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
 }
 
 struct Lamp {
@@ -55,6 +56,7 @@ struct Material {
 @group(0) @binding(6) var light_sampler: sampler;
 @group(0) @binding(7) var lift_field: texture_2d<f32>;
 @group(0) @binding(8) var lift_sampler: sampler;
+@group(0) @binding(9) var hollow_field: texture_2d<f32>;
 
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var base_texture: texture_2d<f32>;
@@ -225,10 +227,32 @@ fn street_colour(amber: f32) -> vec3f {
     return mix(vec3f(1., 0.80, 0.56), vec3f(1., 0.52, 0.16), amber);
 }
 
-// Height of the ground beside the road (render/layers/hillside.rs), zero on
-// it. Vertex stage only (`Renderer::ground_at` for the rest). The car stays in sight: nothing rises into the view
-// from the camera down to it, nor right beside it.
+// Height of the ground beside the road, zero on it. Vertex stage only
+// (`Renderer::ground_at` for the rest).
 fn lift_at(p: vec2f) -> f32 {
+    return hill_at(p) - sunk_at(p);
+}
+
+// Clear of the ground's mesh, which is coarser than what lies on it.
+fn clear_of(height: f32) -> f32 {
+    return height + 0.02 * abs(height);
+}
+
+// Metres the land lies lower below our own bridges, whatever crosses it up
+// here (render/layers/bridges/hollow.rs).
+fn sunk_at(p: vec2f) -> f32 {
+    if (frame.hollow[0].w <= 0.) {
+        return 0.;
+    }
+    let at = vec3f(p, 1.);
+    let uv = vec2f(dot(at, frame.hollow[0].xyz), dot(at, frame.hollow[1].xyz));
+    let field = textureSampleLevel(hollow_field, lift_sampler, uv, 0.).xy;
+    return mix(field.x, field.y, frame.hollow[1].w) * frame.hollow[0].w;
+}
+
+// The hills (render/layers/hillside.rs). The car stays in sight: nothing
+// rises into the view from the camera down to it, nor right beside it.
+fn hill_at(p: vec2f) -> f32 {
     if (frame.hills[0].w <= 0.) {
         return 0.;
     }
@@ -265,7 +289,8 @@ fn headlights(world: vec3f, n: vec3f) -> vec3f {
     if (!REPLAY) {
         return vec3f(0.);
     }
-    return own_lamps(world, n) + street_lamps(world, n);
+    // Our own bridge is between its lamps and the land below.
+    return own_lamps(world, n) * smoothstep(-4., -1., world.y) + street_lamps(world, n);
 }
 
 // Rough surfaces see a blurrier sky: lean toward the average colour.
@@ -504,9 +529,11 @@ fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {
         return 1.0;
     }
     let z = p.z - 0.001;
+    // A long shadow thins out where the map ends.
+    let far = smoothstep(0.8, 1.0, max(abs(p.x), abs(p.y)));
     if (frame.camera.w < 1.0) {
         // One bilinear depth comparison in the centred compact viewport.
-        return textureSampleCompareLevel(shadow_map, shadow_sampler, (uv - 0.5) * frame.camera.w + 0.5, z);
+        return mix(textureSampleCompareLevel(shadow_map, shadow_sampler, (uv - 0.5) * frame.camera.w + 0.5, z), 1.0, far);
     }
     let t = frame.sun.w * 1.5;
     var lit = 0.0;
@@ -514,7 +541,7 @@ fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {
     lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(t, -t), z);
     lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-t, t), z);
     lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(t, t), z);
-    return lit * 0.25;
+    return mix(lit * 0.25, 1.0, far);
 }
 
 // Real scenery near the car opens the `stock` haze at `r` metres

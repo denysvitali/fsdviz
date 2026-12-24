@@ -40,12 +40,13 @@ struct BuildingOut {
 const HIDDEN: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 
 // How far east and north the part stands off the map, metres, how much of
-// it shows, and how high its ground lies (hillside.rs MOST).
+// it shows, and how high its ground lies (`Raised::texels` in hillside.rs).
 fn stand(packed_id: u32) -> vec4f {
     let id = packed_id & 0xfffffu;
     let width = textureDimensions(parts).x;
     let t = textureLoad(parts, vec2u(id % width, id / width), 0);
-    return vec4f((round(t.xy * 255.0) - 128.0) / 40.0, t.z, 20.0 * t.w * frame.hills[0].w);
+    let height = (round(t.w * 255.0) - 105.0) / 7.5;
+    return vec4f((round(t.xy * 255.0) - 128.0) / 40.0, t.z, height * select(frame.hollow[0].w, frame.hills[0].w, height > 0.0));
 }
 
 // Real buildings are fully transparent from here on (render/haze.rs: the
@@ -56,9 +57,9 @@ const FADE_FAR: f32 = 300.0;
 fn building_world(v: BuildingIn, stands: vec4f) -> vec3f {
     var world = (tile.model * vec4f(v.position.xy + stands.xy, v.position.z, 1.0)).xyz;
     // Footings reach below the ground: no gap on the valley or a slope.
-    world.y += select(stands.w, -0.3, v.position.z < 0.01);
+    world.y += select(stands.w, min(stands.w, -sunk_at(world.xz)) - 0.3, v.position.z < 0.01);
     if (((v.id >> 20u) & 15u) == MAP_SPILL && frame.scenery.y > 0.5) {
-        world.y = v.position.z + 1.02 * lift_at(world.xz);
+        world.y = v.position.z + clear_of(lift_at(world.xz));
     }
     return world;
 }
@@ -94,7 +95,7 @@ fn vs_buildings(v: BuildingIn) -> BuildingOut {
     }
     // The windows ride up with their floors, over a taller plinth.
     if (v.position.z < 0.01 && v.normal.z < 0.5) {
-        out.facade.y -= stands.w;
+        out.facade.y -= stands.w - world.y - 0.3;
     }
     out.style = fract(f32(v.id & 0xfffffu) * 0.618034 + 0.31);
     out.material = v.id >> 20u;

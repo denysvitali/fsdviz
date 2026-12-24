@@ -473,7 +473,7 @@ fn on_ground(t: &Track, height: impl Fn(Vec2) -> f32) -> Mat4 {
     let (at, ahead) = (Vec2::new(-t.y, -t.x), Vec2::new(t.yaw.sin(), -t.yaw.cos()));
     let axle = 0.3 * t.length.max(1.);
     let [front, back] = [axle, -axle].map(|k| height(at + ahead * k));
-    if front.max(back) <= 0. { return Mat4::IDENTITY; }
+    if front == 0. && back == 0. { return Mat4::IDENTITY; }
     let climb = ((front - back) / (2. * axle)).clamp(-0.25, 0.25);
     let foot = Vec3::new(at.x, 0., at.y);
     // Clear of the ground's own mesh, which lies above the flat road.

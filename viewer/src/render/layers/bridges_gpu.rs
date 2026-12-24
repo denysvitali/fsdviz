@@ -14,8 +14,8 @@ struct Uniform {
     model: [[f32; 4]; 4],
     /// Half widths of our carriageway left and right, opacity.
     lanes: [f32; 4],
-    /// Per deck its mapped part and both ramps: presence, metres to lower it.
-    /// Then the galleries and their shade.
+    /// Per deck its mapped part and both ramps: presence, metres to lower it,
+    /// 1 once it is on our level. Then the galleries and their shade.
     slots: [[f32; 4]; 3 * LIMIT + 3],
     /// Per deck where our road is nearest, and its direction.
     roads: [[f32; 4]; LIMIT + 1],
@@ -29,8 +29,9 @@ pub struct Bridges {
     shade: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    /// The plan on the GPU, its vertices, indices and how many are shade.
-    mesh: Option<(u64, wgpu::Buffer, wgpu::Buffer, [u32; 2])>,
+    /// The plan on the GPU, its vertices, indices and where the shade, our
+    /// own lanes and all of it end.
+    mesh: Option<(u64, wgpu::Buffer, wgpu::Buffer, [u32; 3])>,
     shown: bool,
 }
 
@@ -79,14 +80,14 @@ impl Bridges {
         if !self.shown { return; }
         if self.mesh.as_ref().is_none_or(|m| m.0 != over.revision) {
             let mesh = over.works.mesh();
-            self.mesh = Some((over.revision, kit.vertices("bridges", &mesh.vertices), kit.indices("bridges", &mesh.indices), [mesh.shade, mesh.indices.len() as u32]));
+            self.mesh = Some((over.revision, kit.vertices("bridges", &mesh.vertices), kit.indices("bridges", &mesh.indices), [mesh.shade, mesh.laid, mesh.indices.len() as u32]));
         }
         let mut u: Uniform = bytemuck::Zeroable::zeroed();
         u.model = model.to_cols_array_2d();
         u.lanes = [lanes[0] as f32, lanes[1] as f32, fade, 0.];
-        for (k, s) in over.stands.iter().enumerate().take(LIMIT) {
+        for (k, (s, deck)) in over.stands.iter().zip(&over.works.decks).enumerate().take(LIMIT) {
             for (part, share) in [1., s.ramps[0], s.ramps[1]].into_iter().enumerate() {
-                u.slots[3 * k + part] = [s.presence * share, s.drop, 0., 0.];
+                u.slots[3 * k + part] = [s.presence * share, s.down(), f32::from(s.settled(deck)), 0.];
             }
             u.roads[k] = [s.road[0].x, s.road[0].y, s.road[1].x, s.road[1].y];
         }
@@ -95,19 +96,31 @@ impl Bridges {
     }
 
     pub fn visible(&self) -> bool {
-        self.shown && self.mesh.as_ref().is_some_and(|m| m.3[1] > 0)
+        self.shown && self.mesh.as_ref().is_some_and(|m| m.3[2] > 0)
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
-        let Some((_, vertices, indices, [shade, all])) = self.mesh.as_ref().filter(|_| self.visible()) else { return };
+    fn bind(&self, pass: &mut wgpu::RenderPass<'_>) -> Option<[u32; 3]> {
+        let (_, vertices, indices, ends) = self.mesh.as_ref().filter(|_| self.visible())?;
         pass.set_bind_group(1, &self.group, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+        Some(*ends)
+    }
+
+    /// The lanes of our own bridge, in place of the road's floor.
+    pub fn lanes(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some([shade, laid, _]) = self.bind(pass) else { return };
+        pass.set_pipeline(&self.pipeline);
+        pass.draw_indexed(shade..laid, 0, 0..1);
+    }
+
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, shadow: bool) {
+        let Some([shade, laid, all]) = self.bind(pass) else { return };
         if !shadow {
             pass.set_pipeline(&self.shade);
-            pass.draw_indexed(0..*shade, 0, 0..1);
+            pass.draw_indexed(0..shade, 0, 0..1);
         }
         pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
-        pass.draw_indexed(*shade..*all, 0, 0..1);
+        pass.draw_indexed(if shadow { shade } else { laid }..all, 0, 0..1);
     }
 }

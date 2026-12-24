@@ -24,6 +24,7 @@ const LEAP: f32 = 15.;
 const TOUCH: f32 = 2.5;
 /// Road on either side of a deck of ours that belongs to it, metres.
 const APPROACH: f32 = 40.;
+pub const LEADS: usize = (APPROACH / STEP) as usize;
 /// Route that matters around the car, metres. A loop can pass under the
 /// deck it leads to: whichever comes sooner counts.
 pub const WINDOW: f32 = 250.;
@@ -114,7 +115,7 @@ impl Works {
         let near = route.partition_point(|s| s.meters < meters - WINDOW)..route.partition_point(|s| s.meters <= meters + WINDOW);
         // The road just before and after a deck of ours leads onto it,
         // however the two overlap on the map.
-        let leads = (APPROACH / STEP) as usize;
+        let leads = LEADS;
         let mine: Vec<usize> = (0..self.decks.len()).filter(|&k| owned[near.clone()].contains(&Some(k))).collect();
         self.decks.iter().enumerate().map(|(k, deck)| {
             let line = deck.line();
@@ -142,6 +143,7 @@ impl Works {
                 drop: LEVEL * f32::from(base.min(deck.rank)),
                 ramps: [0..deck.mapped.start + 1, deck.mapped.end - 1..deck.stations.len()].map(|part| f32::from(!blocked(part))),
                 road: at.map_or([Vec2::splat(1e4), Vec2::Y], |i| [route[i].at, route[i].heading]),
+                low: 0.,
             }
         }).collect()
     }

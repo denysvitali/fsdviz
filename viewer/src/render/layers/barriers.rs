@@ -84,11 +84,21 @@ fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
     out
 }
 
-/// A stretch of a bridge above our road: its corners in turn, and how high
-/// its underside is.
+/// A stretch of a bridge above our road, or of the one it lies on: its
+/// corners in turn, and how high its underside is.
 pub struct Soffit {
     pub corners: Vec<[f64; 2]>,
     pub height: f32,
+}
+
+impl Soffit {
+    fn covers(&self, p: [f64; 2]) -> bool {
+        let side = |i: usize| {
+            let (a, b) = (self.corners[i], self.corners[(i + 1) % self.corners.len()]);
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.
+        };
+        (1..self.corners.len()).all(|i| side(i) == side(0))
+    }
 }
 
 /// The buildings and bridges near the car, east and north in the pose plane.
@@ -129,13 +139,12 @@ impl Built {
 
     /// The underside of the bridge above `p`.
     fn under(&self, p: [f64; 2]) -> Option<f32> {
-        self.soffits.iter().filter(|s| {
-            let side = |i: usize| {
-                let (a, b) = (s.corners[i], s.corners[(i + 1) % s.corners.len()]);
-                (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.
-            };
-            (1..s.corners.len()).all(|i| side(i) == side(0))
-        }).map(|s| s.height).min_by(f32::total_cmp)
+        self.soffits.iter().filter(|s| s.height > 0. && s.covers(p)).map(|s| s.height).min_by(f32::total_cmp)
+    }
+
+    /// Whether `p` lies on our own bridge or at its edge.
+    fn carried(&self, p: [f64; 2]) -> bool {
+        self.soffits.iter().any(|s| s.height < 0. && s.covers(p))
     }
 
     /// What stands tall under a bridge carries it: a wall right up to it.
@@ -217,11 +226,12 @@ impl Built {
         self.meets(p, FRONT, |d, ab| d < FOOT || (ab[0] * along[0] + ab[1] * along[1]).abs() > 0.9 * ab[0].hypot(ab[1]) * along[0].hypot(along[1]))
     }
 
-    /// Which points of `line` around `origin` are a building's.
+    /// Which points of `line` around `origin` are a building's, or the
+    /// parapet of our own bridge, which has one (`bridges/mesh.rs`).
     fn taken(&self, line: &[Lip], origin: &PoseSample) -> Vec<bool> {
-        (0..line.len()).map(|i| line[i].height > 0.25 && line[i].tall > FRONT_TALL && {
+        (0..line.len()).map(|i| line[i].height > 0.25 && {
             let (p, along) = heading(line, i, origin);
-            self.claims(p, along)
+            line[i].tall > FRONT_TALL && self.claims(p, along) || self.carried(p)
         }).collect()
     }
 }
@@ -508,7 +518,7 @@ mod gpu {
                 }).collect();
                 if let Some(mapped) = self.mapped { mapped.tell(line, &of.origin); }
                 self.built.carry(line, &of.origin);
-                let none: Vec<_> = line.iter().zip(bare).map(|(p, bare)| bare && p.height < SPANS).collect();
+                let none: Vec<_> = line.iter().zip(bare).zip(self.built.taken(line, &of.origin)).map(|((p, bare), taken)| bare && p.height < SPANS || taken).collect();
                 open(line, &none);
             }
             let mut told = [&of.outline.lines, &of.outline.faces].map(|lines| {

@@ -591,11 +591,11 @@ impl Renderer {
         let street_light = StreetLight::new(&gpu.device);
         let lift = Lift::new(&gpu.device);
         let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift);
-        let [field, sampler] = lift.entries();
+        let [hills, sampler, bed] = lift.entries();
         let shadow_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow frame"),
             layout: &res.uniform_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, field, sampler],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, hills, sampler, bed],
         });
         #[cfg(target_arch = "wasm32")]
         let aspect = (canvas.client_width().max(1) as f32) / (canvas.client_height().max(1) as f32);
@@ -767,9 +767,13 @@ impl Renderer {
         self.moving && self.live.map_or_else(|| self.slow_frames.constrained(), |d| d.scale < 0.75)
     }
 
-    /// Height of the raised ground at a scene (x, z), as `lift_at` in
-    /// scene.wgsl draws it.
+    /// How high a road user at a scene (x, z) stands: on the ground as
+    /// `lift_at` in scene.wgsl draws it, or on one of our own bridges.
     pub fn ground_at(&self, p: glam::Vec2) -> f32 {
+        self.hill_at(p) - if self.lift.bridged(p, 2.) { 0. } else { self.lift.depth(p) }
+    }
+
+    fn hill_at(&self, p: glam::Vec2) -> f32 {
         let [u, v] = self.lift.placement;
         if u[3] <= 0. { return 0.; }
         let [e, n] = [u, v].map(|m| (m[0] * p.x + m[1] * p.y + m[2] - 0.5) * crate::render::layers::hillside::SPAN);
@@ -1132,6 +1136,7 @@ impl Renderer {
         }
         if !parked {
             uniform.hills = self.lift.placement;
+            uniform.hollow = self.lift.hollow;
         }
         if self.live.is_some() && self.quality == Quality::Fast && self.gpu.encode_srgb {
             uniform.fog[3] = 2.;
@@ -1448,7 +1453,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
         compare: Some(wgpu::CompareFunction::LessEqual),
         ..Default::default()
     });
-    let [field, field_sampler] = lift.entries();
+    let [hills, field_sampler, bed] = lift.entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame"),
         layout: &res.frame_layout,
@@ -1458,8 +1463,9 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&street.view) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&street.sampler) },
-            field,
+            hills,
             field_sampler,
+            bed,
         ],
     })
 }

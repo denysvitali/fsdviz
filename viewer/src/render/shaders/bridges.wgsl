@@ -3,7 +3,7 @@
 struct Works {
     model: mat4x4f,
     lanes: vec4f, // our carriageway's half widths left and right, opacity
-    slots: array<vec4f, 99>, // presence, metres to lower the deck
+    slots: array<vec4f, 99>, // presence, metres to lower the deck, 1 once it is on our level
     roads: array<vec4f, 33>, // our road nearest to a deck: point, direction
 }
 
@@ -19,17 +19,21 @@ const COLUMN = 6u;
 const STEEL = 7u;
 const GLASS = 8u;
 const ROOF = 9u;
+const LAID = 10u;
+const GALLERY = 96u; // slots from here on (bridges/gallery.rs)
 
 struct Span {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
     @location(1) normal: vec3f,
     @location(2) local: vec2f,
-    // Half width on this side, height of the surface, presence.
-    @location(3) size: vec3f,
+    // Half width on this side, height of the surface, presence, height of
+    // the ground below.
+    @location(3) size: vec4f,
     @location(4) @interpolate(flat) finish: u32,
-    // Metres right of the middle of our carriageway, and its half width.
-    @location(5) lane: vec2f,
+    // Metres right of the middle of our carriageway, its half width, and 1
+    // on our own bridge.
+    @location(5) lane: vec3f,
 }
 
 struct SpanIn {
@@ -40,11 +44,18 @@ struct SpanIn {
     @location(4) kind: u32,
 }
 
+const WALK: f32 = 1.9; // beside the lanes of our own bridge (bridges/lines.rs)
 const NOWHERE: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 
+// Shade, galleries and the foot of whatever carries a deck are on the ground.
 fn raised(v: SpanIn) -> vec3f {
-    let drop = select(works.slots[v.kind & 255u].y, 0.0, v.kind >> 8u == SHADE);
-    return (works.model * vec4f(v.position.xy, v.position.z - drop, 1.0)).xyz;
+    let slot = v.kind & 255u;
+    let world = (works.model * vec4f(v.position, 1.0)).xyz;
+    let ground = world.y - sunk_at(world.xz);
+    let deck = world.y - works.slots[slot].y;
+    let grounded = slot >= GALLERY || v.kind >> 8u == SHADE;
+    let y = select(select(deck, min(deck, ground), v.position.z < -0.2), ground, grounded);
+    return vec3f(world.x, y, world.z);
 }
 
 @vertex
@@ -60,9 +71,10 @@ fn vs_bridge(v: SpanIn) -> Span {
     out.world = world;
     out.normal = (works.model * vec4f(v.normal.xyz, 0.0)).xyz;
     out.local = v.local;
-    out.size = vec3f(v.size.x, v.size.y - slot.y, slot.x);
+    let ground = -sunk_at(world.xz);
+    out.size = vec4f(v.size.x, v.size.y + select(-slot.y, ground, (v.kind & 255u) >= GALLERY), slot.x, ground);
     out.finish = v.kind >> 8u;
-    out.lane = vec2f(right - (lanes.y - lanes.x) * 0.5, (lanes.x + lanes.y) * 0.5);
+    out.lane = vec3f(right - (lanes.y - lanes.x) * 0.5, (lanes.x + lanes.y) * 0.5, slot.z);
     return out;
 }
 
@@ -70,14 +82,19 @@ fn vs_bridge(v: SpanIn) -> Span {
 fn vs_bridge_shadow(v: SpanIn) -> @builtin(position) vec4f {
     // Only the solid structure casts shadows. On the 3D map a low sun would
     // sweep a hard edge far along the road: the soft shade below is enough.
+    // Our own bridge has to: it keeps the shadows of the cars on it from the
+    // land below. It casts them from just below the lanes, not onto them.
     let finish = v.kind >> 8u;
-    let solid = finish != RAIL && finish != SHADE && works.slots[v.kind & 255u].x > 0.5 && frame.scenery.y < 0.5;
-    return select(NOWHERE, frame.shadow * vec4f(raised(v), 1.0), solid);
+    let slot = works.slots[v.kind & 255u];
+    let solid = finish != RAIL && finish != SHADE && slot.x > 0.5 && (frame.scenery.y < 0.5 || finish == LAID);
+    let at = raised(v) - vec3f(0.0, select(0.0, 0.3, finish == LAID), 0.0);
+    return select(NOWHERE, frame.shadow * vec4f(at, 1.0), solid);
 }
 
 // Share to dissolve. From above, a deck opens around the car below it and
 // its edges only where they cover the car. A gallery follows our road, so its
-// roof opens along it. From below it is simply overhead.
+// roof opens along it. From below it is simply overhead. Of the bridge we are
+// on, only the edges can be in the way.
 fn opened(in: Span) -> f32 {
     let car = vec3f(0.0, 0.9, 0.0);
     let eye = frame.camera.xyz;
@@ -92,11 +109,13 @@ fn opened(in: Span) -> f32 {
     let light = in.finish == ROOF || in.finish == GLASS;
     let reach = select(mix(8.5, 3.0, t) * select(1.0, 0.4, slim), 45.0, light);
     let hole = 1.0 - smoothstep(reach, reach * 1.6, distance(in.world.xz, mix(car.xz, eye.xz, t)));
-    return max(sight, over * hole);
+    return max(sight, over * hole) * select(1.0, 0.0, in.lane.z > 0.5 && !slim);
 }
 
-fn visible(world: vec3f) -> f32 {
-    return works.lanes.z * (1.0 - smoothstep(150.0, 235.0, length(world.xz)));
+// Our own bridge stays for as long as the land is low below it.
+fn visible(in: Span) -> f32 {
+    let far = select(vec2f(150.0, 235.0), vec2f(270.0, 330.0), in.lane.z > 0.5);
+    return works.lanes.z * (1.0 - smoothstep(far.x, far.y, length(in.world.xz)));
 }
 
 // Dissolving, not blending: what stays writes depth, and nothing behind a
@@ -137,11 +156,11 @@ fn beneath(in: Span, opacity: f32) -> vec4f {
 @fragment
 fn fs_shade(in: Span) -> @location(0) vec4f {
     if (in.finish == GLASS) {
-        let film = 0.20 * visible(in.world) * (1.0 - opened(in));
+        let film = 0.20 * visible(in) * (1.0 - opened(in));
         let pane = env_lit(vec3f(0.42, 0.50, 0.50), vec3f(0.0, 1.0, 0.0), in.world);
         return vec4f(finish(mix(pane, air(in.world), haze(in.world))) * film, film);
     }
-    let ground = beneath(in, visible(in.world) * in.size.z * smoothstep(2.0, 4.5, in.size.y));
+    let ground = beneath(in, visible(in) * in.size.z * smoothstep(2.0, 4.5, in.size.y - in.size.w));
     if (ground.a < 0.003) { discard; }
     return ground;
 }
@@ -151,12 +170,16 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     let aa = max(fwidth(in.local), vec2f(0.01));
     let width = in.size.x;
     let side = abs(in.local.y);
-    var opacity = visible(in.world);
+    var opacity = visible(in);
     if (opacity < 0.01 || dissolves(in, max(opened(in), 1.0 - in.size.z))) { discard; }
+    // Our lanes begin where the road's floor ends (road.wgsl).
+    if (in.finish == LAID && sunk_at(in.world.xz) < 0.028) { discard; }
     let noise = grain(in.local + vec2f(0.0, in.world.y)) - 0.5;
     var base = vec3f(0.40, 0.39, 0.365) * (1.0 + 0.16 * noise);
     if (in.finish == ASPHALT) {
         base = deck_top(in.local, width, aa, noise);
+    } else if (in.finish == LAID) {
+        base = laid(in.local, width, aa, noise);
     } else if (in.finish == RAILWAY) {
         // One or more tracks across a shared bed of ballast.
         let count = max(1.0, round(2.0 * width / 4.4));
@@ -171,7 +194,7 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         if (opacity < 0.02) { discard; }
         base = vec3f(0.30, 0.32, 0.34);
     } else if (in.finish == STEEL || in.finish == ROOF) {
-        base = vec3f(0.27, 0.29, 0.30) * mix(0.75, 1.0, smoothstep(0.0, 1.5, in.world.y));
+        base = vec3f(0.27, 0.29, 0.30) * mix(0.75, 1.0, smoothstep(0.0, 1.5, in.world.y - in.size.w));
     } else {
         let joint = abs(fract(in.local.x / 4.0) - 0.5) * 4.0;
         let seam = select(1.0 - smoothstep(0.015, 0.035 + aa.x, joint), 0.0, in.finish == COLUMN);
@@ -189,9 +212,9 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         // The slab's overhang shades the girders and the abutments.
         let below = in.size.y - 0.82 - in.world.y;
         base *= mix(1.0, mix(0.5, 0.88, smoothstep(0.0, 3.0, below)), smoothstep(-0.03, 0.03, below));
-        base *= mix(0.6, 1.0, smoothstep(0.0, 1.8, in.world.y));
+        base *= mix(0.6, 1.0, smoothstep(0.0, 1.8, in.world.y - in.size.w));
     }
-    let lit = adapted(env_lit(base, in.normal, in.world), 0.6);
+    let lit = adapted(env_lit(base, in.normal, in.world), select(0.6, 0.75, in.finish == LAID));
     return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * opacity, opacity);
 }
 
@@ -210,6 +233,19 @@ fn deck_top(local: vec2f, width: f32, aa: vec2f, noise: f32) -> vec3f {
     let lip = 1.0 - smoothstep(0.0, 0.14 + aa.y, abs(side - strip - 0.07));
     top = mix(top, vec3f(0.34, 0.332, 0.312) * (1.0 + 0.2 * noise), raised);
     return mix(top, vec3f(0.50, 0.49, 0.465), lip * raised * min(1.0, 0.14 / aa.y));
+}
+
+// The street goes on over our own bridge as the map draws it, between a kerb
+// and a footway on either side. The recorded paint lies on top.
+fn laid(local: vec2f, width: f32, aa: vec2f, noise: f32) -> vec3f {
+    let past = abs(local.y) - (width - WALK);
+    let wear = patches_on(local, 7.0, aa) * 0.10 + noise * 0.16;
+    let gutter = 0.42 * (1.0 - smoothstep(0.0, 0.42, -past));
+    let street = vec3f(0.126, 0.117, 0.113) * (1.0 + wear) * (1.0 - gutter);
+    let slab = vec3f(0.312, 0.290, 0.281) * (1.0 + 0.5 * wear);
+    let stone = vec3f(0.42, 0.415, 0.40) * (1.0 + 0.2 * noise) * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa.y, past));
+    let top = (1.0 - smoothstep(0.17 - aa.y, 0.17 + aa.y, past)) * min(1.0, 0.2 / aa.y);
+    return mix(street, mix(slab, stone, top), smoothstep(-aa.y, aa.y, past));
 }
 
 fn patches_on(p: vec2f, size: f32, aa: vec2f) -> f32 {

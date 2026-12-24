@@ -17,6 +17,12 @@ const GAP: f32 = 0.8;
 const MERGING: f32 = 0.75;
 /// They overlap by a little, or the ground shows through the seam.
 const SEAM: f32 = 0.12;
+/// Half the ballast of a track, metres.
+const BALLAST: f32 = 3.;
+/// Beside the lanes of our own bridge, metres: `WALK` in bridges.wgsl.
+const WALK: f32 = 1.9;
+/// From our path to the kerb there at least, metres.
+const OURS: f32 = 2.2;
 
 #[derive(Clone, Debug)]
 pub struct Line {
@@ -69,9 +75,9 @@ pub fn clip(line: &[Vec2], [lo, hi]: [Vec2; 2]) -> Vec<(Vec<Vec2>, [bool; 2])> {
 }
 
 /// Every line once: tiles repeat what lies in their buffer, so each keeps
-/// only its own square.
-pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>) {
-    let (mut lines, mut streets) = (vec![], vec![]);
+/// only its own square. Bridges, roads on the ground and railways there.
+pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>) {
+    let (mut lines, mut streets, mut rails) = (vec![], vec![], vec![]);
     let window = [Vec2::splat(-REACH), Vec2::splat(REACH)];
     for s in sources {
         let area = [s.bounds[0].max(window[0] - s.offset), s.bounds[1].min(window[1] - s.offset)];
@@ -93,8 +99,18 @@ pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>) {
                 streets.push(Street { bounds: bounds(&points), points, half: half_width(r), flow: Flow::of(r.oneway) });
             }
         }
+        // Trams run in the street.
+        for track in s.land.tracks.iter().filter(|t| t.ballast) {
+            let line: Vec<Vec2> = s.land.points[track.line.clone()].iter().map(|&p| p.into()).collect();
+            let [lo, hi] = bounds(&line);
+            if outside(lo, hi) { continue; }
+            rails.extend(clip(&line, area).into_iter().map(|(points, _)| {
+                let points = moved(points);
+                Street { bounds: bounds(&points), points, half: BALLAST, flow: Flow::Both }
+            }));
+        }
     }
-    (lines, streets)
+    (lines, streets, rails)
 }
 
 /// The end of a line and its direction outwards.
@@ -147,7 +163,7 @@ pub fn chains(mut lines: Vec<Line>) -> Vec<Line> {
     lines
 }
 
-fn cross(a: &[Vec2], b: &[Vec2]) -> bool {
+pub fn cross(a: &[Vec2], b: &[Vec2]) -> bool {
     !apart(bounds(a), bounds(b), 0.) && a.windows(2).any(|v| b.windows(2).any(|w| meeting([v[0], v[1]], [w[0], w[1]]).is_some()))
 }
 
@@ -183,8 +199,9 @@ pub fn ranks(lines: &[Line], raised: &[bool]) -> Vec<u8> {
 
 /// Which decks something on the map passes below: a road, our own path or a
 /// lower deck. Those that run into one of these, or beside it as its other
-/// carriageway, are up there with it.
-pub fn raised(lines: &[Line], streets: &[Street], route: &[Sample]) -> Vec<bool> {
+/// carriageway, are up there with it. A railway counts below our own road:
+/// elsewhere the bridge is drawn on the ground, without the track.
+pub fn raised(lines: &[Line], streets: &[Street], rails: &[Street], route: &[Sample]) -> Vec<bool> {
     // The road that leads onto a deck touches its end, too.
     let inside = |l: &Line, p: Vec2| [l.points[0], l.points[l.points.len() - 1]].iter().all(|e| e.distance(p) > 2. * SAME);
     let below = |l: &Line, a: Vec2, b: Vec2| l.points.windows(2).any(|w| meeting([w[0], w[1]], [a, b]).is_some_and(|p| inside(l, p)));
@@ -193,6 +210,7 @@ pub fn raised(lines: &[Line], streets: &[Street], route: &[Sample]) -> Vec<bool>
         lines.iter().any(|o| o.layer < l.layer && cross(&l.points, &o.points))
             || streets.iter().filter(|s| !apart(area, s.bounds, 0.)).any(|s| s.points.windows(2).any(|w| below(l, w[0], w[1])))
             || route.windows(2).any(|w| w[0].at.distance(w[1].at) < 20. && below(l, w[0].at, w[1].at))
+            || l.kind == Kind::Road && driven(&l.points, l.half, route) && rails.iter().any(|r| !apart(area, r.bounds, 0.) && cross(&l.points, &r.points))
     }).collect();
     let joined = |a: &Line, b: &Line| {
         let ends = |a: &Line, b: &Line| [a.points[0], a.points[a.points.len() - 1]].iter().any(|&p| foot(p, &b.points).is_some_and(|f| f.0 < 2. * SAME));
@@ -203,6 +221,13 @@ pub fn raised(lines: &[Line], streets: &[Street], route: &[Sample]) -> Vec<bool>
         if more.is_empty() { return out; }
         more.into_iter().for_each(|i| out[i] = true);
     }
+}
+
+/// Whether the route follows a line.
+fn driven(line: &[Vec2], half: f32, route: &[Sample]) -> bool {
+    let area = bounds(line);
+    let on = route.iter().filter(|s| !apart([s.at; 2], area, half + 4.) && foot(s.at, line).is_some_and(|f| f.0 < half + 4. && f.2.perp_dot(s.heading).abs() < ALONGSIDE)).count();
+    on as f32 * super::ride::STEP >= (0.5 * length(line)).min(12.)
 }
 
 /// Whether most of `line` runs alongside `of`, no farther than the two
@@ -286,7 +311,24 @@ pub fn deck(line: &Line, rank: u8) -> Option<Deck> {
     if points.len() < 2 { return None; }
     let stations = stations(&smooth(&points), line.half, LEVEL * f32::from(rank));
     // Nothing continues past a cut: it is out of sight.
-    Some(Deck { kind: line.kind, rank, half: line.half, mapped: 0..stations.len(), stations, columns: vec![], cut: line.cut, abutment: [false; 2], ours: false, flow: line.flow })
+    Some(Deck { kind: line.kind, rank, half: line.half, mapped: 0..stations.len(), stations, columns: vec![], cut: line.cut, abutment: [false; 2], ours: false, sunk: None, laid: false, gaps: Default::default(), flow: line.flow })
+}
+
+/// The map has the lanes of a bridge. Our own also carries a footway or a
+/// shoulder on either side, and the way we drive, where the map is off.
+pub fn widen(decks: &mut [Deck], route: &[Sample], owned: &[Option<usize>]) {
+    for (k, deck) in decks.iter_mut().enumerate().filter(|(_, d)| d.laid && d.kind == Kind::Road) {
+        let line = deck.line();
+        let mut half = [deck.half; 2];
+        for (s, _) in route.iter().zip(owned).filter(|(_, o)| **o == Some(k)) {
+            let Some((_, q, dir, _)) = foot(s.at, &line) else { continue };
+            // The side of a station points right.
+            let right = -(s.at - q).dot(dir.perp());
+            half = [half[0].max(OURS - right), half[1].max(OURS + right)];
+        }
+        deck.half += WALK;
+        for s in &mut deck.stations { s.half = half.map(|h| h + WALK); }
+    }
 }
 
 /// Lanes, slip roads and carriageways of one level side by side read as one:

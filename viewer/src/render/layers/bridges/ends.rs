@@ -65,8 +65,10 @@ pub fn ramps(decks: &mut [Deck], streets: &[Street], route: &[Sample], owned: &[
     let exits: Vec<[Option<Exit>; 2]> = (0..decks.len()).map(|k| [0, 1].map(|e| {
         let deck = &decks[k];
         let at = if e == 0 { deck.stations[0].at } else { deck.stations[deck.stations.len() - 1].at };
-        (!deck.cut[e] && !joins(decks, k, at)).then(|| exit(deck, e, streets))
+        (!deck.cut[e] && (!deck.on_our_level() || deck.sunk.is_some_and(|s| s.turns)) && !joins(decks, k, at)).then(|| exit(deck, e, streets))
     })).collect();
+    // Our own road goes on beyond the ends as it is.
+    for deck in decks.iter_mut().filter(|d| d.on_our_level()) { deck.abutment = deck.cut.map(|cut| !cut); }
     // Roads that come down from a bridge are up there themselves.
     let raised: Vec<usize> = exits.iter().flatten().flatten().flat_map(|x| x.used.iter().take(1).copied()).collect();
     for (k, pair) in exits.iter().enumerate() {
@@ -74,6 +76,7 @@ pub fn ramps(decks: &mut [Deck], streets: &[Street], route: &[Sample], owned: &[
             let Some(exit) = exit else { continue };
             decks[k].ours |= from_us(&decks[k], exit, others(route, owned, k));
             let (ramp, wall) = ramp(&decks[k], exit, streets, &raised, others(route, owned, k));
+            if ramp.is_empty() && decks[k].on_our_level() { continue; }
             if ramp.is_empty() {
                 let down = descent(&decks[k], e, streets, others(route, owned, k));
                 decks[k].abutment[e] = down.is_empty();
@@ -187,10 +190,10 @@ fn section(deck: &Deck, along: f32) -> Option<(Station, bool)> {
     Some((Station { at: a.at.lerp(b.at, t), side: a.side.lerp(b.side, t).normalize_or(a.side), top: a.top + (b.top - a.top) * t, ..a }, a.solid))
 }
 
-pub fn columns(decks: &mut [Deck], streets: &[Street], route: &[Sample], owned: &[Option<usize>]) {
+pub fn columns(decks: &mut [Deck], ways: [&[Street]; 2], route: &[Sample], owned: &[Option<usize>]) {
     let below: Vec<_> = decks.iter().map(|d| (d.rank, d.half, super::bounds(&d.line()), d.line())).collect();
     for (k, deck) in decks.iter_mut().enumerate() {
-        let clear = |p: Vec2| !streets.iter().any(|s| near_street(p, s, ROOM))
+        let clear = |p: Vec2| !ways.iter().flat_map(|w| w.iter()).any(|s| near_street(p, s, ROOM))
             && !others(route, owned, k).any(|r| r.at.distance(p) < OWN + ROOM)
             && !below.iter().any(|(rank, half, area, line)| *rank < deck.rank && !apart([p, p], *area, half + ROOM) && foot(p, line).is_some_and(|f| f.0 < half + ROOM));
         let end = deck.stations.last().map_or(0., |s| s.along);

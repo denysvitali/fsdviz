@@ -54,6 +54,9 @@ pub struct FrameUniform {
     /// Raised ground (layers/hillside.rs): scene x, z, 1 to field u and v,
     /// with its strength and how far it eased over from the field before.
     pub hills: [[f32; 4]; 2],
+    /// Ground sunk below our own bridges (layers/bridges/hollow.rs): the
+    /// same, with its strength and how far the second field counts.
+    pub hollow: [[f32; 4]; 2],
 }
 
 /// The recording car as a light source.
@@ -104,6 +107,7 @@ impl FrameUniform {
             street: [[0.0; 4]; 2],
             city: [0.0; 4],
             hills: [[0.0; 4]; 2],
+            hollow: [[0.0; 4]; 2],
         }
     }
 
@@ -136,6 +140,7 @@ impl FrameUniform {
         self.street = [[0.; 4]; 2];
         self.city = [0.; 4];
         self.hills = [[0.; 4]; 2];
+        self.hollow = [[0.; 4]; 2];
         self
     }
 }
@@ -223,7 +228,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader_inputs() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 21 * 16);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 23 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
         assert_eq!(Instance::SIZE, 96);

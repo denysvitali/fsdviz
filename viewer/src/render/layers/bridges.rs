@@ -9,6 +9,7 @@
 //! metres about an anchor. Each frame only places them ([`crate::render::layers::bridges_gpu`]).
 mod ends;
 mod gallery;
+pub mod hollow;
 mod lines;
 pub mod mesh;
 mod ride;
@@ -20,7 +21,7 @@ use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample, Poses};
 use crate::analysis::route::{local_position, Pose};
 use crate::log::Log;
-use crate::scenery::{details::{Nearby, Road}, mvt::Bridge, TileId};
+use crate::scenery::{details::{Nearby, Road}, mvt::{ground::Areas, Bridge}, TileId};
 use glam::Vec2;
 use lines::Street;
 pub use ride::Sample;
@@ -105,6 +106,7 @@ pub struct Source<'a> {
     pub bounds: [Vec2; 2],
     pub ways: &'a [Way],
     pub roads: &'a [Road],
+    pub land: &'a Areas,
 }
 
 /// A cross-section of a deck. `side` points right of its direction.
@@ -144,6 +146,13 @@ pub struct Deck {
     /// Our own road leads straight onto it. Unless it passes over us it is
     /// on our level then, and what it crosses lies lower.
     ours: bool,
+    /// How far it stands below its height above the ground because our own
+    /// bridge does (hollow.rs).
+    pub sunk: Option<hollow::Sunk>,
+    /// Our road runs across it, or its other carriageway does.
+    pub laid: bool,
+    /// Stretches of either side without a parapet, in metres along it.
+    gaps: [Vec<[f32; 2]>; 2],
     flow: Flow,
 }
 
@@ -154,10 +163,39 @@ pub struct Stand {
     pub presence: f32,
     /// Metres our own deck already is up there.
     pub drop: f32,
+    /// How far the land it stands on is sunk.
+    low: f32,
     /// 0 for a ramp in the way of a path not known when it was planned.
     pub ramps: [f32; 2],
     /// Where our road is nearest, and its direction.
     pub road: [Vec2; 2],
+}
+
+impl Stand {
+    /// Down with the land below our own bridge.
+    fn sink(&mut self, deck: &Deck, hollow: Option<&hollow::Hollow>, turned: f32) {
+        let Some(sunk) = deck.sunk else {
+            let ends = [deck.mapped.start, deck.mapped.end - 1].map(|i| deck.stations[i].at);
+            self.low = hollow.map_or(0., |h| h.at(ends[0], turned).min(h.at(ends[1], turned)));
+            return;
+        };
+        let share = if sunk.turns { turned } else { 1. };
+        if share == 0. { return; }
+        (self.presence, self.drop) = (1., sunk.drop * share);
+        // Our own road goes on beyond the ends as it is.
+        if deck.on_our_level() { self.ramps = [(1. - 3. * share).max(0.); 2]; }
+    }
+
+    /// Whether it has come down to our level, or below it, with the land. One
+    /// that we pass below first is overhead until then.
+    pub fn settled(&self, deck: &Deck) -> bool {
+        deck.sunk.is_some_and(|s| self.drop > 0.5 * s.drop)
+    }
+
+    /// Metres below where it stands on flat land.
+    pub fn down(&self) -> f32 {
+        self.drop.max(self.low)
+    }
 }
 
 /// Everything raised around an anchor, nearest first.
@@ -171,14 +209,18 @@ pub struct Works {
     pub galleries: Vec<gallery::Gallery>,
     /// Columns that a measured wall stands in for.
     spare: Vec<Vec2>,
+    /// The land below the bridges we drive over.
+    pub hollow: Option<std::rc::Rc<hollow::Hollow>>,
 }
 
 impl Works {
-    /// `route`: the driven path as far as it is known.
-    pub fn plan(sources: &[Source], route: &[Sample]) -> Self {
-        let (lines, mut streets) = lines::gather(sources);
+    /// `route`: the driven path as far as it is known. `sink`: the land may
+    /// lie lower below our own bridges.
+    pub fn plan(sources: &[Source], route: &[Sample], sink: bool) -> Self {
+        let (lines, mut streets, mut rails) = lines::gather(sources);
+        if !sink { rails.clear(); }
         let chains = lines::chains(lines);
-        let raised = lines::raised(&chains, &streets, route);
+        let raised = lines::raised(&chains, &streets, &rails, route);
         let ranks = lines::ranks(&chains, &raised);
         let mut level = vec![];
         for (chain, _) in chains.iter().zip(&raised).filter(|(c, up)| !**up && c.kind == Kind::Road) {
@@ -191,9 +233,15 @@ impl Works {
         decks.truncate(LIMIT);
         let mut works = Self { decks, streets, level, ..Self::default() };
         let owned = works.owned(route);
+        let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
+        lines::widen(&mut works.decks, route, &owned);
         lines::meet(&mut works.decks);
-        ends::columns(&mut works.decks, &works.streets, route, &owned);
+        ends::columns(&mut works.decks, [&works.streets, &rails], route, &owned);
+        // The cells keep their places on the map.
+        let phase = sources.iter().find(|s| !apart([-s.offset; 2], s.bounds, 0.)).map_or(Vec2::ZERO, |s| s.offset);
+        works.hollow = hollow::Hollow::new(&works.decks, [&works.streets, &rails], route, &owned, turn, phase).map(std::rc::Rc::new);
+        if let Some(hollow) = &works.hollow { hollow::open(&mut works.decks, &works.streets, route, hollow); }
         works
     }
 }
@@ -237,10 +285,19 @@ impl Deck {
     fn line(&self) -> Vec<Vec2> {
         self.stations[self.mapped.clone()].iter().map(|s| s.at).collect()
     }
+
+    /// Whether it lies as high as our road although it is a bridge.
+    fn on_our_level(&self) -> bool {
+        self.sunk.is_some_and(|s| s.drop == LEVEL * f32::from(self.rank))
+    }
+
+    fn widest(&self) -> f32 {
+        self.stations.iter().flat_map(|s| s.half).fold(0., f32::max)
+    }
 }
 
-/// What the ground map needs to know: the middles of the decks above our
-/// road, which it leaves out, and of the bridges at its own level.
+/// What the ground map needs to know: the middles of the decks above it,
+/// which it leaves out, and of the bridges at its own level.
 #[derive(Default)]
 pub struct Overhead {
     anchor: (f64, f64),
@@ -255,6 +312,12 @@ impl Overhead {
     pub fn about(&self, anchor: (f64, f64)) -> [Vec<Vec<Vec2>>; 2] {
         let (e, n) = local_position(anchor, self.anchor);
         [&self.lines, &self.level].map(|lines| lines.iter().map(|l| l.iter().map(|&p| p + Vec2::new(e as f32, n as f32)).collect()).collect())
+    }
+
+    /// Whether the map already leaves out the decks the land is sunk below.
+    fn knows(&self, anchor: (f64, f64), decks: &[Deck]) -> bool {
+        let [lines, _] = self.about(anchor);
+        decks.iter().filter(|d| d.sunk.is_some()).all(|d| d.line().windows(2).all(|w| Self::holds(&lines, w[0], w[1])))
     }
 
     /// Whether the road a–b is one of those decks. Two maps draw the same
@@ -274,9 +337,12 @@ pub struct Overpasses {
     pub anchor: (f64, f64),
     /// How each deck stands now, on its way to where it should.
     pub stands: Vec<Stand>,
+    /// [`hollow::Turn::at`] where we are.
+    pub turned: f32,
     /// Bumps with every plan.
     pub revision: u64,
     tiles: Vec<TileId>,
+    sink: bool,
     /// The `Nearby::revision` the galleries were found in.
     details: u64,
     /// Pose plane to metres about the anchor.
@@ -300,6 +366,8 @@ pub struct Look<'a> {
     pub live: bool,
     /// Replay seconds since the last look. None shows the result at once.
     pub dt: Option<f64>,
+    /// Whether the land may lie lower below our own bridges: not on a photo.
+    pub sink: bool,
 }
 
 impl Overpasses {
@@ -322,10 +390,10 @@ impl Overpasses {
     }
 
     pub fn update<'a>(&mut self, look: &Look, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) {
-        let Look { geo, pose, live, dt, .. } = *look;
+        let Look { geo, pose, live, dt, sink, .. } = *look;
         let car = Vec2::new(pose.east as f32, pose.north as f32);
         let away = geo.to_scene(self.anchor.0, self.anchor.1).length();
-        let same = self.basis.is_some() && away < MOVE && self.tiles.iter().copied().eq(plans.clone().map(|p| p.tile));
+        let same = self.basis.is_some() && self.sink == sink && away < MOVE && self.tiles.iter().copied().eq(plans.clone().map(|p| p.tile));
         let anchor = if same { self.anchor } else { geo.car() };
         let Some(basis) = basis(geo, pose, anchor) else { return };
         let moved = self.basis.is_none_or(|old| [[0., 0.], [100., 0.], [0., 100.]].iter().any(|d| {
@@ -338,20 +406,20 @@ impl Overpasses {
         let plan = !same || moved && !live;
         if live || plan { self.basis = Some(basis); }
         if plan {
-            self.anchor = anchor;
+            (self.anchor, self.sink) = (anchor, sink);
             self.tiles = plans.clone().map(|p| p.tile).collect();
             self.revision += 1;
             self.route = self.driven(look);
             let sources: Vec<Source> = plans.clone().map(|plan| {
                 let (e, n) = local_position(anchor, plan.tile.center());
                 let (lo, hi) = tile_bounds(plan.tile);
-                Source { offset: Vec2::new(e as f32, n as f32), bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads }
+                Source { offset: Vec2::new(e as f32, n as f32), bounds: [lo.into(), hi.into()], ways: &plan.bridges, roads: &plan.roads, land: &plan.land }
             }).collect();
-            self.works = Works::plan(&sources, &self.route);
+            self.works = Works::plan(&sources, &self.route, sink);
             if live {
                 // Now that the roads are known, so is where ours goes on.
                 self.look_ahead(pose);
-                self.works = Works::plan(&sources, &self.route);
+                self.works = Works::plan(&sources, &self.route, sink);
             }
         }
         if plan || self.details != details.revision {
@@ -375,15 +443,19 @@ impl Overpasses {
         let meters = pose.meters as f32;
         if plan || read || (meters - self.asked).abs() > 2. {
             let goals = self.works.stands(&self.route, &self.owned, meters);
-            let turned = !plan && goals.iter().zip(&self.goals).any(|(a, b)| a.presence != b.presence);
+            let turned = !plan && goals.iter().zip(&self.goals).zip(&self.works.decks).any(|((a, b), d)| d.sunk.is_none() && a.presence != b.presence);
             if plan || turned {
-                let (up, down): (Vec<_>, Vec<_>) = self.works.decks.iter().zip(&goals).partition(|(_, s)| s.presence > 0.);
+                let (up, down): (Vec<_>, Vec<_>) = self.works.decks.iter().zip(&goals).partition(|(d, s)| s.presence > 0. || d.sunk.is_some());
+                let turned = turned || !self.overhead.knows(self.anchor, &self.works.decks);
                 let lines = up.into_iter().map(|(d, _)| d.line()).collect();
                 let level = self.works.level.iter().cloned().chain(down.into_iter().filter(|(d, _)| d.ours).map(|(d, _)| d.line())).collect();
                 self.overhead = std::rc::Rc::new(Overhead { anchor: self.anchor, lines, level, version: self.overhead.version + u64::from(turned) });
             }
             (self.goals, self.asked) = (goals, meters);
         }
+        // The deck and the land below it go together.
+        self.turned = self.works.hollow.as_ref().map_or(0., |h| h.turn.at(meters));
+        self.goals.iter_mut().zip(&self.works.decks).for_each(|(s, d)| s.sink(d, self.works.hollow.as_deref(), self.turned));
         if plan || dt.is_none() {
             self.stands.clone_from(&self.goals);
             return;
@@ -392,10 +464,11 @@ impl Overpasses {
         for (s, to) in self.stands.iter_mut().zip(&self.goals) {
             let ease = |v: f32, to: f32, by: f32| v + (to - v).clamp(-by, by);
             *s = Stand {
-                presence: ease(s.presence, to.presence, step), drop: ease(s.drop, to.drop, step * LEVEL),
+                presence: ease(s.presence, to.presence, step), drop: ease(s.drop, to.drop, step * LEVEL), low: s.low,
                 ramps: [0, 1].map(|e| ease(s.ramps[e], to.ramps[e], step)), road: to.road,
             };
         }
+        self.stands.iter_mut().zip(&self.works.decks).for_each(|(s, d)| s.sink(d, self.works.hollow.as_deref(), self.turned));
     }
 
     fn galleries<'a>(&self, plans: impl Iterator<Item = &'a Plan> + Clone, details: &Nearby) -> Vec<gallery::Gallery> {
@@ -437,28 +510,31 @@ impl Overpasses {
         })
     }
 
-    /// The mapped decks above our road near the car, as the walls along it
-    /// know them (`barriers.rs`). They go a little past their ends: a map
-    /// draws the span, and the wall that carries it stands at the end of it.
+    /// The mapped decks above our road near the car, and the one below us, as
+    /// the walls along it know them (`barriers.rs`). They go a little past
+    /// their ends: a map draws the span, and the wall that carries it stands
+    /// at the end of it.
     pub fn soffits(&self, pose: &PoseSample) -> Vec<Soffit> {
         const REACH: f32 = 60.;
         const PAST: f32 = 4.;
-        const ASIDE: f32 = 0.5;
+        /// Beside a deck above us and beside our own.
+        const ASIDE: [f32; 2] = [0.5, 2.5];
         let Some(place) = self.basis.as_ref().and_then(Affine2::inverse) else { return vec![] };
         let (car, _) = self.place(pose);
         let mut soffits = vec![];
         for (deck, stand) in self.works.decks.iter().zip(&self.goals).filter(|(_, s)| s.presence > 0.) {
             let stations = &deck.stations[deck.mapped.clone()];
             let last = stations.len().saturating_sub(2);
+            let aside = ASIDE[usize::from(deck.laid)];
             soffits.extend(stations.windows(2).enumerate().filter(|(_, w)| !w[0].solid && w[0].at.distance(car) < REACH).map(|(i, w)| {
                 let along = (w[1].at - w[0].at).normalize_or_zero() * PAST;
                 let (from, to) = (if i == 0 { along } else { Vec2::ZERO }, if i == last { along } else { Vec2::ZERO });
-                let edge = |s: &Station, k: usize, by: Vec2| s.at + by + s.side * (s.half[k] + ASIDE) * if k == 0 { -1. } else { 1. };
+                let edge = |s: &Station, k: usize, by: Vec2| s.at + by + s.side * (s.half[k] + aside) * if k == 0 { -1. } else { 1. };
                 let corners = [edge(&w[0], 0, -from), edge(&w[0], 1, -from), edge(&w[1], 1, to), edge(&w[1], 0, to)];
-                Soffit { corners: corners.map(|p| place.apply([p.x.into(), p.y.into()])).to_vec(), height: w[0].top.min(w[1].top) - mesh::SLAB - stand.drop }
+                Soffit { corners: corners.map(|p| place.apply([p.x.into(), p.y.into()])).to_vec(), height: w[0].top.min(w[1].top) - mesh::SLAB - stand.down() }
             }));
         }
-        soffits.retain(|s| s.height > 3.);
+        soffits.retain(|s| s.height > 3. || s.height < 0.);
         soffits
     }
 

@@ -38,7 +38,7 @@ pub(super) struct Redraw {
     pub painter: land::Painter,
     /// The driven path about the anchor.
     route: Vec<Vec2>,
-    /// The decks above it, and the bridges at its level.
+    /// The decks above the ground, and the bridges at its level.
     overhead: [Vec<Vec<Vec2>>; 2],
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
@@ -207,7 +207,7 @@ impl Redraw {
                 raster::island(self.grid, &mut self.islands, point(&m, ring.centre), ring.radius - ring.half);
             }
         }
-        let cuts = Cuts::under(&mut all, &self.route);
+        let cuts = Cuts::under(&mut all, &self.route, &self.overhead[0]);
         let mut segments = vec![];
         let mut joined = vec![];
         for s in &all {

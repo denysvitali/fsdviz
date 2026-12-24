@@ -14,6 +14,7 @@
 //! Pure and tested natively.
 pub mod roads;
 
+use super::bridges::{hollow::Hollow, Overpasses};
 use super::buildings_mesh::Plan;
 use super::street_map::{self, network::Way, StreetMap, RIM};
 use crate::analysis::geo::GeoFrame;
@@ -472,7 +473,8 @@ impl Hillside {
     }
 }
 
-/// How high the parts of one building tile stand, a byte each.
+/// How high the parts of one building tile stand, a byte each: on a hill, or
+/// on the land sunk below a bridge of ours.
 #[derive(Clone, Default)]
 pub struct Raised {
     fields: u64,
@@ -482,9 +484,27 @@ pub struct Raised {
     /// Metres before and after the field changed.
     parts: Vec<[f32; 2]>,
     eased: f32,
+    hollow: Option<Rc<Hollow>>,
+    turned: f32,
+    sunk: Vec<f32>,
 }
 
 impl Raised {
+    /// Down with the land. True when a height changed.
+    pub fn sink(&mut self, over: &Overpasses, plan: &Plan) -> bool {
+        // A few centimetres a step.
+        let (hollow, turned) = (over.works.hollow.as_ref(), (over.turned * 100.).round() / 100.);
+        if self.hollow.as_ref().map(Rc::as_ptr) == hollow.map(Rc::as_ptr) && (hollow.is_none() || self.sunk.len() == plan.parts.len() && self.turned == turned) { return false; }
+        self.turned = turned;
+        let (e, n) = local_position(over.anchor, plan.tile.center());
+        let by = Vec2::new(e as f32, n as f32);
+        let sunk = hollow.map_or(vec![], |h| carried(plan, |id| -h.stand(plan.points[plan.rings[plan.parts[id as usize].rings.start].clone()].iter().map(|&p| Vec2::from(p) + by), turned)));
+        self.hollow = hollow.cloned();
+        let changed = sunk != self.sunk;
+        self.sunk = sunk;
+        changed
+    }
+
     /// Follows the field. True when a height drawn changed.
     pub fn follow(&mut self, hills: &Hillside, plan: &Plan) -> bool {
         if self.steps == hills.steps && (self.parts.len() == plan.parts.len() || hills.fields == 0) { return false; }
@@ -495,7 +515,7 @@ impl Raised {
             let same = !first && self.land.as_ref().map(Rc::as_ptr) == land.map(Rc::as_ptr);
             let after = if same { self.parts.iter().map(|p| p[1]).collect() } else {
                 let (e, n) = local_position(hills.anchor, plan.tile.center());
-                land.map_or_else(|| vec![0.; plan.parts.len()], |land| stands(land, plan, Vec2::new(e as f32, n as f32)))
+                land.map_or_else(|| vec![0.; plan.parts.len()], |land| carried(plan, |id| land.stand(plan, id, Vec2::new(e as f32, n as f32))))
             };
             // A tile that loads later stands where it belongs at once.
             let late = self.parts.is_empty() && !hills.rising;
@@ -510,22 +530,24 @@ impl Raised {
         self.parts.get(part).map_or(0., |&[from, to]| if self.eased < 1. { from + (to - from) * self.eased } else { to })
     }
 
-    pub fn most(&self) -> f32 {
-        self.parts.iter().map(|p| p[0].max(p[1])).fold(0., f32::max)
+    /// The lowest and the highest.
+    pub fn reach(&self) -> [f32; 2] {
+        [self.sunk.iter().copied().fold(0., f32::min), self.parts.iter().map(|p| p[0].max(p[1])).fold(0., f32::max)]
     }
 
-    /// The last of each part's four bytes for buildings.wgsl.
+    /// The last of each part's four bytes for buildings.wgsl: 14 m below our
+    /// road to `MOST` above it.
     pub fn texels(&self, out: &mut [u8]) {
-        for (i, t) in out.chunks_exact_mut(4).enumerate().take(self.parts.len()) {
-            t[3] = (self.shown(i) / MOST * 255.).round() as u8;
+        for (i, t) in out.chunks_exact_mut(4).enumerate() {
+            t[3] = (105. + 7.5 * (self.shown(i) + self.sunk.get(i).copied().unwrap_or(0.))).round() as u8;
         }
     }
 }
 
-/// Every part's lift, with the tile's centre at `by` metres from the anchor.
-fn stands(land: &Land, plan: &Plan, by: Vec2) -> Vec<f32> {
+/// Every part's height, by `stand` for those on the ground.
+fn carried(plan: &Plan, stand: impl Fn(u32) -> f32) -> Vec<f32> {
     let ground = |p: &super::buildings_mesh::Part| p.min_height < 0.5 || p.canopy();
-    let mut lifts: Vec<f32> = plan.parts.iter().enumerate().map(|(id, p)| if ground(p) { land.stand(plan, id as u32, by) } else { 0. }).collect();
+    let mut lifts: Vec<f32> = plan.parts.iter().enumerate().map(|(id, p)| if ground(p) { stand(id as u32) } else { 0. }).collect();
     // Upper parts ride on whatever carries them.
     for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| !ground(p)) {
         let middle = [0, 1].map(|k| (part.min[k] + part.max[k]) / 2.);
@@ -799,7 +821,7 @@ mod tests {
         let heights = |raised: &Raised| {
             let mut bytes = [0; 16];
             raised.texels(&mut bytes);
-            [3, 7, 11, 15].map(|i| f32::from(bytes[i]) / 255. * MOST)
+            [3, 7, 11, 15].map(|i| (f32::from(bytes[i]) - 105.) / 7.5)
         };
         // They rise with the ground.
         assert_eq!(heights(&raised), [0.; 4]);
@@ -808,7 +830,7 @@ mod tests {
         let [house, tower, front, across] = heights(&raised);
         assert!((house - 8.1).abs() < 0.6 && tower == house, "{house} {tower}");
         assert_eq!((front, across), (0., 0.));
-        assert!((raised.most() - house).abs() < 0.1);
+        assert!((raised.reach()[1] - house).abs() < 0.1);
     }
 
     /// A house on a slope halfway between a low and a high street: which one
@@ -821,7 +843,7 @@ mod tests {
         let stood: Vec<f32> = (0..12).map(|k| {
             let (site, anchor) = built(&frame_at(18. + f64::from(k) * 0.37), &streets, |_, n| 400. + 0.3 * (n + 60.).clamp(0., 40.), north);
             let (e, n) = local_position(anchor, place().center());
-            stands(&site.land, &house, Vec2::new(e as f32, n as f32))[0]
+            carried(&house, |id| site.land.stand(&house, id, Vec2::new(e as f32, n as f32)))[0]
         }).collect();
         assert!(stood.iter().all(|h| (h - stood[0]).abs() < 0.05), "{stood:?}");
     }

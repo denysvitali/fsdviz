@@ -22,6 +22,8 @@ const CHUNKS: usize = 64;
 const SHARES: usize = 4;
 /// Planting takes about half a millisecond a chunk.
 const PER_FRAME: usize = 2;
+/// A mapped barrier this near the edge of our own bridge is its railing.
+const RAILING: f32 = 3.;
 /// A recorded rail replaces mapped barriers this near. The map often puts
 /// one rail a few metres off.
 const SAME: [f32; 2] = [2.5, 5.];
@@ -63,6 +65,9 @@ pub struct Look<'a> {
     pub trunks: &'a [Trunk],
     pub built: &'a Built,
     pub rails: &'a [Vec2],
+    /// Whether one of our own bridges lies within a reach. They have railings,
+    /// and nothing grows through them.
+    pub spanned: &'a dyn Fn(Vec2, f32) -> bool,
 }
 
 #[derive(Default)]
@@ -237,12 +242,12 @@ impl Grove {
                 let model = geo.enu_to_scene(c.id.ancestor(14).center());
                 for p in c.plants.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, p.at);
-                    if covered(at, gap(p)) { p.root.fate = Fate::Cleared; }
+                    if covered(at, gap(p)) || (look.spanned)(at, 0.6 * p.radius) { p.root.fate = Fate::Cleared; }
                     else if let Some(d) = past(at).filter(|_| p.placed) { p.prune(d); }
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, (p.a + p.b) * 0.5);
-                    if covered(at, if p.kind == Fence::GuardRail { -0.4 } else { 0.3 }) || recorded(at, p.kind, look.rails) { p.root.fate = Fate::Cleared; }
+                    if covered(at, if p.kind == Fence::GuardRail { -0.4 } else { 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) { p.root.fate = Fate::Cleared; }
                 }
             }
             // A new chunk is far away, where nothing has grown yet.
@@ -412,7 +417,7 @@ mod tests {
         use crate::analysis::{geo::Registration, pose::{pose_at, poses_at}};
         let pose = pose_at(&log.poses, time).unwrap();
         let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, time), Some(&pose), time).unwrap();
-        let look = Look { log, pose: &pose, time, paused, streets: None, laid: None, trunks: &[], built: &Built::default(), rails: &[] };
+        let look = Look { log, pose: &pose, time, paused, streets: None, laid: None, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false };
         let mut seen = vec![];
         grove.presence = 1.;
         grove.visit(&geo, &look, |_, p, shown| seen.push((p.at, shown)), |_, _, _, _| {});
@@ -499,7 +504,7 @@ mod tests {
             while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &Nearby::default(), false) {}
             let pose = pose_at(&log.poses, 6.).unwrap();
             let geo = Registration::default().at(&log.route, poses_at(&log.poses, &log.route, 6.), Some(&pose), 6.).unwrap();
-            let look = Look { log: &log, pose: &pose, time: 6., paused: true, streets: None, laid, trunks: &[], built: &Built::default(), rails: &[] };
+            let look = Look { log: &log, pose: &pose, time: 6., paused: true, streets: None, laid, trunks: &[], built: &Built::default(), rails: &[], spanned: &|_, _| false };
             let mut seen = vec![];
             grove.presence = 1.;
             grove.visit(&geo, &look, |at, _, shown| if shown > 0. { seen.push(at) }, |_, _, _, _| {});
@@ -535,7 +540,7 @@ mod tests {
         let mut grove = Grove { presence: 1., ..Grove::default() };
         let mut seen = |time, trunks: &[Trunk], laid: bool| {
             let laid = laid.then_some(Seen { course: &course, placement: [1., 0., 0., 0.] });
-            let look = Look { log: &log, pose: &pose, time, paused: false, streets: None, laid, trunks, built: &built, rails: &[] };
+            let look = Look { log: &log, pose: &pose, time, paused: false, streets: None, laid, trunks, built: &built, rails: &[], spanned: &|_, _| false };
             let mut seen = vec![];
             grove.visit(&geo, &look, |at, p, shown| if shown > 0. { seen.push((at, p.radius)) }, |_, _, _, _| {});
             seen

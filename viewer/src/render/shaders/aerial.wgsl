@@ -49,6 +49,11 @@ struct Leaf {
 
 // Above the road floor (y ≤ 0.006 off the bank) and the valley (−0.085).
 const AERIAL_Y: f32 = 0.04;
+// Land below our own bridge starts lower, just under the paint on our lanes
+// (paint.rs), which run over its rim.
+const BED: f32 = 0.005;
+// Down to here the flat ground shows (fs_aerial, with a little overlap).
+const RIM: f32 = 0.028;
 
 struct AerialOut {
     @builtin(position) clip: vec4f,
@@ -65,15 +70,18 @@ fn leaf_map(leaf: Leaf) -> vec4f {
     return vec4f(down.y, -down.x, -east.y, east.x) * (leaf.uv.zzww - leaf.uv.xxyy) / det;
 }
 
-// The ground's normal, and whether it rises here: no lane guess runs up a
-// bank. The flat ground keeps both.
+// The ground's normal, and whether it rises or sinks here: no lane guess runs
+// up a bank or down into a valley. The flat ground keeps both.
 var<private> upward: vec3f = vec3f(0., 1., 0.);
 var<private> hill: f32 = 0.;
+// Below our own bridge nothing counts that the car saw from up there.
+var<private> sunk: bool = false;
 // Metres past the kerb the map drew, once `aerial_colour` ran.
 var<private> past_kerb: f32 = 4.;
 
-// Where the ground is raised it is drawn again on top, as a mesh. The flat
-// quads write no depth, so whatever it leaves out looks as before.
+// Where the ground is raised or sunk it is drawn as a mesh of its own. The flat
+// quads write no depth, so whatever the mesh leaves out looks as before. They
+// end where the land is sunk below our own bridge.
 struct RaisedOut {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
@@ -82,6 +90,8 @@ struct RaisedOut {
     @location(3) @interpolate(flat) map: vec4f,
     @location(4) normal: vec3f,
 }
+
+const FLAT: f32 = 0.02;
 
 // `CELLS`² squares per leaf, six vertices each (aerial_gpu.rs). A leaf uses
 // the first `masked.y`² of them.
@@ -97,14 +107,14 @@ fn vs_raised(@builtin(vertex_index) i: u32) -> RaisedOut {
     var out: RaisedOut;
     let corner = leaf.north.xy + east * f32(square.x) + south * f32(square.y);
     let rise = vec4f(lift_at(corner), lift_at(corner + east), lift_at(corner + south), lift_at(corner + east + south));
-    if (all(rise < vec4f(0.02))) {
+    let t = vec2f(square + order[i % 6u]) / f32(side);
+    let p = leaf.north.xy + (leaf.north.zw - leaf.north.xy) * t.x + (leaf.south.zw - leaf.north.xy) * t.y;
+    if (all(abs(rise) < vec4f(FLAT))) {
         out.clip = vec4f(2., 2., 2., 1.);
         return out;
     }
-    let t = vec2f(square + order[i % 6u]) / f32(side);
-    let p = leaf.north.xy + (leaf.north.zw - leaf.north.xy) * t.x + (leaf.south.zw - leaf.north.xy) * t.y;
     let grade = vec2f(lift_at(p + vec2f(1., 0.)) - lift_at(p - vec2f(1., 0.)), lift_at(p + vec2f(0., 1.)) - lift_at(p - vec2f(0., 1.)));
-    out.world = vec3f(p.x, AERIAL_Y + lift_at(p), p.y);
+    out.world = vec3f(p.x, select(AERIAL_Y, BED, any(rise <= vec4f(-FLAT))) + lift_at(p), p.y);
     out.clip = frame.view_proj * vec4f(out.world, 1.);
     out.normal = vec3f(-0.5 * grade.x, 1., -0.5 * grade.y);
     out.uv = mix(leaf.uv.xy, leaf.uv.zw, t);
@@ -113,11 +123,38 @@ fn vs_raised(@builtin(vertex_index) i: u32) -> RaisedOut {
     return out;
 }
 
+// What is left of the flat ground hides the land below it: the same squares
+// without a colour, just under the quads.
+@vertex
+fn vs_lid(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let leaf = leaves[i / (6u * 128u * 128u)];
+    let side = u32(leaf.masked.y);
+    let cell = i / 6u % (128u * 128u);
+    var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
+    let square = vec2u(cell % side, cell / side);
+    let east = (leaf.north.zw - leaf.north.xy) / f32(side);
+    let south = (leaf.south.zw - leaf.north.xy) / f32(side);
+    let corner = leaf.north.xy + east * f32(square.x) + south * f32(square.y);
+    let depth = vec4f(sunk_at(corner), sunk_at(corner + east), sunk_at(corner + south), sunk_at(corner + east + south));
+    let at = vec2f(order[i % 6u]);
+    let p = corner + east * at.x + south * at.y;
+    return select(vec4f(2., 2., 2., 1.), frame.view_proj * vec4f(p.x, -0.06, p.y, 1.), all(depth < vec4f(FLAT)));
+}
+
+@fragment
+fn fs_lid() -> @location(0) vec4f {
+    return vec4f(0.);
+}
+
 @fragment
 fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     upward = normalize(in.normal);
-    hill = smoothstep(0.3, 0.8, in.world.y - AERIAL_Y);
+    let low = in.world.y < BED + 0.005;
+    // The rim looks like the flat ground it meets.
+    sunk = low && sunk_at(in.world.xz) > RIM;
+    hill = select(smoothstep(0.3, 0.8, in.world.y - AERIAL_Y), smoothstep(0.05, 0.4, BED - in.world.y), low);
     let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map));
+    if (low) { return colour; }
     // The mesh is coarser than a kerb: our road and its paint stay flat, also
     // where a bank reaches over it. Higher up a hole would show what is under
     // the hill. A road that climbs away from ours hardly tilts.
@@ -404,7 +441,7 @@ fn laid_walk(at: vec2f) -> vec2f {
 
 fn observed(world: vec2f) -> vec4f {
     let t = aerial.lanes;
-    if (dot(t.xy, t.xy) < 0.5) {
+    if (sunk || dot(t.xy, t.xy) < 0.5) {
         return vec4f(0.0);
     }
     let at = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w);
@@ -455,7 +492,7 @@ fn measured_edge(world: vec2f) -> Side {
     for (var i = 0u; i < 2u; i++) {
         let u = aerial.kerbs[2u * i];
         let v = aerial.kerbs[2u * i + 1u];
-        if (u.w <= 0.) { continue; }
+        if (sunk || u.w <= 0.) { continue; }
         let xy = vec2f(dot(p, u.xyz), dot(p, v.xyz));
         if (any(abs(xy - 0.5) > vec2f(0.495))) { continue; }
         let uv = vec2f(xy.x, (xy.y + f32(i)) * 0.5);
@@ -477,7 +514,7 @@ fn measured_edge(world: vec2f) -> Side {
 fn marked_road(world: vec2f, scan: Side) -> f32 {
     let u = aerial.markings[0];
     let v = aerial.markings[1];
-    if (u.w <= 0.) { return 4.; }
+    if (sunk || u.w <= 0.) { return 4.; }
     let p = vec3f(world, 1.);
     let uv = vec2f(dot(u.xyz, p), dot(v.xyz, p));
     if (any(abs(uv - 0.5) > vec2f(0.49))) { return 4.; }
@@ -634,6 +671,7 @@ fn flags(world: vec2f, pixel: f32, past: f32) -> vec3f {
 
 @fragment
 fn fs_aerial(in: AerialOut) -> @location(0) vec4f {
+    if (sunk_at(in.world.xz) > 0.03) { discard; }
     return aerial_colour(in);
 }
 

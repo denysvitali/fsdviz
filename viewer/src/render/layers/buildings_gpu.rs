@@ -55,10 +55,10 @@ impl Bounds {
     }
 
     /// `pad`: how far its walls may stand off the mesh, metres.
-    /// `rise`: how much higher they may stand.
-    fn visible(&self, planes: &[Vec4; 6], pad: f32, rise: f32) -> bool {
+    /// `rise`: how much lower and higher they may stand.
+    fn visible(&self, planes: &[Vec4; 6], pad: f32, rise: [f32; 2]) -> bool {
         let half = self.half + Vec3::new(pad, pad, 0.);
-        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(half) + p.z.max(0.) * rise >= 0.)
+        planes.iter().all(|p| p.dot(self.centre.extend(1.)) + p.truncate().abs().dot(half) + (p.z * rise[0]).max(p.z * rise[1]) >= 0.)
     }
 
     /// Whether a–b passes within `reach` of the box.
@@ -85,7 +85,7 @@ fn mesh_can_miss_the_camera_and_still_cast_a_shadow() {
         Vertex { position: [2., 0., 0.], ..Default::default() },
         Vertex { position: [5., 2., 3.], ..Default::default() },
     ]);
-    let sees = |offset| mesh.visible(&super::meadow::frustum(Mat4::from_translation(offset)), 0., 0.);
+    let sees = |offset| mesh.visible(&super::meadow::frustum(Mat4::from_translation(offset)), 0., [0.; 2]);
     assert!(!sees(Vec3::ZERO));
     assert!(sees(Vec3::new(-3., 0., 0.)));
     // Just the far corner of the roof or the sunken footing.
@@ -104,7 +104,7 @@ struct Tile {
     shifted: bool,
     fading: bool,
     /// The highest a part stands above the road, metres.
-    rise: f32,
+    rise: [f32; 2],
     /// Centre of the car in the scene.
     car: Vec3,
     uniform: wgpu::Buffer,
@@ -241,7 +241,7 @@ impl BuildingsPainter {
         let texture = self.kit.field_texture(ROW, rows, wgpu::TextureFormat::Rgba8Unorm, &STANDING.repeat((ROW * rows) as usize));
         let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
         let group = self.group(&uniform, &texture);
-        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, fading: false, rise: 0., car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
+        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, fading: false, rise: [0.; 2], car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
     }
 
     pub fn remove_tile(&mut self, id: TileId) {
@@ -256,7 +256,7 @@ impl BuildingsPainter {
         let mut bytes = vec![0u8; (size.width * size.height * 4) as usize];
         fit.texels(&mut bytes);
         raised.texels(&mut bytes);
-        t.rise = raised.most();
+        t.rise = raised.reach();
         self.kit.write_mask(&t.parts, &bytes);
     }
 
@@ -322,7 +322,7 @@ impl Painter for BuildingsPainter {
             for c in &mut tile.chunks {
                 c.visible = c.bounds.visible(&eye, pad, tile.rise);
                 c.casts = self.shadows && c.bounds.visible(&sun, pad, tile.rise);
-                c.open = c.visible && (tile.fading || c.bounds.crossed(from, to, 2.5 + pad.max(tile.rise)));
+                c.open = c.visible && (tile.fading || c.bounds.crossed(from, to, 2.5 + pad.max(tile.rise[1]).max(-tile.rise[0])));
             }
         }
     }
@@ -338,6 +338,10 @@ impl Painter for BuildingsPainter {
             }
             self.bridges.draw(pass, true);
         }
+    }
+
+    fn opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.visible { self.bridges.lanes(pass); }
     }
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {

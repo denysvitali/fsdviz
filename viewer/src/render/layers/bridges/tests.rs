@@ -2,21 +2,21 @@ use super::ride::along;
 use super::*;
 use crate::scenery::details::Class;
 
-const BOX: [Vec2; 2] = [Vec2::splat(-800.), Vec2::splat(800.)];
+pub const BOX: [Vec2; 2] = [Vec2::splat(-800.), Vec2::splat(800.)];
 
-fn way(line: &[[f32; 2]], half: f32) -> Way {
+pub fn way(line: &[[f32; 2]], half: f32) -> Way {
     Way { line: line.iter().map(|&p| p.into()).collect(), half, layer: 1, kind: Kind::Road, oneway: false }
 }
 
-fn road(line: &[[f32; 2]]) -> Road {
+pub fn road(line: &[[f32; 2]]) -> Road {
     Road { line: line.to_vec(), class: Class::Residential, width: 7., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
 }
 
 fn plan(ways: &[Way], roads: &[Road], route: &[Sample]) -> Works {
-    Works::plan(&[Source { offset: Vec2::ZERO, bounds: BOX, ways, roads }], route)
+    Works::plan(&[Source { offset: Vec2::ZERO, bounds: BOX, ways, roads, land: &Areas::default() }], route, false)
 }
 
-fn drive(path: &[[f32; 2]]) -> Vec<Sample> {
+pub fn drive(path: &[[f32; 2]]) -> Vec<Sample> {
     along(&path.iter().map(|&p| p.into()).collect::<Vec<_>>(), 0.)
 }
 
@@ -26,7 +26,7 @@ fn stands(works: &Works, route: &[Sample], meters: f32) -> Vec<(f32, f32)> {
 }
 
 /// Our road, northwards.
-const NORTH: [[f32; 2]; 2] = [[0., -200.], [0., 200.]];
+pub const NORTH: [[f32; 2]; 2] = [[0., -200.], [0., 200.]];
 
 #[test]
 fn a_deck_follows_its_mapped_curve_at_any_angle() {
@@ -206,9 +206,9 @@ fn tiles_repeat_a_way_in_their_buffer_but_it_is_drawn_once() {
     let ways = [way(&line, 4.)];
     let below = [road(&[[20., -90.], [20., 90.]])];
     let works = Works::plan(&[
-        Source { offset: Vec2::ZERO, bounds: half([-800., 0.]), ways: &ways, roads: &below },
-        Source { offset: Vec2::ZERO, bounds: half([0., 800.]), ways: &ways, roads: &below },
-    ], &[]);
+        Source { offset: Vec2::ZERO, bounds: half([-800., 0.]), ways: &ways, roads: &below, land: &Areas::default() },
+        Source { offset: Vec2::ZERO, bounds: half([0., 800.]), ways: &ways, roads: &below, land: &Areas::default() },
+    ], &[], false);
     assert_eq!(works.decks.len(), 1);
     assert!((length(&works.decks[0].line()) - 120.).abs() < 0.1);
 }

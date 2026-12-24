@@ -50,15 +50,15 @@ struct GroundTile {
 impl GroundTile {
     // Only reject when all corners lie outside the same plane. Leave
     // clearance for AERIAL_Y (4 cm) and floating-point roundoff.
-    fn in_view(corners: &[[f32; 2]; 4], rise: f32, planes: &[glam::Vec4; 6]) -> bool {
-        planes.iter().all(|p| corners.iter().any(|[x, z]| p.x * x + p.y.max(0.) * rise + p.z * z + p.w >= -0.05))
+    fn in_view(corners: &[[f32; 2]; 4], [low, high]: [f32; 2], planes: &[glam::Vec4; 6]) -> bool {
+        planes.iter().all(|p| corners.iter().any(|[x, z]| p.x * x + (p.y * low).max(p.y * high) + p.z * z + p.w >= -0.05))
     }
 }
 
 #[test]
 fn ground_culling_retains_tiles_crossing_the_view_and_its_margin() {
     let planes = super::meadow::frustum(glam::Mat4::IDENTITY);
-    let visible = |x, z| GroundTile::in_view(&[[x, z], [x + 4., z], [x + 4., z + 4.], [x, z + 4.]], 0., &planes);
+    let visible = |x, z| GroundTile::in_view(&[[x, z], [x + 4., z], [x + 4., z + 4.], [x, z + 4.]], [0.; 2], &planes);
     assert!(visible(-2., -2.));
     assert!(visible(1.04, 0.));
     assert!(!visible(1.1, 0.));
@@ -79,10 +79,11 @@ struct RoofTile {
     group: wgpu::BindGroup,
 }
 
-/// Most squares along a leaf's raised mesh (`vs_raised` in aerial.wgsl), and
-/// about how wide one is, metres: the grain of the field.
+/// Most squares along a leaf's own mesh (`vs_raised` in aerial.wgsl), and
+/// about how wide one is, metres: the grain of the field, on a hill and where
+/// the land is sunk below our bridge.
 const SQUARES: u32 = 128;
-const SQUARE: f32 = 1.6;
+const SQUARE: [f32; 2] = [1.6, 3.];
 /// The length of `leaves` in aerial.wgsl.
 const SLOTS: usize = 112;
 const _: () = assert!(MAX_LEAVES <= SLOTS);
@@ -143,8 +144,10 @@ struct AerialPainter {
     photo_layout: wgpu::BindGroupLayout,
     shared: wgpu::BindGroup,
     pipeline: wgpu::RenderPipeline,
-    /// Built for the first hill.
-    raised: Option<wgpu::RenderPipeline>,
+    /// Built for the first hill: the mesh, and what is left of the flat
+    /// ground above sunken land.
+    raised: Option<[wgpu::RenderPipeline; 2]>,
+    sunk: bool,
     credit_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -231,6 +234,7 @@ impl AerialPainter {
             photo_layout,
             pipeline,
             raised: None,
+            sunk: false,
             credit_pipeline,
             sampler,
             lanes: asphalt.clone(),
@@ -260,17 +264,17 @@ impl AerialPainter {
 
     fn raise(&mut self) {
         if self.raised.is_some() { return; }
-        self.raised = Some(self.kit.pipeline_with(&Pipe {
-            label: "raised ground",
+        self.raised = Some([("raised ground", "vs_raised", "fs_raised"), ("lid", "vs_lid", "fs_lid")].map(|(label, vs, fs)| self.kit.pipeline_with(&Pipe {
+            label,
             module: &self.module,
-            vs: "vs_raised",
-            fs: "fs_raised",
+            vs,
+            fs,
             buffers: &[],
             layout: &self.layout,
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
             cull: None,
             depth_write: true,
-        }, &self.photo_layout));
+        }, &self.photo_layout)));
     }
 
     /// Tiles into the roof photo: no depth, no blending, its own format.
@@ -388,7 +392,8 @@ impl Painter for AerialPainter {
         if self.draws.is_empty() { return; }
         let planes = super::meadow::frustum(glam::Mat4::from_cols_array_2d(&frame.view_proj));
         for tile in &mut self.draws {
-            tile.visible = GroundTile::in_view(&tile.corners, if tile.squares > 0 { super::hillside::MOST } else { 0. }, &planes);
+            let reach = if tile.squares > 0 { [-super::bridges::hollow::MOST, super::hillside::MOST] } else { [0.; 2] };
+            tile.visible = GroundTile::in_view(&tile.corners, reach, &planes);
         }
     }
 
@@ -397,8 +402,18 @@ impl Painter for AerialPainter {
         if self.draws.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(1, &self.shared, &[]);
+        let own = self.raised.as_ref().filter(|_| self.draws.iter().any(|t| t.squares > 0));
+        // The flat ground covers what it hides of the land sunk below it.
+        for pipeline in own.into_iter().flat_map(|[mesh, lid]| [Some(mesh), Some(lid).filter(|_| self.sunk)]).flatten() {
+            pass.set_pipeline(pipeline);
+            for (i, t) in self.draws.iter().enumerate().filter(|(_, t)| t.visible && t.squares > 0) {
+                let first = i as u32 * 6 * SQUARES * SQUARES;
+                pass.set_bind_group(2, &t.group, &[]);
+                pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
+            }
+        }
+        pass.set_pipeline(&self.pipeline);
         let mut first = 0;
         // Neighbours without a photo of their own share one.
         for run in self.draws.chunk_by(|a, b| a.group == b.group) {
@@ -408,13 +423,6 @@ impl Painter for AerialPainter {
                 pass.draw(first..end, 0..1);
             }
             first = end;
-        }
-        let Some(raised) = self.raised.as_ref().filter(|_| self.draws.iter().any(|t| t.squares > 0)) else { return };
-        pass.set_pipeline(raised);
-        for (i, t) in self.draws.iter().enumerate().filter(|(_, t)| t.visible && t.squares > 0) {
-            let first = i as u32 * 6 * SQUARES * SQUARES;
-            pass.set_bind_group(2, &t.group, &[]);
-            pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
         }
     }
 
@@ -869,6 +877,7 @@ impl SceneLayer for Aerial {
             .and_then(|s| super::street_map::seen::handover(s.outline.as_ref()?, s.placement, &path)));
         let reach_past_kerb = if street.is_some() || settled { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
         let hills = (r.lift.placement[0][3] > 0.).then(|| geo.enu_to_scene(r.hillside.anchor).inverse());
+        let sunk = r.lift.hollow[0][3] > 0.;
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
             let covered = imagery.then(|| self.cover(leaf)).flatten();
@@ -902,9 +911,12 @@ impl SceneLayer for Aerial {
                 aligned.add(&corners, uv, luma.clone());
                 if measure { photos.add(&project(&raw), uv, luma); }
             }
+            let squares = |wide: f32| ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / wide) as u32).clamp(8, SQUARES);
             let squares = match &hills {
-                Some(inv) if r.hillside.raises(inv, &corners) => ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / SQUARE) as u32).clamp(8, SQUARES),
-                _ => 0,
+                Some(inv) if r.hillside.raises(inv, &corners) => squares(SQUARE[0]),
+                _ if r.lift.sinks(&corners) => squares(SQUARE[1]),
+                // One lid for all of it.
+                _ => u32::from(sunk),
             };
             leaves.push(Leaf { corners, uv, masked: [f32::from(masked), squares as f32, 0., 0.] });
             // A missing image has a grey stand-in for the vector ground.
@@ -1061,6 +1073,7 @@ impl SceneLayer for Aerial {
             self.layout_credit(r, &mut p);
         }
         if groups.iter().any(|t| t.squares > 0) { p.raise(); }
+        p.sunk = sunk;
         r.draped = !groups.is_empty();
         if p.draws.len() == groups.len() && show_credit == p.show_credit
             && (uniform, &leaves, &keys) == (self.written.0, &self.written.1, &self.written.2)

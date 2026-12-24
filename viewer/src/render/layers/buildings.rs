@@ -468,6 +468,7 @@ impl RealBuildings {
             r.street_map.clear();
         }
         r.scenery_haze.report(Source::Buildings, 0.0);
+        r.lift.hollow = Default::default();
         if let Some(p) = &self.painter {
             let mut p = p.borrow_mut();
             if p.visible {
@@ -680,7 +681,7 @@ impl SceneLayer for RealBuildings {
         r.scenery.settle(&f.log.route, &pose, f.time, estimate);
         // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
-        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt }, self.tiles.iter().filter_map(|t| match &t.data {
+        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt, sink: r.display_mode == DisplayMode::Map }, self.tiles.iter().filter_map(|t| match &t.data {
             Data::Planned(plan) => Some(&**plan),
             _ => None,
         }), &r.scenery.details);
@@ -740,6 +741,7 @@ impl SceneLayer for RealBuildings {
 
         // Placement: tile metres → scene, and pose plane → tile metres.
         let fade = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
+        r.lift.sink(&r.gpu.queue, &self.overpasses, &geo, crate::analysis::terrain::smoothstep(fade.into(), 0.2, 0.4) as f32);
         let car = [pose.east, pose.north];
         // Live, traffic and the plan of the moment count too. A recording
         // knows the route itself.
@@ -813,7 +815,7 @@ impl SceneLayer for RealBuildings {
         for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
             t.fit.ease(dt);
             let Data::Planned(plan) = &t.data else { continue };
-            if t.raised.follow(&r.hillside, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
+            if t.raised.follow(&r.hillside, plan) | t.raised.sink(&self.overpasses, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
         }
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });

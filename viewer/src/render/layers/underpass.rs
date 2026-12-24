@@ -1,8 +1,9 @@
-//! Our road may itself be a bridge. The scene's ground follows the drive,
-//! so a surface road passing under that deck must not join it there.
-//! (Or over our tunnel.) Service roads are hidden whole: the ends a cut
-//! leaves lead nowhere. Larger roads keep a gap, to show what's below.
-use super::bridges::ALONGSIDE;
+//! Our road may itself be a bridge or a tunnel. The scene's ground follows
+//! the drive, so a surface road that passes under that deck or over the tunnel
+//! must not join it there, unless the land below is sunk (bridges/hollow.rs).
+//! Service roads are hidden whole: the ends a cut leaves lead nowhere. Larger
+//! roads keep a gap, to show what's below.
+use super::bridges::{Overhead, ALONGSIDE};
 use super::street_map::raster::Segment;
 use crate::scenery::details::Class;
 use glam::Vec2;
@@ -101,14 +102,15 @@ pub struct Cuts(Vec<(Vec2, f32)>);
 
 impl Cuts {
     /// Removes the service roads passing under from `roads`, and finds
-    /// where to cut the others. `roads` and `route` share a frame.
-    pub fn under(roads: &mut Vec<Segment>, route: &[Vec2]) -> Self {
+    /// where to cut the others, but for the decks `above` the ground. All
+    /// share a frame.
+    pub fn under(roads: &mut Vec<Segment>, route: &[Vec2], above: &[Vec<Vec2>]) -> Self {
         let mut cuts = Self::default();
         let mut hidden = vec![false; roads.len()];
         // A mapped line's segments are adjacent: chain them back into decks.
         for deck in roads.chunk_by(|a, b| a.structure && b.structure && a.b == b.a).filter(|d| d[0].structure) {
             let (line, half) = (points(deck), deck[0].half);
-            if !drives(route, &line, half, roads) {
+            if deck.iter().any(|s| Overhead::holds(above, s.a, s.b)) || !drives(route, &line, half, roads) {
                 continue;
             }
             let mut at = 0;
@@ -290,7 +292,7 @@ mod tests {
         let joining = road([-50., 60.], [-20., 60.], false);
         let mut roads = bridge();
         roads.extend([under, near_end, abutment, joining]);
-        let cuts = Cuts::under(&mut roads, &ROUTE);
+        let cuts = Cuts::under(&mut roads, &ROUTE, &[]);
         assert_eq!(parts(&cuts, &under), [[-50., -25.], [25., 50.]]);
         assert_eq!(parts(&cuts, &near_end), [[-50., -8.], [8., 50.]]);
         assert_eq!(parts(&cuts, &abutment), [[-50., 50.]]);
@@ -306,12 +308,12 @@ mod tests {
         // Our street runs under the viaduct, closer to the route than it is.
         let mut roads = bridge();
         roads.extend([road([2., -100.], [2., 150.], false), cross]);
-        assert_eq!(parts(&Cuts::under(&mut roads, &ROUTE), &cross), [[-50., 50.]]);
+        assert_eq!(parts(&Cuts::under(&mut roads, &ROUTE, &[]), &cross), [[-50., 50.]]);
         // And one we never come near.
         let mut roads = bridge();
         roads.push(cross);
         let route = ROUTE.map(|p| p + Vec2::X * 30.);
-        assert_eq!(parts(&Cuts::under(&mut roads, &route), &cross), [[-50., 50.]]);
+        assert_eq!(parts(&Cuts::under(&mut roads, &route, &[]), &cross), [[-50., 50.]]);
     }
 
     #[test]
@@ -322,14 +324,14 @@ mod tests {
         let mut roads = bridge();
         roads.extend(driveway);
         roads.push(yard);
-        let cuts = Cuts::under(&mut roads, &ROUTE);
+        let cuts = Cuts::under(&mut roads, &ROUTE, &[]);
         assert_eq!(roads.iter().filter(|r| r.class == Class::Service).map(|r| r.a).collect::<Vec<_>>(), [yard.a]);
         assert_eq!(parts(&cuts, &yard), [[20., 60.]]);
         // The same driveway stays, cut, when we drive along it later.
         let mut roads = bridge();
         roads.extend(driveway);
         let route = [ROUTE[0], ROUTE[1], Vec2::new(50., 150.), Vec2::new(50., 40.), Vec2::new(10., 40.)];
-        let cuts = Cuts::under(&mut roads, &route);
+        let cuts = Cuts::under(&mut roads, &route, &[]);
         assert_eq!(roads.len(), 4);
         assert_eq!(parts(&cuts, &driveway[1]), [[-50., -25.], [25., 50.]]);
     }

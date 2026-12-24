@@ -240,7 +240,7 @@ fn vs_contact(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @locatio
     var out: Contact;
     out.uv = uv;
     let ground = place.xy + uv * (place.w * 1.12 + 0.25);
-    out.world = vec3f(ground.x, 0.03 + 1.02 * lift_at(ground), ground.y);
+    out.world = vec3f(ground.x, 0.03 + clear_of(lift_at(ground)), ground.y);
     out.strength = 0.46 * look.w * smoothstep(5.0, 9.0, look.z);
     out.clip = frame.view_proj * vec4f(out.world, 1.0);
     return out;
