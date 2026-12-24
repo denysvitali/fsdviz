@@ -168,7 +168,7 @@ mod gpu {
 
     impl RibbonPainter {
         fn new(kit: Kit) -> RibbonPainter {
-            let module = kit.module("ribbon", include_str!("../shaders/paint.wgsl"));
+            let module = kit.paint_module();
             let layout = kit.layout("ribbon", &[(8, Binding::Uniform)]);
             let pipeline = Self::build(&kit, &module, &layout);
             let uniform = kit.uniform("ribbon", &FlatUniform::default());

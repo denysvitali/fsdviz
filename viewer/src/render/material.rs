@@ -72,7 +72,7 @@ pub enum Alpha {
     Batched,
 }
 
-/// Lamp guides in local model metres. Matches `Lamp` in scene.wgsl.
+/// Lamp guides in local model metres. Matches `Lamp` in model.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct Lamp {
@@ -412,7 +412,7 @@ impl MaterialParams {
     }
 }
 
-/// `Material` in shaders/scene.wgsl (group 1, binding 0).
+/// `Material` in shaders/model.wgsl (group 1, binding 0).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct MaterialUniform {

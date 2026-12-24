@@ -10,7 +10,7 @@
 //   - `extras.role` (viewer/src/render/material.rs): "shell" materials carry a
 //     mask as their second texture, R paint, G glass, B lamp. Paint is white in
 //     the base texture; the lens colour there says what a lamp is for
-//     (`shell_light` in viewer/src/render/shaders/scene.wgsl).
+//     (`shell_light` in viewer/src/render/shaders/model.wgsl).
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { MeshoptSimplifier } from "meshoptimizer";

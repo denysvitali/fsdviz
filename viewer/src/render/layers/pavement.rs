@@ -28,7 +28,7 @@ pub struct Road {
 
 impl Paved {
     pub fn new(kit: &Kit) -> Self {
-        let texture = kit.field_texture(WIDTH as u32, HEIGHT as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 4 * COUNT]);
+        let texture = kit.field_texture(WIDTH as u32, HEIGHT as u32, wgpu::TextureFormat::Rgba8Unorm, None);
         Self {
             adopted: None,
             outline: Outline::default(),
@@ -44,7 +44,7 @@ impl Paved {
     pub fn lay(&mut self, kit: &Kit, laid: &Laid, pose: &PoseSample, idle: bool, paused: bool) -> Option<([f32; 4], bool)> {
         let road = self.laid.get_or_insert_with(|| {
             let course = Rc::new(Course::default());
-            let texture = kit.field_texture(course::SIZE as u32, course::SIZE as u32, wgpu::TextureFormat::Rgba8Unorm, &course.texels);
+            let texture = kit.field_texture(course::SIZE as u32, course::SIZE as u32, wgpu::TextureFormat::Rgba8Unorm, None);
             Road { course, view: texture.create_view(&Default::default()), texture }
         });
         let course = Rc::make_mut(&mut road.course);

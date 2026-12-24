@@ -585,10 +585,8 @@ mod gpu {
 
         /// The map of observed ground. The texture stays the same one.
         pub fn seen_map(&mut self, kit: &Kit) -> wgpu::TextureView {
-            let blank = || Arc::from(vec![0; SEEN * SEEN]);
             let (texture, held) = self.seen.get_or_insert_with(|| {
-                let blank = blank();
-                (kit.mask_texture(SEEN as u32, SEEN as u32, &blank), blank)
+                (kit.field_texture(SEEN as u32, SEEN as u32, wgpu::TextureFormat::R8Unorm, None), Arc::default())
             });
             if self.trace.seen.len() == SEEN * SEEN && !Arc::ptr_eq(held, &self.trace.seen) {
                 *held = self.trace.seen.clone();

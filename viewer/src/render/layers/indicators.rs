@@ -187,7 +187,7 @@ mod tests {
                 assert!(near(Lamp::REFLECTOR, &|x, y, z| {
                     (0.15..0.23).contains(&x) && y > 1.11 && z > 1.4
                 }), "{name} high stop lamp {side}");
-                // The 3's stop lamp glows on the rear glass just above it (scene.wgsl).
+                // The 3's stop lamp glows on the rear glass just above it (model.wgsl).
                 assert_eq!(near(Lamp::WINDOW, &|x, y, z| {
                     x < 0.19 && (y - 1.148).abs() < 0.02 && z > 1.7
                 }), !model_y, "{name} rear glass {side}");

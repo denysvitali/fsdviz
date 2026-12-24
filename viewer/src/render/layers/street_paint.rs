@@ -64,8 +64,7 @@ struct Paint {
 }
 
 impl Paint {
-    fn new(r: &Renderer, lanes: wgpu::TextureView, scanned: wgpu::TextureView) -> Self {
-        let kit = Kit::new(r);
+    fn new(kit: Kit, lanes: wgpu::TextureView, scanned: wgpu::TextureView) -> Self {
         let module = kit.module("street paint", include_str!("../shaders/street_paint.wgsl"));
         let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (11, Binding::Texture)]);
         let pipeline = kit.pipeline(&Pipe {
@@ -164,31 +163,28 @@ impl SceneLayer for StreetPaint {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
-        // The AP pane builds its pipeline while hidden, not on a switch in Drive.
-        #[cfg(feature = "native")]
-        if self.painter.is_none() {
-            let p = Rc::new(RefCell::new(Paint::new(r, Kit::new(r).solid([0; 4]), self.parking.borrow_mut().seen_map(&Kit::new(r)))));
-            r.add_painter(p.clone());
-            self.painter = Some(p);
-        }
-        // The buildings layer clears the networks whenever the map is off.
-        let on = r.display_mode.uses_map() && !f.layers.has(Toggle::SignalsOnly) && !r.scenery.snap().preparing();
-        let geo = f.pose.filter(|p| on && p.heading.is_finite()).and_then(|p| r.scenery.geo(&f.log.route, f.poses, Some(&p), f.time));
-        let seen = r.pavement.as_ref().map(|p| (p.lanes.clone(), p.placement));
-        let (Some(geo), Some((lanes, placement))) = (geo.filter(|g| g.presence > 0.), seen) else {
-            if let Some(p) = &self.painter {
-                if std::mem::take(&mut p.borrow_mut().shown) { r.request_redraw(); }
-            }
-            return;
-        };
+        // Compile with the ground before the first draw, even while waiting
+        // for a map fix. The AP pane must also be ready if the map is off.
+        let on = r.display_mode.uses_map() && !f.layers.has(Toggle::SignalsOnly);
         if self.painter.as_ref().is_some_and(|p| p.borrow().kit.target != r.target()) {
             r.remove_painter(&self.painter.take().expect("checked"));
         }
-        let painter = self.painter.get_or_insert_with(|| {
-            let p = Rc::new(RefCell::new(Paint::new(r, lanes.clone(), self.parking.borrow_mut().seen_map(&Kit::new(r)))));
+        if self.painter.is_none() && (cfg!(feature = "native") || on) {
+            let kit = Kit::new(r);
+            let lanes = r.pavement.as_ref().map_or_else(|| kit.solid([0; 4]), |p| p.lanes.clone());
+            let scanned = self.parking.borrow_mut().seen_map(&kit);
+            let p = Rc::new(RefCell::new(Paint::new(kit, lanes, scanned)));
             r.add_painter(p.clone());
-            p
-        }).clone();
+            self.painter = Some(p);
+        }
+        let Some(painter) = &self.painter else { return };
+        let on = on && !r.scenery.snap().preparing();
+        let geo = f.pose.filter(|p| on && p.heading.is_finite()).and_then(|p| r.scenery.geo(&f.log.route, f.poses, Some(&p), f.time));
+        let seen = r.pavement.as_ref().map(|p| (p.lanes.clone(), p.placement));
+        let (Some(geo), Some((lanes, placement))) = (geo.filter(|g| g.presence > 0.), seen) else {
+            if std::mem::take(&mut painter.borrow_mut().shown) { r.request_redraw(); }
+            return;
+        };
         let mut p = painter.borrow_mut();
         let mut changed = p.hold(r) || !p.shown;
         p.shown = true;

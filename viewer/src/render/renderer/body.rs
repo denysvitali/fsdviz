@@ -1,7 +1,7 @@
 //! In Live Follow, cache the static body separately from moving wheels.
 //! Without sun shadows, render just the car's projected bounds
 //! at twice the panel resolution, resolving colour and depth on the GPU.
-use super::{frame_group, Alpha, Gpu, ModelId, Renderer, DEPTH};
+use super::{frame_group, Alpha, Gpu, Renderer, DEPTH};
 use crate::render::material::{MaterialParams, Role};
 use crate::render::model::Bound;
 use crate::render::uniforms::{FrameUniform, Instance};
@@ -9,7 +9,6 @@ use glam::{Mat4, Vec2, Vec3};
 use crate::render::gpu::filled_buffer;
 
 pub(super) struct Body {
-    pub model: ModelId,
     capture: [wgpu::RenderPipeline; 2],
     glass: Option<wgpu::RenderPipeline>,
     pipeline: wgpu::RenderPipeline,
@@ -41,7 +40,7 @@ impl Lamps {
 }
 
 impl Body {
-    pub fn new(gpu: &Gpu, model: ModelId, capture: [wgpu::RenderPipeline; 2], glass: Option<wgpu::RenderPipeline>, samples: u32) -> Self {
+    pub fn new(gpu: &Gpu, capture: [wgpu::RenderPipeline; 2], glass: Option<wgpu::RenderPipeline>, samples: u32) -> Self {
         let shader = gpu.device.create_shader_module(wgpu::include_wgsl!("../shaders/body.wgsl"));
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("static body"),
@@ -77,7 +76,12 @@ impl Body {
             multiview_mask: None,
             cache: None,
         });
-        Self { model, capture, glass, pipeline, stamp: None, images: [None, None] }
+        Self { capture, glass, pipeline, stamp: None, images: [None, None] }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.stamp = None;
+        self.images = [None, None];
     }
 
     pub fn caches_glass(&self, p: &MaterialParams) -> bool {
@@ -98,7 +102,7 @@ impl Body {
 impl Renderer {
     pub(super) fn prepare_body(&mut self, encoder: &mut wgpu::CommandEncoder, mut frame: FrameUniform) -> Option<Lamps> {
         let body = self.body.as_mut()?;
-        let model = &self.models[body.model];
+        let model = &self.models[self.ego?];
         // Capture closed panels with the shell. Draw directly while any hinge moves.
         let panels = model.instances().get(crate::render::wheels::FIRST_PANEL..)?;
         if panels.iter().any(|p| p.model != model.instances()[0].model) { return None; }

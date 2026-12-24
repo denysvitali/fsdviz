@@ -253,15 +253,15 @@ impl AerialPainter {
         let asphalt = kit.solid([0; 4]);
         let asphalt_sampler = super::road_maps::sampler(&kit, ANISOTROPY as u16);
         let (size, land) = (super::street_map::SIZE, super::street_map::land::SIZE);
-        let field = || kit.field_texture(land as u32, 2 * land as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 8 * land * land]);
-        let roads = kit.field_texture(size as u32, 2 * size as u32, wgpu::TextureFormat::Rg8Unorm, &vec![0; 4 * size * size]);
+        let field = || kit.field_texture(land as u32, 2 * land as u32, wgpu::TextureFormat::Rgba8Unorm, None);
+        let roads = kit.field_texture(size as u32, 2 * size as u32, wgpu::TextureFormat::Rg8Unorm, None);
         let (land, kinds) = (field(), field());
         // One sampler for the current and fading scans. Keep the halves
         // independent so turning does not force a new upload each frame.
         let n = verge::SIZE;
-        let kerbs = kit.field_texture(n as u32, (2 * n) as u32, wgpu::TextureFormat::Rgba8Unorm, &vec![0; 8 * n * n]);
+        let kerbs = kit.field_texture(n as u32, (2 * n) as u32, wgpu::TextureFormat::Rgba8Unorm, None);
         let side = paving::SIZE;
-        let markings = kit.field_texture(side as u32, side as u32, wgpu::TextureFormat::R8Unorm, &vec![255; side * side]);
+        let markings = kit.mask_texture(side as u32, side as u32, &vec![255; side * side]);
         let uniform = kit.uniform("aerial", &Uniform::zeroed());
         let leaves = kit.uniform("aerial tiles", &[Leaf::zeroed(); SLOTS]);
         let shared = Self::share(&kit, &layout, [&uniform, &leaves], [&roads, &land, &kinds, &kerbs, &markings], [&asphalt; 3], &asphalt_sampler);

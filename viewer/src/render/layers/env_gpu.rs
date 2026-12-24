@@ -15,12 +15,22 @@ use wasm_bindgen::JsCast;
 
 /// The native AP pane never shows recorded light: its shaders drop those
 /// branches at compile time.
-pub const SCENE: &str = if crate::render::quality::BROWSER_DETAIL {
+const SCENE: &str = if crate::render::quality::BROWSER_DETAIL {
     concat!("const REPLAY: bool = true;\n", include_str!("../shaders/scene.wgsl"))
 } else {
     concat!("const REPLAY: bool = false;\n", include_str!("../shaders/scene.wgsl"))
 };
 const COMMON: &str = include_str!("../shaders/env_common.wgsl");
+
+// WebGL parses and validates every function in a module, even the ones
+// unused by its entry points. Only the model pipelines need model.wgsl.
+pub fn model_shader() -> String {
+    format!("{SCENE}\n{}", include_str!("../shaders/model.wgsl"))
+}
+
+fn layer_shader(src: &str) -> String {
+    format!("{SCENE}\n{COMMON}\n{src}")
+}
 
 /// Device handles and what pipelines must match; cloned into each layer.
 #[derive(Clone)]
@@ -35,20 +45,24 @@ pub struct Kit {
 
 impl Kit {
     pub fn new(r: &Renderer) -> Kit {
-        let device = r.gpu.device.clone();
         Kit {
-            mips: Rc::new(MipGen::new(&device)), queue: r.gpu.queue.clone(), res: r.resources().clone(),
-            target: r.target(), live: r.live.is_some(), device,
+            device: r.gpu.device.clone(), queue: r.gpu.queue.clone(), res: r.resources().clone(),
+            target: r.target(), live: r.live.is_some(), mips: r.resources().mips.clone(),
         }
     }
 
     /// scene.wgsl + env_common.wgsl + `src`. Layer bindings use group 1
-    /// from binding 8 up (scene.wgsl declares the material's 0–3).
+    /// from binding 8 up (model.wgsl declares the material's 0–3).
     pub fn module(&self, label: &str, src: &str) -> wgpu::ShaderModule {
         self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(format!("{SCENE}\n{COMMON}\n{src}").into()),
+            source: wgpu::ShaderSource::Wgsl(layer_shader(src).into()),
         })
+    }
+
+    /// Four painters use different entry points in this same module.
+    pub fn paint_module(&self) -> wgpu::ShaderModule {
+        self.res.paint.get_or_init(|| self.module("paint", include_str!("../shaders/paint.wgsl"))).clone()
     }
 
     /// A group-1 layout from (binding, kind) entries visible to both stages.
@@ -235,11 +249,17 @@ impl Kit {
 
     /// An R8 texture from CPU bytes (masks), one level.
     pub fn mask_texture(&self, width: u32, height: u32, bytes: &[u8]) -> wgpu::Texture {
-        self.field_texture(width, height, wgpu::TextureFormat::R8Unorm, bytes)
+        self.field_texture(width, height, wgpu::TextureFormat::R8Unorm, Some(bytes))
     }
 
-    pub fn field_texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, bytes: &[u8]) -> wgpu::Texture {
+    /// With no data, let wgpu zero the field on first use. Allow an
+    /// attachment clear so a partial first write costs no full-size upload.
+    pub fn field_texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, bytes: Option<&[u8]>) -> wgpu::Texture {
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if bytes.is_none() {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+        }
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("mask"),
             size,
@@ -247,11 +267,13 @@ impl Kit {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        self.write_mask(&texture, bytes);
+        if let Some(bytes) = bytes {
+            self.write_mask(&texture, bytes);
+        }
         texture
     }
 
@@ -319,8 +341,8 @@ pub fn fill(ctx: &web_sys::CanvasRenderingContext2d, color: &str, x: f64, y: f64
 /// The browser only reports a broken shader as a panic at startup.
 #[cfg(all(test, feature = "native"))]
 mod tests {
-    use super::{COMMON, SCENE};
-    use wgpu::naga::{front::wgsl, valid};
+    use super::{layer_shader, model_shader};
+    use wgpu::naga::{front::wgsl, valid, ShaderStage};
 
     macro_rules! shaders {
         ($($label:literal: $($file:literal)+;)+) => { [$(($label, concat!($(include_str!(concat!("../shaders/", $file, ".wgsl")), "\n"),+))),+] };
@@ -366,9 +388,17 @@ mod tests {
             "town": "town"; "valley": "env_sky" "valley";
         };
         let mut broken = Vec::new();
-        for (label, src) in shaders {
-            let src = format!("{SCENE}\n{COMMON}\n{src}").replace("REPLAY: bool = false", "REPLAY: bool = true");
+        let layers = shaders.into_iter().map(|(label, src)| (label, layer_shader(src)));
+        for (label, src) in std::iter::once(("model", model_shader())).chain(layers) {
+            let src = src.replace("REPLAY: bool = false", "REPLAY: bool = true");
             let checked = wgsl::parse_str(&src).map_err(|e| e.emit_to_string(&src)).and_then(|m| {
+                // The pipeline descriptors refer to these by name, so a
+                // missing shared entry still leaves a valid WGSL module.
+                for (name, stage) in [("vs_sky", ShaderStage::Vertex), ("fs_shadow", ShaderStage::Fragment)] {
+                    if !m.entry_points.iter().any(|p| p.name == name && p.stage == stage) {
+                        return Err(format!("missing shared entry point {name}"));
+                    }
+                }
                 let mut validator = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
                 validator.validate(&m).map_err(|e| e.emit_to_string(&src))
             });

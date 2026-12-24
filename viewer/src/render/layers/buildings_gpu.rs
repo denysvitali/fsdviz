@@ -303,7 +303,7 @@ impl BuildingsPainter {
     #[cfg(feature = "native")]
     fn warm_group(&self) -> wgpu::BindGroup {
         let uniform = self.kit.uniform("buildings warm", &<TileUniform as bytemuck::Zeroable>::zeroed());
-        self.group(&uniform, &self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, &STANDING))
+        self.group(&uniform, &self.kit.field_texture(1, 1, wgpu::TextureFormat::Rgba8Unorm, Some(&STANDING)))
     }
 
     /// Rebuilds the pipelines when the scene target changed.
@@ -327,7 +327,7 @@ impl BuildingsPainter {
     pub fn add_tile(&mut self, id: TileId, parts: usize) {
         self.remove_tile(id);
         let rows = (parts as u32).div_ceil(ROW).max(1);
-        let texture = self.kit.field_texture(ROW, rows, wgpu::TextureFormat::Rgba8Unorm, &STANDING.repeat((ROW * rows) as usize));
+        let texture = self.kit.field_texture(ROW, rows, wgpu::TextureFormat::Rgba8Unorm, Some(&STANDING.repeat((ROW * rows) as usize)));
         let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
         let group = self.group(&uniform, &texture);
         self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, fading: false, rise: [0.; 2], car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });

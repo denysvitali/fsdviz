@@ -27,7 +27,9 @@ pub struct Resources {
     sampler: wgpu::Sampler,
     white_srgb: wgpu::TextureView,
     white_linear: wgpu::TextureView,
-    mips: MipGen,
+    /// Models and scenery use the same mip pipelines on this device.
+    pub(super) mips: Rc<MipGen>,
+    pub(super) paint: std::cell::OnceCell<wgpu::ShaderModule>,
 }
 
 /// What uploading needs, cloned out of the renderer so async loads never
@@ -154,7 +156,8 @@ impl Resources {
             sampler,
             white_srgb: texture::solid(device, queue, [255; 4], wgpu::TextureFormat::Rgba8UnormSrgb),
             white_linear: texture::solid(device, queue, [255; 4], wgpu::TextureFormat::Rgba8Unorm),
-            mips: MipGen::new(device),
+            mips: Rc::new(MipGen::new(device)),
+            paint: Default::default(),
         }
     }
 }
@@ -180,12 +183,12 @@ struct Streams {
     index_format: wgpu::IndexFormat,
 }
 
-/// Instances a draw can reach: `array<Instance, 160>` in scene.wgsl. Fits
+/// Instances a draw can reach: `array<Instance, 160>` in model.wgsl. Fits
 /// WebGL2's 16 KiB uniform blocks and starts on its 256 byte alignment.
 const WINDOW: u32 = 160;
 const WINDOW_BYTES: u64 = WINDOW as u64 * Instance::SIZE;
 
-/// Their binding in group 2 (scene.wgsl).
+/// Their binding in group 2 (model.wgsl).
 const INSTANCES: u32 = 2;
 
 /// What a pass has bound for model draws. Start a new one after anything
@@ -567,7 +570,7 @@ fn upload_parts(up: &Uploader, meshes: &[&Part<'_>]) -> (Vec<Streams>, Vec<GpuPa
     (streams, parts)
 }
 
-/// Vertex layouts (scene.wgsl `VertexIn`): positions, normals, UVs.
+/// Vertex layouts (model.wgsl `VertexIn`): positions, normals, UVs.
 pub const POSITION_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
 pub const NORMAL_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Snorm8x4];
 pub const UV_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Float32x2];
@@ -600,7 +603,7 @@ mod tests {
         assert_eq!(windows(3..9).collect::<Vec<_>>(), [(0, 3..9)]);
         assert_eq!(windows(150..330).collect::<Vec<_>>(), [(0, 150..160), (1, 0..160), (2, 0..10)]);
         assert_eq!(windows(160..320).collect::<Vec<_>>(), [(1, 0..160)]);
-        assert!(include_str!("shaders/scene.wgsl").contains(&format!("array<Instance, {WINDOW}>")));
+        assert!(include_str!("shaders/model.wgsl").contains(&format!("array<Instance, {WINDOW}>")));
         // WebGL2's guaranteed limits.
         assert!(WINDOW_BYTES <= 16 << 10 && WINDOW_BYTES.is_multiple_of(256));
     }

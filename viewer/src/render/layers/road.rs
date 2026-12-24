@@ -70,7 +70,7 @@ struct Backdrop {
 
 impl Backdrop {
     fn new(kit: &Kit) -> Backdrop {
-        let module = kit.module("road backdrop", include_str!("../shaders/paint.wgsl"));
+        let module = kit.paint_module();
         let layout = kit.layout("road backdrop", &[(11, Binding::Texture), (12, Binding::Sampler)]);
         let pipeline = Self::build(kit, &module, &layout);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {

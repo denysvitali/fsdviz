@@ -279,7 +279,7 @@ pub struct PaintGpu {
 
 impl PaintGpu {
     pub fn new(kit: &Kit, seen: wgpu::TextureView) -> PaintGpu {
-        let module = kit.module("paint", include_str!("../shaders/paint.wgsl"));
+        let module = kit.paint_module();
         let layout = kit.layout("paint", &[
             (8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (12, Binding::Sampler), (13, Binding::Texture),
         ]);

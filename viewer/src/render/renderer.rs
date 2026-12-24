@@ -585,7 +585,7 @@ impl Renderer {
         let res = Rc::new(Resources::new(&gpu.device, &gpu.queue));
         let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(crate::render::layers::env_gpu::SCENE.into()),
+            source: wgpu::ShaderSource::Wgsl(crate::render::layers::env_gpu::model_shader().into()),
         });
         let budget = effective(&gpu, quality);
         let pipelines = Pipelines::new(&gpu, &res, &shader, budget);
@@ -701,7 +701,7 @@ impl Renderer {
             self.pipelines = Pipelines::new(&self.gpu, &self.res, &self.shader, self.budget);
             self.targets = None;
             // The cached body's resolve pipeline matches the sample count.
-            self.cache_body();
+            self.body_pipelines();
         }
         if old.shadow_map != self.budget.shadow_map {
             self.shadow_at = None;
@@ -714,18 +714,20 @@ impl Renderer {
 
     pub fn cache_ego(&mut self, model: ModelId) {
         self.ego = Some(model);
-        self.cache_body();
+        if let Some(body) = self.body.as_mut() {
+            // A replacement can reuse both the id and the exact same pose.
+            body.invalidate();
+        }
     }
 
-    fn cache_body(&mut self) {
-        // Prepare the lower-cost path before it is needed. Only use it
-        // while moving objects cannot cast a sun shadow onto the body.
-        if let (Some(model), true) = (self.ego, self.live.is_some()) {
+    /// Compile with the rest of the live look, even if the car is still
+    /// downloading. Changing its model only invalidates the saved images.
+    fn body_pipelines(&mut self) {
+        if self.live.is_some() {
             let pipeline = Pipelines::model(&self.gpu, &self.res, &self.shader, 1, true);
             let capture = [false, true].map(|double| pipeline(Kind::Opaque { double }));
             let glass = self.gpu.independent_blend.then(|| pipeline(Kind::Blend { double: false }));
-            self.body = Some(body::Body::new(&self.gpu, model, capture, glass, self.budget.msaa));
-            self.targets = None;
+            self.body = Some(body::Body::new(&self.gpu, capture, glass, self.budget.msaa));
         }
     }
 
@@ -741,7 +743,7 @@ impl Renderer {
         self.live = Some(detail);
         if entering {
             self.shadow_at = None;
-            self.cache_body();
+            self.body_pipelines();
         }
     }
 
@@ -1348,7 +1350,7 @@ impl Renderer {
             if !m.visible || m.instances().is_empty() || self.parked.is_some_and(|ids| !ids.contains(&mi)) {
                 continue;
             }
-            let saved = cached.filter(|(b, _)| mi == b.model);
+            let saved = cached.filter(|_| self.ego == Some(mi));
             for (pi, part) in m.parts.iter().enumerate() {
                 let p = &m.materials[part.material].params;
                 if fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {

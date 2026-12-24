@@ -136,15 +136,17 @@ mod layer {
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
-            // The AP pane builds its pipelines while hidden, not on a switch in Drive.
-            #[cfg(feature = "native")]
-            self.painter(r);
+            let map = r.display_mode.uses_map();
             let pose = f.pose.filter(|_| self.grove.borrow().presence > 0.);
             let geo = pose.and_then(|pose| r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time));
             let grown = pose.zip(geo);
             // What the car measured doesn't wait for the map's plants.
-            if grown.is_none() && r.roadside.is_empty() { return self.hide(r); }
-            let map = r.display_mode.uses_map();
+            if grown.is_none() && r.roadside.is_empty() {
+                // Prepare the map's pipelines with the other layers. The
+                // AP pane needs them even if it starts with the map off.
+                if cfg!(feature = "native") || map { self.painter(r); }
+                return self.hide(r);
+            }
             let fast = f.quality == Quality::Fast;
             let photo_only = !BROWSER_DETAIL && !map;
             let (reach, most) = if photo_only { (PHOTO_REACH, 18.) } else if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };

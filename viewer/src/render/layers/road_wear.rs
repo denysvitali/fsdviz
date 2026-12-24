@@ -95,7 +95,7 @@ mod gpu {
 
     impl WearGpu {
         pub fn new(kit: &Kit) -> WearGpu {
-            let module = kit.module("wear", include_str!("../shaders/paint.wgsl"));
+            let module = kit.paint_module();
             let layout = kit.layout("wear", &[(8, Binding::Uniform)]);
             let uniform = kit.uniform("wear", &crate::render::layers::paint::FlatUniform::default());
             let group = kit.group("wear", &layout, &[(8, uniform.as_entire_binding())]);

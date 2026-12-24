@@ -7,10 +7,10 @@ use wasm_bindgen_futures::JsFuture;
 
 /// Renders mip chains for the two colour formats textures use.
 pub struct MipGen {
-    shader: wgpu::ShaderModule,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    pipelines: std::cell::RefCell<Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+    linear: wgpu::RenderPipeline,
+    srgb: wgpu::RenderPipeline,
 }
 
 impl MipGen {
@@ -43,29 +43,24 @@ impl MipGen {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        MipGen { shader, layout, sampler, pipelines: Default::default() }
-    }
-
-    fn pipeline(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        if let Some((_, p)) = self.pipelines.borrow().iter().find(|(f, _)| *f == format) {
-            return p.clone();
-        }
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        // Compile both before any draws. On WebGL a pipeline created as
+        // photos arrive can synchronously wait for an entire scene.
+        let bindings = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mip"),
-            bind_group_layouts: &[Some(&self.layout)],
+            bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = |format: wgpu::TextureFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("mip"),
-            layout: Some(&layout),
+            layout: Some(&bindings),
             vertex: wgpu::VertexState {
-                module: &self.shader,
+                module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: &self.shader,
+                module: &shader,
                 entry_point: Some("fs_main"),
                 compilation_options: Default::default(),
                 targets: &[Some(format.into())],
@@ -76,12 +71,17 @@ impl MipGen {
             multiview_mask: None,
             cache: None,
         });
-        self.pipelines.borrow_mut().push((format, pipeline.clone()));
-        pipeline
+        let linear = pipeline(wgpu::TextureFormat::Rgba8Unorm);
+        let srgb = pipeline(wgpu::TextureFormat::Rgba8UnormSrgb);
+        MipGen { layout, sampler, linear, srgb }
     }
 
     pub fn generate(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) {
-        let pipeline = self.pipeline(device, texture.format());
+        let pipeline = match texture.format() {
+            wgpu::TextureFormat::Rgba8Unorm => &self.linear,
+            wgpu::TextureFormat::Rgba8UnormSrgb => &self.srgb,
+            _ => unreachable!("mip textures use RGBA8"),
+        };
         let mut encoder = device.create_command_encoder(&Default::default());
         let level = |mip: u32| {
             texture.create_view(&wgpu::TextureViewDescriptor {
@@ -110,7 +110,7 @@ impl MipGen {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
         }

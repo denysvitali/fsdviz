@@ -220,9 +220,8 @@ impl SceneLayer for StreetLamps {
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
         let wanted = r.recorded.is_some() && r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings)
-            && !f.layers.has(Toggle::SignalsOnly) && r.scenery_detail() != SceneryDetail::Off && !r.scenery.snap().preparing();
-        let geo = if wanted { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
-        let Some(geo) = geo.filter(|g| g.presence > 0.) else { return self.hide(r) };
+            && !f.layers.has(Toggle::SignalsOnly) && r.scenery_detail() != SceneryDetail::Off;
+        if !wanted { return self.hide(r); }
 
         if self.painter.as_ref().is_some_and(|p| p.borrow().kit.target != r.target()) {
             r.remove_painter(&self.painter.take().expect("checked"));
@@ -233,7 +232,10 @@ impl SceneLayer for StreetLamps {
             r.add_painter(p.clone());
             p
         }).clone();
-        // The pipelines are ready before the first lamps arrive mid-drive.
+        // Compile before the first draw, while the map is still aligning.
+        if r.scenery.snap().preparing() { return self.hide(r); }
+        let geo = r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time);
+        let Some(geo) = geo.filter(|g| g.presence > 0.) else { return self.hide(r) };
         if r.scenery.details.tiles.is_empty() { return self.hide(r); }
         let mut p = painter.borrow_mut();
         let mut changed = false;

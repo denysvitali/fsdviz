@@ -1,4 +1,4 @@
-//! GPU-visible structs shared with shaders/scene.wgsl. Pure (bytemuck),
+//! GPU-visible structs shared with scene.wgsl and model.wgsl. Pure (bytemuck),
 //! so their layout is tested natively.
 use crate::render::camera::CameraRig;
 use crate::render::daylight::Daylight;
@@ -145,7 +145,7 @@ impl FrameUniform {
     }
 }
 
-/// `Instance` in scene.wgsl (group 2): model matrix columns and a paint
+/// `Instance` in model.wgsl (group 2): model matrix columns and a paint
 /// colour (alpha 0 = keep the material's own).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
