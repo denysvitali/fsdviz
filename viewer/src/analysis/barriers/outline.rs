@@ -9,8 +9,8 @@ use glam::Vec2;
 /// level lies along the front row of the returns.
 const LEVEL: f32 = 0.29;
 /// Total weight below which a cell is unknown, and above which it's sure.
-const KNOWN: f32 = 0.03;
-const SURE: f32 = 0.3;
+const KNOWN: f32 = 0.015;
+const SURE: f32 = 0.15;
 /// Distance between points, metres.
 const STEP: f32 = 0.5;
 /// Shorter outlines are noise or a post.
@@ -396,10 +396,12 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
             let d = r.at - p;
             let along = d.perp_dot(out).abs();
             if along < 0.9 && (-0.45..0.4).contains(&d.dot(out)) {
-                // A sloping road tilts what is far away.
-                heights.add(r.height, r.weight * r.weight);
-                if r.height > CEILING - 0.02 { full += r.weight * r.weight; }
-                if r.height < LOW { low += r.weight * r.weight; }
+                // From 9 m on often only the foot of a wall returns, and a
+                // sloping road tilts it.
+                let close = r.weight.powi(8);
+                heights.add(r.height, close);
+                if r.height > CEILING - 0.02 { full += close; }
+                if r.height < LOW { low += close; }
                 if along < 0.45 { count += r.weight; }
             }
         });

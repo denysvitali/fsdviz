@@ -391,7 +391,7 @@ pub use gpu::Barriers;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod gpu {
     use super::*;
-    use crate::analysis::barriers::memory::{further, Roadside};
+    use crate::analysis::barriers::memory::{further, Roadside, EASE};
     use crate::analysis::barriers::{barrier_parts, faces, off_tracks, rail_parts, wall_parts, CAP, WALL};
     use crate::analysis::guard_rail::{guard_rail, POST};
     use crate::analysis::pose::{pose_at, relative, with_poses};
@@ -604,13 +604,14 @@ mod gpu {
             // How far a replay looks ahead, metres.
             const AHEAD: f64 = 16.;
             let Some(pose) = f.pose else { return false };
-            let time = if live { f.time } else { further(&f.log.poses, f.time, AHEAD) };
+            let known = |time| if live { time } else { further(&f.log.poses, time, AHEAD) };
+            let time = known(f.time);
             let ground = !f.layers.has(Toggle::SignalsOnly)
                 && (f.layers.photos() || r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings))
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
             memory.follow(f.log, time);
-            let (old, new, u) = match memory.at(time) {
+            let (old, new, u) = match memory.at(time, time - known(f.time - EASE)) {
                 // Not yet on its way in: there is time to lay it out next frame.
                 [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
                 [old, Some((new, u))] => (old, new, u),

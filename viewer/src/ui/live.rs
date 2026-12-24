@@ -106,7 +106,7 @@ fn live_window_parity() {
     fn roadside(drive: &Drive, time: f64) -> Option<Vec<Vec<crate::analysis::barriers::outline::Lip>>> {
         let mut memory = drive.roadside.borrow_mut();
         memory.follow(&drive.log(), time);
-        let [_, known] = memory.at(time);
+        let [_, known] = memory.at(time, crate::analysis::barriers::memory::EASE);
         known.map(|(side, _)| side.outline.lines.clone())
     }
     let mut file = std::fs::File::open(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap();

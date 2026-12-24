@@ -30,16 +30,17 @@ const KEPT: i64 = 7;
 const STEP: f64 = 1.;
 const TURN: f64 = 0.1;
 /// Scans are used this far out, metres. Their errors grow with distance: at
-/// `NEAR` one counts half as much as alongside, a return at `FAR`.
+/// `NEAR` one counts half as much as alongside, a return at `FAR`. Many looks
+/// back from around the corner must not undo what was seen in passing.
 /// They fade over the last `FADE`, or their rims would show as rings.
 const REACH: f32 = 28.;
 const FADE: f32 = 6.;
-const NEAR: f32 = 12.;
+const NEAR: f32 = 10.;
 const FAR: f32 = 16.;
 /// Seconds over which new knowledge replaces old: one scan interval. It
 /// starts `LEAD` late, so that fitting the lines and laying them out for the
 /// GPU fall on different frames.
-const EASE: f64 = 0.2;
+pub const EASE: f64 = 0.2;
 const LEAD: f64 = 0.03;
 /// The recording car, from its rear axle: half width, behind and ahead.
 const BODY: [f32; 3] = [1.05, 1., 3.8];
@@ -418,9 +419,11 @@ impl Memory {
     }
 
     /// The roadside at `time` and the one it replaces, with their weights.
-    pub fn at(&self, time: f64) -> [Option<(Rc<Roadside>, f32)>; 2] {
+    /// `passed` is how far `time` came in the last [`EASE`] seconds of the
+    /// viewer: looking ahead, it hardly moves while the car creeps.
+    pub fn at(&self, time: f64, passed: f64) -> [Option<(Rc<Roadside>, f32)>; 2] {
         let [old, new] = &self.shown;
-        let t = new.as_ref().map_or(0., |n| smoothstep(time - n.since, 0., EASE)) as f32;
+        let t = new.as_ref().map_or(0., |n| smoothstep(time - n.since, 0., passed)) as f32;
         [old.clone().filter(|_| t < 1.).map(|r| (r, 1. - t)), new.clone().map(|r| (r, t))]
     }
 }
@@ -571,7 +574,7 @@ pub(crate) mod tests {
     }
 
     fn known(memory: &Memory, time: f64) -> (Vec2, Rc<Roadside>) {
-        let side = memory.at(time)[1].clone().unwrap().0;
+        let side = memory.at(time, EASE)[1].clone().unwrap().0;
         (Vec2::new(side.origin.east as f32, -side.origin.north as f32), side)
     }
 
@@ -682,7 +685,7 @@ pub(crate) mod tests {
             played.follow(&log, at);
             let mut sought = Memory::default();
             sought.follow(&log, at);
-            for (a, b) in played.at(at).into_iter().zip(sought.at(at)) {
+            for (a, b) in played.at(at, EASE).into_iter().zip(sought.at(at, EASE)) {
                 assert_eq!(a.is_some(), b.is_some());
                 let (Some((a, u)), Some((b, v))) = (a, b) else { continue };
                 assert!(u == v && a.origin == b.origin && a.outline.lines == b.outline.lines && a.outline.known == b.outline.known);
@@ -864,6 +867,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_wall_seen_in_passing_outlasts_many_looks_back() {
+        // Alongside it shows its height. From 11 m away only its foot returns.
+        let mut evidence = Evidence::default();
+        let car = |east: f64, north: f64| PoseSample { time: 0., east, north, heading: std::f64::consts::FRAC_PI_2, meters: 0., gap: false };
+        evidence.clear(&car(0., 0.), 0.);
+        for (i, c) in evidence.cells.iter_mut().enumerate() {
+            *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 35.) * 0.8).clamp(0., 1.)];
+        }
+        let mut look = |east: f32, north: f32, height: f32| {
+            let points: Vec<_> = (-16..=16).map(|k| ObsPoint { x: 0.5 * k as f32, y: east - 3., z: height, color: 0xffe4c4 }).collect();
+            evidence.edges(&points, &car(east.into(), north.into()));
+        };
+        for k in 0..11 { look(0., 2. * k as f32 - 10., 1.3); }
+        for k in 0..14 { look(-8., 1.5 * k as f32 - 10., 0.15); }
+        let known = outline(&evidence);
+        let wall: Vec<_> = known.lines.iter().flatten().filter(|p| p.at.y.abs() < 8.).collect();
+        assert!(wall.len() > 20 && wall.iter().all(|p| p.height > 1.1), "{wall:?}");
+    }
+
+    #[test]
     fn a_wall_is_straight_and_ends_square() {
         // The drivable area wavers and rounds a corner off. Returns fill the
         // land behind the wall, and its kerb goes on.
@@ -948,6 +971,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_new_state_eases_in_on_the_viewers_clock() {
+        // 1 m/s for 20 m and 10 m/s from there: ahead, time runs at a tenth.
+        let mut poses = vec![];
+        for i in 0..=300 {
+            let t = f64::from(i) * 0.1;
+            add_pose(&mut poses, t, 1, (t + 9. * (t - 20.).max(0.)) as f32, 0., 0.);
+        }
+        let (began, ahead) = (10., |t: f64| further(&poses, t, 16.));
+        let state = |since| Some(Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), since }));
+        let memory = Memory { shown: [state(0.), state(ahead(began))], ..Default::default() };
+        let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref().unwrap().1;
+        assert!(ahead(began + EASE) - ahead(began) < 0.03);
+        assert!(weight(began - 0.01) == 0. && (weight(began + EASE / 2.) - 0.5).abs() < 0.05 && weight(began + EASE + 0.01) == 1.);
+    }
+
+    #[test]
     fn a_break_in_the_poses_forgets_and_a_stop_does_not() {
         let mut log = Hairpin { seed: 5 }.drive();
         let (last, end) = (*log.poses.last().unwrap(), log.duration);
@@ -959,7 +998,7 @@ pub(crate) mod tests {
         assert!(Rc::ptr_eq(&before, &known(&memory, end + 60.).1));
         log.poses.push(LocalPose { time: end + 60.1, gap: true, ..last });
         memory.follow(&log, end + 60.1);
-        assert!(memory.at(end + 60.1)[1].is_none());
+        assert!(memory.at(end + 60.1, EASE)[1].is_none());
     }
 
     /// `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_RANGE=60..90`: how far the outline
@@ -980,7 +1019,7 @@ pub(crate) mod tests {
             let start = std::time::Instant::now();
             memory.follow(&log, t);
             let ms = start.elapsed().as_secs_f32() * 1e3;
-            if let Some((new, _)) = memory.at(t)[1].clone().filter(|(n, _)| last.as_ref().is_none_or(|l| !Rc::ptr_eq(&l.1, n))) {
+            if let Some((new, _)) = memory.at(t, EASE)[1].clone().filter(|(n, _)| last.as_ref().is_none_or(|l| !Rc::ptr_eq(&l.1, n))) {
                 let at = |s: &Roadside| Vec2::new(s.origin.east as f32, -s.origin.north as f32);
                 if let Some((_, old)) = &last {
                     cost.push(ms);
