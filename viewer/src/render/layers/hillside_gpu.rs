@@ -1,12 +1,14 @@
 //! Keeps [`Renderer::hillside`] and its texture current: asks for the terrain
-//! tiles under the street map and shapes the ground again for a new map or
-//! tile, and as the car learns more about the road's edges. Browser only.
-use super::aerial::RoadMask;
+//! tiles around the street map, finds how high the land and its roads lie for
+//! a new map or tile, and shapes the ground again as the car learns more about
+//! the road's edges. Browser only.
 use super::barriers::verge;
-use super::hillside::{centre, Edge, Field, Level, Relief, Site, SIZE, SPAN, STEP};
+use super::hillside::roads::{Land, EVERY, REACH, WIDE};
+use super::hillside::{centre, near, ways, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
 use super::laid::course::Seen;
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::pose::PoseSample;
+use crate::analysis::pose::{with_poses, PoseSample};
+use crate::analysis::route::{local_position, Pose};
 use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
@@ -21,8 +23,8 @@ use std::rc::Rc;
 const SEEN: f32 = 0.05;
 /// Milliseconds between two shapes of the same land.
 const PATIENCE: f64 = 1000.;
-/// Half the width of the way we drive with its shoulder, metres.
-const DRIVEN: f32 = 2.2;
+/// Live, this much of the way driven says how high our road lies, metres.
+const DROVE: f64 = 400.;
 /// Traffic is measured well this near, metres.
 const NEAR: f32 = 35.;
 /// The laid road's tile reaches this far, metres.
@@ -35,14 +37,22 @@ struct Spot {
     driven: bool,
 }
 
+/// The relief in the making, a frame each.
+enum Half {
+    Land(Rc<Land>),
+    Site(Site),
+}
+
 #[derive(Default)]
 pub struct Ground {
     /// None where the provider has nothing this fine.
     tiles: Vec<(TileId, Option<Heights>)>,
     spots: Vec<Spot>,
+    half: Option<Half>,
     relief: Option<Rc<Relief>>,
-    /// The street map, the tiles and the way driven that `relief` shows.
-    of: (u64, usize, usize),
+    /// The street map, the tiles, the route and the spots driven that these
+    /// show.
+    of: (u64, usize, u64, usize),
     /// What the shape shown knew: the roadside, the spots and a recording's
     /// forecourts.
     knew: Option<verge::Mask>,
@@ -69,7 +79,7 @@ fn to_scene(pose: &PoseSample, [e, n]: [f64; 2]) -> Vec3 {
 impl Ground {
     /// Asks for the tiles under the map. True while one is on its way.
     fn load(&mut self, r: &mut Renderer, anchor: (f64, f64), playing: bool) -> bool {
-        let wanted = under(anchor, f64::from(SPAN));
+        let wanted = under(anchor, 2. * f64::from(REACH));
         self.tiles.retain(|t| wanted.contains(&t.0));
         let mut waiting = false;
         for id in wanted {
@@ -84,29 +94,38 @@ impl Ground {
         waiting
     }
 
-    /// Notes the way we drive and other vehicles where the ground rises.
+    /// Notes other vehicles where the ground rises, and our own: a recording's
+    /// route is level from the start, live nobody knows it. A vehicle on a
+    /// road above ours is up there ([`Renderer::ground_at`]).
     fn look(&mut self, r: &Renderer, f: &Frame, pose: &PoseSample, inverse: Mat4) {
         let mut add = |at: [f32; 2], radius: f32, driven: bool| {
-            if r.hillside.at(inverse.transform_point3(Vec3::new(at[0], 0., at[1])).xy().into()) <= SEEN { return; }
+            let there = inverse.transform_point3(Vec3::new(at[0], 0., at[1])).xy();
+            if r.hillside.at(there.into()) <= SEEN || !driven && r.hillside.field.carries(there) { return; }
             let at = to_plane(pose, at);
             // The ground takes a second to follow.
             let known = |s: &Spot| s.driven == driven && s.radius > radius - 0.2 && (s.at[0] - at[0]).hypot(s.at[1] - at[1]) < 0.5;
             if !self.spots.iter().any(known) { self.spots.push(Spot { at, radius, driven }); }
         };
-        // Live, the path ahead is a guess.
-        let path = if f.live_edge { vec![] } else { RoadMask::route(f.log, f.poses, pose, f.time) };
-        for w in path.windows(2) {
-            let (a, b) = (Vec2::from(w[0]), Vec2::from(w[1]));
-            let steps = (a.distance(b) / STEP).ceil().max(1.);
-            for p in (0..steps as usize).map(|k| a.lerp(b, k as f32 / steps)).filter(|p| p.length() < SPAN / 4.) {
-                add(p.into(), DRIVEN, true);
-            }
-        }
-        for z in [0., -1.5, -3.] { add([0., z], DRIVEN, true); }
+        if f.live_edge { for z in [0., -1.5, -3.] { add([0., z], DRIVEN, true); } }
         for t in f.tracks.iter().chain(f.parked).filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < NEAR) {
             let (s, c) = t.yaw.sin_cos();
             for along in [-0.33, 0., 0.33].map(|k| k * t.length) { add([-t.y + along * s, -t.x - along * c], 0.5 * t.width + 0.8, false); }
         }
+    }
+
+    /// The way we drive about the anchor. Live, as far as we came.
+    fn route(r: &Renderer, f: &Frame, geo: &GeoFrame, pose: &PoseSample, anchor: (f64, f64)) -> Vec<Vec2> {
+        let mut way: Vec<(f64, f64)> = vec![];
+        if f.live_edge {
+            let mut last = f64::NEG_INFINITY;
+            with_poses!(f.poses, p => for p in p.iter().filter(|p| p.meters() > pose.meters - DROVE) {
+                if p.meters() - last >= f64::from(EVERY) { (last, _) = (p.meters(), way.push(geo.ground(p.east(), p.north()))); }
+            });
+        } else {
+            way.extend(r.driven.way(EVERY.into()));
+        }
+        way.into_iter().map(|at| { let (e, n) = local_position(anchor, at); Vec2::new(e as f32, n as f32) })
+            .filter(|p| p.abs().max_element() < REACH).collect()
     }
 
     /// The remembered edges on the field's cells, as the walls are drawn: a
@@ -115,10 +134,8 @@ impl Ground {
         let rows = map.rows();
         let middle = place.inverse().transform_point3(map.frame.w_axis.truncate()).xy();
         let mut out = vec![];
-        for cell in 0..SIZE * SIZE {
-            let at = centre(cell);
-            if (at - middle).abs().max_element() > 46. { continue; }
-            let p = place.transform_point3(at.extend(0.));
+        for cell in near(middle, 46.) {
+            let p = place.transform_point3(centre(cell).extend(0.));
             let [u, v] = rows.map(|m| ((p.x * m[0] + p.z * m[1] + m[2]) * verge::SIZE as f32).floor());
             if [u, v].iter().any(|t| !(0. ..verge::SIZE as f32).contains(t)) { continue; }
             let [past, sure, height, _] = map.mask[v as usize * verge::SIZE + u as usize];
@@ -132,7 +149,7 @@ impl Ground {
     /// Forecourts are as level as the road, up to the cells around them.
     fn courts<'a>(laid: &'a Seen<'a>, place: Mat4) -> impl Iterator<Item = Level> + 'a {
         let middle = place.inverse().transform_point3(Vec3::ZERO).xy();
-        (0..SIZE * SIZE).map(centre).filter(move |at| (at - middle).abs().max_element() < LAID && laid.beside(place.transform_point3(at.extend(0.)).xz().into(), STEP))
+        near(middle, LAID).map(centre).filter(move |at| laid.beside(place.transform_point3(at.extend(0.)).xz().into(), STEP))
             .map(|at| Level { at, radius: 0. })
     }
 
@@ -140,7 +157,7 @@ impl Ground {
         let pose = f.pose.filter(|p| p.heading.is_finite());
         let (Some(anchor), Some(pose), true) = (r.street_map.anchor(), pose, on) else {
             if !r.hillside.field.lift.is_empty() { r.hillside.replace(r.hillside.anchor, Field::default()); }
-            (self.relief, self.of, self.knew, self.paved, self.shaped) = Default::default();
+            (self.half, self.relief, self.of, self.knew, self.paved, self.shaped) = Default::default();
             return;
         };
         if !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
@@ -149,8 +166,8 @@ impl Ground {
         let place = geo.enu_to_scene(anchor);
         let inverse = place.inverse();
         self.spots.retain(|s| (s.at[0] - pose.east).hypot(s.at[1] - pose.north) < f64::from(SPAN));
-        let of = (r.street_map.revision(), self.tiles.len(), self.spots.iter().filter(|s| s.driven).count());
-        let another = (of.0, of.1) != (self.of.0, self.of.1);
+        let of = (r.street_map.revision(), self.tiles.len(), if f.live_edge { 0 } else { r.driven.version }, self.spots.iter().filter(|s| s.driven).count());
+        let another = (of.0, of.1, of.2) != (self.of.0, self.of.1, self.of.2);
         let waited = self.shaped.is_none_or(|at| (now - at).abs() >= PATIENCE);
         let levels = |spots: &[Spot], driven: bool| -> Vec<Level> {
             spots.iter().filter(|s| s.driven == driven).map(|s| Level { at: inverse.transform_point3(to_scene(&pose, s.at)).xy(), radius: s.radius }).collect()
@@ -158,11 +175,22 @@ impl Ground {
         if another || waited && of != self.of {
             if !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
-            self.relief = if heights.is_empty() { None } else {
-                Relief::new(Site::new(&r.street_map, anchor, grid(&heights, anchor, SIZE, f64::from(STEP)), &levels(&self.spots, true)))
-            };
+            let land = || Land::new(grid(&heights, anchor, WIDE, f64::from(STEP)), ways(&r.street_map, anchor), &Self::route(r, f, geo, &pose, anchor));
+            self.half = if heights.is_empty() { None } else { land().map(|land| Half::Land(Rc::new(land))) };
             (self.of, self.shaped) = (of, None);
-            if self.relief.is_none() && !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
+            if self.half.is_none() {
+                self.relief = None;
+                if !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
+            }
+        }
+        if self.half.is_some() && !r.turn.may(Job::Hills, f.playing) { return r.request_redraw(); }
+        match self.half.take() {
+            Some(Half::Land(land)) => {
+                self.half = Some(Half::Site(Site::new(&r.street_map, land, &levels(&self.spots, true))));
+                return r.request_redraw();
+            }
+            Some(Half::Site(site)) => self.relief = Some(Relief::new(site)),
+            None => {}
         }
         let Some(relief) = &self.relief else { return };
         // The state on its way in, once most of it shows.
@@ -204,11 +232,11 @@ impl SceneLayer for Ground {
         if let Some(geo) = geo {
             let fields = r.hillside.fields;
             self.follow(r, f, &geo, on, now);
-            if r.hillside.fields != fields {
-                r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift);
-            } else if r.hillside.ease(Some(passed)) {
-                r.request_redraw();
-            }
+            // Paused, show the result and not the way there.
+            let passed = (f.playing || f.live_edge).then_some(passed);
+            let another = r.hillside.fields != fields;
+            if another { r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift); }
+            if !(another && passed.is_some()) && r.hillside.ease(passed) { r.request_redraw(); }
             let trust = if r.display_mode.uses_map() { smoothstep(geo.presence.into(), 0.2, 0.4) } else { smoothstep(geo.quality.into(), 0.55, 0.75) };
             if !r.hillside.flat() { r.lift.placement = r.hillside.placement(&geo, trust as f32); }
         }

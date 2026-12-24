@@ -332,23 +332,18 @@ impl Plan {
 
     /// Distance from `p` to the part's footprint, 0 inside it.
     pub fn distance(&self, id: u32, p: [f32; 2]) -> f32 {
-        let part = &self.parts[id as usize];
-        let mut inside = false;
-        let mut best = f32::INFINITY;
-        for (k, r) in self.rings[part.rings.clone()].iter().enumerate() {
+        if self.inside(id, p) { return 0.0; }
+        let edges = |r: &Range<usize>| {
             let ring = &self.points[r.clone()];
-            let crossed = winds(ring, p);
-            // Inside the outline and outside every hole.
-            if k == 0 {
-                inside = crossed;
-            } else if crossed {
-                inside = false;
-            }
-            for (i, &a) in ring.iter().enumerate() {
-                best = best.min(segment_distance(p, a, ring[(i + 1) % ring.len()]));
-            }
-        }
-        if inside { 0.0 } else { best }
+            ring.iter().enumerate().map(|(i, &a)| segment_distance(p, a, ring[(i + 1) % ring.len()])).fold(f32::INFINITY, f32::min)
+        };
+        self.rings[self.parts[id as usize].rings.clone()].iter().map(edges).fold(f32::INFINITY, f32::min)
+    }
+
+    /// Inside the part's outline and outside every hole.
+    pub fn inside(&self, id: u32, p: [f32; 2]) -> bool {
+        let mut rings = self.rings[self.parts[id as usize].rings.clone()].iter().map(|r| winds(&self.points[r.clone()], p));
+        rings.next().unwrap_or(false) && !rings.any(|hole| hole)
     }
 }
 

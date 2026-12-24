@@ -11,11 +11,11 @@ pub struct Lift {
     pub placement: [[f32; 4]; 2],
 }
 
-/// Half floats filter everywhere, full ones don't. Metres from 0 to 20.
+/// Half floats filter everywhere, full ones don't. Metres from 0 to `hillside::MOST`.
 fn half(v: f32) -> u16 {
     // Minus zero too: its sign bit would read as two metres.
     if v.is_nan() || v <= 0. { return 0; }
-    let bits = v.min(1000.).to_bits();
+    let bits = v.to_bits();
     // Below the smallest normal half nothing shows.
     ((bits >> 13) as i32 - (112 << 10)).max(0) as u16
 }

@@ -161,6 +161,16 @@ pub struct Driven {
 }
 
 impl Driven {
+    /// The way it drives, (lat, lon) radians, at least `spacing` metres apart.
+    pub fn way(&self, spacing: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        let mut last = None;
+        self.bodies.iter().map(|b| b[0]).filter(move |&at| {
+            let far = last.is_none_or(|old| { let (e, n) = local_position(old, at); e.hypot(n) >= spacing });
+            if far { last = Some(at); }
+            far
+        })
+    }
+
     /// `at_rest` places the map around a pose, `drawn` around the car now:
     /// GPS alone has one plane for the whole route.
     pub fn follow(&mut self, log: &Log, solution: Option<(u64, Nudge)>, drawn: &GeoFrame, pose: &PoseSample, at_rest: impl Fn(&PoseSample) -> Option<GeoFrame>) {

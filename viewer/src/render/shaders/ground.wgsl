@@ -148,6 +148,8 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
     colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
     kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
+    // Nor does a road tilt this much: that is the bank between two of them.
+    let between = 1.0 - smoothstep(0.91, 0.94, upward.y);
     // Nobody mows the last metres between the street and a wall.
     let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
     if (foot * kind.x > 0.0) {
@@ -161,7 +163,7 @@ fn map_ground(tile: AerialOut, edge: Edge, parking: f32, stripe: f32, texel: vec
     // The lot is already driveable. Keep its colour beyond the mapped
     // street instead of laying a dark strip behind the car.
     let paved = min(1.0, kind.y + kind.z);
-    var d = min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street)));
+    var d = mix(min(edge.marked, mix(edge.d, edge.street, paved * smoothstep(0.0, 1.5, edge.street))), 4.0, between);
     let apron = max(kind.z, inferred) * (1. - edge.measured);
     let aa = mix(edge.aa, max(edge.aa, 0.06), apron);
     let hard = min(1.0, kind.z + kind.w);

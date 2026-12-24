@@ -1,20 +1,25 @@
-//! The ground beside the road at its real height (docs/scenery.md §
-//! Hillsides). The scene is flat: every road lies at zero, whatever its
-//! grade. So what counts is the height above the nearest road. A smooth
-//! average of the terrain along that road stands in for the road, and the
-//! rest is raised by the difference: garden terraces, banks and the houses
-//! on them. The provider's datum and the road's own climb cancel out.
+//! The ground around the road at its real height (docs/scenery.md §
+//! Hillsides). The scene is flat along the road we drive, whatever its grade.
+//! So what counts is the height above that road: the terrain along it stands
+//! in for the road, and the rest is raised by the difference, with the
+//! terraces, houses and other roads on it. The provider's datum and our own
+//! climb cancel out.
 //!
-//! Roads, footways and whatever was driven or seen as road stay at zero, and
-//! from there the ground rises no steeper than [`SLOPE`]: the tiles can be a
-//! metre or two off the kerb. It steps up only behind a wall the car measured
-//! (`analysis::barriers::memory`), which is drawn as high as the ground there. Land below the road isn't lowered.
+//! Every road is level across, at the height [`roads`] finds. From its kerb
+//! the ground rises or falls no steeper than [`SLOPE`]: the tiles can be a
+//! metre or two off. It steps only behind a wall the car measured
+//! (`analysis::barriers::memory`), which is drawn as high as the ground there,
+//! and between two roads too close for a bank. Whatever was driven or seen as
+//! road stays at zero. Land below our road isn't lowered.
 //! Pure and tested natively.
+pub mod roads;
+
 use super::buildings_mesh::Plan;
-use super::street_map::{self, StreetMap, RIM};
+use super::street_map::{self, network::Way, StreetMap, RIM};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::route::local_position;
-use glam::{Vec2, Vec3Swizzles};
+use glam::{Mat4, Vec2, Vec3Swizzles};
+use roads::{Land, NOISE};
 use std::f32::consts::SQRT_2;
 use std::rc::Rc;
 
@@ -22,13 +27,14 @@ use std::rc::Rc;
 pub const SIZE: usize = 256;
 pub const STEP: f32 = 1.5;
 pub const SPAN: f32 = SIZE as f32 * STEP;
-/// Metres up per metre away from the footway.
+/// Metres up per metre away from the footway, and past [`Site::RIM`]: near a
+/// kerb the tiles can be a metre or two off, farther out they know terraces.
 const SLOPE: f32 = 1. / 1.5;
-/// Less than this is noise or a kerb, metres. The full height counts from the second.
-const NOISE: [f32; 2] = [0.4, 1.4];
-/// The same for a house. A survey only guesses the ground below one.
-const PLINTH: [f32; 2] = [0.8, 2.];
+const STEEP: f32 = 1.4;
 pub const MOST: f32 = 20.;
+/// Half the width of the way we drive with its shoulder, metres, and with a
+/// cell more: between two the ground starts to rise.
+pub const DRIVEN: f32 = 3.5;
 /// Level ground beside the kerb: a footway in town, a verge elsewhere, metres.
 const WALK: f32 = 2.4;
 const VERGE: f32 = 1.2;
@@ -36,23 +42,17 @@ const VERGE: f32 = 1.2;
 /// field starts: between two cells it would show in front. Metres.
 const WALL: f32 = 0.6;
 const FOOT: f32 = 0.9;
-/// A house needs no bank. It stands on its own cellar, whose wall may face
-/// the footway. Metres past the kerb where that begins, and metres up per
-/// metre from there.
-const CELLAR: [f32; 2] = [1.5, 2.];
-/// Share of the ground under a house that lies lower than its door.
-const DOOR: f32 = 0.35;
-
 /// What the map and the tiles say about each cell.
 pub struct Site {
-    /// Height above the sea, NaN where unknown.
-    pub height: Vec<f32>,
+    pub land: Rc<Land>,
     /// Metres past the nearest kerb, exact up to [`Site::RIM`] only.
     pub beyond: Vec<f32>,
-    /// Half the road's width along its middle, 0 elsewhere.
+    /// On a road, how high that lies above ours. NaN elsewhere.
     pub road: Vec<f32>,
     /// Metres of level footway or verge beside the kerb.
     pub walk: Vec<f32>,
+    /// The cells of the way we drive.
+    ours: Vec<usize>,
 }
 
 /// Level ground the map doesn't know, (east, north) of the anchor.
@@ -77,37 +77,39 @@ const _: () = assert!(street_map::SPAN == SPAN && street_map::land::SIZE == stre
 impl Site {
     const RIM: f32 = 3.9;
 
-    /// Below what the map drew. `height` lies on this grid about its anchor.
-    /// The way we drove is a road like any other, on the map or not.
-    pub fn new(map: &StreetMap, anchor: (f64, f64), height: Vec<f32>, driven: &[Level]) -> Self {
+    /// Below what the map drew, about its anchor. `driven` stays level.
+    pub fn new(map: &StreetMap, land: Rc<Land>, driven: &[Level]) -> Self {
         let cells = SIZE * SIZE;
-        let mut site = Self { height, beyond: vec![RIM; cells], road: vec![0.; cells], walk: vec![0.; cells] };
-        for (i, &p) in map.pixels().iter().enumerate() {
-            let cell = i / street_map::SIZE / MAP * SIZE + i % street_map::SIZE / MAP;
-            site.beyond[cell] = site.beyond[cell].min(RIM * (1. - f32::from(p) * (2. / 255.)));
-            site.walk[cell] = VERGE + (WALK - VERGE) * f32::from(map.near.land.cover[i][3]) / 255.;
+        let mut site = Self { land, beyond: vec![RIM; cells], road: vec![f32::NAN; cells], walk: vec![0.; cells], ours: vec![] };
+        // Each cell takes after the road whose middle is nearest for its width.
+        let mut off = vec![f32::MAX; cells];
+        site.land.roads(|at, radius, lift| around(&Level { at, radius }, |i| {
+            let d = centre(i).distance_squared(at) / (radius * radius);
+            if d < off[i] { (off[i], site.road[i]) = (d, lift); }
+        }));
+        let pixels = map.pixels();
+        for cell in 0..cells {
+            let first = (cell / SIZE * street_map::SIZE + cell % SIZE) * MAP;
+            let most = (0..MAP).flat_map(|y| &pixels[first + y * street_map::SIZE..][..MAP]).max().copied().unwrap_or(0);
+            site.beyond[cell] = RIM * (1. - f32::from(most) * (2. / 255.)).min(1.);
+            site.walk[cell] = VERGE + (WALK - VERGE) * f32::from(map.near.land.cover[first][3]) / 255.;
         }
-        for tile in map.networks() {
-            let (e, n) = local_position(anchor, tile.id.center());
-            let by = Vec2::new(e as f32, n as f32);
-            for way in tile.network.ways.iter().filter(|w| !w.structure) {
-                for s in way.line.windows(2) {
-                    let (a, b) = (s[0] + by, s[1] + by);
-                    if a.min(b).max_element() > SPAN / 2. || a.max(b).min_element() < -SPAN / 2. { continue; }
-                    let steps = (a.distance(b) / STEP * 2.).ceil().max(1.) as usize;
-                    for k in 0..=steps {
-                        let Some(i) = cell(a.lerp(b, k as f32 / steps as f32)) else { continue };
-                        site.road[i] = site.road[i].max(way.half);
-                    }
-                }
-            }
-        }
-        for l in driven {
-            if let Some(i) = cell(l.at) { site.road[i] = site.road[i].max(l.radius); }
-            around(l, |i| site.beyond[i] = -RIM);
-        }
+        let mut ours = vec![false; cells];
+        let mut level = |l: &Level| around(l, |i| ours[i] = true);
+        site.land.clone().driven(|at| level(&Level { at, radius: DRIVEN }));
+        driven.iter().for_each(level);
+        site.ours = (0..cells).filter(|&i| ours[i]).collect();
+        for &i in &site.ours { (site.beyond[i], site.road[i]) = (-RIM, 0.); }
         site
     }
+}
+
+/// Every mapped road under the street map, for [`Land::new`].
+pub fn ways(map: &StreetMap, anchor: (f64, f64)) -> impl Iterator<Item = (Vec2, &Way)> {
+    map.networks().flat_map(move |tile| {
+        let (e, n) = local_position(anchor, tile.id.center());
+        tile.network.ways.iter().map(move |w| (Vec2::new(e as f32, n as f32), w))
+    })
 }
 
 /// The cell under (east, north) of the anchor, and a cell's centre.
@@ -116,28 +118,91 @@ fn cell(p: Vec2) -> Option<usize> {
     (at.cmpge(Vec2::ZERO).all() && at.cmplt(Vec2::splat(SIZE as f32)).all()).then_some(at.y as usize * SIZE + at.x as usize)
 }
 
+/// The cells of a square about `middle`, reaching this far.
+pub fn near(middle: Vec2, reach: f32) -> impl Iterator<Item = usize> {
+    let [from, to] = [-reach, reach].map(|by| ((middle + by) / STEP + SIZE as f32 / 2.).round().to_array().map(|v| v.clamp(0., SIZE as f32) as usize));
+    Window { from, to }.cells()
+}
+
 pub fn centre(cell: usize) -> Vec2 {
     (Vec2::new((cell % SIZE) as f32, (cell / SIZE) as f32) + 0.5 - SIZE as f32 / 2.) * STEP
 }
 
 fn around(level: &Level, mut each: impl FnMut(usize)) {
+    if level.at.abs().max_element() > SPAN / 2. + level.radius { return; }
+    let [x, y] = (level.at / STEP + SIZE as f32 / 2.).floor().to_array().map(|v| v as i32);
     let reach = (level.radius / STEP).ceil() as i32;
-    for (dx, dy) in (-reach..=reach).flat_map(|x| (-reach..=reach).map(move |y| (x, y))) {
-        let by = Vec2::new(dx as f32, dy as f32) * STEP;
-        if by.length() > level.radius { continue; }
-        if let Some(i) = cell(level.at + by) { each(i); }
+    let most = (level.radius / STEP).powi(2);
+    let inside = 0..SIZE as i32;
+    for dy in (-reach..=reach).filter(|dy| inside.contains(&(y + dy))) {
+        for dx in (-reach..=reach).filter(|dx| inside.contains(&(x + dx))) {
+            if (dx * dx + dy * dy) as f32 <= most { each(((y + dy) * SIZE as i32 + x + dx) as usize); }
+        }
     }
 }
 
-/// The land above the nearest road, before anything holds it back.
+/// The land above our road, before anything holds it back.
 pub struct Relief {
-    height: Vec<f32>,
-    /// Height of the nearest road there, and metres past its kerb.
+    land: Rc<Land>,
+    /// How high the nearest road lies above ours.
     road: Vec<f32>,
-    gap: Vec<f32>,
-    /// Lift by the tiles alone, and the most a bank from the mapped kerb allows.
+    /// Lift by the tiles alone.
     rise: Vec<f32>,
+    /// The most a bank from the mapped kerb allows, and the least that
+    /// carries the roads above ours. Empty without any.
     bank: Vec<f32>,
+    support: Vec<f32>,
+    ours: Vec<usize>,
+    /// The banks where the car saw nothing, and the ground with them.
+    banked: Vec<f32>,
+    lift: Vec<f32>,
+}
+
+impl Relief {
+    /// On a road above ours, or beside it on its footway.
+    fn carries(&self, cell: usize) -> bool {
+        self.road[cell] > 0.05 && self.bank[cell] <= self.road[cell]
+    }
+
+    /// The ground where banks let it rise `up`. Between two roads too close
+    /// for one the tiles say where it steps up, but never at the foot of the
+    /// lower one.
+    fn carried(&self, cell: usize, up: f32) -> f32 {
+        let down = self.support.get(cell).map_or(0., |&v| v);
+        let foot = self.bank[cell] - self.road[cell];
+        if down > up && (foot <= 0. || foot > from_foot(1.)) { self.wanted(cell).clamp(up, down) } else { up }
+    }
+
+    /// The height the tiles or the road there ask for.
+    fn wanted(&self, cell: usize) -> f32 {
+        if self.bank[cell] <= self.road[cell] { self.road[cell] } else { self.rise[cell] }
+    }
+}
+
+/// Cells from the first row and column up to the last.
+#[derive(Clone, Copy)]
+struct Window {
+    from: [usize; 2],
+    to: [usize; 2],
+}
+
+impl Window {
+    const ALL: Self = Self { from: [0; 2], to: [SIZE; 2] };
+    const NONE: Self = Self { from: [SIZE; 2], to: [0; 2] };
+
+    fn add(&mut self, cell: usize) {
+        for (k, at) in [cell % SIZE, cell / SIZE].into_iter().enumerate() {
+            (self.from[k], self.to[k]) = (self.from[k].min(at), self.to[k].max(at + 1));
+        }
+    }
+
+    fn grow(self, by: usize) -> Self {
+        Self { from: self.from.map(|v| v.saturating_sub(by)), to: self.to.map(|v| (v + by).min(SIZE)) }
+    }
+
+    fn cells(self) -> impl DoubleEndedIterator<Item = usize> {
+        (self.from[1]..self.to[1]).flat_map(move |y| y * SIZE + self.from[0]..y * SIZE + self.to[0])
+    }
 }
 
 #[derive(Clone, Default)]
@@ -166,50 +231,25 @@ fn felt(raw: f32, noise: [f32; 2]) -> f32 {
     (raw * smoothstep(noise[0], noise[1], raw)).clamp(0., MOST)
 }
 
-/// Mean over `2 * reach + 1` cells both ways, three times: about a Gaussian.
-fn blur(field: &mut Vec<f32>, reach: usize) {
-    let mut out = vec![0.; field.len()];
-    // Each pass goes along the rows and transposes.
-    for _ in 0..6 {
-        for (y, row) in field.chunks_exact(SIZE).enumerate() {
-            let at = |x: isize| row[x.clamp(0, SIZE as isize - 1) as usize];
-            let mut sum: f32 = (0..=2 * reach).map(|k| at(k as isize - reach as isize)).sum();
-            for x in 0..SIZE {
-                out[x * SIZE + y] = sum / (2 * reach + 1) as f32;
-                sum += at((x + reach + 1) as isize) - at(x as isize - reach as isize);
+/// `road` at the nearest cell that has one, the lower of two as near. Looks
+/// around in ever wider squares.
+fn nearest(road: &[f32], cell: usize) -> f32 {
+    if !road[cell].is_nan() { return road[cell]; }
+    let (x, y) = ((cell % SIZE) as i32, (cell / SIZE) as i32);
+    let mut best = (i32::MAX, 0.);
+    for ring in 1..SIZE as i32 {
+        // A corner is farther than the next square's sides.
+        if best.0 < ring * ring { break; }
+        for k in -ring..=ring {
+            for (dx, dy) in [(k, -ring), (k, ring), (-ring, k), (ring, k)] {
+                let (x, y, d) = (x + dx, y + dy, dx * dx + dy * dy);
+                if d > best.0 || !(0..SIZE as i32).contains(&x) || !(0..SIZE as i32).contains(&y) { continue; }
+                let lift = road[y as usize * SIZE + x as usize];
+                if !lift.is_nan() && (d < best.0 || lift < best.1) { best = (d, lift); }
             }
         }
-        std::mem::swap(field, &mut out);
     }
-}
-
-/// Each cell's nearest seed (8-neighbour vector propagation), `u32::MAX`
-/// without any.
-fn nearest(seeds: impl Fn(usize) -> bool) -> Vec<u32> {
-    let mut from: Vec<u32> = (0..SIZE * SIZE).map(|i| if seeds(i) { i as u32 } else { u32::MAX }).collect();
-    let away = |i: usize, s: u32| {
-        if s == u32::MAX { return i32::MAX; }
-        let s = s as usize;
-        let (dx, dy) = ((i % SIZE) as i32 - (s % SIZE) as i32, (i / SIZE) as i32 - (s / SIZE) as i32);
-        dx * dx + dy * dy
-    };
-    let mut scan = |rows: &mut dyn Iterator<Item = usize>, side: isize| {
-        for y in rows {
-            let mut take = |i: usize, dx: isize, dy: isize| {
-                let (x, y) = ((i % SIZE) as isize + dx, (i / SIZE) as isize + dy);
-                if !(0..SIZE as isize).contains(&x) || !(0..SIZE as isize).contains(&y) { return; }
-                let s = from[y as usize * SIZE + x as usize];
-                if away(i, s) < away(i, from[i]) { from[i] = s; }
-            };
-            for x in 0..SIZE {
-                for (dx, dy) in [(-1, 0), (-1, side), (0, side), (1, side)] { take(y * SIZE + x, dx, dy); }
-            }
-            for x in (0..SIZE).rev() { take(y * SIZE + x, 1, 0); }
-        }
-    };
-    scan(&mut (0..SIZE), -1);
-    scan(&mut (0..SIZE).rev(), 1);
-    from
+    best.1
 }
 
 /// How high a bank gets `past` metres from its foot.
@@ -219,59 +259,79 @@ fn from_foot(past: f32) -> f32 {
     past.max(0.) * SLOPE
 }
 
-/// The highest ground under `want` that rises no steeper than [`SLOPE`], and
-/// by a further `step` behind a wall.
-fn bank(want: &mut [f32], step: &[f32]) {
+/// Visits each cell there and back with the neighbours visited before it, and
+/// the metres up a bank gets from one to the other. At the border the cell
+/// stands in for those that are missing.
+fn sweep(window: Window, mut each: impl FnMut(usize, [(usize, f32); 4])) {
     let (near, far) = (SLOPE * STEP, SLOPE * STEP * SQRT_2);
-    let mut scan = |cells: &mut dyn Iterator<Item = usize>, side: isize| {
-        for i in cells {
-            if want[i] <= 0. { continue; }
-            let (x, y) = ((i % SIZE) as isize, (i / SIZE) as isize);
-            for (dx, dy, rise) in [(side, 0, near), (-side, side, far), (0, side, near), (side, side, far)] {
-                let (x, y) = (x + dx, y + dy);
-                if (0..SIZE as isize).contains(&x) && (0..SIZE as isize).contains(&y) {
-                    let j = y as usize * SIZE + x as usize;
-                    want[i] = want[i].min(want[j] + rise + (step[i] - step[j]).max(0.));
-                }
-            }
-        }
+    let mut scan = |i: usize, there: bool| {
+        let (x, y) = (i % SIZE, i / SIZE);
+        let (left, right) = (x > 0, x < SIZE - 1);
+        let or = |is: bool, j: usize| if is { j } else { i };
+        each(i, if there {
+            let below = y > 0;
+            [(or(left, i.wrapping_sub(1)), near), (or(below && right, (i + 1).wrapping_sub(SIZE)), far),
+                (or(below, i.wrapping_sub(SIZE)), near), (or(below && left, i.wrapping_sub(SIZE + 1)), far)]
+        } else {
+            let above = y < SIZE - 1;
+            [(or(right, i + 1), near), (or(above && left, i + SIZE - 1), far), (or(above, i + SIZE), near), (or(above && right, i + SIZE + 1), far)]
+        });
     };
+    for i in window.cells() { scan(i, true); }
+    for i in window.cells().rev() { scan(i, false); }
+}
+
+/// The highest ground under `want` that rises no steeper than [`SLOPE`], or
+/// [`STEEP`] where `most` sets no bound, and by a further `step` behind a wall.
+fn bank(want: &mut [f32], most: &[f32], step: &[f32], window: Window) {
     // A way around the end of a wall can turn back.
     let walls = step.iter().any(|&s| s > 0.);
     for _ in 0..if walls { 2 } else { 1 } {
-        scan(&mut (0..SIZE * SIZE), -1);
-        scan(&mut (0..SIZE * SIZE).rev(), 1);
+        sweep(window, |i, before| {
+            let mut least = want[i];
+            if least <= 0. { return; }
+            let steeper = if most[i] < MOST { 1. } else { STEEP / SLOPE };
+            for (j, rise) in before {
+                // Half a million of these: in wasm `f32::min` is a call.
+                let behind = if walls && step[i] > step[j] { step[i] - step[j] } else { 0. };
+                let up = want[j] + rise * steeper + behind;
+                if up < least { least = up; }
+            }
+            want[i] = least;
+        });
     }
 }
 
 impl Relief {
-    /// None without a road to measure from, or where nothing rises.
-    pub fn new(site: Site) -> Option<Rc<Self>> {
-        let Site { height, beyond, road: middle, walk } = site;
-        let known = |i: usize| middle[i] > 0. && height[i].is_finite();
-        let from = nearest(known);
-        if from[0] == u32::MAX { return None; }
-        // The road's height, without the noise and the odd car on it.
-        let mut along: Vec<f32> = (0..height.len()).map(|i| if known(i) { height[i] } else { 0. }).collect();
-        let mut weight: Vec<f32> = (0..height.len()).map(|i| f32::from(u8::from(known(i)))).collect();
-        blur(&mut along, 2);
-        blur(&mut weight, 2);
-        let road: Vec<f32> = from.iter().map(|&s| along[s as usize] / weight[s as usize]).collect();
-        // Halfway between two roads the reference changes. Soften that seam.
-        let mut soft = road.clone();
-        blur(&mut soft, 4);
-        let mut gap = vec![0.; height.len()];
-        let mut rise = vec![0.; height.len()];
-        for i in 0..height.len() {
-            let s = from[i] as usize;
-            let away = centre(i).distance(centre(s));
-            gap[i] = if beyond[i] < Site::RIM { beyond[i] } else { (away - middle[s]).max(Site::RIM) };
-            let edge = [i % SIZE, i / SIZE].iter().any(|&k| k == 0 || k == SIZE - 1);
-            if edge || height[i].is_nan() { continue; }
-            rise[i] = felt(height[i] - road[i] - (soft[i] - road[i]) * smoothstep(4., 16., away), NOISE);
+    pub fn new(site: Site) -> Rc<Self> {
+        let Site { land, beyond, road, walk, ours } = site;
+        let above = land.above();
+        let cells = above.len();
+        let roads = road.iter().any(|v| !v.is_nan());
+        let (mut rise, mut bank, mut level) = (vec![0.; cells], vec![MOST; cells], vec![0.; cells]);
+        for i in 0..cells {
+            // Beyond the field the ground is flat.
+            let edge = [i % SIZE, i / SIZE].iter().map(|&k| k.min(SIZE - 1 - k)).min().unwrap_or(0) as f32 * STEP * SLOPE;
+            let past = beyond[i] - walk[i];
+            if beyond[i] < Site::RIM {
+                if roads { level[i] = nearest(&road, i).min(edge); }
+                bank[i] = level[i] + from_foot(past);
+            }
+            if above[i].is_finite() { rise[i] = felt(above[i], NOISE).min(edge); }
         }
-        let bank = (0..height.len()).map(|i| if beyond[i] < Site::RIM { from_foot(beyond[i] - walk[i]) } else { MOST }).collect();
-        rise.iter().any(|&v| v > 0.05).then(|| Rc::new(Self { height, road, gap, rise, bank }))
+        let mut support: Vec<f32> = vec![];
+        if level.iter().any(|&v| v > 0.05) {
+            support = (0..cells).map(|i| if bank[i] <= level[i] { level[i] } else { 0. }).collect();
+            sweep(Window::ALL, |i, before| for (j, fall) in before {
+                if support[j] - fall > support[i] { support[i] = support[j] - fall; }
+            });
+        }
+        if rise.iter().all(|&v| v < 0.05) { rise.fill(0.); }
+        let mut relief = Self { land, road: level, rise, bank, support, ours, banked: vec![], lift: vec![] };
+        relief.banked = (0..cells).map(|i| relief.wanted(i).min(relief.bank[i])).collect();
+        self::bank(&mut relief.banked, &relief.bank, &vec![0.; cells], Window::ALL);
+        relief.lift = (0..cells).map(|i| relief.carried(i, relief.banked[i])).collect();
+        Rc::new(relief)
     }
 }
 
@@ -279,27 +339,40 @@ impl Field {
     /// `seen` is what the car remembers of the road's edges, `level` other
     /// ground that something stood on.
     pub fn new(relief: &Rc<Relief>, seen: &[Edge], level: &[Level]) -> Self {
-        let mut lift: Vec<f32> = relief.rise.iter().zip(&relief.bank).map(|(&v, &b)| v.min(b)).collect();
-        let mut step = vec![0.; lift.len()];
+        let (mut lift, mut seat) = (relief.lift.clone(), Window::NONE);
+        for e in seen { seat.add(e.cell); }
+        for l in level { around(l, |i| seat.add(i)); }
+        // What was seen counts no farther than the highest bank reaches.
+        let window = seat.grow((MOST / SLOPE / STEP) as usize + 1);
+        let mut want = relief.banked.clone();
+        for i in window.cells() { want[i] = relief.wanted(i).min(relief.bank[i]); }
+        let mut step = vec![0.; want.len()];
+        let mut flat = vec![];
         for e in seen {
+            if e.past < 0. { flat.push(e.cell); }
             // The mapped kerb can be metres off. The measured one holds, and
             // the map draws a footway behind a low one.
             let wall = e.height > WALL;
             let start = if wall { FOOT } else { WALK };
-            if e.past < start { lift[e.cell] = 0.; } else if e.past < Site::RIM {
-                lift[e.cell] = relief.rise[e.cell].min(if wall { MOST } else { from_foot(e.past - start) });
+            if e.past < start { want[e.cell] = 0.; } else if e.past < Site::RIM {
+                want[e.cell] = relief.rise[e.cell].min(if wall { MOST } else { from_foot(e.past - start) });
             }
             // The scans stop at 1.5 m, so the wall takes its height from here.
             if wall && e.past >= start { step[e.cell] = relief.rise[e.cell].min(2.5 * e.past); }
         }
-        for l in level { around(l, |i| lift[i] = 0.); }
-        bank(&mut lift, &step);
+        for l in level { around(l, |i| { want[i] = 0.; flat.push(i); }); }
+        // Whatever was seen there, we drove on it.
+        for &i in &relief.ours { want[i] = 0.; }
+        bank(&mut want, &relief.bank, &step, window);
+        for i in window.cells() { lift[i] = relief.carried(i, want[i]); }
+        for i in flat.into_iter().filter(|&i| !relief.carries(i)) { lift[i] = 0.; }
         Self { lift, relief: Some(relief.clone()) }
     }
 
     /// Whether it looks different anywhere.
     pub fn differs(&self, other: &Self) -> bool {
-        self.lift.len() != other.lift.len() || self.lift.iter().zip(&other.lift).any(|(a, b)| (a - b).abs() > 0.15)
+        let land = |f: &Self| f.relief.as_ref().map(|r| Rc::as_ptr(&r.land));
+        land(self) != land(other) || self.lift.len() != other.lift.len() || self.lift.iter().zip(&other.lift).any(|(a, b)| (a - b).abs() > 0.15)
     }
 
     /// The lift at (east, north) metres from the anchor.
@@ -307,17 +380,9 @@ impl Field {
         between(&self.lift, p)
     }
 
-    /// How high a house stands with this ground (east, north) under it. One
-    /// road counts for all of it, and one height: no house leans.
-    pub fn stand(&self, under: impl Iterator<Item = [f32; 2]>) -> f32 {
-        let Some(relief) = &self.relief else { return 0. };
-        let cells: Vec<usize> = under.filter_map(|p| cell(p.into())).filter(|&i| relief.height[i].is_finite()).collect();
-        let Some(&front) = cells.iter().min_by(|a, b| relief.gap[**a].total_cmp(&relief.gap[**b])) else { return 0. };
-        let mut heights: Vec<f32> = cells.iter().map(|&i| relief.height[i]).collect();
-        let door = (heights.len() as f32 * DOOR) as usize;
-        let door = *heights.select_nth_unstable_by(door, f32::total_cmp).1;
-        let wall = (relief.gap[front] - CELLAR[0]).max(0.) * CELLAR[1];
-        felt((door - relief.road[front]).min(wall), PLINTH)
+    /// Whether a road above ours lies there.
+    pub fn carries(&self, p: Vec2) -> bool {
+        self.relief.as_ref().zip(cell(p)).is_some_and(|(r, i)| r.carries(i))
     }
 }
 
@@ -351,12 +416,16 @@ impl Hillside {
     pub fn replace(&mut self, anchor: (f64, f64), field: Field) {
         let (e, n) = local_position(self.anchor, anchor);
         let by = Vec2::new(e as f32, n as f32);
-        self.before = (0..SIZE * SIZE).map(|i| self.at((centre(i) + by).into())).collect();
+        self.rising = self.flat();
+        self.before = match by == Vec2::ZERO && self.eased >= 1. && !self.field.lift.is_empty() {
+            true => std::mem::take(&mut self.field.lift),
+            false => (0..SIZE * SIZE).map(|i| self.at((centre(i) + by).into())).collect(),
+        };
         self.blocks = [false; BLOCKS * BLOCKS];
         for (i, _) in self.before.iter().zip(field.lift.iter().chain(std::iter::repeat(&0.))).enumerate().filter(|(_, (a, b))| a.max(**b) > 0.02) {
             self.blocks[i / SIZE * BLOCKS / SIZE * BLOCKS + i % SIZE * BLOCKS / SIZE] = true;
         }
-        (self.rising, self.anchor, self.field, self.eased) = (self.flat(), anchor, field, 0.);
+        (self.anchor, self.field, self.eased) = (anchor, field, 0.);
         self.fields += 1;
         self.steps += 1;
     }
@@ -381,16 +450,14 @@ impl Hillside {
         [(0, strength), (1, self.eased)].map(|(i, w)| [inv.x_axis[i] / SPAN, inv.z_axis[i] / SPAN, inv.w_axis[i] / SPAN + 0.5, w])
     }
 
-    /// Whether anything rises within a quad of the scene.
-    pub fn raises(&self, geo: &GeoFrame, corners: &[[f32; 2]; 4]) -> bool {
-        let inv = geo.enu_to_scene(self.anchor).inverse();
+    /// Whether anything rises within a quad of the scene. `inv` leads from
+    /// there to the anchor.
+    pub fn raises(&self, inv: &Mat4, corners: &[[f32; 2]; 4]) -> bool {
         let corners = corners.map(|[x, z]| inv.transform_point3(glam::Vec3::new(x, 0., z)).xy());
-        let block = |p: Vec2| ((p / SPAN + 0.5) * BLOCKS as f32).floor();
-        let (lo, hi) = (block(corners.into_iter().reduce(Vec2::min).unwrap()), block(corners.into_iter().reduce(Vec2::max).unwrap()));
-        (0..BLOCKS * BLOCKS).any(|i| {
-            let at = Vec2::new((i % BLOCKS) as f32, (i / BLOCKS) as f32);
-            self.blocks[i] && at.cmpge(lo).all() && at.cmple(hi).all()
-        })
+        let block = |p: Vec2| ((p / SPAN + 0.5) * BLOCKS as f32).floor().to_array().map(|v| v as i32);
+        let ([west, south], [east, north]) = (block(corners.into_iter().reduce(Vec2::min).unwrap()), block(corners.into_iter().reduce(Vec2::max).unwrap()));
+        let within = |lo: i32, hi: i32| lo.max(0) as usize..(hi + 1).clamp(0, BLOCKS as i32) as usize;
+        within(south, north).any(|y| within(west, east).any(|x| self.blocks[y * BLOCKS + x]))
     }
 
     pub fn ease(&mut self, seconds: Option<f32>) -> bool {
@@ -406,33 +473,41 @@ impl Hillside {
 }
 
 /// How high the parts of one building tile stand, a byte each.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Raised {
     fields: u64,
     steps: u64,
+    /// What `parts` were measured on.
+    land: Option<Rc<Land>>,
     /// Metres before and after the field changed.
     parts: Vec<[f32; 2]>,
     eased: f32,
 }
 
 impl Raised {
-    /// Follows the field. True when what is drawn changed.
+    /// Follows the field. True when a height drawn changed.
     pub fn follow(&mut self, hills: &Hillside, plan: &Plan) -> bool {
         if self.steps == hills.steps && (self.parts.len() == plan.parts.len() || hills.fields == 0) { return false; }
-        if self.fields != hills.fields || self.parts.len() != plan.parts.len() {
-            let (e, n) = local_position(hills.anchor, plan.tile.center());
-            let after = stands(&hills.field, plan, [e as f32, n as f32]);
+        let first = self.parts.len() != plan.parts.len();
+        if self.fields != hills.fields || first {
+            let land = hills.field.relief.as_ref().map(|r| &r.land);
+            // The same land under another roadside: every house stays.
+            let same = !first && self.land.as_ref().map(Rc::as_ptr) == land.map(Rc::as_ptr);
+            let after = if same { self.parts.iter().map(|p| p[1]).collect() } else {
+                let (e, n) = local_position(hills.anchor, plan.tile.center());
+                land.map_or_else(|| vec![0.; plan.parts.len()], |land| stands(land, plan, Vec2::new(e as f32, n as f32)))
+            };
             // A tile that loads later stands where it belongs at once.
             let late = self.parts.is_empty() && !hills.rising;
             self.parts = after.into_iter().enumerate().map(|(i, to)| [if late { to } else { self.shown(i) }, to]).collect();
-            self.fields = hills.fields;
+            (self.fields, self.land) = (hills.fields, land.cloned());
         }
         (self.steps, self.eased) = (hills.steps, hills.eased);
-        true
+        first || self.parts.iter().any(|[from, to]| from != to)
     }
 
     fn shown(&self, part: usize) -> f32 {
-        self.parts.get(part).map_or(0., |[from, to]| from + (to - from) * self.eased)
+        self.parts.get(part).map_or(0., |&[from, to]| if self.eased < 1. { from + (to - from) * self.eased } else { to })
     }
 
     pub fn most(&self) -> f32 {
@@ -447,26 +522,10 @@ impl Raised {
     }
 }
 
-/// Every part's lift, with the tile's centre at `tile` metres from the anchor.
-fn stands(field: &Field, plan: &Plan, tile: [f32; 2]) -> Vec<f32> {
-    let mut lifts = vec![0.; plan.parts.len()];
-    if field.lift.is_empty() { return lifts; }
-    let reach = SPAN / 2.;
+/// Every part's lift, with the tile's centre at `by` metres from the anchor.
+fn stands(land: &Land, plan: &Plan, by: Vec2) -> Vec<f32> {
     let ground = |p: &super::buildings_mesh::Part| p.min_height < 0.5 || p.canopy();
-    for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| ground(p)) {
-        let (lo, hi) = ([0, 1].map(|k| part.min[k] + tile[k]), [0, 1].map(|k| part.max[k] + tile[k]));
-        if lo.iter().any(|&v| v > reach) || hi.iter().any(|&v| v < -reach) { continue; }
-        // About a hundred points, and at least one.
-        let step = ((hi[0] - lo[0]) * (hi[1] - lo[1]) / 100.).sqrt().max(1.);
-        let mut under = vec![];
-        for i in 0..((hi[0] - lo[0]) / step).ceil() as usize {
-            for j in 0..((hi[1] - lo[1]) / step).ceil() as usize {
-                let p = [part.min[0] + (i as f32 + 0.5) * step, part.min[1] + (j as f32 + 0.5) * step];
-                if plan.distance(id as u32, p) <= 0. { under.push([p[0] + tile[0], p[1] + tile[1]]); }
-            }
-        }
-        lifts[id] = field.stand(under.into_iter());
-    }
+    let mut lifts: Vec<f32> = plan.parts.iter().enumerate().map(|(id, p)| if ground(p) { land.stand(plan, id as u32, by) } else { 0. }).collect();
     // Upper parts ride on whatever carries them.
     for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| !ground(p)) {
         let middle = [0, 1].map(|k| (part.min[k] + part.max[k]) / 2.);
@@ -483,6 +542,7 @@ fn stands(field: &Field, plan: &Plan, tile: [f32; 2]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use super::roads::WIDE;
     use super::*;
     use crate::analysis::geo::Registration;
     use crate::analysis::pose::{pose_at, Poses};
@@ -528,13 +588,38 @@ mod tests {
     /// (east, north).
     fn site(height: impl Fn(f32, f32) -> f32) -> (Site, (f64, f64)) {
         let mut plan = plan(&[]);
-        plan.roads = vec![super::street_map::network::tests::road(Class::Residential, false, &[[0., -300.], [0., 300.]])];
+        plan.roads = vec![road(&[[0., -300.], [0., 300.]])];
+        built(&frame(), &plan, height, north)
+    }
+
+    fn road(line: &[[f32; 2]]) -> crate::scenery::details::Road {
+        super::street_map::network::tests::road(Class::Residential, false, line)
+    }
+
+    /// The map as drawn from `frame`, on the same land.
+    fn built(frame: &GeoFrame, plan: &Plan, height: impl Fn(f32, f32) -> f32, route: impl Fn((f64, f64)) -> Vec<Vec2>) -> (Site, (f64, f64)) {
         let mut map = StreetMap::default();
-        map.update(&frame(), |_| vec![], std::iter::once(&plan), &Nearby::default(), || true);
+        map.update(frame, |_| vec![], std::iter::once(plan), &Nearby::default(), || true);
         let anchor = map.anchor().unwrap();
         let (e, n) = local_position(place().center(), anchor);
-        let height = (0..SIZE * SIZE).map(|i| { let p = centre(i); height(p.x + e as f32, p.y + n as f32) }).collect();
-        (Site::new(&map, anchor, height, &[]), anchor)
+        let height = (0..WIDE * WIDE).map(|i| {
+            let p = (Vec2::new((i % WIDE) as f32, (i / WIDE) as f32) + 0.5 - WIDE as f32 / 2.) * STEP;
+            height(p.x + e as f32, p.y + n as f32)
+        }).collect();
+        let land = Land::new(height, ways(&map, anchor), &route(anchor)).unwrap();
+        (Site::new(&map, Rc::new(land), &[]), anchor)
+    }
+
+    /// The highest ground there.
+    fn risen(height: impl Fn(f32, f32) -> f32) -> f32 {
+        Field::new(&Relief::new(site(height).0), &[], &[]).lift.into_iter().fold(0., f32::max)
+    }
+
+    /// The way we drive, as the car comes along the street: past the anchor
+    /// to the north.
+    fn north(anchor: (f64, f64)) -> Vec<Vec2> {
+        let (e, n) = local_position(anchor, place().center());
+        (-60..60).map(|k| Vec2::new(e as f32, n as f32 + 4. * k as f32)).collect()
     }
 
     fn lift(field: &Field, e: f32) -> f32 {
@@ -545,22 +630,23 @@ mod tests {
     fn a_street_that_climbs_raises_nothing() {
         // Eight percent, as the land beside it, on any datum.
         for datum in [0., 480.] {
-            assert!(Relief::new(site(|_, n| datum + 0.08 * n + 0.2 * (n * 0.9).sin()).0).is_none());
+            assert!(risen(|_, n| datum + 0.08 * n + 0.2 * (n * 0.9).sin()) < 0.05);
         }
         // Lower land stays level, and so does land of unknown height.
-        assert!(Relief::new(site(|e, _| 400. - 0.3 * e.abs()).0).is_none());
-        assert!(Relief::new(site(|e, _| if e.abs() < 8. { 400. } else { f32::NAN }).0).is_none());
+        assert!(risen(|e, _| 400. - 0.3 * e.abs()) < 0.05);
+        assert!(risen(|e, _| if e.abs() < 8. { 400. } else { f32::NAN }) < 0.05);
     }
 
     #[test]
     fn a_terrace_rises_behind_the_footway_no_steeper_than_a_bank() {
         let terrace = |e: f32, n: f32| 400. + 0.05 * n + if e > 9. { 6. } else { 0. };
-        let relief = Relief::new(site(terrace).0).unwrap();
+        let relief = Relief::new(site(terrace).0);
         let field = Field::new(&relief, &[], &[]);
         // The road, its kerbs and the other side.
         for e in -40..=5 { assert_eq!(lift(&field, e as f32), 0., "{e}"); }
         let along: Vec<f32> = (0..60).map(|e| lift(&field, e as f32)).collect();
-        assert!(along.windows(2).all(|w| w[1] >= w[0] - 1e-3 && w[1] - w[0] < SLOPE + 0.05), "{along:?}");
+        // Gently near the kerb, where the tiles can be off.
+        assert!(along.windows(2).enumerate().all(|(e, w)| w[1] >= w[0] - 1e-3 && w[1] - w[0] < if e < 6 { SLOPE } else { STEEP } + 0.05), "{along:?}");
         assert!((along[30] - 6.).abs() < 0.2 && along[10] < 4.);
         // A parked car on the bank stands on level ground.
         let parked = Field::new(&relief, &[], &[Level { at: Vec2::new(16., 10.), radius: 2. }]);
@@ -573,12 +659,11 @@ mod tests {
     fn a_bank_begins_in_a_line_along_a_street_that_runs_askew() {
         let across = Vec2::new(0.8, -0.6);
         let mut streets = plan(&[]);
-        streets.roads = vec![super::street_map::network::tests::road(Class::Residential, false, &[[-180., -240.], [180., 240.]])];
-        let mut map = StreetMap::default();
-        map.update(&frame(), |_| vec![], std::iter::once(&streets), &Nearby::default(), || true);
-        let height = |i| if centre(i).dot(across) > 4. { 405. } else { 400. };
-        let site = Site::new(&map, map.anchor().unwrap(), (0..SIZE * SIZE).map(height).collect(), &[]);
-        let field = Field::new(&Relief::new(site).unwrap(), &[], &[]);
+        streets.roads = vec![road(&[[-180., -240.], [180., 240.]])];
+        // About the tile's centre, where the anchor is.
+        let height = |e: f32, n: f32| if Vec2::new(e, n).dot(across) > 4. { 405. } else { 400. };
+        let (site, _) = built(&frame(), &streets, height, |_| (-50..50).map(|k| across.perp() * 4. * k as f32).collect());
+        let field = Field::new(&Relief::new(site), &[], &[]);
         let foot: Vec<f32> = (-120..120).map(|k| {
             let on = -across.perp() * k as f32 * 0.5;
             (0..400).map(|d| d as f32 * 0.05).find(|&d| field.at((on + across * d).into()) > 0.3).unwrap()
@@ -589,7 +674,7 @@ mod tests {
 
     #[test]
     fn the_ground_steps_up_behind_a_measured_wall_only() {
-        let relief = Relief::new(site(|e, _| if e > 6. { 404. } else { 400. }).0).unwrap();
+        let relief = Relief::new(site(|e, _| if e > 6. { 404. } else { 400. }).0);
         let edges = |height: f32| -> Vec<Edge> {
             (0..SIZE * SIZE).filter(|&i| centre(i).length() < 30.).map(|cell| Edge { cell, past: (centre(cell).x - 6.).clamp(-4., 4.), height }).collect()
         };
@@ -603,11 +688,104 @@ mod tests {
         assert!((hills.land([8., 0.]) - 4.).abs() < 0.1 && hills.land([3., 0.]) == 0.);
     }
 
+    /// The land with more roads (east, north) beside our street.
+    fn beside(roads: &[&[[f32; 2]]], height: impl Fn(f32, f32) -> f32) -> (Site, (f64, f64)) {
+        let mut plan = plan(&[]);
+        plan.roads = std::iter::once(&[[0., -300.], [0., 300.]][..]).chain(roads.iter().copied()).map(road).collect();
+        built(&frame(), &plan, height, north)
+    }
+
+    #[test]
+    fn a_road_on_the_terrace_above_ours_is_level_and_carried() {
+        // It climbs away from ours, on land that also leans to the west.
+        let (site, _) = beside(&[&[[24., -300.], [24., 300.]]], |e, n| 400. + smoothstep(8., 20., e) * (5. + 0.02 * n + 0.1 * (e - 24.)));
+        let field = Field::new(&Relief::new(site), &[], &[]);
+        for n in [-60., 0., 60.] {
+            let across: Vec<f32> = (0..=40).map(|e| field.at([e as f32, n])).collect();
+            assert!(across[..=4].iter().all(|&h| h == 0.), "{across:?}");
+            let up = 5. + 0.02 * n;
+            assert!(across[21..=27].iter().all(|h| (h - up).abs() < 0.25), "{n}: {across:?}");
+            assert!(across.windows(2).all(|w| (w[1] - w[0]).abs() < 1.), "{across:?}");
+        }
+        assert!(field.carries(Vec2::new(24., 0.)) && !field.carries(Vec2::ZERO) && !field.carries(Vec2::new(14., 0.)));
+        // Whatever drives up there doesn't press the road down.
+        let relief = field.relief.unwrap();
+        let spot = Field::new(&relief, &[], &[Level { at: Vec2::new(24., 0.), radius: 2. }]);
+        assert!((spot.at([24., 0.]) - 5.).abs() < 0.25);
+    }
+
+    /// No room for a bank, and no wall seen yet.
+    #[test]
+    fn a_road_right_above_ours_keeps_its_height_and_ours_stays_down() {
+        let (site, _) = beside(&[&[[9.5, -300.], [9.5, 300.]]], |e, _| if e > 5.5 { 405.5 } else { 400. });
+        let field = Field::new(&Relief::new(site), &[], &[]);
+        for e in -35..=35 { assert_eq!(lift(&field, e as f32 * 0.1), 0., "{e}"); }
+        for e in [8., 9.5, 11.] { assert!((lift(&field, e) - 5.5).abs() < 0.3, "{e}: {}", lift(&field, e)); }
+    }
+
+    /// The map may pave more than there is room for: up to a wall and past it.
+    #[test]
+    fn a_wall_on_the_mapped_road_knows_the_hill_behind_it_and_our_way_stays_down() {
+        let (site, _) = site(|e, _| if e > 2. { 406. } else { 400. });
+        let wall: Vec<Edge> = (-20..=20).flat_map(|n| (0..5).map(move |k| (2.2 + k as f32 * STEP, n as f32 * STEP)))
+            .map(|(e, n)| Edge { cell: cell(Vec2::new(e, n)).unwrap(), past: e - 1.2, height: 2. }).collect();
+        let relief = Relief::new(site);
+        let field = Field::new(&relief, &wall, &[]);
+        for e in -30..=30 { assert_eq!(lift(&field, e as f32 * 0.1), 0., "{e}"); }
+        // The wall is drawn as high as the land behind it.
+        assert!(between(&relief.rise, [4., 0.]) > 5.);
+    }
+
+    /// Only the ground about what was seen is shaped again.
+    #[test]
+    fn what_was_seen_changes_nothing_farther_off() {
+        let (site, _) = site(|e, n| 400. + if (6. ..100.).contains(&e) { 12. + 0.02 * n } else { 0. });
+        let relief = Relief::new(site);
+        let wall: Vec<Edge> = (-10..=10).map(|n| Edge { cell: cell(Vec2::new(6.8, n as f32 * STEP)).unwrap(), past: 2.5, height: 3. }).collect();
+        // Nothing rises there anyway, but now all of the field is.
+        let far = [[-185., -185.], [185., 185.]].map(|at| Level { at: at.into(), radius: 1. });
+        let (near, all) = (Field::new(&relief, &wall, &[]), Field::new(&relief, &wall, &far));
+        assert!(near.differs(&Field::new(&relief, &[], &[])));
+        for (i, (a, b)) in near.lift.iter().zip(&all.lift).enumerate() { assert!((a - b).abs() < 0.01, "{}: {a} {b}", centre(i)); }
+    }
+
+    #[test]
+    fn between_two_roads_as_near_the_lower_one_counts() {
+        let mut road = vec![f32::NAN; SIZE * SIZE];
+        let at = |x: usize, y: usize| y * SIZE + x;
+        (road[at(97, 100)], road[at(103, 100)], road[at(100, 104)]) = (6., 2., 0.);
+        assert_eq!([at(100, 100), at(97, 100), at(98, 100), at(100, 103)].map(|i| nearest(&road, i)), [2., 6., 6., 0.]);
+    }
+
+    #[test]
+    fn a_side_street_climbs_from_where_it_leaves_ours() {
+        let (site, _) = beside(&[&[[0., 10.], [120., 10.]]], |e, _| 400. + 0.1 * e.max(0.));
+        let field = Field::new(&Relief::new(site), &[], &[]);
+        let up: Vec<f32> = (0..=100).map(|e| lift(&field, e as f32)).collect();
+        assert!(up[..4].iter().all(|&h| h == 0.) && (up[60] - 6.).abs() < 0.3, "{up:?}");
+        assert!(up.windows(2).all(|w| w[1] >= w[0] - 0.02 && w[1] - w[0] < 0.3), "{up:?}");
+    }
+
+    /// The terrain under a bridge is the valley's. The town on either side
+    /// lies as high as the bridge, not on a mountain.
+    #[test]
+    fn a_bridge_we_drive_over_does_not_lower_our_road() {
+        let valley = |_: f32, n: f32| if (-40. ..60.).contains(&n) { 385. } else { 400. };
+        let mut plan = plan(&[]);
+        plan.roads = [[-300., -40.], [-40., 60.], [60., 300.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
+        plan.roads.push(road(&[[30., -300.], [30., 300.]]));
+        plan.roads[1].structure = true;
+        let (site, _) = built(&frame(), &plan, valley, north);
+        let field = Field::new(&Relief::new(site), &[], &[]);
+        let most = field.lift.iter().fold(0_f32, |a, &b| a.max(b));
+        assert!(most < 0.05, "{most}");
+    }
+
     #[test]
     fn houses_stand_level_on_their_terrace_and_the_street_front_stays_down() {
         let hill = |e: f32, _: f32| 400. + (e - 8.).clamp(0., 40.) * 0.5;
         let (site, anchor) = site(hill);
-        let field = Field::new(&Relief::new(site).unwrap(), &[], &[]);
+        let field = Field::new(&Relief::new(site), &[], &[]);
         let plan = plan(&[
             ([20., 0.], [32., 12.], 0.),
             ([22., 2.], [28., 8.], 6.),  // a tower on it
@@ -639,17 +817,12 @@ mod tests {
     fn a_house_stands_as_high_wherever_the_map_was_drawn_from() {
         let house = plan(&[([30., -46.], [42., -34.], 0.)]);
         let mut streets = plan(&[]);
-        streets.roads = [-60., -20.].map(|n| super::street_map::network::tests::road(Class::Residential, false, &[[-300., n], [300., n]])).into();
-        let mut stood = vec![];
-        for k in 0..12 {
-            let mut map = StreetMap::default();
-            map.update(&frame_at(18. + f64::from(k) * 0.37), |_| vec![], std::iter::once(&streets), &Nearby::default(), || true);
-            let anchor = map.anchor().unwrap();
-            let (e, n) = local_position(place().center(), anchor);
-            let height = (0..SIZE * SIZE).map(|i| { let p = centre(i) + Vec2::new(e as f32, n as f32); 400. + 0.3 * (p.y + 60.).clamp(0., 40.) }).collect();
-            let field = Field::new(&Relief::new(Site::new(&map, anchor, height, &[])).unwrap(), &[], &[]);
-            stood.push(stands(&field, &house, [-e as f32, -n as f32])[0]);
-        }
+        streets.roads = [-60., -20.].map(|n| road(&[[-300., n], [300., n]])).into();
+        let stood: Vec<f32> = (0..12).map(|k| {
+            let (site, anchor) = built(&frame_at(18. + f64::from(k) * 0.37), &streets, |_, n| 400. + 0.3 * (n + 60.).clamp(0., 40.), north);
+            let (e, n) = local_position(anchor, place().center());
+            stands(&site.land, &house, Vec2::new(e as f32, n as f32))[0]
+        }).collect();
         assert!(stood.iter().all(|h| (h - stood[0]).abs() < 0.05), "{stood:?}");
     }
 
@@ -657,7 +830,7 @@ mod tests {
     fn a_new_field_takes_over_where_the_old_one_stood() {
         let geo = frame();
         let (site, anchor) = site(|e, _| 400. + if e > 12. { 5. } else { 0. });
-        let field = Field::new(&Relief::new(site).unwrap(), &[], &[]);
+        let field = Field::new(&Relief::new(site), &[], &[]);
         let mut hills = Hillside::default();
         assert!(hills.flat());
         hills.replace(anchor, field.clone());
@@ -675,7 +848,8 @@ mod tests {
         let [u, v] = rows.map(|m| m[0] * p.x + m[1] * p.z + m[2]);
         assert!((u - 0.5 - 40. / SPAN).abs() < 1e-4 && (v - 0.5).abs() < 1e-4 && rows[0][3] == 1. && rows[1][3] == 0.);
         let quad = |x: f32| [[x, -20.], [x + 9., -20.], [x + 9., -11.], [x, -11.]];
-        assert!(hills.raises(&geo, &quad(40.)) && !hills.raises(&geo, &quad(-90.)));
+        let inv = geo.enu_to_scene(hills.anchor).inverse();
+        assert!(hills.raises(&inv, &quad(40.)) && !hills.raises(&inv, &quad(-90.)));
         // Off again, it sinks and is gone.
         hills.replace(next, Field::default());
         assert!(!hills.flat() && hills.at([40., 0.]) > 4.9);

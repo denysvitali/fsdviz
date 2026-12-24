@@ -12,6 +12,7 @@ use crate::render::touch::ParkSettle;
 use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
 use crate::render::layers::glow::Emitter;
+use crate::render::layers::buildings_fit::Driven;
 use crate::render::layers::hillside::Hillside;
 use crate::render::layers::laid::course::{Course, Seen};
 use crate::render::lift::Lift;
@@ -525,6 +526,8 @@ pub struct Renderer {
     pub emitters: Vec<Emitter>,
     /// Set each frame by the lamp layer, dark without it.
     pub street_light: StreetLight,
+    /// Where a recording's car passes. The buildings keep it current.
+    pub driven: Driven,
     /// The ground beside the road, and its texture. Flat without its layer.
     pub hillside: Hillside,
     pub lift: Lift,
@@ -642,6 +645,7 @@ impl Renderer {
             kerbs: [None, None],
             built: Default::default(),
             street_light,
+            driven: Driven::default(),
             hillside: Hillside::default(),
             lift,
             pavement: None,
@@ -763,9 +767,17 @@ impl Renderer {
         self.moving && self.live.map_or_else(|| self.slow_frames.constrained(), |d| d.scale < 0.75)
     }
 
-    /// Whether the ground rises anywhere in this quad of the scene.
-    pub fn raised(&self, geo: &crate::analysis::geo::GeoFrame, corners: &[[f32; 2]; 4]) -> bool {
-        self.lift.placement[0][3] > 0. && self.hillside.raises(geo, corners)
+    /// Height of the raised ground at a scene (x, z), as `lift_at` in
+    /// scene.wgsl draws it.
+    pub fn ground_at(&self, p: glam::Vec2) -> f32 {
+        let [u, v] = self.lift.placement;
+        if u[3] <= 0. { return 0.; }
+        let [e, n] = [u, v].map(|m| (m[0] * p.x + m[1] * p.y + m[2] - 0.5) * crate::render::layers::hillside::SPAN);
+        let (eye, car) = (self.camera.eye(), glam::Vec2::new(0., -1.35));
+        let ray = glam::Vec2::new(eye.x, eye.z) - car;
+        let along = ((p - car).dot(ray) / ray.length_squared().max(0.01)).clamp(0., 1.);
+        let clear = 0.8 * eye.y * along + 0.67 * (p.distance(car + ray * along) - 4.).max(0.);
+        (self.hillside.at([e, n]) * u[3]).min(clear)
     }
 
     /// Real scenery this frame may draw: live, the first casualty of slow

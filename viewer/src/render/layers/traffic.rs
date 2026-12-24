@@ -18,7 +18,7 @@ use crate::render::material::{Alpha, Lamp, MaterialParams};
 use crate::render::model::{GpuModel, Uploader};
 use crate::render::renderer::{ModelId, Renderer};
 use crate::render::uniforms::Instance;
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -295,7 +295,10 @@ impl SceneLayer for Traffic {
             let wheel = wheels.get(&body.track.id).filter(|_| !matches!(body.source, Source::Stationary | Source::Bridged));
             let yaw = wheel.filter(|_| !signals_only && shape(&body.track) == Shape::Pedestrian).map_or(body.track.yaw, |p| p.yaw as f32);
             let t = &Track { yaw, ..body.track };
-            let centre = centre_of(t);
+            // On a road above ours, and as steep.
+            let ground = on_ground(t, |p| r.ground_at(p));
+            let stood = |size: Vec3| ground * track_matrix(t, size);
+            let centre = ground.transform_point3(centre_of(t));
             let size = Vec3::new(t.width, t.height, t.length);
             if !frustum.visible(centre, size.length() * 0.6 + t.height * 3.0) {
                 continue;
@@ -315,7 +318,7 @@ impl SceneLayer for Traffic {
                         let sign = if side == Indicator::Left { -1. } else { 1. };
                         if let Some(m) = indicators::arrow_pose(&r.camera, r.css_height(), t, sign) {
                             let amber = if blink { 0xffbd15 } else { 0xdc7300 };
-                            pools.push(pools.turn_arrow, Instance::new(m).with_tint(amber));
+                            pools.push(pools.turn_arrow, Instance::new(ground * m).with_tint(amber));
                         }
                     }
                 }
@@ -349,8 +352,7 @@ impl SceneLayer for Traffic {
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The flat quad uses its Y axis to carry the actual track height.
-                let ground = track_matrix(t, Vec3::new(v.size.x, 1., v.size.z));
-                let mut footprint = Instance::new(ground);
+                let mut footprint = Instance::new(stood(Vec3::new(v.size.x, 1., v.size.z)));
                 footprint.lamps[2] = spill;
                 pools.push(v.ground, footprint);
                 // Keep the wider footprint and any turn arrow. The body
@@ -362,12 +364,12 @@ impl SceneLayer for Traffic {
             // A tailgater's roof would fill the picture. Its footprint stays.
             if !f.live_edge && !inspect && hides_car(t, eye) {
                 if vehicle.is_none() {
-                    pools.push(pools.shadow, Instance::new(track_matrix(t, Vec3::ONE)));
+                    pools.push(pools.shadow, Instance::new(stood(Vec3::ONE)));
                 }
                 continue;
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_mut()) {
-                let mut body = finish(Instance::new(track_matrix(t, v.size) * Mat4::from_translation(-v.centre)))
+                let mut body = finish(Instance::new(stood(v.size) * Mat4::from_translation(-v.centre)))
                     .with_lamps(lit, lights, false);
                 if r.live.is_some() && lights {
                     // A dim lens is still visible by reflected light.
@@ -392,7 +394,7 @@ impl SceneLayer for Traffic {
             match kind {
                 Shape::Pedestrian if pools.pedestrian.is_some() => {
                     let (slot, size) = pools.pedestrian.expect("checked");
-                    let m = track_matrix(t, size);
+                    let m = stood(size);
                     pools.push(slot, finish(Instance::new(m)));
                     let shade = Mat4::from_scale(Vec3::new(size.x * 1.55, 1., size.z * 1.75));
                     pools.push(pools.shadow, Instance::new(m * shade));
@@ -411,7 +413,7 @@ impl SceneLayer for Traffic {
                     };
                     let (wheel, radius, size) = (p.wheel, p.radius, p.size);
                     let axles = p.axles;
-                    let m = track_matrix(t, size);
+                    let m = stood(size);
                     let mut object = finish(Instance::new(m));
                     if f.live_edge && !inspect && kind == Shape::Block {
                         let opacity = block_opacity(t, eye);
@@ -463,6 +465,20 @@ impl SceneLayer for Traffic {
             .filter_map(|t| box_hit(t, origin, direction).map(|d| (u32::from(t.id), d)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
+}
+
+/// Lifts a road user onto the ground below it, tilted along its length.
+/// Nothing on our own road, which is flat.
+fn on_ground(t: &Track, height: impl Fn(Vec2) -> f32) -> Mat4 {
+    let (at, ahead) = (Vec2::new(-t.y, -t.x), Vec2::new(t.yaw.sin(), -t.yaw.cos()));
+    let axle = 0.3 * t.length.max(1.);
+    let [front, back] = [axle, -axle].map(|k| height(at + ahead * k));
+    if front.max(back) <= 0. { return Mat4::IDENTITY; }
+    let climb = ((front - back) / (2. * axle)).clamp(-0.25, 0.25);
+    let foot = Vec3::new(at.x, 0., at.y);
+    // Clear of the ground's own mesh, which lies above the flat road.
+    let up = Vec3::Y * (0.5 * (front + back) + 0.05);
+    Mat4::from_translation(foot + up) * Mat4::from_axis_angle(Vec3::new(-ahead.y, 0., ahead.x), climb.atan()) * Mat4::from_translation(-foot)
 }
 
 /// Whether a road user behind the car hides its rear bumper from the camera.
@@ -554,4 +570,18 @@ fn collision_overrides_headway_and_minor_requires_ego_indicator() {
     assert!(traffic_finish(base, &track, false).tint[1] < yellow[1]);
     track.alert.state = 4;
     assert_eq!(traffic_finish(base, &track, false).tint, red);
+}
+
+#[test]
+fn a_car_on_a_road_above_ours_stands_on_it_and_tilts_with_it() {
+    // 5 m up at the car, climbing by a tenth to the right.
+    let height = |p: Vec2| 5. + 0.1 * (p.x - 12.);
+    let mut track = crate::analysis::velocity::test_track(1, 2, 30., -12., 0.);
+    track.yaw = std::f32::consts::FRAC_PI_2;
+    let place = on_ground(&track, height) * track_matrix(&track, Vec3::ONE);
+    for (z, x) in [(-0.4, 12. + 0.4 * track.length), (0.4, 12. - 0.4 * track.length)] {
+        let wheel = place.transform_point3(Vec3::new(0., 0., z));
+        assert!((wheel - Vec3::new(x, height(Vec2::new(x, 0.)), -30.)).length() < 0.1, "{wheel}");
+    }
+    assert_eq!(on_ground(&track, |_| 0.), Mat4::IDENTITY);
 }

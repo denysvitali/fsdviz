@@ -9,7 +9,7 @@
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
 use super::{aerial, bridges::{Look, Overpasses}};
-use super::buildings_fit::{self, Affine2, CoverLink, Driven, TileFit};
+use super::buildings_fit::{self, Affine2, CoverLink, TileFit};
 use super::buildings_gpu::BuildingsPainter;
 use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
 use super::env_gpu::Kit;
@@ -380,7 +380,6 @@ pub struct RealBuildings {
     open: OpenRoad,
     laid: Option<(u32, i64)>,
     /// A recording's whole route on the map.
-    driven: Driven,
     overpasses: Overpasses,
     residency: Residency,
     /// The resident chunks are the 3D map's.
@@ -744,9 +743,9 @@ impl SceneLayer for RealBuildings {
         let rest = if f.live_edge { None } else { r.scenery.at_rest(route, &pose) };
         if !f.live_edge {
             let solution = rest.map(|_| (r.scenery.solutions(), crate::scenery::nudge()));
-            let before = self.driven.version;
-            self.driven.follow(f.log, solution, &geo, &pose, |p| r.scenery.at_rest(route, p));
-            if self.driven.version != before && !f.playing {
+            let before = r.driven.version;
+            r.driven.follow(f.log, solution, &geo, &pose, |p| r.scenery.at_rest(route, p));
+            if r.driven.version != before && !f.playing {
                 self.open.restart();
                 self.laid = None;
             }
@@ -769,7 +768,7 @@ impl SceneLayer for RealBuildings {
             match &t.data {
                 Data::Planned(plan) => {
                     cover.push((t.id, to_local, tile_bounds(t.id)));
-                    if f.live_edge { t.fit.follow(plan, &to_local, f.poses, &pose); } else { t.fit.settle(plan, &self.driven, !f.playing); }
+                    if f.live_edge { t.fit.follow(plan, &to_local, f.poses, &pose); } else { t.fit.settle(plan, &r.driven, !f.playing); }
                     t.fit.plan(plan, &to_local, &ahead);
                     if let Some((vehicles, time, since)) = &traffic {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);

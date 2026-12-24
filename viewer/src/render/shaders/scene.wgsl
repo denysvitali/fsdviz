@@ -226,7 +226,7 @@ fn street_colour(amber: f32) -> vec3f {
 }
 
 // Height of the ground beside the road (render/layers/hillside.rs), zero on
-// it. Vertex stage only. The car stays in sight: nothing rises into the view
+// it. Vertex stage only (`Renderer::ground_at` for the rest). The car stays in sight: nothing rises into the view
 // from the camera down to it, nor right beside it.
 fn lift_at(p: vec2f) -> f32 {
     if (frame.hills[0].w <= 0.) {

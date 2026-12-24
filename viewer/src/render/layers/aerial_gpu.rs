@@ -868,6 +868,7 @@ impl SceneLayer for Aerial {
         let [handover, wake] = ground.split().map(|path| r.pavement.as_ref().filter(|_| r.display_mode.uses_map() && !settled)
             .and_then(|s| super::street_map::seen::handover(s.outline.as_ref()?, s.placement, &path)));
         let reach_past_kerb = if street.is_some() || settled { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
+        let hills = (r.lift.placement[0][3] > 0.).then(|| geo.enu_to_scene(r.hillside.anchor).inverse());
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
             let covered = imagery.then(|| self.cover(leaf)).flatten();
@@ -901,9 +902,9 @@ impl SceneLayer for Aerial {
                 aligned.add(&corners, uv, luma.clone());
                 if measure { photos.add(&project(&raw), uv, luma); }
             }
-            let squares = match r.raised(&geo, &corners) {
-                true => ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / SQUARE) as u32).clamp(8, SQUARES),
-                false => 0,
+            let squares = match &hills {
+                Some(inv) if r.hillside.raises(inv, &corners) => ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / SQUARE) as u32).clamp(8, SQUARES),
+                _ => 0,
             };
             leaves.push(Leaf { corners, uv, masked: [f32::from(masked), squares as f32, 0., 0.] });
             // A missing image has a grey stand-in for the vector ground.

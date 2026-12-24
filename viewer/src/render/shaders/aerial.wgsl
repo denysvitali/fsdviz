@@ -118,10 +118,12 @@ fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     upward = normalize(in.normal);
     hill = smoothstep(0.3, 0.8, in.world.y - AERIAL_Y);
     let colour = aerial_colour(AerialOut(in.clip, in.world, in.uv, in.masked, in.map));
-    // The mesh is coarser than a kerb: the road and its paint stay flat.
-    // Higher up a hole would show what is under the hill.
+    // The mesh is coarser than a kerb: our road and its paint stay flat, also
+    // where a bank reaches over it. Higher up a hole would show what is under
+    // the hill. A road that climbs away from ours hardly tilts.
     let scan = measured_edge(in.world.xz);
-    let kerb = select(4., min(past_kerb, network_edge(in.world.xz)), hill < 0.6);
+    let ours = hill < 0.6 && (length(in.normal.xz) > 0.2 || in.world.y < AERIAL_Y + 0.03);
+    let kerb = select(4., min(past_kerb, network_edge(in.world.xz)), ours);
     if (min(kerb, select(4., scan.d, scan.sure > 0.5)) < 0.12) {
         discard;
     }
