@@ -107,12 +107,10 @@ mod gpu {
     use crate::render::layers::env_mesh::anchor;
     use crate::render::layers::env_sky::{load, texture_bytes};
     use crate::render::layers::hamlet::{self, MASK};
+    use crate::render::layers::road_maps::{GRASS, TURF};
     use bytemuck::{Pod, Zeroable};
     use std::cell::RefCell;
     use std::rc::Rc;
-
-    const GRASS: &[u8] = include_bytes!("../../../../assets/landscape/grass.webp");
-    const TURF: &[u8] = include_bytes!("../../../../assets/landscape/turf.webp");
 
     /// One frame's countryside inputs.
     pub struct ValleyInput<'a> {

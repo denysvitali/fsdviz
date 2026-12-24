@@ -13,8 +13,8 @@ use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub const HILLS: &[u8] = include_bytes!("../../../../assets/landscape/hills.webp");
-pub const SUNSET: &[u8] = include_bytes!("../../../../assets/landscape/sunset.webp");
+pub static HILLS: &[u8] = include_bytes!("../../../../assets/landscape/hills.webp");
+pub static SUNSET: &[u8] = include_bytes!("../../../../assets/landscape/sunset.webp");
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

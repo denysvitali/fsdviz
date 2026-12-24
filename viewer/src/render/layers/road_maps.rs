@@ -17,10 +17,12 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
-pub const ASPHALT: &[u8] = include_bytes!("../../../../assets/landscape/asphalt.webp");
+// A constant slice can embed the whole image in every codegen unit that
+// uses it. The road, sky and valley share the same bytes.
+pub static ASPHALT: &[u8] = include_bytes!("../../../../assets/landscape/asphalt.webp");
 #[cfg(target_arch = "wasm32")]
-pub const GRASS: &[u8] = include_bytes!("../../../../assets/landscape/grass.webp");
-pub const TURF: &[u8] = include_bytes!("../../../../assets/landscape/turf.webp");
+pub static GRASS: &[u8] = include_bytes!("../../../../assets/landscape/grass.webp");
+pub static TURF: &[u8] = include_bytes!("../../../../assets/landscape/turf.webp");
 
 /// The three tiles on the GPU. `version` bumps when one is replaced.
 pub struct RoadMaps {

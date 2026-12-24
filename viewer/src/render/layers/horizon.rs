@@ -4,7 +4,7 @@ use std::f64::consts::{PI, TAU};
 
 const WIDTH: usize = 896;
 const HEIGHT: usize = 560;
-const GRID: &[u8; WIDTH * HEIGHT] = include_bytes!("../../../../assets/landscape/dhm.bin");
+static GRID: &[u8; WIDTH * HEIGHT] = include_bytes!("../../../../assets/landscape/dhm.bin");
 
 fn elevation(x: f64, y: f64) -> Option<f64> {
     if !(0.0..(WIDTH - 1) as f64).contains(&x) || !(0.0..(HEIGHT - 1) as f64).contains(&y) {
