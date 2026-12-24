@@ -62,7 +62,7 @@ Experimental. OSM streets and overpasses, 3D buildings and aerial imagery around
 - **Returns stop at 1.5 m.** Taller faces all read 1.500 m, and the recordings seen so far carry no voxels. Where most of a face is at that limit and the map has a wall there, it is drawn half as high again (2.25 m). That is a rule of thumb.
 - What a face is ([`Face`](../viewer/src/analysis/barriers/outline.rs), then [`Mapped`](../viewer/src/render/layers/barriers.rs)), the first that fits:
   - A mapped wall, fence, hedge or guard rail along it within 2.5 m. A mapped noise barrier is drawn from the map, 3.5 m high by rule of thumb, and tall returns along it are the barrier's.
-  - A fence where at least 9 % of its returns are a building site's. Walls have next to none.
+  - A fence where at least 9 % of its returns are a building site's. Walls have next to none. A shorter stretch between two such parts is the same fence.
   - Along a mapped motorway or divided trunk road and lower than 1.2 m: a guard rail. The odd concrete parapet there turns to steel.
   - Nothing where 70 % of its returns are the road's own edge. That also loses a few low walls behind a kerb.
   - Lower than 1.1 m on a strip of land 1.5–4.2 m wide between two roads: planting, unless it carries on a wall. A rail on a grass verge in town turns green.

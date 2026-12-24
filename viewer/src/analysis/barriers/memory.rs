@@ -936,18 +936,30 @@ pub(crate) mod tests {
 
     #[test]
     fn the_returns_class_tells_a_wall_from_a_site_fence_and_a_bare_edge() {
-        // One return in `every` is of another kind.
-        let told = |kind: Kind, every: usize, most: Kind| {
+        // One return in `every` is of another kind, but for `plain` metres.
+        let line = |kind: Kind, every: usize, most: Kind, plain: [f32; 2]| {
             let mut evidence = Evidence::default();
             for (i, c) in evidence.cells.iter_mut().enumerate() {
                 *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 32.) * 0.8).clamp(0., 1.)];
             }
-            evidence.returns.extend((0..320).map(|k| Return { at: Vec2::new(32., 12. + k as f32 * 0.125), height: 1.5, weight: 0.9, kind: if k % every == 0 { kind } else { most } }));
+            evidence.returns.extend((0..320).map(|k| {
+                let y = k as f32 * 0.125 - 20.;
+                Return { at: Vec2::new(32., 32. + y), height: 1.5, weight: 0.9, kind: if k % every == 0 && !(plain[0]..plain[1]).contains(&y) { kind } else { most } }
+            }));
             let lines = outline(&evidence).lines;
             let faces: Vec<_> = lines[0].iter().filter(|p| p.at.y.abs() < 15.).map(|p| p.face).collect();
-            assert!(faces.iter().all(|f| *f == faces[0]) && lines[0].iter().filter(|p| p.at.y.abs() < 15.).all(|p| p.height > 2.));
+            assert!(lines[0].iter().filter(|p| p.at.y.abs() < 15.).all(|p| p.height > 2.));
+            faces
+        };
+        let told = |kind, every, most| {
+            let faces = line(kind, every, most, [0.; 2]);
+            assert!(faces.iter().all(|f| *f == faces[0]));
             faces[0]
         };
+        // Its own things need not show all along a fence. A wall next to one
+        // stays a wall.
+        assert!(line(Kind::Loose, 4, Kind::Solid, [-10., 10.]).iter().all(|f| *f == Face::Fence));
+        assert!(line(Kind::Loose, 4, Kind::Solid, [-5., 20.]).contains(&Face::Wall));
         assert_eq!(told(Kind::Solid, 1, Kind::Solid), Face::Wall);
         assert_eq!(told(Kind::Loose, 6, Kind::Solid), Face::Fence);
         assert_eq!(told(Kind::Loose, 40, Kind::Solid), Face::Wall);

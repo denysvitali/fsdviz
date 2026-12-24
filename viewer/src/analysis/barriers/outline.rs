@@ -634,6 +634,18 @@ fn tell(line: &mut [Lip], returns: &Hash, strip: impl Fn(Vec2, Vec2) -> bool) {
         if walls * 3 >= run.len() {
             for p in run.iter_mut().filter(|p| matches!(p.face, Face::Rail | Face::Planting)) { p.face = Face::Wall; }
         }
+        // A part between two of a site's fence, and shorter than they are, is
+        // that fence too, however little of it returns as a site's.
+        let mut parts = vec![];
+        for part in run.chunk_by(|a, b| a.face == b.face) {
+            let from = parts.last().map_or(0, |(_, r): &(Face, std::ops::Range<usize>)| r.end);
+            parts.push((part[0].face, from..from + part.len()));
+        }
+        for w in parts.windows(3) {
+            if w[0].0 == Face::Fence && w[2].0 == Face::Fence && w[1].1.len() < w[0].1.len() + w[2].1.len() {
+                run[w[1].1.clone()].iter_mut().for_each(|p| p.face = Face::Fence);
+            }
+        }
     }
 }
 
