@@ -87,8 +87,10 @@ pub struct GeoFrame {
     sin: f64,
     tx: f64,
     ty: f64,
-    /// Car pose in the pose plane: east, north, heading.
-    car: (f64, f64, f64),
+    /// Car position in the pose plane, east and north.
+    car: (f64, f64),
+    /// Sine and cosine of the heading, shared by every projected point.
+    heading: (f64, f64),
     /// 0 (unusable) … 1 (expected error ≤ 2 m at 200 m).
     pub quality: f32,
     /// Expected position error at 200 m from the car, metres.
@@ -143,7 +145,7 @@ impl GeoFrame {
     fn scene64(&self, lat: f64, lon: f64) -> (f64, f64) {
         let (e, n) = self.plane(lat, lon);
         let (de, dn) = (e - self.car.0, n - self.car.1);
-        let (s, c) = self.car.2.sin_cos();
+        let (s, c) = self.heading;
         let (x, z) = (de * s - dn * c, -de * c - dn * s);
         let f = &self.fix;
         // Scene x is right, −z forward: counterclockwise from above turns
@@ -174,7 +176,7 @@ impl GeoFrame {
     /// What the map shows at a point of the pose plane, (lat, lon) radians.
     pub fn ground(&self, east: f64, north: f64) -> (f64, f64) {
         let (de, dn) = (east - self.car.0, north - self.car.1);
-        let (s, c) = self.car.2.sin_cos();
+        let (s, c) = self.heading;
         let f = &self.fix;
         let (x, z) = (de * s - dn * c - f.right, -de * c - dn * s + f.forward);
         let (x, z) = (f.cos * x - f.sin * z, f.sin * x + f.cos * z);
@@ -524,7 +526,8 @@ impl Registration {
             // building meshes keep their geographic size.
             tx: pose.east + knot.scale * (knot.t.0 - pose.east),
             ty: pose.north + knot.scale * (knot.t.1 - pose.north),
-            car: (pose.east, pose.north, pose.heading),
+            car: (pose.east, pose.north),
+            heading: pose.heading.sin_cos(),
             quality: (knot.quality * hold) as f32,
             error: knot.error as f32,
             presence: (knot.presence * map_hold) as f32,
@@ -734,7 +737,7 @@ pub(crate) mod tests {
         assert_eq!(geo.corrected(0.0, 0.0, 0.0).to_scene(lat, lon), p);
         // And back: what lies 100 m ahead of the car in the pose plane.
         let geo = geo.corrected(2.0, 0.5, yaw);
-        let ahead = geo.ground(geo.car.0 + 100.0 * geo.car.2.cos(), geo.car.1 + 100.0 * geo.car.2.sin());
+        let ahead = geo.ground(geo.car.0 + 100.0 * geo.heading.1, geo.car.1 + 100.0 * geo.heading.0);
         assert!(geo.to_scene(ahead.0, ahead.1).distance(Vec3::new(0.0, 0.0, -100.0)) < 1e-3);
     }
 

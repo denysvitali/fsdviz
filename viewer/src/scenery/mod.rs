@@ -111,6 +111,9 @@ pub struct Scenery {
     pub details: details::Nearby,
     /// The source's Google routing, read each pump.
     google: Google,
+    /// Static coverage only. Missing images and Google availability can
+    /// change from one frame to the next.
+    coverage: std::collections::HashMap<TileId, Source>,
 }
 
 // The browser's Layers panel and the renderer share one thread: the
@@ -157,6 +160,7 @@ impl Scenery {
             path: None,
             details: details::Nearby::default(),
             google: Google::Off,
+            coverage: Default::default(),
         }
     }
 
@@ -184,6 +188,15 @@ impl Scenery {
         self.cache.state(TileKey { source, tile })
     }
 
+    // A photo can cover hundreds of frames. Test all four corners against
+    // the border once per tile, with room for several views in flight.
+    fn free_imagery(&mut self, tile: TileId) -> Source {
+        if self.coverage.len() >= 512 {
+            self.coverage.clear();
+        }
+        *self.coverage.entry(tile).or_insert_with(|| tile::imagery_source(tile, Google::Off))
+    }
+
     /// Asks for `tile` and reports its provider and state. Call it every
     /// frame for every tile still wanted, nearest first.
     pub fn tile(&mut self, kind: TileKind, tile: TileId) -> (Source, TileState) {
@@ -195,14 +208,17 @@ impl Scenery {
         }
         // Google where it serves, else SWISSIMAGE, else Esri: each next one
         // when the previous has no data there.
-        let mut source = tile::imagery_source(tile, self.google);
+        let mut source = match self.google {
+            Google::On => Source::Google,
+            Google::Off => self.free_imagery(tile),
+        };
         loop {
             if tile.z > source.max_zoom() {
                 return (source, TileState::Missing);
             }
             let state = self.cache.state(TileKey { source, tile });
             source = match (source, &state) {
-                (Source::Google, TileState::Missing) => tile::imagery_source(tile, Google::Off),
+                (Source::Google, TileState::Missing) => self.free_imagery(tile),
                 (Source::SwissImage, TileState::Missing) => Source::Esri,
                 _ => return (source, state),
             };

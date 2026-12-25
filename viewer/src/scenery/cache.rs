@@ -116,6 +116,15 @@ impl Slot {
     fn cost(&self) -> usize {
         OVERHEAD + if let Entry::Ready(b) = &self.entry { b.len() } else { 0 }
     }
+
+    fn state(&self) -> TileState {
+        match &self.entry {
+            Entry::Ready(b) => TileState::Ready(b.clone()),
+            Entry::Missing => TileState::Missing,
+            Entry::Pending { .. } => TileState::Pending,
+            Entry::Failed { .. } => TileState::Failed,
+        }
+    }
 }
 
 pub struct TileCache {
@@ -171,37 +180,30 @@ impl TileCache {
 
     /// The state without asking for the tile.
     pub fn peek(&self, key: TileKey) -> Option<TileState> {
-        self.slots.get(&key).map(|s| match &s.entry {
-            Entry::Ready(b) => TileState::Ready(b.clone()),
-            Entry::Missing => TileState::Missing,
-            Entry::Pending { .. } => TileState::Pending,
-            Entry::Failed { .. } => TileState::Failed,
-        })
+        self.slots.get(&key).map(Slot::state)
     }
 
     /// The state of `key`, asking for it when absent or due for a retry.
     /// Ask every frame for every tile still wanted, nearest first.
     pub fn state(&mut self, key: TileKey) -> TileState {
-        let stale = key.source.max_age_ms().is_some_and(|age| {
-            self.slots.get(&key).is_some_and(|s| matches!(s.entry, Entry::Ready(_)) && self.now - s.since > age)
-        });
-        if stale {
-            if let Some(slot) = self.slots.remove(&key) {
+        let mut state = TileState::Pending;
+        if let Some(slot) = self.slots.get_mut(&key) {
+            if matches!(slot.entry, Entry::Ready(_)) && key.source.max_age_ms().is_some_and(|age| self.now - slot.since > age) {
                 self.bytes -= slot.cost();
-            }
-        }
-        let want = match self.slots.get_mut(&key) {
-            Some(slot) => {
+                self.slots.remove(&key);
+            } else {
                 slot.used = self.tick;
                 // `pump` checks the retry time.
-                matches!(slot.entry, Entry::Failed { .. })
+                if !matches!(slot.entry, Entry::Failed { .. }) {
+                    return slot.state();
+                }
+                state = TileState::Failed;
             }
-            None => true,
-        };
-        if want && self.queue.len() < QUEUE && !self.queue.contains(&key) {
+        }
+        if self.queue.len() < QUEUE && !self.queue.contains(&key) {
             self.queue.push(key);
         }
-        self.peek(key).unwrap_or(TileState::Pending)
+        state
     }
 
     fn settle(&mut self, key: TileKey, entry: Entry) {

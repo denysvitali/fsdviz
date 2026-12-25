@@ -2,7 +2,7 @@
 //! pure half, tested natively. The GPU layer is `aerial_gpu.rs`, the
 //! shading `shaders/aerial.wgsl`.
 //!
-//! - [`plan`]: a quadtree from z16 down to z18 (Fast z17) by distance,
+//! - [`plan`]: a quadtree from z16 down to z20 (Fast z18) by distance,
 //!   nearest first. A leaf whose texture is missing draws the finest
 //!   loaded ancestor's sub-square ([`uv_in`]).
 //! - [`RoadMask`]: the driven path near the car (past and recorded future
@@ -20,7 +20,7 @@ use crate::analysis::route::{route_index, Pose};
 use crate::analysis::world::DRIVEN_HALF_WIDTH;
 use crate::log::model::Log;
 use crate::render::quality::BROWSER_DETAIL;
-use crate::scenery::tile::{imagery_source, mercator, Google, TileId};
+use crate::scenery::tile::{imagery_source, mercator, Google, Source, TileId};
 use std::collections::HashMap;
 use std::hash::Hash;
 
@@ -96,8 +96,9 @@ impl View {
     /// there, its 16× anisotropy taking up grazing views' stretch.
     pub fn pixel(&self, d: f64) -> f64 {
         let (ground, height) = ((d - self.offset).max(0.0), self.height.max(0.5));
-        let stretch = ground.hypot(height) / height;
-        ground.hypot(height) * self.per_metre * (stretch / ANISOTROPY).max(1.0)
+        let length = ground.hypot(height);
+        let stretch = length / height;
+        length * self.per_metre * (stretch / ANISOTROPY).max(1.0)
     }
 }
 
@@ -130,26 +131,42 @@ pub fn plan(lat: f64, lon: f64, radius: f64, max_zoom: u8, google: Google, view:
     let bases = crate::scenery::tile::around(lat, lon, radius, BASE_ZOOM, 16);
     let car = mercator(lat, lon, 0);
     // (tile, distance, texel / pixel; 0 once final)
-    let entry = |t: TileId| {
-        let width = t.width_m();
+    let entry = |t: TileId, width: f64| {
         let d = apart(car, t, width);
         let need = if t.z < max_zoom { width / 256.0 / view.pixel(d) } else { 0.0 };
         (t, d, need)
     };
-    let mut leaves: Vec<(TileId, f64, f64)> = bases.iter().map(|&t| entry(t)).filter(|e| e.1 <= radius).take(max_leaves).collect();
+    let mut leaves = Vec::with_capacity(max_leaves.min(MAX_LEAVES));
+    leaves.extend(bases.iter().map(|&t| entry(t, t.width_m())).filter(|e| e.1 <= radius).take(max_leaves));
+    // Only at the finest level can a provider refuse a split.
+    let everywhere = Source::Esri.max_zoom().min(Source::SwissImage.max_zoom()).min(Source::Google.max_zoom());
     // Each round splits a tile or marks it final: bounded by the cap.
     for _ in 0..max_leaves * 8 {
         let Some(i) = (0..leaves.len()).filter(|&i| leaves[i].2 > SHARP).max_by(|&a, &b| leaves[a].2.total_cmp(&leaves[b].2)) else { break };
         let t = leaves[i].0;
         let (x, y, z) = (t.x * 2, t.y * 2, t.z + 1);
-        let kids: Vec<_> = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| entry(TileId { z, x: x + dx, y: y + dy })).into_iter().filter(|e| e.1 <= radius).collect();
+        // Siblings in a row have the same latitude and ground width.
+        let mut kids = [(t, 0., 0.); 4];
+        let mut count = 0;
+        for y in [y, y + 1] {
+            let width = TileId { z, x, y }.width_m();
+            for x in [x, x + 1] {
+                let child = entry(TileId { z, x, y }, width);
+                if child.1 <= radius {
+                    kids[count] = child;
+                    count += 1;
+                }
+            }
+        }
         // No kids: rounding put all of them just past the radius.
-        if kids.first().is_none_or(|k| imagery_source(k.0, google).max_zoom() < z) || leaves.len() - 1 + kids.len() > max_leaves {
+        if count == 0 || leaves.len() - 1 + count > max_leaves
+            || (z > everywhere && imagery_source(kids[0].0, google).max_zoom() < z)
+        {
             leaves[i].2 = 0.0;
             continue;
         }
         leaves.swap_remove(i);
-        leaves.extend(kids);
+        leaves.extend_from_slice(&kids[..count]);
     }
     leaves.sort_by(|a, b| a.1.total_cmp(&b.1).then(b.0.z.cmp(&a.0.z)).then(a.0.cmp(&b.0)));
     Plan { bases, leaves: leaves.into_iter().map(|e| e.0).collect() }
