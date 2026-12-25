@@ -76,13 +76,13 @@ mod gpu {
     use crate::analysis::pose::{relative, PoseSample};
     use crate::analysis::world::Section;
     use crate::log::model::Log;
-    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe};
+    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe, Shader};
     use crate::render::layers::paint::{Dynamic, FlatUniform};
 
     const ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
 
     pub struct WearGpu {
-        module: wgpu::ShaderModule,
+        module: Shader,
         layout: wgpu::BindGroupLayout,
         group: wgpu::BindGroup,
         pipeline: wgpu::RenderPipeline,
@@ -104,7 +104,7 @@ mod gpu {
             WearGpu { module, layout, group, pipeline, uniform, vertices: Dynamic::new("wear", 131_070), drawn: None, visible: false }
         }
 
-        fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
             let buffers = [Some(floats(6, wgpu::VertexStepMode::Vertex, &ATTRIBUTES))];
             let multiply =
                 wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };

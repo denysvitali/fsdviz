@@ -8,7 +8,7 @@
 //! indices, Fast 0.1 MB + 0.3 MB; floor 9 KB + 25 KB. Live's unshadowed
 //! mesh uses 46 KB + 68 KB. Height and raise come per draw from a
 //! two-entry instance buffer.
-use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::env_gpu::{floats, Binding, Kit, Pipe, Shader};
 use super::road_maps::{self, RoadMaps};
 use crate::analysis::relief::{Frustum, BANK_ROWS};
 use crate::analysis::surface::{within_scan, Layer, Surface};
@@ -192,7 +192,7 @@ struct LiveFloor {
 pub struct SurfaceGpu {
     kit: Kit,
     layout: wgpu::BindGroupLayout,
-    module: wgpu::ShaderModule,
+    module: Shader,
     road: wgpu::RenderPipeline,
     seal: wgpu::RenderPipeline,
     live_floor: Option<LiveFloor>,
@@ -297,7 +297,7 @@ impl SurfaceGpu {
         surface
     }
 
-    fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    fn pipelines(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
         let buffers = [Some(floats(2, wgpu::VertexStepMode::Vertex, &VERTEX)), Some(floats(2, wgpu::VertexStepMode::Instance, &LEVEL))];
         let pipe = |label, fs| {
             kit.pipeline(&Pipe {

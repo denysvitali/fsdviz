@@ -13,7 +13,7 @@
 //!
 //! Replay's map view draws fitted curves instead of the raw trace
 //! (`LanePaint`): several scans pooled, smoothed, with steady dashes.
-use super::env_gpu::{Binding, Kit, Pipe};
+use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::laid::{self, Laid};
 use crate::analysis::crossings::{Crossings, Stripe};
 use crate::analysis::parking::{marks::Mark, tracer::Trace};
@@ -116,7 +116,7 @@ pub(super) fn warm_flat<T: Pod>(kit: &Kit, pass: &mut wgpu::RenderPass<'_>, pipe
 /// Blended, double sided, no depth writes (three.js transparent meshes).
 pub fn flat_pipeline(
     kit: &Kit,
-    module: &wgpu::ShaderModule,
+    module: &Shader,
     layout: &wgpu::BindGroupLayout,
     label: &'static str,
     stage: (&'static str, &'static str),
@@ -268,7 +268,7 @@ fn colors(paint: Paint) -> ([f32; 3], [u8; 4]) {
 /// The shared pieces of both slots.
 pub struct PaintGpu {
     kit: Kit,
-    module: wgpu::ShaderModule,
+    module: Shader,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     pub sampler: wgpu::Sampler,
@@ -302,7 +302,7 @@ impl PaintGpu {
         PaintGpu { kit: kit.clone(), module, layout, pipeline, sampler, clamp, seen }
     }
 
-    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+    fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
         let buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: size_of::<PaintVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,

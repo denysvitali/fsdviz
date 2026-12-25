@@ -14,7 +14,7 @@
 //! view. With no recorded scans, one world section supplies a registered
 //! mesh, its inferred markings, tyre wear and raised roadside edges.
 use super::barriers::Barriers;
-use super::env_gpu::{Binding, Kit};
+use super::env_gpu::{Binding, Kit, Shader};
 use super::env_light::sky_alignment;
 use super::horizon_gpu::Skyline;
 use super::paint::{FlatUniform, PaintGpu, PaintSlot, PaintSource};
@@ -63,7 +63,7 @@ pub type EnvLink = Rc<Cell<Option<EnvState>>>;
 struct Backdrop {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
-    module: wgpu::ShaderModule,
+    module: Shader,
     sampler: wgpu::Sampler,
     texture: Option<(wgpu::Texture, wgpu::BindGroup)>,
 }
@@ -82,7 +82,7 @@ impl Backdrop {
         Backdrop { layout, pipeline, module, sampler, texture: None }
     }
 
-    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+    fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
         let layout = kit.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("road backdrop"),
             bind_group_layouts: &[Some(&kit.res.frame_layout), Some(layout)],
@@ -91,9 +91,9 @@ impl Backdrop {
         kit.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("road backdrop"),
             layout: Some(&layout),
-            vertex: wgpu::VertexState { module, entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
+            vertex: wgpu::VertexState { module: module.module(kit.target), entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
-                module,
+                module: module.module(kit.target),
                 entry_point: Some("fs_backdrop"),
                 compilation_options: Default::default(),
                 targets: &[Some(kit.target.format.into())],

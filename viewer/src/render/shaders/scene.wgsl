@@ -72,9 +72,11 @@ fn atmosphere(dir: vec3f) -> vec3f {
     return mix(frame.fog.rgb, sky + glow, smoothstep(0., 0.114, up));
 }
 
+// REPLAY and RECORDED: render/layers/env_gpu.rs. The layers are compiled for
+// one look (1 or 0), so the driver drops the other. The models ask the frame
+// (-1), as Park has no recorded light.
 fn recorded_light() -> bool {
-    // REPLAY: render/layers/env_gpu.rs.
-    return REPLAY && frame.solar.w > 0.5;
+    return REPLAY && select(frame.solar.w > 0.5, RECORDED > 0, RECORDED >= 0);
 }
 
 // Lamplight scattered over a town, low on the horizon after dark.

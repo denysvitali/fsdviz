@@ -11,7 +11,7 @@ use super::aerial::{
 use super::barriers::verge;
 use super::parking::paving;
 use super::greenery;
-use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::env_gpu::{floats, Binding, Kit, Pipe, Shader};
 use super::orthophoto::{self, Orthophoto};
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::analysis::terrain::smoothstep;
@@ -222,13 +222,14 @@ fn path_grid_keeps_nearest_segments_at_corners_and_on_a_hairpin() {
 
 struct AerialPainter {
     kit: Kit,
-    module: wgpu::ShaderModule,
+    module: Shader,
     /// Group 1, the same for every tile, and group 2, the tile's photo.
     layout: wgpu::BindGroupLayout,
     photo_layout: wgpu::BindGroupLayout,
     shared: wgpu::BindGroup,
-    pipeline: wgpu::RenderPipeline,
-    map_pipeline: wgpu::RenderPipeline,
+    /// With photos and for the plain map. The website shows one of them and
+    /// builds the other if someone switches: the shader is 100 KB.
+    flat: [std::cell::OnceCell<wgpu::RenderPipeline>; 2],
     map_only: bool,
     road_photo: bool,
     /// Built for the first hill: the mesh, and what is left of the flat
@@ -269,7 +270,7 @@ impl AerialPainter {
         let layout = kit.layout("aerial", &[(8, Binding::Uniform), (9, Binding::Uniform), (10, Binding::Texture), (11, Binding::Texture), (12, Binding::Texture),
             (13, Binding::Texture), (14, Binding::Sampler), (15, Binding::Texture), (16, Binding::Texture), (17, Binding::Texture), (18, Binding::Texture)]);
         let photo_layout = kit.layout("aerial photo", &[(0, Binding::Texture), (1, Binding::Sampler)]);
-        let [pipeline, map_pipeline, credit_pipeline] = Self::build(&kit, &module, &layout, &photo_layout);
+        let credit_pipeline = Self::credit_pipeline(&kit, &module, &layout);
         let roof_pipeline = Self::roof_pipeline(&kit, &photo_layout);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("aerial"),
@@ -319,8 +320,7 @@ impl AerialPainter {
             module,
             layout,
             photo_layout,
-            pipeline,
-            map_pipeline,
+            flat: Default::default(),
             map_only: false,
             road_photo: false,
             raised: None,
@@ -333,24 +333,21 @@ impl AerialPainter {
         }
     }
 
-    fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout, photo: &wgpu::BindGroupLayout) -> [wgpu::RenderPipeline; 3] {
-        let pipe = |label, vs, fs, buffers| Pipe {
-            label,
-            module,
-            vs,
-            fs,
-            buffers,
-            layout,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            cull: None,
-            depth_write: false,
-        };
-        [
-            kit.pipeline_with(&pipe("aerial", "vs_aerial", "fs_aerial", &[]), photo),
-            kit.pipeline_with(&pipe("map ground", "vs_aerial", "fs_map", &[]), photo),
-            // Clip z 0 passes LessEqual everywhere: the credit is never hidden.
-            kit.pipeline(&pipe("aerial credit", "vs_credit", "fs_credit", &[Some(floats(3, wgpu::VertexStepMode::Vertex, &CREDIT_ATTRS))])),
-        ]
+    fn flat(&self, map_only: bool) -> &wgpu::RenderPipeline {
+        self.flat[usize::from(map_only)].get_or_init(|| {
+            let (label, fs) = if map_only { ("map ground", "fs_map") } else { ("aerial", "fs_aerial") };
+            self.kit.pipeline_with(&Self::pipe(label, &self.module, ["vs_aerial", fs], &[], &self.layout), &self.photo_layout)
+        })
+    }
+
+    fn credit_pipeline(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        // Clip z 0 passes LessEqual everywhere: the credit is never hidden.
+        let buffers = [Some(floats(3, wgpu::VertexStepMode::Vertex, &CREDIT_ATTRS))];
+        kit.pipeline(&Self::pipe("aerial credit", module, ["vs_credit", "fs_credit"], &buffers, layout))
+    }
+
+    fn pipe<'a>(label: &'static str, module: &'a Shader, [vs, fs]: [&'static str; 2], buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>], layout: &'a wgpu::BindGroupLayout) -> Pipe<'a> {
+        Pipe { label, module, vs, fs, buffers, layout, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), cull: None, depth_write: false }
     }
 
     fn raise(&mut self) {
@@ -483,7 +480,7 @@ impl Painter for AerialPainter {
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         let blank = self.blank();
         pass.set_bind_group(2, &blank, &[]);
-        for pipeline in [&self.pipeline, &self.map_pipeline].into_iter().chain(self.raised.iter().flatten()) {
+        for pipeline in [false, true].map(|map_only| self.flat(map_only)).into_iter().chain(self.raised.iter().flatten()) {
             super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, pipeline, &self.shared);
         }
         super::paint::warm_flat::<[f32; 3]>(&self.kit, pass, &self.credit_pipeline, &self.shared);
@@ -516,7 +513,7 @@ impl Painter for AerialPainter {
                 pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
             }
         }
-        pass.set_pipeline(if self.map_only { &self.map_pipeline } else { &self.pipeline });
+        pass.set_pipeline(self.flat(self.map_only));
         let mut first = 0;
         // Neighbours without a photo of their own share one.
         for run in self.draws.chunk_by(|a, b| a.group == b.group) {
@@ -886,7 +883,8 @@ impl SceneLayer for Aerial {
         let mut p = painter.borrow_mut();
         if p.kit.target != r.target() {
             p.kit.target = r.target();
-            [p.pipeline, p.map_pipeline, p.credit_pipeline] = AerialPainter::build(&p.kit, &p.module, &p.layout, &p.photo_layout);
+            p.flat = Default::default();
+            p.credit_pipeline = AerialPainter::credit_pipeline(&p.kit, &p.module, &p.layout);
             if p.raised.take().is_some() { p.raise(); }
             r.request_redraw();
         }

@@ -4,7 +4,7 @@
 //! is missing. Texture budget: Fast 1024 × 512 day photo only, Full
 //! 2048 × 1024 day and evening photos, both with mips (the skyline reads
 //! a coarse level).
-use super::env_gpu::{Binding, Kit, Pipe};
+use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::env_light::{Panorama, SkyState};
 use super::horizon::Horizon;
 use crate::analysis::route::Fix;
@@ -215,7 +215,7 @@ impl Sky {
     }
 }
 
-fn sky_pipeline(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+fn sky_pipeline(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
     kit.pipeline(&Pipe {
         label: "env sky",
         module,

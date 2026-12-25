@@ -38,7 +38,7 @@ mod gpu {
     use crate::analysis::terrain::Timeline;
     use crate::analysis::town::{centre, radius, Section, TownPlan, CAPACITY};
     use crate::log::model::Log;
-    use crate::render::layers::env_gpu::{canvas, fill, floats, Binding, Kit, Pipe};
+    use crate::render::layers::env_gpu::{canvas, fill, floats, Binding, Kit, Pipe, Shader};
     use crate::render::layers::env_mesh::{anchor, Mesh};
     use crate::render::layers::env_sky::texture_bytes;
 
@@ -74,7 +74,7 @@ mod gpu {
         kit: Kit,
         plan: TownPlan,
         layout: wgpu::BindGroupLayout,
-        module: wgpu::ShaderModule,
+        module: Shader,
         pipeline: wgpu::RenderPipeline,
         shadow: wgpu::RenderPipeline,
         uniform: wgpu::Buffer,
@@ -244,7 +244,7 @@ mod gpu {
         )
     }
 
-    fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    fn pipelines(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
         let buffers =
             [Some(floats(6, wgpu::VertexStepMode::Vertex, &MESH_ATTRS)), Some(floats(12, wgpu::VertexStepMode::Instance, &LOT_ATTRS))];
         let pipe = |label, vs, fs| Pipe {

@@ -25,11 +25,33 @@ const COMMON: &str = include_str!("../shaders/env_common.wgsl");
 // WebGL parses and validates every function in a module, even the ones
 // unused by its entry points. Only the model pipelines need model.wgsl.
 pub fn model_shader() -> String {
-    format!("{SCENE}\n{}", include_str!("../shaders/model.wgsl"))
+    format!("const RECORDED: i32 = -1;\n{SCENE}\n{}", include_str!("../shaders/model.wgsl"))
 }
 
-fn layer_shader(src: &str) -> String {
-    format!("{SCENE}\n{COMMON}\n{src}")
+fn layer_shader(src: &str, recorded: bool) -> String {
+    format!("const RECORDED: i32 = {};\n{SCENE}\n{COMMON}\n{src}", i32::from(recorded))
+}
+
+/// A layer's shader. Each look is a module of its own, made when a pipeline
+/// first needs it: a page rarely switches.
+#[derive(Clone)]
+pub struct Shader(Rc<Looks>);
+
+struct Looks {
+    device: wgpu::Device,
+    label: String,
+    src: String,
+    modules: [std::cell::OnceCell<wgpu::ShaderModule>; 2],
+}
+
+impl Shader {
+    pub fn module(&self, target: Target) -> &wgpu::ShaderModule {
+        let Looks { device, label, src, modules } = &*self.0;
+        modules[usize::from(target.recorded)].get_or_init(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(layer_shader(src, target.recorded).into()),
+        }))
+    }
 }
 
 /// Device handles and what pipelines must match; cloned into each layer.
@@ -53,15 +75,12 @@ impl Kit {
 
     /// scene.wgsl + env_common.wgsl + `src`. Layer bindings use group 1
     /// from binding 8 up (model.wgsl declares the material's 0–3).
-    pub fn module(&self, label: &str, src: &str) -> wgpu::ShaderModule {
-        self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(layer_shader(src).into()),
-        })
+    pub fn module(&self, label: &str, src: &str) -> Shader {
+        Shader(Rc::new(Looks { device: self.device.clone(), label: label.into(), src: src.into(), modules: Default::default() }))
     }
 
     /// Four painters use different entry points in this same module.
-    pub fn paint_module(&self) -> wgpu::ShaderModule {
+    pub fn paint_module(&self) -> Shader {
         self.res.paint.get_or_init(|| self.module("paint", include_str!("../shaders/paint.wgsl"))).clone()
     }
 
@@ -122,13 +141,13 @@ impl Kit {
             label: Some(d.label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: d.module,
+                module: d.module.module(self.target),
                 entry_point: Some(d.vs),
                 compilation_options: Default::default(),
                 buffers: d.buffers,
             },
             fragment: Some(wgpu::FragmentState {
-                module: d.module,
+                module: d.module.module(self.target),
                 entry_point: Some(d.fs),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -162,13 +181,13 @@ impl Kit {
             label: Some(d.label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
-                module: d.module,
+                module: d.module.module(self.target),
                 entry_point: Some(d.vs),
                 compilation_options: Default::default(),
                 buffers: d.buffers,
             },
             fragment: Some(wgpu::FragmentState {
-                module: d.module,
+                module: d.module.module(self.target),
                 entry_point: Some(d.fs),
                 compilation_options: Default::default(),
                 targets: &[],
@@ -306,7 +325,7 @@ pub enum Binding {
 /// What [`Kit::pipeline`] needs beyond the renderer's target.
 pub struct Pipe<'a> {
     pub label: &'static str,
-    pub module: &'a wgpu::ShaderModule,
+    pub module: &'a Shader,
     pub vs: &'static str,
     pub fs: &'static str,
     pub buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
@@ -388,7 +407,7 @@ mod tests {
             "town": "town"; "valley": "env_sky" "valley";
         };
         let mut broken = Vec::new();
-        let layers = shaders.into_iter().map(|(label, src)| (label, layer_shader(src)));
+        let layers = shaders.into_iter().flat_map(|(label, src)| [false, true].map(|recorded| (label, layer_shader(src, recorded))));
         for (label, src) in std::iter::once(("model", model_shader())).chain(layers) {
             let src = src.replace("REPLAY: bool = false", "REPLAY: bool = true");
             let checked = wgsl::parse_str(&src).map_err(|e| e.emit_to_string(&src)).and_then(|m| {

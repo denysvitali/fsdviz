@@ -102,7 +102,7 @@ mod gpu {
     use crate::analysis::pose::{with_poses, PoseSample, Poses};
     use crate::analysis::terrain::js_round;
     use crate::analysis::valley::{Corridor, Countryside};
-    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe};
+    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe, Shader};
     use crate::render::layers::env_light::Sun;
     use crate::render::layers::env_mesh::anchor;
     use crate::render::layers::env_sky::{load, texture_bytes};
@@ -151,7 +151,7 @@ mod gpu {
     /// GPU state, created on the first visible frame (Full only).
     struct Gpu {
         layout: wgpu::BindGroupLayout,
-        module: wgpu::ShaderModule,
+        module: Shader,
         ground: wgpu::RenderPipeline,
         house: wgpu::RenderPipeline,
         uniform: wgpu::Buffer,
@@ -407,7 +407,7 @@ mod gpu {
         }
     }
 
-    fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    fn pipelines(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
         let ground = kit.pipeline(&Pipe {
             label: "valley",
             module,

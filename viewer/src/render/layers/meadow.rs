@@ -66,7 +66,7 @@ mod gpu {
     use crate::analysis::route::route_index;
     use crate::analysis::terrain::{unpack_channel, ScanChannel, Timeline, COUNT};
     use crate::log::model::Log;
-    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe};
+    use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe, Shader};
 
     const PATCH_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3];
     const CLUMP_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x4];
@@ -74,7 +74,7 @@ mod gpu {
     pub struct Meadow {
         kit: Kit,
         layout: wgpu::BindGroupLayout,
-        module: wgpu::ShaderModule,
+        module: Shader,
         pipeline: wgpu::RenderPipeline,
         group: wgpu::BindGroup,
         patch: wgpu::Buffer,
@@ -189,7 +189,7 @@ mod gpu {
         }
     }
 
-    fn pipeline(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+    fn pipeline(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
         kit.pipeline(&Pipe {
             label: "meadow",
             module,

@@ -4,11 +4,12 @@
 use super::bridges_gpu::Bridges;
 use super::buildings_fit::{MOST, STANDING};
 use super::buildings_mesh::{map::SPILL, ChunkMesh, Vertex};
-use super::env_gpu::{Binding, Kit, Pipe};
+use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::orthophoto::{self, Orthophoto};
 use crate::render::renderer::Painter;
 use crate::scenery::TileId;
 use glam::{Mat4, Vec3, Vec4};
+use std::cell::OnceCell;
 use std::ops::Range;
 
 const ATTRS: [wgpu::VertexAttribute; 5] =
@@ -69,8 +70,9 @@ struct Bounds {
 /// a surface may look for its shade: foliage does.
 const SHADE: f32 = 125.;
 const ASIDE: f32 = 8.;
-/// Nearer than this nothing fades (buildings.wgsl).
-const FADE_NEAR: f32 = 150.;
+/// Nearer than this nothing fades, and in recorded light's clearer air
+/// (buildings.wgsl).
+const FADE_NEAR: [f32; 2] = [150., 220.];
 
 impl Bounds {
     fn new<'a>(vertices: impl IntoIterator<Item = &'a Vertex>) -> Self {
@@ -243,7 +245,7 @@ pub struct BuildingsPainter {
     facades: wgpu::TextureView,
     kit: Kit,
     photo: std::rc::Rc<Orthophoto>,
-    module: wgpu::ShaderModule,
+    module: Shader,
     layout: wgpu::BindGroupLayout,
     pipelines: Pipelines,
     map_only: bool,
@@ -257,29 +259,25 @@ pub struct BuildingsPainter {
     pub shadows: bool,
 }
 
+#[derive(Default)]
 struct Pipelines {
-    photo: wgpu::RenderPipeline,
-    map: wgpu::RenderPipeline,
-    shadow: wgpu::RenderPipeline,
+    /// Over a photo and on the plain map. The website shows one of them and
+    /// builds the other if someone switches: the shader is 100 KB.
+    walls: [OnceCell<wgpu::RenderPipeline>; 2],
+    shadow: OnceCell<wgpu::RenderPipeline>,
 }
 
-fn pipelines(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> Pipelines {
+fn pipeline(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout, label: &'static str, vs: &'static str, fs: &'static str) -> wgpu::RenderPipeline {
     let buffers = [Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &ATTRS,
     })];
-    let pipe = |label, vs, fs, blend| Pipe { label, module, vs, fs, buffers: &buffers, layout, blend, cull: Some(wgpu::Face::Back), depth_write: true };
+    let pipe = |blend| Pipe { label, module, vs, fs, buffers: &buffers, layout, blend, cull: Some(wgpu::Face::Back), depth_write: true };
     // Blended (with depth): they fade into the haze with distance and in
     // with registration quality, over the aerial imagery, and open up where
     // they hide the car.
-    let blend = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-    let walls = |label, fs| kit.pipeline(&pipe(label, "vs_buildings", fs, blend));
-    Pipelines {
-        photo: walls("buildings", "fs_buildings"),
-        map: walls("map buildings", "fs_map_buildings"),
-        shadow: kit.shadow_pipeline(&pipe("buildings shadow", "vs_buildings_shadow", "fs_shadow", None)),
-    }
+    if fs == "fs_shadow" { kit.shadow_pipeline(&pipe(None)) } else { kit.pipeline(&pipe(Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))) }
 }
 
 impl BuildingsPainter {
@@ -289,7 +287,6 @@ impl BuildingsPainter {
         bindings.extend(orthophoto::BINDINGS);
         bindings.push((14, Binding::Texture));
         let layout = kit.layout("buildings", &bindings);
-        let pipelines = pipelines(&kit, &module, &layout);
         let photo = Orthophoto::shared(photo, &kit);
         // A single shared atlas for the whole town (3 MiB with mips).
         // Native uploads it once with the rest of the warm-up textures.
@@ -303,7 +300,7 @@ impl BuildingsPainter {
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
             facades,
-            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines, map_only: false,
+            bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines: Default::default(), map_only: false,
             tiles: Vec::new(), order: Vec::new(), open: Vec::new(), visible: false, shadows: false,
         }
     }
@@ -352,7 +349,7 @@ impl BuildingsPainter {
         if self.kit.target != target {
             self.kit.target = target;
             self.bridges = Bridges::new(&self.kit, &self.photo);
-            self.pipelines = pipelines(&self.kit, &self.module, &self.layout);
+            self.pipelines = Default::default();
         }
     }
 
@@ -420,8 +417,15 @@ impl BuildingsPainter {
         }
     }
 
-    fn pipeline(&self) -> &wgpu::RenderPipeline {
-        if self.map_only { &self.pipelines.map } else { &self.pipelines.photo }
+    fn walls(&self, map_only: bool) -> &wgpu::RenderPipeline {
+        self.pipelines.walls[usize::from(map_only)].get_or_init(|| {
+            let (label, fs) = if map_only { ("map buildings", "fs_map_buildings") } else { ("buildings", "fs_buildings") };
+            pipeline(&self.kit, &self.module, &self.layout, label, "vs_buildings", fs)
+        })
+    }
+
+    fn shadow_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.pipelines.shadow.get_or_init(|| pipeline(&self.kit, &self.module, &self.layout, "buildings shadow", "vs_buildings_shadow", "fs_shadow"))
     }
 
     fn chunks(&self) -> impl Iterator<Item = (&Tile, &Chunk)> {
@@ -453,15 +457,15 @@ impl Painter for BuildingsPainter {
     #[cfg(feature = "native")]
     fn warm(&mut self, pass: &mut wgpu::RenderPass<'_>) {
         let group = self.warm_group();
-        for pipeline in [&self.pipelines.photo, &self.pipelines.map] {
-            super::paint::warm_flat::<Vertex>(&self.kit, pass, pipeline, &group);
+        for map_only in [false, true] {
+            super::paint::warm_flat::<Vertex>(&self.kit, pass, self.walls(map_only), &group);
         }
         self.bridges.warm(&self.kit, pass);
     }
 
     #[cfg(feature = "native")]
     fn warm_shadow(&mut self, pass: &mut wgpu::RenderPass<'_>) {
-        super::paint::warm_flat::<Vertex>(&self.kit, pass, &self.pipelines.shadow, &self.warm_group());
+        super::paint::warm_flat::<Vertex>(&self.kit, pass, self.shadow_pipeline(), &self.warm_group());
         self.bridges.warm_shadow(&self.kit, pass);
     }
 
@@ -478,6 +482,7 @@ impl Painter for BuildingsPainter {
         // `night` and `map_spill` in buildings_map.wgsl.
         let dark = if frame.solar[3] > 0.5 { frame.scenery[3] } else { f32::from(frame.zenith[3] == 1.) };
         let lit = map && dark > 0.03;
+        let fade_near = FADE_NEAR[usize::from(self.kit.target.recorded)];
         for (nth, tile) in self.tiles.iter_mut().enumerate().filter(|(_, t)| !t.chunks.is_empty()) {
             // An offscreen building can still cast a shadow across the road.
             let planes = |m| super::meadow::frustum(Mat4::from_cols_array_2d(m) * tile.model);
@@ -512,7 +517,7 @@ impl Painter for BuildingsPainter {
                         let end = (b.centre - around).truncate().length() + b.half.truncate().length() + pad;
                         let look = if hides && b.crossed(from, to, reach) || tile.fading.contains(&part.id) {
                             Look::Open
-                        } else if tile.fade < 1. || end >= FADE_NEAR {
+                        } else if tile.fade < 1. || end >= fade_near {
                             Look::Hazed
                         } else {
                             Look::Solid
@@ -550,7 +555,7 @@ impl Painter for BuildingsPainter {
     fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.casts_shadow() {
             if self.shadows {
-                self.draw(pass, &self.pipelines.shadow, self.chunks(), |c| &c.casts);
+                self.draw(pass, self.shadow_pipeline(), self.chunks(), |c| &c.casts);
             }
             self.bridges.draw(pass, true);
         }
@@ -561,16 +566,16 @@ impl Painter for BuildingsPainter {
             // Ahead of the ground and the sky, which cost most and are
             // hidden behind them. What blends lets those through.
             let near = self.order.iter().map(|&(t, c)| (&self.tiles[t], &self.tiles[t].chunks[c]));
-            self.draw(pass, self.pipeline(), near, |c| &c.shown[Look::Solid as usize]);
+            self.draw(pass, self.walls(self.map_only), near, |c| &c.shown[Look::Solid as usize]);
             self.bridges.lanes(pass);
         }
     }
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.visible {
-            self.draw(pass, self.pipeline(), self.chunks(), |c| &c.shown[Look::Hazed as usize]);
-            self.draw(pass, self.pipeline(), self.chunks(), |c| &c.spills);
-            if !self.open.is_empty() { pass.set_pipeline(self.pipeline()); }
+            self.draw(pass, self.walls(self.map_only), self.chunks(), |c| &c.shown[Look::Hazed as usize]);
+            self.draw(pass, self.walls(self.map_only), self.chunks(), |c| &c.spills);
+            if !self.open.is_empty() { pass.set_pipeline(self.walls(self.map_only)); }
             for Open { of: (tile, chunk, _), indices, .. } in &self.open {
                 let (t, c) = (&self.tiles[*tile], &self.tiles[*tile].chunks[*chunk]);
                 pass.set_bind_group(1, &t.group, &[]);

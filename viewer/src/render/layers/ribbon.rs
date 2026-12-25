@@ -227,7 +227,7 @@ mod gpu {
     use crate::analysis::pose::{pose_at, relative, with_poses, PoseSample};
     use crate::log::model::FORECAST_POINTS;
     use crate::render::frame::{Frame, SceneLayer, Toggle};
-    use crate::render::layers::env_gpu::{floats, Binding, Kit};
+    use crate::render::layers::env_gpu::{floats, Binding, Kit, Shader};
     use crate::render::layers::paint::{flat_pipeline, Dynamic, FlatUniform};
     use crate::render::renderer::{Painter, Renderer};
     use std::cell::RefCell;
@@ -239,7 +239,7 @@ mod gpu {
 
     struct RibbonPainter {
         kit: Kit,
-        module: wgpu::ShaderModule,
+        module: Shader,
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
         uniform: wgpu::Buffer,
@@ -280,7 +280,7 @@ mod gpu {
             }
         }
 
-        fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
             let buffers = [Some(floats(14, wgpu::VertexStepMode::Vertex, &ATTRIBUTES))];
             flat_pipeline(kit, module, layout, "ribbon", ("vs_ribbon", "fs_ribbon"), &buffers)
         }

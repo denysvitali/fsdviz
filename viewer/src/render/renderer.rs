@@ -90,6 +90,8 @@ pub type PainterRef = Rc<RefCell<dyn Painter>>;
 pub struct Target {
     pub format: wgpu::TextureFormat,
     pub samples: u32,
+    /// Compiled for recorded light, or without it (scene.wgsl).
+    pub recorded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,12 +115,12 @@ enum Kind {
 struct Pipelines {
     opaque: [wgpu::RenderPipeline; 2],
     painted: [wgpu::RenderPipeline; 2],
-    matte: [wgpu::RenderPipeline; 2],
+    /// Fast's plain materials, and its vehicle shells.
+    matte: Option<[wgpu::RenderPipeline; 3]>,
     blend: [wgpu::RenderPipeline; 2],
     decal: wgpu::RenderPipeline,
     mirror: wgpu::RenderPipeline,
     studio: wgpu::RenderPipeline,
-    shell: wgpu::RenderPipeline,
     sign: wgpu::RenderPipeline,
     footprint: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
@@ -215,7 +217,7 @@ impl Pipelines {
         }
     }
 
-    fn new(gpu: &Gpu, res: &Resources, shader: &wgpu::ShaderModule, budget: Budget) -> Pipelines {
+    fn new(gpu: &Gpu, res: &Resources, shader: &wgpu::ShaderModule, budget: Budget, quality: Quality) -> Pipelines {
         let samples = budget.msaa;
         let device = &gpu.device;
         let frame_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -317,12 +319,11 @@ impl Pipelines {
                 Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), Some(&studio_layout), true),
             painted: [false, true].map(|double| scene(Kind::Painted { double })),
             opaque: [scene(Kind::Opaque { double: false }), scene(Kind::Opaque { double: true })],
-            matte: [scene(Kind::Matte { double: false }), scene(Kind::Matte { double: true })],
+            matte: (quality == Quality::Fast).then(|| [Kind::Matte { double: false }, Kind::Matte { double: true }, Kind::Shell].map(&scene)),
             blend: [scene(Kind::Blend { double: false }), scene(Kind::Blend { double: true })],
             decal: scene(Kind::Decal),
             mirror: Self::model(gpu, res, shader, 1, false)(Kind::Mirror),
             studio: screen("studio", "vs_studio", "fs_studio", None, Some(&studio_layout), false),
-            shell: scene(Kind::Shell),
             sign: scene(Kind::Sign),
             footprint: scene(Kind::Footprint),
             sky: screen("sky", "vs_gradient", "fs_gradient", None, Some(&frame_layout), false),
@@ -338,11 +339,11 @@ impl Pipelines {
         match kind {
             Kind::Painted { double } => &self.painted[usize::from(double)],
             Kind::Opaque { double } => &self.opaque[usize::from(double)],
-            Kind::Matte { double } => &self.matte[usize::from(double)],
+            Kind::Matte { double } => &self.matte.as_ref().expect("Fast")[usize::from(double)],
             Kind::Blend { double } => &self.blend[usize::from(double)],
             Kind::Decal => &self.decal,
             Kind::Mirror => &self.mirror,
-            Kind::Shell => &self.shell,
+            Kind::Shell => &self.matte.as_ref().expect("Fast")[2],
             Kind::Sign => &self.sign,
             Kind::Footprint => &self.footprint,
             Kind::Hull => &self.ghost.as_ref().expect("replay")[0],
@@ -605,7 +606,7 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(crate::render::layers::env_gpu::model_shader().into()),
         });
         let budget = effective(&gpu, quality);
-        let pipelines = Pipelines::new(&gpu, &res, &shader, budget);
+        let pipelines = Pipelines::new(&gpu, &res, &shader, budget, quality);
         let frame_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -715,8 +716,8 @@ impl Renderer {
         self.slow_frames = FrameBudget::default();
         self.quality = quality;
         self.budget = effective(&self.gpu, quality);
-        if old.msaa != self.budget.msaa {
-            self.pipelines = Pipelines::new(&self.gpu, &self.res, &self.shader, self.budget);
+        if old.msaa != self.budget.msaa || quality == Quality::Fast && self.pipelines.matte.is_none() {
+            self.pipelines = Pipelines::new(&self.gpu, &self.res, &self.shader, self.budget, quality);
             self.targets = None;
             // The cached body's resolve pipeline matches the sample count.
             self.body_pipelines();
@@ -740,8 +741,9 @@ impl Renderer {
 
     /// Compile with the rest of the live look, even if the car is still
     /// downloading. Changing its model only invalidates the saved images.
+    /// A recording at Full never gives up the shadows that rule them out.
     fn body_pipelines(&mut self) {
-        if self.live.is_some() {
+        if self.live.is_some_and(|d| !d.replay || d.unshadowed()) {
             let pipeline = Pipelines::model(&self.gpu, &self.res, &self.shader, 1, true);
             let capture = [false, true].map(|double| pipeline(Kind::Opaque { double }));
             let glass = self.gpu.independent_blend.then(|| pipeline(Kind::Blend { double: false }));
@@ -761,6 +763,8 @@ impl Renderer {
         self.live = Some(detail);
         if entering {
             self.shadow_at = None;
+        }
+        if entering || self.body.is_none() && detail.unshadowed() {
             self.body_pipelines();
         }
     }
@@ -896,7 +900,7 @@ impl Renderer {
     /// Colour format and sample count of the scene pass (rebuild painter
     /// pipelines when it changes, e.g. on a quality switch).
     pub fn target(&self) -> Target {
-        Target { format: self.gpu.view_format, samples: self.budget.msaa }
+        Target { format: self.gpu.view_format, samples: self.budget.msaa, recorded: self.recorded.is_some() }
     }
 
     /// The current quality's limits (texture sizes, shadows).

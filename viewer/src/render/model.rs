@@ -29,7 +29,7 @@ pub struct Resources {
     white_linear: wgpu::TextureView,
     /// Models and scenery use the same mip pipelines on this device.
     pub(super) mips: Rc<MipGen>,
-    pub(super) paint: std::cell::OnceCell<wgpu::ShaderModule>,
+    pub(super) paint: std::cell::OnceCell<super::layers::env_gpu::Shader>,
 }
 
 /// What uploading needs, cloned out of the renderer so async loads never

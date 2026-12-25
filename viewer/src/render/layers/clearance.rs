@@ -546,7 +546,7 @@ mod gpu {
     use super::*;
     use crate::analysis::clearance::presence;
     use crate::render::frame::{Frame, SceneLayer, Toggle};
-    use crate::render::layers::env_gpu::{floats, Binding, Kit};
+    use crate::render::layers::env_gpu::{floats, Binding, Kit, Shader};
     use crate::render::layers::paint::{flat_pipeline, Dynamic};
     use crate::render::renderer::{Painter, Renderer};
     use std::cell::RefCell;
@@ -566,7 +566,7 @@ mod gpu {
 
     struct ParkPainter {
         kit: Kit,
-        module: wgpu::ShaderModule,
+        module: Shader,
         layout: wgpu::BindGroupLayout,
         pipeline: wgpu::RenderPipeline,
         uniform: wgpu::Buffer,
@@ -585,7 +585,7 @@ mod gpu {
             ParkPainter { kit, module, layout, pipeline, uniform, group, overlay: Dynamic::new("park", CAP), screen: Dynamic::new("park chips", CHIPS) }
         }
 
-        fn build(kit: &Kit, module: &wgpu::ShaderModule, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
+        fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
             let buffers = [Some(floats(13, wgpu::VertexStepMode::Vertex, &ATTRIBUTES))];
             flat_pipeline(kit, module, layout, "park", ("vs_park", "fs_park"), &buffers)
         }
