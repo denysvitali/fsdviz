@@ -22,7 +22,9 @@ impl Samples {
         }
     }
 
-    pub fn next(&mut self, ids: [ModelId; 2], frame: FrameUniform, now: f64) -> Option<[f32; 2]> {
+    /// A paused canvas keeps the last presentation between samples and
+    /// after convergence. Check the deadline before acquiring the surface.
+    pub fn due(&mut self, now: f64) -> bool {
         // A slow refinement can trigger a resolution change and discard
         // the entire average. If a sample missed the 50 Hz deadline, space
         // out optional samples to spend at most one interval in eight.
@@ -32,10 +34,15 @@ impl Samples {
                 self.refine_at = now + (7. * elapsed).min(1000.);
             }
         }
+        self.key.is_none() || (self.count < OFFSETS.len() && now >= self.refine_at)
+    }
+
+    pub fn next(&mut self, ids: [ModelId; 2], frame: FrameUniform, now: f64) -> Option<[f32; 2]> {
+        let due = self.due(now);
         if self.key.as_ref() != Some(&(ids, frame)) {
             self.key = Some((ids, frame));
             self.count = 0;
-        } else if now < self.refine_at {
+        } else if !due {
             return None;
         }
         let offset = *OFFSETS.get(self.count)?;
@@ -121,6 +128,26 @@ fn stationary_samples_converge_and_changes_restart_at_pixel_center() {
     }
     frame.view_proj[0][0] = 1.;
     assert_eq!(samples.next([2, 3], frame, 176.), Some([0., 0.]));
+}
+
+#[test]
+fn paused_studio_finishes_all_samples_without_presenting_in_between() {
+    use bytemuck::Zeroable;
+    let mut samples = Samples::default();
+    let frame = FrameUniform::zeroed();
+    let mut now = 0.;
+    for offset in OFFSETS {
+        assert!(samples.due(now));
+        assert_eq!(samples.next([1, 2], frame, now), Some(offset));
+        // A 50 ms draw leaves the next seven intervals free.
+        assert!(!samples.due(now + 50.));
+        assert!(!samples.due(now + 399.));
+        now += 400.;
+    }
+    assert!(!samples.due(now));
+    assert!(!samples.due(now + 60000.));
+    samples.invalidate(1);
+    assert!(samples.due(now + 60000.));
 }
 
 #[test]

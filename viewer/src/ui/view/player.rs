@@ -441,8 +441,14 @@ pub fn Player(
                 Some(clock) => {
                     sc.set_car_state(state, clock);
                     // A held or easing camera needs frames while paused.
-                    sc.step_input(t, seconds > 0. && driving(&d.log(), next));
-                    if clock.replay(t, visible_playback && seconds > 0., sc.behind()).is_some() {
+                    let interacting = sc.step_input(t, seconds > 0. && driving(&d.log(), next));
+                    let behind = sc.behind();
+                    if clock.parked && !playing && !interacting {
+                        if let Some(detail) = clock.still_park(t) {
+                            sc.set_live_detail(detail);
+                            drew = sc.draw(&frame, &d, t);
+                        }
+                    } else if clock.replay(t, visible_playback && seconds > 0., behind).is_some() {
                         drew = sc.draw_live(&frame, &d, t, clock);
                     }
                 }

@@ -957,9 +957,12 @@ impl Renderer {
 
     /// Advances the way back after a drag. Returns whether that needs frames.
     pub fn settle(&mut self, settle: &mut Settle, now: f64, driving: bool) -> bool {
-        let moves = settle.step(now, &mut self.camera, driving);
-        self.dirty |= moves;
-        moves
+        // Keep scheduling through the pause after release, but the
+        // canvas only needs updating once the return advances.
+        let before = *settle;
+        let active = settle.step(now, &mut self.camera, driving);
+        self.dirty |= active && *settle != before;
+        active
     }
 
     /// Applies pointer input to the orbit (ignored in Driver view).
@@ -1093,6 +1096,9 @@ impl Renderer {
     /// `now` is performance.now() in ms. Returns whether it drew.
     pub fn tick(&mut self, now: f64) -> bool {
         self.prepare(now);
+        if !self.dirty && self.parked.is_some() {
+            self.dirty = self.targets.as_mut().and_then(|t| t.studio.as_mut()).is_none_or(|s| s.samples.due(now));
+        }
         if !self.dirty {
             return false;
         }

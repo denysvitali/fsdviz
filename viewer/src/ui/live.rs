@@ -285,6 +285,19 @@ impl Clock {
         self.callback(now)
     }
 
+    /// At rest the studio can refine one full-size image at its own pace.
+    /// Alternating idle callbacks and slow samples would keep changing
+    /// resolution and discarding the average. Save the budget for motion.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn still_park(&mut self, now: f64) -> Option<crate::render::quality::LiveDetail> {
+        self.pending = true;
+        self.last_callback = None;
+        self.tick(now)?;
+        let mut detail = self.budget.detail();
+        detail.scale = 1.;
+        Some(detail)
+    }
+
     // Browser GPU work is asynchronous. Sample active display callbacks
     // including high refresh displays, excluding time waiting for data.
     #[cfg(any(test, target_arch = "wasm32"))]
@@ -440,6 +453,26 @@ mod clock_tests {
         }
         assert_eq!(frames, 60);
         assert_eq!(c.budget.detail().lighting, LiveLighting::Full);
+    }
+
+    #[test]
+    fn paused_studio_keeps_full_size_without_unlearning_the_moving_budget() {
+        let mut clock = Clock::new(Quality::Full);
+        clock.set_parked(true);
+        clock.budget = LiveBudget::replay(Quality::Full);
+        for i in 0..25 {
+            clock.replay(f64::from(i) * 40., true, true);
+        }
+        let moving = clock.budget.detail();
+        assert!(moving.scale < 1.);
+        let full = LiveBudget::replay(Quality::Full).detail();
+        for i in 0..60 {
+            let t = 4000. + f64::from(i) * 200.;
+            assert_eq!(clock.still_park(t), Some(full));
+            assert_eq!(clock.still_park(t + 2.), None);
+        }
+        assert!(clock.replay(16000., true, true).is_some());
+        assert_eq!(clock.budget.detail(), moving);
     }
 
     #[test]

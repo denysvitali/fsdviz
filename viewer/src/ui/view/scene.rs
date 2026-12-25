@@ -749,8 +749,9 @@ impl Scene {
             file: &self.file,
         };
         if r.parked.is_some() {
-            // Keep acknowledging real live observations even at rest.
-            r.request_redraw();
+            // A live host needs every acknowledgement. A paused replay
+            // needs only refinements and changes to the car or camera.
+            if f.live_edge || f.playing { r.request_redraw(); }
         } else {
             r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
             r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));

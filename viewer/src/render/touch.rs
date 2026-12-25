@@ -118,7 +118,7 @@ impl Gesture {
 /// of view. There it waits while the car stands or a replay is paused.
 /// Elapsed time drives it, so the return takes the same time at any frame
 /// rate.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Settle {
     held: bool,
     /// Release time (ms) and the progress already applied.
@@ -261,9 +261,11 @@ mod tests {
             let turned = cam.eye();
             assert!(!settle.step(10., &mut cam, false));
             settle.release(1000.);
+            let paused = settle;
             let mut now = 1000.;
             while settle.step(now, &mut cam, false) {
-                if now < 1750. {
+                if now <= 1750. {
+                    assert_eq!(settle, paused);
                     assert_eq!(cam.eye(), turned, "paused at {now}");
                 }
                 now += step;
