@@ -138,4 +138,11 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - Work at every GPS fix must not grow with the length of the drive.
 - Search once per packet and only project per frame, as [held landmarks](../viewer/src/analysis/landmark_hold.rs) do.
 
+## Tried without a gain
+
+- Dropping wgpu's repeated WebGL calls in JavaScript: a third fewer calls, but the bookkeeping made `submit` slower.
+- Searching a lane for its crossing with a station (`crossing` in [world.rs](../viewer/src/analysis/world.rs)): lines in the demo have at most 13 points, and walking along them is faster.
+- Asking for shader errors only once the program links: the first frame came no sooner on SwiftShader.
+- Link-time optimisation: `thin` makes the WebAssembly 12 % larger and no faster. `fat` needs more than 4 GB.
+
 [Viewer](viewer.md)
