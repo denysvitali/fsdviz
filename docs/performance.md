@@ -78,11 +78,11 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 
 ## Compare two builds in CI
 
-[`performance.yml`](../.github/workflows/performance.yml) times every push that changes the viewer against the commit before it. For another base, run it by hand: `gh workflow run performance.yml -f base=COMMIT`.
+[`performance.yml`](../.github/workflows/performance.yml) times every push that changes the viewer against the commit before it. For any two commits, run it by hand: `gh workflow run performance.yml -f base=COMMIT -f head=COMMIT`.
 
 - Read the tables in the `report` job, in its summary or its log. The `performance` artifact holds every run as JSON.
 - Each scenario gets a runner of its own, where [`benchmark-compare.mjs`](../scripts/benchmark-compare.mjs) alternates between the two builds, six runs each after one that doesn't count. Runners differ, so compare base with head and never two reports.
-- 🔺 and 🟢 mark medians whose ranges don't overlap. Anything else is noise. The run fails only when such a change also exceeds the limit in `METRICS`. Raise no limit to get past it: say in the commit what the cost buys.
+- 🔺 and 🟢 mark medians whose ranges don't overlap. Anything else is noise. The run fails only when such a change also exceeds the limit in `METRICS`. Raise no limit to get past it: say in the commit what the cost buys. Undoing a saving trips it too.
 - The builds share the map tiles, kept from the first run, so they draw the same map. The report warns when they didn't.
 - Draws, vertices, GL calls and uploads hardly vary between runs. They show a change long before the milliseconds do.
 - **3D map on a software GPU** draws every frame with SwiftShader. It follows the length of a shader and the pixels drawn, and doesn't tell the speed on a real GPU.

@@ -22,7 +22,10 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: Commit, branch or tag to compare with (default, the previous commit)
+        description: Commit, branch or tag to compare with (default, the one before head)
+        required: false
+      head:
+        description: Commit, branch or tag to measure (default, the latest)
         required: false
 
 permissions:
@@ -48,15 +51,18 @@ jobs:
       - id: pick
         env:
           BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ inputs.head || 'HEAD' }}
         run: |
-          base=$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify --quiet "origin/$BASE^{commit}" || true)
-          # A branch's first push has no commit before it. A name nobody knows is an error.
-          if [ -z "$base" ]; then
-            case "$BASE" in ""|0000000*) base=$(git rev-parse HEAD^) ;; *) echo "Unknown base: $BASE"; exit 1 ;; esac
-          fi
+          commit() {
+            git rev-parse --verify --quiet "$1^{commit}" || git rev-parse --verify --quiet "origin/$1^{commit}" || { echo "Unknown commit: $1" >&2; return 1; }
+          }
+          head=$(commit "$HEAD")
+          # By hand without a base, and on the first push of a branch.
+          case "$BASE" in ""|0000000*) BASE=$head^ ;; esac
+          base=$(commit "$BASE")
           echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          { echo "Base:"; git log --oneline -1 "$base"; echo; echo "Head:"; git log --oneline -1; } | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          { echo "Base:"; git log --oneline -1 "$base"; echo; echo "Head:"; git log --oneline -1 "$head"; } | tee -a "$GITHUB_STEP_SUMMARY"
 
   build:
     name: Build ${{ matrix.side }}
@@ -105,7 +111,7 @@ jobs:
       matrix:
         scenario: [map, map-far, hybrid, hybrid-far, gpu]
     steps:
-      # Both builds are measured by the head's scripts, on the head's demo.
+      # Both builds are measured by the same scripts, on the same demo.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
