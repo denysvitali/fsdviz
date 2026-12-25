@@ -140,6 +140,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - The road shader searches a span of path segments per 4 m cell. [Build the spans](../viewer/src/render/layers/aerial_gpu.rs) four cells at a time. Keep every segment that can tie the nearest anywhere in the cell, in path order. A tie can decide which side of the road the pixel lies on.
 - Light leaf cards per vertex. Trim each batch to its fullest crown and skip zero-area cards before sampling shadows. Keep the last partially grown card in both the camera and sun passes.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
+- A vehicle is one draw per material and one for its shadow, whatever turns or opens: `position.w` names the vertex's joint and the shader picks that instance of the copy. Don't split a model by what moves.
 - Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden. The driving readout stays and then changes five times a second (`glance` in [player.rs](../viewer/src/ui/view/player.rs)).
 - Work at every GPS fix must not grow with the length of the drive.
 - Search once per packet and only project per frame, as [held landmarks](../viewer/src/analysis/landmark_hold.rs) do.

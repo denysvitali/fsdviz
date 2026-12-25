@@ -11,6 +11,11 @@ pub const HATCH: usize = FIRST_PANEL + 5;
 const PANELS: usize = 7;
 pub const JOINTS: usize = FIRST_PANEL + PANELS;
 
+/// The body or a door, neither a wheel nor what turns with the steering.
+pub(super) fn fixed_panel(joint: u32) -> bool {
+    joint == 0 || joint >= FIRST_PANEL as u32
+}
+
 struct Hinge {
     pivot: Vec3,
     end: Vec3,

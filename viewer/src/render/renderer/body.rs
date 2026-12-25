@@ -180,12 +180,12 @@ impl Renderer {
         let mut bound = Bound::default();
         for part in &model.parts {
             let p = &model.materials[part.material].params;
-            if !super::fixed_panel(part.joint) {
+            if !crate::render::wheels::fixed_panel(part.joint) {
                 continue;
             }
             if p.alpha == Alpha::Opaque {
                 pass.set_pipeline(&body.capture[usize::from(p.double_sided)]);
-                model.draw_part(&mut pass, &mut bound, part, model.part_range(part));
+                model.draw_part(&mut pass, &mut bound, part, model.copies());
             } else if body.caches_glass(p) {
                 glass.push((p.order, part));
             }
@@ -196,7 +196,7 @@ impl Renderer {
             pass.set_pipeline(pipeline);
             glass.sort_by_key(|&(order, _)| order);
             for (_, part) in glass {
-                model.draw_part(&mut pass, &mut bound, part, model.part_range(part));
+                model.draw_part(&mut pass, &mut bound, part, model.copies());
             }
         }
         drop(pass);

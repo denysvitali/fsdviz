@@ -36,10 +36,6 @@ mod body;
 mod post;
 mod studio;
 
-fn fixed_panel(joint: u32) -> bool {
-    joint == 0 || joint >= super::wheels::FIRST_PANEL as u32
-}
-
 /// Index of a model in the renderer (stable until replaced).
 pub type ModelId = usize;
 
@@ -392,7 +388,7 @@ impl Reflection {
             for part in &m.parts {
                 let p = &m.materials[part.material].params;
                 if p.alpha == Alpha::Opaque && !matches!(p.role, Role::Interior | Role::Ground) {
-                    m.draw_part(&mut pass, &mut bound, part, m.part_range(part));
+                    m.draw_part(&mut pass, &mut bound, part, m.copies());
                 }
             }
         }
@@ -1387,11 +1383,11 @@ impl Renderer {
             }
             let saved = cached.filter(|_| self.ego == Some(mi));
             if pipelines.ghost.is_some() {
-                ghosts.extend(m.ghosts().map(|copy| (m.instances()[copy as usize].position().distance_squared(eye), mi, copy)));
+                ghosts.extend(m.ghosts().map(|copy| (m.joint(copy, 0).position().distance_squared(eye), mi, copy)));
             }
             for (pi, part) in m.parts.iter().enumerate() {
                 let p = &m.materials[part.material].params;
-                if fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {
+                if super::wheels::fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {
                     continue;
                 }
                 if p.alpha == Alpha::Opaque {
@@ -1408,7 +1404,7 @@ impl Renderer {
                         Kind::Opaque { double: p.double_sided }
                     };
                     use_pipeline(&mut pass, &mut current, kind);
-                    for copies in m.solid(part) {
+                    for copies in m.solid() {
                         m.draw_part(&mut pass, &mut bound, part, copies);
                     }
                 } else {
@@ -1420,11 +1416,10 @@ impl Renderer {
                         Kind::Blend { double: p.double_sided }
                     };
                     if p.alpha == Alpha::Batched {
-                        blended.push(BlendDraw { order: p.order, distance: 0., kind, model: mi, part: pi, instances: m.part_range(part) });
+                        blended.push(BlendDraw { order: p.order, distance: 0., kind, model: mi, part: pi, instances: m.copies() });
                     } else {
-                        for ii in m.part_range(part) {
-                            let instance = &m.instances()[ii as usize];
-                            let distance = instance.position().distance_squared(eye);
+                        for ii in m.copies() {
+                            let distance = m.joint(ii, part.joint).position().distance_squared(eye);
                             blended.push(BlendDraw { order: p.order, distance, kind, model: mi, part: pi, instances: ii..ii + 1 });
                         }
                     }
@@ -1496,8 +1491,7 @@ impl Renderer {
                     if p.alpha != Alpha::Opaque { continue; }
                     let kind = if hull { Kind::Hull } else { Kind::Ghost { sign: p.lamp.surface == Lamp::SIGN } };
                     use_pipeline(&mut pass, &mut current, kind);
-                    let i = m.part_range(part).start + copy;
-                    m.draw_part(&mut pass, &mut bound, part, i..i + 1);
+                    m.draw_part(&mut pass, &mut bound, part, copy..copy + 1);
                 }
             }
         }

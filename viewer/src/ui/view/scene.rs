@@ -501,9 +501,8 @@ impl Scene {
                 }
                 None => traffic_mesh::contact_shadow(&up, 0.86),
             };
-            let mut model = GpuModel::upload(&up, data).await?;
+            let model = GpuModel::upload(&up, data, (JOINTS, &rig.parts)).await?;
             drop(bytes);
-            model.bind_joints(JOINTS, &rig.parts);
             let mut r = renderer.borrow_mut();
             let mut ego = ego.borrow_mut();
             let (id, contacts) = match ego.as_ref() {
@@ -691,7 +690,7 @@ impl Scene {
                 traffic_mesh::set_instances(&mut r, contacts, &patches);
                 let braking = log.brakes.sample(f.time) == Some(&true);
                 let reversing = log.gear_at(f.time) == crate::log::ape::REVERSE;
-                let body = joints.map(|m| Instance::new(base * m).with_lamps(lit, lights, braking).with_reverse(reversing));
+                let body = joints.map(|m| Instance::new(base * m).of_joints(JOINTS).with_lamps(lit, lights, braking).with_reverse(reversing));
                 body_lamps = body[0].lamps;
                 traffic_mesh::set_instances(&mut r, id, &body);
             }

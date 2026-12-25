@@ -28,10 +28,16 @@ struct Instance {
     model: mat4x4f,
     tint: vec4f,
     lamps: u32, // four bytes, 0..1 each
+    joints_after: u32, // of the same copy
 }
 
 // The copies of a model (render/model.rs). Bindings 0 and 1 are aerial.wgsl's.
 @group(2) @binding(2) var<uniform> instances: array<Instance, 160>;
+
+// The instance of a vertex: the joint that `position.w` names, of this copy.
+fn own(copy: u32, position: vec4f) -> u32 {
+    return copy * (instances[0].joints_after + 1u) + u32(position.w);
+}
 
 fn instance_lamps(i: u32) -> vec4f {
     let lamps = instances[i].lamps;
@@ -39,7 +45,7 @@ fn instance_lamps(i: u32) -> vec4f {
 }
 
 struct VertexIn {
-    @location(0) position: vec3f,
+    @location(0) position: vec4f, // the joint in w
     @location(1) normal: vec4f,
     @location(2) uv: vec2f,
     @builtin(instance_index) instance: u32,
@@ -62,8 +68,9 @@ fn vs_main(v: VertexIn) -> VertexOut {
 }
 
 fn model_vertex(v: VertexIn) -> VertexOut {
-    let model = instances[v.instance].model;
-    let world = model * vec4f(v.position, 1.0);
+    let i = own(v.instance, v.position);
+    let model = instances[i].model;
+    let world = model * vec4f(v.position.xyz, 1.0);
     // Inverse transpose of rotation × scale without an inverse: divide by
     // the squared column lengths (instances never shear).
     let inv_scale2 = vec3f(1.0 / dot(model[0].xyz, model[0].xyz), 1.0 / dot(model[1].xyz, model[1].xyz), 1.0 / dot(model[2].xyz, model[2].xyz));
@@ -73,9 +80,9 @@ fn model_vertex(v: VertexIn) -> VertexOut {
     out.world = world.xyz;
     out.normal = normal;
     out.uv = v.uv;
-    out.tint = instances[v.instance].tint;
-    out.local = v.position;
-    out.lamps = instance_lamps(v.instance);
+    out.tint = instances[i].tint;
+    out.local = v.position.xyz;
+    out.lamps = instance_lamps(i);
     if (REPLAY) {
         let ray = world.xyz - frame.camera.xyz;
         out.ray = vec3f(dot(ray, model[0].xyz), dot(ray, model[1].xyz), dot(ray, model[2].xyz)) * inv_scale2;
@@ -1133,18 +1140,19 @@ fn fs_body_glass(in: VertexOut, @builtin(front_facing) front: bool) -> BodyPixel
     return capture_body(in, front, true);
 }
 
-// Depth-only pass from the sun: positions and instances only.
+// Depth-only pass from the sun: positions, joints and instances only.
 struct ShadowIn {
-    @location(0) position: vec3f,
+    @location(0) position: vec4f, // the joint in w
     @builtin(instance_index) instance: u32,
 }
 
 @vertex
 fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4f {
-    let model = instances[v.instance].model;
+    let i = own(v.instance, v.position);
+    let model = instances[i].model;
     // The shadow of a fading copy sinks into the ground.
-    let p = model * vec4f(v.position, 1.0);
-    return frame.shadow * vec4f(p.x, p.y * presence(instances[v.instance].tint), p.zw);
+    let p = model * vec4f(v.position.xyz, 1.0);
+    return frame.shadow * vec4f(p.x, p.y * presence(instances[i].tint), p.zw);
 }
 
 @vertex

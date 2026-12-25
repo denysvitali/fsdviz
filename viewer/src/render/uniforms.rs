@@ -199,15 +199,23 @@ pub struct Instance {
     /// enables blending with estimated lines on the surface paint tile.
     /// Speed signs carry up to three digits and their count.
     pub lamps: [u8; 4],
+    /// The other joints of this copy ([`Instance::of_joints`]).
+    pub joints_after: u32,
     /// Uniform array elements are multiples of 16 bytes.
-    pub pad: [u32; 3],
+    pub pad: [u32; 2],
 }
 
 impl Instance {
     pub const SIZE: u64 = std::mem::size_of::<Instance>() as u64;
 
     pub fn new(model: Mat4) -> Instance {
-        Instance { model: model.to_cols_array_2d(), tint: [0.0; 4], lamps: [0; 4], pad: [0; 3] }
+        Instance { model: model.to_cols_array_2d(), tint: [0.0; 4], lamps: [0; 4], joints_after: 0, pad: [0; 2] }
+    }
+
+    /// One of a model that moves in `count` joints. A copy of it has an
+    /// instance for each, in order.
+    pub fn of_joints(self, count: usize) -> Instance {
+        Instance { joints_after: count as u32 - 1, ..self }
     }
 
     /// Rear lamp bits in `lamps[3]`. BRAKE alone reads above 0.5 in the

@@ -62,8 +62,8 @@ struct VehiclePool {
     centre: Vec3,
     size: Vec3,
     half: Vec3,
-    /// Near, distant and shadow copies of each joint, body first then axles.
-    joints: Vec<[Vec<Instance>; 3]>,
+    /// Near, distant and shadow copies: the body, then its axles.
+    copies: [Vec<Instance>; 3],
 }
 
 struct ProcPool {
@@ -102,7 +102,7 @@ impl Pools {
         VehiclePool {
             ground: Pools::slot(slots, r, ground),
             model: Pools::slot(slots, r, model),
-            joints: vec![Default::default(); axles.len() + 1],
+            copies: Default::default(),
             axles,
             centre,
             size,
@@ -159,8 +159,7 @@ async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
     let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
     let ground = underbody(up, v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
     let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
-    let mut model = GpuModel::upload(up, v.data).await?;
-    model.bind_joints(v.axles.len() + 1, &v.joints);
+    let model = GpuModel::upload(up, v.data, (v.axles.len() + 1, &v.joints)).await?;
     Ok(VehicleModel { ground, model, axles: v.axles, centre, size: v.size, half: v.half })
 }
 
@@ -508,15 +507,16 @@ impl SceneLayer for Traffic {
                 }
                 let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
                 let far = usize::from(!inspect && error > 0. && nearest > error * (size / v.size).max_element());
-                let push = |joint: &mut [Vec<Instance>; 3], instance: Instance| {
-                    if visible { joint[far].push(instance); }
-                    if casts { joint[2].push(instance); }
+                body = body.of_joints(v.axles.len() + 1);
+                let mut push = |instance: Instance| {
+                    if visible { v.copies[far].push(instance); }
+                    if casts { v.copies[2].push(instance); }
                 };
-                push(&mut v.joints[0], body);
-                for (&hub, joint) in v.axles.iter().zip(&mut v.joints[1..]) {
+                push(body);
+                for &hub in &v.axles {
                     let spin = wheel_spin(distance, f64::from(hub.y), f64::from(t.height / v.size.y)) as f32;
                     let roll = Mat4::from_translation(hub) * Mat4::from_rotation_x(spin) * Mat4::from_translation(-hub);
-                    push(joint, Instance { model: (base * roll).to_cols_array_2d(), ..body });
+                    push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
                 }
                 continue;
             }
@@ -577,12 +577,12 @@ impl SceneLayer for Traffic {
         }
         for v in pools.vehicles.iter_mut().flatten() {
             let slot = &mut pools.slots[v.model];
-            let near = v.joints[0][0].len() as u32;
-            let split = Some(TrafficCopies { near, visible: near + v.joints[0][1].len() as u32 });
+            let [near, far] = [0, 1].map(|group: usize| (v.copies[group].len() / (v.axles.len() + 1)) as u32);
+            let split = Some(TrafficCopies { near, visible: near + far });
             if r.model(slot.id).traffic != split {
                 r.model_mut(slot.id).traffic = split;
             }
-            for copies in v.joints.iter_mut().flatten() {
+            for copies in &mut v.copies {
                 slot.instances.append(copies);
             }
         }
