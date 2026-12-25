@@ -14,8 +14,6 @@ import suv from "../assets/models/suv.glb?url";
 import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
-import hills from "../assets/landscape/hills.webp?url";
-import sunset from "../assets/landscape/sunset.webp?url";
 import init, { mount, takeTrace, traceFrames, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
@@ -39,13 +37,14 @@ const traffic = fileLoader({
   ambulance, police, schoolbus, fire, construction, garbage, sweeper,
 });
 
-export async function startViewer(wasm: string, Decoder: new () => Worker) {
+/** `photo` returns the bytes of a sky photo, `hills` or `sunset`. */
+export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: string) => Promise<ArrayBuffer | undefined>) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
   const pool = expandPool(Decoder);
   Object.assign(globalThis, {
     __FSDVIZ_TRAFFIC__: traffic,
-    __FSDVIZ_PHOTO__: fileLoader({ hills, sunset }),
+    __FSDVIZ_PHOTO__: photo,
     __FSDVIZ_UI_BUILD__: uiBuild,
     __FSDVIZ_EXPAND__: pool.expand,
     __FSDVIZ_EXPAND_LIMIT__: pool.limit,
