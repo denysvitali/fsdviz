@@ -1,5 +1,6 @@
 //! The ground around the road at its real height (docs/scenery.md §
-//! Hillsides). The scene is flat along the road we drive, whatever its grade.
+//! Hillsides). The scene is flat along the road we drive, whatever its grade:
+//! that only comes in on the way to the screen (`render::lift::Grade`).
 //! So what counts is the height above that road: the terrain along it stands
 //! in for the road, and the rest is raised by the difference, with the
 //! terraces, houses and other roads on it. The provider's datum and our own
@@ -20,7 +21,7 @@ use super::street_map::{self, network::Way, StreetMap, RIM};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::route::local_position;
 use glam::{Mat4, Vec2, Vec3Swizzles};
-use roads::{Land, NOISE};
+use roads::{Land, FINE, NOISE, SPACING};
 use std::f32::consts::SQRT_2;
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -466,8 +467,7 @@ impl Field {
 
     /// Whether it looks different anywhere.
     pub fn differs(&self, other: &Self) -> bool {
-        let land = |f: &Self| f.relief.as_ref().map(|r| Rc::as_ptr(&r.land));
-        land(self) != land(other) || self.lift.len() != other.lift.len() || self.lift.iter().zip(&other.lift).any(|(a, b)| (a - b).abs() > 0.15)
+        land(self).map(Rc::as_ptr) != land(other).map(Rc::as_ptr) || self.lift.len() != other.lift.len() || self.lift.iter().zip(&other.lift).any(|(a, b)| (a - b).abs() > 0.15)
     }
 
     /// The lift at (east, north) metres from the anchor.
@@ -488,12 +488,19 @@ pub struct Course {
     pub line: Vec<Vec2>,
 }
 
+fn land(field: &Field) -> Option<&Rc<Land>> {
+    field.relief.as_ref().map(|r| &r.land)
+}
+
 /// The field shown, easing over from the one before.
 pub struct Hillside {
     pub anchor: (f64, f64),
     pub field: Field,
     /// The lift shown when `field` arrived, on its grid.
     pub before: Vec<f32>,
+    /// How high our road climbs around the anchor (`Land::climb`), before and
+    /// after. Empty is level.
+    pub climb: [Rc<Vec<f32>>; 2],
     /// How far over, 0 to 1.
     pub eased: f32,
     /// The land was flat before `field`.
@@ -514,7 +521,7 @@ const BLOCKS: usize = 64;
 
 impl Default for Hillside {
     fn default() -> Self {
-        Self { anchor: (0., 0.), field: Field::default(), before: vec![], eased: 1., rising: false, fields: 0, steps: 0, coming: None, way: Default::default(), blocks: [false; BLOCKS * BLOCKS] }
+        Self { anchor: (0., 0.), field: Field::default(), before: vec![], climb: Default::default(), eased: 1., rising: false, fields: 0, steps: 0, coming: None, way: Default::default(), blocks: [false; BLOCKS * BLOCKS] }
     }
 }
 
@@ -528,6 +535,20 @@ impl Hillside {
             true => std::mem::take(&mut self.field.lift),
             false => (0..SIZE * SIZE).map(|i| self.at((centre(i) + by).into())).collect(),
         };
+        self.climb = {
+            let (land, was) = (land(&field), land(&self.field));
+            let same = by == Vec2::ZERO && self.eased >= 1.;
+            let after = match land {
+                Some(land) if same && was.is_some_and(|w| Rc::ptr_eq(w, land)) => self.climb[1].clone(),
+                Some(land) => Rc::new(land.climb()),
+                None => Default::default(),
+            };
+            let level = self.climb.iter().all(|c| c.is_empty());
+            let before = if same || level { self.climb[1].clone() } else {
+                Rc::new((0..FINE * FINE).map(|i| self.climbed((Vec2::new((i % FINE) as f32, (i / FINE) as f32) - (FINE / 2) as f32) * SPACING + by)).collect())
+            };
+            [before, after]
+        };
         self.blocks = [false; BLOCKS * BLOCKS];
         for (i, _) in self.before.iter().zip(field.lift.iter().chain(std::iter::repeat(&0.))).enumerate().filter(|(_, (a, b))| a.max(**b) > 0.02) {
             self.blocks[i / SIZE * BLOCKS / SIZE * BLOCKS + i % SIZE * BLOCKS / SIZE] = true;
@@ -535,6 +556,18 @@ impl Hillside {
         (self.anchor, self.field, self.eased, self.coming) = (anchor, field, 0., None);
         self.fields += 1;
         self.steps += 1;
+    }
+
+    /// How high our road is shown at (east, north) metres from the anchor.
+    fn climbed(&self, p: Vec2) -> f32 {
+        let at = (p / SPACING + (FINE / 2) as f32).clamp(Vec2::ZERO, Vec2::splat((FINE - 1) as f32 - 1e-3));
+        let (i, f) = (at.y as usize * FINE + at.x as usize, at.fract());
+        let [before, after] = self.climb.each_ref().map(|c| {
+            if c.is_empty() { return 0.; }
+            let row = |i: usize| c[i] + (c[i + 1] - c[i]) * f.x;
+            row(i) + (row(i + FINE) - row(i)) * f.y
+        });
+        before + (after - before) * self.eased
     }
 
     /// The lift shown at (east, north) metres from the anchor.
@@ -702,21 +735,39 @@ fn carried(plan: &Plan, stand: impl Fn(u32) -> f32) -> Vec<f32> {
     lifts
 }
 
+/// Where each part of a building tile stands, for buildings.wgsl: the slope of
+/// our road counts there for all of it. Two bytes east and two north of the
+/// tile's centre, in sixteenths of a metre, the high ones first.
+pub fn feet(plan: &Plan) -> Vec<[u8; 4]> {
+    let middle = |id: usize| [0, 1].map(|k| (plan.parts[id].min[k] + plan.parts[id].max[k]) / 2.);
+    (0..plan.parts.len()).map(|id| {
+        let at = if on_ground(&plan.parts[id]) { middle(id) } else { carrier(plan, id).map_or(middle(id), |other| middle(other as usize)) };
+        let [[a, b], [c, d]] = at.map(|v| ((v * 16. + 32768.).round().clamp(0., 65535.) as u16).to_be_bytes());
+        [a, b, c, d]
+    }).collect()
+}
+
+/// What an upper part rides on.
+fn carrier(plan: &Plan, id: usize) -> Option<u32> {
+    let part = &plan.parts[id];
+    let middle = [0, 1].map(|k| (part.min[k] + part.max[k]) / 2.);
+    let mut below: Option<(f32, u32)> = None;
+    plan.near(middle, 2., |other| {
+        if !on_ground(&plan.parts[other as usize]) { return; }
+        let gap = plan.distance(other, middle);
+        if gap < 2. && below.is_none_or(|(best, _)| gap < best) { below = Some((gap, other)); }
+    });
+    below.map(|b| b.1)
+}
+
 fn on_ground(p: &super::buildings_mesh::Part) -> bool {
     p.min_height < 0.5 || p.canopy()
 }
 
 /// Upper parts ride on whatever carries them.
 fn ride(plan: &Plan, lifts: &mut [f32]) {
-    for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| !on_ground(p)) {
-        let middle = [0, 1].map(|k| (part.min[k] + part.max[k]) / 2.);
-        let mut below: Option<(f32, u32)> = None;
-        plan.near(middle, 2., |other| {
-            if !on_ground(&plan.parts[other as usize]) { return; }
-            let gap = plan.distance(other, middle);
-            if gap < 2. && below.is_none_or(|(best, _)| gap < best) { below = Some((gap, other)); }
-        });
-        if let Some((_, other)) = below { lifts[id] = lifts[other as usize]; }
+    for (id, _) in plan.parts.iter().enumerate().filter(|(_, p)| !on_ground(p)) {
+        if let Some(other) = carrier(plan, id) { lifts[id] = lifts[other as usize]; }
     }
 }
 
@@ -820,6 +871,24 @@ mod tests {
         // Lower land stays level, and so does land of unknown height.
         assert!(risen(|e, _| 400. - 0.3 * e.abs()) < 0.05);
         assert!(risen(|e, _| if e.abs() < 8. { 400. } else { f32::NAN }) < 0.05);
+    }
+
+    #[test]
+    fn our_road_climbs_as_the_land_along_it_whatever_lies_beside() {
+        // Eight percent, with a cutting on one side and its noise.
+        let (site, _) = site(|e, n| 480. + 0.08 * n + 0.2 * (n * 0.9).sin() + if e > 12. { 5. } else { 0. });
+        let mut hills = Hillside::default();
+        hills.replace(place().center(), Field::new(&relief(site), &[], &[]));
+        assert!(hills.climbed(Vec2::new(0., 50.)).abs() < 0.01);
+        hills.ease(None);
+        for n in [-90., -20., 0., 35., 100.] {
+            assert!((hills.climbed(Vec2::new(0., n)) - 0.08 * n).abs() < 0.25, "{n}: {}", hills.climbed(Vec2::new(0., n)));
+        }
+        // The next field starts from there, also about another anchor.
+        hills.replace(crate::analysis::route::geographic(place().center(), 0., 48.), Field::default());
+        assert!((hills.climbed(Vec2::new(0., 12.)) - 0.08 * 60.).abs() < 0.3);
+        hills.ease(None);
+        assert_eq!(hills.climbed(Vec2::new(0., 12.)), 0.);
     }
 
     #[test]

@@ -2,8 +2,7 @@
 //! Terrarium encoding. Decoded here and not by a canvas, whose pixels some
 //! privacy settings alter: one step of red is 256 m.
 use super::tile::{mercator, TileId};
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 /// The level that resolves a terrace beside the road, 1.7 m a pixel in
 /// central Europe. Coarser ones are survey data blurred over the road, or a
@@ -52,19 +51,12 @@ fn metres(webp: &[u8]) -> Option<Vec<f32>> {
     }).collect())
 }
 
-/// A tile on its way through one of the page's spare decoders: it would take
-/// a frame most of its time.
+/// A tile on its way through one of the page's spare decoders, or a thread of
+/// the AP pane: it would take a frame most of its time.
 pub struct Decoding {
     pub tile: TileId,
-    reply: Rc<RefCell<Reply>>,
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-enum Reply {
-    Waiting,
-    Metres(Vec<f32>),
-    /// The worker is gone, or the tile broken.
-    Failed,
+    /// Hung up if the worker is gone or the tile broken.
+    metres: Receiver<Vec<f32>>,
 }
 
 impl Decoding {
@@ -77,30 +69,31 @@ impl Decoding {
 
         let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_TERRAIN__".into()).ok()?.dyn_into::<Function>().ok()?;
         let promise = hook.call2(&JsValue::NULL, &wasm_bindgen::module(), &Uint8Array::from(webp)).ok()?.dyn_into::<Promise>().ok()?;
-        let reply = Rc::new(RefCell::new(Reply::Waiting));
-        let to = reply.clone();
+        let (to, metres) = channel();
         spawn_local(async move {
-            let data = JsFuture::from(promise).await.ok().and_then(|v| v.dyn_into::<Uint8Array>().ok());
-            *to.borrow_mut() = data.filter(|d| d.length() as usize == 4 * SIDE * SIDE).map_or(Reply::Failed, |d| {
-                let mut metres = vec![0.; SIDE * SIDE];
-                d.copy_to(bytemuck::cast_slice_mut(&mut metres));
-                Reply::Metres(metres)
-            });
+            let Some(data) = JsFuture::from(promise).await.ok().and_then(|v| v.dyn_into::<Uint8Array>().ok()) else { return };
+            if data.length() as usize != 4 * SIDE * SIDE { return; }
+            let mut metres = vec![0.; SIDE * SIDE];
+            data.copy_to(bytemuck::cast_slice_mut(&mut metres));
+            let _ = to.send(metres);
         });
-        Some(Self { tile, reply })
+        Some(Self { tile, metres })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn begin(_: TileId, _: &[u8]) -> Option<Self> {
-        None
+    pub fn begin(tile: TileId, webp: &[u8]) -> Option<Self> {
+        let (to, received) = channel();
+        let webp = webp.to_vec();
+        std::thread::Builder::new().name("terrain".into()).spawn(move || metres(&webp).map(|m| to.send(m))).ok()?;
+        Some(Self { tile, metres: received })
     }
 
     /// The heights once they are there, None if they won't come.
     pub fn done(&self) -> Option<Option<Heights>> {
-        match self.reply.replace(Reply::Waiting) {
-            Reply::Waiting => None,
-            Reply::Metres(metres) => Some(Some(Heights { tile: self.tile, metres })),
-            Reply::Failed => Some(None),
+        match self.metres.try_recv() {
+            Ok(metres) => Some(Some(Heights { tile: self.tile, metres })),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(None),
         }
     }
 }
@@ -144,12 +137,12 @@ pub fn under(anchor: (f64, f64), span: f64) -> Vec<TileId> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::analysis::route::geographic;
 
     /// A tile with `metres` at each pixel (column, row from the north).
-    fn encoded(metres: impl Fn(usize, usize) -> f32) -> Vec<u8> {
+    pub fn encoded(metres: impl Fn(usize, usize) -> f32) -> Vec<u8> {
         let mut rgb = Vec::with_capacity(SIDE * SIDE * 3);
         for y in 0..SIDE {
             for x in 0..SIDE {
@@ -170,6 +163,12 @@ mod tests {
         let tile = |id: TileId, from: f32| Heights::decode(id, &encoded(|x, _| from + x as f32 * 0.25)).unwrap();
         let (a, b) = (tile(id, 400.), tile(east, 528.));
         assert!((a.at(0.5, 0.5) - 463.875).abs() < 0.01 && Heights::decode(id, b"no").is_none());
+        let begun = |webp: &[u8]| {
+            let job = Decoding::begin(id, webp).unwrap();
+            std::iter::repeat_with(|| job.done()).inspect(|_| std::thread::yield_now()).flatten().next().unwrap()
+        };
+        assert_eq!(begun(&encoded(|x, _| 400. + x as f32 * 0.25)).unwrap().metres, a.metres);
+        assert!(begun(b"no").is_none());
         let corner = id.lat_lon(1., 0.5);
         assert_eq!(under(corner, 384.), [id, east]);
         let grid = grid(&[&a, &b], corner, 256, 1.5);

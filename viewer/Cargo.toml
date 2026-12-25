@@ -18,6 +18,8 @@ gltf = { version = "1.4", default-features = false, features = ["names", "extras
 ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 # Roof polygons with courtyards (render/layers/buildings_mesh.rs).
 earcut = "0.4"
+# Terrain tiles, decoded exactly (scenery/elevation.rs).
+image-webp = { version = "0.2", default-features = false }
 
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -62,17 +64,12 @@ web-sys = { version = "0.3", features = [
   "MessageChannel", "MessagePort",
 ] }
 wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl", "wgsl"] }
-# Terrain tiles, decoded exactly (scenery/elevation.rs).
-image-webp = { version = "0.2", default-features = false }
 leptos = { version = "0.8", features = ["csr"] }
 console_error_panic_hook = "0.1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # A device that checks every call and draws nothing.
 wgpu = { version = "31", default-features = false, features = ["std", "noop"] }
-
-[dev-dependencies]
-image-webp = { version = "0.2", default-features = false }
 
 # scripts/wasm.mjs builds only the cdylib. Cargo skips LTO while an rlib is
 # built too, and real fat LTO needs 2.4 GB for 2 % less: CI runners have 2 GiB.

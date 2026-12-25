@@ -37,7 +37,6 @@ pub enum Source {
     #[cfg(target_arch = "wasm32")]
     OvertureRoads = 6,
     /// Terrain heights (elevation.rs), only with their layer on.
-    #[cfg(target_arch = "wasm32")]
     Mapterhorn = 7,
     /// Heights of trees (canopy.rs).
     #[cfg(target_arch = "wasm32")]
@@ -45,10 +44,11 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 4] = [Source::OpenFreeMap, Source::SwissImage, Source::Esri, Source::Google];
+    /// Those the AP pane's controller fetches.
+    pub const WIRE: [Source; 5] = [Source::OpenFreeMap, Source::SwissImage, Source::Esri, Source::Google, Source::Mapterhorn];
 
     pub fn from_byte(b: u8) -> Option<Source> {
-        Self::ALL.get(usize::from(b)).copied()
+        Self::WIRE.into_iter().find(|&s| s as u8 == b)
     }
 
     pub fn max_zoom(self) -> u8 {
@@ -58,7 +58,6 @@ impl Source {
             Source::Overture | Source::OvertureRoads => 14,
             #[cfg(target_arch = "wasm32")]
             Source::OvertureBase => 13,
-            #[cfg(target_arch = "wasm32")]
             Source::Mapterhorn => super::elevation::ZOOM,
             #[cfg(target_arch = "wasm32")]
             Source::Canopy => super::canopy::ZOOM,
@@ -76,7 +75,6 @@ impl Source {
             Source::SwissImage => SWISSIMAGE,
             Source::Esri => ESRI,
             Source::Google => return None,
-            #[cfg(target_arch = "wasm32")]
             Source::Mapterhorn => MAPTERHORN,
             #[cfg(target_arch = "wasm32")]
             Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Canopy => return None,
@@ -94,7 +92,7 @@ impl Source {
         #[cfg(target_arch = "wasm32")]
         return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy);
         #[cfg(not(target_arch = "wasm32"))]
-        false
+        matches!(self, Source::Mapterhorn)
     }
 
     /// How long a tile may stay in memory: Google's policy asks clients to
@@ -116,7 +114,6 @@ pub const OPENFREEMAP_TILEJSON: &str = "https://tiles.openfreemap.org/planet";
 const OPENFREEMAP_PREFIX: &str = "https://tiles.openfreemap.org/";
 pub const SWISSIMAGE: &str = "https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/{z}/{x}/{y}.jpeg";
 pub const ESRI: &str = "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
-#[cfg(target_arch = "wasm32")]
 pub const MAPTERHORN: &str = "https://tiles.mapterhorn.com/{z}/{x}/{y}.webp";
 /// Google Map Tiles API (docs/scenery.md § Google).
 pub const GOOGLE: &str = "https://tile.googleapis.com";

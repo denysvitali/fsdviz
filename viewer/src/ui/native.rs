@@ -5,7 +5,7 @@
 //! With `--scenery`, stdout also asks for map tiles and stdin answers
 //! between batches (scenery/wire.rs, docs/scenery.md).
 use super::live::{Clock, Window};
-use super::layers::{DisplayMode, Layers};
+use super::layers::{DisplayMode, Layer, Layers};
 use super::scene::{Frame, Scene};
 use crate::analysis::ride::driving;
 use crate::log::model::Log;
@@ -244,19 +244,25 @@ fn rehearse_park(scene: &mut Scene, live: &Window) {
     scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 0.);
 }
 
-/// `scenery`: the controller answers tile requests, with this Google
-/// routing (it holds the key); None: no scenery.
-pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Google>) -> Result<(), String> {
+/// The tiles that the controller fetches besides the free map and photos.
+pub struct Served {
+    /// Google's routing: the controller holds the key.
+    pub google: Google,
+    pub terrain: bool,
+}
+
+/// `scenery`: the controller answers tile requests. None: no scenery.
+pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Served>) -> Result<(), String> {
     let (mut scene, mut clock) = prepare(pollster::block_on(Scene::native(window))?, model, finish)?;
-    let (tiles, outbox) = if let Some(google) = scenery {
-        let (pipe, tiles, outbox) = wire::Pipe::new(google);
+    let (tiles, outbox) = if let Some(served) = &scenery {
+        let (pipe, tiles, outbox) = wire::Pipe::new(served.google);
         scene.set_scenery(Box::new(pipe));
         (Some(tiles), Some(outbox))
     } else {
         (None, None)
     };
     let online = scenery.is_some();
-    let mut layers = Layers::default();
+    let mut layers = Layers::default().with(Layer::Hills, scenery.is_some_and(|s| s.terrain));
     let mut live = Window::default();
     rehearse_park(&mut scene, &live);
     let mut out = io::stdout().lock();
@@ -380,6 +386,22 @@ mod tests {
     use super::*;
     use crate::render::{ledger, quality::LiveDetail, renderer::Renderer, Gpu};
 
+    /// A controller with a town for its map and a hillside for its terrain.
+    struct Hillside(Vec<(TileKey, Fetched)>);
+
+    impl crate::scenery::TileSource for Hillside {
+        fn fetch(&mut self, key: TileKey) {
+            use crate::scenery::Source;
+            let answer = match key.source {
+                Source::OpenFreeMap => Fetched::Ok(include_bytes!("../scenery/testdata/14-8549-5810.pbf").to_vec()),
+                Source::Mapterhorn => Fetched::Ok(crate::scenery::elevation::tests::encoded(|x, y| 500. + 0.1 * (x + 512 * (key.tile.x as usize % 8)) as f32 + 6. * (y as f32 / 40.).sin())),
+                _ => Fetched::Missing,
+            };
+            self.0.push((key, answer));
+        }
+        fn poll(&mut self, done: &mut Vec<(TileKey, Fetched)>) { done.append(&mut self.0); }
+    }
+
     /// The controller hands back to stock after a second without a frame. A
     /// driver may compile a shader only as something is first drawn with it.
     #[test]
@@ -392,29 +414,34 @@ mod tests {
         let ready = ledger::take();
         assert!(ready.compiled.len() > 40, "{:?}", ready.compiled);
         assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
+        scene.set_scenery(Box::new(Hillside(vec![])));
 
-        // Half a minute of the demo, in every look the controller can ask for.
+        // Half a minute of the demo, in every look the controller can ask for,
+        // then up a hill on the map: switching looks starts it over.
         let mut live = Window::default();
         let looks = [LiveLighting::Full, LiveLighting::Compact, LiveLighting::Unshadowed, LiveLighting::Fast].into_iter()
             .flat_map(|lighting| [DisplayMode::Satellite, DisplayMode::Hybrid, DisplayMode::Map].map(|mode| (lighting, mode))).cycle();
         let mut looks = looks.enumerate();
-        let mut next = 0.;
+        let (mut next, mut climbed) = (0., false);
         let demo = &include_bytes!("../../../public/examples/zurich.fsdv2")[..];
         let _ = recording::pump(demo, 0, |batch| {
             live.push(&batch.frames).unwrap();
+            if live.take_rollover() { scene.reset_history(); }
             let time = live.drive.log().duration;
             if time < next { return true; }
-            next = time + 1.2;
-            let (i, (lighting, mode)) = looks.next().unwrap();
+            let steady = time >= 30.;
+            next = time + if steady { 0.2 } else { 1.2 };
+            let (i, (lighting, mode)) = if steady { (0, (LiveLighting::Full, DisplayMode::Map)) } else { looks.next().unwrap() };
             scene.set_night(i / 12 % 2 == 1);
             scene.set_live_detail(LiveDetail { lighting, scale: 1., replay: false });
             scene.live_camera(i % 7 == 6, (0., 0.), 1., true);
             scene.state = if i % 5 == 4 { 127 } else { 0 };
-            let layers = Layers::default().show(mode);
+            let layers = Layers::default().with(Layer::Hills, true).show(mode);
             scene.draw(&Frame { layers, ..Frame::live(&live.drive, time) }, &live.drive, 1000. * time);
-            time < 30.
+            climbed = scene.renderer().lift.grade.reach()[1] > 5.;
+            time < 30. || !climbed
         });
-        assert!(next > 30.);
+        assert!(next > 30. && climbed);
         assert_eq!(ledger::take().compiled, [""; 0]);
     }
 

@@ -34,7 +34,7 @@ const CHIP_FULL: f32 = 32.;
 @vertex
 fn vs_park(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) shape: vec4f, @location(3) screen: vec2f) -> ParkOut {
     var out: ParkOut;
-    var clip = frame.view_proj * vec4f(position, 1.0);
+    var clip = project(position);
     let style = round(shape.z);
     if (style == CHIP || style == STROKE) {
         // CSS pixels per metre at the anchor. Zoomed out, the chip shrinks

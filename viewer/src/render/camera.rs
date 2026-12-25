@@ -5,7 +5,7 @@
 //! facing -Z, +X is to its right, +Y up, metres. A track at
 //! (x forward, y left) is drawn at (-y, 0, -x).
 use crate::analysis::clearance::ParkView;
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use std::f32::consts::PI;
 
 /// The camera views, named as in the replay's view picker.
@@ -499,6 +499,9 @@ pub struct CameraRig {
     park: ParkView,
     /// What is left of the opening glide (1 high above … 0 done).
     glide: f32,
+    /// Metres up from the level scene to the slope it is drawn on: what the
+    /// camera looks at, and the camera.
+    slope: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -528,6 +531,7 @@ impl CameraRig {
             crop: 1.,
             park: ParkView::default(),
             glide: 0.,
+            slope: [0.; 2],
         }
     }
 
@@ -823,17 +827,50 @@ impl CameraRig {
         }
     }
 
+    /// Follows the slope of the road, `height` at a scene (x, z), to whatever
+    /// the camera looks at away from the car, and keeps the road out of the
+    /// line of sight. Returns whether the camera moved.
+    pub fn climb(&mut self, height: impl Fn(Vec2) -> f32) -> bool {
+        /// Metres the line of sight keeps clear of the road, at the camera.
+        const CLEAR: f32 = 1.5;
+        let was = std::mem::take(&mut self.slope);
+        if self.fixed.is_none() {
+            let (eye, target) = (self.eye(), self.target());
+            let away = target.xz().length();
+            let share = ((away - 10.) / 20.).clamp(0., 1.);
+            let share = share * share * (3. - 2. * share);
+            let up = share * height(target.xz());
+            let foot = target.xz() * share;
+            let from = foot.extend(height(foot) + 1.).xzy();
+            let to = eye + Vec3::Y * up;
+            let over = (1..=8).map(|i| i as f32 / 8.).map(|t| {
+                let p = from.lerp(to, t);
+                (height(p.xz()) + CLEAR * t - p.y) / t
+            }).fold(0., f32::max);
+            self.slope = [up, up + over];
+        }
+        self.slope != was
+    }
+
     pub fn eye(&self) -> Vec3 {
+        self.level_eye() + Vec3::Y * self.slope[1]
+    }
+
+    fn level_eye(&self) -> Vec3 {
         let eye = self.centred(self.fixed.map_or_else(|| self.drawn().eye(), |s| s.eye));
         if !self.gliding() {
             return eye;
         }
-        let target = self.target();
+        let target = self.level_target();
         let out = Quat::from_rotation_y(0.95 * self.glide) * (eye - target) * (1. + 2.3 * self.glide);
         target + out + Vec3::Y * 30. * self.glide * self.glide
     }
 
     pub fn target(&self) -> Vec3 {
+        self.level_target() + Vec3::Y * self.slope[0]
+    }
+
+    fn level_target(&self) -> Vec3 {
         self.centred(self.fixed.map_or_else(|| self.drawn().target(), |s| s.target))
     }
 
@@ -872,6 +909,21 @@ impl Frustum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_camera_stays_above_a_crest_and_flat_roads_leave_it_alone() {
+        for view in [View::Follow, View::Wide, View::Orbit] {
+            let mut rig = CameraRig::new(view, 0.6);
+            let level = (rig.eye(), rig.target());
+            assert!(!rig.climb(|_| 0.) && (rig.eye(), rig.target()) == level);
+            // The road behind the car is higher than the car.
+            let hill = |p: Vec2| 0.5 * p.y;
+            rig.climb(hill);
+            assert!(rig.eye().y > hill(rig.eye().xz()) + 1., "{view:?}");
+            rig.climb(|_| 0.);
+            assert_eq!((rig.eye(), rig.target()), level);
+        }
+    }
 
     #[test]
     fn long_vehicle_only_reaches_the_view_when_turned() {

@@ -176,7 +176,7 @@ mod layer {
                     if distance > reach || !map && !p.seen { return; }
                     let grown = growth(p.rank, distance, reach) * shown;
                     let centre = Vec3::new(at.x, p.height * 0.5, at.y);
-                    if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
+                    if grown <= 0. || distance > SHADOW && !screen.visible(r.lift.grade.bend(centre), p.height * 0.6 + p.radius) { return; }
                     // The thinner far wood closes its gaps with wider crowns.
                     let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
                     let cards = cards(at, p.height, p.radius, eye).min(if p.hidden { HIDDEN } else { most });
@@ -188,7 +188,7 @@ mod layer {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
                     if raised > 0. && p.kind == Fence::Wall && distance < FENCES + 6. { mapped.push((a, b - a)); }
-                    if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
+                    if map && distance < FENCES && (distance < SHADOW || screen.visible(r.lift.grade.bend(Vec3::new(middle.x, 0.7, middle.y)), 4.)) {
                         strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
                     }
                 };

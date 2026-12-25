@@ -167,6 +167,8 @@ mod tests {
         assert_eq!(decode_request(&bad), None);
         bad = encode_request(TileKey { source: Source::OpenFreeMap, tile: TileId { z: 15, x: 0, y: 0 } });
         assert_eq!(decode_request(&bad), None, "OpenFreeMap stops at z14");
+        let terrain = TileKey { source: Source::Mapterhorn, tile: TileId { z: 15, x: 17161, y: 11476 } };
+        assert_eq!((encode_request(terrain)[1], decode_request(&encode_request(terrain))), (7, Some(terrain)));
     }
 
     #[test]

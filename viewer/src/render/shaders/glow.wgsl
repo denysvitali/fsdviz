@@ -45,7 +45,7 @@ fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
         let q = at.xz + forward * ((uv.y * 0.5 + start) * aim.z) + vec2f(-forward.y, forward.x) * (uv.x * light.w);
         p = vec3f(q.x, 0.03, q.y);
     }
-    var clip = frame.view_proj * vec4f(p, 1.);
+    var clip = project(p);
     clip.z -= 3e-5 * clip.w;
     return Glow(clip, uv, light.rgb * strength, at.w, road, core);
 }

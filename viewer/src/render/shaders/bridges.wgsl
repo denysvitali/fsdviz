@@ -70,8 +70,8 @@ fn vs_bridge(v: SpanIn) -> Span {
     let lanes = works.lanes;
     var out: Span;
     // The shade is straighter than raised ground: nearer on the same line of sight.
-    let near = select(0.0, 0.015, v.kind >> 8u == SHADE && frame.hills[0].w > 0.0);
-    out.clip = select(NOWHERE, frame.view_proj * vec4f(mix(world, frame.camera.xyz, near), 1.0), slot.x > 0.0);
+    let near = select(0.0, 0.015 * frame.camera.y, v.kind >> 8u == SHADE);
+    out.clip = select(NOWHERE, project_below(world, -near), slot.x > 0.0);
     out.world = world;
     out.normal = (works.model * vec4f(v.normal.xyz, 0.0)).xyz;
     out.local = v.local;

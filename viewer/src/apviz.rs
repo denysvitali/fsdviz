@@ -19,18 +19,13 @@ fn main() -> Result<(), String> {
     let stock = mode.parse().map_err(|_| "Invalid stock window")?;
     let standby = args.next().ok_or("Missing standby title")?;
     let title = args.next().ok_or("Missing stock title")?;
-    // The controller passes --scenery once it answers tile requests, and
-    // --google when it holds a usable Google key.
-    let scenery = match args.next().as_deref() {
-        None => None,
-        Some("--scenery") => Some(match args.next().as_deref() {
-            None => Google::Off,
-            Some("--google") => Google::On,
-            Some(_) => return Err("Invalid arguments".into()),
-        }),
-        Some(_) => return Err("Invalid arguments".into()),
-    };
-    if args.next().is_some() {
+    // The controller passes --scenery once it answers tile requests, then
+    // --google when it holds a usable Google key and --terrain when it knows
+    // where to get heights.
+    let mut rest = args.peekable();
+    let mut has = |name: &str| rest.next_if(|a| a == name).is_some();
+    let scenery = has("--scenery").then(|| native::Served { google: if has("--google") { Google::On } else { Google::Off }, terrain: has("--terrain") });
+    if rest.next().is_some() {
         return Err("Invalid arguments".into());
     }
     let guard = Guard::arm(window, stock, standby, title)?;

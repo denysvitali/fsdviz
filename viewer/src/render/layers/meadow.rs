@@ -124,6 +124,7 @@ mod gpu {
             pose: Option<&PoseSample>,
             eye: Vec3,
             view_proj: Mat4,
+            grade: &crate::render::lift::Grade,
             paved: f64,
             visible: bool,
         ) -> bool {
@@ -157,7 +158,7 @@ mod gpu {
                 clearance(area, sx, sz, 2) * (1.0 - paved)
             };
             let planes = frustum(view_proj);
-            let visible = |x: f64, z: f64| sphere_visible(&planes, Vec3::new(x as f32, 0.22, z as f32), 0.6);
+            let visible = |x: f64, z: f64| sphere_visible(&planes, grade.bend(Vec3::new(x as f32, 0.22, z as f32)), 0.6);
             let camera = [f64::from(eye.x), f64::from(eye.y), f64::from(eye.z)];
             if camera[1] >= RADIUS {
                 return was != 0;

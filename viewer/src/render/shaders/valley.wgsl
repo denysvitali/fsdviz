@@ -95,7 +95,7 @@ struct GroundOut {
 fn vs_ground(v: GroundIn) -> GroundOut {
     let world = (valley.anchor * vec4f(v.position, 1.0)).xyz;
     var out: GroundOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project_below(world, VALLEY_BELOW);
     out.world = world;
     out.local = v.position;
     out.normal = (valley.anchor * vec4f(v.normal, 0.0)).xyz;
@@ -153,7 +153,7 @@ fn vs_house(v: HouseIn) -> HouseOut {
     // Normals of a scaled mesh: divide by the scale before turning.
     let n = turn_y(v.normal / v.scale.xyz, v.place.w);
     var out: HouseOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project(world);
     out.world = world;
     out.normal = (valley.anchor * vec4f(n, 0.0)).xyz;
     out.uv = v.uv + vec2f(0.0, v.scale.w / 4.0);

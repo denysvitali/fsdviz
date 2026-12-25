@@ -35,6 +35,14 @@ pub struct Overlay {
     pub labels: Vec<Label>,
 }
 
+impl Overlay {
+    /// Everything goes up or down by `height` at its scene (x, z).
+    pub fn bend(&mut self, height: impl Fn(glam::Vec2) -> f32) {
+        let points = self.strokes.iter_mut().flat_map(|s| &mut s.points).chain(self.labels.iter_mut().map(|l| &mut l.anchor));
+        for p in points { p[1] += f64::from(height(glam::Vec2::new(p[0] as f32, p[2] as f32))); }
+    }
+}
+
 /// Leader line from a staggered label back to its anchor.
 pub const LEADER_COLOR: &str = "#a1c5ed99";
 /// Label pill and text colours, font.

@@ -77,7 +77,7 @@ fn model_vertex(v: VertexIn) -> VertexOut {
     let inv_scale2 = vec3f(1.0 / dot(model[0].xyz, model[0].xyz), 1.0 / dot(model[1].xyz, model[1].xyz), 1.0 / dot(model[2].xyz, model[2].xyz));
     let normal = mat3x3f(model[0].xyz, model[1].xyz, model[2].xyz) * (v.normal.xyz * inv_scale2);
     var out: VertexOut;
-    out.clip = frame.view_proj * world;
+    out.clip = project(world.xyz);
     out.world = world.xyz;
     out.normal = normal;
     out.uv = v.uv;
@@ -758,7 +758,7 @@ fn vs_footprint(v: VertexIn) -> Footprint {
     let dark = select(vec3f(0.0044, 0.0060, 0.0123), vec3f(0.0050), recorded_light());
     let shade = finish(mix(dark, air(p), fog));
     let glow = select(0., lamps.z * (1. - fog), frame.zenith.w > 0.);
-    return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.),
+    return Footprint(project(p), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.),
         presence(instances[v.instance].tint), p, cell);
 }
 
@@ -1182,7 +1182,7 @@ fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4f {
 @vertex
 fn vs_mirror(v: VertexIn) -> VertexOut {
     var out = model_vertex(v);
-    out.clip = frame.view_proj * vec4f(out.world * vec3f(1., -1., 1.), 1.);
+    out.clip = project(out.world * vec3f(1., -1., 1.));
     return out;
 }
 

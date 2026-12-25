@@ -34,7 +34,6 @@
 pub mod cache;
 pub mod canopy;
 pub mod details;
-#[cfg(any(test, target_arch = "wasm32"))]
 pub mod elevation;
 pub mod google;
 pub mod mvt;
@@ -182,7 +181,6 @@ impl Scenery {
         settled
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub fn optional(&mut self, source: Source, tile: TileId) -> TileState {
         debug_assert!(source.optional());
         self.cache.state(TileKey { source, tile })

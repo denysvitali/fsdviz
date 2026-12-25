@@ -1,5 +1,5 @@
 // Aerial imagery draped on the ground (render/layers/aerial.rs, aerial_gpu.rs),
-// appended to scene.wgsl + env_common.wgsl. Six vertices per tile quad.
+// appended to scene.wgsl + env_common.wgsl.
 
 struct Aerial {
     // path points, left and right half-widths, feather (metres)
@@ -81,9 +81,9 @@ var<private> sunk: bool = false;
 // Metres past the kerb the map drew, once `aerial_colour` ran.
 var<private> past_kerb: f32 = 4.;
 
-// Where the ground is raised or sunk it is drawn as a mesh of its own. The flat
-// quads write no depth, so whatever the mesh leaves out looks as before. They
-// end where the land is sunk below our own bridge.
+// Where the ground is raised or sunk beside our road it is drawn as a mesh of
+// its own. The rest shows in whatever that leaves out, and ends where the land
+// is sunk below our own bridge.
 struct RaisedOut {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
@@ -118,35 +118,12 @@ fn vs_raised(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -
     }
     let grade = vec2f(lift_at(p + vec2f(1., 0.)) - lift_at(p - vec2f(1., 0.)), lift_at(p + vec2f(0., 1.)) - lift_at(p - vec2f(0., 1.)));
     out.world = vec3f(p.x, select(AERIAL_Y, BED, any(rise <= vec4f(-FLAT))) + lift_at(p), p.y);
-    out.clip = frame.view_proj * vec4f(out.world, 1.);
+    out.clip = project(out.world);
     out.normal = vec3f(-0.5 * grade.x, 1., -0.5 * grade.y);
     out.uv = mix(leaf.uv.xy, leaf.uv.zw, t);
     out.masked = leaf.masked.x;
     out.map = leaf_map(leaf);
     return out;
-}
-
-// What is left of the flat ground hides the land below it: the same squares
-// without a colour, just under the quads.
-@vertex
-fn vs_lid(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> @builtin(position) vec4f {
-    let leaf = leaves[nth];
-    let side = u32(leaf.masked.y);
-    let cell = i / 6u;
-    var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
-    let square = vec2u(cell % side, cell / side);
-    let east = (leaf.north.zw - leaf.north.xy) / f32(side);
-    let south = (leaf.south.zw - leaf.north.xy) / f32(side);
-    let corner = leaf.north.xy + east * f32(square.x) + south * f32(square.y);
-    let depth = vec4f(sunk_at(corner), sunk_at(corner + east), sunk_at(corner + south), sunk_at(corner + east + south));
-    let at = vec2f(order[i % 6u]);
-    let p = corner + east * at.x + south * at.y;
-    return select(vec4f(2., 2., 2., 1.), frame.view_proj * vec4f(p.x, -0.06, p.y, 1.), all(depth < vec4f(FLAT)));
-}
-
-@fragment
-fn fs_lid() -> @location(0) vec4f {
-    return vec4f(0.);
 }
 
 @fragment
@@ -171,21 +148,20 @@ fn fs_raised(in: RaisedOut) -> @location(0) vec4f {
     return colour;
 }
 
+// An instance is a leaf in `masked.z`² squares, one where our road is level.
+// Drawn after the mesh above, and as deep as below the paint (scene.wgsl).
 @vertex
-fn vs_aerial(@builtin(vertex_index) i: u32) -> AerialOut {
-    let leaf = leaves[i / 6u];
-    let north = leaf.north;
-    let south = leaf.south;
-    let uv = leaf.uv;
-    var corners = array<vec2f, 4>(north.xy, north.zw, south.xy, south.zw);
-    var uvs = array<vec2f, 4>(uv.xy, uv.zy, uv.zw, uv.xw);
-    var order = array<u32, 6>(0u, 3u, 1u, 1u, 3u, 2u);
-    let k = order[i % 6u];
-    let world = vec3f(corners[k].x, AERIAL_Y, corners[k].y);
+fn vs_aerial(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> AerialOut {
+    let leaf = leaves[nth];
+    let side = u32(leaf.masked.z);
+    let cell = i / 6u;
+    var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
+    let t = vec2f(vec2u(cell % side, cell / side) + order[i % 6u]) / f32(side);
+    let p = leaf.north.xy + (leaf.north.zw - leaf.north.xy) * t.x + (leaf.south.zw - leaf.north.xy) * t.y;
     var out: AerialOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
-    out.world = world;
-    out.uv = uvs[k];
+    out.world = vec3f(p.x, AERIAL_Y, p.y);
+    out.clip = project_below(out.world, GROUND_BELOW);
+    out.uv = mix(leaf.uv.xy, leaf.uv.zw, t);
     out.masked = leaf.masked.x;
     out.map = leaf_map(leaf);
     return out;

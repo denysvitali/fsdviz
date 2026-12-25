@@ -408,7 +408,7 @@ mod tests {
         assert_eq!(thin.toggle(Route).toggle(Route), thin);
         assert!(d.has(TurnArrows) && !d.has(Fps));
         // Real scenery is on unless turned off; Signals only hides it.
-        assert!(d.has(RealBuildings) && d.has(Aerial));
+        assert!(d.has(RealBuildings) && d.has(Aerial) && !d.has(Hills));
         assert!(!d.toggle(SignalsOnly).has(RealBuildings) && !d.toggle(SignalsOnly).has(Aerial));
         for l in [Scenery, Barriers, Crossings, Golden, Buildings, Surroundings] {
             assert!(!d.has(l));

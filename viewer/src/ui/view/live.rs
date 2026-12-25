@@ -7,7 +7,7 @@ use super::{
 use crate::{
     analysis::ride::driving,
     render::camera::View,
-    ui::{layers::{DisplayMode, Layers}, live::{Clock, Window}},
+    ui::{layers::{DisplayMode, Layer, Layers}, live::{Clock, Window}},
 };
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -64,6 +64,12 @@ impl LiveScene {
             self.layers = self.layers.show(mode);
             self.clock.redraw();
         }
+    }
+
+    /// Shows the hills and the slope of the road. Asks Mapterhorn for terrain.
+    pub fn set_terrain(&mut self, on: bool) {
+        self.layers = self.layers.with(Layer::Hills, on);
+        self.clock.redraw();
     }
 
     pub fn reset_camera(&mut self) {

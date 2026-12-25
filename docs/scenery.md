@@ -200,9 +200,11 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Hillsides
 
-**Layers → Road & scenery → Real ground height**. Off by default, and no terrain is requested while off. Browser only, with **Real buildings & bridges**. [`hillside.rs`](../viewer/src/render/layers/hillside.rs) (the field), `hillside_gpu.rs`, [`lift.rs`](../viewer/src/render/lift.rs) (its texture), [`elevation.rs`](../viewer/src/scenery/elevation.rs) (tiles).
+**Layers → Road & scenery → Real ground height**. Off by default on the web, where a replay takes 16.7 % more WebAssembly memory with it. No terrain is requested while off. Needs **Real buildings & bridges**. The car's host turns it on once it serves terrain: `LiveScene.set_terrain(true)` in the dashboard, `--terrain` for the AP pane (§ Native protocol). [`hillside.rs`](../viewer/src/render/layers/hillside.rs) (the field), `hillside_gpu.rs`, [`lift.rs`](../viewer/src/render/lift.rs) (its textures, `Grade`), [`elevation.rs`](../viewer/src/scenery/elevation.rs) (tiles).
 
-- The road we drive stays flat, also where it climbs, and heights count from it ([`roads.rs`](../viewer/src/render/layers/hillside/roads.rs)). The terrain around rises by its height above our road, so terraces, banks and the houses on them stand where they belong. Land below our road isn't lowered. Without hindsight the road goes on along the map (`Overpasses::way`), and the land is found again once we turn off it.
+- Our road climbs and falls as the terrain along it does. The scene itself stays flat along it, so lanes, walls, traffic, light and shade need not know: only `project` in `scene.wgsl` adds the height, on the way to the screen (`grade_at`). Upright things stay upright. What asks on the CPU where something shows goes through `Grade::bend` or `reach`: culling, labels, taps on a car. A new shader must use `project`, never `frame.view_proj`.
+- One smooth surface of 225² places, 3 m apart, holds that height, eases like the hills and counts from the car. The camera follows it to what it looks at and stays clear of a crest. Paint, ground, floor and valley have meshes of their own, each a little off on a slope: `project_below` keeps their order in depth, on the same pixel.
+- All other heights count from our road ([`roads.rs`](../viewer/src/render/layers/hillside/roads.rs)). The terrain around rises by its height above our road, so terraces, banks and the houses on them stand where they belong. Land below our road isn't lowered. Without hindsight the road goes on along the map (`Overpasses::way`), and the land is found again once we turn off it.
 - Another road lies level at its own height, smoothed along its length, with its paint and the traffic on it. From 1 m above ours on, in full from 2.5 m: less than that is our other carriageway, or lanes the car itself paints at zero. Bridges and tunnels don't count. Between two roads the lower one keeps the ground level and the slope shows as a bank.
 - One field of 256² cells of 1.5 m, on the street map's anchor. Differences under 0.4 m are ignored. Anchors keep to a lattice within a z14 tile (`lattice` in [`redraw.rs`](../viewer/src/render/layers/street_map/redraw.rs)), so the next map has the same cells. Rounded elsewhere every 48 m, a house between two roads could measure from the other one and jump by metres.
 - Level on every mapped road, its kerb and 2–3.4 m beside it, on the road's [remembered edge](#roadside-memory), wherever we drove, where vehicles stood and on a recording's forecourts. From there it rises at most 1 : 1.5, from an exact line and not from cell to cell, and steps up only behind a measured wall, not behind a guard rail, a hedge or a house front. That wall is drawn at least as high as the land 2 m behind it, up to 4 m (`hold` in [`barriers.rs`](../viewer/src/render/layers/barriers.rs)): the scans stop at 1.5 m. On three walls that was within half a metre of the photos. A low wall with a steep bank behind it gets too high.
@@ -210,9 +212,9 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - A house keeps one height, the land's at its door, wherever the field lies. Its footings become a stone cellar down to the bank. At the kerb it stays down.
 - `lift_at` in `scene.wgsl` raises the ground, plants and lamps in the vertex stage. It never rises into the view from the camera to the car. The ground is drawn a second time as a mesh where it rises, in patches of 13 m (`Patch` in `aerial_gpu.rs`), so flat land costs nothing. That mesh leaves the road and its paint out. Ground steeper than about 1 : 2.5 is grass, whatever the map paves there. On a bank only the map and the remembered edge say where there is road, never a lane estimate.
 - In a tunnel, or on a bridge, all is level from wall to wall, whatever crosses above.
-- A new field is worked out over a dozen frames, a step each (`Draft`), with the heights of the houses on it, and eases in over 0.8 s. A spare decoder of the page unpacks the tiles. `relief_cost` in `hillside.rs` times the steps. Paused, it shows at once. A tile that is missing, late or refused leaves the ground flat.
+- A new field is worked out over a dozen frames, a step each (`Draft`), with the heights of the houses on it, and eases in over 0.8 s. A spare decoder of the page, or a thread of the AP pane, unpacks the tiles. `relief_cost` in `hillside.rs` times the steps. Paused, it shows at once. A tile that is missing, late or refused leaves the ground flat.
 - Only zoom 15 is used. It resolves a terrace and exists where a fine national survey is open, for example in Zurich, Munich, London, Tokyo and San Francisco. Milan, Amsterdam and Sydney had none in December 2026. Coarser tiles blur the road into the slope, or include the roofs.
-- Known limits. A house rises at most 1 m per metre behind the kerb, so its cellar shows less than before, but some still have ground over 2 m up their front. One more than 110 m away stays where it is unless it would move by over 1.2 m. A wall grows to its height only once the scans have seen it, about 25 m ahead, and never above 4 m. Labels and debug boxes stay on the flat ground.
+- Known limits. A house rises at most 1 m per metre behind the kerb, so its cellar shows less than before, but some still have ground over 2 m up their front. One more than 110 m away stays where it is unless it would move by over 1.2 m. A wall grows to its height only once the scans have seen it, about 25 m ahead, and never above 4 m. Labels and debug boxes follow our road, not the ground beside it.
 - On those drives it cost 0.13–0.22 ms of main thread per frame on average (`benchmark-frames.mjs`, draws not run).
 
 ## Haze
@@ -247,7 +249,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - Mapterhorn [keeps addresses and tile paths](https://mapterhorn.com/privacy-policy) for up to 30 days.
 - Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
 - Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Source Cooperative, Esri and Google use memory and the browser HTTP cache only.
-- The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn and Source Cooperative (`https://data.source.coop`). Its Live view never asks for terrain, and a replay opened there stays flat. Trees come from the map alone there.
+- The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn and Source Cooperative (`https://data.source.coop`). Until it does, the dashboard stays flat. Trees come from the map alone there.
 
 ## Sources
 
@@ -258,7 +260,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 | Trees, lamps, crossings, barriers, land use, water | Full browser views with a map | Overture `base` | 13 |
 | Classified roads: width, direction, surface, structure, cover | Full browser views with a map | Overture `transportation` | 14 |
 | Trees | Full browser views with a map | [Canopy heights](https://source.coop/tge-labs/meta-chm-v2) of Meta and WRI, 512 px | 16 |
-| Terrain | Browser with **Real ground height**, where zoom 15 exists | [Mapterhorn](https://mapterhorn.com) elevation, 512 px lossless WebP in Terrarium encoding | 15 |
+| Terrain | With **Real ground height**, where zoom 15 exists | [Mapterhorn](https://mapterhorn.com) elevation, 512 px lossless WebP in Terrarium encoding | 15 |
 | Imagery | everywhere | [Google Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) satellite (§ Google) | ≤ 20 |
 | Imagery | fallback: tile wholly inside Switzerland | [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) WMTS, EPSG:3857 | ≤ 20 |
 | Imagery | fallback: elsewhere, or SWISSIMAGE missing | [Esri World Imagery](https://www.arcgis.com/home/item.html?id=10df2279f9684e4a9f6a7f08febac2a9) | ≤ 19 |
@@ -350,15 +352,15 @@ Only the standalone Satellite view with vector scenery explicitly disabled can [
 
 ## Native protocol
 
-The AP pane asks the controller for tiles; the controller fetches them. Enabled by the renderer's trailing `--scenery` argument, then `--google` when the controller has a usable Google key. Rust — [`scenery/wire.rs`](../viewer/src/scenery/wire.rs). Little-endian.
+The AP pane asks the controller for tiles; the controller fetches them. Enabled by the renderer's trailing `--scenery` argument, then `--google` when the controller has a usable Google key, then `--terrain` when it fetches heights. Without `--terrain` the pane never asks for source 7 and stays flat. Rust — [`scenery/wire.rs`](../viewer/src/scenery/wire.rs). Little-endian.
 
 Request, renderer stdout, 11 bytes, between frame replies (first byte 60) and counters (first byte 0):
 
 | Bytes | Field |
 | --- | --- |
 | 0 | `1` |
-| 1 | source: 0 OpenFreeMap, 1 SWISSIMAGE, 2 Esri, 3 Google |
-| 2 | z (≤ 14, 20, 19, 20 per source) |
+| 1 | source: 0 OpenFreeMap, 1 SWISSIMAGE, 2 Esri, 3 Google, 7 Mapterhorn (`https://tiles.mapterhorn.com/{z}/{x}/{y}.webp`, passed on as it is) |
+| 2 | z (≤ 14, 20, 19, 20, 15 per source) |
 | 3–6 | x, u32 (< 2^z) |
 | 7–10 | y, u32 (< 2^z) |
 

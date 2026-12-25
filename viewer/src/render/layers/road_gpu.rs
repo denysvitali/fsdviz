@@ -81,6 +81,10 @@ const LEVEL: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![1 => Float32x
 /// Per draw (instance 0 floor, 1 bank): height, raise.
 const LEVELS: [[f32; 2]; 2] = [[-0.014, 0.0], [0.0, 1.0]];
 
+/// The view-projection and how far the slope of our road takes things down and
+/// up (`Grade::reach`).
+type View = (glam::Mat4, [f32; 2]);
+
 // Keep the mesh much denser close to the camera, where the lane
 // evidence, shoulders and lamp pools change over a few tens of cm.
 struct Paving {
@@ -93,7 +97,7 @@ impl Paving {
         fn axis<const N: usize>() -> [f32; N] {
             std::array::from_fn(|i| {
                 let t = (-1. + 2. * i as f64 / (N - 1) as f64) as f32;
-                10. * t + 118. * t.powi(13)
+                10. * t + 118. * t.powi(7)
             })
         }
         Self { x: axis(), z: axis() }
@@ -104,18 +108,19 @@ impl Paving {
     }
 
     // The live vertex shader shades every submitted corner, even behind
-    // the camera. Cull whole cells against the flat surface in vs_paving
-    // with 5 cm of slack for rounding. Keep both faces at the boundary.
-    fn indices(&self, view: Option<glam::Mat4>) -> Vec<u16> {
-        let clip = view.map(|m| Frustum::from_view_projection(&m.to_cols_array()));
+    // the camera. Cull whole cells against the surface in vs_paving, on any
+    // slope there is, with 5 cm of slack for rounding. Keep both faces at the
+    // boundary.
+    fn indices(&self, view: Option<View>) -> Vec<u16> {
+        let clip = view.map(|(m, slope)| (Frustum::from_view_projection(&m.to_cols_array()), slope.map(f64::from)));
         let height = f64::from(LEVELS[0][0]);
         let stride = self.x.len();
         let mut indices = Vec::with_capacity((stride - 1) * (self.z.len() - 1) * 6);
         for (row, z) in self.z.windows(2).enumerate() {
             for (column, x) in self.x.windows(2).enumerate() {
-                if let Some(f) = &clip {
-                    let lo = [f64::from(x[0]), height, f64::from(z[0])].map(|p| p - 0.05);
-                    let hi = [f64::from(x[1]), height, f64::from(z[1])].map(|p| p + 0.05);
+                if let Some((f, [low, high])) = &clip {
+                    let lo = [f64::from(x[0]), height + low, f64::from(z[0])].map(|p| p - 0.05);
+                    let hi = [f64::from(x[1]), height + high, f64::from(z[1])].map(|p| p + 0.05);
                     if !f.intersects_box(lo, hi) {
                         continue;
                     }
@@ -135,7 +140,7 @@ fn live_floor_preserves_extent_winding_and_near_field_density() {
     let points = grid.vertices();
     let indices = grid.indices(None);
     let (original, faces) = plane(2., 2., 64, 88, -1.);
-    assert_eq!(points, original.iter().map(|p| p.map(|x| 10. * x + 118. * x.powi(13))).collect::<Vec<_>>());
+    assert_eq!(points, original.iter().map(|p| p.map(|x| 10. * x + 118. * x.powi(7))).collect::<Vec<_>>());
     assert!(indices.iter().copied().map(u32::from).eq(faces));
     assert_eq!(points[0], [-128., -128.]);
     assert_eq!(points.last(), Some(&[128., 128.]));
@@ -144,7 +149,7 @@ fn live_floor_preserves_extent_winding_and_near_field_density() {
         let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| glam::Vec2::from(points[i as usize]));
         assert!((b - a).perp_dot(c - a) < 0.);
         if a.abs().max_element() <= 4. {
-            assert!((b - a).abs().max((c - a).abs()).max_element() < 0.4);
+            assert!((b - a).abs().max((c - a).abs()).max_element() < 0.45);
         }
     }
 }
@@ -160,7 +165,7 @@ fn live_floor_culls_only_cells_wholly_outside_one_clip_plane() {
         rig.frame_live(aspect);
         for yaw in [0., 0.8, -1.5, 3.1] {
             let view = rig.view_projection() * glam::Mat4::from_rotation_y(yaw);
-            let kept = grid.indices(Some(view));
+            let kept = grid.indices(Some((view, [0.; 2])));
             assert!(!kept.is_empty() && kept.len() < all.len() * 3 / 4);
             let mut cells = kept.chunks_exact(6).peekable();
             for cell in all.chunks_exact(6) {
@@ -186,7 +191,7 @@ struct LiveFloor {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     count: u32,
-    view: Option<glam::Mat4>,
+    view: Option<View>,
 }
 
 pub struct SurfaceGpu {
@@ -343,7 +348,7 @@ impl SurfaceGpu {
         self.use_live_floor = previous;
     }
 
-    fn prepare_paving(&mut self, view: Option<glam::Mat4>) {
+    fn prepare_paving(&mut self, view: Option<View>) {
         let floor = self.live_floor.get_or_insert_with(|| {
             let grid = Paving::new();
             let indices = grid.indices(None);
@@ -379,7 +384,7 @@ impl SurfaceGpu {
     /// Interpolate broad shading on the ground mesh. Keep the aggregate
     /// and road paint at pixel resolution. Only camera moves change the
     /// visible cells, even as new scans arrive and render scale changes.
-    pub fn vertex_paving(&mut self, view: Option<glam::Mat4>) {
+    pub fn vertex_paving(&mut self, view: Option<View>) {
         self.use_live_floor = view.is_some();
         if self.use_live_floor {
             self.prepare_paving(view);

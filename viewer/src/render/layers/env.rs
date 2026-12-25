@@ -241,7 +241,7 @@ impl SceneLayer for Environment {
         let [field_l, field_r] = p.town.fields(time);
 
         // Grass blades on open verges (Full only).
-        p.meadow.update(&kit, f.log, &self.timeline, pose.as_ref(), eye, r.camera.view_projection(), urban, grass && urban < 1. && inside < 0.5);
+        p.meadow.update(&kit, f.log, &self.timeline, pose.as_ref(), eye, r.camera.view_projection(), &r.lift.grade, urban, grass && urban < 1. && inside < 0.5);
 
         // Countryside beyond the scan (Full, outdoors).
         let valley_on = town_visible && full && pose.is_some();
@@ -258,6 +258,7 @@ impl SceneLayer for Environment {
                     farms: urban < 0.5,
                     sun: rig.sun,
                     view_proj: r.camera.view_projection(),
+                    slope: r.lift.grade.reach(),
                     sky: (&sky.0, &sky.1, &sky.2, sky.3),
                     warmth: rig.sky.warmth,
                     urban: urban as f32,

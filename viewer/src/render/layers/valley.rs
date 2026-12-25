@@ -50,7 +50,7 @@ pub fn indices() -> Vec<u32> {
 
 /// Visible 64 m patches for a local-frame → clip matrix (conservative:
 /// a patch is dropped only when all eight corners lie beyond one plane).
-pub fn visible_patches(clip: glam::Mat4) -> Vec<(usize, usize)> {
+pub fn visible_patches(clip: glam::Mat4, [low, high]: [f32; 2]) -> Vec<(usize, usize)> {
     let mut out = vec![];
     for j in (0..CELLS).step_by(PATCH) {
         for i in (0..CELLS).step_by(PATCH) {
@@ -60,7 +60,7 @@ pub fn visible_patches(clip: glam::Mat4) -> Vec<(usize, usize)> {
             for corner in 0..8 {
                 let p = glam::Vec3::new(
                     x + if corner & 1 != 0 { size } else { 0.0 },
-                    if corner & 2 != 0 { 21.0 } else { -2.0 },
+                    if corner & 2 != 0 { 21.0 + high } else { -2.0 + low },
                     z + if corner & 4 != 0 { size } else { 0.0 },
                 );
                 let c = clip * p.extend(1.0);
@@ -122,6 +122,8 @@ mod gpu {
         pub sun: Sun,
         /// Scene view-projection, for culling 64 m patches.
         pub view_proj: glam::Mat4,
+        /// `Grade::reach`.
+        pub slope: [f32; 2],
         /// The sky's bindings 8–10 (uniform, panorama, sampler) and its
         /// generation: the far terrain fades into the same panorama.
         pub sky: (&'a wgpu::Buffer, &'a wgpu::TextureView, &'a wgpu::Sampler, u64),
@@ -270,7 +272,7 @@ mod gpu {
                 changed = true;
             }
             let place = anchor(cx, -cz, &pose);
-            let patches = visible_patches(input.view_proj * place);
+            let patches = visible_patches(input.view_proj * place, input.slope);
             if patches != self.patches {
                 cull(&self.full_index, &patches, &mut self.used);
                 if !self.used.is_empty() {
@@ -466,7 +468,7 @@ mod tests {
         // Looking down −Z from 3 m: patches far behind (+Z) are dropped.
         let view = glam::camera::rh::view::look_at_mat4(glam::Vec3::new(0.0, 3.0, 0.0), glam::Vec3::new(0.0, 0.0, -10.0), glam::Vec3::Y);
         let proj = glam::camera::rh::proj::directx::perspective(0.9, 1.6, 0.1, 2000.0);
-        let seen = visible_patches(proj * view);
+        let seen = visible_patches(proj * view, [0.; 2]);
         let total = CELLS.div_ceil(PATCH).pow(2);
         assert!(!seen.is_empty() && seen.len() < total / 2 + total / 8, "{} of {total}", seen.len());
         assert!(seen.iter().all(|&(_, j)| (j as f64 * PITCH - REACH) < 64.0));

@@ -44,7 +44,7 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     let join = (1. - smoothstep(12., 24., place(position).z)) * seam.z;
     let local = position + vec3f(shift.x, 0.0, shift.y) * flat.paint.x * (1. - join) + vec3f(seam.x, 0., seam.y) * join;
     // Leave room for a one-pixel filter outside each stroke, even without MSAA.
-    let depth = (frame.view_proj * vec4f(place(local), 1.0)).w;
+    let depth = project(place(local)).w;
     let pad = clamp(depth * flat.mode.z * select(0.85, 1.6, recorded_light()), 0.0, 0.6);
     let width = length(edge.xy);
     let offset = edge.xy * (pad / max(width, 0.001));
@@ -55,7 +55,7 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     // Switch scans at the midpoint. Keep shared stripes opaque and
     // ease only the ones that appear in a single observation.
     out.ink.a = clamp(ink.a * (1. - shift.z * (2. * flat.paint.x) * (1. - join)), 0., 1.);
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project(world);
     out.world = world;
     out.color = select(color * ink.a, color, flat.mode.y > 0.5);
     return out;
@@ -186,7 +186,7 @@ struct RibbonOut {
 fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) guide: vec4f, @location(3) plan: vec3f) -> RibbonOut {
     let world = place(position);
     var out: RibbonOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project(world);
     out.world = world;
     out.color = color;
     out.guide = guide;
@@ -355,7 +355,7 @@ struct WearOut {
 fn vs_wear(@location(0) position: vec3f, @location(1) color: vec3f) -> WearOut {
     let world = place(position);
     let fade = smoothstep(24.0, 60.0, length(world.xz));
-    return WearOut(frame.view_proj * vec4f(world, 1.0), mix(color, vec3f(1.0), fade));
+    return WearOut(project(world), mix(color, vec3f(1.0), fade));
 }
 
 @fragment

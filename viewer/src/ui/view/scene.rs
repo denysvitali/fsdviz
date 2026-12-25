@@ -887,7 +887,8 @@ impl Scene {
         if let Some(a) = self.annotations.as_mut().filter(|_| drew || self.annotated != key) {
             self.annotated = key;
             let _span = trace::span("overlay");
-            let overlay = if r.parked.is_some() { Default::default() } else { frame_overlay(&frame) };
+            let mut overlay = if r.parked.is_some() { Default::default() } else { frame_overlay(&frame) };
+            overlay.bend(|p| r.lift.grade.at(p));
             a.draw(&overlay, r.camera.view_projection());
         }
         drew

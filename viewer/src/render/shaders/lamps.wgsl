@@ -113,7 +113,7 @@ fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
     let along = vec2f(-at.w, at.z);
     var out: Mast;
     out.world = (lamps.place * vec4f(at.xy + at.zw * p.x + along * p.z, p.y, 1.)).xyz + vec3f(0., lift_at(foot.xz), 0.);
-    out.clip = frame.view_proj * vec4f(out.world, 1.);
+    out.clip = project(out.world);
     out.normal = (lamps.place * vec4f(at.zw * c.normal.x + along * c.normal.z, c.normal.y, 0.)).xyz;
     let lens = select(f32(abs(c.normal.y) < 0.5), f32(c.normal.y < -0.5), arm);
     out.glow = street_colour(look.z) * (6. * lens * f32(part == 2u) * lamps.look.y);
@@ -161,7 +161,7 @@ fn vs_halo(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
     let seen = mix(1., above, smoothstep(0.1, 0.6, toward.y)) * 0.16 / lens;
     let foot = (lamps.place * vec4f(at.xy, 0., 1.)).xyz;
     let far = standing(foot.xz) * clear_of_car(foot, look.x) * step(0.01, look.w) * (1. - smoothstep(190., 235., length(centre.xz)));
-    return Halo(frame.view_proj * vec4f(p, 1.), uv, street_colour(look.z) * (seen * far * lamps.look.y * (1. - 0.85 * haze(centre))), lens / size);
+    return Halo(project(p), uv, street_colour(look.z) * (seen * far * lamps.look.y * (1. - 0.85 * haze(centre))), lens / size);
 }
 
 @fragment

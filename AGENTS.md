@@ -26,6 +26,7 @@ Public website, and the viewer the car uses. Everything committed or built here 
 - The car knows no future. Judge the road with `npm run capture` or a default replay, never only with **Smooth with later data** on (docs/viewer.md § Replay timing).
 - The view people use most is the web replay on a phone: 3D map, Car camera. Check visual changes there first, zoomed out too: `scripts/replay-frames.mjs … --phone --scale=1 --full --auto [--zoom=4]` (docs/viewer.md).
 - Check real drives with `npm run capture -- <file> --streetview` for validation, and replay with `scripts/replay-frames.mjs` (docs/viewer.md). Keep exports private.
+- Vertex shaders place things with `project`, never `frame.view_proj`: it adds the slope of the road (docs/scenery.md § Hillsides).
 - The AP pane prepares everything while stock still shows: never compile or first draw a shader once it is visible (docs/performance.md § Keep frames short).
 - The wasm-bindgen versions in `mise.toml` and `viewer/Cargo.toml` must match.
 - `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are the car contract. After a breaking change raise `CONTRACT` in `scripts/car.mjs` (docs/car.md).

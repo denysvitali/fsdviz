@@ -33,7 +33,7 @@ fn vs_grass(v: GrassIn) -> GrassOut {
     let scale = vec3f(0.71, v.clump.w, 0.71);
     let world = spin(v.position * scale, v.clump.z) + vec3f(v.clump.x, 0.104, v.clump.y);
     var out: GrassOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project(world);
     out.world = world;
     out.normal = spin(v.normal / scale, v.clump.z);
     out.color = v.color;

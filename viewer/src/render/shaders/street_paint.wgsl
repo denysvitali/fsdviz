@@ -57,7 +57,7 @@ fn vs_street(
     let origin = streets.look.xy;
     let here = streets.axes.xy * p.x + streets.axes.zw * p.y + origin;
     // Room for the filter outside the stroke, along it only at its ends.
-    let depth = (frame.view_proj * vec4f(here.x, PAINT_Y, here.y, 1.0)).w;
+    let depth = project(vec3f(here.x, PAINT_Y, here.y)).w;
     let pad = clamp(depth * streets.look.w * 2.0, 0.01, 1.2);
     let tangent = normalize(ends.zw - ends.xy);
     let last = select(along <= dash.z + 0.001, along >= dash.w - 0.001, far);
@@ -70,7 +70,7 @@ fn vs_street(
     var out: Stroke;
     // On a slope it is straighter than the ground: nearer on the same line of
     // sight, nothing gets in between.
-    out.clip = frame.view_proj * vec4f(mix(world, frame.camera.xyz, select(0.0, 0.012, lift != 0.0)), 1.0);
+    out.clip = project_below(world, PAINT_ABOVE - select(0.0, 0.012 * frame.camera.y, lift != 0.0));
     // Run::select in street_paint.rs rejects groups beyond this reach.
     if (length(here) > FAR.y + 14.0 || (frame.hills[0].w > 0.0 && tilted(ends, sides))) {
         out.clip = vec4f(0.0, 0.0, -1.0, 1.0);

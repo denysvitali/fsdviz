@@ -50,7 +50,7 @@ fn vs_town(v: TownIn) -> TownOut {
     let slope = normalize(vec3f(0.0, 1.0, sign(n.z) * 0.72));
     let shaded = select(n, slope, n.y > 0.3 && n.y < 0.99);
     var out: TownOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project(world);
     out.world = world;
     out.normal = (town_anchor * vec4f(town_turn(shaded, v.place), 0.0)).xyz;
     out.block = p;

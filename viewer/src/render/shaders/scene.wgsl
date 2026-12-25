@@ -27,6 +27,7 @@ struct Frame {
     city: vec4f,     // toward the built-up area (x, z), its size, how far inside a tunnel
     hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
     hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
+    grade: array<vec4f, 3>, // scene x,z,1 -> height of our road u, v; strength, eased; at the car, lowest, highest
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -40,6 +41,7 @@ struct Frame {
 @group(0) @binding(9) var hollow_field: texture_2d<f32>;
 @group(0) @binding(10) var noise_map: texture_2d<f32>;
 @group(0) @binding(11) var noise_sampler: sampler;
+@group(0) @binding(12) var grade_field: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
 
@@ -151,6 +153,42 @@ fn own_lamps(world: vec3f, n: vec3f) -> vec3f {
 // LED street light, about 3800 K, to old sodium.
 fn street_colour(amber: f32) -> vec3f {
     return mix(vec3f(1., 0.80, 0.56), vec3f(1., 0.52, 0.16), amber);
+}
+
+// The scene is flat along our road: light, shade and everything that compares
+// places can count on it. Its slope comes in here, on the way to the screen,
+// so whatever stands or lies there rises and falls with it (render/lift.rs).
+// Upright things stay upright. Vertex stage only.
+fn project(world: vec3f) -> vec4f {
+    return on_screen(vec3f(world.x, world.y + grade_at(world.xz), world.z));
+}
+
+fn on_screen(at: vec3f) -> vec4f {
+    return frame.view_proj * vec4f(at, 1.);
+}
+
+// The same pixel, as deep as if it lay `down` metres lower. The surfaces of
+// the ground follow a slope with meshes of their own, each a little off: this
+// keeps their order, and whatever lies on them in sight.
+fn project_below(world: vec3f, down: f32) -> vec4f {
+    let at = vec3f(world.x, world.y + grade_at(world.xz), world.z);
+    return on_screen(at + (at - frame.camera.xyz) * (down / max(frame.camera.y, 1.)));
+}
+const PAINT_ABOVE: f32 = -0.06; // straight strokes on a crest
+const GROUND_BELOW: f32 = 0.07; // aerial.wgsl, below the paint and wear
+const FLOOR_BELOW: f32 = 0.14; // road.wgsl
+const VALLEY_BELOW: f32 = 0.5; // valley.wgsl, the coarsest
+
+// Metres our road lies higher there than at the car.
+fn grade_at(p: vec2f) -> f32 {
+    if (frame.grade[0].w <= 0.) {
+        // Flat, or for the cached body the slope below the car.
+        return dot(p, frame.grade[2].yz);
+    }
+    let at = vec3f(p, 1.);
+    let uv = vec2f(dot(at, frame.grade[0].xyz), dot(at, frame.grade[1].xyz));
+    let field = textureSampleLevel(grade_field, lift_sampler, uv, 0.).xy;
+    return (mix(field.x, field.y, frame.grade[1].w) - frame.grade[2].x) * frame.grade[0].w;
 }
 
 // Height of the ground beside the road, zero on it. Vertex stage only

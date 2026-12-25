@@ -1,7 +1,7 @@
 //! Keeps [`Renderer::hillside`] and its texture current: asks for the terrain
 //! tiles around the street map, finds how high the land and its roads lie for
 //! a new map or tile, and shapes the ground again as the car learns more about
-//! the road's edges. Browser only.
+//! the road's edges.
 use super::barriers::verge;
 use super::hillside::roads::{Land, EVERY, REACH, WIDE};
 use super::hillside::{centre, near, ways, Course, Draft, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
@@ -221,7 +221,10 @@ impl Ground {
         let of = (r.street_map.revision(), self.tiles.len(), if f.live_edge { 0 } else { r.driven.version }, self.spots.iter().filter(|s| s.driven).count());
         let waited = self.shaped.is_none_or(|at| (now - at).abs() >= PATIENCE);
         let mut another = (of.0, of.1, of.2) != (self.of.0, self.of.1, self.of.2);
-        if f.live_edge && !another && waited && self.half.is_none() && !self.looked.as_ref().is_some_and(|w| Rc::ptr_eq(w, &r.hillside.way)) {
+        // What was just found shows first, or a way that keeps changing would
+        // never let any.
+        let shown = self.shaped.is_some() || self.relief.is_none();
+        if f.live_edge && !another && waited && shown && self.half.is_none() && !self.looked.as_ref().is_some_and(|w| Rc::ptr_eq(w, &r.hillside.way)) {
             self.looked = Some(r.hillside.way.clone());
             another = self.strayed(&Self::route(r, f, anchor), inverse.transform_point3(Vec3::ZERO).xy());
         }
@@ -298,6 +301,7 @@ impl SceneLayer for Ground {
             && r.scenery_detail() != SceneryDetail::Off && r.parked.is_none();
         let old = r.lift.placement;
         r.lift.placement = [[0.; 4]; 2];
+        r.lift.grade.level();
         let geo = if on || !r.hillside.flat() { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
         if let Some(geo) = geo {
             let fields = r.hillside.fields;
@@ -305,11 +309,19 @@ impl SceneLayer for Ground {
             // Paused, show the result and not the way there.
             let passed = (f.playing || !f.seekable).then_some(passed);
             let another = r.hillside.fields != fields;
-            if another { r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift); }
+            if another {
+                r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift);
+                r.lift.grade.write(&r.gpu.queue, &r.hillside);
+            }
             if !(another && passed.is_some()) && r.hillside.ease(passed) { r.request_redraw(); }
             let trust = if r.display_mode.uses_map() { smoothstep(geo.presence.into(), 0.2, 0.4) } else { smoothstep(geo.quality.into(), 0.55, 0.75) };
-            if !r.hillside.flat() { r.lift.placement = r.hillside.placement(&geo, trust as f32); }
+            if !r.hillside.flat() {
+                r.lift.placement = r.hillside.placement(&geo, trust as f32);
+                r.lift.grade.place(&r.hillside, &geo, trust as f32);
+            }
         }
+        let grade = &r.lift.grade;
+        if r.camera.climb(|p| grade.at(p)) { r.request_redraw(); }
         if !on { (self.tiles, self.decoding, self.spots) = Default::default(); }
         if r.lift.placement != old { r.request_redraw(); }
     }

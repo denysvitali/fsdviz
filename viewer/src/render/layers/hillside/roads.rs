@@ -89,9 +89,10 @@ fn within(squares: &Squares, lo: Vec2, hi: Vec2) -> impl Iterator<Item = usize> 
     (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| [x, y])).filter_map(|s| squares.get(&s)).flatten().map(|&i| i as usize)
 }
 
-/// Height of our road above the sea, as a smooth field about the anchor.
+/// Height of our road above the sea, as a smooth field about the anchor:
+/// [`FINE`]² places [`SPACING`] metres apart, rows from the south.
 struct Ours {
-    nodes: Vec<f32>,
+    heights: Vec<f32>,
 }
 
 /// Places either way that a height and its grade are read from.
@@ -100,6 +101,10 @@ const AROUND: usize = 5;
 const TELLS: usize = 3;
 const NODES: usize = 57;
 const APART: f32 = 2. * REACH / (NODES - 1) as f32;
+/// Finer places between two nodes. The road is drawn along them.
+const BETWEEN: usize = 4;
+pub const FINE: usize = (NODES - 1) * BETWEEN + 1;
+pub const SPACING: f32 = APART / BETWEEN as f32;
 
 impl Ours {
     /// The heights along `runs` of road, and in between them all elsewhere.
@@ -132,15 +137,30 @@ impl Ours {
             });
             sum / weight
         };
-        (!known.is_empty()).then(|| Self { nodes: (0..NODES * NODES).map(node).collect() })
+        (!known.is_empty()).then(|| Self { heights: rounded(&(0..NODES * NODES).map(node).collect::<Vec<_>>()) })
     }
 
     fn at(&self, p: Vec2) -> f32 {
-        let at = ((p + REACH) / APART).clamp(Vec2::ZERO, Vec2::splat((NODES - 1) as f32 - 1e-3));
-        let (i, f) = (at.y as usize * NODES + at.x as usize, at.fract());
-        let row = |i: usize| self.nodes[i] + (self.nodes[i + 1] - self.nodes[i]) * f.x;
-        row(i) + (row(i + NODES) - row(i)) * f.y
+        let at = ((p + REACH) / SPACING).clamp(Vec2::ZERO, Vec2::splat((FINE - 1) as f32 - 1e-3));
+        let (i, f) = (at.y as usize * FINE + at.x as usize, at.fract());
+        let row = |i: usize| self.heights[i] + (self.heights[i + 1] - self.heights[i]) * f.x;
+        row(i) + (row(i + FINE) - row(i)) * f.y
     }
+}
+
+/// A cubic B-spline over the nodes: between straight pieces the road would
+/// have a kink every [`APART`] metres.
+fn rounded(nodes: &[f32]) -> Vec<f32> {
+    let weights: [[f32; 4]; BETWEEN] = std::array::from_fn(|k| {
+        let t = k as f32 / BETWEEN as f32;
+        let (t2, t3) = (t * t, t * t * t);
+        [1. - 3. * t + 3. * t2 - t3, 4. - 6. * t2 + 3. * t3, 1. + 3. * t + 3. * t2 - 3. * t3, t3].map(|w| w / 6.)
+    });
+    let along = |i: usize, node: &dyn Fn(usize) -> f32| -> f32 {
+        weights[i % BETWEEN].iter().enumerate().map(|(k, w)| w * node((i / BETWEEN + k).saturating_sub(1).min(NODES - 1))).sum()
+    };
+    let rows: Vec<f32> = (0..NODES).flat_map(|y| (0..FINE).map(move |x| (x, y))).map(|(x, y)| along(x, &|i| nodes[y * NODES + i])).collect();
+    (0..FINE * FINE).map(|i| along(i / FINE, &|y| rows[y * FINE + i % FINE])).collect()
 }
 
 /// Every road as places tied to their neighbours. `ways` come with their
@@ -187,7 +207,7 @@ impl Land {
     /// where we drive, in order. It still has to be surveyed and raised.
     pub fn new<'a>(height: Vec<f32>, ways: impl Iterator<Item = (Vec2, &'a Way)>, route: Vec<Vec2>) -> Self {
         let (places, squares) = places(ways);
-        Self { height, ours: Ours { nodes: vec![] }, route, places, squares }
+        Self { height, ours: Ours { heights: vec![] }, route, places, squares }
     }
 
     /// Finds how high our road is. None if nothing says so.
@@ -195,6 +215,13 @@ impl Land {
         let runs: Vec<_> = self.route.chunk_by(|a, b| a.distance(*b) < GAP).filter(|run| run.len() > 1).map(|run| self.run(run)).collect();
         self.ours = Ours::new(&runs)?;
         Some(self)
+    }
+
+    /// How high our road is around the anchor, metres above there: [`FINE`]²
+    /// places, [`SPACING`] metres apart.
+    pub fn climb(&self) -> Vec<f32> {
+        let here = self.ours.at(Vec2::ZERO);
+        self.ours.heights.iter().map(|h| h - here).collect()
     }
 
     /// The terrain at a point, NaN where unknown.

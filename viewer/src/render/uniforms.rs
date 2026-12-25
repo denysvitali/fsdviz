@@ -57,6 +57,9 @@ pub struct FrameUniform {
     /// Ground sunk below our own bridges (layers/bridges/hollow.rs): the
     /// same, with its strength and how far the second field counts.
     pub hollow: [[f32; 4]; 2],
+    /// The slope of our road (`Grade` in lift.rs): the same, with the heights
+    /// at the car and of the lowest and highest place in metres.
+    pub grade: [[f32; 4]; 3],
 }
 
 /// The recording car as a light source.
@@ -108,6 +111,7 @@ impl FrameUniform {
             city: [0.0; 4],
             hills: [[0.0; 4]; 2],
             hollow: [[0.0; 4]; 2],
+            grade: [[0.0; 4]; 3],
         }
     }
 
@@ -146,8 +150,8 @@ impl FrameUniform {
     }
 
     /// Without what changes on every frame of a drive but hardly shows on
-    /// the car, so the cached body image survives.
-    pub fn for_body(mut self) -> Self {
+    /// the car, so the cached body image survives, on the slope below it.
+    pub fn for_body(mut self, grade: [[f32; 4]; 3]) -> Self {
         if self.clouds[3] == 0. { self.clouds = [0.; 4]; }
         self.solar = [0., 0., 0., self.solar[3]];
         self.moon = [0.; 4];
@@ -157,6 +161,7 @@ impl FrameUniform {
         self.city = [0.; 4];
         self.hills = [[0.; 4]; 2];
         self.hollow = [[0.; 4]; 2];
+        self.grade = grade;
         self
     }
 }
@@ -284,7 +289,7 @@ mod tests {
 
     #[test]
     fn layouts_match_the_shader_inputs() {
-        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 23 * 16);
+        assert_eq!(std::mem::size_of::<FrameUniform>(), 3 * 64 + 26 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, scenery), 3 * 64 + 9 * 16);
         assert_eq!(std::mem::offset_of!(FrameUniform, tint), 3 * 64 + 15 * 16);
         assert_eq!(Instance::SIZE, 96);
@@ -329,7 +334,8 @@ mod tests {
         let mut next = FrameUniform::recorded(&camera, &next, lamps, 5000.1, true, &budget, true);
         next.clouds = [12., -3., 1.01, 0.];
         assert_ne!(night, next);
-        assert_eq!(night.for_body(), next.for_body());
+        let level = [[0.; 4]; 3];
+        assert_eq!(night.for_body(level), next.for_body(level));
         let dark = Headlamps { running: false, ..lamps };
         assert_eq!(FrameUniform::recorded(&camera, &day, dark, 0., true, &budget, true).glow[3], 0.);
     }

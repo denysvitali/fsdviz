@@ -182,7 +182,8 @@ pub struct Traffic {
     missing: Vec<&'static str>,
     travel: WheelTravel,
     /// Track positions drawn this frame (picking).
-    drawn: Vec<Track>,
+    /// With how high the slope of our road takes them.
+    drawn: Vec<(Track, f32)>,
 }
 
 /// The shade on the road under a vehicle this wide and long, whose axles are
@@ -457,7 +458,7 @@ impl SceneLayer for Traffic {
             let stood = |size: Vec3| ground * track_matrix(t, size);
             let centre = ground.transform_point3(centre_of(t));
             let size = Vec3::new(t.width, t.height, t.length);
-            if !frustum.visible(centre, size.length() * 0.6 + t.height * 3.0) {
+            if !frustum.visible(r.lift.grade.bend(centre), size.length() * 0.6 + t.height * 3.0) {
                 continue;
             }
             let kind = shape(t);
@@ -634,7 +635,7 @@ impl SceneLayer for Traffic {
             set_instances(r, slot.id, &slot.instances);
         }
         self.drawn.clear();
-        self.drawn.extend_from_slice(tracks);
+        self.drawn.extend(tracks.iter().map(|t| (*t, r.lift.grade.at(Vec2::new(-t.y, -t.x)))));
     }
 
     fn status(&self, out: &mut Status) {
@@ -645,7 +646,7 @@ impl SceneLayer for Traffic {
     fn pick(&self, origin: Vec3, direction: Vec3) -> Option<(u32, f32)> {
         self.drawn
             .iter()
-            .filter_map(|t| box_hit(t, origin, direction).map(|d| (u32::from(t.id), d)))
+            .filter_map(|(t, up)| box_hit(t, origin - Vec3::Y * *up, direction).map(|d| (u32::from(t.id), d)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
 }

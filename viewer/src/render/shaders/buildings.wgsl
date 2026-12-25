@@ -49,6 +49,16 @@ fn stand(packed_id: u32) -> vec4f {
     return vec4f((round(t.xy * 255.0) - 128.0) / 40.0, t.z, height * select(frame.hollow[0].w, frame.hills[0].w, height > 0.0));
 }
 
+// How high the slope of our road takes the part, the same for all of it
+// (`feet` in hillside.rs).
+fn slope(packed_id: u32) -> f32 {
+    let id = packed_id & 0xfffffu;
+    let size = textureDimensions(parts);
+    let t = round(textureLoad(parts, vec2u(id % size.x, id / size.x + size.y / 2u), 0) * 255.0);
+    let foot = (t.xz * 256.0 + t.yw - 32768.0) / 16.0;
+    return grade_at((tile.model * vec4f(foot, 0.0, 1.0)).xz);
+}
+
 // Real buildings are fully transparent from here on (render/haze.rs: the
 // opened haze is ~90 % there); keeps hazed slabs off the sky.
 const FADE_NEAR: f32 = 150.0;
@@ -72,9 +82,16 @@ fn srgb_to_linear(c: vec3f) -> vec3f {
 @vertex
 fn vs_buildings(v: BuildingIn) -> BuildingOut {
     let stands = stand(v.id);
-    let world = building_world(v, stands);
+    var world = building_world(v, stands);
+    let spills = ((v.id >> 20u) & 15u) == MAP_SPILL && frame.scenery.y > 0.5;
+    let here = grade_at(world.xz);
+    let up = select(slope(v.id), here, spills);
+    // The storeys are level. Below them it goes down to the lower ground.
+    if (v.position.z < 0.01 && !spills) {
+        world.y -= max(up - here, 0.0);
+    }
     var out: BuildingOut;
-    out.clip = select(HIDDEN, frame.view_proj * vec4f(world, 1.0), stands.z > 0.0);
+    out.clip = select(HIDDEN, on_screen(vec3f(world.x, world.y + up, world.z)), stands.z > 0.0);
     out.world = world;
     out.stands = stands.z;
     // The roof keeps its own photo.

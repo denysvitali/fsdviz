@@ -126,7 +126,7 @@ impl Renderer {
             return Some(signals);
         }
         let view = Mat4::from_cols_array_2d(&frame.view_proj);
-        let clip = view * Mat4::from_cols_array_2d(&instance.model);
+        let clip = view * crate::render::lift::Grade::tilted(frame.grade) * Mat4::from_cols_array_2d(&instance.model);
         let rect = bounds(clip, model.min, model.max, size);
         let [_, _, w, h] = rect;
         // Bound the three cached attachments to 12 MiB. A zoomed-in browser

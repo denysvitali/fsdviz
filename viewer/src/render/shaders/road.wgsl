@@ -125,7 +125,7 @@ fn vs_road(@location(0) xz: vec2f, @location(1) level: vec2f) -> RoadOut {
         world.y = rise_of(profile_at(world.xz)) * height - 0.006;
     }
     var out: RoadOut;
-    out.clip = frame.view_proj * vec4f(world, 1.0);
+    out.clip = project_below(world, FLOOR_BELOW);
     out.world = world;
     out.raise = level.y;
     return out;
@@ -368,7 +368,7 @@ fn vs_paving(@location(0) xz: vec2f) -> PavingOut {
     // The blended Live mask contains coverage, not elevation.
     let s = profile_at(xz);
     let world = vec3f(xz.x, -0.014, xz.y);
-    return PavingOut(frame.view_proj * vec4f(world, 1.), finish(paving(world, 0., 1., s)), asphalt_uv(ground_coords(world)), xz);
+    return PavingOut(project_below(world, FLOOR_BELOW), finish(paving(world, 0., 1., s)), asphalt_uv(ground_coords(world)), xz);
 }
 
 @fragment

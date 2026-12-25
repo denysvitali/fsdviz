@@ -671,12 +671,12 @@ impl Renderer {
         let lift = Lift::new(&gpu.device);
         let noise = Noise::new(&gpu.device, &gpu.queue);
         let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift, &noise);
-        let [hills, sampler, bed] = lift.entries();
+        let [hills, sampler, bed, climb] = lift.entries();
         let [grain, grain_sampler] = noise.entries();
         let shadow_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow frame"),
             layout: &res.uniform_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, hills, sampler, bed, grain, grain_sampler],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, hills, sampler, bed, climb, grain, grain_sampler],
         });
         #[cfg(target_arch = "wasm32")]
         let aspect = (canvas.client_width().max(1) as f32) / (canvas.client_height().max(1) as f32);
@@ -1300,6 +1300,7 @@ impl Renderer {
             uniform.enclose(self.enclosed);
             uniform.hills = self.lift.placement;
             uniform.hollow = self.lift.hollow;
+            uniform.grade = self.lift.grade.rows;
         }
         if self.live.is_some() && self.quality == Quality::Fast && self.gpu.encode_srgb {
             uniform.fog[3] = 2.;
@@ -1350,7 +1351,7 @@ impl Renderer {
         drop(span);
         let encoding = trace::span("encode");
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        let signals = if !parked && budget.shadow_map == 0 { self.prepare_body(&mut encoder, uniform.for_body()) } else { None };
+        let signals = if !parked && budget.shadow_map == 0 { self.prepare_body(&mut encoder, uniform.for_body(self.lift.grade.tilt())) } else { None };
         let cached = self.body.as_ref().zip(signals);
         let targets = self.targets.as_mut().expect("targets created");
         let reuse = self.live.is_some() && budget.shadow_map > 0 && !self.painters.iter().any(|p| p.borrow().casts_shadow());
@@ -1636,7 +1637,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
         compare: Some(wgpu::CompareFunction::LessEqual),
         ..Default::default()
     });
-    let [hills, field_sampler, bed] = lift.entries();
+    let [hills, field_sampler, bed, climb] = lift.entries();
     let [grain, grain_sampler] = noise.entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame"),
@@ -1650,6 +1651,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
             hills,
             field_sampler,
             bed,
+            climb,
             grain,
             grain_sampler,
         ],

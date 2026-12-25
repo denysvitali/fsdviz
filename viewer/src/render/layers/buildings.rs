@@ -682,7 +682,7 @@ impl SceneLayer for RealBuildings {
                     self.grove.borrow_mut().forget(id);
                     (t.fit, t.raised) = Default::default();
                     self.busy = true;
-                    p.add_tile(id, plan.parts.len());
+                    p.add_tile(id, &super::hillside::feet(&plan));
                     Data::Planned(Box::new(plan))
                 }
                 _ => Data::Empty,

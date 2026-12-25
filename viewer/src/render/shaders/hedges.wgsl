@@ -60,7 +60,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
     }
     out.at = vec2f(size.w + select(0.0, span, end == 1u), p.y);
     out.look = vec2f(size.z, size.x);
-    out.clip = frame.view_proj * vec4f(out.world, 1.0);
+    out.clip = project(out.world);
     return out;
 }
 
@@ -165,7 +165,7 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
     out.at = vec2f(size.w + select(0.0, length(run), end), select(0.0, 1.0, top));
     out.look = vec2f(size.z, size.x);
-    out.clip = frame.view_proj * vec4f(out.world, 1.0);
+    out.clip = project(out.world);
     return out;
 }
 

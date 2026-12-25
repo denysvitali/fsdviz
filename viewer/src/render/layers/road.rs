@@ -228,6 +228,8 @@ struct ViewKey {
     lamps: [u8; 4],
     projected: bool,
     vertex_paving: bool,
+    /// `Grade::reach`.
+    slope: [f32; 2],
     maps: u32,
 }
 
@@ -1178,6 +1180,7 @@ impl SceneLayer for Road {
             },
             projected,
             vertex_paving: self.shown && !self.unseen && !scenery && r.live.is_some_and(|d| d.unshadowed()),
+            slope: r.lift.grade.reach(),
             maps: m.version,
         };
         // A newly folded scan can change the paint at a stopped frame.
@@ -1189,7 +1192,7 @@ impl SceneLayer for Road {
             let eye = r.camera.eye();
             // An inferred curb can occlude a reported lane at a merge.
             // Keep the estimate flat unless decorative scenery is requested.
-            p.surface.vertex_paving(view_key.vertex_paving.then_some(view_key.view_proj));
+            p.surface.vertex_paving(view_key.vertex_paving.then_some((view_key.view_proj, view_key.slope)));
             p.surface.show_bank = self.shown && !analysis.live && (!estimated || scenery) && !self.unseen;
             p.surface.covered = self.unseen || p.surface.show_bank && !estimated && SurfaceGpu::over_bank(eye);
             // Tessellate in the section frame once. The vertex shader
@@ -1201,7 +1204,10 @@ impl SceneLayer for Road {
                     mask: s.layers[i].mask.as_ref().expect("full layers keep plateaus"),
                     transform: if estimated { [1., 0., 0., 0.] } else { s.layers[i].transform },
                 });
-                let indices = relief.refine(layers, s.front, s.rear_blend, s.rear_weight != 0.0, |a, b| estimated || frustum.intersects_box(a, b));
+                let indices = relief.refine(layers, s.front, s.rear_blend, s.rear_weight != 0.0, |a, b| estimated || {
+                    let [low, high] = view_key.slope.map(f64::from);
+                    frustum.intersects_box([a[0], a[1] + low, a[2]], [b[0], b[1] + high, b[2]])
+                });
                 p.surface.set_bank(indices);
             }
             let pose = self.pose;
