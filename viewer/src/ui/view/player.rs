@@ -27,7 +27,7 @@ use crate::render::{assets::{self, Asset}, garage};
 use crate::ui::layers::{Layer, Layers};
 use crate::ui::live::Clock;
 use crate::render::trace;
-use crate::ui::timeline::{FpsMeter, FrameCosts, Graphics, Playback};
+use crate::ui::timeline::{FileUpdates, FpsMeter, FrameCosts, Graphics, Playback};
 use wasm_bindgen::{closure::Closure, JsCast};
 
 pub(super) fn now() -> f64 {
@@ -313,6 +313,7 @@ pub fn Player(
     let ego_lamps = RwSignal::new(None);
     let mut polled = 0.0;
     let mut preview_at = None;
+    let mut file_updates = FileUpdates::default();
     schedule(move |t| {
         trace::end_frame();
         let _span = trace::span("player");
@@ -369,8 +370,10 @@ pub fn Player(
             }
         }
         let selection = s.selection.get_untracked();
+        let ahead = if streaming && !following && !playing { duration - next } else { 0. };
         let frame = Frame {
             time: next,
+            records: file_updates.revision(t, d.records(), ahead),
             ego_lamps: crate::render::layers::indicators::active_lamps(d.turn_signal(next), playing),
             layers,
             selection: if s.clean.get_untracked() {

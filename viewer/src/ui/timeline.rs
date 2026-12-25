@@ -118,6 +118,35 @@ pub fn playhead(shown: Option<f64>, t: f64, duration: f64, playing: bool) -> f64
     shown.filter(|s| playing && (t - s).abs() < duration * STEP).unwrap_or(t)
 }
 
+/// A paused replay can be sitting at the first junction while the decoder
+/// adds miles of road. Refresh its layer caches on substantial growth, as
+/// for registering the map. Always use the latest data when reading stops.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct FileUpdates {
+    shown: u64,
+    latest: u64,
+    changed: f64,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl FileUpdates {
+    /// `ahead` is the lead in seconds while paused in a file still loading.
+    /// Time, camera, map and asset changes still update independently.
+    pub fn revision(&mut self, now: f64, records: u64, ahead: f64) -> u64 {
+        if records != self.latest {
+            self.latest = records;
+            self.changed = now;
+        }
+        // Near the loading edge, new packets can still fill in the scene.
+        let grew = records >= self.shown.saturating_add(self.shown / 2);
+        if ahead < 10. || records < self.shown || grew || now - self.changed >= 500. {
+            self.shown = records;
+        }
+        self.shown
+    }
+}
+
 /// Turns Fast rendering on when a replay keeps stalling, once: a manual
 /// switch back to Full stays. Measures the time between actual draws.
 #[derive(Default)]
@@ -332,6 +361,30 @@ mod tests {
 
     fn s(items: &[(f64, f32)]) -> Stream<f32> {
         crate::analysis::pose::test_stream(items)
+    }
+
+    #[test]
+    fn paused_file_revisits_distant_data_on_growth_stall_and_completion() {
+        let mut f = FileUpdates::default();
+        assert_eq!(f.revision(0., 100, 12.), 100);
+        assert_eq!(f.revision(20., 120, 15.), 100);
+        assert_eq!(f.revision(40., 150, 16.), 150);
+        assert_eq!(f.revision(60., 160, 18.), 150);
+        assert_eq!(f.revision(559., 160, 18.), 150);
+        assert_eq!(f.revision(560., 160, 18.), 160);
+        assert_eq!(f.revision(600., 170, 19.), 160);
+        assert_eq!(f.revision(601., 170, 0.), 170);
+    }
+
+    #[test]
+    fn revisions_follow_the_loading_edge_and_a_replacement_file() {
+        let mut f = FileUpdates::default();
+        for count in 200..220 {
+            assert_eq!(f.revision(0., count, 1.), count);
+        }
+        assert_eq!(f.revision(50., 250, 30.), 219);
+        assert_eq!(f.revision(60., 125, 20.), 125);
+        assert_eq!(f.revision(80., 140, 2.), 140);
     }
 
     #[test]

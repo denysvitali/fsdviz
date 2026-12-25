@@ -54,6 +54,8 @@ mod capture;
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
     pub time: f64,
+    /// Record count for the layer caches at this playhead.
+    pub records: u64,
     pub ego_lamps: Option<Indicator>,
     pub layers: Layers,
     /// Highlighted track (none while controls are hidden).
@@ -75,6 +77,7 @@ impl Frame {
     pub fn live(drive: &Drive, time: f64) -> Self {
         Self {
             time,
+            records: drive.records(),
             ego_lamps: indicators::active_lamps(drive.turn_signal(time), true),
             layers: Default::default(),
             selection: None,
@@ -728,7 +731,7 @@ impl Scene {
             body_size,
             footprint,
             body_lamps,
-            records: log.records,
+            records: f.records,
             layers: f.layers,
             quality: r.quality(),
             view,

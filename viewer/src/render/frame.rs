@@ -68,7 +68,8 @@ pub struct Frame<'a> {
     pub footprint: Option<crate::analysis::clearance::Footprint>,
     /// Same left, right, running and brake phases used to draw the car.
     pub body_lamps: [u8; 4],
-    /// Records decoded so far: grows while streaming.
+    /// Cache revision. While loading far ahead of a paused replay this
+    /// can trail the actual count in `log.records`.
     pub records: u64,
     pub layers: Layers,
     pub quality: Quality,
