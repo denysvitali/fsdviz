@@ -154,7 +154,8 @@ fn buffered<'a, P: Pose>(
 }
 
 /// All the layers, including camera lock, picks and annotations, use
-/// these same tracks. Replay reads one packet past the playhead at most.
+/// these same tracks. Replay reads one packet past the playhead at most, and
+/// none if `live`.
 /// Class, size and heading are settled (settle.rs) except in Signals only.
 pub fn display_tracks<'a, P: Pose>(
     stream: &'a Lists<Track>, route: &[P], time: f64, pose: Option<&PoseSample>, live: bool, signals_only: bool,
@@ -163,7 +164,7 @@ pub fn display_tracks<'a, P: Pose>(
     if signals_only { return Cow::Borrowed(stream.items(i)); }
     let a = steady(stream, i);
     let shown = if live {
-        interpolate(stream, route, time, pose, i, a, || steady(stream, i + 1))
+        a
     } else {
         match pose {
             Some(p) if !p.gap && p.time >= time - REPLAY_BUFFER && p.time != stream.time(i) => {

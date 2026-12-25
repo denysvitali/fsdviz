@@ -17,7 +17,7 @@ use super::barriers::Barriers;
 use super::env_gpu::{Binding, Kit, Shader};
 use super::env_light::sky_alignment;
 use super::horizon_gpu::Skyline;
-use super::paint::{FlatUniform, PaintGpu, PaintSlot, PaintSource};
+use super::paint::{FlatUniform, PaintGpu, PaintSlot, PaintSource, Pooled};
 use super::parking::ParkingPaint;
 use super::road_gpu::{RoadUniform, SurfaceGpu};
 use super::road_maps::{self, RoadMaps, SharedCpuMaps, SharedMaps};
@@ -37,7 +37,7 @@ use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::{Quality, SceneryDetail};
-use super::{laid::{self, Laid}, pavement::Paved};
+use super::{laid::{self, Laid}, live_lanes::LiveLanes, pavement::Paved};
 use crate::{render::renderer::Pavement, ui::layers::Light};
 use crate::render::renderer::{Painter, Renderer};
 use std::cell::{Cell, RefCell};
@@ -477,6 +477,7 @@ pub struct Road {
     rules: PaintRules,
     /// The recording's road, built in bands around the current pose.
     laid: Laid,
+    lanes: LiveLanes,
     /// The last frame put off laying the road for a new section.
     waited: bool,
     analysis: Option<Analysis>,
@@ -562,6 +563,7 @@ impl Road {
             barriers: Barriers::default(),
             rules: paint_rules(None),
             laid: Default::default(),
+            lanes: Default::default(),
             waited: false,
             analysis: None,
             inputs: None,
@@ -571,6 +573,40 @@ impl Road {
             pose: None,
             road_view: RoadView::default(),
         }
+    }
+
+    /// The lines at the live edge, pooled from the scans so far. False where
+    /// there are none to pool: then the packet's own are drawn.
+    fn live_paint(&mut self, kit: &Kit, p: &mut RoadPainter, f: &Frame, pose: &PoseSample, newest: &Key, changed: &mut bool) -> bool {
+        /// Metres of road behind that tell a cycle lane by its dashes.
+        const KNOWN: f64 = 80.;
+        let (Some(a), log, tl) = (self.analysis.as_mut(), f.log, &self.timeline) else { return false };
+        let [front, rear] = &mut p.paint;
+        let Some((fit, new)) = self.lanes.follow(log, tl, newest, pose, f.time, f.playing) else { return false };
+        let fit = fit.clone();
+        if new || !front.fitted {
+            let explicit = f.layers.has(Toggle::Crossings);
+            let confirm = !explicit && !f.layers.has(Toggle::Parking) && manoeuvring(log, f.time) == 0.;
+            let crossing = fit.key.filter(|k| confirm || explicit && log.raster.value(tl.scan(k).raster as usize).feature.is_some());
+            let run = crate::analysis::pose::through(&log.poses, f.time);
+            let run = &run[run.iter().rposition(|p| p.gap).unwrap_or(0)..];
+            let dashes = [laid::short_dashes(log, run, pose.meters - KNOWN..pose.meters)];
+            let src = PaintSource {
+                log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm, rules: self.rules, scratch: &mut a.scratch, seam: None,
+                fitted: Some(Pooled { fit: &fit, before: self.lanes.before(), dashes: &dashes }),
+            };
+            let points = fit.key.and_then(|k| tl.scan(&k).points).or(Some(0));
+            front.update(kit, src, points, Some(fit.origin), None, crossing.as_ref());
+            *changed = true;
+        }
+        front.uniform_value.place = FlatUniform::place(relative(Some(&fit.origin), Some(pose)));
+        let left = 0.5 * self.lanes.left(f.time) as f32;
+        *changed |= front.uniform_value.paint != [left, 0., 0., 0.];
+        front.uniform_value.paint = [left, 0., 0., 0.];
+        let visible = front.count() > 0;
+        *changed |= front.visible != visible || rear.visible;
+        (front.visible, rear.visible) = (visible, false);
+        true
     }
 
     /// Drops the analysis and tiles a quality or look switch invalidates.
@@ -737,8 +773,6 @@ impl Road {
     /// scene.ts's paint half: per slot, the nearer scan's lines (or the
     /// live packet's) and its crossings.
     fn paint(&mut self, kit: &Kit, p: &mut RoadPainter, f: &Frame, pose: Option<&PoseSample>, pair: Option<Brackets>) -> bool {
-        let Some(a) = self.analysis.as_mut() else { return false };
-        let tl = &self.timeline;
         let log = f.log;
         if f.layers.has(Toggle::SignalsOnly) {
             // Use separate slots for live splines and unconnected samples.
@@ -766,10 +800,15 @@ impl Road {
             }
             return changed;
         }
-        let rear = pair.and_then(|_| tl.rear_window(pose));
-        let points = log.points.packets.sample(f.time).map(|i| i as u32);
         let lanes = f.layers.has(Toggle::Lanes);
         let mut changed = false;
+        if let (Some(pose), Some(pair), true) = (pose, pair, f.live_edge && lanes && !f.layers.raw_raster() && !f.layers.has(Toggle::Boundaries)) {
+            if self.live_paint(kit, p, f, pose, &pair.b, &mut changed) { return changed; }
+        }
+        let Some(a) = self.analysis.as_mut() else { return false };
+        let tl = &self.timeline;
+        let rear = pair.and_then(|_| tl.rear_window(pose));
+        let points = log.points.packets.sample(f.time).map(|i| i as u32);
         // The scan the front slot draws: the rear slot joins its lines.
         let mut front = None;
         for i in 0..2 {
@@ -818,7 +857,7 @@ impl Road {
             let seam = seam.as_ref();
             let src = PaintSource {
                 log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm,
-                rules: self.rules, scratch: &mut a.scratch, seam,
+                rules: self.rules, scratch: &mut a.scratch, seam, fitted: None,
             };
             changed |= slot.update(kit, src, paint_points, origin.or(pose.copied()), other.as_ref(), crossing.as_ref());
             let place = FlatUniform::place(relative(origin.as_ref(), pose));
@@ -852,6 +891,7 @@ impl SceneLayer for Road {
         self.timeline.reset_history();
         self.barriers.reset_history();
         self.laid = Default::default();
+        self.lanes.reset_history();
         #[cfg(target_arch = "wasm32")]
         self.rasters.reset();
         if let Some(a) = self.analysis.as_mut() {
@@ -1238,7 +1278,7 @@ impl SceneLayer for Road {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        if !f.live_edge {
+        if f.seekable {
             self.rasters.fetch(f.file, f.log, f.time, f.playing, signals_only);
         }
         if changed {

@@ -742,7 +742,7 @@ mod gpu {
             let raw = volume || lines && (f.layers.has(Toggle::SignalsOnly) || f.layers.raw_raster());
             // A paused view catches up in its idle time, playback a step per
             // frame. A capture only ever waits for the result.
-            let spare = if cfg!(feature = "capture") { f64::INFINITY } else if f.playing || f.live_edge { 0. } else { 24. };
+            let spare = if cfg!(feature = "capture") { f64::INFINITY } else if f.playing || !f.seekable { 0. } else { 24. };
             let until = crate::render::now_ms() + spare;
             while let Some(done) = self.decoder.step(until) {
                 match done {
@@ -760,7 +760,7 @@ mod gpu {
                     }
                 }
             }
-            self.observe(f.log, f.time, f.live_edge);
+            self.observe(f.log, f.time, !f.seekable);
             self.remember(f, lines && !raw);
 
             let models = self.models.as_ref().expect("built above");
@@ -787,7 +787,7 @@ mod gpu {
             set_instances(r, models.cubes, &cubes);
             // A paused replay still polls the decoder every frame. Only
             // its results above can change the picture while we wait.
-            if self.waiting && (f.playing || f.live_edge) { r.request_redraw(); }
+            if self.waiting && (f.playing || !f.seekable) { r.request_redraw(); }
         }
     }
 

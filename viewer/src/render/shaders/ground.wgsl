@@ -177,13 +177,17 @@ struct Edge {
 // out. In town a kerb the car measured protects a footway, whatever the map
 // makes of the street.
 fn walked(edge: Edge, world: vec2f) -> f32 {
-    let at = map_coords(edge.kerb + 0.9 * edge.outward);
+    // The map knows it beside its own kerb.
+    let at = map_coords(edge.kerb + (0.9 - carried) * edge.outward);
     let town = map_at(cover, at).a;
     let here = observed(edge.kerb);
     let road = laid(here);
     let own = laid_walk(here, road);
     if (max(town - 0.24, own.x * own.y) <= 0.0) { return 0.0; }
-    let ground = map_at(kinds, at);
+    // Through the smooth filter, or its cells show as teeth where a sidewalk
+    // ends.
+    var ground = far_map(kinds, at);
+    if (at.share.x > 0.0) { ground += at.share.x * cubic(kinds, photo_sampler, at.near); }
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
     let built = clamp((town - 0.31) / 0.69, 0.0, 1.0) * soft;

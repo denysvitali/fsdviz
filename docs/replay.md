@@ -4,6 +4,8 @@
 - **Layers → Car → Use my own 3D model** replaces the car with your own `.glb`. It stays in this browser.
 - **Stop** preserves loaded data.
 
+A replay shows the road and traffic as the car knew them at the time. **Layers → Display → Smooth with later data** also uses what came afterwards. That is steadier, but the car never showed it.
+
 ## Navigate
 
 - **Space** — play or pause. **← / →** — step.
@@ -37,7 +39,7 @@
 - After dark, headlights, tail lights and traffic lights glow and windows light up. **Headlights & tail lights** turns vehicle lamps off.
 - **Layers → 3D map** (default) draws simplified streets, buildings and trees. **Satellite** shows the photo background.
 - **Layers → Hybrid → Satellite imagery** blends the 3D map (0%) with satellite detail on land and roofs (up to 100%). Streets stay in 3D. Switching views keeps the setting. **Reset** restores 80% and selects **3D map**.
-- All three views smooth the car and traffic between recorded positions with a 24 ms buffer, and carry road users through dropouts of up to a second. **Signals only** keeps the recorded samples. **Estimated road** marks reconstructed pavement.
+- With **Smooth with later data** all three views smooth the car and traffic between recorded positions with a 24 ms buffer, and carry road users through dropouts of up to a second. **Signals only** keeps the recorded samples. **Estimated road** marks reconstructed pavement.
 - After a large seek in **3D map** or **Hybrid**, the recorded street and traffic appear first. Surrounding scenery joins them once aligned. Playback never waits for tiles.
 - [Real buildings and aerial imagery](scenery.md) need GPS and network.
 - **Signals only** shows separate tracks and measured points. Press **M** again to restore your previous view.

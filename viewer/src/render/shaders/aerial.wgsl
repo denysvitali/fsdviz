@@ -23,6 +23,7 @@ struct Aerial {
     wake: vec4f, // manoeuvring 0..1, seen half widths and metres behind where they end
     pull_in: array<vec4f, 2>, // centre and axis, then half widths and fade
     kerbs: array<vec4f, 4>, // two states of the roadside, two rows per scene-to-memory transform
+    carry: vec4f, // metres the kerbs lie beyond the map: ahead left and right, behind left and right
     markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
     far_uv: array<vec4f, 2>, // as map_uv, to the coarser map around it
     segments: array<vec4u, 64>, // 16 x 16 cells, first and exclusive last path point
@@ -206,6 +207,10 @@ fn frontage_at(ahead: f32) -> vec4f {
         + aerial.frontage[min(i + 1u, 23u)] * (0.5 * (0.5 + t) * (0.5 + t));
 }
 
+// Metres to the right of the line the path runs along at the pixel, also past
+// its ends, where the distance to it grows with every metre ahead.
+var<private> lateral: f32 = 1e3;
+
 fn road_at(p: vec2f, widths: vec2f) -> vec4f {
     var n = u32(aerial.mask.x);
     var first = 0u;
@@ -234,6 +239,7 @@ fn road_at(p: vec2f, widths: vec2f) -> vec4f {
         }
         a = b;
     }
+    lateral = (along.x * (p.y - origin.y) - along.y * (p.x - origin.x)) / max(0.001, length(along));
     let radius = sqrt(best);
     let left = along.x * (p.y - origin.y) - along.y * (p.x - origin.x) < 0.0;
     return vec4f(radius - select(widths.y, widths.x, left), along / max(0.001, length(along)), select(radius, -radius, left));
@@ -414,8 +420,35 @@ fn map_at(map: texture_2d<f32>, at: Place) -> vec4f {
     return here + far_map(map, at);
 }
 
-fn network_edge(world: vec2f) -> f32 {
+// Without what the car measured of it.
+fn mapped_edge(world: vec2f) -> f32 {
     return 4.0 - 8.0 * map_at(roads, map_coords(world)).r;
+}
+
+// Metres by which the kerbs around the pixel lie beyond the mapped ones: what
+// was measured beside the car goes on along our road, or the kerb would jog
+// where the sensors end, at the same place ahead of the car all the time.
+// See `Carry` in barriers/onward.rs.
+var<private> carried: f32 = 0.;
+
+// `across` our road, negative to the left.
+fn carry_at(world: vec2f, across: f32) -> f32 {
+    let sides = mix(aerial.carry.zw, aerial.carry.xy, smoothstep(-6., 6., -world.y));
+    return select(sides.y, sides.x, across < 0.) * (1. - smoothstep(40., 140., length(world))) * (1. - smoothstep(12., 24., abs(across)));
+}
+
+// Saturated land stays land and road stays road.
+fn moved_kerb(d: f32) -> f32 {
+    return d - carried * (1. - smoothstep(3., 4., abs(d)));
+}
+
+// Of the car itself. The mapped kerb can run right under it.
+fn car_edge() -> f32 {
+    return mapped_edge(vec2f(0.)) - max(0., max(aerial.carry.x, aerial.carry.y));
+}
+
+fn network_edge(world: vec2f) -> f32 {
+    return moved_kerb(mapped_edge(world));
 }
 
 // A map through a cubic filter, four bilinear taps: no trace of its grid in the
@@ -439,7 +472,7 @@ fn cubic(map: texture_2d<f32>, tiles: sampler, uv: vec2f) -> vec4f {
 fn network_smooth(at: Place) -> vec2f {
     var field = far_map(roads, at).rg;
     if (at.share.x > 0.0) { field += at.share.x * cubic(roads, photo_sampler, at.near).rg; }
-    return vec2f(4.0 - 8.0 * field.r, field.g);
+    return vec2f(moved_kerb(4.0 - 8.0 * field.r), field.g);
 }
 
 // Every lane the car has seen is paved, whatever the map knows: its own
@@ -537,20 +570,28 @@ struct Side {
 fn measured_edge(world: vec2f) -> Side {
     var side = Side(0., 0., 0., 0., 0.);
     let p = vec3f(world, 1.);
+    // Returns come once a second and put a far kerb somewhere else each time.
+    // What carries on from there moves gradually (`carried`), so lead over to
+    // that well before the last of them.
+    var near = 1.;
+    if (!settled()) { near = 1. - smoothstep(15., 27., length(world)); }
     for (var i = 0u; i < 2u; i++) {
         let u = aerial.kerbs[2u * i];
         let v = aerial.kerbs[2u * i + 1u];
         if (sunk || u.w <= 0.) { continue; }
         let xy = vec2f(dot(p, u.xyz), dot(p, v.xyz));
-        if (any(abs(xy - 0.5) > vec2f(0.495))) { continue; }
+        // It ends 32 m out. Kerbs lead over to the map before that.
+        let rim = 0.5 - max(abs(xy.x - 0.5), abs(xy.y - 0.5));
+        if (rim < 0.005) { continue; }
+        let share = u.w * near * smoothstep(0.005, 0.08, rim);
         let uv = vec2f(xy.x, (xy.y + f32(i)) * 0.5);
         let sample = textureSampleLevel(kerbs, photo_sampler, uv, 0.);
-        let weight = smoothstep(0.08, 0.45, sample.g) * u.w;
+        let weight = smoothstep(0.08, 0.45, sample.g) * share;
         side.d += (255. * sample.r - 128.) * (v.w / 127.) * weight;
         side.height += 2. * sample.b * weight;
         side.foot += sample.a * weight;
         side.seen += weight;
-        side.sure += smoothstep(0.55, 0.95, sample.g) * u.w;
+        side.sure += smoothstep(0.55, 0.95, sample.g) * share;
     }
     let total = max(0.001, side.seen);
     return Side(side.d / total, min(side.sure, 1.), min(side.seen, 1.), side.height / total, side.foot / total);
@@ -600,14 +641,20 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         // Islands stay green past the kerb line painted around them, half a
         // lane being paved beside every seen line.
         let known = clamp(1.0 - 0.25 * mapped.x, 0.0, 1.0);
-        let trusted = (1.0 - smoothstep(-1.0, 1.0, network_edge(vec2f(0.0)))) * (1.0 - aerial.overlay.w);
+        let trusted = 1.0 - smoothstep(0.5, 2.5, car_edge());
         // Manoeuvring, only the map and the driven path stay put.
         let still = aerial.wake.x;
         let outline = mix(min(observed_edge(seen, trusted), handover(path.w, -world.y)), 4.0, still);
         // One live scan is noisier than the map: next to a mapped road only
         // several metres of it add to the width.
         let network = rounded_union(mapped.x, outline + max(4.0 * known, 3.0 * mapped.y), 1.0);
-        let lane = mix(kerb, max(kerb, abs(path.w) - 2.4), trusted * (1.0 - still));
+        // The lane ahead is a guess that swings, and so does a street of
+        // constant width along it: past the known kerbs both would push the
+        // map's in and out. Only what the car itself takes up and the bays
+        // of parked cars add to a mapped street.
+        let street = select(widths.yw, widths.xz, path.w < 0.0);
+        let taken = abs(path.w) - mix(1.0, street.y, smoothstep(0.1, 0.6, street.y - street.x));
+        let lane = mix(kerb, max(kerb, taken), trusted * (1.0 - still));
         let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
         estimate = mix(network, rounded_union(network, driven, 1.0), reach);
     }
@@ -811,8 +858,11 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     let pixel = max(0.005, max(length(step.xy), length(step.zw)));
     let r = length(in.world.xz);
     var alpha = aerial.look.x * (1.0 - smoothstep(aerial.look.z, aerial.look.w, r));
-    let scans = min(aerial.kerbs[0].w + aerial.kerbs[2].w, 1.) * aerial.map_uv[0].w;
-    let drawn = mapped || scans > 0. || aerial.markings[0].w > 0.;
+    // Satellite too draws the streets from the map, if the car is on one. The
+    // photo's are blurred, full of old cars and shadows, and never quite where
+    // the measured kerbs are.
+    let streets = aerial.map_uv[0].w * (1. - smoothstep(0.5, 2.5, car_edge()));
+    let drawn = mapped || streets > 0. || aerial.markings[0].w > 0.;
     var seen = vec4f(0.);
     if (drawn) { seen = observed(in.world.xz); }
     // Most of the screen is asphalt well inside a laid road. No kerb, map or
@@ -832,6 +882,7 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     if (!settled() || aerial.overlay.x > 0.0 || hybrid || trust > 0.0 || (measured.sure > 0.0 && measured.d < -0.12)) {
         road = route_at(in.world.xz);
     }
+    if (!settled()) { carried = carry_at(in.world.xz, lateral); }
     // Keep the renderer's road through the lanes even with perfect
     // registration: photographed vehicles and decks belong to another time.
     let beyond = road.x;
@@ -880,7 +931,7 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
         if (mapped && coverage <= 0.) { return vec4f(0.); }
         var weight = 1.;
         if (!mapped) {
-            let sensed = scans * (1. - smoothstep(0., 2., network_edge(vec2f(0.)))) * (1. - smoothstep(16., 28., r));
+            let sensed = streets * (1. - smoothstep(110., 180., r));
             weight = max(paving_weight, sensed * max(on_apron(drive, pixel), 1. - smoothstep(2., 5., edge.d)));
         }
         if (weight > 0.001) {

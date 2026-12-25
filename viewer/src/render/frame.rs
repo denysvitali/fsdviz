@@ -78,8 +78,12 @@ pub struct Frame<'a> {
     pub moving: bool,
     /// Advancing the playhead, independent of background decoding.
     pub playing: bool,
-    /// The end of a rolling live window rather than a recording.
+    /// Nothing after `time` is known: a live window ends there, and a
+    /// recording is shown as in the car unless Hindsight is on.
     pub live_edge: bool,
+    /// A recording, whose playhead can jump and rest, and whose blobs are
+    /// still in the file.
+    pub seekable: bool,
     /// Live, parked vehicles missing from `tracks` (analysis::parking_objects).
     pub parked: &'a [crate::log::Track],
     pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
@@ -87,7 +91,7 @@ pub struct Frame<'a> {
     pub bumps: &'a [f32],
     /// What the drive knows of the edges of the road.
     pub roadside: &'a std::cell::RefCell<crate::analysis::barriers::memory::Memory>,
-    /// None live, where the next reports aren't known.
+    /// None at the live edge, where the next reports aren't known.
     pub continuity: Option<&'a crate::analysis::continuity::Continuity>,
     /// FSD is driving at `time` (the path ribbon turns grey when not).
     pub engaged: bool,

@@ -1,8 +1,12 @@
 //! Where the memory of a kerb ends the mapped one takes over, and that can be
 //! a metre or two to the side: a map has one width for a whole street. So the
 //! measured line goes on beside the mapped one and closes in on it.
+//! That alone would leave a jog where the sensors end, which travels along
+//! with the car. The map is off by much the same a little further on, so its
+//! kerbs are first moved by what was measured beside the car ([`Carry`]).
 use super::verge::{SIZE, SPAN};
 use crate::analysis::barriers::outline::Lip;
+use crate::analysis::terrain::smoothstep;
 use glam::Vec2;
 
 const STEP: f32 = 0.5;
@@ -15,6 +19,62 @@ const REACH: f32 = 45.;
 const APART: [f32; 2] = [0.15, 3.];
 /// A stretch counts, and going on is worth it, from this length.
 const SHORTEST: f32 = 3.;
+
+/// Metres the measured kerbs lie beyond the mapped ones, left and right of
+/// the car, ahead of it and behind.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Carry(pub [[f32; 2]; 2]);
+
+impl Carry {
+    /// It holds this far around the car, metres, and is gone by there. The
+    /// ground does the same (`carried` in aerial.wgsl).
+    const HOLDS: [f32; 2] = [40., 140.];
+    /// Where it turns from what is known behind to what is known ahead.
+    const TURNS: f32 = 6.;
+    /// Points of measured kerb it takes to be half sure.
+    const PRIOR: f32 = 2.;
+    /// How much of a new measurement counts against those before. The kerb far
+    /// ahead would twitch with every scan.
+    const NEW: f32 = 0.12;
+
+    /// Judged by the measured parts of the outline, by the middle one.
+    pub fn new(lines: &[Vec<Lip>], facing: Vec2, beyond: &impl Fn(Vec2) -> Option<f32>) -> Self {
+        let mut found: [[Vec<(f32, f32)>; 2]; 2] = Default::default();
+        for w in lines.iter().flat_map(|l| l.windows(2)).filter(|w| w[0].sure > 0.5) {
+            let step = (w[1].at - w[0].at).normalize_or_zero();
+            // Land lies to the right of a line that runs along with the car.
+            let along = step.dot(facing);
+            if along.abs() < 0.6 { continue; }
+            let Some((apart, _)) = near(beyond, w[0].at).filter(|(_, out)| out.dot(step.perp()) > 0.8) else { continue };
+            let ahead = w[0].at.dot(facing);
+            // What lies farthest that way is what has to meet the map.
+            for (k, d) in [ahead, -ahead].into_iter().enumerate() {
+                let weight = (d.max(0.) / 20.).powi(3);
+                if weight > 0. { found[k][usize::from(along > 0.)].push((apart, weight)); }
+            }
+        }
+        Self(found.map(|sides| sides.map(|mut all| {
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let total: f32 = all.iter().map(|a| a.1).sum();
+            let mut left = 0.5 * total;
+            let middle = all.iter().find(|a| { left -= a.1; left <= 0. }).map_or(0., |a| a.0);
+            middle * total / (total + Self::PRIOR)
+        })))
+    }
+
+    /// Closer to `new`, by a scan.
+    pub fn towards(self, new: Self) -> Self {
+        Self([0, 1].map(|k| [0, 1].map(|side| self.0[k][side] + (new.0[k][side] - self.0[k][side]) * Self::NEW)))
+    }
+
+    /// At `p`, beside a kerb with the land towards `out`.
+    fn at(&self, p: Vec2, out: Vec2, facing: Vec2) -> f32 {
+        let side = usize::from(out.dot(facing.perp()) > 0.);
+        let t = smoothstep(f64::from(p.dot(facing)), f64::from(-Self::TURNS), f64::from(Self::TURNS)) as f32;
+        let holds = 1. - smoothstep(f64::from(p.length()), f64::from(Self::HOLDS[0]), f64::from(Self::HOLDS[1])) as f32;
+        (self.0[1][side] * (1. - t) + self.0[0][side] * t) * holds
+    }
+}
 
 /// The end of a stretch with returns.
 struct End {
@@ -37,8 +97,10 @@ fn near(beyond: &impl Fn(Vec2) -> Option<f32>, p: Vec2) -> Option<(f32, Vec2)> {
 }
 
 /// The kerbs that carry `lines` on, which lose what lies along them without
-/// returns. `beyond`: metres beyond the mapped kerb. `known` is the outline's.
-pub fn onward(lines: &mut Vec<Vec<Lip>>, known: &[i8], beyond: impl Fn(Vec2) -> Option<f32>) -> Vec<Vec<Lip>> {
+/// returns. `beyond`: metres beyond the mapped kerb, which `carry` moves for a
+/// car that faces `facing`. `known` is the outline's.
+pub fn onward(lines: &mut Vec<Vec<Lip>>, known: &[i8], beyond: impl Fn(Vec2) -> Option<f32>, carry: Carry, facing: Vec2) -> Vec<Vec<Lip>> {
+    let near = |beyond: &_, p: Vec2| near(beyond, p).map(|(d, out)| (d - carry.at(p, out, facing), out));
     let sure = |p: &Lip| p.sure > 0.5;
     let mut ends = vec![];
     for line in lines.iter() {
@@ -132,7 +194,7 @@ mod tests {
     #[test]
     fn a_measured_kerb_closes_in_on_the_mapped_one() {
         let mut lines = vec![line(-20..=20, |_| (5.5, 1.))];
-        let out = onward(&mut lines, &[0; SIZE * SIZE], straight);
+        let out = onward(&mut lines, &[0; SIZE * SIZE], straight, Carry::default(), Vec2::NEG_Y);
         assert_eq!((out.len(), lines.len()), (2, 1));
         for line in &out {
             let (near, far) = if line[0].at.x > 5. { (line[0], line[line.len() - 1]) } else { (line[line.len() - 1], line[0]) };
@@ -142,15 +204,15 @@ mod tests {
             assert!(line.iter().all(|p| p.sure == 1. && p.kerb == 1.));
         }
         // Nothing to close in on, and no map.
-        assert!(onward(&mut vec![line(-20..=20, |_| (4.1, 1.))], &[0; SIZE * SIZE], straight).is_empty());
-        assert!(onward(&mut vec![line(-20..=20, |_| (5.5, 1.))], &[0; SIZE * SIZE], |_| None).is_empty());
+        assert!(onward(&mut vec![line(-20..=20, |_| (4.1, 1.))], &[0; SIZE * SIZE], straight, Carry::default(), Vec2::NEG_Y).is_empty());
+        assert!(onward(&mut vec![line(-20..=20, |_| (5.5, 1.))], &[0; SIZE * SIZE], |_| None, Carry::default(), Vec2::NEG_Y).is_empty());
     }
 
     #[test]
     fn a_gap_in_the_returns_is_crossed_and_the_mouth_of_a_yard_is_not() {
         let gap = |south: f32| if (0.0..12.).contains(&south) { (6., 0.) } else { (5.5, 1.) };
         let mut lines = vec![line(-24..=48, gap)];
-        let out = onward(&mut lines, &[0; SIZE * SIZE], straight);
+        let out = onward(&mut lines, &[0; SIZE * SIZE], straight, Carry::default(), Vec2::NEG_Y);
         let between: Vec<_> = out.iter().filter(|l| l.iter().any(|p| (-11.0..-1.).contains(&p.at.y))).collect();
         assert!(between.len() == 1 && between[0].iter().all(|p| (p.at.x - 5.5).abs() < 0.01));
         // The guess there is gone.
@@ -161,15 +223,32 @@ mod tests {
             if p.x > 5.6 && (-10.0..-2.).contains(&p.y) { -127 } else { 0 }
         }).collect();
         let mut lines = vec![line(-24..=48, gap)];
-        assert!(onward(&mut lines, &known, straight).iter().flatten().all(|p| !(-11.0..-1.).contains(&p.at.y)));
+        assert!(onward(&mut lines, &known, straight, Carry::default(), Vec2::NEG_Y).iter().flatten().all(|p| !(-11.0..-1.).contains(&p.at.y)));
         assert_eq!(lines.len(), 1);
         // It closes in on the map only from where the car saw nothing more.
         let known: Vec<i8> = (0..SIZE * SIZE).map(|i| {
             let p = (Vec2::new((i % SIZE) as f32, (i / SIZE) as f32) + 0.5) * (SPAN / SIZE as f32) - SPAN * 0.5;
             if p.y < -10. { 0 } else if p.x > 5.5 { 127 } else { -127 }
         }).collect();
-        let out = onward(&mut vec![line(-20..=0, |_| (5.5, 1.))], &known, straight);
+        let out = onward(&mut vec![line(-20..=0, |_| (5.5, 1.))], &known, straight, Carry::default(), Vec2::NEG_Y);
         let south = out.iter().find(|l| l[0].at.y < 0.1).unwrap();
         assert!(south.iter().all(|p| if p.at.y > -9.5 { (p.at.x - 5.5).abs() < 0.01 } else { p.at.y > -20. || p.at.x < 4.75 }));
+    }
+
+    #[test]
+    fn what_was_measured_beside_the_car_moves_the_mapped_kerb_ahead() {
+        // The car faces north, away from what is south of it.
+        let measured = vec![line(-40..=40, |_| (5.5, 1.))];
+        let carry = Carry::new(&measured, Vec2::NEG_Y, &straight);
+        let [[left, right], [_, behind]] = carry.0;
+        assert!(left == 0. && (1.1..1.5).contains(&right) && (1.1..1.5).contains(&behind), "{carry:?}");
+        // Facing south the same kerb is on the left.
+        assert!(Carry::new(&measured, Vec2::Y, &straight).0[0][0] > 1.1);
+        // Little is left to close in on, and far ahead the map stands.
+        let out = onward(&mut measured.clone(), &[0; SIZE * SIZE], straight, carry, Vec2::NEG_Y);
+        assert!(out.iter().flatten().all(|p| p.at.x > 5.1));
+        assert_eq!(carry.at(Vec2::new(4., -150.), Vec2::X, Vec2::NEG_Y), 0.);
+        // A guess without returns moves nothing.
+        assert_eq!(Carry::new(&[line(-40..=40, |_| (5.5, 0.3))], Vec2::NEG_Y, &straight), Carry::default());
     }
 }

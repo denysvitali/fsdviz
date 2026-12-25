@@ -3,7 +3,7 @@
 //! The plain replay shows inferred guardrails: `barrier_parts` lays out
 //! posts, the folded W-section, bolts and reflectors.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
-mod onward;
+pub mod onward;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub(crate) mod verge;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -466,13 +466,26 @@ mod gpu {
         #[cfg(target_arch = "wasm32")]
         pending: Option<super::worker::Pending>,
         banks: Rc<[verge::Bank]>,
+        /// By which its kerbs move the mapped ones, and what that started from.
+        carry: onward::Carry,
+        before: Before,
+    }
+
+    /// Where the carried offset comes from.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        /// A recording's road is laid, with kerbs of its own.
+        Laid,
+        /// Nothing was known here.
+        Fresh,
+        Known(onward::Carry),
     }
 
     impl Side {
         /// Only an upcoming state has time for a round trip to a worker.
-        fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool) -> Self {
+        fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool, before: Before) -> Self {
             let mut side = Self {
-                of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(),
+                of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(), carry: Default::default(), before,
                 #[cfg(target_arch = "wasm32")]
                 pending: None,
             };
@@ -497,7 +510,14 @@ mod gpu {
             self.banks = verge::banks(walls.iter().flatten());
             let [mut edges, _] = walls;
             let known = &self.of.outline.known;
-            let onward = onward::onward(&mut edges, known, streets(&self.of.origin));
+            let (beyond, facing) = (streets(&self.of.origin), self.of.facing);
+            let measured = || onward::Carry::new(&edges, facing, &beyond);
+            self.carry = match self.before {
+                Before::Laid => Default::default(),
+                Before::Fresh => measured(),
+                Before::Known(old) => old.towards(measured()),
+            };
+            let onward = onward::onward(&mut edges, known, beyond, self.carry, facing);
             #[cfg(target_arch = "wasm32")]
             if _ahead {
                 if let Some(ready) = super::worker::submit(&edges, &onward, known) {
@@ -521,6 +541,7 @@ mod gpu {
             } else {
                 self.mask = Rc::default();
                 self.banks = Rc::default();
+                self.carry = Default::default();
             }
         }
     }
@@ -665,6 +686,8 @@ mod gpu {
         sides: [Option<Side>; 2],
         /// The one after them, in the making.
         next: Option<Side>,
+        /// What the kerbs last moved the map by, and where the car was.
+        carried: Option<(onward::Carry, [f64; 2])>,
         /// The state `faces` lead to.
         shown: Option<(Rc<Roadside>, Told)>,
         faces: Vec<Rising>,
@@ -676,7 +699,7 @@ mod gpu {
         }
 
         pub fn update(&mut self, r: &mut Renderer, f: &Frame, section: Option<&Section>) {
-            let live = r.live.is_some();
+            let live = f.live_edge || r.live.is_some();
             // Finished rails for Replay's map, plain ones elsewhere.
             let mapped = cfg!(target_arch = "wasm32") && r.recorded.is_some();
             let shown = f.layers.has(if live { Toggle::Contours } else { Toggle::Barriers }) && !f.layers.raw_raster();
@@ -684,7 +707,7 @@ mod gpu {
             r.roadside.clear();
             r.kerbs = [None, None];
             // Never infer a Live roadside from lane layout.
-            let known = shown && (live || mapped) && self.remembered(r, f, !mapped);
+            let known = shown && (live || mapped) && self.remembered(r, f, f.live_edge || !mapped);
             if !known { r.built.carrying.clear(); }
             if shown && !live && !known { self.packet(r, f, section, mapped); }
             // Native warms empty instance pools before the first frame.
@@ -768,15 +791,22 @@ mod gpu {
             let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
             for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
                 let i = slot(&self.sides, of).unwrap_or_else(|| {
-                    let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false));
+                    let near = |[e, n]: [f64; 2]| (e - of.origin.east).hypot(n - of.origin.north) < 20.;
+                    let before = match self.carried.filter(|c| near(c.1)) {
+                        _ if !live => Before::Laid,
+                        Some((carry, _)) => Before::Known(carry),
+                        None => Before::Fresh,
+                    };
+                    let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false, before));
                     side.finish();
+                    self.carried = ground.then_some((side.carry, [of.origin.east, of.origin.north]));
                     self.sides[free] = Some(side);
                     free
                 });
                 free = 1 - i;
                 let side = self.sides[i].as_ref().unwrap();
                 if ground && opacity > 0. {
-                    r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&of.origin), opacity });
+                    r.kerbs[i] = Some(verge::Placement { mask: side.mask.clone(), banks: side.banks.clone(), frame: place(&of.origin), opacity, carry: side.carry });
                 }
             }
             // A recording's next state gets ready before its time, a step a
@@ -787,7 +817,7 @@ mod gpu {
                 if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside)) {
                     self.next = Some(match begun {
                         Some(mut side) => { side.step(); side }
-                        None => Side::begin(&of, map, streets, true),
+                        None => Side::begin(&of, map, streets, true, Before::Laid),
                     });
                 } else {
                     self.next = begun;
@@ -934,7 +964,7 @@ mod gpu {
                 let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
                 match &mut side {
                     Some(side) => side.retell(map, streets, laid.moves != before),
-                    None => side.insert(Side::begin(&of, map, streets, false)).finish(),
+                    None => side.insert(Side::begin(&of, map, streets, false, Before::Laid)).finish(),
                 }
             }
             side.unwrap()

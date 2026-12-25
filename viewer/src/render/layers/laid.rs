@@ -396,7 +396,7 @@ fn marks<P: Pose>(run: &[P], stretch: std::ops::Range<f64>) -> impl Iterator<Ite
 }
 
 /// The lines seen in short dashes from a stretch of `run`.
-fn short_dashes<P: Pose>(log: &Log, run: &[P], stretch: std::ops::Range<f64>) -> ShortDashes {
+pub(super) fn short_dashes<P: Pose>(log: &Log, run: &[P], stretch: std::ops::Range<f64>) -> ShortDashes {
     ShortDashes::new(&log.points, marks(run, stretch).filter_map(|i| log.points.packets.index_at(run[i].time())))
 }
 

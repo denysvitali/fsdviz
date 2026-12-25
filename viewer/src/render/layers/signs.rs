@@ -292,6 +292,7 @@ mod gpu {
                 // last report; Signals only shows the latest packet.
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let now = f.pose.as_ref().filter(|_| !signals_only);
+                self.held.hindsight = !f.live_edge;
                 let mut items = self.held.at(&f.log.landmarks, f.poses, f.time, now);
                 let eye = r.camera.eye();
                 for (item, shows) in &mut items {

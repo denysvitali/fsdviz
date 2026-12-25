@@ -290,6 +290,14 @@ impl Scenery {
         }
     }
 
+    /// Registers the map by what is known so far, as in the car.
+    pub fn forget_drive(&mut self) {
+        if self.drive.is_some() || self.reloaded.is_some() {
+            (self.drive, self.reloaded, self.last, self.loading) = (None, None, None, Default::default());
+            self.solutions += 1;
+        }
+    }
+
     /// Holds the recording's solution against a tile's mapped roads. Each
     /// tile counts once; `lanes` reads those beside the car at a time.
     pub fn survey(&mut self, tile: TileId, lines: &[street::Line], log: &Log, lanes: impl Fn(f64) -> Option<Lanes>) {

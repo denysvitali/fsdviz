@@ -710,9 +710,8 @@ impl SceneLayer for RealBuildings {
         }), &r.scenery.details);
         self.overpasses.carried(&r.built.carrying);
         r.street_map.overhead = self.overpasses.overhead.clone();
-        // Reuse the local road grid to leave junction mouths open in
-        // Satellite, including through a turn where alignment drops out.
-        if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || (f.live_edge && detail == SceneryDetail::Full && self.urban(geo, f)) {
+        // Satellite draws its streets from the map as well, in the country too.
+        if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || detail == SceneryDetail::Full {
             let path = &r.scenery.path;
             let route = |reach: f32| {
                 let reach = f64::from(reach);
@@ -849,7 +848,7 @@ impl SceneLayer for RealBuildings {
             None => self.open.each(f.log, f.time, |scan| look(car, false, false, &|p| scan.at(p))),
         }
         // Paused, show the result and not the way there.
-        let dt = dt.filter(|_| f.playing || f.live_edge);
+        let dt = dt.filter(|_| f.playing || !f.seekable);
         for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
             t.fit.ease(dt);
             let Data::Planned(plan) = &t.data else { continue };

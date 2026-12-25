@@ -622,6 +622,8 @@ impl Scene {
         #[cfg(feature = "native")]
         r.request_redraw();
         let log = drive.log();
+        // What the car showed, unless the viewer asks for later reports.
+        let live = f.live_edge || !f.layers.has(frame::Toggle::Hindsight);
         // Live always draws at the end of the available history.
         let poses = if f.live_edge {
             crate::analysis::pose::drive_poses(&log.poses, &log.route)
@@ -629,14 +631,12 @@ impl Scene {
             poses_at(&log.poses, &log.route, f.time)
         };
         let raw = f.layers.has(frame::Toggle::SignalsOnly) || f.layers.raw_raster();
-        let pose = if f.live_edge || raw {
+        let pose = if live || raw {
             display_pose(&log, poses, f.time, raw)
         } else {
             replay_pose(&log, poses, f.time)
         };
-        if !f.live_edge {
-            r.scenery.look_ahead(&log, f.time);
-        }
+        if live { r.scenery.forget_drive() } else { r.scenery.look_ahead(&log, f.time) }
         if !f.live_edge && f.layers.render_mode().uses_map() {
             let align = !f.playing && (f.layers.has(frame::Toggle::RealBuildings)
                 || (f.layers.photos() && log.lanes.packets.sample(f.time).is_some()));
@@ -651,7 +651,7 @@ impl Scene {
             std::borrow::Cow::Borrowed(&[][..])
         } else {
             with_poses!(poses, route => crate::analysis::track_motion::display_tracks(
-                &log.tracks, route, f.time, pose.as_ref(), f.live_edge, f.layers.has(frame::Toggle::SignalsOnly)
+                &log.tracks, route, f.time, pose.as_ref(), live, f.layers.has(frame::Toggle::SignalsOnly)
             ))
         };
         #[cfg(target_arch = "wasm32")]
@@ -660,7 +660,7 @@ impl Scene {
             Self::step_opening(&mut self.opening, &mut r, ready, now);
         }
         // Camera: a chased track, else Director/Roadside per replay time.
-        let continuity = (!f.live_edge).then(|| drive.continuity());
+        let continuity = (!live).then(|| drive.continuity());
         let target = f.follow.and_then(|id| {
             let bridged = || continuity.as_ref()?.bridged(u16::try_from(id).ok()?, f.time, pose.as_ref()?);
             tracks.iter().find(|o| u32::from(o.id) == id).copied().or_else(bridged)
@@ -794,7 +794,7 @@ impl Scene {
         let recorded = None;
         r.set_recorded(recorded);
 
-        let parked = pose.as_ref().filter(|_| f.live_edge && !studio)
+        let parked = pose.as_ref().filter(|_| live && !studio)
             .map_or_else(Vec::new, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks));
         let frame = frame::Frame {
             time: f.time,
@@ -812,7 +812,8 @@ impl Scene {
             view,
             moving: f.moving,
             playing: f.playing,
-            live_edge: f.live_edge,
+            live_edge: live,
+            seekable: !f.live_edge,
             parked: &parked,
             traffic_turns: &drive.traffic_turns(),
             bumps: &bumps,

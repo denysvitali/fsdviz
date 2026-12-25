@@ -22,6 +22,7 @@ pub struct Placement {
     pub banks: Rc<[Bank]>,
     pub frame: Mat4,
     pub opacity: f32,
+    pub carry: super::onward::Carry,
 }
 
 impl Placement {
@@ -120,7 +121,8 @@ pub fn cell(p: Vec2) -> Option<usize> {
     (c.min_element() >= 0. && c.max_element() < SIZE as f32).then(|| c.y as usize * SIZE + c.x as usize)
 }
 
-/// Metres either side of a kerb carried on (`onward.rs`) that go by it.
+/// Metres either side of a sure kerb, or one carried on (`onward.rs`), that go
+/// by it whatever is known of the ground.
 const GIVEN: f32 = 3.;
 
 /// Distance, confidence, height and kerb in each cell, from the nearest piece
@@ -163,10 +165,16 @@ struct Piece {
     /// Towards the land at either end, between both neighbours.
     out: [Vec2; 2],
     foot: [f32; 2],
-    given: bool,
+    /// Whether the line ends there, with nothing that carries it on.
+    open: [bool; 2],
 }
 
 impl Piece {
+    /// Metres past an open end, if `delta` from [`Self::project`] leads there.
+    fn past(&self, t: f32, delta: Vec2) -> Option<f32> {
+        (self.open[0] && t <= 0. || self.open[1] && t >= 1.).then(|| delta.dot(self.ab.normalize_or_zero()).abs())
+    }
+
     /// How far along it a place is, and the way there from it.
     fn project(&self, at: Vec2) -> (f32, Vec2) {
         let from = at - self.a.at;
@@ -210,7 +218,10 @@ pub struct Raster {
 impl Raster {
     pub fn new(lines: &[Vec<Lip>], onward: &[Vec<Lip>]) -> Self {
         let mut pieces = vec![];
-        for (line, given) in lines.iter().map(|l| (l, false)).chain(onward.iter().map(|l| (l, true))) {
+        // Two lines that meet, or both ends of a loop, are no ends.
+        let ends: Vec<Vec2> = lines.iter().chain(onward).filter(|l| l.len() > 1).flat_map(|l| [l[0].at, l[l.len() - 1].at]).collect();
+        let open = |p: Vec2| ends.iter().filter(|q| q.distance_squared(p) < 0.01).count() < 2;
+        for line in lines.iter().chain(onward) {
             let n = line.len();
             if n < 2 { continue; }
             let foot = footing(line);
@@ -221,7 +232,7 @@ impl Raster {
                 let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
                 let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
                 let ab = line[i + 1].at - line[i].at;
-                pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], given });
+                pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], open: [i == 0 && open(line[0].at), i + 2 == n && open(line[n - 1].at)] });
             }
         }
         // Seed the cells along each piece, to sweep the nearest one outwards.
@@ -271,14 +282,23 @@ impl Raster {
             let (t, delta) = p.project(centre(i));
             let mix = |a: f32, b: f32| a + (b - a) * t;
             let land = delta.dot(p.out[0].lerp(p.out[1], t)) > 0.;
-            let confidence = 0.5 + 0.5 * mix(p.a.sure, p.b.sure);
+            // As sure up to its end as what carries it on from there. Half
+            // measures would swing over to the map and back in between.
+            let sure = ((mix(p.a.sure, p.b.sure) - 0.35) / 0.15).clamp(0., 1.);
+            let confidence = 0.5 + 0.5 * sure;
             // Beyond the blend the distance saturates. Keep which side and
             // how sure, but no height or footway reaches that far.
             if d2 >= RADIUS * RADIUS {
                 return [if land { 255 } else { 1 }, (seen * confidence * 255.) as u8, 0, 0];
             }
-            let d = d2.sqrt();
-            let seen = if p.given { seen.max(((RADIUS - d) / (RADIUS - GIVEN)).min(1.)) } else { seen };
+            // Past its end a line goes on straight as it fades. The distance to
+            // the end itself would be land on one side and road on the other.
+            let past = p.past(t, delta);
+            let d = past.map_or_else(|| d2.sqrt(), |_| delta.dot(p.out[0].lerp(p.out[1], t).normalize_or_zero()).abs());
+            let sure = sure * (1. - past.unwrap_or(0.) / GIVEN).max(0.);
+            let confidence = 0.5 + 0.5 * sure;
+            // Nor does it end where the drivable area fades out.
+            let seen = seen.max(sure * ((RADIUS - d) / (RADIUS - GIVEN)).min(1.));
             [
                 rounded_byte(128. + if land { d } else { -d } * (127. / RADIUS)),
                 (seen * confidence * 255.) as u8,
@@ -325,7 +345,9 @@ mod tests {
         let line = vec![lip(0.125, -10., 0.25), lip(0.125, 10., 0.25)];
         let mask = raster(&[line], &[], &known);
         let centre = (SIZE / 2) * SIZE + SIZE / 2;
+        // A sure kerb is one also where the drivable area is not.
         assert_eq!(mask[centre - 15], [247, 128, 32, 127]);
+        assert_eq!(mask[centre - 8][1], 255);
         assert_eq!(mask[centre - 16], [255, 128, 0, 0]);
         assert_eq!(mask[centre + 24], [1, 128, 0, 0]);
 
@@ -362,7 +384,7 @@ mod tests {
         // Heading south the land is on the west.
         let side = |height| vec![(-6..=6).map(|z| lip(4., z as f32, height)).collect::<Vec<_>>()];
         let frame = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
-        let placement = Placement { mask: raster(&[], &[], &[]), banks: banks(side(1.).iter()), frame, opacity: 1. };
+        let placement = Placement { mask: raster(&[], &[], &[]), banks: banks(side(1.).iter()), frame, opacity: 1., carry: Default::default() };
         let mut planted = vec![];
         placement.plant(&mut planted, |_, p| p.y < -3. || p.x.abs() < 1.);
         assert!(planted.is_empty());
@@ -376,7 +398,7 @@ mod tests {
         let from = test_pose(0., 40., 7., std::f64::consts::FRAC_PI_2, false);
         let car = test_pose(0., 43., 3., 0.4, false);
         let frame = super::super::packet_frame(&crate::analysis::pose::relative(Some(&from), Some(&car)));
-        let placement = Placement { mask: raster(&[], &[], &[]), banks: Rc::new([]), frame, opacity: 0.4 };
+        let placement = Placement { mask: raster(&[], &[], &[]), banks: Rc::new([]), frame, opacity: 0.4, carry: Default::default() };
         let [u, v] = placement.rows();
         // The car itself, three metres east and four south of the origin.
         let p = Vec4::new(0., 0., 1., 0.);

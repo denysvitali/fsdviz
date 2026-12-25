@@ -278,13 +278,15 @@ fn metres(cell: i32) -> f64 {
 pub struct Roadside {
     pub origin: PoseSample,
     pub outline: Outline,
+    /// Which way the car faced, in that frame.
+    pub facing: Vec2,
     /// When its scan came in, seconds.
     received: f64,
 }
 
 #[cfg(test)]
 pub(crate) fn test_roadside(origin: PoseSample, outline: Outline) -> Roadside {
-    Roadside { origin, outline, received: 0. }
+    Roadside { origin, outline, facing: Vec2::NEG_Y, received: 0. }
 }
 
 struct Stretch {
@@ -319,6 +321,7 @@ pub struct Memory {
     skipped: bool,
     /// The next one, from the evidence in `sum`: its origin and scan.
     fitting: Option<(Fitting, PoseSample, f64)>,
+    facing: Vec2,
     sum: Option<Evidence>,
     pixels: Vec<u8>,
     covered: Vec<u8>,
@@ -520,6 +523,7 @@ impl Memory {
         sum.unpark(&mut self.covered);
         let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
         let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
+        self.facing = Vec2::new(s.pose.heading.cos() as f32, -s.pose.heading.sin() as f32);
         self.fitting = Some((Fitting::new(sum), origin, s.time));
     }
 
@@ -534,7 +538,7 @@ impl Memory {
             self.states.clear();
             self.more = true;
         }
-        self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), received }));
+        self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), facing: self.facing, received }));
     }
 
     /// The roadside at `time` and the one it replaces, with their weights.
@@ -1138,7 +1142,7 @@ pub(crate) mod tests {
             add_pose(&mut poses, t, 1, (t + 9. * (t - 20.).max(0.)) as f32, 0., 0.);
         }
         let (began, ahead) = (10., |t: f64| further(&poses, t, 16.));
-        let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), received: since - SCAN_CLOSE - LEAD });
+        let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), facing: Vec2::NEG_Y, received: since - SCAN_CLOSE - LEAD });
         let memory = Memory { states: [0., ahead(began)].map(state).into(), ..Default::default() };
         let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref().unwrap().1;
         assert!(ahead(began + EASE) - ahead(began) < 0.03);

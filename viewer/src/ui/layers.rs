@@ -71,6 +71,7 @@ layers! {
     Autopark = "autopark", "Autopark bays", false;
     Grid = "grid", "5 m grid", false;
     Thread = "thread", "Thin FSD path (Thread)", false;
+    Hindsight = "hindsight", "Smooth with later data", false;
 }
 
 use crate::ui::icons;
@@ -90,7 +91,7 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group {
         title: "Display", icon: icons::EYE,
-        scene: &[Thread, VehicleLights, Instruments, Map, Fps],
+        scene: &[Hindsight, Thread, VehicleLights, Instruments, Map, Fps],
         overlays: &[Grid],
     },
     Group {

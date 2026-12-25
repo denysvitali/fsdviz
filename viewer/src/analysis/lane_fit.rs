@@ -627,9 +627,17 @@ fn weld(curves: &mut [Curve]) {
                 curve[at(k)].alpha = curve[at(k)].alpha.max(curve[at(k + 1)].alpha);
             }
             let alpha = curve[at(0)].alpha;
+            let led = added.len();
             let added = added.into_iter().map(|n| Node { alpha, ..n });
             if head { curve.splice(0..0, added.rev()); } else { curve.extend(added); }
             let n = curve.len();
+            // Traces waver where they part. Lay the joint in one sweep.
+            let limits: Vec<f64> = (0..n).map(|k| {
+                let from = if head { k } else { n - 1 - k };
+                if from == 0 { 0.02 } else if from < led + over(5.0) { 0.35 } else { 0.03 }
+            }).collect();
+            let swept = smooth(&curve.iter().map(|n| n.p).collect::<Vec<_>>(), &vec![1.0; n], &limits, STEP);
+            for (node, p) in curve.iter_mut().zip(swept) { node.p = p; }
             for k in 0..n {
                 curve[k].dir = unit(curve[k.saturating_sub(1)].p, curve[(k + 1).min(n - 1)].p);
             }

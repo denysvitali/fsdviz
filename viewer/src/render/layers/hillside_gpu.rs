@@ -275,7 +275,7 @@ impl SceneLayer for Ground {
             let fields = r.hillside.fields;
             self.follow(r, f, &geo, on, now);
             // Paused, show the result and not the way there.
-            let passed = (f.playing || f.live_edge).then_some(passed);
+            let passed = (f.playing || !f.seekable).then_some(passed);
             let another = r.hillside.fields != fields;
             if another { r.lift.write(&r.gpu.queue, &r.hillside.before, &r.hillside.field.lift); }
             if !(another && passed.is_some()) && r.hillside.ease(passed) { r.request_redraw(); }

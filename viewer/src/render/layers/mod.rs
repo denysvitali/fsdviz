@@ -85,6 +85,7 @@ mod diagnostics;
 pub mod barriers;
 pub mod indicators;
 pub mod lettering;
+mod live_lanes;
 pub mod markings;
 pub mod clearance;
 pub mod obstacles;

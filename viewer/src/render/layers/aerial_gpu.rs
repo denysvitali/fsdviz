@@ -178,6 +178,7 @@ struct Uniform {
     wake: [f32; 4],
     pull_in: super::aerial::frontage::PullIn,
     kerbs: [[f32; 4]; 4],
+    carry: [f32; 4],
     markings: [[f32; 4]; 2],
     far_uv: [[f32; 4]; 2],
     segments: [[u32; 4]; 64],
@@ -502,6 +503,7 @@ impl AerialPainter {
         for (i, scan) in r.kerbs.iter().enumerate() {
             let Some(scan) = scan else { continue };
             uniform.kerbs[2 * i..2 * i + 2].copy_from_slice(&scan.rows());
+            for (sum, v) in uniform.carry.iter_mut().zip(scan.carry.0.as_flattened()) { *sum += scan.opacity * v; }
             if self.uploaded[i].as_ref().is_some_and(|m| Rc::ptr_eq(m, &scan.mask)) { continue; }
             self.kit.write_part(&self.kerbs, i as u32, bytemuck::cast_slice(&scan.mask));
             self.uploaded[i] = Some(scan.mask.clone());

@@ -1,5 +1,6 @@
 // Keep local capture bindings separate from the site and dashboard.
 import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
 
 const capture = process.argv.includes("--capture");
 const out = capture ? "viewer/target/capture" : "viewer/pkg";
@@ -13,6 +14,9 @@ const build = execFileSync("cargo", [
 const wasm = build.trim().split("\n").map((line) => JSON.parse(line))
   .find((m) => m.reason === "compiler-artifact" && m.target.name === "fsd_viewer")?.filenames.find((f) => f.endsWith(".wasm"));
 if (!wasm) throw Error("Cargo produced no viewer WebAssembly");
+// Captures can run side by side, so leave up-to-date bindings alone.
+const made = (file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+if (capture && made(`${out}/fsd_viewer_bg.wasm`) > made(wasm)) process.exit();
 // Without --omit-default-module-path Vite would emit the module twice.
 run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", out, wasm);
 if (!capture) run("wasm-opt", "-O3", "--all-features", `${out}/fsd_viewer_bg.wasm`, "-o", `${out}/fsd_viewer_bg.wasm`);

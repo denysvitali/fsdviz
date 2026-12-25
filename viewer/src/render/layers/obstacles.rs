@@ -290,6 +290,7 @@ mod gpu {
             if f.layers.has(Toggle::Obstacles) {
                 // Held on the ground after the last report, except in Signals only.
                 let now = f.pose.as_ref().filter(|_| !f.layers.has(Toggle::SignalsOnly));
+                self.held.hindsight = !f.live_edge;
                 for (item, presence) in self.held.at(&f.log.landmarks, f.poses, f.time, now).into_iter().take(MAX_OBSTACLES) {
                     let Some(p) = road_obstacles(&[item]).pop() else { continue };
                     let variant = usize::from(p.id) % variants(p.kind);

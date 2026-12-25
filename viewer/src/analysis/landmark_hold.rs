@@ -208,7 +208,7 @@ fn project(p: &Landmark, r: &Relative, angle: f64) -> Landmark {
 /// Gives upright objects the class they had most of the time under their
 /// ID, close reports counting more. A cone is often a post until it is 10
 /// or 20 m away. A replay knows better from the start.
-fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
+fn settle_classes(stream: &Lists<Landmark>, latest: usize, hindsight: bool, seen: &mut [Seen]) {
     struct Votes { id: u16, seen: usize, last: f64, weight: [f64; UPRIGHT.len()] }
     let mut votes: Vec<Votes> = seen.iter().enumerate()
         .filter(|(_, s)| s.item.id != 0 && UPRIGHT.contains(&s.item.kind))
@@ -245,7 +245,7 @@ fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
         }
     };
     count(&mut (0..=latest).rev(), -1.);
-    count(&mut (latest + 1..stream.len()), 1.);
+    if hindsight { count(&mut (latest + 1..stream.len()), 1.); }
     for v in votes {
         let (class, weight) = v.weight.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         if weight > 0. { seen[v.seen].item.kind = UPRIGHT[class]; }
@@ -264,6 +264,8 @@ fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
 /// unless it was there from the first report on or since a gap.
 pub struct Held {
     keep: fn(u8) -> bool,
+    /// Whether reports after the playhead may tell what class a thing is.
+    pub hindsight: bool,
     /// The packets and poses that `found` came from.
     key: Option<Key>,
     found: Vec<Pinned>,
@@ -277,6 +279,7 @@ struct Key {
     packets: usize,
     pose: f64,
     poses: usize,
+    hindsight: bool,
 }
 
 struct Pinned {
@@ -290,7 +293,7 @@ struct Pinned {
 
 impl Held {
     pub fn new(keep: fn(u8) -> bool) -> Self {
-        Self { keep, key: None, found: vec![] }
+        Self { keep, hindsight: true, key: None, found: vec![] }
     }
 
     /// Everything on the ground at `time`, in the car frame of `now`.
@@ -306,10 +309,10 @@ impl Held {
         let (Some(now), Some(ni), Some(i)) = (now, route_index(route, time), route_index(route, t)) else {
             return stream.items(latest).iter().filter(|it| (self.keep)(it.kind)).map(|&it| (it, 1.)).collect();
         };
-        let key = Key { first: stream.time(0), latest: t, packets: stream.len(), pose: route[0].time(), poses: i };
+        let key = Key { first: stream.time(0), latest: t, packets: stream.len(), pose: route[0].time(), poses: i, hindsight: self.hindsight };
         if self.key != Some(key) {
             self.key = Some(key);
-            self.found = find(stream, latest, &route[..=i], self.keep);
+            self.found = find(stream, latest, &route[..=i], self.keep, self.hindsight);
         }
         let cut = route[i + 1..=ni].iter().any(|p| p.gap());
         self.found.iter().filter_map(|f| {
@@ -328,7 +331,7 @@ impl Held {
 }
 
 /// `route` ends at the latest packet.
-fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(u8) -> bool) -> Vec<Pinned> {
+fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(u8) -> bool, hindsight: bool) -> Vec<Pinned> {
     let time = stream.time(latest);
     let mut latest_items: Vec<Landmark> = stream.items(latest).iter().filter(|it| keep(it.kind)).copied().collect();
     // For a moment a packet lists paint both where it was thought to be and
@@ -395,7 +398,7 @@ fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(
     while k > 0 && !route[k].gap() && route[k].time() >= time - HOLD { k -= 1; }
     let start = stream.time(0).max(route[k].time()) + 2. * STEP;
     let mut seen = found.seen;
-    settle_classes(stream, latest, &mut seen);
+    settle_classes(stream, latest, hindsight, &mut seen);
     seen.into_iter().filter(|s| s.fresh || s.confirmed).map(|s| Pinned {
         item: Landmark { kind: s.item.kind, ..s.report.0 },
         from: (!s.fresh).then_some(s.report.1),

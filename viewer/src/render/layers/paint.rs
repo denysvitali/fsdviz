@@ -11,14 +11,18 @@
 //! a line stays continuous where two registrations disagree. Geometry
 //! stays in the scan's frame; `place` registers it.
 //!
-//! Replay's map view draws fitted curves instead of the raw trace
-//! (`LanePaint`): several scans pooled, smoothed, with steady dashes.
+//! At the live edge the front slot alone draws the lines of several scans,
+//! pooled and smoothed ([`Pooled`]), each new fit easing over from the last.
+//! A recording's laid road is made of such fits too.
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::laid::{self, Laid};
+use super::live_lanes::Fit;
+use crate::analysis::lane_fit;
+use crate::analysis::lane_strokes::{paint, Setting};
 use crate::analysis::crossings::{Crossings, Stripe};
 use crate::analysis::parking::{marks::Mark, tracer::Trace};
 use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
-use crate::analysis::line_class::{Votes, SPAN};
+use crate::analysis::line_class::{ShortDashes, Votes, SPAN};
 use crate::analysis::pose::{interpolate, relative, PoseSample, Relative};
 use crate::analysis::road_paint::PaintRules;
 use crate::analysis::route::LocalPose;
@@ -331,6 +335,34 @@ pub struct PaintSource<'a> {
     pub scratch: &'a mut Vec<u8>,
     /// The scan the front slot draws, for the rear slot to join at the seam.
     pub seam: Option<&'a Key>,
+    /// Lines pooled from several scans to draw instead of the packet's own.
+    pub fitted: Option<Pooled<'a>>,
+}
+
+/// Lines from `live_lanes`, eased over from the fit before.
+#[derive(Clone, Copy)]
+pub struct Pooled<'a> {
+    pub fit: &'a Fit,
+    pub before: Option<&'a Fit>,
+    /// The lines seen in short dashes lately.
+    pub dashes: &'a [ShortDashes],
+}
+
+impl Pooled<'_> {
+    fn strokes(&self, rules: PaintRules, motorway: bool, area: Option<&[u8]>) -> Vec<Stroke> {
+        let Fit { curves, origin, .. } = self.fit;
+        let whole: Vec<_> = curves.curves.iter().collect();
+        let area = area.filter(|_| rules.yellow_cycle_lanes && !motorway);
+        let mut out = paint(&curves.curves, &Setting { rules, motorway, meters: origin.meters, area, dashes: self.dashes, bicycles: &[], whole: &whole });
+        let Some(before) = self.before else { return out };
+        for s in &mut out {
+            let ends = [(s.a, s.normals[0]), (s.b, s.normals[1])].map(|(p, n)| self.fit.shift(before, p, n));
+            // The weight goes up to a half (vs_paint).
+            s.shift = ends.map(|d| 2. * d.unwrap_or_default());
+            s.fade = [f64::from(u8::from(ends == [None; 2])); 2];
+        }
+        out
+    }
 }
 
 /// A laid road among the vertices. Each band keeps a room there, so driving
@@ -362,6 +394,8 @@ pub struct PaintSlot {
     drawn: Option<[Option<u32>; 4]>,
     /// The version of the remembered paint drawn, and its colours.
     remembered: Option<(u64, Vec<usize>, PaintRules)>,
+    /// It holds lines pooled from several scans ([`Pooled`]).
+    pub fitted: bool,
     /// The version of the laid road drawn instead.
     laid: Option<LaidPaint>,
     /// Centre lines in the slot's coordinates for merging the parking scan.
@@ -382,6 +416,7 @@ impl PaintSlot {
             vertices: Dynamic::new("paint", PAINT_CAP),
             drawn: None,
             remembered: None,
+            fitted: false,
             laid: None,
             lines: vec![],
             revision: 0,
@@ -395,12 +430,16 @@ impl PaintSlot {
 
     fn forget_laid(&mut self) {
         self.laid = None;
+        self.fitted = false;
         self.lines.clear();
         self.revision += 1;
     }
 
     pub fn reset_history(&mut self) {
+        // Pooled lines stay on the ground until there are new ones.
+        let fitted = self.fitted;
         self.forget_laid();
+        self.fitted = fitted;
         self.drawn = None;
         self.lane_packet = None;
         self.point_packet = None;
@@ -452,15 +491,17 @@ impl PaintSlot {
     ) -> bool {
         let seam_key = src.seam.filter(|_| origin.is_some() && points.is_some());
         let signature = [points, key.map(|k| k.id), other.map(|k| k.id), seam_key.map(|k| k.id)];
-        if self.drawn == Some(signature) {
+        if self.drawn == Some(signature) && src.fitted.is_none() && !self.fitted {
             return false;
         }
         self.forget_laid();
+        self.fitted = src.fitted.is_some();
         self.lane_packet = None;
         self.point_packet = None;
         self.drawn = Some(signature);
-        let PaintSource { log, tl, averages, crossings, rules, scratch, confirm, .. } = src;
+        let PaintSource { log, tl, averages, crossings, rules, scratch, confirm, fitted, .. } = src;
         let key_scan = key.map(|k| *tl.scan(k));
+        let scan_of = fitted.and_then(|p| Some(*tl.scan(p.fit.key.as_ref()?)));
         // The lane toggle must not change the inferred crosswalk geometry.
         let boundaries = points.or(key_scan.and_then(|s| s.points));
         let other_points = other.and_then(|k| tl.scan(k).points);
@@ -470,7 +511,9 @@ impl PaintSlot {
             Some(*p) == boundaries || Some(*p) == other_points || Some(*p) == seam_points
                 || recent.is_some_and(|t| log.points.packets.time(*p as usize) >= t)
         });
-        let lines = boundaries.map_or_else(|| Rc::new(vec![]), |p| if kit.live { self.settled(log, p) } else { self.trace(log, p) });
+        let lines = if let Some(p) = &fitted {
+            Rc::new(p.fit.curves.curves.iter().flat_map(|c| lane_fit::lines(c).zip(c).filter(|(_, n)| n.alpha > 0.5).map(|(l, _)| l)).collect())
+        } else { boundaries.map_or_else(|| Rc::new(vec![]), |p| if kit.live { self.settled(log, p) } else { self.trace(log, p) }) };
         scratch.resize(COUNT, 0);
         let mut out: Vec<PaintVertex> = vec![];
         let mut bars = vec![];
@@ -480,7 +523,7 @@ impl PaintSlot {
         let time = key.map(|k| k.time).or_else(|| origin.map(|p| p.time));
         let motorway = rules.yellow_cycle_lanes && time.and_then(|t| log.speed.sample(t)).is_some_and(|&v| v >= 70.0);
         let mut cycle = None;
-        if let (true, Some(scan), Some(_)) = (!confirm && rules.yellow_cycle_lanes && !motorway, key_scan, points) {
+        if let (true, Some(scan), Some(_)) = (fitted.is_none() && !confirm && rules.yellow_cycle_lanes && !motorway, key_scan, points) {
             let raster = log.raster.value(scan.raster as usize);
             let registered = own || (origin.is_some() && scan.pose.is_some());
             if raster.area.is_some() && registered && unpack_channel(log, scan.raster as usize, ScanChannel::Area, scratch) == Ok(true) {
@@ -515,7 +558,12 @@ impl PaintSlot {
         });
         if points.is_some() {
             let meters = origin.map_or(0.0, |o| o.meters);
-            let mut strokes = strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live);
+            let mut strokes = if let Some(p) = fitted {
+                let area = scan_of.is_some_and(|s| unpack_channel(log, s.raster as usize, ScanChannel::Area, scratch) == Ok(true));
+                p.strokes(rules, motorway, area.then_some(&scratch[..]))
+            } else {
+                strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live)
+            };
             if own { strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b))); }
             let joins = joint.as_ref().map_or_else(|| vec![[None; 2]; strokes.len()], |j| seams(&strokes, j));
             for (s, join) in strokes.iter().zip(joins) {
