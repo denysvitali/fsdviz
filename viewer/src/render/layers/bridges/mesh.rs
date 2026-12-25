@@ -263,7 +263,8 @@ fn column(b: &mut Builder, at: Vec2, top: f32) {
     }
 }
 
-/// The ground under a deck, out to where its shade ends.
+/// The ground under a deck, out to where its shade ends. Two that overlapped
+/// would leave a dark line.
 pub fn shade(b: &mut Builder, [s, t]: [&Station; 2]) {
     if s.solid || s.top < 2. { return; }
     let side = s.side.extend(0.);
@@ -271,7 +272,7 @@ pub fn shade(b: &mut Builder, [s, t]: [&Station; 2]) {
         let out = if k == 0 { -1. } else { 1. };
         let corner = |s: &Station, far: bool| -> Corner {
             let half = if s.meets[k] { OPEN } else { s.half[k] };
-            let x = if !far { 0. } else if s.meets[k] { s.half[k] } else { s.half[k] + SHADE };
+            let x = if !far { 0. } else if s.meets[k] { s.half[k] - s.laps[k] } else { s.half[k] + SHADE };
             let at = s.at + s.side * (out * x);
             (at.extend(0.055), [s.along, out * x], [half, s.top])
         };

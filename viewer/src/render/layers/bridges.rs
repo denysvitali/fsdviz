@@ -120,6 +120,8 @@ pub struct Station {
     /// ends halfway to it, without an edge.
     pub half: [f32; 2],
     pub meets: [bool; 2],
+    /// How far a side that `meets` another lies over it.
+    pub laps: [f32; 2],
     /// Height of the surface.
     pub top: f32,
     /// Between retaining walls from here to the next station.

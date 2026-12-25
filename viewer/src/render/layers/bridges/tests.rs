@@ -231,6 +231,25 @@ fn neighbours_share_a_structure_and_footways_stay_on_it() {
 }
 
 #[test]
+fn neighbours_share_the_shade_without_a_line_between_them() {
+    // They touch, or are a slit apart.
+    for apart in [9., 9.6] {
+        let works = plan(&[way(&[[-60., 0.], [60., 0.]], 5.), way(&[[-60., apart], [60., apart]], 4.)], &[road(&NORTH)], &[]);
+        assert_eq!(works.decks.len(), 2);
+        let mesh = works.mesh();
+        // Between their middles, halfway along: where each shade ends.
+        let ends = |y: f32| {
+            let all = mesh.indices[..mesh.shade as usize].iter().map(|&i| Vec2::new(mesh.vertices[i as usize].position[0], mesh.vertices[i as usize].position[1]));
+            all.filter(|p| p.x.abs() < 40. && p.y > 0.5 && p.y < apart - 0.5).map(|p| (p.y - y).abs()).fold(0., f32::max)
+        };
+        assert!(ends(apart * 5. / 9.) < 0.01, "{}", ends(apart * 5. / 9.));
+        let half = |k: usize, side: usize| { let d = &works.decks[k]; d.stations[d.mapped.start + 3].half[side] };
+        let (a, b) = if works.decks[0].half == 5. { (0, 1) } else { (1, 0) };
+        assert!(half(a, 0) + half(b, 1) > apart, "the structure closes over it");
+    }
+}
+
+#[test]
 fn a_slip_road_merges_without_a_notch_in_the_edge() {
     let main = way(&[[0., -80.], [0., 80.]], 6.);
     let slip = way(&[[-30., -80.], [-14., -40.], [0., 10.]], 3.6);

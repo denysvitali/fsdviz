@@ -301,7 +301,7 @@ pub fn stations(line: &[Vec2], half: f32, top: f32) -> Vec<Station> {
         let (a, b) = (line[i.saturating_sub(1)], line[(i + 1).min(line.len() - 1)]);
         if i > 0 { along += line[i - 1].distance(line[i]); }
         let dir = (b - a).normalize_or(Vec2::Y);
-        Station { at: line[i], side: -dir.perp(), along, half: [half; 2], meets: [false; 2], top, solid: false }
+        Station { at: line[i], side: -dir.perp(), along, half: [half; 2], meets: [false; 2], laps: [0.; 2], top, solid: false }
     }).collect()
 }
 
@@ -350,13 +350,16 @@ pub fn meet(decks: &mut [Deck]) {
                 let both = deck.half + half;
                 let wider = deck.half > *half || deck.half == *half && i < j;
                 if across > MERGING * both {
-                    s.half[k] = s.half[k].min(across * deck.half / both + SEAM);
+                    let edge = across * deck.half / both + SEAM;
+                    // A slit between them closes, too.
+                    if edge < s.half[k] || !s.meets[k] { (s.half[k], s.laps[k]) = (edge, SEAM); }
                     s.meets[k] = true;
                 } else if wider {
                     // Its edge is the other's, until that is all inside.
                     s.meets[k] |= across + half > deck.half;
                 } else {
-                    s.half[k] = s.half[k].min((across - half).max(0.) + 5. * SEAM);
+                    let edge = (across - half).max(0.);
+                    if edge + 5. * SEAM < s.half[k] { (s.half[k], s.laps[k]) = (edge + 5. * SEAM, 5. * SEAM); }
                     s.meets[k] = true;
                     s.meets[1 - k] |= across + deck.half <= *half;
                 }
