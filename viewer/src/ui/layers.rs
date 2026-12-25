@@ -207,7 +207,7 @@ impl Light {
 
 impl Layers {
     pub fn replay() -> Self {
-        Self { light: Light::Recorded, ..Self::default().show(DisplayMode::Map).with(Fps, true) }
+        Self { light: Light::Recorded, ..Self::default().show(DisplayMode::Map).with(Fps, true).with(Hills, true) }
     }
 
     pub fn light(self) -> Light {
@@ -406,6 +406,8 @@ mod tests {
         assert!(thin.has(Thread) && thin.has(Route));
         assert_eq!(thin.toggle(Route).toggle(Route), thin);
         assert!(d.has(TurnArrows) && !d.has(Fps));
+        // Only a replay asks for terrain.
+        assert!(!d.has(Hills) && Layers::replay().has(Hills));
         // Real scenery is on unless turned off; Signals only hides it.
         assert!(d.has(RealBuildings) && d.has(Aerial));
         assert!(!d.toggle(SignalsOnly).has(RealBuildings) && !d.toggle(SignalsOnly).has(Aerial));
