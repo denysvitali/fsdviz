@@ -475,8 +475,8 @@ pub struct Road {
     seen: Option<([f32; 4], bool)>,
     barriers: Barriers,
     rules: PaintRules,
-    /// A recording's road, and whether some of it is still to come.
-    laid: (Laid, bool),
+    /// The recording's road, built in bands around the current pose.
+    laid: Laid,
     /// The last frame put off laying the road for a new section.
     waited: bool,
     analysis: Option<Analysis>,
@@ -968,14 +968,6 @@ impl SceneLayer for Road {
             crate::analysis::road_paint::at_time(&f.log.route, f.time)
         };
         self.pose = f.pose.filter(|p| p.heading.is_finite());
-        // A paused seek still lays the rest of the road.
-        if mapped && self.laid.1 {
-            self.inputs = None;
-        }
-        // Finish what playback spread over frames once it pauses.
-        if analysis.refining {
-            self.inputs = None;
-        }
         let has = |t: Toggle| f.layers.has(t);
         let raw = f.layers.raw_raster();
         let image = f.log.raster.sample(f.time).is_some();
@@ -989,7 +981,6 @@ impl SceneLayer for Road {
         };
         let mut changed = false;
         if self.inputs != Some(inputs) {
-            self.inputs = Some(inputs);
             let pose = f.pose;
             // The map draws the laid road, and nothing shows the scan itself.
             self.unseen = covered && self.seen.is_some_and(|(_, laid)| laid);
@@ -1014,6 +1005,7 @@ impl SceneLayer for Road {
             let estimate = section.filter(|_| has(Toggle::Contours));
             analysis.estimate = estimate.map(|s| (s.revision, env.landscape));
             self.shown = (pair.is_some() || analysis.estimate.is_some()) && has(Toggle::Contours);
+            let mut laying = false;
             let laid = pose.filter(|_| mapped && !f.live_edge && !raw && (pair.is_some() || analysis.estimate.is_some_and(|(_, landscape)| !landscape)) && !has(Toggle::Boundaries)).filter(|pose| {
                 // At a paused seek, don't make the street wait for a GPU
                 // frame between each pair of CPU steps. Distant widths
@@ -1026,11 +1018,11 @@ impl SceneLayer for Road {
                     version: r.street_map.known << 32 | solved, by_hand: crate::scenery::nudge(), zebras: &zebras, streets: &streets,
                     known: r.street_map.town.version << 32 | solved, sides: &sides, guess: !r.street_map.town.coming,
                 };
-                let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
+                let mut state = self.laid.step(f.log, pose, self.rules, !busy || !f.playing, &map);
                 while state == Some(true) && r.turn.more(crate::render::now_ms()) {
-                    state = self.laid.0.step(f.log, pose, self.rules, true, &map);
+                    state = self.laid.step(f.log, pose, self.rules, true, &map);
                 }
-                self.laid.1 = state == Some(true);
+                laying = state == Some(true);
                 state.is_some()
             });
             // Lanes guessed while manoeuvring would reshape the street.
@@ -1062,18 +1054,21 @@ impl SceneLayer for Road {
                     self.seen = Some((paved.adopt(&kit, &analysis.surface, route), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    let idle = !self.laid.1 && !busy;
-                    let done = paved.lay(&kit, &self.laid.0, &pose, || idle && r.turn.more(crate::render::now_ms()));
-                    self.laid.1 |= done.is_some_and(|(_, left)| left);
+                    let idle = !laying && !busy;
+                    let done = paved.lay(&kit, &self.laid, &pose, || idle && r.turn.more(crate::render::now_ms()));
+                    laying |= done.is_some_and(|(_, left)| left);
                     self.seen = done.map(|(placement, _)| (placement, true));
                 }
-                if self.laid.1 { r.turn.take(); }
+                if laying { r.turn.take(); }
             }
+            // Cache only a finished road. A seek into a gap skips both
+            // laying steps, so it must forget work at the old playhead.
+            self.inputs = (!laying && !analysis.refining).then_some(inputs);
             // Keep the Live/Fast pass budget fixed. In Full, a faint
             // tyre texture follows observed lane centres only.
             p.wear.visible = (env.landscape || (!fast && analysis.estimate.is_some())) && !has(Toggle::Boundaries);
             changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
-            let drawn = laid.is_some_and(|pose| Self::lay(&self.laid.0, &kit, &mut p, f, &pose, self.rules, &mut changed));
+            let drawn = laid.is_some_and(|pose| Self::lay(&self.laid, &kit, &mut p, f, &pose, self.rules, &mut changed));
             if !drawn {
                 changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
             }
