@@ -10,5 +10,7 @@ mod protobuf;
 pub mod render;
 pub mod scenery;
 pub mod ui;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod wasm_math;
 #[cfg(target_arch = "wasm32")]
 mod web;
