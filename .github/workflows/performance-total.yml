@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# Only the latest main is of interest.
+concurrency:
+  group: performance-total
+  cancel-in-progress: true
+
 jobs:
   total:
     uses: ./.github/workflows/performance.yml
