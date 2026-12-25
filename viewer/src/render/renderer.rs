@@ -7,7 +7,7 @@ use crate::render::gpu::{Gpu, OnDemand, DEPTH};
 use crate::render::light::Lighting;
 use crate::render::material::{Alpha, Lamp, Role};
 use crate::render::model::{vertex_layouts, Bound, GpuModel, Resources, Uploader};
-use crate::render::quality::{Budget, FrameBudget, LiveDetail, LiveLighting, Quality, SceneryDetail};
+use crate::render::quality::{Budget, FrameBudget, LiveDetail, LiveLighting, Quality, SceneryDetail, BROWSER_DETAIL};
 use crate::render::touch::Settle;
 use crate::render::trace;
 use crate::render::turn::Turn;
@@ -94,6 +94,7 @@ pub struct Target {
 enum Kind {
     Opaque { double: bool },
     Painted { double: bool },
+    Recorded { double: bool },
     Matte { double: bool },
     Shell,
     Sign,
@@ -109,7 +110,7 @@ enum Kind {
 }
 
 /// How a material is drawn. `fast` is the live look's cheap shading.
-fn kind_of(p: &crate::render::material::MaterialParams, fast: bool) -> Kind {
+fn kind_of(p: &crate::render::material::MaterialParams, fast: bool, recorded: bool) -> Kind {
     let double = p.double_sided;
     if p.alpha == Alpha::Opaque {
         if p.lamp.surface == Lamp::SIGN {
@@ -119,7 +120,7 @@ fn kind_of(p: &crate::render::material::MaterialParams, fast: bool) -> Kind {
         } else if fast && p.lamp.surface == 0 && (p.unlit || (p.roughness >= 0.35 && p.clearcoat == 0. && p.orm_texture.is_none())) {
             Kind::Matte { double }
         } else if !p.unlit && matches!(p.lamp.surface, 0 | Lamp::SHELL) {
-            Kind::Painted { double }
+            if recorded { Kind::Recorded { double } } else { Kind::Painted { double } }
         } else {
             Kind::Opaque { double }
         }
@@ -137,6 +138,7 @@ type Pipeline = OnDemand<wgpu::RenderPipeline>;
 struct Pipelines {
     opaque: [Pipeline; 2],
     painted: [Pipeline; 2],
+    recorded: Option<[Pipeline; 2]>,
     matte: [Pipeline; 2],
     blend: [Pipeline; 2],
     decal: Pipeline,
@@ -167,7 +169,7 @@ impl Pipelines {
         let premultiplied = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         move |kind: Kind| {
             let (double, blend) = match kind {
-                Kind::Opaque { double } | Kind::Painted { double } | Kind::Matte { double } => (double, None),
+                Kind::Opaque { double } | Kind::Painted { double } | Kind::Recorded { double } | Kind::Matte { double } => (double, None),
                 Kind::Shell | Kind::Sign | Kind::Mirror => (false, None),
                 Kind::Blend { double } => (double, Some(premultiplied)),
                 Kind::Decal | Kind::Footprint | Kind::Ghost { .. } => (true, Some(premultiplied)),
@@ -202,6 +204,7 @@ impl Pipelines {
                         (true, Kind::Blend { .. }) => "fs_body_glass",
                         (true, _) => "fs_body",
                         (false, Kind::Painted { .. }) => "fs_painted",
+                        (false, Kind::Recorded { .. }) => "fs_recorded",
                         (false, Kind::Mirror) => "fs_mirror",
                         (false, Kind::Decal) => "fs_decal",
                         (false, Kind::Shell) => "fs_shell",
@@ -355,6 +358,7 @@ impl Pipelines {
             resolve: flat("resolve", "vs_sky", "fs_resolve",
                 Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), &studio_layout, true),
             painted: sides(|double| Kind::Painted { double }),
+            recorded: BROWSER_DETAIL.then(|| sides(|double| Kind::Recorded { double })),
             opaque: sides(|double| Kind::Opaque { double }),
             matte: sides(|double| Kind::Matte { double }),
             blend: sides(|double| Kind::Blend { double }),
@@ -374,14 +378,15 @@ impl Pipelines {
 
     /// Compiles what these materials are drawn with. The first copy that
     /// fades comes up mid-drive.
-    fn prepare<'a>(&self, materials: impl Iterator<Item = &'a crate::render::material::MaterialParams>, fast: bool) {
-        for p in materials { let _: &wgpu::RenderPipeline = self.get(kind_of(p, fast)); }
+    fn prepare<'a>(&self, materials: impl Iterator<Item = &'a crate::render::material::MaterialParams>, fast: bool, recorded: bool) {
+        for p in materials { let _: &wgpu::RenderPipeline = self.get(kind_of(p, fast, recorded)); }
         for ghost in self.ghost.iter().flatten() { let _: &wgpu::RenderPipeline = ghost; }
     }
 
     fn get(&self, kind: Kind) -> &wgpu::RenderPipeline {
         match kind {
             Kind::Painted { double } => &self.painted[usize::from(double)],
+            Kind::Recorded { double } => &self.recorded.as_ref().expect("recorded light")[usize::from(double)],
             Kind::Opaque { double } => &self.opaque[usize::from(double)],
             Kind::Matte { double } => &self.matte[usize::from(double)],
             Kind::Blend { double } => &self.blend[usize::from(double)],
@@ -900,7 +905,13 @@ impl Renderer {
     /// Compiles what a model needs as it arrives, not when it first shows.
     fn prepare_pipelines(&self, model: &GpuModel) {
         let fast = self.live.is_some() && self.quality == Quality::Fast;
-        self.pipelines.prepare(model.materials.iter().map(|m| &m.params), fast);
+        self.pipelines.prepare(model.materials.iter().map(|m| &m.params), fast, self.recorded_light());
+    }
+
+    // Match recorded_light() in scene.wgsl. Park uses the studio even
+    // when the drive has a time of day.
+    fn recorded_light(&self) -> bool {
+        BROWSER_DETAIL && self.recorded.is_some() && self.parked.is_none()
     }
 
     pub fn replace_model(&mut self, id: ModelId, mut model: GpuModel) {
@@ -1397,6 +1408,7 @@ impl Renderer {
     ) {
         let targets = self.targets.as_ref().expect("targets created");
         let parked = self.parked.is_some();
+        let recorded = self.recorded_light();
         let (color, resolve) = match &targets.msaa {
             Some(msaa) => (msaa, Some(output)),
             None => (output, None),
@@ -1446,7 +1458,7 @@ impl Renderer {
                 if super::wheels::fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {
                     continue;
                 }
-                let kind = kind_of(p, fast);
+                let kind = kind_of(p, fast, recorded);
                 if p.alpha == Alpha::Opaque {
                     use_pipeline(&mut pass, &mut current, kind);
                     for copies in m.solid() {

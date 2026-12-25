@@ -845,7 +845,10 @@ fn shade_model(in: VertexOut, front: bool) -> vec4f {
     if (material.lamp.surface != 0u && material.lamp.surface != 4u) {
         lamp = lamp_light(in.local, paint.texel, in.lamps, lamp_pixel);
     }
-    return lit_model(in, front, paint, lamp, footprint);
+    if (recorded_light()) {
+        return recorded_model(in, front, paint, lamp, footprint);
+    }
+    return display_model(in, front, paint, lamp);
 }
 
 // How far the normal turns within a pixel, as roughness (Tokuyoshi and
@@ -976,10 +979,7 @@ fn veiled(world: vec3f, lit: vec3f, alpha: f32) -> vec4f {
     return vec4f(finish(seen / max(alpha, 1e-3)) * alpha, alpha);
 }
 
-fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, footprint: vec2f) -> vec4f {
-    if (recorded_light()) {
-        return recorded_model(in, front, paint, lamp, footprint);
-    }
+fn display_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4f {
     let base = paint.base;
     let mask = paint.mask;
     let orm = paint.orm;
@@ -1021,7 +1021,8 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, footpri
     let fill = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     // The sky dome lights diffuse surfaces too (three.js's environment probe).
     let sky_light = sky_average() * frame.sky.w / PI;
-    let ambient = diffuse_color * (fill + sky_light * PI * 0.7 + headlights(in.world, n)) * ao;
+    // The headlight and street fields are populated only for recorded light.
+    let ambient = diffuse_color * (fill + sky_light * PI * 0.7) * ao;
 
     let r = reflect(-v, n);
     let env = material.pbr.w * frame.sky.w;
@@ -1088,11 +1089,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 }
 
 // Ordinary opaque parts and textured traffic shells share the same PBR
-// shading. Keep the detailed lamp optics and procedural masonry out of
-// this pipeline, even on drivers that cannot optimise uniform branches.
+// shading. Pick the lighting once for the frame so a fragment never runs
+// two reflection models, two shadow filters or the masonry shader.
 @fragment
 fn fs_painted(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let colour = lit_model(in, front, model_paint(in), vec4f(0.), model_footprint(in));
+    let colour = display_model(in, front, model_paint(in), vec4f(0.));
+    return colour * presence(in.tint);
+}
+
+@fragment
+fn fs_recorded(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let colour = recorded_model(in, front, model_paint(in), vec4f(0.), model_footprint(in));
     return colour * presence(in.tint);
 }
 
