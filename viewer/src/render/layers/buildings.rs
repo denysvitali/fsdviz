@@ -465,7 +465,7 @@ impl RealBuildings {
 
     fn survey(&self, geo: GeoFrame, f: &Frame, mapped: bool, single_lane: bool) -> street::Survey {
         let raw = geo.corrected(0., 0., 0.);
-        let mut survey = street::Survey::on(f.log.map_edge(f.time), &raw);
+        let mut survey = street::Survey::on(f.log.map_road(f.time), &raw);
         for t in &self.tiles {
             if let Data::Planned(plan) = &t.data {
                 let lines = plan.streets.iter().filter(|l| mapped || l.in_town(single_lane));

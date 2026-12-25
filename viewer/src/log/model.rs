@@ -287,6 +287,12 @@ impl<T> Held<T> {
     pub fn iter(&self) -> impl Iterator<Item = (f64, &T)> + '_ {
         self.0.iter()
     }
+    /// The values reported from `from` to `to`.
+    pub(super) fn within(&self, from: f64, to: f64) -> impl Iterator<Item = (f64, &T)> + '_ {
+        let end = self.0.index_at(to).map_or(0, |i| i + 1);
+        let start = (0..end).rev().take_while(|&i| self.0.time(i) >= from).last().unwrap_or(end);
+        (start..end).map(|i| (self.0.time(i), self.0.value(i)))
+    }
     pub(crate) fn push(&mut self, time: f64, value: T) {
         self.0.push(time, value);
     }
@@ -934,7 +940,7 @@ pub struct VolumeHead {
 }
 
 /// Radians.
-#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq)]
+#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, Default, PartialEq)]
 pub struct LatLon {
     pub lat: f64,
     pub lon: f64,

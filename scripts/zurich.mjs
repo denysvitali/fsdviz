@@ -383,8 +383,9 @@ drive.forEach(({ t, s, v, a }, i) => {
   if (abs(turn) > 0.75) vehicle[4] = u8(turn > 0 ? 1 : 2);
   send(t, 1, vehicle);
   const position = [LAT + me[1] / RADIUS, LON + me[0] / (RADIUS * cos(LAT))];
-  // As often as the car's own computer asks.
-  if (i % (2 * HZ) === 0) ask(t + 0.001, "/tm_server/probable_path", position.map((v) => v / RAD));
+  // As often as the car's own computer asks: once for the region, then
+  // every second for the road it is on.
+  if (i === 0) for (const query of ["", "?type=main"]) ask(t + 0.001, `/tm_server/trace_attributes${query}`, position.map((v) => v / RAD));
   if (i % HZ === 0) ask(t + 0.002, "/tm_server/getMapMatchResultProto", position.map((v) => v / RAD));
   if (i % 2) return;
   const ours = others.filter((o) => o.pose(t)).map((o) => ({ ...o, p: o.pose(t) })).filter(({ p }) => { const [x, y] = local(me, p); return x > -45 && x < 140 && abs(y) < 45; });

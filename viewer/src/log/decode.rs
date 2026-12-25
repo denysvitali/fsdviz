@@ -392,7 +392,7 @@ impl LogBuilder {
         for i in old.gears.len().saturating_sub(3)..old.gears.len() {
             self.log.gears.push(old.gears.time(i), *old.gears.value(i));
         }
-        if let Some((time, &m)) = old.matches.last() {
+        for (time, &m) in old.recent_matches(old.duration) {
             self.log.matches.push(time, m);
         }
         self.log.map_edges = old.carried_edges();
@@ -428,6 +428,7 @@ impl LogBuilder {
         if self.log.channels.is_empty() {
             return Err(if self.log.warning.is_empty() { "No UISV messages".into() } else { self.log.warning });
         }
+        self.log.drop_unmatched_edges();
         self.log.shrink();
         Ok(self.log)
     }

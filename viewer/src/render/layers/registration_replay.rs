@@ -57,7 +57,7 @@ fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
 
 fn street(log: &Log, tiles: &[(TileId, Plan)], geo: &GeoFrame, pose: &PoseSample, time: f64, held: f64) -> Option<Street> {
     if manoeuvring(log, time) > 0.5 { return None; }
-    let mut survey = Survey::on(log.map_edge(time), geo);
+    let mut survey = Survey::on(log.map_road(time), geo);
     for (id, plan) in tiles {
         survey.add(plan.streets.iter(), geo.enu_to_scene(id.center()));
     }

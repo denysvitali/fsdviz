@@ -8,14 +8,13 @@ fsdviz never calls it. It reads replies [stored in the recording](format.md#map-
 
 | Path under `/tm_server/` | Message | Used |
 | --- | --- | --- |
-| `getMapMatchResultProto` | `MapMatchResult` | `1` type, `3` edge ID, `5` metres from GPS to the road |
-| `probable_path`, `getActiveHOVSubgraph` | `HovSubgraph` | `7` `Attributes` of the roads ahead |
+| `getMapMatchResultProto` | `MapMatchResult` | `1` type, `2` matched point, `3` edge ID, `5` metres from GPS to the road |
 | `trace_attributes` | `Attributes` | `1.4` edges |
 
 - `Edge` — `4` road class, `13` tunnel, `14` bridge, `26` ID, `31` lanes, `36` speed limit, `64` points.
 - Points — `1` latitude, `2` longitude as `sfixed32`. ±90° and ±180° span ±(2³¹ − 8).
 - Match type — 1 matched, 2 interpolated, 3 unmatched, 4 dead reckoning. An unmatched edge is ignored.
-- The match carries an ID only. The road behind it comes from the other replies, so a recording needs both. A match counts for 2.5 s: record one at least every 2 s.
+- Class, lanes and limit come from the edge with the match's ID, so a recording needs both replies. Without the edge, the matched points of the 3 s around trace the road's line for registration. A match counts for 2.5 s: record one at least every 2 s.
 
 ## What a car sends
 
@@ -24,9 +23,10 @@ Seen in recordings:
 - `getMapMatchResultProto` — about 110 bytes, once a second. The matched point (`2`) lies within 0.3 m of the edge's points.
 - `getActiveHOVSubgraph`, then `trace_attributes`, then `trace_attributes?type=main` — only when the APE wants a new region, which can be once in 30 minutes. A city's graph has over 2000 edges in 400 kB. The first carries no `Attributes` (`7`) there, only how the edges connect.
 - `?type=main` repeats some of those edges with an ID but no points, class or limit. Edges without points are ignored.
-- No `probable_path`.
 
-So **the recorder must repeat the last `trace_attributes` reply at the start of every file**, or the matches in it have no roads. Live keeps the newest 4096 edges.
+Record the matches and the plain `trace_attributes`. The others aren't read. **Repeat the last `trace_attributes` at the start of every file**, or it has no speed limits.
+
+A loaded recording keeps only the edges the car was on, Live the newest 4096.
 
 ## Not there
 
@@ -43,6 +43,6 @@ The speed limit shows beside the speed, the road in the expanded motion readings
 
 ## The mock
 
-[`scripts/tm-server.mjs`](../scripts/tm-server.mjs) answers `getMapMatchResultProto` and `probable_path` in the same format, for hand-written roads. The [demo drive](../scripts/zurich.mjs) records its answers as often as the APE asks. Edge IDs, classes, lanes and limits there are made up.
+[`scripts/tm-server.mjs`](../scripts/tm-server.mjs) answers `getMapMatchResultProto` and `trace_attributes` in the same format, for hand-written roads. The [demo drive](../scripts/zurich.mjs) records its answers as often as the APE asks. Edge IDs, classes, lanes and limits there are made up.
 
 [Recording format](format.md) · [Scenery](scenery.md) · [Viewer](viewer.md)

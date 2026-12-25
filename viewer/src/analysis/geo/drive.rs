@@ -14,7 +14,7 @@ use super::super::pose::{angle, PoseSample, Poses};
 use super::super::route::{geographic, local_position, Fix, LocalPose, RADIUS};
 use super::super::terrain::smoothstep;
 use super::{antenna, fit, plane_at, presence, Fit, Fix2, GeoFrame, Pair, MAX_BIAS, MAX_FIXES, MOVING, WINDOW};
-use crate::log::MapEdge;
+use crate::log::MapRoad;
 use crate::scenery::street::{Line, Matched};
 use crate::scenery::TileId;
 use glam::{DMat3, DVec2, DVec3};
@@ -157,9 +157,9 @@ impl Drive {
     }
 
     /// Adds a tile's roads (metres around its centre), once. `lanes` reads
-    /// the lanes beside the car at a time, `edge` the road the car's own map
+    /// the lanes beside the car at a time, `road` the road the car's own map
     /// had it on. Call [`Self::solve`] after.
-    pub fn survey<'a>(&mut self, tile: TileId, lines: &[Line], lanes: impl Fn(f64) -> Option<Lanes>, edge: impl Fn(f64) -> Option<&'a MapEdge>) {
+    pub fn survey<'a>(&mut self, tile: TileId, lines: &[Line], lanes: impl Fn(f64) -> Option<Lanes>, road: impl Fn(f64) -> Option<MapRoad<'a>>) {
         if self.surveyed.contains(&tile) {
             return;
         }
@@ -180,7 +180,7 @@ impl Drive {
                 if at.cmplt(lo - REACH).any() || at.cmpgt(hi + REACH).any() {
                     continue;
                 }
-                let matched = edge(k.time).map(|e| Matched::new(e, |p| DVec2::from(local_position(s.origin, (p.lat, p.lon)))));
+                let matched = road(k.time).map(|r| Matched::new(&r, |p| DVec2::from(local_position(s.origin, (p.lat, p.lon)))));
                 let near = roads.iter().filter_map(|r| {
                     let p = r.nearest(at);
                     (p.distance_squared(at) < REACH * REACH)
@@ -583,16 +583,18 @@ mod tests {
         lines.iter_mut().for_each(|l| l.raised = true);
         lines.extend(road(1.7, 15..45));
         // The other map draws it 2 m further left.
-        let line = (15..=45).map(f64::from).map(|t| beside(geographic(ORIGIN, truth(t).0, truth(t).1), t, -3.8)).map(|(lat, lon)| LatLon { lat, lon }).collect();
-        let bridge = MapEdge { id: 1, line, bridge: true, ..Default::default() };
-        let solve = |edge: Option<&MapEdge>| {
+        let line: Vec<_> = (15..=45).map(f64::from).map(|t| beside(geographic(ORIGIN, truth(t).0, truth(t).1), t, -3.8)).map(|(lat, lon)| LatLon { lat, lon }).collect();
+        let solve = |raised: Option<Option<bool>>| {
             let mut d = Drive::new(&route, &poses);
-            d.survey(tile(), &lines, |_| Some([[-1.9, -1.7], [-0.1, 0.1]]), |_| edge);
+            d.survey(tile(), &lines, |_| Some([[-1.9, -1.7], [-0.1, 0.1]]), |_| raised.map(|raised| MapRoad { line: line.as_slice().into(), raised }));
             d.solve();
             [20., 30., 37.].map(|t| miss(&d, &poses, &route, t))
         };
         assert!(solve(None).iter().all(|&m| m > 3.), "{:?}", solve(None));
-        assert!(solve(Some(&bridge)).iter().all(|&m| m < 0.7), "{:?}", solve(Some(&bridge)));
+        let bridge = solve(Some(Some(true)));
+        assert!(bridge.iter().all(|&m| m < 0.7), "{bridge:?}");
+        // Traced only, it could be either.
+        assert_eq!(solve(Some(None)), solve(None));
     }
 
     #[test]

@@ -44,19 +44,15 @@ function nearest(line, [lat, lon]) {
 export function tmServer(roads) {
   // GraphId: the edge above 25 bits of tile and level.
   const known = roads.map((r, i) => ({ ...r, id: (i + 1) * 2 ** 25 }));
-  const locate = (position) => known.map((road, i) => ({ road, i, ...nearest(road.line, position) })).reduce((a, b) => (b.off < a.off ? b : a));
+  const locate = (position) => known.map((road) => ({ road, ...nearest(road.line, position) })).reduce((a, b) => (b.off < a.off ? b : a));
   const replies = {
     // MapMatchResult: MATCHED, or UNMATCHED away from every road.
     "/tm_server/getMapMatchResultProto": ({ road, off, at }) =>
       (off > 30 ? uint(1, 3) : concat([uint(1, 1), point(2, at), uint(3, road.id), float(5, off), nested(8, uint(1, road.id))])),
-    // HovSubgraph: this road and the next two.
-    "/tm_server/probable_path": ({ i }) => {
-      const ahead = known.slice(i, i + 3);
-      return concat([
-        ...ahead.map((r, k) => nested(1, uint(1, r.id), uint(2, 1), uint(5, k))),
-        uint(2, ahead[0].id), uint(3, ahead.at(-1).id), uint(5, 1), nested(7, nested(1, ...ahead.map(edge))),
-      ]);
-    },
+    // Attributes of the whole region.
+    "/tm_server/trace_attributes": () => nested(1, ...known.map(edge)),
+    // The same edges, bare.
+    "/tm_server/trace_attributes?type=main": () => nested(1, ...known.map((r) => nested(4, uint(26, r.id)))),
   };
   return (path, position) => replies[path](locate(position));
 }

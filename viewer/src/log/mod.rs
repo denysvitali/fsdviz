@@ -15,7 +15,7 @@ pub mod table;
 
 pub use decode::LogBuilder;
 pub use details::{Details, Inspection, Value};
-pub use map::{MapEdge, MapMatch};
+pub use map::{MapEdge, MapMatch, MapRoad};
 pub use model::*;
 
 #[cfg(test)]

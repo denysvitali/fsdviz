@@ -549,12 +549,12 @@ fn cache_restores_columns_and_original_record_addresses() {
 
 #[test]
 fn map_replies_stay_out_of_the_apes_sequence_and_cross_live_windows() {
-    use super::super::map::tests::{on, path, MATCH, PATH};
+    use super::super::map::tests::{graph, on, GRAPH, MATCH};
     let reply = |name: &str, body: Vec<u8>| {
         finish(&Tab::new().u8(1, ape::MAP_REPLY).table(2, Tab::new().str(0, name).vector(1, body.len(), body)), Some(b"UISV"))
     };
-    let bytes = file(&[(0., vehicle(0, 1)), (0.1, reply(PATH, path(&[7]))), (11., reply(PATH, path(&[8]))), (11.1, reply(MATCH, on(1, 8))),
-        (11.2, reply("/tm_server/getVehicleState", vec![1])), (11.3, reply(PATH, vec![0x3a, 9]))]);
+    let bytes = file(&[(0., vehicle(0, 1)), (0.1, reply(GRAPH, graph(&[7]))), (11., reply(GRAPH, graph(&[8]))), (11.1, reply(MATCH, on(1, 8))),
+        (11.2, reply("/tm_server/getVehicleState", vec![1])), (11.3, reply(GRAPH, vec![0x0a, 9]))]);
     let mut b = LogBuilder::new();
     b.push(&bytes);
     let c = b.log.channel(ape::MAP_REPLY).unwrap();

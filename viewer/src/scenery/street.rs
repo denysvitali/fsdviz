@@ -3,7 +3,7 @@
 use super::section::Section;
 use super::snap::{Estimate, MAX_LATERAL, MAX_YAW};
 use crate::analysis::geo::GeoFrame;
-use crate::log::{LatLon, MapEdge, Track};
+use crate::log::{LatLon, MapRoad, Track};
 use glam::{DVec2, Mat4, Vec2, Vec3Swizzles};
 
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +53,7 @@ impl Line {
 /// are on, not where that road lies.
 pub struct Matched {
     line: Vec<DVec2>,
-    raised: bool,
+    raised: Option<bool>,
 }
 
 impl Matched {
@@ -63,14 +63,14 @@ impl Matched {
     const ASKEW: f64 = 0.35;
 
     /// `place` puts a point in the frame of the lines to compare.
-    pub fn new(edge: &MapEdge, place: impl Fn(&LatLon) -> DVec2) -> Self {
-        Matched { line: edge.line.iter().map(place).collect(), raised: edge.bridge || edge.tunnel }
+    pub fn new(road: &MapRoad, place: impl Fn(&LatLon) -> DVec2) -> Self {
+        Matched { line: road.line.iter().map(place).collect(), raised: road.raised }
     }
 
     /// Whether a mapped road running `along` through `at` is this one.
     pub fn is(&self, at: DVec2, along: DVec2, raised: bool) -> bool {
         let along = along.normalize_or_zero();
-        raised == self.raised && self.line.windows(2).any(|w| {
+        self.raised.is_none_or(|r| r == raised) && self.line.windows(2).any(|w| {
             let d = w[1] - w[0];
             let t = ((at - w[0]).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
             at.distance(w[0] + d * t) < Self::APART && along.perp_dot(d.normalize_or_zero()).abs() < Self::ASKEW
@@ -117,10 +117,10 @@ pub struct Survey {
 }
 
 impl Survey {
-    /// `edge`: where the car's own map has it. Add lines placed by `geo`.
-    pub fn on(edge: Option<&MapEdge>, geo: &GeoFrame) -> Self {
+    /// `road`: where the car's own map has it. Add lines placed by `geo`.
+    pub fn on(road: Option<MapRoad>, geo: &GeoFrame) -> Self {
         let place = |p: &LatLon| geo.to_scene(p.lat, p.lon).xz().as_dvec2();
-        Survey { matched: edge.map(|e| Matched::new(e, place)), ..Self::default() }
+        Survey { matched: road.map(|r| Matched::new(&r, place)), ..Self::default() }
     }
 
     pub fn add<'a>(&mut self, lines: impl Iterator<Item = &'a Line>, model: Mat4) {
@@ -344,9 +344,9 @@ mod tests {
 
     #[test]
     fn the_cars_own_map_tells_which_road_it_is_on() {
-        let own = |edge: Option<(f64, bool)>, lines: &[(f32, bool)]| {
-            let edge = edge.map(|(lon, bridge)| MapEdge { line: [30., -60.].map(|lat| LatLon { lat, lon }).into(), bridge, ..Default::default() });
-            let matched = edge.map(|e| Matched::new(&e, |p| DVec2::new(p.lon, p.lat)));
+        let own = |road: Option<(f64, Option<bool>)>, lines: &[(f32, bool)]| {
+            let road = road.map(|(lon, raised)| MapRoad { line: [30., -60.].map(|lat| LatLon { lat, lon }).to_vec().into(), raised });
+            let matched = road.map(|r| Matched::new(&r, |p| DVec2::new(p.lon, p.lat)));
             let mut survey = Survey { matched, ..Default::default() };
             for &(x, raised) in lines {
                 survey.line(Vec2::new(x, 30.), Vec2::new(x, -60.), false, raised);
@@ -356,15 +356,18 @@ mod tests {
         // A street right below a viaduct.
         let stacked = [(0., false), (0.2, true)];
         assert_eq!(own(None, &stacked), Some((0., false)));
-        assert_eq!(own(Some((1.5, false)), &stacked), Some((0., false)));
-        assert_eq!(own(Some((1.5, true)), &stacked), Some((0.2, true)));
+        assert_eq!(own(Some((1.5, Some(false))), &stacked), Some((0., false)));
+        assert_eq!(own(Some((1.5, Some(true))), &stacked), Some((0.2, true)));
+        // Only traced, it could be either: as without it.
+        assert_eq!(own(Some((1.5, None)), &stacked), Some((0., false)));
         // Two streets as far from us.
         let beside = [(-4., false), (4., false)];
         assert_eq!(own(None, &beside), None);
-        assert_eq!(own(Some((5., false)), &beside), Some((4., false)));
+        assert_eq!(own(Some((5., Some(false))), &beside), Some((4., false)));
+        assert_eq!(own(Some((5., None)), &beside), Some((4., false)));
         // Nothing where it says: as without it.
-        assert_eq!(own(Some((40., false)), &stacked), Some((0., false)));
-        assert_eq!(own(Some((5., true)), &beside), None);
+        assert_eq!(own(Some((40., Some(false))), &stacked), Some((0., false)));
+        assert_eq!(own(Some((5., Some(true))), &beside), None);
     }
 
     #[test]

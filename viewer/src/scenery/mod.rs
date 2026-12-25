@@ -318,7 +318,7 @@ impl Scenery {
     /// tile counts once; `lanes` reads those beside the car at a time.
     pub fn survey(&mut self, tile: TileId, lines: &[street::Line], log: &Log, lanes: impl Fn(f64) -> Option<Lanes>) {
         if let Some(d) = &mut self.drive {
-            d.survey(tile, lines, lanes, |time| log.map_edge(time));
+            d.survey(tile, lines, lanes, |time| log.map_road(time));
         }
     }
 
