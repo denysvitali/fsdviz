@@ -46,7 +46,9 @@ export async function startViewer(wasm: string, Decoder: new () => Worker, photo
     __FSDVIZ_TRAFFIC__: traffic,
     __FSDVIZ_PHOTO__: photo,
     __FSDVIZ_UI_BUILD__: uiBuild,
-    __FSDVIZ_EXPAND__: pool.expand,
+    // The block worker transfers each reply to us. After copying it into
+    // Wasm the reader can release it. A host may supply a borrowing decoder.
+    __FSDVIZ_EXPAND__: Object.assign(pool.expand, { transfersOutput: true }),
     __FSDVIZ_EXPAND_LIMIT__: pool.limit,
     // Use a free decoder slot. If all are busy the viewer draws locally.
     __FSDVIZ_VERGE__: (module: WebAssembly.Module, verge: Uint8Array<ArrayBuffer>) => pool.expand(module, { verge }),

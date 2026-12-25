@@ -10,7 +10,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use super::{cache::Cache, Shared};
 use crate::log::block::Block;
-use crate::render::frame::race_timeout;
+use crate::render::frame::{race_timeout, release_buffer, Expansion};
 
 /// How often a load publishes the growing log to the UI.
 const PUBLISH_MS: f64 = 250.0;
@@ -246,7 +246,7 @@ pub enum Fed {
 struct InFlight {
     block: Block,
     raw: Vec<u8>,
-    task: Option<JsFuture>,
+    task: Option<Expansion>,
 }
 
 /// Decodes streams into one drive and publishes it to the player.
@@ -347,7 +347,7 @@ impl<C: Fn() -> bool> Loader<C> {
                         return None;
                     }
                     raw_buf.extend_from_slice(frame);
-                    let task = expand_in_worker(frame);
+                    let task = Expansion::start(frame);
                     Some((block, task))
                 })
             });
@@ -379,28 +379,27 @@ impl<C: Fn() -> bool> Loader<C> {
         let mut expanded_len: Option<usize> = None;
         if let Some(task) = item.task.take() {
             let wait_start = now();
-            let res = task.await;
+            let res = task.receive().await;
             // A real worker turnaround ran through the event loop (letting paint/rAF run).
             if now() - wait_start >= 0.5 {
                 self.work_ms = 0.0;
             }
-            if let Ok(v) = res {
-                if let Ok(bytes) = v.dyn_into::<js_sys::Uint8Array>() {
-                    let work_start = now();
-                    let len = bytes.length() as usize;
-                    if self.expanded.len() < len {
-                        let extra = len - self.expanded.len();
-                        if self.expanded.try_reserve_exact(extra).is_err() {
-                            self.raw_pool.push(item.raw);
-                            self.drive.reading(|b| b.stop_with("Browser memory limit reached"));
-                            return true;
-                        }
-                        self.expanded.resize(len, 0);
+            if let Some((bytes, transferred)) = res {
+                let work_start = now();
+                let len = bytes.length() as usize;
+                if self.expanded.len() < len {
+                    let extra = len - self.expanded.len();
+                    if self.expanded.try_reserve_exact(extra).is_err() {
+                        self.raw_pool.push(item.raw);
+                        self.drive.reading(|b| b.stop_with("Browser memory limit reached"));
+                        return true;
                     }
-                    bytes.copy_to(&mut self.expanded[..len]);
-                    expanded_len = Some(len);
-                    self.work_ms += now() - work_start;
+                    self.expanded.resize(len, 0);
                 }
+                bytes.copy_to(&mut self.expanded[..len]);
+                if transferred { release_buffer(bytes); }
+                expanded_len = Some(len);
+                self.work_ms += now() - work_start;
             }
         }
         self.touch();
@@ -484,6 +483,11 @@ impl<C: Fn() -> bool> Loader<C> {
             let work_start = now();
             let len = bytes.length() as usize;
             let ok = self.drive.reading(|b| b.try_queue_into(len, |dst| bytes.copy_to(dst)));
+            // File slices are ours. A stream can reuse the same backing
+            // buffer for its next read (especially BYOB).
+            if matches!(chunks, Chunks::Slice { .. }) {
+                release_buffer(bytes);
+            }
             self.work_ms += now() - work_start;
             if !ok {
                 chunks.cancel();
@@ -570,19 +574,4 @@ fn expand_limit() -> usize {
         .ok()
         .and_then(|v| v.as_f64())
         .map_or(1, |n| (n as usize).clamp(1, 4))
-}
-
-/// Transfer one block at a time to the worker pool. Workers run the same
-/// bounded Rust decoder (including block CRC); no extra fetch or compilation.
-/// The main thread keeps the incremental record index for immediate seeks.
-fn expand_in_worker(bytes: &[u8]) -> Option<JsFuture> {
-    if bytes.len() < 32768 {
-        return None;
-    }
-    let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_EXPAND__".into()).ok()?;
-    let result = hook
-        .dyn_ref::<js_sys::Function>()?
-        .call2(&JsValue::NULL, &wasm_bindgen::module(), &js_sys::Uint8Array::from(bytes))
-        .ok()?;
-    Some(JsFuture::from(result.dyn_into::<js_sys::Promise>().ok()?))
 }

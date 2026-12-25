@@ -239,6 +239,7 @@ impl RecordFile {
                 out.try_reserve_exact(view.length() as usize).map_err(|_| "Browser memory limit reached".to_string())?;
                 out.resize(view.length() as usize, 0);
                 view.copy_to(&mut out);
+                release_buffer(view);
                 out
             }
         };
@@ -283,20 +284,55 @@ pub(crate) async fn race_timeout(promise: js_sys::Promise, ms: i32, msg: &'stati
     res
 }
 
+/// A short-lived copy from a Blob or a worker can otherwise stay resident
+/// until the next GC, hundreds of blocks later. Only for buffers we own.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn release_buffer(bytes: js_sys::Uint8Array) {
+    let len = bytes.byte_length();
+    if len < 32768 { return; }
+    let buffer = bytes.buffer();
+    if buffer.byte_length() == len {
+        // Older browsers without transfer() leave collection to the GC.
+        let _ = buffer.transfer_with_length(0);
+    }
+}
+
+/// Both a streaming open and a random seek can ask the worker pool
+/// for a block. Capture the ownership policy of the hook that took it.
+#[cfg(target_arch = "wasm32")]
+pub(crate) struct Expansion {
+    reply: wasm_bindgen_futures::JsFuture,
+    transferred: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Expansion {
+    pub(crate) fn start(frame: &[u8]) -> Option<Self> {
+        use wasm_bindgen::{JsCast, JsValue};
+        if frame.len() < 32768 { return None; }
+        let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_EXPAND__".into()).ok()?;
+        let result = hook
+            .dyn_ref::<js_sys::Function>()?
+            .call2(&JsValue::NULL, &wasm_bindgen::module(), &js_sys::Uint8Array::from(frame))
+            .ok()?;
+        let reply = wasm_bindgen_futures::JsFuture::from(result.dyn_into::<js_sys::Promise>().ok()?);
+        let transferred = js_sys::Reflect::get(&hook, &"transfersOutput".into()).is_ok_and(|v| v.as_bool() == Some(true));
+        Some(Self { reply, transferred })
+    }
+
+    pub(crate) async fn receive(self) -> Option<(js_sys::Uint8Array, bool)> {
+        use wasm_bindgen::JsCast;
+        Some((self.reply.await.ok()?.dyn_into().ok()?, self.transferred))
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 async fn expand_block_in_worker(frame: &[u8]) -> Option<Vec<u8>> {
-    use wasm_bindgen::{JsCast, JsValue};
-    let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_EXPAND__".into()).ok()?;
-    let result = hook
-        .dyn_ref::<js_sys::Function>()?
-        .call2(&JsValue::NULL, &wasm_bindgen::module(), &js_sys::Uint8Array::from(frame))
-        .ok()?;
-    let promise = result.dyn_into::<js_sys::Promise>().ok()?;
-    let val = wasm_bindgen_futures::JsFuture::from(promise).await.ok()?;
-    let view = val.dyn_into::<js_sys::Uint8Array>().ok()?;
+    let (view, transferred) = Expansion::start(frame)?.receive().await?;
     let mut out = Vec::new();
     out.try_reserve_exact(view.length() as usize).ok()?;
     out.resize(view.length() as usize, 0);
     view.copy_to(&mut out);
+    if transferred { release_buffer(view); }
     Some(out)
 }
