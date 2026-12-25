@@ -288,6 +288,18 @@ fn live_follows_the_mapped_road_ahead() {
 }
 
 #[test]
+fn live_knows_the_tunnel_ahead() {
+    let tube = Road { structure: true, tunnel: true, ..road(&[[0., 30.], [0., 150.]]) };
+    let roads = [road(&[[0., -200.], [0., 30.]]), tube, road(&[[0., 150.], [0., 300.]])];
+    let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
+    let works = Works::plan(&[source], &[], true);
+    assert!(works.tubes.len() == 1 && works.ours.is_empty());
+    let ours = |y: f32| tunnel::ours(&works.tubes, &works.streets, &along(&works.ahead(Vec2::new(1., y), Vec2::Y, 100.), 0.));
+    // Out of sight, well before the portal, and inside. Then it's behind us.
+    assert_eq!([-150., -20., 60., 200.].map(|y| ours(y).len()), [0, 1, 1, 0]);
+}
+
+#[test]
 fn every_face_looks_outwards_and_an_interchange_fits() {
     let route = drive(&NORTH);
     let curve = [[-80., -30.], [-20., 0.], [40., 5.], [120., -30.]];

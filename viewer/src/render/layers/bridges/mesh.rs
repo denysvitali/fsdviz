@@ -147,7 +147,7 @@ impl Works {
         }
         out.laid = out.indices.len() as u32;
         for g in &self.galleries { g.frame(&mut Builder { out: &mut out, slot: 0 }); }
-        for t in &self.tunnels { t.mesh(&mut Builder { out: &mut out, slot: 0 }); }
+        for t in self.tunnels() { t.mesh(&mut Builder { out: &mut out, slot: 0 }); }
         for (k, deck) in self.decks.iter().enumerate() {
             let before = (out.vertices.len(), out.indices.len());
             deck.mesh(k, &self.spare, &mut out);

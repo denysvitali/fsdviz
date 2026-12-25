@@ -27,14 +27,15 @@ const STEP: f32 = 8.;
 const SLOT: u32 = 3 * LIMIT as u32 + 2;
 
 pub struct Tunnel {
+    pub half: f32,
     stations: Vec<Station>,
-    line: Vec<Vec2>,
+    pub line: Vec<Vec2>,
     /// Ends out of sight, not where the tunnel ends.
     cut: [bool; 2],
 }
 
-/// The tunnels the route runs through. `streets` are on the ground.
-pub fn find(sources: &[Source], streets: &[Street], route: &[Sample]) -> Vec<Tunnel> {
+/// Every tunnel on the map.
+pub fn find(sources: &[Source]) -> Vec<Tunnel> {
     let mut pieces = vec![];
     for s in sources {
         let area = [s.bounds[0].max(-REACH - s.offset), s.bounds[1].min(REACH - s.offset)];
@@ -48,25 +49,28 @@ pub fn find(sources: &[Source], streets: &[Street], route: &[Sample]) -> Vec<Tun
         }
     }
     if pieces.is_empty() { return vec![]; }
-    let tubes = lines::chains(pieces);
-    let ours = |k: usize| {
+    lines::chains(pieces).into_iter().filter(|t| length(&t.points) >= LONG).map(|t| {
+        let line = even(&lines::smooth(&t.points));
+        Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), line, cut: t.cut }
+    }).collect()
+}
+
+/// Which of `tubes` the route runs through. `streets` are on the ground.
+pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize> {
+    (0..tubes.len()).filter(|&k| {
         let tube = &tubes[k];
-        if length(&tube.points) < LONG || !lines::driven(&tube.points, tube.half, route) { return false; }
+        if !lines::driven(&tube.line, tube.half, route) { return false; }
         // A street can run right above it, and a second tube beside it.
-        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (bounds(&t.points), &t.points))
+        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (bounds(&t.line), &t.line))
             .chain(streets.iter().map(|s| (s.bounds, &s.points))).collect();
         let (mut on, mut lost) = (0, 0);
         for s in route {
             let along = |line: &[Vec2]| foot(s.at, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
-            let Some(off) = along(&tube.points).filter(|d| *d < tube.half + 4.) else { continue };
+            let Some(off) = along(&tube.line).filter(|d| *d < tube.half + 4.) else { continue };
             on += 1;
             lost += usize::from(others.iter().any(|(area, line)| !apart(*area, [s.at; 2], off) && along(line).is_some_and(|d| d < off)));
         }
         lost * 3 < on
-    };
-    (0..tubes.len()).filter(|&k| ours(k)).map(|k| {
-        let line = even(&lines::smooth(&tubes[k].points));
-        Tunnel { stations: lines::stations(&line, tubes[k].half + VERGE, 0.), line, cut: tubes[k].cut }
     }).collect()
 }
 
@@ -148,7 +152,9 @@ mod tests {
         let land = Areas::default();
         let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads, land: &land };
         let (_, streets, _) = lines::gather(std::slice::from_ref(&source));
-        find(&[source], &streets, route)
+        let mut all = find(&[source]);
+        let ours = ours(&all, &streets, route);
+        ours.into_iter().rev().map(|k| all.swap_remove(k)).collect()
     }
 
     fn tube(line: &[[f32; 2]]) -> Road {

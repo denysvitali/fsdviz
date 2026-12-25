@@ -76,7 +76,7 @@ impl Bridges {
     }
 
     pub fn update(&mut self, kit: &Kit, over: &Overpasses, model: Mat4, lanes: [f64; 2], fade: f32) {
-        self.shown = fade > 0. && (over.stands.iter().any(|s| s.presence > 0.) || !over.works.galleries.is_empty() || !over.works.tunnels.is_empty());
+        self.shown = fade > 0. && (over.stands.iter().any(|s| s.presence > 0.) || !over.works.galleries.is_empty() || !over.works.ours.is_empty());
         if !self.shown { return; }
         if self.mesh.as_ref().is_none_or(|m| m.0 != over.revision) {
             let mesh = over.works.mesh();

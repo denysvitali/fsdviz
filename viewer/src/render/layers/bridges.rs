@@ -210,7 +210,9 @@ pub struct Works {
     /// culvert. They are roads on the ground like any other.
     level: Vec<Vec<Vec2>>,
     pub galleries: Vec<gallery::Gallery>,
-    pub tunnels: Vec<tunnel::Tunnel>,
+    /// Every tunnel on the map, and which of them we drive through.
+    pub tubes: Vec<tunnel::Tunnel>,
+    pub ours: Vec<usize>,
     /// Columns that a measured wall stands in for.
     spare: Vec<Vec2>,
     /// The land below the bridges we drive over.
@@ -235,8 +237,9 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let tunnels = if sink { tunnel::find(sources, &streets, route) } else { vec![] };
-        let mut works = Self { decks, streets, level, tunnels, ..Self::default() };
+        let tubes = if sink { tunnel::find(sources) } else { vec![] };
+        let ours = tunnel::ours(&tubes, &streets, route);
+        let mut works = Self { decks, streets, level, tubes, ours, ..Self::default() };
         let owned = works.owned(route);
         let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
@@ -248,6 +251,13 @@ impl Works {
         works.hollow = hollow::Hollow::new(&works.decks, [&works.streets, &rails], route, &owned, turn, phase).map(std::rc::Rc::new);
         if let Some(hollow) = &works.hollow { hollow::open(&mut works.decks, &works.streets, route, hollow); }
         works
+    }
+}
+
+impl Works {
+    /// The tunnels we drive through.
+    pub fn tunnels(&self) -> impl Iterator<Item = &tunnel::Tunnel> {
+        self.ours.iter().map(|&k| &self.tubes[k])
     }
 }
 
@@ -446,6 +456,13 @@ impl Overpasses {
                 self.look_ahead(pose);
             }
             self.owned = self.works.owned(&self.route);
+            if !plan {
+                let ours = tunnel::ours(&self.works.tubes, &self.works.streets, &self.route);
+                if ours != self.works.ours {
+                    self.works.ours = ours;
+                    self.revision += 1;
+                }
+            }
         }
         let meters = pose.meters as f32;
         if plan || read || (meters - self.asked).abs() > 2. {
@@ -461,7 +478,7 @@ impl Overpasses {
             (self.goals, self.asked) = (goals, meters);
         }
         let at = self.place(pose).0;
-        self.enclosed = self.works.tunnels.iter().map(|t| t.depth(at)).fold(0., f32::max);
+        self.enclosed = self.works.tunnels().map(|t| t.depth(at)).fold(0., f32::max);
         // The deck and the land below it go together.
         self.turned = self.works.hollow.as_ref().map_or(0., |h| h.turn.at(meters));
         self.goals.iter_mut().zip(&self.works.decks).for_each(|(s, d)| s.sink(d, self.works.hollow.as_deref(), self.turned));
