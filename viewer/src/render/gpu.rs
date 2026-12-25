@@ -35,6 +35,31 @@ pub struct Gpu {
 /// The footprint of Depth24Plus on most GPUs, with guaranteed precision.
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// A pipeline only some looks or models need. Compiling a big shader blocks
+/// the page for up to a tenth of a second, so in the browser it waits until
+/// something is about to use it. The AP pane builds all of them at once: it
+/// may not compile any after it reports ready.
+pub struct OnDemand<T> {
+    made: std::cell::OnceCell<T>,
+    make: Box<dyn Fn() -> T>,
+}
+
+impl<T> OnDemand<T> {
+    pub fn new(make: impl Fn() -> T + 'static) -> Self {
+        let made = std::cell::OnceCell::new();
+        #[cfg(feature = "native")]
+        let _ = made.set(make());
+        Self { made, make: Box::new(make) }
+    }
+}
+
+impl<T> std::ops::Deref for OnDemand<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.made.get_or_init(&self.make)
+    }
+}
+
 /// A buffer holding `contents`. In the browser, not `create_buffer_init`:
 /// on a lost device its mapped buffer throws, which panics inside wgpu.
 pub fn filled_buffer(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {

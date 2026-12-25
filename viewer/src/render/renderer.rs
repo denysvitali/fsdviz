@@ -3,7 +3,7 @@
 //! sRGB target. Draws only when something changed (`request_redraw`).
 use glam::Vec3;
 use crate::render::camera::{CameraRig, Frustum, Lens, Orbit, View};
-use crate::render::gpu::{Gpu, DEPTH};
+use crate::render::gpu::{Gpu, OnDemand, DEPTH};
 use crate::render::light::Lighting;
 use crate::render::material::{Alpha, Lamp, Role};
 use crate::render::model::{vertex_layouts, Bound, GpuModel, Resources, Uploader};
@@ -108,32 +108,57 @@ enum Kind {
     Ghost { sign: bool },
 }
 
+/// How a material is drawn. `fast` is the live look's cheap shading.
+fn kind_of(p: &crate::render::material::MaterialParams, fast: bool) -> Kind {
+    let double = p.double_sided;
+    if p.alpha == Alpha::Opaque {
+        if p.lamp.surface == Lamp::SIGN {
+            Kind::Sign
+        } else if fast && p.lamp.surface == Lamp::SHELL && !double {
+            Kind::Shell
+        } else if fast && p.lamp.surface == 0 && (p.unlit || (p.roughness >= 0.35 && p.clearcoat == 0. && p.orm_texture.is_none())) {
+            Kind::Matte { double }
+        } else if !p.unlit && matches!(p.lamp.surface, 0 | Lamp::SHELL) {
+            Kind::Painted { double }
+        } else {
+            Kind::Opaque { double }
+        }
+    } else if p.lamp.surface == Lamp::FOOTPRINT {
+        Kind::Footprint
+    } else if p.unlit {
+        Kind::Decal
+    } else {
+        Kind::Blend { double }
+    }
+}
+
+type Pipeline = OnDemand<wgpu::RenderPipeline>;
+
 struct Pipelines {
-    opaque: [wgpu::RenderPipeline; 2],
-    painted: [wgpu::RenderPipeline; 2],
-    /// Fast's plain materials, and its vehicle shells.
-    matte: Option<[wgpu::RenderPipeline; 3]>,
-    blend: [wgpu::RenderPipeline; 2],
-    decal: wgpu::RenderPipeline,
-    mirror: wgpu::RenderPipeline,
-    studio: wgpu::RenderPipeline,
-    sign: wgpu::RenderPipeline,
-    footprint: wgpu::RenderPipeline,
-    sky: wgpu::RenderPipeline,
-    fps: wgpu::RenderPipeline,
-    meter: wgpu::BindGroup,
-    resolve: wgpu::RenderPipeline,
-    shadow: wgpu::RenderPipeline,
+    opaque: [Pipeline; 2],
+    painted: [Pipeline; 2],
+    matte: [Pipeline; 2],
+    blend: [Pipeline; 2],
+    decal: Pipeline,
+    mirror: Pipeline,
+    studio: Pipeline,
+    shell: Pipeline,
+    sign: Pipeline,
+    footprint: Pipeline,
+    sky: Pipeline,
+    meter: OnDemand<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+    resolve: Pipeline,
+    shadow: Pipeline,
     /// Hull, body and sign. Only a replay fades anything, so the car's pane
     /// doesn't spend its start on them.
-    ghost: Option<[wgpu::RenderPipeline; 3]>,
+    ghost: Option<[Pipeline; 3]>,
 }
 
 impl Pipelines {
-    fn model<'a>(gpu: &'a Gpu, res: &Resources, shader: &'a wgpu::ShaderModule, samples: u32, cache: bool)
-        -> impl Fn(Kind) -> wgpu::RenderPipeline + 'a
+    fn model(gpu: &Gpu, res: &Resources, shader: &wgpu::ShaderModule, samples: u32, cache: bool)
+        -> impl Fn(Kind) -> wgpu::RenderPipeline + use<>
     {
-        let device = &gpu.device;
+        let (device, shader, view_format) = (gpu.device.clone(), shader.clone(), gpu.view_format);
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene"),
             bind_group_layouts: &[Some(&res.frame_layout), Some(&res.material_layout), Some(&res.instance_layout)],
@@ -149,7 +174,7 @@ impl Pipelines {
                 Kind::Hull => (true, None),
             };
             let mut targets = vec![Some(wgpu::ColorTargetState {
-                format: if kind == Kind::Mirror { wgpu::TextureFormat::Rgba8Unorm } else { gpu.view_format },
+                format: if kind == Kind::Mirror { wgpu::TextureFormat::Rgba8Unorm } else { view_format },
                 blend,
                 write_mask: if kind == Kind::Hull { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
             })];
@@ -161,7 +186,7 @@ impl Pipelines {
                 label: Some("scene"),
                 layout: Some(&scene_layout),
                 vertex: wgpu::VertexState {
-                    module: shader,
+                    module: &shader,
                     entry_point: Some(match kind {
                         Kind::Footprint => "vs_footprint",
                         Kind::Shell => "vs_shell",
@@ -172,7 +197,7 @@ impl Pipelines {
                     buffers: &vertex_layouts(false),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: shader,
+                    module: &shader,
                     entry_point: Some(match (cache, kind) {
                         (true, Kind::Blend { .. }) => "fs_body_glass",
                         (true, _) => "fs_body",
@@ -213,7 +238,7 @@ impl Pipelines {
         }
     }
 
-    fn new(gpu: &Gpu, res: &Resources, shader: &wgpu::ShaderModule, budget: Budget, quality: Quality) -> Pipelines {
+    fn new(gpu: &Gpu, res: &Resources, shader: &wgpu::ShaderModule, budget: Budget) -> Pipelines {
         let samples = budget.msaa;
         let device = &gpu.device;
         let frame_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -232,20 +257,21 @@ impl Pipelines {
             bind_group_layouts: &[Some(&res.frame_layout), Some(&res.material_layout)],
             immediate_size: 0,
         });
-        let screen = |label, vertex, fragment, blend, layout, overlay: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let (own, module, format) = (device.clone(), shader.clone(), gpu.view_format);
+        let screen = Rc::new(move |label, vertex, fragment, blend, layout: Option<&wgpu::PipelineLayout>, overlay: bool| own.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout,
             vertex: wgpu::VertexState {
-                module: shader,
+                module: &module,
                 entry_point: Some(vertex),
                 compilation_options: Default::default(),
                 buffers: &[],
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader,
+                module: &module,
                 entry_point: Some(fragment),
                 compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: gpu.view_format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
             }),
             // Backgrounds instance one strip per grid row. The meter
             // and the resolve pass supply independent triangles.
@@ -263,18 +289,19 @@ impl Pipelines {
             multisample: wgpu::MultisampleState { count: if overlay { 1 } else { samples }, ..Default::default() },
             multiview_mask: None,
             cache: None,
-        });
-        let shadow = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        }));
+        let (own, module) = (device.clone(), shader.clone());
+        let shadow = OnDemand::new(move || own.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&uniform_layout),
             vertex: wgpu::VertexState {
-                module: shader,
+                module: &module,
                 entry_point: Some("vs_shadow"),
                 compilation_options: Default::default(),
                 buffers: &vertex_layouts(true),
             },
             fragment: Some(wgpu::FragmentState {
-                module: shader,
+                module: &module,
                 entry_point: Some("fs_shadow"),
                 compilation_options: Default::default(),
                 targets: &[],
@@ -291,39 +318,53 @@ impl Pipelines {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
-        });
-        let scene = Self::model(gpu, res, shader, samples, false);
-        let fps = screen("fps", "vs_fps", "fs_fps", Some(wgpu::BlendState::ALPHA_BLENDING), None, true);
+        }));
+        let model = Rc::new(Self::model(gpu, res, shader, samples, false));
+        let scene = |kind| {
+            let model = model.clone();
+            OnDemand::new(move || model(kind))
+        };
+        let sides = |kind: fn(bool) -> Kind| [false, true].map(|double| scene(kind(double)));
         let filter = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("meter"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         });
-        let meter = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("meter"),
-            layout: &fps.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&res.glyphs) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&filter) },
-            ],
+        let (own, glyphs, fps) = (device.clone(), res.glyphs.clone(), screen.clone());
+        let meter = OnDemand::new(move || {
+            let fps = fps("fps", "vs_fps", "fs_fps", Some(wgpu::BlendState::ALPHA_BLENDING), None, true);
+            let group = own.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("meter"),
+                layout: &fps.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&glyphs) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&filter) },
+                ],
+            });
+            (fps, group)
         });
         let average = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Constant,
             dst_factor: wgpu::BlendFactor::OneMinusConstant,
             operation: wgpu::BlendOperation::Add,
         };
+        let flat = |label, vertex, fragment, blend, layout: &wgpu::PipelineLayout, overlay| {
+            let (screen, layout) = (screen.clone(), layout.clone());
+            OnDemand::new(move || screen(label, vertex, fragment, blend, Some(&layout), overlay))
+        };
+        let reflected = Self::model(gpu, res, shader, 1, false);
         Pipelines {
-            resolve: screen("resolve", "vs_sky", "fs_resolve",
-                Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), Some(&studio_layout), true),
-            painted: [false, true].map(|double| scene(Kind::Painted { double })),
-            opaque: [scene(Kind::Opaque { double: false }), scene(Kind::Opaque { double: true })],
-            matte: (quality == Quality::Fast).then(|| [Kind::Matte { double: false }, Kind::Matte { double: true }, Kind::Shell].map(&scene)),
-            blend: [scene(Kind::Blend { double: false }), scene(Kind::Blend { double: true })],
+            resolve: flat("resolve", "vs_sky", "fs_resolve",
+                Some(wgpu::BlendState { color: average, alpha: wgpu::BlendComponent::REPLACE }), &studio_layout, true),
+            painted: sides(|double| Kind::Painted { double }),
+            opaque: sides(|double| Kind::Opaque { double }),
+            matte: sides(|double| Kind::Matte { double }),
+            blend: sides(|double| Kind::Blend { double }),
             decal: scene(Kind::Decal),
-            mirror: Self::model(gpu, res, shader, 1, false)(Kind::Mirror),
-            studio: screen("studio", "vs_studio", "fs_studio", None, Some(&studio_layout), false),
+            mirror: OnDemand::new(move || reflected(Kind::Mirror)),
+            studio: flat("studio", "vs_studio", "fs_studio", None, &studio_layout, false),
+            shell: scene(Kind::Shell),
             sign: scene(Kind::Sign),
             footprint: scene(Kind::Footprint),
-            sky: screen("sky", "vs_gradient", "fs_gradient", None, Some(&frame_layout), false),
-            fps,
+            sky: flat("sky", "vs_gradient", "fs_gradient", None, &frame_layout, false),
             meter,
             shadow,
             ghost: cfg!(target_arch = "wasm32")
@@ -331,15 +372,22 @@ impl Pipelines {
         }
     }
 
+    /// Compiles what these materials are drawn with. The first copy that
+    /// fades comes up mid-drive.
+    fn prepare<'a>(&self, materials: impl Iterator<Item = &'a crate::render::material::MaterialParams>, fast: bool) {
+        for p in materials { let _: &wgpu::RenderPipeline = self.get(kind_of(p, fast)); }
+        for ghost in self.ghost.iter().flatten() { let _: &wgpu::RenderPipeline = ghost; }
+    }
+
     fn get(&self, kind: Kind) -> &wgpu::RenderPipeline {
         match kind {
             Kind::Painted { double } => &self.painted[usize::from(double)],
             Kind::Opaque { double } => &self.opaque[usize::from(double)],
-            Kind::Matte { double } => &self.matte.as_ref().expect("Fast")[usize::from(double)],
+            Kind::Matte { double } => &self.matte[usize::from(double)],
             Kind::Blend { double } => &self.blend[usize::from(double)],
             Kind::Decal => &self.decal,
             Kind::Mirror => &self.mirror,
-            Kind::Shell => &self.matte.as_ref().expect("Fast")[2],
+            Kind::Shell => &self.shell,
             Kind::Sign => &self.sign,
             Kind::Footprint => &self.footprint,
             Kind::Hull => &self.ghost.as_ref().expect("replay")[0],
@@ -602,7 +650,7 @@ impl Renderer {
             source: wgpu::ShaderSource::Wgsl(crate::render::layers::env_gpu::model_shader().into()),
         });
         let budget = effective(&gpu, quality);
-        let pipelines = Pipelines::new(&gpu, &res, &shader, budget, quality);
+        let pipelines = Pipelines::new(&gpu, &res, &shader, budget);
         let frame_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
             size: std::mem::size_of::<FrameUniform>() as u64,
@@ -712,8 +760,8 @@ impl Renderer {
         self.slow_frames = FrameBudget::default();
         self.quality = quality;
         self.budget = effective(&self.gpu, quality);
-        if old.msaa != self.budget.msaa || quality == Quality::Fast && self.pipelines.matte.is_none() {
-            self.pipelines = Pipelines::new(&self.gpu, &self.res, &self.shader, self.budget, quality);
+        if old.msaa != self.budget.msaa {
+            self.pipelines = Pipelines::new(&self.gpu, &self.res, &self.shader, self.budget);
             self.targets = None;
             // The cached body's resolve pipeline matches the sample count.
             self.body_pipelines();
@@ -843,13 +891,21 @@ impl Renderer {
 
     pub fn add_model(&mut self, model: GpuModel) -> ModelId {
         self.shadow_at = None;
+        self.prepare_pipelines(&model);
         self.models.push(model);
         self.dirty = true;
         self.models.len() - 1
     }
 
+    /// Compiles what a model needs as it arrives, not when it first shows.
+    fn prepare_pipelines(&self, model: &GpuModel) {
+        let fast = self.live.is_some() && self.quality == Quality::Fast;
+        self.pipelines.prepare(model.materials.iter().map(|m| &m.params), fast);
+    }
+
     pub fn replace_model(&mut self, id: ModelId, mut model: GpuModel) {
         self.shadow_at = None;
+        self.prepare_pipelines(&model);
         model.set_instances(self.models[id].instances());
         *self.model_mut(id) = model;
     }
@@ -1390,38 +1446,18 @@ impl Renderer {
                 if super::wheels::fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {
                     continue;
                 }
+                let kind = kind_of(p, fast);
                 if p.alpha == Alpha::Opaque {
-                    let kind = if p.lamp.surface == Lamp::SIGN {
-                        Kind::Sign
-                    } else if fast && p.lamp.surface == Lamp::SHELL && !p.double_sided {
-                        Kind::Shell
-                    } else if fast && p.lamp.surface == 0 && (p.unlit ||
-                        (p.roughness >= 0.35 && p.clearcoat == 0. && p.orm_texture.is_none())) {
-                        Kind::Matte { double: p.double_sided }
-                    } else if !p.unlit && matches!(p.lamp.surface, 0 | Lamp::SHELL) {
-                        Kind::Painted { double: p.double_sided }
-                    } else {
-                        Kind::Opaque { double: p.double_sided }
-                    };
                     use_pipeline(&mut pass, &mut current, kind);
                     for copies in m.solid() {
                         m.draw_part(&mut pass, &mut bound, part, copies);
                     }
+                } else if p.alpha == Alpha::Batched {
+                    blended.push(BlendDraw { order: p.order, distance: 0., kind, model: mi, part: pi, instances: m.copies() });
                 } else {
-                    let kind = if p.lamp.surface == Lamp::FOOTPRINT {
-                        Kind::Footprint
-                    } else if p.unlit {
-                        Kind::Decal
-                    } else {
-                        Kind::Blend { double: p.double_sided }
-                    };
-                    if p.alpha == Alpha::Batched {
-                        blended.push(BlendDraw { order: p.order, distance: 0., kind, model: mi, part: pi, instances: m.copies() });
-                    } else {
-                        for ii in m.copies() {
-                            let distance = m.joint(ii, part.joint).position().distance_squared(eye);
-                            blended.push(BlendDraw { order: p.order, distance, kind, model: mi, part: pi, instances: ii..ii + 1 });
-                        }
+                    for ii in m.copies() {
+                        let distance = m.joint(ii, part.joint).position().distance_squared(eye);
+                        blended.push(BlendDraw { order: p.order, distance, kind, model: mi, part: pi, instances: ii..ii + 1 });
                     }
                 }
             }
@@ -1518,8 +1554,9 @@ impl Renderer {
         let crop = self.camera.crop();
         let unit = (h / 360.).clamp(1., 4.).min(w * crop / 100.).min(h / 16.);
         pass.set_viewport((w * (0.5 + 0.15 * crop) - 16. * unit).floor(), (h * 0.105).floor(), 32. * unit, 11. * unit, 0., 1.);
-        pass.set_pipeline(&self.pipelines.fps);
-        pass.set_bind_group(0, &self.pipelines.meter, &[]);
+        let (fps, meter) = &*self.pipelines.meter;
+        pass.set_pipeline(fps);
+        pass.set_bind_group(0, meter, &[]);
         pass.draw(rate * 6..rate * 6 + 6, 0..1);
     }
 }
