@@ -9,7 +9,8 @@ use web_sys::HtmlCanvasElement;
 pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    pub surface: wgpu::Surface<'static>,
+    /// None in tests.
+    surface: Option<wgpu::Surface<'static>>,
     pub config: wgpu::SurfaceConfiguration,
     /// "WebGPU" or "WebGL2", shown in the UI like the TypeScript viewer.
     pub backend: &'static str,
@@ -32,8 +33,22 @@ pub struct Gpu {
     gl: Option<web_sys::WebGl2RenderingContext>,
 }
 
+/// The canvas for one frame. [`Gpu::present`] shows it.
+pub struct Shown {
+    pub texture: wgpu::Texture,
+    /// None in tests, which have no window.
+    surface: Option<wgpu::SurfaceTexture>,
+}
+
 /// The footprint of Depth24Plus on most GPUs, with guaranteed precision.
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Every pipeline comes from here, so that tests know of it.
+pub fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor) -> wgpu::RenderPipeline {
+    #[cfg(all(test, feature = "native"))]
+    super::ledger::compiled(desc.label);
+    device.create_render_pipeline(desc)
+}
 
 /// A pipeline only some looks or models need. Compiling a big shader blocks
 /// the page for up to a tenth of a second, so in the browser it waits until
@@ -261,7 +276,7 @@ impl Gpu {
         Ok(Gpu {
             device,
             queue,
-            surface,
+            surface: Some(surface),
             config,
             backend,
             adapter: {
@@ -291,20 +306,56 @@ impl Gpu {
         if (width, height) != (self.config.width, self.config.height) {
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
         }
     }
 
     /// The next canvas texture, reconfiguring once if the surface went stale.
-    pub fn frame(&self) -> Option<wgpu::SurfaceTexture> {
+    pub fn frame(&self) -> Option<Shown> {
+        let Some(surface) = &self.surface else {
+            let size = wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("canvas"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: self.config.format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None,
+            });
+            return Some(Shown { texture, surface: None });
+        };
         for _ in 0..2 {
-            match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => return Some(f),
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) =>
+                    return Some(Shown { texture: f.texture.clone(), surface: Some(f) }),
                 wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return None,
-                _ => self.surface.configure(&self.device, &self.config),
+                _ => surface.configure(&self.device, &self.config),
             }
         }
         None
+    }
+
+    pub fn present(&self, frame: Shown) {
+        if let Some(surface) = frame.surface { self.queue.present(surface); }
+    }
+
+    /// wgpu's backend that checks every call and draws nothing.
+    #[cfg(all(test, feature = "native"))]
+    pub fn dummy(width: u32, height: u32) -> Gpu {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop.enable = true;
+        let adapter = pollster::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default())).expect("noop");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+            ..Default::default()
+        })).expect("noop");
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        Gpu {
+            device, queue, surface: None, backend: "none", adapter: "none".into(),
+            config: wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT, format, width, height, present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2, alpha_mode: wgpu::CompositeAlphaMode::Auto, view_formats: vec![],
+                color_space: Default::default(),
+            },
+            view_format: format, encode_srgb: true, msaa4: true, independent_blend: true, anisotropic: true,
+        }
     }
 
     /// Placeholder frame for the UI shell: the sky colour.
@@ -329,6 +380,6 @@ impl Gpu {
             ..Default::default()
         });
         self.queue.submit([encoder.finish()]);
-        self.queue.present(frame);
+        self.present(frame);
     }
 }

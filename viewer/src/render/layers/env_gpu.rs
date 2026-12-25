@@ -137,7 +137,7 @@ impl Kit {
             bind_group_layouts: &groups[..if extra.is_some() { 3 } else { 2 }],
             immediate_size: 0,
         });
-        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::render::gpu::render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
             label: Some(d.label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -177,7 +177,7 @@ impl Kit {
             bind_group_layouts: &[Some(&self.res.uniform_layout), Some(d.layout)],
             immediate_size: 0,
         });
-        self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::render::gpu::render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
             label: Some(d.label),
             layout: Some(&layout),
             vertex: wgpu::VertexState {

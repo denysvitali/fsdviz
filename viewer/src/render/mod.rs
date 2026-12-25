@@ -40,6 +40,8 @@ pub mod layers;
 pub mod model;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod noise;
+#[cfg(all(test, feature = "native"))]
+pub mod ledger;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod pages;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

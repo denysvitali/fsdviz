@@ -185,7 +185,7 @@ impl Pipelines {
                 targets.push(Some(wgpu::TextureFormat::R32Uint.into()));
                 targets.push(targets[0].clone());
             }
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            crate::render::gpu::render_pipeline(&device, &wgpu::RenderPipelineDescriptor {
                 label: Some("scene"),
                 layout: Some(&scene_layout),
                 vertex: wgpu::VertexState {
@@ -262,7 +262,7 @@ impl Pipelines {
             immediate_size: 0,
         });
         let (own, module, format) = (device.clone(), shader.clone(), gpu.view_format);
-        let screen = Rc::new(move |label, vertex, fragment, blend, layout: Option<&wgpu::PipelineLayout>, overlay: bool| own.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let screen = Rc::new(move |label, vertex, fragment, blend, layout: Option<&wgpu::PipelineLayout>, overlay: bool| crate::render::gpu::render_pipeline(&own, &wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout,
             vertex: wgpu::VertexState {
@@ -295,7 +295,7 @@ impl Pipelines {
             cache: None,
         }));
         let (own, module) = (device.clone(), shader.clone());
-        let shadow = OnDemand::new(move || own.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let shadow = OnDemand::new(move || crate::render::gpu::render_pipeline(&own, &wgpu::RenderPipelineDescriptor {
             label: Some("shadow"),
             layout: Some(&uniform_layout),
             vertex: wgpu::VertexState {
@@ -1183,6 +1183,13 @@ impl Renderer {
         !self.dirty
     }
 
+    /// Models with a material that no draw in `ledger` covered.
+    #[cfg(all(test, feature = "native"))]
+    pub fn never_drawn(&self, ledger: &super::ledger::Ledger) -> Vec<String> {
+        self.models.iter().enumerate().flat_map(|(id, m)| m.meshes().filter(|mesh| !ledger.drawn.contains(mesh))
+            .map(move |(_, material)| format!("model {id}: {:?}", m.materials[material].params))).collect()
+    }
+
     /// EGL drivers can defer compilation until a particular material and
     /// texture format are first drawn. Exercise the empty instance pools
     /// before capture starts, including rarely seen trucks and signals.
@@ -1399,7 +1406,7 @@ impl Renderer {
         #[cfg(feature = "native")]
         self.gpu.queue.submit([encoder.finish()]);
         if present {
-            self.gpu.queue.present(frame);
+            self.gpu.present(frame);
         }
     }
 

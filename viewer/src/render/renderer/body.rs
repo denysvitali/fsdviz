@@ -42,7 +42,7 @@ impl Lamps {
 impl Body {
     pub fn new(gpu: &Gpu, capture: [wgpu::RenderPipeline; 2], glass: Option<wgpu::RenderPipeline>, samples: u32) -> Self {
         let shader = gpu.device.create_shader_module(wgpu::include_wgsl!("../shaders/body.wgsl"));
-        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::render::gpu::render_pipeline(&gpu.device, &wgpu::RenderPipelineDescriptor {
             label: Some("static body"),
             layout: None,
             vertex: wgpu::VertexState {

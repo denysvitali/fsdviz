@@ -104,7 +104,7 @@ fn cadence(times: &[Duration]) -> (usize, f64) {
 }
 
 pub fn benchmark(window: x11::Window, model: &str, finish: &str, night: bool, start: Option<i64>) -> Result<(), String> {
-    let (mut scene, mut clock) = prepare(window, model, finish)?;
+    let (mut scene, mut clock) = prepare(pollster::block_on(super::Scene::native(window))?, model, finish)?;
     scene.set_night(night);
     let recording = start.map(Recording::open).transpose()?;
     let result = measure(&mut scene, &mut clock, (window.width, window.height), recording)?;

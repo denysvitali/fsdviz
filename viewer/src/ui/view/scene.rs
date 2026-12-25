@@ -280,7 +280,12 @@ impl Scene {
     pub async fn native(window: crate::render::x11::Window) -> Result<Self, String> {
         let renderer = Renderer::new(window, None).await?;
         eprintln!("{} adapter: {}", renderer.gpu.backend, renderer.gpu.adapter);
-        Ok(Self {
+        Ok(Self::on(renderer))
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn on(renderer: Renderer) -> Self {
+        Self {
             renderer: Rc::new(RefCell::new(renderer)),
             state: 0,
             fps_meter: None,
@@ -289,7 +294,7 @@ impl Scene {
             file: RecordFile::none(),
             chased: None,
             bumps: Bumps::default(),
-        })
+        }
     }
 
     #[cfg(feature = "native")]

@@ -377,6 +377,13 @@ impl GpuModel {
         }
     }
 
+    /// What a [`Ledger`](crate::render::ledger::Ledger) has of it once every
+    /// part was drawn.
+    #[cfg(all(test, feature = "native"))]
+    pub fn meshes(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.parts.iter().filter(|p| !self.hidden(p)).map(|p| (Rc::as_ptr(&self.place) as usize, p.material))
+    }
+
     /// One complete copy for the car's discarded startup draw. A body
     /// alone would count as zero copies of a vehicle with moving wheels.
     #[cfg(feature = "native")]
@@ -463,6 +470,8 @@ impl GpuModel {
         if self.hidden(part) { return; }
         let mut draw = |range: Range<u32>, indices: Range<u32>| {
             if range.is_empty() { return; }
+            #[cfg(all(test, feature = "native"))]
+            crate::render::ledger::drew(Rc::as_ptr(&self.place) as usize, part.material);
             if bound.material.replace((self, part.material)) != Some((self, part.material)) {
                 pass.set_bind_group(1, &self.materials[part.material].bind_group, &[]);
             }

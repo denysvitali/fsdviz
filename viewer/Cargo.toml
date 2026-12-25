@@ -67,6 +67,10 @@ image-webp = { version = "0.2", default-features = false }
 leptos = { version = "0.8", features = ["csr"] }
 console_error_panic_hook = "0.1"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A device that checks every call and draws nothing.
+wgpu = { version = "31", default-features = false, features = ["std", "noop"] }
+
 [dev-dependencies]
 image-webp = { version = "0.2", default-features = false }
 

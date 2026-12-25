@@ -50,7 +50,7 @@ impl MipGen {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |format: wgpu::TextureFormat| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = |format: wgpu::TextureFormat| crate::render::gpu::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some("mip"),
             layout: Some(&bindings),
             vertex: wgpu::VertexState {

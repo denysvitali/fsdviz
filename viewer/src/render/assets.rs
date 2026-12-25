@@ -207,6 +207,12 @@ fn ask(hook: &str, name: &str) -> Request {
 /// substitute the wrong model. No network or writable model directory.
 #[cfg(feature = "native")]
 pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
+    // No controller: ours stand in for the car's.
+    #[cfg(test)]
+    if asset == Asset::Pedestrian || Asset::FIRMWARE.contains(&asset) {
+        let name = if asset == Asset::Pedestrian { "pedestrian" } else { "car" };
+        return std::fs::read(format!("{}/../assets/models/{name}.glb", env!("CARGO_MANIFEST_DIR"))).map_err(|e| e.to_string());
+    }
     macro_rules! model {
         ($name:literal) => {
             &include_bytes!(concat!("../../../assets/models/", $name, ".glb"))[..]
@@ -231,7 +237,7 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
     };
     // The controller still sends the car's own versions of the first five.
     // Read past them (they may be empty) to reach what follows.
-    if Asset::VEHICLES[..5].contains(&asset) {
+    if cfg!(not(test)) && Asset::VEHICLES[..5].contains(&asset) {
         read_asset(&mut std::io::stdin().lock(), asset.name(), 0..=16 << 20)?;
     }
     Ok(ours.to_vec())
@@ -239,6 +245,9 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
 
 #[cfg(feature = "native")]
 pub fn plate() -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    return Ok(vec![]);
+    #[cfg(not(test))]
     read_asset(&mut std::io::stdin().lock(), "plate", 0..=1 << 20)
 }
 

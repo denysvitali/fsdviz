@@ -210,8 +210,7 @@ fn measure_draw(preflight: bool, ms: f64, since: &mut Option<f64>) -> bool {
     }
 }
 
-fn prepare(window: x11::Window, model: &str, finish: &str) -> Result<(Scene, Clock), String> {
-    let mut scene = pollster::block_on(Scene::native(window))?;
+fn prepare(mut scene: Scene, model: &str, finish: &str) -> Result<(Scene, Clock), String> {
     scene.set_view(View::Follow);
     let clock = Clock::new(scene.quality());
     scene.set_live_detail(clock.budget.detail());
@@ -238,10 +237,17 @@ fn prepare(window: x11::Window, model: &str, finish: &str) -> Result<(Scene, Clo
     Ok((scene, clock))
 }
 
+/// Compile the studio and articulated body before starting capture. The first
+/// batch selects the actual Park or Drive camera.
+fn rehearse_park(scene: &mut Scene, live: &Window) {
+    scene.live_camera(true, (0., 0.), 1., true);
+    scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 0.);
+}
+
 /// `scenery`: the controller answers tile requests, with this Google
 /// routing (it holds the key); None: no scenery.
 pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Google>) -> Result<(), String> {
-    let (mut scene, mut clock) = prepare(window, model, finish)?;
+    let (mut scene, mut clock) = prepare(pollster::block_on(Scene::native(window))?, model, finish)?;
     let (tiles, outbox) = if let Some(google) = scenery {
         let (pipe, tiles, outbox) = wire::Pipe::new(google);
         scene.set_scenery(Box::new(pipe));
@@ -252,10 +258,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
     let online = scenery.is_some();
     let mut layers = Layers::default();
     let mut live = Window::default();
-    // Compile the studio and articulated body before starting capture.
-    // The first batch selects the actual Park or Drive camera.
-    scene.live_camera(true, (0., 0.), 1., true);
-    scene.draw(&Frame::live(&live.drive, 0.), &live.drive, 0.);
+    rehearse_park(&mut scene, &live);
     let mut out = io::stdout().lock();
     out.write_all(b"R").and_then(|_| out.flush()).map_err(|e| e.to_string())?;
 
@@ -375,6 +378,45 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::{ledger, quality::LiveDetail, renderer::Renderer, Gpu};
+
+    /// The controller hands back to stock after a second without a frame. A
+    /// driver may compile a shader only as something is first drawn with it.
+    #[test]
+    fn the_pane_draws_every_model_before_it_is_ready_and_compiles_nothing_after() {
+        let window = x11::Window { xid: 0, width: 740, height: 1100 };
+        let scene = Scene::on(Renderer::with_gpu(window, Gpu::dummy(window.width, window.height), None));
+        let finish = r#"{"color":0,"metallic":0,"roughness":0.5,"trim":"black"}"#;
+        let (mut scene, _) = prepare(scene, "Model3", finish).unwrap();
+        rehearse_park(&mut scene, &Window::default());
+        let ready = ledger::take();
+        assert!(ready.compiled.len() > 40, "{:?}", ready.compiled);
+        assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
+
+        // Half a minute of the demo, in every look the controller can ask for.
+        let mut live = Window::default();
+        let looks = [LiveLighting::Full, LiveLighting::Compact, LiveLighting::Unshadowed, LiveLighting::Fast].into_iter()
+            .flat_map(|lighting| [DisplayMode::Satellite, DisplayMode::Hybrid, DisplayMode::Map].map(|mode| (lighting, mode))).cycle();
+        let mut looks = looks.enumerate();
+        let mut next = 0.;
+        let demo = &include_bytes!("../../../public/examples/zurich.fsdv2")[..];
+        let _ = recording::pump(demo, 0, |batch| {
+            live.push(&batch.frames).unwrap();
+            let time = live.drive.log().duration;
+            if time < next { return true; }
+            next = time + 1.2;
+            let (i, (lighting, mode)) = looks.next().unwrap();
+            scene.set_night(i / 12 % 2 == 1);
+            scene.set_live_detail(LiveDetail { lighting, scale: 1., replay: false });
+            scene.live_camera(i % 7 == 6, (0., 0.), 1., true);
+            scene.state = if i % 5 == 4 { 127 } else { 0 };
+            let layers = Layers::default().show(mode);
+            scene.draw(&Frame { layers, ..Frame::live(&live.drive, time) }, &live.drive, 1000. * time);
+            time < 30.
+        });
+        assert!(next > 30.);
+        assert_eq!(ledger::take().compiled, [""; 0]);
+    }
 
     #[test]
     fn overlapping_draws_do_not_lower_live_quality() {

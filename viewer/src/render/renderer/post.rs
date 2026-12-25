@@ -64,7 +64,7 @@ impl Post {
         let filter = wgpu::BindGroupLayoutEntry { binding: 3, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), ..grade };
         let entries = [grade, texture(1), filter, texture(2)];
         let layouts = [3, 4].map(|count| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post"), entries: &entries[..count] }));
-        let pipeline = |entry, format, blend| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = |entry, format, blend| crate::render::gpu::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
             label: Some(entry),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("post"), bind_group_layouts: &[Some(&layouts[usize::from(entry == "fs_finish")])], immediate_size: 0,

@@ -88,7 +88,7 @@ impl Backdrop {
             bind_group_layouts: &[Some(&kit.res.frame_layout), Some(layout)],
             immediate_size: 0,
         });
-        kit.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::render::gpu::render_pipeline(&kit.device, &wgpu::RenderPipelineDescriptor {
             label: Some("road backdrop"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: module.module(kit.target), entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },

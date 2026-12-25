@@ -10,15 +10,15 @@ const INVALID: &str = "Invalid benchmark recording";
 // Match fsdlog.streamFrames. A display slot may consume several batches.
 const BATCH_NS: i64 = 4_000_000;
 
-struct Batch {
+pub(super) struct Batch {
     at: i64,
     max_gap: i64,
-    frames: Vec<u8>,
+    pub frames: Vec<u8>,
 }
 
 type Item = Result<Batch, &'static str>;
 
-fn pump(mut file: impl Read, skip: i64, mut send: impl FnMut(Batch) -> bool) -> Result<(), &'static str> {
+pub(super) fn pump(mut file: impl Read, skip: i64, mut send: impl FnMut(Batch) -> bool) -> Result<(), &'static str> {
     if skip < 0 {
         return Err(INVALID);
     }

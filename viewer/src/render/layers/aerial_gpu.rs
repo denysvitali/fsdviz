@@ -376,7 +376,7 @@ impl AerialPainter {
             bind_group_layouts: &[Some(layout)],
             immediate_size: 0,
         });
-        kit.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        crate::render::gpu::render_pipeline(&kit.device, &wgpu::RenderPipelineDescriptor {
             label: Some("roof photo"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
