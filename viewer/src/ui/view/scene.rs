@@ -19,7 +19,7 @@ use crate::analysis::pose::{display_pose, poses_at, replay_pose, with_poses, Pos
 use crate::analysis::ride::{self, Ride};
 use crate::analysis::route::{route_index, Pose};
 use crate::log::model::{Indicator, Log};
-use crate::render::assets::Asset;
+use crate::render::assets::{self, Asset};
 use crate::render::camera::{self, GroundPose, Relative, TrackBox, View};
 use crate::render::frame::{self, RecordFile, SceneLayer, Status};
 use crate::render::layers::{indicators, traffic, traffic_mesh};
@@ -464,22 +464,26 @@ impl Scene {
         out
     }
 
-    /// Loads the recording car; resolves once it shows.
+    /// Loads the recording car, from a request already on its way if there
+    /// is one; resolves once it shows.
     #[cfg(target_arch = "wasm32")]
-    pub fn set_model(&self, asset: Asset) -> impl std::future::Future<Output = Result<(), String>> + 'static {
-        self.load_model(Some(asset), None)
+    pub fn set_model(&self, asset: Asset, early: Option<assets::Request>) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+        self.load_model(Some(asset), early, None)
     }
 
     pub async fn set_live_model(&self, model: &str, finish: &str, plate: Vec<u8>) -> Result<(), String> {
-        self.load_model(Asset::firmware(model), Some((Finish::parse(finish)?, plate))).await
+        self.load_model(Asset::firmware(model), None, Some((Finish::parse(finish)?, plate))).await
     }
 
-    fn load_model(&self, asset: Option<Asset>, live: Option<(Finish, Vec<u8>)>) -> impl std::future::Future<Output = Result<(), String>> + 'static {
+    fn load_model(&self, asset: Option<Asset>, early: Option<assets::Request>, live: Option<(Finish, Vec<u8>)>) -> impl std::future::Future<Output = Result<(), String>> + 'static {
         let (renderer, ego) = (self.renderer.clone(), self.ego.clone());
         async move {
             let asset = asset.ok_or("Unknown model")?;
             let up = renderer.borrow().uploader();
-            let bytes = crate::render::assets::load(asset).await?;
+            let bytes = match early {
+                Some(request) => request.bytes().await?,
+                None => assets::load(asset).await?,
+            };
             let (mut data, mut rig, lamps) = parse(asset, &bytes).await.map_err(|e| format!("{}: {e}", asset.name()))?;
             if let Some((finish, plate)) = &live {
                 finish.apply(&mut data.materials);
@@ -513,7 +517,7 @@ impl Scene {
                 }
                 None => (r.add_model(model), r.add_model(ground)),
             };
-            let base = Instance::new(Mat4::from_translation(Vec3::new(0., 0.012, rig.body_z())));
+            let base = Instance::new(Mat4::from_translation(Vec3::new(0., 0.012, rig.body_z()))).of_joints(JOINTS);
             r.model_mut(id).set_instances(&[base; JOINTS]);
             r.cache_ego(id);
             *ego = Some(Ego { body: id, contacts, middle, rig, travel: Travel::default() });

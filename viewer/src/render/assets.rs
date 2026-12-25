@@ -134,27 +134,70 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
     if asset == Asset::Custom {
         return super::garage::load().await;
     }
-    served(if asset.traffic() { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" }, asset.name()).await
+    request(asset).bytes().await
+}
+
+/// Asks the page for a model right away. Several on their way at once arrive
+/// sooner than one after the other.
+#[cfg(target_arch = "wasm32")]
+pub fn request(asset: Asset) -> Request {
+    ask(if asset.traffic() { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" }, asset.name())
+}
+
+/// The controller's stream has an order of its own: read when it's its turn.
+#[cfg(feature = "native")]
+pub fn request(asset: Asset) -> Request {
+    Request(asset)
+}
+
+/// Bytes on their way.
+#[cfg(target_arch = "wasm32")]
+pub struct Request {
+    name: String,
+    reply: Result<JsFuture, String>,
+}
+
+#[cfg(feature = "native")]
+pub struct Request(Asset);
+
+impl Request {
+    #[cfg(target_arch = "wasm32")]
+    pub async fn bytes(self) -> Result<Vec<u8>, String> {
+        let Request { name, reply } = self;
+        let value = reply?.await.map_err(|e| failed(&name, e))?;
+        if !value.is_instance_of::<js_sys::ArrayBuffer>() {
+            return Err(format!("{name} is not available here"));
+        }
+        Ok(js_sys::Uint8Array::new(&value).to_vec())
+    }
+
+    #[cfg(feature = "native")]
+    pub async fn bytes(self) -> Result<Vec<u8>, String> {
+        load(self.0).await
+    }
 }
 
 /// A sky photo (layers/env_sky.rs), from the files beside the viewer.
 #[cfg(target_arch = "wasm32")]
 pub async fn photo(name: &str) -> Result<Vec<u8>, String> {
-    served("__FSDVIZ_PHOTO__", name).await
+    ask("__FSDVIZ_PHOTO__", name).bytes().await
 }
 
-/// Bytes the page returns for `name`.
 #[cfg(target_arch = "wasm32")]
-async fn served(hook: &str, name: &str) -> Result<Vec<u8>, String> {
-    let fail = |e: JsValue| format!("{name}: {}", e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())));
-    let hook = js_sys::Reflect::get(&js_sys::global(), &hook.into()).map_err(fail)?;
-    let hook = hook.dyn_ref::<js_sys::Function>().ok_or_else(|| format!("{name}: the page has no loader"))?;
-    let promise = hook.call1(&JsValue::NULL, &name.into()).map_err(fail)?;
-    let value = JsFuture::from(js_sys::Promise::resolve(&promise)).await.map_err(fail)?;
-    if !value.is_instance_of::<js_sys::ArrayBuffer>() {
-        return Err(format!("{name} is not available here"));
-    }
-    Ok(js_sys::Uint8Array::new(&value).to_vec())
+fn failed(name: &str, e: JsValue) -> String {
+    format!("{name}: {}", e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())))
+}
+
+/// Bytes the page's `hook` returns for `name`.
+#[cfg(target_arch = "wasm32")]
+fn ask(hook: &str, name: &str) -> Request {
+    let reply = || {
+        let hook = js_sys::Reflect::get(&js_sys::global(), &hook.into()).map_err(|e| failed(name, e))?;
+        let hook = hook.dyn_ref::<js_sys::Function>().ok_or_else(|| format!("{name}: the page has no loader"))?;
+        let promise = hook.call1(&JsValue::NULL, &name.into()).map_err(|e| failed(name, e))?;
+        Ok(JsFuture::from(js_sys::Promise::resolve(&promise)))
+    };
+    Request { name: name.into(), reply: reply() }
 }
 
 /// The controller sends the converted GLBs once at startup, before the

@@ -154,8 +154,8 @@ pub fn underbody(up: &Uploader, size: Vec3, axles: &[f32]) -> GpuModel {
     GpuModel::from_parts(up, &[(quad, params)], Some(&texture))
 }
 
-async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
-    let bytes = assets::load(asset).await?;
+async fn vehicle(up: &Uploader, asset: Asset, request: assets::Request) -> Result<VehicleModel, String> {
+    let bytes = request.bytes().await?;
     let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
     let ground = underbody(up, v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
     let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
@@ -173,8 +173,8 @@ async fn pedestrian(up: &Uploader) -> Result<(GpuModel, Vec3), String> {
 async fn load(up: Uploader) -> Loaded {
     let warn = crate::render::warn;
     let mut loaded = Loaded::default();
-    for asset in Asset::VEHICLES {
-        let v = vehicle(&up, asset).await.map_err(warn).ok();
+    for (asset, request) in Asset::VEHICLES.map(|asset| (asset, assets::request(asset))) {
+        let v = vehicle(&up, asset, request).await.map_err(warn).ok();
         if v.is_none() {
             loaded.missing.push(asset.name());
         }
@@ -229,7 +229,7 @@ impl Traffic {
                     self.awaited += 1;
                     let up = r.uploader();
                     crate::render::spawn_local(async move {
-                        let model = vehicle(&up, asset).await.map_err(crate::render::warn).ok();
+                        let model = vehicle(&up, asset, assets::request(asset)).await.map_err(crate::render::warn).ok();
                         *cell.borrow_mut() = Some(model);
                     });
                 }

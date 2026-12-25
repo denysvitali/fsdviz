@@ -232,12 +232,18 @@ pub fn Player(
         f
     });
     // The recording car: shows "Loading <model>…" until it is on the GPU.
+    // Its file is fetched while the GPU starts.
+    let early = StoredValue::new_local(None::<(Asset, assets::Request)>);
     Effect::new(move |_| {
         let m = model.get();
         if !ready.get() {
+            if m != Asset::Custom && early.with_value(|e| e.as_ref().is_none_or(|e| e.0 != m)) {
+                early.set_value(Some((m, assets::request(m))));
+            }
             return;
         }
-        let Some(load) = scene.with_value(|sc| sc.as_ref().map(|sc| sc.set_model(m))) else { return };
+        let request = early.try_update_value(Option::take).flatten().filter(|e| e.0 == m).map(|e| e.1);
+        let Some(load) = scene.with_value(|sc| sc.as_ref().map(|sc| sc.set_model(m, request))) else { return };
         loading.set(true);
         model_error.set(String::new());
         let on = graphics.get_untracked();

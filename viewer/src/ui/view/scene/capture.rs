@@ -152,7 +152,7 @@ impl Capture {
         detail.lighting = lighting;
         scene.set_live_detail(detail);
         scene.set_view(View::Follow);
-        scene.set_model(Asset::Generic).await?;
+        scene.set_model(Asset::Generic, None).await?;
         // `osm` is the map with its requests limited to OpenFreeMap (capture.mjs).
         let background = if background == "osm" { "map" } else { background };
         let layers = Layers::default().show(DisplayMode::background(background).ok_or("Unknown background")?);
