@@ -2,16 +2,16 @@
 //! an instance buffer, so one model draws any number of copies (traffic
 //! pools) with one draw per material. Its wheels and doors move in the same
 //! draw: every vertex names its joint. On WebGL every vertex buffer change costs
-//! about four calls per attribute, so parts share buffers and [`Bound`]
+//! about four calls per attribute, so all models share pages.rs and [`Bound`]
 //! skips what the previous draw left bound. Instances are a uniform array
 //! indexed by the shader: moving on to other copies sets no attributes.
 use crate::render::glb::{ModelData, Part};
 use crate::render::material::{Alpha, MaterialParams, Role};
+use crate::render::pages::{Page, Pages, Place};
 use crate::render::texture::{self, MipGen};
 use crate::render::uniforms::Instance;
 use crate::render::wheels::{fixed_panel, FIRST_PANEL, JOINTS};
 use glam::Vec3;
-use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 use crate::render::gpu::filled_buffer;
@@ -32,6 +32,8 @@ pub struct Resources {
     /// Models and scenery use the same mip pipelines on this device.
     pub(super) mips: Rc<MipGen>,
     pub(super) paint: std::cell::OnceCell<super::layers::env_gpu::Shader>,
+    /// The meshes of all models.
+    pages: std::cell::RefCell<Pages>,
 }
 
 /// What uploading needs, cloned out of the renderer so async loads never
@@ -163,6 +165,7 @@ impl Resources {
             white_linear: texture::solid(device, queue, [255; 4], wgpu::TextureFormat::Rgba8Unorm),
             mips: Rc::new(MipGen::new(device)),
             paint: Default::default(),
+            pages: Pages::new("models", &STRIDES, [160 << 10, 512 << 10]).into(),
         }
     }
 }
@@ -171,22 +174,10 @@ impl Resources {
 pub struct GpuPart {
     /// Whether it moves, and where its glass is. The first one, if several.
     pub(super) joint: u32,
-    /// Into [`GpuModel::streams`], and the part's indices there.
-    stream: usize,
+    /// In the model's page.
     indices: Range<u32>,
     far: Option<Range<u32>>,
     pub material: usize,
-}
-
-/// Vertices and indices of neighbouring parts. WebGL2 has no base vertex:
-/// indices count from the start of the stream.
-struct Streams {
-    positions: wgpu::Buffer,
-    normals: wgpu::Buffer,
-    /// Zeros for parts without texture coordinates.
-    uvs: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    index_format: wgpu::IndexFormat,
 }
 
 /// Instances a draw can reach: `array<Instance, 160>` in model.wgsl. Fits
@@ -202,7 +193,7 @@ const INSTANCES: u32 = 2;
 /// else set buffers or groups 1 and 2.
 #[derive(Default)]
 pub struct Bound {
-    stream: Option<(*const GpuModel, usize)>,
+    page: Option<*const Page>,
     /// The model and its [`WINDOW`].
     instances: Option<(*const GpuModel, u32)>,
     material: Option<(*const GpuModel, usize)>,
@@ -243,7 +234,7 @@ pub struct GpuModel {
     pub min: Vec3,
     pub max: Vec3,
     pub visible: bool,
-    streams: Vec<Streams>,
+    place: Rc<Place>,
     /// A car's shell with its windows painted on (material.rs), all doors
     /// shut: nothing shows of the cabin.
     closed: bool,
@@ -251,8 +242,8 @@ pub struct GpuModel {
     fading: bool,
     /// Instances to a copy, one after the other.
     joints: u32,
-    /// Stream and indices that cast a shadow, with and without the cabin.
-    casters: [Vec<(usize, Range<u32>)>; 2],
+    /// Indices that cast a shadow, with and without the cabin.
+    casters: [Vec<Range<u32>>; 2],
     pub(super) traffic: Option<TrafficCopies>,
     instances: Vec<Instance>,
     instance_buffer: Option<(wgpu::Buffer, wgpu::BindGroup)>,
@@ -340,19 +331,22 @@ impl GpuModel {
                 turns: joints == JOINTS as u32 && !fixed_panel(joint),
             }
         }).collect();
-        let (streams, parts) = upload_parts(up, meshes, &traits);
+        let (vertices, indices, mut parts) = lay_out(meshes, &traits);
+        let place = up.res.pages.borrow_mut().add(&up.device, &up.queue, &vertices.each_ref().map(Vec::as_slice), &indices);
+        let first = place.indices().start;
+        for r in parts.iter_mut().flat_map(|p| std::iter::once(&mut p.indices).chain(&mut p.far)) { *r = r.start + first..r.end + first; }
         let casters = [false, true].map(|closed| {
             let mut runs: Vec<_> = parts.iter().filter(|p| {
                 let m = &materials[p.material].params;
                 m.casts_shadow && !(closed && m.role == Role::Interior)
             // The traffic silhouette is shared by all distances in the sun pass.
-            }).map(|p| (p.stream, p.far.as_ref().unwrap_or(&p.indices).clone())).collect();
-            runs.sort_by_key(|(stream, indices)| (*stream, indices.start));
+            }).map(|p| p.far.as_ref().unwrap_or(&p.indices).clone()).collect();
+            runs.sort_by_key(|r| r.start);
             joined(runs)
         });
         GpuModel {
             parts,
-            streams,
+            place,
             materials,
             min,
             max,
@@ -472,7 +466,7 @@ impl GpuModel {
             if bound.material.replace((self, part.material)) != Some((self, part.material)) {
                 pass.set_bind_group(1, &self.materials[part.material].bind_group, &[]);
             }
-            self.draw_windows(pass, bound, part.stream, range, indices, false);
+            self.draw_windows(pass, bound, range, indices, false);
         };
         if let Some(far) = &part.far {
             let near = self.traffic.map_or(u32::MAX, |copies| copies.near);
@@ -486,21 +480,20 @@ impl GpuModel {
 
     /// Draws every shadow caster into the sun's depth map.
     pub fn draw_shadow(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound) {
-        for (stream, indices) in &self.casters[usize::from(self.closed)] {
-            self.draw_windows(pass, bound, *stream, copies(self.count(), self.traffic, true), indices.clone(), true);
+        for indices in &self.casters[usize::from(self.closed)] {
+            self.draw_windows(pass, bound, copies(self.count(), self.traffic, true), indices.clone(), true);
         }
     }
 
-    fn draw_windows(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, stream: usize, range: Range<u32>, indices: Range<u32>, shadow: bool) {
+    fn draw_windows(&self, pass: &mut wgpu::RenderPass, bound: &mut Bound, range: Range<u32>, indices: Range<u32>, shadow: bool) {
         let Some((_, instances)) = self.instance_buffer.as_ref().filter(|_| !range.is_empty()) else { return };
-        if bound.stream.replace((self, stream)) != Some((self, stream)) {
-            let s = &self.streams[stream];
-            pass.set_vertex_buffer(0, s.positions.slice(..));
-            if !shadow {
-                pass.set_vertex_buffer(1, s.normals.slice(..));
-                pass.set_vertex_buffer(2, s.uvs.slice(..));
+        let page = &self.place.page;
+        if bound.page.replace(Rc::as_ptr(page)) != Some(Rc::as_ptr(page)) {
+            // The sun reads positions alone.
+            for (slot, buffer) in page.vertices.iter().take(if shadow { 1 } else { STRIDES.len() }).enumerate() {
+                pass.set_vertex_buffer(slot as u32, buffer.slice(..));
             }
-            pass.set_index_buffer(s.indices.slice(..), s.index_format);
+            pass.set_index_buffer(page.indices.slice(..), wgpu::IndexFormat::Uint32);
         }
         let each = window_copies(self.joints);
         for (window, copies) in windows(range, each) {
@@ -520,13 +513,13 @@ fn windows(range: Range<u32>, each: u32) -> impl Iterator<Item = (u32, Range<u32
     })
 }
 
-/// Joins neighbours with the same key and adjoining ranges.
-fn joined<K: PartialEq>(runs: Vec<(K, Range<u32>)>) -> Vec<(K, Range<u32>)> {
-    let mut out: Vec<(K, Range<u32>)> = vec![];
-    for (key, r) in runs {
+/// Joins adjoining ranges.
+fn joined(runs: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    let mut out: Vec<Range<u32>> = vec![];
+    for r in runs {
         match out.last_mut() {
-            Some((k, last)) if *k == key && last.end == r.start => last.end = r.end,
-            _ => out.push((key, r)),
+            Some(last) if last.end == r.start => last.end = r.end,
+            _ => out.push(r),
         }
     }
     out
@@ -544,7 +537,7 @@ struct Traits {
 }
 
 impl Traits {
-    /// Each stream holds all full lists, then the simplified ones, in this
+    /// The indices hold all full lists, then the simplified ones, in this
     /// order. What casts a shadow without one ends the first half: the sun
     /// goes on from there without a gap.
     fn place(&self) -> (bool, bool, usize, bool) {
@@ -577,108 +570,69 @@ impl Resources {
     }
 }
 
-/// Which parts share a stream, and each one's first vertex in it. Streams
-/// stay within 16-bit indices, except for a part too large on its own.
-/// 65535 restarts a strip in WebGL2, so it is never an index.
-fn share(vertices: &[u32]) -> Vec<(usize, u32)> {
-    const MOST: u32 = 65535;
-    let (mut stream, mut used) = (0, 0);
-    vertices.iter().map(|&n| {
-        if used > 0 && used + n > MOST {
-            (stream, used) = (stream + 1, 0);
-        }
-        used += n;
-        (stream, used - n)
-    }).collect()
-}
-
-/// One vertex attribute of a part, None when it has none.
-type Bytes = for<'a> fn(&'a Part<'_>, u32) -> Option<Cow<'a, [u8]>>;
+/// Bytes to a vertex: position and joint, normal, UVs.
+const STRIDES: [usize; 3] = [16, 4, 8];
 
 /// Positions with the vertex's joint for a fourth coordinate (model.wgsl
 /// `own`): the sun pass reads nothing else, and an attribute more costs five
 /// WebGL calls per model.
-fn jointed(part: &Part<'_>, joint: u32) -> Vec<u8> {
+fn jointed(part: &Part<'_>, joint: u32, out: &mut Vec<u8>) {
     let w = (joint as f32).to_le_bytes();
-    let mut out = Vec::with_capacity(part.positions.len() / 3 * 4);
     for p in part.positions.as_chunks::<12>().0 {
         out.extend_from_slice(p);
         out.extend_from_slice(&w);
     }
-    out
 }
 
-fn upload_parts(up: &Uploader, meshes: &[(&Part<'_>, usize, u32)], traits: &[Traits]) -> (Vec<Streams>, Vec<GpuPart>) {
+/// The model's vertices, its indices and what each draw covers.
+fn lay_out(meshes: &[(&Part<'_>, usize, u32)], traits: &[Traits]) -> ([Vec<u8>; 3], Vec<u32>, Vec<GpuPart>) {
     let mut order: Vec<usize> = (0..meshes.len()).collect();
     order.sort_by_key(|&i| traits[i].place());
-    let places = share(&order.iter().map(|&i| meshes[i].0.vertex_count).collect::<Vec<_>>());
+    let count: usize = meshes.iter().map(|m| m.0.vertex_count as usize).sum();
+    let mut vertices = STRIDES.map(|stride| Vec::with_capacity(count * stride));
+    let mut indices: Vec<u32> = vec![];
+    let mut firsts = vec![];
+    let full: Vec<_> = order.iter().map(|&i| {
+        let m = meshes[i].0;
+        let first = (vertices[0].len() / STRIDES[0]) as u32;
+        firsts.push(first);
+        let [positions, normals, uvs] = &mut vertices;
+        jointed(m, traits[i].joint, positions);
+        normals.extend_from_slice(&m.normals);
+        let end = (first + m.vertex_count) as usize;
+        if let Some(own) = &m.uvs { uvs.extend_from_slice(own); }
+        // Zeros for parts without texture coordinates.
+        uvs.resize(end * STRIDES[2], 0);
+        let start = indices.len() as u32;
+        if m.index_u32 {
+            indices.extend(m.indices.chunks_exact(4).map(|i| first + u32::from_le_bytes([i[0], i[1], i[2], i[3]])));
+        } else {
+            indices.extend(m.indices.chunks_exact(2).map(|i| first + u32::from(u16::from_le_bytes([i[0], i[1]]))));
+        }
+        indices.truncate((start + m.index_count) as usize);
+        start..indices.len() as u32
+    }).collect();
     // Drawn in the order given, as glass of one order depends on it.
     let mut parts: Vec<(usize, GpuPart)> = Vec::with_capacity(meshes.len());
-    let mut streams = vec![];
-    for stream in 0..places.last().map_or(0, |p| p.0 + 1) {
-        let members = || order.iter().zip(&places).filter(move |(_, p)| p.0 == stream).map(|(&i, p)| (i, meshes[i].0, p.1));
-        let vertices = members().map(|(_, m, _)| u64::from(m.vertex_count)).sum::<u64>();
-        // New buffers are zero-initialised: parts without UVs need no write.
-        let buffer = |label: &str, stride: u64, bytes: Bytes| {
-            let buffer = up.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: vertices * stride,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            for (i, m, first) in members() {
-                if let Some(bytes) = bytes(m, traits[i].joint) {
-                    up.queue.write_buffer(&buffer, u64::from(first) * stride, &bytes);
-                }
-            }
-            buffer
-        };
-        let mut indices: Vec<u32> = vec![];
-        let full: Vec<_> = members().map(|(_, m, first)| {
+    let mut last: Option<usize> = None;
+    for ((&i, first), indices_of) in order.iter().zip(firsts).zip(full) {
+        let far = meshes[i].0.far.as_ref().map(|bytes| {
             let start = indices.len() as u32;
-            if m.index_u32 {
-                indices.extend(m.indices.chunks_exact(4).map(|i| first + u32::from_le_bytes([i[0], i[1], i[2], i[3]])));
-            } else {
-                indices.extend(m.indices.chunks_exact(2).map(|i| first + u32::from(u16::from_le_bytes([i[0], i[1]]))));
-            }
-            indices.truncate((start + m.index_count) as usize);
+            indices.extend(bytes.as_chunks::<2>().0.iter().map(|&i| first + u32::from(u16::from_le_bytes(i))));
             start..indices.len() as u32
-        }).collect();
-        let mut last: Option<usize> = None;
-        for ((i, m, first), indices_of) in members().zip(full) {
-            let far = m.far.as_ref().map(|bytes| {
-                let start = indices.len() as u32;
-                indices.extend(bytes.as_chunks::<2>().0.iter().map(|&i| first + u32::from(u16::from_le_bytes(i))));
-                start..indices.len() as u32
-            });
-            if last.replace(i).is_some_and(|before| traits[before].joins(&traits[i])) {
-                let (at, part) = parts.last_mut().expect("the one before");
-                *at = (*at).min(i);
-                part.joint = part.joint.min(traits[i].joint);
-                part.indices.end = indices_of.end;
-                if let (Some(whole), Some(far)) = (&mut part.far, far) { whole.end = far.end; }
-            } else {
-                parts.push((i, GpuPart { joint: traits[i].joint, stream, indices: indices_of, far, material: traits[i].material }));
-            }
-        }
-        let index_format = if vertices > 65535 { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
-        let narrow: Vec<u16>;
-        let contents: &[u8] = if index_format == wgpu::IndexFormat::Uint32 {
-            bytemuck::cast_slice(&indices)
-        } else {
-            narrow = indices.iter().map(|&i| i as u16).collect();
-            bytemuck::cast_slice(&narrow)
-        };
-        streams.push(Streams {
-            positions: buffer("positions", 16, |p, joint| Some(Cow::Owned(jointed(p, joint)))),
-            normals: buffer("normals", 4, |p, _| Some(Cow::Borrowed(&p.normals))),
-            uvs: buffer("uvs", 8, |p, _| p.uvs.as_deref().map(Cow::Borrowed)),
-            indices: filled_buffer(&up.device, &up.queue, "indices", contents, wgpu::BufferUsages::INDEX),
-            index_format,
         });
+        if last.replace(i).is_some_and(|before| traits[before].joins(&traits[i])) {
+            let (at, part) = parts.last_mut().expect("the one before");
+            *at = (*at).min(i);
+            part.joint = part.joint.min(traits[i].joint);
+            part.indices.end = indices_of.end;
+            if let (Some(whole), Some(far)) = (&mut part.far, far) { whole.end = far.end; }
+        } else {
+            parts.push((i, GpuPart { joint: traits[i].joint, indices: indices_of, far, material: traits[i].material }));
+        }
     }
     parts.sort_by_key(|(at, _)| *at);
-    (streams, parts.into_iter().map(|(_, part)| part).collect())
+    (vertices, indices, parts.into_iter().map(|(_, part)| part).collect())
 }
 
 /// Vertex layouts (model.wgsl `VertexIn`): positions and joints, normals, UVs.
@@ -690,9 +644,10 @@ pub fn vertex_layouts(shadow: bool) -> Vec<Option<wgpu::VertexBufferLayout<'stat
     let layout = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| {
         Some(wgpu::VertexBufferLayout { array_stride: stride, step_mode: wgpu::VertexStepMode::Vertex, attributes })
     };
-    let mut layouts = vec![layout(16, &POSITION_ATTRIBUTES)];
+    let [position, normal, uv] = STRIDES.map(|stride| stride as u64);
+    let mut layouts = vec![layout(position, &POSITION_ATTRIBUTES)];
     if !shadow {
-        layouts.extend([layout(4, &NORMAL_ATTRIBUTES), layout(8, &UV_ATTRIBUTES)]);
+        layouts.extend([layout(normal, &NORMAL_ATTRIBUTES), layout(uv, &UV_ATTRIBUTES)]);
     }
     layouts
 }
@@ -700,13 +655,23 @@ pub fn vertex_layouts(shadow: bool) -> Vec<Option<wgpu::VertexBufferLayout<'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::borrow::Cow;
 
     #[test]
-    fn parts_share_streams_that_fit_16_bit_indices() {
-        assert_eq!(share(&[10, 20, 30]), [(0, 0), (0, 10), (0, 30)]);
-        assert_eq!(share(&[65_000, 535, 1]), [(0, 0), (0, 65_000), (1, 0)]);
-        assert_eq!(share(&[5, 90_000, 5]), [(0, 0), (1, 0), (2, 0)]);
-        assert!(share(&[]).is_empty());
+    fn a_model_lays_out_whole_lists_before_simplified_ones() {
+        let part = |x: f32, uvs: &[[f32; 2]]| Part::from_arrays(&[[x, 0., 0.]; 3], &[[0., 1., 0.]; 3], uvs, &[0, 1, 2]);
+        let mut wheel = part(2., &[]);
+        wheel.far = Some(Cow::Owned([2u16, 1, 0].iter().flat_map(|i| i.to_le_bytes()).collect()));
+        let body = part(1., &[[0.5; 2]; 3]);
+        let t = |far, material| Traits { material, joint: material as u32, far, casts: true, merges: true, turns: false };
+        // The simplified one goes ahead of the body, but keeps its turn.
+        let ([positions, normals, uvs], indices, parts) = lay_out(&[(&body, 0, 0), (&wheel, 1, 1)], &[t(false, 0), t(true, 1)]);
+        assert_eq!(indices, [0, 1, 2, 3, 4, 5, 2, 1, 0]);
+        assert_eq!([&parts[0].indices, &parts[1].indices, parts[1].far.as_ref().unwrap()], [&(3..6), &(0..3), &(6..9)]);
+        assert_eq!([positions.len(), normals.len(), uvs.len()], STRIDES.map(|stride| 6 * stride));
+        let floats = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|&v| f32::from_le_bytes(v)).collect::<Vec<_>>();
+        assert_eq!(floats(&positions)[..4], [2., 0., 0., 1.]);
+        assert_eq!(floats(&uvs)[..], [[0.; 6], [0.5; 6]].concat());
     }
 
     #[test]
@@ -746,16 +711,8 @@ mod tests {
         let draws = 1 + order.windows(2).filter(|w| !traits[w[0]].joins(&traits[w[1]])).count();
         assert_eq!(draws, 4);
         // Every list is ten long. The simplified ones of 0, 3 and 5 follow.
-        let runs = vec![((), 60..70), ((), 70..80), ((), 80..90), ((), 90..100)];
-        assert_eq!(joined(runs), [((), 60..100)]);
+        assert_eq!(joined(vec![60..70, 70..80, 80..90, 90..100, 110..120]), [60..100, 110..120]);
         // What the cached body leaves out keeps a draw of its own, and so does glass.
         assert!(!traits[0].joins(&Traits { turns: true, ..traits[3] }) && !traits[1].joins(&traits[1]));
-    }
-
-    #[test]
-    fn positions_carry_the_joint() {
-        let part = Part::from_arrays(&[[1., 2., 3.], [4., 5., 6.]], &[[0., 1., 0.]; 2], &[], &[0, 1, 0]);
-        let bytes = jointed(&part, 14);
-        assert_eq!(bytes.as_chunks::<4>().0.iter().map(|&v| f32::from_le_bytes(v)).collect::<Vec<_>>(), [1., 2., 3., 14., 4., 5., 6., 14.]);
     }
 }

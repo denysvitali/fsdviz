@@ -147,6 +147,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - Test a new shader on WebGPU too (`replay-frames.mjs` without `--auto`). It rejects derivatives after a branch that WebGL accepts.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
 - A vehicle is one draw per material and one for its shadow, whatever turns or opens: `position.w` names the vertex's joint and the shader picks that instance of the copy. Don't split a model by what moves.
+- Another vertex buffer costs four WebGL calls per attribute, so models and chunks of buildings lie in a few shared ones ([pages.rs](../viewer/src/render/pages.rs)). The shades under all vehicles are one draw: `Instance::reach` sizes the quad and its lamps name the cell of the texture.
 - Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden. The driving readout stays and then changes five times a second (`glance` in [player.rs](../viewer/src/ui/view/player.rs)).
 - Work at every GPS fix must not grow with the length of the drive.
 - Search once per packet and only project per frame, as [held landmarks](../viewer/src/analysis/landmark_hold.rs) do.

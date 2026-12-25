@@ -6,11 +6,13 @@ use super::buildings_fit::{MOST, STANDING};
 use super::buildings_mesh::{map::SPILL, ChunkMesh, Vertex};
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::orthophoto::{self, Orthophoto};
+use crate::render::pages::{Page, Pages, Place};
 use crate::render::renderer::Painter;
 use crate::scenery::TileId;
 use glam::{Mat4, Vec3, Vec4};
 use std::cell::OnceCell;
 use std::ops::Range;
+use std::rc::Rc;
 
 const ATTRS: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Uint16x2, 2 => Snorm8x4, 3 => Unorm8x4, 4 => Uint32];
@@ -26,8 +28,7 @@ struct TileUniform {
 
 struct Chunk {
     index: usize,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    place: Rc<Place>,
     bounds: Bounds,
     parts: Vec<Part>,
     /// The walls in view that are solid, and those that are hazed.
@@ -37,6 +38,17 @@ struct Chunk {
     spills: Vec<Range<u32>>,
     /// Metres from the camera.
     distance: f32,
+}
+
+impl Chunk {
+    /// Binds its page unless the last chunk was in the same.
+    fn bind(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Option<*const Page>) {
+        let page = &self.place.page;
+        if bound.replace(Rc::as_ptr(page)) != Some(Rc::as_ptr(page)) {
+            pass.set_vertex_buffer(0, page.vertices[0].slice(..));
+            pass.set_index_buffer(page.indices.slice(..), wgpu::IndexFormat::Uint32);
+        }
+    }
 }
 
 /// How a building is drawn.
@@ -241,11 +253,12 @@ enum Atlas {
 }
 
 pub struct BuildingsPainter {
+    pages: Pages,
     #[cfg(target_arch = "wasm32")]
     atlas: Atlas,
     facades: wgpu::TextureView,
     kit: Kit,
-    photo: std::rc::Rc<Orthophoto>,
+    photo: Rc<Orthophoto>,
     module: Shader,
     layout: wgpu::BindGroupLayout,
     pipelines: Pipelines,
@@ -298,6 +311,7 @@ impl BuildingsPainter {
         #[cfg(target_arch = "wasm32")]
         let facades = kit.solid([255; 4]);
         BuildingsPainter {
+            pages: Pages::new("buildings", &[size_of::<Vertex>()], [128 << 10, 192 << 10]),
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
             facades,
@@ -402,12 +416,14 @@ impl BuildingsPainter {
         if mesh.indices.is_empty() {
             return;
         }
-        let vertices = self.kit.vertices("buildings", &mesh.vertices);
-        let (indices, parts) = Part::runs(mesh);
-        let indices = self.kit.indices("buildings", &indices);
+        // The one it replaces makes room.
+        self.remove_chunk(id, index);
+        let (indices, mut parts) = Part::runs(mesh);
+        let place = self.pages.add(&self.kit.device, &self.kit.queue, &[bytemuck::cast_slice(&mesh.vertices)], &indices);
+        let first = place.indices().start;
+        for p in &mut parts { p.indices = p.indices.start + first..p.indices.end + first; }
         if let Some(t) = self.tile(id) {
-            t.chunks.retain(|c| c.index != index);
-            t.chunks.push(Chunk { index, vertices, indices, parts, bounds: Bounds::new(&mesh.vertices),
+            t.chunks.push(Chunk { index, place, parts, bounds: Bounds::new(&mesh.vertices),
                 shown: Default::default(), casts: Vec::new(), spills: Vec::new(), distance: 0. });
         }
     }
@@ -434,7 +450,7 @@ impl BuildingsPainter {
     }
 
     fn draw<'a>(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, chunks: impl Iterator<Item = (&'a Tile, &'a Chunk)>, ranges: impl Fn(&Chunk) -> &Vec<Range<u32>>) {
-        let mut bound = None;
+        let (mut bound, mut page) = (None, None);
         for (t, c) in chunks {
             let ranges = ranges(c);
             if ranges.is_empty() { continue; }
@@ -445,8 +461,7 @@ impl BuildingsPainter {
                 bound = Some(t.id);
                 pass.set_bind_group(1, &t.group, &[]);
             }
-            pass.set_vertex_buffer(0, c.vertices.slice(..));
-            pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
+            c.bind(pass, &mut page);
             for range in ranges {
                 pass.draw_indexed(range.clone(), 0, 0..1);
             }
@@ -577,11 +592,11 @@ impl Painter for BuildingsPainter {
             self.draw(pass, self.walls(self.map_only), self.chunks(), |c| &c.shown[Look::Hazed as usize]);
             self.draw(pass, self.walls(self.map_only), self.chunks(), |c| &c.spills);
             if !self.open.is_empty() { pass.set_pipeline(self.walls(self.map_only)); }
+            let mut page = None;
             for Open { of: (tile, chunk, _), indices, .. } in &self.open {
                 let (t, c) = (&self.tiles[*tile], &self.tiles[*tile].chunks[*chunk]);
                 pass.set_bind_group(1, &t.group, &[]);
-                pass.set_vertex_buffer(0, c.vertices.slice(..));
-                pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
+                c.bind(pass, &mut page);
                 pass.draw_indexed(indices.clone(), 0, 0..1);
             }
             self.bridges.draw(pass, false);
