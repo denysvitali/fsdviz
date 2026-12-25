@@ -69,10 +69,11 @@ function compare(base, head, limit) {
 function rows({ scenario, base, head }) {
   const metrics = (scenario === "gpu" ? GPU_METRICS : METRICS)
     .map(([name, of, limit]) => ({ name, limit, ...compare(base.map(of), head.map(of), limit) }));
-  const names = new Set([...base, ...head].flatMap((r) => Object.keys(r.stages ?? {})));
-  const stages = [...names].map((name) => ({ name, ...compare(...[base, head].map((runs) => runs.map((r) => r.stages?.[name] ?? 0))) }))
+  const byStage = (of, least) => [...new Set([...base, ...head].flatMap((r) => Object.keys(of(r) ?? {})))]
+    .map((name) => ({ name, ...compare(...[base, head].map((runs) => runs.map((r) => of(r)?.[name] ?? 0))) }))
+    .filter((s) => Math.max(s.base, s.head) >= least)
     .toSorted((a, b) => Math.max(b.base, b.head) - Math.max(a.base, a.head));
-  return { metrics, stages };
+  return { metrics, stages: byStage((r) => r.stages, 0.005), seeks: byStage((r) => r.seek?.worst, 1) };
 }
 
 function table(title, list) {
@@ -95,7 +96,7 @@ function report(results) {
     table("Build", [{ name: "WebAssembly, KB", limit: 5, ...size }])];
   let failed = size.failed;
   for (const result of results) {
-    const { metrics, stages } = rows(result);
+    const { metrics, stages, seeks } = rows(result);
     failed ||= metrics.some((m) => m.failed);
     const label = SCENARIOS[result.scenario][0];
     out.push("", `### ${label}`, "", `${result.base.length} runs each on ${result.machine}.`);
@@ -103,8 +104,8 @@ function report(results) {
     if (!Math.min(...loads)) out.push("", "⚠️ A run got no map: don't compare these numbers.");
     else if (Math.max(...loads) > 1.1 * Math.min(...loads)) out.push("", "⚠️ The runs loaded different amounts of map.");
     out.push("", table("Metric", metrics));
-    if (stages.length) out.push("", "<details><summary>Stages, mean ms per frame</summary>", "",
-      table("Stage", stages.filter((s) => Math.max(s.base, s.head) >= 0.005)), "", "</details>");
+    for (const [title, list] of [["Stages, mean ms per frame", stages], ["Stages, longest ms in a frame of a seek", seeks]])
+      if (list.length) out.push("", `<details><summary>${title}</summary>`, "", table("Stage", list), "", "</details>");
   }
   const text = out.join("\n") + "\n";
   console.log(text);

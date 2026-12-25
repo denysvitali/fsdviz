@@ -314,6 +314,7 @@ try {
       seeks.push(await page.evaluate(() => window.samples));
     }
   }
+  const seekTrace = stages && !realtime && await page.evaluate(() => JSON.parse(window.takeTrace()));
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
   const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
@@ -347,6 +348,7 @@ try {
   if (json) {
     const perFrame = (ms) => Number((ms / trace.frames).toFixed(4));
     if (trace) result.stages = Object.fromEntries(trace.stages.map(({ name, ms }) => [name, perFrame(ms)]));
+    if (seekTrace) result.seek.worst = Object.fromEntries(seekTrace.stages.map(({ name, worst }) => [name, worst]));
     console.log(JSON.stringify(result));
   } else console.log(JSON.stringify(result, null, 2));
   if (trace && !json) {
