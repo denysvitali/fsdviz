@@ -13,8 +13,8 @@ pub struct RibbonVertex {
     /// Signed lateral coordinate, arc length, total metres and style.
     /// Style is +1 engaged, −1 manual, 0 comparison, 2 lane support.
     pub guide: [f32; 4],
-    /// Seconds into the plan, how hard it brakes there (0 to 1) and m/s.
-    pub plan: [f32; 3],
+    /// How hard the plan brakes there, 0 to 1.
+    pub brakes: f32,
 }
 
 /// Half the width of the path: a stripe in the car, on a page as wide as the
@@ -37,7 +37,7 @@ fn lin(hex: u32) -> Vec3 {
 }
 
 fn push(out: &mut Vec<RibbonVertex>, x: f64, y: f32, z: f64, c: Vec3, alpha: f32) {
-    out.push(RibbonVertex { position: [x as f32, y, z as f32], color: [c.x, c.y, c.z, alpha], guide: [0.; 4], plan: [0.; 3] });
+    out.push(RibbonVertex { position: [x as f32, y, z as f32], color: [c.x, c.y, c.z, alpha], guide: [0.; 4], brakes: 0. });
 }
 
 /// One strip follows the plan's headings, with a little room for the
@@ -63,7 +63,7 @@ pub fn ribbon(path: &[ForecastPoint], manual: bool, half: f64, bumps: &[f32]) ->
             position: [(p.x - half * side * c) as f32, LIFT + climb, (p.z + half * side * s) as f32],
             color: [fill.x, fill.y, fill.z, alpha],
             guide: [side as f32, meters as f32, length, style],
-            plan: [p.seconds as f32, brakes, (p.speed / 3.6).abs() as f32],
+            brakes,
         })
     };
     let mut out = Vec::with_capacity((path.len() - 1) * QUAD.len());
@@ -94,48 +94,6 @@ fn between(pair: &[ForecastPoint], t: f64) -> ForecastPoint {
         x: mix(a.x, b.x), z: mix(a.z, b.z), meters: mix(a.meters, b.meters), speed: mix(a.speed, b.speed),
         seconds: mix(a.seconds, b.seconds), heading: a.heading + turn * t, acceleration: mix(a.acceleration, b.acceleration),
     }
-}
-
-/// "1 s", "2 s" … painted before the line at which the car gets that far,
-/// drawn out along the road to read well from behind the car. None where the
-/// car crawls: they would run into each other.
-pub fn seconds(path: &[ForecastPoint]) -> Vec<RibbonVertex> {
-    let mut out = vec![];
-    let end = path.last().map_or(0., |p| p.seconds);
-    for n in 1..=9u8 {
-        let at = f64::from(n);
-        let Some(pair) = path.windows(2).find(|w| w[0].seconds < at && w[1].seconds >= at - 0.01) else { break };
-        let p = between(pair, ((at - pair[0].seconds) / (pair[1].seconds - pair[0].seconds).max(0.001)).min(1.));
-        let pace = p.speed.abs() / 3.6;
-        if pace < 2.5 { continue; }
-        let (s, c) = p.heading.sin_cos();
-        let (wide, tall) = (0.36, (0.21 * pace).clamp(0.8, 2.6));
-        // The last one stands in the tip.
-        let back = tall + if end - at < 0.2 { 1.5 } else { 0.5 };
-        let text = [char::from(b'0' + n), 's'];
-        for (i, letter) in text.into_iter().enumerate() {
-            let left = (i as f64 - 1.) * wide * 1.3 + 0.12 * wide;
-            let to = |[x, y]: [u8; 2]| {
-                let (right, on) = (left + f64::from(x) / 50. * wide, (1. - f64::from(y) / 82.) * tall - back);
-                [p.x + right * c - on * s, p.z - right * s - on * c]
-            };
-            for line in super::lettering::glyph(letter).into_iter().flatten() {
-                for w in line.windows(2) {
-                    let (a, b) = (to(w[0]), to(w[1]));
-                    let (x, z) = (b[0] - a[0], b[1] - a[1]);
-                    let long = x.hypot(z).max(1e-6);
-                    // Square ends close the corners.
-                    let (x, z) = (x / long * 0.035, z / long * 0.035);
-                    for k in QUAD {
-                        let (q, on) = if k < 2 { (a, -1.) } else { (b, 1.) };
-                        let side = if k % 2 == 1 { 1. } else { -1. };
-                        push(&mut out, q[0] + on * x + side * z, LIFT + 0.004, q[1] + on * z - side * x, lin(0xf2f9ff), 0.92);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// The lane-support cue belongs to the flagged ego spline, even when
@@ -176,7 +134,7 @@ fn lane_support(log: &crate::log::Log, time: f64) -> Option<(f64, Vec<RibbonVert
                 position: [(p[0] - z * d / length) as f32, 0.055, (p[1] + x * d / length) as f32],
                 color: color.extend(alpha).to_array(),
                 guide: [d.signum() as f32, 0., 0., 2.],
-                plan: [0.; 3],
+                brakes: 0.,
             });
         }
     }
@@ -233,9 +191,9 @@ mod gpu {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32x3];
-    /// Quads: one per interval, more over a few bumps, and the strokes of the seconds.
-    const STRIP: usize = FORECAST_POINTS - 1 + 4 * 64 + 4 * 64;
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x4, 3 => Float32];
+    /// Quads: one per interval, more over a few bumps.
+    const STRIP: usize = FORECAST_POINTS - 1 + 4 * 64;
 
     struct RibbonPainter {
         kit: Kit,
@@ -281,7 +239,7 @@ mod gpu {
         }
 
         fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
-            let buffers = [Some(floats(14, wgpu::VertexStepMode::Vertex, &ATTRIBUTES))];
+            let buffers = [Some(floats(12, wgpu::VertexStepMode::Vertex, &ATTRIBUTES))];
             flat_pipeline(kit, module, layout, "ribbon", ("vs_ribbon", "fs_ribbon"), &buffers)
         }
     }
@@ -416,8 +374,7 @@ mod gpu {
                 let predicted = samples(forecast);
                 if self.drawn != Some(key) {
                     let bumps: Vec<f32> = f.bumps.iter().map(|b| b + advance).collect();
-                    let mut strip = ribbon(&predicted, !f.engaged, if page { CAR_WIDE } else { STRIPE }, &bumps);
-                    if page { strip.extend(seconds(&predicted)); }
+                    let strip = ribbon(&predicted, !f.engaged, if page { CAR_WIDE } else { STRIPE }, &bumps);
                     p.ribbon.write(&kit, &strip);
                     self.drawn = Some(key);
                 }
@@ -512,21 +469,12 @@ mod tests {
     }
 
     #[test]
-    fn it_tells_where_the_car_brakes_and_when_it_gets_there() {
+    fn it_tells_where_the_car_brakes() {
         let v = ribbon(&plan(), false, CAR_WIDE, &[]);
-        assert!(v.iter().all(|p| (p.plan[0] - p.guide[1] / 10.).abs() < 1e-4 && p.plan[2] == 10.));
-        assert!(v.iter().all(|p| p.plan[0] > 0.8 || p.plan[1] == 0.) && v.iter().all(|p| p.plan[0] < 1.2 || p.plan[1] == 1.));
+        // Easing in around the first second, 10 m on.
+        assert!(v.iter().all(|p| p.guide[1] > 8. || p.brakes == 0.) && v.iter().all(|p| p.guide[1] < 12. || p.brakes == 1.));
         // Not from one point to the next.
-        assert!(v.chunks(6).all(|q| (q[2].plan[1] - q[0].plan[1]).abs() < 0.4));
-        // Each number lies before its line, on the path.
-        let marks = seconds(&plan());
-        for n in [10., 20., 30.] {
-            let mine: Vec<_> = marks.iter().map(|p| -p.position[2]).filter(|d| (n - 4.5..n).contains(d)).collect();
-            assert!(mine.len() > 60 && mine.iter().all(|d| n - d > 0.4), "{n}: {}", mine.len());
-        }
-        assert!(marks.iter().all(|p| f64::from(p.position[0].abs()) < CAR_WIDE - 0.2 && p.guide[3] == 0.));
-        let crawl: Vec<_> = plan().iter().map(|p| ForecastPoint { speed: 5., ..*p }).collect();
-        assert!(seconds(&crawl).is_empty() && seconds(&[]).is_empty());
+        assert!(v.chunks(6).all(|q| (q[2].brakes - q[0].brakes).abs() < 0.4));
     }
 
     #[test]

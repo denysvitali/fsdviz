@@ -178,19 +178,19 @@ struct RibbonOut {
     @location(0) world: vec3f,
     @location(1) color: vec4f,
     @location(2) guide: vec4f,
-    @location(3) plan: vec3f,
+    @location(3) brakes: f32,
 }
 
 // The path carries lateral and longitudinal coordinates in one strip.
 @vertex
-fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) guide: vec4f, @location(3) plan: vec3f) -> RibbonOut {
+fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) guide: vec4f, @location(3) brakes: f32) -> RibbonOut {
     let world = place(position);
     var out: RibbonOut;
     out.clip = project(world);
     out.world = world;
     out.color = color;
     out.guide = guide;
-    out.plan = plan;
+    out.brakes = brakes;
     return out;
 }
 
@@ -199,10 +199,10 @@ const PATH_HALF: f32 = 0.92;
 const PATH_TIP: f32 = 1.3;
 
 // A page's path: the ground the car means to cover, as wide as itself. The
-// road shows through, the edges and the tip are crisp. A line crosses it for
-// every second, and it turns amber where the car means to brake. `inside`:
-// metres from the outline inwards, `pixel` its size there and along the path.
-fn recorded_path(inside: f32, along: f32, total: f32, plan: vec3f, engaged: bool, pixel: vec2f) -> vec4f {
+// road shows through, the edges and the tip are crisp. It turns amber where
+// the car means to brake. `inside`: metres from the outline inwards, `pixel`
+// its size there.
+fn recorded_path(inside: f32, along: f32, total: f32, braking: f32, engaged: bool, pixel: f32) -> vec4f {
     let run = smoothstep(4., max(total, 12.), along);
     var low = rgb(0x2a86ffu);
     var high = rgb(0x57b2ffu);
@@ -215,20 +215,13 @@ fn recorded_path(inside: f32, along: f32, total: f32, plan: vec3f, engaged: bool
         solid = 0.32;
     }
     // Through a pale band: halfway from blue to amber lies mud.
-    let brakes = smoothstep(0.25, 0.75, plan.y);
+    let brakes = smoothstep(0.25, 0.75, braking);
     let fill = mix(mix(mix(low, high, run), rgb(0xff9d17u), brakes), vec3f(0.80), 2.2 * brakes * (1. - brakes));
     let line = mix(light, rgb(0xffe2a8u), brakes);
-    let body = saturate(inside / pixel.x + 0.5);
-    let thick = max(0.055, 1.2 * pixel.x);
-    let rim = 1. - smoothstep(thick - 0.5 * pixel.x, thick + 0.5 * pixel.x, inside);
-    // The tip is the last of them. Where the car crawls they would merge.
-    let nth = round(plan.x);
-    let off = abs(plan.x - nth) * plan.z;
-    let bar = max(0.06, 0.6 * pixel.y);
-    let second = (1. - smoothstep(bar - 0.5 * pixel.y, bar + 0.5 * pixel.y, off))
-        * step(0.5, nth) * smoothstep(1.6, 2.6, plan.z) * step(PATH_TIP + 0.6, total - along);
-    let mark = max(rim, 0.8 * second);
-    return vec4f(mix(fill, line, mark), mix(solid, 0.95, mark) * body);
+    let body = saturate(inside / pixel + 0.5);
+    let thick = max(0.055, 1.2 * pixel);
+    let rim = 1. - smoothstep(thick - 0.5 * pixel, thick + 0.5 * pixel, inside);
+    return vec4f(mix(fill, line, rim), mix(solid, 0.95, rim) * body);
 }
 
 // Both styles use the same forecast geometry and taper. Thread keeps
@@ -258,7 +251,6 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     // Derivatives need uniform control flow: taken before any branch.
     let inside = min(PATH_HALF * (1. - side), (remaining - PATH_TIP * side) * (PATH_HALF / length(vec2f(PATH_HALF, PATH_TIP))));
     let inside_step = max(fwidth(inside), 0.002);
-    let at_step = max(fwidth(at), 0.002);
     let aa = clamp(fwidth(across) * 0.5, 0.012, 0.32);
     let line = distance + 0.83 * across;
     let pixel = clamp(fwidth(line) * 0.5, 0.02, 1.);
@@ -286,7 +278,7 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
         color = mix(color, rgb(0x07518eu), arrow);
         alpha = mix(alpha, 0.98, arrow) * fade * smoothstep(0., 1.8, at);
     } else if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
-        let path = recorded_path(inside, distance, in.guide.z - flat.paint.x, in.plan, in.guide.w > 0., vec2f(inside_step, at_step));
+        let path = recorded_path(inside, distance, in.guide.z - flat.paint.x, in.brakes, in.guide.w > 0., inside_step);
         color = path.rgb;
         // The shade of the street runs on across it, or it would hover.
         color *= mix(1., 0.85 + 0.15 * sun_visibility(in.world, vec3f(0., 1., 0.)), 1. - frame.scenery.w);
