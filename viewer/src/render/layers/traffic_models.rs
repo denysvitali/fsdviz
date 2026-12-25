@@ -51,13 +51,10 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 /// sky, with a much tighter contact patch at each tyre.
 pub const SHADOW_EDGE: usize = 128;
 
-pub fn footprint(size: Vec3, axles: &[f32]) -> (Part<'static>, Vec<u8>) {
+/// Half the size of the patch, and its texels.
+pub fn footprint(size: Vec3, axles: &[f32]) -> ([f32; 2], Vec<u8>) {
     let (w, l) = (size.x * 0.5, size.z * 0.5);
     let (x, z) = (w + 1.15, l + 2.35);
-    let quad = Part::from_arrays(
-        &[[-x, 0., -z], [x, 0., -z], [-x, 0., z], [x, 0., z]],
-        &[[0., 1., 0.]; 4], &[[0., 0.], [1., 0.], [0., 1.], [1., 1.]], &[0, 2, 1, 1, 2, 3],
-    );
     let mut rgba = Vec::with_capacity(SHADOW_EDGE * SHADOW_EDGE * 4);
     let coord = |i| (2. * i as f32 + 1.) / SHADOW_EDGE as f32 - 1.;
     for row in 0..SHADOW_EDGE {
@@ -87,7 +84,15 @@ pub fn footprint(size: Vec3, axles: &[f32]) -> (Part<'static>, Vec<u8>) {
             rgba.extend_from_slice(&[tail, nose, (cast * 255.) as u8, (alpha * 255.) as u8]);
         }
     }
-    (quad, rgba)
+    ([x, z], rgba)
+}
+
+/// The quad it lies on, reaching this far.
+pub fn patch([x, z]: [f32; 2]) -> Part<'static> {
+    Part::from_arrays(
+        &[[-x, 0., -z], [x, 0., -z], [-x, 0., z], [x, 0., z]],
+        &[[0., 1., 0.]; 4], &[[0., 0.], [1., 0.], [0., 1.], [1., 1.]], &[0, 2, 1, 1, 2, 3],
+    )
 }
 
 /// The pedestrian in an outfit whose jacket alone takes the track colour,
@@ -225,10 +230,7 @@ mod tests {
                 assert!((lo.y + hi.y - 2. * axle.y).abs() < 0.05 && (lo.z + hi.z - 2. * axle.z).abs() < 0.05, "{name} {lo} {hi}");
                 assert!((hi.y - lo.y - (hi.z - lo.z)).abs() < 0.06, "{name} {lo} {hi}");
             }
-            let (ground, rgba) = footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
-            let (min, max) = ground.bounds();
-            assert_eq!(min.y, 0.);
-            assert_eq!(min.x, -max.x);
+            let ([reach, along], rgba) = footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
             assert_eq!(rgba[3], 0);
             let alpha = |x, z| rgba[(z * SHADOW_EDGE + x) * 4 + 3];
             assert!(alpha(SHADOW_EDGE / 2, SHADOW_EDGE / 2) > 120);
@@ -238,9 +240,9 @@ mod tests {
             assert!(back.chunks_exact(4).all(|p| p[1] == 0) && back.chunks_exact(4).any(|p| p[0] > 140));
             for (i, texel) in rgba.chunks_exact(4).enumerate() {
                 let edge = |k| (k as f32 + 0.5 - SHADOW_EDGE as f32 * 0.5).abs() * (2. / SHADOW_EDGE as f32);
-                let x = edge(i % SHADOW_EDGE) * max.x;
-                let z = edge(i / SHADOW_EDGE) * max.z;
-                if x > max.x - 0.78 || z > max.z - 2.02 {
+                let x = edge(i % SHADOW_EDGE) * reach;
+                let z = edge(i / SHADOW_EDGE) * along;
+                if x > reach - 0.78 || z > along - 2.02 {
                     assert_eq!(texel[2], 0, "projected shadow must fit inside the quad");
                 }
             }

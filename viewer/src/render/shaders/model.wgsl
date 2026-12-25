@@ -29,6 +29,7 @@ struct Instance {
     tint: vec4f,
     lamps: u32, // four bytes, 0..1 each
     joints_after: u32, // of the same copy
+    reach: vec2f, // of a footprint, zero for the quad's own
 }
 
 // The copies of a model (render/model.rs). Bindings 0 and 1 are aerial.wgsl's.
@@ -729,33 +730,41 @@ struct Footprint {
     @location(2) @interpolate(flat) contact: f32,
     @location(3) @interpolate(flat) presence: f32,
     @location(4) world: vec3f,
+    // Its cell of the texture: corner and size.
+    @location(5) @interpolate(flat) cell: vec3f,
 }
 
 @vertex
 fn vs_footprint(v: VertexIn) -> Footprint {
     let model = instances[v.instance].model;
     let lamps = instance_lamps(v.instance);
-    let p = model[3].xyz + v.position.x * model[0].xyz + v.position.z * model[2].xyz;
-    let span_x = model[0].xz * (2. * abs(v.position.x));
-    let span_z = model[2].xz * (2. * abs(v.position.z));
+    let reach = instances[v.instance].reach;
+    let at = v.position.xz * select(reach, vec2f(1.), reach.x == 0.);
+    // The first two lamps count the cells, and those along a side.
+    let grid = max(1., round(lamps.y * 255.));
+    let nth = round(lamps.x * 255.);
+    let cell = vec3f(nth % grid, floor(nth / grid), 1.) / grid;
+    let p = model[3].xyz + at.x * model[0].xyz + at.y * model[2].xyz;
+    let span_x = model[0].xz * (2. * abs(at.x));
+    let span_z = model[2].xz * (2. * abs(at.y));
     let height = min(1.42, model[1].y * 0.54);
     let offset = -frame.to_sun.xz * (height / max(frame.to_sun.y, 0.3));
     let delta = vec2f(dot(offset, span_x), dot(offset, span_z)) / max(vec2f(0.01), vec2f(dot(span_x, span_x), dot(span_z, span_z)));
     // Limit the offset to the baked overscan minus the penumbra. Even
     // a tall, narrow vehicle must reach zero before the quad boundary.
-    let limit = vec2f(0.78, 2.02) / (2. * abs(v.position.xz));
+    let limit = vec2f(0.78, 2.02) / (2. * abs(at));
     let projected = v.uv - clamp(delta, -limit, limit);
     let fog = haze(p);
     let dark = select(vec3f(0.0044, 0.0060, 0.0123), vec3f(0.0050), recorded_light());
     let shade = finish(mix(dark, air(p), fog));
     let glow = select(0., lamps.z * (1. - fog), frame.zenith.w > 0.);
     return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.),
-        presence(instances[v.instance].tint), p);
+        presence(instances[v.instance].tint), p, cell);
 }
 
 @fragment
 fn fs_footprint(in: Footprint) -> @location(0) vec4f {
-    let t = textureSample(base_texture, texture_sampler, in.uv.xy);
+    let t = textureSample(base_texture, texture_sampler, in.cell.xy + in.uv.xy * in.cell.z);
     var alpha = t.a * in.contact;
     // Most of the quad is its clear rim, which needs no shadow map.
     if (recorded_light() && frame.camera.w > 0. && alpha > 0.001) {
@@ -767,7 +776,7 @@ fn fs_footprint(in: Footprint) -> @location(0) vec4f {
     }
     if (live_view() && frame.camera.w == 0.) {
         let uv = clamp(in.uv.zw, vec2f(0.015), vec2f(0.985));
-        let projected = textureSampleLevel(base_texture, texture_sampler, uv, 0.).b;
+        let projected = textureSampleLevel(base_texture, texture_sampler, in.cell.xy + uv * in.cell.z, 0.).b;
         alpha += (1. - alpha) * projected * mix(select(0.39, 0.18, frame.zenith.w > 0.), 0.18, frame.scenery.w);
     }
     let pool = vec3f(0.21, 0.012, 0.009) * t.r + vec3f(0.15, 0.19, 0.23) * t.g;

@@ -27,10 +27,14 @@ use std::rc::Rc;
 
 const VEHICLES: usize = Shape::VEHICLES.len();
 const SERVICE: usize = Asset::SERVICE.len();
+/// Cells along a side of the texture of their shades.
+const SHADES: u32 = 4;
+const _: () = assert!(VEHICLES + SERVICE <= (SHADES * SHADES) as usize);
 
 /// GPU models produced off the frame loop.
 struct VehicleModel {
-    ground: GpuModel,
+    /// Its shade on the road ([`traffic_models::footprint`]).
+    shade: ([f32; 2], Vec<u8>),
     model: GpuModel,
     axles: Vec<Vec3>,
     /// The middle of the model on the ground.
@@ -92,12 +96,24 @@ impl Copies {
 }
 
 struct VehiclePool {
-    ground: usize,
+    /// The cell of its shade, and how far that reaches.
+    cell: u8,
+    reach: [f32; 2],
     model: usize,
     axles: Vec<Vec3>,
     centre: Vec3,
     size: Vec3,
     half: Vec3,
+}
+
+impl VehiclePool {
+    /// The shade under one placed with its Y axis as long as it is high.
+    fn shade(&self, place: Mat4) -> Instance {
+        let mut shade = Instance::new(place);
+        shade.reach = self.reach;
+        shade.lamps[..2].copy_from_slice(&[self.cell, SHADES as u8]);
+        shade
+    }
 }
 
 struct ProcPool {
@@ -119,6 +135,9 @@ struct Pools {
     foreground_block: usize,
     parked: [usize; 2],
     shadow: usize,
+    /// The shades of all vehicles are one draw: a quad and a texture with a
+    /// cell for each model.
+    shades: (usize, wgpu::Texture),
     turn_arrow: usize,
     hazard: usize,
     bracket: usize,
@@ -131,11 +150,14 @@ impl Pools {
         slots.len() - 1
     }
 
-    fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, v: VehicleModel) -> VehiclePool {
-        let VehicleModel { ground, model, axles, centre, size, half } = v;
-        let ground = Pools::slot(slots, r, ground);
+    /// `nth` in [`Pools::vehicles`].
+    fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, shades: &wgpu::Texture, nth: usize, v: VehicleModel) -> VehiclePool {
+        let VehicleModel { shade: (reach, texels), model, axles, centre, size, half } = v;
+        let edge = traffic_models::SHADOW_EDGE as u32;
+        let cell = nth as u32;
+        tm::write_mips(&r.uploader(), shades, [cell % SHADES * edge, cell / SHADES * edge], edge, &texels);
         let model = Pools::slot(slots, r, model);
-        VehiclePool { ground, model, axles, centre, size, half }
+        VehiclePool { cell: cell as u8, reach, model, axles, centre, size, half }
     }
 
     fn push(&mut self, slot: usize, instance: Instance) {
@@ -166,23 +188,27 @@ pub struct Traffic {
 /// The shade on the road under a vehicle this wide and long, whose axles are
 /// so far behind its middle.
 pub fn underbody(up: &Uploader, size: Vec3, axles: &[f32]) -> GpuModel {
-    let (quad, shadow) = traffic_models::footprint(size, axles);
+    let (reach, shadow) = traffic_models::footprint(size, axles);
     let texture = tm::mipped_texture(up, traffic_models::SHADOW_EDGE as u32, &shadow, wgpu::TextureFormat::Rgba8Unorm);
+    footprint(up, reach, &texture)
+}
+
+fn footprint(up: &Uploader, reach: [f32; 2], texture: &wgpu::TextureView) -> GpuModel {
     let params = MaterialParams {
         alpha: Alpha::Batched, base_texture: Some(0), order: 18,
         lamp: Lamp { surface: Lamp::FOOTPRINT, ..Lamp::default() },
         ..unlit(true)
     };
-    GpuModel::from_parts(up, &[(quad, params)], Some(&texture))
+    GpuModel::from_parts(up, &[(traffic_models::patch(reach), params)], Some(texture))
 }
 
 async fn vehicle(up: &Uploader, asset: Asset, request: assets::Request) -> Result<VehicleModel, String> {
     let bytes = request.bytes().await?;
     let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
-    let ground = underbody(up, v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
+    let shade = traffic_models::footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
     let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
     let model = GpuModel::upload(up, v.data, (v.axles.len() + 1, &v.joints)).await?;
-    Ok(VehicleModel { ground, model, axles: v.axles, centre, size: v.size, half: v.half })
+    Ok(VehicleModel { shade, model, axles: v.axles, centre, size: v.size, half: v.half })
 }
 
 async fn pedestrian(up: &Uploader) -> Result<(GpuModel, Vec3), String> {
@@ -260,7 +286,7 @@ impl Traffic {
             let Some(model) = cell.borrow_mut().take() else { continue };
             self.awaited -= 1;
             match model {
-                Some(v) => pools.vehicles[VEHICLES + i] = Some(Pools::vehicle(&mut pools.slots, r, v)),
+                Some(v) => pools.vehicles[VEHICLES + i] = Some(Pools::vehicle(&mut pools.slots, r, &pools.shades.1, VEHICLES + i, v)),
                 None => self.missing.push(asset.name()),
             }
             r.request_redraw();
@@ -272,9 +298,13 @@ impl Traffic {
 fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     let up = r.uploader();
     let mut slots = vec![];
+    // Down to four texels a cell: any smaller and neighbours would mix.
+    let edge = traffic_models::SHADOW_EDGE as u32;
+    let shades = tm::empty_texture(&up, SHADES * edge, edge.ilog2() - 1, wgpu::TextureFormat::Rgba8Unorm);
+    let shade = Pools::slot(&mut slots, r, footprint(&up, [1.; 2], &shades.create_view(&Default::default())));
     let mut vehicles: [Option<VehiclePool>; VEHICLES + SERVICE] = Default::default();
-    for (pool, v) in vehicles.iter_mut().zip(loaded.vehicles) {
-        *pool = v.map(|v| Pools::vehicle(&mut slots, r, v));
+    for (nth, (pool, v)) in vehicles.iter_mut().zip(loaded.vehicles).enumerate() {
+        *pool = v.map(|v| Pools::vehicle(&mut slots, r, &shades, nth, v));
     }
     let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
     let riders = Rider::ALL.map(|kind| {
@@ -297,7 +327,7 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     });
     let shadow = Pools::slot(&mut slots, r, tm::contact_shadow(&up, 1.0));
     let [turn_arrow, hazard, bracket] = indicators::symbols(&up).map(|m| Pools::slot(&mut slots, r, m));
-    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, turn_arrow, hazard, bracket }
+    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, shades: (shade, shades), turn_arrow, hazard, bracket }
 }
 
 /// Whoever rides in the open shows a jacket, not bodywork.
@@ -380,9 +410,9 @@ impl SceneLayer for Traffic {
             if let Some(v) = pools.vehicles.first().and_then(Option::as_ref) {
                 let s = Vec3::new(size.x / v.size.x, size.y, size.z / v.size.z);
                 let centre = Mat4::from_translation(Vec3::new(0., 0.009, f.body_z));
-                let mut shadow = Instance::new(centre * Mat4::from_scale(s));
+                let mut shadow = v.shade(centre * Mat4::from_scale(s));
                 shadow.lamps[3] = u8::from(!recorded); // cast only
-                pools.push(v.ground, shadow);
+                pools.push(pools.shades.0, shadow);
             }
         }
         // Keep one model per reported track in Signals only, even for split trucks.
@@ -502,9 +532,9 @@ impl SceneLayer for Traffic {
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The flat quad uses its Y axis to carry the actual track height.
-                let mut footprint = Instance::new(stood(Vec3::new(v.size.x, 1., v.size.z)));
-                footprint.lamps[2] = spill;
-                pools.push(v.ground, footprint.faded(opacity));
+                let mut shade = v.shade(stood(Vec3::new(v.size.x, 1., v.size.z)));
+                shade.lamps[2] = spill;
+                pools.push(pools.shades.0, shade.faded(opacity));
             }
             let distant = |template: Vec3, tolerance: f32| {
                 let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();

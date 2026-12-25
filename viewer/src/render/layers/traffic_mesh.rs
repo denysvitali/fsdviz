@@ -565,7 +565,15 @@ pub fn contact_shadow(up: &Uploader, opacity: f32) -> GpuModel {
 /// in the distance).
 pub fn mipped_texture(up: &Uploader, size: u32, rgba: &[u8], format: wgpu::TextureFormat) -> wgpu::TextureView {
     let levels = 32 - size.max(1).leading_zeros();
-    let texture = up.device.create_texture(&wgpu::TextureDescriptor {
+    let texture = empty_texture(up, size, levels, format);
+    write_mips(up, &texture, [0; 2], size, rgba);
+    texture.create_view(&Default::default())
+}
+
+/// One for [`write_mips`], zero until then.
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub fn empty_texture(up: &Uploader, size: u32, levels: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    up.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("baked"),
         size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
         mip_level_count: levels,
@@ -575,12 +583,19 @@ pub fn mipped_texture(up: &Uploader, size: u32, rgba: &[u8], format: wgpu::Textu
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
-    });
+    })
+}
+
+/// Writes a square of `size` at `corner`, both powers of two, and its
+/// box-filtered smaller versions.
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub fn write_mips(up: &Uploader, texture: &wgpu::Texture, corner: [u32; 2], size: u32, rgba: &[u8]) {
     let mut level = rgba.to_vec();
     let mut edge = size as usize;
-    for mip in 0..levels {
+    for mip in 0..texture.mip_level_count() {
+        let [x, y] = corner.map(|v| v >> mip);
         up.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
             &level,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * edge as u32), rows_per_image: None },
             wgpu::Extent3d { width: edge as u32, height: edge as u32, depth_or_array_layers: 1 },
@@ -601,7 +616,6 @@ pub fn mipped_texture(up: &Uploader, size: u32, rgba: &[u8], format: wgpu::Textu
         level = next;
         edge = half;
     }
-    texture.create_view(&Default::default())
 }
 
 /// A unit quad in the XZ plane (0..1 on both axes), for strips placed by
