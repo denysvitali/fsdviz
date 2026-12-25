@@ -152,13 +152,15 @@ pub fn chains(mut lines: Vec<Line>) -> Vec<Line> {
         if a.flow != b.flow { a.flow = Flow::Both; }
     }
     // A footway beside a road on the same bridge belongs on its deck, and
-    // so does one that crosses that road up there.
+    // so does one that crosses that road up there, or a tram in its lanes.
     let roads: Vec<(Vec<Vec2>, f32, u8)> = lines.iter().filter(|l| l.kind == Kind::Road).map(|l| (l.points.clone(), l.half, l.layer)).collect();
-    lines.retain(|l| l.kind != Kind::Path || !roads.iter().any(|(road, half, layer)| {
+    lines.retain(|l| l.kind == Kind::Road || !roads.iter().any(|(road, half, layer)| {
+        let path = l.kind == Kind::Path;
+        let reach = if path { half + l.half + 2.5 } else { *half };
         let beside = l.points.windows(2).flat_map(|w| [w[0], (w[0] + w[1]) * 0.5, w[1]])
-            .map(|p| foot(p, road).is_some_and(|f| f.0 < half + l.half + 2.5));
+            .map(|p| foot(p, road).is_some_and(|f| f.0 < reach));
         let (near, all) = beside.fold((0, 0), |(n, all), b| (n + usize::from(b), all + 1));
-        *layer == l.layer && (near * 2 > all || cross(&l.points, road))
+        *layer == l.layer && (near * 2 > all || path && cross(&l.points, road))
     }));
     lines
 }

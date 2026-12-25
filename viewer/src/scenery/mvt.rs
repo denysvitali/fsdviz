@@ -484,7 +484,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
             b"primary" | b"secondary" => 5.1,
             b"tertiary" | b"minor" => 4.2,
             b"service" | b"track" => 2.8,
-            b"rail" => 2.4,
+            b"rail" | b"transit" => 2.4,
             b"path" => 1.8,
             _ => continue,
         };
@@ -494,7 +494,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
                 return Err(Error::TooLarge);
             }
             if one_way < 0.0 { line.reverse(); }
-            out.bridges.push(Bridge { line, half_width, layer: level, railway: class == b"rail", path: class == b"path", oneway: one_way != 0.0 });
+            out.bridges.push(Bridge { line, half_width, layer: level, railway: matches!(class, b"rail" | b"transit"), path: class == b"path", oneway: one_way != 0.0 });
             Ok(())
         })?;
     }
@@ -743,6 +743,9 @@ pub(super) mod tests {
         let mut rail = vec![];
         field(&mut rail, 1, b"rail");
         field(&mut layer, 4, &rail);
+        let mut transit = vec![];
+        field(&mut transit, 1, b"transit");
+        field(&mut layer, 4, &transit);
         for tags in [
             &[0, 0, 1, 1, 2, 3][..], // bridge
             &[0, 0, 1, 2], // tunnel
@@ -752,6 +755,7 @@ pub(super) mod tests {
             &[0, 0], // street
             &[0, 5, 1, 1], // railway bridge, never a street
             &[0, 5], // surface railway, never a bridge
+            &[0, 6, 1, 1], // tram bridge
         ] {
             let mut f = vec![3 << 3, 2];
             field(&mut f, 2, tags);
@@ -767,8 +771,7 @@ pub(super) mod tests {
         assert_eq!(data.streets.iter().filter(|r| r.align).count(), 2);
         assert!(data.streets.iter().all(|r| r.align != (r.oneway || r.ramp || r.structure)));
         let ways = data.bridges;
-        assert_eq!(ways.len(), 4);
-        assert!(!ways[0].railway && ways[2].railway);
+        assert_eq!(ways.iter().map(|w| w.railway).step_by(2).collect::<Vec<_>>(), [false, true, true]);
         assert_eq!(ways[0].layer, 2);
         assert_eq!(ways[1].line, [[20.0 / 4096.0, 30.0 / 4096.0], [0.0, 30.0 / 4096.0]]);
         assert_eq!(buildings(&tile).unwrap().footprints.len(), 1);

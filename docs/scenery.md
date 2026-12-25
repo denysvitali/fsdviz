@@ -130,6 +130,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - The map gives centrelines and relative order. Width by road class, 6.5 m per level, ramps, columns and railings are illustrative. Never use these estimates for clearance.
 - Up to 32 decks within 340 m, planned again every 90 m: at most 2.5 ms on a desktop in the densest interchange recorded, 3.7 ms live, and 32 k of 72 k vertices. Between plans a frame costs 0.02 ms, 0.06 ms live.
 - Trees whose crown would grow into a deck and lamps below one are left out.
+- A tram or light railway has bridges like any railway. On a road's bridge it runs on that deck.
 - [Galleries](../viewer/src/render/layers/bridges/gallery.rs), light roofs on posts against noise or snow, come from Overture roads marked as covered, so only the browser has them. The mark says nothing about what is above: in a sample of 339 such stretches 238 lie below a building, others below a viaduct or on a lower level. Only 100 m or more in the open become a gallery. It has slats towards houses and stands open towards a parallel through road. Its height and frames are illustrative. A 680 m one adds 30 k vertices at most.
 - The Car skyline uses the existing swisstopo elevation grid with shaded detail.
 

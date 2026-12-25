@@ -9,7 +9,7 @@ pub fn way(line: &[[f32; 2]], half: f32) -> Way {
 }
 
 pub fn road(line: &[[f32; 2]]) -> Road {
-    Road { line: line.to_vec(), class: Class::Residential, width: 7., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
+    Road { line: line.to_vec(), class: Class::Residential, width: 7., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false }
 }
 
 fn plan(ways: &[Way], roads: &[Road], route: &[Sample]) -> Works {
@@ -219,6 +219,8 @@ fn neighbours_share_a_structure_and_footways_stay_on_it() {
         way(&[[-60., 0.], [60., 0.]], 6.), way(&[[-60., 11.], [60., 11.]], 5.),
         Way { kind: Kind::Path, ..way(&[[-60., -7.], [60., -7.]], 1.8) },
         Way { kind: Kind::Railway, ..way(&[[-60., 60.], [60., 60.]], 2.4) },
+        // A tram in its lanes.
+        Way { kind: Kind::Railway, ..way(&[[-60., 3.], [60., 3.]], 2.4) },
     ];
     let works = plan(&ways, &[road(&NORTH)], &[]);
     assert_eq!(works.decks.len(), 3);
