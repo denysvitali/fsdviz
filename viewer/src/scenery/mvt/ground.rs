@@ -37,6 +37,14 @@ impl Surface {
 pub struct Patch {
     pub rings: Range<usize>,
     pub surface: Surface,
+    /// The least and the greatest share of conifers in a wood, where the map tells.
+    pub needles: Option<[f32; 2]>,
+}
+
+impl Patch {
+    pub fn new(rings: Range<usize>, surface: Surface) -> Self {
+        Self { rings, surface, needles: None }
+    }
 }
 
 /// Rails at ground level: a range of points, unlike a ring open at the ends.
@@ -109,7 +117,7 @@ impl Areas {
         }
         let ring = self.rings.len();
         self.rings.push(start..self.points.len());
-        self.patches.push(Patch { rings: ring..ring + 1, surface });
+        self.patches.push(Patch::new(ring..ring + 1, surface));
     }
 
     /// The rails of a line, and its ballast unless it runs in a street.
@@ -187,7 +195,7 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
                 continue;
             }
             out.rings.extend(rings.into_iter().map(|(range, _)| range));
-            out.patches.push(Patch { rings: start..out.rings.len(), surface });
+            out.patches.push(Patch::new(start..out.rings.len(), surface));
         }
         // Spend only the space left over after decoding the mapped areas.
         // Tracks are few, footways can be many.

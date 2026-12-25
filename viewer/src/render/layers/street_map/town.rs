@@ -522,7 +522,7 @@ mod tests {
             let start = plan.land.points.len();
             plan.land.points.extend([[w, s], [e, s], [e, n], [w, n]]);
             plan.land.rings.push(start..start + 4);
-            plan.land.patches.push(Patch { rings: plan.land.rings.len() - 1..plan.land.rings.len(), surface });
+            plan.land.patches.push(Patch::new(plan.land.rings.len() - 1..plan.land.rings.len(), surface));
         }
         plan
     }

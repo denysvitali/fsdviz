@@ -22,6 +22,11 @@ fn elevation(x: f64, y: f64) -> Option<f64> {
     Some(top + (bottom - top) * v)
 }
 
+/// Metres above the sea in and around Switzerland, at degrees.
+pub fn altitude(lat: f64, lon: f64) -> Option<f64> {
+    elevation((lon - 5.5) / 0.006, (47.92 - lat) / 0.004)
+}
+
 /// Quantise the origin, never the heading. The same survey serves the
 /// replay panorama and Live's shaded relief.
 #[derive(Clone, Copy, PartialEq)]

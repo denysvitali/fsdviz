@@ -346,7 +346,7 @@ mod tests {
             let land = Areas {
                 points: vec![[10., 5.], [20., 5.], [20., 15.], [10., 15.]],
                 rings: std::iter::once(0..4).collect(),
-                patches: vec![Patch { rings: 0..1, surface: Surface::Water }],
+                patches: vec![Patch::new(0..1, Surface::Water)],
                 ..Default::default()
             };
             let mut plan = Plan::new(id, &Default::default());
@@ -471,7 +471,7 @@ mod tests {
         let land = Areas {
             points: vec![[-90., 5.], [90., 5.], [90., 60.], [-90., 60.]],
             rings: std::iter::once(0..4).collect(),
-            patches: vec![Patch { rings: 0..1, surface: Surface::Railway }],
+            patches: vec![Patch::new(0..1, Surface::Railway)],
             ..Default::default()
         };
         let again = land.clone();
@@ -525,7 +525,7 @@ mod tests {
         plan.land = Areas {
             points: vec![[300., -200.], [400., -200.], [400., -100.], [300., -100.]],
             rings: std::iter::once(0..4).collect(),
-            patches: vec![Patch { rings: 0..1, surface: Surface::Water }],
+            patches: vec![Patch::new(0..1, Surface::Water)],
             ..Default::default()
         };
         let mut details = Nearby { revision: 1, ..Default::default() };

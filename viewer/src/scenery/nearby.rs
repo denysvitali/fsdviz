@@ -305,7 +305,7 @@ fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
             out.land.points.extend(all.land.points[ring.clone()].iter().map(|&p| place(p)));
             out.land.rings.push(first..out.land.points.len());
         }
-        out.land.patches.push(ground::Patch { rings: start..out.land.rings.len(), surface: patch.surface });
+        out.land.patches.push(ground::Patch { rings: start..out.land.rings.len(), ..patch.clone() });
     }
     out
 }

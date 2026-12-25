@@ -557,7 +557,7 @@ mod tests {
 
     fn areas(points: Vec<[f32; 2]>, surface: Surface) -> Areas {
         let rings: Vec<_> = (0..points.len().div_ceil(4)).map(|i| i * 4..((i + 1) * 4).min(points.len())).collect();
-        Areas { points, patches: vec![Patch { rings: 0..rings.len(), surface }], rings, tracks: vec![] }
+        Areas { points, patches: vec![Patch::new(0..rings.len(), surface)], rings, tracks: vec![] }
     }
 
     #[test]

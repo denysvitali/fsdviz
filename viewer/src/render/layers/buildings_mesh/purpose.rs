@@ -67,7 +67,7 @@ mod tests {
             let (p, r) = (plan.land.points.len(), plan.land.rings.len());
             plan.land.points.extend([[from, from], [to, from], [to, to], [from, to]]);
             plan.land.rings.push(p..p + 4);
-            plan.land.patches.push(Patch { rings: r..r + 1, surface });
+            plan.land.patches.push(Patch::new(r..r + 1, surface));
         }
         plan.shops.extend(shop);
         guess(&mut plan, &[900.]);

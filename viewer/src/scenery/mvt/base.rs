@@ -68,6 +68,17 @@ impl<'a> Tags<'a> {
         Crossing { at, zebra, yellow, signals, island }
     }
 
+    /// The least and the greatest share of conifers. Woods of needles have
+    /// a few others, and a mixed one can be mostly of either.
+    fn needles(&self) -> Option<[f32; 2]> {
+        match tag(self.json, "leaf_type")? {
+            "needleleaved" => Some([0.95; 2]),
+            "broadleaved" => Some([0.; 2]),
+            "mixed" => Some([0.25, 0.8]),
+            _ => None,
+        }
+    }
+
     fn fence(&self) -> Option<Fence> {
         Some(match self.class {
             b"hedge" => Fence::Hedge,
@@ -121,12 +132,12 @@ fn first_point(geom: &[u8], scale: f32) -> Option<[f32; 2]> {
     at.iter().all(|v| (0.0..1.).contains(v)).then_some(at)
 }
 
-fn polygon(out: &mut Areas, geom: &[u8], scale: f32, surface: Surface) {
+fn polygon(out: &mut Areas, geom: &[u8], scale: f32, surface: Surface, needles: Option<[f32; 2]>) {
     let (first, start) = (out.points.len(), out.rings.len());
     match polygon_rings(&mut out.points, geom, scale, LAND_POINTS, LAND_RINGS - start) {
         Ok(rings) if !rings.is_empty() && out.points[first..].iter().flatten().all(|v| (-0.5..=1.5).contains(v)) => {
             out.rings.extend(rings.into_iter().map(|(range, _)| range));
-            out.patches.push(Patch { rings: start..out.rings.len(), surface });
+            out.patches.push(Patch { needles, ..Patch::new(start..out.rings.len(), surface) });
         }
         // Over budget or malformed: skip this one, smaller ones may still fit.
         _ => out.points.truncate(first),
@@ -182,7 +193,7 @@ pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
                 });
             }
             (3, _) => {
-                if let Some(s) = surface(name, tags.subtype, tags.class) { polygon(&mut out.land, geom, layer.scale, s); }
+                if let Some(s) = surface(name, tags.subtype, tags.class) { polygon(&mut out.land, geom, layer.scale, s, tags.needles()); }
             }
             _ => {}
         }
@@ -215,6 +226,13 @@ mod tests {
         assert!(!read(r#"{"crossing":"unmarked"}"#).zebra);
         let lights = read(r#"{"crossing":"traffic_signals"}"#);
         assert!(lights.signals && lights.yellow && !lights.zebra);
+    }
+
+    #[test]
+    fn a_wood_says_what_leaves_it_has() {
+        let read = |json| Tags { json, ..Tags::default() }.needles();
+        assert!(read(r#"{"landuse":"forest","leaf_type":"needleleaved"}"#) > read(r#"{"leaf_type":"mixed"}"#));
+        assert_eq!((read(r#"{"landuse":"forest"}"#), read(r#"{"leaf_type":"leafless"}"#)), (None, None));
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod grove;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod hedges;
 pub mod leaves;
+pub mod needles;
 pub mod plant;
 pub mod planting;
 

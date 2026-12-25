@@ -2,10 +2,11 @@
 //! Depends on the map and photo alone, never on the car, so a tree stays
 //! where it is. Positions are east/north metres from the z14 tile's centre.
 use super::crowns::Canopy;
+use super::needles::{self, grows, stand};
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::scenery::details::{Class, Details, Fence};
-use crate::scenery::mvt::ground::{Areas, Surface};
+use crate::scenery::mvt::ground::{Areas, Patch, Surface};
 use crate::scenery::TileId;
 use glam::Vec2;
 use std::rc::Rc;
@@ -191,11 +192,12 @@ impl Ground {
     }
 
     /// Even-odd fill at the cell centres, zones or what covers them.
-    /// Later patches win.
-    fn paint(&self, areas: &Areas, zones: bool, metres: impl Fn([f32; 2]) -> Vec2, out: &mut [[Cover; CELLS]; CELLS]) {
+    /// Later patches win. `what` skips those it has nothing for.
+    fn paint<T: Copy>(&self, areas: &Areas, zones: bool, metres: impl Fn([f32; 2]) -> Vec2, what: impl Fn(&Patch) -> Option<T>, out: &mut [[T; CELLS]; CELLS]) {
         let step = self.size / CELLS as f32;
         let mut rows: [Vec<f32>; CELLS] = Default::default();
         for patch in areas.patches.iter().filter(|p| p.surface.zone().is_some() == zones) {
+            let Some(own) = what(patch) else { continue };
             for ring in &areas.rings[patch.rings.clone()] {
                 let points = &areas.points[ring.clone()];
                 let Some(&last) = points.last() else { continue };
@@ -219,7 +221,7 @@ impl Ground {
                 cuts.sort_unstable_by(f32::total_cmp);
                 for span in cuts.chunks_exact(2) {
                     let column = |x: f32| ((x - self.corner.x) / step.x + 0.5).floor().clamp(0., CELLS as f32) as usize;
-                    cells[column(span[0])..column(span[1])].fill(cover(patch.surface));
+                    cells[column(span[0])..column(span[1])].fill(own);
                 }
                 cuts.clear();
             }
@@ -257,6 +259,13 @@ const TOWN: (f32, usize) = (100., 8);
 
 /// Trees this near a road are the edge of their wood, metres.
 const EDGE: f32 = 14.;
+
+/// The slimmest conifer, radius to height, and how far past its radius the
+/// lowest boughs reach (canopy.wgsl).
+const SLIM: f32 = 0.12;
+const BOUGHS: f32 = 1.4;
+/// Cells from inside a wood to the trees at its edge, 20 m.
+const FRINGE: usize = 3;
 
 /// Metres between the shrubs at the foot of a wood along a road, and how far
 /// past the edge of the road the first and the last stand.
@@ -323,6 +332,12 @@ fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
     let tracks = site.plan.land.tracks().filter(|&(a, b, half)| near(a, b, half));
     out.extend(tracks.map(|(a, b, half)| Road { a, b, half, sidewalk: 1.8, bridge: false }));
     out
+}
+
+/// The radius of the widest conifer that keeps its low boughs off the roads,
+/// also where one is drawn wider than its map says.
+fn spread(roads: &[Road], at: Vec2) -> f32 {
+    roads.iter().filter(|r| r.half > 1.4).map(|r| (r.beyond(at) + r.half.min(3.5) - 3.2) / BOUGHS).fold(f32::MAX, f32::min)
 }
 
 /// Whether a crown would grow into a deck, on the bridge or from below.
@@ -431,13 +446,19 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     let mapped = plants.len();
 
     let mut land = [[Cover::Unknown; CELLS]; CELLS];
+    let region = needles::share(chunk.center());
+    let mut bounds = [[[0., 1.]; CELLS]; CELLS];
+    let kind = |p: &Patch| Some(cover(p.surface));
     for zones in [true, false] {
-        ground.paint(&site.plan.land, zones, Vec2::from, &mut land);
+        ground.paint(&site.plan.land, zones, Vec2::from, kind, &mut land);
         for (tile, details) in site.details {
             let shift = local(site.plan.tile, *tile)([0.; 2]);
-            ground.paint(&details.land, zones, |p| shift + Vec2::from(p), &mut land);
+            ground.paint(&details.land, zones, |p| shift + Vec2::from(p), kind, &mut land);
+            ground.paint(&details.land, zones, |p| shift + Vec2::from(p), |p| p.needles, &mut bounds);
         }
     }
+
+    let share = bounds.map(|row| row.map(|[least, most]| region.clamp(least, most)));
 
     // Nothing at all where the map has a wood is a gap in the data.
     let canopy = site.canopy.filter(|c| !(land.iter().flatten().any(|c| *c == Cover::Wood) && c.is_bare()));
@@ -447,24 +468,40 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         site.plan.near(ground.at([0.5; 2]).to_array(), TOWN.0, |id| if !near.contains(&id) { near.push(id); });
         near.len() >= TOWN.1
     };
-    for crown in canopy.iter().flat_map(Canopy::crowns) {
+    let crowns = canopy.as_ref().map(Canopy::crowns).unwrap_or_default();
+    let cell = |at: [f32; 2]| at.map(|v| ((v * CELLS as f32) as usize).min(CELLS - 1));
+    // Many a wood is mapped without the trees along its road, or not at all.
+    let mut woods = [[false; CELLS]; CELLS];
+    for crown in crowns.iter().filter(|c| c.inner) {
+        let [i, j] = cell(crown.at);
+        woods[j][i] = true;
+    }
+    let by_wood = |i: usize, j: usize| woods[j.saturating_sub(FRINGE)..(j + FRINGE + 1).min(CELLS)].iter()
+        .any(|row| row[i.saturating_sub(FRINGE)..(i + FRINGE + 1).min(CELLS)].contains(&true));
+    for crown in crowns {
         if plants.len() == PLANTS { break; }
-        let [i, j] = crown.at.map(|v| ((v * CELLS as f32) as usize).min(CELLS - 1));
+        let [i, j] = cell(crown.at);
         let Some(at) = beside(&roads, ground.at(crown.at)) else { continue };
         let house = walls(at, 32.);
         let radius = crown.radius.min(house * 0.95);
         if radius < 0.8 || under_deck(&roads, at, crown.height, radius) || plants[..mapped].iter().any(|p| p.at.distance(at) < 0.6 * (p.radius + radius)) { continue; }
         let r = random((chunk.x << 4) + i as u32 + 0x5bd1, (chunk.y << 4) + j as u32);
-        let stand = random((chunk.x << 2) + (i as u32 >> 2), (chunk.y << 2) + (j as u32 >> 2))[2];
+        let stand = stand([(chunk.x << 4) + i as u32, (chunk.y << 4) + j as u32]);
         // From the road the wood's edge shows, though crowns meet above it.
         let inner = crown.inner && roads.iter().all(|r| r.sidewalk < 1. || r.beyond(at) > EDGE);
         let tended = town && land[j][i] != Cover::Wood || crown.dense < 0.6 && house < HOME || matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Grass);
+        let clear = spread(&roads, at);
+        // Hedgerows and young growth have leaves.
+        let woodland = !tended && crown.height > 6. && by_wood(i, j);
         let species = if crown.height < 3.5 { Species::Bush }
             else if crown.dense < 0.15 && crown.height > 5. * crown.radius { if south { Species::Cypress } else { Species::Conifer } }
+            else if woodland && clear > SLIM * crown.height && grows(share[j][i], stand, r[1]) { Species::Conifer }
             else if !tended && !inner && crown.dense > 0.25 { Species::Thicket }
-            else if stand + r[1] * 0.4 > 1.05 { Species::Conifer }
+            else if tended && stand + r[1] * 0.4 > 1.05 { Species::Conifer }
             else if crown.height < 5.5 { Species::Ornamental }
             else { Species::Broadleaf };
+        // From above, slender ones look as wide as their gaps.
+        let radius = if species == Species::Conifer { radius.min(2. * SLIM * crown.height).min(clear.max(SLIM * crown.height)) } else { radius };
         // Whole metres would stand in steps.
         let height = crown.height + 1.2 * (r[2] - 0.4);
         // Woodland shows its edge. What stands behind goes first.
@@ -475,7 +512,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     }
     if let Some(leaves) = canopy.as_ref().filter(|_| !town) {
         let open = |at: [f32; 2]| {
-            let [i, j] = at.map(|v| ((v * CELLS as f32) as usize).min(CELLS - 1));
+            let [i, j] = cell(at);
             matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Bare)
         };
         undergrowth(&ground, &roads, leaves, open, &mut plants);
@@ -487,7 +524,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             if plants.len() == PLANTS { break; }
             let green = !low && photo.green[j] & (1 << i) != 0;
             let r = random((chunk.x << 4) + i as u32 + 0x5bd1, (chunk.y << 4) + j as u32);
-            let (wood, share) = match land[j][i] {
+            let (wood, often) = match land[j][i] {
                 Cover::Wood if low => continue,
                 Cover::Wood => (true, 0.94),
                 Cover::Bare => continue,
@@ -504,7 +541,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 Cover::Yard => (false, 0.07),
                 Cover::Unknown => (false, WILD),
             };
-            if r[0] > share { continue; }
+            if r[0] > often { continue; }
             let at = ground.at(if green && !wood { spot(chunk, i, j, photo.quarter[j] >> (2 * i) & 3) } else { jitter(chunk, i, j) });
             let house = walls(at, 32.);
             // Open country between villages stays open.
@@ -514,17 +551,21 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 land.get(y).and_then(|l| l.get(x)).is_none_or(|&c| c == Cover::Wood)
             };
             let edge = wood && !(inside(-1, 0) && inside(1, 0) && inside(0, -1) && inside(0, 1));
-            // Conifers come in stands of a few dozen metres.
-            let stand = random((chunk.x << 2) + (i as u32 >> 2), (chunk.y << 2) + (j as u32 >> 2))[2];
+            let stand = stand([(chunk.x << 4) + i as u32, (chunk.y << 4) + j as u32]);
             let k = r[1];
-            let species = if low { Species::Bush } else if wood {
-                if edge && k < 0.3 { Species::Bush } else if stand + k * 0.4 > 0.95 { Species::Conifer } else { Species::Broadleaf }
+            let mut species = if low { Species::Bush } else if wood {
+                if edge && k < 0.3 { Species::Bush } else if grows(share[j][i], stand, r[1]) { Species::Conifer } else { Species::Broadleaf }
             } else if k < 0.2 || land[j][i] == Cover::Scrub && k < 0.9 { Species::Bush }
                 else if k < 0.52 { Species::Ornamental }
                 else if south && k < 0.66 { Species::Cypress }
                 else if k > 0.93 { Species::Conifer }
                 else { Species::Broadleaf };
-            let (height, radius) = shape(species, r[2], wood);
+            let (mut height, mut radius) = shape(species, r[2], wood);
+            if wood && species == Species::Conifer {
+                let clear = spread(&roads, at);
+                if clear < SLIM * height { species = Species::Broadleaf; (height, radius) = shape(species, r[2], wood); }
+                else { radius = radius.min(clear); }
+            }
             if house < radius * 0.75 + 0.9 || under_deck(&roads, at, height, radius)
                 // A tree in the photo may well stand on the sidewalk.
                 || roads.iter().any(|s| {
@@ -603,7 +644,7 @@ pub mod tests {
 
     use crate::render::layers::street_map::network::tests::road;
     use crate::scenery::details::Tree;
-    use crate::scenery::mvt::{ground::Patch, Buildings, Footprint};
+    use crate::scenery::mvt::{Buildings, Footprint};
 
     pub const TILE: TileId = TileId { z: 14, x: 8533, y: 5761 };
     /// The chunk whose north-west corner is the tile's centre.
@@ -615,7 +656,7 @@ pub mod tests {
         plan.land = Areas {
             points: vec![[-300., -300.], [60., -300.], [60., 300.], [-300., 300.]],
             rings: std::iter::once(0..4).collect(),
-            patches: vec![Patch { rings: 0..1, surface: Surface::Wood }],
+            patches: vec![Patch::new(0..1, Surface::Wood)],
             ..Default::default()
         };
         plan.roads = vec![road(Class::Residential, false, &[[-200., -50.], [200., -50.]])];
@@ -742,5 +783,29 @@ pub mod tests {
         assert!(row.len() > 10 && row.iter().all(|p| p.species == Species::Thicket && (p.at.y + 50.).abs() > 2.8 + 1.5));
         // No heights at all: the map's wood stays.
         assert!(canopy(&vec![0; 512 * 512]).len() > 90);
+    }
+
+    #[test]
+    fn the_map_tells_firs_from_beeches_and_no_bough_hangs_over_the_road() {
+        use super::super::crowns::tests::tile;
+        let plan = wood();
+        let conifers = |needles: f32, canopy: Option<Canopy>| {
+            let mut land = wood().land;
+            land.patches[0].needles = Some([needles; 2]);
+            let details = [(TILE, Rc::new(Details { land, ..Default::default() }))];
+            let mut plants = plant(CHUNK, &Site { plan: &plan, details: &details, canopy }, &Photo::default()).0;
+            // The wood ends 60 m to the east.
+            plants.retain(|p| p.at.x < 55.);
+            let all = plants.iter().filter(|p| p.species != Species::Bush).count();
+            (plants.into_iter().filter(|p| p.species == Species::Conifer).collect::<Vec<_>>(), all)
+        };
+        let metres = tile(|_, y| if (45. ..55.).contains(&y) { 0. } else { 22. });
+        for heights in [None, Some(&metres)] {
+            let canopy = || heights.map(|m| Canopy::new(CHUNK, CHUNK.ancestor(16), m));
+            let (firs, all) = conifers(0.95, canopy());
+            assert!(firs.len() * 10 > all * 6, "{} of {all}", firs.len());
+            assert!(conifers(0., canopy()).0.is_empty());
+            assert!(firs.iter().all(|p| (p.at.y + 50.).abs() - BOUGHS * p.radius > 3.1), "{firs:?}");
+        }
     }
 }
