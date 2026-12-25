@@ -1,13 +1,15 @@
 // What one Car mode frame asks of the GPU, by shader, without timing it.
 //
-//   node scripts/gpu-census.mjs http://localhost:4173/ drive.fsdv2 [--json=FILE] [--phone] [--scale=N] [--full] [--hybrid] [--light=Night] [--zoom=N] … t1 t2 …
+//   node scripts/gpu-census.mjs http://localhost:4173/ drive.fsdv2 [--json=FILE] [--cards] [--phone] [--scale=N] [--full] [--hybrid] [--light=Night] [--zoom=N] … t1 t2 …
 //
 // Takes the view flags of replay-frames.mjs. Lists for every program and pass the
 // draws, the vertices (or indices), the pixels it shades and what each of them costs:
 // texture reads and `cloud_hash` calls (four to a `cloud_noise`), in the branches it takes.
 // `overdraw` is the scene's shaded pixels over the size of the screen.
 // Pixels hidden behind earlier ones don't count. `run` adds those that the shader ran
-// for and discarded: at most, as cards of one draw also hide each other.
+// for and discarded: at most, as the leaves of one draw hide each other.
+// --cards draws them one by one and counts them exactly, in a minute or two a frame. It
+// lists only shaders that discard: so many draws spoil the later ones.
 // SwiftShader draws the frame, but these counts hold for any GPU (docs/performance.md).
 import { writeFileSync } from "node:fs";
 import { openReplay, options, seek, VIEW_FLAGS, zoom } from "./replay-page.mjs";
@@ -16,8 +18,9 @@ const args = process.argv.slice(2);
 const o = { ...options(args), auto: true };
 const [url, recording, ...rest] = args.filter((a) => !a.startsWith("--"));
 const times = rest.map(Number);
+const cards = args.includes("--cards");
 if (!url || !recording || !times.length || times.some((t) => !(t >= 0)))
-  throw Error(`Expected http://localhost:4173/ recording.fsdv2 [--json=FILE] ${VIEW_FLAGS} t1 t2 …`);
+  throw Error(`Expected http://localhost:4173/ recording.fsdv2 [--json=FILE] [--cards] ${VIEW_FLAGS} t1 t2 …`);
 
 const { browser, page, scene, check } = await openReplay(url, recording, o, { init: () => {
   const gl = WebGL2RenderingContext.prototype;
@@ -48,7 +51,7 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
         .replace(/^precision highp int;$/m, "$&\nuniform bool censusAll;\nfloat reads = 0., hashes = 0.;")
         .replace(/\bdiscard;/g, "{ if (!censusAll) discard; }")
         .replace("void main()", "uniform float census;\nvoid shade()")
-        + `\nvoid main() { shade(); if (census > 0.) ${out} = vec4(census, reads / 255., hashes / 1020., 0.); }\n`;
+        + `\nvoid main() { shade(); if (census > 0.) ${out} = censusAll ? vec4(0., 0., census * 0.5, 0.) : vec4(census, reads / 255., hashes / 1020., 0.); }\n`;
     sources.set(shader, text);
     return real.shaderSource.call(this, shader, text);
   };
@@ -128,25 +131,55 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
         real.enable.call(this, this.BLEND);
         real.blendFunc.call(this, this.ONE, this.ONE);
         real.blendEquation.call(this, this.FUNC_ADD);
+        // A shader that discards also counts the pixels it ran for, in blue, by
+        // drawing without depth first. With --cards,
+        // instanced quads go one by one, as they hide each other within a draw.
         const all = this.getUniformLocation(program, "censusAll");
-        if (all) {
+        const twice = (...one) => {
           const depth = this.getParameter(this.DEPTH_WRITEMASK);
           real.uniform1i.call(this, all, 1);
           real.depthMask.call(this, false);
-          real[name].apply(this, given);
+          real[name].apply(this, one);
           real.depthMask.call(this, depth);
           real.uniform1i.call(this, all, 0);
-          const total = covered(this, w, h);
-          run = total[0] - frame.total[0];
-          frame.total = total;
+          real[name].apply(this, one);
+        };
+        if (!all) real[name].apply(this, given);
+        else if (!window.cards || name !== "drawElementsInstanced") twice(...given);
+        else {
+          const [mode, count, type, offset, instances] = given;
+          const size = type === this.UNSIGNED_INT ? 4 : 2;
+          const attributes = [...Array(this.getParameter(this.MAX_VERTEX_ATTRIBS)).keys()]
+            .filter((i) => this.getVertexAttrib(i, this.VERTEX_ATTRIB_ARRAY_ENABLED) && this.getVertexAttrib(i, this.VERTEX_ATTRIB_ARRAY_DIVISOR))
+            .map((i) => [i, this.getVertexAttrib(i, this.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING), ...["SIZE", "TYPE", "NORMALIZED", "STRIDE"]
+              .map((n) => this.getVertexAttrib(i, this[`VERTEX_ATTRIB_ARRAY_${n}`])), this.getVertexAttribOffset(i, this.VERTEX_ATTRIB_ARRAY_POINTER)]);
+          // In a vertex array of its own: wgpu trusts the state it left.
+          const [bound, indices, theirs] = [this.ARRAY_BUFFER_BINDING, this.ELEMENT_ARRAY_BUFFER_BINDING, this.VERTEX_ARRAY_BINDING].map((n) => this.getParameter(n));
+          const own = real.createVertexArray.call(this);
+          real.bindVertexArray.call(this, own);
+          real.bindBuffer.call(this, this.ELEMENT_ARRAY_BUFFER, indices);
+          for (const [i] of attributes) {
+            real.enableVertexAttribArray.call(this, i);
+            real.vertexAttribDivisor.call(this, i, 1);
+          }
+          for (let k = 0; k < instances; k++) {
+            for (const [i, buffer, n, kind, normalized, stride, start] of attributes) {
+              real.bindBuffer.call(this, this.ARRAY_BUFFER, buffer);
+              real.vertexAttribPointer.call(this, i, n, kind, normalized, stride, start + k * stride);
+            }
+            for (let at = 0; at < count; at += 6) twice(mode, 6, type, offset + at * size, 1);
+          }
+          real.bindVertexArray.call(this, theirs);
+          real.deleteVertexArray.call(this, own);
+          real.bindBuffer.call(this, this.ARRAY_BUFFER, bound);
         }
-        real[name].apply(this, given);
         if (!blend) real.disable.call(this, this.BLEND);
         real.blendFuncSeparate.call(this, ...func);
         real.blendEquationSeparate.call(this, ...equation);
         real.uniform1f.call(this, uniform, 0);
         const total = covered(this, w, h);
         [pixels, reads, hashes] = total.map((n, i) => n - frame.total[i]);
+        if (all) [run, hashes] = [hashes / 8, 0];
         frame.total = total;
         frame.size = [w, h];
       } else real[name].apply(this, given);
@@ -168,6 +201,7 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
 } });
 const all = {};
 try {
+  await page.evaluate((on) => { window.cards = on; }, cards);
   for (const time of times) {
     await seek(page, time);
     await page.waitForTimeout(4000);
@@ -189,7 +223,7 @@ try {
       for (const n of ["pixels", "reads", "hashes", "run"]) row[n] += Math.round(d[n]);
       rows.set(key, row);
     }
-    const list = [...rows.values()];
+    const list = [...rows.values()].filter((r) => !cards || r.run > r.pixels);
     const sum = (field, of = list) => of.reduce((n, r) => n + r[field], 0);
     const screens = (field) => Number((sum(field, list.filter((r) => r.pass === "scene")) / (size[0] * size[1])).toFixed(2));
     const result = { time, size, overdraw: screens("pixels"), reads: screens("reads"), hashes: screens("hashes"), draws: sum("draws"), vertices: sum("vertices"), uploadKB: Math.round(uploads / 1024), programs: list };
