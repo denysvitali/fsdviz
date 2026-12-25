@@ -32,17 +32,14 @@ struct SkyUniform {
 /// Some(Err) when the browser refused the image.
 pub(super) type Slot = Rc<RefCell<Option<Result<wgpu::TextureView, String>>>>;
 
-/// Decodes `bytes` (WebP) in the browser into an sRGB texture with mips.
-pub fn load(kit: &Kit, bytes: &'static [u8], max_edge: u32) -> Slot {
-    fill(kit, async move { Ok(bytes) }, max_edge)
-}
-
-fn fill<B: AsRef<[u8]>>(kit: &Kit, bytes: impl std::future::Future<Output = Result<B, String>> + 'static, max_edge: u32) -> Slot {
+/// Fetches a photo (WebP) into an sRGB texture with mips.
+pub fn load(kit: &Kit, name: &str, max_edge: u32) -> Slot {
+    let request = photo(name);
     let slot: Slot = Rc::new(RefCell::new(None));
     let (kit, out) = (kit.clone(), slot.clone());
     wasm_bindgen_futures::spawn_local(async move {
-        let t = match bytes.await {
-            Ok(bytes) => texture::decode(&kit.device, &kit.queue, &kit.mips, bytes.as_ref(), "image/webp", true, max_edge).await,
+        let t = match request.bytes().await {
+            Ok(bytes) => texture::decode(&kit.device, &kit.queue, &kit.mips, &bytes, "image/webp", true, max_edge).await,
             Err(e) => Err(e),
         };
         *out.borrow_mut() = Some(t.map(|t| t.create_view(&Default::default())));
@@ -93,8 +90,8 @@ impl Sky {
         Sky {
             uniform: kit.uniform("sky", &SkyUniform::zeroed()),
             sampler: kit.sampler(false),
-            day: fill(kit, photo(HILLS), edge),
-            evening: full.then(|| fill(kit, photo(SUNSET), edge)),
+            day: load(kit, HILLS, edge),
+            evening: full.then(|| load(kit, SUNSET, edge)),
             placeholder: kit.solid([128, 128, 128, 255]),
             horizon: Horizon::default(),
             bound: None,
@@ -118,11 +115,11 @@ impl Sky {
         let edge = if full { 2048 } else { 1024 };
         if edge != self.edge {
             self.edge = edge;
-            self.day = fill(kit, photo(HILLS), edge);
+            self.day = load(kit, HILLS, edge);
             self.bound = None;
         }
         if full && self.evening.is_none() {
-            self.evening = Some(fill(kit, photo(SUNSET), edge));
+            self.evening = Some(load(kit, SUNSET, edge));
         }
         // Fast never shows the evening photo: free it.
         if !full && self.evening.is_some() {

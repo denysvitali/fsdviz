@@ -107,7 +107,6 @@ mod gpu {
     use crate::render::layers::env_mesh::anchor;
     use crate::render::layers::env_sky::{load, texture_bytes};
     use crate::render::layers::hamlet::{self, MASK};
-    use crate::render::layers::road_maps::{GRASS, TURF};
     use bytemuck::{Pod, Zeroable};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -349,8 +348,8 @@ mod gpu {
             Gpu {
                 uniform: kit.uniform("valley", &Uniform::zeroed()),
                 sampler: kit.sampler(true),
-                grass: load(kit, GRASS, 768),
-                turf: load(kit, TURF, 768),
+                grass: load(kit, "grass", 768),
+                turf: load(kit, "turf", 768),
                 placeholder: kit.solid([120, 120, 120, 255]),
                 mask_view: mask.create_view(&Default::default()),
                 mask,

@@ -17,12 +17,28 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
-// A constant slice can embed the whole image in every codegen unit that
-// uses it. The road, sky and valley share the same bytes.
-pub static ASPHALT: &[u8] = include_bytes!("../../../../assets/landscape/asphalt.webp");
+/// A photo of the ground, `asphalt`, `turf` or `grass`. The page fetches it.
 #[cfg(target_arch = "wasm32")]
-pub static GRASS: &[u8] = include_bytes!("../../../../assets/landscape/grass.webp");
-pub static TURF: &[u8] = include_bytes!("../../../../assets/landscape/turf.webp");
+use crate::render::assets::photo;
+
+/// The AP pane has the two it draws built in.
+#[cfg(feature = "native")]
+fn photo(name: &str) -> Embedded {
+    Embedded(match name {
+        "asphalt" => include_bytes!("../../../../assets/landscape/asphalt.webp"),
+        _ => include_bytes!("../../../../assets/landscape/turf.webp"),
+    })
+}
+
+#[cfg(feature = "native")]
+struct Embedded(&'static [u8]);
+
+#[cfg(feature = "native")]
+impl Embedded {
+    async fn bytes(self) -> Result<&'static [u8], String> {
+        Ok(self.0)
+    }
+}
 
 /// The three tiles on the GPU. `version` bumps when one is replaced.
 pub struct RoadMaps {
@@ -133,8 +149,8 @@ fn tile_bytes(w: u32, h: u32) -> u64 {
 
 /// Decodes `bytes` (WebP) and reads it back top-down at `size` (or its own).
 #[cfg(target_arch = "wasm32")]
-async fn pixels(bytes: &[u8], size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
-    let array = js_sys::Uint8Array::from(bytes);
+async fn pixels(bytes: Result<Vec<u8>, String>, size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
+    let array = js_sys::Uint8Array::from(&bytes?[..]);
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("image/webp");
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&js_sys::Array::of1(&array), &bag)
@@ -147,8 +163,8 @@ async fn pixels(bytes: &[u8], size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32,
 }
 
 #[cfg(feature = "native")]
-async fn pixels(bytes: &[u8], _: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).map_err(|e| e.to_string())?.into_rgba8();
+async fn pixels(bytes: Result<&[u8], String>, _: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
+    let image = image::load_from_memory_with_format(bytes?, image::ImageFormat::WebP).map_err(|e| e.to_string())?.into_rgba8();
     let (w, h) = image.dimensions();
     Ok((image.into_raw(), w, h))
 }
@@ -279,8 +295,10 @@ impl RoadMaps {
         }
         let (kit, maps) = (kit.clone(), maps.clone());
         crate::render::spawn_local(async move {
-            let asphalt = pixels(ASPHALT, None).await;
-            let turf = pixels(TURF, None).await;
+            // Both on their way at once.
+            let [asphalt, turf] = ["asphalt", "turf"].map(photo);
+            let asphalt = pixels(asphalt.bytes().await, None).await;
+            let turf = pixels(turf.bytes().await, None).await;
             let mut m = maps.borrow_mut();
             match asphalt {
                 Ok((mut rgba, w, h)) => {
@@ -320,11 +338,10 @@ impl RoadMaps {
             missing: vec![],
             bytes: 3 * tile_bytes(128, 128),
         }));
-        let textures = [("asphalt", ASPHALT), ("grass", GRASS), ("turf", TURF)];
-        for (name, bytes) in textures {
+        for name in ["asphalt", "grass", "turf"] {
             let (kit, maps) = (kit.clone(), maps.clone());
             crate::render::spawn_local(async move {
-                match pixels(bytes, None).await {
+                match pixels(photo(name).bytes().await, None).await {
                     Ok((mut rgba, w, h)) => {
                         let (wu, hu) = (w as usize, h as usize);
                         flip_rows(&mut rgba, wu, hu);
@@ -391,10 +408,7 @@ pub fn load_cpu() -> SharedCpuMaps {
     let slot: SharedCpuMaps = Rc::new(RefCell::new(None));
     let out = slot.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let sky = match crate::render::assets::photo(HILLS).await {
-            Ok(bytes) => pixels(&bytes, Some((2048, 1024))).await,
-            Err(e) => Err(e),
-        }.map_or_else(|_| sky_gradient(), |p| p.0);
+        let sky = pixels(photo(HILLS).bytes().await, Some((2048, 1024))).await.map_or_else(|_| sky_gradient(), |p| p.0);
         let noise = |mean| {
             // The 128² noise tile repeated to 512².
             let t = ground_tile(mean);
@@ -407,8 +421,8 @@ pub fn load_cpu() -> SharedCpuMaps {
             }
             big
         };
-        let tar = pixels(ASPHALT, Some((512, 512))).await.map_or_else(|_| noise(96), |p| p.0);
-        let lawn = pixels(TURF, Some((512, 512))).await.map_or_else(|_| noise(115), |p| p.0);
+        let tar = pixels(photo("asphalt").bytes().await, Some((512, 512))).await.map_or_else(|_| noise(96), |p| p.0);
+        let lawn = pixels(photo("turf").bytes().await, Some((512, 512))).await.map_or_else(|_| noise(115), |p| p.0);
         *out.borrow_mut() = Some(CpuMaps { sky, tar, lawn });
     });
     slot

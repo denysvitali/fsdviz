@@ -18,7 +18,7 @@ Locally: `mise exec -- npm run wasm && mise exec -- npm run build:car` writes `d
 
 ## Contents
 
-- `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js`, and the traffic models (`sedan.glb`, …) — an ES module for a dashboard. It finds all but the first four through `import.meta.url`. The website fetches its sky photos, `viewer.js` holds them: a host needn't serve files its contract doesn't name.
+- `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js`, and the traffic models (`sedan.glb`, …) — an ES module for a dashboard. It finds all but the first four through `import.meta.url`. The website fetches its photos of sky, ground and façades, `viewer.js` holds them: a host needn't serve files its contract doesn't name.
 - `contract` — the version of the contract below. `CONTRACT` in [`car.mjs`](../scripts/car.mjs).
 - `fsd-apviz.gz` — the native renderer, Linux x86-64, glibc and EGL.
 

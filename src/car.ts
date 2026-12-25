@@ -1,8 +1,12 @@
 // What the car's dashboard embeds (scripts/car.mjs, docs/car.md): the same
 // viewer as the website. The dashboard supplies the models and the feed.
 import wasm from "../viewer/pkg/fsd_viewer_bg.wasm?url";
+import asphalt from "../assets/landscape/asphalt.webp?inline";
+import facades from "../assets/landscape/facades.webp?inline";
+import grass from "../assets/landscape/grass.webp?inline";
 import hills from "../assets/landscape/hills.webp?inline";
 import sunset from "../assets/landscape/sunset.webp?inline";
+import turf from "../assets/landscape/turf.webp?inline";
 import worker from "./block.worker?worker&url";
 import { startViewer } from "./viewer";
 
@@ -16,7 +20,7 @@ class Decoder extends Worker {
 }
 // The contract (docs/car.md) doesn't oblige a dashboard to serve new files,
 // and its CSP may not let `fetch` read a data URL.
-const photos: Record<string, string> = { hills, sunset };
+const photos: Record<string, string> = { asphalt, facades, grass, hills, sunset, turf };
 const photo = async (name: string) =>
   photos[name] ? Uint8Array.from(atob(photos[name].split(",")[1]), (c) => c.charCodeAt(0)).buffer : undefined;
 export const start = () => startViewer(wasm, Decoder, photo);

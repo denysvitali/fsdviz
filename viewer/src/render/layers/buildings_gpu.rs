@@ -230,6 +230,7 @@ struct Tile {
     chunks: Vec<Chunk>,
 }
 
+#[cfg(any(test, feature = "native"))]
 const FACADES: &[u8] = include_bytes!("../../../../assets/landscape/facades.webp");
 
 #[cfg(target_arch = "wasm32")]
@@ -311,7 +312,7 @@ impl BuildingsPainter {
     pub fn load_facades(&mut self) -> bool {
         let image = match &self.atlas {
             Atlas::Idle => {
-                self.atlas = Atlas::Loading(super::env_sky::load(&self.kit, FACADES, 768));
+                self.atlas = Atlas::Loading(super::env_sky::load(&self.kit, "facades", 768));
                 return true;
             }
             Atlas::Loading(slot) => slot.borrow_mut().take(),

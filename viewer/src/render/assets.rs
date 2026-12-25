@@ -177,10 +177,12 @@ impl Request {
     }
 }
 
-/// A sky photo (layers/env_sky.rs), from the files beside the viewer.
+/// A photo of the sky, the ground or a façade (assets/landscape), from the
+/// files beside the viewer: together they are a third of its size, and no
+/// look needs all of them.
 #[cfg(target_arch = "wasm32")]
-pub async fn photo(name: &str) -> Result<Vec<u8>, String> {
-    ask("__FSDVIZ_PHOTO__", name).bytes().await
+pub fn photo(name: &str) -> Request {
+    ask("__FSDVIZ_PHOTO__", name)
 }
 
 #[cfg(target_arch = "wasm32")]

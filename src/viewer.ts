@@ -24,9 +24,9 @@ import "./ape.css";
 import "./timeMachine.css";
 
 /** Bytes of one of `files`, for the viewer's hooks. */
-export const fileLoader = (files: Record<string, string>) => async (name: string) => {
+export const fileLoader = (files: Record<string, string>, init?: RequestInit) => async (name: string) => {
   if (!files[name]) return undefined;
-  const response = await fetch(files[name]);
+  const response = await fetch(files[name], init);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.arrayBuffer();
 };
@@ -37,7 +37,7 @@ const traffic = fileLoader({
   ambulance, police, schoolbus, fire, construction, garbage, sweeper,
 });
 
-/** `photo` returns the bytes of a sky photo, `hills` or `sunset`. */
+/** `photo` returns the bytes of a photo in assets/landscape by its name. */
 export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: string) => Promise<ArrayBuffer | undefined>) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
