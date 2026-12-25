@@ -559,11 +559,14 @@ fn marked_road(world: vec2f, scan: Side) -> f32 {
 }
 
 // Where the paving ends. `seen` is `observed` here and `path` what `route_at`
-// says, which matter only until the road is laid.
-fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach: f32, scan: Side, marked: f32) -> Edge {
+// says, which matter only until the road is laid. `court`: on a forecourt.
+fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach: f32, scan: Side, marked: f32, court: bool) -> Edge {
     let road = laid(seen);
     let sure = scan.sure * (1.0 - road.known);
-    let mapped = network_smooth(at);
+    // On a laid road only its forecourts and banks ask the map: four reads
+    // less for most of the screen.
+    var mapped = vec2f(0.0);
+    if (road.known < 1.0 || court || hill > 0.0) { mapped = network_smooth(at); }
     var ink = 4.0;
     var estimate: f32;
     if (settled()) {
@@ -827,7 +830,7 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     var local = vec4f(0.);
     if (drawn) {
         let at = map_coords(in.world.xz);
-        let edge = map_edge(in.world.xz, at, seen, road, estimate, reach, measured, marked);
+        let edge = map_edge(in.world.xz, at, seen, road, estimate, reach, measured, marked, drive.x < max(0.6 * pixel, 0.02));
         past_kerb = edge.d;
         if (mapped && coverage <= 0.) { return vec4f(0.); }
         var weight = 1.;
