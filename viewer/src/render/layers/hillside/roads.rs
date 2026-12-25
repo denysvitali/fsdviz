@@ -90,6 +90,8 @@ struct Ours {
 
 /// Places either way that a height and its grade are read from.
 const AROUND: usize = 5;
+/// Every which of them says how high our road is around it.
+const TELLS: usize = 3;
 const NODES: usize = 57;
 const APART: f32 = 2. * REACH / (NODES - 1) as f32;
 
@@ -101,7 +103,7 @@ impl Ours {
     fn new(runs: &[Vec<(Vec2, f32)>]) -> Option<Self> {
         let mut known: Vec<(Vec2, f32, Vec2)> = vec![];
         for run in runs {
-            for i in (0..run.len()).filter(|&i| run[i].1.is_finite()) {
+            for i in (0..run.len()).step_by(TELLS).filter(|&i| run[i].1.is_finite()) {
                 // A line fitted along the road: without the noise and the odd
                 // car on it, also where the run or what we know of it ends.
                 let around = i.saturating_sub(AROUND)..(i + AROUND + 1).min(run.len());
@@ -175,14 +177,17 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
 
 impl Land {
     /// `height` lies on a grid of [`WIDE`]² about the anchor, `route` is
-    /// where we drive, in order. None if nothing says how high that is.
-    pub fn new<'a>(height: Vec<f32>, ways: impl Iterator<Item = (Vec2, &'a Way)>, route: &[Vec2]) -> Option<Self> {
+    /// where we drive, in order. It still has to be surveyed and raised.
+    pub fn new<'a>(height: Vec<f32>, ways: impl Iterator<Item = (Vec2, &'a Way)>, route: Vec<Vec2>) -> Self {
         let (places, squares) = places(ways);
-        let mut land = Self { height, ours: Ours { nodes: vec![] }, route: route.to_vec(), places, squares };
-        let runs: Vec<_> = route.chunk_by(|a, b| a.distance(*b) < GAP).filter(|run| run.len() > 1).map(|run| land.run(run)).collect();
-        land.ours = Ours::new(&runs)?;
-        land.raise();
-        Some(land)
+        Self { height, ours: Ours { nodes: vec![] }, route, places, squares }
+    }
+
+    /// Finds how high our road is. None if nothing says so.
+    pub fn surveyed(mut self) -> Option<Self> {
+        let runs: Vec<_> = self.route.chunk_by(|a, b| a.distance(*b) < GAP).filter(|run| run.len() > 1).map(|run| self.run(run)).collect();
+        self.ours = Ours::new(&runs)?;
+        Some(self)
     }
 
     /// The terrain at a point, NaN where unknown.
@@ -194,19 +199,32 @@ impl Land {
         row(i) + (row(i + WIDE) - row(i)) * f.y
     }
 
-    /// How far the terrain lies above our road, over each cell of the field.
-    /// NaN where unknown.
-    pub fn above(&self) -> Vec<f32> {
+    /// How far the terrain lies above our road at a cell of the field. NaN
+    /// where unknown.
+    pub fn above(&self, i: usize) -> f32 {
         const IN: usize = (WIDE - SIZE) / 2;
-        (0..SIZE * SIZE).map(|i| self.height[(i / SIZE + IN) * WIDE + i % SIZE + IN] - self.ours.at(centre(i))).collect()
+        self.height[(i / SIZE + IN) * WIDE + i % SIZE + IN] - self.ours.at(centre(i))
+    }
+
+    /// The places of the bridge or tunnel we are on at a point of a run.
+    fn carrying<'a>(&'a self, run: &'a [Vec2], i: usize) -> impl Iterator<Item = &'a Place> {
+        let along = (run[(i + 1).min(run.len() - 1)] - run[i.saturating_sub(1)]).normalize_or_zero();
+        within(&self.squares, run[i] - 2. * WITHIN, run[i] + 2. * WITHIN).map(|k| &self.places[k])
+            .filter(move |p| p.structure && p.at.distance(run[i]) < WITHIN.max(p.half) && p.along.perp_dot(along).abs() < ASKEW)
+    }
+
+    /// Where we drive on a bridge or in a tunnel, and half the width of its
+    /// road. Nothing over a tunnel may come down into it, whatever crosses there.
+    pub fn carried(&self, mut each: impl FnMut(Vec2, f32)) {
+        for run in self.route.chunk_by(|a, b| a.distance(*b) < GAP) {
+            for i in 0..run.len() { self.carrying(run, i).for_each(|p| each(p.at, p.half)); }
+        }
     }
 
     /// A stretch we drive, and the road before and after it.
     fn run(&self, run: &[Vec2]) -> Vec<(Vec2, f32)> {
         let level = |i: usize| {
-            let along = (run[(i + 1).min(run.len() - 1)] - run[i.saturating_sub(1)]).normalize_or_zero();
-            let carried = within(&self.squares, run[i] - 2. * WITHIN, run[i] + 2. * WITHIN).map(|k| &self.places[k])
-                .any(|p| p.structure && p.at.distance(run[i]) < WITHIN.max(p.half) && p.along.perp_dot(along).abs() < ASKEW);
+            let carried = self.carrying(run, i).next().is_some();
             (run[i], if carried { f32::NAN } else { self.terrain(run[i]) })
         };
         let mut all = self.onward(run[0], run[0] - run[1]);
@@ -241,7 +259,7 @@ impl Land {
     }
 
     /// Finds every road's height above ours.
-    fn raise(&mut self) {
+    pub fn raised(mut self) -> Self {
         let raw: Vec<f32> = self.places.iter().map(|p| self.level(p) - self.ours.at(p.at)).collect();
         let mut lift: Vec<f32> = raw.iter().map(|&h| if h.is_finite() { h } else { 0. }).collect();
         for _ in 0..SWEEPS {
@@ -255,6 +273,7 @@ impl Land {
             }
         }
         for (p, v) in self.places.iter_mut().zip(lift) { p.lift = felt(v, LEVEL); }
+        self
     }
 
     /// Goes along the way we drive, a cell at a time.
@@ -282,12 +301,18 @@ impl Land {
         }
     }
 
+    /// Whether part `id` of `plan` lies on it, `by` metres from the anchor.
+    pub fn reaches(plan: &Plan, id: u32, by: Vec2) -> bool {
+        let part = &plan.parts[id as usize];
+        (Vec2::from(part.min) + by).max_element() <= REACH && (Vec2::from(part.max) + by).min_element() >= -REACH
+    }
+
     /// How high part `id` of `plan` stands, `by` metres from the anchor. One
     /// height counts for all of it: no house leans.
     pub fn stand(&self, plan: &Plan, id: u32, by: Vec2) -> f32 {
+        if !Self::reaches(plan, id, by) { return 0.; }
         let part = &plan.parts[id as usize];
         let (lo, hi) = (Vec2::from(part.min), Vec2::from(part.max));
-        if (lo + by).max_element() > REACH || (hi + by).min_element() < -REACH { return 0.; }
         // About forty points, and at least one.
         let step = ((hi.x - lo.x) * (hi.y - lo.y) / 40.).sqrt().max(1.);
         let mut under = vec![];

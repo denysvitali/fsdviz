@@ -2,6 +2,8 @@
 //! Terrarium encoding. Decoded here and not by a canvas, whose pixels some
 //! privacy settings alter: one step of red is 256 m.
 use super::tile::{mercator, TileId};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// The level that resolves a terrace beside the road, 1.7 m a pixel in
 /// central Europe. Coarser ones are survey data blurred over the road, or a
@@ -19,15 +21,7 @@ pub struct Heights {
 
 impl Heights {
     pub fn decode(tile: TileId, webp: &[u8]) -> Option<Self> {
-        let mut image = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).ok()?;
-        if image.dimensions() != (SIDE as u32, SIDE as u32) || image.is_animated() { return None; }
-        let mut pixels = vec![0; image.output_buffer_size()?];
-        image.read_image(&mut pixels).ok()?;
-        let metres = pixels.chunks_exact(pixels.len() / (SIDE * SIDE)).map(|p| {
-            let metres = f32::from(p[0]) * 256. + f32::from(p[1]) + f32::from(p[2]) / 256. - 32768.;
-            if PLAUSIBLE.contains(&metres) { metres } else { f32::NAN }
-        }).collect();
-        Some(Self { tile, metres })
+        Some(Self { tile, metres: metres(webp)? })
     }
 
     /// Between the four nearest pixels, `u` and `v` in tile coordinates of
@@ -45,6 +39,76 @@ impl Heights {
         };
         row(y) + (row(y + 1) - row(y)) * fy
     }
+}
+
+fn metres(webp: &[u8]) -> Option<Vec<f32>> {
+    let mut image = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).ok()?;
+    if image.dimensions() != (SIDE as u32, SIDE as u32) || image.is_animated() { return None; }
+    let mut pixels = vec![0; image.output_buffer_size()?];
+    image.read_image(&mut pixels).ok()?;
+    Some(pixels.chunks_exact(pixels.len() / (SIDE * SIDE)).map(|p| {
+        let metres = f32::from(p[0]) * 256. + f32::from(p[1]) + f32::from(p[2]) / 256. - 32768.;
+        if PLAUSIBLE.contains(&metres) { metres } else { f32::NAN }
+    }).collect())
+}
+
+/// A tile on its way through one of the page's spare decoders: it would take
+/// a frame most of its time.
+pub struct Decoding {
+    pub tile: TileId,
+    reply: Rc<RefCell<Reply>>,
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+enum Reply {
+    Waiting,
+    Metres(Vec<f32>),
+    /// The worker is gone, or the tile broken.
+    Failed,
+}
+
+impl Decoding {
+    /// None where the page has no decoder to spare.
+    #[cfg(target_arch = "wasm32")]
+    pub fn begin(tile: TileId, webp: &[u8]) -> Option<Self> {
+        use js_sys::{Function, Promise, Uint8Array};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::{spawn_local, JsFuture};
+
+        let hook = js_sys::Reflect::get(&js_sys::global(), &"__FSDVIZ_TERRAIN__".into()).ok()?.dyn_into::<Function>().ok()?;
+        let promise = hook.call2(&JsValue::NULL, &wasm_bindgen::module(), &Uint8Array::from(webp)).ok()?.dyn_into::<Promise>().ok()?;
+        let reply = Rc::new(RefCell::new(Reply::Waiting));
+        let to = reply.clone();
+        spawn_local(async move {
+            let data = JsFuture::from(promise).await.ok().and_then(|v| v.dyn_into::<Uint8Array>().ok());
+            *to.borrow_mut() = data.filter(|d| d.length() as usize == 4 * SIDE * SIDE).map_or(Reply::Failed, |d| {
+                let mut metres = vec![0.; SIDE * SIDE];
+                d.copy_to(bytemuck::cast_slice_mut(&mut metres));
+                Reply::Metres(metres)
+            });
+        });
+        Some(Self { tile, reply })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn begin(_: TileId, _: &[u8]) -> Option<Self> {
+        None
+    }
+
+    /// The heights once they are there, None if they won't come.
+    pub fn done(&self) -> Option<Option<Heights>> {
+        match self.reply.replace(Reply::Waiting) {
+            Reply::Waiting => None,
+            Reply::Metres(metres) => Some(Some(Heights { tile: self.tile, metres })),
+            Reply::Failed => Some(None),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = decodeTerrain)]
+pub fn decode_terrain(webp: &[u8]) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
+    Ok(bytemuck::cast_slice(&metres(webp).ok_or("Invalid terrain")?).to_vec())
 }
 
 /// Heights on a square grid about `anchor` (lat, lon), rows from the south.

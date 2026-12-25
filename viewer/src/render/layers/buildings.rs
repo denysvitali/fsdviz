@@ -855,6 +855,7 @@ impl SceneLayer for RealBuildings {
             let Data::Planned(plan) = &t.data else { continue };
             if t.raised.follow(&r.hillside, plan) | t.raised.sink(&self.overpasses, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
         }
+        self.busy |= self.tiles.iter_mut().any(|t| matches!(&t.data, Data::Planned(plan) if t.raised.prepare(&r.hillside, plan)));
         let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
         // For the walls the car measures (barriers.rs).

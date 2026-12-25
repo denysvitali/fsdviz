@@ -50,6 +50,7 @@ export async function startViewer(wasm: string, Decoder: new () => Worker, photo
     __FSDVIZ_EXPAND_LIMIT__: pool.limit,
     // Use a free decoder slot. If all are busy the viewer draws locally.
     __FSDVIZ_VERGE__: (module: WebAssembly.Module, verge: Uint8Array<ArrayBuffer>) => pool.expand(module, { verge }),
+    __FSDVIZ_TERRAIN__: (module: WebAssembly.Module, terrain: Uint8Array<ArrayBuffer>) => pool.expand(module, { terrain }),
     __FSDVIZ_INFLATE__: (page: CompressedPage) => {
       // Small pages cost more to transfer than to expand locally.
       if (page.size >= 1 << 20) {

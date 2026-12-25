@@ -22,6 +22,7 @@ use crate::analysis::route::local_position;
 use glam::{Mat4, Vec2, Vec3Swizzles};
 use roads::{Land, NOISE};
 use std::f32::consts::SQRT_2;
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// Cells of the field, its rows from the south, and metres across one.
@@ -36,6 +37,9 @@ pub const MOST: f32 = 20.;
 /// Half the width of the way we drive with its shoulder, metres, and with a
 /// cell more: between two the ground starts to rise.
 pub const DRIVEN: f32 = 3.5;
+/// Level from the edge of a tunnel's road to past its walls (bridges/tunnel.rs):
+/// between two cells the ground already rises. Metres.
+const INSIDE: f32 = 5.;
 /// Level ground beside the kerb: a footway in town, a verge elsewhere, metres.
 const WALK: f32 = 2.4;
 const VERGE: f32 = 1.2;
@@ -98,6 +102,7 @@ impl Site {
         let mut ours = vec![false; cells];
         let mut level = |l: &Level| around(l, |i| ours[i] = true);
         site.land.clone().driven(|at| level(&Level { at, radius: DRIVEN }));
+        site.land.clone().carried(|at, half| level(&Level { at, radius: half + INSIDE }));
         driven.iter().for_each(level);
         site.ours = (0..cells).filter(|&i| ours[i]).collect();
         for &i in &site.ours { (site.beyond[i], site.road[i]) = (-RIM, 0.); }
@@ -303,36 +308,62 @@ fn bank(want: &mut [f32], most: &[f32], step: &[f32], window: Window) {
     }
 }
 
-impl Relief {
-    pub fn new(site: Site) -> Rc<Self> {
+/// A relief in the making. All at once it would take a frame too long.
+pub struct Draft {
+    relief: Relief,
+    beyond: Vec<f32>,
+    walk: Vec<f32>,
+    /// `Site::road`, and whether there is any.
+    roads: Option<Vec<f32>>,
+    step: usize,
+}
+
+impl Draft {
+    /// The rows are worked out in so many steps.
+    const PARTS: usize = 4;
+
+    pub fn new(site: Site) -> Self {
         let Site { land, beyond, road, walk, ours } = site;
-        let above = land.above();
-        let cells = above.len();
-        let roads = road.iter().any(|v| !v.is_nan());
-        let (mut rise, mut bank, mut level) = (vec![0.; cells], vec![MOST; cells], vec![0.; cells]);
-        for i in 0..cells {
-            // Beyond the field the ground is flat.
-            let edge = [i % SIZE, i / SIZE].iter().map(|&k| k.min(SIZE - 1 - k)).min().unwrap_or(0) as f32 * STEP * SLOPE;
-            let past = beyond[i] - walk[i];
-            if beyond[i] < Site::RIM {
-                if roads { level[i] = nearest(&road, i).min(edge); }
-                bank[i] = level[i] + from_foot(past);
+        let cells = SIZE * SIZE;
+        let relief = Relief { land, road: vec![0.; cells], rise: vec![0.; cells], bank: vec![MOST; cells], support: vec![], ours, banked: vec![], lift: vec![] };
+        Self { relief, beyond, walk, roads: Some(road).filter(|r| r.iter().any(|v| !v.is_nan())), step: 0 }
+    }
+
+    /// Takes the next step. Breaks with the relief once it is finished.
+    pub fn step(mut self) -> ControlFlow<Rc<Relief>, Self> {
+        let r = &mut self.relief;
+        let cells = SIZE * SIZE;
+        match self.step {
+            k if k < Self::PARTS => for i in k * cells / Self::PARTS..(k + 1) * cells / Self::PARTS {
+                // Beyond the field the ground is flat.
+                let edge = [i % SIZE, i / SIZE].iter().map(|&k| k.min(SIZE - 1 - k)).min().unwrap_or(0) as f32 * STEP * SLOPE;
+                let past = self.beyond[i] - self.walk[i];
+                if self.beyond[i] < Site::RIM {
+                    if let Some(roads) = &self.roads { r.road[i] = nearest(roads, i).min(edge); }
+                    r.bank[i] = r.road[i] + from_foot(past);
+                }
+                let above = r.land.above(i);
+                if above.is_finite() { r.rise[i] = felt(above, NOISE).min(edge); }
+            },
+            Self::PARTS => {
+                if r.road.iter().any(|&v| v > 0.05) {
+                    r.support = (0..cells).map(|i| if r.bank[i] <= r.road[i] { r.road[i] } else { 0. }).collect();
+                    let support = &mut r.support;
+                    sweep(Window::ALL, |i, before| for (j, fall) in before {
+                        if support[j] - fall > support[i] { support[i] = support[j] - fall; }
+                    });
+                }
+                if r.rise.iter().all(|&v| v < 0.05) { r.rise.fill(0.); }
             }
-            if above[i].is_finite() { rise[i] = felt(above[i], NOISE).min(edge); }
+            _ => {
+                r.banked = (0..cells).map(|i| r.wanted(i).min(r.bank[i])).collect();
+                self::bank(&mut r.banked, &r.bank, &vec![0.; cells], Window::ALL);
+                r.lift = (0..cells).map(|i| r.carried(i, r.banked[i])).collect();
+                return ControlFlow::Break(Rc::new(self.relief));
+            }
         }
-        let mut support: Vec<f32> = vec![];
-        if level.iter().any(|&v| v > 0.05) {
-            support = (0..cells).map(|i| if bank[i] <= level[i] { level[i] } else { 0. }).collect();
-            sweep(Window::ALL, |i, before| for (j, fall) in before {
-                if support[j] - fall > support[i] { support[i] = support[j] - fall; }
-            });
-        }
-        if rise.iter().all(|&v| v < 0.05) { rise.fill(0.); }
-        let mut relief = Self { land, road: level, rise, bank, support, ours, banked: vec![], lift: vec![] };
-        relief.banked = (0..cells).map(|i| relief.wanted(i).min(relief.bank[i])).collect();
-        self::bank(&mut relief.banked, &relief.bank, &vec![0.; cells], Window::ALL);
-        relief.lift = (0..cells).map(|i| relief.carried(i, relief.banked[i])).collect();
-        Rc::new(relief)
+        self.step += 1;
+        ControlFlow::Continue(self)
     }
 }
 
@@ -400,6 +431,9 @@ pub struct Hillside {
     /// Changes with the field, and with every step of the easing.
     pub fields: u64,
     pub steps: u64,
+    /// The land of the next field and its anchor, once that is known: time to
+    /// find how high the houses stand on it.
+    pub coming: Option<((f64, f64), Rc<Land>)>,
     /// Squares of the field with any rise, before or after.
     blocks: [bool; BLOCKS * BLOCKS],
 }
@@ -408,7 +442,7 @@ const BLOCKS: usize = 16;
 
 impl Default for Hillside {
     fn default() -> Self {
-        Self { anchor: (0., 0.), field: Field::default(), before: vec![], eased: 1., rising: false, fields: 0, steps: 0, blocks: [false; BLOCKS * BLOCKS] }
+        Self { anchor: (0., 0.), field: Field::default(), before: vec![], eased: 1., rising: false, fields: 0, steps: 0, coming: None, blocks: [false; BLOCKS * BLOCKS] }
     }
 }
 
@@ -426,7 +460,7 @@ impl Hillside {
         for (i, _) in self.before.iter().zip(field.lift.iter().chain(std::iter::repeat(&0.))).enumerate().filter(|(_, (a, b))| a.max(**b) > 0.02) {
             self.blocks[i / SIZE * BLOCKS / SIZE * BLOCKS + i % SIZE * BLOCKS / SIZE] = true;
         }
-        (self.anchor, self.field, self.eased) = (anchor, field, 0.);
+        (self.anchor, self.field, self.eased, self.coming) = (anchor, field, 0., None);
         self.fields += 1;
         self.steps += 1;
     }
@@ -483,6 +517,8 @@ pub struct Raised {
     land: Option<Rc<Land>>,
     /// Metres before and after the field changed.
     parts: Vec<[f32; 2]>,
+    /// The heights on the land that is coming, as far as they are known.
+    next: Option<(Rc<Land>, Vec<f32>)>,
     eased: f32,
     hollow: Option<Rc<Hollow>>,
     turned: f32,
@@ -505,6 +541,28 @@ impl Raised {
         changed
     }
 
+    /// Finds how high more of the houses stand on the land that is coming.
+    /// True while there are more.
+    pub fn prepare(&mut self, hills: &Hillside, plan: &Plan) -> bool {
+        /// Of those that count, a frame.
+        const HOUSES: usize = 100;
+        let Some((anchor, land)) = &hills.coming else { self.next = None; return false };
+        if self.next.as_ref().is_none_or(|n| !Rc::ptr_eq(&n.0, land)) { self.next = Some((land.clone(), vec![])); }
+        let known = &mut self.next.as_mut().expect("just set").1;
+        if known.len() == plan.parts.len() { return false; }
+        let (e, n) = local_position(*anchor, plan.tile.center());
+        let (by, mut left) = (Vec2::new(e as f32, n as f32), HOUSES);
+        while left > 0 && known.len() < plan.parts.len() {
+            let id = known.len();
+            let counts = on_ground(&plan.parts[id]) && Land::reaches(plan, id as u32, by);
+            left -= usize::from(counts);
+            known.push(if counts { land.stand(plan, id as u32, by) } else { 0. });
+        }
+        if known.len() < plan.parts.len() { return true; }
+        ride(plan, known);
+        false
+    }
+
     /// Follows the field. True when a height drawn changed.
     pub fn follow(&mut self, hills: &Hillside, plan: &Plan) -> bool {
         if self.steps == hills.steps && (self.parts.len() == plan.parts.len() || hills.fields == 0) { return false; }
@@ -513,7 +571,8 @@ impl Raised {
             let land = hills.field.relief.as_ref().map(|r| &r.land);
             // The same land under another roadside: every house stays.
             let same = !first && self.land.as_ref().map(Rc::as_ptr) == land.map(Rc::as_ptr);
-            let after = if same { self.parts.iter().map(|p| p[1]).collect() } else {
+            let ready = self.next.take().filter(|(l, known)| land.is_some_and(|land| Rc::ptr_eq(l, land)) && known.len() == plan.parts.len());
+            let after = if same { self.parts.iter().map(|p| p[1]).collect() } else if let Some((_, known)) = ready { known } else {
                 let (e, n) = local_position(hills.anchor, plan.tile.center());
                 land.map_or_else(|| vec![0.; plan.parts.len()], |land| carried(plan, |id| land.stand(plan, id, Vec2::new(e as f32, n as f32))))
             };
@@ -546,20 +605,27 @@ impl Raised {
 
 /// Every part's height, by `stand` for those on the ground.
 fn carried(plan: &Plan, stand: impl Fn(u32) -> f32) -> Vec<f32> {
-    let ground = |p: &super::buildings_mesh::Part| p.min_height < 0.5 || p.canopy();
-    let mut lifts: Vec<f32> = plan.parts.iter().enumerate().map(|(id, p)| if ground(p) { stand(id as u32) } else { 0. }).collect();
-    // Upper parts ride on whatever carries them.
-    for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| !ground(p)) {
+    let mut lifts: Vec<f32> = plan.parts.iter().enumerate().map(|(id, p)| if on_ground(p) { stand(id as u32) } else { 0. }).collect();
+    ride(plan, &mut lifts);
+    lifts
+}
+
+fn on_ground(p: &super::buildings_mesh::Part) -> bool {
+    p.min_height < 0.5 || p.canopy()
+}
+
+/// Upper parts ride on whatever carries them.
+fn ride(plan: &Plan, lifts: &mut [f32]) {
+    for (id, part) in plan.parts.iter().enumerate().filter(|(_, p)| !on_ground(p)) {
         let middle = [0, 1].map(|k| (part.min[k] + part.max[k]) / 2.);
         let mut below: Option<(f32, u32)> = None;
         plan.near(middle, 2., |other| {
-            if !ground(&plan.parts[other as usize]) { return; }
+            if !on_ground(&plan.parts[other as usize]) { return; }
             let gap = plan.distance(other, middle);
             if gap < 2. && below.is_none_or(|(best, _)| gap < best) { below = Some((gap, other)); }
         });
         if let Some((_, other)) = below { lifts[id] = lifts[other as usize]; }
     }
-    lifts
 }
 
 #[cfg(test)]
@@ -590,6 +656,11 @@ mod tests {
             add_fix(&mut route, f64::from(i) / 10., lat, lon, std::f32::consts::FRAC_PI_2);
         }
         Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, time).as_ref(), time).unwrap()
+    }
+
+    fn relief(site: Site) -> Rc<Relief> {
+        let mut draft = Draft::new(site);
+        loop { match draft.step() { ControlFlow::Break(done) => return done, ControlFlow::Continue(more) => draft = more } }
     }
 
     /// Houses as boxes (min, max, height above ground of their underside).
@@ -628,13 +699,13 @@ mod tests {
             let p = (Vec2::new((i % WIDE) as f32, (i / WIDE) as f32) + 0.5 - WIDE as f32 / 2.) * STEP;
             height(p.x + e as f32, p.y + n as f32)
         }).collect();
-        let land = Land::new(height, ways(&map, anchor), &route(anchor)).unwrap();
+        let land = Land::new(height, ways(&map, anchor), route(anchor)).surveyed().unwrap().raised();
         (Site::new(&map, Rc::new(land), &[]), anchor)
     }
 
     /// The highest ground there.
     fn risen(height: impl Fn(f32, f32) -> f32) -> f32 {
-        Field::new(&Relief::new(site(height).0), &[], &[]).lift.into_iter().fold(0., f32::max)
+        Field::new(&relief(site(height).0), &[], &[]).lift.into_iter().fold(0., f32::max)
     }
 
     /// The way we drive, as the car comes along the street: past the anchor
@@ -662,7 +733,7 @@ mod tests {
     #[test]
     fn a_terrace_rises_behind_the_footway_no_steeper_than_a_bank() {
         let terrace = |e: f32, n: f32| 400. + 0.05 * n + if e > 9. { 6. } else { 0. };
-        let relief = Relief::new(site(terrace).0);
+        let relief = relief(site(terrace).0);
         let field = Field::new(&relief, &[], &[]);
         // The road, its kerbs and the other side.
         for e in -40..=5 { assert_eq!(lift(&field, e as f32), 0., "{e}"); }
@@ -685,7 +756,7 @@ mod tests {
         // About the tile's centre, where the anchor is.
         let height = |e: f32, n: f32| if Vec2::new(e, n).dot(across) > 4. { 405. } else { 400. };
         let (site, _) = built(&frame(), &streets, height, |_| (-50..50).map(|k| across.perp() * 4. * k as f32).collect());
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         let foot: Vec<f32> = (-120..120).map(|k| {
             let on = -across.perp() * k as f32 * 0.5;
             (0..400).map(|d| d as f32 * 0.05).find(|&d| field.at((on + across * d).into()) > 0.3).unwrap()
@@ -696,7 +767,7 @@ mod tests {
 
     #[test]
     fn the_ground_steps_up_behind_a_measured_wall_only() {
-        let relief = Relief::new(site(|e, _| if e > 6. { 404. } else { 400. }).0);
+        let relief = relief(site(|e, _| if e > 6. { 404. } else { 400. }).0);
         let edges = |height: f32| -> Vec<Edge> {
             (0..SIZE * SIZE).filter(|&i| centre(i).length() < 30.).map(|cell| Edge { cell, past: (centre(cell).x - 6.).clamp(-4., 4.), height }).collect()
         };
@@ -721,7 +792,7 @@ mod tests {
     fn a_road_on_the_terrace_above_ours_is_level_and_carried() {
         // It climbs away from ours, on land that also leans to the west.
         let (site, _) = beside(&[&[[24., -300.], [24., 300.]]], |e, n| 400. + smoothstep(8., 20., e) * (5. + 0.02 * n + 0.1 * (e - 24.)));
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         for n in [-60., 0., 60.] {
             let across: Vec<f32> = (0..=40).map(|e| field.at([e as f32, n])).collect();
             assert!(across[..=4].iter().all(|&h| h == 0.), "{across:?}");
@@ -740,7 +811,7 @@ mod tests {
     #[test]
     fn a_road_right_above_ours_keeps_its_height_and_ours_stays_down() {
         let (site, _) = beside(&[&[[9.5, -300.], [9.5, 300.]]], |e, _| if e > 5.5 { 405.5 } else { 400. });
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         for e in -35..=35 { assert_eq!(lift(&field, e as f32 * 0.1), 0., "{e}"); }
         for e in [8., 9.5, 11.] { assert!((lift(&field, e) - 5.5).abs() < 0.3, "{e}: {}", lift(&field, e)); }
     }
@@ -751,7 +822,7 @@ mod tests {
         let (site, _) = site(|e, _| if e > 2. { 406. } else { 400. });
         let wall: Vec<Edge> = (-20..=20).flat_map(|n| (0..5).map(move |k| (2.2 + k as f32 * STEP, n as f32 * STEP)))
             .map(|(e, n)| Edge { cell: cell(Vec2::new(e, n)).unwrap(), past: e - 1.2, height: 2. }).collect();
-        let relief = Relief::new(site);
+        let relief = relief(site);
         let field = Field::new(&relief, &wall, &[]);
         for e in -30..=30 { assert_eq!(lift(&field, e as f32 * 0.1), 0., "{e}"); }
         // The wall is drawn as high as the land behind it.
@@ -762,7 +833,7 @@ mod tests {
     #[test]
     fn what_was_seen_changes_nothing_farther_off() {
         let (site, _) = site(|e, n| 400. + if (6. ..100.).contains(&e) { 12. + 0.02 * n } else { 0. });
-        let relief = Relief::new(site);
+        let relief = relief(site);
         let wall: Vec<Edge> = (-10..=10).map(|n| Edge { cell: cell(Vec2::new(6.8, n as f32 * STEP)).unwrap(), past: 2.5, height: 3. }).collect();
         // Nothing rises there anyway, but now all of the field is.
         let far = [[-185., -185.], [185., 185.]].map(|at| Level { at: at.into(), radius: 1. });
@@ -782,7 +853,7 @@ mod tests {
     #[test]
     fn a_side_street_climbs_from_where_it_leaves_ours() {
         let (site, _) = beside(&[&[[0., 10.], [120., 10.]]], |e, _| 400. + 0.1 * e.max(0.));
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         let up: Vec<f32> = (0..=100).map(|e| lift(&field, e as f32)).collect();
         assert!(up[..4].iter().all(|&h| h == 0.) && (up[60] - 6.).abs() < 0.3, "{up:?}");
         assert!(up.windows(2).all(|w| w[1] >= w[0] - 0.02 && w[1] - w[0] < 0.3), "{up:?}");
@@ -798,16 +869,34 @@ mod tests {
         plan.roads.push(road(&[[30., -300.], [30., 300.]]));
         plan.roads[1].structure = true;
         let (site, _) = built(&frame(), &plan, valley, north);
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         let most = field.lift.iter().fold(0_f32, |a, &b| a.max(b));
         assert!(most < 0.05, "{most}");
+    }
+
+    /// A hill above us, with a street on it that crosses.
+    #[test]
+    fn nothing_comes_down_into_a_tunnel() {
+        let hill = |_: f32, n: f32| if (-90. ..90.).contains(&n) { 415. } else { 400. };
+        let mut plan = plan(&[]);
+        plan.roads = [[-300., -100.], [-100., 100.], [100., 300.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
+        plan.roads.push(road(&[[-150., 0.], [150., 0.]]));
+        (plan.roads[1].structure, plan.roads[1].tunnel) = (true, true);
+        let (site, anchor) = built(&frame(), &plan, hill, north);
+        let field = Field::new(&relief(site), &[], &[]);
+        let (e, n) = local_position(anchor, place().center());
+        let at = |x: f32, y: f32| field.at([x + e as f32, y + n as f32]);
+        // From wall to wall, and the hill beyond them.
+        for y in -80..=80 { for x in -11..=11 { assert_eq!(at(0.5 * x as f32, y as f32), 0., "{x} {y}"); } }
+        assert!(at(40., 0.) > 10.);
     }
 
     #[test]
     fn houses_stand_level_on_their_terrace_and_the_street_front_stays_down() {
         let hill = |e: f32, _: f32| 400. + (e - 8.).clamp(0., 40.) * 0.5;
         let (site, anchor) = site(hill);
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let land = site.land.clone();
+        let field = Field::new(&relief(site), &[], &[]);
         let plan = plan(&[
             ([20., 0.], [32., 12.], 0.),
             ([22., 2.], [28., 8.], 6.),  // a tower on it
@@ -815,9 +904,15 @@ mod tests {
             ([-30., 0.], [-14., 12.], 0.),
         ]);
         let mut hills = Hillside::default();
+        // Known ahead of time, they are the same.
+        let mut ahead = Raised::default();
+        hills.coming = Some((anchor, land));
+        while ahead.prepare(&hills, &plan) {}
+        let known = ahead.next.as_ref().unwrap().1.clone();
         hills.replace(anchor, field);
         let mut raised = Raised::default();
         assert!(raised.follow(&hills, &plan) && !raised.follow(&hills, &plan));
+        assert_eq!(raised.parts.iter().map(|p| p[1]).collect::<Vec<_>>(), known);
         let heights = |raised: &Raised| {
             let mut bytes = [0; 16];
             raised.texels(&mut bytes);
@@ -848,11 +943,59 @@ mod tests {
         assert!(stood.iter().all(|h| (h - stood[0]).abs() < 0.05), "{stood:?}");
     }
 
+    /// What each step costs that has a frame to itself, in a dense town on a
+    /// slope. WebAssembly takes about twice as long. Run in release:
+    /// `cargo test --release --features native --lib relief_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measures"]
+    fn relief_cost() {
+        let hill = |e: f32, n: f32| 400. + 0.12 * e + 4. * (e * 0.02).sin() * (n * 0.015).cos();
+        let houses: Vec<_> = (-15..15).flat_map(|i| (-15..15).map(move |j| {
+            let at = [i as f32 * 25. + 6., j as f32 * 25. + 6.];
+            (at, at.map(|v| v + 13.), 0.)
+        })).collect();
+        let mut town = plan(&houses);
+        town.roads = (-7..=7).flat_map(|k| [[[k as f32 * 50., -360.], [k as f32 * 50., 360.]], [[-360., k as f32 * 50.], [360., k as f32 * 50.]]]).map(|l| road(&l)).collect();
+        let mut map = StreetMap::default();
+        map.update(&frame(), |_| vec![], street_map::loaded([&town]), &Nearby::default(), || true);
+        let anchor = map.anchor().unwrap();
+        let height: Vec<f32> = (0..WIDE * WIDE).map(|i| hill((i % WIDE) as f32 * STEP, (i / WIDE) as f32 * STEP)).collect();
+        let seen: Vec<Edge> = near(Vec2::ZERO, 46.).map(|cell| Edge { cell, past: centre(cell).x - 5., height: 1.4 }).collect();
+        let mut best = ["places", "survey", "roads", "site", "rows", "", "", "", "support", "banks", "field", "houses"].map(|name| (name, f64::MAX));
+        for _ in 0..5 {
+            let mut spent = vec![];
+            let mut clock = std::time::Instant::now();
+            let mut lap = || { spent.push(clock.elapsed().as_secs_f64() * 1000.); clock = std::time::Instant::now(); };
+            let land = Land::new(height.clone(), ways(&map, anchor), north(anchor));
+            lap();
+            let land = land.surveyed().unwrap();
+            lap();
+            let land = Rc::new(land.raised());
+            lap();
+            let site = Site::new(&map, land.clone(), &[]);
+            lap();
+            let mut draft = Draft::new(site);
+            let relief = loop {
+                let done = draft.step();
+                lap();
+                match done { ControlFlow::Break(done) => break done, ControlFlow::Continue(more) => draft = more }
+            };
+            let field = Field::new(&relief, &seen, &[]);
+            lap();
+            let mut hills = Hillside::default();
+            hills.replace(anchor, field);
+            Raised::default().follow(&hills, &town);
+            lap();
+            for (b, s) in best.iter_mut().zip(spent) { b.1 = b.1.min(s); }
+        }
+        for (name, ms) in best { println!("{name:>7} {ms:6.2} ms"); }
+    }
+
     #[test]
     fn a_new_field_takes_over_where_the_old_one_stood() {
         let geo = frame();
         let (site, anchor) = site(|e, _| 400. + if e > 12. { 5. } else { 0. });
-        let field = Field::new(&Relief::new(site), &[], &[]);
+        let field = Field::new(&relief(site), &[], &[]);
         let mut hills = Hillside::default();
         assert!(hills.flat());
         hills.replace(anchor, field.clone());

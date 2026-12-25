@@ -4,7 +4,7 @@
 //! the road's edges. Browser only.
 use super::barriers::verge;
 use super::hillside::roads::{Land, EVERY, REACH, WIDE};
-use super::hillside::{centre, near, ways, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
+use super::hillside::{centre, near, ways, Draft, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
 use super::laid::course::Seen;
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{with_poses, PoseSample};
@@ -13,10 +13,11 @@ use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
 use crate::render::renderer::{Pavement, Renderer};
-use crate::render::turn::Job;
-use crate::scenery::elevation::{grid, under, Heights};
+use crate::render::turn::{Job, Turn};
+use crate::scenery::elevation::{grid, under, Decoding, Heights};
 use crate::scenery::{Source, TileId, TileState};
 use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
+use std::ops::ControlFlow;
 use std::rc::Rc;
 
 /// Rising less than this over a road doesn't show, metres.
@@ -39,14 +40,20 @@ struct Spot {
 
 /// The relief in the making, a frame each.
 enum Half {
+    Heights(Vec<f32>),
+    Places(Land),
+    Surveyed(Land),
     Land(Rc<Land>),
     Site(Site),
+    Draft(Draft),
 }
 
 #[derive(Default)]
 pub struct Ground {
     /// None where the provider has nothing this fine.
     tiles: Vec<(TileId, Option<Heights>)>,
+    /// Those that a worker decodes. None where the page has to.
+    decoding: Vec<(TileId, Option<Decoding>)>,
     spots: Vec<Spot>,
     half: Option<Half>,
     relief: Option<Rc<Relief>>,
@@ -77,20 +84,39 @@ fn to_scene(pose: &PoseSample, [e, n]: [f64; 2]) -> Vec3 {
 }
 
 impl Ground {
+    /// The heights of a tile once they are decoded, None of them if it is broken.
+    fn decoded(&mut self, turn: &mut Turn, id: TileId, webp: &[u8]) -> Option<Option<Heights>> {
+        let at = self.decoding.iter().position(|d| d.0 == id).unwrap_or_else(|| {
+            self.decoding.push((id, Decoding::begin(id, webp)));
+            self.decoding.len() - 1
+        });
+        if let Some(job) = &self.decoding[at].1 {
+            match job.done()? {
+                Some(heights) => return Some(Some(heights)),
+                None => self.decoding[at].1 = None,
+            }
+        }
+        turn.may(Job::Hills).then(|| Heights::decode(id, webp))
+    }
+
     /// Asks for the tiles under the map. True while one is on its way.
     fn load(&mut self, r: &mut Renderer, anchor: (f64, f64)) -> bool {
         let wanted = under(anchor, 2. * f64::from(REACH));
         self.tiles.retain(|t| wanted.contains(&t.0));
         let mut waiting = false;
-        for id in wanted {
+        for &id in &wanted {
             if self.tiles.iter().any(|t| t.0 == id) { continue; }
             match r.scenery.optional(Source::Mapterhorn, id) {
-                TileState::Ready(bytes) if r.turn.may(Job::Hills) => self.tiles.push((id, Heights::decode(id, &bytes))),
+                TileState::Ready(bytes) => match self.decoded(&mut r.turn, id, &bytes) {
+                    Some(heights) => self.tiles.push((id, heights)),
+                    None => waiting = true,
+                },
                 TileState::Missing => self.tiles.push((id, None)),
-                TileState::Ready(_) | TileState::Pending => waiting = true,
+                TileState::Pending => waiting = true,
                 TileState::Failed => {}
             }
         }
+        self.decoding.retain(|d| wanted.contains(&d.0) && !self.tiles.iter().any(|t| t.0 == d.0));
         waiting
     }
 
@@ -153,11 +179,18 @@ impl Ground {
             .map(|at| Level { at, radius: 0. })
     }
 
+    /// Nothing says how high the land is.
+    fn flatten(&mut self, r: &mut Renderer, anchor: (f64, f64)) {
+        self.relief = None;
+        if !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
+    }
+
     fn follow(&mut self, r: &mut Renderer, f: &Frame, geo: &GeoFrame, on: bool, now: f64) {
         let pose = f.pose.filter(|p| p.heading.is_finite());
         let (Some(anchor), Some(pose), true) = (r.street_map.anchor(), pose, on) else {
             if !r.hillside.field.lift.is_empty() { r.hillside.replace(r.hillside.anchor, Field::default()); }
             (self.half, self.relief, self.of, self.knew, self.paved, self.shaped) = Default::default();
+            r.hillside.coming = None;
             return;
         };
         if !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
@@ -175,22 +208,31 @@ impl Ground {
         if another || waited && of != self.of {
             if !r.turn.may(Job::Hills) { return r.request_redraw(); }
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
-            let land = || Land::new(grid(&heights, anchor, WIDE, f64::from(STEP)), ways(&r.street_map, anchor), &Self::route(r, f, geo, &pose, anchor));
-            self.half = if heights.is_empty() { None } else { land().map(|land| Half::Land(Rc::new(land))) };
-            (self.of, self.shaped) = (of, None);
-            if self.half.is_none() {
-                self.relief = None;
-                if !r.hillside.flat() { r.hillside.replace(anchor, Field::default()); }
-            }
+            self.half = (!heights.is_empty()).then(|| Half::Heights(grid(&heights, anchor, WIDE, f64::from(STEP))));
+            (self.of, self.shaped, r.hillside.coming) = (of, None, None);
+            if self.half.is_none() { self.flatten(r, anchor); } else { return r.request_redraw(); }
         }
         if self.half.is_some() && !r.turn.may(Job::Hills) { return r.request_redraw(); }
-        match self.half.take() {
-            Some(Half::Land(land)) => {
-                self.half = Some(Half::Site(Site::new(&r.street_map, land, &levels(&self.spots, true))));
-                return r.request_redraw();
-            }
-            Some(Half::Site(site)) => self.relief = Some(Relief::new(site)),
-            None => {}
+        while let Some(half) = self.half.take() {
+            self.half = Some(match half {
+                Half::Heights(heights) => Half::Places(Land::new(heights, ways(&r.street_map, anchor), Self::route(r, f, geo, &pose, anchor))),
+                Half::Places(land) => match land.surveyed() {
+                    Some(land) => Half::Surveyed(land),
+                    None => { self.flatten(r, anchor); break }
+                },
+                Half::Surveyed(land) => {
+                    let land = Rc::new(land.raised());
+                    r.hillside.coming = Some((anchor, land.clone()));
+                    Half::Land(land)
+                }
+                Half::Land(land) => Half::Site(Site::new(&r.street_map, land, &levels(&self.spots, true))),
+                Half::Site(site) => Half::Draft(Draft::new(site)),
+                Half::Draft(draft) => match draft.step() {
+                    ControlFlow::Break(relief) => { self.relief = Some(relief); break }
+                    ControlFlow::Continue(draft) => Half::Draft(draft),
+                },
+            });
+            if !r.turn.more(crate::render::now_ms()) { return r.request_redraw(); }
         }
         let Some(relief) = &self.relief else { return };
         // The state on its way in, once most of it shows.
@@ -240,7 +282,7 @@ impl SceneLayer for Ground {
             let trust = if r.display_mode.uses_map() { smoothstep(geo.presence.into(), 0.2, 0.4) } else { smoothstep(geo.quality.into(), 0.55, 0.75) };
             if !r.hillside.flat() { r.lift.placement = r.hillside.placement(&geo, trust as f32); }
         }
-        if !on { (self.tiles, self.spots) = Default::default(); }
+        if !on { (self.tiles, self.decoding, self.spots) = Default::default(); }
         if r.lift.placement != old { r.request_redraw(); }
     }
 }
