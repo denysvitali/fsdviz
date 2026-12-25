@@ -28,6 +28,7 @@ fn bright(c: vec3f) -> vec3f {
     return c * smoothstep(grade.y - 0.12, grade.y + 0.22, peak);
 }
 
+// Four bilinear taps average the 4 × 4 pixels under one of the target.
 @fragment
 fn fs_bright(in: Screen) -> @location(0) vec4f {
     let t = 1. / vec2f(textureDimensions(source));

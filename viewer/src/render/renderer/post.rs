@@ -6,8 +6,9 @@ use super::{Gpu, Renderer};
 use crate::render::quality::LiveLighting;
 use crate::render::gpu::filled_buffer;
 
-/// Half resolution to a sixteenth. Wider halos cost little more.
-const LEVELS: usize = 4;
+/// A quarter of the resolution to a sixteenth. Wider halos cost little more,
+/// half the resolution would cost as much as all the rest.
+const LEVELS: usize = 3;
 
 /// The chain keeps display-encoded colour, so 8 bits are enough.
 const BLOOM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -127,7 +128,7 @@ impl Post {
         };
         let image = |view: wgpu::TextureView| Image { group: self.group(device, &view, None), view };
         let scene = image(view(size, gpu.view_format));
-        let levels: Vec<_> = (1..=LEVELS).map(|i| image(view(((size.0 >> i).max(1), (size.1 >> i).max(1)), BLOOM))).collect();
+        let levels: Vec<_> = (2..2 + LEVELS).map(|i| image(view(((size.0 >> i).max(1), (size.1 >> i).max(1)), BLOOM))).collect();
         let combine = self.group(device, &scene.view, Some(&levels[0].view));
         self.chain = Some(Chain { size, scene, levels, combine });
     }
@@ -139,8 +140,8 @@ impl Post {
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
         let chain = self.chain.as_ref().expect("fitted");
-        let mut pass = |target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, source: &wgpu::BindGroup, keep: bool| {
-            let load = if keep { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
+        let mut pass = |target: &wgpu::TextureView, pipeline: &wgpu::RenderPipeline, source: &wgpu::BindGroup, keep: Option<f64>| {
+            let load = if keep.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -151,19 +152,20 @@ impl Post {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, source, &[]);
-            if keep {
-                pass.set_blend_constant(wgpu::Color { r: 0.55, g: 0.55, b: 0.55, a: 0.55 });
+            if let Some(k) = keep {
+                pass.set_blend_constant(wgpu::Color { r: k, g: k, b: k, a: k });
             }
             pass.draw(0..3, 0..1);
         };
-        pass(&chain.levels[0].view, &self.bright, &chain.scene.group, false);
+        pass(&chain.levels[0].view, &self.bright, &chain.scene.group, None);
         for w in chain.levels.windows(2) {
-            pass(&w[1].view, &self.down, &w[0].group, false);
+            pass(&w[1].view, &self.down, &w[0].group, None);
         }
-        for w in chain.levels.windows(2).rev() {
-            pass(&w[0].view, &self.up, &w[1].group, true);
+        // The share of the wider halos.
+        for (w, share) in chain.levels.windows(2).rev().zip([0.55, 0.30]) {
+            pass(&w[0].view, &self.up, &w[1].group, Some(share));
         }
-        pass(output, &self.finish, &chain.combine, false);
+        pass(output, &self.finish, &chain.combine, None);
     }
 }
 
