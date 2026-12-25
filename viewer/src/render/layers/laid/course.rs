@@ -38,6 +38,8 @@ const CORNER: f64 = BLOCK as f64 / SCALE;
 const PAST: usize = 2;
 /// Distances reach this far to either side of an edge, metres.
 const RIM: f64 = 4.;
+/// And past the margin of a line, so that a sidewalk fits beside it.
+const PAVED: f64 = 2.2;
 
 /// The least green of ground that was laid (aerial.wgsl `laid`).
 const KNOWN: f32 = 64.;
@@ -155,19 +157,22 @@ impl Patch {
         }))
     }
 
-    /// Raises a channel along a–b to a distance, `radius` metres wide.
+    /// Our own road reaches `radius` metres to either side of a–b. Distances
+    /// go on past that by the width of a sidewalk. Were they any steeper than
+    /// the road's own, or cut off within a texel of the edge, the kerb would
+    /// ripple between the texels.
     fn protect(&mut self, a: [f64; 2], b: [f64; 2], radius: f64) {
         let d = [b[0] - a[0], b[1] - a[1]];
         let long = d[0].hypot(d[1]);
         let middle = [a[0] + d[0] / 2., a[1] + d[1] / 2.];
         // Bound the stripe by its endpoints and caps. A long straight
         // dash needs only a few rows or columns across its width.
-        let reach = d.map(|v| v.abs() * 0.5 + radius + 0.7);
+        let reach = d.map(|v| v.abs() * 0.5 + radius + PAVED);
         for (i, p) in self.around(middle, reach) {
             let q = [p[0] - a[0], p[1] - a[1]];
             let t = ((q[0] * d[0] + q[1] * d[1]) / (long * long).max(1e-9)).clamp(0., 1.);
             let off = (q[0] - t * d[0]).hypot(q[1] - t * d[1]);
-            if off < radius + 0.7 { self.pixels[i][2] = self.pixels[i][2].max((176. + 140. * (radius - off)) as u8); }
+            if off < radius + PAVED { self.pixels[i][2] = self.pixels[i][2].max(own(off - radius)); }
         }
     }
 }
@@ -598,7 +603,33 @@ fn stripe_bounds_cover_the_ends_even_across_the_patch_edge() {
         for (i, pixel) in patch.pixels.iter().enumerate() {
             let at = DVec2::new((i % size[0]) as f64 - 29.5, (i / size[0]) as f64 - 25.5) / SCALE;
             let t = ((at - a).dot(d) / d.length_squared().max(1e-9)).clamp(0., 1.);
-            assert_eq!(pixel[2] != 0, at.distance(a + t * d) < 1.4);
+            assert_eq!(pixel[2] != 0, at.distance(a + t * d) < 0.7 + PAVED);
+        }
+    }
+}
+
+#[test]
+fn the_kerb_beside_a_line_is_straight_at_any_angle() {
+    const SIDE: usize = 80;
+    let radius = 0.7;
+    for degrees in [0_f64, 3., 17., 45., 71.] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let mut patch = Patch { corner: [0; 2], size: [SIDE; 2], pixels: vec![[0; 4]; SIDE * SIDE] };
+        let middle = SIDE as f64 / SCALE / 2.;
+        let on = |along: f64, off: f64| [middle + along * cos - off * sin, middle + along * sin + off * cos];
+        patch.protect(on(-15., 0.), on(15., 0.), radius);
+        // Metres past the edge between texels, as the shader reads it.
+        let past = |p: [f64; 2]| {
+            let at = p.map(|v| v * SCALE - 0.5);
+            let [u, v] = at.map(f64::fract);
+            let texel = |x: usize, y: usize| f64::from(patch.pixels[(at[1] as usize + y) * SIDE + at[0] as usize + x][2]);
+            4. - 5.8 / 255. * ((texel(0, 0) * (1. - u) + texel(1, 0) * u) * (1. - v) + (texel(0, 1) * (1. - u) + texel(1, 1) * u) * v)
+        };
+        for step in -100..=100 {
+            for off in [radius, radius + 0.17, radius + 1.] {
+                let d = past(on(f64::from(step) * 0.1, off));
+                assert!((d - (off - radius)).abs() < 0.05, "{degrees}° {off} m: {d}");
+            }
         }
     }
 }
