@@ -138,33 +138,63 @@ struct Uniform {
 }
 
 /// Bounds on the nearest path segment per 4 m square around the car.
-/// Distance to any segment changes by at most the distance travelled.
-/// At the centre, a segment more than a cell diagonal behind the winner
-/// therefore cannot win anywhere in that cell. Keep ties in path order.
 /// See road_at in aerial.wgsl for the matching grid and byte packing.
 fn segments(points: &[[f32; 2]]) -> [[u32; 4]; 64] {
+    use glam::Vec4;
     let mut grid = [[0; 4]; 64];
     if points.len() <= 8 { return grid; }
-    let mut distances = [0.; MAX_POINTS - 1];
-    let distances = &mut distances[..points.len() - 1];
-    for (i, cell) in grid.iter_mut().flatten().enumerate() {
-        let centre = glam::Vec2::new((i % 16) as f32 * 4. - 30., (i / 16) as f32 * 4. - 42.);
-        let mut best = f32::INFINITY;
-        for (d, pair) in distances.iter_mut().zip(points.windows(2)) {
-            let a = glam::Vec2::from(pair[0]);
-            let ab = glam::Vec2::from(pair[1]) - a;
-            let ap = centre - a;
-            let t = (ap.dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
-            *d = (ap - ab * t).length_squared();
-            best = best.min(*d);
+
+    // Project four adjacent cells together.
+    let mut offsets = [[Vec4::ZERO; 3]; MAX_POINTS - 1];
+    let offsets = &mut offsets[..points.len() - 1];
+    for (i, cells) in grid.iter_mut().enumerate() {
+        let x = Vec4::new(-30., -26., -22., -18.) + (i % 4) as f32 * 16.;
+        let z = (i / 4) as f32 * 4. - 42.;
+        let mut best = [Vec4::splat(f32::INFINITY); 3];
+        for (offset, pair) in offsets.iter_mut().zip(points.windows(2)) {
+            let [ax, az] = pair[0];
+            let (dx, dz) = (pair[1][0] - ax, pair[1][1] - az);
+            let norm = (dx * dx + dz * dz).max(1e-6);
+            let t = (((x - ax) * dx + (z - az) * dz) / norm).clamp(Vec4::ZERO, Vec4::ONE);
+            let (u, v) = (x - ax - dx * t, (z - az) - dz * t);
+            let d = u * u + v * v;
+            *offset = [u, v, d];
+            let nearer = d.cmplt(best[2]);
+            best = std::array::from_fn(|j| Vec4::select(nearer, offset[j], best[j]));
         }
-        let limit = (best.sqrt() + 4. * std::f32::consts::SQRT_2 + 0.01).powi(2);
-        let candidate = |d: &f32| *d <= limit;
-        let first = distances.iter().position(candidate).unwrap_or(0);
-        let last = distances.iter().rposition(candidate).unwrap_or(distances.len() - 1);
-        *cell = first as u32 | ((last + 2) as u32) << 8;
+        // For a move h from the centre, squared distance to a segment
+        // with offset a grows by at least 2 a·h (convexity), and to
+        // the winner b by at most 2 b·h + |h|² (keep its old point).
+        // Each component of h is at most 2 m. Allow 0.1 m² for roundoff.
+        let [u, v, d] = best;
+        let mut first = Vec4::splat(points.len() as f32);
+        let mut last = Vec4::ZERO;
+        for (k, &[a, b, r]) in offsets.iter().enumerate() {
+            let candidate = r.cmple(d + 8.1 + 4. * ((a - u).abs() + (b - v).abs()));
+            let index = Vec4::splat(k as f32);
+            first = Vec4::select(candidate, first.min(index), first);
+            last = Vec4::select(candidate, index, last);
+        }
+        // A malformed path with no finite distances falls back to the full scan.
+        let span = first + (last + 2.) * 256.;
+        *cells = Vec4::select(first.cmple(last), span, Vec4::splat((points.len() << 8) as f32)).to_array().map(|v| v as u32);
     }
     grid
+}
+
+#[test]
+fn path_grid_keeps_ties_and_limits_the_search_even_far_from_a_straight() {
+    let points: Vec<_> = (0..MAX_POINTS).map(|i| [0., i as f32 - 32.]).collect();
+    let grid = segments(&points);
+    // The same longitudinal span at the verge and 30 metres to the side.
+    for &cell in &grid.as_flattened()[128..144] {
+        let range = (cell & 255)..(cell >> 8);
+        // The row spans z = -12..-8, including both segments at each end.
+        assert!(range.contains(&19) && range.contains(&25));
+        assert!(range.len() < 16);
+    }
+    let repeated = segments(&[[1., 2.]; MAX_POINTS]);
+    assert!(repeated.iter().flatten().all(|&span| span == (MAX_POINTS as u32) << 8));
 }
 
 #[test]

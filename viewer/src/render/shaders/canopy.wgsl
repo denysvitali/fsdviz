@@ -370,6 +370,13 @@ fn corner_of(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
 
 @vertex
 fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Leaf {
+    // A smaller crown in the batch used to shade zero-area cards, including
+    // two shadow lookups per vertex. Keep the trunk and inner crown.
+    if (i / 4u >= 2u + u32(ceil(look.z))) {
+        var skipped: Leaf;
+        skipped.clip = vec4f(2., 2., 2., 1.);
+        return skipped;
+    }
     let c = corner_of(i, place, look, false);
     var out = Leaf(frame.view_proj * vec4f(c.world, 1.0), c.world, c.normal, c.uv, c.tint, vec4f(c.quad, c.veil, c.height, c.fork), vec4f(air(c.world), haze(c.world)), 1.0, c.limbs);
     // Here and not per pixel: cards overlap many times over.
@@ -390,6 +397,9 @@ fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location
 
 @vertex
 fn vs_canopy_shadow(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Shade {
+    if (i / 4u >= 2u + u32(ceil(look.z))) {
+        return Shade(vec4f(2., 2., 2., 1.), vec2f(0.), 0.);
+    }
     let c = corner_of(i, place, look, true);
     return Shade(frame.shadow * vec4f(c.world, 1.0), c.uv, c.quad);
 }

@@ -41,6 +41,13 @@ fn next(cards: u32) -> f32 {
     LEVELS.iter().map(|l| l.0).find(|&c| c < cards).unwrap_or(0) as f32
 }
 
+/// Each batch only needs the prefix reaching its fullest crown. The last
+/// card grows continuously from zero, so a fraction still needs a quad.
+fn index_count(trees: &[Tree]) -> u32 {
+    let cards = trees.iter().map(|tree| tree[6]).fold(0., f32::max);
+    (BODY + cards.ceil() as u32) * 6
+}
+
 pub struct Canopy {
     pipeline: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
@@ -48,7 +55,7 @@ pub struct Canopy {
     group: wgpu::BindGroup,
     instances: [wgpu::Buffer; 3],
     indices: wgpu::Buffer,
-    counts: [u32; 3],
+    counts: [(u32, u32); 3],
 }
 
 impl Canopy {
@@ -73,13 +80,13 @@ impl Canopy {
             group,
             instances: LEVELS.map(|(_, limit)| kit.vertices("canopy", &vec![[0_f32; 8]; limit])),
             indices: kit.indices("canopy", &indices),
-            counts: [0; 3],
+            counts: [(0, 0); 3],
         }
     }
 
     pub fn update(&mut self, kit: &Kit, trees: &Trees) {
         for ((list, buffer), count) in trees.0.iter().zip(&self.instances).zip(&mut self.counts) {
-            *count = list.len() as u32;
+            *count = (index_count(list), list.len() as u32);
             if !list.is_empty() {
                 kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(list));
             }
@@ -99,15 +106,15 @@ impl Canopy {
     }
 
     pub fn visible(&self) -> bool {
-        self.counts.iter().any(|&n| n > 0)
+        self.counts.iter().any(|&(_, n)| n > 0)
     }
 
     fn levels(&self, pass: &mut wgpu::RenderPass<'_>, levels: usize, draw: impl Fn(&mut wgpu::RenderPass<'_>, u32, u32)) {
         pass.set_bind_group(1, &self.group, &[]);
-        for ((buffer, &count), (cards, _)) in self.instances.iter().zip(&self.counts).zip(LEVELS).take(levels) {
+        for (buffer, &(indices, count)) in self.instances.iter().zip(&self.counts).take(levels) {
             if count > 0 {
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                draw(pass, (BODY + cards) * 6, count);
+                draw(pass, indices, count);
             }
         }
     }
@@ -157,6 +164,13 @@ fn leaf_texture(kit: &Kit) -> wgpu::Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_keeps_the_last_partly_grown_card() {
+        let tree = |cards| [0., 0., 8., 3., 0., 0., cards, 1.];
+        assert_eq!(index_count(&[tree(14.), tree(11.)]), (BODY + 14) * 6);
+        assert_eq!(index_count(&[tree(14.), tree(14.01), tree(11.)]), (BODY + 15) * 6);
+    }
 
     #[test]
     fn full_levels_overflow_to_coarser_ones() {
