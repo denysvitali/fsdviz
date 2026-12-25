@@ -116,6 +116,7 @@ fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
         Roof::Flat => return Top::Flat,
         Roof::Gable => return Top::Pitched(End::Gable),
         Roof::Hip => return Top::Pitched(End::Hip),
+        Roof::Mansard => return Top::Block,
         Roof::Unknown => {}
     }
     if part.min_height > 0. || !(3.6..=26.).contains(&height) {

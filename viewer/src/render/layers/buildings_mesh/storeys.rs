@@ -153,7 +153,7 @@ mod tests {
         Part { rings: 0..1, height, min_height: 0., colour: None, design, chunk: 0, min, max: min.map(|v| v + 15.) }
     }
 
-    const BLANK: Design = Design { usage: Use::Unknown, roof: crate::scenery::mvt::overture::Roof::Unknown, rise: 0., roof_colour: None, floors: 0, height: Height::Missing, model: 0. };
+    const BLANK: Design = Design { usage: Use::Unknown, roof: crate::scenery::mvt::overture::Roof::Unknown, across: false, rise: 0., roof_colour: None, floors: 0, height: Height::Missing, model: 0. };
     const MAPPED: Design = Design { height: Height::Mapped, ..BLANK };
 
     fn modelled(model: f32) -> Design {

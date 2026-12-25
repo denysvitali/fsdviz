@@ -6,7 +6,7 @@ use super::roof::{self, End, Joint, Wing};
 use super::style::{Style, Top};
 use super::{area, bounds, open_roof, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
 use crate::scenery::details::Class;
-use crate::scenery::mvt::overture::Use;
+use crate::scenery::mvt::overture::{Roof, Use};
 use glam::{Vec2, Vec3};
 
 // Materials beyond detail.rs's, bits 20–23 of the id (buildings_map.wgsl).
@@ -180,7 +180,11 @@ enum Covering {
 
 /// Wings over the outline and the rise of the main one.
 fn pitched(part: &Part, ring: &[[f32; 2]], end: End, pitch: f32) -> Option<(Vec<Wing>, f32)> {
-    let wings = roof::wings(ring, end).filter(|w| w[0].width() <= 19.)?;
+    let mut wings = roof::wings(ring, end).filter(|w| w[0].width() <= 19.)?;
+    // A joined wing needs its open end against its neighbour.
+    if part.design.across && end == End::Gable && wings.len() == 1 {
+        wings[0].quad.rotate_left(1);
+    }
     let rise = if part.design.rise > 0. { part.design.rise } else { pitch * 0.5 * wings[0].width() };
     Some((wings, rise))
 }
@@ -209,8 +213,12 @@ fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: 
             }
         }
         if style.top != Top::Flat {
-            for run in [3.2, 2., 1.2] {
-                let rise = (run * (style.pitch + 0.25)).min(most);
+            // A mansard has steep sides around a nearly level top.
+            let mansard = part.design.roof == Roof::Mansard;
+            let runs = if mansard { [1.4, 1., 0.6] } else { [3.2, 2., 1.2] };
+            for run in runs {
+                let rise = if part.design.rise > 0. { part.design.rise } else if mansard { 2.8 } else { run * (style.pitch + 0.25) };
+                let rise = rise.min(most);
                 if let Some(inner) = roof::inset(rings, run) {
                     return Covering::Slopes(inner, run, rise);
                 }
@@ -518,7 +526,6 @@ fn units(m: &mut Builder, plan: &Plan, part: &Part, b: &Built, cap: usize) {
 mod tests {
     use super::super::{tests::plan_of, CHUNKS};
     use super::*;
-    use crate::scenery::mvt::overture::Roof;
 
     fn mesh(plan: &Plan, cap: usize) -> (ChunkMesh, bool) {
         let mut out = ChunkMesh::default();
@@ -547,6 +554,22 @@ mod tests {
         assert!(kind(1).all(|v| v.position[2] <= 6.5));
         // The two short walls run on into the gables.
         assert_eq!(kind(1).filter(|v| v.id & UNDER_GABLE != 0).count(), 8);
+    }
+
+    #[test]
+    fn mapped_orientation_and_mansard_rise_shape_the_roof() {
+        let mut plan = plan_of(&[[0., 0.], [18., 0.], [18., 9.], [0., 9.]], 15.);
+        plan.parts[0].design.roof = Roof::Gable;
+        plan.parts[0].design.across = true;
+        let [p, q] = ridged(&plan, &plan.parts[0]).unwrap()[0].0.ridge();
+        assert!((p.x - q.x).abs() < 0.01 && (p.y - q.y).abs() > 8.);
+        plan.parts[0].design.roof = Roof::Mansard;
+        plan.parts[0].design.rise = 3.2;
+        let (out, _) = mesh(&plan, CHUNK_VERTICES);
+        let tiles = out.vertices.iter().filter(|v| (v.id >> 20) & 15 == TILES);
+        assert!(tiles.clone().any(|v| (v.position[2] - 11.8).abs() < 0.01));
+        assert!(tiles.clone().any(|v| (v.position[2] - 15.).abs() < 0.01 && v.normal[2] == 127));
+        assert!(tiles.filter(|v| v.colour[3] == 0).all(|v| v.normal[2] < 80));
     }
 
     #[test]

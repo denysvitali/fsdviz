@@ -596,6 +596,11 @@ pub(super) mod tests {
         field(&mut v, 1, b"#a0B1c2");
         field(&mut layer, 4, &v);
         field(&mut layer, 4, &[7 << 3, 1]);
+        for word in [b"office".as_slice(), b"house", b"#102030"] {
+            let mut text = vec![];
+            field(&mut text, 1, word);
+            field(&mut layer, 4, &text);
+        }
         varint(&mut layer, 5 << 3);
         varint(&mut layer, 4096);
         let mut tile = vec![];
@@ -642,6 +647,24 @@ pub(super) mod tests {
         assert_eq!(land.patches.iter().map(|p| p.surface).collect::<Vec<_>>(), [ground::Surface::Ballast; 2]);
         let ring = &land.points[land.rings[0].clone()];
         assert!(((ring[0][1] - ring[5][1]).abs() * 1024. - 6.).abs() < 0.01);
+    }
+
+    #[test]
+    fn parts_inherit_the_buildings_use_and_colours_only_when_missing() {
+        let parent = polygon(b"building", &[0, 2, 1, 3, 2, 4, 3, 2], [b"id", b"has_parts", b"class", b"facade_color"]);
+        let keys: [&[u8]; 4] = [b"building_id", b"num_floors", b"class", b"facade_color"];
+        let part = |tags: &[u64]| {
+            let mut tile = parent.clone();
+            tile.extend(polygon(b"building_part", tags, keys));
+            let mut buildings = overture::buildings(&tile).unwrap();
+            assert_eq!(buildings.footprints.len(), 1);
+            buildings.footprints.pop().unwrap()
+        };
+        let wing = part(&[0, 2, 1, 1]);
+        assert_eq!(wing.design.floors, 3);
+        assert_eq!((wing.design.usage, wing.colour), (overture::Use::Commercial, Some([0xa0, 0xb1, 0xc2])));
+        let house = part(&[0, 2, 1, 1, 2, 5, 3, 6]);
+        assert_eq!((house.design.usage, house.colour), (overture::Use::House, Some([0x10, 0x20, 0x30])));
     }
 
     #[test]

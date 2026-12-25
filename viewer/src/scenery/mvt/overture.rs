@@ -9,6 +9,7 @@ pub enum Roof {
     Flat,
     Hip,
     Gable,
+    Mansard,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -42,12 +43,28 @@ pub enum Height {
 pub struct Design {
     pub usage: Use,
     pub roof: Roof,
+    /// Ridge runs parallel to the shorter walls.
+    pub across: bool,
     pub rise: f32,
     pub roof_colour: Option<[u8; 3]>,
     pub floors: u8,
     pub height: Height,
     /// What the model says, metres, also beside a storey count. 0 without.
     pub model: f32,
+}
+
+/// A tint for the renderer's palette when the map names only a material.
+fn material(name: &[u8]) -> Option<[u8; 3]> {
+    Some(match name {
+        b"brick" => [157, 78, 56],
+        b"wood" => [146, 105, 73],
+        b"concrete" => [170, 168, 161],
+        b"glass" => [116, 147, 166],
+        b"slate" => [75, 81, 90],
+        b"copper" => [97, 146, 130],
+        b"roof_tiles" => [163, 87, 60],
+        _ => return None,
+    })
 }
 
 #[derive(Default)]
@@ -77,13 +94,17 @@ impl<'a> Properties<'a> {
             (b"num_floors", Value::Number(n)) => self.design.floors = n as u8,
             (b"min_floor", Value::Number(n)) => self.bottom = n as u8,
             (b"roof_height", Value::Number(n)) if n.is_finite() => self.design.rise = (n as f32).clamp(0., 24.),
-            (b"facade_color", Value::Text(t)) => self.walls = colour(t),
-            (b"roof_color", Value::Text(t)) => self.design.roof_colour = colour(t),
+            (b"facade_color", Value::Text(t)) => self.walls = colour(t).or(self.walls),
+            (b"roof_color", Value::Text(t)) => self.design.roof_colour = colour(t).or(self.design.roof_colour),
+            (b"facade_material", Value::Text(t)) if self.walls.is_none() => self.walls = material(t),
+            (b"roof_material", Value::Text(t)) if self.design.roof_colour.is_none() => self.design.roof_colour = material(t),
+            (b"roof_orientation", Value::Text(t)) => self.design.across = t == b"across",
             (b"roof_shape", Value::Text(t)) => {
                 self.design.roof = match t {
                     b"gabled" | b"gambrel" => Roof::Gable,
                     b"hipped" | b"half-hipped" | b"pyramidal" => Roof::Hip,
                     b"flat" => Roof::Flat,
+                    b"mansard" => Roof::Mansard,
                     _ => Roof::Unknown,
                 }
             }
@@ -126,7 +147,7 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
     let parts = layer(tile, b"building_part")?;
     // A clipped tile can include a parent but none of its parts. Only
     // suppress the parent if this tile actually drew one of its children.
-    let mut parents = std::collections::HashSet::new();
+    let mut children = std::collections::HashMap::<_, Vec<usize>>::new();
     for layer in [parts, layer(tile, LAYER)?].into_iter().flatten() {
         for &f in &layer.features {
             let (kind, tags, geom) = feature(f)?;
@@ -135,19 +156,31 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
             }
             let mut p = Properties::default();
             layer.tags(tags, |k, v| p.read(k, v))?;
+            if p.underground { continue; }
+            if let Some(parts) = p.id.filter(|_| p.parts).and_then(|id| children.get_mut(id)) {
+                // The outline often carries the only class for a whole
+                // complex. Each wing keeps its own dimensions and roof shape.
+                for i in parts.drain(..) {
+                    let part = &mut out.footprints[i];
+                    if part.design.usage == Use::Unknown { part.design.usage = p.design.usage; }
+                    part.colour = part.colour.or(p.walls);
+                    part.design.roof_colour = part.design.roof_colour.or(p.design.roof_colour);
+                }
+                continue;
+            }
             if let Some(model) = p.height.filter(|_| estimated(p.sources)) {
                 (p.design.height, p.design.model) = (Height::Estimated, model);
                 // Counted floors tell more.
                 if p.design.floors > 0 { (p.height, p.design.height) = (None, Height::Mapped); }
             }
             let (height, base) = p.dimensions();
-            if p.underground || height <= base || (p.parts && p.id.is_some_and(|id| parents.contains(id))) {
+            if height <= base {
                 continue;
             }
             let start = out.footprints.len();
             geometry(&mut out, geom, layer.scale, (height, base, p.walls))?;
             if let Some(id) = p.parent.filter(|_| out.footprints.len() > start) {
-                parents.insert(id);
+                children.entry(id).or_default().extend(start..out.footprints.len());
             }
             p.design.floors = p.design.floors.saturating_sub(p.bottom);
             if p.height.is_none() && p.design.floors == 0 { p.design.height = Height::Missing; }
@@ -162,6 +195,18 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_colours_win_over_materials_in_either_order() {
+        let mut p = Properties::default();
+        p.read(b"facade_material", Value::Text(b"brick"));
+        p.read(b"roof_material", Value::Text(b"slate"));
+        assert_eq!((p.walls, p.design.roof_colour), (Some([157, 78, 56]), Some([75, 81, 90])));
+        p.read(b"facade_color", Value::Text(b"#ccddee"));
+        p.read(b"roof_color", Value::Text(b"#abc123"));
+        p.read(b"roof_material", Value::Text(b"copper"));
+        assert_eq!((p.walls, p.design.roof_colour), (Some([204, 221, 238]), Some([171, 193, 35])));
+    }
 
     #[test]
     fn roofs_and_carports_have_no_walls() {
