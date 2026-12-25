@@ -716,11 +716,10 @@ fn lane_edges(log: &crate::log::model::Log, time: f64) -> Vec<Edge> {
         .items(i)
         .iter()
         .flat_map(|lane| {
-            // Styles 4 and 6: solid and broken paint (lane_road::boundaries).
             let [_, left, right] = log.lanes.lines(lane);
             [left, right].into_iter().zip(lane.styles).map(|(l, style)| Edge {
                 points: l.iter().map(|p| [-f64::from(p.y), -f64::from(p.x)]).collect(),
-                painted: matches!(style, 4 | 6),
+                painted: crate::log::Lane::paint(style).is_some(),
             })
         })
         .collect()

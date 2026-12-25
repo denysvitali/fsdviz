@@ -20,7 +20,7 @@ use self::lined::Lined;
 use self::streets::Streets;
 use self::walks::Walks;
 pub use self::zebras::Map;
-use self::zebras::{agree, Zebras, SAME};
+use self::zebras::{agree, rivals, Seen, Zebras, SAME};
 use super::lane_road;
 use crate::analysis::crossings::{framed, upright, Crossings, Stripe, Zebra};
 use crate::analysis::lane_fit::{lines, moved, turned, Curve, Look, Node};
@@ -908,8 +908,19 @@ impl Laid {
             .find(|(bars, ..)| bars.iter().any(|b| c.bars.iter().any(|a| a.covers(b)))).map(|t| t.1);
         // Two scans twelve metres apart don't imagine the same crossing.
         let sure = |c: &Crossing| c.framed || (0..2).any(|side| same(c, side).is_some()) || mapped(&c.bars);
+        // From a bend the same crossing can be reported metres apart. The
+        // better report of the two counts.
+        let report = |bars: &[Stripe], framed: bool, by: &Band| band.crossed(bars).map(|at| Seen { at, framed, off: (at - by.origin.meters).abs() });
+        let reports: Vec<_> = band.crossings.iter().map(|c| (report(&c.bars, c.framed, band), sure(c)))
+            .chain(sides.iter().zip(&theirs).filter_map(|(side, t)| Some((side.as_ref()?.0, t)))
+                .flat_map(|(other, t)| other.crossings.iter().zip(t).map(move |(c, t)| (report(&t.0, c.framed, other), t.2)))).collect();
+        let beaten: Vec<bool> = reports.iter().map(|(own, _)| own.is_some_and(|own| {
+            reports.iter().filter(|other| other.1).filter_map(|other| other.0).any(|other| rivals(&other, &own))
+        })).collect();
+        let first = band.crossings.len();
+        let next = first + theirs[0].len();
         let (mut stripes, mut doubtful) = (vec![], vec![]);
-        for c in &band.crossings {
+        for (c, _) in band.crossings.iter().zip(&beaten).filter(|(_, beaten)| !**beaten) {
             // One band draws it. The one before its place does if they
             // disagree on that, or if it was the only one to see it.
             let mine = match band.owns(c, owner) - band.index {
@@ -922,12 +933,12 @@ impl Laid {
         // Only the band after saw it: this is its place all the same.
         let covered = |bars: &[Stripe]| band.crossings.iter().map(|c| &c.bars).chain(theirs[0].iter().map(|t| &t.0))
             .any(|own| own.iter().any(|a| bars.iter().any(|b| a.covers(b))));
-        for (bars, ..) in theirs[1].iter().filter(|t| t.1 == band.index && t.2 && !covered(&t.0)) {
+        for ((bars, ..), _) in theirs[1].iter().zip(&beaten[next..]).filter(|(t, beaten)| !**beaten && t.1 == band.index && t.2 && !covered(&t.0)) {
             stripes.extend_from_slice(bars);
         }
         // Lanes stop at a crossing, and the lines along its ends are its own.
-        let mut bars: Vec<Stripe> = band.crossings.iter().filter(|c| sure(c)).flat_map(|c| c.bars.iter().copied())
-            .chain(theirs.iter().flatten().filter(|t| t.2).flat_map(|t| t.0.iter().copied()))
+        let mut bars: Vec<Stripe> = band.crossings.iter().zip(&beaten).filter(|(c, beaten)| !**beaten && sure(c)).flat_map(|(c, _)| c.bars.iter().copied())
+            .chain(theirs.iter().flatten().zip(&beaten[first..]).filter(|(t, beaten)| !**beaten && t.2).flat_map(|(t, _)| t.0.iter().copied()))
             .filter(|s| s.x.hypot(s.z) < BAND + 20.0).collect();
         let raster = band.from.scan.map(|s| self.timeline.scan(&self.key(s)).raster as usize);
         let motorway = self.rules.yellow_cycle_lanes && log.speed.sample(band.origin.time).is_some_and(|&v| v >= 70.0);

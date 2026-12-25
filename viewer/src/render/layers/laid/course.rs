@@ -460,7 +460,7 @@ impl Course {
         }
 
         let mut taken = vec![0_u8; patch.pixels.len()];
-        let mut painted = vec![];
+        let (mut painted, mut bars) = (vec![], vec![]);
         // Paint and forecourts reach over the seams.
         for other in (band.index - 2..=band.index + 2).filter_map(|k| laid.band(k)) {
             for s in other.beside.own() {
@@ -492,6 +492,7 @@ impl Course {
             }
             for (i, bar) in lines.stripes.iter().enumerate() {
                 let [a, b] = bar.ends().map(place);
+                bars.push([a, b].map(south));
                 // No gutter runs between two bars. The outer ones of a
                 // crossing nearly touch the kerb, which stays straight.
                 let beside = |k: usize| lines.stripes.get(k).is_some_and(|other| other.covers(bar));
@@ -500,9 +501,10 @@ impl Course {
             }
         }
 
-        // A mapped traffic island, unless the car's paint or path says that
-        // there is none.
-        for island in band.streets.iter().flat_map(|s| &s.refuges).filter_map(|l| fitted(l, &band.track, &painted)) {
+        // A mapped traffic island at the crossing as the car saw it, unless
+        // its paint or path says that there is none.
+        let zebras: Vec<_> = band.laid.iter().flat_map(|l| &l.zebras).map(|z| z.at).collect();
+        for island in band.streets.iter().flat_map(|s| &s.refuges).filter_map(|l| fitted(&along(l, &band.track, &zebras, &bars), &band.track, &painted, &bars)) {
             let [a, b] = island.map(south);
             let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
             let reach = f64::from(REFUGE) + PAVED + (b[0] - a[0]).hypot(b[1] - a[1]) / 2.;
@@ -572,25 +574,41 @@ fn apart(p: [f64; 2], [a, b]: [[f64; 2]; 2]) -> f64 {
     (q[0] - t * d[0]).hypot(q[1] - t * d[1])
 }
 
+/// A mapped traffic island moved along the road with its zebra, one of `zebras`,
+/// to where the car saw the `bars`.
+fn along(island: &[[f64; 2]; 2], track: &Track, zebras: &[[f64; 2]], bars: &[[[f64; 2]; 2]]) -> [[f64; 2]; 2] {
+    /// An island lies this close to its zebra, metres.
+    const BESIDE: f64 = 5.;
+    let far = |z: &[f64; 2]| (z[0] - island[0][0]).hypot(z[1] - island[0][1]);
+    let Some(zebra) = zebras.iter().filter(|z| far(z) < BESIDE).min_by(|a, b| far(a).total_cmp(&far(b))).map(|z| track.locate(*z)) else { return *island };
+    let seen = bars.iter().map(|[a, b]| track.locate([(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.]))
+        .filter(|p| (p.at - zebra.at).abs() < super::SAME).min_by(|a, b| a.off.total_cmp(&b.off));
+    let by = seen.map_or(0., |p| p.at - zebra.at);
+    let [e, n] = zebra.unit();
+    island.map(|p| [p[0] + by * e, p[1] + by * n])
+}
+
 /// A mapped traffic island where there is room for it. The map can lie off by
 /// half a metre and more: it may move that far away from the car.
-fn fitted(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> Option<[[f64; 2]; 2]> {
+fn fitted(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]], bars: &[[[f64; 2]; 2]]) -> Option<[[f64; 2]; 2]> {
     let place = track.locate(island[0]);
     let [e, n] = place.unit();
     let away = [n, -e].map(|v| if place.right { v } else { -v });
-    (0..=4).map(|k| 0.3 * f64::from(k)).map(|by| island.map(|p| [p[0] + away[0] * by, p[1] + away[1] * by])).find(|l| clear(l, track, painted))
+    (0..=4).map(|k| 0.3 * f64::from(k)).map(|by| island.map(|p| [p[0] + away[0] * by, p[1] + away[1] * by])).find(|l| clear(l, track, painted, bars))
 }
 
-/// Whether a traffic island leaves room for the car, and no line runs over it.
-fn clear(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> bool {
-    /// Half the car, its mirrors and a little more, metres.
-    const CAR: f64 = 1.2;
-    /// Its kerb stands clear of a line, metres.
+/// Whether a traffic island leaves room for the car, and no line or crossing
+/// runs over it.
+fn clear(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]], bars: &[[[f64; 2]; 2]]) -> bool {
+    /// Half the car, its mirrors and half a metre, metres.
+    const CAR: f64 = 1.6;
+    /// Its kerb stands clear of a line, metres. Bars may touch its nose.
     const GAP: f64 = 0.1;
+    const NOSE: f64 = -0.5;
     let half = f64::from(REFUGE);
     let ends = [island[0], [(island[0][0] + island[1][0]) / 2., (island[0][1] + island[1][1]) / 2.], island[1]];
-    ends.iter().all(|&p| track.locate(p).off > half + CAR)
-        && !painted.iter().any(|line| ends.iter().any(|&p| apart(p, *line) < half + GAP))
+    let free = |lines: &[[[f64; 2]; 2]], gap: f64| !lines.iter().any(|line| ends.iter().any(|&p| apart(p, *line) < half + gap));
+    ends.iter().all(|&p| track.locate(p).off > half + CAR) && free(painted, GAP) && free(bars, NOSE)
 }
 
 /// The ground a stretch of the path can own, x east and y south.
@@ -712,12 +730,17 @@ fn a_mapped_traffic_island_gives_way_to_the_path_and_the_paint() {
     let track = Track::new(north(0.));
     let island = |e: f64| [[e, 2.6], [e, 4.6]];
     let line = |e: f64| vec![[[e, -3.], [e, 9.]]];
-    assert!(clear(&island(-2.6), &track, &[]) && clear(&island(-2.6), &track, &line(-1.5)));
+    assert!(clear(&island(-2.6), &track, &[], &[]) && clear(&island(-2.6), &track, &line(-1.5), &[]));
     // In our way, or on the line in the middle of the road.
-    assert!(!clear(&island(-1.8), &track, &[]) && !clear(&island(-2.6), &track, &line(-2.5)));
+    assert!(!clear(&island(-1.8), &track, &[], &[]) && !clear(&island(-2.6), &track, &line(-2.5), &[]));
     // It moves away from either as far as the map can be off.
-    let moved = |e: f64, line: &[_]| fitted(&island(e), &track, line).map(|l| (l[0][0] * 10.).round() / 10.);
-    assert_eq!([moved(-2.6, &[]), moved(-1.7, &[]), moved(1.7, &[]), moved(-2.6, &line(-2.4)), moved(-0.5, &[])], [Some(-2.6), Some(-2.3), Some(2.3), Some(-3.5), None]);
+    let moved = |e: f64, line: &[_]| fitted(&island(e), &track, line, &[]).map(|l| (l[0][0] * 10.).round() / 10.);
+    assert_eq!([moved(-2.6, &[]), moved(-2.1, &[]), moved(2.1, &[]), moved(-2.6, &line(-2.4)), moved(-0.5, &[])], [Some(-2.6), Some(-2.7), Some(2.7), Some(-3.5), None]);
     // A line that ends before it says nothing.
-    assert!(clear(&island(-2.6), &track, &[[[-2.6, -9.], [-2.6, 1.]]]));
+    assert!(clear(&island(-2.6), &track, &[[[-2.6, -9.], [-2.6, 1.]]], &[]));
+    // The car saw the zebra four metres further on than the map has it. Bars
+    // right across the island's place leave none.
+    let bars = |n: f64| (-5..5).map(|i| f64::from(i) + 0.5).map(|e| [[e, n - 1.5], [e, n + 1.5]]).collect::<Vec<_>>();
+    let there = along(&island(-2.6), &track, &[[0., 0.]], &bars(4.));
+    assert!((there[0][1] - 6.6).abs() < 0.01 && clear(&there, &track, &[], &bars(4.)) && !clear(&island(-2.6), &track, &[], &bars(4.)));
 }

@@ -20,6 +20,26 @@ const LONG: f64 = 3.0;
 /// The road is wider than mapped by this much at most.
 const WIDER: f64 = 2.0;
 
+/// Two reports this far apart along the road are one crossing seen twice: the
+/// bars of two real ones would nearly touch. Nearer they cover each other.
+const TWO: std::ops::Range<f64> = 2.5..7.0;
+
+/// A crossing on our path as one scan has it.
+#[derive(Clone, Copy)]
+pub(super) struct Seen {
+    /// Metres driven.
+    pub at: f64,
+    /// By the lines along its ends, not by the mask alone.
+    pub framed: bool,
+    /// Metres from where it was scanned.
+    pub off: f64,
+}
+
+/// Whether `other` is a better report of the crossing `own` tells of.
+pub(super) fn rivals(other: &Seen, own: &Seen) -> bool {
+    TWO.contains(&(other.at - own.at).abs()) && if other.framed == own.framed { other.off < own.off } else { other.framed }
+}
+
 /// What the map knows about the road of a recording.
 #[derive(Clone, Copy)]
 pub struct Map<'a> {
@@ -179,6 +199,17 @@ mod tests {
     }
 
     const ROAD: Zebra = Zebra { at: [84.4, 1.5], along: [-1., 0.], half: 3.6 };
+
+    #[test]
+    fn the_better_of_two_reports_of_a_crossing_counts() {
+        let seen = |at, framed, off| Seen { at, framed, off };
+        let (framed, mask) = (seen(100., true, 9.), seen(105., false, 2.));
+        assert!(rivals(&framed, &mask) && !rivals(&mask, &framed));
+        // Of two alike the one from nearby, and neither without another.
+        assert!(rivals(&seen(105., true, 2.), &framed) && !rivals(&framed, &framed));
+        // Another crossing further on.
+        assert!(!rivals(&framed, &seen(110., false, 2.)));
+    }
 
     #[test]
     fn a_zebra_no_scan_saw_is_drawn_once_across_the_road() {

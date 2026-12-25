@@ -431,7 +431,7 @@ pub fn painted_offsets(log: &Log, time: f64) -> [[f32; 4]; 2] {
     let mut n = 0;
     for lane in log.lanes.packets.items(i) {
         for (line, style) in log.lanes.lines(lane)[1..].iter().zip(lane.styles) {
-            if !matches!(style, 4 | 6) {
+            if crate::log::Lane::paint(style).is_none() {
                 continue;
             }
             let Some(p) = line.iter().min_by(|a, b| a.x.abs().total_cmp(&b.x.abs())) else { continue };
@@ -456,7 +456,7 @@ pub fn shared_divider(log: &Log, time: f64) -> Option<f32> {
     let ego = lanes.iter().find(|l| l.ego)?;
     let edge = |lane: &Lane, side: usize| {
         let p = log.lanes.lines(lane)[1 + side].iter().min_by(|a, b| a.x.abs().total_cmp(&b.x.abs()))?;
-        (p.x.abs() <= 8. && !matches!(lane.styles[side], 4 | 6)).then_some(-p.y)
+        (p.x.abs() <= 8. && Lane::paint(lane.styles[side]).is_none()).then_some(-p.y)
     };
     (0..2).find_map(|side| {
         let x = edge(ego, side)?;
@@ -1029,7 +1029,7 @@ mod tests {
     fn photo_stripes_yield_to_reported_paint_including_dash_gaps() {
         use crate::log::{Lane, LanePoint};
         let mut log = Log::default();
-        for (y, styles) in [([2., -1.8], [5, 6]), ([-1.9, -5.4], [6, 4])] {
+        for (y, styles) in [([2., -1.8], [3, 6]), ([-1.9, -5.4], [6, 5])] {
             let start = log.lanes.points.len() as u32;
             for y in y {
                 log.lanes.points.push(LanePoint { x: 0., y, dx: 1., dy: 0. });
@@ -1039,7 +1039,7 @@ mod tests {
         log.lanes.packets.commit(0.0, ());
         assert_eq!(painted_offsets(&log, 0.)[0], [1.8, 5.4, 1000., 1000.]);
         assert_eq!(shared_divider(&log, 0.), None);
-        for (start, styles) in [(0, [5, 5]), (2, [5, 4])] {
+        for (start, styles) in [(0, [3, 3]), (2, [3, 4])] {
             log.lanes.packets.stage(Lane { ego: start == 0, start, len: [0, 1, 1], styles }).unwrap();
         }
         log.lanes.packets.commit(0.2, ());

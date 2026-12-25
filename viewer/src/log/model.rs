@@ -771,6 +771,15 @@ pub struct Lane {
     pub len: [u8; 3],
 }
 
+impl Lane {
+    /// Whether an edge of this style is paint and solid. A 5 divides the
+    /// directions: the car traces a solid line there, and lanes on both
+    /// sides report it. None is a kerb or not known.
+    pub fn paint(style: u8) -> Option<bool> {
+        match style { 4 | 5 => Some(true), 6 => Some(false), _ => None }
+    }
+}
+
 #[derive(bincode::Encode, bincode::Decode, Clone, Debug, Default)]
 pub struct Lanes {
     pub packets: Lists<Lane>,

@@ -49,7 +49,7 @@ pub fn boundaries(log: &Log, packet: usize, meters: f64, all: bool, mut emit: im
     let dash = if motorway { 6.0 } else { 3.0 };
     for lane in log.lanes.packets.items(packet) {
         for (edge, style) in log.lanes.lines(lane)[1..].iter().zip(lane.styles) {
-            if !all && !matches!(style, 4 | 6) {
+            if !all && crate::log::Lane::paint(style).is_none() {
                 continue;
             }
             for segment in curve(edge).windows(2) {

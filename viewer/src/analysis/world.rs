@@ -316,10 +316,10 @@ fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: i
             if let Some(x) = crossing(edge, t, z) {
                 emit(
                     x,
-                    match style {
-                        4 => Kind::Solid,
-                        6 => Kind::Broken,
-                        _ => Kind::Unknown,
+                    match crate::log::Lane::paint(style) {
+                        Some(true) => Kind::Solid,
+                        Some(false) => Kind::Broken,
+                        None => Kind::Unknown,
                     },
                 );
             }
