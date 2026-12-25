@@ -31,15 +31,13 @@ struct Stroke {
 
 @vertex
 fn vs_street(
-    @builtin(vertex_index) i: u32,
+    @builtin(vertex_index) k: u32,
     @location(0) ends: vec4f,
     @location(1) sides: vec4f,
     @location(2) line: vec4f, // along at both ends, half width, taper or half between rails
     @location(3) dash: vec4f, // paint, period, start, end
     @location(4) ink: vec2f,
 ) -> Stroke {
-    var corners = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
-    let k = corners[i];
     let far = k >= 2u;
     let sign = select(-1.0, 1.0, (k & 1u) == 1u);
     var p = select(ends.xy, ends.zw, far);
@@ -61,6 +59,7 @@ fn vs_street(
     // Down a slope it is straighter than the ground: nearer on the same line
     // of sight, nothing gets in between.
     out.clip = frame.view_proj * vec4f(mix(world, frame.camera.xyz, select(0.0, 0.012, low > 0.0)), 1.0);
+    // Run::select in street_paint.rs rejects groups beyond this reach.
     if (length(here) > FAR.y + 14.0) {
         out.clip = vec4f(0.0, 0.0, -1.0, 1.0);
     }

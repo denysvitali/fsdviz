@@ -10,8 +10,10 @@ use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::renderer::{Painter, Renderer};
 use crate::scenery::TileId;
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat2, Vec2};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
@@ -32,6 +34,57 @@ struct Uniform {
     seen: [f32; 4],
 }
 
+/// Nearby, consecutive strokes. Keep blend order and the static instance
+/// buffer, even in a tile with kilometres of railway.
+struct Run {
+    centre: Vec2,
+    half: Vec2,
+    instances: Range<u32>,
+}
+
+impl Run {
+    fn collect(strokes: &[Stroke]) -> Vec<Self> {
+        let mut runs = Vec::new();
+        let mut start = 0;
+        while let Some(stroke) = strokes.get(start) {
+            let [a, b] = stroke.ends;
+            let (mut lo, mut hi) = (a.min(b), a.max(b));
+            let mut end = start + 1;
+            while let Some(next) = strokes.get(end) {
+                let [a, b] = next.ends;
+                let (min, max) = (lo.min(a).min(b), hi.max(a).max(b));
+                if (max - min).max_element() > 96. { break; }
+                (lo, hi) = (min, max);
+                end += 1;
+            }
+            runs.push(Self { centre: (lo + hi) * 0.5, half: (hi - lo) * 0.5, instances: start as u32..end as u32 });
+            start = end;
+        }
+        runs
+    }
+
+    fn select(runs: &[Self], uniform: &Uniform, shown: &mut Vec<Range<u32>>) {
+        shown.clear();
+        let axes = Mat2::from_cols_array(&uniform.axes);
+        let extent = axes.abs();
+        let origin = Vec2::new(uniform.look[0], uniform.look[1]);
+        // Skip only if every endpoint fails vs_street's 179 m test, with
+        // a metre to spare. It checks the centreline before widening it.
+        // Bridge small gaps to spare WebGL draws. Bound their number on
+        // dense tiles too.
+        let gap = runs.last().map_or(0, |r| r.instances.end / 16).max(128);
+        for run in runs {
+            let nearest = ((axes * run.centre + origin).abs() - extent * run.half).max(Vec2::ZERO);
+            if nearest.length_squared() > 180. * 180. { continue; }
+            if let Some(last) = shown.last_mut().filter(|r| run.instances.start - r.end <= gap) {
+                last.end = run.instances.end;
+            } else {
+                shown.push(run.instances.clone());
+            }
+        }
+    }
+}
+
 struct Tile {
     id: TileId,
     network: Rc<Network>,
@@ -39,7 +92,8 @@ struct Tile {
     written: Uniform,
     group: wgpu::BindGroup,
     strokes: wgpu::Buffer,
-    count: u32,
+    runs: Vec<Run>,
+    shown: Vec<Range<u32>>,
     cuts: Cuts,
     decks: Decks,
 }
@@ -67,11 +121,11 @@ impl Paint {
     fn new(kit: Kit, lanes: wgpu::TextureView, scanned: wgpu::TextureView) -> Self {
         let module = kit.module("street paint", include_str!("../shaders/street_paint.wgsl"));
         let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (11, Binding::Texture)]);
-        let pipeline = kit.pipeline(&Pipe {
+        let pipeline = kit.pipeline_with_topology(&Pipe {
             label: "street paint", module: &module, vs: "vs_street", fs: "fs_street",
             buffers: &[Some(floats(18, wgpu::VertexStepMode::Instance, &ATTRIBUTES))],
             layout: &layout, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), cull: None, depth_write: false,
-        });
+        }, wgpu::PrimitiveTopology::TriangleStrip);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default()
@@ -111,12 +165,13 @@ impl Paint {
                         }
                         strokes = kept.into();
                     }
-                    let count = strokes.len() as u32;
+                    let runs = Run::collect(&strokes);
                     // A buffer can't be empty.
-                    if count == 0 { strokes.to_mut().push(Stroke::zeroed()); }
+                    if strokes.is_empty() { strokes.to_mut().push(Stroke::zeroed()); }
                     Tile {
                         id: want.id, network: want.network.clone(), written: Uniform::default(), group: self.group(&uniform),
-                        strokes: self.kit.vertices::<Stroke>("street paint", &strokes), uniform, count, cuts: want.cuts.clone(), decks: want.decks.clone(),
+                        strokes: self.kit.vertices::<Stroke>("street paint", &strokes), uniform, runs, shown: vec![],
+                        cuts: want.cuts.clone(), decks: want.decks.clone(),
                     }
                 }
             };
@@ -138,10 +193,10 @@ impl Painter for Paint {
             return;
         }
         pass.set_pipeline(&self.pipeline);
-        for tile in &self.tiles {
+        for tile in self.tiles.iter().filter(|t| !t.shown.is_empty()) {
             pass.set_bind_group(1, &tile.group, &[]);
             pass.set_vertex_buffer(0, tile.strokes.slice(..));
-            pass.draw(0..6, 0..tile.count);
+            for range in &tile.shown { pass.draw(0..4, range.clone()); }
         }
     }
 }
@@ -207,6 +262,7 @@ impl SceneLayer for StreetPaint {
                 seen: yielding.seen,
             };
             if uniform != tile.written {
+                Run::select(&tile.runs, &uniform, &mut tile.shown);
                 tile.written = uniform;
                 p.kit.write(&tile.uniform, &uniform);
                 changed = true;
@@ -214,6 +270,50 @@ impl SceneLayer for StreetPaint {
         }
         if changed {
             r.request_redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(x: f32, y: f32) -> Stroke {
+        Stroke { ends: [Vec2::new(x, y), Vec2::new(x + 12., y)], ..Stroke::zeroed() }
+    }
+
+    #[test]
+    fn draw_ranges_keep_order_and_only_bridge_short_gaps() {
+        let far = line(900., 12.);
+        let near = line(-190., 0.); // Only one endpoint passes the shader's test.
+        let mut strokes = vec![far, near, far, near];
+        strokes.extend([far; 160]);
+        strokes.extend([near, far]);
+        let view = Uniform { axes: Mat2::IDENTITY.to_cols_array(), ..Default::default() };
+        let runs = Run::collect(&strokes);
+        let mut shown = vec![];
+        Run::select(&runs, &view, &mut shown);
+        assert_eq!(shown, [1..4, 164..165]);
+        Run::select(&[], &view, &mut shown);
+        assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn rotated_bounds_keep_every_stroke_with_an_endpoint_in_reach() {
+        let strokes: Vec<_> = (-25..25).flat_map(|y| (-25..25).map(move |x| line(12. * x as f32, 12. * y as f32))).collect();
+        let runs = Run::collect(&strokes);
+        let mut shown = vec![];
+        for angle in [0., 0.2, 0.8, 2.4] {
+            let axes = Mat2::from_angle(angle) * Mat2::from_diagonal(Vec2::new(0.96, -1.01));
+            let origin = Vec2::new(101., -88.);
+            let view = Uniform { axes: axes.to_cols_array(), look: [origin.x, origin.y, 1., 0.], ..Default::default() };
+            Run::select(&runs, &view, &mut shown);
+            assert!(shown.iter().map(|r| r.len()).sum::<usize>() < strokes.len());
+            for (i, s) in strokes.iter().enumerate() {
+                if s.ends.iter().any(|&p| (axes * p + origin).length() <= 179.) {
+                    assert!(shown.iter().any(|r| r.contains(&(i as u32))));
+                }
+            }
         }
     }
 }
