@@ -210,18 +210,18 @@ pub struct GpuMaterial {
     bind_group: wgpu::BindGroup,
 }
 
-/// The copies of a traffic model come in three groups: near ones, distant
-/// ones and those that cast a shadow. Other models use the same copies in the
-/// camera and shadow passes.
+/// The camera takes a prefix of the copies (near first) and the sun takes
+/// a suffix. When every visible copy casts a shadow, the ranges overlap.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TrafficCopies {
     pub near: u32,
     pub visible: u32,
+    pub shadow_start: u32,
 }
 
 fn copies(count: u32, traffic: Option<TrafficCopies>, shadow: bool) -> Range<u32> {
     match traffic {
-        Some(t) if shadow => t.visible.min(count)..count,
+        Some(t) if shadow => t.shadow_start.min(count)..count,
         Some(t) => 0..t.visible.min(count),
         None => 0..count,
     }
@@ -712,10 +712,12 @@ mod tests {
 
     #[test]
     fn camera_and_sun_draw_their_own_copies() {
-        let split = Some(TrafficCopies { near: 1, visible: 3 });
+        let split = Some(TrafficCopies { near: 1, visible: 3, shadow_start: 3 });
         assert_eq!((copies(5, split, false), copies(5, split, true)), (0..3, 3..5));
         assert!(copies(3, split, true).is_empty());
-        assert!(copies(4, Some(TrafficCopies { near: 0, visible: 0 }), false).is_empty());
+        assert!(copies(4, Some(TrafficCopies { near: 0, visible: 0, shadow_start: 0 }), false).is_empty());
+        let shared = Some(TrafficCopies { near: 1, visible: 3, shadow_start: 0 });
+        assert_eq!((copies(5, shared, false), copies(5, shared, true)), (0..3, 0..5));
         for sun in [false, true] { assert_eq!(copies(4, None, sun), 0..4); }
     }
 

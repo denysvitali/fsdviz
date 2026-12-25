@@ -51,8 +51,44 @@ struct Loaded {
 struct Slot {
     id: ModelId,
     instances: Vec<Instance>,
-    /// Those far enough for the simpler mesh.
-    far: Vec<Instance>,
+    /// Road users only. Each copy is a body followed by any moving axles.
+    copies: Option<Copies>,
+}
+
+/// Camera and sun instances of one model. Keep the vectors across frames.
+#[derive(Default)]
+struct Copies {
+    camera: [Vec<Instance>; 2],
+    shadow: Vec<Instance>,
+    separate: bool,
+}
+
+impl Copies {
+    fn push(&mut self, instance: Instance, visible: bool, far: bool, casts: bool) {
+        // Normally the sun just needs the camera's instances plus any
+        // off-screen casters. Only start a separate list if the sun misses
+        // a visible object. Order within the depth pass doesn't matter.
+        if visible && !casts && !self.separate {
+            self.separate = true;
+            for group in &self.camera { self.shadow.extend_from_slice(group); }
+        }
+        if visible { self.camera[usize::from(far)].push(instance); }
+        if casts && (!visible || self.separate) { self.shadow.push(instance); }
+    }
+
+    fn layout(&self) -> TrafficCopies {
+        let [near, far] = self.camera.each_ref().map(|group| {
+            group.first().map_or(0, |body| group.len() as u32 / (body.joints_after + 1))
+        });
+        let visible = near + far;
+        TrafficCopies { near, visible, shadow_start: if self.separate { visible } else { 0 } }
+    }
+
+    fn drain_into(&mut self, instances: &mut Vec<Instance>) {
+        for group in &mut self.camera { instances.append(group); }
+        instances.append(&mut self.shadow);
+        self.separate = false;
+    }
 }
 
 struct VehiclePool {
@@ -62,8 +98,6 @@ struct VehiclePool {
     centre: Vec3,
     size: Vec3,
     half: Vec3,
-    /// Near, distant and shadow copies: the body, then its axles.
-    copies: [Vec<Instance>; 3],
 }
 
 struct ProcPool {
@@ -93,31 +127,19 @@ struct Pools {
 impl Pools {
     fn slot(slots: &mut Vec<Slot>, r: &mut Renderer, model: GpuModel) -> usize {
         let id = r.add_model(model);
-        slots.push(Slot { id, instances: vec![], far: vec![] });
+        slots.push(Slot { id, instances: vec![], copies: None });
         slots.len() - 1
     }
 
     fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, v: VehicleModel) -> VehiclePool {
         let VehicleModel { ground, model, axles, centre, size, half } = v;
-        VehiclePool {
-            ground: Pools::slot(slots, r, ground),
-            model: Pools::slot(slots, r, model),
-            copies: Default::default(),
-            axles,
-            centre,
-            size,
-            half,
-        }
+        let ground = Pools::slot(slots, r, ground);
+        let model = Pools::slot(slots, r, model);
+        VehiclePool { ground, model, axles, centre, size, half }
     }
 
     fn push(&mut self, slot: usize, instance: Instance) {
         self.slots[slot].instances.push(instance);
-    }
-
-    /// A procedural road user, `far` ones with the simpler mesh.
-    fn stand(&mut self, slot: usize, instance: Instance, far: bool) {
-        let slot = &mut self.slots[slot];
-        if far { slot.far.push(instance); } else { slot.instances.push(instance); }
     }
 }
 
@@ -348,7 +370,6 @@ impl SceneLayer for Traffic {
         let pools = self.pools.as_mut().expect("polled");
         for s in &mut pools.slots {
             s.instances.clear();
-            s.far.clear();
         }
         // Live, the selected GLB already includes tyre contacts and a soft
         // underbody patch: borrow only the projected lobe while the sun pass
@@ -393,9 +414,8 @@ impl SceneLayer for Traffic {
         let projection = r.camera.view_projection();
         let frustum = Frustum::new(projection);
         let sun = r.sun_frustum();
-        // meshoptimizer's absolute error budget in scripts/models.mjs.
         // Use the display size so adaptive resolution cannot toggle the mesh.
-        let error = 0.024 * r.css_height() / (2. * (r.camera.lens().fov_y() * 0.5).tan());
+        let focal = r.css_height() / (2. * (r.camera.lens().fov_y() * 0.5).tan());
         let eye = r.camera.eye();
         let centre_of = |t: &Track| Vec3::new(-t.y, t.height * 0.5, -t.x);
         for body in &bodies {
@@ -486,7 +506,12 @@ impl SceneLayer for Traffic {
                 footprint.lamps[2] = spill;
                 pools.push(v.ground, footprint.faded(opacity));
             }
-            if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_mut()) {
+            let distant = |template: Vec3, tolerance: f32| {
+                let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
+                let scale = (size / template.max(Vec3::splat(1e-3))).max_element();
+                !inspect && focal > 0. && nearest > tolerance * focal * scale
+            };
+            if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The footprint, lights and arrows have their own reach.
                 // A car behind us may still cast a shadow into the picture.
                 let base = stood(v.size) * Mat4::from_translation(-v.centre);
@@ -505,29 +530,34 @@ impl SceneLayer for Traffic {
                         (92. + (dark - 92.) * dusk) as u8
                     };
                 }
-                let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
-                let far = usize::from(!inspect && error > 0. && nearest > error * (size / v.size).max_element());
+                // meshoptimizer's absolute error budget in scripts/models.mjs.
+                let far = distant(v.size, 0.024);
                 body = body.of_joints(v.axles.len() + 1);
-                let mut push = |instance: Instance| {
-                    if visible { v.copies[far].push(instance); }
-                    if casts { v.copies[2].push(instance); }
-                };
-                push(body);
+                let copies = pools.slots[v.model].copies.get_or_insert_default();
+                copies.push(body, visible, far, casts);
                 for &hub in &v.axles {
                     let spin = wheel_spin(distance, f64::from(hub.y), f64::from(t.height / v.size.y)) as f32;
                     let roll = Mat4::from_translation(hub) * Mat4::from_rotation_x(spin) * Mat4::from_translation(-hub);
-                    push(Instance { model: (base * roll).to_cols_array_2d(), ..body });
+                    copies.push(Instance { model: (base * roll).to_cols_array_2d(), ..body }, visible, far, casts);
                 }
                 continue;
             }
-            // As for vehicles, by the coarser tolerance of `Mesh::upload`.
-            let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
-            let far = !inspect && error > 0. && nearest > error * tm::COARSE / 0.024;
+            // Footprints have their own reach. For the road user itself use
+            // the actual mesh bounds, including any pose of a spinning wheel.
+            let stand = |slot: &mut Slot, instance: Instance, far: bool| {
+                let m = r.model(slot.id);
+                let pose = Mat4::from_cols_array_2d(&instance.model);
+                let (centre, half) = ((m.min + m.max) * 0.5, (m.max - m.min) * 0.5);
+                let visible = frustum.intersects(pose, centre, half);
+                let casts = sun.as_ref().is_some_and(|view| view.intersects(pose, centre, half));
+                if !visible && !casts { return; }
+                slot.copies.get_or_insert_default().push(instance, visible, far, casts);
+            };
             match kind {
                 Shape::Pedestrian if !special && pools.pedestrian.is_some() => {
                     let (slot, size) = pools.pedestrian.expect("checked");
                     let m = stood(size);
-                    pools.stand(slot, finish(Instance::new(m)), far);
+                    stand(&mut pools.slots[slot], finish(Instance::new(m)), distant(size, tm::COARSE));
                     let shade = Mat4::from_scale(Vec3::new(size.x * 1.55, 1., size.z * 1.75));
                     pools.push(pools.shadow, Instance::new(m * shade).faded(opacity));
                 }
@@ -549,12 +579,13 @@ impl SceneLayer for Traffic {
                             body_slot = pools.foreground_block;
                         }
                     }
-                    pools.stand(body_slot, object, far);
+                    let far = distant(size, tm::COARSE);
+                    stand(&mut pools.slots[body_slot], object, far);
                     if let Some(wheel) = wheel {
                         let spin = wheel_spin(distance, f64::from(radius), f64::from(t.height / size.y)) as f32;
                         for z in axles {
                             let hub = Mat4::from_translation(Vec3::new(0.0, radius, z));
-                            pools.stand(wheel, Instance::new(m * hub * Mat4::from_rotation_x(spin)).faded(opacity), far);
+                            stand(&mut pools.slots[wheel], Instance::new(m * hub * Mat4::from_rotation_x(spin)).faded(opacity), far);
                         }
                     }
                     let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
@@ -562,32 +593,15 @@ impl SceneLayer for Traffic {
                 }
             }
         }
-        for (i, slot) in pools.slots.iter_mut().enumerate() {
-            // Those have joints, and are split below.
-            if pools.vehicles.iter().flatten().any(|v| v.model == i) { continue; }
-            let near = slot.instances.len() as u32;
-            let split = (!slot.far.is_empty()).then(|| TrafficCopies { near, visible: near + slot.far.len() as u32 });
-            if split.is_some() {
-                slot.instances.append(&mut slot.far);
-                slot.instances.extend_from_within(..);
+        for slot in &mut pools.slots {
+            if let Some(copies) = &mut slot.copies {
+                let layout = copies.layout();
+                if r.model(slot.id).traffic != Some(layout) {
+                    r.model_mut(slot.id).traffic = Some(layout);
+                }
+                copies.drain_into(&mut slot.instances);
             }
-            if r.model(slot.id).traffic != split {
-                r.model_mut(slot.id).traffic = split;
-            }
-        }
-        for v in pools.vehicles.iter_mut().flatten() {
-            let slot = &mut pools.slots[v.model];
-            let [near, far] = [0, 1].map(|group: usize| (v.copies[group].len() / (v.axles.len() + 1)) as u32);
-            let split = Some(TrafficCopies { near, visible: near + far });
-            if r.model(slot.id).traffic != split {
-                r.model_mut(slot.id).traffic = split;
-            }
-            for copies in &mut v.copies {
-                slot.instances.append(copies);
-            }
-        }
-        for s in &pools.slots {
-            set_instances(r, s.id, &s.instances);
+            set_instances(r, slot.id, &slot.instances);
         }
         self.drawn.clear();
         self.drawn.extend_from_slice(tracks);
@@ -665,6 +679,42 @@ pub fn box_hit(t: &Track, origin: Vec3, direction: Vec3) -> Option<f32> {
         far = far.min(t0.max(t1));
     }
     (near <= far && far >= 0.0).then_some(near.max(0.0))
+}
+
+#[test]
+fn camera_and_sun_share_instances_without_dropping_or_adding_shadows() {
+    let mut copies = Copies::default();
+    let mut out = vec![];
+    // Every ordering of four near, distant, unseen and shadow-only copies.
+    for mask in 0..4096 {
+        let (mut near, mut far, mut shadow) = (vec![], vec![], vec![]);
+        for i in 0..4 {
+            let flags = mask >> (3 * i);
+            let instance = Instance::new(Mat4::from_translation(Vec3::X * i as f32)).of_joints(3);
+            let (seen, distant, casts) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+            for _ in 0..3 { copies.push(instance, seen, distant, casts); }
+            if seen {
+                if distant { far.push(i); } else { near.push(i); }
+            }
+            if casts { shadow.push(i); }
+        }
+        let layout = copies.layout();
+        out.clear();
+        copies.drain_into(&mut out);
+        let ids: Vec<_> = out.chunks(3).map(|joints| {
+            assert_eq!(joints.len(), 3);
+            assert!(joints.iter().all(|j| j.position() == joints[0].position()));
+            joints[0].position().x as i32
+        }).collect();
+        assert_eq!(ids[..layout.near as usize], near);
+        assert_eq!(ids[layout.near as usize..layout.visible as usize], far);
+        let mut drawn = ids[layout.shadow_start as usize..].to_vec();
+        drawn.sort_unstable();
+        assert_eq!(drawn, shadow);
+        if near.iter().chain(&far).all(|i| shadow.contains(i)) {
+            assert_eq!(ids.len(), shadow.len());
+        }
+    }
 }
 
 #[test]
