@@ -210,11 +210,13 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         if (near && d > -0.7 - aa) {
             kerbed = walked(edge, world) * (1.0 - inferred * (1.0 - edge.measured));
             let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
-            lip = max(kerbed, edging * mix(0.45 * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
+            var island = 0.0;
+            if (country > 0.0 && edge.measured < 1.0) { island = smoothstep(0.1, 0.5, map_at(roads, at).g); }
+            lip = max(kerbed, edging * mix(island * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
             // Without a kerb the lawn frays over the tarmac. The least kerb is
             // straight.
             frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
-            if (frayed > 0.0) { d += frayed * (0.30 * patches(s, 0.7) + 0.16 * patches(s, 0.19)); }
+            if (frayed > 0.0) { d += frayed * (0.12 * patches(s, 0.7) + 0.14 * patches(s, 0.17)); }
         }
 
         bare = 1.0 - kind.x - kind.w;
@@ -253,14 +255,16 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
                     land = hybrid_land(land, mean, texel, clearance, streaks);
                 }
                 if (near && country > 0.0) {
-                    // Country roads fray into gravel, then longer grass.
-                    let ragged = d + 0.3 * patches(s, 0.5) + 0.2 * patches(s, 2.4);
-                    let gravel = (1.0 - smoothstep(0.4 - aa, 0.62 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
-                    let verge = (1.0 - smoothstep(0.8, 2.6, d)) * country * kind.x;
-                    land *= 1.0 - 0.16 * verge;
+                    // The grass grows up to a country road. Only grit washed
+                    // off it lies between the first tufts, and beyond the
+                    // strip the mower takes it stands longer.
+                    let ragged = d + 0.35 * patches(s, 0.5) + 0.3 * patches(s, 2.4);
+                    let gravel = (1.0 - smoothstep(0.05 - aa, 0.32 + aa, ragged)) * country * (1.0 - hard) * (1.0 - edge.measured);
+                    let verge = (1.0 - smoothstep(0.9, 1.7, ragged)) * country * kind.x;
+                    land *= mix(vec3f(1.0), vec3f(1.10, 1.06, 0.92), verge);
                     if (gravel > 0.0) {
                         bare = max(bare, gravel);
-                        land = mix(land, mineral(vec3f(0.21, 0.195, 0.168), s, 1.0), 0.85 * gravel);
+                        land = mix(land, mineral(vec3f(0.150, 0.137, 0.110), s, 1.0), 0.7 * gravel);
                     }
                 }
                 if (frayed > 0.0 && d < 0.3) {
@@ -274,7 +278,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
                 base = mix(base, sidewalk(s, aggregate), walk);
                 bare = max(bare, walk);
             }
-            // An edging stone outlines country roads and their islands.
+            // An edging stone outlines sidewalks and islands.
             let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
             if (top * lip > 0.003) {
                 base = mix(base, kerbstone(d, aa, s, world), top * lip);
