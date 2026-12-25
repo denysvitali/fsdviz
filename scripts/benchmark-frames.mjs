@@ -180,6 +180,7 @@ try {
     const raf = requestAnimationFrame.bind(window);
     let clock = null;
     let ticked = null;
+    const held = [];
     performance.now = () => clock ?? real();
     // Warm the scene and link shaders without queueing software raster
     // work that can still be draining when the virtual clock starts.
@@ -224,6 +225,11 @@ try {
       if (stages) window.traceFrames(true, real);
       if (!realtime) clock = real();
     };
+    // Work in time slices only stops for a clock that runs.
+    window.resume = () => {
+      clock = null;
+      held.splice(0).forEach((callback) => requestAnimationFrame(callback));
+    };
     window.requestAnimationFrame = (callback) =>
       raf((time) => {
         // Callbacks of one frame share its real timestamp.
@@ -231,9 +237,9 @@ try {
         if (ticked !== time) {
           // Finish every callback of the last refresh, then freeze while
           // the driver collects memory samples and trace events.
-          if (!realtime && window.samples.length >= (window.limit ?? count)) return void (window.held ??= []).push(callback);
+          if (clock !== null && window.samples.length >= count) return void held.push(callback);
           ticked = time;
-          if (!realtime) clock += 1000 / hz;
+          if (clock !== null) clock += 1000 / hz;
           window.samples.push(0);
         }
         const draws = window.gl.draws;
@@ -301,7 +307,7 @@ try {
   // Paused, to places whose map is loaded: what a tap on the timeline costs.
   const seeks = [];
   if (!realtime) {
-    await page.evaluate(() => { window.limit = Infinity; window.held?.splice(0).forEach((held) => requestAnimationFrame(held)); document.querySelector(".rp-play").click(); });
+    await page.evaluate(() => { window.resume(); document.querySelector(".rp-play").click(); });
     for (const time of [start + 2, start + seconds - 1, start + seconds / 2]) {
       await page.waitForTimeout(700);
       await page.evaluate((time) => {
