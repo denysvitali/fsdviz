@@ -52,7 +52,8 @@ fn level(past: f64) -> u8 {
 /// The same for our own road, steeper as aerial.wgsl and street_paint.wgsl
 /// read it.
 fn own(past: f64) -> u8 {
-    ((4. - past) * (255. / 5.8)).round().clamp(0., 255.) as u8
+    // The cast cuts off below 0 and above 255.
+    ((4. - past) * (255. / 5.8) + 0.5) as u8
 }
 
 fn metres(level: f32) -> f32 {
@@ -181,8 +182,10 @@ impl Patch {
         for (i, p) in self.around(middle, reach) {
             let q = [p[0] - a[0], p[1] - a[1]];
             let t = ((q[0] * d[0] + q[1] * d[1]) / (long * long).max(1e-9)).clamp(0., 1.);
-            let off = (q[0] - t * d[0]).hypot(q[1] - t * d[1]);
-            if off < radius + PAVED { self.pixels[i][2] = self.pixels[i][2].max(own(off - radius)); }
+            // No `hypot`: this runs for tens of thousands of texels a band.
+            let (x, y) = (q[0] - t * d[0], q[1] - t * d[1]);
+            let off = x * x + y * y;
+            if off < (radius + PAVED) * (radius + PAVED) { self.pixels[i][2] = self.pixels[i][2].max(own(off.sqrt() - radius)); }
         }
     }
 }
