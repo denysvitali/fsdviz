@@ -71,6 +71,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
 - `slowestFps` is the rate that the slowest second's worth of consecutive frames could sustain. `--min-fps=N` fails a run below it. CI requires 60 on the demo ([`site.yml`](../.github/workflows/site.yml)). Its runners have no GPU, so this catches slow CPU work per frame but not slow shaders or overdraw. Check those with `--realtime` on real hardware.
 - `--zoom=4` scrolls the camera out. `--tiles=DIR` keeps the map tiles in a folder, so later runs load the same ones.
+- The page is told of a real GPU, so it starts in Full like a phone's and compiles its shaders once.
 - `load` holds the time until the page is ready, then from choosing the recording to its first frame and to the end of loading. `load.drawnFrames` counts how often the scene drew during that interval. Compare it on a large file at a similar read speed.
 - `seek` is the main-thread time of a jump on the paused timeline until the picture settles, over three jumps within the clip, and the longest frame of any.
 - `--stages` lists the time in each [stage of a frame](#trace-a-frame), on average and at worst. It adds a little time to every frame, so leave it out when checking limits.

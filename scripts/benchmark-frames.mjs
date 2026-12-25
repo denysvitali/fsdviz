@@ -182,6 +182,14 @@ try {
     let ticked = null;
     const held = [];
     performance.now = () => clock ?? real();
+    // A software GPU starts the viewer in Fast rendering, and Full after it
+    // would compile everything twice. Start like a phone.
+    const { getParameter } = WebGL2RenderingContext.prototype;
+    WebGL2RenderingContext.prototype.getParameter = function (name) {
+      const value = getParameter.call(this, name);
+      if (window.realAdapter || typeof value !== "string") return value;
+      return value.replace(/swiftshader|llvmpipe|softpipe/gi, "GPU");
+    };
     // Warm the scene and link shaders without queueing software raster
     // work that can still be draining when the virtual clock starts.
     const gl = WebGL2RenderingContext.prototype;
@@ -290,6 +298,7 @@ try {
     const gl = document.querySelector('canvas[aria-label="Recorded driving scene"]').getContext("webgl2");
     if (!gl) throw Error("The benchmark requires a WebGL2 scene");
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    window.realAdapter = true;
     return gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
   }, { time: start, seconds });
   if (steps) await zoom(page, page.locator('canvas[aria-label="Recorded driving scene"]'), steps);
