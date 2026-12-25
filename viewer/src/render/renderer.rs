@@ -17,6 +17,7 @@ use crate::render::layers::buildings_fit::Driven;
 use crate::render::layers::hillside::Hillside;
 use crate::render::layers::laid::course::{Course, Seen};
 use crate::render::lift::Lift;
+use crate::render::noise::Noise;
 use crate::render::street_light::StreetLight;
 use crate::render::uniforms::{FrameUniform, Headlamps};
 use crate::ui::layers::DisplayMode;
@@ -578,6 +579,7 @@ pub struct Renderer {
     /// Group 0 for the shadow pass (uniform only).
     shadow_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    noise: Noise,
     shadow_at: Option<ShadowView>,
     targets: Option<Targets>,
     pub camera: CameraRig,
@@ -665,12 +667,14 @@ impl Renderer {
         let shadow_view = shadow_map(&gpu.device, budget.shadow_map);
         let street_light = StreetLight::new(&gpu.device);
         let lift = Lift::new(&gpu.device);
-        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift);
+        let noise = Noise::new(&gpu.device, &gpu.queue);
+        let frame_group = frame_group(&gpu.device, &res, &frame_buffer, &shadow_view, &street_light, &lift, &noise);
         let [hills, sampler, bed] = lift.entries();
+        let [grain, grain_sampler] = noise.entries();
         let shadow_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("shadow frame"),
             layout: &res.uniform_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, hills, sampler, bed],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame_buffer.as_entire_binding() }, hills, sampler, bed, grain, grain_sampler],
         });
         #[cfg(target_arch = "wasm32")]
         let aspect = (canvas.client_width().max(1) as f32) / (canvas.client_height().max(1) as f32);
@@ -699,6 +703,7 @@ impl Renderer {
             shadow_group,
             shadow_view,
             shadow_at: None,
+            noise,
             targets: None,
             camera: if cfg!(target_arch = "wasm32") { CameraRig::new(View::Wide, aspect).on_page() } else { CameraRig::new(View::Wide, aspect) },
             lighting: Lighting::daylight(0.0, false),
@@ -774,7 +779,7 @@ impl Renderer {
         if old.shadow_map != self.budget.shadow_map {
             self.shadow_at = None;
             self.shadow_view = shadow_map(&self.gpu.device, self.budget.shadow_map);
-            self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light, &self.lift);
+            self.frame_group = frame_group(&self.gpu.device, &self.res, &self.frame_buffer, &self.shadow_view, &self.street_light, &self.lift, &self.noise);
         }
         self.refit();
         self.dirty = true;
@@ -1601,7 +1606,7 @@ fn shadow_map(device: &wgpu::Device, size: u32) -> wgpu::TextureView {
         .create_view(&Default::default())
 }
 
-fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, shadow: &wgpu::TextureView, street: &StreetLight, lift: &Lift) -> wgpu::BindGroup {
+fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, shadow: &wgpu::TextureView, street: &StreetLight, lift: &Lift, noise: &Noise) -> wgpu::BindGroup {
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("shadow"),
         mag_filter: wgpu::FilterMode::Linear,
@@ -1610,6 +1615,7 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
         ..Default::default()
     });
     let [hills, field_sampler, bed] = lift.entries();
+    let [grain, grain_sampler] = noise.entries();
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("frame"),
         layout: &res.frame_layout,
@@ -1622,6 +1628,8 @@ fn frame_group(device: &wgpu::Device, res: &Resources, buffer: &wgpu::Buffer, sh
             hills,
             field_sampler,
             bed,
+            grain,
+            grain_sampler,
         ],
     })
 }

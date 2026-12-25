@@ -42,10 +42,10 @@ fn env_out(color: vec3f, world: vec3f) -> vec4f {
     return vec4f(finish(mix(color, air(world), haze(world))), 1.0);
 }
 
-// Concrete and plaster grain without a texture: two octaves of the
-// cloud noise, about 0.5 on average.
+// Concrete and plaster grain: two octaves of the cloud noise in one read,
+// about 0.5 on average.
 fn grain(p: vec2f) -> f32 {
-    return cloud_noise(p) * 0.6 + cloud_noise(p * 3.1 + 7.0) * 0.4;
+    return dot(noise_octaves(p), vec2f(0.6, 0.4));
 }
 
 fn asphalt_uv(xy: vec2f) -> vec2f {

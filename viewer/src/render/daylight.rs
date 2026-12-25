@@ -41,8 +41,8 @@ struct Key {
 
 #[rustfmt::skip]
 const KEYS: [Key; 7] = [
-    Key { altitude: -14., sun: (0xff7a3c, 0.0), fill: (0x8ea6d6, 0x4c4c60, 0.150), haze: 0x141f33, horizon: 0x263654, zenith: 0x060c1c, glow: (0x000000, 0.0) },
-    Key { altitude: -7.,  sun: (0xff7a3c, 0.0), fill: (0x8ea8e0, 0x585a70, 0.250), haze: 0x2e3f61, horizon: 0x546a9a, zenith: 0x11234c, glow: (0xb0503c, 0.18) },
+    Key { altitude: -14., sun: (0xff7a3c, 0.0), fill: (0x8ea6d6, 0x4c4c60, 0.260), haze: 0x141f33, horizon: 0x263654, zenith: 0x060c1c, glow: (0x000000, 0.0) },
+    Key { altitude: -7.,  sun: (0xff7a3c, 0.0), fill: (0x8ea8e0, 0x585a70, 0.330), haze: 0x2e3f61, horizon: 0x546a9a, zenith: 0x11234c, glow: (0xb0503c, 0.18) },
     Key { altitude: -2.5, sun: (0xff7a3c, 0.0), fill: (0xa6b8e2, 0x7a7488, 0.430), haze: 0x6e7898, horizon: 0xb89094, zenith: 0x264a86, glow: (0xff6a34, 0.60) },
     Key { altitude: 1.5,  sun: (0xffaa76, 3.3), fill: (0xc4cce0, 0x928884, 0.620), haze: 0xa8aeb8, horizon: 0xdccfcc, zenith: 0x4a76ab, glow: (0xff8c42, 0.74) },
     Key { altitude: 7.,   sun: (0xffcf9e, 7.4), fill: (0xd2dae4, 0xaca294, 0.620), haze: 0xb9c6d2, horizon: 0xd6dde4, zenith: 0x4379b2, glow: (0xffc890, 0.22) },
@@ -94,7 +94,7 @@ impl Daylight {
         // to model the car's shape.
         let moonlit = altitude < -4.;
         let up = smoothstep(-1., 7., step(sky.moon.altitude));
-        let moonlight = smoothstep(-4., -10., altitude) * (0.20 + 0.55 * up * phase);
+        let moonlight = smoothstep(-4., -10., altitude) * (0.30 + 0.80 * up * phase);
         let (toward, color, power) = if moonlit {
             let from = if up > 0. { moon } else { Vec3::new(-0.62, 0.7, -0.35) };
             (lifted(from, 0.5), linear(0xa9c4ff), moonlight)

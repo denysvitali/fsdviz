@@ -928,7 +928,12 @@ fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, fo
 
     let up = n.y * 0.5 + 0.5;
     let sky_light = sky_average() * (0.7 * frame.sky.w);
-    let ambient = mix(frame.ground.rgb, frame.sky.rgb, up) + sky_light * mix(0.45, 1.25, up);
+    var ambient = mix(frame.ground.rgb, frame.sky.rgb, up) + sky_light * mix(0.45, 1.25, up);
+    // A night would leave paint black: a little cool light from above, less
+    // on pale paint, keeps the colour of a car.
+    let night = frame.scenery.w;
+    let pale = 1. + 4. * dot(base.rgb, vec3f(0.2126, 0.7152, 0.0722));
+    ambient += vec3f(0.19, 0.24, 0.40) * (night * saturate(0.35 + 0.65 * n.y) / pale);
     var body = direct + diffuse * (ambient + headlights(in.world, n)) * ao;
 
     let r = reflect(-v, n);
@@ -950,7 +955,10 @@ fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, fo
     // Wheel arches and sills see little of the sky. What the coat mirrors
     // there is dark already.
     let contact = 0.36 + 0.64 * smoothstep(0., 0.62, in.world.y);
-    let shine = reflection * sqrt(contact) + glint;
+    // And a cool rim along roof and shoulders its outline.
+    let graze = 1. - n_dot_v;
+    let rim = vec3f(0.10, 0.16, 0.30) * (night * coat * graze * graze * saturate(0.12 + 1.1 * n.y));
+    let shine = reflection * sqrt(contact) + glint + rim;
     var lit = body * base.a * contact + shine;
     var alpha = saturate(base.a + dot(shine, vec3f(0.333)));
     if (material.lamp.surface == 4u) {

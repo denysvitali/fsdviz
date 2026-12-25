@@ -570,6 +570,8 @@ fn marked_road(world: vec2f, scan: Side) -> f32 {
 
 // Where the paving ends. `seen` is `observed` here and `path` what `route_at`
 // says, which matter only until the road is laid. `court`: on a forecourt.
+// For the derivatives see `aerial_colour`.
+@diagnostic(off, derivative_uniformity)
 fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach: f32, scan: Side, marked: f32, court: bool) -> Edge {
     let road = laid(seen);
     let sure = scan.sure * (1.0 - road.known);
@@ -678,6 +680,23 @@ fn hybrid_land(base: vec3f, mean: vec3f, texel: vec3f, edge: f32, streaks: f32) 
     return mix(base, photo_land, strength);
 }
 
+// Whether the pixel lies so far inside a laid road that `map_edge` and
+// `map_ground` come to plain asphalt, whatever the map, the kerb memory and
+// the remembered paint say: only they can widen a laid road, and the edge
+// filter is at most as wide as assumed here.
+fn midroad(seen: vec4f, step: vec4f) -> bool {
+    let road = laid(seen);
+    if (road.known < 1.0 || hill > 0.0 || upward.y < 0.95) { return false; }
+    let own = 4.0 - 5.8 * seen.b;
+    let d = min(own, 4.0 - 8.0 * seen.r);
+    let aa = min(0.7 * (length(step.xy) + length(step.zw)), 0.7);
+    // A wall at the kerb darkens the road before it, as far as it is tall.
+    let walled = (1.0 - smoothstep(0.0, 0.2, road.walk)) * abs(2.0 * road.foot - 1.0) > 0.0;
+    // A forecourt beside the road is paved up to it.
+    let court = 0.6 * max(length(step.xy), length(step.zw)) + 0.02;
+    return d < select(-0.75 - 2.0 * max(aa, 0.06), -2.4, walled) && (4.0 - 8.0 * seen.a > court || own + 1.0 < -court);
+}
+
 // Scene to ground axes, about the car.
 fn turned(p: vec2f) -> vec2f {
     let o = aerial.pose.xy;
@@ -765,6 +784,9 @@ fn fs_map(in: AerialOut) -> @location(0) vec4f {
     return aerial_colour(in, true);
 }
 
+// Beside a pixel that left early (`midroad`) the later derivatives mean
+// nothing, but so far inside the road nothing uses them.
+@diagnostic(off, derivative_uniformity)
 fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     let mapped = map_only || frame.scenery.y > 0.5;
     let hybrid = !map_only && frame.scenery.z > 0.;
@@ -790,6 +812,12 @@ fn aerial_colour(in: AerialOut, map_only: bool) -> vec4f {
     let drawn = mapped || scans > 0. || aerial.markings[0].w > 0.;
     var seen = vec4f(0.);
     if (drawn) { seen = observed(in.world.xz); }
+    // Most of the screen is asphalt well inside a laid road. No kerb, map or
+    // paint memory changes it there, so none is read.
+    if (mapped && !hybrid && trust <= 0. && aerial.overlay.x <= 0. && midroad(seen, step)) {
+        past_kerb = -0.7;
+        return vec4f(midroad_ground(in, step) * alpha, alpha);
+    }
     let measured = measured_edge(in.world.xz);
     // A laid road needs the driven path only for the strip up to a measured
     // kerb, and with a photo or the overlay.

@@ -38,6 +38,8 @@ struct Frame {
 @group(0) @binding(7) var lift_field: texture_2d<f32>;
 @group(0) @binding(8) var lift_sampler: sampler;
 @group(0) @binding(9) var hollow_field: texture_2d<f32>;
+@group(0) @binding(10) var noise_map: texture_2d<f32>;
+@group(0) @binding(11) var noise_sampler: sampler;
 
 const PI: f32 = 3.14159265;
 
@@ -302,22 +304,36 @@ fn cloud_hash(p: vec2f) -> f32 {
     return fract((r.x + r.y) * r.x);
 }
 
-fn cloud_noise(p: vec2f) -> f32 {
+// The baked noise (render/noise.rs) at `p`, whose whole numbers are its
+// texels. One read, blended smoothly between them.
+fn noise_at(p: vec2f) -> vec4f {
     let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (3.0 - 2.0 * f);
-    let a = cloud_hash(i);
-    let b = cloud_hash(i + vec2f(1.0, 0.0));
-    let c = cloud_hash(i + vec2f(0.0, 1.0));
-    let d = cloud_hash(i + vec2f(1.0, 1.0));
-    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    let f = p - i;
+    // Wrapped before the division: ground coordinates run to kilometres.
+    let uv = (i - 256.0 * floor(i / 256.0) + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0;
+    return textureSampleLevel(noise_map, noise_sampler, uv, 0.0);
 }
 
-// The same in three dimensions, for grain on faces of any direction.
+fn cloud_noise(p: vec2f) -> f32 {
+    return noise_at(p).r;
+}
+
+// Two octaves in one read: `cloud_noise` at `p` and, unrelated, at `3 p`.
+// They repeat every 32.
+fn noise_octaves(p: vec2f) -> vec2f {
+    let t = (p - 32.0 * floor(p / 32.0)) * 8.0;
+    let i = floor(t);
+    let f = t - i;
+    return textureSampleLevel(noise_map, noise_sampler, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0, 0.0).ba;
+}
+
+// The same in three dimensions, for grain on faces of any direction. Green
+// is the layer after red's.
 fn solid_noise(p: vec3f) -> f32 {
-    let f = fract(p.z);
-    let slice = floor(p.z) * vec2f(37.17, 17.83);
-    return mix(cloud_noise(p.xy + slice), cloud_noise(p.xy + slice + vec2f(37.17, 17.83)), f * f * (3.0 - 2.0 * f));
+    let layer = floor(p.z);
+    let f = p.z - layer;
+    let t = noise_at(p.xy + layer * vec2f(37.0, 17.0)).rg;
+    return mix(t.x, t.y, f * f * (3.0 - 2.0 * f));
 }
 
 // Fixed to the ground, for materials and cloud shadows.
@@ -339,7 +355,7 @@ fn cloud_cover(world: vec3f) -> f32 {
     let ground = world.xz - frame.to_sun.xz / max(frame.to_sun.y, 0.05) * world.y;
     let road = ground_enu(ground);
     let p = road / vec2f(150.0, 111.0);
-    let field = cloud_noise(p) * 0.62 + cloud_noise(p * 2.7 + 17.0) * 0.38;
+    let field = dot(noise_octaves(p), vec2f(0.62, 0.38));
     return smoothstep(0.5, 0.58, field) * strength;
 }
 

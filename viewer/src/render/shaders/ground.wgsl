@@ -383,6 +383,15 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
 
+// What `map_ground` comes to well inside the road (`midroad`).
+fn midroad_ground(tile: AerialOut, step: vec4f) -> vec3f {
+    let s = Site(ground_coords(tile.world.xz), step, max(length(step.xy), length(step.zw)));
+    var aggregate = 0.0;
+    if (textured()) { aggregate = grain_at(tile.world, step); }
+    let lit = adapted(asphalt_lit(tarmac_base(tile.world, s, aggregate, false), upward, tile.world, 1.0), 0.75);
+    return finish(mix(lit, air(tile.world), haze(tile.world)));
+}
+
 fn tarmac_base(world: vec3f, s: Site, aggregate: f32, hybrid: bool) -> vec3f {
     var street = vec3f(0.116, 0.106, 0.099);
     if (hybrid) {
