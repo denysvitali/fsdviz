@@ -420,7 +420,8 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
 
     // Uneven plaster, dirt washed down it and splashed up from the street.
     let patches = cloud_noise(vec2f(x * 0.45 + seed * 40.0, h * 0.30)) - 0.5;
-    let runs = (cloud_noise(vec2f(x * 4.3 + seed * 70.0, h * 0.22)) - 0.5) * (1.0 - smoothstep(0.06, 0.20, blur.x));
+    var runs = 0.0;
+    if (blur.x < 0.20) { runs = (cloud_noise(vec2f(x * 4.3 + seed * 70.0, h * 0.22)) - 0.5) * (1.0 - smoothstep(0.06, 0.20, blur.x)); }
     var wall = natural(input.colour) * (1.0 + 0.14 * patches + 0.12 * runs);
     wall *= mix(vec3f(0.78, 0.75, 0.70), vec3f(1.0), smoothstep(0.0, 1.3 + patches, h + 0.5 * runs));
     // Less sky reaches the bottom of a street, the foot of a wall and the eaves.
@@ -507,21 +508,25 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let uncovered = 1.0 - min(abs(s.eye.x) * depth / (2.0 * half_width), 0.8);
     let cover = 2.0 * half_width * (head - foot) / (pitch * storey) * uncovered * 0.75;
     let seen = 1.0 - smoothstep(0.10, 0.40, max(blur.x / pitch, blur.y / storey));
-    let mirror = mirrored(s, above, (vec2f(pick, hash2(bay.x, bay.y, seed + 0.71)) - 0.5) * 0.05 * seen);
     let dark = night();
     let mean = mix(wall, vec3f(0.10), cover) * open;
-    let far_light = mirror.rgb * mirror.a * cover + WARM * 0.09 * cover * dark;
-    if (seen <= 0.0) {
-        lamplight = far_light;
-        return mean;
-    }
-
     // The glass sits back in the wall, so its sides cover part of it.
     let lo = vec2f(-half_width, foot);
     let hi = vec2f(half_width, head);
     let at = p - s.eye * depth;
     let opening = boxed(p, lo, hi, aa) * present;
     let glazed = opening * boxed(at, lo, hi, aa);
+    // The sky costs as much as the rest of the wall, and most of it is plaster.
+    var mirror = vec4f(0.0);
+    if (glazed > 0.0 || seen < 1.0) {
+        mirror = mirrored(s, above, (vec2f(pick, hash2(bay.x, bay.y, seed + 0.71)) - 0.5) * 0.05 * seen);
+    }
+    let far_light = mirror.rgb * mirror.a * cover + WARM * 0.09 * cover * dark;
+    if (seen <= 0.0) {
+        lamplight = far_light;
+        return mean;
+    }
+
     let up = (at.y - foot) / (head - foot);
     let draw = hash2(bay.x, bay.y, seed + 0.43);
     let tone = hash2(bay.x, bay.y, seed + 0.19);
@@ -625,7 +630,6 @@ fn street_shop(input: BuildingOut, stone: vec3f, x: f32, storey: f32, aa: vec2f,
     let hi = vec2f(0.5 * pitch - 0.24, top);
     let lo = vec2f(-hi.x, select(0.45, 0.06, door));
     let seen = 1.0 - smoothstep(0.25, 0.9, max(blur.x, blur.y));
-    let mirror = mirrored(s, input.size.y - h, (vec2f(hash2(bay, 3.0, seed), hash2(bay, 4.0, seed)) - 0.5) * 0.02 * seen);
     let on = step(hash2(unit, 5.0, seed), 0.7);
     let lamp = mix(WARM, vec3f(0.95, 0.88, 0.76), hash2(unit, 7.0, seed)) * on * mix(0.018, 0.42, night());
 
@@ -639,6 +643,10 @@ fn street_shop(input: BuildingOut, stone: vec3f, x: f32, storey: f32, aa: vec2f,
     let at = p - s.eye * 0.22;
     let opening = boxed(p, lo, hi, aa);
     let glazed = opening * boxed(at, lo, hi, aa);
+    var mirror = vec4f(0.0);
+    if (glazed > 0.0 || seen < 1.0) {
+        mirror = mirrored(s, input.size.y - h, (vec2f(hash2(bay, 3.0, seed), hash2(bay, 4.0, seed)) - 0.5) * 0.02 * seen);
+    }
     var bars = 1.0 - boxed(at, lo + 0.06, hi - 0.06, aa);
     bars = max(bars, max(thin(abs(at.x), 0.035, aa.x), thin(abs(at.y - top + 0.5), 0.03, aa.y)));
     // Goods half a metre behind the glass, against a dim back wall.

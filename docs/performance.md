@@ -102,9 +102,9 @@ node scripts/benchmark-compare.mjs --report /tmp/map.json
 node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --phone --scale=0.5 --full 30
 ```
 
-- For one played frame, [`gpu-census.mjs`](../scripts/gpu-census.mjs) lists every shader program in each pass with its draws, vertices, shaded area in screens, samplers and length. Naga drops the names of entry points: the last column shows what the vertex and the fragment stage call.
-- `overdraw` is the area the scene pass shades, in screens. Hidden and discarded pixels don't count. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
-- It takes the view flags of `replay-frames.mjs`. Compare builds at the same second, near and with `--zoom=4`, once the same tiles have loaded. `--json=FILE` saves the numbers.
+- For one played frame, [`gpu-census.mjs`](../scripts/gpu-census.mjs) lists every shader program in each pass with its draws, vertices, shaded area in screens and length, and how many texture reads and `cloud_hash` calls a pixel really makes. Branches it doesn't take don't count. Naga drops the names of entry points: the last column shows what the vertex and the fragment stage call.
+- The first line sums the scene pass per pixel of the screen. `overdraw` is the area it shades, in screens. Hidden and discarded pixels don't count. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
+- It takes the view flags of `replay-frames.mjs`. Compare builds at the same second, near and with `--zoom=4`. Give each time twice and read the second: tiles and models still arrive at the first. `--json=FILE` saves the numbers.
 
 ## Trace a frame
 
@@ -128,7 +128,11 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - During replay a free [decoder](../src/pool.ts) can paint the [next roadside mask](../viewer/src/render/layers/barriers/worker.rs). A seek or map correction drops the pending result with its scan. If all decoders are busy, spread the work across frames locally. If a reply misses its frame, draw from the saved edges immediately.
 - Don't prepare what the map hides (`unseen` in [road.rs](../viewer/src/render/layers/road.rs)).
 - In WebAssembly `f32::min`, `max` and `round` are function calls ([ours](../viewer/src/wasm_math.rs)), and a cast from `f32` to `u8` stays out of vectors. In per-pixel loops compare, add a half, and cast through `u32`.
-- Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive.
+- Create pipelines with their layer, not when something first shows. Compiling a shader blocks the page, and lamps or a bridge can first come up mid-drive. The exception is what only a setting brings, such as the ground and walls of a display mode: `OnceCell`, and `Painter::warm` for the AP pane.
+- wgpu 31 compiles the same shader again for every pipeline, even if only the culling differs (its `StageCompiler` gives each a new module, so the program cache never hits). Don't add variants lightly.
+- The layers are compiled for recorded light or without it (`Shader` in [env_gpu.rs](../viewer/src/render/layers/env_gpu.rs)), so `recorded_light()` costs nothing there and the driver drops the other look. In `model.wgsl` it asks the frame.
+- Ask for the sky (`heavens`), the shadow map or noise only where the result shows: on the glass of a wall, inside a contact shadow, before a pattern has faded.
+- Procedural meshes get a second index list with vertices merged by 5 cm cubes (`coarse` in [traffic_mesh.rs](../viewer/src/render/layers/traffic_mesh.rs)), for the sun pass and for distant people and riders.
 - Every scenery layer parses `scene.wgsl`. Keep model-only functions and entry points in `model.wgsl`. The road painters share one paint module and all layers on the device share mip pipelines.
 - The AP pane must build and draw every pipeline before it reports ready. The controller hands back to stock after a second without a frame, and compiling for the first map tiles took longer. Create it on the layer's first `update`, whatever that shows, and draw it once in `Painter::warm` or `warm_shadow`.
 - In Park, live input still gets every frame. At rest a paused replay presents the nine [studio samples](../viewer/src/render/renderer/studio.rs) at full size and leaves the canvas alone until something changes. Only motion feeds the adaptive resolution budget.
@@ -142,6 +146,8 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 
 ## Tried without a gain
 
+- Leaving out the plain floor under a full map: it is the cheapest shader there is, and keeps the sky, which costs far more, from being drawn there.
+- WGSL `override` constants for the two looks: naga 31 rejects its own output (`opened` in bridges.wgsl). The text of the shader carries them instead.
 - Dropping wgpu's repeated WebGL calls in JavaScript: a third fewer calls, but the bookkeeping made `submit` slower.
 - Searching a lane for its crossing with a station (`crossing` in [world.rs](../viewer/src/analysis/world.rs)): lines in the demo have at most 13 points, and walking along them is faster.
 - Asking for shader errors only once the program links: the first frame came no sooner on SwiftShader.

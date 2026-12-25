@@ -750,7 +750,8 @@ fn vs_footprint(v: VertexIn) -> Footprint {
 fn fs_footprint(in: Footprint) -> @location(0) vec4f {
     let t = textureSample(base_texture, texture_sampler, in.uv.xy);
     var alpha = t.a * in.contact;
-    if (recorded_light() && frame.camera.w > 0.) {
+    // Most of the quad is its clear rim, which needs no shadow map.
+    if (recorded_light() && frame.camera.w > 0. && alpha > 0.001) {
         // The body only keeps the sky off the road. Where the sun gets there
         // too little is missing, in shade almost everything.
         let sun = frame.sun.rgb * (max(frame.to_sun.y, 0.) / PI * sun_shadow(in.world, vec3f(0., 1., 0.)));
