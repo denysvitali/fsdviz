@@ -504,13 +504,20 @@ impl Painter for AerialPainter {
         }
         pass.set_bind_group(1, &self.shared, &[]);
         let own = self.raised.as_ref().filter(|_| self.draws.iter().any(|t| t.squares > 0));
-        // The flat ground covers what it hides of the land sunk below it.
-        for pipeline in own.into_iter().flat_map(|[mesh, lid]| [Some(mesh), Some(lid).filter(|_| self.sunk)]).flatten() {
+        // The flat ground covers what it hides of the land sunk below it. A
+        // leaf of one square has a lid, but nothing on it rises.
+        for (pipeline, least) in own.into_iter().flat_map(|[mesh, lid]| [Some((mesh, 2)), self.sunk.then_some((lid, 1))]).flatten() {
             pass.set_pipeline(pipeline);
-            for (i, t) in self.draws.iter().enumerate().filter(|(_, t)| t.visible && t.squares > 0) {
-                let first = i as u32 * 6 * SQUARES * SQUARES;
-                pass.set_bind_group(2, &t.group, &[]);
-                pass.draw(first..first + 6 * t.squares * t.squares, 0..1);
+            let mut first = 0;
+            // An instance is a leaf. A single square isn't worth culling.
+            let drawn = |t: &GroundTile| t.squares >= least && (t.visible || t.squares == 1);
+            for run in self.draws.chunk_by(|a, b| (a.squares, drawn(a)) == (b.squares, drawn(b)) && a.group == b.group) {
+                let (t, end) = (&run[0], first + run.len() as u32);
+                if drawn(t) {
+                    pass.set_bind_group(2, &t.group, &[]);
+                    pass.draw(0..6 * t.squares * t.squares, first..end);
+                }
+                first = end;
             }
         }
         pass.set_pipeline(self.flat(self.map_only));

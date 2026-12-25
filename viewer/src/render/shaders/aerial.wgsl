@@ -95,10 +95,10 @@ const FLAT: f32 = 0.02;
 // `CELLS`² squares per leaf, six vertices each (aerial_gpu.rs). A leaf uses
 // the first `masked.y`² of them.
 @vertex
-fn vs_raised(@builtin(vertex_index) i: u32) -> RaisedOut {
-    let leaf = leaves[i / (6u * 128u * 128u)];
+fn vs_raised(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> RaisedOut {
+    let leaf = leaves[nth];
     let side = u32(leaf.masked.y);
-    let cell = i / 6u % (128u * 128u);
+    let cell = i / 6u;
     var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
     let square = vec2u(cell % side, cell / side);
     let east = (leaf.north.zw - leaf.north.xy) / f32(side);
@@ -125,10 +125,10 @@ fn vs_raised(@builtin(vertex_index) i: u32) -> RaisedOut {
 // What is left of the flat ground hides the land below it: the same squares
 // without a colour, just under the quads.
 @vertex
-fn vs_lid(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    let leaf = leaves[i / (6u * 128u * 128u)];
+fn vs_lid(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> @builtin(position) vec4f {
+    let leaf = leaves[nth];
     let side = u32(leaf.masked.y);
-    let cell = i / 6u % (128u * 128u);
+    let cell = i / 6u;
     var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
     let square = vec2u(cell % side, cell / side);
     let east = (leaf.north.zw - leaf.north.xy) / f32(side);
