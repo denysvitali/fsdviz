@@ -234,9 +234,9 @@ fn parse_placed<'a>(bytes: &'a [u8], ego: bool, mut rig: Option<&mut super::whee
             }
             let material = prim.material().index().unwrap_or(default_material);
             let mut part = primitive(&prim, world, material, &view_bytes)?;
-            // The generated shells have a second triangle list. External
-            // and older models can always use the regular mesh.
-            if materials[material].role == Role::Shell && world.determinant() > 0. {
+            // Generated shells and clothing can supply a second triangle
+            // list. Mirrored nodes need the winding fixed, so skip it there.
+            if prim.extras().is_some() && world.determinant() > 0. {
                 part.far = (|| {
                     #[derive(serde::Deserialize)]
                     struct Extra {

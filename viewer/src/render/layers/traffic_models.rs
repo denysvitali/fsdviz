@@ -118,7 +118,7 @@ pub fn pedestrian(data: &ModelData) -> (Mesh, Vec3) {
             let vertices = 0..part.vertex_count as usize;
             let (p, n): (Vec<_>, Vec<_>) = vertices.map(|v| (position(v), normal(v))).unzip();
             let indices: Vec<_> = (0..part.index_count as usize).map(|i| index(i) as u32).collect();
-            mesh.add(ink, glam::Mat4::IDENTITY, &p, &n, &indices);
+            mesh.add_lod(ink, glam::Mat4::IDENTITY, &p, &n, &indices, part.far.as_deref());
             continue;
         }
         for t in 0..part.index_count as usize / 3 {

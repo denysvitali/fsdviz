@@ -215,12 +215,16 @@ function glb(name, nodes, skins = {}, traffic = false) {
     // A second triangle list shares the original vertices, UVs and rig.
     // A 24 mm error projects to about a pixel on an 80 px wide car. Our own
     // car only casts its shadow with it, where nothing but the shape counts.
-    if (key === "shell" && !wide && m.indices.length >= 600) {
+    // Pedestrians use the same switch distance. Allow less error to keep
+    // the silhouette of the face and limbs, including in the shadow.
+    const person = name === "pedestrian";
+    if (!wide && (person || (key === "shell" && m.indices.length >= 600))) {
       const [all, positions] = [new Uint32Array(m.indices), new Float32Array(m.positions.flat())];
       const attributes = new Float32Array(m.normals.flatMap((v, i) => [...v, ...m.uvs[i]]));
       const few = 3 * Math.floor(m.indices.length / 12), flags = ["Permissive", "ErrorAbsolute"];
-      const [far] = traffic
-        ? MeshoptSimplifier.simplifyWithAttributes(all, positions, 3, attributes, 5, [0.08, 0.08, 0.08, 0.8, 0.8], null, few, 0.024, flags)
+      const weights = person ? [0.04, 0.04, 0.04, 0, 0] : [0.08, 0.08, 0.08, 0.8, 0.8];
+      const [far] = traffic || person
+        ? MeshoptSimplifier.simplifyWithAttributes(all, positions, 3, attributes, 5, weights, null, few, person ? 0.007 : 0.024, flags)
         : MeshoptSimplifier.simplify(all, positions, 3, few, 0.012, flags);
       if (far.length && far.length < m.indices.length) {
         result.extras = { farIndices: accessor({ bufferView: view(new Uint16Array(far), 34963), componentType: 5123, count: far.length, type: "SCALAR" }) };

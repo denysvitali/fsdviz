@@ -47,6 +47,7 @@ struct Buffers {
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
+    far: Vec<u16>,
 }
 
 impl Buffers {
@@ -70,10 +71,15 @@ impl Buffers {
     }
 
     /// With the coarse mesh, if it saves enough.
-    fn detailed(&self) -> Part<'static> {
-        let mut part = self.part();
+    fn detailed(&self) -> Part<'_> {
+        let mut part: Part<'_> = self.part();
+        if !self.far.is_empty() {
+            part.far = Some(std::borrow::Cow::Borrowed(bytemuck::cast_slice(&self.far)));
+            return part;
+        }
+        if part.index_u32 { return part; }
         let coarse = self.coarse();
-        if !part.index_u32 && 4 * coarse.len() < 3 * self.indices.len() {
+        if !coarse.is_empty() && 4 * coarse.len() < 3 * self.indices.len() {
             part.far = Some(coarse.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect::<Vec<_>>().into());
         }
         part
@@ -123,6 +129,12 @@ impl Mesh {
 
     /// Adds indexed triangles (local positions and normals) moved by `m`.
     pub fn add(&mut self, ink: Ink, m: Mat4, positions: &[Vec3], normals: &[Vec3], indices: &[u32]) {
+        self.add_lod(ink, m, positions, normals, indices, None);
+    }
+
+    /// Keep the distant triangles only if they cover the whole batch.
+    /// The GLB reader has checked their indices against these vertices.
+    pub(super) fn add_lod(&mut self, ink: Ink, m: Mat4, positions: &[Vec3], normals: &[Vec3], indices: &[u32], far: Option<&[u8]>) {
         let uv = (ink != Ink::Paint).then(|| self.uv(ink));
         let b = if uv.is_some() { &mut self.solid } else { &mut self.paint };
         let base = b.positions.len() as u32;
@@ -133,6 +145,11 @@ impl Mesh {
             if let Some(uv) = uv {
                 b.uvs.push(uv);
             }
+        }
+        if let Some(bytes) = far.filter(|_| (base == 0 || !b.far.is_empty()) && b.positions.len() <= usize::from(u16::MAX)) {
+            b.far.extend(bytes.as_chunks::<2>().0.iter().map(|&i| base as u16 + u16::from_le_bytes(i)));
+        } else {
+            b.far.clear();
         }
         b.indices.extend(indices.iter().map(|i| base + i));
     }
@@ -646,6 +663,34 @@ pub fn v3(p: [f64; 3]) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distant_clothing_shares_vertices_and_never_drops_a_garment() {
+        use crate::render::{glb, layers::traffic_models::pedestrian};
+        let bytes = glb::models::generic("pedestrian");
+        let mut data = glb::parse(&bytes, false).unwrap();
+        let (m, _) = pedestrian(&data);
+        for batch in [&m.solid, &m.paint] {
+            let p = batch.detailed();
+            assert_eq!(p.far.as_deref(), Some(bytemuck::cast_slice(batch.far.as_slice())));
+            assert!(2 * batch.far.len() < batch.indices.len());
+            assert!(batch.far.iter().all(|&i| u32::from(i) < p.vertex_count));
+        }
+        // Indices were local to each garment before it joined the palette.
+        let mut start = 0;
+        for part in &mut data.parts {
+            let name = &data.materials[part.material].name;
+            if name == "jacket" { continue; }
+            let end = start + part.vertex_count;
+            assert!(m.solid.far.iter().any(|&i| (start..end).contains(&u32::from(i))), "{name}");
+            if name == "skin" { part.far = None; }
+            start = end;
+        }
+        let (fallback, _) = pedestrian(&data);
+        assert!(fallback.solid.far.is_empty());
+        assert_eq!(fallback.solid.indices, m.solid.indices);
+        assert_eq!(fallback.paint.far, m.paint.far);
+    }
 
     #[test]
     fn a_coarse_mesh_is_simpler_but_keeps_thin_poles() {
