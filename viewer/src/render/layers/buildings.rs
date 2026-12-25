@@ -25,6 +25,7 @@ use crate::render::turn::Job;
 use crate::scenery::{course, nearby::Theme, section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
 use crate::ui::layers::DisplayMode;
 use std::cell::{OnceCell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 const ZOOM: u8 = 14;
@@ -43,6 +44,9 @@ const FRAME_CHUNKS: usize = 24;
 const HYSTERESIS: f64 = 120.0;
 /// Below this registration quality nothing is drawn.
 const MIN_FADE: f32 = 0.02;
+/// Stretches of new road held against the buildings in a frame, and more while
+/// there is time.
+const LOOKS: usize = 2;
 
 /// Total vertices resident for a detail level (28 B each plus indices).
 fn total_vertices(detail: SceneryDetail) -> usize {
@@ -360,6 +364,8 @@ struct Signature {
     acquiring: bool,
     /// `Hillside::steps`.
     hills: u64,
+    /// What a recording has laid of its road.
+    laid: Option<u32>,
 }
 
 #[derive(Default)]
@@ -375,10 +381,12 @@ pub struct RealBuildings {
     traffic: Option<(usize, f64)>,
     /// Replay time the walls eased to.
     eased: Option<f64>,
-    /// Measured road under the outlines: live scans, or the version of a
-    /// recording's road last looked at and where along it.
+    /// Measured road under the outlines: live scans, or the stretches of a
+    /// recording's road looked at, by index, and what they were then.
     open: OpenRoad,
-    laid: Option<(u32, i64)>,
+    laid: BTreeMap<i64, u32>,
+    /// `Driven::version` they were first looked at with.
+    judged: u64,
     /// A recording's whole route on the map.
     overpasses: Overpasses,
     residency: Residency,
@@ -551,6 +559,7 @@ impl SceneLayer for RealBuildings {
             preparing: f.layers.render_mode().uses_map() && r.scenery.snap().preparing(),
             acquiring: f.layers.render_mode().uses_map() && r.scenery.snap().acquiring(),
             hills: r.hillside.steps,
+            laid: r.pavement.as_ref().and_then(Pavement::laid).map(|road| road.course.version),
             hybrid_mix,
             mode,
         };
@@ -567,9 +576,15 @@ impl SceneLayer for RealBuildings {
         let dt = self.eased.map(|t| f.time - t).filter(|dt| (0.0..=2.0).contains(dt));
         let sought = dt.is_none() && self.eased.is_some();
         if sought {
-            self.tiles.iter_mut().for_each(|t| t.fit.restart());
-            self.open.restart();
-            (self.traffic, self.laid) = (None, None);
+            self.traffic = None;
+            // What a laid road says of the houses holds at any time, unless
+            // the map has moved since.
+            if signature.laid.is_none() || self.judged != r.driven.version {
+                self.tiles.iter_mut().for_each(|t| t.fit.restart());
+                self.open.restart();
+                self.laid.clear();
+                self.judged = r.driven.version;
+            }
         }
         self.eased = Some(f.time);
         self.last = Some(signature);
@@ -652,7 +667,6 @@ impl SceneLayer for RealBuildings {
         }
         if !decoded.is_empty() {
             self.open.restart();
-            self.laid = None;
             self.tiles.iter_mut().for_each(|t| t.fit.recount());
         }
         for (id, plan) in decoded {
@@ -765,7 +779,8 @@ impl SceneLayer for RealBuildings {
             r.driven.follow(f.log, solution, &geo, &pose, |p| r.scenery.at_rest(route, p));
             if r.driven.version != before && !f.playing {
                 self.open.restart();
-                self.laid = None;
+                self.laid.clear();
+                self.judged = r.driven.version;
             }
         }
         let onto = |geo: &GeoFrame, id: TileId| {
@@ -797,22 +812,36 @@ impl SceneLayer for RealBuildings {
                 _ => {}
             }
         }
-        let mut look = |certain: bool, open: &dyn Fn([f64; 2]) -> Option<bool>| for t in &mut self.tiles {
+        let at_once = dt.is_none() || self.tiles.iter().any(|t| matches!(t.data, Data::Planned(_)) && t.fit.fresh());
+        let mut look = |place: [f64; 2], seen: bool, certain: bool, open: &dyn Fn([f64; 2]) -> Option<bool>| for t in self.tiles.iter_mut().filter(|t| !seen || t.fit.fresh()) {
             let to_local = rest.map_or(t.to_local, |rest| onto(&rest, t.id));
-            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &to_local) { t.fit.under(plan, to_local, car, certain, open); }
+            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &to_local) { t.fit.under(plan, to_local, place, certain, open); }
         };
-        match r.pavement.as_ref().and_then(Pavement::laid).map(|road| (road, (road.course.version, (pose.meters / 12.) as i64))) {
-            Some((_, of)) if self.laid == Some(of) => {}
-            Some((road, of)) => {
-                look(true, &|[e, n]| {
-                    let (s, c) = pose.heading.sin_cos();
-                    let (e, n) = (e - pose.east, n - pose.north);
-                    let at = [e * s - n * c, -e * c - n * s].map(|v| v as f32);
-                    road.beyond(at).map(|d| d < -0.5)
-                });
-                self.laid = Some(of);
+        match r.pavement.as_ref().and_then(Pavement::laid) {
+            // As it gets laid, in the haze: nobody sees what goes for it. New
+            // tiles and a seek can't wait, or a house would stand in the road
+            // for a moment.
+            Some(road) => {
+                let mut looks = 0;
+                for s in road.course.stretches() {
+                    let seen = self.laid.get(&s.index) == Some(&s.version);
+                    if !seen {
+                        if !at_once && looks >= LOOKS && !r.turn.more(crate::render::now_ms()) {
+                            self.busy = true;
+                            continue;
+                        }
+                        looks += 1;
+                        self.laid.insert(s.index, s.version);
+                    }
+                    look(s.middle, seen, true, &|[e, n]| {
+                        let (s, c) = pose.heading.sin_cos();
+                        let (e, n) = (e - pose.east, n - pose.north);
+                        let at = [e * s - n * c, -e * c - n * s].map(|v| v as f32);
+                        road.beyond(at).map(|d| d < -0.5)
+                    });
+                }
             }
-            None => self.open.each(f.log, f.time, |scan| look(false, &|p| scan.at(p))),
+            None => self.open.each(f.log, f.time, |scan| look(car, false, false, &|p| scan.at(p))),
         }
         // Paused, show the result and not the way there.
         let dt = dt.filter(|_| f.playing || f.live_edge);

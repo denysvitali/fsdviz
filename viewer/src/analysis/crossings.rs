@@ -51,6 +51,11 @@ impl Stripe {
         (x * self.c + z * self.s).abs() < 1.2 && (z * self.c - x * self.s).abs() < self.span / 2. + 1.5
     }
 
+    /// The two ends of its middle line.
+    pub fn ends(&self) -> [[f64; 2]; 2] {
+        [-0.5, 0.5].map(|k| k * self.span).map(|v| [self.x - self.s * v, self.z + self.c * v])
+    }
+
     /// The four corners (u−v−, u−v+, u+v−, u+v+; triangles 0-1-2, 2-1-3).
     pub fn corners(&self) -> [[f64; 2]; 4] {
         let at = |u: f64, v: f64| [self.x + self.c * u - self.s * v, self.z + self.s * u + self.c * v];

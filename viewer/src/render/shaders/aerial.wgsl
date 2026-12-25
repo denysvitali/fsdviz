@@ -610,7 +610,7 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
     let measured = mix(scan.sure, bare * abs(2.0 * road.foot - 1.0), road.known);
     let height = scan.height * mix(1.0, scan.sure, road.known);
     let face = mix(scan.d, d, road.known);
-    return Edge(d, width, mix(kerb, scan.d, sure), mapped.x, ink + 1.0, road.known, measured, height, marked, face, mix(scan.foot, road.foot, road.known), world - d * outward, outward);
+    return Edge(d, width, mix(kerb, scan.d, sure), mapped.x, ink + 0.35, road.known, measured, height, marked, face, mix(scan.foot, road.foot, road.known), world - d * outward, outward);
 }
 
 // Metres past the mapped street, widened to the road edge where that is

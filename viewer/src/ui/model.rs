@@ -136,6 +136,17 @@ impl Default for Drive {
     }
 }
 
+/// What the car is about to do, for the reading that stays on the scene.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Intent {
+    /// Its speed at the end of its plan, km/h, unless it stays about the same.
+    pub next: Option<f64>,
+    pub braking: bool,
+    /// Metres to the bumper of the vehicle it follows, and the seconds it
+    /// takes to get there unless it crawls.
+    pub gap: Option<(f64, Option<f64>)>,
+}
+
 impl Drive {
     /// An empty drive, ready for [`Drive::push`].
     pub fn new() -> Self {
@@ -457,6 +468,24 @@ impl Drive {
         Some(Forecast { path, recorded })
     }
 
+    /// What the car is about to do.
+    pub fn intent_at(&self, t: f64) -> Intent {
+        /// From the rear axle, where positions start, to the front bumper.
+        const NOSE: f64 = 3.8;
+        let l = self.log();
+        let speed = l.speed.sample(t).map_or(0., |&v| f64::from(v));
+        let plan = forecast::current_forecast(&l, t).and_then(|(_, plan)| forecast::samples(plan).pop());
+        let braking = l.brakes.sample(t).copied()
+            .unwrap_or_else(|| l.motion.sample(t).is_some_and(|m| m.longitudinal * (speed.signum() as f32) < -1.));
+        let ahead = l.tracks.sample(t).and_then(|i| l.followed(i).copied());
+        Intent {
+            next: plan.map(|p| p.speed.abs()).filter(|v| (v - speed.abs()).abs() >= 3.),
+            braking: braking && speed.abs() > 1.,
+            gap: ahead.map(|o| (f64::from(o.x) - 0.5 * f64::from(o.length) - NOSE).max(0.))
+                .map(|gap| (gap, (speed > 10.).then(|| gap / (speed / 3.6)))),
+        }
+    }
+
     /// Sorted by id.
     pub fn channels(&self) -> Vec<ChannelInfo> {
         self.log()
@@ -552,7 +581,7 @@ impl Drive {
 mod tests {
     use super::*;
     use crate::analysis::pose::test_stream;
-    use crate::log::model::Track;
+    use crate::log::model::{Forecast, ObjectAlert, Track, FORECAST_POINTS, FORECAST_STRIDE};
 
     fn drive() -> Drive {
         let speed: Vec<_> = (0..50).map(|i| (f64::from(i) / 10.0, 30.0 + i as f32)).collect();
@@ -604,6 +633,34 @@ mod tests {
         let target = d.track(0.4, 14).unwrap();
         assert_eq!(target.status, Some("Control target"));
         assert_eq!(target.warning_duration, None);
+    }
+
+    #[test]
+    fn intent_tells_the_planned_speed_the_gap_and_the_brakes() {
+        let mut log = Log { duration: 3., speed: test_stream(&[(0., 36.), (1., 36.), (2., 0.5)]), ..Log::default() };
+        let mut data = [0; FORECAST_STRIDE * FORECAST_POINTS];
+        for (i, p) in data.chunks_mut(FORECAST_STRIDE).enumerate() { p[3] = 1000 - 10 * i as i16; }
+        log.forecasts = test_stream(&[(0., Forecast { data, duration: 3. })]);
+        log.motion = test_stream(&[(0., Motion::default()), (1., Motion { longitudinal: -1.5, ..Motion::default() }), (2., Motion::default())]);
+        log.brakes = test_stream(&[(2., true)]);
+        let mut car = crate::analysis::velocity::test_track(3, 1, 26.1, 0., 0.);
+        car.length = 4.6;
+        for (t, state) in [(0., 0), (1., 1), (2., 1)] {
+            for (id, x, lead) in [(3, 26.1, state == 1), (4, 16.1, false)] {
+                log.tracks.stage(Track { id, x, alert: ObjectAlert { state: u8::from(lead), ..Default::default() }, ..car }).unwrap();
+            }
+            log.tracks.commit(t, ());
+        }
+        let d = Drive::from_log(log);
+        // 6.1 m/s in the end. Nobody is followed yet.
+        let start = d.intent_at(0.05);
+        assert!((start.next.unwrap() - 21.96).abs() < 0.1 && !start.braking && start.gap.is_none());
+        let later = d.intent_at(1.1);
+        let (gap, seconds) = later.gap.unwrap();
+        assert!(later.next.is_none() && later.braking && (gap - 20.).abs() < 1e-4 && (seconds.unwrap() - 2.).abs() < 1e-4);
+        // It stands: holding the brake is no news.
+        let still = d.intent_at(2.05);
+        assert!(!still.braking && still.gap.is_some_and(|g| g.1.is_none()));
     }
 
     #[test]

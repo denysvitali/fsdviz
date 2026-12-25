@@ -65,10 +65,11 @@ pub fn footprint(size: Vec3, axles: &[f32]) -> (Part<'static>, Vec<u8>) {
         let axle = axles.iter().map(|a| (along - a).abs()).fold(f32::INFINITY, f32::min);
         for col in 0..SHADOW_EDGE {
             let across = (coord(col) * x).abs();
-            let corner = (across - w + 0.44).max(0.).hypot((along.abs() - l + 0.55).max(0.));
-            let chassis = 0.36 * (1. - smoothstep(0., 0.62, corner)) + 0.22 * (1. - smoothstep(0., 1.45, corner));
+            // Dark up to its sills and hardly past them, or it floats.
+            let corner = (across - w + 0.24).max(0.).hypot((along.abs() - l + 0.36).max(0.));
+            let chassis = 0.58 * (1. - smoothstep(0., 0.36, corner)) + 0.16 * (1. - smoothstep(0., 1.15, corner));
             let tyre = (across - w + 0.11).hypot(axle * 0.72);
-            let alpha = chassis + 0.52 * (1. - smoothstep(0.085, 0.34, tyre));
+            let alpha = chassis + 0.26 * (1. - smoothstep(0.085, 0.34, tyre));
             // Pack two falloffs into the same ground draw. Positive Z is
             // behind the vehicle. Leave the shadow in alpha so switching
             // the lamps off doesn't require a new texture or new geometry.

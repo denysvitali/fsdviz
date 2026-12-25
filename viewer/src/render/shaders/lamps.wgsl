@@ -59,13 +59,14 @@ fn cube(i: u32) -> Corner {
     }
 }
 
-// A foreground post should not pass through the car as the camera orbits.
-fn obscures_car(foot: vec3f, height: f32) -> bool {
+// How thick to draw a post: one that comes between the camera and the car
+// thins to nothing on its way there.
+fn clear_of_car(foot: vec3f, height: f32) -> f32 {
     let eye = frame.camera.xyz;
     let ray = vec3f(0., 1., -1.35) - eye;
-    let t = dot(foot.xz - eye.xz, ray.xz) / max(0.01, dot(ray.xz, ray.xz));
+    let t = saturate(dot(foot.xz - eye.xz, ray.xz) / max(0.01, dot(ray.xz, ray.xz)));
     let p = eye + t * ray;
-    return t > 0. && t < 1. && p.y < height + 0.6 && distance(foot.xz, p.xz) < 0.25 + t * 1.1;
+    return smoothstep(0., 0.8, max(distance(foot.xz, p.xz) - 0.25 - t * 1.1, p.y - height - 0.6));
 }
 
 // Local axes: toward the street, up, along it.
@@ -77,17 +78,18 @@ fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
     let away = length(foot - frame.camera.xyz);
     // At least most of a pixel wide, so a distant mast doesn't sparkle.
     let thin = away * 0.0007;
+    let stout = clear_of_car(foot, look.x);
     var p: vec3f;
     if (part == 0u) {
-        let w = max(mix(0.075, 0.045, c.at.y * 0.5 + 0.5), thin);
+        let w = max(mix(0.075, 0.045, c.at.y * 0.5 + 0.5), thin) * stout;
         p = vec3f(c.at.x * w, (c.at.y * 0.5 + 0.5) * look.x, c.at.z * w);
     } else if (part == 1u) {
-        let w = max(0.032, thin);
+        let w = max(0.032, thin) * stout;
         p = vec3f((c.at.x * 0.5 + 0.5) * look.y, look.x + 0.12 * (c.at.x * 0.5 + 0.5) + c.at.y * w, c.at.z * w) * vec3f(1., 1., f32(arm));
     } else if (arm) {
-        p = vec3f(look.y + 0.22, look.x + 0.13, 0.) + c.at * max(vec3f(0.33, 0.045, 0.13), vec3f(thin));
+        p = vec3f(look.y + 0.22, look.x + 0.13, 0.) + c.at * max(vec3f(0.33, 0.045, 0.13), vec3f(thin)) * stout;
     } else {
-        p = vec3f(0., look.x + 0.10, 0.) + c.at * max(vec3f(0.17, 0.20, 0.17), vec3f(thin));
+        p = vec3f(0., look.x + 0.10, 0.) + c.at * max(vec3f(0.17, 0.20, 0.17), vec3f(thin)) * stout;
     }
     // Sink out of sight before the map's edge.
     p.y *= standing(foot.xz) * step(0.01, look.w) * lamps.look.x * (1. - smoothstep(215., 245., length(foot.xz)));
@@ -103,11 +105,7 @@ fn mast(i: u32, at: vec4f, look: vec4f) -> Mast {
 
 @vertex
 fn vs_mast(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) look: vec4f) -> Mast {
-    var pole = mast(i, at, look);
-    if (obscures_car((lamps.place * vec4f(at.xy, 0., 1.)).xyz, look.x)) {
-        pole.clip = vec4f(2., 2., 2., 1.);
-    }
-    return pole;
+    return mast(i, at, look);
 }
 
 @vertex
@@ -140,7 +138,7 @@ fn vs_halo(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
     // The shade hides most of the lens from above.
     let seen = mix(1., 0.55, smoothstep(0.1, 0.9, toward.y));
     let foot = (lamps.place * vec4f(at.xy, 0., 1.)).xyz;
-    let far = select(standing(foot.xz), 0., obscures_car(foot, look.x)) * step(0.01, look.w) * (1. - smoothstep(190., 235., length(centre.xz)));
+    let far = standing(foot.xz) * clear_of_car(foot, look.x) * step(0.01, look.w) * (1. - smoothstep(190., 235., length(centre.xz)));
     return Halo(frame.view_proj * vec4f(p, 1.), uv, street_colour(look.z) * (seen * far * lamps.look.y * (1. - 0.6 * haze(centre))));
 }
 

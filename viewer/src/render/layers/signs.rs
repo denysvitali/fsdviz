@@ -9,14 +9,16 @@
 use super::lettering::{F, NUMERALS, P, S};
 use super::traffic_mesh::{hex, Mesh};
 use crate::analysis::signs::{road_symbols, speed_face, FaceShape, Symbol, ARROW_SIZE};
+use crate::render::uniforms::Instance;
 use crate::log::model::Landmark;
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::{FRAC_PI_4, PI};
 
-/// The steel pole (unit height) of a sign.
+/// The steel pole (unit height) of a sign, stout enough to hold a pixel from
+/// afar.
 pub fn pole() -> Mesh {
     let mut m = Mesh::new();
-    m.cylinder(Mat4::IDENTITY, [0.04, 0.05], 1.0, 12, hex(0x91989f), true);
+    m.cylinder(Mat4::IDENTITY, [0.052, 0.06], 1.0, 12, hex(0x91989f), true);
     m
 }
 
@@ -44,16 +46,16 @@ pub fn face_outline(shape: FaceShape) -> Vec<Vec2> {
     }
 }
 
-/// Instance transforms per part for a set of symbols.
+/// Instances per part for a set of symbols.
 #[derive(Default)]
 pub struct SignParts {
-    pub poles: Vec<Mat4>,
-    pub backs: Vec<(FaceShape, Mat4)>,
-    /// Speed faces: outline, fs_sign design, digits, transform.
-    pub faces: Vec<(FaceShape, u8, u32, Mat4)>,
-    /// Plates and markings: class, transform.
-    pub plates: Vec<(u8, Mat4)>,
-    pub markings: Vec<(u8, Mat4)>,
+    pub poles: Vec<Instance>,
+    pub backs: Vec<(FaceShape, Instance)>,
+    /// Speed faces: outline, and the fs_sign design and digits in it.
+    pub faces: Vec<(FaceShape, Instance)>,
+    /// Plates and markings by class.
+    pub plates: Vec<(u8, Instance)>,
+    pub markings: Vec<(u8, Instance)>,
 }
 
 fn v(p: [f64; 3]) -> Vec3 {
@@ -64,8 +66,13 @@ impl SignParts {
     /// The reported centres of two opposing lane markings can coincide.
     /// Defer to visible paint and skip overlapping illustrative shapes
     /// in Realism. Keep separated markings and raw observations intact.
-    pub fn collect(&mut self, items: &[Landmark], signals_only: bool, mut painted: impl FnMut(&Symbol) -> bool) {
-        let symbols = road_symbols(items);
+    pub fn collect(&mut self, items: &[(Landmark, f32)], signals_only: bool, mut painted: impl FnMut(&Symbol) -> bool) {
+        let symbols = road_symbols(&items.iter().map(|i| i.0).collect::<Vec<_>>());
+        // Two reports of one marking became one symbol between them.
+        let shows = |s: &Symbol| {
+            let off = |i: &Landmark| (f64::from(i.x) - s.x).hypot(f64::from(i.y) - s.y);
+            items.iter().filter(|(i, _)| i.kind == s.kind).min_by(|a, b| off(&a.0).total_cmp(&off(&b.0))).map_or(1., |i| i.1)
+        };
         for a in &symbols {
             if !signals_only && a.marking() {
                 let conflict = symbols.iter().any(|b| {
@@ -80,25 +87,29 @@ impl SignParts {
                 });
                 if conflict || painted(a) { continue; }
             }
-            self.add(a);
+            self.add(a, shows(a));
         }
     }
 
-    pub fn add(&mut self, s: &Symbol) {
+    pub fn add(&mut self, s: &Symbol, shows: f32) {
+        let part = |m: Mat4| Instance::new(m).faded(shows);
         let yaw = Mat4::from_rotation_y(s.yaw as f32);
         let at = Mat4::from_translation(v(s.position())) * yaw;
         if s.marking() {
-            self.markings.push((s.kind, at));
+            self.markings.push((s.kind, part(at)));
             return;
         }
         let Some(p) = s.sign_parts() else { return };
-        self.poles.push(Mat4::from_translation(v(p.pole)) * yaw * Mat4::from_scale(Vec3::new(1.0, p.height as f32, 1.0)));
+        self.poles.push(part(Mat4::from_translation(v(p.pole)) * yaw * Mat4::from_scale(Vec3::new(1.0, p.height as f32, 1.0))));
         match speed_face(s.kind) {
             Some(face) => {
-                self.faces.push((face.shape, face.style, s.digits(), at));
-                self.backs.push((face.shape, Mat4::from_translation(v(p.back)) * yaw));
+                let mut sign = part(at);
+                sign.lamps = sign_digits(s.digits());
+                sign.tint[0] = f32::from(face.style);
+                self.faces.push((face.shape, sign));
+                self.backs.push((face.shape, part(Mat4::from_translation(v(p.back)) * yaw)));
             }
-            None => self.plates.push((s.kind, at)),
+            None => self.plates.push((s.kind, part(at))),
         }
     }
 }
@@ -153,7 +164,7 @@ mod gpu {
     use crate::analysis::landmark_hold::Held;
     use crate::analysis::markings::Paint;
     use crate::analysis::road_paint::at_time;
-    use crate::analysis::signs::{is_marking, is_plate, BICYCLE, SIGN_RADIUS};
+    use crate::analysis::signs::{is_marking, is_plate, BICYCLE, CROSSWALK, DEFAULT_SIGN_HEIGHT, SIGN_RADIUS};
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::glb::Part;
     use crate::render::layers::markings::{marking, marking_classes, INK};
@@ -164,7 +175,7 @@ mod gpu {
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::{GpuModel, Uploader};
     use crate::render::renderer::{ModelId, Renderer};
-    use crate::render::uniforms::Instance;
+    use crate::render::sight;
 
     const SHAPES: [FaceShape; 3] = [FaceShape::Disc, FaceShape::Square, FaceShape::Diamond];
 
@@ -207,16 +218,24 @@ mod gpu {
         }
     }
 
+    /// How solid a replay draws a sign with its pole. Paint hides nothing.
+    fn clearance(i: &Landmark, eye: Vec3, body_z: f32) -> f32 {
+        if is_marking(i.kind) { return 1.; }
+        let foot = Vec3::new(-i.y, 0., -i.x);
+        let top = i.height.max(DEFAULT_SIGN_HEIGHT as f32) + SIGN_RADIUS as f32;
+        sight::rod(eye, body_z, [foot, foot + Vec3::Y * top], 0.3)
+    }
+
     /// Paint as bright as the lines, which glow a little to stay legible
     /// (paint.wgsl).
     fn glow(color: u32) -> [f32; 4] {
         (linear(color) * 2.1).extend(1.).to_array()
     }
 
-    /// Instances for every model in `ids` from (key, transform) pairs.
-    fn by_key<K: PartialEq + Copy>(r: &mut Renderer, ids: &[(K, ModelId)], parts: &[(K, Mat4)]) {
+    /// Sets every model in `ids` to the instances with its key.
+    fn by_key<K: PartialEq + Copy>(r: &mut Renderer, ids: &[(K, ModelId)], parts: &[(K, Instance)]) {
         for &(key, id) in ids {
-            let mine: Vec<Instance> = parts.iter().filter(|p| p.0 == key).map(|p| Instance::new(p.1)).collect();
+            let mine: Vec<Instance> = parts.iter().filter(|p| p.0 == key).map(|p| p.1).collect();
             set_instances(r, id, &mine);
         }
     }
@@ -246,35 +265,34 @@ mod gpu {
                 // last report; Signals only shows the latest packet.
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let now = f.pose.as_ref().filter(|_| !signals_only);
-                let items = self.held.at(&f.log.landmarks, f.poses, f.time, now);
+                let mut items = self.held.at(&f.log.landmarks, f.poses, f.time, now);
+                let eye = r.camera.eye();
+                for (item, shows) in &mut items {
+                    *shows = if f.live_edge { 1. } else if signals_only { *shows } else { *shows * clearance(item, eye, f.body_z) };
+                }
                 let mut paint = self.parking.borrow_mut();
                 paint.arrows.clear();
                 parts.collect(&items, signals_only, |s| paint.shows(s));
             } else {
                 self.parking.borrow_mut().arrows.clear();
             }
-            let poles: Vec<Instance> = parts.poles.iter().map(|&m| Instance::new(m)).collect();
-            set_instances(r, models.pole, &poles);
+            set_instances(r, models.pole, &parts.poles);
             by_key(r, &models.backs, &parts.backs);
             by_key(r, &models.plates, &parts.plates);
+            by_key(r, &models.faces, &parts.faces);
             // The map's ground would cover them. A photo has its own.
-            let lift = Mat4::from_translation(Vec3::Y * if r.display_mode.uses_map() { 0.025 } else { 0. });
-            for (_, at) in &mut parts.markings { *at = lift * *at; }
-            let yellow = at_time(&f.log.route, f.time).yellow_cycle_lanes;
-            for &(kind, id) in &models.markings {
-                let tint = if yellow && kind == BICYCLE { glow(Paint::Yellow.hex()) } else { [0.; 4] };
-                let mine: Vec<Instance> = parts.markings.iter().filter(|p| p.0 == kind).map(|p| Instance { tint, ..Instance::new(p.1) }).collect();
-                set_instances(r, id, &mine);
+            let lift = if r.display_mode.uses_map() { 0.025 } else { 0. };
+            let rules = at_time(&f.log.route, f.time);
+            for (kind, paint) in &mut parts.markings {
+                paint.model[3][1] += lift;
+                let [red, green, blue, _] = glow(match *kind {
+                    BICYCLE if rules.yellow_cycle_lanes => Paint::Yellow.hex(),
+                    CROSSWALK if rules.yellow_crossings => Paint::CrossingYellow.hex(),
+                    _ => INK,
+                });
+                paint.tint = [red, green, blue, if paint.fading() { paint.tint[3] } else { 1. }];
             }
-            for &(shape, id) in &models.faces {
-                let faces: Vec<_> = parts.faces.iter().filter(|f| f.0 == shape).map(|&(_, style, limit, at)| {
-                    let mut sign = Instance::new(at);
-                    sign.lamps = sign_digits(limit);
-                    sign.tint[0] = f32::from(style);
-                    sign
-                }).collect();
-                set_instances(r, id, &faces);
-            }
+            by_key(r, &models.markings, &parts.markings);
         }
     }
 }
@@ -318,7 +336,7 @@ mod tests {
             arrow(-5.8, -0.3, -178.), arrow(-4.7, -0.6, -1.),
             arrow(10.5, 1.5, 177.), arrow(10.2, -1.8, -1.),
             Landmark { kind: SPEED_SIGN, value: 30, height: 2., ..arrow(-4.6, -0.2, 0.) },
-        ];
+        ].map(|item| (item, 1.));
         for signals_only in [false, true] {
             let mut parts = SignParts::default();
             parts.collect(&items, signals_only, |_| false);
@@ -334,14 +352,15 @@ mod tests {
     #[test]
     fn places_speed_faces_plates_and_markings() {
         let mut parts = SignParts::default();
-        parts.add(&Symbol { kind: SPEED_SIGN, value: 50, x: 20.0, y: -4.0, height: 2.2, yaw: 0.0 });
-        parts.add(&Symbol { kind: 87, value: 35, x: 20.0, y: -4.0, height: 2.2, yaw: 0.0 });
-        parts.add(&Symbol { kind: 1, value: 0, x: 12.0, y: -3.0, height: 2.0, yaw: 0.0 });
-        parts.add(&Symbol { kind: 49, value: 0, x: 8.0, y: 0.0, height: 0.0, yaw: 0.0 });
+        parts.add(&Symbol { kind: SPEED_SIGN, value: 50, x: 20.0, y: -4.0, height: 2.2, yaw: 0.0 }, 0.5);
+        parts.add(&Symbol { kind: 87, value: 35, x: 20.0, y: -4.0, height: 2.2, yaw: 0.0 }, 1.);
+        parts.add(&Symbol { kind: 1, value: 0, x: 12.0, y: -3.0, height: 2.0, yaw: 0.0 }, 1.);
+        parts.add(&Symbol { kind: 49, value: 0, x: 8.0, y: 0.0, height: 0.0, yaw: 0.0 }, 1.);
         assert_eq!((parts.faces.len(), parts.backs.len(), parts.poles.len(), parts.plates.len(), parts.markings.len()), (2, 2, 3, 1, 1));
-        assert_eq!((parts.faces[1].0, parts.faces[1].1), (FaceShape::Diamond, 8));
-        let face = parts.faces[0].3.transform_point3(Vec3::ZERO);
-        assert!((face - Vec3::new(4.0, 2.2, -20.0)).length() < 1e-5);
+        assert_eq!((parts.faces[1].0, parts.faces[1].1.tint[0], parts.faces[1].1.lamps), (FaceShape::Diamond, 8., sign_digits(35)));
+        assert!((parts.faces[0].1.position() - Vec3::new(4.0, 2.2, -20.0)).length() < 1e-5);
+        // All of a sign fades together.
+        assert!([parts.faces[0].1, parts.backs[0].1, parts.poles[0]].iter().all(|i| i.tint[3] == 0.5) && !parts.poles[1].fading());
     }
 
     #[test]

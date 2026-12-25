@@ -151,8 +151,9 @@ impl FrameUniform {
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Instance {
     pub model: [[f32; 4]; 4],
-    /// Linear paint, zero alpha to use the material. Live roadside
-    /// strips use fractional alpha while changing scans.
+    /// Linear paint, zero alpha to use the material. A fraction is an
+    /// opacity: live roadside strips change scans with it, and a replay
+    /// fades models in and out ([`Instance::faded`]).
     pub tint: [f32; 4],
     /// Unorm8x4. Vehicles use left, right, running and rear lights.
     /// The ego car sets [`Instance::BRAKE`] and [`Instance::REVERSE`] bits.
@@ -212,6 +213,17 @@ impl Instance {
     pub fn with_tint(mut self, hex: u32) -> Instance {
         self.tint = v4(linear(hex), 1.0);
         self
+    }
+
+    /// The copy at this opacity. Opaque materials blend it as one
+    /// silhouette, and its shadow sinks into the ground with it.
+    pub fn faded(mut self, opacity: f32) -> Instance {
+        if opacity < 1. { self.tint[3] = opacity.max(1e-3); }
+        self
+    }
+
+    pub fn fading(&self) -> bool {
+        self.tint[3] > 0. && self.tint[3] < 1.
     }
 
     /// Where the model's origin lands (for sorting transparent draws).

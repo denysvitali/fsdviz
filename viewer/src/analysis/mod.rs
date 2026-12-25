@@ -7,6 +7,7 @@ pub mod journey;
 pub mod forecast;
 pub mod velocity;
 pub mod manoeuvre;
+pub mod ride;
 pub mod heading;
 pub mod track_motion;
 mod settle;

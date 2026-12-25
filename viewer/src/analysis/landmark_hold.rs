@@ -12,6 +12,7 @@
 use super::pose::{pose_after, pose_at, relative, with_poses, PoseSample, Poses, Relative};
 use super::route::{route_index, Pose};
 use super::signs::{is_arrow, is_marking};
+use super::terrain::smoothstep;
 use crate::log::model::{Landmark, Lists};
 use glam::Vec4;
 
@@ -42,6 +43,11 @@ const ID_GAP: f64 = 1.0;
 /// longest-lived ID lasted 24 s.
 pub(crate) const VOTES: f64 = 12.0;
 
+/// Seconds in which an object shows once it is reported, and the metres
+/// before [`BEHIND`] over which it goes again.
+const APPEAR: f64 = 0.6;
+const LEAVE: f64 = 6.;
+
 /// The history interval `t` is in.
 fn slot_at(t: f64) -> i64 {
     (t * STEP.recip()) as i64
@@ -53,6 +59,8 @@ struct Seen {
     /// As reported, and the car then.
     report: (Landmark, PoseSample),
     previous: [f32; 2],
+    /// Its oldest report so far. The walk goes backwards.
+    first: f64,
     latest: f64,
     confirmed: bool,
     fresh: bool,
@@ -77,7 +85,8 @@ struct Report<'a> {
 
 impl Seen {
     fn new(item: Landmark, report: (Landmark, PoseSample), fresh: bool) -> Self {
-        Self { item, report, previous: [item.x, item.y], latest: report.1.time, confirmed: false, fresh }
+        let latest = report.1.time;
+        Self { item, report, previous: [item.x, item.y], first: latest, latest, confirmed: false, fresh }
     }
 
     /// Metres squared to a report of this object, `None` for another one's.
@@ -133,6 +142,7 @@ impl Found {
     fn follow(&mut self, b: usize, p: &Report, t: f64) {
         let s = &mut self.seen[b];
         s.previous = [p.x, p.y];
+        s.first = t;
         // Two consecutive packets can straddle an interval edge.
         // Preserve the minimum time between confirming sightings.
         s.confirmed |= s.latest - t >= STEP && (s.item.kind == p.item.kind || is_arrow(p.item.kind));
@@ -249,12 +259,14 @@ fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
 /// object wins (reports sharpen as the car approaches), except for the
 /// class of upright objects ([`settle_classes`]). Without a pose
 /// only the latest packet is returned.
+///
+/// With each comes how much of it shows, 0 to 1. One that is new fades in,
+/// unless it was there from the first report on or since a gap.
 pub struct Held {
     keep: fn(u8) -> bool,
     /// The packets and poses that `found` came from.
     key: Option<Key>,
-    /// Reports with the car at the time, None for the latest packet's.
-    found: Vec<(Landmark, Option<PoseSample>)>,
+    found: Vec<Pinned>,
 }
 
 /// Times instead of indices: those change their meaning in a live window.
@@ -267,23 +279,32 @@ struct Key {
     poses: usize,
 }
 
+struct Pinned {
+    /// As reported.
+    item: Landmark,
+    /// The car at the time, None for the latest packet's.
+    from: Option<PoseSample>,
+    /// When it turned up, if it did.
+    since: f64,
+}
+
 impl Held {
     pub fn new(keep: fn(u8) -> bool) -> Self {
         Self { keep, key: None, found: vec![] }
     }
 
     /// Everything on the ground at `time`, in the car frame of `now`.
-    pub fn at(&mut self, stream: &Lists<Landmark>, poses: Poses, time: f64, now: Option<&PoseSample>) -> Vec<Landmark> {
+    pub fn at(&mut self, stream: &Lists<Landmark>, poses: Poses, time: f64, now: Option<&PoseSample>) -> Vec<(Landmark, f32)> {
         with_poses!(poses, p => self.along(stream, p, time, now))
     }
 
-    fn along<P: Pose>(&mut self, stream: &Lists<Landmark>, route: &[P], time: f64, now: Option<&PoseSample>) -> Vec<Landmark> {
+    fn along<P: Pose>(&mut self, stream: &Lists<Landmark>, route: &[P], time: f64, now: Option<&PoseSample>) -> Vec<(Landmark, f32)> {
         let Some(latest) = stream.sample(time) else { return vec![] };
         let t = stream.time(latest);
         // Later poses would refine the car's place at this packet and make
         // the result depend on when it was first asked for.
         let (Some(now), Some(ni), Some(i)) = (now, route_index(route, time), route_index(route, t)) else {
-            return stream.items(latest).iter().filter(|it| (self.keep)(it.kind)).copied().collect();
+            return stream.items(latest).iter().filter(|it| (self.keep)(it.kind)).map(|&it| (it, 1.)).collect();
         };
         let key = Key { first: stream.time(0), latest: t, packets: stream.len(), pose: route[0].time(), poses: i };
         if self.key != Some(key) {
@@ -291,24 +312,32 @@ impl Held {
             self.found = find(stream, latest, &route[..=i], self.keep);
         }
         let cut = route[i + 1..=ni].iter().any(|p| p.gap());
-        self.found.iter().filter_map(|(it, from)| {
-            let Some(from) = from else { return Some(*it) };
-            if cut { return None; }
-            let r = relative(Some(from), Some(now));
-            Some(project(it, &r, r.s.atan2(r.c))).filter(|p| f64::from(p.x) > -BEHIND)
+        self.found.iter().filter_map(|f| {
+            let item = match &f.from {
+                None => f.item,
+                Some(_) if cut => return None,
+                Some(from) => {
+                    let r = relative(Some(from), Some(now));
+                    Some(project(&f.item, &r, r.s.atan2(r.c))).filter(|p| f64::from(p.x) > -BEHIND)?
+                }
+            };
+            let left = (BEHIND + f64::from(item.x)) / LEAVE;
+            Some((item, smoothstep(((time - f.since) / APPEAR).min(left), 0., 1.) as f32))
         }).collect()
     }
 }
 
 /// `route` ends at the latest packet.
-fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(u8) -> bool) -> Vec<(Landmark, Option<PoseSample>)> {
+fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(u8) -> bool) -> Vec<Pinned> {
     let time = stream.time(latest);
     let mut latest_items: Vec<Landmark> = stream.items(latest).iter().filter(|it| keep(it.kind)).copied().collect();
     // For a moment a packet lists paint both where it was thought to be and
     // where it is, further on.
     let all = latest_items.clone();
     latest_items.retain(|s| !is_marking(s.kind) || !all.iter().any(|o| o.x > s.x && same_paint(s, [s.x, s.y], o.kind, [o.x, o.y])));
-    let Some(now) = pose_at(route, time) else { return latest_items.into_iter().map(|it| (it, None)).collect() };
+    let Some(now) = pose_at(route, time) else {
+        return latest_items.into_iter().map(|item| Pinned { item, from: None, since: f64::NEG_INFINITY }).collect();
+    };
     let mut found = Found::default();
     for it in latest_items { found.push(Seen::new(it, (it, PoseSample { time, ..now }), true)); }
     // Anchor history samples to the recording clock. Counting back from
@@ -362,16 +391,22 @@ fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(
             }
         }
     }
+    // What was there from the start, or since a gap, never turned up.
+    while k > 0 && !route[k].gap() && route[k].time() >= time - HOLD { k -= 1; }
+    let start = stream.time(0).max(route[k].time()) + 2. * STEP;
     let mut seen = found.seen;
     settle_classes(stream, latest, &mut seen);
-    seen.into_iter().filter(|s| s.fresh || s.confirmed)
-        .map(|s| (Landmark { kind: s.item.kind, ..s.report.0 }, (!s.fresh).then_some(s.report.1))).collect()
+    seen.into_iter().filter(|s| s.fresh || s.confirmed).map(|s| Pinned {
+        item: Landmark { kind: s.item.kind, ..s.report.0 },
+        from: (!s.fresh).then_some(s.report.1),
+        since: if s.first <= start { f64::NEG_INFINITY } else { s.first },
+    }).collect()
 }
 
-/// [`Held::at`] without a memory.
+/// The objects of [`Held::at`] without a memory.
 #[cfg(test)]
 pub fn held(stream: &Lists<Landmark>, poses: Poses, time: f64, now: Option<&PoseSample>, keep: fn(u8) -> bool) -> Vec<Landmark> {
-    Held::new(keep).at(stream, poses, time, now)
+    Held::new(keep).at(stream, poses, time, now).into_iter().map(|s| s.0).collect()
 }
 
 #[cfg(test)]
@@ -403,7 +438,7 @@ mod tests {
     }
 
     fn held(stream: &Lists<Landmark>, route: &[PoseSample], t: f64, now: Option<&PoseSample>, keep: fn(u8) -> bool) -> Vec<Landmark> {
-        Held::new(keep).along(stream, route, t, now)
+        Held::new(keep).along(stream, route, t, now).into_iter().map(|s| s.0).collect()
     }
 
     fn at(stream: &Lists<Landmark>, route: &[PoseSample], t: f64) -> Vec<Landmark> {
@@ -414,11 +449,11 @@ mod tests {
     fn playing_shows_what_a_seek_does() {
         for gap in [None, Some(4.)] {
             let (stream, route) = drive(gap);
-            let mut playing = Held::new(|k| k == 34);
+            let (mut playing, fresh) = (Held::new(|k| k == 34), || Held::new(|k| k == 34));
             for k in 0..540 {
                 let t = f64::from(k) / 60.;
                 let now = pose_at(&route, t);
-                assert_eq!(playing.along(&stream, &route, t, now.as_ref()), at(&stream, &route, t), "{t}");
+                assert_eq!(playing.along(&stream, &route, t, now.as_ref()), fresh().along(&stream, &route, t, now.as_ref()), "{t}");
             }
         }
     }
@@ -433,6 +468,34 @@ mod tests {
         assert!((got[0].x - 10.0).abs() < 0.3 && (got[0].y - 1.0).abs() < 0.1, "{got:?}");
         // Passed and more than 30 m behind: gone.
         assert!(at(&stream, &route, 7.0).is_empty());
+    }
+
+    #[test]
+    fn a_new_cone_fades_in_and_one_far_behind_out() {
+        let mut stream = Lists::default();
+        let mut route = vec![];
+        // Two cones, the second one first reported after 2 s.
+        for k in 0..450 {
+            let (t, travelled) = (f64::from(k) * 0.02, 0.2 * k as f32);
+            route.push(test_pose(t, 0.0, f64::from(travelled), std::f64::consts::FRAC_PI_2, false));
+            for (from, at) in [(0., 30.), (2., 45.)] {
+                if t >= from && at - travelled > 5. { stream.stage(cone(at - travelled, 1.)).unwrap(); }
+            }
+            stream.commit(t, ());
+        }
+        // From the nearest on.
+        let shown = |t: f64| {
+            let mut all = Held::new(|k| k == 34).along(&stream, &route, t, pose_at(&route, t).as_ref());
+            all.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+            all.iter().map(|s| (100. * s.1).round()).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(0.), [100.]);
+        assert_eq!(shown(1.9), [100.]);
+        let rise: Vec<_> = (0..36).map(|i| shown(2.02 + f64::from(i) * 0.02)[1]).collect();
+        assert!(rise[0] < 2. && rise.is_sorted() && rise[35] == 100. && rise.windows(2).all(|w| w[1] - w[0] < 8.), "{rise:?}");
+        assert_eq!(shown(5.3), [100.; 2]);
+        // 27 m behind: half gone.
+        assert_eq!(shown(5.7), [50., 100.]);
     }
 
     #[test]

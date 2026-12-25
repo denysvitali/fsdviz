@@ -25,8 +25,8 @@ const WIDEST: f64 = 16.0;
 const BESIDE: f64 = 2.5;
 /// A line this far out has one lane before it.
 const LANE: f64 = 4.2;
-/// Road past the middle of a line.
-const INK: f64 = 0.5;
+/// Road past the middle of a line, no less than `course` keeps there.
+const INK: f64 = 0.75;
 /// Where the car cannot drive in channel 107.
 const OFF: u8 = 120;
 /// Vehicles are looked at from this far before a band until it is judged,

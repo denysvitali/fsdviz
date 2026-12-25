@@ -7,8 +7,9 @@
 use super::live::{Clock, Window};
 use super::layers::{DisplayMode, Layers};
 use super::scene::{Frame, Scene};
+use crate::analysis::ride::driving;
 use crate::log::model::Log;
-use crate::render::{camera::View, quality::{LiveBudget, LiveLighting}, touch::ParkSettle, x11};
+use crate::render::{camera::View, quality::{LiveBudget, LiveLighting}, touch::Settle, x11};
 use crate::scenery::{wire, Fetched, Google, TileKey};
 use std::{
     io::{self, Read, Write},
@@ -262,7 +263,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
     let start = Instant::now();
     let now_ms = || start.elapsed().as_secs_f64() * 1000.;
     let mut preflight = false;
-    let mut settle = ParkSettle::default();
+    let mut settle = Settle::default();
     let (mut collapse, mut collapsed) = (Collapse::default(), false);
     let mut preflight_since = None;
     let mut startup = true;
@@ -290,7 +291,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
             clock.set_parked(parked);
             if batch.held {
                 settle.hold();
-            } else if !parked || batch.reset || batch.preflight {
+            } else if batch.reset || batch.preflight {
                 settle.cancel();
             } else {
                 settle.release(now_ms());
@@ -348,7 +349,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Googl
         let detail = clock.budget.detail();
         scene.set_live_detail(detail);
         scene.set_collapse(collapse.step(collapsed, ms));
-        scene.settle_park(&mut settle, ms);
+        scene.settle(&mut settle, ms, driving(&live.drive.log(), time));
         let frame = Frame { layers, ..Frame::live(&live.drive, time) };
         if scene.draw(&frame, &live.drive, ms) {
             // Measure through EGL presentation, excluding packet cadence,

@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { constants, crc32, zstdCompressSync } from "node:zlib";
 import { tmServer } from "./tm-server.mjs";
 
-const { PI, abs, atan2, cos, exp, floor, hypot, max, min, round, sin, sqrt } = Math;
+const { PI, abs, atan, atan2, cos, exp, floor, hypot, max, min, round, sin, sqrt } = Math;
 /** Street line, lat/lon degrees. © OpenStreetMap contributors (ODbL). */
 const STREETS = [
   [47.36607, 8.533636], [47.366211, 8.534031], [47.366422, 8.53462], [47.366701, 8.535413], [47.366984, 8.536279],
@@ -17,25 +17,39 @@ const STREETS = [
   [47.366754, 8.544578], [47.366539, 8.544774], [47.366327, 8.544933], [47.366085, 8.545137], [47.365156, 8.545682],
   [47.364424, 8.546094], [47.363818, 8.546451], [47.362475, 8.547253],
 ];
-/** The mocked map: where each street starts in STREETS, RoadClass and lanes. */
+/** The mocked map: where each street starts in STREETS, RoadClass, lanes and limit. */
 const ROADS = [
-  { from: 0, class: 6, lanes: 1 }, // Dreikönigstrasse
-  { from: 8, class: 3, lanes: 2 }, // Talstrasse
-  { from: 18, class: 2, lanes: 2, bridge: true }, // Quaibrücke
-  { from: 22, class: 2, lanes: 2 }, // Bellevue
-  { from: 25, class: 2, lanes: 2 }, // Utoquai
+  { from: 0, class: 6, lanes: 1, limit: 50 }, // Dreikönigstrasse
+  { from: 2, class: 6, lanes: 1, limit: 30 }, // … and its 30 zone
+  { from: 6, class: 6, lanes: 1, limit: 50 },
+  { from: 8, class: 3, lanes: 1, limit: 50 }, // Talstrasse
+  { from: 18, class: 2, lanes: 2, limit: 50, bridge: true }, // Quaibrücke
+  { from: 22, class: 2, lanes: 2, limit: 50 }, // Bellevue
+  { from: 25, class: 2, lanes: 2, limit: 50 }, // Utoquai
 ];
 const START = Date.UTC(2026, 5, 15, 8, 30); // 10:30 in Zurich
 const RADIUS = 6_371_000, RAD = PI / 180, LANE = 3.3;
 const HZ = 20;
 
+/** A number for `x` in a table of [x, number], linear in between. */
+const between = (table, x) => {
+  const i = table.findIndex(([from]) => from > x);
+  if (i < 1) return table.at(i)[1];
+  const [[a, p], [b, q]] = [table[i - 1], table[i]];
+  return p + ((q - p) * (x - a)) / (b - a);
+};
+/** Always the same throw of dice for `i`, −1 to 1. */
+const dice = (i) => { const v = sin(i * 127.1 + 11.7) * 43758.5453; return 2 * (v - floor(v)) - 1; };
+
 // ── Route: one point per metre in east/north metres, corners rounded. ──
+/** Metres it keeps left of the middle of the street: past the cars parked in the first one, in its own half of Talstrasse. */
+const BESIDE = [[0, 0.8], [445, 0.8], [480, -1.6], [585, -1.6], [625, 0]];
 const [LAT, LON] = STREETS[0].map((v) => v * RAD);
 const line = STREETS.map(([lat, lon]) => [(lon * RAD - LON) * RADIUS * cos(LAT), (lat * RAD - LAT) * RADIUS]);
 const raw = [];
 for (let i = 1, carry = 0; i < line.length; i++) {
-  const [a, b] = [line[i - 1], line[i]], d = hypot(b[0] - a[0], b[1] - a[1]);
-  for (; carry < d; carry++) raw.push([0, 1].map((k) => a[k] + ((b[k] - a[k]) * carry) / d));
+  const [a, b] = [line[i - 1], line[i]], d = hypot(b[0] - a[0], b[1] - a[1]), left = [(a[1] - b[1]) / d, (b[0] - a[0]) / d];
+  for (; carry < d; carry++) raw.push([0, 1].map((k) => a[k] + ((b[k] - a[k]) * carry) / d + left[k] * between(BESIDE, raw.length)));
   carry -= d;
 }
 const rounded = raw.map((_, i) => {
@@ -58,36 +72,63 @@ function at(s, left = 0) {
   return [a[0] + (b[0] - a[0]) * f - left * sin(h), a[1] + (b[1] - a[1]) * f + left * cos(h), h];
 }
 const wrap = (a) => atan2(sin(a), cos(a));
-const bend = (s) => wrap(at(s + 3)[2] - at(s - 3)[2]) / 6;
+/** Where the car goes: in the middle of its lane, but wide of the accident. */
+const CRASH = [156, 206];
+const own = (s) => {
+  const ease = (x) => { const v = max(0, min(1, x)); return v * v * (3 - 2 * v); };
+  const aside = (x) => 0.45 * (ease((x - CRASH[0] + 18) / 22) - ease((x - CRASH[1] + 2) / 22));
+  const [x, y, h] = at(s, aside(s));
+  return [x, y, h + atan(aside(s + 0.5) - aside(s - 0.5))];
+};
+const bend = (s) => wrap(own(s + 3)[2] - own(s - 3)[2]) / 6;
 
-// ── Driving: slow for bends, one red light before Bürkliplatz. ──
-const STOP = 628, GO = 92; // metres along the route; seconds into the drive
-const LIMIT = 45 / 3.6;
-const allowed = Array.from({ length: LENGTH + 1 }, (_, s) => min(LIMIT, sqrt(1.7 / max(abs(bend(s)), 1e-4))));
+// ── Driving: slow for bends, the 30 zone, its speed bump and the accident; two red lights. ──
+const BUMP = 103, ZONE = [84, 366];
+/** Metres along the route where it waits, seconds into the drive when the light turns green. */
+const FIRST = { at: 124, opens: 16.5 }, STOP = 623, GO = 108;
+/** A corner is one bend, however many the street makes of it. */
+const tightest = (s) => max(...[-9, -6, -3, 0, 3, 6, 9].map((d) => abs(bend(max(3, min(LENGTH - 3, s + d))))));
+const allowed = Array.from({ length: LENGTH + 1 }, (_, s) => min(
+  sqrt(1.7 / max(tightest(s), 1e-4)),
+  (s > ZONE[0] && s < ZONE[1] ? 30 : 45) / 3.6,
+  // From the front axle on it to the rear one off it.
+  s > BUMP - 4 && s < BUMP + 1 ? 17 / 3.6 : Infinity,
+  s > CRASH[0] && s < CRASH[1] ? 24 / 3.6 : Infinity,
+));
 const brakeFor = (ceiling, decel) => {
   const v = ceiling.slice();
   for (let i = v.length - 2; i >= 0; i--) v[i] = min(v[i], sqrt(v[i + 1] ** 2 + 2 * decel));
   return v;
 };
-const free = brakeFor(allowed.map((v, s) => (s >= LENGTH - 45 ? 0 : v)), 1.3);
-const held = brakeFor(allowed.map((v, s) => (s >= STOP ? 0 : v)), 1.3);
-const drive = [];
-for (let t = 0, s = 2, v = 0, a = 0; ; t += 1 / HZ) {
-  const plan = t < GO && s <= STOP ? held : free;
-  const want = t < 1.5 ? 0 : plan[min(LENGTH, floor(s) + 1)];
-  const next = max(0, min(v + 1.4 / HZ, max(want, v - 2.6 / HZ)));
-  a += ((next - v) * HZ - a) * 0.2;
-  v = next < 0.05 && want < 0.05 ? 0 : next;
-  drive.push({ t, s, v, a });
-  s += v / HZ;
-  if (s > LENGTH - 47.5 && v < 0.3 && drive.at(-1).t > GO) {
-    for (let k = 1; k <= 3 * HZ; k++) drive.push({ t: t + k / HZ, s, v: 0, a: 0 });
-    break;
+/** Drives off from metre `s` after `rest` seconds, up to every light still closed and behind the car `ahead`. */
+function run(s, rest, lights, ahead) {
+  const plan = (end) => brakeFor(allowed.map((v, i) => (i >= end ? 0 : v)), 1.3);
+  const free = plan(LENGTH - 45), held = lights.map((l) => plan(l.at)), out = [];
+  for (let t = 0, v = 0, a = 0, brake = true; ; t += 1 / HZ) {
+    const light = lights.findIndex((l) => t < l.opens && s <= l.at), gap = ahead?.[out.length];
+    const speeds = light < 0 ? free : held[light], i = min(LENGTH - 1, floor(s)), limit = speeds[i] + (speeds[i + 1] - speeds[i]) * (s - i);
+    const want = t < rest ? 0 : min(limit, gap ? max(0, gap.s - s - 9) / 1.5 : Infinity);
+    const reach = min(v + 1.4 / HZ, max(want, v - 2.6 / HZ)), next = reach < 0.05 && want < 0.05 ? 0 : reach;
+    a += ((next - v) * HZ - a) * 0.2;
+    v = next;
+    // Easing off doesn't light the lamps, and they stay on while it rolls to a stop.
+    brake = v === 0 || a < (brake ? -0.08 : -0.5) || (brake && v < 1.5 && a < 0.2);
+    out.push({ t, s, v, a, brake });
+    s += v / HZ;
+    if (s > LENGTH - 47.5 && v < 0.3) {
+      for (let k = 1; k <= 3 * HZ; k++) out.push({ t: t + k / HZ, s, v: 0, a: 0, brake: true });
+      return out;
+    }
+    if (t > 400) throw Error(`The car never arrives: ${s.toFixed(0)} of ${LENGTH} m`);
   }
-  if (t > 400) throw Error(`The car never arrives: ${s.toFixed(0)} of ${LENGTH} m`);
 }
+/** The car before us gets through the second light. */
+const lead = run(24, 0.3, [{ ...FIRST, at: 125 }]);
+const drive = run(2, 1.5, [FIRST, { at: STOP, opens: GO }], lead);
 const END = drive.at(-1).t;
 const state = (t) => drive[max(0, min(drive.length - 1, round(t * HZ)))];
+/** When it gets to metre `s`. */
+const when = (s) => drive.find((d) => d.s >= s).t;
 
 // ── Everyone else. ──
 // Every class there is (ape::OBJECTS), and further down every StaticObjectType.
@@ -98,26 +139,72 @@ const SIZES = {
   26: [2.4, 3.5, 18], 22: [2.4, 3.2, 7.5], 21: [1.3, 1.85, 2.4], 5: [0.85, 1.6, 2.1], 6: [0.6, 1.7, 1.8], 28: [0.6, 1.75, 1.1], 29: [0.9, 1.8, 0.8],
   7: [0.55, 1.74, 0.5], 30: [0.68, 1.35, 1.1], 31: [0.55, 1.05, 0.95], 19: [0.35, 0.85, 1.1], 20: [2, 1.4, 3.4],
 };
+const HAZARD = 6;
 const others = [];
+/** `pose`: x, y, heading and 1, or −1 towards us, at a second of the drive; null while away. */
 const add = (kind, pose, lamps = 0) => others.push({ id: others.length + 1, kind, pose, lamps });
-// A car ahead crosses before the light changes; another leads after it.
-add(17, (t) => { const s = state(min(t + 4, END)).s; return t < 66 ? [...at(s + 16), 1] : null; });
-add(1, (t) => { const s = 70 + state(t).s + 11 * sin(t / 19); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, LANE), 1] : null; });
-// Oncoming, in the lane left of our two.
-for (let i = 0; i < 16; i++) {
-  const kind = [1, 17, 8, 2, 3, 9, 5, 4, 11, 10, 13, 12, 24, 15, 18, 27][i], speed = 8.5 + (i % 3);
-  add(kind, (t) => { const s = LENGTH - 4 - speed * (t - i * 11 + 28); return s > 4 && s < LENGTH - 4 ? [...at(s, 2 * LANE), -1] : null; });
+/** Stands `turn`ed to the left. */
+const park = (kind, s, left, { turn = 0, lamps } = {}) => { const [x, y, h] = at(s, left); add(kind, () => [x, y, h + turn, 1], lamps); };
+/** Along the street at `pace` m/s, negative towards us, and level with us at metre `s`. */
+const along = (kind, s, left, pace) => { const met = when(s); add(kind, (t) => { const p = s + pace * (t - met); return p > 1 && p < LENGTH - 2 ? [...at(p, left), pace < 0 ? -1 : 1] : null; }); };
+/** From one pavement to the other at metre `s`, to the left (`to` 1) or right (−1), in the middle at second `t0`. */
+const over = (kind, s, to, pace, t0) => add(kind, (t) => { const [x, y, h] = at(s, to * max(-5.2, min(5.2, pace * (t - t0)))); return [x, y, h + (to * PI) / 2, 1]; });
+/** Through a side street, on its right half. */
+const through = (kind, s, to, pace, t0) => add(kind, (t) => {
+  const left = pace * (t - t0), [x, y, h] = at(s + 1.6 * to, to * left);
+  return abs(left) > 70 ? null : [x, y, h + (to * PI) / 2, 1];
+});
+/** Comes up a side street and waits at its light, `gap` metres from our line. */
+const waits = (kind, s, to, gap, t0) => add(kind, (t) => {
+  const [v, b] = [9, 1.8], left = max(0, t0 - t), before = left < v / b ? (b * left * left) / 2 : v * left - (v * v) / (2 * b);
+  const [x, y, h] = at(s + 1.6 * to, -to * (gap + before));
+  return before > 60 ? null : [x, y, h + (to * PI) / 2, 1];
+});
+
+add(17, (t) => { const s = lead[round(t * HZ)]?.s; return s && s < STOP + 220 ? [...at(s), 1] : null; });
+// Dreikönigstrasse. Tödistrasse at 78 m, Stockerstrasse at 141 m while we wait, two more streets.
+through(8, 78, -1, 7, 3.6); through(6, 78, 1, 4.6, 6.2);
+through(1, 141, -1, 9, 4); through(9, 141, 1, 8, 7.4); through(17, 141, -1, 9, 8.8); through(6, 141, -1, 4.8, 11.4); through(16, 141, 1, 9, 12.2); through(5, 141, -1, 9, 13.4);
+waits(15, 141, 1, 12, 17); waits(1, 141, -1, 13, 19);
+waits(8, 217, 1, 11.5, 22); waits(6, 217, -1, 12.5, 24); waits(18, 316, 1, 13, 36); waits(1, 316, -1, 12, 38);
+for (const [to, pace, t0] of [[1, 1.4, 8], [1, 1.25, 9.2], [-1, 1.35, 10]]) over(7, 132, to, pace, t0);
+for (const [to, pace, t0] of [[-1, 1.3, 9], [1, 1.4, 11]]) over(7, 151, to, pace, t0);
+// People on both pavements, some in pairs, one with a dog.
+for (const [s, left, pace] of [
+  [10, 3.7, 1.3], [31, 4.2, -1.4], [57, 3.4, 1.2], [58, 4.1, 1.2], [97, 3.8, -1.35], [121, 4.2, 1.1], [172, 3.9, 1.3], [199, 3.5, -1.2], [240, 4, 1.4], [286, 3.7, -1.3], [341, 4.1, 1.25],
+  [23, -6, 1.25], [46, -5.8, -1.3], [95, -6.6, 1.2], [118, -6.9, -1.4], [237, -5.9, 1.2], [262, -5.6, -1.25], [263, -6.3, -1.25], [292, -6, 1.3], [345, -5.6, 1.1], [430, -5.8, 1.2],
+]) along(7, s, left, pace);
+along(19, 32.4, 3.7, -1.4);
+// Parked, none of them quite straight.
+for (const [i, [kind, s]] of [
+  [1, 13], [17, 19.2], [8, 25.6], [18, 41.4], [2, 47.7], [15, 54], [1, 59.6], [16, 65.2], [17, 90.3], [3, 109.8], [1, 116], [8, 121.8],
+  [15, 231], [1, 237], [8, 258], [27, 262.8], [2, 268], [3, 274.8], [18, 330], [1, 336], [12, 344.4], [17, 352.6], [16, 373],
+  [17, 415], [1, 421.2], [8, 427.6], [15, 434],
+].entries()) park(kind, s + 0.3 * dice(i), -3.02 + 0.1 * dice(i + 40), { turn: (i % 5 ? 1.2 : 3.4) * RAD * dice(i + 80) });
+// An accident: the police have closed the side of the road, and everyone there has their hazard lights on.
+park(11, 171.5, -3.1, { turn: 0.13, lamps: HAZARD });
+park(8, 184.5, -3.05, { turn: -0.2, lamps: HAZARD });
+park(10, 192.8, -3.25, { lamps: HAZARD });
+park(13, 201.6, -3.3, { lamps: HAZARD });
+for (const [s, left, turn] of [[165.4, -4.6, 2.6], [180, -4.9, 0.7], [181, -5.1, -2.2], [188.6, -4.9, 1.4]]) park(7, s, left, { turn });
+// The bins are being emptied, the gutter swept.
+park(24, 247.5, -3.2);
+add(25, (t) => [...at(max(281, min(302, 288 + 0.6 * (t - when(288)))), -3.1), 1]);
+// Towards us from the lake: in the lane left of ours, on Talstrasse past the bend, further on beyond our second lane.
+const oncoming = (s) => {
+  const corner = 486, left = LANE * between([[0, 1], [590, 1], [626, 2]], s), [x, y, h] = at(max(s, corner), left), on = min(0, s - corner);
+  return [x + on * cos(h), y + on * sin(h), h, -1];
+};
+for (let i = 0; i < 17; i++) {
+  const kind = [1, 17, 8, 2, 3, 9, 5, 4, 11, 10, 13, 12, 24, 15, 18, 27, 1][i], speed = 8.5 + (i % 3);
+  add(kind, (t) => { const s = LENGTH - 4 - speed * (t - GO - i * 11 + 120); return s > 400 && s < LENGTH - 4 && state(t).s > 425 ? oncoming(s) : null; });
 }
+// Another car leads after the second light.
+add(1, (t) => { const s = 70 + state(t).s + 11 * sin((t - GO) / 19 - 1.4); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, LANE), 1] : null; });
 // A tram meets us on Quaibrücke, in a gap between them.
-add(26, (t) => { const s = 800 - 9.5 * (t - 106); return s > 700 && s < 1000 ? [...at(s, 2 * LANE), -1] : null; });
+add(26, (t) => { const s = 933 - 9.5 * (t - GO); return s > 700 && s < 1000 ? [...at(s, 2 * LANE), -1] : null; });
 // A train beside the lake road.
-add(23, (t) => { const s = 1270 - 9 * (t - 145); return s > 1000 && s < LENGTH - 15 ? [...at(s, 13), -1] : null; });
-// Parked along Dreikönigstrasse and Talstrasse, the ambulance with its hazard lights on.
-const PARKED = [1, 15, 8, 11, null, 17, 2, 10, 16, 24, 1, 3, 25, 18, 13, 17, 12, 1, 27, 2, 11, 1, 8, 10, 17, 1];
-for (const [i, kind] of PARKED.entries()) {
-  const s = 24 + i * 17.5;
-  if (kind !== null && abs(bend(s)) < 0.004 && s < STOP - 40) add(kind, () => [...at(s, -3.15), 1], kind === 10 ? 6 : 0);
-}
+add(23, (t) => { const s = 1747 - 9 * (t - GO); return s > 1000 && s < LENGTH - 15 ? [...at(s, 13), -1] : null; });
 // People cross while the light is red, others walk along the lake.
 for (let i = 0; i < 5; i++) add(7, (t) => {
   const left = -7 + 1.3 * (t - GO + 19 - i * 1.6);
@@ -127,28 +214,28 @@ for (let i = 0; i < 5; i++) add(7, (t) => {
 });
 /** `x` metres ahead of where we wait and `y` to the left. */
 const across = (x, y, turn = 0) => { const [e, n, h] = at(STOP); return [e + x * cos(h) - y * sin(h), n + x * sin(h) + y * cos(h), h + turn]; };
-/** Over the same crossing from second `from`, `speed` m/s, `ahead` metres past the stop. */
-const cross = (kind, from, speed, ahead) => add(kind, (t) => {
-  const left = 10 - speed * (t - from);
+/** Over the same crossing `before` seconds before the light changes, `speed` m/s, `ahead` metres past the stop. */
+const cross = (kind, before, speed, ahead) => add(kind, (t) => {
+  const left = 10 - speed * (t - GO + before);
   if (left < -7 || left > 10) return null;
   const [x, y, h] = at(STOP + ahead, left);
   return [x, y, h - PI / 2, 1];
 });
-cross(30, 64, 1.1, 7.6);
-cross(7, 67, 1.3, 9);
-cross(31, 66.3, 1.3, 9);
-cross(28, 74, 2.6, 7.4);
-cross(29, 78, 2.2, 8.6);
-cross(7, 78, 1.35, 7.4);
-cross(19, 77.5, 1.35, 8.3);
+cross(30, 28, 1.1, 7.6);
+cross(7, 25, 1.3, 9);
+cross(31, 25.7, 1.3, 9);
+cross(28, 18, 2.6, 7.4);
+cross(29, 14, 2.2, 8.6);
+cross(7, 14, 1.35, 7.4);
+cross(19, 14.5, 1.35, 8.3);
 // Along the lake too.
-add(21, (t) => [...at(1290 - 2.5 * (t - 145), -5.2), -1]);
-add(28, (t) => { const s = 1100 + 4 * (t - 130); return s > 1000 && s < LENGTH - 5 ? [...at(s, -5), 1] : null; });
+add(21, (t) => [...at(1422 - 2.5 * (t - GO), -5.2), -1]);
+add(28, (t) => { const s = 948 + 4 * (t - GO); return s > 960 && s < LENGTH - 5 ? [...at(s, -5), 1] : null; });
 // At the roadworks: a trailer, a skip, something the car can't name and a loader.
-for (const [kind, s, left] of [[20, 661, -5], [0, 655, -4.6], [22, 671, -5]]) add(kind, () => [...at(s, left), 1]);
-add(14, () => [...across(32, -5.5, 2.2), 1]);
-for (let i = 0; i < 9; i++) add(7, (t) => [...at(min(LENGTH - 2, 640 + i * 62 + 1.25 * t * (i % 2 ? -1 : 1)), -5.4 - (i % 3) * 0.6), i % 2 ? -1 : 1]);
-add(6, (t) => { const s = 560 + 4.6 * t; return s < LENGTH - 5 ? [...at(s, -2.9), 1] : null; });
+for (const [kind, s, left] of [[20, 661, -5], [0, 655, -4.6], [22, 671, -5]]) park(kind, s, left);
+add(14, () => [...across(37, -6.4, 2.2), 1]);
+for (let i = 0; i < 9; i++) { const way = i % 2 ? -1 : 1; add(7, (t) => { const s = min(LENGTH - 2, 640 + i * 62 + way * (115 + 1.25 * (t - GO))); return s > 600 ? [...at(s, -5.4 - (i % 3) * 0.6), way] : null; }); }
+add(6, (t) => { const s = 983 + 4.6 * (t - GO); return s > 600 && s < LENGTH - 5 ? [...at(s, -2.9), 1] : null; });
 
 // ── Everything that stands or is painted there. ──
 const things = [];
@@ -157,36 +244,40 @@ const put = (kind, s, left, { turn = 0, value = 0, height = 0 } = {}) => {
   const [x, y, h] = at(s, left);
   things.push({ id: things.length + 1, kind, value, height, pose: [x, y, h + turn] });
 };
-/** On a post beside the kerb. Speed signs count only at a plausible height. */
-const sign = (kind, s, value, height = 2.2) => put(kind, s, -4.9, { value, height });
+/** On a post at the edge of the pavement. Speed signs count only at a plausible height. */
+const sign = (kind, s, value, height = 2.2) => put(kind, s, s < 460 ? -4.4 : -4.9, { value, height });
 const row = (kind, from, to, step, left, o) => { for (let s = from; s <= to; s += step) put(kind, s, left, o); };
 const SIDEWAYS = { turn: PI / 2 };
-// Dreikönigstrasse: a delivery behind cones, bins, bollards, a garage, a gate and speed bumps.
-sign(68, 50, 50);
-put(41, 66, -4.8); put(41, 67.1, -4.8); put(42, 68.4, -4.8);
-row(34, 86, 102, 4, -2.2); put(37, 92, -3.3); put(37, 96, -3.5);
-row(45, 110, 140, 3, -4.4);
-put(38, 158, -5, SIDEWAYS); put(40, 172, -5.2, SIDEWAYS);
-sign(74, 180, 30); put(80, 196, 0); put(80, 196, 3.7);
-sign(94, 240); sign(95, 420); sign(28, 446); put(30, 444, 0);
-// All the zones and limits, some of them foreign.
-sign(88, 80); sign(81, 108, 50); sign(72, 142, 30); sign(100, 210); sign(101, 270); sign(98, 300); sign(99, 330); sign(96, 360); sign(97, 390);
+// Dreikönigstrasse: a yard's boom, crossings with their stop lines, the 30 zone and its speed bump, a gateway.
+sign(68, 9, 50); put(38, 34, -7, SIDEWAYS);
+for (const s of [68.6, 129.4, 205.6, 304.6]) put(43, s, 0);
+sign(68, 87, 30); sign(74, 98, 20); put(80, BUMP, 0); put(40, 112, 7.2, SIDEWAYS);
+// Cones lead past the accident, by hand. What fell off lies behind them.
+for (const [i, left] of [-3.9, -3.4, -2.9, -2.4, -2.05, -1.95, -1.95].entries()) put(34, 157 + 2.3 * i + 0.3 * dice(i), left + 0.08 * dice(i + 9));
+put(34, 178, -1.95); put(34, 188.8, -1.98); put(34, 197.4, -2.02);
+put(37, 176.2, -3.4, { turn: 0.5 }); put(37, 179.6, -2.7, { turn: 2.2 });
+// Bins beside the garbage truck, posts along the pavement opposite.
+put(41, 242.2, -4.7, { turn: 0.2 }); put(41, 243.1, -4.6, { turn: -0.3 }); put(41, 252.4, -4.8);
+row(45, 328, 354, 3.25, 2.75);
+sign(33, 364.4); sign(71, 369, 30); sign(28, 446); put(30, 444, 0);
 // Talstrasse: arrows, the stop line and the crossing.
-put(31, 476, 0); put(32, 505, LANE); for (const s of [540, 590]) { put(49, s, 0); put(50, s, LANE); }
+put(31, 476, 0); put(32, 505, LANE); put(49, 590, 0); put(50, 602, LANE);
 sign(69, 480); sign(73, 510, 30); sign(1, 540); sign(44, 570);
 put(43, STOP + 5.4, 0); put(43, STOP + 5.4, LANE); sign(33, STOP + 6); put(29, STOP + 8.2, LANE / 2);
 // Roadworks at Bürkliplatz, in full view from the red light.
-sign(82, STOP + 13, 30); put(39, STOP + 16, -3);
-for (let i = 0; i < 3; i++) put(34, STOP + 18 + 2.5 * i, -3.2 + 0.4 * i);
-row(34, STOP + 26, STOP + 62, 4, -2.2); row(36, STOP + 28, STOP + 56, 1.15, -3.1, SIDEWAYS);
-put(37, STOP + 19, -4.6); put(37, STOP + 22, -5.6); put(40, STOP + 64, -4.4);
-sign(71, STOP + 80, 30);
+sign(82, 641, 30); put(39, 644, -3); put(42, 642.6, -3.4); put(42, 642.6, -4.3);
+for (let i = 0; i < 3; i++) put(34, 646 + 2.5 * i, -3.2 + 0.4 * i);
+row(34, 654, 690, 4, -2.2); row(36, 656, 684, 1.15, -3.1, SIDEWAYS);
+put(37, 647, -4.6, { turn: 1 }); put(37, 650, -5.6, { turn: 3 }); put(40, 692, -4.4);
+sign(71, 708, 30);
 // Quaibrücke, then bins, bollards and bicycles along the lake.
 row(45, 736, 910, 6, -2.6);
 sign(83, 745, 30); sign(84, 777, 50); sign(70, 809, 40); sign(75, 841, 40); sign(76, 873, 50, 4.6); sign(78, 905, 50);
-sign(68, 985, 50);
-row(63, 1010, 1430, 60, -2.8); row(45, 1040, 1420, 10, -4.3); row(41, 1065, 1420, 90, -4.8); sign(35, 1120); sign(77, 1200, 50);
-sign(85, 1020, 25); sign(86, 1055, 25); sign(87, 1090, 35); sign(79, 1155, 30); sign(90, 1235); sign(91, 1270); sign(92, 1305); sign(93, 1340); sign(89, 1375);
+row(63, 1010, 1430, 60, -2.8); row(45, 1040, 1420, 10, -4.3); row(41, 1065, 1420, 90, -4.8);
+// All the zones and limits, some of them foreign.
+for (const [i, [kind, value]] of [
+  [68, 50], [88], [85, 25], [86, 25], [87, 35], [35], [94], [95], [79, 30], [81, 50], [77, 50], [90], [91], [92], [93], [72, 30], [98], [99], [100], [101], [96], [97], [89],
+].entries()) sign(kind, 985 + 20 * i, value);
 // Every other marking, in the lane beside ours. The last one is just paint.
 [46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66].forEach((kind, i) => put(kind, 1000 + 16 * i, LANE));
 put(67, 1325, -3.1); put(0, 1350, 0);
@@ -241,86 +332,92 @@ const local = ([x, y, h], [px, py]) => {
   const [c, s] = [cos(h), sin(h)], [e, n] = [px - x, py - y];
   return [e * c + n * s, n * c - e * s];
 };
-const mapService = tmServer(ROADS.map((r, i) => ({ ...r, limit: 50, line: STREETS.slice(r.from, (ROADS[i + 1]?.from ?? STREETS.length) + 1) })));
+const mapService = tmServer(ROADS.map((r, i) => ({ ...r, line: STREETS.slice(r.from, (ROADS[i + 1]?.from ?? STREETS.length) + 1) })));
 /** A reply as the recorder wraps it: docs/format.md § Map replies. */
 const ask = (t, path, position) => {
   const body = mapService(path, position), name = Buffer.from(path);
   send(t, 200, { 0: vector(name.length, name), 1: vector(body.length, body) });
 };
-// The lights at the red light: [metres ahead of us, to the left, height, what they show from when on]. From afar the
+// The lights: [where we wait, metres ahead of that, to the left, height, what they show from when on]. From afar the
 // car sees first a light, then where it points, then its colour. White is for the tram, whose lamp takes turns.
-const ours = (way) => [[0, `red ${way}`], [GO - 1.5, `amber ${way}`], [GO, `green ${way}`]];
-const HEADS = [
-  [5, -3.4, 3.2, ours("any")], [5, LANE * 2.5 + 1, 3.2, ours("any")], [23, -1.9, 3.6, ours("straight")],
-  [23, -3.1, 3.6, [[0, "green right"], [68, "amber right"], [70, "red right"], [84, "amber right"], [85.5, "green right"]]],
-  [23, 0.5, 3.6, [[0, "red left"], [70, "amber left"], [71.5, "green left"], [79, "amber left"], [81, "red left"]]],
-  [23, -0.7, 3.6, [[0, "red u"], [76, "amber u"], [77.5, "green u"], [86, "amber u"], [88, "red u"]]],
-  [23, -4.6, 3.6, [[0, "white straight"], [69, "white left"], [74, "white right"], [79, "white u"], [84, "white any"]]],
+const turning = (way, changes) => changes.map(([t, colour]) => [t, `${colour} ${way}`]);
+const [first, second] = [[[0, "red"], [FIRST.opens - 1.2, "amber"], [FIRST.opens, "green"]], [[0, "green"], [GO - 31, "amber"], [GO - 28.5, "red"], [GO - 1.5, "amber"], [GO, "green"]]];
+const SIGNALS = [
+  // Green when we get there.
+  ...[63.5, 200.5, 299.5].flatMap((s) => [[-4.4, 5], [2.6, 24]].map(([left, ahead]) => [s, ahead, left, 3.2, turning("any", [[0, "green"]])])),
+  [FIRST.at, 5, -4.4, 3.2, turning("any", first)], [FIRST.at, 28, 2.6, 3.2, turning("any", first)],
+  [STOP, 5, -3.4, 3.2, turning("any", second)], [STOP, 5, LANE * 2.5 + 1, 3.2, turning("any", second)], [STOP, 28, -2.6, 3.6, turning("straight", second)],
+  [STOP, 28, -3.8, 3.6, turning("right", [[0, "green"], [GO - 24, "amber"], [GO - 22, "red"], [GO - 8, "amber"], [GO - 6.5, "green"]])],
+  [STOP, 28, -0.2, 3.6, turning("left", [[0, "red"], [GO - 22, "amber"], [GO - 20.5, "green"], [GO - 13, "amber"], [GO - 11, "red"]])],
+  [STOP, 28, -1.4, 3.6, turning("u", [[0, "red"], [GO - 16, "amber"], [GO - 14.5, "green"], [GO - 6, "amber"], [GO - 4, "red"]])],
+  [STOP, 28, -5.3, 3.6, [[0, "white straight"], [GO - 23, "white left"], [GO - 18, "white right"], [GO - 13, "white u"], [GO - 8, "white any"]]],
 ];
 const [WAYS, COLOURS] = [["left", "straight", "right", "u", "any"], ["other", "red", "green", "amber", "white"]];
-/** Each head as Furniture and Objects tell it. */
-const heads = (t, s) => HEADS.flatMap(([ahead, left, height, shows]) => {
-  const [colour, way] = shows.findLast(([from]) => t >= from)[1].split(" "), [x, y] = local(at(s), across(ahead, left));
+/** Each light as Furniture and Objects tell it. */
+const signals = (t, me) => SIGNALS.flatMap(([from, ahead, left, height, shows]) => {
+  const [colour, way] = shows.findLast(([since]) => t >= since)[1].split(" "), [x, y] = local(me, from === STOP ? across(ahead, left) : at(from + ahead, left));
   if (x < -10 || x > 95) return [];
   const known = x < 50 ? COLOURS.indexOf(colour) : 0;
   return [{ x, y, height, state: x > 75 ? 0 : known || 5, kind: x > 75 ? 2 : 3 + 5 * WAYS.indexOf(way) + known }];
 });
-/** A lane's centre and edges, as seen from the car. */
-const lane = (me, s, left, ego, styles) => {
-  const edge = (offset) => {
-    const points = [];
-    for (let d = -20; d <= 80; d += 8) {
-      if (s + d < 0 || s + d > LENGTH) continue;
-      const p = at(s + d, left + offset), [x, y] = local(me, p), h = p[2] - me[2];
-      points.push(f32(x, cos(h), y, sin(h), 0, 0, 0));
-    }
-    return vector(points.length, Buffer.concat(points));
-  };
-  return { 3: edge(0), 4: edge(LANE / 2), 5: edge(-LANE / 2), 6: u8(ego), 9: u8(styles[0]), 10: u8(styles[1]) };
+/** A lane's centre and edges between two metres of the route, as seen from the car. Edge styles: 4 solid, 6 dashed, 0 no paint. */
+const lane = (me, s, left, styles, { ego = 0, half = LANE / 2, from = 0, to = LENGTH } = {}) => {
+  const stops = [];
+  for (let d = -20; d <= 100; d += 8) { const p = max(from, min(to, s + d)); if (p !== stops.at(-1)) stops.push(p); }
+  if (stops.length < 2) return [];
+  const edge = (offset) => vector(stops.length, Buffer.concat(stops.map((stop) => {
+    const p = at(stop, left + offset), [x, y] = local(me, p), h = p[2] - me[2];
+    return f32(x, cos(h), y, sin(h), 0, 0, 0);
+  })));
+  return [{ 3: edge(0), 4: edge(half), 5: edge(-half), 6: u8(ego), 9: u8(styles[0]), 10: u8(styles[1]) }];
 };
+/** Where cars may park, beside a line. */
+const BAYS = [[9, 29], [38, 68], [87, 127], [154, 206], [228, 279], [327, 356], [370, 379], [411, 440]];
 drive.forEach(({ t, s, v, a }, i) => {
-  const me = at(s), k = bend(s + 1);
-  const turning = [6, 12, 20, 28].map((d) => wrap(at(s + d)[2] - me[2])).reduce((x, y) => (abs(y) > abs(x) ? y : x));
+  const me = own(s), k = bend(s + 1);
+  const turn = [6, 12, 20, 28].map((d) => wrap(own(s + d)[2] - me[2])).reduce((x, y) => (abs(y) > abs(x) ? y : x));
   const vehicle = {
-    0: u8(t < 1 || t > END - 1.5 ? 1 : 3), 1: f32(v * 3.6), 2: f32((-Math.atan(k * 2.875) * 12) / RAD), 5: u8(t > 1.2 && t < END - 1.5 ? 1 : 0),
+    0: u8(t < 1 || t > END - 1.5 ? 1 : 3), 1: f32(v * 3.6), 2: f32((-atan(k * 2.875) * 12) / RAD), 5: u8(t > 1.2 && t < END - 1.5 ? 1 : 0),
     7: f32(a), 8: f32(-k * v * v), 11: Buffer.concat([u32(1), f32(me[0], me[1], wrap(me[2]))]), 14: f32(k * v),
   };
-  if (abs(turning) > 0.75) vehicle[4] = u8(turning > 0 ? 1 : 2);
+  if (abs(turn) > 0.75) vehicle[4] = u8(turn > 0 ? 1 : 2);
   send(t, 1, vehicle);
   const position = [LAT + me[1] / RADIUS, LON + me[0] / (RADIUS * cos(LAT))];
   // As often as the car's own computer asks.
   if (i % (2 * HZ) === 0) ask(t + 0.001, "/tm_server/probable_path", position.map((v) => v / RAD));
   if (i % HZ === 0) ask(t + 0.002, "/tm_server/getMapMatchResultProto", position.map((v) => v / RAD));
   if (i % 2) return;
-  // Cars see about 100 m; the closest one ahead in lane is the lead.
-  const seen = others.flatMap(({ id, kind, pose, lamps }) => {
-    const p = pose(t);
-    if (!p) return [];
-    const [x, y] = local(me, p);
-    if (x < -45 || x > 95 || abs(y) > 45) return [];
-    const q = pose(t + 0.1), later = q ? local(at(state(t + 0.1).s), q) : [x, y];
+  const ours = others.filter((o) => o.pose(t)).map((o) => ({ ...o, p: o.pose(t) })).filter(({ p }) => { const [x, y] = local(me, p); return x > -45 && x < 140 && abs(y) < 45; });
+  // The closest one ahead in our lane is the lead, which the car follows.
+  const target = ours.map(({ p, kind }, index) => ({ index, x: local(me, p)[0], y: local(at(s), p)[1], kind })).filter(({ x, y, kind }) => x > 4 && x < 70 && abs(y) < 1.4 && SIZES[kind][2] > 1.5).sort((a, b) => a.x - b.x)[0];
+  const seen = ours.map(({ id, kind, pose, lamps, p }, index) => {
+    const [x, y] = local(me, p), q = pose(t + 0.1), later = q ? local(own(state(t + 0.1).s), q) : [x, y];
     // UISV yaw increases clockwise.
     const yaw = -wrap(p[2] + (p[3] < 0 ? PI : 0) - me[2]);
-    return [{ 0: u8(kind), 2: f32(x, y, 0, 0, 0, yaw), 3: f32(...SIZES[kind]), 4: f32((later[0] - x) * 10, (later[1] - y) * 10, 0, 0, 0, 0), 5: u16(id), ...(lamps && { 12: u8(lamps) }) }];
+    return { 0: u8(kind), 2: f32(x, y, 0, 0, 0, yaw), 3: f32(...SIZES[kind]), 4: f32((later[0] - x) * 10, (later[1] - y) * 10, 0, 0, 0, 0), 5: u16(id), ...(index === target?.index && { 1: u8(1) }), ...(lamps && { 12: u8(lamps) }) };
   });
   const fixed = things.flatMap(({ id, kind, value, height, pose }) => {
     const [x, y] = local(me, pose);
     // Unlike the tracks', this yaw increases to the left.
-    return x < -30 || x > 90 || abs(y) > 25 ? [] : [{ 0: u16(kind), 2: f32(x, y, height, 0, 0, wrap(pose[2] - me[2])), 4: u32(id), 6: u32(value) }];
+    return x < -30 || x > 120 || abs(y) > 25 ? [] : [{ 0: u16(kind), 2: f32(x, y, height, 0, 0, wrap(pose[2] - me[2])), 4: u32(id), 6: u32(value) }];
   });
-  for (const { x, y, height, kind } of heads(t, s)) fixed.push({ 0: u16(kind), 2: f32(x, y, height, 0, 0, 0) });
-  send(t + 0.004, 2, { 0: seen, 1: fixed, 4: f32(-1), 5: u32(65535) });
+  for (const { x, y, height, kind } of signals(t, me)) fixed.push({ 0: u16(kind), 2: f32(x, y, height, 0, 0, 0) });
+  send(t + 0.004, 2, { 0: seen, 1: fixed, 4: f32(target ? 0 : -1), 5: u32(target?.index ?? 65535) });
   // The plan: 40 points over the next three seconds. Plans expire after 150 ms.
   const ahead = [], timing = [];
   for (let n = 0; n < 40; n++) {
-    const then = state(t + (n * 3) / 39), p = at(then.s), [x, y] = local(me, p), h = (wrap(p[2] - me[2]) + 2 * PI) % (2 * PI);
+    const then = state(t + (n * 3) / 39), p = own(then.s), [x, y] = local(me, p), h = (wrap(p[2] - me[2]) + 2 * PI) % (2 * PI);
     ahead.push(i16(...[x, y, then.s - s, then.v, 0].map((c) => round(c * 100))));
     timing.push(i16(round((n * 3000) / 39), round(h * 1000), round(then.a * 100)));
   }
   send(t + 0.016, 23, { 3: u16(i / 2 + 1), 4: vector(40, Buffer.concat(ahead)), 14: vector(40, Buffer.concat(timing)) });
   if (i % 4) return;
-  send(t + 0.008, 4, { 0: [lane(me, s, 0, 1, [6, 4]), lane(me, s, LANE, 0, [4, 6]), lane(me, s, 2 * LANE, 0, [4, 4])] });
-  const lights = heads(t, s).map(({ x, y, height, state }) => ({ 0: u8(3), 1: u8(state), 11: f32(x, y, height) }));
+  // One way first, with nothing painted but the bays. From Talstrasse on there is another lane, from its end two.
+  send(t + 0.008, 4, { 0: [
+    lane(me, s, 0, s < 460 ? [0, 0] : [6, 4], { ego: 1 }), lane(me, s, LANE, [4, 6], { from: 464 }), lane(me, s, 2 * LANE, [4, 4], { from: 598 }),
+    ...BAYS.map(([from, to]) => lane(me, s, -2.9, [4, 0], { half: 1.1, from, to })),
+  ].flat() });
+  const lights = signals(t, me).map(({ x, y, height, state }) => ({ 0: u8(3), 1: u8(state), 11: f32(x, y, height) }));
   send(t + 0.012, 3, { 0: lights });
   send(t + 0.02, 9, {
     1: u8(0), 5: f32(LENGTH - 45 - s), 26: f64(...position), 27: f32(wrap(me[2])),
@@ -335,7 +432,7 @@ for (const [t, id, payload] of records) {
   const count = () => Buffer.concat([u32(sequence), u32(0)]);
   const body = message(id === 200 ? { 1: u8(id), 2: payload } : { 0: count(), 1: u8(id), 2: payload, 3: count() });
   if (id !== 200) sequence++;
-  const head = Buffer.alloc(14), source = Buffer.from("zurich.mjs");
+  const head = Buffer.alloc(14), source = Buffer.from(`zurich.mjs;brake=${state(t).brake ? 1 : 0}`);
   head.writeBigInt64LE(BigInt(START) * 1_000_000n + BigInt(round(t * 1000)) * 1_000_000n);
   head.writeUInt16LE(source.length, 8); head.writeUInt32LE(body.length, 10);
   const key = floor(t / 10);

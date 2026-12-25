@@ -159,7 +159,7 @@ pub fn parked(log: &Log, time: f64, now: &PoseSample, tracks: &[Track]) -> Vec<T
 pub fn keep(parked: &[Track], bodies: &mut Vec<Body>) {
     for &t in parked {
         if bodies.iter().any(|b| near(&b.track, &t) || overlaps(&b.track, &t)) { continue; }
-        add_reconstruction(bodies, Body { track: t, source: Source::Stationary, look: t.id });
+        add_reconstruction(bodies, Body::new(t, Source::Stationary, t.id));
     }
 }
 
@@ -286,7 +286,7 @@ pub fn reconstruct(log: &Log, time: f64, now: &PoseSample, bodies: &mut Vec<Body
             other.kind != t.kind && Contour::with_at(log, time, |c| c.and_then(|c| fit(other, c)).is_some())
         }) { continue; }
         bodies.retain(|b| !near(&t, &b.track));
-        add_reconstruction(bodies, Body { track: f.track, source: Source::Stationary, look: f.track.id });
+        add_reconstruction(bodies, Body::new(f.track, Source::Stationary, f.track.id));
         used.push(t);
     }
 }

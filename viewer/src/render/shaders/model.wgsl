@@ -78,6 +78,12 @@ fn model_vertex(v: VertexIn) -> VertexOut {
     return out;
 }
 
+// A tint of zero selects the material. Any other alpha is the opacity of a
+// copy on its way in or out (Instance::faded).
+fn presence(tint: vec4f) -> f32 {
+    return select(1., tint.a, tint.a > 0.);
+}
+
 // Intersect reflected rays with finite studio panels. The highlight moves
 // along a flat door too, not just where the body normal changes.
 fn softbox(uv: vec2f, blur: f32) -> f32 {
@@ -434,7 +440,7 @@ fn shell_color(texel: vec3f, mask: vec3f, tint: vec4f) -> vec3f {
     // Paint is stored white. A texel filtered across its edge holds that much
     // white: tint just this share, or shut lines get a pale rim.
     let coated = min(texel, vec3f(mask.r));
-    return mix(texel - coated + coated * paint, vec3f(0.009, 0.016, 0.026), mask.g);
+    return mix(texel - coated + coated * paint, vec3f(0.015, 0.023, 0.033), mask.g);
 }
 
 // The colour of a lens says what it does: amber flashes, red marks the tail
@@ -561,7 +567,7 @@ fn fs_sign(in: VertexOut) -> @location(0) vec4f {
         // The sheeting returns the headlights to the car: legible at night.
         face *= mix(frame.tint.rgb, vec3f(0.62, 0.66, 0.70), 0.75 * frame.scenery.w);
     }
-    return vec4f(finish(mix(face, air(in.world), haze(in.world))), 1.);
+    return vec4f(finish(mix(face, air(in.world), haze(in.world))), 1.) * presence(in.tint);
 }
 
 // Rough opaque surfaces in Fast. Sign posts, signal housings and
@@ -645,6 +651,7 @@ struct Footprint {
     @location(0) uv: vec4f,
     @location(1) shade: vec4f,
     @location(2) @interpolate(flat) contact: f32,
+    @location(3) @interpolate(flat) presence: f32,
 }
 
 @vertex
@@ -664,7 +671,8 @@ fn vs_footprint(v: VertexIn) -> Footprint {
     let fog = haze(p);
     let shade = finish(mix(vec3f(0.0044, 0.0060, 0.0123), air(p), fog));
     let glow = select(0., lamps.z * (1. - fog), frame.zenith.w > 0.);
-    return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.));
+    return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.),
+        presence(instances[v.instance].tint));
 }
 
 @fragment
@@ -677,7 +685,7 @@ fn fs_footprint(in: Footprint) -> @location(0) vec4f {
         alpha += (1. - alpha) * projected * mix(select(0.39, 0.18, frame.zenith.w > 0.), 0.18, frame.scenery.w);
     }
     let pool = vec3f(0.21, 0.012, 0.009) * t.r + vec3f(0.15, 0.19, 0.23) * t.g;
-    return vec4f(in.shade.rgb * alpha + in.shade.w * pool, alpha);
+    return vec4f(in.shade.rgb * alpha + in.shade.w * pool, alpha) * in.presence;
 }
 
 struct ModelPaint {
@@ -702,6 +710,10 @@ fn model_paint(in: VertexOut) -> ModelPaint {
     if (material.flags.y > 1.5) {
         mask = orm.rgb;
         base = vec4f(shell_color(texel.rgb, mask, in.tint), 1.);
+        // Red plastic under the sky passes for a light. The high stop lamp says
+        // that we brake, so it is smoked until then.
+        let high = material.lamp.surface == 4u && in.local.z > 0. && in.local.y > material.lamp.rear_y;
+        base = vec4f(base.rgb * (1. - select(0., 0.86, high) * smoothstep(0.1, 0.5, mask.b)), 1.);
     } else if (material.flags.y > 0.5 && in.tint.a > 0.0) {
         base = vec4f(in.tint.rgb * texel.rgb, base.a);
     }
@@ -765,7 +777,8 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
     let v = normalize(frame.camera.xyz - in.world);
     let n_dot_v = max(dot(n, v), 1e-3);
     let diffuse_color = base.rgb * (1.0 - metallic);
-    let f0 = mix(vec3f(0.04), base.rgb, metallic);
+    // A window mirrors the sky with both of its faces.
+    let f0 = mix(vec3f(0.04 + 0.045 * mask.g), base.rgb, metallic);
 
     // The sun, and its glint in the clear coat. Half of a body faces away.
     let l = frame.to_sun.xyz;
@@ -857,9 +870,8 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    // A zero tint selects the material. Tinted instances can fade the
-    // complete premultiplied surface, including its specular highlights.
-    return shade_model(in, front) * select(1., in.tint.a, in.tint.a > 0.);
+    // Fade the complete premultiplied surface, including its highlights.
+    return shade_model(in, front) * presence(in.tint);
 }
 
 // Ordinary opaque parts and textured traffic shells share the same PBR
@@ -868,13 +880,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 @fragment
 fn fs_painted(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let colour = lit_model(in, front, model_paint(in), vec4f(0.));
-    return colour * select(1., in.tint.a, in.tint.a > 0.);
+    return colour * presence(in.tint);
 }
 
 // Unlit decals need no PBR work.
 @fragment
 fn fs_decal(in: VertexOut) -> @location(0) vec4f {
-    return unlit_model(in, model_paint(in).base);
+    return unlit_model(in, model_paint(in).base) * presence(in.tint);
 }
 
 // GLSL cannot textureLoad a depth texture. Save the exact depth bits in
@@ -924,11 +936,9 @@ struct ShadowIn {
 @vertex
 fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4f {
     let model = instances[v.instance].model;
-    let tint = instances[v.instance].tint;
-    // Shorten just the projected shadow as a roadside strip fades.
+    // The shadow of a fading copy sinks into the ground.
     let p = model * vec4f(v.position, 1.0);
-    let height = select(1., tint.a, tint.a > 0.);
-    return frame.shadow * vec4f(p.x, p.y * height, p.zw);
+    return frame.shadow * vec4f(p.x, p.y * presence(instances[v.instance].tint), p.zw);
 }
 
 @vertex

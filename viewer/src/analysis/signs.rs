@@ -8,6 +8,8 @@ use crate::log::model::Landmark;
 
 /// Speed sign class (value = the limit).
 pub const SPEED_SIGN: u8 = 68;
+/// Bars across the road for people on foot.
+pub const CROSSWALK: u8 = 29;
 /// A painted bicycle.
 pub const BICYCLE: u8 = 63;
 /// Painted arrow plane, metres (width across, length along the lane).

@@ -54,6 +54,12 @@ impl Rig {
         self.hubs[2].z - self.hubs[0].z
     }
 
+    /// How wide it stands over its tyres, and its axles, front first.
+    pub fn stance(&self) -> (f32, [f32; 2]) {
+        const TYRE: f32 = 0.24;
+        (self.hubs[1].x - self.hubs[0].x + TYRE, [self.hubs[0].z, self.hubs[2].z])
+    }
+
     /// All four wheels have their own mounts, where ours are.
     pub fn mounted(&self) -> bool {
         let [lf, rf, lr, rr] = self.hubs;
@@ -179,6 +185,19 @@ impl Rig {
             steering * Mat4::from_translation(Vec3::new(hub.x, 0.016, hub.z))
                 * Mat4::from_scale(Vec3::new(1.75 * r, 1., 2.3 * r))
         }))
+    }
+
+    /// Leans the body on its springs and lifts the axles over a bump.
+    pub fn ride(&self, joints: &mut [Mat4; JOINTS], ride: &crate::analysis::ride::Ride) {
+        let middle = Vec3::new(0., self.hubs[0].y, (self.hubs[0].z + self.hubs[2].z) * 0.5);
+        let body = ride.body(middle);
+        for (i, joint) in joints.iter_mut().enumerate() {
+            *joint = match i {
+                1 | 2 | 5 | 6 => Mat4::from_translation(Vec3::Y * ride.axles[0]),
+                3 | 4 => Mat4::from_translation(Vec3::Y * ride.axles[1]),
+                _ => body,
+            } * *joint;
+        }
     }
 
     pub fn transforms(&self, meters: [f64; 4], steering: f32) -> [Mat4; JOINTS] {

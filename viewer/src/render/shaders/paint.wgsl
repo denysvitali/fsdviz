@@ -134,44 +134,57 @@ struct RibbonOut {
     @location(0) world: vec3f,
     @location(1) color: vec4f,
     @location(2) guide: vec4f,
+    @location(3) plan: vec3f,
 }
 
 // The path carries lateral and longitudinal coordinates in one strip.
 @vertex
-fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) guide: vec4f) -> RibbonOut {
+fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(2) guide: vec4f, @location(3) plan: vec3f) -> RibbonOut {
     let world = place(position);
     var out: RibbonOut;
     out.clip = frame.view_proj * vec4f(world, 1.0);
     out.world = world;
     out.color = color;
     out.guide = guide;
+    out.plan = plan;
     return out;
 }
 
-// Replay's path: a clear body with a bright rim, a soft glow on the
-// asphalt beside it, and colour that lightens toward the goal.
-fn recorded_path(x: f32, distance: f32, total: f32, engaged: bool, aa: f32) -> vec4f {
-    let run = smoothstep(0., max(total, 8.), distance);
-    let body = 1. - smoothstep(0.94 - aa, 0.94 + aa, x);
-    let inset = (x - 0.88) / (0.07 + aa);
-    let rim = exp2(-inset * inset) * body;
-    // Reaches zero inside the strip, which ends at 1.25.
-    let halo = pow(saturate(1. - smoothstep(0.86, 1.24, x)), 2.) * (1. - body);
-    var low = rgb(0x1558f0u);
-    var high = rgb(0x35b4ffu);
-    var light = rgb(0x9fdcffu);
-    var solid = mix(0.86, 0.72, run);
-    var glow = 0.30;
+// Half the width of a page's path and how far its tip points, metres.
+const PATH_HALF: f32 = 0.92;
+const PATH_TIP: f32 = 1.3;
+
+// A page's path: the ground the car means to cover, as wide as itself. The
+// road shows through, the edges and the tip are crisp. A line crosses it for
+// every second, and it turns amber where the car means to brake. `inside`:
+// metres from the outline inwards, `pixel` its size there and along the path.
+fn recorded_path(inside: f32, along: f32, total: f32, plan: vec3f, engaged: bool, pixel: vec2f) -> vec4f {
+    let run = smoothstep(4., max(total, 12.), along);
+    var low = rgb(0x2a86ffu);
+    var high = rgb(0x57b2ffu);
+    var light = rgb(0xc4e3ffu);
+    var solid = mix(0.60, 0.46, run);
     if (!engaged) {
         low = rgb(0x8290a2u);
         high = rgb(0xaab6c4u);
         light = rgb(0xdde5eeu);
-        solid = 0.36;
-        glow = 0.12;
+        solid = 0.32;
     }
-    let centre = mix(low, high, run) * (1. + 0.16 * (1. - x * x) * body);
-    let color = mix(centre, light, rim * 0.62);
-    return vec4f(color, max(mix(solid, 0.96, rim * 0.5) * body, glow * halo));
+    // Through a pale band: halfway from blue to amber lies mud.
+    let brakes = smoothstep(0.25, 0.75, plan.y);
+    let fill = mix(mix(mix(low, high, run), rgb(0xff9d17u), brakes), vec3f(0.80), 2.2 * brakes * (1. - brakes));
+    let line = mix(light, rgb(0xffe2a8u), brakes);
+    let body = saturate(inside / pixel.x + 0.5);
+    let thick = max(0.055, 1.2 * pixel.x);
+    let rim = 1. - smoothstep(thick - 0.5 * pixel.x, thick + 0.5 * pixel.x, inside);
+    // The tip is the last of them. Where the car crawls they would merge.
+    let nth = round(plan.x);
+    let off = abs(plan.x - nth) * plan.z;
+    let bar = max(0.06, 0.6 * pixel.y);
+    let second = (1. - smoothstep(bar - 0.5 * pixel.y, bar + 0.5 * pixel.y, off))
+        * step(0.5, nth) * smoothstep(1.6, 2.6, plan.z) * step(PATH_TIP + 0.6, total - along);
+    let mark = max(rim, 0.8 * second);
+    return vec4f(mix(fill, line, mark), mix(solid, 0.95, mark) * body);
 }
 
 // Both styles use the same forecast geometry and taper. Thread keeps
@@ -199,7 +212,9 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     let width = mix(0.08, 1., sqrt(fade));
     let across = side / width;
     // Derivatives need uniform control flow: taken before any branch.
-    let side_step = fwidth(side);
+    let inside = min(PATH_HALF * (1. - side), (remaining - PATH_TIP * side) * (PATH_HALF / length(vec2f(PATH_HALF, PATH_TIP))));
+    let inside_step = max(fwidth(inside), 0.002);
+    let at_step = max(fwidth(at), 0.002);
     let aa = clamp(fwidth(across) * 0.5, 0.012, 0.32);
     let line = distance + 0.83 * across;
     let pixel = clamp(fwidth(line) * 0.5, 0.02, 1.);
@@ -227,14 +242,9 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
         color = mix(color, rgb(0x07518eu), arrow);
         alpha = mix(alpha, 0.98, arrow) * fade * smoothstep(0., 1.8, at);
     } else if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
-        // Narrows to a rounded tip and dissolves over the same stretch.
-        let reach = clamp(in.guide.z * 0.42, 0.01, 14.);
-        let left = saturate(remaining / reach);
-        let taper = mix(0.34, 1., sqrt(1. - (1. - left) * (1. - left)));
-        let x = side / taper;
-        let path = recorded_path(x, distance, in.guide.z - flat.paint.x, in.guide.w > 0., clamp(side_step / taper * 0.6, 0.012, 0.3));
+        let path = recorded_path(inside, distance, in.guide.z - flat.paint.x, in.plan, in.guide.w > 0., vec2f(inside_step, at_step));
         color = path.rgb;
-        alpha = path.a * smoothstep(0., 0.75, left) * smoothstep(0., clamp(in.guide.z * 0.3, 0.01, 1.8), distance);
+        alpha = path.a * smoothstep(0., clamp(in.guide.z * 0.3, 0.01, 1.8), distance);
     } else if (in.guide.w > 1.5) {
         alpha *= 1. - smoothstep(0.32, 1., side);
     } else if (in.guide.w != 0.) {

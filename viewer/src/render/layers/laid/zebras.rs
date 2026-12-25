@@ -109,13 +109,17 @@ impl Band {
         (place.off < 3. && ((b[0] - a[0]) * along[0] + (b[1] - a[1]) * along[1]).abs() < 0.7).then_some(place.at)
     }
 
-    /// Bars for a zebra no scan saw, as wide as the road is here.
-    pub(super) fn zebra(&self, zebra: &Zebra, widths: [&Widths; 2]) -> Vec<Stripe> {
+    /// Bars for a zebra no scan saw, as wide as the road is here: as `seen`
+    /// and as `mapped`, 0 off the map.
+    pub(super) fn zebra(&self, zebra: &Zebra, seen: [&Widths; 2], mapped: &Widths) -> Vec<Stripe> {
         let Place { off, at, right, .. } = self.track.locate(zebra.at);
         let beside = if right { off } else { -off };
-        let reach = |side: usize, mapped: f64| {
-            let paved = cell(self.index, at).map_or(0., |c| widths[0][c][side].max(widths[1][c][side]));
-            mapped.max(paved.min(mapped + WIDER))
+        let cell = cell(self.index, at);
+        let reach = |side: usize, own: f64| {
+            // The zebra can be from a later map than the kerb.
+            let own = cell.map(|c| mapped[c][side]).filter(|w| *w > 0.).unwrap_or(own);
+            let paved = cell.map_or(0., |c| seen[0][c][side].max(seen[1][c][side]));
+            own.max(paved.min(own + WIDER))
         };
         let (left, right) = (reach(0, zebra.half - beside), reach(1, zebra.half + beside));
         let [x, z] = to_scene(&self.origin, zebra.at);
@@ -133,14 +137,14 @@ impl Band {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tests::{at, channels, drive}, Laid};
+    use super::super::{course::Course, tests::{at, channels, drive, kerb}, Laid};
+    use crate::render::layers::street_map::raster::Segment;
+    use crate::scenery::details::Class;
     use super::*;
     use crate::analysis::road_paint::PaintRules;
 
-    /// The bars drawn at `time` of 200 m eastwards with `zebras` on the
-    /// map, by metres driven and left of the path. Lines of the street that
-    /// reach into them are counted.
-    fn bars(log: &Log, time: f64, zebras: &[Zebra]) -> (Vec<[i32; 2]>, usize) {
+    /// The road laid at `time` with `zebras` on the map.
+    fn laid(log: &Log, time: f64, zebras: &[Zebra]) -> (Laid, PoseSample) {
         let pose = at(log, time);
         let place = |pose: &PoseSample| zebras.iter().map(|z| {
             let [a, b] = [0., 1.].map(|k| to_scene(pose, [z.at[0] + k * z.along[0], z.at[1] + k * z.along[1]]));
@@ -151,6 +155,14 @@ mod tests {
         for map in [Map::NONE, Map { version: 1, zebras: &place, ..Map::NONE }] {
             while laid.step(log, &pose, PaintRules::default(), true, &map) == Some(true) {}
         }
+        (laid, pose)
+    }
+
+    /// The bars drawn at `time` of 200 m eastwards with `zebras` on the
+    /// map, by metres driven and left of the path. Lines of the street that
+    /// reach into them are counted.
+    fn bars(log: &Log, time: f64, zebras: &[Zebra]) -> (Vec<[i32; 2]>, usize) {
+        let (laid, pose) = laid(log, time, zebras);
         let (origin, strokes, [bars, _]) = laid.paint(&pose).unwrap();
         let mut out: Vec<_> = bars.iter().map(|b| to_plane(&origin, [b.x, b.z]).map(|v| v.round() as i32)).collect();
         out.sort_unstable();
@@ -172,7 +184,7 @@ mod tests {
     fn a_zebra_no_scan_saw_is_drawn_once_across_the_road() {
         let log = drive();
         assert_eq!(bars(&log, 5., &[]).0, [[0; 2]; 0]);
-        let wanted: Vec<_> = (-1..=4).map(|y| [84, y]).collect();
+        let wanted: Vec<_> = (-2..=4).map(|y| [84, y]).collect();
         for time in [3., 5., 7.5] {
             // Two tiles know it, a metre apart.
             let (drawn, lines) = bars(&log, time, &[ROAD, Zebra { at: [85.2, 1.5], ..ROAD }]);
@@ -181,6 +193,47 @@ mod tests {
         // On a street that parts from ours, and on a road beside it.
         let elsewhere = [Zebra { along: [0.7, 0.7], ..ROAD }, Zebra { at: [84.4, 9.], ..ROAD }];
         assert_eq!(bars(&log, 5., &elsewhere).0, [[0; 2]; 0]);
+    }
+
+    #[test]
+    fn bars_that_fit_leave_the_kerb_alone_and_others_get_room() {
+        let log = drive();
+        let road = |zebras: &[Zebra]| {
+            let ((laid, pose), mut road) = (laid(&log, 5., zebras), Course::default());
+            while road.follow(&laid, &pose).unwrap() {}
+            road
+        };
+        let (plain, crossed) = (road(&[]), road(&[Zebra { at: [84.4, 0.], half: 2.6, ..ROAD }]));
+        for m in (0..40).map(|i| 75. + 0.5 * f64::from(i)) {
+            assert_eq!(kerb(&crossed, m), kerb(&plain, m), "{m}");
+        }
+        // Bars up to 4.3 m to the left widen it there, with no gap between.
+        let [left, right] = kerb(&road(&[ROAD]), 84.4);
+        assert!((left - 5.).abs() < 0.1 && right == kerb(&plain, 84.4)[1], "{left} {right}");
+    }
+
+    /// A later map says our own road is wider, and so its zebra is.
+    #[test]
+    fn bars_fit_the_road_that_was_laid_before_them() {
+        let log = drive();
+        let pose = at(&log, 5.);
+        let mut laid = Laid::default();
+        for (version, half) in [(1, 3.2_f32), (2, 4.4)] {
+            let [a, b] = [60., -60.].map(|z| glam::Vec2::new(0., z));
+            let own = Segment { a, b, half, ends: [false; 2], structure: false, class: Class::Residential };
+            let streets = |_: &PoseSample| Some(Mapped { roads: vec![own], ..Default::default() });
+            let zebras = |pose: &PoseSample| {
+                let [at, on] = [84.4, 83.4].map(|m| to_scene(pose, [m, 0.]));
+                vec![Zebra { at, along: [on[0] - at[0], on[1] - at[1]], half: half.into() }]
+            };
+            let map = Map { version, zebras: &zebras, streets: &streets, ..Map::NONE };
+            while laid.step(&log, &pose, PaintRules::default(), true, &map) == Some(true) {}
+        }
+        let mut road = Course::default();
+        while road.follow(&laid, &pose).unwrap() {}
+        for m in [pose.meters, 84.4, 100.] {
+            assert!(kerb(&road, m).iter().all(|w| (w - 3.2).abs() < 0.1), "{m}: {:?}", kerb(&road, m));
+        }
     }
 
     #[test]

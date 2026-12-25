@@ -9,8 +9,8 @@ use super::traffic_mesh::{self as tm, matte, set_instances, track_matrix, unlit}
 use super::traffic_models;
 use crate::analysis::traffic_body::{drop_doubles, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
-use crate::analysis::velocity::WheelTravel;
-use crate::log::model::{Indicator, Track};
+use crate::analysis::velocity::{velocity, WheelTravel};
+use crate::log::model::{Indicator, Log, Track};
 use crate::render::assets::{self, Asset};
 use crate::render::camera::Frustum;
 use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
@@ -18,6 +18,7 @@ use crate::render::glb;
 use crate::render::material::{Alpha, Lamp, MaterialParams};
 use crate::render::model::{GpuModel, TrafficCopies, Uploader};
 use crate::render::renderer::{ModelId, Renderer};
+use crate::render::sight::{self, BUMPER};
 use crate::render::uniforms::Instance;
 use glam::{Mat4, Vec2, Vec3};
 use std::cell::RefCell;
@@ -82,6 +83,8 @@ struct Pools {
     parked: [usize; 2],
     shadow: usize,
     turn_arrow: usize,
+    hazard: usize,
+    bracket: usize,
 }
 
 impl Pools {
@@ -120,6 +123,8 @@ pub struct Traffic {
     /// Rare models on their way or here, and how many are on their way.
     service: [Option<Cell<Option<VehicleModel>>>; SERVICE],
     awaited: usize,
+    /// Packets of a recording searched for those who need one.
+    scouted: usize,
     /// Load state for the Layers panel.
     missing: Vec<&'static str>,
     travel: WheelTravel,
@@ -127,17 +132,23 @@ pub struct Traffic {
     drawn: Vec<Track>,
 }
 
-async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
-    let bytes = assets::load(asset).await?;
-    let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
-    let (quad, shadow) = traffic_models::footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
+/// The shade on the road under a vehicle this wide and long, whose axles are
+/// so far behind its middle.
+pub fn underbody(up: &Uploader, size: Vec3, axles: &[f32]) -> GpuModel {
+    let (quad, shadow) = traffic_models::footprint(size, axles);
     let texture = tm::mipped_texture(up, traffic_models::SHADOW_EDGE as u32, &shadow, wgpu::TextureFormat::Rgba8Unorm);
     let params = MaterialParams {
         alpha: Alpha::Batched, base_texture: Some(0), order: 18,
         lamp: Lamp { surface: Lamp::FOOTPRINT, ..Lamp::default() },
         ..unlit(true)
     };
-    let ground = GpuModel::from_parts(up, &[(quad, params)], Some(&texture));
+    GpuModel::from_parts(up, &[(quad, params)], Some(&texture))
+}
+
+async fn vehicle(up: &Uploader, asset: Asset) -> Result<VehicleModel, String> {
+    let bytes = assets::load(asset).await?;
+    let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
+    let ground = underbody(up, v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
     let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
     let mut model = GpuModel::upload(up, v.data).await?;
     model.bind_joints(v.axles.len() + 1, &v.joints);
@@ -189,12 +200,22 @@ impl Traffic {
         true
     }
 
-    /// Fetches the model of a rare class when the first one turns up.
-    fn enlist(&mut self, r: &mut Renderer, tracks: &[Track]) {
+    /// Fetches the model of a rare class when the first one turns up. A
+    /// recording says who will, so theirs are here before they are.
+    fn enlist(&mut self, r: &mut Renderer, f: &Frame, tracks: &[Track]) {
+        const PACKETS: usize = 2000;
         let Some(pools) = &mut self.pools else { return };
+        let mut seen = 0u64;
+        let mut scout = |tracks: &[Track]| for t in tracks { seen |= 1 << t.kind.min(63) };
+        scout(tracks);
+        if !f.live_edge {
+            let ahead = self.scouted.min(f.log.tracks.len())..f.log.tracks.len().min(self.scouted + PACKETS);
+            self.scouted = ahead.end;
+            ahead.for_each(|i| scout(f.log.tracks.items(i)));
+        }
         for (i, (kind, asset)) in Asset::SERVICE.into_iter().enumerate() {
             let Some(cell) = &self.service[i] else {
-                if tracks.iter().any(|t| t.kind == kind) {
+                if seen & 1 << kind != 0 {
                     let cell = Cell::default();
                     self.service[i] = Some(cell.clone());
                     self.awaited += 1;
@@ -245,8 +266,8 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
         Pools::slot(&mut slots, r, mesh.upload(&up, matte(0.91), matte(0.91)))
     });
     let shadow = Pools::slot(&mut slots, r, tm::contact_shadow(&up, 1.0));
-    let turn_arrow = Pools::slot(&mut slots, r, indicators::arrow(&up));
-    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, turn_arrow }
+    let [turn_arrow, hazard, bracket] = indicators::symbols(&up).map(|m| Pools::slot(&mut slots, r, m));
+    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, turn_arrow, hazard, bracket }
 }
 
 // Stock warning and minor-warning tints are both red. The independent
@@ -268,6 +289,27 @@ fn traffic_finish(mut body: Instance, t: &Track, signaling: bool) -> Instance {
     body
 }
 
+/// The ID of whom the car follows, and how much of the mark for it shows: it
+/// comes and goes gently, without a flash for somebody passing by.
+fn followed(log: &Log, time: f64) -> Option<(u16, f32)> {
+    const EASE: f64 = 0.4;
+    let now = log.tracks.sample(time)?;
+    let id = log.followed(now)?.id;
+    let same = |k: usize| log.followed(k).is_some_and(|t| t.id == id);
+    let (mut since, mut until) = (0., EASE);
+    for k in (0..=now).rev().take_while(|&k| same(k)) {
+        since = time - log.tracks.time(k);
+        if since > EASE { break; }
+    }
+    for k in now + 1..log.tracks.len() {
+        let left = log.tracks.time(k) - time;
+        if left > EASE { break; }
+        if !same(k) { until = left; break; }
+    }
+    let shows = (since.min(until) / EASE).clamp(0., 1.) as f32;
+    Some((id, shows * shows * (3. - 2. * shows)))
+}
+
 impl SceneLayer for Traffic {
     fn name(&self) -> &'static str {
         "traffic"
@@ -284,7 +326,7 @@ impl SceneLayer for Traffic {
         let speed = f.log.speed.sample(f.time).map(|&s| f64::from(s));
         let signaling = f.log.signaling(f.time);
         let yaw_rate = f.log.motion.sample(f.time).map(|m| f64::from(m.yaw_rate));
-        self.enlist(r, tracks);
+        self.enlist(r, f, tracks);
         let wheels = self.travel.update(tracks, f.time, speed, yaw_rate);
         let pools = self.pools.as_mut().expect("polled");
         for s in &mut pools.slots {
@@ -325,6 +367,8 @@ impl SceneLayer for Traffic {
             }
         }
         let arrows = f.layers.has(Toggle::TurnArrows);
+        // Part of the plan, on a page. The car's own panel stays like Tesla's.
+        let leader = followed(f.log, f.time).filter(|_| r.recorded.is_some() && !signals_only && f.layers.has(Toggle::Route));
         let dusk = r.after_dark();
         let projection = r.camera.view_projection();
         let frustum = Frustum::new(projection);
@@ -347,9 +391,17 @@ impl SceneLayer for Traffic {
                 continue;
             }
             let kind = shape(t);
+            // Nothing pops in a replay, or hides the car it follows.
+            let opacity = if f.live_edge || inspect { 1. } else { body.presence * clearance(t, eye) };
+            if opacity < 0.02 { continue; }
             let special = Rider::special(t).is_some();
-            let service = Asset::SERVICE.iter().position(|s| s.0 == t.kind)
-                .map(|i| VEHICLES + i).filter(|&k| pools.vehicles[k].is_some());
+            let rare = Asset::SERVICE.iter().position(|s| s.0 == t.kind);
+            let service = rare.map(|i| VEHICLES + i).filter(|&k| pools.vehicles[k].is_some());
+            // A box truck that turns into a fire engine is worse than a
+            // short wait for the fire engine.
+            if service.is_none() && !f.live_edge && rare.is_some_and(|i| !self.missing.contains(&Asset::SERVICE[i].1.name())) {
+                continue;
+            }
             let vehicle = service.or(kind.vehicle().filter(|&k| !special && pools.vehicles[k].is_some()));
             let mut lit = [false; 2];
             if let Some(direction) = t.indicator {
@@ -360,14 +412,21 @@ impl SceneLayer for Traffic {
                         continue;
                     }
                     lit[i] = blink;
-                    if arrows && !matches!(kind, Shape::Pedestrian | Shape::Animal) {
-                        let sign = if side == Indicator::Left { -1. } else { 1. };
-                        if let Some(m) = indicators::arrow_pose(&r.camera, r.css_height(), t, sign) {
-                            let amber = if blink { 0xffbd15 } else { 0xdc7300 };
-                            pools.push(pools.turn_arrow, Instance::new(ground * m).with_tint(amber));
-                        }
+                }
+                if arrows && !matches!(kind, Shape::Pedestrian | Shape::Animal) {
+                    let (slot, pose) = match direction {
+                        Indicator::Both => (pools.hazard, indicators::hazard_pose(&r.camera, r.css_height(), t)),
+                        Indicator::Left => (pools.turn_arrow, indicators::arrow_pose(&r.camera, r.css_height(), t, -1.)),
+                        Indicator::Right => (pools.turn_arrow, indicators::arrow_pose(&r.camera, r.css_height(), t, 1.)),
+                    };
+                    if let Some(m) = pose {
+                        let amber = if blink { 0xffbd15 } else { 0xdc7300 };
+                        pools.push(slot, Instance::new(ground * m).with_tint(amber).faded(opacity));
                     }
                 }
+            }
+            if let Some((_, shows)) = leader.filter(|l| l.0 == t.id && l.1 > 0.02) {
+                pools.push(pools.bracket, Instance::new(ground * indicators::bracket_pose(t)).with_tint(super::ribbon::AZURE).faded(shows * opacity));
             }
             let distance = wheel.map_or(0.0, |p| p.distance);
             // The log has turn signals, but no traffic headlight state.
@@ -387,29 +446,25 @@ impl SceneLayer for Traffic {
                 } else {
                     i.with_tint(NEUTRALS[usize::from(body.look) % NEUTRALS.len()])
                 };
-                traffic_finish(base, t, signaling)
+                traffic_finish(base, t, signaling).faded(opacity)
             };
             // Parked rows stay dark, also when tracking noise in a turn
             // seems to move them. A car that drove up keeps its lamps on
             // through a red light.
             let noise = 3. + 0.04 * f64::from(t.x.hypot(t.y));
-            let driven = lights && wheel.is_some_and(|p| p.speed.abs() > noise || p.distance.abs() > 4.);
+            let driven = lights && match body.source {
+                Source::Bridged => velocity(t, speed, yaw_rate).speed.is_some_and(|v| v / 3.6 > noise),
+                _ => wheel.is_some_and(|p| p.speed.abs() > noise || p.distance.abs() > 4.),
+            };
             if driven && dusk > 0. && !matches!(kind, Shape::Pedestrian | Shape::Animal | Shape::Bicycle) {
                 let forward = Vec3::new(t.yaw.sin(), 0., -t.yaw.cos());
-                glow::vehicle(centre, forward, size, kind == Shape::Motorcycle, 1., &mut r.emitters);
+                glow::vehicle(centre, forward, size, kind == Shape::Motorcycle, opacity, &mut r.emitters);
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_ref()) {
                 // The flat quad uses its Y axis to carry the actual track height.
                 let mut footprint = Instance::new(stood(Vec3::new(v.size.x, 1., v.size.z)));
                 footprint.lamps[2] = spill;
-                pools.push(v.ground, footprint);
-            }
-            // A tailgater's roof would fill the picture. Its footprint stays.
-            if !f.live_edge && !inspect && hides_car(t, eye) {
-                if vehicle.is_none() {
-                    pools.push(pools.shadow, Instance::new(stood(Vec3::ONE)));
-                }
-                continue;
+                pools.push(v.ground, footprint.faded(opacity));
             }
             if let Some(v) = vehicle.and_then(|k| pools.vehicles[k].as_mut()) {
                 // The footprint, lights and arrows have their own reach.
@@ -419,7 +474,8 @@ impl SceneLayer for Traffic {
                 let visible = frustum.intersects(base, middle, v.half);
                 let casts = sun.as_ref().is_some_and(|view| view.intersects(base, middle, v.half));
                 if !visible && !casts { continue; }
-                let mut body = finish(Instance::new(base)).with_lamps(lit, lights, false);
+                // Lamps tell who drives from who is parked.
+                let mut body = finish(Instance::new(base)).with_lamps(lit, driven, false);
                 if r.live.is_some() && lights {
                     // A dim lens is still visible by reflected light.
                     body.lamps[2] = if r.night {
@@ -449,7 +505,7 @@ impl SceneLayer for Traffic {
                     let m = stood(size);
                     pools.push(slot, finish(Instance::new(m)));
                     let shade = Mat4::from_scale(Vec3::new(size.x * 1.55, 1., size.z * 1.75));
-                    pools.push(pools.shadow, Instance::new(m * shade));
+                    pools.push(pools.shadow, Instance::new(m * shade).faded(opacity));
                 }
                 _ => {
                     let p = &pools.riders[Rider::of(t) as usize];
@@ -465,7 +521,7 @@ impl SceneLayer for Traffic {
                     if f.live_edge && !inspect && kind == Shape::Block {
                         let opacity = block_opacity(t, eye);
                         if opacity < 1. {
-                            object.tint[3] = opacity;
+                            object = object.faded(opacity);
                             body_slot = pools.foreground_block;
                         }
                     }
@@ -473,11 +529,12 @@ impl SceneLayer for Traffic {
                     if let Some(wheel) = wheel {
                         let spin = wheel_spin(distance, f64::from(radius), f64::from(t.height / size.y)) as f32;
                         for z in axles {
-                            pools.push(wheel, Instance::new(m * Mat4::from_translation(Vec3::new(0.0, radius, z)) * Mat4::from_rotation_x(spin)));
+                            let hub = Mat4::from_translation(Vec3::new(0.0, radius, z));
+                            pools.push(wheel, Instance::new(m * hub * Mat4::from_rotation_x(spin)).faded(opacity));
                         }
                     }
                     let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
-                    pools.push(pools.shadow, Instance::new(m * blob));
+                    pools.push(pools.shadow, Instance::new(m * blob).faded(opacity));
                 }
             }
         }
@@ -526,11 +583,14 @@ fn on_ground(t: &Track, height: impl Fn(Vec2) -> f32) -> Mat4 {
     Mat4::from_translation(foot + up) * Mat4::from_axis_angle(Vec3::new(-ahead.y, 0., ahead.x), climb.atan()) * Mat4::from_translation(-foot)
 }
 
-/// Whether a road user behind the car hides its rear bumper from the camera.
-fn hides_car(t: &Track, eye: Vec3) -> bool {
-    // The scene's origin is the rear axle.
-    let bumper = Vec3::new(0., 0.3, 1.);
-    t.x < 0. && box_hit(t, eye, bumper - eye).is_some_and(|d| d < 1.)
+/// How solid a replay draws a road user.
+fn clearance(t: &Track, eye: Vec3) -> f32 {
+    let centre = Vec3::new(-t.y, t.height / 2., -t.x);
+    let (undo, half) = (Mat4::from_rotation_y(t.yaw), Vec3::new(t.width, t.height, t.length) / 2.);
+    sight::clearance(eye, BUMPER, 0., |p| {
+        let q = undo.transform_vector3(p - centre).abs() - half;
+        q.max(Vec3::ZERO).length() + q.max_element().min(0.)
+    })
 }
 
 /// An unclassified truck-sized box can fill the chase camera with a
@@ -540,10 +600,9 @@ fn block_opacity(t: &Track, eye: Vec3) -> f32 {
     if t.x >= 0. || t.alert.state != 0 || t.alert.headway != 0 || t.alert.lead {
         return 1.;
     }
-    let bumper = Vec3::new(0., 0.3, 1.);
-    let ray = bumper - eye;
+    let ray = BUMPER - eye;
     let Some(entry) = box_hit(t, eye, ray).filter(|&d| d < 1.) else { return 1. };
-    let exit = 1. - box_hit(t, bumper, -ray).unwrap_or(1.);
+    let exit = 1. - box_hit(t, BUMPER, -ray).unwrap_or(1.);
     let thickness = (exit - entry) * ray.length();
     1. - 0.82 * (thickness / 1.5).clamp(0., 1.)
 }
@@ -572,14 +631,22 @@ pub fn box_hit(t: &Track, origin: Vec3, direction: Vec3) -> Option<f32> {
 }
 
 #[test]
-fn only_a_vehicle_between_camera_and_car_hides_it() {
+fn only_what_comes_between_the_camera_and_the_car_turns_to_glass() {
     let car = |x, y| crate::analysis::velocity::test_track(1, 1, x, y, 0.);
     let chase = Vec3::new(0., 3.4, 9.);
-    assert!(hides_car(&car(-5.5, 0.), chase));
-    assert!(!hides_car(&car(-5.5, 3.5), chase), "in the next lane");
-    assert!(!hides_car(&car(8., 0.), chase), "ahead");
-    assert!(!hides_car(&car(-14., 0.), chase), "behind the camera");
-    assert!(!hides_car(&car(-5.5, 0.), Vec3::new(0., 60., 2.)), "seen from above");
+    assert!((0.1..0.3).contains(&clearance(&car(-5.5, 0.), chase)));
+    assert_eq!(clearance(&car(-5.5, 3.5), chase), 1., "in the next lane");
+    assert_eq!(clearance(&car(8., 0.), chase), 1., "ahead");
+    assert_eq!(clearance(&car(-16., 0.), chase), 1., "behind the camera");
+    assert_eq!(clearance(&car(-5.5, 0.), Vec3::new(0., 60., 2.)), 1., "seen from above");
+    assert!(clearance(&car(-9., 0.), Vec3::new(0., 1.2, 9.)) < 0.02, "the camera is inside");
+    // Parked beside the road, with the camera swinging low behind it. No
+    // step on the way is one the eye would catch.
+    let parked = car(-3., -3.2);
+    let swing = |k: f32| Vec3::new(4.2 * k, 3.7 - 2.6 * k, 8.);
+    let shown: Vec<f32> = (0..=60u8).map(|i| clearance(&parked, swing(f32::from(i) / 60.))).collect();
+    assert!(shown[0] == 1. && shown[60] < 0.3, "{shown:?}");
+    assert!(shown.windows(2).all(|w| (w[0] - w[1]).abs() < 0.12), "{shown:?}");
 }
 
 #[test]

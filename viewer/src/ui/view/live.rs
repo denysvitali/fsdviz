@@ -5,6 +5,7 @@ use super::{
     RecordFile,
 };
 use crate::{
+    analysis::ride::driving,
     render::camera::View,
     ui::{layers::{DisplayMode, Layers}, live::{Clock, Window}},
 };
@@ -79,9 +80,10 @@ impl LiveScene {
     }
 
     /// Request another animation callback only while a fresh observation
-    /// is pending or the car camera is held or easing back in Park.
+    /// is pending or the car camera is held or easing back.
     pub fn draw(&mut self, now: f64) -> bool {
-        let camera = self.scene.step_input(now);
+        let moving = { let log = self.live.drive.log(); driving(&log, log.duration) };
+        let camera = self.scene.step_input(now, moving);
         if camera {
             self.clock.redraw();
         }

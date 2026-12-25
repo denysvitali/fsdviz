@@ -5,7 +5,7 @@
 //! a heading, so their shapes stay close to round.
 use super::lettering::polyline;
 use super::traffic_mesh::{hex, Mesh};
-use crate::analysis::obstacles::Obstacle;
+use crate::analysis::obstacles::{hump, Obstacle, BUMP};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::PI;
 
@@ -34,15 +34,36 @@ fn barrier(m: &mut Mesh) {
     m.rounded_box(v(0.0, 0.62, 0.0), v(1.01, 0.14, 0.51), hex(WHITE), 0.03);
 }
 
-/// A lost load: a cardboard box, a tyre and two planks, all paler than the
-/// road.
-fn debris(m: &mut Mesh) {
-    let (card, wood) = (hex(0xb98a55), hex(0xd8b983));
-    m.rounded_box(v(-0.22, 0.16, -0.08), v(0.42, 0.32, 0.34), card, 0.015);
-    m.rounded_box(v(-0.22, 0.322, -0.08), v(0.07, 0.006, 0.342), hex(0xe5d3ad), 0.002);
-    m.torus(Mat4::from_translation(v(0.28, 0.08, -0.05)) * Mat4::from_rotation_x(PI / 2.0), 0.2, 0.075, hex(0x33363a));
-    for (a, b) in [(v(-0.5, 0.03, 0.2), v(0.42, 0.03, 0.3)), (v(-0.3, 0.09, 0.32), v(0.5, 0.17, 0.02))] {
-        m.limb(a, b, 0.03, wood);
+/// Lost loads, one of them per debris report: a parcel burst open, a wheel, a
+/// broken pallet. All paler than the road, and each easy to tell from afar.
+fn debris(m: &mut Mesh, which: usize) {
+    let (card, inside, wood) = (hex(0xc39560), hex(0x8f6a40), hex(0xd8b983));
+    match which {
+        0 => {
+            let at = Mat4::from_translation(v(-0.18, 0.2, -0.04));
+            m.rounded_box(v(-0.18, 0.2, -0.04), v(0.6, 0.4, 0.46), card, 0.012);
+            m.rounded_box(v(-0.18, 0.402, -0.04), v(0.5, 0.006, 0.36), inside, 0.002);
+            for (side, open) in [(-1., 0.5), (1., 1.1)] {
+                let flap = at * Mat4::from_translation(v(side * 0.3, 0.2, 0.)) * Mat4::from_rotation_z(-side * open);
+                m.block(flap * Mat4::from_translation(v(side * 0.12, 0., 0.)), v(0.24, 0.01, 0.44), card);
+            }
+            m.rounded_box(v(0.36, 0.09, 0.2), v(0.3, 0.18, 0.26), hex(0xe5d3ad), 0.012);
+        }
+        1 => {
+            let flat = Mat4::from_translation(v(0., 0.1, 0.)) * Mat4::from_rotation_x(PI / 2.);
+            m.torus(flat, 0.25, 0.1, hex(0x2b2e32));
+            m.cylinder(Mat4::from_translation(v(0., 0.12, 0.)), [0.17, 0.19], 0.12, 20, hex(0xb9bec4), true);
+            m.cylinder(Mat4::from_translation(v(0., 0.183, 0.)), [0.05; 2], 0.012, 12, hex(BLACK), true);
+        }
+        _ => {
+            for z in [-0.34, 0., 0.34] {
+                m.block(Mat4::from_translation(v(0., 0.05, z)), v(1.05, 0.1, 0.09), hex(0xb08f5c));
+            }
+            for (i, x) in [-0.46, -0.23, 0., 0.27, 0.5].into_iter().enumerate() {
+                let askew = [0., 0.03, -0.02, 0.22, -0.5][i];
+                m.block(Mat4::from_translation(v(x, 0.112, 0.)) * Mat4::from_rotation_y(askew), v(0.14, 0.024, 0.8), wood);
+            }
+        }
     }
 }
 
@@ -104,11 +125,33 @@ fn gate(m: &mut Mesh) {
     }
 }
 
-/// A 3.6 m hump across the lane with yellow stripes.
+/// A hump 3.6 m across the lane, in yellow and black. The stripes are one
+/// surface, so that none shows through another.
 fn bump(m: &mut Mesh) {
-    m.rounded_box(v(0.0, 0.035, 0.0), v(3.6, 0.07, 0.45), hex(BLACK), 0.03);
-    for i in 0..6 {
-        m.rounded_box(v(-1.5 + 0.6 * i as f32, 0.037, 0.0), v(0.3, 0.071, 0.452), hex(0xf2c318), 0.03);
+    const STRIPES: i32 = 8;
+    const STEPS: i32 = 12;
+    let (half, wide) = (BUMP[0], 3.6 / STRIPES as f32);
+    let along: Vec<Vec2> = (0..=STEPS).map(|i| -half + 2. * half * i as f32 / STEPS as f32).map(|z| Vec2::new(z, hump(z))).collect();
+    for k in 0..STRIPES {
+        let ink = hex(if k % 2 == 0 { 0xf2c318 } else { BLACK });
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+        for (i, p) in along.iter().enumerate() {
+            let slope = along[(i + 1).min(along.len() - 1)] - along[i.saturating_sub(1)];
+            for x in [k, k + 1] {
+                positions.push(v(-1.8 + wide * x as f32, p.y, p.x));
+                normals.push(v(0., slope.x, -slope.y).normalize());
+            }
+        }
+        for i in 0..STEPS as u32 {
+            let a = 2 * i;
+            indices.extend([a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+        }
+        m.add(ink, Mat4::IDENTITY, &positions, &normals, &indices);
+    }
+    for side in [-1., 1.] {
+        let end = Mat4::from_translation(v(side * 1.8, 0., 0.)) * Mat4::from_rotation_y(side * PI / 2.);
+        let outline: Vec<Vec2> = along.iter().map(|p| Vec2::new(-side * p.x, p.y)).collect();
+        m.polygon(end, &outline, hex(BLACK));
     }
 }
 
@@ -125,13 +168,18 @@ pub fn scale(nominal: Vec3, dimensions: [f32; 3]) -> Vec3 {
     }
 }
 
+/// How many shapes a kind comes in.
+pub fn variants(kind: Obstacle) -> usize {
+    if kind == Obstacle::Debris { 3 } else { 1 }
+}
+
 /// The illustrative template for a kind: centred on X/Z, standing on Y 0.
-pub fn template(kind: Obstacle) -> Mesh {
+pub fn template(kind: Obstacle, variant: usize) -> Mesh {
     let mut m = Mesh::new();
     match kind {
         Obstacle::Cone => cone(&mut m),
         Obstacle::Barrier => barrier(&mut m),
-        Obstacle::Debris => debris(&mut m),
+        Obstacle::Debris => debris(&mut m, variant),
         Obstacle::Arm => arm(&mut m),
         Obstacle::CrushMarker => crush_marker(&mut m),
         Obstacle::Gate => gate(&mut m),
@@ -150,15 +198,22 @@ pub use gpu::Obstacles;
 mod gpu {
     use super::*;
     use crate::analysis::landmark_hold::Held;
-    use crate::analysis::obstacles::road_obstacles;
+    use crate::analysis::obstacles::{road_obstacles, MAX_OBSTACLES};
     use crate::render::frame::{Frame, SceneLayer, Toggle};
-    use crate::render::layers::traffic_mesh::{matte, set_instances, v3};
+    use crate::render::layers::traffic_mesh::{contact_shadow, matte, set_instances, v3};
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::uniforms::Instance;
 
+    struct Model {
+        kind: Obstacle,
+        variant: usize,
+        id: ModelId,
+        size: Vec3,
+    }
+
     /// The obstacle layer.
     pub struct Obstacles {
-        models: Option<Vec<(Obstacle, ModelId, Vec3)>>,
+        models: Option<(Vec<Model>, ModelId)>,
         held: Held,
     }
 
@@ -168,34 +223,55 @@ mod gpu {
         }
     }
 
+    /// Ground it darkens, in shares of its size. What stands on thin feet or
+    /// lies flat has its own edges.
+    fn shade(kind: Obstacle) -> Option<f32> {
+        match kind {
+            Obstacle::Arm | Obstacle::Gate | Obstacle::Bump | Obstacle::CrushMarker => None,
+            Obstacle::Pole => Some(3.4),
+            _ => Some(1.75),
+        }
+    }
+
     impl SceneLayer for Obstacles {
         fn name(&self) -> &'static str {
             "obstacles"
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
-            let models = self.models.get_or_insert_with(|| {
+            let (models, shadow) = self.models.get_or_insert_with(|| {
                 let up = r.uploader();
-                Obstacle::ALL.iter().map(|&k| {
-                    let mut mesh = template(k);
+                let all = Obstacle::ALL.iter().flat_map(|&kind| (0..variants(kind)).map(move |variant| (kind, variant)));
+                let models = all.map(|(kind, variant)| {
+                    let mut mesh = template(kind, variant);
                     let size = mesh.stand();
-                    (k, r.add_model(mesh.upload(&up, matte(0.7), matte(0.7))), size)
-                }).collect()
+                    Model { kind, variant, id: r.add_model(mesh.upload(&up, matte(0.7), matte(0.7))), size }
+                }).collect();
+                (models, r.add_model(contact_shadow(&up, 0.9)))
             });
-            let placed = if f.layers.has(Toggle::Obstacles) {
+            let mut placed: Vec<Vec<Instance>> = models.iter().map(|_| vec![]).collect();
+            let mut shadows = vec![];
+            if f.layers.has(Toggle::Obstacles) {
                 // Held on the ground after the last report, except in Signals only.
                 let now = f.pose.as_ref().filter(|_| !f.layers.has(Toggle::SignalsOnly));
-                road_obstacles(&self.held.at(&f.log.landmarks, f.poses, f.time, now))
-            } else {
-                vec![]
-            };
-            for &(kind, id, size) in models.iter() {
-                let mine: Vec<Instance> = placed.iter().filter(|p| p.kind == kind).map(|p| {
-                    let pose = Mat4::from_translation(v3(p.position())) * Mat4::from_rotation_y(p.yaw as f32);
-                    Instance::new(pose * Mat4::from_scale(scale(size, p.dimensions)))
-                }).collect();
-                set_instances(r, id, &mine);
+                for (item, presence) in self.held.at(&f.log.landmarks, f.poses, f.time, now).into_iter().take(MAX_OBSTACLES) {
+                    let Some(p) = road_obstacles(&[item]).pop() else { continue };
+                    let variant = usize::from(p.id) % variants(p.kind);
+                    let Some(i) = models.iter().position(|m| m.kind == p.kind && m.variant == variant) else { continue };
+                    let presence = if f.live_edge { 1. } else { presence };
+                    let at = Mat4::from_translation(v3(p.position())) * Mat4::from_rotation_y(p.yaw as f32)
+                        * Mat4::from_scale(scale(models[i].size, p.dimensions));
+                    placed[i].push(Instance::new(at).faded(presence));
+                    if let Some(reach) = shade(p.kind) {
+                        let ground = Mat4::from_scale(Vec3::new(models[i].size.x * reach, 1., models[i].size.z * reach));
+                        shadows.push(Instance::new(at * ground).faded(presence));
+                    }
+                }
             }
+            for (model, instances) in models.iter().zip(&placed) {
+                set_instances(r, model.id, instances);
+            }
+            set_instances(r, *shadow, &shadows);
         }
     }
 }
@@ -215,13 +291,13 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_plausible_size() {
-        for kind in Obstacle::ALL {
-            let mut m = template(kind);
+        for (kind, variant) in Obstacle::ALL.into_iter().flat_map(|k| (0..variants(k)).map(move |i| (k, i))) {
+            let mut m = template(kind, variant);
             assert!(m.triangles() > 20, "{kind:?}");
             let before = m.triangles();
             let size = m.stand();
             assert_eq!(m.triangles(), before);
-            assert!(size.y > 0.05 && size.y < 1.25 && size.x < 3.8 && size.z < 0.9, "{kind:?} {size}");
+            assert!(size.y > 0.05 && size.y < 1.25 && size.x < 3.8 && size.z <= 1., "{kind:?} {variant} {size}");
         }
     }
 }

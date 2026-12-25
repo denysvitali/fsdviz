@@ -131,7 +131,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - In a big shader look up what few pixels need only where they need it, and once (`route_at`, `map_ground`). SwiftShader runs both sides of every branch: its timings follow the length of a shader and don't show what a branch saves. Count texture reads instead.
 - Light small cards that overlap (leaves) per vertex, not per pixel.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
-- Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden.
+- Overlays that fade in Car mode follow `State::hud`, not `time`. It holds while they are hidden. The driving readout stays and then changes five times a second (`glance` in [player.rs](../viewer/src/ui/view/player.rs)).
 - Work at every GPS fix must not grow with the length of the drive.
 - Search once per packet and only project per frame, as [held landmarks](../viewer/src/analysis/landmark_hold.rs) do.
 

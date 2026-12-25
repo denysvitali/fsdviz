@@ -235,6 +235,8 @@ pub struct GpuModel {
     /// A car's shell with its windows painted on (material.rs), all doors
     /// shut: nothing shows of the cabin.
     closed: bool,
+    /// Some copies are on their way in or out ([`Instance::fading`]).
+    fading: bool,
     joints: u32,
     pub(super) traffic: Option<TrafficCopies>,
     instances: Vec<Instance>,
@@ -323,6 +325,7 @@ impl GpuModel {
             max,
             visible: true,
             closed: false,
+            fading: false,
             joints: 1,
             traffic: None,
             instances: Vec::new(),
@@ -337,6 +340,7 @@ impl GpuModel {
             self.instances.clear();
             self.instances.extend_from_slice(instances);
             self.uploaded = false;
+            self.fading = instances.iter().any(Instance::fading);
             let role = |role| self.materials.iter().any(|m| m.params.role == role);
             self.closed = self.joints == JOINTS as u32 && role(Role::Shell) && !role(Role::Glass)
                 && instances.iter().skip(FIRST_PANEL).all(|panel| panel.model == instances[0].model);
@@ -364,6 +368,30 @@ impl GpuModel {
 
     pub fn part_range(&self, part: &GpuPart) -> Range<u32> {
         self.copies(part, false)
+    }
+
+    /// The visible copies of a part that are not fading, in as few draws
+    /// as possible.
+    pub fn solid(&self, part: &GpuPart) -> impl Iterator<Item = Range<u32>> + '_ {
+        let mut rest = self.part_range(part);
+        std::iter::from_fn(move || {
+            let mut end = rest.end;
+            if self.fading {
+                let fading = |i: u32| self.instances[i as usize].fading();
+                rest.start = rest.clone().find(|&i| !fading(i))?;
+                end = rest.clone().find(|&i| fading(i)).unwrap_or(end);
+            }
+            let run = std::mem::replace(&mut rest.start, end)..end;
+            (!run.is_empty()).then_some(run)
+        })
+    }
+
+    /// The visible copies that are fading. Each joint has one at the same
+    /// place in its range.
+    pub fn ghosts(&self) -> impl Iterator<Item = u32> + '_ {
+        let copies = self.parts.first().filter(|_| self.fading).map_or(0..0, |p| self.part_range(p));
+        let first = copies.start;
+        copies.filter(|&i| self.instances[i as usize].fading()).map(move |i| i - first)
     }
 
     fn copies(&self, part: &GpuPart, shadow: bool) -> Range<u32> {

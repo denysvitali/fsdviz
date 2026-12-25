@@ -13,8 +13,9 @@ mise exec -- npm run dev
 
 - [`scripts/models.mjs`](../scripts/models.mjs) (`npm run models`, or `npm run models -- sedan van`) makes every model here from pinned CC0 downloads. Wheels and hinges are named nodes. A second texture marks paint, glass and lamps, and the colour of a lens says when it lights.
 - Road users always use these models. [`src/viewer.ts`](../src/viewer.ts) serves them to every page through `__FSDVIZ_TRAFFIC__`, and the native renderer has them built in.
-- Police cars, ambulances, fire engines, school buses, garbage trucks, sweepers and loaders have models of their own, with Swiss liveries but no crests or logos. A `coat`, `livery` and `words` over one of the bodies make a new one. They are rare, so [`traffic.rs`](../viewer/src/render/layers/traffic.rs) fetches each (`Asset::SERVICE`) when the first of its class turns up and draws the nearest vehicle until then. Their beacons stay dark: no message tells whether they flash.
+- Police cars, ambulances, fire engines, school buses, garbage trucks, sweepers and loaders have models of their own, with Swiss liveries but no crests or logos. A `coat`, `livery` and `words` over one of the bodies make a new one. They are rare, so [`traffic.rs`](../viewer/src/render/layers/traffic.rs) fetches each (`Asset::SERVICE`) when its class turns up. A recording is read ahead for them, and never shows another vehicle that then turns into one. Live draws the nearest vehicle until the model is there. Beacons stay dark, and so do other cars' brake lamps: no message tells. Parked vehicles have all their lamps off.
 - Two-wheelers, animals, trams, trains, trailers, carts, scooters, wheelchairs and strollers are [procedural](../viewer/src/render/layers/riders.rs), and so are [cones and the other obstacles](../viewer/src/render/layers/obstacles.rs).
+- [Signs](../viewer/src/render/layers/plates.rs) are drawn from their class. Where the car reports a class without its text or number, grey bars stand for it.
 - The Zurich demo shows every class of road user, object, sign, marking and light the car can report. A test compares it with the enums. Place new ones in [`scripts/zurich.mjs`](../scripts/zurich.mjs).
 - [`render/assets.rs`](../viewer/src/render/assets.rs) asks the host for the recording car and the pedestrian by name through `__FSDVIZ_MODEL__`. With `firmware: true` it asks for the car's own model, which the host reads from `/usr/tesla/UI/assets/ap_visualization.zip` on the car. The native renderer gets it on stdin, and skips the vehicles its controller also sends (they may be empty). Never add those files here.
 - **Use my own 3D model** ([`render/garage.rs`](../viewer/src/render/garage.rs)) — a visitor's `.glb`, up to 64 MB, kept in IndexedDB because local storage holds about 5 MB. It is scaled and turned to fit. Nodes named `Wheel_LF`, `Door_LF_Spatial` and so on move.
@@ -55,7 +56,7 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 - [Playback performance](replay.md#check-playback-performance) samples all passes of a frame with WebGPU timestamps or the WebGL2 submission with an elapsed query. Only one query can be pending. The overlay refreshes twice a second when frames arrive.
 - [Replay poses](../viewer/src/analysis/pose.rs) sample 24 ms behind the playhead, between packets up to 100 ms apart. When a packet came late they read the one after the playhead. On a gap the viewer holds the latest observation.
 - [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership and lights. Live and **Signals only** bypass the replay buffer.
-- Replay bridges road users that drop out for less than a second and return, keeps their paint under a new ID and eases jumps ([`continuity.rs`](../viewer/src/analysis/continuity.rs)). Nobody is extended who doesn't return. Live can't know, so only [parked vehicles](../viewer/src/analysis/parking_objects.rs) stay: at rest for over a second, unreported for up to five, unless their ID turns up elsewhere or something else stands there. Inspecting shows the reports.
+- Replay bridges road users that drop out for less than a second and return, keeps their paint under a new ID and eases jumps ([`continuity.rs`](../viewer/src/analysis/continuity.rs)). Nobody is extended who doesn't return: they fade out into their last report, and others in from their first, as do [signs and obstacles](../viewer/src/analysis/landmark_hold.rs). Live can't know, so only [parked vehicles](../viewer/src/analysis/parking_objects.rs) stay: at rest for over a second, unreported for up to five, unless their ID turns up elsewhere or something else stands there. Inspecting shows the reports.
 - Outside **Signals only**, [class and size](../viewer/src/analysis/settle.rs) use the last two seconds of compatible reports. Unknown boxes abstain while a positive class is fresh. Replay can extend a confirmed bus model back up to three seconds through a continuous run of matching unknown boxes. Unresolved boxes stay solid and unclassified. In the live view a box blocking the camera eases out unless it carries an alert.
 - Replay holds the front of a stationary vehicle through ambiguous headings. Sustained motion can correct it. [Pedestrians](../viewer/src/analysis/velocity.rs) face the way they walk. Replay hides people reported inside a vehicle and second boxes on it (`traffic_body::drop_doubles`). Live shows them all.
 - Close signal heads facing the same way move apart with their posts so both indications remain visible. **Signals only** keeps the reported positions.
@@ -123,17 +124,20 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - [`ui/car.rs`](../viewer/src/ui/car.rs) — replay's **Car** camera: `Scene.state` from the recorded gear and openings.
 - The look is `Renderer::live` (live detail, lighting, no sky or grass; [real scenery](scenery.md) shows). `Frame::live_edge` marks a rolling live window, so car mode still seeks.
 - Road relief's walls come from the [roadside memory](scenery.md#roadside-memory).
-- A road user between the chase camera and the car loses its body and keeps its footprint. Live, **Signals only** and track inspection still draw it.
+- In a replay a road user, sign or traffic light between the camera and the car turns to glass, its shadow too, and is gone before the camera is inside it ([`sight.rs`](../viewer/src/render/sight.rs)). Live, **Signals only** and track inspection still draw it.
 - Layers with look-specific GPU state drop it when the look switches (`Renderer::remove_painter`).
 - With **Park assist** on, Reverse raises the camera behind the car over 0.9 s. A shift back to Drive pans forward for up to 10 s at a crawl. The camera lowers as speed rises from 8 to 14 km/h. Gear and speed determine the view on seek (`clearance::park_view`, `CameraRig::frame_park`).
-- Drag rotates around the car’s centre. The preset keeps the road ahead in view as you turn. Zooming in brings the car to the middle of the screen.
+- Drag rotates around the car’s centre. The preset keeps the road ahead in view as you turn, stays above the roofs of the cars around and swings back 3 s after the drag. Zooming in brings the car to the middle of the screen. The drawn camera trails every gesture a little (`Lag` in [`camera.rs`](../viewer/src/render/camera.rs)).
+- On a page the view looks a little into turns and the car [rides on its springs](../viewer/src/analysis/ride.rs): it dives, squats and leans with the recorded accelerations, and one axle after the other climbs a reported speed bump. In the car none of that moves.
 - The recording car uses softer paint and glass reflections. A custom finish still sets paint colour, metallic and roughness.
 
 ## Forecast ribbon
 
 - **Layers → APE path ribbon** shows the recorded forecast.
-- Engaged FSD defaults to **Satin**, a broad blue gradient. Enable **Layers → Display → Thin FSD path (Thread)** for a narrow luminous line along the same trajectory.
-- Manual forecasts stay grey in both styles. The dashboard and AP pane add arrows.
+- On a page it is as wide as the car and ends in an arrow tip where the plan ends, with a line and a number for each second. Amber is where the plan brakes. It climbs the speed bumps in its way.
+- A bracket on the road holds whom the car follows (`Log::followed`): its control target, or else the closest one in its path.
+- The dashboard and AP pane draw the narrower **Satin** gradient with arrows, as Tesla does. **Layers → Display → Thin FSD path (Thread)** is a narrow luminous line along the same trajectory.
+- Manual forecasts stay grey in every style. No message says how sure the car is of its plan, so nothing suggests it.
 
 ## Park assist
 

@@ -76,43 +76,110 @@ pub fn configure(data: &mut ModelData, (model_y, refresh): (bool, bool)) {
     }
 }
 
-/// A pair of short amber chevrons with a quiet dark keyline. Bake the
-/// distance field once so even a non-MSAA canvas gets antialiased edges.
 #[cfg(any(target_arch = "wasm32", feature = "native", test))]
 const EDGE: usize = 64;
+
+/// Amber strokes `half` wide with a quiet dark keyline, from the distance to
+/// them (x right, y up, -0.5..0.5). Bake it once so even a non-MSAA canvas
+/// gets antialiased edges.
 #[cfg(any(target_arch = "wasm32", feature = "native", test))]
-fn chevrons() -> Vec<u8> {
-    let mut texels = Vec::with_capacity(EDGE * EDGE * 4);
-    for y in 0..EDGE {
-        for x in 0..EDGE {
-            let coord = |i: usize| (i as f32 + 0.5) / EDGE as f32 - 0.5;
-            let p = Vec2::new(coord(x), coord(y).abs());
-            let arm = Vec2::new(-0.205, 0.245);
-            let distance = |tip| {
-                let q = p - Vec2::new(tip, 0.);
-                (q - arm * (q.dot(arm) / arm.length_squared()).clamp(0., 1.)).length()
-            };
-            let d = distance(0.27).min(distance(-0.052));
-            let fill = ((0.087 - d) * 64.).clamp(0., 1.);
-            let outline = ((0.137 - d) * 36.).clamp(0., 1.);
-            let alpha = fill + (1. - fill) * (outline * 0.83 + 0.16 * (-60. * d * d).exp());
-            let value = (64. + 191. * fill) as u8;
-            texels.extend_from_slice(&[value, value, value, (alpha * 255.) as u8]);
-        }
-    }
-    texels
+fn bake(half: f32, distance: impl Fn(Vec2) -> f32) -> Vec<u8> {
+    let coord = |i: usize| (i as f32 + 0.5) / EDGE as f32 - 0.5;
+    (0..EDGE * EDGE).flat_map(|i| {
+        let d = distance(Vec2::new(coord(i % EDGE), coord(i / EDGE)));
+        let fill = ((half - d) * 64.).clamp(0., 1.);
+        let outline = ((half + 0.05 - d) * 36.).clamp(0., 1.);
+        let alpha = fill + (1. - fill) * (outline * 0.83 + 0.16 * (-60. * d * d).exp());
+        let value = (64. + 191. * fill) as u8;
+        [value, value, value, (alpha * 255.) as u8]
+    }).collect()
 }
 
+/// A pair of short chevrons.
+#[cfg(any(target_arch = "wasm32", feature = "native", test))]
+fn chevrons() -> Vec<u8> {
+    let arm = Vec2::new(-0.205, 0.245);
+    let chevron = |p: Vec2, tip| {
+        let q = Vec2::new(p.x - tip, p.y.abs());
+        (q - arm * (q.dot(arm) / arm.length_squared()).clamp(0., 1.)).length()
+    };
+    bake(0.087, |p| chevron(p, 0.27).min(chevron(p, -0.052)))
+}
+
+/// The two triangles on a hazard switch: one sign for lamps that flash on
+/// both sides and point nowhere.
+#[cfg(any(target_arch = "wasm32", feature = "native", test))]
+fn hazard() -> Vec<u8> {
+    let triangle = |p: Vec2, inradius: f32| {
+        let q = Vec2::new(p.x.abs(), p.y + 0.10);
+        let [middle, corner, tip] = [[0., -1.], [3f32.sqrt(), -1.], [0., 2.]].map(|v| Vec2::from(v) * inradius);
+        let edge = |a: Vec2, b: Vec2| (q - a - (b - a) * ((q - a).dot(b - a) / (b - a).length_squared()).clamp(0., 1.)).length();
+        edge(middle, corner).min(edge(corner, tip))
+    };
+    bake(0.05, |p| triangle(p, 0.225).min(triangle(p, 0.075)))
+}
+
+/// How far the bracket reaches past the one it holds, metres on each side.
+#[cfg(any(target_arch = "wasm32", feature = "native", test))]
+const REACH: f32 = 0.42;
+
+/// A bracket on the road that holds a car from behind and lets go along its
+/// sides (y up is ahead). Its bar is wide, as it is seen from low behind.
+#[cfg(any(target_arch = "wasm32", feature = "native", test))]
+fn bracket() -> Vec<u8> {
+    let size = Vec2::new(1.9, 4.6) + 2. * REACH;
+    // Metres past a rounded box so far inside the edge of the quad.
+    let past = |p: Vec2, inset: Vec2, round: f32| ((p.abs() - size * 0.5 + inset).max(Vec2::splat(-round)) + round).length() - round;
+    (0..EDGE * EDGE).flat_map(|i| {
+        let p = Vec2::new((i % EDGE) as f32 + 0.5, (i / EDGE) as f32 + 0.5) / EDGE as f32 - 0.5;
+        let cover = |inset, round| (0.5 - past(p * size, inset, round) / 0.07).clamp(0., 1.);
+        let line = cover(Vec2::splat(0.05), 0.45) * (1. - cover(Vec2::new(0.17, 0.34), 0.3));
+        let k = ((0.12 - p.y) / 0.42).clamp(0., 1.);
+        [255, 255, 255, (line * k * k * (3. - 2. * k) * 230.) as u8]
+    }).collect()
+}
+
+/// The turn arrow and the hazard triangle, standing in the XY plane, and the
+/// bracket, which lies flat.
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-pub fn arrow(up: &crate::render::model::Uploader) -> crate::render::model::GpuModel {
+pub fn symbols(up: &crate::render::model::Uploader) -> [crate::render::model::GpuModel; 3] {
     use crate::render::{glb::Part, material::{Alpha, MaterialParams}, model::GpuModel};
-    let texture = super::traffic_mesh::mipped_texture(up, EDGE as u32, &chevrons(), wgpu::TextureFormat::Rgba8UnormSrgb);
-    let quad = Part::from_arrays(
-        &[[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [-0.5, 0.5, 0.], [0.5, 0.5, 0.]],
-        &[[0., 0., 1.]; 4], &[[0., 0.], [1., 0.], [0., 1.], [1., 1.]], &[0, 1, 2, 1, 3, 2],
-    );
-    let ink = MaterialParams { paint: true, base_texture: Some(0), alpha: Alpha::Blend, order: 25, ..super::traffic_mesh::unlit(true) };
-    GpuModel::from_parts(up, &[(quad, ink)], Some(&texture))
+    [(chevrons(), 25), (hazard(), 25), (bracket(), 19)].map(|(texels, order)| {
+        let texture = super::traffic_mesh::mipped_texture(up, EDGE as u32, &texels, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let quad = Part::from_arrays(
+            &[[-0.5, -0.5, 0.], [0.5, -0.5, 0.], [-0.5, 0.5, 0.], [0.5, 0.5, 0.]],
+            &[[0., 0., 1.]; 4], &[[0., 0.], [1., 0.], [0., 1.], [1., 1.]], &[0, 1, 2, 1, 3, 2],
+        );
+        let ink = MaterialParams { paint: true, base_texture: Some(0), alpha: Alpha::Blend, order, ..super::traffic_mesh::unlit(true) };
+        GpuModel::from_parts(up, &[(quad, ink)], Some(&texture))
+    })
+}
+
+/// Lays the bracket around a track on level ground.
+pub fn bracket_pose(track: &Track) -> Mat4 {
+    let reach = |length: f32| length + 2. * REACH;
+    Mat4::from_translation(Vec3::new(-track.y, 0.03, -track.x)) * Mat4::from_rotation_y(-track.yaw)
+        * Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(reach(track.width), reach(track.length), 1.))
+}
+
+/// Metres across a sign of `pixels` CSS pixels at `depth` in front of the
+/// camera, capped so a distant vehicle never carries a giant one.
+fn sign_size(camera: &CameraRig, height: f32, depth: f32, pixels: f32) -> f32 {
+    (pixels * 2. * depth * (0.5 * camera.lens().fov_y()).tan() / height).clamp(0.18, 0.95)
+}
+
+/// The hazard triangle, upright on the middle of the roof.
+pub fn hazard_pose(camera: &CameraRig, height: f32, track: &Track) -> Option<Mat4> {
+    let view = camera.view_matrix();
+    let roof = Vec3::new(-track.y, track.height, -track.x);
+    let depth = -view.transform_point3(roof).z;
+    if height < 1. || depth <= 0.2 {
+        return None;
+    }
+    let size = sign_size(camera, height, depth, 24.);
+    let up = view.row(1).truncate();
+    let [x, y, z] = [view.row(0).truncate(), up, view.row(2).truncate()].map(|a| (a * size).extend(0.));
+    Some(Mat4::from_cols(x, y, z, (roof + up * 0.62 * size).extend(1.)))
 }
 
 /// Project the vehicle's own right axis into the camera plane. A left
@@ -134,8 +201,7 @@ pub fn arrow_pose(camera: &CameraRig, height: f32, track: &Track, side: f32) -> 
     let toward = view.row(2).truncate();
     let x = right * direction.x + up * direction.y;
     let y = toward.cross(x);
-    let metres_per_pixel = -2. * p.z * (0.5 * camera.lens().fov_y()).tan() / height;
-    let size = (24. * metres_per_pixel).clamp(0.18, 1.25);
+    let size = sign_size(camera, height, -p.z, 22.);
     let offset = (0.32 * track.width * projected.length()).max(0.63 * size);
     // Lift both arrows together when looking across the car, so the
     // downward-pointing one stays clear of the roof.
@@ -146,6 +212,19 @@ pub fn arrow_pose(camera: &CameraRig, height: f32, track: &Track, side: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bracket_holds_a_car_from_behind_and_is_open_ahead() {
+        let texels = bracket();
+        let alpha = |x: f32, y: f32| texels[((((y + 0.5) * EDGE as f32) as usize).min(EDGE - 1) * EDGE + (((x + 0.5) * EDGE as f32) as usize).min(EDGE - 1)) * 4 + 3];
+        assert!(alpha(0., -0.46) > 200 && alpha(0.45, -0.3) > 150 && alpha(-0.45, -0.3) > 150);
+        assert!(alpha(0., 0.) == 0 && alpha(0., 0.46) == 0 && alpha(0.45, 0.2) == 0);
+        assert!([alpha(-0.5, -0.5), alpha(0.5, -0.5)] == [0; 2]);
+        // 20 m ahead and to the left: its bar is behind the car.
+        let track = Track { x: 20., y: 3., yaw: 0., width: 1.9, height: 1.5, length: 4.6, vx: 0., vy: 0., id: 1, kind: 1, alert: Default::default(), indicator: None };
+        let bar = bracket_pose(&track).transform_point3(Vec3::new(0., -0.5, 0.));
+        assert!(bar.distance(Vec3::new(-3., 0.03, -20. + 2.3 + REACH)) < 1e-4, "{bar}");
+    }
 
     #[test]
     #[ignore = "needs FSDVIZ_FIRMWARE_MODELS"]
@@ -236,6 +315,24 @@ mod tests {
         assert!(arrow_pose(&camera, 600., &track, -1.).unwrap().x_axis.x > 0.);
         track.x = -30.;
         assert!(arrow_pose(&camera, 600., &track, 1.).is_none());
+    }
+
+    #[test]
+    fn hazard_lights_get_one_sign_that_stands_on_the_roof() {
+        use crate::render::camera::View;
+        let camera = CameraRig::new(View::Wide, 1.6);
+        let van = Track { width: 2.1, height: 2.7, length: 6., ..crate::analysis::velocity::test_track(1, 10, 18., -3., 0.) };
+        let pixels = hazard();
+        let alpha = |x: usize, y: usize| pixels[4 * (x + y * EDGE) + 3];
+        // Hollow between the two triangles, clear in the corners above.
+        assert!(alpha(EDGE / 2, 11) > 240 && alpha(0, EDGE - 1) < 60 && alpha(EDGE - 1, EDGE - 1) < 60);
+        assert!((0..EDGE).all(|y| (0..EDGE / 2).all(|x| alpha(x, y).abs_diff(alpha(EDGE - 1 - x, y)) < 2)));
+        for x in [18., 60., 120.] {
+            let sign = hazard_pose(&camera, 640., &Track { x, ..van }).unwrap();
+            let (foot, size) = (sign.transform_point3(Vec3::new(0., -0.5, 0.)), sign.x_axis.length());
+            assert!((foot - Vec3::new(3., 2.7, -x)).length() < 0.15 * size && size < 0.96, "{foot} {size}");
+        }
+        assert!(hazard_pose(&camera, 640., &Track { x: -40., ..van }).is_none());
     }
 
     #[test]

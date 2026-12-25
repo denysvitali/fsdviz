@@ -138,6 +138,18 @@ fn bent_arrow(m: &mut Mesh, at: Mat4, points: &[Vec2], width: f32, head: Vec2, i
     m.polygon(at, &[b - side, b + d * head.y, b + side], ink);
 }
 
+/// A bicycle in side view, 1.7 m long and 1.2 m high around the origin.
+pub fn bicycle(m: &mut Mesh, at: Mat4, ink: Ink) {
+    let v = Vec2::new;
+    for x in [-0.5f32, 0.5] {
+        m.ring(at * Mat4::from_translation(Vec3::new(x, -0.4, 0.0)), 0.28, 0.34, 24, ink);
+    }
+    polyline(m, at, &[v(-0.5, -0.4), v(-0.1, 0.15), v(0.35, 0.15), v(0.5, -0.4)], 0.07, ink);
+    polyline(m, at, &[v(-0.1, 0.15), v(0.05, -0.4), v(-0.5, -0.4)], 0.07, ink);
+    polyline(m, at, &[v(-0.22, 0.3), v(0.0, 0.3)], 0.07, ink);
+    polyline(m, at, &[v(0.3, 0.15), v(0.36, 0.42), v(0.48, 0.42)], 0.07, ink);
+}
+
 /// The paint for any marking class, flat at Y 0.
 pub fn marking(kind: u8) -> Mesh {
     if arrow_parts(kind).is_some() {
@@ -179,17 +191,8 @@ pub fn marking(kind: u8) -> Mesh {
                 text(&mut m, at * Mat4::from_translation(Vec3::new(x, 0.0, 0.0)), "R", v(0.6, 2.0), 0.0, 0.14, ink);
             }
         }
-        // A bicycle in side view, stretched along the lane.
-        BICYCLE => {
-            let at = at * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0));
-            for x in [-0.5f32, 0.5] {
-                m.ring(at * Mat4::from_translation(Vec3::new(x, -0.4, 0.0)), 0.28, 0.34, 24, ink);
-            }
-            polyline(&mut m, at, &[v(-0.5, -0.4), v(-0.1, 0.15), v(0.35, 0.15), v(0.5, -0.4)], 0.07, ink);
-            polyline(&mut m, at, &[v(-0.1, 0.15), v(0.05, -0.4), v(-0.5, -0.4)], 0.07, ink);
-            polyline(&mut m, at, &[v(-0.22, 0.3), v(0.0, 0.3)], 0.07, ink);
-            polyline(&mut m, at, &[v(0.3, 0.15), v(0.36, 0.42), v(0.48, 0.42)], 0.07, ink);
-        }
+        // Stretched along the lane.
+        BICYCLE => bicycle(&mut m, at * Mat4::from_scale(Vec3::new(1.0, 2.0, 1.0)), ink),
         // Lane-drop arrows bending toward the merge side.
         64 | 65 => {
             let s = if kind == 64 { 1.0 } else { -1.0 };

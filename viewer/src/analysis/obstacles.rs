@@ -5,7 +5,9 @@
 //! heading on 2026.44.x drives, speed bumps do); the shapes drawn for them
 //! are illustrative.
 
-use crate::log::model::Landmark;
+use super::landmark_hold::Held;
+use super::pose::{PoseSample, Poses};
+use crate::log::model::{Landmark, Lists};
 
 /// Which illustrative shape a StaticObjectType class gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +74,8 @@ pub struct Placed {
     /// Heading about Y like the signs (0 when the log has none).
     pub yaw: f64,
     pub dimensions: [f32; 3],
+    /// The same for as long as it is in view, 0 for none.
+    pub id: u16,
 }
 
 impl Placed {
@@ -96,10 +100,39 @@ pub fn road_obstacles(items: &[Landmark]) -> Vec<Placed> {
             let kind = Obstacle::from_class(it.kind)?;
             let (x, y, h, yaw) = (it.x as f64, it.y as f64, it.height as f64, it.yaw as f64);
             let fine = [x, y, h, yaw].iter().all(|v| v.is_finite());
-            (fine && h.abs() <= 3.0 && x.hypot(y) <= MAX_RANGE).then_some(Placed { kind, x, y, yaw, dimensions: it.dimensions })
+            (fine && h.abs() <= 3.0 && x.hypot(y) <= MAX_RANGE).then_some(Placed { kind, x, y, yaw, dimensions: it.dimensions, id: it.id })
         })
         .take(MAX_OBSTACLES)
         .collect()
+}
+
+/// Half the length of a speed bump along the road, and its height, metres.
+pub const BUMP: [f32; 2] = [0.5, 0.07];
+
+/// How high the road is `x` metres from the middle of a speed bump.
+pub fn hump(x: f32) -> f32 {
+    let t = (1. - x.abs() / BUMP[0]).max(0.);
+    BUMP[1] * t * t * (3. - 2. * t)
+}
+
+/// Speed bumps in the car's way or just passed.
+pub struct Bumps(Held);
+
+impl Default for Bumps {
+    fn default() -> Self {
+        Self(Held::new(|kind| Obstacle::from_class(kind) == Some(Obstacle::Bump)))
+    }
+}
+
+impl Bumps {
+    /// Metres ahead of the car's rear axle.
+    pub fn at(&mut self, stream: &Lists<Landmark>, poses: Poses, time: f64, now: Option<&PoseSample>) -> Vec<f32> {
+        self.0.at(stream, poses, time, now).iter().map(|b| &b.0).filter(|b| {
+            // Its width when it says so, else a lane.
+            let half = if (1. ..20.).contains(&b.dimensions[0]) { 0.5 * b.dimensions[0] } else { 1.8 };
+            b.y.abs() < half + 0.5 && b.yaw.cos().abs() > 0.7
+        }).map(|b| b.x).collect()
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +159,13 @@ mod tests {
         assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [Obstacle::Cone, Obstacle::Pole, Obstacle::Drum]);
         let p = got[0].position();
         assert!((p[0] + 3.66).abs() < 1e-5 && p[1] == 0.0 && (p[2] + 43.75).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_bump_rises_and_falls_without_a_step() {
+        let all: Vec<_> = (-60..=60).map(|i| hump(i as f32 * 0.01)).collect();
+        assert!(all.windows(2).all(|w| (w[1] - w[0]).abs() < 0.003) && all[60] == BUMP[1] && all[0] == 0.);
+        assert!((0..=60).all(|i| all[i] == all[120 - i]));
     }
 
     #[test]

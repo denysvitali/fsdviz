@@ -377,10 +377,21 @@ async function sheet(shapes, [u0, v0, u1, v1], scale = 320) {
 const PAINT = "#f00", GLASS = "#0f0", LAMP = "#00f", NONE = "#000";
 const box2 = (x0, y0, x1, y1, r = 0) => `M${x0 + r} ${y0}H${x1 - r}Q${x1} ${y0} ${x1} ${y0 + r}V${y1 - r}Q${x1} ${y1} ${x1 - r} ${y1}H${x0 + r}Q${x0} ${y1} ${x0} ${y1 - r}V${y0 + r}Q${x0} ${y0} ${x0 + r} ${y0}Z`;
 const poly = (...points) => `M${points.map((p) => p.join(" ")).join("L")}Z`;
+const disc = (x, y, r) => `M${x - r} ${y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0Z`;
 const RED = "#c4141c", CLEAR = "#c9ced6", AMBER = "#c9761a", DARK = "#101216";
+/** A lorry's wheel in radii about its hub: the lip, the hand holes and the cap. */
+const RIM = [[0.7, "#1a1c1f"], [0.63, "#b9bfc5"], [0.53, "#868d94"]].map(([r, c]) => [disc(0, 0, r), c, NONE]).concat(
+  Array.from({ length: 10 }, (_, i) => [disc(0.41 * cos((i * PI) / 5), 0.41 * sin((i * PI) / 5), 0.065), "#1a1c1f", NONE]),
+  [[0.27, "#4c5259"], [0.16, "#c5cad0"]].map(([r, c]) => [disc(0, 0, r), c, NONE]));
 /** A lens: dark housing, then its lit cells. */
 const lens = (outline, ...cells) => [[outline, DARK, NONE], ...cells.map(([d, c]) => [d, c, LAMP])];
-const plate = (y, z = 0.26) => [[box2(-0.01, y - 0.07, z + 0.02, y + 0.07, 0.01), "#23262b", NONE], [box2(-0.01, y - 0.055, z, y + 0.055, 0.008), "#d5d8db", NONE]];
+/** The right half of a plate with nobody's number. It reads the same mirrored, as the left one is. */
+const plate = (y, z = 0.26) => [
+  [box2(-0.01, y - 0.07, z + 0.02, y + 0.07, 0.01), "#23262b", NONE], [box2(-0.01, y - 0.055, z, y + 0.055, 0.008), "#d5d8db", NONE],
+  ...lettering("HO8", 0.072, "#2b2f36", z * 0.52, y).shapes.map(([path, colour, , pen]) => [path, colour, NONE, pen]),
+];
+/** All of one around (x, y), for bodywork. */
+const tag = (x, y) => [[box2(x - 0.27, y - 0.06, x + 0.27, y + 0.06), "#23262b", NONE], [box2(x - 0.26, y - 0.05, x + 0.26, y + 0.05, 0.008), "#d5d8db", NONE], ...lettering("8OH HO8", 0.068, "#2b2f36", x, y).shapes];
 
 // Bold capitals as pen strokes, 100 high: [width, path].
 const LETTERS = {
@@ -406,9 +417,10 @@ function lettering(words, h, colour, x = 0, y = 0) {
  * `tones` are more colours to repaint, each with the shade it keeps. `coat`
  * colours that paint for good. `livery` (`side`, `back`, `front`, `top`) and
  * `words` ({ on, at, h, text, colour }) go over it, never over glass or trim.
+ * `rims` paints `RIM` on the wheels of `axles`.
  */
 async function skin(mesh, { colour, rough }, spec) {
-  const { size, paint, tones = [], belt, wheel, wrap = 0.25, coat, livery, words = [] } = spec;
+  const { size, paint, tones = [], belt, wheel, wrap = 0.25, coat, livery, words = [], axles, rims } = spec;
   const pixels = (bytes) => sharp(bytes).resize(size, size, { kernel: "lanczos3" }).removeAlpha().raw().toBuffer();
   const [rgb, orm] = [await pixels(colour), await pixels(rough)];
   const base = Buffer.from(rgb), mask = Buffer.alloc(size * size * 3), covered = new Uint8Array(size * size);
@@ -433,6 +445,7 @@ async function skin(mesh, { colour, rough }, spec) {
       back: () => n[2] > 0.25 && read(x - a, y - b), front: () => n[2] < -0.25 && read(a - x, y - b),
     })[on]();
   }));
+  const rim = rims && await sheet(RIM, [-1, -1, 1, 1], 200);
   const tint = coat && [1, 3, 5].map((i) => parseInt(coat.slice(i, i + 2), 16) / 255);
   const shades = [[paint, 1], ...tones];
   const texel = (o, p, n) => {
@@ -441,6 +454,8 @@ async function skin(mesh, { colour, rough }, spec) {
     let m = [0, 0, 0];
     if (wheel(p)) {
       c = [light, light, light]; // no maker's colours on the hub
+      const [z, r] = (rim && abs(n[0]) > 0.5 && axles.find(([z, r]) => hypot(p[2] - z, p[1] - r) < r)) || [], l = r && rim((p[2] - z) / r, (p[1] - r) / r);
+      if (l) c = c.map((v, k) => mix(v, l[k], l[6]));
     } else {
       const spread = max(...c) - min(...c), dark = light / (0.3 * paint[0] + 0.59 * paint[1] + 0.11 * paint[2]);
       const glass = p[1] > belt(p[2]) && n[1] > -0.3 ? (1 - smooth(0.5, 0.68, dark)) * (1 - smooth(0.4, 0.55, orm[o + 1] / 255)) * (1 - smooth(40, 80, spread)) : 0;
@@ -577,12 +592,12 @@ async function trailer(nodes, skins) {
   skins.trailer = await encode(
     await art(`<rect width="1024" height="1024" fill="#d3d6d9"/>${bars}<rect y="0" width="1024" height="6" fill="#8b9096"/><rect y="248" width="1024" height="8" fill="#6c7177"/>${tape}
       <rect y="262" width="384" height="412" fill="#7f858c"/><rect x="14" y="276" width="176" height="384" fill="#d8dbde"/><rect x="194" y="276" width="176" height="384" fill="#d8dbde"/>${rods}
-      <rect x="388" y="262" width="240" height="66" fill="#1b1d20"/>${cluster(0)}${cluster(1)}<rect x="478" y="287" width="52" height="16" fill="#d5d8db"/><rect x="760" y="760" width="264" height="264" fill="#1d1f22"/>`),
+      <rect x="388" y="262" width="240" height="66" fill="#1b1d20"/>${cluster(0)}${cluster(1)}<g transform="translate(504 295) scale(1 -1) scale(90)">${paths(tag(0, 0), 1)}</g><rect x="760" y="760" width="264" height="264" fill="#1d1f22"/>`),
     await art(`<rect width="1024" height="1024" fill="#000"/><g>${(cluster(0) + cluster(1)).replace(/fill="[^"]*"/g, 'fill="#00f"')}</g>`), 1024);
 }
 
 // Swiss liveries: fluorescent orange on white for the police, on lemon for ambulances.
-const [LEMON, GLOW, INK, FIRE, ORANGE, YELLOW] = ["#dfe81c", "#ff5518", "#121417", "#c0131b", "#ee6c14", "#f6b80a"];
+const [LEMON, GLOW, INK, FIRE, ORANGE, YELLOW] = ["#dfe81c", "#ff5518", "#121417", "#aa1a1c", "#e2650f", "#f0b20c"];
 /** Plain colours for bodywork, with what they are made of. */
 const PLAIN = {
   white: ["#e9ebec", PAINT], fire: [FIRE, PAINT], orange: [ORANGE, PAINT], rust: ["#cf5a0d", PAINT], yellow: [YELLOW, PAINT],
@@ -594,11 +609,11 @@ const PLAIN = {
  * from their lower left corner, name → [width, height, shapes]. `uv.name` maps
  * a colour or a point on a panel.
  */
-async function bodywork(panels = {}) {
-  const size = 1024, cell = 32, names = Object.keys(PLAIN), uv = {};
+async function bodywork(more) {
+  const size = 1024, cell = 32, names = Object.keys(PLAIN), uv = {}, panels = { ...more, plate: [0.54, 0.12, tag(0.27, 0.06)] };
   const art = [["", names.map((name, i) => [box2(i * cell, 0, (i + 1) * cell, cell), ...PLAIN[name]])]];
   names.forEach((name, i) => { uv[name] = () => [((i + 0.5) * cell) / size, 1 - cell / 2 / size]; });
-  const scale = min(...Object.values(panels).map(([w]) => (size - 16) / w), 230);
+  const sizes = Object.values(panels), scale = min(...sizes.map(([w]) => (size - 16) / w), (size - cell - 8 * (sizes.length + 2)) / sizes.reduce((sum, [, h]) => sum + h, 0), 230);
   let y = cell + 8;
   for (const [name, [w, h, shapes]] of Object.entries(panels)) {
     const base = y;
@@ -606,7 +621,6 @@ async function bodywork(panels = {}) {
     uv[name] = (u, v) => [(8 + clamp(u, 0.01, w - 0.01) * scale) / size, 1 - (base + clamp(v, 0.01, h - 0.01) * scale) / size];
     y += h * scale + 8;
   }
-  if (y > size) throw Error(`bodywork: ${y.toFixed(0)} rows`);
   const draw = (k) => sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><rect width="${size}" height="${size}" fill="#000"/><g transform="translate(0 ${size}) scale(1 -1)">${
     art.map(([place, shapes]) => `<g transform="${place}">${paths(shapes, k)}</g>`).join("")}</g></svg>`)).removeAlpha().raw().toBuffer();
   return { uv, skin: await encode(await draw(1), await draw(2), size) };
@@ -627,10 +641,22 @@ const all = (...meshes) => meshes.flat().reduce((sum, m) => sum.append(m), Objec
 const both = (part) => [-1, 1].flatMap(part);
 const tinted = (mesh, pick) => { mesh.uvs = mesh.uvs.map(() => pick()); return mesh; };
 /** The left and right wheel of an axle about its hub. */
-const wheels = (uv, x, r, w, hub = "steel") => all(both((side) => [
-  tinted(lathe([[-w / 2, r * 0.55], [-w / 2, r * 0.9], [-w * 0.36, r], [w * 0.36, r], [w / 2, r * 0.9], [w / 2, r * 0.55]], 28), uv.tyre).move([side * x, 0, 0]),
-  tinted(lathe([[-w * 0.42, 0], [-w * 0.42, r * 0.58], [w * 0.42, r * 0.58], [w * 0.42, 0]], 20), uv[hub]).move([side * x, 0, 0]),
-]));
+const wheels = (uv, x, r, w, hub = "steel") => all(both((side) => {
+  const face = [[0.38, 0], [0.38, 0.17], [0.2, 0.22], [0.2, 0.44], [0.46, 0.52], [0.46, 0.6]].map(([a, b]) => [a * w, b * r]);
+  const nuts = Array.from({ length: 6 }, (_, i) => blob([side * 0.21 * w, 0.33 * r * cos((i * PI) / 3), 0.33 * r * sin((i * PI) / 3)], [0.03, 0.055 * r, 0.055 * r], 1, 6, 4));
+  return [tinted(lathe([[-w / 2, r * 0.55], [-w / 2, r * 0.9], [-w * 0.36, r], [w * 0.36, r], [w / 2, r * 0.9], [w / 2, r * 0.55]], 28), uv.tyre),
+    tinted(lathe([...face.map(([a, b]) => [-a, b]), ...face.toReversed()], 20), uv[hub]), ...nuts.map((m) => tinted(m, uv.dark))].map((m) => m.move([side * x, 0, 0]));
+}));
+/** A mudguard over each wheel of an axle. */
+const arches = (uv, x, z, r, half = 0.08) => both((side) => Array.from({ length: 8 }, (_, i) => {
+  const at = (k, q) => [z + q * r * cos((k * PI) / 8), r + q * r * sin((k * PI) / 8)];
+  return prism([at(i, 1.12), at(i, 1.26), at(i + 1, 1.26), at(i + 1, 1.12)], half, uv.dark, side * x);
+}));
+/** Mirrors on arms beside a cab, their tops at `y`. */
+const mirrors = (uv, x, y, z, h = 0.5) => both((side) => [
+  slab([side * (x + 0.15) - 0.09, y - h, z - 0.05], [side * (x + 0.15) + 0.09, y, z + 0.05], uv.dark), tinted(limb([side * (x - 0.12), y + 0.03, z + 0.08], [side * (x + 0.15), y + 0.03, z], 0.022, 0.022, 6), uv.dark)]);
+/** A number plate at `y` whose face is at `z`. */
+const number = (uv, y, z) => slab([-0.27, y - 0.06, z - 0.02], [0.27, y + 0.06, z], (p, n) => (n[2] > 0.5 ? uv.plate(p[0] + 0.27, p[1] - y + 0.06) : uv.dark()));
 /** Beacons across the roof at `y`. They stay dark: no message tells whether they flash. */
 const lightbar = (uv, half, y, z, colour = "blue") => [
   slab([-half, y, z - 0.12], [half, y + 0.05, z + 0.12], uv.dark), ...both((side) => slab([side * half * 0.62 - half * 0.36, y + 0.04, z - 0.13], [side * half * 0.62 + half * 0.36, y + 0.15, z + 0.13], uv[colour])),
@@ -670,23 +696,26 @@ const pumper = equip((uv, nodes) => {
   const rung = (z) => slab([-0.68, y1 + 0.2, z], [-0.12, y1 + 0.24, z + 0.05], uv.white), top = roofline(nodes, -1.9);
   return [body, slab([-1.1, 0.5, 2.7], [1.1, y0, z1 - 0.05], uv.dark), ...tails(uv, 1.05, 1.02, z1),
     ...[-0.7, -0.14].map((x) => slab([x, y1 + 0.12, z0 + 0.1], [x + 0.06, y1 + 0.26, z1 + 0.15], uv.white)), ...Array.from({ length: 12 }, (_, i) => rung(z0 + 0.3 + i * 0.33)),
-    slab([0.15, y1, 0.4], [1.05, y1 + 0.3, 2.9], uv.fire), ...lightbar(uv, 0.95, top - 0.03, -1.95), ...both((side) => beacon(uv, side * 1.05, y1, z1 - 0.2, "blue"))];
+    slab([0.15, y1, 0.4], [1.05, y1 + 0.3, 2.9], uv.fire), ...mirrors(uv, 1.25, 2.5, -2.74), ...lightbar(uv, 0.95, top - 0.03, -1.95), ...both((side) => beacon(uv, side * 1.05, y1, z1 - 0.2, "blue"))];
 }, {
   lockers: [4.07, 2.09, [[box2(0, 0, 4.07, 2.09), FIRE, PAINT], [box2(0, 0.02, 4.07, 0.18), GLOW, PAINT], [box2(0, 0.2, 4.07, 0.23), "#e9ebec", PAINT], ...lettering("FEUERWEHR", 0.2, "#f4f5f5", 2.04, 1.94).shapes,
     ...[0.12, 1.46, 2.8].flatMap((z) => [[box2(z, 0.28, z + 1.18, 1.78), "#a9b0b6", NONE], ...Array.from({ length: 14 }, (_, i) => [box2(z, 0.36 + i * 0.1, z + 1.18, 0.372 + i * 0.1), "#7d848b", NONE]), [box2(z + 0.4, 0.31, z + 0.78, 0.35), "#22252a", NONE]])]],
   tailgate: [2.5, 2.09, [[box2(0, 0, 2.5, 2.09), FIRE, PAINT], ...chevrons(0, 2.09, LEMON, 0.4, 2.5), [box2(0.55, 0.42, 1.95, 2.0), FIRE, PAINT], [box2(0.65, 0.5, 1.85, 1.92), "#a9b0b6", NONE],
-    ...Array.from({ length: 13 }, (_, i) => [box2(0.65, 0.6 + i * 0.1, 1.85, 0.612 + i * 0.1), "#7d848b", NONE]), [box2(0.99, 0.12, 1.51, 0.23), "#d5d8db", NONE]]],
+    ...Array.from({ length: 13 }, (_, i) => [box2(0.65, 0.6 + i * 0.1, 1.85, 0.612 + i * 0.1), "#7d848b", NONE]), ...tag(1.25, 0.175)]],
 });
 
 /** A press body with its loading hopper behind. */
 const compactor = equip((uv, nodes) => {
   const [y0, z0, z1] = [0.98, -0.32, 2.45], side = ([, y, z], n) => (abs(n[0]) > 0.5 ? uv.press(z - z0, y - y0) : uv.orange());
   return [prism([[z0, y0], [z1, y0], [z1, 3.4], [z1 - 0.2, 3.5], [z0 + 0.25, 3.5], [z0, 3.3]], 1.25, side),
-    prism([[z1, 0.8], [3.55, 0.8], [3.95, 1.3], [3.75, 2.05], [3.05, 3.4], [z1, 3.4]], 1.2, uv.rust),
+    prism([[z1, 0.8], [3.55, 0.8], [3.95, 1.3], [3.75, 2.05], [3.05, 3.4], [z1, 3.4]], 1.2, ([x, y], n) => (n[2] > 0.3 ? uv.hatch(x + 1.2, y - 0.8) : uv.rust())),
     prism([[3.9, 1.32], [3.99, 1.34], [3.79, 2.07], [3.7, 2.05]], 1.02, uv.dark), slab([-1.2, 1.18, 3.8], [1.2, 1.3, 4.02], uv.steel),
     ...both((s) => [prism([[3.1, 3.42], [3.2, 3.45], [3.95, 2.0], [3.84, 1.95]], 0.05, uv.steel, s * 1.12), slab([s * 1.14 - 0.05, 1.3, 3.85], [s * 1.14 + 0.05, 2.1, 3.95], uv.fire), beacon(uv, s * 1.0, 3.4, 2.75)]),
-    slab([-1.1, 0.5, 2.7], [1.1, 0.8, 3.45], uv.dark), ...tails(uv, 0.95, 0.84, 3.62), slab([-0.26, 0.86, 3.55], [0.26, 0.97, 3.62], uv.white), beacon(uv, 0, roofline(nodes, -1.9) - 0.02, -1.95)];
-}, { press: [2.77, 2.52, [[box2(0, 0, 2.77, 2.52), ORANGE, PAINT], ...[0.3, 0.85, 1.4, 1.95, 2.5].map((z) => [box2(z, 0, z + 0.1, 2.52), "#cf5a0d", PAINT]), [box2(0, 0.95, 2.77, 1.25), "#e9ebec", PAINT], [box2(0, 0, 2.77, 0.12), "#1d1f22", NONE]]] });
+    slab([-1.1, 0.5, 2.7], [1.1, 0.8, 3.45], uv.dark), ...tails(uv, 0.95, 0.84, 3.62), number(uv, 0.92, 3.64), ...mirrors(uv, 1.25, 2.5, -2.74), beacon(uv, 0, roofline(nodes, -1.9) - 0.02, -1.95)];
+}, {
+  hatch: [2.4, 2.6, [[box2(0, 0, 2.4, 2.6), "#e9ebec", PAINT], ...chevrons(0, 2.6, RED, 0.4, 2.4), [box2(0.26, 0, 2.14, 2.6), "#cf5a0d", PAINT],
+    ...[1.36, 1.66, 1.96, 2.26].map((y) => [box2(0.36, y, 2.04, y + 0.07), "#a5470a", PAINT]), [box2(0.26, 2.48, 2.14, 2.5), "#1d1f22", NONE], [box2(1.12, 1.4, 1.28, 2.4), "#a5470a", PAINT]]],
+  press: [2.77, 2.52, [[box2(0, 0, 2.77, 2.52), ORANGE, PAINT], ...[0.3, 0.85, 1.4, 1.95, 2.5].map((z) => [box2(z, 0, z + 0.1, 2.52), "#cf5a0d", PAINT]), [box2(0, 0.95, 2.77, 1.25), "#e9ebec", PAINT], [box2(0, 0, 2.77, 0.12), "#1d1f22", NONE]]] });
 
 /** A cab: painted below, glass all round between thin pillars, a roof. */
 const cab = (uv, colour, half, floor, [a, b], [c, d], glass, roof) => [
@@ -704,21 +733,26 @@ const loader = () => machine("construction", [[-1.35, 0.72, 0.93, 0.52, "yellow"
     prism([[-3.65, 0.16], [-2.62, 0.16], [-2.42, 1.0], [-2.62, 1.08]], 0.03, uv.steel, s * 1.2), beacon(uv, s * 0.5, 3.1, 0.3),
     slab([s * 0.45 - 0.08, 2.72, -0.72], [s * 0.45 + 0.08, 2.86, -0.62], uv.beam)]),
   prism([[-3.7, 0.12], [-2.6, 0.12], [-2.6, 0.22], [-3.65, 0.17]], 1.22, uv.steel), prism([[-2.66, 0.14], [-2.55, 0.14], [-2.35, 1.05], [-2.45, 1.1]], 1.22, uv.steel),
-  slab([0.4, 2.05, 1.5], [0.5, 2.75, 1.6], uv.dark), ...tails(uv, 0.62, 1.3, 2.72, 0.7), slab([-0.24, 1.0, 2.85], [0.24, 1.11, 2.87], uv.white),
+  slab([0.4, 2.05, 1.5], [0.5, 2.75, 1.6], uv.dark), ...tails(uv, 0.62, 1.3, 2.72, 0.7), number(uv, 1.05, 2.87), ...mirrors(uv, 0.7, 2.8, -0.62, 0.36),
 ]);
 
 /** A compact sweeper: glass cab, brushes ahead of it, the hopper behind. */
 const sweeper = () => machine("sweeper", [[-0.95, 0.34, 0.6, 0.24, "white"], [1.3, 0.34, 0.6, 0.24, "white"]], (uv) => [
   slab([-0.5, 0.26, -1.75], [0.5, 0.5, 1.95], uv.dark), ...cab(uv, "orange", 0.74, 0.44, [-1.98, -0.5], [-1.6, -0.55], 1.02, 1.98),
-  prism([[-0.46, 0.5], [2.0, 0.5], [2.2, 0.95], [1.85, 2.02], [-0.46, 2.02]], 0.75, ([, y, z], n) => (abs(n[0]) > 0.5 ? uv.hopper(z + 0.46, y - 0.5) : uv.orange())),
+  prism([[-0.46, 0.5], [2.0, 0.5], [2.2, 0.95], [1.85, 2.02], [-0.46, 2.02]], 0.75, ([x, y, z], n) => (abs(n[0]) > 0.5 ? uv.hopper(z + 0.46, y - 0.5) : n[2] > 0.2 ? uv.hatch(x + 0.75, y - 0.5) : uv.orange())),
+  ...arches(uv, 0.7, -0.95, 0.34), ...arches(uv, 0.7, 1.3, 0.34), ...mirrors(uv, 0.74, 1.78, -1.8, 0.34), slab([-0.44, 0.56, -2.0], [0.44, 0.7, -1.96], uv.dark), tinted(limb([-0.34, 1.05, -2.0], [0.2, 1.5, -1.84], 0.012, 0.012, 6), uv.dark),
   slab([-0.5, 0.95, 2.0], [0.5, 1.45, 2.14], uv.dark), slab([-0.7, 0.36, 1.95], [0.7, 0.52, 2.12], uv.dark),
   ...both((s) => {
     const up = ([a, b, c]) => [-b, a, c], brush = [[0, 0, 0.4, 0.1, 0.34, "tyre"], [0.1, 0, 0.2, 0.17, 0.12, "orange"]].map(([a, , r, b, q, colour]) => tinted(lathe([[a, 0], [a, r], [b, q], [b, 0]], 22), uv[colour]));
     return [...brush.map((m) => { m.positions = m.positions.map(up); m.normals = m.normals.map(up); return m.move([s * 0.58, 0.02, -2.0]); }),
-      tinted(limb([s * 0.35, 0.5, -1.7], [s * 0.58, 0.2, -2.0], 0.04, 0.04), uv.steel), slab([s * 0.52 - 0.1, 0.72, -2.02], [s * 0.52 + 0.1, 0.84, -1.97], uv.beam), beacon(uv, s * 0.5, 2.06, -0.75)];
+      tinted(limb([s * 0.35, 0.5, -1.7], [s * 0.58, 0.2, -2.0], 0.04, 0.04), uv.steel), slab([s * 0.52 - 0.1, 0.76, -2.02], [s * 0.52 + 0.1, 0.88, -1.97], uv.beam), beacon(uv, s * 0.5, 2.06, -0.75),
+      ...[-1.84, -0.64].map((z) => slab([s * 0.74 - 0.004, 0.5, z], [s * 0.74 + 0.004, 1.02, z + 0.014], uv.dark)), slab([s * 0.745 - 0.012, 0.9, -0.88], [s * 0.745 + 0.012, 0.93, -0.7], uv.steel)];
   }),
-  tinted(limb([0.45, 1.9, -0.4], [0.45, 2.1, 0.9], 0.09, 0.09), uv.dark), ...tails(uv, 0.62, 0.56, 2.06, 0.75), slab([-0.24, 0.6, 2.05], [0.24, 0.71, 2.1], uv.white),
-], { hopper: [2.7, 1.54, [[box2(0, 0, 2.7, 1.54), ORANGE, PAINT], [box2(0, 0.62, 2.7, 0.88), "#e9ebec", PAINT], [box2(0, 0, 2.7, 0.1), "#1d1f22", NONE], [box2(0.35, 1.05, 1.1, 1.4), "#2a2d31", NONE],
+  tinted(limb([0.45, 1.9, -0.4], [0.45, 2.1, 0.9], 0.09, 0.09), uv.dark), ...tails(uv, 0.62, 0.56, 2.06, 0.75), number(uv, 0.66, 2.14),
+], {
+  hatch: [1.5, 1.54, [[box2(0, 0, 1.5, 1.54), "#e9ebec", PAINT], ...chevrons(0, 1.54, RED, 0.3, 1.5), [box2(0.17, 0, 1.33, 1.54), ORANGE, PAINT], ...[0.17, 1.32].map((x) => [box2(x, 0, x + 0.01, 1.54), "#1d1f22", NONE]),
+    [box2(0.3, 1.1, 1.2, 1.42, 0.03), "#c9550b", PAINT], [box2(0.62, 1.0, 0.88, 1.04, 0.01), "#22252a", NONE]]],
+  hopper: [2.7, 1.54, [[box2(0, 0, 2.7, 1.54), ORANGE, PAINT], [box2(0, 0.62, 2.7, 0.88), "#e9ebec", PAINT], [box2(0, 0, 2.7, 0.1), "#1d1f22", NONE], [box2(0.35, 1.05, 1.1, 1.4), "#2a2d31", NONE],
   ...Array.from({ length: 6 }, (_, i) => [box2(0.38, 1.09 + i * 0.05, 1.07, 1.11 + i * 0.05), "#4a4f55", NONE])]] });
 
 /** The recording car: wheels steer and roll, closed panels hinge. */
@@ -847,7 +881,8 @@ const BUS = ["blue-city-bus", "e1d3edad453ec3a34b1675040b4784bd462e9b3d68e8bfb9d
   front: [[box2(0.77, 0.54, 0.87, 0.63, 0.045), CLEAR, LAMP], [box2(0.94, 0.54, 1.05, 0.64, 0.05), CLEAR, LAMP]],
 }];
 const TRUCK = ["electric-semi-truck", "083490ca1bbddc33b64c5c3f452b1b60b13cfe254548e676ed193646f9bc05d2", {
-  length: 6, stretch: [1, 1.06], axles: [[-1.95, 0.505], [2.071, 0.53]], inner: 0.6, paint: [200, 204, 208], belt: () => 1.6,
+  length: 6, stretch: [1, 1.06], axles: [[-1.95, 0.505], [2.071, 0.53]], inner: 0.6, rims: true, paint: [200, 204, 208], belt: () => 1.6,
+  side: [...seams(0.98, 2.62, -1.34), ...seams(0.98, 1.7, -2.7), [box2(-2.7, 0.976, -1.34, 0.984), "#15171a", NONE], ...handles(1.73, -1.62), ...seams(0.36, 0.92, -0.9, 0.25, 1.3)],
   front: [[box2(-0.1, 0.905, 0.62, 0.925), CLEAR, LAMP], [box2(0.955, 0.5, 0.99, 0.86, 0.015), CLEAR, LAMP]],
 }];
 /** A plain windscreen. The baked reflections would take the coat's colour. */
@@ -877,7 +912,7 @@ const MODELS = {
     side: [white(box2(-2.6, 0.3, 2.6, 0.78)), ...seams(0.35, 1.2, -0.95, 0.12, 1.2), ...handles(1, -0.14, 0.22)],
   }),
   bus: () => vehicle("bus", ...BUS),
-  truck: () => vehicle("truck", ...over(TRUCK, { finish: trailer })),
+  truck: () => vehicle("truck", ...over(TRUCK, { finish: async (nodes, skins) => { await equip((uv) => mirrors(uv, 1.25, 2.5, -2.74))(nodes, skins); await trailer(nodes, skins); } })),
   police: () => vehicle("police", ...over(SUV, {
     coat: "#f4f6f7", words: [
       { on: "side", at: [-0.1, 0.72], h: 0.15, text: "POLIZEI", colour: INK }, { on: "side", at: [0.72, 0.72], h: 0.13, text: "117", colour: INK }, { on: "back", at: [0, 0.67], h: 0.1, text: "POLIZEI", colour: INK },

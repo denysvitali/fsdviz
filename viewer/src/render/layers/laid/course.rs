@@ -84,6 +84,16 @@ struct Drawn {
     lined: [Vec<Measured>; 2],
     /// The first and last cell of its ground.
     cells: [[i32; 2]; 2],
+    stretch: Stretch,
+}
+
+/// A band that is drawn: which one, the middle of its path in the pose plane,
+/// and a number that changes whenever it is drawn again.
+#[derive(Clone, Copy, Default)]
+pub struct Stretch {
+    pub index: i64,
+    pub middle: [f64; 2],
+    pub version: u32,
 }
 
 #[derive(Clone)]
@@ -261,14 +271,18 @@ impl Course {
         std::array::from_fn(|k| self.texels[i + k])
     }
 
-    /// Metres past the kerb there, between texels as the shader does.
+    /// Metres past the kerb there, or past the margin of the paint, between
+    /// texels as the shader does.
     #[cfg(test)]
     pub fn past(&self, p: [f64; 2]) -> f64 {
         let at = south(p).map(|v| v * SCALE - 0.5);
         let [u, v] = at.map(|v| v - v.floor());
-        let red = |x: i32, y: i32| f64::from(self.texels[4 * slot([at[0].floor() as i32 + x, at[1].floor() as i32 + y])]);
-        let row = |y: i32| red(0, y) * (1. - u) + red(1, y) * u;
-        RIM * (1. - (row(0) * (1. - v) + row(1) * v) * (2. / 255.))
+        let read = |channel: usize| {
+            let texel = |x: i32, y: i32| f64::from(self.texels[4 * slot([at[0].floor() as i32 + x, at[1].floor() as i32 + y]) + channel]);
+            let row = |y: i32| texel(0, y) * (1. - u) + texel(1, y) * u;
+            (row(0) * (1. - v) + row(1) * v) / 255.
+        };
+        (RIM * (1. - 2. * read(0))).min(4. - 5.8 * read(2))
     }
 
     /// Metres drawn ahead without a hole, all of it at the end of a drive.
@@ -280,6 +294,11 @@ impl Course {
             Some(k) if k <= laid.ends[1] => (k as f64 * BAND - pose.meters).max(0.),
             _ => DRAWN as f64 * BAND,
         }
+    }
+
+    /// All that is drawn, in the order it was.
+    pub fn stretches(&self) -> impl Iterator<Item = Stretch> + '_ {
+        self.drawn.iter().map(|d| d.stretch)
     }
 
     /// Forgets all ground.
@@ -321,7 +340,7 @@ impl Course {
             match self.drawn.iter_mut().find(|d| d.index == k && d.id == band.id && d.kerbs == kerbs && d.lined == lined) {
                 Some(same) => same.of = of,
                 None => {
-                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, lined, cells: [[0; 2]; 2] });
+                    self.draw(laid, band, Drawn { index: k, of, id: band.id, kerbs, lined, cells: [[0; 2]; 2], stretch: Stretch::default() });
                     drew = true;
                 }
             }
@@ -466,9 +485,13 @@ impl Course {
                 patch.protect(from, dash[1], 0.7);
                 last = Some(dash);
             }
-            for bar in &lines.stripes {
-                let [_, _, a, b] = bar.corners().map(place);
-                patch.protect(a, b, 0.9);
+            for (i, bar) in lines.stripes.iter().enumerate() {
+                let [a, b] = bar.ends().map(place);
+                // No gutter runs between two bars. The outer ones of a
+                // crossing nearly touch the kerb, which stays straight.
+                let beside = |k: usize| lines.stripes.get(k).is_some_and(|other| other.covers(bar));
+                let inner = beside(i.wrapping_sub(1)) && beside(i + 1);
+                patch.protect(a, b, if inner { 1. } else { 0.7 });
             }
         }
 
@@ -495,6 +518,7 @@ impl Course {
         }
         self.touch(corner, size);
         self.version += 1;
+        drawn.stretch = Stretch { index: band.index, middle: band.track.place(start + BAND / 2.).0, version: self.version };
         self.drawn.retain(|d| d.index != band.index);
         self.drawn.push(drawn);
     }

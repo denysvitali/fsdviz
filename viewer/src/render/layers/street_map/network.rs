@@ -1,8 +1,8 @@
 //! One tile's drivable roads as smooth centrelines. Roads are stitched
-//! where only the way was split, small one-way loops become true circles
-//! and coarse bends become splines. Independent of the car, so it is
-//! built once per tile and never shifts while driving.
-use super::strokes::{self, Stroke, Style};
+//! where only the way was split, small one-way loops become true circles,
+//! driveways reach their street and coarse bends become splines. Independent
+//! of the car, so it is built once per tile and never shifts while driving.
+use super::strokes::{self, Index, Stroke, Style, BESIDE};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing, Road};
 use crate::scenery::mvt::ground::Areas;
@@ -387,6 +387,32 @@ fn smooth(line: &[Vec2], ends: [Option<Vec2>; 2]) -> Vec<Vec2> {
     out
 }
 
+/// Some driveways are mapped only up to the sidewalk. They go on to the
+/// middle of the street, as those that join it do.
+fn reach(ways: &mut [Way], nodes: &Nodes) {
+    let index = Index::new(ways);
+    let mut found = vec![];
+    for (w, way) in ways.iter().enumerate().filter(|(_, w)| w.class == Class::Service && !w.structure) {
+        for i in [0, way.line.len() - 1] {
+            let end = way.line[i];
+            let Some(out) = exits(&way.line, i).next().map(|d| -d).filter(|_| nodes.arms_at(end).len() < 2) else { continue };
+            let middle = index.near(end).filter(|n| ways[n.0].class > Class::Service).filter_map(|(s, k, ..)| {
+                let (street, a, b) = (&ways[s], ways[s].line[k], ways[s].line[k + 1]);
+                let along = (b - a).normalize_or_zero();
+                let (sine, off) = (out.perp_dot(along), (a - end).perp_dot(along));
+                let at = end + out * (off / sine);
+                let beside = (street.half..street.half + BESIDE).contains(&off.abs());
+                (beside && sine.abs() > 0.5 && off * sine > 0. && (at - a).dot(along) >= 0. && (b - at).dot(along) >= 0.).then_some(at)
+            }).min_by(|a, b| a.distance_squared(end).total_cmp(&b.distance_squared(end)));
+            found.extend(middle.map(|at| (w, i, at)));
+        }
+    }
+    // The last end first: a vertex before the line would move its index.
+    for (w, i, at) in found.into_iter().rev() {
+        ways[w].line.insert(if i == 0 { 0 } else { i + 1 }, at);
+    }
+}
+
 impl Network {
     pub fn rails(&self) -> impl Iterator<Item = &Stroke> + Clone {
         // Painted last.
@@ -401,10 +427,11 @@ impl Network {
         let raw = stitch(&ways);
         let nodes = Nodes::of(&raw);
         let onwards: Vec<_> = (0..raw.len()).map(|w| [0, 1].map(|e| onward(&raw, &nodes, w, e))).collect();
-        let ways: Vec<_> = raw.iter().zip(&onwards).map(|(way, next)| {
+        let mut ways: Vec<_> = raw.iter().zip(&onwards).map(|(way, next)| {
             if way.ring.is_some() { return way.clone(); }
             Way { line: smooth(&way.line, next.map(|n| n.map(|(_, d)| d))), ..*way }
         }).collect();
+        reach(&mut ways, &nodes);
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
         let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
         Network { ways, rings, strokes, zebras }
@@ -486,6 +513,28 @@ pub mod tests {
         // A right angle stays one.
         let corner = build(&[road(Class::Service, false, &[[0., 0.], [40., 0.], [40., 40.]])], &[]);
         assert_eq!(corner.ways[0].line.len(), 3);
+    }
+
+    #[test]
+    fn a_driveway_that_ends_on_the_sidewalk_goes_on_to_its_street() {
+        let street = road(Class::Residential, false, &[[-60., 0.], [0., 0.], [60., 0.]]);
+        let drive = |line: &[[f32; 2]]| {
+            let n = build(&[street.clone(), road(Class::Service, false, line)], &[]);
+            n.ways.into_iter().find(|w| w.class == Class::Service).unwrap().line
+        };
+        // Whichever way it was drawn, and at an angle.
+        assert_eq!(drive(&[[5., 4.2], [5., 30.]])[0], Vec2::new(5., 0.));
+        assert_eq!(*drive(&[[5., -30.], [5., -4.2]]).last().unwrap(), Vec2::new(5., 0.));
+        assert!(drive(&[[5., 5.], [15., 15.]])[0].distance(Vec2::ZERO) < 0.01);
+        // A yard further off, an aisle beside the street, past the street's
+        // end and what already joins it stay as mapped.
+        for line in [[[5., 8.], [5., 30.]], [[5., 4.2], [45., 5.]], [[62., 4.2], [62., 30.]], [[0., 0.], [0., 30.]]] {
+            assert_eq!(drive(&line)[0], Vec2::from(line[0]));
+        }
+        // So does one that goes on as another.
+        let on = road(Class::Service, false, &[[-30., 4.2], [5., 4.2], [30., 4.2]]);
+        let n = build(&[street.clone(), on, road(Class::Service, false, &[[5., 4.2], [5., 30.]])], &[]);
+        assert!(n.ways.iter().filter(|w| w.class == Class::Service).flat_map(|w| &w.line).all(|p| p.y > 4.));
     }
 
     #[test]

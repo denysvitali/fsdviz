@@ -954,7 +954,7 @@ impl Laid {
         }, area));
         let seen: Vec<f64> = band.crossings.iter().map(|c| &c.bars).chain(theirs.iter().flatten().map(|t| &t.0)).filter_map(|b| band.crossed(b)).collect();
         for (zebra, &at) in zebras.iter().zip(&known).filter(|(_, at)| !seen.iter().any(|s| (s - *at).abs() < SAME)) {
-            let missed = band.zebra(zebra, [&band.width, &width]);
+            let missed = band.zebra(zebra, [&band.width, &width], &roads(band));
             if owner(at) == band.index { stripes.extend_from_slice(&missed); }
             bars.extend(missed);
         }
@@ -1333,7 +1333,7 @@ mod tests {
     }
 
     /// Metres to either side where the kerb is, `m` along the drive.
-    fn kerb(road: &Course, m: f64) -> [f64; 2] {
+    pub(super) fn kerb(road: &Course, m: f64) -> [f64; 2] {
         [1., -1.].map(|side| (0..160).map(|i| f64::from(i) * 0.05).find(|w| road.past([m, side * w]) > 0.).unwrap_or(8.))
     }
 

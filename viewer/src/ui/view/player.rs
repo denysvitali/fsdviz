@@ -20,6 +20,7 @@ use crate::ui::icons;
 use crate::render::camera::View;
 use crate::render::frame::RecordFile;
 use crate::render::touch::{Gesture, Tap};
+use crate::analysis::ride::driving;
 use crate::ui::car::{self, Camera, CAMERAS};
 use crate::ui::chrome::Chrome;
 use crate::render::{assets::{self, Asset}, garage};
@@ -437,7 +438,7 @@ pub fn Player(
                 Some(clock) => {
                     sc.set_car_state(state, clock);
                     // A held or easing camera needs frames while paused.
-                    sc.step_input(t);
+                    sc.step_input(t, seconds > 0. && driving(&d.log(), next));
                     if clock.replay(t, visible_playback && seconds > 0., sc.behind()).is_some() {
                         drew = sc.draw_live(&frame, &d, t, clock);
                     }
@@ -576,25 +577,39 @@ pub fn Player(
     );
     on_cleanup(move || fs.remove());
 
+    // What the car does stays on the scene once the controls have faded. Five
+    // readings a second are easier on the eye there, and on the phone.
+    let glance = Memo::new(move |_| if hidden.get() { (time.get() * 5.).floor() / 5. } else { time.get() });
     let speed_text = Memo::new(move |_| {
-        let t = s.hud.get();
+        let t = glance.get();
         s.drive
             .with(|d| d.speed_at(t))
             .map_or("—".to_string(), |v| format!("{:.1}", v.abs()))
     });
     // Drive is the default: show the gear only when it is not.
     let gear = Memo::new(move |_| {
-        let t = s.hud.get();
+        let t = glance.get();
         s.drive.with(|d| d.gear_at(t)).filter(|&g| g != "D")
     });
     let limit = Memo::new(move |_| {
-        let t = s.hud.get();
+        let t = glance.get();
         s.drive.with(|d| d.log().map_edge(t).map(|e| e.limit)).filter(|&l| l > 0)
     });
+    let intent = Memo::new(move |_| {
+        let t = glance.get();
+        s.drive.with(|d| d.intent_at(t))
+    });
+    let planned = Memo::new(move |_| intent.get().next.map(|v| {
+        let now = s.drive.with_untracked(|d| d.speed_at(glance.get_untracked())).map_or(0., |v| f64::from(v).abs());
+        (if v < now { "down" } else { "up" }, format!("{v:.0}"))
+    }));
+    let gap = Memo::new(move |_| intent.get().gap.map(|(meters, seconds)| {
+        format!("{meters:.0} m{}", seconds.map_or(String::new(), |s| format!(" · {s:.1} s")))
+    }));
     // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
     // available, which only tints the wheel).
     let fsd = Memo::new(move |_| {
-        let t = s.hud.get();
+        let t = glance.get();
         s.drive.with(|d| {
             let ap = d.autopilot();
             if ap.engaged_at(t) {
@@ -777,32 +792,44 @@ pub fn Player(
                 <Show when=move || stats.with(Option::is_some)>
                     <span class="rp-fps">{move || stats.get()}</span>
                 </Show>
-                // Hidden: out of the tab order and the accessibility tree.
-                <div class="rp-chrome" class:rp-hidden=move || hidden.get() inert=move || hidden.get()
-                    aria-hidden=move || hidden.get().then_some("true")>
-                    <div class="rp-speed">
-                        <div class="rp-reading">
-                            <strong>{move || speed_text.get()}</strong>
-                            " km/h"
-                            <Show when=move || gear.get().is_some()>
-                                <span class="rp-gear" data-gear=move || gear.get() title="Selected gear">{move || gear.get()}</span>
-                            </Show>
-                            <Show when=move || limit.get().is_some()>
-                                <span class="rp-limit" title="Speed limit on the car's map">{move || limit.get()}</span>
-                            </Show>
-                        </div>
-                        <Show when=move || s.drive.with(|d| d.reports_engagement(s.hud.get()))>
-                            <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
-                                title=move || match fsd.get().0 {
-                                    "ready" => "FSD is available",
-                                    "manual" => "FSD is not available",
-                                    _ => "",
-                                }>
-                                <Icon icon=icons::STEERING_WHEEL size=14 />
-                                " "
-                                {move || fsd.get().1}
+                <div class="rp-speed">
+                    <div class="rp-reading">
+                        <strong>{move || speed_text.get()}</strong>
+                        " km/h"
+                        <Show when=move || gear.get().is_some()>
+                            <span class="rp-gear" data-gear=move || gear.get() title="Selected gear">{move || gear.get()}</span>
+                        </Show>
+                        <Show when=move || limit.get().is_some()>
+                            <span class="rp-limit" title="Speed limit on the car's map">{move || limit.get()}</span>
+                        </Show>
+                        <Show when=move || planned.with(Option::is_some)>
+                            <span class="rp-planned" data-way=move || planned.get().map(|p| p.0) title="Speed at the end of the plan, in three seconds">
+                                {move || planned.get().map(|p| p.1)}
                             </span>
                         </Show>
+                    </div>
+                    <Show when=move || s.drive.with(|d| d.reports_engagement(glance.get()))>
+                        <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
+                            title=move || match fsd.get().0 {
+                                "ready" => "FSD is available",
+                                "manual" => "FSD is not available",
+                                _ => "",
+                            }>
+                            <Icon icon=icons::STEERING_WHEEL size=14 />
+                            " "
+                            {move || fsd.get().1}
+                        </span>
+                    </Show>
+                    <Show when=move || gap.with(Option::is_some)>
+                        <span class="rp-gap" title="To the vehicle it follows, bumper to bumper">
+                            <Icon icon=icons::CAR size=14 />
+                            {move || gap.get()}
+                        </span>
+                    </Show>
+                    <Show when=move || intent.get().braking>
+                        <span class="rp-braking">"Braking"</span>
+                    </Show>
+                    <Controls hidden>
                         <button class="rp-surface" data-signals=move || pressed(has(Layer::SignalsOnly))
                                 title=move || match surface.get() {
                                     "Signals only" => "Return to scene (M)",
@@ -819,7 +846,9 @@ pub fn Player(
                         }>
                             <ForecastPanel s />
                         </Show>
-                    </div>
+                    </Controls>
+                </div>
+                <Controls hidden>
                     <Show when=move || autopark.with(Option::is_some) && !s.panel.get() && selected.with(Option::is_none)>
                         <aside class="rp-parking">
                             <b>
@@ -933,7 +962,7 @@ pub fn Player(
                             </button>
                         </Show>
                     </div>
-                </div>
+                </Controls>
                 <Show when=move || loading.get() && error.with(String::is_empty)>
                     <span class="rp-loading">{move || format!("Loading {}…", model.get().label())}</span>
                 </Show>
@@ -967,6 +996,18 @@ pub fn Player(
             </Show>
         </div>
         <Footer s model custom />
+    }
+}
+
+/// What fades while Car mode plays (ui/chrome.rs), then out of the tab order
+/// and the accessibility tree.
+#[component]
+fn Controls(hidden: RwSignal<bool>, children: Children) -> impl IntoView {
+    view! {
+        <div class="rp-chrome" class:rp-hidden=move || hidden.get() inert=move || hidden.get()
+            aria-hidden=move || hidden.get().then_some("true")>
+            {children()}
+        </div>
     }
 }
 

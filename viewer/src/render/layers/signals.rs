@@ -3,6 +3,7 @@
 //! and its glow share a single depth-tested quad.
 use super::traffic_mesh::{hex, Mesh};
 use crate::analysis::signals::{Bracket, Head, Lens};
+use crate::render::uniforms::Instance;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::f32::consts::PI;
 
@@ -88,49 +89,54 @@ fn v(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
 }
 
-/// Instance transforms of one head's parts.
+/// One instance of each of the heads' parts.
 #[derive(Default)]
 pub struct HeadParts {
-    pub housing: Vec<Mat4>,
-    /// Lit lens: transform, sRGB colour, lens type.
-    pub lenses: Vec<(Mat4, u32, Lens)>,
+    pub housing: Vec<Instance>,
+    /// Those that are lit.
+    pub lenses: Vec<Instance>,
     /// Unit tubes (brackets, hangers, arms).
-    pub tubes: Vec<Mat4>,
-    pub masts: Vec<Mat4>,
+    pub tubes: Vec<Instance>,
+    pub masts: Vec<Instance>,
 }
 
 impl HeadParts {
-    pub fn add(&mut self, h: &Head) {
+    /// `shows`: how solid it all is.
+    pub fn add(&mut self, h: &Head, shows: f32) {
+        let part = |m: Mat4| Instance::new(m).faded(shows);
         let rig = Mat4::from_translation(v(h.position)) * Mat4::from_rotation_y(h.yaw as f32);
-        self.housing.push(rig);
+        self.housing.push(part(rig));
         if let Some(l) = h.lamp {
             let at = rig * Mat4::from_translation(Vec3::new(0.0, l.y as f32, 0.169));
-            let at = match l.lens {
-                Lens::Arrow(turn) => at * Mat4::from_rotation_z(turn as f32),
-                _ => at,
+            let (at, lens) = match l.lens {
+                Lens::Round => (at, 0),
+                Lens::UTurn => (at, 128),
+                Lens::Arrow(turn) => (at * Mat4::from_rotation_z(turn as f32), 255),
             };
-            self.lenses.push((at, l.color, l.lens));
+            let mut lit = Instance::new(at).with_tint(l.color).faded(shows);
+            lit.lamps[0] = lens;
+            self.lenses.push(lit);
         }
         match h.bracket {
-            Some(Bracket::Rear) => self.tubes.push(
+            Some(Bracket::Rear) => self.tubes.push(part(
                 rig * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.18))
                     * Mat4::from_rotation_x(PI / 2.0)
                     * Mat4::from_scale(Vec3::new(1.0, 0.24, 1.0)),
-            ),
+            )),
             Some(Bracket::Hanger { drop }) => {
                 let drop = drop as f32;
-                self.tubes.push(rig * Mat4::from_translation(Vec3::new(0.0, 0.56 + drop / 2.0, 0.0)) * Mat4::from_scale(Vec3::new(0.82, drop, 0.82)));
+                self.tubes.push(part(rig * Mat4::from_translation(Vec3::new(0.0, 0.56 + drop / 2.0, 0.0)) * Mat4::from_scale(Vec3::new(0.82, drop, 0.82))));
             }
             None => {}
         }
         if let Some((center, height)) = h.post {
-            self.masts.push(Mat4::from_translation(v(center)) * Mat4::from_scale(Vec3::new(1.4, height as f32, 1.4)));
+            self.masts.push(part(Mat4::from_translation(v(center)) * Mat4::from_scale(Vec3::new(1.4, height as f32, 1.4))));
         }
         if let Some((start, end)) = h.arm {
             let (a, b) = (v(start), v(end));
             let d = b - a;
             let rotation = Quat::from_rotation_arc(Vec3::Y, d.normalize_or(Vec3::Y));
-            self.tubes.push(Mat4::from_scale_rotation_translation(Vec3::new(1.0, d.length().max(0.01), 1.0), rotation, (a + b) * 0.5));
+            self.tubes.push(part(Mat4::from_scale_rotation_translation(Vec3::new(1.0, d.length().max(0.01), 1.0), rotation, (a + b) * 0.5)));
         }
     }
 }
@@ -152,7 +158,7 @@ mod gpu {
     use crate::render::model::{GpuModel, Uploader};
     use crate::render::quality::Quality;
     use crate::render::renderer::{ModelId, Renderer};
-    use crate::render::uniforms::Instance;
+    use crate::render::sight;
 
     struct Models {
         fast: bool,
@@ -183,6 +189,17 @@ mod gpu {
             ..unlit(false)
         };
         GpuModel::from_parts(up, &[(quad, params)], None)
+    }
+
+    /// How solid a replay draws a head with its supports.
+    fn clearance(h: &Head, eye: Vec3, body_z: f32) -> f32 {
+        let along = |c: [f64; 3], half: f32| [v(c) - Vec3::Y * half, v(c) + Vec3::Y * half];
+        let rods = [
+            Some((along(h.position, 0.4), 0.25)),
+            h.post.map(|(c, height)| (along(c, height as f32 / 2.), 0.1)),
+            h.arm.map(|(a, b)| ([v(a), v(b)], 0.1)),
+        ];
+        rods.into_iter().flatten().map(|(ends, radius)| sight::rod(eye, body_z, ends, radius)).fold(1., f32::min)
     }
 
     fn steel() -> MaterialParams {
@@ -242,38 +259,31 @@ mod gpu {
                         h.post = None;
                         h.arm = None;
                     }
-                    if let Some((post, height)) = h.post {
-                        let eye = r.camera.eye();
-                        let ray = Vec3::new(0., 1., f.body_z) - eye;
-                        let t = ((post[0] as f32 - eye.x) * ray.x + (post[2] as f32 - eye.z) * ray.z)
-                            / (ray.x * ray.x + ray.z * ray.z).max(0.01);
-                        let p = eye + ray * t;
-                        if (0.0..1.).contains(&t) && p.y < height as f32 + 0.6
-                            && (p.x - post[0] as f32).hypot(p.z - post[2] as f32) < 0.25 + t * 1.1 {
-                            h.post = None;
-                            h.bracket = None;
-                        }
+                    let mut shows = if signals_only { 1. } else { clearance(&h, r.camera.eye(), f.body_z) };
+                    // The car's pane has no glass. Lights may float there, as
+                    // Tesla's do.
+                    if f.live_edge {
+                        if shows < 0.5 && h.post.take().is_some() { h.bracket = None; }
+                        shows = 1.;
                     }
-                    parts.add(&h);
+                    parts.add(&h, shows);
                 }
             }
             if r.after_dark() > 0. {
-                r.emitters.extend(parts.lenses.iter().map(|&(at, color, _)| Emitter {
-                    position: at.w_axis.truncate(), facing: at.z_axis.truncate(),
-                    color: crate::render::light::linear(color), size: 0.85, kind: Kind::Signal,
+                r.emitters.extend(parts.lenses.iter().map(|lens| {
+                    let [x, y, z, shows] = lens.tint;
+                    Emitter {
+                        position: lens.position(), facing: Vec3::from_slice(&lens.model[2][..3]),
+                        color: Vec3::new(x, y, z) * shows, size: 0.85, kind: Kind::Signal,
+                    }
                 }));
             }
             let m = self.models(r, fast);
-            let plain = |v: &[Mat4]| v.iter().map(|&m| Instance::new(m)).collect::<Vec<_>>();
-            let lit: Vec<_> = parts.lenses.iter().map(|&(at, color, lens)| {
-                let mut instance = Instance::new(at).with_tint(color);
-                instance.lamps[0] = match lens { Lens::Round => 0, Lens::UTurn => 128, Lens::Arrow(_) => 255 };
-                instance
-            }).collect();
-            set_instances(r, m.housing, &plain(&parts.housing));
-            set_instances(r, m.lens, &lit);
-            set_instances(r, m.tube, &plain(&parts.tubes));
-            set_instances(r, m.mast, &plain(&parts.masts));
+            let (housing, lens, tube, mast) = (m.housing, m.lens, m.tube, m.mast);
+            set_instances(r, housing, &parts.housing);
+            set_instances(r, lens, &parts.lenses);
+            set_instances(r, tube, &parts.tubes);
+            set_instances(r, mast, &parts.masts);
         }
     }
 }
@@ -293,11 +303,16 @@ mod tests {
         ];
         let mut parts = HeadParts::default();
         for h in heads(&lights, &[]) {
-            parts.add(&h);
+            parts.add(&h, 1.);
         }
         assert_eq!(parts.housing.len(), 3);
         assert_eq!(parts.lenses.len(), 2);
         assert!(parts.masts.len() >= 2 && !parts.tubes.is_empty());
         assert!(!housing(false).is_empty() && housing(true).triangles() < housing(false).triangles());
+        // All of a light turns to glass together.
+        let mut glass = HeadParts::default();
+        heads(&lights, &[]).iter().for_each(|h| glass.add(h, 0.4));
+        let all = [glass.housing, glass.lenses, glass.tubes, glass.masts].concat();
+        assert!(all.len() > 8 && all.iter().all(Instance::fading));
     }
 }

@@ -4,7 +4,8 @@
 //! new ID, and a correction can move a box by a metre at once. A recording
 //! knows what came next: this index bridges a dropout between its two
 //! reports, keeps the paint through a new ID, and eases a jump. A road user
-//! that never returns isn't extended. Live and Signals only show the reports.
+//! that never returns isn't extended: it fades out into its last report, and
+//! in from its first. Live and Signals only show the reports.
 use std::collections::HashMap;
 
 use super::pose::{angle, crosses_pose_gap, pose_at, PoseSample};
@@ -23,6 +24,9 @@ const JUMP: std::ops::Range<f64> = 0.25..2.5;
 const EASE: f64 = 0.2;
 /// Poses are smoothed over the samples around them.
 const SETTLED: f64 = 0.05;
+/// Seconds to fade in from a first report and out into a last one.
+const APPEAR: f64 = 0.7;
+const VANISH: f64 = 0.45;
 
 /// A position on the ground, metres and radians.
 #[derive(Clone, Copy, Debug)]
@@ -87,6 +91,8 @@ struct Dropout {
     look: u16,
     /// Whether it returned under its own ID.
     same: bool,
+    /// Another report stands in its place and carries on.
+    replaced: bool,
 }
 
 struct Jump {
@@ -100,6 +106,8 @@ struct Jump {
 struct User {
     /// Whose paint this ID wears from a time on.
     looks: Vec<(f64, u16)>,
+    /// When it turned up out of nowhere.
+    births: Vec<f64>,
     jumps: Vec<Jump>,
     /// Sparse world bearings. The box still supplies its exact axis.
     fronts: Vec<(f64, f64)>,
@@ -111,6 +119,8 @@ struct User {
 pub struct Continuity {
     packets: usize,
     last: Option<(f64, Option<usize>)>,
+    /// Whether the last packet had a pose to place it with.
+    placed: bool,
     open: HashMap<u16, Open>,
     /// Dropouts that may still end.
     lost: Vec<usize>,
@@ -158,6 +168,8 @@ impl Continuity {
         let broken = self.last.is_some_and(|(t, j)| time - t > 0.3 || crosses_pose_gap(&log.poses, j, index));
         let before = self.last.replace((time, index)).map_or(time, |l| l.0);
         let car = pose_at(&log.poses, time).filter(|p| p.heading.is_finite());
+        // Whoever is there when the picture starts was there before.
+        let follows = std::mem::replace(&mut self.placed, car.is_some()) && !broken;
         if broken || car.is_none() {
             self.open.clear();
             self.lost.clear();
@@ -233,10 +245,12 @@ impl Continuity {
         let first = self.dropouts.len();
         for (id, old) in known.drain() {
             self.lost.push(self.dropouts.len());
+            let there = old.place.seen(&old.track, &car);
             self.dropouts.push(Dropout {
                 seen: before, start: time, end: f64::INFINITY, packet: i.saturating_sub(1), track: old.track,
                 velocity: old.velocity.unwrap_or_default(), from: old.place, to: old.place,
                 look: self.look(id, before), same: false,
+                replaced: self.open.values().any(|o| covered(&there, &o.track) > 0.3),
             });
         }
         // Overlapping bridges suppress one another. Give simultaneous
@@ -244,9 +258,10 @@ impl Continuity {
         self.dropouts[first..].sort_unstable_by_key(|d| d.track.id);
         self.lost.retain(|&k| time - self.dropouts[k].seen < DROPOUT);
         for (t, place) in &born {
-            let look = self.returned(log, t, *place, time).or_else(|| self.twin(t, &born, before)).unwrap_or(t.id);
+            let known = self.returned(log, t, *place, time).or_else(|| self.twin(t, &born, before));
             let user = self.users.entry(t.id).or_default();
-            user.looks.push((time, look));
+            user.looks.push((time, known.unwrap_or(t.id)));
+            if known.is_none() && follows { user.births.push(time); }
             if shape(t).vehicle().is_some() {
                 let heading = self.open[&t.id].place.heading;
                 user.fronts.push((time, heading));
@@ -306,6 +321,20 @@ impl Continuity {
             .filter(move |d| time < d.end && d.end.is_finite())
     }
 
+    /// How far `id` has faded in at `time`, or not yet out.
+    fn presence(&self, id: u16, time: f64) -> f32 {
+        let births = self.users.get(&id).map_or(&[][..], |u| &u.births);
+        let since = births.partition_point(|&b| b <= time).checked_sub(1).map_or(f64::INFINITY, |i| time - births[i]);
+        let next = self.dropouts.partition_point(|d| d.start <= time);
+        // Gone for good only once nobody can return any more.
+        let known = self.last.map_or(f64::NEG_INFINITY, |l| l.0);
+        let left = self.dropouts[next..].iter().take_while(|d| d.seen < time + VANISH).find(|d| d.track.id == id)
+            .filter(|d| d.end.is_infinite() && !d.replaced && known - d.seen >= DROPOUT)
+            .map_or(f64::INFINITY, |d| d.seen - time);
+        let k = (since / APPEAR).min(left / VANISH).clamp(0., 1.);
+        (k * k * (3. - 2. * k)) as f32
+    }
+
     /// The road user `id` between two reports of that ID.
     pub fn bridged(&self, id: u16, time: f64, car: &PoseSample) -> Option<Track> {
         self.missing(time).find(|d| d.same && d.track.id == id).map(|d| d.at(car))
@@ -316,6 +345,7 @@ impl Continuity {
         let (s, c) = car.heading.sin_cos();
         for body in bodies.iter_mut().filter(|b| b.source != Source::Stationary) {
             body.look = self.look(body.track.id, time);
+            body.presence = self.presence(body.track.id, time);
             let Some(user) = self.users.get(&body.track.id) else { continue };
             if shape(&body.track) == Shape::Block && bus_box(&body.track) {
                 let k = user.buses.partition_point(|b| b.1 <= time);
@@ -344,7 +374,7 @@ impl Continuity {
         for d in self.missing(time) {
             let track = d.at(car);
             if bodies.iter().all(|b| covered(&track, &b.track) < 0.3) {
-                add_reconstruction(bodies, Body { track, source: Source::Bridged, look: d.look });
+                add_reconstruction(bodies, Body::new(track, Source::Bridged, d.look));
             }
         }
     }
@@ -386,7 +416,7 @@ mod tests {
         index.extend(log);
         let car = pose_at(&log.poses, time).unwrap();
         let mut bodies: Vec<_> = log.tracks.items(log.tracks.sample(time).unwrap()).iter()
-            .map(|t| Body { track: *t, source: Source::Reported, look: t.id }).collect();
+            .map(|t| Body::new(*t, Source::Reported, t.id)).collect();
         index.complete(time, &car, &mut bodies);
         bodies
     }
@@ -447,6 +477,27 @@ mod tests {
         assert_eq!(drawn(&log, 0.59).len(), 1);
         log.poses[30].gap = true;
         assert!(drawn(&log, 0.55).is_empty(), "across a pose gap");
+    }
+
+    #[test]
+    fn newcomers_fade_in_and_leavers_out() {
+        let here = |t: f64| (0.39..1.19).contains(&t);
+        let log = drive(|t| [Some(still(3, PERSON, 10., 2.)), here(t).then(|| still(5, 1, 10., -6.))].into_iter().flatten().collect());
+        let presence = |log: &Log, t: f64, id: u16| drawn(log, t).iter().find(|b| b.track.id == id).map(|b| b.presence);
+        // One was there from the start. The other arrives late.
+        assert_eq!(presence(&log, 0.02, 3), Some(1.));
+        assert!(presence(&log, 0.42, 5).unwrap() < 0.05);
+        assert!((0.3..0.7).contains(&presence(&log, 0.75, 5).unwrap()));
+        // It leaves for good, which only shows a second later.
+        assert!(presence(&log, 1.1, 5).unwrap() > 0.9);
+        let mut index = Continuity::default();
+        index.extend(&log);
+        index.last = Some((2.5, None));
+        assert!(index.presence(5, 1.17) < 0.05 && index.presence(5, 1.0) < 0.6);
+        assert_eq!(index.presence(3, 1.17), 1.);
+        // A new ID in the same place neither fades out nor in.
+        let log = drive(|t| vec![if t < 0.79 { still(3, 1, 10., 2.) } else { still(9, 1, 10., 2.) }]);
+        assert_eq!((presence(&log, 0.78, 3), presence(&log, 0.82, 9)), (Some(1.), Some(1.)));
     }
 
     #[test]

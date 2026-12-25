@@ -102,6 +102,14 @@ pub struct Body {
     pub source: Source,
     /// The ID that picks the paint.
     pub look: u16,
+    /// How far a replay has faded it in, 0..1 (continuity.rs).
+    pub presence: f32,
+}
+
+impl Body {
+    pub fn new(track: Track, source: Source, look: u16) -> Self {
+        Self { track, source, look, presence: 1. }
+    }
 }
 
 /// Reconstructed silhouettes are display-only. A recycled ID still belongs
@@ -121,7 +129,7 @@ pub(super) fn add_reconstruction(bodies: &mut Vec<Body>, mut body: Body) {
 /// pickable, and inspection and motion estimation use the raw tracks.
 /// `inspect` (a track is selected) leaves every track separate.
 pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
-    let plain = || tracks.iter().map(|&track| Body { track, source: Source::Reported, look: track.id }).collect();
+    let plain = || tracks.iter().map(|&track| Body::new(track, Source::Reported, track.id)).collect();
     if inspect {
         return plain();
     }
@@ -165,7 +173,7 @@ pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
                 length: (fl + rl - overlap) as f32,
                 ..*front
             };
-            joined[fi] = Some(Some(Body { track, source: Source::Joined(rear.id), look: track.id }));
+            joined[fi] = Some(Some(Body::new(track, Source::Joined(rear.id), track.id)));
             joined[ri] = Some(None);
             break;
         }
@@ -174,7 +182,7 @@ pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
         .iter()
         .zip(joined)
         .filter_map(|(&track, j)| match j {
-            None => Some(Body { track, source: Source::Reported, look: track.id }),
+            None => Some(Body::new(track, Source::Reported, track.id)),
             Some(b) => b,
         })
         .collect()

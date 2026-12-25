@@ -1,6 +1,6 @@
 //! Pointer gestures shared by the browser's orbit and car input
-//! (`render/input.rs`) and the car's Park ease-back, which the native AP
-//! pane uses too. Tap and pinch
+//! (`render/input.rs`) and the way back after a drag of the car's cameras,
+//! which the native AP pane uses too. Tap and pinch
 //! limits match the controller's panel reader (Go `display.gesture`).
 use super::camera::{CameraRig, View};
 
@@ -112,19 +112,23 @@ impl Gesture {
     }
 }
 
-/// Park keeps a dragged angle while held. After release, pause briefly,
-/// then ease back to the preset under QtCar's fixed labels. Elapsed time
-/// drives it, so the return takes the same time at any frame rate.
+/// The car's cameras keep a dragged angle while held. After release they
+/// pause and ease back: in Park soon, to the preset under QtCar's fixed
+/// labels, and on the road behind the car, so that it doesn't drive on out
+/// of view. There it waits while the car stands or a replay is paused.
+/// Elapsed time drives it, so the return takes the same time at any frame
+/// rate.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ParkSettle {
+pub struct Settle {
     held: bool,
     /// Release time (ms) and the progress already applied.
     returning: Option<(f64, f32)>,
 }
 
-impl ParkSettle {
-    const PAUSE_MS: f64 = 750.;
-    const EASE_MS: f64 = 500.;
+impl Settle {
+    /// Milliseconds it pauses and eases in Park and on the road.
+    const PARK: [f64; 2] = [750., 500.];
+    const ROAD: [f64; 2] = [3000., 1400.];
 
     /// A finger (or button) is down: keep the current angle.
     pub fn hold(&mut self) {
@@ -139,7 +143,7 @@ impl ParkSettle {
         }
     }
 
-    /// Drive, a reset or a hidden warm-up: stop without moving.
+    /// A reset, a change of gear or a hidden warm-up: stop without moving.
     pub fn cancel(&mut self) {
         *self = Self::default();
     }
@@ -153,21 +157,29 @@ impl ParkSettle {
         self.returning.is_some()
     }
 
-    /// Advances the return to `now` (ms). Returns whether it continues.
-    /// Leaving Park (any view but Orbit) cancels it.
-    pub fn step(&mut self, now: f64, camera: &mut CameraRig) -> bool {
+    /// Advances the return to `now` (ms). Returns whether that needs a frame:
+    /// not while it waits for the car to be `driving`.
+    pub fn step(&mut self, now: f64, camera: &mut CameraRig, driving: bool) -> bool {
         let Some((released, previous)) = self.returning else { return false };
-        if camera.view() != View::Orbit {
-            self.returning = None;
+        let [pause, ease] = match camera.view() {
+            View::Orbit => Self::PARK,
+            View::Follow => Self::ROAD,
+            _ => {
+                self.returning = None;
+                return false;
+            }
+        };
+        if camera.view() == View::Follow && !driving && previous == 0. {
+            self.returning = Some((now, 0.));
             return false;
         }
-        let t = ((now - released - Self::PAUSE_MS) / Self::EASE_MS).clamp(0., 1.) as f32;
+        let t = ((now - released - pause) / ease).clamp(0., 1.) as f32;
         let progress = t * t * (3. - 2. * t);
         if progress > previous {
-            camera.settle_park((progress - previous) / (1. - previous));
+            camera.settle((progress - previous) / (1. - previous));
         }
         self.returning = (progress < 1.).then_some((released, progress));
-        self.returning.is_some()
+        true
     }
 }
 
@@ -241,16 +253,16 @@ mod tests {
         let home = rig().eye();
         for step in [16.7, 33.3, 100.] {
             let mut cam = rig();
-            let mut settle = ParkSettle::default();
+            let mut settle = Settle::default();
             settle.release(0.); // never held: nothing to return from
             assert!(!settle.returning());
             settle.hold();
-            cam.orbit_mut().unwrap().rotate(300., 40., 1100.);
+            cam.jump(|o| o.rotate(300., 40., 1100.));
             let turned = cam.eye();
-            assert!(!settle.step(10., &mut cam));
+            assert!(!settle.step(10., &mut cam, false));
             settle.release(1000.);
             let mut now = 1000.;
-            while settle.step(now, &mut cam) {
+            while settle.step(now, &mut cam, false) {
                 if now < 1750. {
                     assert_eq!(cam.eye(), turned, "paused at {now}");
                 }
@@ -260,20 +272,49 @@ mod tests {
             assert!(now >= 2250.);
             assert!(cam.eye().distance(home) < 1e-3);
         }
-        // Holding again or leaving Park stops the return in place.
+        // Holding again or another view stops the return in place.
         let mut cam = rig();
-        let mut settle = ParkSettle::default();
+        let mut settle = Settle::default();
         settle.hold();
-        cam.orbit_mut().unwrap().rotate(300., 0., 1100.);
+        cam.jump(|o| o.rotate(300., 0., 1100.));
         settle.release(0.);
-        assert!(settle.step(1000., &mut cam));
+        assert!(settle.step(1000., &mut cam, false));
         settle.hold();
         let held = cam.eye();
-        assert!(!settle.step(1100., &mut cam));
+        assert!(!settle.step(1100., &mut cam, false));
         assert_eq!(cam.eye(), held);
         settle.release(1200.);
-        cam.set_view(View::Follow);
-        assert!(!settle.step(2500., &mut cam));
+        cam.set_view(View::Wide);
+        assert!(!settle.step(2500., &mut cam, false));
         assert!(!settle.returning());
+    }
+
+    #[test]
+    fn on_the_road_it_turns_back_behind_the_car_and_keeps_the_zoom() {
+        let mut cam = CameraRig::new(View::Follow, 0.7);
+        cam.frame_live(0.7);
+        let home = cam.eye() - cam.target();
+        let mut settle = Settle::default();
+        settle.hold();
+        cam.jump(|o| { o.swing(260., 90., 640.); o.dolly(1.5); });
+        let turned = cam.eye();
+        settle.release(0.);
+        // Paused or at a light it stays, without asking for frames.
+        for now in [100., 5000., 60000.] { assert!(!settle.step(now, &mut cam, false) && cam.eye() == turned); }
+        assert!(settle.step(62900., &mut cam, true) && cam.eye() == turned);
+        let mut last = turned;
+        for i in 0..=140 {
+            settle.step(63000. + f64::from(i) * 10., &mut cam, true);
+            assert!(cam.eye().distance(last) < 0.5, "{i}");
+            last = cam.eye();
+        }
+        assert!(!settle.returning() && !cam.trailing());
+        let out = cam.eye() - cam.target();
+        assert!(out.normalize().dot(home.normalize()) > 0.99999 && out.length() > 1.4 * home.length(), "{out} {home}");
+        // One that has begun is finished, even if the car stops now.
+        settle.hold();
+        cam.jump(|o| o.swing(100., 0., 640.));
+        settle.release(0.);
+        assert!(settle.step(3700., &mut cam, true) && settle.step(3800., &mut cam, false));
     }
 }

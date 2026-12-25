@@ -8,7 +8,7 @@ use crate::render::light::Lighting;
 use crate::render::material::{Alpha, Lamp, Role};
 use crate::render::model::{vertex_layouts, Bound, GpuModel, Resources, Uploader};
 use crate::render::quality::{Budget, FrameBudget, LiveDetail, LiveLighting, Quality, SceneryDetail};
-use crate::render::touch::ParkSettle;
+use crate::render::touch::Settle;
 use crate::render::trace;
 use crate::render::turn::Turn;
 use crate::render::daylight::Daylight;
@@ -104,6 +104,10 @@ enum Kind {
     /// Blended, unlit, pulled toward the camera (contact shadows on the ground).
     Decal,
     Mirror,
+    /// A copy that fades: its depth first, then its colour wherever that is
+    /// the nearest, so it shows the scene behind it and none of its inside.
+    Hull,
+    Ghost { sign: bool },
 }
 
 struct Pipelines {
@@ -122,6 +126,9 @@ struct Pipelines {
     meter: wgpu::BindGroup,
     resolve: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
+    /// Hull, body and sign. Only a replay fades anything, so the car's pane
+    /// doesn't spend its start on them.
+    ghost: Option<[wgpu::RenderPipeline; 3]>,
 }
 
 impl Pipelines {
@@ -140,12 +147,13 @@ impl Pipelines {
                 Kind::Opaque { double } | Kind::Painted { double } | Kind::Matte { double } => (double, None),
                 Kind::Shell | Kind::Sign | Kind::Mirror => (false, None),
                 Kind::Blend { double } => (double, Some(premultiplied)),
-                Kind::Decal | Kind::Footprint => (true, Some(premultiplied)),
+                Kind::Decal | Kind::Footprint | Kind::Ghost { .. } => (true, Some(premultiplied)),
+                Kind::Hull => (true, None),
             };
             let mut targets = vec![Some(wgpu::ColorTargetState {
                 format: if kind == Kind::Mirror { wgpu::TextureFormat::Rgba8Unorm } else { gpu.view_format },
                 blend,
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: if kind == Kind::Hull { wgpu::ColorWrites::empty() } else { wgpu::ColorWrites::ALL },
             })];
             if cache {
                 targets.push(Some(wgpu::TextureFormat::R32Uint.into()));
@@ -174,7 +182,8 @@ impl Pipelines {
                         (false, Kind::Mirror) => "fs_mirror",
                         (false, Kind::Decal) => "fs_decal",
                         (false, Kind::Shell) => "fs_shell",
-                        (false, Kind::Sign) => "fs_sign",
+                        (false, Kind::Sign | Kind::Ghost { sign: true }) => "fs_sign",
+                        (false, Kind::Hull) => "fs_shadow",
                         (false, Kind::Matte { .. }) => "fs_matte",
                         (false, Kind::Footprint) => "fs_footprint",
                         (false, _) => "fs_main",
@@ -192,10 +201,11 @@ impl Pipelines {
                     depth_write_enabled: Some(blend.is_none()),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
-                    bias: if matches!(kind, Kind::Decal | Kind::Footprint) {
-                        wgpu::DepthBiasState { constant: -4, slope_scale: -2.0, clamp: 0.0 }
-                    } else {
-                        Default::default()
+                    bias: match kind {
+                        Kind::Decal | Kind::Footprint => wgpu::DepthBiasState { constant: -4, slope_scale: -2.0, clamp: 0.0 },
+                        // Two pipelines may round the same vertex differently.
+                        Kind::Hull => wgpu::DepthBiasState { constant: 2, slope_scale: 1.0, clamp: 0.0 },
+                        _ => Default::default(),
                     },
                 }),
                 multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
@@ -319,6 +329,8 @@ impl Pipelines {
             fps,
             meter,
             shadow,
+            ghost: cfg!(target_arch = "wasm32")
+                .then(|| [Kind::Hull, Kind::Ghost { sign: false }, Kind::Ghost { sign: true }].map(scene)),
         }
     }
 
@@ -333,6 +345,8 @@ impl Pipelines {
             Kind::Shell => &self.shell,
             Kind::Sign => &self.sign,
             Kind::Footprint => &self.footprint,
+            Kind::Hull => &self.ghost.as_ref().expect("replay")[0],
+            Kind::Ghost { sign } => &self.ghost.as_ref().expect("replay")[1 + usize::from(sign)],
         }
     }
 }
@@ -634,7 +648,7 @@ impl Renderer {
             shadow_view,
             shadow_at: None,
             targets: None,
-            camera: CameraRig::new(View::Wide, aspect),
+            camera: if cfg!(target_arch = "wasm32") { CameraRig::new(View::Wide, aspect).on_page() } else { CameraRig::new(View::Wide, aspect) },
             lighting: Lighting::daylight(0.0, false),
             models: Vec::new(),
             blended: Vec::new(),
@@ -916,11 +930,10 @@ impl Renderer {
         self.dirty = true;
     }
 
-    /// Restores the car's live framing for `view` (Follow or Park's Orbit).
-    pub fn reset_live(&mut self, view: View) {
-        self.set_view(view);
-        let aspect = self.camera.lens().aspect;
-        self.camera.frame_live(aspect);
+    /// Restores the live framing of the car's camera (Follow or Park's Orbit).
+    pub fn reset_live(&mut self) {
+        self.camera.reset_live();
+        self.dirty = true;
     }
 
     /// QtCar's collapsed pane shows the centred 740 × 1100 of the full
@@ -939,10 +952,11 @@ impl Renderer {
         1. + (narrow - 1.) * self.collapse
     }
 
-    /// Advances the Park ease-back. Returns whether it continues.
-    pub fn settle_park(&mut self, settle: &mut ParkSettle, now: f64) -> bool {
-        self.dirty |= settle.returning();
-        settle.step(now, &mut self.camera)
+    /// Advances the way back after a drag. Returns whether that needs frames.
+    pub fn settle(&mut self, settle: &mut Settle, now: f64, driving: bool) -> bool {
+        let moves = settle.step(now, &mut self.camera, driving);
+        self.dirty |= moves;
+        moves
     }
 
     /// Applies pointer input to the orbit (ignored in Driver view).
@@ -950,10 +964,7 @@ impl Renderer {
         self.dirty |= self.camera.glide(1.);
         let lens = self.camera.lens();
         let height = self.css.1 as f32;
-        if let Some(orbit) = self.camera.orbit_mut() {
-            input(orbit, &lens, height);
-            self.dirty = true;
-        }
+        self.dirty |= self.camera.gesture(|orbit| input(orbit, &lens, height));
     }
 
     #[cfg(feature = "native")]
@@ -1355,11 +1366,15 @@ impl Renderer {
         let mut bound = Bound::default();
         let eye = self.camera.eye();
         let fast = !parked && self.live.is_some() && self.quality == Quality::Fast;
+        let mut ghosts = vec![];
         for (mi, m) in self.models.iter().enumerate() {
             if !m.visible || m.instances().is_empty() || self.parked.is_some_and(|ids| !ids.contains(&mi)) {
                 continue;
             }
             let saved = cached.filter(|_| self.ego == Some(mi));
+            if pipelines.ghost.is_some() {
+                ghosts.extend(m.ghosts().map(|copy| (m.instances()[copy as usize].position().distance_squared(eye), mi, copy)));
+            }
             for (pi, part) in m.parts.iter().enumerate() {
                 let p = &m.materials[part.material].params;
                 if fixed_panel(part.joint) && saved.is_some_and(|(b, _)| p.alpha == Alpha::Opaque || b.caches_glass(p)) {
@@ -1379,7 +1394,9 @@ impl Renderer {
                         Kind::Opaque { double: p.double_sided }
                     };
                     use_pipeline(&mut pass, &mut current, kind);
-                    m.draw_part(&mut pass, &mut bound, part, m.part_range(part));
+                    for copies in m.solid(part) {
+                        m.draw_part(&mut pass, &mut bound, part, copies);
+                    }
                 } else {
                     let kind = if p.lamp.surface == Lamp::FOOTPRINT {
                         Kind::Footprint
@@ -1455,6 +1472,20 @@ impl Renderer {
             use_pipeline(&mut pass, &mut current, draw.kind);
             let m = &self.models[draw.model];
             m.draw_part(&mut pass, &mut bound, &m.parts[draw.part], draw.instances);
+        }
+        ghosts.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, model, copy) in ghosts {
+            let m = &self.models[model];
+            for hull in [true, false] {
+                for part in &m.parts {
+                    let p = &m.materials[part.material].params;
+                    if p.alpha != Alpha::Opaque { continue; }
+                    let kind = if hull { Kind::Hull } else { Kind::Ghost { sign: p.lamp.surface == Lamp::SIGN } };
+                    use_pipeline(&mut pass, &mut current, kind);
+                    let i = m.part_range(part).start + copy;
+                    m.draw_part(&mut pass, &mut bound, part, i..i + 1);
+                }
+            }
         }
         for painter in self.painters.iter().filter(|_| !parked) {
             painter.borrow().overlay(&mut pass);

@@ -25,8 +25,8 @@
 ## Camera
 
 - Replay glides down into **Car** and fills the available space. Touch the scene to skip it. Reduced motion turns it off. Park shows the studio, other gears follow behind.
-- While **Car** plays, the overlays fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline stays.
-- Drag rotates. Scroll or pinch zooms. Double-click resets. Park eases back after release.
+- While **Car** plays, the overlays fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline and the [driving readout](#read-the-scene) stay.
+- Drag rotates. Scroll or pinch zooms. Double-click resets. **Car** swings back after release, in Park sooner.
 - Zoom out in **Car**, **Follow**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
 - **Director**, **Follow**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets: drag orbits, right-drag pans.
 - Mapped scenery works in **Car**. Choose a preset for golden hour. Pick a camera again to reset it.
@@ -41,8 +41,9 @@
 - After a large seek in **3D map** or **Hybrid**, the recorded street and traffic appear first. Surrounding scenery joins them once aligned. Playback never waits for tiles.
 - [Real buildings and aerial imagery](scenery.md) need GPS and network.
 - **Signals only** shows separate tracks and measured points. Press **M** again to restore your previous view.
-- Red ring beside the speed — the limit on [the car's map](map-service.md), if the recording has it. The road is in the expanded motion readings.
-- **APE** plan — blue when engaged, grey otherwise.
+- Beside the speed — a red ring with the limit on [the car's map](map-service.md), if the recording has it, and an arrow with the speed planned where that differs. Below — who drives, the distance to the vehicle followed in metres and seconds, and **Braking**. The road is in the expanded motion readings.
+- **APE** plan — as wide as the car, with a line for each second. Blue when engaged, amber where it brakes, grey otherwise. The bracket on the road holds the vehicle followed.
+- **Layers → Traffic & signs** also has heading arrows, speeds and motion trails. Nothing predicts where others will go: the log doesn't say.
 - **Path only** lacks timing. Compare timed forecasts with actual travel.
 - **Sensors & parking → Jump to parking scans** shows bays and contours.
 - [Door and panel states](format.md#source-tokens) expire after 2.5 s in replay.

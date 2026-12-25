@@ -1165,6 +1165,13 @@ impl Log {
         self.gears.index_at(t).map_or(0, |i| *self.gears.value(i))
     }
 
+    /// Whom the car follows in a type 2 packet: the one that sets its speed,
+    /// else the closest one in its path.
+    pub fn followed(&self, packet: usize) -> Option<&Track> {
+        let tracks = self.tracks.items(packet);
+        tracks.iter().find(|t| t.alert.state == 1).or_else(|| tracks.iter().find(|t| t.alert.lead))
+    }
+
     pub fn channel(&self, id: u8) -> Option<&Channel> {
         self.channels.binary_search_by_key(&id, |c| c.id).ok().map(|i| &self.channels[i])
     }

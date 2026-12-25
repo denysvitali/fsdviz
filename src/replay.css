@@ -74,18 +74,23 @@
   gap:7px; align-items:center; isolation:isolate;
 }
 .rp-speed:before {
-  content:""; position:absolute; z-index:-1; inset:-24px auto auto -24px; width:min(580px,100vw); height:255px;
-  background:radial-gradient(ellipse at top left,#071323b8 4%,#07132379 37%,transparent 70%);
+  content:""; position:absolute; z-index:-1; inset:-24px auto auto -24px; width:min(440px,92vw); height:190px;
+  background:radial-gradient(ellipse at top left,#07132380,#0713234a 36%,transparent 68%);
 }
 .rp-reading {
   flex-basis:100%; display:flex;align-items:baseline;gap:7px;font-weight:550;line-height:1;color:#edf4fb;
-  text-shadow:0 1px 8px #09162366;
+  text-shadow:0 1px 2px #091623a6,0 0 14px #0916238c;
 }
 .rp .rp-gear {align-self:center;padding:3px 7px;border-radius:7px;background:var(--glass);color:white;font-weight:650;text-shadow:none;}
 .rp .rp-limit {
   align-self:center;box-sizing:border-box;min-width:32px;height:32px;padding:0 3px;border:4px solid #d8232a;border-radius:16px;
   background:#fff;color:#111;font-size:14px;font-weight:700;line-height:24px;text-align:center;text-shadow:none;
 }
+/* The speed at the end of the plan, and an arrow towards it. */
+.rp .rp-planned {align-self:center;font-size:19px;font-weight:600;color:#cfe6ff;white-space:nowrap;}
+.rp .rp-planned:before {content:"↗";margin-right:3px;font-weight:500;}
+.rp .rp-planned[data-way=down] {color:#ffb648;}
+.rp .rp-planned[data-way=down]:before {content:"↘";}
 .rp-speed strong {font-size:56px;font-weight:520;letter-spacing:-2.6px;color:white;}
 .rp .rp-count {justify-content:space-around; color:#435973;font-size:12px;gap:3px; padding:10px 0 5px; }
 .rp-count svg:not(:first-child) {margin-left:7px;}
@@ -390,8 +395,10 @@
 .rp footer .rp-build {margin-left:14px;}
 @media(max-width:920px){.rp footer .rp-build {display:none;}}
 /* FSD engagement (autopilot.ts): readout pill, timeline bands and takeovers. */
-.rp .rp-fsd {display:inline-flex;align-items:center;gap:5px;padding:6px 9px;border-radius:9px;font-weight:600;font-size:12px;line-height:18px;color:white;}
+.rp :is(.rp-fsd,.rp-gap,.rp-braking) {display:inline-flex;align-items:center;gap:5px;padding:6px 9px;border-radius:9px;font-weight:600;font-size:12px;line-height:18px;color:white;}
 .rp-fsd[data-state=on] {background:#1867ee;}
+.rp .rp-gap {background:var(--glass);font-variant-numeric:tabular-nums;white-space:nowrap;}
+.rp .rp-braking {background:#c4422a;}
 .rp-fsd:is([data-state=manual],[data-state=ready]) {background:var(--glass);}
 .rp-fsd[data-state=ready] svg {color:#5eb1ff;}
 .rp-fsd[data-state=off] {background:#c32d27;}
@@ -448,11 +455,11 @@
   .rp .rp-stage .rp-views button span {display:inline;}
   .rp-speed {width:min(240px, calc(100% - 176px));gap:6px;}
   .rp button.rp-surface {font-size:11px;gap:4px;}
-  .rp .rp-fsd {font-size:11px;padding:5px 8px;}
+  .rp :is(.rp-fsd,.rp-gap,.rp-braking) {font-size:11px;padding:5px 8px;}
 }
 @media(max-width:380px) {
   .rp-speed {width:calc(100% - 128px);}
-  .rp .rp-fsd {font-size:11px;padding-inline:6px;}
+  .rp :is(.rp-fsd,.rp-gap,.rp-braking) {font-size:11px;padding-inline:6px;}
   .rp button.rp-view-toggle {min-width:0;font-size:11px;padding:0 8px;}
   .rp-view-toggle svg:first-child, .rp button.rp-surface svg {display:none;}
 }

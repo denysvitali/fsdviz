@@ -279,7 +279,6 @@ pub struct TileFit {
     version: u64,
     /// What is drawn changed. The owner clears it after uploading.
     pub changed: bool,
-    pub fading: bool,
     /// Shown before. The first time nothing is on its way.
     eased: bool,
 }
@@ -288,6 +287,11 @@ impl TileFit {
     /// Tested against the route at least once.
     pub fn settled(&self) -> bool {
         self.tested.is_some() || self.version > 0
+    }
+
+    /// Not shown yet, or starting over: its walls go where they belong at once.
+    pub fn fresh(&self) -> bool {
+        !self.eased
     }
 
     /// Where the outline of `part` stands at ground level, in tile metres.
@@ -396,17 +400,18 @@ impl TileFit {
         self.stands.values_mut().for_each(|s| s.votes = 0);
     }
 
-    /// One look at where the road is open near the car, in the pose plane.
-    /// `certain`: a recording's own pavement, which needs no second look.
-    pub fn under(&mut self, plan: &Plan, to_local: &Affine2, car: [f64; 2], certain: bool, open: impl Fn([f64; 2]) -> Option<bool>) {
+    /// One look at where the road is open near a place in the pose plane:
+    /// the car, or a stretch of a recording's own pavement, which is
+    /// `certain` and needs no second look.
+    pub fn under(&mut self, plan: &Plan, to_local: &Affine2, place: [f64; 2], certain: bool, open: impl Fn([f64; 2]) -> Option<bool>) {
         let Some(to_plane) = to_local.inverse() else { return };
-        let car = to_local.apply(car).map(|v| v as f32);
+        let place = to_local.apply(place).map(|v| v as f32);
         let mut near = vec![];
-        plan.near(car, TRUSTED, |id| if !near.contains(&id) { near.push(id); });
+        plan.near(place, TRUSTED, |id| if !near.contains(&id) { near.push(id); });
         for id in near {
             let part = &plan.parts[id as usize];
             let mut votes = self.stands.get(&id).map_or(0, |s| if s.away() { u8::MAX } else { s.votes });
-            if votes == u8::MAX || overhead(part) || plan.distance(id, car) > TRUSTED { continue; }
+            if votes == u8::MAX || overhead(part) || plan.distance(id, place) > TRUSTED { continue; }
             let size = Vec2::from(part.max) - Vec2::from(part.min);
             let step = (size.x * size.y / POINTS).sqrt().max(0.75);
             let (mut all, mut clear) = (0, 0);
@@ -443,7 +448,7 @@ impl TileFit {
     /// there, after a seek.
     pub fn ease(&mut self, dt: Option<f64>) {
         let dt = dt.filter(|_| self.eased);
-        (self.fading, self.eased) = (false, true);
+        self.eased = true;
         for s in self.stands.values_mut() {
             let (k, most, step) = dt.map(|dt| dt as f32).map_or((1., MOST, 1.), |dt| (1. - (-dt / EASE).exp(), dt * PACE, dt / FADE));
             let before = (s.shown, s.faded);
@@ -451,8 +456,12 @@ impl TileFit {
             s.shown = if left.length() < 0.02 { s.shift } else { s.shown + (left * k).clamp_length_max(most) };
             s.faded = (s.faded + if s.away() { step } else { -step }).clamp(0., 1.);
             self.changed |= before != (s.shown, s.faded);
-            self.fading |= s.faded > 0. && s.faded < 1.;
         }
+    }
+
+    /// The parts on their way out, or back.
+    pub fn fading(&self) -> impl Iterator<Item = u32> + '_ {
+        self.stands.iter().filter(|(_, s)| s.faded > 0. && s.faded < 1.).map(|(&id, _)| id)
     }
 
     /// Four bytes a part for buildings.wgsl: the shift east and north in
@@ -582,20 +591,23 @@ mod tests {
         let mut fit = TileFit::default();
         for i in 0..=100 {
             followed(&mut fit, &plan, &off(0.), &log, f64::from(i) * 0.1);
-            if i == 0 { fit.ease(None); }
+            if i == 0 {
+                assert!(fit.fresh());
+                fit.ease(None);
+            }
         }
         let at = north(&fit, 5);
         assert!((at[0] - 0.8).abs() < 0.02 && fit.stands[&0].shift.x.abs() < 0.01, "{at:?}");
         assert!(at[1] == 0. && at[2].is_nan() && at[3] == 0. && at[4] == 0.);
         // It then fades, it doesn't pop, and stays away.
         fit.ease(Some(0.1));
-        assert!(fit.fading && fit.changed && (0.1..0.3).contains(&fit.stands[&2].faded));
+        assert!(fit.fading().eq([2]) && fit.changed && (0.1..0.3).contains(&fit.stands[&2].faded));
         for _ in 0..30 { fit.ease(Some(0.1)); }
         fit.changed = false;
         fit.ease(Some(0.1));
         let mut texels = [0; 20];
         fit.texels(&mut texels);
-        assert!(!fit.changed && !fit.fading);
+        assert!(!fit.changed && !fit.fresh() && fit.fading().next().is_none());
         assert_eq!(texels[..4], [128, 160, 255, 0]);
         assert_eq!((texels[10], &texels[12..16]), (0, &STANDING[..]));
     }

@@ -110,6 +110,17 @@ impl Mesh {
         self.add(ink, Mat4::IDENTITY, &[a, b, c, d], &[n; 4], &[0, 1, 2, 2, 1, 3]);
     }
 
+    /// A sharp box around the origin of `m`, for what isn't upright.
+    pub fn block(&mut self, m: Mat4, size: Vec3, ink: Ink) {
+        let (x, y, z) = (size.x * 0.5, size.y * 0.5, size.z * 0.5);
+        for (n, u, w) in [(Vec3::X * x, Vec3::Y * y, Vec3::Z * z), (Vec3::Y * y, Vec3::Z * z, Vec3::X * x), (Vec3::Z * z, Vec3::X * x, Vec3::Y * y)] {
+            for side in [-1., 1.] {
+                let (n, w) = (n * side, w * side);
+                self.add(ink, m, &[n - u - w, n + u - w, n - u + w, n + u + w], &[n.normalize_or(Vec3::Y); 4], &[0, 1, 2, 2, 1, 3]);
+            }
+        }
+    }
+
     /// A box with edges rounded by `round` (0: sharp), like three.js's
     /// RoundedBoxGeometry: a subdivided cube pulled onto an inner box.
     pub fn rounded_box(&mut self, center: Vec3, size: Vec3, ink: Ink, round: f32) {

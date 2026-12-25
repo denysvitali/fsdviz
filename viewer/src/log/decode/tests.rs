@@ -886,10 +886,13 @@ fn the_demo_drive_reads_whole_and_stays_in_zurich() {
     assert_eq!((log.sequence.missing, log.sequence.absent), (0, 0));
     // The mocked map service has it on a road all along, once over a bridge.
     let roads: Vec<_> = (1..log.duration as u32).map(|t| log.map_edge(t.into()).unwrap()).collect();
-    assert!(roads.iter().all(|e| e.limit == 50 && e.class.is_some() && e.line.len() > 1));
+    assert!(roads.iter().all(|e| e.class.is_some() && e.line.len() > 1));
     let mut bridge: Vec<_> = roads.iter().map(|e| e.bridge).collect();
     bridge.dedup();
     assert_eq!(bridge, [false, true, false]);
+    let mut limits: Vec<_> = roads.iter().map(|e| e.limit).collect();
+    limits.dedup();
+    assert_eq!(limits, [50, 30, 50]);
     assert!(log.route.len() > 500);
     for f in &log.route {
         let (lat, lon) = (f.lat.to_degrees(), f.lon.to_degrees());
@@ -904,6 +907,28 @@ fn the_demo_drive_reads_whole_and_stays_in_zurich() {
     let states: Vec<_> = (0..log.signals.len()).flat_map(|i| log.signals.items(i)).map(|s| s.state).collect();
     assert!(states.contains(&1) && states.contains(&2), "red, then green");
     assert!((0..log.tracks.len()).any(|i| log.tracks.items(i).len() > 8), "traffic");
+    // It keeps to the limit of the 30 zone, and brakes for it with its lamps lit.
+    let zone = roads.iter().position(|e| e.limit == 30).unwrap() as f64;
+    assert!(log.speed.sample(zone + 2.).is_some_and(|&v| v < 31.) && log.brakes.sample(zone - 1.) == Some(&true));
+    // Somebody ahead is the one it follows.
+    let lead = |i: usize| log.tracks.items(i).iter().filter(|t| t.alert.lead).count();
+    assert!((0..log.tracks.len()).all(|i| lead(i) < 2) && (0..300).all(|i| lead(i) == 1));
+}
+
+/// It never touches anyone: parked, walking or crossing.
+#[test]
+fn the_demo_drive_is_clear_ahead() {
+    let log = read(include_bytes!("../../../../public/examples/zurich.fsdv2"));
+    for (i, pose) in log.poses.iter().enumerate().step_by(4) {
+        let Some(n) = log.tracks.index_at(pose.time).filter(|_| i > 0) else { continue };
+        for t in log.tracks.items(n) {
+            // Beside the car itself, from bumper to bumper.
+            let beside = (-1. - 0.5 * t.length..3.9 + 0.5 * t.length).contains(&t.x);
+            let (s, c) = t.yaw.sin_cos();
+            let half = 0.5 * (t.width * c.abs() + t.length * s.abs());
+            assert!(!beside || t.y.abs() - half > 0.96, "{} at {:.1}, {:.2} after {:.1} s", t.kind, t.x, t.y, pose.time);
+        }
+    }
 }
 
 /// It is where people see what the viewer can draw: every class of road

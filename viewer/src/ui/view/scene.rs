@@ -14,23 +14,25 @@ use glam::Vec4Swizzles;
 #[cfg(target_arch = "wasm32")]
 use web_sys::HtmlCanvasElement;
 
+use crate::analysis::obstacles::Bumps;
 use crate::analysis::pose::{display_pose, poses_at, replay_pose, with_poses, Poses};
+use crate::analysis::ride::{self, Ride};
 use crate::analysis::route::{route_index, Pose};
 use crate::log::model::{Indicator, Log};
 use crate::render::assets::Asset;
 use crate::render::camera::{self, GroundPose, Relative, TrackBox, View};
 use crate::render::frame::{self, RecordFile, SceneLayer, Status};
-use crate::render::layers::{indicators, traffic_mesh};
+use crate::render::layers::{indicators, traffic, traffic_mesh};
 #[cfg(target_arch = "wasm32")]
 use crate::render::layers::annotations::frame_overlay;
 use crate::render::glb;
 #[cfg(target_arch = "wasm32")]
 use crate::render::input::{self, CarInput, OrbitInput};
-use crate::render::material::Finish;
+use crate::render::material::{Finish, Role};
 use crate::render::model::GpuModel;
 use crate::render::quality::{LiveDetail, Quality};
 #[cfg(feature = "native")]
-use crate::render::touch::ParkSettle;
+use crate::render::touch::Settle;
 use crate::render::renderer::{ModelId, Renderer};
 use crate::render::trace;
 use crate::render::uniforms::Instance;
@@ -144,6 +146,7 @@ pub struct Scene {
     opening: Opening,
     /// The track the camera chased last frame (re-aims on change).
     chased: Option<u32>,
+    bumps: Bumps,
     #[cfg(target_arch = "wasm32")]
     annotations: Option<Annotations>,
     /// Layers and selection the annotations were drawn for.
@@ -171,7 +174,10 @@ enum Opening {
 
 struct Ego {
     body: ModelId,
+    /// What darkens the road under it: a patch per tyre if the model brings
+    /// the shade of its body, else one for all of it, around this point.
     contacts: ModelId,
+    middle: Option<Vec3>,
     rig: Rig,
     travel: Travel,
 }
@@ -221,6 +227,7 @@ impl Scene {
             dial: Default::default(),
             opening: Opening::Done,
             chased: None,
+            bumps: Bumps::default(),
             annotations: Annotations::new(overlay),
             annotated: None,
         }
@@ -278,6 +285,7 @@ impl Scene {
             layers: crate::render::layers::all(),
             file: RecordFile::none(),
             chased: None,
+            bumps: Bumps::default(),
         })
     }
 
@@ -308,7 +316,7 @@ impl Scene {
         if zoom != 1. {
             r.orbit(|orbit, _, _| orbit.dolly(zoom));
         } else if drag != (0., 0.) {
-            r.orbit(|orbit, _, height| orbit.rotate(drag.0, drag.1, height));
+            r.orbit(|orbit, _, height| orbit.swing(drag.0, drag.1, height));
         }
     }
 
@@ -352,10 +360,10 @@ impl Scene {
         r.set_view(view);
     }
 
-    /// Advances the Park ease-back. Returns whether it continues.
+    /// Advances the way back after a drag.
     #[cfg(feature = "native")]
-    pub fn settle_park(&self, settle: &mut ParkSettle, now: f64) -> bool {
-        self.renderer.borrow_mut().settle_park(settle, now)
+    pub fn settle(&self, settle: &mut Settle, now: f64, driving: bool) {
+        self.renderer.borrow_mut().settle(settle, now, driving);
     }
 
     /// Switches the canvas between the car's touch controls (live camera)
@@ -372,12 +380,12 @@ impl Scene {
         }
     }
 
-    /// Per animation frame with car input: advances the Park ease-back.
-    /// Returns whether this frame needs drawing (held or settling).
+    /// Per animation frame with car input: advances the way back after a
+    /// drag. Returns whether this frame needs drawing (held or on its way).
     #[cfg(target_arch = "wasm32")]
-    pub fn step_input(&self, now: f64) -> bool {
+    pub fn step_input(&self, now: f64, driving: bool) -> bool {
         match &self.input {
-            Input::Car(car) => car.step(now),
+            Input::Car(car) => car.step(now, driving),
             Input::Orbit { .. } => false,
         }
     }
@@ -481,6 +489,15 @@ impl Scene {
             if let Some(layout) = lamps {
                 indicators::configure(&mut data, layout);
             }
+            let shaded = data.materials.iter().any(|m| m.role == Role::Ground);
+            let middle = (!shaded && rig.mounted()).then(|| Vec3::new(0., 0.016, (data.min.z + data.max.z) * 0.5));
+            let ground = match middle {
+                Some(middle) => {
+                    let (width, axles) = rig.stance();
+                    traffic::underbody(&up, Vec3::new(width, 0., data.max.z - data.min.z), &axles.map(|z| z - middle.z))
+                }
+                None => traffic_mesh::contact_shadow(&up, 0.86),
+            };
             let mut model = GpuModel::upload(&up, data).await?;
             drop(bytes);
             model.bind_joints(JOINTS, &rig.parts);
@@ -489,14 +506,15 @@ impl Scene {
             let (id, contacts) = match ego.as_ref() {
                 Some(old) => {
                     r.replace_model(old.body, model);
+                    r.replace_model(old.contacts, ground);
                     (old.body, old.contacts)
                 }
-                None => (r.add_model(model), r.add_model(traffic_mesh::contact_shadow(&up, 0.86))),
+                None => (r.add_model(model), r.add_model(ground)),
             };
             let base = Instance::new(Mat4::from_translation(Vec3::new(0., 0.012, rig.body_z())));
             r.model_mut(id).set_instances(&[base; JOINTS]);
             r.cache_ego(id);
-            *ego = Some(Ego { body: id, contacts, rig, travel: Travel::default() });
+            *ego = Some(Ego { body: id, contacts, middle, rig, travel: Travel::default() });
             Ok(())
         }
     }
@@ -572,7 +590,7 @@ impl Scene {
         if self.chased.is_some() && target.is_none() {
             let view = r.camera.view();
             if r.live.is_some() {
-                r.reset_live(view);
+                r.reset_live();
             } else {
                 r.set_view(view);
             }
@@ -610,6 +628,9 @@ impl Scene {
             Default::default()
         };
         let moved = r.camera.frame_park(park) || moved;
+        let lean = if target.is_none() { ride::lean(&log, f.time) * (1. - park.lift) } else { 0. };
+        let moved = r.camera.lean(lean) || moved;
+        let moved = r.camera.catch_up(now) || moved;
         let heading = pose.filter(|p| !f.live_edge && !p.gap && target.is_none()
             && matches!(view, View::Follow | View::Wide | View::Overhead | View::Orbit)).map(|p| p.heading);
         let map_rotation = if heading.is_some() && f.layers.render_mode().uses_map() {
@@ -622,11 +643,12 @@ impl Scene {
             r.request_redraw();
         }
 
+        let bumps = self.bumps.at(&log.landmarks, poses, f.time, pose.as_ref());
         // The driver's seat sees the road, not the bonnet (scene.ts).
         let mut body_size = None;
         let mut footprint = None;
         let mut body_lamps = [0; 4];
-        if let Some(Ego { body, contacts, rig, travel }) = self.ego.borrow_mut().as_mut() {
+        if let Some(Ego { body, contacts, middle, rig, travel }) = self.ego.borrow_mut().as_mut() {
             let (id, contacts) = (*body, *contacts);
             let visible = view != View::Driver || target.is_some();
             for model in [id, contacts] {
@@ -651,13 +673,19 @@ impl Scene {
                 let meters = travel.meters(rig, &log, f.time, pose.as_ref());
                 let steering = motion.map_or(0.0, |m| m.steering);
                 let mut joints = rig.transforms(meters, steering);
+                let patches = rig.contacts(&joints);
                 rig.articulate(&mut joints, self.state, now);
-                r.parked = (r.live.is_some() && view == View::Orbit).then_some([id, contacts]);
-                if let Some(patches) = rig.contacts(&joints) {
-                    traffic_mesh::set_instances(&mut r, contacts, &patches.map(|p| Instance::new(placement * p)));
-                } else {
-                    traffic_mesh::set_instances(&mut r, contacts, &[]);
+                // On a page. The driver of the car feels it already.
+                if cfg!(target_arch = "wasm32") && r.live.is_some_and(|_| view != View::Orbit) || r.live.is_none() {
+                    rig.ride(&mut joints, &Ride::at(&log, f.time, rig.wheelbase(), &bumps));
                 }
+                r.parked = (r.live.is_some() && view == View::Orbit).then_some([id, contacts]);
+                let patches: Vec<Instance> = match *middle {
+                    // Flat: the traffic layer throws its shadow where the sun pass doesn't.
+                    Some(at) => vec![Instance::new(placement * Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(1., 0., 1.)))],
+                    None => patches.into_iter().flatten().map(|p| Instance::new(placement * p)).collect(),
+                };
+                traffic_mesh::set_instances(&mut r, contacts, &patches);
                 let braking = log.brakes.sample(f.time) == Some(&true);
                 let reversing = log.gear_at(f.time) == crate::log::ape::REVERSE;
                 let body = joints.map(|m| Instance::new(base * m).with_lamps(lit, lights, braking).with_reverse(reversing));
@@ -709,6 +737,7 @@ impl Scene {
             live_edge: f.live_edge,
             parked: &parked,
             traffic_turns: &drive.traffic_turns(),
+            bumps: &bumps,
             roadside: &drive.roadside,
             continuity: continuity.as_deref(),
             engaged: log.engaged.index_at(f.time).is_some_and(|i| *log.engaged.value(i) == 1),

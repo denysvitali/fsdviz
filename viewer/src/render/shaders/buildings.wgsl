@@ -1,7 +1,7 @@
 // Real OSM buildings (render/layers/buildings.rs). Vertices are tile
 // metres (east, north, up) placed by the tile's matrix. Parts give way to
 // the driven road (buildings_fit.rs): moved aside in the vertex stage,
-// dissolved in the fragment stage. Plaster walls
+// faded in the fragment stage. Plaster walls
 // with fitted rows of windows (Full),
 // softened light, darker at the foot, the environment layers' haze.
 // The 3D map's materials: buildings_map.wgsl.
@@ -107,7 +107,9 @@ fn vs_buildings_shadow(v: BuildingIn) -> @builtin(position) vec4f {
     let stands = stand(v.id);
     let world = building_world(v, stands);
     let light_only = frame.scenery.y > 0.5 && ((v.id >> 20u) & 15u) == MAP_SPILL;
-    return select(HIDDEN, frame.shadow * vec4f(world, 1.0), stands.z > 0.5 && !light_only);
+    // The shadow of a part that fades draws in to its foot.
+    let sunk = vec3f(world.x, mix(stands.w, world.y, stands.z), world.z);
+    return select(HIDDEN, frame.shadow * vec4f(sunk, 1.0), stands.z > 0.0 && !light_only);
 }
 
 // Lit rooms, set by the facades below and added after the daylight.
@@ -274,8 +276,8 @@ fn hybrid_building(base: vec3f, detail: f32, n: vec3f, roof: vec4f, around: vec4
     return mix(base, base * tint, 0.2 * around.a * ortho.look.y);
 }
 
-// Share to dissolve: a wall between the camera and the car opens around
-// the line of sight, and one that gives way entirely fades.
+// How much of a wall one sees through: one between the camera and the car
+// opens around the line of sight, and one that gives way entirely fades.
 fn opened(in: BuildingOut) -> f32 {
     let car = vec3f(0.0, 0.9, tile.params.z);
     let ray = frame.camera.xyz - car;
@@ -286,33 +288,18 @@ fn opened(in: BuildingOut) -> f32 {
     return max(sight, 1.0 - in.stands);
 }
 
-fn dissolved(in: BuildingOut) -> bool {
-    let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
-    return grid < opened(in);
-}
-
 @fragment
 fn fs_buildings(in: BuildingOut) -> @location(0) vec4f {
-    return building(in, false, false);
-}
-
-@fragment
-fn fs_buildings_open(in: BuildingOut) -> @location(0) vec4f {
-    return building(in, false, dissolved(in));
+    return building(in, false);
 }
 
 // The plain map needs neither the roof photos nor the satellite materials.
 @fragment
 fn fs_map_buildings(in: BuildingOut) -> @location(0) vec4f {
-    return building(in, true, false);
+    return building(in, true);
 }
 
-@fragment
-fn fs_map_buildings_open(in: BuildingOut) -> @location(0) vec4f {
-    return building(in, true, dissolved(in));
-}
-
-fn building(in: BuildingOut, map_only: bool, hidden: bool) -> vec4f {
+fn building(in: BuildingOut, map_only: bool) -> vec4f {
     // Derivatives first, in uniform control flow.
     let blur = fwidth(in.facade);
     let rise = fwidth(in.world.y);
@@ -327,8 +314,8 @@ fn building(in: BuildingOut, map_only: bool, hidden: bool) -> vec4f {
         // Near where it has the photo, else far (premultiplied: rgb·a).
         roof_photo = near + far * (1.0 - near.a);
     }
-    let alpha = tile.params.x * (1.0 - smoothstep(FADE_NEAR, FADE_FAR, length(in.world.xz)));
-    if (hidden || alpha <= 0.003) {
+    let alpha = tile.params.x * (1.0 - smoothstep(FADE_NEAR, FADE_FAR, length(in.world.xz))) * (1.0 - opened(in));
+    if (alpha <= 0.003) {
         discard;
     }
     let n = normalize(in.normal);

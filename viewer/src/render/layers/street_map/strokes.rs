@@ -98,7 +98,7 @@ pub(super) struct Input<'a> {
 }
 
 /// Segments of all ways by cell.
-struct Index<'a> {
+pub(super) struct Index<'a> {
     ways: &'a [Way],
     cells: Cells<Vec<Piece>>,
 }
@@ -114,9 +114,11 @@ struct Piece {
 }
 
 const CELL: f32 = 24.;
+/// Found this far past their kerb, metres: across a sidewalk.
+pub(super) const BESIDE: f32 = 3.;
 
 impl<'a> Index<'a> {
-    fn new(ways: &'a [Way]) -> Self {
+    pub fn new(ways: &'a [Way]) -> Self {
         let mut cells = Cells::<Vec<Piece>>::default();
         for (w, way) in ways.iter().enumerate().filter(|(_, w)| !w.structure) {
             for (i, s) in way.line.windows(2).enumerate() {
@@ -124,7 +126,7 @@ impl<'a> Index<'a> {
                 let steps = (s[0].distance(s[1]) / CELL).ceil().clamp(1., 256.) as usize;
                 for k in 0..steps {
                     let [a, b] = [k, k + 1].map(|k| s[0].lerp(s[1], k as f32 / steps as f32));
-                    let reach = way.half + 2.;
+                    let reach = way.half + BESIDE;
                     let ([left, low], [right, high]) = (cell(a.min(b) - reach, CELL), cell(a.max(b) + reach, CELL));
                     for y in low..=high {
                         for x in left..=right {
@@ -145,7 +147,7 @@ impl<'a> Index<'a> {
 
     /// (way, segment, distance along it, distance to it), but not from
     /// past the end of a way.
-    fn near(&self, p: Vec2) -> impl Iterator<Item = (usize, usize, f32, f32)> + '_ {
+    pub fn near(&self, p: Vec2) -> impl Iterator<Item = (usize, usize, f32, f32)> + '_ {
         self.cells.get(&cell(p, CELL)).into_iter().flatten().filter_map(move |&Piece { way, segment, a, ab, long, span }| {
             let s = (p - a).dot(ab) / long;
             if s < span[0] || s > span[1] { return None; }

@@ -103,7 +103,8 @@ impl Renderer {
     pub(super) fn prepare_body(&mut self, encoder: &mut wgpu::CommandEncoder, mut frame: FrameUniform) -> Option<Lamps> {
         let body = self.body.as_mut()?;
         let model = &self.models[self.ego?];
-        // Capture closed panels with the shell. Draw directly while any hinge moves.
+        // Capture closed panels with the shell. Draw directly while any hinge
+        // is open.
         let panels = model.instances().get(crate::render::wheels::FIRST_PANEL..)?;
         if panels.iter().any(|p| p.model != model.instances()[0].model) { return None; }
         let mut instance = *model.instances().first().filter(|_| model.visible)?;
@@ -116,8 +117,11 @@ impl Renderer {
         let size = ((width * ratio).round().max(1.) as u32, (height * ratio).round().max(1.) as u32);
         let stamp = (frame, instance, size);
         if body.stamp != Some(stamp) {
+            // While the camera or the body moves an image lasts for a frame:
+            // draw directly, and capture once they hold.
             body.stamp = Some(stamp);
             body.images = [None, None];
+            return None;
         } else if body.images[signals.brake].is_some() {
             return Some(signals);
         }

@@ -2,7 +2,7 @@
 //!
 //! - [`attach_car`]: the car's AP pane gestures. One finger or the mouse
 //!   rotates, a pinch or the wheel zooms, a double tap restores the live
-//!   framing, no pan. After release in Park, [`CarInput::step`] eases back to the preset.
+//!   framing, no pan. After release [`CarInput::step`] eases back to it.
 //!   Single taps are the replay player's (ui/chrome.rs, its own `Gesture`).
 //! - [`attach`]: three.js OrbitControls for the replay presets. Left drag
 //!   or one finger turns, right/shift drag or two fingers pan, the wheel
@@ -10,7 +10,7 @@
 //!
 //! Gesture state and limits live in `render/touch.rs` (natively tested).
 use crate::render::renderer::Renderer;
-use crate::render::touch::{Gesture, ParkSettle, Tap};
+use crate::render::touch::{Gesture, Settle, Tap};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
@@ -140,7 +140,7 @@ pub fn attach(canvas: &HtmlCanvasElement, renderer: Rc<RefCell<Renderer>>) -> Or
 #[derive(Default)]
 struct Car {
     gesture: Gesture,
-    settle: ParkSettle,
+    settle: Settle,
 }
 
 /// The car's touch controls. Call [`CarInput::step`] once per animation frame.
@@ -151,17 +151,14 @@ pub struct CarInput {
 }
 
 impl CarInput {
-    /// Advances the Park ease-back to `now` (performance.now() ms, the
-    /// pointer events' clock). Returns whether this frame needs drawing:
-    /// a finger is down or the return was pending or running. The frame
-    /// after the return ends is the first to answer false.
-    pub fn step(&self, now: f64) -> bool {
+    /// Advances the way back after a drag to `now` (performance.now() ms,
+    /// the pointer events' clock). Returns whether this frame needs drawing:
+    /// a finger is down or the camera is on its way.
+    pub fn step(&self, now: f64, driving: bool) -> bool {
         let Ok(mut car) = self.car.try_borrow_mut() else { return true };
         let Ok(mut r) = self.renderer.try_borrow_mut() else { return true };
         let Car { gesture, settle } = &mut *car;
-        let active = gesture.held() || settle.returning();
-        r.settle_park(settle, now);
-        active
+        r.settle(settle, now, driving) || gesture.held() || r.camera.trailing()
     }
 }
 
@@ -199,7 +196,7 @@ pub fn attach_car(canvas: &HtmlCanvasElement, renderer: Rc<RefCell<Renderer>>) -
                     }
                 } else {
                     // Same scale as the native pane's panel-pixel drags.
-                    orbit.rotate(m.dx, m.dy, height);
+                    orbit.swing(m.dx, m.dy, height);
                 }
             });
         }),
@@ -222,8 +219,7 @@ pub fn attach_car(canvas: &HtmlCanvasElement, renderer: Rc<RefCell<Renderer>>) -
                 if reset {
                     c.settle.cancel();
                     if let Ok(mut r) = r.try_borrow_mut() {
-                        let view = r.camera.view();
-                        r.reset_live(view);
+                        r.reset_live();
                     }
                 } else if !c.gesture.held() {
                     c.settle.release(e.time_stamp());
@@ -243,7 +239,7 @@ pub fn attach_car(canvas: &HtmlCanvasElement, renderer: Rc<RefCell<Renderer>>) -
             if let Ok(mut r) = r.try_borrow_mut() {
                 r.orbit(|orbit, _, _| orbit.wheel(dy));
             }
-            // Each notch is a short hold: Park returns after the last one.
+            // Each notch is a short hold: it returns after the last one.
             let mut c = c.borrow_mut();
             if !c.gesture.held() {
                 c.settle.hold();
