@@ -247,18 +247,11 @@ fn station_pose<P: Pose>(r: &[P], m: f64) -> PoseSample {
 
 // Evaluate the logged cubic Hermite spline at a cross-section through
 // the target station. Only accept crossings inside the measured segment.
-// `ahead` (see there) lines meet the station at most once: search for it.
-fn crossing(knots: &[LanePoint], ahead: bool, t: Relative, z: f64) -> Option<f64> {
+fn crossing(knots: &[LanePoint], t: Relative, z: f64) -> Option<f64> {
     let depth = |p: &LanePoint| t.dz + t.c * -f64::from(p.x) - t.s * -f64::from(p.y) - z;
     let transform = |p: &LanePoint| {
         let (x, y, dx, dy) = (-f64::from(p.y), -f64::from(p.x), -f64::from(p.dy), -f64::from(p.dx));
         [t.dx + t.c * x + t.s * y, depth(p), t.c * dx + t.s * dy, t.c * dy - t.s * dx]
-    };
-    let knots = if ahead {
-        let first = knots.partition_point(|p| depth(p) > 0.).saturating_sub(1);
-        &knots[first..(first + 2).min(knots.len())]
-    } else {
-        knots
     };
     // Few segments reach the station. Transform the rest of a knot only then.
     let mut end = depth(knots.first()?);
@@ -300,29 +293,10 @@ fn crossing(knots: &[LanePoint], ahead: bool, t: Relative, z: f64) -> Option<f64
     None
 }
 
-/// Whether every knot lies further ahead than the last for any station
-/// `lines` looks from, up to 46° off the car.
-fn ahead(knots: &[LanePoint]) -> bool {
-    knots.windows(2).all(|p| p[1].x - p[0].x > 1.1 * (p[1].y - p[0].y).abs() + 0.01)
-}
-
-/// Lanes used of a packet.
-const LANES: usize = 10;
-
 /// One lane packet.
 struct Frame {
     axes: Axes,
     packet: usize,
-    /// Which lines of each lane run [`ahead`].
-    ahead: [[bool; 3]; LANES],
-}
-
-impl Frame {
-    fn new(log: &Log, axes: Axes, packet: usize) -> Self {
-        let mut all = [[false; 3]; LANES];
-        for (l, lane) in all.iter_mut().zip(log.lanes.packets.items(packet)) { *l = log.lanes.lines(lane).map(ahead); }
-        Self { axes, packet, ahead: all }
-    }
 }
 
 fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: impl FnMut(f64, Kind)) {
@@ -330,16 +304,16 @@ fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: i
     if t.c < 0.7 {
         return;
     }
-    for (l, ahead) in log.lanes.packets.items(f.packet).iter().zip(&f.ahead) {
+    for l in log.lanes.packets.items(f.packet).iter().take(10) {
         let [mid, left, right] = log.lanes.lines(l);
-        if let Some(x) = crossing(mid, ahead[0], t, z) {
+        if let Some(x) = crossing(mid, t, z) {
             emit(x, Kind::Centre)
         }
         if !EDGES {
             continue;
         }
-        for ((edge, &ahead), style) in [left, right].into_iter().zip(&ahead[1..]).zip(l.styles) {
-            if let Some(x) = crossing(edge, ahead, t, z) {
+        for (edge, style) in [left, right].into_iter().zip(l.styles) {
+            if let Some(x) = crossing(edge, t, z) {
                 emit(
                     x,
                     match style {
@@ -855,7 +829,7 @@ fn lane_frames<P: Pose>(log: &Log, r: &[P], first: usize) -> Vec<Frame> {
         let Some(pose) = pose_at(r, stream.time(packet)) else { continue };
         meters = p.meters();
         time = p.time();
-        frames.push(Frame::new(log, Axes::new(pose), packet));
+        frames.push(Frame { axes: Axes::new(pose), packet });
         if frames.len() >= 384 {
             break;
         }
@@ -1140,33 +1114,10 @@ mod tests {
             LanePoint { x: 9., dx: 0., y: 7., dy: 0. },
         ];
         for z in [-9., -8.99, -3., 0., 1.] {
-            let x = crossing(&knots, false, Relative::default(), z).unwrap();
+            let x = crossing(&knots, Relative::default(), z).unwrap();
             assert!((x + 2. + (1. - z) * 0.5).abs() < 0.001);
         }
-        assert_eq!(crossing(&knots, false, Relative::default(), -10.), None);
-    }
-
-    #[test]
-    fn searching_a_line_that_runs_ahead_finds_what_a_scan_does() {
-        let line = |bend: f32| (0..30).map(|i| {
-            let x = i as f32 * 4. - 20.;
-            LanePoint { x, dx: 4., y: 1.5 + bend * x * x, dy: 8. * bend * x }
-        }).collect::<Vec<_>>();
-        // The second turns too far to be searched.
-        assert!(ahead(&line(0.004)) && !ahead(&line(0.02)));
-        let mut found = 0;
-        for bend in [-0.004, 0., 0.004] {
-            for turn in -7..=7 {
-                let (s, c) = (f64::from(turn) * 0.11).sin_cos();
-                for z in -60..=60 {
-                    let t = Relative { dx: 1., dz: 3., c, s };
-                    let scan = crossing(&line(bend), false, t, f64::from(z));
-                    assert_eq!(crossing(&line(bend), true, t, f64::from(z)), scan);
-                    found += usize::from(scan.is_some());
-                }
-            }
-        }
-        assert!(found > 500, "{found}");
+        assert_eq!(crossing(&knots, Relative::default(), -10.), None);
     }
 
     #[test]
@@ -1285,7 +1236,7 @@ mod tests {
     fn lateral_registration_is_bounded_and_preserves_odometry() {
         let mut log = Log::default();
         drive(&mut log, 0..7);
-        let mut frames: Vec<_> = log.poses.iter().enumerate().map(|(i, p)| Frame::new(&log, Axes::new(PoseSample::of(p)), i)).collect();
+        let mut frames: Vec<_> = log.poses.iter().enumerate().map(|(i, p)| Frame { axes: Axes::new(PoseSample::of(p)), packet: i }).collect();
         frames[3].axes = Axes::new(PoseSample { north: 0.4, heading: 0.01, ..frames[3].axes.pose });
         register(&log, &mut frames);
         let pose = frames[3].axes.pose;
