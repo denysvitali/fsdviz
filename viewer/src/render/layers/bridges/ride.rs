@@ -151,7 +151,7 @@ impl Works {
     /// Live can't know the route. The road we are on goes on along the map.
     pub fn ahead(&self, at: Vec2, heading: Vec2, metres: f32) -> Vec<Vec2> {
         let decks: Vec<Vec<Vec2>> = self.decks.iter().map(Deck::line).collect();
-        let lines = decks.iter().map(|l| &l[..]).chain(self.streets.iter().map(|s| &s.points[..])).chain(self.tubes.iter().map(|t| &t.line[..]));
+        let lines = decks.iter().map(|l| &l[..]).chain(self.streets.iter().chain(&self.under).map(|s| &s.points[..])).chain(self.tubes.iter().map(|t| &t.line[..]));
         let mine = lines.clone().filter_map(|l| foot(at, l).map(|f| (f, l)))
             .filter(|(f, _)| f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE)
             .min_by(|a, b| a.0.0.total_cmp(&b.0.0));

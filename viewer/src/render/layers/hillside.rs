@@ -481,6 +481,13 @@ impl Field {
     }
 }
 
+/// Where we drive, in metres about an anchor.
+#[derive(Default)]
+pub struct Course {
+    pub anchor: (f64, f64),
+    pub line: Vec<Vec2>,
+}
+
 /// The field shown, easing over from the one before.
 pub struct Hillside {
     pub anchor: (f64, f64),
@@ -497,6 +504,8 @@ pub struct Hillside {
     /// The land of the next field and its anchor, once that is known: time to
     /// find how high the houses stand on it.
     pub coming: Option<((f64, f64), Rc<Land>)>,
+    /// Live, the way driven and expected.
+    pub way: Rc<Course>,
     /// Squares of the field with any rise, before or after.
     blocks: [bool; BLOCKS * BLOCKS],
 }
@@ -505,7 +514,7 @@ const BLOCKS: usize = 64;
 
 impl Default for Hillside {
     fn default() -> Self {
-        Self { anchor: (0., 0.), field: Field::default(), before: vec![], eased: 1., rising: false, fields: 0, steps: 0, coming: None, blocks: [false; BLOCKS * BLOCKS] }
+        Self { anchor: (0., 0.), field: Field::default(), before: vec![], eased: 1., rising: false, fields: 0, steps: 0, coming: None, way: Default::default(), blocks: [false; BLOCKS * BLOCKS] }
     }
 }
 

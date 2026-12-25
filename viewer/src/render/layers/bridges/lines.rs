@@ -203,14 +203,14 @@ pub fn ranks(lines: &[Line], raised: &[bool]) -> Vec<u8> {
 /// lower deck. Those that run into one of these, or beside it as its other
 /// carriageway, are up there with it. A railway counts below our own road:
 /// elsewhere the bridge is drawn on the ground, without the track.
-pub fn raised(lines: &[Line], streets: &[Street], rails: &[Street], route: &[Sample]) -> Vec<bool> {
+pub fn raised(lines: &[Line], streets: [&[Street]; 2], rails: &[Street], route: &[Sample]) -> Vec<bool> {
     // The road that leads onto a deck touches its end, too.
     let inside = |l: &Line, p: Vec2| [l.points[0], l.points[l.points.len() - 1]].iter().all(|e| e.distance(p) > 2. * SAME);
     let below = |l: &Line, a: Vec2, b: Vec2| l.points.windows(2).any(|w| meeting([w[0], w[1]], [a, b]).is_some_and(|p| inside(l, p)));
     let mut out: Vec<bool> = lines.iter().map(|l| {
         let area = bounds(&l.points);
         lines.iter().any(|o| o.layer < l.layer && cross(&l.points, &o.points))
-            || streets.iter().filter(|s| !apart(area, s.bounds, 0.)).any(|s| s.points.windows(2).any(|w| below(l, w[0], w[1])))
+            || streets.into_iter().flatten().filter(|s| !apart(area, s.bounds, 0.)).any(|s| s.points.windows(2).any(|w| below(l, w[0], w[1])))
             || route.windows(2).any(|w| w[0].at.distance(w[1].at) < 20. && below(l, w[0].at, w[1].at))
             || l.kind == Kind::Road && driven(&l.points, l.half, route) && rails.iter().any(|r| !apart(area, r.bounds, 0.) && cross(&l.points, &r.points))
     }).collect();

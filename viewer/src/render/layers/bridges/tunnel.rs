@@ -34,8 +34,8 @@ pub struct Tunnel {
     cut: [bool; 2],
 }
 
-/// Every tunnel on the map.
-pub fn find(sources: &[Source]) -> Vec<Tunnel> {
+/// Every tunnel on the map, and the underpasses too short for one.
+pub fn find(sources: &[Source]) -> (Vec<Tunnel>, Vec<Street>) {
     let mut pieces = vec![];
     for s in sources {
         let area = [s.bounds[0].max(-REACH - s.offset), s.bounds[1].min(REACH - s.offset)];
@@ -48,11 +48,13 @@ pub fn find(sources: &[Source]) -> Vec<Tunnel> {
             }
         }
     }
-    if pieces.is_empty() { return vec![]; }
-    lines::chains(pieces).into_iter().filter(|t| length(&t.points) >= LONG).map(|t| {
+    if pieces.is_empty() { return Default::default(); }
+    let (long, short): (Vec<_>, Vec<_>) = lines::chains(pieces).into_iter().partition(|t| length(&t.points) >= LONG);
+    let tubes = long.into_iter().map(|t| {
         let line = steady(even(&lines::smooth(&t.points)));
         Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), line, cut: t.cut }
-    }).collect()
+    }).collect();
+    (tubes, short.into_iter().map(|l| Street { bounds: bounds(&l.points), points: l.points, half: l.half, flow: l.flow }).collect())
 }
 
 /// Which of `tubes` the route runs through. `streets` are on the ground.
@@ -167,7 +169,7 @@ mod tests {
         let land = Areas::default();
         let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads, land: &land };
         let (_, streets, _) = lines::gather(std::slice::from_ref(&source));
-        let mut all = find(&[source]);
+        let (mut all, _) = find(&[source]);
         let ours = ours(&all, &streets, route);
         ours.into_iter().rev().map(|k| all.swap_remove(k)).collect()
     }

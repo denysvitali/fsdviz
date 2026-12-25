@@ -4,11 +4,11 @@
 //! the road's edges. Browser only.
 use super::barriers::verge;
 use super::hillside::roads::{Land, EVERY, REACH, WIDE};
-use super::hillside::{centre, near, ways, Draft, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
+use super::hillside::{centre, near, ways, Course, Draft, Edge, Field, Level, Relief, Site, DRIVEN, SPAN, STEP};
 use super::laid::course::Seen;
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::pose::{with_poses, PoseSample};
-use crate::analysis::route::{local_position, Pose};
+use crate::analysis::pose::PoseSample;
+use crate::analysis::route::local_position;
 use crate::analysis::terrain::smoothstep;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::quality::SceneryDetail;
@@ -24,8 +24,10 @@ use std::rc::Rc;
 const SEEN: f32 = 0.05;
 /// Milliseconds between two shapes of the same land.
 const PATIENCE: f64 = 1000.;
-/// Live, this much of the way driven says how high our road lies, metres.
-const DROVE: f64 = 400.;
+/// Live, the way ahead is a guess. The land is found again once it leads this
+/// far from the last one, within a reach of the car. Metres.
+const STRAYED: f32 = 6.;
+const SOON: f32 = 120.;
 /// While another field shows, the next takes a step after driving this far, or
 /// at the latest after so long: it is ready well before the one after is due,
 /// 48 m on, and no second gets all of its work. Metres and milliseconds.
@@ -64,6 +66,9 @@ pub struct Ground {
     /// The street map, the tiles, the route and the spots driven that these
     /// show.
     of: (u64, usize, u64, usize),
+    /// Live, the way it was found for, about its anchor, and the last one looked at.
+    way: Vec<Vec2>,
+    looked: Option<Rc<Course>>,
     /// What the shape shown knew: the roadside, the spots and a recording's
     /// forecourts.
     knew: Option<verge::Mask>,
@@ -145,19 +150,27 @@ impl Ground {
         }
     }
 
-    /// The way we drive about the anchor. Live, as far as we came.
-    fn route(r: &Renderer, f: &Frame, geo: &GeoFrame, pose: &PoseSample, anchor: (f64, f64)) -> Vec<Vec2> {
-        let mut way: Vec<(f64, f64)> = vec![];
-        if f.live_edge {
-            let mut last = f64::NEG_INFINITY;
-            with_poses!(f.poses, p => for p in p.iter().filter(|p| p.meters() > pose.meters - DROVE) {
-                if p.meters() - last >= f64::from(EVERY) { (last, _) = (p.meters(), way.push(geo.ground(p.east(), p.north()))); }
-            });
+    /// The way we drive about the anchor. Live, on along the road we are on.
+    fn route(r: &Renderer, f: &Frame, anchor: (f64, f64)) -> Vec<Vec2> {
+        let to = |(e, n): (f64, f64)| Vec2::new(e as f32, n as f32);
+        let way: Vec<Vec2> = if f.live_edge {
+            let by = to(local_position(anchor, r.hillside.way.anchor));
+            r.hillside.way.line.iter().map(|&p| p + by).collect()
         } else {
-            way.extend(r.driven.way(EVERY.into()));
-        }
-        way.into_iter().map(|at| { let (e, n) = local_position(anchor, at); Vec2::new(e as f32, n as f32) })
-            .filter(|p| p.abs().max_element() < REACH).collect()
+            r.driven.way(EVERY.into()).map(|at| to(local_position(anchor, at))).collect()
+        };
+        way.into_iter().filter(|p| p.abs().max_element() < REACH).collect()
+    }
+
+    /// Whether the way about the anchor leads off the one the land was found
+    /// for, near the car.
+    fn strayed(&self, way: &[Vec2], car: Vec2) -> bool {
+        way.iter().filter(|p| p.distance(car) < SOON).any(|p| {
+            !self.way.windows(2).any(|w| {
+                let along = w[1] - w[0];
+                p.distance(w[0] + along * ((*p - w[0]).dot(along) / along.length_squared().max(1e-6)).clamp(0., 1.)) < STRAYED
+            })
+        })
     }
 
     /// The remembered edges on the field's cells, as the walls are drawn: a
@@ -206,8 +219,12 @@ impl Ground {
         let inverse = place.inverse();
         self.spots.retain(|s| (s.at[0] - pose.east).hypot(s.at[1] - pose.north) < f64::from(SPAN));
         let of = (r.street_map.revision(), self.tiles.len(), if f.live_edge { 0 } else { r.driven.version }, self.spots.iter().filter(|s| s.driven).count());
-        let another = (of.0, of.1, of.2) != (self.of.0, self.of.1, self.of.2);
         let waited = self.shaped.is_none_or(|at| (now - at).abs() >= PATIENCE);
+        let mut another = (of.0, of.1, of.2) != (self.of.0, self.of.1, self.of.2);
+        if f.live_edge && !another && waited && self.half.is_none() && !self.looked.as_ref().is_some_and(|w| Rc::ptr_eq(w, &r.hillside.way)) {
+            self.looked = Some(r.hillside.way.clone());
+            another = self.strayed(&Self::route(r, f, anchor), inverse.transform_point3(Vec3::ZERO).xy());
+        }
         let levels = |spots: &[Spot], driven: bool| -> Vec<Level> {
             spots.iter().filter(|s| s.driven == driven).map(|s| Level { at: inverse.transform_point3(to_scene(&pose, s.at)).xy(), radius: s.radius }).collect()
         };
@@ -216,6 +233,7 @@ impl Ground {
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
             self.half = (!heights.is_empty()).then(|| Half::Heights(grid(&heights, anchor, WIDE, f64::from(STEP))));
             (self.of, self.shaped, r.hillside.coming) = (of, None, None);
+            self.way = if f.live_edge { Self::route(r, f, anchor) } else { vec![] };
             if self.half.is_none() { self.flatten(r, anchor); } else { return r.request_redraw(); }
         }
         if self.half.is_some() {
@@ -225,7 +243,7 @@ impl Ground {
         }
         while let Some(half) = self.half.take() {
             self.half = Some(match half {
-                Half::Heights(heights) => Half::Places(Land::new(heights, ways(&r.street_map, anchor), Self::route(r, f, geo, &pose, anchor))),
+                Half::Heights(heights) => Half::Places(Land::new(heights, ways(&r.street_map, anchor), if f.live_edge { self.way.clone() } else { Self::route(r, f, anchor) })),
                 Half::Places(land) => match land.surveyed() {
                     Some(land) => Half::Surveyed(land),
                     None => { self.flatten(r, anchor); break }

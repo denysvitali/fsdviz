@@ -206,6 +206,8 @@ impl Stand {
 pub struct Works {
     pub decks: Vec<Deck>,
     streets: Vec<Street>,
+    /// Roads through short underpasses: what crosses them is up there.
+    under: Vec<Street>,
     /// Bridges with nothing on the map below them, over a stream or a
     /// culvert. They are roads on the ground like any other.
     level: Vec<Vec<Vec2>>,
@@ -226,7 +228,8 @@ impl Works {
         let (lines, mut streets, mut rails) = lines::gather(sources);
         if !sink { rails.clear(); }
         let chains = lines::chains(lines);
-        let raised = lines::raised(&chains, &streets, &rails, route);
+        let (tubes, under) = tunnel::find(sources);
+        let raised = lines::raised(&chains, [&streets, &under], &rails, route);
         let ranks = lines::ranks(&chains, &raised);
         let mut level = vec![];
         for (chain, _) in chains.iter().zip(&raised).filter(|(c, up)| !**up && c.kind == Kind::Road) {
@@ -237,9 +240,9 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let tubes = if sink { tunnel::find(sources) } else { vec![] };
+        let tubes = if sink { tubes } else { vec![] };
         let ours = tunnel::ours(&tubes, &streets, route);
-        let mut works = Self { decks, streets, level, tubes, ours, ..Self::default() };
+        let mut works = Self { decks, streets, under, level, tubes, ours, ..Self::default() };
         let owned = works.owned(route);
         let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
@@ -365,6 +368,8 @@ pub struct Overpasses {
     /// Pose plane to metres about the anchor.
     basis: Option<Affine2>,
     route: Vec<Sample>,
+    /// The same for the land beside it. Live only.
+    pub way: std::rc::Rc<super::hillside::Course>,
     owned: Vec<Option<usize>>,
     /// Live: when the route was last read.
     read: Option<f64>,
@@ -456,6 +461,7 @@ impl Overpasses {
                 self.look_ahead(pose);
             }
             self.owned = self.works.owned(&self.route);
+            if live { self.way = std::rc::Rc::new(super::hillside::Course { anchor: self.anchor, line: self.route.iter().map(|s| s.at).collect() }); }
             if !plan {
                 let ours = tunnel::ours(&self.works.tubes, &self.works.streets, &self.route);
                 if ours != self.works.ours {

@@ -288,6 +288,15 @@ fn live_follows_the_mapped_road_ahead() {
 }
 
 #[test]
+fn live_knows_the_bridge_over_a_mapped_underpass() {
+    let under = Road { structure: true, tunnel: true, ..road(&[[0., -15.], [0., 15.]]) };
+    let works = plan(&[way(&[[-60., 0.], [60., 0.]], 4.)], &[road(&[[0., -200.], [0., -15.]]), under, road(&[[0., 15.], [0., 200.]])], &[]);
+    let route = along(&works.ahead(Vec2::new(1., -100.), Vec2::Y, 250.), 0.);
+    assert!(route.last().unwrap().at.y > 140.);
+    assert_eq!(stands(&works, &route, 0.), [(1., 0.)]);
+}
+
+#[test]
 fn live_knows_the_tunnel_ahead() {
     let tube = Road { structure: true, tunnel: true, ..road(&[[0., 30.], [0., 150.]]) };
     let roads = [road(&[[0., -200.], [0., 30.]]), tube, road(&[[0., 150.], [0., 300.]])];

@@ -709,6 +709,7 @@ impl SceneLayer for RealBuildings {
             _ => None,
         }), &r.scenery.details);
         self.overpasses.carried(&r.built.carrying);
+        r.hillside.way = self.overpasses.way.clone();
         r.street_map.overhead = self.overpasses.overhead.clone();
         // Satellite draws its streets from the map as well, in the country too.
         if mapped || f.layers.has(Toggle::Hills) || r.scenery.street.is_some() || detail == SceneryDetail::Full {
