@@ -164,7 +164,8 @@ impl GeoFrame {
         const STEP: f64 = 100.0;
         let (ox, oz) = self.scene64(anchor.0, anchor.1);
         let axis = |e: f64, n: f64| {
-            let (x, z) = self.scene64(geographic(anchor, e, n).0, geographic(anchor, e, n).1);
+            let (lat, lon) = geographic(anchor, e, n);
+            let (x, z) = self.scene64(lat, lon);
             Vec4::new(((x - ox) / STEP) as f32, 0.0, ((z - oz) / STEP) as f32, 0.0)
         };
         Mat4::from_cols(axis(STEP, 0.0), axis(0.0, STEP), Vec4::Y, Vec4::new(ox as f32, 0.0, oz as f32, 1.0))
