@@ -267,6 +267,7 @@ impl Grove {
             past(p).is_some_and(|d| d < gap) || look.laid.is_some_and(|laid| laid.beside(p.to_array(), gap))
                 || p.x.abs() < SWEPT && (LENGTH[0]..LENGTH[1]).contains(&p.y)
         };
+        let inside = |p: Vec2, reach: f32| look.built.enclosed(to_world(look.pose, p.x.into(), p.y.into()).into(), reach.into());
         let gap = |p: &Plant| if p.placed { TRUNK } else { (p.radius * 0.6 + 0.5).min(1.6) };
         if look.laid.is_none() {
             let (chunks, pull_in) = (&mut self.chunks, self.pull_in);
@@ -294,12 +295,12 @@ impl Grove {
                 let model = models.at(c.id);
                 for p in c.plants.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, p.at);
-                    if covered(at, gap(p)) || (look.spanned)(at, 0.6 * p.radius) { p.root.fate = Fate::Cleared; }
+                    if covered(at, gap(p)) || (look.spanned)(at, 0.6 * p.radius) || inside(at, p.radius) { p.root.fate = Fate::Cleared; }
                     else if let Some(d) = past(at).filter(|_| p.placed) { p.prune(d); }
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, (p.a + p.b) * 0.5);
-                    if covered(at, match p.kind { Fence::Median => PAVED, Fence::GuardRail => -0.4, _ => 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) { p.root.fate = Fate::Cleared; }
+                    if covered(at, match p.kind { Fence::Median => PAVED, Fence::GuardRail => -0.4, _ => 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) || inside(at, 0.5) { p.root.fate = Fate::Cleared; }
                 }
             }
             // A new chunk is far away, where nothing has grown yet.

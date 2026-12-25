@@ -867,6 +867,11 @@ impl SceneLayer for RealBuildings {
             facades.extend(near.into_iter().filter_map(|id| t.fit.outline(plan, id)).map(|ring| ring.map(|p| to_plane.apply(p.map(f64::from))).collect::<Vec<_>>()));
         }
         r.built.set(facades, if drawn { self.overpasses.soffits(&pose) } else { vec![] });
+        let tubes = if drawn { self.overpasses.tubes() } else { vec![] };
+        for t in self.tiles.iter_mut().filter(|_| !tubes.is_empty()) {
+            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) { t.fit.bury(plan, to_local, self.overpasses.revision, &tubes); }
+        }
+        r.built.enclose(tubes);
 
         // The 3D map's buildings are other meshes than Satellite's.
         let mapped = r.display_mode.uses_map();

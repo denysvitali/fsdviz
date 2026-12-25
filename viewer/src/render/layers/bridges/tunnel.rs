@@ -50,7 +50,7 @@ pub fn find(sources: &[Source]) -> Vec<Tunnel> {
     }
     if pieces.is_empty() { return vec![]; }
     lines::chains(pieces).into_iter().filter(|t| length(&t.points) >= LONG).map(|t| {
-        let line = even(&lines::smooth(&t.points));
+        let line = steady(even(&lines::smooth(&t.points)));
         Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), line, cut: t.cut }
     }).collect()
 }
@@ -74,6 +74,16 @@ pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize
     }).collect()
 }
 
+/// Without the kinks of a map drawn by hand: a wall beside us shows each. A
+/// bend of 200 m moves by 0.25 m.
+fn steady(mut line: Vec<Vec2>) -> Vec<Vec2> {
+    for _ in 0..3 {
+        let old = line.clone();
+        for (p, w) in line[1..].iter_mut().zip(old.windows(3)) { *p = w[1] * 0.5 + (w[0] + w[2]) * 0.25; }
+    }
+    line
+}
+
 /// Points about [`STEP`] metres apart along a line.
 fn even(line: &[Vec2]) -> Vec<Vec2> {
     let n = (length(line) / STEP).round().max(1.);
@@ -92,6 +102,11 @@ fn even(line: &[Vec2]) -> Vec<Vec2> {
 }
 
 impl Tunnel {
+    /// Half the way between its panels.
+    pub fn room(&self) -> f32 {
+        self.half + VERGE
+    }
+
     /// How far inside a place is, 0 to 1.
     pub fn depth(&self, at: Vec2) -> f32 {
         let Some((off, _, _, along)) = foot(at, &self.line) else { return 0. };

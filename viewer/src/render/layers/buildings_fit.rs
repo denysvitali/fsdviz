@@ -13,6 +13,7 @@
 //! stands before the car gets there, and nothing depends on which tile came
 //! first or where the replay started. Live tests the path so far and the
 //! first metres of an engaged plan. Pure and tested natively.
+use super::barriers::Tube;
 use super::buildings_mesh::{Part, Plan};
 use crate::analysis::forecast::{current_forecast, samples};
 use crate::analysis::open_road::{agreed, TRUSTED};
@@ -281,6 +282,8 @@ pub struct TileFit {
     pub changed: bool,
     /// Shown before. The first time nothing is on its way.
     eased: bool,
+    /// The tunnels it knows.
+    buried: Option<u64>,
 }
 
 impl TileFit {
@@ -305,7 +308,7 @@ impl TileFit {
 
     /// After a seek. What a recording's route says holds at any time.
     pub fn restart(&mut self) {
-        if self.version == 0 { self.stands.clear(); self.tested = None; }
+        if self.version == 0 { self.stands.clear(); (self.tested, self.buried) = (None, None); }
         self.stands.values_mut().for_each(|s| (s.open, s.votes) = (false, 0));
         (self.changed, self.eased) = (true, false);
     }
@@ -320,7 +323,7 @@ impl TileFit {
     /// the map moves all the time, so there everything stays.
     pub fn settle(&mut self, plan: &Plan, route: &Driven, cut: bool) {
         if self.version == route.version { return; }
-        self.version = route.version;
+        (self.version, self.buried) = (route.version, None);
         for s in self.stands.values_mut() {
             if cut || route.solution.is_some() { (s.shift, s.gone) = (Vec2::ZERO, false); }
             if cut { (s.open, s.votes) = (false, 0); }
@@ -428,6 +431,28 @@ impl TileFit {
             let open = agreed(&mut votes, found) || certain && found;
             let stand = self.stands.entry(id).or_default();
             (stand.votes, stand.open) = (votes, open);
+        }
+    }
+
+    /// Takes away the houses and roofs on top of the tunnels we drive through. The
+    /// ground is that of our road here, so they would stand inside. `version`
+    /// changes with the tunnels.
+    pub fn bury(&mut self, plan: &Plan, to_local: &Affine2, version: u64, tubes: &[Tube]) {
+        if self.buried == Some(version) { return; }
+        self.buried = Some(version);
+        for tube in tubes {
+            let line: Vec<_> = tube.line.iter().map(|&p| to_local.apply(p).map(|v| v as f32)).collect();
+            let half = tube.half as f32;
+            for w in line.windows(2) {
+                let [a, b] = [w[0], w[1]].map(Vec2::from);
+                let steps = (a.distance(b) / half).ceil().max(1.);
+                for k in 0..=steps as u32 {
+                    let p = a.lerp(b, k as f32 / steps).to_array();
+                    plan.near(p, half, |id| if !plan.has_passage(id) && plan.distance(id, p) < half {
+                        self.stands.entry(id).or_default().gone = true;
+                    });
+                }
+            }
         }
     }
 

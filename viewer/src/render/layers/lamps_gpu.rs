@@ -4,6 +4,7 @@
 //! arrived; each frame just places it.
 use super::aerial::RoadMask;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
+use super::env_mesh::to_world;
 use super::lamps::{bake, plan, town, Lamp, Place, LIMIT, SPAN};
 use crate::analysis::geo::GeoFrame;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -176,7 +177,8 @@ impl StreetLamps {
                 Some(laid) => laid.takes([p.x, p.z], gap),
                 None => p.length_squared() < 80. * 80. && mask.beyond(p.x, p.z) < f64::from(gap),
             };
-            if on_road {
+            // Nor on top of the tunnel we drive through, which has its own.
+            if on_road || r.built.enclosed(to_world(&pose, p.x.into(), p.z.into()).into(), 1.) {
                 lamp.power = 0.;
                 changed = true;
             }

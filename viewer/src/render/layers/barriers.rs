@@ -111,11 +111,34 @@ impl Soffit {
     }
 }
 
+/// A tunnel we drive through: its middle and half the room between its panels.
+#[derive(Clone, Default)]
+pub struct Tube {
+    pub line: Vec<[f64; 2]>,
+    pub half: f64,
+}
+
+impl Tube {
+    /// Whether `p` lies inside or within `reach` of the panels.
+    fn holds(&self, p: [f64; 2], reach: f64) -> bool {
+        let most = self.half + reach;
+        self.line.windows(2).any(|w| {
+            let (ab, ap) = ([w[1][0] - w[0][0], w[1][1] - w[0][1]], [p[0] - w[0][0], p[1] - w[0][1]]);
+            let square = (ab[0] * ab[0] + ab[1] * ab[1]).max(1e-9);
+            let t = (ap[0] * ab[0] + ap[1] * ab[1]) / square;
+            // A little over the ends, for the joints of a bend.
+            let over = 1. / square.sqrt();
+            (-over..=1. + over).contains(&t) && (ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t) < most
+        })
+    }
+}
+
 /// The buildings and bridges near the car, east and north in the pose plane.
 #[derive(Default)]
 pub struct Built {
     outlines: Vec<Vec<[f64; 2]>>,
     soffits: Vec<Soffit>,
+    tubes: Vec<Tube>,
     /// Bumps when one arrives, leaves or moves.
     pub(super) version: u32,
     /// Where measured walls carry a bridge, for its columns.
@@ -145,6 +168,19 @@ impl Built {
             && self.soffits.len() == soffits.len() && self.soffits.iter().zip(&soffits).all(|(a, b)| same(&a.corners, &b.corners) && (a.height - b.height).abs() < 0.1) { return; }
         (self.outlines, self.soffits) = (outlines, soffits);
         self.version += 1;
+    }
+
+    pub fn enclose(&mut self, tubes: Vec<Tube>) {
+        let same = |a: &Tube, b: &Tube| a.half == b.half && a.line.len() == b.line.len() && a.line.iter().zip(&b.line).all(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]) < 0.3);
+        if self.tubes.len() == tubes.len() && self.tubes.iter().zip(&tubes).all(|(a, b)| same(a, b)) { return; }
+        self.tubes = tubes;
+        self.version += 1;
+    }
+
+    /// Whether `p` is inside a tunnel of ours or within `reach` of it. It has
+    /// panels of its own, and what the map has there is on top of it.
+    pub fn enclosed(&self, p: [f64; 2], reach: f64) -> bool {
+        self.tubes.iter().any(|t| t.holds(p, reach))
     }
 
     /// The underside of the bridge above `p`.
@@ -236,15 +272,20 @@ impl Built {
         self.meets(p, FRONT, |d, ab| d < FOOT || (ab[0] * along[0] + ab[1] * along[1]).abs() > 0.9 * ab[0].hypot(ab[1]) * along[0].hypot(along[1]))
     }
 
-    /// Which points of `line` around `origin` are a building's, or the
-    /// parapet of our own bridge, which has one (`bridges/mesh.rs`).
+    /// Which points of `line` around `origin` are a building's, the parapet
+    /// of our own bridge or the panels of our tunnel, which have their own
+    /// (`bridges`).
     fn taken(&self, line: &[Lip], origin: &PoseSample) -> Vec<bool> {
         (0..line.len()).map(|i| line[i].height > 0.25 && {
             let (p, along) = heading(line, i, origin);
-            line[i].tall > FRONT_TALL && self.claims(p, along) || self.carried(p)
+            line[i].tall > FRONT_TALL && self.claims(p, along) || self.carried(p) || self.enclosed(p, PANELS)
         }).collect()
     }
 }
+
+/// Walls measured this far behind the panels of a tunnel are those, metres.
+/// Its width is a guess.
+const PANELS: f64 = 5.;
 
 /// Whether this is a wall up to a bridge.
 fn carries(p: &Lip) -> bool {
@@ -292,6 +333,15 @@ fn beside([a, b]: &Segment, p: [f64; 2], along: [f64; 2]) -> Option<f64> {
     Some((ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t))
 }
 
+/// The same to one that crosses `along`.
+fn across([a, b]: &Segment, p: [f64; 2], along: [f64; 2]) -> Option<f64> {
+    let (ab, ap) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let length = ab[0].hypot(ab[1]).max(1e-6);
+    if (ab[0] * along[1] - ab[1] * along[0]).abs() < 0.5 * length * along[0].hypot(along[1]) { return None; }
+    let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / (length * length)).clamp(0., 1.);
+    Some((ap[0] - ab[0] * t).hypot(ap[1] - ab[1] * t))
+}
+
 /// The median height.
 fn middle(line: &[Lip]) -> f32 {
     let mut heights: Vec<_> = line.iter().map(|p| p.height).collect();
@@ -305,6 +355,8 @@ struct Mapped {
     expressways: Vec<Segment>,
     /// None for noise barriers, which the grove draws.
     barriers: Vec<(Option<Face>, Segment)>,
+    /// Every road and path, with half its width.
+    ways: Vec<(f64, Segment)>,
 }
 
 /// From the middle of an expressway to what lines it, metres.
@@ -312,6 +364,9 @@ const BESIDE: f64 = 14.;
 /// A mapped barrier this close to a measured face is that face. The grove
 /// drops it from there (`greenery/grove.rs`).
 const SAME: f64 = 2.5;
+
+/// A path is open this far beyond its edge, metres.
+const MOUTH: f64 = 0.8;
 
 impl Mapped {
     /// Decides what the faces of `line` are. Beside an expressway nearly all
@@ -349,7 +404,8 @@ impl Mapped {
                 Some((_, None)) => *none = p.height > RAIL,
                 None => {}
             }
-            *none |= p.face == Face::Edge;
+            // Leaves on either side of a path close up in the returns.
+            *none |= p.face == Face::Edge || p.face == Face::Planting && self.ways.iter().any(|(half, s)| across(s, *at, *along).is_some_and(|d| d < *half));
         }
         for level in line.chunk_by_mut(|a, b| a.face == b.face && (a.height > 0.25) == (b.height > 0.25)).filter(|r| matches!(r[0].face, Face::Rail | Face::Planting) && r[0].height > 0.25) {
             let height = middle(level);
@@ -437,6 +493,7 @@ mod gpu {
     use crate::analysis::world::Section;
     use crate::render::frame::{Frame, Toggle};
     use crate::render::layers::greenery::hedges::Strips;
+    use crate::render::layers::street_map::network::half as half_width;
     use crate::render::layers::traffic_mesh::{set_instances, unit_box};
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::GpuModel;
@@ -647,6 +704,10 @@ mod gpu {
                 for road in details.roads.iter().filter(|r| r.class == Class::Motorway || r.class == Class::Trunk && r.oneway) {
                     near.expressways.extend(segments(&road.line));
                 }
+                for road in details.roads.iter().filter(|r| !r.tunnel && !r.structure) {
+                    let half = if road.class < Class::Service { 1.2 } else { half_width(road) };
+                    near.ways.extend(segments(&road.line).into_iter().map(|s| (f64::from(half) + MOUTH, s)));
+                }
                 for (kind, line) in &details.barriers {
                     let face = match kind {
                         Fence::Hedge => Some(Face::Planting),
@@ -705,6 +766,7 @@ mod gpu {
             let shown = f.layers.has(if live { Toggle::Contours } else { Toggle::Barriers }) && !f.layers.raw_raster();
             r.rails.clear();
             r.roadside.clear();
+            r.planting.clear();
             r.kerbs = [None, None];
             // Never infer a Live roadside from lane layout.
             let known = shown && (live || mapped) && self.remembered(r, f, f.live_edge || !mapped);
@@ -883,11 +945,12 @@ mod gpu {
                     Face::Fence => posts(&mut r.roadside, Fence::Fence, &now),
                     Face::Edge => {}
                     Face::Rail => posts(&mut r.roadside, Fence::GuardRail, &now),
-                    // Its near half, from the edge inwards.
+                    // Its near half, from the edge inwards. The grove knows
+                    // whether it is a hedge or the edge of a wood.
                     Face::Planting => for w in now.windows(2) {
                         let [a, b] = [scene(&w[0]), scene(&w[1])];
                         let inward = (b - a).normalize_or_zero().perp() * verge::SHRUB;
-                        r.roadside.measured(Fence::Hedge, [a + inward, b + inward], 0.5 * (w[0].h + w[1].h) as f32, 0.);
+                        r.planting.push(([a + inward, b + inward], 0.5 * (w[0].h + w[1].h) as f32));
                     },
                 }
             }

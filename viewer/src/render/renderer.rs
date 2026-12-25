@@ -609,8 +609,10 @@ pub struct Renderer {
     /// Points along the measured walls and rails (scene x, z). Mapped
     /// barriers give way to them.
     pub rails: Vec<glam::Vec2>,
-    /// The measured guard rails and planting, for the greenery layer to draw.
+    /// The measured guard rails, for the greenery layer to draw, and what may
+    /// be a hedge.
     pub roadside: crate::render::layers::greenery::hedges::Strips,
+    pub planting: Vec<crate::render::layers::greenery::planting::Piece>,
     /// Only an explicitly marked replay overview can supply a driven path.
     #[cfg(feature = "capture")]
     pub driven_path: Option<Vec<crate::analysis::forecast::ForecastPoint>>,
@@ -720,6 +722,7 @@ impl Renderer {
             emitters: Vec::new(),
             rails: Vec::new(),
             roadside: Default::default(),
+            planting: Vec::new(),
             #[cfg(feature = "capture")]
             driven_path: None,
             kerbs: [None, None],

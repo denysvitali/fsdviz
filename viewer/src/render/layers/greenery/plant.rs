@@ -132,7 +132,7 @@ fn cover(surface: Surface) -> Cover {
 }
 
 /// Four stable random numbers for a cell of the z22 grid.
-fn random(x: u32, y: u32) -> [f32; 4] {
+pub(super) fn random(x: u32, y: u32) -> [f32; 4] {
     let mut h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca6b);
     [0; 4].map(|_: u8| {
         h = (h ^ (h >> 15)).wrapping_mul(0x7feb_352d);
@@ -258,6 +258,11 @@ const TOWN: (f32, usize) = (100., 8);
 /// Trees this near a road are the edge of their wood, metres.
 const EDGE: f32 = 14.;
 
+/// Metres between the shrubs at the foot of a wood along a road, and how far
+/// past the edge of the road the first and the last stand.
+const SHRUB: f32 = 2.2;
+const FOOT: [f32; 2] = [1.5, 3.2];
+
 /// How far a trunk is moved off the road below its crown, metres. Photo and
 /// map don't agree to the metre either.
 const ASIDE: f32 = 3.;
@@ -270,6 +275,30 @@ fn beside(roads: &[Road], at: Vec2) -> Option<Vec2> {
     if gap <= 0. { return Some(at); }
     let moved = at + (at - road.nearest(at)).normalize_or_zero() * (gap + 0.05);
     (gap < ASIDE && roads.iter().all(|r| short(r, moved) <= 0.)).then_some(moved)
+}
+
+/// The young growth where a wood comes down to a road. Light gets in there,
+/// and from space the trees hide it.
+fn undergrowth(ground: &Ground, roads: &[Road], leaves: &Canopy, open: impl Fn([f32; 2]) -> bool, plants: &mut Vec<Plant>) {
+    let tall = |p: Vec2| leaves.top(ground.share(p)).is_some_and(|(height, _)| height > 5.);
+    let first = plants.len();
+    for road in roads.iter().filter(|r| r.sidewalk > 1. && !r.bridge) {
+        let (long, along) = (road.a.distance(road.b), (road.b - road.a).normalize_or_zero());
+        for i in 0..(2. * long / SHRUB) as u32 {
+            if plants.len() == PLANTS { return; }
+            let r = random((road.a.x * 4.) as i32 as u32 ^ i << 20, (road.a.y * 4.) as i32 as u32);
+            // By turns on either side.
+            let out = along.perp() * if i % 2 == 0 { 1. } else { -1. };
+            let foot = road.a + along * ((i / 2) as f32 + r[0]) * SHRUB;
+            let at = foot + out * (road.half + FOOT[0] + (FOOT[1] - FOOT[0]) * r[1]);
+            // Trees here and behind: a row of them is no wood.
+            if r[2] < 0.2 || !ground.holds(at) || open(ground.share(at)) || !tall(at + out * 2.) || !tall(at + out * 8.) { continue; }
+            let (height, radius) = (0.9 + 1.5 * r[3], 0.8 + 0.5 * r[2]);
+            // Two maps can both have the road.
+            if roads.iter().any(|s| s.beyond(at) < 0.4 + 0.6 * radius) || plants[first..].iter().any(|p| p.at.distance(at) < 0.8) { continue; }
+            plants.push(Plant { at, height, radius, species: Species::Bush, seed: r[0], rank: 0.1 + 0.5 * r[1], seen: true, hidden: false, placed: false, root: Root::default() });
+        }
+    }
 }
 
 fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
@@ -443,6 +472,13 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         // Limes and maples in a wood, neither planes nor birches (canopy.wgsl).
         let seed = if crown.dense > 0.6 { 0.32 + 0.54 * r[3] } else { stand * 0.4 + r[3] * 0.6 };
         plants.push(Plant { at, height, radius, species, seed, rank, seen: true, hidden: inner, placed: true, root: Root::default() });
+    }
+    if let Some(leaves) = canopy.as_ref().filter(|_| !town) {
+        let open = |at: [f32; 2]| {
+            let [i, j] = at.map(|v| ((v * CELLS as f32) as usize).min(CELLS - 1));
+            matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Bare)
+        };
+        undergrowth(&ground, &roads, leaves, open, &mut plants);
     }
     // Too low for the photo from space.
     let low = canopy.is_some();

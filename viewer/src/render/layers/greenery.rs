@@ -8,6 +8,7 @@ pub mod grove;
 pub mod hedges;
 pub mod leaves;
 pub mod plant;
+pub mod planting;
 
 /// The grove shared by the layers that plant and draw it.
 pub type Link = std::rc::Rc<std::cell::RefCell<grove::Grove>>;
@@ -21,7 +22,7 @@ mod layer {
     use super::super::env_gpu::Kit;
     use super::grove::{cards, growth, spread, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
-    use super::{plant::Plant, Link};
+    use super::{plant::{Plant, Species}, planting::Growing, Link};
     use crate::render::camera::Frustum;
     use crate::render::frame::{Frame, SceneLayer};
     use crate::render::quality::{Quality, BROWSER_DETAIL};
@@ -41,6 +42,8 @@ mod layer {
     const PHOTO: f32 = 115.;
     /// Casters this close stay while they are off the screen.
     const SHADOW: f32 = 45.;
+    /// What was measured lies nearer.
+    const MEASURED: f32 = 60.;
 
     struct GreeneryPainter {
         kit: Kit,
@@ -92,6 +95,7 @@ mod layer {
     #[derive(Default)]
     pub struct Greenery {
         grove: Link,
+        growing: Growing,
         painter: Option<Rc<RefCell<GreeneryPainter>>>,
         /// This frame's instances and those on the GPU.
         next: (Trees, Strips),
@@ -145,7 +149,7 @@ mod layer {
             let geo = pose.and_then(|pose| r.scenery.geo(&f.log.route, f.poses, Some(&pose), f.time));
             let grown = pose.zip(geo);
             // What the car measured doesn't wait for the map's plants.
-            if grown.is_none() && r.roadside.is_empty() {
+            if grown.is_none() && r.roadside.is_empty() && r.planting.is_empty() {
                 // Prepare the map's pipelines with the other layers. The
                 // AP pane needs them even if it starts with the map off.
                 if cfg!(feature = "native") || map { self.painter(r); }
@@ -163,9 +167,11 @@ mod layer {
             for bank in &self.grove.borrow().banks {
                 strips.plant(bank);
             }
+            let mut woods = vec![];
             if let Some((pose, geo)) = grown {
                 let plants = |at: Vec2, p: &Plant, shown: f32| {
                     let distance = at.length();
+                    if distance < MEASURED && p.species != Species::Bush && (p.rank > 0. || p.species == Species::Thicket) { woods.push(at); }
                     if distance > reach || !map && !p.seen { return; }
                     let grown = growth(p.rank, distance, reach) * shown;
                     let centre = Vec3::new(at.x, p.height * 0.5, at.y);
@@ -200,8 +206,15 @@ mod layer {
                         || mapped.iter().any(|&(a, along)| near(a + along * ((middle - a).dot(along) / along.length_squared().max(1e-6)).clamp(0., 1.)));
                     if middle.length() < FENCES && !held() { strips.retaining(line, height * raised); }
                 }
-                trees.sort(Vec2::new(eye.x, eye.z));
             }
+            if let Some(pose) = f.pose {
+                let shrubs = self.growing.follow(&pose, f.time, !f.playing && !f.live_edge, &r.planting, &woods, |line, height| strips.measured(Fence::Hedge, line, height, 0.));
+                for s in shrubs {
+                    let cards = cards(s.at, s.height, s.radius, eye).min(most);
+                    trees.push([s.at.x, s.at.y, s.height, s.radius * spread(s.grown), f32::from(Species::Bush as u8), s.seed, cards, s.grown]);
+                }
+            }
+            trees.sort(Vec2::new(eye.x, eye.z));
 
             let painter = self.painter(r);
             let mut p = painter.borrow_mut();

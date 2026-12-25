@@ -15,7 +15,7 @@ pub mod mesh;
 mod ride;
 pub mod tunnel;
 
-use super::barriers::Soffit;
+use super::barriers::{Soffit, Tube};
 use super::buildings_fit::Affine2;
 use super::buildings_mesh::{tile_bounds, Plan, TileFrame};
 use crate::analysis::geo::GeoFrame;
@@ -562,6 +562,12 @@ impl Overpasses {
         }
         soffits.retain(|s| s.height > 3. || s.height < 0.);
         soffits
+    }
+
+    /// The tunnels we drive through, for what must not stand in them.
+    pub fn tubes(&self) -> Vec<Tube> {
+        let Some(place) = self.basis.as_ref().and_then(Affine2::inverse) else { return vec![] };
+        self.works.tunnels().map(|t| Tube { line: t.line.iter().map(|p| place.apply([p.x.into(), p.y.into()])).collect(), half: t.room().into() }).collect()
     }
 
     /// Metres from the car to the nearest deck overhead.
