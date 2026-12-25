@@ -25,6 +25,8 @@ const HOME: f32 = 18.;
 const PIECES: usize = 768;
 /// Longest straight piece of a hedge or fence: a driveway drops only one.
 const PIECE: f32 = 6.;
+/// A mapped barrier this near stands instead of an inferred median, metres.
+const MEDIAN: f32 = 5.;
 /// Bushes below this height fit under a deck, metres.
 const CLEARANCE: f32 = 4.;
 /// Nothing invented grows this near a mapped road, metres. Kerbs, driveways
@@ -489,6 +491,12 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
 
 fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>) -> Vec<Piece> {
     let mut out = vec![];
+    // What the map has there is no guess.
+    let mapped = |p: Vec2| site.details.iter().any(|(tile, details)| {
+        let place = local(site.plan.tile, *tile);
+        details.barriers.iter().filter(|b| b.0 != Fence::Median).flat_map(|b| b.1.windows(2))
+            .any(|w| Road { a: place(w[0]), b: place(w[1]), half: MEDIAN, sidewalk: 0., bridge: false }.beyond(p) < 0.)
+    });
     for (tile, details) in site.details {
         let place = local(site.plan.tile, *tile);
         let shift = place([0.; 2]);
@@ -506,8 +514,9 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                     let [a, b] = [i as f32, i as f32 + 1.].map(|k| a.lerp(b, k / n));
                     let mid = (a + b) * 0.5;
                     // A rail stands at the edge of an approximate width.
-                    let gap = if *kind == Fence::GuardRail { -1.5 } else { 0.3 };
+                    let gap = match kind { Fence::Median => -2., Fence::GuardRail => -1.5, _ => 0.3 };
                     if !ground.holds(mid) || roads.iter().any(|r| r.beyond(mid) < gap) { continue; }
+                    if *kind == Fence::Median && mapped(mid) { continue; }
                     if out.len() == PIECES { return out; }
                     out.push(Piece { a, b, kind: *kind, along: along + length * i as f32 / n, root: Root::default() });
                     let r = random((mid.x * 8.) as i32 as u32, (mid.y * 8.) as i32 as u32);

@@ -52,6 +52,7 @@ impl Strips {
             Fence::Wall => (0.9, 0.13),
             Fence::Fence => (1.2, 0.),
             Fence::GuardRail => (0.78, 0.),
+            Fence::Median => (0.95, 0.),
             // Hardly ever mapped with a height. Two to six metres are common.
             Fence::Screen => (3.5, 0.08),
         };

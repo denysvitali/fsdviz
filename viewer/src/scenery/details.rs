@@ -60,6 +60,14 @@ pub enum Fence {
     GuardRail,
     /// A noise barrier.
     Screen,
+    /// Between the carriageways of a motorway, inferred (mvt/medians.rs).
+    Median,
+}
+
+impl Fence {
+    pub fn is_rail(self) -> bool {
+        matches!(self, Self::GuardRail | Self::Median)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

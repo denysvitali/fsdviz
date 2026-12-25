@@ -633,6 +633,8 @@ mod gpu {
                         Fence::Fence => Some(Face::Fence),
                         Fence::GuardRail => Some(Face::Rail),
                         Fence::Screen => None,
+                        // A guess tells nothing about what was measured.
+                        Fence::Median => continue,
                     };
                     near.barriers.extend(segments(line).into_iter().map(|s| (face, s)));
                 }

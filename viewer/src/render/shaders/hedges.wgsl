@@ -2,6 +2,7 @@
 const HEDGE = 0.0;
 const GUARD_RAIL = 3.0;
 const SCREEN = 4.0;
+const MEDIAN = 5.0;
 
 struct Strip {
     @builtin(position) clip: vec4f,
@@ -188,7 +189,7 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
     var alpha = 0.0;
     var colour = vec3f(0.30, 0.31, 0.32);
     var bent = n;
-    if (in.look.x == GUARD_RAIL) {
+    if (in.look.x == GUARD_RAIL || in.look.x == MEDIAN) {
         // Two waves of galvanised steel on posts.
         let foot = in.look.y - 0.34;
         let beam = band(y, foot, foot + 0.32, px.y);
@@ -200,6 +201,12 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
             colour = mix(vec3f(0.24, 0.25, 0.26), vec3f(0.36, 0.37, 0.38), beam) * (1.0 - 0.25 * beam * cos((y - foot) * 39.0));
         }
         bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - foot) * 39.0), 0.0));
+        if (in.look.x == MEDIAN) {
+            // On a low kerb of concrete.
+            let kerb = band(y, 0.0, 0.32, px.y);
+            colour = mix(colour, vec3f(0.33, 0.325, 0.31) * mix(0.7, 1.0, smoothstep(0.0, 0.2, y)), kerb);
+            alpha = max(alpha, kerb);
+        }
     } else {
         let top = in.look.y - 0.08;
         let post = bars(in.at.x, 2.0, 0.07, px.x);

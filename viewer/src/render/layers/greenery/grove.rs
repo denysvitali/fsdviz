@@ -29,6 +29,9 @@ const RAILING: f32 = 3.;
 /// A recorded rail replaces mapped barriers this near. The map often puts
 /// one rail a few metres off.
 const SAME: [f32; 2] = [2.5, 5.];
+/// A median often stands on the paving of two carriageways that touch. This far
+/// inside it is on a lane that the car saw or drove, metres.
+const PAVED: f32 = -2.6;
 /// Metres within which a recorded rail counts.
 const RAILS: f32 = 150.;
 /// Half the width the car itself sweeps, and its ends about the rear axle.
@@ -296,7 +299,7 @@ impl Grove {
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, (p.a + p.b) * 0.5);
-                    if covered(at, if p.kind == Fence::GuardRail { -0.4 } else { 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) { p.root.fate = Fate::Cleared; }
+                    if covered(at, match p.kind { Fence::Median => PAVED, Fence::GuardRail => -0.4, _ => 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) { p.root.fate = Fate::Cleared; }
                 }
             }
             // A new chunk is far away, where nothing has grown yet.
@@ -385,7 +388,7 @@ fn renew<T: Copy>(old: &[T], next: &mut Vec<T>, same: impl Fn(&T, &T) -> bool, r
 /// of a noise barrier is another.
 fn recorded(at: Vec2, kind: Fence, rails: &[Vec2]) -> bool {
     if kind == Fence::Screen { return false; }
-    let reach = SAME[usize::from(kind == Fence::GuardRail)];
+    let reach = SAME[usize::from(kind.is_rail())];
     at.length() < RAILS && rails.iter().any(|p| p.distance_squared(at) < reach * reach)
 }
 

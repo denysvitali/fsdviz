@@ -1,7 +1,7 @@
 //! Overture `transportation`: classified roads. Attributes apply to parts
 //! of a segment (`between`, fractions of its length), so it is cut there.
 use super::{feature, id, layer, lines, Value};
-use crate::scenery::{details::{Class, Details, Road}, TileId};
+use crate::scenery::{details::{Class, Details, Fence, Road}, TileId};
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -13,7 +13,7 @@ const ROADS: usize = 1 << 15;
 /// Rules read per attribute.
 const RULES: usize = 64;
 
-type Line = Vec<[f32; 2]>;
+pub(super) type Line = Vec<[f32; 2]>;
 
 #[derive(Deserialize)]
 struct Rule<T> {
@@ -302,7 +302,11 @@ pub fn decode(tile: &[u8], at: TileId, batch: usize, borders: &mut Borders, out:
 /// The last step marks roundabouts, then clips: loops need the tile's
 /// buffer, drawing must not.
 pub fn finish(roads: Vec<Road>, width: f32, out: &mut Details) {
-    for road in super::roundabouts::mark(roads, width) {
+    let roads = super::roundabouts::mark(roads, width);
+    for line in super::medians::rails(&roads, width) {
+        out.barriers.extend(clip(&line).into_iter().map(|l| (Fence::Median, l)));
+    }
+    for road in roads {
         out.roads.extend(clip(&road.line).into_iter().map(|line| Road { line, ..road }));
     }
 }
