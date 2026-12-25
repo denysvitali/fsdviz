@@ -134,14 +134,25 @@ pub async fn load(asset: Asset) -> Result<Vec<u8>, String> {
     if asset == Asset::Custom {
         return super::garage::load().await;
     }
-    let hook = if asset.traffic() { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" };
-    let fail = |e: JsValue| format!("{}: {}", asset.name(), e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())));
+    served(if asset.traffic() { "__FSDVIZ_TRAFFIC__" } else { "__FSDVIZ_MODEL__" }, asset.name()).await
+}
+
+/// A sky photo (layers/env_sky.rs), from the files beside the viewer.
+#[cfg(target_arch = "wasm32")]
+pub async fn photo(name: &str) -> Result<Vec<u8>, String> {
+    served("__FSDVIZ_PHOTO__", name).await
+}
+
+/// Bytes the page returns for `name`.
+#[cfg(target_arch = "wasm32")]
+async fn served(hook: &str, name: &str) -> Result<Vec<u8>, String> {
+    let fail = |e: JsValue| format!("{name}: {}", e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message())));
     let hook = js_sys::Reflect::get(&js_sys::global(), &hook.into()).map_err(fail)?;
-    let hook = hook.dyn_ref::<js_sys::Function>().ok_or("The page provides no vehicle models")?;
-    let promise = hook.call1(&JsValue::NULL, &asset.name().into()).map_err(fail)?;
+    let hook = hook.dyn_ref::<js_sys::Function>().ok_or_else(|| format!("{name}: the page has no loader"))?;
+    let promise = hook.call1(&JsValue::NULL, &name.into()).map_err(fail)?;
     let value = JsFuture::from(js_sys::Promise::resolve(&promise)).await.map_err(fail)?;
     if !value.is_instance_of::<js_sys::ArrayBuffer>() {
-        return Err(format!("{} is not available here", asset.name()));
+        return Err(format!("{name} is not available here"));
     }
     Ok(js_sys::Uint8Array::new(&value).to_vec())
 }

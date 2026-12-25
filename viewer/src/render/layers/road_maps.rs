@@ -391,7 +391,10 @@ pub fn load_cpu() -> SharedCpuMaps {
     let slot: SharedCpuMaps = Rc::new(RefCell::new(None));
     let out = slot.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let sky = pixels(HILLS, Some((2048, 1024))).await.map_or_else(|_| sky_gradient(), |p| p.0);
+        let sky = match crate::render::assets::photo(HILLS).await {
+            Ok(bytes) => pixels(&bytes, Some((2048, 1024))).await,
+            Err(e) => Err(e),
+        }.map_or_else(|_| sky_gradient(), |p| p.0);
         let noise = |mean| {
             // The 128² noise tile repeated to 512².
             let t = ground_tile(mean);

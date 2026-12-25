@@ -14,6 +14,8 @@ import suv from "../assets/models/suv.glb?url";
 import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
+import hills from "../assets/landscape/hills.webp?url";
+import sunset from "../assets/landscape/sunset.webp?url";
 import init, { mount, takeTrace, traceFrames, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
@@ -23,16 +25,16 @@ import "./forecast.css";
 import "./ape.css";
 import "./timeMachine.css";
 
-/** Bytes of one of `models`, for the viewer's hooks. */
-export const modelLoader = (models: Record<string, string>) => async (name: string) => {
-  if (!models[name]) return undefined;
-  const response = await fetch(models[name]);
+/** Bytes of one of `files`, for the viewer's hooks. */
+export const fileLoader = (files: Record<string, string>) => async (name: string) => {
+  if (!files[name]) return undefined;
+  const response = await fetch(files[name]);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.arrayBuffer();
 };
 
 // Keyed by the viewer's asset names (viewer/src/render/assets.rs).
-const traffic = modelLoader({
+const traffic = fileLoader({
   carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus,
   ambulance, police, schoolbus, fire, construction, garbage, sweeper,
 });
@@ -43,6 +45,7 @@ export async function startViewer(wasm: string, Decoder: new () => Worker) {
   const pool = expandPool(Decoder);
   Object.assign(globalThis, {
     __FSDVIZ_TRAFFIC__: traffic,
+    __FSDVIZ_PHOTO__: fileLoader({ hills, sunset }),
     __FSDVIZ_UI_BUILD__: uiBuild,
     __FSDVIZ_EXPAND__: pool.expand,
     __FSDVIZ_EXPAND_LIMIT__: pool.limit,

@@ -8,13 +8,16 @@ use super::env_gpu::{Binding, Kit, Pipe};
 use super::env_light::{Panorama, SkyState};
 use super::horizon::Horizon;
 use crate::analysis::route::Fix;
+use crate::render::assets::photo;
 use crate::render::texture;
 use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-pub static HILLS: &[u8] = include_bytes!("../../../../assets/landscape/hills.webp");
-pub static SUNSET: &[u8] = include_bytes!("../../../../assets/landscape/sunset.webp");
+// Car mode never shows them, so the page serves them on demand
+// (`assets::photo`): together they are as large as all other images.
+pub const HILLS: &str = "hills";
+const SUNSET: &str = "sunset";
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,10 +34,17 @@ pub(super) type Slot = Rc<RefCell<Option<Result<wgpu::TextureView, String>>>>;
 
 /// Decodes `bytes` (WebP) in the browser into an sRGB texture with mips.
 pub fn load(kit: &Kit, bytes: &'static [u8], max_edge: u32) -> Slot {
+    fill(kit, async move { Ok(bytes) }, max_edge)
+}
+
+fn fill<B: AsRef<[u8]>>(kit: &Kit, bytes: impl std::future::Future<Output = Result<B, String>> + 'static, max_edge: u32) -> Slot {
     let slot: Slot = Rc::new(RefCell::new(None));
     let (kit, out) = (kit.clone(), slot.clone());
     wasm_bindgen_futures::spawn_local(async move {
-        let t = texture::decode(&kit.device, &kit.queue, &kit.mips, bytes, "image/webp", true, max_edge).await;
+        let t = match bytes.await {
+            Ok(bytes) => texture::decode(&kit.device, &kit.queue, &kit.mips, bytes.as_ref(), "image/webp", true, max_edge).await,
+            Err(e) => Err(e),
+        };
         *out.borrow_mut() = Some(t.map(|t| t.create_view(&Default::default())));
     });
     slot
@@ -83,8 +93,8 @@ impl Sky {
         Sky {
             uniform: kit.uniform("sky", &SkyUniform::zeroed()),
             sampler: kit.sampler(false),
-            day: load(kit, HILLS, edge),
-            evening: full.then(|| load(kit, SUNSET, edge)),
+            day: fill(kit, photo(HILLS), edge),
+            evening: full.then(|| fill(kit, photo(SUNSET), edge)),
             placeholder: kit.solid([128, 128, 128, 255]),
             horizon: Horizon::default(),
             bound: None,
@@ -108,11 +118,11 @@ impl Sky {
         let edge = if full { 2048 } else { 1024 };
         if edge != self.edge {
             self.edge = edge;
-            self.day = load(kit, HILLS, edge);
+            self.day = fill(kit, photo(HILLS), edge);
             self.bound = None;
         }
         if full && self.evening.is_none() {
-            self.evening = Some(load(kit, SUNSET, edge));
+            self.evening = Some(fill(kit, photo(SUNSET), edge));
         }
         // Fast never shows the evening photo: free it.
         if !full && self.evening.is_some() {

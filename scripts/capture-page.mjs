@@ -1,7 +1,7 @@
 // The entry point of the CLI's in-memory page. Only this browser has the
 // File. Copy the scene synchronously, before WebGL discards its back buffer.
 import { start } from "../src/car";
-import { modelLoader } from "../src/viewer";
+import { fileLoader } from "../src/viewer";
 import car from "../assets/models/car.glb?url";
 import pedestrian from "../assets/models/pedestrian.glb?url";
 import { Capture } from "../viewer/pkg/fsd_viewer.js";
@@ -10,7 +10,7 @@ const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const image = (canvas, type) => canvas.toDataURL("image/" + type, 0.95).split(",")[1];
 
 window.openCapture = async ({ width, height, view, driven, background, detail, night, hills, offline, links }) => {
-  globalThis.__FSDVIZ_MODEL__ = modelLoader({ Generic: car, walking_ped: pedestrian });
+  globalThis.__FSDVIZ_MODEL__ = fileLoader({ Generic: car, walking_ped: pedestrian });
   await start();
   const canvas = (width, height) => Object.assign(document.createElement("canvas"), { width, height });
   const scene = canvas(width, height), overlay = canvas(width, height);

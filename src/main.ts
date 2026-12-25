@@ -4,10 +4,10 @@ import wasm from "../viewer/pkg/fsd_viewer_bg.wasm?url";
 import car from "../assets/models/car.glb?url";
 import pedestrian from "../assets/models/pedestrian.glb?url";
 import Decoder from "./block.worker?worker";
-import { modelLoader, startViewer } from "./viewer";
+import { fileLoader, startViewer } from "./viewer";
 
 // The car's host reads these two from the car instead.
-Object.assign(globalThis, { __FSDVIZ_MODEL__: modelLoader({ Generic: car, walking_ped: pedestrian }) });
+Object.assign(globalThis, { __FSDVIZ_MODEL__: fileLoader({ Generic: car, walking_ped: pedestrian }) });
 
 const root = document.getElementById("root")!;
 startViewer(wasm, Decoder)
