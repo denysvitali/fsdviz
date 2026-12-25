@@ -37,6 +37,9 @@ pub const fn hex(c: u32) -> Ink {
 }
 
 const PALETTE: usize = 16;
+/// Edge of the cubes a distant mesh is simplified by, metres. A texel of the
+/// sun's map is 6 cm.
+pub const COARSE: f32 = 0.05;
 
 #[derive(Default)]
 struct Buffers {
@@ -49,6 +52,31 @@ struct Buffers {
 impl Buffers {
     fn part(&self) -> Part<'static> {
         Part::from_arrays(&self.positions, &self.normals, &self.uvs, &self.indices)
+    }
+
+    /// The same surface from afar and for the sun: vertices of one colour in
+    /// the same cube become one, unless they face different ways. So a pole
+    /// thinner than the cube keeps its sides.
+    fn coarse(&self) -> Vec<u32> {
+        let mut first = std::collections::HashMap::new();
+        let merged: Vec<u32> = self.positions.iter().zip(&self.normals).enumerate().map(|(i, (p, n))| {
+            let cube = p.map(|x| (x / COARSE).floor() as i32);
+            let uv = self.uvs.get(i).map(|uv| uv.map(f32::to_bits));
+            *first.entry((cube, n.map(|x| x > 0.), uv)).or_insert(i as u32)
+        }).collect();
+        let (triangles, _) = self.indices.as_chunks::<3>();
+        triangles.iter().map(|t| t.map(|i| merged[i as usize]))
+            .filter(|[a, b, c]| a != b && b != c && c != a).flatten().collect()
+    }
+
+    /// With the coarse mesh, if it saves enough.
+    fn detailed(&self) -> Part<'static> {
+        let mut part = self.part();
+        let coarse = self.coarse();
+        if !part.index_u32 && 4 * coarse.len() < 3 * self.indices.len() {
+            part.far = Some(coarse.iter().flat_map(|&i| (i as u16).to_le_bytes()).collect::<Vec<_>>().into());
+        }
+        part
     }
 }
 
@@ -410,10 +438,10 @@ impl Mesh {
             if finishes {
                 (params.orm_texture, params.orm_pbr, params.metallic) = (Some(0), true, 1.0);
             }
-            parts.push((self.solid.part(), params));
+            parts.push((self.solid.detailed(), params));
         }
         if !self.paint.indices.is_empty() {
-            parts.push((self.paint.part(), MaterialParams { paint: true, base_texture: None, ..paint }));
+            parts.push((self.paint.detailed(), MaterialParams { paint: true, base_texture: None, ..paint }));
         }
         let mut rgba = vec![255u8; PALETTE * PALETTE * 4];
         let mut orm = rgba.clone();
@@ -618,6 +646,21 @@ pub fn v3(p: [f64; 3]) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coarse_mesh_is_simpler_but_keeps_thin_poles() {
+        let mut m = Mesh::new();
+        m.ball(Vec3::Y, 0.12, PAINT, 1.);
+        let ball = m.paint.coarse().len();
+        assert!(ball > 60 && 4 * ball < 3 * m.paint.indices.len(), "{ball} of {}", m.paint.indices.len());
+        let mut pole = Mesh::new();
+        pole.limb(Vec3::ZERO, Vec3::Y * 2., 0.015, PAINT);
+        let kept: Vec<Vec3> = pole.paint.coarse().iter().map(|&i| Vec3::from(pole.paint.positions[i as usize])).collect();
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            let across = kept.iter().map(|p| p.dot(axis)).fold(f32::MIN, f32::max) - kept.iter().map(|p| p.dot(axis)).fold(f32::MAX, f32::min);
+            assert!(across > 0.02, "{axis}: {across}");
+        }
+    }
 
     #[test]
     fn triangulates_concave_polygons_either_way_round() {

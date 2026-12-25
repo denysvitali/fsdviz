@@ -51,6 +51,8 @@ struct Loaded {
 struct Slot {
     id: ModelId,
     instances: Vec<Instance>,
+    /// Those far enough for the simpler mesh.
+    far: Vec<Instance>,
 }
 
 struct VehiclePool {
@@ -91,7 +93,7 @@ struct Pools {
 impl Pools {
     fn slot(slots: &mut Vec<Slot>, r: &mut Renderer, model: GpuModel) -> usize {
         let id = r.add_model(model);
-        slots.push(Slot { id, instances: vec![] });
+        slots.push(Slot { id, instances: vec![], far: vec![] });
         slots.len() - 1
     }
 
@@ -110,6 +112,12 @@ impl Pools {
 
     fn push(&mut self, slot: usize, instance: Instance) {
         self.slots[slot].instances.push(instance);
+    }
+
+    /// A procedural road user, `far` ones with the simpler mesh.
+    fn stand(&mut self, slot: usize, instance: Instance, far: bool) {
+        let slot = &mut self.slots[slot];
+        if far { slot.far.push(instance); } else { slot.instances.push(instance); }
     }
 }
 
@@ -341,6 +349,7 @@ impl SceneLayer for Traffic {
         let pools = self.pools.as_mut().expect("polled");
         for s in &mut pools.slots {
             s.instances.clear();
+            s.far.clear();
         }
         // Live, the selected GLB already includes tyre contacts and a soft
         // underbody patch: borrow only the projected lobe while the sun pass
@@ -511,11 +520,14 @@ impl SceneLayer for Traffic {
                 }
                 continue;
             }
+            // As for vehicles, by the coarser tolerance of `Mesh::upload`.
+            let nearest = projection.row(3).dot(centre.extend(1.)) - 0.5 * size.length();
+            let far = !inspect && error > 0. && nearest > error * tm::COARSE / 0.024;
             match kind {
                 Shape::Pedestrian if !special && pools.pedestrian.is_some() => {
                     let (slot, size) = pools.pedestrian.expect("checked");
                     let m = stood(size);
-                    pools.push(slot, finish(Instance::new(m)));
+                    pools.stand(slot, finish(Instance::new(m)), far);
                     let shade = Mat4::from_scale(Vec3::new(size.x * 1.55, 1., size.z * 1.75));
                     pools.push(pools.shadow, Instance::new(m * shade).faded(opacity));
                 }
@@ -537,17 +549,30 @@ impl SceneLayer for Traffic {
                             body_slot = pools.foreground_block;
                         }
                     }
-                    pools.push(body_slot, object);
+                    pools.stand(body_slot, object, far);
                     if let Some(wheel) = wheel {
                         let spin = wheel_spin(distance, f64::from(radius), f64::from(t.height / size.y)) as f32;
                         for z in axles {
                             let hub = Mat4::from_translation(Vec3::new(0.0, radius, z));
-                            pools.push(wheel, Instance::new(m * hub * Mat4::from_rotation_x(spin)).faded(opacity));
+                            pools.stand(wheel, Instance::new(m * hub * Mat4::from_rotation_x(spin)).faded(opacity), far);
                         }
                     }
                     let blob = Mat4::from_scale(Vec3::new(size.x * 0.9, 1.0, size.z * 1.05));
                     pools.push(pools.shadow, Instance::new(m * blob).faded(opacity));
                 }
+            }
+        }
+        for (i, slot) in pools.slots.iter_mut().enumerate() {
+            // Those have joints, and are split below.
+            if pools.vehicles.iter().flatten().any(|v| v.model == i) { continue; }
+            let near = slot.instances.len() as u32;
+            let split = (!slot.far.is_empty()).then(|| TrafficCopies { near, visible: near + slot.far.len() as u32 });
+            if split.is_some() {
+                slot.instances.append(&mut slot.far);
+                slot.instances.extend_from_within(..);
+            }
+            if r.model(slot.id).traffic != split {
+                r.model_mut(slot.id).traffic = split;
             }
         }
         for v in pools.vehicles.iter_mut().flatten() {

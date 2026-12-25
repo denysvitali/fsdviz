@@ -21,7 +21,7 @@ pub struct Part<'a> {
     pub uvs: Option<Cow<'a, [u8]>>,
     pub indices: Cow<'a, [u8]>,
     /// Fewer u16 triangles on the same vertices, for distant traffic and shadows.
-    pub far: Option<&'a [u8]>,
+    pub far: Option<Cow<'a, [u8]>>,
     pub index_u32: bool,
     pub index_count: u32,
     pub vertex_count: u32,
@@ -248,7 +248,7 @@ fn parse_placed<'a>(bytes: &'a [u8], ego: bool, mut rig: Option<&mut super::whee
                     let bytes = stream(&accessor, &view_bytes).ok()?.borrow_as(DataType::U16, 1, false, 2)?;
                     let valid = !bytes.is_empty() && bytes.len().is_multiple_of(6) && bytes.len() / 2 < part.index_count as usize
                         && bytes.as_chunks::<2>().0.iter().all(|&i| u32::from(u16::from_le_bytes(i)) < part.vertex_count);
-                    valid.then_some(bytes)
+                    valid.then_some(Cow::Borrowed(bytes))
                 })();
             }
             let (lo, hi) = bounds(&part.positions);
@@ -520,7 +520,7 @@ mod tests {
         // It casts its shadow with far fewer triangles.
         let m = parse(&bytes, true).unwrap();
         let shells = || m.parts.iter().filter(|p| m.materials[p.material].role == Role::Shell);
-        let cast: u32 = shells().map(|p| p.far.map_or(p.index_count, |far| far.len() as u32 / 2)).sum();
+        let cast: u32 = shells().map(|p| p.far.as_ref().map_or(p.index_count, |far| far.len() as u32 / 2)).sum();
         assert!(3 * cast < shells().map(|p| p.index_count).sum(), "{cast}");
     }
 

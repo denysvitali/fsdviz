@@ -572,7 +572,7 @@ fn upload_parts(up: &Uploader, meshes: &[&Part<'_>]) -> (Vec<Streams>, Vec<GpuPa
             }
             indices.truncate((start + m.index_count) as usize);
             let full = start..indices.len() as u32;
-            let far = m.far.map(|bytes| {
+            let far = m.far.as_ref().map(|bytes| {
                 let start = indices.len() as u32;
                 indices.extend(bytes.as_chunks::<2>().0.iter().map(|&i| first + u32::from(u16::from_le_bytes(i))));
                 start..indices.len() as u32

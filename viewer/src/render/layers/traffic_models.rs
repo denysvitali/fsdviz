@@ -190,7 +190,7 @@ mod tests {
                     far += p.index_count;
                     continue;
                 }
-                let indices = p.far.unwrap_or_else(|| panic!("{name} missing distant shell"));
+                let indices = p.far.as_ref().unwrap_or_else(|| panic!("{name} missing distant shell"));
                 far += (indices.len() / 2) as u32;
                 let (lo, hi) = p.bounds();
                 let mut min = hi;
