@@ -585,12 +585,12 @@ fn fitted(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> O
 fn clear(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> bool {
     /// Half the car, its mirrors and a little more, metres.
     const CAR: f64 = 1.2;
-    /// A line right along its kerb is what one expects.
-    const INTO: f64 = 0.35;
+    /// Its kerb stands clear of a line, metres.
+    const GAP: f64 = 0.1;
     let half = f64::from(REFUGE);
     let ends = [island[0], [(island[0][0] + island[1][0]) / 2., (island[0][1] + island[1][1]) / 2.], island[1]];
     ends.iter().all(|&p| track.locate(p).off > half + CAR)
-        && !painted.iter().any(|line| ends.iter().any(|&p| apart(p, *line) < half - INTO))
+        && !painted.iter().any(|line| ends.iter().any(|&p| apart(p, *line) < half + GAP))
 }
 
 /// The ground a stretch of the path can own, x east and y south.
@@ -712,12 +712,12 @@ fn a_mapped_traffic_island_gives_way_to_the_path_and_the_paint() {
     let track = Track::new(north(0.));
     let island = |e: f64| [[e, 2.6], [e, 4.6]];
     let line = |e: f64| vec![[[e, -3.], [e, 9.]]];
-    assert!(clear(&island(-2.6), &track, &[]) && clear(&island(-2.6), &track, &line(-1.7)));
+    assert!(clear(&island(-2.6), &track, &[]) && clear(&island(-2.6), &track, &line(-1.5)));
     // In our way, or on the line in the middle of the road.
     assert!(!clear(&island(-1.8), &track, &[]) && !clear(&island(-2.6), &track, &line(-2.5)));
     // It moves away from either as far as the map can be off.
     let moved = |e: f64, line: &[_]| fitted(&island(e), &track, line).map(|l| (l[0][0] * 10.).round() / 10.);
-    assert_eq!([moved(-2.6, &[]), moved(-1.7, &[]), moved(1.7, &[]), moved(-2.6, &line(-2.5)), moved(-0.5, &[])], [Some(-2.6), Some(-2.3), Some(2.3), Some(-3.2), None]);
+    assert_eq!([moved(-2.6, &[]), moved(-1.7, &[]), moved(1.7, &[]), moved(-2.6, &line(-2.4)), moved(-0.5, &[])], [Some(-2.6), Some(-2.3), Some(2.3), Some(-3.5), None]);
     // A line that ends before it says nothing.
     assert!(clear(&island(-2.6), &track, &[[[-2.6, -9.], [-2.6, 1.]]]));
 }
