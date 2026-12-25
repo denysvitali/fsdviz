@@ -4,7 +4,7 @@
 use super::detail::Builder;
 use super::roof::{self, End, Joint, Wing};
 use super::style::{Style, Top};
-use super::{area, bounds, open_roof, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
+use super::{area, bounds, open_roof, passage, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
 use crate::scenery::details::Class;
 use crate::scenery::mvt::overture::{Roof, Use};
 use glam::{Vec2, Vec3};
@@ -165,7 +165,9 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     // Far walls keep the shade of balconies they go without.
     b.balconies = part.min_height == 0. && style.usage == Use::Apartments && (2..=12).contains(&b.floors)
         && (2.45..4.6).contains(&pitch) && style.roll(2) < 0.7;
+    let start = (out.vertices.len(), out.indices.len());
     walls(part, &rings, &b, wings, out);
+    passage::open(plan, id, start, out);
     let mut m = Builder { out, id };
     match &covering {
         Covering::Wings(wings, rise) => {

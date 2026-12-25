@@ -252,6 +252,7 @@ impl Tile {
         plan.streets = std::mem::take(&mut old.streets);
         plan.roads = std::mem::take(&mut old.roads);
         plan.bridges = std::mem::take(&mut old.bridges);
+        plan.find_passages();
         Some(plan)
     }
 }

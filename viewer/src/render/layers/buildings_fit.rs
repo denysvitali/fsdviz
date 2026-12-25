@@ -297,7 +297,7 @@ impl TileFit {
     /// Where the outline of `part` stands at ground level, in tile metres.
     pub fn outline(&self, plan: &Plan, part: u32) -> Option<impl Iterator<Item = [f32; 2]> + '_> {
         let (stand, base) = (self.stands.get(&part), &plan.parts[part as usize]);
-        if overhead(base) || stand.is_some_and(Stand::away) { return None; }
+        if overhead(base) || plan.has_passage(part) || stand.is_some_and(Stand::away) { return None; }
         let shift = stand.map_or(Vec2::ZERO, |s| s.shift);
         let ring: Vec<_> = plan.points[plan.rings[base.rings.start].clone()].to_vec();
         Some(ring.into_iter().map(move |[e, n]| [e + shift.x, n + shift.y]))
@@ -418,7 +418,7 @@ impl TileFit {
             for i in 0..(size.x / step).ceil() as usize {
                 for j in 0..(size.y / step).ceil() as usize {
                     let p = Vec2::from(part.min) + Vec2::new(i as f32 + 0.5, j as f32 + 0.5) * step;
-                    if plan.distance(id, p.to_array()) > 0. { continue; }
+                    if plan.distance(id, p.to_array()) > 0. || plan.passes(id, p.to_array(), 0.) { continue; }
                     all += 1;
                     clear += i32::from(open(to_plane.apply([p.x.into(), p.y.into()])) == Some(true));
                 }
@@ -435,7 +435,7 @@ impl TileFit {
         let radius = radius + GAP;
         let mut near = vec![];
         plan.near(p.to_array(), radius + MOST, |id| if !near.contains(&id) { near.push(id); });
-        for id in near.into_iter().filter(|&id| !overhead(&plan.parts[id as usize])) {
+        for id in near.into_iter().filter(|&id| !overhead(&plan.parts[id as usize]) && !plan.passes(id, p.to_array(), MOST)) {
             let old = self.stands.get(&id).copied().unwrap_or_default();
             if old.away() { continue; }
             // Rounding: a wall that just moved clears the disc.

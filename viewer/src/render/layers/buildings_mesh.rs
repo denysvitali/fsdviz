@@ -10,6 +10,7 @@
 mod detail;
 pub mod map;
 mod open_roof;
+mod passage;
 mod purpose;
 mod region;
 mod roof;
@@ -110,6 +111,8 @@ pub struct Plan {
     /// Centrelines in local metres.
     pub roads: Vec<crate::scenery::details::Road>,
     pub land: mvt::ground::Areas,
+    /// Where they run through buildings.
+    passages: Vec<passage::Passage>,
     /// Filling stations, in tile units.
     pub fuel: Vec<[f32; 2]>,
     /// Shops and restaurants, local metres.
@@ -202,6 +205,7 @@ impl Plan {
             shops,
             tile,
             palette: region::palette(tile.center()),
+            passages: Vec::new(),
             points: Vec::new(),
             rings: Vec::new(),
             parts: Vec::new(),
@@ -293,7 +297,22 @@ impl Plan {
         purpose::guess(&mut plan, &areas);
         storeys::guess(&mut plan.parts, &areas, region::shortfall(tile.center()));
         plan.index();
+        plan.find_passages();
         plan
+    }
+
+    /// Again after the roads or the buildings change.
+    pub fn find_passages(&mut self) {
+        self.passages = passage::find(self);
+    }
+
+    pub fn has_passage(&self, id: u32) -> bool {
+        self.passages.iter().any(|p| p.part == id)
+    }
+
+    /// Whether the road runs through this part at `p`, give or take `off`.
+    pub fn passes(&self, id: u32, p: [f32; 2], off: f32) -> bool {
+        self.passages.iter().any(|q| q.part == id && q.near(p, off))
     }
 
     fn index(&mut self) {
@@ -529,6 +548,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
         let length = |i: usize| glam::Vec2::from(outer[i]).distance_squared(outer[(i + 1) % outer.len()].into());
         let entrance = (0..outer.len()).rev().max_by(|&i, &j| length(i).total_cmp(&length(j)));
         // Walls: one flat quad per edge, outward normals.
+        let start = (out.vertices.len(), out.indices.len());
         for r in &plan.rings[part.rings.clone()] {
             let ring = &plan.points[r.clone()];
             for (i, &a) in ring.iter().enumerate() {
@@ -556,6 +576,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, earcut: &mut earcut::Ea
                 out.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
             }
         }
+        passage::open(plan, id, start, out);
         if let Some(wings) = roof {
             wings.iter().for_each(|(wing, rise)| ridge(wing, hi, *rise, top, out));
             continue;
