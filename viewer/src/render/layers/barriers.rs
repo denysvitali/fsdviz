@@ -6,6 +6,8 @@
 mod onward;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub(crate) mod verge;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod worker;
 
 use crate::analysis::barriers::{BoxPart, EdgePoint, Run};
 use crate::analysis::barriers::outline::{Face, Lip, CEILING, FACE, RAIL};
@@ -461,14 +463,20 @@ mod gpu {
         mask: verge::Mask,
         /// The mask in the making.
         raster: Option<verge::Raster>,
+        #[cfg(target_arch = "wasm32")]
+        pending: Option<super::worker::Pending>,
         banks: Rc<[verge::Bank]>,
     }
 
     impl Side {
-        /// It has no mask until [`Self::step`] was called three times.
-        fn begin(of: &Rc<Roadside>, map: Map, streets: Streets) -> Self {
-            let mut side = Self { of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default() };
-            if map.mapped.is_some() { side.ground(streets); }
+        /// Only an upcoming state has time for a round trip to a worker.
+        fn begin(of: &Rc<Roadside>, map: Map, streets: Streets, ahead: bool) -> Self {
+            let mut side = Self {
+                of: of.clone(), lines: map.tell(of), mask: Rc::default(), raster: None, banks: Rc::default(),
+                #[cfg(target_arch = "wasm32")]
+                pending: None,
+            };
+            if map.mapped.is_some() { side.ground(streets, ahead); }
             side
         }
 
@@ -477,16 +485,27 @@ mod gpu {
         }
 
         fn finish(&mut self) {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(job) = self.pending.take() { self.mask = job.finish(&self.of.outline.known); }
             while self.raster.is_some() { self.step(); }
         }
 
-        fn ground(&mut self, streets: Streets) {
+        fn ground(&mut self, streets: Streets, _ahead: bool) {
             // Only a wall ends the ground and has a hedge behind it.
             let mut walls = self.lines.clone();
             for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
             self.banks = verge::banks(walls.iter().flatten());
-            let onward = onward::onward(&mut walls[0], &self.of.outline.known, streets(&self.of.origin));
-            let mut raster = verge::Raster::new(&walls[0], &onward);
+            let [mut edges, _] = walls;
+            let known = &self.of.outline.known;
+            let onward = onward::onward(&mut edges, known, streets(&self.of.origin));
+            #[cfg(target_arch = "wasm32")]
+            if _ahead {
+                if let Some(ready) = super::worker::submit(&edges, &onward, known) {
+                    self.pending = Some(super::worker::Pending { edges, onward, ready });
+                    return;
+                }
+            }
+            let mut raster = verge::Raster::new(&edges, &onward);
             raster.sweep();
             self.raster = Some(raster);
         }
@@ -497,7 +516,7 @@ mod gpu {
             if !redrawn && lines == self.lines && self.mask.is_empty() == map.mapped.is_none() { return; }
             self.lines = lines;
             if map.mapped.is_some() {
-                self.ground(streets);
+                self.ground(streets, false);
                 self.finish();
             } else {
                 self.mask = Rc::default();
@@ -747,7 +766,7 @@ mod gpu {
             let mut free = old.as_ref().and_then(|o| slot(&self.sides, &o.0)).map_or(0, |i| 1 - i);
             for (of, opacity) in old.iter().map(|o| (&o.0, o.1)).chain([(&new, u)]) {
                 let i = slot(&self.sides, of).unwrap_or_else(|| {
-                    let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets));
+                    let mut side = self.next.take_if(|s| Rc::ptr_eq(&s.of, of)).unwrap_or_else(|| Side::begin(of, map, streets, false));
                     side.finish();
                     self.sides[free] = Some(side);
                     free
@@ -766,7 +785,7 @@ mod gpu {
                 if let Some(of) = after.filter(|_| begun.as_ref().is_none_or(|s| s.raster.is_some()) && r.turn.may(Job::Roadside)) {
                     self.next = Some(match begun {
                         Some(mut side) => { side.step(); side }
-                        None => Side::begin(&of, map, streets),
+                        None => Side::begin(&of, map, streets, true),
                     });
                 } else {
                     self.next = begun;
@@ -913,7 +932,7 @@ mod gpu {
                 let streets: Streets = &|_| Box::new(move |p| Some((p.x - 4.5 - off as f32).clamp(-4., 4.)));
                 match &mut side {
                     Some(side) => side.retell(map, streets, laid.moves != before),
-                    None => side.insert(Side::begin(&of, map, streets)).finish(),
+                    None => side.insert(Side::begin(&of, map, streets, false)).finish(),
                 }
             }
             side.unwrap()

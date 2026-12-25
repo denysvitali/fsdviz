@@ -9,12 +9,16 @@ export interface ParkingScan {
   height: number;
 }
 
+export interface Roadside {
+  verge: Uint8Array<ArrayBuffer>;
+}
+
 export function decoder(Decoder: new () => WorkerLike, timeoutMs = 15000, idleMs = 3000) {
   let worker: WorkerLike | undefined;
   let failures = 0;
   let idle: ReturnType<typeof setTimeout> | undefined;
   let busy = false;
-  return (module: WebAssembly.Module | null, bytes: Uint8Array | CompressedPage | ParkingScan, width?: number, height?: number) => {
+  return (module: WebAssembly.Module | null, bytes: Uint8Array | CompressedPage | ParkingScan | Roadside, width?: number, height?: number) => {
     // A replacement recording may start while the last block is in flight.
     if (failures >= 3 || busy) return;
     clearTimeout(idle);
@@ -60,6 +64,8 @@ export function decoder(Decoder: new () => WorkerLike, timeoutMs = 15000, idleMs
           worker.postMessage(module ? bytes : { bytes, width, height }, [bytes.buffer]);
         else if ("parking" in bytes)
           worker.postMessage(bytes, [bytes.parking.buffer, bytes.bytes.buffer]);
+        else if ("verge" in bytes)
+          worker.postMessage(bytes, [bytes.verge.buffer]);
         else worker.postMessage(bytes);
       } catch {
         clearTimeout(timer);
@@ -75,7 +81,7 @@ export function expandPool(Decoder: new () => WorkerLike, limit?: number, timeou
   // Cap worker WASM instances on low-memory devices while saturating desktop cores.
   const count = limit ?? (deviceMemory && deviceMemory <= 4 ? 2 : Math.min(Math.max(cores - 1, 1), 4));
   const slots = Array.from({ length: count }, () => decoder(Decoder, timeoutMs));
-  const expand = (module: WebAssembly.Module | null, bytes: Uint8Array) => {
+  const expand = (module: WebAssembly.Module | null, bytes: Uint8Array | Roadside) => {
     for (const slot of slots) {
       const result = slot(module, bytes);
       if (result) return result;

@@ -91,3 +91,20 @@ it("runs expandPool jobs concurrently across slots up to limit", async () => {
   const out = await Promise.all([a!, b!, c!]);
   expect(out.map((u) => u[0])).toEqual([11, 12, 13]);
 });
+
+it("shares a bounded decoder slot with roadside work and transfers its input", async () => {
+  FakeWorker.instances = [];
+  FakeWorker.handler = () => {};
+  const { expand } = expandPool(FakeWorker, 1, 200);
+  const verge = new Uint8Array([1, 2]);
+  const job = expand(mod, { verge });
+  const worker = FakeWorker.instances[0];
+  expect(worker.transfers).toEqual([verge.buffer]);
+  expect(expand(mod, { verge: new Uint8Array() })).toBeUndefined();
+  worker.onmessage?.({ data: new Uint8Array([9]) } as MessageEvent);
+  await expect(job).resolves.toEqual(new Uint8Array([9]));
+  const block = expand(mod, new Uint8Array([3]));
+  expect(FakeWorker.instances).toHaveLength(1);
+  worker.onmessage?.({ data: new Uint8Array([4]) } as MessageEvent);
+  await expect(block).resolves.toEqual(new Uint8Array([4]));
+});

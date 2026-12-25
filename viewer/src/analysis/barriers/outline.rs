@@ -73,6 +73,7 @@ const OWN: f32 = 0.3;
 
 /// What a raised face can be, by its returns, its height and what is behind
 /// it. The map has the last word (`render`).
+#[cfg_attr(any(target_arch = "wasm32", test), derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Face {
     /// Stands there, but whether as a wall, a fence or a hedge is unknown.
@@ -93,6 +94,7 @@ pub enum Face {
 }
 
 /// A point of the outline, metres from the grid's centre (x east, y south).
+#[cfg_attr(any(target_arch = "wasm32", test), derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lip {
     pub at: Vec2,

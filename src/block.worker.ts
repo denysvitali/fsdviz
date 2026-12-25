@@ -1,8 +1,8 @@
 import { inflatePage, type CompressedPage } from "./inflate";
-import type { ParkingScan } from "./pool";
+import type { ParkingScan, Roadside } from "./pool";
 // The page transfers one job at a time per worker. No recording-sized
 // buffers, and no second compilation of the WebAssembly decoder.
-import { initSync, expandBlock, foldParking } from "../viewer/pkg/fsd_viewer.js";
+import { initSync, expandBlock, foldParking, paintVerge } from "../viewer/pkg/fsd_viewer.js";
 
 interface Tile {
   bytes: Uint8Array<ArrayBuffer>;
@@ -28,18 +28,19 @@ async function pixels({ bytes, width, height }: Tile) {
 
 let wasmReady = false;
 
-self.onmessage = async ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | Tile | CompressedPage | ParkingScan>) => {
+self.onmessage = async ({ data }: MessageEvent<WebAssembly.Module | Uint8Array | Tile | CompressedPage | ParkingScan | Roadside>) => {
   try {
     if (data instanceof WebAssembly.Module) {
       initSync({ module: data });
       wasmReady = true;
       return;
     }
-    if ((data instanceof Uint8Array || "parking" in data) && !wasmReady) {
+    if ((data instanceof Uint8Array || "parking" in data || "verge" in data) && !wasmReady) {
       self.postMessage(null);
       return;
     }
     const bytes = data instanceof Uint8Array ? expandBlock(data) :
+      "verge" in data ? paintVerge(data.verge) :
       "deflate" in data ? await inflatePage(data) :
       "parking" in data ? foldParking(data.parking, await pixels(data)) : await pixels(data);
     self.postMessage(bytes, { transfer: [bytes.buffer] });
