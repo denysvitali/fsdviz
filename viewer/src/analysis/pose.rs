@@ -104,7 +104,7 @@ pub(crate) use with_poses;
 
 /// Wraps to (-π, π].
 pub fn angle(a: f64) -> f64 {
-    a.sin().atan2(a.cos())
+    if a.abs() <= std::f64::consts::PI { a } else { a.sin().atan2(a.cos()) }
 }
 
 /// Linear interpolation in one uninterrupted pose segment, including
@@ -114,6 +114,7 @@ pub fn interpolate<P: Pose>(route: &[P], time: f64) -> Option<PoseSample> {
 }
 
 /// [`interpolate`] with the index of the last pose at or before `time`.
+#[inline]
 fn interpolate_after<P: Pose>(route: &[P], i: usize, time: f64) -> Option<PoseSample> {
     let a = &route[i];
     if !a.heading().is_finite() || time - a.time() >= 0.5 {
@@ -133,25 +134,32 @@ pub const POSE_HALF_WINDOW: f64 = 0.04;
 /// The pose at `time`, smoothed by a short symmetric kernel: consecutive
 /// motion records often repeat a pose before jumping two samples.
 pub fn pose_at<P: Pose>(route: &[P], time: f64) -> Option<PoseSample> {
-    let i = route_index(route, time)?;
+    pose_after(route, route_index(route, time)?, time)
+}
+
+/// [`pose_at`] with the index of the last pose at or before `time`.
+pub(super) fn pose_after<P: Pose>(route: &[P], i: usize, time: f64) -> Option<PoseSample> {
     let center = interpolate_after(route, i, time)?;
     if center.time != time || time + POSE_HALF_WINDOW > route[route.len() - 1].time() {
         return Some(center);
     }
-    // The window may span MOST poses. Search only as far as that takes.
+    // Between the poses around the window, unless it spans more than MOST.
     const MOST: usize = 16;
-    let near = &route[i.saturating_sub(MOST + 1)..(i + MOST + 2).min(route.len())];
-    let start = route_index(near, time - POSE_HALF_WINDOW);
-    let end = route_index(near, time + POSE_HALF_WINDOW);
-    let (Some(start), Some(end)) = (start, end) else { return Some(center) };
-    if end - start > MOST || near[start + 1..=end].iter().any(|p| p.gap()) {
-        return Some(center);
+    let (mut start, mut end) = (i, i);
+    while route[start].time() > time - POSE_HALF_WINDOW {
+        if start == 0 || end - start == MOST || route[start].gap() { return Some(center); }
+        start -= 1;
     }
-    let near = &near[start..(end + 2).min(near.len())];
+    while let Some(next) = route.get(end + 1).filter(|p| p.time() <= time + POSE_HALF_WINDOW) {
+        if end - start == MOST || next.gap() { return Some(center); }
+        end += 1;
+    }
     let mut result = center;
     for offset in [-POSE_HALF_WINDOW, -0.02, 0.02, POSE_HALF_WINDOW] {
-        match interpolate(near, time + offset) {
-            Some(p) if p.time == time + offset => {
+        let at = time + offset;
+        while start < end && route[start + 1].time() <= at { start += 1; }
+        match interpolate_after(route, start, at) {
+            Some(p) if p.time == at => {
                 let w = if offset.abs() == 0.02 { 2.0 / 9.0 } else { 1.0 / 9.0 };
                 result.east += (p.east - center.east) * w;
                 result.north += (p.north - center.north) * w;

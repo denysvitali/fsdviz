@@ -9,10 +9,11 @@
 //! A pure function of the playhead, so a seek shows what playing up to it
 //! does. The search only depends on the latest packet: [`Held`] keeps it
 //! until the next one and then only moves what it found with the car.
-use super::pose::{pose_at, relative, with_poses, PoseSample, Poses};
+use super::pose::{pose_after, pose_at, relative, with_poses, PoseSample, Poses, Relative};
 use super::route::{route_index, Pose};
 use super::signs::{is_arrow, is_marking};
 use crate::log::model::{Landmark, Lists};
+use glam::Vec4;
 
 /// How far back reports count, seconds.
 pub const HOLD: f64 = 8.0;
@@ -41,6 +42,11 @@ const ID_GAP: f64 = 1.0;
 /// longest-lived ID lasted 24 s.
 pub(crate) const VOTES: f64 = 12.0;
 
+/// The history interval `t` is in.
+fn slot_at(t: f64) -> i64 {
+    (t * STEP.recip()) as i64
+}
+
 struct Seen {
     /// In the car frame at the latest packet.
     item: Landmark,
@@ -53,12 +59,20 @@ struct Seen {
 }
 
 /// Whether two reports in one car frame can be the same symbol on the road.
-fn same_paint(a: &Landmark, [x, y]: [f32; 2], b: &Landmark) -> bool {
-    // Called for every pair of reports: the sines wait.
-    if !(is_marking(a.kind) && (a.kind == b.kind || is_arrow(a.kind) && is_arrow(b.kind))) { return false; }
+fn same_paint(a: &Landmark, [x, y]: [f32; 2], kind: u8, [u, v]: [f32; 2]) -> bool {
+    if !(is_marking(a.kind) && (a.kind == kind || is_arrow(a.kind) && is_arrow(kind))) { return false; }
     let (s, c) = f64::from(a.yaw).sin_cos();
-    let (x, y) = (f64::from(x - b.x), f64::from(y - b.y));
+    let (x, y) = (f64::from(x - u), f64::from(y - v));
     (c * x + s * y).abs() < PAINT[0] && (c * y - s * x).abs() < PAINT[1]
+}
+
+/// A report placed in the car frame at the latest packet.
+struct Report<'a> {
+    item: &'a Landmark,
+    x: f32,
+    y: f32,
+    /// How far from it the object may be listed, metres squared.
+    reach: f64,
 }
 
 impl Seen {
@@ -66,74 +80,162 @@ impl Seen {
         Self { item, report, previous: [item.x, item.y], latest: report.1.time, confirmed: false, fresh }
     }
 
-    fn distance(&self, p: &Landmark, tolerance: f64) -> Option<f64> {
+    /// Metres squared to a report of this object, `None` for another one's.
+    fn apart(&self, p: &Report) -> Option<f32> {
         // The same roadside marker can alternate between cone and post,
         // and with its ID between any upright classes.
         // Its position can also be corrected gradually as we approach.
         // Follow those corrections backwards by at most two matching
         // radii from the newest report. Only the newest report is drawn.
-        let dist = |x: f32, y: f32| f64::from((x - p.x).powi(2) + (y - p.y).powi(2)).sqrt();
-        if same_paint(&self.item, self.previous, p) {
-            return Some(dist(self.previous[0], self.previous[1]));
+        let apart = |x: f32, y: f32| (x - p.x).powi(2) + (y - p.y).powi(2);
+        let (a, b) = (&self.item, p.item);
+        if same_paint(a, self.previous, b.kind, [p.x, p.y]) {
+            return Some(apart(self.previous[0], self.previous[1]));
         }
-        let marker = matches!(p.kind, 34 | 45) && matches!(self.item.kind, 34 | 45)
-            || p.id != 0 && p.id == self.item.id && UPRIGHT.contains(&p.kind) && UPRIGHT.contains(&self.item.kind);
-        if !marker && p.kind != self.item.kind {
+        let marker = matches!(b.kind, 34 | 45) && matches!(a.kind, 34 | 45)
+            || b.id != 0 && b.id == a.id && UPRIGHT.contains(&b.kind) && UPRIGHT.contains(&a.kind);
+        if !marker && b.kind != a.kind {
             return None;
         }
-        // Most pairs are far apart: the roots wait too.
-        let reach = (2. * tolerance) as f32;
-        if (self.item.x - p.x).abs() > reach || (self.item.y - p.y).abs() > reach { return None; }
-        let mut d = dist(self.item.x, self.item.y);
-        if marker && d < 2. * tolerance {
-            d = d.min(dist(self.previous[0], self.previous[1]));
+        let mut d = apart(a.x, a.y);
+        if marker && f64::from(d) < 4. * p.reach {
+            let previous = apart(self.previous[0], self.previous[1]);
+            if previous < d { d = previous; }
         }
-        (d < tolerance).then_some(d)
+        (f64::from(d) < p.reach).then_some(d)
     }
 }
 
-/// `p` reported in a frame `r` away, in the playhead car frame (the
-/// same SE(2) transform that places terrain and paint).
-fn project(p: &Landmark, r: &super::pose::Relative, angle: f64) -> Landmark {
-    let (x, y) = (p.x as f64, p.y as f64);
-    Landmark {
-        x: (x * r.c - y * r.s - r.dz) as f32,
-        y: (x * r.s + y * r.c - r.dx) as f32,
-        yaw: (p.yaw as f64 + angle) as f32,
-        ..*p
+/// `x` and `y` of the newest and of the last matched report of four objects.
+type Four = [Vec4; 4];
+/// No report.
+const NONE: usize = usize::MAX;
+
+/// The objects so far.
+#[derive(Default)]
+struct Found {
+    seen: Vec<Seen>,
+    /// Where they are, in columns: most pairs of objects and reports are
+    /// far apart, and this tells for four at once.
+    places: Vec<Four>,
+}
+
+impl Found {
+    fn push(&mut self, s: Seen) {
+        let b = self.seen.len();
+        if b.is_multiple_of(4) { self.places.push([Vec4::INFINITY; 4]); }
+        let ([x, y], place) = (s.previous, &mut self.places[b / 4]);
+        for (column, v) in place.iter_mut().zip([x, y, x, y]) { column[b % 4] = v; }
+        self.seen.push(s);
     }
+
+    /// Follows an object back to an older report.
+    fn follow(&mut self, b: usize, p: &Report, t: f64) {
+        let s = &mut self.seen[b];
+        s.previous = [p.x, p.y];
+        // Two consecutive packets can straddle an interval edge.
+        // Preserve the minimum time between confirming sightings.
+        s.confirmed |= s.latest - t >= STEP && (s.item.kind == p.item.kind || is_arrow(p.item.kind));
+        let [.., x, y] = &mut self.places[b / 4];
+        (x[b % 4], y[b % 4]) = (p.x, p.y);
+    }
+
+    /// The nearest object report `a` can be of, unless `claims` has a
+    /// nearer report of it. If `guess` is right, one look at the rest will do.
+    fn nearest(&self, a: usize, p: &Report, claims: &[(f32, usize)], guess: usize) -> (f32, usize) {
+        // No match is farther. Paint goes 7.2 m.
+        let mut best = (p.reach.clamp(52., f64::from(f32::MAX)) as f32, NONE);
+        let look = |b: usize, best: &mut (f32, usize)| {
+            let nearer = |&d: &f32| (d, b) < *best && (d, a) < claims[b];
+            if let Some(d) = self.seen[b].apart(p).filter(nearer) { *best = (d, b); }
+        };
+        if guess != NONE { look(guess, &mut best); }
+        let [px, py] = [p.x, p.y].map(Vec4::splat);
+        for (k, &[x, y, u, v]) in self.places.iter().enumerate() {
+            let [x, y, u, v] = [x - px, y - py, u - px, v - py];
+            let near = (x * x + y * y).min(u * u + v * v);
+            let mut close = near.cmple(Vec4::splat(best.0)).bitmask();
+            while close != 0 {
+                let b = 4 * k + close.trailing_zeros() as usize;
+                if b != guess { look(b, &mut best); }
+                close &= close - 1;
+            }
+        }
+        best
+    }
+
+    /// Finds the report of each object, or [`NONE`]. One packet lists each
+    /// object once: match its reports one to one, nearest pairs first, so a
+    /// row of cones never folds into one. Every report takes the nearest
+    /// object that has none nearer, and the one it displaces looks again.
+    /// `last` has the objects of the packet before, mostly in this order.
+    fn pair(&self, reports: &[Report], last: &[usize], claims: &mut Vec<(f32, usize)>) {
+        claims.clear();
+        claims.resize(self.seen.len(), (f32::INFINITY, NONE));
+        for first in 0..reports.len() {
+            let mut a = first;
+            while let Some(p) = reports.get(a) {
+                let (d, b) = self.nearest(a, p, claims, last.get(a).copied().unwrap_or(NONE));
+                if b == NONE { break; }
+                a = std::mem::replace(&mut claims[b], (d, a)).1;
+            }
+        }
+    }
+}
+
+/// Where `p`, reported in a frame `r` away, is in the playhead car frame
+/// (the same SE(2) transform that places terrain and paint).
+fn place(p: &Landmark, r: &Relative) -> [f32; 2] {
+    let (x, y) = (p.x as f64, p.y as f64);
+    [(x * r.c - y * r.s - r.dz) as f32, (x * r.s + y * r.c - r.dx) as f32]
+}
+
+fn project(p: &Landmark, r: &Relative, angle: f64) -> Landmark {
+    let [x, y] = place(p, r);
+    Landmark { x, y, yaw: (p.yaw as f64 + angle) as f32, ..*p }
 }
 
 /// Gives upright objects the class they had most of the time under their
 /// ID, close reports counting more. A cone is often a post until it is 10
 /// or 20 m away. A replay knows better from the start.
 fn settle_classes(stream: &Lists<Landmark>, latest: usize, seen: &mut [Seen]) {
-    struct Votes { seen: usize, last: f64, weight: [f64; UPRIGHT.len()] }
+    struct Votes { id: u16, seen: usize, last: f64, weight: [f64; UPRIGHT.len()] }
     let mut votes: Vec<Votes> = seen.iter().enumerate()
         .filter(|(_, s)| s.item.id != 0 && UPRIGHT.contains(&s.item.kind))
-        .map(|(seen, s)| Votes { seen, last: s.latest, weight: [0.; UPRIGHT.len()] })
+        .map(|(seen, s)| Votes { id: s.item.id, seen, last: s.latest, weight: [0.; UPRIGHT.len()] })
         .collect();
-    if votes.is_empty() { return; }
+    votes.sort_by_key(|v| v.id);
+    votes.dedup_by_key(|v| v.id);
     let from = stream.time(latest);
-    let mut count = |packets: &mut dyn Iterator<Item = usize>| {
+    let mut last = vec![];
+    let mut count = |packets: &mut dyn Iterator<Item = usize>, way: f64| {
         for v in &mut votes { v.last = seen[v.seen].latest; }
-        let mut slot = f64::NAN;
+        let mut slot = -1;
         for i in packets {
             let t = stream.time(i);
             if (t - from).abs() > VOTES { break; }
-            if (t * STEP.recip()).floor() == slot { continue; }
-            slot = (t * STEP.recip()).floor();
-            for it in stream.items(i) {
+            if slot_at(t) == slot { continue; }
+            slot = slot_at(t);
+            // Nobody left to vote for.
+            if votes.iter().all(|v| (t - v.last) * way > ID_GAP) { break; }
+            let items = stream.items(i);
+            last.resize(items.len(), usize::MAX);
+            for (it, last) in items.iter().zip(&mut last) {
                 let Some(class) = UPRIGHT.iter().position(|&k| k == it.kind) else { continue };
-                let Some(v) = votes.iter_mut().find(|v| seen[v.seen].item.id == it.id) else { continue };
+                // Mostly listed in the same order as before.
+                if votes.get(*last).is_none_or(|v| v.id != it.id) {
+                    let Ok(found) = votes.binary_search_by_key(&it.id, |v| v.id) else { continue };
+                    *last = found;
+                }
+                let v = &mut votes[*last];
                 if (t - v.last).abs() > ID_GAP { continue; }
                 v.last = t;
-                v.weight[class] += 1. / (5. + f64::from(it.x.hypot(it.y)));
+                v.weight[class] += 1. / (5. + f64::from((it.x * it.x + it.y * it.y).sqrt()));
             }
         }
     };
-    count(&mut (0..=latest).rev());
-    count(&mut (latest + 1..stream.len()));
+    count(&mut (0..=latest).rev(), -1.);
+    count(&mut (latest + 1..stream.len()), 1.);
     for v in votes {
         let (class, weight) = v.weight.into_iter().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         if weight > 0. { seen[v.seen].item.kind = UPRIGHT[class]; }
@@ -202,82 +304,65 @@ impl Held {
 fn find<P: Pose>(stream: &Lists<Landmark>, latest: usize, route: &[P], keep: fn(u8) -> bool) -> Vec<(Landmark, Option<PoseSample>)> {
     let time = stream.time(latest);
     let mut latest_items: Vec<Landmark> = stream.items(latest).iter().filter(|it| keep(it.kind)).copied().collect();
-    let ni = route.len() - 1;
     // For a moment a packet lists paint both where it was thought to be and
     // where it is, further on.
     let all = latest_items.clone();
-    latest_items.retain(|s| !all.iter().any(|o| o.x > s.x && same_paint(s, [s.x, s.y], o)));
+    latest_items.retain(|s| !is_marking(s.kind) || !all.iter().any(|o| o.x > s.x && same_paint(s, [s.x, s.y], o.kind, [o.x, o.y])));
     let Some(now) = pose_at(route, time) else { return latest_items.into_iter().map(|it| (it, None)).collect() };
-    let mut seen: Vec<Seen> = latest_items.into_iter().map(|it| Seen::new(it, (it, PoseSample { time, ..now }), true)).collect();
-    // The oldest pose index a report may come from: the last gap before
-    // the packet, or where the hold window ends.
-    let mut floor = ni;
-    while floor > 0 && !route[floor].gap() && route[floor].time() >= time - HOLD {
-        floor -= 1;
-    }
+    let mut found = Found::default();
+    for it in latest_items { found.push(Seen::new(it, (it, PoseSample { time, ..now }), true)); }
     // Anchor history samples to the recording clock. Counting back from
     // each new packet would periodically skip the same old sightings and
     // make a stationary object blink even as empty packets arrive.
-    let mut sampled = [f64::NEG_INFINITY; 256];
-    let mut reports = Vec::new();
-    let mut pairs = Vec::new();
-    let mut used_report = Vec::new();
-    let mut used_seen = Vec::new();
-    for i in (0..latest).rev() {
+    let mut sampled = [-1; 256];
+    let (mut reports, mut claims, mut objects) = (vec![], vec![], vec![]);
+    let mut k = route.len() - 1;
+    'history: for i in (0..latest).rev() {
         let t = stream.time(i);
         if t < time - HOLD {
             break;
         }
-        let slot = (t * STEP.recip()).floor();
+        let slot = slot_at(t);
         let mut items = stream.items(i).iter()
             .filter(|it| sampled[it.kind as usize] != slot && keep(it.kind))
             .peekable();
         if items.peek().is_none() {
             continue;
         }
-        let Some(from) = route_index(route, t).filter(|&k| k >= floor).and_then(|_| pose_at(route, t)) else { break };
+        // Back to the pose at the packet, but not across a gap.
+        while route[k].time() > t {
+            if k == 0 || route[k].gap() { break 'history; }
+            k -= 1;
+        }
+        let Some(from) = pose_after(route, k, t) else { break };
         let from = PoseSample { time: t, ..from };
         let r = relative(Some(&from), Some(&now));
-        // One packet lists each object once: match its reports one to one,
-        // nearest pairs first, so a row of cones never folds into one.
-        let angle = r.s.atan2(r.c);
         reports.clear();
-        reports.extend(items.map(|it| (project(it, &r, angle), MATCH + MATCH_PER_METRE * (it.x as f64).hypot(it.y as f64), *it)));
-        pairs.clear();
-        for (a, (p, tolerance, _)) in reports.iter().enumerate() {
-            // Take the whole newest observation of each class in this
-            // interval. A pole must not displace a row of cones.
-            sampled[p.kind as usize] = slot;
-            for (b, s) in seen.iter().enumerate() {
-                if let Some(d) = s.distance(p, *tolerance) {
-                    pairs.push((d, a, b));
-                }
-            }
+        reports.extend(items.map(|item| {
+            let (x, y) = (f64::from(item.x), f64::from(item.y));
+            let reach = (MATCH + MATCH_PER_METRE * (x * x + y * y).sqrt()).powi(2);
+            let [x, y] = place(item, &r);
+            Report { item, x, y, reach }
+        }));
+        // Take the whole newest observation of each class in this
+        // interval. A pole must not displace a row of cones.
+        for p in &reports { sampled[p.item.kind as usize] = slot; }
+        found.pair(&reports, &objects, &mut claims);
+        objects.clear();
+        objects.resize(reports.len(), NONE);
+        for (b, &(_, a)) in claims.iter().enumerate().filter(|(_, c)| c.1 != NONE) {
+            objects[a] = b;
+            found.follow(b, &reports[a], t);
         }
-        pairs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then((x.1, x.2).cmp(&(y.1, y.2))));
-        used_report.clear();
-        used_report.resize(reports.len(), false);
-        used_seen.clear();
-        used_seen.resize(seen.len(), false);
-        for &(_, a, b) in &pairs {
-            if !used_report[a] && !used_seen[b] {
-                used_report[a] = true;
-                used_seen[b] = true;
-                // Two consecutive packets can straddle an interval edge.
-                // Preserve the minimum time between confirming sightings.
-                let p = reports[a].0;
-                let s = &mut seen[b];
-                s.previous = [p.x, p.y];
-                s.confirmed |= s.latest - t >= STEP && (s.item.kind == p.kind || is_arrow(p.kind));
-            }
-        }
-        for (a, &(p, _, it)) in reports.iter().enumerate() {
-            let known = |s: &Seen| same_paint(&s.item, s.previous, &p);
-            if !used_report[a] && seen.len() < MAX_HELD && !seen.iter().any(known) {
-                seen.push(Seen::new(p, (it, from), false));
+        for (p, object) in reports.iter().zip(&mut objects).filter(|(_, b)| **b == NONE) {
+            let known = |s: &Seen| same_paint(&s.item, s.previous, p.item.kind, [p.x, p.y]);
+            if found.seen.len() < MAX_HELD && !(is_marking(p.item.kind) && found.seen.iter().any(known)) {
+                *object = found.seen.len();
+                found.push(Seen::new(project(p.item, &r, r.s.atan2(r.c)), (*p.item, from), false));
             }
         }
     }
+    let mut seen = found.seen;
     settle_classes(stream, latest, &mut seen);
     seen.into_iter().filter(|s| s.fresh || s.confirmed)
         .map(|s| (Landmark { kind: s.item.kind, ..s.report.0 }, (!s.fresh).then_some(s.report.1))).collect()
@@ -403,6 +488,47 @@ mod tests {
         }
         let now = pose_at(&route, 1.98);
         assert_eq!(held(&stream, &route, 1.98, now.as_ref(), |k| k == 34).len(), 10);
+    }
+
+    #[test]
+    fn pairs_as_if_every_distance_were_sorted() {
+        let mut seed = 1u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        let mut claims = vec![];
+        for _ in 0..500 {
+            // On a coarse grid, where many are equally far apart.
+            let mut some = |n: u32| -> Vec<Landmark> {
+                (0..random(n)).map(|_| {
+                    let (x, y) = (random(24) as f32, random(8) as f32);
+                    Landmark { kind: [34, 45, 41, 36, 49, 66][random(6) as usize], id: random(9) as u16, yaw: random(3) as f32, ..cone(x, y) }
+                }).collect()
+            };
+            let (objects, listed) = (some(30), some(20));
+            let reports: Vec<Report> = listed.iter().map(|item| Report { item, x: item.x, y: item.y, reach: 9. }).collect();
+            let mut found = Found::default();
+            for item in objects { found.push(Seen::new(item, (item, PoseSample { time: 1., ..Default::default() }), false)); }
+            for (b, p) in reports.iter().enumerate().filter(|&(b, _)| b % 3 == 0 && b < found.seen.len()).collect::<Vec<_>>() {
+                found.follow(b, p, 0.);
+            }
+            let mut pairs = vec![];
+            for (a, p) in reports.iter().enumerate() {
+                pairs.extend(found.seen.iter().enumerate().filter_map(|(b, s)| Some((s.apart(p)?, a, b))));
+            }
+            pairs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut nearest = vec![NONE; found.seen.len()];
+            for (_, a, b) in pairs {
+                if nearest[b] == NONE && !nearest.contains(&a) { nearest[b] = a; }
+            }
+            // Good and bad guesses alike.
+            let last: Vec<usize> = (0..found.seen.len()).rev().collect();
+            for last in [&[][..], &last] {
+                found.pair(&reports, last, &mut claims);
+                assert_eq!(claims.iter().map(|c| c.1).collect::<Vec<_>>(), nearest);
+            }
+        }
     }
 
     #[test]

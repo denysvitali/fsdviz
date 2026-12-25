@@ -7,6 +7,9 @@ use super::pose::{crosses_pose_gap, pose_at, relative, PoseSample, Relative, POS
 use super::route::{route_index, Pose};
 use crate::log::model::{Lists, Signal};
 
+/// How long a confirmed head stays without a report, seconds.
+const FORGET: f64 = 2.5;
+
 /// A placed head in the playhead car's frame (x forward, y left, metres).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MountedLight {
@@ -225,6 +228,14 @@ impl SignalMap {
                 self.undo(r);
             }
         }
+        // After a seek only the packets since the last break matter.
+        if count > self.cursor + 128 {
+            let start = Self::start(packets, count);
+            if start > self.cursor {
+                self.reset();
+                self.cursor = start;
+            }
+        }
         self.packet_count = packets.len();
         self.pose_count = path.len();
         while self.cursor < count {
@@ -232,6 +243,17 @@ impl SignalMap {
             self.cursor += 1;
         }
         self.lookup(packets, path, time, pose)
+    }
+
+    /// The first packet with a head since all earlier ones were forgotten,
+    /// for the packets before `end`.
+    fn start(packets: &Lists<Signal>, end: usize) -> usize {
+        let (mut start, mut seen) = (end, packets.time(end - 1));
+        for i in (0..end).rev() {
+            if seen - packets.time(i) >= FORGET { break; }
+            if !packets.items(i).is_empty() { (start, seen) = (i, packets.time(i)); }
+        }
+        start
     }
 
     fn step<P: Pose>(&mut self, packets: &Lists<Signal>, path: &[P]) {
@@ -269,7 +291,7 @@ impl SignalMap {
         let mounts = &self.mounts;
         self.active.retain(|&m| {
             let m = &mounts[m as usize];
-            stamp - m.time < if m.confirmed() { 2.5 } else { 0.5 }
+            stamp - m.time < if m.confirmed() { FORGET } else { 0.5 }
         });
         if self.origin.is_none() || self.active.is_empty() {
             self.origin = Some(at);
@@ -504,6 +526,28 @@ mod tests {
         fresh.place(&p, &path, 0.0, Some(&first));
         let other = packets(&[(0.0, vec![l(24.0)])]);
         assert_eq!(fresh.place(&other, &path, 0.0, Some(&first))[0].x, 24.0);
+    }
+
+    #[test]
+    fn a_seek_shows_what_playing_there_would() {
+        // A light every 30 m, out of view for the last 3 s before it.
+        let (mut path, mut list) = (vec![], vec![]);
+        for i in 0..900 {
+            let time = f64::from(i) * 0.02;
+            let x = 5. * time as f32;
+            pose(&mut path, time, x, 0.0, 0.0);
+            let ahead = 30. - x % 30.;
+            list.push((time, if ahead > 15. { vec![l(ahead + (i % 7) as f32 * 0.1)] } else { vec![] }));
+        }
+        let p = packets(&list);
+        let mut seek = SignalMap::new();
+        for time in [17.0, 14.9, 9.5, 14.0, 8.0, 3.0] {
+            let mut played = SignalMap::new();
+            for i in 0..(time * 50.) as i32 { at(&mut played, &p, &path, f64::from(i) * 0.02); }
+            let shown = at(&mut seek, &p, &path, time);
+            assert!(!shown.is_empty() && seek.frames.len() < 320, "{time}");
+            assert_eq!(shown, at(&mut played, &p, &path, time), "{time}");
+        }
     }
 
     #[test]
