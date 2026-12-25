@@ -86,6 +86,8 @@ pub struct Part {
     pub colour: Option<[u8; 3]>,
     pub design: mvt::overture::Design,
     pub chunk: u16,
+    /// Share of the ground around that buildings cover.
+    pub built: f32,
     /// Bounding box, local metres.
     pub min: [f32; 2],
     pub max: [f32; 2],
@@ -286,6 +288,7 @@ impl Plan {
                 colour: f.colour,
                 design: f.design,
                 chunk: chunk as u16,
+                built: 0.,
                 min,
                 max,
             };

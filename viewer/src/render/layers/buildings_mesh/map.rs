@@ -5,6 +5,7 @@ use super::detail::Builder;
 use super::roof::{self, End, Joint, Wing};
 use super::style::{Style, Top};
 use super::{area, bounds, open_roof, passage, segment_distance, snorm, ChunkMesh, Part, Plan, Vertex, CHUNK_VERTICES};
+use crate::render::layers::street_map::network;
 use crate::scenery::details::Class;
 use crate::scenery::mvt::overture::{Roof, Use};
 use glam::{Vec2, Vec3};
@@ -24,6 +25,8 @@ const BALCONIES: u32 = 11;
 const UNDER_GABLE: u32 = 1 << 30;
 const SHOP: u32 = 1 << 31;
 
+/// Of sidewalk along a street, which no balcony reaches over.
+const WALK: f32 = 2.;
 /// So many shops in a tile, and its shops are mapped.
 const MAPPED: usize = 12;
 
@@ -54,14 +57,29 @@ struct Built {
     ridge: Option<([Vec2; 2], f32, f32)>,
     /// Outer edges with shops below.
     shops: Vec<usize>,
-    /// Long edges have them, while there is room.
-    balconies: bool,
+    /// Outer edges with balconies, while there is room.
+    balconies: Vec<usize>,
 }
 
-impl Built {
-    fn balcony(&self, edge: usize, length: f32) -> bool {
-        self.balconies && (7.0..=46.0).contains(&length) && !self.shops.contains(&edge)
+/// A stretch of a street on the ground.
+struct Street {
+    ends: [Vec2; 2],
+    half: f32,
+    /// Taller houses on it have shops.
+    main: bool,
+}
+
+impl Street {
+    fn away(&self, p: Vec2) -> f32 {
+        segment_distance(p.into(), self.ends[0].into(), self.ends[1].into())
     }
+}
+
+/// Whether what stands `out` metres out from the wall p–q stays `walk` metres
+/// off every street.
+fn clear(p: Vec2, q: Vec2, out: f32, walk: f32, streets: &[Street]) -> bool {
+    let front = (q - p).normalize_or_zero().perp() * -out;
+    [0., 0.25, 0.5, 0.75, 1.].iter().all(|&t| streets.iter().all(|s| s.away(p.lerp(q, t) + front) > s.half + walk))
 }
 
 /// Like [`super::mesh_chunk`], for the 3D map. Far chunks go without `fine`
@@ -71,7 +89,7 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, fine: bool, earcut: &mu
     out.indices.clear();
     let cap = cap.min(CHUNK_VERTICES);
     let ids = plan.chunks.get(chunk).map_or(&[][..], |c| c.as_slice());
-    let streets = main_streets(plan, ids);
+    let streets = streets(plan, ids);
     let mut built = Vec::with_capacity(ids.len());
     let mut misses = 0;
     for &id in ids {
@@ -89,37 +107,39 @@ pub fn mesh_chunk(plan: &Plan, chunk: usize, cap: usize, fine: bool, earcut: &mu
         built.extend(b);
     }
     for b in built.iter().filter(|_| fine) {
-        extras(plan, b, cap, out);
+        extras(plan, b, &streets, cap, out);
     }
     misses == 0
 }
 
-/// The busier streets near the chunk, whose taller houses have shops.
-fn main_streets(plan: &Plan, ids: &[u32]) -> Vec<[Vec2; 2]> {
+/// The streets near the chunk.
+fn streets(plan: &Plan, ids: &[u32]) -> Vec<Street> {
     let boxes: Vec<[f32; 2]> = ids.iter().flat_map(|&i| [plan.parts[i as usize].min, plan.parts[i as usize].max]).collect();
     let (lo, hi) = bounds(&boxes);
     let (lo, hi) = (Vec2::from(lo) - 20., Vec2::from(hi) + 20.);
-    plan.roads.iter()
-        .filter(|r| matches!(r.class, Class::Tertiary | Class::Secondary | Class::Primary) && !r.structure && !r.link)
-        .flat_map(|r| r.line.windows(2).map(|w| [Vec2::from(w[0]), Vec2::from(w[1])]))
-        .filter(|[a, b]| a.min(*b).cmple(hi).all() && a.max(*b).cmpge(lo).all())
+    plan.roads.iter().filter(|r| !r.structure && r.class >= Class::Service)
+        .flat_map(|r| {
+            let main = matches!(r.class, Class::Tertiary | Class::Secondary | Class::Primary) && !r.link;
+            r.line.windows(2).map(move |w| Street { ends: [w[0].into(), w[1].into()], half: network::half(r), main })
+        })
+        .filter(|Street { ends: [a, b], .. }| a.min(*b).cmple(hi).all() && a.max(*b).cmpge(lo).all())
         .collect()
 }
 
 /// A wall faces a street within 16 m of its middle.
-fn faces_street(a: Vec2, b: Vec2, streets: &[[Vec2; 2]]) -> bool {
+fn faces_street(a: Vec2, b: Vec2, streets: &[Street]) -> bool {
     let mid = (a + b) * 0.5;
     // Halfway out along the normal: walls round the back stay farther away.
     let front = mid - (b - a).normalize_or_zero().perp() * 6.;
-    streets.iter().any(|s| {
-        let d = segment_distance(front.into(), s[0].into(), s[1].into());
-        d < 10. && d < segment_distance(mid.into(), s[0].into(), s[1].into())
+    streets.iter().filter(|s| s.main).any(|s| {
+        let d = s.away(front);
+        d < 10. && d < s.away(mid)
     })
 }
 
 /// The outer edges with shops: the one nearest to each mapped shop, and on a
 /// main street those of taller buildings, unless shops are mapped but none near.
-fn shops(plan: &Plan, part: &Part, ring: &[[f32; 2]], b: &Built, streets: &[[Vec2; 2]]) -> Vec<usize> {
+fn shops(plan: &Plan, part: &Part, ring: &[[f32; 2]], b: &Built, streets: &[Street]) -> Vec<usize> {
     let n = ring.len();
     let edge = |i: usize| (Vec2::from(ring[i]), Vec2::from(ring[(i + 1) % n]));
     let within = |reach: f32| plan.shops.iter().filter(move |s| (0..2).all(|k| (part.min[k] - reach..part.max[k] + reach).contains(&s[k])));
@@ -138,7 +158,7 @@ fn shops(plan: &Plan, part: &Part, ring: &[[f32; 2]], b: &Built, streets: &[[Vec
     out
 }
 
-fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Option<Built> {
+fn building(plan: &Plan, id: u32, streets: &[Street], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Option<Built> {
     let part = &plan.parts[id as usize];
     if part.canopy() {
         let [r, g, b] = part.design.roof_colour.unwrap_or(FLAT);
@@ -148,7 +168,7 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     let rings: Vec<&[[f32; 2]]> = plan.rings[part.rings.clone()].iter().map(|r| &plan.points[r.clone()]).collect();
     let net = rings.iter().map(|r| area(r)).sum::<f64>() as f32;
     let style = Style::of(part, net, plan.palette);
-    let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new(), balconies: false };
+    let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new(), balconies: Vec::new() };
     let covering = covering(part, &rings, &style, net, fine);
     let rise = match &covering {
         Covering::Wings(_, rise) | Covering::Slopes(_, _, rise) => *rise,
@@ -163,8 +183,13 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     }
     let pitch = b.eaves / f32::from(b.floors);
     // Far walls keep the shade of balconies they go without.
-    b.balconies = part.min_height == 0. && style.usage == Use::Apartments && (2..=12).contains(&b.floors)
-        && (2.45..4.6).contains(&pitch) && style.roll(2) < 0.7;
+    if part.min_height == 0. && style.usage == Use::Apartments && (2..=12).contains(&b.floors) && (2.45..4.6).contains(&pitch) && style.roll(2) < 0.7 {
+        let n = rings[0].len();
+        b.balconies = (0..n).filter(|i| !b.shops.contains(i)).filter(|&i| {
+            let (p, q) = (Vec2::from(rings[0][i]), Vec2::from(rings[0][(i + 1) % n]));
+            (7.0..=46.0).contains(&p.distance(q)) && clear(p, q, 1.1, WALK, streets)
+        }).collect();
+    }
     let start = (out.vertices.len(), out.indices.len());
     walls(part, &rings, &b, wings, out);
     passage::open(plan, id, start, out);
@@ -278,7 +303,7 @@ fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mu
             }
             let shop = r == 0 && b.shops.contains(&i);
             let flags = if shop { SHOP } else { 0 } | if under_gable(p, q, wings) { UNDER_GABLE } else { 0 };
-            let kind = if r == 0 && b.balcony(i, len) { BALCONIES } else { kind };
+            let kind = if r == 0 && b.balconies.contains(&i) { BALCONIES } else { kind };
             let id = b.id | (kind << 20) | (u32::from(b.floors.min(63)) << 24);
             let u = if lo == 0. && r == 0 && Some(i) == entrance { -127 } else { 127 };
             let mut normal = snorm([(q.y - p.y) / len, (p.x - q.x) / len, 0.]);
@@ -462,7 +487,7 @@ pub fn cap<R: AsRef<[[f32; 2]]>>(m: &mut Builder, rings: &[R], height: f32, kind
     }
 }
 
-fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
+fn extras(plan: &Plan, b: &Built, streets: &[Street], cap: usize, out: &mut ChunkMesh) {
     let part = &plan.parts[b.id as usize];
     let ring = &plan.points[plan.rings[part.rings.start].clone()];
     let mut m = Builder { out, id: b.id };
@@ -470,7 +495,7 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
     let edge = |i: usize| (Vec2::from(ring[i]).extend(0.), (Vec2::from(ring[(i + 1) % ring.len()]) - Vec2::from(ring[i])).extend(0.));
     for &i in &b.shops {
         let (a, u) = edge(i);
-        shopfront(&mut m, a, u, b, i as u32, cap);
+        shopfront(&mut m, a, u, b, (i as u32, clear(a.truncate(), (a + u).truncate(), 1.5, 0.3, streets)), cap);
     }
     if let Some((ridge, half, rise)) = b.ridge {
         if b.eaves > 4. && b.style.roll(0) < 0.8 && room(&m, 20) {
@@ -480,9 +505,9 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
         units(&mut m, plan, part, b, cap);
     }
     let floors = u32::from(b.floors);
-    for i in 0..ring.len() {
+    for &i in &b.balconies {
         let (a, u) = edge(i);
-        if b.balcony(i, u.length()) && room(&m, 36 * (floors as usize - 1)) {
+        if room(&m, 36 * (floors as usize - 1)) {
             m.balconies(a, u, floors, b.eaves / floors as f32);
         }
     }
@@ -491,7 +516,7 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
 /// Awnings over some of the shops, and the light their windows throw on the
 /// pavement at night. A shop is two bays wide and every third an entrance
 /// (`street_shop` in buildings_map.wgsl).
-fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built, wall: u32, cap: usize) {
+fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built, (wall, awnings): (u32, bool), cap: usize) {
     const AWNINGS: [[u8; 4]; 6] = [[84, 88, 88, 255], [128, 58, 50, 255], [62, 84, 70, 255], [198, 188, 166, 255], [66, 76, 96, 255], [172, 148, 112, 255]];
     let length = u.length();
     let along = u / length;
@@ -501,7 +526,7 @@ fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built, wall: u32, cap: usize
     let width = 2. * length / bays;
     for unit in (0..(bays / 2.).ceil() as u32).filter(|unit| unit % 3 != 2) {
         let roll = |k: u32| b.style.roll(64 + 7 * wall + 3 * unit + k);
-        if roll(0) > 0.35 || m.out.vertices.len() + 12 > cap { continue; }
+        if !awnings || roll(0) > 0.35 || m.out.vertices.len() + 12 > cap { continue; }
         let from = unit as f32 * width;
         let [p, q] = [from + 0.3, (from + width).min(length) - 0.3].map(|d| a + along * d);
         let colour = AWNINGS[(roll(2) * AWNINGS.len() as f32) as usize % AWNINGS.len()];
@@ -707,6 +732,23 @@ mod tests {
             seen += walls;
         }
         assert!((8..160).contains(&seen));
+    }
+
+    #[test]
+    fn balconies_never_reach_over_a_street_or_its_sidewalk() {
+        // Two storeys of rails on the south side, by the street's distance.
+        let south = |street: f32| (0..20).any(|east| {
+            let mut plan = plan_of(&[[0., 0.], [20., 0.], [20., 5.], [0., 5.]], 12.);
+            plan.parts[0].design.usage = Use::Apartments;
+            plan.parts[0].design.roof = Roof::Flat;
+            (plan.parts[0].min[0], plan.parts[0].max[0]) = (8. * east as f32, 8. * east as f32 + 20.);
+            plan.roads.push(crate::scenery::details::Road {
+                line: vec![[-200., street], [400., street]], class: Class::Residential, width: 6., oneway: false,
+                link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
+            });
+            mesh(&plan, CHUNK_VERTICES).0.vertices.iter().any(|v| v.wall[1] == 80 && v.position[1] < -0.5)
+        });
+        assert!(!south(-5.) && south(-9.));
     }
 
     #[test]

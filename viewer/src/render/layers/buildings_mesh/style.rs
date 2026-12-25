@@ -6,8 +6,14 @@ use super::roof::End;
 use super::Part;
 use crate::scenery::mvt::overture::{Roof, Use};
 
-const OFFICE: &[Colour] = &[[204, 204, 199], [182, 187, 191], [218, 211, 199], [170, 122, 100], [224, 222, 216], [160, 166, 170]];
-const WORKS: &[Colour] = &[[190, 196, 199], [166, 175, 181], [212, 209, 200], [168, 112, 90], [200, 204, 204], [178, 178, 170]];
+const OFFICE: &[Colour] = &[
+    [206, 205, 200], [186, 189, 191], [216, 211, 202], [158, 160, 160], [224, 222, 217], [174, 170, 162], [148, 151, 154], [196, 188, 174],
+];
+const WORKS: &[Colour] = &[
+    [190, 196, 199], [170, 177, 181], [210, 208, 201], [200, 203, 203], [178, 178, 172], [150, 158, 164], [196, 190, 178], [132, 138, 142],
+];
+/// Share of the ground that buildings cover in a village or a suburb at most.
+const LOOSE: f32 = 0.2;
 /// Weathered boards, some over a plastered ground floor.
 const TIMBER: &[Colour] = &[[122, 98, 76], [104, 84, 68], [138, 112, 86], [150, 138, 122], [196, 186, 168]];
 /// Gravel, membrane and a planted roof.
@@ -68,8 +74,12 @@ impl Style {
         let height = part.height;
         let usage = match design.usage {
             Use::Unknown if area < 260. && height < 12. => Use::House,
+            // In the open a farm or two homes under one roof, not flats.
+            Use::Unknown if area < 600. && height < 11. && part.built < LOOSE => Use::House,
             Use::Unknown if height >= 8.5 && area < 1500. => Use::Apartments,
             Use::Unknown if area >= 1500. || (area >= 600. && height < 8.5) => Use::Commercial,
+            // Works of several storeys are offices and workshops.
+            Use::Industrial if height > 9.5 && (design.floors > 2 || roll(6) < 0.8) => Use::Commercial,
             // A village shop, a town hall or a school looks like the houses
             // around it. Only big ones look like offices.
             Use::Commercial if area < 700. && height < 20. => Use::Unknown,
@@ -99,7 +109,9 @@ impl Style {
     /// Storeys below eaves `walls` metres up. Mapped counts can include the attic.
     pub fn floors(&self, part: &Part, walls: f32) -> u8 {
         let storey = if self.usage == Use::Commercial { 3.6 } else { 2.95 };
-        let fitted = (walls / storey).round().clamp(1., 60.) as u8;
+        // Below a flat roof there are a parapet and the slab.
+        let top = if self.top == Top::Flat && self.usage != Use::Commercial { 0.9 } else { 0. };
+        let fitted = ((walls - top) / storey).round().clamp(1., 60.) as u8;
         match part.design.floors {
             0 => fitted,
             n => n.min((walls / 2.45) as u8).clamp(1, 60),
@@ -124,6 +136,8 @@ fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32, hips: f32) ->
         // From five storeys most are flat, from seven nearly all.
         Use::Apartments | Use::Unknown if usage == Use::Apartments || height > 12. => (0.7 - 0.045 * (height - 9.)).clamp(0.1, if area < 700. { 0.7 } else { 0.5 }),
         Use::Barn => 0.95,
+        // Village houses hardly ever have a flat one.
+        _ if part.built < LOOSE => 0.96,
         _ => if area < 320. { 0.9 } else { 0.7 },
     };
     if roll >= pitched {
@@ -143,7 +157,7 @@ mod tests {
 
     fn part(height: f32, at: f32) -> Part {
         Part {
-            rings: 0..1, height, min_height: 0., colour: None, design: Default::default(), chunk: 0,
+            rings: 0..1, height, min_height: 0., colour: None, design: Default::default(), chunk: 0, built: 0.,
             min: [at, 0.], max: [at + 10., 10.],
         }
     }
@@ -164,6 +178,20 @@ mod tests {
         let flat = |height: f32, area: f32| (0..400).filter(|&i| Style::of(&part(height, 13. * i as f32), area, &PALETTE).top == Top::Flat).count();
         assert!(flat(24., 320.) > 340 && flat(7., 120.) < 80);
         assert!((160..280).contains(&flat(14., 320.)));
+    }
+
+    #[test]
+    fn a_big_house_in_the_open_is_no_block_of_flats_and_tall_works_have_offices() {
+        let of = |usage: Use, area: f32, height: f32, built: f32| {
+            let mut p = part(height, 0.);
+            (p.design.usage, p.built) = (usage, built);
+            Style::of(&p, area, &PALETTE).usage
+        };
+        assert_eq!([of(Use::Unknown, 360., 9., 0.1), of(Use::Unknown, 360., 9., 0.4), of(Use::Unknown, 360., 15., 0.1)], [Use::House, Use::Apartments, Use::Apartments]);
+        assert_eq!(of(Use::Industrial, 2000., 7., 0.3), Use::Industrial);
+        let mut works = part(18., 0.);
+        (works.design.usage, works.design.floors) = (Use::Industrial, 5);
+        assert_eq!(Style::of(&works, 2000., &PALETTE).usage, Use::Commercial);
     }
 
     #[test]

@@ -112,8 +112,11 @@ fn map_industrial(input: BuildingOut, wall: vec3f, x: f32, h: f32, aa: vec2f, bl
     let glass = map_glass(input, h / size.y, hash2(bay, 0.0, seed));
     let high = span(h, size.y - 1.75, size.y - 0.8, aa.y) * span(at, 0.35, pitch - 0.35, aa.x);
     colour = mix(colour, glass, high * select(0.0, 1.0, size.y > 4.0) * near);
+    // Offices behind parts of the front.
+    let low = span(h, 1.0, 2.3, aa.y) * span(at, 0.5, pitch - 0.5, aa.x) * step(hash2(floor(bay * 0.34), 3.0, seed), 0.6);
+    colour = mix(colour, glass, low * near);
     // Loading doors in some of the bays.
-    if (size.y > 4.4 && hash2(bay, 9.0, seed) < 0.3) {
+    if (size.y > 4.4 && hash2(bay, 9.0, seed) < 0.22) {
         let slats = 1.0 - 0.10 * step(0.5, fract(h / 0.45)) * (1.0 - smoothstep(0.1, 0.25, blur.y));
         colour = mix(colour, vec3f(0.36, 0.39, 0.41) * slats, boxed(vec2f(at, h), vec2f(pitch * 0.5 - 1.7, 0.0), vec2f(pitch * 0.5 + 1.7, 3.4), aa) * near);
     }
@@ -423,7 +426,10 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let classic = !business && kind != 4u && fract(style * 5.7) < 0.62;
 
     // Uneven plaster, dirt washed down it and splashed up from the street.
-    let patches = cloud_noise(vec2f(x * 0.45 + seed * 40.0, h * 0.30)) - 0.5;
+    // From afar only the windows show.
+    let fine = max(blur.x, blur.y) < 0.5;
+    var patches = 0.0;
+    if (fine) { patches = (cloud_noise(vec2f(x * 0.45 + seed * 40.0, h * 0.30)) - 0.5) * (1.0 - smoothstep(0.30, 0.50, max(blur.x, blur.y))); }
     var runs = 0.0;
     if (blur.x < 0.20) { runs = (cloud_noise(vec2f(x * 4.3 + seed * 70.0, h * 0.22)) - 0.5) * (1.0 - smoothstep(0.06, 0.20, blur.x)); }
     var wall = natural(input.colour) * (1.0 + 0.14 * patches + 0.12 * runs);
@@ -444,7 +450,7 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let level = min(floor(h / storey), floors - 1.0);
     let y = h - level * storey;
     let lines = 1.0 - smoothstep(0.08, 0.35, blur.y);
-    if (classic && floors >= 3.0) {
+    if (fine && classic && floors >= 3.0) {
         // A course over the ground floor or every floor, and a cornice.
         let every = fract(style * 3.9) < 0.35;
         let below = level < 0.5 || (every && level + 1.5 < floors);
@@ -472,7 +478,9 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
         return street_shop(input, wall, x, storey, aa, blur, s, seed) * open;
     }
 
-    let spacing = select(select(3.0 + style, 2.6 + 0.7 * style, classic), 1.9, business);
+    // Offices have bands of windows, or single wide ones.
+    let band = fract(style * 9.1) < 0.55;
+    let spacing = select(select(3.0 + style, 2.6 + 0.7 * style, classic), select(2.7, 1.9, band), business);
     let count = max(1.0, round(size.x / spacing));
     let pitch = size.x / count;
     let bay = vec2f(min(floor(x / pitch), count - 1.0), level);
@@ -509,7 +517,7 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
 
     // The bands of an office, and doors. From afar the wall, the dark panes
     // and what they mirror, by area.
-    let half_width = select(select(0.27 * pitch, 0.44 * pitch, business), 0.62, door);
+    let half_width = select(select(0.27 * pitch, select(0.34, 0.47, band) * pitch, business), 0.62, door);
     let foot = select(0.28 * storey, 0.07, door);
     let head = select(min(0.82 * storey, 2.5), 2.25, door);
     let depth = select(0.13, 0.24, door);
@@ -526,7 +534,10 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let glazed = opening * boxed(at, lo, hi, aa);
     // The sky costs as much as the rest of the wall, and most of it is plaster.
     var mirror = vec4f(0.0);
-    if (glazed > 0.0 || seen < 1.0) {
+    if (seen <= 0.0) {
+        // Low sky and the houses opposite, on average.
+        mirror = vec4f(0.35 * (frame.sky.rgb + frame.ground.rgb), 0.3);
+    } else if (glazed > 0.0 || seen < 1.0) {
         mirror = mirrored(s, above, (vec2f(pick, hash2(bay.x, bay.y, seed + 0.71)) - 0.5) * 0.05 * seen);
     }
     let far_light = mirror.rgb * mirror.a * cover + WARM * 0.09 * cover * dark;

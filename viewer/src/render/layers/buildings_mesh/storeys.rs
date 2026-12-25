@@ -22,12 +22,14 @@ const BLOCK: [f32; 2] = [150., 300.];
 const FREAK: f32 = 2.;
 /// Smaller than the first it is a garage or a shed wherever it stands, from
 /// the second a house. Square metres.
-const SHED: [f32; 2] = [45., 75.];
+const SHED: [f32; 2] = [35., 60.];
 /// A model reads heights off aerial photos too low, by how much depends on
 /// the region. A tile's buildings with a storey count as well tell. Before
 /// them the region's own counts, as much as so many of them, and never more
 /// than the last.
 const SHORT: (f32, f32) = (3., 1.8);
+/// How much of a height is the building's own modelled one, in logarithms.
+const OWN: f32 = 0.8;
 const LIKELY: std::ops::RangeInclusive<f32> = 2.4..=80.;
 
 fn between(area: f32, [from, to]: [f32; 2]) -> f32 {
@@ -81,6 +83,13 @@ impl Field {
         at(1) * self.side + at(0)
     }
 
+    /// Share of the ground that buildings cover in the 3 by 3 cells around.
+    fn built(&self, ground: &[f32], cell: usize) -> f32 {
+        let (x, y) = (cell % self.side, cell / self.side);
+        let near = |v: usize| v.saturating_sub(1)..=(v + 1).min(self.side - 1);
+        near(y).flat_map(|y| near(x).map(move |x| y * self.side + x)).map(|i| ground[i]).sum::<f32>() / (9. * BUCKET * BUCKET)
+    }
+
     fn blur(&mut self) {
         let steps = (2.5 * REACH / BUCKET) as usize;
         let weights: Vec<f32> = (0..=steps).map(|i| (-0.5 * (i as f32 * BUCKET / REACH).powi(2)).exp()).collect();
@@ -101,14 +110,16 @@ impl Field {
 
 /// Fills in the heights of `parts` that nobody mapped or counted. `areas`:
 /// their footprints without courtyards. `region`: how far short modelled
-/// heights fall there.
+/// heights fall there. Notes how built up it is around each, too.
 pub fn guess(parts: &mut [Part], areas: &[f32], region: f32) {
     let unknown = |p: &Part| p.design.height != Height::Mapped && p.design.usage != Use::Canopy && p.min_height == 0.;
-    if !parts.iter().any(unknown) { return; }
+    if parts.is_empty() { return; }
     let short = short(parts, region);
     let (lo, hi) = bounds(&parts.iter().flat_map(|p| [p.min, p.max]).collect::<Vec<_>>());
     let side = (((hi[0] - lo[0]).max(hi[1] - lo[1]) / BUCKET) as usize + 1).min(256);
     let mut field = Field { from: lo, side, cells: vec![[0.; 4]; side * side] };
+    let mut ground = vec![0.; side * side];
+    for (p, &area) in parts.iter().zip(areas) { ground[field.cell(p)] += area; }
     // By cell: what one says, its weight and how much of a block it is.
     let mut said: Vec<(usize, f32, f32, f32)> = vec![];
     for (p, &area) in parts.iter().zip(areas) {
@@ -135,12 +146,15 @@ pub fn guess(parts: &mut [Part], areas: &[f32], region: f32) {
     let town = field.cells.iter().fold([0.; 4], |a, c| std::array::from_fn(|k| a[k] + c[k]));
     field.blur();
     for (p, &area) in parts.iter_mut().zip(areas) {
+        p.built = field.built(&ground, field.cell(p));
         if !unknown(p) { continue; }
         let ([says, n], [all, of]) = (heard(&field.cells[field.cell(p)], area), heard(&town, area));
         let around = (TOWN * all / (TYPICAL + of) + says) / (TOWN + n) * grown(area, p.design.usage);
         // No two houses in a street are quite alike.
         let own = 0.94 + 0.12 * draw(seed(p), 0);
-        p.height = (typical(area, p.design.usage) * around.exp() * own).max(p.design.model * short).clamp(*LIKELY.start(), *LIKELY.end());
+        let guess = typical(area, p.design.usage) * around.exp() * own;
+        // Its own reading tells more than all of these.
+        p.height = if p.design.model > 0. { (p.design.model * short).powf(OWN) * guess.powf(1. - OWN) } else { guess }.clamp(*LIKELY.start(), *LIKELY.end());
     }
 }
 
@@ -152,7 +166,7 @@ mod tests {
     /// A building in the middle of plot `at`, 30 m apart.
     fn part(at: [i32; 2], height: f32, design: Design) -> Part {
         let min = at.map(|v| v as f32 * 30.);
-        Part { rings: 0..1, height, min_height: 0., colour: None, design, chunk: 0, min, max: min.map(|v| v + 15.) }
+        Part { rings: 0..1, height, min_height: 0., colour: None, design, chunk: 0, built: 0., min, max: min.map(|v| v + 15.) }
     }
 
     const BLANK: Design = Design { usage: Use::Unknown, roof: crate::scenery::mvt::overture::Roof::Unknown, across: false, rise: 0., roof_colour: None, floors: 0, height: Height::Missing, model: 0. };
