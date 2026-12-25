@@ -198,7 +198,7 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         colour = mix(vec3f(0.30, 0.31, 0.33), vec3f(0.55, 0.57, 0.60), beam);
         if (REPLAY) {
             // Dull zinc, dirtier in the valley between the waves.
-            colour = mix(vec3f(0.24, 0.25, 0.26), vec3f(0.36, 0.37, 0.38), beam) * (1.0 - 0.25 * beam * cos((y - foot) * 39.0));
+            colour = mix(vec3f(0.14, 0.145, 0.15), vec3f(0.19, 0.195, 0.20), beam) * (1.0 - 0.35 * beam * cos((y - foot) * 39.0));
         }
         bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - foot) * 39.0), 0.0));
         if (in.look.x == MEDIAN) {
@@ -224,11 +224,13 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         }
     }
     if (REPLAY) {
-        // Metal shows the sky and a soft streak of sun.
+        // Metal shows the sky and a soft streak of sun, weathered zinc little of
+        // either: from above, bright waves would read as painted lines.
+        let polish = select(1.0, 0.35, in.look.x == GUARD_RAIL || in.look.x == MEDIAN);
         let eye = normalize(frame.camera.xyz - in.world);
-        let shine = schlick(dot(bent, eye)) * 0.5 + 0.12;
+        let shine = (schlick(dot(bent, eye)) * 0.5 + 0.12) * polish;
         let half_way = normalize(eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
-        let glint = pow(saturate(dot(bent, half_way)), 24.0) * 0.5;
+        let glint = pow(saturate(dot(bent, half_way)), 24.0) * 0.5 * polish;
         let metal = env_lit(colour, bent, in.world) + shine * sky_reflection(reflect(-eye, bent), 0.6) * frame.sky.w
             + glint * shine * frame.sun.rgb / PI;
         return vec4f(env_out(metal, in.world).rgb, alpha);

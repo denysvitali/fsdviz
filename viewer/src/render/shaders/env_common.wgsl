@@ -66,25 +66,42 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
         let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
         return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
     }
-    return clamp(0.90 * stones + 0.60 * coarse, -0.28, 0.34);
+    return clamp(2.1 * stones + 1.2 * coarse, -0.50, 0.70);
 }
 
-// A carriageway's tone, about 1 on average: broad fading and wear, and the
-// odd crack sealed with bitumen. `d` as above.
+// A jagged line about 0: random heights every unit, straight in between.
+fn jagged(x: f32, seed: f32) -> f32 {
+    let i = floor(x);
+    return mix(cloud_hash(vec2f(i, seed)), cloud_hash(vec2f(i + 1.0, seed)), x - i) - 0.5;
+}
+
+// How dark a crack is at `off` from its middle, `wide` to either side. One
+// thinner than a pixel is fainter instead.
+fn crack(off: f32, wide: f32, foot: f32) -> f32 {
+    return (1.0 - smoothstep(wide, wide + 0.004 + foot, abs(off))) * min(1.0, 2.0 * wide / (foot + 0.001));
+}
+
+// A carriageway's tone, about 1 on average: broad fading and wear, and here
+// and there a crack. It breaks off at angles, opens and closes, and forks.
+// `d` as above.
 fn asphalt_tone(xy: vec2f, d: vec4f) -> f32 {
     let foot = max(length(d.xy), length(d.zw));
     let tone = 1.0 + dot(noise_octaves(xy * vec2f(0.083, 0.071)) - 0.5, vec2f(0.20, 0.16));
     let cell = floor(xy / 8.0);
     let seed = cloud_hash(cell);
-    if (seed > 0.2 || foot > 0.2) { return tone; }
-    let angle = seed * 5.0 * PI;
+    if (seed > 0.06 || foot > 0.1) { return tone; }
+    let angle = seed * 17.0 * PI;
     let q = xy - (cell + 0.5) * 8.0;
     let along = q.x * cos(angle) + q.y * sin(angle);
     let across = q.y * cos(angle) - q.x * sin(angle);
-    let bend = 0.9 * (cloud_noise(vec2f(along * 0.8, seed * 700.0)) - 0.5) + 0.12 * (cloud_noise(vec2f(along * 5.0, seed * 900.0)) - 0.5);
-    let half = 0.022 * (1.0 - smoothstep(1.6, 3.1, abs(along)));
-    let seal = (1.0 - smoothstep(half, half + 0.006 + foot, abs(across - bend))) * min(1.0, 2.0 * half / (foot + 0.001));
-    return tone * (1.0 - 0.36 * seal * (1.0 - smoothstep(0.08, 0.2, foot)));
+    let bend = 0.9 * jagged(along * 0.9, seed * 700.0) + 0.16 * jagged(along * 5.0, seed * 900.0) + 0.04 * jagged(along * 19.0, seed * 500.0);
+    let open = max(0.0, 0.55 + 1.3 * jagged(along * 1.7, seed * 300.0)) * (1.0 - smoothstep(1.2, 3.1, abs(along)));
+    // The fork leaves it at an angle and soon closes.
+    let on = along - 4.0 * (seed * 16.0 - 0.5);
+    let fork = 0.7 * on + 0.22 * jagged(along * 4.0, seed * 400.0) * min(1.0, on * 3.0);
+    let twig = select(0.0, open * (1.0 - smoothstep(0.3, 1.7, on)), on > 0.0);
+    let dark = max(crack(across - bend, 0.011 * open, foot), 0.8 * crack(across - bend - fork, 0.008 * twig, foot));
+    return tone * (1.0 - 0.45 * dark * (1.0 - smoothstep(0.04, 0.1, foot)));
 }
 
 // `env_lit` for recorded asphalt. Seen along the road its stones line up into
