@@ -106,6 +106,13 @@ pub fn copy_image(queue: &wgpu::Queue, source: wgpu::ExternalImageSource, textur
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(module = "/src/render/gl_compile.js")]
+extern "C" {
+    #[wasm_bindgen(js_name = compileTogether)]
+    fn compile_together(gl: &web_sys::WebGl2RenderingContext);
+}
+
 impl Gpu {
     #[cfg(target_arch = "wasm32")]
     pub async fn new(canvas: &HtmlCanvasElement) -> Result<Gpu, String> {
@@ -171,6 +178,7 @@ impl Gpu {
         gpu.device.on_uncaptured_error(Arc::new(|e: wgpu::Error| super::warn(format!("wgpu error: {e}"))));
         // wgpu doesn't report a lost WebGL context.
         gpu.gl = canvas.get_context("webgl2").ok().flatten().and_then(|c| c.dyn_into().ok());
+        if let Some(gl) = &gpu.gl { compile_together(gl); }
         Ok(gpu)
     }
 
