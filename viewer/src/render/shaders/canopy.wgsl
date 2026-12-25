@@ -1,5 +1,6 @@
-// Crowns of leaf cards (render/layers/canopy.rs). Quad 0 is the trunk,
-// quad 1 the shaded inside, the rest are cards spread over the crown by a
+// Crowns of leaf cards (render/layers/canopy.rs). Quad 0 is the trunk, on the
+// web without its branches, which are BOUGHS. Quad 1 is the shaded inside, the
+// rest are cards spread over the crown by a
 // low-discrepancy sequence: any prefix of it covers the crown evenly.
 // The car's own pane draws `canopy_vertex`, the web `tree_vertex`.
 @group(1) @binding(8) var leaf_map: texture_2d<f32>;
@@ -233,6 +234,7 @@ fn broadleaf(seed: f32, brown: vec3f) -> Habit {
 }
 
 const CLUMPS = 8u;
+const BOUGHS = 63u; // canopy.rs has the same
 
 // A direction of a low-discrepancy sequence over the sphere.
 fn scattered(k: f32, seed: f32) -> vec3f {
@@ -241,6 +243,11 @@ fn scattered(k: f32, seed: f32) -> vec3f {
     let flat = sqrt(max(1.0 - y * y, 0.0));
     return vec3f(cos(turn) * flat, y, sin(turn) * flat);
 }
+
+// The smallest quad around the opaque texels of the spray (leaves.rs tests
+// it), in half cards from its middle. Six tenths of the whole square: the
+// rest would only run the shader to discard.
+const SPRAY = array<vec2f, 4>(vec2f(-0.592, 1.195), vec2f(-0.888, -0.514), vec2f(0.413, -0.858), vec2f(1.083, 0.354));
 
 // Leaf masses on main branches, each its own dome with a dark underside,
 // in place of one shell.
@@ -258,19 +265,28 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
     let toward = select(normalize(frame.camera.xyz - centre), frame.to_sun.xyz, toward_sun);
     let right = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
     let up = cross(toward, right);
+    var spray = SPRAY;
+    let tight = spray[i & 3u];
 
     var out: Corner;
-    out.uv = corner;
+    out.uv = tight;
     out.spot = centre;
     out.quad = min(f32(quad), 2.0);
     out.radius = size.x;
     out.height = height;
     out.fork = height * max(kind.base, 0.0) * 0.86;
-    if (quad == 0u) {
-        // Wide enough for the branches, which fs_canopy cuts out.
+    if (quad == 0u || quad == BOUGHS) {
+        out.quad = 0.0;
         let top = select(height * (max(kind.base, 0.0) + 0.55 * (1.0 - kind.base)), 0.0, species == BUSH || species == THICKET);
-        let width = select(0.62 * size.x, trunk_width(height), toward_sun || species == CONIFER || species == CYPRESS);
-        out.uv = vec2f(corner.x * width, select(-0.05, top, corner.y > 0.0));
+        // fs_canopy cuts the stem and the branches out of these. Below the
+        // first fork a narrow quad will do: they are mostly air, and in a
+        // wood nothing else runs for as many pixels.
+        let bare = toward_sun || species == CONIFER || species == CYPRESS || top <= 0.0;
+        let fork = select(0.92 * out.fork, top, bare);
+        let stem = max(1.7 * trunk_width(height), 0.0025 * distance(frame.camera.xyz, foot));
+        let width = select(select(stem, trunk_width(height), toward_sun), select(0.62 * size.x, 0.0, bare), quad == BOUGHS);
+        let ends = select(vec2f(-0.05, fork), vec2f(fork, top), quad == BOUGHS);
+        out.uv = vec2f(corner.x * width, select(ends.x, ends.y, corner.y > 0.0));
         out.world = foot + right * out.uv.x + vec3f(0.0, out.uv.y, 0.0);
         out.normal = right;
         out.tint = kind.bark * (0.85 + 0.3 * fract(seed * 9.1));
@@ -281,14 +297,17 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
     } else if (quad == 1u) {
         // The crown's outline from this height of view, behind the cards.
         let reach = length(vec2f(half_height * up.y, size.x * length(up.xz))) * select(0.84, 0.66, species == CONIFER);
-        var across = size.x * select(0.80, 0.92, species == CYPRESS) * (1.0 - 0.8 * kind.taper * corner.y);
+        // A conifer's is a cone, which the quad around a spray doesn't fit.
+        let at = select(tight, corner, species == CONIFER);
+        var across = size.x * select(0.80, 0.92, species == CYPRESS) * (1.0 - 0.8 * kind.taper * at.y);
         if (species == CONIFER) {
             across *= select(1.0, 0.10, corner.y > 0.0);
         }
-        out.world = centre - toward * (0.12 * size.x) + right * (corner.x * across) + up * (corner.y * reach);
-        out.normal = normalize(right * corner.x * 0.6 + up * corner.y * 0.6 + toward * 0.6);
+        out.uv = at;
+        out.world = centre - toward * (0.12 * size.x) + right * (at.x * across) + up * (at.y * reach);
+        out.normal = normalize(right * at.x * 0.6 + up * at.y * 0.6 + toward * 0.6);
         out.tint = kind.leaf;
-        out.open = mix(0.20, 0.42, corner.y * 0.5 + 0.5);
+        out.open = mix(0.20, 0.42, at.y * 0.5 + 0.5);
     } else {
         let card = quad - 2u;
         let k = f32(card);
@@ -340,7 +359,7 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
             * (0.82 + 0.36 * fract(k * 0.381 + seed)) * share * grown * facing;
         let s = sin(roll);
         let c = cos(roll);
-        let leaning = corner * stretch;
+        let leaning = tight * stretch;
         let turned = vec2f(leaning.x * c - leaning.y * s, leaning.x * s + leaning.y * c);
         let middle = centre + at * size;
         let bend = right * turned.x + up * turned.y;
@@ -388,7 +407,7 @@ fn corner_of(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
 fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location(1) look: vec4f) -> Leaf {
     // A smaller crown in the batch used to shade zero-area cards, including
     // two shadow lookups per vertex. Keep the trunk and inner crown.
-    if (i / 4u >= 2u + u32(ceil(look.z))) {
+    if (i / 4u >= 2u + u32(ceil(look.z)) && i / 4u != BOUGHS) {
         var skipped: Leaf;
         skipped.clip = vec4f(2., 2., 2., 1.);
         return skipped;

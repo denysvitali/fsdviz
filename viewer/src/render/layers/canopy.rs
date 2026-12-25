@@ -3,12 +3,16 @@
 //! gets smaller on the screen, so detail never switches visibly.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::greenery::leaves;
+use crate::render::quality::BROWSER_DETAIL;
 use glam::Vec2;
+use std::ops::Range;
 
 /// Instances with up to this many cards, near to far (canopy.wgsl).
 const LEVELS: [(u32, usize); 3] = [(44, 320), (18, 640), (9, 1200)];
-/// The trunk and the shaded inside of the crown.
-const BODY: u32 = 2;
+/// The shaded inside of the crown and the trunk, on the web its branches too.
+const BODY: u32 = if BROWSER_DETAIL { 3 } else { 2 };
+/// The quad of the branches (canopy.wgsl).
+const BOUGHS: u32 = 63;
 /// x, z, height, radius; species, seed, cards, growth.
 pub type Tree = [f32; 8];
 const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
@@ -51,11 +55,22 @@ fn next(cards: u32) -> f32 {
     LEVELS.iter().map(|l| l.0).find(|&c| c < cards).unwrap_or(0) as f32
 }
 
-/// Each batch only needs the prefix reaching its fullest crown. The last
-/// card grows continuously from zero, so a fraction still needs a quad.
-fn index_count(trees: &[Tree]) -> u32 {
-    let cards = trees.iter().map(|tree| tree[6]).fold(0., f32::max);
-    (BODY + cards.ceil() as u32) * 6
+/// Each batch only needs the cards of its fullest crown. The last card grows
+/// continuously from zero, so a fraction still needs a quad.
+fn index_range(trees: &[Tree]) -> Range<u32> {
+    let cards = trees.iter().map(|tree| tree[6]).fold(0., f32::max).ceil() as u32;
+    let start = (0..cards).map(|n| BODY + n).sum::<u32>() * 6;
+    start..start + (BODY + cards) * 6
+}
+
+/// The quads of a crown for every number of cards, one after the other. The
+/// inside goes first, as it hides the cards behind it. The trunk and the
+/// branches, mostly air, go last: the leaves hide most of them.
+fn quads() -> Vec<u32> {
+    (0..=LEVELS[0].0)
+        .flat_map(|cards| std::iter::once(1).chain(2..2 + cards).chain([0, BOUGHS].into_iter().take(BODY as usize - 1)))
+        .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k))
+        .collect()
 }
 
 pub struct Canopy {
@@ -65,7 +80,7 @@ pub struct Canopy {
     group: wgpu::BindGroup,
     instances: [wgpu::Buffer; 3],
     indices: wgpu::Buffer,
-    counts: [(u32, u32); 3],
+    counts: [(Range<u32>, u32); 3],
 }
 
 impl Canopy {
@@ -81,22 +96,20 @@ impl Canopy {
         let pipe = |vs, fs, blend: Option<wgpu::BlendState>| Pipe {
             label: "canopy", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
         };
-        let quads = BODY + LEVELS[0].0;
-        let indices: Vec<u32> = (0..quads).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k)).collect();
         Self {
             pipeline: kit.pipeline(&pipe("vs_canopy", "fs_canopy", None)),
             shadow: kit.shadow_pipeline(&pipe("vs_canopy_shadow", "fs_canopy_shadow", None)),
             contact: kit.pipeline(&pipe("vs_contact", "fs_contact", Some(wgpu::BlendState::ALPHA_BLENDING))),
             group,
             instances: LEVELS.map(|(_, limit)| kit.vertices("canopy", &vec![[0_f32; 8]; limit])),
-            indices: kit.indices("canopy", &indices),
-            counts: [(0, 0); 3],
+            indices: kit.indices("canopy", &quads()),
+            counts: Default::default(),
         }
     }
 
     pub fn update(&mut self, kit: &Kit, trees: &Trees) {
         for ((list, buffer), count) in trees.0.iter().zip(&self.instances).zip(&mut self.counts) {
-            *count = (index_count(list), list.len() as u32);
+            *count = (index_range(list), list.len() as u32);
             if !list.is_empty() {
                 kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(list));
             }
@@ -116,15 +129,15 @@ impl Canopy {
     }
 
     pub fn visible(&self) -> bool {
-        self.counts.iter().any(|&(_, n)| n > 0)
+        self.counts.iter().any(|(_, n)| *n > 0)
     }
 
-    fn levels(&self, pass: &mut wgpu::RenderPass<'_>, levels: usize, draw: impl Fn(&mut wgpu::RenderPass<'_>, u32, u32)) {
+    fn levels(&self, pass: &mut wgpu::RenderPass<'_>, levels: usize, draw: impl Fn(&mut wgpu::RenderPass<'_>, Range<u32>, u32)) {
         pass.set_bind_group(1, &self.group, &[]);
-        for (buffer, &(indices, count)) in self.instances.iter().zip(&self.counts).take(levels) {
-            if count > 0 {
+        for (buffer, (indices, count)) in self.instances.iter().zip(&self.counts).take(levels) {
+            if *count > 0 {
                 pass.set_vertex_buffer(0, buffer.slice(..));
-                draw(pass, indices, count);
+                draw(pass, indices.clone(), *count);
             }
         }
     }
@@ -133,7 +146,7 @@ impl Canopy {
         pass.set_pipeline(if shadow { &self.shadow } else { &self.pipeline });
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         // The far trees are outside the shadow map.
-        self.levels(pass, if shadow { 2 } else { 3 }, |pass, indices, count| pass.draw_indexed(0..indices, 0, 0..count));
+        self.levels(pass, if shadow { 2 } else { 3 }, |pass, indices, count| pass.draw_indexed(indices, 0, 0..count));
     }
 
     /// Soft shade on the ground beneath each crown.
@@ -178,8 +191,15 @@ mod tests {
     #[test]
     fn batch_keeps_the_last_partly_grown_card() {
         let tree = |cards| [0., 0., 8., 3., 0., 0., cards, 1.];
-        assert_eq!(index_count(&[tree(14.), tree(11.)]), (BODY + 14) * 6);
-        assert_eq!(index_count(&[tree(14.), tree(14.01), tree(11.)]), (BODY + 15) * 6);
+        let quads = quads();
+        for (trees, cards) in [(vec![tree(14.), tree(11.)], 14), (vec![tree(14.), tree(14.01), tree(11.)], 15), (vec![tree(44.)], 44)] {
+            let drawn = &quads[index_range(&trees).start as usize..index_range(&trees).end as usize];
+            let mut order: Vec<u32> = drawn.iter().step_by(6).map(|i| i / 4).collect();
+            assert_eq!((order[0], order.len() as u32), (1, BODY + cards));
+            assert_eq!(order[cards as usize + 1], 0);
+            order.sort_unstable();
+            assert_eq!(order[..cards as usize + 2], (0..cards + 2).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -120,6 +120,29 @@ fn shrink(mut level: Vec<Texel>) -> Vec<Vec<[u8; 2]>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_quad_in_the_shader_holds_every_opaque_texel() {
+        let shader = include_str!("../../shaders/canopy.wgsl");
+        let quad = shader.split("const SPRAY = array<vec2f, 4>(").nth(1).unwrap().split(");").next().unwrap();
+        let numbers: Vec<f32> = quad.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).filter_map(|n| n.parse().ok()).collect();
+        // `vec2f` leaves a 2 before each pair.
+        let corners: Vec<[f32; 2]> = numbers.chunks_exact(3).map(|n| [n[1], n[2]]).collect();
+        assert_eq!(corners.len(), 4);
+        // Down to 16 texels a side. Smaller cards are a few pixels.
+        for level in super::levels().iter().take(4) {
+            let side = (level.len() / 4).isqrt();
+            let margin = if side == super::SIZE { 0.015 } else { -1.5 / side as f32 };
+            for i in (0..side * side).filter(|i| level[4 * i + 2] > 127) {
+                let [x, y] = [i % side, i / side].map(|v| (v as f32 + 0.5) * 2. / side as f32 - 1.);
+                for k in 0..4 {
+                    let ([ax, ay], [bx, by]) = (corners[k], corners[(k + 1) % 4]);
+                    let inside = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / (bx - ax).hypot(by - ay);
+                    assert!(inside > margin, "{side}: {x} {y} is {inside} from edge {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn smaller_levels_keep_their_coverage() {
         let levels = super::levels();
         assert_eq!(levels.len(), 8);
