@@ -35,10 +35,10 @@ fn blades(s: Site) -> f32 {
 fn lawn(colour: vec3f, s: Site) -> vec3f {
     let broad = patches(s, 31.0) + 0.6 * patches(s, 9.0);
     let tufts = patches(s, 0.48) + 0.8 * patches(s, 0.17);
-    let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.58) * vec3f(0.50, 0.54, 0.40);
+    let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.70) * vec3f(0.50, 0.55, 0.40);
     let straw = vec3f(1.55, 1.12, 0.95);
-    let dry = saturate(0.22 + 0.9 * broad + 0.9 * patches(s, 2.6));
-    let shade = 1.0 + 0.36 * broad + 0.40 * tufts + 0.5 * patches(s, 1.7) + 3.4 * blades(s);
+    let dry = saturate(0.12 + 0.55 * broad + 0.6 * patches(s, 2.6));
+    let shade = 1.0 + 0.26 * broad + 0.40 * tufts + 0.5 * patches(s, 1.7) + 3.4 * blades(s);
     return grass * mix(vec3f(0.94, 1.0, 0.98), straw, dry * dry) * clamp(shade, 0.3, 1.8);
 }
 
@@ -59,9 +59,10 @@ fn mineral(colour: vec3f, s: Site, loose: f32) -> vec3f {
     return colour * (1.0 + 0.10 * patches(s, 6.0) + mix(0.16, 0.42, loose) * fine);
 }
 
-// Pale worn asphalt or concrete between the kerb and the back edge.
+// Worn asphalt between the kerb and the back edge, a shade paler than the
+// street: the kerbstones are what sets the two apart.
 fn sidewalk(s: Site, aggregate: f32) -> vec3f {
-    return tarmac(vec3f(0.300), aggregate) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
+    return tarmac(vec3f(0.195), aggregate) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
 }
 
 // Metres along the mapped road and its direction in 15° steps: joints
@@ -76,7 +77,7 @@ fn kerb_station(s: Site, world: vec2f) -> vec2f {
 
 // Granite kerbstones: a worn light arris over a shaded face.
 fn kerbstone(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
-    var stone = vec3f(0.420, 0.415, 0.400) * (1.0 + 0.30 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
+    var stone = vec3f(0.340, 0.336, 0.324) * (1.0 + 0.30 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
     if (s.foot < 0.08) {
         let along = kerb_station(s, world);
         let joint = 1.0 - smoothstep(0.004, 0.012 + s.foot, abs(fract(along.x) - 0.5));

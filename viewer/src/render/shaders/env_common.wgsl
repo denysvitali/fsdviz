@@ -60,7 +60,7 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
     let stones = textureSampleGrad(map, tiles, xy / 4.6, d.xy / 4.6, d.zw / 4.6).a * (255.0 / 180.0) - 1.0;
     let coarse = textureSampleGrad(map, tiles, turn * xy, turn * d.xy, turn * d.zw).r - 91.0 / 255.0;
     let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
-    return clamp(2.0 * stones + 2.4 * coarse + 0.28 * wear, -0.55, 0.8);
+    return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
 }
 
 // How far the surface scans have settled what is painted at a place in the
