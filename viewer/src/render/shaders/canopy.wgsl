@@ -91,8 +91,11 @@ fn crown_colour(species: u32, seed: f32) -> vec3f {
 
 // Share of the crown to dissolve where it hides the car from the camera.
 fn veil(centre: vec3f, radius: f32) -> f32 {
-    let car = vec3f(0.0, 0.8, 0.0);
-    let ray = frame.camera.xyz - car;
+    return hides(centre, radius, frame.camera.xyz, vec3f(0.0, 0.8, 0.0));
+}
+
+fn hides(centre: vec3f, radius: f32, eye: vec3f, car: vec3f) -> f32 {
+    let ray = eye - car;
     let t = clamp(dot(centre - car, ray) / dot(ray, ray), 0.0, 1.0);
     let gap = distance(centre, car + ray * t) - radius;
     return 0.86 * (1.0 - smoothstep(0.3, 1.6, gap));
@@ -355,10 +358,13 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
             * mix(vec3f(0.90, 0.94, 1.06), vec3f(1.08, 1.04, 0.94), fract(seed * 23.7));
     }
     // As in `canopy_vertex`: it hides neither the car nor the lens.
-    let bulk = max(size.x, half_height);
-    let near = distance(frame.camera.xyz, centre) - bulk;
+    // Measured with the crown squeezed to a ball: a tall one beside the road
+    // is not in the way.
+    let squeeze = vec3f(1.0, size.x / half_height, 1.0);
+    let eye = frame.camera.xyz * squeeze;
+    let near = distance(eye, centre * squeeze) - size.x;
     if (!toward_sun) {
-        out.veil = max(veil(centre, max(size.x, half_height * 0.7)), 1.0 - smoothstep(0.8, 2.6, near));
+        out.veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
         if (near < 0.8) {
             out.world = foot;
         }

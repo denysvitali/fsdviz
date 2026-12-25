@@ -17,7 +17,7 @@ const PLANTS: usize = 512;
 /// The share of garden cells with a plant.
 const GARDEN: f32 = 0.5;
 /// The same with a shrub, where the trees are known.
-const SHRUBS: f32 = 0.1;
+const SHRUBS: f32 = 0.3;
 /// The same on land the map says nothing about.
 const WILD: f32 = 0.18;
 /// Unmapped land this close to a small house is its garden, metres.
@@ -252,6 +252,9 @@ impl Road {
     }
 }
 
+/// So many buildings within so many metres of a chunk are a town.
+const TOWN: (f32, usize) = (100., 8);
+
 /// Trees this near a road are the edge of their wood, metres.
 const EDGE: f32 = 14.;
 
@@ -326,13 +329,18 @@ fn shape(species: Species, r: f32, wood: bool) -> (f32, f32) {
 /// one that is left.
 const OVER: f32 = 1.2;
 const LEAST: f32 = 1.5;
+const BRUSH: f32 = 0.2;
 /// Kerbs are known this far.
 const KERB: f32 = 3.5;
 
 impl Plant {
     /// Prunes a tree that stands `past` metres behind the kerb.
     pub fn prune(&mut self, past: f32) {
-        if past < KERB && self.height > CLEARANCE { self.radius = self.radius.min((past + OVER).max(LEAST)); }
+        // Leaves down to the ground leave the lane free at any height.
+        let over = if self.species == Species::Thicket { BRUSH } else { OVER };
+        if past < KERB + OVER - over && self.height > CLEARANCE { self.radius = self.radius.min((past + over).max(LEAST)); }
+        // A narrow wall of leaves is young growth, not a column.
+        if self.species == Species::Thicket { self.height = self.height.min(6. * self.radius + 1.); }
     }
 }
 
@@ -404,6 +412,12 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
 
     // Nothing at all where the map has a wood is a gap in the data.
     let canopy = site.canopy.filter(|c| !(land.iter().flatten().any(|c| *c == Cover::Wood) && c.is_bare()));
+    // In town a row is an avenue and no hedgerow.
+    let town = canopy.is_some() && {
+        let mut near = vec![];
+        site.plan.near(ground.at([0.5; 2]).to_array(), TOWN.0, |id| if !near.contains(&id) { near.push(id); });
+        near.len() >= TOWN.1
+    };
     for crown in canopy.iter().flat_map(Canopy::crowns) {
         if plants.len() == PLANTS { break; }
         let [i, j] = crown.at.map(|v| ((v * CELLS as f32) as usize).min(CELLS - 1));
@@ -415,7 +429,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         let stand = random((chunk.x << 2) + (i as u32 >> 2), (chunk.y << 2) + (j as u32 >> 2))[2];
         // From the road the wood's edge shows, though crowns meet above it.
         let inner = crown.inner && roads.iter().all(|r| r.sidewalk < 1. || r.beyond(at) > EDGE);
-        let tended = crown.dense < 0.6 && house < HOME || matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Grass);
+        let tended = town && land[j][i] != Cover::Wood || crown.dense < 0.6 && house < HOME || matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Grass);
         let species = if crown.height < 3.5 { Species::Bush }
             else if crown.dense < 0.15 && crown.height > 5. * crown.radius { if south { Species::Cypress } else { Species::Conifer } }
             else if !tended && !inner && crown.dense > 0.25 { Species::Thicket }
@@ -442,7 +456,8 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
                 Cover::Wood => (true, 0.94),
                 Cover::Bare => continue,
                 Cover::Garden if low => (false, SHRUBS),
-                Cover::Scrub if low => (false, 0.3),
+                Cover::Scrub if low => (false, SHRUBS),
+                Cover::Unknown if low && r[0] < SHRUBS && home(ground.at(jitter(chunk, i, j))) => (false, SHRUBS),
                 _ if low => continue,
                 _ if green => (false, 0.95),
                 Cover::Paved => continue,
@@ -540,6 +555,12 @@ pub mod tests {
         let pruned = |past| { let mut tree = street_tree([10., 20.], 8.); tree.prune(past); tree.radius };
         let free = street_tree([10., 20.], 8.).radius;
         assert!((pruned(0.6) - 1.8).abs() < 1e-5 && pruned(-1.) == LEAST && pruned(3.) == free);
+        let mut thicket = Plant { species: Species::Thicket, radius: 5., ..street_tree([10., 20.], 8.) };
+        thicket.prune(4.);
+        assert!((thicket.radius - 4.2).abs() < 1e-5);
+        thicket.height = 25.;
+        thicket.prune(0.5);
+        assert!(thicket.radius == LEAST && thicket.height == 10.);
         // Neighbours don't touch.
         assert!(street_tree([10., 20.], 5.).radius < 2.5);
     }

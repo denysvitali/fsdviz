@@ -45,9 +45,9 @@ const KEYS: [Key; 7] = [
     Key { altitude: -7.,  sun: (0xff7a3c, 0.0), fill: (0x8ea8e0, 0x585a70, 0.330), haze: 0x2e3f61, horizon: 0x546a9a, zenith: 0x11234c, glow: (0xb0503c, 0.18) },
     Key { altitude: -2.5, sun: (0xff7a3c, 0.0), fill: (0xa6b8e2, 0x7a7488, 0.430), haze: 0x6e7898, horizon: 0xb89094, zenith: 0x264a86, glow: (0xff6a34, 0.60) },
     Key { altitude: 1.5,  sun: (0xffaa76, 3.3), fill: (0xc4cce0, 0x928884, 0.620), haze: 0xa8aeb8, horizon: 0xdccfcc, zenith: 0x4a76ab, glow: (0xff8c42, 0.74) },
-    Key { altitude: 7.,   sun: (0xffcf9e, 7.4), fill: (0xd2dae4, 0xaca294, 0.620), haze: 0xb9c6d2, horizon: 0xd6dde4, zenith: 0x4379b2, glow: (0xffc890, 0.22) },
-    Key { altitude: 16.,  sun: (0xffe6c8, 9.3), fill: (0xd2dce8, 0xb6b0a4, 0.620), haze: 0xb3c1ce, horizon: 0xcbdae8, zenith: 0x386da8, glow: (0xffe2b8, 0.11) },
-    Key { altitude: 35.,  sun: (0xfff0dc, 9.1), fill: (0xcfdcec, 0xbcb7ac, 0.620), haze: 0xafbdcb, horizon: 0xcbdbea, zenith: 0x356aa6, glow: (0xfff4e0, 0.10) },
+    Key { altitude: 7.,   sun: (0xffcf9e, 7.4), fill: (0xd2dae4, 0xaca294, 0.620), haze: 0xb2c4d8, horizon: 0xbdd0e6, zenith: 0x3f74b6, glow: (0xffc890, 0.22) },
+    Key { altitude: 16.,  sun: (0xffe6c8, 9.3), fill: (0xd2dce8, 0xb6b0a4, 0.620), haze: 0xa8c2dd, horizon: 0xa8c9ef, zenith: 0x3669b6, glow: (0xffe2b8, 0.11) },
+    Key { altitude: 35.,  sun: (0xfff0dc, 9.1), fill: (0xcfdcec, 0xbcb7ac, 0.620), haze: 0xa6c1de, horizon: 0xa3c6f0, zenith: 0x3467b8, glow: (0xfff4e0, 0.10) },
 ];
 
 /// The key light never drops below this altitude (radians): at the drawn
