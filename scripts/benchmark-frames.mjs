@@ -1,6 +1,6 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--wooded] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
@@ -12,6 +12,7 @@
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
 // --zoom scrolls the camera out N wheel steps.
+// --wooded plants a made-up wood over the whole map, between houses and roads.
 // --tiles answers map requests from a folder, which it fills on the way: runs
 // that share one load the same map at the same speed.
 // --stages adds the time in each layer and part of the renderer.
@@ -23,6 +24,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { deflateSync } from "node:zlib";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
 import { watchModels, zoom } from "./replay-page.mjs";
@@ -51,7 +53,7 @@ if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) =>
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--wooded] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -163,12 +165,46 @@ async function replayTiles(page, dir) {
   });
 }
 
+/** Tree heights all over (viewer/src/scenery/canopy.js): crowns up to 24 m high, 6.5 m apart. */
+async function plantWood(page) {
+  const [side, index, body] = [512, 128, 40960];
+  const heights = Uint8Array.from({ length: side * side }, (_, i) => {
+    const [x, y] = [i % side, Math.floor(i / side)];
+    const tree = Math.imul((x >> 3) * 73856093 ^ (y >> 3) * 19349663, 0x9e3779b1) >>> 0;
+    return 12 + tree % 13 - Math.hypot(x % 8 - 3.5, y % 8 - 3.5);
+  });
+  // A GeoTIFF whose blocks are all this one.
+  const block = deflateSync(heights);
+  const file = Buffer.alloc(body + block.length);
+  const blocks = 64 * 64;
+  const tags = [[256, 32768], [257, 32768], [258, 8], [259, 8], [317, 1], [322, side], [323, side], [324, index], [325, index + 4 * blocks]];
+  file.writeUInt32LE(0x002a4949, 0);
+  file.writeUInt32LE(8, 4);
+  file.writeUInt16LE(tags.length, 8);
+  tags.forEach(([tag, value], i) => {
+    file.writeUInt16LE(tag, 10 + 12 * i);
+    file.writeUInt16LE(4, 12 + 12 * i);
+    file.writeUInt32LE(value, 18 + 12 * i);
+  });
+  for (let i = 0; i < blocks; i++) {
+    file.writeUInt32LE(body, index + 4 * i);
+    file.writeUInt32LE(block.length, index + 4 * (blocks + i));
+  }
+  block.copy(file, body);
+  await page.route("https://data.source.coop/**/chm/*.tif", (route) => {
+    const [from, to] = route.request().headers().range.slice(6).split("-").map(Number);
+    const part = file.subarray(from, to + 1);
+    return route.fulfill({ status: 206, headers: { "access-control-allow-origin": "*", "content-length": String(part.length) }, body: part });
+  });
+}
+
 const browser = await chromium.launch({ executablePath, env, args: [
   "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
 ] });
 try {
   // Keep the same portrait viewport in both modes.
-  const page = await browser.newPage({ viewport: { width: 360, height: 560 }, isMobile: true, hasTouch: true });
+  const viewport = { width: 360, height: 560 };
+  const page = await browser.newPage({ viewport, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(120000);
   let failure;
   page.on("pageerror", (e) => (failure ??= e));
@@ -179,6 +215,7 @@ try {
     overtureRanges += Number(r.status() === 206 && r.url().includes("overturemaps"));
   });
   if (tiles) await replayTiles(page, tiles);
+  if (args.includes("--wooded")) await plantWood(page);
   const count = Math.ceil(seconds * hz);
   await page.addInitScript(({ realtime, hz, threadTime, stages, count }) => {
     const real = performance.now.bind(performance);
@@ -318,8 +355,14 @@ try {
   // A software GPU paints the panels on every core, for longer than a frame.
   // Their callbacks are timed all the same.
   if (!realtime) await page.addStyleTag({ content: "html { visibility: hidden }" });
-  // Map tiles and models arrive while paused.
+  // Map tiles and models arrive while paused. Houses and trees go up over many
+  // frames: a software GPU draws those in a low window, or it starts without.
+  if (realtime) await page.setViewportSize({ ...viewport, height: viewport.height / 2 });
   await page.waitForTimeout(6000);
+  if (realtime) {
+    await page.setViewportSize(viewport);
+    await page.waitForTimeout(3000);
+  }
   if (failure) throw failure;
   let idle;
   if (idleSeconds) {

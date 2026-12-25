@@ -95,6 +95,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - The warm-up checks both builds for frame tracing. If either predates it, both run without the extra timing calls and the report omits the stages.
 - Draws, vertices, GL calls and uploads hardly vary between runs. They show a change long before the milliseconds do.
 - **3D map on a software GPU** draws every frame with SwiftShader. It follows the length of a shader and the pixels drawn, and doesn't tell the speed on a real GPU.
+- **In a wood** is a more open stretch with `--wooded`: made-up tree heights over the whole map. The demo passes few trees, and leaves cost the most where they fill the screen.
 
 The same comparison on your machine, with two copies of `dist`:
 

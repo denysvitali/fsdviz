@@ -15,12 +15,14 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const args = process.argv.slice(2);
+/** Label, options and the second of the demo it starts at, 30 by default. The first streets have no room for a wood. */
 const SCENARIOS = {
   map: ["3D map", []],
   "map-far": ["3D map, zoomed out", ["--zoom=4"]],
   hybrid: ["Hybrid", ["--hybrid"]],
   "hybrid-far": ["Hybrid, zoomed out", ["--hybrid", "--zoom=4"]],
   gpu: ["3D map on a software GPU", ["--realtime"]],
+  wooded: ["3D map in a wood on a software GPU", ["--realtime", "--wooded"], 75],
 };
 /** Label, value in a run, and by how many percent it may grow. */
 const METRICS = [
@@ -68,7 +70,7 @@ function compare(base, head, limit) {
 }
 
 function rows({ scenario, base, head }) {
-  const metrics = (scenario === "gpu" ? GPU_METRICS : METRICS)
+  const metrics = (SCENARIOS[scenario][1].includes("--realtime") ? GPU_METRICS : METRICS)
     .map(([name, of, limit]) => ({ name, limit, ...compare(base.map(of), head.map(of), limit) }));
   const byStage = (of, least) => [...new Set([...base, ...head].flatMap((r) => Object.keys(of(r) ?? {})))]
     .map((name) => ({ name, ...compare(...[base, head].map((runs) => runs.map((r) => of(r)?.[name] ?? 0))) }))
@@ -126,6 +128,7 @@ const wasmKB = (dist) => {
 
 async function measure(baseDist, headDist, out, scenario, runs) {
   if (!SCENARIOS[scenario]) throw Error(`Scenarios: ${Object.keys(SCENARIOS).join(", ")}`);
+  const [, options, start = 30] = SCENARIOS[scenario];
   if (!Number.isInteger(runs) || runs < 1) throw Error("--runs needs a positive number");
   const { preview } = await import("vite");
   const root = fileURLToPath(new URL("..", import.meta.url));
@@ -141,7 +144,7 @@ async function measure(baseDist, headDist, out, scenario, runs) {
     }
     const run = async (name, stages = false) => {
       const { stdout } = await promisify(execFile)(process.execPath, [join(root, "scripts/benchmark-frames.mjs"), urls[name],
-        join(root, "public/examples/zurich.fsdv2"), "30", "10", ...SCENARIOS[scenario][1], ...(stages ? ["--stages"] : []), `--tiles=${tiles}`, "--json"],
+        join(root, "public/examples/zurich.fsdv2"), `${start}`, "10", ...options, ...(stages ? ["--stages"] : []), `--tiles=${tiles}`, "--json"],
       { maxBuffer: 16 << 20 });
       const r = JSON.parse(stdout.trim().split("\n").pop());
       console.log(`${name}: ${r.meanMs} ms mean, ${r.p95Ms} p95, ${r.draws} draws, ${r.mapTiles} + ${r.overtureRanges} map requests`);

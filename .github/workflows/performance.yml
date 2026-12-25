@@ -121,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [map, map-far, hybrid, hybrid-far, gpu]
+        scenario: [map, map-far, hybrid, hybrid-far, gpu, wooded]
     steps:
       # Both builds are measured by the same scripts, on the same demo.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
