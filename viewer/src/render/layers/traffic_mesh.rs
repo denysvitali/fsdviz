@@ -19,10 +19,13 @@ use crate::render::uniforms::Instance;
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
-/// What colours a primitive: an sRGB hex, or the instance's track colour.
+/// What colours a primitive: an sRGB hex, rough like the material, smooth
+/// (glass, lacquer, lenses) or bare metal, or the instance's track colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Hex(u32),
+    Gloss(u32),
+    Metal(u32),
     Paint,
 }
 
@@ -52,7 +55,7 @@ impl Buffers {
 /// A procedural mesh under construction.
 #[derive(Default)]
 pub struct Mesh {
-    palette: Vec<u32>,
+    palette: Vec<Ink>,
     solid: Buffers,
     paint: Buffers,
 }
@@ -70,13 +73,18 @@ impl Mesh {
         (self.solid.indices.len() + self.paint.indices.len()) / 3
     }
 
-    /// Texel centre of `hex` in the palette (256 colours at most; extra
-    /// colours reuse the last slot).
-    fn uv(&mut self, hex: u32) -> [f32; 2] {
-        let i = match self.palette.iter().position(|&c| c == hex) {
+    #[cfg(test)]
+    pub fn inks(&self) -> &[Ink] {
+        &self.palette
+    }
+
+    /// Texel centre of `ink` in the palette (256 at most; extra ones reuse
+    /// the last slot).
+    fn uv(&mut self, ink: Ink) -> [f32; 2] {
+        let i = match self.palette.iter().position(|&c| c == ink) {
             Some(i) => i,
             None if self.palette.len() < PALETTE * PALETTE => {
-                self.palette.push(hex);
+                self.palette.push(ink);
                 self.palette.len() - 1
             }
             None => PALETTE * PALETTE - 1,
@@ -87,10 +95,7 @@ impl Mesh {
 
     /// Adds indexed triangles (local positions and normals) moved by `m`.
     pub fn add(&mut self, ink: Ink, m: Mat4, positions: &[Vec3], normals: &[Vec3], indices: &[u32]) {
-        let uv = match ink {
-            Ink::Hex(c) => Some(self.uv(c)),
-            Ink::Paint => None,
-        };
+        let uv = (ink != Ink::Paint).then(|| self.uv(ink));
         let b = if uv.is_some() { &mut self.solid } else { &mut self.paint };
         let base = b.positions.len() as u32;
         let nm = Mat3::from_mat4(m).inverse().transpose();
@@ -110,47 +115,53 @@ impl Mesh {
         self.add(ink, Mat4::IDENTITY, &[a, b, c, d], &[n; 4], &[0, 1, 2, 2, 1, 3]);
     }
 
-    /// A sharp box around the origin of `m`, for what isn't upright.
-    pub fn block(&mut self, m: Mat4, size: Vec3, ink: Ink) {
-        let (x, y, z) = (size.x * 0.5, size.y * 0.5, size.z * 0.5);
-        for (n, u, w) in [(Vec3::X * x, Vec3::Y * y, Vec3::Z * z), (Vec3::Y * y, Vec3::Z * z, Vec3::X * x), (Vec3::Z * z, Vec3::X * x, Vec3::Y * y)] {
-            for side in [-1., 1.] {
-                let (n, w) = (n * side, w * side);
-                self.add(ink, m, &[n - u - w, n + u - w, n - u + w, n + u + w], &[n.normalize_or(Vec3::Y); 4], &[0, 1, 2, 2, 1, 3]);
-            }
-        }
+    /// An upright box with edges rounded by `round` (0: sharp).
+    pub fn rounded_box(&mut self, center: Vec3, size: Vec3, ink: Ink, round: f32) {
+        self.box_at(Mat4::from_translation(center), size, ink, round);
     }
 
-    /// A box with edges rounded by `round` (0: sharp), like three.js's
-    /// RoundedBoxGeometry: a subdivided cube pulled onto an inner box.
-    pub fn rounded_box(&mut self, center: Vec3, size: Vec3, ink: Ink, round: f32) {
+    /// The same box in any pose: a cube cut where its rounding starts, so
+    /// the faces between stay flat, and pulled onto an inner box.
+    pub fn box_at(&mut self, m: Mat4, size: Vec3, ink: Ink, round: f32) {
         let half = size * 0.5;
         let r = round.min(half.min_element() * 0.995).max(0.0);
         let inner = half - Vec3::splat(r);
-        let n = if r > 0.0 { 4 } else { 1 };
+        // Broad curves get another cut, at half their 45° share.
+        let soft = r > 0.04 && r > 0.3 * half.min_element();
+        let cuts = |axis: usize| -> Vec<f32> {
+            let (h, i) = (half[axis], inner[axis]);
+            if r == 0.0 {
+                vec![-h, h]
+            } else if soft {
+                let mid = i + r * (PI / 8.0).tan();
+                vec![-h, -mid, -i, i, mid, h]
+            } else {
+                vec![-h, -i, i, h]
+            }
+        };
         let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
         for axis in 0..3 {
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let (across, up) = (cuts(u), cuts(v));
+            let n = across.len() as u32;
             for sign in [-1.0f32, 1.0] {
                 let mut normal = Vec3::ZERO;
                 normal[axis] = sign;
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                 let base = positions.len() as u32;
-                for j in 0..=n {
-                    for i in 0..=n {
+                for &b in &up {
+                    for &a in &across {
                         let mut p = Vec3::ZERO;
-                        p[axis] = sign * half[axis];
-                        p[u] = half[u] * (2.0 * i as f32 / n as f32 - 1.0);
-                        p[v] = half[v] * (2.0 * j as f32 / n as f32 - 1.0);
+                        (p[axis], p[u], p[v]) = (sign * half[axis], a, b);
                         let core = p.clamp(-inner, inner);
                         let out = (p - core).normalize_or(normal);
                         positions.push(if r > 0.0 { core + out * r } else { p });
                         normals.push(if r > 0.0 { out } else { normal });
                     }
                 }
-                for j in 0..n {
-                    for i in 0..n {
-                        let a = base + j * (n + 1) + i;
-                        let (b, c, d) = (a + 1, a + n + 1, a + n + 2);
+                for j in 0..n - 1 {
+                    for i in 0..n - 1 {
+                        let a = base + j * n + i;
+                        let (b, c, d) = (a + 1, a + n, a + n + 1);
                         // Counter-clockwise seen from outside.
                         if sign > 0.0 {
                             indices.extend_from_slice(&[a, b, d, a, d, c]);
@@ -161,7 +172,85 @@ impl Mesh {
                 }
             }
         }
-        self.add(ink, Mat4::from_translation(center), &positions, &normals, &indices);
+        self.add(ink, m, &positions, &normals, &indices);
+    }
+
+    /// A solid through `rings`, bottom to top along Y, its ends flat. Each
+    /// ring is [y, centre x, centre z, half width x, half depth z]: an oval at
+    /// `power` 1, a rounded rectangle at 0.2. The surface is smooth unless a
+    /// ring repeats, which leaves a crease.
+    pub fn loft(&mut self, m: Mat4, rings: &[[f32; 5]], power: f32, segments: u32, ink: Ink) {
+        let bent = |x: f32| x.signum() * x.abs().powf(power);
+        let positions = rings.iter().flat_map(|&[y, cx, cz, hx, hz]| {
+            (0..segments).map(move |i| {
+                let (sin, cos) = (TAU * i as f32 / segments as f32).sin_cos();
+                // Exact zeros: a small power would blow up what is left of them.
+                let [x, z] = [cos, sin].map(|k| if k.abs() < 1e-5 { 0.0 } else { bent(k) });
+                Vec3::new(cx + hx * x, y, cz + hz * z)
+            })
+        }).collect();
+        self.skin(m, positions, segments, ink);
+    }
+
+    /// A limb through joints, [position, radius] each, in one smooth skin
+    /// with round ends.
+    pub fn tube(&mut self, joints: &[(Vec3, f32)], segments: u32, ink: Ink) {
+        let end = joints.len() - 1;
+        let along = |i: usize| (joints[(i + 1).min(end)].0 - joints[i.saturating_sub(1)].0).normalize_or(Vec3::Y);
+        // One side to start from for all rings, or the skin would twist.
+        let whole = (joints[end].0 - joints[0].0).normalize_or(Vec3::Y);
+        let side = if whole.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
+        let mut positions = vec![];
+        let mut ring = |at: Vec3, axis: Vec3, r: f32| {
+            let u = side.reject_from_normalized(axis).normalize_or(side);
+            let w = u.cross(axis);
+            positions.extend((0..segments).map(|i| {
+                let (sin, cos) = (TAU * i as f32 / segments as f32).sin_cos();
+                at + (u * cos + w * sin) * r
+            }));
+        };
+        let cap = [(0.95, 0.31), (0.6, 0.8)];
+        for (out, r) in cap { ring(joints[0].0 - along(0) * joints[0].1 * out, along(0), joints[0].1 * r); }
+        for (i, &(at, r)) in joints.iter().enumerate() { ring(at, along(i), r); }
+        for (out, r) in cap.into_iter().rev() { ring(joints[end].0 + along(end) * joints[end].1 * out, along(end), joints[end].1 * r); }
+        self.skin(Mat4::IDENTITY, positions, segments, ink);
+    }
+
+    /// Skins rings of `segments` points each and closes both ends.
+    fn skin(&mut self, m: Mat4, mut positions: Vec<Vec3>, segments: u32, ink: Ink) {
+        let rows = positions.len() as u32 / segments;
+        let mut normals = vec![Vec3::ZERO; positions.len()];
+        let mut indices = vec![];
+        for k in 0..rows - 1 {
+            let ring = |k: u32| &positions[(k * segments) as usize..((k + 1) * segments) as usize];
+            if ring(k) == ring(k + 1) { continue; }
+            for i in 0..segments {
+                let a = k * segments + i;
+                let b = k * segments + (i + 1) % segments;
+                for t in [[a, a + segments, b], [b, a + segments, b + segments]] {
+                    let [p, q, r] = t.map(|i| positions[i as usize]);
+                    // Its length weighs a face by its area: broad ones stay flat.
+                    let n = (q - p).cross(r - p);
+                    t.iter().for_each(|&i| normals[i as usize] += n);
+                    indices.extend(t);
+                }
+            }
+        }
+        for (ring, up) in [(0, false), (rows - 1, true)] {
+            let base = positions.len() as u32;
+            let rim = positions[(ring * segments) as usize..][..segments as usize].to_vec();
+            // Half a ring apart, so for any outline this points along the solid.
+            let (quarter, half) = (segments as usize / 4, segments as usize / 2);
+            let axis = (rim[quarter] - rim[quarter + half]).cross(rim[0] - rim[half]).normalize_or(Vec3::Y);
+            positions.push(rim.iter().sum::<Vec3>() / segments as f32);
+            positions.extend(rim);
+            normals.resize(positions.len(), if up { axis } else { -axis });
+            for i in 0..segments {
+                let (a, b) = (base + 1 + i, base + 1 + (i + 1) % segments);
+                indices.extend(if up { [base, b, a] } else { [base, a, b] });
+            }
+        }
+        self.add(ink, m, &positions, &normals, &indices);
     }
 
     /// A sphere (12 × 8), squashed vertically by `squash`.
@@ -174,18 +263,22 @@ impl Mesh {
         self.lathe(m, &profile, 12, ink);
     }
 
-    /// A capsule of radius `r` from `a` to `b` (8 sides, 2 cap rings).
+    /// A capsule of radius `r` from `a` to `b`.
     pub fn limb(&mut self, a: Vec3, b: Vec3, r: f32, ink: Ink) {
+        self.taper(a, b, [r; 2], ink);
+    }
+
+    /// A capsule whose radius changes from `ra` at `a` to `rb` at `b` (8
+    /// sides, 2 cap rings).
+    pub fn taper(&mut self, a: Vec3, b: Vec3, [ra, rb]: [f32; 2], ink: Ink) {
         let d = b - a;
-        let half = ((d.length() - 2.0 * r).max(0.001)) / 2.0;
+        let length = d.length().max(ra + rb + 0.001);
         let mut profile = vec![];
-        for i in 0..=2 {
-            let t = PI / 2.0 * (1.0 - i as f32 / 2.0);
-            profile.push(Vec2::new(r * t.cos(), -half - r * t.sin()));
-        }
-        for i in 0..=2 {
-            let t = PI / 2.0 * i as f32 / 2.0;
-            profile.push(Vec2::new(r * t.cos(), half + r * t.sin()));
+        for (r, end) in [(ra, -1.0f32), (rb, 1.0)] {
+            for i in 0..=2 {
+                let t = PI / 4.0 * (if end < 0.0 { 2 - i } else { i }) as f32;
+                profile.push(Vec2::new(r * t.cos(), end * (length / 2.0 - r + r * t.sin())));
+            }
         }
         let rotation = Quat::from_rotation_arc(Vec3::Y, d.normalize_or(Vec3::Y));
         self.lathe(Mat4::from_rotation_translation(rotation, (a + b) * 0.5), &profile, 8, ink);
@@ -310,20 +403,36 @@ impl Mesh {
     /// `paint` (whose colour the instances replace).
     pub fn upload(self, up: &Uploader, solid: MaterialParams, paint: MaterialParams) -> GpuModel {
         let mut parts = vec![];
+        let finishes = !self.palette.iter().all(|ink| matches!(ink, Ink::Hex(_)));
         if !self.solid.indices.is_empty() {
-            let params = MaterialParams { base: [1.0; 4], base_texture: Some(0), ..solid };
+            let mut params = MaterialParams { base: [1.0; 4], base_texture: Some(0), ..solid };
+            // Most meshes have one finish, and save the texture read.
+            if finishes {
+                (params.orm_texture, params.orm_pbr, params.metallic) = (Some(0), true, 1.0);
+            }
             parts.push((self.solid.part(), params));
         }
         if !self.paint.indices.is_empty() {
             parts.push((self.paint.part(), MaterialParams { paint: true, base_texture: None, ..paint }));
         }
         let mut rgba = vec![255u8; PALETTE * PALETTE * 4];
-        for (i, c) in self.palette.iter().enumerate() {
-            rgba[i * 4..i * 4 + 3].copy_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, *c as u8]);
+        let mut orm = rgba.clone();
+        for (i, ink) in self.palette.iter().enumerate() {
+            // Share of the material's roughness, and metal.
+            let (c, finish) = match *ink {
+                Ink::Hex(c) => (c, [255, 0]),
+                Ink::Gloss(c) => (c, [36, 0]),
+                Ink::Metal(c) => (c, [96, 255]),
+                Ink::Paint => unreachable!("kept out of the palette"),
+            };
+            rgba[i * 4..i * 4 + 3].copy_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+            orm[i * 4 + 1..i * 4 + 3].copy_from_slice(&finish);
         }
         let n = PALETTE as u32;
-        let view = texture::pixels(&up.device, &up.queue, n, n, &rgba, wgpu::TextureFormat::Rgba8UnormSrgb);
-        GpuModel::from_parts(up, &parts, Some(&view))
+        let texture = |bytes: &[u8], format| texture::pixels(&up.device, &up.queue, n, n, bytes, format);
+        let view = texture(&rgba, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let orm = finishes.then(|| texture(&orm, wgpu::TextureFormat::Rgba8Unorm));
+        GpuModel::textured_parts(up, &parts, Some(&view), orm.as_ref())
     }
 }
 
@@ -533,7 +642,7 @@ mod tests {
         let mut m = Mesh::new();
         m.rounded_box(Vec3::new(1.0, 2.0, 3.0), Vec3::new(1.0, 1.0, 2.0), hex(0x123456), 0.1);
         m.ball(Vec3::ZERO, 0.5, PAINT, 1.0);
-        assert_eq!(m.palette, vec![0x123456]);
+        assert_eq!(m.palette, vec![hex(0x123456)]);
         assert!(!m.solid.indices.is_empty() && !m.paint.indices.is_empty());
         assert_eq!(m.solid.uvs.len(), m.solid.positions.len());
         assert!(m.paint.uvs.is_empty());
@@ -541,6 +650,32 @@ mod tests {
         assert!((size.y - 3.0).abs() < 1e-4, "{size}");
         let lo = m.solid.positions.iter().chain(&m.paint.positions).map(|p| p[1]).fold(f32::MAX, f32::min);
         assert!(lo.abs() < 1e-5);
+    }
+
+    #[test]
+    fn solids_are_closed_and_face_outwards() {
+        type Build = fn(&mut Mesh);
+        let builds: [(Build, f32); 6] = [
+            (|m| m.rounded_box(Vec3::X, Vec3::new(1.0, 2.0, 3.0), PAINT, 0.0), 6.0),
+            (|m| m.rounded_box(Vec3::X, Vec3::new(1.0, 2.0, 14.0), PAINT, 0.02), 27.99),
+            (|m| m.rounded_box(Vec3::X, Vec3::splat(1.0), PAINT, 0.5), 0.45),
+            (|m| m.loft(Mat4::from_rotation_x(1.0), &[[0.0, 0.0, 0.0, 1.0, 1.0], [1.0, 0.2, 0.0, 1.0, 1.0], [1.0, 0.2, 0.0, 1.0, 1.0], [2.0, 0.0, 0.3, 1.0, 1.0]], 1.0, 32, PAINT), 6.24),
+            (|m| m.taper(Vec3::ZERO, Vec3::ONE, [0.2, 0.1], PAINT), 0.11),
+            (|m| m.tube(&[(Vec3::ZERO, 0.1), (Vec3::new(0.0, 1.0, 0.2), 0.1), (Vec3::new(0.0, 2.0, 0.0), 0.1)], 12, PAINT), 0.064),
+        ];
+        for (i, (build, expected)) in builds.into_iter().enumerate() {
+            let mut m = Mesh::new();
+            build(&mut m);
+            let at = |i: u32| (Vec3::from(m.paint.positions[i as usize]), Vec3::from(m.paint.normals[i as usize]));
+            let mut volume = 0.0;
+            for t in m.paint.indices.chunks(3) {
+                let [(a, na), (b, nb), (c, nc)] = [at(t[0]), at(t[1]), at(t[2])];
+                volume += a.dot(b.cross(c)) / 6.0;
+                let face = (b - a).cross(c - a);
+                assert!(face.length() < 1e-6 || face.dot(na + nb + nc) > 0.0, "{i}: a normal points inwards");
+            }
+            assert!((volume / expected - 1.0).abs() < 0.12, "{i}: {volume}");
+        }
     }
 
     #[test]

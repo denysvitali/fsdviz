@@ -7,9 +7,51 @@ use crate::render::uniforms::Instance;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::f32::consts::PI;
 
+/// How much of a head is modelled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Look {
+    Fast,
+    #[default]
+    Full,
+    /// The browser's Full: as built, for its close views in daylight.
+    Built,
+}
+
+/// Unlit lenses, top to bottom: dark glass that only hints at its colour.
+const GLASS: [u32; 3] = [0x2b0b0d, 0x2e1d08, 0x08241a];
+
+/// Three chambers with domed lenses and visors before a contrast board with
+/// a white border.
+fn built_housing() -> Mesh {
+    let mut m = Mesh::new();
+    let (shell, board, white) = (hex(0x1b1e20), hex(0x131516), hex(0xd9dad6));
+    // Neighbouring heads stand at least 0.77 m apart (`heads`).
+    let (w, h) = (0.70, 1.36);
+    m.rounded_box(Vec3::new(0.0, 0.0, -0.125), Vec3::new(w, h, 0.014), board, 0.0);
+    for side in [-1.0, 1.0] {
+        m.rounded_box(Vec3::new(side * (w / 2.0 - 0.02), 0.0, -0.114), Vec3::new(0.024, h - 0.016, 0.008), white, 0.0);
+        m.rounded_box(Vec3::new(0.0, side * (h / 2.0 - 0.02), -0.114), Vec3::new(w - 0.064, 0.024, 0.008), white, 0.0);
+    }
+    m.rounded_box(Vec3::new(0.0, 0.0, -0.01), Vec3::new(0.42, 1.12, 0.22), board, 0.0);
+    let upright = Mat4::from_rotation_x(PI / 2.0);
+    let dome = [[0.150, 0.0], [0.110, 0.006], [0.055, 0.0105], [0.0, 0.012]].map(|[r, y]| Vec2::new(r, y));
+    for (y, glass) in [0.38, 0.0, -0.38].into_iter().zip(GLASS) {
+        let at = |z: f32| Mat4::from_translation(Vec3::new(0.0, y, z));
+        m.rounded_box(Vec3::new(0.0, y, 0.0), Vec3::new(0.46, 0.374, 0.27), shell, 0.035);
+        m.cylinder(at(0.146) * upright, [0.176; 2], 0.028, 24, shell, false);
+        m.ring(at(0.159), 0.146, 0.176, 24, hex(0x33373a));
+        // Just behind the lit lens, which is a flat quad.
+        m.lathe(at(0.153) * upright, &dome, 24, hex(glass));
+        hood(&mut m, at(0.25));
+    }
+    m
+}
+
 /// Housing, lens sockets and hoods in one palette mesh. Fast: a plain box
 /// and flat sockets.
-pub fn housing(fast: bool) -> Mesh {
+pub fn housing(look: Look) -> Mesh {
+    if look == Look::Built { return built_housing(); }
+    let fast = look == Look::Fast;
     let mut m = Mesh::new();
     if fast {
         m.rounded_box(Vec3::ZERO, Vec3::new(0.49, 1.21, 0.27), hex(0x192330), 0.0);
@@ -92,6 +134,7 @@ fn v(p: [f64; 3]) -> Vec3 {
 /// One instance of each of the heads' parts.
 #[derive(Default)]
 pub struct HeadParts {
+    pub look: Look,
     pub housing: Vec<Instance>,
     /// Those that are lit.
     pub lenses: Vec<Instance>,
@@ -118,6 +161,12 @@ impl HeadParts {
             self.lenses.push(lit);
         }
         match h.bracket {
+            // Clamped to the post above and below the middle.
+            Some(Bracket::Rear) if self.look == Look::Built => self.tubes.extend([-0.36, 0.36].map(|y| part(
+                rig * Mat4::from_translation(Vec3::new(0.0, y, -0.2))
+                    * Mat4::from_rotation_x(PI / 2.0)
+                    * Mat4::from_scale(Vec3::new(0.55, 0.16, 0.55)),
+            ))),
             Some(Bracket::Rear) => self.tubes.push(part(
                 rig * Mat4::from_translation(Vec3::new(0.0, 0.0, -0.18))
                     * Mat4::from_rotation_x(PI / 2.0)
@@ -129,7 +178,12 @@ impl HeadParts {
             }
             None => {}
         }
-        if let Some((center, height)) = h.post {
+        if let Some((mut center, mut height)) = h.post {
+            // Up past the upper clamp.
+            if self.look == Look::Built {
+                height = height.max(h.position[1] + 0.48);
+                center[1] = height / 2.0;
+            }
             self.masts.push(part(Mat4::from_translation(v(center)) * Mat4::from_scale(Vec3::new(1.4, height as f32, 1.4))));
         }
         if let Some((start, end)) = h.arm {
@@ -156,12 +210,12 @@ mod gpu {
     use crate::render::glb::Part;
     use crate::render::material::{Alpha, Lamp, MaterialParams};
     use crate::render::model::{GpuModel, Uploader};
-    use crate::render::quality::Quality;
+    use crate::render::quality::{Quality, BROWSER_DETAIL};
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::sight;
 
     struct Models {
-        fast: bool,
+        look: Look,
         housing: ModelId,
         lens: ModelId,
         tube: ModelId,
@@ -207,22 +261,23 @@ mod gpu {
     }
 
     impl Signals {
-        fn models(&mut self, r: &mut Renderer, fast: bool) -> &Models {
+        fn models(&mut self, r: &mut Renderer, look: Look) -> &Models {
+            let fast = look == Look::Fast;
             let up = r.uploader();
             let graphite = || MaterialParams { double_sided: true, ..matte(0.46) };
             let models = self.models.get_or_insert_with(|| Models {
-                fast,
-                housing: r.add_model(housing(fast).upload(&up, graphite(), graphite())),
+                look,
+                housing: r.add_model(housing(look).upload(&up, graphite(), graphite())),
                 tube: r.add_model(tube(fast).upload(&up, steel(), steel())),
                 mast: r.add_model(mast(fast).upload(&up, steel(), steel())),
                 lens: r.add_model(lens(&up)),
             });
-            if models.fast != fast {
+            if models.look != look {
                 // Reuse the slots when switching detail level.
-                r.replace_model(models.housing, housing(fast).upload(&up, graphite(), graphite()));
+                r.replace_model(models.housing, housing(look).upload(&up, graphite(), graphite()));
                 r.replace_model(models.tube, tube(fast).upload(&up, steel(), steel()));
                 r.replace_model(models.mast, mast(fast).upload(&up, steel(), steel()));
-                models.fast = fast;
+                models.look = look;
             }
             models
         }
@@ -238,8 +293,12 @@ mod gpu {
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
-            let fast = f.quality == Quality::Fast;
-            let mut parts = HeadParts::default();
+            let look = match f.quality {
+                Quality::Fast => Look::Fast,
+                _ if BROWSER_DETAIL => Look::Built,
+                _ => Look::Full,
+            };
+            let mut parts = HeadParts { look, ..Default::default() };
             if f.layers.has(Toggle::Signals) {
                 let signals_only = f.layers.has(Toggle::SignalsOnly);
                 let lights = if signals_only {
@@ -278,7 +337,7 @@ mod gpu {
                     }
                 }));
             }
-            let m = self.models(r, fast);
+            let m = self.models(r, look);
             let (housing, lens, tube, mast) = (m.housing, m.lens, m.tube, m.mast);
             set_instances(r, housing, &parts.housing);
             set_instances(r, lens, &parts.lenses);
@@ -308,11 +367,33 @@ mod tests {
         assert_eq!(parts.housing.len(), 3);
         assert_eq!(parts.lenses.len(), 2);
         assert!(parts.masts.len() >= 2 && !parts.tubes.is_empty());
-        assert!(!housing(false).is_empty() && housing(true).triangles() < housing(false).triangles());
+        assert!(!housing(Look::Full).is_empty() && housing(Look::Fast).triangles() < housing(Look::Full).triangles());
         // All of a light turns to glass together.
-        let mut glass = HeadParts::default();
-        heads(&lights, &[]).iter().for_each(|h| glass.add(h, 0.4));
-        let all = [glass.housing, glass.lenses, glass.tubes, glass.masts].concat();
-        assert!(all.len() > 8 && all.iter().all(Instance::fading));
+        for look in [Look::Full, Look::Built] {
+            let mut glass = HeadParts { look, ..Default::default() };
+            heads(&lights, &[]).iter().for_each(|h| glass.add(h, 0.4));
+            let all = [glass.housing, glass.lenses, glass.tubes, glass.masts].concat();
+            assert!(all.len() > 8 && all.iter().all(Instance::fading));
+        }
+    }
+
+    #[test]
+    fn a_built_head_hangs_on_its_post_and_clears_its_neighbour() {
+        let light = MountedLight { x: 20., y: 5., height: 2.6, yaw: 0., state: 1 };
+        let mut parts = HeadParts { look: Look::Built, ..Default::default() };
+        parts.add(&heads(&[light], &[])[0], 1.);
+        let ends = |i: &Instance| [-0.5, 0.5].map(|y| Mat4::from_cols_array_2d(&i.model).transform_point3(Vec3::Y * y));
+        let [foot, top] = ends(&parts.masts[0]);
+        assert!(foot.y.abs() < 1e-5);
+        assert_eq!(parts.tubes.len(), 2);
+        for tube in &parts.tubes {
+            let [a, b] = ends(tube);
+            assert!(a.y < top.y && a.y.max(b.y) < 2.6 + 0.6);
+            // From behind the board into the post, 28 cm behind the lenses.
+            let depth = [a, b].map(|p| -20. - p.z);
+            assert!(depth[0].min(depth[1]) < 0.133 && depth[0].max(depth[1]) > 0.27, "{depth:?}");
+        }
+        let size = housing(Look::Built).stand();
+        assert!(size.x < 0.77 && size.y < 1.4, "{size}");
     }
 }

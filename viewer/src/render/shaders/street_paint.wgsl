@@ -183,9 +183,11 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     // Tyres wear it thin in patches, finer than a pixel further out.
     let close = 1.0 - smoothstep(0.05, 0.2, max(foot.x, foot.y));
     let worn = mix(0.5, grain(in.tile * 5.0), close) * 0.5 + grain(in.tile * 0.45) * 0.5;
-    cover *= mix(0.62, 0.94, smoothstep(0.3, 0.62, worn));
-    let ink = mix(vec3f(0.62, 0.63, 0.62), vec3f(0.68, 0.40, 0.025), in.dash.z);
-    var lit = env_lit(ink, vec3f(0.0, 1.0, 0.0), in.world);
+    cover *= mix(0.64, 0.94, smoothstep(0.3, 0.62, worn));
+    // The recorded paint's albedo and light (paint.wgsl), or a line would
+    // change colour where one takes over from the other.
+    let ink = mix(vec3f(0.49, 0.48, 0.445), vec3f(0.56, 0.33, 0.036), in.dash.z) * (0.90 + 0.2 * worn);
+    var lit = ink * adapted(env_lit(vec3f(1.0), vec3f(0.0, 1.0, 0.0), in.world), 0.75);
     // Glass beads return the beam.
     lit += ink * headlights(in.world, vec3f(0.0, 1.0, 0.0)) * 0.6;
     let c = finish(mix(lit, air(in.world), haze(in.world)));

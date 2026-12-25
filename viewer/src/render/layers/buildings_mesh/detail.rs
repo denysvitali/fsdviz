@@ -78,6 +78,17 @@ impl Builder<'_> {
         self.out.indices.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
     }
 
+    /// A quad that knows its size, for the 3D map to draw bars on.
+    fn rail(&mut self, a: Vec3, u: Vec3, v: Vec3, colour: [u8; 4]) {
+        let k = self.out.vertices.len();
+        self.quad(a, u, v, colour);
+        for (vertex, (along, up)) in self.out.vertices[k..].iter_mut().zip([(0, 0), (127, 0), (127, 255), (0, 255)]) {
+            vertex.wall = [u, v].map(|side| (100. * side.length()).round() as u16);
+            vertex.normal[3] = along;
+            vertex.colour[3] = up;
+        }
+    }
+
     // Counterclockwise local axes, right handed with up. Open at the back.
     pub fn ledge(&mut self, a: Vec3, u: Vec3, v: Vec3, h: f32, colour: [u8; 4]) {
         let z = Vec3::Z * h;
@@ -96,9 +107,9 @@ impl Builder<'_> {
             self.ledge(front, width, v, 0.18, [211, 205, 192, 255]);
             let rail = front + Vec3::Z * 0.18 + v * 0.06;
             let glass = [78, 97, 101, 255];
-            self.quad(rail, width, Vec3::Z * 0.8, glass);
-            self.quad(rail + width, v * 0.94, Vec3::Z * 0.8, glass);
-            self.quad(rail + v * 0.94, -v * 0.94, Vec3::Z * 0.8, glass);
+            self.rail(rail, width, Vec3::Z * 0.8, glass);
+            self.rail(rail + width, v * 0.94, Vec3::Z * 0.8, glass);
+            self.rail(rail + v * 0.94, -v * 0.94, Vec3::Z * 0.8, glass);
             self.quad(rail + Vec3::Z * 0.8, width, Vec3::Z * 0.075, [42, 44, 42, 255]);
         }
     }

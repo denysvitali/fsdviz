@@ -4,34 +4,51 @@
 //! and facing +Z at heading 0. Cones, bins and posts are reported without
 //! a heading, so their shapes stay close to round.
 use super::lettering::polyline;
-use super::traffic_mesh::{hex, Mesh};
+use super::traffic_mesh::{hex, Ink::{Gloss, Metal}, Mesh};
 use crate::analysis::obstacles::{hump, Obstacle, BUMP};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::PI;
 
 const WHITE: u32 = 0xeceee9;
 const BLACK: u32 = 0x1d1f22;
+/// Retroreflective sheeting: greyer than paint, and smooth.
+const SHEET: u32 = 0xd9dcda;
 
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
-/// A 70 cm traffic cone: black square foot, orange body, two white bands.
+/// A 70 cm traffic cone: black square foot, orange body, two reflective
+/// bands. Its lowest hand is scuffed.
 fn cone(m: &mut Mesh) {
-    let (foot, top, r0, r1) = (0.035, 0.7, 0.14, 0.025);
+    let (foot, top, r0, r1) = (0.035, 0.7, 0.14, 0.028);
     let radius = |y: f32| r0 + (r1 - r0) * (y - foot) / (top - foot);
-    m.rounded_box(v(0.0, foot / 2.0, 0.0), v(0.38, foot, 0.38), hex(BLACK), 0.01);
-    m.lathe(Mat4::IDENTITY, &[Vec2::new(r0, foot), Vec2::new(r1, top), Vec2::new(0.0, top)], 24, hex(0xf2581b));
+    let at = |y: f32, out: f32| Vec2::new(radius(y) + out, y);
+    m.rounded_box(v(0.0, foot / 2.0, 0.0), v(0.38, foot, 0.38), hex(BLACK), 0.012);
+    m.lathe(Mat4::IDENTITY, &[Vec2::new(r0 + 0.025, foot), Vec2::new(r0 + 0.012, foot + 0.018), at(foot + 0.03, 0.)], 24, hex(0xa8431f));
+    m.lathe(Mat4::IDENTITY, &[at(foot + 0.03, 0.), at(0.13, 0.)], 24, hex(0xc94a1c));
+    m.lathe(Mat4::IDENTITY, &[at(0.13, 0.), at(top - 0.012, 0.), Vec2::new(r1 - 0.01, top), Vec2::new(r1 - 0.014, top - 0.03), Vec2::new(0.0, top - 0.03)], 24, hex(0xe4531d));
     for (lo, hi) in [(0.3, 0.42), (0.5, 0.57)] {
-        let at = Mat4::from_translation(Vec3::Y * (lo + hi) / 2.0);
-        m.cylinder(at, [radius(hi) + 0.004, radius(lo) + 0.004], hi - lo, 24, hex(WHITE), false);
+        m.lathe(Mat4::IDENTITY, &[at(lo, 0.), at(lo, 0.003), at(lo, 0.003), at(hi, 0.003), at(hi, 0.003), at(hi, 0.)], 24, Gloss(SHEET));
     }
 }
 
-/// A water-filled plastic barrier block with a white top stripe.
+/// A water-filled plastic barrier block: a broad foot, a narrow top and a
+/// white band. Its ends hook into the next one.
 fn barrier(m: &mut Mesh) {
-    m.rounded_box(v(0.0, 0.4, 0.0), v(1.0, 0.8, 0.5), hex(0xd8371f), 0.06);
-    m.rounded_box(v(0.0, 0.62, 0.0), v(1.01, 0.14, 0.51), hex(WHITE), 0.03);
+    let (red, white) = (hex(0xb5301f), hex(0xdadcd6));
+    let ring = |y: f32, half: f32| [y, 0., 0., 0.49, half];
+    let profile = |m: &mut Mesh, rings: &[[f32; 5]], ink| m.loft(Mat4::IDENTITY, rings, 0.09, 28, ink);
+    profile(m, &[ring(0., 0.24), ring(0.03, 0.25), ring(0.14, 0.25), ring(0.3, 0.16), ring(0.52, 0.13)], red);
+    profile(m, &[ring(0.52, 0.134), ring(0.68, 0.122)], white);
+    profile(m, &[ring(0.68, 0.118), ring(0.77, 0.11), ring(0.8, 0.09)], red);
+    for side in [-1.0f32, 1.0] {
+        // Slots for a forklift, and a reflector on either face.
+        for x in [-0.22, 0.22] { m.rounded_box(v(x, 0.075, side * 0.245), v(0.2, 0.07, 0.016), hex(0x33180f), 0.004); }
+        m.rounded_box(v(0., 0.6, side * 0.126), v(0.2, 0.07, 0.016), Gloss(SHEET), 0.004);
+    }
+    m.cylinder(Mat4::from_translation(v(0.49, 0.38, 0.)), [0.035; 2], 0.6, 12, red, true);
+    m.cylinder(Mat4::from_translation(v(0.25, 0.805, 0.)), [0.035; 2], 0.03, 12, hex(BLACK), true);
 }
 
 /// Lost loads, one of them per debris report: a parcel burst open, a wheel, a
@@ -45,7 +62,7 @@ fn debris(m: &mut Mesh, which: usize) {
             m.rounded_box(v(-0.18, 0.402, -0.04), v(0.5, 0.006, 0.36), inside, 0.002);
             for (side, open) in [(-1., 0.5), (1., 1.1)] {
                 let flap = at * Mat4::from_translation(v(side * 0.3, 0.2, 0.)) * Mat4::from_rotation_z(-side * open);
-                m.block(flap * Mat4::from_translation(v(side * 0.12, 0., 0.)), v(0.24, 0.01, 0.44), card);
+                m.box_at(flap * Mat4::from_translation(v(side * 0.12, 0., 0.)), v(0.24, 0.01, 0.44), card, 0.);
             }
             m.rounded_box(v(0.36, 0.09, 0.2), v(0.3, 0.18, 0.26), hex(0xe5d3ad), 0.012);
         }
@@ -57,72 +74,91 @@ fn debris(m: &mut Mesh, which: usize) {
         }
         _ => {
             for z in [-0.34, 0., 0.34] {
-                m.block(Mat4::from_translation(v(0., 0.05, z)), v(1.05, 0.1, 0.09), hex(0xb08f5c));
+                m.box_at(Mat4::from_translation(v(0., 0.05, z)), v(1.05, 0.1, 0.09), hex(0xb08f5c), 0.);
             }
             for (i, x) in [-0.46, -0.23, 0., 0.27, 0.5].into_iter().enumerate() {
                 let askew = [0., 0.03, -0.02, 0.22, -0.5][i];
-                m.block(Mat4::from_translation(v(x, 0.112, 0.)) * Mat4::from_rotation_y(askew), v(0.14, 0.024, 0.8), wood);
+                m.box_at(Mat4::from_translation(v(x, 0.112, 0.)) * Mat4::from_rotation_y(askew), v(0.14, 0.024, 0.8), wood, 0.);
             }
         }
     }
 }
 
-/// A wheelie bin: dark body, lid, two wheels at the back.
+/// A wheelie bin: a body that widens upwards, a sloping lid with its
+/// handle, two wheels at the back.
 fn bin(m: &mut Mesh) {
-    let body = hex(0x3b4a40);
-    m.rounded_box(v(0.0, 0.5, 0.0), v(0.58, 0.9, 0.7), body, 0.04);
-    m.rounded_box(v(0.0, 0.97, 0.0), v(0.62, 0.05, 0.76), body, 0.02);
-    for side in [-1.0, 1.0] {
-        m.cylinder(Mat4::from_translation(v(side * 0.27, 0.1, 0.3)) * Mat4::from_rotation_z(PI / 2.0), [0.1; 2], 0.06, 12, hex(BLACK), true);
+    let (body, lid) = (hex(0x34423a), hex(0x2b3830));
+    m.loft(Mat4::IDENTITY, &[[0.05, 0., -0.02, 0.21, 0.24], [0.08, 0., -0.02, 0.23, 0.26], [0.9, 0., 0., 0.28, 0.34], [0.9, 0., 0., 0.3, 0.36], [0.94, 0., 0., 0.3, 0.36]], 0.16, 28, body);
+    let sloped = Mat4::from_translation(v(0., 0.955, 0.)) * Mat4::from_rotation_x(0.05);
+    m.loft(sloped, &[[-0.01, 0., -0.01, 0.31, 0.375], [0.02, 0., -0.01, 0.31, 0.375], [0.045, 0., -0.01, 0.27, 0.33]], 0.2, 28, lid);
+    m.limb(v(-0.24, 0.95, 0.4), v(0.24, 0.95, 0.4), 0.016, lid);
+    for side in [-1.0f32, 1.0] {
+        m.limb(v(side * 0.2, 0.93, 0.34), v(side * 0.2, 0.95, 0.4), 0.014, lid);
+        m.cylinder(Mat4::from_translation(v(side * 0.27, 0.1, 0.3)) * Mat4::from_rotation_z(PI / 2.0), [0.1; 2], 0.05, 16, hex(BLACK), true);
     }
+    m.limb(v(-0.25, 0.1, 0.3), v(0.25, 0.1, 0.3), 0.014, hex(BLACK));
+    m.rounded_box(v(0., 0.62, -0.312), v(0.16, 0.12, 0.01), hex(0xb9bdb6), 0.003);
 }
 
-/// A water-filled crash barrel: yellow, with a black lid and foot.
+/// A water-filled crash barrel: yellow, ribbed, with a reflective band and
+/// a black lid and foot.
 fn drum(m: &mut Mesh) {
-    let (yellow, black) = (hex(0xf0bd18), hex(BLACK));
-    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.42, 0.0), Vec2::new(0.42, 0.06), Vec2::new(0.4, 0.08)], 24, black);
-    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.39, 0.08), Vec2::new(0.43, 0.32), Vec2::new(0.39, 0.36), Vec2::new(0.43, 0.6), Vec2::new(0.39, 0.84)], 24, yellow);
-    m.lathe(Mat4::IDENTITY, &[Vec2::new(0.43, 0.84), Vec2::new(0.43, 0.9), Vec2::new(0.3, 0.95), Vec2::new(0.0, 0.95)], 24, black);
-    m.cylinder(Mat4::from_translation(Vec3::Y * 0.46), [0.418; 2], 0.12, 24, hex(WHITE), false);
+    let (yellow, black) = (hex(0xd9a514), hex(BLACK));
+    let turn = |m: &mut Mesh, points: &[[f32; 2]], ink| m.lathe(Mat4::IDENTITY, &points.iter().map(|&p| Vec2::from(p)).collect::<Vec<_>>(), 28, ink);
+    turn(m, &[[0.42, 0.0], [0.42, 0.06], [0.42, 0.06], [0.39, 0.075]], black);
+    turn(m, &[[0.39, 0.075], [0.41, 0.25], [0.425, 0.28], [0.425, 0.31], [0.41, 0.34], [0.41, 0.6], [0.425, 0.63], [0.425, 0.66], [0.41, 0.69], [0.39, 0.86]], yellow);
+    turn(m, &[[0.41, 0.4], [0.414, 0.4], [0.414, 0.4], [0.414, 0.54], [0.414, 0.54], [0.41, 0.54]], Gloss(SHEET));
+    turn(m, &[[0.39, 0.86], [0.43, 0.86], [0.43, 0.86], [0.43, 0.905], [0.415, 0.92], [0.3, 0.935], [0.28, 0.95], [0.0, 0.95]], black);
 }
 
-/// A 1 m roadside delineator post with a black band.
+/// A 1 m roadside delineator post: a slightly domed top, a black band and
+/// the reflector in it.
 fn pole(m: &mut Mesh) {
-    m.cylinder(Mat4::from_translation(Vec3::Y * 0.5), [0.055, 0.06], 1.0, 12, hex(WHITE), true);
-    m.cylinder(Mat4::from_translation(Vec3::Y * 0.82), [0.058; 2], 0.16, 12, hex(BLACK), false);
+    let turn = |m: &mut Mesh, points: &[[f32; 2]], ink| m.lathe(Mat4::IDENTITY, &points.iter().map(|&p| Vec2::from(p)).collect::<Vec<_>>(), 14, ink);
+    turn(m, &[[0.062, 0.], [0.06, 0.12]], hex(0xb3b3aa));
+    turn(m, &[[0.06, 0.12], [0.055, 0.96], [0.045, 0.99], [0., 1.]], hex(WHITE));
+    turn(m, &[[0.0585, 0.72], [0.0575, 0.9]], hex(BLACK));
+    turn(m, &[[0.0605, 0.78], [0.06, 0.84]], Gloss(SHEET));
 }
 
 /// A red and white barrier boom across 3.2 m, its post on the left.
 fn arm(m: &mut Mesh) {
-    m.rounded_box(v(-1.75, 0.5, 0.0), v(0.25, 1.0, 0.25), hex(0x7d858c), 0.02);
+    let grey = hex(0x7d858c);
+    m.rounded_box(v(-1.75, 0.03, 0.0), v(0.34, 0.06, 0.34), hex(0x4a5056), 0.015);
+    m.rounded_box(v(-1.75, 0.53, 0.0), v(0.25, 0.96, 0.25), grey, 0.025);
+    m.rounded_box(v(-1.75, 1.03, 0.0), v(0.29, 0.05, 0.29), hex(0x4a5056), 0.02);
+    m.rounded_box(v(-1.75, 0.62, 0.127), v(0.17, 0.5, 0.01), hex(0x6c747b), 0.004);
+    m.rounded_box(v(-1.6, 0.95, 0.15), v(0.34, 0.14, 0.03), hex(0x4a5056), 0.01);
     for i in 0..8 {
-        let ink = hex(if i % 2 == 0 { 0xc81e24 } else { WHITE });
-        let at = Mat4::from_translation(v(-1.4 + 0.4 * i as f32, 0.95, 0.0)) * Mat4::from_rotation_z(PI / 2.0);
-        m.cylinder(at, [0.05; 2], 0.4, 10, ink, i == 7);
+        let ink = if i % 2 == 0 { Gloss(0xb3231f) } else { Gloss(SHEET) };
+        m.rounded_box(v(-1.4 + 0.4 * i as f32, 0.95, 0.15), v(0.4, 0.09, 0.045), ink, 0.012);
     }
+    m.rounded_box(v(1.61, 0.95, 0.15), v(0.02, 0.1, 0.055), hex(BLACK), 0.008);
 }
 
 /// A crash cushion marker: black chevrons on a yellow panel.
 fn crush_marker(m: &mut Mesh) {
     for side in [-1.0, 1.0] {
-        m.rounded_box(v(side * 0.25, 0.3, -0.02), v(0.05, 0.6, 0.05), hex(0x7d858c), 0.01);
+        m.rounded_box(v(side * 0.25, 0.3, -0.02), v(0.05, 0.6, 0.05), Metal(0x8a9296), 0.01);
     }
-    m.rounded_box(v(0.0, 0.75, 0.0), v(0.6, 0.9, 0.03), hex(0xf2c318), 0.01);
+    m.rounded_box(v(0.0, 0.75, 0.0), v(0.6, 0.9, 0.03), Gloss(0xdfae16), 0.01);
     let front = Mat4::from_translation(v(0.0, 0.0, 0.017));
     for y in [0.48, 0.75, 1.02] {
         polyline(m, front, &[Vec2::new(-0.22, y - 0.12), Vec2::new(0.0, y), Vec2::new(0.22, y - 0.12)], 0.07, hex(BLACK));
     }
 }
 
-/// A 3.6 m field gate: two posts and three rails.
+/// A 3.6 m field gate of galvanised tube: two posts, five rails and a brace.
 fn gate(m: &mut Mesh) {
-    let metal = hex(0x6b7a72);
+    let metal = Metal(0x8a9296);
     for side in [-1.0, 1.0] {
-        m.cylinder(Mat4::from_translation(v(side * 1.8, 0.6, 0.0)), [0.06; 2], 1.2, 12, metal, true);
+        m.cylinder(Mat4::from_translation(v(side * 1.8, 0.6, 0.0)), [0.06; 2], 1.2, 14, hex(0x6b6357), true);
+        m.limb(v(side * 1.68, 0.22, 0.), v(side * 1.68, 1.12, 0.), 0.024, metal);
+        for y in [0.4, 0.95] { m.limb(v(side * 1.82, y, 0.), v(side * 1.66, y, 0.), 0.016, metal); }
     }
-    for y in [0.4, 0.75, 1.1] {
-        m.cylinder(Mat4::from_translation(v(0.0, y, 0.0)) * Mat4::from_rotation_z(PI / 2.0), [0.03; 2], 3.6, 8, metal, true);
-    }
+    for y in [0.24, 0.42, 0.62, 0.85, 1.1] { m.limb(v(-1.7, y, 0.), v(1.7, y, 0.), 0.021, metal); }
+    m.limb(v(-1.66, 0.26, 0.), v(0., 1.09, 0.), 0.016, metal);
+    m.limb(v(0., 0.24, 0.), v(0., 1.1, 0.), 0.018, metal);
 }
 
 /// A hump 3.6 m across the lane, in yellow and black. The stripes are one

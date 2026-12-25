@@ -415,23 +415,27 @@ fn network_edge(world: vec2f) -> f32 {
     return 4.0 - 8.0 * map_at(roads, map_coords(world)).r;
 }
 
-// The network through a cubic filter, four bilinear taps: no trace of the
-// 0.75 m grid in the kerbs. Metres past the edge, and how far inside a
-// roundabout's island. The coarse map lies too far off to show its own.
-fn network_smooth(at: Place) -> vec2f {
-    let around = far_map(roads, at).rg;
-    if (at.share.x <= 0.0) { return vec2f(4.0 - 8.0 * around.r, around.g); }
-    let size = vec2f(textureDimensions(roads));
-    let p = at.near * size - 0.5;
+// A map through a cubic filter, four bilinear taps: no trace of its grid in the
+// kerbs.
+fn cubic(map: texture_2d<f32>, tiles: sampler, uv: vec2f) -> vec4f {
+    let size = vec2f(textureDimensions(map));
+    let p = uv * size - 0.5;
     let f = fract(p);
     let g = 1.0 - f;
     let far = (4.0 - 6.0 * g * g + 3.0 * g * g * g) / 6.0 + f * f * f / 6.0;
     let near = 1.0 - far;
     let a = (floor(p) - 0.5 + (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0 / near) / size;
     let b = (floor(p) + 1.5 + f * f * f / 6.0 / far) / size;
-    let low = mix(textureSampleLevel(roads, photo_sampler, a, 0.0).rg, textureSampleLevel(roads, photo_sampler, vec2f(b.x, a.y), 0.0).rg, far.x);
-    let high = mix(textureSampleLevel(roads, photo_sampler, vec2f(a.x, b.y), 0.0).rg, textureSampleLevel(roads, photo_sampler, b, 0.0).rg, far.x);
-    let field = mix(low, high, far.y) * at.share.x + around;
+    let low = mix(textureSampleLevel(map, tiles, a, 0.0), textureSampleLevel(map, tiles, vec2f(b.x, a.y), 0.0), far.x);
+    let high = mix(textureSampleLevel(map, tiles, vec2f(a.x, b.y), 0.0), textureSampleLevel(map, tiles, b, 0.0), far.x);
+    return mix(low, high, far.y);
+}
+
+// Metres past the edge of the network, and how far inside a roundabout's
+// island. The coarse map lies too far off to show its own grid.
+fn network_smooth(at: Place) -> vec2f {
+    var field = far_map(roads, at).rg;
+    if (at.share.x > 0.0) { field += at.share.x * cubic(roads, photo_sampler, at.near).rg; }
     return vec2f(4.0 - 8.0 * field.r, field.g);
 }
 
@@ -474,12 +478,18 @@ fn laid_walk(here: vec4f, road: Laid) -> vec2f {
     return vec2f(road.walk, road.known * (1.0 - smoothstep(2.5, 3.5, 4.0 - 5.8 * here.b)));
 }
 
+// Where a place is on the ground the car's lanes are kept on.
+fn seen_at(world: vec2f) -> vec2f {
+    let t = aerial.lanes;
+    return vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w);
+}
+
 fn observed(world: vec2f) -> vec4f {
     let t = aerial.lanes;
     if (sunk || dot(t.xy, t.xy) < 0.5) {
         return vec4f(0.0);
     }
-    let at = vec2f(world.x * t.x + world.y * t.y + t.z, world.y * t.x - world.x * t.y + t.w);
+    let at = seen_at(world);
     // WebGL2 allows one sampler per texture, so both use the repeating one.
     if (settled()) {
         // Fixed to the ground, it wraps around past the haze.
@@ -572,8 +582,12 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
     if (settled()) {
         // It has the driven path and holds still. Its outline already includes
         // kerb margins and parked rows (laid/course.rs).
-        ink = 4.0 - 5.8 * seen.b;
-        let own = 4.0 - 8.0 * seen.r;
+        // It meets the margins around paint in creases, which show as teeth
+        // along a kerb unless the filter is smooth.
+        var laid_edge = seen;
+        if (abs(4.0 - 8.0 * seen.r) < 1.5) { laid_edge = cubic(lanes, asphalt_sampler, seen_at(world) / 768.0); }
+        ink = 4.0 - 5.8 * laid_edge.b;
+        let own = 4.0 - 8.0 * laid_edge.r;
         estimate = min(ink, mix(rounded_union(mapped.x, own + 3.0 * mapped.y, 1.0), own, road.known));
     } else {
         // Where the map has the road, its kerb wins over a seen edge a little

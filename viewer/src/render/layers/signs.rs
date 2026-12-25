@@ -14,25 +14,44 @@ use crate::log::model::Landmark;
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::{FRAC_PI_4, PI};
 
-/// The steel pole (unit height) of a sign, stout enough to hold a pixel from
-/// afar.
-pub fn pole() -> Mesh {
+/// The steel pole (unit height) of a sign: a tapered one, stout enough to
+/// hold a pixel from afar, or a `tube`.
+pub fn pole(tube: bool) -> Mesh {
     let mut m = Mesh::new();
-    m.cylinder(Mat4::IDENTITY, [0.052, 0.06], 1.0, 12, hex(0x91989f), true);
+    m.cylinder(Mat4::IDENTITY, if tube { [SLIM; 2] } else { [0.052, 0.06] }, 1.0, 12, hex(0x91989f), true);
     m
 }
 
-/// The steel back of a speed face, 5.5 cm thick, centred on its plate
-/// (square and diamond are four-sided prisms).
-pub fn back(shape: FaceShape) -> Mesh {
+/// What holds a sign, seen from the frame of its back: two rails and their
+/// clamps, and the end of the pole, which [`pole`] leaves at the middle.
+pub fn bracket() -> Mesh {
     let mut m = Mesh::new();
-    let upright = Mat4::from_rotation_x(PI / 2.0);
+    // The pole's axis (`Symbol::sign_parts`).
+    let axis = -0.07;
+    for y in [-0.12, 0.12] {
+        m.rounded_box(Vec3::new(0.0, y, -0.010), Vec3::new(0.34, 0.03, 0.048), hex(0x9aa1a7), 0.0);
+        m.rounded_box(Vec3::new(0.0, y, axis), Vec3::new(0.084, 0.036, 0.084), hex(0x7d848a), 0.008);
+    }
+    m.cylinder(Mat4::from_translation(Vec3::new(0.0, 0.08, axis)), [SLIM; 2], 0.18, 12, hex(0x91989f), true);
+    m
+}
+
+/// Radius of a tubular sign post, metres.
+const SLIM: f32 = 0.03;
+
+/// The steel back of a speed face, centred on its plate (square and diamond
+/// are four-sided prisms): 5.5 cm thick, or the `sheet` it is, right behind
+/// the face.
+pub fn back(shape: FaceShape, sheet: bool) -> Mesh {
+    let mut m = Mesh::new();
+    let (z, thick) = if sheet { (0.0215, 0.012) } else { (0.0, 0.055) };
+    let upright = Mat4::from_translation(Vec3::Z * z) * Mat4::from_rotation_x(PI / 2.0);
     let (at, radius, sides) = match shape {
         FaceShape::Disc => (upright, 0.39, 48),
         FaceShape::Square => (upright * Mat4::from_rotation_y(FRAC_PI_4), 0.37 * std::f32::consts::SQRT_2, 4),
         FaceShape::Diamond => (upright, 0.5, 4),
     };
-    m.cylinder(at, [radius; 2], 0.055, sides, hex(0x91989f), true);
+    m.cylinder(at, [radius; 2], thick, sides, hex(0x91989f), true);
     m
 }
 
@@ -51,6 +70,8 @@ pub fn face_outline(shape: FaceShape) -> Vec<Vec2> {
 pub struct SignParts {
     pub poles: Vec<Instance>,
     pub backs: Vec<(FaceShape, Instance)>,
+    /// One behind every sign.
+    pub brackets: Vec<Instance>,
     /// Speed faces: outline, and the fs_sign design and digits in it.
     pub faces: Vec<(FaceShape, Instance)>,
     /// Plates and markings by class.
@@ -101,13 +122,15 @@ impl SignParts {
         }
         let Some(p) = s.sign_parts() else { return };
         self.poles.push(part(Mat4::from_translation(v(p.pole)) * yaw * Mat4::from_scale(Vec3::new(1.0, p.height as f32, 1.0))));
+        let back = part(Mat4::from_translation(v(p.back)) * yaw);
+        self.brackets.push(back);
         match speed_face(s.kind) {
             Some(face) => {
                 let mut sign = part(at);
                 sign.lamps = sign_digits(s.digits());
                 sign.tint[0] = f32::from(face.style);
                 self.faces.push((face.shape, sign));
-                self.backs.push((face.shape, part(Mat4::from_translation(v(p.back)) * yaw)));
+                self.backs.push((face.shape, back));
             }
             None => self.plates.push((s.kind, part(at))),
         }
@@ -174,6 +197,7 @@ mod gpu {
     use crate::render::light::linear;
     use crate::render::material::{Lamp, MaterialParams};
     use crate::render::model::{GpuModel, Uploader};
+    use crate::render::quality::BROWSER_DETAIL;
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::sight;
 
@@ -199,6 +223,8 @@ mod gpu {
 
     struct Models {
         pole: ModelId,
+        /// The browser's signs only.
+        bracket: Option<ModelId>,
         faces: Vec<(FaceShape, ModelId)>,
         backs: Vec<(FaceShape, ModelId)>,
         plates: Vec<(u8, ModelId)>,
@@ -226,10 +252,10 @@ mod gpu {
         sight::rod(eye, body_z, [foot, foot + Vec3::Y * top], 0.3)
     }
 
-    /// Paint as bright as the lines, which glow a little to stay legible
-    /// (paint.wgsl).
+    /// Paint as bright as the lines (paint.wgsl), which glow a little in the
+    /// car. Makes up for the contact shade models get near the ground.
     fn glow(color: u32) -> [f32; 4] {
-        (linear(color) * 2.1).extend(1.).to_array()
+        (linear(color) * if BROWSER_DETAIL { 1.7 } else { 2.1 }).extend(1.).to_array()
     }
 
     /// Sets every model in `ids` to the instances with its key.
@@ -252,12 +278,13 @@ mod gpu {
                 let paint = matte(0.82);
                 let road = MaterialParams { base: glow(INK), ..paint.clone() };
                 let mut add = |m: Mesh, p: &MaterialParams| r.add_model(m.upload(&up, p.clone(), p.clone()));
-                let pole = add(pole(), &steel);
-                let backs = SHAPES.map(|s| (s, add(back(s), &steel))).to_vec();
+                let pole = add(pole(BROWSER_DETAIL), &steel);
+                let bracket = BROWSER_DETAIL.then(|| add(bracket(), &steel));
+                let backs = SHAPES.map(|s| (s, add(back(s, BROWSER_DETAIL), &steel))).to_vec();
                 let plates = plate_classes().map(|k| (k, add(plate(k), &paint))).collect();
                 let markings = marking_classes().map(|k| (k, add(marking(k), &road))).collect();
                 let faces = SHAPES.map(|s| (s, r.add_model(face(&up, s)))).to_vec();
-                Models { pole, faces, backs, plates, markings }
+                Models { pole, bracket, faces, backs, plates, markings }
             });
             let mut parts = SignParts::default();
             if f.layers.has(Toggle::Signs) {
@@ -277,6 +304,7 @@ mod gpu {
                 self.parking.borrow_mut().arrows.clear();
             }
             set_instances(r, models.pole, &parts.poles);
+            if let Some(id) = models.bracket { set_instances(r, id, &parts.brackets); }
             by_key(r, &models.backs, &parts.backs);
             by_key(r, &models.plates, &parts.plates);
             by_key(r, &models.faces, &parts.faces);
@@ -356,7 +384,7 @@ mod tests {
         parts.add(&Symbol { kind: 87, value: 35, x: 20.0, y: -4.0, height: 2.2, yaw: 0.0 }, 1.);
         parts.add(&Symbol { kind: 1, value: 0, x: 12.0, y: -3.0, height: 2.0, yaw: 0.0 }, 1.);
         parts.add(&Symbol { kind: 49, value: 0, x: 8.0, y: 0.0, height: 0.0, yaw: 0.0 }, 1.);
-        assert_eq!((parts.faces.len(), parts.backs.len(), parts.poles.len(), parts.plates.len(), parts.markings.len()), (2, 2, 3, 1, 1));
+        assert_eq!((parts.faces.len(), parts.backs.len(), parts.poles.len(), parts.brackets.len(), parts.plates.len(), parts.markings.len()), (2, 2, 3, 3, 1, 1));
         assert_eq!((parts.faces[1].0, parts.faces[1].1.tint[0], parts.faces[1].1.lamps), (FaceShape::Diamond, 8., sign_digits(35)));
         assert!((parts.faces[0].1.position() - Vec3::new(4.0, 2.2, -20.0)).length() < 1e-5);
         // All of a sign fades together.
@@ -366,11 +394,27 @@ mod tests {
     #[test]
     fn faces_fit_their_backs() {
         for shape in [FaceShape::Disc, FaceShape::Square, FaceShape::Diamond] {
-            let mut b = back(shape);
-            let half = b.stand() / 2.0;
-            for p in face_outline(shape) {
-                assert!(p.x.abs() <= half.x + 1e-3 && p.y.abs() <= half.y + 1e-3, "{shape:?} {p} {half}");
+            for sheet in [false, true] {
+                let half = back(shape, sheet).stand() / 2.0;
+                for p in face_outline(shape) {
+                    assert!(p.x.abs() <= half.x + 1e-3 && p.y.abs() <= half.y + 1e-3, "{shape:?} {p} {half}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn brackets_hide_behind_every_sign() {
+        let half = bracket().stand() / 2.0;
+        for shape in [FaceShape::Disc, FaceShape::Square, FaceShape::Diamond] {
+            let widest = face_outline(shape).iter().fold(Vec2::ZERO, |m, p| m.max(p.abs()));
+            assert!(half.x < widest.x && half.y < widest.y, "{shape:?} {half}");
+        }
+        let mut parts = SignParts::default();
+        parts.add(&Symbol { kind: 1, value: 0, x: 12.0, y: -3.0, height: 2.0, yaw: 0.7 }, 1.);
+        let at = |i: &Instance, p| Mat4::from_cols_array_2d(&i.model).transform_point3(p);
+        let axis = at(&parts.brackets[0], Vec3::new(0.0, 0.0, -0.07));
+        let pole = at(&parts.poles[0], Vec3::Y * 0.5);
+        assert!((axis - pole).length() < 1e-5, "{axis} {pole}");
     }
 }

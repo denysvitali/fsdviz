@@ -17,9 +17,10 @@ use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
 use crate::render::glb;
 use crate::render::material::{Alpha, Lamp, MaterialParams};
 use crate::render::model::{GpuModel, TrafficCopies, Uploader};
+use crate::render::quality::BROWSER_DETAIL;
 use crate::render::renderer::{ModelId, Renderer};
 use crate::render::sight::{self, BUMPER};
-use crate::render::uniforms::Instance;
+use crate::render::uniforms::{Instance, Palette};
 use glam::{Mat4, Vec2, Vec3};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -270,6 +271,15 @@ fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
     Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, turn_arrow, hazard, bracket }
 }
 
+/// Whoever rides in the open shows a jacket, not bodywork.
+fn palette(kind: Shape) -> Palette {
+    match kind {
+        Shape::Pedestrian | Shape::Bicycle => Palette::Clothing,
+        Shape::Animal => Palette::Animal,
+        _ => Palette::Vehicle,
+    }
+}
+
 // Stock warning and minor-warning tints are both red. The independent
 // closest-in-path gradient goes from clear through yellow to orange.
 // Sample it at the body centre, retaining the normal finish at level zero.
@@ -332,15 +342,17 @@ impl SceneLayer for Traffic {
         for s in &mut pools.slots {
             s.instances.clear();
         }
-        // The selected GLB already includes tyre contacts and a soft
-        // underbody patch. Borrow only the projected lobe when the sun
-        // pass is off. Scale it to the actual car, including its height.
-        if let Some(size) = f.body_size.filter(|_| r.live.is_some_and(|d| d.unshadowed())) {
+        // Live, the selected GLB already includes tyre contacts and a soft
+        // underbody patch: borrow only the projected lobe while the sun pass
+        // is off. A replay's car needs the patch as well. Scale it to the
+        // actual car, including its height.
+        let recorded = r.recorded.is_some();
+        if let Some(size) = f.body_size.filter(|_| recorded || r.live.is_some_and(|d| d.unshadowed())) {
             if let Some(v) = pools.vehicles.first().and_then(Option::as_ref) {
                 let s = Vec3::new(size.x / v.size.x, size.y, size.z / v.size.z);
                 let centre = Mat4::from_translation(Vec3::new(0., 0.009, f.body_z));
                 let mut shadow = Instance::new(centre * Mat4::from_scale(s));
-                shadow.lamps[3] = 1; // cast only
+                shadow.lamps[3] = u8::from(!recorded); // cast only
                 pools.push(v.ground, shadow);
             }
         }
@@ -435,14 +447,14 @@ impl SceneLayer for Traffic {
             let spill = if lights && r.night && r.live.is_some() {
                 wheel.map_or(0, |p| (((p.speed.abs() - 0.45) / 2.).clamp(0., 1.) * 255.) as u8)
             } else { 0 };
-            // Subtle variation keeps overlapping silhouettes legible.
-            // These neutral finishes are illustrative and stable per ID.
+            // Illustrative and stable per ID. On the car's pane and among raw
+            // signals, greys just keep overlapping silhouettes legible.
             const NEUTRALS: [u32; 6] = [0xbec3c8, 0x535c69, 0xe2e4e5, 0x9299a1, 0x343d4c, 0xb9b5ac];
             let finish = |i: Instance| {
                 let base = if service.is_some() {
                     i.with_tint(0xffffff) // the livery has the colours
-                } else if f.layers.landscape() {
-                    i.with_track_finish(u32::from(body.look))
+                } else if (BROWSER_DETAIL && !signals_only) || f.layers.landscape() {
+                    i.with_track_finish(palette(kind), body.look)
                 } else {
                     i.with_tint(NEUTRALS[usize::from(body.look) % NEUTRALS.len()])
                 };
@@ -664,9 +676,32 @@ fn a_block_behind_the_camera_cannot_wash_out_the_car_or_mute_alerts() {
 }
 
 #[test]
+fn road_users_keep_a_colour_from_the_palette_of_their_class() {
+    let cases = [
+        (Shape::Sedan, Palette::Vehicle), (Shape::Bus, Palette::Vehicle), (Shape::Motorcycle, Palette::Vehicle), (Shape::Block, Palette::Vehicle),
+        (Shape::Pedestrian, Palette::Clothing), (Shape::Bicycle, Palette::Clothing), (Shape::Animal, Palette::Animal),
+    ];
+    for (kind, expected) in cases {
+        assert_eq!(palette(kind), expected, "{kind:?}");
+    }
+    let plain = Instance::new(Mat4::IDENTITY);
+    for own in [Palette::Vehicle, Palette::Clothing, Palette::Animal] {
+        let colors = own.colors();
+        for id in [0, 7, 14, u16::MAX] {
+            let tint = plain.with_track_finish(own, id).tint;
+            assert_eq!(tint, plain.with_track_finish(own, id).tint);
+            assert!(colors.iter().any(|&c| plain.with_tint(c).tint == tint));
+        }
+        for other in [Palette::Vehicle, Palette::Clothing, Palette::Animal] {
+            assert!(other == own || colors.iter().all(|c| !other.colors().contains(c)));
+        }
+    }
+}
+
+#[test]
 fn collision_overrides_headway_and_minor_requires_ego_indicator() {
     let mut track = crate::analysis::velocity::test_track(14, 8, 10., 0., 0.);
-    let base = Instance::new(Mat4::IDENTITY).with_track_finish(14);
+    let base = Instance::new(Mat4::IDENTITY).with_track_finish(Palette::Vehicle, 14);
     let red = base.with_tint(0xff1812).tint;
     for state in [0, 1, 3, 5, 6, 8, 255] {
         track.alert.state = state;

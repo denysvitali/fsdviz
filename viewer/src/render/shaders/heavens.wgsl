@@ -34,15 +34,118 @@ fn stars(d: vec3f, pixel: f32) -> vec3f {
     return mix(vec3f(0.72, 0.84, 1.), vec3f(1., 0.86, 0.70), b * b) * light;
 }
 
-fn cirrus(d: vec3f) -> f32 {
+// Ice cloud far above the cumulus: fibres combed along the wind, in
+// patches. `pixel` fades what would alias where the sheet flattens.
+fn cirrus(d: vec3f, pixel: f32) -> f32 {
     if (d.y < 0.02) {
         return 0.;
     }
-    let p = d.xz / (d.y + 0.13) + frame.compass.z * vec2f(0.0021, 0.0008);
-    let warp = cloud_noise(p * 0.9 + 9.) - 0.5;
-    let q = vec2f(p.x * 0.75 + p.y * 0.35, p.y * 1.9 - p.x * 0.6) + warp * 1.3;
-    let field = cloud_noise(q) * 0.6 + cloud_noise(q * 3.1 + 5.) * 0.4;
-    return smoothstep(0.46, 0.86, field) * smoothstep(0.02, 0.17, d.y);
+    let depth = 1. / (d.y + 0.16);
+    let p = d.xz * depth + frame.compass.z * vec2f(0.0006, 0.0002);
+    let warp = cloud_noise(p * 0.8 + 9.) - 0.5;
+    let q = vec2f(p.x * 0.80 + p.y * 0.60, p.y * 0.80 - p.x * 0.60) + warp * vec2f(0.5, 0.9);
+    let patches = cloud_noise(q * vec2f(0.55, 0.9) + 3.);
+    let fibres = cloud_noise(q * vec2f(0.9, 4.3)) * 0.6
+        + mix(0.5, cloud_noise(q * vec2f(2.1, 11.) + 5.), 1. - smoothstep(0.2, 0.5, pixel * depth * depth * 11.)) * 0.4;
+    return smoothstep(0.38, 0.85, patches) * smoothstep(0.22, 0.85, fibres) * smoothstep(0.03, 0.22, d.y);
+}
+
+// Cumulus stand on one condensation level, so farther rows sit lower and
+// smaller: each row halves the elevation and doubles the count around the
+// compass. A cell holds one cloud at most, drawn from the side as a heap on a
+// flat base, which keeps its shape down at the horizon where a flat sheet
+// would smear into streaks.
+const LOWEST_ROW: f32 = 0.036;
+const LOWEST_CELLS: f32 = 44.;
+
+// Billows about 0 on average, round on the outside and creased between.
+fn billows(q: vec2f, fine: f32) -> f32 {
+    // Each octave is turned, or the lattice shows as upright creases.
+    let r = vec2f(0.8 * q.x + 0.6 * q.y, 0.8 * q.y - 0.6 * q.x);
+    let broad = cloud_noise(q * 1.7) - 0.5;
+    let puffs = abs(2. * cloud_noise(r * 3.9 + 7.3) - 1.) - 0.35;
+    let curls = abs(2. * cloud_noise(vec2f(r.x + 0.5 * r.y, r.y - 0.5 * r.x) * 8.2 + 2.1) - 1.) - 0.35;
+    return 0.85 * broad + 0.34 * puffs + 0.17 * fine * curls;
+}
+
+// Radiance and coverage of the cloud in `row` along the ray, if any. `sun`
+// is the light's direction as seen facing the ray: right, up, behind us.
+fn cumulus(d: vec3f, azimuth: f32, row: f32, sun: vec3f, behind: vec3f, pixel: f32) -> vec4f {
+    let scale = exp2(row);
+    let cells = floor(LOWEST_CELLS / scale + 0.5);
+    let around = fract(azimuth / (2. * PI) + frame.compass.z * 6e-6 + row * 0.37) * cells;
+    let cell = floor(around);
+    let seed = vec2f(cell + 3.7, row * 19. + 11.3);
+    let a = cloud_hash(seed);
+    let b = cloud_hash(seed + 31.7);
+    if (a > 0.72) {
+        return vec4f(0.);
+    }
+    let size = fract(a * 13.7 + b * 3.1);
+    let base = LOWEST_ROW * scale * (1. + 0.65 * b);
+    // Half the width, as an angle, and the height over it.
+    let wide = 2. * PI / cells * (0.10 + 0.19 * size);
+    let tall = base * (0.16 + 0.22 * size + 0.14 * fract(b * 7.3));
+    let x = (around - cell - 0.5 + 0.45 * (1. - size) * (fract(a * 29.3) - 0.5)) * 2. * PI / cells / wide;
+    let y = (d.y - base) / tall;
+    if (x * x > 2.1 || y < -0.12 || y > 1.5) {
+        return vec4f(0.);
+    }
+    let q = vec2f(x, y * tall / wide) + 40. * vec2f(a, b);
+    let aa = pixel / wide;
+    let fine = 1. - smoothstep(0.03, 0.09, aa);
+    let relief = billows(q, fine);
+    let up = max(y, 0.);
+    let body = 0.86 - x * x - up * up * (0.7 + 0.5 * up) + relief;
+    // The base is level but not ruled.
+    let foot = smoothstep(-0.10, 0.10 + aa * wide / tall, y + 0.16 * relief);
+    let cover = smoothstep(0., 0.30 + 2. * aa, body) * foot;
+    if (cover <= 0.) {
+        return vec4f(0.);
+    }
+    // Puffs shade what lies away from the sun, the heap itself does more.
+    let slope = relief - billows(q + sun.xy * 0.16, fine);
+    let thick = smoothstep(0.1, 1.1, body);
+    let facing = x * sun.x * 0.40 + (up - 0.35) * (0.30 + 0.35 * sun.y) + 0.30 * sun.z;
+    let light = saturate(0.52 + facing + 1.15 * slope) * (1. - 0.40 * thick * saturate(-sun.z));
+    let shade = frame.sky.rgb * 0.50 + frame.horizon.rgb * (0.20 + 0.18 * light) + frame.ground.rgb * 0.10 * (1. - up) + city_glow(d) * 1.4;
+    // Dusk's glow paints the side that faces it and leaves the rest mauve.
+    var c = shade + frame.sun.rgb * (0.130 * light * (0.35 + 0.65 * light)) + frame.glow.rgb * (0.04 + 0.28 * light * light);
+    // Light leaks through the thin rim around the sun.
+    let forward = saturate(-sun.z);
+    let f4 = forward * forward * forward * forward;
+    c += frame.sun.rgb * (0.075 * f4 * f4 * (1. - thick));
+    // Kilometres of air: the lowest row is barely there.
+    return vec4f(mix(behind, c, smoothstep(0.015, 0.19, base) * 0.72 + 0.22), cover);
+}
+
+struct Clouds {
+    light: vec3f,
+    cover: f32,
+}
+
+// Two rows can overlap: the nearer stands higher and in front.
+fn heaps(d: vec3f, behind: vec3f, pixel: f32) -> Clouds {
+    var out = Clouds(vec3f(0.), 0.);
+    if (d.y < LOWEST_ROW * 0.9 || d.y > 0.8) {
+        return out;
+    }
+    let flat = normalize(d.xz);
+    let azimuth = atan2(flat.y, flat.x);
+    // The sun at its drawn height, the moon once it carries the light.
+    let toward = to_compass(select(frame.solar.xyz, frame.to_sun.xyz, frame.scenery.w > 0.8));
+    let sun = vec3f(dot(toward.xz, vec2f(-flat.y, flat.x)), toward.y, -dot(toward, d));
+    let row = floor(log2(d.y / (LOWEST_ROW * 0.95)));
+    for (var i = 0; i < 2; i++) {
+        let at = row - f32(i);
+        if (at >= 0. && at < 4. && out.cover < 0.98) {
+            let cloud = cumulus(d, azimuth, at, sun, behind, pixel);
+            let seen = cloud.a * (1. - out.cover);
+            out.light += cloud.rgb * seen;
+            out.cover += seen;
+        }
+    }
+    return out;
 }
 
 // The lunar disk, four times its real size: a sphere lit from the sun's
@@ -82,28 +185,36 @@ fn fs_heavens(in: SkyOut) -> @location(0) vec4f {
     let dir = normalize(far.xyz / far.w - frame.camera.xyz);
     let pixel = length(fwidth(dir));
     var c = heavens(dir);
+    var heap = Clouds(vec3f(0.), 0.);
+    var veil = 0.;
     if (dir.y > 0.) {
+        let air = c;
         let d = to_compass(dir);
         let night = frame.scenery.w;
-        let cloud = cirrus(d);
-        if (night > 0.02) {
-            let clear = (1. - 0.85 * cloud) * smoothstep(0.015, 0.16, dir.y);
+        veil = cirrus(d, pixel);
+        heap = heaps(d, air, pixel);
+        if (night > 0.02 && heap.cover < 0.98) {
+            let clear = (1. - 0.75 * veil) * smoothstep(0.015, 0.16, dir.y);
             c += stars(d, pixel) * (night * night * clear);
         }
         c = lunar(dir, c, pixel);
         let t = 0.5 + 0.5 * dot(dir, frame.solar.xyz);
-        let lining = frame.glow.rgb * (0.25 + 1.5 * t * t * t * t * t * t);
-        c = mix(c, frame.horizon.rgb * 1.04 + 0.12 * frame.sky.rgb + lining, (0.46 + 0.16 * smoothstep(0., 0.4, frame.glow.r)) * mix(0.65, 1., night) * cloud);
+        let t4 = t * t * t * t;
+        let ice = frame.horizon.rgb * 0.80 + frame.sky.rgb * 0.30 + frame.glow.rgb * (0.30 + 1.2 * t4 * t4);
+        c = mix(c, ice, veil * mix(0.55, 0.30, night));
     }
-    // The solar disk, veiled by the horizon's haze.
+    // The solar disk in its aureole, reddened and dimmed by the haze below.
     let s = frame.solar.xyz;
     let r = length(dir - s);
-    if (s.y > -0.02 && r < 0.5) {
-        let veil = smoothstep(-0.004, 0.012, dir.y);
+    if (s.y > -0.02 && r < 0.6) {
+        let clear = smoothstep(-0.004, 0.012, dir.y) * (1. - 0.5 * veil);
         let light = normalize(frame.sun.rgb + 1e-4);
-        let disk = 1. - smoothstep(0.0125 - pixel, 0.0125 + pixel, r);
-        c += light * veil * (7. * disk + 0.30 * exp2(-r * 34.) + 0.10 * exp2(-r * 10.));
+        let disk = 1. - smoothstep(0.0105 - pixel, 0.0105 + pixel, r);
+        // Forward scatter falls off like one over the angle, not like a ball.
+        let aureole = max(0.0085 / (r + 0.016) - 0.0138, 0.);
+        c += light * clear * (7. * disk + aureole);
     }
+    c = c * (1. - heap.cover) + heap.light;
     // A long gradient needs less than one 8-bit step of noise.
     let noise = cloud_hash(in.clip.xy) - 0.5;
     return vec4f(finish(c) + noise / 255., 1.);

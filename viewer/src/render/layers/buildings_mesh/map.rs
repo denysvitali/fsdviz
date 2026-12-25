@@ -15,6 +15,8 @@ const TILES: u32 = 7;
 const GABLE: u32 = 8;
 const DECK: u32 = 9;
 pub const SPILL: u32 = 10;
+/// An apartment wall with balconies: their shade and French windows.
+const BALCONIES: u32 = 11;
 /// Wall flags above the storey count (bits 24–29).
 const UNDER_GABLE: u32 = 1 << 30;
 const SHOP: u32 = 1 << 31;
@@ -46,6 +48,14 @@ struct Built {
     ridge: Option<([Vec2; 2], f32, f32)>,
     /// Outer edges with shops below.
     shops: Vec<usize>,
+    /// Long edges have them, while there is room.
+    balconies: bool,
+}
+
+impl Built {
+    fn balcony(&self, edge: usize, length: f32) -> bool {
+        self.balconies && (7.0..=46.0).contains(&length) && !self.shops.contains(&edge)
+    }
 }
 
 /// Like [`super::mesh_chunk`], for the 3D map. Far chunks go without `fine`
@@ -111,7 +121,7 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     let rings: Vec<&[[f32; 2]]> = plan.rings[part.rings.clone()].iter().map(|r| &plan.points[r.clone()]).collect();
     let net = rings.iter().map(|r| area(r)).sum::<f64>() as f32;
     let style = Style::of(part, net);
-    let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new() };
+    let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new(), balconies: false };
     let covering = covering(part, &rings, &style, net, fine);
     let rise = match &covering {
         Covering::Wings(_, rise) | Covering::Slopes(_, _, rise) => *rise,
@@ -128,6 +138,10 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
             p.distance_squared(q) > 36. && faces_street(p, q, streets)
         }).collect();
     }
+    let pitch = b.eaves / f32::from(b.floors);
+    // Far walls keep the shade of balconies they go without.
+    b.balconies = part.min_height == 0. && style.usage == Use::Apartments && (2..=12).contains(&b.floors)
+        && (2.45..4.6).contains(&pitch) && style.roll(2) < 0.7;
     walls(part, &rings, &b, wings, out);
     let mut m = Builder { out, id };
     match &covering {
@@ -216,7 +230,6 @@ fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mu
         Use::Commercial => 3,
         Use::Industrial => 4,
     };
-    let id = b.id | (kind << 20) | (u32::from(b.floors.min(63)) << 24);
     let outer = rings[0];
     let length = |i: usize| Vec2::from(outer[i]).distance_squared(outer[(i + 1) % outer.len()].into());
     // Shops have their own doors.
@@ -230,6 +243,8 @@ fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mu
             }
             let shop = r == 0 && b.shops.contains(&i);
             let flags = if shop { SHOP } else { 0 } | if under_gable(p, q, wings) { UNDER_GABLE } else { 0 };
+            let kind = if r == 0 && b.balcony(i, len) { BALCONIES } else { kind };
+            let id = b.id | (kind << 20) | (u32::from(b.floors.min(63)) << 24);
             let u = if lo == 0. && r == 0 && Some(i) == entrance { -127 } else { 127 };
             let mut normal = snorm([(q.y - p.y) / len, (p.x - q.x) / len, 0.]);
             let base = out.vertices.len() as u32;
@@ -432,13 +447,10 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
         units(&mut m, plan, part, b, cap);
     }
     let floors = u32::from(b.floors);
-    let pitch = b.eaves / floors as f32;
-    if part.min_height == 0. && b.style.usage == Use::Apartments && (2..=12).contains(&floors) && (2.45..4.6).contains(&pitch) && b.style.roll(2) < 0.7 {
-        for i in (0..ring.len()).filter(|i| !b.shops.contains(i)) {
-            let (a, u) = edge(i);
-            if (7.0..=46.0).contains(&u.length()) && room(&m, 36 * (floors as usize - 1)) {
-                m.balconies(a, u, floors, pitch);
-            }
+    for i in 0..ring.len() {
+        let (a, u) = edge(i);
+        if b.balcony(i, u.length()) && room(&m, 36 * (floors as usize - 1)) {
+            m.balconies(a, u, floors, b.eaves / floors as f32);
         }
     }
 }
@@ -598,6 +610,27 @@ mod tests {
             link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
         });
         assert!((spill(&plan) + 3.2).abs() < 0.01);
+    }
+
+    #[test]
+    fn walls_know_their_balconies_and_rails_their_size() {
+        let mut plan = plan_of(&[[0., 0.], [20., 0.], [20., 5.], [0., 5.]], 12.);
+        plan.parts[0].design.usage = Use::Apartments;
+        plan.parts[0].design.roof = Roof::Flat;
+        let mut seen = 0;
+        for east in 0..20 {
+            // The look follows the place.
+            plan.parts[0].min[0] = 8. * east as f32;
+            plan.parts[0].max[0] = plan.parts[0].min[0] + 20.;
+            let (out, _) = mesh(&plan, CHUNK_VERTICES);
+            let walls = out.vertices.iter().filter(|v| (v.id >> 20) & 15 == BALCONIES).count();
+            let rails: Vec<_> = out.vertices.iter().filter(|v| (v.id >> 20) & 15 == TRIM && v.wall[1] == 80).collect();
+            // The two long walls, three storeys each, three sides of a rail.
+            assert!(matches!((walls, rails.len()), (0, 0) | (8, 72)), "{walls} {}", rails.len());
+            assert!(rails.iter().all(|v| [99, 800].contains(&v.wall[0])));
+            seen += walls;
+        }
+        assert!((8..160).contains(&seen));
     }
 
     #[test]

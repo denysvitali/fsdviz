@@ -61,15 +61,63 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     return out;
 }
 
+// Scene to ground axes, about the car.
+fn paint_axes(p: vec2f) -> vec2f {
+    let o = flat.pose.xy;
+    return vec2f(p.x * o.y - p.y * o.x, -p.x * o.x - p.y * o.y);
+}
+
+struct Wear {
+    left: f32, // share of the paint left
+    tone: f32,
+    chip: f32, // metres the edge gives way
+}
+
+// Thermoplastic on tarmac. Tyres take it in patches, off the tops of the
+// stones first. Everything fades to its average below a pixel, so a line is
+// as strong far away as near, and never worn enough to look like a gap.
+fn worn(world: vec2f, dx: vec2f, dy: vec2f) -> Wear {
+    let xy = paint_axes(world) + flat.pose.zw;
+    let pixel = max(length(dx), length(dy));
+    let stones = textureSampleGrad(asphalt_map, tile_sampler, xy / 4.6, paint_axes(dx) / 4.6, paint_axes(dy) / 4.6).a * (255. / 180.) - 1.;
+    var broad = 0.5;
+    if (pixel < 0.8) {
+        broad = mix(cloud_noise(xy * 1.3), 0.5, smoothstep(0.2, 0.8, pixel));
+        if (pixel < 0.09) {
+            broad += 0.36 * (cloud_noise(xy * 11.3) - 0.5) * (1. - smoothstep(0.03, 0.09, pixel));
+        }
+    }
+    let tops = saturate(0.4 + 2.2 * stones);
+    let rubbed = smoothstep(0.35, 0.95, broad);
+    return Wear(1. - 0.08 * tops - rubbed * (0.12 + 0.36 * tops), 1. + 0.45 * stones - 0.22 * (broad - 0.5), 0.02 * stones);
+}
+
+// Daylight on it as on the road, so that it lies in the same shade. At night
+// its glass beads return the beam, compressed: one line reads as one line
+// near and far. Beyond the beam the lanes keep enough light to read.
+fn enamel_light(world: vec3f) -> vec3f {
+    let up = vec3f(0., 1., 0.);
+    let sun = frame.sun.rgb / PI * max(frame.to_sun.y, 0.) * sun_visibility(world, up);
+    let day = adapted(sun + frame.sky.rgb + sky_average() * frame.sky.w * 0.7, 0.75);
+    let beam = headlights(world, up);
+    return mix(day, vec3f(0.33, 0.35, 0.40), 0.85 * frame.scenery.w) + 1.35 * beam / (0.8 + dot(beam, vec3f(0.33)));
+}
+
 @fragment
 fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     let fast = flat.mode.x > 0.5;
     let simple = flat.mode.y > 0.5;
     let aa = max(0.0001, fwidth(in.edge.x));
+    let along = dpdx(in.world.xz);
+    let down = dpdy(in.world.xz);
+    var wear = Wear(1., 1., 0.);
+    if (recorded_light() && simple) {
+        wear = worn(in.world.xz, along, down);
+    }
     // A line keeps about 1.4 pixels far away, so it doesn't thin to grey.
-    let half_width = max(in.edge.y, aa * select(0.42, 0.72, recorded_light()));
+    let half_width = max(in.edge.y - wear.chip, aa * select(0.42, 0.72, recorded_light()));
     let line = clamp((half_width - abs(in.edge.x)) / aa + 0.5, 0.0, 1.0);
-    var coverage = select(1.0, line, in.edge.y > 0.0);
+    var coverage = select(1.0, line, in.edge.y > 0.0) * wear.left;
     coverage *= 1. - remembered(seen_map, clamp_sampler, flat.memory, flat.seen, in.world.xz);
     if (!fast && !simple) {
         // The stripes pick up the road's cracks (surface.ts paintCoverage).
@@ -86,14 +134,18 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
     let r = length(in.world.xz);
     // The paint of a laid road goes on until its dashes are finer than the
     // pixels, wherever the camera is.
-    let pixel = max(length(dpdx(in.world.xz)), length(dpdy(in.world.xz)));
+    let pixel = max(length(along), length(down));
     let laid = (1.0 - smoothstep(1.2, 3.0, pixel)) * (1.0 - smoothstep(240.0, 310.0, r));
     let alpha = coverage * slot * select(1.0 - smoothstep(61.0, 94.0, r), laid, flat.mode.w > 0.5);
     if (simple) {
         // White and yellow on asphalt, graphite and cyan on plain ground.
         // The alpha carries the same lane confidence in both palettes.
         var paint = in.ink.rgb;
-        if (flat.mode.y > 1.5) {
+        if (recorded_light()) {
+            // Driven-on thermoplastic reflects just under half of the light.
+            let fresh = select(in.ink.rgb, in.color * 0.64, flat.mode.y > 1.5);
+            paint = fresh * wear.tone * enamel_light(in.world);
+        } else if (flat.mode.y > 1.5) {
             let intensity = select(1.18, 0.85, frame.zenith.w > 0.5);
             let bright = min(in.color * intensity, vec3f(1.0));
             let shade = sun_visibility(in.world, vec3f(0., 1., 0.));
@@ -108,14 +160,6 @@ fn fs_paint(in: PaintOut) -> @location(0) vec4f {
                 let enamel = clamp(0.51 + grain * 1.35, 0.6, 1.18);
                 paint = in.color * enamel * live_enamel(pos, shade);
             }
-        }
-        if (recorded_light()) {
-            // Glass beads in the paint return the beam. Beyond it the
-            // lanes keep enough light to read.
-            // Compress the beam: one line reads as one line near and far.
-            let dark = mix(frame.tint.rgb, vec3f(0.42, 0.45, 0.51), 0.85 * frame.scenery.w);
-            let beam = headlights(in.world, vec3f(0., 1., 0.));
-            paint = paint * dark + in.color * 0.62 * beam / (0.8 + dot(beam, vec3f(0.33)));
         }
         let c = finish(mix(paint, air(in.world), haze(in.world)));
         return vec4f(c, 1.0) * (alpha * in.ink.a);
@@ -244,6 +288,8 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     } else if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
         let path = recorded_path(inside, distance, in.guide.z - flat.paint.x, in.plan, in.guide.w > 0., vec2f(inside_step, at_step));
         color = path.rgb;
+        // The shade of the street runs on across it, or it would hover.
+        color *= mix(1., 0.85 + 0.15 * sun_visibility(in.world, vec3f(0., 1., 0.)), 1. - frame.scenery.w);
         alpha = path.a * smoothstep(0., clamp(in.guide.z * 0.3, 0.01, 1.8), distance);
     } else if (in.guide.w > 1.5) {
         alpha *= 1. - smoothstep(0.32, 1., side);

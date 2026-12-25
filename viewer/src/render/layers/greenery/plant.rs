@@ -304,7 +304,8 @@ pub fn street_tree([east, north]: [f64; 2], apart: f64) -> Plant {
     let r = random((east * 2.) as i32 as u32, (north * 2.) as i32 as u32);
     let height = 8. + 1.5 * r[0];
     let radius = (height * 0.3).min(0.46 * apart as f32);
-    Plant { at: Vec2::ZERO, height, radius, species: Species::Broadleaf, seed: r[1], rank: 0., seen: true, placed: true, root: Root::default() }
+    // One kind for the whole row: planes have the lowest seeds (canopy.wgsl).
+    Plant { at: Vec2::ZERO, height, radius, species: Species::Broadleaf, seed: r[1] * 0.3, rank: 0., seen: true, placed: true, root: Root::default() }
 }
 
 pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piece>) {

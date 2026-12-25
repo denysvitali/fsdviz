@@ -10,7 +10,7 @@ struct Works {
 @group(1) @binding(8) var<uniform> works: Works;
 
 const CONCRETE = 0u;
-const ASPHALT = 1u;
+const ROADWAY = 1u;
 const RAILWAY = 2u;
 const RAIL = 3u;
 const SHADE = 4u;
@@ -182,7 +182,7 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     }
     let noise = grain(in.local + vec2f(0.0, in.world.y)) - 0.5;
     var base = vec3f(0.40, 0.39, 0.365) * (1.0 + 0.16 * noise);
-    if (in.finish == ASPHALT) {
+    if (in.finish == ROADWAY) {
         base = deck_top(in.local, width, aa, noise);
     } else if (in.finish == LAID) {
         base = laid(in.local, width, aa, noise);

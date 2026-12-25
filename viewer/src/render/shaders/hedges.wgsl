@@ -13,14 +13,14 @@ struct Strip {
 }
 
 // Half the profile, across and up. A hedge is clipped square, with the
-// shoulders just taken off.
+// shoulders just taken off, or well rounded on the web.
 fn profile(k: u32, hedge: bool) -> vec2f {
     let j = min(k, 5u - k);
     var p = vec2f(1.0, 0.0);
     if (j == 1u) {
-        p = select(vec2f(1.0, 1.0), vec2f(1.03, 0.90), hedge);
+        p = select(vec2f(1.0, 1.0), select(vec2f(1.03, 0.90), vec2f(1.0, 0.76), REPLAY), hedge);
     } else if (j == 2u) {
-        p = select(vec2f(1.0, 1.0), vec2f(0.84, 1.0), hedge);
+        p = select(vec2f(1.0, 1.0), select(vec2f(0.84, 1.0), vec2f(0.60, 1.0), REPLAY), hedge);
     }
     return vec2f(select(p.x, -p.x, k < 3u), p.y);
 }
@@ -40,7 +40,12 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
     let ground = select(ends.xy, ends.zw, end == 1u) + along * past + side * (p.x * size.y);
 
     var out: Strip;
-    out.world = vec3f(ground.x, lift_at(ground) + p.y * size.x, ground.y);
+    var height = size.x;
+    if (REPLAY && hedge) {
+        // No clipping is level. By place and gently, so pieces of a line meet.
+        height *= 0.94 + 0.12 * cloud_noise(ground_enu(ground - side * (p.x * size.y)) * 0.14);
+    }
+    out.world = vec3f(ground.x, lift_at(ground) + p.y * height, ground.y);
     let face = i >> 2u;
     // Flat faces, rounded at the shoulders only.
     let flat = (face == 1u && point == 2u) || face == 2u || (face == 3u && point == 3u);
@@ -79,6 +84,37 @@ fn panels(in: Strip, pixel: f32) -> vec3f {
     return mix(panel, vec3f(0.17, 0.18, 0.18), steel) * mix(0.6, 1.0, smoothstep(0.0, 0.5, y));
 }
 
+// Shoots that stand out of a clipped face over a dark inside.
+fn foliage(in: Strip, n: vec3f, pixel: f32) -> vec3f {
+    let ground = ground_enu(in.world.xz);
+    let y = in.world.y;
+    let clumps = solid_noise(vec3f(ground, y) * 3.1) - 0.5;
+    // Each is gone before it is finer than a pixel.
+    let seen = 1.0 - smoothstep(vec2f(0.04, 0.016), vec2f(0.13, 0.05), vec2f(pixel));
+    var shoots = 0.0;
+    var leaves = 0.0;
+    if (seen.x > 0.0) {
+        shoots = (solid_noise(vec3f(ground, y * 0.8) * 10.0) - 0.5) * seen.x;
+    }
+    if (seen.y > 0.0) {
+        leaves = (solid_noise(vec3f(ground, y) * 37.0) - 0.5) * seen.y;
+    }
+    // Ragged where the outline turns away from the eye.
+    let facing = dot(n, normalize(frame.camera.xyz - in.world));
+    if (facing > 0.0 && facing < 0.06 + 0.55 * (shoots + leaves)) {
+        discard;
+    }
+    let proud = saturate(0.55 + 0.25 * clumps + 0.75 * shoots + 0.70 * leaves);
+    var green = mix(vec3f(0.044, 0.080, 0.038), vec3f(0.066, 0.104, 0.045), saturate(0.5 + 0.9 * clumps));
+    // New growth on top, bare at the foot, black inside.
+    green *= mix(vec3f(1.0), vec3f(1.18, 1.14, 0.95), max(n.y, 0.0));
+    green *= mix(0.12, 1.45, proud * proud) * mix(0.40, 1.0, smoothstep(0.0, 0.55, in.at.y));
+    green *= select(0.3, 1.0, facing > 0.0);
+    let along = vec3f(n.z, 0.0, -n.x);
+    let bent = normalize(n + along * (1.0 * shoots + 1.1 * leaves + 0.25 * clumps) + vec3f(0.0, 0.18 + 0.7 * leaves - 0.6 * shoots, 0.0));
+    return env_lit(green, bent, in.world) * (1.0 + 0.9 * frame.scenery.w);
+}
+
 @fragment
 fn fs_hedge(in: Strip) -> @location(0) vec4f {
     let n = normalize(in.normal);
@@ -89,6 +125,9 @@ fn fs_hedge(in: Strip) -> @location(0) vec4f {
     }
     if (in.look.x != HEDGE) {
         return env_out(wall(in.world, n, in.look.y, in.look.y, n.y > 0.6, pixel), in.world);
+    }
+    if (REPLAY) {
+        return env_out(foliage(in, n, pixel), in.world);
     }
     // Clumps, shoots and leaves, fixed to the ground, each gone before it
     // is finer than a pixel.
@@ -156,6 +195,10 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         let post = bars(in.at.x, 2.0, 0.12, px.x) * band(y, 0.0, foot + 0.06, px.y);
         alpha = max(beam, post);
         colour = mix(vec3f(0.30, 0.31, 0.33), vec3f(0.55, 0.57, 0.60), beam);
+        if (REPLAY) {
+            // Dull zinc, dirtier in the valley between the waves.
+            colour = mix(vec3f(0.24, 0.25, 0.26), vec3f(0.36, 0.37, 0.38), beam) * (1.0 - 0.25 * beam * cos((y - foot) * 39.0));
+        }
         bent = normalize(n + vec3f(0.0, 0.9 * beam * cos((y - foot) * 39.0), 0.0));
     } else {
         let top = in.look.y - 0.08;
@@ -166,6 +209,22 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         let mesh = 0.22 * band(y, 0.10, top, px.y);
         colour = vec3f(0.40, 0.41, 0.42);
         alpha = max(max(post, rail), max(picket, mesh));
+        if (REPLAY) {
+            // Painted iron, with less of a veil between the bars.
+            colour = vec3f(0.085, 0.092, 0.092);
+            alpha = max(max(post, rail), max(picket, 0.5 * mesh));
+            bent = normalize(n + vec3f(0.0, 0.9 * rail, 0.0));
+        }
+    }
+    if (REPLAY) {
+        // Metal shows the sky and a soft streak of sun.
+        let eye = normalize(frame.camera.xyz - in.world);
+        let shine = schlick(dot(bent, eye)) * 0.5 + 0.12;
+        let half_way = normalize(eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
+        let glint = pow(saturate(dot(bent, half_way)), 24.0) * 0.5;
+        let metal = env_lit(colour, bent, in.world) + shine * sky_reflection(reflect(-eye, bent), 0.6) * frame.sky.w
+            + glint * shine * frame.sun.rgb / PI;
+        return vec4f(env_out(metal, in.world).rgb, alpha);
     }
     return vec4f(env_out(env_lit(colour, bent, in.world), in.world).rgb, alpha);
 }

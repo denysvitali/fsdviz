@@ -7,6 +7,7 @@
 
 const MEADOW: vec3f = vec3f(54.0, 80.0, 33.0) / 255.0; // land.rs
 const WALK: f32 = 1.9; // kerb and sidewalk, metres
+const RAISED: f32 = 0.10; // height of a kerb
 
 struct Site {
     p: vec2f,    // ground metres
@@ -35,9 +36,18 @@ fn blades(s: Site) -> f32 {
 fn lawn(colour: vec3f, s: Site) -> vec3f {
     let broad = patches(s, 31.0) + 0.6 * patches(s, 9.0);
     let tufts = patches(s, 0.48) + 0.8 * patches(s, 0.17);
-    let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.70) * vec3f(0.50, 0.55, 0.40);
+    let weeds = patches(s, 2.6);
     let straw = vec3f(1.55, 1.12, 0.95);
-    let dry = saturate(0.12 + 0.55 * broad + 0.6 * patches(s, 2.6));
+    if (recorded_light()) {
+        let dry = saturate(0.22 + 0.9 * broad + 0.9 * weeds);
+        // Lush and bluish to young and yellow, straw only where it is driest.
+        let green = mix(vec3f(dot(colour, LUMA)), colour, 0.66) * vec3f(0.35, 0.39, 0.30);
+        let hue = mix(vec3f(0.93, 1.0, 1.05), vec3f(1.08, 1.01, 0.90), saturate(0.5 + 0.8 * broad - 0.9 * weeds));
+        let shade = 1.0 + 0.24 * broad + 0.55 * tufts + 0.35 * weeds + 3.4 * blades(s);
+        return green * hue * mix(vec3f(1.0), straw, 0.6 * dry * dry) * clamp(shade, 0.3, 1.8);
+    }
+    let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.70) * vec3f(0.50, 0.55, 0.40);
+    let dry = saturate(0.12 + 0.55 * broad + 0.6 * weeds);
     let shade = 1.0 + 0.26 * broad + 0.40 * tufts + 0.5 * patches(s, 1.7) + 3.4 * blades(s);
     return grass * mix(vec3f(0.94, 1.0, 0.98), straw, dry * dry) * clamp(shade, 0.3, 1.8);
 }
@@ -53,37 +63,75 @@ fn crisp(raw: vec4f, s: Site) -> vec4f {
     return vec4f(plants, raw.yzw * ((1.0 - plants) / max(1.0 - raw.x, 0.02)));
 }
 
-// Mottled stone and gravel, coarser where nothing is paved.
-fn mineral(colour: vec3f, s: Site, loose: f32) -> vec3f {
-    let fine = patches(s, 0.11) + patches(s, 0.34);
+// Mottled stone and gravel, coarser where nothing is paved. The aggregate of
+// the asphalt passes for its pebbles.
+fn mineral(colour: vec3f, s: Site, loose: f32, aggregate: f32) -> vec3f {
+    var fine = patches(s, 0.11) + patches(s, 0.34);
+    if (recorded_light()) { fine += 2.4 * loose * aggregate; }
     return colour * (1.0 + 0.10 * patches(s, 6.0) + mix(0.16, 0.42, loose) * fine);
 }
 
 // Worn asphalt between the kerb and the back edge, a shade paler than the
-// street: the kerbstones are what sets the two apart.
-fn sidewalk(s: Site, aggregate: f32) -> vec3f {
-    return tarmac(vec3f(0.195), aggregate) * (1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5));
+// street: the kerbstones are what sets the two apart. Laid in bays, some of
+// them dug up since and darker.
+fn sidewalk(s: Site, aggregate: f32, station: Station) -> vec3f {
+    let worn = 1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5);
+    if (!recorded_light()) { return tarmac(vec3f(0.195), aggregate) * worn; }
+    let along = station.along / 2.4;
+    let bay = cloud_hash(vec2f(floor(along), station.angle + 5.0));
+    let joint = 1.0 - smoothstep(0.005, 0.014 + s.foot, 2.4 * abs(fract(along + 0.5) - 0.5));
+    let tone = 0.08 * (bay - 0.5) - 0.14 * step(0.88, bay) - 0.30 * joint * min(1.0, 0.02 / s.foot);
+    let stains = 0.14 * smoothstep(0.12, 0.38, patches(s, 0.9) + 0.5 * patches(s, 0.27));
+    // Finer than what a road is made of.
+    return tarmac(vec3f(0.142, 0.140, 0.136), 0.6 * aggregate) * (worn - stains) * (1.0 + tone * station.seen);
 }
 
-// Metres along the mapped road and its direction in 15° steps: joints
-// across the kerb stay put on the ground.
-fn kerb_station(s: Site, world: vec2f) -> vec2f {
-    let e = vec2f(0.9, 0.0);
-    let slope = vec2f(network_edge(world + e.xy) - network_edge(world - e.xy), network_edge(world + e.yx) - network_edge(world - e.yx));
-    let q = turned(slope + vec2f(1e-5, 0.0));
+// Metres along the road and its direction in 15° steps, so that joints across
+// the kerb stay put on the ground. Only where joints are `seen`.
+struct Station {
+    along: f32,
+    angle: f32,
+    seen: f32,
+}
+
+fn kerb_line(world: vec2f, own: bool) -> f32 {
+    if (own) { return 4.0 - 8.0 * observed(world).r; }
+    return network_edge(world);
+}
+
+fn kerb_station(s: Site, world: vec2f, known: f32) -> Station {
+    let seen = 1.0 - smoothstep(0.05, 0.08, s.foot);
+    if (seen <= 0.0) { return Station(0.0, 0.0, 0.0); }
+    // The road the recording laid has a kerb of its own, not the map's.
+    let own = known > 0.5 && recorded_light();
+    let e = vec3f(0.9, -0.45, 0.78);
+    let a = kerb_line(world + vec2f(e.x, 0.0), own);
+    let b = kerb_line(world + e.yz, own);
+    let c = kerb_line(world + vec2f(e.y, -e.z), own);
+    let q = turned(vec2f(a - 0.5 * (b + c) + 1e-5, 0.866 * (b - c)));
     let angle = round(atan2(q.y, q.x) * 12.0 / PI) * PI / 12.0;
-    return vec2f(dot(s.p, vec2f(-sin(angle), cos(angle))), angle);
+    return Station(dot(s.p, vec2f(-sin(angle), cos(angle))), angle, seen);
 }
 
-// Granite kerbstones: a worn light arris over a shaded face.
-fn kerbstone(d: f32, aa: f32, s: Site, world: vec2f) -> vec3f {
+// How far the face of a kerb covers the ground behind it as seen from the
+// camera, in metres: what makes a flat strip stand up.
+fn kerb_face(edge: Edge, world: vec3f, lip: f32) -> f32 {
+    if (!recorded_light()) { return 0.0; }
+    let ray = world - frame.camera.xyz;
+    return clamp(RAISED * lip * (1.0 - hill) * dot(ray.xz, edge.outward) / max(-ray.y, 0.5), 0.0, 0.3);
+}
+
+// Granite kerbstones, a metre each: a worn light arris over the face, whose
+// foot is dirty and in the shade of the gutter.
+fn kerbstone(d: f32, face: f32, aa: f32, s: Site, station: Station) -> vec3f {
     var stone = vec3f(0.340, 0.336, 0.324) * (1.0 + 0.30 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
-    if (s.foot < 0.08) {
-        let along = kerb_station(s, world);
-        let joint = 1.0 - smoothstep(0.004, 0.012 + s.foot, abs(fract(along.x) - 0.5));
-        stone *= 0.92 + 0.16 * cloud_hash(vec2f(floor(along.x), along.y)) - 0.35 * joint * min(1.0, 0.02 / s.foot);
-    }
-    return stone * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa, d));
+    let joint = 1.0 - smoothstep(0.004, 0.012 + s.foot, abs(fract(station.along) - 0.5));
+    let tone = 0.16 * cloud_hash(vec2f(floor(station.along), station.angle)) - 0.08;
+    stone *= 1.0 + station.seen * (tone - 0.35 * joint * min(1.0, 0.02 / max(s.foot, 0.005)));
+    if (!recorded_light()) { return stone * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa, d)); }
+    let arris = (1.0 - smoothstep(0.015, 0.03 + aa, abs(d - face))) * min(1.0, 0.03 / aa);
+    let foot = mix(0.75, 1.0, smoothstep(0.0, max(face, 0.03), d));
+    return stone * vec3f(0.82, 0.82, 0.80) * foot * (1.0 + 0.16 * arris);
 }
 
 // Open water in a breeze. Waves turn the facets one sees far out towards the
@@ -228,21 +276,26 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
 
         bare = 1.0 - kind.x - kind.w;
         let sealed = min(1.0, kind.y + hard) / max(1.0 - kind.x, 0.02);
-        if (kerbed > 0.05 || (textured() && (d < aa || (kind.x < 0.996 && sealed > 0.01)))) {
+        if (kerbed > 0.05 || (textured() && (d < aa || (kind.x < 0.996 && (sealed > 0.01 || recorded_light()))))) {
             aggregate = grain_at(tile.world, step);
         }
         if (d > -aa) {
             // Where the kerb ends the sidewalk narrows away: a cut looks like a
             // lost slab.
             let width = WALK * smoothstep(0.05, 0.85, kerbed);
-            let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, d));
+            // What lies as high as the kerb moves back behind its face.
+            let face = kerb_face(edge, tile.world, lip);
+            let level = d - face;
+            let walk = smoothstep(0.05, 0.25, kerbed) * (1.0 - smoothstep(width - aa, width + aa, level));
             if (walk < 1.0) {
                 var land = colour;
                 if (textured()) {
                     // The colours blur across a border too: no green on the stone.
                     if (kind.x < 0.996) {
-                        let grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
-                        land = mineral(grey, s, 1.0 - sealed);
+                        var grey = vec3f(colour.r, min(colour.g, 1.02 * max(colour.r, colour.b)), colour.b);
+                        // At a recording's exposure the map's palette would bleach.
+                        if (recorded_light()) { grey *= 0.62; }
+                        land = mineral(grey, s, 1.0 - sealed, aggregate);
                         if (sealed > 0.01) {
                             // Lots are worn asphalt, paler than the street.
                             land = mix(land, tarmac(grey, aggregate) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
@@ -271,24 +324,26 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
                     land *= mix(vec3f(1.0), vec3f(1.10, 1.06, 0.92), verge);
                     if (gravel > 0.0) {
                         bare = max(bare, gravel);
-                        land = mix(land, mineral(vec3f(0.150, 0.137, 0.110), s, 1.0), 0.7 * gravel);
+                        land = mix(land, mineral(vec3f(0.150, 0.137, 0.110), s, 1.0, aggregate), 0.7 * gravel);
                     }
                 }
                 if (frayed > 0.0 && d < 0.3) {
                     let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
-                    land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0), 0.75 * soil);
+                    land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0, aggregate), 0.75 * soil);
                 }
                 // The lawn or lot meets the back of the sidewalk in its shade.
                 base = land * (1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d)));
             }
-            if (walk > 0.003) {
-                base = mix(base, sidewalk(s, aggregate), walk);
-                bare = max(bare, walk);
-            }
             // An edging stone outlines sidewalks and islands.
-            let top = (1.0 - smoothstep(0.17 - aa, 0.17 + aa, d)) * min(1.0, 0.2 / aa);
-            if (top * lip > 0.003) {
-                base = mix(base, kerbstone(d, aa, s, world), top * lip);
+            let top = lip * (1.0 - smoothstep(0.17 - aa, 0.17 + aa, level)) * min(1.0, 0.2 / aa);
+            if (max(top, walk) > 0.003) {
+                let station = kerb_station(s, world, edge.known);
+                base = mix(base, sidewalk(s, aggregate, station), walk);
+                bare = max(bare, walk);
+                base = mix(base, kerbstone(d, face, aa, s, station), top);
+                let front = top * min(1.0, face / aa) * (1.0 - smoothstep(-aa, aa, level));
+                // `upward` lights the pixel: the face looks at the road.
+                upward = normalize(mix(upward, vec3f(-edge.outward.x, 0.2, -edge.outward.y), front));
             }
         }
     } else if (textured()) {
@@ -297,8 +352,16 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     let ashore = smoothstep(-aa, aa, d);
     if (d < aa) {
         let gutter = (1.0 - smoothstep(0.0, 0.42, -d)) * mix(0.12 * (1.0 - apron), 0.42, kerbed);
-        let paving = mix(tarmac_base(tile.world, aggregate, hybrid), vec3f(0.13, 0.139, 0.15), parking * 0.10);
-        base = mix(mix(paving * (1.0 - gutter), vec3f(0.79, 0.82, 0.86), stripe), base, ashore);
+        let paving = mix(tarmac_base(tile.world, s, aggregate, hybrid), vec3f(0.13, 0.139, 0.15), parking * 0.10);
+        var tar = paving * (1.0 - gutter);
+        if (recorded_light() && gutter > 0.0) {
+            // Grit and leaves collect along the kerb, in patches, and the kerb
+            // keeps the sky off the last hand's breadth.
+            let grit = gutter * (0.75 + 0.6 * patches(s, 1.3) + 0.3 * patches(s, 0.23));
+            let corner = 0.20 * kerbed * (1.0 - smoothstep(0.0, 0.14, -d));
+            tar = paving * (1.0 - saturate(grit) * vec3f(0.84, 0.90, 1.0)) * (1.0 - corner);
+        }
+        base = mix(mix(tar, vec3f(0.79, 0.82, 0.86), stripe), base, ashore);
     }
     // Open country keeps its meadow, whoever parks there.
     var pad = 0.0;
@@ -311,7 +374,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
-    var lit = env_lit(base, upward, tile.world);
+    var lit = asphalt_lit(base, upward, tile.world, 1.0 - ashore);
     lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, ashore)));
     let open_water = kind.w * ashore;
     if (open_water > 0.004) {
@@ -320,7 +383,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
 
-fn tarmac_base(world: vec3f, aggregate: f32, hybrid: bool) -> vec3f {
+fn tarmac_base(world: vec3f, s: Site, aggregate: f32, hybrid: bool) -> vec3f {
     var street = vec3f(0.116, 0.106, 0.099);
     if (hybrid) {
         // Use the surveyed median across the lanes. No camera pixels enter
@@ -335,6 +398,9 @@ fn tarmac_base(world: vec3f, aggregate: f32, hybrid: bool) -> vec3f {
         }
     }
     if (textured()) {
+        if (REPLAY && !hybrid) {
+            return ASPHALT_ALBEDO * asphalt_tone(s.p, s.step) * (1.0 + aggregate);
+        }
         street = tarmac(street * 1.12, aggregate);
     }
     return street;

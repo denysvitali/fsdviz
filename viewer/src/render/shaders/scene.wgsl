@@ -228,29 +228,36 @@ fn sky_average() -> vec3f {
     return mix(open, mix(frame.horizon.rgb, frame.zenith.rgb, 0.5), frame.ground.w);
 }
 
+// Film for the recorded light. The toe scales by luminance: subtracting it
+// from each channel, as below, turns grey shade blue. The shoulder starts
+// early enough to keep sunlit plaster apart from white. After dark the lamps
+// need the longer straight part.
+fn film(color: vec3f) -> vec3f {
+    let night = frame.scenery.w;
+    let y = max(dot(color, vec3f(0.2126, 0.7152, 0.0722)), 0.0);
+    return shoulder(color * (1.0 - mix(0.022, 0.009, night) / (y + 0.05)), mix(0.55, 0.76, night));
+}
+
 // Khronos PBR Neutral (three.js NeutralToneMapping).
 fn neutral(color: vec3f) -> vec3f {
-    let start = 0.76;
-    let desaturation = 0.15;
     let x = min(color.r, min(color.g, color.b));
     let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
     // Preserve dark finishes and low-contrast glass against the night
     // ground while retaining the highlight roll-off on bright lamps.
-    // Under a recorded sky the full toe would turn every shadow teal.
-    var toe = select(1.0, 0.22, frame.zenith.w > 0.5);
-    if (recorded_light()) {
-        toe = mix(0.52, 0.22, frame.scenery.w);
-    }
-    var c = color - offset * toe;
+    return shoulder(color - offset * select(1.0, 0.22, frame.zenith.w > 0.5), 0.76);
+}
+
+// Rolls the strongest channel off from `start` toward 1, and to white far
+// beyond it.
+fn shoulder(c: vec3f, start: f32) -> vec3f {
     let peak = max(c.r, max(c.g, c.b));
     if (peak < start) {
         return c;
     }
     let d = 1.0 - start;
     let new_peak = 1.0 - d * d / (peak + d - start);
-    c *= new_peak / peak;
-    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
-    return mix(c, vec3f(new_peak), g);
+    let g = 1.0 - 1.0 / (0.15 * (peak - new_peak) + 1.0);
+    return mix(c * (new_peak / peak), vec3f(new_peak), g);
 }
 
 fn srgb(c: vec3f) -> vec3f {
@@ -268,17 +275,18 @@ fn srgb(c: vec3f) -> vec3f {
 // A low winter sun leaves the streets in shade: open up. A high one would
 // bleach paving and plaster.
 fn exposure() -> f32 {
-    if (!recorded_light()) {
-        return 1.;
-    }
-    return mix(mix(1.55, 1.2, smoothstep(0.25, 0.65, frame.to_sun.y)), 1., frame.scenery.w);
+    return mix(mix(1.95, 1.65, smoothstep(0.25, 0.65, frame.to_sun.y)), 1., frame.scenery.w);
 }
 
 // Tone mapping (Full) or clamping (Fast), then the output encoding.
 fn finish(color: vec3f) -> vec3f {
     var c = min(color, vec3f(1.0));
     if (frame.to_sun.w > 0.5) {
-        c = neutral(color * exposure());
+        if (recorded_light()) {
+            c = film(color * exposure());
+        } else {
+            c = neutral(color);
+        }
     }
     if (frame.fog.w > 0.5) {
         c = srgb(max(c, vec3f(0.0)));
@@ -333,7 +341,7 @@ fn cloud_cover(world: vec3f) -> f32 {
     return smoothstep(0.5, 0.58, field) * strength;
 }
 
-// 0 = shadowed, 1 = lit. Four hardware-filtered taps (≈ three.js PCF radius 2).
+// 0 = shadowed, 1 = lit.
 fn sun_visibility(world: vec3f, normal: vec3f) -> f32 {
     if (frame.camera.w < 0.5) {
         return 1.0;
@@ -354,6 +362,10 @@ fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {
         // One bilinear depth comparison in the centred compact viewport.
         return mix(textureSampleCompareLevel(shadow_map, shadow_sampler, (uv - 0.5) * frame.camera.w + 0.5, z), 1.0, far);
     }
+    if (REPLAY) {
+        return mix(penumbra(uv, z), 1.0, far);
+    }
+    // Four hardware-filtered taps (≈ three.js PCF radius 2).
     let t = frame.sun.w * 1.5;
     var lit = 0.0;
     lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-t, -t), z);
@@ -363,15 +375,37 @@ fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {
     return mix(lit * 0.25, 1.0, far);
 }
 
+fn shadow_tap(uv: vec2f, texels: vec2f, z: f32) -> f32 {
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texels * frame.sun.w, z);
+}
+
+// A soft edge about 24 cm wide: 3 × 3 taps, 2.2 texels apart, turned by
+// atan(1/3) so that no two line up along an upright or level edge and it
+// shows no steps. The centre and corners leave no gap a pole's shadow could
+// slip through, so where they agree the other four taps are skipped.
+fn penumbra(uv: vec2f, z: f32) -> f32 {
+    let u = 0.7;
+    let centre = shadow_tap(uv, vec2f(0.0), z);
+    let corners = shadow_tap(uv, vec2f(2.0, 4.0) * u, z) + shadow_tap(uv, vec2f(4.0, -2.0) * u, z)
+        + shadow_tap(uv, vec2f(-2.0, -4.0) * u, z) + shadow_tap(uv, vec2f(-4.0, 2.0) * u, z);
+    let agreed = centre + corners;
+    if (agreed <= 0.0 || agreed >= 5.0) {
+        return centre;
+    }
+    let sides = shadow_tap(uv, vec2f(3.0, 1.0) * u, z) + shadow_tap(uv, vec2f(-1.0, 3.0) * u, z)
+        + shadow_tap(uv, vec2f(-3.0, -1.0) * u, z) + shadow_tap(uv, vec2f(1.0, -3.0) * u, z);
+    return (4.0 * centre + 2.0 * sides + corners) / 16.0;
+}
+
 // Real scenery near the car opens the `stock` haze at `r` metres
 // (render/haze.rs): ~2% at 100 m, 39% at 200 m, complete by 320 m
 // (HAZE_END), or 82% with the valley. Never thicker than stock.
 fn scenery_haze(stock: f32, r: f32) -> f32 {
     if (recorded_light()) {
-        // Clear air: the map runs on to where buildings and tiles end.
-        // Night air is a little thicker.
-        let t = saturate((r - 16.0) / 270.0);
-        return pow(t * t * (3.0 - 2.0 * t), mix(1.9, 1.25, frame.scenery.w));
+        // Clear air: 1% at 100 m, 13% at 150 m, 45% at 200 m, complete by
+        // 290 m, where buildings and tiles end. Night air is thicker.
+        let t = saturate((r - 30.0) / 260.0);
+        return pow(t * t * (3.0 - 2.0 * t), mix(2.5, 1.25, frame.scenery.w));
     }
     if (frame.scenery.y > 0.5) {
         let t = saturate((r - 9.0) / 173.0);

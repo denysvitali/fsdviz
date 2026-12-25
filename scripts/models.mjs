@@ -125,6 +125,22 @@ function limb(a, b, ra, rb, n = 10) {
   return mesh.compact();
 }
 
+/**
+ * A smooth solid through ovals [centre, half width, half depth], along Y or
+ * (`upright` false) along Z. It ends in flat caps.
+ */
+function loft(rings, n = 14, upright = true) {
+  const mesh = new Mesh(), at = ([c, a, b], i) => {
+    const [x, d] = [a * cos((2 * PI * i) / n), b * sin((2 * PI * i) / n)];
+    return upright ? [c[0] + x, c[1], c[2] - d] : [c[0] + x, c[1] + d, c[2]];
+  };
+  const rows = rings.map((r) => Array.from({ length: n }, (_, i) => mesh.vertex(at(r, i))));
+  rows.slice(1).forEach((row, j) => row.forEach((_, i) => { const k = (i + 1) % n; mesh.quad(rows[j][i], rows[j][k], row[k], row[i]); }));
+  const [low, high] = [rows[0], rows.at(-1)], [bottom, top] = [rings[0], rings.at(-1)].map(([c]) => mesh.vertex(c));
+  low.forEach((_, i) => { const k = (i + 1) % n; mesh.tri(bottom, low[k], low[i]); mesh.tri(top, high[i], high[k]); });
+  return mesh;
+}
+
 /** A solid of revolution about the X axis from an [x, radius] outline. */
 function lathe(outline, n = 36) {
   const mesh = new Mesh();
@@ -158,7 +174,8 @@ const MATERIALS = {
   bare: role("Underbody", "trim", [0.012, 0.012, 0.014, 1], 0, 0.6, { doubleSided: true }),
   cabin: role("Cabin", "interior", [0.16, 0.17, 0.19, 1], 0, 0.9, { doubleSided: true }),
   seat: role("Seats", "interior", [0.34, 0.35, 0.38, 1], 0, 0.9),
-  person: role("body", "trim", [1, 1, 1, 1], 0.4, 0.3),
+  // The renderer colours these by name.
+  ...Object.fromEntries(["shoes", "trousers", "jacket", "skin", "hair"].map((name) => [name, role(name, "trim", [1, 1, 1, 1], 0, 0.9)])),
 };
 
 /**
@@ -839,24 +856,43 @@ async function car() {
   ], skins);
 }
 
-/** Mid-stride. The renderer dresses it by height (`pedestrian`). */
+/** Mid-stride, no deeper than the boxes the car reports. The renderer dresses it (`pedestrian`). */
 function pedestrian() {
-  const m = limb([-0.09, 0.9, 0], [-0.1, 0.5, -0.12], 0.088, 0.062)
-    .append(limb([-0.1, 0.5, -0.12], [-0.1, 0.1, -0.24], 0.06, 0.042))
-    .append(blob([-0.1, 0.05, -0.3], [0.045, 0.05, 0.125], 0.8))
-    .append(limb([0.09, 0.9, 0], [0.1, 0.5, 0.02], 0.088, 0.062))
-    .append(limb([0.1, 0.5, 0.02], [0.1, 0.11, 0.24], 0.06, 0.042))
-    .append(blob([0.1, 0.06, 0.2], [0.045, 0.055, 0.12], 0.8))
-    .append(blob([0, 0.92, 0], [0.165, 0.11, 0.11], 0.85))
-    .append(limb([0, 0.98, 0], [0, 1.31, 0.005], 0.145, 0.165, 16))
-    .append(blob([0, 1.36, 0.005], [0.205, 0.095, 0.105], 0.85))
-    .append(limb([0, 1.42, 0], [0, 1.52, -0.01], 0.055, 0.05))
-    .append(blob([0, 1.625, -0.015], [0.078, 0.115, 0.095]));
-  for (const side of [-1, 1])
-    m.append(limb([side * 0.215, 1.38, 0], [side * 0.25, 1.1, side * -0.07], 0.056, 0.046))
-      .append(limb([side * 0.25, 1.1, side * -0.07], [side * 0.25, 0.86, side * -0.17], 0.043, 0.034))
-      .append(blob([side * 0.25, 0.79, side * -0.19], [0.03, 0.065, 0.04]));
-  glb("pedestrian", [{ name: "pedestrian", parts: [["person", m]] }]);
+  const parts = Object.fromEntries(["shoes", "trousers", "jacket", "skin", "hair"].map((name) => [name, []]));
+  const [front, back] = [-1, 1];
+  // Knee and ankle: the left leg lands on its heel, the right one pushes off.
+  for (const [side, knee, ankle, pitch] of [[front, [-0.092, 0.5, -0.1], [-0.09, 0.115, -0.125], 0.16], [back, [0.092, 0.51, -0.015], [0.09, 0.165, 0.2], -0.42]]) {
+    const x = side * 0.082, between = (a, b, t) => a.map((v, i) => mix(v, b[i], t)), hip = [x, 0.86, 0];
+    parts.trousers.push(loft([[[ankle[0], ankle[1] - 0.045, ankle[2] + 0.005], 0.05, 0.062], [between(ankle, knee, 0.12), 0.051, 0.062], [between(ankle, knee, 0.6), 0.06, 0.07],
+      [[knee[0], knee[1] - 0.02, knee[2] - 0.004], 0.06, 0.068], [[knee[0], knee[1] + 0.05, knee[2]], 0.063, 0.071], [between(knee, hip, 0.6), 0.079, 0.088], [hip, 0.082, 0.1], [[x, 0.93, 0], 0.075, 0.095]]));
+    // From heel to toe about the ankle, then tilted.
+    const [c, s] = [cos(pitch), sin(pitch)];
+    for (const [low, high, wide] of [[-0.112, -0.086, 0.004], [-0.09, 0, 0]]) {
+      const sole = high < -0.05, tops = [-0.055, -0.03, 0.0, -0.005, -0.045, -0.058, -0.072];
+      const shoe = loft([[0.075, 0.026], [0.062, 0.036], [0.02, 0.038], [-0.05, 0.04], [-0.11, 0.046], [-0.16, 0.042], [-0.19, 0.022]].map(([z, half], i) => {
+        const top = sole ? high : tops[i];
+        return [[0, (low + top) / 2, z], half + wide, (top - low) / 2];
+      }).reverse(), 12, false);
+      shoe.positions = shoe.positions.map(([a, y, z]) => [ankle[0] + a, ankle[1] + y * c - z * s, ankle[2] + y * s + z * c]);
+      parts.shoes.push(shoe);
+    }
+    // The arm swings against the leg.
+    const swing = -side, elbow = [side * 0.232, 1.14, 0.02 + swing * 0.035], wrist = [side * 0.236, 0.895, swing * 0.13 - 0.03];
+    parts.jacket.push(loft([[wrist, 0.036, 0.04], [between(wrist, elbow, 0.1), 0.038, 0.042], [between(wrist, elbow, 0.75), 0.045, 0.051], [elbow, 0.046, 0.053], [between(elbow, [side * 0.19, 1.39, 0], 0.5), 0.05, 0.059],
+      [[side * 0.184, 1.35, 0], 0.058, 0.07], [[side * 0.168, 1.4, 0.002], 0.054, 0.066], [[side * 0.148, 1.432, 0.005], 0.042, 0.052], [[side * 0.13, 1.445, 0.006], 0.02, 0.026]], 12));
+    const hand = (y, z) => [side * 0.238, wrist[1] - y, wrist[2] - swing * -0.04 * (y / 0.18) - z];
+    parts.skin.push(loft([[hand(0.18, 0.012), 0.009, 0.016], [hand(0.16, 0.012), 0.014, 0.03], [hand(0.1, 0.008), 0.018, 0.04], [hand(0.05, 0.004), 0.02, 0.036], [hand(-0.01, 0), 0.023, 0.028]], 10),
+      limb(hand(0.045, 0.028), hand(0.095, 0.05), 0.012, 0.009, 6));
+  }
+  parts.trousers.push(loft([[[0, 0.8, 0], 0.05, 0.075], [[0, 0.84, 0], 0.13, 0.104], [[0, 0.93, 0], 0.158, 0.108]], 18));
+  parts.jacket.push(loft([[[0, 0.855, 0.002], 0.168, 0.118], [[0, 0.87, 0.002], 0.176, 0.126], [[0, 0.97, 0.002], 0.172, 0.123], [[0, 1.1, 0], 0.158, 0.112], [[0, 1.24, -0.004], 0.176, 0.125], [[0, 1.35, 0], 0.188, 0.121],
+    [[0, 1.4, 0.004], 0.178, 0.106], [[0, 1.44, 0.008], 0.132, 0.084], [[0, 1.475, 0.008], 0.072, 0.07], [[0, 1.515, 0.004], 0.063, 0.065], [[0, 1.52, 0.004], 0.054, 0.056]], 20));
+  parts.skin.push(loft([[[0, 1.46, 0.006], 0.05, 0.052], [[0, 1.58, -0.002], 0.05, 0.054]], 12),
+    loft([[[0, 1.52, -0.05], 0.03, 0.03], [[0, 1.545, -0.028], 0.052, 0.066], [[0, 1.585, -0.015], 0.066, 0.086], [[0, 1.635, -0.008], 0.074, 0.095], [[0, 1.685, -0.003], 0.074, 0.095], [[0, 1.725, 0], 0.06, 0.08], [[0, 1.745, 0], 0.025, 0.035]], 16),
+    limb([0, 1.635, -0.094], [0, 1.6, -0.107], 0.009, 0.014, 6), ...both((side) => blob([side * 0.076, 1.63, 0.004], [0.008, 0.03, 0.018], 1, 6, 4)));
+  // Behind the hairline below, all round above.
+  parts.hair.push(loft([[[0, 1.56, 0.045], 0.045, 0.045], [[0, 1.61, 0.026], 0.077, 0.08], [[0, 1.68, 0.013], 0.08, 0.091], [[0, 1.712, 0.001], 0.075, 0.097], [[0, 1.738, 0.002], 0.054, 0.072], [[0, 1.752, 0.004], 0.02, 0.03]], 16));
+  glb("pedestrian", [{ name: "pedestrian", parts: Object.entries(parts).map(([name, meshes]) => [name, all(meshes)]) }]);
 }
 
 mkdirSync(new URL("../assets/models/", import.meta.url), { recursive: true });

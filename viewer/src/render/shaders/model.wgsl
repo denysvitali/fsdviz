@@ -53,6 +53,7 @@ struct VertexOut {
     @location(3) @interpolate(flat) tint: vec4f,
     @location(4) local: vec3f,
     @location(5) @interpolate(flat) lamps: vec4f,
+    @location(6) ray: vec3f, // from the eye, in model space
 }
 
 @vertex
@@ -75,6 +76,10 @@ fn model_vertex(v: VertexIn) -> VertexOut {
     out.tint = instances[v.instance].tint;
     out.local = v.position;
     out.lamps = instance_lamps(v.instance);
+    if (REPLAY) {
+        let ray = world.xyz - frame.camera.xyz;
+        out.ray = vec3f(dot(ray, model[0].xyz), dot(ray, model[1].xyz), dot(ray, model[2].xyz)) * inv_scale2;
+    }
     return out;
 }
 
@@ -144,7 +149,7 @@ fn exterior_light(world: vec3f, r: vec3f, roughness: f32) -> vec3f {
     let blur = roughness * roughness;
     if (frame.zenith.w > 1.5) { return studio_light(world, r, blur); }
     let width = 0.045 + blur * 0.8;
-    let asphalt = mix(vec3f(0.13, 0.14, 0.17), vec3f(0.024, 0.033, 0.048), smoothstep(-0.55, 0., r.y)) * frame.tint.rgb;
+    let asphalt = mix(vec3f(0.13, 0.14, 0.17), vec3f(0.024, 0.033, 0.048), smoothstep(-0.55, 0., r.y));
     let dome = mix(frame.horizon.rgb, frame.zenith.rgb * 0.6, smoothstep(0.03, 0.64, r.y));
     let side = dot(r.xz, vec2f(0.84, 0.54));
     let strip = 1.0 - smoothstep(0.025, 0.19 + width, abs(r.y - 0.23 + 0.09 * side));
@@ -168,7 +173,7 @@ fn live_reflection(r: vec3f, rough: f32) -> vec3f {
     let night = frame.zenith.w > 0.;
     let blur = rough * rough;
     let spread = 0.032 + 0.58 * blur;
-    let pavement = mix(vec3f(0.009, 0.014, 0.024), vec3f(0.087, 0.106, 0.137), smoothstep(0.01, 0.9, -r.y)) * frame.tint.rgb;
+    let pavement = mix(vec3f(0.009, 0.014, 0.024), vec3f(0.087, 0.106, 0.137), smoothstep(0.01, 0.9, -r.y));
     let sky = mix(frame.horizon.rgb, frame.zenith.rgb, smoothstep(0.05, 0.82, r.y));
     let outside = mix(pavement, sky, smoothstep(0.018 - spread, 0.09 + spread, r.y));
     let band = abs(r.y + r.x * 0.30 - r.z * 0.09 - 0.41);
@@ -185,10 +190,64 @@ fn live_reflection(r: vec3f, rough: f32) -> vec3f {
     let ceiling = smoothstep(0.44, 0.74, r.y) * (1. - smoothstep(-0.01, 0.29 + blur, abs(plane)));
     let bounce = (1. - smoothstep(0., 0.115 + blur, abs(r.y + 0.19 - 0.12 * r.x))) * max(0., r.z);
     let cards = (ceiling * vec3f(0.59, 0.79, 1.) + bounce * vec3f(0.24, 0.25, 0.28)) / (1. + 19. * blur);
-    // The studio highlights dim with the day. Some stay to draw the body.
-    let studio = mix(frame.tint.rgb, vec3f(0.32, 0.39, 0.52), 0.85 * frame.scenery.w);
-    let light = outside * select(0.85, 0.68, night) + (highlights + cards) * studio;
+    let light = outside * select(0.85, 0.68, night) + highlights + cards;
     return mix(light, 0.55 * (frame.sky.rgb + frame.ground.rgb), blur);
+}
+
+// Light on a surface that sees half of the sky, as a radiance.
+fn open_light() -> vec3f {
+    return 0.5 * (frame.sky.rgb + frame.ground.rgb) + sky_average() * (0.7 * frame.sky.w);
+}
+
+// The street a recorded car stands in, as its paint sees it: road, a row of
+// façades on either side, sky. Rays meet the façades where they stand, so the
+// skyline slides along the doors while driving. `soft` widens every edge.
+fn street_reflection(world: vec3f, r: vec3f, soft: f32) -> vec3f {
+    let level = max(length(r.xz), 1e-3);
+    let gap = max(11. - select(-world.x, world.x, r.x > 0.), 3.5);
+    let run = min(gap * level / max(abs(r.x), 1e-3), 90.);
+    let heading = r.xz / level;
+    // Houses differ in height and plaster. Only the town's size is known here.
+    let house = mix(cloud_noise(ground_enu(world.xz + heading * run) * 0.085), 0.5, smoothstep(0.04, 0.35, soft));
+    let height = mix(4., 13., frame.city.z) * (0.65 + 0.70 * house);
+    let rise = height - world.y;
+    let top = rise / length(vec2f(run, rise));
+    let foot = -world.y / length(vec2f(run, world.y));
+
+    let open = open_light();
+    let sun = frame.sun.rgb / PI;
+    let lamps = street_colour(0.3) * frame.street[0].w;
+    let t = 0.5 + 0.5 * dot(r, frame.to_sun.xyz);
+    let t4 = t * t * t * t;
+    var sky = mix(frame.zenith.rgb, frame.horizon.rgb, exp2(-3.6 * max(r.y, 0.)));
+    sky += frame.glow.rgb * (0.10 * t + 0.45 * t4 * t4) + city_glow(r);
+    if (r.y > 0.05) {
+        // Thin cloud, fixed to the compass: it wanders over the glass in a turn.
+        let at = r.xz / (r.y + 0.25);
+        let turned = vec2f(at.x * frame.compass.y - at.y * frame.compass.x, -at.x * frame.compass.x - at.y * frame.compass.y);
+        let cloud = smoothstep(0.38, 0.85, cloud_noise(turned * vec2f(1.3, 2.4) + frame.compass.z * 0.002));
+        sky = mix(sky, frame.horizon.rgb + frame.sky.rgb, 0.55 * cloud * smoothstep(0.05, 0.3, r.y));
+    }
+    if (frame.street[0].w > 0. && r.y > 0.) {
+        // The rows of street lamps, as one long soft light on either side.
+        let x = (abs(world.x + r.x * (8. - world.y) / max(r.y, 0.05)) - 5.) / (1.8 + 6. * soft);
+        sky += lamps * (0.55 * exp2(-x * x) * smoothstep(0.12, 0.50, r.y));
+    }
+
+    // The sun reaches the upper floors of the side that faces it.
+    let storey = (world.y + r.y * run / level) / height;
+    let sunlit = max(0., -dot(heading, frame.to_sun.xz)) * smoothstep(0.1, 0.8, storey);
+    let plaster = mix(vec3f(0.23, 0.22, 0.21), vec3f(0.45, 0.42, 0.37), house);
+    var town = plaster * (0.7 * open + 0.8 * sun * sunlit + 0.16 * lamps * (1. - smoothstep(0.2, 0.9, storey)));
+    town = mix(town, frame.fog.rgb, 0.3 * run / 90.);
+
+    // The car keeps the light off the ground beside it.
+    let beside = smoothstep(0., 1.4, world.y * level / max(-r.y, 1e-3));
+    let road = 0.10 * (open + 0.6 * sun * frame.to_sun.y + 0.3 * lamps) * (0.25 + 0.75 * beside);
+
+    let edge = 0.025 + soft;
+    let below = mix(road, town, smoothstep(foot - edge, foot + edge, r.y));
+    return mix(below, sky, smoothstep(top - edge, top + edge, r.y));
 }
 
 fn ggx(n_dot_h: f32, roughness: f32) -> f32 {
@@ -500,7 +559,12 @@ fn signal_lens(p: vec2f, lens: f32, tint: vec3f, air_color: vec3f, fog: f32) -> 
     let core = 1. - smoothstep(-aa, aa, d);
     let spill = 1. - smoothstep(0., 0.55, radius);
     let alpha = mix(0.58 * spill * spill, 1., core);
-    let light = tint * (1. + core * 0.34) + vec3f(0.044) * core * core;
+    var light = tint * (1. + core * 0.34) + vec3f(0.044) * core * core;
+    if (recorded_light()) {
+        // Prisms 24 mm wide and a brighter middle, both neutral on average.
+        let prisms = cos(p.x * 262.) * cos(p.y * 262.) * (1. - smoothstep(0.004, 0.008, pixel));
+        light *= 1. + core * (0.20 * prisms + 0.16 * (1. - 2. * min(1., radius * radius / 0.0219)));
+    }
     let rgb = finish(mix(light, air_color, fog));
     return vec4f(rgb * alpha, alpha);
 }
@@ -564,8 +628,13 @@ fn fs_sign(in: VertexOut) -> @location(0) vec4f {
     let band = select(0., 1. - smoothstep(border_w - edge, border_w + edge, border_d), border_w > 0.);
     face = mix(face, border, band);
     if (recorded_light()) {
-        // The sheeting returns the headlights to the car: legible at night.
-        face *= mix(frame.tint.rgb, vec3f(0.62, 0.66, 0.70), 0.75 * frame.scenery.w);
+        // White sheeting has an albedo of 0.65. After dark it returns the
+        // headlights to the car, so a sign stays legible.
+        let n = normalize(in.normal);
+        let night = frame.scenery.w;
+        let sun = frame.sun.rgb / PI * (max(0., dot(n, frame.to_sun.xyz)) * sun_visibility(in.world, n));
+        let returned = mix(frame.tint.rgb, vec3f(0.62, 0.66, 0.70), 0.75 * night) * night;
+        face *= max(0.69 * (open_light() + sun), returned);
     }
     return vec4f(finish(mix(face, air(in.world), haze(in.world))), 1.) * presence(in.tint);
 }
@@ -652,6 +721,7 @@ struct Footprint {
     @location(1) shade: vec4f,
     @location(2) @interpolate(flat) contact: f32,
     @location(3) @interpolate(flat) presence: f32,
+    @location(4) world: vec3f,
 }
 
 @vertex
@@ -669,16 +739,24 @@ fn vs_footprint(v: VertexIn) -> Footprint {
     let limit = vec2f(0.78, 2.02) / (2. * abs(v.position.xz));
     let projected = v.uv - clamp(delta, -limit, limit);
     let fog = haze(p);
-    let shade = finish(mix(vec3f(0.0044, 0.0060, 0.0123), air(p), fog));
+    let dark = select(vec3f(0.0044, 0.0060, 0.0123), vec3f(0.0050), recorded_light());
+    let shade = finish(mix(dark, air(p), fog));
     let glow = select(0., lamps.z * (1. - fog), frame.zenith.w > 0.);
     return Footprint(frame.view_proj * vec4f(p, 1.), vec4f(v.uv, projected), vec4f(shade, glow), select(1., 0., lamps.w > 0.),
-        presence(instances[v.instance].tint));
+        presence(instances[v.instance].tint), p);
 }
 
 @fragment
 fn fs_footprint(in: Footprint) -> @location(0) vec4f {
     let t = textureSample(base_texture, texture_sampler, in.uv.xy);
     var alpha = t.a * in.contact;
+    if (recorded_light() && frame.camera.w > 0.) {
+        // The body only keeps the sky off the road. Where the sun gets there
+        // too little is missing, in shade almost everything.
+        let sun = frame.sun.rgb * (max(frame.to_sun.y, 0.) / PI * sun_shadow(in.world, vec3f(0., 1., 0.)));
+        let open = open_light().g;
+        alpha = (1. - exp2(-4.2 * alpha)) * open / (open + sun.g + 1e-4);
+    }
     if (live_view() && frame.camera.w == 0.) {
         let uv = clamp(in.uv.zw, vec2f(0.015), vec2f(0.985));
         let projected = textureSampleLevel(base_texture, texture_sampler, uv, 0.).b;
@@ -745,6 +823,7 @@ fn shade_model(in: VertexOut, front: bool) -> vec4f {
     // The wall flag varies per instance. Finish every derivative before
     // it can split a fragment quad between masonry and steel.
     let lamp_pixel = clamp(0.55 * fwidth(in.local.y), 0.001, 0.019);
+    let footprint = model_footprint(in);
     if (material.lamp.surface == 11u) {
         let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
         if (in.lamps.w > 0.5) {
@@ -758,10 +837,141 @@ fn shade_model(in: VertexOut, front: bool) -> vec4f {
     if (material.lamp.surface != 0u && material.lamp.surface != 4u) {
         lamp = lamp_light(in.local, paint.texel, in.lamps, lamp_pixel);
     }
-    return lit_model(in, front, paint, lamp);
+    return lit_model(in, front, paint, lamp, footprint);
 }
 
-fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4f {
+// How far the normal turns within a pixel, as roughness (Tokuyoshi and
+// Kaplanyan 2019), and the pixel's size in model metres. Highlights widen
+// with it instead of sparkling.
+fn model_footprint(in: VertexOut) -> vec2f {
+    if (!recorded_light()) {
+        return vec2f(0.);
+    }
+    let n = normalize(in.normal);
+    let dx = dpdx(n);
+    let dy = dpdy(n);
+    return vec2f(min(0.5 * (dot(dx, dx) + dot(dy, dy)), 0.18), length(fwidth(in.local)));
+}
+
+// What shows through tinted glass: rows of seats a hand below it, and the
+// street beyond the far windows for a level look.
+fn cabin(p: vec3f, ray: vec3f, pixel: f32, light: vec3f) -> vec3f {
+    let d = normalize(ray);
+    let q = p + d * min(0.38 / max(-d.y, 0.05), 2.);
+    let seat = vec2f((abs(q.x) - 0.36) / 0.21, (fract(q.z / 0.92) - 0.5) / 0.24);
+    let seats = mix(exp2(-dot(seat, seat)), 0.3, smoothstep(0.03, 0.12, pixel));
+    let through = smoothstep(-0.30, -0.04, d.y);
+    return vec3f(0.30, 0.34, 0.35) * light * mix(0.02 + 0.05 * seats, 0.22, through);
+}
+
+// Models in the light of a recorded drive: a clear coat over the base coat,
+// one reflection of the street for whichever of them is the outer surface.
+fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, footprint: vec2f) -> vec4f {
+    let mask = paint.mask;
+    let shell = material.flags.y > 1.5;
+    let n = normalize(select(-in.normal, in.normal, front));
+    let v = normalize(frame.camera.xyz - in.world);
+    let n_dot_v = max(dot(n, v), 0.05);
+    let pbr = select(vec2f(1.), paint.orm.bg, material.flags.w > 0.5);
+    let ao = mix(1., paint.orm.r, material.pbr.z);
+    let roughness = mix(0.6, clamp(material.pbr.y * pbr.y, 0.045, 1.), mask.r);
+    var base = paint.base;
+    var metallic = saturate(material.pbr.x * pbr.x) * mask.r;
+    if (shell) {
+        // Flakes in greys and colours, solid whites.
+        let light = dot(base.rgb, vec3f(0.2126, 0.7152, 0.0722));
+        metallic = 0.55 * mask.r * (1. - smoothstep(0.40, 0.70, light));
+    }
+    // A matte finish has less coat (Finish in material.rs). Windows and
+    // lenses are as smooth as the coat.
+    let coat = saturate(2.5 * material.flags.z * (mask.r + mask.b) + mask.g);
+    let coat_f = 0.04 + 0.96 * schlick(n_dot_v);
+    let under = 1. - coat * coat_f;
+    let diffuse = base.rgb * (1. - metallic) * (1. - mask.g) * under;
+    let f0 = mix(mix(vec3f(0.04), base.rgb, metallic), base.rgb * metallic, coat);
+
+    let l = frame.to_sun.xyz;
+    let n_dot_l = dot(n, l);
+    var direct = vec3f(0.);
+    var glint = vec3f(0.);
+    var sunny = 0.;
+    if (n_dot_l > 0.) {
+        sunny = sun_visibility(in.world, n);
+        let incident = frame.sun.rgb * (n_dot_l * sunny);
+        let h = normalize(l + v);
+        let n_dot_h = saturate(dot(n, h));
+        let l_dot_h = dot(l, h);
+        let visibility = 0.25 / max(l_dot_h * l_dot_h, 0.1);
+        let grazing = schlick(l_dot_h);
+        let spread = sqrt(sqrt(roughness * roughness * roughness * roughness + footprint.x));
+        let sheen = (f0 + (1. - f0) * grazing * (1. - coat)) * ggx(n_dot_h, spread) * visibility;
+        direct = (diffuse / PI + sheen / (1. + 0.6 * sheen)) * incident;
+        // The sun's image in the coat, far wider and dimmer than the real one:
+        // that clips to a hard white patch. A Gaussian lobe has no long tail
+        // that would smear it over a flat window.
+        let a2 = 4e-3 + footprint.x;
+        let nh2 = max(n_dot_h * n_dot_h, 0.01);
+        let image = coat * (0.04 + 0.96 * grazing) * exp(-(1. - nh2) / (nh2 * a2)) * (4e-3 / a2);
+        glint = image / (1. + 2. * image) * incident;
+    }
+
+    let up = n.y * 0.5 + 0.5;
+    let sky_light = sky_average() * (0.7 * frame.sky.w);
+    let ambient = mix(frame.ground.rgb, frame.sky.rgb, up) + sky_light * mix(0.45, 1.25, up);
+    var body = direct + diffuse * (ambient + headlights(in.world, n)) * ao;
+
+    let r = reflect(-v, n);
+    let gloss = mix(roughness * roughness, 0.002, coat);
+    let open = open_light();
+    var probe = street_reflection(in.world, r, 0.8 * gloss + 1.4 * sqrt(footprint.x));
+    probe = mix(probe, open, gloss);
+    // The flakes under the coat see the same street, much blurred.
+    body += coat * under * f0 * open * mix(0.30, 1.45, smoothstep(-0.7, 0.8, r.y)) * ao;
+    let outer = mix(env_brdf(f0, roughness, n_dot_v), vec3f(coat_f), coat);
+    // The environment scale tames rough materials. Glass and bare metal in
+    // the same mesh (Ink in traffic_mesh.rs) mirror the street in full.
+    let mirror = max(coat, 1. - smoothstep(0.15, 0.50, roughness));
+    let reflection = probe * outer * mix(min(material.pbr.w, 1.), 1., mirror) * ao;
+    if (mask.g > 0. && shell) {
+        body += mask.g * under * cabin(in.local, in.ray, footprint.y, open + 0.35 * sunny * frame.sun.rgb / PI);
+    }
+
+    // Wheel arches and sills see little of the sky. What the coat mirrors
+    // there is dark already.
+    let contact = 0.36 + 0.64 * smoothstep(0., 0.62, in.world.y);
+    let shine = reflection * sqrt(contact) + glint;
+    var lit = body * base.a * contact + shine;
+    var alpha = saturate(base.a + dot(shine, vec3f(0.333)));
+    if (material.lamp.surface == 4u) {
+        if (mask.b > 0.35) {
+            // The light sits in cells 3 cm behind the lens, which keeps its shine.
+            var light = shell_light(in.local, paint.texel, mask.b, in.lamps);
+            let q = (in.local + normalize(in.ray) * 0.03).xy * 190.;
+            let cells = 1. + 0.35 * cos(q.x) * cos(q.y) * (1. - smoothstep(0.005, 0.014, footprint.y));
+            light = vec4f(light.rgb * (cells * (0.55 + 0.60 * n_dot_v)), light.a);
+            lit = body * (contact * cells * (1. - light.a)) + light.rgb + shine;
+        }
+    } else if (material.lamp.surface != 0u) {
+        lit = lit * (1. - lamp.a) + lamp.rgb;
+        alpha = min(1., alpha + lamp.a);
+    }
+    return veiled(in.world, lit, alpha);
+}
+
+// Haze, then tone map and encode straight colour and premultiply again.
+fn veiled(world: vec3f, lit: vec3f, alpha: f32) -> vec4f {
+    let fog = haze(world);
+    var seen = lit;
+    if (fog > 0.) {
+        seen = mix(lit, air(world) * alpha, fog);
+    }
+    return vec4f(finish(seen / max(alpha, 1e-3)) * alpha, alpha);
+}
+
+fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, footprint: vec2f) -> vec4f {
+    if (recorded_light()) {
+        return recorded_model(in, front, paint, lamp, footprint);
+    }
     let base = paint.base;
     let mask = paint.mask;
     let orm = paint.orm;
@@ -860,12 +1070,7 @@ fn lit_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f) -> vec4
         lit = lit * (1. - lamp.a) + lamp.rgb;
         alpha = min(1., alpha + lamp.a);
     }
-    // Tone map and encode straight colour, then premultiply again.
-    let fog = haze(in.world);
-    if (fog > 0.) {
-        lit = mix(lit, air(in.world) * alpha, fog);
-    }
-    return vec4f(finish(lit / max(alpha, 1e-3)) * alpha, alpha);
+    return veiled(in.world, lit, alpha);
 }
 
 @fragment
@@ -879,7 +1084,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // this pipeline, even on drivers that cannot optimise uniform branches.
 @fragment
 fn fs_painted(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let colour = lit_model(in, front, model_paint(in), vec4f(0.));
+    let colour = lit_model(in, front, model_paint(in), vec4f(0.), model_footprint(in));
     return colour * presence(in.tint);
 }
 

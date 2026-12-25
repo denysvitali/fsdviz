@@ -54,8 +54,13 @@ fn fs_horizon(in: Ridge) -> @location(0) vec4f {
     let shade = smoothstep(0.08, 0.93, incidence + 0.42 * folds + 0.16 * forest);
     let depth = 1. - exp2(-hill.a * 2.5);
     var glaze = mix(depth, 0.92, 0.30 + 0.58 * exp2(-max(y, 0.) * 13.0));
-    // A silhouette against the recorded sky, clearer than the live haze.
-    glaze *= select(1., mix(0.95, 0.74, frame.scenery.w), recorded_light());
+    if (recorded_light()) {
+        // Each ridge a step paler than the one before it, woods still dark
+        // on the near ones, the foot lost in the valley's haze.
+        let far = 1. - exp2(-hill.a * 5.5);
+        let low = exp2(-max(y, 0.) * 42.);
+        glaze = mix(mix(0.50, 0.93, far), 1., 0.75 * low);
+    }
     let land = (rock + lit * shade * (0.75 + 0.4 * folds + 0.16 * forest)) * frame.tint.rgb;
     let color = mix(land, select(frame.fog.rgb, air_toward(in.ray), recorded_light()), glaze);
     let opacity = shape * smoothstep(select(0.008, -0.002, recorded_light()), select(0.155, 0.022, recorded_light()), y);

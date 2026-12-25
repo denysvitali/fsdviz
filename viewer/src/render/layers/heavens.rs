@@ -1,5 +1,5 @@
-//! The recorded sky (render/daylight.rs): thin cloud, stars turned with
-//! the compass, the sun and the moon in its phase. One screen triangle
+//! The recorded sky (render/daylight.rs): cumulus under thin cirrus, stars,
+//! all turned with the compass, the sun and the moon in its phase. One screen triangle
 //! behind the scene, replay only. Fast keeps the renderer's gradient.
 use super::env_gpu::{Kit, Pipe};
 use crate::render::frame::{Frame, SceneLayer};

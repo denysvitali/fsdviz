@@ -13,7 +13,7 @@ pub struct Emitter {
     pub facing: Vec3,
     /// Linear, about 1.
     pub color: Vec3,
-    /// Halo radius, metres.
+    /// Halo radius nearby, metres. About a sixth of it is the lens.
     pub size: f32,
     pub kind: Kind,
 }
@@ -83,10 +83,10 @@ pub fn quads(emitters: &[Emitter], eye: Vec3, dark: f32, out: &mut Vec<Quad>) {
             aim: [e.facing.x, e.facing.z, length, aim],
         };
         let (halo, pool) = match e.kind {
-            Kind::Head => (0.62, Some((2., 0.055, 7.5, 34.))),
-            Kind::Tail => (0.50, Some((1., 0.17, 1.0, 3.4))),
-            Kind::Own => (0.34, None),
-            Kind::Signal => (0.56, None),
+            Kind::Head => (1.6, Some((2., 0.09, 7.5, 34.))),
+            Kind::Tail => (1.5, Some((1., 0.09, 1.5, 3.4))),
+            Kind::Own => (0.8, None),
+            Kind::Signal => (0.9, None),
         };
         if let Some((shape, strength, width, length)) = pool {
             out.push(quad(shape, strength, width, length, 0.));

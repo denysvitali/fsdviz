@@ -6,7 +6,8 @@ struct Glow {
     @location(0) uv: vec2f,
     @location(1) @interpolate(flat) light: vec3f,
     @location(2) @interpolate(flat) shape: f32,
-    @location(3) road: vec2f, // metres right of and ahead of a low beam
+    @location(3) road: vec2f, // metres right of and ahead of the lamp
+    @location(4) @interpolate(flat) core: f32, // lens radius in a halo
 }
 
 @vertex
@@ -22,9 +23,15 @@ fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
     var strength = mix(1., faced, aim.w * step(0.01, length(aim.xy))) * (1. - 0.85 * haze(at.xyz));
     var p: vec3f;
     var road = vec2f(0.);
+    var core = 1.;
     if (at.w < 0.5) {
-        // Never smaller than a few pixels, dimmer instead.
-        let size = max(light.w, distance * 0.0085);
+        // Glare spans an angle, not metres. A distant lens still covers a
+        // pixel, dimmer instead.
+        let size = max(light.w, distance * 0.018);
+        let lens = 0.16 * light.w;
+        let seen = max(lens, distance * 0.002);
+        strength *= lens / seen;
+        core = seen / size;
         let right = normalize(cross(vec3f(0., 1., 0.), toward));
         p = at.xyz + toward * 0.45 + (right * uv.x + cross(toward, right) * uv.y) * size;
     } else {
@@ -32,32 +39,32 @@ fn vs_glow(@builtin(vertex_index) i: u32, @location(0) at: vec4f, @location(1) l
         let start = select(0.46, 0.5, at.w > 1.5);
         // A follower's beam would flood the view from under the camera.
         strength *= mix(0.3, 1., smoothstep(8., 30., distance));
+        // Seen edge-on a short pool is a line.
+        strength *= select(1. - smoothstep(25., 60., distance), 1., at.w > 1.5);
         road = vec2f(uv.x * light.w, (uv.y * 0.5 + 0.5) * aim.z);
         let q = at.xz + forward * ((uv.y * 0.5 + start) * aim.z) + vec2f(-forward.y, forward.x) * (uv.x * light.w);
         p = vec3f(q.x, 0.03, q.y);
     }
     var clip = frame.view_proj * vec4f(p, 1.);
     clip.z -= 3e-5 * clip.w;
-    return Glow(clip, uv, light.rgb * strength, at.w, road);
+    return Glow(clip, uv, light.rgb * strength, at.w, road, core);
 }
 
 @fragment
 fn fs_glow(in: Glow) -> @location(0) vec4f {
-    var v: f32;
     if (in.shape < 0.5) {
-        let r = length(in.uv);
-        let edge = saturate(1. - r);
-        v = (exp2(-18. * r * r) * 1.7 + 0.30 * edge * edge) * edge;
-    } else if (in.shape > 1.5) {
+        return vec4f(lamp_glare(in.light, length(in.uv), in.core), 0.);
+    }
+    let side = 1. - in.uv.x * in.uv.x;
+    var v: f32;
+    if (in.shape > 1.5) {
         // The recording car's beam, shortened to the quad.
-        let side = 1. - in.uv.x * in.uv.x;
         v = low_beam(in.road.x, in.road.y * 1.55) * side * side * (1. - smoothstep(0.4, 1., in.uv.y));
     } else {
-        // Widens ahead of the lamp and fades to nothing at the quad's edge.
+        // Inverse square from 0.8 m up, gone at the quad's edge.
+        let q = 1. + dot(in.road, in.road) / 0.64;
         let t = in.uv.y * 0.5 + 0.5;
-        let w = in.uv.x / mix(0.34, 1., t);
-        let cone = saturate(1. - w * w);
-        v = cone * cone * smoothstep(0., 0.16, t) * (1. - t) * (1. - t) * 1.9;
+        v = side * side * smoothstep(0., 0.1, t) * (1. - t) * (1. - t) / (q * sqrt(q)) * 2.;
     }
-    return vec4f(finish(in.light * v), 0.);
+    return vec4f(light_step(in.light * v), 0.);
 }

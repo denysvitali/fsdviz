@@ -385,7 +385,7 @@ fn recorded_road(world: vec3f) -> vec4f {
     var grain = 0.;
     // The map covers this ground and brings its own texture.
     if (frame.scenery.y < 0.5) {
-        grain = asphalt_grain(asphalt_map, tile_sampler, xy, step);
+        grain = asphalt_tone(xy, step) * (1. + asphalt_grain(asphalt_map, tile_sampler, xy, step)) - 1.;
     }
     let shade = sun_visibility(world, vec3f(0., 1., 0.));
     return vec4f(finish(paving(world, grain, shade, profile_at(world.xz))), 1.);

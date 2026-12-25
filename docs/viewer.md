@@ -129,7 +129,8 @@ mise exec -- node scripts/replay-video.mjs http://localhost:4173/ public/example
 - With **Park assist** on, Reverse raises the camera behind the car over 0.9 s. A shift back to Drive pans forward for up to 10 s at a crawl. The camera lowers as speed rises from 8 to 14 km/h. Gear and speed determine the view on seek (`clearance::park_view`, `CameraRig::frame_park`).
 - Drag rotates around the car’s centre. The preset keeps the road ahead in view as you turn, stays above the roofs of the cars around and swings back 3 s after the drag. Zooming in brings the car to the middle of the screen. The drawn camera trails every gesture a little (`Lag` in [`camera.rs`](../viewer/src/render/camera.rs)).
 - On a page the view looks a little into turns and the car [rides on its springs](../viewer/src/analysis/ride.rs): it dives, squats and leans with the recorded accelerations, and one axle after the other climbs a reported speed bump. In the car none of that moves.
-- The recording car uses softer paint and glass reflections. A custom finish still sets paint colour, metallic and roughness.
+- Road users take an illustrative colour per ID from the palette of their class (`Palette` in `uniforms.rs`). **Signals only** and the car's pane use greys.
+- The recording car uses softer paint and glass reflections than live traffic. A custom finish still sets paint colour, metallic and roughness.
 
 ## Forecast ribbon
 

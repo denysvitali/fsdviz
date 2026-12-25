@@ -1,7 +1,7 @@
 //! The road users' models (scripts/models.mjs) made ready for their pools:
 //! a vehicle's standing frame, axles and footprint, and a pedestrian whose
 //! jacket alone takes the track colour.
-use super::riders::{SHOES, SKIN, TROUSERS};
+use super::riders::{HAIR, SHOES, SKIN, TROUSERS};
 use super::traffic_mesh::{hex, Mesh, PAINT};
 use crate::render::glb::{self, ModelData, Part};
 use crate::render::wheels::Rig;
@@ -90,9 +90,10 @@ pub fn footprint(size: Vec3, axles: &[f32]) -> (Part<'static>, Vec<u8>) {
     (quad, rgba)
 }
 
-/// The pedestrian with a per-triangle outfit: only the jacket
-/// takes the track colour, so a reused slot never recolours skin, shoes
-/// or trousers. Returns the mesh in the standing frame and its size.
+/// The pedestrian in an outfit whose jacket alone takes the track colour,
+/// so a reused slot never recolours skin, shoes or trousers. Ours names its
+/// clothes. A car's own comes in one piece, dressed by height, triangle by
+/// triangle. Returns the mesh in the standing frame and its size.
 pub fn pedestrian(data: &ModelData) -> (Mesh, Vec3) {
     let (min, max) = (data.min, data.max);
     let extent = (max - min).max(Vec3::splat(1e-6));
@@ -105,6 +106,21 @@ pub fn pedestrian(data: &ModelData) -> (Mesh, Vec3) {
         };
         let position = |v: usize| Vec3::from(bytemuck::pod_read_unaligned::<[f32; 3]>(&part.positions[v * 12..][..12]));
         let normal = |v: usize| Vec3::from_slice(&[0, 1, 2].map(|c| f32::from(part.normals[v * 4 + c] as i8) / 127.));
+        let clothing = match data.materials[part.material].name.as_str() {
+            "jacket" => Some(PAINT),
+            "trousers" => Some(hex(TROUSERS)),
+            "skin" => Some(hex(SKIN)),
+            "hair" => Some(hex(HAIR)),
+            "shoes" => Some(hex(SHOES)),
+            _ => None,
+        };
+        if let Some(ink) = clothing {
+            let vertices = 0..part.vertex_count as usize;
+            let (p, n): (Vec<_>, Vec<_>) = vertices.map(|v| (position(v), normal(v))).unzip();
+            let indices: Vec<_> = (0..part.index_count as usize).map(|i| index(i) as u32).collect();
+            mesh.add(ink, glam::Mat4::IDENTITY, &p, &n, &indices);
+            continue;
+        }
         for t in 0..part.index_count as usize / 3 {
             let corners = [0, 1, 2].map(|k| index(t * 3 + k));
             let (p, n) = (corners.map(position), corners.map(normal));
@@ -124,7 +140,7 @@ pub fn pedestrian(data: &ModelData) -> (Mesh, Vec3) {
                 } else if y < 0.956 {
                     SKIN
                 } else {
-                    0x322e26
+                    HAIR
                 })
             };
             mesh.add(ink, glam::Mat4::IDENTITY, &p, &n, &[0, 1, 2]);
@@ -237,6 +253,9 @@ mod tests {
         let data = glb::parse(&bytes, false).unwrap();
         let (mesh, size) = pedestrian(&data);
         assert!((size.y - (data.max.y - data.min.y)).abs() < 1e-3);
-        assert!(mesh.triangles() > 500, "{}", mesh.triangles());
+        assert_eq!(mesh.triangles() as u32, data.triangles());
+        assert_eq!(mesh.inks(), [SHOES, TROUSERS, SKIN, HAIR].map(hex));
+        // Close to a reported box, which would otherwise flatten the head.
+        assert!((size - Vec3::new(0.56, 1.75, 0.62)).abs().max_element() < 0.05, "{size}");
     }
 }

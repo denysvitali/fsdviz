@@ -1,10 +1,17 @@
-//! A cluster of leaves for the crown cards, drawn once on the CPU.
-//! Red is coverage, green the brightness of each leaf. Smaller levels
-//! keep the coverage at the 0.5 cut, so distant crowns don't thin out.
+//! Clusters of leaves for the crown cards, drawn once on the CPU: red is the
+//! coverage and green the brightness of a round one for the car's own pane,
+//! blue and alpha the same of a bundle of sprays, ragged at the edge.
+//! Smaller levels keep the coverage at the 0.5 cut, so distant crowns don't
+//! thin out.
 use glam::Vec2;
 
 pub const SIZE: usize = 128;
 const LEAVES: u32 = 170;
+const SPRAYS: u32 = 17;
+const SPRAY_LEAVES: u32 = 1100;
+
+/// Coverage and brightness.
+type Texel = [f32; 2];
 
 fn random(i: u32) -> f32 {
     let h = i.wrapping_mul(0x9e37_79b1);
@@ -12,17 +19,55 @@ fn random(i: u32) -> f32 {
     ((h ^ (h >> 13)) & 0xffff) as f32 / 65535.
 }
 
-/// Every level from [`SIZE`] to 1, RGBA bytes.
-pub fn levels() -> Vec<Vec<u8>> {
-    let mut level = vec![[0_f32; 2]; SIZE * SIZE];
-    let half = SIZE as f32 * 0.5;
-    for i in 0..LEAVES {
+struct Leaf {
+    centre: Vec2,
+    along: Vec2,
+    /// Half of each, as a share of half the card.
+    length: f32,
+    width: f32,
+    shade: f32,
+}
+
+fn round() -> impl Iterator<Item = Leaf> {
+    (0..LEAVES).map(|i| {
         let r = |k| random(i * 5 + k);
         let angle = r(0) * std::f32::consts::TAU;
-        let centre = Vec2::from_angle(angle) * r(1).sqrt() * 0.8;
-        let along = Vec2::from_angle(angle + (r(2) - 0.5) * 2.4);
-        let (length, width) = (0.13 + 0.06 * r(3), 0.055 + 0.03 * r(4));
-        let shade = 0.35 + 0.65 * r(3) * (0.6 + 0.4 * r(2));
+        Leaf {
+            centre: Vec2::from_angle(angle) * r(1).sqrt() * 0.8,
+            along: Vec2::from_angle(angle + (r(2) - 0.5) * 2.4),
+            length: 0.13 + 0.06 * r(3),
+            width: 0.055 + 0.03 * r(4),
+            shade: 0.35 + 0.65 * r(3) * (0.6 + 0.4 * r(2)),
+        }
+    })
+}
+
+/// Twigs that fan out to different lengths, with gaps between them. Later
+/// leaves lie on top and catch more light.
+fn sprays() -> impl Iterator<Item = Leaf> {
+    (0..SPRAY_LEAVES).map(|i| {
+        let r = |k| random(7919 + i * 5 + k);
+        let twig = i % SPRAYS;
+        let heading = twig as f32 * 2.4 + random(twig + 77);
+        let reach = 0.60 + 0.30 * random(twig + 177);
+        let out = r(0).sqrt();
+        let side = if (i / SPRAYS).is_multiple_of(2) { 1. } else { -1. };
+        let twist = Vec2::from_angle(heading + 0.5 * (out - 0.5) * (random(twig + 277) - 0.5));
+        let top = i as f32 / SPRAY_LEAVES as f32;
+        Leaf {
+            centre: twist * reach * out + twist.perp() * (side * r(1) * 0.24 * (1.25 - out)),
+            along: Vec2::from_angle(heading + side * (0.35 + 0.9 * r(2))),
+            length: 0.048 + 0.026 * r(3),
+            width: 0.022 + 0.014 * r(4),
+            shade: (0.16 + 0.60 * top + 0.24 * out) * (0.72 + 0.28 * r(4)),
+        }
+    })
+}
+
+fn draw(leaves: impl Iterator<Item = Leaf>) -> Vec<Texel> {
+    let mut texels = vec![[0.; 2]; SIZE * SIZE];
+    let half = SIZE as f32 * 0.5;
+    for Leaf { centre, along, length, width, shade } in leaves {
         let bound = |c: f32, d: f32| (((c + d * length) * half + half).max(0.) as usize).min(SIZE - 1);
         for y in bound(centre.y, -1.)..=bound(centre.y, 1.) {
             for x in bound(centre.x, -1.)..=bound(centre.x, 1.) {
@@ -31,13 +76,24 @@ pub fn levels() -> Vec<Vec<u8>> {
                 // Pointed at both ends, a lighter half on one side of the rib.
                 let edge = (1. - u * u).max(0.) - v.abs();
                 let cover = (edge * width * half + 0.5).clamp(0., 1.);
-                let texel = &mut level[y * SIZE + x];
+                let texel: &mut Texel = &mut texels[y * SIZE + x];
                 let light = shade * if v > 0. { 1. } else { 0.82 };
                 *texel = [texel[0].max(cover), texel[1] + (light - texel[1]) * cover];
             }
         }
     }
-    let covered = |level: &[[f32; 2]], gain: f32| level.iter().filter(|t| t[0] * gain > 0.5).count() as f32 / level.len() as f32;
+    texels
+}
+
+/// Every level from [`SIZE`] to 1, RGBA bytes.
+pub fn levels() -> Vec<Vec<u8>> {
+    let [round, sprays] = [shrink(draw(round())), shrink(draw(sprays()))];
+    round.iter().zip(&sprays).map(|(a, b)| a.iter().zip(b).flat_map(|(a, b)| [a[0], a[1], b[0], b[1]]).collect()).collect()
+}
+
+/// A cluster at every size, in bytes.
+fn shrink(mut level: Vec<Texel>) -> Vec<Vec<[u8; 2]>> {
+    let covered = |level: &[Texel], gain: f32| level.iter().filter(|t| t[0] * gain > 0.5).count() as f32 / level.len() as f32;
     let target = covered(&level, 1.);
     let mut out = vec![];
     let mut size = SIZE;
@@ -48,7 +104,7 @@ pub fn levels() -> Vec<Vec<u8>> {
             if covered(&level, gain) < target { low = gain } else { high = gain }
         }
         let gain = if size == SIZE { 1. } else { high };
-        out.push(level.iter().flat_map(|t| [t[0] * gain, t[1], 0., 1.].map(|v| (v.min(1.) * 255.).round() as u8)).collect());
+        out.push(level.iter().map(|t| [t[0] * gain, t[1]].map(|v| (v.min(1.) * 255.).round() as u8)).collect());
         if size == 1 { return out; }
         size /= 2;
         level = (0..size * size).map(|i| {
@@ -67,9 +123,11 @@ mod tests {
     fn smaller_levels_keep_their_coverage() {
         let levels = super::levels();
         assert_eq!(levels.len(), 8);
-        let share = |l: &Vec<u8>| l.chunks(4).filter(|t| t[0] > 127).count() as f32 / (l.len() / 4) as f32;
-        let full = share(&levels[0]);
-        assert!((0.4..0.8).contains(&full), "{full}");
-        assert!(levels[..5].iter().all(|l| (share(l) - full).abs() < 0.08));
+        for channel in [0, 2] {
+            let share = |l: &Vec<u8>| l.chunks(4).filter(|t| t[channel] > 127).count() as f32 / (l.len() / 4) as f32;
+            let full = share(&levels[0]);
+            assert!((0.3..0.8).contains(&full), "{full}");
+            assert!(levels[..5].iter().all(|l| (share(l) - full).abs() < 0.08));
+        }
     }
 }

@@ -43,21 +43,21 @@ pub struct Lamp {
     pub height: f32,
     /// Arm length, 0 for a post-top lantern.
     pub arm: f32,
-    /// 0 LED, 1 sodium.
+    /// 0 neutral LED, 0.25 a warm one, 1 sodium.
     pub amber: f32,
     /// 0 hides the mast: the car saw road there.
     pub power: f32,
 }
 
 impl Lamp {
-    fn new(at: Vec2, toward: Vec2, class: Class, old: bool) -> Self {
+    fn new(at: Vec2, toward: Vec2, class: Class, amber: f32) -> Self {
         let (height, arm) = match class {
             Class::Footway | Class::Cycleway | Class::Track | Class::Service | Class::Living => (4.6, 0.),
             Class::Residential | Class::Unclassified => (6.4, 0.9),
             Class::Tertiary => (7.6, 1.4),
             _ => (8.8, 1.9),
         };
-        Self { at: at.into(), toward: toward.into(), height, arm, amber: f32::from(u8::from(old)), power: 0.75 + height * 0.035 }
+        Self { at: at.into(), toward: toward.into(), height, arm, amber, power: 0.55 + height * 0.035 }
     }
 
     /// Below the lantern, where the pool is centred.
@@ -66,11 +66,12 @@ impl Lamp {
     }
 }
 
-/// About one in seven still burns sodium. `p` is in tile metres, which
-/// survive a rebuild.
-fn old([x, y]: [f32; 2]) -> bool {
+/// `Lamp::amber`: about one in seven still burns sodium, and no two orders of
+/// LEDs match. `p` is in tile metres, which survive a rebuild.
+fn amber([x, y]: [f32; 2]) -> f32 {
     let h = x.to_bits().wrapping_mul(0x9e37_79b1) ^ y.to_bits().wrapping_mul(0x85eb_ca6b);
-    ((h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d) >> 16).is_multiple_of(7)
+    let h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d) >> 16;
+    if h.is_multiple_of(7) { 1. } else { (h % 64) as f32 / 256. }
 }
 
 struct Way {
@@ -287,7 +288,7 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
                 .min_by(|a, b| (a.0.0 - a.1.half).total_cmp(&(b.0.0 - b.1.half)));
             let (toward, class) = street.map_or((Vec2::Y, Class::Footway), |((_, foot), w)| ((foot - at).normalize_or(Vec2::Y), w.class));
             if let Some(moved) = settle(at, 0.6).filter(|q| q.distance(at) < 5.) {
-                lamps.push(Lamp::new(moved, toward, class, old(p)));
+                lamps.push(Lamp::new(moved, toward, class, amber(p)));
             }
         }
     }
@@ -312,8 +313,8 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
             // The road can be wider than mapped: step back until clear of it.
             let clear = (0..5).find_map(|k| settle(at - toward * k as f32, BEHIND - 0.3));
             if let Some(at) = clear.filter(|q| q.distance(at) < 5. && !isolated(*q)) {
-                // A few streets still have the old ones throughout.
-                lamps.push(Lamp::new(at, toward, block.class, old(node(block.line[0]).map(|v| (v / 8) as f32))));
+                // A street gets the same ones throughout.
+                lamps.push(Lamp::new(at, toward, block.class, amber(node(block.line[0]).map(|v| (v / 8) as f32))));
             }
         }
     }
@@ -393,25 +394,28 @@ pub fn town(tiles: &[(Place, &Details)]) -> (Vec2, f32) {
 }
 
 /// The pools of `lamps` about the anchor (scene.wgsl `street_lamps`).
-/// Work is bounded: 160 pools of at most 30 × 30 texels.
+/// Work is bounded: 160 pools of at most 40 × 40 texels.
 pub fn bake(lamps: &[Lamp], out: &mut Vec<[u8; 4]>) {
     // Light, amber light, light × direction.
     let mut sum = vec![[0f32; 4]; SIZE * SIZE];
     for lamp in lamps {
         let foot = lamp.foot();
-        let (h, reach) = (lamp.height, (lamp.height * 2.6).min(21.));
+        let (h, reach) = (lamp.height, (lamp.height * 3.2).min(21.));
         let toward = Vec2::from(lamp.toward);
+        // Street optics spread along the kerb, a post-top lantern all around.
+        let (side, kerb) = if lamp.arm > 0. { (1.2, 0.5) } else { (0.85, 0.85) };
+        let extent = reach / f32::min(side, kerb).sqrt();
         let cell = |v: f32| ((v / STEP + SIZE as f32 * 0.5).max(0.) as usize).min(SIZE);
-        for y in cell(foot.y - reach)..cell(foot.y + reach + STEP) {
-            for x in cell(foot.x - reach)..cell(foot.x + reach + STEP) {
+        for y in cell(foot.y - extent)..cell(foot.y + extent + STEP) {
+            for x in cell(foot.x - extent)..cell(foot.x + extent + STEP) {
                 let p = (Vec2::new(x as f32, y as f32) + 0.5 - SIZE as f32 * 0.5) * STEP;
                 let d = foot - p;
-                // Street optics spread along the kerb.
                 let (across, along) = (d.dot(toward), d.perp_dot(toward));
-                let q = (across * across * 1.5 + along * along * 0.8).sqrt();
-                let edge = 1. - (q / reach).powi(2);
+                let q = across * across * side + along * along * kerb;
+                let edge = 1. - q / (reach * reach);
                 if edge <= 0. { continue; }
-                let light = lamp.power * edge * edge / (1. + (q / h).powi(2));
+                // Inverse square: the optics make up for the slant.
+                let light = lamp.power * edge * edge / (1. + q / (h * h));
                 let slope = d / (d.length_squared() + h * h * 0.35).sqrt();
                 let s = &mut sum[y * SIZE + x];
                 for (s, v) in s.iter_mut().zip([light, light * lamp.amber, light * slope.x, light * slope.y]) {
@@ -543,6 +547,9 @@ mod tests {
         let at = |x: f32, y: f32| field[(y / STEP + 128.) as usize * SIZE + (x / STEP + 128.) as usize];
         assert!(at(1., 0.)[0] > 200 && at(8., 0.)[0] < at(1., 0.)[0] && at(40., 0.)[0] == 0);
         assert!(at(8., 0.)[2] < 90 && at(-7., 0.)[2] > 165 && at(1., 0.)[1] == 255);
+        // Farther along the kerb than across it. The next lamp's pool begins
+        // before this one ends.
+        assert!(at(1., 14.)[0] > at(15., 0.)[0] && at(1., 15.)[0] > 20);
         // Full at the edge of the field, without a panic.
         bake(&[Lamp { at: [191., -191.], ..lamp }, Lamp { at: [400., 0.], ..lamp }], &mut field);
         assert_eq!(field.len(), SIZE * SIZE);

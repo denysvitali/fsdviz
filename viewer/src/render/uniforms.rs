@@ -161,6 +161,28 @@ impl FrameUniform {
     }
 }
 
+/// What a road user's colour is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Palette {
+    Vehicle,
+    Clothing,
+    Animal,
+}
+
+impl Palette {
+    pub const fn colors(self) -> &'static [u32] {
+        match self {
+            // As on the road: mostly white, black, grey and silver.
+            Palette::Vehicle => &[
+                0xe9eaeb, 0x17191c, 0x6b6f75, 0xb4b8bc, 0x2e3135, 0xdfe0de,
+                0x8b8f94, 0x1c2b45, 0x202226, 0xf0f0ee, 0x5a1418, 0x9da1a5,
+            ],
+            Palette::Clothing => &[0x2a3242, 0x3c3f42, 0x5b5a4a, 0x8a7a66, 0x6a3b36, 0x9a9b98, 0x4d5b6b, 0xc9c2b4, 0x232426],
+            Palette::Animal => &[0x6b4a30, 0x2a221c, 0xb08d62, 0xd2c3a8, 0x7d7469],
+        }
+    }
+}
+
 /// `Instance` in model.wgsl (group 2): model matrix columns and a paint
 /// colour (alpha 0 = keep the material's own).
 #[repr(C)]
@@ -217,13 +239,10 @@ impl Instance {
         Instance::new(model)
     }
 
-    /// Track finishes (models.ts `finishes`): illustrative colours keyed
-    /// by track id, separate from the recording vehicle.
-    pub const FINISHES: [u32; 10] =
-        [0xebf1f7, 0x303942, 0x315783, 0x757f85, 0x8e7762, 0x47777b, 0xd1c4b5, 0x556d83, 0x969eac, 0x375d57];
-
-    pub fn with_track_finish(self, id: u32) -> Instance {
-        self.with_tint(Instance::FINISHES[id as usize % Instance::FINISHES.len()])
+    /// An illustrative colour that a track keeps by its ID.
+    pub fn with_track_finish(self, palette: Palette, id: u16) -> Instance {
+        let colors = palette.colors();
+        self.with_tint(colors[usize::from(id) % colors.len()])
     }
 
     pub fn with_tint(mut self, hex: u32) -> Instance {

@@ -52,6 +52,7 @@ fn stand(packed_id: u32) -> vec4f {
 // Real buildings are fully transparent from here on (render/haze.rs: the
 // opened haze is ~90 % there); keeps hazed slabs off the sky.
 const FADE_NEAR: f32 = 150.0;
+const FADE_NEAR_CLEAR: f32 = 220.0; // recorded light's air is clearer
 const FADE_FAR: f32 = 300.0;
 
 fn building_world(v: BuildingIn, stands: vec4f) -> vec3f {
@@ -112,7 +113,8 @@ fn vs_buildings_shadow(v: BuildingIn) -> @builtin(position) vec4f {
     return select(HIDDEN, frame.shadow * vec4f(sunk, 1.0), stands.z > 0.0 && !light_only);
 }
 
-// Lit rooms, set by the facades below and added after the daylight.
+// Lit rooms and what the panes mirror, set by the facades below and added
+// after the daylight.
 var<private> lamplight: vec3f;
 
 // Who is home: a lamp per bay, mostly warm. Offices keep more on.
@@ -314,7 +316,7 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
         // Near where it has the photo, else far (premultiplied: rgb·a).
         roof_photo = near + far * (1.0 - near.a);
     }
-    let alpha = tile.params.x * (1.0 - smoothstep(FADE_NEAR, FADE_FAR, length(in.world.xz))) * (1.0 - opened(in));
+    let alpha = tile.params.x * (1.0 - smoothstep(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), FADE_FAR, length(in.world.xz))) * (1.0 - opened(in));
     if (alpha <= 0.003) {
         discard;
     }
@@ -377,10 +379,15 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
     if (in.facade.y < -0.02 && abs(n.y) < 0.5) {
         return env_out(wall(in.world, n, in.world.y - in.facade.y, 1.5, false, max(blur.x, blur.y)), in.world) * alpha;
     }
-    // Contact darkening at footings. Fade it above the plinth.
-    albedo *= 0.62 + 0.38 * smoothstep(0.0, 0.65, in.world.y);
+    // Under recorded light the 3D map shades its own footings, and the sun
+    // may draw hard edges.
+    let real = recorded_light() && (map_only || frame.scenery.y > 0.5);
+    if (!real) {
+        // Contact darkening at footings. Fade it above the plinth.
+        albedo *= 0.62 + 0.38 * smoothstep(0.0, 0.65, in.world.y);
+    }
     // Lean the walls' normals up: soft light, no harsh sun-to-shade edges.
-    let soft = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.22));
+    let soft = normalize(mix(n, vec3f(0.0, 1.0, 0.0), select(0.22, 0.08, real)));
     let lit = env_lit(albedo, soft, in.world) + lamplight;
     return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * alpha, alpha);
 }

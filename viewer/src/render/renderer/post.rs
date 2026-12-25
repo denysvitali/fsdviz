@@ -1,7 +1,8 @@
-//! Bloom, a soft vignette and dither for the recorded light. The scene
-//! resolves into a texture instead of the canvas, its brightest parts
-//! blur down and back up a short chain, and one pass combines them. Only
-//! Full spends it, and the frame budget drops it with the shadows.
+//! Bloom, local contrast, a grade, a faint vignette and grain for the
+//! recorded light. The scene resolves into a texture instead of the canvas,
+//! its brightest parts blur down and back up a short chain, and one pass
+//! combines them. Only Full spends it, and the frame budget drops it with
+//! the shadows.
 use super::{Gpu, Renderer};
 use crate::render::quality::LiveLighting;
 use crate::render::gpu::filled_buffer;
@@ -10,7 +11,8 @@ use crate::render::gpu::filled_buffer;
 /// half the resolution would cost as much as all the rest.
 const LEVELS: usize = 3;
 
-/// The chain keeps display-encoded colour, so 8 bits are enough.
+/// The chain keeps display-encoded colour, so 8 bits are enough. Alpha is the
+/// scene's brightness, which fs_finish needs blurred for local contrast.
 const BLOOM: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 struct Image {
@@ -80,7 +82,8 @@ impl Post {
             multiview_mask: None,
             cache: None,
         });
-        // A running average up the chain can't clip, unlike a sum.
+        // A running average up the chain can't clip, unlike a sum. It leans
+        // toward the wide levels.
         let average = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Constant, dst_factor: wgpu::BlendFactor::OneMinusConstant, operation: wgpu::BlendOperation::Add,
         };
@@ -162,7 +165,7 @@ impl Post {
             pass(&w[1].view, &self.down, &w[0].group, None);
         }
         // The share of the wider halos.
-        for (w, share) in chain.levels.windows(2).rev().zip([0.55, 0.30]) {
+        for (w, share) in chain.levels.windows(2).rev().zip([0.62, 0.38]) {
             pass(&w[0].view, &self.up, &w[1].group, Some(share));
         }
         pass(output, &self.finish, &chain.combine, None);
@@ -188,8 +191,9 @@ impl Renderer {
         let post = self.post.get_or_insert_with(|| Post::new(gpu));
         post.fit(gpu, size);
         let night = recorded.day.night;
-        // Strength, threshold, vignette.
-        let grade = [0.24 + 0.42 * night, 0.92 - 0.32 * night, 0.05 + 0.11 * night, 0.];
+        // Strength, threshold, vignette, night. In 8 bits a sunlit wall is as
+        // bright as a lamp, so by day next to nothing blooms.
+        let grade = [0.14 + 0.24 * night, 0.98 - 0.26 * night, 0.04 + 0.04 * night, night];
         if std::mem::replace(&mut post.grade.1, grade) != grade {
             gpu.queue.write_buffer(&post.grade.0, 0, bytemuck::bytes_of(&grade));
         }
