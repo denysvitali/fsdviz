@@ -20,6 +20,8 @@ pub enum Use {
     Apartments,
     Commercial,
     Industrial,
+    /// On a farm, mostly timber.
+    Barn,
     /// A roof without walls.
     Canopy,
     /// One low storey: a garage, a kiosk.
@@ -75,6 +77,8 @@ struct Properties<'a> {
     sources: &'a [u8],
     base: Option<f32>,
     bottom: u8,
+    /// By the broad `subtype`, for lack of a class.
+    broad: Use,
     walls: Option<[u8; 3]>,
     design: Design,
     underground: bool,
@@ -113,11 +117,21 @@ impl<'a> Properties<'a> {
                     b"house" | b"detached" | b"semidetached_house" | b"terrace" | b"bungalow" => Use::House,
                     b"apartments" | b"residential" | b"hotel" | b"dormitory" => Use::Apartments,
                     b"office" | b"commercial" | b"retail" | b"supermarket" => Use::Commercial,
-                    b"industrial" | b"warehouse" | b"hangar" | b"factory" => Use::Industrial,
+                    b"industrial" | b"warehouse" | b"hangar" | b"factory" | b"manufacture" => Use::Industrial,
+                    b"barn" | b"stable" | b"cowshed" | b"farm_auxiliary" | b"sty" => Use::Barn,
                     b"roof" | b"carport" => Use::Canopy,
                     b"garage" | b"garages" | b"shed" | b"outbuilding" | b"kiosk" | b"greenhouse" => Use::Shed,
                     _ => Use::Unknown,
                 };
+            }
+            (b"subtype", Value::Text(t)) => {
+                self.broad = match t {
+                    b"commercial" | b"education" | b"medical" | b"civic" | b"entertainment" | b"transportation" => Use::Commercial,
+                    b"industrial" => Use::Industrial,
+                    b"agricultural" => Use::Barn,
+                    b"outbuilding" => Use::Shed,
+                    _ => Use::Unknown,
+                }
             }
             _ => {}
         }
@@ -136,10 +150,13 @@ impl<'a> Properties<'a> {
 }
 
 /// Whether `sources`, a list of JSON objects, credits the height to
-/// Microsoft's model. `@height_source` names OpenStreetMap even then.
+/// Microsoft's model. `@height_source` names OpenStreetMap even then. An
+/// outline of the model's own has no credit for its height.
 fn estimated(sources: &[u8]) -> bool {
     let has = |object: &[u8], text: &[u8]| object.windows(text.len()).any(|w| w == text);
-    sources.split(|&b| b == b'}').any(|o| has(o, b"/properties/height") && has(o, b"Microsoft ML"))
+    let credit = |o: &&[u8]| has(o, b"/properties/height");
+    let objects = || sources.split(|&b| b == b'}');
+    objects().find(credit).or_else(|| objects().next()).is_some_and(|o| has(o, b"Microsoft ML"))
 }
 
 pub fn buildings(tile: &[u8]) -> Result<Buildings> {
@@ -157,6 +174,7 @@ pub fn buildings(tile: &[u8]) -> Result<Buildings> {
             let mut p = Properties::default();
             layer.tags(tags, |k, v| p.read(k, v))?;
             if p.underground { continue; }
+            if p.design.usage == Use::Unknown { p.design.usage = p.broad; }
             if let Some(parts) = p.id.filter(|_| p.parts).and_then(|id| children.get_mut(id)) {
                 // The outline often carries the only class for a whole
                 // complex. Each wing keeps its own dimensions and roof shape.
@@ -233,6 +251,8 @@ mod tests {
         let osm = r#"[{"dataset":"OpenStreetMap","property":""}"#;
         let model = r#"{"property":"/properties/height","dataset":"Microsoft ML Buildings","confidence":0.97}]"#;
         assert!(estimated(format!("{osm},{model}").as_bytes()));
+        // Both from the model, which says so once.
+        assert!(estimated(br#"[{"dataset":"Microsoft ML Buildings","property":""}]"#));
         // An outline from the model, and a height from a survey.
         let outline = r#"[{"dataset":"Microsoft ML Buildings","property":""},{"dataset":"USGS Lidar","property":"/properties/height"}]"#;
         assert!(!estimated(outline.as_bytes()) && !estimated(format!("{osm}]").as_bytes()) && !estimated(b""));

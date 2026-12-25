@@ -10,6 +10,8 @@
 mod detail;
 pub mod map;
 mod open_roof;
+mod purpose;
+mod region;
 mod roof;
 mod storeys;
 mod style;
@@ -99,6 +101,7 @@ impl Part {
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub tile: TileId,
+    palette: &'static region::Palette,
     pub points: Vec<[f32; 2]>,
     pub rings: Vec<Range<usize>>,
     pub parts: Vec<Part>,
@@ -109,6 +112,8 @@ pub struct Plan {
     pub land: mvt::ground::Areas,
     /// Filling stations, in tile units.
     pub fuel: Vec<[f32; 2]>,
+    /// Shops and restaurants, local metres.
+    pub shops: Vec<[f32; 2]>,
     /// Part indices per chunk, row-major from the north-west.
     pub chunks: Vec<Vec<u32>>,
     /// Chunk bounds, local metres (min, max).
@@ -153,23 +158,29 @@ impl Plan {
         let roads = mvt::transportation(bytes).unwrap_or_default();
         // OpenFreeMap is also the AP pane's only source of water and
         // pedestrian areas. Keep them across switches from Satellite.
-        let land = mvt::ground::decode(bytes, tile.width_m() as f32);
+        let mut land = mvt::ground::decode(bytes, tile.width_m() as f32);
         if buildings.footprints.is_empty() && roads.bridges.is_empty() && roads.streets.is_empty() && land.patches.is_empty() {
             return None;
         }
-        Some(Self::from_features(tile, &buildings, roads, land))
+        let frame = TileFrame::new(tile);
+        land.points.iter_mut().for_each(|p| *p = frame.local(p[0], p[1]));
+        let shops = buildings.shops.iter().map(|p| frame.local(p[0], p[1])).collect();
+        Some(Self::from_features(tile, &buildings, roads, land, shops))
     }
 
     #[cfg(any(test, target_arch = "wasm32"))]
     pub fn new(tile: TileId, b: &Buildings) -> Plan {
-        Self::from_features(tile, b, mvt::Transportation::default(), Default::default())
+        Self::around(tile, b, Default::default(), vec![])
     }
 
-    fn from_features(tile: TileId, b: &Buildings, roads: mvt::Transportation, mut land: mvt::ground::Areas) -> Self {
+    /// With the land and the shops of an earlier plan, in local metres.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub fn around(tile: TileId, b: &Buildings, land: mvt::ground::Areas, shops: Vec<[f32; 2]>) -> Plan {
+        Self::from_features(tile, b, mvt::Transportation::default(), land, shops)
+    }
+
+    fn from_features(tile: TileId, b: &Buildings, roads: mvt::Transportation, land: mvt::ground::Areas, shops: Vec<[f32; 2]>) -> Self {
         let frame = TileFrame::new(tile);
-        for p in &mut land.points {
-            *p = frame.local(p[0], p[1]);
-        }
         let mut streets = Vec::new();
         let mut ground = Vec::new();
         for road in roads.streets {
@@ -188,7 +199,9 @@ impl Plan {
             roads: ground,
             land,
             fuel: b.fuel.clone(),
+            shops,
             tile,
+            palette: region::palette(tile.center()),
             points: Vec::new(),
             rings: Vec::new(),
             parts: Vec::new(),
@@ -277,7 +290,8 @@ impl Plan {
             plan.parts.push(part);
             areas.push(net as f32);
         }
-        storeys::guess(&mut plan.parts, &areas);
+        purpose::guess(&mut plan, &areas);
+        storeys::guess(&mut plan.parts, &areas, region::shortfall(tile.center()));
         plan.index();
         plan
     }
@@ -647,7 +661,7 @@ mod tests {
         assert!(plan.parts[1].height > 8.);
         assert_eq!(plan.parts[2].height, 13.);
         for part in &plan.parts {
-            assert_eq!(style::Style::of(part, 500.).height, part.height);
+            assert_eq!(style::Style::of(part, 500., plan.palette).height, part.height);
         }
     }
 

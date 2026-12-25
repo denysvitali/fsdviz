@@ -12,7 +12,7 @@ pub fn wall_id(id: u32, part: &Part) -> u32 {
         Use::House => 1,
         Use::Apartments => 2,
         Use::Commercial => 3,
-        Use::Industrial => 4,
+        Use::Industrial | Use::Barn => 4,
     };
     id | (kind << 20) | (u32::from(part.design.floors) << 24)
 }

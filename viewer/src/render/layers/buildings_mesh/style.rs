@@ -1,26 +1,17 @@
 //! How a mapped building looks in the 3D map: plaster, tiles, roof and
 //! storeys. Mapped values win; the rest is drawn from the position, so a
 //! building keeps its look when its tile is replaced or reloaded.
+use super::region::{Colour, Palette};
 use super::roof::End;
 use super::Part;
 use crate::scenery::mvt::overture::{Roof, Use};
 
-type Colour = [u8; 3];
-
-/// Ticino and Swiss plaster. Off-whites twice: they are the most common.
-const PLASTER: [Colour; 14] = [
-    [240, 235, 224], [238, 228, 206], [226, 200, 152], [223, 188, 158], [240, 235, 224], [221, 186, 174], [234, 215, 170],
-    [212, 204, 190], [238, 228, 206], [203, 206, 188], [208, 209, 206], [230, 220, 202], [214, 180, 136], [226, 222, 214],
-];
-const OFFICE: [Colour; 6] = [[204, 204, 199], [182, 187, 191], [218, 211, 199], [170, 122, 100], [224, 222, 216], [160, 166, 170]];
-const WORKS: [Colour; 6] = [[190, 196, 199], [166, 175, 181], [212, 209, 200], [168, 112, 90], [200, 204, 204], [178, 178, 170]];
-/// Clay first, then brown concrete and slate.
-const TILES: [Colour; 10] = [
-    [150, 98, 76], [136, 87, 70], [162, 114, 90], [146, 102, 82], [126, 82, 68], [154, 106, 80],
-    [112, 84, 71], [100, 80, 72], [92, 94, 100], [78, 79, 84],
-];
+const OFFICE: &[Colour] = &[[204, 204, 199], [182, 187, 191], [218, 211, 199], [170, 122, 100], [224, 222, 216], [160, 166, 170]];
+const WORKS: &[Colour] = &[[190, 196, 199], [166, 175, 181], [212, 209, 200], [168, 112, 90], [200, 204, 204], [178, 178, 170]];
+/// Weathered boards, some over a plastered ground floor.
+const TIMBER: &[Colour] = &[[122, 98, 76], [104, 84, 68], [138, 112, 86], [150, 138, 122], [196, 186, 168]];
 /// Gravel, membrane and a planted roof.
-const DECKS: [Colour; 5] = [[168, 163, 152], [150, 149, 145], [182, 178, 168], [134, 136, 138], [128, 138, 100]];
+const DECKS: &[Colour] = &[[168, 163, 152], [150, 149, 145], [182, 178, 168], [134, 136, 138], [128, 138, 100]];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Top {
@@ -40,6 +31,8 @@ pub struct Style {
     pub walls: Colour,
     pub roof: Colour,
     pub usage: Use,
+    /// Whether homes there have any.
+    pub shutters: bool,
     seed: u32,
 }
 
@@ -51,8 +44,8 @@ pub(super) fn draw(seed: u32, k: u32) -> f32 {
     ((h ^ (h >> 16)) >> 8) as f32 / (1 << 24) as f32
 }
 
-fn pick<const N: usize>(from: &[Colour; N], at: f32) -> Colour {
-    from[((at * N as f32) as usize).min(N - 1)]
+fn pick(from: &[Colour], at: f32) -> Colour {
+    from[((at * from.len() as f32) as usize).min(from.len() - 1)]
 }
 
 /// `share` of `b` in `a`.
@@ -68,7 +61,7 @@ pub(super) fn seed(part: &Part) -> u32 {
 
 impl Style {
     /// `area` is the footprint's, square metres.
-    pub fn of(part: &Part, area: f32) -> Style {
+    pub fn of(part: &Part, area: f32, palette: &Palette) -> Style {
         let seed = seed(part);
         let roll = |k| draw(seed, k);
         let design = &part.design;
@@ -76,23 +69,27 @@ impl Style {
         let usage = match design.usage {
             Use::Unknown if area < 260. && height < 12. => Use::House,
             Use::Unknown if height >= 8.5 && area < 1500. => Use::Apartments,
-            Use::Unknown if area >= 1500. => Use::Commercial,
+            Use::Unknown if area >= 1500. || (area >= 600. && height < 8.5) => Use::Commercial,
+            // A village shop, a town hall or a school looks like the houses
+            // around it. Only big ones look like offices.
+            Use::Commercial if area < 700. && height < 20. => Use::Unknown,
             u => u,
         };
         let walls = match usage {
-            Use::Commercial => pick(&OFFICE, roll(1)),
-            Use::Industrial => pick(&WORKS, roll(1)),
-            _ => pick(&PLASTER, roll(1)),
+            Use::Commercial if height > 16. || roll(5) < 0.4 => pick(OFFICE, roll(1)),
+            Use::Industrial => pick(WORKS, roll(1)),
+            Use::Barn => pick(TIMBER, roll(1)),
+            _ => pick(palette.walls, roll(1)),
         };
         // OSM tags are often pure colours: keep half of the hue.
         let walls = part.colour.map_or(walls, |c| blend(walls, c, 0.5));
-        let top = top(part, usage, area, height, roll(2));
+        let top = top(part, usage, area, height, roll(2), palette.hips);
         let roof = match top {
-            Top::Flat => pick(&DECKS, roll(3)),
-            _ => pick(&TILES, roll(3)),
+            Top::Flat => pick(DECKS, roll(3)),
+            _ => pick(palette.roofs, roll(3)),
         };
         let roof = design.roof_colour.map_or(roof, |c| blend(roof, c, 0.6));
-        Style { height, top, pitch: 0.42 + 0.2 * roll(4), walls, roof, usage, seed }
+        Style { height, top, pitch: palette.pitch[0] + (palette.pitch[1] - palette.pitch[0]) * roll(4), walls, roof, usage, shutters: palette.shutters, seed }
     }
 
     pub fn roll(&self, k: u32) -> f32 {
@@ -110,8 +107,8 @@ impl Style {
     }
 }
 
-fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
-    let end = if roll * 7. % 1. < 0.62 { End::Gable } else { End::Hip };
+fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32, hips: f32) -> Top {
+    let end = if roll * 7. % 1. < hips { End::Hip } else { End::Gable };
     match part.design.roof {
         Roof::Flat => return Top::Flat,
         Roof::Gable => return Top::Pitched(End::Gable),
@@ -125,7 +122,8 @@ fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
     let pitched = match usage {
         Use::Industrial | Use::Commercial => if area < 350. { 0.4 } else { 0. },
         // From five storeys most are flat, from seven nearly all.
-        Use::Apartments => (0.7 - 0.045 * (height - 9.)).clamp(0.1, if area < 700. { 0.7 } else { 0.5 }),
+        Use::Apartments | Use::Unknown if usage == Use::Apartments || height > 12. => (0.7 - 0.045 * (height - 9.)).clamp(0.1, if area < 700. { 0.7 } else { 0.5 }),
+        Use::Barn => 0.95,
         _ => if area < 320. { 0.9 } else { 0.7 },
     };
     if roll >= pitched {
@@ -141,6 +139,8 @@ fn top(part: &Part, usage: Use, area: f32, height: f32, roll: f32) -> Top {
 mod tests {
     use super::*;
 
+    const PALETTE: Palette = Palette { walls: &[[1; 3], [2; 3], [3; 3], [4; 3], [5; 3], [6; 3], [7; 3], [8; 3]], roofs: &[[9; 3]], pitch: [0.42, 0.62], hips: 0.38, shutters: true };
+
     fn part(height: f32, at: f32) -> Part {
         Part {
             rings: 0..1, height, min_height: 0., colour: None, design: Default::default(), chunk: 0,
@@ -153,28 +153,39 @@ mod tests {
         let mut p = part(9., 0.);
         for (roof, top) in [(Roof::Flat, Top::Flat), (Roof::Gable, Top::Pitched(End::Gable)), (Roof::Hip, Top::Pitched(End::Hip))] {
             p.design.roof = roof;
-            assert_eq!(Style::of(&p, 100.).top, top);
+            assert_eq!(Style::of(&p, 100., &PALETTE).top, top);
         }
         p.design.floors = 3;
-        assert_eq!((Style::of(&p, 100.).floors(&p, 6.), Style::of(&p, 100.).floors(&p, 9.)), (2, 3));
+        assert_eq!((Style::of(&p, 100., &PALETTE).floors(&p, 6.), Style::of(&p, 100., &PALETTE).floors(&p, 9.)), (2, 3));
     }
 
     #[test]
     fn tall_blocks_are_mostly_flat_and_low_houses_mostly_pitched() {
-        let flat = |height: f32, area: f32| (0..400).filter(|&i| Style::of(&part(height, 13. * i as f32), area).top == Top::Flat).count();
+        let flat = |height: f32, area: f32| (0..400).filter(|&i| Style::of(&part(height, 13. * i as f32), area, &PALETTE).top == Top::Flat).count();
         assert!(flat(24., 320.) > 340 && flat(7., 120.) < 80);
         assert!((160..280).contains(&flat(14., 320.)));
     }
 
     #[test]
+    fn a_small_shop_is_painted_like_the_houses_around_it_and_an_office_is_not() {
+        let walls = |area: f32, height: f32| {
+            let mut p = part(height, 0.);
+            p.design.usage = Use::Commercial;
+            let style = Style::of(&p, area, &PALETTE);
+            (style.usage, PALETTE.walls.contains(&style.walls))
+        };
+        assert_eq!([walls(300., 9.), walls(300., 30.), walls(2000., 30.)], [(Use::Unknown, true), (Use::Commercial, false), (Use::Commercial, false)]);
+    }
+
+    #[test]
     fn a_street_mixes_colours_and_roofs_but_each_house_keeps_its_own() {
-        let street: Vec<Style> = (0..60).map(|i| Style::of(&part(8., 13. * i as f32), 120.)).collect();
+        let street: Vec<Style> = (0..60).map(|i| Style::of(&part(8., 13. * i as f32), 120., &PALETTE)).collect();
         let walls: std::collections::HashSet<Colour> = street.iter().map(|s| s.walls).collect();
         assert!(walls.len() > 6);
         let flat = street.iter().filter(|s| s.top == Top::Flat).count();
         assert!((1..20).contains(&flat), "{flat}");
         // The other source's outline is a few centimetres off.
-        let moved = (0..60).filter(|&i| Style::of(&part(8., 13. * i as f32 + 0.05), 118.).walls != street[i].walls).count();
+        let moved = (0..60).filter(|&i| Style::of(&part(8., 13. * i as f32 + 0.05), 118., &PALETTE).walls != street[i].walls).count();
         assert!(moved < 8, "{moved}");
     }
 }

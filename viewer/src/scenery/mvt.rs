@@ -46,6 +46,8 @@ pub struct Buildings {
     pub footprints: Vec<Footprint>,
     /// Mapped filling stations. Overture's tiles come without.
     pub fuel: Vec<[f32; 2]>,
+    /// Shops, restaurants and the like, from the same layer.
+    pub shops: Vec<[f32; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,18 +370,27 @@ impl<'a> Layer<'a> {
     }
 }
 
-/// The points of the `poi` layer that sell fuel, in tile units.
-fn fuel(tile: &[u8]) -> Result<Vec<[f32; 2]>> {
-    let mut out = vec![];
+/// Classes of the `poi` layer that have a front with a window to the street.
+const TRADES: [&[u8]; 20] = [
+    b"shop", b"clothing_store", b"grocery", b"hairdresser", b"restaurant", b"fast_food", b"cafe", b"bar", b"beer", b"bakery",
+    b"butcher", b"pharmacy", b"bank", b"alcohol_shop", b"ice_cream", b"laundry", b"optician", b"car", b"post", b"art_gallery",
+];
+
+/// The points of the `poi` layer that sell fuel and those that sell
+/// anything else, in tile units.
+fn points(tile: &[u8]) -> Result<[Vec<[f32; 2]>; 2]> {
+    let mut out = [vec![], vec![]];
     let Some(layer) = layer(tile, b"poi")? else { return Ok(out) };
     for &f in &layer.features {
         let (kind, tags, geom) = feature(f)?;
-        let mut sells = false;
-        layer.tags(tags, |key, value| sells |= key == b"class" && matches!(value, Value::Text(b"fuel")))?;
+        let mut sells = None;
+        layer.tags(tags, |key, value| if let (b"class", Value::Text(class)) = (key, value) {
+            sells = if class == b"fuel" { Some(0) } else { TRADES.contains(&class).then_some(1) };
+        })?;
         let mut at = Reader::packed(geom);
         // One MoveTo: a command and two zigzag steps.
-        if let (true, 1, Some(_), Some(x), Some(y)) = (sells, kind, at.next(), at.next(), at.next()) {
-            out.push([x?, y?].map(|v| zigzag(v) as f32 * layer.scale));
+        if let (Some(of), 1, Some(_), Some(x), Some(y)) = (sells, kind, at.next(), at.next(), at.next()) {
+            out[of].push([x?, y?].map(|v| zigzag(v) as f32 * layer.scale));
         }
     }
     Ok(out)
@@ -387,7 +398,8 @@ fn fuel(tile: &[u8]) -> Result<Vec<[f32; 2]>> {
 
 /// Decodes the `building` layer of a tile. A tile without it is empty.
 pub fn buildings(tile: &[u8]) -> Result<Buildings> {
-    let mut out = Buildings { fuel: fuel(tile).unwrap_or_default(), ..Default::default() };
+    let [fuel, shops] = points(tile).unwrap_or_default();
+    let mut out = Buildings { fuel, shops, ..Default::default() };
     let Some(layer) = layer(tile, LAYER)? else { return Ok(out) };
     for &f in &layer.features {
         let (kind, tags, geom) = feature(f)?;
@@ -713,7 +725,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn finds_filling_stations_among_the_points() {
+    fn finds_filling_stations_and_shops_among_the_points() {
         let point = |class: u64, at: [i64; 2]| {
             let mut f = vec![];
             field(&mut f, 2, &packed(&[0, class]));
@@ -726,7 +738,7 @@ pub(super) mod tests {
         field(&mut layer, 1, b"poi");
         for f in [point(0, [100, 200]), point(1, [300, 400])] { field(&mut layer, 2, &f); }
         field(&mut layer, 3, b"class");
-        for class in [&b"shop"[..], b"fuel"] {
+        for class in [&b"cafe"[..], b"fuel"] {
             let mut v = vec![];
             field(&mut v, 1, class);
             field(&mut layer, 4, &v);
@@ -734,7 +746,7 @@ pub(super) mod tests {
         let mut tile = synthetic(&[]);
         field(&mut tile, 3, &layer);
         let b = buildings(&tile).unwrap();
-        assert_eq!((b.fuel, b.footprints.len()), (vec![[300. / 4096., 400. / 4096.]], 1));
+        assert_eq!((b.fuel, b.shops, b.footprints.len()), (vec![[300. / 4096., 400. / 4096.]], vec![[100. / 4096., 200. / 4096.]], 1));
     }
 
     #[test]

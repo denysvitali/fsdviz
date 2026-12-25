@@ -25,8 +25,9 @@ const FREAK: f32 = 2.;
 const SHED: [f32; 2] = [45., 75.];
 /// A model reads heights off aerial photos too low, by how much depends on
 /// the region. A tile's buildings with a storey count as well tell. Before
-/// them this counts, as much as so many of them, and never more than the last.
-const SHORT: (f32, f32, f32) = (1.25, 3., 1.8);
+/// them the region's own counts, as much as so many of them, and never more
+/// than the last.
+const SHORT: (f32, f32) = (3., 1.8);
 const LIKELY: std::ops::RangeInclusive<f32> = 2.4..=80.;
 
 fn between(area: f32, [from, to]: [f32; 2]) -> f32 {
@@ -44,14 +45,14 @@ fn typical(area: f32, usage: Use) -> f32 {
     let of = match usage {
         Use::Apartments => 1.6,
         Use::Commercial | Use::Industrial => 0.78,
-        Use::Shed | Use::House | Use::Unknown | Use::Canopy => 1.,
+        Use::Shed | Use::House | Use::Unknown | Use::Canopy | Use::Barn => 1.,
     };
     2.2 * of * area.max(20.).powf(0.235) * (0.66 + 0.34 * grown(area, usage))
 }
 
 /// How far a tile's modelled heights fall short.
-fn short(parts: &[Part]) -> f32 {
-    let (start, weight, most) = SHORT;
+fn short(parts: &[Part], start: f32) -> f32 {
+    let (weight, most) = SHORT;
     let counted = parts.iter().filter(|p| p.design.model > 0. && p.design.floors > 0 && p.min_height == 0.);
     let (sum, n) = counted.fold((weight * start.ln(), weight), |(s, n), p| (s + (p.height / p.design.model).ln(), n + 1.));
     (sum / n).exp().clamp(1., most)
@@ -99,11 +100,12 @@ impl Field {
 }
 
 /// Fills in the heights of `parts` that nobody mapped or counted. `areas`:
-/// their footprints without courtyards.
-pub fn guess(parts: &mut [Part], areas: &[f32]) {
+/// their footprints without courtyards. `region`: how far short modelled
+/// heights fall there.
+pub fn guess(parts: &mut [Part], areas: &[f32], region: f32) {
     let unknown = |p: &Part| p.design.height != Height::Mapped && p.design.usage != Use::Canopy && p.min_height == 0.;
     if !parts.iter().any(unknown) { return; }
-    let short = short(parts);
+    let short = short(parts, region);
     let (lo, hi) = bounds(&parts.iter().flat_map(|p| [p.min, p.max]).collect::<Vec<_>>());
     let side = (((hi[0] - lo[0]).max(hi[1] - lo[1]) / BUCKET) as usize + 1).min(256);
     let mut field = Field { from: lo, side, cells: vec![[0.; 4]; side * side] };
@@ -168,7 +170,7 @@ mod tests {
             part([i % 10, i / 10], height, design)
         }).chain(extra.iter().cloned()).collect();
         let areas: Vec<f32> = parts.iter().map(|_| area).collect();
-        guess(&mut parts, &areas);
+        guess(&mut parts, &areas, 1.25);
         let mut heights: Vec<f32> = parts.iter().take(100).filter(|p| p.design.height == Height::Missing).map(|p| p.height).collect();
         heights.sort_by(f32::total_cmp);
         heights
@@ -195,7 +197,7 @@ mod tests {
                 part([i % 10, i / 10], height, design)
             }).collect();
             let areas: Vec<f32> = (0..100).map(|i| if i % 2 == 0 { 450. } else { 110. }).collect();
-            guess(&mut parts, &areas);
+            guess(&mut parts, &areas, 1.25);
             let tallest = parts.iter().filter(|p| p.design.height == Height::Missing).map(|p| p.height).fold(0., f32::max);
             assert!((5. ..most).contains(&tallest), "{tallest}");
         }
@@ -220,7 +222,7 @@ mod tests {
         let own = |model: f32| {
             let mut parts: Vec<Part> = (0..20).map(|_| counted(model)).collect();
             parts.push(part([9, 9], 10., modelled(10.)));
-            guess(&mut parts, &[300.; 21]);
+            guess(&mut parts, &[300.; 21], 1.25);
             parts[20].height
         };
         assert!((own(14.) - 14.5).abs() < 0.8 && (own(20.) - 10.6).abs() < 0.8, "{} {}", own(14.), own(20.));
@@ -236,7 +238,7 @@ mod tests {
         parts.push(Part { min_height: 12., ..part([5, 1], 17., BLANK) });
         let mut areas = vec![400.; 11];
         areas[9] = 30.;
-        guess(&mut parts, &areas);
+        guess(&mut parts, &areas, 1.25);
         assert!((2.4..3.4).contains(&parts[9].height), "{}", parts[9].height);
         assert!(parts[10].height == 17. && parts[..9].iter().all(|p| p.height == 30.));
     }

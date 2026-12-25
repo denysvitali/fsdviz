@@ -238,17 +238,20 @@ impl Tile {
     fn upgrade(&mut self, bytes: &[u8]) -> Option<Plan> {
         self.detail = Detail::Settled;
         let mut buildings = crate::scenery::mvt::overture::buildings(bytes).ok()?;
-        if let Data::Planned(old) = &self.data { buildings.fuel.clone_from(&old.fuel); }
-        let mut plan = Plan::new(self.id, &buildings);
+        let (mut land, mut shops) = Default::default();
+        if let Data::Planned(old) = &mut self.data {
+            buildings.fuel.clone_from(&old.fuel);
+            (land, shops) = (std::mem::take(&mut old.land), std::mem::take(&mut old.shops));
+        }
+        let mut plan = Plan::around(self.id, &buildings, land, shops);
+        let Data::Planned(old) = &mut self.data else { return (!plan.parts.is_empty()).then_some(plan) };
         if plan.parts.is_empty() {
+            (old.land, old.shops) = (plan.land, plan.shops);
             return None;
         }
-        if let Data::Planned(old) = &mut self.data {
-            plan.streets = std::mem::take(&mut old.streets);
-            plan.roads = std::mem::take(&mut old.roads);
-            plan.land = std::mem::take(&mut old.land);
-            plan.bridges = std::mem::take(&mut old.bridges);
-        }
+        plan.streets = std::mem::take(&mut old.streets);
+        plan.roads = std::mem::take(&mut old.roads);
+        plan.bridges = std::mem::take(&mut old.bridges);
         Some(plan)
     }
 }
@@ -598,7 +601,7 @@ impl SceneLayer for RealBuildings {
         let mut p = painter.borrow_mut();
 
         #[cfg(target_arch = "wasm32")]
-        if f.quality == Quality::Full && !r.display_mode.uses_map() {
+        if f.quality == Quality::Full {
             self.busy = p.load_facades();
         }
 

@@ -11,6 +11,9 @@ use glam::{Vec2, Vec3};
 
 // Materials beyond detail.rs's, bits 20–23 of the id (buildings_map.wgsl).
 pub const TRIM: u32 = 5;
+/// Walls of homes and flats where shutters are not the custom.
+const BARE_HOME: u32 = 6;
+const BARE_FLATS: u32 = 12;
 const TILES: u32 = 7;
 const GABLE: u32 = 8;
 const DECK: u32 = 9;
@@ -20,6 +23,9 @@ const BALCONIES: u32 = 11;
 /// Wall flags above the storey count (bits 24–29).
 const UNDER_GABLE: u32 = 1 << 30;
 const SHOP: u32 = 1 << 31;
+
+/// So many shops in a tile, and its shops are mapped.
+const MAPPED: usize = 12;
 
 const EAVES: f32 = 0.5;
 const VERGE: f32 = 0.3;
@@ -111,6 +117,27 @@ fn faces_street(a: Vec2, b: Vec2, streets: &[[Vec2; 2]]) -> bool {
     })
 }
 
+/// The outer edges with shops: the one nearest to each mapped shop, and on a
+/// main street those of taller buildings, unless shops are mapped but none near.
+fn shops(plan: &Plan, part: &Part, ring: &[[f32; 2]], b: &Built, streets: &[[Vec2; 2]]) -> Vec<usize> {
+    let n = ring.len();
+    let edge = |i: usize| (Vec2::from(ring[i]), Vec2::from(ring[(i + 1) % n]));
+    let within = |reach: f32| plan.shops.iter().filter(move |s| (0..2).all(|k| (part.min[k] - reach..part.max[k] + reach).contains(&s[k])));
+    let mut out = Vec::new();
+    for &shop in within(2.) {
+        if plan.distance(b.id, shop) > 2. { continue; }
+        // The mapped point is often in the middle: prefer the front.
+        let away = |i: usize| { let (p, q) = edge(i); segment_distance(shop, p.into(), q.into()) - if faces_street(p, q, streets) { 8. } else { 0. } };
+        let front = (0..n).filter(|&i| edge(i).0.distance_squared(edge(i).1) > 16.).min_by(|&i, &j| away(i).total_cmp(&away(j)));
+        out.extend(front.filter(|i| !out.contains(i)));
+    }
+    let tall = part.design.usage == Use::Commercial || (b.style.usage == Use::Apartments && b.floors >= 3);
+    if tall && b.eaves > 3.4 && (plan.shops.len() < MAPPED || within(30.).next().is_some()) {
+        out.extend((0..n).filter(|&i| { let (p, q) = edge(i); p.distance_squared(q) > 36. && faces_street(p, q, streets) && !out.contains(&i) }).collect::<Vec<_>>());
+    }
+    out
+}
+
 fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mut earcut::Earcut<f32>, out: &mut ChunkMesh) -> Option<Built> {
     let part = &plan.parts[id as usize];
     if part.canopy() {
@@ -120,7 +147,7 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     }
     let rings: Vec<&[[f32; 2]]> = plan.rings[part.rings.clone()].iter().map(|r| &plan.points[r.clone()]).collect();
     let net = rings.iter().map(|r| area(r)).sum::<f64>() as f32;
-    let style = Style::of(part, net);
+    let style = Style::of(part, net, plan.palette);
     let mut b = Built { id, style, eaves: style.height, floors: 1, ridge: None, shops: Vec::new(), balconies: false };
     let covering = covering(part, &rings, &style, net, fine);
     let rise = match &covering {
@@ -131,12 +158,8 @@ fn building(plan: &Plan, id: u32, streets: &[[Vec2; 2]], fine: bool, earcut: &mu
     let height = b.eaves - part.min_height;
     b.floors = style.floors(part, height);
     let wings: &[Wing] = if let Covering::Wings(w, _) = &covering { w } else { &[] };
-    if part.min_height == 0. && b.eaves > 3.4 && (style.usage == Use::Commercial || (style.usage == Use::Apartments && b.floors >= 3)) {
-        let n = rings[0].len();
-        b.shops = (0..n).filter(|&i| {
-            let (p, q) = (Vec2::from(rings[0][i]), Vec2::from(rings[0][(i + 1) % n]));
-            p.distance_squared(q) > 36. && faces_street(p, q, streets)
-        }).collect();
+    if part.min_height == 0. && b.eaves > 3. && !matches!(style.usage, Use::Industrial | Use::Barn | Use::Shed) {
+        b.shops = shops(plan, part, rings[0], &b, streets);
     }
     let pitch = b.eaves / f32::from(b.floors);
     // Far walls keep the shade of balconies they go without.
@@ -194,7 +217,7 @@ fn pitched(part: &Part, ring: &[[f32; 2]], end: End, pitch: f32) -> Option<(Vec<
 pub fn ridged(plan: &Plan, part: &Part) -> Option<Vec<(Wing, f32)>> {
     if part.rings.len() != 1 || part.min_height > 0. { return None; }
     let ring = &plan.points[plan.rings[part.rings.start].clone()];
-    let style = Style::of(part, area(ring) as f32);
+    let style = Style::of(part, area(ring) as f32, plan.palette);
     let Top::Pitched(end) = style.top else { return None };
     let most = (style.height - 2.5).min(style.height * 0.45);
     let (wings, rise) = pitched(part, ring, end, style.pitch).filter(|_| most > 0.6)?;
@@ -232,11 +255,13 @@ fn covering(part: &Part, rings: &[&[[f32; 2]]], style: &Style, area: f32, fine: 
 fn walls(part: &Part, rings: &[&[[f32; 2]]], b: &Built, wings: &[Wing], out: &mut ChunkMesh) {
     let (lo, hi) = (part.min_height, b.eaves);
     let kind = match b.style.usage {
+        Use::Apartments if !b.style.shutters => BARE_FLATS,
+        Use::Unknown | Use::Shed | Use::House if !b.style.shutters => BARE_HOME,
         Use::Unknown | Use::Canopy | Use::Shed => 0,
         Use::House => 1,
         Use::Apartments => 2,
         Use::Commercial => 3,
-        Use::Industrial => 4,
+        Use::Industrial | Use::Barn => 4,
     };
     let outer = rings[0];
     let length = |i: usize| Vec2::from(outer[i]).distance_squared(outer[(i + 1) % outer.len()].into());
@@ -442,10 +467,8 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
     let room = |m: &Builder, vertices: usize| m.out.vertices.len() + vertices <= cap;
     let edge = |i: usize| (Vec2::from(ring[i]).extend(0.), (Vec2::from(ring[(i + 1) % ring.len()]) - Vec2::from(ring[i])).extend(0.));
     for &i in &b.shops {
-        if room(&m, 24) {
-            let (a, u) = edge(i);
-            shopfront(&mut m, a, u, b);
-        }
+        let (a, u) = edge(i);
+        shopfront(&mut m, a, u, b, i as u32, cap);
     }
     if let Some((ridge, half, rise)) = b.ridge {
         if b.eaves > 4. && b.style.roll(0) < 0.8 && room(&m, 20) {
@@ -463,20 +486,39 @@ fn extras(plan: &Plan, b: &Built, cap: usize, out: &mut ChunkMesh) {
     }
 }
 
-/// A canopy, and the light the windows throw on the pavement at night.
-fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built) {
-    const AWNINGS: [[u8; 4]; 5] = [[74, 80, 82, 255], [120, 52, 46, 255], [52, 78, 66, 255], [186, 172, 146, 255], [58, 70, 92, 255]];
-    let v = Vec3::Z.cross(u).normalize();
-    let level = (b.eaves / f32::from(b.floors)).min(3.4) - 0.35;
-    let colour = AWNINGS[(b.style.roll(3) * AWNINGS.len() as f32) as usize % AWNINGS.len()];
-    m.ledge(a + u * 0.04 - v * 0.9 + Vec3::Z * level, u * 0.92, v * 0.9, 0.16, colour);
+/// Awnings over some of the shops, and the light their windows throw on the
+/// pavement at night. A shop is two bays wide and every third an entrance
+/// (`street_shop` in buildings_map.wgsl).
+fn shopfront(m: &mut Builder, a: Vec3, u: Vec3, b: &Built, wall: u32, cap: usize) {
+    const AWNINGS: [[u8; 4]; 6] = [[84, 88, 88, 255], [128, 58, 50, 255], [62, 84, 70, 255], [198, 188, 166, 255], [66, 76, 96, 255], [172, 148, 112, 255]];
+    let length = u.length();
+    let along = u / length;
+    let v = Vec3::Z.cross(along);
+    let level = (b.eaves / f32::from(b.floors)).min(3.4) - 0.45;
+    let bays = (length / 3.6).round().max(1.);
+    let width = 2. * length / bays;
+    for unit in (0..(bays / 2.).ceil() as u32).filter(|unit| unit % 3 != 2) {
+        let roll = |k: u32| b.style.roll(64 + 7 * wall + 3 * unit + k);
+        if roll(0) > 0.35 || m.out.vertices.len() + 12 > cap { continue; }
+        let from = unit as f32 * width;
+        let [p, q] = [from + 0.3, (from + width).min(length) - 0.3].map(|d| a + along * d);
+        let colour = AWNINGS[(roll(2) * AWNINGS.len() as f32) as usize % AWNINGS.len()];
+        let [high, low] = [level + 0.1, level - 0.45].map(|h| Vec3::Z * h);
+        let out = v * (0.9 + 0.5 * roll(1));
+        let [front, back] = [p - out + low, q - out + low];
+        // The cloth, its valance and the shade below.
+        m.face(&[front, back, q + high, p + high], TRIM, colour);
+        m.strip(front, back, 0.2, colour);
+        m.face(&[p + high, q + high, back, front], TRIM, colour.map(|c| (u16::from(c) * 7 / 10) as u8));
+    }
+    if m.out.vertices.len() + 4 > cap { return; }
     let reach = 3.2;
     // Above the kerb. Drawn as light only.
     let ground = a + Vec3::Z * 0.16;
     let corners = [(ground - v * reach, 0, 255), (ground - v * reach + u, 127, 255), (ground + u, 127, 0), (ground, 0, 0)];
     m.fan(corners.into_iter().map(|(p, along, out)| Vertex {
         position: p.to_array(),
-        wall: [u.length(), reach].map(|s| (100. * s).round() as u16),
+        wall: [length, reach].map(|s| (100. * s).round() as u16),
         normal: [0, 0, 127, along],
         colour: [255, 255, 255, out],
         id: SPILL << 20,
@@ -633,6 +675,15 @@ mod tests {
             link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
         });
         assert!((spill(&plan) + 3.2).abs() < 0.01);
+        // Where shops are mapped, only near them. One off the street has its own window.
+        plan.shops = vec![[500., 500.]; MAPPED];
+        assert!(spill(&plan).is_nan());
+        plan.shops[0] = [10., 6.];
+        assert!((spill(&plan) + 3.2).abs() < 0.01);
+        plan.parts[0].design.usage = Use::House;
+        plan.roads.clear();
+        plan.shops[0] = [10., 12.5];
+        assert!(spill(&plan) > 0.);
     }
 
     #[test]
