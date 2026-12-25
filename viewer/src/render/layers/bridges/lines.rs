@@ -226,7 +226,7 @@ pub fn raised(lines: &[Line], streets: &[Street], rails: &[Street], route: &[Sam
 }
 
 /// Whether the route follows a line.
-fn driven(line: &[Vec2], half: f32, route: &[Sample]) -> bool {
+pub fn driven(line: &[Vec2], half: f32, route: &[Sample]) -> bool {
     let area = bounds(line);
     let on = route.iter().filter(|s| !apart([s.at; 2], area, half + 4.) && foot(s.at, line).is_some_and(|f| f.0 < half + 4. && f.2.perp_dot(s.heading).abs() < ALONGSIDE)).count();
     on as f32 * super::ride::STEP >= (0.5 * length(line)).min(12.)

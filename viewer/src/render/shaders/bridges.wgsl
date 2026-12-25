@@ -20,6 +20,8 @@ const STEEL = 7u;
 const GLASS = 8u;
 const ROOF = 9u;
 const LAID = 10u;
+const LINING = 11u;
+const LAMP = 12u;
 const GALLERY = 96u; // slots from here on (bridges/gallery.rs)
 
 struct Span {
@@ -175,6 +177,9 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
     // Our lanes begin before the road's floor ends (road.wgsl), and before the
     // map above it does: at a low angle one sees in under its edge.
     if (in.finish == LAID && sunk_at(in.world.xz) < 0.01) { discard; }
+    if (in.finish == LAMP) {
+        return vec4f(finish(mix(vec3f(1.7, 1.6, 1.38), air(in.world), haze(in.world))) * opacity, opacity);
+    }
     let noise = grain(in.local + vec2f(0.0, in.world.y)) - 0.5;
     var base = vec3f(0.40, 0.39, 0.365) * (1.0 + 0.16 * noise);
     if (in.finish == ASPHALT) {
@@ -194,6 +199,13 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         opacity *= railing(in, aa);
         if (opacity < 0.02) { discard; }
         base = vec3f(0.30, 0.32, 0.34);
+    } else if (in.finish == LINING) {
+        // Pale panels below sooty concrete.
+        let up = in.local.y;
+        let joint = min(abs(fract(in.local.x / 4.0) - 0.5) * 4.0, abs(up - 1.8));
+        let panel = vec3f(0.44, 0.44, 0.42) * (1.0 + 0.10 * noise) * (1.0 - 0.3 * (1.0 - smoothstep(0.012, 0.03 + aa.x, joint)) * min(1.0, 0.05 / aa.x));
+        let soot = vec3f(0.19, 0.185, 0.175) * (1.0 + 0.3 * noise);
+        base = mix(panel, soot, smoothstep(3.5 - aa.y, 3.6 + aa.y, up)) * mix(0.5, 1.0, smoothstep(0.0, 0.7, up));
     } else if (in.finish == STEEL || in.finish == ROOF) {
         base = vec3f(0.27, 0.29, 0.30) * mix(0.75, 1.0, smoothstep(0.0, 1.5, in.world.y - in.size.w));
     } else {

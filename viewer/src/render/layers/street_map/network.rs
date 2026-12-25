@@ -448,7 +448,7 @@ pub mod tests {
     use super::*;
 
     pub fn road(class: Class, oneway: bool, line: &[[f32; 2]]) -> Road {
-        Road { line: line.to_vec(), class, width: 0., oneway, link: false, structure: false, roundabout: false, unpaved: false, covered: false }
+        Road { line: line.to_vec(), class, width: 0., oneway, link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false }
     }
 
     pub const STYLE: Style = Style { yellow_crossings: true, yellow_lines: false, teeth: true, left: false };

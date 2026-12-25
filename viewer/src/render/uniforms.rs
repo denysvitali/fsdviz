@@ -129,6 +129,22 @@ impl FrameUniform {
         frame
     }
 
+    /// The light goes from the sky's to that of a tunnel's lamps.
+    pub fn enclose(&mut self, share: f32) {
+        if share <= 0. { return; }
+        let toward = |v: &mut [f32; 4], to: [f32; 3]| for (v, to) in v.iter_mut().zip(to) { *v += (to - *v) * share; };
+        toward(&mut self.sun, [0.; 3]);
+        toward(&mut self.glow, [0.; 3]);
+        toward(&mut self.sky, [0.52, 0.49, 0.43]);
+        toward(&mut self.ground, [0.34, 0.32, 0.28]);
+        toward(&mut self.fog, [0.045, 0.042, 0.037]);
+        toward(&mut self.horizon, [0.10, 0.095, 0.085]);
+        toward(&mut self.zenith, [0.20, 0.19, 0.17]);
+        self.sky[3] *= 1. - 0.8 * share;
+        self.clouds[3] *= 1. - share;
+        self.city[3] = share;
+    }
+
     /// Without what changes on every frame of a drive but hardly shows on
     /// the car, so the cached body image survives.
     pub fn for_body(mut self) -> Self {

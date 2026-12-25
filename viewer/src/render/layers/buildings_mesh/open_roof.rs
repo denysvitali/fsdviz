@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(all.len(), 2 * 4 * posts(&plan, 0).len());
         plan.roads.push(Road {
             line: vec![[posts(&plan, 0)[0].x, -20.], [posts(&plan, 0)[0].x, 30.]], class: Class::Service, width: 0., oneway: false,
-            link: false, structure: false, roundabout: false, unpaved: false, covered: false,
+            link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
         });
         let fewer = views(&plan, &mut earcut);
         assert!(!fewer.is_empty() && fewer.len() < all.len());

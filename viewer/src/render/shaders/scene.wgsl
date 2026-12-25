@@ -24,7 +24,7 @@ struct Frame {
     compass: vec4f,  // cos/sin of the heading, seconds, ground draped (aerial)
     tint: vec4f,     // unlit palettes relative to midday, 1 without recorded light
     street: array<vec4f, 2>, // scene x,z,1 -> light field u, v; lamp power, field span
-    city: vec4f,     // toward the built-up area (x, z), its size, -
+    city: vec4f,     // toward the built-up area (x, z), its size, how far inside a tunnel
     hills: array<vec4f, 2>, // scene x,z,1 -> raised ground u, v; strength, eased
     hollow: array<vec4f, 2>, // scene x,z,1 -> sunken ground u, v; strength, turned
 }

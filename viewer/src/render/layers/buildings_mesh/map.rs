@@ -595,7 +595,7 @@ mod tests {
         assert!(spill(&plan).is_nan());
         plan.roads.push(crate::scenery::details::Road {
             line: vec![[-40., -9.], [60., -9.]], class: Class::Primary, width: 0., oneway: false,
-            link: false, structure: false, roundabout: false, unpaved: false, covered: false,
+            link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
         });
         assert!((spill(&plan) + 3.2).abs() < 0.01);
     }

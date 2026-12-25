@@ -229,6 +229,7 @@ pub struct GroundRoad {
     pub align: bool,
     /// Bridges and tunnels are at ground level only along the driven route.
     pub structure: bool,
+    pub tunnel: bool,
 }
 
 impl GroundRoad {
@@ -236,7 +237,7 @@ impl GroundRoad {
     pub fn placed(&self, line: Vec<[f32; 2]>) -> Road {
         Road {
             line, class: self.class, width: 0., oneway: self.oneway, link: self.ramp,
-            structure: self.structure, roundabout: false, unpaved: false, covered: false,
+            structure: self.structure, roundabout: false, unpaved: false, covered: false, tunnel: self.tunnel,
         }
     }
 }
@@ -446,6 +447,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
         let raised = structure.is_some() || order.unwrap_or(0.0) != 0.0;
         'ground: {
             let oneway = one_way != 0.0;
+            let tunnel = structure == Some(b"tunnel".as_slice());
             let align = !raised && !oneway && !ramp && matches!(class, b"primary" | b"secondary" | b"tertiary" | b"minor");
             let class = match class {
                 b"motorway" => Class::Motorway,
@@ -467,7 +469,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
                     if one_way < 0.0 {
                         line.reverse();
                     }
-                    out.streets.push(GroundRoad { line, class, oneway, ramp, align, structure: raised });
+                    out.streets.push(GroundRoad { line, class, oneway, ramp, align, structure: raised, tunnel });
                 }
                 Ok(())
             }).is_err() {
@@ -768,6 +770,7 @@ pub(super) mod tests {
         // Two lines each, in feature order.
         let structures: Vec<_> = data.streets.iter().map(|r| r.structure).step_by(2).collect();
         assert_eq!(structures, [true, true, true, false, false, false]);
+        assert_eq!(data.streets.iter().map(|r| r.tunnel).step_by(2).collect::<Vec<_>>(), [false, true, false, false, false, false]);
         assert_eq!(data.streets.iter().filter(|r| r.align).count(), 2);
         assert!(data.streets.iter().all(|r| r.align != (r.oneway || r.ramp || r.structure)));
         let ways = data.bridges;

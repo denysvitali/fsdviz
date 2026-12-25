@@ -172,6 +172,7 @@ fn road(line: Line, class: Class, soft: bool, rules: &Rules, at: At) -> Road {
         roundabout: false,
         unpaved: unpaved || (soft && !paved),
         covered: flag("is_covered") && !flag("is_bridge") && !flag("is_tunnel") && !at.any(&rules.level, |l| *l < 0.),
+        tunnel: flag("is_tunnel"),
     };
     // A one-way line runs with its traffic.
     if ahead && !back { road.line.reverse(); }

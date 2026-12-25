@@ -185,6 +185,12 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
         colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
         kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
+        // No lawn in a tunnel (bridges/tunnel.rs).
+        let inside = frame.city.w * (1.0 - smoothstep(5.0, 7.0, d));
+        if (inside > 0.0) {
+            colour = mix(colour, vec3f(0.17), inside);
+            kind = mix(kind, vec4f(0.0, 0.0, 1.0, 0.0), inside);
+        }
         // Nobody mows the last metres between the street and a wall.
         let foot = edge.measured * smoothstep(0.35, 0.55, edge.height) * smoothstep(-1.9, -1.7, edge.face) * (1.0 - smoothstep(0.0, 0.1, edge.face));
         if (foot * kind.x > 0.0) {

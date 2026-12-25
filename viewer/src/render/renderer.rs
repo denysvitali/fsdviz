@@ -584,6 +584,8 @@ pub struct Renderer {
     pub street_map: crate::render::layers::street_map::StreetMap,
     /// Real scenery drawn near the car opens the haze; layers report.
     pub scenery_haze: crate::render::haze::SceneryHaze,
+    /// How far inside a mapped tunnel the car is, 0 to 1.
+    pub enclosed: f32,
     /// The pose's east, north and heading: pins procedural materials.
     pub anchor: [f32; 3],
 }
@@ -686,6 +688,7 @@ impl Renderer {
             draped: false,
             street_map: Default::default(),
             scenery_haze: Default::default(),
+            enclosed: 0.,
             anchor: [0.; 3],
         }
     }
@@ -1194,6 +1197,7 @@ impl Renderer {
             (uniform.street, uniform.city) = (self.street_light.placement, self.street_light.city);
         }
         if !parked {
+            uniform.enclose(self.enclosed);
             uniform.hills = self.lift.placement;
             uniform.hollow = self.lift.hollow;
         }

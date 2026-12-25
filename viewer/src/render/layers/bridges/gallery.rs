@@ -157,7 +157,7 @@ mod tests {
     use super::*;
 
     fn road(line: &[[f32; 2]], covered: bool) -> Road {
-        Road { line: line.to_vec(), class: Class::Primary, width: 8., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered }
+        Road { line: line.to_vec(), class: Class::Primary, width: 8., oneway: false, link: false, structure: false, roundabout: false, unpaved: false, covered, tunnel: false }
     }
 
     fn over(roads: &[Road], drawn: impl Fn(Vec2) -> bool) -> Vec<Gallery> {

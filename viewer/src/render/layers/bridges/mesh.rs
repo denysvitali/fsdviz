@@ -50,6 +50,9 @@ pub enum Finish {
     Roof,
     /// Our own lanes and the footways beside them.
     Laid,
+    /// The inside of a tunnel, and the lamps on it.
+    Lining,
+    Lamp,
 }
 
 #[derive(Default)]
@@ -144,6 +147,7 @@ impl Works {
         }
         out.laid = out.indices.len() as u32;
         for g in &self.galleries { g.frame(&mut Builder { out: &mut out, slot: 0 }); }
+        for t in &self.tunnels { t.mesh(&mut Builder { out: &mut out, slot: 0 }); }
         for (k, deck) in self.decks.iter().enumerate() {
             let before = (out.vertices.len(), out.indices.len());
             deck.mesh(k, &self.spare, &mut out);

@@ -49,6 +49,7 @@ pub struct Road {
     pub unpaved: bool,
     /// Below something, on the ground: no bridge, tunnel or lower level.
     pub covered: bool,
+    pub tunnel: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

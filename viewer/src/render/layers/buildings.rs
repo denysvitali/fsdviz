@@ -477,6 +477,7 @@ impl RealBuildings {
         }
         r.scenery_haze.report(Source::Buildings, 0.0);
         r.lift.hollow = Default::default();
+        r.enclosed = 0.;
         if let Some(p) = &self.painter {
             let mut p = p.borrow_mut();
             if p.visible {
@@ -925,6 +926,7 @@ impl SceneLayer for RealBuildings {
         self.busy |= changed && want.iter().any(|w| !self.residency.holds(w));
         p.visible = drawn;
         let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);
+        r.enclosed = self.overpasses.enclosed * fade;
         p.bridges(&self.overpasses, geo.enu_to_scene(self.overpasses.anchor), lanes, fade);
         let bridge = self.overpasses.nearest(&geo).map_or(0.0, |d| nearness(d.into()));
         let near = self.residency.nearest().map_or(bridge, |d| nearness(d).max(bridge));

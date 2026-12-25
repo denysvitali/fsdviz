@@ -13,6 +13,7 @@ pub mod hollow;
 mod lines;
 pub mod mesh;
 mod ride;
+mod tunnel;
 
 use super::barriers::Soffit;
 use super::buildings_fit::Affine2;
@@ -209,6 +210,7 @@ pub struct Works {
     /// culvert. They are roads on the ground like any other.
     level: Vec<Vec<Vec2>>,
     pub galleries: Vec<gallery::Gallery>,
+    pub tunnels: Vec<tunnel::Tunnel>,
     /// Columns that a measured wall stands in for.
     spare: Vec<Vec2>,
     /// The land below the bridges we drive over.
@@ -233,7 +235,8 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let mut works = Self { decks, streets, level, ..Self::default() };
+        let tunnels = if sink { tunnel::find(sources, &streets, route) } else { vec![] };
+        let mut works = Self { decks, streets, level, tunnels, ..Self::default() };
         let owned = works.owned(route);
         let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
@@ -341,6 +344,8 @@ pub struct Overpasses {
     pub stands: Vec<Stand>,
     /// [`hollow::Turn::at`] where we are.
     pub turned: f32,
+    /// How far inside a tunnel the car is, 0 to 1.
+    pub enclosed: f32,
     /// Bumps with every plan.
     pub revision: u64,
     tiles: Vec<TileId>,
@@ -455,6 +460,8 @@ impl Overpasses {
             }
             (self.goals, self.asked) = (goals, meters);
         }
+        let at = self.place(pose).0;
+        self.enclosed = self.works.tunnels.iter().map(|t| t.depth(at)).fold(0., f32::max);
         // The deck and the land below it go together.
         self.turned = self.works.hollow.as_ref().map_or(0., |h| h.turn.at(meters));
         self.goals.iter_mut().zip(&self.works.decks).for_each(|(s, d)| s.sink(d, self.works.hollow.as_deref(), self.turned));
