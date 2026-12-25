@@ -138,19 +138,21 @@ async function measure(baseDist, headDist, out, scenario, runs) {
       servers.push(server);
       urls[name] = server.resolvedUrls.local[0];
     }
-    const run = async (name) => {
+    const run = async (name, stages = false) => {
       const { stdout } = await promisify(execFile)(process.execPath, [join(root, "scripts/benchmark-frames.mjs"), urls[name],
-        join(root, "public/examples/zurich.fsdv2"), "30", "10", ...SCENARIOS[scenario][1], "--stages", `--tiles=${tiles}`, "--json"],
+        join(root, "public/examples/zurich.fsdv2"), "30", "10", ...SCENARIOS[scenario][1], ...(stages ? ["--stages"] : []), `--tiles=${tiles}`, "--json"],
       { maxBuffer: 16 << 20 });
       const r = JSON.parse(stdout.trim().split("\n").pop());
       console.log(`${name}: ${r.meanMs} ms mean, ${r.p95Ms} p95, ${r.draws} draws, ${r.mapTiles} + ${r.overtureRanges} map requests`);
       return r;
     };
-    // Each build may ask for tiles of its own.
-    await run("base");
-    await run("head");
+    // Warm each build's tiles. When comparing with a build from before
+    // frame tracing, keep its overhead out of both sets of measurements.
+    const base = await run("base");
+    const head = await run("head");
+    const stages = base.canTrace && head.canTrace;
     for (let i = 0; i < runs; i++)
-      for (const name of i % 2 ? ["head", "base"] : ["base", "head"]) result[name].push(await run(name));
+      for (const name of i % 2 ? ["head", "base"] : ["base", "head"]) result[name].push(await run(name, stages));
   } finally {
     await Promise.all(servers.map((s) => s.close()));
     rmSync(tiles, { recursive: true });

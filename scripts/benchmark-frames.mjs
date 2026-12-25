@@ -191,12 +191,20 @@ try {
         if (draws.test(name)) gl[name] = () => {};
       }
     }
-    // From choosing a recording to the first frame that draws it.
+    // During loading, count one drawing refresh even if several callbacks
+    // issue draws. An unchanged paused view can have hundreds of callbacks.
+    let refresh = 0;
+    let lastDraw;
+    window.loadingFrames = 0;
     addEventListener("change", (e) => { if (e.target.type === "file") window.opened = real(); }, true);
     for (const name of Object.getOwnPropertyNames(gl).filter((name) => draws.test(name))) {
       const draw = gl[name];
       gl[name] = function (...given) {
-        if (window.opened) window.firstDraw ??= real();
+        if (window.opened && lastDraw !== refresh) {
+          window.firstDraw ??= real();
+          window.loadingFrames++;
+          lastDraw = refresh;
+        }
         return draw.apply(this, given);
       };
     }
@@ -233,7 +241,10 @@ try {
     window.requestAnimationFrame = (callback) =>
       raf((time) => {
         // Callbacks of one frame share its real timestamp.
-        if (!window.samples) return callback(time);
+        if (!window.samples) {
+          refresh = time;
+          return callback(time);
+        }
         if (ticked !== time) {
           // Finish every callback of the last refresh, then freeze while
           // the driver collects memory samples and trace events.
@@ -257,7 +268,9 @@ try {
   const pageMs = await page.evaluate(() => performance.now());
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   const loaded = await page.waitForFunction(() => window.firstDraw && document.querySelector('[aria-label="Replay time"]')?.max > 0
-    && !document.querySelector(".rp-stop, .rp-loading") && { firstFrameMs: window.firstDraw - window.opened, loadedMs: performance.now() - window.opened });
+    && !document.querySelector(".rp-stop, .rp-loading") && {
+      firstFrameMs: window.firstDraw - window.opened, loadedMs: performance.now() - window.opened, drawnFrames: window.loadingFrames,
+    });
   const load = { pageMs, ...await loaded.jsonValue() };
   const layers = page.getByRole("button", { name: /Layers/ });
   await layers.click();
@@ -300,10 +313,16 @@ try {
   if (realtime) await page.waitForTimeout(seconds * 1000);
   else await page.waitForFunction((n) => window.samples.length >= n, count, { polling: 50, timeout: 120000 + count * 50 });
   const usage = await stopSampling();
-  const { samples, submitted, gl, trace, wasmMB } = await page.evaluate((stages) => ({
+  const { samples, submitted, gl, trace, canTrace, wasmMB } = await page.evaluate((stages) => ({
     samples: window.samples, submitted: window.submitted, gl: window.gl, trace: stages && JSON.parse(window.takeTrace()),
+    canTrace: typeof window.traceFrames === "function" && typeof window.takeTrace === "function",
     wasmMB: window.wasmMemory && Math.round(window.wasmMemory() / 1048576),
   }), stages);
+  // Each seek starts again at callback zero. Stop both profilers before
+  // it can add work to the first frames of playback.
+  const profile = cdp && (await cdp.send("Profiler.stop")).profile;
+  const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
+    : threadTimes ? await threadTimes(samples.length) : samples;
   // Paused, to places whose map is loaded: what a tap on the timeline costs.
   const seeks = [];
   if (!realtime) {
@@ -323,8 +342,6 @@ try {
   const seekTrace = stages && !realtime && await page.evaluate(() => JSON.parse(window.takeTrace()));
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
-  const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
-    : threadTimes ? await threadTimes(samples.length) : samples;
   // The first submission contributes work but has no preceding interval.
   const each = (n) => Math.round(n / (realtime ? submitted.length : samples.length));
   const sorted = frames.toSorted((a, b) => a - b);
@@ -352,6 +369,7 @@ try {
     usage: usage(realtime ? submitted.length : samples.length),
   };
   if (json) {
+    result.canTrace = canTrace;
     const perFrame = (ms) => Number((ms / trace.frames).toFixed(4));
     if (trace) result.stages = Object.fromEntries(trace.stages.map(({ name, ms }) => [name, perFrame(ms)]));
     if (seekTrace) result.seek.worst = Object.fromEntries(seekTrace.stages.map(({ name, worst }) => [name, worst]));
@@ -362,11 +380,10 @@ try {
     for (const { name, ms, worst } of trace.stages.toSorted((a, b) => b.ms - a.ms))
       console.log(`${(ms / trace.frames).toFixed(3).padStart(8)} ${worst.toFixed(2).padStart(7)}  ${name}`);
   }
-  if (cdp) {
+  if (profile) {
     console.log("WebGL calls per frame");
     for (const [name, count] of Object.entries(gl.names).sort((a, b) => b[1] - a[1]).slice(0, 15))
       console.log(`${String(each(count)).padStart(8)}  ${name}`);
-    const { profile } = await cdp.send("Profiler.stop");
     const nodes = new Map(profile.nodes.map((n) => [n.id, n]));
     const parents = new Map(profile.nodes.flatMap((n) => (n.children ?? []).map((child) => [child, n.id])));
     const stacks = new Map(profile.nodes.map(({ id }) => {
