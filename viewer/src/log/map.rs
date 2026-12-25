@@ -7,10 +7,15 @@ use crate::protobuf::{Malformed, Reader};
 
 type Result<T> = std::result::Result<T, Malformed>;
 
-/// Most edges and points per edge read from one reply, and edges kept.
-const MAX_EDGES: usize = 1024;
+/// Most edges and points per edge read from one reply. A city's graph has
+/// over 2000 edges.
+const MAX_EDGES: usize = 8192;
 const MAX_POINTS: usize = 1024;
+/// Most edges kept, and carried into the next live window.
 const MAX_KEPT: usize = 1 << 14;
+const MAX_CARRIED: usize = 4096;
+/// Most edges the inspector lists.
+const MAX_LISTED: usize = 100;
 /// Radians per unit: ±180° east and ±90° north span ±(2³¹ − 8).
 const LONGITUDE: f64 = std::f64::consts::PI / 2_147_483_640.;
 const LATITUDE: f64 = LONGITUDE / 2.;
@@ -83,11 +88,10 @@ pub(super) fn reply<S: Sink>(log: &mut Log, time: f64, path: &str, body: &[u8], 
 
 fn edges<S: Sink>(log: &mut Log, time: f64, edges: Vec<MapEdge>, s: &mut S) {
     s.num("Edges", edges.len() as f64);
-    for (i, mut edge) in edges.into_iter().enumerate() {
+    for (i, edge) in edges.iter().enumerate().take(MAX_LISTED) {
         s.value_with(|| format!("Edge {}", i + 1), || Value::Text(format!("{} · {} · {} km/h", edge.id, edge.describe(), edge.limit)));
-        edge.seen = time;
-        log.keep_edge(edge);
     }
+    log.keep_edges(time, edges);
 }
 
 impl Log {
@@ -97,13 +101,38 @@ impl Log {
         self.map_edges.binary_search_by_key(&m.edge, |e| e.id).ok().map(|i| &self.map_edges[i])
     }
 
-    fn keep_edge(&mut self, edge: MapEdge) {
-        match self.map_edges.binary_search_by_key(&edge.id, |e| e.id) {
-            Ok(i) => self.map_edges[i] = edge,
-            Err(i) if self.map_edges.len() < MAX_KEPT => self.map_edges.insert(i, edge),
-            Err(_) => {}
+    /// Newer descriptions replace older ones. Some replies repeat the edges
+    /// of the last one without their points, class or limit: skip those.
+    fn keep_edges(&mut self, time: f64, mut edges: Vec<MapEdge>) {
+        edges.retain(|e| !e.line.is_empty());
+        if edges.is_empty() {
+            return;
         }
+        edges.iter_mut().for_each(|e| e.seen = time);
+        edges.append(&mut self.map_edges);
+        // Stable, so the new one of two comes first and stays.
+        edges.sort_by_key(|e| e.id);
+        edges.dedup_by_key(|e| e.id);
+        self.map_edges = newest(edges, MAX_KEPT);
     }
+
+    /// The edges for the next live window. The car asks for a region's graph
+    /// once and may not repeat it for the rest of the drive, so age alone
+    /// drops none.
+    #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+    pub(super) fn carried_edges(&self) -> Vec<MapEdge> {
+        newest(self.map_edges.clone(), MAX_CARRIED)
+    }
+}
+
+/// The `most` edges described last, by ascending id.
+fn newest(mut edges: Vec<MapEdge>, most: usize) -> Vec<MapEdge> {
+    if edges.len() > most {
+        edges.sort_by(|a, b| b.seen.total_cmp(&a.seen));
+        edges.truncate(most);
+        edges.sort_unstable_by_key(|e| e.id);
+    }
+    edges
 }
 
 /// The last embedded message in `field`, empty when absent.
@@ -245,6 +274,29 @@ pub(crate) mod tests {
         // Described again: replaced, not added.
         reply(&mut log, 7., PATH, &path(&[7]), &mut Skip).unwrap();
         assert_eq!(log.map_edges.iter().map(|e| (e.id, e.seen)).collect::<Vec<_>>(), [(7, 7.), (1 << 45, 1.)]);
+    }
+
+    #[test]
+    fn a_whole_city_is_kept_and_a_bare_repeat_takes_nothing_away() {
+        const GRAPH: &str = "/tm_server/trace_attributes";
+        let graph = |ids: &[u64]| message(&path(ids), 7).unwrap().to_vec();
+        let ids: Vec<u64> = (1..=3000).collect();
+        let mut log = Log::default();
+        reply(&mut log, 1., GRAPH, &graph(&ids), &mut Skip).unwrap();
+        let bare: Vec<u8> = ids.iter().chain(&[9999]).flat_map(|&id| nested(4, &uint(26, id))).collect();
+        reply(&mut log, 1.1, &format!("{GRAPH}?type=main"), &nested(1, &bare), &mut Skip).unwrap();
+        reply(&mut log, 2., MATCH, &on(1, 3000), &mut Skip).unwrap();
+        let e = log.map_edge(2.).unwrap();
+        assert_eq!((log.map_edges.len(), e.line.len(), e.limit, e.bridge), (3000, 2, 50, true));
+        // The next region: a live window drops the oldest roads first.
+        reply(&mut log, 3., GRAPH, &graph(&(2001..=5000).collect::<Vec<_>>()), &mut Skip).unwrap();
+        let next = log.carried_edges();
+        assert_eq!((log.map_edges.len(), next.len()), (5000, MAX_CARRIED));
+        assert!(next.is_sorted_by_key(|e| e.id) && (2001..=5000).all(|id| next.binary_search_by_key(&id, |e| e.id).is_ok()));
+        // The inspector counts them all and lists the first.
+        let mut d = Details::new();
+        reply(&mut Log::default(), 0., GRAPH, &graph(&ids), &mut d).unwrap();
+        assert!(d.len() == MAX_LISTED + 2 && d.iter().any(|(l, v)| l == "Edges" && *v == Value::Num(3000.)));
     }
 
     #[test]

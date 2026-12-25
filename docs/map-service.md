@@ -17,12 +17,23 @@ fsdviz never calls it. It reads replies [stored in the recording](format.md#map-
 - Match type — 1 matched, 2 interpolated, 3 unmatched, 4 dead reckoning. An unmatched edge is ignored.
 - The match carries an ID only. The road behind it comes from the other replies, so a recording needs both. A match counts for 2.5 s: record one at least every 2 s.
 
+## What a car sends
+
+Seen in recordings:
+
+- `getMapMatchResultProto` — about 110 bytes, once a second. The matched point (`2`) lies within 0.3 m of the edge's points.
+- `getActiveHOVSubgraph`, then `trace_attributes`, then `trace_attributes?type=main` — only when the APE wants a new region, which can be once in 30 minutes. A city's graph has over 2000 edges in 400 kB. The first carries no `Attributes` (`7`) there, only how the edges connect.
+- `?type=main` repeats some of those edges with an ID but no points, class or limit. Edges without points are ignored.
+- No `probable_path`.
+
+So **the recorder must repeat the last `trace_attributes` reply at the start of every file**, or the matches in it have no roads. Live keeps the newest 4096 edges.
+
 ## Not there
 
 - Street names: only their hashes.
 - `distance_along_edge` (4), `side_road_status` (10) and `elevated_road_status` (11) are in the schema, but this version never fills them in. The edge's bridge flag stands in for the last one.
 - Edge fields the request didn't ask for.
-- Unverified on a car: that the speed limit is in km/h, as in Valhalla. 255 means none.
+- A speed limit on every road: it is often 0 (unknown), on most motorway edges too. The others are km/h, as in Valhalla. 255 means none.
 
 ## Which road
 

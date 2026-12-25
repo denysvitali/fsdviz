@@ -564,8 +564,8 @@ fn map_replies_stay_out_of_the_apes_sequence_and_cross_live_windows() {
     for log in [&b.log, &next.log] {
         assert_eq!(log.map_edge(11.5).map(|e| e.id), Some(8));
     }
-    // Roads described long ago are left behind.
-    assert_eq!([&b.log, &next.log].map(|l| l.map_edges.len()), [2, 1]);
+    // The car doesn't repeat its graph: roads described long ago stay.
+    assert_eq!([&b.log, &next.log].map(|l| l.map_edges.len()), [2, 2]);
 }
 
 #[test]

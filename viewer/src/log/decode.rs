@@ -395,8 +395,7 @@ impl LogBuilder {
         if let Some((time, &m)) = old.matches.last() {
             self.log.matches.push(time, m);
         }
-        // The roads around the car are described every few seconds.
-        self.log.map_edges.extend(old.map_edges.iter().filter(|e| old.duration - e.seen < 10.).cloned());
+        self.log.map_edges = old.carried_edges();
         self.frames.poses.extend(prior.frames.poses.iter()
             .filter(|(_, (at, _))| old.duration - at <= 0.1)
             .map(|(k, &v)| (k.clone(), v)));
