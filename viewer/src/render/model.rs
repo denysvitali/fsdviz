@@ -368,6 +368,7 @@ impl GpuModel {
     /// Replaces this frame's copies (uploaded before the next draw), each
     /// with all its joints ([`Instance::of_joints`]).
     pub fn set_instances(&mut self, instances: &[Instance]) {
+        debug_assert!(instances.len().is_multiple_of(self.joints as usize));
         if self.instances != instances {
             self.instances.clear();
             self.instances.extend_from_slice(instances);
@@ -377,6 +378,15 @@ impl GpuModel {
             self.closed = self.joints == JOINTS as u32 && role(Role::Shell) && !role(Role::Glass)
                 && instances.iter().skip(FIRST_PANEL).all(|panel| panel.model == instances[0].model);
         }
+    }
+
+    /// One complete copy for the car's discarded startup draw. A body
+    /// alone would count as zero copies of a vehicle with moving wheels.
+    #[cfg(feature = "native")]
+    pub(super) fn warm_copy(&mut self) {
+        let joints = self.joints as usize;
+        let sample = Instance::new(glam::Mat4::IDENTITY).of_joints(joints);
+        self.set_instances(&vec![sample; joints]);
     }
 
     fn hidden(&self, part: &GpuPart) -> bool {

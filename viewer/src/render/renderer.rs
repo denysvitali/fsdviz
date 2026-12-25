@@ -1185,18 +1185,18 @@ impl Renderer {
     #[cfg(feature = "native")]
     pub fn warm_materials(&mut self) {
         let mut empty = vec![];
-        let sample = crate::render::uniforms::Instance::new(glam::Mat4::IDENTITY);
         for (id, model) in self.models.iter_mut().enumerate() {
             if model.instances().is_empty() {
-                empty.push(id);
-                model.set_instances(&[sample]);
+                empty.push((id, model.traffic.take()));
+                model.warm_copy();
             }
         }
         let fps = self.fps.replace(0);
         self.render(None);
         self.fps = fps;
-        for id in empty {
+        for (id, traffic) in empty {
             self.models[id].set_instances(&[]);
+            self.models[id].traffic = traffic;
         }
         self.warm_shadows();
     }
