@@ -78,6 +78,11 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - `--stages` lists the time in each [stage of a frame](#trace-a-frame), on average and at worst. It adds a little time to every frame, so leave it out when checking limits.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
 
+## Check memory while opening a file
+
+- Add `--load-memory` to sample the browser renderer's resident memory every 200 ms during open. Compare `load.peakMB` on a long recording. `wasmMB` misses buffers waiting for garbage collection. The [reader](../viewer/src/ui/view/load.rs) can release a whole local file slice or a worker reply after copying it. Streams can reuse their buffers. A host decoder opts into this only with `transfersOutput: true` on its expansion function.
+- Try **Cache locally** separately. Open the same file twice and check for **Saved replay cache** followed by **Restored cached replay**. Compare the timeline and seek near both ends. The [cache](../viewer/src/log/archive.rs) keeps each page under 64 MiB by splitting large point clouds at chunk boundaries. Preserve partial chunks because point indices include gaps. Uncheck the option afterwards to clear the stored copy.
+
 ## Compare two builds in CI
 
 [`performance.yml`](../.github/workflows/performance.yml) times every push that changes the viewer against the commit before it. For any two commits, run it by hand: `gh workflow run performance.yml -f base=COMMIT -f head=COMMIT`.

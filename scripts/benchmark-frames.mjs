@@ -1,11 +1,12 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
 // --thread-time uses Chromium's thread clock during virtual playback.
+// --load-memory samples the renderer's resident memory during file open.
 // --idle=N measures N extra seconds paused before starting playback.
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
@@ -50,7 +51,7 @@ if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) =>
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -58,8 +59,8 @@ if (process.platform === "linux") {
   env.LD_LIBRARY_PATH = execFileSync("bash", [libs, executablePath], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" }).trim().split("\n").pop();
 }
 // CPU and resident memory of the page ("renderer", with its workers) and of
-// the GPU process, twice a second until the returned function is called.
-const sampleUsage = async (browser) => {
+// the GPU process, by default twice a second until the returned function is called.
+const sampleUsage = async (browser, intervalMs = 500) => {
   const cdp = await browser.newBrowserCDPSession();
   const samples = [];
   const take = async () => {
@@ -75,7 +76,7 @@ const sampleUsage = async (browser) => {
   let running = true;
   const loop = (async () => {
     while (running) {
-      await new Promise((done) => setTimeout(done, 500));
+      await new Promise((done) => setTimeout(done, intervalMs));
       await take();
     }
   })();
@@ -281,12 +282,17 @@ try {
   await page.goto(new URL("?pin-detail", url).href);
   await page.waitForSelector('input[accept=".fsdv2"]', { state: "attached" });
   const pageMs = await page.evaluate(() => performance.now());
+  const stopLoad = args.includes("--load-memory") && await sampleUsage(browser, 200);
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
   const loaded = await page.waitForFunction(() => window.firstDraw && document.querySelector('[aria-label="Replay time"]')?.max > 0
     && !document.querySelector(".rp-stop, .rp-loading") && {
       firstFrameMs: window.firstDraw - window.opened, loadedMs: performance.now() - window.opened, drawnFrames: window.loadingFrames,
     });
   const load = { pageMs, ...await loaded.jsonValue() };
+  if (stopLoad) {
+    const usage = await stopLoad();
+    load.peakMB = usage().page.peakMB;
+  }
   const layers = page.getByRole("button", { name: /Layers/ });
   await layers.click();
   for (const [name, on] of [["Fast rendering", args.includes("--fast")], ...extra.map((l) => [l.replace(/^-/, ""), !l.startsWith("-")])]) {
@@ -381,7 +387,7 @@ try {
     slowest = Math.max(slowest, frames.slice(i, i + second).reduce((a, b) => a + b));
   const result = {
     start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), ...(steps && { zoom: steps }), mapTiles, overtureRanges,
-    load: Object.fromEntries(Object.entries(load).map(([name, ms]) => [name, Math.round(ms)])),
+    load: Object.fromEntries(Object.entries(load).map(([name, value]) => [name, Math.round(value)])),
     ...(idle && { idle: { ...idle, resumeWrites: gl.resumeWrites } }),
     frames: submitted.length, callbacks: samples.length, wasmMB,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
