@@ -80,6 +80,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 
 [`performance.yml`](../.github/workflows/performance.yml) times every push that changes the viewer against the commit before it. For any two commits, run it by hand: `gh workflow run performance.yml -f base=COMMIT -f head=COMMIT`.
 
+- Small losses add up. [`performance-total.yml`](../.github/workflows/performance-total.yml) compares main with a fixed reference once a day, by hand, and whenever that file changes. It never fails. Both builds play today's demo, so what it counts is the code, not a busier recording.
 - Read the tables in the `report` job, in its summary or its log. The `performance` artifact holds every run as JSON.
 - Each scenario gets a runner of its own, where [`benchmark-compare.mjs`](../scripts/benchmark-compare.mjs) alternates between the two builds, six runs each after one that doesn't count. Runners differ, so compare base with head and never two reports.
 - 🔺 and 🟢 mark medians whose ranges don't overlap. Anything else is noise. The run fails only when such a change also exceeds the limit in `METRICS`. Raise no limit to get past it: say in the commit what the cost buys. Undoing a saving trips it too.

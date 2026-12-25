@@ -1,12 +1,12 @@
 // Compares the frames of two builds of the site on one machine.
 //
 //   node scripts/benchmark-compare.mjs baseDist headDist out.json [--scenario=map] [--runs=6]
-//   node scripts/benchmark-compare.mjs --report a.json b.json …
+//   node scripts/benchmark-compare.mjs --report [--no-limits] a.json b.json …
 //
 // Alternates between the builds, since a machine's speed drifts. Both play the
 // synthetic demo with the same map tiles, kept from a first run that doesn't
 // count. --report prints Markdown (also to GITHUB_STEP_SUMMARY) and fails when
-// a limit in METRICS is exceeded beyond noise. docs/performance.md explains it.
+// a limit in METRICS is exceeded beyond noise, unless --no-limits. docs/performance.md explains it.
 import { execFile } from "node:child_process";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+const args = process.argv.slice(2);
 const SCENARIOS = {
   map: ["3D map", []],
   "map-far": ["3D map, zoomed out", ["--zoom=4"]],
@@ -110,7 +111,7 @@ function report(results) {
   const text = out.join("\n") + "\n";
   console.log(text);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, text);
-  if (failed) {
+  if (failed && !args.includes("--no-limits")) {
     console.error("Slower or heavier than the base beyond noise and its limit (❌ above)");
     process.exitCode = 1;
   }
@@ -160,7 +161,6 @@ async function measure(baseDist, headDist, out, scenario, runs) {
   writeFileSync(out, JSON.stringify(result));
 }
 
-const args = process.argv.slice(2);
 const flag = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 const files = args.filter((a) => !a.startsWith("--"));
 if (args.includes("--report") && files.length) report(files.map((f) => JSON.parse(readFileSync(f, "utf8"))));

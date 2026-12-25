@@ -1,0 +1,21 @@
+name: Performance since the reference
+
+# Small losses pass one by one. This adds them up: main against a commit that
+# stays the same (docs/performance.md). Move it when a new effort starts.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/performance-total.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  total:
+    uses: ./.github/workflows/performance.yml
+    with:
+      base: 194437627e87d1e18b294613aeb0add401c88c26
+      limits: none
