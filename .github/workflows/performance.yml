@@ -1,0 +1,151 @@
+name: Performance
+
+# Times the frames of a commit against those of the one before, on the same
+# runner (docs/performance.md). The deployment doesn't wait for it.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - viewer/**
+      - src/**
+      - assets/**
+      - public/**
+      - index.html
+      - package-lock.json
+      - vite.config.ts
+      - mise.toml
+      - scripts/benchmark-*.mjs
+      - scripts/wasm.mjs
+      - .github/workflows/performance.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Commit, branch or tag to compare with (default, the previous commit)
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  commits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      base: ${{ steps.pick.outputs.base }}
+      head: ${{ steps.pick.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: pick
+        env:
+          BASE: ${{ inputs.base || github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base=$(git rev-parse --verify --quiet "$BASE^{commit}" || git rev-parse --verify --quiet "origin/$BASE^{commit}" || true)
+          # A branch's first push has no commit before it. A name nobody knows is an error.
+          if [ -z "$base" ]; then
+            case "$BASE" in ""|0000000*) base=$(git rev-parse HEAD^) ;; *) echo "Unknown base: $BASE"; exit 1 ;; esac
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          { echo "Base:"; git log --oneline -1 "$base"; echo; echo "Head:"; git log --oneline -1; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build ${{ matrix.side }}
+    needs: commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        side: [base, head]
+    steps:
+      # The head of one push is the base of the next.
+      - id: built
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: site-${{ needs.commits.outputs[matrix.side] }}
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.commits.outputs[matrix.side] }}
+          clean: false
+          persist-credentials: false
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - if: steps.built.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: viewer
+          shared-key: performance
+      - if: steps.built.outputs.cache-hit != 'true'
+        run: npm ci --ignore-scripts && npm run wasm && npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site-${{ matrix.side }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 5
+
+  measure:
+    name: Measure ${{ matrix.scenario }}
+    needs: [commits, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [map, map-far, hybrid, hybrid-far, gpu]
+    steps:
+      # Both builds are measured by the head's scripts, on the head's demo.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: site-*
+          path: sites
+      - run: npm ci --ignore-scripts && npx playwright install --with-deps chromium-headless-shell
+      - run: node scripts/benchmark-compare.mjs sites/site-base sites/site-head "result-$SCENARIO.json" "--scenario=$SCENARIO"
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ matrix.scenario }}
+          path: result-*.json
+          if-no-files-found: error
+
+  report:
+    needs: measure
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          merge-multiple: true
+          path: results
+      - name: Compare
+        run: node scripts/benchmark-compare.mjs --report results/*.json
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: performance
+          path: results
+          if-no-files-found: error

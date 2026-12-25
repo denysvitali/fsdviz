@@ -1,6 +1,6 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--stages] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
@@ -9,13 +9,21 @@
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
+// --zoom scrolls the camera out N wheel steps.
+// --tiles answers map requests from a folder, which it fills on the way: runs
+// that share one load the same map at the same speed.
 // --stages adds the time in each layer and part of the renderer.
+// --json prints one JSON object, stages included, for benchmark-compare.mjs.
 // --profile adds the costliest functions, by name
 // in a build without wasm-opt (docs/performance.md).
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
+import { zoom } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const limit = (name) => {
@@ -29,13 +37,17 @@ const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?
 const realtime = args.includes("--realtime");
 const threadTime = args.includes("--thread-time");
 const stages = args.includes("--stages");
+const json = args.includes("--json");
+const steps = Number(args.find((a) => a.startsWith("--zoom="))?.slice(7) ?? 0);
+if (!Number.isInteger(steps)) throw Error("--zoom needs a whole number of wheel steps");
+const tiles = args.find((a) => a.startsWith("--tiles="))?.slice(8);
 if (threadTime && realtime) throw Error("--thread-time requires virtual playback");
 const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
 if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--stages] [--profile] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -123,6 +135,30 @@ async function traceCallbacks(page) {
   };
 }
 
+// Map servers differ from minute to minute. Failures aren't kept.
+async function replayTiles(page, dir) {
+  mkdirSync(dir, { recursive: true });
+  const local = new URL(url).origin;
+  await page.route((to) => to.protocol.startsWith("http") && to.origin !== local, async (route) => {
+    const request = route.request();
+    const range = request.headers().range ?? "";
+    const file = join(dir, createHash("sha256").update(`${request.method()} ${request.url()} ${range}`).digest("hex"));
+    if (!existsSync(`${file}.json`)) {
+      const response = await route.fetch().catch(() => null);
+      if (!response) return route.abort();
+      const body = await response.body();
+      const headers = Object.fromEntries(Object.entries(response.headers()).filter(([name]) => !/^(content-encoding|transfer-encoding|content-length)$/.test(name)));
+      const head = { status: response.status(), headers: { ...headers, "content-length": String(body.length) } };
+      if (!response.ok() && response.status() !== 404) return route.fulfill({ ...head, body });
+      writeFileSync(file, body);
+      // Written last and whole: its presence says the answer is complete.
+      writeFileSync(`${file}.part`, JSON.stringify(head));
+      renameSync(`${file}.part`, `${file}.json`);
+    }
+    await route.fulfill({ ...JSON.parse(readFileSync(`${file}.json`, "utf8")), body: readFileSync(file) });
+  });
+}
+
 const browser = await chromium.launch({ executablePath, env, args: [
   "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
 ] });
@@ -132,8 +168,12 @@ try {
   page.setDefaultTimeout(120000);
   let failure;
   page.on("pageerror", (e) => (failure ??= e));
-  let mapTiles = 0;
-  page.on("response", (r) => (mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"))));
+  let [mapTiles, overtureRanges] = [0, 0];
+  page.on("response", (r) => {
+    mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"));
+    overtureRanges += Number(r.status() === 206 && r.url().includes("overturemaps"));
+  });
+  if (tiles) await replayTiles(page, tiles);
   const count = Math.ceil(seconds * hz);
   await page.addInitScript(({ realtime, hz, threadTime, stages, count }) => {
     const real = performance.now.bind(performance);
@@ -149,6 +189,15 @@ try {
       for (const name of Object.getOwnPropertyNames(gl)) {
         if (draws.test(name)) gl[name] = () => {};
       }
+    }
+    // From choosing a recording to the first frame that draws it.
+    addEventListener("change", (e) => { if (e.target.type === "file") window.opened = real(); }, true);
+    for (const name of Object.getOwnPropertyNames(gl).filter((name) => draws.test(name))) {
+      const draw = gl[name];
+      gl[name] = function (...given) {
+        if (window.opened) window.firstDraw ??= real();
+        return draw.apply(this, given);
+      };
     }
     window.measure = () => {
       window.gl = { calls: 0, draws: 0, uploads: 0, vertices: 0, names: {} };
@@ -198,10 +247,12 @@ try {
       });
   }, { realtime, hz, threadTime, stages, count });
   await page.goto(new URL("?pin-detail", url).href);
+  await page.waitForSelector('input[accept=".fsdv2"]', { state: "attached" });
+  const pageMs = await page.evaluate(() => performance.now());
   await page.setInputFiles('input[accept=".fsdv2"]', recording);
-  await page.waitForFunction(
-    () => document.querySelector('[aria-label="Replay time"]')?.max > 0 && !document.querySelector(".rp-stop, .rp-loading"),
-  );
+  const loaded = await page.waitForFunction(() => window.firstDraw && document.querySelector('[aria-label="Replay time"]')?.max > 0
+    && !document.querySelector(".rp-stop, .rp-loading") && { firstFrameMs: window.firstDraw - window.opened, loadedMs: performance.now() - window.opened });
+  const load = { pageMs, ...await loaded.jsonValue() };
   const layers = page.getByRole("button", { name: /Layers/ });
   await layers.click();
   for (const [name, on] of [["Fast rendering", args.includes("--fast")], ...extra.map((l) => [l.replace(/^-/, ""), !l.startsWith("-")])]) {
@@ -222,6 +273,7 @@ try {
     const ext = gl.getExtension("WEBGL_debug_renderer_info");
     return gl.getParameter(ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
   }, { time: start, seconds });
+  if (steps) await zoom(page, page.locator('canvas[aria-label="Recorded driving scene"]'), steps);
   // A software GPU paints the panels on every core, for longer than a frame.
   // Their callbacks are timed all the same.
   if (!realtime) await page.addStyleTag({ content: "html { visibility: hidden }" });
@@ -260,7 +312,8 @@ try {
   for (let i = 0; i + second <= frames.length; i++)
     slowest = Math.max(slowest, frames.slice(i, i + second).reduce((a, b) => a + b));
   const result = {
-    start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), mapTiles,
+    start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), ...(steps && { zoom: steps }), mapTiles, overtureRanges,
+    load: Object.fromEntries(Object.entries(load).map(([name, ms]) => [name, Math.round(ms)])),
     frames: submitted.length, callbacks: samples.length, wasmMB,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
       : { metric: threadTime ? "callback thread CPU" : "callback CPU", hz }),
@@ -272,8 +325,12 @@ try {
     ...(!realtime && { glCalls: each(gl.calls), uploadKB: each(gl.uploads / 1024) }),
     usage: usage(realtime ? submitted.length : samples.length),
   };
-  console.log(JSON.stringify(result, null, 2));
-  if (trace) {
+  if (json) {
+    const perFrame = (ms) => Number((ms / trace.frames).toFixed(4));
+    if (trace) result.stages = Object.fromEntries(trace.stages.map(({ name, ms }) => [name, perFrame(ms)]));
+    console.log(JSON.stringify(result));
+  } else console.log(JSON.stringify(result, null, 2));
+  if (trace && !json) {
     console.log("Stage ms per frame, and the longest");
     for (const { name, ms, worst } of trace.stages.toSorted((a, b) => b.ms - a.ms))
       console.log(`${(ms / trace.frames).toFixed(3).padStart(8)} ${worst.toFixed(2).padStart(7)}  ${name}`);

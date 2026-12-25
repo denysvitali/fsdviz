@@ -70,8 +70,28 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - Check that `mapTiles` is positive. Without network access the map costs nothing. Compare the same clip, mode and renderer across runs and check that similar amounts of scenery loaded.
 - Hitches matter more than the mean: a few slow frames in a row lower the detail. `--max-p95=MS` and `--max=MS` fail a run above a limit.
 - `slowestFps` is the rate that the slowest second's worth of consecutive frames could sustain. `--min-fps=N` fails a run below it. CI requires 60 on the demo ([`site.yml`](../.github/workflows/site.yml)). Its runners have no GPU, so this catches slow CPU work per frame but not slow shaders or overdraw. Check those with `--realtime` on real hardware.
+- `--zoom=4` scrolls the camera out. `--tiles=DIR` keeps the map tiles in a folder, so later runs load the same ones.
+- `load` holds the time until the page is ready, then from choosing the recording to its first frame and to the end of loading.
 - `--stages` lists the time in each [stage of a frame](#trace-a-frame), on average and at worst. It adds a little time to every frame, so leave it out when checking limits.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
+
+## Compare two builds in CI
+
+[`performance.yml`](../.github/workflows/performance.yml) times every push that changes the viewer against the commit before it. For another base, run it by hand: `gh workflow run performance.yml -f base=COMMIT`.
+
+- Read the tables in the `report` job, in its summary or its log. The `performance` artifact holds every run as JSON.
+- Each scenario gets a runner of its own, where [`benchmark-compare.mjs`](../scripts/benchmark-compare.mjs) alternates between the two builds, six runs each after one that doesn't count. Runners differ, so compare base with head and never two reports.
+- 🔺 and 🟢 mark medians whose ranges don't overlap. Anything else is noise. The run fails only when such a change also exceeds the limit in `METRICS`. Raise no limit to get past it: say in the commit what the cost buys.
+- The builds share the map tiles, kept from the first run, so they draw the same map. The report warns when they didn't.
+- Draws, vertices, GL calls and uploads hardly vary between runs. They show a change long before the milliseconds do.
+- **3D map on a software GPU** draws every frame with SwiftShader. It follows the length of a shader and the pixels drawn, and doesn't tell the speed on a real GPU.
+
+The same comparison on your machine, with two copies of `dist`:
+
+```sh
+node scripts/benchmark-compare.mjs /tmp/before dist /tmp/map.json --scenario=map
+node scripts/benchmark-compare.mjs --report /tmp/map.json
+```
 
 ## Trace a frame
 
