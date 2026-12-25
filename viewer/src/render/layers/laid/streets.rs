@@ -120,16 +120,19 @@ impl Streets {
         for street in &self.roads {
             let [lo, hi] = street.bounds;
             if (p.y < lo.y) | (p.y > hi.y) | (p.x < lo.x) | (p.x > hi.x) { continue; }
-            // Once the junction is full only our own road can still change.
             let middle = street.own[cell];
-            if middle.is_none() && count == meet.len() { continue; }
             let near = street.segment.near(p);
             if middle.is_some() { own.d = own.d.min(near.d); }
             // The other half of a road with a median starts past our kerb.
             let other = middle.is_none_or(|m| sure > 0. && m * off.signum() > off.abs() - lip);
-            if other && near.d < FAR && count < meet.len() {
+            if !other || near.d >= FAR { continue; }
+            if count < meet.len() {
                 meet[count] = near;
                 count += 1;
+            } else if let Some(farthest) = meet[1..].iter_mut().max_by(|a, b| a.d.total_cmp(&b.d)).filter(|m| near.d < m.d) {
+                // Between many roads the nearest count, whatever their order,
+                // or the paving would come and go from texel to texel.
+                *farthest = near;
             }
         }
         own.d += (lip - own.d) * sure;
@@ -183,6 +186,15 @@ mod tests {
         }
         // Its paint isn't ours. Our kerb to the right is the measured one.
         assert!(past(-6., 2.9, 1.)[1] > 3. && (past(4., 2.9, 1.)[0] - 1.1).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_road_beside_a_place_is_paved_however_many_others_are_near() {
+        // A bend of an interchange in short pieces, listed before the road.
+        let bend = (0..12).map(|i| road([16., i as f32 - 6.], [16., i as f32 - 5.], 3.));
+        let map = streets(bend.chain([road([1., 60.], [1., -60.], 4.), road([8., 60.], [8., -60.], 2.)]).collect());
+        let laid = Near { d: 5.75, road: Vec2::Y * 2.25, beside: true };
+        assert!((map.past([8., 6.], (3, 8.), laid, [0., 0.])[0] + 2.).abs() < 0.1);
     }
 
     #[test]
