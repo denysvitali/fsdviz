@@ -186,6 +186,7 @@ impl StreetMap {
             let to = geo.enu_to_scene(t.id.center());
             let place = |p: Vec2| to.transform_point3(p.extend(0.)).xz();
             let here = to.inverse().transform_point3(Vec3::ZERO).xy();
+            let before = found.roads.len();
             for way in &t.network.ways {
                 let reach = Vec2::splat(REACH + way.half);
                 let near = |w: &[Vec2]| w[0].min(w[1]).cmple(here + reach).all() && w[0].max(w[1]).cmpge(here - reach).all();
@@ -197,6 +198,7 @@ impl StreetMap {
                     ends: [i == 0, i == last].map(|end| end && way.ring.is_none()), structure: way.structure, class: way.class,
                 }));
             }
+            found.coarse += usize::from(t.coarse && found.roads.len() > before);
             found.islands.extend(t.network.rings.iter().map(|r| (place(r.centre), r.radius - r.half)).filter(|(p, r)| *r >= 1. && p.length() < REACH + r));
         }
         Some(found)

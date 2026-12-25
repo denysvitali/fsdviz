@@ -1024,7 +1024,7 @@ impl SceneLayer for Road {
                 let solved = r.scenery.solutions();
                 let map = laid::Map {
                     version: r.street_map.known << 32 | solved, by_hand: crate::scenery::nudge(), zebras: &zebras, streets: &streets,
-                    known: r.street_map.town.version << 32 | solved, sides: &sides,
+                    known: r.street_map.town.version << 32 | solved, sides: &sides, guess: !r.street_map.town.coming,
                 };
                 let mut state = self.laid.0.step(f.log, pose, self.rules, !busy || !f.playing, &map);
                 while state == Some(true) && r.turn.more(crate::render::now_ms()) {

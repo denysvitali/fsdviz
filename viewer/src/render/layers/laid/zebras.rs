@@ -35,12 +35,14 @@ pub struct Map<'a> {
     pub known: u64,
     /// The sides of the street it drove along at a pose, None until known.
     pub sides: &'a dyn Fn(&PoseSample) -> Option<[Side; 2]>,
+    /// Fast rendering does without the street details, which know better.
+    pub guess: bool,
 }
 
 impl Map<'_> {
     pub const NONE: Map<'static> = Map {
         version: 0, by_hand: Nudge { right: 0., forward: 0., yaw: 0. }, zebras: &|_| vec![], streets: &|_| None,
-        known: 0, sides: &|_| None,
+        known: 0, sides: &|_| None, guess: false,
     };
 }
 

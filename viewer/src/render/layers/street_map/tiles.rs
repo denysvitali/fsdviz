@@ -18,6 +18,8 @@ pub struct Tile {
     pub id: TileId,
     /// What the network was built from.
     sources: Vec<Rc<Details>>,
+    /// Its roads are those of the plain map, not of street details.
+    pub coarse: bool,
     pub network: Rc<Network>,
     /// Where the roads and paint give way to the deck we drive, in this tile's metres.
     pub cuts: Cuts,
@@ -35,6 +37,10 @@ fn related(a: TileId, b: TileId) -> bool {
     a.ancestor(z) == b.ancestor(z)
 }
 
+fn has_streets(details: &Details) -> bool {
+    details.roads.iter().any(|r| r.class >= Class::Service)
+}
+
 fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
     let centre = plan.tile.center();
     // Details can come in coarser tiles with their own centre.
@@ -49,7 +55,7 @@ fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
         let by = moved(*id);
         d.crossings.iter().map(move |c| Crossing { at: (Vec2::from(c.at) + by).into(), ..*c })
     }).filter(|c| within(c.at.into())).collect();
-    let better = near.iter().find(|(_, d)| d.roads.iter().any(|r| r.class >= Class::Service));
+    let better = near.iter().find(|(_, d)| has_streets(d));
     let roads: Vec<Road> = match better {
         Some((id, d)) => {
             let by = moved(*id);
@@ -80,7 +86,8 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
             None if changed => continue,
             _ => {
                 changed = true;
-                Tile { id: plan.tile, network: Rc::new(build(plan, &near)), sources: near.into_iter().map(|n| n.1).collect(), cuts: Cuts::default(), decks: Decks::default() }
+                let (network, coarse) = (Rc::new(build(plan, &near)), !near.iter().any(|(_, d)| has_streets(d)));
+                Tile { id: plan.tile, sources: near.into_iter().map(|n| n.1).collect(), coarse, network, cuts: Cuts::default(), decks: Decks::default() }
             }
         });
     }
@@ -101,7 +108,7 @@ mod tests {
         let mut tiles = vec![];
         assert!(refresh(&mut tiles, std::iter::once(&plan), &near));
         assert!(!refresh(&mut tiles, std::iter::once(&plan), &near));
-        assert_eq!(tiles[0].network.ways[0].class, Class::Residential);
+        assert_eq!((tiles[0].network.ways[0].class, tiles[0].coarse), (Class::Residential, true));
         // A coarser parent tile, placed about its own centre.
         let parent = id.ancestor(13);
         let (e, n) = local_position(parent.center(), id.center());
@@ -110,7 +117,7 @@ mod tests {
         near.tiles = vec![(parent, Rc::new(Details { roads, ..Default::default() })), (TileId { x: 1, ..id }, Rc::default())];
         assert!(refresh(&mut tiles, std::iter::once(&plan), &near));
         let ways = &tiles[0].network.ways;
-        assert_eq!((ways.len(), ways[0].class), (1, Class::Primary));
+        assert_eq!((ways.len(), ways[0].class, tiles[0].coarse), (1, Class::Primary, false));
         assert!(ways[0].line[0].distance(Vec2::new(10., 0.)) < 1.);
         assert!(!refresh(&mut tiles, std::iter::once(&plan), &near));
         assert!(refresh(&mut tiles, std::iter::empty(), &near) && tiles.is_empty());

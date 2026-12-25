@@ -23,6 +23,8 @@ const FAR: f32 = 12.;
 pub struct Mapped {
     pub roads: Vec<Segment>,
     pub islands: Vec<(Vec2, f32)>,
+    /// How many of its tiles still lack street details.
+    pub coarse: usize,
 }
 
 struct Street {
@@ -41,6 +43,8 @@ pub(super) struct Streets {
     islands: Vec<(Vec2, f32)>,
     /// Metres of our own road left and right of the path, 0 off the map.
     pub width: Widths,
+    /// [`Mapped::coarse`].
+    pub coarse: usize,
 }
 
 impl Streets {
@@ -90,7 +94,7 @@ impl Streets {
             let bounds = [segment.a.min(segment.b) - reach, segment.a.max(segment.b) + reach];
             Street { segment, bounds, own }
         }).collect();
-        Self { about, roads, islands: mapped.islands.into_iter().map(|(p, r)| (plane(p), r)).collect(), width }
+        Self { about, roads, islands: mapped.islands.into_iter().map(|(p, r)| (plane(p), r)).collect(), width, coarse: mapped.coarse }
     }
 
     /// Whether another look at the map tells the same but for centimetres.
@@ -148,7 +152,7 @@ mod tests {
     fn streets(roads: Vec<Segment>) -> Streets {
         let middle = PoseSample { time: 0., meters: 6., east: 0., north: 6., heading: std::f64::consts::FRAC_PI_2, gap: false };
         let track = Track::new((-40..60).map(|m| ([0., f64::from(m)], f64::from(m))).collect());
-        Streets::new(Mapped { roads, islands: vec![] }, 0, &middle, &track)
+        Streets::new(Mapped { roads, ..Mapped::default() }, 0, &middle, &track)
     }
 
     #[test]

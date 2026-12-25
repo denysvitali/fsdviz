@@ -1,7 +1,8 @@
 //! The sidewalks along the road of a recording: what the map says of either
 //! side of a place (street_map/town.rs), with the kerbs the car measured
 //! there. An answer stays once all that has a say in it is known. Until then
-//! it is the best guess.
+//! it is the best guess. One given without street details stays until they
+//! have come and tell better.
 use super::zebras::Map;
 use super::{all_poses, Span, BAND};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample};
@@ -20,6 +21,8 @@ pub(super) const SAY: i64 = (REACH as f64 / BAND) as i64 + 1;
 struct Walk {
     /// By the map, once it knows.
     told: Option<[Side; 2]>,
+    /// Told without street details ([`Map::guess`]).
+    guess: bool,
     /// Left and right, 0 to 1.
     width: [f32; 2],
     sure: bool,
@@ -34,26 +37,37 @@ pub(super) struct Walks {
 }
 
 impl Walks {
-    /// Asks the map about the places along `bands` that it has not told yet.
-    /// True if it told more.
+    /// Asks the map about the places along `bands` that it has not told yet,
+    /// or only guessed. True if it told more.
     pub fn ask(&mut self, log: &Log, span: Span, bands: RangeInclusive<i64>, map: &Map) -> bool {
         let asked = Some((map.known, bands.clone()));
         if self.asked == asked { return false; }
-        self.asked = asked;
+        let news = self.asked.replace((map.known, bands.clone())).is_none_or(|(known, _)| known != map.known);
         let each = EACH as i64;
         let stations = bands.start() * each..=bands.end() * each + each - 1;
         self.all.retain(|k, _| stations.contains(k));
-        let mut more = false;
+        let (mut more, mut better) = (false, vec![]);
         for k in stations {
             let walk = self.all.entry(k).or_default();
-            if walk.told.is_some() { continue; }
+            if walk.told.is_some() && !(walk.guess && !map.guess && news) { continue; }
             let at = (k as f64 + 0.5) * f64::from(PITCH);
             let pose = all_poses!(log, route => {
                 let run = &route[span.first..=span.last];
                 PoseSample::of(&run[run.partition_point(|p| p.meters() < at).min(run.len() - 1)])
             });
-            walk.told = (map.sides)(&pose);
-            more |= walk.told.is_some();
+            let Some(told) = (map.sides)(&pose) else { continue };
+            walk.guess = map.guess;
+            match walk.told.replace(told) {
+                Some(old) if old == told => continue,
+                Some(_) => better.push(k),
+                None => {}
+            }
+            more = true;
+        }
+        // It has a say in the widths about it.
+        const FAR: i64 = (REACH / PITCH) as i64 + 1;
+        for k in better {
+            for (_, walk) in self.all.range_mut(k - FAR..=k + FAR) { walk.sure = false; }
         }
         more
     }
@@ -131,6 +145,31 @@ mod tests {
         }
         // Nothing waits forever.
         assert!(walks.all.iter().filter(|(k, _)| **k > (200 - 20) * EACH as i64).all(|(_, w)| w.sure));
+    }
+
+    type Sides<'a> = &'a dyn Fn(&PoseSample) -> Option<[Side; 2]>;
+
+    #[test]
+    fn street_details_that_come_late_correct_what_was_guessed_without() {
+        let log = Scene::default().log();
+        let pose = at(&log, 5.);
+        // On the left nobody walks between 40 and 70 m. Only the details know.
+        let known = |p: &PoseSample| Some([if (40. ..70.).contains(&p.meters) { Side::Never } else { Side::Town }, Side::Town]);
+        let widths = |steps: &[(bool, Sides)]| {
+            let mut laid = Laid::default();
+            let mut seen = vec![];
+            for (i, &(guess, sides)) in steps.iter().enumerate() {
+                let map = Map { known: i as u64, sides, guess, ..Map::NONE };
+                while laid.step(&log, &pose, PaintRules::default(), true, &map) == Some(true) {}
+                seen.push(laid.walks.all.values().map(|w| w.width).collect::<Vec<_>>());
+            }
+            seen
+        };
+        let guess = |_: &PoseSample| Some([Side::Town; 2]);
+        let right = widths(&[(false, &known)]);
+        let late = widths(&[(true, &guess), (false, &|_| None), (false, &known), (true, &guess)]);
+        assert!(late[0] != right[0] && late[1] == late[0], "a guess stays until the details have come");
+        assert!(late[2] == right[0] && late[3] == right[0], "and never comes back");
     }
 
     #[test]

@@ -282,7 +282,7 @@ impl Quarter {
 pub struct Town {
     quarters: Vec<Quarter>,
     /// Street details that are missing will still come.
-    coming: bool,
+    pub coming: bool,
     /// Changes with what is known.
     pub version: u64,
 }

@@ -336,6 +336,8 @@ struct Band {
     /// The map there, and the version of it last looked at.
     streets: Option<Rc<Streets>>,
     asked: Option<u64>,
+    /// [`Mapped::coarse`](streets::Mapped::coarse) when it last told more.
+    coarse: usize,
     /// What this band draws, once its neighbours are there to meet.
     laid: Option<Laying>,
 }
@@ -720,19 +722,23 @@ impl Laid {
 
     /// Asks a few bands at a time for their streets again after the map got
     /// more tiles or moved. What the car is near stays as it was drawn,
-    /// unless no map was there. Returns whether all have.
+    /// unless no map was there or street details have come since. Returns
+    /// whether all have.
     fn ask(&mut self, log: &Log, now: i64, map: &Map) -> bool {
         let mut left = 4;
         for b in &mut self.bands {
             if b.asked == Some(map.version) { continue; }
-            if b.asked.is_some() && b.streets.is_some() && b.index - now < SETTLED {
+            let stays = b.asked.is_some() && b.streets.is_some() && b.index - now < SETTLED;
+            if stays && (b.coarse == 0 || map.guess) {
                 b.asked = Some(map.version);
                 continue;
             }
             if left == 0 { return false; }
             left -= 1;
             b.asked = Some(map.version);
-            if let Some(new) = streets_of(log, b.index, &b.from, &b.track, map).filter(|new| b.streets.as_ref().is_none_or(|old| !old.agrees(new))) { b.streets = Some(new); }
+            let Some(new) = streets_of(log, b.index, &b.from, &b.track, map).filter(|new| !stays || new.coarse < b.coarse) else { continue };
+            b.coarse = new.coarse;
+            if b.streets.as_ref().is_none_or(|old| !old.agrees(&new)) { b.streets = Some(new); }
         }
         true
     }
@@ -814,7 +820,7 @@ impl Laid {
         let beside = Beside::look(log, span, index, &middle, &track);
         let streets = streets_of(log, index, &from, &track, map);
         self.made += 1;
-        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, beside, streets, asked: Some(map.version), laid: None }
+        Band { index, id: self.made, from, origin, track, fit, crossings, width, bays, beside, coarse: streets.as_ref().map_or(0, |s| s.coarse), streets, asked: Some(map.version), laid: None }
     }
 
     /// Cuts a band's lines to its own ground and meets the next ones.
@@ -1060,6 +1066,26 @@ mod tests {
 
     pub(super) fn at(log: &Log, time: f64) -> PoseSample {
         all_poses!(log, route => crate::analysis::pose::pose_at(route, time)).unwrap()
+    }
+
+    #[test]
+    fn the_road_by_the_car_moves_with_the_map_only_as_street_details_come() {
+        use crate::render::layers::street_map::raster::Segment;
+        let log = drive();
+        let pose = at(&log, 5.);
+        let now = (pose.meters / BAND).floor() as i64;
+        let (mut laid, mut version) = (Laid::default(), 0);
+        // Metres to the kerb beside the car and far ahead.
+        let mut wide = |half: f32, coarse: usize, guess: bool| {
+            version += 1;
+            let road = Segment { a: [0., 60.].into(), b: [0., -60.].into(), half, ends: [true; 2], structure: false, class: crate::scenery::details::Class::Residential };
+            let map = Map { version, streets: &|_| Some(streets::Mapped { roads: vec![road], coarse, ..Default::default() }), guess, ..Map::NONE };
+            while laid.step(&log, &pose, PaintRules::default(), true, &map) == Some(true) {}
+            [now, now + 10].map(|k| laid.band(k).unwrap().streets.as_ref().unwrap().width[0][1].round() as i32)
+        };
+        assert_eq!([wide(4., 2, true), wide(5., 2, true), wide(6., 2, false)], [[4, 4], [4, 5], [4, 6]]);
+        assert_eq!([wide(7., 1, false), wide(8., 0, false)], [[7, 7], [8, 8]], "with the details of each tile");
+        assert_eq!([wide(9., 0, false), wide(10., 1, true)], [[8, 9], [8, 10]], "and never again");
     }
 
     /// The ground a line covers: its ends in the pose plane.
