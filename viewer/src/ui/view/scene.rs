@@ -51,7 +51,7 @@ use crate::ui::model::Drive;
 mod capture;
 
 /// What the player asks the scene to draw this animation frame.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
     pub time: f64,
     /// Record count for the layer caches at this playhead.
@@ -88,6 +88,61 @@ impl Frame {
             live_edge: true,
         }
     }
+}
+
+/// Once the layers stop drawing, recheck them periodically for late
+/// assets. Every input to the paused picture still wakes it immediately.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Default)]
+struct Rest {
+    image: Option<(Frame, u16, crate::scenery::snap::Nudge)>,
+    since: f64,
+    checked: f64,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+impl Rest {
+    fn wait(&mut self, now: f64, frame: Frame, state: u16, nudge: crate::scenery::snap::Nudge) -> bool {
+        let image = Some((frame, state, nudge));
+        if self.image != image || now < self.checked {
+            self.image = image;
+            self.since = now;
+        } else if now - self.since >= 250. && now - self.checked < 100. {
+            return true;
+        }
+        self.checked = now;
+        false
+    }
+}
+
+#[test]
+fn a_resting_replay_checks_for_assets_and_wakes_on_input() {
+    let frame = Frame { playing: false, live_edge: false, ..Frame::live(&Drive::new(), 4.) };
+    let nudge = crate::scenery::snap::Nudge::default();
+    let mut rest = Rest::default();
+    for t in (0..250).step_by(10) {
+        assert!(!rest.wait(f64::from(t), frame, 0, nudge));
+    }
+    assert!(rest.wait(250., frame, 0, nudge));
+    assert!(rest.wait(330., frame, 0, nudge));
+    assert!(!rest.wait(340., frame, 0, nudge));
+    assert!(!rest.wait(350., frame, 1, nudge));
+    for next in [
+        Frame { time: 4.1, ..frame },
+        Frame { records: 2, ..frame },
+        Frame { selection: Some(4), ..frame },
+        Frame { follow: Some(4), ..frame },
+        Frame { cursor: Some(1), ..frame },
+        Frame { layers: frame.layers.next_light(), ..frame },
+    ] {
+        rest.wait(0., frame, 0, nudge);
+        rest.wait(300., frame, 0, nudge);
+        assert!(rest.wait(310., frame, 0, nudge));
+        assert!(!rest.wait(320., next, 0, nudge));
+    }
+    rest.wait(0., frame, 0, nudge);
+    rest.wait(300., frame, 0, nudge);
+    assert!(!rest.wait(310., frame, 0, crate::scenery::snap::Nudge { right: 1., ..nudge }));
 }
 
 /// camera.rs's view of the log for the Director (director.ts).
@@ -147,6 +202,8 @@ pub struct Scene {
     dial: crate::render::daylight::Dial,
     #[cfg(target_arch = "wasm32")]
     opening: Opening,
+    #[cfg(target_arch = "wasm32")]
+    rest: Rest,
     /// The track the camera chased last frame (re-aims on change).
     chased: Option<u32>,
     bumps: Bumps,
@@ -229,6 +286,7 @@ impl Scene {
             file,
             dial: Default::default(),
             opening: Opening::Done,
+            rest: Rest::default(),
             chased: None,
             bumps: Bumps::default(),
             annotations: Annotations::new(overlay),
@@ -549,7 +607,16 @@ impl Scene {
         let _span = trace::span("scene");
         r.set_moving(f.moving);
         // Settle tile fetches and start those the layers asked for last frame.
-        r.scenery.pump(now);
+        let _arrived = r.scenery.pump(now);
+        #[cfg(target_arch = "wasm32")]
+        if f.playing || f.live_edge || !present || _arrived || r.parked.is_some()
+            || f.records != drive.records() || self.ego.borrow().is_none()
+            || (f.layers.render_mode().uses_map() && r.scenery.snap().acquiring())
+        {
+            self.rest.image = None;
+        } else if self.rest.wait(now, *f, self.state, crate::scenery::nudge()) && r.idle(now) {
+            return false;
+        }
         // Native cadence and the watchdog count real submissions. The
         // first benchmark ticks can share a timestamp, as can parked frames.
         #[cfg(feature = "native")]
@@ -786,6 +853,16 @@ impl Scene {
             return true;
         }
         let drew = r.tick(now);
+        #[cfg(target_arch = "wasm32")]
+        if self.rest.image.is_some() {
+            // Neither rendering a refinement nor waiting for the next
+            // batch of parking scans counts as a quiet frame.
+            let pending = || {
+                let status = self.status();
+                status.loading_surface || status.loading_traffic
+            };
+            if drew || pending() { self.rest.image = None; }
+        }
         // WebGL2 can't tell: wgpu only asks at the next submission.
         #[cfg(target_arch = "wasm32")]
         if drew && !f.live_edge && r.gpu.backend == "WebGPU" {

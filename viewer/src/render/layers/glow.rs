@@ -120,7 +120,7 @@ mod gpu {
         group: wgpu::BindGroup,
         pipeline: wgpu::RenderPipeline,
         buffer: wgpu::Buffer,
-        count: u32,
+        drawn: Vec<Quad>,
     }
 
     impl Lamps {
@@ -140,17 +140,17 @@ mod gpu {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            Self { group: kit.group("glow", &layout, &[]), pipeline, buffer, count: 0, kit }
+            Self { group: kit.group("glow", &layout, &[]), pipeline, buffer, drawn: vec![], kit }
         }
     }
 
     impl Painter for Lamps {
         fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
-            if self.count > 0 {
+            if !self.drawn.is_empty() {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(1, &self.group, &[]);
                 pass.set_vertex_buffer(0, self.buffer.slice(..));
-                pass.draw(0..6, 0..self.count);
+                pass.draw(0..6, 0..self.drawn.len() as u32);
             }
         }
     }
@@ -168,7 +168,7 @@ mod gpu {
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
             if !crate::render::quality::BROWSER_DETAIL { return; }
-            let dark = r.after_dark();
+            let dark = if f.layers.has(Toggle::SignalsOnly) { 0. } else { r.after_dark() };
             // The tail lamps the chase camera looks at.
             let [_, _, running, rear] = f.body_lamps;
             if let Some(size) = f.body_size.filter(|_| running != 0 && dark > 0.) {
@@ -178,9 +178,10 @@ mod gpu {
                     facing: Vec3::Z, color: TAIL * brake, size: 0.30, kind: Kind::Own,
                 }));
             }
-            quads(&r.emitters, r.camera.eye(), if f.layers.has(Toggle::SignalsOnly) { 0. } else { dark }, &mut self.quads);
             if dark == 0. {
                 self.quads.clear();
+            } else {
+                quads(&r.emitters, r.camera.eye(), dark, &mut self.quads);
             }
             if self.painter.is_none() && self.quads.is_empty() {
                 return;
@@ -194,9 +195,14 @@ mod gpu {
                 p
             });
             let mut p = p.borrow_mut();
-            p.count = self.quads.len() as u32;
-            if p.count > 0 {
-                p.kit.queue.write_buffer(&p.buffer, 0, bytemuck::cast_slice(&self.quads));
+            // Queue writes wait for the next draw. A long pause must not
+            // leave a copy of the same lights per refresh to upload then.
+            if p.drawn != self.quads {
+                std::mem::swap(&mut p.drawn, &mut self.quads);
+                if !p.drawn.is_empty() {
+                    p.kit.queue.write_buffer(&p.buffer, 0, bytemuck::cast_slice(&p.drawn));
+                }
+                r.request_redraw();
             }
         }
     }

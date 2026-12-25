@@ -22,7 +22,7 @@ const EASE_MS: f64 = 700.;
 const ON_FOOT: f32 = 1.6;
 
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
+#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
 struct Uniform {
     place: [[f32; 4]; 4],
     /// Presence, light.
@@ -39,6 +39,7 @@ struct Masts {
     /// The lanes the car has seen, which clear masts off them.
     lanes: Option<wgpu::TextureView>,
     uniform: wgpu::Buffer,
+    written: Uniform,
     lamps: wgpu::Buffer,
     mast: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
@@ -77,7 +78,7 @@ impl Masts {
             halo: kit.pipeline(&pipe("vs_halo", "fs_halo", Some(super::glow::screen()))),
             group: group(&kit, &layout, &uniform, &kit.solid([0; 4]), &sampler),
             lamps: kit.vertices("lamps", &[[0f32; 8]; LIMIT]),
-            layout, sampler, lanes: None, uniform, kit, count: 0, shown: false, lit: false,
+            layout, sampler, lanes: None, uniform, written: Uniform::zeroed(), kit, count: 0, shown: false, lit: false,
         }
     }
 
@@ -288,6 +289,11 @@ impl SceneLayer for StreetLamps {
         let pavement = r.pavement.as_ref();
         p.follow(pavement.map(|p| &p.lanes));
         let lanes = pavement.map_or([0.; 4], |p| p.placement);
-        p.kit.write(&p.uniform, &Uniform { place: place.to_cols_array_2d(), look: [self.shown.1, light, 0., 0.], lanes });
+        let uniform = Uniform { place: place.to_cols_array_2d(), look: [self.shown.1, light, 0., 0.], lanes };
+        if p.written != uniform {
+            p.written = uniform;
+            p.kit.write(&p.uniform, &uniform);
+            r.request_redraw();
+        }
     }
 }

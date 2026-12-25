@@ -710,7 +710,6 @@ mod gpu {
             self.feed.follow(log, time, live);
         }
 
-        #[cfg(feature = "capture")]
         fn status(&self, out: &mut crate::render::frame::Status) {
             out.loading_surface = self.decoder.busy || self.waiting;
         }
@@ -786,7 +785,9 @@ mod gpu {
             }
             self.paint.borrow_mut().raw = models.surface.as_ref().map(|m| (m.0, plane));
             set_instances(r, models.cubes, &cubes);
-            if self.waiting { r.request_redraw(); }
+            // A paused replay still polls the decoder every frame. Only
+            // its results above can change the picture while we wait.
+            if self.waiting && (f.playing || f.live_edge) { r.request_redraw(); }
         }
     }
 

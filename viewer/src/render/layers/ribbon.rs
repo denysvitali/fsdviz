@@ -326,6 +326,7 @@ mod gpu {
         drawn: Option<(f64, bool, bool)>,
         compared: Option<(f64, usize, usize)>,
         place: Option<([f32; 4], f32, bool)>,
+        support_at: Option<(f64, u64, Option<PoseSample>)>,
     }
 
     impl Ribbon {
@@ -346,6 +347,7 @@ mod gpu {
         fn reset_history(&mut self) {
             self.drawn = None;
             self.compared = None;
+            self.support_at = None;
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
@@ -363,16 +365,22 @@ mod gpu {
                 p.pipeline = RibbonPainter::build(&p.kit, &p.module, &p.layout);
                 r.request_redraw();
             }
-            if let Some((time, vertices)) = lane_support(f.log, f.time) {
-                let origin = with_poses!(f.poses, route => pose_at(route, time));
-                let place = FlatUniform::place(relative(origin.as_ref(), f.pose.as_ref()));
-                let kit = p.kit.clone();
-                p.support.write(&kit, &vertices);
-                kit.write(&p.support_uniform, &FlatUniform { place, ..Default::default() });
-                r.request_redraw();
-            } else if p.support.count > 0 {
-                p.support.count = 0;
-                r.request_redraw();
+            // The cue pulses on replay time. While paused, new packets
+            // or a change of displayed pose can still move it.
+            let cue = (f.time, f.log.records, f.pose);
+            if self.support_at != Some(cue) {
+                self.support_at = Some(cue);
+                if let Some((time, vertices)) = lane_support(f.log, f.time) {
+                    let origin = with_poses!(f.poses, route => pose_at(route, time));
+                    let place = FlatUniform::place(relative(origin.as_ref(), f.pose.as_ref()));
+                    let kit = p.kit.clone();
+                    p.support.write(&kit, &vertices);
+                    kit.write(&p.support_uniform, &FlatUniform { place, ..Default::default() });
+                    r.request_redraw();
+                } else if p.support.count > 0 {
+                    p.support.count = 0;
+                    r.request_redraw();
+                }
             }
             #[cfg(feature = "capture")]
             if let Some(path) = &r.driven_path {

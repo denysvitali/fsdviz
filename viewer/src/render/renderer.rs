@@ -1164,6 +1164,18 @@ impl Renderer {
         self.dirty |= self.scenery_haze.step(now);
     }
 
+    /// A resting replay still responds to camera input, model changes
+    /// and a resize on the very next display callback.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn idle(&mut self, now: f64) -> bool {
+        if self.dirty || self.camera.trailing() || self.camera.gliding() { return false; }
+        self.prepare(now);
+        // Keep the gesture clock current so a drag after a pause gets
+        // the same easing as one during playback.
+        self.camera.catch_up(now);
+        !self.dirty
+    }
+
     /// Per animation frame: resize, then draw if anything changed.
     /// `now` is performance.now() in ms. Returns whether it drew.
     pub fn tick(&mut self, now: f64) -> bool {

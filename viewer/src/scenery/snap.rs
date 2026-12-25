@@ -665,7 +665,7 @@ impl Snap {
         matches!(self.motion, Motion::Preparing(_))
     }
 
-    /// A paused view still wants its first fix: look often, keep drawing.
+    /// A paused view still wants its first fix. Keep checking for it.
     pub fn acquiring(&self) -> bool {
         matches!(self.motion, Motion::Preparing(_) | Motion::Gliding(_))
     }

@@ -1,11 +1,12 @@
 // Main-thread cost or WebGL frame intervals during Car mode playback.
 //
-//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
+//   node scripts/benchmark-frames.mjs http://localhost:4173/ drive.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds]
 //
 // Virtual playback advances one refresh at a time (default 60 Hz) and
 // counts WebGL calls without running the draws. --realtime leaves WebGL
 // intact and measures the interval between frames that issued draws.
 // --thread-time uses Chromium's thread clock during virtual playback.
+// --idle=N measures N extra seconds paused before starting playback.
 // --layers ticks extra Layers checkboxes by label, "-Label" unticks one.
 // --max-p95 and --max fail the run above a limit, --min-fps when the slowest
 // second falls below one, --max-mb when the page's memory peaks above one.
@@ -37,6 +38,8 @@ const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?
 const realtime = args.includes("--realtime");
 const threadTime = args.includes("--thread-time");
 const stages = args.includes("--stages");
+const idleSeconds = Number(args.find((a) => a.startsWith("--idle="))?.slice(7) ?? (args.includes("--idle") ? 5 : 0));
+if (!Number.isInteger(idleSeconds) || idleSeconds < 0 || idleSeconds > 120) throw Error("Use --idle=0..120");
 const json = args.includes("--json");
 const steps = Number(args.find((a) => a.startsWith("--zoom="))?.slice(7) ?? 0);
 if (!Number.isInteger(steps)) throw Error("--zoom needs a whole number of wheel steps");
@@ -47,7 +50,7 @@ if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) =>
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
-  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
+  throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--idle=N] [--zoom=N] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
 const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
 const env = { ...process.env };
 if (process.platform === "linux") {
@@ -90,10 +93,10 @@ const sampleUsage = async (browser) => {
     // time played, not the time taken. 100% is one core. Without the draws,
     // the GPU process only burns CPU on emulating a GPU.
     return (frames) => {
-      const played = realtime ? (last.at - first.at) / 1000 : frames / hz;
+      const played = realtime || !frames ? (last.at - first.at) / 1000 : frames / hz;
       const cpu = (type) => ({
-        cpuPercent: Math.round(100 * (last[type].cpu - first[type].cpu) / played),
-        cpuMsPerFrame: Number((1000 * (last[type].cpu - first[type].cpu) / frames).toFixed(2)),
+        cpuPercent: Number((100 * (last[type].cpu - first[type].cpu) / played).toFixed(frames ? 0 : 2)),
+        ...(frames && { cpuMsPerFrame: Number((1000 * (last[type].cpu - first[type].cpu) / frames).toFixed(2)) }),
       });
       return {
         samples: samples.length,
@@ -269,7 +272,10 @@ try {
         callback(clock ?? time);
         window.samples[index] += real() - before;
         if (threadTime) performance.mark(`fsdviz-end-${index}`);
-        if (draws !== window.gl.draws && window.submitted.at(-1) !== time) window.submitted.push(time);
+        if (draws !== window.gl.draws && window.submitted.at(-1) !== time) {
+          if (!realtime && !window.submitted.length) window.gl.resumeWrites = window.gl.names.bufferSubData ?? 0;
+          window.submitted.push(time);
+        }
       });
   }, { realtime, hz, threadTime, stages, count });
   await page.goto(new URL("?pin-detail", url).href);
@@ -309,6 +315,17 @@ try {
   // Map tiles and models arrive while paused.
   await page.waitForTimeout(6000);
   if (failure) throw failure;
+  let idle;
+  if (idleSeconds) {
+    const snapshot = () => page.evaluate(() => [performance.now(), window.loadingFrames]);
+    const stop = await sampleUsage(browser);
+    const [start, first] = await snapshot();
+    await page.waitForTimeout(idleSeconds * 1000);
+    const usage = await stop();
+    const [end, last] = await snapshot();
+    idle = { ms: Math.round(end - start), drawnFrames: last - first, usage: usage() };
+    if (failure) throw failure;
+  }
   const cdp = args.includes("--profile") ? await page.context().newCDPSession(page) : null;
   await cdp?.send("Profiler.enable");
   await cdp?.send("Profiler.setSamplingInterval", { interval: 500 });
@@ -365,6 +382,7 @@ try {
   const result = {
     start, seconds, quality: args.includes("--fast") ? "fast" : "full", hybrid: args.includes("--hybrid"), ...(extra.length && { layers: extra }), ...(steps && { zoom: steps }), mapTiles, overtureRanges,
     load: Object.fromEntries(Object.entries(load).map(([name, ms]) => [name, Math.round(ms)])),
+    ...(idle && { idle: { ...idle, resumeWrites: gl.resumeWrites } }),
     frames: submitted.length, callbacks: samples.length, wasmMB,
     ...(realtime ? { metric: "WebGL frame interval", renderer, fps: Number((1000 * frames.length / (submitted.at(-1) - submitted[0])).toFixed(2)) }
       : { metric: threadTime ? "callback thread CPU" : "callback CPU", hz }),

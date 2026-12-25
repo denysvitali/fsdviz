@@ -1091,9 +1091,8 @@ impl SceneLayer for Aerial {
 
         // Confidence controls off-road coverage and the diagnostic overlay.
         let snap = r.scenery.snap();
-        if r.display_mode.uses_map() && snap.acquiring() {
-            r.request_redraw();
-        }
+        // Acquisition keeps checking for a fix while paused. A visible
+        // correction above, or a new tile or fade below, requests a draw.
         if preparing {
             keys.clear();
             self.road = Ease::default();

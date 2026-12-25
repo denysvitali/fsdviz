@@ -126,8 +126,7 @@ pub trait SceneLayer {
 pub struct Status {
     /// The asynchronous traffic loader has started, but cannot draw yet.
     pub loading_traffic: bool,
-    /// Local captures can wait for the latest surface mask at a stop.
-    #[cfg(feature = "capture")]
+    /// More scans to process, or waiting for the parking worker.
     pub loading_surface: bool,
     /// Traffic models that failed to load ("Unavailable traffic assets").
     pub missing: Vec<&'static str>,
