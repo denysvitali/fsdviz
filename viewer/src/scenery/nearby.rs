@@ -11,6 +11,8 @@ use std::rc::Rc;
 const REACH: f64 = 400.;
 /// The car may drive this far before the cut is renewed.
 const DRIFT: f64 = 100.;
+/// It looks around again after this far, metres.
+const STEP: f64 = 2.;
 /// Tiles are dropped this far beyond their use.
 const KEEP: f64 = 150.;
 /// Leaves fetch slots for streets and imagery.
@@ -98,6 +100,9 @@ pub struct Loader {
     shown: Vec<Rc<Details>>,
     /// A tile read again, now that its neighbours are known.
     again: Option<(TileId, Box<Decoder>)>,
+    /// The car and then its road when everything around them had been read.
+    /// Empty while something is missing.
+    settled: Vec<(f64, f64)>,
 }
 
 /// Nearest first, then along the `road`.
@@ -118,6 +123,9 @@ impl Loader {
     /// One frame's work around (lat, lon) and the places the `road` goes
     /// through. True while more is waiting.
     pub fn update(&mut self, (lat, lon): (f64, f64), road: &[(f64, f64)], out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
+        // Until the car has moved on, the same tiles are wanted.
+        let here = |at: (f64, f64)| { let (e, n) = local_position(at, (lat, lon)); e.hypot(n) < STEP };
+        if !out.tiles.is_empty() && self.settled.split_first().is_some_and(|(at, along)| along == road && here(*at)) { return false; }
         let want = wanted((lat, lon), road, 0.);
         let keep = wanted((lat, lon), road, KEEP);
         let mut changed = false;
@@ -173,6 +181,9 @@ impl Loader {
             matches!(s.data, Data::Waiting | Data::Decoding(_)) && s.id == TileId::containing(lat, lon, s.theme.zoom())
         });
         if changed || out.tiles.is_empty() { self.publish(out); }
+        let read = !busy && want.iter().all(|w| self.slots.iter().any(|s| (s.theme, s.id) == *w && matches!(s.data, Data::Ready(..) | Data::Empty)));
+        self.settled.clear();
+        if read { self.settled.extend(std::iter::once(&(lat, lon)).chain(road)); }
         busy
     }
 

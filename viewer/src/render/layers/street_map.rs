@@ -57,6 +57,11 @@ impl Grid {
         m / self.step + SIZE as f32 * 0.5
     }
 
+    /// The cell or the edge of the grid.
+    fn index(self, m: f32) -> usize {
+        self.cell(m).clamp(0., SIZE as f32) as usize
+    }
+
     fn place(self, p: Vec2) -> Vec2 {
         Vec2::new(self.cell(p.x), self.cell(p.y))
     }
@@ -96,8 +101,11 @@ fn follows(a: Vec2, b: Vec2, route: &[Vec2]) -> bool {
 struct Source {
     /// In no order of nearness: that changes on the way.
     tiles: Vec<TileId>,
-    /// The `Nearby::revision` or, for the far map, the `Nearby::content`.
+    /// The `Nearby::content`. A new cut about the car changes nothing: the
+    /// near map lies within any, and the far one is in the haze past it.
     details: u64,
+    /// Whether slow frames withdrew them. The far map waits until they are back.
+    bare: bool,
     /// The [`Overhead::version`].
     decks: u64,
 }
@@ -119,7 +127,9 @@ pub struct Level {
 impl Level {
     /// Road distance and islands, interleaved for the shader.
     pub fn texture(&self) -> Vec<u8> {
-        self.pixels.iter().zip(&self.islands).flat_map(|(&p, &i)| [p, i]).collect()
+        let mut both = vec![0; 2 * self.pixels.len()];
+        for (both, (&p, &i)) in both.as_chunks_mut().0.iter_mut().zip(self.pixels.iter().zip(&self.islands)) { *both = [p, i]; }
+        both
     }
 
     fn away(&self, geo: &GeoFrame) -> f32 {
@@ -248,12 +258,11 @@ impl StreetMap {
         // The next map asks the town about its sidewalks.
         if !self.town.learn(loaded, details, || !near || turn()) { return true; }
         // The far map shares the networks of the near one and waits for it,
-        // unless there is none yet. The details are cut anew every so often:
-        // it lies within the first cut.
-        let mut levels = [(NEAR, &mut self.near, details.revision), (FAR, &mut self.far, details.content)];
+        // unless there is none yet.
+        let mut levels = [(NEAR, &mut self.near, details.tiles.is_empty()), (FAR, &mut self.far, false)];
         if near && !useful(levels[1].1, FAR) { levels.swap(0, 1); }
-        for (grid, level, drawn) in levels {
-            let source = Source { tiles: tiles.clone(), details: drawn, decks: self.overhead.version };
+        for (grid, level, bare) in levels {
+            let source = Source { tiles: tiles.clone(), details: details.content, bare, decks: self.overhead.version };
             if level.away(geo) < grid.leash && level.source == source {
                 level.redraw = None;
                 continue;
@@ -543,11 +552,11 @@ mod tests {
         }
         let [x, y] = map.beyond(&geo).map(|[a, b, c, _]| { let [x, z] = scene(350., -150.); ((a * x + b * z + c) * SIZE as f32) as usize });
         assert_eq!(map.far.land.kinds[x + SIZE * y][3], 255);
-        // A new cut of the same details leaves it, and so does a drive of 100 m.
+        // A new cut of the same details leaves both. A drive of 100 m leaves this one.
         details.revision = 2;
         settle(&mut map, &at(30.), &details);
         settle(&mut map, &at(40.), &details);
-        assert_eq!([map.near.revision, map.far.revision], [3, 1]);
+        assert_eq!([map.near.revision, map.far.revision], [2, 1]);
         settle(&mut map, &at(45.), &details);
         assert_eq!(map.far.revision, 2);
         details.content = 1;

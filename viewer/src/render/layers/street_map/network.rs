@@ -84,13 +84,36 @@ fn length(line: &[Vec2]) -> f32 {
 
 pub(super) type Cell = [i32; 2];
 
+/// Things by the cell they lie in. A cell is asked for at every step along a
+/// road: the standard hash costs more than what is found there.
+pub(super) type Cells<T> = HashMap<Cell, T, std::hash::BuildHasherDefault<Mix>>;
+
+#[derive(Default)]
+pub(super) struct Mix(u32);
+
+impl std::hash::Hasher for Mix {
+    fn finish(&self) -> u64 {
+        // The table takes its bits from either end.
+        u64::from(self.0) << 32 | u64::from(self.0 ^ self.0 >> 15)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &word in bytes.as_chunks::<4>().0 {
+            self.0 = (self.0.rotate_left(5) ^ u32::from_le_bytes(word)).wrapping_mul(0x9e37_79b1);
+        }
+    }
+
+    /// The length of a cell.
+    fn write_usize(&mut self, _: usize) {}
+}
+
 pub(super) fn cell(p: Vec2, size: f32) -> Cell {
     (p / size).floor().to_array().map(|v| v as i32)
 }
 
 /// Vertices shared between ways.
 pub(super) struct Nodes {
-    cells: HashMap<Cell, Vec<u32>>,
+    cells: Cells<Vec<u32>>,
     at: Vec<Vec2>,
     /// (way, vertex) at each node.
     pub arms: Vec<Vec<(usize, usize)>>,
@@ -98,7 +121,7 @@ pub(super) struct Nodes {
 
 impl Nodes {
     pub fn of(ways: &[Way]) -> Self {
-        let mut nodes = Nodes { cells: HashMap::new(), at: vec![], arms: vec![] };
+        let mut nodes = Nodes { cells: Default::default(), at: vec![], arms: vec![] };
         for (w, way) in ways.iter().enumerate() {
             for (i, &p) in way.line.iter().enumerate() {
                 let id = nodes.find(p).unwrap_or_else(|| {

@@ -1,14 +1,13 @@
 //! Paint of mapped roads (docs/scenery.md): centre, lane and edge
 //! lines, give-way and stop lines, zebras. Everything is a stroke, so one
 //! shader filters it all. Lines never cross another road's surface.
-use super::network::{cell, exits, turn, Cell, Nodes, Ring, Way};
+use super::network::{cell, exits, turn, Cells, Nodes, Ring, Way};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing};
 use crate::scenery::mvt::ground::Areas;
 use crate::render::layers::underpass::Decks;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
-use std::collections::HashMap;
 
 /// Per tile, 72 bytes each.
 pub const MAX_STROKES: usize = 24 * 1024;
@@ -101,14 +100,24 @@ pub(super) struct Input<'a> {
 /// Segments of all ways by cell.
 struct Index<'a> {
     ways: &'a [Way],
-    cells: HashMap<Cell, Vec<(u32, u32)>>,
+    cells: Cells<Vec<Piece>>,
+}
+
+struct Piece {
+    way: u32,
+    segment: u32,
+    a: Vec2,
+    ab: Vec2,
+    long: f32,
+    /// Where it counts along it: not past the ends of the way.
+    span: [f32; 2],
 }
 
 const CELL: f32 = 24.;
 
 impl<'a> Index<'a> {
     fn new(ways: &'a [Way]) -> Self {
-        let mut cells: HashMap<Cell, Vec<(u32, u32)>> = HashMap::new();
+        let mut cells = Cells::<Vec<Piece>>::default();
         for (w, way) in ways.iter().enumerate().filter(|(_, w)| !w.structure) {
             for (i, s) in way.line.windows(2).enumerate() {
                 // Long segments cover their box in steps, not all of it.
@@ -120,8 +129,11 @@ impl<'a> Index<'a> {
                     for y in low..=high {
                         for x in left..=right {
                             let held = cells.entry([x, y]).or_default();
-                            if held.last() != Some(&(w as u32, i as u32)) {
-                                held.push((w as u32, i as u32));
+                            if held.last().is_none_or(|p| (p.way, p.segment) != (w as u32, i as u32)) {
+                                let (a, ab) = (s[0], s[1] - s[0]);
+                                let long = ab.length().max(1e-3);
+                                let span = [if i == 0 { -0.5 } else { f32::NEG_INFINITY }, if i + 2 == way.line.len() { long + 0.5 } else { f32::INFINITY }];
+                                held.push(Piece { way: w as u32, segment: i as u32, a, ab, long, span });
                             }
                         }
                     }
@@ -134,17 +146,11 @@ impl<'a> Index<'a> {
     /// (way, segment, distance along it, distance to it), but not from
     /// past the end of a way.
     fn near(&self, p: Vec2) -> impl Iterator<Item = (usize, usize, f32, f32)> + '_ {
-        self.cells.get(&cell(p, CELL)).into_iter().flatten().filter_map(move |&(w, i)| {
-            let (w, i) = (w as usize, i as usize);
-            let line = &self.ways[w].line;
-            let (a, ab) = (line[i], line[i + 1] - line[i]);
-            let long = ab.length().max(1e-3);
+        self.cells.get(&cell(p, CELL)).into_iter().flatten().filter_map(move |&Piece { way, segment, a, ab, long, span }| {
             let s = (p - a).dot(ab) / long;
-            if (i == 0 && s < -0.5) || (i + 2 == line.len() && s > long + 0.5) {
-                return None;
-            }
+            if s < span[0] || s > span[1] { return None; }
             let s = s.clamp(0., long);
-            Some((w, i, s, p.distance(a + ab * (s / long))))
+            Some((way as usize, segment as usize, s, p.distance(a + ab * (s / long))))
         })
     }
 

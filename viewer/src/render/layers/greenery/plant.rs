@@ -1,7 +1,7 @@
 //! What grows in one chunk (a z18 tile, about 100 m) of a building tile.
 //! Depends on the map and photo alone, never on the car, so a tree stays
 //! where it is. Positions are east/north metres from the z14 tile's centre.
-use crate::analysis::route::{geographic, local_position};
+use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::scenery::details::{Class, Details, Fence};
 use crate::scenery::mvt::ground::{Areas, Surface};
@@ -237,13 +237,14 @@ fn roads(site: &Site, ground: &Ground) -> Vec<Road> {
     let mut out = vec![];
     let sources = site.details.iter().map(|(tile, d)| (*tile, &d.roads)).chain([(site.plan.tile, &site.plan.roads)]);
     for (tile, roads) in sources {
-        let shift = local(site.plan.tile, tile, [0.; 2]);
+        let place = local(site.plan.tile, tile);
+        let shift = place([0.; 2]);
         for road in roads {
             let half = if road.width > 0. { road.width * 0.5 } else { half_width(road.class) };
             let sidewalk = if matches!(road.class, Class::Footway | Class::Cycleway | Class::Track) { 0.3 } else { 1.8 };
             for w in road.line.windows(2) {
                 if near(Vec2::from(w[0]) + shift, Vec2::from(w[1]) + shift, half) {
-                    let [a, b] = [w[0], w[1]].map(|p| local(site.plan.tile, tile, p));
+                    let [a, b] = [w[0], w[1]].map(place);
                     out.push(Road { a, b, half, sidewalk, bridge: road.structure });
                 }
             }
@@ -262,9 +263,11 @@ fn under_deck(roads: &[Road], at: Vec2, height: f32, radius: f32) -> bool {
 }
 
 /// Metres from `from`'s centre to metres from `tile`'s.
-fn local(tile: TileId, from: TileId, p: [f32; 2]) -> Vec2 {
-    let (e, n) = local_position(tile.center(), geographic(from.center(), f64::from(p[0]), f64::from(p[1])));
-    Vec2::new(e as f32, n as f32)
+fn local(tile: TileId, from: TileId) -> impl Fn([f32; 2]) -> Vec2 + Copy {
+    let (to, from) = (tile.center(), from.center());
+    let (east, north) = local_position(to, from);
+    let scale = to.0.cos() / from.0.cos();
+    move |p| Vec2::new((east + f64::from(p[0]) * scale) as f32, (north + f64::from(p[1])) as f32)
 }
 
 /// Kind and size. `wood` stands closer and taller than a garden.
@@ -309,11 +312,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     let roads = roads(site, &ground);
     // Cypresses line gardens south of the Alps.
     let south = chunk.center().0 < 46.55_f64.to_radians();
-    let walls = |p: Vec2, reach: f32| {
-        let mut gap = reach;
-        site.plan.near(p.to_array(), reach, |id| gap = gap.min(site.plan.distance(id, p.to_array())));
-        gap
-    };
+    let walls = |p: Vec2, reach: f32| site.plan.clearance(p.to_array(), reach);
     // Most gardens are not mapped as anything.
     let home = |p: Vec2| {
         let mut near = false;
@@ -328,11 +327,12 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     let mut plants: Vec<Plant> = vec![];
     // Mapped trees keep their position, often on the pavement itself.
     for (tile, details) in site.details {
-        let shift = local(site.plan.tile, *tile, [0.; 2]);
+        let place = local(site.plan.tile, *tile);
+        let shift = place([0.; 2]);
         for tree in &details.trees {
             let p = Vec2::from(tree.at) + shift;
             if plants.len() == PLANTS || !ground.near(p, p, 3.) { continue; }
-            let at = local(site.plan.tile, *tile, tree.at);
+            let at = place(tree.at);
             if !ground.holds(at) || walls(at, 0.7) < 0.7 || roads.iter().any(|r| r.sidewalk > 1. && r.beyond(at) < 0.4) { continue; }
             let r = random((tree.at[0] * 10.) as i32 as u32, (tree.at[1] * 10.) as i32 as u32);
             let species = if tree.conifer {
@@ -355,7 +355,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     for zones in [true, false] {
         ground.paint(&site.plan.land, zones, Vec2::from, &mut land);
         for (tile, details) in site.details {
-            let shift = local(site.plan.tile, *tile, [0.; 2]);
+            let shift = local(site.plan.tile, *tile)([0.; 2]);
             ground.paint(&details.land, zones, |p| shift + Vec2::from(p), &mut land);
         }
     }
@@ -416,7 +416,8 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
 fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>) -> Vec<Piece> {
     let mut out = vec![];
     for (tile, details) in site.details {
-        let shift = local(site.plan.tile, *tile, [0.; 2]);
+        let place = local(site.plan.tile, *tile);
+        let shift = place([0.; 2]);
         for (kind, line) in &details.barriers {
             let mut start = 0.;
             for w in line.windows(2) {
@@ -425,7 +426,7 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                 start += length;
                 let [low, high] = [Vec2::from(w[0]) + shift, Vec2::from(w[1]) + shift];
                 if !(0.2..2000.).contains(&length) || !ground.near(low.min(high), low.max(high), 3.) { continue; }
-                let [a, b] = [w[0], w[1]].map(|p| local(site.plan.tile, *tile, p));
+                let [a, b] = [w[0], w[1]].map(place);
                 let n = (length / PIECE).ceil();
                 for i in 0..n as usize {
                     let [a, b] = [i as f32, i as f32 + 1.].map(|k| a.lerp(b, k / n));

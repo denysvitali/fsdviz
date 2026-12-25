@@ -290,7 +290,15 @@ impl Field {
         let spans: Vec<Span> = up.iter().map(|d| Span::new(d)).collect();
         if spans.is_empty() { return field; }
         let depth = |p: Vec2| spans.iter().map(|s| s.depth(p)).fold(0., f32::max);
-        for i in 0..field.depth.len() { field.depth[i] = depth(field.centre(i)); }
+        for s in &spans {
+            // Nowhere else is it low.
+            let [lo, hi] = super::bounds(&s.ends);
+            let reach = s.past.max(s.beside[0] + s.beside[1]);
+            for i in cells(middle, lo - reach, hi + reach) {
+                let low = s.depth(field.centre(i));
+                if low > field.depth[i] { field.depth[i] = low; }
+            }
+        }
         // The other decks end on a bank as well.
         held.extend(up.iter().flat_map(|d| {
             let line = d.line();
@@ -319,6 +327,7 @@ impl Field {
         }
         // Back on our level at the border.
         for i in 0..field.depth.len() {
+            if field.depth[i] == 0. { continue; }
             let off = (field.centre(i) - middle).abs().max_element();
             field.depth[i] = field.depth[i].min(MOST) * (1. - smooth((off - 0.5 * SPAN + 45.) / 40.));
         }

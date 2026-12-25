@@ -2,6 +2,7 @@
 //! behind the sidewalks of built-up streets (docs/scenery.md § Light). Positions depend only on
 //! the tiles, so a lamp never moves as the car passes. Their pools are baked
 //! into a ground texture that lights roads, walls and trees alike.
+use super::rounded_byte;
 use crate::scenery::details::{Class, Details};
 use glam::Vec2;
 use std::collections::HashMap;
@@ -77,18 +78,60 @@ struct Way {
     b: Vec2,
     half: f32,
     class: Class,
+    /// Its corners.
+    low: Vec2,
+    high: Vec2,
 }
 
-fn gap(p: Vec2, w: &Way) -> (f32, Vec2) {
-    let ab = w.b - w.a;
-    let foot = w.a + ab * ((p - w.a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
+impl Way {
+    fn new(a: Vec2, b: Vec2, half: f32, class: Class) -> Self {
+        Self { a, b, half, class, low: a.min(b), high: a.max(b) }
+    }
+}
+
+/// The ways, and by a grid about the anchor those near each place, in order.
+struct Ways {
+    all: Vec<Way>,
+    cells: Vec<Vec<u32>>,
+}
+
+impl Ways {
+    const CELL: f32 = 32.;
+    const ACROSS: usize = (2. * REACH / Self::CELL) as usize + 1;
+    /// Farther from its edge nobody asks for a way.
+    const ABOUT: f32 = 22.;
+
+    fn new(all: Vec<Way>) -> Self {
+        let mut cells = vec![vec![]; Self::ACROSS * Self::ACROSS];
+        for (i, w) in all.iter().enumerate() {
+            let [low, high] = [w.low - w.half - Self::ABOUT, w.high + w.half + Self::ABOUT].map(Self::cell);
+            for y in low[1]..=high[1] {
+                for x in low[0]..=high[0] { cells[y * Self::ACROSS + x].push(i as u32); }
+            }
+        }
+        Self { all, cells }
+    }
+
+    /// Whatever lies past the grid belongs to its edge.
+    fn cell(p: Vec2) -> [usize; 2] {
+        ((p + REACH) / Self::CELL).to_array().map(|v| (v as usize).min(Self::ACROSS - 1))
+    }
+
+    fn about(&self, p: Vec2) -> impl Iterator<Item = &Way> {
+        let [x, y] = Self::cell(p);
+        self.cells[y * Self::ACROSS + x].iter().map(|&i| &self.all[i as usize])
+    }
+}
+
+fn gap(p: Vec2, a: Vec2, b: Vec2) -> (f32, Vec2) {
+    let ab = b - a;
+    let foot = a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
     (p.distance(foot), foot)
 }
 
 /// Whether `p` can be within `reach` of the way, by its bounds. Few are.
 fn beside(p: Vec2, w: &Way, reach: f32) -> bool {
-    p.x >= w.a.x.min(w.b.x) - reach && p.x <= w.a.x.max(w.b.x) + reach
-        && p.y >= w.a.y.min(w.b.y) - reach && p.y <= w.a.y.max(w.b.y) + reach
+    p.cmpge(w.low - reach).all() && p.cmple(w.high + reach).all()
 }
 
 fn half_width(class: Class, width: f32) -> f32 {
@@ -200,34 +243,36 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
             for &p in &road.line {
                 let p = place.point(p);
                 if let Some(a) = last.replace(p).filter(|a: &Vec2| (*a + p).length() * 0.5 < REACH + a.distance(p) * 0.5) {
-                    ways.push(Way { a, b: p, half, class: road.class });
+                    ways.push(Way::new(a, p, half, road.class));
                 }
             }
         }
     }
+    let ways = Ways::new(ways);
     let carriageway = |w: &&Way| w.class >= Class::Service;
     // Metres short of clear of the driven street, and the way out.
     let driven = |p: Vec2| route.windows(2).map(|r| {
-        let (d, foot) = gap(p, &Way { a: r[0], b: r[1], half: 0., class: Class::Service });
+        let (d, foot) = gap(p, r[0], r[1]);
         let left = (r[1] - r[0]).perp_dot(p - foot) > 0.;
         let need = if left == left_hand { KERB_SIDE } else { FAR_SIDE };
         (d, need, foot)
     }).min_by(|a, b| a.0.total_cmp(&b.0));
     // Off every carriageway, the drawn kerb and the driven street, by `gap`.
-    let settle = |mut at: Vec2, gap_to: f32| -> Option<Vec2> {
+    let settle = |from: Vec2, gap_to: f32| -> Option<Vec2> {
+        let mut at = from;
         if let Some((_, need, foot)) = driven(at).filter(|(d, need, _)| d < need) {
             at = foot + (at - foot).normalize_or(Vec2::Y) * (need + 0.1);
         }
         for _ in 0..2 {
-            for w in ways.iter().filter(carriageway) {
+            for w in ways.about(from).filter(carriageway) {
                 if !beside(at, w, w.half + gap_to) { continue; }
-                let (d, foot) = gap(at, w);
+                let (d, foot) = gap(at, w.a, w.b);
                 if d < w.half + gap_to {
                     at = foot + (at - foot).normalize_or(Vec2::Y) * (w.half + gap_to + 0.3);
                 }
             }
         }
-        let clear = |p: Vec2| ways.iter().filter(carriageway).all(|w| !beside(p, w, w.half + gap_to) || gap(p, w).0 >= w.half + gap_to - 0.1)
+        let clear = |p: Vec2| ways.about(p).filter(carriageway).all(|w| !beside(p, w, w.half + gap_to) || gap(p, w.a, w.b).0 >= w.half + gap_to - 0.1)
             && clearance(p).is_none_or(|d| d > gap_to - 0.3)
             && driven(p).is_none_or(|(d, need, _)| d >= need);
         clear(at).then_some(at)
@@ -238,7 +283,7 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
         for &p in &d.lamps {
             let at = place.point(p);
             if at.length() > REACH { continue; }
-            let street = ways.iter().filter(|w| beside(at, w, w.half + 10.)).map(|w| (gap(at, w), w)).filter(|((d, _), w)| *d < w.half + 9.)
+            let street = ways.about(at).filter(|w| beside(at, w, w.half + 10.)).map(|w| (gap(at, w.a, w.b), w)).filter(|((d, _), w)| *d < w.half + 9.)
                 .min_by(|a, b| (a.0.0 - a.1.half).total_cmp(&(b.0.0 - b.1.half)));
             let (toward, class) = street.map_or((Vec2::Y, Class::Footway), |((_, foot), w)| ((foot - at).normalize_or(Vec2::Y), w.class));
             if let Some(moved) = settle(at, 0.6).filter(|q| q.distance(at) < 5.) {
@@ -249,10 +294,10 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
     nearest_first(&mut lamps);
     lamps.truncate(LIMIT);
     let mapped = lamps.len();
-    let junctions = junctions(&ways);
+    let junctions = junctions(&ways.all);
     let isolated = |p: Vec2| {
-        let around: Vec<Vec2> = ways.iter().filter(|w| w.class >= Class::Living && beside(p, w, w.half + ISLAND)).filter_map(|w| {
-            let (d, foot) = gap(p, w);
+        let around: Vec<Vec2> = ways.about(p).filter(|w| w.class >= Class::Living && beside(p, w, w.half + ISLAND)).filter_map(|w| {
+            let (d, foot) = gap(p, w.a, w.b);
             (d < w.half + ISLAND).then(|| (foot - p).normalize_or_zero())
         }).collect();
         around.iter().any(|a| around.iter().any(|b| a.dot(*b) < -0.5))
@@ -263,7 +308,7 @@ pub fn plan(tiles: &[(Place, &Details)], route: &[Vec2], left_hand: bool, cleara
                 || lamps[..mapped].iter().any(|l| at.distance(l.at.into()) < MAPPED)
                 || lamps[mapped..].iter().any(|l| at.distance(l.at.into()) < APART)
                 || junctions.values().any(|j| at.distance(*j) < JUNCTION)
-                || !built_up(at, block.class, &ways) { continue; }
+                || !built_up(at, block.class, &ways.all) { continue; }
             // The road can be wider than mapped: step back until clear of it.
             let clear = (0..5).find_map(|k| settle(at - toward * k as f32, BEHIND - 0.3));
             if let Some(at) = clear.filter(|q| q.distance(at) < 5. && !isolated(*q)) {
@@ -288,7 +333,7 @@ fn lined(class: Class) -> bool {
 /// Through roads are lit where homes are near.
 fn built_up(at: Vec2, class: Class, ways: &[Way]) -> bool {
     matches!(class, Class::Living | Class::Residential)
-        || ways.iter().any(|w| matches!(w.class, Class::Living | Class::Residential) && beside(at, w, 61.) && gap(at, w).0 < 60.)
+        || ways.iter().any(|w| matches!(w.class, Class::Living | Class::Residential) && beside(at, w, 61.) && gap(at, w.a, w.b).0 < 60.)
 }
 
 /// Mast positions beside one block, with the direction back to it. Small
@@ -364,7 +409,8 @@ pub fn bake(lamps: &[Lamp], out: &mut Vec<[u8; 4]>) {
                 // Street optics spread along the kerb.
                 let (across, along) = (d.dot(toward), d.perp_dot(toward));
                 let q = (across * across * 1.5 + along * along * 0.8).sqrt();
-                let edge = (1. - (q / reach).powi(2)).max(0.);
+                let edge = 1. - (q / reach).powi(2);
+                if edge <= 0. { continue; }
                 let light = lamp.power * edge * edge / (1. + (q / h).powi(2));
                 let slope = d / (d.length_squared() + h * h * 0.35).sqrt();
                 let s = &mut sum[y * SIZE + x];
@@ -374,10 +420,11 @@ pub fn bake(lamps: &[Lamp], out: &mut Vec<[u8; 4]>) {
             }
         }
     }
-    let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+    let byte = |v: f32| rounded_byte(v.clamp(0., 1.) * 255.);
     out.clear();
     out.extend(sum.iter().map(|&[light, amber, x, y]| {
-        let n = light.max(1e-4);
+        if light == 0. { return [0, 0, 128, 128]; }
+        let n = if light > 1e-4 { light } else { 1e-4 };
         [byte(light), byte(amber / n), byte(x / n * 0.5 + 0.5), byte(y / n * 0.5 + 0.5)]
     }));
 }
@@ -386,6 +433,20 @@ pub fn bake(lamps: &[Lamp], out: &mut Vec<[u8; 4]>) {
 mod tests {
     use super::*;
     use crate::scenery::details::Road;
+
+    #[test]
+    fn a_place_knows_every_way_near_it() {
+        let ways: Vec<Way> = (0..400).map(|i| {
+            let a = Vec2::new((i * 37 % 600) as f32 - 300., (i * 91 % 600) as f32 - 300.);
+            Way::new(a, a + Vec2::new((i % 9) as f32 * 11. - 40., (i % 7) as f32 * 13. - 40.), 1. + (i % 5) as f32, Class::Service)
+        }).collect();
+        let ways = Ways::new(ways);
+        for p in (0..500).map(|i| Vec2::new((i * 53 % 520) as f32 - 260., (i * 29 % 520) as f32 - 260.)) {
+            let near = |w: &&Way| beside(p, w, w.half + Ways::ABOUT);
+            let ends = |w: &Way| [w.a, w.b].map(|p| p.to_array().map(f32::to_bits));
+            assert!(ways.all.iter().filter(near).map(ends).eq(ways.about(p).filter(near).map(ends)), "{p}");
+        }
+    }
 
     const HERE: Place = Place { x: Vec2::X, y: Vec2::Y, origin: Vec2::ZERO };
 

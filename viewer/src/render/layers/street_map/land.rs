@@ -1,6 +1,7 @@
 //! Scan convert ground cover on the land grid: open meadow, then paved
 //! lots around buildings, then the mapped classes, all in linear RGB. Alpha
 //! holds how built up the neighbourhood is. `kinds` weighs the materials.
+use super::super::rounded_byte;
 use super::raster::{self, Segment};
 use super::walks::Piece;
 use super::{Class, Grid, Vec2, MAX_WORK, RIM};
@@ -71,7 +72,7 @@ fn scanline(y: f32) -> usize {
 // each change between two adjacent columns according to its position.
 fn edge(delta: &mut [i16], x: f32, weight: i16) {
     let i = x as usize;
-    let tail = (x.fract() * f32::from(weight)).round() as i16;
+    let tail = weight.signum() * i16::from(rounded_byte(x.fract() * f32::from(weight.abs())));
     delta[i] += weight - tail;
     delta[i + 1] += tail;
 }
@@ -82,25 +83,37 @@ fn blend(dst: &mut [u8], src: &[u8], alpha: u16) {
     }
 }
 
-/// Mean over `2 * reach + 1` cells along rows, then transposed: twice
-/// blurs both axes and restores the layout.
+/// Mean over `2 * reach + 1` cells along the rows, then along the columns.
 fn box_blur(field: &mut Vec<u8>, size: usize, reach: usize) {
     let side = 2 * reach + 1;
-    // As exact as a division for less than 64 cells, and far cheaper.
-    debug_assert!(side < 64);
-    let share = (1 << 20) / side as u32 + 1;
-    let mut out = vec![0; size * size];
+    // As exact as a division for up to 16 cells, and in 16 bits.
+    debug_assert!(side <= 16);
+    let share = (1 << 16) / side as u32 + 1;
+    let mean = |sum: u16| ((u32::from(sum) * share) >> 16) as u8;
     // A row with its ends drawn out.
-    let mut line = vec![0; size + 2 * reach + 1];
-    for (y, row) in field.chunks_exact(size).enumerate() {
+    let mut line = vec![0; size + 2 * reach];
+    let mut sums = vec![0u16; size];
+    for row in field.chunks_exact_mut(size) {
         line[..reach].fill(row[0]);
         line[reach..reach + size].copy_from_slice(row);
         line[reach + size..].fill(row[size - 1]);
-        let mut sum: u32 = line[..side].iter().map(|&v| u32::from(v)).sum();
-        for (out, (&last, &next)) in out[y..].iter_mut().step_by(size).zip(line.iter().zip(&line[side..])) {
-            *out = ((sum * share) >> 20) as u8;
-            sum = sum + u32::from(next) - u32::from(last);
+        sums.fill(0);
+        for k in 0..side {
+            for (sum, &v) in sums.iter_mut().zip(&line[k..]) { *sum += u16::from(v); }
         }
+        for (v, &sum) in row.iter_mut().zip(&sums) { *v = mean(sum); }
+    }
+    let last = field.len() / size - 1;
+    let row = |y: usize| y.min(last) * size..(y.min(last) + 1) * size;
+    let mut out = vec![0; field.len()];
+    sums.fill(0);
+    for k in 0..side {
+        for (sum, &v) in sums.iter_mut().zip(&field[row(k.saturating_sub(reach))]) { *sum += u16::from(v); }
+    }
+    for (y, out) in out.chunks_exact_mut(size).enumerate() {
+        for (v, &sum) in out.iter_mut().zip(&sums) { *v = mean(sum); }
+        let (gone, next) = (&field[row(y.saturating_sub(reach))], &field[row(y + reach + 1)]);
+        for ((sum, &gone), &next) in sums.iter_mut().zip(gone).zip(next) { *sum = *sum + u16::from(next) - u16::from(gone); }
     }
     *field = out;
 }
@@ -147,23 +160,47 @@ fn on_grid(areas: &Areas, patch: &Patch, project: impl Fn(Vec2) -> Vec2) -> bool
     low.cmplt(Vec2::splat(SIZE as f32 + 1.)).all() && high.cmpgt(Vec2::splat(-1.)).all()
 }
 
+/// The block before the middle of a cell, and how far it is from there to the
+/// next.
+fn between(cell: usize) -> (usize, f32) {
+    let p = ((cell as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0., BLOCKS as f32 - 1.001);
+    (p as usize, p.fract())
+}
+
+/// A row of blocks at the cells between their middles.
+fn fine(blocks: &[f32; BLOCKS]) -> [f32; SIZE] {
+    let share: [f32; BLOCK] = std::array::from_fn(|k| (k as f32 + 0.5) / BLOCK as f32);
+    let mut out = [0f32; SIZE];
+    for (cells, pair) in out[BLOCK / 2..].as_chunks_mut::<BLOCK>().0.iter_mut().zip(blocks.windows(2)) {
+        for (out, u) in cells.iter_mut().zip(share) { *out = pair[0] * (1. - u) + pair[1] * u; }
+    }
+    for x in (0..BLOCK / 2).chain(SIZE - BLOCK / 2..SIZE) {
+        let (i, u) = between(x);
+        out[x] = blocks[i] * (1. - u) + blocks[i + 1] * u;
+    }
+    out
+}
+
 /// How built up a block is, from its softened share of roofs and its zone.
 fn level(dense: f32, zone: f32) -> f32 {
     ease(0.03, 0.2, dense + 0.3 * zone)
 }
 
 fn means(fine: &[u8]) -> Vec<u8> {
-    let mut sums = vec![0u32; BLOCKS * BLOCKS];
-    for (i, &v) in fine.iter().enumerate() {
-        sums[i / SIZE / BLOCK * BLOCKS + i % SIZE / BLOCK] += u32::from(v);
-    }
-    sums.into_iter().map(|s| (s / (BLOCK * BLOCK) as u32) as u8).collect()
+    fine.chunks_exact(SIZE * BLOCK).flat_map(|rows| {
+        let mut sums = [0u32; BLOCKS];
+        for row in rows.chunks_exact(SIZE) {
+            for (sum, cells) in sums.iter_mut().zip(row.as_chunks::<BLOCK>().0) {
+                *sum += cells.iter().map(|&v| u32::from(v)).sum::<u32>();
+            }
+        }
+        sums.map(|s| (s / (BLOCK * BLOCK) as u32) as u8)
+    }).collect()
 }
 
 /// Block means softened over about 30 m.
-fn neighbourhood(grid: Grid, fine: &[u8]) -> Vec<u8> {
-    let mut mean = means(fine);
-    for _ in 0..4 {
+fn neighbourhood(grid: Grid, mut mean: Vec<u8>) -> Vec<u8> {
+    for _ in 0..2 {
         box_blur(&mut mean, BLOCKS, grid.in_blocks(11.));
     }
     mean
@@ -194,9 +231,9 @@ impl Land {
                 if !probe.cmpge(Vec2::ZERO).all() || !probe.cmplt(Vec2::splat(SIZE as f32)).all() { continue; }
                 if roads[probe.y as usize * SIZE + probe.x as usize] >= 128 { continue; }
                 let apron = Segment { a, b: a + dir * s.half, ends: [false; 2], ..*s };
-                raster::visit(grid, &apron, work, |i, near| {
+                raster::visit(grid, &apron, 0..SIZE, work, |_| true, |i, past, _| {
                     let town = ease(0.32, 0.52, f32::from(self.cover[i][3]) / 255.);
-                    let weight = town * (1. - ease(2.1, 4., near.d));
+                    let weight = town * (1. - ease(2.1, 4., past));
                     if weight > 0. {
                         let alpha = (weight * 256.) as u16;
                         blend(&mut self.cover[i][..3], &style(Surface::Asphalt).0, alpha);
@@ -213,9 +250,9 @@ impl Land {
     /// forecourts need stays.
     pub(super) fn open_highways(&mut self, grid: Grid, highways: &[Segment], roads: &[u8], work: &mut usize) {
         for s in highways {
-            raster::visit(grid, s, work, |i, near| {
+            raster::visit(grid, s, 0..SIZE, work, |_| true, |i, past, _| {
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
-                if near.d <= nearest + 0.5 || nearest > RIM - 0.1 {
+                if past <= nearest + 0.5 || nearest > RIM - 0.1 {
                     self.cover[i][3] = self.cover[i][3].min(1);
                 }
             });
@@ -234,6 +271,8 @@ pub(super) struct Painter {
     /// its forecourt (ground.wgsl).
     least: Vec<u8>,
     rows: Vec<Vec<f32>>,
+    /// How coverage changes along a row, all 0 in between.
+    delta: Vec<i16>,
     crossings: usize,
     work: usize,
 }
@@ -251,7 +290,7 @@ impl Painter {
         }
         Self {
             grid, land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
-            rows: vec![vec![]; ROWS], crossings: MAX_CROSSINGS, work: MAX_WORK,
+            rows: vec![vec![]; ROWS], delta: vec![0; SIZE + 2], crossings: MAX_CROSSINGS, work: MAX_WORK,
         }
     }
 
@@ -268,23 +307,27 @@ impl Painter {
     /// still has meadow. Explicit ground cover wins in the next pass.
     pub fn aisles(&mut self, segments: &[Segment], roads: &[u8], work: &mut usize) {
         let commercial = (Surface::Commercial.zone().unwrap() * 255.) as u8;
+        let (zones, kinds) = (&self.zones, Cell::from_mut(&mut self.land.kinds[..]).as_slice_of_cells());
+        // Nothing else changes.
+        let open = |i: usize| zones[i] >= commercial || kinds[i].get()[1] > 0;
         for s in segments.iter().filter(|s| s.class == Class::Service && !s.structure) {
-            raster::visit(self.grid, s, work, |i, near| {
+            raster::visit(self.grid, s, 0..SIZE, work, open, |i, past, _| {
                 let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
-                if nearest < RIM && near.d > nearest + 0.5 { return; }
-                let kind = &mut self.land.kinds[i];
-                if self.zones[i] >= commercial {
+                if nearest < RIM && past > nearest + 0.5 { return; }
+                let mut kind = kinds[i].get();
+                if zones[i] >= commercial {
                     // Allow one car length for perpendicular bays. The
                     // distance grid saturates at RIM, before the bay ends.
-                    let alpha = ((1. - ease(5., 7., near.d)) * 256.) as u16;
+                    let alpha = ((1. - ease(5., 7., past)) * 256.) as u16;
                     blend(&mut self.land.cover[i][..3], &LOT, alpha);
-                    blend(kind, &TAR, alpha);
+                    blend(&mut kind, &TAR, alpha);
                 } else {
                     // Preserve the lot colour and any grass at its edge.
-                    let [_, paving, asphalt, _] = kind;
+                    let [_, paving, asphalt, _] = &mut kind;
                     *asphalt = asphalt.saturating_add(*paving);
                     *paving = 0;
                 }
+                kinds[i].set(kind);
             });
         }
     }
@@ -304,16 +347,14 @@ impl Painter {
             let open = |i: usize| roads[i] < inside && if laid { levels[i].get()[3] < 255 } else { levels[i].get()[3] > BARE };
             for Piece { road, sides } in pieces.iter().filter(|p| p.sides.iter().any(|s| if laid { s.width != [0.; 2] } else { s.never })) {
                 let along = road.b - road.a;
-                let long = along.length_squared().max(1e-6);
-                raster::visit_rows(grid, road, rows.clone(), work, open, |i, near| {
-                    let p = Vec2::new((i % SIZE) as f32 + 0.5, (i / SIZE) as f32 + 0.5) * grid.step - grid.span() * 0.5 - road.a;
-                    let t = p.dot(along) / long;
+                raster::visit(grid, road, rows.clone(), work, open, |i, past, t| {
                     // Wide streets go on well past the mapped edge. In a corner
                     // the rounded kerb is nearer than either street's own.
                     // Past the end of a piece the next one tells.
                     let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
                     let corner = if (0. ..=1.).contains(&t) { raster::ROUNDED } else { 0. };
-                    if near.d > nearest + corner + 0.1 && nearest < RIM - 0.1 { return; }
+                    if past > nearest + corner + 0.1 && nearest < RIM - 0.1 { return; }
+                    let p = raster::middle(grid, i % SIZE, i / SIZE) - road.a;
                     let side = &sides[usize::from(along.perp_dot(p) < 0.)];
                     if !laid {
                         if side.never { tell(i, BARE); }
@@ -363,8 +404,8 @@ impl Painter {
 
     pub fn survey(&mut self) {
         (self.crossings, self.work) = (MAX_CROSSINGS, MAX_WORK);
-        self.blocks = [&self.roofs, &self.zones].map(|field| neighbourhood(self.grid, field));
         self.least = means(&self.roofs);
+        self.blocks = [self.least.clone(), means(&self.zones)].map(|mean| neighbourhood(self.grid, mean));
         spread(&mut self.least, self.grid.in_blocks(HOME));
     }
 
@@ -373,18 +414,25 @@ impl Painter {
     /// takes another time.
     pub fn soften(&mut self, times: usize) -> bool {
         let reach = (1.5 / self.grid.step).round().max(1.) as usize;
-        for _ in 0..2 { box_blur(&mut self.roofs, SIZE, reach); }
+        box_blur(&mut self.roofs, SIZE, reach);
         self.grid.step < 1. && times == 0
     }
 
+    /// The cover is still open country: call it before any is painted.
     pub fn shade(&mut self, rows: Range<usize>) {
-        let axis = |v: usize| {
-            let p = ((v as f32 + 0.5) / BLOCK as f32 - 0.5).clamp(0., BLOCKS as f32 - 1.001);
-            (p as usize, p.fract())
-        };
-        let columns: Vec<_> = (0..SIZE).map(axis).collect();
+        // Meadow with a share of lot, and how dark it is by the roofs near it.
+        let lots: [([u8; 3], Kind); 257] = std::array::from_fn(|alpha| {
+            let (mut colour, mut kind) = (MEADOW, GREEN);
+            blend(&mut colour, &LOT, alpha as u16);
+            blend(&mut kind, &PAVED, alpha as u16);
+            (colour, kind)
+        });
+        let shades: [f32; 256] = std::array::from_fn(|near| {
+            let near = near as f32 / 255.;
+            1. - 0.24 * ease(0.05, 0.6, near) - 0.26 * ease(0.34, 0.55, near)
+        });
         for y in rows {
-            let (j, v) = axis(y);
+            let (j, v) = between(y);
             let [dense, zone] = [0, 1].map(|k| {
                 let row = |j: usize| &self.blocks[k][j * BLOCKS..(j + 1) * BLOCKS];
                 let mut line = [0f32; BLOCKS];
@@ -394,34 +442,27 @@ impl Painter {
                 line
             });
             let cells = y * SIZE..(y + 1) * SIZE;
-            let near = &self.roofs[cells.clone()];
+            let near = &self.roofs.as_chunks::<SIZE>().0[y];
             let least = &self.least[y / BLOCK * BLOCKS..][..BLOCKS];
             // Open country is already painted.
             if near.iter().chain(least).all(|&v| v == 0) && dense.iter().chain(&zone).all(|&v| v == 0.) { continue; }
-            let pixels = self.land.cover[cells.clone()].iter_mut().zip(&mut self.land.kinds[cells]);
-            for (x, (((cover, kinds), &near), &(i, u))) in pixels.zip(near).zip(&columns).enumerate() {
-                let [dense, zone] = [&dense, &zone].map(|line| line[i] * (1. - u) + line[i + 1] * u);
-                let near = f32::from(near) / 255.;
+            let [dense, zone] = [&dense, &zone].map(fine);
+            let (mut paved, mut town) = ([0f32; SIZE], [0f32; SIZE]);
+            for x in 0..SIZE {
                 // Gardens fill a suburb. Commercial blocks and old towns are
                 // paved from wall to wall.
                 // `max` is a call in WebAssembly.
-                let zoned = if zone > 0.45 { zone - 0.45 } else { 0. };
-                let lot = ease(0.33, 0.50, near + 1.35 * dense + 0.72 * zoned);
-                if lot >= 1. {
-                    cover[..3].copy_from_slice(&LOT);
-                    *kinds = PAVED;
-                } else if lot > 0. {
-                    let alpha = (lot * 256.) as u16;
-                    blend(&mut cover[..3], &LOT, alpha);
-                    blend(kinds, &PAVED, alpha);
-                }
-                if near > 0.05 {
-                    let shade = 1. - 0.24 * ease(0.05, 0.6, near) - 0.26 * ease(0.34, 0.55, near);
-                    for c in &mut cover[..3] {
-                        *c = (f32::from(*c) * shade) as u8;
-                    }
-                }
-                cover[3] = ((level(dense, zone) * 255.) as u8).max(least[x / BLOCK].min(1));
+                let zoned = if zone[x] > 0.45 { zone[x] - 0.45 } else { 0. };
+                let lot = f32::from(near[x]) / 255. + 1.35 * dense[x] + 0.72 * zoned;
+                paved[x] = ease(0.33, 0.50, lot) * 256.;
+                town[x] = level(dense[x], zone[x]) * 255.;
+            }
+            for (x, (cover, kinds)) in self.land.cover[cells.clone()].iter_mut().zip(&mut self.land.kinds[cells]).enumerate() {
+                let (colour, kind) = lots[paved[x] as usize];
+                let dark = shades[usize::from(near[x])];
+                let [r, g, b] = if dark < 1. { colour.map(|c| (f32::from(c) * dark) as u8) } else { colour };
+                *cover = [r, g, b, (town[x] as u8).max(least[x / BLOCK].min(1))];
+                *kinds = kind;
             }
         }
     }
@@ -435,8 +476,7 @@ impl Painter {
             let mut a = project(Vec2::from(last));
             for &point in points {
                 let b = project(Vec2::from(point));
-                let start = scanline(a.y.min(b.y));
-                let end = scanline(a.y.max(b.y));
+                let [start, end] = if a.y < b.y { [a.y, b.y] } else { [b.y, a.y] }.map(scanline);
                 if start < end {
                     if end - start > self.crossings {
                         self.crossings = 0;
@@ -461,40 +501,48 @@ impl Painter {
     }
 
     fn fill_row(&mut self, y: usize, brush: Brush) {
-        let mut delta = [0i16; SIZE + 2];
+        let delta = &mut self.delta;
         let (mut left, mut right) = (SIZE, 0);
         for row in &mut self.rows[y * SAMPLES..(y + 1) * SAMPLES] {
             // Even-odd fill across all rings preserves courtyards and islands.
-            row.sort_unstable_by(f32::total_cmp);
-            for span in row.chunks_exact(2) {
+            if row.len() > 1 { row.sort_unstable_by(f32::total_cmp); }
+            for span in row.as_chunks::<2>().0 {
                 if span[0] >= span[1] { continue; }
                 left = left.min(span[0] as usize);
                 right = right.max(span[1].ceil() as usize);
-                edge(&mut delta, span[0], UNIT);
-                edge(&mut delta, span[1], -UNIT);
+                edge(delta, span[0], UNIT);
+                edge(delta, span[1], -UNIT);
             }
             row.clear();
         }
         if left >= right { return; }
+        let steps = &mut delta[left..(right + 2).min(SIZE + 2)];
         let width = right - left;
-        if width > self.work {
-            self.work = 0;
-            return;
-        }
-        self.work -= width;
-        let mut alpha = 0i16;
-        for (i, step) in (y * SIZE + left..).zip(&delta[left..right]) {
-            alpha += step;
+        let enough = width <= self.work;
+        self.work = if enough { self.work - width } else { 0 };
+        let mut alpha = 0;
+        let mut from = 0;
+        while enough && from < width {
+            // Within a large area nothing changes for long.
+            alpha += steps[from];
+            let to = (from + 1..width).find(|&i| steps[i] != 0).unwrap_or(width);
+            let cells = y * SIZE + left + from..y * SIZE + left + to;
+            from = to;
             let alpha = alpha as u16;
             match brush {
-                Brush::Cover(colour, kind) => {
-                    blend(&mut self.land.cover[i][..3], &colour, alpha);
-                    blend(&mut self.land.kinds[i], &kind, alpha);
+                Brush::Cover(colour, kind) if alpha == 256 => {
+                    self.land.cover[cells.clone()].iter_mut().for_each(|c| c[..3].copy_from_slice(&colour));
+                    self.land.kinds[cells].fill(kind);
                 }
-                Brush::Zone(level) => blend(&mut self.zones[i..=i], &[level], alpha),
-                Brush::Roof => blend(&mut self.roofs[i..=i], &[255], alpha),
+                Brush::Cover(colour, kind) => {
+                    self.land.cover[cells.clone()].iter_mut().for_each(|c| blend(&mut c[..3], &colour, alpha));
+                    self.land.kinds[cells].iter_mut().for_each(|k| blend(k, &kind, alpha));
+                }
+                Brush::Zone(level) => self.zones[cells].iter_mut().for_each(|z| blend(std::slice::from_mut(z), &[level], alpha)),
+                Brush::Roof => self.roofs[cells].iter_mut().for_each(|r| blend(std::slice::from_mut(r), &[255], alpha)),
             }
         }
+        steps.fill(0);
     }
 }
 
@@ -698,25 +746,19 @@ mod tests {
     }
 
     #[test]
-    fn blur_keeps_an_even_field_and_its_layout() {
-        let mut even = vec![90; 32 * 32];
-        box_blur(&mut even, 32, 3);
-        assert!(even.iter().all(|&v| v == 90));
-        let mut line = vec![0; 32 * 32];
-        line[5 * 32..6 * 32].fill(200);
-        box_blur(&mut line, 32, 1);
-        box_blur(&mut line, 32, 1);
-        assert!(line[5 * 32 + 9] > 60 && line[9 * 32 + 5] == 0);
-        // The mean of a row, as an exact division rounds it.
+    fn blur_is_the_mean_along_the_rows_then_the_columns() {
+        // As an exact division rounds it.
         let rough: Vec<u8> = (0..32 * 32).map(|i| (i * i * 37 % 256) as u8).collect();
-        for reach in [1, 4, 9, 31] {
+        for reach in [1, 2, 4, 7] {
+            let mean = |field: &[u8], step: usize, x: usize, first: usize| {
+                let sum: usize = (0..2 * reach + 1).map(|k| usize::from(field[first + (x + k).saturating_sub(reach).min(31) * step])).sum();
+                (sum / (2 * reach + 1)) as u8
+            };
+            let rows: Vec<u8> = (0..32 * 32).map(|i| mean(&rough, 1, i % 32, i / 32 * 32)).collect();
+            let both: Vec<u8> = (0..32 * 32).map(|i| mean(&rows, 32, i / 32, i % 32)).collect();
             let mut soft = rough.clone();
             box_blur(&mut soft, 32, reach);
-            for (x, y) in [(0, 0), (7, 3), (31, 31), (12, 30)] {
-                let row = |k: isize| usize::from(rough[y * 32 + k.clamp(0, 31) as usize]);
-                let sum: usize = (0..2 * reach as isize + 1).map(|k| row(x as isize + k - reach as isize)).sum();
-                assert_eq!(usize::from(soft[x * 32 + y]), sum / (2 * reach + 1), "{reach} {x} {y}");
-            }
+            assert!(soft == both, "{reach}");
         }
     }
 }

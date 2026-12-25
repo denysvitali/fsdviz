@@ -333,11 +333,32 @@ impl Plan {
     /// Distance from `p` to the part's footprint, 0 inside it.
     pub fn distance(&self, id: u32, p: [f32; 2]) -> f32 {
         if self.inside(id, p) { return 0.0; }
-        let edges = |r: &Range<usize>| {
-            let ring = &self.points[r.clone()];
-            ring.iter().enumerate().map(|(i, &a)| segment_distance(p, a, ring[(i + 1) % ring.len()])).fold(f32::INFINITY, f32::min)
-        };
-        self.rings[self.parts[id as usize].rings.clone()].iter().map(edges).fold(f32::INFINITY, f32::min)
+        let mut least = f32::INFINITY;
+        for ring in &self.rings[self.parts[id as usize].rings.clone()] {
+            let ring = &self.points[ring.clone()];
+            let Some(mut a) = ring.last() else { continue };
+            for b in ring {
+                let d = segment_distance_squared(p, *a, *b);
+                if d < least { least = d; }
+                a = b;
+            }
+        }
+        least.sqrt()
+    }
+
+    /// Distance from `p` to the nearest footprint, `reach` at most.
+    pub fn clearance(&self, p: [f32; 2], reach: f32) -> f32 {
+        let mut least = reach;
+        self.near(p, reach, |id| {
+            let part = &self.parts[id as usize];
+            let [x, y] = [0, 1].map(|k| p[k] - p[k].clamp(part.min[k], part.max[k]));
+            // Few are nearer than the nearest so far.
+            if x * x + y * y < least * least {
+                let d = self.distance(id, p);
+                if d < least { least = d; }
+            }
+        });
+        least
     }
 
     /// Inside the part's outline and outside every hole.
@@ -371,10 +392,15 @@ pub(super) fn winds(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
 }
 
 fn segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    segment_distance_squared(p, a, b).sqrt()
+}
+
+fn segment_distance_squared(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = dx * dx + dy * dy;
     let t = if len > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len).clamp(0.0, 1.0) } else { 0.0 };
-    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+    let (x, y) = (p[0] - a[0] - t * dx, p[1] - a[1] - t * dy);
+    x * x + y * y
 }
 
 /// One mesh vertex: (east, north, up) metres, wall dimensions in cm,
