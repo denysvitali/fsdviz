@@ -209,6 +209,7 @@ impl StreetMap {
                 }));
             }
             found.coarse += usize::from(t.coarse && found.roads.len() > before);
+            found.refuges.extend(t.network.refuges.iter().map(|l| l.map(place)).filter(|l| l[0].length() < REACH));
             found.islands.extend(t.network.rings.iter().map(|r| (place(r.centre), r.radius - r.half)).filter(|(p, r)| *r >= 1. && p.length() < REACH + r));
         }
         Some(found)

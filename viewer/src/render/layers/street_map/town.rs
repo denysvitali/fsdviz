@@ -533,7 +533,7 @@ mod tests {
     }
 
     fn crossings(at: &[[f32; 2]]) -> Details {
-        Details { crossings: at.iter().map(|&at| Crossing { at: units(at), zebra: true, yellow: true, signals: false }).collect(), ..Default::default() }
+        Details { crossings: at.iter().map(|&at| Crossing { at: units(at), zebra: true, yellow: true, signals: false, island: false }).collect(), ..Default::default() }
     }
 
     /// Left and right of each road's middle, heading east.

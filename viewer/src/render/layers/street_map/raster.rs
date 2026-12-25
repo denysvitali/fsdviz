@@ -2,6 +2,7 @@
 //! at an angle. Two passes: the nearest road of each cell first, then the
 //! fillets of every other road against it, so drawing order is irrelevant.
 use super::super::rounded_byte;
+pub use super::strokes::REFUGE;
 use super::{Grid, RIM, SIZE};
 use crate::scenery::details::Class;
 use glam::Vec2;
@@ -328,6 +329,24 @@ pub fn filter_gaps(pixels: &mut [u8], whole: bool) {
             last[x] = std::mem::replace(&mut row[x], value);
         }
     }
+}
+
+/// Takes a traffic island out of the road.
+pub fn refuge(grid: Grid, out: &mut [u8], line: [Vec2; 2]) {
+    let cell = |m: f32| grid.cell(m).clamp(0., SIZE as f32) as usize;
+    let (lo, hi) = (line[0].min(line[1]) - RIM - REFUGE, line[0].max(line[1]) + RIM + REFUGE);
+    for y in cell(lo.y)..cell(hi.y) {
+        for x in cell(lo.x)..cell(hi.x) {
+            let p = Vec2::new(grid.metres(x as f32 + 0.5), grid.metres(y as f32 + 0.5));
+            let level = (127.5 * (1. - (REFUGE - from_line(p, line)) / RIM)).clamp(0., 255.) as u8;
+            out[y * SIZE + x] = out[y * SIZE + x].min(level);
+        }
+    }
+}
+
+pub fn from_line(p: Vec2, [a, b]: [Vec2; 2]) -> f32 {
+    let ab = b - a;
+    p.distance(a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.))
 }
 
 /// A disc rising to 255 within a metre across its rim, so a kerb line the

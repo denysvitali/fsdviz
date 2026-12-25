@@ -211,11 +211,22 @@ struct Painter<'a> {
     index: Index<'a>,
     out: Vec<Stroke>,
     zebras: Vec<Zebra>,
+    refuges: Vec<Refuge>,
 }
 
-/// The paint of a tile, and where its zebras are.
-pub(super) fn paint(input: &Input) -> (Vec<Stroke>, Vec<Zebra>) {
-    let mut p = Painter { index: Index::new(input.ways), input, out: vec![], zebras: vec![] };
+/// Half of a traffic island at a crossing: a line that it lies around.
+pub type Refuge = [Vec2; 2];
+/// Half its width, and where the line runs from and to beside the crossing.
+pub const REFUGE: f32 = 0.9;
+const FROM: [f32; 2] = [2.6, 4.6];
+/// Two lanes and an island need a road so wide to either side, metres.
+const ROOM: f32 = 3.;
+/// Lines stop this far from a crossing, and from one with an island. Metres.
+const STOP: [f32; 2] = [3.4, 7.];
+
+/// The paint of a tile, and where its zebras and refuges are.
+pub(super) fn paint(input: &Input) -> (Vec<Stroke>, Vec<Zebra>, Vec<Refuge>) {
+    let mut p = Painter { index: Index::new(input.ways), input, out: vec![], zebras: vec![], refuges: vec![] };
     // Few and telling first, in case the budget runs out.
     let gaps = p.crossings();
     p.yields();
@@ -224,7 +235,7 @@ pub(super) fn paint(input: &Input) -> (Vec<Stroke>, Vec<Zebra>) {
         p.lines(w, gaps);
     }
     p.rails();
-    (p.out, p.zebras)
+    (p.out, p.zebras, p.refuges)
 }
 
 /// Lines that suit a way: offsets are to the left of its direction.
@@ -282,7 +293,7 @@ impl Painter<'_> {
         });
     }
 
-    fn lines(&mut self, w: usize, gaps: &[f32]) {
+    fn lines(&mut self, w: usize, gaps: &[[f32; 2]]) {
         let ways = self.input.ways;
         let way = &ways[w];
         let layout = layout(way, self.input.style);
@@ -300,7 +311,7 @@ impl Painter<'_> {
                     let (p, side) = track.frame(s);
                     let p = p + side * line.offset;
                     let ignore = |v: usize| v == w || next.contains(&Some(v)) || (line.major && ways[v].class <= Class::Living && way.class > Class::Living);
-                    !gaps.iter().any(|g| (g - s).abs() < 3.4) && !self.index.covered(p, 0.9, ignore)
+                    !gaps.iter().any(|[g, stop]| (g - s).abs() < *stop) && !self.index.covered(p, 0.9, ignore)
                 };
                 match (open, from) {
                     (true, None) => from = Some(s),
@@ -379,20 +390,23 @@ impl Painter<'_> {
 
     /// Zebras and the stop lines of signals. Returns where along each way
     /// lines make room.
-    fn crossings(&mut self) -> Vec<Vec<f32>> {
+    fn crossings(&mut self) -> Vec<Vec<[f32; 2]>> {
         let mut gaps = vec![vec![]; self.input.ways.len()];
-        for c in self.input.crossings.iter().filter(|c| c.zebra || c.signals) {
+        for c in self.input.crossings.iter().filter(|c| c.zebra || c.signals || c.island) {
             let at = Vec2::from(c.at);
             let Some((w, i, along, _)) = self.index.near(at).filter(|n| n.3 < 2.5).min_by(|a, b| a.3.total_cmp(&b.3)) else { continue };
             let way = &self.input.ways[w];
             let track = Track::new(&way.line);
             let s = track.at[i] + along;
-            if way.ring.is_some() || gaps[w].iter().any(|g: &f32| (g - s).abs() < 4.) {
+            if way.ring.is_some() || gaps[w].iter().any(|g: &[f32; 2]| (g[0] - s).abs() < 4.) {
                 continue;
             }
-            gaps[w].push(s);
             let (p, side) = track.frame(s);
             let dir = -side.perp();
+            let island = c.island && !way.oneway && !way.link && !way.structure && way.half >= ROOM;
+            if island { self.refuges.extend([dir, -dir].map(|d| FROM.map(|at| p + d * at))); }
+            if !(island || c.zebra || c.signals) { continue; }
+            gaps[w].push([s, STOP[usize::from(island)]]);
             if c.zebra {
                 self.zebras.push(Zebra { at: p.as_dvec2().into(), along: dir.as_dvec2().into(), half: way.half.into() });
                 let bars = ((2. * way.half - 0.5) / 1.) as i32;
@@ -617,7 +631,7 @@ mod tests {
     #[test]
     fn zebras_span_the_road_and_push_lines_aside() {
         let roads = [road(Class::Tertiary, false, &[[-80., 0.], [80., 0.]])];
-        let crossing = Crossing { at: [20.2, 0.3], zebra: true, yellow: true, signals: true };
+        let crossing = Crossing { at: [20.2, 0.3], zebra: true, yellow: true, signals: true, island: false };
         let n = build(&roads, &[crossing, Crossing { at: [21., 0.], ..crossing }, Crossing { at: [0., 30.], ..crossing }]);
         let bars: Vec<_> = n.strokes.iter().filter(|s| s.ink == Ink::YELLOW).collect();
         assert_eq!(bars.len(), 6);
@@ -629,5 +643,12 @@ mod tests {
         assert!(stops.iter().any(|s| mid(s).x < 18. && mid(s).y < 0.) && stops.iter().any(|s| mid(s).x > 22. && mid(s).y > 0.));
         let dashes = n.strokes.iter().filter(|s| s.dash[1] > 0.);
         assert!(dashes.flat_map(|s| s.ends).all(|p| (p.x - 20.2).abs() > 2.5));
+        // A refuge on either side of it, in the middle of the road, and the
+        // line in the middle stops before that.
+        assert!(n.refuges.is_empty());
+        let n = build(&roads, &[Crossing { island: true, ..crossing }]);
+        assert_eq!(n.refuges.len(), 2);
+        assert!(n.refuges.iter().flatten().all(|p| p.y.abs() < 0.1 && (2.5..4.7).contains(&(p.x - 20.2).abs())));
+        assert!(n.strokes.iter().filter(|s| s.dash[1] > 0.).flat_map(|s| s.ends).all(|p| (p.x - 20.2).abs() > 4.6 + REFUGE));
     }
 }

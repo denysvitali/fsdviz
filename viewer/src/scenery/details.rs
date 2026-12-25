@@ -25,6 +25,8 @@ pub struct Crossing {
     /// Swiss zebras are yellow.
     pub yellow: bool,
     pub signals: bool,
+    /// With a refuge in the middle of the road.
+    pub island: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

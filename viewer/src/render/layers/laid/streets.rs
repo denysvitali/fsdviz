@@ -23,6 +23,8 @@ const FAR: f32 = 12.;
 pub struct Mapped {
     pub roads: Vec<Segment>,
     pub islands: Vec<(Vec2, f32)>,
+    /// Traffic islands at crossings.
+    pub refuges: Vec<[Vec2; 2]>,
     /// How many of its tiles still lack street details.
     pub coarse: usize,
 }
@@ -41,6 +43,8 @@ pub(super) struct Streets {
     about: [f64; 2],
     roads: Vec<Street>,
     islands: Vec<(Vec2, f32)>,
+    /// In the pose plane.
+    pub refuges: Vec<[[f64; 2]; 2]>,
     /// Metres of our own road left and right of the path, 0 off the map.
     pub width: Widths,
     /// [`Mapped::coarse`].
@@ -94,13 +98,14 @@ impl Streets {
             let bounds = [segment.a.min(segment.b) - reach, segment.a.max(segment.b) + reach];
             Street { segment, bounds, own }
         }).collect();
-        Self { about, roads, islands: mapped.islands.into_iter().map(|(p, r)| (plane(p), r)).collect(), width, coarse: mapped.coarse }
+        let refuges = mapped.refuges.iter().map(|l| l.map(|p| to_plane(middle, p.to_array().map(f64::from)))).collect();
+        Self { about, refuges, roads, islands: mapped.islands.into_iter().map(|(p, r)| (plane(p), r)).collect(), width, coarse: mapped.coarse }
     }
 
     /// Whether another look at the map tells the same but for centimetres.
     pub fn agrees(&self, other: &Self) -> bool {
         let same = |a: Vec2, b: Vec2| a.distance_squared(b) < 0.1 * 0.1;
-        self.roads.len() == other.roads.len() && self.islands.len() == other.islands.len()
+        self.roads.len() == other.roads.len() && self.islands.len() == other.islands.len() && self.refuges.len() == other.refuges.len()
             && self.roads.iter().zip(&other.roads).all(|(a, b)| {
                 let (a, b) = (&a.segment, &b.segment);
                 same(a.a, b.a) && same(a.b, b.b) && (a.half - b.half).abs() < 0.05

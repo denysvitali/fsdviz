@@ -11,7 +11,7 @@ use crate::analysis::barriers::outline::Lip;
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::world::DRIVEN_HALF_WIDTH;
 use crate::render::layers::barriers::verge::footing;
-use crate::render::layers::street_map::raster::Near;
+use crate::render::layers::street_map::raster::{Near, REFUGE};
 use std::f64::consts::FRAC_PI_2;
 
 /// Texels to a side and per metre. Its half reaches past the haze.
@@ -460,6 +460,7 @@ impl Course {
         }
 
         let mut taken = vec![0_u8; patch.pixels.len()];
+        let mut painted = vec![];
         // Paint and forecourts reach over the seams.
         for other in (band.index - 2..=band.index + 2).filter_map(|k| laid.band(k)) {
             for s in other.beside.own() {
@@ -480,6 +481,7 @@ impl Course {
                     pixel[3] = pixel[3].max(court.level([p[0], -p[1]]));
                 }
             }
+            painted.extend(lines.strokes.iter().filter(|l| l.alpha[0].max(l.alpha[1]) >= 0.5).map(|l| [l.a, l.b].map(|p| to_plane(&other.origin, p))));
             let mut last: Option<[[f64; 2]; 2]> = None;
             for line in lines.strokes.iter().filter(|l| l.alpha[0].max(l.alpha[1]) >= 0.5) {
                 let dash = [line.a, line.b].map(place);
@@ -495,6 +497,21 @@ impl Course {
                 let beside = |k: usize| lines.stripes.get(k).is_some_and(|other| other.covers(bar));
                 let inner = beside(i.wrapping_sub(1)) && beside(i + 1);
                 patch.protect(a, b, if inner { 1. } else { 0.7 });
+            }
+        }
+
+        // A mapped traffic island, unless the car's paint or path says that
+        // there is none.
+        for island in band.streets.iter().flat_map(|s| &s.refuges).filter_map(|l| fitted(l, &band.track, &painted)) {
+            let [a, b] = island.map(south);
+            let middle = [(a[0] + b[0]) / 2., (a[1] + b[1]) / 2.];
+            let reach = f64::from(REFUGE) + PAVED + (b[0] - a[0]).hypot(b[1] - a[1]) / 2.;
+            for (i, p) in patch.around(middle, [reach; 2]) {
+                let past = f64::from(REFUGE) - apart(p, [a, b]);
+                let [edge, lining, own_edge, _] = &mut patch.pixels[i];
+                (*edge, *own_edge) = ((*edge).min(level(past)), (*own_edge).min(own(past)));
+                // Paved, behind a raised kerb.
+                if past > -0.75 { *lining = 255; }
             }
         }
 
@@ -546,6 +563,34 @@ impl Course {
         let r = relative(Some(pose), Some(&PLANE));
         [r.c, r.s, r.dx.rem_euclid(SPAN), r.dz.rem_euclid(SPAN)].map(|v| v as f32)
     }
+}
+
+/// Metres from a point to a line.
+fn apart(p: [f64; 2], [a, b]: [[f64; 2]; 2]) -> f64 {
+    let (d, q) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+    let t = ((q[0] * d[0] + q[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-9)).clamp(0., 1.);
+    (q[0] - t * d[0]).hypot(q[1] - t * d[1])
+}
+
+/// A mapped traffic island where there is room for it. The map can lie off by
+/// half a metre and more: it may move that far away from the car.
+fn fitted(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> Option<[[f64; 2]; 2]> {
+    let place = track.locate(island[0]);
+    let [e, n] = place.unit();
+    let away = [n, -e].map(|v| if place.right { v } else { -v });
+    (0..=4).map(|k| 0.3 * f64::from(k)).map(|by| island.map(|p| [p[0] + away[0] * by, p[1] + away[1] * by])).find(|l| clear(l, track, painted))
+}
+
+/// Whether a traffic island leaves room for the car, and no line runs over it.
+fn clear(island: &[[f64; 2]; 2], track: &Track, painted: &[[[f64; 2]; 2]]) -> bool {
+    /// Half the car, its mirrors and a little more, metres.
+    const CAR: f64 = 1.2;
+    /// A line right along its kerb is what one expects.
+    const INTO: f64 = 0.35;
+    let half = f64::from(REFUGE);
+    let ends = [island[0], [(island[0][0] + island[1][0]) / 2., (island[0][1] + island[1][1]) / 2.], island[1]];
+    ends.iter().all(|&p| track.locate(p).off > half + CAR)
+        && !painted.iter().any(|line| ends.iter().any(|&p| apart(p, *line) < half - INTO))
 }
 
 /// The ground a stretch of the path can own, x east and y south.
@@ -659,4 +704,20 @@ fn the_kerb_beside_a_line_is_straight_at_any_angle() {
             }
         }
     }
+}
+
+#[test]
+fn a_mapped_traffic_island_gives_way_to_the_path_and_the_paint() {
+    let north = |e: f64| (-20..20).map(move |n| ([e, f64::from(n)], f64::from(n))).collect::<Vec<_>>();
+    let track = Track::new(north(0.));
+    let island = |e: f64| [[e, 2.6], [e, 4.6]];
+    let line = |e: f64| vec![[[e, -3.], [e, 9.]]];
+    assert!(clear(&island(-2.6), &track, &[]) && clear(&island(-2.6), &track, &line(-1.7)));
+    // In our way, or on the line in the middle of the road.
+    assert!(!clear(&island(-1.8), &track, &[]) && !clear(&island(-2.6), &track, &line(-2.5)));
+    // It moves away from either as far as the map can be off.
+    let moved = |e: f64, line: &[_]| fitted(&island(e), &track, line).map(|l| (l[0][0] * 10.).round() / 10.);
+    assert_eq!([moved(-2.6, &[]), moved(-1.7, &[]), moved(1.7, &[]), moved(-2.6, &line(-2.5)), moved(-0.5, &[])], [Some(-2.6), Some(-2.3), Some(2.3), Some(-3.2), None]);
+    // A line that ends before it says nothing.
+    assert!(clear(&island(-2.6), &track, &[[[-2.6, -9.], [-2.6, 1.]]]));
 }

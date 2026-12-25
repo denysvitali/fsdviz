@@ -40,6 +40,7 @@ pub(super) struct Redraw {
     pub networks: Vec<tiles::Tile>,
     pub pixels: Vec<u8>,
     pub islands: Vec<u8>,
+    refuges: Vec<[Vec2; 2]>,
     pub painter: land::Painter,
     /// The driven path about the anchor.
     route: Vec<Vec2>,
@@ -78,6 +79,7 @@ impl Redraw {
             overhead: overhead.about(anchor),
             pixels: vec![0; SIZE * SIZE],
             islands: vec![0; SIZE * SIZE],
+            refuges: vec![],
             painter: land::Painter::new(grid, land::Land::default()),
             route: route.into_iter().map(|[x, z]| to_map.transform_point3(Vec3::new(x, 0., z)).xy()).collect(),
             highways: vec![],
@@ -174,6 +176,8 @@ impl Redraw {
             }
             Part::Finish => {
                 raster::filter_gaps(&mut self.pixels, grid.step > 1.);
+                // A coarse cell is wider than they are.
+                if grid.step < 1. { for &line in &self.refuges { raster::refuge(grid, &mut self.pixels, line); } }
                 self.painter.land.open_highways(grid, &self.highways, &self.pixels, &mut { MAX_WORK });
                 return true;
             }
@@ -223,6 +227,7 @@ impl Redraw {
                     ends: [i == 0, i == last].map(|end| end && way.ring.is_none()), structure: way.structure, class: way.class,
                 }));
             }
+            self.refuges.extend(tile.network.refuges.iter().map(|l| l.map(|p| point(&m, p))));
             for ring in &tile.network.rings {
                 raster::island(self.grid, &mut self.islands, point(&m, ring.centre), ring.radius - ring.half);
             }

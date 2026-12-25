@@ -1088,6 +1088,30 @@ mod tests {
         assert_eq!([wide(9., 0, false), wide(10., 1, true)], [[8, 9], [8, 10]], "and never again");
     }
 
+    #[test]
+    fn a_mapped_traffic_island_rises_out_of_the_road() {
+        use crate::render::layers::street_map::raster::Segment;
+        let log = drive();
+        let pose = at(&log, 5.);
+        let past = |east: f32| {
+            let map = Map { version: 1, streets: &|of| {
+                // Twenty metres ahead of the car, wherever the map is asked for.
+                let ahead = (pose.meters + 20. - of.meters) as f32;
+                let road = Segment { a: [0., 60.].into(), b: [0., -60.].into(), half: 7., ends: [true; 2], structure: false, class: crate::scenery::details::Class::Residential };
+                Some(streets::Mapped { roads: vec![road], refuges: vec![[[east, -ahead].into(), [east, -ahead - 2.].into()]], ..Default::default() })
+            }, ..Map::NONE };
+            let (mut laid, mut course) = (Laid::default(), Course::default());
+            while laid.step(&log, &pose, PaintRules::default(), true, &map) == Some(true) {}
+            while course.follow(&laid, &pose).unwrap() {}
+            [0., 2.].map(|by| course.past(to_plane(&pose, [f64::from(east) + by, -21.])))
+        };
+        // Its middle is land and beside it one can drive.
+        let [middle, beside] = past(3.4);
+        assert!(middle > 0.6 && beside < -0.8, "{middle} {beside}");
+        // Not on our line, nor in our way.
+        assert!(past(0.4)[0] < -1.);
+    }
+
     /// The ground a line covers: its ends in the pose plane.
     fn ground(laid: &Laid, pose: &PoseSample) -> Vec<[f64; 4]> {
         let (origin, strokes, _) = laid.paint(pose).unwrap();

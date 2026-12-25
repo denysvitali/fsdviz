@@ -45,6 +45,8 @@ pub struct Network {
     pub rings: Vec<Ring>,
     pub strokes: Vec<Stroke>,
     pub zebras: Vec<Zebra>,
+    /// Traffic islands at crossings.
+    pub refuges: Vec<strokes::Refuge>,
 }
 
 /// Half the paved width: mapped, or usual for the class.
@@ -433,8 +435,8 @@ impl Network {
         }).collect();
         reach(&mut ways, &nodes);
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
-        let (strokes, zebras) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
-        Network { ways, rings, strokes, zebras }
+        let (strokes, zebras, refuges) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
+        Network { ways, rings, strokes, zebras, refuges }
     }
 }
 

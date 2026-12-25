@@ -64,7 +64,8 @@ impl<'a> Tags<'a> {
         };
         let yellow = tag(self.json, "crossing:markings:colour").map_or(swiss, |c| c == "yellow");
         let signals = kind == "traffic_signals" || tag(self.json, "crossing:signals") == Some("yes");
-        Crossing { at, zebra, yellow, signals }
+        let island = kind == "island" || tag(self.json, "crossing:island") == Some("yes");
+        Crossing { at, zebra, yellow, signals, island }
     }
 
     fn fence(&self) -> Option<Fence> {
