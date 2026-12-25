@@ -57,7 +57,7 @@ Serve a build with `npm run preview`, then play a recording in Car mode at full 
 node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15
 node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 --hybrid --hz=120
 node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 --hybrid --realtime
-node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 "--layers=-Real ground height"
+node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15 "--layers=Real ground height"
 ```
 
 - The two numbers are the start and length in seconds. Each run uses a 360 × 560 portrait viewport and pins the detail level. Use `--fast` to test Fast rendering.

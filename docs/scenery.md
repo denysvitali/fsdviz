@@ -199,7 +199,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Hillsides
 
-**Layers → Road & scenery → Real ground height**. On in a replay, off in the live view. No terrain is requested while off. Browser only, with **Real buildings & bridges**. [`hillside.rs`](../viewer/src/render/layers/hillside.rs) (the field), `hillside_gpu.rs`, [`lift.rs`](../viewer/src/render/lift.rs) (its texture), [`elevation.rs`](../viewer/src/scenery/elevation.rs) (tiles).
+**Layers → Road & scenery → Real ground height**. Off by default, and no terrain is requested while off. Browser only, with **Real buildings & bridges**. [`hillside.rs`](../viewer/src/render/layers/hillside.rs) (the field), `hillside_gpu.rs`, [`lift.rs`](../viewer/src/render/lift.rs) (its texture), [`elevation.rs`](../viewer/src/scenery/elevation.rs) (tiles).
 
 - The road we drive stays flat, also where it climbs, and heights count from it ([`roads.rs`](../viewer/src/render/layers/hillside/roads.rs)). The terrain around rises by its height above our road, so terraces, banks and the houses on them stand where they belong. Land below our road isn't lowered. Without hindsight the road goes on along the map (`Overpasses::way`), and the land is found again once we turn off it.
 - Another road lies level at its own height, smoothed along its length, with its paint and the traffic on it. From 1 m above ours on, in full from 2.5 m: less than that is our other carriageway, or lanes the car itself paints at zero. Bridges and tunnels don't count. Between two roads the lower one keeps the ground level and the slope shows as a bank.
@@ -242,7 +242,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Privacy
 
-- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, Source Cooperative (trees on the map), (with **Real ground height**, on in a replay) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, z16 canopy tiles ~400 m, imagery tiles ~200 m. A replay asks for the streets and land along its next 500 m, too, and for the canopy within 120 m of them. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
+- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, Source Cooperative (trees on the map), (with **Real ground height**) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, z16 canopy tiles ~400 m, imagery tiles ~200 m. A replay asks for the streets and land along its next 500 m, too, and for the canopy within 120 m of them. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
 - Mapterhorn [keeps addresses and tile paths](https://mapterhorn.com/privacy-policy) for up to 30 days.
 - Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
 - Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Source Cooperative, Esri and Google use memory and the browser HTTP cache only.
