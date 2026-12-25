@@ -18,16 +18,18 @@ const BACKWARDS: f32 = -0.8;
 /// 0 driving, 1 manoeuvring at `time`. A recording also knows the reverse
 /// that comes next. Depends on the time only, so seeks match playback.
 pub fn manoeuvring(log: &Log, time: f64) -> f32 {
-    let steps = (HOLD[1] / STEP) as i32;
-    let (mut nearest, mut pace) = (f64::INFINITY, 0f64);
-    for i in -steps..=steps {
-        let away = f64::from(i) * STEP;
-        let at = time + away;
-        if at < 0. || at > log.duration { continue; }
-        let Some(&v) = log.speed.sample(at) else { continue };
-        if v < BACKWARDS { nearest = nearest.min(away.abs()); }
-        if away.abs() <= PACE_SPAN { pace = pace.max(f64::from(v.abs())); }
-    }
+    let speed = |step: i32| {
+        let at = time + f64::from(step) * STEP;
+        if at < 0. || at > log.duration { return None; }
+        log.speed.sample(at).copied()
+    };
+    let near = (PACE_SPAN / STEP) as i32;
+    let pace = (-near..=near).filter_map(speed).fold(0f64, |pace, v| pace.max(f64::from(v.abs())));
+    // Most of a drive. Several layers ask in every frame.
+    if pace >= PACE[1] { return 0.; }
+    let nearest = (0..=(HOLD[1] / STEP) as i32)
+        .find(|&i| [i, -i].into_iter().filter_map(speed).any(|v| v < BACKWARDS))
+        .map_or(f64::INFINITY, |i| f64::from(i) * STEP);
     ((1. - smoothstep(nearest, HOLD[0], HOLD[1])) * (1. - smoothstep(pace, PACE[0], PACE[1]))) as f32
 }
 
