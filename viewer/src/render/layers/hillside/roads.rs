@@ -7,6 +7,7 @@
 //! All of it reaches farther than the raised ground ([`super::Field`]), so a
 //! house keeps its height when that moves on.
 use super::{centre, felt, MOST, SIZE, STEP};
+use crate::render::layers::bridges::tunnel;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::network::Way;
 use glam::Vec2;
@@ -30,7 +31,7 @@ const PLINTH: [f32; 2] = [0.8, 2.];
 /// A house needs no bank. It stands on its own cellar, whose wall may face
 /// the footway. Metres past the kerb where that begins, and metres up per
 /// metre from there.
-const CELLAR: [f32; 2] = [1.5, 2.];
+const CELLAR: [f32; 2] = [1.5, 1.];
 /// Share of the ground under a house that lies lower than its door.
 const DOOR: f32 = 0.35;
 /// A house takes its street from this near, metres.
@@ -44,6 +45,9 @@ const ASKEW: f32 = 0.35;
 /// How much a place takes after each neighbour against the terrain: about
 /// 10 m of road count.
 const STIFF: f32 = 6.;
+/// Level from the edge of the road we are on in an underpass, and in a tunnel to
+/// past its walls: between two cells the ground already rises. Metres.
+const INSIDE: [f32; 2] = [2.7, 5.];
 const SWEEPS: usize = 30;
 
 struct Place {
@@ -52,6 +56,8 @@ struct Place {
     along: Vec2,
     half: f32,
     structure: bool,
+    /// In a tunnel long enough to have walls of its own.
+    vault: bool,
     /// Neighbours along the road and where roads meet.
     next: Vec<usize>,
     /// Metres above our road.
@@ -143,6 +149,7 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
     let mut places: Vec<Place> = vec![];
     let mut ends = vec![];
     for (by, way) in ways {
+        let vault = way.structure && way.line.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() >= tunnel::LONG;
         let mut last = None;
         for w in way.line.windows(2) {
             let (a, b) = (w[0] + by, w[1] + by);
@@ -153,7 +160,7 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
                 let at = a.lerp(b, k as f32 / steps);
                 if at.abs().max_element() > REACH { ends.extend(last.take()); continue; }
                 let i = places.len();
-                places.push(Place { at, along: (b - a) / long, half: way.half, structure: way.structure, next: vec![], lift: 0. });
+                places.push(Place { at, along: (b - a) / long, half: way.half, structure: way.structure, vault, next: vec![], lift: 0. });
                 match last {
                     Some(j) => { places[i].next.push(j); places[j].next.push(i); }
                     None => ends.push(i),
@@ -207,17 +214,39 @@ impl Land {
     }
 
     /// The places of the bridge or tunnel we are on at a point of a run.
-    fn carrying<'a>(&'a self, run: &'a [Vec2], i: usize) -> impl Iterator<Item = &'a Place> {
+    fn carrying<'a>(&'a self, run: &'a [Vec2], i: usize) -> impl Iterator<Item = usize> + 'a {
         let along = (run[(i + 1).min(run.len() - 1)] - run[i.saturating_sub(1)]).normalize_or_zero();
-        within(&self.squares, run[i] - 2. * WITHIN, run[i] + 2. * WITHIN).map(|k| &self.places[k])
-            .filter(move |p| p.structure && p.at.distance(run[i]) < WITHIN.max(p.half) && p.along.perp_dot(along).abs() < ASKEW)
+        within(&self.squares, run[i] - 2. * WITHIN, run[i] + 2. * WITHIN).map(|k| (k, &self.places[k]))
+            .filter(move |(_, p)| p.structure && p.at.distance(run[i]) < WITHIN.max(p.half) && p.along.perp_dot(along).abs() < ASKEW).map(|(k, _)| k)
     }
 
-    /// Where we drive on a bridge or in a tunnel, and half the width of its
-    /// road. Nothing over a tunnel may come down into it, whatever crosses there.
+    /// Where we drive on a bridge or in a tunnel, how far that is level to
+    /// either side. Nothing over a tunnel may come down into it, whatever
+    /// crosses there.
     pub fn carried(&self, mut each: impl FnMut(Vec2, f32)) {
         for run in self.route.chunk_by(|a, b| a.distance(*b) < GAP) {
-            for i in 0..run.len() { self.carrying(run, i).for_each(|p| each(p.at, p.half)); }
+            for i in 0..run.len() { self.carrying(run, i).map(|k| &self.places[k]).for_each(|p| each(p.at, p.half + INSIDE[usize::from(p.vault)])); }
+        }
+    }
+
+    /// Goes along both sides of every road on the ground and of the underpasses
+    /// we drive through: from one place to the next, their ways out from the
+    /// middle, and half the width there.
+    pub fn sides(&self, mut each: impl FnMut([Vec2; 2], [Vec2; 2], f32)) {
+        let mut ours = vec![false; self.places.len()];
+        for run in self.route.chunk_by(|a, b| a.distance(*b) < GAP) {
+            for i in 0..run.len() {
+                for k in self.carrying(run, i).filter(|&k| !self.places[k].vault) { ours[k] = true; }
+            }
+        }
+        let shown = |i: usize| !self.places[i].structure || ours[i];
+        for (i, p) in self.places.iter().enumerate().filter(|(i, _)| shown(*i)) {
+            for q in p.next.iter().filter(|&&j| j < i && shown(j)).map(|&j| &self.places[j]).filter(|q| q.along.dot(p.along).abs() > 0.8) {
+                // Its own way on, not another road that meets it here.
+                if (p.at - q.at).normalize_or_zero().dot(p.along).abs() < 0.8 || (p.half - q.half).abs() > 0.5 { continue; }
+                let turn = if q.along.dot(p.along) < 0. { -1. } else { 1. };
+                for side in [-1., 1.] { each([q.at, p.at], [q.along.perp() * turn * side, p.along.perp() * side], p.half.max(q.half)); }
+            }
         }
     }
 

@@ -26,6 +26,7 @@ mod layer {
     use crate::render::frame::{Frame, SceneLayer};
     use crate::render::quality::{Quality, BROWSER_DETAIL};
     use crate::render::renderer::{Painter, Pavement, Renderer};
+    use crate::scenery::details::Fence;
     use glam::{Vec2, Vec3};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -174,9 +175,12 @@ mod layer {
                     let cards = cards(at, p.height, p.radius, eye).min(if p.hidden { HIDDEN } else { most });
                     trees.push([at.x, at.y, p.height, radius * spread(grown), f32::from(p.species as u8), p.seed, cards, grown]);
                 };
+                let raised = r.lift.placement[0][3];
+                let mut mapped = vec![];
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
+                    if raised > 0. && p.kind == Fence::Wall && distance < FENCES + 6. { mapped.push((a, b - a)); }
                     if map && distance < FENCES && (distance < SHADOW || screen.visible(Vec3::new(middle.x, 0.7, middle.y), 4.)) {
                         strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
                     }
@@ -188,6 +192,14 @@ mod layer {
                     spanned: &|p, reach| r.lift.spanned(p, reach),
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
+                for (line, height) in r.hillside.walls(&geo).filter(|_| raised > 0.) {
+                    let middle = (line[0] + line[1]) * 0.5;
+                    // What the car saw or the map has there holds the ground.
+                    let near = |p: Vec2| p.distance_squared(middle) < 9.;
+                    let held = || r.rails.iter().any(|&p| near(p))
+                        || mapped.iter().any(|&(a, along)| near(a + along * ((middle - a).dot(along) / along.length_squared().max(1e-6)).clamp(0., 1.)));
+                    if middle.length() < FENCES && !held() { strips.retaining(line, height * raised); }
+                }
                 trees.sort(Vec2::new(eye.x, eye.z));
             }
 

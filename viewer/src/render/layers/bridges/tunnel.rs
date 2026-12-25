@@ -12,7 +12,7 @@ use crate::scenery::details::Class;
 use glam::{Vec2, Vec3};
 
 /// Anything shorter is an underpass: the deck above it is drawn. Metres.
-const LONG: f32 = 60.;
+pub const LONG: f32 = 60.;
 /// From the edge of the road to the panels, metres.
 const VERGE: f32 = 1.2;
 /// Height of the panels and of the crown, metres: above the chase camera, up to

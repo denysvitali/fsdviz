@@ -29,6 +29,18 @@ struct Stroke {
     @location(4) tile: vec2f, // ground metres
 }
 
+// Whether the ground is steeper along or across a stroke than any road or
+// railway: there the hill breaks off beside our own.
+fn tilted(ends: vec4f, sides: vec4f) -> bool {
+    let turn = mat2x2f(streets.axes.xy, streets.axes.zw);
+    let a = turn * ends.xy + streets.look.xy;
+    let b = turn * ends.zw + streets.look.xy;
+    let side = turn * sides.xy * 2.2;
+    let middle = 0.5 * (a + b);
+    let up = vec4f(hill_at(a), hill_at(b), hill_at(middle + side), hill_at(middle - side));
+    return abs(up.x - up.y) > 0.16 * length(b - a) + 0.3 || abs(up.z - up.w) > 0.9;
+}
+
 @vertex
 fn vs_street(
     @builtin(vertex_index) k: u32,
@@ -53,14 +65,14 @@ fn vs_street(
     p += tangent * extend + select(sides.xy, sides.zw, far) * sign * (line.z + pad);
     along += extend;
     let ground = streets.axes.xy * p.x + streets.axes.zw * p.y + origin;
-    let low = sunk_at(ground);
-    let world = vec3f(ground.x, PAINT_Y - low, ground.y);
+    let lift = lift_at(ground);
+    let world = vec3f(ground.x, PAINT_Y + lift, ground.y);
     var out: Stroke;
-    // Down a slope it is straighter than the ground: nearer on the same line
-    // of sight, nothing gets in between.
-    out.clip = frame.view_proj * vec4f(mix(world, frame.camera.xyz, select(0.0, 0.012, low > 0.0)), 1.0);
+    // On a slope it is straighter than the ground: nearer on the same line of
+    // sight, nothing gets in between.
+    out.clip = frame.view_proj * vec4f(mix(world, frame.camera.xyz, select(0.0, 0.012, lift != 0.0)), 1.0);
     // Run::select in street_paint.rs rejects groups beyond this reach.
-    if (length(here) > FAR.y + 14.0) {
+    if (length(here) > FAR.y + 14.0 || (frame.hills[0].w > 0.0 && tilted(ends, sides))) {
         out.clip = vec4f(0.0, 0.0, -1.0, 1.0);
     }
     out.world = world;

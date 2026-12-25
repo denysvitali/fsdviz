@@ -13,7 +13,7 @@ pub mod hollow;
 mod lines;
 pub mod mesh;
 mod ride;
-mod tunnel;
+pub mod tunnel;
 
 use super::barriers::Soffit;
 use super::buildings_fit::Affine2;

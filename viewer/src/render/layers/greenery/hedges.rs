@@ -45,6 +45,12 @@ impl Strips {
         }
     }
 
+    /// A wall that holds back higher ground.
+    pub fn retaining(&mut self, [a, b]: [Vec2; 2], height: f32) {
+        let list = &mut self.0[0];
+        if list.len() < LIMIT { list.push([a.x, a.y, b.x, b.y, height + 0.15, 0.17, f32::from(Fence::Wall as u8), 0.]); }
+    }
+
     pub fn push(&mut self, a: Vec2, b: Vec2, kind: Fence, along: f32, grown: f32) {
         let (height, half) = match kind {
             Fence::Hedge => (1.45, 0.42),

@@ -208,8 +208,12 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     // The apron ends at the street in the same edging as at the lawn.
     let apart = max(drive.x, -mix(yard, edge.face, edge.measured * (1. - wall)));
     let court = drive.y > 0.0 && apart < max(0.6 * s.foot, 0.02);
-    // Nor does a road tilt this much: that is the bank between two of them.
-    let between = 1.0 - smoothstep(0.91, 0.94, upward.y);
+    // What a road and its sidewalk take up is level. The mesh tilts there only
+    // because it is coarse, or in a wall between two of them.
+    let steep = 1.0 - smoothstep(0.90, 0.95, upward.y);
+    // Nothing but a wall stands that upright.
+    let cliff = 1.0 - smoothstep(0.42, 0.55, upward.y);
+    var bank = 0.0;
     street = mix(street, scan.d, sure);
 
     var d = min(edge.marked, edge.d);
@@ -222,7 +226,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     var apron = 0.0;
     var aggregate = 0.0;
     // Well inside the road nothing of the land shows.
-    if (d > -0.7 - 2.0 * max(aa, 0.06) || street > 0.0 || between > 0.0 || court) {
+    if (d > -0.7 - 2.0 * max(aa, 0.06) || street > 0.0 || steep > 0.0 || court) {
         let cover_here = map_at(cover, at);
         town = cover_here.a;
         // Meadow until the map is there.
@@ -230,7 +234,8 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         var colour = MEADOW * missing + cover_here.rgb;
         kind = crisp(vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at), s);
         // Nobody paves a bank. The map only knows a yard around the houses.
-        let bank = (1.0 - smoothstep(0.90, 0.96, upward.y)) * (1.0 - kind.w);
+        let level = mix(0.4, WALK + 0.1, smoothstep(0.1, 0.22, town));
+        bank = steep * smoothstep(level, level + 0.3, d) * (1.0 - kind.w);
         colour = mix(colour, MEADOW, bank * (1.0 - kind.x));
         kind = mix(kind, vec4f(1.0, 0.0, 0.0, 0.0), bank);
         // No lawn in a tunnel (bridges/tunnel.rs).
@@ -253,7 +258,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         // growing path through a lot must never drag a sidewalk along with it.
         // A laid road doesn't grow, and is often wider than its map.
         let inferred = select(smoothstep(0.0, 1.0, street - edge.d), 0.0, settled());
-        d = mix(min(edge.marked, mix(edge.d, street, paved * smoothstep(0.0, 1.5, street))), 4.0, between);
+        d = mix(min(edge.marked, mix(edge.d, street, paved * smoothstep(0.0, 1.5, street))), 4.0, bank);
         apron = max(kind.z, inferred) * (1. - edge.measured);
         aa = mix(edge.aa, max(edge.aa, 0.06), apron);
         let hard = min(1.0, kind.z + kind.w);
@@ -374,7 +379,8 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
-    var lit = asphalt_lit(base, upward, tile.world, 1.0 - ashore);
+    if (cliff > 0.0) { base = mix(base, vec3f(0.17, 0.165, 0.155) * (1.0 + 0.3 * patches(s, 0.6) + 0.3 * patches(s, 3.0)), cliff); }
+    var lit = asphalt_lit(base, upward, tile.world, (1.0 - ashore) * (1.0 - cliff));
     lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, ashore)));
     let open_water = kind.w * ashore;
     if (open_water > 0.004) {
