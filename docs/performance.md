@@ -72,6 +72,7 @@ node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.
 - `slowestFps` is the rate that the slowest second's worth of consecutive frames could sustain. `--min-fps=N` fails a run below it. CI requires 60 on the demo ([`site.yml`](../.github/workflows/site.yml)). Its runners have no GPU, so this catches slow CPU work per frame but not slow shaders or overdraw. Check those with `--realtime` on real hardware.
 - `--zoom=4` scrolls the camera out. `--tiles=DIR` keeps the map tiles in a folder, so later runs load the same ones.
 - `load` holds the time until the page is ready, then from choosing the recording to its first frame and to the end of loading.
+- `seek` is the main-thread time of a jump on the paused timeline until the picture settles, over three jumps within the clip, and the longest frame of any.
 - `--stages` lists the time in each [stage of a frame](#trace-a-frame), on average and at worst. It adds a little time to every frame, so leave it out when checking limits.
 - `--profile` lists the costliest functions and WebGL calls, first per frame, then for the slow frames alone. Averages hide what causes a hitch. For function names, build without `wasm-opt` (last line of [`wasm.mjs`](../scripts/wasm.mjs)).
 

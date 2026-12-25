@@ -231,7 +231,7 @@ try {
         if (ticked !== time) {
           // Finish every callback of the last refresh, then freeze while
           // the driver collects memory samples and trace events.
-          if (!realtime && window.samples.length >= count) return;
+          if (!realtime && window.samples.length >= (window.limit ?? count)) return void (window.held ??= []).push(callback);
           ticked = time;
           if (!realtime) clock += 1000 / hz;
           window.samples.push(0);
@@ -298,6 +298,22 @@ try {
     samples: window.samples, submitted: window.submitted, gl: window.gl, trace: stages && JSON.parse(window.takeTrace()),
     wasmMB: window.wasmMemory && Math.round(window.wasmMemory() / 1048576),
   }), stages);
+  // Paused, to places whose map is loaded: what a tap on the timeline costs.
+  const seeks = [];
+  if (!realtime) {
+    await page.evaluate(() => { window.limit = Infinity; window.held?.splice(0).forEach((held) => requestAnimationFrame(held)); document.querySelector(".rp-play").click(); });
+    for (const time of [start + 2, start + seconds - 1, start + seconds / 2]) {
+      await page.waitForTimeout(700);
+      await page.evaluate((time) => {
+        window.samples = [];
+        const slider = document.querySelector('[aria-label="Replay time"]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, time);
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+      }, time);
+      await page.waitForTimeout(700);
+      seeks.push(await page.evaluate(() => window.samples));
+    }
+  }
   if (failure) throw failure;
   if (submitted.length < 2) throw Error("Fewer than two WebGL frames submitted");
   const frames = realtime ? submitted.slice(1).map((time, i) => time - submitted[i])
@@ -321,6 +337,9 @@ try {
     slowestFps: Number((1000 * second / slowest).toFixed(1)),
     p50Ms: at(0.5), p95Ms: at(0.95), p99Ms: at(0.99), maxMs: at(1),
     over8Ms: sorted.filter((ms) => ms > 8).length, over16Ms: sorted.filter((ms) => ms > 1000 / 60).length,
+    ...(!realtime && { seek: {
+      meanMs: Number((seeks.flat().reduce((a, b) => a + b, 0) / seeks.length).toFixed(2)), maxMs: Number(Math.max(...seeks.flat()).toFixed(2)),
+    } }),
     draws: each(gl.draws), vertices: each(gl.vertices),
     ...(!realtime && { glCalls: each(gl.calls), uploadKB: each(gl.uploads / 1024) }),
     usage: usage(realtime ? submitted.length : samples.length),

@@ -27,6 +27,8 @@ const METRICS = [
   ["Main thread, p95 ms", (r) => r.p95Ms, 20],
   ["Main thread, max ms", (r) => r.maxMs],
   ["Slowest second, ms per frame", (r) => 1000 / r.slowestFps, 15],
+  ["Seek, main thread ms", (r) => r.seek.meanMs, 25],
+  ["Seek, longest frame ms", (r) => r.seek.maxMs],
   ["Draws per frame", (r) => r.draws, 25],
   ["Vertices per frame", (r) => r.vertices, 25],
   ["GL calls per frame", (r) => r.glCalls, 25],
@@ -137,7 +139,7 @@ async function measure(baseDist, headDist, out, scenario, runs) {
     }
     const run = async (name) => {
       const { stdout } = await promisify(execFile)(process.execPath, [join(root, "scripts/benchmark-frames.mjs"), urls[name],
-        join(root, "public/examples/zurich.fsdv2"), "30", "10", ...SCENARIOS[scenario][1], ...(scenario === "gpu" ? [] : ["--stages"]), `--tiles=${tiles}`, "--json"],
+        join(root, "public/examples/zurich.fsdv2"), "30", "10", ...SCENARIOS[scenario][1], "--stages", `--tiles=${tiles}`, "--json"],
       { maxBuffer: 16 << 20 });
       const r = JSON.parse(stdout.trim().split("\n").pop());
       console.log(`${name}: ${r.meanMs} ms mean, ${r.p95Ms} p95, ${r.draws} draws, ${r.mapTiles} + ${r.overtureRanges} map requests`);
