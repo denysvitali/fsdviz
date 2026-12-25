@@ -7,6 +7,10 @@
 //! forgotten together. What is known at a time depends only on the packets
 //! of the last [`KEPT`] stretches, however the viewer got there: playing, a
 //! seek and a capture agree exactly. Standing still adds and loses nothing.
+//!
+//! The local pose drifts, by metres in a turn on the spot. So what is known
+//! moves to where the latest returns show it ([`Evidence::drift`]), and what
+//! turns out to be road is forgotten ([`Clear`]).
 use super::outline::{Fitting, Outline};
 use super::{off_tracks, ObsPoint};
 use crate::analysis::pose::{pose_at, through, PoseSample};
@@ -47,7 +51,7 @@ const LEAD: f64 = 0.03;
 const SOON: f64 = 0.3;
 const POINTS: usize = 200;
 /// The recording car, from its rear axle: half width, behind and ahead.
-const BODY: [f32; 3] = [1.05, 1., 3.8];
+pub const BODY: [f32; 3] = [1.05, 1., 3.8];
 
 /// What a return is off. The stream's colours are classes without names:
 /// these are from photos of some 130 faces on three drives.
@@ -140,7 +144,7 @@ impl Default for Evidence {
 
 impl Evidence {
     /// Empties the grid and centres it `ahead` metres in front of `pose`.
-    fn clear(&mut self, pose: &PoseSample, ahead: f64) {
+    fn reset(&mut self, pose: &PoseSample, ahead: f64) {
         self.corner = [pose.east + ahead * pose.heading.cos(), -pose.north - ahead * pose.heading.sin()]
             .map(|v| (v / f64::from(CELL)).floor() as i32 - SIZE as i32 / 2);
         self.cells.fill([0.; 2]);
@@ -256,6 +260,49 @@ impl Evidence {
         }
     }
 
+    /// Forgets the land and the faces on ground that is road after all.
+    fn clear(&mut self, road: &Clear) {
+        let [dx, dy] = [0, 1].map(|k| road.corner[k] - self.corner[k]);
+        for (i, _) in road.cells.iter().enumerate().filter(|c| *c.1 != 0) {
+            let (x, y) = ((i % Clear::SIZE) as i32 + dx, (i / Clear::SIZE) as i32 + dy);
+            if (0..SIZE as i32).contains(&x) && (0..SIZE as i32).contains(&y) { self.cells[y as usize * SIZE + x as usize][1] = 0.; }
+        }
+        let corner = self.corner;
+        self.returns.retain(|r| {
+            let c = (r.at / CELL).floor();
+            !road.at([corner[0] + c.x as i32, corner[1] + c.y as i32])
+        });
+    }
+
+    /// Cells east and south that the faces known so far have to move to lie
+    /// where these returns show them.
+    fn drift(&self, points: &[ObsPoint], pose: &PoseSample) -> Option<[i32; 2]> {
+        const NEAR: f32 = 10.;
+        const MOST: i32 = 2;
+        const ENOUGH: usize = 20;
+        /// So much better it has to fit there.
+        const GAIN: f32 = 1.05;
+        let (car, ahead) = self.place(pose);
+        let left = Vec2::new(ahead.y, -ahead.x);
+        let cell = |p: Vec2| (p / CELL).floor().to_array().map(|v| v as i32);
+        let new: Vec<_> = points.iter().filter(|p| p.z > 0.6 && (1.4..NEAR * NEAR).contains(&(p.x * p.x + p.y * p.y))).map(|p| cell(car + ahead * p.x + left * p.y)).collect();
+        if new.len() < ENOUGH { return None; }
+        let index = |[x, y]: [i32; 2]| ((0..SIZE as i32).contains(&x) && (0..SIZE as i32).contains(&y)).then(|| y as usize * SIZE + x as usize);
+        let mut known = vec![0_f32; SIZE * SIZE];
+        for r in self.returns.iter().filter(|r| r.height > 0.6 && r.at.distance_squared(car) < (NEAR + 1.) * (NEAR + 1.)) {
+            if let Some(i) = index(cell(r.at)) { known[i] += 1.; }
+        }
+        known.iter_mut().for_each(|k| *k = k.sqrt());
+        let score = |[x, y]: [i32; 2]| new.iter().filter_map(|c| index([c[0] - x, c[1] - y])).map(|i| known[i]).sum::<f32>();
+        let mut best = (score([0; 2]) * GAIN + new.len() as f32 * 0.1, [0; 2]);
+        for by in (-MOST..=MOST).flat_map(|y| (-MOST..=MOST).map(move |x| [x, y])) {
+            // Along a wall any way is as good: the shortest counts.
+            let s = score(by) * (1. - 0.03 * (by[0] as f32).hypot(by[1] as f32));
+            if s > best.0 { best = (s, by); }
+        }
+        (best.1 != [0; 2]).then_some(best.1)
+    }
+
     pub fn edges(&mut self, points: &[ObsPoint], pose: &PoseSample) {
         let (car, ahead) = self.place(pose);
         let left = Vec2::new(ahead.y, -ahead.x);
@@ -266,6 +313,59 @@ impl Evidence {
             let at = car + ahead * p.x + left * p.y;
             self.returns.push(Return { at, height: p.z, weight: 1. / (1. + r2 / (FAR * FAR)), kind: Kind::of(p.color) });
         }
+    }
+}
+
+/// Ground around the car that is road beyond doubt, whatever was seen
+/// before: the car stands on it, or its latest scan shows road there and all
+/// around. In a turn on the spot the local pose drifts by a metre or two, and
+/// a wall seen before it would stand in the way.
+struct Clear {
+    /// World cell of the first one.
+    corner: [i32; 2],
+    cells: Vec<u8>,
+}
+
+impl Clear {
+    /// Cells each way: 8 m around the car.
+    const SIZE: usize = 64;
+    /// Cells of road all around. The channel is soft over a metre.
+    const INSIDE: usize = 3;
+
+    fn new(area: &[u8], pose: &PoseSample) -> Self {
+        const N: usize = Clear::SIZE;
+        let corner = [pose.east, -pose.north].map(|v| (v / f64::from(CELL)).floor() as i32 - N as i32 / 2);
+        let [x, y] = corner.map(metres);
+        let car = Vec2::new((pose.east - x) as f32, (-pose.north - y) as f32);
+        let ahead = Vec2::new(pose.heading.cos() as f32, -pose.heading.sin() as f32);
+        let left = Vec2::new(ahead.y, -ahead.x);
+        let from_car = |i: usize| (Vec2::new((i % N) as f32, (i / N) as f32) + 0.5) * CELL - car;
+        let road: Vec<bool> = (0..N * N).map(|i| {
+            let d = from_car(i);
+            let (u, v) = (COL as f32 - SCALE as f32 * d.dot(left), ROW as f32 - SCALE as f32 * d.dot(ahead));
+            (0. ..WIDTH as f32).contains(&u) && (0. ..HEIGHT as f32).contains(&v) && area[v as usize * WIDTH + u as usize] == 0
+        }).collect();
+        // Across, then down.
+        let shrink = |from: &[bool], step: usize| -> Vec<bool> {
+            (0..N * N).map(|i| {
+                let k = i / step % N;
+                (Self::INSIDE..N - Self::INSIDE).contains(&k) && from[i - Self::INSIDE * step..].iter().step_by(step).take(2 * Self::INSIDE + 1).all(|&r| r)
+            }).collect()
+        };
+        let inside = shrink(&shrink(&road, 1), N);
+        let [half, rear, front] = BODY;
+        let cells = (0..N * N).map(|i| {
+            let d = from_car(i);
+            let body = d.perp_dot(ahead).abs() < half && (-rear..front).contains(&d.dot(ahead));
+            u8::from(inside[i] || body)
+        }).collect();
+        Self { corner, cells }
+    }
+
+    fn at(&self, cell: [i32; 2]) -> bool {
+        let [x, y] = [0, 1].map(|k| cell[k] - self.corner[k]);
+        let inside = 0..Self::SIZE as i32;
+        inside.contains(&x) && inside.contains(&y) && self.cells[y as usize * Self::SIZE + x as usize] != 0
     }
 }
 
@@ -384,7 +484,7 @@ fn around(log: &Log, time: f64) -> Vec<(Track, bool)> {
 /// those off vehicles. No cells.
 pub fn gather(log: &Log, centre: &PoseSample, reach: f32, [after, until]: [f64; 2]) -> Evidence {
     let mut evidence = Evidence { corner: [0; 2], cells: vec![], returns: vec![], parked: vec![] };
-    evidence.clear(centre, 0.);
+    evidence.reset(centre, 0.);
     let middle = evidence.local([centre.east, centre.north]);
     let count = log.edges.index_at(until).map_or(0, |i| i + 1);
     for s in steps(through(&log.poses, until), |i| log.edges.time(i), count, 0., after, false) {
@@ -492,8 +592,12 @@ impl Memory {
                     self.spare.extend(self.stretches.pop_front().map(|b| b.evidence));
                 }
                 let mut evidence = self.spare.pop().unwrap_or_default();
-                evidence.clear(&s.pose, STRETCH * 0.5);
+                evidence.reset(&s.pose, STRETCH * 0.5);
                 self.stretches.push_back(Stretch { number, evidence });
+            }
+            if s.raster {
+                let road = Clear::new(&self.pixels, &s.pose);
+                for part in &mut self.stretches { part.evidence.clear(&road); }
             }
             // A scan lags the returns, so it can still belong to the one before.
             let Some(part) = self.stretches.iter_mut().rfind(|b| b.number == number) else { continue };
@@ -502,7 +606,14 @@ impl Memory {
                 // Only the last change can still be on its way in.
                 if left < 2 { self.learn(s); } else { (self.skipped, self.fitting) = (true, None); }
             } else {
-                part.evidence.edges(&off_tracks(log.edges.items(s.index), tracks(log, s.time)), &s.pose);
+                let returns = off_tracks(log.edges.items(s.index), tracks(log, s.time));
+                // Only its own stretch tells, or a seek would find another
+                // drift than playing did. All that is known moves along.
+                if let Some([x, y]) = part.evidence.drift(&returns, &s.pose) {
+                    for part in &mut self.stretches { part.evidence.corner = [part.evidence.corner[0] + x, part.evidence.corner[1] + y]; }
+                }
+                let Some(part) = self.stretches.iter_mut().rfind(|b| b.number == number) else { continue };
+                part.evidence.edges(&returns, &s.pose);
             }
         }
         self.until = Some(now.max(after));
@@ -518,7 +629,7 @@ impl Memory {
     fn learn(&mut self, s: &Step) {
         self.fit(usize::MAX);
         let sum = self.sum.get_or_insert_with(Evidence::default);
-        sum.clear(&s.pose, 0.);
+        sum.reset(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         sum.unpark(&mut self.covered);
         let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
@@ -1019,7 +1130,7 @@ pub(crate) mod tests {
         // Alongside it shows its height. From 11 m away only its foot returns.
         let mut evidence = Evidence::default();
         let car = |east: f64, north: f64| PoseSample { time: 0., east, north, heading: std::f64::consts::FRAC_PI_2, meters: 0., gap: false };
-        evidence.clear(&car(0., 0.), 0.);
+        evidence.reset(&car(0., 0.), 0.);
         for (i, c) in evidence.cells.iter_mut().enumerate() {
             *c = [1., (0.29 + ((i % SIZE) as f32 * CELL + 0.125 - 35.) * 0.8).clamp(0., 1.)];
         }
@@ -1199,5 +1310,39 @@ pub(crate) mod tests {
         assert!(known(&memory, t).1.outline.lines == known(&sought, t).1.outline.lines);
         println!("{} updates: {:.1} ms, 95 % {:.1}", cost.len(), quantile(&mut cost, 0.5), quantile(&mut cost, 0.95));
         println!("moves {:.1} cm, 90 % {:.1}, 95 % {:.1}, 99 % {:.1}", 100. * quantile(&mut moved, 0.5), 100. * quantile(&mut moved, 0.9), 100. * quantile(&mut moved, 0.95), 100. * quantile(&mut moved, 0.99));
+    }
+
+    /// Returns off a wall across the way, `ahead` metres in front of the car.
+    fn wall_ahead(ahead: f32) -> Vec<ObsPoint> {
+        (-20..=20).map(|k| ObsPoint { x: ahead, y: k as f32 * 0.2, z: 1.2, color: 0 }).collect()
+    }
+
+    #[test]
+    fn faces_follow_the_drift_of_the_pose() {
+        let car = |east| crate::analysis::pose::test_pose(0., east, 0., 0., false);
+        let mut evidence = Evidence::default();
+        evidence.reset(&car(0.), 0.);
+        assert!(evidence.drift(&wall_ahead(6.1), &car(0.)).is_none());
+        for _ in 0..4 { evidence.edges(&wall_ahead(6.1), &car(0.)); }
+        assert!(evidence.drift(&wall_ahead(6.1), &car(0.)).is_none());
+        // As far away as before, though the pose says it came closer.
+        assert_eq!(evidence.drift(&wall_ahead(6.1), &car(0.5)), Some([2, 0]));
+        // It did come closer.
+        assert!(evidence.drift(&wall_ahead(5.6), &car(0.5)).is_none());
+    }
+
+    #[test]
+    fn no_face_is_left_where_the_car_stands_or_sees_road_all_around() {
+        let car = crate::analysis::pose::test_pose(0., 0., 0., 0., false);
+        let mut evidence = Evidence::default();
+        evidence.reset(&car, 0.);
+        for ahead in [3., 6., 7.9] { evidence.edges(&wall_ahead(ahead), &car); }
+        let left = |evidence: &Evidence, ahead: f32| evidence.returns.iter().filter(|r| (evidence.plane(r.at)[0] - f64::from(ahead)).abs() < 0.1).count();
+        // Land everywhere, but the car is there.
+        evidence.clear(&Clear::new(&vec![240; COUNT], &car));
+        assert!((25..35).contains(&left(&evidence, 3.)) && left(&evidence, 6.) == 41);
+        // All road. At the rim nothing says what is beyond.
+        evidence.clear(&Clear::new(&vec![0; COUNT], &car));
+        assert_eq!([3., 6., 7.9].map(|a| left(&evidence, a)), [0, 0, 41]);
     }
 }

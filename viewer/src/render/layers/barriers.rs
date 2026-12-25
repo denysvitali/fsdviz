@@ -425,6 +425,28 @@ fn footing(h: f64) -> f64 {
     h + (low - h) * crate::analysis::terrain::smoothstep(h, 0.9, 1.3)
 }
 
+/// Keeps a run out of the recording car. `run` lies in its scene, (x, z)
+/// from the rear axle with -z ahead. A face that touches the body stands just
+/// off it. One farther in is out of place, and is left out there.
+#[cfg_attr(not(any(target_arch = "wasm32", feature = "native")), allow(dead_code))]
+fn off_car(run: Vec<EdgePoint>, scene: impl Fn(&EdgePoint) -> Vec2, back: impl Fn(Vec2) -> Vec2) -> Vec<Vec<EdgePoint>> {
+    /// Half a wall and a little air, and how far one can be off, metres.
+    const AIR: f32 = 0.2;
+    const OFF: f32 = 0.5;
+    let [half, rear, front] = crate::analysis::barriers::memory::BODY;
+    let (middle, size) = (Vec2::new(0., 0.5 * (rear - front)), Vec2::new(half, 0.5 * (rear + front)) + AIR);
+    let placed: Vec<_> = run.into_iter().map(|p| {
+        let d = scene(&p) - middle;
+        let out = size - d.abs();
+        if out.min_element() <= 0. { return Some(p); }
+        if out.min_element() > OFF { return None; }
+        let d = if out.x < out.y { Vec2::new(size.x.copysign(d.x), d.y) } else { Vec2::new(d.x, size.y.copysign(d.y)) };
+        let at = back(d + middle);
+        Some(EdgePoint { x: at.x.into(), z: at.y.into(), ..p })
+    }).collect();
+    placed.split(Option::is_none).filter(|r| r.len() > 1).map(|r| r.iter().flatten().copied().collect()).collect()
+}
+
 /// Raises a wall to the land right behind it, which it holds back.
 fn hold(wall: &mut [EdgePoint], land: impl Fn(&EdgePoint) -> f64) {
     // The terrain tiles have a point every 1.7 m or so. Closer, they blur the
@@ -922,11 +944,15 @@ mod gpu {
             let posts = |out: &mut Strips, kind: Fence, run: &[EdgePoint]| for ([a, b], along) in sections(run, [new.origin.east, -new.origin.north]) {
                 out.measured(kind, [scene(&a), scene(&b)], 0.5 * (a.h + b.h) as f32, along as f32);
             };
+            let home = frame.inverse();
+            let back = |p: Vec2| home.transform_point3(Vec3::new(p.x, 0., p.y)).xz();
             let mut walls = vec![];
-            for w in &self.faces {
-                let mut now: Vec<_> = w.from.iter().zip(&w.to).map(|(a, b)| {
+            for (w, mut now) in self.faces.iter().flat_map(|w| {
+                let now: Vec<_> = w.from.iter().zip(&w.to).map(|(a, b)| {
                     EdgePoint { x: a.x + (b.x - a.x) * u, z: a.z + (b.z - a.z) * u, h: a.h + (b.h - a.h) * u }
                 }).collect();
+                off_car(now, scene, back).into_iter().map(move |now| (w, now))
+            }) {
                 r.rails.extend(now.iter().map(scene));
                 match w.face {
                     Face::Solid => {
@@ -1174,6 +1200,20 @@ mod tests {
         for h in 0..90 { assert_eq!(footing(f64::from(h) * 0.01), f64::from(h) * 0.01); }
         for h in [1.3, 1.5] { assert!((footing(h) - 0.7).abs() < 1e-9); }
         assert!((0..150).all(|h| (footing(f64::from(h) * 0.01 + 0.01) - footing(f64::from(h) * 0.01)).abs() < 0.03));
+    }
+
+    #[test]
+    fn no_face_stands_in_the_car() {
+        let run = |x: f32| (-8..=8).map(|z| EdgePoint { x: x.into(), z: z.into(), h: 1. }).collect::<Vec<_>>();
+        let off = |x| off_car(run(x), |p| Vec2::new(p.x as f32, p.z as f32), |p| p);
+        assert_eq!(off(2.), [run(2.)]);
+        // Beside it, one that is a little off gives way.
+        let near = off(1.);
+        let within = |p: &EdgePoint| p.x.abs() < 1.2 && (-3.9..1.1).contains(&p.z);
+        assert!(near.len() == 1 && near[0].len() == 17 && !near[0].iter().any(within), "{near:?}");
+        // Right through it, only what is before and behind the car stands.
+        let through = off(0.);
+        assert!(through.len() == 2 && !through.iter().flatten().any(within), "{through:?}");
     }
 
     #[test]
