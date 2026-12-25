@@ -305,32 +305,41 @@ impl<C: Fn() -> bool> Loader<C> {
         self.heartbeat.set_value(now());
     }
 
+    // A long cache operation is making progress as long as pages complete.
+    // Only the active reader may reset the shared stall timer.
+    fn cache_progress(&self) -> bool {
+        if !self.current() {
+            return false;
+        }
+        self.touch();
+        true
+    }
+
     pub async fn cached(
         &mut self,
         identity: &str,
         size: u64,
         read: impl AsyncFnMut(u64, usize) -> Option<Vec<u8>>,
     ) -> bool {
-        self.touch();
-        if self.cache_enabled && self.current() {
-            self.cache = Cache::open(identity, size, read).await;
-            self.touch();
-            if let Some(cache) = &mut self.cache {
-                if let Some(log) = cache.restore(&self.current).await {
-                    self.touch();
-                    self.drive.restore_cache(log);
-                    return true;
-                }
-            }
+        if !self.cache_enabled || !self.cache_progress() {
+            return false;
         }
-        false
+        let Some(mut cache) = Cache::open(identity, size, read).await else { return false };
+        let log = cache.restore(|| self.cache_progress()).await;
+        self.cache = Some(cache);
+        let Some(log) = log else { return false };
+        if !self.cache_progress() {
+            return false;
+        }
+        self.drive.restore_cache(log);
+        true
     }
 
     pub async fn save(&self) -> String {
         self.touch();
         match &self.cache {
             Some(cache) => cache
-                .save(&self.drive, &self.current)
+                .save(&self.drive, || self.cache_progress())
                 .await
                 .unwrap_or_else(|| "Cache unavailable".into()),
             None => String::new(),

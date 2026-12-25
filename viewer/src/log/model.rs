@@ -790,7 +790,8 @@ impl Lanes {
 }
 
 /// Type 23 detection point in cm (car frame).
-#[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+#[derive(bytemuck::Pod, bytemuck::Zeroable, bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BevPoint {
     pub x: i16,
     pub y: i16,

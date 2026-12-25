@@ -4,7 +4,8 @@ use js_sys::{Reflect, Uint8Array};
 use wasm_bindgen::prelude::*;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::log::{archive, Log};
+use crate::log::{archive, Log, Packet};
+use crate::render::frame::release_buffer;
 use crate::ui::model::Drive;
 
 #[wasm_bindgen(module = "/src/ui/view/cache.js")]
@@ -17,7 +18,7 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     async fn read(this: &PageReader, index: usize, next: Option<usize>) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = writePage)]
-    async fn write_page(key: &str, generation: f64, index: usize, bytes: Uint8Array, last: bool) -> Result<f64, JsValue>;
+    async fn write_page(key: &str, generation: f64, index: usize, bytes: &Uint8Array, last: bool) -> Result<f64, JsValue>;
     #[wasm_bindgen(catch, js_name = clearCache)]
     async fn clear_cache() -> Result<(), JsValue>;
 }
@@ -90,6 +91,7 @@ impl Cache {
                 return None;
             }
             if page.len() < n {
+                page.try_reserve_exact(n - page.len()).ok()?;
                 page.resize(n, 0);
             }
             bytes.copy_to(&mut page[..n]);
@@ -109,6 +111,12 @@ impl Cache {
         }
         let mut total = 0;
         let mut page = vec![];
+        // The packet index is usually the largest page. Growing the scratch
+        // buffer one field at a time can leave several old allocations in
+        // Wasm memory, which can never shrink. Leave room for page headers.
+        let packets = drive.records().min((archive::MAX_PAGE / size_of::<Packet>()) as u64);
+        let capacity = (packets as usize * size_of::<Packet>()).next_power_of_two();
+        page.try_reserve_exact(capacity).ok()?;
         let mut generation = self.generation;
         let mut stored = 0.0;
         let pages = archive::pages(&drive.log());
@@ -122,7 +130,9 @@ impl Cache {
                 return Some("Too large to cache".into());
             }
             let bytes = Uint8Array::from(page.as_slice());
-            stored += write_page(&self.key, generation, i, bytes, i + 1 == pages).await.ok()?;
+            let result = write_page(&self.key, generation, i, &bytes, i + 1 == pages).await;
+            release_buffer(bytes);
+            stored += result.ok()?;
             if i == 0 {
                 generation += 1.0;
             }

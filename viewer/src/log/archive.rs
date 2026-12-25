@@ -1,13 +1,13 @@
-//! Disposable, private cache of decoded columns. One page per field keeps
-//! working memory bounded. No packet bytes or parking JPEGs are copied.
+//! Disposable, private cache of decoded columns. Large point clouds and
+//! blobs span several pages. No packet bytes or parking JPEGs are copied.
 //! The block index still addresses the original FSDLOG, including records
 //! whose contents this version of the decoder doesn't understand.
-use super::Log;
+use super::{BevPoint, Column, Log};
 use bincode::{config, Decode, Encode};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 /// Bump when the layout *or decoder semantics* change.
-pub const VERSION: u64 = 13;
+pub const VERSION: u64 = 14;
 pub const MAX_PAGE: usize = 64 << 20;
 
 fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {
@@ -70,27 +70,58 @@ macro_rules! read_field {
     ($field:ident, $data:expr) => { decode($data) };
 }
 
+// The detection points alone can exceed MAX_PAGE. Group their existing
+// chunks into pages of at most 6 MiB. Keep every boundary: a group can
+// leave a gap and the indices in PointGroup span those gaps.
+const POINT_CHUNKS: usize = 8;
+
+fn pack_points(chunks: &[Vec<BevPoint>], page: &mut Vec<u8>) -> Option<()> {
+    for chunk in chunks {
+        encode(bytemuck::cast_slice::<_, u8>(chunk), page)?;
+    }
+    Some(())
+}
+
+fn restore_points(chunks: &mut [Vec<BevPoint>], mut bytes: &[u8]) -> Option<()> {
+    for chunk in chunks {
+        let (data, n): (&[u8], _) = bincode::borrow_decode_from_slice(bytes, config::legacy()).ok()?;
+        let size = size_of::<BevPoint>();
+        if data.is_empty() || data.len() > Column::<BevPoint>::CAP * size || !data.len().is_multiple_of(size) {
+            return None;
+        }
+        *chunk = bytemuck::pod_collect_to_vec(data);
+        bytes = &bytes[n..];
+    }
+    bytes.is_empty().then_some(())
+}
+
 // Assign stable page numbers to both reads and writes. Exhaustive destructuring
 // makes adding a new column a compile error until the layout is updated.
 macro_rules! columns {
     ($($field:ident),+) => {
-        const NAMES: &[&str] = &["header", $(stringify!($field)),+];
+        const NAMES: &[&str] = &["header", "points", $(stringify!($field)),+];
         const FIXED: usize = NAMES.len();
 
         pub fn pages(log: &Log) -> usize {
-            FIXED + log.blobs.chunks.len()
+            FIXED + log.blobs.chunks.len() + log.points.points.chunks.len().div_ceil(POINT_CHUNKS)
         }
 
         pub fn pack(log: &Log, key: u64, index: usize, page: &mut Vec<u8>) -> Option<()> {
-            let Log { blobs, raster_cache: _, contour_cache: _, $($field),+ } = log;
+            let Log { blobs, points, raster_cache: _, contour_cache: _, $($field),+ } = log;
             page.clear();
-            let mut at = 1;
+            let mut at = 2;
             if index == 0 {
-                encode(blobs.chunks.len(), page)?;
+                encode((blobs.chunks.len(), points.points.chunks.len()), page)?;
+            } else if index == 1 {
+                encode((points.frame, &points.packets), page)?;
             } else if index >= FIXED {
-                // Type 21 raster data can exceed the whole rest of the drive.
-                // Reuse the arena's own <=8 MiB allocation boundaries.
-                encode(blobs.chunks.get(index - FIXED)?, page)?;
+                let i = index - FIXED;
+                if let Some(chunk) = blobs.chunks.get(i) {
+                    encode(chunk, page)?;
+                } else {
+                    let group = points.points.chunks.chunks(POINT_CHUNKS).nth(i - blobs.chunks.len())?;
+                    pack_points(group, page)?;
+                }
             } else {
                 $(
                     if at == index {
@@ -111,18 +142,28 @@ macro_rules! columns {
                 return None;
             }
             if index == 0 {
-                let n: usize = decode(bytes)?;
-                if n > 128 {
+                let (blobs, chunks): (usize, usize) = decode(bytes)?;
+                if blobs > 128 || chunks > 2048 {
                     return None;
                 }
-                log.blobs.chunks = vec![vec![]; n];
+                log.blobs.chunks = vec![vec![]; blobs];
+                log.points.points.chunks = vec![vec![]; chunks];
+                return Some(());
+            }
+            if index == 1 {
+                (log.points.frame, log.points.packets) = decode(bytes)?;
                 return Some(());
             }
             if index >= FIXED {
-                *log.blobs.chunks.get_mut(index - FIXED)? = decode(bytes)?;
-                return Some(());
+                let i = index - FIXED;
+                if let Some(chunk) = log.blobs.chunks.get_mut(i) {
+                    *chunk = decode(bytes)?;
+                    return Some(());
+                }
+                let group = log.points.points.chunks.chunks_mut(POINT_CHUNKS).nth(i - log.blobs.chunks.len())?;
+                return restore_points(group, bytes);
             }
-            let mut at = 1;
+            let mut at = 2;
             $(
                 if at == index {
                     log.$field = read_field!($field, bytes)?;
@@ -140,18 +181,68 @@ columns!(
     blocks, start_ms, duration, records, sequence, warning, channels, speed, motion, brakes, openings, poses, engaged,
     interventions, available, gears, tracks, landmarks, objects, signals, lanes, route, remaining,
     nav_states, planner, destination, furniture,
-    notices, compass, proximity, proximity_cm, proximity_records, edges, line_points, lagu, raster, points, forecasts,
+    notices, compass, proximity, proximity_cm, proximity_records, edges, line_points, lagu, raster, forecasts,
     autopark, texts, volumes, parking, targets, matches, map_edges, park_poses
 );
 
 /// Queue large independent columns together so decompression of the next
-/// one can overlap restoration of this one. Only the header and the blob
-/// arena have an ordering dependency. Their page numbers stay unchanged.
+/// one can overlap restoration of this one. Read the header before any
+/// variable-length data so the reader knows how many pages to expect.
 pub fn restore_order() -> [usize; FIXED] {
     let mut order = std::array::from_fn(|i| i);
     order[1..].sort_by_key(|&i| !matches!(NAMES[i],
         "channels" | "tracks" | "lanes" | "proximity" | "edges" | "lagu" | "forecasts" | "texts" | "volumes"));
     order
+}
+
+#[test]
+fn point_pages_preserve_group_offsets_across_gaps() {
+    use super::PointGroup;
+
+    let mut log = Log::default();
+    let cap = Column::<BevPoint>::CAP;
+    let cloud = &mut log.points;
+    cloud.frame = 7;
+    // As when push_group moves a group to a new chunk, each starts
+    // a whole chunk after the last even when the last has room left.
+    for i in 0..=POINT_CHUNKS {
+        let len = cap / 2 + i;
+        let p = BevPoint { x: -(i as i16), y: 200, direction: -99 };
+        cloud.points.chunks.push(vec![p; len]);
+        cloud.packets.stage(PointGroup { kind: 2, color: 1, start: (i * cap) as u32, len: len as u32 }).unwrap();
+        cloud.packets.commit(i as f64, ());
+    }
+    let blob = log.blobs.add(&[23, 5]);
+    let mut page = vec![];
+    let mut restored = Log::default();
+    let fixed = restore_order();
+    assert_eq!(pages(&log), FIXED + 3);
+    for i in fixed.into_iter().chain(FIXED..pages(&log)) {
+        pack(&log, 3, i, &mut page).unwrap();
+        restore(&mut restored, 3, i, &page).unwrap();
+        assert_eq!(pages(&restored), pages(&log));
+    }
+    assert_eq!(restored.blob(blob), log.blob(blob));
+    assert_eq!(restored.points.frame, log.points.frame);
+    for (a, b) in restored.points.packets.all_items().zip(log.points.packets.all_items()) {
+        assert_eq!(a, b);
+        assert_eq!(restored.points.points(a), log.points.points(b));
+    }
+    assert_eq!(restored.points.packets.len(), POINT_CHUNKS + 1);
+    assert!(pack(&log, 3, pages(&log), &mut page).is_none());
+}
+
+#[test]
+fn point_chunks_reject_incomplete_and_trailing_data() {
+    let mut page = vec![];
+    let mut dest = [vec![]];
+    pack_points(&[vec![BevPoint { x: -1, y: 2, direction: 3 }]], &mut page).unwrap();
+    assert!(restore_points(&mut dest, &page[..page.len() - 1]).is_none());
+    page.push(0);
+    assert!(restore_points(&mut dest, &page).is_none());
+    page.clear();
+    encode(&[3u8; 5][..], &mut page).unwrap();
+    assert!(restore_points(&mut dest, &page).is_none());
 }
 
 #[test]
