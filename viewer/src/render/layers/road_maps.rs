@@ -76,24 +76,37 @@ fn ground_tile(mean: u8) -> Vec<u8> {
     pixels
 }
 
-/// `packAggregate`: G = mean height of the next two texels along x,
-/// B along y (wrapping), rounded like a Uint8ClampedArray store.
-fn pack_aggregate(bytes: &mut [u8], width: usize, height: usize) {
+/// `packAggregate`: G = mean height of the next two texels along x, B along y
+/// (wrapping), rounded like a Uint8ClampedArray store. A = the grain lit from
+/// one side, using those neighbours. Unity is 180, so the mip chain converges
+/// on unmodulated asphalt. The page waits for this: plain rows of one channel
+/// each fit the vector instructions.
+fn pack_aggregate(heights: &[u8], width: usize, contrast: f32) -> Vec<u8> {
+    // Half to even.
     let half = |a: u8, b: u8| {
         let s = u16::from(a) + u16::from(b);
-        let q = s / 2;
-        // Round half to even.
-        (if s % 2 == 1 && q % 2 == 1 { q + 1 } else { q }) as u8
+        ((s + (s >> 1 & 1)) >> 1) as u8
     };
-    for y in 0..height {
-        let next = ((y + 1) % height) * width;
-        let after = ((y + 2) % height) * width;
-        for x in 0..width {
-            let i = 4 * (y * width + x);
-            bytes[i + 1] = half(bytes[4 * (y * width + (x + 1) % width)], bytes[4 * (y * width + (x + 2) % width)]);
-            bytes[i + 2] = half(bytes[4 * (next + x)], bytes[4 * (after + x)]);
+    let count = heights.len() / width;
+    let row = |y: usize| &heights[y % count * width..][..width];
+    let mut out = vec![0; 4 * width * count];
+    let [mut wrapped, mut g, mut b, mut a] = [vec![0u8; width + 2], vec![0; width], vec![0; width], vec![0; width]];
+    for (y, out) in out.chunks_exact_mut(4 * width).enumerate() {
+        let own = row(y);
+        wrapped[..width].copy_from_slice(own);
+        wrapped[width..].copy_from_slice(&own[..2]);
+        for ((g, p), q) in g.iter_mut().zip(&wrapped[1..]).zip(&wrapped[2..]) { *g = half(*p, *q); }
+        for ((b, p), q) in b.iter_mut().zip(row(y + 1)).zip(row(y + 2)) { *b = half(*p, *q); }
+        for (((lit, a), b), c) in a.iter_mut().zip(own).zip(&g).zip(&b) {
+            let [a, b, c] = [*a, *b, *c].map(f32::from);
+            let gain = (contrast * (a - LEVEL) + 0.6 * (0.81 * (b - a) - 0.59 * (c - a))) / 255.;
+            let gain = if gain < -0.29 { -0.29 } else { gain };
+            let gain = if gain > 0.34 { 0.34 } else { gain };
+            *lit = (180. * (1. + gain) + 0.5) as u32 as u8;
         }
+        for ((((p, r), g), b), a) in out.as_chunks_mut::<4>().0.iter_mut().zip(own).zip(&g).zip(&b).zip(&a) { *p = [*r, *g, *b, *a]; }
     }
+    out
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -195,19 +208,7 @@ fn live_aggregate() -> Vec<u8> {
             px[0] = (base + (1. - t) * row(v) + t * row(v + 1)).round() as u8;
         }
     }
-    pack_aggregate(&mut rgba, GRAIN, GRAIN);
-    light_grain(&mut rgba, 1.06);
-    rgba
-}
-
-/// A = the grain lit from one side, using the packed neighbours. Unity is
-/// 180, so the mip chain converges on unmodulated asphalt.
-fn light_grain(rgba: &mut [u8], contrast: f32) {
-    for p in rgba.chunks_exact_mut(4) {
-        let [a, b, c] = [p[0], p[1], p[2]].map(f32::from);
-        let gain = contrast * (a - LEVEL) + 0.6 * (0.81 * (b - a) - 0.59 * (c - a));
-        p[3] = (180. * (1. + (gain / 255.).clamp(-0.29, 0.34))).round() as u8;
-    }
+    pack_aggregate(&rgba.iter().step_by(4).copied().collect::<Vec<_>>(), GRAIN, 1.06)
 }
 
 /// Mean height of the aggregate.
@@ -216,15 +217,14 @@ const LEVEL: f32 = 91.;
 /// The asphalt photo as a seamless aggregate for recorded light. Its cracks
 /// would repeat along the road and read as markings, so sound cells of the
 /// same photo cover them. Broad stains are levelled for the same reason.
-fn photo_aggregate(rgba: &mut [u8], width: usize, height: usize) {
+fn photo_aggregate(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
     const CELL: usize = 8;
     let (cols, rows) = (width / CELL, height / CELL);
     let red: Vec<f32> = rgba.chunks_exact(4).map(|p| f32::from(p[0])).collect();
     let mut cells = vec![0f32; cols * rows];
-    for (i, v) in red.iter().enumerate() {
-        let (x, y) = (i % width / CELL, i / width / CELL);
-        if x < cols && y < rows {
-            cells[y * cols + x] += v / (CELL * CELL) as f32;
+    for (y, row) in red.chunks_exact(width).take(rows * CELL).enumerate() {
+        for (cell, values) in cells[y / CELL * cols..].iter_mut().zip(row.as_chunks::<CELL>().0) {
+            *cell += values.iter().sum::<f32>() / (CELL * CELL) as f32;
         }
     }
     let around = |field: &dyn Fn(usize) -> f32, x: usize, y: usize, r: usize| {
@@ -235,30 +235,37 @@ fn photo_aggregate(rgba: &mut [u8], width: usize, height: usize) {
     let broad: Vec<f32> = (0..cols * rows).map(|i| around(&|j| cells[j], i % cols, i / cols, 4)).collect();
     let dark: Vec<f32> = cells.iter().zip(&broad).map(|(c, b)| if b - c > 11. { 1. } else { 0. }).collect();
     let cracked: Vec<bool> = (0..cols * rows).map(|i| around(&|j| dark[j], i % cols, i / cols, 1) > 0.).collect();
-    // Interpolated between cell centres, so no cell edge shows.
-    let level = |x: usize, y: usize| {
-        let at = |v: usize, n: usize| {
-            let p = (v as f32 + 0.5) / CELL as f32 - 0.5 + n as f32;
-            (p as usize, p.fract())
-        };
-        let ((i, u), (j, v)) = (at(x, cols), at(y, rows));
-        let b = |i: usize, j: usize| broad[j % rows * cols + i % cols];
-        (b(i, j) * (1. - u) + b(i + 1, j) * u) * (1. - v) + (b(i, j + 1) * (1. - u) + b(i + 1, j + 1) * u) * v
+    // Interpolated between cell centres, so no cell edge shows. The page waits
+    // for all of this: work out where a pixel lies once per column and row.
+    let between = |v: usize, n: usize| {
+        let p = (v as f32 + 0.5) / CELL as f32 - 0.5 + n as f32;
+        (p as usize % n, (p as usize + 1) % n, p.fract())
     };
+    let across: Vec<_> = (0..width).map(|x| between(x, cols)).collect();
+    let mut level = vec![0f32; width];
     // A sound cell along the row. The fixed stride keeps neighbours together.
     let source = |x: usize, y: usize| {
         (0..cols).map(|k| y * cols + (x + k * 11) % cols).find(|&i| !cracked[i]).unwrap_or(y * cols + x)
     };
     let sources: Vec<usize> = (0..cols * rows).map(|i| source(i % cols, i / cols)).collect();
-    for y in 0..rows * CELL {
-        for x in 0..cols * CELL {
-            let from = sources[y / CELL * cols + x / CELL] % cols * CELL + x % CELL;
-            let grain = red[y * width + from] - level(from, y);
-            rgba[4 * (y * width + x)] = (LEVEL + grain).round().clamp(0., 255.) as u8;
+    let mut heights: Vec<u8> = rgba.iter().step_by(4).copied().collect();
+    for (y, out) in heights.chunks_exact_mut(width).take(rows * CELL).enumerate() {
+        let (j, below, v) = between(y, rows);
+        let [top, bottom] = [j, below].map(|j| &broad[j * cols..][..cols]);
+        for (level, &(i, right, u)) in level.iter_mut().zip(&across) {
+            *level = (top[i] * (1. - u) + top[right] * u) * (1. - v) + (bottom[i] * (1. - u) + bottom[right] * u) * v;
+        }
+        let row = &red[y * width..][..width];
+        for (cell, &source) in out.as_chunks_mut::<CELL>().0.iter_mut().zip(&sources[y / CELL * cols..][..cols]) {
+            let from = source % cols * CELL..(source % cols + 1) * CELL;
+            for ((p, red), level) in cell.iter_mut().zip(&row[from.clone()]).zip(&level[from]) {
+                let height = LEVEL + (red - level) + 0.5;
+                let height = if height < 0. { 0. } else { height };
+                *p = if height > 255. { 255. } else { height } as u32 as u8;
+            }
         }
     }
-    pack_aggregate(rgba, width, height);
-    light_grain(rgba, 1.0);
+    pack_aggregate(&heights, width, 1.)
 }
 
 impl RoadMaps {
@@ -301,8 +308,8 @@ impl RoadMaps {
             let turf = pixels(turf.bytes().await, None).await;
             let mut m = maps.borrow_mut();
             match asphalt {
-                Ok((mut rgba, w, h)) => {
-                    photo_aggregate(&mut rgba, w as usize, h as usize);
+                Ok((rgba, w, h)) => {
+                    let rgba = photo_aggregate(&rgba, w as usize, h as usize);
                     m.photo = Some(tile(&kit, w, h, &rgba));
                     m.bytes += tile_bytes(w, h);
                 }
@@ -346,7 +353,7 @@ impl RoadMaps {
                         let (wu, hu) = (w as usize, h as usize);
                         flip_rows(&mut rgba, wu, hu);
                         if name == "asphalt" {
-                            photo_aggregate(&mut rgba, wu, hu);
+                            rgba = photo_aggregate(&rgba, wu, hu);
                         }
                         let view = tile(&kit, w, h, &rgba);
                         let mut m = maps.borrow_mut();
@@ -450,7 +457,7 @@ mod tests {
             let speckle = ((x * 7919 + y * 104_729) % 41) as f32 - 20.;
             p[0] = if (60..66).contains(&x) { 12 } else { (84. + stain + speckle) as u8 };
         }
-        photo_aggregate(&mut rgba, N, N);
+        let rgba = photo_aggregate(&rgba, N, N);
         let mean = |x: std::ops::Range<usize>, y: std::ops::Range<usize>, c: usize| {
             let count = (x.len() * y.len()) as f32;
             y.flat_map(|y| x.clone().map(move |x| (x, y))).map(|(x, y)| f32::from(rgba[4 * (y * N + x) + c])).sum::<f32>() / count
