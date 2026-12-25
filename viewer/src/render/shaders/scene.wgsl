@@ -397,22 +397,13 @@ fn shadow_tap(uv: vec2f, texels: vec2f, z: f32) -> f32 {
     return textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texels * frame.sun.w, z);
 }
 
-// A soft edge about 24 cm wide: 3 × 3 taps, 2.2 texels apart, turned by
-// atan(1/3) so that no two line up along an upright or level edge and it
-// shows no steps. The centre and corners leave no gap a pole's shadow could
-// slip through, so where they agree the other four taps are skipped.
+// A soft edge about 28 cm wide from four taps on a rotated grid. The sampler
+// blends 2 × 2 texels, so each tap is a ramp a texel wide, and along either
+// axis the four follow each other 1.2 texels apart. At 1.0 the edge looks
+// hard, at 1.4 double.
 fn penumbra(uv: vec2f, z: f32) -> f32 {
-    let u = 0.7;
-    let centre = shadow_tap(uv, vec2f(0.0), z);
-    let corners = shadow_tap(uv, vec2f(2.0, 4.0) * u, z) + shadow_tap(uv, vec2f(4.0, -2.0) * u, z)
-        + shadow_tap(uv, vec2f(-2.0, -4.0) * u, z) + shadow_tap(uv, vec2f(-4.0, 2.0) * u, z);
-    let agreed = centre + corners;
-    if (agreed <= 0.0 || agreed >= 5.0) {
-        return centre;
-    }
-    let sides = shadow_tap(uv, vec2f(3.0, 1.0) * u, z) + shadow_tap(uv, vec2f(-1.0, 3.0) * u, z)
-        + shadow_tap(uv, vec2f(-3.0, -1.0) * u, z) + shadow_tap(uv, vec2f(1.0, -3.0) * u, z);
-    return (4.0 * centre + 2.0 * sides + corners) / 16.0;
+    return 0.25 * (shadow_tap(uv, vec2f(0.6, 1.8), z) + shadow_tap(uv, vec2f(1.8, -0.6), z)
+        + shadow_tap(uv, vec2f(-0.6, -1.8), z) + shadow_tap(uv, vec2f(-1.8, 0.6), z));
 }
 
 // Real scenery near the car opens the `stock` haze at `r` metres

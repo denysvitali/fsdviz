@@ -56,24 +56,24 @@ fn asphalt_uv(xy: vec2f) -> vec2f {
 const ASPHALT_ALBEDO: vec3f = vec3f(0.084, 0.082, 0.080);
 
 // The aggregate, about 0 on average: photographed stones near true scale and
-// a turned, wider copy against visible repeats, over soft patches of wear.
+// a turned, wider copy against visible repeats. `asphalt_tone` has the wear.
 // Mips average the stones out. `d` is the footprint of `xy` in screen x and y.
 fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f32 {
     let turn = mat2x2f(0.8, -0.6, 0.6, 0.8) * (1.0 / 13.0);
     let stones = textureSampleGrad(map, tiles, xy / 4.6, d.xy / 4.6, d.zw / 4.6).a * (255.0 / 180.0) - 1.0;
     let coarse = textureSampleGrad(map, tiles, turn * xy, turn * d.xy, turn * d.zw).r - 91.0 / 255.0;
-    let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
     if (!REPLAY) {
+        let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
         return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
     }
-    return clamp(0.90 * stones + 0.60 * coarse + 0.10 * wear, -0.28, 0.34);
+    return clamp(0.90 * stones + 0.60 * coarse, -0.28, 0.34);
 }
 
-// A carriageway's tone, about 1 on average: broad fading and stains, and the
+// A carriageway's tone, about 1 on average: broad fading and wear, and the
 // odd crack sealed with bitumen. `d` as above.
 fn asphalt_tone(xy: vec2f, d: vec4f) -> f32 {
     let foot = max(length(d.xy), length(d.zw));
-    let tone = 1.0 + 0.20 * (cloud_noise(xy * vec2f(0.083, 0.071)) - 0.5) + 0.12 * (cloud_noise(xy.yx * 0.43) - 0.5);
+    let tone = 1.0 + dot(noise_octaves(xy * vec2f(0.083, 0.071)) - 0.5, vec2f(0.20, 0.16));
     let cell = floor(xy / 8.0);
     let seed = cloud_hash(cell);
     if (seed > 0.2 || foot > 0.2) { return tone; }
