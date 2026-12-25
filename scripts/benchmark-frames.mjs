@@ -23,7 +23,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
-import { zoom } from "./replay-page.mjs";
+import { watchModels, zoom } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const limit = (name) => {
@@ -168,6 +168,7 @@ try {
   page.setDefaultTimeout(120000);
   let failure;
   page.on("pageerror", (e) => (failure ??= e));
+  watchModels(page, (e) => (failure ??= e));
   let [mapTiles, overtureRanges] = [0, 0];
   page.on("response", (r) => {
     mapTiles += Number(r.status() === 200 && r.url().includes("openfreemap") && r.url().endsWith(".pbf"));
@@ -307,6 +308,7 @@ try {
   if (!realtime) await page.addStyleTag({ content: "html { visibility: hidden }" });
   // Map tiles and models arrive while paused.
   await page.waitForTimeout(6000);
+  if (failure) throw failure;
   const cdp = args.includes("--profile") ? await page.context().newCDPSession(page) : null;
   await cdp?.send("Profiler.enable");
   await cdp?.send("Profiler.setSamplingInterval", { interval: 500 });

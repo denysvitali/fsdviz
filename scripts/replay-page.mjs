@@ -59,6 +59,16 @@ export async function launch(auto) {
   });
 }
 
+// A failed download can leave perfectly playable traffic made of boxes.
+// Reject those measurements and pictures without logging request URLs.
+export function watchModels(page, fail) {
+  const missing = (request) => {
+    if (new URL(request.url()).pathname.endsWith(".glb")) fail(Error("A scene model failed to load"));
+  };
+  page.on("requestfailed", missing);
+  page.on("response", (r) => { if (r.status() >= 400) missing(r.request()); });
+}
+
 /**
  * Opens the site at `url` with `recording` loaded and the view from `options` applied.
  * `init` runs in the page before its scripts. `check()` throws the first
@@ -76,6 +86,7 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
     // Cached tiles can cover several adjacent frames. Reject a mixed run
     // and never print request URLs, which include the key and session.
     let failure, rendering;
+    watchModels(page, (e) => (failure ??= e));
     const stats = { tiles: 0, overtureRanges: 0 };
     let satelliteSession = false;
     if (o.google) {
