@@ -157,6 +157,11 @@ pub fn LayersPanel(
                             </Show>
                             <Show when=move || has(Layer::RealBuildings)>
                                 <small>{crate::scenery::BUILDINGS_CREDIT}</small>
+                                <small>
+                                    "Trees on the map · "
+                                    <a href=crate::scenery::CANOPY_SOURCE target="_blank" rel="noreferrer">{crate::scenery::CANOPY_CREDIT}</a>
+                                    ", placed one by one from its canopy heights"
+                                </small>
                             </Show>
                             <Show when=move || has(Layer::Hills)>
                                 <Show when=move || !has(Layer::RealBuildings)>

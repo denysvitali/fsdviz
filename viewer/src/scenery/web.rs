@@ -6,7 +6,7 @@
 //! and the HTTP cache only; the key goes to tile.googleapis.com only.
 use super::cache::{Fetched, TileKey, TileSource, MAX_TILE_BYTES};
 use super::google::{self, Admit, Client};
-use super::tile::{google_session_url, google_tile_url, openfreemap_template, Google, Source, MAX_TILEJSON, OPENFREEMAP_TILEJSON};
+use super::tile::{google_session_url, google_tile_url, openfreemap_template, Google, Source, TileId, MAX_TILEJSON, OPENFREEMAP_TILEJSON};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -17,6 +17,12 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 extern "C" {
     #[wasm_bindgen(catch, js_name = overtureTile)]
     async fn overture_tile(theme: &str, z: u8, x: u32, y: u32) -> Result<JsValue, JsValue>;
+}
+
+#[wasm_bindgen::prelude::wasm_bindgen(module = "/src/scenery/canopy.js")]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = canopyTile)]
+    async fn canopy_tile(x: u32, y: u32) -> Result<JsValue, JsValue>;
 }
 
 pub const PERSIST_BYTES: usize = 64 << 20;
@@ -85,9 +91,14 @@ impl TileSource for WebSource {
             Source::OvertureRoads => Some("transportation"),
             _ => None,
         };
-        if let Some(theme) = theme {
+        if theme.is_some() || key.source == Source::Canopy {
             spawn_local(async move {
-                let result = match overture_tile(theme, key.tile.z, key.tile.x, key.tile.y).await {
+                let TileId { z, x, y } = key.tile;
+                let answer = match theme {
+                    Some(theme) => overture_tile(theme, z, x, y).await,
+                    None => canopy_tile(x, y).await,
+                };
+                let result = match answer {
                     Ok(value) if !value.is_undefined() => Fetched::Ok(js_sys::Uint8Array::new(&value).to_vec()),
                     Ok(_) => Fetched::Missing,
                     Err(_) => Fetched::Failed,

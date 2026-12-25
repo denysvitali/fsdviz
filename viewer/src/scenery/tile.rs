@@ -39,6 +39,9 @@ pub enum Source {
     /// Terrain heights (elevation.rs), only with their layer on.
     #[cfg(target_arch = "wasm32")]
     Mapterhorn = 7,
+    /// Heights of trees (canopy.rs).
+    #[cfg(target_arch = "wasm32")]
+    Canopy = 8,
 }
 
 impl Source {
@@ -57,6 +60,8 @@ impl Source {
             Source::OvertureBase => 13,
             #[cfg(target_arch = "wasm32")]
             Source::Mapterhorn => super::elevation::ZOOM,
+            #[cfg(target_arch = "wasm32")]
+            Source::Canopy => super::canopy::ZOOM,
             Source::SwissImage => 20,
             Source::Esri => 19,
             Source::Google => 20,
@@ -74,7 +79,7 @@ impl Source {
             #[cfg(target_arch = "wasm32")]
             Source::Mapterhorn => MAPTERHORN,
             #[cfg(target_arch = "wasm32")]
-            Source::Overture | Source::OvertureBase | Source::OvertureRoads => return None,
+            Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Canopy => return None,
         };
         Some(template.replace("{z}", &tile.z.to_string()).replace("{x}", &tile.x.to_string()).replace("{y}", &tile.y.to_string()))
     }
@@ -87,7 +92,7 @@ impl Source {
     /// Extra detail with a fallback: its failures never pause other providers.
     pub fn optional(self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn);
+        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy);
         #[cfg(not(target_arch = "wasm32"))]
         false
     }

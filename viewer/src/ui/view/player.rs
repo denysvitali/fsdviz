@@ -1089,6 +1089,7 @@ fn Credits(s: State) -> impl IntoView {
         let google = layers.photos() && crate::scenery::google::settings().active().is_some();
         [
             (layers.has(Layer::RealBuildings), "© OpenStreetMap · OpenMapTiles · OpenFreeMap · Overture"),
+            (layers.has(Layer::RealBuildings) && layers.mode().uses_map(), "Meta, WRI (CC BY)"),
             (layers.has(Layer::RealBuildings) && layers.has(Layer::Hills), crate::scenery::TERRAIN_CREDIT),
             (layers.photos(), "© swisstopo · Esri, Vantor, Earthstar Geographics"),
             (google, "© Google"),

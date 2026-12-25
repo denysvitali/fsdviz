@@ -357,7 +357,7 @@ struct Signature {
     live: bool,
     generation: u64,
     /// `Nearby::revision` and `loaded`.
-    details: [u64; 2],
+    details: [u64; 3],
     alignment: Nudge,
     aerial: bool,
     mode: DisplayMode,
@@ -557,7 +557,7 @@ impl SceneLayer for RealBuildings {
             quality: f.quality,
             live: r.live.is_some(),
             generation: r.scenery.generation(),
-            details: [r.scenery.details.revision, r.scenery.details.loaded],
+            details: [r.scenery.details.revision, r.scenery.details.loaded, r.scenery.details.canopy.revision],
             alignment,
             aerial: f.layers.photos(),
             pending: r.scenery.details.pending,
@@ -744,7 +744,7 @@ impl SceneLayer for RealBuildings {
                 Data::Planned(plan) => Some(&**plan),
                 _ => None,
             });
-            self.busy |= self.grove.borrow_mut().tend(geo.car(), plan, &r.scenery.details, !BROWSER_DETAIL && !mapped);
+            self.busy |= self.grove.borrow_mut().tend(geo.car(), plan, &r.scenery.details, !BROWSER_DETAIL && !mapped, crate::render::now_ms());
         }
 
         // Warm the street texture and nearby plantings while the map

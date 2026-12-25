@@ -53,9 +53,10 @@ impl SceneLayer for StreetDetails {
             });
             if !more || !r.turn.more(crate::render::now_ms()) { break more; }
         };
+        let waiting = details.canopy.update(car, &road, crate::render::now_ms(), |id| r.scenery.optional(Source::Canopy, id));
         let changed = (details.revision, details.loaded, details.pending) != old;
         r.scenery.details = details;
         if changed { r.turn.take(); }
-        if busy || changed { r.request_redraw(); }
+        if busy || changed || waiting { r.request_redraw(); }
     }
 }

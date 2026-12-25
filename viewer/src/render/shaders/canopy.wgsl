@@ -10,6 +10,7 @@ const CYPRESS = 1u;
 const CONIFER = 2u;
 const ORNAMENTAL = 3u;
 const BUSH = 4u;
+const THICKET = 5u; // the edge of a wood: leaves hide the trunk
 
 struct Leaf {
     @builtin(position) clip: vec4f,
@@ -61,6 +62,7 @@ fn crown_base(species: u32) -> f32 {
         case CONIFER: { return 0.10; }
         case ORNAMENTAL: { return 0.34; }
         case BUSH: { return -0.22; }
+        case THICKET: { return -0.30; }
         default: { return 0.25; }
     }
 }
@@ -141,7 +143,7 @@ fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner 
         let turn = 2.0 * PI * fract(k * 0.5698403 + seed * 7.0);
         let y = select(spread * 2.0 - 1.0, 1.0 - 2.0 * sqrt(spread), species == CONIFER);
         // Large boughs swell the round crowns unevenly.
-        let bough = select(0.0, 0.13, species == BROADLEAF) * sin(turn * 2.0 + seed * 40.0) * cos(y * 4.0 + seed * 17.0);
+        let bough = select(0.0, 0.13, species == BROADLEAF || species == THICKET) * sin(turn * 2.0 + seed * 40.0) * cos(y * 4.0 + seed * 17.0);
         let reach = crown_width(species, y) * (1.0 + bough);
         let shell = vec3f(cos(turn) * reach, y, sin(turn) * reach);
         let outward = normalize(shell / vec3f(radius, half_height, radius));
@@ -205,8 +207,16 @@ fn habit(species: u32, seed: f32) -> Habit {
         case CONIFER: { return Habit(vec3f(0.034, 0.062, 0.034), vec3f(0.115, 0.080, 0.060), 0.10, 0.0, 1.0, 0.0); }
         case ORNAMENTAL: { return Habit(vec3f(0.074, 0.110, 0.046), brown, 0.32, 0.10, 1.0, 0.2); }
         case BUSH: { return Habit(vec3f(0.056, 0.092, 0.040), brown, -0.22, 0.10, 1.0, 0.1); }
-        default: {}
+        case THICKET: {
+            var bushy = broadleaf(seed, brown);
+            bushy.base = -0.30;
+            return bushy;
+        }
+        default: { return broadleaf(seed, brown); }
     }
+}
+
+fn broadleaf(seed: f32, brown: vec3f) -> Habit {
     if (seed < 0.32) {
         return Habit(vec3f(0.068, 0.106, 0.044), vec3f(0.270, 0.255, 0.200), 0.32, 0.06, 1.0, 0.1);
     }
@@ -255,7 +265,7 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
     out.fork = height * max(kind.base, 0.0) * 0.86;
     if (quad == 0u) {
         // Wide enough for the branches, which fs_canopy cuts out.
-        let top = select(height * (max(kind.base, 0.0) + 0.55 * (1.0 - kind.base)), 0.0, species == BUSH);
+        let top = select(height * (max(kind.base, 0.0) + 0.55 * (1.0 - kind.base)), 0.0, species == BUSH || species == THICKET);
         let width = select(0.62 * size.x, trunk_width(height), toward_sun || species == CONIFER || species == CYPRESS);
         out.uv = vec2f(corner.x * width, select(-0.05, top, corner.y > 0.0));
         out.world = foot + right * out.uv.x + vec3f(0.0, out.uv.y, 0.0);
@@ -358,7 +368,7 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
 
 // Half the width of a trunk above its flare, metres.
 fn trunk_width(height: f32) -> f32 {
-    return 0.013 * height + 0.03;
+    return 0.03 + 0.013 * min(height, 12.0) + 0.005 * max(height - 12.0, 0.0);
 }
 
 fn corner_of(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {

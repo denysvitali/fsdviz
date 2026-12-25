@@ -178,6 +178,10 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - Few street trees are mapped. A recording shows their trunks: [narrow things](../viewer/src/render/layers/laid/trunks.rs) at least 1.5 m high, where returns stop. So are lamp posts, signs and gates, so it takes five or more in a row within 3 m of the kerb, evenly 4.5 to 12 m apart and away from mapped buildings. Each tree stands where its trunk was measured, and gaps stay open for driveways. On three drives that found two avenues, both real, and missed rows of up to four trees.
 - A recorded guard rail replaces mapped rails within 5 m and other barriers within 2.5 m.
 - Woodland fills on a jittered 6.5 m grid. Unmapped land within 18 m of a small house counts as its garden. Gardens and parks get scattered trees and bushes, in **Hybrid** and **Satellite** also where the photo is mottled green. In four Swiss places, trees over 3 m, mostly 9–16 m tall, stood in 22–47% of the 6.5 m cells around small houses (swisstopo's surface model). Our gardens stay a little barer to keep the road in view.
+- On the web's map the real trees stand instead: [`crowns.rs`](../viewer/src/render/layers/greenery/crowns.rs) reads their place, height and width from [canopy heights](../viewer/src/scenery/canopy.rs) at 0.8 m a pixel, everywhere on earth. One peak is one tree. A wood gets about one per 6.5 m cell, and its edge and hedgerows (`Thicket`) have leaves down to the ground. The map's own trees keep their place and take their height from there.
+  - A trunk moves up to 3 m off a road or footway below its crown, or is left out. Crowns stay off walls. The drawn kerb and the drivable area clear what is left, as for any plant.
+  - Growth under 2 m is noise, so only a few shrubs are invented. The photos are from 2005 to 2020: a felled wood still stands, a young one doesn't. A chunk without any heights where the map has a wood is a gap in the data and keeps the map's.
+  - Planting waits up to 4 s for a tile, then goes by the map as below. A tile that comes later replaces that gently.
 - Planted once per 100 m chunk from the map and the first photo, two chunks a frame. Zoom and time never move a tree.
 - Clear of roads, footways and buildings. Nothing invented grows within about 4 m of a mapped road: kerbs, driveways and junction mouths are not on the map.
 - What the drawn kerb, a recording's pavement or a vehicle standing beside its road covers goes for good, until a seek. Live, eight more [scans](../viewer/src/analysis/open_road.rs) within 35 m must find open road at a trunk than not (at least 1.6 s). One scan alone errs more often than not. Plants fade in and out, also when a photo or a better tile replaces them. Lane estimates and a lost street match hide nothing.
@@ -230,11 +234,11 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 ## Privacy
 
-- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, (with **Real ground height**) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, imagery tiles ~200 m. A replay asks for the streets and land along its next 500 m, too. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
+- Tile requests reveal the area you view to OpenFreeMap, Overture (Amazon S3), swisstopo, Esri, Source Cooperative (trees on the map), (with **Real ground height**) Mapterhorn and (with a key) Google: z14 street, building and bridge tiles are ~1.6 km wide, z13 land tiles ~3.3 km, z15 terrain tiles ~0.8 km, z16 canopy tiles ~400 m, imagery tiles ~200 m. A replay asks for the streets and land along its next 500 m, too, and for the canopy within 120 m of them. They carry no cookies; no referrer except the browser's origin to Google (referrer-restricted keys need it).
 - Mapterhorn [keeps addresses and tile paths](https://mapterhorn.com/privacy-policy) for up to 30 days.
 - Turn both layers off to send no requests. The AP pane: `fsd viz ours --no-scenery`.
-- Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Esri and Google use memory and the browser HTTP cache only.
-- The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn. Its Live view never asks for terrain, and a replay opened there stays flat.
+- Browsers keep OpenFreeMap and SWISSIMAGE tiles in the Cache API (64 MiB, oldest out first, HTTPS pages only). Overture, Source Cooperative, Esri and Google use memory and the browser HTTP cache only.
+- The dashboard's CSP allows exactly these hosts in `connect-src`, except Mapterhorn and Source Cooperative (`https://data.source.coop`). Its Live view never asks for terrain, and a replay opened there stays flat. Trees come from the map alone there.
 
 ## Sources
 
@@ -244,6 +248,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 | Building details | worldwide, Full browser views | [Overture Maps Buildings](https://docs.overturemaps.org/examples/overture-tiles/) via PMTiles | 14 |
 | Trees, lamps, crossings, barriers, land use, water | Full browser views with a map | Overture `base` | 13 |
 | Classified roads: width, direction, surface, structure, cover | Full browser views with a map | Overture `transportation` | 14 |
+| Trees | Full browser views with a map | [Canopy heights](https://source.coop/tge-labs/meta-chm-v2) of Meta and WRI, 512 px | 16 |
 | Terrain | Browser with **Real ground height**, where zoom 15 exists | [Mapterhorn](https://mapterhorn.com) elevation, 512 px lossless WebP in Terrarium encoding | 15 |
 | Imagery | everywhere | [Google Map Tiles API](https://developers.google.com/maps/documentation/tile/2d-tiles-overview) satellite (§ Google) | ≤ 20 |
 | Imagery | fallback: tile wholly inside Switzerland | [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) WMTS, EPSG:3857 | ≤ 20 |
@@ -251,11 +256,12 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 
 - The browser requests byte ranges from the pinned [Overture archives](../viewer/src/scenery/overture.js) for release `2026-12-16.0`. Reject non-range replies and tiles over 4 MiB compressed or decoded. Keep OpenFreeMap on missing, oversized or invalid tiles and network errors. Recheck the archives when updating the release.
 - `base` and `transportation` tiles are mostly provenance (central Paris: 17 MB decoded). They may take 6 MiB compressed and 24 MiB decoded in the browser. `slim` drops unread layers, features and values in slices of 4 ms, and the viewer gets at most 4 MiB (Paris: 1.4 MB).
-- Skip Overture's `land_cover` layer: ESA WorldCover is CC BY and not credited.
+- Overture's `land_cover` (ESA WorldCover, 10 m) adds nothing to the canopy heights: skipped.
+- Canopy heights: [CHMv2](https://registry.opendata.aws/dataforgood-fb-forestsv2/) by Meta and the World Resources Institute, CC BY 4.0. Their bucket allows no browsers, so [`canopy.js`](../viewer/src/scenery/canopy.js) reads Taylor Geospatial's [copy](https://source.coop/tge-labs/meta-chm-v2), also CC BY 4.0. One GeoTIFF per z10 tile: 40 KB of index once, then 20–60 KB per z16 tile, some 0.2 MB per kilometre of a drive. At most 160 KB per tile and 48 MB per visit.
 - OpenFreeMap's current build comes from its TileJSON (`https://tiles.openfreemap.org/planet`, `tiles[0]`), resolved once and again when a tile returns 404.
 - Switzerland is a coarse outline drawn inside the border: SWISSIMAGE outside it is a blurred filler. Out-of-bounds tiles answer 400 → missing → Esri.
 - Esri's grey "Map data not yet available" tile counts as missing.
-- Credits, on the scene and in full in the Layers panel: © OpenStreetMap contributors (ODbL) · OpenFreeMap · OpenMapTiles; SWISSIMAGE © swisstopo; Esri, Vantor, Earthstar Geographics, and the GIS User Community (Esri asks for no offline tile export); © Mapterhorn with a link to its [national surveys](https://mapterhorn.com/attribution).
+- Credits, on the scene and in full in the Layers panel: © OpenStreetMap contributors (ODbL) · OpenFreeMap · OpenMapTiles; SWISSIMAGE © swisstopo; Esri, Vantor, Earthstar Geographics, and the GIS User Community (Esri asks for no offline tile export); canopy heights © Meta, World Resources Institute, Taylor Geospatial (CC BY 4.0) with a link to the source; © Mapterhorn with a link to its [national surveys](https://mapterhorn.com/attribution).
 - Test tiles `base-13-4285-2879.pbf` and `transportation-14-8570-5759.pbf` — cut from Overture at a roundabout in Lucerne without provenance, © OpenStreetMap contributors, ODbL.
 - Test tile [`14-8549-5810.pbf`](../viewer/src/scenery/testdata/14-8549-5810.pbf) — unmodified OpenFreeMap tile, © OpenStreetMap contributors, ODbL.
 
@@ -330,7 +336,7 @@ Only the standalone Satellite view with vector scenery explicitly disabled can [
 - Features belong to the tile that holds them: points and lines stop at its edge. Underground features are skipped. Road attributes that cover part of a segment split it there. Where they lie on a segment that crosses tiles follows from its length, added up over them ([`segments.rs`](../viewer/src/scenery/mvt/segments.rs)); a tile decoded too early is read once more. Until then, or with an end out of reach, they apply when they cover over half of it.
 - Overture has no roundabout flag. [`roundabouts.rs`](../viewer/src/scenery/mvt/roundabouts.rs) follows the drawn direction round a circle. A ring has one road class above service. Without one-way tags it needs two arms. Rings cut by the tile's buffer are missed.
 - Crossings count as zebras only when tagged as marked. Without a colour tag they are yellow in Switzerland and white elsewhere.
-- Overture and Mapterhorn failures retry after 2 s, doubling to 5 min, and never pause the other providers. A replay takes late buildings for only 15 s, so a long wait would leave the plain ones standing.
+- Overture, canopy and Mapterhorn failures retry after 2 s, doubling to 5 min, and never pause the other providers. A replay takes late buildings for only 15 s, so a long wait would leave the plain ones standing.
 - MVT decoder (`mvt.rs`) — building outlines and holes with heights (1 Mi points and 256 Ki rings), bridge lines (8,192 points and 512 lines), streets (16,384 points and 2,048 lines).
 
 ## Native protocol

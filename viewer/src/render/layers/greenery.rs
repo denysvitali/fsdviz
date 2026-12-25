@@ -2,6 +2,7 @@
 //! (docs/scenery.md § Greenery). [`grove::Grove`] is shared: the building
 //! layer plants it from the map, the aerial layer adds the photo's greenery,
 //! and this layer, after both, clears the road and draws it.
+pub mod crowns;
 pub mod grove;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod hedges;
@@ -29,6 +30,8 @@ mod layer {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    /// Leaf cards of a tree inside a wood.
+    const HIDDEN: f32 = 9.;
     /// Fences are too thin to see from farther away.
     const FENCES: f32 = 130.;
     /// Fast draws less, closer, with at most the middle level's cards.
@@ -168,7 +171,7 @@ mod layer {
                     if grown <= 0. || distance > SHADOW && !screen.visible(centre, p.height * 0.6 + p.radius) { return; }
                     // The thinner far wood closes its gaps with wider crowns.
                     let radius = p.radius * if p.rank > 0. { 1. + 0.3 * (distance / 200.).min(1.) } else { 1. };
-                    let cards = cards(at, p.height, p.radius, eye).min(most);
+                    let cards = cards(at, p.height, p.radius, eye).min(if p.hidden { HIDDEN } else { most });
                     trees.push([at.x, at.y, p.height, radius * spread(grown), f32::from(p.species as u8), p.seed, cards, grown]);
                 };
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {

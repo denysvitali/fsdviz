@@ -32,6 +32,7 @@
 //! tiles no longer asked for are never started, and the cache
 //! ([`cache::TileCache`]) bounds memory, concurrency and retries.
 pub mod cache;
+pub mod canopy;
 pub mod details;
 #[cfg(any(test, target_arch = "wasm32"))]
 pub mod elevation;
@@ -80,6 +81,9 @@ pub const BUILDINGS_CREDIT: &str = "Buildings · © OpenStreetMap contributors �
 /// What the provider asks for, and where it names the surveys.
 pub const TERRAIN_CREDIT: &str = "© Mapterhorn";
 pub const TERRAIN_SURVEYS: &str = "https://mapterhorn.com/attribution";
+/// CC BY 4.0 asks for the makers and the licence.
+pub const CANOPY_CREDIT: &str = "© Meta, World Resources Institute, Taylor Geospatial · CC BY 4.0";
+pub const CANOPY_SOURCE: &str = "https://source.coop/tge-labs/meta-chm-v2";
 pub const IMAGERY_CREDIT: &str = "Imagery · SWISSIMAGE © swisstopo · Esri, Vantor, Earthstar Geographics, GIS User Community";
 
 /// The renderer's tile hub: one cache and source for every scenery layer,

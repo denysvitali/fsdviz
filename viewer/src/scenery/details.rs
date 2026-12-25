@@ -96,4 +96,5 @@ pub struct Nearby {
     pub content: u64,
     /// The tiles at the car are still being fetched or decoded.
     pub pending: bool,
+    pub canopy: super::canopy::Canopies,
 }
