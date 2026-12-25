@@ -29,10 +29,27 @@ struct Chunk {
     indices: wgpu::Buffer,
     bounds: Bounds,
     parts: Vec<Part>,
-    visible: Vec<Range<u32>>,
+    /// What shows of it, by [`Look`].
+    shown: [Vec<Range<u32>>; 3],
     casts: Vec<Range<u32>>,
-    /// Between the camera and the car, or fading: dissolve along the sight line.
+    /// Light on the pavement, drawn over the ground.
+    spills: Vec<Range<u32>>,
+    /// Some of what blends dissolves as well.
     open: bool,
+    /// Metres from the camera.
+    distance: f32,
+}
+
+/// How a building is drawn.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    /// It hides what is behind it.
+    Solid,
+    /// So does this, but for holes: it dissolves between the camera and the
+    /// car, or gives way to the road.
+    Open,
+    /// It fades into the haze, over the ground and the sky.
+    Blended,
 }
 
 /// Actual mesh extents in tile coordinates. A roof or a long wall can
@@ -46,6 +63,8 @@ struct Bounds {
 /// a surface may look for its shade: foliage does.
 const SHADE: f32 = 125.;
 const ASIDE: f32 = 8.;
+/// Nearer than this nothing fades (buildings.wgsl).
+const FADE_NEAR: f32 = 150.;
 
 impl Bounds {
     fn new<'a>(vertices: impl IntoIterator<Item = &'a Vertex>) -> Self {
@@ -96,7 +115,8 @@ impl Bounds {
 
 /// The buffers cover a whole block, often much bigger than the shadow
 /// map. Preserve the mesher's order (walls blend), including later runs
-/// of detail belonging to the same building.
+/// of detail belonging to the same building. Light pools go last, so that
+/// no run of walls reaches across one.
 struct Part {
     bounds: Bounds,
     indices: Range<u32>,
@@ -104,27 +124,31 @@ struct Part {
 }
 
 impl Part {
-    fn runs(mesh: &ChunkMesh) -> Vec<Self> {
+    fn runs(mesh: &ChunkMesh) -> (Vec<u32>, Vec<Self>) {
         let key = |triangle: &[u32; 3]| {
             let id = mesh.vertices[triangle[0] as usize].id;
             (id & 0xfffff, (id >> 20) & 15 == SPILL)
         };
         let (triangles, tail) = mesh.indices.as_chunks::<3>();
         debug_assert!(tail.is_empty());
+        let (spills, mut order): (Vec<_>, Vec<_>) = triangles.iter().copied().partition(|t| key(t).1);
+        order.extend(spills);
         let mut end = 0;
-        triangles.chunk_by(|a, b| key(a) == key(b)).map(|run| {
+        let parts = order.chunk_by(|a, b| key(a) == key(b)).map(|run| {
             let start = end;
             end += 3 * run.len() as u32;
             let bounds = Bounds::new(run.iter().flatten().map(|&i| &mesh.vertices[i as usize]));
             Part { bounds, indices: start..end, spill: key(&run[0]).1 }
-        }).collect()
+        }).collect();
+        (order.into_flattened(), parts)
     }
 }
 
 /// A few extra triangles are cheaper than another WebGL draw. Only
 /// bridge short gaps, never extend the first or last surviving range.
-fn include(ranges: &mut Vec<Range<u32>>, part: &Part) {
-    if let Some(last) = ranges.last_mut().filter(|r| part.indices.start - r.end <= 768) {
+/// Without `join` the last part before it is drawn in another way.
+fn include(ranges: &mut Vec<Range<u32>>, part: &Part, join: bool) {
+    if let Some(last) = ranges.last_mut().filter(|r| join && part.indices.start - r.end <= 768) {
         last.end = part.indices.end;
     } else {
         ranges.push(part.indices.clone());
@@ -137,20 +161,24 @@ fn part_runs_keep_detail_order_and_bridge_only_short_gaps() {
         vertices: [1, 2, 1 | (5 << 20), 1 | (SPILL << 20)].map(|id| Vertex {
             position: [(id & 0xfffff) as f32 * 5., 0., 0.], id, ..Default::default()
         }).to_vec(),
-        indices: [0, 1, 2, 3].into_iter().flat_map(|i| [i; 3]).collect(),
+        indices: [3, 0, 1, 2].into_iter().flat_map(|i| [i; 3]).collect(),
     };
-    let parts = Part::runs(&mesh);
+    let (indices, parts) = Part::runs(&mesh);
+    assert_eq!(indices, [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3]);
     assert_eq!(parts.len(), 4);
     assert!(parts[3].spill && !parts[2].spill);
     let mut ranges = vec![];
     let eye = super::meadow::frustum(Mat4::from_translation(Vec3::new(-5., 0., 0.)));
     for part in &parts {
         if !part.spill && part.bounds.visible(&eye, 0., [0.; 2]) {
-            include(&mut ranges, part);
+            include(&mut ranges, part, true);
         }
     }
-    include(&mut ranges, &Part { indices: 1200..1203, ..parts.into_iter().next().unwrap() });
+    let far = Part { indices: 1200..1203, ..parts.into_iter().next().unwrap() };
+    include(&mut ranges, &far, true);
     assert_eq!(ranges, [0..9, 1200..1203]);
+    include(&mut ranges, &Part { indices: 1206..1209, ..far }, false);
+    assert_eq!(ranges[1..], [1200..1203, 1206..1209]);
 }
 
 #[test]
@@ -177,6 +205,7 @@ fn mesh_can_miss_the_camera_and_still_cast_a_shadow() {
 struct Tile {
     id: TileId,
     model: Mat4,
+    fade: f32,
     /// Some of its walls stand off the map, or are fading.
     shifted: bool,
     fading: bool,
@@ -210,6 +239,8 @@ pub struct BuildingsPainter {
     pipelines: Pipelines,
     map_only: bool,
     tiles: Vec<Tile>,
+    /// Tile and chunk of the visible ones, nearest first within a tile.
+    order: Vec<(usize, usize)>,
     /// Built with the rest: the first bridge comes up mid-drive.
     bridges: Bridges,
     pub visible: bool,
@@ -263,7 +294,7 @@ impl BuildingsPainter {
             atlas: Atlas::Idle,
             facades,
             bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines, map_only: false,
-            tiles: Vec::new(), visible: false, shadows: false,
+            tiles: Vec::new(), order: Vec::new(), visible: false, shadows: false,
         }
     }
 
@@ -330,7 +361,7 @@ impl BuildingsPainter {
         let texture = self.kit.field_texture(ROW, rows, wgpu::TextureFormat::Rgba8Unorm, Some(&STANDING.repeat((ROW * rows) as usize)));
         let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
         let group = self.group(&uniform, &texture);
-        self.tiles.push(Tile { id, model: Mat4::IDENTITY, shifted: false, fading: false, rise: [0.; 2], car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
+        self.tiles.push(Tile { id, model: Mat4::IDENTITY, fade: 0., shifted: false, fading: false, rise: [0.; 2], car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
     }
 
     pub fn remove_tile(&mut self, id: TileId) {
@@ -353,7 +384,7 @@ impl BuildingsPainter {
     pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, car: f32) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
-            (t.model, t.car) = (model, Vec3::new(0., 0.9, car));
+            (t.model, t.fade, t.car) = (model, fade, Vec3::new(0., 0.9, car));
             let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, car, 0.0] };
             queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
         }
@@ -364,11 +395,12 @@ impl BuildingsPainter {
             return;
         }
         let vertices = self.kit.vertices("buildings", &mesh.vertices);
-        let indices = self.kit.indices("buildings", &mesh.indices);
+        let (indices, parts) = Part::runs(mesh);
+        let indices = self.kit.indices("buildings", &indices);
         if let Some(t) = self.tile(id) {
             t.chunks.retain(|c| c.index != index);
-            t.chunks.push(Chunk { index, vertices, indices, parts: Part::runs(mesh),
-                bounds: Bounds::new(&mesh.vertices), visible: Vec::new(), casts: Vec::new(), open: false });
+            t.chunks.push(Chunk { index, vertices, indices, parts, bounds: Bounds::new(&mesh.vertices),
+                shown: Default::default(), casts: Vec::new(), spills: Vec::new(), open: false, distance: 0. });
         }
     }
 
@@ -378,24 +410,31 @@ impl BuildingsPainter {
         }
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, ranges: impl Fn(&Chunk) -> &[Range<u32>]) {
-        let mut ready = false;
-        for t in &self.tiles {
-            let mut bound = false;
-            for c in &t.chunks {
-                let ranges = ranges(c);
-                if ranges.is_empty() { continue; }
-                if !std::mem::replace(&mut ready, true) {
-                    pass.set_pipeline(pipeline);
-                }
-                if !std::mem::replace(&mut bound, true) {
-                    pass.set_bind_group(1, &t.group, &[]);
-                }
-                pass.set_vertex_buffer(0, c.vertices.slice(..));
-                pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
-                for range in ranges {
-                    pass.draw_indexed(range.clone(), 0, 0..1);
-                }
+    /// Whole walls and those that dissolve.
+    fn pipelines(&self) -> &[wgpu::RenderPipeline; 2] {
+        if self.map_only { &self.pipelines.map } else { &self.pipelines.photo }
+    }
+
+    fn chunks(&self) -> impl Iterator<Item = (&Tile, &Chunk)> {
+        self.tiles.iter().flat_map(|t| t.chunks.iter().map(move |c| (t, c)))
+    }
+
+    fn draw<'a>(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline, chunks: impl Iterator<Item = (&'a Tile, &'a Chunk)>, ranges: impl Fn(&Chunk) -> &Vec<Range<u32>>) {
+        let mut bound = None;
+        for (t, c) in chunks {
+            let ranges = ranges(c);
+            if ranges.is_empty() { continue; }
+            if bound.is_none() {
+                pass.set_pipeline(pipeline);
+            }
+            if bound != Some(t.id) {
+                bound = Some(t.id);
+                pass.set_bind_group(1, &t.group, &[]);
+            }
+            pass.set_vertex_buffer(0, c.vertices.slice(..));
+            pass.set_index_buffer(c.indices.slice(..), wgpu::IndexFormat::Uint32);
+            for range in ranges {
+                pass.draw_indexed(range.clone(), 0, 0..1);
             }
         }
     }
@@ -426,6 +465,9 @@ impl Painter for BuildingsPainter {
         // building itself stands on the bank.
         let sunk = -super::bridges::hollow::MOST * frame.hollow[0][3];
         let spill = [sunk, 1.02 * super::hillside::MOST * frame.hills[0][3]];
+        // `night` and `map_spill` in buildings_map.wgsl.
+        let dark = if frame.solar[3] > 0.5 { frame.scenery[3] } else { f32::from(frame.zenith[3] == 1.) };
+        let lit = map && dark > 0.03;
         for tile in self.tiles.iter_mut().filter(|t| !t.chunks.is_empty()) {
             // An offscreen building can still cast a shadow across the road.
             let planes = |m| super::meadow::frustum(Mat4::from_cols_array_2d(m) * tile.model);
@@ -434,26 +476,51 @@ impl Painter for BuildingsPainter {
             let pad = if tile.shifted { MOST } else { 0. };
             let inside = tile.model.inverse();
             let shade = inside.transform_vector3(Vec4::from(frame.to_sun).truncate() * -SHADE);
+            let around = inside.transform_point3(Vec3::ZERO);
             let [from, to] = [Vec4::from(frame.camera).truncate(), tile.car].map(|p| inside.transform_point3(p));
             let rise = [tile.rise[0].min(sunk), tile.rise[1]];
             let all = [rise[0], if map { rise[1].max(spill[1]) } else { rise[1] }];
             for c in &mut tile.chunks {
-                c.visible.clear();
+                c.shown.iter_mut().for_each(Vec::clear);
                 c.casts.clear();
+                c.spills.clear();
                 let visible = c.bounds.visible(&eye, pad, all);
                 let shades = |b: &Bounds| b.visible(&sun, pad, rise) && b.swept(&eye, pad + ASIDE, rise, shade);
                 let casts = self.shadows && shades(&c.bounds);
                 if !visible && !casts { continue; }
+                // Walls beside the line of sight stay whole.
+                let reach = 2.5 + pad.max(tile.rise[1]).max(-tile.rise[0]);
+                c.open = tile.fading || c.bounds.crossed(from, to, reach);
+                let mut last = None;
                 for part in &c.parts {
-                    if visible && part.bounds.visible(&eye, pad, if map && part.spill { spill } else { rise }) {
-                        include(&mut c.visible, part);
+                    if visible && (!part.spill || lit) && part.bounds.visible(&eye, pad, if part.spill { spill } else { rise }) {
+                        if part.spill {
+                            include(&mut c.spills, part, true);
+                            continue;
+                        }
+                        let b = &part.bounds;
+                        let end = (b.centre - around).truncate().length() + b.half.truncate().length() + pad;
+                        let look = if tile.fade < 1. || end >= FADE_NEAR {
+                            Look::Blended
+                        } else if tile.fading || c.open && b.crossed(from, to, reach) {
+                            Look::Open
+                        } else {
+                            Look::Solid
+                        };
+                        include(&mut c.shown[look as usize], part, last.replace(look) == Some(look));
                     }
-                    if casts && !(map && part.spill) && shades(&part.bounds) {
-                        include(&mut c.casts, part);
+                    if casts && !part.spill && shades(&part.bounds) {
+                        include(&mut c.casts, part, true);
                     }
                 }
-                c.open = !c.visible.is_empty() && (tile.fading || c.bounds.crossed(from, to, 2.5 + pad.max(tile.rise[1]).max(-tile.rise[0])));
+                c.distance = (from - c.bounds.centre).abs().max(c.bounds.half).distance(c.bounds.half);
             }
+        }
+        self.order.clear();
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let start = self.order.len();
+            self.order.extend((0..tile.chunks.len()).filter(|&c| tile.chunks[c].shown.iter().any(|r| !r.is_empty())).map(|c| (i, c)));
+            self.order[start..].sort_by(|a, b| tile.chunks[a.1].distance.total_cmp(&tile.chunks[b.1].distance));
         }
     }
 
@@ -464,21 +531,31 @@ impl Painter for BuildingsPainter {
     fn shadow(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.casts_shadow() {
             if self.shadows {
-                self.draw(pass, &self.pipelines.shadow, |c| &c.casts);
+                self.draw(pass, &self.pipelines.shadow, self.chunks(), |c| &c.casts);
             }
             self.bridges.draw(pass, true);
         }
     }
 
     fn opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.visible { self.bridges.lanes(pass); }
+        if self.visible {
+            // Ahead of the ground and the sky, which cost most and are
+            // hidden behind them. What blends lets those through.
+            let near = || self.order.iter().map(|&(t, c)| (&self.tiles[t], &self.tiles[t].chunks[c]));
+            let [solid, open] = self.pipelines();
+            self.draw(pass, solid, near(), |c| &c.shown[Look::Solid as usize]);
+            self.draw(pass, open, near(), |c| &c.shown[Look::Open as usize]);
+            self.bridges.lanes(pass);
+        }
     }
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.visible {
-            let [solid, open] = if self.map_only { &self.pipelines.map } else { &self.pipelines.photo };
-            self.draw(pass, solid, |c| if c.open { &[] } else { &c.visible });
-            self.draw(pass, open, |c| if c.open { &c.visible } else { &[] });
+            let [solid, open] = self.pipelines();
+            fn blended(c: &Chunk) -> &Vec<Range<u32>> { &c.shown[Look::Blended as usize] }
+            self.draw(pass, solid, self.chunks().filter(|(_, c)| !c.open), blended);
+            self.draw(pass, open, self.chunks().filter(|(_, c)| c.open), blended);
+            self.draw(pass, solid, self.chunks(), |c| &c.spills);
             self.bridges.draw(pass, false);
         }
     }

@@ -93,6 +93,16 @@ node scripts/benchmark-compare.mjs /tmp/before dist /tmp/map.json --scenario=map
 node scripts/benchmark-compare.mjs --report /tmp/map.json
 ```
 
+## Count GPU work
+
+```sh
+node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 --phone --scale=0.5 --full 30
+```
+
+- For one played frame, [`gpu-census.mjs`](../scripts/gpu-census.mjs) lists every shader program in each pass with its draws, vertices, shaded area in screens, samplers and length. Naga drops the names of entry points: the last column shows what the vertex and the fragment stage call.
+- `overdraw` is the area the scene pass shades, in screens. Hidden and discarded pixels don't count. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
+- It takes the view flags of `replay-frames.mjs`. Compare builds at the same second, near and with `--zoom=4`, once the same tiles have loaded. `--json=FILE` saves the numbers.
+
 ## Trace a frame
 
 [`trace.rs`](../viewer/src/render/trace.rs) times every scene layer and the renderer's own steps: `instances`, `acquire`, `cull`, `encode` and `submit`. `street map` is the part of `buildings` that draws the next map. `scene` and `player` hold what is left around the layers. Wrap other work in `trace::span("name")`. Stages count their own time without the spans inside them, so they add up to the frame.
@@ -104,6 +114,7 @@ node scripts/benchmark-compare.mjs --report /tmp/map.json
 ## Keep frames short
 
 - Cull the camera and sun passes separately. Offscreen cars and buildings can cast visible shadows. Bounds include spinning tyres, moving building parts, raised ground and land below bridges. Keep neighbouring building draws together across short gaps in the index buffer.
+- Draw what hides others first. Buildings nearer than the fade go before the ground and the sky (`Look` in [buildings_gpu.rs](../viewer/src/render/layers/buildings_gpu.rs)), whose shaders cost the most per pixel. Only what blends has to wait for them.
 - Generated vehicle shells share vertices between two index lists. The sun pass uses the simpler silhouette, also for the website's own car. The camera pass switches when the projected 24 mm error at the nearest edge is under one display pixel. Inspection keeps the detailed mesh. Keep the simplification tolerance in `scripts/models.mjs` and the distance test in `traffic.rs` in sync.
 - Put off heavy work with `Renderer::turn` ([turn.rs](../viewer/src/render/turn.rs)). The road goes first. One other job per frame gets a turn, and none waits for more than a few frames. Split a job into parts and loop while `turn.more()`: a paused replay then catches up within one time budget for all layers, a smaller one while someone drags the timeline. Don't test `Frame::moving` for this, Car mode always sets it.
 - [Read ahead](../viewer/src/analysis/read_ahead.rs) up to three scans of an area or paint channel per idle frame. A seek completes any unfinished average before showing it. Car mode can prepare the road from the drivable area alone. The fitted road keeps its own crossing masks.
