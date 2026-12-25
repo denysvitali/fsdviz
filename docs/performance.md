@@ -104,7 +104,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 ```
 
 - For one played frame, [`gpu-census.mjs`](../scripts/gpu-census.mjs) lists every shader program in each pass with its draws, vertices, shaded area in screens and length, and how many texture reads and `cloud_hash` calls a pixel really makes. Branches it doesn't take don't count. Naga drops the names of entry points: the last column shows what the vertex and the fragment stage call.
-- The first line sums the scene pass per pixel of the screen. `overdraw` is the area it shades, in screens. Hidden and discarded pixels don't count. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
+- The first line sums the scene pass per pixel of the screen. `overdraw` is the area it shades, in screens. Hidden and discarded pixels don't count: `run` adds the discarded ones, at most. In a wood the leaves run for up to fifteen times what shows of them. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
 - It takes the view flags of `replay-frames.mjs`. Compare builds at the same second, near and with `--zoom=4`. Give each time twice and read the second: tiles and models still arrive at the first. `--json=FILE` saves the numbers.
 
 ## Trace a frame
@@ -141,8 +141,9 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - In Park, live input still gets every frame. At rest a paused replay presents the nine [studio samples](../viewer/src/render/renderer/studio.rs) at full size and leaves the canvas alone until something changes. Only motion feeds the adaptive resolution budget.
 - In a big shader look up what few pixels need only where they need it, and once (`route_at`, `map_ground`). SwiftShader runs both sides of every branch: its timings follow the length of a shader and don't show what a branch saves. Count texture reads instead.
 - The road shader searches a span of path segments per 4 m cell. [Build the spans](../viewer/src/render/layers/aerial_gpu.rs) four cells at a time. Keep every segment that can tie the nearest anywhere in the cell, in path order. A tie can decide which side of the road the pixel lies on.
-- Light leaf cards per vertex. Trim each batch to its fullest crown and skip zero-area cards before sampling shadows. Keep the last partially grown card in both the camera and sun passes.
+- Draw the nearest trees first (`Trees::sort`). Light leaf cards per vertex. Trim each batch to its fullest crown and skip zero-area cards before sampling shadows. Keep the last partially grown card in both the camera and sun passes.
 - Take noise from the baked texture ([noise.rs](../viewer/src/render/noise.rs)): `cloud_noise`, `solid_noise` and `noise_octaves` cost one read each. Two octaves share one read.
+- A shadow's edge needs no search for where it is: four taps on a rotated grid do nearly as well as nine (`penumbra` in scene.wgsl).
 - Most of the screen is asphalt far inside a laid road. `midroad` in aerial.wgsl leaves early there. What can change such asphalt has to be part of that test.
 - Test a new shader on WebGPU too (`replay-frames.mjs` without `--auto`). It rejects derivatives after a branch that WebGL accepts.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
@@ -154,6 +155,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 
 ## Tried without a gain
 
+- Drawing the leaf cards of a crown front to back, clump by clump: no better than sorting whole trees.
 - Leaving out the plain floor under a full map: it is the cheapest shader there is, and keeps the sky, which costs far more, from being drawn there.
 - WGSL `override` constants for the two looks: naga 31 rejects its own output (`opened` in bridges.wgsl). The text of the shader carries them instead.
 - Dropping wgpu's repeated WebGL calls in JavaScript: a third fewer calls, but the bookkeeping made `submit` slower.

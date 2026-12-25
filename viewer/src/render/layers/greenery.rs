@@ -188,6 +188,7 @@ mod layer {
                     spanned: &|p, reach| r.lift.spanned(p, reach),
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
+                trees.sort(Vec2::new(eye.x, eye.z));
             }
 
             let painter = self.painter(r);

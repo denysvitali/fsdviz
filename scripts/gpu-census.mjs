@@ -6,7 +6,8 @@
 // draws, the vertices (or indices), the pixels it shades and what each of them costs:
 // texture reads and `cloud_hash` calls (four to a `cloud_noise`), in the branches it takes.
 // `overdraw` is the scene's shaded pixels over the size of the screen.
-// Pixels hidden behind earlier ones don't count, and neither do discarded ones.
+// Pixels hidden behind earlier ones don't count. `run` adds those that the shader ran
+// for and discarded: at most, as cards of one draw also hide each other.
 // SwiftShader draws the frame, but these counts hold for any GPU (docs/performance.md).
 import { writeFileSync } from "node:fs";
 import { openReplay, options, seek, VIEW_FLAGS, zoom } from "./replay-page.mjs";
@@ -44,7 +45,8 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
     if (out && real.getShaderParameter.call(this, shader, this.SHADER_TYPE) === this.FRAGMENT_SHADER)
       text = counted(text)
         .replace(/^float cloud_hash\(.*\{$/m, "$& hashes += 1.;")
-        .replace(/^precision highp int;$/m, "$&\nfloat reads = 0., hashes = 0.;")
+        .replace(/^precision highp int;$/m, "$&\nuniform bool censusAll;\nfloat reads = 0., hashes = 0.;")
+        .replace(/\bdiscard;/g, "{ if (!censusAll) discard; }")
         .replace("void main()", "uniform float census;\nvoid shade()")
         + `\nvoid main() { shade(); if (census > 0.) ${out} = vec4(census, reads / 255., hashes / 1020., 0.); }\n`;
     sources.set(shader, text);
@@ -117,6 +119,7 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
       const pass = main ? "scene" : colour ? `${w}x${h}` : "shadow";
       const uniform = main && this.getUniformLocation(program, "census");
       let [pixels, reads, hashes] = [colour && !main ? w * h : 0, 0, 0];
+      let run;
       if (uniform) {
         const blend = this.isEnabled(this.BLEND);
         const func = [this.BLEND_SRC_RGB, this.BLEND_DST_RGB, this.BLEND_SRC_ALPHA, this.BLEND_DST_ALPHA].map((p) => this.getParameter(p));
@@ -125,6 +128,18 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
         real.enable.call(this, this.BLEND);
         real.blendFunc.call(this, this.ONE, this.ONE);
         real.blendEquation.call(this, this.FUNC_ADD);
+        const all = this.getUniformLocation(program, "censusAll");
+        if (all) {
+          const depth = this.getParameter(this.DEPTH_WRITEMASK);
+          real.uniform1i.call(this, all, 1);
+          real.depthMask.call(this, false);
+          real[name].apply(this, given);
+          real.depthMask.call(this, depth);
+          real.uniform1i.call(this, all, 0);
+          const total = covered(this, w, h);
+          run = total[0] - frame.total[0];
+          frame.total = total;
+        }
         real[name].apply(this, given);
         if (!blend) real.disable.call(this, this.BLEND);
         real.blendFuncSeparate.call(this, ...func);
@@ -135,7 +150,7 @@ const { browser, page, scene, check } = await openReplay(url, recording, o, { in
         frame.total = total;
         frame.size = [w, h];
       } else real[name].apply(this, given);
-      frame.draws.push({ ...names.get(program), pass, vertices, pixels, reads, hashes });
+      frame.draws.push({ ...names.get(program), pass, vertices, pixels, reads, hashes, run: run ?? pixels });
     };
   // Counts the next frame that draws.
   window.census = () => new Promise((resolve) => {
@@ -168,10 +183,10 @@ try {
     const rows = new Map();
     for (const d of draws) {
       const key = `${d.pass} ${d.id}`;
-      const row = rows.get(key) ?? { ...d, draws: 0, vertices: 0, pixels: 0, reads: 0, hashes: 0 };
+      const row = rows.get(key) ?? { ...d, draws: 0, vertices: 0, pixels: 0, reads: 0, hashes: 0, run: 0 };
       row.draws++;
       row.vertices += d.vertices;
-      for (const n of ["pixels", "reads", "hashes"]) row[n] += Math.round(d[n]);
+      for (const n of ["pixels", "reads", "hashes", "run"]) row[n] += Math.round(d[n]);
       rows.set(key, row);
     }
     const list = [...rows.values()];
@@ -180,9 +195,9 @@ try {
     const result = { time, size, overdraw: screens("pixels"), reads: screens("reads"), hashes: screens("hashes"), draws: sum("draws"), vertices: sum("vertices"), uploadKB: Math.round(uploads / 1024), programs: list };
     all[time] = result;
     console.log(`${time} s: ${size.join("x")}, overdraw ${result.overdraw}, ${result.reads} reads and ${result.hashes} hashes per pixel, ${result.draws} draws, ${result.vertices} vertices, ${result.uploadKB} KB uploaded`);
-    console.log(["pass", "draws", "vertices", "screens", "reads", "hashes", "shader kB", "program"].map((h, i) => (i ? h.padStart(9) : h.padEnd(9))).join(" "));
+    console.log(["pass", "draws", "vertices", "screens", "run", "reads", "hashes", "shader kB", "program"].map((h, i) => (i ? h.padStart(9) : h.padEnd(9))).join(" "));
     for (const r of list.toSorted((a, b) => b.pixels - a.pixels || b.vertices - a.vertices))
-      console.log([r.pass.padEnd(9), r.draws, r.vertices, (r.pixels / (size[0] * size[1])).toFixed(3), ...[r.reads, r.hashes].map((n) => (r.pass === "scene" && r.pixels ? n / r.pixels : 0).toFixed(1)), (r.bytes / 1024).toFixed(0)]
+      console.log([r.pass.padEnd(9), r.draws, r.vertices, (r.pixels / (size[0] * size[1])).toFixed(3), (r.run / (size[0] * size[1])).toFixed(3), ...[r.reads, r.hashes].map((n) => (r.pass === "scene" && r.pixels ? n / r.pixels : 0).toFixed(1)), (r.bytes / 1024).toFixed(0)]
         .map((v) => String(v).padStart(9)).join(" ") + `  ${r.id} ${r.vertex} | ${r.fragment}`);
   }
 } finally {

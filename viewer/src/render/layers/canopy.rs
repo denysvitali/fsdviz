@@ -3,6 +3,7 @@
 //! gets smaller on the screen, so detail never switches visibly.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::greenery::leaves;
+use glam::Vec2;
 
 /// Instances with up to this many cards, near to far (canopy.wgsl).
 const LEVELS: [(u32, usize); 3] = [(44, 320), (18, 640), (9, 1200)];
@@ -33,6 +34,15 @@ impl Trees {
                 tree[6] = next(cards);
             }
         }
+    }
+}
+
+impl Trees {
+    /// Nearest to the camera first: they hide the wood behind them before it
+    /// is shaded, card upon card.
+    pub fn sort(&mut self, eye: Vec2) {
+        let far = |t: &Tree| Vec2::new(t[0], t[1]).distance_squared(eye);
+        self.0.iter_mut().for_each(|list| list.sort_unstable_by(|a, b| far(a).total_cmp(&far(b))));
     }
 }
 
@@ -182,6 +192,10 @@ mod tests {
             assert_eq!(list.len(), limit);
             assert!(list.iter().all(|t| t[6] <= cards as f32));
         });
+        trees.clear();
+        for z in [30., 5., 60., 20.] { trees.push([0., z, 8., 3., 0., 0., 40., 1.]); }
+        trees.sort(Vec2::new(0., 24.));
+        assert_eq!(trees.0[0].iter().map(|t| t[1]).collect::<Vec<_>>(), [20., 30., 5., 60.]);
         trees.clear();
         trees.push([0., 0., 8., 3., 0., 0., 12., 1.]);
         assert!(!trees.is_empty() && trees.0[1].len() == 1);
