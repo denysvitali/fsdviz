@@ -26,6 +26,10 @@ const SEEN: f32 = 0.05;
 const PATIENCE: f64 = 1000.;
 /// Live, this much of the way driven says how high our road lies, metres.
 const DROVE: f64 = 400.;
+/// While another field shows, the next takes a step after driving this far, or
+/// at the latest after so long: it is ready well before the one after is due,
+/// 48 m on, and no second gets all of its work. Metres and milliseconds.
+const PACE: (f64, f64) = (2., 250.);
 /// Traffic is measured well this near, metres.
 const NEAR: f32 = 35.;
 /// The laid road's tile reaches this far, metres.
@@ -67,6 +71,8 @@ pub struct Ground {
     paved: Option<u32>,
     /// When `relief` was last shaped, None if not yet.
     shaped: Option<f64>,
+    /// Metres driven and the time at the last step of `half`.
+    stepped: (f64, f64),
     clock: f64,
 }
 
@@ -212,7 +218,11 @@ impl Ground {
             (self.of, self.shaped, r.hillside.coming) = (of, None, None);
             if self.half.is_none() { self.flatten(r, anchor); } else { return r.request_redraw(); }
         }
-        if self.half.is_some() && !r.turn.may(Job::Hills) { return r.request_redraw(); }
+        if self.half.is_some() {
+            let resting = (pose.meters - self.stepped.0).abs() < PACE.0 && (now - self.stepped.1).abs() < PACE.1;
+            if resting && f.playing && !r.hillside.flat() || !r.turn.may(Job::Hills) { return r.request_redraw(); }
+            self.stepped = (pose.meters, now);
+        }
         while let Some(half) = self.half.take() {
             self.half = Some(match half {
                 Half::Heights(heights) => Half::Places(Land::new(heights, ways(&r.street_map, anchor), Self::route(r, f, geo, &pose, anchor))),

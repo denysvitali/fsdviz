@@ -393,8 +393,10 @@ impl Field {
     /// ground that something stood on.
     pub fn new(relief: &Rc<Relief>, seen: &[Edge], level: &[Level]) -> Self {
         let (mut lift, mut seat) = (relief.lift.clone(), Window::NONE);
-        for e in seen { seat.add(e.cell); }
-        for l in level { around(l, |i| seat.add(i)); }
+        // On flat land nothing of it matters.
+        let mut sit = |i: usize| if relief.rise[i].max(relief.road[i]).max(relief.lift[i]) > 0. { seat.add(i); };
+        for e in seen { sit(e.cell); }
+        for l in level { around(l, &mut sit); }
         // What was seen counts no farther than the highest bank reaches.
         let window = seat.grow((MOST / SLOPE / STEP) as usize + 1);
         let mut want = relief.banked.clone();

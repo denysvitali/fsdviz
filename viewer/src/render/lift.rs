@@ -83,6 +83,11 @@ impl Lift {
         self.hollow = [(0, strength), (1, over.turned)].map(|(i, w)| [inv.x_axis[i] / hollow::SPAN, inv.z_axis[i] / hollow::SPAN, (inv.w_axis[i] - hollow.middle()[i]) / hollow::SPAN + 0.5, w]);
     }
 
+    /// The land sunk below our bridges, while it shows.
+    pub fn bed(&self) -> Option<&Rc<Hollow>> {
+        self.sunk.as_ref().filter(|_| self.hollow[0][3] > 0.)
+    }
+
     /// The land sunk below our bridges and a scene (x, z) in its metres.
     fn below(&self, p: Vec2) -> Option<(&Hollow, Vec2)> {
         let [u, v] = self.hollow;

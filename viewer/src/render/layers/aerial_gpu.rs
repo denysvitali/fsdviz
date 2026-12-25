@@ -24,7 +24,8 @@ use crate::scenery::snap::{estimate, Clock, Edge, Field, Luma, Observation};
 use crate::scenery::{Source, TileId, TileKey, TileKind, TileState};
 use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
 
 /// `Leaf` in aerial.wgsl: north-west, north-east, south-east, south-west
@@ -45,45 +46,83 @@ struct GroundTile {
     /// Squares along each side of its raised mesh, 0 where it is flat.
     squares: u32,
     visible: bool,
-    /// Its patches in view, in the painter's list.
-    patches: std::ops::Range<u32>,
+    /// Its patches, in `Mesh`, and those in view, in the painter's list.
+    patches: Range<usize>,
+    listed: Range<u32>,
 }
 
 /// `PATCH`² squares of a leaf's mesh that rise or sink somewhere.
 #[derive(Clone, Copy)]
-struct Patch {
-    leaf: u32,
-    at: [u32; 2],
-}
+struct Patch([u32; 2]);
 
 impl Patch {
-    fn all(leaf: u32, squares: u32) -> impl Iterator<Item = Self> {
+    fn all(squares: u32) -> impl Iterator<Item = Self> {
         let side = squares / PATCH;
-        (0..side * side).map(move |i| Self { leaf, at: [i % side, i / side] })
+        (0..side * side).map(move |i| Self([i % side, i / side]))
     }
 
     /// Its corners in the scene, from its leaf's.
     fn corners(self, corners: &[[f32; 2]; 4], squares: u32) -> [[f32; 2]; 4] {
         let [origin, east, _, south] = corners.map(glam::Vec2::from);
         let one = PATCH as f32 / squares as f32;
-        let [x, y] = self.at.map(|v| v as f32 * one);
+        let [x, y] = self.0.map(|v| v as f32 * one);
         [[x, y], [x + one, y], [x + one, y + one], [x, y + one]].map(|[x, y]| (origin + (east - origin) * x + (south - origin) * y).into())
     }
 
     /// As vs_raised unpacks it.
-    fn packed(self) -> u32 {
-        self.leaf << 16 | self.at[1] << 8 | self.at[0]
+    fn packed(self, leaf: usize) -> u32 {
+        (leaf as u32) << 16 | self.0[1] << 8 | self.0[0]
+    }
+}
+
+/// Where the leaves need a mesh. That lies on the map, wherever the car is, so
+/// each leaf is only asked once about the same land.
+#[derive(Default)]
+struct Mesh {
+    /// The field shown, and the land below our bridges.
+    hills: Option<u64>,
+    bed: Option<Rc<super::bridges::hollow::Hollow>>,
+    /// Squares along each side, 0 where it is flat, and which `patches`.
+    leaves: HashMap<TileId, (u32, Range<usize>)>,
+    patches: Vec<Patch>,
+}
+
+impl Mesh {
+    /// Before asking about any leaf.
+    fn follow(&mut self, r: &Renderer, hills: bool) {
+        let (field, bed) = (hills.then_some(r.hillside.fields), r.lift.bed());
+        let full = self.leaves.len() > 8 * MAX_LEAVES;
+        if !full && self.hills == field && self.bed.as_ref().map(Rc::as_ptr) == bed.map(Rc::as_ptr) { return; }
+        *self = Self { hills: field, bed: bed.cloned(), ..Self::default() };
+    }
+
+    /// `hills` leads from the scene to the field's anchor.
+    fn of(&mut self, r: &Renderer, hills: Option<&glam::Mat4>, leaf: TileId, corners: &[[f32; 2]; 4]) -> (u32, Range<usize>) {
+        if let Some(known) = self.leaves.get(&leaf) { return known.clone(); }
+        let rises = |corners: &_| hills.is_some_and(|inv| r.hillside.raises(inv, corners));
+        let side = glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1]));
+        let squares = |wide: f32| ((side / wide / PATCH as f32).round() as u32 * PATCH).clamp(PATCH, SQUARES);
+        let sinks = r.lift.sinks(corners);
+        let squares = if rises(corners) { squares(SQUARE[0]) } else if sinks { squares(SQUARE[1]) } else { 0 };
+        let first = self.patches.len();
+        self.patches.extend(Patch::all(squares).filter(|p| {
+            let corners = p.corners(corners, squares);
+            rises(&corners) || sinks && r.lift.sinks(&corners)
+        }));
+        let found = (squares, first..self.patches.len());
+        self.leaves.insert(leaf, found.clone());
+        found
     }
 }
 
 #[test]
 fn patches_cover_their_leaf_and_fit_the_shaders_list() {
     let corners = [[10., 5.], [74., 5.], [74., 69.], [10., 69.]];
-    let patches: Vec<_> = Patch::all(3, 32).collect();
+    let patches: Vec<_> = Patch::all(32).collect();
     assert_eq!(patches.len(), 16);
     assert_eq!(patches[0].corners(&corners, 32), [[10., 5.], [26., 5.], [26., 21.], [10., 21.]]);
     assert_eq!(patches[15].corners(&corners, 32)[2], [74., 69.]);
-    assert_eq!(patches[6].packed(), 3 << 16 | 1 << 8 | 2);
+    assert_eq!(patches[6].packed(3), 3 << 16 | 1 << 8 | 2);
     // A hill all over the field, at the smallest patches `squares` allows.
     let least = PATCH as f32 * SQUARE[0] * 0.75;
     assert!((super::hillside::SPAN / least).powi(2) < PATCHES as f32);
@@ -302,8 +341,8 @@ struct AerialPainter {
     drawn: [u64; 2],
     blank: Option<wgpu::BindGroup>,
     leaves: wgpu::Buffer,
-    /// The patches of all leaves, by leaf, and those on the GPU.
-    patches: Vec<Patch>,
+    mesh: Mesh,
+    /// The patches on the GPU.
     listed: Vec<u32>,
     list: wgpu::Buffer,
     /// Each leaf's photo.
@@ -361,7 +400,7 @@ impl AerialPainter {
             blank: None,
             uniform,
             leaves,
-            patches: vec![],
+            mesh: Mesh::default(),
             listed: vec![],
             list,
             shared,
@@ -551,18 +590,17 @@ impl Painter for AerialPainter {
         for tile in &mut self.draws {
             let reach = if tile.squares > 0 { [-super::bridges::hollow::MOST, super::hillside::MOST] } else { [0.; 2] };
             tile.visible = GroundTile::in_view(&tile.corners, reach, &planes);
-            tile.patches = 0..0;
         }
         let mut listed = Vec::with_capacity(self.listed.len());
-        for run in self.patches.chunk_by(|a, b| a.leaf == b.leaf) {
-            let tile = &mut self.draws[run[0].leaf as usize];
+        for (leaf, tile) in self.draws.iter_mut().enumerate() {
             let first = listed.len() as u32;
             if tile.visible {
                 let reach = [-super::bridges::hollow::MOST, super::hillside::MOST];
-                listed.extend(run.iter().filter(|p| GroundTile::in_view(&p.corners(&tile.corners, tile.squares), reach, &planes)).map(|p| p.packed()));
+                let seen = |p: &&Patch| GroundTile::in_view(&p.corners(&tile.corners, tile.squares), reach, &planes);
+                listed.extend(self.mesh.patches[tile.patches.clone()].iter().filter(seen).map(|p| p.packed(leaf)));
+                listed.truncate(PATCHES);
             }
-            listed.truncate(PATCHES);
-            tile.patches = first..listed.len() as u32;
+            tile.listed = first..listed.len() as u32;
         }
         if listed != self.listed {
             self.kit.queue.write_buffer(&self.list, 0, bytemuck::cast_slice(&listed));
@@ -580,7 +618,7 @@ impl Painter for AerialPainter {
             pass.set_pipeline(mesh);
             // An instance is a patch.
             for run in self.draws.chunk_by(|a, b| a.group == b.group) {
-                let seen = || run.iter().map(|t| &t.patches).filter(|p| !p.is_empty());
+                let seen = || run.iter().map(|t| &t.listed).filter(|p| !p.is_empty());
                 if let (Some(first), Some(last)) = (seen().next(), seen().next_back()) {
                     pass.set_bind_group(2, &run[0].group, &[]);
                     pass.draw(0..6 * PATCH * PATCH, first.start..last.end);
@@ -773,7 +811,7 @@ impl Aerial {
         self.grove.borrow_mut().presence = 0.;
         if !p.draws.is_empty() || p.show_credit {
             p.draws.clear();
-            p.patches.clear();
+            p.mesh = Mesh::default();
             p.show_credit = false;
             self.written.2.clear();
             r.request_redraw();
@@ -1078,7 +1116,7 @@ impl SceneLayer for Aerial {
         let reach_past_kerb = if street.is_some() || settled { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
         let hills = (r.lift.placement[0][3] > 0.).then(|| geo.enu_to_scene(r.hillside.anchor).inverse());
         let sunk = r.lift.hollow[0][3] > 0.;
-        let mut patches = vec![];
+        p.mesh.follow(r, hills.is_some());
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
             let covered = imagery.then(|| self.cover(leaf)).flatten();
@@ -1112,20 +1150,9 @@ impl SceneLayer for Aerial {
                 aligned.add(&corners, uv, luma.clone());
                 if measure { photos.add(&project(&raw), uv, luma); }
             }
-            let squares = |wide: f32| ((glam::Vec2::from(corners[0]).distance(glam::Vec2::from(corners[1])) / wide / PATCH as f32).round() as u32 * PATCH).clamp(PATCH, SQUARES);
-            let squares = match &hills {
-                Some(inv) if r.hillside.raises(inv, &corners) => squares(SQUARE[0]),
-                _ if r.lift.sinks(&corners) => squares(SQUARE[1]),
-                // One lid for all of it.
-                _ => u32::from(sunk),
-            };
-            if squares > 1 {
-                let sinks = r.lift.sinks(&corners);
-                patches.extend(Patch::all(leaves.len() as u32, squares).filter(|p| {
-                    let corners = p.corners(&corners, squares);
-                    hills.as_ref().is_some_and(|inv| r.hillside.raises(inv, &corners)) || sinks && r.lift.sinks(&corners)
-                }));
-            }
+            let (squares, patches) = p.mesh.of(r, hills.as_ref(), leaf, &corners);
+            // One lid for all of it.
+            let squares = if squares == 0 { u32::from(sunk) } else { squares };
             leaves.push(Leaf { corners, uv, masked: [f32::from(masked), squares as f32, 0., 0.] });
             // A missing image has a grey stand-in for the vector ground.
             // Leave that part of the roof mosaic transparent.
@@ -1134,7 +1161,7 @@ impl SceneLayer for Aerial {
             }
             // Measure the actual photo, but show only the recorded street
             // until all layers can use the same geographic frame.
-            groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, squares, visible: true, patches: 0..0 });
+            groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, squares, visible: true, patches, listed: 0..0 });
         }
         grove.presence = presence as f32;
         drop(grove);
@@ -1282,11 +1309,12 @@ impl SceneLayer for Aerial {
         }
         if groups.iter().any(|t| t.squares > 0) { p.raise(); }
         p.sunk = sunk;
-        p.patches = patches;
         r.draped = !groups.is_empty();
         if p.draws.len() == groups.len() && show_credit == p.show_credit
             && (uniform, &leaves, &keys) == (self.written.0, &self.written.1, &self.written.2)
         {
+            // The land can change under the same leaves.
+            for (tile, new) in p.draws.iter_mut().zip(groups) { tile.patches = new.patches; }
             return;
         }
         p.road_photo = uniform.road[2] != 0.;
