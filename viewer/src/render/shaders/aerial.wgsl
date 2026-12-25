@@ -38,6 +38,8 @@ struct Leaf {
 
 @group(1) @binding(8) var<uniform> aerial: Aerial;
 @group(1) @binding(9) var<uniform> leaves: array<Leaf, 112>; // aerial_gpu.rs SLOTS
+// Patches of the raised mesh: leaf << 16 | south << 8 | east.
+@group(1) @binding(19) var<uniform> mesh: array<vec4u, 512>;
 @group(2) @binding(0) var photo: texture_2d<f32>;
 @group(2) @binding(1) var photo_sampler: sampler;
 @group(1) @binding(10) var markings: texture_2d<f32>;
@@ -92,15 +94,16 @@ struct RaisedOut {
 
 const FLAT: f32 = 0.02;
 
-// `CELLS`² squares per leaf, six vertices each (aerial_gpu.rs). A leaf uses
-// the first `masked.y`² of them.
+// A leaf has `masked.y`² squares, a patch of it 8², six vertices each
+// (aerial_gpu.rs `PATCH`).
 @vertex
 fn vs_raised(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> RaisedOut {
-    let leaf = leaves[nth];
+    let own = mesh[nth / 4u][nth % 4u];
+    let leaf = leaves[own >> 16u];
     let side = u32(leaf.masked.y);
     let cell = i / 6u;
     var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
-    let square = vec2u(cell % side, cell / side);
+    let square = 8u * vec2u(own & 255u, (own >> 8u) & 255u) + vec2u(cell % 8u, cell / 8u);
     let east = (leaf.north.zw - leaf.north.xy) / f32(side);
     let south = (leaf.south.zw - leaf.north.xy) / f32(side);
     var out: RaisedOut;

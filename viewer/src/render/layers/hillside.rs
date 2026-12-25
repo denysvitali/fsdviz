@@ -499,7 +499,7 @@ pub struct Hillside {
     blocks: [bool; BLOCKS * BLOCKS],
 }
 
-const BLOCKS: usize = 16;
+const BLOCKS: usize = 64;
 
 impl Default for Hillside {
     fn default() -> Self {
