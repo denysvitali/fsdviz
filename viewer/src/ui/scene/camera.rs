@@ -4,12 +4,16 @@ use super::Moment;
 use crate::analysis::clearance::park_view;
 use crate::analysis::pose::{with_poses, Poses};
 use crate::analysis::ride;
-use crate::analysis::route::{route_index, Pose};
+use crate::analysis::route::{local_position, route_index, Pose};
 use crate::log::model::{Log, Track};
+use crate::render::camera::junction::{JunctionView, Lookout, Place};
 use crate::render::camera::shots::{self, GroundPose, Relative, TrackBox};
 use crate::render::camera::View;
 use crate::render::frame::Toggle;
+use crate::render::layers::bridges::Overhead;
+use crate::render::layers::street_map::junctions::Near;
 use crate::render::renderer::Renderer;
+use glam::{Affine2, Vec2, Vec4Swizzles};
 
 /// shots.rs's view of the log for the Director (director.ts).
 struct Director<'a> {
@@ -50,9 +54,53 @@ fn roadside_anchor<P: Pose>(route: &[P], index: usize) -> GroundPose {
     ground(&route[i])
 }
 
+/// The junctions around the car, gathered anew when it has moved on or the
+/// map has changed, and what the camera makes of them.
+#[derive(Default)]
+pub(super) struct Junctions {
+    near: Near,
+    /// What `near` is about (latitude, longitude), and made of.
+    anchor: (f64, f64),
+    sources: Option<[u64; 2]>,
+    lookout: Lookout,
+}
+
+impl Junctions {
+    /// Metres the car gets from the anchor.
+    const MOVE: f32 = 90.;
+
+    fn view(&mut self, r: &mut Renderer, m: &Moment) -> JunctionView {
+        let Moment { frame: f, log, poses, pose, .. } = *m;
+        let none = JunctionView::default();
+        // Without a map there is nothing to say where one is.
+        let Some(pose) = pose.filter(|p| !p.gap && p.heading.is_finite()) else { return none };
+        let map = &r.street_map;
+        let Some(geo) = r.scenery.geo(&log.route, poses, Some(&pose), f.time).filter(|geo| geo.presence > 0.5 && map.anchor().is_some()) else {
+            return none;
+        };
+        let sources = [map.known, map.overhead.version];
+        if self.sources != Some(sources) || geo.to_scene(self.anchor.0, self.anchor.1).length() > Self::MOVE {
+            // The same junctions from elsewhere are no news.
+            let version = self.near.version + u64::from(self.sources != Some(sources));
+            (self.anchor, self.sources) = (geo.car(), Some(sources));
+            let [above, _] = map.overhead.about(self.anchor);
+            self.near = Near::gather(map.networks().map(|t| {
+                let (east, north) = local_position(self.anchor, t.id.center());
+                (Vec2::new(east as f32, north as f32), &*t.network)
+            }), |a, b| Overhead::holds(&above, a, b));
+            self.near.version = version;
+        }
+        let to_scene = geo.enu_to_scene(self.anchor);
+        let to_map = Affine2::from_cols(to_scene.x_axis.xz(), to_scene.y_axis.xz(), to_scene.w_axis.xz()).inverse();
+        let speed = |t: f64| log.speed.sample(t).map_or(0., |v| v.abs());
+        let camera = &r.camera;
+        with_poses!(poses, route => self.lookout.at(f.time, route, speed, &self.near, &Place { pose, to_map }, |points, aim| camera.fit(points, aim)))
+    }
+}
+
 /// Aims at `target`, else as the view asks. `chased` is the track it followed
 /// last frame. Returns the view in use.
-pub(super) fn aim(r: &mut Renderer, m: &Moment, target: Option<&Track>, chased: &mut Option<u32>, body_z: f32) -> View {
+pub(super) fn aim(r: &mut Renderer, m: &Moment, target: Option<&Track>, chased: &mut Option<u32>, ahead: &mut Junctions, body_z: f32) -> View {
     let Moment { frame: f, log, poses, pose, sampling, raw, now } = *m;
     if chased.is_some() && target.is_none() {
         let view = r.camera.view();
@@ -94,11 +142,17 @@ pub(super) fn aim(r: &mut Renderer, m: &Moment, target: Option<&Track>, chased: 
         Default::default()
     };
     let moved = r.camera.frame_park(park) || moved;
+    let junction = if r.live.is_some() && view == View::Follow && target.is_none() && !f.reduced_motion {
+        ahead.view(r, m)
+    } else {
+        Default::default()
+    };
+    let moved = r.camera.frame_junction(junction) || moved;
     let lean = if matches!(view, View::Follow | View::Chase) && target.is_none() {
-        let ahead = if f.reduced_motion { 0. } else { ride::lean(log, f.time) * (1. - park.lift) };
+        let into = if f.reduced_motion { 0. } else { ride::lean(log, f.time) * (1. - park.lift) };
         match (poses, pose) {
-            (Poses::Local(route), Some(p)) if !raw => ahead + ride::damping(route, p, sampling, f.time),
-            _ => ahead,
+            (Poses::Local(route), Some(p)) if !raw => into + ride::damping(route, p, sampling, f.time),
+            _ => into,
         }
     } else { 0. };
     let moved = r.camera.lean(lean) || moved;

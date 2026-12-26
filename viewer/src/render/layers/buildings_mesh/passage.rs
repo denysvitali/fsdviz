@@ -1,6 +1,7 @@
 //! Roads through buildings. Where the map takes a road through a tunnel no
-//! longer than the building above it, the building stands and its walls open
-//! for the road. A tunnel that runs on below the town leaves them whole.
+//! longer than the building above it, or draws one in one side of an outline
+//! and out of another without saying how, the building stands and its walls
+//! open for the road. A tunnel that runs on below the town leaves them whole.
 use super::detail::Builder;
 use super::{map::TRIM, segment_distance, ChunkMesh, Plan, Vertex};
 use crate::render::layers::street_map::network;
@@ -17,6 +18,10 @@ const CLEAR: f32 = 5.;
 const LINED: (f32, f32) = (60., 6.6);
 /// The least there can be under one storey.
 const LEAST: f32 = 3.8;
+/// A road nothing is said about runs this far inside, this far off every wall:
+/// less is an outline or a road drawn a little wide.
+const THROUGH: f32 = 6.;
+const DEEP: f32 = 2.;
 const SIDES: [u8; 4] = [150, 148, 143, 255];
 const CEILING: [u8; 4] = [112, 111, 108, 255];
 
@@ -38,10 +43,13 @@ impl Passage {
 
 pub fn find(plan: &Plan) -> Vec<Passage> {
     let mut out: Vec<Passage> = vec![];
-    for r in plan.roads.iter().filter(|r| (r.tunnel || r.covered) && r.class >= Class::Service && r.line.len() > 1) {
+    for r in plan.roads.iter().filter(|r| r.class >= Class::Service && r.line.len() > 1) {
+        let tagged = r.tunnel || r.covered;
+        // A bridge passes over.
+        if r.structure && !tagged { continue; }
         let line: Vec<Vec2> = r.line.iter().map(|&p| p.into()).collect();
         let length: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
-        let lined = length >= LINED.0;
+        let lined = tagged && length >= LINED.0;
         let mut seen: Vec<u32> = vec![];
         for w in line.windows(2) {
             let steps = (w[0].distance(w[1]) / 4.).ceil().max(1.);
@@ -55,6 +63,14 @@ pub fn find(plan: &Plan) -> Vec<Passage> {
             let clear = if lined { LINED.1 } else { CLEAR }.min(p.height - 1.);
             if p.min_height > 0. || p.canopy() || clear < LEAST { continue; }
             let mut line = line.clone();
+            if !tagged {
+                let line = joined(plan, part, line);
+                let middle = line[line.len() / 2 - 1].midpoint(line[line.len() / 2]).to_array();
+                if runs_through(plan, part, &line) && !out.iter().any(|q| q.part == part && q.near(middle, 0.)) {
+                    out.push(Passage { part, line, half: network::half(r) + VERGE, clear, lined });
+                }
+                continue;
+            }
             let mut emerges = || {
                 line.reverse();
                 let [a, b] = [line[line.len() - 2], line[line.len() - 1]];
@@ -70,6 +86,54 @@ pub fn find(plan: &Plan) -> Vec<Passage> {
         }
     }
     out
+}
+
+/// The road with the pieces it goes on as, until it is outside. The map
+/// comes cut into short ones.
+fn joined(plan: &Plan, id: u32, mut line: Vec<Vec2>) -> Vec<Vec2> {
+    for _ in 0..2 {
+        line.reverse();
+        for _ in 0..64 {
+            let [a, b] = [line[line.len() - 2], line[line.len() - 1]];
+            if !plan.inside(id, b.into()) { break; }
+            let ahead = (b - a).normalize_or_zero();
+            // The straightest way on, no sharper than a right angle.
+            let next = plan.roads.iter().filter(|r| !r.structure && r.class >= Class::Service && r.line.len() > 1).filter_map(|r| {
+                let mut on: Vec<Vec2> = r.line.iter().map(|&p| p.into()).collect();
+                if on[on.len() - 1].distance(b) < 0.5 { on.reverse(); }
+                let straight = ahead.dot((on[1] - on[0]).normalize_or_zero());
+                (on[0].distance(b) < 0.5 && straight > 0.).then_some((straight, on))
+            }).max_by(|p, q| p.0.total_cmp(&q.0));
+            let Some((_, on)) = next else { break };
+            line.extend(on.into_iter().skip(1));
+        }
+    }
+    line
+}
+
+/// Whether the line comes in from outside, goes well inside and leaves again.
+fn runs_through(plan: &Plan, id: u32, line: &[Vec2]) -> bool {
+    let rings = &plan.rings[plan.parts[id as usize].rings.clone()];
+    let deep = |p: [f32; 2]| rings.iter().all(|r| {
+        let ring = &plan.points[r.clone()];
+        (0..ring.len()).all(|i| segment_distance(p, ring[i], ring[(i + 1) % ring.len()]) >= DEEP)
+    });
+    // Whether it has been outside, and how far it has run deep since.
+    let (mut outside, mut run) = (false, 0.);
+    for w in line.windows(2) {
+        let length = w[0].distance(w[1]);
+        let steps = length.ceil().max(1.);
+        for i in 0..=steps as u32 {
+            let p = w[0].lerp(w[1], i as f32 / steps).to_array();
+            if !plan.inside(id, p) {
+                if run >= THROUGH { return true; }
+                (outside, run) = (true, 0.);
+            } else if outside && i > 0 && deep(p) {
+                run += length / steps;
+            }
+        }
+    }
+    false
 }
 
 /// Where segments a–b and c–d cross, as shares of both.
@@ -152,7 +216,7 @@ mod tests {
     use super::*;
     use crate::scenery::details::Road;
 
-    /// A block 40 m wide and 20 m deep with a tunnel straight through it.
+    /// A block 40 m wide and 20 m deep with a road straight through it.
     fn plan(from: f32, to: f32, tunnel: bool) -> Plan {
         let mut plan = plan_of(&[[0., 0.], [40., 0.], [40., 20.], [0., 20.]], 12.);
         plan.index();
@@ -167,7 +231,6 @@ mod tests {
     #[test]
     fn only_a_tunnel_as_short_as_the_building_is_a_passage() {
         assert_eq!(plan(-2., 22., true).passages.len(), 1);
-        assert!(plan(-2., 22., false).passages.is_empty());
         assert!(plan(-200., 220., true).passages.is_empty());
         assert!(plan(-60., -30., true).passages.is_empty());
         // One that ends short of the walls still opens both.
@@ -176,6 +239,30 @@ mod tests {
         // Elsewhere the building gives way like any other.
         let plan = plan(-2., 22., true);
         assert!(plan.passes(0, [22., 10.], 0.) && !plan.passes(0, [32., 10.], 3.));
+    }
+
+    #[test]
+    fn an_untagged_road_opens_what_it_runs_clean_through() {
+        let open = |from, to| !plan(from, to, false).passages.is_empty();
+        assert!(open(-2., 22.) && open(-200., 220.));
+        // One that ends inside, or starts there, goes to the door.
+        assert!(!open(-10., 15.) && !open(5., 40.));
+        // One along the wall is drawn a little wide, and a bridge goes over.
+        let mut plan = plan(-2., 22., false);
+        plan.roads[0].line = vec![[-5., 1.], [45., 1.]];
+        assert!(find(&plan).is_empty());
+        plan.roads[0].line = vec![[20., -2.], [20., 22.]];
+        plan.roads[0].structure = true;
+        assert!(find(&plan).is_empty());
+    }
+
+    #[test]
+    fn a_road_cut_into_pieces_is_followed_through() {
+        let mut plan = plan(-2., 8., false);
+        for [from, to] in [[22., 12.], [8., 12.]] {
+            plan.roads.push(Road { line: vec![[20., from], [20., to]], ..plan.roads[0].clone() });
+        }
+        assert_eq!(find(&plan).len(), 1);
     }
 
     #[test]

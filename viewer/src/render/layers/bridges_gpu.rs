@@ -17,7 +17,7 @@ struct Uniform {
     /// Per deck its mapped part and both ramps: presence, metres to lower it,
     /// 1 once it is on our level. Then the galleries, their shade and tunnels.
     slots: [[f32; 4]; 3 * LIMIT + 3],
-    /// Per deck where our road is nearest, and its direction.
+    /// Per deck where our road is nearest, and its direction. The last: how far the tunnels are moved.
     roads: [[f32; 4]; LIMIT + 1],
 }
 
@@ -76,7 +76,7 @@ impl Bridges {
     }
 
     pub fn update(&mut self, kit: &Kit, over: &Overpasses, model: Mat4, lanes: [f64; 2], fade: f32) {
-        self.shown = fade > 0. && (over.stands.iter().any(|s| s.presence > 0.) || !over.works.galleries.is_empty() || !over.works.ours.is_empty());
+        self.shown = fade > 0. && (over.stands.iter().any(|s| s.presence > 0.) || !over.works.galleries.is_empty() || over.works.tunnels().next().is_some());
         if !self.shown { return; }
         if self.mesh.as_ref().is_none_or(|m| m.0 != over.revision) {
             let mesh = over.works.mesh();
@@ -93,6 +93,7 @@ impl Bridges {
         }
         (u.slots[3 * LIMIT], u.slots[3 * LIMIT + 1]) = ([1., 0., 0., 0.], [0.35, 0., 0., 0.]);
         u.slots[3 * LIMIT + 2] = [1., 0., 0., 0.];
+        u.roads[LIMIT] = [over.shifted.x, over.shifted.y, 0., 0.];
         kit.write(&self.uniform, &u);
     }
 

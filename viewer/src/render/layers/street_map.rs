@@ -2,6 +2,7 @@
 //! square. Sampling cost stays constant even at complex junctions.
 //! The recorded surface takes priority in the aerial shader. A second,
 //! coarser square carries the map on to where the haze closes.
+pub mod junctions;
 pub mod land;
 pub mod network;
 mod redraw;

@@ -6,9 +6,11 @@
 //! (x forward, y left) is drawn at (-y, 0, -x).
 use crate::analysis::clearance::ParkView;
 use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
+use junction::JunctionView;
 use shots::preset;
 use std::f32::consts::PI;
 
+pub mod junction;
 pub mod shots;
 
 /// The camera views, named as in the replay's view picker.
@@ -324,6 +326,8 @@ pub struct CameraRig {
     crop: f32,
     /// How far live Follow has eased into the park view (0…1).
     park: ParkView,
+    /// How far it pulls out for a junction, less what the user's zoom does.
+    junction: JunctionView,
     /// What is left of the opening glide (1 high above … 0 done).
     glide: f32,
     /// Metres up from the level scene to the slope it is drawn on: what the
@@ -357,6 +361,7 @@ impl CameraRig {
             live_aspect: None,
             crop: 1.,
             park: ParkView::default(),
+            junction: JunctionView::default(),
             glide: 0.,
             slope: [0.; 2],
         }
@@ -423,12 +428,13 @@ impl CameraRig {
         self.orbit = self.live_follow(aspect);
     }
 
-    /// Live Follow, eased towards the park view by `self.park`.
+    /// Live Follow, eased towards the park view by `self.park` and out for a
+    /// junction by `self.junction`.
     fn live_follow(&self, full: f32) -> Orbit {
-        self.follow_at(full, self.park)
+        self.follow_at(full, self.park, self.junction)
     }
 
-    fn follow_at(&self, full: f32, view: ParkView) -> Orbit {
+    fn follow_at(&self, full: f32, view: ParkView, junction: JunctionView) -> Orbit {
         let (aspect, zoom) = self.cropped(full);
         let portrait = (Lens::base_fov(aspect) - 44.) / 18.;
         let mut drive = Shot::new([0., 3.72 + 0.98 * portrait, 9.85], [0., 0., -3.86]);
@@ -443,6 +449,24 @@ impl CameraRig {
             drive.eye += Vec3::new(0., 7.5, 2.) * narrow;
             drive.target.z -= 6. * narrow;
             drive.zoom = 0.94 + 0.10 * portrait - 0.46 * narrow;
+        }
+        let out = junction.pull * (1. - view.lift);
+        if out > 0. {
+            // Back and up around what it looks at, evenly in the logarithm
+            // of the distance as with a pinch.
+            let back = drive.eye - drive.target;
+            let (near, pitch) = (back.length(), (back.y / back.length()).asin());
+            let far = near * (Self::farthest(aspect, drive.zoom) / near).max(1.).powf(out);
+            let pitch = pitch + (Self::STEEP - pitch) * out;
+            // Never so far from the car that it leaves the middle of the
+            // picture: `SHARE` of the way to the edges.
+            const SHARE: f32 = 0.6;
+            let (sin, cos) = pitch.sin_cos();
+            let slope = SHARE * (0.5 * Lens::base_fov(aspect).to_radians()).tan() / drive.zoom;
+            let soft = |v: f32, most: f32| v / (1. + (v / most).powi(4)).sqrt().sqrt();
+            let aim = Vec3::new(soft(junction.aim.x, slope * aspect * far), 0., soft(junction.aim.y - self.center_z, slope * far / (sin + slope * cos)));
+            drive.target = drive.target.lerp(aim, out * (2. - out));
+            drive.eye = drive.target + far * Vec3::new(0., sin, cos);
         }
         // Reversing (firmware ParkAssistP2Reverse): steeply down from
         // high behind, the car in the upper part of the frame and the
@@ -468,15 +492,65 @@ impl CameraRig {
         Orbit { max_polar: Orbit::ABOVE_ROOFS, ..Orbit::framed(&shot, View::Follow, full, 1.) }
     }
 
-    /// Move the preset under the user's orbit. Both presets face forward,
+    /// Pitch of the view of a junction, radians below the horizon.
+    const STEEP: f32 = 0.95;
+
+    /// The distance at which our car still takes up 7.5 % of the height, or
+    /// 11 % of the width of a narrower view.
+    fn farthest(aspect: f32, zoom: f32) -> f32 {
+        4.7 / (0.11 * aspect.clamp(0.5, 0.68)) * 0.5 * zoom / (0.5 * Lens::base_fov(aspect).to_radians()).tan()
+    }
+
+    /// How far out the camera has to be to show `points` and the car while it
+    /// looks at `aim`, all in the scene's x and z.
+    pub fn fit(&self, points: &[Vec2], aim: Vec2) -> f32 {
+        let aspect = self.lens().aspect;
+        let shows = |pull: f32| {
+            let orbit = self.follow_at(aspect, ParkView::default(), JunctionView { pull, aim });
+            let by = Vec3::Z * self.center_z;
+            let see = orbit.lens.projection() * glam::camera::rh::view::look_at_mat4(orbit.eye() + by, orbit.target() + by, Vec3::Y);
+            // QtCar's cards cover the bottom of its pane.
+            let bottom = if self.page { -0.92 } else { -0.7 };
+            points.iter().chain(&[Vec2::new(-1., 1.), Vec2::new(1., 1.)]).all(|p| {
+                let clip = see * p.extend(0.).xzy().extend(1.);
+                clip.w > 0. && clip.x.abs() < 0.9 * self.crop * clip.w && (bottom * clip.w..0.94 * clip.w).contains(&clip.y)
+            })
+        };
+        // The next step out that will do.
+        (0..=10).map(|i| i as f32 / 10.).find(|&pull| shows(pull)).unwrap_or(1.)
+    }
+
+    /// How many times farther off it is for a junction.
+    fn pulled(&self, aspect: f32, junction: JunctionView) -> f32 {
+        let radius = |junction| self.follow_at(aspect, self.park, junction).home_radius;
+        radius(junction) / radius(JunctionView::default())
+    }
+
+    /// Pulls out for a junction. A user who has already zoomed out sees it,
+    /// and one who zoomed in wants to see the car.
+    pub fn frame_junction(&mut self, w: JunctionView) -> bool {
+        let Some(aspect) = self.live_aspect.filter(|_| self.view == View::Follow) else { return false };
+        let scale = self.orbit.scale;
+        let range = self.pulled(aspect, JunctionView { pull: 1., ..w }).ln().max(0.1);
+        let w = JunctionView { pull: if scale > 1. { (w.pull - scale.ln() / range).max(0.) } else { w.pull * scale }, ..w };
+        if w == self.junction || w.pull == 0. && self.junction.pull == 0. { return false; }
+        self.reframe(aspect, false, |rig| rig.junction = w);
+        true
+    }
+
+    pub fn frame_park(&mut self, w: ParkView) -> bool {
+        let Some(aspect) = self.live_aspect.filter(|_| self.view == View::Follow && w != self.park) else { return false };
+        self.reframe(aspect, w.forward >= 0.999 && w.lift < self.park.lift, |rig| rig.park = w);
+        true
+    }
+
+    /// Move the preset under the user's orbit. All presets face forward,
     /// but have different pitches and distances. Carry the fraction of the
     /// available pitch above or below home, just as scale carries the zoom.
     /// Otherwise the first change of speed after a drag cuts to a new shot.
-    pub fn frame_park(&mut self, w: ParkView) -> bool {
-        let Some(aspect) = self.live_aspect.filter(|_| self.view == View::Follow && w != self.park) else { return false };
+    fn reframe(&mut self, aspect: f32, leaving: bool, change: impl FnOnce(&mut Self)) {
         let home = self.live_follow(aspect);
-        let leaving = w.forward >= 0.999 && w.lift < self.park.lift;
-        self.park = w;
+        change(self);
         let mut next = self.live_follow(aspect);
         let offset = self.orbit.phi - home.phi;
         let limit = if offset <= 0. {
@@ -485,7 +559,7 @@ impl CameraRig {
             // A drag towards the horizon has already covered some or
             // all of the pitch change on departure. Only travel the
             // remainder. A still lower angle stays until release.
-            self.follow_at(aspect, ParkView::default()).phi.max(self.orbit.phi)
+            self.follow_at(aspect, ParkView::default(), self.junction).phi.max(self.orbit.phi)
         } else {
             home.max_polar
         };
@@ -494,7 +568,6 @@ impl CameraRig {
         next.scale = self.orbit.scale;
         next.refit();
         self.orbit = next;
-        true
     }
 
     fn park_preset(&self, full: f32) -> Orbit {
@@ -534,7 +607,7 @@ impl CameraRig {
             // During the descent frame_park already carries us to the
             // driving angle. Don't lift back to a passing park preset.
             if self.park.forward >= 0.999 && self.park.lift > 0. && self.park.lift < 1. && self.orbit.phi > home.phi {
-                home.phi = self.orbit.phi.min(self.follow_at(aspect, ParkView::default()).phi);
+                home.phi = self.orbit.phi.min(self.follow_at(aspect, ParkView::default(), self.junction).phi);
                 home.refit();
             }
         }
@@ -586,9 +659,9 @@ impl CameraRig {
 
     /// Back to the live framing of the view, in a short glide.
     pub fn reset_live(&mut self) {
-        let (old, caught, park) = (self.trailed(), self.caught, self.park);
+        let (old, caught, park, junction) = (self.trailed(), self.caught, self.park, self.junction);
         self.set_view(self.view);
-        self.park = park;
+        (self.park, self.junction) = (park, junction);
         self.frame_live(old.lens.aspect);
         self.caught = caught;
         self.trail(old);
@@ -654,7 +727,9 @@ impl CameraRig {
     // orbit alone so zooming back in restores the original chase angle.
     pub fn overview(&mut self, time: f64, heading: Option<f64>, map_rotation: Option<f64>) -> bool {
         let previous = self.overview.map_or(0., |o| o.correction);
-        let t = ((self.trailed().radius() - 30.) / 24.).clamp(0., 1.);
+        // The user's own zoom, not that for a junction.
+        let pulled = if self.junction.pull > 0. { self.pulled(self.lens().aspect, self.junction) } else { 1. };
+        let t = ((self.trailed().radius() / pulled - 30.) / 24.).clamp(0., 1.);
         let weight = t * t * (3. - 2. * t);
         self.overview = heading.filter(|h| h.is_finite() && weight > 0.).map(|heading| {
             // Integrate short arcs. Scaling the total change in heading

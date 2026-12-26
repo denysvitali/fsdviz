@@ -257,7 +257,9 @@ impl Ground {
         // position. Incorporate the latest driven strip at the Site step.
         // A map lasts 48 m. Make progress even when all the frames in
         // the next two metres are busy. One step still takes one frame.
-        let due = (pose.meters - self.stepped.0).abs() >= PACE.0 || (now - self.stepped.1).abs() >= PACE.1;
+        // After a jump the one shown is of another place: don't take turns.
+        let gone = !r.hillside.flat() && geo.to_scene(r.hillside.anchor.0, r.hillside.anchor.1).length() > SPAN / 4.;
+        let due = gone || (pose.meters - self.stepped.0).abs() >= PACE.0 || (now - self.stepped.1).abs() >= PACE.1;
         if another || self.half.is_none() && waited && of != self.of {
             if !r.turn.may_or_due(Job::Hills, due) { return r.request_redraw(); }
             self.stepped = (pose.meters, now);
@@ -274,7 +276,10 @@ impl Ground {
         }
         while let Some(half) = self.half.take() {
             self.half = Some(match half {
-                Half::Heights(heights) => Half::Places(Land::new(heights, ways(&r.street_map, anchor), if f.live_edge { self.way.clone() } else { Self::route(r, f, anchor) })),
+                Half::Heights(heights) => {
+                    let car = [inverse.transform_point3(Vec3::ZERO).xy(), inverse.transform_vector3(Vec3::NEG_Z).xy()];
+                    Half::Places(Land::new(heights, ways(&r.street_map, anchor), if f.live_edge { self.way.clone() } else { Self::route(r, f, anchor) }, car))
+                }
                 Half::Places(land) => match land.surveyed() {
                     Some(land) => Half::Surveyed(land),
                     None => { self.flatten(r, anchor); break }

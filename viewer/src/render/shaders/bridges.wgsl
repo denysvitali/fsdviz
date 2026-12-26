@@ -4,7 +4,7 @@ struct Works {
     model: mat4x4f,
     lanes: vec4f, // our carriageway's half widths left and right, opacity
     slots: array<vec4f, 99>, // presence, metres to lower the deck, 1 once it is on our level
-    roads: array<vec4f, 33>, // our road nearest to a deck: point, direction
+    roads: array<vec4f, 33>, // our road nearest to a deck: point, direction. The last: how far the tunnels are moved
 }
 
 @group(1) @binding(8) var<uniform> works: Works;
@@ -23,6 +23,7 @@ const LAID = 10u;
 const LINING = 11u;
 const LAMP = 12u;
 const GALLERY = 96u; // slots from here on (bridges/gallery.rs)
+const TUNNEL = 98u;
 
 struct Span {
     @builtin(position) clip: vec4f,
@@ -52,7 +53,8 @@ const NOWHERE: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 // Shade, galleries and the foot of whatever carries a deck are on the ground.
 fn raised(v: SpanIn) -> vec3f {
     let slot = v.kind & 255u;
-    let world = (works.model * vec4f(v.position, 1.0)).xyz;
+    let moved = select(vec2f(0.0), works.roads[32].xy, slot == TUNNEL);
+    let world = (works.model * vec4f(v.position + vec3f(moved, 0.0), 1.0)).xyz;
     let ground = world.y - sunk_at(world.xz);
     let deck = world.y - works.slots[slot].y;
     let grounded = slot >= GALLERY || v.kind >> 8u == SHADE;

@@ -2,6 +2,7 @@
 //! where only the way was split, small one-way loops become true circles,
 //! driveways reach their street and coarse bends become splines. Independent
 //! of the car, so it is built once per tile and never shifts while driving.
+use super::junctions::{self, Junction};
 use super::strokes::{self, Index, Stroke, Style, BESIDE};
 use crate::analysis::crossings::Zebra;
 use crate::analysis::geometry::length;
@@ -48,6 +49,7 @@ pub struct Network {
     pub zebras: Vec<Zebra>,
     /// Traffic islands at crossings.
     pub refuges: Vec<strokes::Refuge>,
+    pub junctions: Vec<Junction>,
 }
 
 /// The usual half width of a two-way residential street, metres.
@@ -436,7 +438,8 @@ impl Network {
         reach(&mut ways, &nodes);
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
         let (strokes, zebras, refuges) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
-        Network { ways, rings, strokes, zebras, refuges }
+        let junctions = junctions::find(&raw, &nodes, &rings);
+        Network { ways, rings, strokes, zebras, refuges, junctions }
     }
 }
 

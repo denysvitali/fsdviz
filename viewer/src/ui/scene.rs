@@ -122,6 +122,7 @@ pub struct Scene {
     rest: rest::Rest,
     /// The track the camera chased last frame (re-aims on change).
     chased: Option<u32>,
+    junctions: camera::Junctions,
     bumps: Bumps,
     #[cfg(target_arch = "wasm32")]
     annotations: Option<Annotations>,
@@ -180,6 +181,7 @@ impl Scene {
             opening: Opening::Done,
             rest: Default::default(),
             chased: None,
+            junctions: Default::default(),
             bumps: Bumps::default(),
             annotations: Annotations::new(overlay),
             annotated: None,
@@ -243,6 +245,7 @@ impl Scene {
             layers: crate::render::layers::all(),
             file: RecordFile::none(),
             chased: None,
+            junctions: Default::default(),
             bumps: Bumps::default(),
         }
     }
@@ -515,7 +518,7 @@ impl Scene {
         });
         let body_z = self.ego.borrow().as_ref().map_or(0., |car| car.rig.body_z());
         let moment = Moment { frame: f, log: &log, poses, pose, sampling, raw, now };
-        let view = camera::aim(&mut r, &moment, target.as_ref(), &mut self.chased, body_z);
+        let view = camera::aim(&mut r, &moment, target.as_ref(), &mut self.chased, &mut self.junctions, body_z);
 
         let bumps = self.bumps.at(&log.landmarks, poses, f.time, pose.as_ref());
         let placed = self.ego.borrow_mut().as_mut()

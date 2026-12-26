@@ -38,6 +38,7 @@ pub mod signs;
 pub mod obstacles;
 pub mod open_road;
 pub mod landmark_hold;
+pub mod loose;
 pub mod barriers;
 pub mod guard_rail;
 pub mod parking;

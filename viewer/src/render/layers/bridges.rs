@@ -43,6 +43,8 @@ const MOVE: f32 = 90.;
 const DRIFT: f64 = 1.;
 /// Seconds a deck takes to come or go.
 const EASE: f32 = 0.6;
+/// Metres a second that a tunnel moves with a position astray in it.
+const FOLLOWS: f32 = 8.;
 
 /// One bridge centreline of a tile, in its metres.
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +218,9 @@ pub struct Works {
     /// Every tunnel on the map, and which of them we drive through.
     pub tubes: Vec<tunnel::Tunnel>,
     pub ours: Vec<usize>,
+    /// The one we are in although the position strays from it, and how far
+    /// the tunnels are moved to have us inside.
+    pub astray: Option<(usize, Vec2)>,
     /// Columns that a measured wall stands in for.
     spare: Vec<Vec2>,
     /// The land below the bridges we drive over.
@@ -261,7 +266,27 @@ impl Works {
 impl Works {
     /// The tunnels we drive through.
     pub fn tunnels(&self) -> impl Iterator<Item = &tunnel::Tunnel> {
-        self.ours.iter().map(|&k| &self.tubes[k])
+        let astray = self.astray.map(|a| a.0).filter(|k| !self.ours.contains(k));
+        self.ours.iter().copied().chain(astray).map(|k| &self.tubes[k])
+    }
+
+    fn moved(&self) -> Vec2 {
+        self.astray.map_or(Vec2::ZERO, |a| a.1)
+    }
+
+    /// The tunnel we are in and how far to move it, while the route so far
+    /// strays from it. `was` is what it was moved by.
+    fn strayed(&self, was: Option<Vec2>, route: &[Sample], at: Vec2, heading: Vec2) -> Option<(usize, Vec2)> {
+        /// We are at least so far from the edge of its road, and it only
+        /// follows from here on, metres.
+        const EDGE: f32 = 2.;
+        const LITTLE: f32 = 1.;
+        let Some((k, q, _)) = self.enclosed(route, at, heading) else {
+            let off = |by: Vec2, k: usize| foot(at - by, &self.tubes[k].line).map_or(f32::INFINITY, |f| f.0);
+            return was.and_then(|by| (0..self.tubes.len()).map(|k| (off(by, k), k)).min_by(|a, b| a.0.total_cmp(&b.0)).filter(|n| n.0 < tunnel::BACK).map(|n| (n.1, by)));
+        };
+        let by = (at - q).normalize_or_zero() * (at.distance(q) - self.tubes[k].half + EDGE).max(0.);
+        was.filter(|was| was.distance(by) < LITTLE).or((by != Vec2::ZERO).then_some(by)).map(|by| (k, by))
     }
 }
 
@@ -355,6 +380,8 @@ pub struct Overpasses {
     pub turned: f32,
     /// How far inside a tunnel the car is, 0 to 1.
     pub enclosed: f32,
+    /// How far our tunnels are drawn from where they are mapped.
+    pub shifted: Vec2,
     /// Bumps with every plan.
     pub revision: u64,
     tiles: Vec<TileId>,
@@ -423,6 +450,7 @@ impl Overpasses {
         // all the time. The decks are on the map and don't depend on it.
         let plan = !same || moved && !live;
         if live || plan { self.basis = Some(basis); }
+        let was = self.works.astray.map(|a| a.1);
         if plan {
             (self.anchor, self.sink) = (anchor, sink);
             self.tiles = plans.clone().map(|p| p.tile).collect();
@@ -454,8 +482,9 @@ impl Overpasses {
             self.read = Some(pose.time);
             if live {
                 self.route = self.driven(look);
-                self.look_ahead(pose, true);
             }
+            self.stray(pose, was);
+            if live { self.look_ahead(pose, true); }
             self.owned = self.works.owned(&self.route);
             if !plan {
                 let ours = tunnel::ours(&self.works.tubes, &self.works.streets, &self.route);
@@ -467,6 +496,7 @@ impl Overpasses {
         }
         let meters = pose.meters as f32;
         if plan || read || (meters - self.asked).abs() > 2. {
+            if !live && !plan { self.stray(pose, was); }
             let goals = self.works.stands(&self.route, &self.owned, meters);
             let turned = !plan && goals.iter().zip(&self.goals).zip(&self.works.decks).any(|((a, b), d)| d.sunk.is_none() && a.presence != b.presence);
             if plan || turned {
@@ -478,7 +508,12 @@ impl Overpasses {
             }
             (self.goals, self.asked) = (goals, meters);
         }
-        let at = self.place(pose).0;
+        if self.shifted != self.works.moved() {
+            let step = dt.map_or(f32::INFINITY, |dt| dt as f32 * FOLLOWS);
+            // Out of sight before, it is where it belongs at once.
+            self.shifted = if self.enclosed == 0. { self.works.moved() } else { self.shifted + (self.works.moved() - self.shifted).clamp_length_max(step) };
+        }
+        let at = self.place(pose).0 - self.shifted;
         self.enclosed = self.works.tunnels().map(|t| t.depth(at)).fold(0., f32::max);
         // The deck and the land below it go together.
         self.turned = self.works.hollow.as_ref().map_or(0., |h| h.turn.at(meters));
@@ -509,6 +544,16 @@ impl Overpasses {
         }))
     }
 
+    /// Moves the tunnel we are in to where the position has us.
+    fn stray(&mut self, pose: &PoseSample, was: Option<Vec2>) {
+        let (at, heading) = self.place(pose);
+        let so_far = self.route.partition_point(|s| s.meters <= pose.meters as f32);
+        let astray = self.works.strayed(was, &self.route[..so_far], at, heading);
+        // The houses above it go with every place it takes.
+        if astray != self.works.astray { self.revision += 1; }
+        self.works.astray = astray;
+    }
+
     fn look_ahead(&mut self, pose: &PoseSample, survey: bool) {
         let (at, heading) = self.place(pose);
         let path = self.works.ahead(at, heading, ride::WINDOW);
@@ -517,8 +562,11 @@ impl Overpasses {
         let straight = [at, at + heading * 40.];
         let ahead = ride::along(if path.is_empty() { &straight } else { &path }, start);
         if survey {
-            let across = path.is_empty().then(|| ride::along(&self.works.crossing(at, heading), start));
-            let mut line: Vec<_> = self.route.iter().chain(across.as_ref().unwrap_or(&ahead)).map(|s| s.at).collect();
+            let other = self.works.enclosed(&self.route, at, heading).map(|(_, q, left)| self.works.alongside(q, at - q, left, heading, ride::WINDOW))
+                // Out of it the position takes a while to come back.
+                .or_else(|| self.works.astray.map(|(_, by)| self.works.ahead(at - by, heading, ride::WINDOW)).filter(|path| !path.is_empty()))
+                .or_else(|| path.is_empty().then(|| self.works.crossing(at, heading))).map(|path| ride::along(&path, start));
+            let mut line: Vec<_> = self.route.iter().chain(other.as_ref().unwrap_or(&ahead)).map(|s| s.at).collect();
             // Several changes of gear in the same parking spot count once.
             line.dedup_by(|a, b| a.distance(*b) < super::hillside::STEP);
             self.way = std::rc::Rc::new(super::hillside::Course { anchor: self.anchor, line });
@@ -580,7 +628,8 @@ impl Overpasses {
     /// The tunnels we drive through, for what must not stand in them.
     pub fn tubes(&self) -> Vec<Tube> {
         let Some(place) = self.basis.as_ref().and_then(Affine2::inverse) else { return vec![] };
-        self.works.tunnels().map(|t| Tube { line: t.line.iter().map(|p| place.apply([p.x.into(), p.y.into()])).collect(), half: t.room().into() }).collect()
+        let by = self.works.moved();
+        self.works.tunnels().map(|t| Tube { line: t.line.iter().map(|&p| p + by).map(|p| place.apply([p.x.into(), p.y.into()])).collect(), half: t.room().into() }).collect()
     }
 
     /// Metres from the car to the nearest deck overhead.

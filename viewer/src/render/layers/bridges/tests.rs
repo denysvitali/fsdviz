@@ -321,6 +321,28 @@ fn live_knows_the_tunnel_ahead() {
 }
 
 #[test]
+fn a_tunnel_goes_with_a_position_astray_in_it() {
+    let tube = Road { structure: true, tunnel: true, ..road(&[[0., 0.], [0., 300.]]) };
+    let roads = [road(&[[0., -200.], [0., 0.]]), tube, road(&[[0., 300.], [0., 700.]])];
+    let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
+    let mut works = Works::plan(&[source], &[], true);
+    // Off by up to 16 m and still so past the end.
+    let x = |y: f32| 16. * (y / 150.).clamp(0., 1.);
+    let route = along(&(-20..=60).map(|k| Vec2::new(x(k as f32 * 10.), k as f32 * 10.)).collect::<Vec<_>>(), 0.);
+    let (mut was, mut seen) = (None, vec![]);
+    for (i, s) in route.iter().enumerate() {
+        works.astray = works.strayed(was, &route[..=i], s.at, s.heading);
+        was = works.astray.map(|a| a.1);
+        if (180. ..290.).contains(&s.at.y) {
+            assert!(works.tunnels().any(|t| t.depth(s.at - works.moved()) > 0.5), "{}", s.at);
+        }
+        seen.push((s.at.y, was.is_some()));
+    }
+    let moved = |from: f32, to: f32| seen.iter().filter(move |s| (from..to).contains(&s.0)).map(|s| s.1);
+    assert!(moved(150., 420.).all(|m| m) && !moved(-200., 0.).any(|m| m) && !moved(500., 580.).any(|m| m));
+}
+
+#[test]
 fn every_face_looks_outwards_and_an_interchange_fits() {
     let route = drive(&NORTH);
     let curve = [[-80., -30.], [-20., 0.], [40., 5.], [120., -30.]];

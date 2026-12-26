@@ -33,7 +33,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn of(color: u32) -> Self {
+    pub fn of(color: u32) -> Self {
         match color {
             0x00ff00 | 0xbfe3b4 => Self::Edge,
             0xffa500 => Self::Loose,

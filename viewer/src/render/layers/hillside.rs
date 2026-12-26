@@ -335,6 +335,12 @@ fn nearest(road: &[f32], cell: usize) -> f32 {
     best.1
 }
 
+/// The most anything rises at (east, north) of the anchor: beyond the field
+/// the ground is flat.
+fn border(p: Vec2) -> f32 {
+    (((SPAN - STEP) / 2. - p.abs().max_element()) * SLOPE).max(0.)
+}
+
 /// How high a bank gets `past` metres from its foot.
 /// Exact near a kerb, so that the foot runs as straight as the kerb does and
 /// not in steps from cell to cell.
@@ -411,8 +417,7 @@ impl Draft {
         let cells = SIZE * SIZE;
         match self.step {
             k if k < Self::PARTS => for i in k * cells / Self::PARTS..(k + 1) * cells / Self::PARTS {
-                // Beyond the field the ground is flat.
-                let edge = [i % SIZE, i / SIZE].iter().map(|&k| k.min(SIZE - 1 - k)).min().unwrap_or(0) as f32 * STEP * SLOPE;
+                let edge = border(centre(i));
                 let past = self.beyond[i] - r.walk[i];
                 if self.beyond[i].is_finite() {
                     if let Some(roads) = &self.roads { r.road[i] = nearest(roads, i).min(edge); }

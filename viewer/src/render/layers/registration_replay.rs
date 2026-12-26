@@ -25,7 +25,7 @@ use crate::scenery::Scenery;
 
 const RATE: f64 = 60.;
 
-fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
+pub(super) fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
     let dir = std::path::PathBuf::from(std::env::var("FSDVIZ_TILES").unwrap());
     let ids: std::collections::BTreeSet<_> = log.route.iter().step_by(20).flat_map(|f| around(f.lat, f.lon, 320., 14, 9)).collect();
     let mut need = String::new();
@@ -48,7 +48,7 @@ fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
     found
 }
 
-fn street(log: &Log, tiles: &[(TileId, Plan)], geo: &GeoFrame, pose: &PoseSample, time: f64, held: f64) -> Option<Street> {
+pub(super) fn street<'a>(log: &Log, tiles: impl IntoIterator<Item = &'a (TileId, Plan)>, geo: &GeoFrame, pose: &PoseSample, time: f64, held: f64) -> Option<Street> {
     let mut survey = Survey::on(log.map_road(time), geo);
     for (id, plan) in tiles {
         survey.add(plan.streets.iter(), geo.enu_to_scene(id.center()));

@@ -1,3 +1,30 @@
+# Open work
+
+Found in recent drives, described without their places or dates. Screenshots of real drives stay outside the repo.
+
+## Real ground height
+
+- [x] **Rollercoaster road.** The survey shows the mountain over a tunnel and the slope below a viaduct. Our road now keeps to [heights such a road can connect](docs/scenery.md#hillsides).
+- [x] **Half a motorway under a hill.** The other carriageway rises only as far as the gap has room for a bank, and no hill comes down where the position strays in a tunnel.
+- [x] **Stone towers for houses.** They stood on the hill where the raised ground had already ended. They now come down with it.
+- [x] **Houses and trees on the road in a tunnel.** The position strayed out of the mapped tunnel, so the town above was drawn around the car. The [tunnel now follows the position](docs/scenery.md#overpasses).
+- [ ] **Jumps in long tunnels.** The height of our road can still change by up to 12 m from one field to the next, where nothing but the far ends is known.
+- [ ] **A house or tree on the road past a tunnel.** Until GPS is back the map is up to 16 m off, and so is what stands on it. Worst where the tunnel leads onto a bridge.
+
+## Houses on the road
+
+- [x] **A house stands on the road and the car drives through it.** It is built over the road, and the map has no tunnel tag there. A road that runs clean through an outline now [opens its walls](viewer/src/render/layers/buildings_mesh/passage.rs).
+
+## Junctions
+
+- [x] **The Car camera stays close at junctions and roundabouts.** It only framed the car. It now [pulls out and aims over the junction](viewer/src/render/camera/junction.rs), and returns smoothly.
+- [ ] **A roundabout cut by a map tile border isn't seen as one ring.** Its crossings count as one junction, so the view can come late.
+
+## Cones and other things on the road
+
+- [x] **Things on the road were missing.** Newer car software lists no cones, posts or barriers in `Objects`. What stands on the road still shows in the edge returns and is now drawn as [plain grey markers, boards and blocks](docs/signals.md#things-without-a-name).
+- [ ] **They have no name and many are missed.** Nothing found so far tells a cone from anything else. Only three in ten are known before the car is level with them, and some may be parked cars the software doesn't track. Not yet compared with photos.
+
 # Replay visual bugs
 
 The audit covered five recordings, 38,499 instants at 10 Hz and 29 phone-sized Car views. Of those instants, 38,494 had a replay pose for the automated follow-up. Counts are samples before camera culling, so a single object can contribute many times. They measure consistency with the recording. They cannot establish what was physically present.

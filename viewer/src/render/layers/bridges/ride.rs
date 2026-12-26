@@ -1,6 +1,7 @@
 //! Which decks we drive on and which pass overhead, from the driven route
 //! and the roads on the map. A viaduct and the street below it can lie
 //! within a metre of each other, and the map several metres off both.
+use super::tunnel::{self, Beside, STRAYS};
 use super::{apart, bounds, foot, length, lines, nearest, Deck, Stand, Works, ALONGSIDE, LEVEL};
 use glam::Vec2;
 
@@ -175,6 +176,35 @@ impl Works {
             if let Some((more, _)) = lines::follow(lines, path[n - 1], dir, left) { path.extend_from_slice(&more[1..]); }
         }
         path
+    }
+
+    /// The tunnel the route so far leads into, the place in it beside us, and
+    /// how far that is from its end ahead.
+    pub fn enclosed(&self, route: &[Sample], at: Vec2, heading: Vec2) -> Option<(usize, Vec2, f32)> {
+        let tubes = |at: Vec2, heading: Vec2| self.tubes.iter().enumerate().filter_map(move |(k, t)| foot(at, &t.line).map(|f| (f, k)))
+            .filter(move |(f, _)| f.0 < STRAYS && f.2.perp_dot(heading).abs() < ALONGSIDE).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        let ((_, q, dir, done), k) = tubes(at, heading)?;
+        let beside = |s: &Sample| {
+            let along = |p: Vec2, line: &[Vec2]| foot(p, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
+            let ground = self.streets.iter().filter(|o| !apart([s.at; 2], o.bounds, STRAYS)).filter_map(|o| along(s.at, &o.points)).fold(f32::INFINITY, f32::min);
+            Beside {
+                ground, tunnel: tubes(s.at, s.heading).map_or(f32::INFINITY, |t| t.0.0),
+                portal: self.tubes.iter().any(|t| t.portals().any(|p| p.distance(s.at) < STRAYS)),
+            }
+        };
+        if tunnel::inside(route.iter().map(beside)).last() != Some(&true) { return None; }
+        Some((k, q, if dir.dot(heading) < 0. { done } else { length(&self.tubes[k].line) - done }))
+    }
+
+    /// The way ahead from a place in a tunnel. Without GPS we are `astray`
+    /// beside its line, go on alongside and meet it at its end, `left` on.
+    pub fn alongside(&self, from: Vec2, astray: Vec2, mut left: f32, heading: Vec2, metres: f32) -> Vec<Vec2> {
+        const BACK: f32 = 100.;
+        let mut before = from;
+        self.ahead(from, heading, metres).into_iter().map(|p| {
+            left -= p.distance(std::mem::replace(&mut before, p));
+            p + astray * (left / BACK).clamp(0., 1.)
+        }).collect()
     }
 
     /// Leaving a forecourt, the car can face straight across the street.

@@ -69,7 +69,7 @@ fn built(frame: &GeoFrame, plan: &Plan, height: impl Fn(f32, f32) -> f32, route:
         let p = (Vec2::new((i % WIDE) as f32, (i / WIDE) as f32) + 0.5 - WIDE as f32 / 2.) * STEP;
         height(p.x + e as f32, p.y + n as f32)
     }).collect();
-    let land = Land::new(height, ways(&map, anchor), route(anchor)).surveyed().unwrap().raised();
+    let land = Land::new(height, ways(&map, anchor), route(anchor), [Vec2::ZERO, Vec2::Y]).surveyed().unwrap().raised();
     (Site::new(&map, Rc::new(land), &[]), anchor)
 }
 
@@ -364,6 +364,29 @@ fn a_bridge_we_drive_over_does_not_lower_our_road() {
     assert!(most < 0.05, "{most}");
 }
 
+/// A loop leads up to the bridge over the road it began on.
+#[test]
+fn a_road_we_pass_under_now_and_over_later_has_no_hump() {
+    let mut plan = plan(&[]);
+    let lines: [&[[f32; 2]]; 4] = [&[[0., -300.], [0., 150.]], &[[0., 150.], [150., 150.], [150., 0.], [40., 0.]], &[[40., 0.], [-40., 0.]], &[[-40., 0.], [-300., 0.]]];
+    plan.roads = lines.map(road).into();
+    plan.roads[2].structure = true;
+    // Up to 7 m on the way around, and the survey shows the road below.
+    let land = |e: f32, n: f32| 400. + if e.abs() > 30. && n.abs() < 25. { 7. } else { 7. * smoothstep(e, 0., 140.) };
+    let route = |anchor| {
+        let (e, n) = local_position(anchor, place().center());
+        let line: Vec<Vec2> = lines.iter().flat_map(|l| l.windows(2)).map(|w| [w[0], w[1]].map(Vec2::from)).flat_map(|w| {
+            let steps = (w[0].distance(w[1]) / 4.).ceil() as usize;
+            (0..steps).map(move |k| w[0].lerp(w[1], k as f32 / steps as f32))
+        }).collect();
+        line.into_iter().map(|p| p + Vec2::new(e as f32, n as f32)).collect()
+    };
+    let (site, _) = built(&frame(), &plan, land, route);
+    let climb = site.land.climb();
+    // Along north through the anchor.
+    for k in 0..41 { let up = climb[(FINE / 2 - 20 + k) * FINE + FINE / 2]; assert!(up.abs() < 0.8, "{k}: {up}"); }
+}
+
 /// A hill above us, with a street on it that crosses.
 #[test]
 fn nothing_comes_down_into_a_tunnel() {
@@ -379,6 +402,82 @@ fn nothing_comes_down_into_a_tunnel() {
     // From wall to wall, and the hill beyond them.
     for y in -80..=80 { for x in -11..=11 { assert_eq!(at(0.5 * x as f32, y as f32), 0., "{x} {y}"); } }
     assert!(at(40., 0.) > 10.);
+}
+
+/// The two carriageways of a motorway, ours along north and the other to the west.
+fn motorway(height: impl Fn(f32, f32) -> f32) -> Field {
+    let mut plan = plan(&[]);
+    plan.roads = [0., -11.6].map(|e| street_map::network::tests::road(Class::Motorway, true, &[[e, -330.], [e, 330.]])).into();
+    Field::new(&relief(built(&frame(), &plan, height, north).0), &[], &[])
+}
+
+/// The survey shows the slope below it, and a bench for the other half.
+#[test]
+fn half_a_viaduct_on_a_hillside_is_as_high_as_the_other_carriageway() {
+    let bench = |e: f32| if e < -18. { 6. - 0.5 * (e + 18.) } else if e < -5. { 6. } else { 6. - 0.45 * (e + 5.) };
+    let field = motorway(|e, _| 400. + bench(e));
+    for e in -17..=5 { assert!(lift(&field, e as f32) < 0.1, "{e}: {}", lift(&field, e as f32)); }
+    assert!(lift(&field, -45.) > 8.);
+}
+
+/// It can still be in a tunnel, with the survey on its roof.
+#[test]
+fn there_is_no_room_for_a_hill_between_two_carriageways() {
+    let field = motorway(|e, _| if e < -5.8 { 409. } else { 400. });
+    for e in -17..=5 { assert!(lift(&field, e as f32) < 0.3, "{e}: {}", lift(&field, e as f32)); }
+    assert!(lift(&field, -45.) > 7.);
+}
+
+/// GPS is off by 25 m under a mountain, right below a street on it.
+#[test]
+fn a_position_astray_in_a_tunnel_does_not_climb_the_mountain() {
+    let mountain = |_: f32, n: f32| 400. + 90. * smoothstep(n.abs(), 200., 80.);
+    let mut plan = plan(&[]);
+    plan.roads = [[-330., -200.], [-200., 200.], [200., 330.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
+    plan.roads.push(road(&[[26., -40.], [26., 40.]]));
+    (plan.roads[1].structure, plan.roads[1].tunnel) = (true, true);
+    let astray = |anchor| north(anchor).into_iter().map(|p| p + Vec2::X * 25. * smoothstep(p.y.abs(), 180., 100.)).collect();
+    let (site, anchor) = built(&frame(), &plan, mountain, astray);
+    let (e, n) = local_position(anchor, place().center());
+    let by = Vec2::new(e as f32, n as f32);
+    let climb = site.land.climb();
+    let at = |p: Vec2| { let i = (p / SPACING + (FINE / 2) as f32).round(); climb[i.y as usize * FINE + i.x as usize] };
+    for n in (-300..=300).step_by(20) { assert!(at(Vec2::new(0., n as f32)).abs() < 2., "{n}: {}", at(Vec2::new(0., n as f32))); }
+    let field = Field::new(&relief(site), &[], &[]);
+    for e in -4..=4 { assert_eq!(field.at((Vec2::new(25. + e as f32, 0.) + by).into()), 0.); }
+}
+
+/// The way ahead leads back to the tunnel's line, but the position may not.
+#[test]
+fn no_hill_stands_where_a_position_astray_in_a_tunnel_goes_on() {
+    let mountain = |_: f32, n: f32| 400. + 90. * smoothstep(n.abs(), 220., 120.);
+    let mut plan = plan(&[]);
+    plan.roads = [[-330., -200.], [-200., 200.], [200., 330.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
+    (plan.roads[1].structure, plan.roads[1].tunnel) = (true, true);
+    let back = |anchor| north(anchor).into_iter().map(|p| p + Vec2::X * 16. * smoothstep(p.y, 70., 0.)).collect();
+    let (site, anchor) = built(&frame(), &plan, mountain, back);
+    let (e, n) = local_position(anchor, place().center());
+    let field = Field::new(&relief(site), &[], &[]);
+    let at = |x: f32, y: f32| field.at((Vec2::new(x, y) + Vec2::new(e as f32, n as f32)).into());
+    for y in (-60..180).step_by(10) { assert_eq!([13., 16., 19.].map(|x| at(x, y as f32)), [0.; 3], "{y}"); }
+    assert!(at(60., 60.) > 10.);
+}
+
+/// The raised ground ends some 190 m from the anchor, and comes down before.
+#[test]
+fn no_house_stands_higher_than_the_ground_drawn_around_it() {
+    let (site, anchor) = site(|e, _| 400. + (e - 20.).clamp(0., 60.) * 0.5);
+    let land = site.land.clone();
+    let field = Field::new(&relief(site), &[], &[]);
+    let (e, n) = local_position(anchor, place().center());
+    let by = Vec2::new(e as f32, n as f32);
+    let ats: Vec<f32> = (6..32).map(|k| k as f32 * 10.).collect();
+    let houses = plan(&ats.iter().map(|&e| ([e, 0.], [e + 9., 9.], 0.)).collect::<Vec<_>>());
+    for (id, e) in ats.iter().enumerate() {
+        let (stand, ground) = (land.stand(&houses, id as u32, by), field.at((Vec2::new(e + 4.5, 4.5) + by).into()));
+        assert!((stand - ground).abs() < 5., "{e}: {stand} on {ground}");
+        assert!(*e < 200. || stand == 0., "{e}: {stand}");
+    }
 }
 
 #[test]
@@ -456,7 +555,7 @@ fn relief_cost() {
         let mut spent = vec![];
         let mut clock = std::time::Instant::now();
         let mut lap = || { spent.push(clock.elapsed().as_secs_f64() * 1000.); clock = std::time::Instant::now(); };
-        let land = Land::new(height.clone(), ways(&map, anchor), north(anchor));
+        let land = Land::new(height.clone(), ways(&map, anchor), north(anchor), [Vec2::ZERO, Vec2::Y]);
         lap();
         let land = land.surveyed().unwrap();
         lap();

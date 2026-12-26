@@ -2,9 +2,12 @@
 //! and headings come from the log; the shapes are illustrative stand-ins,
 //! one instanced procedural model per kind, standing on the road plane
 //! and facing +Z at heading 0. Cones, bins and posts are reported without
-//! a heading, so their shapes stay close to round.
+//! a heading, so their shapes stay close to round. What only the edge
+//! returns show (`analysis::loose`) is a plain grey marker or block of the
+//! size measured.
 use super::lettering::polyline;
 use super::traffic_mesh::{hex, Ink::{Gloss, Metal}, Mesh};
+use crate::analysis::loose::Thing;
 use crate::analysis::obstacles::{hump, Obstacle, BUMP};
 use glam::{Mat4, Vec2, Vec3};
 use std::f32::consts::PI;
@@ -204,6 +207,37 @@ pub fn scale(nominal: Vec3, dimensions: [f32; 3]) -> Vec3 {
     }
 }
 
+/// Something narrow enough to be a cone, a post or a board, metres.
+const MARKER: f32 = 1.3;
+
+/// Stand-ins for what has no name, 1 m each way: a marker and a block. The
+/// colour tells nothing, so they have none.
+fn nameless(marker: bool) -> Mesh {
+    let mut m = Mesh::new();
+    let (grey, dark) = (hex(0x8a9197), hex(0x4a5056));
+    if marker {
+        m.loft(Mat4::IDENTITY, &[[0., 0., 0., 0.5, 0.5], [0.07, 0., 0., 0.48, 0.48]], 0.3, 28, dark);
+        m.loft(Mat4::IDENTITY, &[[0.07, 0., 0., 0.32, 0.32], [0.97, 0., 0., 0.26, 0.26], [1., 0., 0., 0.22, 0.22]], 0.5, 28, grey);
+        m.loft(Mat4::IDENTITY, &[[0.68, 0., 0., 0.292, 0.292], [0.84, 0., 0., 0.281, 0.281]], 0.5, 28, dark);
+    } else {
+        m.loft(Mat4::IDENTITY, &[[0., 0., 0., 0.49, 0.49], [0.1, 0., 0., 0.49, 0.49]], 0.15, 28, dark);
+        m.loft(Mat4::IDENTITY, &[[0.1, 0., 0., 0.5, 0.5], [0.94, 0., 0., 0.5, 0.5], [1., 0., 0., 0.46, 0.46]], 0.15, 28, grey);
+    }
+    m
+}
+
+/// Where a nameless thing stands, and whether it's a marker.
+fn stand_in(t: &Thing) -> (Mat4, bool) {
+    let [length, width, height] = t.size;
+    let marker = length < MARKER;
+    // Returns scatter by half a metre, so how deep a narrow thing is remains
+    // unknown: it gets the depth of a post or a board.
+    let (length, width) = if marker { (0.4, 0.4) } else { (length, if width < 1. { 0.2 } else { width }) };
+    let at = Vec3::new(-t.centre.y as f32, 0., -t.centre.x as f32);
+    let turn = Mat4::from_rotation_y(t.axis.to_angle() as f32);
+    (Mat4::from_translation(at) * turn * Mat4::from_scale(Vec3::new(width, height, length)), marker)
+}
+
 /// How many shapes a kind comes in.
 pub fn variants(kind: Obstacle) -> usize {
     if kind == Obstacle::Debris { 3 } else { 1 }
@@ -234,11 +268,14 @@ pub use gpu::Obstacles;
 mod gpu {
     use super::*;
     use crate::analysis::landmark_hold::Held;
+    use crate::analysis::loose::Loose;
     use crate::analysis::obstacles::{road_obstacles, MAX_OBSTACLES};
+    use crate::log::Log;
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::layers::traffic_mesh::{contact_shadow, matte, set_instances, v3};
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::uniforms::Instance;
+    use glam::DVec2;
 
     struct Model {
         kind: Obstacle,
@@ -249,13 +286,14 @@ mod gpu {
 
     /// The obstacle layer.
     pub struct Obstacles {
-        models: Option<(Vec<Model>, ModelId)>,
+        models: Option<(Vec<Model>, [ModelId; 2], ModelId)>,
         held: Held,
+        loose: Loose,
     }
 
     impl Default for Obstacles {
         fn default() -> Self {
-            Self { models: None, held: Held::new(|k| Obstacle::from_class(k).is_some()) }
+            Self { models: None, held: Held::new(|k| Obstacle::from_class(k).is_some()), loose: Loose::default() }
         }
     }
 
@@ -274,8 +312,12 @@ mod gpu {
             "obstacles"
         }
 
+        fn observe(&mut self, log: &Log, time: f64, _live: bool) {
+            self.loose.at(log, time);
+        }
+
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
-            let (models, shadow) = self.models.get_or_insert_with(|| {
+            let (models, nameless, shadow) = self.models.get_or_insert_with(|| {
                 let up = r.uploader();
                 let all = Obstacle::ALL.iter().flat_map(|&kind| (0..variants(kind)).map(move |variant| (kind, variant)));
                 let models = all.map(|(kind, variant)| {
@@ -283,14 +325,16 @@ mod gpu {
                     let size = mesh.stand();
                     Model { kind, variant, id: r.add_model(mesh.upload(&up, matte(0.7), matte(0.7))), size }
                 }).collect();
-                (models, r.add_model(contact_shadow(&up, 0.9)))
+                let nameless = [true, false].map(|marker| r.add_model(nameless(marker).upload(&up, matte(0.7), matte(0.7))));
+                (models, nameless, r.add_model(contact_shadow(&up, 0.9)))
             });
             let mut placed: Vec<Vec<Instance>> = models.iter().map(|_| vec![]).collect();
-            let mut shadows = vec![];
+            let (mut unnamed, mut shadows) = ([vec![], vec![]], vec![]);
             if f.layers.has(Toggle::Obstacles) {
                 // Held on the ground after the last report, except in Signals only.
                 let now = f.pose.as_ref().filter(|_| !f.layers.has(Toggle::SignalsOnly));
                 self.held.hindsight = !f.live_edge;
+                let mut listed = vec![];
                 for (item, presence) in self.held.at(&f.log.landmarks, f.poses, f.time, now).into_iter().take(MAX_OBSTACLES) {
                     let Some(p) = road_obstacles(&[item]).pop() else { continue };
                     let variant = usize::from(p.id) % variants(p.kind);
@@ -303,7 +347,18 @@ mod gpu {
                         let ground = Mat4::from_scale(Vec3::new(models[i].size.x * reach, 1., models[i].size.z * reach));
                         shadows.push(Instance::new(at * ground).faded(presence));
                     }
+                    listed.push(DVec2::new(p.x, p.y));
                 }
+                // What the car names itself is drawn as that, once.
+                for t in now.map_or_else(Vec::new, |now| self.loose.around(f.log, f.time, now)) {
+                    if listed.iter().any(|l| t.near(*l, 1.)) { continue; }
+                    let (at, marker) = stand_in(&t);
+                    unnamed[usize::from(!marker)].push(Instance::new(at));
+                    shadows.push(Instance::new(at * Mat4::from_scale(Vec3::new(1.5, 1., 1.5))));
+                }
+            }
+            for (id, instances) in nameless.iter().zip(&unnamed) {
+                set_instances(r, *id, instances);
             }
             for (model, instances) in models.iter().zip(&placed) {
                 set_instances(r, model.id, instances);
@@ -324,6 +379,27 @@ mod tests {
         }
         assert_eq!(scale(v(0.62, 1., 0.76), [0.42, 0.61, 1.]), Vec3::ONE);
         assert_eq!(scale(v(0.38, 0.7, 0.38), [0.38, 1.4, 0.38]), Vec3::new(1., 2., 1.));
+    }
+
+    #[test]
+    fn a_nameless_thing_has_its_measured_size_and_place() {
+        use glam::DVec2;
+        let bounds = |t: &Thing| {
+            let (at, marker) = stand_in(t);
+            // The template is a metre each way.
+            assert!(nameless(marker).stand().distance(Vec3::ONE) < 0.05);
+            let ends = [v(-0.5, 0., -0.5), v(0.5, 1., 0.5)].map(|p| at.transform_point3(p));
+            (ends[0].min(ends[1]), ends[0].max(ends[1]))
+        };
+        // 3 m along the road, 5 m ahead and 2 m to the right.
+        let block = Thing { centre: DVec2::new(5., -2.), axis: DVec2::X, size: [3., 1.4, 1.2] };
+        let (lo, hi) = bounds(&block);
+        assert!(lo.distance(v(1.3, 0., -6.5)) < 0.05 && hi.distance(v(2.7, 1.2, -3.5)) < 0.05, "{lo} {hi}");
+        let across = Thing { axis: DVec2::Y, ..block };
+        let (lo, hi) = bounds(&across);
+        assert!((hi.x - lo.x - 3.).abs() < 0.05 && (hi.z - lo.z - 1.4).abs() < 0.05);
+        let (lo, hi) = bounds(&Thing { size: [0.8, 0.6, 1.1], ..block });
+        assert!((hi - lo).distance(v(0.4, 1.1, 0.4)) < 0.05);
     }
 
     #[test]

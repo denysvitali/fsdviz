@@ -59,7 +59,7 @@ impl Raised {
         let (by, mut left) = (Vec2::new(e as f32, n as f32), HOUSES);
         while left > 0 && known.len() < plan.parts.len() {
             let id = known.len();
-            let counts = on_ground(&plan.parts[id]) && Land::reaches(plan, id as u32, by);
+            let counts = on_ground(&plan.parts[id]) && Land::most(plan, id as u32, by) > 0.;
             left -= usize::from(counts);
             known.push(if counts { land.stand(plan, id as u32, by) } else { 0. });
         }

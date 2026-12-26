@@ -34,6 +34,13 @@ pub struct Tunnel {
     cut: [bool; 2],
 }
 
+impl Tunnel {
+    /// Its ends, as far as they are in sight.
+    pub fn portals(&self) -> impl Iterator<Item = Vec2> + '_ {
+        [self.line[0], self.line[self.line.len() - 1]].into_iter().zip(self.cut).filter(|p| !p.1).map(|p| p.0)
+    }
+}
+
 /// Every tunnel on the map, and the underpasses too short for one.
 pub fn find(sources: &[Source]) -> (Vec<Tunnel>, Vec<Street>) {
     let mut pieces = vec![];
@@ -74,6 +81,64 @@ pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize
         }
         lost * 3 < on
     }).collect()
+}
+
+/// Without GPS a position in a tunnel is off by up to so much, metres.
+pub const STRAYS: f32 = 40.;
+/// And takes about so long to come back past its end, metres.
+pub const BACK: f32 = 160.;
+
+/// The roads that run along at a point of a route.
+#[derive(Clone, Copy)]
+pub struct Beside {
+    /// Metres to the nearest on the ground and to the nearest tunnel within
+    /// [`STRAYS`], infinite without any.
+    pub ground: f32,
+    pub tunnel: f32,
+    /// A tunnel ends within that.
+    pub portal: bool,
+}
+
+/// Where along a route we are in a tunnel. The position in a long one strays to
+/// the streets above it, but there is no way out between its portals.
+pub fn inside(route: impl Iterator<Item = Beside>) -> Vec<bool> {
+    /// Cost of a metre off a road, and at most: on the ground with a tunnel
+    /// near and without, and in a tunnel near and where the map has none.
+    const OFF: f32 = 0.125;
+    const LOST: [[f32; 2]; 2] = [[2.4, 1.4], [1.2, 1.6]];
+    /// Of changing at a portal, and elsewhere.
+    const CHANGE: [f32; 2] = [0.5, 1e3];
+    let mut total = [0.; 2];
+    // Whether what comes before the best way outside, and inside, is inside.
+    let before: Vec<[bool; 2]> = route.map(|b| {
+        let change = CHANGE[usize::from(!b.portal)];
+        let turned = [total[1] + change < total[0], total[0] + change < total[1]];
+        let none = usize::from(b.tunnel.is_infinite());
+        let off = [(b.ground * OFF).min(LOST[0][none]), (b.tunnel * OFF).min(LOST[1][none])];
+        total = [0, 1].map(|s| off[s] + if turned[s] { total[1 - s] + change } else { total[s] });
+        [turned[0], !turned[1]]
+    }).collect();
+    let mut now = total[1] < total[0];
+    let mut out: Vec<bool> = before.iter().rev().map(|b| {
+        let here = now;
+        now = b[usize::from(here)];
+        here
+    }).collect();
+    out.reverse();
+    out
+}
+
+#[test]
+fn a_tunnel_is_only_left_at_a_portal() {
+    let at = |ground: f32, tunnel: f32, portal: bool| Beside { ground, tunnel, portal };
+    // In at a portal, off by more and more, along a street, and out again.
+    let route = |portal: bool| [vec![at(1., 9., false); 9], vec![at(3., 2., portal)], vec![at(f32::INFINITY, 20., false); 20], vec![at(1., 38., false); 12],
+        vec![at(f32::INFINITY, f32::INFINITY, false); 6], vec![at(30., 9., false); 9], vec![at(2., 4., portal)], vec![at(1., 9., false); 9]].concat();
+    let through = inside(route(true).into_iter());
+    assert!(!through[..9].contains(&true) && !through[10..57].contains(&false) && !through[58..].contains(&true), "{through:?}");
+    // A street above a tunnel all the way, and no road at all.
+    assert!(!inside(vec![at(2., 5., false); 40].into_iter()).contains(&true));
+    assert!(!inside(vec![at(f32::INFINITY, f32::INFINITY, false); 40].into_iter()).contains(&true));
 }
 
 /// Without the kinks of a map drawn by hand: a wall beside us shows each. A
