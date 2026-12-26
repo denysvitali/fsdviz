@@ -658,7 +658,10 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         let taken = abs(path.w) - 1.0;
         let lane = mix(kerb, max(kerb, taken), trusted * (1.0 - still));
         let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
-        estimate = mix(network, rounded_union(network, driven, 1.0), reach);
+        // Pooled live paint on both sides outranks the map. The
+        // measured kerb still wins below, as it does for other estimates.
+        ink = mix(4.0 - 5.8 * seen.b, 4.0, still);
+        estimate = min(ink, mix(network, rounded_union(network, driven, 1.0), reach));
     }
     // The estimated lane can swing across a whole traffic island, and the
     // map can be metres off. What the car remembers is neither. Without

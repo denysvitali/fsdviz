@@ -110,7 +110,7 @@ impl Outline {
 }
 
 /// Metre stations along a path and their unit normal to the right.
-fn stations(path: &[[f32; 2]]) -> impl Iterator<Item = ([f32; 2], [f32; 2])> + '_ {
+pub(in crate::render::layers) fn stations(path: &[[f32; 2]]) -> impl Iterator<Item = ([f32; 2], [f32; 2])> + '_ {
     path.windows(2).flat_map(|w| {
         let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
         let long = d[0].hypot(d[1]).max(1e-3);

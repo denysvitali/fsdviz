@@ -824,19 +824,29 @@ impl SceneLayer for Road {
                 }
                 changed |= p.surface.upload(&analysis.surface);
             }
+            // Pool the lines before adopting the scan so this frame's
+            // paint and its asphalt margin use the same fit.
+            // Keep the Live/Fast pass budget fixed. In Full, a faint
+            // tyre texture follows observed lane centres only.
+            p.wear.visible = (env.landscape || (!fast && analysis.estimate.is_some())) && !has(Toggle::Boundaries);
+            changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
+            let drawn = laid.is_some_and(|pose| Self::lay(&self.laid, &kit, &mut p, f, &pose, self.rules, &mut changed));
+            if !drawn {
+                changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
+            }
+            let Some(analysis) = self.analysis.as_ref() else { return };
             self.seen = None;
             // Release last frame's copy before the next scan writes the
             // outline, so the pixel buffer can be reused in place.
             r.pavement = None;
             if shares {
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
-                // A live scan already holds the car's drivable area in red.
-                // Without it the map paints through the observed lanes, and
-                // the pavement stops where the short ego spline ends.
-                let scan = analysis.live && pair.is_some() && self.shown && pose.is_some();
+                let paint = (f.live_edge && !guessed && p.paint[0].visible && p.paint[0].fitted)
+                    .then(|| self.lanes.shown().zip(pose.as_ref())).flatten();
+                let scan = (analysis.live || paint.is_some()) && pair.is_some() && self.shown && pose.is_some();
                 if laid.is_none() && (scan || (analysis.estimate.is_some_and(|(_, landscape)| !landscape) && !guessed)) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
-                    self.seen = Some((paved.adopt(&kit, &analysis.surface, route), false));
+                    self.seen = Some((paved.adopt(&kit, &analysis.surface, route, paint, scan && !analysis.live), false));
                 } else if let Some(pose) = laid.filter(|_| replay && r.display_mode.uses_map() && !guessed) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));
                     let idle = !laying && !busy;
@@ -849,14 +859,6 @@ impl SceneLayer for Road {
             // Cache only a finished road. A seek into a gap skips both
             // laying steps, so it must forget work at the old playhead.
             self.inputs = (!laying && !analysis.refining).then_some(inputs);
-            // Keep the Live/Fast pass budget fixed. In Full, a faint
-            // tyre texture follows observed lane centres only.
-            p.wear.visible = (env.landscape || (!fast && analysis.estimate.is_some())) && !has(Toggle::Boundaries);
-            changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
-            let drawn = laid.is_some_and(|pose| Self::lay(&self.laid, &kit, &mut p, f, &pose, self.rules, &mut changed));
-            if !drawn {
-                changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
-            }
             // WebAssembly prepares an anchor on the main thread. Spread
             // the channels over frames and give the map its own turn.
             if pair.is_some() && has(Toggle::Contours) && !changed && !self.unseen {

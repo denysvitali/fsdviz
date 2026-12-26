@@ -71,6 +71,11 @@ impl LiveLanes {
         self.shown.as_ref().map(|f| (f, new))
     }
 
+    /// The curves uploaded for the front paint slot.
+    pub fn shown(&self) -> Option<&Fit> {
+        self.shown.as_ref()
+    }
+
     /// The fit drawn before, to start from.
     pub fn before(&self) -> Option<&Fit> {
         self.before.as_ref()
