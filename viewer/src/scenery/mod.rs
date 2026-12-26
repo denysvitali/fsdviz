@@ -99,7 +99,6 @@ pub struct Scenery {
     loading: (DriveSource, u32),
     solutions: u64,
     last: Option<((f64, u64, u64), Option<GeoFrame>)>,
-    replay: Option<f64>,
     leaving_stop: bool,
     snap: snap::Snap,
     /// The building layer matches the street before the aerial pass.
@@ -155,7 +154,6 @@ impl Scenery {
             loading: Default::default(),
             solutions: 0,
             last: None,
-            replay: None,
             leaving_stop: false,
             snap: snap::Snap::default(),
             street: None,
@@ -273,15 +271,17 @@ impl Scenery {
         frame.map(|f| f.corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
     }
 
-    /// Only in continuous playback with local odometry. A pair of equal
-    /// positions in a moving stream is common. Require a sustained stop
-    /// before holding the map, then release the difference as we leave.
+    /// Use local odometry to bound GPS drift while stopped or creeping.
+    /// Judge speed over several packets as positions often repeat. Once
+    /// behind, keep the cap through departure until the fits agree.
     fn steady(&self, poses: Poses<'_>, pose: Option<&PoseSample>, time: f64, current: GeoFrame) -> GeoFrame {
         let (Some(((t, ..), Some(before))), Poses::Local(local), Some(p)) = (self.last, poses, pose) else { return current };
-        if self.replay != Some(time) || self.solved() || p.gap || time <= t || time - t > 0.25 { return current; }
+        if self.solved() || p.gap || time <= t || time - t > 0.25 { return current; }
         if !self.leaving_stop {
             let then = local.partition_point(|q| q.time <= p.time - 0.25);
-            if then == 0 || p.meters != local[then - 1].meters { return current; }
+            if then == 0 { return current; }
+            let q = &local[then - 1];
+            if p.meters - q.meters >= crate::analysis::geo::MOVING * (p.time - q.time) { return current; }
         }
         current.leaving_stop(before, time - t)
     }
@@ -373,7 +373,6 @@ impl Scenery {
     }
 
     pub fn begin_replay(&mut self, time: f64, now: f64, align: bool) {
-        self.replay = Some(time);
         self.snap.begin_replay(time, now, align && self.online());
     }
 
@@ -403,9 +402,8 @@ impl Scenery {
     pub fn reset_history(&mut self) {
         self.geo.reset();
         (self.drive, self.reloaded, self.loading) = (None, None, Default::default());
-        self.last = None;
-        self.replay = None;
-        self.leaving_stop = false;
+        // The displayed transform has no indices. Keep it across a
+        // rollover or the next frame drops the odometry cap.
         self.street = None;
         self.road = None;
         self.path = None;
@@ -452,40 +450,48 @@ mod tests {
     }
 
     #[test]
-    fn a_stationary_replay_survives_new_fixes_but_a_seek_or_live_view_uses_the_new_fit() {
+    fn stop_and_creep_are_stable_in_replay_and_across_live_rollovers() {
         use crate::analysis::pose::{pose_at, poses_at};
-        use crate::analysis::route::{add_fix, add_pose, geographic};
-        let mut fixes = vec![];
-        let mut poses = vec![];
+        use crate::analysis::route::{add_fix, add_pose, geographic, local_position};
         let origin = (47.377_f64.to_radians(), 8.54_f64.to_radians());
-        let mark = geographic(origin, 180., 15.);
-        let (mut replay, mut live) = (Scenery::offline(), Scenery::offline());
-        let mut held = None;
-        let mut drift = 0_f32;
-        for i in 0..=420 {
-            let t = f64::from(i) / 10.;
-            let x = t.min(25.) * 6.;
-            add_pose(&mut poses, t, 1, x as f32, 0., 0.);
-            let (lat, lon) = geographic(origin, x + 0.8, 0.15 * (t - 26.).max(0.));
-            add_fix(&mut fixes, t, lat, lon, 0.);
+        for pace in [0., 0.1] {
+            let (mut fixes, mut poses) = (vec![], vec![]);
+            let (mut replay, mut live) = (Scenery::offline(), Scenery::offline());
+            let mut reference = Registration::default();
+            let mut held = None;
+            let mut drift = 0_f64;
+            for i in 0..=420 {
+                let t = f64::from(i) / 10.;
+                let x = t.min(25.) * 6. + (t - 25.).max(0.) * pace;
+                add_pose(&mut poses, t, 1, x as f32, 0., 0.);
+                let (lat, lon) = geographic(origin, x + 0.8, 0.15 * (t - 26.).max(0.));
+                add_fix(&mut fixes, t, lat, lon, 0.);
+                let local = poses_at(&poses, &fixes, t);
+                let p = pose_at(&poses, t);
+                replay.begin_replay(t, t * 1e3, false);
+                let a = replay.geo(&fixes, local, p.as_ref(), t);
+                if i == 330 { live.reset_history(); }
+                assert_eq!(a, live.geo(&fixes, local, p.as_ref(), t));
+                let raw = reference.at(&fixes, local, p.as_ref(), t);
+                if t < 25. { assert_eq!(a, raw); }
+                if t >= 26. {
+                    // The same point in the local plane, even as the car creeps.
+                    let shown = a.unwrap().ground(150., 0.);
+                    let (e, n) = local_position(*held.get_or_insert(shown), shown);
+                    let distance = pace * (t - 26.);
+                    // Within 2 m of the car, including the rotation budget.
+                    assert!(e.hypot(n) <= (0.18 + 2. * 0.004) * distance + 1e-5);
+                    let (e, n) = local_position(raw.unwrap().ground(150., 0.), shown);
+                    drift = drift.max(e.hypot(n));
+                }
+            }
+            assert!(drift > 0.2, "the test fixes must move the raw fit");
+            let t = 33.;
             let local = poses_at(&poses, &fixes, t);
             let p = pose_at(&poses, t);
             replay.begin_replay(t, t * 1e3, false);
-            let a = replay.geo(&fixes, local, p.as_ref(), t);
-            let b = live.geo(&fixes, local, p.as_ref(), t);
-            if t < 25. { assert_eq!(a, b); }
-            if t >= 26. {
-                let shown = a.unwrap().to_scene(mark.0, mark.1);
-                assert_eq!(shown, *held.get_or_insert(shown));
-                drift = drift.max(b.unwrap().to_scene(mark.0, mark.1).distance(shown));
-            }
+            assert_eq!(replay.geo(&fixes, local, p.as_ref(), t), reference.at(&fixes, local, p.as_ref(), t));
         }
-        assert!(drift > 0.2, "the test fixes must move the raw fit");
-        let t = 33.;
-        let local = poses_at(&poses, &fixes, t);
-        let p = pose_at(&poses, t);
-        replay.begin_replay(t, t * 1e3, false);
-        assert_eq!(replay.geo(&fixes, local, p.as_ref(), t), live.geo(&fixes, local, p.as_ref(), t));
     }
 
     #[test]

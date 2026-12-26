@@ -10,6 +10,7 @@ use crate::log::Track;
 pub mod evidence;
 pub mod memory;
 pub mod outline;
+mod parking;
 mod profile;
 
 /// Dense edge scans can be nearly two seconds apart on slow turns.

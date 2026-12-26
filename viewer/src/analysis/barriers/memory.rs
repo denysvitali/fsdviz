@@ -191,7 +191,7 @@ impl Memory {
         // What it learned early doesn't count yet.
         if self.until.is_some_and(|t| now < t) && self.more && self.count(time) < 2 { self.forget(); }
         if self.until.is_none_or(|t| now >= t) { self.advance(log, time, now); }
-        if self.fitting.as_ref().is_some_and(|f| f.2 <= now) { self.fit(usize::MAX); }
+        if self.fitting.as_ref().is_some_and(|f| f.2 <= now) { self.fit(log, usize::MAX); }
         while self.count(time) > 2 {
             self.states.pop_front();
             self.more = true;
@@ -214,7 +214,7 @@ impl Memory {
 
     /// One step towards the state after a scan that is [`Self::due`].
     pub fn prepare(&mut self, log: &Log, received: f64) {
-        if self.fitting.is_some() { self.fit(POINTS); } else { self.advance(log, received + SCAN_CLOSE, received); }
+        if self.fitting.is_some() { self.fit(log, POINTS); } else { self.advance(log, received + SCAN_CLOSE, received); }
     }
 
     /// How many states were known at `time`.
@@ -292,7 +292,7 @@ impl Memory {
             if s.raster {
                 part.evidence.scan(&self.pixels, &around(log, s.time), &s.pose, &mut self.covered);
                 // Only the last change can still be on its way in.
-                if left < SCANS { self.learn(s); } else { (self.skipped, self.fitting) = (true, None); }
+                if left < SCANS { self.learn(log, s); } else { (self.skipped, self.fitting) = (true, None); }
             } else {
                 let returns = off_tracks(log.edges.items(s.index), tracks(log, s.time));
                 // Only its own stretch tells, or a seek would find another
@@ -315,8 +315,8 @@ impl Memory {
         (self.more, self.skipped, self.fitting) = (false, false, None);
     }
 
-    fn learn(&mut self, s: &Step) {
-        self.fit(usize::MAX);
+    fn learn(&mut self, log: &Log, s: &Step) {
+        self.fit(log, usize::MAX);
         let sum = self.sum.get_or_insert_with(Evidence::default);
         sum.reset(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
@@ -325,7 +325,7 @@ impl Memory {
     }
 
     /// Goes on with the state of the last scan, by lines of so many `points`.
-    fn fit(&mut self, points: usize) {
+    fn fit(&mut self, log: &Log, points: usize) {
         let (Some(sum), Some((mut fitting, car, received))) = (&self.sum, self.fitting.take()) else { return };
         if !fitting.step(sum, points) {
             self.fitting = Some((fitting, car, received));
@@ -341,6 +341,7 @@ impl Memory {
         let axle = Vec2::new((car.east - x) as f32, (-car.north - y) as f32);
         let facing = Vec2::new(car.heading.cos() as f32, -car.heading.sin() as f32);
         self.recent.update(sum.corner, received, &mut fitting.lines);
+        super::parking::constrain(log, car.time, axle, facing, &mut fitting.lines);
         self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), axle, facing, received }));
     }
 

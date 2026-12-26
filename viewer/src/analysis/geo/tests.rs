@@ -214,6 +214,11 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
     for i in 1..=220 {
         fit.car.0 = first.car.0 + f64::from(i) * 0.1;
         let next = fit.leaving_stop(shown, 1. / 60.);
+        if i == 1 {
+            let uncertain = GeoFrame { quality: 0., ..fit }.leaving_stop(shown, 1. / 60.);
+            let turn = (uncertain.map_rotation() - shown.map_rotation()).abs();
+            assert!(turn > 0. && turn <= 0.000051);
+        }
         let (x, y) = shown.plane(next.car().0, next.car().1);
         assert!((x - fit.car.0).hypot(y - fit.car.1) < 0.0091);
         assert!((shown.map_rotation() - next.map_rotation()).abs() < 0.00021);

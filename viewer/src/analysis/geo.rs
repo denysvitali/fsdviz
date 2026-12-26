@@ -70,7 +70,7 @@ const REACH: f64 = 200.0;
 /// Expected errors (metres at [`REACH`]) between which the map fades out.
 const LOST: [f64; 2] = [18.0, 30.0];
 /// Moving: headings are independent from this speed (m/s).
-const MOVING: f64 = 2.0;
+pub(crate) const MOVING: f64 = 2.0;
 /// Pair each GPS fix with the distance travelled in this many seconds.
 const SPEED_SPAN: f64 = 0.5;
 /// A live rollover must still be able to fit both knots of the next
@@ -127,7 +127,7 @@ impl GeoFrame {
         self.sin.atan2(self.cos) + self.fix.sin.atan2(self.fix.cos)
     }
 
-    /// The displayed map in a continuous replay, before the road snap.
+    /// The displayed map during continuous driving, before the road snap.
     /// GPS pairs ageing out of the fit can turn a whole street while the
     /// wheels are stopped. Spend corrections in proportion to travel in
     /// the *local* plane. Keep the current pose and quality in all cases.
@@ -147,7 +147,10 @@ impl GeoFrame {
         let turn = angle(self.sin.atan2(self.cos) - angle0);
         // A queued packet can account for more than one frame's
         // travel. Bound the release by elapsed time as well.
-        let budget = travel.min(3. * dt);
+        // A short parking baseline can swing by degrees as one fix
+        // enters the fit. Spend only a quarter of the budget at the
+        // lowest quality, gently recovering even without a better fix.
+        let budget = travel.min(3. * dt) * (0.25 + 0.75 * f64::from(self.quality));
         let needed = (dx.hypot(dy) / 0.18).max(turn.abs() / 0.004);
         if needed <= budget { return self; }
         let share = budget / needed;

@@ -6,7 +6,7 @@
 //! Missing tiles go to `$FSDVIZ_TILES/need.txt` (`z/x/y` per line). Save them
 //! as `z-x-y.pbf` and run again. Overture buildings, which a replay
 //! prefers, are read from `overture-z-x-y.pbf` if present. Prints no
-//! coordinates.
+//! coordinates. Set FSDVIZ_TRACE to a private CSV path for 4 Hz samples.
 use super::aerial::{street_widths, RoadMask};
 use super::buildings_fit::{traffic, Affine2, Driven, TileFit};
 use super::buildings_mesh::Plan;
@@ -113,7 +113,8 @@ fn registration_replay() {
     let mut driven = Driven::default();
     let mut packet = None;
     let mut last: Option<(GeoFrame, PoseSample, [[f64; 2]; 3])> = None;
-    let mut trace = String::new();
+    let trace = std::env::var_os("FSDVIZ_TRACE");
+    let mut samples = String::new();
     for i in 0..(log.duration * RATE) as usize {
         let time = i as f64 / RATE;
         let (poses, Some(pose)) = sampling.frame(&log, time, false) else { last = None; continue };
@@ -193,13 +194,17 @@ fn registration_replay() {
                 turned.push(e.yaw.abs().to_degrees());
             }
             let e = fit.map_or([f64::NAN; 2], |e| [e.right, e.yaw.to_degrees()]);
-            trace += &format!("{time:.2},{:.1},{:.2},{:.3},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.1}\n", pose.meters, raw.quality, raw.map_rotation().to_degrees(), snap.right, snap.forward,
-                snap.yaw.to_degrees(), e[0], e[1], now[2][0].hypot(now[2][1]), log.speed.sample(time).copied().unwrap_or(0.));
+            // Integrate at display rate. A jump and return between samples
+            // would be invisible in the instantaneous speed column.
+            if trace.is_some() {
+                samples += &format!("{time:.2},{:.1},{:.2},{:.3},{:.2},{:.2},{:.3},{:.2},{:.2},{:.2},{:.1},{:.4}\n", pose.meters, raw.quality, raw.map_rotation().to_degrees(), snap.right, snap.forward,
+                snap.yaw.to_degrees(), e[0], e[1], now[2][0].hypot(now[2][1]), log.speed.sample(time).copied().unwrap_or(0.), wander[0]);
+            }
         }
         last = Some((geo, pose, now));
     }
-    if let Ok(path) = std::env::var("FSDVIZ_TRACE") {
-        std::fs::write(path, trace).unwrap();
+    if let Some(path) = trace {
+        std::fs::write(path, samples).unwrap();
     }
     for k in 0..3 {
         quantiles(&format!("speed at {} m, m/s", reach[k]), std::mem::take(&mut speeds[k]));
