@@ -377,14 +377,14 @@ fn a_forward_plan_clears_the_full_bumper_sweep_without_rewriting_the_drive() {
     assert_eq!(&at[2..], &[0., 0.]);
     assert!(fit.shifted());
     fit.drive(&plan, Vec2::new(27., 0.), Vec2::Y);
-    fit.plan(&plan, &off(0.), &[]);
+    fit.plan(&plan, &off(0.), &Ahead::default());
     fit.ease(None);
     let at = north(&fit, 4);
     assert!((at[0] - 2.3).abs() < 0.02 && at[1] == 0., "{at:?}");
 }
 
 #[test]
-fn only_parallel_solid_edges_bracketing_the_plan_widen_it() {
+fn only_parallel_painted_edges_bracketing_the_plan_widen_it() {
     use crate::log::{Lane, LanePoint};
     let plan = plan(&[([24., -8.], [30., -0.5], 0.)]);
     let after = |styles, offset: f32, slope: f32, stamp| {
@@ -397,17 +397,36 @@ fn only_parallel_solid_edges_bracketing_the_plan_widen_it() {
         }
         log.lanes.packets.stage(Lane { ego: true, start: 0, len: [0, 2, 2], styles }).unwrap();
         log.lanes.packets.commit(stamp, ());
-        let mut ahead = vec![Disc { at: [25., 0.], along: [1., 0.], radius: HALF }];
+        let mut ahead = Ahead { sweep: vec![Disc { at: [25., 0.], along: [1., 0.], radius: HALF }], ..Default::default() };
         painted_lane(&log, Poses::Local(&log.poses), 1., &mut ahead);
         let mut fit = TileFit::default();
         fit.plan(&plan, &off(0.), &ahead);
         north(&fit, 1)[0]
     };
     assert!((after([4, 4], 0., 0., 1.) + 2.4).abs() < 0.02);
-    for shifted in [after([4, 6], 0., 0., 1.), after([4, 4], 2., 0., 1.),
+    assert!((after([4, 6], 0., 0., 1.) + 2.4).abs() < 0.02);
+    for shifted in [after([4, 0], 0., 0., 1.), after([4, 4], 2., 0., 1.),
                     after([4, 4], 0., 0.5, 1.), after([4, 4], 0., 0., 0.7)] {
         assert!((shifted + 0.8).abs() < 0.02);
     }
+}
+
+#[test]
+fn only_a_matching_street_extends_clearance_past_the_bumper() {
+    use crate::scenery::street::Line;
+    let mut plan = plan(&[([30., -8.], [34., -1.], 0.)]);
+    let disc = |x| Disc { at: [x, 0.], along: [1., 0.], radius: 2.5 };
+    let ahead = Ahead { sweep: vec![disc(25.)], further: vec![disc(30.), disc(31.)] };
+    let mut shifted = |a: [f32; 2], b: [f32; 2], raised| {
+        plan.streets = vec![Line { ends: [a.into(), b.into()], raised, residential: true, oneway: false }];
+        let mut fit = TileFit::default();
+        fit.plan(&plan, &off(0.), &ahead);
+        north(&fit, 1)[0]
+    };
+    assert!((shifted([0., 1.], [40., 1.], false) + 1.8).abs() < 0.02);
+    assert_eq!(shifted([0., 1.], [40., 1.], true), 0.);
+    assert_eq!(shifted([31., -8.], [31., 8.], false), 0.);
+    assert_eq!(shifted([0., 5.], [40., 5.], false), 0.);
 }
 
 #[test]
@@ -479,4 +498,30 @@ fn cover_follows_settled_tiles() {
     cover.set(vec![]);
     assert_eq!(cover.version, v + 2);
     assert!(!cover.covers(1000.0, 0.0));
+}
+
+#[test]
+fn a_lane_correction_survives_passing_the_corner_but_not_a_seek() {
+    let plan = plan(&[([20., -9.], [30., -0.5], 0.)]);
+    let mut fit = TileFit::default();
+    let at = |x, radius| Ahead {
+        sweep: vec![Disc { at: [x, 0.], along: [1., 0.], radius }],
+        ..Default::default()
+    };
+    fit.plan(&plan, &off(0.), &at(25., 2.5));
+    let clear = north(&fit, 1);
+    assert!((clear[0] + 2.3).abs() < 0.02);
+    // Only the distant end of the forecast is close to the house.
+    let mut brief_gap = at(0., HALF);
+    brief_gap.sweep.extend(at(23., HALF).sweep);
+    fit.plan(&plan, &off(0.), &brief_gap);
+    assert_eq!(north(&fit, 1), clear);
+    fit.plan(&plan, &off(0.), &at(31., HALF));
+    assert_eq!(north(&fit, 1), clear);
+    fit.plan(&plan, &off(0.), &at(45., HALF));
+    assert_eq!(north(&fit, 1), [0.]);
+    fit.plan(&plan, &off(0.), &at(25., 2.5));
+    fit.version = 1;
+    fit.restart();
+    assert_eq!(north(&fit, 1), [0.]);
 }

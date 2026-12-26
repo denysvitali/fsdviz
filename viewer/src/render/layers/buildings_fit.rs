@@ -158,27 +158,34 @@ pub fn occupied<'a>(pose: &PoseSample, tracks: impl Iterator<Item = &'a Track>, 
     }).collect()
 }
 
+#[derive(Default)]
+pub struct Ahead {
+    sweep: Vec<Disc>,
+    /// Edges with uncertain style or beyond the nose need a matching mapped street.
+    further: Vec<Disc>,
+}
+
 /// Reserve the rear axle path and the strip swept by the leading
 /// bumper. Only extend beyond the immediate manoeuvre when timing,
 /// displacement and gear all describe forward travel.
-pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analysis::clearance::Footprint>) -> Vec<Disc> {
-    let Some((stamp, plan)) = current_forecast(log, time) else { return vec![] };
+pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analysis::clearance::Footprint>) -> Ahead {
+    let Some((stamp, plan)) = current_forecast(log, time) else { return Ahead::default() };
     let at = with_poses!(poses, r => pose_at(r, stamp)).filter(|at| at.heading.is_finite() && (at.time - stamp).abs() <= 0.15);
-    let Some(at) = at else { return vec![] };
+    let Some(at) = at else { return Ahead::default() };
     let forward = leading(plan, log.gear_at(time)) == Some(Bumper::Front);
     let reach = if forward { f64::from(TRUSTED) } else { 12. };
     let front = body.map_or(BODY[2], |b| -b.front);
     let radius = body.map_or(HALF, |b| HALF.max(b.half_width as f32));
-    let mut out = Vec::new();
+    let mut out = Ahead::default();
     for p in samples(plan) {
         if p.z > 0.1 || p.x.hypot(p.z) > reach { break; }
         let (s, c) = (at.heading + p.heading).sin_cos();
         let axle = to_plane(&at, -p.z, -p.x);
-        out.push(Disc { at: axle, along: [c, s], radius });
+        out.sweep.push(Disc { at: axle, along: [c, s], radius });
         if forward {
             let nose = [axle[0] + front * c, axle[1] + front * s];
             if (nose[0] - at.east).hypot(nose[1] - at.north) <= reach {
-                out.push(Disc { at: nose, along: [c, s], radius });
+                out.sweep.push(Disc { at: nose, along: [c, s], radius });
             }
         }
     }
@@ -186,20 +193,22 @@ pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analy
     out
 }
 
-/// Only trust solid edges when both follow and bracket the engaged plan.
+/// Only trust painted edges when both follow and bracket the engaged plan.
 /// Append these after the body so the car gets priority under the shift cap.
-fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Vec<Disc>) {
+fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Ahead) {
     let packets = &log.lanes.packets;
     let Some(i) = packets.sample(time) else { return };
     let stamp = packets.time(i);
     if time - stamp > 0.15 { return; }
-    let Some(lane) = packets.items(i).iter().find(|l| l.ego && l.styles.iter().all(|&s| crate::log::Lane::paint(s) == Some(true))) else { return };
+    let Some(lane) = packets.items(i).iter().find(|l| {
+        let paint = l.styles.map(crate::log::Lane::paint);
+        l.ego && paint.contains(&Some(true))
+    }) else { return };
     let Some(at) = with_poses!(poses, r => pose_at(r, stamp)).filter(|p| !p.gap && (p.time - stamp).abs() <= 0.15) else { return };
     let [_, a, b] = log.lanes.lines(lane);
     let edges = [a, b].map(|edge| super::road_wear::curve(edge).into_iter()
         .map(|[x, z]| to_plane(&at, -z, -x)).collect::<Vec<_>>());
-    for i in 0..ahead.len() {
-        let disc = ahead[i];
+    let painted = |disc: Disc| {
         let [c, s] = disc.along;
         let local = |[e, n]: [f64; 2]| {
             let (x, y) = (e - disc.at[0], n - disc.at[1]);
@@ -209,12 +218,30 @@ fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Vec<Disc>) {
             let ((x, y), (u, v)) = (local(pair[0]), local(pair[1]));
             if x > 0. || u <= 0. || (v - y).abs() > 0.25 * (u - x) { return None; }
             Some(y - x * (v - y) / (u - x))
-        })) else { continue };
+        })) else { return None };
         let mid = (a + b) * 0.5;
         let half = (a - b).abs() * 0.5;
         if mid.abs() <= 0.6 && (1.4..=2.8).contains(&half) && half - mid.abs() >= f64::from(disc.radius) {
-            ahead.push(Disc { at: [disc.at[0] - s * mid, disc.at[1] + c * mid], radius: half as f32, ..disc });
+            Some(Disc { at: [disc.at[0] - s * mid, disc.at[1] + c * mid], radius: half as f32, ..disc })
+        } else { None }
+    };
+    let Some(&last) = ahead.sweep.last() else { return };
+    let uncertain = lane.styles.map(crate::log::Lane::paint).contains(&None);
+    let body = ahead.sweep.len();
+    for i in 0..body {
+        if let Some(disc) = painted(ahead.sweep[i]) {
+            if uncertain { ahead.further.push(disc); } else { ahead.sweep.push(disc); }
         }
+    }
+    // Do not extend a stopped plan or bridge a gap in the observation.
+    let start = ahead.sweep[0].at;
+    let range = |p: [f64; 2]| (p[0] - start[0]).hypot(p[1] - start[1]);
+    if range(last.at) < 15. || painted(last).is_none() { return; }
+    for step in 1..=12 {
+        let at = [0, 1].map(|j| last.at[j] + f64::from(step) * last.along[j]);
+        if range(at) > f64::from(TRUSTED) { break; }
+        let Some(next) = painted(Disc { at, ..last }) else { break };
+        ahead.further.push(next);
     }
 }
 
@@ -413,7 +440,7 @@ impl TileFit {
     /// After a seek. What a recording's route says holds at any time.
     pub fn restart(&mut self) {
         if self.version == 0 { self.stands.clear(); (self.tested, self.buried) = (None, None); }
-        self.stands.values_mut().for_each(|s| (s.open, s.votes) = (false, 0));
+        self.stands.values_mut().for_each(|s| (s.open, s.votes, s.predicted) = (false, 0, None));
         self.openings.clear();
         (self.changed, self.eased) = (true, false);
     }
@@ -533,9 +560,18 @@ impl TileFit {
     }
 
     /// Plans change: they move a wall, but never take it away.
-    pub fn plan(&mut self, plan: &Plan, to_local: &Affine2, ahead: &[Disc]) {
-        for stand in self.stands.values_mut() { stand.predicted = None; }
-        for disc in ahead {
+    pub fn plan(&mut self, plan: &Plan, to_local: &Affine2, ahead: &Ahead) {
+        // The far end can lose a street match for a few scans, and a
+        // corner drops out of the forecast as we pass. Hold a correction
+        // near either end of the active sweep through both transitions.
+        let ends = [ahead.sweep.first(), ahead.sweep.last()].map(|d| d.map(|d| d.on(to_local).0));
+        for (&id, stand) in &mut self.stands {
+            stand.predicted = stand.predicted.filter(|&old| {
+                (old - stand.shift).dot(stand.shift) >= 0. && ends.iter().flatten().any(|&p|
+                    plan.distance(id, (p - old).to_array()) < 12.)
+            });
+        }
+        let mut reserve = |disc: &Disc| {
             let (p, across) = disc.on(to_local);
             self.press(plan, p, across, disc.radius, true, |stand, push| {
                 let to = stand.target() + push;
@@ -544,7 +580,21 @@ impl TileFit {
                     stand.predicted = Some(to);
                 }
             });
-        }
+        };
+        for disc in &ahead.sweep { reserve(disc); }
+        // At the far end both detected lines must still follow the same
+        // ground-level street. A junction crossing the plan cannot extend it.
+        let Some(end) = ahead.further.last() else { return };
+        let (p, across) = end.on(to_local);
+        let matches = plan.streets.iter().any(|line| {
+            let [a, b] = line.ends;
+            let d = b - a;
+            let t = (p - a).dot(d) / d.length_squared();
+            line.in_town(true) && (0. ..=1.).contains(&t)
+                && d.dot(across).abs() <= 0.25 * d.length()
+                && (a + t * d).distance(p) <= end.radius
+        });
+        if matches { for disc in &ahead.further { reserve(disc); } }
     }
 
     /// The last scans will be shown again: a tile arrived after them.
@@ -627,6 +677,11 @@ impl TileFit {
         for s in self.stands.values_mut() {
             let (k, most, step) = dt.map(|dt| dt as f32).map_or((1., MOST, 1.), |dt| (1. - (-dt / EASE).exp(), dt * PACE, dt / FADE));
             let before = (s.shown, s.faded);
+            // A forecast can gain clearance as quickly as a slanted
+            // facade approaches. Let it lead, easing back normally.
+            let (k, most) = if s.predicted.is_some() {
+                (1. - (1. - k).powi(2), most * 1.5)
+            } else { (k, most) };
             let left = s.target() - s.shown;
             s.shown = if left.length() < 0.02 { s.target() } else { s.shown + (left * k).clamp_length_max(most) };
             let target = if s.away() { 1_f32 } else { 0. };
