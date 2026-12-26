@@ -136,7 +136,7 @@ test("Street View labels the camera relative to travel without publishing coordi
   expect(offset([47.377, 8.54, 180], camera)).toBe("10 m behind, 3 m left");
   expect(offset(location, location)).toBe("within 1 m");
   const o = options("--at", "4", "--streetview");
-  const shot = { time: 4, location, file: "frame-4.png", street: "street-4.jpg", camera: offset(location, camera) };
+  const shot = { time: 4, location, file: "frame-4.png", street: "street-4.jpg", camera: offset(location, camera), cameraFix: camera, pano: "demo&id" };
   const html = reviewPage(o, plan(o, 10), [shot], [], []);
   expect(html).toContain('src="street-4.jpg"');
   expect(html).toContain('id="cameras"');
@@ -144,6 +144,14 @@ test("Street View labels the camera relative to travel without publishing coordi
   expect(html).toContain("Street View © Google · 3 m ahead, 10 m left");
   expect(html).not.toContain("47.377");
   expect(html).not.toContain("google.com");
+  expect(html).not.toContain("wmts.geo.admin.ch");
+  expect(html).not.toContain("demo%26id");
+  const linked = reviewPage({ ...o, links: true }, plan(o, 10), [shot], [], []);
+  expect(linked).toContain('data-camera="47.3770900,8.5400400"');
+  expect(linked).toContain('id="panorama"');
+  expect(linked).toContain("pano=demo%26id");
+  expect(linked).toContain("wmts.geo.admin.ch");
+  expect(mapLinks(location)).not.toContain("data-camera");
 });
 
 test("review jumps are clip-relative, GPS and source names stay private by default", () => {

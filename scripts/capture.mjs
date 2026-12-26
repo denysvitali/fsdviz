@@ -62,7 +62,10 @@ function streetView(out, shots, stills) {
       ], { encoding: "utf8" });
       if (result.status === 0) {
         const match = /Street View camera at (\S+),(\S+)/.exec(result.stderr);
-        shot.camera = match ? offset(location, match.slice(1).map(Number)) : "Unknown offset";
+        if (match) shot.cameraFix = match.slice(1).map(Number);
+        // The first line is the utility's Google Maps link to the exact match.
+        shot.pano = URL.parse(result.stdout.split("\n", 1)[0])?.searchParams.get("pano");
+        shot.camera = match ? offset(location, shot.cameraFix) : "Unknown offset";
         shot.street = file;
       } else {
         shot.camera = result.stderr?.includes("no Street View panorama") ? "No panorama within 25 m" : "Camera unavailable";

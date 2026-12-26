@@ -20,9 +20,15 @@ function compare(project, detail) {
   const map = dialog.querySelector("#overhead");
   const caption = dialog.querySelector("#position");
   const zoom = dialog.querySelector("#wide");
-  let point, revision = 0, closeZoom;
+  const north = dialog.querySelector("#north");
+  const swiss = dialog.querySelector("#swiss");
+  const street = dialog.querySelector("#panorama");
+  const credit = dialog.querySelector("#credit");
+  let point, camera, revision = 0, closeZoom;
   async function tile(z, x, y) {
-    const url = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
+    const url = swiss.checked
+      ? `https://wmts.geo.admin.ch/1.0.0/ch.swisstopo.swissimage/default/current/3857/${z}/${x}/${y}.jpeg`
+      : `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
     const result = await fetch(url, { referrerPolicy: "no-referrer", credentials: "omit", signal: AbortSignal.timeout(10000) });
     if (!result.ok) return null;
     const blob = await result.blob();
@@ -36,6 +42,9 @@ function compare(project, detail) {
   }
   async function draw(generation = ++revision, fallback = 0) {
     const [lat, lon, heading] = point;
+    north.onchange = null;
+    credit.textContent = swiss.checked ? "SWISSIMAGE © swisstopo"
+      : "Imagery © Esri, Vantor, Earthstar Geographics and the GIS User Community";
     const ctx = map.getContext("2d");
     ctx.clearRect(0, 0, map.width, map.height);
     if (Math.abs(lat) > 85) {
@@ -43,7 +52,8 @@ function compare(project, detail) {
       return;
     }
     caption.textContent = "Loading imagery…";
-    const z = Math.min(detail(lat, zoom.checked), zoom.checked ? closeZoom - 1 : 19) - fallback;
+    const base = swiss.checked ? (zoom.checked ? 19 : 20) : detail(lat, zoom.checked);
+    const z = Math.min(base, zoom.checked ? closeZoom - 1 : Infinity) - fallback;
     const { n, x, y, metres } = project(lat, lon, z);
     const tiles = document.createElement("canvas");
     tiles.width = tiles.height = 768;
@@ -65,33 +75,68 @@ function compare(project, detail) {
       return;
     }
     if (!zoom.checked) closeZoom = z;
-    // 320 × 240, fix two thirds down. A 3 × 3 mosaic covers all four
-    // corners at any heading, even with the fix on a tile boundary.
-    ctx.save();
-    ctx.translate(160, 160);
-    ctx.rotate(-(heading ?? 0) * Math.PI / 180);
-    ctx.drawImage(tiles, (left - x) * 256, (top - y) * 256);
-    ctx.restore();
-    ctx.strokeStyle = "white";
-    ctx.lineWidth = 2;
-    ctx.fillStyle = "#1876ea";
-    ctx.beginPath();
-    ctx.arc(160, 160, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    const distance = metres > 0.75 ? 100 : metres > 0.25 ? 25 : 10;
-    const length = distance / metres;
-    ctx.fillStyle = "#000a";
-    ctx.fillRect(7, 208, length + 12, 25);
-    ctx.fillStyle = "white";
-    ctx.font = "11px system-ui";
-    ctx.fillText(distance + " m", 13, 222);
-    ctx.fillRect(13, 226, length, 2);
-    caption.textContent = (heading == null ? "North up" : "Facing along the drive")
-      + " · GPS fix in blue" + (fallback ? " · Lower resolution" : "") + (missing ? " · Some imagery unavailable" : "");
+    // Rotation reuses this mosaic without requesting the location again.
+    north.onchange = paint;
+    paint();
+    function paint() {
+      ctx.clearRect(0, 0, map.width, map.height);
+      // 320 × 240, fix two thirds down. A 3 × 3 mosaic covers all four
+      // corners at any heading, even with the fix on a tile boundary.
+      ctx.save();
+      ctx.translate(160, 160);
+      const bearing = (heading ?? 0) * Math.PI / 180;
+      if (!north.checked) ctx.rotate(-bearing);
+      ctx.drawImage(tiles, (left - x) * 256, (top - y) * 256);
+      let reference = "";
+      if (camera) {
+        const p = project(camera[0], camera[1], z);
+        const dx = (p.x - x - n * Math.round((p.x - x) / n)) * 256;
+        const dy = (p.y - y) * 256;
+        const centre = ctx.getTransform().transformPoint({ x: dx, y: dy });
+        if (centre.x >= 0 && centre.x < map.width && centre.y >= 0 && centre.y < map.height) {
+          ctx.strokeStyle = "#ffb320";
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(dx, dy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+          reference = " · Street View camera in orange";
+        } else reference = " · Street View camera outside view";
+      }
+      if (heading != null) {
+        ctx.rotate(bearing);
+        ctx.strokeStyle = "white";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(0, -17);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.strokeStyle = "white";
+      ctx.lineWidth = 2;
+      ctx.fillStyle = "#1876ea";
+      ctx.beginPath();
+      ctx.arc(160, 160, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      const distance = metres > 0.75 ? 100 : metres > 0.25 ? 25 : 10;
+      const length = distance / metres;
+      ctx.fillStyle = "#000a";
+      ctx.fillRect(7, 208, length + 12, 25);
+      ctx.fillStyle = "white";
+      ctx.font = "11px system-ui";
+      ctx.fillText(distance + " m", 13, 222);
+      ctx.fillRect(13, 226, length, 2);
+      caption.textContent = (north.checked || heading == null ? "North up" : "Facing along the drive")
+        + " · GPS fix in blue" + reference + (fallback ? " · Lower resolution" : "") + (missing ? " · Some imagery unavailable" : "");
+    }
   }
   zoom.onchange = () => draw();
-  dialog.onclose = () => { revision++; };
+  swiss.onchange = () => {
+    closeZoom = Infinity;
+    draw();
+  };
+  dialog.onclose = () => { revision++; north.onchange = null; };
   document.addEventListener("click", async (event) => {
     const button = event.target.closest("[data-point]");
     if (!button) return;
@@ -107,7 +152,21 @@ function compare(project, detail) {
     frame.getContext("2d").drawImage(source, 0, 0);
     dialog.querySelector("h2").textContent = stamp.textContent;
     point = button.dataset.point.split(",").map(Number);
-    closeZoom = detail(point[0], false);
+    camera = button.dataset.camera?.split(",").map(Number);
+    const reference = card?.querySelector(".reference");
+    street.hidden = !reference;
+    if (reference) {
+      street.querySelector("a").href = street.querySelector("img").src = reference.href;
+      street.querySelector("footer").textContent = card.querySelector("span").textContent + " · ";
+      const link = card.querySelector("figcaption a[href*='map_action=pano']").cloneNode();
+      link.textContent = "Look around in Google Maps";
+      street.querySelector("footer").append(link);
+    }
+    swiss.checked = false;
+    // Restrict requests to the coarse Swiss coverage bounds used by the viewer.
+    const [lat, lon] = point;
+    swiss.parentElement.hidden = lat < 45.8 || lat > 47.85 || lon < 5.9 || lon > 10.5;
+    closeZoom = Infinity;
     dialog.showModal();
     draw();
   });
@@ -115,8 +174,11 @@ function compare(project, detail) {
 
 export function satelliteDialog() {
   return `<dialog id="satellite" aria-label="Satellite comparison">
-<form method="dialog"><h2></h2><label><input id="wide" type="checkbox"> Wider view</label><button>Close</button></form>
+<form method="dialog"><h2></h2><label><input id="wide" type="checkbox"> Wider view</label>
+<label><input id="north" type="checkbox"> North up</label>
+<label><input id="swiss" type="checkbox"> SWISSIMAGE (Switzerland only)</label><button>Close</button></form>
 <div class="pair"><canvas id="still"></canvas><div><canvas id="overhead" width="320" height="240"></canvas>
-<p id="position" aria-live="polite"></p><footer>Imagery © Esri, Vantor, Earthstar Geographics and the GIS User Community</footer></div></div>
+<p id="position" aria-live="polite"></p><footer id="credit"></footer></div>
+<div id="panorama" hidden><a target="_blank" rel="noreferrer"><img alt="Street View"></a><footer></footer></div></div>
 </dialog><script>(${compare})(${project}, ${detail})</script>`;
 }

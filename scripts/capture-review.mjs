@@ -113,14 +113,14 @@ export function reviewPage(o, { start, frames }, shots, jumps, points) {
     return `href="clip.webm#t=${(i / o.fps).toFixed(6)}" data-frame="${i}"`;
   };
   const compare = shots.some((s) => s.street);
-  const cards = (items) => items.map(({ time, location, file, thumbnail, street, camera }) => {
+  const cards = (items) => items.map(({ time, location, file, thumbnail, street, camera, cameraFix, pano }) => {
     const src = file ?? "data:image/jpeg;base64," + thumbnail.toString("base64");
     const target = file ? `href="${file}"` : clip(time);
     const reference = street ? `<a class="reference" href="${street}" title="Enlarge comparison"><img loading="lazy" src="${street}" alt="Street View at ${time} s"></a>` : "";
     const caption = camera ? `<span>${street ? "Street View © Google · " : ""}${camera}</span>` : "";
     const jump = file && time >= start && Math.round((time - start) * o.fps) < frames ? `<a ${clip(time)}>Seek</a>` : "";
     return `<figure><div class="views"><a ${target}><img loading="lazy" src="${src}" alt="${title} at ${time} s"></a>${reference}</div>
-      <figcaption><b>${Number(time.toFixed(4))} s</b>${caption} ${jump} ${o.links ? mapLinks(location) : ""}</figcaption></figure>`;
+      <figcaption><b>${Number(time.toFixed(4))} s</b>${caption} ${jump} ${o.links ? mapLinks(location, { cameraFix, pano }) : ""}</figcaption></figure>`;
   }).join("\n");
   // When both were requested, keep the video-only thumbnails out of
   // the wide comparison grid. A missing panorama stays with the stills.
@@ -153,6 +153,9 @@ dialog::backdrop{background:#06080dd9}dialog form{display:flex;align-items:cente
 dialog h2{font-size:1.1rem;margin:0 auto 0 0}dialog .pair{display:grid;grid-template-columns:2fr 3fr;align-items:center;gap:1rem}
 dialog canvas,dialog .pair img{width:100%;display:block;object-fit:contain;max-height:75vh;background:#090b10;border-radius:6px}
 dialog .pair>*{min-width:0}dialog footer{margin-top:.75rem}
+dialog:has(#panorama:not([hidden])){width:min(97vw,1500px)}
+@media(min-width:861px){dialog .pair:has(#panorama:not([hidden])){grid-template-columns:2fr 3fr 3fr}}
+@media(max-width:860px){#panorama{grid-column:1/-1}}
 @media(max-width:630px){dialog .pair{grid-template-columns:1fr}dialog canvas,dialog .pair img{max-height:34vh}}
 @media(max-width:480px){dialog form{gap:.45rem}dialog form button{padding:.42rem .55rem}dialog h2{font-size:1rem}}
 img,video{display:block;width:100%;max-height:80vh;object-fit:contain;border-radius:8px;background:#090b10}
@@ -160,7 +163,7 @@ video{max-height:68vh;margin-bottom:.8rem}#map,aside p{text-align:center}
 @media(min-width:900px){main:has(aside){grid-template-columns:2fr 3fr}aside{position:sticky;top:1rem}video{max-height:clamp(240px,100vh - 12rem,68vh)}}
 </style><header><h1>${title}</h1><a href="sheet.jpg">Contact sheet</a>${frames ? '<a href="clip.webm">Video</a>' : ""}</header>
 <p>${o.width} × ${o.height} · ${o.background} · ${o.detail} · ${theme} · ${o.scenery ? "Online scenery" : "No online scenery"}
-${frames ? ` · ${o.fps} fps` : ""}${o.links ? "<br>Private GPS links open Google Maps. Compare satellite loads imagery from Esri for the selected frame." : ""}
+${frames ? ` · ${o.fps} fps` : ""}${o.links ? "<br>Private GPS links open Google Maps. Compare satellite loads imagery from Esri for the selected frame. Switch to SWISSIMAGE to request Swiss aerial imagery from swisstopo." : ""}
 ${compare ? "<br>Click a Street View image to enlarge the pair. Use ← and → to browse. Offsets follow the recorded heading. Check for side streets and older imagery." : ""}</p>
 <main>${frames ? `<aside><video controls playsinline src="clip.webm"></video>
 <nav><button id="prev" aria-label="Previous frame">←</button><output></output><button id="next" aria-label="Next frame">→</button></nav>

@@ -142,7 +142,7 @@ export function offset([lat, lon, heading], [cameraLat, cameraLon]) {
   return parts.join(", ") || "within 1 m";
 }
 
-export function mapLinks([lat, lon, heading] = []) {
+export function mapLinks([lat, lon, heading] = [], { cameraFix, pano } = {}) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180 || (lat === 0 && lon === 0)) return "";
   const point = [lat, lon].map((v) => v.toFixed(7)).join(",");
   const link = (label, params) => {
@@ -150,8 +150,11 @@ export function mapLinks([lat, lon, heading] = []) {
     return `<a href="https://www.google.com/maps/@?${query}" target="_blank" rel="noreferrer">${label}</a>`;
   };
   const street = { map_action: "pano", viewpoint: point };
+  if (pano) street.pano = pano;
   if (Number.isFinite(heading)) street.heading = heading.toFixed(1);
   const fix = point + (Number.isFinite(heading) ? "," + heading.toFixed(2) : "");
+  const camera = cameraFix?.length === 2 && cameraFix.every(Number.isFinite)
+    ? ` data-camera="${cameraFix.map((v) => v.toFixed(7)).join(",")}"` : "";
   return link("Street View", street) + " · " + link("Satellite", { map_action: "map", center: point, zoom: 19, basemap: "satellite" })
-    + ` <button type="button" data-point="${fix}" title="Load imagery from Esri for this frame">Compare satellite</button>`;
+    + ` <button type="button" data-point="${fix}"${camera} title="Load imagery from Esri for this frame">Compare satellite</button>`;
 }
