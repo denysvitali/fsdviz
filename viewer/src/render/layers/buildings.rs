@@ -568,9 +568,8 @@ impl SceneLayer for RealBuildings {
         let fade = if r.display_mode.uses_map() { geo.presence } else { geo.quality };
         r.lift.sink(&r.gpu.queue, &self.overpasses, &geo, crate::analysis::terrain::smoothstep(fade.into(), 0.2, 0.4) as f32);
         let car = [pose.east, pose.north];
-        // Live, traffic and the plan of the moment count too. A recording
-        // knows the route itself.
-        let ahead = if f.live_edge && f.engaged { buildings_fit::planned(f.log, f.poses, f.time) } else { vec![] };
+        // Even a solved route can differ from the active forecast.
+        let ahead = if f.engaged { buildings_fit::planned(f.log, f.poses, f.time, f.footprint) } else { vec![] };
         let occupied = buildings_fit::occupied(&pose, f.standing.iter().copied(), |at| r.ground_at(at));
         let packet = f.log.tracks.index_at(f.time).filter(|&i| f.live_edge && self.traffic.is_none_or(|t| t.0 != i));
         let traffic = packet.map(|i| {
@@ -612,10 +611,10 @@ impl SceneLayer for RealBuildings {
                 Data::Planned(plan) => {
                     cover.push((t.id, to_local, tile_bounds(t.id)));
                     if f.live_edge { t.fit.follow(plan, &to_local, f.poses, &pose); } else { t.fit.settle(plan, &r.driven, !f.playing); }
-                    t.fit.plan(plan, &to_local, &ahead);
                     if let Some((vehicles, time, since)) = &traffic {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
+                    t.fit.plan(plan, &to_local, &ahead);
                     t.fit.reveal(plan, &to_local, &occupied, f.time, dt.filter(|_| f.playing || !f.seekable));
                     p.place(t.id, model, fade, window_range, f.body_z, &t.fit.openings);
                 }

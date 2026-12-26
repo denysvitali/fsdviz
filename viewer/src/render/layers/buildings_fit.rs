@@ -5,19 +5,19 @@
 //! direction and no further than [`MOST`], and stays there. What the car
 //! drove right through goes, and so does an outline with open road under
 //! much of it: a house below a viaduct, or a canopy the map doesn't call
-//! one. Lane estimates move nothing: in a turn they swing across whole
+//! one. Lane estimates alone move nothing: in a turn they swing across whole
 //! blocks.
 //!
 //! A recording tests its whole route ([`Driven`]) with the registration its
 //! map comes to rest at, each place as the car will pass it. So every wall
 //! stands before the car gets there, and nothing depends on which tile came
-//! first or where the replay started. Live tests the path so far and the
-//! first metres of an engaged plan. Pure and tested natively.
+//! first or where the replay started. Live tests the path so far. In both
+//! views an engaged plan can temporarily displace a wall.
 pub mod cover;
 
 use super::barriers::Tube;
 use super::buildings_mesh::{Part, Plan};
-use crate::analysis::forecast::{current_forecast, samples};
+use crate::analysis::forecast::{current_forecast, leading, samples, Bumper};
 use crate::analysis::open_road::{agreed, TRUSTED};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{drive_poses, pose_at, with_poses, PoseSample, Poses};
@@ -158,16 +158,64 @@ pub fn occupied<'a>(pose: &PoseSample, tracks: impl Iterator<Item = &'a Track>, 
     }).collect()
 }
 
-/// The engaged plan's first metres. Walls make room before the car swings
-/// out of a parking space or into a yard.
-pub fn planned(log: &Log, poses: Poses<'_>, time: f64) -> Vec<Disc> {
+/// Reserve the rear axle path and the strip swept by the leading
+/// bumper. Only extend beyond the immediate manoeuvre when timing,
+/// displacement and gear all describe forward travel.
+pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analysis::clearance::Footprint>) -> Vec<Disc> {
     let Some((stamp, plan)) = current_forecast(log, time) else { return vec![] };
     let at = with_poses!(poses, r => pose_at(r, stamp)).filter(|at| at.heading.is_finite() && (at.time - stamp).abs() <= 0.15);
     let Some(at) = at else { return vec![] };
-    samples(plan).into_iter().take_while(|p| p.z <= 0. && p.x.hypot(p.z) <= 12.).map(|p| {
+    let forward = leading(plan, log.gear_at(time)) == Some(Bumper::Front);
+    let reach = if forward { f64::from(TRUSTED) } else { 12. };
+    let front = body.map_or(BODY[2], |b| -b.front);
+    let radius = body.map_or(HALF, |b| HALF.max(b.half_width as f32));
+    let mut out = Vec::new();
+    for p in samples(plan) {
+        if p.z > 0.1 || p.x.hypot(p.z) > reach { break; }
         let (s, c) = (at.heading + p.heading).sin_cos();
-        Disc { at: to_plane(&at, -p.z, -p.x), along: [c, s], radius: HALF }
-    }).collect()
+        let axle = to_plane(&at, -p.z, -p.x);
+        out.push(Disc { at: axle, along: [c, s], radius });
+        if forward {
+            let nose = [axle[0] + front * c, axle[1] + front * s];
+            if (nose[0] - at.east).hypot(nose[1] - at.north) <= reach {
+                out.push(Disc { at: nose, along: [c, s], radius });
+            }
+        }
+    }
+    if forward { painted_lane(log, poses, time, &mut out); }
+    out
+}
+
+/// Only trust solid edges when both follow and bracket the engaged plan.
+/// Append these after the body so the car gets priority under the shift cap.
+fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Vec<Disc>) {
+    let packets = &log.lanes.packets;
+    let Some(i) = packets.sample(time) else { return };
+    let stamp = packets.time(i);
+    if time - stamp > 0.15 { return; }
+    let Some(lane) = packets.items(i).iter().find(|l| l.ego && l.styles.iter().all(|&s| crate::log::Lane::paint(s) == Some(true))) else { return };
+    let Some(at) = with_poses!(poses, r => pose_at(r, stamp)).filter(|p| !p.gap && (p.time - stamp).abs() <= 0.15) else { return };
+    let [_, a, b] = log.lanes.lines(lane);
+    let edges = [a, b].map(|edge| super::road_wear::curve(edge).into_iter()
+        .map(|[x, z]| to_plane(&at, -z, -x)).collect::<Vec<_>>());
+    for i in 0..ahead.len() {
+        let disc = ahead[i];
+        let [c, s] = disc.along;
+        let local = |[e, n]: [f64; 2]| {
+            let (x, y) = (e - disc.at[0], n - disc.at[1]);
+            (c * x + s * y, c * y - s * x)
+        };
+        let [Some(a), Some(b)] = edges.each_ref().map(|edge| edge.windows(2).find_map(|pair| {
+            let ((x, y), (u, v)) = (local(pair[0]), local(pair[1]));
+            if x > 0. || u <= 0. || (v - y).abs() > 0.25 * (u - x) { return None; }
+            Some(y - x * (v - y) / (u - x))
+        })) else { continue };
+        let mid = (a + b) * 0.5;
+        let half = (a - b).abs() * 0.5;
+        if mid.abs() <= 0.6 && (1.4..=2.8).contains(&half) && half - mid.abs() >= f64::from(disc.radius) {
+            ahead.push(Disc { at: [disc.at[0] - s * mid, disc.at[1] + c * mid], radius: half as f32, ..disc });
+        }
+    }
 }
 
 /// Car frame (x forward, y left) at `p` → pose plane.
@@ -278,6 +326,8 @@ fn aside(plan: &Plan, id: u32, p: Vec2, across: Vec2, radius: f32) -> Option<f32
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Stand {
     shift: Vec2,
+    /// Speculative displacement from the current plan only.
+    predicted: Option<Vec2>,
     gone: bool,
     /// Gone for the open road under it, whatever drove there.
     open: bool,
@@ -313,6 +363,10 @@ pub const OPENINGS: usize = 8;
 const KEEP_BAY: f64 = 10.;
 
 impl Stand {
+    fn target(&self) -> Vec2 {
+        self.predicted.unwrap_or(self.shift)
+    }
+
     fn away(&self) -> bool {
         self.gone || self.open
     }
@@ -351,7 +405,7 @@ impl TileFit {
     pub fn outline(&self, plan: &Plan, part: u32) -> Option<impl Iterator<Item = [f32; 2]> + '_> {
         let (stand, base) = (self.stands.get(&part), &plan.parts[part as usize]);
         if overhead(base) || plan.has_passage(part) || stand.is_some_and(Stand::away) { return None; }
-        let shift = stand.map_or(Vec2::ZERO, |s| s.shift);
+        let shift = stand.map_or(Vec2::ZERO, Stand::target);
         let ring: Vec<_> = plan.points[plan.rings[base.rings.start].clone()].to_vec();
         Some(ring.into_iter().map(move |[e, n]| [e + shift.x, n + shift.y]))
     }
@@ -410,7 +464,7 @@ impl TileFit {
     }
 
     fn drive(&mut self, plan: &Plan, p: Vec2, across: Vec2) {
-        self.press(plan, p, across, HALF, |stand, push| {
+        self.press(plan, p, across, HALF, false, |stand, push| {
             let to = stand.shift + push;
             // Further off, the map is wrong here and not just inexact.
             if to.length() > MOST { stand.gone = true; } else { stand.shift = to; }
@@ -422,7 +476,7 @@ impl TileFit {
     pub fn traffic(&mut self, plan: &Plan, to_local: &Affine2, traffic: &[Disc], time: f64, dt: f64) {
         for disc in traffic {
             let (p, across) = disc.on(to_local);
-            self.press(plan, p, across, disc.radius, |stand, push| {
+            self.press(plan, p, across, disc.radius, false, |stand, push| {
                 if stand.seen < time {
                     let since = if stand.seen > 0. { time - stand.seen } else { f64::INFINITY };
                     stand.against = if since > LAPSE { 0. } else { stand.against + dt };
@@ -480,11 +534,15 @@ impl TileFit {
 
     /// Plans change: they move a wall, but never take it away.
     pub fn plan(&mut self, plan: &Plan, to_local: &Affine2, ahead: &[Disc]) {
+        for stand in self.stands.values_mut() { stand.predicted = None; }
         for disc in ahead {
             let (p, across) = disc.on(to_local);
-            self.press(plan, p, across, disc.radius, |stand, push| {
-                let to = stand.shift + push;
-                if to.length() <= MOST { stand.shift = to; }
+            self.press(plan, p, across, disc.radius, true, |stand, push| {
+                let to = stand.target() + push;
+                // Never let a prediction undo measured clearance.
+                if to.length() <= MOST && stand.shift.dot(push) >= 0. {
+                    stand.predicted = Some(to);
+                }
             });
         }
     }
@@ -547,7 +605,7 @@ impl TileFit {
         }
     }
 
-    fn press(&mut self, plan: &Plan, p: Vec2, across: Vec2, radius: f32, mut push: impl FnMut(&mut Stand, Vec2)) {
+    fn press(&mut self, plan: &Plan, p: Vec2, across: Vec2, radius: f32, predicted: bool, mut push: impl FnMut(&mut Stand, Vec2)) {
         let radius = radius + GAP;
         let mut near = vec![];
         plan.near(p.to_array(), radius + MOST, |id| if !near.contains(&id) { near.push(id); });
@@ -555,7 +613,8 @@ impl TileFit {
             let old = self.stands.get(&id).copied().unwrap_or_default();
             if old.away() { continue; }
             // Rounding: a wall that just moved clears the disc.
-            let Some(amount) = aside(plan, id, p - old.shift, across, radius).filter(|a| a.abs() > 0.01) else { continue };
+            let shift = if predicted { old.target() } else { old.shift };
+            let Some(amount) = aside(plan, id, p - shift, across, radius).filter(|a| a.abs() > 0.01) else { continue };
             push(self.stands.entry(id).or_default(), across * amount);
         }
     }
@@ -568,8 +627,8 @@ impl TileFit {
         for s in self.stands.values_mut() {
             let (k, most, step) = dt.map(|dt| dt as f32).map_or((1., MOST, 1.), |dt| (1. - (-dt / EASE).exp(), dt * PACE, dt / FADE));
             let before = (s.shown, s.faded);
-            let left = s.shift - s.shown;
-            s.shown = if left.length() < 0.02 { s.shift } else { s.shown + (left * k).clamp_length_max(most) };
+            let left = s.target() - s.shown;
+            s.shown = if left.length() < 0.02 { s.target() } else { s.shown + (left * k).clamp_length_max(most) };
             let target = if s.away() { 1_f32 } else { 0. };
             s.faded = target.clamp(s.faded - step, s.faded + step);
             self.changed |= before != (s.shown, s.faded);

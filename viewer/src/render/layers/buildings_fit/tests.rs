@@ -39,7 +39,7 @@ fn followed(fit: &mut TileFit, plan: &Plan, at: &Affine2, log: &Log, time: f64) 
 
 /// Where each part stands: metres north, NaN when gone.
 fn north(fit: &TileFit, parts: usize) -> Vec<f32> {
-    (0..parts as u32).map(|i| fit.stands.get(&i).map_or(0., |s| if s.away() { f32::NAN } else { s.shift.y })).collect()
+    (0..parts as u32).map(|i| fit.stands.get(&i).map_or(0., |s| if s.away() { f32::NAN } else { s.target().y })).collect()
 }
 
 #[test]
@@ -341,12 +341,73 @@ fn an_engaged_plan_moves_a_wall_but_never_removes_it() {
     let plan = plan(&[([16., 0.5], [20., 9.], 0.), ([13., -9.], [15., 9.], 0.), ([27., 0.], [35., 7.], 0.)]);
     let after = |time| {
         let mut fit = TileFit::default();
-        fit.plan(&plan, &off(0.), &planned(&log, Poses::Local(&log.poses), time));
+        fit.plan(&plan, &off(0.), &planned(&log, Poses::Local(&log.poses), time, None));
         north(&fit, 3)
     };
     let at = after(1.);
     assert!((at[0] - 0.8).abs() < 0.05 && at[1] == 0. && at[2] == 0., "{at:?}");
     assert_eq!(after(1.2), [0.; 3]);
+}
+
+#[test]
+fn a_forward_plan_clears_the_full_bumper_sweep_without_rewriting_the_drive() {
+    use crate::analysis::clearance::Footprint as BodySize;
+    use crate::log::{ape::DRIVE, Forecast, FORECAST_POINTS, FORECAST_STRIDE};
+    let mut log = Log::default();
+    drive(&mut log, 1);
+    log.gears.push(1., DRIVE);
+    let mut data = [0; FORECAST_POINTS * FORECAST_STRIDE];
+    for (i, row) in data.chunks_exact_mut(FORECAST_STRIDE).enumerate() {
+        row[0] = (i * 2300 / (FORECAST_POINTS - 1)) as i16;
+    }
+    log.forecasts.push(1., Forecast { duration: 3., data });
+    let body = BodySize { front: -4., rear: 1., half_width: 1.1, wheelbase: 3., mirrors: [0.; 2] };
+    let ahead = planned(&log, Poses::Local(&log.poses), 1., Some(body));
+    let plan = plan(&[
+        ([25., -1.], [29., 9.], 0.), // beyond 12 m and over the centreline
+        ([37., 0.4], [38., 9.], 0.), // only the bumper reaches it
+        ([25., -1.], [29., 9.], 6.), // skyway
+        ([46., -1.], [48., 9.], 0.), // beyond the plan
+    ]);
+    let mut fit = TileFit::default();
+    fit.plan(&plan, &off(0.), &ahead);
+    fit.ease(None);
+    let at = north(&fit, 4);
+    assert!((at[0] - 2.4).abs() < 0.02 && (at[1] - 1.).abs() < 0.02, "{at:?}");
+    assert_eq!(&at[2..], &[0., 0.]);
+    assert!(fit.shifted());
+    fit.drive(&plan, Vec2::new(27., 0.), Vec2::Y);
+    fit.plan(&plan, &off(0.), &[]);
+    fit.ease(None);
+    let at = north(&fit, 4);
+    assert!((at[0] - 2.3).abs() < 0.02 && at[1] == 0., "{at:?}");
+}
+
+#[test]
+fn only_parallel_solid_edges_bracketing_the_plan_widen_it() {
+    use crate::log::{Lane, LanePoint};
+    let plan = plan(&[([24., -8.], [30., -0.5], 0.)]);
+    let after = |styles, offset: f32, slope: f32, stamp| {
+        let mut log = Log::default();
+        drive(&mut log, 1);
+        for y in [2.4, -2.6] {
+            for x in [0., 30.] {
+                log.lanes.points.push(LanePoint { x, y: y + offset + (x - 15.) * slope, dx: 30., dy: slope * 30. });
+            }
+        }
+        log.lanes.packets.stage(Lane { ego: true, start: 0, len: [0, 2, 2], styles }).unwrap();
+        log.lanes.packets.commit(stamp, ());
+        let mut ahead = vec![Disc { at: [25., 0.], along: [1., 0.], radius: HALF }];
+        painted_lane(&log, Poses::Local(&log.poses), 1., &mut ahead);
+        let mut fit = TileFit::default();
+        fit.plan(&plan, &off(0.), &ahead);
+        north(&fit, 1)[0]
+    };
+    assert!((after([4, 4], 0., 0., 1.) + 2.4).abs() < 0.02);
+    for shifted in [after([4, 6], 0., 0., 1.), after([4, 4], 2., 0., 1.),
+                    after([4, 4], 0., 0.5, 1.), after([4, 4], 0., 0., 0.7)] {
+        assert!((shifted + 0.8).abs() < 0.02);
+    }
 }
 
 #[test]
