@@ -76,6 +76,7 @@ export function watchModels(page, fail) {
 // fixed delay expires. Count actual submissions, including refinements.
 function watchScene() {
   const work = window.__replayWork = { draws: 0, pending: 0, quiet: 0 };
+  const activity = () => { work.quiet = 0; work.since = Date.now(); };
   const fetch = window.fetch.bind(window);
   window.fetch = async (...args) => {
     work.pending++;
@@ -83,7 +84,7 @@ function watchScene() {
       return await fetch(...args);
     } finally {
       work.pending--;
-      work.quiet = 0;
+      activity();
     }
   };
   const mark = (proto, names) => {
@@ -91,7 +92,7 @@ function watchScene() {
       const f = proto?.[name];
       if (f) proto[name] = function (...args) {
         work.draws++;
-        work.quiet = 0;
+        activity();
         return f.apply(this, args);
       };
     }
@@ -170,12 +171,21 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
       browser, page, scene, stats,
       /** Wait for 30 quiet animation frames after a seek or a gesture. */
       async settle() {
+        // SwiftShader can take seconds per draw. Give a busy renderer time
+        // to finish, without waiting forever on a stuck tile or redraw loop.
+        await page.evaluate(() => {
+          window.__replayWork.quiet = 0;
+          window.__replayWork.since = Date.now();
+        });
         await page.waitForFunction(() => {
           const work = window.__replayWork;
-          return !work.pending && ++work.quiet > 30;
-        }, null, { timeout: 90000 }).catch((e) => {
+          if (!work.pending && ++work.quiet > 30) return true;
+          if (Date.now() - work.since > 90_000)
+            throw Error(`Paused renderer stalled with ${work.pending} pending requests`);
+          return false;
+        }, null, { timeout: 360_000 }).catch((e) => {
           if (e.name !== "TimeoutError") throw e;
-          console.warn("The paused scene never came to rest");
+          throw Error("Paused renderer still busy after 6 minutes", { cause: e });
         });
       },
       check() {
@@ -266,4 +276,16 @@ export async function seek(page, time) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(slider, time);
     slider.dispatchEvent(new Event("input", { bubbles: true }));
   }, time);
+}
+
+/** Prepare one paused screenshot, including assets requested by a camera change. */
+export async function prepareFrame({ page, scene, stats, check, settle }, time, o) {
+  await seek(page, time);
+  // Allow on-demand assets and the camera to settle.
+  await page.waitForTimeout(o.google ? (stats.tiles ? 5200 : 8800) : 2500);
+  check();
+  await page.waitForFunction(() => !document.querySelector(".rp-loading"));
+  if (o.zoom) await frameCamera(page, scene, o);
+  await settle();
+  check();
 }

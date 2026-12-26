@@ -20,7 +20,7 @@
 // --idle plays until Car mode's overlays have faded (ui/chrome.rs) and shoots.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { frameCamera, openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
+import { openReplay, options, prepareFrame, VIEW_FLAGS } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const o = options(args);
@@ -35,16 +35,11 @@ if (!Number.isInteger(shots) || shots < 1 || shots > 10 || (playing && shots > 1
   throw Error("Use --shots=1 to 10 on paused frames");
 mkdirSync(out, { recursive: true });
 
-const { browser, page, scene, stats, check, settle } = await openReplay(url, recording, o);
+const replay = await openReplay(url, recording, o);
+const { browser, page, stats, check } = replay;
 try {
   for (const time of times) {
-    await seek(page, time);
-    // Allow on-demand assets and the camera to settle.
-    await page.waitForTimeout(o.google ? (stats.tiles ? 5200 : 8800) : 2500);
-    check();
-    await page.waitForFunction(() => !document.querySelector(".rp-loading"));
-    if (o.zoom) await frameCamera(page, scene, o);
-    await settle();
+    await prepareFrame(replay, time, o);
     if (playing) {
       await page.locator(".rp-play").click();
       if (idle) {
