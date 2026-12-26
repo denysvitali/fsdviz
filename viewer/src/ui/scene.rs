@@ -214,7 +214,7 @@ impl Scene {
     }
 
     /// Let the layers keep what they need before the live window moves on.
-    #[cfg(feature = "capture")]
+    #[cfg(all(target_arch = "wasm32", feature = "capture"))]
     pub fn observe(&mut self, log: &crate::log::Log) {
         for layer in &mut self.layers {
             layer.observe(log, log.duration, true);

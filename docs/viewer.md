@@ -8,6 +8,7 @@ mise exec -- pnpm run dev
 
 - Checks: the commands in [`site.yml`](../.github/workflows/site.yml), with `mise exec --`.
 - `viewer/` with `--features native` also builds `fsd-apviz`, the car's own renderer. [Car build](car.md).
+- [Audit random five-second intervals](audit.md) for unstable curbs, possible building overlaps and crossing disagreements.
 
 ## Models
 

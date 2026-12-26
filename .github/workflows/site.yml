@@ -108,9 +108,9 @@ jobs:
       matrix:
         include:
           - name: Test
-            run: cargo test --locked --features native
+            run: cargo test --locked --features native,capture
           - name: Lint (native)
-            run: cargo clippy --locked --features native --all-targets -- -D warnings
+            run: cargo clippy --locked --features native,capture --all-targets -- -D warnings
           - name: Lint (WebAssembly)
             run: |
               cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings

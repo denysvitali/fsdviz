@@ -36,3 +36,6 @@ pub mod native;
 #[cfg(target_arch = "wasm32")]
 #[derive(Clone, Copy)]
 pub(crate) struct Explorer(pub bool);
+
+#[cfg(all(feature = "native", feature = "capture"))]
+pub mod audit;

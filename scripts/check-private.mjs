@@ -28,6 +28,7 @@ const problems = [];
 for (const file of files) {
   if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
   const bytes = readFileSync(file), text = bytes.toString("latin1");
+  if (/("format"\s*:\s*|<meta name=)"fsdviz-private-audit"/.test(text)) problems.push(`${file}: private audit`);
   for (const [what, pattern] of RULES) if (pattern.test(text)) problems.push(`${file}: ${what}`);
   if (/\.fsd(v2|log)$/i.test(file) || text.startsWith("FSDLOG\0"))
     if (!RECORDINGS.has(basename(file))) problems.push(`${file}: recording`);

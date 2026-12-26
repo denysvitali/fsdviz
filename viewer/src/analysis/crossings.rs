@@ -180,7 +180,7 @@ fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64) -> Vec<Str
     out
 }
 
-fn same_row(a: &Stripe, b: &Stripe) -> bool {
+pub(super) fn same_row(a: &Stripe, b: &Stripe) -> bool {
     a.c == b.c && a.s == b.s && (a.x - b.x).abs() < 4. && (a.z - b.z).abs() < 4.
 }
 
@@ -194,7 +194,7 @@ struct Row {
     votes: Vec<(Vec<Stripe>, f64)>,
 }
 
-fn mid(bars: &[Stripe]) -> [f64; 2] {
+pub(super) fn mid(bars: &[Stripe]) -> [f64; 2] {
     let (a, b) = (&bars[0], &bars[bars.len() - 1]);
     [(a.x + b.x) / 2., (a.z + b.z) / 2.]
 }
@@ -246,6 +246,16 @@ impl Default for Crossings {
     }
 }
 
+/// The second mask eligible to confirm a live crossing.
+pub(super) fn witness<'a>(tl: &'a Timeline, key: &Key) -> Option<&'a super::terrain::ScanRef> {
+    let scan = tl.scan(key);
+    let i = key.first as usize;
+    let witness = if key.last > key.first { tl.scans.get(i + 1) } else {
+        i.checked_sub(1).filter(|_| !scan.gap).map(|j| &tl.scans[j])
+    };
+    witness.filter(|p| p.pose.is_some() && (p.time - scan.time).abs() < 0.5)
+}
+
 impl Crossings {
     /// The live pane has no future scans for averaging. Confirm each
     /// crossing against a different, already received mask.
@@ -258,12 +268,8 @@ impl Crossings {
         if scan.gap && key.first > 0 {
             self.rows.clear();
         }
-        let i = key.first as usize;
-        let witness = if key.last > key.first { tl.scans.get(i + 1) } else {
-            i.checked_sub(1).filter(|_| !scan.gap).map(|j| &tl.scans[j])
-        };
         let feature = |i, mask: &mut [u8]| unpack_channel(log, i as usize, ScanChannel::Feature, mask) == Ok(true);
-        let Some(prev) = witness.filter(|p| p.pose.is_some() && (p.time - scan.time).abs() < 0.5) else {
+        let Some(prev) = witness(tl, key) else {
             return self.hold(pose, &[]);
         };
         if !feature(scan.raster, mask) {

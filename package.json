@@ -6,6 +6,7 @@
   "scripts": {
     "wasm": "node scripts/wasm.mjs",
     "capture": "node scripts/capture.mjs",
+    "audit": "node scripts/audit.mjs",
     "dev": "vite",
     "build:car": "node scripts/car.mjs",
     "build": "tsc --noEmit && vite build",

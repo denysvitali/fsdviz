@@ -87,3 +87,7 @@ inherits = "release"
 strip = true
 lto = "thin"
 codegen-units = 8
+
+[[example]]
+name = "audit"
+required-features = ["native", "capture"]

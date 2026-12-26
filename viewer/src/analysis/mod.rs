@@ -60,3 +60,8 @@ mod drive_parity;
 #[cfg(test)]
 mod road_parity;
 pub mod world;
+
+#[cfg(all(feature = "native", feature = "capture"))]
+pub(crate) mod audit_curbs;
+#[cfg(all(feature = "native", feature = "capture"))]
+pub(crate) mod audit_geo;
