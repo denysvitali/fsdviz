@@ -1,5 +1,6 @@
 //! Model textures. Use createImageBitmap in the browser and image on native
 //! EGL. Generate mip levels on the GPU after upload.
+use super::gpu::{color_target, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, SAMPLER, TEXTURE};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 #[cfg(target_arch = "wasm32")]
@@ -18,59 +19,14 @@ impl MipGen {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/mip.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mip"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+            entries: &[layout_entry(0, wgpu::ShaderStages::FRAGMENT, TEXTURE), layout_entry(1, wgpu::ShaderStages::FRAGMENT, SAMPLER)],
         });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("mip"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let sampler = device.create_sampler(&linear("mip"));
         // Compile both before any draws. On WebGL a pipeline created as
         // photos arrive can synchronously wait for an entire scene.
-        let bindings = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mip"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = |format: wgpu::TextureFormat| crate::render::gpu::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
-            label: Some("mip"),
-            layout: Some(&bindings),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let bindings = pipeline_layout(device, "mip", &[Some(&layout)]);
+        let pipeline = |format: wgpu::TextureFormat|
+            render_pipeline(device, &triangles("mip", Some(&bindings), &shader, ["vs_main", "fs_main"], &[], &[Some(format.into())]));
         let linear = pipeline(wgpu::TextureFormat::Rgba8Unorm);
         let srgb = pipeline(wgpu::TextureFormat::Rgba8UnormSrgb);
         MipGen { layout, sampler, linear, srgb }
@@ -102,12 +58,7 @@ impl MipGen {
             let target = level(mip);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("mip"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &[Some(color_target(&target, wgpu::LoadOp::Clear(wgpu::Color::BLACK)))],
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
@@ -133,25 +84,19 @@ pub fn pixels(device: &wgpu::Device, queue: &wgpu::Queue, width: u32, height: u3
 
 /// Allocate a single-level texture that can be populated later with `write_pixels`.
 pub fn pixel_texture(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
-    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("pixels"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    })
+    device.create_texture(&texture_2d("pixels", [width, height], format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST))
 }
 
 /// Update an uncompressed image, keeping its view and bindings resident.
 pub fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8]) {
-    let size = texture.size();
+    write_level(queue, texture, 0, rgba);
+}
+
+/// The same for one of its mips.
+pub fn write_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, rgba: &[u8]) {
+    let size = texture.size().mip_level_size(mip_level, wgpu::TextureDimension::D2);
     queue.write_texture(
-        texture.as_image_copy(),
+        wgpu::TexelCopyTextureInfo { mip_level, ..texture.as_image_copy() },
         rgba,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texture.format().block_copy_size(None).unwrap() * size.width), rows_per_image: None },
         size,
@@ -223,7 +168,7 @@ pub async fn decode_luma(
     bytes: &[u8],
     mime: &str,
     max_edge: u32,
-) -> Result<(wgpu::Texture, crate::scenery::snap::Luma), String> {
+) -> Result<(wgpu::Texture, crate::scenery::snap::photo::Luma), String> {
     let (texture, luma) = decode_with(device, queue, mips, bytes, mime, true, max_edge, true).await?;
     Ok((texture, luma.ok_or("no pixels")?))
 }
@@ -238,7 +183,7 @@ async fn decode_with(
     srgb: bool,
     max_edge: u32,
     keep: bool,
-) -> Result<(wgpu::Texture, Option<crate::scenery::snap::Luma>), String> {
+) -> Result<(wgpu::Texture, Option<crate::scenery::snap::photo::Luma>), String> {
     #[cfg(target_arch = "wasm32")]
     let image = {
         let array = js_sys::Uint8Array::from(bytes);
@@ -267,28 +212,15 @@ async fn decode_with(
         if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.into_rgba8()
     };
     let size = wgpu::Extent3d { width: image.width(), height: image.height(), depth_or_array_layers: 1 };
+    let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("image"),
-        size,
-        mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
-        usage: wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
+        mip_level_count: size.max_mips(wgpu::TextureDimension::D2), ..texture_2d("image", [size.width, size.height], format, usage)
     });
     #[cfg(feature = "native")]
-    let luma = keep.then(|| crate::scenery::snap::Luma::from_rgba(size.width, size.height, &image));
+    let luma = keep.then(|| crate::scenery::snap::photo::Luma::from_rgba(size.width, size.height, &image));
     #[cfg(feature = "native")]
-    queue.write_texture(
-        texture.as_image_copy(),
-        &image,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * size.width), rows_per_image: None },
-        size,
-    );
+    write_pixels(queue, &texture, &image);
     #[cfg(target_arch = "wasm32")]
     let mut luma = None;
     #[cfg(target_arch = "wasm32")]
@@ -298,7 +230,7 @@ async fn decode_with(
         let rgba = rgba8(&image, size.width, size.height).inspect_err(|_| image.close())?;
         write_pixels(queue, &texture, &rgba);
         if keep {
-            luma = Some(crate::scenery::snap::Luma::from_rgba(size.width, size.height, &rgba));
+            luma = Some(crate::scenery::snap::photo::Luma::from_rgba(size.width, size.height, &rgba));
         }
     } else {
         super::gpu::copy_image(queue, wgpu::ExternalImageSource::ImageBitmap(image.clone()), &texture).inspect_err(|_| image.close())?;

@@ -1,7 +1,7 @@
 //! Pose interpolation and frame changes. Generic over [`Pose`], so GPS fixes and chained local
 //! poses both work; callers pick `poses` when present, else `route`
 //! ([`drive_poses`]).
-use super::route::{route_index, Fix, LocalPose, Pose, Timed};
+use super::route::{pose, route_index, Fix, LocalPose, Pose};
 use crate::log::{ape::{DRIVE, REVERSE}, Log};
 
 /// An interpolated or copied pose.
@@ -16,29 +16,7 @@ pub struct PoseSample {
     pub gap: bool,
 }
 
-impl Timed for PoseSample {
-    fn time(&self) -> f64 {
-        self.time
-    }
-}
-
-impl Pose for PoseSample {
-    fn heading(&self) -> f64 {
-        self.heading
-    }
-    fn east(&self) -> f64 {
-        self.east
-    }
-    fn north(&self) -> f64 {
-        self.north
-    }
-    fn meters(&self) -> f64 {
-        self.meters
-    }
-    fn gap(&self) -> bool {
-        self.gap
-    }
-}
+pose!(PoseSample);
 
 impl PoseSample {
     pub fn of<P: Pose>(p: &P) -> Self {
@@ -49,6 +27,14 @@ impl PoseSample {
     /// and sine, then east and north.
     pub fn ground(&self) -> [f32; 4] {
         [self.heading.cos(), self.heading.sin(), self.east, self.north].map(|v| v as f32)
+    }
+
+    /// A point east and north of the origin, as metres right of and behind
+    /// the car (the scene's x and z).
+    pub fn to_scene(&self, [e, n]: [f64; 2]) -> [f64; 2] {
+        let (s, c) = self.heading.sin_cos();
+        let (e, n) = (e - self.east, n - self.north);
+        [e * s - n * c, -e * c - n * s]
     }
 
     /// Blend inside one continuous interval. Callers keep the exact
@@ -396,6 +382,16 @@ pub(crate) fn test_stream<T: Copy>(items: &[(f64, T)]) -> crate::log::model::Str
     let mut s = crate::log::model::Stream::default();
     for &(t, v) in items {
         s.push(t, v);
+    }
+    s
+}
+
+#[cfg(test)]
+pub(crate) fn test_lists<T: Copy>(packets: &[(f64, Vec<T>)]) -> crate::log::model::Lists<T> {
+    let mut s = crate::log::model::Lists::default();
+    for (t, items) in packets {
+        for &x in items { s.stage(x).unwrap(); }
+        s.commit(*t, ());
     }
     s
 }

@@ -14,7 +14,7 @@ use crate::render::wheels::{fixed_panel, FIRST_PANEL, JOINTS};
 use glam::Vec3;
 use std::ops::Range;
 use std::rc::Rc;
-use crate::render::gpu::filled_buffer;
+use crate::render::gpu::{filled_buffer, layout_entry, linear, SAMPLER, TEXTURE, UNIFORM};
 
 /// Layouts, samplers and fallbacks shared by every model.
 pub struct Resources {
@@ -57,61 +57,25 @@ impl Uploader {
     }
 }
 
-fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
-fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-        count: None,
-    }
-}
-
 impl Resources {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Resources {
         let lift = super::lift::Lift::layout();
         let noise = super::noise::Noise::layout();
+        let (vertex, fragment, both) = (wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::FRAGMENT, wgpu::ShaderStages::VERTEX_FRAGMENT);
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                layout_entry(0, both, UNIFORM),
                 // Leaves ask for their shade per vertex.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                    count: None,
-                },
+                layout_entry(1, both, wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }),
+                layout_entry(2, both, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison)),
                 // The street light field. Fast shades vehicles per vertex.
-                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..texture_entry(5) },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                layout_entry(5, both, TEXTURE),
+                layout_entry(6, both, SAMPLER),
                 lift[0],
                 lift[1],
                 lift[2],
@@ -122,37 +86,25 @@ impl Resources {
         });
         let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame uniform"),
-            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT), lift[0], lift[1], lift[2], lift[3], noise[0], noise[1]],
+            entries: &[layout_entry(0, both, UNIFORM), lift[0], lift[1], lift[2], lift[3], noise[0], noise[1]],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
-                texture_entry(1),
-                texture_entry(2),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                layout_entry(0, fragment, UNIFORM), layout_entry(1, fragment, TEXTURE), layout_entry(2, fragment, TEXTURE), layout_entry(3, fragment, SAMPLER),
             ],
         });
         let instance_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("instances"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None },
-                ..uniform_entry(INSTANCES, wgpu::ShaderStages::VERTEX)
-            }],
+            entries: &[layout_entry(INSTANCES, vertex, wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: None,
+            })],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
+            ..linear("material")
         });
         Resources {
             queue: queue.clone(),

@@ -110,22 +110,11 @@ pub fn trails<P: Pose>(tracks: &Lists<Track>, route: &[P], time: f64, selected: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::pose::{test_pose, PoseSample};
+    use crate::analysis::pose::{test_lists as lists, test_pose, PoseSample};
     use crate::analysis::velocity::test_track;
 
     fn fix(time: f64, east: f64, north: f64, heading: f64, gap: bool) -> PoseSample {
         PoseSample { meters: 0.0, ..test_pose(time, east, north, heading, gap) }
-    }
-
-    fn lists(packets: &[(f64, Vec<Track>)]) -> Lists<Track> {
-        let mut s = Lists::default();
-        for (t, v) in packets {
-            for &x in v {
-                s.stage(x).unwrap();
-            }
-            s.commit(*t, ());
-        }
-        s
     }
 
     fn track(id: u16, x: f32, y: f32, kind: u8) -> Track {

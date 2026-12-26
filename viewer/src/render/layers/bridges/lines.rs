@@ -241,6 +241,22 @@ pub fn beside(of: &[Vec2], line: &[Vec2]) -> bool {
     share > 0.5 * length(line)
 }
 
+/// The ends of `n` equal parts of a line.
+pub fn divided(line: &[Vec2], n: f32) -> Vec<Vec2> {
+    let step = length(line) / n;
+    let (mut out, mut left) = (vec![line[0]], step);
+    for w in line.windows(2) {
+        let long = w[0].distance(w[1]);
+        while left < long && out.len() < n as usize {
+            out.push(w[0].lerp(w[1], left / long));
+            left += step;
+        }
+        left -= long;
+    }
+    out.push(line[line.len() - 1]);
+    out
+}
+
 /// A smooth curve through the mapped points, finer where it bends.
 pub fn smooth(line: &[Vec2]) -> Vec<Vec2> {
     let mut out = vec![line[0]];

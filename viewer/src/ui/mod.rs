@@ -1,7 +1,7 @@
 //! Live AP pane and Leptos UI (docs/viewer.md).
 //!
 //! Pure and natively tested: `model` (the [`model::Drive`] view-model over
-//! the streaming log and drive-level analysis), `layers`, `timeline`,
+//! the streaming log and drive-level analysis), `layers`, `timeline`, `pacing` (frame rate and graphics),
 //! `car` (camera picker, car mode state), `chrome` (car mode's auto-hiding overlays), `openings`, `routemap`, `forecast`, `alignment`, `format` and `icons`. Browser only: `view`.
 pub mod alignment;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -18,6 +18,7 @@ mod live;
 pub mod model;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod openings;
+pub mod pacing;
 pub mod routemap;
 pub mod timeline;
 
@@ -26,8 +27,7 @@ mod view;
 #[cfg(target_arch = "wasm32")]
 pub use view::{Api, App, Remote};
 
-#[cfg(feature = "native")]
-#[path = "view/scene.rs"]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod scene;
 #[cfg(feature = "native")]
 pub mod native;

@@ -8,32 +8,25 @@ use leptos::prelude::*;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use super::{cache::Cache, Shared};
+use super::{cache::Cache, Shared, Shown};
 use crate::log::block::Block;
 use crate::render::frame::{race_timeout, release_buffer, Expansion};
+use crate::render::now_ms;
+
+mod chunks;
+pub use chunks::Chunks;
 
 /// How often a load publishes the growing log to the UI.
 const PUBLISH_MS: f64 = 250.0;
 /// Longest uninterrupted main-thread work before yielding to the browser:
 /// keeps playback responsive without stalling behind 4 ms timer clamps.
 const SLICE_MS: f64 = 16.0;
-/// Bytes per remote BYOB read into the reused buffer.
-const CHUNK: u32 = 1 << 20;
-/// Bytes per prefetched local file slice (2 MiB ≈ 3–4 compressed blocks).
-const FILE_CHUNK: u64 = 2 << 20;
 const FILE_TIMEOUT_MS: i32 = 15_000;
-const STREAM_TIMEOUT_MS: i32 = 30_000;
-const FILE_RETRIES: u32 = 2;
-const MAX_EMPTY_READS: u32 = 16;
 
 pub fn js(e: JsValue) -> String {
     e.as_string()
         .or_else(|| e.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message())))
         .unwrap_or_else(|| format!("{e:?}"))
-}
-
-fn now() -> f64 {
-    window().performance().map_or(0.0, |p| p.now())
 }
 
 /// Resolves after `ms` (0: lets the browser run tasks, paint and frames).
@@ -62,178 +55,6 @@ async fn yield_now() {
     p2.close();
 }
 
-/// A byte stream: prefetched random-access slices for local files (immune to
-/// ReadableStream BYOB stalls on mobile/SAF and retryable on hiccups), or a
-/// timeout-protected ReadableStream reader for network responses.
-pub enum Chunks {
-    Slice {
-        file: web_sys::File,
-        size: u64,
-        offset: u64,
-        pending: Option<(u64, js_sys::Promise)>,
-    },
-    Byob {
-        reader: web_sys::ReadableStreamByobReader,
-        buffer: Option<js_sys::Uint8Array>,
-        empty: u32,
-    },
-    Default {
-        reader: web_sys::ReadableStreamDefaultReader,
-        empty: u32,
-    },
-}
-
-impl Chunks {
-    pub fn file(file: web_sys::File) -> Chunks {
-        let size = file.size().max(0.0) as u64;
-        Chunks::Slice { file, size, offset: 0, pending: None }
-    }
-
-    pub fn new(stream: &web_sys::ReadableStream) -> Chunks {
-        match web_sys::ReadableStreamByobReader::new(stream) {
-            Ok(reader) => Chunks::Byob {
-                reader,
-                buffer: Some(js_sys::Uint8Array::new_with_length(CHUNK)),
-                empty: 0,
-            },
-            Err(_) => Chunks::Default {
-                reader: stream.get_reader().unchecked_into(),
-                empty: 0,
-            },
-        }
-    }
-
-    fn slice_promise(file: &web_sys::File, start: u64, size: u64) -> Result<js_sys::Promise, String> {
-        let end = (start + FILE_CHUNK).min(size);
-        let part = file.slice_with_f64_and_f64(start as f64, end as f64).map_err(js)?;
-        Ok(part.array_buffer())
-    }
-
-    /// The next bytes (a view valid until the next call), None at the end.
-    async fn next(&mut self) -> Result<Option<js_sys::Uint8Array>, String> {
-        match self {
-            Chunks::Slice { file, size, offset, pending } => {
-                if *offset >= *size {
-                    *pending = None;
-                    return Ok(None);
-                }
-                let start = *offset;
-                let mut attempt = 0;
-                loop {
-                    let promise = match pending.take().filter(|(at, _)| *at == start) {
-                        Some((_, p)) => p,
-                        None => Self::slice_promise(file, start, *size)?,
-                    };
-                    match race_timeout(promise, FILE_TIMEOUT_MS, "File read timed out").await {
-                        Ok(buf) => {
-                            let bytes = js_sys::Uint8Array::new(buf.unchecked_ref());
-                            let len = bytes.length() as u64;
-                            if len == 0 {
-                                return Err("File read ended early".into());
-                            }
-                            *offset = start + len;
-                            if *offset < *size {
-                                if let Ok(next_p) = Self::slice_promise(file, *offset, *size) {
-                                    // Mark prefetched promise handled so a transient rejection before
-                                    // the next iteration never triggers an unhandledrejection event.
-                                    thread_local! {
-                                        static NOOP: wasm_bindgen::closure::Closure<dyn FnMut(JsValue)> =
-                                            wasm_bindgen::closure::Closure::new(|_| {});
-                                    }
-                                    NOOP.with(|cb| {
-                                        let _ = next_p.catch(cb);
-                                    });
-                                    *pending = Some((*offset, next_p));
-                                }
-                            }
-                            return Ok(Some(bytes));
-                        }
-                        Err(_) if attempt < FILE_RETRIES => {
-                            attempt += 1;
-                            sleep(100 * attempt as i32).await;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            Chunks::Byob { reader, buffer, empty } => loop {
-                let view = buffer.take().ok_or("Read after the end")?;
-                let result = match race_timeout(
-                    reader.read_with_array_buffer_view(&view),
-                    STREAM_TIMEOUT_MS,
-                    "Stream timed out",
-                )
-                .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = reader.cancel();
-                        return Err(e);
-                    }
-                };
-                let field = |k: &str| js_sys::Reflect::get(&result, &k.into()).map_err(js);
-                if field("done")?.as_bool() == Some(true) {
-                    return Ok(None);
-                }
-                let bytes: js_sys::Uint8Array = field("value")?.unchecked_into();
-                let backing = bytes.buffer();
-                let cap = backing.byte_length();
-                *buffer = Some(if cap > 0 {
-                    js_sys::Uint8Array::new_with_byte_offset_and_length(&backing, 0, cap.min(CHUNK))
-                } else {
-                    js_sys::Uint8Array::new_with_length(CHUNK)
-                });
-                if bytes.length() == 0 {
-                    *empty += 1;
-                    if *empty > MAX_EMPTY_READS {
-                        let _ = reader.cancel();
-                        return Err("Stream stalled".into());
-                    }
-                    continue;
-                }
-                *empty = 0;
-                return Ok(Some(bytes));
-            },
-            Chunks::Default { reader, empty } => loop {
-                let result = match race_timeout(reader.read(), STREAM_TIMEOUT_MS, "Stream timed out").await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = reader.cancel();
-                        return Err(e);
-                    }
-                };
-                let field = |k: &str| js_sys::Reflect::get(&result, &k.into()).map_err(js);
-                if field("done")?.as_bool() == Some(true) {
-                    return Ok(None);
-                }
-                let bytes: js_sys::Uint8Array = field("value")?.unchecked_into();
-                if bytes.length() == 0 {
-                    *empty += 1;
-                    if *empty > MAX_EMPTY_READS {
-                        let _ = reader.cancel();
-                        return Err("Stream stalled".into());
-                    }
-                    continue;
-                }
-                *empty = 0;
-                return Ok(Some(bytes));
-            },
-        }
-    }
-
-    pub fn cancel(&mut self) {
-        match self {
-            Chunks::Slice { pending, .. } => *pending = None,
-            Chunks::Byob { reader, .. } => {
-                let _ = reader.cancel();
-            }
-            Chunks::Default { reader, .. } => {
-                let _ = reader.cancel();
-            }
-        }
-    }
-}
-
 /// How a stream ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fed {
@@ -241,6 +62,15 @@ pub enum Fed {
     End,
     /// Stop, another file, or damage that ends decoding.
     Stopped,
+}
+
+/// Why decoding ends before the stream does.
+enum Halt {
+    Unreadable(String),
+    /// Stop, or another file.
+    Replaced,
+    /// Damage or a lack of memory. The decoded prefix stays.
+    Damaged,
 }
 
 struct InFlight {
@@ -252,8 +82,7 @@ struct InFlight {
 /// Decodes streams into one drive and publishes it to the player.
 pub struct Loader<C: Fn() -> bool> {
     pub drive: Shared,
-    shown: RwSignal<Option<Shared>, LocalStorage>,
-    opened: RwSignal<u32>,
+    shown: Shown,
     status: RwSignal<String>,
     following: RwSignal<bool>,
     heartbeat: StoredValue<f64>,
@@ -268,11 +97,9 @@ pub struct Loader<C: Fn() -> bool> {
 }
 
 impl<C: Fn() -> bool> Loader<C> {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         drive: Shared,
-        shown: RwSignal<Option<Shared>, LocalStorage>,
-        opened: RwSignal<u32>,
+        shown: Shown,
         status: RwSignal<String>,
         following: RwSignal<bool>,
         heartbeat: StoredValue<f64>,
@@ -282,7 +109,6 @@ impl<C: Fn() -> bool> Loader<C> {
         Loader {
             drive,
             shown,
-            opened,
             status,
             following,
             heartbeat,
@@ -302,7 +128,7 @@ impl<C: Fn() -> bool> Loader<C> {
     }
 
     pub fn touch(&self) {
-        self.heartbeat.set_value(now());
+        self.heartbeat.set_value(now_ms());
     }
 
     // A long cache operation is making progress as long as pages complete.
@@ -346,7 +172,21 @@ impl<C: Fn() -> bool> Loader<C> {
         }
     }
 
-    fn dispatch(&mut self, queue: &mut VecDeque<InFlight>, limit: usize) -> bool {
+    /// Forgets the work so far if waiting since `start` ran through the
+    /// event loop (letting paint/rAF run).
+    fn waited(&mut self, start: f64) {
+        if now_ms() - start >= 0.5 {
+            self.work_ms = 0.0;
+        }
+    }
+
+    fn undamaged(&self) -> Result<(), Halt> {
+        if self.drive.log().warning.is_empty() { Ok(()) } else { Err(Halt::Damaged) }
+    }
+
+    /// Hands queued blocks to the workers, up to `limit` at a time.
+    fn dispatch(&mut self, queue: &mut VecDeque<InFlight>, limit: usize) -> Result<(), Halt> {
+        let work_start = now_ms();
         while queue.len() < limit {
             let mut raw_buf = self.raw_pool.pop().unwrap_or_default();
             let next = self.drive.reading(|b| {
@@ -366,7 +206,7 @@ impl<C: Fn() -> bool> Loader<C> {
                 }
                 Some(None) => {
                     self.drive.reading(|b| b.stop_with("Browser memory limit reached"));
-                    return false;
+                    return Err(Halt::Damaged);
                 }
                 None => {
                     self.raw_pool.push(raw_buf);
@@ -374,7 +214,8 @@ impl<C: Fn() -> bool> Loader<C> {
                 }
             }
         }
-        true
+        self.work_ms += now_ms() - work_start;
+        Ok(())
     }
 
     async fn yield_if_busy(&mut self) {
@@ -384,45 +225,42 @@ impl<C: Fn() -> bool> Loader<C> {
         }
     }
 
-    async fn consume_one(&mut self, mut item: InFlight) -> bool {
+    async fn consume_one(&mut self, mut item: InFlight) -> Result<(), Halt> {
         let mut expanded_len: Option<usize> = None;
         if let Some(task) = item.task.take() {
-            let wait_start = now();
+            let wait_start = now_ms();
             let res = task.receive().await;
-            // A real worker turnaround ran through the event loop (letting paint/rAF run).
-            if now() - wait_start >= 0.5 {
-                self.work_ms = 0.0;
-            }
+            self.waited(wait_start);
             if let Some((bytes, transferred)) = res {
-                let work_start = now();
+                let work_start = now_ms();
                 let len = bytes.length() as usize;
                 if self.expanded.len() < len {
                     let extra = len - self.expanded.len();
                     if self.expanded.try_reserve_exact(extra).is_err() {
                         self.raw_pool.push(item.raw);
                         self.drive.reading(|b| b.stop_with("Browser memory limit reached"));
-                        return true;
+                        return Err(Halt::Damaged);
                     }
                     self.expanded.resize(len, 0);
                 }
                 bytes.copy_to(&mut self.expanded[..len]);
                 if transferred { release_buffer(bytes); }
                 expanded_len = Some(len);
-                self.work_ms += now() - work_start;
+                self.work_ms += now_ms() - work_start;
             }
         }
         self.touch();
         if !self.current() {
             self.raw_pool.push(item.raw);
-            return false;
+            return Err(Halt::Replaced);
         }
-        let work_start = now();
+        let work_start = now_ms();
         let slice = expanded_len.map(|n| &self.expanded[..n]);
         self.drive.reading(|b| b.consume_block(item.block, &item.raw, slice));
         self.raw_pool.push(item.raw);
-        self.work_ms += now() - work_start;
+        self.work_ms += now_ms() - work_start;
         self.yield_if_busy().await;
-        true
+        self.undamaged()
     }
 
     fn update_progress(&mut self, total: f64, follow: bool) {
@@ -447,49 +285,38 @@ impl<C: Fn() -> bool> Loader<C> {
     /// everything pushed so far plus this stream; `follow` marks a growing
     /// recording ("Following recorder" once caught up).
     pub async fn feed(&mut self, chunks: &mut Chunks, total: f64, follow: bool) -> Result<Fed, String> {
-        let res = self.feed_inner(chunks, total, follow).await;
+        let res = self.decode(chunks, total, follow).await;
         self.expanded = Vec::new();
         self.raw_pool.clear();
-        res
+        if let Err(halt) = res {
+            if let Halt::Unreadable(e) = halt {
+                return Err(e);
+            }
+            chunks.cancel();
+            if matches!(halt, Halt::Damaged) {
+                self.publish(false, true);
+            }
+            return Ok(Fed::Stopped);
+        }
+        self.publish(follow, true);
+        Ok(Fed::End)
     }
 
-    async fn feed_inner(&mut self, chunks: &mut Chunks, total: f64, follow: bool) -> Result<Fed, String> {
+    async fn decode(&mut self, chunks: &mut Chunks, total: f64, follow: bool) -> Result<(), Halt> {
         let limit = expand_limit();
         let mut queue: VecDeque<InFlight> = VecDeque::with_capacity(limit);
         loop {
             self.yield_if_busy().await;
             self.touch();
-            let wait_start = now();
+            let wait_start = now_ms();
             let next = chunks.next().await;
-            if now() - wait_start >= 0.5 {
-                self.work_ms = 0.0;
-            }
+            self.waited(wait_start);
             self.touch();
             if !self.current() {
-                chunks.cancel();
-                return Ok(Fed::Stopped);
+                return Err(Halt::Replaced);
             }
-            let Some(bytes) = next? else {
-                // Drain remaining complete blocks while keeping workers busy.
-                loop {
-                    if !self.dispatch(&mut queue, limit) {
-                        self.publish(false, true);
-                        return Ok(Fed::Stopped);
-                    }
-                    let Some(item) = queue.pop_front() else { break };
-                    if !self.consume_one(item).await {
-                        return Ok(Fed::Stopped);
-                    }
-                    if !self.drive.log().warning.is_empty() {
-                        self.publish(false, true);
-                        return Ok(Fed::Stopped);
-                    }
-                    self.update_progress(total, follow);
-                }
-                self.publish(follow, true);
-                return Ok(Fed::End);
-            };
-            let work_start = now();
+            let Some(bytes) = next.map_err(Halt::Unreadable)? else { break };
+            let work_start = now_ms();
             let len = bytes.length() as usize;
             let ok = self.drive.reading(|b| b.try_queue_into(len, |dst| bytes.copy_to(dst)));
             // File slices are ours. A stream can reuse the same backing
@@ -497,48 +324,27 @@ impl<C: Fn() -> bool> Loader<C> {
             if matches!(chunks, Chunks::Slice { .. }) {
                 release_buffer(bytes);
             }
-            self.work_ms += now() - work_start;
+            self.work_ms += now_ms() - work_start;
             if !ok {
-                chunks.cancel();
-                self.publish(false, true);
-                return Ok(Fed::Stopped);
+                return Err(Halt::Damaged);
             }
-            let work_start = now();
-            let dispatched = self.dispatch(&mut queue, limit);
-            self.work_ms += now() - work_start;
-            if !dispatched {
-                chunks.cancel();
-                self.publish(false, true);
-                return Ok(Fed::Stopped);
-            }
+            self.dispatch(&mut queue, limit)?;
             // Keep the worker pipeline saturated: only drain once full (or on
             // single-worker hosts), dispatching each replacement immediately.
             while queue.len() >= limit {
                 let Some(item) = queue.pop_front() else { break };
-                if !self.consume_one(item).await {
-                    chunks.cancel();
-                    return Ok(Fed::Stopped);
-                }
-                if !self.drive.log().warning.is_empty() {
-                    chunks.cancel();
-                    self.publish(false, true);
-                    return Ok(Fed::Stopped);
-                }
-                let work_start = now();
-                let dispatched = self.dispatch(&mut queue, limit);
-                self.work_ms += now() - work_start;
-                if !dispatched {
-                    chunks.cancel();
-                    self.publish(false, true);
-                    return Ok(Fed::Stopped);
-                }
+                self.consume_one(item).await?;
+                self.dispatch(&mut queue, limit)?;
                 self.update_progress(total, follow);
             }
-            if !self.drive.log().warning.is_empty() {
-                chunks.cancel();
-                self.publish(false, true);
-                return Ok(Fed::Stopped);
-            }
+            self.undamaged()?;
+            self.update_progress(total, follow);
+        }
+        // Drain remaining complete blocks while keeping workers busy.
+        loop {
+            self.dispatch(&mut queue, limit)?;
+            let Some(item) = queue.pop_front() else { return Ok(()) };
+            self.consume_one(item).await?;
             self.update_progress(total, follow);
         }
     }
@@ -546,18 +352,13 @@ impl<C: Fn() -> bool> Loader<C> {
     /// Shows the growing log: every [`PUBLISH_MS`] once it holds 0.1 s
     /// (any length when following), or now with `force`.
     pub fn publish(&mut self, tail: bool, force: bool) {
-        let t = now();
+        let t = now_ms();
         let d = &self.drive;
         if !(force || t - self.published >= PUBLISH_MS) || !(d.duration() >= 0.1 || (tail && d.records() > 0)) {
             return;
         }
         self.published = t;
-        if self.shown.with_untracked(Option::is_none) {
-            self.opened.update(|o| *o += 1);
-            self.shown.set(Some(d.clone()));
-        } else {
-            self.shown.update(|_| ());
-        }
+        self.shown.show(d);
     }
 }
 

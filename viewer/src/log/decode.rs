@@ -196,10 +196,7 @@ impl LogBuilder {
             self.queue(&tmp);
             return !self.stopped;
         }
-        self.pending.drain(..self.cursor);
-        self.cursor = 0;
-        if self.pending.try_reserve(len).is_err() {
-            self.stop("Browser memory limit reached", self.received);
+        if !self.make_room(len) {
             return false;
         }
         let start = self.pending.len();
@@ -209,7 +206,7 @@ impl LogBuilder {
         true
     }
 
-    pub(crate) fn queue(&mut self, bytes: &[u8]) {
+    pub(crate) fn queue(&mut self, mut bytes: &[u8]) {
         self.received += bytes.len() as u64;
         if self.stopped {
             return;
@@ -226,20 +223,39 @@ impl LogBuilder {
             }
             self.pending.clear();
             self.started = true;
-            if self.pending.try_reserve(bytes.len() - n).is_err() {
-                self.stop("Browser memory limit reached", self.received);
-                return;
-            }
-            self.pending.extend_from_slice(&bytes[n..]);
-            return;
+            bytes = &bytes[n..];
         }
+        if self.make_room(bytes.len()) {
+            self.pending.extend_from_slice(bytes);
+        }
+    }
+
+    /// Drops the bytes read so far and reserves `len` more. Stops when
+    /// memory ran out.
+    fn make_room(&mut self, len: usize) -> bool {
         self.pending.drain(..self.cursor);
         self.cursor = 0;
-        if self.pending.try_reserve(bytes.len()).is_err() {
+        let ok = self.pending.try_reserve(len).is_ok();
+        if !ok {
             self.stop("Browser memory limit reached", self.received);
-            return;
         }
-        self.pending.extend_from_slice(bytes);
+        ok
+    }
+
+    /// The header at the cursor once its whole block arrived.
+    fn peek_block(&mut self, logical: u64) -> Option<block::Block> {
+        let data = &self.pending[self.cursor..];
+        if self.stopped || !self.started || data.len() < block::HEADER {
+            return None;
+        }
+        let at = self.received - data.len() as u64;
+        match block::Block::parse(data, at + block::HEADER as u64, logical) {
+            Ok(b) => (data.len() >= block::HEADER + b.stored).then_some(b),
+            Err(e) => {
+                self.stop(e, at);
+                None
+            }
+        }
     }
 
     /// Parses and advances past the next complete block so multiple workers
@@ -247,44 +263,20 @@ impl LogBuilder {
     /// commits them strictly in order.
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn take_block_with<R>(&mut self, f: impl FnOnce(block::Block, &[u8]) -> R) -> Option<R> {
-        let data = &self.pending[self.cursor..];
-        if self.stopped || !self.started || data.len() < block::HEADER {
-            return None;
-        }
-        let at = self.received - data.len() as u64;
-        match block::Block::parse(data, at + block::HEADER as u64, self.queued_logical) {
-            Ok(b) => {
-                let frame = data.get(..block::HEADER + b.stored)?;
-                let out = f(b, frame);
-                self.cursor += block::HEADER + b.stored;
-                self.queued_logical += b.size as u64;
-                Some(out)
-            }
-            Err(e) => {
-                self.stopped = true;
-                self.log.warning = format!("{e} at byte {at}. Replay ends here.");
-                None
-            }
-        }
+        let b = self.peek_block(self.queued_logical)?;
+        let end = self.cursor + block::HEADER + b.stored;
+        let out = f(b, &self.pending[self.cursor..end]);
+        self.cursor = end;
+        self.queued_logical += b.size as u64;
+        Some(out)
     }
 
     /// The async reader can hand one complete frame to a worker. Keep
     /// the stored bytes until it returns, so even a failed worker can
     /// resume at exactly the same offset with the native decoder.
     pub(crate) fn next_block(&mut self) -> Option<(block::Block, &[u8])> {
-        let data = &self.pending[self.cursor..];
-        if self.stopped || !self.started || data.len() < block::HEADER {
-            return None;
-        }
-        let at = self.received - data.len() as u64;
-        match block::Block::parse(data, at + block::HEADER as u64, self.logical) {
-            Ok(b) => Some((b, data.get(..block::HEADER + b.stored)?)),
-            Err(e) => {
-                self.stopped = true;
-                self.log.warning = format!("{e} at byte {at}. Replay ends here.");
-                None
-            }
-        }
+        let b = self.peek_block(self.logical)?;
+        Some((b, &self.pending[self.cursor..][..block::HEADER + b.stored]))
     }
 
     pub(crate) fn consume(&mut self, block: block::Block, expanded: Option<Vec<u8>>) {

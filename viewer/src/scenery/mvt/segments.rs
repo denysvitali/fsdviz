@@ -200,7 +200,7 @@ fn step(w: &[[f32; 2]]) -> f32 {
     (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])
 }
 
-fn length(line: &[[f32; 2]]) -> f32 {
+pub(super) fn length(line: &[[f32; 2]]) -> f32 {
     line.windows(2).map(step).sum()
 }
 

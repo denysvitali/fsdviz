@@ -147,25 +147,28 @@ pub mod js {
         let mut exp: i32 = exp.parse().unwrap();
         let all: Vec<u8> = mantissa.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
         let mut d = all[..digits].to_vec();
-        if all[digits] >= 5 {
-            let mut i = digits;
-            loop {
-                if i == 0 {
-                    d.insert(0, 1);
-                    d.pop();
-                    exp += 1;
-                    break;
-                }
-                i -= 1;
-                if d[i] == 9 {
-                    d[i] = 0;
-                } else {
-                    d[i] += 1;
-                    break;
-                }
-            }
+        if all[digits] >= 5 && round_up(&mut d) {
+            d.pop();
+            exp += 1;
         }
         (d, exp)
+    }
+
+    /// Adds one to the last digit. True when that took a digit more.
+    fn round_up(d: &mut Vec<u8>) -> bool {
+        for v in d.iter_mut().rev() {
+            if *v < 9 {
+                *v += 1;
+                return false;
+            }
+            *v = 0;
+        }
+        d.insert(0, 1);
+        true
+    }
+
+    fn text(digits: &[u8]) -> String {
+        digits.iter().map(|&c| (c + b'0') as char).collect()
     }
 
     fn sign(x: f64) -> &'static str {
@@ -185,7 +188,7 @@ pub mod js {
             return if p > 1 { format!("0.{}", "0".repeat(p - 1)) } else { "0".into() };
         }
         let (d, e) = significant(x, p);
-        let digits: String = d.iter().map(|&c| (c + b'0') as char).collect();
+        let digits = text(&d);
         if e < -6 || e >= p as i32 {
             let tail = if p > 1 { format!(".{}", &digits[1..]) } else { String::new() };
             return format!("{}{}{tail}e{}{}", sign(x), &digits[..1], if e < 0 { "-" } else { "+" }, e.abs());
@@ -208,22 +211,9 @@ pub mod js {
         let (int, frac) = s.split_once('.').unwrap();
         let mut d: Vec<u8> = int.bytes().chain(frac.bytes().take(n)).map(|b| b - b'0').collect();
         if frac.as_bytes()[n] >= b'5' {
-            let mut i = d.len();
-            loop {
-                if i == 0 {
-                    d.insert(0, 1);
-                    break;
-                }
-                i -= 1;
-                if d[i] == 9 {
-                    d[i] = 0;
-                } else {
-                    d[i] += 1;
-                    break;
-                }
-            }
+            round_up(&mut d);
         }
-        let digits: String = d.iter().map(|&c| (c + b'0') as char).collect();
+        let digits = text(&d);
         let (i, f) = digits.split_at(digits.len() - n);
         // JavaScript keeps the sign of negatives that round to zero ("-0.0").
         let s = sign(x);

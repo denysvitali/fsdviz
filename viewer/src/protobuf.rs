@@ -40,6 +40,11 @@ impl<'a> Reader<'a> {
         Ok(s)
     }
 
+    /// The bytes of a fixed-width value.
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().unwrap_or([0; N]))
+    }
+
     /// The next (field, wire type).
     pub fn key(&mut self) -> Result<(u64, u8)> {
         let k = self.varint()?;
@@ -65,5 +70,24 @@ impl<'a> Reader<'a> {
     pub fn packed(b: &'a [u8]) -> impl Iterator<Item = Result<u64>> + 'a {
         let mut r = Reader::new(b);
         std::iter::from_fn(move || (!r.done()).then(|| r.varint()))
+    }
+}
+
+#[cfg(test)]
+pub mod build {
+    //! Encoders for tests.
+    pub fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = vec![];
+        while v > 0x7f {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+        out
+    }
+
+    /// A length-delimited field: text, bytes or a message.
+    pub fn nested(field: u64, body: &[u8]) -> Vec<u8> {
+        [varint(field << 3 | 2), varint(body.len() as u64), body.to_vec()].concat()
     }
 }

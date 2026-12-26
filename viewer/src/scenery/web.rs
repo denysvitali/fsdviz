@@ -190,14 +190,12 @@ async fn google_tile(shared: Rc<RefCell<Shared>>, key: TileKey, url: String) {
     s.done.push((key, fetched));
 }
 
-/// A Google request: no cookies, the page's origin as referrer (keys
-/// restricted by HTTP referrer need it), JSON when posting. Error bodies
-/// are read too (Google's error status).
-async fn request(url: &str, post: Option<&str>, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
+/// A CORS request without cookies, JSON when posting.
+async fn send(url: &str, referrer: web_sys::ReferrerPolicy, post: Option<&str>) -> Result<web_sys::Response, JsValue> {
     let init = web_sys::RequestInit::new();
     init.set_mode(web_sys::RequestMode::Cors);
     init.set_credentials(web_sys::RequestCredentials::Omit);
-    init.set_referrer_policy(web_sys::ReferrerPolicy::StrictOrigin);
+    init.set_referrer_policy(referrer);
     if let Some(body) = post {
         init.set_method("POST");
         init.set_body(&JsValue::from_str(body));
@@ -206,25 +204,26 @@ async fn request(url: &str, post: Option<&str>, max: usize) -> Result<(u16, Vec<
         init.set_headers(&headers);
     }
     let window = window().ok_or("no window")?;
-    let response: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await?.unchecked_into();
+    Ok(JsFuture::from(window.fetch_with_str_and_init(url, &init)).await?.unchecked_into())
+}
+
+/// A Google request, with the page's origin as referrer (keys restricted by
+/// HTTP referrer need it). Error bodies are read too (Google's error status).
+async fn request(url: &str, post: Option<&str>, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
+    let response = send(url, web_sys::ReferrerPolicy::StrictOrigin, post).await?;
     let status = response.status();
     let max = if status == 200 { max } else { GOOGLE_SMALL };
     Ok(body(&response, max).await?.map_or((413, Vec::new()), |b| (status, b)))
 }
 
-/// GET without cookies or referrer: (status, body), body capped at `max`.
+/// GET without a referrer: (status, body), body capped at `max`.
 async fn get(url: &str, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
-    let init = web_sys::RequestInit::new();
-    init.set_mode(web_sys::RequestMode::Cors);
-    init.set_credentials(web_sys::RequestCredentials::Omit);
-    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
-    let window = window().ok_or("no window")?;
-    let response: web_sys::Response = JsFuture::from(window.fetch_with_str_and_init(url, &init)).await?.unchecked_into();
+    let response = send(url, web_sys::ReferrerPolicy::NoReferrer, None).await?;
     let status = response.status();
     if status != 200 {
         return Ok((status, Vec::new()));
     }
-    body(&response, max).await.map(|b| b.map_or((413, Vec::new()), |b| (200, b)))
+    Ok(body(&response, max).await?.map_or((413, Vec::new()), |b| (200, b)))
 }
 
 async fn body(response: &web_sys::Response, max: usize) -> Result<Option<Vec<u8>>, JsValue> {

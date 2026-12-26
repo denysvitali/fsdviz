@@ -1,6 +1,7 @@
 //! Read ahead between frames, a few scans of one anchor at a time.
 use super::read_ahead::Request;
-use super::terrain::{ScanAverages, Timeline, COUNT};
+use super::terrain::average::ScanAverages;
+use super::terrain::{Timeline, COUNT};
 use crate::log::Log;
 
 /// Advances `request`. Malformed channels are skipped and

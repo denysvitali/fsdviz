@@ -6,7 +6,8 @@
 //!
 //! All of it reaches farther than the raised ground ([`super::Field`]), so a
 //! house keeps its height when that moves on.
-use super::{centre, felt, MOST, SIZE, STEP};
+use super::{bilinear, centre, felt, MOST, SIZE, STEP};
+use crate::analysis::geometry::length;
 use crate::render::layers::bridges::tunnel;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::network::Way;
@@ -144,9 +145,7 @@ impl Ours {
 
     fn at(&self, p: Vec2) -> f32 {
         let at = ((p + REACH) / SPACING).clamp(Vec2::ZERO, Vec2::splat((FINE - 1) as f32 - 1e-3));
-        let (i, f) = (at.y as usize * FINE + at.x as usize, at.fract());
-        let row = |i: usize| self.heights[i] + (self.heights[i + 1] - self.heights[i]) * f.x;
-        row(i) + (row(i + FINE) - row(i)) * f.y
+        bilinear(&self.heights, FINE, at)
     }
 }
 
@@ -171,7 +170,7 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
     let mut places: Vec<Place> = vec![];
     let mut ends = vec![];
     for (by, way) in ways {
-        let vault = way.structure && way.line.windows(2).map(|w| w[0].distance(w[1])).sum::<f32>() >= tunnel::LONG;
+        let vault = way.structure && length(&way.line) >= tunnel::LONG;
         let mut last = None;
         for w in way.line.windows(2) {
             let (a, b) = (w[0] + by, w[1] + by);
@@ -231,9 +230,7 @@ impl Land {
     fn terrain(&self, p: Vec2) -> f32 {
         let at = p / STEP + WIDE as f32 / 2. - 0.5;
         if at.cmplt(Vec2::ZERO).any() || at.cmpge(Vec2::splat(WIDE as f32 - 1.)).any() { return f32::NAN; }
-        let (i, f) = (at.y as usize * WIDE + at.x as usize, at.fract());
-        let row = |i: usize| self.height[i] + (self.height[i + 1] - self.height[i]) * f.x;
-        row(i) + (row(i + WIDE) - row(i)) * f.y
+        bilinear(&self.height, WIDE, at)
     }
 
     /// How far the terrain lies above our road at a cell of the field. NaN

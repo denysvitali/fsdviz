@@ -394,22 +394,13 @@ impl SignalMap {
 mod tests {
     use super::super::route::{add_pose, LocalPose};
     use super::*;
+    use crate::analysis::pose::test_lists as packets;
 
     fn light(x: f32, y: f32, state: u8, height: f32) -> Signal {
         Signal { x, y, height, state }
     }
     fn l(x: f32) -> Signal {
         light(x, 2.0, 1, 3.0)
-    }
-    fn packets(list: &[(f64, Vec<Signal>)]) -> Lists<Signal> {
-        let mut s = Lists::default();
-        for (t, v) in list {
-            for &x in v {
-                s.stage(x).unwrap();
-            }
-            s.commit(*t, ());
-        }
-        s
     }
     fn pose(path: &mut Vec<LocalPose>, t: f64, x: f32, y: f32, h: f32) {
         add_pose(path, t, 0, x, y, h);

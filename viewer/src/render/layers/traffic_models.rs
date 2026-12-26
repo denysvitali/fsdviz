@@ -3,6 +3,7 @@
 //! jacket alone takes the track colour.
 use super::riders::{HAIR, SHOES, SKIN, TROUSERS};
 use super::traffic_mesh::{hex, Mesh, PAINT};
+use crate::analysis::geometry::smoothstep;
 use crate::render::glb::{self, ModelData, Part};
 use crate::render::wheels::Rig;
 use glam::Vec3;
@@ -42,11 +43,6 @@ pub fn vehicle(bytes: &[u8]) -> Result<Vehicle<'_>, String> {
     Ok(Vehicle { data, joints: rig.parts, axles: rig.axles, size, half })
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// Bake once per vehicle type. The chassis occludes a broad patch of
 /// sky, with a much tighter contact patch at each tyre.
 pub const SHADOW_EDGE: usize = 128;
@@ -64,23 +60,23 @@ pub fn footprint(size: Vec3, axles: &[f32]) -> ([f32; 2], Vec<u8>) {
             let across = (coord(col) * x).abs();
             // Dark up to its sills and hardly past them, or it floats.
             let corner = (across - w + 0.24).max(0.).hypot((along.abs() - l + 0.36).max(0.));
-            let chassis = 0.58 * (1. - smoothstep(0., 0.36, corner)) + 0.16 * (1. - smoothstep(0., 1.15, corner));
+            let chassis = 0.58 * (1. - smoothstep(corner, 0., 0.36)) + 0.16 * (1. - smoothstep(corner, 0., 1.15));
             let tyre = (across - w + 0.11).hypot(axle * 0.72);
-            let alpha = chassis + 0.26 * (1. - smoothstep(0.085, 0.34, tyre));
+            let alpha = chassis + 0.26 * (1. - smoothstep(tyre, 0.085, 0.34));
             // Pack two falloffs into the same ground draw. Positive Z is
             // behind the vehicle. Leave the shadow in alpha so switching
             // the lamps off doesn't require a new texture or new geometry.
             let end = along.abs() - l;
             let width = 0.36 + 0.27 * end.max(0.);
             let d = (across - w * 0.69) / width;
-            let side = 1. - smoothstep(w + 0.35, x - 0.08, across);
-            let fade = side * smoothstep(-0.68, 0.26, end) * (1. - smoothstep(0.19, 2.31, end));
+            let side = 1. - smoothstep(across, w + 0.35, x - 0.08);
+            let fade = side * smoothstep(end, -0.68, 0.26) * (1. - smoothstep(end, 0.19, 2.31));
             let lamp = (fade * fade / (1. + 2.4 * d * d) * 255.) as u8;
             let [tail, nose] = if along > 0. { [lamp, 0] } else { [0, lamp] };
             // A compact silhouette for the Fast sun. The vertex shader
             // projects it in the light direction for each track's pose.
             let contour = (across - w + 0.75).max(0.).hypot((along.abs() - l + 0.86).max(0.));
-            let cast = 1. - smoothstep(0.32, 1.02, contour);
+            let cast = 1. - smoothstep(contour, 0.32, 1.02);
             rgba.extend_from_slice(&[tail, nose, (cast * 255.) as u8, (alpha * 255.) as u8]);
         }
     }

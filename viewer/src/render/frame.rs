@@ -3,7 +3,7 @@
 //!
 //! # Contract
 //!
-//! The app (ui/view/scene.rs) owns the [`Renderer`] and, every animation
+//! The app (ui/scene.rs) owns the [`Renderer`] and, every animation
 //! frame before `Renderer::tick`, builds one [`Frame`] and calls
 //! [`SceneLayer::update`] on each layer from [`super::layers::all`]:
 //!

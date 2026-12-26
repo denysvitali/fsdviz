@@ -7,7 +7,7 @@
 //! procedural model per class.
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 use super::lettering::{F, NUMERALS, P, S};
-use super::traffic_mesh::{hex, Mesh};
+use super::traffic_mesh::{hex, v3, Mesh};
 use crate::analysis::signs::{road_symbols, speed_face, FaceShape, Symbol, ARROW_SIZE};
 use crate::render::uniforms::Instance;
 use crate::log::model::Landmark;
@@ -79,10 +79,6 @@ pub struct SignParts {
     pub markings: Vec<(u8, Instance)>,
 }
 
-fn v(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
-}
-
 impl SignParts {
     /// The reported centres of two opposing lane markings can coincide.
     /// Defer to visible paint and skip overlapping illustrative shapes
@@ -115,14 +111,14 @@ impl SignParts {
     pub fn add(&mut self, s: &Symbol, shows: f32) {
         let part = |m: Mat4| Instance::new(m).faded(shows);
         let yaw = Mat4::from_rotation_y(s.yaw as f32);
-        let at = Mat4::from_translation(v(s.position())) * yaw;
+        let at = Mat4::from_translation(v3(s.position())) * yaw;
         if s.marking() {
             self.markings.push((s.kind, part(at)));
             return;
         }
         let Some(p) = s.sign_parts() else { return };
-        self.poles.push(part(Mat4::from_translation(v(p.pole)) * yaw * Mat4::from_scale(Vec3::new(1.0, p.height as f32, 1.0))));
-        let back = part(Mat4::from_translation(v(p.back)) * yaw);
+        self.poles.push(part(Mat4::from_translation(v3(p.pole)) * yaw * Mat4::from_scale(Vec3::new(1.0, p.height as f32, 1.0))));
+        let back = part(Mat4::from_translation(v3(p.back)) * yaw);
         self.brackets.push(back);
         match speed_face(s.kind) {
             Some(face) => {

@@ -9,9 +9,9 @@
 //! on full-detail browser scenes and non-live views; nothing at `SceneryDetail::Off`, in the Park studio or
 //! with the toggle off.
 use super::{aerial, bridges::{Look, Overpasses}};
-use super::buildings_fit::{self, Affine2, CoverLink, TileFit};
+use super::buildings_fit::{self, cover::CoverLink, Affine2, TileFit};
 use super::buildings_gpu::BuildingsPainter;
-use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNKS, CHUNK_VERTICES};
+use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, CHUNKS};
 use super::env_gpu::Kit;
 use super::env_mesh::to_world;
 use crate::analysis::geo::GeoFrame;
@@ -22,11 +22,20 @@ use crate::render::haze::{nearness, Source};
 use crate::render::quality::{Quality, SceneryDetail, BROWSER_DETAIL};
 use crate::render::renderer::{Pavement, Renderer};
 use crate::render::turn::Job;
-use crate::scenery::{course, nearby::Theme, section::Section, snap::Nudge, street, tile, TileId, TileKind, TileState};
+use crate::scenery::{course, nearby::Theme, section::Section, snap::Nudge, street, tile as grid, TileId, TileKind, TileState};
 use crate::ui::layers::DisplayMode;
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+
+mod decode;
+mod residency;
+mod tile;
+
+use residency::{Residency, Slot};
+use tile::{Data, Tile};
+#[cfg(target_arch = "wasm32")]
+use tile::{Detail, PATIENCE_MS};
 
 const ZOOM: u8 = 14;
 /// Tiles kept decoded (Full radius needs up to 9).
@@ -38,8 +47,6 @@ const MAP_FRAME_VERTICES: usize = 16 * 1024;
 /// Farther chunks of the 3D map leave out details finer than a pixel or
 /// two (map.rs) until they come this near, metres.
 const FINE: f64 = 140.0;
-/// Chunks considered per frame, empty ones included.
-const FRAME_CHUNKS: usize = 24;
 /// Chunks stay until this far past the radius, metres.
 const HYSTERESIS: f64 = 120.0;
 /// Below this registration quality nothing is drawn.
@@ -54,293 +61,6 @@ fn total_vertices(detail: SceneryDetail) -> usize {
         SceneryDetail::Off => 0,
         SceneryDetail::Near => 320 * 1024,
         SceneryDetail::Full => 640 * 1024,
-    }
-}
-
-/// A chunk the layer wants or holds.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Slot {
-    pub tile: TileId,
-    pub chunk: usize,
-    /// From the car, metres.
-    pub distance: f64,
-    /// With every detail. Kept when the chunk falls behind.
-    pub fine: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Resident {
-    slot: Slot,
-    vertices: usize,
-}
-
-/// Which chunks are meshed: nearest first, bounded per frame and in total.
-#[derive(Default)]
-pub struct Residency {
-    resident: Vec<Resident>,
-}
-
-impl Residency {
-    pub fn vertices(&self) -> usize {
-        self.resident.iter().map(|r| r.vertices).sum()
-    }
-
-    pub fn len(&self) -> usize {
-        self.resident.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.resident.is_empty()
-    }
-
-    /// Metres to the nearest resident chunk.
-    pub fn nearest(&self) -> Option<f64> {
-        self.resident.iter().map(|r| r.slot.distance).min_by(f64::total_cmp)
-    }
-
-    /// Resident in at least the detail wanted.
-    pub fn holds(&self, slot: &Slot) -> bool {
-        self.resident.iter().any(|r| r.slot.tile == slot.tile && r.slot.chunk == slot.chunk && (r.slot.fine || !slot.fine))
-    }
-
-    /// Forgets a tile's chunks.
-    pub fn forget(&mut self, tile: TileId) {
-        self.resident.retain(|r| r.slot.tile != tile);
-    }
-
-    /// Forgets everything, for a different mesh of the same tiles.
-    pub fn clear(&mut self) -> impl Iterator<Item = Slot> + '_ {
-        self.resident.drain(..).map(|r| r.slot)
-    }
-
-    /// One frame: refreshes distances from `distance`, drops chunks past
-    /// `keep` metres, then meshes wanted chunks (`wanted`, nearest first)
-    /// with `mesh(slot, cap) -> vertices` until `frame` vertices were made,
-    /// evicting farther residents to stay under `total`. True when anything changed.
-    pub fn step(
-        &mut self,
-        wanted: &[Slot],
-        distance: impl Fn(&Slot) -> Option<f64>,
-        keep: f64,
-        (total, frame): (usize, usize),
-        mut mesh: impl FnMut(Slot, usize) -> usize,
-        mut drop: impl FnMut(Slot),
-    ) -> bool {
-        let mut changed = false;
-        self.resident.retain_mut(|r| match distance(&r.slot) {
-            Some(d) if d <= keep => {
-                r.slot.distance = d;
-                true
-            }
-            _ => {
-                drop(r.slot);
-                changed = true;
-                false
-            }
-        });
-        let (mut made, mut tried) = (0, 0);
-        for &slot in wanted {
-            if made >= frame || tried >= FRAME_CHUNKS {
-                break;
-            }
-            if self.holds(&slot) {
-                continue;
-            }
-            // The finer mesh replaces the plain one.
-            self.resident.retain(|r| r.slot.tile != slot.tile || r.slot.chunk != slot.chunk);
-            // Make room from the farthest residents beyond this chunk.
-            let mut room = total.saturating_sub(self.vertices());
-            while room < CHUNK_VERTICES.min(total) / 4 {
-                let far = self.resident.iter().enumerate().filter(|(_, r)| r.slot.distance > slot.distance).max_by(|a, b| a.1.slot.distance.total_cmp(&b.1.slot.distance));
-                let Some((i, _)) = far else { break };
-                let r = self.resident.swap_remove(i);
-                drop(r.slot);
-                room += r.vertices;
-            }
-            if room == 0 {
-                break;
-            }
-            tried += 1;
-            let vertices = mesh(slot, room.min(CHUNK_VERTICES));
-            self.resident.push(Resident { slot, vertices });
-            made += vertices.max(1024);
-            changed = true;
-        }
-        changed
-    }
-}
-
-enum Data {
-    /// Not fetched yet (or failed: retried by the cache).
-    Waiting,
-    Decoding,
-    Planned(Box<Plan>),
-    /// OSM has no buildings here (missing tile, or nothing decodable).
-    Empty,
-}
-
-struct Tile {
-    id: TileId,
-    data: Data,
-    #[cfg(target_arch = "wasm32")]
-    detail: Detail,
-    fit: TileFit,
-    raised: super::hillside::Raised,
-    to_local: Option<Affine2>,
-}
-
-/// Where a tile stands with its Overture buildings.
-#[cfg(any(test, target_arch = "wasm32"))]
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Detail {
-    /// Not drawn yet, waiting for them since this time, ms.
-    Awaited(Option<f64>),
-    /// Drawn without them since this time, ms.
-    Late(f64),
-    Settled,
-}
-
-/// How long a tile waits for its Overture buildings before it is drawn
-/// without them.
-#[cfg(target_arch = "wasm32")]
-const PATIENCE_MS: f64 = 3000.;
-/// For this long a tile drawn without them still counts as loading. A slow
-/// connection would otherwise keep houses of the wrong height and roof.
-#[cfg(any(test, target_arch = "wasm32"))]
-const LOADING_MS: f64 = 15_000.;
-
-#[cfg(any(test, target_arch = "wasm32"))]
-impl Detail {
-    /// Whether the buildings are welcome now. A swap replaces every building
-    /// of the tile and the trees between them, so a late one happens while
-    /// the tile still loads, or at a `cut`: a pause or a seek.
-    fn welcome(&mut self, now: f64, patience: f64, cut: bool) -> bool {
-        if let Self::Awaited(since) = self {
-            if now - *since.get_or_insert(now) > patience { *self = Self::Late(now); }
-        }
-        match *self {
-            Self::Awaited(_) => true,
-            Self::Late(since) => cut || now - since <= LOADING_MS,
-            Self::Settled => false,
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Tile {
-    /// Whether its buildings can be drawn.
-    fn ready(&self, quality: Quality) -> bool {
-        quality == Quality::Fast || !matches!(self.detail, Detail::Awaited(_))
-    }
-
-    /// Swap the footprint set as a unit. Keep the OpenFreeMap land,
-    /// streets and bridges in the same frame as the new footprints.
-    fn upgrade(&mut self, bytes: &[u8]) -> Option<Plan> {
-        self.detail = Detail::Settled;
-        let mut buildings = crate::scenery::mvt::overture::buildings(bytes).ok()?;
-        let (mut land, mut shops) = Default::default();
-        if let Data::Planned(old) = &mut self.data {
-            buildings.fuel.clone_from(&old.fuel);
-            (land, shops) = (std::mem::take(&mut old.land), std::mem::take(&mut old.shops));
-        }
-        let mut plan = Plan::around(self.id, &buildings, land, shops);
-        let Data::Planned(old) = &mut self.data else { return (!plan.parts.is_empty()).then_some(plan) };
-        if plan.parts.is_empty() {
-            (old.land, old.shops) = (plan.land, plan.shops);
-            return None;
-        }
-        plan.streets = std::mem::take(&mut old.streets);
-        plan.roads = std::mem::take(&mut old.roads);
-        plan.bridges = std::mem::take(&mut old.bridges);
-        plan.find_passages();
-        Some(plan)
-    }
-}
-
-/// Decodes and plans tiles off the frame where the platform allows.
-mod decode {
-    use super::{Plan, TileId};
-
-    /// A worker thread with at most two tiles in flight.
-    #[cfg(feature = "native")]
-    pub struct Decoder {
-        jobs: Option<std::sync::mpsc::SyncSender<(TileId, Vec<u8>)>>,
-        done: Option<std::sync::mpsc::Receiver<(TileId, Option<Plan>)>>,
-        busy: usize,
-    }
-
-    #[cfg(feature = "native")]
-    impl Default for Decoder {
-        fn default() -> Self {
-            let (jobs, rx) = std::sync::mpsc::sync_channel::<(TileId, Vec<u8>)>(2);
-            let (tx, done) = std::sync::mpsc::sync_channel(4);
-            let spawned = std::thread::Builder::new().name("buildings".into()).spawn(move || {
-                while let Ok((id, bytes)) = rx.recv() {
-                    if tx.send((id, Plan::decode(id, &bytes))).is_err() {
-                        break;
-                    }
-                }
-            });
-            match spawned {
-                Ok(_) => Decoder { jobs: Some(jobs), done: Some(done), busy: 0 },
-                Err(_) => Decoder { jobs: None, done: None, busy: 0 },
-            }
-        }
-    }
-
-    #[cfg(feature = "native")]
-    impl Decoder {
-        pub fn idle(&self) -> bool {
-            self.busy < 2
-        }
-
-        pub fn submit(&mut self, id: TileId, bytes: &[u8], out: &mut Vec<(TileId, Option<Plan>)>) {
-            match &self.jobs {
-                Some(jobs) if jobs.try_send((id, bytes.to_vec())).is_ok() => self.busy += 1,
-                // No thread: decode here.
-                _ => out.push((id, Plan::decode(id, bytes))),
-            }
-        }
-
-        pub fn poll(&mut self, out: &mut Vec<(TileId, Option<Plan>)>) {
-            if let Some(done) = &self.done {
-                while let Ok(r) = done.try_recv() {
-                    self.busy = self.busy.saturating_sub(1);
-                    out.push(r);
-                }
-            }
-        }
-    }
-
-    /// The browser has one thread: one tile per frame.
-    #[cfg(not(feature = "native"))]
-    #[derive(Default)]
-    pub struct Decoder {
-        decoded: bool,
-    }
-
-    #[cfg(not(feature = "native"))]
-    impl Decoder {
-        pub fn idle(&self) -> bool {
-            !self.decoded
-        }
-
-        pub fn submit(&mut self, id: TileId, bytes: &[u8], out: &mut Vec<(TileId, Option<Plan>)>) {
-            self.decoded = true;
-            out.push((id, Plan::decode(id, bytes)));
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        pub fn upgrade(&mut self, tile: &mut super::Tile, bytes: &[u8], out: &mut Vec<(TileId, Option<Plan>)>) {
-            self.decoded = true;
-            if let Some(plan) = tile.upgrade(bytes) {
-                out.push((tile.id, Some(plan)));
-            }
-        }
-
-        pub fn poll(&mut self, _out: &mut Vec<(TileId, Option<Plan>)>) {
-            self.decoded = false;
-        }
     }
 }
 
@@ -507,6 +227,69 @@ impl RealBuildings {
         p.borrow_mut().retarget(r.target());
         p
     }
+
+    /// Meshes what comes within reach of `car` and drops what leaves it.
+    fn mesh_nearby(&mut self, p: &mut BuildingsPainter, detail: SceneryDetail, mapped: bool, _quality: Quality, car: [f64; 2]) {
+        // The 3D map's buildings are other meshes than Satellite's.
+        if self.mapped != mapped {
+            self.mapped = mapped;
+            for slot in self.residency.clear() {
+                p.remove_chunk(slot.tile, slot.chunk);
+            }
+        }
+
+        // Chunks within the radius, nearest first.
+        let radius = detail.radius();
+        let chunk_distance = |tiles: &[Tile], slot: &Slot| -> Option<f64> {
+            let t = tiles.iter().find(|t| t.id == slot.tile)?;
+            let Data::Planned(plan) = &t.data else { return None };
+            Some(to_box(t.to_local?.apply(car), plan.chunk_bounds[slot.chunk]))
+        };
+        let mut want: Vec<Slot> = Vec::new();
+        for t in &self.tiles {
+            #[cfg(target_arch = "wasm32")]
+            if !t.ready(_quality) { continue; }
+            // Nothing is drawn before the walls were tested once.
+            let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.fit.settled()) else { continue };
+            let at = to_local.apply(car);
+            for chunk in 0..CHUNKS * CHUNKS {
+                let distance = to_box(at, plan.chunk_bounds[chunk]);
+                if distance <= radius && !plan.chunks[chunk].is_empty() {
+                    want.push(Slot { tile: t.id, chunk, distance, fine: !mapped || distance <= FINE });
+                }
+            }
+        }
+        want.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let tiles = &self.tiles;
+        let (earcut, mesh) = (&mut self.earcut, &mut self.mesh);
+        let mut uploads = Vec::new();
+        let mut drops = Vec::new();
+        let changed = self.residency.step(
+            &want,
+            |s| chunk_distance(tiles, s),
+            radius + HYSTERESIS,
+            (total_vertices(detail), if mapped { MAP_FRAME_VERTICES } else { FRAME_VERTICES }),
+            |slot, cap| {
+                let Some(Data::Planned(plan)) = tiles.iter().find(|t| t.id == slot.tile).map(|t| &t.data) else { return 0 };
+                if mapped {
+                    map::mesh_chunk(plan, slot.chunk, cap, slot.fine, earcut, mesh);
+                } else {
+                    mesh_chunk(plan, slot.chunk, cap, earcut, mesh);
+                }
+                uploads.push((slot, std::mem::take(mesh)));
+                uploads.last().map_or(0, |u| u.1.vertices.len())
+            },
+            |slot| drops.push(slot),
+        );
+        for slot in drops {
+            p.remove_chunk(slot.tile, slot.chunk);
+        }
+        for (slot, m) in &uploads {
+            p.add_chunk(slot.tile, slot.chunk, m);
+        }
+        // More to mesh, unless the budget is spent.
+        self.busy |= changed && want.iter().any(|w| !self.residency.holds(w));
+    }
 }
 
 /// Distance from `p` to a box (0 inside).
@@ -612,8 +395,8 @@ impl SceneLayer for RealBuildings {
         // before it is drawn.
         let road = if r.display_mode.uses_map() && !f.live_edge { course(&f.log.route, f.time) } else { vec![] };
         let along = |radius: f64, more: f64| {
-            let mut all = tile::around(lat, lon, radius + more, ZOOM, MAX_TILES);
-            for id in road.iter().flat_map(|p| tile::around(p.0, p.1, Theme::Base.beside() + more, ZOOM, MAX_TILES)) {
+            let mut all = grid::around(lat, lon, radius + more, ZOOM, MAX_TILES);
+            for id in road.iter().flat_map(|p| grid::around(p.0, p.1, Theme::Base.beside() + more, ZOOM, MAX_TILES)) {
                 if !all.contains(&id) { all.push(id); }
             }
             all
@@ -756,7 +539,7 @@ impl SceneLayer for RealBuildings {
         // registers. Keep the cached network on a short seek. Distant
         // tiles and sharper aerial imagery can finish independently.
         if signature.preparing {
-            let nearby = tile::around(lat, lon, 75., ZOOM, MAX_TILES);
+            let nearby = grid::around(lat, lon, 75., ZOOM, MAX_TILES);
             let waiting = self.tiles.iter().filter(|t| nearby.contains(&t.id)).any(|t| {
                 #[cfg(target_arch = "wasm32")]
                 if !t.ready(f.quality) { return true; }
@@ -881,66 +664,7 @@ impl SceneLayer for RealBuildings {
         }
         r.built.enclose(tubes);
 
-        // The 3D map's buildings are other meshes than Satellite's.
-        let mapped = r.display_mode.uses_map();
-        if self.mapped != mapped {
-            self.mapped = mapped;
-            for slot in self.residency.clear() {
-                p.remove_chunk(slot.tile, slot.chunk);
-            }
-        }
-
-        // Chunks within the radius, nearest first.
-        let radius = detail.radius();
-        let chunk_distance = |tiles: &[Tile], slot: &Slot| -> Option<f64> {
-            let t = tiles.iter().find(|t| t.id == slot.tile)?;
-            let Data::Planned(plan) = &t.data else { return None };
-            Some(to_box(t.to_local?.apply(car), plan.chunk_bounds[slot.chunk]))
-        };
-        let mut want: Vec<Slot> = Vec::new();
-        for t in &self.tiles {
-            #[cfg(target_arch = "wasm32")]
-            if !t.ready(f.quality) { continue; }
-            // Nothing is drawn before the walls were tested once.
-            let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.fit.settled()) else { continue };
-            let at = to_local.apply(car);
-            for chunk in 0..CHUNKS * CHUNKS {
-                let distance = to_box(at, plan.chunk_bounds[chunk]);
-                if distance <= radius && !plan.chunks[chunk].is_empty() {
-                    want.push(Slot { tile: t.id, chunk, distance, fine: !mapped || distance <= FINE });
-                }
-            }
-        }
-        want.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-        let tiles = &self.tiles;
-        let (earcut, mesh) = (&mut self.earcut, &mut self.mesh);
-        let mut uploads = Vec::new();
-        let mut drops = Vec::new();
-        let changed = self.residency.step(
-            &want,
-            |s| chunk_distance(tiles, s),
-            radius + HYSTERESIS,
-            (total_vertices(detail), if mapped { MAP_FRAME_VERTICES } else { FRAME_VERTICES }),
-            |slot, cap| {
-                let Some(Data::Planned(plan)) = tiles.iter().find(|t| t.id == slot.tile).map(|t| &t.data) else { return 0 };
-                if mapped {
-                    map::mesh_chunk(plan, slot.chunk, cap, slot.fine, earcut, mesh);
-                } else {
-                    mesh_chunk(plan, slot.chunk, cap, earcut, mesh);
-                }
-                uploads.push((slot, std::mem::take(mesh)));
-                uploads.last().map_or(0, |u| u.1.vertices.len())
-            },
-            |slot| drops.push(slot),
-        );
-        for slot in drops {
-            p.remove_chunk(slot.tile, slot.chunk);
-        }
-        for (slot, m) in &uploads {
-            p.add_chunk(slot.tile, slot.chunk, m);
-        }
-        // More to mesh, unless the budget is spent.
-        self.busy |= changed && want.iter().any(|w| !self.residency.holds(w));
+        self.mesh_nearby(&mut p, detail, mapped, f.quality, car);
         p.visible = drawn;
         let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);
         r.enclosed = self.overpasses.enclosed * fade;
@@ -956,161 +680,4 @@ impl SceneLayer for RealBuildings {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn slot(chunk: usize, distance: f64) -> Slot {
-        Slot { tile: TileId { z: 14, x: 1, y: 1 }, chunk, distance, fine: false }
-    }
-
-    #[test]
-    fn late_buildings_replace_the_plain_ones_only_while_loading_or_at_a_cut() {
-        let mut tile = Detail::Awaited(None);
-        assert!(tile.welcome(500., 900., false) && tile.welcome(1400., 900., false));
-        assert_eq!(tile, Detail::Awaited(Some(500.)));
-        // Drawn without them from here on, and still welcome for a while.
-        assert!(tile.welcome(1401., 900., false));
-        assert_eq!(tile, Detail::Late(1401.));
-        assert!(tile.welcome(1401. + LOADING_MS, 900., false));
-        // Driving on, nothing changes in view. A pause or a seek hides it.
-        assert!(!tile.welcome(1402. + LOADING_MS, 900., false));
-        assert!(tile.welcome(1e6, 900., true) && !tile.welcome(1e6, 900., false));
-        assert!(!Detail::Settled.welcome(0., 900., true));
-    }
-
-    #[test]
-    fn residency_meshes_nearest_first_within_frame_and_total_budgets() {
-        let mut res = Residency::default();
-        let mut at: Vec<f64> = (0..8).map(|i| 10.0 + 50.0 * i as f64).collect();
-        let wanted = |at: &[f64]| {
-            let mut w: Vec<Slot> = at.iter().enumerate().map(|(i, &d)| slot(i, d)).collect();
-            w.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-            w
-        };
-        let (total, frame) = (100_000, 48 * 1024);
-        let mut built = Vec::new();
-        let step = |res: &mut Residency, at: &[f64], built: &mut Vec<usize>| {
-            let mut dropped = Vec::new();
-            let wanted: Vec<Slot> = wanted(at).into_iter().filter(|s| s.distance <= 400.0).collect();
-            res.step(&wanted, |s| Some(at[s.chunk]), 500.0, (total, frame), |s, cap| {
-                built.push(s.chunk);
-                cap.min(30_000)
-            }, |s| dropped.push(s.chunk));
-            assert!(res.vertices() <= total);
-            dropped
-        };
-        // Two chunks fill the frame budget, nearest first.
-        step(&mut res, &at, &mut built);
-        assert_eq!(built, [0, 1]);
-        // Then up to the total; a full store stops instead of thrashing.
-        for _ in 0..4 {
-            step(&mut res, &at, &mut built);
-        }
-        assert!(res.vertices() > 90_000 && built.len() < 8);
-        // Driving on: the far chunks come near, the near ones fall behind.
-        at.reverse();
-        let before = built.len();
-        let dropped = step(&mut res, &at, &mut built);
-        assert_eq!(built[before], 7);
-        assert!(dropped.contains(&0));
-        // Past the keep distance everything goes.
-        let gone = step(&mut res, &[900.0; 8], &mut built);
-        assert!(res.is_empty() && !gone.is_empty());
-    }
-
-    #[test]
-    fn a_nearer_chunk_is_meshed_again_with_its_details_once() {
-        let mut res = Residency::default();
-        let mut made = Vec::new();
-        for (distance, fine) in [(200., false), (100., true), (100., true), (200., false)] {
-            let wanted = [Slot { fine, ..slot(0, distance) }];
-            res.step(&wanted, |_| Some(distance), 500., (100_000, 48 * 1024), |s, _| {
-                made.push(s.fine);
-                if s.fine { 9_000 } else { 4_000 }
-            }, |_| {});
-        }
-        assert_eq!((made, res.len(), res.vertices()), (vec![false, true], 1, 9_000));
-    }
-
-    #[test]
-    fn residency_skips_held_chunks_and_bounds_empty_ones() {
-        let mut res = Residency::default();
-        let wanted: Vec<Slot> = (0..64).map(|i| slot(i, i as f64)).collect();
-        let mut calls = 0;
-        res.step(&wanted, |s| Some(s.distance), 1e9, (1 << 20, 48 * 1024), |_, _| {
-            calls += 1;
-            0
-        }, |_| {});
-        // Empty chunks still count, so one frame tries a bounded number.
-        assert_eq!(calls, FRAME_CHUNKS);
-        res.step(&wanted, |s| Some(s.distance), 1e9, (1 << 20, 48 * 1024), |s, _| {
-            assert!(s.chunk >= FRAME_CHUNKS);
-            0
-        }, |_| {});
-        assert_eq!(res.len(), 2 * FRAME_CHUNKS);
-    }
-
-    /// Load and meshing time of dense cities. `FSDVIZ_TILES` holds Overture
-    /// building tiles as `14-x-y.pbf`, `ofm/` the OpenFreeMap ones for roads.
-    #[test]
-    #[ignore = "needs FSDVIZ_TILES"]
-    fn city_centres_fit_the_vertex_budget() {
-        let dir = std::path::PathBuf::from(std::env::var("FSDVIZ_TILES").unwrap());
-        for entry in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()) {
-            let name = entry.file_stem().unwrap().to_str().unwrap().to_owned();
-            let at: Vec<u32> = name.split('-').map(|n| n.parse().unwrap()).collect();
-            let id = TileId { z: 14, x: at[1], y: at[2] };
-            let bytes = std::fs::read(&entry).unwrap();
-            let mut plan = Plan::new(id, &crate::scenery::mvt::overture::buildings(&bytes).unwrap());
-            plan.roads = Plan::decode(id, &std::fs::read(dir.join("ofm").join(format!("{name}.pbf"))).unwrap()).unwrap().roads;
-            let mut ec = earcut::Earcut::new();
-            for mapped in [false, true] {
-                let mut mesh = ChunkMesh::default();
-                let [chunks, far] = [true, false].map(|fine| (0..CHUNKS * CHUNKS).map(|c| {
-                    // The best of ten: other work disturbs the clock.
-                    let time = (0..10).map(|_| {
-                        let start = std::time::Instant::now();
-                        if mapped { map::mesh_chunk(&plan, c, CHUNK_VERTICES, fine, &mut ec, &mut mesh); } else { mesh_chunk(&plan, c, CHUNK_VERTICES, &mut ec, &mut mesh); }
-                        start.elapsed().as_secs_f64() * 1e3
-                    }).fold(f64::MAX, f64::min);
-                    (mesh.vertices.len(), time)
-                }).collect::<Vec<_>>());
-                let slowest = chunks.iter().map(|c| c.1).fold(0., f64::max);
-                println!("{name} mapped {mapped}: {} parts, {} vertices, chunk ≤ {} vertices, ≤ {slowest:.2} ms, far ≤ {:.2} ms",
-                    plan.parts.len(), chunks.iter().map(|c| c.0).sum::<usize>(), chunks.iter().map(|c| c.0).max().unwrap(), far.iter().map(|c| c.1).fold(0., f64::max));
-                for detail in [SceneryDetail::Full, SceneryDetail::Near] {
-                    let (total, radius) = (total_vertices(detail), detail.radius());
-                    // (vertices wanted, resident, nearest chunk short of room, worst frame)
-                    let mut worst = (0, 0, f64::MAX, 0f64);
-                    for spot in 0..49 {
-                        let car = [(spot % 7 - 3) as f64 * 75., (spot / 7 - 3) as f64 * 75.];
-                        let mut wanted: Vec<Slot> = (0..CHUNKS * CHUNKS).filter(|&c| !plan.chunks[c].is_empty())
-                            .map(|chunk| Slot { tile: id, chunk, distance: to_box(car, plan.chunk_bounds[chunk]), fine: true })
-                            .map(|s| Slot { fine: !mapped || s.distance <= FINE, ..s })
-                            .filter(|s| s.distance <= radius).collect();
-                        wanted.sort_by(|a, b| a.distance.total_cmp(&b.distance));
-                        let mut res = Residency::default();
-                        loop {
-                            let (mut frame, mut short) = (0., f64::MAX);
-                            let changed = res.step(&wanted, |s| Some(to_box(car, plan.chunk_bounds[s.chunk])), radius + HYSTERESIS, (total, if mapped { MAP_FRAME_VERTICES } else { FRAME_VERTICES }), |s, cap| {
-                                let (vertices, time) = if s.fine { chunks[s.chunk] } else { far[s.chunk] };
-                                frame += time;
-                                if vertices > cap { short = short.min(s.distance); }
-                                vertices.min(cap)
-                            }, |_| {});
-                            worst.2 = worst.2.min(short);
-                            worst.3 = worst.3.max(frame);
-                            if !changed { break; }
-                        }
-                        if let Some(s) = wanted.iter().find(|s| !res.holds(s)) { worst.2 = worst.2.min(s.distance); }
-                        worst.0 = worst.0.max(wanted.iter().map(|s| if s.fine { chunks[s.chunk].0 } else { far[s.chunk].0 }).sum());
-                        worst.1 = worst.1.max(res.vertices());
-                    }
-                    println!("  {detail:?} {radius} m: wanted {} resident {} of {total}, short from {:.0} m, frame ≤ {:.2} ms", worst.0, worst.1, worst.2.min(9999.), worst.3);
-                    // Whatever is dropped is already faint in the haze.
-                    assert!(worst.2 > 150., "{name} {detail:?}: buildings missing from {:.0} m", worst.2);
-                }
-            }
-        }
-    }
-}
+mod tests;

@@ -49,7 +49,7 @@ struct BuildingOut {
 const HIDDEN: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
 
 // How far east and north the part stands off the map, metres, how much of
-// it shows, and how high its ground lies (`Raised::texels` in hillside.rs).
+// it shows, and how high its ground lies (`Raised::texels` in hillside/raised.rs).
 fn stand(packed_id: u32) -> vec4f {
     let id = packed_id & 0xfffffu;
     let width = textureDimensions(parts).x;
@@ -59,7 +59,7 @@ fn stand(packed_id: u32) -> vec4f {
 }
 
 // How high the slope of our road takes the part, the same for all of it
-// (`feet` in hillside.rs).
+// (`feet` in hillside/raised.rs).
 fn slope(packed_id: u32) -> f32 {
     let id = packed_id & 0xfffffu;
     let size = textureDimensions(parts);

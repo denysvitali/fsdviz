@@ -19,4 +19,4 @@ pub use map::{MapEdge, MapMatch, MapRoad};
 pub use model::*;
 
 #[cfg(test)]
-mod parity;
+pub(crate) mod parity;

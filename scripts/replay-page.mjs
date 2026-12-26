@@ -1,6 +1,6 @@
 // replay-page: opens the site in headless SwiftShader Chromium with
-// a recording loaded and its view set up. Shared by replay-frames.mjs and
-// replay-video.mjs, whose flags it parses.
+// a recording loaded and its view set up. Shared by the replay-*, capture and
+// benchmark scripts. Parses the flags of the first.
 import { execFileSync } from "node:child_process";
 import pwCore from "playwright-core/lib/coreBundle";
 import { chromium } from "playwright";
@@ -8,8 +8,11 @@ import { chromium } from "playwright";
 /** The view flags both scripts take. */
 export const VIEW_FLAGS = "[--auto] [--google] [--phone] [--scale=N] [--full] [--hybrid|--satellite|--signals-only] [--imagery=N] [--light=Day] [--view=Car] [--zoom=N] [--layers=A,B]";
 
+/** Reads the values of `--name=value` flags. */
+export const flags = (args) => (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
+
 export function options(args) {
-  const flag = (n) => args.find((a) => a.startsWith(`--${n}=`))?.slice(n.length + 3);
+  const flag = flags(args);
   const modes = [["--hybrid", "Hybrid"], ["--satellite", "Satellite"], ["--signals-only", "Signals only"]]
     .filter(([name]) => args.includes(name));
   if (modes.length > 1) throw Error("Choose one display mode");
@@ -33,7 +36,19 @@ export function options(args) {
   };
 }
 
-export async function launch(auto) {
+/** SwiftShader with WebGPU, or WebGL2 as well with `auto`. */
+export const launch = (auto) => launchWith([
+  ...(auto ? [] : ["--disable-webgl"]),
+  "--enable-unsafe-swiftshader",
+  "--use-angle=swiftshader",
+  "--enable-unsafe-webgpu",
+  "--use-vulkan=swiftshader",
+  "--enable-features=Vulkan",
+  "--use-webgpu-adapter=swiftshader",
+]);
+
+/** Headless Chromium with `args` and the libraries it needs. */
+export async function launchWith(args) {
   const exe = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
   const env = { ...process.env };
   if (process.platform === "linux") {
@@ -44,19 +59,7 @@ export async function launch(auto) {
       .pop();
     if (ld) env.LD_LIBRARY_PATH = [ld, env.LD_LIBRARY_PATH].filter(Boolean).join(":");
   }
-  return chromium.launch({
-    executablePath: exe,
-    env,
-    args: [
-      ...(auto ? [] : ["--disable-webgl"]),
-      "--enable-unsafe-swiftshader",
-      "--use-angle=swiftshader",
-      "--enable-unsafe-webgpu",
-      "--use-vulkan=swiftshader",
-      "--enable-features=Vulkan",
-      "--use-webgpu-adapter=swiftshader",
-    ],
-  });
+  return chromium.launch({ executablePath: exe, env, args });
 }
 
 // A failed download can leave perfectly playable traffic made of boxes.
@@ -189,20 +192,23 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
   }
 }
 
+/** Ticks checkboxes of the open Layers panel by label. "-Label" unticks one. */
+export async function setLayers(page, labels) {
+  for (const label of labels) {
+    const input = page.getByLabel(label.replace(/^-/, ""), { exact: true });
+    await input.evaluate((el) => {
+      const group = el.closest("details");
+      if (group) group.open = true;
+    });
+    await input.setChecked(!label.startsWith("-"));
+  }
+}
+
 async function applyView(page, scene, o) {
   const panel = page.getByRole("button", { name: /Layers/ });
   if (o.mode || o.light || o.full || o.layers.length) {
     await panel.click();
-    const setLayer = async (name, checked) => {
-      const input = page.getByLabel(name, { exact: true });
-      await input.evaluate((el) => {
-        const group = el.closest("details");
-        if (group) group.open = true;
-      });
-      await input.setChecked(checked);
-    };
-    if (o.full) await setLayer("Fast rendering", false);
-    for (const l of o.layers) await setLayer(l.replace(/^-/, ""), !l.startsWith("-"));
+    await setLayers(page, [...(o.full ? ["-Fast rendering"] : []), ...o.layers]);
     if (o.light) {
       const button = page.getByRole("group", { name: "Light", exact: true }).getByRole("button", { name: o.light, exact: true });
       await button.click();

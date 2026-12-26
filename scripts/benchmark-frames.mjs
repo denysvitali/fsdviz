@@ -19,47 +19,40 @@
 // --json prints one JSON object, stages included, for benchmark-compare.mjs.
 // --profile adds the costliest functions, by name
 // in a build without wasm-opt (docs/performance.md).
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
-import pwCore from "playwright-core/lib/coreBundle";
-import { chromium } from "playwright";
-import { watchModels, zoom } from "./replay-page.mjs";
+import { flags, launchWith, setLayers, watchModels, zoom } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
+const flag = flags(args);
 const limit = (name) => {
-  const text = args.find((a) => a.startsWith(`--${name}=`))?.split("=")[1];
+  const text = flag(name);
   if (text != null && !(Number(text) > 0)) throw Error(`--${name} needs a positive number`);
   return text == null ? Infinity : Number(text);
 };
 const [maxP95, max, maxMB] = [limit("max-p95"), limit("max"), limit("max-mb")];
 const minFps = args.some((a) => a.startsWith("--min-fps")) ? limit("min-fps") : 0;
-const extra = args.find((a) => a.startsWith("--layers="))?.slice(9).split(",") ?? [];
+const extra = flag("layers")?.split(",") ?? [];
 const realtime = args.includes("--realtime");
 const threadTime = args.includes("--thread-time");
 const stages = args.includes("--stages");
-const idleSeconds = Number(args.find((a) => a.startsWith("--idle="))?.slice(7) ?? (args.includes("--idle") ? 5 : 0));
+const idleSeconds = Number(flag("idle") ?? (args.includes("--idle") ? 5 : 0));
 if (!Number.isInteger(idleSeconds) || idleSeconds < 0 || idleSeconds > 120) throw Error("Use --idle=0..120");
 const json = args.includes("--json");
-const steps = Number(args.find((a) => a.startsWith("--zoom="))?.slice(7) ?? 0);
+const steps = Number(flag("zoom") ?? 0);
 if (!Number.isInteger(steps)) throw Error("--zoom needs a whole number of wheel steps");
-const tiles = args.find((a) => a.startsWith("--tiles="))?.slice(8);
+const tiles = flag("tiles");
 if (threadTime && realtime) throw Error("--thread-time requires virtual playback");
-const hz = Number(args.find((a) => a.startsWith("--hz="))?.slice(5) ?? 60);
-if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && args.some((a) => a.startsWith("--hz="))))
+const hz = Number(flag("hz") ?? 60);
+if (!Number.isInteger(hz) || hz < 1 || hz > 240 || (realtime && flag("hz") != null))
   throw Error("Use --realtime or --hz=1..240");
 const [url, recording, start = 30, seconds = 12] = args.filter((a) => !a.startsWith("--")).map((a, i) => (i < 2 ? a : Number(a)));
 if (!url || !recording || !(start >= 0) || !(seconds > 0 && seconds <= 120))
   throw Error("Expected http://localhost:4173/ recording.fsdv2 [--hybrid] [--fast] [--layers=Label,…] [--realtime|--hz=N] [--thread-time] [--load-memory] [--idle=N] [--zoom=N] [--wooded] [--tiles=DIR] [--stages] [--profile] [--json] [--max-p95=MS] [--max=MS] [--min-fps=N] [--max-mb=N] [start] [seconds up to 120]");
-const executablePath = pwCore.registry.registry.findExecutable("chromium-headless-shell").executablePath();
-const env = { ...process.env };
-if (process.platform === "linux") {
-  const libs = new URL("./browser-libs.sh", import.meta.url).pathname;
-  env.LD_LIBRARY_PATH = execFileSync("bash", [libs, executablePath], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" }).trim().split("\n").pop();
-}
 // CPU and resident memory of the page ("renderer", with its workers) and of
 // the GPU process, by default twice a second until the returned function is called.
 const sampleUsage = async (browser, intervalMs = 500) => {
@@ -198,9 +191,9 @@ async function plantWood(page) {
   });
 }
 
-const browser = await chromium.launch({ executablePath, env, args: [
+const browser = await launchWith([
   "--disable-webgpu", "--enable-unsafe-swiftshader", ...(realtime ? [] : ["--use-angle=swiftshader"]),
-] });
+]);
 try {
   // Keep the same portrait viewport in both modes.
   const viewport = { width: 360, height: 560 };
@@ -332,11 +325,7 @@ try {
   }
   const layers = page.getByRole("button", { name: /Layers/ });
   await layers.click();
-  for (const [name, on] of [["Fast rendering", args.includes("--fast")], ...extra.map((l) => [l.replace(/^-/, ""), !l.startsWith("-")])]) {
-    const box = page.getByLabel(name, { exact: true });
-    await box.evaluate((el) => { const group = el.closest("details"); if (group) group.open = true; });
-    await box.setChecked(on);
-  }
+  await setLayers(page, [args.includes("--fast") ? "Fast rendering" : "-Fast rendering", ...extra]);
   if (args.includes("--hybrid"))
     await page.getByRole("group", { name: "Display mode" }).getByRole("button", { name: "Hybrid", exact: true }).click();
   await layers.click();

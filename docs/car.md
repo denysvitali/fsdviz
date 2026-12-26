@@ -33,6 +33,6 @@ Change these together with the controller. Cars run any release of their contrac
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.
 - The dashboard's CSP blocks inline `style` attributes. Use Leptos `style:property=` or a class.
 - `fsd-apviz` still reads the five traffic models on stdin, but draws its own. Send them empty (length 0) to save the time.
-- `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs) and [the tile and background records](scenery.md#native-protocol).
+- `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs), [`native/input.rs`](../viewer/src/ui/native/input.rs) and [the tile and background records](scenery.md#native-protocol).
 
 [Viewer](viewer.md)

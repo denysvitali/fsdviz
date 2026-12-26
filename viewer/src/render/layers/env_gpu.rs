@@ -5,9 +5,9 @@
 //! textures and the anchor that places world-fixed content in the scene.
 #[cfg(target_arch = "wasm32")]
 use crate::render::gpu::copy_image;
-use crate::render::gpu::{filled_buffer, DEPTH};
+use crate::render::gpu::{depth_test, filled_buffer, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, DEPTH, SAMPLER, TEXTURE, UNIFORM};
 use crate::render::model::Resources;
-use crate::render::renderer::{Renderer, Target, SHADOW_FORMAT};
+use crate::render::renderer::{shadow_depth, Renderer, Target};
 use crate::render::texture::{self, MipGen};
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -93,24 +93,11 @@ impl Kit {
     pub fn layout(&self, label: &str, entries: &[(u32, Binding)]) -> wgpu::BindGroupLayout {
         let entries: Vec<_> = entries
             .iter()
-            .map(|&(binding, kind)| wgpu::BindGroupLayoutEntry {
-                binding,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: match kind {
-                    Binding::Uniform => wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    Binding::Texture => wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    Binding::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                },
-                count: None,
-            })
+            .map(|&(binding, kind)| layout_entry(binding, wgpu::ShaderStages::VERTEX_FRAGMENT, match kind {
+                Binding::Uniform => UNIFORM,
+                Binding::Texture => TEXTURE,
+                Binding::Sampler => SAMPLER,
+            }))
             .collect();
         self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries: &entries })
     }
@@ -137,77 +124,22 @@ impl Kit {
 
     fn scene_pipeline(&self, d: &Pipe, extra: Option<&wgpu::BindGroupLayout>, topology: wgpu::PrimitiveTopology) -> wgpu::RenderPipeline {
         let groups = [Some(&self.res.frame_layout), Some(d.layout), extra];
-        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(d.label),
-            bind_group_layouts: &groups[..if extra.is_some() { 3 } else { 2 }],
-            immediate_size: 0,
-        });
-        crate::render::gpu::render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
-            label: Some(d.label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: d.module.module(self.target),
-                entry_point: Some(d.vs),
-                compilation_options: Default::default(),
-                buffers: d.buffers,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: d.module.module(self.target),
-                entry_point: Some(d.fs),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: self.target.format,
-                    blend: d.blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
+        let layout = pipeline_layout(&self.device, d.label, &groups[..if extra.is_some() { 3 } else { 2 }]);
+        let targets = [Some(wgpu::ColorTargetState { format: self.target.format, blend: d.blend, write_mask: wgpu::ColorWrites::ALL })];
+        render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
             primitive: wgpu::PrimitiveState { topology, cull_mode: d.cull, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(d.depth_write),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+            depth_stencil: Some(depth_test(DEPTH, d.depth_write)),
             multisample: wgpu::MultisampleState { count: self.target.samples, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
+            ..triangles(d.label, Some(&layout), d.module.module(self.target), [d.vs, d.fs], d.buffers, &targets)
         })
     }
 
     /// The sun's depth pass: group 0 the frame uniform alone, group 1 `layout`.
     pub fn shadow_pipeline(&self, d: &Pipe) -> wgpu::RenderPipeline {
-        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some(d.label),
-            bind_group_layouts: &[Some(&self.res.uniform_layout), Some(d.layout)],
-            immediate_size: 0,
-        });
-        crate::render::gpu::render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
-            label: Some(d.label),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: d.module.module(self.target),
-                entry_point: Some(d.vs),
-                compilation_options: Default::default(),
-                buffers: d.buffers,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: d.module.module(self.target),
-                entry_point: Some(d.fs),
-                compilation_options: Default::default(),
-                targets: &[],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: SHADOW_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
-            }),
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+        let layout = pipeline_layout(&self.device, d.label, &[Some(&self.res.uniform_layout), Some(d.layout)]);
+        render_pipeline(&self.device, &wgpu::RenderPipelineDescriptor {
+            depth_stencil: Some(shadow_depth()),
+            ..triangles(d.label, Some(&layout), d.module.module(self.target), [d.vs, d.fs], d.buffers, &[])
         })
     }
 
@@ -231,14 +163,10 @@ impl Kit {
     pub fn sampler(&self, repeat_v: bool) -> wgpu::Sampler {
         let v = if repeat_v { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
         self.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("env"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: v,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 1,
-            ..Default::default()
+            ..linear("env")
         })
     }
 
@@ -252,16 +180,11 @@ impl Kit {
     #[cfg(target_arch = "wasm32")]
     pub fn canvas_texture(&self, canvas: &web_sys::HtmlCanvasElement, srgb: bool, mips: bool) -> wgpu::Texture {
         let size = wgpu::Extent3d { width: canvas.width().max(1), height: canvas.height().max(1), depth_or_array_layers: 1 };
+        let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("canvas"),
-            size,
             mip_level_count: if mips { size.max_mips(wgpu::TextureDimension::D2) } else { 1 },
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+            ..texture_2d("canvas", [size.width, size.height], format, usage)
         });
         // Refused only on a lost device: the player rebuilds the scene.
         let _ = copy_image(&self.queue, wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone()), &texture);
@@ -279,22 +202,11 @@ impl Kit {
     /// With no data, let wgpu zero the field on first use. Allow an
     /// attachment clear so a partial first write costs no full-size upload.
     pub fn field_texture(&self, width: u32, height: u32, format: wgpu::TextureFormat, bytes: Option<&[u8]>) -> wgpu::Texture {
-        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         if bytes.is_none() {
             usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("mask"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let texture = self.device.create_texture(&texture_2d("mask", [width, height], format, usage));
         if let Some(bytes) = bytes {
             self.write_mask(&texture, bytes);
         }

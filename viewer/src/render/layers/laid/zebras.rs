@@ -3,7 +3,7 @@
 //! both. Where the car saw one, that is its exact place.
 use super::kerb::{cell, Widths};
 use super::streets::Mapped;
-use super::{all_poses, to_plane, to_scene, Band, Place, Span, Track, BAND};
+use super::{all_poses, to_plane, Band, Place, Span, Track, BAND};
 use crate::analysis::crossings::{Stripe, Zebra};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample};
 use crate::analysis::route::Pose;
@@ -142,8 +142,8 @@ impl Band {
             own.max(paved.min(own + WIDER))
         };
         let (left, right) = (reach(0, zebra.half - beside), reach(1, zebra.half + beside));
-        let [x, z] = to_scene(&self.origin, zebra.at);
-        let ahead = to_scene(&self.origin, [zebra.at[0] + zebra.along[0], zebra.at[1] + zebra.along[1]]);
+        let [x, z] = self.origin.to_scene(zebra.at);
+        let ahead = self.origin.to_scene([zebra.at[0] + zebra.along[0], zebra.at[1] + zebra.along[1]]);
         // To the right of the way we went.
         let (c, s) = (z - ahead[1], ahead[0] - x);
         let count = (left + right - 0.5).max(2.) as i32;
@@ -167,7 +167,7 @@ mod tests {
     fn laid(log: &Log, time: f64, zebras: &[Zebra]) -> (Laid, PoseSample) {
         let pose = at(log, time);
         let place = |pose: &PoseSample| zebras.iter().map(|z| {
-            let [a, b] = [0., 1.].map(|k| to_scene(pose, [z.at[0] + k * z.along[0], z.at[1] + k * z.along[1]]));
+            let [a, b] = [0., 1.].map(|k| pose.to_scene([z.at[0] + k * z.along[0], z.at[1] + k * z.along[1]]));
             Zebra { at: a, along: [b[0] - a[0], b[1] - a[1]], half: z.half }
         }).collect();
         let mut laid = Laid::default();
@@ -254,7 +254,7 @@ mod tests {
             let own = Segment { a, b, half, ends: [false; 2], structure: false, class: Class::Residential };
             let streets = |_: &PoseSample| Some(Mapped { roads: vec![own], ..Default::default() });
             let zebras = |pose: &PoseSample| {
-                let [at, on] = [84.4, 83.4].map(|m| to_scene(pose, [m, 0.]));
+                let [at, on] = [84.4, 83.4].map(|m| pose.to_scene([m, 0.]));
                 vec![Zebra { at, along: [on[0] - at[0], on[1] - at[1]], half: half.into() }]
             };
             let map = Map { version, zebras: &zebras, streets: &streets, ..Map::NONE };

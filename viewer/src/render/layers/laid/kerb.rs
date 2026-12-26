@@ -2,7 +2,7 @@
 //! an area, so that the kerb runs along the street by construction. The
 //! lanes, lines and rows of vehicles beside the path widen it. Side streets
 //! are the map's.
-use super::{all_poses, texel, to_plane, to_scene, Laid, Place, Span, Track, BAND, DRIVEN_HALF_WIDTH};
+use super::{all_poses, texel, to_plane, Laid, Place, Span, Track, BAND, DRIVEN_HALF_WIDTH};
 use crate::analysis::lane_fit::Curve;
 use crate::analysis::lane_history::Fitted;
 use crate::analysis::manoeuvre::manoeuvring;
@@ -158,8 +158,8 @@ impl super::Band {
             let long = along[0].hypot(along[1]).max(1e-9);
             let out = [along[1] / long, -along[0] / long].map(|v| if right { v } else { -v });
             let foot = [p[0] - out[0] * off, p[1] - out[1] * off];
-            let step = to_scene(&self.origin, [foot[0] + out[0], foot[1] + out[1]]);
-            let from = to_scene(&self.origin, foot);
+            let step = self.origin.to_scene([foot[0] + out[0], foot[1] + out[1]]);
+            let from = self.origin.to_scene(foot);
             let out = [step[0] - from[0], step[1] - from[1]];
             // A line across the path belongs to another street.
             if (n.dir[0] * out[0] + n.dir[1] * out[1]).abs() > 0.4 { continue; }

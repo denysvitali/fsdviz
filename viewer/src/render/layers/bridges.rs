@@ -19,6 +19,7 @@ use super::barriers::{Soffit, Tube};
 use super::buildings_fit::Affine2;
 use super::buildings_mesh::{tile_bounds, Plan, TileFrame};
 use crate::analysis::geo::GeoFrame;
+use crate::analysis::geometry::{self, length};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample, Poses};
 use crate::analysis::route::{local_position, Pose};
 use crate::log::Log;
@@ -266,8 +267,7 @@ impl Works {
 
 /// Distance from `p` to the segment and the nearest point on it.
 fn nearest(p: Vec2, a: Vec2, b: Vec2) -> (f32, Vec2) {
-    let ab = b - a;
-    let q = a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.);
+    let q = geometry::foot(p, a, b);
     (p.distance(q), q)
 }
 
@@ -284,10 +284,6 @@ fn foot(p: Vec2, line: &[Vec2]) -> Option<(f32, Vec2, Vec2, f32)> {
         along += w[0].distance(w[1]);
     }
     best
-}
-
-fn length(line: &[Vec2]) -> f32 {
-    line.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
 fn bounds(line: &[Vec2]) -> [Vec2; 2] {

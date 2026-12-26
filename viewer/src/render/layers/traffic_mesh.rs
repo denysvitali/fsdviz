@@ -6,6 +6,8 @@
 use crate::log::model::Track;
 use crate::render::glb::Part;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+use crate::render::gpu::texture_2d;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 use crate::render::material::Alpha;
 use crate::render::material::MaterialParams;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -573,17 +575,8 @@ pub fn mipped_texture(up: &Uploader, size: u32, rgba: &[u8], format: wgpu::Textu
 /// One for [`write_mips`], zero until then.
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub fn empty_texture(up: &Uploader, size: u32, levels: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
-    up.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("baked"),
-        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-        mip_level_count: levels,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    })
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    up.device.create_texture(&wgpu::TextureDescriptor { mip_level_count: levels, ..texture_2d("baked", [size; 2], format, usage) })
 }
 
 /// Writes a square of `size` at `corner`, both powers of two, and its

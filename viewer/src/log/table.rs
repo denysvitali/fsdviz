@@ -7,11 +7,14 @@ pub struct Table<'a> {
     pub p: usize,
 }
 
+fn bytes_at<const N: usize>(d: &[u8], p: usize) -> Option<[u8; N]> {
+    d.get(p..p + N)?.try_into().ok()
+}
 fn u16_at(d: &[u8], p: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(d.get(p..p + 2)?.try_into().ok()?))
+    bytes_at(d, p).map(u16::from_le_bytes)
 }
 fn u32_at(d: &[u8], p: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(d.get(p..p + 4)?.try_into().ok()?))
+    bytes_at(d, p).map(u32::from_le_bytes)
 }
 
 impl<'a> Table<'a> {
@@ -22,7 +25,7 @@ impl<'a> Table<'a> {
     }
 
     fn vtable(&self) -> Option<usize> {
-        let soff = i32::from_le_bytes(self.d.get(self.p..self.p + 4)?.try_into().ok()?);
+        let soff = i32::from_le_bytes(bytes_at(self.d, self.p)?);
         usize::try_from(self.p as i64 - soff as i64).ok()
     }
 
@@ -61,21 +64,19 @@ impl<'a> Table<'a> {
         self.u32(j) as i32
     }
     pub fn u64(&self, j: usize) -> Option<u64> {
-        let p = self.field(j)?;
-        Some(u64::from_le_bytes(self.d.get(p..p + 8)?.try_into().ok()?))
+        self.u64_at(self.field(j)?)
     }
 
     /// A float32 at an absolute position; rejects non-finite or > 1e6 values
     /// like the TypeScript reader's coordinate check.
     pub fn f32_at(&self, p: usize) -> Option<f32> {
-        let n = f32::from_le_bytes(self.d.get(p..p + 4)?.try_into().ok()?);
-        (n.is_finite() && n.abs() <= 1e6).then_some(n)
+        self.f32_raw_at(p).filter(|n| n.is_finite() && n.abs() <= 1e6)
     }
     pub fn f64_at(&self, p: usize) -> Option<f64> {
-        Some(f64::from_le_bytes(self.d.get(p..p + 8)?.try_into().ok()?))
+        bytes_at(self.d, p).map(f64::from_le_bytes)
     }
     pub fn i16_at(&self, p: usize) -> Option<i16> {
-        Some(i16::from_le_bytes(self.d.get(p..p + 2)?.try_into().ok()?))
+        bytes_at(self.d, p).map(i16::from_le_bytes)
     }
     pub fn u16_at(&self, p: usize) -> Option<u16> {
         u16_at(self.d, p)
@@ -85,17 +86,17 @@ impl<'a> Table<'a> {
     }
     /// A float32 without the coordinate check (TypeScript `getFloat32`).
     pub fn f32_raw_at(&self, p: usize) -> Option<f32> {
-        Some(f32::from_le_bytes(self.d.get(p..p + 4)?.try_into().ok()?))
+        bytes_at(self.d, p).map(f32::from_le_bytes)
     }
     pub fn i32_at(&self, p: usize) -> Option<i32> {
         Some(self.u32_at(p)? as i32)
     }
     pub fn u64_at(&self, p: usize) -> Option<u64> {
-        Some(u64::from_le_bytes(self.d.get(p..p + 8)?.try_into().ok()?))
+        bytes_at(self.d, p).map(u64::from_le_bytes)
     }
     /// A big-endian u32 (packed RGBA colours).
     pub fn u32_be_at(&self, p: usize) -> Option<u32> {
-        Some(u32::from_be_bytes(self.d.get(p..p + 4)?.try_into().ok()?))
+        bytes_at(self.d, p).map(u32::from_be_bytes)
     }
     /// The table's inline size from its vtable (bytes from `p`).
     pub fn inline_size(&self) -> Option<usize> {
@@ -103,10 +104,12 @@ impl<'a> Table<'a> {
     }
     /// Field `j` as float32 (0 when absent, `None` when invalid).
     pub fn f32(&self, j: usize) -> Option<f32> {
-        match self.field(j) {
-            Some(p) => self.f32_at(p),
-            None => Some(0.0),
-        }
+        self.or_zero(j, Self::f32_at)
+    }
+    /// Field `j` by one of the readers above: 0 when absent, `None` when
+    /// the reader rejects it.
+    pub fn or_zero<T: Default>(&self, j: usize, read: impl FnOnce(&Self, usize) -> Option<T>) -> Option<T> {
+        self.field(j).map_or_else(|| Some(T::default()), |p| read(self, p))
     }
 
     /// A vector field: (first element position, count). Rejects counts above
@@ -167,16 +170,22 @@ impl<'a> Table<'a> {
         Some(String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)))
     }
 
-    /// Present fields as a set, without allocating; `None` for a malformed
-    /// vtable (the same check as [`Table::fields`]).
-    pub fn field_set(&self) -> Option<FieldSet> {
+    /// The vtable's position and its number of fields, `None` when malformed.
+    fn slots(&self) -> Option<(usize, usize)> {
         let v = self.vtable()?;
         let bytes = u16_at(self.d, v)? as usize;
         if bytes < 4 || bytes % 2 == 1 || v + bytes > self.d.len() {
             return None;
         }
+        Some((v, (bytes - 4) / 2))
+    }
+
+    /// Present fields as a set, without allocating; `None` for a malformed
+    /// vtable (the same check as [`Table::fields`]).
+    pub fn field_set(&self) -> Option<FieldSet> {
+        let (v, count) = self.slots()?;
         let mut set = FieldSet::default();
-        for j in 0..(bytes - 4) / 2 {
+        for j in 0..count {
             if u16_at(self.d, v + 4 + 2 * j)? != 0 {
                 set.insert(j);
             }
@@ -186,12 +195,8 @@ impl<'a> Table<'a> {
 
     /// Indices of present fields; `None` for a malformed vtable.
     pub fn fields(&self) -> Option<Vec<usize>> {
-        let v = self.vtable()?;
-        let bytes = u16_at(self.d, v)? as usize;
-        if bytes < 4 || bytes % 2 == 1 || v + bytes > self.d.len() {
-            return None;
-        }
-        Some((0..(bytes - 4) / 2).filter(|&j| self.has(j)).collect())
+        let (_, count) = self.slots()?;
+        Some((0..count).filter(|&j| self.has(j)).collect())
     }
 }
 
@@ -233,26 +238,7 @@ impl FieldSet {
 pub(crate) mod build {
     //! A tiny FlatBuffer writer for tests: one table with scalar fields.
     pub fn table(fields: &[(usize, &[u8])]) -> Vec<u8> {
-        let slots = fields.iter().map(|f| f.0 + 1).max().unwrap_or(0);
-        let vt_len = 4 + 2 * slots;
-        let mut body = vec![0u8; 4];
-        let mut offsets = vec![0u16; slots];
-        for (j, bytes) in fields {
-            offsets[*j] = body.len() as u16;
-            body.extend_from_slice(bytes);
-        }
-        let mut out = vec![0u8; 4]; // root offset
-        let vt = out.len();
-        out.extend_from_slice(&(vt_len as u16).to_le_bytes());
-        out.extend_from_slice(&(body.len() as u16).to_le_bytes());
-        for o in offsets {
-            out.extend_from_slice(&o.to_le_bytes());
-        }
-        let p = out.len();
-        out[0..4].copy_from_slice(&(p as u32).to_le_bytes());
-        body[0..4].copy_from_slice(&((p - vt) as i32).to_le_bytes());
-        out.extend_from_slice(&body);
-        out
+        finish(&fields.iter().fold(Tab::new(), |t, &(j, bytes)| t.raw(j, bytes)), None)
     }
 
     /// A field value for [`Tab`]: inline bytes (scalars, structs) or an
@@ -294,12 +280,10 @@ pub(crate) mod build {
         }
         /// An inline struct of float32s.
         pub fn f32s(self, j: usize, v: &[f32]) -> Self {
-            let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            self.raw(j, &b)
+            self.raw(j, bytemuck::cast_slice(v))
         }
         pub fn f64s(self, j: usize, v: &[f64]) -> Self {
-            let b: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            self.raw(j, &b)
+            self.raw(j, bytemuck::cast_slice(v))
         }
         pub fn table(mut self, j: usize, t: Tab) -> Self {
             self.0.push((j, F::Table(t)));

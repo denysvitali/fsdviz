@@ -8,47 +8,42 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::{Arc, Mutex};
 
-use glam::{Mat4, Vec3};
 #[cfg(target_arch = "wasm32")]
 use glam::Vec4Swizzles;
 #[cfg(target_arch = "wasm32")]
 use web_sys::HtmlCanvasElement;
 
-use crate::analysis::obstacles::Bumps;
-use crate::analysis::pose::{with_poses, Poses, Sampling};
-use crate::analysis::ride::{self, Ride};
-use crate::analysis::route::{route_index, Pose};
-use crate::log::model::{Indicator, Log};
-use crate::render::assets::{self, Asset};
-use crate::render::camera::{self, GroundPose, Relative, TrackBox, View};
-use crate::render::frame::{self, RecordFile, SceneLayer, Status};
-use crate::render::layers::{indicators, traffic, traffic_mesh};
+use super::layers::Layers;
+use super::model::Drive;
+use super::pacing::FpsMeter;
 #[cfg(target_arch = "wasm32")]
-use crate::render::layers::annotations::frame_overlay;
-use crate::render::glb;
+use super::{live::Clock, pacing::InFlight, view::overlay::Annotations};
+use crate::analysis::obstacles::Bumps;
+use crate::analysis::pose::{with_poses, PoseSample, Poses, Sampling};
+use crate::log::model::{Indicator, Log};
+#[cfg(target_arch = "wasm32")]
+use crate::render::assets;
+use crate::render::assets::Asset;
+use crate::render::camera::View;
+use crate::render::frame::{self, RecordFile, SceneLayer, Status};
 #[cfg(target_arch = "wasm32")]
 use crate::render::input::{self, CarInput, OrbitInput};
-use crate::render::material::{Finish, Role};
-use crate::render::model::GpuModel;
+#[cfg(target_arch = "wasm32")]
+use crate::render::layers::annotations::frame_overlay;
+use crate::render::layers::indicators;
+use crate::render::material::Finish;
 use crate::render::quality::{LiveDetail, Quality};
+use crate::render::renderer::Renderer;
 #[cfg(feature = "native")]
 use crate::render::touch::Settle;
-use crate::render::renderer::{ModelId, Renderer};
 use crate::render::trace;
-use crate::render::uniforms::Instance;
-use crate::render::wheels::{Rig, Travel, JOINTS};
-use crate::ui::layers::Layers;
-#[cfg(target_arch = "wasm32")]
-use crate::ui::live::Clock;
-
-#[cfg(target_arch = "wasm32")]
-use super::{overlay::Annotations, player};
-#[cfg(target_arch = "wasm32")]
-use crate::ui::timeline::InFlight;
-use crate::ui::model::Drive;
 
 #[cfg(all(target_arch = "wasm32", feature = "capture"))]
 mod capture;
+mod camera;
+mod ego;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod rest;
 
 /// What the player asks the scene to draw this animation frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,103 +87,22 @@ impl Frame {
     }
 }
 
-/// Once the layers stop drawing, recheck them periodically for late
-/// assets. Every input to the paused picture still wakes it immediately.
-#[cfg(any(test, target_arch = "wasm32"))]
-#[derive(Default)]
-struct Rest {
-    image: Option<(Frame, u16, crate::scenery::snap::Nudge)>,
-    since: f64,
-    checked: f64,
-}
-
-#[cfg(any(test, target_arch = "wasm32"))]
-impl Rest {
-    fn wait(&mut self, now: f64, frame: Frame, state: u16, nudge: crate::scenery::snap::Nudge) -> bool {
-        let image = Some((frame, state, nudge));
-        if self.image != image || now < self.checked {
-            self.image = image;
-            self.since = now;
-        } else if now - self.since >= 250. && now - self.checked < 100. {
-            return true;
-        }
-        self.checked = now;
-        false
-    }
-}
-
-#[test]
-fn a_resting_replay_checks_for_assets_and_wakes_on_input() {
-    let frame = Frame { playing: false, live_edge: false, ..Frame::live(&Drive::new(), 4.) };
-    let nudge = crate::scenery::snap::Nudge::default();
-    let mut rest = Rest::default();
-    for t in (0..250).step_by(10) {
-        assert!(!rest.wait(f64::from(t), frame, 0, nudge));
-    }
-    assert!(rest.wait(250., frame, 0, nudge));
-    assert!(rest.wait(330., frame, 0, nudge));
-    assert!(!rest.wait(340., frame, 0, nudge));
-    assert!(!rest.wait(350., frame, 1, nudge));
-    for next in [
-        Frame { time: 4.1, ..frame },
-        Frame { records: 2, ..frame },
-        Frame { selection: Some(4), ..frame },
-        Frame { follow: Some(4), ..frame },
-        Frame { cursor: Some(1), ..frame },
-        Frame { layers: frame.layers.next_light(), ..frame },
-    ] {
-        rest.wait(0., frame, 0, nudge);
-        rest.wait(300., frame, 0, nudge);
-        assert!(rest.wait(310., frame, 0, nudge));
-        assert!(!rest.wait(320., next, 0, nudge));
-    }
-    rest.wait(0., frame, 0, nudge);
-    rest.wait(300., frame, 0, nudge);
-    assert!(!rest.wait(310., frame, 0, crate::scenery::snap::Nudge { right: 1., ..nudge }));
-}
-
-/// camera.rs's view of the log for the Director (director.ts).
-struct Director<'a> {
+/// The car at the playhead, for the camera and the car's own model.
+#[derive(Clone, Copy)]
+struct Moment<'a> {
+    frame: &'a Frame,
     log: &'a Log,
     poses: Poses<'a>,
-}
-
-fn heading_from<P: Pose>(route: &[P], from: f64, t: f64) -> Option<f64> {
-    let start = route_index(route, from)?;
-    let mut cursor = start;
-    let next = route_index(route, t)?;
-    while cursor < next && !route[cursor + 1].gap() {
-        cursor += 1;
-    }
-    let fix = &route[cursor];
-    (cursor == next && t - fix.time() < 0.5 && fix.heading().is_finite()).then(|| fix.heading())
-}
-
-impl camera::Drive for Director<'_> {
-    fn duration(&self) -> f64 {
-        self.log.duration
-    }
-    fn speed(&self, t: f64) -> Option<f64> {
-        self.log.speed.sample(t).map(|&v| f64::from(v))
-    }
-    fn heading(&self, from: f64, t: f64) -> Option<f64> {
-        with_poses!(self.poses, p => heading_from(p, from, t))
-    }
-}
-
-fn ground(p: &impl Pose) -> GroundPose {
-    GroundPose { east: p.east(), north: p.north(), heading: p.heading() }
-}
-
-/// The Roadside camera's anchor pose for `pose` at index `index`.
-fn roadside_anchor<P: Pose>(route: &[P], index: usize) -> GroundPose {
-    let i = camera::roadside_anchor(|i| route[i].meters(), |i| route[i].gap(), index);
-    ground(&route[i])
+    pose: Option<PoseSample>,
+    sampling: Sampling,
+    raw: bool,
+    /// Display clock, ms.
+    now: f64,
 }
 
 pub struct Scene {
     pub state: u16,
-    pub(super) fps_meter: Option<crate::ui::timeline::FpsMeter>,
+    pub(super) fps_meter: Option<FpsMeter>,
     renderer: Rc<RefCell<Renderer>>,
     #[cfg(target_arch = "wasm32")]
     canvas: HtmlCanvasElement,
@@ -196,7 +110,7 @@ pub struct Scene {
     in_flight: Arc<Mutex<InFlight>>,
     #[cfg(target_arch = "wasm32")]
     input: Input,
-    ego: Rc<RefCell<Option<Ego>>>,
+    ego: Rc<RefCell<Option<ego::Ego>>>,
     layers: Vec<Box<dyn SceneLayer>>,
     file: RecordFile,
     /// Eases the light between the Layers panel's choices.
@@ -205,7 +119,7 @@ pub struct Scene {
     #[cfg(target_arch = "wasm32")]
     opening: Opening,
     #[cfg(target_arch = "wasm32")]
-    rest: Rest,
+    rest: rest::Rest,
     /// The track the camera chased last frame (re-aims on change).
     chased: Option<u32>,
     bumps: Bumps,
@@ -233,30 +147,6 @@ enum Opening {
     Gliding(f64),
     Done,
 }
-
-struct Ego {
-    body: ModelId,
-    /// What darkens the road under it: a patch per tyre if the model brings
-    /// the shade of its body, else one for all of it, around this point.
-    contacts: ModelId,
-    middle: Option<Vec3>,
-    rig: Rig,
-    travel: Travel,
-}
-
-/// The model, its rig and its lamp layout.
-async fn parse(asset: Asset, bytes: &[u8]) -> Result<(glb::ModelData<'_>, Rig, Option<(bool, bool)>), String> {
-    #[cfg(target_arch = "wasm32")]
-    if asset == Asset::Custom {
-        let (data, rig) = glb::parse_custom(bytes, crate::render::garage::flipped().await)?;
-        let lamps = indicators::detect(&data);
-        return Ok((data, rig, lamps));
-    }
-    let mut rig = Rig::default();
-    let data = glb::parse_with_rig(bytes, true, Some(&mut rig))?;
-    Ok((data, rig, Some(asset.layout())))
-}
-
 impl Scene {
     /// Takes over `canvas`; `overlay` gets the annotations.
     #[cfg(target_arch = "wasm32")]
@@ -288,7 +178,7 @@ impl Scene {
             file,
             dial: Default::default(),
             opening: Opening::Done,
-            rest: Rest::default(),
+            rest: Default::default(),
             chased: None,
             bumps: Bumps::default(),
             annotations: Annotations::new(overlay),
@@ -538,61 +428,13 @@ impl Scene {
     /// is one; resolves once it shows.
     #[cfg(target_arch = "wasm32")]
     pub fn set_model(&self, asset: Asset, early: Option<assets::Request>) -> impl std::future::Future<Output = Result<(), String>> + 'static {
-        self.load_model(Some(asset), early, None)
+        let (renderer, ego) = (self.renderer.clone(), self.ego.clone());
+        async move { ego::load(&renderer, &ego, asset, early, None).await }
     }
 
     pub async fn set_live_model(&self, model: &str, finish: &str, plate: Vec<u8>) -> Result<(), String> {
-        self.load_model(Asset::firmware(model), None, Some((Finish::parse(finish)?, plate))).await
-    }
-
-    fn load_model(&self, asset: Option<Asset>, early: Option<assets::Request>, live: Option<(Finish, Vec<u8>)>) -> impl std::future::Future<Output = Result<(), String>> + 'static {
-        let (renderer, ego) = (self.renderer.clone(), self.ego.clone());
-        async move {
-            let asset = asset.ok_or("Unknown model")?;
-            let up = renderer.borrow().uploader();
-            let bytes = match early {
-                Some(request) => request.bytes().await?,
-                None => assets::load(asset).await?,
-            };
-            let (mut data, mut rig, lamps) = parse(asset, &bytes).await.map_err(|e| format!("{}: {e}", asset.name()))?;
-            if let Some((finish, plate)) = &live {
-                finish.apply(&mut data.materials);
-                if !plate.is_empty() {
-                    let (model_y, refresh) = asset.layout();
-                    data.rear_plate(plate, model_y, refresh);
-                    rig.parts.push(crate::render::wheels::HATCH);
-                }
-            }
-            if let Some(layout) = lamps {
-                indicators::configure(&mut data, layout);
-            }
-            let shaded = data.materials.iter().any(|m| m.role == Role::Ground);
-            let middle = (!shaded && rig.mounted()).then(|| Vec3::new(0., 0.016, (data.min.z + data.max.z) * 0.5));
-            let ground = match middle {
-                Some(middle) => {
-                    let (width, axles) = rig.stance();
-                    traffic::underbody(&up, Vec3::new(width, 0., data.max.z - data.min.z), &axles.map(|z| z - middle.z))
-                }
-                None => traffic_mesh::contact_shadow(&up, 0.86),
-            };
-            let model = GpuModel::upload(&up, data, (JOINTS, &rig.parts)).await?;
-            drop(bytes);
-            let mut r = renderer.borrow_mut();
-            let mut ego = ego.borrow_mut();
-            let (id, contacts) = match ego.as_ref() {
-                Some(old) => {
-                    r.replace_model(old.body, model);
-                    r.replace_model(old.contacts, ground);
-                    (old.body, old.contacts)
-                }
-                None => (r.add_model(model), r.add_model(ground)),
-            };
-            let base = Instance::new(Mat4::from_translation(Vec3::new(0., 0.012, rig.body_z()))).of_joints(JOINTS);
-            r.model_mut(id).set_instances(&[base; JOINTS]);
-            r.cache_ego(id);
-            *ego = Some(Ego { body: id, contacts, middle, rig, travel: Travel::default() });
-            Ok(())
-        }
+        let live = (Finish::parse(finish)?, plate);
+        ego::load(&self.renderer, &self.ego, Asset::firmware(model).ok_or("Unknown model")?, None, Some(live)).await
     }
 
     /// Updates camera, car and layers for `f`, then draws if anything
@@ -646,7 +488,6 @@ impl Scene {
                 || (f.layers.photos() && log.lanes.packets.sample(f.time).is_some()));
             r.scenery.begin_replay(f.time, now, align);
         }
-        let index = with_poses!(poses, p => route_index(p, f.time));
 
         // The Park studio draws only the ego model and contact patches.
         let studio = f.live_edge && r.live.is_some() && r.camera.view() == View::Orbit
@@ -672,118 +513,13 @@ impl Scene {
             let bridged = || continuity.as_ref()?.bridged(u16::try_from(id).ok()?, f.time, pose.as_ref()?);
             tracks.iter().find(|o| u32::from(o.id) == id).copied().or_else(bridged)
         });
-        if self.chased.is_some() && target.is_none() {
-            let view = r.camera.view();
-            if r.live.is_some() {
-                r.reset_live();
-            } else {
-                r.set_view(view);
-            }
-        }
-        let view = r.camera.view();
         let body_z = self.ego.borrow().as_ref().map_or(0., |car| car.rig.body_z());
-        r.camera.set_center_z(if target.is_some() { 0. } else { body_z });
-        let moved = match target {
-            Some(o) => {
-                let changed = self.chased != Some(u32::from(o.id));
-                let shot = camera::chase(&TrackBox { x: o.x, y: o.y, yaw: o.yaw, length: o.length, height: o.height });
-                if changed {
-                    r.camera.aim(f64::NAN, |_| Some(shot));
-                }
-                r.camera.aim(f.time, |_| Some(shot))
-            }
-            None if view == View::Director => {
-                r.camera.aim(f.time, |lens| Some(camera::director(&Director { log: &log, poses }, f.time, lens.aspect)))
-            }
-            None if view == View::Roadside => r.camera.aim(f.time, |lens| {
-                let (pose, index) = (pose?, index?);
-                let anchor = with_poses!(poses, p => roadside_anchor(p, index));
-                anchor.heading.is_finite().then(|| {
-                    let mut rel = Relative::between(ground(&pose), anchor);
-                    // Pan towards the body without moving the roadside site.
-                    rel.dz -= body_z;
-                    camera::roadside(rel, lens.aspect)
-                })
-            }),
-            None => false,
-        };
-        let park = if r.live.is_some() && target.is_none() && f.layers.has(frame::Toggle::ParkAssist) {
-            crate::analysis::clearance::park_view(&log, f.time)
-        } else {
-            Default::default()
-        };
-        let moved = r.camera.frame_park(park) || moved;
-        let lean = if view == View::Follow && target.is_none() {
-            let ahead = if f.reduced_motion { 0. } else { ride::lean(&log, f.time) * (1. - park.lift) };
-            match (poses, pose) {
-                (Poses::Local(route), Some(p)) if !raw => ahead + ride::damping(route, p, sampling, f.time),
-                _ => ahead,
-            }
-        } else { 0. };
-        let moved = r.camera.lean(lean) || moved;
-        let moved = r.camera.catch_up(now) || moved;
-        let heading = pose.filter(|p| !f.live_edge && !p.gap && target.is_none()
-            && matches!(view, View::Follow | View::Wide | View::Overhead | View::Orbit)).map(|p| p.heading);
-        let map_rotation = if heading.is_some() && f.layers.render_mode().uses_map() {
-            r.scenery.geo(&log.route, poses, pose.as_ref(), f.time)
-                .filter(|geo| geo.quality > 0.5).map(|geo| geo.map_rotation())
-        } else { None };
-        let moved = r.camera.overview(f.time, heading, map_rotation) || moved;
-        self.chased = target.map(|o| u32::from(o.id));
-        if moved {
-            r.request_redraw();
-        }
+        let moment = Moment { frame: f, log: &log, poses, pose, sampling, raw, now };
+        let view = camera::aim(&mut r, &moment, target.as_ref(), &mut self.chased, body_z);
 
         let bumps = self.bumps.at(&log.landmarks, poses, f.time, pose.as_ref());
-        // The driver's seat sees the road, not the bonnet (scene.ts).
-        let mut body_size = None;
-        let mut footprint = None;
-        let mut body_lamps = [0; 4];
-        if let Some(Ego { body, contacts, middle, rig, travel }) = self.ego.borrow_mut().as_mut() {
-            let (id, contacts) = (*body, *contacts);
-            let visible = view != View::Driver || target.is_some();
-            for model in [id, contacts] {
-                if r.model(model).visible != visible {
-                    r.model_mut(model).visible = visible;
-                }
-            }
-            let (lo, hi) = (r.model(id).min, r.model(id).max);
-            footprint = Some(crate::analysis::clearance::Footprint::from_bounds(
-                f64::from(body_z + lo.z),
-                f64::from(body_z + hi.z),
-                f64::from(lo.x.abs().max(hi.x.abs())),
-                f64::from(rig.wheelbase()),
-            ));
-            let motion = log.motion.sample(f.time);
-            let placement = Mat4::from_translation(Vec3::Z * body_z);
-            let base = placement * Mat4::from_translation(Vec3::Y * 0.012);
-            if visible {
-                body_size = Some(r.model(id).max - r.model(id).min);
-                let lit = indicators::sides(f.ego_lamps);
-                let lights = f.layers.has(frame::Toggle::VehicleLights);
-                let meters = travel.meters(rig, &log, f.time, pose.as_ref());
-                let steering = motion.map_or(0.0, |m| m.steering);
-                let mut joints = rig.transforms(meters, steering);
-                let patches = rig.contacts(&joints);
-                rig.articulate(&mut joints, self.state, now);
-                // On a page. The driver of the car feels it already.
-                if cfg!(target_arch = "wasm32") && r.live.is_some_and(|_| view != View::Orbit) || r.live.is_none() {
-                    rig.ride(&mut joints, &Ride::at(&log, f.time, rig.wheelbase(), &bumps));
-                }
-                r.parked = (r.live.is_some() && view == View::Orbit).then_some([id, contacts]);
-                let patches: Vec<Instance> = match *middle {
-                    // Flat: the traffic layer throws its shadow where the sun pass doesn't.
-                    Some(at) => vec![Instance::new(placement * Mat4::from_translation(at) * Mat4::from_scale(Vec3::new(1., 0., 1.)))],
-                    None => patches.into_iter().flatten().map(|p| Instance::new(placement * p)).collect(),
-                };
-                traffic_mesh::set_instances(&mut r, contacts, &patches);
-                let braking = log.brakes.sample(f.time) == Some(&true);
-                let reversing = log.gear_at(f.time) == crate::log::ape::REVERSE;
-                let body = joints.map(|m| Instance::new(base * m).of_joints(JOINTS).with_lamps(lit, lights, braking).with_reverse(reversing));
-                body_lamps = body[0].lamps;
-                traffic_mesh::set_instances(&mut r, id, &body);
-            }
-        }
+        let placed = self.ego.borrow_mut().as_mut()
+            .map(|car| car.place(&mut r, &moment, view, target.is_some(), self.state, &bumps)).unwrap_or_default();
 
         #[cfg(target_arch = "wasm32")]
         let recorded = {
@@ -794,8 +530,8 @@ impl Scene {
             self.dial.turn(f.layers.render_light(), own, now).map(|sky| crate::render::renderer::Recorded {
                 day: Daylight::new(&sky, celestial::heading(&log.route, f.time).unwrap_or(0.)),
                 lamps: crate::render::uniforms::Headlamps {
-                    front: footprint.map_or(0., |p| p.front as f32),
-                    rear: footprint.map_or(0., |p| p.rear as f32),
+                    front: placed.footprint.map_or(0., |p| p.front as f32),
+                    rear: placed.footprint.map_or(0., |p| p.rear as f32),
                     // Also from the driver's seat, where the body is hidden.
                     running: f.layers.has(frame::Toggle::VehicleLights),
                     braking: log.brakes.sample(f.time) == Some(&true),
@@ -818,9 +554,9 @@ impl Scene {
             poses,
             pose,
             body_z,
-            body_size,
-            footprint,
-            body_lamps,
+            body_size: placed.size,
+            footprint: placed.footprint,
+            body_lamps: placed.lamps,
             records: f.records,
             layers: f.layers,
             quality: r.quality(),
@@ -884,8 +620,8 @@ impl Scene {
         #[cfg(target_arch = "wasm32")]
         if drew && !f.live_edge && r.gpu.backend == "WebGPU" {
             let frames = self.in_flight.clone();
-            frames.lock().unwrap().submit(player::now());
-            r.gpu.queue.on_submitted_work_done(move || frames.lock().unwrap().finish(player::now()));
+            frames.lock().unwrap().submit(crate::render::now_ms());
+            r.gpu.queue.on_submitted_work_done(move || frames.lock().unwrap().finish(crate::render::now_ms()));
         }
         if f.live_edge {
             if let Some(meter) = &mut self.fps_meter {
@@ -893,7 +629,7 @@ impl Scene {
                     r.fps = Some(rate.round().min(99.) as u32);
                 }
             } else {
-                self.fps_meter = Some(crate::ui::timeline::FpsMeter::start(now));
+                self.fps_meter = Some(FpsMeter::start(now));
             }
         }
         // Annotations follow the drawn frame, or a toggle or selection change.

@@ -17,6 +17,7 @@ use super::buildings_mesh::Plan;
 use super::laid::streets::{Mapped, REACH};
 use crate::analysis::crossings::Zebra;
 use crate::analysis::geo::GeoFrame;
+use crate::analysis::geometry::foot;
 use crate::scenery::details::{Class, Nearby};
 use crate::scenery::{tile::around, TileId};
 use glam::{Vec2, Vec3, Vec3Swizzles};
@@ -83,10 +84,7 @@ const MAX_WORK: usize = 6_000_000;
 
 /// Whether the driven route runs beside a–b, in the same frame.
 fn follows(a: Vec2, b: Vec2, route: &[Vec2]) -> bool {
-    let gap = |p: Vec2, a: Vec2, b: Vec2| {
-        let ab = b - a;
-        p.distance_squared(a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.))
-    };
+    let gap = |p: Vec2, a: Vec2, b: Vec2| p.distance_squared(foot(p, a, b));
     let dir = (b - a).normalize_or_zero();
     route.windows(2).any(|w| {
         // Either may be much longer than the other.
@@ -332,21 +330,26 @@ pub fn loaded<'a>(plans: impl IntoIterator<Item = &'a Plan>) -> impl Iterator<It
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::geo::Registration;
+    use crate::analysis::pose::{pose_at, Poses};
+    use crate::analysis::route::{add_fix, geographic};
+
+    /// Frames of a drive east at 10 m/s over `tenths` of a second, `to`
+    /// metres east of the middle of `id` after 30 s.
+    fn drive(id: TileId, tenths: i32, to: f64) -> impl Fn(f64) -> GeoFrame {
+        let mut route = vec![];
+        for i in 0..=tenths {
+            let (lat, lon) = geographic(id.center(), f64::from(i) - 300. + to, 0.);
+            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
+        }
+        move |t| Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, t).as_ref(), t).unwrap()
+    }
 
     #[test]
     fn corrected_scene_follows_the_same_cached_tile_in_both_hemispheres() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         for lat in [-34_f64, 25., 47., 66.] {
             let id = TileId::containing(lat.to_radians(), 0.3, 14);
-            let mut route = vec![];
-            for i in 0..=300 {
-                let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
-                add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-            }
-            let pose = pose_at(&route, 30.);
-            let geo = Registration::default().at(&route, Poses::Gps(&route), pose.as_ref(), 30.).unwrap();
+            let geo = drive(id, 300, 0.)(30.);
             let lines = vec![network::tests::road(crate::scenery::details::Class::Residential, false, &[[-40., 20.], [40., 20.]])];
             use crate::scenery::mvt::ground::{Areas, Patch, Surface};
             let land = Areas {
@@ -388,18 +391,10 @@ mod tests {
 
     #[test]
     fn a_new_tile_reaches_a_paused_map() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         let id = TileId::containing(0.82, 0.3, 14);
         // We stop at the border of the next one.
         let border = id.width_m() as f32 / 2.;
-        let mut route = vec![];
-        for i in 0..=300 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300. + f64::from(border), 0.);
-            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-        }
-        let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
+        let geo = drive(id, 300, f64::from(border))(30.);
         let plan = |id, line: &[[f32; 2]]| {
             let mut plan = Plan::new(id, &Default::default());
             plan.roads = vec![network::tests::road(Class::Residential, false, line)];
@@ -427,16 +422,8 @@ mod tests {
 
     #[test]
     fn a_map_drawn_in_parts_matches_one_drawn_at_once() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         let id = TileId::containing(0.82, 0.3, 14);
-        let mut route = vec![];
-        for i in 0..=600 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
-            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-        }
-        let at = |t: f64| Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, t).as_ref(), t).unwrap();
+        let at = drive(id, 600, 0.);
         let mut plan = Plan::new(id, &Default::default());
         plan.roads = vec![network::tests::road(crate::scenery::details::Class::Residential, false, &[[-90., 9.], [90., 30.]])];
         let details = Nearby::default();
@@ -465,18 +452,10 @@ mod tests {
 
     #[test]
     fn railway_land_is_green_but_for_the_ballast_of_its_tracks() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         use crate::scenery::details::Details;
         use crate::scenery::mvt::ground::{Areas, Patch, Surface};
         let id = TileId::containing(0.82, 0.3, 14);
-        let mut route = vec![];
-        for i in 0..=300 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
-            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-        }
-        let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
+        let geo = drive(id, 300, 0.)(30.);
         // Both maps know the land, one knows the track along y = 20.
         let land = Areas {
             points: vec![[-90., 5.], [90., 5.], [90., 60.], [-90., 60.]],
@@ -515,17 +494,9 @@ mod tests {
 
     #[test]
     fn the_far_map_goes_on_where_the_near_one_ends() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         use crate::scenery::mvt::ground::{Areas, Patch, Surface};
         let id = TileId::containing(0.82, 0.3, 14);
-        let mut route = vec![];
-        for i in 0..=600 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
-            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-        }
-        let at = |t: f64| Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, t).as_ref(), t).unwrap();
+        let at = drive(id, 600, 0.);
         let mut plan = Plan::new(id, &Default::default());
         // A street and a narrow drive, at angles to both grids.
         plan.roads = vec![
@@ -576,16 +547,8 @@ mod tests {
     }
     #[test]
     fn both_maps_get_done_while_tiles_keep_arriving() {
-        use crate::analysis::geo::Registration;
-        use crate::analysis::pose::{pose_at, Poses};
-        use crate::analysis::route::{add_fix, geographic};
         let id = TileId::containing(0.82, 0.3, 14);
-        let mut route = vec![];
-        for i in 0..=300 {
-            let (lat, lon) = geographic(id.center(), f64::from(i) - 300., 0.);
-            add_fix(&mut route, f64::from(i) / 10., lat, lon, 0.);
-        }
-        let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
+        let geo = drive(id, 300, 0.)(30.);
         let mut plan = Plan::new(id, &Default::default());
         plan.roads = vec![network::tests::road(Class::Residential, false, &[[-400., 0.], [400., 0.]])];
         let mut map = StreetMap::default();

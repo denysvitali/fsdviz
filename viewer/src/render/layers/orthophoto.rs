@@ -7,6 +7,7 @@
 //! mip, the walls' tint. Transparent where no tile is loaded yet.
 use super::aerial::{texture_bytes, RoofLevel};
 use super::env_gpu::{Binding, Kit};
+use crate::render::gpu::{linear, texture_2d};
 use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -57,27 +58,12 @@ impl Orthophoto {
     pub fn shared(link: &Link, kit: &Kit) -> Rc<Orthophoto> {
         link.borrow_mut()
             .get_or_insert_with(|| {
-                let texture = |size: u32| {
-                    kit.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("roof photo"),
-                        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                        mip_level_count: size.ilog2() + 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: FORMAT,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                        view_formats: &[],
-                        texture_binding_view_dimension: None,
-                    })
-                };
-                let textures = LEVELS.map(|(_, size)| texture(size));
-                let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-                    label: Some("roof photo"),
-                    mag_filter: wgpu::FilterMode::Linear,
-                    min_filter: wgpu::FilterMode::Linear,
-                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                    ..Default::default()
+                let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                let texture = |size: u32| kit.device.create_texture(&wgpu::TextureDescriptor {
+                    mip_level_count: size.ilog2() + 1, ..texture_2d("roof photo", [size; 2], FORMAT, usage)
                 });
+                let textures = LEVELS.map(|(_, size)| texture(size));
+                let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor { mipmap_filter: wgpu::MipmapFilterMode::Linear, ..linear("roof photo") });
                 Rc::new(Orthophoto {
                     views: [0, 1].map(|i| textures[i].create_view(&Default::default())),
                     textures,

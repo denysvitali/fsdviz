@@ -239,7 +239,7 @@ fn interpolate<'a, P: Pose>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analysis::pose::test_pose;
+    use crate::analysis::pose::{test_lists as lists, test_pose};
 
     fn car(id: u16, x: f32, y: f32, yaw: f32) -> Track {
         Track { length: 4.0, width: 2.0, height: 1.5, vx: 0.0, ..crate::analysis::velocity::test_track(id, 1, x, y, yaw) }
@@ -251,17 +251,6 @@ mod tests {
         let ids = Unique::new(&cars);
         for id in [0, 1, 64, 66] { assert!(ids.get(id).is_none()); }
         for id in [63, 65, 65535] { assert_eq!(ids.get(id).unwrap().id, id); }
-    }
-
-    fn lists(packets: &[(f64, Vec<Track>)]) -> Lists<Track> {
-        let mut s = Lists::default();
-        for (t, v) in packets {
-            for &x in v {
-                s.stage(x).unwrap();
-            }
-            s.commit(*t, ());
-        }
-        s
     }
 
     fn route() -> Vec<PoseSample> {

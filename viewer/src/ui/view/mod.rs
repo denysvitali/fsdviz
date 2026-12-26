@@ -1,6 +1,7 @@
 //! Leptos components. Markup, class names, aria labels and titles are
 //! what src/replay.css and scripts/replay-frames.mjs select by.
 mod cache;
+mod camera_picker;
 mod footer;
 mod forecast_panel;
 mod google_imagery;
@@ -12,13 +13,14 @@ mod load;
 mod openings_panel;
 mod player;
 mod clip;
-mod overlay;
+pub(super) mod overlay;
+mod readout;
 mod remote;
 mod route_map;
-mod scene;
 mod live;
 mod state;
 mod time_machine;
+mod track_panel;
 
 use std::rc::Rc;
 
@@ -30,10 +32,30 @@ use super::format::BuildInfo;
 use super::icons::{self, Icon as IconData};
 use super::model::Drive;
 use crate::render::frame::RecordFile;
+use crate::render::now_ms;
 pub use remote::{Api, Remote};
 
 /// The drive the player reads (single-threaded: wasm32).
 pub type Shared = Rc<Drive>;
+
+/// The drive on show, and how many the page opened.
+#[derive(Clone, Copy)]
+struct Shown {
+    drive: RwSignal<Option<Shared>, LocalStorage>,
+    opened: RwSignal<u32>,
+}
+
+impl Shown {
+    /// Puts `d` on show, or tells the player that it grew.
+    fn show(self, d: &Shared) {
+        if self.drive.with_untracked(Option::is_none) {
+            self.opened.update(|o| *o += 1);
+            self.drive.set(Some(d.clone()));
+        } else {
+            self.drive.update(|_| ());
+        }
+    }
+}
 
 /// `aria-pressed`/`aria-expanded` value: React writes "false", Leptos would
 /// drop a `false` attribute.
@@ -134,34 +156,29 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
     let following = RwSignal::new(false);
     // Bumped per opened file (the TypeScript `key={name}`).
     let opened = RwSignal::new(0u32);
+    let shown = Shown { drive, opened };
     // Bumped per load; Stop sets `stopped`. A load runs while current.
     let load = StoredValue::new(0u32);
     let stopped = StoredValue::new(false);
     let heartbeat = StoredValue::new(0.0f64);
     let active_drive = StoredValue::new_local(None::<Shared>);
-    let now = || window().performance().map_or(0.0, |p| p.now());
     if let Ok(timer) = set_interval_with_handle(
         move || {
             if !busy.get_untracked() || following.get_untracked() {
                 return;
             }
             if document().hidden() {
-                heartbeat.set_value(now());
+                heartbeat.set_value(now_ms());
                 return;
             }
-            if now() - heartbeat.get_value() < 45_000.0 {
+            if now_ms() - heartbeat.get_value() < 45_000.0 {
                 return;
             }
             // Loader stalled or trapped: recover cleanly and keep the decoded prefix.
             load.update_value(|g| *g += 1);
             if let Some(d) = active_drive.get_value() {
                 if d.try_finish().is_ok() && d.records() > 0 {
-                    if drive.with_untracked(Option::is_none) {
-                        opened.update(|o| *o += 1);
-                        drive.set(Some(d));
-                    } else {
-                        drive.update(|_| ());
-                    }
+                    shown.show(&d);
                 }
             }
             active_drive.set_value(None);
@@ -205,7 +222,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
         drive.set(None);
         let reading = Rc::new(Drive::file_backed());
         active_drive.set_value(Some(reading.clone()));
-        heartbeat.set_value(now());
+        heartbeat.set_value(now_ms());
         let mut recording = match &source {
             Source::File(f) => RecordFile::new(f.clone().into()),
             Source::Remote(r) => remote::record_file(r, &api.get_value()),
@@ -224,7 +241,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
         spawn_local(async move {
             let mine = move || load.try_get_value() == Some(id);
             let current = move || mine() && stopped.try_get_value() == Some(false);
-            let mut loader = load::Loader::new(reading, drive, opened, status, following, heartbeat, current, use_cache);
+            let mut loader = load::Loader::new(reading, shown, status, following, heartbeat, current, use_cache);
             let result = match &source {
                 Source::File(f) => load::read_file(f, &mut loader).await,
                 Source::Remote(r) => remote::read(r, &api.get_value(), &mut loader).await,
@@ -237,12 +254,7 @@ pub fn App(#[prop(default = None)] remote: Option<Remote>, #[prop(default = Api:
             let d = loader.drive.clone();
             match d.finish() {
                 Ok(()) => {
-                    if drive.with_untracked(Option::is_none) {
-                        opened.update(|o| *o += 1);
-                        drive.set(Some(d));
-                    } else {
-                        drive.update(|_| ());
-                    }
+                    shown.show(&d);
                     if !stop && use_cache && result == Ok(load::Fed::End) && loader.drive.warning().is_none() {
                         status.set("Preparing replay cache…".into());
                         let message = loader.save().await;

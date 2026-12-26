@@ -56,14 +56,14 @@ pub struct LocalPose {
 
 macro_rules! pose {
     ($t:ty) => {
-        impl Timed for $t {
+        impl $crate::analysis::route::Timed for $t {
             fn time(&self) -> f64 {
                 self.time
             }
         }
-        impl Pose for $t {
+        impl $crate::analysis::route::Pose for $t {
             fn heading(&self) -> f64 {
-                self.heading as f64
+                self.heading.into()
             }
             fn east(&self) -> f64 {
                 self.east
@@ -80,6 +80,7 @@ macro_rules! pose {
         }
     };
 }
+pub(super) use pose;
 pose!(Fix);
 pose!(LocalPose);
 

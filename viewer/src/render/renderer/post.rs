@@ -5,7 +5,7 @@
 //! the shadows.
 use super::{Gpu, Renderer};
 use crate::render::quality::LiveLighting;
-use crate::render::gpu::filled_buffer;
+use crate::render::gpu::{color_target, filled_buffer, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, SAMPLER, TEXTURE, UNIFORM};
 
 /// A quarter of the resolution to a sixteenth. Wider halos cost little more,
 /// half the resolution would cost as much as all the rest.
@@ -45,43 +45,13 @@ impl Post {
     fn new(gpu: &Gpu) -> Self {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/post.wgsl"));
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let grade = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        };
-        let filter = wgpu::BindGroupLayoutEntry { binding: 3, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), ..grade };
-        let entries = [grade, texture(1), filter, texture(2)];
+        let entries = [(0, UNIFORM), (1, TEXTURE), (3, SAMPLER), (2, TEXTURE)].map(|(binding, ty)| layout_entry(binding, wgpu::ShaderStages::FRAGMENT, ty));
         let layouts = [3, 4].map(|count| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post"), entries: &entries[..count] }));
-        let pipeline = |entry, format, blend| crate::render::gpu::render_pipeline(device, &wgpu::RenderPipelineDescriptor {
-            label: Some(entry),
-            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("post"), bind_group_layouts: &[Some(&layouts[usize::from(entry == "fs_finish")])], immediate_size: 0,
-            })),
-            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_post"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let pipeline = |entry, format, blend| {
+            let layout = pipeline_layout(device, "post", &[Some(&layouts[usize::from(entry == "fs_finish")])]);
+            let targets = [Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })];
+            render_pipeline(device, &triangles(entry, Some(&layout), &module, ["vs_post", entry], &[], &targets))
+        };
         // A running average up the chain can't clip, unlike a sum. It leans
         // toward the wide levels.
         let average = wgpu::BlendComponent {
@@ -92,9 +62,7 @@ impl Post {
             down: pipeline("fs_down", BLOOM, None),
             up: pipeline("fs_up", BLOOM, Some(wgpu::BlendState { color: average, alpha: average })),
             finish: pipeline("fs_finish", gpu.view_format, None),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("post"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
-            }),
+            sampler: device.create_sampler(&linear("post")),
             grade: (filled_buffer(device, &gpu.queue, "grade", bytemuck::bytes_of(&[0f32; 4]), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST), [0.; 4]),
             layouts,
             chain: None,
@@ -116,19 +84,8 @@ impl Post {
             return;
         }
         let device = &gpu.device;
-        let view = |(width, height): (u32, u32), format| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("post"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            }).create_view(&Default::default())
-        };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let view = |size: (u32, u32), format| device.create_texture(&texture_2d("post", size.into(), format, usage)).create_view(&Default::default());
         let image = |view: wgpu::TextureView| Image { group: self.group(device, &view, None), view };
         let scene = image(view(size, gpu.view_format));
         let levels: Vec<_> = (2..2 + LEVELS).map(|i| image(view(((size.0 >> i).max(1), (size.1 >> i).max(1)), BLOOM))).collect();
@@ -147,10 +104,7 @@ impl Post {
             let load = if keep.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &[Some(color_target(target, load))],
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);

@@ -2,6 +2,7 @@
 //! See docs/viewer.md for scenery limits.
 use super::pose::{poses_at, with_poses};
 use super::route::{route_index, Pose};
+use super::terrain::smoothstep;
 use crate::log::model::{Lists, Log, ObsPoint};
 
 const SECTORS: usize = 36;
@@ -141,24 +142,14 @@ pub fn covered_spans<P: Pose>(samples: impl Iterator<Item = (f64, Sample)>, rout
     spans
 }
 
-fn smooth(x: f64) -> f64 {
-    if x <= 0.0 {
-        0.0
-    } else if x >= 1.0 {
-        1.0
-    } else {
-        x * x * (3.0 - 2.0 * x)
-    }
-}
-
 /// 0 outdoors, 1 under the slab, smooth across entry and exit ramps.
 pub fn indoor_at(spans: &[Span], time: f64) -> f64 {
     for s in spans {
         if time < s.start || time > s.end {
             continue;
         }
-        let enter = if s.fade_in != 0.0 { smooth((time - s.start) / s.fade_in) } else { 1.0 };
-        let leave = if s.fade_out != 0.0 { smooth((s.end - time) / s.fade_out) } else { 1.0 };
+        let enter = if s.fade_in != 0.0 { smoothstep((time - s.start) / s.fade_in, 0.0, 1.0) } else { 1.0 };
+        let leave = if s.fade_out != 0.0 { smoothstep((s.end - time) / s.fade_out, 0.0, 1.0) } else { 1.0 };
         return enter.min(leave);
     }
     0.0

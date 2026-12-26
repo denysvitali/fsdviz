@@ -12,6 +12,8 @@
 use super::env_gpu::Kit;
 #[cfg(target_arch = "wasm32")]
 use super::env_sky::HILLS;
+use crate::render::gpu::{linear, texture_2d};
+use crate::render::texture::write_pixels;
 use std::cell::RefCell;
 use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
@@ -121,23 +123,12 @@ fn flip_rows(bytes: &mut [u8], width: usize, height: usize) {
 /// A repeating linear tile with a full mip chain from RGBA rows.
 fn tile(kit: &Kit, width: u32, height: u32, rgba: &[u8]) -> wgpu::TextureView {
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
     let texture = kit.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("road tile"),
-        size,
         mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
+        ..texture_2d("road tile", [width, height], wgpu::TextureFormat::Rgba8Unorm, usage)
     });
-    kit.queue.write_texture(
-        texture.as_image_copy(),
-        rgba,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: None },
-        size,
-    );
+    write_pixels(&kit.queue, &texture, rgba);
     kit.mips.generate(&kit.device, &kit.queue, &texture);
     texture.create_view(&Default::default())
 }
@@ -145,14 +136,11 @@ fn tile(kit: &Kit, width: u32, height: u32, rgba: &[u8]) -> wgpu::TextureView {
 /// Repeats a tile, trilinear.
 pub fn sampler(kit: &Kit, anisotropy: u16) -> wgpu::Sampler {
     kit.device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("road tile"),
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         anisotropy_clamp: kit.anisotropy(anisotropy),
-        ..Default::default()
+        ..linear("road tile")
     })
 }
 

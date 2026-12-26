@@ -90,10 +90,9 @@ fn to_plane(pose: &PoseSample, [x, z]: [f32; 2]) -> [f64; 2] {
     [pose.east + x * s - z * c, pose.north - x * c - z * s]
 }
 
-fn to_scene(pose: &PoseSample, [e, n]: [f64; 2]) -> Vec3 {
-    let (s, c) = pose.heading.sin_cos();
-    let (e, n) = (e - pose.east, n - pose.north);
-    Vec3::new((e * s - n * c) as f32, 0., (-e * c - n * s) as f32)
+fn to_scene(pose: &PoseSample, at: [f64; 2]) -> Vec3 {
+    let [x, z] = pose.to_scene(at);
+    Vec3::new(x as f32, 0., z as f32)
 }
 
 impl Ground {

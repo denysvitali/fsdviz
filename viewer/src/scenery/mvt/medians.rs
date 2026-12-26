@@ -4,7 +4,7 @@
 //! a gap wherever something crosses. Illustrative: what the map has or the car
 //! saw there replaces them (render/layers/greenery).
 use super::super::details::{Class, Road};
-use super::segments::Line;
+use super::segments::{length, Line};
 
 /// Metres between places on the rail.
 const STEP: f32 = 10.;
@@ -80,7 +80,7 @@ pub fn rails(roads: &[Road], width: f32) -> Vec<Line> {
         if !run.is_empty() { out.push(run); }
     }
     let mut out = joined(out);
-    out.retain(|l| l.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f32>() >= SHORT);
+    out.retain(|l| length(l) >= SHORT);
     out.iter_mut().flatten().for_each(|p| *p = p.map(|v| v / width));
     out
 }

@@ -3,15 +3,14 @@
 //! come from a throwaway vitest dumper (`road-<name>.json` and `.bin`).
 //!
 //! `FSDVIZ_FSDLOG=town.fsdv2 FSDVIZ_GOLDEN=road-town.json cargo test --release --lib road_parity -- --ignored --nocapture`
-use std::io::Read;
-
 use serde_json::Value as J;
 
 use super::distant_road::DistantRoad;
 use super::footprints::footprints;
 use super::surface::Surface;
-use super::terrain::{ScanAverages, ScanChannel, Timeline, COUNT};
-use crate::log::{Log, LogBuilder};
+use super::terrain::average::ScanAverages;
+use super::terrain::{ScanChannel, Timeline, COUNT};
+use crate::log::parity::{golden, recording};
 
 fn hash(bytes: &[u8]) -> (u32, u64) {
     let mut h: u32 = 0x811c9dc5;
@@ -30,20 +29,6 @@ fn f(j: &J) -> f64 {
     j.as_f64().unwrap_or(f64::NAN)
 }
 
-fn load(path: &str) -> Log {
-    let mut file = std::fs::File::open(path).unwrap();
-    let mut b = LogBuilder::new();
-    let mut chunk = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut chunk).unwrap();
-        if n == 0 {
-            break;
-        }
-        b.push(&chunk[..n]);
-    }
-    b.finish().unwrap()
-}
-
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs())) || (a.is_nan() && b.is_nan())
 }
@@ -51,9 +36,8 @@ fn close(a: f64, b: f64) -> bool {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_GOLDEN recordings"]
 fn road_parity() {
-    let log = load(&std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG"));
-    let golden = std::env::var("FSDVIZ_GOLDEN").expect("FSDVIZ_GOLDEN");
-    let ts: J = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(&golden).unwrap())).unwrap();
+    let (_, log) = recording();
+    let (golden, ts) = golden().expect("FSDVIZ_GOLDEN");
     let bin = std::fs::read(golden.replace(".json", ".bin")).unwrap_or_default();
     let started = std::time::Instant::now();
     let tl = Timeline::new(&log);

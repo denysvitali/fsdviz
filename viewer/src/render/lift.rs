@@ -7,6 +7,7 @@
 use crate::analysis::geo::GeoFrame;
 use crate::render::layers::bridges::{hollow::{self, Hollow}, Overpasses};
 use crate::render::layers::hillside::{roads::{FINE, SPACING}, Hillside, SIZE};
+use crate::render::gpu::{layout_entry, linear, texture_2d, SAMPLER, TEXTURE};
 use glam::{Mat4, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -129,17 +130,8 @@ pub(super) fn half(v: f32) -> u16 {
 
 impl Lift {
     pub fn new(device: &wgpu::Device) -> Self {
-        let field = |label, side: usize| device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        let field = |label, side: usize| device.create_texture(&texture_2d(label, [side as u32; 2], wgpu::TextureFormat::Rg16Float, usage));
         let texture = field("raised ground", SIZE);
         let bed = field("sunken ground", hollow::SIZE);
         let climb = field("slope of our road", FINE);
@@ -150,9 +142,7 @@ impl Lift {
             hollow: [[0.; 4]; 2],
             sunk: None,
             view: texture.create_view(&Default::default()),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("raised ground"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
-            }),
+            sampler: device.create_sampler(&linear("raised ground")),
             texture,
             placement: [[0.; 4]; 2],
         }
@@ -225,17 +215,11 @@ impl Lift {
     /// For the frame and the shadow pass. The flat ground ends where it sinks,
     /// pixel by pixel.
     pub(super) fn layout() -> [wgpu::BindGroupLayoutEntry; 4] {
-        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
-        let field = wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        };
         [
-            entry(7, wgpu::ShaderStages::VERTEX, field),
-            entry(8, wgpu::ShaderStages::VERTEX_FRAGMENT, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-            entry(9, wgpu::ShaderStages::VERTEX_FRAGMENT, field),
-            entry(12, wgpu::ShaderStages::VERTEX, field),
+            layout_entry(7, wgpu::ShaderStages::VERTEX, TEXTURE),
+            layout_entry(8, wgpu::ShaderStages::VERTEX_FRAGMENT, SAMPLER),
+            layout_entry(9, wgpu::ShaderStages::VERTEX_FRAGMENT, TEXTURE),
+            layout_entry(12, wgpu::ShaderStages::VERTEX, TEXTURE),
         ]
     }
 }

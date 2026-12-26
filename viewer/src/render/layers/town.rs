@@ -38,6 +38,7 @@ mod gpu {
     use crate::analysis::terrain::Timeline;
     use crate::analysis::town::{centre, radius, Section, TownPlan, CAPACITY};
     use crate::log::model::Log;
+    use crate::render::gpu::linear;
     use crate::render::layers::env_gpu::{canvas, fill, floats, Binding, Kit, Pipe, Shader};
     use crate::render::layers::env_mesh::{anchor, Mesh};
     use crate::render::layers::env_sky::texture_bytes;
@@ -55,7 +56,7 @@ mod gpu {
         pub full: bool,
         pub now_ms: f64,
         /// Real buildings: no lots where their tiles settled.
-        pub cover: &'a crate::render::layers::buildings_fit::Cover,
+        pub cover: &'a crate::render::layers::buildings_fit::cover::Cover,
     }
 
     const MESH_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
@@ -96,12 +97,9 @@ mod gpu {
             let (pipeline, shadow) = pipelines(kit, &module, &layout);
             let uniform = kit.uniform("town", &glam::Mat4::IDENTITY.to_cols_array_2d());
             let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("facades"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
                 anisotropy_clamp: kit.anisotropy(4),
-                ..Default::default()
+                ..linear("facades")
             });
             let edge = if full { 1024 } else { 512 };
             let atlas = facades(kit, edge);

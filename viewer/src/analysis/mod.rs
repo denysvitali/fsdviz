@@ -1,6 +1,7 @@
 //! Pure scene reconstruction from a decoded log.
 pub mod route;
 pub mod pose;
+pub mod geometry;
 pub mod geo;
 pub mod autopilot;
 pub mod journey;

@@ -92,7 +92,7 @@ pub fn shape(t: &Track) -> Shape {
 /// nose can describe headway. Leave the reported index and alerts intact.
 pub fn following_gap(t: &Track) -> Option<f64> {
     if matches!(shape(t), Shape::Block | Shape::Pedestrian | Shape::Animal) { return None; }
-    let [half, _, nose] = super::barriers::memory::BODY;
+    let [half, _, nose] = super::barriers::evidence::BODY;
     let (s, c) = t.yaw.sin_cos();
     if c < std::f32::consts::FRAC_1_SQRT_2 || t.length <= 0. || t.width <= 0. { return None; }
     // Yaw is clockwise. Clip the other car's rear edge against our sides

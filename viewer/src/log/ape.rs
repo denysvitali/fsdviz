@@ -272,22 +272,17 @@ pub(crate) fn volume<S: Sink>(t: &Table, s: &mut S, mut run: impl FnMut(u16) -> 
     if end > 384 * 255 * 12 {
         return None;
     }
-    let pose = t.field(1);
-    let offset = match pose {
-        Some(p) => Some([t.f32_at(p + 4)?, t.f32_at(p + 8)?, t.f32_at(p + 12)?]),
-        None => None,
-    };
-    let frame = match pose {
-        Some(p) => Some(t.u16_at(p)?),
+    let pose = match t.field(1) {
+        Some(p) => Some((t.u16_at(p)?, [t.f32_at(p + 4)?, t.f32_at(p + 8)?, t.f32_at(p + 12)?])),
         None => None,
     };
     let origin_cm = [v.i16_at(origin)?, v.i16_at(origin + 2)?, v.i16_at(origin + 4)?];
     let rgba = v.u32_be_at(v.field(7)?)?;
     let channel9 = v.bytes(9, 65536)?;
     v.vector(11, 2, 65536)?;
-    if let (Some(f), Some(o)) = (frame, offset) {
-        s.num("Frame", f);
-        s.nums("Offset", &o.map(f64::from));
+    if let Some((frame, offset)) = pose {
+        s.num("Frame", frame);
+        s.nums("Offset", &offset.map(f64::from));
     }
     s.num("Occupied cells", occupied as f64);
     s.nums("Grid", &[dims[0], dims[1], dims[2]].map(f64::from));
@@ -331,10 +326,7 @@ pub(crate) fn lane_support<S: Sink>(t: &Table, s: &mut S) -> Option<[u8; 2]> {
             continue;
         }
         let side = t.child(i)?;
-        let interval = match side.field(3) {
-            Some(p) => side.u64_at(p)? as i64 as f64,
-            None => 0.0,
-        };
+        let interval = side.or_zero(3, Table::u64_at)? as i64 as f64;
         let label = if i == 1 { "Channel 1 · state / values / interval" } else { "Channel 2 · state / values / interval" };
         s.nums(label, &[side.u8(0) as f64, side.f32(1)? as f64, side.f32(2)? as f64, interval]);
     }

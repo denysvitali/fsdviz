@@ -34,11 +34,7 @@ pub(super) fn contour<S: Sink>(log: &mut Log, mode: &Mode, time: f64, b: &[u8], 
     }
     if let Mode::Load { frames, record: (offset, rec_size), .. } = mode {
         if frames.file_backed {
-            if log.contour_cache.has_room() {
-                if let Some(parsed) = parse_contour(slice) {
-                    log.contour_cache.warm(*offset, parsed);
-                }
-            }
+            log.contour_cache.warm(*offset, || parse_contour(slice));
             log.proximity_records.push(
                 time,
                 Blob::Record { offset: *offset, size: *rec_size, start: p as u32, len: CONTOUR_BYTES as u32 },

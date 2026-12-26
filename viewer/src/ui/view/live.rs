@@ -1,13 +1,10 @@
 //! A rolling drive for the car's dashboard. Warm the next window before dropping
 //! the previous one so sparse lanes and pose history survive the transition.
-use super::{
-    scene::{Frame, Scene},
-    RecordFile,
-};
+use super::RecordFile;
 use crate::{
     analysis::ride::driving,
     render::camera::View,
-    ui::{layers::{DisplayMode, Layer, Layers}, live::{Clock, Window}},
+    ui::{layers::{DisplayMode, Layer, Layers}, live::{Clock, Window}, scene::{Frame, Scene}},
 };
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;

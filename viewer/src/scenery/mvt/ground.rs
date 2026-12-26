@@ -1,6 +1,6 @@
 //! Ground polygons in the same OpenMapTiles data as the 3D buildings.
 //! Keep a separate budget so land cover can never crowd out a street.
-use super::{feature, layer, lines, polygon_rings, Range, Value};
+use super::{feature, layer, lines, polygon_rings, Range, Result, Value};
 use glam::Vec2;
 
 const POINTS: usize = 32_768;
@@ -100,6 +100,20 @@ fn classify(layer: &[u8], class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Su
 }
 
 impl Areas {
+    /// Adds a polygon feature as `patch` within the budgets, unless it is
+    /// empty or reaches far outside the tile.
+    pub(super) fn polygon(&mut self, geom: &[u8], scale: f32, points: usize, rings: usize, patch: Patch) -> Result<()> {
+        let (first, start) = (self.points.len(), self.rings.len());
+        let found = polygon_rings(&mut self.points, geom, scale, points, rings - start);
+        if !found.as_ref().is_ok_and(|r| !r.is_empty()) || self.points[first..].iter().flatten().any(|v| !(-0.5..=1.5).contains(v)) {
+            self.points.truncate(first);
+            return found.map(drop);
+        }
+        self.rings.extend(found?.into_iter().map(|(range, _)| range));
+        self.patches.push(Patch { rings: start..self.rings.len(), ..patch });
+        Ok(())
+    }
+
     /// Widen a centreline into one ring. Limit the mitre at sharp bends so
     /// a hairpin never throws paving across the adjacent street.
     fn path(&mut self, mut line: Vec<[f32; 2]>, half: f32, surface: Surface) {
@@ -186,19 +200,7 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             }
             if level > 0. { continue; }
             let Some(surface) = classify(name, class, sub, surface) else { continue };
-            let first = out.points.len();
-            let start = out.rings.len();
-            let rings = polygon_rings(&mut out.points, geom, layer.scale, POINTS, RINGS - start);
-            let Ok(rings) = rings else {
-                out.points.truncate(first);
-                break;
-            };
-            if rings.is_empty() || out.points[first..].iter().flatten().any(|v| !(-0.5..=1.5).contains(v)) {
-                out.points.truncate(first);
-                continue;
-            }
-            out.rings.extend(rings.into_iter().map(|(range, _)| range));
-            out.patches.push(Patch::new(start..out.rings.len(), surface));
+            if out.polygon(geom, layer.scale, POINTS, RINGS, Patch::new(0..0, surface)).is_err() { break; }
         }
         // Spend only the space left over after decoding the mapped areas.
         // Tracks are few, footways can be many.

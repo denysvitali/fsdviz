@@ -6,7 +6,7 @@ use crate::render::material::{MaterialParams, Role};
 use crate::render::model::Bound;
 use crate::render::uniforms::{FrameUniform, Instance};
 use glam::{Mat4, Vec2, Vec3};
-use crate::render::gpu::filled_buffer;
+use crate::render::gpu::{color_target, depth_target, depth_test, filled_buffer, render_pipeline, texture_2d, triangles};
 
 pub(super) struct Body {
     capture: [wgpu::RenderPipeline; 2],
@@ -42,39 +42,16 @@ impl Lamps {
 impl Body {
     pub fn new(gpu: &Gpu, capture: [wgpu::RenderPipeline; 2], glass: Option<wgpu::RenderPipeline>, samples: u32) -> Self {
         let shader = gpu.device.create_shader_module(wgpu::include_wgsl!("../shaders/body.wgsl"));
-        let pipeline = crate::render::gpu::render_pipeline(&gpu.device, &wgpu::RenderPipelineDescriptor {
-            label: Some("static body"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: None,
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: gpu.view_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
+        let targets = [Some(wgpu::ColorTargetState {
+            format: gpu.view_format,
+            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        let pipeline = render_pipeline(&gpu.device, &wgpu::RenderPipelineDescriptor {
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: Some(depth_test(DEPTH, true)),
             multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
+            ..triangles("static body", None, &shader, ["vertex", "fragment"], &[], &targets)
         });
         Self { capture, glass, pipeline, stamp: None, images: [None, None] }
     }
@@ -140,19 +117,9 @@ impl Renderer {
             body.images[1 - signals.brake] = None;
         }
         let device = &self.gpu.device;
-        let texture = |label, format, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: w * 2, height: h * 2, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            }).create_view(&Default::default())
-        };
+        let texture = |label, format, usage| device
+            .create_texture(&texture_2d(label, [w * 2, h * 2], format, wgpu::TextureUsages::RENDER_ATTACHMENT | usage))
+            .create_view(&Default::default());
         let color = texture("body", self.gpu.view_format, wgpu::TextureUsages::TEXTURE_BINDING);
         let depth = texture("body depth", wgpu::TextureFormat::R32Uint, wgpu::TextureUsages::TEXTURE_BINDING);
         let lit = texture("body signals", self.gpu.view_format, wgpu::TextureUsages::TEXTURE_BINDING);
@@ -162,17 +129,8 @@ impl Renderer {
         let frame = frame_group(device, &self.res, &buffer, &self.shadow_view, &self.street_light, &self.lift, &self.noise);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cache body"),
-            color_attachments: &[&color, &depth, &lit].map(|view| Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })),
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &test,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                stencil_ops: None,
-            }),
+            color_attachments: &[&color, &depth, &lit].map(|view| Some(color_target(view, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)))),
+            depth_stencil_attachment: depth_target(&test, wgpu::StoreOp::Discard),
             ..Default::default()
         });
         pass.set_bind_group(0, &frame, &[]);

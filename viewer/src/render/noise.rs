@@ -6,6 +6,8 @@
 //! texels wide and a third of that, two octaves in one read. The mips fade
 //! all of them to their mean.
 
+use super::gpu::{layout_entry, linear, texture_2d, SAMPLER, TEXTURE};
+
 pub const SIDE: usize = 256;
 /// Texels per unit of the octaves. scene.wgsl `noise_octaves` has the same.
 const CELL: usize = 8;
@@ -65,26 +67,13 @@ pub struct Noise {
 
 impl Noise {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let size = wgpu::Extent3d { width: SIDE as u32, height: SIDE as u32, depth_or_array_layers: 1 };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("noise"),
-            size,
-            mip_level_count: size.max_mips(wgpu::TextureDimension::D2),
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
+            mip_level_count: SIDE.ilog2() + 1, ..texture_2d("noise", [SIDE as u32; 2], wgpu::TextureFormat::Rgba8Unorm, usage)
         });
         let (mut level, mut side) = (bake(), SIDE);
         for mip in 0..texture.mip_level_count() {
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { mip_level: mip, ..texture.as_image_copy() },
-                bytemuck::cast_slice(&level),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * side as u32), rows_per_image: None },
-                wgpu::Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 },
-            );
+            super::texture::write_level(queue, &texture, mip, bytemuck::cast_slice(&level));
             if side > 1 {
                 level = halve(&level, side);
                 side /= 2;
@@ -93,13 +82,10 @@ impl Noise {
         Self {
             view: texture.create_view(&Default::default()),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("noise"),
                 address_mode_u: wgpu::AddressMode::Repeat,
                 address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                ..Default::default()
+                ..linear("noise")
             }),
         }
     }
@@ -113,15 +99,7 @@ impl Noise {
 
     /// Leaves ask for the clouds' shade per vertex.
     pub(super) fn layout() -> [wgpu::BindGroupLayoutEntry; 2] {
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ty, count: None };
-        [
-            entry(10, wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            }),
-            entry(11, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
-        ]
+        [(10, TEXTURE), (11, SAMPLER)].map(|(binding, ty)| layout_entry(binding, wgpu::ShaderStages::VERTEX_FRAGMENT, ty))
     }
 }
 

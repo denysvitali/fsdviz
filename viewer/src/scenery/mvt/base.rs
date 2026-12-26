@@ -1,7 +1,7 @@
 //! Overture `base`: trees, lamps, crossings, barriers and land polygons.
 //! Tile units, 0..1 only: neighbours repeat what lies in their buffer.
-use super::ground::{Areas, Patch, Surface};
-use super::{feature, layer, lines, polygon_rings, Value};
+use super::ground::{Patch, Surface};
+use super::{feature, layer, lines, Value};
 use crate::scenery::details::{Crossing, Details, Fence, Tree};
 use crate::scenery::tile::TileId;
 
@@ -132,18 +132,6 @@ fn first_point(geom: &[u8], scale: f32) -> Option<[f32; 2]> {
     at.iter().all(|v| (0.0..1.).contains(v)).then_some(at)
 }
 
-fn polygon(out: &mut Areas, geom: &[u8], scale: f32, surface: Surface, needles: Option<[f32; 2]>) {
-    let (first, start) = (out.points.len(), out.rings.len());
-    match polygon_rings(&mut out.points, geom, scale, LAND_POINTS, LAND_RINGS - start) {
-        Ok(rings) if !rings.is_empty() && out.points[first..].iter().flatten().all(|v| (-0.5..=1.5).contains(v)) => {
-            out.rings.extend(rings.into_iter().map(|(range, _)| range));
-            out.patches.push(Patch { needles, ..Patch::new(start..out.rings.len(), surface) });
-        }
-        // Over budget or malformed: skip this one, smaller ones may still fit.
-        _ => out.points.truncate(first),
-    }
-}
-
 fn row(out: &mut Vec<Tree>, line: &[[f32; 2]], tree: Tree, width: f32) {
     let mut left = 0.;
     for w in line.windows(2) {
@@ -193,7 +181,9 @@ pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
                 });
             }
             (3, _) => {
-                if let Some(s) = surface(name, tags.subtype, tags.class) { polygon(&mut out.land, geom, layer.scale, s, tags.needles()); }
+                let Some(s) = surface(name, tags.subtype, tags.class) else { continue };
+                // Over budget or malformed: skip this one, smaller ones may still fit.
+                let _ = out.land.polygon(geom, layer.scale, LAND_POINTS, LAND_RINGS, Patch { needles: tags.needles(), ..Patch::new(0..0, s) });
             }
             _ => {}
         }

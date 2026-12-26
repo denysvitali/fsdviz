@@ -16,7 +16,7 @@ use crate::analysis::manoeuvre::{departure_weight, manoeuvring};
 use crate::analysis::pose::{poses_at, PoseSample, Sampling};
 use crate::analysis::route::geographic;
 use crate::analysis::velocity::velocity;
-use crate::log::{Log, LogBuilder, Track};
+use crate::log::{parity::recording, Log, Track};
 use crate::scenery::section::Section;
 use crate::scenery::snap::{Clock, Observation};
 use crate::scenery::street::{Street, Survey};
@@ -24,13 +24,6 @@ use crate::scenery::tile::{around, TileId};
 use crate::scenery::Scenery;
 
 const RATE: f64 = 60.;
-
-fn recording() -> Log {
-    let bytes = std::fs::read(std::env::var("FSDVIZ_FSDLOG").unwrap()).unwrap();
-    let mut builder = LogBuilder::new();
-    bytes.chunks(1 << 20).for_each(|c| builder.push(c));
-    builder.finish().unwrap()
-}
 
 fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
     let dir = std::path::PathBuf::from(std::env::var("FSDVIZ_TILES").unwrap());
@@ -105,7 +98,7 @@ fn quantiles(name: &str, mut v: Vec<f64>) {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_TILES"]
 fn registration_replay() {
-    let log = recording();
+    let (_, log) = recording();
     let tiles = tiles(&log);
     let mut scenery = Scenery::offline();
     let live = std::env::var("FSDVIZ_LIVE").is_ok();

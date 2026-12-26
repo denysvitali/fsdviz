@@ -1,6 +1,8 @@
 //! Refine only identical Park frames. Start with a centred sample for
 //! motion, then add symmetric subpixel pairs on subsequent live draws.
-use super::{FrameUniform, ModelId, Reflection, Renderer};
+use super::{Alpha, Bound, FrameUniform, GpuModel, ModelId, Renderer};
+use crate::render::gpu::{color_target, depth_target};
+use crate::render::material::Role;
 
 const OFFSETS: [[f32; 2]; 9] = [
     [0., 0.], [-0.38, 0.17], [0.38, -0.17], [0.17, 0.38], [-0.17, -0.38],
@@ -57,6 +59,47 @@ pub(super) struct Image {
     pub group: wgpu::BindGroup,
 }
 
+/// The car mirrored in the floor.
+pub(super) struct Reflection {
+    pub stamp: Option<(ModelId, FrameUniform)>,
+    pub color: wgpu::TextureView,
+    pub depth: wgpu::TextureView,
+    pub group: wgpu::BindGroup,
+}
+
+impl Reflection {
+    pub fn capture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        frame: &wgpu::BindGroup,
+        m: &GpuModel,
+        stamp: (ModelId, FrameUniform),
+    ) {
+        if self.stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        self.stamp = Some(stamp);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("floor reflection"),
+            color_attachments: &[Some(color_target(&self.color, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)))],
+            depth_stencil_attachment: depth_target(&self.depth, wgpu::StoreOp::Discard),
+            ..Default::default()
+        });
+        if m.visible && !m.instances().is_empty() {
+            pass.set_bind_group(0, frame, &[]);
+            pass.set_pipeline(pipeline);
+            let mut bound = Bound::default();
+            for part in &m.parts {
+                let p = &m.materials[part.material].params;
+                if p.alpha == Alpha::Opaque && !matches!(p.role, Role::Interior | Role::Ground) {
+                    m.draw_part(&mut pass, &mut bound, part, m.copies());
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Studio {
     pub reflection: Reflection,
     pub samples: Samples,
@@ -89,10 +132,7 @@ impl Studio {
             let load = if weight == 1. { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("studio resolve"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
-                })],
+                color_attachments: &[Some(color_target(target, load))],
                 ..Default::default()
             });
             pass.set_bind_group(0, &renderer.frame_group, &[]);

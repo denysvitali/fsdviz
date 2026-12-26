@@ -34,7 +34,30 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
-fn num(v: f64) -> J {
+/// Decodes `FSDVIZ_FSDLOG`, read a page at a time as in the browser.
+pub fn recording() -> (String, Log) {
+    let path = std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG");
+    let mut file = std::fs::File::open(&path).unwrap();
+    let mut b = LogBuilder::new();
+    let mut chunk = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        b.push(&chunk[..n]);
+    }
+    (path, b.finish().unwrap())
+}
+
+/// The path and the JSON of `FSDVIZ_GOLDEN`, if set.
+pub fn golden() -> Option<(String, J)> {
+    let path = std::env::var("FSDVIZ_GOLDEN").ok()?;
+    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap());
+    Some((path, serde_json::from_reader(file).unwrap()))
+}
+
+pub fn num(v: f64) -> J {
     serde_json::Number::from_f64(v).map_or(J::Null, J::Number)
 }
 
@@ -188,15 +211,13 @@ fn value(v: &Value) -> J {
     }
 }
 
-/// Numbers within 1e-6 relative (f32 vs f64 rounding), everything else exact.
-fn diff(path: &str, a: &J, b: &J, out: &mut Vec<String>) {
-    if out.len() > 40 {
-        return;
-    }
+/// Differences of two JSON values: numbers beyond `tol` (relative to
+/// max(1, |a|)), anything else unless equal.
+pub fn diff(path: &str, a: &J, b: &J, tol: f64, out: &mut Vec<String>) {
     match (a, b) {
         (J::Number(x), J::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-            if (x - y).abs() > 1e-6 * x.abs().max(1.0) {
+            if (x - y).abs() > tol * x.abs().max(1.0) {
                 out.push(format!("{path}: ts {x} rust {y}"));
             }
         }
@@ -205,13 +226,13 @@ fn diff(path: &str, a: &J, b: &J, out: &mut Vec<String>) {
                 out.push(format!("{path}: ts {} items rust {}", x.len(), y.len()));
             }
             for (i, (p, q)) in x.iter().zip(y).enumerate() {
-                diff(&format!("{path}[{i}]"), p, q, out);
+                diff(&format!("{path}[{i}]"), p, q, tol, out);
             }
         }
         (J::Object(x), J::Object(y)) => {
             for (k, p) in x {
                 match y.get(k) {
-                    Some(q) => diff(&format!("{path}.{k}"), p, q, out),
+                    Some(q) => diff(&format!("{path}.{k}"), p, q, tol, out),
                     None => out.push(format!("{path}.{k}: missing in rust")),
                 }
             }
@@ -220,6 +241,9 @@ fn diff(path: &str, a: &J, b: &J, out: &mut Vec<String>) {
         _ => out.push(format!("{path}: ts {a} rust {b}")),
     }
 }
+
+/// Rounding of f32 against f64.
+const TOLERANCE: f64 = 1e-6;
 
 fn read_at(file: &mut std::fs::File, offset: u64, size: usize) -> Vec<u8> {
     let mut buf = vec![0; size];
@@ -231,21 +255,10 @@ fn read_at(file: &mut std::fs::File, offset: u64, size: usize) -> Vec<u8> {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG (and FSDVIZ_GOLDEN) recordings"]
 fn parity() {
-    let path = std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG");
-    let mut file = std::fs::File::open(&path).unwrap();
     let base = LIVE.load(Relaxed);
     PEAK.store(base, Relaxed);
     let started = std::time::Instant::now();
-    let mut b = LogBuilder::new();
-    let mut chunk = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut chunk).unwrap();
-        if n == 0 {
-            break;
-        }
-        b.push(&chunk[..n]);
-    }
-    let log = b.finish().unwrap();
+    let (path, log) = recording();
     let elapsed = started.elapsed();
     let heap = log.heap();
     let total: usize = heap.iter().map(|h| h.1).sum();
@@ -260,10 +273,9 @@ fn parity() {
     for (k, v) in heap.iter().filter(|h| h.1 > 0) {
         println!("  {k:>12} {:>8.2} MiB", *v as f64 / 1048576.0);
     }
-    let Ok(golden) = std::env::var("FSDVIZ_GOLDEN") else { return };
-    let ts: J = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(golden).unwrap())).unwrap();
+    let Some((_, ts)) = golden() else { return };
     let cache = std::cell::RefCell::new((0, Vec::new()));
-    let file = std::cell::RefCell::new(file);
+    let file = std::cell::RefCell::new(std::fs::File::open(&path).unwrap());
     let record = |offset: u64, size: usize| {
         let block = super::block::lookup(&log.blocks, offset).unwrap();
         let mut hit = cache.borrow_mut();
@@ -287,7 +299,7 @@ fn parity() {
             continue;
         }
         let before = out.len();
-        diff(k, v, &rs[k], &mut out);
+        diff(k, v, &rs[k], TOLERANCE, &mut out);
         let n = v.as_array().map_or(1, Vec::len);
         println!("  {k:>14}: {n} {}", if out.len() == before { "ok" } else { "MISMATCH" });
     }
@@ -304,7 +316,7 @@ fn parity() {
             .collect();
         let times: f64 = r.packets.iter().map(|p| p.time).sum();
         let mine = json!({"count": r.packets.len(), "empty": r.empty, "unsupported": r.unsupported, "times": times, "status": status});
-        diff(&format!("channel {id}"), c, &mine, &mut out);
+        diff(&format!("channel {id}"), c, &mine, TOLERANCE, &mut out);
     }
     let samples = ts["samples"].as_array().unwrap();
     for s in samples {
@@ -322,8 +334,8 @@ fn parity() {
             "sequence": i.sequence.map(|v| v.to_string()), "ticks": i.ticks.map(|v| v.to_string()),
             "details": details,
         });
-        diff(&format!("sample {id}#{index}"), s, &mine, &mut out);
+        diff(&format!("sample {id}#{index}"), s, &mine, TOLERANCE, &mut out);
     }
     println!("  {} inspector samples, {} channels", samples.len(), log.channels.len());
-    assert!(out.is_empty(), "{}", out.join("\n"));
+    assert!(out.is_empty(), "{} mismatches\n{}", out.len(), out[..out.len().min(40)].join("\n"));
 }

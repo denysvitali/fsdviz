@@ -4,6 +4,7 @@
 use super::super::rounded_byte;
 pub use super::strokes::REFUGE;
 use super::{Grid, RIM, SIZE};
+use crate::analysis::geometry::foot;
 use crate::scenery::details::Class;
 use glam::Vec2;
 use std::ops::Range;
@@ -345,8 +346,7 @@ pub fn refuge(grid: Grid, out: &mut [u8], line: [Vec2; 2]) {
 }
 
 pub fn from_line(p: Vec2, [a, b]: [Vec2; 2]) -> f32 {
-    let ab = b - a;
-    p.distance(a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.))
+    p.distance(foot(p, a, b))
 }
 
 /// A disc rising to 255 within a metre across its rim, so a kerb line the

@@ -12,7 +12,7 @@ use crate::render::layers::env_mesh::to_world;
 use crate::render::layers::barriers::Built;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::{laid::{course::Seen, trunks::Trunk}, street_map::StreetMap};
-use crate::scenery::{canopy::Leaves, details::{Details, Fence, Nearby}, snap::Luma, tile, TileId};
+use crate::scenery::{canopy::Leaves, details::{Details, Fence, Nearby}, snap::photo::Luma, tile, TileId};
 use glam::{Mat4, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -106,10 +106,8 @@ pub struct Grove {
     share: usize,
 }
 
-fn from_world(pose: &PoseSample, [east, north]: [f64; 2]) -> Vec2 {
-    let (s, c) = pose.heading.sin_cos();
-    let (e, n) = (east - pose.east, north - pose.north);
-    Vec2::new((e * s - n * c) as f32, (-e * c - n * s) as f32)
+fn from_world(pose: &PoseSample, at: [f64; 2]) -> Vec2 {
+    pose.to_scene(at).map(|v| v as f32).into()
 }
 
 /// Where the building tiles of the chunks lie in the scene.

@@ -5,6 +5,7 @@
 //! roads keep a gap, to show what's below.
 use super::bridges::{Overhead, ALONGSIDE};
 use super::street_map::raster::Segment;
+use crate::analysis::geometry::{foot, length};
 use crate::scenery::details::Class;
 use glam::Vec2;
 
@@ -26,13 +27,8 @@ fn beside(p: Vec2, heading: Vec2, [a, b]: [Vec2; 2], reach: f32) -> Option<f32> 
     if p.cmplt(a.min(b) - reach).any() || p.cmpgt(a.max(b) + reach).any() || heading.perp_dot((b - a).normalize_or_zero()).abs() >= ALONGSIDE {
         return None;
     }
-    let ab = b - a;
-    let d = p.distance(a + ab * ((p - a).dot(ab) / ab.length_squared().max(1e-6)).clamp(0., 1.));
+    let d = p.distance(foot(p, a, b));
     (d <= reach).then_some(d)
-}
-
-fn length(line: &[Vec2]) -> f32 {
-    line.windows(2).map(|e| e[0].distance(e[1])).sum()
 }
 
 /// Metres of route running on `line`, apart from the samples `claimed` by

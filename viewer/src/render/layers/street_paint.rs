@@ -7,6 +7,7 @@ use super::parking::ParkingPaint;
 use super::street_map::{network::Network, strokes::Stroke, tiles};
 use super::underpass::{Cuts, Decks};
 use crate::render::frame::{Frame, SceneLayer, Toggle};
+use crate::render::gpu::linear;
 use crate::render::renderer::{Painter, Renderer};
 use crate::scenery::TileId;
 use bytemuck::{Pod, Zeroable};
@@ -127,8 +128,7 @@ impl Paint {
             layout: &layout, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), cull: None, depth_write: false,
         }, wgpu::PrimitiveTopology::TriangleStrip);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("street paint"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..Default::default()
+            address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::Repeat, ..linear("street paint")
         });
         Paint { kit, layout, pipeline, sampler, lanes, scanned, tiles: vec![], shown: false }
     }

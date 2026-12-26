@@ -3,7 +3,8 @@
 //! worker) and lands in the [`ScanAverages`] caches by key id, so a late
 //! result can't replace a newer streaming tail.
 use super::route::route_index;
-use super::terrain::{Key, ScanAverages, ScanChannel, Timeline};
+use super::terrain::average::ScanAverages;
+use super::terrain::{Key, ScanChannel, Timeline};
 use crate::log::Log;
 
 /// One channel of one anchor, prepared across idle frames.

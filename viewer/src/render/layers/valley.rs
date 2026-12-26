@@ -128,7 +128,7 @@ mod gpu {
         /// generation: the far terrain fades into the same panorama.
         pub sky: (&'a wgpu::Buffer, &'a wgpu::TextureView, &'a wgpu::Sampler, u64),
         /// Real buildings: no farmhouses where their tiles settled.
-        pub cover: &'a crate::render::layers::buildings_fit::Cover,
+        pub cover: &'a crate::render::layers::buildings_fit::cover::Cover,
         pub warmth: f32,
         pub urban: f32,
     }

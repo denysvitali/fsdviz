@@ -88,19 +88,7 @@ fn steady(mut line: Vec<Vec2>) -> Vec<Vec2> {
 
 /// Points about [`STEP`] metres apart along a line.
 fn even(line: &[Vec2]) -> Vec<Vec2> {
-    let n = (length(line) / STEP).round().max(1.);
-    let step = length(line) / n;
-    let (mut out, mut left) = (vec![line[0]], step);
-    for w in line.windows(2) {
-        let long = w[0].distance(w[1]);
-        while left < long && out.len() < n as usize {
-            out.push(w[0].lerp(w[1], left / long));
-            left += step;
-        }
-        left -= long;
-    }
-    out.push(line[line.len() - 1]);
-    out
+    lines::divided(line, (length(line) / STEP).round().max(1.))
 }
 
 impl Tunnel {

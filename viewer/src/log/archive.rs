@@ -279,22 +279,13 @@ fn numeric_pages_match_the_standard_codec_across_chunk_boundaries() {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG recording"]
 fn benchmark_cache() {
-    use std::io::Read;
     use std::time::{Duration, Instant};
 
-    let mut f = std::fs::File::open(std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG")).unwrap();
-    let mut b = super::LogBuilder::new();
-    let mut page = vec![0; 1 << 20];
     let started = Instant::now();
-    loop {
-        let n = f.read(&mut page).unwrap();
-        if n == 0 { break; }
-        b.push(&page[..n]);
-    }
-    let source = b.finish().unwrap();
+    let (_, source) = super::parity::recording();
     assert!(source.warning.is_empty());
     let cold = started.elapsed();
-    let mut copy = Log::default();
+    let (mut copy, mut page) = (Log::default(), vec![]);
     let (mut bytes, mut write, mut read) = (0, Duration::ZERO, Duration::ZERO);
     for i in 0..pages(&source) {
         let at = Instant::now();

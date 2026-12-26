@@ -13,8 +13,15 @@
 //! (`read_ahead`, one channel per idle frame) and refines the relief mesh to the
 //! view. With no recorded scans, one world section supplies a registered
 //! mesh, its inferred markings, tyre wear and raised roadside edges.
+mod backdrop;
+#[cfg(target_arch = "wasm32")]
+mod loader;
+
+use self::backdrop::Backdrop;
+#[cfg(target_arch = "wasm32")]
+use self::loader::RasterLoader;
 use super::barriers::Barriers;
-use super::env_gpu::{Binding, Kit, Shader};
+use super::env_gpu::Kit;
 use super::env_light::sky_alignment;
 use super::horizon_gpu::Skyline;
 use super::paint::{FlatUniform, PaintGpu, PaintSlot, PaintSource, Pooled};
@@ -32,7 +39,8 @@ use crate::analysis::road_paint::{paint_rules, PaintRules};
 use crate::analysis::road_view::{RoadView, Scenery, View as RoadViewCamera};
 use crate::analysis::scan_worker;
 use crate::analysis::surface::Surface;
-use crate::analysis::terrain::{Brackets, Key, RasterError, ScanAverages, ScanChannel, Timeline, COUNT, HEIGHT, WIDTH};
+use crate::analysis::terrain::average::ScanAverages;
+use crate::analysis::terrain::{Brackets, Key, RasterError, ScanChannel, Timeline, COUNT, HEIGHT, WIDTH};
 use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -58,96 +66,6 @@ pub struct EnvState {
 /// The environment's decisions (settlement and town fields), shared
 /// by env.rs (None until it first runs: open country).
 pub type EnvLink = Rc<Cell<Option<EnvState>>>;
-
-/// Fast rendering's background while playing (paint.wgsl `fs_backdrop`).
-struct Backdrop {
-    layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
-    module: Shader,
-    sampler: wgpu::Sampler,
-    texture: Option<(wgpu::Texture, wgpu::BindGroup)>,
-}
-
-impl Backdrop {
-    fn new(kit: &Kit) -> Backdrop {
-        let module = kit.paint_module();
-        let layout = kit.layout("road backdrop", &[(11, Binding::Texture), (12, Binding::Sampler)]);
-        let pipeline = Self::build(kit, &module, &layout);
-        let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("road backdrop"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        Backdrop { layout, pipeline, module, sampler, texture: None }
-    }
-
-    fn build(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
-        let layout = kit.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("road backdrop"),
-            bind_group_layouts: &[Some(&kit.res.frame_layout), Some(layout)],
-            immediate_size: 0,
-        });
-        crate::render::gpu::render_pipeline(&kit.device, &wgpu::RenderPipelineDescriptor {
-            label: Some("road backdrop"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: module.module(kit.target), entry_point: Some("vs_backdrop"), compilation_options: Default::default(), buffers: &[] },
-            fragment: Some(wgpu::FragmentState {
-                module: module.module(kit.target),
-                entry_point: Some("fs_backdrop"),
-                compilation_options: Default::default(),
-                targets: &[Some(kit.target.format.into())],
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::render::gpu::DEPTH,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: kit.target.samples, ..Default::default() },
-            multiview_mask: None,
-            cache: None,
-        })
-    }
-
-    fn upload(&mut self, kit: &Kit, rgba: &[u8], w: u32, h: u32) {
-        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-        if self.texture.as_ref().is_none_or(|(t, _)| t.size() != size) {
-            let texture = kit.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("road view"),
-                size,
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let view = texture.create_view(&Default::default());
-            let group = kit.group(
-                "road backdrop",
-                &self.layout,
-                &[(11, wgpu::BindingResource::TextureView(&view)), (12, wgpu::BindingResource::Sampler(&self.sampler))],
-            );
-            self.texture = Some((texture, group));
-        }
-        if let Some((t, _)) = &self.texture {
-            kit.queue.write_texture(
-                t.as_image_copy(),
-                rgba,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: None },
-                size,
-            );
-        }
-    }
-
-    fn bytes(&self) -> u64 {
-        self.texture.as_ref().map_or(0, |(t, _)| u64::from(t.width()) * u64::from(t.height()) * 4)
-    }
-}
 
 /// The GPU half, called by the renderer inside its passes.
 struct RoadPainter {
@@ -182,11 +100,7 @@ impl Painter for RoadPainter {
     }
 
     fn sky(&self, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        let Some((_, group)) = self.backdrop.texture.as_ref().filter(|_| self.projected) else { return false };
-        pass.set_pipeline(&self.backdrop.pipeline);
-        pass.set_bind_group(1, group, &[]);
-        pass.draw(0..3, 0..1);
-        true
+        self.projected && self.backdrop.draw(pass)
     }
 
     fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -287,177 +201,6 @@ impl Analysis {
             crossings: Crossings::default(),
         }
     }
-}
-
-#[cfg(target_arch = "wasm32")]
-type ReadyBlock = (crate::log::block::Block, Option<Rc<Vec<u8>>>);
-
-#[cfg(target_arch = "wasm32")]
-#[derive(Default)]
-struct RasterLoader {
-    ready: Rc<RefCell<Vec<ReadyBlock>>>,
-    in_flight: std::collections::HashSet<u64>,
-    failed: std::collections::HashSet<u64>,
-    had_miss: bool,
-    scratch: Vec<u8>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl RasterLoader {
-    fn reset(&mut self) {
-        self.ready.borrow_mut().clear();
-        self.in_flight.clear();
-        self.failed.clear();
-        self.had_miss = false;
-    }
-
-    fn drain(&mut self, log: &crate::log::model::Log) -> (bool, bool) {
-        let done: Vec<_> = self.ready.borrow_mut().drain(..).collect();
-        let (mut rasters, mut contours) = (false, false);
-        for (block, result) in done {
-            self.in_flight.remove(&block.physical);
-            match result {
-                Some(data) => {
-                    let (r, c) = extract_block_data(log, block, &data, &mut self.scratch);
-                    rasters |= r;
-                    contours |= c;
-                }
-                None => {
-                    self.failed.insert(block.physical);
-                }
-            }
-        }
-        (rasters, contours)
-    }
-
-    fn fetch(&mut self, file: &crate::render::frame::RecordFile, log: &crate::log::model::Log, time: f64, playing: bool, signals_only: bool) {
-        let mut targets = log.raster_cache.take_wanted();
-        targets.extend(log.contour_cache.take_wanted());
-        if !targets.is_empty() {
-            self.had_miss = true;
-        }
-        // Prefetch a few seconds around the playhead so sequential playback stays hit-free.
-        let back = if playing { 0.5 } else { 1.5 };
-        let until = time + if playing { 6.0 } else { 2.5 };
-        if !signals_only {
-            if let Some(start) = log.raster.index_at((time - back).max(0.0)) {
-                let mut i = start;
-                while i < log.raster.len() && log.raster.time(i) <= until {
-                    let scan = log.raster.value(i);
-                    for blob in [Some(scan.value), scan.area].into_iter().flatten() {
-                        if let Some((offset, _)) = blob.record() {
-                            if !log.raster_cache.contains(offset) {
-                                targets.push(offset);
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-        }
-        if let Some(start) = log.proximity_records.index_at((time - back).max(0.0)) {
-            let mut i = start;
-            let mut skip_before = 0u64;
-            while i < log.proximity_records.len() && log.proximity_records.time(i) <= until {
-                if let Some((offset, _)) = log.proximity_records.value(i).record() {
-                    if offset >= skip_before && !log.contour_cache.contains(offset) {
-                        targets.push(offset);
-                        if let Some(b) = crate::log::block::lookup(&log.blocks, offset) {
-                            skip_before = b.logical + b.size as u64;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        // A seek waits for all that the roadside remembers (barriers/memory.rs).
-        let most = if playing { 2 } else { 5 };
-        for offset in targets {
-            if self.in_flight.len() >= most {
-                break;
-            }
-            let Some(block) = crate::log::block::lookup(&log.blocks, offset) else { continue };
-            if self.in_flight.contains(&block.physical) || self.failed.contains(&block.physical) {
-                continue;
-            }
-            self.in_flight.insert(block.physical);
-            let (file, ready) = (file.clone(), self.ready.clone());
-            wasm_bindgen_futures::spawn_local(async move {
-                let res = file.read_block(offset).await.ok().map(|(_, data)| data);
-                ready.borrow_mut().push((block, res));
-            });
-        }
-    }
-}
-
-#[cfg(target_arch = "wasm32")]
-fn extract_block_data(
-    log: &crate::log::model::Log,
-    block: crate::log::block::Block,
-    data: &[u8],
-    scratch: &mut Vec<u8>,
-) -> (bool, bool) {
-    let end = block.logical + block.size as u64;
-    let n = log.raster.len();
-    let mut lo = 0;
-    let mut hi = n;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if log.raster.value(mid).value.record().map_or(0, |(o, _)| o) < block.logical {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut rasters = false;
-    for i in lo.saturating_sub(2)..n {
-        let scan = log.raster.value(i);
-        if scan.value.record().is_some_and(|(o, _)| o >= end) {
-            break;
-        }
-        for blob in [Some(scan.value), scan.area].into_iter().flatten() {
-            let crate::log::model::Blob::Record { offset, size, start, len } = blob else { continue };
-            if offset < block.logical || offset + u64::from(size) > end {
-                continue;
-            }
-            let Ok(record) = block.record(data, offset, size as usize) else { continue };
-            let Ok(payload) = crate::log::decode::record_payload(record, scratch) else { continue };
-            if let Some(bytes) = payload.get(start as usize..start as usize + len as usize) {
-                log.raster_cache.insert(offset, bytes);
-                rasters = true;
-            }
-        }
-    }
-    // Type 15 proximity contours live in the same 2-second blocks: extract them for free.
-    let pn = log.proximity_records.len();
-    let (mut lo, mut hi) = (0, pn);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if log.proximity_records.value(mid).record().map_or(0, |(o, _)| o) < block.logical {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let mut contours = false;
-    for i in lo..pn {
-        let crate::log::model::Blob::Record { offset, size, start, len } = *log.proximity_records.value(i) else { continue };
-        if offset >= end {
-            break;
-        }
-        if offset < block.logical || offset + u64::from(size) > end {
-            continue;
-        }
-        let Ok(record) = block.record(data, offset, size as usize) else { continue };
-        let Ok(payload) = crate::log::decode::record_payload(record, scratch) else { continue };
-        if let Some(bytes) = payload.get(start as usize..start as usize + len as usize) {
-            if let Some(parsed) = crate::log::decode::parse_contour(bytes) {
-                log.contour_cache.insert(offset, parsed);
-                contours = true;
-            }
-        }
-    }
-    (rasters, contours)
 }
 
 pub struct Road {
@@ -984,7 +727,7 @@ impl SceneLayer for Road {
             p.surface.retarget(&kit);
             p.paint_gpu.retarget(&kit);
             p.wear.retarget(&kit);
-            p.backdrop.pipeline = Backdrop::build(&kit, &p.backdrop.module, &p.backdrop.layout);
+            p.backdrop.retarget(&kit);
             p.skyline = None;
             self.view_key = None;
         }

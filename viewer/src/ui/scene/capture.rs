@@ -6,7 +6,7 @@ use super::{Asset, Frame, HtmlCanvasElement, Layers, RecordFile, Scene, View};
 use crate::{
     analysis::{celestial, forecast, pose::{display_pose, Poses}},
     log::{block::{Block, HEADER, MAGIC}, frame::parse_in_block, Log, LogBuilder},
-    render::quality::{LiveBudget, LiveLighting},
+    render::{camera::Shot, quality::{LiveBudget, LiveLighting}},
     scenery::{web::WebSource, Limits, Scenery},
     ui::{car, layers::{DisplayMode, Layer}, live::Window},
 };
@@ -36,7 +36,7 @@ pub struct Capture {
 /// of the export frame rate. Only an explicit replay uses later poses.
 fn overview_shot(
     log: &Log, time: f64, aim: &mut (f64, Vec3), aspect: f32, driven: Option<&[forecast::ForecastPoint]>,
-) -> super::camera::Shot {
+) -> Shot {
     let mut goal = Vec3::new(0., 0., -4.);
     if let Some(path) = driven {
         // Centre the bend, not the faraway end of the road. Leave room
@@ -60,7 +60,7 @@ fn overview_shot(
     let dt = time - aim.0;
     let target = if (0. ..=0.5).contains(&dt) { aim.1.lerp(goal, 1. - (-dt as f32 * 3.).exp()) } else { goal };
     *aim = (time, target);
-    super::camera::Shot {
+    Shot {
         eye: target + Vec3::new(0., 28., 16.),
         focus: Vec3::Y * 0.8,
         target,

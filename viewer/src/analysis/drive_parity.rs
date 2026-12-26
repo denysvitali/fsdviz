@@ -6,8 +6,6 @@
 //! motion, velocity, bodies and trails at sampled times).
 //!
 //! `FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_GOLDEN=analysis.json cargo test --release --lib drive_parity -- --ignored --nocapture`
-use std::io::Read;
-
 use serde_json::{json, Value as J};
 
 use super::autopilot::autopilot;
@@ -23,11 +21,8 @@ use super::traffic_body::{shape, traffic_bodies};
 use super::trails::trails;
 use super::valley::Corridor;
 use super::velocity::velocity;
-use crate::log::{Log, LogBuilder};
-
-fn num(v: f64) -> J {
-    serde_json::Number::from_f64(v).map_or(J::Null, J::Number)
-}
+use crate::log::parity::{diff, golden, num, recording};
+use crate::log::Log;
 
 fn opt(v: Option<f64>) -> J {
     v.map_or(J::Null, num)
@@ -137,54 +132,14 @@ fn dump(log: &Log) -> J {
     out
 }
 
-/// Differences between two JSON values, numbers within `tol` (relative
-/// to max(1, |a|)).
-fn diff(path: &str, a: &J, b: &J, tol: f64, out: &mut Vec<String>) {
-    match (a, b) {
-        (J::Number(x), J::Number(y)) => {
-            let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
-            if (x - y).abs() > tol * x.abs().max(1.0) {
-                out.push(format!("{path}: ts {x} rs {y}"));
-            }
-        }
-        (J::Array(x), J::Array(y)) => {
-            if x.len() != y.len() {
-                out.push(format!("{path}: ts {} items, rs {}", x.len(), y.len()));
-            }
-            for (i, (x, y)) in x.iter().zip(y).enumerate() {
-                diff(&format!("{path}[{i}]"), x, y, tol, out);
-            }
-        }
-        (J::Object(x), J::Object(y)) => {
-            for (k, v) in x {
-                diff(&format!("{path}.{k}"), v, y.get(k).unwrap_or(&J::Null), tol, out);
-            }
-        }
-        _ if a != b => out.push(format!("{path}: ts {a} rs {b}")),
-        _ => {}
-    }
-}
-
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_GOLDEN recordings"]
 fn drive_parity() {
-    let path = std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG");
-    let mut file = std::fs::File::open(&path).unwrap();
-    let mut b = LogBuilder::new();
-    let mut chunk = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut chunk).unwrap();
-        if n == 0 {
-            break;
-        }
-        b.push(&chunk[..n]);
-    }
-    let log = b.finish().unwrap();
+    let (path, log) = recording();
     let started = std::time::Instant::now();
     let rs = dump(&log);
     println!("{path}: analysis in {:.2?}", started.elapsed());
-    let golden = std::env::var("FSDVIZ_GOLDEN").expect("FSDVIZ_GOLDEN");
-    let ts: J = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(golden).unwrap())).unwrap();
+    let (_, ts) = golden().expect("FSDVIZ_GOLDEN");
     let mut all = 0;
     for (k, v) in ts.as_object().unwrap() {
         // Track sums: interpolated tracks are float32 in the Rust log.

@@ -3,7 +3,7 @@
 //! confidence, height and what it is to people on foot ([`footing`]). Texels lie on fixed cells of the pose plane, so a
 //! new scan changes only what it taught.
 use super::super::rounded_byte;
-use crate::analysis::barriers::memory::{CELL, SIZE as CELLS};
+use crate::analysis::barriers::evidence::{CELL, SIZE as CELLS};
 use crate::analysis::barriers::outline::Lip;
 use glam::{Mat4, Vec2};
 use std::rc::Rc;

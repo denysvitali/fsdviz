@@ -39,7 +39,7 @@ struct Leaf {
 }
 
 @group(1) @binding(8) var<uniform> aerial: Aerial;
-@group(1) @binding(9) var<uniform> leaves: array<Leaf, 112>; // aerial_gpu.rs SLOTS
+@group(1) @binding(9) var<uniform> leaves: array<Leaf, 112>; // aerial_gpu/painter.rs SLOTS
 // Patches of the raised mesh: leaf << 16 | south << 8 | east.
 @group(1) @binding(19) var<uniform> mesh: array<vec4u, 512>;
 @group(2) @binding(0) var photo: texture_2d<f32>;
@@ -97,7 +97,7 @@ struct RaisedOut {
 const FLAT: f32 = 0.02;
 
 // A leaf has `masked.y`² squares, a patch of it 8², six vertices each
-// (aerial_gpu.rs `PATCH`).
+// (aerial_gpu/ground.rs `PATCH`).
 @vertex
 fn vs_raised(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -> RaisedOut {
     let own = mesh[nth / 4u][nth % 4u];
@@ -188,7 +188,7 @@ fn path_point(k: u32) -> vec2f {
 }
 
 // Metres beyond the perceived road's edge (negative on it):
-// RoadMask::beyond in aerial.rs.
+// RoadMask::beyond in aerial/mask.rs.
 fn frontage_at(ahead: f32) -> vec4f {
     let station = clamp((ahead + 24.0) * 0.25, 0.0, 23.0);
     let i = u32(station + 0.5);

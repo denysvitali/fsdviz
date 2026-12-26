@@ -4,8 +4,6 @@
 //! throwaway TypeScript dumper over the same file.
 //!
 //! `FSDVIZ_FSDLOG=town.fsdv2 FSDVIZ_GOLDEN=paint-town.json cargo test --release --lib paint_parity -- --ignored --nocapture`
-use std::io::Read;
-
 use serde_json::Value as J;
 
 use super::barriers::raised_edges;
@@ -16,7 +14,7 @@ use super::road_paint::paint_rules;
 use super::signal_map::SignalMap;
 use super::signs::road_symbols;
 use super::terrain::COUNT;
-use crate::log::{lz4, LogBuilder};
+use crate::log::{lz4, parity::{golden, recording}};
 
 fn nums(v: &J) -> Vec<f64> {
     v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap_or(f64::NAN)).collect()
@@ -79,20 +77,8 @@ fn line_row(l: &Line) -> Vec<f64> {
 #[test]
 #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_GOLDEN recordings"]
 fn paint_parity() {
-    let path = std::env::var("FSDVIZ_FSDLOG").expect("FSDVIZ_FSDLOG");
-    let golden = std::env::var("FSDVIZ_GOLDEN").expect("FSDVIZ_GOLDEN");
-    let mut file = std::fs::File::open(&path).unwrap();
-    let mut b = LogBuilder::new();
-    let mut chunk = vec![0; 1 << 20];
-    loop {
-        let n = file.read(&mut chunk).unwrap();
-        if n == 0 {
-            break;
-        }
-        b.push(&chunk[..n]);
-    }
-    let log = b.finish().unwrap();
-    let ts: J = serde_json::from_reader(std::io::BufReader::new(std::fs::File::open(golden).unwrap())).unwrap();
+    let (path, log) = recording();
+    let (_, ts) = golden().expect("FSDVIZ_GOLDEN");
 
     let rules = paint_rules(log.route.first().map(|f| (f.lat, f.lon)));
     let r = &ts["rules"];

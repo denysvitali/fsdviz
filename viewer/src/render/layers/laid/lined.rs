@@ -4,10 +4,11 @@
 //! and go ahead of it. So each band is judged once, by all that was measured
 //! there.
 use super::kerb::rank;
-use super::{all_poses, texel, to_scene, Band, Span, BAND, DRIVEN_HALF_WIDTH};
+use super::{all_poses, texel, Band, Span, BAND, DRIVEN_HALF_WIDTH};
 use super::trunks::{posts, Stood};
 use super::walks::EACH;
-use crate::analysis::barriers::memory::{gather, CELL, SIZE};
+use crate::analysis::barriers::evidence::{CELL, SIZE};
+use crate::analysis::barriers::memory::gather;
 use crate::analysis::barriers::outline::{lip_along, Hash, Lip, STEP};
 use crate::analysis::pose::{drive_poses, with_poses};
 use crate::analysis::route::{Pose, Timed};
@@ -62,7 +63,7 @@ pub(super) fn look(log: &Log, stretch: Span, band: &Band, width: impl Fn(f64) ->
         let first: Vec<_> = places.iter().map(|&(place, [width, mapped])| {
             let from = (width[side] - NEAR[0]).max(DRIVEN_HALF_WIDTH - 0.5);
             let steps = ((width[side].max(mapped[side]) + NEAR[1] - from) / 0.25) as usize;
-            let blocked = |off: &f64| area.zip(texel(to_scene(&band.origin, at(place, *off)))).is_some_and(|(a, i)| a[i] > EDGE);
+            let blocked = |off: &f64| area.zip(texel(band.origin.to_scene(at(place, *off)))).is_some_and(|(a, i)| a[i] > EDGE);
             (0..=steps).map(|k| from + 0.25 * k as f64).find(blocked)
         }).collect();
         let mut off: Vec<_> = first.iter().zip(&places).map(|(first, (_, [width, _]))| first.unwrap_or(width[side])).collect();

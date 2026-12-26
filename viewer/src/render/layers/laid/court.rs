@@ -2,7 +2,7 @@
 //! yard. Maps rarely know it. A vehicle off the road is no proof of paving
 //! by itself. The car has to see a way onto it, and something that a meadow
 //! doesn't have: open ground around a vehicle, a wall beside it or a row.
-use super::{all_poses, to_plane, to_scene, Place, Span, Track, BAND, HINDSIGHT};
+use super::{all_poses, to_plane, Place, Span, Track, BAND, HINDSIGHT};
 use crate::analysis::barriers::off_tracks;
 use crate::analysis::pose::{drive_poses, pose_at, with_poses, PoseSample};
 use crate::analysis::route::{Pose, Timed};
@@ -181,7 +181,7 @@ impl Beside {
     /// The paving this band's own vehicles stand on. `area` is channel 107
     /// around `origin`.
     pub(super) fn court(&self, origin: &PoseSample, area: &[u8]) -> Option<Court> {
-        let share = |p: [f64; 2]| share(area, to_scene(origin, p));
+        let share = |p: [f64; 2]| share(area, origin.to_scene(p));
         let rows = self.rows(share);
         if rows.is_empty() { return None; }
         let ground = Ground::new(&rows, self, share);

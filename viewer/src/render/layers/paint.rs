@@ -26,8 +26,10 @@ use crate::analysis::line_class::{ShortDashes, Votes, SPAN};
 use crate::analysis::pose::{interpolate, relative, PoseSample, Relative};
 use crate::analysis::road_paint::PaintRules;
 use crate::analysis::route::LocalPose;
-use crate::analysis::terrain::{unpack_channel, Key, ScanAverages, ScanChannel, Timeline, COUNT};
+use crate::analysis::terrain::average::ScanAverages;
+use crate::analysis::terrain::{unpack_channel, Key, ScanChannel, Timeline, COUNT};
 use crate::log::model::Log;
+use crate::render::gpu;
 use crate::render::light::linear;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -289,20 +291,12 @@ impl PaintGpu {
         ]);
         let pipeline = Self::build(kit, &module, &layout);
         let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("paint tile"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
+            ..gpu::linear("paint tile")
         });
-        let clamp = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("seen paint"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let clamp = kit.device.create_sampler(&gpu::linear("seen paint"));
         PaintGpu { kit: kit.clone(), module, layout, pipeline, sampler, clamp, seen }
     }
 

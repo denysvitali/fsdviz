@@ -1,7 +1,7 @@
 //! Compare road edges at the same place in the pose plane. The previous
 //! two *unfiltered* fits vote with the new one. A corrected edge is never
 //! fed back as evidence, so a seek can reproduce the whole decision.
-use super::memory::{CELL, SIZE};
+use super::evidence::{CELL, SIZE};
 use super::outline::Lip;
 use glam::Vec2;
 use std::collections::VecDeque;

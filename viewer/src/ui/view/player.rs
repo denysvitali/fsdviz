@@ -5,34 +5,33 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use super::footer::Footer;
-use super::forecast_panel::ForecastPanel;
+use super::camera_picker::CameraPicker;
 use super::inspector::ApeInspector;
 use super::instruments::Instruments;
 use super::layers_panel::LayersPanel;
+use super::readout::Readout;
 use super::route_map::RouteMap;
 use super::clip::{self, Clip};
-use super::scene::{Frame, Scene};
+use crate::ui::scene::{Frame, Scene};
 use crate::render::frame::Status;
 use super::state::State;
 use super::time_machine::TimeMachine;
+use super::track_panel::TrackPanel;
 use super::{aria as pressed, Icon, Shared};
 use crate::ui::icons;
-use crate::render::camera::View;
+use crate::render::now_ms;
 use crate::render::frame::RecordFile;
 use crate::render::touch::{Gesture, Tap};
 use crate::analysis::ride::driving;
-use crate::ui::car::{self, Camera, CAMERAS};
+use crate::ui::car::{self, Camera};
 use crate::ui::chrome::Chrome;
 use crate::render::{assets::{self, Asset}, garage};
 use crate::ui::layers::{Layer, Layers};
 use crate::ui::live::Clock;
 use crate::render::trace;
-use crate::ui::timeline::{FileUpdates, FpsMeter, FrameCosts, Graphics, Playback};
+use crate::ui::pacing::{FpsMeter, FrameCosts, Graphics, Playback};
+use crate::ui::timeline::FileUpdates;
 use wasm_bindgen::{closure::Closure, JsCast};
-
-pub(super) fn now() -> f64 {
-    window().performance().map_or(0.0, |p| p.now())
-}
 
 /// `?pin-detail` (scripts/replay-frames.mjs): car mode keeps its top
 /// detail on slow software renderers.
@@ -44,24 +43,17 @@ fn reduced_motion() -> bool {
     window().match_media("(prefers-reduced-motion: reduce)").ok().flatten().is_some_and(|q| q.matches())
 }
 
+/// Sets a signal only if that changes it: the loop runs every frame.
+fn show<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, value: T) {
+    if signal.with_untracked(|v| *v != value) {
+        signal.set(value);
+    }
+}
+
 /// Keyboard focus is on a stage control: its overlays stay.
 fn keyboard_inside(stage: NodeRef<leptos::html::Section>) -> bool {
     let (Some(stage), Some(active)) = (stage.get_untracked(), document().active_element()) else { return false };
     stage.contains(Some(&active)) && active.matches(":focus-visible").unwrap_or(false)
-}
-
-fn icon_for(c: Camera) -> icons::Icon {
-    let Camera::Preset(v) = c else { return icons::DEVICE_TABLET };
-    match v {
-        View::Director => icons::CAMERA,
-        View::Follow => icons::CAR,
-        View::Driver => icons::STEERING_WHEEL,
-        View::Wide => icons::ARROWS_DIAGONAL,
-        View::Overhead => icons::DRONE,
-        View::Orbit => icons::ROTATE_360,
-        View::Detail => icons::FOCUS_2,
-        View::Roadside => icons::ROAD_SIGN,
-    }
 }
 
 #[component]
@@ -207,7 +199,7 @@ pub fn Player(
                         ready.set(true);
                     }
                 }
-                Err(e) if restarts > 0 => restart(graphics.get_untracked().lost(now()), &e),
+                Err(e) if restarts > 0 => restart(graphics.get_untracked().lost(now_ms()), &e),
                 Err(e) => {
                     error.set(format!("Could not start 3D replay · {e}"));
                     s.playing.set(false);
@@ -264,9 +256,9 @@ pub fn Player(
     // waiting at the edge of streamed data, elapsed wall time is dropped.
     let mut meter: Option<(FpsMeter, FrameCosts)> = None;
     let playback = StoredValue::new(Playback::default());
-    let visible_since = StoredValue::new(now());
+    let visible_since = StoredValue::new(now_ms());
     let visibility = window_event_listener(ev::visibilitychange, move |_| {
-        visible_since.set_value(now());
+        visible_since.set_value(now_ms());
         s.first_frame.set_value(true);
         playback.update_value(Playback::reset);
     });
@@ -283,7 +275,7 @@ pub fn Player(
     let lost = move || scene.with_value(|sc| sc.as_ref().is_some_and(Scene::lost));
     // Keep this independent of both requestAnimationFrame and the HUD.
     let watch = move || {
-        let t = now();
+        let t = now_ms();
         adapt(t, false);
         if document().hidden() {
             return;
@@ -299,14 +291,14 @@ pub fn Player(
         let wait = drawing.map_or(0., |start| t - start.max(visible_since.get_value()));
         if let Some(next) = graphics.get_untracked().stalled(wait) {
             restart(Some(next), "");
-        } else if waiting.get_untracked() != (wait >= 2000.) {
-            waiting.set(wait >= 2000.);
+        } else {
+            show(waiting, wait >= 2000.);
         }
     };
     if let Ok(timer) = set_interval_with_handle(watch, std::time::Duration::from_millis(500)) {
         on_cleanup(move || timer.clear());
     }
-    let mut previous = now();
+    let mut previous = now_ms();
     // The browser's own time for a frame is even. When its callback runs
     // depends on what else the page is doing, which would show as judder.
     fn schedule(mut frame: impl FnMut(f64) -> bool + 'static) {
@@ -326,7 +318,7 @@ pub fn Player(
     schedule(move |t| {
         trace::end_frame();
         let _span = trace::span("player");
-        let began = now();
+        let began = now_ms();
         // Stop once the player is gone.
         let Some(playing) = s.playing.try_get_untracked() else {
             return false;
@@ -338,9 +330,7 @@ pub fn Player(
         if !room || lost() || (graphics.get_untracked().restarts > 0 && loading.get_untracked()) {
             return true;
         }
-        if waiting.get_untracked() {
-            waiting.set(false);
-        }
+        show(waiting, false);
         let mut seconds = Playback::elapsed(t - previous);
         previous = t;
         if playing && s.first_frame.get_value() {
@@ -351,9 +341,7 @@ pub fn Player(
         if t - polled >= 500.0 {
             polled = t;
             if let Some(st) = scene.with_value(|sc| sc.as_ref().map(Scene::status)) {
-                if status.get_untracked() != st {
-                    status.set(st);
-                }
+                show(status, st);
             }
         }
         if !error.get_untracked().is_empty() {
@@ -385,21 +373,9 @@ pub fn Player(
             records: file_updates.revision(t, d.records(), ahead),
             ego_lamps: crate::render::layers::indicators::active_lamps(d.turn_signal(next), playing),
             layers,
-            selection: if s.clean.get_untracked() {
-                None
-            } else {
-                selection
-            },
-            follow: if s.lock.get_untracked() {
-                selection
-            } else {
-                None
-            },
-            cursor: if s.machine.get_untracked() {
-                None
-            } else {
-                s.cursor.get_untracked()
-            },
+            selection: selection.filter(|_| !s.clean.get_untracked()),
+            follow: selection.filter(|_| s.lock.get_untracked()),
+            cursor: s.cursor.get_untracked().filter(|_| !s.machine.get_untracked()),
             playing,
             // The live look keeps its own budget, paused or not.
             moving: playing || (streaming && !following) || s.camera.get_untracked() == Camera::Car,
@@ -444,7 +420,7 @@ pub fn Player(
             if loading.get_untracked() && !playing && preview_at.is_none_or(|at| t < at)
                 && sc.prepare_opening(&frame, &d, t)
             {
-                preview_at.get_or_insert_with(|| now() + 500.);
+                preview_at.get_or_insert_with(|| now_ms() + 500.);
                 return;
             }
             car_clock.update_value(|clock| match clock {
@@ -468,21 +444,16 @@ pub fn Player(
                 }
             });
             if drew || !playing {
-                let show = caption.update(next, playing, sc.plan_overlaps_wall());
-                if wall_overlap.get_untracked() != show { wall_overlap.set(show); }
+                show(wall_overlap, caption.update(next, playing, sc.plan_overlaps_wall()));
             }
         });
-        if ego_lamps.get_untracked() != frame.ego_lamps {
-            ego_lamps.set(frame.ego_lamps);
-        }
+        show(ego_lamps, frame.ego_lamps);
         if drew {
             clip.with_value(|c| {
                 if let Some(c) = c {
                     c.draw(t, &d, &frame, wall_overlap.get_untracked());
                 }
             });
-        }
-        if drew {
             adapt(t, true);
         }
         if measuring {
@@ -490,7 +461,7 @@ pub fn Player(
                 trace::enable(trace::Reader::Overlay, true);
                 (FpsMeter::start(t), FrameCosts::default())
             });
-            costs.record(t, drew.then(|| now() - began), gpu_ms);
+            costs.record(t, drew.then(|| now_ms() - began), gpu_ms);
             if let Some(rate) = frames.frame(t, drew) {
                 stats.set(Some(costs.label(t, rate, crate::web::wasm_memory(), trace::slowest())));
             }
@@ -507,14 +478,8 @@ pub fn Player(
             && s.cursor.get_untracked().is_none()
             && s.selection.get_untracked().is_none()
             && !keyboard_inside(stage);
-        let h = chrome.try_update_value(|c| c.tick(t, auto)).unwrap_or(false);
-        if hidden.get_untracked() != h {
-            hidden.set(h);
-        }
-        let gone = chrome.with_value(|c| c.faded(t));
-        if faded.get_untracked() != gone {
-            faded.set(gone);
-        }
+        show(hidden, chrome.try_update_value(|c| c.tick(t, auto)).unwrap_or(false));
+        show(faded, chrome.with_value(|c| c.faded(t)));
         if playing {
             if next != time {
                 s.time.set(next);
@@ -544,14 +509,15 @@ pub fn Player(
     // step, Escape closes what's open (the expanded map first).
     let keys = window_event_listener(ev::keydown, move |e| {
         // Any key shows hidden overlays first: Tab must reach them.
-        chrome.update_value(|c| c.wake(now()));
+        chrome.update_value(|c| c.wake(now_ms()));
         hidden.set(false);
         let code = e.code();
-        if code == "KeyM" && !e.repeat() && !e.alt_key() && !e.ctrl_key() && !e.meta_key() {
+        let bare = !e.repeat() && !e.alt_key() && !e.ctrl_key() && !e.meta_key();
+        if code == "KeyM" && bare {
             s.layers.update(|l| *l = l.toggle(Layer::SignalsOnly));
             return;
         }
-        if code == "KeyT" && !e.repeat() && !e.alt_key() && !e.ctrl_key() && !e.meta_key() {
+        if code == "KeyT" && bare {
             s.layers.update(|l| *l = l.next_light());
             return;
         }
@@ -601,59 +567,6 @@ pub fn Player(
     );
     on_cleanup(move || fs.remove());
 
-    // The driving readout stays on screen when the controls fade.
-    // Slow the routine numbers, never a warning or a change of state.
-    let speed_text = Memo::new(move |_| {
-        let (t, playing) = (time.get(), s.playing.get());
-        s.drive
-            .with(|d| crate::ui::forecast::shown_speed(&d.log(), t, playing))
-            .map_or("—".to_string(), |v| format!("{:.1}", v.abs()))
-    });
-    let gear = Memo::new(move |_| {
-        let t = time.get();
-        s.drive.with(|d| d.gear_at(t))
-    });
-    let unknown = Memo::new(move |_| {
-        let t = s.time.get();
-        s.layers.get().has(Layer::ParkAssist) && s.drive.with(|d| d.clearance_unknown(t))
-    });
-    let traffic_warning = Memo::new(move |_| {
-        let t = s.time.get();
-        s.drive.with(|d| d.traffic_warning(t))
-    });
-    let limit = Memo::new(move |_| {
-        let t = time.get();
-        s.drive.with(|d| d.log().map_edge(t).map(|e| e.limit)).filter(|&l| l > 0)
-    });
-    let intent = Memo::new(move |_| {
-        let t = time.get();
-        s.drive.with(|d| d.intent_at(t))
-    });
-    let planned = Memo::new(move |_| intent.get().next.map(|v| {
-        let now = s.drive.with_untracked(|d| d.speed_at(time.get_untracked())).map_or(0., |v| f64::from(v).abs());
-        (if v < now { "down" } else { "up" }, format!("{v:.0}"))
-    }));
-    let gap = Memo::new(move |_| intent.get().gap.map(|(meters, seconds)| {
-        if meters < 1. { return "<1 m".to_owned(); }
-        format!("≈{meters:.0} m{}", seconds.map_or(String::new(), |s| format!(" · {s:.1} s")))
-    }));
-    // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
-    // available, which only tints the wheel).
-    let fsd = Memo::new(move |_| {
-        let t = time.get();
-        s.drive.with(|d| {
-            let ap = d.autopilot();
-            if ap.engaged_at(t) {
-                ("on", "FSD".to_string())
-            } else if let Some(e) = ap.takeover_at(t) {
-                ("off", e.describe())
-            } else if d.available_at(t) {
-                ("ready", "Manual".into())
-            } else {
-                ("manual", "Manual".into())
-            }
-        })
-    });
     let counts = Memo::new(move |_| {
         let t = s.time.get();
         s.drive.with(|d| d.counts_at(t))
@@ -736,17 +649,6 @@ pub fn Player(
     });
     let down = StoredValue::new(None::<(i32, i32)>);
     let has = move |l: Layer| s.layers.get().has(l);
-    let surface = Memo::new(move |_| {
-        if has(Layer::SignalsOnly) {
-            "Signals only"
-        } else if has(Layer::Contours) && !has(Layer::Raster) && !has(Layer::Area)
-            && !has(Layer::Feature) && !counts.get().has_raster && counts.get().lanes.is_some()
-        {
-            "Estimated road"
-        } else {
-            s.layers.get().mode().label()
-        }
-    });
 
     let scene_canvas = move || view! {
         <canvas
@@ -798,10 +700,10 @@ pub fn Player(
                 on:pointermove=move |e: ev::PointerEvent| {
                     // Desktop: moving the mouse shows them, dragging doesn't.
                     if e.pointer_type() == "mouse" && e.buttons() == 0 {
-                        chrome.update_value(|c| c.wake(now()));
+                        chrome.update_value(|c| c.wake(now_ms()));
                     }
                 }
-                on:focusin=move |_| chrome.update_value(|c| c.wake(now()))
+                on:focusin=move |_| chrome.update_value(|c| c.wake(now_ms()))
                 class=move || {
                 let mut c = String::from("rp-stage");
                 if s.clean.get() {
@@ -823,73 +725,7 @@ pub fn Player(
                 <Show when=move || stats.with(Option::is_some)>
                     <span class="rp-fps">{move || stats.get()}</span>
                 </Show>
-                <div class="rp-speed">
-                    <div class="rp-reading">
-                        <strong>{move || speed_text.get()}</strong>
-                        " km/h"
-                        <Show when=move || gear.get().is_some()>
-                            <span class="rp-gear" data-gear=move || gear.get() title="Selected gear">{move || gear.get()}</span>
-                        </Show>
-                        <Show when=move || limit.get().is_some()>
-                            <span class="rp-limit" title="Speed limit on the car's map">{move || limit.get()}</span>
-                        </Show>
-                        <Show when=move || planned.with(Option::is_some)>
-                            <span class="rp-planned" data-way=move || planned.get().map(|p| p.0) title="Speed at the end of the recorded forecast">
-                                {move || planned.get().map(|p| p.1)}
-                            </span>
-                        </Show>
-                    </div>
-                    <Show when=move || s.drive.with(|d| d.reports_engagement(time.get()))>
-                        <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
-                            title=move || match fsd.get().0 {
-                                "ready" => "FSD is available",
-                                "manual" => "FSD is not available",
-                                _ => "",
-                            }>
-                            <Icon icon=icons::STEERING_WHEEL size=14 />
-                            " "
-                            {move || fsd.get().1}
-                        </span>
-                    </Show>
-                    <Show when=move || gap.with(Option::is_some)>
-                        <span class="rp-gap" title="Estimated bumper gap straight ahead and time to travel it at the current speed">
-                            <Icon icon=icons::CAR size=14 />
-                            {move || gap.get()}
-                        </span>
-                    </Show>
-                    <Show when=move || intent.get().braking>
-                        <span class="rp-braking">"Braking"</span>
-                    </Show>
-                    <Show when=move || traffic_warning.get().is_some()>
-                        <span class="rp-braking" role="status">{move || traffic_warning.get()}</span>
-                    </Show>
-                    <Show when=move || wall_overlap.get() && traffic_warning.get().is_none()>
-                        <span class="rp-uncertain rp-mismatch" title="The recorded plan overlaps a wall in the reconstruction. Real clearance cannot be inferred from this.">"Plan crosses estimated wall"</span>
-                    </Show>
-                    <Show when=move || unknown.get() && !wall_overlap.get() && traffic_warning.get().is_none()>
-                        <span class="rp-uncertain" title="The roadside is estimated. The recording has no confirmed proximity returns here.">"Clearance unknown"</span>
-                    </Show>
-                    <div class="rp-guidance">
-                        <Show when=move || {
-                            has(Layer::Route) && s.drive.with(|d| d.has_forecasts()) && !s.machine.get()
-                        }>
-                            <ForecastPanel s />
-                        </Show>
-                        <Controls hidden>
-                            <button class="rp-surface" data-signals=move || pressed(has(Layer::SignalsOnly))
-                                    title=move || match surface.get() {
-                                        "Signals only" => "Return to scene (M)",
-                                        "Estimated road" => "Estimated from lane curves, vehicle motion and nearby traffic. Switch to Signals only (M)",
-                                        _ => "Switch to Signals only (M)",
-                                    }
-                                    aria-label=move || if has(Layer::SignalsOnly) { "Return to scene" } else { "Switch to Signals only" }
-                                    on:click=move |_| s.layers.update(|l| *l = l.toggle(Layer::SignalsOnly))>
-                                    <Icon icon=icons::STACK_2 size=14 />
-                                    {move || surface.get()}
-                                </button>
-                        </Controls>
-                    </div>
-                </div>
+                <Readout s hidden wall_overlap counts />
                 <Controls hidden>
                     <Show when=move || autopark.with(Option::is_some) && !s.panel.get() && selected.with(Option::is_none)>
                         <aside class="rp-parking">
@@ -905,44 +741,7 @@ pub fn Player(
                     <Show when=move || has(Layer::Instruments)>
                         <Instruments s ego_lamps />
                     </Show>
-                    <button class="rp-view-toggle" aria-label="Camera view" aria-controls="rp-view-list"
-                        aria-expanded=move || pressed(views_open.get())
-                        on:click=move |_| {
-                            s.panel.set(false);
-                            views_open.update(|open| *open = !*open);
-                        }
-                    >
-                        {move || view! { <Icon icon=icon_for(s.camera.get()) size=18 /> }}
-                        {move || if s.lock.get() { "Tracking" } else { s.camera.get().name() }}
-                        <Icon icon=icons::CHEVRON_DOWN size=14 />
-                    </button>
-                    <div class="rp-views" id="rp-view-list" class:rp-open=move || views_open.get()>
-                        {CAMERAS
-                            .into_iter()
-                            .map(|v| {
-                                view! {
-                                    <button
-                                        title=match v {
-                                            Camera::Car => "Car: the AP pane's camera and look",
-                                            Camera::Preset(p) => p.name(),
-                                        }
-                                        aria-label=v.name()
-                                        aria-pressed=move || pressed(!s.lock.get() && s.camera.get() == v)
-                                        on:click=move |_| {
-                                            s.lock.set(false);
-                                            s.camera.set(v);
-                                            // Picking the current camera again resets it.
-                                            applied.set_value(None);
-                                            views_open.set(false);
-                                        }
-                                    >
-                                        <Icon icon=icon_for(v) size=17 />
-                                        <span>{v.name()}</span>
-                                    </button>
-                                }
-                            })
-                            .collect_view()}
-                    </div>
+                    <CameraPicker s open=views_open applied />
                     <Show when=move || has(Layer::Map)>
                         <RouteMap s />
                     </Show>
@@ -1046,66 +845,12 @@ pub fn Player(
 /// What fades while Car mode plays (ui/chrome.rs), then out of the tab order
 /// and the accessibility tree.
 #[component]
-fn Controls(hidden: RwSignal<bool>, children: Children) -> impl IntoView {
+pub fn Controls(hidden: RwSignal<bool>, children: Children) -> impl IntoView {
     view! {
         <div class="rp-chrome" class:rp-hidden=move || hidden.get() inert=move || hidden.get()
             aria-hidden=move || hidden.get().then_some("true")>
             {children()}
         </div>
-    }
-}
-
-/// The selected road user (`.rp-inspect`).
-#[component]
-fn TrackPanel(s: State, selected: Memo<Option<crate::ui::model::TrackInfo>>) -> impl IntoView {
-    let row = move |f: fn(&crate::ui::model::TrackInfo) -> Option<(String, String)>| {
-        move || {
-            selected.get().as_ref().and_then(f).map(|(k, v)| {
-                view! {
-                    <dt>{k}</dt>
-                    <dd>{v}</dd>
-                }
-            })
-        }
-    };
-    view! {
-        <aside class="rp-inspect">
-            <div>
-                <b>{move || selected.get().map(|t| format!("Track #{}", t.id))}</b>
-                <button title="Clear selection" on:click=move |_| s.selection.set(None)>
-                    <Icon icon=icons::X size=16 />
-                </button>
-            </div>
-            <dl>
-                {row(|t| t.status.map(|label| ("APE".into(), label.into())))}
-                {row(|t| t.warning_duration.map(|v| ("Warning".into(), format!("{v:.2} s"))))}
-                {row(|t| t.lead.then(|| ("In path".into(), "Closest".into())))}
-                {row(|t| (t.lamp_flags != 0).then(|| ("Lamp flags".into(), format!("0x{:02X}", t.lamp_flags))))}
-                {row(|t| t.speed.map(|v| ("Est. speed".into(), format!("{v:.1} km/h"))))}
-                {row(|t| t.closing.map(|c| ((if c < 0.0 { "Opening" } else { "Closing" }).into(), format!("{:.1} km/h", c.abs()))))}
-                {row(|t| Some(("Class".into(), t.class.clone())))}
-                {row(|t| {
-                    t.indicator
-                        .map(|i| {
-                            (
-                                "Turn signal".into(),
-                                if i == crate::log::model::Indicator::Both { "Hazards".into() } else { i.as_str().into() },
-                            )
-                        })
-                })}
-                {row(|t| Some(("Range".into(), format!("{:.1} m", t.x.hypot(t.y)))))}
-                {row(|t| Some(((if t.x >= 0.0 { "Ahead" } else { "Behind" }).into(), format!("{:.1} m", t.x.abs()))))}
-                {row(|t| Some(((if t.y >= 0.0 { "Left" } else { "Right" }).into(), format!("{:.1} m", t.y.abs()))))}
-                {row(|t| Some(("Yaw".into(), format!("{:.1}°", t.yaw.to_degrees()))))}
-                {row(|t| Some(("Length".into(), format!("{:.2} m", t.length))))}
-                {row(|t| Some(("Width".into(), format!("{:.2} m", t.width))))}
-                {row(|t| Some(("Height".into(), format!("{:.2} m", t.height))))}
-            </dl>
-            <button class="rp-lock" aria-pressed=move || pressed(s.lock.get()) on:click=move |_| s.lock.update(|l| *l = !*l)>
-                <Icon icon=icons::FOCUS_CENTERED size=15 />
-                {move || if s.lock.get() { "Release camera" } else { "Follow track" }}
-            </button>
-        </aside>
     }
 }
 

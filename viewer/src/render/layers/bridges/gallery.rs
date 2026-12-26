@@ -70,19 +70,7 @@ fn within(s: &Station) -> bool {
 fn bays(line: &[Vec2]) -> Vec<Vec2> {
     let line = lines::smooth(line);
     // An even number, for the posts.
-    let n = (length(&line) / BAY * 0.5).round().max(1.) * 2.;
-    let step = length(&line) / n;
-    let (mut out, mut left) = (vec![line[0]], step);
-    for w in line.windows(2) {
-        let long = w[0].distance(w[1]);
-        while left < long && out.len() < n as usize {
-            out.push(w[0].lerp(w[1], left / long));
-            left += step;
-        }
-        left -= long;
-    }
-    out.push(line[line.len() - 1]);
-    out
+    lines::divided(&line, (length(&line) / BAY * 0.5).round().max(1.) * 2.)
 }
 
 /// Whether one of `roads` runs along most of this side.

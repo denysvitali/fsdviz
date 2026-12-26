@@ -199,10 +199,6 @@ fn message(b: &[u8], field: u64) -> Result<&[u8]> {
     Ok(found)
 }
 
-fn float(r: &mut Reader) -> Result<f32> {
-    Ok(f32::from_le_bytes(r.take(4)?.try_into().unwrap_or_default()))
-}
-
 fn matched(b: &[u8]) -> Result<MapMatch> {
     let (mut r, mut m) = (Reader::new(b), MapMatch::default());
     while !r.done() {
@@ -210,7 +206,7 @@ fn matched(b: &[u8]) -> Result<MapMatch> {
             (1, 0) => m.kind = r.varint()?.try_into().unwrap_or(0),
             (2, 2) => m.at = point(r.bytes()?)?,
             (3, 0) => m.edge = r.varint()?,
-            (5, 5) => m.off = float(&mut r)?,
+            (5, 5) => m.off = f32::from_le_bytes(r.fixed()?),
             (_, wire) => r.skip(wire)?,
         }
     }
@@ -259,7 +255,7 @@ fn point(b: &[u8]) -> Result<LatLon> {
                 continue;
             }
         };
-        *to.0 = f64::from(i32::from_le_bytes(r.take(4)?.try_into().unwrap_or_default())) * to.1;
+        *to.0 = f64::from(i32::from_le_bytes(r.fixed()?)) * to.1;
     }
     Ok(p)
 }
@@ -268,23 +264,10 @@ fn point(b: &[u8]) -> Result<LatLon> {
 pub(crate) mod tests {
     use super::*;
     use crate::log::details::{Details, Skip};
-
-    fn varint(mut v: u64) -> Vec<u8> {
-        let mut out = vec![];
-        while v > 0x7f {
-            out.push(v as u8 | 0x80);
-            v >>= 7;
-        }
-        out.push(v as u8);
-        out
-    }
+    use crate::protobuf::build::{nested, varint};
 
     fn uint(field: u64, v: u64) -> Vec<u8> {
         [varint(field << 3), varint(v)].concat()
-    }
-
-    fn nested(field: u64, body: &[u8]) -> Vec<u8> {
-        [varint(field << 3 | 2), varint(body.len() as u64), body.to_vec()].concat()
     }
 
     fn fixed(field: u64, v: [u8; 4]) -> Vec<u8> {

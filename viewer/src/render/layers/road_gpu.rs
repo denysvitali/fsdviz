@@ -13,6 +13,7 @@ use super::road_maps::{self, RoadMaps};
 use crate::analysis::relief::{Frustum, BANK_ROWS};
 use crate::analysis::surface::{within_scan, Layer, Surface};
 use crate::analysis::terrain::{HEIGHT, ROW, SCALE, WIDTH};
+use crate::render::gpu::{linear, texture_2d};
 use bytemuck::{Pod, Zeroable};
 use std::ops::Range;
 
@@ -226,17 +227,8 @@ pub struct SurfaceGpu {
 }
 
 fn layer_texture(kit: &Kit) -> wgpu::Texture {
-    kit.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("road layer"),
-        size: wgpu::Extent3d { width: WIDTH as u32, height: HEIGHT as u32, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    })
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+    kit.device.create_texture(&texture_2d("road layer", [WIDTH as u32, HEIGHT as u32], wgpu::TextureFormat::Rgba8Unorm, usage))
 }
 
 impl SurfaceGpu {
@@ -262,12 +254,7 @@ impl SurfaceGpu {
                 mapped_at_creation: false,
             })
         };
-        let layer_sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("road layer"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
+        let layer_sampler = kit.device.create_sampler(&linear("road layer"));
         let tile_sampler = road_maps::sampler(kit, if fast { 1 } else { 4 });
         let layers = std::array::from_fn(|_| layer_texture(kit));
         let mut surface = SurfaceGpu {

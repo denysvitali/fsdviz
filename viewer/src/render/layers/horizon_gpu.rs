@@ -4,7 +4,7 @@
 use super::env_gpu::{Binding, Kit, Pipe};
 use super::horizon::Survey;
 use crate::analysis::{pose::interpolate, route::{route_index, Fix}};
-use crate::render::texture;
+use crate::render::{gpu::texture_2d, texture};
 use std::f64::consts::TAU;
 
 const BEARINGS: usize = 1024; // horizon.wgsl
@@ -87,17 +87,9 @@ impl Skyline {
             depth_write: false,
         }, wgpu::PrimitiveTopology::TriangleStrip);
         let uniform = kit.uniform("horizon", &[[0.0_f32; 4]; BEARINGS / 4 + 1]);
-        let relief = kit.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("DHM relief"),
-            size: wgpu::Extent3d { width: SAMPLES as u32, height: BEARINGS as u32, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
+        let relief = kit.device.create_texture(&texture_2d(
+            "DHM relief", [SAMPLES as u32, BEARINGS as u32], wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        ));
         let view = relief.create_view(&Default::default());
         let sampler = kit.sampler(true);
         let group = kit.group("horizon", &layout, &[

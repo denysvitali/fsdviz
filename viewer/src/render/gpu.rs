@@ -50,6 +50,83 @@ pub fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescrip
     device.create_render_pipeline(desc)
 }
 
+/// Triangles without depth or multisampling.
+pub fn triangles<'a>(
+    label: &'a str, layout: Option<&'a wgpu::PipelineLayout>, module: &'a wgpu::ShaderModule, [vs, fs]: [&'a str; 2],
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>], targets: &'a [Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipelineDescriptor<'a> {
+    wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout,
+        vertex: wgpu::VertexState { module, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+        fragment: Some(wgpu::FragmentState { module, entry_point: Some(fs), compilation_options: Default::default(), targets }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    }
+}
+
+/// Draws what is as near as the depth so far, or nearer.
+pub fn depth_test(format: wgpu::TextureFormat, write: bool) -> wgpu::DepthStencilState {
+    wgpu::DepthStencilState {
+        format,
+        depth_write_enabled: Some(write),
+        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+        stencil: Default::default(),
+        bias: Default::default(),
+    }
+}
+
+pub fn pipeline_layout(device: &wgpu::Device, label: &str, groups: &[Option<&wgpu::BindGroupLayout>]) -> wgpu::PipelineLayout {
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: groups, immediate_size: 0 })
+}
+
+pub const UNIFORM: wgpu::BindingType =
+    wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
+pub const TEXTURE: wgpu::BindingType = wgpu::BindingType::Texture {
+    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+    view_dimension: wgpu::TextureViewDimension::D2,
+    multisampled: false,
+};
+pub const SAMPLER: wgpu::BindingType = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+
+pub fn layout_entry(binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None }
+}
+
+/// A 2D texture of one level and one sample.
+pub fn texture_2d(label: &str, [width, height]: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureDescriptor<'_> {
+    wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    }
+}
+
+/// Clamps at the edges and picks the nearest mip.
+pub fn linear(label: &str) -> wgpu::SamplerDescriptor<'_> {
+    wgpu::SamplerDescriptor { label: Some(label), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }
+}
+
+/// What a pass draws into and keeps.
+pub fn color_target(view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPassColorAttachment<'_> {
+    wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } }
+}
+
+/// Starts at the far plane.
+pub fn depth_target(view: &wgpu::TextureView, store: wgpu::StoreOp) -> Option<wgpu::RenderPassDepthStencilAttachment<'_>> {
+    let depth_ops = Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.), store });
+    Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops, stencil_ops: None })
+}
+
 /// A pipeline only some looks or models need. Compiling a big shader blocks
 /// the page for up to a tenth of a second, so in the browser it waits until
 /// something is about to use it. The AP pane builds all of them at once: it
@@ -316,11 +393,8 @@ impl Gpu {
     /// The next canvas texture, reconfiguring once if the surface went stale.
     pub fn frame(&self) -> Option<Shown> {
         let Some(surface) = &self.surface else {
-            let size = wgpu::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 };
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("canvas"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-                format: self.config.format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[], texture_binding_view_dimension: None,
-            });
+            let size = [self.config.width, self.config.height];
+            let texture = self.device.create_texture(&texture_2d("canvas", size, self.config.format, wgpu::TextureUsages::RENDER_ATTACHMENT));
             return Some(Shown { texture, surface: None });
         };
         for _ in 0..2 {
@@ -371,15 +445,7 @@ impl Gpu {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.55, g: 0.68, b: 0.82, a: 1.0 }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
+            color_attachments: &[Some(color_target(&view, wgpu::LoadOp::Clear(wgpu::Color { r: 0.55, g: 0.68, b: 0.82, a: 1.0 })))],
             ..Default::default()
         });
         self.queue.submit([encoder.finish()]);

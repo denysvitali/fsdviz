@@ -4,6 +4,7 @@ use super::bars::Zebra;
 use super::memory::{Field, Memory, Place, CELL};
 use super::symbol::Yield;
 use super::trace::{lines, patches, Line, BAND};
+use crate::analysis::geometry::foot;
 use crate::analysis::markings::{cycle_lanes, Line as Segment};
 use glam::Vec2;
 
@@ -136,10 +137,7 @@ impl Mark {
     }
 
     fn distance(&self, p: Vec2) -> f32 {
-        let along = |a: Vec2, b: Vec2| {
-            let d = b - a;
-            p.distance(a + d * ((p - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.))
-        };
+        let along = |a, b| p.distance(foot(p, a, b));
         match self {
             Mark::Zebra(z) => if z.covers(p, 0.1) { 0. } else { p.distance(z.centre()) },
             Mark::Yield(y) => along(y.base, y.tip),

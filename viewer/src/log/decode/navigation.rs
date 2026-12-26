@@ -69,10 +69,7 @@ pub(super) fn gps<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: &mu
     if let Some(r) = remaining.filter(|r| *r >= 0.0 && r.is_finite()) {
         log.remaining.push(time, r);
     }
-    let f20 = match t.field(20) {
-        Some(q) => t.i32_at(q)?,
-        None => 0,
-    };
+    let f20 = t.or_zero(20, Table::i32_at)?;
     s.nums("Position (rad)", &[lat, lon]);
     if h.is_some() {
         s.num("Heading (rad)", heading);

@@ -2,6 +2,7 @@
 //! (barriers.rs): a clipped hedge, or shrubs at the edge of a wood. It is
 //! known only shortly before the car is there, so fade it in at full height.
 use super::plant::random;
+use crate::analysis::geometry::foot;
 use crate::analysis::pose::PoseSample;
 use crate::analysis::terrain::smoothstep;
 use crate::render::layers::env_mesh::to_world;
@@ -16,9 +17,7 @@ pub type Piece = ([Vec2; 2], f32, f32);
 /// whole segment so the answer is independent of its tessellation.
 pub fn occupied(point: Vec2, borders: &[[Vec2; 2]]) -> bool {
     borders.iter().any(|&[a, b]| {
-        let d = b - a;
-        let t = ((point - a).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
-        point.distance_squared(a + d * t) < 9.
+        point.distance_squared(foot(point, a, b)) < 9.
     })
 }
 

@@ -3,7 +3,7 @@
 //! gets smaller on the screen, so detail never switches visibly.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::greenery::leaves;
-use crate::render::quality::BROWSER_DETAIL;
+use crate::render::{gpu::texture_2d, quality::BROWSER_DETAIL, texture::write_level};
 use glam::Vec2;
 use std::ops::Range;
 
@@ -158,28 +158,12 @@ impl Canopy {
 
 fn leaf_texture(kit: &Kit) -> wgpu::Texture {
     let levels = leaves::levels();
-    let size = |level: usize| {
-        let side = (leaves::SIZE >> level) as u32;
-        wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 }
-    };
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
     let texture = kit.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("leaves"),
-        size: size(0),
-        mip_level_count: levels.len() as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
+        mip_level_count: levels.len() as u32, ..texture_2d("leaves", [leaves::SIZE as u32; 2], wgpu::TextureFormat::Rgba8Unorm, usage)
     });
     for (level, pixels) in levels.iter().enumerate() {
-        kit.queue.write_texture(
-            wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..texture.as_image_copy() },
-            pixels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size(level).width * 4), rows_per_image: None },
-            size(level),
-        );
+        write_level(&kit.queue, &texture, level as u32, pixels);
     }
     texture
 }

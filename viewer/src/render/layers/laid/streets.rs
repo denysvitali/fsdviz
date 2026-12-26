@@ -3,7 +3,7 @@
 //! own road, once, so nothing about it changes when the map around the car
 //! is drawn anew or its registration moves.
 use super::kerb::{Widths, CELLS, GRID};
-use super::{to_plane, to_scene, Track, BAND};
+use super::{to_plane, Track, BAND};
 use crate::analysis::pose::PoseSample;
 use crate::render::layers::bridges::ALONGSIDE;
 use crate::render::layers::street_map::raster::{union, Near, Segment};
@@ -55,7 +55,7 @@ impl Streets {
     /// Those around `middle`, halfway along band `index`.
     pub fn new(mut mapped: Mapped, index: i64, middle: &PoseSample, track: &Track) -> Self {
         let about = [middle.east, middle.north];
-        let scene = |p: [f64; 2]| Vec2::from(to_scene(middle, p).map(|v| v as f32));
+        let scene = |p: [f64; 2]| Vec2::from(middle.to_scene(p).map(|v| v as f32));
         let path: Vec<Vec2> = track.points.iter().map(|&(p, _)| scene(p)).collect();
         // What passes below our bridge never meets our road, however deep.
         let cuts = Cuts::under(&mut mapped.roads, &path, &[]);

@@ -49,10 +49,7 @@ pub(super) fn vehicle<S: Sink>(log: &mut Log, time: f64, t: &Table, f: &FieldSet
     if let Some(m) = dynamics {
         log.motion.push(time, m);
     }
-    let field6 = match t.field(6) {
-        Some(p) => t.u16_at(p)?,
-        None => 0,
-    };
+    let field6 = t.or_zero(6, Table::u16_at)?;
     let gear = t.u8(0);
     log.gears.change(time, gear);
     s.num("Speed (km/h)", speed);
@@ -144,10 +141,7 @@ fn tracks(log: &mut Log, t: &Table) -> Option<()> {
     for (index, c) in t.try_children(0)?.enumerate() {
         let (p, sz) = (c.field(2)?, c.field(3)?);
         let (vx, vy) = rates(&c).unwrap_or((f32::NAN, 0.0));
-        let id = match c.field(5) {
-            Some(q) => c.u16_at(q)?,
-            None => 0,
-        };
+        let id = c.or_zero(5, Table::u16_at)?;
         // DynamicObject lights: bits 1 and 2 are the left and right lamps.
         let lamp_flags = c.u8(12);
         let lead = has_target && index == target;
@@ -159,12 +153,7 @@ fn tracks(log: &mut Log, t: &Table) -> Option<()> {
                 headway: if lead { (level * 255.).round() as u8 } else { 0 },
             },
             kind: c.u8(0),
-            indicator: match lamp_flags & 6 {
-                2 => Some(Indicator::Left),
-                4 => Some(Indicator::Right),
-                6 => Some(Indicator::Both),
-                _ => None,
-            },
+            indicator: indicator(lamp_flags >> 1 & 3),
             x: c.f32_at(p)?,
             y: c.f32_at(p + 4)?,
             id,

@@ -60,10 +60,7 @@ pub(super) fn birdseye<S: Sink>(log: &mut Log, mode: &mut Mode, time: f64, b: &[
         return None;
     }
     let (start, count) = t.vector(5, 1, 1_000_000)?;
-    let frame = match t.field(6) {
-        Some(p) => t.u16_at(p)?,
-        None => 0,
-    };
+    let frame = t.or_zero(6, Table::u16_at)?;
     let bytes = &b[start..start + count];
     let mut raster = || match mode {
         Mode::Load { frames, record: (offset, size), .. } => {
@@ -159,23 +156,10 @@ pub(super) fn bev_points<S: Sink>(log: &mut Log, time: f64, t: &Table, s: &mut S
     s.nums_with("Line color codes", || groups.iter().map(|g| g.color as f64).collect());
     s.num("Points", groups.iter().map(|g| g.len as f64).sum::<f64>());
     if let Some((_, data)) = plan {
-        let field = |j: usize| t.field(j);
-        let frame = match field(3) {
-            Some(p) => t.u16_at(p)? as f64,
-            None => 0.0,
-        };
-        let f5 = match field(5) {
-            Some(p) => t.i16_at(p)? as f64,
-            None => 0.0,
-        };
-        let peak = match field(6) {
-            Some(p) => t.i16_at(p)? as f64 * 0.036,
-            None => 0.0,
-        };
-        let length = match field(7) {
-            Some(p) => t.u16_at(p)? as f64 / 100.0,
-            None => 0.0,
-        };
+        let frame = t.or_zero(3, Table::u16_at)?;
+        let f5 = t.or_zero(5, Table::i16_at)?;
+        let peak = t.or_zero(6, Table::i16_at)? as f64 * 0.036;
+        let length = t.or_zero(7, Table::u16_at)? as f64 / 100.0;
         let n = data.len();
         if data[4] < 0 {
             s.text("Forecast span (s)", "Timing unavailable");

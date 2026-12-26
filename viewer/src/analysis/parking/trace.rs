@@ -1,6 +1,7 @@
 //! Painted lines as smooth centrelines: thin the ink, join what continues
 //! through junctions and gaps, then read where the line is really painted.
 use super::memory::{Field, CELL};
+use crate::analysis::geometry::{foot, length};
 use glam::Vec2;
 
 /// Spacing of a centreline's points, metres.
@@ -116,13 +117,17 @@ impl Line {
         for &[a, b] in spans {
             let (i, j) = ((a / STEP) as usize, ((b / STEP).ceil() as usize).min(self.path.len() - 1));
             for q in self.path[i..=j].windows(2) {
-                let d = q[1] - q[0];
-                let t = ((p - q[0]).dot(d) / d.length_squared().max(1e-6)).clamp(0., 1.);
-                best = best.min(p.distance_squared(q[0] + d * t));
+                best = best.min(p.distance_squared(foot(p, q[0], q[1])));
             }
         }
         best.sqrt()
     }
+}
+
+/// Sorts the values. The upper of two in the middle.
+fn middle(values: &mut [f32]) -> Option<f32> {
+    values.sort_unstable_by(f32::total_cmp);
+    values.get(values.len() / 2).copied()
 }
 
 /// Connected ink, each patch as a list of field cells.
@@ -157,7 +162,7 @@ struct Path {
 
 impl Path {
     fn length(&self) -> f32 {
-        self.points.windows(2).map(|w| w[0].distance(w[1])).sum()
+        length(&self.points)
     }
 
     fn reversed(mut self) -> Self {
@@ -380,7 +385,7 @@ fn blob(field: &Field, cells: &[usize], row: Option<Vec2>) -> Path {
 }
 
 fn resample(points: &[Vec2]) -> Vec<Vec2> {
-    let total: f32 = points.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let total = length(points);
     let n = ((total / STEP).round() as usize).max(1);
     let (mut out, mut i, mut s) = (vec![], 0, 0.);
     for k in 0..=n {
@@ -473,8 +478,7 @@ fn settle(field: &Field, raw: &Path) -> (Vec<Vec2>, f32) {
     for _ in 0..2 {
         let cuts: Vec<_> = (0..path.len()).map(|i| section(field, path[i], tangent(&path, i))).collect();
         widths = cuts.iter().flatten().map(|c| c.2).collect();
-        widths.sort_unstable_by(f32::total_cmp);
-        let usual = widths.get(widths.len() / 2).copied().unwrap_or(0.2);
+        let usual = middle(&mut widths).unwrap_or(0.2);
         let mut weight = vec![0.05; path.len()];
         for (i, cut) in cuts.iter().enumerate() {
             // Across a junction the section runs along the other line.
@@ -631,8 +635,7 @@ fn read(field: &Field, row: &[Piece]) -> Vec<Line> {
         let inside = |i: usize| ink.iter().any(|[p, q]| (*p..=*q).contains(&(i as f32 * STEP)));
         let (i, j) = ((a.max(0.) / STEP) as usize, ((b / STEP) as usize).min(cuts.len()));
         let mut w: Vec<_> = (i..j).filter(|&i| inside(i)).filter_map(|i| cuts[i].map(|c| c.2)).collect();
-        w.sort_unstable_by(f32::total_cmp);
-        (w.len() >= 6).then(|| w[w.len() / 2])
+        middle(&mut w).filter(|_| w.len() >= 6)
     };
     let differ = |s: f32, reach: f32| {
         let (Some(a), Some(b)) = (width(s - reach, s - 0.3), width(s + 0.3, s + reach)) else { return 1. };
@@ -657,8 +660,7 @@ fn read(field: &Field, row: &[Piece]) -> Vec<Line> {
             if b - a <= 0.22 { continue; }
             // Blocks after a band are a marking of their own, too.
             let mut w: Vec<_> = cuts[(a / STEP) as usize..((b / STEP) as usize + 1).min(cuts.len())].iter().flatten().map(|c| c.2).collect();
-            w.sort_unstable_by(f32::total_cmp);
-            let wide = w.get(w.len() / 2).copied();
+            let wide = middle(&mut w);
             let same = before.zip(wide).is_none_or(|(u, v)| u.max(v) < BAND || u.max(v) < 1.35 * u.min(v));
             match parts.last_mut().filter(|_| same && before.is_some()) {
                 Some(part) => part.push([a, b]),
@@ -670,11 +672,9 @@ fn read(field: &Field, row: &[Piece]) -> Vec<Line> {
     parts.into_iter().filter_map(|mut ink| {
         let inside = |i: usize| ink.iter().any(|[a, b]| (*a..=*b).contains(&(i as f32 * STEP)));
         let mut widths: Vec<_> = (0..cuts.len()).filter(|&i| inside(i)).filter_map(|i| cuts[i].map(|c| c.2)).collect();
-        if widths.is_empty() { return None; }
-        widths.sort_unstable_by(f32::total_cmp);
+        let usual = middle(&mut widths)?;
         let shown: Vec<_> = (0..peak.len()).filter(|&i| inside(i)).map(|i| peak[i]).collect();
         let clear = shown.iter().sum::<f32>() / shown.len() as f32;
-        let usual = widths[widths.len() / 2];
         let whole = |i: &usize| inside(*i) && cuts[*i].is_some_and(|c| c.2 > 0.75 * usual);
         let first = (0..cuts.len()).find(whole).unwrap_or(0) as f32 * STEP;
         let last = (0..cuts.len()).rev().find(whole).unwrap_or(0) as f32 * STEP;
@@ -695,12 +695,10 @@ fn regular(ink: &mut [[f32; 2]]) {
         for to in (from + 3..=ink.len()).rev() {
             let row = &ink[from..to];
             let mut sizes: Vec<_> = row.iter().map(length).collect();
-            sizes.sort_unstable_by(f32::total_cmp);
-            let dash = sizes[sizes.len() / 2];
+            let Some(dash) = middle(&mut sizes) else { continue };
             let mid = |k: usize| (row[k][0] + row[k][1]) * 0.5;
             let mut gaps: Vec<_> = (1..row.len()).map(|k| mid(k) - mid(k - 1)).collect();
-            gaps.sort_unstable_by(f32::total_cmp);
-            let pitch = gaps[gaps.len() / 2];
+            let Some(pitch) = middle(&mut gaps) else { continue };
             // The ends may be cut off by the scan or worn.
             if sizes[0] < 0.45 * dash || sizes[sizes.len() - 1] > 1.6 * dash || dash > 0.85 * pitch { continue; }
             let index: Vec<f32> = (0..row.len()).map(|k| ((mid(k) - mid(0)) / pitch).round()).collect();

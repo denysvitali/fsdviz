@@ -1,9 +1,12 @@
-//! The edge of the road as lines, from summed evidence (`memory`). The
+//! The edge of the road as lines, from summed evidence (`evidence`). The
 //! boundary of the drivable area gives their course and their side. It can't
 //! cross itself, and it closes around an island by construction. The edge
 //! returns then move it onto the lip and give its height.
-use super::memory::{Evidence, Kind, Parked, Return, CELL, SIZE};
+use super::evidence::{Evidence, Kind, Parked, Return, CELL, SIZE};
+use crate::analysis::geometry::{length, smoothstep};
+use filter::{along, blend, neighbourhoods, normals, straighten, sustained, Spread};
 use glam::Vec2;
+mod filter;
 
 /// Non-drivable share at the edge. The channel is soft over a metre: this
 /// level lies along the front row of the returns.
@@ -25,8 +28,6 @@ const KERB: f32 = 8.;
 /// A wall stands where the first of its tall returns are, this far from the
 /// boundary towards the land. The soft channel cuts corners by a metre.
 const FRONT: [f32; 2] = [-1.2, 0.4];
-/// What a wall's bends cost against the distance to its returns.
-const STIFF: f64 = 10.;
 /// A wall shorter than this in the end is drawn as no wall at all.
 const WALL: f32 = 6.;
 /// A kerbed island is at least this large, square metres, and this wide.
@@ -53,7 +54,7 @@ const TALLER: f32 = 0.75;
 /// unmapped faces are capped at CEILING. The hillside mask stores metres
 /// in 127ths, so leave half a cell at the join.
 pub fn retention(height: f32) -> f32 {
-    step(height, CEILING + 0.005, CEILING + TALLER * 0.5)
+    smoothstep(height, CEILING + 0.005, CEILING + TALLER * 0.5)
 }
 
 /// Guard rails end below this height. Low walls do too.
@@ -200,7 +201,7 @@ fn trace(share: &[f32]) -> Vec<Vec<Vec2>> {
 
 /// Points every `STEP` or so along `line`, without the grid's staircase.
 fn even(line: &[Vec2]) -> Vec<Vec2> {
-    let length: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let length = length(line);
     if length < SHORTEST { return vec![]; }
     let n = (length / STEP).round() as usize;
     let mut out = vec![line[0]];
@@ -220,23 +221,6 @@ fn even(line: &[Vec2]) -> Vec<Vec2> {
 
 fn closed(line: &[Vec2]) -> bool {
     line[0].distance_squared(line[line.len() - 1]) < 1e-6
-}
-
-/// Neighbours of point `i`, around the seam of a loop.
-fn beside(n: usize, looped: bool, i: usize, step: isize) -> usize {
-    let j = i as isize + step;
-    if looped { j.rem_euclid(n as isize - 1) as usize } else { j.clamp(0, n as isize - 1) as usize }
-}
-
-fn blend(line: &mut [Vec2], passes: usize) {
-    let (n, looped) = (line.len(), closed(line));
-    for _ in 0..passes {
-        let old = line.to_vec();
-        for (i, p) in line.iter_mut().enumerate() {
-            if !looped && (i == 0 || i + 1 == n) { continue; }
-            *p = 0.25 * (old[beside(n, looped, i, -1)] + 2. * old[i] + old[beside(n, looped, i, 1)]);
-        }
-    }
 }
 
 /// The returns in squares of half a metre.
@@ -276,173 +260,6 @@ impl Hash {
             for r in &self.sorted[self.first[row(lo.x)] as usize..self.first[row(hi.x) + 1] as usize] { visit(r); }
         }
     }
-}
-
-/// Weighted values between two limits, binned: no sorting, and a value on a
-/// bin's edge can't make the result jump.
-struct Spread {
-    lo: f32,
-    size: f32,
-    bins: [f32; Self::N + 1],
-    weight: f32,
-}
-
-impl Spread {
-    const N: usize = 48;
-
-    fn over(lo: f32, hi: f32) -> Self {
-        Self { lo, size: (hi - lo) / Self::N as f32, bins: [0.; Self::N + 1], weight: 0. }
-    }
-
-    fn add(&mut self, value: f32, weight: f32) {
-        let at = ((value - self.lo) / self.size).clamp(0., Self::N as f32 - 0.001);
-        let (k, t) = (at as usize, at.fract());
-        self.bins[k] += weight * (1. - t);
-        self.bins[k + 1] += weight * t;
-        self.weight += weight;
-    }
-
-    /// The value below which `part` of the weight lies, 0 without any.
-    fn quantile(&self, part: f32) -> f32 {
-        if self.weight <= 0. { return 0.; }
-        let mut left = part * self.weight;
-        for (k, &w) in self.bins.iter().enumerate() {
-            // Each bin spreads half a bin to either side.
-            if left <= w { return (self.lo + (k as f32 - 0.5 + left / w.max(1e-9)) * self.size).clamp(self.lo, self.lo + Self::N as f32 * self.size); }
-            left -= w;
-        }
-        self.lo + Self::N as f32 * self.size
-    }
-}
-
-/// For a closed line copy through the seam once, including the repeated
-/// endpoint. On an open line clip the kernel at each end. Either way the
-/// inner filters read a contiguous slice, even on a very short island.
-fn neighbourhoods<T: Copy>(values: &[T], looped: bool, reach: usize, mut visit: impl FnMut(usize, usize, &[T])) {
-    let n = values.len();
-    if looped {
-        let padded: Vec<_> = (0..n + 2 * reach)
-            .map(|i| values[beside(n, true, i, -(reach as isize))]).collect();
-        for (i, window) in padded.windows(2 * reach + 1).enumerate() {
-            visit(i, 0, window);
-        }
-    } else {
-        for i in 0..n {
-            visit(i, reach.saturating_sub(i), &values[i.saturating_sub(reach)..(i + reach + 1).min(n)]);
-        }
-    }
-}
-
-/// Average along the line of `values` with their weights, `reach` points to
-/// either side. `rest` is the weight of 0 at every point.
-fn along<const N: usize>(values: &[([f32; N], f32)], looped: bool, reach: usize, rest: f32) -> Vec<([f32; N], f32)> {
-    let weights: Vec<_> = (0..=2 * reach).map(|i| 1. - (i.abs_diff(reach) as f32 / (reach + 1) as f32).powi(2)).collect();
-    let mut out = Vec::with_capacity(values.len());
-    neighbourhoods(values, looped, reach, |_, start, window| {
-        let (mut sum, mut weight, mut kernel) = ([0.; N], 0., 0.);
-        for (&(v, w), &k) in window.iter().zip(&weights[start..]) {
-            for (s, v) in sum.iter_mut().zip(v) { *s += k * w * v; }
-            weight += k * w;
-            kernel += k;
-        }
-        out.push((sum.map(|s| s / (weight + rest * kernel).max(1e-6)), weight / kernel));
-    });
-    out
-}
-
-fn step(v: f32, lo: f32, hi: f32) -> f32 {
-    let t = ((v - lo) / (hi - lo)).clamp(0., 1.);
-    t * t * (3. - 2. * t)
-}
-
-/// Towards the land at each point.
-fn normals(line: &[Vec2], looped: bool) -> Vec<Vec2> {
-    let n = line.len();
-    (0..n).map(|i| (line[beside(n, looped, i, 1)] - line[beside(n, looped, i, -1)]).normalize_or_zero().perp()).collect()
-}
-
-fn extrema(input: &[f32], output: &mut [f32], looped: bool, length: f32, pick: impl Fn(f32, f32) -> f32) {
-    let reach = (length / STEP * 0.5) as usize;
-    neighbourhoods(input, looped, reach, |i, _, window| {
-        output[i] = window.iter().copied().fold(input[i], &pick);
-    });
-}
-
-/// Min then max removes short peaks. Max then min fills short dips.
-/// Keep both operators inline in the inner loop, including in Wasm.
-fn sustained(values: &mut [f32], looped: bool, length: f32, first: impl Fn(f32, f32) -> f32, second: impl Fn(f32, f32) -> f32) {
-    let mut scratch = vec![0.; values.len()];
-    extrema(values, &mut scratch, looped, length, first);
-    extrema(&scratch, values, looped, length, second);
-}
-
-#[test]
-fn filters_keep_the_same_weights_and_extrema_across_a_short_seam() {
-    let raw = [4., 9., 6., 2., 4.];
-    let samples = raw.map(|x| ([x], 0.5));
-    for looped in [false, true] {
-        let smooth = along(&samples, looped, 8, 1.);
-        let mut low = [0.; 5];
-        extrema(&raw, &mut low, looped, KERB, f32::min);
-        for i in 0..raw.len() {
-            let (mut sum, mut weight, mut least) = (0., 0., raw[i]);
-            for step in -8..=8 {
-                if !looped && !(0..raw.len() as isize).contains(&(i as isize + step)) { continue; }
-                let v = raw[beside(raw.len(), looped, i, step)];
-                let k = 1. - (step as f32 / 9.).powi(2);
-                sum += k * 0.5 * v;
-                weight += k;
-                least = least.min(v);
-            }
-            assert_eq!(smooth[i], ([sum / (weight * 0.5 + weight)], 0.5));
-            assert_eq!(low[i], least);
-        }
-    }
-}
-
-/// Draws a kerb or a wall as built, in straight pieces and plain bends: least
-/// total turning, by reweighted least squares. A bend costs what it turns
-/// however wide it is, a wave costs every swing. `held` is how much each
-/// point counts.
-fn straighten(line: &mut [Vec2], looped: bool, held: &[f32]) {
-    // A loop goes on past its ends.
-    let over = if looped { 24 } else { 0 };
-    let n = line.len() + 2 * over;
-    if n < 3 { return; }
-    let at = |i: usize| if looped { (i + (line.len() - 1) * over - over) % (line.len() - 1) } else { i };
-    let mut wall: Vec<_> = (0..n).map(|i| line[at(i)].as_dvec2()).collect();
-    let held: Vec<_> = (0..n).map(|i| f64::from(held[at(i)].clamp(0.02, 1.))).collect();
-    let seen: Vec<_> = wall.iter().zip(&held).map(|(p, w)| p * *w).collect();
-    for _ in 0..6 {
-        // The normal equations have two diagonals to either side.
-        let mut rows: Vec<_> = held.iter().map(|w| [*w, 0., 0.]).collect();
-        for (i, w) in wall.windows(3).enumerate() {
-            let bend = STIFF / ((w[0] - 2. * w[1] + w[2]).length() + 0.004);
-            for (row, by) in rows[i..].iter_mut().zip([[1., -2., 1.], [4., -2., 0.], [1., 0., 0.]]) {
-                for (to, by) in row.iter_mut().zip(by) { *to += bend * by; }
-            }
-        }
-        let mut sum = seen.clone();
-        for i in 0..n {
-            let [d, a, b] = rows[i];
-            if i + 1 < n {
-                rows[i + 1][0] -= a * a / d;
-                rows[i + 1][1] -= a * b / d;
-                sum[i + 1] = sum[i + 1] - sum[i] * (a / d);
-            }
-            if i + 2 < n {
-                rows[i + 2][0] -= b * b / d;
-                sum[i + 2] = sum[i + 2] - sum[i] * (b / d);
-            }
-        }
-        for i in (0..n).rev() {
-            let [d, a, b] = rows[i];
-            let after = |k: usize| wall.get(i + k).copied().unwrap_or_default();
-            wall[i] = (sum[i] - after(1) * a - after(2) * b) / d;
-        }
-    }
-    for (p, w) in line.iter_mut().zip(&wall[over..]) { *p = w.as_vec2(); }
-    if looped { line[line.len() - 1] = line[0]; }
 }
 
 /// What rises along a line.
@@ -497,8 +314,8 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     sustained(&mut tall, looped, 3., f32::max, f32::min);
     let mut out: Vec<_> = (0..n).map(|i| {
         let [height, full] = heights[i].0;
-        let there = step(own[i].1, 0.3, 1.) * step(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4) * step(tall[i], 0.3, 0.7);
-        if there < 0.5 { 0. } else { height.max(0.) + TALLER * step(full, 0.3, 0.6) * step(height, 1., 1.3) }
+        let there = smoothstep(own[i].1, 0.3, 1.) * smoothstep(own[i].1 / usual[i].1.max(1e-6), 0.1, 0.4) * smoothstep(tall[i], 0.3, 0.7);
+        if there < 0.5 { 0. } else { height.max(0.) + TALLER * smoothstep(full, 0.3, 0.6) * smoothstep(height, 1., 1.3) }
     }).collect();
     // A post, a sign or a bin is no wall.
     sustained(&mut out, looped, FACE, f32::min, f32::max);
@@ -524,7 +341,7 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     // A kerb is continuous: judge it by what is known a few metres around,
     // whether or not a wall is about to grow out of it.
     let mut kerb: Vec<_> = heights.iter().zip(&usual).map(|((seen, _), (_, count))| {
-        step(*count, 0.2, 0.5) * step(seen[0], 0.04, 0.09) * (1. - step(seen[0], 0.25, 0.45))
+        smoothstep(*count, 0.2, 0.5) * smoothstep(seen[0], 0.04, 0.09) * (1. - smoothstep(seen[0], 0.25, 0.45))
     }).collect();
     sustained(&mut kerb, looped, FACE, f32::max, f32::min);
     sustained(&mut kerb, looped, KERB, f32::min, f32::max);
@@ -541,7 +358,7 @@ fn island(line: &[Vec2]) -> Option<f32> {
 
 /// Whether a loop is too small or thin to be an island, or a gap in one.
 fn speck(line: &[Vec2]) -> bool {
-    let around: f32 = line.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let around = length(line);
     island(line).is_some_and(|area| area.abs() < ISLAND[0] || 4. * area.abs() < ISLAND[1] * around)
 }
 
@@ -642,7 +459,7 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
         held.clear();
         for ((p, out), ([shift], count)) in line.iter_mut().zip(&normal).zip(along(&shifts, looped, 8, 1.)) {
             *p += *out * shift;
-            held.push(step(count, 0.15, 0.5));
+            held.push(smoothstep(count, 0.15, 0.5));
         }
         blend(&mut line, 1);
     }
@@ -650,7 +467,7 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
     align_wall(&mut line, returns);
     // Without returns the drivable area is a guess, however crisp. The map's
     // edge is better, and the way over to it takes a few metres.
-    let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([step(c[0] * h, 0.1, 0.4)], 1.)).collect();
+    let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([smoothstep(c[0] * h, 0.1, 0.4)], 1.)).collect();
     let clear = along(&clear, looped, 8, 0.);
     let normal = normals(&line, looped);
     let centre = SIZE as f32 * CELL * 0.5;
@@ -698,7 +515,7 @@ fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Ve
     let face = face.map_or(vec![], |(line, even)| {
         rise(&line, &normals(&line, looped), looped, returns).into_iter().zip(even).enumerate().map(|(i, (Rise { height: h, count, .. }, even))| {
             // A fence of posts returns less than the kerb in front of it.
-            let there = step(count / kerb[i].count.max(0.1), 0.35, 0.7) * step(h, HIGH, HIGH + 0.2) * (1. - step(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
+            let there = smoothstep(count / kerb[i].count.max(0.1), 0.35, 0.7) * smoothstep(h, HIGH, HIGH + 0.2) * (1. - smoothstep(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
             (line[i], if there < 0.25 { 0. } else { h })
         }).collect()
     });
@@ -728,8 +545,8 @@ fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Ve
         line.into_iter().zip(even).enumerate().map(|(i, (p, even))| {
             let [h, there] = height[i].0;
             let h = h / there.max(1e-6);
-            let there = step(there, 0.3, 0.7) * (1. - step(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
-            (p, if there < 0.5 { 0. } else { h + TALLER * step(h, CEILING - 0.15, CEILING - 0.05) })
+            let there = smoothstep(there, 0.3, 0.7) * (1. - smoothstep(lip[i].height, 0.3, 0.5)) * even * lip[i].sure;
+            (p, if there < 0.5 { 0. } else { h + TALLER * smoothstep(h, CEILING - 0.15, CEILING - 0.05) })
         }).collect()
     });
     let centre = SIZE as f32 * CELL * 0.5;
@@ -747,7 +564,7 @@ fn set_back(line: &[Vec2], back: impl Fn(usize) -> (f32, f32), normal: &[Vec2], 
     if back.iter().filter(|b| b.1 > 0.1).count() as f32 * STEP < WALL { return None; }
     let mean = along(&back, looped, 8, 0.);
     let spread: Vec<_> = back.iter().zip(&mean).map(|(b, m)| ([(b.0[0] - m.0[0]).abs()], b.1)).collect();
-    let even = along(&spread, looped, 8, 0.).iter().map(|s| 1. - step(s.0[0], loose[0], loose[1])).collect();
+    let even = along(&spread, looped, 8, 0.).iter().map(|s| 1. - smoothstep(s.0[0], loose[0], loose[1])).collect();
     Some((line.iter().zip(normal).zip(&mean).map(|((p, out), ([d], _))| *p + *out * *d).collect(), even))
 }
 

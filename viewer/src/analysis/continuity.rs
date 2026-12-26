@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use super::pose::{angle, crosses_pose_gap, pose_at, PoseSample};
 use super::route::route_index;
 use super::settle::settle;
+use super::terrain::smoothstep;
 use super::track_motion::Unique;
 use super::traffic_body::{add_reconstruction, covered, shape, Body, Shape, Source};
 use super::velocity::{facing, ground_velocity};
@@ -331,8 +332,8 @@ impl Continuity {
         let left = self.dropouts[next..].iter().take_while(|d| d.seen < time + VANISH).find(|d| d.track.id == id)
             .filter(|d| d.end.is_infinite() && !d.replaced && known - d.seen >= DROPOUT)
             .map_or(f64::INFINITY, |d| d.seen - time);
-        let k = (since / APPEAR).min(left / VANISH).clamp(0., 1.);
-        (k * k * (3. - 2. * k)) as f32
+        let k = (since / APPEAR).min(left / VANISH);
+        smoothstep(k, 0., 1.) as f32
     }
 
     /// The road user `id` between two reports of that ID.

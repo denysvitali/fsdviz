@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::scene::Frame;
+use crate::ui::scene::Frame;
 use crate::ui::forecast::{readout, shown_speed};
 use crate::ui::layers::Layer;
 use crate::ui::model::Drive;

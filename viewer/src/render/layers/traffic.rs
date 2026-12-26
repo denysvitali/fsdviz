@@ -3,10 +3,13 @@
 //! axles roll and whose lamps follow the track's turn signals; pedestrians
 //! wear track-coloured jackets; two-wheelers and small boxes are
 //! procedural. See docs/viewer.md.
+mod pools;
+
+pub use self::pools::underbody;
+use self::pools::{build, load, vehicle, Loaded, Pools, Slot, VehicleModel};
 use super::{glow, indicators};
-use super::riders::{self, Rider};
-use super::traffic_mesh::{self as tm, matte, set_instances, track_matrix, unlit};
-use super::traffic_models;
+use super::riders::Rider;
+use super::traffic_mesh::{self as tm, set_instances, track_matrix};
 use crate::analysis::traffic_body::{drop_doubles, following_gap, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
 use crate::analysis::velocity::{velocity, WheelTravel};
@@ -14,11 +17,8 @@ use crate::log::model::{Indicator, Log, Track};
 use crate::render::assets::{self, Asset};
 use crate::render::camera::Frustum;
 use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
-use crate::render::glb;
-use crate::render::material::{Alpha, Lamp, MaterialParams};
-use crate::render::model::{GpuModel, TrafficCopies, Uploader};
 use crate::render::quality::BROWSER_DETAIL;
-use crate::render::renderer::{ModelId, Renderer};
+use crate::render::renderer::Renderer;
 use crate::render::sight::{self, BUMPER};
 use crate::render::uniforms::{Instance, Palette};
 use glam::{Mat4, Vec2, Vec3};
@@ -27,143 +27,6 @@ use std::rc::Rc;
 
 const VEHICLES: usize = Shape::VEHICLES.len();
 const SERVICE: usize = Asset::SERVICE.len();
-/// Cells along a side of the texture of their shades.
-const SHADES: u32 = 4;
-const _: () = assert!(VEHICLES + SERVICE <= (SHADES * SHADES) as usize);
-
-/// GPU models produced off the frame loop.
-struct VehicleModel {
-    /// Its shade on the road ([`traffic_models::footprint`]).
-    shade: ([f32; 2], Vec<u8>),
-    model: GpuModel,
-    axles: Vec<Vec3>,
-    /// The middle of the model on the ground.
-    centre: Vec3,
-    size: Vec3,
-    half: Vec3,
-}
-
-#[derive(Default)]
-struct Loaded {
-    vehicles: Vec<Option<VehicleModel>>,
-    pedestrian: Option<(GpuModel, Vec3)>,
-    /// Assets that failed to load.
-    missing: Vec<&'static str>,
-}
-
-/// A model and the instances it gets this frame.
-struct Slot {
-    id: ModelId,
-    instances: Vec<Instance>,
-    /// Road users only. Each copy is a body followed by any moving axles.
-    copies: Option<Copies>,
-}
-
-/// Camera and sun instances of one model. Keep the vectors across frames.
-#[derive(Default)]
-struct Copies {
-    camera: [Vec<Instance>; 2],
-    shadow: Vec<Instance>,
-    separate: bool,
-}
-
-impl Copies {
-    fn push(&mut self, instance: Instance, visible: bool, far: bool, casts: bool) {
-        // Normally the sun just needs the camera's instances plus any
-        // off-screen casters. Only start a separate list if the sun misses
-        // a visible object. Order within the depth pass doesn't matter.
-        if visible && !casts && !self.separate {
-            self.separate = true;
-            for group in &self.camera { self.shadow.extend_from_slice(group); }
-        }
-        if visible { self.camera[usize::from(far)].push(instance); }
-        if casts && (!visible || self.separate) { self.shadow.push(instance); }
-    }
-
-    fn layout(&self) -> TrafficCopies {
-        let [near, far] = self.camera.each_ref().map(|group| {
-            group.first().map_or(0, |body| group.len() as u32 / (body.joints_after + 1))
-        });
-        let visible = near + far;
-        TrafficCopies { near, visible, shadow_start: if self.separate { visible } else { 0 } }
-    }
-
-    fn drain_into(&mut self, instances: &mut Vec<Instance>) {
-        for group in &mut self.camera { instances.append(group); }
-        instances.append(&mut self.shadow);
-        self.separate = false;
-    }
-}
-
-struct VehiclePool {
-    /// The cell of its shade, and how far that reaches.
-    cell: u8,
-    reach: [f32; 2],
-    model: usize,
-    axles: Vec<Vec3>,
-    centre: Vec3,
-    size: Vec3,
-    half: Vec3,
-}
-
-impl VehiclePool {
-    /// The shade under one placed with its Y axis as long as it is high.
-    fn shade(&self, place: Mat4) -> Instance {
-        let mut shade = Instance::new(place);
-        shade.reach = self.reach;
-        shade.lamps[..2].copy_from_slice(&[self.cell, SHADES as u8]);
-        shade
-    }
-}
-
-struct ProcPool {
-    body: usize,
-    wheel: Option<usize>,
-    radius: f32,
-    axles: [f32; 2],
-    size: Vec3,
-}
-
-/// The pools once their models are on the GPU.
-struct Pools {
-    slots: Vec<Slot>,
-    /// By shape, then those of `Asset::SERVICE` seen so far.
-    vehicles: [Option<VehiclePool>; VEHICLES + SERVICE],
-    pedestrian: Option<(usize, Vec3)>,
-    /// In the order of `Rider::ALL`.
-    riders: [ProcPool; Rider::ALL.len()],
-    foreground_block: usize,
-    parked: [usize; 2],
-    shadow: usize,
-    /// The shades of all vehicles are one draw: a quad and a texture with a
-    /// cell for each model.
-    shades: (usize, wgpu::Texture),
-    turn_arrow: usize,
-    hazard: usize,
-    bracket: usize,
-}
-
-impl Pools {
-    fn slot(slots: &mut Vec<Slot>, r: &mut Renderer, model: GpuModel) -> usize {
-        let id = r.add_model(model);
-        slots.push(Slot { id, instances: vec![], copies: None });
-        slots.len() - 1
-    }
-
-    /// `nth` in [`Pools::vehicles`].
-    fn vehicle(slots: &mut Vec<Slot>, r: &mut Renderer, shades: &wgpu::Texture, nth: usize, v: VehicleModel) -> VehiclePool {
-        let VehicleModel { shade: (reach, texels), model, axles, centre, size, half } = v;
-        let edge = traffic_models::SHADOW_EDGE as u32;
-        let cell = nth as u32;
-        tm::write_mips(&r.uploader(), shades, [cell % SHADES * edge, cell / SHADES * edge], edge, &texels);
-        let model = Pools::slot(slots, r, model);
-        VehiclePool { cell: cell as u8, reach, model, axles, centre, size, half }
-    }
-
-    fn push(&mut self, slot: usize, instance: Instance) {
-        self.slots[slot].instances.push(instance);
-    }
-}
 
 type Cell<T> = Rc<RefCell<Option<T>>>;
 
@@ -184,56 +47,6 @@ pub struct Traffic {
     /// Track positions drawn this frame (picking).
     /// With how high the slope of our road takes them.
     drawn: Vec<(Track, f32)>,
-}
-
-/// The shade on the road under a vehicle this wide and long, whose axles are
-/// so far behind its middle.
-pub fn underbody(up: &Uploader, size: Vec3, axles: &[f32]) -> GpuModel {
-    let (reach, shadow) = traffic_models::footprint(size, axles);
-    let texture = tm::mipped_texture(up, traffic_models::SHADOW_EDGE as u32, &shadow, wgpu::TextureFormat::Rgba8Unorm);
-    footprint(up, reach, &texture)
-}
-
-fn footprint(up: &Uploader, reach: [f32; 2], texture: &wgpu::TextureView) -> GpuModel {
-    let params = MaterialParams {
-        alpha: Alpha::Batched, base_texture: Some(0), order: 18,
-        lamp: Lamp { surface: Lamp::FOOTPRINT, ..Lamp::default() },
-        ..unlit(true)
-    };
-    GpuModel::from_parts(up, &[(traffic_models::patch(reach), params)], Some(texture))
-}
-
-async fn vehicle(up: &Uploader, asset: Asset, request: assets::Request) -> Result<VehicleModel, String> {
-    let bytes = request.bytes().await?;
-    let v = traffic_models::vehicle(&bytes).map_err(|e| format!("{}: {e}", asset.name()))?;
-    let shade = traffic_models::footprint(v.size, &v.axles.iter().map(|a| a.z).collect::<Vec<_>>());
-    let centre = ((v.data.min + v.data.max) * 0.5).with_y(v.data.min.y);
-    let model = GpuModel::upload(up, v.data, (v.axles.len() + 1, &v.joints)).await?;
-    Ok(VehicleModel { shade, model, axles: v.axles, centre, size: v.size, half: v.half })
-}
-
-async fn pedestrian(up: &Uploader) -> Result<(GpuModel, Vec3), String> {
-    let bytes = assets::load(Asset::Pedestrian).await?;
-    let data = glb::parse(&bytes, false)?;
-    let (mesh, size) = traffic_models::pedestrian(&data);
-    Ok((mesh.upload(up, matte(0.91), matte(0.91)), size))
-}
-
-async fn load(up: Uploader) -> Loaded {
-    let warn = crate::render::warn;
-    let mut loaded = Loaded::default();
-    for (asset, request) in Asset::VEHICLES.map(|asset| (asset, assets::request(asset))) {
-        let v = vehicle(&up, asset, request).await.map_err(warn).ok();
-        if v.is_none() {
-            loaded.missing.push(asset.name());
-        }
-        loaded.vehicles.push(v);
-    }
-    loaded.pedestrian = pedestrian(&up).await.map_err(warn).ok();
-    if loaded.pedestrian.is_none() {
-        loaded.missing.push(Asset::Pedestrian.name());
-    }
-    loaded
 }
 
 impl Traffic {
@@ -293,42 +106,6 @@ impl Traffic {
             r.request_redraw();
         }
     }
-}
-
-/// Uploads the procedural templates and registers every model.
-fn build(r: &mut Renderer, loaded: Loaded) -> Pools {
-    let up = r.uploader();
-    let mut slots = vec![];
-    // Down to four texels a cell: any smaller and neighbours would mix.
-    let edge = traffic_models::SHADOW_EDGE as u32;
-    let shades = tm::empty_texture(&up, SHADES * edge, edge.ilog2() - 1, wgpu::TextureFormat::Rgba8Unorm);
-    let shade = Pools::slot(&mut slots, r, footprint(&up, [1.; 2], &shades.create_view(&Default::default())));
-    let mut vehicles: [Option<VehiclePool>; VEHICLES + SERVICE] = Default::default();
-    for (nth, (pool, v)) in vehicles.iter_mut().zip(loaded.vehicles).enumerate() {
-        *pool = v.map(|v| Pools::vehicle(&mut slots, r, &shades, nth, v));
-    }
-    let pedestrian = loaded.pedestrian.map(|(m, size)| (Pools::slot(&mut slots, r, m), size));
-    let riders = Rider::ALL.map(|kind| {
-        let t = riders::template(kind);
-        // Keep unclassified boxes visibly solid and grounded, even when
-        // they span the road. Only a positive class earns a vehicle model.
-        let body = Pools::slot(&mut slots, r, t.body.upload(&up, matte(0.91), matte(0.91)));
-        let wheel = t.wheel.map(|w| Pools::slot(&mut slots, r, w.upload(&up, matte(0.7), matte(0.7))));
-        ProcPool { body, wheel, radius: t.radius, axles: t.axles, size: t.size }
-    });
-    // Only boxes cutting through the live camera ray need a blend pass.
-    // Keep all other objects in the ordinary depth and shadow passes.
-    let mut translucent = matte(0.91);
-    translucent.alpha = Alpha::Batched;
-    translucent.casts_shadow = false;
-    let foreground_block = Pools::slot(&mut slots, r,
-        riders::template(Rider::Block).body.upload(&up, matte(0.91), translucent));
-    let parked = riders::parked_two_wheelers().map(|mesh| {
-        Pools::slot(&mut slots, r, mesh.upload(&up, matte(0.91), matte(0.91)))
-    });
-    let shadow = Pools::slot(&mut slots, r, tm::contact_shadow(&up, 1.0));
-    let [turn_arrow, hazard, bracket] = indicators::symbols(&up).map(|m| Pools::slot(&mut slots, r, m));
-    Pools { slots, vehicles, pedestrian, riders, foreground_block, parked, shadow, shades: (shade, shades), turn_arrow, hazard, bracket }
 }
 
 /// Whoever rides in the open shows a jacket, not bodywork.
@@ -719,6 +496,7 @@ pub fn box_hit(t: &Track, origin: Vec3, direction: Vec3) -> Option<f32> {
 
 #[test]
 fn camera_and_sun_share_instances_without_dropping_or_adding_shadows() {
+    use pools::Copies;
     let mut copies = Copies::default();
     let mut out = vec![];
     // Every ordering of four near, distant, unseen and shadow-only copies.

@@ -1,7 +1,7 @@
 //! Traffic lights. Only current heads emit light. Realism stabilizes
 //! positions and adds supports. Each active round or directional lens
 //! and its glow share a single depth-tested quad.
-use super::traffic_mesh::{hex, Mesh};
+use super::traffic_mesh::{hex, v3, Mesh};
 use crate::analysis::signals::{Bracket, Head, Lens};
 use crate::render::uniforms::Instance;
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -127,10 +127,6 @@ pub fn tube(fast: bool) -> Mesh {
     m
 }
 
-fn v(p: [f64; 3]) -> Vec3 {
-    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
-}
-
 /// One instance of each of the heads' parts.
 #[derive(Default)]
 pub struct HeadParts {
@@ -147,7 +143,7 @@ impl HeadParts {
     /// `shows`: how solid it all is.
     pub fn add(&mut self, h: &Head, shows: f32) {
         let part = |m: Mat4| Instance::new(m).faded(shows);
-        let rig = Mat4::from_translation(v(h.position)) * Mat4::from_rotation_y(h.yaw as f32);
+        let rig = Mat4::from_translation(v3(h.position)) * Mat4::from_rotation_y(h.yaw as f32);
         self.housing.push(part(rig));
         if let Some(l) = h.lamp {
             let at = rig * Mat4::from_translation(Vec3::new(0.0, l.y as f32, 0.169));
@@ -184,10 +180,10 @@ impl HeadParts {
                 height = height.max(h.position[1] + 0.48);
                 center[1] = height / 2.0;
             }
-            self.masts.push(part(Mat4::from_translation(v(center)) * Mat4::from_scale(Vec3::new(1.4, height as f32, 1.4))));
+            self.masts.push(part(Mat4::from_translation(v3(center)) * Mat4::from_scale(Vec3::new(1.4, height as f32, 1.4))));
         }
         if let Some((start, end)) = h.arm {
-            let (a, b) = (v(start), v(end));
+            let (a, b) = (v3(start), v3(end));
             let d = b - a;
             let rotation = Quat::from_rotation_arc(Vec3::Y, d.normalize_or(Vec3::Y));
             self.tubes.push(part(Mat4::from_scale_rotation_translation(Vec3::new(1.0, d.length().max(0.01), 1.0), rotation, (a + b) * 0.5)));
@@ -247,11 +243,11 @@ mod gpu {
 
     /// How solid a replay draws a head with its supports.
     fn clearance(h: &Head, eye: Vec3, body_z: f32) -> f32 {
-        let along = |c: [f64; 3], half: f32| [v(c) - Vec3::Y * half, v(c) + Vec3::Y * half];
+        let along = |c: [f64; 3], half: f32| [v3(c) - Vec3::Y * half, v3(c) + Vec3::Y * half];
         let rods = [
             Some((along(h.position, 0.4), 0.25)),
             h.post.map(|(c, height)| (along(c, height as f32 / 2.), 0.1)),
-            h.arm.map(|(a, b)| ([v(a), v(b)], 0.1)),
+            h.arm.map(|(a, b)| ([v3(a), v3(b)], 0.1)),
         ];
         rods.into_iter().flatten().map(|(ends, radius)| sight::rod(eye, body_z, ends, radius)).fold(1., f32::min)
     }

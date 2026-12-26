@@ -7,6 +7,7 @@
 //! pose)`.
 use crate::log::model::ObsPoint;
 use crate::log::Track;
+pub mod evidence;
 pub mod memory;
 pub mod outline;
 mod profile;

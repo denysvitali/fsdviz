@@ -4,6 +4,7 @@
 //! of the car, so it is built once per tile and never shifts while driving.
 use super::strokes::{self, Index, Stroke, Style, BESIDE};
 use crate::analysis::crossings::Zebra;
+use crate::analysis::geometry::length;
 use crate::scenery::details::{Class, Crossing, Road};
 use crate::scenery::mvt::ground::Areas;
 use crate::render::layers::underpass::Decks;
@@ -81,10 +82,6 @@ pub fn half(r: &Road) -> f32 {
 pub(super) fn exits(line: &[Vec2], i: usize) -> impl Iterator<Item = Vec2> + '_ {
     let next = (i + 1 < line.len()).then_some(i + 1);
     [i.checked_sub(1), next].into_iter().flatten().map(move |j| (line[j] - line[i]).normalize_or_zero())
-}
-
-fn length(line: &[Vec2]) -> f32 {
-    line.windows(2).map(|w| w[0].distance(w[1])).sum()
 }
 
 pub(super) type Cell = [i32; 2];
