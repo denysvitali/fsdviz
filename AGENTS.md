@@ -19,10 +19,15 @@ Public website, and the viewer the car uses. Everything committed or built here 
 - `assets/models`, `public/examples` — generated: `npm run models`, `npm run demo`.
 - `docs/` — start at `docs/viewer.md`.
 
-## Check
+## Setup and checks
 
-- `cd viewer && mise exec -- cargo test --features native`, plus the clippy commands in `.github/workflows/site.yml`.
-- `mise exec -- npm run wasm && mise exec -- npm test && mise exec -- npm run build`.
+- On a fresh checkout run `mise install` and `mise exec -- npm ci --ignore-scripts`.
+- From the repo root run `mise exec -- npm run wasm` before `mise exec -- npm run dev`. Rebuild wasm after Rust changes.
+- `(cd viewer && mise exec -- cargo test --locked --features native)`, plus the clippy commands in `.github/workflows/site.yml`.
+- `mise exec -- npm run wasm && mise exec -- npm test && mise exec -- npm run build`. Check the built site with `mise exec -- npm run check:private -- dist`.
+
+## Viewer changes
+
 - The car knows no future. Judge the road with `npm run capture` or a default replay, never only with **Smooth with later data** on (docs/viewer.md § Replay timing).
 - The view people use most is the web replay on a phone: 3D map, Car camera. Check visual changes there first, zoomed out too: `scripts/replay-frames.mjs … --phone --scale=1 --full --auto [--zoom=4]` (docs/viewer.md).
 - Check real drives with `npm run capture -- <file> --streetview` for validation, and replay with `scripts/replay-frames.mjs` (docs/viewer.md). Keep exports private.
