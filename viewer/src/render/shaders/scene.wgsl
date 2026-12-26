@@ -37,10 +37,10 @@ struct Frame {
 @group(0) @binding(5) var light_field: texture_2d<f32>;
 @group(0) @binding(6) var light_sampler: sampler;
 @group(0) @binding(7) var lift_field: texture_2d<f32>;
-@group(0) @binding(8) var lift_sampler: sampler;
+@group(0) @binding(8) var field_sampler: sampler;
 @group(0) @binding(9) var hollow_field: texture_2d<f32>;
 @group(0) @binding(10) var noise_map: texture_2d<f32>;
-@group(0) @binding(11) var noise_sampler: sampler;
+@group(0) @binding(11) var wrapped_field_sampler: sampler;
 @group(0) @binding(12) var grade_field: texture_2d<f32>;
 
 const PI: f32 = 3.14159265;
@@ -187,7 +187,7 @@ fn grade_at(p: vec2f) -> f32 {
     }
     let at = vec3f(p, 1.);
     let uv = vec2f(dot(at, frame.grade[0].xyz), dot(at, frame.grade[1].xyz));
-    let field = textureSampleLevel(grade_field, lift_sampler, uv, 0.).xy;
+    let field = textureSampleLevel(grade_field, field_sampler, uv, 0.).xy;
     return (mix(field.x, field.y, frame.grade[1].w) - frame.grade[2].x) * frame.grade[0].w;
 }
 
@@ -210,23 +210,22 @@ fn sunk_at(p: vec2f) -> f32 {
     }
     let at = vec3f(p, 1.);
     let uv = vec2f(dot(at, frame.hollow[0].xyz), dot(at, frame.hollow[1].xyz));
-    let field = textureSampleLevel(hollow_field, lift_sampler, uv, 0.).xy;
+    let field = textureSampleLevel(hollow_field, field_sampler, uv, 0.).xy;
     return mix(field.x, field.y, frame.hollow[1].w) * frame.hollow[0].w;
 }
 
-// The hills (render/layers/hillside.rs). The car stays in sight: nothing
-// rises into the view from the camera down to it, nor right beside it.
+// Match Renderer::hill_at. Orbiting the camera must not change the
+// terrain, parked cars, foundations or their shadows. Reserve only the
+// body of the car while a new driven strip is being incorporated.
 fn hill_at(p: vec2f) -> f32 {
     if (frame.hills[0].w <= 0.) {
         return 0.;
     }
     let at = vec3f(p, 1.);
     let uv = vec2f(dot(at, frame.hills[0].xyz), dot(at, frame.hills[1].xyz));
-    let field = textureSampleLevel(lift_field, lift_sampler, uv, 0.).xy;
-    let car = vec2f(0., -1.35);
-    let ray = frame.camera.xz - car;
-    let along = saturate(dot(p - car, ray) / max(dot(ray, ray), 0.01));
-    let clear = 0.8 * frame.camera.y * along + 0.67 * max(0., distance(p, car + ray * along) - 4.);
+    let field = textureSampleLevel(lift_field, field_sampler, uv, 0.).xy;
+    let outside = max(abs(p - vec2f(0., -1.35)) - vec2f(1.2, 2.6), vec2f(0.));
+    let clear = 1.25 * length(outside);
     return min(mix(field.x, field.y, frame.hills[1].w) * frame.hills[0].w, clear);
 }
 
@@ -349,7 +348,7 @@ fn noise_at(p: vec2f) -> vec4f {
     let f = p - i;
     // Wrapped before the division: ground coordinates run to kilometres.
     let uv = (i - 256.0 * floor(i / 256.0) + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0;
-    return textureSampleLevel(noise_map, noise_sampler, uv, 0.0);
+    return textureSampleLevel(noise_map, wrapped_field_sampler, uv, 0.0);
 }
 
 fn cloud_noise(p: vec2f) -> f32 {
@@ -362,7 +361,7 @@ fn noise_octaves(p: vec2f) -> vec2f {
     let t = (p - 32.0 * floor(p / 32.0)) * 8.0;
     let i = floor(t);
     let f = t - i;
-    return textureSampleLevel(noise_map, noise_sampler, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0, 0.0).ba;
+    return textureSampleLevel(noise_map, wrapped_field_sampler, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 256.0, 0.0).ba;
 }
 
 // The same in three dimensions, for grain on faces of any direction. Green
@@ -418,30 +417,22 @@ fn sun_shadow(world: vec3f, normal: vec3f) -> f32 {
         // One bilinear depth comparison in the centred compact viewport.
         return mix(textureSampleCompareLevel(shadow_map, shadow_sampler, (uv - 0.5) * frame.camera.w + 0.5, z), 1.0, far);
     }
-    if (REPLAY) {
-        return mix(penumbra(uv, z), 1.0, far);
-    }
-    // Four hardware-filtered taps (≈ three.js PCF radius 2).
-    let t = frame.sun.w * 1.5;
-    var lit = 0.0;
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-t, -t), z);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(t, -t), z);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(-t, t), z);
-    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + vec2f(t, t), z);
-    return mix(lit * 0.25, 1.0, far);
+    return mix(penumbra(uv, z), 1.0, far);
 }
 
-fn shadow_tap(uv: vec2f, texels: vec2f, z: f32) -> f32 {
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv + texels * frame.sun.w, z);
-}
-
-// A soft edge about 28 cm wide from four taps on a rotated grid. The sampler
-// blends 2 × 2 texels, so each tap is a ramp a texel wide, and along either
-// axis the four follow each other 1.2 texels apart. At 1.0 the edge looks
-// hard, at 1.4 double.
+// Average a 3 × 3 window, interpolated between texel centres. Every window
+// covers the whole pattern in fs_fading_shadow, even as the camera moves.
+// On each axis fold [1-t, 1, 1, t] into two bilinear taps of weights a,b.
 fn penumbra(uv: vec2f, z: f32) -> f32 {
-    return 0.25 * (shadow_tap(uv, vec2f(0.6, 1.8), z) + shadow_tap(uv, vec2f(1.8, -0.6), z)
-        + shadow_tap(uv, vec2f(-0.6, -1.8), z) + shadow_tap(uv, vec2f(-1.8, 0.6), z));
+    let t = fract(uv / frame.sun.w - 0.5);
+    let a = 2. - t;
+    let b = 1. + t;
+    let lo = uv + (1. / a - 1. - t) * frame.sun.w;
+    let hi = uv + (t / b + 1. - t) * frame.sun.w;
+    return (a.x * a.y * textureSampleCompareLevel(shadow_map, shadow_sampler, lo, z)
+        + a.x * b.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(lo.x, hi.y), z)
+        + b.x * a.y * textureSampleCompareLevel(shadow_map, shadow_sampler, vec2f(hi.x, lo.y), z)
+        + b.x * b.y * textureSampleCompareLevel(shadow_map, shadow_sampler, hi, z)) / 9.;
 }
 
 // Real scenery near the car opens the `stock` haze at `r` metres
@@ -610,6 +601,27 @@ fn wall(world: vec3f, face: vec3f, top: f32, tall: f32, coping: bool, pixel: f32
 // Depth-only pass for models, buildings, bridges and other solid casters.
 @fragment
 fn fs_shadow() {}
+
+// Changing a caster's height would sweep a hard shadow up nearby walls.
+// Keep its silhouette in place and change the share of covered depth
+// texels. Front and back faces agree, and the penumbra filters the pattern.
+struct Caster {
+    @builtin(position) clip: vec4f,
+    @location(0) @interpolate(flat) coverage: f32,
+}
+
+fn caster(world: vec3f, coverage: f32) -> Caster {
+    return Caster(frame.shadow * vec4f(world, 1.), coverage);
+}
+
+@fragment
+fn fs_fading_shadow(in: Caster) {
+    if (in.coverage < 1.) {
+        let cell = floor(in.clip.xy) % vec2f(3.);
+        let rank = 3. * ((cell.x + cell.y) % 3.) + cell.x;
+        if (rank + 0.5 > 9. * in.coverage) { discard; }
+    }
+}
 
 // Background: a full-screen triangle at the far plane, drawn after opaque
 // geometry so depth rejection skips it under the road and the cars.

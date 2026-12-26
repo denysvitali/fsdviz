@@ -82,6 +82,10 @@
   text-shadow:0 1px 2px #091623a6,0 0 14px #0916238c;
 }
 .rp .rp-gear {align-self:center;padding:3px 7px;border-radius:7px;background:var(--glass);color:white;font-weight:650;text-shadow:none;}
+.rp .rp-uncertain {color:#e0e7ef;background:var(--glass);border-radius:8px;padding:5px 9px;font-size:12px;font-weight:550;max-width:100%;}
+.rp .rp-mismatch {color:#ffdf9b;}
+/* Keep the forecast on its own line as the distance changes digits. */
+.rp-guidance {flex-basis:100%;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:inherit;font-variant-numeric:tabular-nums;}
 .rp .rp-limit {
   align-self:center;box-sizing:border-box;min-width:32px;height:32px;padding:0 3px;border:4px solid #d8232a;border-radius:16px;
   background:#fff;color:#111;font-size:14px;font-weight:700;line-height:24px;text-align:center;text-shadow:none;
@@ -283,9 +287,19 @@
   .rp header:has(.rp-stop) b {display:none;}
   .rp-speed {font-size:10px;}
 }
+/* Leave the camera button clear even with a three-digit speed and target. */
+@media (max-width:410px) {
+  .rp-speed strong {font-size:35px;}
+  .rp .rp-planned {font-size:16px;}
+  .rp .rp-limit {min-width:28px;height:28px;padding:0 2px;border-width:3px;line-height:22px;font-size:12px;}
+}
 @media (max-width:380px) {
   .rp-speed strong {font-size:33px;}
   .rp-route:not(.rp-expanded) .rp-route-title svg:last-child {display:none;}
+}
+@media (max-width:350px) {
+  .rp-reading {gap:3px;}
+  .rp-speed strong {font-size:30px;}
 }
 @media (max-width:346px) {
   .rp header:has(.rp-stop) > svg {display:none;}
@@ -455,7 +469,7 @@
   .rp .rp-stage .rp-views button span {display:inline;}
   .rp-speed {width:min(240px, calc(100% - 176px));gap:6px;}
   .rp button.rp-surface {font-size:11px;gap:4px;}
-  .rp :is(.rp-fsd,.rp-gap,.rp-braking) {font-size:11px;padding:5px 8px;}
+  .rp :is(.rp-fsd,.rp-gap,.rp-braking,.rp-uncertain) {font-size:11px;padding:5px 8px;}
 }
 @media(max-width:380px) {
   .rp-speed {width:calc(100% - 128px);}

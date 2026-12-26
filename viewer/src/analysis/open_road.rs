@@ -2,7 +2,7 @@
 //! deciding what can't stand there. One scan proves little: the edge of a
 //! far scan is off by metres, and a turn smears it. The reader counts them.
 use super::pose::{pose_at, poses_at, through, with_poses, PoseSample};
-use super::terrain::{unpack_channel, ScanChannel, COL, COUNT, HEIGHT, LAG, ROW, SCALE, SCAN_CLOSE, WIDTH};
+use super::terrain::{unpack_channel, RasterError, ScanChannel, COL, COUNT, HEIGHT, LAG, ROW, SCALE, SCAN_CLOSE, WIDTH};
 use crate::log::Log;
 
 /// Below this the channel is certain that one can drive there.
@@ -42,7 +42,7 @@ impl OpenRoad {
             self.area.resize(COUNT, 0);
             let found = unpack_channel(log, i, ScanChannel::Area, &mut self.area);
             // Still in the file: again once it is loaded.
-            if found.is_err() && log.raster_cache.has_wanted() { return; }
+            if found == Err(RasterError::Pending) { return; }
             self.read = Some(received);
             if found != Ok(true) { continue; }
             let pose = with_poses!(poses_at(&log.poses, &log.route, time), r => pose_at(through(r, received + SCAN_CLOSE), received - LAG));

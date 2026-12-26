@@ -402,6 +402,19 @@ fn wing(m: &mut Builder, w: &Wing, eaves: f32, rise: f32, style: &Style, fine: b
                 gable(m, wall, eaves, rise, style.walls);
                 edge(m, x, top);
                 edge(m, top, y);
+                if fine {
+                    // The two sloping verges project past the end wall.
+                    // Close their undersides back to the gable. Its ideal
+                    // rectangle and the surveyed wall can be a little apart,
+                    // so return the sill into the eaves without a coplanar
+                    // strip over the plaster.
+                    let [l, peak, r] = [x, top, y].map(|p| p + underside);
+                    let inset = reach[e].extend(0.);
+                    let trim = opaque(style.walls);
+                    m.face(&[l, l - inset, peak - inset, peak], TRIM, trim);
+                    m.face(&[peak, peak - inset, r - inset, r], TRIM, trim);
+                    m.face(&[l - 1.25 * inset, r - 1.25 * inset, wall[1].extend(eaves), wall[0].extend(eaves)], TRIM, trim);
+                }
             }
             End::Open => {}
         }
@@ -621,6 +634,13 @@ mod tests {
         assert_eq!((kind(TILES).count(), kind(GABLE).count()), (8, 6));
         assert!(kind(TILES).any(|v| v.position[1] < -0.4) && kind(TILES).any(|v| v.position[1] > 8.4));
         assert!(kind(1).all(|v| v.position[2] <= 6.5));
+        // From below, the boards run all the way out to the fascia
+        // on both slopes at both ends.
+        let soffits: Vec<_> = kind(TRIM).filter(|v| v.normal[2] < -1 && v.normal[1] != 0).collect();
+        assert_eq!(soffits.len(), 16);
+        for end in [-VERGE, 12. + VERGE] {
+            assert_eq!(soffits.iter().filter(|v| (v.position[0] - end).abs() < 1e-4).count(), 4);
+        }
         // The two short walls run on into the gables.
         assert_eq!(kind(1).filter(|v| v.id & UNDER_GABLE != 0).count(), 8);
     }

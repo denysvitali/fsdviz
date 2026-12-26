@@ -148,14 +148,14 @@ impl Works {
         }).collect()
     }
 
-    /// Live can't know the route. The road we are on goes on along the map.
+    /// Live can't know the route. Follow a road we are facing, if any.
     pub fn ahead(&self, at: Vec2, heading: Vec2, metres: f32) -> Vec<Vec2> {
         let decks: Vec<Vec<Vec2>> = self.decks.iter().map(Deck::line).collect();
         let lines = decks.iter().map(|l| &l[..]).chain(self.streets.iter().chain(&self.under).map(|s| &s.points[..])).chain(self.tubes.iter().map(|t| &t.line[..]));
         let mine = lines.clone().filter_map(|l| foot(at, l).map(|f| (f, l)))
             .filter(|(f, _)| f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE)
             .min_by(|a, b| a.0.0.total_cmp(&b.0.0));
-        let Some(((_, q, dir, done), line)) = mine else { return vec![at, at + heading * metres.min(40.)] };
+        let Some(((_, q, dir, done), line)) = mine else { return vec![] };
         let mut rest: Vec<Vec2> = line.to_vec();
         let mut from = done;
         if dir.dot(heading) < 0. {
@@ -175,6 +175,16 @@ impl Works {
             if let Some((more, _)) = lines::follow(lines, path[n - 1], dir, left) { path.extend_from_slice(&more[1..]); }
         }
         path
+    }
+
+    /// Leaving a forecourt, the car can face straight across the street.
+    /// Survey the slope along that street. Projecting the heading through
+    /// the far bank would give the street the grade of the hillside.
+    pub fn crossing(&self, at: Vec2, heading: Vec2) -> Vec<Vec2> {
+        let nearest = self.streets.iter().filter_map(|s| foot(at, &s.points))
+            .filter(|f| f.0 < 6.).min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, q, along, _)) = nearest else { return vec![] };
+        self.ahead(q, if heading.dot(along) < 0. { -along } else { along }, WINDOW)
     }
 }
 

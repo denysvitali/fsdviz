@@ -38,6 +38,8 @@ struct When<'a> {
     heading: Option<&'a str>,
     #[serde(borrow, default)]
     mode: Option<Vec<&'a str>>,
+    #[serde(borrow, default)]
+    recognized: Option<Vec<&'a str>>,
 }
 
 /// Values with the part of the segment they hold for.
@@ -52,13 +54,26 @@ fn rules<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Parts<T> {
     list.into_iter().take(RULES).map(|r| (whole(r.between), r.value)).collect()
 }
 
-/// Headings closed to cars: true for travel against the line.
-fn closed(json: &[u8]) -> Parts<bool> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    NoForward,
+    NoBackward,
+    Private,
+}
+
+/// A private access rule can coexist with either one-way restriction.
+fn access(json: &[u8]) -> Parts<Limit> {
     let list: Vec<Access> = serde_json::from_slice(json).unwrap_or_default();
     let cars = |w: &When| w.mode.as_ref().is_none_or(|m| m.iter().any(|m| matches!(*m, "vehicle" | "motor_vehicle" | "car")));
-    list.into_iter().take(RULES).filter(|a| a.access_type == "denied").filter_map(|a| {
+    list.into_iter().take(RULES).filter_map(|a| {
         let when = a.when.filter(cars)?;
-        Some((whole(a.between), match when.heading? { "backward" => true, "forward" => false, _ => return None }))
+        let limit = match a.access_type {
+            "denied" if when.heading == Some("backward") => Limit::NoBackward,
+            "denied" if when.heading == Some("forward") => Limit::NoForward,
+            "allowed" if when.recognized.is_some_and(|v| v.contains(&"as_private")) => Limit::Private,
+            _ => return None,
+        };
+        Some((whole(a.between), limit))
     }).collect()
 }
 
@@ -86,7 +101,7 @@ struct Rules<'a> {
     surface: Parts<&'a str>,
     level: Parts<f32>,
     width: Parts<f32>,
-    closed: Parts<bool>,
+    access: Parts<Limit>,
 }
 
 impl<'a> Rules<'a> {
@@ -95,7 +110,7 @@ impl<'a> Rules<'a> {
             parts.iter().flat_map(|p| p.0)
         }
         let mut cuts: Vec<f32> = ends(&self.flags).chain(ends(&self.surface)).chain(ends(&self.level)).chain(ends(&self.width))
-            .chain(ends(&self.closed)).chain([0., 1.])
+            .chain(ends(&self.access)).chain([0., 1.])
             .filter(|c| (0.0..=1.).contains(c)).collect();
         cuts.sort_unstable_by(f32::total_cmp);
         cuts.dedup_by(|a, b| *a - *b < 1e-4);
@@ -159,7 +174,9 @@ fn road(line: Line, class: Class, soft: bool, rules: &Rules, at: At) -> Road {
     let flag = |name| at.any(&rules.flags, |f| f.contains(&name));
     let unpaved = at.any(&rules.surface, |s| matches!(*s, "unpaved" | "gravel" | "dirt"));
     let paved = at.any(&rules.surface, |s| matches!(*s, "paved" | "paving_stones" | "metal"));
-    let (back, ahead) = (at.any(&rules.closed, |b| *b), at.any(&rules.closed, |b| !b));
+    let limit = |what| at.any(&rules.access, |l| *l == what);
+    let (back, ahead) = (limit(Limit::NoBackward), limit(Limit::NoForward));
+    let class = if class == Class::Residential && limit(Limit::Private) { Class::Restricted } else { class };
     let width = at.value(&rules.width);
     let mut road = Road {
         line,
@@ -263,7 +280,7 @@ pub fn decode(tile: &[u8], at: TileId, batch: usize, borders: &mut Borders, out:
                 b"road_surface" => rule.surface = rules(t),
                 b"width_rules" => rule.width = rules(t),
                 b"level_rules" => rule.level = rules(t),
-                b"access_restrictions" => rule.closed = closed(t),
+                b"access_restrictions" => rule.access = access(t),
                 _ => {}
             }
         });
@@ -316,11 +333,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_restricted_section_keeps_its_width_and_direction() {
+        let rule = Rules {
+            width: rules(br#"[{"value":4.5}]"#),
+            access: access(br#"[
+                {"access_type":"allowed","between":[0.0,0.5],"when":{"recognized":["as_private"]}},
+                {"access_type":"denied","when":{"heading":"backward"}}
+            ]"#),
+            ..Default::default()
+        };
+        let line = [[0., 0.], [1., 0.]];
+        let road = roads(&line, [0., 1.], Class::Residential, false, &rule);
+        assert_eq!(road.iter().map(|r| r.class).collect::<Vec<_>>(), [Class::Restricted, Class::Residential]);
+        assert!(road.iter().all(|r| r.oneway && r.width == 4.5));
+        assert!(roads(&line, [0., 1.], Class::Primary, false, &rule).iter().all(|r| r.class == Class::Primary));
+    }
+
+    #[test]
     fn attributes_hold_for_their_part_of_the_segment() {
         let rule = Rules {
             flags: rules(br#"[{"between":[0.5,1.0],"values":["is_bridge"]}]"#),
             width: rules(br#"[{"value":4.5}]"#),
-            closed: closed(br#"[{"access_type":"denied","when":{"heading":"forward"}},{"access_type":"denied","when":{"heading":"backward","mode":["bicycle"]}}]"#),
+            access: access(br#"[{"access_type":"denied","when":{"heading":"forward"}},{"access_type":"denied","when":{"heading":"backward","mode":["bicycle"]}}]"#),
             ..Rules::default()
         };
         let line = [[0., 0.], [0.2, 0.], [0.4, 0.]];

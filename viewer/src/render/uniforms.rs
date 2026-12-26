@@ -179,8 +179,8 @@ impl Palette {
         match self {
             // As on the road: mostly white, black, grey and silver.
             Palette::Vehicle => &[
-                0xe9eaeb, 0x17191c, 0x6b6f75, 0xb4b8bc, 0x2e3135, 0xdfe0de,
-                0x8b8f94, 0x1c2b45, 0x202226, 0xf0f0ee, 0x5a1418, 0x9da1a5,
+                0xd4d8dc, 0x17191c, 0x6b6f75, 0xb4b8bc, 0x2e3135, 0x9daab2,
+                0x8b8f94, 0x1c2b45, 0x202226, 0xe2e1dd, 0x5a1418, 0x9da1a5,
             ],
             Palette::Clothing => &[0x2a3242, 0x3c3f42, 0x5b5a4a, 0x8a7a66, 0x6a3b36, 0x9a9b98, 0x4d5b6b, 0xc9c2b4, 0x232426],
             Palette::Animal => &[0x6b4a30, 0x2a221c, 0xb08d62, 0xd2c3a8, 0x7d7469],
@@ -265,7 +265,7 @@ impl Instance {
     }
 
     /// The copy at this opacity. Opaque materials blend it as one
-    /// silhouette, and its shadow sinks into the ground with it.
+    /// silhouette, and its shadow fades at the same rate.
     pub fn faded(mut self, opacity: f32) -> Instance {
         if opacity < 1. { self.tint[3] = opacity.max(1e-3); }
         self

@@ -596,7 +596,7 @@ pub fn rails(section: &Section) -> Vec<Vec<EdgePoint>> {
                 }
                 run.clear();
             }
-            run.push(EdgePoint { x, z, h });
+            run.push(EdgePoint::new(x, z, h));
         }
         if run.len() >= 4 {
             runs.push(run)
@@ -959,7 +959,7 @@ mod tests {
             let r = relative(Some(&p), Some(&section.origin));
             layer.transform = [r.c, r.s, r.dx, r.dz];
             let drawn = crate::analysis::track_motion::display_tracks(
-                &log.tracks, through(&log.poses, time), time, Some(&p), false, false,
+                &log.tracks, through(&log.poses, time), time, Some(&p), crate::analysis::pose::Sampling::Live, false,
             );
             let tracks = drawn.as_ref();
             let raw = log.tracks.items(idx);

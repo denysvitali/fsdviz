@@ -90,13 +90,19 @@ impl ScanChannel {
     }
 }
 
-/// A raster that doesn't expand to exactly [`COUNT`] bytes.
+/// Only a cache miss can be fixed by waiting for the next frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RasterError;
+pub enum RasterError {
+    Pending,
+    Malformed,
+}
 
 impl std::fmt::Display for RasterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Unexpected raster size")
+        f.write_str(match self {
+            Self::Pending => "Raster is still loading",
+            Self::Malformed => "Unexpected raster size",
+        })
     }
 }
 
@@ -104,10 +110,11 @@ impl std::fmt::Display for RasterError {
 /// when the scan lacks that channel).
 pub fn unpack_channel(log: &Log, index: usize, channel: ScanChannel, out: &mut [u8]) -> Result<bool, RasterError> {
     let Some(blob) = channel.blob(log.raster.value(index)) else { return Ok(false) };
-    let unpacked = log.with_blob(blob, |bytes| lz4::unpack(bytes, &mut out[..COUNT])).ok_or(RasterError)?;
+    let unpacked = log.with_blob(blob, |bytes| lz4::unpack(bytes, &mut out[..COUNT]))
+        .ok_or(if blob.record().is_some() { RasterError::Pending } else { RasterError::Malformed })?;
     match unpacked {
         Some(COUNT) => Ok(true),
-        _ => Err(RasterError),
+        _ => Err(RasterError::Malformed),
     }
 }
 
@@ -698,7 +705,7 @@ impl ScanAverages {
             let raster = tl.scan(key).raster as usize;
             return match unpack_channel(log, raster, channel, out)? {
                 true => Ok(()),
-                false => Err(RasterError),
+                false => Err(RasterError::Malformed),
             };
         }
         if let Some(hit) = self.recent[channel as usize].get(key.id) {

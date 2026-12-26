@@ -153,7 +153,7 @@ fn benchmark_live_cpu() {
         let poses = drive_poses(&log.poses, &log.route);
         let pose = display_pose(&log, poses, time, false);
         let now = pose.as_ref();
-        let tracks = with_poses!(poses, route => display_tracks(&log.tracks, route, time, now, true, false));
+        let tracks = with_poses!(poses, route => display_tracks(&log.tracks, route, time, now, crate::analysis::pose::Sampling::Live, false));
         let mut bodies = traffic_bodies(&tracks, false);
         if let Some(p) = now { parking_objects::reconstruct(&log, time, p, &mut bodies); }
         let signs = held[0].at(&log.landmarks, poses, time, now);

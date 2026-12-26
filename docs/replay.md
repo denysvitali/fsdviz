@@ -26,9 +26,10 @@ A replay shows the road and traffic as the car knew them at the time. **Layers �
 
 ## Camera
 
-- Replay glides down into **Car** and fills the available space. Touch the scene to skip it. Reduced motion turns it off. Park shows the studio, other gears follow behind.
-- While **Car** plays, the overlays fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline and the [driving readout](#read-the-scene) stay.
-- Drag rotates. Scroll or pinch zooms. Double-click resets. **Car** swings back after release, in Park sooner.
+- Replay glides down into **Car** and fills the available space. Touch the scene to skip the glide. Park shows the studio, other gears follow behind.
+- While **Car** plays, the controls fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline, [driving readout](#read-the-scene) and forecast stay visible.
+- Drag rotates. Scroll or pinch zooms. Double-click resets. **Car** eases back after release, in Park sooner. The transition out of reverse keeps your angle and zoom.
+- To reduce camera movement, turn on reduced motion on your device before opening a replay. **Car** skips the opening glide and follows the car’s heading without swinging into turns or automatically recentering after a drag on the road.
 - Zoom out in **Car**, **Follow**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
 - **Director**, **Follow**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets: drag orbits, right-drag pans.
 - Mapped scenery works in **Car**. Choose a preset for golden hour. Pick a camera again to reset it.
@@ -39,12 +40,14 @@ A replay shows the road and traffic as the car knew them at the time. **Layers �
 - After dark, headlights, tail lights and traffic lights glow and windows light up. **Headlights & tail lights** turns vehicle lamps off.
 - **Layers → 3D map** (default) draws simplified streets, buildings and trees. **Satellite** shows the photo background.
 - **Layers → Hybrid → Satellite imagery** blends the 3D map (0%) with satellite detail on land and roofs (up to 100%). Streets stay in 3D. Switching views keeps the setting. **Reset** restores 80% and selects **3D map**.
-- With **Smooth with later data** all three views smooth the car and traffic between recorded positions with a 24 ms buffer, and carry road users through dropouts of up to a second. **Signals only** keeps the recorded samples. **Estimated road** marks reconstructed pavement.
+- Replay smooths the car and traffic between positions already reported. **Smooth with later data** also uses later reports and carries road users through dropouts of up to a second. **Signals only** keeps the recorded samples. **Estimated road** marks reconstructed pavement.
 - After a large seek in **3D map** or **Hybrid**, the recorded street and traffic appear first. Surrounding scenery joins them once aligned. Playback never waits for tiles.
 - [Real buildings and aerial imagery](scenery.md) need GPS and network.
 - **Signals only** shows separate tracks and measured points. Press **M** again to restore your previous view.
-- Beside the speed — a red ring with the limit on [the car's map](map-service.md), if the recording has it, and an arrow with the speed planned where that differs. Below — who drives, the distance to the vehicle followed in metres and seconds, and **Braking**. The road is in the expanded motion readings.
-- **APE** plan — as wide as the car, with a line for each second. Blue when engaged, amber where it brakes, grey otherwise. The bracket on the road holds the vehicle followed.
+- Beside the speed, a red ring shows the limit on [the car’s map](map-service.md) when available. An arrow shows the planned speed if it differs. Below are the driving mode, estimated gap to a vehicle directly ahead and **Braking**. The time gap assumes constant speed.
+- The **APE plan** sweeps the leading bumper along the recorded forecast when the plan is active. Blue shows engagement, amber shows planned braking and grey shows a manual forecast. A bracket marks the control target or a reported lead directly ahead.
+- **Plan** shows the distance the rear axle is expected to travel and how much time the forecast covers. Under manual control the label changes to **Forecast**. The numbers are approximate during playback. Pause or open the panel to see the current packet in tenths of a metre and a second.
+- Diagonal hatching means the forecast and a reconstructed wall disagree. **Plan crosses estimated wall** appears if the disagreement persists or you pause. Neither estimate can establish actual clearance. At low speed **Clearance unknown** means there is no confirmed proximity reading. Recorded warnings take priority.
 - **Layers → Traffic & signs** also has heading arrows, speeds and motion trails. Nothing predicts where others will go: the log doesn't say.
 - **Path only** lacks timing. Compare timed forecasts with actual travel.
 - **Sensors & parking → Jump to parking scans** shows bays and contours.
@@ -73,7 +76,7 @@ A replay shows the road and traffic as the car knew them at the time. **Layers �
 
 ## Save
 
-- **Record clip** — up to 60 s of the scene.
+- **Record clip** saves up to 60 s of the scene. The recorder copies completed frames at up to about 60 fps. The display can still run faster. **Layers → Display → Telemetry** includes speed, gear, brake and driving state, the approximate forecast horizon and travel distance when available, and a label identifying the estimated scene or **Signals only**. Turn it off for a clean recording. A recorded traffic warning takes precedence over **Clearance unknown**.
 - **GPX** — loaded route with exact locations and UTC times.
 - **Cache locally** — one drive up to 512 MiB. Off by default.
 - Uncheck to delete. Keep originals for packets and parking images.

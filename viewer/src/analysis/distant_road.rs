@@ -8,7 +8,7 @@
 //! `(world.xz · (1, −1) − origin + MOSAIC/2 + 0.5) / MOSAIC`, with
 //! `origin` = [`DistantRoad::origin`] (scene x, z of the map centre).
 use super::pose::PoseSample;
-use super::terrain::{js_round, to_u8, unpack_channel, ScanChannel, Timeline, COL, COUNT, ROW, SCALE, WIDTH};
+use super::terrain::{js_round, to_u8, unpack_channel, RasterError, ScanChannel, Timeline, COL, COUNT, ROW, SCALE, WIDTH};
 use super::terrain_window::{terrain_window, TerrainWindow};
 use crate::log::Log;
 
@@ -153,7 +153,7 @@ impl DistantRoad {
             // A missing tile leaves the background intact; retry once fetched.
             match unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) {
                 Ok(true) => self.mosaic.stamp(&self.data, &p, cx, cz),
-                Err(_) if log.raster_cache.has_wanted() => self.anchors = 0,
+                Err(RasterError::Pending) => self.anchors = 0,
                 _ => {}
             }
         }

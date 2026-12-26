@@ -9,9 +9,9 @@ const LIMIT: usize = 1024;
 const LEAST: f32 = 0.05;
 /// Along the profile: five faces of a quad, and a fan at either end.
 const FACES: u32 = 5;
-/// a.xz, b.xz; height, half width, kind, metres along the line.
-pub type Strip = [f32; 8];
-const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
+/// a.xz, b.xz; height, half width, kind, metres along the line, opacity.
+pub type Strip = [f32; 9];
+const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
 
 /// The solid ones, then the see-through ones.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,15 +27,15 @@ impl Strips {
     }
 
     pub fn plant(&mut self, bank: &super::super::barriers::verge::Bank) {
-        self.measured(Fence::Hedge, [bank.a, bank.b], bank.height, bank.along);
+        self.measured(Fence::Hedge, [bank.a, bank.b], bank.height, bank.along, 1.);
     }
 
     /// One the car saw, with its height.
-    pub fn measured(&mut self, kind: Fence, [a, b]: [Vec2; 2], height: f32, along: f32) {
+    pub fn measured(&mut self, kind: Fence, [a, b]: [Vec2; 2], height: f32, along: f32, shown: f32) {
         let half = if kind == Fence::Hedge { 0.53 } else { 0. };
         let list = &mut self.0[usize::from(half == 0.)];
-        if height > LEAST && list.len() < LIMIT {
-            list.push([a.x, a.y, b.x, b.y, height, half, f32::from(kind as u8), along]);
+        if height > LEAST && shown > 0.005 && list.len() < LIMIT {
+            list.push([a.x, a.y, b.x, b.y, height, half, f32::from(kind as u8), along, shown]);
         }
     }
 
@@ -46,9 +46,12 @@ impl Strips {
     }
 
     /// A wall that holds back higher ground.
-    pub fn retaining(&mut self, [a, b]: [Vec2; 2], height: f32) {
+    pub fn retaining(&mut self, [a, b]: [Vec2; 2], height: f32, shown: f32) {
         let list = &mut self.0[0];
-        if list.len() < LIMIT { list.push([a.x, a.y, b.x, b.y, height + 0.15, 0.17, f32::from(Fence::Wall as u8), 0.]); }
+        // A steep grade is evidence for a cut, not its construction
+        // or height. Draw just the toe of the slope.
+        let height = (height + 0.1).min(0.75);
+        if height > LEAST && shown > 0.005 && list.len() < LIMIT { list.push([a.x, a.y, b.x, b.y, height, 0.17, f32::from(Fence::Wall as u8), 0., shown]); }
     }
 
     pub fn push(&mut self, a: Vec2, b: Vec2, kind: Fence, along: f32, grown: f32) {
@@ -63,9 +66,8 @@ impl Strips {
             Fence::Screen => (3.5, 0.08),
         };
         let list = &mut self.0[usize::from(half == 0.)];
-        // Sprouting from nothing, all but the posts would be too thin to show.
-        if height * grown > LEAST && list.len() < LIMIT {
-            list.push([a.x, a.y, b.x, b.y, height * grown, half, f32::from(kind as u8), along]);
+        if grown > 0.005 && list.len() < LIMIT {
+            list.push([a.x, a.y, b.x, b.y, height, half, f32::from(kind as u8), along, grown]);
         }
     }
 }
@@ -92,17 +94,17 @@ impl Hedges {
     pub fn new(kit: &Kit) -> Self {
         let module = kit.module("hedges", include_str!("../../shaders/hedges.wgsl"));
         let layout = kit.layout("hedges", &[]);
-        let buffers = [Some(floats(8, wgpu::VertexStepMode::Instance, &ATTRS))];
-        let pipe = |vs, fs, blend: Option<wgpu::BlendState>| Pipe {
-            label: "hedges", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
+        let buffers = [Some(floats(9, wgpu::VertexStepMode::Instance, &ATTRS))];
+        let pipe = |vs, fs, depth_write, blend| Pipe {
+            label: "hedges", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write, blend, cull: None,
         };
         let indices = template();
         Self {
-            solid: kit.pipeline(&pipe("vs_hedge", "fs_hedge", None)),
-            shadow: kit.shadow_pipeline(&pipe("vs_hedge_shadow", "fs_shadow", None)),
-            rails: kit.pipeline(&pipe("vs_rail", "fs_rail", Some(wgpu::BlendState::ALPHA_BLENDING))),
+            solid: kit.pipeline(&pipe("vs_hedge", "fs_hedge", true, Some(wgpu::BlendState::ALPHA_BLENDING))),
+            shadow: kit.shadow_pipeline(&pipe("vs_hedge_shadow", "fs_fading_shadow", true, None)),
+            rails: kit.pipeline(&pipe("vs_rail", "fs_rail", false, Some(wgpu::BlendState::ALPHA_BLENDING))),
             group: kit.group("hedges", &layout, &[]),
-            instances: [(); 2].map(|()| kit.vertices("hedges", &vec![[0_f32; 8]; LIMIT])),
+            instances: [(); 2].map(|()| kit.vertices("hedges", &vec![[0_f32; 9]; LIMIT])),
             indices: (kit.indices("hedges", &indices), indices.len() as u32),
             counts: [0; 2],
         }
@@ -149,6 +151,19 @@ impl Hedges {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visibility_changes_coverage_without_rebuilding_the_profile() {
+        use super::{Strips, Fence, Vec2};
+        for shown in [0.1, 0.5, 1.] {
+            let mut strips = Strips::default();
+            strips.push(Vec2::ZERO, Vec2::X, Fence::Hedge, 0., shown);
+            strips.retaining([Vec2::ZERO, Vec2::X], 3., shown);
+            strips.measured(Fence::Fence, [Vec2::ZERO, Vec2::Y], 1.2, 1., shown);
+            assert_eq!([strips.0[0][0][4], strips.0[0][1][4], strips.0[1][0][4]], [1.45, 0.75, 1.2]);
+            assert!(strips.0.iter().flatten().all(|s| s[8] == shown));
+        }
+    }
+
     #[test]
     fn template_stays_within_the_shaders_vertices() {
         let t = super::template();

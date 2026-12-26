@@ -79,6 +79,8 @@ pub struct Ground {
     /// Metres driven and the time at the last step of `half`.
     stepped: (f64, f64),
     clock: f64,
+    /// Playhead and whether this replay uses only past data.
+    replay: Option<(f64, bool)>,
 }
 
 /// Scene (x, z) to the pose plane, and back.
@@ -95,6 +97,21 @@ fn to_scene(pose: &PoseSample, [e, n]: [f64; 2]) -> Vec3 {
 }
 
 impl Ground {
+    /// A seek or a change to the look-ahead policy replaces the evidence
+    /// about the road. Keep the survey tiles, never a strip flattened by
+    /// traffic or by our own tyres later in the drive.
+    fn resume(&mut self, time: f64, causal: bool) -> bool {
+        let last = self.replay.replace((time, causal));
+        if !last.is_some_and(|(t, was)| was != causal || !(0.0..=2.0).contains(&(time - t))) { return false; }
+        *self = Self {
+            tiles: std::mem::take(&mut self.tiles),
+            decoding: std::mem::take(&mut self.decoding),
+            clock: self.clock, replay: self.replay,
+            ..Self::default()
+        };
+        true
+    }
+
     /// The heights of a tile once they are decoded, None of them if it is broken.
     fn decoded(&mut self, turn: &mut Turn, id: TileId, webp: &[u8]) -> Option<Option<Heights>> {
         let at = self.decoding.iter().position(|d| d.0 == id).unwrap_or_else(|| {
@@ -144,7 +161,13 @@ impl Ground {
             if !self.spots.iter().any(known) { self.spots.push(Spot { at, radius, driven }); }
         };
         if f.live_edge { for z in [0., -1.5, -3.] { add([0., z], DRIVEN, true); } }
-        for t in f.tracks.iter().chain(f.parked).filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < NEAR) {
+        // A box on a driveway has no measured elevation. Do not excavate
+        // a level pad through an entire hillside on first detection.
+        // Only a vehicle travelling on our road can confirm its surface.
+        let speed = f.log.speed.sample(f.time).copied().map(f64::from);
+        let turn = f.log.motion.sample(f.time).map(|m| f64::from(m.yaw_rate));
+        for t in f.tracks.iter().filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < NEAR) {
+            if !crate::analysis::velocity::velocity(t, speed, turn).speed.is_some_and(|v| v > 6.) { continue; }
             let (s, c) = t.yaw.sin_cos();
             for along in [-0.33, 0., 0.33].map(|k| k * t.length) { add([-t.y + along * s, -t.x - along * c], 0.5 * t.width + 0.8, false); }
         }
@@ -212,7 +235,7 @@ impl Ground {
             r.hillside.coming = None;
             return;
         };
-        if !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
+        if self.relief.is_some() && !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
         if self.load(r, anchor) { return r.request_redraw(); }
 
         let place = geo.enu_to_scene(anchor);
@@ -231,17 +254,23 @@ impl Ground {
         let levels = |spots: &[Spot], driven: bool| -> Vec<Level> {
             spots.iter().filter(|s| s.driven == driven).map(|s| Level { at: inverse.transform_point3(to_scene(&pose, s.at)).xy(), radius: s.radius }).collect()
         };
-        if another || waited && of != self.of {
-            if !r.turn.may(Job::Hills) { return r.request_redraw(); }
+        // Don't starve the survey by restarting it for every new tyre
+        // position. Incorporate the latest driven strip at the Site step.
+        // A map lasts 48 m. Make progress even when all the frames in
+        // the next two metres are busy. One step still takes one frame.
+        let due = (pose.meters - self.stepped.0).abs() >= PACE.0 || (now - self.stepped.1).abs() >= PACE.1;
+        if another || self.half.is_none() && waited && of != self.of {
+            if !r.turn.may_or_due(Job::Hills, due) { return r.request_redraw(); }
+            self.stepped = (pose.meters, now);
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
             self.half = (!heights.is_empty()).then(|| Half::Heights(grid(&heights, anchor, WIDE, f64::from(STEP))));
             (self.of, self.shaped, r.hillside.coming) = (of, None, None);
             self.way = if f.live_edge { Self::route(r, f, anchor) } else { vec![] };
             if self.half.is_none() { self.flatten(r, anchor); } else { return r.request_redraw(); }
         }
-        if self.half.is_some() {
-            let resting = (pose.meters - self.stepped.0).abs() < PACE.0 && (now - self.stepped.1).abs() < PACE.1;
-            if resting && f.playing && !r.hillside.flat() || !r.turn.may(Job::Hills) { return r.request_redraw(); }
+        let surveying = self.half.is_some();
+        if surveying {
+            if !due && f.playing && !r.hillside.flat() || !r.turn.may_or_due(Job::Hills, due) { return r.request_redraw(); }
             self.stepped = (pose.meters, now);
         }
         while let Some(half) = self.half.take() {
@@ -256,7 +285,11 @@ impl Ground {
                     r.hillside.coming = Some((anchor, land.clone()));
                     Half::Land(land)
                 }
-                Half::Land(land) => Half::Site(Site::new(&r.street_map, land, &levels(&self.spots, true))),
+                Half::Land(land) => {
+                    let driven = levels(&self.spots, true);
+                    self.of.3 = driven.len();
+                    Half::Site(Site::new(&r.street_map, land, &driven))
+                }
                 Half::Site(site) => Half::Draft(Draft::new(site)),
                 Half::Draft(draft) => match draft.step() {
                     ControlFlow::Break(relief) => { self.relief = Some(relief); break }
@@ -276,7 +309,8 @@ impl Ground {
             if news || of != self.of { r.request_redraw(); }
             return;
         }
-        if !r.turn.may(Job::Hills) { return r.request_redraw(); }
+        if !r.turn.may_or_due(Job::Hills, due && !surveying) { return r.request_redraw(); }
+        self.stepped = (pose.meters, now);
         let seen = side.as_ref().map_or(vec![], |s| Self::edges(s, place));
         let mut level = levels(&self.spots, false);
         if let Some(laid) = r.pavement.as_ref().and_then(Pavement::laid) { level.extend(Self::courts(&laid, place)); }
@@ -295,6 +329,7 @@ impl SceneLayer for Ground {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
+        if f.seekable && self.resume(f.time, f.live_edge) { r.hillside.coming = None; }
         let now = crate::render::now_ms();
         let passed = (now - std::mem::replace(&mut self.clock, now)).clamp(0., 100.) as f32 / 1000.;
         let on = f.layers.has(Toggle::Hills) && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly)
@@ -324,5 +359,23 @@ impl SceneLayer for Ground {
         if r.camera.climb(|p| grade.at(p)) { r.request_redraw(); }
         if !on { (self.tiles, self.decoding, self.spots) = Default::default(); }
         if r.lift.placement != old { r.request_redraw(); }
+    }
+}
+
+#[test]
+fn replay_seeks_keep_the_tiles_but_never_the_future_road() {
+    let mut ground = Ground::default();
+    let tile = TileId::containing(47.377_f64.to_radians(), 8.54_f64.to_radians(), 15);
+    ground.tiles.push((tile, None));
+    assert!(!ground.resume(7., true));
+    for (t, causal) in [(3., true), (3., false), (3., true), (20., true)] {
+        ground.spots.push(Spot { at: [4., 3.], radius: DRIVEN, driven: true });
+        ground.half = Some(Half::Heights(vec![1.]));
+        ground.way.push(Vec2::X);
+        assert!(ground.resume(t, causal));
+        assert_eq!(ground.tiles[0].0, tile);
+        assert!(ground.spots.is_empty() && ground.half.is_none() && ground.way.is_empty());
+        assert!(!ground.resume(t, causal));
+        assert!(!ground.resume(t + 0.05, causal));
     }
 }

@@ -52,8 +52,14 @@ impl Turn {
 
     /// Whether `job` runs now. Ask only with something to do.
     pub fn may(&mut self, job: Job) -> bool {
+        self.may_or_due(job, false)
+    }
+
+    /// A job with a deadline in metres or time can run out of road
+    /// before it runs out of frames. Charge it to this frame either way.
+    pub fn may_or_due(&mut self, job: Job, due: bool) -> bool {
         let waited = &mut self.waited[job as usize];
-        if !self.rests && self.taken && *waited < job.patience() {
+        if !due && !self.rests && self.taken && *waited < job.patience() {
             *waited += 1;
             return false;
         }
@@ -100,6 +106,17 @@ mod tests {
         assert!(turn.may(Job::Map) && !turn.may(Job::Snap));
         turn.next_frame(0., Some(5.));
         assert!(turn.may(Job::Map) && turn.may(Job::Snap));
+    }
+
+    #[test]
+    fn a_survey_cannot_wait_for_thirteen_frames_after_its_deadline() {
+        let mut turn = Turn::default();
+        for i in 1..=24 {
+            turn.next_frame(0., None);
+            turn.take();
+            assert_eq!(turn.may_or_due(Job::Hills, i % 4 == 0), i % 4 == 0);
+            assert!(!turn.may(Job::Hills));
+        }
     }
 
     #[test]

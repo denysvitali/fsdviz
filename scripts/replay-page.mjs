@@ -69,6 +69,34 @@ export function watchModels(page, fail) {
   page.on("response", (r) => { if (r.status() >= 400) missing(r.request()); });
 }
 
+// A slow software renderer can still be drawing the first map when a
+// fixed delay expires. Count actual submissions, including refinements.
+function watchScene() {
+  const work = window.__replayWork = { draws: 0, pending: 0, quiet: 0 };
+  const fetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    work.pending++;
+    try {
+      return await fetch(...args);
+    } finally {
+      work.pending--;
+      work.quiet = 0;
+    }
+  };
+  const mark = (proto, names) => {
+    for (const name of names) {
+      const f = proto?.[name];
+      if (f) proto[name] = function (...args) {
+        work.draws++;
+        work.quiet = 0;
+        return f.apply(this, args);
+      };
+    }
+  };
+  mark(window.WebGL2RenderingContext?.prototype, ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]);
+  mark(window.GPUQueue?.prototype, ["submit"]);
+}
+
 /**
  * Opens the site at `url` with `recording` loaded and the view from `options` applied.
  * `init` runs in the page before its scripts. `check()` throws the first
@@ -121,6 +149,7 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
       if (!key) throw Error("--google needs a key in FSDVIZ_GOOGLE_TILES_KEY");
       await page.addInitScript((key) => { globalThis.__FSDVIZ_GOOGLE_KEY__ = key; }, key);
     }
+    await page.addInitScript(watchScene);
     if (init) await page.addInitScript(init);
     // Car mode keeps its top live detail (`?pin-detail`): SwiftShader frames
     // would otherwise make its adaptive budget drop real scenery and shadows.
@@ -136,6 +165,16 @@ export async function openReplay(url, recording, o, { init, viewport = { width: 
     await applyView(page, scene, o);
     return {
       browser, page, scene, stats,
+      /** Wait for 30 quiet animation frames after a seek or a gesture. */
+      async settle() {
+        await page.waitForFunction(() => {
+          const work = window.__replayWork;
+          return !work.pending && ++work.quiet > 30;
+        }, null, { timeout: 90000 }).catch((e) => {
+          if (e.name !== "TimeoutError") throw e;
+          console.warn("The paused scene never came to rest");
+        });
+      },
       check() {
         if (failure ?? rendering) throw failure ?? rendering;
       },
@@ -187,9 +226,18 @@ async function applyView(page, scene, o) {
     }
     await panel.click();
   }
+  // Zoom after seeking. The recording may start in the Park studio.
+  await frameCamera(page, scene, { ...o, zoom: 0 });
+}
+
+/** Start at the preset, so a series of seeks never accumulates wheel steps. */
+export async function frameCamera(page, scene, o) {
   const camera = page.getByRole("button", { name: "Camera view", exact: true });
   if (await camera.isVisible()) await camera.click();
   await page.getByRole("button", { name: o.view, exact: true }).click();
+  if (!o.zoom) return;
+  // The player applies the choice on the next frame.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await zoom(page, scene, o.zoom);
 }
 

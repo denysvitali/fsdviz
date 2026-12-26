@@ -117,7 +117,7 @@ impl Grade {
 }
 
 /// Half floats filter everywhere, full ones don't. Metres, a few hundred at most.
-fn half(v: f32) -> u16 {
+pub(super) fn half(v: f32) -> u16 {
     if v.is_nan() { return 0; }
     let (sign, bits) = (v.is_sign_negative(), v.abs().to_bits());
     // Below the smallest normal half nothing shows.

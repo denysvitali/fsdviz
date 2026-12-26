@@ -64,7 +64,7 @@ mod gpu {
     use crate::analysis::meadow::{clearance, clumps, Clump, CAPACITY, RADIUS};
     use crate::analysis::pose::{relative, PoseSample};
     use crate::analysis::route::route_index;
-    use crate::analysis::terrain::{unpack_channel, ScanChannel, Timeline, COUNT};
+    use crate::analysis::terrain::{unpack_channel, RasterError, ScanChannel, Timeline, COUNT};
     use crate::log::model::Log;
     use crate::render::layers::env_gpu::{floats, Binding, Kit, Pipe, Shader};
 
@@ -144,7 +144,7 @@ mod gpu {
                 if ok != Ok(true) {
                     self.area.fill(0);
                 }
-                self.scan = if ok.is_err() && log.raster_cache.has_wanted() {
+                self.scan = if ok == Err(RasterError::Pending) {
                     None
                 } else {
                     scan.pose.map(|p| (scan.raster, p))

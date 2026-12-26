@@ -23,7 +23,7 @@ use crate::analysis::route::{local_position, Pose};
 use crate::analysis::velocity::velocity;
 use crate::log::{Log, Track};
 use crate::scenery::{snap::Nudge, TileId};
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use std::collections::BTreeMap;
 
 /// The furthest a wall moves, metres. The registration is rarely worse.
@@ -114,19 +114,45 @@ impl Disc {
     }
 }
 
-/// Moving vehicles near enough to trust, in the pose plane of `pose`. Parked
-/// ones stand in driveways and carports, and their noise would push a house
-/// a little further with every car.
+/// Three discs inscribed along a vehicle's footprint. Work in the pose
+/// plane so a tile can use its own registration and any previous shift.
+fn footprint(pose: &PoseSample, t: &Track) -> [Disc; 3] {
+    let (s, c) = (pose.heading - f64::from(t.yaw)).sin_cos();
+    let centre = to_plane(pose, f64::from(t.x), f64::from(t.y));
+    let reach = f64::from((t.length - t.width).max(0.)) * 0.5;
+    [-1., 0., 1.].map(|k| Disc { at: [centre[0] + k * reach * c, centre[1] + k * reach * s], along: [c, s], radius: 0.5 * t.width })
+}
+
+fn nearby(t: &Track) -> bool {
+    super::lane_road::vehicle(t) && t.x.hypot(t.y) < TRAFFIC
+}
+
+/// Only moving vehicles can displace a wall. A parked car can be in a
+/// carport, or the map can be off by a few metres.
 pub fn traffic(log: &Log, pose: &PoseSample, tracks: &[Track], time: f64) -> Vec<Disc> {
     let speed = log.speed.sample(time).copied().map(f64::from);
     let turn = log.motion.sample(time).map(|m| f64::from(m.yaw_rate));
     let moving = |t: &&Track| velocity(t, speed, turn).speed.is_some_and(|kmh| kmh > MOVING);
-    tracks.iter().filter(|t| super::lane_road::vehicle(t) && t.x.hypot(t.y) < TRAFFIC).filter(moving).flat_map(|t| {
-        // World heading increases counterclockwise, track yaw clockwise.
-        let (s, c) = (pose.heading - f64::from(t.yaw)).sin_cos();
-        let centre = to_plane(pose, f64::from(t.x), f64::from(t.y));
-        let reach = f64::from((t.length - t.width).max(0.)) * 0.5;
-        [-1., 0., 1.].map(|k| Disc { at: [centre[0] + k * reach * c, centre[1] + k * reach * s], along: [c, s], radius: 0.5 * t.width })
+    tracks.iter().filter(|t| nearby(t)).filter(moving).flat_map(|t| footprint(pose, t)).collect()
+}
+
+pub struct Body {
+    id: u16,
+    centre: Disc,
+    half: Vec3,
+    ground: f32,
+    slack: f32,
+}
+
+/// Parked vehicles only. Leave more room for the position error of a
+/// distant report so the opening can stay where it was first seen.
+pub fn occupied<'a>(pose: &PoseSample, tracks: impl Iterator<Item = &'a Track>, ground: impl Fn(Vec2) -> f32) -> Vec<Body> {
+    tracks.filter(|t| nearby(t) && t.height < 3. && t.length < 8.).map(|t| Body {
+        id: t.id, centre: footprint(pose, t)[1], ground: ground(Vec2::new(-t.y, -t.x)),
+        half: 0.5 * Vec3::new(t.length.max(t.width), t.height.max(1.), t.width),
+        // Distant boxes can move several metres along the street as
+        // range improves. Reserve up to a double bay from the outset.
+        slack: ((t.x.hypot(t.y) - 10.) * 0.10).clamp(0., 2.),
     }).collect()
 }
 
@@ -263,6 +289,27 @@ struct Stand {
     votes: u8,
 }
 
+/// A possible covered bay. Its posts, lintel and roof are fixed to the
+/// building. Neither camera motion nor a wobbling track can move them.
+#[derive(Clone, Copy, Debug)]
+pub struct Opening {
+    pub part: u32,
+    pub centre: Vec2,
+    pub along: Vec2,
+    /// Half length, headroom and half width, in metres.
+    pub size: Vec3,
+    pub canopy: bool,
+    pub ground: f32,
+    pub weight: f32,
+    track: u16,
+    seen: f64,
+}
+
+/// Matched by BuildingsTile in buildings.wgsl.
+pub const OPENINGS: usize = 8;
+/// Allow for the car leaving view as we pass, including a slow turn.
+const KEEP_BAY: f64 = 10.;
+
 impl Stand {
     fn away(&self) -> bool {
         self.gone || self.open
@@ -273,6 +320,7 @@ impl Stand {
 #[derive(Clone, Debug, Default)]
 pub struct TileFit {
     stands: BTreeMap<u32, Stand>,
+    pub openings: Vec<Opening>,
     /// Live: pose plane → tile metres of the last test, and the metres
     /// driven it reached.
     tested: Option<(Affine2, f64)>,
@@ -310,6 +358,7 @@ impl TileFit {
     pub fn restart(&mut self) {
         if self.version == 0 { self.stands.clear(); (self.tested, self.buried) = (None, None); }
         self.stands.values_mut().for_each(|s| (s.open, s.votes) = (false, 0));
+        self.openings.clear();
         (self.changed, self.eased) = (true, false);
     }
 
@@ -385,6 +434,46 @@ impl TileFit {
                 }
             });
         }
+    }
+
+    /// A grazing box isn't enough to open a house. Keep the bay where
+    /// it was, even if the tracker changes its mind about the ID.
+    pub fn reveal(&mut self, plan: &Plan, to_local: &Affine2, bodies: &[Body], time: f64, dt: Option<f64>) {
+        let step = dt.filter(|_| self.eased).map_or(1., |dt| dt as f32 / FADE);
+        for body in bodies {
+            let (p, across) = body.centre.on(to_local);
+            let along = -across.perp();
+            let reach = body.half.x - body.centre.radius;
+            plan.near(p.to_array(), body.half.x + MOST + GAP, |id| {
+                let part = &plan.parts[id as usize];
+                if overhead(part) || plan.has_passage(id) { return; }
+                let stand = self.stands.get(&id).copied().unwrap_or_default();
+                if stand.away() { return; }
+                let centre = p - stand.shown;
+                if let Some(old) = self.openings.iter_mut().find(|o| {
+                    o.part == id && (o.canopy || o.along.dot(along).abs() > 0.85
+                        && o.centre.distance(centre) < if o.track == body.id { 2.8 } else { 1.1 })
+                }) {
+                    old.seen = time;
+                    return;
+                }
+                if self.openings.len() >= OPENINGS { return; }
+                if ![-reach, 0., reach].into_iter().any(|d| plan.distance(id, (centre + d * along).to_array()) < body.centre.radius - 0.2) { return; }
+                let span = Vec2::from(part.max) - Vec2::from(part.min);
+                let canopy = part.height < 4.5 && span.length() < 14. && plan.inside(id, centre.to_array());
+                let size = Vec3::new(body.half.x + body.slack.max(1.25), (2. * body.half.y + 0.55).max(2.25), body.half.z + 0.65 + body.slack);
+                self.openings.push(Opening { part: id, centre, along, size, canopy,
+                    ground: body.ground, weight: 0., track: body.id, seen: time });
+                self.changed = true;
+            });
+        }
+        self.openings.retain_mut(|o| {
+            let present = (0. ..=KEEP_BAY).contains(&(time - o.seen));
+            o.weight = (o.weight + if present { step } else { -step }).clamp(0., 1.);
+            let keep = present || o.weight > 0.;
+            self.changed |= !keep;
+            keep
+        });
     }
 
     /// Plans change: they move a wall, but never take it away.
@@ -479,7 +568,8 @@ impl TileFit {
             let before = (s.shown, s.faded);
             let left = s.shift - s.shown;
             s.shown = if left.length() < 0.02 { s.shift } else { s.shown + (left * k).clamp_length_max(most) };
-            s.faded = (s.faded + if s.away() { step } else { -step }).clamp(0., 1.);
+            let target = if s.away() { 1_f32 } else { 0. };
+            s.faded = target.clamp(s.faded - step, s.faded + step);
             self.changed |= before != (s.shown, s.faded);
         }
     }
@@ -487,6 +577,7 @@ impl TileFit {
     /// The parts on their way out, or back.
     pub fn fading(&self) -> impl Iterator<Item = u32> + '_ {
         self.stands.iter().filter(|(_, s)| s.faded > 0. && s.faded < 1.).map(|(&id, _)| id)
+            .chain(self.openings.iter().map(|o| o.part))
     }
 
     /// Four bytes a part for buildings.wgsl: the shift east and north in
@@ -600,6 +691,96 @@ mod tests {
     /// Where each part stands: metres north, NaN when gone.
     fn north(fit: &TileFit, parts: usize) -> Vec<f32> {
         (0..parts as u32).map(|i| fit.stands.get(&i).map_or(0., |s| if s.away() { f32::NAN } else { s.shift.y })).collect()
+    }
+
+    #[test]
+    fn a_parked_vehicle_remains_visible_without_moving_the_building() {
+        let plan = plan(&[
+            ([10., 4.], [25., 14.], 0.),
+            ([10., 4.], [25., 14.], 6.), // an upper storey
+            ([10., -8.], [25., 3.], 0.), // other side of the yard
+        ]);
+        let mut fit = TileFit::default();
+        let car = |y| Body {
+            id: 7, centre: Disc { at: [16., y], along: [1., 0.], radius: 1. },
+            half: Vec3::new(2., 0.8, 1.), ground: 0., slack: 0.,
+        };
+        fit.reveal(&plan, &off(0.), &[car(5.)], 2., None);
+        fit.ease(None);
+        assert!(fit.fading().eq([0]) && !fit.shifted() && fit.moved().next().is_none());
+        assert_eq!(fit.openings.len(), 1);
+        assert_eq!(fit.openings[0].weight, 1.);
+        let mut texels = [0; 12];
+        fit.texels(&mut texels);
+        assert_eq!(texels[2], 255); // the house and its shadow are whole
+        for i in 0..=120 {
+            let t = 2. + f64::from(i) / 60.;
+            fit.reveal(&plan, &off(0.), &[], t, Some(1. / 60.));
+            fit.ease(Some(1. / 60.));
+            assert_eq!(fit.openings[0].weight, 1.);
+            let mut next = [0; 12];
+            fit.texels(&mut next);
+            assert_eq!(texels, next);
+        }
+        fit.reveal(&plan, &off(0.), &[], 2.1 + KEEP_BAY, Some(0.1));
+        assert!((0.8..0.9).contains(&fit.openings[0].weight));
+        fit.reveal(&plan, &off(0.), &[], 2.8 + KEEP_BAY, None);
+        fit.ease(None);
+        assert!(fit.fading().next().is_none());
+        fit.restart();
+        fit.reveal(&plan, &off(0.), &[car(14.9)], 0., None);
+        assert!(fit.openings.is_empty());
+        fit.reveal(&plan, &off(0.), &[car(6.), car(6.)], 0.1, None);
+        assert_eq!(fit.openings.len(), 1);
+        fit.restart();
+        assert!(fit.openings.is_empty());
+    }
+
+    #[test]
+    fn a_distant_box_has_room_to_settle_without_cutting_a_second_door() {
+        use crate::analysis::velocity::test_track;
+        let plan = plan(&[([18., 4.], [36., 15.], 0.)]);
+        let mut fit = TileFit::default();
+        let body = |east, x| {
+            let pose = PoseSample { east, ..Default::default() };
+            let car = test_track(3, 1, x, 5., std::f32::consts::FRAC_PI_2);
+            occupied(&pose, [&car].into_iter(), |_| 0.)
+        };
+        fit.reveal(&plan, &off(0.), &body(0., 29.), 0., None);
+        let bay = fit.openings[0];
+        fit.reveal(&plan, &off(0.), &body(20., 6.8), 6., Some(0.1));
+        assert_eq!(fit.openings.len(), 1);
+        assert_eq!(fit.openings[0].centre, bay.centre);
+        assert_eq!(fit.openings[0].size, bay.size);
+        assert!((3.25..3.7).contains(&bay.size.z));
+    }
+
+    #[test]
+    fn a_bay_stays_in_the_building_when_the_reports_drift_or_change_id() {
+        let mut plan = plan(&[
+            ([-3., -3.], [3., 3.], 0.),
+            ([-3., 7.], [3., 13.], 0.),
+        ]);
+        plan.parts[0].height = 3.5;
+        let mut fit = TileFit::default();
+        let car = |id, y| Body {
+            id, centre: Disc { at: [0., y], along: [1., 0.], radius: 1. },
+            half: Vec3::new(2., 0.8, 1.), ground: 0., slack: 0.,
+        };
+        fit.ease(None);
+        for i in 1..=180 {
+            let time = f64::from(i) / 60.;
+            let wobble = 0.5 * time.sin();
+            let id = if time < 1. { 3 } else { 11 };
+            let vehicles = [car(5, wobble), car(id, 10. + wobble)];
+            fit.reveal(&plan, &off(-0.1 * time), &vehicles, time, Some(1. / 60.));
+            assert_eq!(fit.openings.len(), 2);
+            for (index, o) in fit.openings.iter().enumerate() {
+                assert_eq!(o.canopy, index == 0);
+                assert!(o.centre.distance(Vec2::Y * (10. * index as f32)) < 0.01);
+                assert!((o.weight - (time as f32 / FADE).min(1.)).abs() < 1e-5);
+            }
+        }
     }
 
     #[test]

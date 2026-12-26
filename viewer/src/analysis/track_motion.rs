@@ -2,7 +2,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use super::pose::{angle as wrap, crosses_pose_gap, pose_at, relative, PoseSample, Relative, REPLAY_BUFFER, REPLAY_INTERVAL};
+use super::pose::{angle as wrap, crosses_pose_gap, pose_at, relative, PoseSample, Relative, Sampling, REPLAY_INTERVAL};
 use super::route::{route_index, Pose};
 use crate::log::model::{Lists, Track};
 
@@ -115,10 +115,13 @@ fn steady(stream: &Lists<Track>, i: usize) -> Cow<'_, [Track]> {
 /// on both sides are resampled; others follow their reported rates, or a
 /// new road user would stand where the car is about to be.
 fn buffered<'a, P: Pose>(
-    stream: &'a Lists<Track>, route: &[P], i: usize, at: f64, current: Cow<'a, [Track]>,
+    stream: &'a Lists<Track>, route: &[P], i: usize, at: f64, sampling: Sampling, current: Cow<'a, [Track]>,
 ) -> Cow<'a, [Track]> {
     let Some(j) = stream.sample(at) else { return current };
-    if j > i || i - j > 3 || j + 1 >= stream.len() || current.is_empty() { return current; }
+    // Usually one or two packets. Allow a burst after a recording stall,
+    // with a hard limit on the number of identity checks per frame.
+    if j > i || i - j > 32 || current.is_empty() { return current; }
+    if j == i && (sampling != Sampling::Hindsight || j + 1 >= stream.len()) { return current; }
     let (ta, tb, ti) = (stream.time(j), stream.time(j + 1), stream.time(i));
     let dt = tb - ta;
     if dt <= 0. || dt > REPLAY_INTERVAL || crosses_pose_gap(route, route_index(route, ta), route_index(route, ti.max(tb))) {
@@ -127,16 +130,16 @@ fn buffered<'a, P: Pose>(
     let packet = |k: usize| if k == i { Cow::Borrowed(current.as_ref()) } else { steady(stream, k) };
     let (left, right) = (packet(j), packet(j + 1));
     let (a, b, now) = (Unique::new(&left), Unique::new(&right), Unique::new(&current));
-    let between = (j + 2 < i).then(|| Unique::new(stream.items(j + 2)));
+    let between: Vec<_> = (j + 2..i).map(|k| Unique::new(stream.items(k))).collect();
     let k = ((at - ta) / dt) as f32;
     let drift = |t: &Track| {
         let (vx, vy) = t.rates().filter(|v| v.0.hypot(v.1) < 90.).unwrap_or_default();
-        let dt = (at - ti) as f32;
+        let dt = (at - ti).clamp(-REPLAY_INTERVAL, REPLAY_INTERVAL) as f32;
         Track { x: t.x + vx * dt, y: t.y + vy * dt, ..*t }
     };
     Cow::Owned(current.iter().map(|t| {
         let (Some(p), Some(q)) = (a.get(t.id), b.get(t.id)) else { return drift(t) };
-        if now.get(t.id).is_none() || between.as_ref().is_some_and(|m| m.get(t.id).is_none_or(|s| !same(s, t)))
+        if now.get(t.id).is_none() || between.iter().any(|m| m.get(t.id).is_none_or(|s| !same(s, t)))
             || !same(p, t) || !same(q, t) {
             return drift(t);
         }
@@ -154,24 +157,19 @@ fn buffered<'a, P: Pose>(
 }
 
 /// All the layers, including camera lock, picks and annotations, use
-/// these same tracks. Replay reads one packet past the playhead at most, and
-/// none if `live`.
+/// these same tracks. Only hindsight can read one packet past the playhead.
 /// Class, size and heading are settled (settle.rs) except in Signals only.
 pub fn display_tracks<'a, P: Pose>(
-    stream: &'a Lists<Track>, route: &[P], time: f64, pose: Option<&PoseSample>, live: bool, signals_only: bool,
+    stream: &'a Lists<Track>, route: &[P], time: f64, pose: Option<&PoseSample>, sampling: Sampling, signals_only: bool,
 ) -> Cow<'a, [Track]> {
     let Some(i) = stream.sample(time) else { return Cow::Borrowed(&[]) };
     if signals_only { return Cow::Borrowed(stream.items(i)); }
     let a = steady(stream, i);
-    let shown = if live {
-        a
-    } else {
-        match pose {
-            Some(p) if !p.gap && p.time >= time - REPLAY_BUFFER && p.time != stream.time(i) => {
-                buffered(stream, route, i, p.time, a)
-            }
-            _ => a,
+    let shown = match pose {
+        Some(p) if sampling != Sampling::Live && !p.gap && p.time <= time - sampling.delay() && p.time != stream.time(i) => {
+            buffered(stream, route, i, p.time, sampling, a)
         }
+        _ => a,
     };
     super::settle::settle(stream, route, i, shown)
 }
@@ -291,21 +289,21 @@ mod tests {
         let packets = [(0., vec![exact(10.)]), (0.02, vec![exact(9.5)]), (0.04, vec![noisy]), (0.06, vec![exact(85.)])];
         let stream = lists(&packets);
         let path = route();
-        let raw = display_tracks(&stream, &path, 0.05, None, false, true);
+        let raw = display_tracks(&stream, &path, 0.05, None, Sampling::Hindsight, true);
         assert_eq!(raw.as_ref(), &[noisy]);
-        let filtered = display_tracks(&stream, &path, 0.05, None, false, false);
+        let filtered = display_tracks(&stream, &path, 0.05, None, Sampling::Hindsight, false);
         let prefix = lists(&packets[..3]);
-        assert_eq!(filtered, display_tracks(&prefix, &path, 0.05, None, false, false));
+        assert_eq!(filtered, display_tracks(&prefix, &path, 0.05, None, Sampling::Hindsight, false));
         assert_eq!(filtered[0].x, noisy.x);
         assert!((0.0..0.05).contains(&filtered[0].y));
         assert_eq!(filtered[0].indicator, noisy.indicator);
         assert_eq!(steady(&stream, 3).as_ref(), &[exact(85.)]);
-        assert!(display_tracks(&stream, &path, 1., None, false, false).is_empty());
+        assert!(display_tracks(&stream, &path, 1., None, Sampling::Hindsight, false).is_empty());
     }
 
     #[test]
     fn buffered_positions_keep_current_membership_and_reject_reused_ids() {
-        let at = 0.050 - super::super::pose::REPLAY_BUFFER;
+        let at = 0.050 - Sampling::Hindsight.delay();
         let pose = test_pose(at, 0., 0., 0., false);
         let old = car(4, 6., 0., 0.);
         let new = car(7, 2., 0., 0.);
@@ -317,7 +315,7 @@ mod tests {
             (0.05, vec![new, current]),
             (0.07, vec![moving(84.)]),
         ];
-        let show = |stream: &Lists<Track>| display_tracks(stream, &route(), 0.05, Some(&pose), false, false).into_owned();
+        let show = |stream: &Lists<Track>| display_tracks(stream, &route(), 0.05, Some(&pose), Sampling::Hindsight, false).into_owned();
         let drawn = show(&lists(&packets));
         assert_eq!(drawn, show(&lists(&packets[..3])));
         assert_eq!(drawn.len(), 2);
@@ -330,13 +328,43 @@ mod tests {
     }
 
     #[test]
+    fn default_replay_moves_only_between_received_traffic_reports() {
+        let moving = |x| Track { vx: -10., ..car(7, x, 0., 0.) };
+        let packets = [(0., vec![moving(10.)]), (0.02, vec![moving(9.8)]), (0.10, vec![moving(9.)])];
+        let stream = lists(&packets);
+        let prefix = lists(&packets[..2]);
+        let show = |stream: &Lists<Track>, time, sampling: Sampling| {
+            let p = test_pose(time - sampling.delay(), 0., 0., 0., false);
+            display_tracks(stream, &route(), time, Some(&p), sampling, false)[0].x
+        };
+        let early = show(&stream, 0.066, Sampling::Replay);
+        assert!((early - 9.9).abs() < 1e-4);
+        assert_eq!(early, show(&prefix, 0.066, Sampling::Replay));
+        assert_eq!(show(&stream, 0.09, Sampling::Replay), show(&prefix, 0.09, Sampling::Replay));
+        assert_eq!(show(&stream, 0.09, Sampling::Replay), show(&stream, 0.09, Sampling::Live));
+        assert!(show(&stream, 0.09, Sampling::Hindsight) < 9.5);
+    }
+
+    #[test]
+    fn traffic_stays_with_the_camera_while_draining_a_burst() {
+        let path = route();
+        let packets: Vec<_> = (0..=10).map(|i| (f64::from(i) * 0.02, vec![Track {
+            vx: -10., ..car(1, 10. - i as f32 * 0.2, 0., 0.)
+        }])).collect();
+        let stream = lists(&packets);
+        let pose = test_pose(0.035, 0., 0., 0., false);
+        let tracks = display_tracks(&stream, &path, 0.21, Some(&pose), Sampling::Replay, false);
+        assert!((tracks[0].x - 9.65).abs() < 1e-4);
+    }
+
+    #[test]
     fn new_road_users_and_late_packets_match_the_buffered_pose() {
         let route: Vec<_> = [0., 0.02, 0.075, 0.095].map(|t| test_pose(t, 0., 0., 0., false)).into();
         let car = |id, x| Track { vx: -10., ..car(id, x, 0., 0.) };
         let stream = lists(&[(0., vec![car(1, 10.)]), (0.02, vec![car(1, 9.8), car(2, 5.)]), (0.075, vec![car(1, 9.25), car(2, 4.45)])]);
-        let show = |time: f64| display_tracks(&stream, &route, time, Some(&test_pose(time - REPLAY_BUFFER, 0., 0., 0., false)), false, false).into_owned();
+        let show = |time: f64| display_tracks(&stream, &route, time, Some(&test_pose(time - Sampling::Hindsight.delay(), 0., 0., 0., false)), Sampling::Hindsight, false).into_owned();
         for time in [0.03, 0.06, 0.074, 0.08] {
-            let (drawn, at) = (show(time), (time - REPLAY_BUFFER) as f32);
+            let (drawn, at) = (show(time), (time - Sampling::Hindsight.delay()) as f32);
             assert!((drawn[0].x - (10. - 10. * at)).abs() < 1e-3, "{time}");
             assert!((drawn[1].x - (5.2 - 10. * at)).abs() < 1e-3, "{time}");
         }

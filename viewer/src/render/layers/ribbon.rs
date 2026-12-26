@@ -4,6 +4,11 @@ use crate::analysis::forecast::{ForecastPoint, RecordedPoint};
 use crate::analysis::obstacles::{hump, BUMP};
 use glam::Vec3;
 
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+mod overlap;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+pub(crate) use overlap::PlanCheck;
+
 /// Position, straight linear colour, alpha and path coordinates.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -40,11 +45,43 @@ fn push(out: &mut Vec<RibbonVertex>, x: f64, y: f32, z: f64, c: Vec3, alpha: f32
     out.push(RibbonVertex { position: [x as f32, y, z as f32], color: [c.x, c.y, c.z, alpha], guide: [0.; 4], brakes: 0. });
 }
 
-/// One strip follows the plan's headings, with a little room for the
-/// pixel filter. Use unsigned arc length so marks also work in reverse.
-/// Each join shares the exact two vertices of the previous segment.
-/// `half`: half its width. It climbs over `bumps`, metres ahead.
-pub fn ribbon(path: &[ForecastPoint], manual: bool, half: f64, bumps: &[f32]) -> Vec<RibbonVertex> {
+/// Cross section in the model's frame. The live stripe and the comparison
+/// plot follow the rear axle. On replay the active plan sweeps the leading
+/// bumper, so even the last metre before a stop is visible beyond the car.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Section {
+    half: f64,
+    z: f64,
+}
+
+impl Section {
+    const fn axle(half: f64) -> Self {
+        Self { half, z: 0. }
+    }
+
+    #[cfg(any(target_arch = "wasm32", feature = "native"))]
+    pub(super) fn sweep(f: &crate::render::frame::Frame, recorded: bool) -> Option<Self> {
+        use crate::analysis::forecast::{current_forecast, leading, Bumper};
+        use crate::render::frame::Toggle;
+        if !recorded || !f.seekable || !f.engaged || f.cursor.is_some()
+            || !f.layers.has(Toggle::Route) || f.layers.has(Toggle::Thread) || f.layers.has(Toggle::SignalsOnly)
+        {
+            return None;
+        }
+        let fp = f.footprint?;
+        let (_, plan) = current_forecast(f.log, f.time)?;
+        let z = match leading(plan, f.log.gear_at(f.time))? {
+            Bumper::Front => fp.front,
+            Bumper::Rear => fp.rear,
+        };
+        Some(Self { half: fp.half_width, z })
+    }
+}
+
+/// One strip follows the plan's headings. Project the full cross section
+/// at every sample, including through bends. Keep the plan's arc length
+/// for braking and placement. Each join shares the previous two vertices.
+fn ribbon(path: &[ForecastPoint], manual: bool, section: Section, bumps: &[f32]) -> Vec<RibbonVertex> {
     let Some(first) = path.first() else { return vec![] };
     let (fill, alpha, style) = if manual { (lin(0xaebecf), 0.37, -1.) } else { (lin(0x0458e8), 0.84, 1.) };
     let span = |w: &[ForecastPoint]| (w[1].x - w[0].x).hypot(w[1].z - w[0].z);
@@ -58,12 +95,17 @@ pub fn ribbon(path: &[ForecastPoint], manual: bool, half: f64, bumps: &[f32]) ->
     }).collect();
     let edge = |p: &ForecastPoint, brakes: f32, meters: f64| {
         let (s, c) = p.heading.sin_cos();
-        let climb = bumps.iter().map(|b| hump(p.z as f32 + b)).fold(0., f32::max);
-        [-1.25, 1.25].map(|side| RibbonVertex {
-            position: [(p.x - half * side * c) as f32, LIFT + climb, (p.z + half * side * s) as f32],
-            color: [fill.x, fill.y, fill.z, alpha],
-            guide: [side as f32, meters as f32, length, style],
-            brakes,
+        // Extend either side for the pixel filter.
+        [-1.25, 1.25].map(|side| {
+            let x = p.x + section.z * s - section.half * side * c;
+            let z = p.z + section.z * c + section.half * side * s;
+            let climb = bumps.iter().map(|b| hump(z as f32 + b)).fold(0., f32::max);
+            RibbonVertex {
+                position: [x as f32, LIFT + climb, z as f32],
+                color: [fill.x, fill.y, fill.z, alpha],
+                guide: [side as f32, meters as f32, length, style],
+                brakes,
+            }
         })
     };
     let mut out = Vec::with_capacity((path.len() - 1) * QUAD.len());
@@ -72,8 +114,15 @@ pub fn ribbon(path: &[ForecastPoint], manual: bool, half: f64, bumps: &[f32]) ->
     for (pair, brakes) in path.windows(2).zip(brakes.windows(2)) {
         let d = span(pair);
         if d < 0.001 { meters += d; continue; }
-        let near = |b: &f32| (pair[0].z.min(pair[1].z) as f32 - BUMP[0]..pair[0].z.max(pair[1].z) as f32 + BUMP[0]).contains(&-b);
-        let pieces = if bumps.iter().any(near) { (d / FINE).ceil().max(1.) } else { 1. };
+        let mut pieces = 1.;
+        if !bumps.is_empty() {
+            // Subdivide only the part that can actually touch the bump.
+            let next = edge(&pair[1], brakes[1], meters + d);
+            let z = [last[0], last[1], next[0], next[1]].map(|v| v.position[2]);
+            let near = z.into_iter().fold(f32::INFINITY, f32::min) - BUMP[0]
+                ..z.into_iter().fold(f32::NEG_INFINITY, f32::max) + BUMP[0];
+            if bumps.iter().any(|b| near.contains(&-b)) { pieces = (d / FINE).ceil().max(1.); }
+        }
         for i in 1..=pieces as u32 {
             let t = f64::from(i) / pieces;
             let next = edge(&between(pair, t), brakes[0] + (brakes[1] - brakes[0]) * t as f32, meters + d * t);
@@ -281,9 +330,10 @@ mod gpu {
     #[derive(Default)]
     pub struct Ribbon {
         painter: Option<Rc<RefCell<RibbonPainter>>>,
-        drawn: Option<(f64, bool, bool)>,
+        drawn: Option<(f64, bool, Section)>,
         compared: Option<(f64, usize, usize)>,
-        place: Option<([f32; 4], f32, bool)>,
+        place: Option<FlatUniform>,
+        sweep: Vec<overlap::Crossing>,
         support_at: Option<(f64, u64, Option<PoseSample>)>,
     }
 
@@ -309,6 +359,7 @@ mod gpu {
         }
 
         fn update(&mut self, r: &mut Renderer, f: &Frame) {
+            r.plan_check.overlap = None;
             let painter = self
                 .painter
                 .get_or_insert_with(|| {
@@ -343,7 +394,7 @@ mod gpu {
             #[cfg(feature = "capture")]
             if let Some(path) = &r.driven_path {
                 let kit = p.kit.clone();
-                p.ribbon.write(&kit, &ribbon(path, true, STRIPE, &[]));
+                p.ribbon.write(&kit, &ribbon(path, true, Section::axle(STRIPE), &[]));
                 p.show_ribbon = p.ribbon.count > 0;
                 p.show_comparison = false;
                 kit.write(&p.uniform, &FlatUniform {
@@ -365,7 +416,8 @@ mod gpu {
             // the plan's own vertices.
             let thread = f.layers.has(Toggle::Thread);
             let page = r.recorded.is_some() && !thread;
-            let key = (time, f.engaged, page);
+            let section = Section::sweep(f, page).unwrap_or_else(|| Section::axle(if page { CAR_WIDE } else { STRIPE }));
+            let key = (time, f.engaged, section);
             let cursor = f.cursor.map(|c| (time, c, with_poses!(f.poses, route => route.len())));
             let origin = with_poses!(f.poses, route => pose_at(route, time));
             let (place, advance) = placement(origin.as_ref(), f.pose.as_ref());
@@ -374,7 +426,9 @@ mod gpu {
                 let predicted = samples(forecast);
                 if self.drawn != Some(key) {
                     let bumps: Vec<f32> = f.bumps.iter().map(|b| b + advance).collect();
-                    let strip = ribbon(&predicted, !f.engaged, if page { CAR_WIDE } else { STRIPE }, &bumps);
+                    let strip = ribbon(&predicted, !f.engaged, section, &bumps);
+                    self.sweep.clear();
+                    if section.z != 0. { overlap::sections(&strip, &mut self.sweep); }
                     p.ribbon.write(&kit, &strip);
                     self.drawn = Some(key);
                 }
@@ -391,10 +445,12 @@ mod gpu {
                 r.request_redraw();
             }
             p.show_comparison = cursor.is_some();
-            if self.place != Some((place, advance, thread)) {
-                self.place = Some((place, advance, thread));
-                let paint = [advance, if thread { 1. } else { 0. }, 0., 0.];
-                p.kit.write(&p.uniform, &FlatUniform { place, paint, ..Default::default() });
+            let paint = [advance, if thread { 1. } else { 0. }, 0., section.half as f32];
+            let [from, to] = r.plan_check.compare(&self.sweep, place, advance).unwrap_or_default();
+            let uniform = FlatUniform { place, paint, mode: [from, to, 0., 0.], ..Default::default() };
+            if self.place != Some(uniform) {
+                self.place = Some(uniform);
+                p.kit.write(&p.uniform, &uniform);
                 r.request_redraw();
             }
         }
@@ -424,22 +480,41 @@ mod tests {
     }
 
     #[test]
+    fn a_short_plan_projects_the_leading_corners_in_the_planned_heading() {
+        for (z, dir) in [(-3.7, -1.), (1., 1.)] {
+            let end = ForecastPoint { heading: -0.32, ..point(0.11, dir * 0.85) };
+            let edge = Section { half: 0.91, z };
+            let v = ribbon(&[point(0., 0.), end], false, edge, &[]);
+            assert_eq!(v.len(), 6);
+            for i in [0, 1] { assert_eq!(v[i].position[2], z as f32); }
+            let (s, c) = end.heading.sin_cos();
+            for i in [2, 5] {
+                let [x, _, along] = v[i].position;
+                let (dx, dz) = (f64::from(x) - end.x, f64::from(along) - end.z);
+                assert!((dx * c - dz * s + edge.half * f64::from(v[i].guide[0])).abs() < 1e-6);
+                assert!((dx * s + dz * c - z).abs() < 1e-6);
+                assert_eq!(v[i].guide[1], v[i].guide[2]);
+            }
+        }
+    }
+
+    #[test]
     fn guide_tracks_arc_length_and_shares_the_join_in_a_bend() {
         let path = [point(0., 0.), point(0., -3.), point(4., -6.)];
-        let v = ribbon(&path, false, STRIPE, &[]);
+        let v = ribbon(&path, false, Section::axle(STRIPE), &[]);
         assert_eq!(v.len(), 12);
         assert_eq!(v[0].guide, [-1.25, 0., 8., 1.]);
         assert_eq!(v[2], v[6]);
         assert_eq!(v[5], v[7]);
         assert_eq!(v[5].guide, [1.25, 3., 8., 1.]);
         assert_eq!(v[11].guide, [1.25, 8., 8., 1.]);
-        assert!(ribbon(&[path[0], path[0]], false, STRIPE, &[]).is_empty());
+        assert!(ribbon(&[path[0], path[0]], false, Section::axle(STRIPE), &[]).is_empty());
     }
 
     #[test]
     fn unused_plans_turn_grey() {
-        let blue = ribbon(&[point(0., 0.), point(0., -5.)], false, STRIPE, &[]);
-        let grey = ribbon(&[point(0., 0.), point(0., -5.)], true, STRIPE, &[]);
+        let blue = ribbon(&[point(0., 0.), point(0., -5.)], false, Section::axle(STRIPE), &[]);
+        let grey = ribbon(&[point(0., 0.), point(0., -5.)], true, Section::axle(STRIPE), &[]);
         let c = |v: &RibbonVertex| v.color;
         let b = c(&blue[0]);
         let g = c(&grey[0]);
@@ -457,8 +532,8 @@ mod tests {
 
     #[test]
     fn it_climbs_over_a_bump_and_joins_up_again() {
-        let flat = ribbon(&plan(), false, CAR_WIDE, &[]);
-        let v = ribbon(&plan(), false, CAR_WIDE, &[12.3]);
+        let flat = ribbon(&plan(), false, Section::axle(CAR_WIDE), &[]);
+        let v = ribbon(&plan(), false, Section::axle(CAR_WIDE), &[12.3]);
         assert!(v.len() > flat.len() && v.len() < flat.len() + 24 * QUAD.len());
         assert!(v.chunks(6).collect::<Vec<_>>().windows(2).all(|w| w[0][2] == w[1][0] && w[0][5] == w[1][1]));
         for p in &v {
@@ -470,7 +545,7 @@ mod tests {
 
     #[test]
     fn it_tells_where_the_car_brakes() {
-        let v = ribbon(&plan(), false, CAR_WIDE, &[]);
+        let v = ribbon(&plan(), false, Section::axle(CAR_WIDE), &[]);
         // Easing in around the first second, 10 m on.
         assert!(v.iter().all(|p| p.guide[1] > 8. || p.brakes == 0.) && v.iter().all(|p| p.guide[1] < 12. || p.brakes == 1.));
         // Not from one point to the next.

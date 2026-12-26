@@ -15,7 +15,7 @@ use glam::Vec4Swizzles;
 use web_sys::HtmlCanvasElement;
 
 use crate::analysis::obstacles::Bumps;
-use crate::analysis::pose::{display_pose, poses_at, replay_pose, with_poses, Poses};
+use crate::analysis::pose::{with_poses, Poses, Sampling};
 use crate::analysis::ride::{self, Ride};
 use crate::analysis::route::{route_index, Pose};
 use crate::log::model::{Indicator, Log};
@@ -67,6 +67,7 @@ pub struct Frame {
     /// Playback or streaming moves the scene: Fast mode lowers quality.
     pub moving: bool,
     pub playing: bool,
+    pub reduced_motion: bool,
     /// `time` is the newest observation of a rolling live window (the
     /// live views), not a playhead that can seek. Independent of the look:
     /// replay's car mode draws the live look over seekable time.
@@ -85,6 +86,7 @@ impl Frame {
             cursor: None,
             moving: true,
             playing: true,
+            reduced_motion: false,
             live_edge: true,
         }
     }
@@ -360,6 +362,11 @@ impl Scene {
         self.renderer.borrow()
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub fn plan_overlaps_wall(&self) -> bool {
+        self.renderer.borrow().plan_check.overlap.is_some()
+    }
+
     /// Fetch scenery tiles through `source` (the controller's pipe).
     #[cfg(feature = "native")]
     pub fn set_scenery(&self, source: Box<dyn crate::scenery::TileSource>) {
@@ -623,19 +630,16 @@ impl Scene {
         r.request_redraw();
         let log = drive.log();
         // What the car showed, unless the viewer asks for later reports.
-        let live = f.live_edge || !f.layers.has(frame::Toggle::Hindsight);
-        // Live always draws at the end of the available history.
-        let poses = if f.live_edge {
-            crate::analysis::pose::drive_poses(&log.poses, &log.route)
+        let sampling = if f.live_edge {
+            Sampling::Live
+        } else if f.layers.has(frame::Toggle::Hindsight) {
+            Sampling::Hindsight
         } else {
-            poses_at(&log.poses, &log.route, f.time)
+            Sampling::Replay
         };
+        let live = sampling != Sampling::Hindsight;
         let raw = f.layers.has(frame::Toggle::SignalsOnly) || f.layers.raw_raster();
-        let pose = if live || raw {
-            display_pose(&log, poses, f.time, raw)
-        } else {
-            replay_pose(&log, poses, f.time)
-        };
+        let (poses, pose) = sampling.frame(&log, f.time, raw);
         if live { r.scenery.forget_drive() } else { r.scenery.look_ahead(&log, f.time) }
         if !f.live_edge && f.layers.render_mode().uses_map() {
             let align = !f.playing && (f.layers.has(frame::Toggle::RealBuildings)
@@ -650,8 +654,11 @@ impl Scene {
         let tracks = if studio {
             std::borrow::Cow::Borrowed(&[][..])
         } else {
+            // Only a resampled local pose gives traffic a playback time.
+            // A sparse GPS fix can be much older than the current packet.
+            let buffered = pose.as_ref().filter(|_| !raw && matches!(poses, Poses::Local(_)));
             with_poses!(poses, route => crate::analysis::track_motion::display_tracks(
-                &log.tracks, route, f.time, pose.as_ref(), live, f.layers.has(frame::Toggle::SignalsOnly)
+                &log.tracks, route, f.time, buffered, sampling, f.layers.has(frame::Toggle::SignalsOnly)
             ))
         };
         #[cfg(target_arch = "wasm32")]
@@ -701,12 +708,18 @@ impl Scene {
             None => false,
         };
         let park = if r.live.is_some() && target.is_none() && f.layers.has(frame::Toggle::ParkAssist) {
-            crate::analysis::clearance::park_view(&log.gears, f.time, log.speed.sample(f.time).copied())
+            crate::analysis::clearance::park_view(&log, f.time)
         } else {
             Default::default()
         };
         let moved = r.camera.frame_park(park) || moved;
-        let lean = if target.is_none() { ride::lean(&log, f.time) * (1. - park.lift) } else { 0. };
+        let lean = if view == View::Follow && target.is_none() {
+            let ahead = if f.reduced_motion { 0. } else { ride::lean(&log, f.time) * (1. - park.lift) };
+            match (poses, pose) {
+                (Poses::Local(route), Some(p)) if !raw => ahead + ride::damping(route, p, sampling, f.time),
+                _ => ahead,
+            }
+        } else { 0. };
         let moved = r.camera.lean(lean) || moved;
         let moved = r.camera.catch_up(now) || moved;
         let heading = pose.filter(|p| !f.live_edge && !p.gap && target.is_none()
@@ -795,7 +808,9 @@ impl Scene {
         r.set_recorded(recorded);
 
         let parked = pose.as_ref().filter(|_| live && !studio)
-            .map_or_else(Vec::new, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks));
+            .map_or_else(Default::default, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks, !f.live_edge && !raw));
+        let standing = pose.as_ref().filter(|p| !p.gap && f.layers.has(frame::Toggle::Tracks) && !raw && !studio)
+            .map(|p| parked.standing(&log, f.time, p, &tracks).collect::<Vec<_>>()).unwrap_or_default();
         let frame = frame::Frame {
             time: f.time,
             log: &log,
@@ -815,6 +830,7 @@ impl Scene {
             live_edge: live,
             seekable: !f.live_edge,
             parked: &parked,
+            standing: &standing,
             traffic_turns: &drive.traffic_turns(),
             bumps: &bumps,
             roadside: &drive.roadside,

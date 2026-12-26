@@ -112,7 +112,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 
 - For one played frame, [`gpu-census.mjs`](../scripts/gpu-census.mjs) lists every shader program in each pass with its draws, vertices, shaded area in screens and length, and how many texture reads and `cloud_hash` calls a pixel really makes. Branches it doesn't take don't count. Naga drops the names of entry points: the last column shows what the vertex and the fragment stage call.
 - The first line sums the scene pass per pixel of the screen. `overdraw` is the area it shades, in screens. Hidden and discarded pixels don't count: `run` adds the discarded ones, at most, since leaves of one draw also hide each other. `--cards` draws those one by one and counts exactly, in a minute or two per frame. The counts hold for any GPU, unlike SwiftShader's timings. They say nothing about milliseconds.
-- It takes the view flags of `replay-frames.mjs`. Compare builds at the same second, near and with `--zoom=4`. Give each time twice and read the second: tiles and models still arrive at the first. `--json=FILE` saves the numbers.
+- It takes the view flags of `replay-frames.mjs` and enables full detail for the multisampled scene pass. Compare builds at the same second, near and with `--zoom=4`. Each seek resets the requested zoom and waits for pending draws and downloads. `--json=FILE` saves the numbers.
 
 ## Trace a frame
 

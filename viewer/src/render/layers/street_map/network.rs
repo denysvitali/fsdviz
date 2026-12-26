@@ -49,6 +49,9 @@ pub struct Network {
     pub refuges: Vec<strokes::Refuge>,
 }
 
+/// The usual half width of a two-way residential street, metres.
+pub const RESIDENTIAL: f32 = 3.1;
+
 /// Half the paved width: mapped, or usual for the class.
 pub fn half(r: &Road) -> f32 {
     if (2.5..=30.).contains(&r.width) {
@@ -67,7 +70,7 @@ pub fn half(r: &Road) -> f32 {
         Class::Secondary if !r.link => 3.35,
         Class::Tertiary if !single => 3.6,
         Class::Unclassified if !single => 3.2,
-        Class::Residential if !single => 3.1,
+        Class::Residential if !single => RESIDENTIAL,
         Class::Service => 2.1,
         Class::Living => 2.7,
         _ => 2.5,

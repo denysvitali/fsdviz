@@ -12,17 +12,19 @@
 // lists only shaders that discard: so many draws spoil the later ones.
 // SwiftShader draws the frame, but these counts hold for any GPU (docs/performance.md).
 import { writeFileSync } from "node:fs";
-import { openReplay, options, seek, VIEW_FLAGS, zoom } from "./replay-page.mjs";
+import { frameCamera, openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
-const o = { ...options(args), auto: true };
+// The census identifies the scene by its multisampled target. Software
+// rendering otherwise starts in Fast, where every target is single-sampled.
+const o = { ...options(args), auto: true, full: true };
 const [url, recording, ...rest] = args.filter((a) => !a.startsWith("--"));
 const times = rest.map(Number);
 const cards = args.includes("--cards");
 if (!url || !recording || !times.length || times.some((t) => !(t >= 0)))
   throw Error(`Expected http://localhost:4173/ recording.fsdv2 [--json=FILE] [--cards] ${VIEW_FLAGS} t1 t2 …`);
 
-const { browser, page, scene, check } = await openReplay(url, recording, o, { init: () => {
+const { browser, page, scene, check, settle } = await openReplay(url, recording, o, { init: () => {
   const gl = WebGL2RenderingContext.prototype;
   const real = Object.fromEntries(Object.getOwnPropertyNames(gl)
     .filter((n) => typeof Object.getOwnPropertyDescriptor(gl, n).value === "function").map((n) => [n, gl[n]]));
@@ -205,15 +207,14 @@ try {
   for (const time of times) {
     await seek(page, time);
     await page.waitForTimeout(4000);
-    if (o.zoom && o.view === "Car") {
-      await zoom(page, scene, o.zoom);
-      await page.waitForTimeout(1000);
-    }
+    if (o.zoom) await frameCamera(page, scene, o);
+    await settle();
     const count = page.evaluate(() => window.census());
     await page.locator(".rp-play").click();
     const { draws, size, uploads } = await count;
     await page.locator(".rp-play").click();
     check();
+    if (!size) throw Error("No multisampled scene to count. The GPU census needs full detail and 4× MSAA.");
     const rows = new Map();
     for (const d of draws) {
       const key = `${d.pass} ${d.id}`;

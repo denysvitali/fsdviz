@@ -6,11 +6,12 @@
 struct Flat {
     // c, s, dx, dz: local x, z → scene x·c + z·s + dx, z·c − x·s + dz
     place: vec4f,
-    // paint shift weight (ribbon: metres since forecast), slot (ribbon: Thread style), rear paint shown (ribbon: driven path), warmth
+    // paint shift weight (ribbon: metres since forecast), slot (ribbon: Thread style), rear paint shown (ribbon: driven path), warmth (ribbon: half width)
     paint: vec4f,
     // cos/sin of the car heading, east, north (ground texture coordinates)
     pose: vec4f,
     // fast, ground (0 scenery, 1 plain, 2 asphalt), world units per pixel at unit depth, laid road
+    // On a recorded ribbon, xy bound the span overlapping an estimated wall.
     mode: vec4f,
     // Of `remembered` in env_common.wgsl.
     memory: vec4f,
@@ -194,34 +195,22 @@ fn vs_ribbon(@location(0) position: vec3f, @location(1) color: vec4f, @location(
     return out;
 }
 
-// Half the width of a page's path and how far its tip points, metres.
-const PATH_HALF: f32 = 0.92;
-const PATH_TIP: f32 = 1.3;
-
-// A page's path: the ground the car means to cover, as wide as itself. The
-// road shows through, the edges and the tip are crisp. It turns amber where
-// the car means to brake. `inside`: metres from the outline inwards, `pixel`
-// its size there.
-fn recorded_path(inside: f32, along: f32, total: f32, braking: f32, engaged: bool, pixel: f32) -> vec4f {
-    let run = smoothstep(4., max(total, 12.), along);
-    var low = rgb(0x2a86ffu);
-    var high = rgb(0x57b2ffu);
-    var light = rgb(0xc4e3ffu);
-    var solid = mix(0.60, 0.46, run);
-    if (!engaged) {
-        low = rgb(0x8290a2u);
-        high = rgb(0xaab6c4u);
-        light = rgb(0xdde5eeu);
-        solid = 0.32;
-    }
-    // Through a pale band: halfway from blue to amber lies mud.
-    let brakes = smoothstep(0.25, 0.75, braking);
-    let fill = mix(mix(mix(low, high, run), rgb(0xff9d17u), brakes), vec3f(0.80), 2.2 * brakes * (1. - brakes));
-    let line = mix(light, rgb(0xffe2a8u), brakes);
-    let body = saturate(inside / pixel + 0.5);
-    let thick = max(0.055, 1.2 * pixel);
-    let rim = 1. - smoothstep(thick - 0.5 * pixel, thick + 0.5 * pixel, inside);
-    return vec4f(mix(fill, line, rim), mix(solid, 0.95, rim) * body);
+// An open centre keeps lane paint, obstacles and the road visible.
+// Braking uses amber only for a plan the car is following. Unused
+// forecasts stay grey, including during a planned stop.
+fn recorded_path(inside: f32, side: f32, along: f32, total: f32, braking: f32, engaged: bool, pixel: f32) -> vec4f {
+    let run = smoothstep(0., max(total, 0.2), along);
+    let slowing = select(0., smoothstep(0.25, 0.75, braking), engaged);
+    let path = mix(rgb(0x0877ffu), rgb(0x15bcffu), run);
+    let ink = mix(select(rgb(0x94a4b8u), path, engaged), rgb(0xffa322u), slowing);
+    let rail = mix(select(rgb(0xc6d2dfu), rgb(0x86dcffu), engaged), rgb(0xffd28au), slowing);
+    let coverage = saturate(inside / pixel + 0.5);
+    let stroke = max(0.044, 1.1 * pixel);
+    let edge = 1. - smoothstep(stroke - 0.5 * pixel, stroke + 0.5 * pixel, inside);
+    let band = smoothstep(0.45, 1., side);
+    let wash = mix(0.38, 0.20, run) + 0.21 * band;
+    let alpha = mix(wash, 0.91, edge) * select(0.61, 1., engaged);
+    return vec4f(mix(ink, rail, edge), alpha * coverage);
 }
 
 // Both styles use the same forecast geometry and taper. Thread keeps
@@ -249,11 +238,17 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
     let width = mix(0.08, 1., sqrt(fade));
     let across = side / width;
     // Derivatives need uniform control flow: taken before any branch.
-    let inside = min(PATH_HALF * (1. - side), (remaining - PATH_TIP * side) * (PATH_HALF / length(vec2f(PATH_HALF, PATH_TIP))));
+    // Signed distance inside the swept bumper with a small radius on
+    // the two corners of the end cap. It ends at the last planned pose.
+    let radius = min(0.18, 0.25 * in.guide.z);
+    let corner = vec2f(flat.paint.w * (1. - side), remaining) - radius;
+    let inside = radius + max(min(corner.x, corner.y), 0.) - length(min(corner, vec2f(0.)));
     let inside_step = max(fwidth(inside), 0.002);
     let aa = clamp(fwidth(across) * 0.5, 0.012, 0.32);
     let line = distance + 0.83 * across;
     let pixel = clamp(fwidth(line) * 0.5, 0.02, 1.);
+    let diagonal = distance + 0.52 * in.guide.x;
+    let blur = clamp(fwidth(diagonal), 0.01, 0.24);
     var color = in.color.rgb;
     var alpha = in.color.a;
     // Interpolation leaves the style a hair off its value.
@@ -278,11 +273,28 @@ fn fs_ribbon(in: RibbonOut) -> @location(0) vec4f {
         color = mix(color, rgb(0x07518eu), arrow);
         alpha = mix(alpha, 0.98, arrow) * fade * smoothstep(0., 1.8, at);
     } else if (recorded_light() && path_style && (flat.paint.y < 0.5 || in.guide.w < 0.)) {
-        let path = recorded_path(inside, distance, in.guide.z - flat.paint.x, in.brakes, in.guide.w > 0., inside_step);
+        let travel = max(0., in.guide.z - flat.paint.x);
+        let engaged = in.guide.w > 0.;
+        let path = recorded_path(inside, side, distance, travel, in.brakes, engaged, inside_step);
         color = path.rgb;
+        // The horizon can change by metres in one report. Soften the
+        // far cap without moving it or drawing any of the previous plan.
+        // Keep the corners, short manoeuvres and braking legible.
+        let tail = smoothstep(0., clamp(0.31 * travel, 0.35, 4.5), remaining);
+        let corner_ink = 0.10 + 0.25 * smoothstep(0.55, 0.9, side);
+        let taper = smoothstep(0.3, 2.5, travel) * select(1., 1. - in.brakes, engaged);
+        alpha = path.a * mix(1., mix(corner_ink, 1., tail), taper);
+        if (flat.mode.y > flat.mode.x) {
+            // A stationary hatch, distinct from the amber braking gradient.
+            let conflict = smoothstep(-0.08, 0.08, min(at - flat.mode.x, flat.mode.y - at));
+            let stripe = abs(fract(diagonal / 0.42) - 0.5) * 0.42;
+            let ink = 1. - smoothstep(0.055 - blur * 0.5, 0.055 + blur * 0.5, stripe);
+            color = mix(color, mix(rgb(0x785b2eu), rgb(0xffdf9bu), ink), conflict);
+            alpha = mix(alpha, path.a * (1. + ink * 0.85), conflict);
+        }
         // The shade of the street runs on across it, or it would hover.
         color *= mix(1., 0.85 + 0.15 * sun_visibility(in.world, vec3f(0., 1., 0.)), 1. - frame.scenery.w);
-        alpha = path.a * smoothstep(0., clamp(in.guide.z * 0.3, 0.01, 1.8), distance);
+        alpha = min(alpha, 0.95) * smoothstep(0., clamp(in.guide.z * 0.2, 0.01, 0.28), distance);
     } else if (in.guide.w > 1.5) {
         alpha *= 1. - smoothstep(0.32, 1., side);
     } else if (in.guide.w != 0.) {

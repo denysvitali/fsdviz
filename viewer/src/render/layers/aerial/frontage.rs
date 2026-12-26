@@ -21,6 +21,69 @@ const START: f32 = -24.;
 /// Centre and heading, then half width, half length and fade.
 pub type PullIn = [[f32; 4]; 2];
 
+// A single parked vehicle suggests worn ground, not a street or even
+// access to one. Remember the first supported footprint in the pose
+// plane. Neither a new ID nor small revisions should move its edges.
+struct Patch {
+    at: PoseSample,
+    row: PullIn,
+    since: f64,
+    seen: f64,
+}
+
+impl Patch {
+    fn here(&self, now: &PoseSample) -> (Vec2, Vec2) {
+        let m = relative(Some(&self.at), Some(now));
+        let turn = Vec2::new(m.c as f32, -m.s as f32);
+        let [x, z, u, v] = self.row[0];
+        (turn.rotate(Vec2::new(x, z)) + Vec2::new(m.dx as f32, m.dz as f32), turn.rotate(Vec2::new(u, v)))
+    }
+}
+
+pub type Patches = [PullIn; 6];
+
+#[derive(Default)]
+pub struct ParkingGround {
+    patches: Vec<Patch>,
+    last: Option<f64>,
+}
+
+impl ParkingGround {
+    pub fn update(&mut self, time: f64, pose: &PoseSample, standing: &[&Track]) -> Patches {
+        use crate::analysis::terrain::smoothstep;
+        let mut result = Patches::default();
+        let restart = self.last.replace(time).is_none_or(|t| !(0. ..=2.).contains(&(time - t)));
+        if restart || pose.gap { self.patches.clear(); }
+        if pose.gap { return result; }
+        self.patches.retain(|p| time - p.seen < 6. && p.here(pose).0.length() < 26.);
+        for &t in standing {
+            let centre = Vec2::new(-t.y, -t.x);
+            if centre.length() >= 25. || !(2.8..=7.).contains(&t.length) || !(1.3..=2.6).contains(&t.width) { continue; }
+            let (s, c) = t.yaw.sin_cos();
+            let axis = Vec2::new(s, -c);
+            if let Some(p) = self.patches.iter_mut().find(|p| {
+                let (at, along) = p.here(pose);
+                at.distance(centre) < 1.3 && axis.dot(along).abs() > 0.85
+            }) {
+                p.seen = time;
+            } else if self.patches.len() < result.len() {
+                // The first look across a junction has more range error.
+                // Reserve that margin once and keep the footprint fixed.
+                let margin = 0.65 + 0.5 * smoothstep(centre.length().into(), 10., 25.) as f32;
+                let row = [[centre.x, centre.y, axis.x, axis.y], [t.width * 0.5 + margin, t.length * 0.5 + 0.65, 0., 0.]];
+                self.patches.push(Patch { at: *pose, row, since: if restart { time - 1. } else { time }, seen: time });
+            }
+        }
+        for (out, p) in result.iter_mut().zip(&self.patches) {
+            let (at, along) = p.here(pose);
+            let fade = smoothstep(time - p.since, 0., 0.55) * smoothstep(6. - (time - p.seen), 0., 2.);
+            let strength = fade * smoothstep(26. - f64::from(at.length()), 0., 6.);
+            *out = [[at.x, at.y, along.x, along.y], [p.row[1][0], p.row[1][1], strength as f32, 0.]];
+        }
+        result
+    }
+}
+
 /// Measure a track against its own recent position in the current frame.
 /// Instantaneous rates on the outside of a tight turn are noisy. Only
 /// register against local odometry, and never bridge a break in it.
@@ -211,7 +274,14 @@ impl RoadMask {
                 && (car.lateral - other.lateral).abs() < 1.35
             );
             let linked = queue || (car.parallel > 0.93 && car.lateral <= width + 1.25);
-            let limit = car.lateral + car.depth + 0.65;
+            // A perpendicular vehicle can stand in a separate yard.
+            // The width comes from the street, not the far bumper across
+            // a verge. Taper through the uncertainty in the near bumper
+            // so a small change of yaw can't add a whole bay.
+            let verge = car.lateral - car.depth - width;
+            let detached = crate::analysis::terrain::smoothstep(verge.into(), 0.4, 1.35) as f32;
+            let edge = car.lateral + car.depth + 0.65;
+            let limit = if linked { edge } else { width + (edge - width) * (1. - detached) };
             for (i, row) in rows.iter_mut().enumerate() {
                 let gap = ((START + STEP * i as f32 - car.ahead).abs() - car.length - STEP).max(0.);
                 if linked {
@@ -244,6 +314,28 @@ mod tests {
 
     fn road() -> RoadMask {
         RoadMask { points: vec![[0., 20.], [0., 0.], [1., -10.], [0., -20.]], half: [5., 2.75] }
+    }
+
+    #[test]
+    fn worn_ground_stays_in_place_through_turns_and_id_changes() {
+        let mut parking = ParkingGround::default();
+        let east = PoseSample::default();
+        let north = PoseSample { east: 1., heading: std::f64::consts::FRAC_PI_2, ..east };
+        let a = test_track(1, 1, 8., -4., 0.);
+        let b = test_track(9, 1, -3.6, -7.2, -1.48);
+        parking.update(0., &east, &[]);
+        let first = parking.update(0.1, &east, &[&a]);
+        assert_eq!(first[0][1][2], 0.);
+        let parked = parking.update(0.9, &north, &[&b]);
+        assert!(parked[0][0].iter().zip([7., 4., 1., 0.]).all(|(a, b)| (a - b).abs() < 1e-5));
+        assert_eq!(parked[0][1][2], 1.);
+        assert_eq!(parked[1], PullIn::default());
+        assert_eq!(parking.update(0.9, &north, &[]), parked);
+        for i in 1..=4 { assert_eq!(parking.update(i as f64 + 0.9, &north, &[]), parked); }
+        let fading = parking.update(5.9, &north, &[]);
+        assert_eq!(fading[0][0], parked[0][0]);
+        assert_eq!(fading[0][1][2], 0.5);
+        assert_eq!(parking.update(0., &east, &[]), Patches::default());
     }
 
     #[test]
@@ -329,6 +421,16 @@ mod tests {
         road.follow_queue(&[car]);
         assert_eq!(road.points.len(), 3);
         assert!(road.points[2][0] < -15.);
+    }
+
+    #[test]
+    fn vehicles_across_a_verge_do_not_widen_the_street() {
+        let road = RoadMask { points: vec![[0., 16.], [0., -32.]], half: [2.25; 2] };
+        let cars = [test_track(1, 8, 8., -6.5, 1.55), test_track(2, 8, 7., 6.3, -1.51)];
+        assert_eq!(road.frontage(&cars), road.frontage(&[]));
+        let width = |y: f32| road.frontage(&[test_track(1, 8, 8., -y, std::f32::consts::FRAC_PI_2)])[8][3];
+        assert!(width(4.9) > 7.5 && width(5.5) < 6. && width(5.5) > 3.);
+        assert!((width(5.49) - width(5.51)).abs() < 0.25);
     }
 
     #[test]

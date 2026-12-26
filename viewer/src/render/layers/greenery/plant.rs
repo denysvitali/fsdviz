@@ -235,6 +235,7 @@ fn half_width(class: Class) -> f32 {
         Class::Footway => 1.0,
         Class::Cycleway => 1.3,
         Class::Track | Class::Service => 1.8,
+        Class::Restricted => 2.5,
         Class::Living | Class::Residential | Class::Unclassified => 2.8,
         Class::Tertiary | Class::Secondary | Class::Primary => 3.8,
         Class::Trunk | Class::Motorway => 5.,

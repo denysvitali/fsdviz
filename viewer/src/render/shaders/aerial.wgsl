@@ -27,6 +27,7 @@ struct Aerial {
     markings: array<vec4f, 2>, // scene to the visible parking paint, opacity and scale
     far_uv: array<vec4f, 2>, // as map_uv, to the coarser map around it
     segments: array<vec4u, 64>, // 16 x 16 cells, first and exclusive last path point
+    patches: array<vec4f, 12>, // six stationary vehicle footprints, same layout as pull_in
 }
 
 // Corners north-west, north-east, south-east, south-west; uv (u0, v0, u1, v1).
@@ -34,7 +35,7 @@ struct Leaf {
     north: vec4f,
     south: vec4f,
     uv: vec4f,
-    masked: vec4f,
+    masked: vec4f, // mask, raised steps, grade steps, packed edge counts
 }
 
 @group(1) @binding(8) var<uniform> aerial: Aerial;
@@ -156,8 +157,22 @@ fn vs_aerial(@builtin(vertex_index) i: u32, @builtin(instance_index) nth: u32) -
     let side = u32(leaf.masked.z);
     let cell = i / 6u;
     var order = array<vec2u, 6>(vec2u(0u, 0u), vec2u(0u, 1u), vec2u(1u, 0u), vec2u(1u, 0u), vec2u(0u, 1u), vec2u(1u, 1u));
-    let t = vec2f(vec2u(cell % side, cell / side) + order[i % 6u]) / f32(side);
-    let p = leaf.north.xy + (leaf.north.zw - leaf.north.xy) * t.x + (leaf.south.zw - leaf.north.xy) * t.y;
+    let corner = vec2u(cell % side, cell / side) + order[i % 6u];
+    var t = vec2f(corner) / f32(side);
+    // Share each boundary's grade samples with the neighbouring grid.
+    // Snap the UV and position together, leaving the interior alone.
+    let edges = u32(leaf.masked.w);
+    if (edges != 0u) {
+        if (corner.x == 0u || corner.x == side) {
+            let n = f32((edges >> select(0u, 6u, corner.x == side)) & 63u);
+            t.y = round(t.y * n) / n;
+        }
+        if (corner.y == 0u || corner.y == side) {
+            let n = f32((edges >> select(12u, 18u, corner.y == side)) & 63u);
+            t.x = round(t.x * n) / n;
+        }
+    }
+    let p = mix(mix(leaf.north.xy, leaf.north.zw, t.x), mix(leaf.south.zw, leaf.south.xy, t.x), t.y);
     var out: AerialOut;
     out.world = vec3f(p.x, AERIAL_Y, p.y);
     out.clip = project_below(out.world, GROUND_BELOW);
@@ -204,7 +219,11 @@ fn road_at(p: vec2f, widths: vec2f) -> vec4f {
     for (var k = first + 1u; k < n; k++) {
         let b = path_point(k);
         let ab = b - a;
-        let off = p - a - ab * clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+        let t = clamp(dot(p - a, ab) / max(dot(ab, ab), 1e-6), 0.0, 1.0);
+        // At a reversal, both arms can be closest at the shared tip.
+        // Use the exact same subtraction or neighbouring pixels may
+        // choose opposite sides of the street (RoadMask::beyond).
+        let off = select(p - a - ab * t, p - b, t >= 1.);
         // Choose the nearest segment before subtracting the width.
         // A wider, distant segment must not steal the inside of a bend.
         let squared = dot(off, off);
@@ -385,14 +404,17 @@ fn map_coords(world: vec2f) -> Place {
     return Place(near * vec2f(1.0, 0.5), far * vec2f(1.0, 0.5) + vec2f(0.0, 0.5), vec2f(here, (1.0 - here) * beyond));
 }
 
+// These fields have one level. Their distances (including the four
+// bilinear taps in cubic) need a linear lookup at this texel. Only
+// photographs and materials use anisotropic filtering.
 fn far_map(map: texture_2d<f32>, at: Place) -> vec4f {
     if (at.share.y <= 0.0) { return vec4f(0.0); }
-    return at.share.y * textureSampleLevel(map, photo_sampler, at.far, 0.0);
+    return at.share.y * textureSampleLevel(map, field_sampler, at.far, 0.0);
 }
 
 fn map_at(map: texture_2d<f32>, at: Place) -> vec4f {
     var here = vec4f(0.0);
-    if (at.share.x > 0.0) { here = at.share.x * textureSampleLevel(map, photo_sampler, at.near, 0.0); }
+    if (at.share.x > 0.0) { here = at.share.x * textureSampleLevel(map, field_sampler, at.near, 0.0); }
     return here + far_map(map, at);
 }
 
@@ -410,7 +432,10 @@ var<private> carried: f32 = 0.;
 // `across` our road, negative to the left.
 fn carry_at(world: vec2f, across: f32) -> f32 {
     let sides = mix(aerial.carry.zw, aerial.carry.xy, smoothstep(-6., 6., -world.y));
-    return select(sides.y, sides.x, across < 0.) * (1. - smoothstep(40., 140., length(world))) * (1. - smoothstep(12., 24., abs(across)));
+    // A crossing street passes through the middle. Don't splice two
+    // different width corrections together at the projected centreline.
+    let correction = mix(sides.x, sides.y, smoothstep(-2., 2., across));
+    return correction * (1. - smoothstep(40., 140., length(world))) * (1. - smoothstep(12., 24., abs(across)));
 }
 
 // Saturated land stays land and road stays road.
@@ -447,7 +472,7 @@ fn cubic(map: texture_2d<f32>, tiles: sampler, uv: vec2f) -> vec4f {
 // island. The coarse map lies too far off to show its own grid.
 fn network_smooth(at: Place) -> vec2f {
     var field = far_map(roads, at).rg;
-    if (at.share.x > 0.0) { field += at.share.x * cubic(roads, photo_sampler, at.near).rg; }
+    if (at.share.x > 0.0) { field += at.share.x * cubic(roads, field_sampler, at.near).rg; }
     return vec2f(moved_kerb(4.0 - 8.0 * field.r), field.g);
 }
 
@@ -505,13 +530,13 @@ fn observed(world: vec2f) -> vec4f {
     // WebGL2 allows one sampler per texture, so both use the repeating one.
     if (settled()) {
         // Fixed to the ground, it wraps around past the haze.
-        return textureSampleLevel(lanes, asphalt_sampler, at / 768.0, 0.0);
+        return textureSampleLevel(lanes, wrapped_field_sampler, at / 768.0, 0.0);
     }
     let size = vec2f(255.0, 384.0);
     let pixel = at * 3.0 + vec2f(127.0, 329.5);
     let border = min(pixel, size - 1.0 - pixel);
     let fade = smoothstep(0.0, 19.0, min(border.x, border.y));
-    return fade * textureSampleLevel(lanes, asphalt_sampler, (pixel + 0.5) / size, 0.0);
+    return fade * textureSampleLevel(lanes, wrapped_field_sampler, (pixel + 0.5) / size, 0.0);
 }
 
 fn rounded_union(a: f32, b: f32, k: f32) -> f32 {
@@ -561,13 +586,15 @@ fn measured_edge(world: vec2f) -> Side {
         if (rim < 0.005) { continue; }
         let share = u.w * near * smoothstep(0.005, 0.08, rim);
         let uv = vec2f(xy.x, (xy.y + f32(i)) * 0.5);
-        let sample = textureSampleLevel(kerbs, photo_sampler, uv, 0.);
+        let sample = textureSampleLevel(kerbs, field_sampler, uv, 0.);
         let weight = smoothstep(0.08, 0.45, sample.g) * share;
         side.d += (255. * sample.r - 128.) * (v.w / 127.) * weight;
         side.height += 2. * sample.b * weight;
         side.foot += sample.a * weight;
         side.seen += weight;
-        side.sure += smoothstep(0.55, 0.95, sample.g) * share;
+        // The upper half encodes the quality of the kerb fit (verge.rs).
+        // Use the whole ramp as returns spread across a junction.
+        side.sure += smoothstep(0.5, 1., sample.g) * share;
     }
     let total = max(0.001, side.seen);
     return Side(side.d / total, min(side.sure, 1.), min(side.seen, 1.), side.height / total, side.foot / total);
@@ -583,7 +610,7 @@ fn marked_road(world: vec2f, scan: Side) -> f32 {
     let p = vec3f(world, 1.);
     let uv = vec2f(dot(u.xyz, p), dot(v.xyz, p));
     if (any(abs(uv - 0.5) > vec2f(0.49))) { return 4.; }
-    let distance = textureSampleLevel(markings, photo_sampler, uv, 0.).r * v.w;
+    let distance = textureSampleLevel(markings, field_sampler, uv, 0.).r * v.w;
     let bank = scan.sure * smoothstep(-0.25, 0., scan.d);
     return distance - 1.68 + 1.6 * bank + 2.2 * (1. - u.w);
 }
@@ -607,7 +634,7 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         // It meets the margins around paint in creases, which show as teeth
         // along a kerb unless the filter is smooth.
         var laid_edge = seen;
-        if (abs(4.0 - 8.0 * seen.r) < 1.5) { laid_edge = cubic(lanes, asphalt_sampler, seen_at(world) / 768.0); }
+        if (abs(4.0 - 8.0 * seen.r) < 1.5) { laid_edge = cubic(lanes, wrapped_field_sampler, seen_at(world) / 768.0); }
         ink = 4.0 - 5.8 * laid_edge.b;
         let own = 4.0 - 8.0 * laid_edge.r;
         estimate = min(ink, mix(rounded_union(mapped.x, own + 3.0 * mapped.y, 1.0), own, road.known));
@@ -626,10 +653,9 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         let network = rounded_union(mapped.x, outline + max(4.0 * known, 3.0 * mapped.y), 1.0);
         // The lane ahead is a guess that swings, and so does a street of
         // constant width along it: past the known kerbs both would push the
-        // map's in and out. Only what the car itself takes up and the bays
-        // of parked cars add to a mapped street.
-        let street = select(widths.yw, widths.xz, path.w < 0.0);
-        let taken = abs(path.w) - mix(1.0, street.y, smoothstep(0.1, 0.6, street.y - street.x));
+        // map's in and out. On a mapped street only the car itself needs
+        // room along the path. Parked rows have their own fixed aprons.
+        let taken = abs(path.w) - 1.0;
         let lane = mix(kerb, max(kerb, taken), trusted * (1.0 - still));
         let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
         estimate = mix(network, rounded_union(network, driven, 1.0), reach);
@@ -756,7 +782,7 @@ fn grain_at(world: vec3f, step: vec4f) -> f32 {
 // Keep the paving under the tyres as the car turns across the entrance.
 // Metres past the apron's outline, negative on it, and its strength.
 fn driveway(world: vec2f, seen: vec4f, measured: Side, mark: f32) -> vec2f {
-    let wall = measured.sure * smoothstep(0.35, 0.55, measured.height);
+    let wall = measured.sure * smoothstep(0.30, 0.42, measured.height);
     let clear = measured.d - 8. * (1. - wall);
     // A replay has laid every forecourt along the road (laid/court.rs).
     if (settled()) { return vec2f(max(4. - 8. * seen.a, clear), 1.); }

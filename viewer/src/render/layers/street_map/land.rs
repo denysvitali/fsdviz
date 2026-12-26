@@ -306,6 +306,9 @@ impl Painter {
     /// commercial block the bays can be far from any roof, where shade()
     /// still has meadow. Explicit ground cover wins in the next pass.
     pub fn aisles(&mut self, segments: &[Segment], roads: &[u8], work: &mut usize) {
+        for s in segments.iter().filter(|s| s.class == Class::Restricted && !s.structure) {
+            self.forecourt(s, roads, work);
+        }
         let commercial = (Surface::Commercial.zone().unwrap() * 255.) as u8;
         let (zones, kinds) = (&self.zones, Cell::from_mut(&mut self.land.kinds[..]).as_slice_of_cells());
         // Nothing else changes.
@@ -330,6 +333,46 @@ impl Painter {
                 kinds[i].set(kind);
             });
         }
+    }
+
+    /// Join a close building to its shared drive. The softened roofs show
+    /// where a short apron can reach one. Leave the road distance alone.
+    /// As with parking aisles, explicit land cover is still to come.
+    fn forecourt(&mut self, street: &Segment, roads: &[u8], work: &mut usize) {
+        let grid = self.grid;
+        let beyond = street.half + RIM;
+        let along = (street.b - street.a).normalize_or_zero();
+        let roof = |at| {
+            let p = grid.place(at);
+            if p.min_element() < 0. || p.max_element() >= SIZE as f32 { return 0.; }
+            f32::from(self.roofs[p.y as usize * SIZE + p.x as usize]) / 255.
+        };
+        raster::visit(grid, street, 0..SIZE, work, |_| true, |i, past, t| {
+            // Cover the strip *under* this half of the mapped street too.
+            // A narrower measured lane can expose it beside the asphalt.
+            if past > RIM + grid.step || !(0. ..=1.).contains(&t) { return; }
+            let nearest = RIM * (1. - f32::from(roads[i]) * (2. / 255.));
+            if past > nearest + 0.5 && nearest < RIM { return; }
+            let kind = &mut self.land.kinds[i];
+            if kind[0] == 0 { return; }
+            let lane = street.a.lerp(street.b, t);
+            let out = (raster::middle(grid, i % SIZE, i / SIZE) - lane).normalize_or_zero();
+            let at = lane + out * beyond;
+            let mut strength = roof(at);
+            // A car-length opening between two garages shares their apron.
+            // Look along this side of the drive, never across the street.
+            if strength < 0.34 {
+                for back in [1.5, 3., 4.5] {
+                    let a = roof(at - back * along);
+                    if a > strength { strength = strength.max(a.min(roof(at + (6. - back) * along))); }
+                }
+            }
+            if strength <= 0.09 { return; }
+            let share = ease(0.09, 0.34, strength) * (1. - ease(RIM, RIM + grid.step, past));
+            let alpha = (256. * share) as u16;
+            blend(&mut self.land.cover[i][..3], &LOT, alpha);
+            blend(kind, &PAVED, alpha);
+        });
     }
 
     /// Lays the sidewalks of `rows` along the streets that have them.
@@ -659,6 +702,53 @@ mod tests {
         assert_eq!(painter.land.kinds[at(7)], PAVED);
         painter.cover(&areas(square(0., SIZE as f32), Surface::Grass), |p| p);
         assert_eq!(painter.land.kinds[at(4)], GREEN);
+    }
+
+    #[test]
+    fn only_close_roofs_reach_their_shared_drive_and_mapped_grass_still_wins() {
+        let lane = Segment { a: Vec2::new(-50., 0.), b: Vec2::new(50., 0.), half: 2.5, ends: [false; 2], structure: false, class: Class::Restricted };
+        let mut roads = vec![0; SIZE * SIZE];
+        raster::draw(&[lane], &mut roads, &mut { MAX_WORK });
+        let mut painter = Painter::new(NEAR, Land::default());
+        for edge in [5., -21.] {
+            let roof = [[-6., edge], [6., edge], [6., edge + 8.], [-6., edge + 8.]];
+            painter.roof(&roof, std::slice::from_ref(&(0..roof.len())), |p| NEAR.place(p));
+        }
+        painter.settle();
+        let sample = |x, y| NEAR.index(y) * SIZE + NEAR.index(x);
+        let yard = sample(0., 3.);
+        assert_eq!(painter.land.kinds[yard], GREEN);
+        painter.aisles(&[lane], &roads, &mut { MAX_WORK });
+        assert_eq!(painter.land.kinds[yard], PAVED);
+        assert_eq!(painter.land.kinds[sample(0., 1.)], PAVED);
+        assert_eq!(painter.land.kinds[sample(0., -1.)], GREEN);
+        assert_eq!(painter.land.kinds[sample(0., -3.)], GREEN);
+        assert_eq!(painter.land.kinds[sample(15., 3.)], GREEN);
+        painter.cover(&areas(square(0., SIZE as f32), Surface::Grass), |p| p);
+        assert_eq!(painter.land.kinds[yard], GREEN);
+    }
+
+    #[test]
+    fn join_close_garages_but_leave_the_garden_between_houses() {
+        let lane = Segment { a: Vec2::new(-50., 0.), b: Vec2::new(50., 0.), half: 2.5, ends: [false; 2], structure: false, class: Class::Restricted };
+        let mut roads = vec![0; SIZE * SIZE];
+        raster::draw(&[lane], &mut roads, &mut { MAX_WORK });
+        let mut painter = Painter::new(NEAR, Land::default());
+        for x in [-17., 0., 24.] {
+            let roof = [[x - 6., 5.], [x + 6., 5.], [x + 6., 13.], [x - 6., 13.]];
+            painter.roof(&roof, std::slice::from_ref(&(0..roof.len())), |p| NEAR.place(p));
+        }
+        painter.settle();
+        let sample = |x, y| NEAR.index(y) * SIZE + NEAR.index(x);
+        let gate = sample(-8.5, 3.);
+        let hold = [sample(12., 3.), sample(-8.5, -3.)];
+        let before = hold.map(|i| painter.land.kinds[i]);
+        assert!(painter.land.kinds[gate][0] > 200 && before.iter().all(|kind| kind[0] > 200));
+        painter.aisles(&[lane], &roads, &mut { MAX_WORK });
+        assert_eq!(painter.land.kinds[gate], PAVED);
+        assert_eq!(hold.map(|i| painter.land.kinds[i]), before);
+        painter.cover(&areas(square(0., SIZE as f32), Surface::Grass), |p| p);
+        assert_eq!(painter.land.kinds[gate], GREEN);
     }
 
     #[test]

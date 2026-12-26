@@ -74,6 +74,7 @@ pub fn Player(
 ) -> impl IntoView {
     let first = initial.first_time();
     let pinned = pin_detail();
+    let reduced = reduced_motion();
     let current = RwSignal::new_local(initial);
     // New batches extend the drive without resetting the player.
     Effect::new(move |_| {
@@ -194,7 +195,7 @@ pub fn Player(
             match result {
                 Ok(mut sc) => {
                     if restarts == 0 {
-                        if !pinned && !reduced_motion() {
+                        if !pinned && !reduced {
                             sc.glide_in();
                         }
                     } else if fast.get_untracked() {
@@ -317,6 +318,8 @@ pub fn Player(
         let _ = window().request_animation_frame(next.unchecked_ref());
     }
     let ego_lamps = RwSignal::new(None);
+    let wall_overlap = RwSignal::new(false);
+    let mut caption = crate::ui::forecast::OverlapCaption::default();
     let mut polled = 0.0;
     let mut preview_at = None;
     let mut file_updates = FileUpdates::default();
@@ -401,6 +404,7 @@ pub fn Player(
             // The live look keeps its own budget, paused or not.
             moving: playing || (streaming && !following) || s.camera.get_untracked() == Camera::Car,
             live_edge: false,
+            reduced_motion: reduced,
         };
         let state = car::state(&d.log(), next, s.openings_override.get_untracked());
         let visible_playback = active();
@@ -447,7 +451,7 @@ pub fn Player(
                 Some(clock) => {
                     sc.set_car_state(state, clock);
                     // A held or easing camera needs frames while paused.
-                    let interacting = sc.step_input(t, seconds > 0. && driving(&d.log(), next));
+                    let interacting = sc.step_input(t, !reduced && seconds > 0. && driving(&d.log(), next));
                     let behind = sc.behind();
                     if clock.parked && !playing && !interacting {
                         if let Some(detail) = clock.still_park(t) {
@@ -463,6 +467,10 @@ pub fn Player(
                     drew = sc.draw(&frame, &d, t);
                 }
             });
+            if drew || !playing {
+                let show = caption.update(next, playing, sc.plan_overlaps_wall());
+                if wall_overlap.get_untracked() != show { wall_overlap.set(show); }
+            }
         });
         if ego_lamps.get_untracked() != frame.ego_lamps {
             ego_lamps.set(frame.ego_lamps);
@@ -470,7 +478,7 @@ pub fn Player(
         if drew {
             clip.with_value(|c| {
                 if let Some(c) = c {
-                    c.draw();
+                    c.draw(t, &d, &frame, wall_overlap.get_untracked());
                 }
             });
         }
@@ -496,6 +504,7 @@ pub fn Player(
             && !s.panel.get_untracked()
             && !s.map_large.get_untracked()
             && !views_open.get_untracked()
+            && s.cursor.get_untracked().is_none()
             && s.selection.get_untracked().is_none()
             && !keyboard_inside(stage);
         let h = chrome.try_update_value(|c| c.tick(t, auto)).unwrap_or(false);
@@ -592,39 +601,46 @@ pub fn Player(
     );
     on_cleanup(move || fs.remove());
 
-    // What the car does stays on the scene once the controls have faded. Five
-    // readings a second are easier on the eye there, and on the phone.
-    let glance = Memo::new(move |_| if hidden.get() { (time.get() * 5.).floor() / 5. } else { time.get() });
+    // The driving readout stays on screen when the controls fade.
+    // Slow the routine numbers, never a warning or a change of state.
     let speed_text = Memo::new(move |_| {
-        let t = glance.get();
+        let (t, playing) = (time.get(), s.playing.get());
         s.drive
-            .with(|d| d.speed_at(t))
+            .with(|d| crate::ui::forecast::shown_speed(&d.log(), t, playing))
             .map_or("—".to_string(), |v| format!("{:.1}", v.abs()))
     });
-    // Drive is the default: show the gear only when it is not.
     let gear = Memo::new(move |_| {
-        let t = glance.get();
-        s.drive.with(|d| d.gear_at(t)).filter(|&g| g != "D")
+        let t = time.get();
+        s.drive.with(|d| d.gear_at(t))
+    });
+    let unknown = Memo::new(move |_| {
+        let t = s.time.get();
+        s.layers.get().has(Layer::ParkAssist) && s.drive.with(|d| d.clearance_unknown(t))
+    });
+    let traffic_warning = Memo::new(move |_| {
+        let t = s.time.get();
+        s.drive.with(|d| d.traffic_warning(t))
     });
     let limit = Memo::new(move |_| {
-        let t = glance.get();
+        let t = time.get();
         s.drive.with(|d| d.log().map_edge(t).map(|e| e.limit)).filter(|&l| l > 0)
     });
     let intent = Memo::new(move |_| {
-        let t = glance.get();
+        let t = time.get();
         s.drive.with(|d| d.intent_at(t))
     });
     let planned = Memo::new(move |_| intent.get().next.map(|v| {
-        let now = s.drive.with_untracked(|d| d.speed_at(glance.get_untracked())).map_or(0., |v| f64::from(v).abs());
+        let now = s.drive.with_untracked(|d| d.speed_at(time.get_untracked())).map_or(0., |v| f64::from(v).abs());
         (if v < now { "down" } else { "up" }, format!("{v:.0}"))
     }));
     let gap = Memo::new(move |_| intent.get().gap.map(|(meters, seconds)| {
-        format!("{meters:.0} m{}", seconds.map_or(String::new(), |s| format!(" · {s:.1} s")))
+        if meters < 1. { return "<1 m".to_owned(); }
+        format!("≈{meters:.0} m{}", seconds.map_or(String::new(), |s| format!(" · {s:.1} s")))
     }));
     // FSD pill: engaged, a takeover within 5 s, or manual (ready: FSD is
     // available, which only tints the wheel).
     let fsd = Memo::new(move |_| {
-        let t = glance.get();
+        let t = time.get();
         s.drive.with(|d| {
             let ap = d.autopilot();
             if ap.engaged_at(t) {
@@ -818,12 +834,12 @@ pub fn Player(
                             <span class="rp-limit" title="Speed limit on the car's map">{move || limit.get()}</span>
                         </Show>
                         <Show when=move || planned.with(Option::is_some)>
-                            <span class="rp-planned" data-way=move || planned.get().map(|p| p.0) title="Speed at the end of the plan, in three seconds">
+                            <span class="rp-planned" data-way=move || planned.get().map(|p| p.0) title="Speed at the end of the recorded forecast">
                                 {move || planned.get().map(|p| p.1)}
                             </span>
                         </Show>
                     </div>
-                    <Show when=move || s.drive.with(|d| d.reports_engagement(glance.get()))>
+                    <Show when=move || s.drive.with(|d| d.reports_engagement(time.get()))>
                         <span class="rp-fsd" data-state=move || fsd.get().0 aria-live="polite"
                             title=move || match fsd.get().0 {
                                 "ready" => "FSD is available",
@@ -836,7 +852,7 @@ pub fn Player(
                         </span>
                     </Show>
                     <Show when=move || gap.with(Option::is_some)>
-                        <span class="rp-gap" title="To the vehicle it follows, bumper to bumper">
+                        <span class="rp-gap" title="Estimated bumper gap straight ahead and time to travel it at the current speed">
                             <Icon icon=icons::CAR size=14 />
                             {move || gap.get()}
                         </span>
@@ -844,24 +860,35 @@ pub fn Player(
                     <Show when=move || intent.get().braking>
                         <span class="rp-braking">"Braking"</span>
                     </Show>
-                    <Controls hidden>
-                        <button class="rp-surface" data-signals=move || pressed(has(Layer::SignalsOnly))
-                                title=move || match surface.get() {
-                                    "Signals only" => "Return to scene (M)",
-                                    "Estimated road" => "Estimated from lane curves, vehicle motion and nearby traffic. Switch to Signals only (M)",
-                                    _ => "Switch to Signals only (M)",
-                                }
-                                aria-label=move || if has(Layer::SignalsOnly) { "Return to scene" } else { "Switch to Signals only" }
-                                on:click=move |_| s.layers.update(|l| *l = l.toggle(Layer::SignalsOnly))>
-                                <Icon icon=icons::STACK_2 size=14 />
-                                {move || surface.get()}
-                            </button>
+                    <Show when=move || traffic_warning.get().is_some()>
+                        <span class="rp-braking" role="status">{move || traffic_warning.get()}</span>
+                    </Show>
+                    <Show when=move || wall_overlap.get() && traffic_warning.get().is_none()>
+                        <span class="rp-uncertain rp-mismatch" title="The recorded plan overlaps a wall in the reconstruction. Real clearance cannot be inferred from this.">"Plan crosses estimated wall"</span>
+                    </Show>
+                    <Show when=move || unknown.get() && !wall_overlap.get() && traffic_warning.get().is_none()>
+                        <span class="rp-uncertain" title="The roadside is estimated. The recording has no confirmed proximity returns here.">"Clearance unknown"</span>
+                    </Show>
+                    <div class="rp-guidance">
                         <Show when=move || {
                             has(Layer::Route) && s.drive.with(|d| d.has_forecasts()) && !s.machine.get()
                         }>
                             <ForecastPanel s />
                         </Show>
-                    </Controls>
+                        <Controls hidden>
+                            <button class="rp-surface" data-signals=move || pressed(has(Layer::SignalsOnly))
+                                    title=move || match surface.get() {
+                                        "Signals only" => "Return to scene (M)",
+                                        "Estimated road" => "Estimated from lane curves, vehicle motion and nearby traffic. Switch to Signals only (M)",
+                                        _ => "Switch to Signals only (M)",
+                                    }
+                                    aria-label=move || if has(Layer::SignalsOnly) { "Return to scene" } else { "Switch to Signals only" }
+                                    on:click=move |_| s.layers.update(|l| *l = l.toggle(Layer::SignalsOnly))>
+                                    <Icon icon=icons::STACK_2 size=14 />
+                                    {move || surface.get()}
+                                </button>
+                        </Controls>
+                    </div>
                 </div>
                 <Controls hidden>
                     <Show when=move || autopark.with(Option::is_some) && !s.panel.get() && selected.with(Option::is_none)>
@@ -925,7 +952,9 @@ pub fn Player(
                                 class=move || if recording.get() { "rp-video rp-recording" } else { "rp-video" }
                                 disabled=move || loading.get() || !error.with(String::is_empty)
                                 aria-label=move || if recording.get() { "Save clip" } else { "Record clip" }
-                                title=move || if recording.get() { "Stop and download video" } else { "Record the 3D view until paused or 60 seconds" }
+                                title=move || if recording.get() { "Stop and download video" } else if has(Layer::Instruments) {
+                                    "Record the scene with telemetry for up to 60 seconds. Turn off Telemetry in Layers for a clean clip."
+                                } else { "Record the scene for up to 60 seconds" }
                                 on:click=move |_| record()
                             >
                                 {move || {

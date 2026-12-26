@@ -31,7 +31,11 @@ pub struct Crossing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Class {
-    Footway, Cycleway, Track, Service, Living, Residential, Unclassified,
+    Footway, Cycleway, Track, Service,
+    /// A residential street with restricted access. Don't infer a pair
+    /// of public footways or standard street lighting from houses alone.
+    Restricted,
+    Living, Residential, Unclassified,
     Tertiary, Secondary, Primary, Trunk, Motorway,
 }
 

@@ -53,7 +53,7 @@ fn asphalt_uv(xy: vec2f) -> vec2f {
 }
 
 // Dry, worn asphalt, linear. The map and the road beside it share it.
-const ASPHALT_ALBEDO: vec3f = vec3f(0.084, 0.082, 0.080);
+const ASPHALT_ALBEDO: vec3f = vec3f(0.087, 0.088, 0.090);
 
 // The aggregate, about 0 on average: photographed stones near true scale and
 // a turned, wider copy against visible repeats. `asphalt_tone` has the wear.
@@ -66,7 +66,7 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
         let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
         return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
     }
-    return clamp(2.1 * stones + 1.2 * coarse, -0.50, 0.70);
+    return clamp(1.55 * stones + coarse, -0.50, 0.70);
 }
 
 // A jagged line about 0: random heights every unit, straight in between.
@@ -86,7 +86,7 @@ fn crack(off: f32, wide: f32, foot: f32) -> f32 {
 // `d` as above.
 fn asphalt_tone(xy: vec2f, d: vec4f) -> f32 {
     let foot = max(length(d.xy), length(d.zw));
-    let tone = 1.0 + dot(noise_octaves(xy * vec2f(0.083, 0.071)) - 0.5, vec2f(0.20, 0.16));
+    let tone = 1.0 + dot(noise_octaves(xy * vec2f(0.083, 0.071)) - 0.5, vec2f(0.34, 0.26));
     let cell = floor(xy / 8.0);
     let seed = cloud_hash(cell);
     if (seed > 0.06 || foot > 0.1) { return tone; }

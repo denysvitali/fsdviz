@@ -84,8 +84,10 @@ pub struct Frame<'a> {
     /// A recording, whose playhead can jump and rest, and whose blobs are
     /// still in the file.
     pub seekable: bool,
-    /// Live, parked vehicles missing from `tracks` (analysis::parking_objects).
-    pub parked: &'a [crate::log::Track],
+    /// Recent stationary reports, including vehicles missing from `tracks`.
+    pub parked: &'a crate::analysis::parking_objects::Parking,
+    /// Repeated observations at rest, shared by the ground and the buildings.
+    pub standing: &'a [&'a crate::log::Track],
     pub traffic_turns: &'a crate::analysis::traffic_body::TrafficTurns,
     /// Speed bumps in the car's way, metres ahead of its rear axle.
     pub bumps: &'a [f32],

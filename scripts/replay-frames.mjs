@@ -20,7 +20,7 @@
 // --idle plays until Car mode's overlays have faded (ui/chrome.rs) and shoots.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { openReplay, options, seek, VIEW_FLAGS, zoom } from "./replay-page.mjs";
+import { frameCamera, openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const o = options(args);
@@ -35,7 +35,7 @@ if (!Number.isInteger(shots) || shots < 1 || shots > 10 || (playing && shots > 1
   throw Error("Use --shots=1 to 10 on paused frames");
 mkdirSync(out, { recursive: true });
 
-const { browser, page, scene, stats, check } = await openReplay(url, recording, o);
+const { browser, page, scene, stats, check, settle } = await openReplay(url, recording, o);
 try {
   for (const time of times) {
     await seek(page, time);
@@ -43,11 +43,8 @@ try {
     await page.waitForTimeout(o.google ? (stats.tiles ? 5200 : 8800) : 2500);
     check();
     await page.waitForFunction(() => !document.querySelector(".rp-loading"));
-    // Car mode frames each gear anew, which undoes an earlier zoom.
-    if (o.zoom && o.view === "Car") {
-      await zoom(page, scene, o.zoom);
-      await page.waitForTimeout(1000);
-    }
+    if (o.zoom) await frameCamera(page, scene, o);
+    await settle();
     if (playing) {
       await page.locator(".rp-play").click();
       if (idle) {

@@ -283,8 +283,20 @@ fn live_follows_the_mapped_road_ahead() {
     assert!(ahead.last().unwrap().x > 20.);
     // So the bridge ahead is ours before we get there.
     assert_eq!(stands(&works, &route, 0.)[0].0, 0.);
-    // Off the map, straight on.
-    assert_eq!(works.ahead(Vec2::new(300., 0.), Vec2::X, 260.), [Vec2::new(300., 0.), Vec2::new(340., 0.)]);
+    assert!(works.ahead(Vec2::new(300., 0.), Vec2::X, 260.).is_empty());
+}
+
+#[test]
+fn pulling_out_of_a_driveway_does_not_survey_the_hill_opposite() {
+    let works = plan(&[], &[road(&[[0., -200.], [0., 200.]])], &[]);
+    let at = Vec2::new(-3., 0.);
+    let facing = Vec2::new(0.96, 0.28);
+    assert!(works.ahead(at, facing, 100.).is_empty());
+    let street = works.crossing(at, facing);
+    assert_eq!(street[0], Vec2::ZERO);
+    assert!(street.last().unwrap().y > 100.);
+    assert!(street.iter().all(|p| p.x.abs() < 0.01));
+    assert!(works.crossing(Vec2::new(-20., 0.), facing).is_empty());
 }
 
 #[test]

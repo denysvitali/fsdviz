@@ -264,6 +264,20 @@ pub fn presence(gear: u8, kmh: Option<f32>) -> f32 {
 
 /// Seconds the live camera takes to ease into or out of the park view.
 pub const PARK_EASE: f64 = 0.9;
+/// A short crawl following Reverse still belongs to the manoeuvre.
+const CRAWL: f64 = 10.;
+/// Bound the work for a recorder repeating the same timestamp.
+pub(crate) const PARK_SHIFTS: usize = 16;
+
+/// The contour and uncertainty label depend on the current reading, even
+/// if the camera has already lowered and the driver slows down again.
+pub fn correcting(log: &Log, t: f64) -> bool {
+    let gears = &log.gears;
+    let Some(i) = gears.index_at(t) else { return false };
+    if i == 0 || *gears.value(i) != ape::DRIVE || *gears.value(i - 1) != ape::REVERSE { return false; }
+    let elapsed = t - gears.time(i);
+    elapsed < PARK_EASE || (elapsed < CRAWL + PARK_EASE && log.speed.sample(t).is_some_and(|v| v.abs() < 14.))
+}
 
 /// Live Follow camera blend. Forward corrections pan across the car
 /// without dropping back down to the driving camera between shifts.
@@ -273,29 +287,58 @@ pub struct ParkView {
     pub forward: f32,
 }
 
-pub fn park_view(gears: &Stream<u8>, t: f64, kmh: Option<f32>) -> ParkView {
-    let Some(i) = gears.index_at(t) else { return ParkView::default() };
-    let ease = |dt: f64| {
-        let x = (dt / PARK_EASE).clamp(0., 1.) as f32;
-        x * x * (3. - 2. * x)
-    };
-    let elapsed = t - gears.time(i);
-    let blend = ease(elapsed);
-    let reverse = |j| *gears.value(j) == ape::REVERSE;
-    // A short crawl after Reverse, never an ordinary stop in traffic.
-    let correction = |j: usize, age: f64| {
-        if j == 0 || !reverse(j - 1) || *gears.value(j) != ape::DRIVE { return 0.; }
-        let slow = kmh.map_or(0., |v| ((14. - v.abs()) / (14. - FADE_KMH[0])).clamp(0., 1.));
-        slow * (1. - ease(age - 10.))
-    };
-    if reverse(i) {
-        let carry = if i > 0 { correction(i - 1, t - gears.time(i - 1)) } else { 0. };
-        ParkView { lift: blend + (1. - blend) * carry, forward: (1. - blend) * carry }
-    } else if i > 0 && reverse(i - 1) {
-        ParkView { lift: 1. - blend * (1. - correction(i, elapsed)), forward: blend }
-    } else {
-        ParkView::default()
+/// Lower the high view once on sustained departure. Deriving the start
+/// from speed history keeps packet steps out of the pitch, even on seeks.
+fn correction(speed: &Stream<f32>, shift: f64, until: f64) -> f32 {
+    const LOWER: f64 = 2.25;
+    const SUSTAIN: f64 = 0.15;
+    if until - shift >= CRAWL + LOWER { return 0.; }
+    let Some(first) = speed.index_at(shift).filter(|&i| shift - speed.time(i) < 0.5) else { return 0. };
+    let mut leave = shift + CRAWL;
+    let mut moving = None;
+    let mut previous = shift;
+    // Normally 50–60 reports/s. Bound work even for repeated timestamps.
+    for i in first..speed.len().min(first + 1024) {
+        let at = speed.time(i);
+        if at > until || at > leave { break; }
+        if at - previous > SUSTAIN { moving = None; }
+        previous = at;
+        if *speed.value(i) > FADE_KMH[0] {
+            if at - *moving.get_or_insert(at.max(shift)) >= SUSTAIN {
+                leave = at;
+                break;
+            }
+        } else {
+            moving = None;
+        }
     }
+    1. - super::terrain::smoothstep(until - leave, 0., LOWER) as f32
+}
+
+pub fn park_view(log: &Log, t: f64) -> ParkView {
+    let gears = &log.gears;
+    let Some(i) = gears.index_at(t) else { return ParkView::default() };
+    let mut view = ParkView::default();
+    // Integrate the gear changes over the easing interval. A second
+    // change can interrupt a pan without resetting the first one.
+    let mut used = 0.;
+    for j in (0..=i).rev().take(PARK_SHIFTS) {
+        let shift = gears.time(j);
+        let weight = super::terrain::smoothstep(t - shift, 0., PARK_EASE) as f32;
+        let share = weight - used;
+        match *gears.value(j) {
+            ape::REVERSE => view.lift += share,
+            ape::DRIVE if j > 0 && *gears.value(j - 1) == ape::REVERSE => {
+                let until = if j == i { t } else { gears.time(j + 1) };
+                view.lift += share * correction(&log.speed, shift, until);
+                view.forward += share;
+            }
+            _ => {}
+        }
+        if weight == 1. { break; }
+        used = weight;
+    }
+    view
 }
 
 /// The bicycle-model arc the rear axle follows. Matches the wheel rig
@@ -485,11 +528,11 @@ mod tests {
 
     #[test]
     fn the_park_view_eases_in_and_out_of_reverse_at_any_seek() {
-        let mut gears = Stream::default();
-        gears.change(0.0, ape::DRIVE);
-        gears.change(10.0, ape::REVERSE);
-        gears.change(20.0, ape::DRIVE);
-        let at = |t| park_view(&gears, t, None).lift;
+        let mut log = Log::default();
+        log.gears.change(0.0, ape::DRIVE);
+        log.gears.change(10.0, ape::REVERSE);
+        log.gears.change(20.0, ape::DRIVE);
+        let at = |t| park_view(&log, t).lift;
         assert_eq!([at(-1.0), at(5.0), at(10.0), at(15.0), at(20.0), at(25.0)], [0.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
         assert!((at(10.0 + PARK_EASE / 2.0) - 0.5).abs() < 1e-6);
         assert!(at(20.2) > at(20.4) && at(20.4) > 0.0);
@@ -497,11 +540,12 @@ mod tests {
 
     #[test]
     fn slow_shunts_pan_without_lowering_the_camera() {
-        let mut gears = Stream::default();
+        let mut log = Log::default();
         for (t, g) in [(0., ape::DRIVE), (5., ape::REVERSE), (10., ape::DRIVE), (15., ape::REVERSE), (20., ape::DRIVE)] {
-            gears.change(t, g);
+            log.gears.change(t, g);
         }
-        let at = |t| park_view(&gears, t, Some(2.));
+        for i in 0..330 { log.speed.push(f64::from(i) * 0.1, 2.); }
+        let at = |t| park_view(&log, t);
         assert_eq!(at(2.), ParkView::default());
         for t in [10., 10.45, 12., 15., 15.45, 16., 26.] {
             assert_eq!(at(t).lift, 1.);
@@ -509,8 +553,48 @@ mod tests {
         assert!(at(10.45).forward > 0.4 && at(10.45).forward < 0.6);
         assert_eq!(at(12.).forward, 1.);
         assert_eq!(at(16.).forward, 0.);
-        assert_eq!(at(31.).lift, 0.);
-        assert_eq!(park_view(&gears, 24., Some(15.)).lift, 0.);
+        assert!(at(31.).lift > 0. && at(31.).lift < 1.);
+        assert_eq!(at(33.).lift, 0.);
+    }
+
+    #[test]
+    fn shifts_can_interrupt_a_pan_without_a_jump() {
+        let mut log = Log::default();
+        for (t, g) in [(0., ape::REVERSE), (2., ape::DRIVE), (2.1, ape::REVERSE), (2.2, ape::DRIVE), (2.4, ape::REVERSE)] {
+            log.gears.change(t, g);
+        }
+        for i in 0..40 { log.speed.push(f64::from(i) * 0.1, 2.); }
+        let mut prior = 0.;
+        for frame in 0..120 {
+            let view = park_view(&log, 2. + f64::from(frame) / 60.);
+            assert!((view.lift - 1.).abs() < 1e-6);
+            assert!((view.forward - prior).abs() < 0.03);
+            prior = view.forward;
+        }
+        assert_eq!(prior, 0.);
+    }
+
+    #[test]
+    fn a_departure_is_one_glide_even_if_speed_oscillates_or_drops() {
+        let mut log = Log::default();
+        log.gears.change(0., ape::REVERSE);
+        log.gears.change(2., ape::DRIVE);
+        for i in 0..=100 {
+            let speed = if i == 25 || (40..=50).contains(&i) { 12. } else { 7. };
+            log.speed.push(f64::from(i) / 10., speed);
+        }
+        let lift = |t| park_view(&log, t).lift;
+        assert_eq!(lift(4.1), 1.);
+        assert_eq!(lift(7.), 0.);
+        assert!(correcting(&log, 7.));
+        assert!(!correcting(&log, 14.));
+        let mut prev = 1.;
+        for frame in 0..=480 {
+            let now = lift(3. + f64::from(frame) / 60.);
+            assert!((0. ..0.012).contains(&(prev - now)));
+            prev = now;
+        }
+        assert_eq!(lift(4.1), 1.);
     }
 
     #[test]

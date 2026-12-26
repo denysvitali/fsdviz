@@ -5,11 +5,13 @@
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub mod onward;
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+mod transitions;
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 pub(crate) mod verge;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod worker;
 
-use crate::analysis::barriers::{BoxPart, EdgePoint, Run};
+use crate::analysis::barriers::{BoxPart, EdgePoint};
 use crate::analysis::barriers::outline::{Face, Lip, CEILING, FACE, RAIL};
 use crate::analysis::pose::{PoseSample, Relative};
 use glam::{EulerRot, Mat4, Vec2, Vec3};
@@ -41,57 +43,6 @@ fn packet<P: crate::analysis::route::Pose>(
     let from = route_index(poses, stamp);
     if age >= 1.5 || from.is_none() && age >= 0.1 || from.is_some() && crosses_pose_gap(poses, from, route_index(poses, now)) { return None; }
     Some((i, packet_frame(&relative(pose_at(poses, stamp).as_ref(), pose))))
-}
-
-/// A remembered wall taking over from the one shown before: where that was,
-/// or the same place at the foot of a new one. A rail grows lengthways, out of
-/// the end it had.
-#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
-struct Rising {
-    face: Face,
-    from: Vec<EdgePoint>,
-    to: Vec<EdgePoint>,
-}
-
-/// Joins the walls of two states of the roadside, both in the frame of the
-/// new one. They differ by centimetres where both know a wall.
-#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
-fn rising(old: &[Run], new: &[Run]) -> Vec<Rising> {
-    const SAME: f64 = 0.8;
-    let nearest = |runs: &[Run], p: &EdgePoint| {
-        let mut best = (SAME * SAME, None);
-        for w in runs.iter().flat_map(|r| r.line.windows(2)) {
-            let (a, b) = (&w[0], &w[1]);
-            // Nearly all are out of reach.
-            let apart = |p: f64, a: f64, b: f64| a - p > SAME && b - p > SAME || p - a > SAME && p - b > SAME;
-            if apart(p.x, a.x, b.x) || apart(p.z, a.z, b.z) { continue; }
-            let (x, z) = (b.x - a.x, b.z - a.z);
-            let t = (((p.x - a.x) * x + (p.z - a.z) * z) / (x * x + z * z).max(1e-9)).clamp(0., 1.);
-            let q = EdgePoint { x: a.x + t * x, z: a.z + t * z, h: a.h + t * (b.h - a.h) };
-            let d = (p.x - q.x).powi(2) + (p.z - q.z).powi(2);
-            if d < best.0 { best = (d, Some(q)); }
-        }
-        best.1
-    };
-    let foot = |p: &EdgePoint| EdgePoint { h: 0., ..*p };
-    let mut out: Vec<_> = new.iter().map(|run| {
-        let mut from: Vec<_> = run.line.iter().map(|p| nearest(old, p)).collect();
-        if run.face == Face::Rail {
-            for i in 1..from.len() { from[i] = from[i].or(from[i - 1]); }
-            for i in (1..from.len()).rev() { from[i - 1] = from[i - 1].or(from[i]); }
-        }
-        // Half a wall under a bridge carries nothing: it is there at once.
-        let whole = |p: &EdgePoint| p.h > f64::from(SPANS);
-        Rising { face: run.face, from: from.into_iter().zip(&run.line).map(|(q, p)| if whole(p) { *p } else { q.unwrap_or(foot(p)) }).collect(), to: run.line.clone() }
-    }).collect();
-    for run in old {
-        let line: Vec<_> = run.line.iter().map(|p| (nearest(new, p).is_none(), *p)).collect();
-        for gone in line.chunk_by(|a, b| a.0 && b.0).filter(|c| c.len() > 1) {
-            let from: Vec<_> = gone.iter().map(|p| p.1).collect();
-            out.push(Rising { face: run.face, to: from.iter().map(foot).collect(), from });
-        }
-    }
-    out
 }
 
 /// A stretch of a bridge above our road, or of the one it lies on: its
@@ -417,37 +368,101 @@ impl Mapped {
     }
 }
 
-/// The masonry of a face this high. In photos of tall ones in towns the
-/// commonest was a low wall with a railing, a fence or a hedge on top, then
-/// a wall all the way up. The returns can't tell. A lower one is just a wall.
-fn footing(h: f64) -> f64 {
-    let low = 0.7;
-    h + (low - h) * crate::analysis::terrain::smoothstep(h, 0.9, 1.3)
+/// A few high returns are consistent with open fencing over a plinth.
+/// Where most of the face reaches the sensor ceiling, close it up to
+/// the measured height. Only mapped walls can retain higher ground.
+fn footing(h: f64, tall: f64) -> f64 {
+    let toe = h.min(0.32) + (h - 0.32).clamp(0., 1.) * 0.18;
+    toe + (h - toe) * crate::analysis::terrain::smoothstep(tall, 0.52, 0.72)
 }
 
-/// Keeps a run out of the recording car. `run` lies in its scene, (x, z)
-/// from the rear axle with -z ahead. A face that touches the body stands just
-/// off it. One farther in is out of place, and is left out there.
+/// Centre and half extents including half a wall and a little air.
+fn body(axle: Vec2, facing: Vec2) -> (Vec2, Vec2) {
+    let [half, rear, front] = crate::analysis::barriers::memory::BODY;
+    (axle + facing * (0.5 * (front - rear)), Vec2::new(half, 0.5 * (rear + front)) + 0.2)
+}
+
+/// Test each panel against the car on both body axes and the panel
+/// normal. Only touching panels contribute. A far bend can project
+/// through the bumper on an extension of a nearby wall, especially
+/// when that wall ends at a fading post.
+fn stand_off(points: impl Iterator<Item = Vec2>, facing: Vec2, size: Vec2) -> Option<Vec2> {
+    let across = facing.perp();
+    let mut line = points.map(|p| Vec2::new(p.dot(across), p.dot(facing)));
+    let mut a = line.next()?;
+    let (mut low, mut high) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    let (mut normal, mut depth) = (Vec2::ZERO, 0.);
+    for b in line {
+        let (lo, hi, edge) = (a.min(b), a.max(b), b - a);
+        a = b;
+        if !lo.cmplt(size).all() || !hi.cmpgt(-size).all() { continue; }
+        let Some(n) = edge.perp().try_normalize() else { continue };
+        let signed = n.dot(b);
+        let push = n.abs().dot(size) - signed.abs();
+        if push <= 0. { continue; }
+        low = low.min(lo);
+        high = high.max(hi);
+        if push > depth { normal = n * signed.signum(); depth = push; }
+    }
+    if depth == 0. { return None; }
+    // Move the section together. An end grazing the side or front
+    // may need less room on a body axis than on the wall normal.
+    let overlap = (size - low).min(size + high);
+    if overlap.x < depth {
+        normal = Vec2::X * (low.x + high.x).signum();
+        depth = overlap.x;
+    }
+    if overlap.y < depth {
+        normal = Vec2::Y * (low.y + high.y).signum();
+        depth = overlap.y;
+    }
+    // A deep crossing is misplaced. Clip it instead of moving it wholesale.
+    let weight = 1. - crate::analysis::terrain::smoothstep(f64::from(depth), 0.8, 1.2) as f32;
+    Some((across * normal.x + facing * normal.y) * (depth * weight))
+}
+
+/// Hold a straight line around the car, meeting the measured line again
+/// by ten metres.
+fn offset(point: Vec2, shift: Vec2) -> Vec2 {
+    shift * (1. - crate::analysis::terrain::smoothstep(f64::from(point.length_squared()), 16., 100.) as f32)
+}
+
+/// Do this at the scan pose, before the wall, the ground and the planting
+/// take their positions from the same edge.
+fn clear_bumpers(line: &mut [Lip], axle: Vec2, facing: Vec2) {
+    let (middle, size) = body(axle, facing);
+    for run in line.chunk_by_mut(|a, b| a.height > 0.25 && b.height > 0.25).filter(|r| r.len() > 1) {
+        let Some(shift) = stand_off(run.iter().map(|p| p.at - middle), facing, size) else { continue };
+        for p in run { p.at += offset(p.at - middle, shift); }
+    }
+}
+
+/// The car moves between scans. Keep the remaining error off its body
+/// at the display pose and cut away anything much farther inside it.
 #[cfg_attr(not(any(target_arch = "wasm32", feature = "native")), allow(dead_code))]
 fn off_car(run: Vec<EdgePoint>, scene: impl Fn(&EdgePoint) -> Vec2, back: impl Fn(Vec2) -> Vec2) -> Vec<Vec<EdgePoint>> {
-    /// Half a wall and a little air, and how far one can be off, metres.
-    const AIR: f32 = 0.2;
     const OFF: f32 = 0.5;
-    let [half, rear, front] = crate::analysis::barriers::memory::BODY;
-    let (middle, size) = (Vec2::new(0., 0.5 * (rear - front)), Vec2::new(half, 0.5 * (rear + front)) + AIR);
+    if run.len() < 2 { return vec![]; }
+    let (middle, size) = body(Vec2::ZERO, Vec2::NEG_Y);
+    let points = run.iter().map(|p| scene(p) - middle);
+    let Some(shift) = stand_off(points, Vec2::NEG_Y, size) else { return vec![run] };
     let placed: Vec<_> = run.into_iter().map(|p| {
-        let d = scene(&p) - middle;
+        let point = scene(&p) - middle;
+        let mut d = point + offset(point, shift);
         let out = size - d.abs();
-        if out.min_element() <= 0. { return Some(p); }
-        if out.min_element() > OFF { return None; }
-        let d = if out.x < out.y { Vec2::new(size.x.copysign(d.x), d.y) } else { Vec2::new(d.x, size.y.copysign(d.y)) };
+        if out.min_element() > 0. {
+            if out.min_element() > OFF { return None; }
+            if out.x < out.y { d.x = size.x.copysign(d.x); } else { d.y = size.y.copysign(d.y); }
+        } else if d == point { return Some(p); }
         let at = back(d + middle);
         Some(EdgePoint { x: at.x.into(), z: at.y.into(), ..p })
     }).collect();
     placed.split(Option::is_none).filter(|r| r.len() > 1).map(|r| r.iter().flatten().copied().collect()).collect()
 }
 
-/// Raises a wall to the land right behind it, which it holds back.
+/// Only a known solid wall with a clipped height can hold back higher
+/// ground. Do the top-line fit before applying the bound, or a neighbouring
+/// wall can lift the end of a fence or fill an opening in a single frame.
 fn hold(wall: &mut [EdgePoint], land: impl Fn(&EdgePoint) -> f64) {
     // The terrain tiles have a point every 1.7 m or so. Closer, they blur the
     // step, and further back a bank would count.
@@ -459,18 +474,23 @@ fn hold(wall: &mut [EdgePoint], land: impl Fn(&EdgePoint) -> f64) {
     let land: Vec<_> = (0..=last).map(|i| {
         let (p, a, b) = (wall[i], wall[i.saturating_sub(1)], wall[(i + 1).min(last)]);
         let by = BEHIND / (b.x - a.x).hypot(b.z - a.z).max(1e-6);
-        land(&EdgePoint { x: p.x - (b.z - a.z) * by, z: p.z + (b.x - a.x) * by, h: 0. }).min(MOST)
+        land(&EdgePoint::new(p.x - (b.z - a.z) * by, p.z + (b.x - a.x) * by, 0.)).min(MOST)
     }).collect();
-    for (i, p) in wall.iter_mut().enumerate() {
+    let mut top: Vec<_> = wall.iter().enumerate().map(|(i, p)| {
         let near = &land[i.saturating_sub(2)..=(i + 2).min(last)];
-        p.h = p.h.max(near.iter().sum::<f64>() / near.len() as f64);
-    }
+        p.h.max(near.iter().sum::<f64>() / near.len() as f64)
+    }).collect();
     let mut climb = |i: usize, from: usize| {
         let (a, b) = (wall[from], wall[i]);
-        wall[i].h = b.h.max(a.h - CLIMB * (b.x - a.x).hypot(b.z - a.z));
+        top[i] = top[i].max(top[from] - CLIMB * (b.x - a.x).hypot(b.z - a.z));
     };
     for i in 1..=last { climb(i, i - 1); }
     for i in (0..last).rev() { climb(i, i + 1); }
+    for (p, high) in wall.iter_mut().zip(top) {
+        if p.h > f64::from(CEILING) {
+            p.h += (high - p.h).max(0.) * f64::from(crate::analysis::barriers::outline::retention(p.h as f32));
+        }
+    }
 }
 
 /// A guard rail or a fence in sections with a post in the middle of each. They are cut
@@ -485,7 +505,7 @@ fn sections(run: &[EdgePoint], origin: [f64; 2]) -> Vec<([EdgePoint; 2], f64)> {
     let mut cuts = vec![(run[0], true)];
     for w in run.windows(2) {
         let (a, b) = (at(&w[0]), at(&w[1]));
-        let mix = |t: f64| EdgePoint { x: w[0].x + (w[1].x - w[0].x) * t, z: w[0].z + (w[1].z - w[0].z) * t, h: w[0].h + (w[1].h - w[0].h) * t };
+        let mix = |t: f64| w[0].lerp(w[1], t);
         let (from, to) = (a.min(b).floor() as i64 + 1, a.max(b).ceil() as i64 - 1);
         let mut crossed: Vec<_> = (from..=to).map(|k| (k as f64 - a) / (b - a)).collect();
         if b == b.round() && a != b { crossed.push(1.); }
@@ -585,7 +605,13 @@ mod gpu {
         fn ground(&mut self, streets: Streets, _ahead: bool) {
             // Only a wall ends the ground and has a hedge behind it.
             let mut walls = self.lines.clone();
-            for p in walls.iter_mut().flatten().flatten().filter(|p| !matches!(p.face, Face::Wall | Face::Solid)) { p.height = 0.; }
+            for p in walls.iter_mut().flatten().flatten() {
+                p.height = match p.face {
+                    Face::Solid => p.height,
+                    Face::Wall | Face::Low => footing(p.height.into(), p.tall.into()) as f32,
+                    _ => 0.,
+                };
+            }
             self.banks = verge::banks(walls.iter().flatten());
             let [mut edges, _] = walls;
             let known = &self.of.outline.known;
@@ -692,6 +718,7 @@ mod gpu {
             let road = |p: Vec2| verge::cell(p).is_some_and(|i| of.outline.known[i] < 0);
             let rest = self.built.span(&told.concat(), &of.origin, road);
             told[1].extend(rest);
+            for line in told.iter_mut().flatten() { clear_bumpers(line, of.axle, of.facing); }
             told
         }
     }
@@ -773,12 +800,17 @@ mod gpu {
         carried: Option<(onward::Carry, [f64; 2])>,
         /// The state `faces` lead to.
         shown: Option<(Rc<Roadside>, Told)>,
-        faces: Vec<Rising>,
+        faces: transitions::Timeline,
     }
 
     impl Barriers {
         pub fn reset_history(&mut self) {
             self.rails = None;
+            self.next = None;
+            self.sides = Default::default();
+            self.carried = None;
+            self.shown = None;
+            self.faces = Default::default();
         }
 
         pub fn update(&mut self, r: &mut Renderer, f: &Frame, section: Option<&Section>) {
@@ -787,6 +819,7 @@ mod gpu {
             let mapped = cfg!(target_arch = "wasm32") && r.recorded.is_some();
             let shown = f.layers.has(if live { Toggle::Contours } else { Toggle::Barriers }) && !f.layers.raw_raster();
             r.rails.clear();
+            r.plan_check.clear();
             r.roadside.clear();
             r.planting.clear();
             r.kerbs = [None, None];
@@ -825,7 +858,8 @@ mod gpu {
                 && r.scenery_detail() != SceneryDetail::Off && !f.log.route.is_empty();
             let mut memory = f.roadside.borrow_mut();
             memory.follow(f.log, time);
-            let (old, new, u) = match memory.at(time, time - known(f.time - EASE)) {
+            let passed = if live && f.seekable { memory.replay_ease(f.log, time) } else { time - known(f.time - EASE) };
+            let (old, new, u) = match memory.at(time, passed) {
                 // Not yet on its way in: there is time to lay it out next frame.
                 [Some((old, _)), Some((_, 0.))] => (None, old, 1.),
                 [old, Some((new, u))] => (old, new, u),
@@ -908,26 +942,22 @@ mod gpu {
                     if let Some(scan) = memory.due(f.log, time).filter(|_| r.turn.may(Job::Roadside)) { memory.prepare(f.log, scan); }
                 }
             }
-            if !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {
+            let mut tick = self.faces.step(pose, f.time, f.seekable);
+            if tick.is_none() || !self.shown.as_ref().is_some_and(|(of, k)| Rc::ptr_eq(of, &new) && *k == key) {
                 let runs = |of: &Rc<Roadside>| {
                     let side = self.sides[slot(&self.sides, of).unwrap()].as_ref().unwrap();
                     faces(side.lines.iter().flatten(), key.low)
                 };
-                let before = old.as_ref().map_or(vec![], |(old, _)| {
-                    let step = packet_frame(&relative(Some(&old.origin), Some(&new.origin)));
-                    let mut before = runs(old);
-                    for p in before.iter_mut().flat_map(|r| &mut r.line) {
-                        let q = step.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
-                        (p.x, p.z) = (q.x.into(), q.z.into());
-                    }
-                    before
-                });
-                self.faces = rising(&before, &runs(&new));
+                let resume = self.shown.as_ref().filter(|_| tick.is_some()).map(|(was, _)| was.origin);
+                let before = || old.as_ref().map(|(old, _)| (old.origin, runs(old)));
+                self.faces.change(resume, before, new.origin, runs(&new));
+                // A seek or a paused map refresh has no advancing playhead.
+                if resume.is_none() || !f.playing { tick = None; }
                 let side = self.sides[slot(&self.sides, &new).unwrap()].as_ref().unwrap();
                 r.built.carrying = side.lines.iter().flatten().flat_map(|line| (0..line.len()).filter(|&i| carries(&line[i])).map(|i| heading(line, i, &new.origin).0)).collect();
                 self.shown = Some((new.clone(), key));
             }
-            let u = f64::from(u);
+            self.faces.advance(tick, u, f.seekable);
             let frame = place(&new.origin);
             let scene = |p: &EdgePoint| {
                 let q = frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32));
@@ -941,46 +971,55 @@ mod gpu {
                     f64::from(r.hillside.land([p.x, p.y]) * strength)
                 });
             };
-            let posts = |out: &mut Strips, kind: Fence, run: &[EdgePoint]| for ([a, b], along) in sections(run, [new.origin.east, -new.origin.north]) {
-                out.measured(kind, [scene(&a), scene(&b)], 0.5 * (a.h + b.h) as f32, along as f32);
+            let posts = |out: &mut Strips, kind: Fence, run: &[EdgePoint], shown: f32| for ([a, b], along) in sections(run, [new.origin.east, -new.origin.north]) {
+                out.measured(kind, [scene(&a), scene(&b)], 0.5 * (a.h + b.h) as f32, along as f32, shown);
             };
             let home = frame.inverse();
             let back = |p: Vec2| home.transform_point3(Vec3::new(p.x, 0., p.y)).xz();
-            let mut walls = vec![];
-            for (w, mut now) in self.faces.iter().flat_map(|w| {
-                let now: Vec<_> = w.from.iter().zip(&w.to).map(|(a, b)| {
-                    EdgePoint { x: a.x + (b.x - a.x) * u, z: a.z + (b.z - a.z) * u, h: a.h + (b.h - a.h) * u }
-                }).collect();
-                off_car(now, scene, back).into_iter().map(move |now| (w, now))
+            let mut groups: Vec<(f32, Vec<Vec<EdgePoint>>)> = vec![];
+            for (face, mut now, shown) in self.faces.visible().flat_map(|(face, line, shown)| {
+                off_car(line, scene, back).into_iter().map(move |now| (face, now, shown))
             }) {
-                r.rails.extend(now.iter().map(scene));
-                match w.face {
+                if !matches!(face, Face::Planting | Face::Edge) { r.rails.extend(now.iter().map(scene)); }
+                let mut walls = |now| {
+                    match groups.iter_mut().find(|g| g.0 == shown) {
+                        Some(g) => g.1.push(now),
+                        None => groups.push((shown, vec![now])),
+                    }
+                };
+                match face {
                     Face::Solid => {
                         hold(&mut now);
-                        walls.push(now);
+                        walls(now);
                     }
                     Face::Wall | Face::Low => {
-                        let mut wall: Vec<_> = now.iter().map(|p| EdgePoint { h: footing(p.h), ..*p }).collect();
-                        hold(&mut wall);
+                        let wall: Vec<_> = now.iter().map(|p| EdgePoint { h: footing(p.h, p.tall), ..*p }).collect();
                         let tops: Vec<_> = now.iter().zip(&wall).map(|(p, foot)| (p.h > foot.h + 0.2, *p)).collect();
                         for run in tops.chunk_by(|a, b| a.0 && b.0).filter(|r| r.len() > 1) {
-                            posts(&mut r.roadside, Fence::Fence, &run.iter().map(|p| p.1).collect::<Vec<_>>());
+                            posts(&mut r.roadside, Fence::Fence, &run.iter().map(|p| p.1).collect::<Vec<_>>(), shown);
                         }
-                        walls.push(wall);
+                        walls(wall);
                     }
-                    Face::Fence => posts(&mut r.roadside, Fence::Fence, &now),
+                    Face::Fence => posts(&mut r.roadside, Fence::Fence, &now, shown),
                     Face::Edge => {}
-                    Face::Rail => posts(&mut r.roadside, Fence::GuardRail, &now),
+                    Face::Rail => posts(&mut r.roadside, Fence::GuardRail, &now, shown),
                     // Its near half, from the edge inwards. The grove knows
                     // whether it is a hedge or the edge of a wood.
                     Face::Planting => for w in now.windows(2) {
                         let [a, b] = [scene(&w[0]), scene(&w[1])];
                         let inward = (b - a).normalize_or_zero().perp() * verge::SHRUB;
-                        r.planting.push(([a + inward, b + inward], 0.5 * (w[0].h + w[1].h) as f32));
+                        r.planting.push(([a + inward, b + inward], 0.5 * (w[0].h + w[1].h) as f32, shown));
                     },
                 }
             }
-            self.place(&wall_parts(&walls, f.quality == Quality::Fast), frame);
+            let fast = f.quality == Quality::Fast;
+            groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (opacity, walls) in groups {
+                let parts = wall_parts(&walls, fast);
+                let room = crate::analysis::barriers::capacity(fast) - self.instances.len();
+                let check = f.seekable && r.recorded.is_some() && opacity >= 0.5;
+                self.place(&parts[..parts.len().min(room)], frame, opacity, check.then_some(&mut r.plan_check));
+            }
             // Without scans the car drives out of what it remembers.
             pose_at(&f.log.poses, time).is_some_and(|p| (new.origin.east - p.east).hypot(new.origin.north - p.north) < 20.)
         }
@@ -1011,16 +1050,26 @@ mod gpu {
             if mapped {
                 r.rails.extend(parts.iter().filter(|p| p.color == POST).map(|p| (frame * part_matrix(p)).w_axis).map(|p| Vec2::new(p.x, p.z)));
             }
-            self.place(&parts, frame);
+            self.place(&parts, frame, 1., None);
             self.rails = Some((key, parts));
         }
 
-        fn place(&mut self, parts: &[BoxPart], frame: Mat4) {
+        fn place(&mut self, parts: &[BoxPart], frame: Mat4, opacity: f32, mut check: Option<&mut crate::render::layers::ribbon::PlanCheck>) {
             self.instances.extend(parts.iter().map(|p| {
                 let m = part_matrix(p);
-                let mut instance = Instance::new(frame * m).with_tint(p.color);
-                if matches!(p.color, WALL | CAP) { instance.lamps[3] = 255; }
-                if p.color == WALL { instance.lamps[0] = 255; }
+                let model = frame * m;
+                let mut instance = Instance::new(model).with_tint(p.color).faded(opacity);
+                if matches!(p.color, WALL | CAP) {
+                    // The roadside is north-up. Share a direction between
+                    // face and cap even where the top is nearly horizontal.
+                    let along = m.z_axis.truncate().xz().normalize_or_zero();
+                    instance.lamps[1] = (along.x * along.x * 255.).round() as u8;
+                    instance.lamps[3] = 255;
+                }
+                if p.color == WALL {
+                    instance.lamps[0] = 255;
+                    if let Some(check) = &mut check { check.panel(model); }
+                }
                 let top = m.w_axis.y + 0.5 * m.y_axis.y;
                 instance.lamps[2] = (top * 255. / 8.).round() as u8;
                 instance
@@ -1197,15 +1246,25 @@ mod tests {
 
     #[test]
     fn what_stands_on_a_low_wall_starts_where_its_height_does() {
-        for h in 0..90 { assert_eq!(footing(f64::from(h) * 0.01), f64::from(h) * 0.01); }
-        for h in [1.3, 1.5] { assert!((footing(h) - 0.7).abs() < 1e-9); }
-        assert!((0..150).all(|h| (footing(f64::from(h) * 0.01 + 0.01) - footing(f64::from(h) * 0.01)).abs() < 0.03));
+        for h in 0..=150 {
+            let h = f64::from(h) * 0.01;
+            let toe = footing(h, 0.35);
+            assert!((h.min(0.32)..=h.min(0.5)).contains(&toe));
+            assert!((0. ..=0.01001).contains(&(footing(h + 0.01, 0.35) - toe)));
+            assert!((footing(h, 0.8) - h).abs() < 1e-6);
+        }
+        let post = EdgePoint::new(0., 0., 1.5);
+        let wall = EdgePoint { z: 1., tall: 1., ..post };
+        let blend = post.lerp(wall, 0.62);
+        assert!((footing(blend.h, blend.tall) - 1.).abs() < 1e-6);
     }
 
     #[test]
     fn no_face_stands_in_the_car() {
-        let run = |x: f32| (-8..=8).map(|z| EdgePoint { x: x.into(), z: z.into(), h: 1. }).collect::<Vec<_>>();
+        let run = |x: f32| (-8..=8).map(|z| EdgePoint::new(x.into(), z.into(), 1.)).collect::<Vec<_>>();
         let off = |x| off_car(run(x), |p| Vec2::new(p.x as f32, p.z as f32), |p| p);
+        // Exactly at the end of a fade there is no run to place.
+        assert!(off_car(vec![], |_| Vec2::ZERO, |p| p).is_empty());
         assert_eq!(off(2.), [run(2.)]);
         // Beside it, one that is a little off gives way.
         let near = off(1.);
@@ -1217,19 +1276,129 @@ mod tests {
     }
 
     #[test]
-    fn a_wall_is_as_high_as_the_land_it_holds() {
+    fn the_ground_and_wall_clear_the_same_rotated_car_but_a_kerb_stays_put() {
+        let axle = Vec2::new(0.11, -0.09);
+        for angle in [0., 0.7, -2.3] {
+            let facing = Vec2::from_angle(angle);
+            let side = facing.perp();
+            let line = |height| (-2..=4).map(|i| Lip {
+                at: axle + side * 0.9 + facing * i as f32, height, ..Default::default()
+            }).collect::<Vec<_>>();
+            let mut wall = line(1.2);
+            let mut kerb = line(0.15);
+            clear_bumpers(&mut wall, axle, facing);
+            clear_bumpers(&mut kerb, axle, facing);
+            for ((w, k), before) in wall.iter().zip(&kerb).zip(line(1.2)) {
+                assert_eq!(k.at, before.at);
+                assert!((w.at - before.at - side * 0.35).length() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn a_clear_wall_does_not_jump_when_split_at_a_fading_post() {
+        for angle in [0., 0.7, -2.3] {
+            let facing = Vec2::from_angle(angle);
+            let side = facing.perp();
+            let half = Vec2::new(1.25, 2.6);
+            for sign in [-1., 1.] {
+                for length in [1, 3, 12] {
+                    let wall = |x| (0..=length).map(move |i| side * (sign * x) + facing * (1.3 + i as f32));
+                    assert_eq!(stand_off(wall(1.6), facing, half), None);
+                    let move_out = stand_off(wall(1.2), facing, half).unwrap();
+                    assert!((move_out - side * (sign * 0.05)).length() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn splitting_a_diagonal_at_the_bumper_cannot_push_one_panel_sideways() {
+        let half = Vec2::new(1.25, 2.6);
+        let facing = Vec2::Y;
+        for side in [-1., 1.] {
+            let n = Vec2::new(side * 0.92, 0.39).normalize();
+            let along = Vec2::new(-side * n.y, n.x.abs());
+            let corner = Vec2::new(side * half.x, half.y);
+            for start in [-4., -1.5, -0.4] {
+                let line = |gap| [start, 0., 1., 5.].into_iter().map(move |s| corner + along * s + n * gap);
+                assert_eq!(stand_off(line(0.04), facing, half).unwrap_or_default(), Vec2::ZERO);
+                let shift = stand_off(line(-0.06), facing, half).unwrap();
+                assert!((shift - 0.06 * n).length() < 1e-5, "{shift:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_distant_bend_does_not_move_a_partial_wall_at_the_bumper() {
+        let size = Vec2::new(1.25, 2.6);
+        for side in [-1., 1.] {
+            let corner = Vec2::new(side * size.x, size.y);
+            let n = Vec2::new(side * 0.94, 0.34).normalize();
+            let along = Vec2::new(-side * n.y, n.x.abs());
+            // A fade splits the run just short of the closest point to
+            // the centre of the car. The road bends farther up the street.
+            for gap in [-0.03, 0.04] {
+                let at = |s| corner + n * gap + along * s;
+                let line = [at(-0.5), at(0.5), at(2.), at(11.) - n];
+                let expect = n * (-gap).max(0.);
+                let mut reverse = line;
+                reverse.reverse();
+                for points in [line, reverse] {
+                    for angle in [0., 1.4] {
+                        let turn = Vec2::from_angle(angle);
+                        let shift = stand_off(points.iter().map(|p| turn.rotate(*p)), turn.rotate(Vec2::Y), size);
+                        assert!((shift.unwrap_or_default() - turn.rotate(expect)).length() < 1e-5, "{shift:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wall_grazing_a_bumper_stays_straight_between_the_posts() {
+        let point = |p: &EdgePoint| Vec2::new(p.x as f32, p.z as f32);
+        let middle = Vec2::new(0., -1.4);
+        // A slant across the front corner, with the closest approach
+        // falling at a different spot between two posts at each step.
+        for i in 0..=30 {
+            let normal = Vec2::from_angle(-0.75 - i as f32 * 0.02);
+            let along = normal.perp();
+            let support = normal.abs().dot(Vec2::new(1.25, 2.6));
+            let line = (-14..=14).map(|k| {
+                let q = middle + normal * (support - 0.68) + along * (k as f32 + i as f32 / 30.);
+                EdgePoint::new(q.x.into(), q.y.into(), 1.5)
+            }).collect::<Vec<_>>();
+            let drawn = off_car(line.clone(), point, |p| p);
+            assert_eq!(drawn.len(), 1);
+            assert_eq!(drawn[0].len(), line.len());
+            for (p, before) in drawn[0].iter().zip(&line) {
+                let distance = point(before).distance(middle);
+                if distance <= 4. { assert!(((point(p) - middle).dot(normal) - support).abs() < 1e-5); }
+                if distance >= 10. { assert_eq!(p, before); }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_clipped_solid_wall_takes_its_height_from_the_land() {
         // Going south with the land in the west. It rises to 3 m at once.
-        let mut wall: Vec<_> = (0..20).map(|z| EdgePoint { x: 5., z: z.into(), h: 0.9 }).collect();
+        let mut wall: Vec<_> = (0..20).map(|z| EdgePoint::new(5., z.into(), 2.0)).collect();
         hold(&mut wall, |p| if p.x > 4. { 9. } else if p.z < 10. { 0. } else { 3. });
-        assert!(wall[0].h == 0.9 && wall[12..].iter().all(|p| (p.h - 3.).abs() < 1e-9));
+        assert!(wall[0].h == 2.0 && wall[12..].iter().all(|p| (p.h - 3.).abs() < 1e-9));
         assert!(wall.windows(2).all(|w| (0. ..0.351).contains(&(w[1].h - w[0].h))), "{wall:?}");
+        // Adjacent to the same high land, an opening, an incoming
+        // transition and a measured fence keep their actual profiles.
+        for (p, h) in wall.iter_mut().zip([0., 0.02, 0.9, 1.5]) { p.h = h; }
+        hold(&mut wall, |_| 4.);
+        assert_eq!(wall[..4].iter().map(|p| p.h).collect::<Vec<_>>(), [0., 0.02, 0.9, 1.5]);
     }
 
     #[test]
     fn the_posts_of_a_rail_stand_still_while_it_grows() {
         let run = |from: f64, to: f64| {
             let n = (to - from).ceil() as usize;
-            (0..=n).map(|i| from + (to - from) * i as f64 / n as f64).map(|s| EdgePoint { x: 0.8 * s, z: -0.6 * s, h: 0.8 }).collect::<Vec<_>>()
+            (0..=n).map(|i| from + (to - from) * i as f64 / n as f64).map(|s| EdgePoint::new(0.8 * s, -0.6 * s, 0.8)).collect::<Vec<_>>()
         };
         // Every post is a metre into its section, as the shader draws them.
         let posts = |from: f64, to: f64, origin: [f64; 2]| sections(&run(from, to), origin).into_iter().filter_map(|([a, b], along)| {
@@ -1245,23 +1414,5 @@ mod tests {
         }
         let covered: f64 = sections(&run(0., 40.), [0.3, 0.]).iter().map(|([a, b], _)| (b.x - a.x).hypot(b.z - a.z)).sum();
         assert!((covered - 40.).abs() < 1e-6);
-    }
-
-    #[test]
-    fn a_wall_moves_grows_and_sinks_without_a_second_face() {
-        let wall = |from: i32, to: i32, x: f64| Run { face: Face::Wall, line: (from..to).map(|z| EdgePoint { x, z: z.into(), h: 1.4 }).collect() };
-        let [both, gone] = &rising(&[wall(0, 20, 3.)], &[wall(-6, 11, 3.05)])[..] else { panic!() };
-        // Known: slides over. Newly seen: rises out of the ground in place.
-        assert!(both.from[6..].iter().all(|p| (p.x, p.h) == (3., 1.4)) && both.to.iter().all(|p| p.x == 3.05));
-        assert!(both.from[..5].iter().all(|p| (p.x, p.h) == (3.05, 0.)));
-        assert!(gone.from.iter().all(|p| p.z > 10. && p.h == 1.4) && gone.to.iter().all(|p| p.h == 0.));
-        // A rail grows out of its end at full height.
-        let rail = |to: i32| Run { face: Face::Rail, line: wall(0, to, 3.).line };
-        assert!(rising(&[rail(11)], &[rail(20)])[0].from[10..].iter().all(|p| (p.z, p.h) == (10., 1.4)));
-        // What carries a bridge stands all the way up from the start.
-        let high = Run { face: Face::Solid, line: wall(0, 9, 3.).line.iter().map(|p| EdgePoint { h: 5.5, ..*p }).collect() };
-        assert!(rising(&[wall(0, 4, 3.)], &[high])[0].from.iter().all(|p| p.h == 5.5));
-        // One further off is another wall.
-        assert_eq!(rising(&[wall(0, 9, 3.)], &[wall(0, 9, 4.)]).len(), 2);
     }
 }

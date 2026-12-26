@@ -35,7 +35,7 @@ use std::rc::Rc;
 
 /// `Flat` in paint.wgsl.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct FlatUniform {
     pub place: [f32; 4],
     pub paint: [f32; 4],

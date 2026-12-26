@@ -2,7 +2,7 @@
 //! uniform and a texel per part that says where it stands (buildings_fit.rs),
 //! per chunk a vertex and index buffer. Shader: shaders/buildings.wgsl.
 use super::bridges_gpu::Bridges;
-use super::buildings_fit::{MOST, STANDING};
+use super::buildings_fit::{Opening, MOST, OPENINGS, STANDING};
 use super::buildings_mesh::{map::SPILL, ChunkMesh, Vertex};
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::orthophoto::{self, Orthophoto};
@@ -24,6 +24,7 @@ const ROW: u32 = 256;
 struct TileUniform {
     model: [[f32; 4]; 4],
     params: [f32; 4],
+    bays: [[[f32; 4]; 3]; OPENINGS],
 }
 
 struct Chunk {
@@ -385,7 +386,7 @@ impl BuildingsPainter {
         bytes.extend_from_slice(feet.as_flattened());
         bytes.resize((2 * 4 * ROW * rows) as usize, 0);
         let texture = self.kit.field_texture(ROW, 2 * rows, wgpu::TextureFormat::Rgba8Unorm, Some(&bytes));
-        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4] });
+        let uniform = self.kit.uniform("buildings tile", &TileUniform { model: glam::Mat4::IDENTITY.to_cols_array_2d(), params: [0.0; 4], bays: Default::default() });
         let group = self.group(&uniform, &texture);
         self.tiles.push(Tile { id, model: Mat4::IDENTITY, fade: 0., shifted: false, fading: vec![], rise: [0.; 2], car: Vec3::ZERO, uniform, parts: texture, group, chunks: Vec::new() });
     }
@@ -407,11 +408,21 @@ impl BuildingsPainter {
     }
 
     /// `car`: metres from the rear axle back to the middle of the car.
-    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, car: f32) {
+    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, car: f32, openings: &[Opening]) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
             (t.model, t.fade, t.car) = (model, fade, Vec3::new(0., 0.9, car));
-            let u = TileUniform { model: model.to_cols_array_2d(), params: [fade, if windows { 1.0 } else { 0.0 }, car, 0.0] };
+            let mut u = TileUniform {
+                model: model.to_cols_array_2d(), params: [fade, f32::from(windows), car, openings.len() as f32],
+                bays: Default::default(),
+            };
+            for (bay, o) in u.bays.iter_mut().zip(openings) {
+                *bay = [
+                    [o.centre.x, o.centre.y, o.ground, o.part as f32],
+                    [o.along.x, o.along.y, o.weight, f32::from(o.canopy)],
+                    o.size.extend(0.).to_array(),
+                ];
+            }
             queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
         }
     }

@@ -203,6 +203,7 @@ impl StreetLamps {
         let laid = r.pavement.as_ref().and_then(Pavement::laid);
         let (lamps, mapped) = plan(&tiles, &route, crate::analysis::road_paint::left_hand(anchor), |p| {
             let s = map.transform_point3(p.extend(0.));
+            if r.street_map.wet(rows, [s.x, s.z]) { return Some(0.); }
             let seen = laid.and_then(|l| if l.beside([s.x, s.z], ON_FOOT) { Some(0.) } else { l.beyond([s.x, s.z]) });
             r.street_map.beyond_kerb(rows, [s.x, s.z]).into_iter().chain(seen).min_by(f32::total_cmp)
         });

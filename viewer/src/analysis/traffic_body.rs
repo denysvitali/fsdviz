@@ -86,6 +86,24 @@ pub fn shape(t: &Track) -> Shape {
     }
 }
 
+/// Estimated longitudinal gap, in metres. A packet's closest-in-path
+/// index can point to a car parked across a driveway or in the next lane.
+/// Only the part of a forward-facing rear bumper directly ahead of our
+/// nose can describe headway. Leave the reported index and alerts intact.
+pub fn following_gap(t: &Track) -> Option<f64> {
+    if matches!(shape(t), Shape::Block | Shape::Pedestrian | Shape::Animal) { return None; }
+    let [half, _, nose] = super::barriers::memory::BODY;
+    let (s, c) = t.yaw.sin_cos();
+    if c < std::f32::consts::FRAC_1_SQRT_2 || t.length <= 0. || t.width <= 0. { return None; }
+    // Yaw is clockwise. Clip the other car's rear edge against our sides
+    // before taking its nearest corner.
+    let rear = t.y + 0.5 * t.length * s;
+    let a = (-0.5 * t.width).max((-half - rear) / c);
+    let b = (0.5 * t.width).min((half - rear) / c);
+    let gap = t.x - 0.5 * t.length * c + (a * s).min(b * s) - nose;
+    (a < b && gap > 0.).then_some(f64::from(gap))
+}
+
 /// A reconstructed body has no live wheel or lamp state of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -303,6 +321,26 @@ mod tests {
     /// `at` = x, y, yaw; `size` = width, height, length.
     fn boxed(id: u16, kind: u8, at: [f32; 3], size: [f32; 3]) -> Track {
         Track { width: size[0], height: size[1], length: size[2], ..test_track(id, kind, at[0], at[1], at[2]) }
+    }
+
+    #[test]
+    fn headway_requires_a_rear_bumper_ahead_of_us() {
+        let lead = boxed(1, 1, [16., 0., 0.], [2., 1.6, 4.4]);
+        assert_eq!(following_gap(&lead), Some(10.));
+        for other in [
+            Track { y: 3., ..lead },
+            Track { x: 2., ..lead },
+            Track { yaw: std::f32::consts::PI, ..lead },
+            Track { kind: 7, ..lead },
+            Track { y: -2., yaw: std::f32::consts::FRAC_PI_2, ..lead },
+        ] {
+            assert_eq!(following_gap(&other), None);
+        }
+        // A slanted rear face. The closest corner lies outside the car's
+        // width. Only the last 25 cm of the bumper lie in front of us.
+        let angled = Track { yaw: 0.6_f32.asin(), y: -2.92, ..lead };
+        assert!((following_gap(&angled).unwrap() - 10.8525).abs() < 0.001);
+        assert_eq!(following_gap(&angled), following_gap(&Track { yaw: -angled.yaw, y: -angled.y, ..angled }));
     }
 
     #[test]

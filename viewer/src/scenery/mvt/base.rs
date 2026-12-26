@@ -94,7 +94,7 @@ impl<'a> Tags<'a> {
 fn surface(layer: &[u8], subtype: &[u8], class: &[u8]) -> Option<Surface> {
     use Surface::*;
     Some(match (layer, subtype, class) {
-        (b"water", b"human_made", b"swimming_pool" | b"reflecting_pool") => Water,
+        // No surface level or enclosing rim. Do not drape a pool over a hill.
         (b"water", b"human_made", _) => return None,
         (b"water", _, _) | (_, _, b"water_hazard") => Water,
         (_, _, b"bunker" | b"beach" | b"sand") => Sand,
@@ -205,6 +205,12 @@ pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pool_is_not_open_water_on_the_ground() {
+        assert_eq!(surface(b"water", b"human_made", b"swimming_pool"), None);
+        assert_eq!(surface(b"water", b"pond", b"pond"), Some(Surface::Water));
+    }
 
     #[test]
     fn tag_matches_whole_keys() {

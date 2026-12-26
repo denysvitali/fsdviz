@@ -374,7 +374,7 @@ impl About<'_> {
     /// Left and right of `lane` at `at`, seen along it.
     pub fn beside(&self, at: Vec2, along: Vec2, lane: &Lane) -> Option<[Side; 2]> {
         let &Lane { half, class, oneway, structure, .. } = lane;
-        if !(Class::Living..Class::Trunk).contains(&class) { return Some([Side::Never; 2]); }
+        if !(Class::Restricted..Class::Trunk).contains(&class) { return Some([Side::Never; 2]); }
         // There is no verge up there: what is behind the kerb is for walking.
         if structure { return Some([Side::Kerbed; 2]); }
         let loaded = |theme| self.covered(theme, at, ABOUT) || theme.is_some() && !self.coming;
@@ -392,6 +392,9 @@ impl About<'_> {
             if barred[side] && !barred[1 - side] { return Side::Never; }
             let out = if side == 0 { left } else { -left };
             if oneway && self.divided(at, along, out, half) { return Side::Never; }
+            // Homes open directly onto a shared drive. Require a measured
+            // kerb even when there are pedestrians in the neighbourhood.
+            if class == Class::Restricted { return Side::Kerbed; }
             match lots[side] {
                 _ if walked => Side::Town,
                 true if main => Side::Town,
@@ -556,10 +559,12 @@ mod tests {
         let lesser = [street(Class::Tertiary, 0.)];
         assert_eq!(told(&mut rails, &lesser, &[]), [[Never, Kerbed]]);
         assert_eq!(told(&mut rails, &lesser, &[[40., 0.]]), [[Never, Town]]);
+        assert_eq!(told(&mut rails, &[street(Class::Restricted, 1.)], &[]), [[Never, Kerbed]]);
         // The road crosses the tracks: they say nothing about its sides.
         let mut across = plan(&[[-20., 20.], [20., 20.], [0., 40.]], &[(Surface::Railway, [-40., -60., 40., 60.])]);
         assert_eq!(told(&mut across, &main, &[[40., 0.]]), [[Town, Town]]);
         let mut homes = plan(&[[-20., 20.], [20., 20.], [0., 40.]], &[]);
+        assert_eq!(told(&mut homes, &[street(Class::Restricted, 0.)], &[]), [[Kerbed; 2]]);
         let both = [street(Class::Residential, 0.), street(Class::Residential, 400.), street(Class::Tertiary, -30.), street(Class::Service, -10.)];
         assert_eq!(told(&mut homes, &both, &[]), [[Town; 2], [Never; 2], [Never; 2], [Never; 2]]);
         // Two carriageways, and nobody walks between them.

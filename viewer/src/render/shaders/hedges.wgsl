@@ -10,7 +10,7 @@ struct Strip {
     @location(1) normal: vec3f,
     // Metres along the line, share of the height.
     @location(2) at: vec2f,
-    @location(3) @interpolate(flat) look: vec2f, // kind, height
+    @location(3) @interpolate(flat) look: vec3f, // kind, height, visibility
 }
 
 // Half the profile, across and up. A hedge is clipped square, with the
@@ -26,7 +26,7 @@ fn profile(k: u32, hedge: bool) -> vec2f {
     return vec2f(select(p.x, -p.x, k < 3u), p.y);
 }
 
-fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
+fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
     let hedge = size.z == HEDGE;
     let cap = i >= 20u;
     let end = select((i >> 1u) & 1u, (i - 20u) / 6u, cap);
@@ -59,19 +59,19 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f) -> Strip {
         out.normal = vec3f(along.x, 0.0, along.y) * select(-1.0, 1.0, end == 1u);
     }
     out.at = vec2f(size.w + select(0.0, span, end == 1u), p.y);
-    out.look = vec2f(size.z, size.x);
+    out.look = vec3f(size.z, size.x, shown);
     out.clip = project(out.world);
     return out;
 }
 
 @vertex
-fn vs_hedge(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f) -> Strip {
-    return strip_vertex(i, ends, size);
+fn vs_hedge(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f, @location(2) shown: f32) -> Strip {
+    return strip_vertex(i, ends, size, shown);
 }
 
 @vertex
-fn vs_hedge_shadow(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f) -> @builtin(position) vec4f {
-    return frame.shadow * vec4f(strip_vertex(i, ends, size).world, 1.0);
+fn vs_hedge_shadow(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f, @location(2) shown: f32) -> Caster {
+    return caster(strip_vertex(i, ends, size, shown).world, shown);
 }
 
 // Ribbed panels between steel posts, with a coping.
@@ -116,8 +116,7 @@ fn foliage(in: Strip, n: vec3f, pixel: f32) -> vec3f {
     return env_lit(green, bent, in.world) * (1.0 + 0.9 * frame.scenery.w);
 }
 
-@fragment
-fn fs_hedge(in: Strip) -> @location(0) vec4f {
+fn solid_strip(in: Strip) -> vec4f {
     let n = normalize(in.normal);
     // The derivatives come first, in uniform control flow (WGSL requires it).
     let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
@@ -153,8 +152,13 @@ fn fs_hedge(in: Strip) -> @location(0) vec4f {
     return env_out(env_lit(green, soft, in.world) * (1.0 + 0.9 * frame.scenery.w), in.world);
 }
 
+@fragment
+fn fs_hedge(in: Strip) -> @location(0) vec4f {
+    return vec4f(solid_strip(in).rgb, in.look.z);
+}
+
 @vertex
-fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f) -> Strip {
+fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1) size: vec4f, @location(2) shown: f32) -> Strip {
     let end = i == 1u || i == 2u || i == 4u;
     let top = i == 2u || i >= 4u;
     let ground = select(ends.xy, ends.zw, end);
@@ -164,7 +168,7 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     let normal = normalize(vec3f(-run.y, 0.0, run.x));
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
     out.at = vec2f(size.w + select(0.0, length(run), end), select(0.0, 1.0, top));
-    out.look = vec2f(size.z, size.x);
+    out.look = vec3f(size.z, size.x, shown);
     out.clip = project(out.world);
     return out;
 }
@@ -233,7 +237,7 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
         let glint = pow(saturate(dot(bent, half_way)), 24.0) * 0.5 * polish;
         let metal = env_lit(colour, bent, in.world) + shine * sky_reflection(reflect(-eye, bent), 0.6) * frame.sky.w
             + glint * shine * frame.sun.rgb / PI;
-        return vec4f(env_out(metal, in.world).rgb, alpha);
+        return vec4f(env_out(metal, in.world).rgb, alpha * in.look.z);
     }
-    return vec4f(env_out(env_lit(colour, bent, in.world), in.world).rgb, alpha);
+    return vec4f(env_out(env_lit(colour, bent, in.world), in.world).rgb, alpha * in.look.z);
 }

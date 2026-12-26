@@ -448,10 +448,12 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
             continue;
         }
         let (mut structure, mut class) = (None, &[][..]);
+        let mut restricted = false;
         let (mut ramp, mut one_way, mut order) = (false, 0.0, None);
         layer.tags(tags, |key, value| match (key, value) {
             (b"brunnel", Value::Text(t)) => structure = Some(t),
             (b"class", Value::Text(c)) => class = c,
+            (b"access", Value::Text(b"private" | b"no")) => restricted = true,
             (b"ramp", Value::Number(1.0)) => ramp = true,
             (b"oneway", Value::Number(n)) => one_way = n,
             (b"layer", Value::Number(n)) if n.is_finite() => order = Some(n),
@@ -468,6 +470,7 @@ pub fn transportation(tile: &[u8]) -> Result<Transportation> {
                 b"primary" => Class::Primary,
                 b"secondary" => Class::Secondary,
                 b"tertiary" => Class::Tertiary,
+                b"minor" if restricted => Class::Restricted,
                 b"minor" => Class::Residential,
                 b"service" => Class::Service,
                 _ => break 'ground,
@@ -762,6 +765,29 @@ pub(super) mod tests {
             assert!(outline.iter().all(|p| (-0.1..1.1).contains(&p[0]) && (-0.1..1.1).contains(&p[1])));
         }
         assert!(b.rings.iter().all(|r| r.end <= b.points.len() && r.len() >= 3));
+    }
+
+    #[test]
+    fn restricted_local_streets_still_align_the_map() {
+        let mut layer = vec![];
+        field(&mut layer, 1, b"transportation");
+        for key in [b"class".as_slice(), b"access"] { field(&mut layer, 3, key); }
+        for text in [b"minor".as_slice(), b"no", b"private"] {
+            let mut v = vec![];
+            field(&mut v, 1, text);
+            field(&mut layer, 4, &v);
+        }
+        for tags in [&[0, 0][..], &[0, 0, 1, 1], &[1, 2, 0, 0]] {
+            let mut f = vec![3 << 3, 2];
+            field(&mut f, 2, tags);
+            field(&mut f, 4, &packed(&[9, 0, 0, 10, 40, 0]));
+            field(&mut layer, 2, &f);
+        }
+        let mut tile = vec![];
+        field(&mut tile, 3, &layer);
+        let data = transportation(&tile).unwrap();
+        assert!(data.streets.iter().all(|r| r.align));
+        assert_eq!(data.streets.iter().map(|r| r.class).collect::<Vec<_>>(), [Class::Residential, Class::Restricted, Class::Restricted]);
     }
 
     #[test]

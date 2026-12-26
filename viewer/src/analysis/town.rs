@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use super::meadow::random;
 use super::pose::{poses_at, pose_at, with_poses, PoseSample};
 use super::route::{route_index, Pose, Timed};
-use super::terrain::{js_round, unpack_channel, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
+use super::terrain::{js_round, unpack_channel, RasterError, ScanChannel, Timeline, COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
 use crate::log::model::Log;
 
 pub const OBSERVED: u8 = 1;
@@ -607,7 +607,7 @@ impl TownPlan {
             match unpack_channel(log, scan.raster as usize, ScanChannel::Area, &mut self.data) {
                 Ok(true) => {}
                 Ok(false) => continue,
-                Err(_) if log.raster_cache.has_wanted() => {
+                Err(RasterError::Pending) => {
                     self.scans -= 1;
                     return true;
                 }

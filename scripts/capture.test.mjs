@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -181,6 +182,20 @@ test("missing panoramas keep their stills and video thumbnails stay separate", (
   expect(html).not.toContain('data-frame="-');
   expect(html).toContain('data-frame="0"');
   expect(html).toContain('data-frame="10">Seek');
+});
+
+test("the publication check catches both browser clip formats", () => {
+  const folder = mkdtempSync(join(tmpdir(), "fsdviz-test-"));
+  try {
+    const clips = ["replay-0.0s.webm", "replay-12.3s (1).mp4"];
+    for (const name of [...clips, "demo.webm"]) writeFileSync(join(folder, name), "");
+    const check = spawnSync(process.execPath, ["scripts/check-private.mjs", folder], { encoding: "utf8" });
+    expect(check.status).toBe(1);
+    for (const clip of clips) expect(check.stderr).toContain(clip);
+    expect(check.stderr).not.toContain("demo.webm");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("exports stay outside the checkout and never overwrite another review", () => {

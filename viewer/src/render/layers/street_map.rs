@@ -126,10 +126,8 @@ pub struct Level {
 
 impl Level {
     /// Road distance and islands, interleaved for the shader.
-    pub fn texture(&self) -> Vec<u8> {
-        let mut both = vec![0; 2 * self.pixels.len()];
-        for (both, (&p, &i)) in both.as_chunks_mut().0.iter_mut().zip(self.pixels.iter().zip(&self.islands)) { *both = [p, i]; }
-        both
+    pub fn texture(&self) -> impl ExactSizeIterator<Item = [u8; 2]> + '_ {
+        self.pixels.iter().zip(&self.islands).map(|(&p, &i)| [p, i])
     }
 
     fn away(&self, geo: &GeoFrame) -> f32 {
@@ -307,6 +305,14 @@ impl StreetMap {
         self.near.beyond_kerb(rows, at)
     }
 
+    /// Keep street furniture on land. Include the neighbouring cells
+    /// because the ground shader filters the bank over a texel.
+    pub fn wet(&self, rows: [[f32; 4]; 2], [x, z]: [f32; 2]) -> bool {
+        let [u, v] = rows.map(|[a, b, c, _]| ((a * x + b * z + c) * SIZE as f32).floor() as i32);
+        let cells = |k: i32| k.saturating_sub(1).max(0) as usize..k.saturating_add(2).clamp(0, SIZE as i32) as usize;
+        cells(v).any(|j| cells(u).any(|i| self.near.land.kinds.get(j * SIZE + i).is_some_and(|k| k[3] > 127)))
+    }
+
     pub fn placement(&self, geo: &GeoFrame) -> [[f32; 4]; 2] {
         self.near.placement(NEAR, geo)
     }
@@ -371,6 +377,10 @@ mod tests {
             };
             assert!(kerb(20.) < -2. && kerb(10.) > 3.9);
             assert_eq!([20., 10.].map(|north| field.near.land.kinds[at(north)][3]), [0, 255]);
+            assert_eq!([20., 10.].map(|north| {
+                let (lat, lon) = geographic(id.center(), 15., north);
+                field.wet(field.placement(&corrected), corrected.to_scene(lat, lon).xz().to_array())
+            }), [false, true]);
             field.clear();
             assert_eq!(field.placement(&geo), [[0.; 4]; 2]);
         }

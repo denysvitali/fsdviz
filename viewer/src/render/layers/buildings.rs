@@ -15,7 +15,7 @@ use super::buildings_mesh::{map, mesh_chunk, tile_bounds, ChunkMesh, Plan, CHUNK
 use super::env_gpu::Kit;
 use super::env_mesh::to_world;
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::manoeuvre::manoeuvring;
+use crate::analysis::manoeuvre::{departure_weight, manoeuvring};
 use crate::analysis::open_road::OpenRoad;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
 use crate::render::haze::{nearness, Source};
@@ -700,7 +700,12 @@ impl SceneLayer for RealBuildings {
                 r.scenery.survey(t.id, &plan.streets, f.log, |time| Section::lanes(f.log, time, aerial::street_widths(f.log, time)?));
             }
         }
-        let estimate = street.map(|s| s.estimate).or_else(|| if mapped { None } else { self.departure(geo, f) });
+        let parking = if mapped && f.live_edge { departure_weight(f.log, f.time) } else { 0. };
+        let estimate = street.map(|s| s.estimate).or_else(|| {
+            if !mapped { return self.departure(geo, f); }
+            if parking <= 0.5 { return None; }
+            aerial::straight_exit(f.log, &pose, f.time, held, || self.survey(geo, f, true, true)).map(|s| s.estimate)
+        }).map(|e| e.leaving(parking));
         r.scenery.settle(&f.log.route, &pose, f.time, estimate);
         // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
@@ -769,6 +774,7 @@ impl SceneLayer for RealBuildings {
         // Live, traffic and the plan of the moment count too. A recording
         // knows the route itself.
         let ahead = if f.live_edge && f.engaged { buildings_fit::planned(f.log, f.poses, f.time) } else { vec![] };
+        let occupied = buildings_fit::occupied(&pose, f.standing.iter().copied(), |at| r.ground_at(at));
         let packet = f.log.tracks.index_at(f.time).filter(|&i| f.live_edge && self.traffic.is_none_or(|t| t.0 != i));
         let traffic = packet.map(|i| {
             let time = f.log.tracks.time(i);
@@ -811,7 +817,8 @@ impl SceneLayer for RealBuildings {
                     if let Some((vehicles, time, since)) = &traffic {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
-                    p.place(t.id, model, fade, f.quality == Quality::Full, f.body_z);
+                    t.fit.reveal(plan, &to_local, &occupied, f.time, dt.filter(|_| f.playing || !f.seekable));
+                    p.place(t.id, model, fade, f.quality == Quality::Full, f.body_z, &t.fit.openings);
                 }
                 Data::Empty => cover.push((t.id, to_local, tile_bounds(t.id))),
                 _ => {}

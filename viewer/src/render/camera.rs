@@ -278,6 +278,10 @@ impl Lens {
         (44.0 / aspect).clamp(44.0, 62.0)
     }
 
+    fn half_width(aspect: f32) -> f32 {
+        aspect * (0.5 * Self::base_fov(aspect).to_radians()).tan()
+    }
+
     /// Vertical field of view in radians, zoom applied: portrait screens
     /// widen it to keep the road in frame (scene.ts `resize`).
     pub fn fov_y(&self) -> f32 {
@@ -449,23 +453,29 @@ impl Orbit {
 /// smoothly, so a drag that stops or turns around never jolts the view.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Lag {
-    theta: f32,
-    phi: f32,
-    /// Of the distance, as a natural logarithm.
-    zoom: f32,
+    /// Yaw, polar angle and log distance.
+    orbit: Vec3,
     pan: Vec3,
+    orbit_rate: Vec3,
+    pan_rate: Vec3,
 }
 
 impl Lag {
-    /// Seconds in which it closes two thirds of the gap.
-    const TIME: f32 = 0.09;
-
     fn after(self, seconds: f32) -> Self {
-        let left = (-seconds / Self::TIME).exp();
-        let next = Self { theta: self.theta * left, phi: self.phi * left, zoom: self.zoom * left, pan: self.pan * left };
+        // Exact critically damped response. A new touch changes the goal
+        // without jumping the velocity, even on uneven display intervals.
+        // Two 45 ms stages give the same 90 ms lag under a steady drag.
+        const TAU: f32 = 0.045;
+        let left = (-seconds / TAU).exp();
+        let step = |x: Vec3, rate: Vec3| {
+            let change = (rate + x / TAU) * seconds;
+            ((x + change) * left, (rate - change / TAU) * left)
+        };
+        let (orbit, orbit_rate) = step(self.orbit, self.orbit_rate);
+        let (pan, pan_rate) = step(self.pan, self.pan_rate);
         // A few hundredths of a pixel.
-        let still = next.theta.abs().max(next.phi.abs()).max(next.zoom.abs()).max(next.pan.length()) < 5e-5;
-        if still { Self::default() } else { next }
+        let still = orbit.length().max(pan.length()).max(TAU * orbit_rate.length().max(pan_rate.length())) < 5e-5;
+        if still { Self::default() } else { Self { orbit, orbit_rate, pan, pan_rate } }
     }
 }
 
@@ -598,23 +608,40 @@ impl CameraRig {
 
     /// Live Follow, eased towards the park view by `self.park`.
     fn live_follow(&self, full: f32) -> Orbit {
+        self.follow_at(full, self.park)
+    }
+
+    fn follow_at(&self, full: f32, view: ParkView) -> Orbit {
         let (aspect, zoom) = self.cropped(full);
         let portrait = (Lens::base_fov(aspect) - 44.) / 18.;
         let mut drive = Shot::new([0., 3.72 + 0.98 * portrait, 9.85], [0., 0., -3.86]);
         drive.zoom = 0.90 + 0.20 * portrait;
         if self.page {
-            // Little road behind the car, and from higher up more of what
-            // is ahead: what matters is there.
-            drive = Shot::new([0., 4.6 + 1.9 * portrait, 10. + 0.5 * portrait], [0., 0., -5.3 - 1.4 * portrait]);
-            drive.zoom = 0.94 + 0.17 * portrait;
+            // Even where the vertical FOV tops out, keep lateral room
+            // for the outside front corner on a tight turn. Raise the
+            // eye with the field of view to hold the horizon and bumper
+            // at the same heights. The lens never follows the steering.
+            let narrow = (0.48 / Lens::half_width(aspect) - 1.).clamp(0., 0.56);
+            drive = Shot::new([0., 4.6 + 2.5 * portrait, 10. + portrait], [0., 0., -5.3 - 1.9 * portrait]);
+            drive.eye += Vec3::new(0., 7.5, 2.) * narrow;
+            drive.target.z -= 6. * narrow;
+            drive.zoom = 0.94 + 0.10 * portrait - 0.46 * narrow;
         }
         // Reversing (firmware ParkAssistP2Reverse): steeply down from
         // high behind, the car in the upper part of the frame and the
         // ground it backs into below. Wide panes need more height.
         let wide = ((aspect - 0.8) / 0.8).clamp(0., 1.);
-        let pan = self.park.forward;
-        let park = Shot::new([0., 10.2 + 2.4 * wide - pan, 4.9], [0., 0., 1.25 - 2.6 * pan]);
-        let t = self.park.lift;
+        let pan = view.forward;
+        let mut park = Shot::new([0., 10.2 + 2.4 * wide - pan, 4.9], [0., 0., 1.25 - 2.6 * pan]);
+        if self.page {
+            // See past the bonnet during a forward correction. Sit a
+            // little further back even in reverse, so changing direction
+            // doesn't require a bigger swing through the pitch range.
+            park.eye.y += 0.35 * portrait * pan;
+            park.eye.z += (1.15 + 0.95 * pan) * portrait;
+            park.target.z -= 1.35 * portrait * pan;
+        }
+        let t = view.lift;
         let shot = Shot {
             eye: drive.eye.lerp(park.eye, t),
             target: drive.target.lerp(park.target, t),
@@ -624,13 +651,32 @@ impl CameraRig {
         Orbit { max_polar: Orbit::ABOVE_ROOFS, ..Orbit::framed(&shot, View::Follow, full, 1.) }
     }
 
-    /// Eases live Follow into the park view by `w` (0…1, smoothed by
-    /// the caller). Orbit input stays while `w` holds still. Returns
-    /// whether the camera moved.
+    /// Move the preset under the user's orbit. Both presets face forward,
+    /// but have different pitches and distances. Carry the fraction of the
+    /// available pitch above or below home, just as scale carries the zoom.
+    /// Otherwise the first change of speed after a drag cuts to a new shot.
     pub fn frame_park(&mut self, w: ParkView) -> bool {
         let Some(aspect) = self.live_aspect.filter(|_| self.view == View::Follow && w != self.park) else { return false };
+        let home = self.live_follow(aspect);
+        let leaving = w.forward >= 0.999 && w.lift < self.park.lift;
         self.park = w;
-        self.orbit = self.live_follow(aspect);
+        let mut next = self.live_follow(aspect);
+        let offset = self.orbit.phi - home.phi;
+        let limit = if offset <= 0. {
+            Orbit::EPS
+        } else if leaving {
+            // A drag towards the horizon has already covered some or
+            // all of the pitch change on departure. Only travel the
+            // remainder. A still lower angle stays until release.
+            self.follow_at(aspect, ParkView::default()).phi.max(self.orbit.phi)
+        } else {
+            home.max_polar
+        };
+        next.phi += offset * ((limit - next.phi) / (limit - home.phi));
+        next.theta = self.orbit.theta;
+        next.scale = self.orbit.scale;
+        next.refit();
+        self.orbit = next;
         true
     }
 
@@ -639,13 +685,20 @@ impl CameraRig {
         // under QtCar's fixed Park controls. Fit narrow panes too.
         // Preserve horizontal coverage through the portrait FOV transition.
         let (aspect, zoom) = self.cropped(full);
-        let half_width = aspect * (0.5 * Lens::base_fov(aspect).to_radians()).tan();
-        let distance = (5.22 / half_width).max(9.5);
+        let distance = (5.22 / Lens::half_width(aspect)).max(9.5);
         let back = Vec3::new(-1., 0.08, -1.18).normalize();
         let target = Vec3::new(0.18, 0.75, -0.16);
         let mut shot = Shot::new((target + back * distance).into(), target.into());
         shot.zoom = 1.85 * zoom;
         Orbit::framed(&shot, View::Orbit, full, 1.)
+    }
+
+    /// Angular travel back behind the car, in radians. A drag may have
+    /// wound around the car more than once.
+    pub(super) fn turn_home(&self) -> f32 {
+        let yaw = self.orbit.theta;
+        let pitch = self.orbit.phi - self.live_follow(self.lens().aspect).phi;
+        yaw.sin().atan2(yaw.cos()).hypot(pitch)
     }
 
     /// Returns to the live framing by `fraction` of what is left, along the
@@ -659,7 +712,15 @@ impl CameraRig {
             View::Follow => self.live_follow(aspect),
             _ => return,
         };
-        if self.view == View::Follow { home.scale = self.orbit.scale; }
+        if self.view == View::Follow {
+            home.scale = self.orbit.scale;
+            // During the descent frame_park already carries us to the
+            // driving angle. Don't lift back to a passing park preset.
+            if self.park.forward >= 0.999 && self.park.lift > 0. && self.park.lift < 1. && self.orbit.phi > home.phi {
+                home.phi = self.orbit.phi.min(self.follow_at(aspect, ParkView::default()).phi);
+                home.refit();
+            }
+        }
         if fraction >= 1. {
             self.orbit = home;
             return;
@@ -675,11 +736,11 @@ impl CameraRig {
     fn trailed(&self) -> Orbit {
         let mut orbit = self.orbit;
         if self.lag != Lag::default() {
-            orbit.theta += self.lag.theta;
-            orbit.phi += self.lag.phi;
+            orbit.theta += self.lag.orbit.x;
+            orbit.phi += self.lag.orbit.y;
             orbit.pan += self.lag.pan;
             orbit.refit();
-            orbit.dolly(self.lag.zoom.exp());
+            orbit.dolly(self.lag.orbit.z.exp());
         }
         orbit
     }
@@ -693,12 +754,8 @@ impl CameraRig {
     /// Draws on from `old`, from where [`Self::catch_up`] moves on.
     fn trail(&mut self, old: Orbit) {
         let yaw = old.theta - self.orbit.theta;
-        self.lag = Lag {
-            theta: yaw.sin().atan2(yaw.cos()),
-            phi: old.phi - self.orbit.phi,
-            zoom: (old.radius() / self.orbit.radius()).ln(),
-            pan: old.pan - self.orbit.pan,
-        };
+        self.lag.orbit = Vec3::new(yaw.sin().atan2(yaw.cos()), old.phi - self.orbit.phi, (old.radius() / self.orbit.radius()).ln());
+        self.lag.pan = old.pan - self.orbit.pan;
     }
 
     /// Applies pointer input. Returns whether the view takes any.
@@ -712,8 +769,9 @@ impl CameraRig {
 
     /// Back to the live framing of the view, in a short glide.
     pub fn reset_live(&mut self) {
-        let (old, caught) = (self.trailed(), self.caught);
+        let (old, caught, park) = (self.trailed(), self.caught, self.park);
         self.set_view(self.view);
+        self.park = park;
         self.frame_live(old.lens.aspect);
         self.caught = caught;
         self.trail(old);
@@ -1094,14 +1152,34 @@ mod tests {
             // Steep: the eye sits well above its distance behind the target.
             let offset = rig.eye() - rig.target();
             assert!(offset.y > 2.0 * offset.z.abs(), "{aspect}: {offset}");
-            // Orbit input holds while the weight does; easing out returns.
+            // Only the return after release takes back a dragged angle.
             rig.jump(|o| o.rotate(40., 0., 800.));
             let turned = rig.eye();
             rig.frame_park(reverse);
             assert_eq!(rig.eye(), turned);
             rig.frame_park(ParkView::default());
+            assert!(rig.eye().x.abs() > 1.);
+            rig.settle(1.);
             assert!(rig.eye().distance(drive) < 1e-4);
         }
+    }
+
+    #[test]
+    fn parking_transition_keeps_a_drag_and_zoom_until_release() {
+        let mut rig = CameraRig::new(View::Follow, 0.66).on_page();
+        rig.frame_live(0.66);
+        rig.frame_park(ParkView { lift: 1., forward: 1. });
+        rig.jump(|o| { o.swing(45., -75., 640.); o.dolly(1.4); });
+        let (yaw, scale) = (rig.orbit.theta, rig.orbit.scale);
+        let mut last = rig.eye();
+        for i in 1..=120 {
+            rig.frame_park(ParkView { lift: 1. - i as f32 / 120., forward: 1. });
+            assert_eq!((rig.orbit.theta, rig.orbit.scale), (yaw, scale));
+            assert!(rig.eye().distance(last) < 0.15);
+            last = rig.eye();
+        }
+        rig.settle(1.);
+        assert_eq!((rig.orbit.theta, rig.orbit.scale), (0., scale));
     }
 
     #[test]
@@ -1114,6 +1192,42 @@ mod tests {
                 let p = rig.view_projection().project_point3(Vec3::new(1.1, 0., z));
                 assert!(p.x.abs() < 0.95 && p.y.abs() < 0.95, "{aspect}: {z} {p}");
             }
+        }
+    }
+
+    #[test]
+    fn portrait_replay_leaves_room_for_cross_traffic_and_the_manoeuvre() {
+        let mut rig = CameraRig::new(View::Follow, 0.66).on_page();
+        rig.frame_live(0.66);
+        let project = |r: &CameraRig, x, z| r.view_projection().project_point3(Vec3::new(x, 0., z));
+        for lift in [0., 0.25, 0.5, 0.75, 1.] {
+            rig.frame_park(ParkView { lift, forward: 1. });
+            assert!(project(&rig, 4.5, 0.).x < 1.);
+            assert!(project(&rig, 5.8, -5.).x < 1.);
+            assert!(project(&rig, 1.1, 2.4).y > -0.7);
+        }
+        assert!(project(&rig, 0., -15.).y < 0.8);
+        rig.frame_park(ParkView { lift: 1., forward: 0. });
+        assert!(project(&rig, 1.1, 4.9).y > -0.95);
+        assert!(project(&rig, 1.1, -2.4).y < 0.85);
+    }
+
+    #[test]
+    fn a_turning_bumper_fits_inside_the_portrait_view_without_panning() {
+        for aspect in [0.5, 0.55, 0.6, 0.66, 0.72, 0.8, 0.9, 1.] {
+            let mut rig = CameraRig::new(View::Follow, aspect).on_page();
+            rig.frame_live(aspect);
+            let vp = rig.view_projection();
+            for x in [-7.5, 7.5] {
+                // Include a steep uphill bend. A corner on higher
+                // ground projects closer to the edge of the screen.
+                for y in [0.05, 1.56] {
+                    let point = vp.project_point3(Vec3::new(x, y, -6.));
+                    assert!(point.x.abs() < 0.96, "{aspect} {point:?}");
+                }
+            }
+            let side = vp.project_point3(Vec3::new(1., 0.8, 0.));
+            assert!(side.x > 0.16, "car too small at {aspect}");
         }
     }
 
@@ -1189,6 +1303,27 @@ mod tests {
             let ahead = |rig: &CameraRig| y(rig, -20.) - y(rig, -80.);
             assert!(ahead(&rig) > 1.2 * ahead(&pane), "{aspect}: {} {}", ahead(&rig), ahead(&pane));
         }
+    }
+
+    #[test]
+    fn a_touch_starts_gently_and_catches_up_at_the_same_time_on_fast_displays() {
+        let sample = |hz: i32| {
+            let mut rig = CameraRig::new(View::Follow, 0.7).on_page();
+            rig.frame_live(0.7);
+            rig.catch_up(0.);
+            let start = rig.eye();
+            rig.gesture(|o| o.swing(115., 32., 640.));
+            let distance = start.distance(rig.orbit.eye());
+            let mut previous = start;
+            for i in 1..=hz / 10 {
+                rig.catch_up(f64::from(i) * 1000. / f64::from(hz));
+                if i == 1 { assert!(previous.distance(rig.eye()) < 0.07 * distance); }
+                previous = rig.eye();
+            }
+            assert!(previous.distance(start) > 0.6 * distance);
+            previous
+        };
+        assert!(sample(60).distance(sample(120)) < 1e-4);
     }
 
     #[test]

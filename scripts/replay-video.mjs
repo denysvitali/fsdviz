@@ -11,7 +11,7 @@
 // in or out shows up there. Needs `npx playwright install chromium-headless-shell ffmpeg`.
 import { writeFileSync } from "node:fs";
 import { webm } from "./webm.mjs";
-import { openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
+import { frameCamera, openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
 const o = options(args);
@@ -28,13 +28,9 @@ if (frames > 3600) throw Error("At most 3600 frames per video: shorten the range
 function fakeClock() {
   const realNow = performance.now.bind(performance);
   const realRaf = window.requestAnimationFrame.bind(window);
-  const realFetch = window.fetch.bind(window);
   let time = null;
   let queue = new Map();
   let id = 0;
-  let inflight = 0;
-  let drawn = false;
-  let rest = 0;
   Performance.prototype.now = () => time ?? realNow();
   // One queue all along: nothing is left behind in the browser's own when
   // the clock is taken over.
@@ -52,35 +48,14 @@ function fakeClock() {
     if (time != null) return;
     realRaf(pump);
     flush(now);
-    rest = drawn || inflight ? 0 : rest + 1;
-    drawn = false;
   });
-  window.fetch = async (...a) => {
-    inflight++;
-    try {
-      return await realFetch(...a);
-    } finally {
-      inflight--;
-    }
-  };
-  // The drawing buffer is only readable in the task that drew it.
-  const mark = (proto, names) => {
-    for (const name of names) {
-      const f = proto?.[name];
-      if (f) proto[name] = function (...a) { drawn = true; return f.apply(this, a); };
-    }
-  };
-  mark(window.WebGL2RenderingContext?.prototype, ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]);
-  mark(window.GPUQueue?.prototype, ["submit"]);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let canvas, small, last, sheet;
   window.__video = {
     take() { time = realNow(); },
-    /** Frames since something was drawn or on its way. */
-    rest: () => rest,
     async settle(ms) {
       const until = realNow() + ms;
-      do await sleep(4); while (inflight && realNow() < until);
+      do await sleep(4); while (window.__replayWork.pending && realNow() < until);
     },
     setup(columns, rows, width) {
       const scene = document.querySelector('canvas[aria-label="Recorded driving scene"]');
@@ -91,7 +66,7 @@ function fakeClock() {
     },
     /** One frame, `ms` later: a JPEG, the playhead and how much changed. */
     step(ms, cell, columns, rows, encode) {
-      drawn = false;
+      const before = window.__replayWork.draws;
       // The player skips time beyond 250 ms between two frames.
       for (let left = ms; left > 0; left -= 200) {
         time += Math.min(left, 200);
@@ -99,6 +74,8 @@ function fakeClock() {
       }
       const c = canvas.getContext("2d");
       const at = Number(document.querySelector('[aria-label="Replay time"]').value);
+      // The drawing buffer is only readable in the task that drew it.
+      const drawn = window.__replayWork.draws !== before;
       if (drawn) {
         c.drawImage(document.querySelector('canvas[aria-label="Recorded driving scene"]'), 0, 0, canvas.width, canvas.height);
         c.drawImage(document.querySelector("canvas.rp-overlay"), 0, 0, canvas.width, canvas.height);
@@ -128,7 +105,7 @@ function fakeClock() {
 const cells = Math.min(16, frames);
 const [columns, rows] = [Math.min(4, cells), Math.ceil(cells / 4)];
 const began = performance.now();
-const { browser, page, stats, check } = await openReplay(url, recording, o, {
+const { browser, page, scene, stats, check, settle } = await openReplay(url, recording, o, {
   init: fakeClock,
   viewport: { width: Number(size[1]), height: Number(size[2]) },
 });
@@ -136,9 +113,9 @@ let encoder;
 try {
   // Fetch the neighbourhood in real time first, as a viewer pausing would.
   await seek(page, start);
+  if (o.zoom) await frameCamera(page, scene, o);
   await page.waitForTimeout(o.google ? 8800 : 5000);
-  // The map takes a number of frames, and here they can take seconds.
-  await page.waitForFunction(() => window.__video.rest() > 30, null, { timeout: 90000 }).catch(() => console.warn("The paused scene never came to rest"));
+  await settle();
   check();
   const step = (cell, encode, ms = 1000 / fps) => page.evaluate(
     ([ms, cell, columns, rows, encode]) => window.__video.step(ms, cell, columns, rows, encode),

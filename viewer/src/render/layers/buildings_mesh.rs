@@ -193,7 +193,7 @@ impl Plan {
             if road.class != Class::Service {
                 streets.extend(line.windows(2).map(|w| Line {
                     ends: [w[0].into(), w[1].into()], oneway: road.oneway, raised: road.structure,
-                    residential: road.class == Class::Residential && !road.ramp,
+                    residential: matches!(road.class, Class::Residential | Class::Restricted) && !road.ramp,
                 }));
             }
             ground.push(road.placed(line));

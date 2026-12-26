@@ -49,6 +49,13 @@ pub const CEILING: f32 = 1.5;
 /// so draw half as much again. That is a rule of thumb, not a measurement.
 const TALLER: f32 = 0.75;
 
+/// Only a clipped solid wall can retain a terrace. Open fencing and
+/// unmapped faces are capped at CEILING. The hillside mask stores metres
+/// in 127ths, so leave half a cell at the join.
+pub fn retention(height: f32) -> f32 {
+    step(height, CEILING + 0.005, CEILING + TALLER * 0.5)
+}
+
 /// Guard rails end below this height. Low walls do too.
 pub const RAIL: f32 = 1.2;
 /// Beams stand at much the same height everywhere and return little from
@@ -495,23 +502,15 @@ fn rise(line: &[Vec2], normal: &[Vec2], looped: bool, returns: &Hash) -> Vec<Ris
     }).collect();
     // A post, a sign or a bin is no wall.
     sustained(&mut out, looped, FACE, f32::min, f32::max);
-    // What stands on a kerb shows the kerb too: a rail, a fence, people. A
-    // wall is the edge itself: at most a sixth of its returns are low. Judge
-    // each high part as a whole, with the gaps of up to two metres in it.
-    let mut high: Vec<_> = faces.iter().map(|(v, _)| if v[0] > LOW { 1. } else { 0. }).collect();
-    sustained(&mut high, looped, 2., f32::max, f32::min);
-    let mut solid = vec![1_f32; n];
-    let mut i = 0;
-    for part in high.chunk_by(|a, b| a == b) {
-        let range = i..i + part.len();
-        i = range.end;
-        if part[0] == 0. { continue; }
-        let (low, all) = faces[range.clone()].iter().fold((0., 0.), |(low, all), (v, w)| (low + v[2] * w, all + w));
-        solid[range].fill(1. - step(low / all.max(1e-6), 0.16, 0.24));
-    }
-    // Its height was smoothed past either end.
-    extrema(&solid, &mut high, looped, 3., f32::min);
-    for (h, solid) in out.iter_mut().zip(&high) { if *solid < 0.5 { *h = 0.; } }
+    // A fence may show the kerb too. Require a clear majority of high
+    // returns within five metres. One more post at the far end used to
+    // change the verdict for the entire street. Give the bare kerb at
+    // either end less say about the last supported metres.
+    let local: Vec<_> = faces.iter().map(|&([h, _, fraction], weight)| {
+        ([fraction], if h > LOW { weight } else { weight * 0.25 })
+    }).collect();
+    let low = along(&local, looped, 10, 0.);
+    for (h, ([fraction], _)) in out.iter_mut().zip(low) { if fraction > 0.37 { *h = 0.; } }
     // Nor does it sink towards an end whose own returns are as high.
     let mut from = 0;
     for part in out.chunk_by_mut(|a, b| (*a > 0.) == (*b > 0.)) {
@@ -555,6 +554,72 @@ struct Front {
     lip: Vec<Lip>,
 }
 
+// A short recess in the drivable raster can put the height search
+// behind a wall. Only straighten a one-sided bow when tall returns
+// follow the entire proposed line, including its middle.
+fn align_wall(line: &mut [Vec2], returns: &Hash) {
+    const HALF: usize = 12;
+    for i in HALF..line.len().saturating_sub(HALF) {
+        let run = &mut line[i - HALF..=i + HALF];
+        let (a, b) = (run[0], run[2 * HALF]);
+        let chord = b - a;
+        let span = chord.length();
+        if span < 9. { continue; }
+        let out = chord.perp() / span;
+        let depth = (run[HALF] - a).dot(out);
+        if !(0.5..2.4).contains(&depth)
+            || run.iter().any(|p| !(-0.16..=depth + 0.08).contains(&(*p - a).dot(out)))
+            || run.windows(2).any(|p| (p[1] - p[0]).dot(chord) < 0.) { continue; }
+        let at = |j: usize| a.lerp(b, j as f32 / (2 * HALF) as f32);
+        if !supports_wall(returns, (0..run.len()).map(at), false) { continue; }
+        for (j, p) in run.iter_mut().enumerate() { *p = at(j); }
+    }
+}
+
+// Sample every half metre. Even when bridging behind a parked car,
+// four consecutive low or unsupported samples veto the whole span.
+fn supports_wall(returns: &Hash, points: impl ExactSizeIterator<Item = Vec2>, allow_gaps: bool) -> bool {
+    let n = points.len();
+    let (mut seen, mut missing) = (0, 0);
+    for p in points {
+        let (mut high, mut low) = (0., 0.);
+        returns.near(p, 0.8, |r| {
+            if r.at.distance_squared(p) >= 0.64 { return; }
+            if r.height > HIGH { high += r.weight; }
+            if r.height < LOW { low += r.weight; }
+        });
+        if !allow_gaps && high <= 0.4 { return false; }
+        if high > 0.4 && high > 2. * low {
+            seen += 1;
+            missing = 0;
+        } else {
+            missing += 1;
+            if missing as f32 * STEP >= 2. { return false; }
+        }
+    }
+    seen * 3 >= n * 2
+}
+
+#[test]
+fn the_raster_can_recede_behind_a_wall_but_a_driveway_stays_open() {
+    let recess: Vec<_> = (-12..=12).map(|i| {
+        let x = i as f32 * STEP;
+        Vec2::new(18. + x, 20. + (1.9 - 0.5 * x.abs()).max(0.))
+    }).collect();
+    let fit = |gap, low| {
+        let mut line = recess.clone();
+        let hits: Vec<_> = line.iter().filter_map(|p| {
+            let height = if (p.x - 18.).abs() < gap { low? } else { 1.4 };
+            Some(Return { at: Vec2::new(p.x, 20.), height, kind: Kind::Solid, weight: 1. })
+        }).collect();
+        align_wall(&mut line, &Hash::new(&hits));
+        line
+    };
+    assert!(fit(0., None).iter().all(|p| (p.y - 20.).abs() < 1e-5));
+    assert_eq!(fit(1.25, None), recess);
+    assert_eq!(fit(1.25, Some(0.1)), recess);
+}
+
 /// Moves a line onto the lip its returns show.
 fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> Front {
     let looped = closed(&line);
@@ -582,6 +647,7 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
         blend(&mut line, 1);
     }
     straighten(&mut line, looped, &held);
+    align_wall(&mut line, returns);
     // Without returns the drivable area is a guess, however crisp. The map's
     // edge is better, and the way over to it takes a few metres.
     let clear: Vec<_> = clear.iter().zip(&held).map(|((c, _), h)| ([step(c[0] * h, 0.1, 0.4)], 1.)).collect();
@@ -724,13 +790,12 @@ fn bridge(line: &mut [Lip], parked: &[Parked], returns: &Hash) {
         let (a, b) = (line[from], line[to]);
         let span = |k: usize| (k - from) as f32 / (to - from) as f32;
         if (first..end).any(|k| a.at.lerp(b.at, span(k)).distance(line[k].at) > 1.2) { continue; }
-        let seen = (first..end).filter(|&k| {
-            let p = a.at.lerp(b.at, span(k)) + centre;
-            let mut weight = 0.;
-            returns.near(p, 0.8, |r| if r.height > HIGH && r.at.distance_squared(p) < 0.64 { weight += r.weight; });
-            weight > 0.4
-        }).count();
-        if seen * 3 < (end - first) * 2 { continue; }
+        // The same distant post can return for many scans. Count the
+        // agreement at each half metre, including evidence *against* a
+        // wall. A row of kerb returns in front of a few high ones is
+        // common along a graded bank. Never seal a driveway inside a
+        // longer run just because both ends are well observed.
+        if !supports_wall(returns, (first..end).map(|k| a.at.lerp(b.at, span(k)) + centre), true) { continue; }
         for (k, p) in line.iter_mut().enumerate().take(to).skip(from + 1) {
             let mix = |a: f32, b: f32| a + (b - a) * span(k);
             *p = Lip { at: a.at.lerp(b.at, span(k)), height: mix(a.height, b.height), sure: mix(a.sure, b.sure), ..Default::default() };
@@ -817,7 +882,7 @@ pub struct Fitting {
     returns: Hash,
     /// Lines yet to fit, the next one last.
     left: Vec<Vec<Vec2>>,
-    lines: Vec<Vec<Lip>>,
+    pub(super) lines: Vec<Vec<Lip>>,
     /// High faces behind each line, and those farther back.
     back: [Vec<Vec<Lip>>; 2],
 }

@@ -709,7 +709,7 @@ fn forward_correction_keeps_its_camera_and_paving_through_live_refreshes() {
     prior.log.duration = 22.;
     let mut next = LogBuilder::new();
     next.continue_live(&prior);
-    let camera = |log: &Log| park_view(&log.gears, log.duration, log.speed.sample(log.duration).copied());
+    let camera = |log: &Log| park_view(log, log.duration);
     assert_eq!(camera(&next.log), camera(&prior.log));
     assert_eq!(camera(&next.log).lift, 1.);
     assert_eq!(manoeuvring(&next.log, 22.), 1.);
@@ -721,6 +721,16 @@ fn forward_correction_keeps_its_camera_and_paving_through_live_refreshes() {
     assert_eq!(camera(&again.log).lift, 1.);
     assert_eq!(camera(&again.log), camera(&next.log));
     assert_eq!(again.log.gears.len(), 3);
+
+    for (t, gear) in [(22.2, ape::DRIVE), (22.3, ape::REVERSE), (22.4, ape::DRIVE)] {
+        again.log.gears.change(t, gear);
+        again.log.speed.push(t, 2.);
+    }
+    again.log.duration = 22.5;
+    let mut fresh = LogBuilder::new();
+    fresh.continue_live(&again);
+    assert_eq!(camera(&fresh.log), camera(&again.log));
+    assert!((camera(&fresh.log).lift - 1.).abs() < 1e-6);
 }
 
 #[test]
@@ -1140,7 +1150,6 @@ fn file_backed_rasters_stay_out_of_blobs_and_warm_cache() {
     // A fresh clone starts with an empty transient cache and records misses.
     let cold = log.clone();
     assert_eq!(cold.with_blob(scan.value, <[u8]>::to_vec), None);
-    assert!(cold.raster_cache.has_wanted());
     let (off, _) = scan.value.record().unwrap();
     assert_eq!(cold.raster_cache.take_wanted(), vec![off]);
     cold.raster_cache.insert(off, &[10, 20, 30]);

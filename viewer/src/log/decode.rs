@@ -370,8 +370,7 @@ impl LogBuilder {
         self.log.duration = old.duration;
         self.log.continue_ground(old);
         // A slow forward correction still belongs to the reverse. Retain
-        // its speed history for the map and the last three gear changes
-        // for the camera (Reverse, Drive, Reverse).
+        // its speed history for the map and camera.
         let from = old.duration - crate::analysis::manoeuvre::HISTORY;
         let first = old.speed.index_at(from).unwrap_or(0).max(old.speed.len().saturating_sub(2048));
         for i in first..old.speed.len() {
@@ -389,7 +388,11 @@ impl LogBuilder {
         if let Some((time, &state)) = old.engaged.last() {
             self.log.engaged.push(time, state);
         }
-        for i in old.gears.len().saturating_sub(3)..old.gears.len() {
+        // Carry an interrupted pan, including the gear before it began
+        // and the Reverse that may have led to that gear.
+        use crate::analysis::clearance::{PARK_EASE, PARK_SHIFTS};
+        let first = old.gears.index_at(old.duration - PARK_EASE).unwrap_or(0).saturating_sub(1);
+        for i in first.max(old.gears.len().saturating_sub(PARK_SHIFTS + 1))..old.gears.len() {
             self.log.gears.push(old.gears.time(i), *old.gears.value(i));
         }
         for (time, &m) in old.recent_matches(old.duration) {

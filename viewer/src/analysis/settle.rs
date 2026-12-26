@@ -3,7 +3,8 @@
 //! Reports flicker: a van reads as a car for a few packets, a box near a
 //! size limit changes model with every centimetre, and a parked car turns
 //! end for end. Class and size follow the last two seconds of the same
-//! road user. A stationary vehicle retains its first credible front.
+//! road user. A stationary vehicle retains its first credible front and
+//! a specific body style while the car keeps reporting the same box.
 //! Membership, order, positions, lamps and warnings stay
 //! the current packet's. Pedestrians turn in velocity.rs.
 use std::borrow::Cow;
@@ -15,10 +16,15 @@ use super::traffic_body::{shape, Shape};
 use crate::log::model::{Lists, Track};
 
 const WINDOW: f64 = 2.;
+const PARKED: f64 = 8.;
 /// Every fourth packet votes, always the same ones as time goes on.
 const STEP: usize = 4;
 /// A track, or the whole stream, missing for longer starts afresh.
 const GAP: f64 = 0.3;
+
+fn passenger_body(kind: u8) -> bool {
+    matches!(kind, 8 | 15..=18)
+}
 
 struct Class {
     kind: u8,
@@ -43,6 +49,9 @@ struct Look {
     axis: (f32, f32),
     reverse: bool,
     recent_class: bool,
+    /// A more specific passenger vehicle than class 1, and how many
+    /// independent samples at this position agreed on it.
+    body: Option<(u8, usize)>,
 }
 
 impl Look {
@@ -53,7 +62,7 @@ impl Look {
             family: (body != Shape::Block).then_some(body),
             parked: body.vehicle().is_some() || body == Shape::Block,
             axis: t.yaw.sin_cos(),
-            reverse: false, recent_class: body != Shape::Block,
+            reverse: false, recent_class: body != Shape::Block, body: None,
         };
         look.add(t, time, body);
         look
@@ -94,6 +103,19 @@ impl Look {
             if self.parked && kind.vehicle().is_some() {
                 let front = (t.yaw - anchor.yaw).cos();
                 if front.abs() > 0.7 { self.reverse = front < 0.; }
+                // A minivan can spend the entire voting window labelled
+                // simply "passenger car". Only keep a specific silhouette
+                // for the same size, orientation and place. Never borrow a
+                // service vehicle's livery or any of a past report's flags.
+                // Still consult that history when the specific label
+                // returns. The short vote will still say "car" for a while.
+                if passenger_body(t.kind) && (anchor.kind == 1 || anchor.kind == t.kind) && front.abs() > 0.9
+                    && (anchor.width - t.width).abs() < 0.15 && (anchor.height - t.height).abs() < 0.15
+                    && (anchor.length - t.length).abs() < 0.25
+                {
+                    let (class, count) = self.body.get_or_insert((t.kind, 0));
+                    if t.kind == *class { *count += 1; }
+                }
             }
         }
         if vote {
@@ -128,6 +150,9 @@ impl Look {
             .max_by(|a, b| a.count.total_cmp(&b.count)).expect("holds the current report");
         let [width, height, length] = c.size.map(|v| (v / c.count) as f32);
         let mut t = Track { kind: c.kind, width, height, length, ..*shown };
+        if t.kind == 1 {
+            if let Some((kind, 4..)) = self.body { t.kind = kind; }
+        }
         let turn = if self.parked { self.reverse } else { self.ahead < 0 };
         if turn && shape(&t) != Shape::Pedestrian {
             t.yaw = angle(f64::from(t.yaw) + std::f64::consts::PI) as f32;
@@ -150,13 +175,16 @@ pub(super) fn settle<'a, P: Pose>(stream: &Lists<Track>, route: &[P], i: usize, 
         // Cover a short stop even without a replay index. Continuity
         // carries the axis through longer stops and gaps.
         if !vote && (time * 6.).floor() == (newer * 6.).floor() { continue; }
-        if now - time > 2. * WINDOW || newer - time > GAP
+        if now - time > PARKED || newer - time > GAP
             || crosses_pose_gap(route, route_index(route, time), route_index(route, newer)) { break; }
         let transform = origin.zip(interpolate(route, time)).map(|(to, from)| Projection::from(relative(Some(&from), Some(&to))));
         let frame = Unique::new(stream.items(j));
         let mut open = false;
         for (look, anchor) in looks.iter_mut().zip(current).filter(|(l, _)| l.open) {
-            if !vote && !look.parked { look.open = false; continue; }
+            if !vote && (!look.parked || (now - time > 2. * WINDOW && anchor.kind != 1 && !passenger_body(anchor.kind))) {
+                look.open = false;
+                continue;
+            }
             if let Some(t) = frame.get(anchor.id) {
                 look.follow(t, time, anchor, transform, vote);
                 if look.open && now - time < 0.35 && shape(t) != Shape::Block { look.recent_class = true; }
@@ -206,6 +234,40 @@ mod tests {
         let t = last(frames(50))[0];
         assert_eq!(t.kind, 8);
         assert!(turned(t.yaw, odd.yaw) < 1e-3);
+    }
+
+    #[test]
+    fn a_stationary_van_keeps_its_shape_through_a_generic_passenger_car_label() {
+        use crate::analysis::pose::test_pose;
+        let van = test_track(4, 8, 17., -5., 1.57);
+        let last = |shift: f32, length, gap, resume| {
+            let mut stream = Lists::default();
+            let mut route = vec![];
+            for i in 0..=300 {
+                let t = i as f64 * PACKET;
+                let mut car = Track { x: van.x - 2. * t as f32, ..van };
+                if i > 60 {
+                    if i < resume { car.kind = 1; }
+                    car.x += shift;
+                    car.length = length;
+                    car.alert.lead = true;
+                }
+                stream.stage(car).unwrap();
+                stream.commit(t, ());
+                route.push(test_pose(t, 2. * t, 0., 0., gap && i == 150));
+            }
+            settle(&stream, &route, 300, Cow::Borrowed(stream.items(300)))[0]
+        };
+        let shown = last(0., 4.8, false, 301);
+        assert_eq!((shown.kind, shown.id, shown.x, shown.alert.lead), (8, 4, 5., true));
+        for resume in [260, 295, 300, 301] {
+            assert_eq!(last(0., 4.8, false, resume).kind, 8);
+        }
+        for resume in [300, 301] {
+            assert_eq!(last(3., 4.8, false, resume).kind, 1);
+            assert_eq!(last(0., 4.1, false, resume).kind, 1);
+            assert_eq!(last(0., 4.8, true, resume).kind, 1);
+        }
     }
 
     #[test]

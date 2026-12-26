@@ -3,6 +3,8 @@
 //! bump, and its camera looking into a turn. Functions of the log and the
 //! time alone, so a seek shows what playing does.
 use super::obstacles::hump;
+use super::pose::{angle, through, PoseSample, Sampling, REPLAY_INTERVAL};
+use super::route::LocalPose;
 use crate::log::model::{Log, Motion};
 use glam::{Mat4, Vec3};
 
@@ -41,8 +43,38 @@ fn recall(log: &Log, time: f64, memory: f32, arrived: impl Fn(f32) -> f32, pick:
 pub fn lean(log: &Log, time: f64) -> f32 {
     let ease = |t: f32| { let x = t / RECENT; x * x * (3. - 2. * x) };
     let yaw = LOOK * recall(log, time, RECENT, ease, |m| m.yaw_rate);
-    // Lane keeping isn't a turn.
-    yaw.signum() * (yaw.abs() - 0.01).clamp(0., MOST_LEAN)
+    // Ignore lane keeping. Ease into the limit on a tight bend so the
+    // camera doesn't stop turning and start again at a fixed yaw rate.
+    // Start with zero slope. A hard cut into the turn was especially
+    // visible as the steering crossed centre between two bends.
+    let turn = (yaw.abs() - 0.005).max(0.);
+    let start = turn.min(0.03);
+    let turn = turn - start + 0.5 * start * start / 0.03;
+    let ratio = turn / MOST_LEAN;
+    yaw.signum() * turn / (1. + ratio.powi(4)).sqrt().sqrt()
+}
+
+/// Camera yaw relative to the car. Average the last 320 ms of heading
+/// in the pose plane by weighting the changes since each report. A
+/// constant turn then trails by 160 ms. Only the eye turns, so the plan,
+/// the vehicle and the street retain their common display pose.
+pub fn damping(route: &[LocalPose], pose: PoseSample, sampling: Sampling, time: f64) -> f32 {
+    if pose.gap || sampling == Sampling::Live { return 0.; }
+    // Let the weights age on the replay clock even when a packet is
+    // late. Freezing them with the car magnifies the catch-up step.
+    let now = (time - sampling.delay()).max(pose.time);
+    let (mut then, mut heading) = (pose.time, pose.heading);
+    let mut offset = 0.;
+    for p in through(route, pose.time).iter().rev().take(48) {
+        let delta = angle(f64::from(p.heading) - heading);
+        if then - p.time > REPLAY_INTERVAL || !(-0.12..=0.12).contains(&delta) { break; }
+        let age = (now - 0.5 * (then + p.time)) / 0.32;
+        if age >= 1. { break; }
+        offset += delta * (1. - age * age * (3. - 2. * age));
+        if p.gap { break; }
+        (then, heading) = (p.time, f64::from(p.heading));
+    }
+    offset.clamp(-0.12, 0.12) as f32
 }
 
 /// Undamped frequency of the springs, rad/s, their damping ratio, and how
@@ -162,6 +194,34 @@ mod tests {
         // Smoothly, though the reports are 50 ms apart.
         assert!(steps.windows(2).all(|w| (w[1] - w[0]).abs() < 0.004), "{steps:?}");
         assert_eq!(lean(&Log::default(), 1.), 0.);
+    }
+
+    #[test]
+    fn camera_yaw_is_continuous_across_the_angle_wrap_and_a_late_packet() {
+        use crate::analysis::route::add_pose;
+
+        // Cross the heading wrap at a steady half radian per second.
+        // The last packet comes after a pause of almost 100 ms.
+        let mut log = Log::default();
+        for t in (0..=20).map(|i| 0.02 * f64::from(i)).chain([0.499]) {
+            add_pose(&mut log.poses, t, 1, 0., 0., angle(3.05 + 0.5 * t) as f32);
+        }
+        let at = |time: f64| {
+            let p = Sampling::Replay.frame(&log, time, false).1.unwrap();
+            let adjustment = damping(&log.poses, p, Sampling::Replay, time);
+            (p, adjustment, p.heading + f64::from(adjustment))
+        };
+        let (pose, lag, heading) = at(0.456);
+        assert!((lag + 0.08).abs() < 1e-5);
+        assert_eq!(damping(&log.poses, pose, Sampling::Live, 0.456), 0.);
+        assert_eq!(damping(&log.poses, PoseSample { gap: true, ..pose }, Sampling::Replay, 0.456), 0.);
+        assert_eq!(damping(&log.poses[..21], pose, Sampling::Replay, 0.456), lag);
+        let (held, _, before) = at(0.498);
+        let (caught, _, after) = at(0.515);
+        assert_eq!(held, pose);
+        assert!(caught.heading - held.heading > 0.025);
+        assert!(before > heading && (0.006..0.011).contains(&(after - before)));
+        assert_eq!(at(0.456), (pose, lag, heading));
     }
 
     #[test]

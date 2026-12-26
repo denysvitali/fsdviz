@@ -4,31 +4,21 @@ use leptos::prelude::*;
 
 use super::state::State;
 use super::{aria, Icon};
-use crate::ui::forecast::{apart, moving, Chart, LAST};
+use crate::ui::forecast::{apart, moving, readout, Chart, LAST};
 use crate::ui::icons;
 
 #[component]
 pub fn ForecastPanel(s: State) -> impl IntoView {
     let expanded = move || s.cursor.get().is_some();
     let plan = Memo::new(move |_| {
-        let (t, compare) = (s.hud.get(), s.cursor.get().is_some());
-        s.drive.with(|d| d.forecast_at(t, compare))
+        if !expanded() { return None; }
+        let t = s.time.get();
+        s.drive.with(|d| d.forecast_at(t, true))
     });
     let index = move || s.cursor.get().unwrap_or(LAST);
-    // (moving: metres and seconds) or the stationary/no-forecast text.
     let summary = Memo::new(move |_| {
-        plan.with(|p| {
-            let path = p.as_ref().map(|p| p.path.as_slice()).unwrap_or_default();
-            match (moving(path), path.last()) {
-                (Some(e), _) => Ok((
-                    format!("{:.1} m ", e.meters),
-                    format!(" {:.1} s", e.seconds),
-                )),
-                (None, Some(e)) if e.seconds < 0.0 => Ok((format!("{:.1} m ", e.meters), " Path only".into())),
-                (None, Some(_)) => Err("Stationary"),
-                (None, None) => Err("No forecast"),
-            }
-        })
+        let (t, moving) = (s.time.get(), s.playing.get() && !expanded());
+        s.drive.with(|d| readout(&d.log(), t, moving))
     });
     let has_point = Memo::new(move |_| {
         let i = index();
@@ -57,11 +47,13 @@ pub fn ForecastPanel(s: State) -> impl IntoView {
                 on:click=move |_| s.cursor.set(if expanded() { None } else { Some(LAST) })
             >
                 <Icon icon=icons::ROUTE size=16 />
-                <b>"APE"</b>
-                <Show when=move || summary.with(Result::is_ok) fallback=move || summary.get().err()>
-                    {move || summary.get().ok().map(|v| v.0)}
+                <b title="Distance and time refer to the vehicle’s forecast. Pause or open for the current packet.">
+                    {move || summary.with(|r| r.as_ref().map(|v| v.label))}
+                </b>
+                {move || summary.with(|r| r.as_ref().map_or_else(|| "No forecast".to_owned(), |v| v.distance.clone()))}
+                <Show when=move || summary.with(|r| r.as_ref().is_some_and(|v| v.horizon.is_some()))>
                     <span>"·"</span>
-                    {move || summary.get().ok().map(|v| v.1)}
+                    {move || summary.get().and_then(|v| v.horizon)}
                 </Show>
                 <Icon icon=icons::CHEVRON_DOWN size=13 />
             </button>

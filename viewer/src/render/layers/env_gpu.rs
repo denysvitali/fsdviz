@@ -62,6 +62,7 @@ pub struct Kit {
     pub res: Rc<Resources>,
     pub target: Target,
     pub live: bool,
+    anisotropic: bool,
     pub mips: Rc<MipGen>,
 }
 
@@ -69,8 +70,12 @@ impl Kit {
     pub fn new(r: &Renderer) -> Kit {
         Kit {
             device: r.gpu.device.clone(), queue: r.gpu.queue.clone(), res: r.resources().clone(),
-            target: r.target(), live: r.live.is_some(), mips: r.resources().mips.clone(),
+            target: r.target(), live: r.live.is_some(), anisotropic: r.gpu.anisotropic, mips: r.resources().mips.clone(),
         }
+    }
+
+    pub fn anisotropy(&self, samples: u16) -> u16 {
+        if self.anisotropic { samples } else { 1 }
     }
 
     /// scene.wgsl + env_common.wgsl + `src`. Layer bindings use group 1

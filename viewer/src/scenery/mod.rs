@@ -98,7 +98,9 @@ pub struct Scenery {
     /// The log at the last look and for how many frames it stayed.
     loading: (DriveSource, u32),
     solutions: u64,
-    last: Option<((u64, u64, u64), Option<GeoFrame>)>,
+    last: Option<((f64, u64, u64), Option<GeoFrame>)>,
+    replay: Option<f64>,
+    leaving_stop: bool,
     snap: snap::Snap,
     /// The building layer matches the street before the aerial pass.
     pub street: Option<street::Street>,
@@ -153,6 +155,8 @@ impl Scenery {
             loading: Default::default(),
             solutions: 0,
             last: None,
+            replay: None,
+            leaving_stop: false,
             snap: snap::Snap::default(),
             street: None,
             road: None,
@@ -242,7 +246,7 @@ impl Scenery {
     /// frame time and pose for all layers, refined by the road snap and
     /// the manual nudge.
     pub fn geo(&mut self, route: &[Fix], poses: Poses<'_>, pose: Option<&PoseSample>, time: f64) -> Option<GeoFrame> {
-        let key = (time.to_bits(), pose.map_or(0, |p| p.east.to_bits() ^ p.heading.to_bits().rotate_left(1)), pose.map_or(0, |p| p.north.to_bits()));
+        let key = (time, pose.map_or(0, |p| p.east.to_bits() ^ p.heading.to_bits().rotate_left(1)), pose.map_or(0, |p| p.north.to_bits()));
         let frame = match self.last {
             Some((k, frame)) if k == key => frame,
             _ => {
@@ -252,19 +256,34 @@ impl Scenery {
                 }
                 // The solution covers local poses only.
                 let drive = self.drive.as_ref().filter(|_| matches!(poses, Poses::Local(_)));
-                let frame = match (drive, pose) {
+                let raw = match (drive, pose) {
                     (Some(d), Some(p)) => d.at(route, p, time),
                     _ => self.geo.at(route, poses, pose, time),
                 };
+                let frame = raw.map(|current| self.steady(poses, pose, time, current));
+                self.leaving_stop = frame != raw;
                 self.last = Some((key, frame));
                 if let Some(p) = pose.filter(|p| p.heading.is_finite()) {
-                    self.snap.turn(p.heading);
+                    self.snap.advance(p.heading, p.meters);
                 }
                 frame
             }
         };
         let n = NUDGE.with(std::cell::Cell::get);
         frame.map(|f| f.corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
+    }
+
+    /// Only in continuous playback with local odometry. A pair of equal
+    /// positions in a moving stream is common. Require a sustained stop
+    /// before holding the map, then release the difference as we leave.
+    fn steady(&self, poses: Poses<'_>, pose: Option<&PoseSample>, time: f64, current: GeoFrame) -> GeoFrame {
+        let (Some(((t, ..), Some(before))), Poses::Local(local), Some(p)) = (self.last, poses, pose) else { return current };
+        if self.replay != Some(time) || self.solved() || p.gap || time <= t || time - t > 0.25 { return current; }
+        if !self.leaving_stop {
+            let then = local.partition_point(|q| q.time <= p.time - 0.25);
+            if then == 0 || p.meters != local[then - 1].meters { return current; }
+        }
+        current.leaving_stop(before, time - t)
     }
 
     /// Where the map lies around any `pose` of the recording, once it was
@@ -354,6 +373,7 @@ impl Scenery {
     }
 
     pub fn begin_replay(&mut self, time: f64, now: f64, align: bool) {
+        self.replay = Some(time);
         self.snap.begin_replay(time, now, align && self.online());
     }
 
@@ -384,6 +404,8 @@ impl Scenery {
         self.geo.reset();
         (self.drive, self.reloaded, self.loading) = (None, None, Default::default());
         self.last = None;
+        self.replay = None;
+        self.leaving_stop = false;
         self.street = None;
         self.road = None;
         self.path = None;
@@ -427,6 +449,43 @@ mod tests {
         assert_eq!((s.snap.right, s.snap.forward, s.snap.yaw), (1.5, -0.5, 0.02));
         s.step_snap(2.1, 2100., 0., snap::Observation::Between, snap::Clock::Wall);
         assert_eq!((s.snap.right, s.snap.forward, s.snap.yaw), (0., 0., 0.));
+    }
+
+    #[test]
+    fn a_stationary_replay_survives_new_fixes_but_a_seek_or_live_view_uses_the_new_fit() {
+        use crate::analysis::pose::{pose_at, poses_at};
+        use crate::analysis::route::{add_fix, add_pose, geographic};
+        let mut fixes = vec![];
+        let mut poses = vec![];
+        let origin = (47.377_f64.to_radians(), 8.54_f64.to_radians());
+        let mark = geographic(origin, 180., 15.);
+        let (mut replay, mut live) = (Scenery::offline(), Scenery::offline());
+        let mut held = None;
+        let mut drift = 0_f32;
+        for i in 0..=420 {
+            let t = f64::from(i) / 10.;
+            let x = t.min(25.) * 6.;
+            add_pose(&mut poses, t, 1, x as f32, 0., 0.);
+            let (lat, lon) = geographic(origin, x + 0.8, 0.15 * (t - 26.).max(0.));
+            add_fix(&mut fixes, t, lat, lon, 0.);
+            let local = poses_at(&poses, &fixes, t);
+            let p = pose_at(&poses, t);
+            replay.begin_replay(t, t * 1e3, false);
+            let a = replay.geo(&fixes, local, p.as_ref(), t);
+            let b = live.geo(&fixes, local, p.as_ref(), t);
+            if t < 25. { assert_eq!(a, b); }
+            if t >= 26. {
+                let shown = a.unwrap().to_scene(mark.0, mark.1);
+                assert_eq!(shown, *held.get_or_insert(shown));
+                drift = drift.max(b.unwrap().to_scene(mark.0, mark.1).distance(shown));
+            }
+        }
+        assert!(drift > 0.2, "the test fixes must move the raw fit");
+        let t = 33.;
+        let local = poses_at(&poses, &fixes, t);
+        let p = pose_at(&poses, t);
+        replay.begin_replay(t, t * 1e3, false);
+        assert_eq!(replay.geo(&fixes, local, p.as_ref(), t), live.geo(&fixes, local, p.as_ref(), t));
     }
 
     #[test]

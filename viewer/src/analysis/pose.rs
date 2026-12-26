@@ -2,7 +2,7 @@
 //! poses both work; callers pick `poses` when present, else `route`
 //! ([`drive_poses`]).
 use super::route::{route_index, Fix, LocalPose, Pose, Timed};
-use crate::log::{ape::DRIVE, Log};
+use crate::log::{ape::{DRIVE, REVERSE}, Log};
 
 /// An interpolated or copied pose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -176,98 +176,179 @@ pub(super) fn pose_after<P: Pose>(route: &[P], i: usize, time: f64) -> Option<Po
 /// keep updating. At the playhead there is no later sample for the
 /// symmetric filter. Average the travel error over completed intervals
 /// only, relative to the latest motion packet. Never integrate to wall time.
-fn travel_correction(log: &Log, route: &[LocalPose]) -> Option<(f64, f64)> {
-    const WINDOW: f64 = 0.160;
+fn travel_correction(log: &Log, route: &[LocalPose], sampling: Sampling) -> Option<(f64, f64)> {
+    // A replay can absorb a batch delivered together. Keep the car's
+    // shorter history, tighter rejection limits and direction unchanged.
+    let live = sampling == Sampling::Live;
+    let (window, count, interval, tolerance) = match sampling {
+        Sampling::Live => (0.160, 16, 0.080, 0.050),
+        _ => (0.360, 24, REPLAY_INTERVAL, REPLAY_INTERVAL),
+    };
     let last = route.last()?;
     let speed = &log.speed;
     let end = speed.index_at(last.time)?;
     let gear = log.gears.index_at(last.time)?;
-    let mut v = f64::from(*speed.value(end)) / 3.6;
-    if speed.time(end) != last.time || *log.gears.value(gear) != DRIVE || !(0.5..=80.).contains(&v) {
+    let direction = match *log.gears.value(gear) {
+        DRIVE => 1.,
+        REVERSE if !live => -1.,
+        _ => return None,
+    };
+    let rate = |i| direction * f64::from(*speed.value(i)) / 3.6;
+    let moving = if live { 0.5 } else { 0.2 };
+    let mut v = rate(end);
+    if speed.time(end) != last.time || !(moving..=80.).contains(&v) {
         return None;
     }
     let mut anchor = v;
-    let (mut integral, mut error, mut covered) = (0., 0., 0.);
+    // Taper the correction at walking pace so the last centimetres of a
+    // stop don't jump when the speed report crosses the noise floor.
+    let fade = if live { 1. } else { ((v - moving) / 0.25).min(1.) };
+    let (mut integral, mut weight, mut error, mut covered) = (0., 0., 0., 0.);
     let mut moved = false;
-    for (k, pair) in route.windows(2).rev().take(16.min(end)).enumerate() {
+    for (k, pair) in route.windows(2).rev().take(end.min(count)).enumerate() {
         let (a, b) = (&pair[0], &pair[1]);
         let dt = b.time - a.time;
         let j = end - k - 1;
-        if b.gap || dt <= 0. || dt > 0.080 || a.time < log.gears.time(gear) || a.time != speed.time(j) {
+        if b.gap || dt <= 0. || dt > interval || a.time < log.gears.time(gear) || a.time != speed.time(j) {
             break;
         }
-        let before = f64::from(*speed.value(j)) / 3.6;
-        if !(0.5..=80.).contains(&before) { break; }
+        let before = rate(j);
+        if !(moving..=80.).contains(&before) { break; }
         let mean = (before + v) * 0.5;
         let distance = b.meters - a.meters;
         let delta = mean * dt - distance;
-        if delta.abs() > 0.04 + 0.05 * mean { break; }
+        if delta.abs() > 0.04 + tolerance * mean { break; }
         moved |= distance > 0.;
         // Keep the same travel cap for every copy of a repeated pose.
         if !moved { anchor = before; }
         // Weight by time, so a burst of late packets has no extra votes.
-        let span = dt.min(WINDOW - covered);
+        let span = dt.min(window - covered);
         let next = error + delta * (span / dt);
-        integral += (error + next) * 0.5 * span;
+        // In the longer replay window give older intervals less weight.
+        let share = if live { span } else { span * (1. - 0.6 * (covered + 0.5 * span) / window) };
+        integral += (error + next) * 0.5 * share;
+        weight += share;
         error = next;
         covered += span;
-        if covered >= WINDOW { break; }
+        if covered >= window { break; }
         v = before;
     }
-    // Ease in after gaps and require actual travel. At most 20 ms of
-    // measured motion or 60 cm, whichever is smaller.
-    let limit = (0.020 * anchor).min(0.6);
-    moved.then(|| ((integral / covered.max(0.030)).clamp(-limit, limit), anchor))
+    // Require actual travel. At most one buffer of measured movement
+    // (20 ms live), always capped at 60 cm.
+    let limit = (sampling.delay().max(0.020) * anchor).min(0.6);
+    moved.then(|| (fade * (integral / weight.max(0.030)).clamp(-limit, limit), direction * anchor))
 }
 
 /// Shared display pose for registered surfaces, cameras and landmarks.
 /// Leave GPS, bracketed poses and inspection views at their recorded pose.
 pub fn display_pose(log: &Log, poses: Poses<'_>, time: f64, raw: bool) -> Option<PoseSample> {
-    let mut p = with_poses!(poses, route => pose_at(route, time))?;
+    let p = with_poses!(poses, route => pose_at(route, time))?;
     let Poses::Local(route) = poses else { return Some(p) };
     if raw || p.gap || route.last()?.time != p.time { return Some(p); }
-    let Some((ds, speed)) = travel_correction(log, route) else { return Some(p) };
+    Some(corrected(log, route, p, Sampling::Live))
+}
+
+fn corrected(log: &Log, route: &[LocalPose], mut p: PoseSample, sampling: Sampling) -> PoseSample {
+    let Some((ds, speed)) = travel_correction(log, route, sampling) else { return p };
     let (s, c) = p.heading.sin_cos();
-    p.east += ds * c;
-    p.north += ds * s;
+    p.east += ds * speed.signum() * c;
+    p.north += ds * speed.signum() * s;
     p.meters += ds;
     if let Some(i) = log.motion.index_at(p.time).filter(|&i| log.motion.time(i) == p.time) {
         let rate = f64::from(log.motion.value(i).yaw_rate);
         if rate.abs() <= 1. {
-            p.heading = angle(p.heading + rate * (ds / speed));
+            p.heading = angle(p.heading + rate * (ds / speed.abs()));
         }
     }
-    Some(p)
+    p
 }
 
-/// A replay frame can fall between packets. Draw slightly behind the
-/// playhead, so a 60 Hz display advances between observations without
-/// predicting motion. Inspection and live views use the latest sample.
-pub const REPLAY_BUFFER: f64 = 0.024;
-/// Longest interval between packets to draw through, seconds. The recorder
-/// often writes one 50 ms late; a hold there reads as a stutter.
+/// Longest packet interval we draw through, in seconds.
 pub const REPLAY_INTERVAL: f64 = 0.1;
 
-/// The pose `REPLAY_BUFFER` before `time`, between the packets around it.
-/// The later one is past the playhead when a packet came late. Holds at a
-/// gap and at the end of what is loaded.
-pub fn replay_pose(log: &Log, poses: Poses<'_>, time: f64) -> Option<PoseSample> {
-    let latest = display_pose(log, poses, time, false)?;
-    let Poses::Local(route) = poses else { return Some(latest) };
-    let at = time - REPLAY_BUFFER;
-    if latest.gap || route.last()?.time != latest.time {
-        return Some(latest);
+/// Which observations the camera and traffic share. The default replay
+/// can space out packets already received, even when the road is causal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sampling {
+    Live,
+    Replay,
+    Hindsight,
+}
+
+impl Sampling {
+    pub(super) fn delay(self) -> f64 {
+        match self {
+            Self::Live => 0.,
+            // Usually 18 ms apart, but a recorder can deliver three together.
+            Self::Replay => 0.056,
+            // Can finish an interval with a packet beyond the playhead.
+            Self::Hindsight => 0.024,
+        }
     }
-    let Some(i) = route_index(route, at) else { return Some(latest) };
-    let Some(around) = log.poses.get(i..route.len().max(i + 2)) else { return Some(latest) };
-    let broken = |w: &[LocalPose]| w[1].gap || w[1].time <= w[0].time || w[1].time - w[0].time > REPLAY_INTERVAL;
-    if around.len() > 8 || around.windows(2).any(broken) {
-        return Some(latest);
+
+    /// Slice before selecting GPS or local positions. All layers receive
+    /// that same history, including when more of the file is in memory.
+    pub fn frame(self, log: &Log, time: f64, raw: bool) -> (Poses<'_>, Option<PoseSample>) {
+        let poses = poses_at(&log.poses, &log.route, time);
+        let pose = match poses {
+            Poses::Local(route) if !raw && self != Self::Live => self.resample(log, route, time),
+            _ => display_pose(log, poses, time, raw),
+        };
+        (poses, pose)
     }
-    let sample = |j: usize| display_pose(log, Poses::Local(&log.poses[..=j]), log.poses[j].time, false);
-    let (Some(a), Some(b)) = (sample(i), sample(i + 1)) else { return Some(latest) };
-    if a.gap { return Some(latest); }
-    Some(PoseSample { time: at, ..PoseSample::between(&a, &b, (at - a.time) / (b.time - a.time)) })
+
+    fn resample(self, log: &Log, route: &[LocalPose], time: f64) -> Option<PoseSample> {
+        let last = route.last()?;
+        if time - last.time >= 0.5 { return None; }
+        let at = time - self.delay();
+        let available = if self == Self::Hindsight { &log.poses[..] } else { route };
+        let sample = |i: usize| {
+            let p = PoseSample::of(&available[i]);
+            if p.gap { p } else { corrected(log, &available[..=i], p, self) }
+        };
+        // Stay on the new side of a gap as the buffer fills. Falling back
+        // to the newest pose here would make the next frame travel backwards.
+        // A normal interval spans 3–4 reports. Bound even a burst with
+        // thousands of reports packed into a few milliseconds.
+        let mut i = route_index(route, at).unwrap_or(0).max(route.len().saturating_sub(64));
+        if let Some(j) = route[i..].windows(2).rposition(interrupted) { i += j + 1; }
+        if let Some(p) = queued(log, route, i, at, sample) { return Some(p); }
+        let a = sample(i);
+        if a.time >= at || i + 1 == available.len() || interrupted(&available[i..=i + 1]) { return Some(a); }
+        let b = sample(i + 1);
+        Some(PoseSample { time: at, ..PoseSample::between(&a, &b, (at - a.time) / (b.time - a.time)) })
+    }
+}
+
+fn interrupted(pair: &[LocalPose]) -> bool {
+    pair[1].gap || pair[1].time <= pair[0].time || pair[1].time - pair[0].time > REPLAY_INTERVAL
+}
+
+/// After a stall the recorder can stamp hundreds of milliseconds of
+/// movement only microseconds apart. Space those packets along their
+/// measured path, then rejoin the normal clock. Bound the history even
+/// if the recorder keeps repeating a timestamp.
+fn queued(log: &Log, route: &[LocalPose], i: usize, at: f64, sample: impl Fn(usize) -> PoseSample) -> Option<PoseSample> {
+    let start = i.saturating_sub(80);
+    let j = start + route[start..=i].windows(2).rposition(interrupted)? + 1;
+    let first = &route[j];
+    if first.gap || first.time > at || route.get(j + 1)?.time - first.time > 0.008 { return None; }
+    let (mut a, mut when) = (sample(j), first.time);
+    for k in j..=i {
+        if interrupted(route.get(k..=k + 1)?) { break; }
+        let b = sample(k + 1);
+        let speed = f64::from(log.speed.sample(a.time)?.abs()) / 3.6;
+        // Catch up at 1.6× measured speed. A bad position or a stop
+        // must not hold up the rest of the queue.
+        let travel = ((b.meters - a.meters) / speed.max(0.5)).clamp(0., 0.08);
+        let next = b.time.max(when + travel / 1.6);
+        if next > at {
+            return (when > a.time || next > b.time).then(|| PoseSample::between(&a, &b, (at - when) / (next - when)));
+        }
+        if next == b.time && b.time - first.time > 0.04 { break; }
+        (a, when) = (b, next);
+    }
+    None
 }
 
 /// Maps a local point from one camera frame to another in scene
@@ -323,7 +404,7 @@ pub(crate) fn test_stream<T: Copy>(items: &[(f64, T)]) -> crate::log::model::Str
 mod tests {
     use super::*;
     use crate::analysis::route::add_pose;
-    use crate::log::{ape::REVERSE, Motion};
+    use crate::log::Motion;
 
     fn drive(samples: &[(f64, f32)], speed: f32) -> Log {
         let mut log = Log::default();
@@ -343,11 +424,15 @@ mod tests {
     #[test]
     fn replay_resamples_completed_intervals_and_holds_at_a_dropout() {
         let mut log = drive(&[(0., 0.), (0.02, 0.2), (0.04, 0.4), (0.06, 0.6), (0.08, 0.8)], 36.);
-        let frame = |log: &Log, t| replay_pose(log, poses_at(&log.poses, &log.route, t), t).unwrap();
+        let frame = |log: &Log, t| Sampling::Replay.frame(log, t, false).1.unwrap();
         let mid = frame(&log, 0.072);
-        assert!((mid.east - 0.48).abs() < 1e-6);
+        assert!((mid.east - 0.16).abs() < 1e-6);
         assert!((frame(&log, 0.078).east - mid.east - 0.06).abs() < 1e-6);
-        assert_eq!(frame(&log, 0.21), shown(&log, 0.08));
+        let held = frame(&log, 0.21);
+        assert_eq!(held.time, 0.08);
+        assert!((held.east - 0.8).abs() < 1e-6);
+        assert_eq!(held, frame(&log, 0.4));
+        assert!(Sampling::Replay.frame(&log, 0.6, false).1.is_none());
         log.poses[4].east += 10.;
         assert_eq!(frame(&log, 0.072), mid);
         log.poses[3].gap = true;
@@ -355,10 +440,92 @@ mod tests {
     }
 
     #[test]
+    fn replay_advances_at_display_rate_without_reading_past_the_playhead() {
+        let log = drive(&[(0., 0.), (0.018, 0.18), (0.036, 0.36), (0.089, 0.89), (0.105, 1.05), (0.123, 1.23)], 36.);
+        let delay = Sampling::Replay.delay();
+        for hz in [60., 120.] {
+            let mut prev = 0.;
+            for i in 1..=(0.08 * hz) as u32 {
+                let t = delay + f64::from(i) / hz;
+                let (Poses::Local(poses), Some(p)) = Sampling::Replay.frame(&log, t, false) else { panic!() };
+                assert!(poses.last().unwrap().time <= t);
+                assert!((p.east - prev - 10. / hz).abs() < 1e-6);
+                prev = p.east;
+            }
+        }
+        let (t, index) = (0.088, 2);
+        let raw = PoseSample::of(&log.poses[index]);
+        assert_eq!(Sampling::Replay.frame(&log, t, true).1, Some(raw));
+        assert_eq!(Sampling::Live.frame(&log, t, false).1, Some(shown(&log, t)));
+        let prefix = drive(&[(0., 0.), (0.018, 0.18), (0.036, 0.36)], 36.);
+        assert_eq!(Sampling::Replay.frame(&prefix, t, false).1, Sampling::Replay.frame(&log, t, false).1);
+        let end = Sampling::Replay.frame(&prefix, 0.1, false).1.unwrap();
+        assert_eq!(end.time, raw.time);
+        assert!((end.east - raw.east).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_batch_of_late_positions_does_not_whip_the_camera_forward_or_back() {
+        for (gear, direction) in [(DRIVE, 1.), (REVERSE, -1.)] {
+            let mut samples: Vec<_> = (0..=20).map(|i| (f64::from(i) * 0.02, i as f32 * 0.06)).collect();
+            samples.extend([(0.465, 1.2), (0.4653, 1.29), (0.466, 1.35), (0.48, 1.44), (0.5, 1.5)]);
+            samples.iter_mut().for_each(|(_, x)| *x *= direction);
+            let mut log = drive(&samples, 10.8 * direction);
+            log.gears = test_stream(&[(0., gear)]);
+            let mut previous = None::<PoseSample>;
+            for i in 0..=10 {
+                let t = 0.46 + f64::from(i) / 120.;
+                let p = Sampling::Replay.frame(&log, t, false).1.unwrap();
+                assert!((p.meters - p.east * f64::from(direction)).abs() < 1e-6);
+                if let Some(last) = previous {
+                    assert!((0.012..0.04).contains(&(p.meters - last.meters)), "{gear} {t} {last:?} {p:?}");
+                }
+                previous = Some(p);
+            }
+        }
+    }
+
+    #[test]
+    fn a_backlog_after_a_stall_follows_the_recorded_path_and_catches_up() {
+        let mut samples = vec![(0., 0.), (0.02, 0.2)];
+        // A fifth of a second of motion delivered within 3 ms.
+        samples.extend((0..=10).map(|i| (0.24 + 0.0003 * f64::from(i), 0.4 + i as f32 * 0.2)));
+        samples.extend((13..=40).map(|i| (0.02 * f64::from(i), i as f32 * 0.2)));
+        let log = drive(&samples, 36.);
+        let frame = |log: &Log, t| Sampling::Replay.frame(log, t, false).1.unwrap();
+        let mut prev = frame(&log, 0.24);
+        for tick in 1..=64 {
+            let t = 0.24 + f64::from(tick) / 120.;
+            let p = frame(&log, t);
+            assert!(p.time >= prev.time && p.time <= t);
+            assert!((0. ..0.14).contains(&(p.east - prev.east)), "{t} {prev:?} {p:?}");
+            let received = samples.partition_point(|&(time, _)| time <= t);
+            assert_eq!(p, frame(&drive(&samples[..received], 36.), t));
+            prev = p;
+        }
+        assert!((prev.time - (0.24 + 64. / 120. - Sampling::Replay.delay())).abs() < 1e-6);
+    }
+
+    #[test]
+    fn replay_never_rewinds_while_refilling_after_a_break() {
+        let log = drive(&[(0., 0.), (0.02, 0.2), (1., 3.), (1.02, 3.2), (1.04, 3.4), (1.06, 3.6), (1.08, 3.8)], 36.);
+        assert_eq!(Sampling::Replay.frame(&log, 0.8, false).1, None);
+        for start in [0., 1.] {
+            let mut last = start * 3.;
+            for i in 0..=100 {
+                let t = start + f64::from(i) * 0.001;
+                let p = Sampling::Replay.frame(&log, t, false).1.unwrap();
+                assert!(p.east >= last && p.east - last < 0.011, "{t} {last} {p:?}");
+                last = p.east;
+            }
+        }
+    }
+
+    #[test]
     fn replay_draws_through_a_late_packet_but_not_a_dropout() {
         for (late, moves) in [(0.095, true), (0.2, false)] {
             let log = drive(&[(0., 0.), (0.02, 0.2), (0.04, 0.4), (late, late as f32 * 10.), (late + 0.02, late as f32 * 10. + 0.2)], 36.);
-            let frame = |t| replay_pose(&log, poses_at(&log.poses, &log.route, t), t).unwrap();
+            let frame = |t| Sampling::Hindsight.frame(&log, t, false).1.unwrap();
             let (a, b) = (frame(0.07), frame(0.09));
             assert_eq!(b.east > a.east + 0.1, moves);
             assert_eq!(b.time > log.poses[2].time, moves);

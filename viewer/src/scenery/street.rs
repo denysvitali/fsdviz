@@ -199,6 +199,22 @@ impl Survey {
         Some(Estimate { right: f64::from(shifts[0]), yaw, confidence: 0.6 })
     }
 
+    /// After reversing, a narrow lane can be trustworthy before the
+    /// parking hold expires. Require a straight ten metres already driven,
+    /// the same again measured ahead and a plan that agrees with both.
+    /// This only places the map. The road mask keeps its parking width.
+    pub fn straight_exit(self, section: Section, half: [f64; 2], trace: &[[f32; 2]], plan: &crate::log::Forecast, held: f32) -> Option<Street> {
+        if !section.single_lane() || half.into_iter().any(|w| w > 2.6) { return None; }
+        for d in [-10., -5., 5., 10.] {
+            if path_at(trace, d)?.abs() > 0.6 { return None; }
+        }
+        let p = crate::analysis::forecast::samples(plan).into_iter().find(|p| p.z <= -5.)?;
+        if p.x.abs() > 0.5 || (p.x - f64::from(path_at(trace, 5.)?)).abs() > 0.5 { return None; }
+        let street = self.finish(section, half, trace, held)?;
+        let e = street.estimate;
+        (street.straight >= 10. && e.right.abs() <= ONE_WAY_LIMIT && e.yaw.abs() < MAX_YAW).then_some(street)
+    }
+
     /// Fit the difference between the mapped centre and the local
     /// path. Both can bend. Reject competing streets and require
     /// support ahead and behind, even when a tight bend limits range.
@@ -368,6 +384,29 @@ mod tests {
         // Nothing where it says: as without it.
         assert_eq!(own(Some((40., Some(false))), &stacked), Some((0., false)));
         assert_eq!(own(Some((5., Some(true))), &beside), None);
+    }
+
+    #[test]
+    fn only_a_straight_departure_on_one_narrow_lane_can_place_the_map_early() {
+        use crate::log::{Forecast, FORECAST_POINTS, FORECAST_STRIDE};
+        let mut plan = Forecast { duration: 3., data: [0; FORECAST_POINTS * FORECAST_STRIDE] };
+        for (i, row) in plan.data.chunks_exact_mut(FORECAST_STRIDE).enumerate() { row[0] = i as i16 * 100; }
+        let test = |xs: &[f32], width, trace: &[[f32; 2]], plan: &Forecast, section| {
+            let mut survey = Survey::default();
+            for &x in xs { survey.line(Vec2::new(x, 20.), Vec2::new(x, -20.), false, false); }
+            survey.straight_exit(section, [width, 2.25], trace, plan, 0.)
+        };
+        let one = lanes(&[(true, [-1.7, 1.7])]);
+        assert_eq!(test(&[1.5], 2.25, &PATH, &plan, one).unwrap().estimate.right, -1.5);
+        assert!(test(&[1.5], 2.25, &PATH, &plan, town()).is_none());
+        assert!(test(&[1.5], 3.6, &PATH, &plan, one).is_none());
+        assert!(test(&[1.5, -1.], 2.25, &PATH, &plan, one).is_none());
+        for (back, ahead) in [(9., 20.), (20., 9.)] {
+            assert!(test(&[1.5], 2.25, &[[0., back], [0., -ahead]], &plan, one).is_none());
+        }
+        assert!(test(&[1.5], 2.25, &[[1.5, 11.], [0., 0.], [0., -11.]], &plan, one).is_none());
+        for row in plan.data.chunks_exact_mut(FORECAST_STRIDE) { row[1] = 150; }
+        assert!(test(&[1.5], 2.25, &PATH, &plan, one).is_none());
     }
 
     #[test]

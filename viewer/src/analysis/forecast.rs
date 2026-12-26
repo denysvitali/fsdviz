@@ -30,6 +30,42 @@ pub struct RecordedPoint {
     pub speed: Option<f64>,
 }
 
+/// Travel of the reference point (rear axle), in metres. The packet's
+/// distance counter can already be nonzero at the first sample.
+pub fn travel(plan: &Forecast) -> f64 {
+    let d = &plan.data;
+    (f64::from(d[d.len() - FORECAST_STRIDE + 2]) - f64::from(d[2])) / 100.
+}
+
+/// The driving readout needs only the last speed, in km/h. Without
+/// a motion vector a path alone gives no timed speed target.
+pub fn end_speed(plan: &Forecast) -> Option<f64> {
+    (plan.duration > 0.).then(|| f64::from(plan.data[plan.data.len() - FORECAST_STRIDE + 3]) * 0.036)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Bumper {
+    Front,
+    Rear,
+}
+
+/// Which bumper leads the plan. A packet with positions alone has no
+/// body headings. During a shift, don't swing the old plan round to the
+/// other end of the car. Check the first meaningful displacement, as
+/// even a forward plan can end behind the car on a hairpin.
+pub fn leading(plan: &Forecast, gear: u8) -> Option<Bumper> {
+    use crate::log::ape::{DRIVE, REVERSE};
+    if plan.duration <= 0. { return None; }
+    let start = i32::from(plan.data[0]);
+    let first = plan.data.chunks_exact(FORECAST_STRIDE)
+        .map(|row| i32::from(row[0]) - start).find(|x| x.abs() >= 10)?;
+    match gear {
+        DRIVE if first > 0 => Some(Bumper::Front),
+        REVERSE if first < 0 => Some(Bumper::Rear),
+        _ => None,
+    }
+}
+
 pub fn samples(plan: &Forecast) -> Vec<ForecastPoint> {
     let d = |i: usize| plan.data[i] as f64;
     (0..plan.data.len() / FORECAST_STRIDE)
@@ -169,6 +205,23 @@ mod tests {
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 5e-3
+    }
+
+    #[test]
+    fn the_leading_bumper_requires_timing_motion_and_agreement_with_gear() {
+        use crate::log::ape::{DRIVE, PARK, REVERSE};
+        let mut p = plan();
+        assert!(close(travel(&p), 7.8));
+        assert_eq!(leading(&p, DRIVE), Some(Bumper::Front));
+        assert_eq!(leading(&p, REVERSE), None);
+        assert_eq!(leading(&p, PARK), None);
+        for row in p.data.chunks_exact_mut(FORECAST_STRIDE) { row[0] *= -1; }
+        assert_eq!(leading(&p, DRIVE), None);
+        assert_eq!(leading(&p, REVERSE), Some(Bumper::Rear));
+        for duration in [-1., 0.] {
+            p.duration = duration;
+            assert_eq!(leading(&p, REVERSE), None);
+        }
     }
 
     #[test]

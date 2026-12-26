@@ -5,7 +5,7 @@
 //! pass, one instance per tile; composited into the roof photo
 //! (orthophoto.rs) as tiles load. The AP pane draws Esri's credit itself.
 use super::aerial::{
-    credit_triangles, feather, plan, texture_bytes, trust, uv_affine, uv_in, Ease, Pool, RoadMask, View, ANISOTROPY, BASE_ZOOM, ESRI_CREDIT,
+    credit_triangles, feather, grid::Grid, plan, texture_bytes, trust, uv_affine, uv_in, Ease, Pool, RoadMask, View, ANISOTROPY, BASE_ZOOM, ESRI_CREDIT,
     FADE, FAST_ZOOM, MAX_LEAVES, MAX_POINTS, MAX_ZOOM, POOL_BYTES, REACH, SURFACE_FADE,
 };
 use super::barriers::verge;
@@ -27,6 +27,16 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
+
+/// The samples fit in bytes, but the filtered distance must keep fractions
+/// of a byte. Some GPUs round a filtered UNORM result to the nearest 3 cm.
+/// At phone scale that leaves adjacent pixels with identical distances,
+/// then a jump. The shader uses their gradient for the direction of the
+/// sidewalk and the height of the kerb face. Expand only at upload.
+fn distance_field<const N: usize>(pixels: impl ExactSizeIterator<Item = [u8; N]>) -> Vec<[u16; N]> {
+    let linear: [u16; 256] = std::array::from_fn(|i| crate::render::lift::half(i as f32 / 255.));
+    pixels.map(|p| p.map(|c| linear[c as usize])).collect()
+}
 
 /// `Leaf` in aerial.wgsl: north-west, north-east, south-east, south-west
 /// (x, z), uv rectangle, masked flag and `GroundTile::squares` and `steps`. In
@@ -232,6 +242,7 @@ struct Uniform {
     markings: [[f32; 4]; 2],
     far_uv: [[f32; 4]; 2],
     segments: [[u32; 4]; 64],
+    patches: super::aerial::frontage::Patches,
 }
 
 /// Bounds on the nearest path segment per 4 m square around the car.
@@ -377,19 +388,19 @@ impl AerialPainter {
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             // Grazing views smear without it; backends clamp to what they have.
-            anisotropy_clamp: ANISOTROPY as u16,
+            anisotropy_clamp: kit.anisotropy(ANISOTROPY as u16),
             ..Default::default()
         });
         let asphalt = kit.solid([0; 4]);
         let asphalt_sampler = super::road_maps::sampler(&kit, ANISOTROPY as u16);
         let (size, land) = (super::street_map::SIZE, super::street_map::land::SIZE);
         let field = || kit.field_texture(land as u32, 2 * land as u32, wgpu::TextureFormat::Rgba8Unorm, None);
-        let roads = kit.field_texture(size as u32, 2 * size as u32, wgpu::TextureFormat::Rg8Unorm, None);
+        let roads = kit.field_texture(size as u32, 2 * size as u32, wgpu::TextureFormat::Rg16Float, None);
         let (land, kinds) = (field(), field());
         // One sampler for the current and fading scans. Keep the halves
         // independent so turning does not force a new upload each frame.
         let n = verge::SIZE;
-        let kerbs = kit.field_texture(n as u32, (2 * n) as u32, wgpu::TextureFormat::Rgba8Unorm, None);
+        let kerbs = kit.field_texture(n as u32, (2 * n) as u32, wgpu::TextureFormat::Rgba16Float, None);
         let side = paving::SIZE;
         let markings = kit.mask_texture(side as u32, side as u32, &vec![255; side * side]);
         let uniform = kit.uniform("aerial", &Uniform::zeroed());
@@ -542,7 +553,8 @@ impl AerialPainter {
             uniform.kerbs[2 * i..2 * i + 2].copy_from_slice(&scan.rows());
             for (sum, v) in uniform.carry.iter_mut().zip(scan.carry.0.as_flattened()) { *sum += scan.opacity * v; }
             if self.uploaded[i].as_ref().is_some_and(|m| Rc::ptr_eq(m, &scan.mask)) { continue; }
-            self.kit.write_part(&self.kerbs, i as u32, bytemuck::cast_slice(&scan.mask));
+            let pixels = distance_field(scan.mask.iter().copied());
+            self.kit.write_part(&self.kerbs, i as u32, bytemuck::cast_slice(&pixels));
             self.uploaded[i] = Some(scan.mask.clone());
         }
     }
@@ -730,6 +742,7 @@ pub struct Aerial {
     asphalt: Ease,
     sampled: f64,
     divider: Option<Divider>,
+    parking: super::aerial::frontage::ParkingGround,
     /// The roof photo levels' blocks, their tiles, and when (wall clock, ms).
     composed: [Mosaic; 2],
     roof_uniform: orthophoto::Uniform,
@@ -757,6 +770,7 @@ impl Aerial {
             asphalt: Ease::default(),
             sampled: 0.,
             divider: None,
+            parking: Default::default(),
             composed: Default::default(),
             roof_uniform: orthophoto::Uniform::default(),
             pool: Pool::new(POOL_BYTES - orthophoto::BYTES),
@@ -793,6 +807,7 @@ impl Aerial {
         (self.road, self.roofs, self.asphalt) = (Ease::default(), Ease::default(), Ease::default());
         self.sampled = 0.;
         self.divider = None;
+        self.parking = Default::default();
         self.write_roofs(p, orthophoto::Uniform::default());
         self.grove.borrow_mut().presence = 0.;
         if !p.draws.is_empty() || p.show_credit {
@@ -1054,7 +1069,7 @@ impl SceneLayer for Aerial {
         let settled = r.display_mode.uses_map() && r.pavement.as_ref().is_some_and(|p| p.course.is_some());
         let ground = if settled { RoadMask::on_route(route) } else { mask.clone() };
         let frontage = if street.is_some() && !settled {
-            let mut rows = ground.frontage(&[f.tracks, f.parked].concat());
+            let mut rows = ground.frontage(&[f.tracks, &f.parked.missing].concat());
             if f.live_edge && still == 0. && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
                 if let Some(ends) = self.paint.borrow().crossing() {
                     ground.crossing(&mut rows, ends);
@@ -1102,6 +1117,7 @@ impl SceneLayer for Aerial {
         let reach_past_kerb = if street.is_some() || settled { 30. } else { feather.max(4.) }.max([handover, wake].into_iter().flatten().fold(0., |w, [l, r, _]| w.max(f64::from(l.max(r)) + 4.)));
         let hills = (r.lift.placement[0][3] > 0.).then(|| geo.enu_to_scene(r.hillside.anchor).inverse());
         let slopes = r.lift.grade.shows();
+        let mut grids = Vec::with_capacity(if slopes { plan.leaves.len() } else { 0 });
         p.mesh.follow(r, hills.is_some());
         for &leaf in &plan.leaves {
             // Map geometry remains visible while imagery streams or is disabled.
@@ -1138,6 +1154,7 @@ impl SceneLayer for Aerial {
             }
             let (squares, patches) = p.mesh.of(r, hills.as_ref(), leaf, &corners);
             let steps = if slopes { GroundTile::steps(&corners) } else { 1 };
+            if slopes { grids.push(Grid::new(leaf, steps)); }
             leaves.push(Leaf { corners, uv, masked: [f32::from(masked), squares as f32, steps as f32, 0.] });
             // A missing image has a grey stand-in for the vector ground.
             // Leave that part of the roof mosaic transparent.
@@ -1147,6 +1164,15 @@ impl SceneLayer for Aerial {
             // Measure the actual photo, but show only the recorded street
             // until all layers can use the same geographic frame.
             groups.push(GroundTile { group: if preparing { p.blank() } else { group }, corners, squares, steps, visible: true, patches, listed: 0..0 });
+        }
+        if slopes {
+            Grid::join(&mut grids);
+            for ((leaf, draw), grid) in leaves.iter_mut().zip(&mut groups).zip(grids) {
+                let (steps, edges) = grid.layout();
+                draw.steps = steps;
+                leaf.masked[2] = steps as f32;
+                leaf.masked[3] = edges;
+            }
         }
         grove.presence = presence as f32;
         drop(grove);
@@ -1216,7 +1242,8 @@ impl SceneLayer for Aerial {
         let maps = [r.street_map.near.revision, r.street_map.far.revision];
         for (i, map) in [&r.street_map.near, &r.street_map.far].into_iter().enumerate() {
             if p.drawn[i] == maps[i] { continue; }
-            p.kit.write_part(&p.roads, i as u32, &map.texture());
+            let roads = distance_field(map.texture());
+            p.kit.write_part(&p.roads, i as u32, bytemuck::cast_slice(&roads));
             p.kit.write_part(&p.land, i as u32, bytemuck::cast_slice(&map.land.cover));
             p.kit.write_part(&p.kinds, i as u32, bytemuck::cast_slice(&map.land.kinds));
         }
@@ -1253,9 +1280,12 @@ impl SceneLayer for Aerial {
                 }
             }
         }
-        if !settled && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
-            uniform.pull_in = super::aerial::frontage::pull_in(&[f.tracks, f.parked].concat(), f.log.speed.sample(f.time).copied().map(f64::from),
+        if !settled && f.layers.has(Toggle::Tracks) && !f.layers.has(Toggle::SignalsOnly) && !f.layers.raw_raster() {
+            uniform.patches = self.parking.update(f.time, &pose, f.standing);
+            uniform.pull_in = super::aerial::frontage::pull_in(&[f.tracks, &f.parked.missing].concat(), f.log.speed.sample(f.time).copied().map(f64::from),
                 f.log.motion.sample(f.time).map(|m| f64::from(m.yaw_rate)), super::aerial::frontage::earlier(f.log, f.time, f.pose.as_ref()));
+        } else {
+            self.parking = Default::default();
         }
         {
             let mut grove = self.grove.borrow_mut();

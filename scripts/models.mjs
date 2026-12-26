@@ -404,6 +404,15 @@ const RED = "#c4141c", CLEAR = "#c9ced6", AMBER = "#c9761a", DARK = "#101216";
 const RIM = [[0.7, "#1a1c1f"], [0.63, "#b9bfc5"], [0.53, "#868d94"]].map(([r, c]) => [disc(0, 0, r), c, NONE]).concat(
   Array.from({ length: 10 }, (_, i) => [disc(0.41 * cos((i * PI) / 5), 0.41 * sin((i * PI) / 5), 0.065), "#1a1c1f", NONE]),
   [[0.27, "#4c5259"], [0.16, "#c5cad0"]].map(([r, c]) => [disc(0, 0, r), c, NONE]));
+/** The minivan's five split spokes, with the brake disc behind them. */
+const ALLOY = [
+  ...[[0.89, "#202328"], [0.7, "#0e1012"], [0.63, "#858c95"], [0.58, "#252931"], [0.48, "#505358"]].map(([r, c]) => [disc(0, 0, r), c, NONE]),
+  ...Array.from({ length: 5 }, (_, i) => {
+    const a = i * 2 * PI / 5, turn = (x, y) => [x * cos(a) - y * sin(a), x * sin(a) + y * cos(a)];
+    return [-1, 1].map((s) => [poly(turn(0.1, 0), turn(0.23, 0), turn(0.59, 0.12 * s), turn(0.56, 0.20 * s), turn(0.12, 0.10 * s)), "#9098a0", NONE]);
+  }).flat(),
+  [disc(0, 0, 0.16), "#6e747d", NONE], [disc(0, 0, 0.09), "#25292e", NONE],
+];
 /** A lens: dark housing, then its lit cells. */
 const lens = (outline, ...cells) => [[outline, DARK, NONE], ...cells.map(([d, c]) => [d, c, LAMP])];
 /** The right half of a plate with nobody's number. It reads the same mirrored, as the left one is. */
@@ -438,7 +447,7 @@ function lettering(words, h, colour, x = 0, y = 0) {
  * `tones` are more colours to repaint, each with the shade it keeps. `coat`
  * colours that paint for good. `livery` (`side`, `back`, `front`, `top`) and
  * `words` ({ on, at, h, text, colour }) go over it, never over glass or trim.
- * `rims` paints `RIM` on the wheels of `axles`.
+ * `rims` paints the wheel faces of `axles`, in units of tyre radius.
  */
 async function skin(mesh, { colour, rough }, spec) {
   const { size, paint, tones = [], belt, wheel, wrap = 0.25, coat, livery, words = [], axles, rims } = spec;
@@ -466,7 +475,7 @@ async function skin(mesh, { colour, rough }, spec) {
       back: () => n[2] > 0.25 && read(x - a, y - b), front: () => n[2] < -0.25 && read(a - x, y - b),
     })[on]();
   }));
-  const rim = rims && await sheet(RIM, [-1, -1, 1, 1], 200);
+  const rim = rims && await sheet(rims, [-1, -1, 1, 1], 200);
   const tint = coat && [1, 3, 5].map((i) => parseInt(coat.slice(i, i + 2), 16) / 255);
   const shades = [[paint, 1], ...tones];
   const texel = (o, p, n) => {
@@ -921,7 +930,7 @@ const BUS = ["blue-city-bus", "e1d3edad453ec3a34b1675040b4784bd462e9b3d68e8bfb9d
   front: [[box2(0.77, 0.54, 0.87, 0.63, 0.045), CLEAR, LAMP], [box2(0.94, 0.54, 1.05, 0.64, 0.05), CLEAR, LAMP]],
 }];
 const TRUCK = ["electric-semi-truck", "083490ca1bbddc33b64c5c3f452b1b60b13cfe254548e676ed193646f9bc05d2", {
-  length: 6, stretch: [1, 1.06], axles: [[-1.95, 0.505], [2.071, 0.53]], inner: 0.6, rims: true, paint: [200, 204, 208], belt: () => 1.6,
+  length: 6, stretch: [1, 1.06], axles: [[-1.95, 0.505], [2.071, 0.53]], inner: 0.6, rims: RIM, paint: [200, 204, 208], belt: () => 1.6,
   side: [...seams(0.98, 2.62, -1.34), ...seams(0.98, 1.7, -2.7), [box2(-2.7, 0.976, -1.34, 0.984), "#15171a", NONE], ...handles(1.73, -1.62), ...seams(0.36, 0.92, -0.9, 0.25, 1.3)],
   front: [[box2(-0.1, 0.905, 0.62, 0.925), CLEAR, LAMP], [box2(0.955, 0.5, 0.99, 0.86, 0.015), CLEAR, LAMP]],
 }];
@@ -946,10 +955,23 @@ const MODELS = {
   }),
   van: () => vehicle("van", ...VAN),
   minivan: () => vehicle("minivan", "electric-minivan", "9d46c375de7a49c5960ff9f890ab1a34e58776fe9ee07969edaba95802f1bd84", {
-    length: 5, stretch: [0.9, 0.92], axles: [[-1.675, 0.39], [1.705, 0.39]], inner: 0.7, paint: [218, 226, 226], tones: [[[160, 200, 188], 0.72], [[110, 135, 130], 0.72]], belt: () => 1.2,
+    length: 5, stretch: [0.9, 0.92], axles: [[-1.675, 0.39], [1.705, 0.39]], inner: 0.7, rims: ALLOY, paint: [218, 226, 226], tones: [[[160, 200, 188], 0.72], [[110, 135, 130], 0.72]], belt: () => 1.2,
     back: [blank(0.3, 1.92), [box2(-0.1, 0.24, 1.4, 0.42), "#1c1f23", NONE], line(-0.1, 0.62, 0.8, 0.63), line(0.8, 0.62, 0.81, 1.02), [poly([-0.1, 1.25], [0.78, 1.25], [0.7, 1.78], [0.66, 1.82], [-0.1, 1.84]), "#0b0d10", GLASS], ...plate(0.8), ...tail(0.5, 1.1, 1.03, 1.18)],
     front: [white(box2(-0.1, 0.2, 1.4, 0.74)), [box2(-0.1, 0.34, 0.62, 0.52, 0.05), "#17191c", NONE], [box2(-0.1, 0.978, 0.9, 0.994), CLEAR, LAMP], [box2(0.56, 0.93, 0.86, 0.95, 0.008), CLEAR, LAMP]],
-    side: [white(box2(-2.6, 0.3, 2.6, 0.78)), ...seams(0.35, 1.2, -0.95, 0.12, 1.2), ...handles(1, -0.14, 0.22)],
+    side: [
+      white(box2(-2.6, 0.3, 2.6, 1.2)),
+      [box2(-1.34, 0.14, 1.36, 0.32), "#242930", NONE],
+      // Recesses of the sliding door, including its runner and pulls.
+      ...[-0.95, 0.12, 1.2].map((z) => line(z - 0.009, 0.32, z + 0.009, 1.22)),
+      line(-0.94, 0.34, 1.2, 0.36), line(1.2, 1.045, 2.25, 1.075),
+      ...[-0.14, 0.22].map((z) => [box2(z - 0.019, 0.96, z + 0.22, 1.031, 0.03), "#444750", NONE]),
+      ...handles(1, -0.14, 0.22),
+      [poly([-1.85, 1.2], [-1.05, 1.76], [-0.79, 1.86], [1.98, 1.86], [2.24, 1.81], [2.24, 1.2]), "#131821", NONE],
+      [poly([-1.74, 1.24], [-1.04, 1.73], [-0.79, 1.81], [0.04, 1.81], [0.04, 1.24]), "#233141", GLASS],
+      [box2(0.2, 1.24, 1.14, 1.81, 0.04), "#1c2734", GLASS],
+      [box2(1.25, 1.24, 2.13, 1.8, 0.07), "#1c2734", GLASS],
+      [box2(-1.78, 1.185, 2.2, 1.2), "#747981", NONE],
+    ],
   }),
   bus: () => vehicle("bus", ...BUS),
   truck: () => vehicle("truck", ...over(TRUCK, { finish: async (nodes, skins) => { await equip((uv) => mirrors(uv, 1.25, 2.5, -2.74))(nodes, skins); await trailer(nodes, skins); } })),

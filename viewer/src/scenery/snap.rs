@@ -117,6 +117,15 @@ pub struct Estimate {
     pub confidence: f64,
 }
 
+impl Estimate {
+    /// A first street match on leaving a space still has some of the
+    /// uncertainty of the parking lanes. Restore full weight as they settle.
+    pub fn leaving(mut self, parking: f32) -> Self {
+        self.confidence *= 1. - f64::from(parking.min(0.5));
+        self
+    }
+}
+
 /// A lane edge in the scene frame (x right, −z forward). `painted`: the
 /// car reports a solid or broken line, not a kerb or unmarked edge.
 #[derive(Clone, Debug, PartialEq)]
@@ -495,6 +504,10 @@ impl std::fmt::Display for Nudge {
 const SETTLE: f64 = 0.38;
 /// Replay seconds to ease out what a new tile changed in a solved drive.
 const REFINE: f64 = 4.;
+/// Below this speed (m/s), spend the correction in proportion to
+/// distance driven. A newly identified street must not slide past a
+/// stopped car or travel sideways faster than a parking manoeuvre.
+const FOLLOW_SPEED: f64 = 4.;
 /// Without estimates the confidence fades over this many seconds and the
 /// held correction over [`HOLD`].
 const FADE: f64 = 5.0;
@@ -533,6 +546,9 @@ pub struct Snap {
     at: Option<(f64, f64)>,
     /// The car's heading that `right` and `forward` refer to.
     heading: Option<f64>,
+    /// Distance at the current pose and at the last alignment step.
+    metres: Option<f64>,
+    applied: Option<f64>,
     /// The last estimate's absolute target: the next must agree.
     tracking: Tracking,
     motion: Motion,
@@ -670,6 +686,11 @@ impl Snap {
         matches!(self.motion, Motion::Preparing(_) | Motion::Gliding(_))
     }
 
+    pub(super) fn advance(&mut self, heading: f64, metres: f64) {
+        self.metres = Some(metres);
+        self.turn(heading);
+    }
+
     /// GPS is off by about the same metres on the ground through a turn.
     /// Keep the correction there instead of swinging the map with the car.
     pub fn turn(&mut self, heading: f64) {
@@ -696,7 +717,7 @@ impl Snap {
     pub fn step(&mut self, time: f64, now: f64, quality: f32, sample: Observation, clock: Clock) {
         let fresh = self.at.is_none_or(|(t, _)| (time - t).abs() > JUMP) || quality < 0.3 || !time.is_finite();
         if fresh {
-            *self = Snap { at: Some((time, now)), heading: self.heading, solved: self.solved, ..Snap::default() };
+            *self = Snap { at: Some((time, now)), heading: self.heading, metres: self.metres, solved: self.solved, ..Snap::default() };
             if quality < 0.3 {
                 return;
             }
@@ -714,6 +735,12 @@ impl Snap {
         if elapsed > 0. {
             self.motion = Motion::Following;
         }
+        let distance = self.metres.zip(self.applied).map(|(now, then)| (now - then).max(0.));
+        self.applied = self.metres;
+        let travel = match (clock, self.solved, distance) {
+            (Clock::Replay, false, Some(d)) => elapsed.min(d / FOLLOW_SPEED),
+            _ => elapsed,
+        };
         self.at = Some((time, now));
         self.tracking = match sample {
             Observation::Between => self.tracking,
@@ -743,7 +770,8 @@ impl Snap {
                     (Clock::Replay, Motion::Acquiring | Motion::Preparing(_)) => delta,
                     (Clock::Replay, Motion::Gliding(_)) => delta * k,
                     (Clock::Replay, Motion::Following) => {
-                        let limit = speed * elapsed;
+                        // A normal street fit carries weight 0.75.
+                        let limit = speed * travel * (e.confidence / 0.75).min(1.);
                         (delta * (1. - (-elapsed / ease).exp())).clamp(-limit, limit)
                     }
                 };
@@ -751,7 +779,7 @@ impl Snap {
                 if self.solved {
                     self.forward += approach(-self.forward, 0.7);
                 } else {
-                    self.forward *= (-elapsed / DRIFT).exp();
+                    self.forward *= (-travel / DRIFT).exp();
                 }
                 self.yaw = (self.yaw + approach(e.yaw - self.yaw, 0.009)).clamp(-MAX_YAW, MAX_YAW);
                 let arrived = (e.right - self.right).abs() < 0.03 && (e.yaw - self.yaw).abs() < 5e-4;
@@ -761,7 +789,7 @@ impl Snap {
             }
             Tracking::Gap | Tracking::Held(_) | Tracking::Candidate(..) => {
                 self.confidence *= (-dt / FADE).exp();
-                let hold = if paused { (-dt / SETTLE).exp() } else { (-elapsed / HOLD).exp() };
+                let hold = if paused { (-dt / SETTLE).exp() } else { (-travel / HOLD).exp() };
                 for v in [&mut self.right, &mut self.forward, &mut self.yaw] {
                     *v = if v.abs() < ARRIVED { 0. } else { *v * hold };
                 }
@@ -839,6 +867,29 @@ mod tests {
                 s.step(10.1, 100. + f64::from(i) * 1000. / 60., 1., seen(), Clock::Replay);
             }
             assert_eq!((s.right, s.forward, s.yaw), (0., 0., 0.), "{street:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_match_uses_the_same_ground_at_rest_and_at_any_refresh_rate() {
+        let road = Estimate { right: 3., yaw: 0.04, confidence: 1. };
+        let follow = |hz: i32| {
+            let mut s = Snap::default();
+            s.advance(0., 12.);
+            s.step(0., 0., 1., Observation::Between, Clock::Replay);
+            for i in 1..=4 * hz {
+                let t = f64::from(i) / f64::from(hz);
+                s.advance(0., 12. + (t - 2.).max(0.));
+                s.step(t, t * 1000., 1., Observation::Street(road), Clock::Replay);
+                if t <= 2. { assert_eq!((s.right, s.yaw), (0., 0.)); }
+            }
+            (s.right, s.yaw)
+        };
+        let (right, yaw) = follow(10);
+        assert!(right > 0. && right <= 0.351 && yaw > 0. && yaw <= 0.00451);
+        for hz in [30, 60, 120] {
+            let (x, angle) = follow(hz);
+            assert!((x - right).abs() < 1e-6 && (angle - yaw).abs() < 1e-6);
         }
     }
 

@@ -600,10 +600,6 @@ impl RasterCache {
         self.0.borrow().entries.contains_key(&offset)
     }
 
-    pub(crate) fn has_wanted(&self) -> bool {
-        !self.0.borrow().wanted.is_empty()
-    }
-
     #[cfg(any(test, target_arch = "wasm32"))]
     pub(crate) fn take_wanted(&self) -> Vec<u64> {
         std::mem::take(&mut self.0.borrow_mut().wanted)

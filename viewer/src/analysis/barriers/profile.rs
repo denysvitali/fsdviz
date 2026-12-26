@@ -1,0 +1,194 @@
+//! Compare road edges at the same place in the pose plane. The previous
+//! two *unfiltered* fits vote with the new one. A corrected edge is never
+//! fed back as evidence, so a seek can reproduce the whole decision.
+use super::memory::{CELL, SIZE};
+use super::outline::Lip;
+use glam::Vec2;
+use std::collections::VecDeque;
+
+/// The two states used for drawing and the two preceding the first.
+pub(super) const SCANS: usize = 4;
+/// Don't borrow from across a break in the scans, or from the far side
+/// of a narrow island. Metres, seconds.
+const REACH: f32 = 0.65;
+// Fits are a metre apart. Two metres can take several seconds at
+// a junction. Memory separately resets on a break in the pose plane.
+const AGE: f64 = 4.;
+const BUCKET: f32 = 2.;
+const SIDE: usize = (CELL * SIZE as f32 / BUCKET) as usize;
+
+struct Profile {
+    corner: [i32; 2],
+    time: f64,
+    rows: Vec<Vec<[Lip; 2]>>,
+}
+
+impl Profile {
+    fn new(corner: [i32; 2], time: f64, lines: &[Vec<Lip>]) -> Self {
+        let mut rows = vec![vec![]; SIDE * SIDE];
+        for pair in lines.iter().flat_map(|l| l.windows(2)) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.sure.min(b.sure) < 0.5 { continue; }
+            let [x, y] = bucket(0.5 * (a.at + b.at));
+            if x < SIDE && y < SIDE { rows[y * SIDE + x].push([a, b]); }
+        }
+        Self { corner, time, rows }
+    }
+
+    /// Match the perpendicular foot, never the nearest post. A new scan
+    /// usually resamples the line at a different phase. The direction is
+    /// significant because land always lies on the same side.
+    fn sample(&self, corner: [i32; 2], at: Vec2, along: Vec2) -> Option<Lip> {
+        let shift = Vec2::from([0, 1].map(|i| (corner[i] - self.corner[i]) as f32 * CELL));
+        let p = at + shift;
+        let [x, y] = bucket(p);
+        let mut best = (REACH * REACH, None);
+        let around = |i: usize| i.saturating_sub(1)..i.saturating_add(2).min(SIDE);
+        for row in around(y) {
+            for col in around(x) {
+                for &[a, b] in &self.rows[row * SIDE + col] {
+                    let d = b.at - a.at;
+                    let len = d.length_squared();
+                    if len < 1e-5 || d.dot(along) < 0.8 * len.sqrt() { continue; }
+                    let t = (p - a.at).dot(d) / len;
+                    if !(0. ..=1.).contains(&t) { continue; }
+                    let foot = a.at + d * t;
+                    let off = foot.distance_squared(p);
+                    if off < best.0 {
+                        let mix = |a: f32, b: f32| a + t * (b - a);
+                        best = (off, Some(Lip {
+                            at: foot - shift,
+                            height: mix(a.height, b.height), kerb: mix(a.kerb, b.kerb), tall: mix(a.tall, b.tall),
+                            ..if t < 0.5 { a } else { b }
+                        }));
+                    }
+                }
+            }
+        }
+        best.1
+    }
+}
+
+fn bucket(p: Vec2) -> [usize; 2] {
+    (p / BUCKET + SIDE as f32 * 0.5).to_array().map(|v| v.floor() as usize)
+}
+
+#[derive(Default)]
+pub(super) struct Recent(VecDeque<Profile>);
+
+impl Recent {
+    pub fn update(&mut self, corner: [i32; 2], time: f64, lines: &mut [Vec<Lip>]) {
+        let latest = Profile::new(corner, time, lines);
+        if self.0.len() == 2 {
+            let a = self.0.pop_front().unwrap();
+            let b = &self.0[0];
+            if time - a.time <= AGE {
+                for line in lines.iter_mut().filter(|l| l.len() >= 3) {
+                    // Keep joints and the closing point of an island intact.
+                    let mut start = line[0].at;
+                    for i in 1..line.len() - 1 {
+                        let mut p = line[i];
+                        let along = (line[i + 1].at - start).normalize_or_zero();
+                        start = p.at;
+                        if p.sure < 0.5 { continue; }
+                        let Some(first) = a.sample(corner, p.at, along) else { continue };
+                        let Some(last) = b.sample(corner, p.at, along) else { continue };
+                        // Keep a correction small and across the edge. A
+                        // translating or turning car never drags its kerb.
+                        let normal = along.perp();
+                        let offset = ((first.at + last.at - 2. * p.at).dot(normal) / 3.).clamp(-0.15, 0.15);
+                        p.at += normal * offset;
+                        // Wait for a second observation before reclassifying
+                        // a continuous kerb or erasing a continuous face. An
+                        // opening in the outline itself is always respected.
+                        let high = |v: Lip| v.height > 0.3;
+                        if high(first) == high(last) {
+                            if first.face == last.face { p.face = last.face; }
+                            let weight = if high(last) == high(p) { 0.45 } else { 0. };
+                            let mix = |now: f32, a: f32, b: f32| weight * now + (1. - weight) * (a * 0.4 + b * 0.6);
+                            p.height = mix(p.height, first.height, last.height);
+                            p.kerb = mix(p.kerb, first.kerb, last.kerb);
+                            p.tall = mix(p.tall, first.tall, last.tall);
+                        }
+                        line[i] = p;
+                    }
+                }
+            }
+        }
+        self.0.push_back(latest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::barriers::outline::Face;
+
+    // One straight edge in a moving grid. Resample it out of phase on
+    // alternate scans so a nearest-point match would pull it lengthways.
+    fn edge(i: i32, height: f32) -> ([i32; 2], Vec<Lip>) {
+        let x = if i % 2 == 0 { 0.06 } else { -0.06 };
+        let line = (-12..=12).map(|k| Lip {
+            at: Vec2::new(x - i as f32 * CELL, 0.5 * k as f32 + 0.23 * (i % 2) as f32),
+            height, face: if height < 0.3 { Face::Edge } else { Face::Wall },
+            sure: 1., ..Default::default()
+        }).collect();
+        ([i, 0], line)
+    }
+
+    #[test]
+    fn the_same_edge_in_a_moving_grid_waits_for_a_second_observation() {
+        let play = |from, observations: &[f32]| {
+            let mut history = Recent::default();
+            observations.iter().enumerate().map(|(i, &h)| {
+                let i = i as i32 + from;
+                let (corner, line) = edge(i, h);
+                let mut lines = [line];
+                let along = lines[0][12].at.y;
+                history.update(corner, f64::from(i) / 4., &mut lines);
+                let point = lines[0][12];
+                assert_eq!(point.at.y, along);
+                if i >= from + 2 { assert!((point.at.x + i as f32 * CELL).abs() < 0.021); }
+                (point.height > 0.3, point.face)
+            }).collect::<Vec<_>>()
+        };
+        let observations = [0.1, 0.1, 1.4, 0.1, 1.4, 1.4, 1.4, 0.1, 1.4, 1.4, 0.1, 0.1];
+        let seen = play(0, &observations);
+        assert_eq!(seen[2], (false, Face::Edge));
+        assert_eq!(seen[5], (true, Face::Wall));
+        assert_eq!(seen[7], (true, Face::Wall));
+        assert_eq!(seen[11], (false, Face::Edge));
+        assert_eq!(seen[8..], play(6, &observations[6..])[2..]);
+    }
+
+    #[test]
+    fn a_slow_approach_does_not_replace_a_kerb_on_one_high_return() {
+        let mut recent = Recent::default();
+        for (i, (time, height)) in [(0., 0.1), (1., 0.1), (2.3, 0.6), (3.8, 0.6)].into_iter().enumerate() {
+            let (corner, line) = edge(i as i32, height);
+            let mut lines = [line];
+            recent.update(corner, time, &mut lines);
+            assert_eq!(lines[0][12].height > 0.3, i == 3);
+        }
+    }
+
+    #[test]
+    fn an_island_opening_or_scan_gap_never_inherits_a_wall() {
+        for mode in 0..3 {
+            let mut recent = Recent::default();
+            for i in 0..3 {
+                let (corner, mut line) = edge(i, if i == 2 { 0.1 } else { 1.5 });
+                if i == 2 && mode == 0 { line.reverse(); }
+                let time = if i == 2 && mode == 1 { 8. } else { f64::from(i) * 0.1 };
+                let mut lines = if i == 2 && mode == 2 { vec![line[..6].to_vec(), line[18..].to_vec()] } else { vec![line] };
+                recent.update(corner, time, &mut lines);
+                if i != 2 { continue; }
+                if mode == 2 {
+                    assert!(lines.iter().flatten().all(|p| p.at.y.abs() > 2.));
+                } else {
+                    assert!(lines.iter().flatten().all(|p| p.height == 0.1));
+                }
+            }
+        }
+    }
+}

@@ -61,6 +61,7 @@ struct VertexOut {
     @location(4) local: vec3f,
     @location(5) @interpolate(flat) lamps: vec4f,
     @location(6) ray: vec3f, // from the eye, in model space
+    @location(7) wheel_height: f32,
 }
 
 @vertex
@@ -84,9 +85,18 @@ fn model_vertex(v: VertexIn) -> VertexOut {
     out.tint = instances[i].tint;
     out.local = v.position.xyz;
     out.lamps = instance_lamps(i);
+    out.wheel_height = -1.;
     if (REPLAY) {
         let ray = world.xyz - frame.camera.xyz;
         out.ray = vec3f(dot(ray, model[0].xyz), dot(ray, model[1].xyz), dot(ray, model[2].xyz)) * inv_scale2;
+        // Axles, wheels and brakes precede the steering column (wheels.rs).
+        // Measure from this car's floor, after the wheel has turned. A
+        // parked van can stand a metre higher than the recording car.
+        if (v.position.w > 0. && v.position.w < 7.) {
+            let root = instances[i - u32(v.position.w)].model;
+            let up = root[1].xyz;
+            out.wheel_height = max(0., dot(world.xyz - root[3].xyz, up) / max(1e-5, dot(up, up)));
+        }
     }
     return out;
 }
@@ -832,6 +842,22 @@ fn unlit_model(in: VertexOut, base: vec4f) -> vec4f {
     return vec4f(c * base.a, base.a);
 }
 
+// Joints in a plain cast wall and its shorter coping stones. Lay them
+// out on the ground axes so matching, trimming or splitting a scan never
+// restarts the pattern. Blend across the diagonal and fade below a pixel.
+fn cast_wall(in: VertexOut, pixel: f32) -> vec3f {
+    let coping = in.lamps.x < 0.5;
+    let lit = wall(in.world, normalize(in.normal), 8. * in.lamps.z, 0., coping, pixel);
+    let length_m = select(3.2, 1.6, coping);
+    let bay = ground_enu(in.world.xz) / length_m;
+    let edge = abs(fract(bay + 0.5) - 0.5) * length_m;
+    let cut = vec2f(1.) - smoothstep(vec2f(0.004), vec2f(0.013 + 0.75 * pixel), edge);
+    let along = smoothstep(0.2, 0.8, in.lamps.y);
+    let joint = mix(cut.y, cut.x, along) * min(1., 0.028 / max(pixel, 0.001));
+    let tone = mix(cloud_hash(vec2f(7., floor(bay.y))), cloud_hash(vec2f(floor(bay.x), 13.)), along);
+    return lit * vec3f(0.87, 0.89, 0.93) * (0.96 + 0.08 * tone - 0.43 * joint);
+}
+
 fn shade_model(in: VertexOut, front: bool) -> vec4f {
     let paint = model_paint(in);
     if (material.flags.x > 0.5) {
@@ -844,9 +870,9 @@ fn shade_model(in: VertexOut, front: bool) -> vec4f {
     if (material.lamp.surface == 11u) {
         let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
         if (in.lamps.w > 0.5) {
-            // Measured faces (render/layers/barriers.rs): face or coping and
-            // its height. Nothing says what they are made of.
-            let lit = wall(in.world, normalize(in.normal), 8. * in.lamps.z, 0., in.lamps.x < 0.5, pixel);
+            // Measured faces (render/layers/barriers.rs). A neutral finish
+            // throughout as the reports say nothing about material.
+            let lit = cast_wall(in, pixel);
             return vec4f(finish(mix(lit, air(in.world), haze(in.world))), 1.);
         }
     }
@@ -889,6 +915,7 @@ fn cabin(p: vec3f, ray: vec3f, pixel: f32, light: vec3f) -> vec3f {
 fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, footprint: vec2f) -> vec4f {
     let mask = paint.mask;
     let shell = material.flags.y > 1.5;
+    let wheel = shell && in.wheel_height >= 0.;
     let n = normalize(select(-in.normal, in.normal, front));
     let v = normalize(frame.camera.xyz - in.world);
     let n_dot_v = max(dot(n, v), 0.05);
@@ -897,10 +924,12 @@ fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, fo
     let roughness = mix(0.6, clamp(material.pbr.y * pbr.y, 0.045, 1.), mask.r);
     var base = paint.base;
     var metallic = saturate(material.pbr.x * pbr.x) * mask.r;
+    var pale_paint = 0.;
     if (shell) {
         // Flakes in greys and colours, solid whites.
         let light = dot(base.rgb, vec3f(0.2126, 0.7152, 0.0722));
         metallic = 0.55 * mask.r * (1. - smoothstep(0.40, 0.70, light));
+        pale_paint = mask.r * smoothstep(0.15, 0.65, light);
     }
     // A matte finish has less coat (Finish in material.rs). Windows and
     // lenses are as smooth as the coat.
@@ -926,6 +955,10 @@ fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, fo
         let spread = sqrt(sqrt(roughness * roughness * roughness * roughness + footprint.x));
         let sheen = (f0 + (1. - f0) * grazing * (1. - coat)) * ggx(n_dot_h, spread) * visibility;
         direct = (diffuse / PI + sheen / (1. + 0.6 * sheen)) * incident;
+        // Leave headroom for panel highlights on sunlit whites.
+        direct *= 1. - 0.48 * pale_paint;
+        // A recessed wheel sees less sun towards the top of its arch.
+        if (wheel) { direct *= 0.57 - 0.38 * smoothstep(0.36, 0.68, in.wheel_height); }
         // The sun's image in the coat, far wider and dimmer than the real one:
         // that clips to a hard white patch. A Gaussian lobe has no long tail
         // that would smear it over a flat window.
@@ -963,7 +996,9 @@ fn recorded_model(in: VertexOut, front: bool, paint: ModelPaint, lamp: vec4f, fo
 
     // Wheel arches and sills see little of the sky. What the coat mirrors
     // there is dark already.
-    let contact = 0.36 + 0.64 * smoothstep(0., 0.62, in.world.y);
+    let height = select(in.world.y, in.local.y, shell);
+    let tyre = 0.23 + 0.45 * smoothstep(0., 0.55, in.wheel_height);
+    let contact = select(0.36 + 0.64 * smoothstep(0., 0.62, height), tyre, wheel);
     // And a cool rim along roof and shoulders its outline.
     let graze = 1. - n_dot_v;
     let rim = vec3f(0.10, 0.16, 0.30) * (night * coat * graze * graze * saturate(0.12 + 1.1 * n.y));
@@ -1171,12 +1206,11 @@ struct ShadowIn {
 }
 
 @vertex
-fn vs_shadow(v: ShadowIn) -> @builtin(position) vec4f {
+fn vs_shadow(v: ShadowIn) -> Caster {
     let i = own(v.instance, v.position);
     let model = instances[i].model;
-    // The shadow of a fading copy sinks into the ground.
     let p = model * vec4f(v.position.xyz, 1.0);
-    return frame.shadow * vec4f(p.x, p.y * presence(instances[i].tint), p.zw);
+    return caster(p.xyz, presence(instances[i].tint));
 }
 
 @vertex

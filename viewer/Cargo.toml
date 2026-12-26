@@ -58,7 +58,7 @@ web-sys = { version = "0.3", features = [
   "EventTarget", "Event", "MouseEvent", "PointerEvent", "WheelEvent", "AddEventListenerOptions", "CssStyleDeclaration",
   "KeyboardEvent", "DragEvent", "DataTransfer", "DomRect", "HtmlAnchorElement", "HtmlVideoElement", "HtmlMediaElement", "Url",
   "CanvasRenderingContext2d", "CanvasGradient", "ImageData", "TextMetrics", "ContextAttributes2d",
-  "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamTrack", "CanvasCaptureMediaStreamTrack", "BlobEvent",
+  "MediaRecorder", "MediaRecorderOptions", "MediaStream", "MediaStreamTrack", "BlobEvent",
   "RecordingState", "RequestInit", "RequestCache", "Headers",
   "Cache", "CacheStorage", "RequestMode", "RequestCredentials", "ReferrerPolicy", "Location", "Navigator",
   "MessageChannel", "MessagePort",

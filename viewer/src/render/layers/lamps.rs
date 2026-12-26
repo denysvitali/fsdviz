@@ -52,7 +52,7 @@ pub struct Lamp {
 impl Lamp {
     fn new(at: Vec2, toward: Vec2, class: Class, amber: f32) -> Self {
         let (height, arm) = match class {
-            Class::Footway | Class::Cycleway | Class::Track | Class::Service | Class::Living => (4.6, 0.),
+            Class::Footway | Class::Cycleway | Class::Track | Class::Service | Class::Restricted | Class::Living => (4.6, 0.),
             Class::Residential | Class::Unclassified => (6.4, 0.9),
             Class::Tertiary => (7.6, 1.4),
             _ => (8.8, 1.9),
@@ -139,7 +139,7 @@ fn half_width(class: Class, width: f32) -> f32 {
     let usual = match class {
         Class::Footway | Class::Cycleway => 1.2,
         Class::Track | Class::Service => 1.8,
-        Class::Living => 2.5,
+        Class::Restricted | Class::Living => 2.5,
         Class::Residential | Class::Unclassified => 2.9,
         Class::Tertiary => 3.3,
         Class::Secondary | Class::Primary => 3.7,

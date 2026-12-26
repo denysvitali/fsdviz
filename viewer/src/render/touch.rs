@@ -123,12 +123,15 @@ pub struct Settle {
     held: bool,
     /// Release time (ms) and the progress already applied.
     returning: Option<(f64, f32)>,
+    duration: f64,
 }
 
 impl Settle {
     /// Milliseconds it pauses and eases in Park and on the road.
     const PARK: [f64; 2] = [750., 500.];
-    const ROAD: [f64; 2] = [3000., 1400.];
+    // Returning to a high preset faster than it lowers after Reverse
+    // pitches the camera up and then down in the same movement.
+    const ROAD: [f64; 2] = [3000., 2000.];
 
     /// A finger (or button) is down: keep the current angle.
     pub fn hold(&mut self) {
@@ -173,7 +176,17 @@ impl Settle {
             self.returning = Some((now, 0.));
             return false;
         }
-        let t = ((now - released - pause) / ease).clamp(0., 1.) as f32;
+        let elapsed = now - released - pause;
+        if elapsed <= 0. { return true; }
+        if previous == 0. {
+            // A wide orbit needs longer to come home. Smoothstep peaks
+            // at 1.5 times the mean rate. Keep it below 60 degrees/s.
+            self.duration = match camera.view() {
+                View::Follow => ease.max(1500. * f64::from(camera.turn_home().to_degrees()) / 60.),
+                _ => ease,
+            };
+        }
+        let t = (elapsed / self.duration).min(1.) as f32;
         let progress = t * t * (3. - 2. * t);
         if progress > previous {
             camera.settle((progress - previous) / (1. - previous));
@@ -305,9 +318,10 @@ mod tests {
         for now in [100., 5000., 60000.] { assert!(!settle.step(now, &mut cam, false) && cam.eye() == turned); }
         assert!(settle.step(62900., &mut cam, true) && cam.eye() == turned);
         let mut last = turned;
-        for i in 0..=140 {
+        for i in 0..=240 {
             settle.step(63000. + f64::from(i) * 10., &mut cam, true);
             assert!(cam.eye().distance(last) < 0.5, "{i}");
+            if i == 200 { assert!(settle.returning(), "a long turn takes longer"); }
             last = cam.eye();
         }
         assert!(!settle.returning() && !cam.trailing());
@@ -318,5 +332,42 @@ mod tests {
         cam.jump(|o| o.swing(100., 0., 640.));
         settle.release(0.);
         assert!(settle.step(3700., &mut cam, true) && settle.step(3800., &mut cam, false));
+    }
+
+    #[test]
+    fn returning_from_a_drag_as_the_car_leaves_does_not_nod_up_then_down() {
+        use crate::{analysis::clearance::park_view, log::{ape, Log}};
+        let mut log = Log::default();
+        log.gears.change(0., ape::REVERSE);
+        log.gears.change(2., ape::DRIVE);
+        for i in 0..100 { log.speed.push(f64::from(i) / 10., if i < 57 { 4. } else { 10. }); }
+        let pitch = |cam: &CameraRig| (cam.eye() - cam.target()).normalize().y.asin().to_degrees();
+        let check = |hz: i32, aspect, drag| {
+            let mut cam = CameraRig::new(View::Follow, aspect).on_page();
+            cam.frame_live(aspect);
+            let goal = pitch(&cam);
+            cam.frame_park(park_view(&log, 3.));
+            let mut settle = Settle::default();
+            settle.hold();
+            cam.jump(|o| o.swing(40., drag, 640.));
+            settle.release(3000.);
+            let mut previous = (pitch(&cam) - goal).abs();
+            let mut reversal = 0.;
+            for i in 0..6 * hz {
+                let t = 3. + f64::from(i) / f64::from(hz);
+                settle.step(t * 1000., &mut cam, true);
+                cam.frame_park(park_view(&log, t));
+                let now = (pitch(&cam) - goal).abs();
+                reversal += (now - previous).max(0.);
+                previous = now;
+            }
+            assert!(!settle.returning() && reversal < 0.1 && previous < 0.01,
+                "{reversal} degrees back, {previous} to go at {hz} Hz, aspect {aspect}, drag {drag}");
+        };
+        for hz in [30, 60, 120] {
+            for aspect in [0.5, 0.67, 1.7] {
+                for drag in [-180., -72., -20., 50.] { check(hz, aspect, drag); }
+            }
+        }
     }
 }

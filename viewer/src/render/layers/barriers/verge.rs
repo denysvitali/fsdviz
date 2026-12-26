@@ -134,20 +134,58 @@ const GIVEN: f32 = 3.;
 /// wall that lines the road leaves no room for it, nor do its gaps. It narrows
 /// over the last metres before a wall.
 pub fn footing(line: &[Lip]) -> Vec<f32> {
-    const WALL: f32 = 0.45;
+    const WALL: f32 = 0.3;
     // Points are half a metre apart: 15 m either way.
     const AROUND: usize = 30;
     const NARROWS: usize = 6;
     let mut walls = vec![0; line.len() + 1];
     for (i, p) in line.iter().enumerate() { walls[i + 1] = walls[i] + usize::from(p.height > WALL); }
     let near = |i: usize, reach: usize| (i.saturating_sub(reach), (i + reach + 1).min(line.len()));
-    let foot: Vec<f32> = line.iter().enumerate().map(|(i, p)| {
+    let mut foot: Vec<f32> = line.iter().enumerate().map(|(i, p)| {
         let (from, to) = near(i, AROUND);
-        let lined = p.height > WALL || 2 * (walls[to] - walls[from]) > to - from;
-        if lined { p.kerb } else { 0.5 + 0.5 * p.kerb }
+        let share = (walls[to] - walls[from]) as f32 / (to - from) as f32;
+        // One extra return at the end of a block mustn't take out a
+        // whole pavement. A wall at this point still rules one out.
+        let open = if p.height > WALL { 0. } else { ((0.6 - share) / 0.2).clamp(0., 1.) };
+        p.kerb + open * 0.5 * (1. - p.kerb)
     }).collect();
+    // The kerb across a gate between walls is real, but the short
+    // stretch in front of it can't carry a footway through either wall.
+    // Keep its height in the mask, and taper the sidewalk separately.
+    let mut from = 0;
+    for run in line.chunk_by(|a, b| (a.height > WALL) == (b.height > WALL)) {
+        let to = from + run.len();
+        if run[0].height <= WALL && from > 0 && to < line.len() {
+            let span: f32 = run.windows(2).map(|w| w[0].at.distance(w[1].at)).sum();
+            let enough = ((span - 12.) / 6.).clamp(0., 1.);
+            for f in &mut foot[from..to] { *f *= enough; }
+        }
+        from = to;
+    }
     let least: Vec<f32> = (0..foot.len()).map(|i| { let (from, to) = near(i, NARROWS); foot[from..to].iter().copied().fold(1., f32::min) }).collect();
     (0..foot.len()).map(|i| { let (from, to) = near(i, NARROWS); least[from..to].iter().sum::<f32>() / (to - from) as f32 }).collect()
+}
+
+/// Blend the map into a measured kerb along its length. At a junction
+/// the first returns may cover only half the opposite pavement. Switching
+/// over in one cell puts a moving step where a straight kerb should be.
+/// Let the influence run out over eight metres, sooner around a bend.
+/// This only affects the fit of the paving where road and land are known.
+/// It supplies no missing heights, returns or links across openings.
+fn alignment(line: &[Lip]) -> Vec<f32> {
+    let mut fit: Vec<_> = line.iter().map(|p| (2. * p.sure).min(1.)).collect();
+    let mut sweep = |from: usize, to: usize, along: &mut Vec2| {
+        let ab = line[to].at - line[from].at;
+        let step = ab.normalize_or_zero();
+        let turn = if *along == Vec2::ZERO { 0. } else { step.distance(*along) };
+        fit[to] = fit[to].max(fit[from] - ab.length() / 8. - turn);
+        *along = step;
+    };
+    let mut ahead = Vec2::ZERO;
+    for i in 1..line.len() { sweep(i - 1, i, &mut ahead); }
+    let mut back = Vec2::ZERO;
+    for i in (1..line.len()).rev() { sweep(i, i - 1, &mut back); }
+    fit
 }
 
 #[cfg(test)]
@@ -165,6 +203,7 @@ struct Piece {
     /// Towards the land at either end, between both neighbours.
     out: [Vec2; 2],
     foot: [f32; 2],
+    fit: [f32; 2],
     /// Whether the line ends there, with nothing that carries it on.
     open: [bool; 2],
 }
@@ -225,6 +264,7 @@ impl Raster {
             let n = line.len();
             if n < 2 { continue; }
             let foot = footing(line);
+            let fit = alignment(line);
             let normal = |w: &[Lip]| (w[1].at - w[0].at).normalize_or_zero().perp();
             let looped = line[0].at == line[n - 1].at;
             for i in 0..n - 1 {
@@ -232,7 +272,11 @@ impl Raster {
                 let before = if i > 0 { normal(&line[i - 1..]) } else if looped { normal(&line[n - 2..]) } else { own };
                 let after = if i + 2 < n { normal(&line[i + 1..]) } else if looped { normal(line) } else { own };
                 let ab = line[i + 1].at - line[i].at;
-                pieces.push(Piece { a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6), out: [own + before, own + after], foot: [foot[i], foot[i + 1]], open: [i == 0 && open(line[0].at), i + 2 == n && open(line[n - 1].at)] });
+                pieces.push(Piece {
+                    a: line[i], b: line[i + 1], ab, scale: ab / ab.length_squared().max(1e-6),
+                    out: [own + before, own + after], foot: [foot[i], foot[i + 1]], fit: [fit[i], fit[i + 1]],
+                    open: [i == 0 && open(line[0].at), i + 2 == n && open(line[n - 1].at)],
+                });
             }
         }
         // Seed the cells along each piece, to sweep the nearest one outwards.
@@ -285,7 +329,8 @@ impl Raster {
             // As sure up to its end as what carries it on from there. Half
             // measures would swing over to the map and back in between.
             let sure = ((mix(p.a.sure, p.b.sure) - 0.35) / 0.15).clamp(0., 1.);
-            let confidence = 0.5 + 0.5 * sure;
+            let fit = mix(p.fit[0], p.fit[1]);
+            let confidence = 0.5 + 0.5 * fit;
             // Beyond the blend the distance saturates. Keep which side and
             // how sure, but no height or footway reaches that far.
             if d2 >= RADIUS * RADIUS {
@@ -295,14 +340,14 @@ impl Raster {
             // the end itself would be land on one side and road on the other.
             let past = p.past(t, delta);
             let d = past.map_or_else(|| d2.sqrt(), |_| delta.dot(p.out[0].lerp(p.out[1], t).normalize_or_zero()).abs());
-            let sure = sure * (1. - past.unwrap_or(0.) / GIVEN).max(0.);
-            let confidence = 0.5 + 0.5 * sure;
+            let join = (1. - past.unwrap_or(0.) / GIVEN).max(0.);
+            let confidence = 0.5 + 0.5 * fit * join;
             // Nor does it end where the drivable area fades out.
-            let seen = seen.max(sure * ((RADIUS - d) / (RADIUS - GIVEN)).min(1.));
+            let seen = seen.max(sure * join * ((RADIUS - d) / (RADIUS - GIVEN)).min(1.));
             [
                 rounded_byte(128. + if land { d } else { -d } * (127. / RADIUS)),
                 (seen * confidence * 255.) as u8,
-                rounded_byte(mix(p.a.height, p.b.height) * 127.),
+                rounded_byte(mix(p.a.height, p.b.height).max(0.12 * mix(p.a.kerb, p.b.kerb)) * 127.),
                 (mix(p.foot[0], p.foot[1]) * 255.) as u8,
             ]
         }).collect()
@@ -337,6 +382,41 @@ mod tests {
 
     fn lip(x: f32, z: f32, height: f32) -> Lip {
         Lip { at: Vec2::new(x, z), height, kerb: 0., sure: 1., ..Default::default() }
+    }
+
+    #[test]
+    fn a_partial_cross_street_blends_along_the_kerb_without_turning_the_corner() {
+        let mut line: Vec<_> = (-8..=20).map(|k| {
+            let mut p = lip(k as f32 * 0.5, -9., 0.);
+            if k > 0 { p.sure = 0.; }
+            p
+        }).collect();
+        let fit = alignment(&line);
+        assert_eq!((fit[8], fit[16], fit[24]), (1., 0.5, 0.));
+        assert!(fit.windows(2).all(|w| (0. ..=0.063).contains(&(w[0] - w[1]))));
+        let blank = raster(&[line.clone()], &[], &vec![0; SIZE * SIZE]);
+        assert_eq!(sample(&blank, 2., -9.).1, 0);
+        let known = raster(&[line.clone()], &[], &vec![127; SIZE * SIZE]);
+        let strength = |x| sample(&known, x, -9.).1;
+        assert!(strength(0.) > strength(3.) && strength(3.) > strength(6.) && strength(6.) > strength(9.));
+        for p in &mut line[9..] { p.at = Vec2::new(0., -9. + p.at.x); }
+        assert_eq!(alignment(&line)[9], 0.);
+        line.reverse();
+        assert_eq!(alignment(&line)[line.len() - 10], 0.);
+    }
+
+    #[test]
+    fn a_kerb_between_walls_does_not_gain_an_isolated_sidewalk() {
+        let gate = |half: i32| (-52..=52_i32).map(|i| {
+            let z = i as f32 * 0.5;
+            if i.abs() > half { lip(0., z, 0.45) }
+            else { Lip { kerb: 1., ..lip(0., z, 0.) } }
+        }).collect::<Vec<_>>();
+        let short = gate(10);
+        assert_eq!(footing(&short)[52], 0.);
+        assert_eq!(footing(&gate(24))[52], 1.);
+        let mask = raster(&[short], &[], &vec![127; SIZE * SIZE]);
+        assert_eq!(sample(&mask, 0., 0.).2, 15);
     }
 
     #[test]

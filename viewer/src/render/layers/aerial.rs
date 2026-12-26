@@ -13,6 +13,7 @@
 //!   buildings' roofs and wall tint (orthophoto.rs).
 //! - [`Pool`]: the GPU texture budget, LRU by bytes ([`POOL_BYTES`]).
 pub mod frontage;
+pub mod grid;
 
 use crate::analysis::manoeuvre::manoeuvring;
 use crate::analysis::pose::{with_poses, PoseSample, Poses};
@@ -256,7 +257,11 @@ impl RoadMask {
             let (a, b) = (glam::Vec2::from(w[0]), glam::Vec2::from(w[1]));
             let (ab, ap) = (b - a, glam::Vec2::new(x, z) - a);
             let t = (ap.dot(ab) / ab.length_squared().max(1e-6)).clamp(0.0, 1.0);
-            let d = f64::from((ap - ab * t).length());
+            // Compute a shared endpoint identically from either side.
+            // At a change of direction, a one-ulp difference decides
+            // which side of the street an entire patch of ground is on.
+            let off = if t >= 1. { glam::Vec2::new(x, z) - b } else { ap - ab * t };
+            let d = f64::from(off.length());
             let left = ab.perp_dot(ap) < 0.0;
             if d < best {
                 best = d;
@@ -356,8 +361,8 @@ impl RoadMask {
 
     /// Up to `reach` metres each way.
     pub fn route_within(reach: f64, log: &Log, poses: Poses<'_>, pose: &PoseSample, time: f64) -> Vec<[f32; 2]> {
-        let mut ahead = with_poses!(poses, route => path(route, pose, time, 1, reach));
-        let behind = with_poses!(poses, route => path(route, pose, time, -1, reach));
+        let mut ahead = with_poses!(poses, route => path(route, pose, 1, reach));
+        let behind = with_poses!(poses, route => path(route, pose, -1, reach));
         // Live has no future poses: the ego lane shows the road ahead.
         if ahead.last().is_none_or(|p| -p[1] < 40.0) && manoeuvring(log, time) < 0.5 {
             let lane = with_poses!(poses, route => ego_lane(log, route, pose, time));
@@ -381,8 +386,11 @@ impl RoadMask {
 
 /// Scene-frame (x, z) of poses from the car's run within `reach`
 /// metres, walking `dir` (+1 ahead, −1 behind), nearest first.
-fn path<P: Pose>(route: &[P], pose: &PoseSample, time: f64, dir: i64, reach: f64) -> Vec<[f32; 2]> {
-    let Some(i) = route_index(route, time) else { return vec![] };
+fn path<P: Pose>(route: &[P], pose: &PoseSample, dir: i64, reach: f64) -> Vec<[f32; 2]> {
+    // A replay can already have several reports beyond the displayed
+    // pose. Putting them behind the car then joining back to (0, 0)
+    // folds the path over and reverses left and right at its tip.
+    let Some(i) = route_index(route, pose.time) else { return vec![] };
     let (s, c) = pose.heading.sin_cos();
     let mut out = vec![];
     let mut j = i as i64 + i64::from(dir > 0);
@@ -393,8 +401,12 @@ fn path<P: Pose>(route: &[P], pose: &PoseSample, time: f64, dir: i64, reach: f64
         if next_gap || (p.meters() - pose.meters).abs() > reach {
             break;
         }
-        let (e, n) = (p.east() - pose.east, p.north() - pose.north);
-        out.push([(e * s - n * c) as f32, (-e * c - n * s) as f32]);
+        // The distance correction can also move the split a packet
+        // either way. Leave the shared origin to the caller.
+        if (p.meters() - pose.meters) * dir as f64 > 0.01 {
+            let (e, n) = (p.east() - pose.east, p.north() - pose.north);
+            out.push([(e * s - n * c) as f32, (-e * c - n * s) as f32]);
+        }
         j += dir;
     }
     out
@@ -421,6 +433,19 @@ fn ego_lane<P: Pose>(log: &Log, route: &[P], pose: &PoseSample, time: f64) -> Op
     Some(super::road_wear::curve(log.lanes.lines(ego)[0]).into_iter()
         .map(|[x, z]| [(x * r.c + z * r.s + r.dx) as f32, (z * r.c - x * r.s + r.dz) as f32])
         .filter(|p| p[1] < 0.).collect())
+}
+
+/// A registration hint only, never a lane to draw while parking.
+pub(super) fn straight_exit(log: &Log, pose: &PoseSample, time: f64, held: f64, survey: impl FnOnce() -> crate::scenery::street::Survey) -> Option<crate::scenery::street::Street> {
+    if !(10. ..18.).contains(log.speed.sample(time)?) || log.engaged.index_at(time).is_none_or(|i| *log.engaged.value(i) != 1) { return None; }
+    let (_, plan) = crate::analysis::forecast::current_forecast(log, time)?;
+    let section = crate::scenery::section::Section::at(log, time)?;
+    let half = street_widths(log, time)?;
+    let mut trace = path(&log.poses, pose, -1, 12.);
+    trace.reverse();
+    trace.push([0., 0.]);
+    trace.extend(ego_lane(log, &log.poses, pose, time)?);
+    survey().straight_exit(section, half, &trace, plan, held as f32)
 }
 
 /// Offsets from the driven path where the viewer already draws lane
@@ -959,8 +984,8 @@ mod tests {
         // No lane or speed evidence: leave parking areas alone.
         let mask = RoadMask::at(&log, Poses::Gps(&[]), &car, car.time);
         assert!(mask.points.is_empty() && mask.beyond(0.0, 0.0) == f64::INFINITY);
-        let path_ahead = path(&poses, &car, car.time, 1, PATH);
-        let path_behind = path(&poses, &car, car.time, -1, PATH);
+        let path_ahead = path(&poses, &car, 1, PATH);
+        let path_behind = path(&poses, &car, -1, PATH);
         assert!(path_ahead.iter().all(|p| p[0].abs() < 1e-3 && p[1] < 0.0));
         assert!(path_behind.iter().all(|p| p[1] >= 0.0));
         assert!(-path_ahead.last().unwrap()[1] <= PATH as f32 + 0.5 && -path_ahead.last().unwrap()[1] > 200.0);
@@ -972,6 +997,33 @@ mod tests {
         let mask = RoadMask::at(&moving, Poses::Gps(&[]), &car, car.time);
         assert_eq!(mask.half, [DRIVEN_HALF_WIDTH; 2]);
         assert!(mask.beyond(0.0, 0.0) < 0.0);
+    }
+
+    #[test]
+    fn a_buffered_car_does_not_double_back_at_the_playhead() {
+        use crate::analysis::route::add_pose;
+        let mut log = Log::default();
+        for i in 0..=100 {
+            add_pose(&mut log.poses, i as f64 / 50., 1, i as f32 * 0.09, 0., 0.);
+        }
+        let poses = Poses::Local(&log.poses);
+        for travelled in [8.59, 8.75, 8.84] {
+            let car = test_pose(1.944, travelled, 0., 0., false);
+            let path = RoadMask::route(&log, poses, &car, 2.);
+            assert!(path.windows(2).all(|p| p[0][1] > p[1][1]), "{path:?}");
+            assert!((path.last().unwrap()[1] + (9. - travelled) as f32).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn both_arms_use_the_same_tip_on_a_real_reversal() {
+        let tip = -0.1937;
+        let road = RoadMask { points: vec![[0., 12.41], [0., tip], [0., 0.]], half: [1.5, 3.] };
+        for z in (1..200).map(|i| -(i as f32) / 5.) {
+            let d = f64::from((z - tip).hypot(2.));
+            assert!((road.beyond(2., z) - (d - 3.)).abs() < 1e-5);
+            assert!((road.beyond(-2., z) - (d - 1.5)).abs() < 1e-5);
+        }
     }
 
     #[test]

@@ -24,7 +24,7 @@ pub struct Gpu {
     pub msaa4: bool,
     /// Blend two glass colours while storing an unblended depth.
     pub independent_blend: bool,
-    /// Samplers honour anisotropy (else aerial imagery biases its mips).
+    /// Anisotropic filtering is usable (else aerial imagery biases its mips).
     pub anisotropic: bool,
     /// The browser took the WebGPU device away (`Gpu::lost`).
     #[cfg(target_arch = "wasm32")]
@@ -291,7 +291,10 @@ impl Gpu {
             encode_srgb: !view_format.has_srgb_suffix(),
             msaa4,
             independent_blend: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDEPENDENT_BLEND),
-            anisotropic: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING),
+            // llvmpipe advertises anisotropy but can stall indefinitely
+            // sampling ground textures at grazing angles, even at 4×.
+            anisotropic: adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING)
+                && !info.name.to_ascii_lowercase().contains("llvmpipe"),
             #[cfg(target_arch = "wasm32")]
             device_lost,
             #[cfg(target_arch = "wasm32")]

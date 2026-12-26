@@ -45,18 +45,14 @@ fn centreline(run: &[EdgePoint]) -> Vec<EdgePoint> {
     let mut fine = vec![];
     for w in run.windows(2) {
         let n = (((w[1].x - w[0].x).hypot(w[1].z - w[0].z) / SPAN).round() as usize).max(1) * FINE;
-        fine.extend((0..n).map(|k| {
-            let t = k as f64 / n as f64;
-            let mix = |a: f64, b: f64| a + (b - a) * t;
-            EdgePoint { x: mix(w[0].x, w[1].x), z: mix(w[0].z, w[1].z), h: mix(w[0].h, w[1].h) }
-        }));
+        fine.extend((0..n).map(|k| w[0].lerp(w[1], k as f64 / n as f64)));
     }
     fine.extend(run.last());
     let points: Vec<_> = fine.iter().map(|p| [p.x, p.z]).collect();
     let n = points.len();
     let path = smooth(&points, &vec![0.08; n], &vec![LIMIT; n], SPAN / FINE as f64);
     let top = fine.iter().map(|p| p.h).sum::<f64>() / n as f64;
-    path.iter().zip(&fine).step_by(FINE).map(|(p, q)| EdgePoint { x: p[0], z: p[1], h: 0.5 * (top + q.h) }).collect()
+    path.iter().zip(&fine).step_by(FINE).map(|(p, q)| EdgePoint::new(p[0], p[1], 0.5 * (top + q.h))).collect()
 }
 
 pub fn guard_rail(runs: Vec<Vec<EdgePoint>>) -> Vec<BoxPart> {
@@ -104,7 +100,7 @@ mod tests {
     use super::*;
 
     fn run(from: usize, to: usize, x: impl Fn(f64) -> f64) -> Vec<EdgePoint> {
-        (from..to).map(|i| -2.0 * i as f64).map(|z| EdgePoint { x: x(z), z, h: 0.78 }).collect()
+        (from..to).map(|i| -2.0 * i as f64).map(|z| EdgePoint::new(x(z), z, 0.78)).collect()
     }
 
     #[test]

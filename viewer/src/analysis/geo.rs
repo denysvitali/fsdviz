@@ -127,6 +127,34 @@ impl GeoFrame {
         self.sin.atan2(self.cos) + self.fix.sin.atan2(self.fix.cos)
     }
 
+    /// The displayed map in a continuous replay, before the road snap.
+    /// GPS pairs ageing out of the fit can turn a whole street while the
+    /// wheels are stopped. Spend corrections in proportion to travel in
+    /// the *local* plane. Keep the current pose and quality in all cases.
+    pub(crate) fn leaving_stop(self, previous: Self, dt: f64) -> Self {
+        if self.presence.min(previous.presence) < 0.3 { return self; }
+        let travel = (self.car.0 - previous.car.0).hypot(self.car.1 - previous.car.1);
+        if travel == 0. {
+            return Self { anchor: previous.anchor, cos: previous.cos, sin: previous.sin,
+                tx: previous.tx, ty: previous.ty, ..self };
+        }
+        // Compare both fits at the same geographic point, under the
+        // current car. Their tangent-plane origins can be far apart.
+        let anchor = self.car();
+        let (x, y) = previous.plane(anchor.0, anchor.1);
+        let (dx, dy) = (self.car.0 - x, self.car.1 - y);
+        let angle0 = previous.sin.atan2(previous.cos);
+        let turn = angle(self.sin.atan2(self.cos) - angle0);
+        // A queued packet can account for more than one frame's
+        // travel. Bound the release by elapsed time as well.
+        let budget = travel.min(3. * dt);
+        let needed = (dx.hypot(dy) / 0.18).max(turn.abs() / 0.004);
+        if needed <= budget { return self; }
+        let share = budget / needed;
+        let (sin, cos) = (angle0 + turn * share).sin_cos();
+        Self { anchor, cos, sin, tx: x + dx * share, ty: y + dy * share, ..self }
+    }
+
     /// The correction (right, forward, yaw) that makes `other` place the
     /// map like this frame, both for the same car pose.
     pub fn relative(&self, other: &GeoFrame) -> (f64, f64, f64) {
@@ -254,6 +282,8 @@ struct Pair {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
     theta: f64,
+    /// RMS distance of the local poses from their weighted centre, metres.
+    baseline: f64,
     /// Geographic metres per metre of local motion.
     scale: f64,
     t: (f64, f64),
@@ -341,7 +371,7 @@ fn fit(pairs: &[Pair], fixed_scale: Option<f64>) -> Option<Fit> {
         let sigma_theta = if info > 0.0 { info.sqrt().recip() } else { f64::INFINITY };
         let error = (noise * noise / n + (REACH * sigma_theta).powi(2)).sqrt();
         let quality = if n < 3.0 { 0.0 } else { ((8.0 - error) / 6.0).clamp(0.0, 1.0) };
-        result = Some(Fit { theta, scale, t, quality, error, supported: n >= 3.0 || resting });
+        result = Some(Fit { theta, baseline: (motion / w).sqrt(), scale, t, quality, error, supported: n >= 3.0 || resting });
     }
     result
 }
@@ -356,10 +386,16 @@ fn track(pairs: &mut [Pair]) -> Option<Fit> {
     }
     let Some(recent) = fit(pairs, Some(long.scale)) else { return Some(long) };
     if recent.quality <= 0.5 { return Some(long); }
-    let k = super::terrain::smoothstep(recent.quality, 0.5, 0.9);
+    // Repeated headings can make a short, slow manoeuvre look as
+    // reliable as a long drive. Keep the long fit until the positions
+    // themselves carry more leverage than a heading. Measure that in
+    // local odometry so a GPS jump cannot manufacture a baseline.
+    let k = super::terrain::smoothstep(recent.quality, 0.5, 0.9)
+        * super::terrain::smoothstep(recent.baseline, LEVER, PRIOR_METRES);
     let mix = |a: f64, b: f64| a + k * (b - a);
     Some(Fit {
         theta: long.theta + k * angle(recent.theta - long.theta),
+        baseline: mix(long.baseline, recent.baseline),
         scale: long.scale,
         t: (mix(long.t.0, recent.t.0), mix(long.t.1, recent.t.1)),
         quality: mix(long.quality, recent.quality),
@@ -674,6 +710,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_short_burst_of_biased_headings_cannot_turn_a_slow_street() {
+        let mut pairs: Vec<_> = (0..600).map(|i| {
+            let t = -f64::from(i) / 10.;
+            Pair {
+                a: (2.2 * t, 0.), b: (2.2 * t, 0.),
+                heading: Some((if t > -2. { 0.22 } else { 0. }, 0.)),
+                moving: true, weight: (t / TAU).exp(),
+            }
+        }).collect();
+        let now = track(&mut pairs).unwrap();
+        assert!(now.theta.abs().to_degrees() < 0.25, "{now:?}");
+        assert!(now.t.0.hypot(now.t.1) < 0.15);
+    }
+
+    #[test]
     fn recent_motion_tracks_accumulating_heading_error() {
         let mut pairs = vec![];
         // Straight GPS track, local heading drifts by 0.05° per second.
@@ -719,6 +770,33 @@ pub(crate) mod tests {
             let p = m.transform_point3(Vec3::new(30.0, -40.0, 5.0));
             assert!((p - geo.to_scene(lat2, lon2)).distance(Vec3::Y * 5.0) < 0.05);
         }
+    }
+
+    #[test]
+    fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
+        let (poses, route) = drive(30., 0.);
+        let first = frame(&mut Registration::default(), &poses, &route, 29.).unwrap();
+        let (sin, cos) = (first.map_rotation() + 0.025).sin_cos();
+        let mark = geographic(first.car(), 120., 50.);
+        let anchor = geographic(first.car(), 15., -10.);
+        let (x, y) = first.plane(anchor.0, anchor.1);
+        let mut fit = GeoFrame { anchor, sin, cos, tx: x + 1., ty: y - 0.2, quality: 0.6, ..first };
+        let mut shown = first;
+        for _ in 0..300 {
+            shown = fit.leaving_stop(shown, 1. / 60.);
+            assert_eq!(shown.to_scene(mark.0, mark.1), first.to_scene(mark.0, mark.1));
+            assert_eq!(shown.quality, 0.6);
+        }
+        for i in 1..=220 {
+            fit.car.0 = first.car.0 + f64::from(i) * 0.1;
+            let next = fit.leaving_stop(shown, 1. / 60.);
+            let (x, y) = shown.plane(next.car().0, next.car().1);
+            assert!((x - fit.car.0).hypot(y - fit.car.1) < 0.0091);
+            assert!((shown.map_rotation() - next.map_rotation()).abs() < 0.00021);
+            shown = next;
+        }
+        assert_eq!(shown, fit);
+        assert_eq!(first.leaving_stop(GeoFrame { presence: 0., ..fit }, 0.1), first);
     }
 
     #[test]

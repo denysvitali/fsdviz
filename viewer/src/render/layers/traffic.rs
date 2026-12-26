@@ -7,7 +7,7 @@ use super::{glow, indicators};
 use super::riders::{self, Rider};
 use super::traffic_mesh::{self as tm, matte, set_instances, track_matrix, unlit};
 use super::traffic_models;
-use crate::analysis::traffic_body::{drop_doubles, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
+use crate::analysis::traffic_body::{drop_doubles, following_gap, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
 use crate::analysis::velocity::{velocity, WheelTravel};
 use crate::log::model::{Indicator, Log, Track};
@@ -359,24 +359,19 @@ fn traffic_finish(mut body: Instance, t: &Track, signaling: bool) -> Instance {
     body
 }
 
-/// The ID of whom the car follows, and how much of the mark for it shows: it
-/// comes and goes gently, without a flash for somebody passing by.
+/// Mark an explicit control target or a lead directly ahead. Ease in on
+/// received reports alone, so seeking to a time and streaming up to it agree.
 fn followed(log: &Log, time: f64) -> Option<(u16, f32)> {
     const EASE: f64 = 0.4;
     let now = log.tracks.sample(time)?;
-    let id = log.followed(now)?.id;
-    let same = |k: usize| log.followed(k).is_some_and(|t| t.id == id);
-    let (mut since, mut until) = (0., EASE);
-    for k in (0..=now).rev().take_while(|&k| same(k)) {
-        since = time - log.tracks.time(k);
-        if since > EASE { break; }
+    let target = |k| log.followed(k).filter(|t| t.alert.state == 1 || following_gap(t).is_some()).map(|t| t.id);
+    let id = target(now)?;
+    let mut start = log.tracks.time(now);
+    for k in (0..now).rev() {
+        if time - start >= EASE || start - log.tracks.time(k) >= 0.5 || target(k) != Some(id) { break; }
+        start = log.tracks.time(k);
     }
-    for k in now + 1..log.tracks.len() {
-        let left = log.tracks.time(k) - time;
-        if left > EASE { break; }
-        if !same(k) { until = left; break; }
-    }
-    let shows = (since.min(until) / EASE).clamp(0., 1.) as f32;
+    let shows = ((time - start) / EASE).clamp(0., 1.) as f32;
     Some((id, shows * shows * (3. - 2. * shows)))
 }
 
@@ -426,8 +421,9 @@ impl SceneLayer for Traffic {
                     parking_objects::reconstruct(f.log, f.time, pose, &mut bodies);
                 }
             }
-            if show { parking_objects::keep(f.parked, &mut bodies); }
+            if show { f.parked.keep(&mut bodies); }
             for body in &mut bodies {
+                if f.seekable { f.parked.present(body); }
                 body.track = model_box(&body.track);
             }
             // Live, better one road user too many than one too few.
@@ -462,8 +458,8 @@ impl SceneLayer for Traffic {
                 continue;
             }
             let kind = shape(t);
-            // Nothing pops in a replay, or hides the car it follows.
-            let opacity = if f.live_edge || inspect { 1. } else { body.presence * clearance(t, eye) };
+            // The live display never obscures a newly reported object.
+            let opacity = if !f.seekable || inspect { 1. } else { body.presence * clearance(t, eye) };
             if opacity < 0.02 { continue; }
             let special = Rider::special(t).is_some();
             let rare = Asset::SERVICE.iter().position(|s| s.0 == t.kind);
@@ -656,13 +652,22 @@ impl SceneLayer for Traffic {
 fn on_ground(t: &Track, height: impl Fn(Vec2) -> f32) -> Mat4 {
     let (at, ahead) = (Vec2::new(-t.y, -t.x), Vec2::new(t.yaw.sin(), -t.yaw.cos()));
     let axle = 0.3 * t.length.max(1.);
-    let [front, back] = [axle, -axle].map(|k| height(at + ahead * k));
-    if front == 0. && back == 0. { return Mat4::IDENTITY; }
-    let climb = ((front - back) / (2. * axle)).clamp(-0.25, 0.25);
+    let side = ahead.perp();
+    let half = 0.39 * t.width.max(0.5);
+    let corners = |z: f32| [-half, half].map(|x| height(at + ahead * z + side * x));
+    let [[fl, fr], [bl, br]] = [axle, -axle].map(corners);
+    if [fl, fr, bl, br].iter().all(|h| *h == 0.) { return Mat4::IDENTITY; }
+    // Fit a single contact plane across both axles, including the camber.
+    // Coarse terrain at one wheel should not tip a van onto its side.
+    let rise = ((fl + fr - bl - br) / (4. * axle)).clamp(-0.25, 0.25);
+    let bank = ((fr + br - fl - bl) / (4. * half)).clamp(-0.12, 0.12);
+    let grade = ahead * rise + side * bank;
+    let up = Vec3::new(-grade.x, 1., -grade.y).normalize();
+    let tilt = glam::Quat::from_rotation_arc(Vec3::Y, up);
     let foot = Vec3::new(at.x, 0., at.y);
-    // Clear of the ground's own mesh, which lies above the flat road.
-    let up = Vec3::Y * (0.5 * (front + back) + 0.05);
-    Mat4::from_translation(foot + up) * Mat4::from_axis_angle(Vec3::new(-ahead.y, 0., ahead.x), climb.atan()) * Mat4::from_translation(-foot)
+    let lift = (fl + fr + bl + br) * 0.25;
+    let contact = Vec3::Y * (lift + 0.02 * lift.abs().min(1.));
+    Mat4::from_translation(foot + contact) * Mat4::from_quat(tilt) * Mat4::from_translation(-foot)
 }
 
 /// How solid a replay draws a road user.
@@ -805,6 +810,30 @@ fn road_users_keep_a_colour_from_the_palette_of_their_class() {
 }
 
 #[test]
+fn a_packet_index_alone_does_not_mark_a_parked_car_as_followed() {
+    let mut log = Log::default();
+    let mut lead = crate::analysis::velocity::test_track(3, 1, 18., -5., 1.5);
+    lead.alert.lead = true;
+    let packet = |log: &mut Log, t, car| {
+        log.tracks.stage(car).unwrap();
+        log.tracks.commit(t, ());
+    };
+    packet(&mut log, 0., lead);
+    assert_eq!(log.followed(0).unwrap().id, 3);
+    assert_eq!(followed(&log, 0.2), None);
+    lead.alert.state = 1;
+    packet(&mut log, 0.3, lead);
+    let before = followed(&log, 0.5);
+    assert_eq!(before, Some((3, 0.5)));
+    lead.alert.state = 0;
+    packet(&mut log, 0.51, lead);
+    assert_eq!(followed(&log, 0.5), before);
+    assert_eq!(followed(&log, 0.51), None);
+    packet(&mut log, 0.6, Track { y: 0., yaw: 0., ..lead });
+    assert_eq!(followed(&log, 1.05), Some((3, 1.)));
+}
+
+#[test]
 fn collision_overrides_headway_and_minor_requires_ego_indicator() {
     let mut track = crate::analysis::velocity::test_track(14, 8, 10., 0., 0.);
     let base = Instance::new(Mat4::IDENTITY).with_track_finish(Palette::Vehicle, 14);
@@ -837,4 +866,12 @@ fn a_car_on_a_road_above_ours_stands_on_it_and_tilts_with_it() {
         assert!((wheel - Vec3::new(x, height(Vec2::new(x, 0.)), -30.)).length() < 0.1, "{wheel}");
     }
     assert_eq!(on_ground(&track, |_| 0.), Mat4::IDENTITY);
+    let slope = |p: Vec2| height(p) + 0.08 * (p.y + 30.);
+    let body = on_ground(&track, slope);
+    for x in [-1.4, 1.4] {
+        for z in [-0.8, 0.8] {
+            let wheel = body.transform_point3(Vec3::new(12. + x, 0., -30. + z));
+            assert!((wheel.y - slope(Vec2::new(wheel.x, wheel.z))).abs() < 0.03);
+        }
+    }
 }

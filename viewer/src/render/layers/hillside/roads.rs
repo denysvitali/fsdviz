@@ -10,6 +10,7 @@ use super::{centre, felt, MOST, SIZE, STEP};
 use crate::render::layers::bridges::tunnel;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::network::Way;
+use crate::scenery::details::Class;
 use glam::Vec2;
 use std::collections::HashMap;
 
@@ -55,6 +56,7 @@ struct Place {
     at: Vec2,
     along: Vec2,
     half: f32,
+    shared: bool,
     structure: bool,
     /// In a tunnel long enough to have walls of its own.
     vault: bool,
@@ -180,7 +182,8 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
                 let at = a.lerp(b, k as f32 / steps);
                 if at.abs().max_element() > REACH { ends.extend(last.take()); continue; }
                 let i = places.len();
-                places.push(Place { at, along: (b - a) / long, half: way.half, structure: way.structure, vault, next: vec![], lift: 0. });
+                let shared = way.class == Class::Restricted;
+                places.push(Place { at, along: (b - a) / long, half: way.half, shared, structure: way.structure, vault, next: vec![], lift: 0. });
                 match last {
                     Some(j) => { places[i].next.push(j); places[j].next.push(i); }
                     None => ends.push(i),
@@ -343,17 +346,18 @@ impl Land {
     }
 
     /// Goes along every road on the ground: its middle, half its width and
-    /// its height above ours, a cell at a time.
-    pub fn roads(&self, mut each: impl FnMut(Vec2, f32, f32)) {
+    /// its height above ours, a cell at a time. The last flag is for
+    /// shared drives where yards reach the road.
+    pub fn roads(&self, mut each: impl FnMut(Vec2, f32, f32, bool)) {
         for (i, p) in self.places.iter().enumerate().filter(|(_, p)| !p.structure) {
             for q in p.next.iter().filter(|&&j| j < i).map(|&j| &self.places[j]).filter(|q| !q.structure) {
                 let steps = (p.at.distance(q.at) / STEP).ceil().max(1.);
                 for k in 0..=steps as usize {
                     let t = k as f32 / steps;
-                    each(p.at.lerp(q.at, t), p.half + (q.half - p.half) * t, p.lift + (q.lift - p.lift) * t);
+                    each(p.at.lerp(q.at, t), p.half + (q.half - p.half) * t, p.lift + (q.lift - p.lift) * t, p.shared || q.shared);
                 }
             }
-            if p.next.is_empty() { each(p.at, p.half, p.lift); }
+            if p.next.is_empty() { each(p.at, p.half, p.lift, p.shared); }
         }
     }
 

@@ -105,6 +105,8 @@ pub struct Moment<'a> {
     pub parking: bool,
     /// The live camera sees both bumpers, including the trailing one.
     pub follow: bool,
+    /// The recorded plan already shows the leading bumper.
+    pub planned: bool,
 }
 
 impl Moment<'_> {
@@ -112,14 +114,13 @@ impl Moment<'_> {
         f: impl FnOnce(Moment<'_>) -> R) -> R {
         let steering = log.motion.sample(time).map_or(0., |m| m.steering);
         let arc = Arc::new(gear, steering, fp.wheelbase);
-        let correction = crate::analysis::clearance::park_view(&log.gears, time, log.speed.sample(time).copied());
-        let parking = gear != crate::log::ape::DRIVE || correction.lift > 0.;
+        let parking = gear != crate::log::ape::DRIVE || crate::analysis::clearance::correcting(log, time);
         Contour::with_at(log, time, |contour| {
             // An indexed, fresh record can miss the transient cache on a
             // seek. Drop the previous reading while that block loads.
             let pending = contour.is_none() && log.proximity_index_at(time)
                 .is_some_and(|i| time - log.proximity_time(i) < 0.5);
-            f(Moment { fp, contour, arc, presence, status: parking && !pending, parking, follow: false })
+            f(Moment { fp, contour, arc, presence, status: parking && !pending, parking, follow: false, planned: false })
         })
     }
 }
@@ -413,7 +414,10 @@ impl Overlay {
         let full = m.presence >= 1.0;
         let reverse = m.arc.is_some_and(|a| a.direction < 0.0);
         if let Some(arc) = m.arc.filter(|_| full) {
-            o.guides(fp, &arc, m.contour.and_then(|c| arc.impact(fp, c)));
+            // Preserve a warning even if the forecast turns away from
+            // where the current steering would take the car.
+            let impact = m.contour.and_then(|c| arc.impact(fp, c));
+            if !m.planned || impact.is_some() { o.guides(fp, &arc, impact); }
         }
         if let Some(c) = m.contour.filter(|_| m.parking) {
             o.wall(fp, c);
@@ -623,7 +627,7 @@ mod gpu {
             && presence(f.log.gear_at(f.time), f.log.speed.sample(f.time).copied()) > 0.0
     }
 
-    type DrawnKey = (f64, u64, Option<(u32, bool, bool)>);
+    type DrawnKey = (f64, u64, Option<(u32, bool, bool, bool)>);
 
     /// The park assist layer.
     #[derive(Default)]
@@ -676,7 +680,8 @@ mod gpu {
             let overlay = match active {
                 Some((fp, gear, pres)) => Moment::at(f.log, f.time, fp, gear, pres, |mut moment| {
                     moment.follow = r.live.is_some() && f.view == crate::render::camera::View::Follow;
-                    let key = (f.time, f.records, Some((pres.to_bits(), moment.contour.is_some(), moment.follow)));
+                    moment.planned = crate::render::layers::ribbon::Section::sweep(f, r.recorded.is_some()).is_some();
+                    let key = (f.time, f.records, Some((pres.to_bits(), moment.contour.is_some(), moment.follow, moment.planned)));
                     if self.drawn == Some(key) {
                         return None;
                     }
@@ -764,12 +769,15 @@ mod tests {
                 [(145.0 + 700.0 * a.cos()) as i16, (700.0 * a.sin()) as i16]
             })
             .collect();
-        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, parking: true, follow: true };
+        let moment = |contour, arc, presence| Moment { fp: CAR, contour, arc, presence, status: true, parking: true, follow: true, planned: false };
         let o = Overlay::build(&moment(Some(Contour::new(&empty)), arc, 1.0));
         assert!(o.labels.is_empty() && o.screen.is_empty());
         assert!(!styles(&o).contains(&(Style::Gap as u8)));
         // The corridor still shows where the car will go.
         assert!(o.vertices.iter().any(|v| v.position[2] > CAR.rear as f32 + 2.0));
+        let forecast = Overlay::build(&Moment { planned: true, ..moment(None, arc, 1.) });
+        assert!(forecast.vertices.is_empty(), "no second path under a forecast");
+        assert_eq!(forecast.labels, ["NO DATA"]);
         let reversing = Overlay::build(&moment(None, arc, 1.0));
         assert_eq!(reversing.labels, ["NO DATA"]);
         assert!(reversing.screen.iter().all(|v| v.position[2] < CAR.front as f32));
@@ -788,7 +796,7 @@ mod tests {
         let ring = [200, 160, 201, 160, 590, -45, 590, -50, -300, 40, -300, 50];
         let build = |parking| Overlay::build(&Moment {
             fp: CAR, contour: Some(Contour { ring: &ring, cm: Some(&[60, 60, 200, 200, -1, -1]) }),
-            presence: 1., status: false, parking, follow: false, arc: None,
+            presence: 1., status: false, parking, follow: false, arc: None, planned: false,
         });
         let outline = |o: &Overlay| styles(o).iter().any(|&s| s == Style::Fence as u8 || s == Style::Dash as u8);
         let (driving, parking) = (build(false), build(true));
@@ -803,11 +811,14 @@ mod tests {
         let ring = [200, 148, 201, 148, 456, -45, 456, -50];
         let contour = Contour { ring: &ring, cm: Some(&[55, 55, 86, 86]) };
         let moment = Moment {
-            fp: CAR, contour: Some(contour), presence: 1., status: false, parking: false, follow: true,
+            fp: CAR, contour: Some(contour), presence: 1., status: false, parking: false, follow: true, planned: false,
             arc: Arc::new(crate::log::ape::DRIVE, 0., CAR.wheelbase),
         };
         let o = Overlay::build(&moment);
         assert_eq!(o.labels, ["86 cm", "55 cm"]);
+        let forecast = Overlay::build(&Moment { planned: true, ..moment });
+        assert_eq!(forecast.labels, o.labels);
+        assert_eq!(forecast.vertices, o.vertices, "keep the steering warning before impact");
         assert!(o.screen.iter().all(|v| v.position[0].abs() > 1.5));
         assert_eq!(Overlay::build(&Moment { arc: None, ..moment }).labels, ["55 cm"]);
     }

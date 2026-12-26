@@ -3,7 +3,7 @@
 use super::{file, read, uisv, Tab};
 use crate::analysis::clearance::{presence, Contour, Footprint, Reading};
 use crate::analysis::continuity::Continuity;
-use crate::analysis::pose::{poses_at, replay_pose};
+use crate::analysis::pose::Sampling;
 use crate::analysis::track_motion::display_tracks;
 use crate::analysis::traffic_body::{shape, traffic_bodies, Shape};
 use crate::log::{ape, Log, Track};
@@ -126,8 +126,8 @@ fn street() -> Vec<u8> {
 }
 
 fn displayed(log: &Log, t: f64, raw: bool) -> Vec<Track> {
-    let pose = replay_pose(log, poses_at(&log.poses, &log.route, t), t).unwrap();
-    display_tracks(&log.tracks, &log.poses, t, Some(&pose), false, raw).into_owned()
+    let pose = Sampling::Hindsight.frame(log, t, false).1.unwrap();
+    display_tracks(&log.tracks, &log.poses, t, Some(&pose), Sampling::Hindsight, raw).into_owned()
 }
 
 fn overlay(log: &Log, t: f64, gear: u8) -> Overlay {
@@ -194,7 +194,7 @@ fn classified_bus_replaces_unknown() {
     assert_eq!(shape(&bus), Shape::Bus);
     let mut continuity = Continuity::default();
     continuity.extend(&log);
-    let pose = replay_pose(&log, poses_at(&log.poses, &log.route, 2.), 2.).unwrap();
+    let pose = Sampling::Hindsight.frame(&log, 2., false).1.unwrap();
     let mut bodies = traffic_bodies(&displayed(&log, 2., false), false);
     continuity.complete(2., &pose, &mut bodies);
     assert_eq!(shape(&bodies[0].track), Shape::Bus);
@@ -221,7 +221,7 @@ fn recycled_id_does_not_turn_a_walker_into_a_car() {
 fn bridged_car_does_not_share_the_walkers_id() {
     let log = read(&street());
     let t = 17.4;
-    let pose = replay_pose(&log, poses_at(&log.poses, &log.route, t), t).unwrap();
+    let pose = Sampling::Hindsight.frame(&log, t, false).1.unwrap();
     let mut continuity = Continuity::default();
     continuity.extend(&log);
     let mut bodies = traffic_bodies(&displayed(&log, t, false), false);
@@ -236,7 +236,7 @@ fn distinct_signal_heads_have_room() {
     use crate::analysis::{signal_map::SignalMap, signals::heads};
     let log = read(&street());
     let t = 8.;
-    let pose = replay_pose(&log, poses_at(&log.poses, &log.route, t), t);
+    let pose = Sampling::Hindsight.frame(&log, t, false).1;
     let lights = SignalMap::default().place(&log.signals, &log.poses, t, pose.as_ref());
     let heads = heads(&lights, &[]);
     assert_eq!(heads.len(), 2);
@@ -250,7 +250,7 @@ fn distinct_signal_heads_have_room() {
 fn solid_paint_survives_a_shifted_scan() {
     use crate::render::layers::Laid;
     let log = read(&street());
-    let pose = replay_pose(&log, poses_at(&log.poses, &log.route, 10.), 10.).unwrap();
+    let pose = Sampling::Hindsight.frame(&log, 10., false).1.unwrap();
     let mut laid = Laid::default();
     assert!((0..100).any(|_| laid.advance(&log, &pose, Default::default()) == Some(false)));
     let (origin, strokes, _) = laid.paint(&pose).unwrap();

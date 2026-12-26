@@ -189,7 +189,7 @@ fn map_wall(input: BuildingOut, blur: vec2f) -> vec3f {
         let pixel = blur / vec2f(pitch, storey);
         let light = map_room(bay, seed, false) * night();
         let detail = 1. - smoothstep(0.09, 0.30, max(pixel.x, pixel.y));
-        let finish = facade_bay(input, wall, uv, row, pick, pixel, light * detail);
+        let finish = facade_bay(input, wall, uv, row, furnishings(bay, seed, pick), pixel, light * detail);
         return mix(wall * 0.87, finish, detail);
     }
     var half_width = min(0.5 + 0.16 * fract(input.style * 5.1), pitch * 0.30);
@@ -358,8 +358,8 @@ fn map_spill(input: BuildingOut) -> vec3f {
 
 // The palette is that of a map. Lime plaster is greyer and returns 30–60 %.
 fn natural(colour: vec3f) -> vec3f {
-    let grey = dot(colour, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.03, 1.0, 0.93);
-    return mix(grey, colour, 0.5) * 0.74;
+    let grey = dot(colour, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.01, 1.0, 0.98);
+    return mix(grey, colour, 0.46) * 0.66;
 }
 
 // How the eye and the sun meet a wall: the shift along it, metres right and
@@ -423,7 +423,7 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let above = size.y - h;
     let business = kind == 3u;
     // Dressed stone and casements, or plain walls with wide windows.
-    let classic = !business && kind != 4u && fract(style * 5.7) < 0.62;
+    let classic = !business && kind != 4u && hash2(style, 0.43, 0.87) < 0.58;
 
     // Uneven plaster, dirt washed down it and splashed up from the street.
     // From afar only the windows show.
@@ -432,7 +432,8 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     if (fine) { patches = (cloud_noise(vec2f(x * 0.45 + seed * 40.0, h * 0.30)) - 0.5) * (1.0 - smoothstep(0.30, 0.50, max(blur.x, blur.y))); }
     var runs = 0.0;
     if (blur.x < 0.20) { runs = (cloud_noise(vec2f(x * 4.3 + seed * 70.0, h * 0.22)) - 0.5) * (1.0 - smoothstep(0.06, 0.20, blur.x)); }
-    var wall = natural(input.colour) * (1.0 + 0.14 * patches + 0.12 * runs);
+    let lime = mix(vec3f(0.70, 0.77, 0.83), vec3f(1.02, 0.96, 0.89), hash2(style, 0.13, 0.41));
+    var wall = natural(input.colour) * lime * (1.0 + 0.14 * patches + 0.12 * runs);
     wall *= mix(vec3f(0.78, 0.75, 0.70), vec3f(1.0), smoothstep(0.0, 1.3 + patches, h + 0.5 * runs));
     // Less sky reaches the bottom of a street, the foot of a wall and the eaves.
     var open = mix(0.80, 1.0, smoothstep(0.0, 9.0, h)) * mix(0.66, 1.0, smoothstep(0.0, 0.8, h));
@@ -506,11 +507,29 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     // Photographed windows, as in the photo view: casements, shutters or
     // French windows, the same all over the house.
     if (textureDimensions(facades).x > 1u && !business && !door && pitch >= 1.9 && storey >= 2.2) {
-        let hung = classic && shuttered(input.material) && fract(style * 13.1) < 0.55;
+        let hung = classic && shuttered(input.material) && fract(style * 13.1) < 0.62;
         let row = select(select(0.0, 1.0, hung), 2.0, tall);
-        let pixel = blur / vec2f(pitch, storey);
+        let pixel = max(blur / vec2f(pitch, storey), vec2f(0.002));
         let seen = 1.0 - smoothstep(0.24, 0.55, max(pixel.x, pixel.y));
-        let finish = facade_bay(input, wall, vec2f(p.x / pitch + 0.5, y / storey), row, pick, pixel, map_room(bay, seed, false) * night() * seen);
+        let variant = furnishings(bay, seed, pick);
+        // Casements vary by house. Blinds and the tint of
+        // the glass vary by bay. Keep them inside the recessed opening.
+        let scale = select(1., 0.94 + 0.28 * fract(style * 4.61), row == 0.);
+        let uv = vec2f(p.x * scale / pitch + 0.5, y / storey);
+        var finish = facade_bay(input, wall, uv, row, variant, pixel, map_room(bay, seed, false) * night() * seen);
+        if (row == 0.) {
+            let at = uv - s.eye * 0.032;
+            let pane = boxed(at, vec2f(0.24, 0.218), vec2f(0.76, 0.827), pixel);
+            let down = smoothstep(0.50, 0.94, pick) * 0.46;
+            let edge = at.y - 0.855 + down;
+            let covered = smoothstep(-pixel.y, pixel.y, edge) * pane;
+            let slat = 1. - 0.28 * thin(abs(fract(edge * 24. + 0.5) - 0.5), 0.12, 24. * pixel.y);
+            let shade = mix(vec3f(0.12, 0.14, 0.15), vec3f(0.41, 0.395, 0.37), fract(style * 3.8));
+            let glass = mix(vec3f(0.087, 0.12, 0.16), vec3f(0.245, 0.278, 0.296), pick * 0.8 + 0.2 * at.y);
+            finish = mix(finish, glass, pane * (0.22 + 0.37 * fract(style * 6.5)));
+            finish = mix(finish, shade * slat, covered);
+            lamplight *= 1. - covered;
+        }
         lamplight = mix(WARM * 0.03 * night(), lamplight, seen);
         return mix(mix(wall, vec3f(0.12, 0.125, 0.13), 0.32), finish, seen) * open;
     }

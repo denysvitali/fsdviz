@@ -151,7 +151,7 @@ pub fn sampler(kit: &Kit, anisotropy: u16) -> wgpu::Sampler {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        anisotropy_clamp: anisotropy,
+        anisotropy_clamp: kit.anisotropy(anisotropy),
         ..Default::default()
     })
 }

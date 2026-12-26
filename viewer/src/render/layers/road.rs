@@ -32,7 +32,7 @@ use crate::analysis::road_paint::{paint_rules, PaintRules};
 use crate::analysis::road_view::{RoadView, Scenery, View as RoadViewCamera};
 use crate::analysis::scan_worker;
 use crate::analysis::surface::Surface;
-use crate::analysis::terrain::{Brackets, Key, ScanAverages, ScanChannel, Timeline, COUNT, HEIGHT, WIDTH};
+use crate::analysis::terrain::{Brackets, Key, RasterError, ScanAverages, ScanChannel, Timeline, COUNT, HEIGHT, WIDTH};
 use crate::analysis::world::{Section, World};
 use crate::render::camera::View;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -705,7 +705,7 @@ impl Road {
             None
         };
         let has_area = matches!(area_res, Some(Ok(())));
-        if matches!(area_res, Some(Err(_))) && log.raster_cache.has_wanted() {
+        if area_res == Some(Err(RasterError::Pending)) {
             a.slots[slot] = None;
         }
         if a.live && has_area {
@@ -714,8 +714,8 @@ impl Road {
             live_coverage(&mut a.surface.layers[slot], &a.area, &mut a.pixels, &mut a.scratch);
             return;
         }
-        if a.averages.read(ScanChannel::Pixels, log, tl, key, &mut a.pixels).is_err() {
-            if log.raster_cache.has_wanted() {
+        if let Err(err) = a.averages.read(ScanChannel::Pixels, log, tl, key, &mut a.pixels) {
+            if err == RasterError::Pending {
                 a.slots[slot] = None;
             }
             a.pixels.fill(0);

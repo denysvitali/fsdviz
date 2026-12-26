@@ -31,6 +31,9 @@ for (const file of files) {
   for (const [what, pattern] of RULES) if (pattern.test(text)) problems.push(`${file}: ${what}`);
   if (/\.fsd(v2|log)$/i.test(file) || text.startsWith("FSDLOG\0"))
     if (!RECORDINGS.has(basename(file))) problems.push(`${file}: recording`);
+  // Record clip (ui/view/clip.rs), including numbered browser downloads.
+  if (/^replay-\d+(?:\.\d+)?s(?: \(\d+\))?\.(?:webm|mp4)$/i.test(basename(file)))
+    problems.push(`${file}: replay clip`);
   if (/^(clip(?:\.partial)?\.webm|frame-[\d.e+-]+\.png|street-[\d.e+-]+\.jpg|sheet\.jpg)$/i.test(basename(file)) ||
       (/\.html?$/i.test(file) && text.includes('name="fsdviz-private-capture"')))
     problems.push(`${file}: local car capture`);

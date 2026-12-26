@@ -100,7 +100,7 @@ mod gpu {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                anisotropy_clamp: 4,
+                anisotropy_clamp: kit.anisotropy(4),
                 ..Default::default()
             });
             let edge = if full { 1024 } else { 512 };

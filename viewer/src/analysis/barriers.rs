@@ -9,6 +9,7 @@ use crate::log::model::ObsPoint;
 use crate::log::Track;
 pub mod memory;
 pub mod outline;
+mod profile;
 
 /// Dense edge scans can be nearly two seconds apart on slow turns.
 /// Keep a shorter lifetime for sparse packets and explicit clears.
@@ -41,6 +42,20 @@ pub struct EdgePoint {
     pub x: f64,
     pub z: f64,
     pub h: f64,
+    /// Share of returns reaching the scan ceiling along a fitted face.
+    /// An isolated height sample gives no such evidence.
+    pub tall: f64,
+}
+
+impl EdgePoint {
+    pub fn new(x: f64, z: f64, h: f64) -> Self {
+        Self { x, z, h, tall: 0. }
+    }
+
+    pub fn lerp(self, to: Self, t: f64) -> Self {
+        let mix = |a, b| a + (b - a) * t;
+        Self { x: mix(self.x, to.x), z: mix(self.z, to.z), h: mix(self.h, to.h), tall: mix(self.tall, to.tall) }
+    }
 }
 
 /// Sustained raised edges on either side of the car (runs of ≥ 7 bins).
@@ -85,7 +100,7 @@ pub fn raised_edges(points: &[ObsPoint]) -> Vec<Vec<EdgePoint>> {
                 }
                 run.clear();
             }
-            run.push(EdgePoint { x, z, h: h / n as f64 });
+            run.push(EdgePoint::new(x, z, h / n as f64));
         }
         if run.len() >= 7 {
             runs.push(run);
@@ -126,7 +141,7 @@ fn smooth(run: &[EdgePoint]) -> Vec<EdgePoint> {
     run.iter().enumerate().map(|(i, &p)| {
         let a = run[i.saturating_sub(1)];
         let b = run.get(i + 1).copied().unwrap_or(p);
-        EdgePoint { x: (a.x + 2. * p.x + b.x) / 4., z: p.z, h: (a.h + 2. * p.h + b.h) / 4. }
+        EdgePoint::new((a.x + 2. * p.x + b.x) / 4., p.z, (a.h + 2. * p.h + b.h) / 4.)
     }).collect()
 }
 
@@ -148,7 +163,7 @@ pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
     for line in lines {
         let points: Vec<_> = line.iter().step_by(2).chain(line.last().filter(|_| line.len().is_multiple_of(2))).map(|p| {
             let h = f64::from(p.height);
-            (p.face, EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi) })
+            (p.face, EdgePoint { x: p.at.x.into(), z: p.at.y.into(), h: h * super::terrain::smoothstep(h, lo, hi), tall: p.tall.into() })
         }).collect();
         for stands in points.chunk_by(|a, b| a.1.h > 0. && b.1.h > 0.).filter(|c| c.len() > 1) {
             let mut from = 0;
@@ -156,7 +171,8 @@ pub fn faces<'a>(lines: impl Iterator<Item = &'a Vec<outline::Lip>>, low: bool) 
                 // One ends where the next begins, at its own height.
                 let mut line: Vec<_> = run.iter().map(|p| p.1).collect();
                 from += run.len();
-                line.extend(stands.get(from).map(|next| EdgePoint { h: line[line.len() - 1].h, ..next.1 }));
+                let end = line[line.len() - 1];
+                line.extend(stands.get(from).map(|next| EdgePoint { x: next.1.x, z: next.1.z, ..end }));
                 if line.len() > 1 { runs.push(Run { face: run[0].0, line }); }
             }
         }

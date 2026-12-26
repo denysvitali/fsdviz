@@ -163,7 +163,22 @@ fn street(reports: impl Fn(f64) -> Vec<(u16, f32, f32)>) -> Log {
 fn kept(log: &Log, time: f64) -> Vec<[f32; 2]> {
     let now = interpolate(&log.poses, time).unwrap();
     let tracks = log.tracks.items(log.tracks.sample(time).unwrap());
-    parked(log, time, &now, tracks).iter().map(|t| [t.x + time as f32 * 5., t.y].map(|v| (v * 10.).round() / 10.)).collect()
+    parked(log, time, &now, tracks, false).missing.iter().map(|t| [t.x + time as f32 * 5., t.y].map(|v| (v * 10.).round() / 10.)).collect()
+}
+
+#[test]
+fn only_a_stationary_footprint_can_suggest_a_carport() {
+    let log = street(|t| vec![(5, 22., 4.), (2, 18. + 5. * t as f32, 8.), (4, 24., -4.), (4, 17., -7.)]);
+    let parking = Parking::default();
+    let observed = |at| {
+        let now = interpolate(&log.poses, at).unwrap();
+        let packet = log.tracks.items(log.tracks.sample(at).unwrap());
+        parking.standing(&log, at, &now, packet).map(|t| t.id).collect::<Vec<_>>()
+    };
+    assert!(observed(0.4).is_empty());
+    assert_eq!(observed(1.), [5]);
+    assert_eq!(observed(3.), [5]);
+    assert_eq!(observed(1.), [5]);
 }
 
 #[test]
@@ -187,4 +202,96 @@ fn a_car_seen_elsewhere_or_replaced_is_gone() {
     let mut gap = street(|t| if t < 2. { vec![(3, 30., 5.)] } else { vec![] });
     gap.poses[25].gap = true;
     assert!(kept(&gap, 3.).is_empty());
+}
+
+fn appearance(log: &Log, time: f64, replay: bool) -> Vec<Body> {
+    let now = interpolate(&log.poses, time).unwrap();
+    let tracks = log.tracks.items(log.tracks.sample(time).unwrap());
+    let parking = parked(log, time, &now, tracks, replay);
+    let mut bodies = traffic_bodies(tracks, false);
+    parking.keep(&mut bodies);
+    for body in &mut bodies { parking.present(body); }
+    bodies
+}
+
+#[test]
+fn only_a_new_stationary_vehicle_clear_of_the_car_fades_in() {
+    let input = |x, y| {
+        let mut log = street(|t| if t < 1. { vec![] } else { vec![(0, x, y)] });
+        for i in 0..=100 { log.motion.push(f64::from(i) * 0.1, Default::default()); }
+        log
+    };
+    let l = input(18., -6.);
+    let at = |time| appearance(&l, time, true)[0].presence;
+    assert!(appearance(&l, 0.98, true).is_empty());
+    let mut prev = 0.;
+    for i in 0..=60 {
+        let t = 1. + f64::from(i) / 60.;
+        let shown = at(t);
+        assert!(shown >= prev && shown - prev < 0.045, "{t}: {prev} -> {shown}");
+        prev = shown;
+    }
+    assert_eq!(prev, 1.);
+    // Seeking and freezing produce exactly the same result as playing.
+    assert!((at(1.3) - 0.5).abs() < 1e-5);
+    assert_eq!(at(1.3), at(1.3));
+    assert_eq!(appearance(&l, 1., false)[0].presence, 1.);
+    for (x, y) in [(18., 1.), (7., 4.)] {
+        assert_eq!(appearance(&input(x, y), 1., true)[0].presence, 1.);
+    }
+    let moving = input(18., -6.);
+    let mut priority = Track { vx: -5., ..test_track(4, 1, 15., 6., 0.) };
+    for (state, vx) in [(4, -5.), (0, -1.)] {
+        priority.alert.state = state;
+        priority.vx = vx;
+        let mut parking = Parking::default();
+        let g = Group { anchor: priority, latest: 1., oldest: 1., count: 1, sum: center(&priority), axis: Vec2::X, look: 4, left: false };
+        parking.observe(&moving, 1., &interpolate(&moving.poses, 1.).unwrap(), 10, Some(&g), priority);
+        assert!(parking.looks.is_empty());
+    }
+}
+
+#[test]
+fn passing_a_parked_box_has_no_snap_at_the_edge_of_the_corridor() {
+    let mut log = Log::default();
+    let mut previous = None;
+    let mut filtered = false;
+    for i in 0..=180 {
+        let time = f64::from(i) / 60.;
+        let travel = 3. * time as f32;
+        add_pose(&mut log.poses, time, 1, travel, 0., 0.);
+        log.speed.push(time, 10.8);
+        log.motion.push(time, Default::default());
+        // A repeated closest-in-path flag on a car outside our lane.
+        let y = 4.2 + 0.05 * (time as f32 * 8.).sin();
+        let mut t = Track { vx: -3., ..test_track(2, 1, 12. - travel, y, 0.) };
+        t.alert.lead = i % 24 < 12;
+        log.tracks.stage(t).unwrap();
+        log.tracks.commit(time, ());
+        let body = appearance(&log, time, true)[0];
+        assert_eq!((body.presence, body.track.alert.lead), (1., t.alert.lead));
+        if i > 120 { assert_eq!(body.track.y, y); }
+        filtered |= (body.track.y - y).abs() > 0.03;
+        let p = center(&body.track) + Vec2::X * travel;
+        if let Some(before) = previous { assert!(p.distance(before) < 0.011, "step {i}: {before:?} to {p:?}"); }
+        previous = Some(p);
+    }
+    assert!(filtered);
+    let at = |i| appearance(&log, log.tracks.time(i), true)[0].track.y;
+    let first = at(54);
+    assert_ne!(at(142), first);
+    assert_eq!(at(54), first);
+}
+
+#[test]
+fn a_parked_silhouette_keeps_its_paint_across_a_new_id_and_an_absence() {
+    let mut log = street(|t| if t < 2. { vec![(7, 24., 6.)] } else if t < 2.6 { vec![] } else { vec![(1, 24., 6.)] });
+    for i in 0..=100 { log.motion.push(f64::from(i) * 0.1, Default::default()); }
+    for (i, id) in [(19, 7), (24, 7), (27, 1), (32, 1)] {
+        let time = log.tracks.time(i);
+        let bodies = appearance(&log, time, true);
+        assert_eq!(bodies.len(), 1);
+        assert_eq!((bodies[0].look, bodies[0].track.id, bodies[0].presence), (7, id, 1.));
+        assert!((bodies[0].track.x + 5. * time as f32 - 24.).abs() < 0.01);
+    }
 }

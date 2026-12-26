@@ -18,7 +18,7 @@ use crate::analysis::continuity::Continuity;
 use crate::analysis::forecast::{self, ForecastPoint, RecordedPoint};
 use crate::analysis::journey::{self, Chapter};
 use crate::analysis::route::{self, Fix};
-use crate::analysis::traffic_body::TrafficTurns;
+use crate::analysis::traffic_body::{following_gap, TrafficTurns};
 use crate::analysis::velocity::velocity;
 use crate::log::ape;
 use crate::log::decode::LogBuilder;
@@ -327,6 +327,37 @@ impl Drive {
     pub fn gear_at(&self, t: f64) -> Option<&'static str> {
         ["", "P", "N", "D", "R"].get(usize::from(self.log().gear_at(t))).copied().filter(|g| !g.is_empty())
     }
+
+    /// At manoeuvring speeds the scene can show an estimated roadside
+    /// even though the car supplies no usable proximity returns.
+    pub fn clearance_unknown(&self, t: f64) -> bool {
+        use crate::analysis::clearance::{Contour, FADE_KMH};
+        use crate::log::ape::{DRIVE, REVERSE};
+        let log = self.log();
+        match log.gear_at(t) {
+            DRIVE if log.speed.sample(t).is_some_and(|v| v.abs() <= FADE_KMH[0]) => {}
+            REVERSE => {}
+            _ => return false,
+        }
+        Contour::with_at(&log, t, |ring| {
+            ring.is_none_or(|c| !c.segments().any(|(k, ..)| c.confirmed(k)))
+        })
+    }
+
+    /// Only the warning states of the current packet. An inferred wall,
+    /// a lead vehicle or a missing distance cannot declare a collision.
+    pub fn traffic_warning(&self, t: f64) -> Option<&'static str> {
+        let log = self.log();
+        let tracks = log.tracks.items(log.tracks.sample(t)?);
+        if tracks.iter().any(|v| v.alert.state == 4) {
+            Some("Collision warning")
+        } else if log.signaling(t) && tracks.iter().any(|v| v.alert.state == 7) {
+            Some("Minor warning")
+        } else {
+            None
+        }
+    }
+
     pub fn motion_at(&self, t: f64) -> Option<Motion> {
         self.log().motion.sample(t).copied()
     }
@@ -470,18 +501,16 @@ impl Drive {
 
     /// What the car is about to do.
     pub fn intent_at(&self, t: f64) -> Intent {
-        /// From the rear axle, where positions start, to the front bumper.
-        const NOSE: f64 = 3.8;
         let l = self.log();
         let speed = l.speed.sample(t).map_or(0., |&v| f64::from(v));
-        let plan = forecast::current_forecast(&l, t).and_then(|(_, plan)| forecast::samples(plan).pop());
+        let target = forecast::current_forecast(&l, t).and_then(|(_, plan)| forecast::end_speed(plan));
         let braking = l.brakes.sample(t).copied()
             .unwrap_or_else(|| l.motion.sample(t).is_some_and(|m| m.longitudinal * (speed.signum() as f32) < -1.));
-        let ahead = l.tracks.sample(t).and_then(|i| l.followed(i).copied());
+        let ahead = l.tracks.sample(t).and_then(|i| l.followed(i));
         Intent {
-            next: plan.map(|p| p.speed.abs()).filter(|v| (v - speed.abs()).abs() >= 3.),
+            next: target.map(f64::abs).filter(|v| (v - speed.abs()).abs() >= 3.),
             braking: braking && speed.abs() > 1.,
-            gap: ahead.map(|o| (f64::from(o.x) - 0.5 * f64::from(o.length) - NOSE).max(0.))
+            gap: ahead.and_then(following_gap)
                 .map(|gap| (gap, (speed > 10.).then(|| gap / (speed / 3.6)))),
         }
     }
@@ -614,6 +643,28 @@ mod tests {
     }
 
     #[test]
+    fn unknown_clearance_is_distinct_from_a_confirmed_return_or_a_warning() {
+        let mut far = [0; 720];
+        for p in far.chunks_exact_mut(2) { p[0] = 845; }
+        let mut near = far;
+        near[..4].copy_from_slice(&[420, 10, 420, 12]);
+        let d = Drive::from_log(Log {
+            duration: 3.,
+            gears: test_stream(&[(0., ape::DRIVE), (2.5, ape::REVERSE)]),
+            speed: test_stream(&[(0., 3.), (0.4, 5.), (0.8, 6.), (1.2, 7.), (1.6, 8.), (2., 11.)]),
+            proximity: test_stream(&[(0.4, far), (0.8, near), (1.1, near)]),
+            proximity_cm: test_stream(&[(0.4, [0; 360]), (0.8, [-1; 360]), (1.1, [30; 360])]),
+            ..Log::default()
+        });
+        for t in [0., 0.4, 0.8, 1.6, 2.5] {
+            assert!(d.clearance_unknown(t));
+            assert_eq!(d.traffic_warning(t), None);
+        }
+        assert!(!d.clearance_unknown(1.3));
+        assert!(!d.clearance_unknown(2.));
+    }
+
+    #[test]
     fn track_card_exposes_the_whole_recorded_warning() {
         let mut log = Log { duration: 0.4, ..Log::default() };
         let mut car = crate::analysis::velocity::test_track(14, 8, 10., 0., 0.);
@@ -625,6 +676,8 @@ mod tests {
             log.tracks.commit(t, ());
         }
         let d = Drive::from_log(log);
+        assert_eq!(d.traffic_warning(0.1), Some("Collision warning"));
+        assert_eq!(d.traffic_warning(0.4), None);
         let warning = d.track(0., 14).unwrap();
         assert_eq!(warning.status, Some("Collision warning"));
         assert_eq!(warning.warning_duration, Some(0.25));
@@ -640,7 +693,7 @@ mod tests {
         let mut log = Log { duration: 3., speed: test_stream(&[(0., 36.), (1., 36.), (2., 0.5)]), ..Log::default() };
         let mut data = [0; FORECAST_STRIDE * FORECAST_POINTS];
         for (i, p) in data.chunks_mut(FORECAST_STRIDE).enumerate() { p[3] = 1000 - 10 * i as i16; }
-        log.forecasts = test_stream(&[(0., Forecast { data, duration: 3. })]);
+        log.forecasts = test_stream(&[(0., Forecast { data, duration: 3. }), (0.1, Forecast { data, duration: -1. })]);
         log.motion = test_stream(&[(0., Motion::default()), (1., Motion { longitudinal: -1.5, ..Motion::default() }), (2., Motion::default())]);
         log.brakes = test_stream(&[(2., true)]);
         let mut car = crate::analysis::velocity::test_track(3, 1, 26.1, 0., 0.);
@@ -655,6 +708,7 @@ mod tests {
         // 6.1 m/s in the end. Nobody is followed yet.
         let start = d.intent_at(0.05);
         assert!((start.next.unwrap() - 21.96).abs() < 0.1 && !start.braking && start.gap.is_none());
+        assert!(d.intent_at(0.12).next.is_none(), "no target from a path without timing");
         let later = d.intent_at(1.1);
         let (gap, seconds) = later.gap.unwrap();
         assert!(later.next.is_none() && later.braking && (gap - 20.).abs() < 1e-4 && (seconds.unwrap() - 2.).abs() < 1e-4);
@@ -795,7 +849,7 @@ fn benchmark_streaming_timeline() {
     let start = Instant::now();
     for i in 0..log.tracks.len() {
         let t = log.tracks.time(i);
-        let tracks = crate::analysis::track_motion::display_tracks(&log.tracks, &log.poses, t, None, false, false);
+        let tracks = crate::analysis::track_motion::display_tracks(&log.tracks, &log.poses, t, None, crate::analysis::pose::Sampling::Hindsight, false);
         let speed = log.speed.sample(t).copied().map(f64::from);
         let yaw = log.motion.sample(t).map(|m| f64::from(m.yaw_rate));
         std::hint::black_box(wheels.update(&tracks, t, speed, yaw));

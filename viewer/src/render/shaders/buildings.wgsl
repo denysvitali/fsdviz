@@ -7,9 +7,16 @@
 // The 3D map's materials: buildings_map.wgsl.
 // Blended: registration quality and distance fade them into the haze.
 
+struct CoveredBay {
+    foot: vec4f, // tile metres, ground height, building part
+    axis: vec4f, // along, strength, freestanding canopy
+    size: vec4f, // half length, headroom, half width, -
+}
+
 struct BuildingsTile {
     model: mat4x4f,
-    params: vec4f, // fade, windows (1 Full), the car's middle (z), -
+    params: vec4f, // fade, windows (1 Full), the car's middle (z), number of openings
+    bays: array<CoveredBay, 8>,
 }
 
 @group(1) @binding(8) var<uniform> tile: BuildingsTile;
@@ -35,6 +42,8 @@ struct BuildingOut {
     @location(6) photo: vec2f,
     @location(7) @interpolate(flat) material: u32,
     @location(8) @interpolate(flat) stands: f32, // 0 gone
+    @location(9) @interpolate(flat) part: u32,
+    @location(10) site: vec3f, // tile metres, height above the road
 }
 
 const HIDDEN: vec4f = vec4f(2.0, 2.0, 2.0, 1.0);
@@ -94,6 +103,8 @@ fn vs_buildings(v: BuildingIn) -> BuildingOut {
     out.clip = select(HIDDEN, on_screen(vec3f(world.x, world.y + up, world.z)), stands.z > 0.0);
     out.world = world;
     out.stands = stands.z;
+    out.part = v.id & 0xfffffu;
+    out.site = vec3f(v.position.xy, world.y + up - here);
     // The roof keeps its own photo.
     out.photo = world.xz - (tile.model * vec4f(stands.xy, 0.0, 0.0)).xz;
     out.normal = (tile.model * vec4f(v.normal.xyz, 0.0)).xyz;
@@ -145,6 +156,12 @@ fn room_light(bay: vec2f, seed: f32, business: bool) -> vec3f {
     return colour * (0.30 + 0.75 * tone) * step(home, select(0.36, 0.48, business)) * frame.scenery.w;
 }
 
+// Move more than a quarter of the atlas per bay or storey, even with
+// jitter. Adjacent flats never repeat the very same curtains or plants.
+fn furnishings(bay: vec2f, seed: f32, jitter: f32) -> f32 {
+    return fract(17.0 * seed + dot(bay, vec2f(0.38, 0.53)) + 0.11 * jitter);
+}
+
 // Four variations each of casements, shutters, French balconies and
 // shopfronts. Select the finish per building and furnishings per bay.
 // Derivatives of the unwrapped coordinates keep mip levels continuous
@@ -159,14 +176,17 @@ fn facade_bay(input: BuildingOut, wall: vec3f, uv: vec2f, row: f32, variant: f32
     let opening = 1.0 - smoothstep(0.16, 0.43, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
     let recess = depth * opening * vec2f(dot(view, tangent), view.y);
     let cell = vec2f(floor(variant * 4.0), row);
-    let st = clamp(vec2f(uv.x, 1.0 - uv.y) + recess * vec2f(-1.0, 1.0), half_pixel, 1.0 - half_pixel);
+    let arrangement = fract(variant * 4.0);
+    var st = clamp(vec2f(uv.x, 1.0 - uv.y) + recess * vec2f(-1.0, 1.0), half_pixel, 1.0 - half_pixel);
+    if (row < 3.0 && arrangement > 0.5) { st.x = 1.0 - st.x; }
     let lod = clamp(log2(192.0 * max(pixel.x, pixel.y)), 0.0, 5.0);
     let sample = textureSampleLevel(facades, ortho_sampler, (cell + st) * 0.25, lod).rgb;
     // Replace the atlas's ivory stucco with the mapped finish. Preserve
     // glass, wood and metal colours and add a cool reflection at grazing angles.
     let value = dot(sample, vec3f(0.2126, 0.7152, 0.0722));
     let stucco = smoothstep(0.29, 0.69, value);
-    let glass = sample * vec3f(0.80, 0.89, 1.04) + vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
+    let tint = mix(vec3f(0.68, 0.80, 0.94), vec3f(0.89, 0.95, 1.02), arrangement);
+    let glass = sample * tint + vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
     let finish = mix(glass, wall * (value / 0.76), stucco);
     let border = min(uv, 1.0 - uv);
     let feather = smoothstep(0.0, 0.06, min(border.x, select(border.y, 1.0 - uv.y, row == 3.0)));
@@ -232,7 +252,8 @@ fn wall_finish(input: BuildingOut, plaster: vec3f, blur: vec2f) -> vec3f {
             row = 1.0;
         }
         let room = room_light(bay, seed, commercial) * detail;
-        let finish = facade_bay(input, wall, fract(grid), select(row, 3.0, shop), variation, blur / pitch, room);
+        let variant = select(furnishings(bay, seed, variation), variation, shop);
+        let finish = facade_bay(input, wall, fract(grid), select(row, 3.0, shop), variant, blur / pitch, room);
         return mix(wall, finish, detail);
     }
     let x = abs(local.x - pitch.x * 0.5);
@@ -296,15 +317,33 @@ fn hybrid_building(base: vec3f, detail: f32, n: vec3f, roof: vec4f, around: vec4
 }
 
 // How much of a wall one sees through: one between the camera and the car
-// opens around the line of sight, and one that gives way entirely fades.
-fn opened(in: BuildingOut) -> f32 {
+// opens around the line of sight. A covered parking bay, on the other
+// hand, has fixed posts and headroom. The roof and floors above stay.
+// The second component is the trim on the jambs and lintel.
+fn opened(in: BuildingOut) -> vec2f {
     let car = vec3f(0.0, 0.9, tile.params.z);
     let ray = frame.camera.xyz - car;
     let t = clamp(dot(in.world - car, ray) / dot(ray, ray), 0.0, 1.0);
     let gap = distance(in.world, car + ray * t) - mix(1.5, 1.0, t);
     // Walls beside the car hide nothing.
     let sight = (1.0 - smoothstep(0.0, 0.9, gap)) * smoothstep(0.0, 0.2, t);
-    return max(sight, 1.0 - in.stands);
+    var reveal = max(sight, 1.0 - in.stands);
+    var trim = 0.;
+    if (abs(in.normal.y) > 0.35) { return vec2f(reveal, trim); }
+    for (var i = 0u; i < u32(tile.params.w); i++) {
+        let s = tile.bays[i];
+        if (u32(s.foot.w) != in.part) { continue; }
+        let d = in.site.xy - s.foot.xy;
+        let room = s.size.xz - abs(vec2f(dot(d, s.axis.xy), dot(d, vec2f(-s.axis.y, s.axis.x))));
+        // The sign marks the wall that carries the front door.
+        let x = abs(in.facade.x);
+        let corner = min(x, in.size.x - x) - 0.17;
+        let opening = select(min(corner, min(room.x, room.y)), corner, s.axis.w > 0.5);
+        let edge = min(opening, s.size.y + s.foot.z - in.site.z);
+        reveal = max(reveal, s.axis.z * smoothstep(-0.04, 0.04, edge));
+        trim = max(trim, s.axis.z * smoothstep(-0.18, -0.11, edge));
+    }
+    return vec2f(reveal, trim);
 }
 
 @fragment
@@ -333,7 +372,8 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
         // Near where it has the photo, else far (premultiplied: rgb·a).
         roof_photo = near + far * (1.0 - near.a);
     }
-    let alpha = tile.params.x * (1.0 - smoothstep(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), FADE_FAR, length(in.world.xz))) * (1.0 - opened(in));
+    let opening = opened(in);
+    let alpha = tile.params.x * (1.0 - smoothstep(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), FADE_FAR, length(in.world.xz))) * (1.0 - opening.x);
     if (alpha <= 0.003) {
         discard;
     }
@@ -392,6 +432,7 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
         albedo = mix(albedo, clamp(toned, vec3f(0.0), vec3f(1.0)), 0.6 * around.a * ortho.look.y);
         albedo = wall_finish(in, albedo, blur);
     }
+    albedo = mix(albedo, vec3f(0.12, 0.13, 0.14), opening.y);
     // The cellar of a house above the road faces it in stone.
     if (in.facade.y < -0.02 && abs(n.y) < 0.5) {
         return env_out(wall(in.world, n, in.world.y - in.facade.y, 1.5, false, max(blur.x, blur.y)), in.world) * alpha;

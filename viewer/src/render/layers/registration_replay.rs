@@ -12,8 +12,8 @@ use super::buildings_fit::{traffic, Affine2, Driven, TileFit};
 use super::buildings_mesh::Plan;
 use super::lane_road::vehicle;
 use crate::analysis::geo::GeoFrame;
-use crate::analysis::manoeuvre::manoeuvring;
-use crate::analysis::pose::{poses_at, replay_pose, PoseSample};
+use crate::analysis::manoeuvre::{departure_weight, manoeuvring};
+use crate::analysis::pose::{poses_at, PoseSample, Sampling};
 use crate::analysis::route::geographic;
 use crate::analysis::velocity::velocity;
 use crate::log::{Log, LogBuilder, Track};
@@ -56,10 +56,13 @@ fn tiles(log: &Log) -> Vec<(TileId, Plan)> {
 }
 
 fn street(log: &Log, tiles: &[(TileId, Plan)], geo: &GeoFrame, pose: &PoseSample, time: f64, held: f64) -> Option<Street> {
-    if manoeuvring(log, time) > 0.5 { return None; }
     let mut survey = Survey::on(log.map_road(time), geo);
     for (id, plan) in tiles {
         survey.add(plan.streets.iter(), geo.enu_to_scene(id.center()));
+    }
+    if manoeuvring(log, time) > 0.5 {
+        if departure_weight(log, time) <= 0.5 { return None; }
+        return super::aerial::straight_exit(log, pose, time, held, || survey);
     }
     let path = RoadMask::route(log, poses_at(&log.poses, &log.route, time), pose, time);
     survey.finish(Section::at(log, time)?, street_widths(log, time)?, &path, held as f32)
@@ -106,6 +109,7 @@ fn registration_replay() {
     let tiles = tiles(&log);
     let mut scenery = Scenery::offline();
     let live = std::env::var("FSDVIZ_LIVE").is_ok();
+    let sampling = if live { Sampling::Replay } else { Sampling::Hindsight };
     let reach = [0., 50., 150.];
     let (mut speeds, mut jitter) = ([const { vec![] }; 3], [const { vec![] }; 3]);
     let mut wander = [0.; 3];
@@ -119,9 +123,9 @@ fn registration_replay() {
     let mut trace = String::new();
     for i in 0..(log.duration * RATE) as usize {
         let time = i as f64 / RATE;
-        let poses = poses_at(&log.poses, &log.route, time);
-        let Some(pose) = replay_pose(&log, poses, time) else { last = None; continue };
+        let (poses, Some(pose)) = sampling.frame(&log, time, false) else { last = None; continue };
         if !live { scenery.look_ahead(&log, time); }
+        scenery.begin_replay(time, time * 1000., false);
         let route = &log.route;
         let Some(shown) = scenery.geo(route, poses, Some(&pose), time) else { last = None; continue };
         let raw = shown.corrected(0., 0., 0.);
@@ -136,7 +140,7 @@ fn registration_replay() {
                     scenery.survey(id, &plan.streets, &log, |t| Section::lanes(&log, t, street_widths(&log, t)?));
                 }
             }
-            scenery.settle(route, &pose, time, street.map(|s| s.estimate));
+            scenery.settle(route, &pose, time, street.map(|s| s.estimate.leaving(departure_weight(&log, time))));
         }
         let observation = if looking { Observation::measured(None, scenery.road) } else { Observation::Between };
         scenery.step_snap(time, time * 1000., raw.presence, observation, Clock::Replay);

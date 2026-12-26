@@ -23,13 +23,13 @@ mod layer {
     use super::super::env_gpu::Kit;
     use super::grove::{cards, growth, spread, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
-    use super::{plant::{Plant, Species}, planting::Growing, Link};
+    use super::{plant::{Plant, Species}, planting::{occupied, Growing, Retaining}, Link};
     use crate::render::camera::Frustum;
     use crate::render::frame::{Frame, SceneLayer};
     use crate::render::quality::{Quality, BROWSER_DETAIL};
     use crate::render::renderer::{Painter, Pavement, Renderer};
     use crate::scenery::details::Fence;
-    use glam::{Vec2, Vec3};
+    use glam::{Vec2, Vec3, Vec3Swizzles};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -80,7 +80,6 @@ mod layer {
 
         fn opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
             if self.visible {
-                self.hedges.draw(pass, false);
                 self.canopy.draw(pass, false);
             }
         }
@@ -88,6 +87,9 @@ mod layer {
         fn blend(&self, pass: &mut wgpu::RenderPass<'_>) {
             if self.visible {
                 self.canopy.ground(pass);
+                // Even solid profiles can be fading. They write depth, so
+                // the ground and buildings behind them must be drawn first.
+                self.hedges.draw(pass, false);
                 self.hedges.rails(pass);
             }
         }
@@ -97,6 +99,7 @@ mod layer {
     pub struct Greenery {
         grove: Link,
         growing: Growing,
+        retaining: Retaining,
         painter: Option<Rc<RefCell<GreeneryPainter>>>,
         /// This frame's instances and those on the GPU.
         next: (Trees, Strips),
@@ -157,6 +160,7 @@ mod layer {
                 return self.hide(r);
             }
             let fast = f.quality == Quality::Fast;
+            let paused = !f.playing && f.seekable;
             let photo_only = !BROWSER_DETAIL && !map;
             let (reach, most) = if photo_only { (PHOTO_REACH, 18.) } else if fast { FAST } else if map { (REACH, 44.) } else { (PHOTO, 44.) };
             let eye = r.camera.eye();
@@ -165,9 +169,7 @@ mod layer {
             trees.clear();
             strips.clear();
             strips.extend(&r.roadside);
-            for bank in &self.grove.borrow().banks {
-                strips.plant(bank);
-            }
+            let mut borders = vec![];
             let mut woods = vec![];
             if let Some((pose, geo)) = grown {
                 let plants = |at: Vec2, p: &Plant, shown: f32| {
@@ -183,33 +185,46 @@ mod layer {
                     trees.push([at.x, at.y, p.height, radius * spread(grown), f32::from(p.species as u8), p.seed, cards, grown]);
                 };
                 let raised = r.lift.placement[0][3];
-                let mut mapped = vec![];
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
-                    if raised > 0. && p.kind == Fence::Wall && distance < FENCES + 6. { mapped.push((a, b - a)); }
+                    if matches!(p.kind, Fence::Wall | Fence::Hedge) && distance < FENCES + 6. { borders.push([a, b]); }
                     if map && distance < FENCES && (distance < SHADOW || screen.visible(r.lift.grade.bend(Vec3::new(middle.x, 0.7, middle.y)), 4.)) {
                         strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
                     }
                 };
                 let paved = r.pavement.as_ref().filter(|_| map);
                 let look = Look {
-                    log: f.log, pose: &pose, time: f.time, paused: !f.playing && f.seekable, streets: map.then_some(&r.street_map),
+                    log: f.log, pose: &pose, time: f.time, paused, streets: map.then_some(&r.street_map),
                     laid: paved.and_then(Pavement::laid), trunks: paved.and_then(|p| p.course.as_ref()).map_or(&[], |c| &c.trunks), built: &r.built, rails: &r.rails,
                     spanned: &|p, reach| r.lift.spanned(p, reach),
                 };
                 self.grove.borrow_mut().visit(&geo, &look, plants, pieces);
-                for (line, height) in r.hillside.walls(&geo).filter(|_| raised > 0.) {
+                let mapped = borders.len();
+                let mut visible = self.retaining.frame(f.time, paused);
+                for (wall, line, height) in r.hillside.walls(&geo).filter(|_| raised > 0.) {
                     let middle = (line[0] + line[1]) * 0.5;
-                    // What the car saw or the map has there holds the ground.
-                    let near = |p: Vec2| p.distance_squared(middle) < 9.;
-                    let held = || r.rails.iter().any(|&p| near(p))
-                        || mapped.iter().any(|&(a, along)| near(a + along * ((middle - a).dot(along) / along.length_squared().max(1e-6)).clamp(0., 1.)));
-                    if middle.length() < FENCES && !held() { strips.retaining(line, height * raised); }
+                    if middle.length() >= FENCES { continue; }
+                    let held = r.rails.iter().any(|&p| p.distance_squared(middle) < 9.) || occupied(middle, &borders[..mapped]);
+                    strips.retaining(line, height * raised, visible(wall.foot, held));
+                    borders.push(line);
                 }
             }
+            let land = geo.filter(|_| r.lift.placement[0][3] > 0.).map(|g| g.enu_to_scene(r.hillside.anchor).inverse());
+            let clear = |[a, b]: [Vec2; 2]| {
+                let middle = (a + b) * 0.5;
+                !occupied(middle, &borders) && !land.is_some_and(|m| {
+                    let map = |v: Vec2| m.transform_point3(Vec3::new(v.x, 0., v.y)).xy();
+                    r.hillside.bank(map(middle), (map(middle + (b - a).perp()) - map(middle)).normalize_or_zero())
+                })
+            };
+            for bank in &self.grove.borrow().banks {
+                if clear([bank.a, bank.b]) { strips.plant(bank); }
+            }
             if let Some(pose) = f.pose {
-                let shrubs = self.growing.follow(&pose, f.time, !f.playing && !f.live_edge, &r.planting, &woods, |line, height| strips.measured(Fence::Hedge, line, height, 0.));
+                r.planting.retain(|&(line, ..)| clear(line));
+                let shrubs = self.growing.follow(&pose, f.time, paused, &r.planting, &woods,
+                    |line, height, shown| strips.measured(Fence::Hedge, line, height, 0., shown));
                 for s in shrubs {
                     let cards = cards(s.at, s.height, s.radius, eye).min(most);
                     trees.push([s.at.x, s.at.y, s.height, s.radius * spread(s.grown), f32::from(Species::Bush as u8), s.seed, cards, s.grown]);

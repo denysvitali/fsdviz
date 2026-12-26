@@ -306,7 +306,7 @@ impl Pipelines {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some("fs_shadow"),
+                entry_point: Some("fs_fading_shadow"),
                 compilation_options: Default::default(),
                 targets: &[],
             }),
@@ -609,6 +609,8 @@ pub struct Renderer {
     /// Points along the measured walls and rails (scene x, z). Mapped
     /// barriers give way to them.
     pub rails: Vec<glam::Vec2>,
+    /// On replay compare the rendered plan with the estimated wall panels.
+    pub(crate) plan_check: crate::render::layers::ribbon::PlanCheck,
     /// The measured guard rails, for the greenery layer to draw, and what may
     /// be a hedge.
     pub roadside: crate::render::layers::greenery::hedges::Strips,
@@ -721,6 +723,7 @@ impl Renderer {
             recorded: None,
             emitters: Vec::new(),
             rails: Vec::new(),
+            plan_check: Default::default(),
             roadside: Default::default(),
             planting: Vec::new(),
             #[cfg(feature = "capture")]
@@ -866,10 +869,9 @@ impl Renderer {
         let [u, v] = self.lift.placement;
         if u[3] <= 0. { return 0.; }
         let [e, n] = [u, v].map(|m| (m[0] * p.x + m[1] * p.y + m[2] - 0.5) * crate::render::layers::hillside::SPAN);
-        let (eye, car) = (self.camera.eye(), glam::Vec2::new(0., -1.35));
-        let ray = glam::Vec2::new(eye.x, eye.z) - car;
-        let along = ((p - car).dot(ray) / ray.length_squared().max(0.01)).clamp(0., 1.);
-        let clear = 0.8 * eye.y * along + 0.67 * (p.distance(car + ray * along) - 4.).max(0.);
+        // Same guard around the body as scene.wgsl, independent of the eye.
+        let outside = ((p - glam::Vec2::new(0., -1.35)).abs() - glam::Vec2::new(1.2, 2.6)).max(glam::Vec2::ZERO);
+        let clear = 1.25 * outside.length();
         (self.hillside.at([e, n]) * u[3]).min(clear)
     }
 

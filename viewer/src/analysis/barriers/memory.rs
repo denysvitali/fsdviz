@@ -12,10 +12,11 @@
 //! moves to where the latest returns show it ([`Evidence::drift`]), and what
 //! turns out to be road is forgotten ([`Clear`]).
 use super::outline::{Fitting, Outline};
+use super::profile::{Recent, SCANS};
 use super::{off_tracks, ObsPoint};
 use crate::analysis::pose::{pose_at, through, PoseSample};
 use crate::analysis::route::LocalPose;
-use crate::analysis::terrain::{smoothstep, unpack_channel, ScanChannel, COL, COUNT, HEIGHT, LAG, ROW, SCALE, SCAN_CLOSE, WIDTH};
+use crate::analysis::terrain::{smoothstep, unpack_channel, RasterError, ScanChannel, COL, COUNT, HEIGHT, LAG, ROW, SCALE, SCAN_CLOSE, WIDTH};
 use crate::analysis::velocity::ground_velocity;
 use crate::log::{Log, Track};
 use glam::Vec2;
@@ -45,6 +46,8 @@ const FAR: f32 = 16.;
 /// starts `LEAD` late, so that fitting the lines and laying them out for the
 /// GPU fall on different frames.
 pub const EASE: f64 = 0.2;
+/// Longest transition on a slow replay. Live keeps the scan interval.
+pub const REPLAY_EASE: f64 = 0.56;
 const LEAD: f64 = 0.03;
 /// A recording's next scan is learned up to this much early, seconds, and
 /// lines of so many points at a time: one to two milliseconds on a desktop core.
@@ -378,7 +381,8 @@ fn metres(cell: i32) -> f64 {
 pub struct Roadside {
     pub origin: PoseSample,
     pub outline: Outline,
-    /// Which way the car faced, in that frame.
+    /// Rear axle and forward direction at the scan, in that frame.
+    pub axle: Vec2,
     pub facing: Vec2,
     /// When its scan came in, seconds.
     received: f64,
@@ -386,7 +390,7 @@ pub struct Roadside {
 
 #[cfg(test)]
 pub(crate) fn test_roadside(origin: PoseSample, outline: Outline) -> Roadside {
-    Roadside { origin, outline, facing: Vec2::NEG_Y, received: 0. }
+    Roadside { origin, outline, axle: Vec2::ZERO, facing: Vec2::NEG_Y, received: 0. }
 }
 
 struct Stretch {
@@ -408,6 +412,18 @@ fn stretch(pose: &PoseSample) -> i64 {
     (pose.meters / STRETCH).floor() as i64
 }
 
+/// At walking pace `steps` may have no reason to take another scan for
+/// a second. Use part of that interval to settle the kerb. Leave room for
+/// acceleration and allow for a turn in either direction, including across
+/// the heading wrap. These are estimates at receipt, never a future packet.
+fn approach(metres: f64, heading: f64, speed: f64, yaw: f64) -> f64 {
+    let travel = STEP - metres.rem_euclid(STEP);
+    let turn = (heading - (heading / TURN).round() * TURN).abs()
+        .min(std::f64::consts::PI - heading.abs()).min(0.1 * TURN);
+    let interval = (travel / (speed.abs() + 0.1)).min(turn / yaw.abs().max(0.005));
+    (0.8 * interval).clamp(EASE, REPLAY_EASE)
+}
+
 #[derive(Default)]
 pub struct Memory {
     stretches: VecDeque<Stretch>,
@@ -415,13 +431,13 @@ pub struct Memory {
     until: Option<f64>,
     /// After each of the last scans, oldest first.
     states: VecDeque<Rc<Roadside>>,
+    recent: Recent,
     /// There were others before them.
     more: bool,
     /// Some came after them that nobody asked for.
     skipped: bool,
-    /// The next one, from the evidence in `sum`: its origin and scan.
+    /// The next one, from the evidence in `sum`: the car pose and scan.
     fitting: Option<(Fitting, PoseSample, f64)>,
-    facing: Vec2,
     sum: Option<Evidence>,
     pixels: Vec<u8>,
     covered: Vec<u8>,
@@ -557,8 +573,8 @@ impl Memory {
         let mut todo: Vec<Step> = vec![];
         let mut oldest = i64::MIN;
         for s in steps(poses, |i| log.raster.time(i), scans, LAG, after, true) {
-            // The last two are shown, so keep all that counts for the first.
-            if todo.len() < 2 { oldest = stretch(&s.pose) - KEPT + 1; }
+            // Include the raw profiles needed for the first visible state.
+            if todo.len() < SCANS { oldest = stretch(&s.pose) - KEPT + 1; }
             if stretch(&s.pose) < oldest { break; }
             todo.push(s);
         }
@@ -568,15 +584,19 @@ impl Memory {
             if stretch(&s.pose) < oldest { break; }
             todo.push(s);
         }
-        todo.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.raster.cmp(&b.raster)));
+        // Load the raster before committing a simultaneous edge packet.
+        // Otherwise a cache miss advances `until` past that very scan.
+        todo.sort_by(|a, b| a.time.total_cmp(&b.time).then(b.raster.cmp(&a.raster)));
         for (k, s) in todo.iter().enumerate() {
             if s.raster {
                 self.pixels.resize(COUNT, 0);
                 left -= 1;
                 match unpack_channel(log, s.index, ScanChannel::Area, &mut self.pixels) {
                     Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(_) => {
+                    // Don't block the entire remembered stretch on a
+                    // damaged scan. Its later neighbours still count.
+                    Ok(false) | Err(RasterError::Malformed) => continue,
+                    Err(RasterError::Pending) => {
                         // Ask for the rest as well, or a seek loads one per frame.
                         for s in todo[k..].iter().filter(|s| s.raster) {
                             if let Some(blob) = log.raster.value(s.index).area { log.with_blob(blob, |_| ()); }
@@ -604,7 +624,7 @@ impl Memory {
             if s.raster {
                 part.evidence.scan(&self.pixels, &around(log, s.time), &s.pose, &mut self.covered);
                 // Only the last change can still be on its way in.
-                if left < 2 { self.learn(s); } else { (self.skipped, self.fitting) = (true, None); }
+                if left < SCANS { self.learn(s); } else { (self.skipped, self.fitting) = (true, None); }
             } else {
                 let returns = off_tracks(log.edges.items(s.index), tracks(log, s.time));
                 // Only its own stretch tells, or a seek would find another
@@ -623,6 +643,7 @@ impl Memory {
         self.spare.extend(self.stretches.drain(..).map(|s| s.evidence));
         self.until = None;
         self.states.clear();
+        self.recent = Recent::default();
         (self.more, self.skipped, self.fitting) = (false, false, None);
     }
 
@@ -632,24 +653,37 @@ impl Memory {
         sum.reset(&s.pose, 0.);
         for part in &self.stretches { sum.add(&part.evidence); }
         sum.unpark(&mut self.covered);
-        let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
-        let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..s.pose };
-        self.facing = Vec2::new(s.pose.heading.cos() as f32, -s.pose.heading.sin() as f32);
-        self.fitting = Some((Fitting::new(sum), origin, s.time));
+        self.fitting = Some((Fitting::new(sum), s.pose, s.time));
     }
 
     /// Goes on with the state of the last scan, by lines of so many `points`.
     fn fit(&mut self, points: usize) {
-        let (Some(sum), Some((mut fitting, origin, received))) = (&self.sum, self.fitting.take()) else { return };
+        let (Some(sum), Some((mut fitting, car, received))) = (&self.sum, self.fitting.take()) else { return };
         if !fitting.step(sum, points) {
-            self.fitting = Some((fitting, origin, received));
+            self.fitting = Some((fitting, car, received));
             return;
         }
         if std::mem::take(&mut self.skipped) {
             self.states.clear();
+            self.recent = Recent::default();
             self.more = true;
         }
-        self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), facing: self.facing, received }));
+        let [x, y] = sum.corner.map(|c| metres(c + SIZE as i32 / 2));
+        let origin = PoseSample { east: x, north: -y, heading: std::f64::consts::FRAC_PI_2, ..car };
+        let axle = Vec2::new((car.east - x) as f32, (-car.north - y) as f32);
+        let facing = Vec2::new(car.heading.cos() as f32, -car.heading.sin() as f32);
+        self.recent.update(sum.corner, received, &mut fitting.lines);
+        self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), axle, facing, received }));
+    }
+
+    pub fn replay_ease(&self, log: &Log, time: f64) -> f64 {
+        let count = self.count(time);
+        if count < 2 { return EASE; }
+        let last = &self.states[count - 1];
+        let t = last.received;
+        if time - t >= SCAN_CLOSE + LEAD + REPLAY_EASE { return EASE; }
+        let (Some(speed), Some(motion)) = (log.speed.sample(t), log.motion.sample(t)) else { return EASE };
+        approach(last.origin.meters, last.facing.to_angle().into(), f64::from(*speed) / 3.6, motion.yaw_rate.into())
     }
 
     /// The roadside at `time` and the one it replaces, with their weights.
@@ -683,6 +717,20 @@ pub(crate) mod tests {
     const HALF: f32 = 5.5;
     const ROAD: f32 = 7.;
     const WALL_TOP: f32 = 1.2;
+
+    #[test]
+    fn slow_paving_settles_before_a_turn_or_a_new_metre() {
+        for direction in [-1., 1.] {
+            let duration = |m, heading, v, yaw| approach(m, heading * direction, v * direction, yaw * direction);
+            assert_eq!(duration(0., 0.05, 0., 0.), REPLAY_EASE);
+            assert!((0.36..0.42).contains(&duration(3.25, 0.05, 1.4, 0.002)));
+            assert_eq!(duration(3.8, 0.05, 1.4, 0.), EASE);
+            assert_eq!(duration(0., 0.05, 5., 0.), EASE);
+            assert_eq!(duration(0., 0.05, 0., 0.08), EASE);
+            assert_eq!(duration(0., 0.0999, 0., 0.002), EASE);
+            assert_eq!(duration(0., std::f64::consts::PI, 0., 0.), EASE);
+        }
+    }
 
     /// Metres past the inner edge of the road, x east and y south. The tip
     /// points north at the origin.
@@ -857,6 +905,62 @@ pub(crate) mod tests {
         eprintln!("moves {:.1} cm a scan (95 %: {:.1}, 99 %: {:.1}), off by {:.1} cm (95 %: {:.1})", m * 100., m95 * 100., m99 * 100., w * 100., w95 * 100.);
         assert!(m < 0.01 && m95 < 0.05 && m99 < 0.12);
         assert!(w < 0.06 && w95 < 0.15);
+    }
+
+    /// Probe the same physical cross sections after each refit. Comparing
+    /// vertex numbers would count resampling as movement and miss a face
+    /// that disappeared altogether.
+    #[test]
+    fn fixed_sections_survive_a_pass_a_pause_and_another_pass() {
+        use crate::analysis::barriers::faces;
+        let log = Hairpin { seed: 7 }.drive();
+        let pass = |stride: i32| {
+            let mut memory = Memory::default();
+            let mut observations = vec![];
+            let mut previous = None;
+            for frame in (0..=300).step_by(stride as usize) {
+                let t = f64::from(frame) / 50.;
+                memory.follow(&log, t);
+                if frame < 150 { continue; }
+                let (shift, state) = known(&memory, t);
+                if frame == 200 {
+                    for _ in 0..60 {
+                        memory.follow(&log, t);
+                        assert!(Rc::ptr_eq(&known(&memory, t).1, &state));
+                    }
+                }
+                if previous == Some(state.received) { continue; }
+                previous = Some(state.received);
+                let runs = faces(state.outline.lines.iter(), false);
+                let sample = |south: f64| {
+                    let y = south - f64::from(shift.y);
+                    runs.iter().find_map(|run| run.line.windows(2).find_map(|w| {
+                        let (a, b) = (w[0], w[1]);
+                        let u = (y - a.z) / (b.z - a.z);
+                        let x = a.x + u * (b.x - a.x) + f64::from(shift.x);
+                        if !(0. ..=1.).contains(&u) || x >= -10. { return None; }
+                        let h = a.h + u * (b.h - a.h);
+                        Some((x, h, run.face))
+                    }))
+                };
+                if t >= 4. { assert_eq!(sample(14.5), None, "driveway at {t}"); }
+                let readings = [20., 22., 24.].map(|y| sample(y).unwrap_or_else(|| panic!("wall lost at {t}, {y}")));
+                for (x, h, face) in readings {
+                    assert!((x + f64::from(HALF + ROAD)).abs() < 0.2 && (h - f64::from(WALL_TOP)).abs() < 0.15);
+                    assert!(matches!(face, Face::Wall | Face::Low));
+                }
+                observations.push((state.received, readings));
+            }
+            observations
+        };
+        let seen = pass(1);
+        assert!(seen.len() >= 10);
+        assert_eq!(seen, pass(5));
+        for pair in seen.windows(2) {
+            for (a, b) in pair[0].1.iter().zip(pair[1].1) {
+                assert!((a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1, "{a:?} → {b:?}");
+            }
+        }
     }
 
     #[test]
@@ -1060,6 +1164,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sparse_posts_along_a_kerb_do_not_connect_two_walls() {
+        // The same high point can appear in every packet. Several metres
+        // of consistent low returns between two walls still mean a gap.
+        for shift in 0..4 {
+            let line = edge(|y| {
+                if !(26.0..38.).contains(&y) { return vec![1.5; 3]; }
+                let mut values = vec![0.12; 5];
+                if (y * 4.) as usize % 4 == shift { values.push(1.4); }
+                values
+            });
+            assert!(line.iter().filter(|p| p.at.y.abs() > 10.).all(|p| p.height > 1.2));
+            assert!(line.iter().filter(|p| p.at.y.abs() < 4.).all(|p| p.height < 0.25));
+        }
+    }
+
+    #[test]
     fn a_refuge_is_kerbed_and_a_speck_is_not_drawn() {
         let island = |half: Vec2| {
             let mut evidence = Evidence::default();
@@ -1253,11 +1373,45 @@ pub(crate) mod tests {
             add_pose(&mut poses, t, 1, (t + 9. * (t - 20.).max(0.)) as f32, 0., 0.);
         }
         let (began, ahead) = (10., |t: f64| further(&poses, t, 16.));
-        let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), facing: Vec2::NEG_Y, received: since - SCAN_CLOSE - LEAD });
+        let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), axle: Vec2::ZERO, facing: Vec2::NEG_Y, received: since - SCAN_CLOSE - LEAD });
         let memory = Memory { states: [0., ahead(began)].map(state).into(), ..Default::default() };
         let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref().unwrap().1;
         assert!(ahead(began + EASE) - ahead(began) < 0.03);
         assert!(weight(began - 0.01) == 0. && (weight(began + EASE / 2.) - 0.5).abs() < 0.05 && weight(began + EASE + 0.01) == 1.);
+    }
+
+    #[test]
+    fn a_late_area_waits_but_a_damaged_one_cannot_block_the_road() {
+        use crate::log::model::Blob;
+        let mut log = Hairpin { seed: 7 }.drive();
+        let saved = std::mem::take(&mut log.raster);
+        let offset = 710;
+        let i = 12;
+        let bytes = log.blob(saved.value(i).area.unwrap()).unwrap().to_vec();
+        let missing = Blob::Record { offset, size: bytes.len() as u32, start: 0, len: bytes.len() as u32 };
+        let at = log.edges.time(2);
+        for (k, (time, scan)) in saved.iter().enumerate() {
+            if k == i {
+                assert!(saved.time(i - 1) < at && at < saved.time(i + 1));
+                log.raster.push(at, Scan { area: Some(missing), ..*scan });
+            } else {
+                log.raster.push(time, *scan);
+            }
+        }
+        let mut waiting = Memory::default();
+        let stop = at + SCAN_CLOSE + 0.01;
+        waiting.follow(&log, stop);
+        assert_eq!(log.raster_cache.take_wanted(), [offset]);
+        assert!(waiting.until.unwrap() < at);
+        let damaged = log.clone();
+        log.raster_cache.insert(offset, &bytes);
+        waiting.follow(&log, stop);
+        assert_eq!(known(&waiting, stop).1.received, at);
+
+        damaged.raster_cache.insert(offset, &[0xff]);
+        let mut memory = Memory::default();
+        memory.follow(&damaged, 5.);
+        assert!(known(&memory, 5.).1.received > 4.5);
     }
 
     #[test]

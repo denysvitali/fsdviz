@@ -40,11 +40,12 @@ fn lawn(colour: vec3f, s: Site) -> vec3f {
     let straw = vec3f(1.55, 1.12, 0.95);
     if (recorded_light()) {
         let dry = saturate(0.22 + 0.9 * broad + 0.9 * weeds);
-        // Lush and bluish to young and yellow, straw only where it is driest.
-        let green = mix(vec3f(dot(colour, LUMA)), colour, 0.66) * vec3f(0.35, 0.39, 0.30);
-        let hue = mix(vec3f(0.93, 1.0, 1.05), vec3f(1.08, 1.01, 0.90), saturate(0.5 + 0.8 * broad - 0.9 * weeds));
-        let shade = 1.0 + 0.24 * broad + 0.55 * tufts + 0.35 * weeds + 3.4 * blades(s);
-        return green * hue * mix(vec3f(1.0), straw, 0.6 * dry * dry) * clamp(shade, 0.3, 1.8);
+        // Keep most contrast in broad patches. Fine blades on a steep
+        // bank otherwise shimmer as their projected width changes.
+        let green = mix(vec3f(dot(colour, LUMA)), colour, 0.58) * vec3f(0.305, 0.355, 0.375);
+        let hue = mix(vec3f(0.94, 1.0, 1.04), vec3f(1.06, 1.01, 0.92), saturate(0.5 + 0.8 * broad - 0.9 * weeds));
+        let shade = 1.0 + 0.24 * broad + 0.32 * tufts + 0.22 * weeds + 1.8 * blades(s);
+        return green * hue * mix(vec3f(1.0), straw, 0.42 * dry * dry) * clamp(shade, 0.5, 1.48);
     }
     let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.70) * vec3f(0.50, 0.55, 0.40);
     let dry = saturate(0.12 + 0.55 * broad + 0.6 * weeds);
@@ -58,7 +59,7 @@ fn crisp(raw: vec4f, s: Site) -> vec4f {
     if (raw.x == 0.) { return raw; }
     if (raw.x == 1.) { return vec4f(1., 0., 0., 0.); }
     let half = clamp(0.75 * s.foot, 0.05, 0.5);
-    let grown = raw.x + (0.24 * patches(s, 0.9) + 0.14 * patches(s, 0.21)) * 4.0 * raw.x * (1.0 - raw.x);
+    let grown = raw.x + (0.15 * patches(s, 0.9) + 0.09 * patches(s, 0.21)) * 4.0 * raw.x * (1.0 - raw.x);
     let plants = smoothstep(0.5 - half, 0.5 + half, grown);
     return vec4f(plants, raw.yzw * ((1.0 - plants) / max(1.0 - raw.x, 0.02)));
 }
@@ -187,7 +188,7 @@ fn walked(edge: Edge, world: vec2f) -> f32 {
     // Through the smooth filter, or its cells show as teeth where a sidewalk
     // ends.
     var ground = far_map(kinds, at);
-    if (at.share.x > 0.0) { ground += at.share.x * cubic(kinds, photo_sampler, at.near); }
+    if (at.share.x > 0.0) { ground += at.share.x * cubic(kinds, field_sampler, at.near); }
     // Up to the border of a lot, which is sharp, or a strip of lawn is left.
     let soft = 1.0 - smoothstep(0.5, 0.9, ground.z + ground.w);
     let built = clamp((town - 0.31) / 0.69, 0.0, 1.0) * soft;
@@ -195,6 +196,22 @@ fn walked(edge: Edge, world: vec2f) -> f32 {
     let open = built * clamp(2.2 * foot - 0.1, 0.0, 1.0);
     let raised = smoothstep(0.25, 0.3, town) * smoothstep(0.6, 0.95, foot);
     return beside_street(edge, world) * mix(max(open, raised), own.x * soft, own.y);
+}
+
+// Reduce the contrast of a lawn under a parked car without changing
+// the road, the kerb or the height field. Only its colour eases in.
+fn worn_ground(world: vec2f) -> f32 {
+    var weight = 0.;
+    for (var i = 0u; i < 12u; i += 2u) {
+        let size = aerial.patches[i + 1u];
+        if (size.x == 0.) { break; }
+        let row = aerial.patches[i];
+        let d = world - row.xy;
+        let edge = abs(vec2f(dot(d, vec2f(-row.w, row.z)), dot(d, row.zw))) - size.xy;
+        let border = length(max(edge + 0.48, vec2f(0.)));
+        weight = max(weight, size.z * (1. - smoothstep(0.2, 0.72, border)));
+    }
+    return weight;
 }
 
 fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, parking: f32, stripe: f32, texel: vec3f, streaks: f32, step: vec4f, drive: vec2f, hybrid: bool) -> vec3f {
@@ -276,7 +293,10 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
             let edging = mix((1.0 - hard) * (1.0 - inferred), 1., edge.measured);
             var island = 0.0;
             if (country > 0.0 && edge.measured < 1.0) { island = smoothstep(0.1, 0.5, map_at(roads, at).g); }
-            lip = max(kerbed, edging * mix(island * country, smoothstep(0.6, 0.95, edge.foot), edge.measured));
+            // A gate may have an edging stone with no sidewalk past it.
+            let stone = smoothstep(0.055, 0.115, edge.height) * (1. - smoothstep(0.18, 0.28, edge.height));
+            let raised = max(smoothstep(0.6, 0.95, edge.foot), stone * (1. - edge.known));
+            lip = max(kerbed, edging * mix(island * country, raised, edge.measured));
             // Without a kerb the lawn frays over the tarmac. The least kerb is
             // straight.
             frayed = kind.x * (1.0 - smoothstep(0.0, 0.3, max(lip, edge.measured * wall)));
@@ -379,6 +399,14 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         if (pad > 0.001) {
             base = mix(base, flags(world, s.foot, apart), pad);
             bare = max(bare, pad);
+        }
+    }
+    if (aerial.patches[1].x > 0. && d > 0. && town > 0. && bare < 1.) {
+        let worn = worn_ground(world) * smoothstep(0., 0.004, town) * smoothstep(0., 0.16, d)
+            * (1. - steep) * saturate(1. - bare - kind.w);
+        if (worn > 0.001) {
+            base = mix(base, mineral(vec3f(0.153, 0.142, 0.126), s, 1., aggregate), 0.94 * worn);
+            bare += worn;
         }
     }
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))

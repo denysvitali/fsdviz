@@ -123,7 +123,7 @@
     font-size: 12px;
   }
 }
-@media (max-width: 379px) {
+@media (max-width: 380px) {
   .rp-inst-summary[aria-expanded="false"] .rp-steer { flex-direction: column; gap: 1px; }
   .rp .rp-inst-summary[aria-expanded="false"] { padding: 5px 7px; }
 }

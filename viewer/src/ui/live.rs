@@ -164,7 +164,7 @@ fn live_window_parity() {
                 let mut sought = Feed::default();
                 sought.follow(&archive.log(), now, false);
                 assert!(paint == sought, "remembered paint changed at {now:.3}");
-                let camera = |l: &crate::log::Log| crate::analysis::clearance::park_view(&l.gears, now, l.speed.sample(now).copied());
+                let camera = |l: &crate::log::Log| crate::analysis::clearance::park_view(l, now);
                 assert_eq!(camera(&log), camera(&archive.log()), "park view changed at {now:.3}");
                 if log.raster.sample(now).is_none() && log.lanes.packets.index_at(now).is_some() {
                     assert_eq!(road_grid(&log, now), road_grid(&archive.log(), now), "road grid shifted at {now:.3}");

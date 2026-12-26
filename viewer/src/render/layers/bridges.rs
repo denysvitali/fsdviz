@@ -440,7 +440,7 @@ impl Overpasses {
             self.works = Works::plan(&sources, &self.route, sink);
             if live {
                 // Now that the roads are known, so is where ours goes on.
-                self.look_ahead(pose);
+                self.look_ahead(pose, false);
                 self.works = Works::plan(&sources, &self.route, sink);
             }
         }
@@ -458,10 +458,9 @@ impl Overpasses {
             self.read = Some(pose.time);
             if live {
                 self.route = self.driven(look);
-                self.look_ahead(pose);
+                self.look_ahead(pose, true);
             }
             self.owned = self.works.owned(&self.route);
-            if live { self.way = std::rc::Rc::new(super::hillside::Course { anchor: self.anchor, line: self.route.iter().map(|s| s.at).collect() }); }
             if !plan {
                 let ours = tunnel::ours(&self.works.tubes, &self.works.streets, &self.route);
                 if ours != self.works.ours {
@@ -514,9 +513,21 @@ impl Overpasses {
         }))
     }
 
-    fn look_ahead(&mut self, pose: &PoseSample) {
+    fn look_ahead(&mut self, pose: &PoseSample, survey: bool) {
         let (at, heading) = self.place(pose);
-        self.route.extend(ride::along(&self.works.ahead(at, heading, ride::WINDOW), pose.meters as f32));
+        let path = self.works.ahead(at, heading, ride::WINDOW);
+        let start = pose.meters as f32;
+        // Off the map, still check the next 40 metres for a bridge.
+        let straight = [at, at + heading * 40.];
+        let ahead = ride::along(if path.is_empty() { &straight } else { &path }, start);
+        if survey {
+            let across = path.is_empty().then(|| ride::along(&self.works.crossing(at, heading), start));
+            let mut line: Vec<_> = self.route.iter().chain(across.as_ref().unwrap_or(&ahead)).map(|s| s.at).collect();
+            // Several changes of gear in the same parking spot count once.
+            line.dedup_by(|a, b| a.distance(*b) < super::hillside::STEP);
+            self.way = std::rc::Rc::new(super::hillside::Course { anchor: self.anchor, line });
+        }
+        self.route.extend(ahead);
     }
 
     /// A pose about the anchor, and its heading.

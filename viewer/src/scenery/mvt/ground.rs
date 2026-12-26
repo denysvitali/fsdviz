@@ -68,6 +68,9 @@ pub struct Areas {
 fn classify(layer: &[u8], class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Surface> {
     use Surface::*;
     Some(match (layer, class, sub, surface) {
+        // A pool needs its own level deck and rim. The terrain grid
+        // cannot represent either. As in the base tiles, omit these.
+        (b"water", b"swimming_pool" | b"reflecting_pool", _, _) => return None,
         (b"water", _, _, _) => Water,
         (_, b"bridge" | b"pier", _, _) => return None,
         (_, _, _, b"grass") => Grass,
@@ -228,7 +231,9 @@ mod tests {
         let types: Vec<_> = land.patches.iter().map(|p| p.surface).collect();
         assert!(types.contains(&Paving));
         let rest: Vec<_> = types.into_iter().filter(|&t| t != Paving).collect();
-        assert_eq!(rest, [Residential, Meadow, Meadow, Meadow, Wood, Rock, Rock, Rock, Pitch, Pitch, Playground, Water, Water]);
+        assert_eq!(rest, [Residential, Meadow, Meadow, Meadow, Wood, Rock, Rock, Rock, Pitch, Pitch, Playground, Water]);
+        assert_eq!(classify(b"water", b"swimming_pool", b"", b""), None);
+        assert_eq!(classify(b"water", b"pond", b"", b""), Some(Water));
         assert_eq!(classify(b"landuse", b"school", b"", b""), Some(Campus));
         assert_eq!(classify(b"landuse", b"dam", b"", b""), None);
         assert_eq!(classify(b"landuse", b"parking", b"", b"asphalt"), Some(Asphalt));
