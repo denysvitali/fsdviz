@@ -1,7 +1,7 @@
 # Viewer development
 
 ```sh
-mise install && npm ci --ignore-scripts
+mise install && mise exec -- npm ci --ignore-scripts
 mise exec -- npm run wasm    # viewer/ → viewer/pkg
 mise exec -- npm run dev
 ```
@@ -94,15 +94,29 @@ mise exec -- npm run capture -- --help
 
 [Replay fixes, screenshots and regression tests](../TODO.md)
 
-- Requires `npx playwright install chromium-headless-shell`, and the site served by `npm run preview`.
+Preview serves `dist/`. Rebuild after edits so the screenshots show the current viewer. From the repo root after setup, run
+
+```sh
+mise exec -- npx playwright install chromium-headless-shell
+mise exec -- npm run wasm && mise exec -- npm run build && mise exec -- npm run preview -- --port 4173 --strictPort
+```
+
+In a second terminal, capture the same Zurich frames at both phone zoom levels. Separate directories keep the second run from overwriting the first.
+
+```sh
+frames=$(mktemp -d) && (
+  echo "$frames"
+  for zoom in 0 4; do
+    mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 \
+      "$frames/zoom-$zoom" --phone --scale=1 --full --auto --zoom="$zoom" 23 26.079
+  done
+)
+```
+
 - Timestamps accept fractional seconds. Use `--shots=3` to check for drift at each paused timestamp. Repeats wait 700 ms between captures and add a numbered suffix.
 - Set the Hybrid slider with `--hybrid --imagery=50` (0–100).
 - `--layers="Road relief,-Aerial imagery"` ticks or (with `-`) unticks Layers checkboxes.
 - `--light=Day` (or `Dusk`, `Night`) replaces the light recorded with the drive.
-
-```sh
-mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --full --auto 23 26.079
-```
 
 - `--view` — camera (default `Car`). `--zoom=4` scrolls it out, in Car mode after every seek. `--phone` — portrait, at 2× unless `--scale=1` asks for a quick draft. `--full` — full detail. `--auto` — automatic graphics API. `--idle` — play until Car mode's overlays fade (`ui/chrome.rs`).
 - Compare the same timestamps in **3D map** (default), `--hybrid` and `--satellite` with separate output directories.
