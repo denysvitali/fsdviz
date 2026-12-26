@@ -94,23 +94,23 @@ mise exec -- npm run capture -- --help
 
 [Replay fixes, screenshots and regression tests](../TODO.md)
 
-Preview serves `dist/`. Rebuild after edits so the screenshots show the current viewer. From the repo root after setup, run
+Run the phone check from the repo root after setup.
 
 ```sh
-mise exec -- npx playwright install chromium-headless-shell
-mise exec -- npm run wasm && mise exec -- npm run build && mise exec -- npm run preview -- --port 4173 --strictPort
+mise exec -- npm run check:phone
 ```
 
-In a second terminal, capture the same Zurich frames at both phone zoom levels. Separate directories keep the second run from overwriting the first.
+The check installs headless Chromium if needed, rebuilds wasm and the site, then starts a local preview. It stops the server after capture. Inspect the four PNGs in the printed temporary directory. Compare `zoom-0/` and `zoom-4/` at 23 and 26.079 seconds. Both use the Zurich demo, 3D map and Car camera at 432 × 812. The script checks that Chromium selected WebGL2 and reports page and shader errors. Look for misplaced roads, missing models and clipped controls.
+
+Online scenery can load after the first frame. If buildings are missing, repeat the capture with `--shots=3` in the custom command below to check for late tiles.
+
+To repeat the same check without rebuilding, run `mise exec -- node scripts/check-phone.mjs` while `dist/` is current.
+
+For custom frames, serve the built site with `mise exec -- npm run preview -- --port 4173 --strictPort`. In a second terminal, choose a fresh directory for each view to avoid overwriting earlier frames.
 
 ```sh
-frames=$(mktemp -d) && (
-  echo "$frames"
-  for zoom in 0 4; do
-    mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 \
-      "$frames/zoom-$zoom" --phone --scale=1 --full --auto --zoom="$zoom" 23 26.079
-  done
-)
+frames=$(mktemp -d) && mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ \
+  public/examples/zurich.fsdv2 "$frames" --phone --scale=1 --full --auto --zoom=4 23 26.079
 ```
 
 - Timestamps accept fractional seconds. Use `--shots=3` to check for drift at each paused timestamp. Repeats wait 700 ms between captures and add a numbered suffix.

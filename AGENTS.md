@@ -28,7 +28,7 @@ Run `mise exec -- npm run check:private` on sources. It skips ignored files. Ext
 
 ## Viewer changes
 
-- Check the [phone replay](docs/viewer.md#screenshots) first in 3D map with the Car camera, at normal zoom and zoomed out.
+- For visual changes run `mise exec -- npm run check:phone` first. Inspect both zoom levels in the [phone replay](docs/viewer.md#screenshots) (3D map, Car camera).
 - Judge roads with **Smooth with later data** off or use `npm run capture`. When `Frame::live_edge` is true, ignore future reports even in a seekable replay. See [Replay timing](docs/viewer.md#replay-timing).
 - Keep real drives and exports outside the checkout. Map requests reveal the area. Use `npm run capture -- <file> --offline` for local validation. For [Street View comparisons](docs/viewer.md#capture-the-car-view), `--streetview` sends sampled positions to Google.
 - Use `project` in vertex shaders. Direct use of `frame.view_proj` skips [road slope](docs/scenery.md#hillsides).
