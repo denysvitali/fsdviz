@@ -51,7 +51,7 @@ python3 scripts/benchmark-native.py --width 480 --height 720 --start 30 /tmp/dri
 
 ## Measure browser frames
 
-Serve a build with `npm run preview`, then play a recording in Car mode at full detail.
+Serve a build with `pnpm run preview`, then play a recording in Car mode at full detail.
 
 ```sh
 node scripts/benchmark-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 100 15

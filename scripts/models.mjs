@@ -1,4 +1,4 @@
-// models: builds assets/models (`npm run models [-- name …]`; the output is
+// models: builds assets/models (`pnpm run models [name …]`; the output is
 // committed).
 // Vehicles start from Mint's CC0 models (https://mint.gg/free-3d-models),
 // pinned by hash: scaled to size, wheels and doors cut free, blurred ends

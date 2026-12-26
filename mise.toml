@@ -1,5 +1,6 @@
 [tools]
 node = "22.24.0"
+pnpm = "10.34.10"
 # Rust viewer (viewer/, docs/viewer.md): wasm-bindgen must
 # match the wasm-bindgen crate version in viewer/Cargo.toml exactly.
 rust = { version = "1.91.1", targets = "wasm32-unknown-unknown", profile = "minimal", components = "clippy" }

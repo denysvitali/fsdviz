@@ -3,7 +3,7 @@
 //
 //   node scripts/replay-frames.mjs http://localhost:4173/ drive.fsdv2 outDir [--auto] [--google] [--phone] [--scale=N] [--full] [--hybrid|--satellite|--signals-only] [--imagery=N] [--light=Day] [--shots=N] [--playing] [--idle] [--view=Follow] [--zoom=N] [--layers=Label,…] t1 t2 …
 //
-// Serve the site with `npm run preview` first. Writes
+// Serve the site with `pnpm run preview` first. Writes
 // outDir/<view>-<t>.png per time (1280 × 800, or 432 × 812 with --phone, at 2×
 // unless --scale says otherwise: 1 renders about four times faster).
 // --auto offers both APIs and verifies the viewer selects WebGL2 on SwiftShader.

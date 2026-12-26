@@ -13,21 +13,21 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 
 ```sh
 mise install
-mise exec -- npm ci --ignore-scripts
-mise exec -- npm run wasm
-mise exec -- npm run dev
+mise exec -- pnpm install --frozen-lockfile --ignore-scripts
+mise exec -- pnpm run wasm
+mise exec -- pnpm run dev
 ```
 
 Pushes to `main` publish the site to GitHub Pages.
 
 ## Capture the car view
 
-After `mise install` and `npm ci`, give the [capture CLI](docs/viewer.md#capture-the-car-view) a local FSDLOG v2 file. No development server is needed.
+After `mise install` and `pnpm install --frozen-lockfile`, give the [capture CLI](docs/viewer.md#capture-the-car-view) a local FSDLOG v2 file. No development server is needed.
 
 ```sh
-mise exec -- npm run capture -- /path/to/drive.fsdv2
-mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,23.5 --video 20:25 --offline
-mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,23.5 --background osm --path driven --streetview --links
+mise exec -- pnpm run capture /path/to/drive.fsdv2
+mise exec -- pnpm run capture public/examples/zurich.fsdv2 --at 20,23.5 --video 20:25 --offline
+mise exec -- pnpm run capture public/examples/zurich.fsdv2 --at 20,23.5 --background osm --path driven --streetview --links
 ```
 
 Open the printed `index.html` for the screenshots, contact sheet and any video. The default follows the dashboard. For a turn from above, `--path driven` draws the path the car actually took in a labeled replay. `--background osm` renders the log over OpenFreeMap vector tiles without using aerial imagery. Exports stay outside the checkout. Map services see the area unless you pass `--offline`.

@@ -1,4 +1,4 @@
-// Local, serverless capture of the AP view. Run npm run capture -- --help.
+// Local, serverless capture of the AP view. Run pnpm run capture --help.
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";

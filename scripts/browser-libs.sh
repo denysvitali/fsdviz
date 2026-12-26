@@ -18,18 +18,18 @@ log() { echo "browser-libs: $*" >&2; }
 exes=("$@")
 if [ ${#exes[@]} -eq 0 ]; then
 	# No arg: every Chromium Playwright (ui dir) would launch that is installed. Playwright has no
-	# public API for the headless shell, so ask its registry (playwright-core, hoisted by npm).
+	# public API for the headless shell, so ask its registry (playwright-core).
 	ui=$(cd "$(dirname "$0")/.." && pwd)
 	found=$(cd "$ui" && node -e '
 		const { registry } = require("playwright-core/lib/coreBundle").registry;
 		for (const n of ["chromium", "chromium-headless-shell"]) console.log(registry.findExecutable(n).executablePath());') ||
-		die "cannot ask Playwright for its browsers (run npm ci in $ui, or pass the executable)"
+		die "cannot ask Playwright for its browsers (run pnpm install --frozen-lockfile in $ui, or pass the executable)"
 	mapfile -t exes <<<"$found"
 	for i in "${!exes[@]}"; do [ -x "${exes[$i]}" ] || unset 'exes[i]'; done
-	[ ${#exes[@]} -gt 0 ] || die "no Playwright Chromium installed (npx playwright install chromium-headless-shell)"
+	[ ${#exes[@]} -gt 0 ] || die "no Playwright Chromium installed (pnpm exec playwright install chromium-headless-shell)"
 	exes=("${exes[@]}")
 fi
-for e in "${exes[@]}"; do [ -x "$e" ] || die "$e: not an executable (npx playwright install chromium-headless-shell?)"; done
+for e in "${exes[@]}"; do [ -x "$e" ] || die "$e: not an executable (pnpm exec playwright install chromium-headless-shell?)"; done
 
 # Sonames still unresolved with our dirs on the path.
 missing() { LD_LIBRARY_PATH=$libpath ldd "${exes[@]}" 2>/dev/null | awk '/=> not found/{print $1}' | sort -u; }
@@ -39,7 +39,7 @@ missing() { LD_LIBRARY_PATH=$libpath ldd "${exes[@]}" 2>/dev/null | awk '/=> not
 # shellcheck source=/dev/null
 . /etc/os-release
 [ "${ID:-}" = debian ] && [ "$(dpkg --print-architecture 2>/dev/null)" = amd64 ] ||
-	die "only Debian amd64 is supported here; elsewhere install the deps as root: npx playwright install-deps chromium"
+	die "only Debian amd64 is supported here; elsewhere install the deps as root: pnpm exec playwright install-deps chromium"
 suite=${VERSION_CODENAME:?no VERSION_CODENAME in /etc/os-release}
 
 mkdir -p "$out/.debs" "$out/.index"

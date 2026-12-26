@@ -1,9 +1,9 @@
 # Viewer development
 
 ```sh
-mise install && mise exec -- npm ci --ignore-scripts
-mise exec -- npm run wasm    # viewer/ → viewer/pkg
-mise exec -- npm run dev
+mise install && mise exec -- pnpm install --frozen-lockfile --ignore-scripts
+mise exec -- pnpm run wasm    # viewer/ → viewer/pkg
+mise exec -- pnpm run dev
 ```
 
 - Checks: the commands in [`site.yml`](../.github/workflows/site.yml), with `mise exec --`.
@@ -11,7 +11,7 @@ mise exec -- npm run dev
 
 ## Models
 
-- [`scripts/models.mjs`](../scripts/models.mjs) (`npm run models`, or `npm run models -- sedan van`) makes every model here from pinned CC0 downloads. Wheels and hinges are named nodes. A second texture marks paint, glass and lamps, and the colour of a lens says when it lights.
+- [`scripts/models.mjs`](../scripts/models.mjs) (`pnpm run models`, or `pnpm run models sedan van`) makes every model here from pinned CC0 downloads. Wheels and hinges are named nodes. A second texture marks paint, glass and lamps, and the colour of a lens says when it lights.
 - Road users always use these models. [`src/viewer.ts`](../src/viewer.ts) serves them to every page through `__FSDVIZ_TRAFFIC__`, and the native renderer has them built in.
 - Police cars, ambulances, fire engines, school buses, garbage trucks, sweepers and loaders have models of their own, with Swiss liveries but no crests or logos. A `coat`, `livery` and `words` over one of the bodies make a new one. They are rare, so [`traffic.rs`](../viewer/src/render/layers/traffic.rs) fetches each (`Asset::SERVICE`) when its class turns up. A recording is read ahead for them, and never shows another vehicle that then turns into one. Live draws the nearest vehicle until the model is there. Beacons stay dark, and so do other cars' brake lamps: no message tells. Parked vehicles have all their lamps off.
 - Two-wheelers, animals, trams, trains, trailers, carts, scooters, wheelchairs and strollers are [procedural](../viewer/src/render/layers/riders.rs), and so are [cones and the other obstacles](../viewer/src/render/layers/obstacles.rs). Things the car doesn't name are [plain grey stand-ins](signals.md#things-without-a-name).
@@ -54,7 +54,7 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 - A lost GPU also gets a fresh canvas (`Graphics` in [`pacing.rs`](../viewer/src/ui/pacing.rs)). Create filled buffers and copy images with the helpers in [`gpu.rs`](../viewer/src/render/gpu.rs): wgpu's own panic on a lost device, which freezes the page. `scripts/replay-recovery.mjs` crashes the GPU to check.
 - During playback, the clock advances by at most 250 ms of wall time per rendered update, scaled by the playback rate. A slow render or a background tab could otherwise skip seconds of the recording.
 - [Playback performance](replay.md#check-playback-performance) samples all passes of a frame with WebGPU timestamps or the WebGL2 submission with an elapsed query. Only one query can be pending. The overlay refreshes twice a second when frames arrive.
-- **Default replay uses only reports up to the playhead.** The renderer sets `Frame::live_edge` for both the car and default replay. Layers use `Frame::seekable` to distinguish the file from the car. Check road changes in default replay or with `npm run capture`.
+- **Default replay uses only reports up to the playhead.** The renderer sets `Frame::live_edge` for both the car and default replay. Layers use `Frame::seekable` to distinguish the file from the car. Check road changes in default replay or with `pnpm run capture`.
 - [Sampling](../viewer/src/analysis/pose.rs) keeps the live car on the latest report. Default replay draws local motion 56 ms behind the playhead and interpolates between received packets up to 100 ms apart. Measured speed and yaw over the preceding 360 ms help space out repeated positions. GPS and raw inspection modes bypass the buffer.
 - On a gap, hold and restart on the new side. A recorder can then deliver a queue of positions a fraction of a millisecond apart. Replay follows their recorded path at about 1.6× measured speed until it catches up. Seeking and playing use the same bounded history.
 - [Traffic](../viewer/src/analysis/track_motion.rs) uses the same time for continuous matches. The current packet determines membership and lights. **Signals only** keeps the raw reports.
@@ -67,18 +67,18 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 
 ## Capture the car view
 
-Run `mise install` and `mise exec -- npm ci --ignore-scripts` once. The [CLI](../scripts/capture.mjs) builds its own viewer and installs Playwright's Chromium and video encoder as needed. No web server, API key or system FFmpeg is required.
+Run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts` once. The [CLI](../scripts/capture.mjs) builds its own viewer and installs Playwright's Chromium and video encoder as needed. No web server, API key or system FFmpeg is required.
 
 ```sh
 # Nine PNGs spaced across the file
-mise exec -- npm run capture -- /path/to/drive.fsdv2
+mise exec -- pnpm run capture /path/to/drive.fsdv2
 # Specific stills, a short clip, camera comparisons and reference links
-mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 20,22.75,25 --video 20:25 --streetview --links
+mise exec -- pnpm run capture public/examples/zurich.fsdv2 --at 20,22.75,25 --video 20:25 --streetview --links
 # Inspect the driven bend from above, using only open vector tiles for rendering
-mise exec -- npm run capture -- public/examples/zurich.fsdv2 --at 30,32 --background osm --path driven --streetview --links
+mise exec -- pnpm run capture public/examples/zurich.fsdv2 --at 30,32 --background osm --path driven --streetview --links
 # A smaller offline video
-mise exec -- npm run capture -- public/examples/zurich.fsdv2 --video all --fps 5 --size 360x544 --offline
-mise exec -- npm run capture -- --help
+mise exec -- pnpm run capture public/examples/zurich.fsdv2 --video all --fps 5 --size 360x544 --offline
+mise exec -- pnpm run capture --help
 ```
 
 - Open the printed **index.html**. Click a still for full size. Choose **Seek** beside a still or click a video thumbnail to pause at that time. Step with ← and →. Append `#t=23.5` to the review URL to open at that recording time. The largest changes in different parts of the clip are useful places to look for a jump. **sheet.jpg** samples up to 16 shots. **clip.webm** is silent VP9. Timestamps are seconds from the first record.
@@ -100,7 +100,7 @@ mise exec -- npm run capture -- --help
 Run the phone check from the repo root after setup.
 
 ```sh
-mise exec -- npm run check:phone
+mise exec -- pnpm run check:phone
 ```
 
 The check installs headless Chromium if needed, rebuilds wasm and the site, then starts a local preview. It stops the server after capture. Inspect the four PNGs in the printed temporary directory. Compare `zoom-0/` and `zoom-4/` at 23 and 26.079 seconds. Both use the Zurich demo, 3D map and Car camera at 432 × 812. The script checks that Chromium selected WebGL2 and reports page and shader errors. Look for misplaced roads, missing models and clipped controls.
@@ -109,7 +109,7 @@ Online scenery can load after the first frame. If buildings are missing, repeat 
 
 To repeat the same check without rebuilding, run `mise exec -- node scripts/check-phone.mjs` while `dist/` is current.
 
-For custom frames, serve the built site with `mise exec -- npm run preview -- --port 4173 --strictPort`. In a second terminal, choose a fresh directory for each view to avoid overwriting earlier frames.
+For custom frames, serve the built site with `mise exec -- pnpm run preview --port 4173 --strictPort`. In a second terminal, choose a fresh directory for each view to avoid overwriting earlier frames.
 
 ```sh
 frames=$(mktemp -d) && mise exec -- node scripts/replay-frames.mjs http://localhost:4173/ \
@@ -128,7 +128,7 @@ frames=$(mktemp -d) && mise exec -- node scripts/replay-frames.mjs http://localh
 
 ## Video
 
-- Install the tools once with `mise exec -- npx playwright install chromium-headless-shell ffmpeg`.
+- Install the tools once with `mise exec -- pnpm exec playwright install chromium-headless-shell ffmpeg`.
 - [`replay-video.mjs`](../scripts/replay-video.mjs) plays from one time to another and saves a video, plus a contact sheet as `.jpg`. It takes the same view flags as the screenshots.
 - It runs the playback path on a fake clock, so a slow software renderer drops no frames. Tiles in flight hold the next frame for up to 3 s.
 - It lists the times where the picture changed most between two frames. Layers that pop in or out show up there.

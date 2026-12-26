@@ -14,7 +14,7 @@ git tag v1.2.0 && git push origin v1.2.0
 
 [`car.yml`](../.github/workflows/car.yml) tests, builds and publishes `fsdviz-car.tar.gz` with its SHA-256. Within the hour the controller's CI signs the latest release and offers it to cars, whose owner installs it from the dashboard. So a tag ships: test it first, and never replace a published file.
 
-Locally: `mise exec -- npm run wasm && mise exec -- npm run build:car` writes `dist-car/`.
+Locally: `mise exec -- pnpm run wasm && mise exec -- pnpm run build:car` writes `dist-car/`.
 
 ## Contents
 

@@ -1,6 +1,6 @@
 // car: builds what the car embeds into dist-car/files, and
 // packs it as dist-car/fsdviz-car.tar.gz (docs/car.md). Run
-// `npm run wasm` first.
+// `pnpm run wasm` first.
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";

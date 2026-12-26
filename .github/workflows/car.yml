@@ -27,13 +27,13 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
-      - run: npm run check:private
+      - run: pnpm run check:private
       - run: cargo test --locked --features native
         working-directory: viewer
-      - run: npm ci --ignore-scripts
-      - run: npm run wasm
-      - run: npm run build:car
-      - run: npm run check:private -- dist-car/files
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run wasm
+      - run: pnpm run build:car
+      - run: pnpm run check:private dist-car/files
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: car

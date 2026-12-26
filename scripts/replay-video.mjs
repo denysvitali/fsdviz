@@ -8,7 +8,7 @@
 // frame waits for map tiles in flight (bounded). View flags are those of
 // replay-frames.mjs. Also writes out.jpg (16 frames) and lists the moments
 // where the picture changed most from one frame to the next: a layer popping
-// in or out shows up there. Needs `npx playwright install chromium-headless-shell ffmpeg`.
+// in or out shows up there. Needs `pnpm exec playwright install chromium-headless-shell ffmpeg`.
 import { writeFileSync } from "node:fs";
 import { webm } from "./webm.mjs";
 import { frameCamera, openReplay, options, seek, VIEW_FLAGS } from "./replay-page.mjs";

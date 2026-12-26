@@ -4,7 +4,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const help = `npm run capture -- <recording> [options]
+export const help = `pnpm run capture <recording> [options]
 
 Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --at 5,12.75       PNGs at these seconds (can repeat --at)
@@ -23,7 +23,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --out directory    Empty directory outside this checkout (default: private temp folder)
 
 Example
-  npm run capture -- public/examples/zurich.fsdv2 --at 30,32 --video 29:34 --offline
+  pnpm run capture public/examples/zurich.fsdv2 --at 30,32 --video 29:34 --offline
 
 Map providers see the area unless --offline is set. Keep exports private.`;
 

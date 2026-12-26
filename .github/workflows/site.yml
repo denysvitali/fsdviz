@@ -28,17 +28,17 @@ jobs:
       - &mise
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
       - name: No keys, private recordings or foreign models in the sources
-        run: npm run check:private
+        run: pnpm run check:private
       - &rust-cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: viewer
-      - run: npm ci --ignore-scripts
-      - run: npm run wasm
-      - run: npm test
-      - run: npm run build
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm run wasm
+      - run: pnpm test
+      - run: pnpm run build
       - name: None in the website either
-        run: npm run check:private -- dist
+        run: pnpm run check:private dist
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: dist
@@ -71,7 +71,7 @@ jobs:
       - *checkout
       - *mise
       - *rust-cache
-      - run: npm ci --ignore-scripts
+      - run: pnpm install --frozen-lockfile --ignore-scripts
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: github-pages
@@ -79,8 +79,8 @@ jobs:
       - run: mkdir dist && tar -xf "$RUNNER_TEMP/artifact.tar" -C dist
       - name: Open the demo in a browser
         run: |
-          npx playwright install --with-deps chromium-headless-shell ffmpeg
-          npm run preview -- --port 4173 --strictPort &
+          pnpm exec playwright install --with-deps chromium-headless-shell ffmpeg
+          pnpm run preview --port 4173 --strictPort &
           curl -sS --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null http://localhost:4173/
           node scripts/replay-frames.mjs http://localhost:4173/ public/examples/zurich.fsdv2 /tmp/frames --auto --scale=1 30
       # Runners have no GPU: this times the page's own work per frame, not drawing.
@@ -93,7 +93,7 @@ jobs:
       - name: Capture the live pane from a local file
         run: |
           out="$RUNNER_TEMP/capture"
-          npm run capture -- public/examples/zurich.fsdv2 --offline --size 360x544 --at 30,30.25 --video 30:30.5 --fps 4 --out "$out"
+          pnpm run capture public/examples/zurich.fsdv2 --offline --size 360x544 --at 30,30.25 --video 30:30.5 --fps 4 --out "$out"
           for file in frame-30.png frame-30.25.png clip.webm sheet.jpg index.html; do test -s "$out/$file"; done
 
   test:
