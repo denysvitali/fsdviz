@@ -413,7 +413,7 @@ fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location
         return skipped;
     }
     let c = corner_of(i, place, look, false);
-    var out = Leaf(project(c.world), c.world, c.normal, c.uv, c.tint, vec4f(c.quad, c.veil, c.height, c.fork), vec4f(air(c.world), haze(c.world)), 1.0, c.limbs);
+    var out = Leaf(project(c.world), c.world, c.normal, c.uv, c.tint, vec4f(c.quad, c.veil, c.height, c.fork), vec4f(air(c.world), skyline_haze(c.world, c.world.y)), 1.0, c.limbs);
     // Here and not per pixel: cards overlap many times over.
     if (c.quad > 0.5) {
         // From outside the crown, or its own cards would speckle it.

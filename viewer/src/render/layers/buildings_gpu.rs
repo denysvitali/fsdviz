@@ -408,12 +408,12 @@ impl BuildingsPainter {
     }
 
     /// `car`: metres from the rear axle back to the middle of the car.
-    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, windows: bool, car: f32, openings: &[Opening]) {
+    pub fn place(&mut self, id: TileId, model: glam::Mat4, fade: f32, window_range: f32, car: f32, openings: &[Opening]) {
         let queue = self.kit.queue.clone();
         if let Some(t) = self.tile(id) {
             (t.model, t.fade, t.car) = (model, fade, Vec3::new(0., 0.9, car));
             let mut u = TileUniform {
-                model: model.to_cols_array_2d(), params: [fade, f32::from(windows), car, openings.len() as f32],
+                model: model.to_cols_array_2d(), params: [fade, window_range, car, openings.len() as f32],
                 bays: Default::default(),
             };
             for (bay, o) in u.bays.iter_mut().zip(openings) {

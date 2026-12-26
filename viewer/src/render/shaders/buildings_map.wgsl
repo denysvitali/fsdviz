@@ -408,6 +408,14 @@ fn ledge_shade(d: f32, out: f32, s: Sight, aa: f32) -> f32 {
     return step(0.0, d) * (1.0 - smoothstep(reach - aa, reach + aa, d)) * mix(0.16, 0.42, s.sunny);
 }
 
+// A row can still be legible after the individual windows merge, especially
+// looking along a street. Keep just its first harmonic until even the floor
+// pitch approaches two pixels. Average brightness stays unchanged.
+fn storey_band(y: f32, storey: f32, blur: f32) -> f32 {
+    let resolved = 1.0 - smoothstep(0.24, 0.5, blur / storey);
+    return resolved * cos(2.0 * PI * (y / storey - 0.54));
+}
+
 fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let size = input.size;
     let x = abs(input.facade.x);
@@ -531,7 +539,8 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
             lamplight *= 1. - covered;
         }
         lamplight = mix(WARM * 0.03 * night(), lamplight, seen);
-        return mix(mix(wall, vec3f(0.12, 0.125, 0.13), 0.32), finish, seen) * open;
+        let windows = 0.32 + 0.18 * storey_band(y, storey, blur.y);
+        return mix(mix(wall, vec3f(0.12, 0.125, 0.13), windows), finish, seen) * open;
     }
 
     // The bands of an office, and doors. From afar the wall, the dark panes
@@ -544,7 +553,8 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     let cover = 2.0 * half_width * (head - foot) / (pitch * storey) * uncovered * 0.75;
     let seen = 1.0 - smoothstep(0.10, 0.40, max(blur.x / pitch, blur.y / storey));
     let dark = night();
-    let mean = mix(wall, vec3f(0.10), cover) * open;
+    let row = 1.0 + 0.62 * storey_band(y, storey, blur.y);
+    let mean = mix(wall, vec3f(0.10), cover * row) * open;
     // The glass sits back in the wall, so its sides cover part of it.
     let lo = vec2f(-half_width, foot);
     let hi = vec2f(half_width, head);
@@ -559,7 +569,7 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     } else if (glazed > 0.0 || seen < 1.0) {
         mirror = mirrored(s, above, (vec2f(pick, hash2(bay.x, bay.y, seed + 0.71)) - 0.5) * 0.05 * seen);
     }
-    let far_light = mirror.rgb * mirror.a * cover + WARM * 0.09 * cover * dark;
+    let far_light = (mirror.rgb * mirror.a + WARM * 0.09 * dark) * cover * row;
     // Slatted blinds outside the glass, down some of the way.
     let down = select(max(0.0, hash2(bay.x, bay.y, seed + 0.43) - 0.68) * 2.0, 0.0, door);
     let up = (at.y - foot) / (head - foot);
@@ -573,6 +583,12 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
         pane = mix(leaf * (1.0 - 0.4 * thin(abs(at.x), 0.012, aa.x)), vec3f(0.03), light);
         bars = 1.0 - light;
     } else {
+        // Slim uprights and a transom break up broad office panes.
+        if (business) {
+            let upright = thin(abs(at.x), 0.035, aa.x);
+            let transom = thin(abs(at.y - head + 0.46), 0.035, aa.y);
+            bars = max(bars, max(upright, transom));
+        }
         bars *= 1.0 - blind;
         pane = mix(pane, vec3f(0.10, 0.105, 0.11), bars);
     }

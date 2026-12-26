@@ -15,7 +15,7 @@ struct CoveredBay {
 
 struct BuildingsTile {
     model: mat4x4f,
-    params: vec4f, // fade, windows (1 Full), the car's middle (z), number of openings
+    params: vec4f, // fade, window range in metres (0 disables windows), the car's middle (z), number of openings
     bays: array<CoveredBay, 8>,
 }
 
@@ -68,8 +68,7 @@ fn slope(packed_id: u32) -> f32 {
     return grade_at((tile.model * vec4f(foot, 0.0, 1.0)).xz);
 }
 
-// Real buildings are fully transparent from here on (render/haze.rs: the
-// opened haze is ~90 % there); keeps hazed slabs off the sky.
+// Minimum start distances also used by buildings_gpu.rs to batch solid walls.
 const FADE_NEAR: f32 = 150.0;
 const FADE_NEAR_CLEAR: f32 = 220.0; // recorded light's air is clearer
 const FADE_FAR: f32 = 300.0;
@@ -373,7 +372,10 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
         roof_photo = near + far * (1.0 - near.a);
     }
     let opening = opened(in);
-    let alpha = tile.params.x * (1.0 - smoothstep(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), FADE_FAR, length(in.world.xz))) * (1.0 - opening.x);
+    let radius = length(in.world.xz);
+    let far = max(FADE_FAR, tile.params.y);
+    let start = max(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), far - 150.0);
+    let alpha = tile.params.x * (1.0 - smoothstep(start, far, radius)) * (1.0 - opening.x);
     if (alpha <= 0.003) {
         discard;
     }
@@ -447,5 +449,6 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
     // Lean the walls' normals up: soft light, no harsh sun-to-shade edges.
     let soft = normalize(mix(n, vec3f(0.0, 1.0, 0.0), select(0.22, 0.08, real)));
     let lit = env_lit(albedo, soft, in.world) + lamplight;
-    return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * alpha, alpha);
+    let mist = skyline_haze(in.world, in.site.z);
+    return vec4f(finish(mix(lit, air(in.world), mist)) * alpha, alpha);
 }

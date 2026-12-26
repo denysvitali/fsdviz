@@ -118,8 +118,8 @@ pub enum SceneryDetail {
 
 impl SceneryDetail {
     /// Tiles are wanted within this many metres of the car. Past the
-    /// opened haze (render/haze.rs) real scenery is invisible: buildings
-    /// fade out by 300 m (buildings.wgsl), imagery by 90 % of this.
+    /// opened haze (render/haze.rs) only the full replay skyline extends
+    /// farther (buildings.rs).
     pub fn radius(self) -> f64 {
         match self {
             SceneryDetail::Off => 0.,

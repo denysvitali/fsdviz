@@ -6,6 +6,20 @@ fn slot(chunk: usize, distance: f64) -> Slot {
 }
 
 #[test]
+fn only_full_recorded_maps_extend_the_skyline() {
+    for mode in DisplayMode::ALL {
+        let full = SceneryDetail::Full;
+        let radius = building_radius(full, Quality::Full, mode, true);
+        assert_eq!(radius > full.radius(), mode.uses_map());
+        assert_eq!(building_radius(full, Quality::Full, mode, false), full.radius());
+        assert_eq!(building_radius(full, Quality::Fast, mode, true), full.radius());
+        for detail in [SceneryDetail::Near, SceneryDetail::Off] {
+            assert_eq!(building_radius(detail, Quality::Full, mode, true), detail.radius());
+        }
+    }
+}
+
+#[test]
 fn late_buildings_replace_the_plain_ones_only_while_loading_or_at_a_cut() {
     let mut tile = Detail::Awaited(None);
     assert!(tile.welcome(500., 900., false) && tile.welcome(1400., 900., false));

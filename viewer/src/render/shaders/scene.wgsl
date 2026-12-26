@@ -441,7 +441,7 @@ fn penumbra(uv: vec2f, z: f32) -> f32 {
 fn scenery_haze(stock: f32, r: f32) -> f32 {
     if (recorded_light()) {
         // Clear air: 1% at 100 m, 13% at 150 m, 45% at 200 m, complete by
-        // 290 m, where buildings and tiles end. Night air is thicker.
+        // 290 m on the ground. Night air is thicker.
         let t = saturate((r - 30.0) / 260.0);
         return pow(t * t * (3.0 - 2.0 * t), mix(2.5, 1.25, frame.scenery.w));
     }
@@ -461,6 +461,19 @@ fn haze(world: vec3f) -> f32 {
     let h = smoothstep(20.0, 106.0, r);
     let open = mix(h * (h * 0.87 + 0.13), smoothstep(20.0, 172.0, r) * 0.82, frame.horizon.w);
     return mix(scenery_haze(open, r), smoothstep(5.0, 44.0, r) * 0.94, frame.ground.w);
+}
+
+// The ground ends sooner than the skyline. Keep footings and trunks in
+// street haze, then clear it over the first two floors above local ground.
+// The upper haze reaches its limit near 500 m, inside the last buildings.
+fn skyline_haze(world: vec3f, height: f32) -> f32 {
+    let mist = haze(world);
+    if (!recorded_light() || frame.scenery.y < 0.5 || frame.to_sun.w < 0.5) {
+        return mist;
+    }
+    let clear = scenery_haze(1.0, length(world.xz) * 0.58);
+    let high = smoothstep(0.0, 6.0, height) * (1.0 - frame.ground.w);
+    return mix(mist, clear, high * (1.0 - 0.65 * frame.scenery.w));
 }
 
 // Schlick's (1 - cosine)⁵. The cosine of two unit vectors can round to more

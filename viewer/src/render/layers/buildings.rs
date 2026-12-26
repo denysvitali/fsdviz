@@ -1,5 +1,5 @@
 //! Mapped buildings and overpasses around the car (docs/scenery.md § Buildings):
-//! z14 OpenFreeMap and optional Overture tiles within `SceneryDetail::radius`, decoded off the
+//! z14 OpenFreeMap and optional Overture tiles within `building_radius`, decoded off the
 //! frame (a worker thread natively, one tile per frame in the browser),
 //! planned once (buildings_mesh.rs), meshed chunk by chunk nearest first
 //! under a per-frame and a total vertex budget, placed every frame by the
@@ -55,6 +55,16 @@ const MIN_FADE: f32 = 0.02;
 /// there is time.
 const LOOKS: usize = 2;
 
+/// The replay map can show the skyline beyond the ground tiles. Keep the
+/// same nearest-first budget so a dense city sacrifices distant blocks first.
+fn building_radius(detail: SceneryDetail, quality: Quality, mode: DisplayMode, recorded: bool) -> f64 {
+    if recorded && mode.uses_map() && quality == Quality::Full && detail == SceneryDetail::Full {
+        540.
+    } else {
+        detail.radius()
+    }
+}
+
 /// Total vertices resident for a detail level (28 B each plus indices).
 fn total_vertices(detail: SceneryDetail) -> usize {
     match detail {
@@ -73,6 +83,7 @@ struct Signature {
     records: u64,
     on: bool,
     detail: SceneryDetail,
+    radius: f64,
     quality: Quality,
     live: bool,
     generation: u64,
@@ -229,7 +240,8 @@ impl RealBuildings {
     }
 
     /// Meshes what comes within reach of `car` and drops what leaves it.
-    fn mesh_nearby(&mut self, p: &mut BuildingsPainter, detail: SceneryDetail, mapped: bool, _quality: Quality, car: [f64; 2]) {
+    fn mesh_nearby(&mut self, p: &mut BuildingsPainter, scene: &Signature, car: [f64; 2]) {
+        let mapped = scene.mode.uses_map();
         // The 3D map's buildings are other meshes than Satellite's.
         if self.mapped != mapped {
             self.mapped = mapped;
@@ -239,7 +251,7 @@ impl RealBuildings {
         }
 
         // Chunks within the radius, nearest first.
-        let radius = detail.radius();
+        let radius = scene.radius;
         let chunk_distance = |tiles: &[Tile], slot: &Slot| -> Option<f64> {
             let t = tiles.iter().find(|t| t.id == slot.tile)?;
             let Data::Planned(plan) = &t.data else { return None };
@@ -248,7 +260,7 @@ impl RealBuildings {
         let mut want: Vec<Slot> = Vec::new();
         for t in &self.tiles {
             #[cfg(target_arch = "wasm32")]
-            if !t.ready(_quality) { continue; }
+            if !t.ready(scene.quality) { continue; }
             // Nothing is drawn before the walls were tested once.
             let (Data::Planned(plan), Some(to_local), true) = (&t.data, t.to_local, t.fit.settled()) else { continue };
             let at = to_local.apply(car);
@@ -268,7 +280,7 @@ impl RealBuildings {
             &want,
             |s| chunk_distance(tiles, s),
             radius + HYSTERESIS,
-            (total_vertices(detail), if mapped { MAP_FRAME_VERTICES } else { FRAME_VERTICES }),
+            (total_vertices(scene.detail), if mapped { MAP_FRAME_VERTICES } else { FRAME_VERTICES }),
             |slot, cap| {
                 let Some(Data::Planned(plan)) = tiles.iter().find(|t| t.id == slot.tile).map(|t| &t.data) else { return 0 };
                 if mapped {
@@ -330,7 +342,9 @@ impl SceneLayer for RealBuildings {
         alignment.right += r.scenery.snap().right;
         alignment.forward += r.scenery.snap().forward;
         alignment.yaw += r.scenery.snap().yaw;
+        let radius = building_radius(detail, f.quality, mode, r.recorded.is_some());
         let signature = Signature {
+            radius,
             eye: r.camera.eye(),
             time: f.time,
             pose: f.pose.map(|p| (p.east, p.north, p.heading)),
@@ -401,8 +415,8 @@ impl SceneLayer for RealBuildings {
             }
             all
         };
-        let wanted = along(detail.radius(), 0.);
-        let keep = along(detail.radius(), HYSTERESIS);
+        let wanted = along(radius, 0.);
+        let keep = along(radius, HYSTERESIS);
         let residency = &mut self.residency;
         self.tiles.retain(|t| {
             let kept = keep.contains(&t.id);
@@ -586,6 +600,8 @@ impl SceneLayer for RealBuildings {
             };
             Affine2::from_points(scene(0.0, 0.0), scene(1.0, 0.0), scene(0.0, 1.0)).inverse()
         };
+        // Leave a margin before the next chunk needs to be resident.
+        let window_range = if f.quality == Quality::Full { (radius as f32 - 20.).max(300.) } else { 0. };
         let mut cover = Vec::new();
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
@@ -601,7 +617,7 @@ impl SceneLayer for RealBuildings {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
                     t.fit.reveal(plan, &to_local, &occupied, f.time, dt.filter(|_| f.playing || !f.seekable));
-                    p.place(t.id, model, fade, f.quality == Quality::Full, f.body_z, &t.fit.openings);
+                    p.place(t.id, model, fade, window_range, f.body_z, &t.fit.openings);
                 }
                 Data::Empty => cover.push((t.id, to_local, tile_bounds(t.id))),
                 _ => {}
@@ -664,7 +680,7 @@ impl SceneLayer for RealBuildings {
         }
         r.built.enclose(tubes);
 
-        self.mesh_nearby(&mut p, detail, mapped, f.quality, car);
+        self.mesh_nearby(&mut p, &signature, car);
         p.visible = drawn;
         let lanes = aerial::half_widths(f.log, f.time).unwrap_or([crate::analysis::world::DRIVEN_HALF_WIDTH; 2]);
         r.enclosed = self.overpasses.enclosed * fade;
