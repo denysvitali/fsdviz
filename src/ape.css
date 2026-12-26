@@ -1,4 +1,3 @@
-.rp-layers.rp-ape { width:min(328px,calc(100% - 28px)); background:#fcfdfffa; }
 .rp-ape .ape-summary { margin:8px 0 14px; font-size:12px; }
 .rp-ape .ape-summary strong { color:#135acd; font-size:15px; }
 .rp-ape .ape-sources {margin:0 0 12px;font-size:13px}
@@ -18,3 +17,36 @@
 .ape-trajectory :is(td,th) {padding:4px 3px; white-space:nowrap;}
 .ape-trajectory tr:nth-child(even) {background:#edf3fa;}
 .rp-ape .ape-fields { font:12px/1.5 monospace; white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; max-height:48vh; overflow:auto; padding:8px; background:#edf3fa; color:#192f49; border-radius:6px; }
+
+.rp-layers.rp-ape {background:#fcfdfffa;width:min(396px,calc(100% - 28px));font-variant-numeric:tabular-nums}
+.rp-ape .ape-search,.rp-ape input[type=number] {
+  box-sizing:border-box;border:1px solid #cedbea;border-radius:7px;padding:7px 9px;
+  background:white;color:#182e48;font:inherit;font-size:13px;min-width:0;
+}
+.rp-ape .ape-search {width:100%;margin-bottom:6px}
+.ape-caption,.ape-picker,.ape-bounds {display:flex;align-items:center;justify-content:space-between;gap:6px}
+.ape-timeline {margin-top:6px}
+.ape-timeline select {margin-left:0;width:auto;padding:4px 6px;font-size:12px}
+.ape-picker select {min-width:0;flex:1}
+.ape-plots {margin-bottom:8px;font-size:12px}
+.ape-plots label {display:inline-flex;align-items:center;gap:4px;margin:5px 8px 0 0}
+.ape-plots input[type=number] {width:6em}
+.ape-picker button {background:#155dcc;color:white;padding:8px 10px;border-radius:8px}
+.ape-chart {
+  position:relative;overflow:hidden;height:64px;margin:4px 0;border-radius:5px;
+  color:#135acd;background:repeating-linear-gradient(#e0eaf7 0 1px,#eff5fc 1px 16px);
+}
+.ape-chart svg,.ape-chart input {position:absolute;inset:0;width:100%;height:100%;margin:0}
+.ape-chart input {opacity:0;cursor:crosshair}
+.ape-chart:focus-within {outline:2px solid #3678dc}
+.ape-chart i {position:absolute;inset:0 auto 0 0;width:2px;transform:translateX(-1px);background:#ee5927}
+.ape-timeline .ape-chart {height:34px;background:#e7effa;color:#5494df}
+.ape-series {border-top:1px solid #d4dfed;margin-top:6px;padding-top:5px}
+.ape-series .ape-caption strong {overflow-wrap:anywhere}
+.ape-series .ape-caption b {margin:0;color:#135acd;font-size:14px}
+.ape-series button {font-size:18px;line-height:1;padding:4px 9px}
+.ape-bounds input {flex:1}
+.ape-compact>:not(.ape-plots),.ape-compact .ape-controls {display:none!important}
+.ape-compact .ape-controls + .ape-series {border:0}
+.ape-compact .ape-plots {margin:0}
+.rp-ape:not(.ape-no-results) .ape-none,.rp-ape.ape-no-results .ape-none~* {display:none}

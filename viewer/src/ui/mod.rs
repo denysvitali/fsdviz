@@ -31,3 +31,8 @@ pub use view::{Api, App, Remote};
 mod scene;
 #[cfg(feature = "native")]
 pub mod native;
+
+/// Only the standalone website opts into packet exploration.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub(crate) struct Explorer(pub bool);

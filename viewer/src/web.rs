@@ -20,6 +20,7 @@ pub fn mount(element: web_sys::HtmlElement, options: Option<js_sys::Object>) {
     let flag = |k: &str| {
         options.as_ref().and_then(|o| js_sys::Reflect::get(o, &k.into()).ok()).is_some_and(|v| v.is_truthy())
     };
+    let explorer = flag("explorer");
     let follow = flag("follow");
     crate::render::assets::set_firmware(flag("firmware"));
     let remote = match (text("name"), text("url")) {
@@ -31,6 +32,7 @@ pub fn mount(element: web_sys::HtmlElement, options: Option<js_sys::Object>) {
     let example = text("example");
     leptos::mount::mount_to(element, move || {
         use leptos::prelude::*;
+        provide_context(crate::ui::Explorer(explorer));
         view! { <crate::ui::App remote=remote.clone() api=api.clone() example=example.clone() /> }
     })
     .forget();

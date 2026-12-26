@@ -1,5 +1,6 @@
-//! APE message inspector (ApeInspector.tsx): coverage, a message type, the
-//! packet at the playhead with stepping, and its decoded fields.
+//! Website packet explorer. The timeline, plots and scene share the replay clock.
+mod plots;
+use plots::{Plots, Timeline};
 use leptos::prelude::*;
 
 use super::state::State;
@@ -77,31 +78,66 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
         }
     }));
     let channel = move || channels.with(|c| c.iter().find(|c| c.id == id.get()).cloned());
-    let total = move || channel().map_or(0, |c| c.packets);
+    let query = RwSignal::new(String::new());
+    let visible = Memo::new(move |_| {
+        let q = query.get();
+        channels.with(|c| c.iter().filter(|c| c.name.to_lowercase().contains(&q) || c.id.to_string().contains(&q)).cloned().collect::<Vec<_>>())
+    });
+    let compact = RwSignal::new(false);
+    let status = RwSignal::new(None::<Status>);
+    let matches = Memo::new(move |_| {
+        let filter = status.get()?;
+        s.drive.with(|d| {
+            let log = d.log();
+            Some(log.channel(id.get())?.packets.iter().enumerate()
+                .filter_map(|(i, p)| (p.status() == filter).then_some(i)).collect::<Vec<_>>())
+        })
+    });
+    let total = move || matches.with(|m| m.as_ref().map_or_else(|| channel().map_or(0, |c| c.packets), Vec::len));
+    // Multiple packets may arrive on the same clock tick. Retain an exact
+    // step until the clock, filter or message type changes.
+    let stepped = RwSignal::new(None);
     let index = Memo::new(move |_| {
         let t = s.time.get();
-        s.drive.with(|d| d.packet_index(id.get(), t))
+        if let Some((k, filter, at, i)) = stepped.get() {
+            if (k, filter, at) == (id.get(), status.get(), t) {
+                return Some(i);
+            }
+        }
+        let i = s.drive.with(|d| d.packet_index(id.get(), t))?;
+        matches.with(|m| match m {
+            None => Some(i),
+            Some(v) => v.partition_point(|&n| n <= i).checked_sub(1),
+        })
     });
+    let source_index = move |i| matches.with(|m| match m {
+        Some(v) => v.get(i).copied(),
+        None => Some(i),
+    });
+    let selected = Memo::new(move |_| source_index(index.get()?));
     // Time of the packet at the playhead (its location is in the log).
     let entry = Memo::new(move |_| {
-        let i = index.get()?;
+        let i = selected.get()?;
         s.drive.with(|d| d.packet(id.get(), i)).map(|p| p.time)
     });
     // Details decode from the record re-read from the file.
     let packet = RwSignal::new(None::<Inspection>);
     let all = RwSignal::new(false);
     let fields = RwSignal::new(String::new());
+    let find = RwSignal::new(String::new());
     Effect::new(move |_| {
-        let (k, i, expanded) = (id.get(), index.get(), all.get());
+        let (k, i, expanded) = (id.get(), selected.get(), all.get());
         fields.set(String::new());
         let Some((i, loc)) = i.and_then(|i| Some((i, s.drive.with_untracked(|d| d.packet(k, i))?))) else {
             packet.set(None);
             return;
         };
+        packet.set(None);
+        if compact.get() { return; }
         let file = s.file.get_value();
         spawn_local(async move {
             let record = file.read(loc.offset(), loc.size()).await;
-            if id.try_get_untracked() != Some(k) || index.try_get_untracked() != Some(Some(i)) || all.try_get_untracked() != Some(expanded) {
+            if id.try_get_untracked() != Some(k) || selected.try_get_untracked() != Some(Some(i)) || all.try_get_untracked() != Some(expanded) {
                 return;
             }
             let details = record.as_ref().map_err(Clone::clone)
@@ -119,7 +155,8 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
         });
     });
     let seek_packet = move |i: usize| {
-        if let Some(p) = s.drive.with_untracked(|d| d.packet(id.get_untracked(), i)) {
+        if let Some(p) = source_index(i).and_then(|n| s.drive.with_untracked(|d| d.packet(id.get_untracked(), n))) {
+            stepped.set(Some((id.get_untracked(), status.get_untracked(), p.time, i)));
             s.seek(p.time);
         }
     };
@@ -135,7 +172,7 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
         (c.unsupported > 0).then(|| (c.unsupported, s.drive.with(|d| d.first_unsupported(c.id))))
     };
     view! {
-        <aside class="rp-layers rp-ape" aria-label="APE messages">
+        <aside class="rp-layers rp-ape" class:ape-compact=move || compact.get() class:ape-no-results=move || visible.with(Vec::is_empty) aria-label="APE messages">
             <div>
                 <b>"APE messages"</b>
                 <button on:click=move |_| s.inspect.set(false)>"Layers"</button>
@@ -143,18 +180,33 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
             <section class="ape-summary">
                 {move || {
                     channels.with(|c| {
-                        let count: usize = c.iter().map(|c| c.packets).sum();
-                        let missed: usize = c.iter().map(|c| c.unsupported).sum();
-                        let blank: usize = c.iter().map(|c| c.empty).sum();
+                        let map = c.iter().find(|c| c.id == crate::log::ape::MAP_REPLY);
+                        let other = map.map(|c| format!("Recorder · {} map replies · {} unsupported", thousands(c.packets), c.unsupported));
+                        let ape = c.iter().filter(|c| c.id != crate::log::ape::MAP_REPLY);
+                        let count: usize = ape.clone().map(|c| c.packets).sum();
+                        let missed: usize = ape.clone().map(|c| c.unsupported).sum();
+                        let blank: usize = ape.clone().map(|c| c.empty).sum();
                         view! {
                             <strong>{format!("{} / {}", thousands(count - missed), thousands(count))}</strong>
-                            " packets handled"
-                            <small>{format!("{} types · {} empty tables · {} unsupported", c.len(), thousands(blank), thousands(missed))}</small>
+                            " APE packets handled"
+                            <small>{format!("{} types · {} empty tables · {} unsupported", ape.count(), thousands(blank), thousands(missed))}</small>
+                            {other.map(|text| view! { <small>{text}</small> })}
                         }
                     })
                 }}
             </section>
             <DataSources s backend />
+            <input type="search" class="ape-search" aria-label="Filter message types" placeholder="Find type by name or ID"
+                on:input=move |e| {
+                    let q = event_target_value(&e).to_lowercase();
+                    query.set(q);
+                    visible.with_untracked(|c| {
+                        if !c.iter().any(|c| c.id == id.get_untracked()) {
+                            if let Some(first) = c.first() { id.set(first.id); }
+                        }
+                    });
+                } />
+            <small class="ape-none">"No matching message types"</small>
             <select
                 aria-label="Message type"
                 on:change=move |e| {
@@ -164,7 +216,7 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
                 }
             >
                 {move || {
-                    channels.with(|c| {
+                    visible.with(|c| {
                         c.iter()
                             .map(|c| {
                                 let k = c.id;
@@ -174,6 +226,7 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
                     })
                 }}
             </select>
+            <Timeline s id status />
             <div class="ape-step">
                 <button
                     aria-label="Previous packet"
@@ -196,6 +249,7 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
                 </button>
                 <small>{move || entry.get().map_or("No packet yet".into(), clock)}</small>
             </div>
+            <Plots s id compact />
             {move || {
                 packet.get().and_then(|p| {
                     let seq = p.sequence?;
@@ -218,7 +272,9 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
                 {move || if all.get() { "Show summary" } else { "All fields" }}
             </button>
             <Show when=move || all.get()>
-                <pre class="ape-fields">{move || fields.get()}</pre>
+                <input type="search" class="ape-search" aria-label="Filter decoded fields" placeholder="Find field, path or value"
+                    prop:value=move || find.get() on:input=move |e| find.set(event_target_value(&e)) />
+                <pre class="ape-fields">{move || fields.with(|text| filter_fields(text, &find.get()))}</pre>
             </Show>
             {move || {
                 packet.get().filter(|_| !all.get()).map(|p| {
@@ -254,6 +310,31 @@ pub fn ApeInspector(s: State, backend: RwSignal<String>) -> impl IntoView {
             </small>
         </aside>
     }
+}
+
+// Keep each matching value with its slot, including multiline vectors.
+fn filter_fields(text: &str, query: &str) -> String {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() { return text.into(); }
+    let mut out = String::new();
+    let mut heading = "";
+    let mut include = false;
+    for line in text.lines() {
+        if !line.starts_with(' ') {
+            heading = line;
+            include = line.to_lowercase().contains(&needle);
+        }
+        if include || line.to_lowercase().contains(&needle) {
+            if !include && !heading.is_empty() {
+                out.push_str(heading);
+                out.push('\n');
+                heading = "";
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if out.is_empty() { "No matching fields".into() } else { out }
 }
 
 #[component]

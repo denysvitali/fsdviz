@@ -188,12 +188,14 @@ pub fn LayersPanel(
                 }
             }).collect_view()}
             <CarOpenings s model custom />
+            {use_context::<crate::ui::Explorer>().is_some_and(|e| e.0).then(|| view! {
             <button class="rp-messages" on:click=move |_| s.inspect.set(true)>
                 <Icon icon=icons::STACK_2 size=18 />
                 "APE messages"
                 <span>{move || s.drive.with(|d| format!("{} types", d.log().channels.len()))}</span>
                 <Icon icon=icons::CHEVRON_RIGHT size=16 />
             </button>
+            })}
             {move || {
                 let missing = status.with(|st| st.scenery.join(", "));
                 (!missing.is_empty())

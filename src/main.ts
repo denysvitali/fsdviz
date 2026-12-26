@@ -27,5 +27,5 @@ const take = async (name: string) => {
 const root = document.getElementById("root")!;
 startViewer(wasm, Decoder, take)
   // ?url=<recording> opens one from a server that allows it (CORS).
-  .then((mount) => mount(root, { url: new URLSearchParams(location.search).get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
+  .then((mount) => mount(root, { explorer: true, url: new URLSearchParams(location.search).get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
   .catch((e) => { root.textContent = `Could not start replay · ${e}`; });

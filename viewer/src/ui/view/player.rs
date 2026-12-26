@@ -512,6 +512,12 @@ pub fn Player(
         chrome.update_value(|c| c.wake(now_ms()));
         hidden.set(false);
         let code = e.code();
+        let target = e
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
+        if code != "Escape" && target.as_ref().is_some_and(|t| matches!(t.tag_name().as_str(), "INPUT" | "SELECT")) {
+            return;
+        }
         let bare = !e.repeat() && !e.alt_key() && !e.ctrl_key() && !e.meta_key();
         if code == "KeyM" && bare {
             s.layers.update(|l| *l = l.toggle(Layer::SignalsOnly));
@@ -541,10 +547,7 @@ pub fn Player(
             s.selection.set(None);
             return;
         }
-        let target = e
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::Element>().ok());
-        if target.is_some_and(|t| matches!(t.tag_name().as_str(), "SELECT" | "BUTTON" | "INPUT" | "SUMMARY")) {
+        if target.is_some_and(|t| matches!(t.tag_name().as_str(), "BUTTON" | "SUMMARY")) {
             return;
         }
         match code.as_str() {

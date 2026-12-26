@@ -1,8 +1,58 @@
 # APE messages
 
-- Open **Layers → APE messages → All fields**.
-- Zero-based `type.field` notation.
-- Layouts inferred from recordings. [Full field map](../assets/uisv.json).
+On the website, open **Layers → APE messages**. Search by type ID or part of a name. The bars show packet counts across the recording. Drag across them to seek. **Read**, **Empty** and **Unsupported** filter the bars and packet arrows. The selected packet is the last matching one at or before the playhead. **All fields** reads that record again, including fields the scene ignores.
+
+Pick a numeric field and press **+ Plot**. Change types to compare several signals, then use **Plots only** to watch them over the scene. Try speed (1.1), steering (1.2) and the intervention counter (31.0). Each chart has its own vertical scale. Drag to seek. Enter inclusive bounds and use the arrows to jump between matching samples. Plots scan the whole selected type, independently of the packet status filter. A scan reads the file again and may download blocks for a URL. Close the inspector to clear plots.
+
+- Paths use zero-based type and field numbers. In `23.0[2].4[5]`, read point 5 from group 2. Enter indices from left to right. An index follows an array position, which can change identity between packets. Use Track.5 to check object IDs.
+- `#0`, `#1`, … select components of packed tuples. Counts measure elements, or bytes for strings and binary data. Plots use floating point, so large 64-bit IDs can round. Read exact integers in **All fields**.
+- Missing wire fields are gaps, even when a FlatBuffers reader would supply a default. Empty tables still have timestamps. Unsupported means the scene decoder didn't accept the payload. Unknown fields show inline bytes. The text view stops at about 1 MiB.
+- UISV is a [FlatBuffers envelope](format.md). Its [message union](../viewer/src/log/ape.rs) and [enum mappings](../assets/uisv-enums.json) use firmware 2026.44.3.2. The [slot map](../assets/uisv.json) combines reader layouts and recording evidence. Bare types have no confirmed semantic name. An `empty` vector has no confirmed element layout.
+
+## Channel guide
+
+| ID | What to inspect |
+| --- | --- |
+| 1 VehicleState | Gear, speed, steering, acceleration, engagement and local pose. |
+| 2 Objects | Moving tracks and static objects. Compare the in-path index with the current array. |
+| 3 Furniture | Signal class, light state and position. |
+| 4 VisionLanes | Relative lane, ego flag, center and boundary samples. |
+| 6 MapData | Candidate IDs, codes and weights in 6.12. The largest finite f32 in 6.9 is an unset marker. |
+| 8 LaneSupportStatus | Compare the two side states with the intervention side and type. |
+| 9 DriveOnNavStatus | Navigation behavior, notices, coordinates, lane changes and intervention state. |
+| 14 SmartSummon | Compass and coordinate pair. Presence alone does not imply summon is active. |
+| 15 AutopilotHealth | Packed health words, RubberbandHealth and extended clip logging counters. |
+| 19 FrameUpdates | Local frame IDs and their X, Y and rotation offsets. |
+| 20 DebugLayer | Layer name and either floating-point XYZ or packed XY returns with color and value. |
+| 21 BirdseyeLayer | Layer type, raster dimensions, frame offset, origin and compressed pixels. |
+| 23 BEVPoints | Point groups, forecast geometry, speed and optional timing. |
+| 24 ParkingStatus | Bay geometry and notice title and detail. |
+| 25 DriveMetrics | Slot 0 is a byte when present. Its meaning is unresolved. |
+| 27 BEV3D | Voxel grid dimensions, origin, color and packed runs in 27.0. |
+| 29 SceneLayerPart | [Parking scans](format.md#parking-scans), transforms, part names and JPEG tiles. |
+| 30 MileageMetrics | Distance counters, packed words and a byte vector. Individual trip scopes are unresolved. |
+| 31 InterventionMetrics | Intervention count and two additional counters. |
+| 34 SelfieCameraOccupancy | Four score matrices with seven rows. The summary shades scores by probability. |
+| 35 ImageQualityIssues | 35.0 counts reported issues. An empty list gives no evidence for individual issue fields. |
+| 40 RearCrossTrafficAlert | Check packet activity and table presence. No alert payload layout established. |
+| 41 AutopilotUiControls | Availability, flag bytes and a three-float group at 41.15. |
+| 42 FsdDestinationBehaviors | Selected and available actions, reasons, history writes and parking poses. See below. |
+| 43 RouteBehaviorOverride | Empty tables establish timing only. |
+| 47 RideStatus | Two list slots and a status byte at 47.27. |
+| 51 AutopilotSettingOverrides | No populated override layout established. |
+| 53 FsdPanelUi | Panel code at 53.0. |
+| 54 ApSpeechControl | No populated speech command layout established. |
+| 57 AutopilotDrivingProfilesData | Profile lists and profile code. SpeedProfileModel maps codes 1–5 to Chill, Standard, Hurry, Mad Max and Conservative. |
+| 58 SelectableStreamInfo | Byte at 58.0 when present. |
+| 59 Heartbeat | Compare its own sequence with the envelope sequence. |
+| 60 OccupancyStatus | No populated layout established. Keep separate from the score matrices in 34. |
+| 200 MapReply | Recorder-added [map service replies](map-service.md). Excluded from APE sequence accounting. |
+
+### Destination behavior
+
+The 2026.44.3.2 QtCarGUI FsdDestinationBehaviorModel converts the primary, secondary, reason and UI state codes separately. The secondary conversion skips wire codes 8, 9 and 13. Keep these numeric. For example, primary 1 and secondary 4 mean **Park → Park in the driveway**. Reason 3 means a saved user preference. Compare 42.0 with the available lists (1, 2), supported lists (10, 11) and show-all flag (12). A selection does not confirm the maneuver happened.
+
+Slots 6–8 request general, behavior and pose history writes. Slot 9 is the parking pin, 13 the preferred parking pose. Both use degrees and an east-north-up heading in radians. The map uses agreement between the two positions as a heuristic.
 
 ## Vehicle
 

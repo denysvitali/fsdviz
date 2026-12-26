@@ -482,6 +482,35 @@ fn fields_keep_nested_values_and_driver_notices_without_a_fix() {
 }
 
 #[test]
+fn plot_samples_use_wire_indices_and_leave_missing_values_absent() {
+    use crate::log::fields::{packet_fields, plot::fields};
+    let dest = Tab::new().table(0, Tab::new().u8(0, 1).u8(1, 4))
+        .vector(2, 2, vec![4, 10]).u8(3, 3);
+    let bytes = file(&[(0.0, compressed(&uisv(42, dest)))]);
+    let record = &bytes[20..];
+    let text = packet_fields(record).unwrap();
+    assert!(text.contains("Park in the driveway"));
+    assert!(text.contains("Saved user preference"));
+    assert!(text.contains("[1]  10 · Drop off at the entrance"));
+    let sample = |id, path: &str, record: &[u8], indices: &[usize]| {
+        fields(id).iter().find(|f| f.title.starts_with(path)).unwrap().sample(record, indices, &mut vec![])
+    };
+    assert_eq!(sample(42, "42.0.1", record, &[]), Some(4.0));
+    assert_eq!(sample(42, "42.2[]", record, &[1]), Some(10.0));
+    assert_eq!(sample(42, "42.2[]", record, &[2]), None);
+    assert_eq!(sample(42, "42.4", record, &[]), None);
+    assert_eq!(sample(42, "Sequence", record, &[]), Some(7.0));
+
+    let pts = [420i16, -155, 3141, -2].into_iter().flat_map(i16::to_le_bytes).collect();
+    let group = Tab::new().vector(4, 1, pts);
+    let bytes = file(&[(0.0, uisv(23, Tab::new().tables(0, vec![group])))]);
+    let field = fields(23).into_iter().find(|f| f.title.starts_with("23.0[].4[]") && f.title.contains("#1")).unwrap();
+    assert_eq!(field.sample(&bytes[20..], &[0, 0], &mut vec![]), Some(-155.0));
+    assert_eq!(field.sample(&bytes[20..], &[1, 0], &mut vec![]), None);
+    assert_eq!(field.sample(&bytes[20..30], &[0, 0], &mut vec![]), None);
+}
+
+#[test]
 fn frozen_paint_expires_while_spatial_paths_continue() {
     let packet = |frame, speed| {
         let mut path = vec![];

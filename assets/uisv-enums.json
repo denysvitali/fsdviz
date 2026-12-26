@@ -168,5 +168,18 @@
     "ABORTING_SNOOZED",
     "UNAVAILABLE_BLINKER_LATCHED",
     "ABORTING_DESTINATION_LANE_UNSTABLE"
-  ]
+  ],
+  "9.63": ["None", "Stalk", "Brake", "Steering", "Accelerator", "Autopilot stack switch"],
+  "Selection.0": ["None", "Park", "Pick up", "Drop off", "Pull over", "Other"],
+  "Selection.1": [
+    "None", "Park in a spot", "Park on the street", "Park in the garage",
+    "Park in the driveway", "Park in the parking garage", "Pick up at the entrance",
+    "Pick up closest to the pin", "", "", "Drop off at the entrance", "Drop off at the curb",
+    "Drop off closest to the pin", "", "Pick up at the curb", "Park at a Supercharger",
+    "Park at a charger", "Pull over at the entrance", "Pull over closest to the pin",
+    "Pull over at the curb", "Airport pickup", "Airport drop-off", "Drive-through", "Car wash"
+  ],
+  "42.3": ["None", "Inferred by AP", "User preference", "Saved user preference", "Inferred by server", "Charger navigation", "Fallback", "Supercharger queue"],
+  "57.3": ["", "Chill", "Standard", "Hurry", "Mad Max", "Conservative"],
+  "42.5": ["Unavailable", "Primary only", "Available"]
 }
