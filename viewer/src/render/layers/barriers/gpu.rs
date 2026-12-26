@@ -601,24 +601,49 @@ mod tests {
     #[ignore = "needs FSDVIZ_FSDLOG and FSDVIZ_TIMES"]
     fn wall_replay() {
         use crate::analysis::{barriers::memory::Memory, clearance::Contour, parking::CONTOUR_ORIGIN};
+        fn hit(lines: &[[Vec2; 2]], from: Vec2, ray: Vec2) -> f32 {
+            lines.iter().filter_map(|&[a, b]| {
+                let t = (a - from).perp_dot(ray) / (a - b).perp_dot(ray);
+                (0. ..=1.).contains(&t).then(|| (a.lerp(b, t) - from).dot(ray))
+            }).filter(|&d| d > 0.).min_by(f32::total_cmp).unwrap_or(f32::NAN)
+        }
         let (_, log) = crate::log::parity::recording();
         let map = Map { built: &Built::default(), mapped: None };
         let origin = Vec2::from(CONTOUR_ORIGIN.map(|v| v as f32));
         let mut memory = Memory::default();
         let mut previous = None;
-        eprintln!("time,scan,direction,confirmed_m,wall_axis_m,change_m");
+        // Measure the same stretch even while the vehicle turns. The anchor
+        // is only a coordinate frame and never enters the roadside fit.
+        let anchor = std::env::var("FSDVIZ_PROFILE_AT").ok().map(|s| {
+            let at = s.parse().unwrap();
+            assert!((0. ..=log.duration).contains(&at));
+            pose_at(&log.poses, at).filter(|p| !p.gap && p.heading.is_finite()).expect("missing reference pose")
+        });
+        if anchor.is_some() {
+            eprintln!("time,scan,right_m,wall_axis_m");
+        } else {
+            eprintln!("time,scan,direction,confirmed_m,wall_axis_m,change_m");
+        }
         for time in std::env::var("FSDVIZ_TIMES").unwrap().split(',').map(|s| s.trim().parse::<f64>().unwrap()) {
             assert!((0. ..=log.duration).contains(&time));
             let Some(pose) = pose_at(&log.poses, time) else { continue };
             memory.follow(&log, time);
             let [_, Some((new, _))] = memory.at(time, memory.replay_ease(&log, time)) else { continue };
             let walls = |of: &Roadside| {
-                let frame = packet_frame(&relative(Some(&of.origin), Some(&pose)));
+                let frame = packet_frame(&relative(Some(&of.origin), Some(anchor.as_ref().unwrap_or(&pose))));
                 let here = |p: EdgePoint| frame.transform_point3(Vec3::new(p.x as f32, 0., p.z as f32)).xz() - origin;
                 faces(map.tell(of).iter().flatten(), false).iter().flat_map(|run| run.line.windows(2))
                     .map(|w| [here(w[0]), here(w[1])]).collect::<Vec<_>>()
             };
             let current = walls(&new);
+            if anchor.is_some() {
+                for i in -10..=10 {
+                    let x = i as f32 * 0.5;
+                    let distance = hit(&current, Vec2::X * x, Vec2::NEG_Y);
+                    eprintln!("{time:.3},{:.3},{x},{distance:.3}", new.origin.time);
+                }
+                continue;
+            }
             let old = previous.as_deref().map(walls).unwrap_or_default();
             previous = Some(new.clone());
             let points = Contour::at(&log, time).filter(|c| c.cm.is_some()).map(|c| {
@@ -628,13 +653,9 @@ mod tests {
                 let score = |p: &Vec2| p.normalize_or_zero().dot(axis);
                 let point = points.iter().filter(|p| score(p) > 0.98).max_by(|a, b| score(a).total_cmp(&score(b)));
                 let ray = point.map_or(axis, |p| p.normalize());
-                let hit = |lines: &[[Vec2; 2]]| lines.iter().filter_map(|&[a, b]| {
-                    let t = a.perp_dot(ray) / (a - b).perp_dot(ray);
-                    (0. ..=1.).contains(&t).then(|| a.lerp(b, t).dot(ray))
-                }).filter(|&d| d > 0.).min_by(f32::total_cmp).unwrap_or(f32::NAN);
                 let measured = point.map_or(f32::NAN, |p| p.length());
-                let wall = hit(&current);
-                eprintln!("{time:.3},{:.3},{name},{measured:.3},{wall:.3},{:.3}", new.origin.time, wall - hit(&old));
+                let wall = hit(&current, Vec2::ZERO, ray);
+                eprintln!("{time:.3},{:.3},{name},{measured:.3},{wall:.3},{:.3}", new.origin.time, wall - hit(&old, Vec2::ZERO, ray));
             }
         }
     }

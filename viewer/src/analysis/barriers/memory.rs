@@ -341,7 +341,7 @@ impl Memory {
         let axle = Vec2::new((car.east - x) as f32, (-car.north - y) as f32);
         let facing = Vec2::new(car.heading.cos() as f32, -car.heading.sin() as f32);
         self.recent.update(sum.corner, received, &mut fitting.lines);
-        super::parking::constrain(log, car.time, axle, facing, &mut fitting.lines);
+        super::parking::constrain(log, &car, axle, facing, &mut fitting.lines);
         self.states.push_back(Rc::new(Roadside { origin, outline: fitting.finish(sum), axle, facing, received }));
     }
 

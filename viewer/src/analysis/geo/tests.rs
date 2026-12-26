@@ -211,17 +211,30 @@ fn replay_holds_the_map_at_rest_then_recovers_by_distance() {
         assert_eq!(shown.to_scene(mark.0, mark.1), first.to_scene(mark.0, mark.1));
         assert_eq!(shown.quality, 0.6);
     }
-    for i in 1..=220 {
-        fit.car.0 = first.car.0 + f64::from(i) * 0.1;
+    // Creep while the fit is unreliable. Even a distant point should
+    // stay fixed relative to local odometry until quality recovers.
+    let mut creep = GeoFrame { quality: 0., ..fit };
+    for i in 1..=100 {
+        creep.car.0 = first.car.0 + f64::from(i) * 0.01;
+        let held = creep.leaving_stop(shown, 1. / 60.);
+        assert_eq!(held.car, creep.car);
+        assert_eq!(held.plane(mark.0, mark.1), first.plane(mark.0, mark.1));
+        assert_eq!(held.map_rotation(), first.map_rotation());
+        shown = held;
+    }
+    fit.car = creep.car;
+    for i in 1..=300 {
+        let travel: f64 = if i <= 60 { 0.02 } else { 0.12 };
+        fit.car.0 += travel;
         let next = fit.leaving_stop(shown, 1. / 60.);
-        if i == 1 {
-            let uncertain = GeoFrame { quality: 0., ..fit }.leaving_stop(shown, 1. / 60.);
-            let turn = (uncertain.map_rotation() - shown.map_rotation()).abs();
-            assert!(turn > 0. && turn <= 0.000051);
-        }
-        let (x, y) = shown.plane(next.car().0, next.car().1);
-        assert!((x - fit.car.0).hypot(y - fit.car.1) < 0.0091);
-        assert!((shown.map_rotation() - next.map_rotation()).abs() < 0.00021);
+        let budget = travel.min(0.1) * f64::from(fit.quality);
+        // Compare at the same point under the current GPS fix. The
+        // displayed car position also changes as the map turns.
+        let (lat, lon) = fit.car();
+        let (x, y) = shown.plane(lat, lon);
+        let (u, v) = next.plane(lat, lon);
+        assert!((x - u).hypot(y - v) <= budget * 0.09 + 1e-6);
+        assert!((shown.map_rotation() - next.map_rotation()).abs() <= budget * 0.002 + 1e-9);
         shown = next;
     }
     assert_eq!(shown, fit);

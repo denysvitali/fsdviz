@@ -134,7 +134,9 @@ impl GeoFrame {
     pub(crate) fn leaving_stop(self, previous: Self, dt: f64) -> Self {
         if self.presence.min(previous.presence) < 0.3 { return self; }
         let travel = (self.car.0 - previous.car.0).hypot(self.car.1 - previous.car.1);
-        if travel == 0. {
+        // A visible map can still have no reliable heading. In that
+        // case odometry alone carries it through the manoeuvre.
+        if travel == 0. || self.quality == 0. {
             return Self { anchor: previous.anchor, cos: previous.cos, sin: previous.sin,
                 tx: previous.tx, ty: previous.ty, ..self };
         }
@@ -145,13 +147,11 @@ impl GeoFrame {
         let (dx, dy) = (self.car.0 - x, self.car.1 - y);
         let angle0 = previous.sin.atan2(previous.cos);
         let turn = angle(self.sin.atan2(self.cos) - angle0);
-        // A queued packet can account for more than one frame's
-        // travel. Bound the release by elapsed time as well.
-        // A short parking baseline can swing by degrees as one fix
-        // enters the fit. Spend only a quarter of the budget at the
-        // lowest quality, gently recovering even without a better fix.
-        let budget = travel.min(3. * dt) * (0.25 + 0.75 * f64::from(self.quality));
-        let needed = (dx.hypot(dy) / 0.18).max(turn.abs() / 0.004);
+        // Walk back into the fit as it becomes reliable. Limit the
+        // release per metre at parking speeds and per second above
+        // 6 m/s, including when a queued packet arrives all at once.
+        let budget = travel.min(6. * dt) * f64::from(self.quality);
+        let needed = (dx.hypot(dy) / 0.09).max(turn.abs() / 0.002);
         if needed <= budget { return self; }
         let share = budget / needed;
         let (sin, cos) = (angle0 + turn * share).sin_cos();

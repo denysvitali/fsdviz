@@ -480,7 +480,7 @@ mod tests {
                     let (e, n) = local_position(*held.get_or_insert(shown), shown);
                     let distance = pace * (t - 26.);
                     // Within 2 m of the car, including the rotation budget.
-                    assert!(e.hypot(n) <= (0.18 + 2. * 0.004) * distance + 1e-5);
+                    assert!(e.hypot(n) <= (0.09 + 2. * 0.002) * distance + 1e-5);
                     let (e, n) = local_position(raw.unwrap().ground(150., 0.), shown);
                     drift = drift.max(e.hypot(n));
                 }
