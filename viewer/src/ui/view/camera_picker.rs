@@ -11,6 +11,7 @@ fn icon_for(c: Camera) -> icons::Icon {
     match v {
         View::Director => icons::CAMERA,
         View::Follow => icons::CAR,
+        View::Chase => icons::ROAD,
         View::Driver => icons::STEERING_WHEEL,
         View::Wide => icons::ARROWS_DIAGONAL,
         View::Overhead => icons::DRONE,

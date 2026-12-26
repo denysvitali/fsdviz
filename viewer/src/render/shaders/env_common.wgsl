@@ -85,23 +85,38 @@ fn crack(off: f32, wide: f32, foot: f32) -> f32 {
 // and there a crack. It breaks off at angles, opens and closes, and forks.
 // `d` as above.
 fn asphalt_tone(xy: vec2f, d: vec4f) -> f32 {
-    let foot = max(length(d.xy), length(d.zw));
+    let span = max(length(d.xy), length(d.zw));
     let tone = 1.0 + dot(noise_octaves(xy * vec2f(0.083, 0.071)) - 0.5, vec2f(0.34, 0.26));
     let cell = floor(xy / 8.0);
     let seed = cloud_hash(cell);
-    if (seed > 0.06 || foot > 0.1) { return tone; }
-    let angle = seed * 17.0 * PI;
+    if (seed > 0.36 || span > 0.32) { return tone; }
+    let angle = seed * 11.0 * PI;
+    let axis = vec2f(cos(angle), sin(angle));
+    let normal = vec2f(-axis.y, axis.x);
     let q = xy - (cell + 0.5) * 8.0;
-    let along = q.x * cos(angle) + q.y * sin(angle);
-    let across = q.y * cos(angle) - q.x * sin(angle);
+    let along = dot(q, axis);
+    let across = dot(q, normal);
+    // A resurfaced cut with a darker bead of bitumen at the join.
+    // Both the cut and the fracture below end inside their own cell.
+    if (seed > 0.24) {
+        let half_size = vec2f(0.9 + 1.8 * fract(seed * 41.), 0.32 + 0.65 * fract(seed * 107.));
+        let edge = abs(vec2f(along, across)) - half_size;
+        let seam = max(edge.x, edge.y) + 0.045 * (grain(q * 3.) - 0.5);
+        let inside = 1. - smoothstep(-span - 0.01, span + 0.01, seam);
+        let join = crack(seam, 0.024, span);
+        return tone * (1. - (0.18 * inside + 0.32 * join) * (1. - smoothstep(0.12, 0.32, span)));
+    }
+    // At grazing angles a pixel is long down the street but can still
+    // resolve a longitudinal seam. Filter primarily across the fracture.
+    let foot = max(0.22 * span, length(vec2f(dot(d.xy, normal), dot(d.zw, normal))));
     let bend = 0.9 * jagged(along * 0.9, seed * 700.0) + 0.16 * jagged(along * 5.0, seed * 900.0) + 0.04 * jagged(along * 19.0, seed * 500.0);
     let open = max(0.0, 0.55 + 1.3 * jagged(along * 1.7, seed * 300.0)) * (1.0 - smoothstep(1.2, 3.1, abs(along)));
     // The fork leaves it at an angle and soon closes.
-    let on = along - 4.0 * (seed * 16.0 - 0.5);
+    let on = along - 4.0 * (fract(seed * 16.0) - 0.5);
     let fork = 0.7 * on + 0.22 * jagged(along * 4.0, seed * 400.0) * min(1.0, on * 3.0);
     let twig = select(0.0, open * (1.0 - smoothstep(0.3, 1.7, on)), on > 0.0);
-    let dark = max(crack(across - bend, 0.011 * open, foot), 0.8 * crack(across - bend - fork, 0.008 * twig, foot));
-    return tone * (1.0 - 0.45 * dark * (1.0 - smoothstep(0.04, 0.1, foot)));
+    let dark = max(crack(across - bend, 0.019 * open, foot), 0.8 * crack(across - bend - fork, 0.011 * twig, foot));
+    return tone * (1.0 - 0.55 * dark * (1.0 - smoothstep(0.12, 0.32, span)));
 }
 
 // `env_lit` for recorded asphalt. Seen along the road its stones line up into

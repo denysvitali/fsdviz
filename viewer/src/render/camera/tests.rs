@@ -2,7 +2,7 @@ use super::{shots::*, *};
 
 #[test]
 fn the_camera_stays_above_a_crest_and_flat_roads_leave_it_alone() {
-    for view in [View::Follow, View::Wide, View::Orbit] {
+    for view in [View::Follow, View::Chase, View::Wide, View::Orbit] {
         let mut rig = CameraRig::new(view, 0.6);
         let level = (rig.eye(), rig.target());
         assert!(!rig.climb(|_| 0.) && (rig.eye(), rig.target()) == level);
@@ -97,6 +97,21 @@ fn wide_reframes_on_rotation_until_the_user_moves_it() {
     let eye = rig.eye();
     rig.set_aspect(1.6);
     assert_eq!(rig.eye(), eye);
+}
+
+#[test]
+fn chase_keeps_the_skyline_above_the_roof_and_the_bumper_clear_of_controls() {
+    for aspect in [0.5, 0.75, 1., 1.6, 2.1] {
+        let mut rig = CameraRig::new(View::Chase, 1.6).on_page();
+        rig.set_aspect(aspect);
+        let vp = rig.view_projection();
+        let row = |y, z| (1. - vp.project_point3(Vec3::new(0., y, z)).y) * 0.5;
+        assert!((0.36..0.45).contains(&row(0., -500.)));
+        assert!(row(1.6, 0.) > 0.48);
+        assert!((0.63..0.79).contains(&row(0., 2.5)));
+        assert!(rig.lean(0.1));
+        assert_car_in_frame(&rig);
+    }
 }
 
 #[test]
@@ -424,7 +439,7 @@ fn axle_placement_preserves_zoom_and_resize_and_leaves_track_coordinates_alone()
     let offset = Vec3::Z * -1.42;
     rig.set_center_z(offset.z);
     rig.set_aspect(1.6);
-    for view in [View::Wide, View::Follow, View::Detail, View::Driver] {
+    for view in [View::Wide, View::Follow, View::Chase, View::Detail, View::Driver] {
         rig.set_view(view);
         let base = CameraRig::new(view, 1.6);
         assert!(close(rig.eye(), base.eye() + offset));
@@ -506,7 +521,7 @@ fn intermediate_zoom_does_not_flip_at_a_half_turn() {
 #[test]
 fn zoom_brings_the_car_into_focus_and_reverses_without_drift() {
     for aspect in [0.5, 0.75, 1.0, 1.6, 2.1] {
-        for view in [View::Wide, View::Follow, View::Overhead, View::Orbit] {
+        for view in [View::Wide, View::Follow, View::Chase, View::Overhead, View::Orbit] {
             let mut rig = CameraRig::new(view, aspect);
             let (eye, target) = (rig.eye(), rig.target());
             for _ in 0..6 {

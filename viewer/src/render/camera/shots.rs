@@ -25,6 +25,13 @@ pub fn preset(view: View, aspect: f32) -> Shot {
             shot = Shot::new([-0.34, 1.42, -0.32], [-0.34, 1.03, -12.0]);
             shot.zoom = 0.77;
         }
+        View::Chase => {
+            // Low and nearly level for a skyline above the roof. Back off
+            // on phones so the rear still occupies about a quarter of the width.
+            let portrait = ((1.1 - aspect) / 0.55).clamp(0., 1.);
+            shot = Shot::new([0., 3.05, 13.2 + 1.5 * portrait], [0., 1.25 + 0.32 * portrait, -5.]);
+            shot.zoom = 1.1;
+        }
         View::Follow => {
             // A little more clearance over the roof on phones. Keep the
             // following car below the recording car in stop-and-go queues.

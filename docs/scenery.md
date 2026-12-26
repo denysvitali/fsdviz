@@ -248,7 +248,7 @@ The [surface scans](format.md#parking-scans) arrive below about 13 km/h, ten dif
 - `heavens.wgsl` draws the clouds by compass bearing: cumulus in rows that shrink towards the horizon, at most two rows per pixel, under a sheet of cirrus. They are decoration and cast no shadows.
 - The residential streets in the loaded tiles set the direction and strength of the glow on the night horizon.
 - Paint, glass and lenses mirror an illustrative street (`street_reflection` in `model.wgsl`): road, façades as high as the town is dense, sky. Highlights widen with the curvature inside a pixel, so they don't sparkle. Every vehicle keeps the sky off the ground below it (`fs_footprint`), least where the sun reaches.
-- Asphalt has no mirror reflections, only a dull sheen when seen along the road toward the low sky or sun. `road_maps.rs` turns the asphalt photo into a level, crack-free aggregate, because repeated cracks read as lane marks. `env_common.wgsl` adds stains and the odd crack fixed to the ground. The road and the map share them.
+- Asphalt has no mirror reflections, only a dull sheen when seen along the road toward the low sky or sun. `road_maps.rs` turns the asphalt photo into a level, crack-free aggregate, because repeated cracks read as lane marks. `env_common.wgsl` adds ground-fixed stains, forked cracks and sealed repair patches. The road and the map share them.
 
 ## Privacy
 

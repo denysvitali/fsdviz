@@ -94,7 +94,7 @@ pub(super) fn aim(r: &mut Renderer, m: &Moment, target: Option<&Track>, chased: 
         Default::default()
     };
     let moved = r.camera.frame_park(park) || moved;
-    let lean = if view == View::Follow && target.is_none() {
+    let lean = if matches!(view, View::Follow | View::Chase) && target.is_none() {
         let ahead = if f.reduced_motion { 0. } else { ride::lean(log, f.time) * (1. - park.lift) };
         match (poses, pose) {
             (Poses::Local(route), Some(p)) if !raw => ahead + ride::damping(route, p, sampling, f.time),
@@ -104,7 +104,7 @@ pub(super) fn aim(r: &mut Renderer, m: &Moment, target: Option<&Track>, chased: 
     let moved = r.camera.lean(lean) || moved;
     let moved = r.camera.catch_up(now) || moved;
     let heading = pose.filter(|p| !f.live_edge && !p.gap && target.is_none()
-        && matches!(view, View::Follow | View::Wide | View::Overhead | View::Orbit)).map(|p| p.heading);
+        && matches!(view, View::Follow | View::Chase | View::Wide | View::Overhead | View::Orbit)).map(|p| p.heading);
     let map_rotation = if heading.is_some() && f.layers.render_mode().uses_map() {
         r.scenery.geo(&log.route, poses, pose.as_ref(), f.time)
             .filter(|geo| geo.quality > 0.5).map(|geo| geo.map_rotation())

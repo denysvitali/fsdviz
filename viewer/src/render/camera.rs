@@ -1,4 +1,4 @@
-//! Cameras: the replay's eight views, OrbitControls-style input and the
+//! Cameras: the replay's views, OrbitControls-style input and the
 //! projection. Pure math on glam types, tested natively.
 //!
 //! Scene frame: the recording car's rear axle sits at the origin,
@@ -19,18 +19,20 @@ pub enum View {
     Director,
     Wide,
     Follow,
+    Chase,
     Overhead,
     Orbit,
     Detail,
 }
 
 impl View {
-    pub const ALL: [View; 8] = [
+    pub const ALL: [View; 9] = [
         View::Driver,
         View::Roadside,
         View::Director,
         View::Wide,
         View::Follow,
+        View::Chase,
         View::Overhead,
         View::Orbit,
         View::Detail,
@@ -43,6 +45,7 @@ impl View {
             View::Director => "Director",
             View::Wide => "Wide",
             View::Follow => "Follow",
+            View::Chase => "Chase",
             View::Overhead => "Overhead",
             View::Orbit => "Orbit",
             View::Detail => "Detail",
@@ -613,7 +616,8 @@ impl CameraRig {
     /// Looks `yaw` radians to the left of straight ahead, into a turn, on a
     /// page. Returns whether the camera moved.
     pub fn lean(&mut self, yaw: f32) -> bool {
-        let yaw = if self.page && self.view == View::Follow && self.live_aspect.is_some() { yaw } else { 0. };
+        let follows = self.view == View::Chase || (self.view == View::Follow && self.live_aspect.is_some());
+        let yaw = if self.page && follows { yaw } else { 0. };
         std::mem::replace(&mut self.lean, yaw) != yaw
     }
 
@@ -621,7 +625,7 @@ impl CameraRig {
     pub fn set_aspect(&mut self, aspect: f32) {
         let old = self.lens().aspect;
         if aspect.is_finite() && aspect > 0.0 && aspect != old {
-            if matches!(self.view, View::Wide | View::Follow)
+            if matches!(self.view, View::Wide | View::Follow | View::Chase)
                 && self.orbit == Orbit::framed(&preset(self.view, old), self.view, old, 1.) {
                 *self = Self { center_z: self.center_z, page: self.page, ..Self::new(self.view, aspect) };
             } else {

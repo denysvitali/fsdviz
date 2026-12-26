@@ -30,10 +30,11 @@ impl Camera {
 }
 
 /// Picker order; replay starts in [`Camera::Car`].
-pub const CAMERAS: [Camera; 9] = [
+pub const CAMERAS: [Camera; 10] = [
     Camera::Car,
     Camera::Preset(View::Director),
     Camera::Preset(View::Follow),
+    Camera::Preset(View::Chase),
     Camera::Preset(View::Driver),
     Camera::Preset(View::Wide),
     Camera::Preset(View::Overhead),

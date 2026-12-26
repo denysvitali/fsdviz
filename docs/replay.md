@@ -30,8 +30,9 @@ A replay shows the road and traffic as the car knew them at the time. **Layers â
 - While **Car** plays, the controls fade after 3 s idle. Tap the scene, move the mouse, press a key or pause to bring them back. The timeline, [driving readout](#read-the-scene) and forecast stay visible.
 - Drag rotates. Scroll or pinch zooms. Double-click resets. **Car** eases back after release, in Park sooner. The transition out of reverse keeps your angle and zoom.
 - To reduce camera movement, turn on reduced motion on your device before opening a replay. **Car** skips the opening glide and follows the carâ€™s heading without swinging into turns or automatically recentering after a drag on the road.
-- Zoom out in **Car**, **Follow**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
-- **Director**, **Follow**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets: drag orbits, right-drag pans.
+- Zoom out in **Car**, **Follow**, **Chase**, **Wide**, **Overhead** or **Orbit** to hold the viewing direction through turns. The camera keeps the car in view. Zoom back in to follow its heading again.
+- **Director**, **Follow**, **Chase**, **Driver**, **Wide**, **Overhead**, **Orbit**, **Detail** and **Roadside** are replay presets. Drag to orbit or right-drag to pan.
+- **Chase** rides low behind the car and looks into bends. For an unobstructed street view, turn off **APE path ribbon**, **Telemetry** and **Route map** in **Layers**, then press **H** to hide the controls.
 - Mapped scenery works in **Car**. Choose a preset for golden hour. Pick a camera again to reset it.
 
 ## Read the scene
