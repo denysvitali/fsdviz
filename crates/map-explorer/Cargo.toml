@@ -22,7 +22,7 @@ glam.workspace = true
 
 # map-shot
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-wgpu = { version = "31", default-features = false, features = ["vulkan"] }
+wgpu = { version = "31", default-features = false, features = ["vulkan", "noop"] }
 pollster = "0.4"
 png = "0.18"
 
@@ -32,5 +32,5 @@ wgpu = { version = "31", default-features = false, features = ["webgpu", "webgl"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "WebGl2RenderingContext"] }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "WebGl2RenderingContext", "Worker"] }
 console_error_panic_hook = "0.1"

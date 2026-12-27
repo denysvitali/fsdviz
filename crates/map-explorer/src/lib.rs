@@ -5,8 +5,12 @@ pub mod camera;
 pub mod ground;
 #[cfg(feature = "inspector")]
 pub mod inspect;
+pub mod piece;
 pub mod place;
 pub mod roads;
 pub mod scene;
 #[cfg(target_arch = "wasm32")]
 mod web;
+
+/// What a store shows by default.
+pub const CHANNEL: &str = "rolling";

@@ -11,6 +11,7 @@ mod renderer;
 mod shadow;
 mod texture;
 mod view;
+pub mod wire;
 
 #[cfg(feature = "inspector")]
 pub use renderer::{Debug, Segment};

@@ -57,6 +57,11 @@ impl Object {
 
     /// Checks the bytes against this reference and decodes them.
     pub fn open<M: Message + Default>(&self, bytes: &[u8]) -> Result<M, Error> {
+        M::decode(&self.unpack(bytes)?[..]).map_err(|_| Error::Protobuf)
+    }
+
+    /// The first half of [`Self::open`], and most of its work.
+    pub fn unpack(&self, bytes: &[u8]) -> Result<Vec<u8>, Error> {
         if !self.valid() || bytes.len() != self.size as usize {
             return Err(Error::Size);
         }
@@ -69,7 +74,7 @@ impl Object {
         if raw.len() != self.raw as usize {
             return Err(Error::Size);
         }
-        M::decode(&raw[..]).map_err(|_| Error::Protobuf)
+        Ok(raw)
     }
 }
 

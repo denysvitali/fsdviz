@@ -15,8 +15,8 @@ mod native {
     use map_explorer::camera::{Camera, Input};
     use map_explorer::place::Place;
     use map_explorer::scene::Scene;
-    use map_render::Quality;
-    use map_runtime::{Budget, Folder, State};
+    use map_render::{MapRenderer, Quality};
+    use map_runtime::{Budget, Decoder, Folder, Map, Select, State};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -25,8 +25,9 @@ map-shot --maps DIR --at LAT,LON,HEIGHT[,HEADING,PITCH] [--at ...] --out PICTURE
   --above-ground   HEIGHT is above the ground, not above sea level
   --size WxH       default 960x540
   --low            without shadows, and coarser models
-  --bench [N]      fly N frames (300) ahead from the first --at and report
-                   the time each takes
+  --bench [N]      fly N frames (900) ahead from the first --at, 60 a second
+                   and at first with nothing loaded. Reports the processor
+                   time of each step, without a GPU, its driver or drawing
 Several --at write PICTURE-0.png and so on. Prints JSON.";
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
     const PATIENCE: Duration = Duration::from_secs(120);
@@ -60,7 +61,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
                 }
                 "--out" => o.out = Some(value()?.into()),
                 "--low" => o.low = true,
-                "--bench" => o.bench = Some(args.next_if(|a| !a.starts_with('-')).map_or(Ok(300), |n| n.parse())?),
+                "--bench" => o.bench = Some(args.next_if(|a| !a.starts_with('-')).map_or(Ok(900), |n| n.parse())?),
                 _ => return Err(USAGE.into()),
             }
         }
@@ -74,9 +75,11 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         name: String,
     }
 
-    fn gpu() -> Result<Gpu> {
+    /// Without `drawing` one that checks every call and does nothing.
+    fn gpu(drawing: bool) -> Result<Gpu> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::VULKAN;
+        desc.backends = if drawing { wgpu::Backends::VULKAN } else { wgpu::Backends::NOOP };
+        desc.backend_options.noop.enable = !drawing;
         let adapter = pollster::block_on(wgpu::Instance::new(desc).request_adapter(&Default::default()))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: map_render::limits(adapter.limits()), ..Default::default()
@@ -124,10 +127,12 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             if begun.elapsed() > PATIENCE { return Err(format!("still loading: {:?}", scene.map.stats()).into()); }
             match scene.map.state() {
                 State::Incompatible => return Err("this store needs a newer map-shot".into()),
+                State::Absent => return Err("no map in that store".into()),
                 State::Unavailable if begun.elapsed() > Duration::from_secs(5) => return Err("no map there".into()),
                 _ => {}
             }
             scene.update(start.elapsed().as_secs_f64() * 1e3, 0., &Input::default());
+            scene.upload();
             if let (false, true, Some(above)) = (settled, scene.grounded() && !scene.loading(), above) {
                 let c = &mut scene.camera;
                 c.height = scene.ground.top(c.lat, c.lon).unwrap() + above;
@@ -143,7 +148,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
 
     pub fn run() -> Result {
         let o = options()?;
-        let gpu = gpu()?;
+        let gpu = gpu(o.bench.is_none())?;
         let start = Instant::now();
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
         let camera = |p: &Place| {
@@ -152,12 +157,22 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             c
         };
         let budget = Budget { cpu: 256 << 20, ..Default::default() };
-        let mut scene = Scene::new(&gpu.device, &gpu.queue, FORMAT, 4, Box::new(Folder::new(&o.maps)), budget, camera(&o.at[0]));
-        if o.low { scene.renderer.quality = Quality::LOW; }
+        let new_scene = |camera| {
+            let map = Map::new(Box::new(Folder::new(&o.maps)), Select::Channel(map_explorer::CHANNEL.into()), budget, Decoder::threads(2));
+            let mut scene = Scene::new(&gpu.device, &gpu.queue, MapRenderer::new(&gpu.device, &gpu.queue, FORMAT, 4), map, camera);
+            if o.low { scene.renderer.quality = Quality::LOW; }
+            scene
+        };
+        let mut scene = new_scene(camera(&o.at[0]));
         gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
         let warm = ms(start);
         let texture = picture(&gpu, o.size);
         let canvas = texture.create_view(&Default::default());
+        if let Some(frames) = o.bench {
+            // Where the ground is only the loaded map knows.
+            load(&mut scene, start, o.above.then_some(o.at[0].height))?;
+            return bench(&mut new_scene(scene.camera), &canvas, o.size, frames.max(20), start);
+        }
         for (i, place) in o.at.iter().enumerate() {
             let begun = Instant::now();
             scene.camera = camera(place);
@@ -180,37 +195,43 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
                 save(&gpu, &texture, &path)?;
             }
         }
-        if let Some(frames) = o.bench { bench(&gpu, &mut scene, &canvas, &o, frames.max(20), start)?; }
         Ok(())
     }
 
-    /// Flies ahead at 60 frames a second of map time. The time of a frame is
-    /// what the program spends, without waiting for the GPU.
-    fn bench(gpu: &Gpu, scene: &mut Scene, canvas: &wgpu::TextureView, o: &Options, frames: usize, start: Instant) -> Result {
-        let input = Input { ahead: 1., ..Default::default() };
-        scene.camera = Camera::new(&o.at[0], false);
-        load(scene, start, o.above.then_some(o.at[0].height))?;
-        let above = scene.above();
-        scene.camera.settle(above);
-        let (mut update, mut draw, mut all) = (vec![], vec![], vec![]);
+    /// Flies ahead through the finest level, as fast as with Shift held.
+    fn bench(scene: &mut Scene, canvas: &wgpu::TextureView, size: [u32; 2], frames: usize, start: Instant) -> Result {
+        let input = Input { ahead: 1., fast: true, ..Default::default() };
+        let from = scene.camera.eye();
+        let mut steps: [Vec<f64>; 4] = Default::default();
+        let (mut draws, mut triangles, mut gpu) = (vec![], vec![], vec![]);
         for _ in 0..frames {
-            let begun = Instant::now();
+            let frame = Instant::now();
             scene.update(start.elapsed().as_secs_f64() * 1e3, 1. / 60., &input);
-            let moved = begun.elapsed();
-            scene.draw(canvas, o.size);
-            let done = begun.elapsed();
-            update.push(moved);
-            draw.push(done - moved);
-            all.push(done);
-            // Queued frames would fill the memory.
-            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+            let updated = frame.elapsed();
+            scene.upload();
+            let uploaded = frame.elapsed();
+            scene.draw(canvas, size);
+            let done = frame.elapsed();
+            for (step, time) in steps.iter_mut().zip([updated, uploaded - updated, done - uploaded, done]) { step.push(time.as_secs_f64() * 1e3); }
+            let s = scene.renderer.stats();
+            draws.push(f64::from(s.draws));
+            triangles.push(s.triangles as f64);
+            gpu.push(s.gpu_bytes as f64 / 1e6);
+            // Tiles must have the time to arrive that they have in life.
+            std::thread::sleep(Duration::from_micros(16_667).saturating_sub(frame.elapsed()));
         }
-        let summary = |mut times: Vec<Duration>| {
-            times.sort_unstable();
-            let at = |p: usize| times[(times.len() * p / 100).min(times.len() - 1)].as_secs_f64() * 1e3;
-            format!("{{\"p50\":{:.2},\"p95\":{:.2},\"p99\":{:.2},\"max\":{:.2}}}", at(50), at(95), at(99), at(100))
-        };
-        println!("{{\"frames\":{frames},\"cpu_ms\":{},\"update_ms\":{},\"draw_ms\":{}}}", summary(all), summary(update), summary(draw));
+        let decoded = scene.map.stats().decoded;
+        let [update, upload, encode, all] = steps.map(|s| summary(s, 3));
+        println!(
+            "{{\"frames\":{frames},\"metres\":{:.0},\"decoded\":{decoded},\"update_ms\":{update},\"upload_ms\":{upload},\"encode_ms\":{encode},\"cpu_ms\":{all},\"draws\":{},\"triangles\":{},\"tile_mb\":{},\"fixed_mb\":{:.1}}}",
+            scene.camera.eye().distance(from), summary(draws, 0), summary(triangles, 0), summary(gpu, 1), scene.fixed_bytes() as f64 / 1e6,
+        );
         Ok(())
+    }
+
+    fn summary(mut values: Vec<f64>, digits: usize) -> String {
+        values.sort_unstable_by(f64::total_cmp);
+        let at = |p: usize| values[(values.len() * p / 100).min(values.len() - 1)];
+        format!("{{\"p50\":{:.digits$},\"p95\":{:.digits$},\"p99\":{:.digits$},\"max\":{:.digits$}}}", at(50), at(95), at(99), at(100))
     }
 }

@@ -29,6 +29,11 @@ root.innerHTML = `
   </form>
   <div id="where" class="bar"></div>
   <div id="message" class="bar" role="status" hidden></div>
+  <section id="absent" class="bar" role="status" hidden>
+    <h2>No map here yet</h2>
+    <p>The 3D map hasn't been published at this address. It will open by itself once it has.</p>
+    <p><a href="./">Watch the replay</a><a href="./?map">Open the street map</a></p>
+  </section>
   <button id="forward" class="bar" aria-label="Move forward">▲</button>
   <details id="help" class="bar"><summary aria-label="Controls">?</summary>
     <dl><dt>Drag</dt><dd>look around</dd><dt>W A S D</dt><dd>move</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
@@ -38,6 +43,7 @@ root.innerHTML = `
 const find = <E extends HTMLElement>(selector: string) => root.querySelector<E>(selector)!;
 find("h1").textContent = TITLE;
 const [stage, message, where, credits] = ["#stage", "#message", "#where", "#credits"].map((s) => find(s));
+const absent = find("#absent");
 const [coordinates, regions] = [find<HTMLInputElement>(".go input"), find<HTMLSelectElement>(".go select")];
 
 function say(text: string, sticky = false) {
@@ -217,12 +223,16 @@ function describe(now: number) {
   const metres = (v: number) => (v < 1000 ? `${v.toFixed(v < 10 ? 1 : 0)} m` : `${(v / 1000).toFixed(1)} km`);
   where.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)} · ${metres(above)} up · ${Math.round(heading) % 360}° · ${speed < 30 ? `${speed.toFixed(1)} m/s` : `${metres(speed)}/s`}${s.follow ? "" : " · free height"}`;
   for (const button of root.querySelectorAll<HTMLElement>("[data-mode]")) button.setAttribute("aria-pressed", String(Number(button.dataset.mode) === s.mode));
-  if (s.state === "unavailable") say("The map can't be reached. Trying again…", true);
+  absent.hidden = s.state !== "absent";
+  root.classList.toggle("empty", !absent.hidden);
+  if (!absent.hidden) say("");
+  else if (s.state === "unavailable") say("The map can't be reached. Trying again…", true);
   else if (s.state === "incompatible") say("This map needs a newer page. Reload to update.", true);
   else if (s.state === "loading") say("Loading the map…", true);
   else if (s.outside) say("There is no map here yet. Pick one of the places.", true);
   else if (message.textContent && /^(Loading|The map|There is)/.test(message.textContent)) say("");
   root.classList.toggle("loading", s.loading);
+  stage.dataset.tiles = s.tiles;
   // Slow while everything is there: fewer pixels first, then no shadows.
   if (!chosen && !s.loading && s.pace > 30) {
     if (sharp > 1) { sharp = Math.max(1, sharp * 0.75); size(); }
@@ -257,7 +267,7 @@ async function open(link: string) {
   canvas.setAttribute("aria-label", "Map. Drag to look around, W A S D to move.");
   stage.replaceChildren(canvas);
   size();
-  explorer = await bindings.Explorer.open(canvas, storeUrl(params.get("maps"), location.href), link, chosen === "low");
+  explorer = await bindings.Explorer.open(canvas, storeUrl(params.get("maps"), location.href), link, chosen === "low", new Worker(new URL("./decoder.ts", import.meta.url), { type: "module" }));
   if (chosen === "high") explorer.setQuality(true);
   if (explorer.status().software && !chosen) sharp = Math.min(sharp, 0.75);
   informed = false;
@@ -269,7 +279,7 @@ async function open(link: string) {
 new ResizeObserver(() => (size(), wake())).observe(stage);
 // The page can't draw while the tab was asleep.
 addEventListener("focus", wake);
-setInterval(() => explorer?.status().state === "unavailable" && wake(), 5000);
+setInterval(() => /^(absent|unavailable)$/.test(explorer?.status().state) && wake(), 2000);
 say("Loading the map…", true);
 // A crash in WebAssembly reaches no promise.
 addEventListener("error", (e) => explorer || say(`The map can't be shown: ${e.message}`, true));

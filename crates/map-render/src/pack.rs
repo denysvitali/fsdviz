@@ -1,9 +1,12 @@
 //! A tile's meshes as the vertex shader reads them. Pure, so it can run
 //! before the frame that uploads.
+use crate::batch::Copies;
+use crate::wire::{put, take};
 use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};
 use map_format::{geo::TileId, RENDER_EXTENT};
+use std::ops::Range;
 
 /// 20 bytes, unpacked by `place` and `vs_tile` in tile.wgsl:
 ///
@@ -30,34 +33,76 @@ fn built(material: Material) -> bool {
 pub struct Packed {
     pub(crate) id: TileId,
     pub(crate) base: f64,
-    pub(crate) vertices: Vec<Vertex>,
-    /// Buildings first, then from `ground` on what lies on the ground.
-    pub(crate) indices: Vec<u32>,
+    /// Holds, as the GPU wants them, [`Vertex`] by [`Vertex`] and the indices:
+    /// buildings first, then from the `ground`th on what lies on the ground.
+    pub(crate) blob: Vec<u8>,
+    pub(crate) vertices: Range<usize>,
+    pub(crate) indices: Range<usize>,
     pub(crate) ground: u32,
     /// Lowest and highest corner in tile units and millimetres.
     pub(crate) bounds: [[i32; 3]; 2],
-    pub(crate) copies: Vec<(Model, Vec<Copy>)>,
+    pub(crate) copies: Option<Copies>,
 }
 
 impl Packed {
     pub fn new(id: TileId, base_cm: i32, meshes: &[(Material, Triangles)], instances: &[(Model, Vec<Copy>)]) -> Self {
         let metres = (id.metres() / RENDER_EXTENT) as f32;
-        let mut out = Self {
-            id, base: f64::from(base_cm) * 0.01, vertices: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()),
-            indices: Vec::with_capacity(meshes.iter().map(|m| m.1.indices.len()).sum()), ground: 0, bounds: [[i32::MAX; 3], [i32::MIN; 3]],
-            copies: instances.to_vec(),
-        };
+        let mut out = Vertices { all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]] };
+        let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|m| m.1.indices.len()).sum());
+        let mut ground = 0;
         for pass in [true, false] {
             for (material, mesh) in meshes.iter().filter(|m| built(m.0) == pass) {
-                let first = out.vertices.len() as u32;
+                let first = out.all.len() as u32;
                 out.mesh(*material, mesh, metres);
-                out.indices.extend(mesh.indices.iter().map(|i| first + i));
+                indices.extend(mesh.indices.iter().map(|i| first + i));
             }
-            if pass { out.ground = out.indices.len() as u32; }
+            if pass { ground = indices.len() as u32; }
         }
-        out
+        let base = f64::from(base_cm) * 0.01;
+        let blob = [bytemuck::cast_slice(&out.all), bytemuck::cast_slice(&indices)].concat();
+        let middle = out.all.len() * size_of::<Vertex>();
+        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, ground, bounds: out.bounds, copies: Copies::new(id, base, instances) }
     }
 
+    pub fn id(&self) -> TileId {
+        self.id
+    }
+
+    /// What it takes on the GPU, and of memory but for a little.
+    pub fn bytes(&self) -> u64 {
+        (self.vertices.len() + self.indices.len()) as u64 + self.copies.as_ref().map_or(0, Copies::bytes)
+    }
+
+    /// For [`Self::read`], in another memory of the same program.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        put(out, &[u32::from(self.id.z), self.id.x, self.id.y, self.ground, self.copies.is_some().into(), self.vertices.len() as u32, self.indices.len() as u32]);
+        put(out, &[self.base]);
+        put(out, &self.bounds);
+        if let Some(copies) = &self.copies { copies.write(out); }
+        out.extend_from_slice(&self.blob[self.vertices.clone()]);
+        out.extend_from_slice(&self.blob[self.indices.clone()]);
+    }
+
+    /// Keeps the bytes, in which it starts at `at` and ends at the end.
+    pub fn read(blob: Vec<u8>, at: usize) -> Option<Self> {
+        let mut rest = blob.get(at..)?;
+        let [z, x, y, ground, copies, vertices, indices] = take(&mut rest)?.try_into().ok()?;
+        let [base] = take(&mut rest)?.try_into().ok()?;
+        let bounds = take(&mut rest)?.try_into().ok()?;
+        let copies = if copies == 1 { Some(Copies::read(&mut rest)?) } else { None };
+        let start = blob.len() - rest.len();
+        let middle = start + vertices as usize;
+        (rest.len() == vertices as usize + indices as usize).then_some(())?;
+        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, ground, bounds, copies })
+    }
+}
+
+struct Vertices {
+    all: Vec<Vertex>,
+    bounds: [[i32; 3]; 2],
+}
+
+impl Vertices {
     fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) {
         let normals = normals(mesh, metres, !built(material) && material != Material::Kerb);
         let walls = if material == Material::Facade { walls(mesh) } else { vec![] };
@@ -70,7 +115,7 @@ impl Packed {
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
             let h = v.at[2].saturating_add(DEEP).clamp(0, (1 << 24) - 1) as u32;
             let wall = walls.get(i).copied().unwrap_or_default();
-            self.vertices.push([
+            self.all.push([
                 x | h << 20,
                 y | (h >> 12) << 20,
                 octahedral(normals[i]) | (material as u32) << 20 | wall.seed << 25,
@@ -201,15 +246,17 @@ mod tests {
             runs: vec![Run { vertices: 3, rgb: 0 }],
         };
         let p = Packed::new(TILE, 27_000, &[(Material::Grass, lawn), (Material::Facade, wall)], &[]);
-        assert_eq!((p.ground, p.indices.len(), p.indices[6]), (6, 9, 4));
+        let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices.clone()]);
+        let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
+        assert_eq!((p.ground, indices.len(), indices[6]), (6, 9, 4));
         assert_eq!(p.bounds, [[-300, 0, -1500], [9000, 70_000, 7500]]);
-        let (at, n) = unpack(p.vertices[0]);
+        let (at, n) = unpack(vertices[0]);
         assert_eq!(at, [-300, 70_000, -1500]);
         assert!(n.distance(Vec3::Z) < 0.01, "{n}");
-        assert_eq!(p.vertices[0][2] >> 20 & 31, Material::Facade as u32);
+        assert_eq!(vertices[0][2] >> 20 & 31, Material::Facade as u32);
         // Three bays of 3.3 m and three storeys of 3 m.
-        assert_eq!((p.vertices[2][4], p.vertices[2][3] >> 24), (3 * 256 + 3 * 1024 * 65536, 3));
-        let (at, n) = unpack(p.vertices[4 + 2]);
+        assert_eq!((vertices[2][4], vertices[2][3] >> 24), (3 * 256 + 3 * 1024 * 65536, 3));
+        let (at, n) = unpack(vertices[4 + 2]);
         assert_eq!(at, [9000, 0, 4000]);
         assert!(n.y > 0.9 && n.x < -0.04 && n.z.abs() < 0.01, "{n}");
     }

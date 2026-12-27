@@ -2,7 +2,8 @@
 //! and level for the whole view.
 use crate::models::{usual, LODS, MODELS, PIXELS};
 use crate::view::{Frustum, Pose};
-use glam::Vec3;
+use crate::wire::{put, take};
+use glam::{DVec3, Vec3};
 use map_format::geo::{self, TileId};
 use map_format::mesh::Copy;
 use map_format::proto::Model;
@@ -22,6 +23,7 @@ pub struct Instance {
 const CHUNK: usize = 48;
 
 /// Neighbours, culled together.
+#[derive(Clone)]
 struct Chunk {
     centre: Vec3,
     radius: f32,
@@ -29,6 +31,7 @@ struct Chunk {
 }
 
 /// The copies of one tile, relative to its middle.
+#[derive(Clone)]
 pub struct Copies {
     pose: Pose,
     centre: Vec3,
@@ -76,8 +79,27 @@ impl Copies {
         Some(out)
     }
 
-    pub fn len(&self) -> usize {
-        self.all.len()
+    pub fn bytes(&self) -> u64 {
+        (self.all.len() * size_of::<Instance>()) as u64
+    }
+
+    pub fn write(&self, out: &mut Vec<u8>) {
+        put(out, &[self.pose.origin.to_array(), self.pose.axes[0].to_array(), self.pose.axes[1].to_array(), self.pose.axes[2].to_array()]);
+        put(out, &[self.centre.extend(self.radius).to_array()]);
+        put(out, &self.chunks.iter().map(|(model, c)| [*model as u32, c.copies.start as u32, c.copies.end as u32]).collect::<Vec<_>>());
+        put(out, &self.chunks.iter().map(|(_, c)| c.centre.extend(c.radius).to_array()).collect::<Vec<_>>());
+        put(out, &self.all);
+    }
+
+    pub fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let [origin, x, y, z]: [[f64; 3]; 4] = take(bytes)?.try_into().ok()?;
+        let [[cx, cy, cz, radius]]: [[f32; 4]; 1] = take(bytes)?.try_into().ok()?;
+        let (ranges, spheres): (Vec<[u32; 3]>, Vec<[f32; 4]>) = (take(bytes)?, take(bytes)?);
+        let chunks = ranges.into_iter().zip(spheres).map(|([model, start, end], [x, y, z, radius])| {
+            (model as usize, Chunk { centre: Vec3::new(x, y, z), radius, copies: start as usize..end as usize })
+        }).collect();
+        let pose = Pose { origin: DVec3::from_array(origin), axes: [x, y, z].map(DVec3::from_array) };
+        Some(Self { pose, centre: Vec3::new(cx, cy, cz), radius, chunks, all: take(bytes)? })
     }
 }
 
@@ -155,7 +177,7 @@ mod tests {
         let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0 };
         let copies: Vec<_> = (0..100).map(|i| copy(i * 650, 60_000 - i * 590)).collect();
         let tile = Copies::new(id, 270., &[(Model::TreeBroadleaf, copies.clone())]).unwrap();
-        assert_eq!((tile.len(), tile.chunks.len()), (100, 3));
+        assert_eq!((tile.all.len(), tile.chunks.len()), (100, 3));
         let exact = id.place(0., 60_000. / 65536., 272.5);
         assert!(tile.all.iter().any(|c| (tile.pose.world(Vec3::from(c.foot).as_dvec3()) - exact).length() < 1e-3));
         assert_eq!((tile.all[0].turn & 0xffff, tile.all[0].turn >> 16, tile.all[0].width & 0xffff), (16386, 9000, 6500));

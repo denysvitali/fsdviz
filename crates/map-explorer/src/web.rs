@@ -1,12 +1,14 @@
 //! What src/explore/ calls. The page owns the buttons, this owns the canvas.
 use crate::camera::{Camera, Input, Mode};
+use crate::piece::Piece;
 use crate::place::Place;
 use crate::scene::Scene;
 use js_sys::{Array, Object, Reflect};
-use map_render::Quality;
-use map_runtime::{Budget, Http, State};
+use crate::CHANNEL;
+use map_render::{MapRenderer, Quality};
+use map_runtime::{Budget, Decoder, Http, Map, Select, State};
 use wasm_bindgen::prelude::*;
-use web_sys::HtmlCanvasElement;
+use web_sys::{HtmlCanvasElement, Worker};
 
 struct Gpu {
     device: wgpu::Device,
@@ -88,6 +90,14 @@ impl Gpu {
 extern "C" {
     #[wasm_bindgen(js_namespace = console)]
     fn warn(text: &str);
+    #[wasm_bindgen(js_namespace = performance, js_name = now)]
+    fn clock() -> f64;
+}
+
+/// Does a job in the worker that `Explorer.open` was given (decoder.ts).
+#[wasm_bindgen]
+pub fn decode(request: &[u8]) -> Vec<u8> {
+    map_runtime::answer::<Piece>(request)
 }
 
 fn object(entries: &[(&str, JsValue)]) -> JsValue {
@@ -105,6 +115,8 @@ pub struct Explorer {
     /// Averages of the time between moving frames, and spent in them.
     pace: f64,
     cpu: f64,
+    /// The longest one lately.
+    peak: f64,
     settled: bool,
     #[cfg(feature = "inspector")]
     inspector: inspector::Inspector,
@@ -112,17 +124,20 @@ pub struct Explorer {
 
 #[wasm_bindgen]
 impl Explorer {
-    /// `maps` is the store's URL. `link` a place as in the page's hash.
-    pub async fn open(canvas: HtmlCanvasElement, maps: String, link: String, low: bool) -> Result<Explorer, JsValue> {
+    /// `maps` is the store's URL. `link` a place as in the page's hash. The
+    /// worker answers each message with `decode`, and ends with this.
+    pub async fn open(canvas: HtmlCanvasElement, maps: String, link: String, low: bool, worker: Worker) -> Result<Explorer, JsValue> {
         console_error_panic_hook::set_once();
         let gpu = Gpu::open(&canvas).await?;
         let place = Place::parse(&link);
         let (at, drop) = place.unwrap_or((Place { lat: 0., lon: 0., height: 2e4, heading: 0., pitch: -4. }, false));
         let budget = Budget { gpu: if low { 160 } else { 320 } << 20, ..Default::default() };
-        let mut scene = Scene::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples, Box::new(Http::new(&maps)), budget, Camera::new(&at, drop));
+        let map = Map::new(Box::new(Http::new(&maps)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker));
+        let renderer = MapRenderer::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples);
+        let mut scene = Scene::new(&gpu.device, &gpu.queue, renderer, map, Camera::new(&at, drop));
         if low || gpu.software { scene.renderer.quality = Quality::LOW; }
         Ok(Self {
-            gpu, scene, input: Input::default(), last: None, pace: 16., cpu: 0., settled: place.is_none() || drop,
+            gpu, scene, input: Input::default(), last: None, pace: 16., cpu: 0., peak: 0., settled: place.is_none() || drop,
             #[cfg(feature = "inspector")]
             inspector: Default::default(),
         })
@@ -132,8 +147,9 @@ impl Explorer {
     /// other call. False: nothing moves or loads.
     pub fn frame(&mut self, now: f64) -> bool {
         let dt = self.last.map_or(0., |l| (now - l) / 1000.);
-        let begun = js_sys::Date::now();
-        let due = self.scene.update(now, dt, &self.input);
+        let begun = clock();
+        self.scene.update(now, dt, &self.input);
+        let due = self.scene.upload();
         if !self.settled && self.scene.grounded() {
             let above = self.scene.above();
             self.scene.camera.settle(above);
@@ -147,11 +163,12 @@ impl Explorer {
                 let view = frame.texture.create_view(&Default::default());
                 self.scene.draw(&view, [self.gpu.config.width, self.gpu.config.height]);
                 self.gpu.queue.present(frame);
-                self.cpu += (js_sys::Date::now() - begun - self.cpu) * 0.1;
+                self.cpu += (clock() - begun - self.cpu) * 0.1;
                 if self.last.is_some() && dt < 1. { self.pace += (dt * 1000. - self.pace) * 0.1; }
             }
             moving = true;
         }
+        self.peak = (self.peak * 0.995).max(clock() - begun);
         let busy = moving || !self.input.idle() || self.scene.loading();
         self.last = busy.then_some(now);
         busy
@@ -247,7 +264,7 @@ impl Explorer {
     }
 
     pub fn status(&self) -> JsValue {
-        let (c, m) = (&self.scene.camera, self.scene.map.stats());
+        let c = &self.scene.camera;
         object(&[
             ("mode", (c.mode as u32).into()),
             ("follow", c.follow.into()),
@@ -255,11 +272,11 @@ impl Explorer {
                 State::Loading => "loading",
                 State::Ready => "ready",
                 State::Incompatible => "incompatible",
+                State::Absent => "absent",
                 State::Unavailable => "unavailable",
             }.into()),
             ("loading", self.scene.loading().into()),
-            ("waiting", (m.waiting as u32).into()),
-            ("failed", (m.failed as f64).into()),
+            ("tiles", (self.scene.drawn().len() as u32).into()),
             // Nothing to stand on, though all has loaded.
             ("outside", (!self.scene.loading() && !self.scene.grounded()).into()),
             ("software", self.gpu.software.into()),
@@ -386,7 +403,7 @@ mod inspector {
             let sources = snapshot.iter().flat_map(|s| &s.sources)
                 .map(|s| object(&[("id", s.id.as_str().into()), ("version", s.version.as_str().into()), ("license", s.license.as_str().into())])).collect::<Array>();
             object(&[
-                ("backend", self.gpu.backend.into()), ("cpu", self.cpu.into()), ("pace", self.pace.into()),
+                ("backend", self.gpu.backend.into()), ("cpu", self.cpu.into()), ("peak", self.peak.into()), ("pace", self.pace.into()),
                 ("draws", r.draws.into()), ("triangles", (r.triangles as f64).into()), ("instances", r.instances.into()), ("tiles", r.tiles.into()),
                 ("gpuBytes", (r.gpu_bytes as f64).into()), ("fixedBytes", (self.scene.fixed_bytes() as f64).into()), ("cpuBytes", (m.cpu_bytes as f64).into()),
                 ("downloaded", (m.downloaded_bytes as f64).into()), ("requests", (m.requests as u32).into()), ("waiting", (m.waiting as u32).into()),

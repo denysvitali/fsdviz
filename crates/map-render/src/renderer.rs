@@ -11,6 +11,7 @@ use map_format::mesh::{self, Triangles};
 use map_format::proto::{Material, Run};
 use map_format::RENDER_EXTENT;
 use std::collections::HashMap;
+use std::ops::Range;
 use wgpu::*;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,6 +121,8 @@ struct Pass {
 const SLOT: u64 = 256;
 /// The way to the sun: a clear afternoon.
 const SUN: Vec3 = Vec3::new(-0.52, 0.66, 0.542);
+/// Bytes uploaded at once.
+const PART: usize = 256 << 10;
 /// Metres the viewer may go before the ground's textures get a new origin.
 const LEASH: f64 = 7_000.;
 
@@ -131,6 +134,8 @@ pub struct MapRenderer {
     pub quality: Quality,
     pipelines: Pipelines,
     tiles: HashMap<TileId, GpuTile>,
+    /// Being uploaded: vertices, indices and the bytes written.
+    coming: Option<(TileId, [Buffer; 2], usize)>,
     /// The view's, then one for each cascade.
     passes: [Pass; 1 + CASCADES],
     slots: Buffer,
@@ -269,7 +274,7 @@ impl MapRenderer {
             wireframe: false,
             #[cfg(feature = "inspector")]
             lines: (vec![], filled(device, queue, "lines", &[0; 32], BufferUsages::VERTEX)),
-            device: device.clone(), queue: queue.clone(), format, samples, quality, pipelines, tiles: HashMap::new(), passes, slots, slot_group,
+            device: device.clone(), queue: queue.clone(), format, samples, quality, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
             lists: Lists::default(), cascades: [None; CASCADES], stale: true, anchor: None, stats: Stats::default(),
         }
     }
@@ -289,33 +294,50 @@ impl MapRenderer {
         }
     }
 
-    /// Returns the bytes it takes on the GPU.
-    pub fn upload(&mut self, tile: &Packed) -> u64 {
-        let buffer = |label, bytes: &[u8], usage| filled(&self.device, &self.queue, label, bytes, usage);
+    /// Gives the GPU the next part of a tile, which takes well under a
+    /// millisecond. Go on with the same one until this returns the bytes it
+    /// takes there.
+    pub fn upload(&mut self, tile: &Packed) -> Option<u64> {
+        if self.coming.as_ref().is_none_or(|c| c.0 != tile.id) {
+            let buffer = |label, bytes: &Range<usize>, usage| self.device.create_buffer(&BufferDescriptor {
+                label: Some(label), size: (bytes.len() as u64).max(4), usage: usage | BufferUsages::COPY_DST, mapped_at_creation: false,
+            });
+            let buffers = [buffer("tile vertices", &tile.vertices, BufferUsages::VERTEX), buffer("tile indices", &tile.indices, BufferUsages::INDEX)];
+            self.coming = Some((tile.id, buffers, 0));
+        }
+        let (_, buffers, done) = self.coming.as_mut()?;
+        let part = *done..(*done + PART).min(tile.vertices.len() + tile.indices.len());
+        *done = part.end;
+        let middle = tile.vertices.len();
+        for (buffer, from, column) in [(&buffers[0], 0, &tile.vertices), (&buffers[1], middle, &tile.indices)] {
+            let (a, b) = (part.start.max(from), part.end.min(from + column.len()));
+            if a < b { self.queue.write_buffer(buffer, (a - from) as u64, &tile.blob[column.start + a - from..column.start + b - from]); }
+        }
+        if part.end < middle + tile.indices.len() { return None; }
+        let (_, [vertices, indices], _) = self.coming.take()?;
         #[cfg(feature = "inspector")]
         let edges = {
-            let mut edges: Vec<[u32; 2]> = tile.indices.chunks_exact(3).flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| [a.min(b), a.max(b)]).collect();
+            let mut edges: Vec<[u32; 2]> = bytemuck::pod_collect_to_vec::<u8, u32>(&tile.blob[tile.indices.clone()]).chunks_exact(3).flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| [a.min(b), a.max(b)]).collect();
             edges.sort_unstable();
             edges.dedup();
-            (buffer("tile edges", bytemuck::cast_slice(&edges), BufferUsages::INDEX), edges.len() as u32 * 2)
+            (filled(&self.device, &self.queue, "tile edges", bytemuck::cast_slice(&edges), BufferUsages::INDEX), edges.len() as u32 * 2)
         };
-        let copies = Copies::new(tile.id, tile.base, &tile.copies);
-        let bytes = (tile.vertices.len() * size_of::<crate::pack::Vertex>() + tile.indices.len() * 4 + copies.as_ref().map_or(0, Copies::len) * size_of::<Instance>()) as u64;
+        let bytes = tile.bytes();
         let old = self.tiles.insert(tile.id, GpuTile {
-            vertices: buffer("tile vertices", bytemuck::cast_slice(&tile.vertices), BufferUsages::VERTEX),
-            indices: buffer("tile indices", bytemuck::cast_slice(&tile.indices), BufferUsages::INDEX),
-            ground: tile.ground, end: tile.indices.len() as u32, base: tile.base,
+            vertices, indices, ground: tile.ground, end: tile.indices.len() as u32 / 4, base: tile.base,
             hull: GpuTile::hull(tile.id, tile.base, if tile.vertices.is_empty() { [[0; 3]; 2] } else { tile.bounds }),
-            copies, bytes,
+            copies: tile.copies.clone(), bytes,
             #[cfg(feature = "inspector")]
             edges,
         });
         self.stats.gpu_bytes = self.stats.gpu_bytes + bytes - old.map_or(0, |t| t.bytes);
         self.stale = true;
-        bytes
+        Some(bytes)
     }
 
+    /// Also one that is only half there.
     pub fn free(&mut self, id: TileId) {
+        self.coming.take_if(|c| c.0 == id);
         if let Some(tile) = self.tiles.remove(&id) {
             self.stats.gpu_bytes -= tile.bytes;
             self.stale = true;
@@ -349,7 +371,8 @@ impl MapRenderer {
         let meshes = [Material::Asphalt, Material::Facade].map(|m| (m, triangle(m as i32)));
         let copy = |i: i32| mesh::Copy { at: [i * 900, 9000, 0], yaw: 0, height: 0, width: 0 };
         let copies: Vec<_> = MODELS.iter().map(|m| (*m, (0..9).map(copy).collect())).collect();
-        self.upload(&Packed::new(id, 0, &meshes, &copies));
+        let tile = Packed::new(id, 0, &meshes, &copies);
+        while self.upload(&tile).is_none() {}
         let (lat, lon) = id.at(0.07, 0.17);
         let view = View { pose: Pose::new(lat, lon, 4.), heading: 0., pitch: -0.2, fov: 1.2, size: [16, 16], above: 4. };
         let target = self.target(view.size);
@@ -526,7 +549,7 @@ impl MapRenderer {
         self.stats = stats;
     }
 
-    fn batches(&self, pass: &mut RenderPass, batches: &[(Part, std::ops::Range<u32>)], stats: &mut Stats, pipelines: [&RenderPipeline; 2]) {
+    fn batches(&self, pass: &mut RenderPass, batches: &[(Part, Range<u32>)], stats: &mut Stats, pipelines: [&RenderPipeline; 2]) {
         if batches.is_empty() { return; }
         pass.set_vertex_buffer(0, self.models.0.slice(..));
         pass.set_vertex_buffer(1, self.copies.slice(..));
@@ -600,7 +623,7 @@ impl MapRenderer {
 }
 
 impl Stats {
-    fn draw(&mut self, pass: &mut RenderPass, indices: std::ops::Range<u32>, copies: std::ops::Range<u32>) {
+    fn draw(&mut self, pass: &mut RenderPass, indices: Range<u32>, copies: Range<u32>) {
         self.draws += 1;
         self.triangles += indices.len() as u64 / 3 * copies.len() as u64;
         pass.draw_indexed(indices, 0, copies);

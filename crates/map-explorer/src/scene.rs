@@ -4,42 +4,41 @@ use crate::ground::Ground;
 use crate::roads::{aim, Aim};
 use map_format::proto::SemanticTile;
 use map_format::{geo, TileId, UNIT};
-use map_render::{MapRenderer, Packed, Target};
-use map_runtime::{Budget, Map, MapSource, Select, Tile};
+use crate::piece::Piece;
+use map_render::{MapRenderer, Target};
+use map_runtime::{clock, Map, State};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub struct Scene {
-    pub map: Map,
+    pub map: Map<Piece>,
     pub renderer: MapRenderer,
     pub ground: Ground,
     pub camera: Camera,
     device: wgpu::Device,
     queue: wgpu::Queue,
     target: Option<Target>,
-    waiting: VecDeque<Arc<Tile>>,
+    waiting: VecDeque<Arc<Piece>>,
     draw: Vec<TileId>,
     /// Something changed since the last picture.
     dirty: bool,
 }
 
-/// What finishing one tile may add to a frame: no more start after it.
-const UPLOAD_BYTES: u64 = 3 << 20;
+/// No other part starts in this frame after so long.
+const UPLOAD_MS: f64 = 1.5;
 
 impl Scene {
-    /// The texture is what [`Self::draw`] will be given.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, samples: u32, source: Box<dyn MapSource>, budget: Budget, camera: Camera) -> Self {
-        let mut renderer = MapRenderer::new(device, queue, format, samples);
+    /// The renderer's device and queue.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, mut renderer: MapRenderer, map: Map<Piece>, camera: Camera) -> Self {
         renderer.warm();
         Self {
-            map: Map::new(source, Select::Channel("rolling".into()), budget), renderer, ground: Ground::default(), camera,
+            map, renderer, ground: Ground::default(), camera,
             device: device.clone(), queue: queue.clone(), target: None, waiting: VecDeque::new(), draw: vec![], dirty: true,
         }
     }
 
-    /// Moves, loads and uploads. `now` in milliseconds. Returns whether a new
-    /// picture is due.
-    pub fn update(&mut self, now: f64, dt: f64, input: &Input) -> bool {
+    /// Moves and loads. `now` in milliseconds. [`Self::upload`] comes next.
+    pub fn update(&mut self, now: f64, dt: f64, input: &Input) {
         let aim = self.road(input);
         if self.camera.update(dt, input, &self.ground, aim) { self.dirty = true; }
         let above = self.above();
@@ -50,7 +49,7 @@ impl Scene {
         // No planes: what is behind the viewer can throw a shadow into view.
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {
-            self.waiting.retain(|t| t.id != *id);
+            self.waiting.retain(|t| t.packed.id() != *id);
             self.renderer.free(*id);
             self.ground.remove(*id);
         }
@@ -59,13 +58,21 @@ impl Scene {
             self.draw.clone_from(&selection.draw);
             self.dirty = true;
         }
-        let mut bytes = 0;
-        while bytes < UPLOAD_BYTES {
-            let Some(tile) = self.waiting.pop_front() else { break };
-            self.ground.add(&tile);
-            let size = self.renderer.upload(&Packed::new(tile.id, tile.base_cm, &tile.meshes, &tile.instances));
-            self.map.uploaded(tile.id, size);
-            bytes += size.max(1);
+    }
+
+    /// Gives tiles to the GPU. Returns whether a new picture is due.
+    pub fn upload(&mut self) -> bool {
+        let start = clock();
+        while let Some(tile) = self.waiting.front() {
+            if let Some(size) = self.renderer.upload(&tile.packed) {
+                let id = tile.packed.id();
+                self.ground.add(id, tile.ground.clone());
+                self.map.uploaded(id, size);
+                self.waiting.pop_front();
+            }
+            // Else the parts would all go with the next picture.
+            self.queue.submit([]);
+            if clock() - start >= UPLOAD_MS { break; }
         }
         self.dirty
     }
@@ -82,7 +89,7 @@ impl Scene {
 
     pub fn loading(&self) -> bool {
         let s = self.map.stats();
-        self.map.snapshot().is_none() || s.waiting + s.indexing + s.requests > 0 || !self.waiting.is_empty()
+        self.map.state() == State::Loading || s.waiting + s.indexing + s.requests > 0 || !self.waiting.is_empty()
     }
 
     pub fn semantic(&mut self) -> Vec<Arc<SemanticTile>> {

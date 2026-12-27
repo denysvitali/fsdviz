@@ -1,17 +1,20 @@
 //! Heights of the drawn surfaces, to stand on.
 use map_format::proto::Material;
 use map_format::{geo, TileId, LEVELS, RENDER_EXTENT};
+use map_render::wire::{put, take};
 use map_runtime::Tile;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Two heights at each node of a grid: a bridge and the road under it, or the
-/// hill above a tunnel and its floor.
-struct Raster {
+/// hill above a tunnel and its floor. Cheap to clone.
+#[derive(Clone)]
+pub struct Raster {
     /// Nodes along an edge.
     nodes: usize,
     base: f64,
     /// Lowest and highest, metres above `base`. NaN where nothing was drawn.
-    layers: Vec<[f32; 2]>,
+    layers: Arc<[[f32; 2]]>,
 }
 
 /// A step down of this much is another storey.
@@ -23,7 +26,7 @@ fn solid(material: Material) -> bool {
 }
 
 impl Raster {
-    fn new(tile: &Tile) -> Self {
+    pub fn new(tile: &Tile) -> Self {
         let nodes = if tile.id.z >= 16 { 193 } else { 129 };
         let mut layers = vec![[f32::NAN; 2]; nodes * nodes];
         let scale = (nodes - 1) as f64 / RENDER_EXTENT;
@@ -52,7 +55,23 @@ impl Raster {
                 }
             }
         }
-        Self { nodes, base: f64::from(tile.base_cm) * 0.01, layers }
+        Self { nodes, base: f64::from(tile.base_cm) * 0.01, layers: layers.into() }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        size_of_val(&self.layers[..]) as u64
+    }
+
+    /// For [`Self::read`], in another memory of the same program.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        put(out, &[self.nodes as f64, self.base]);
+        put(out, &self.layers);
+    }
+
+    pub fn read(bytes: &mut &[u8]) -> Option<Self> {
+        let [nodes, base]: [f64; 2] = take(bytes)?.try_into().ok()?;
+        let layers: Arc<[_]> = take(bytes)?.into();
+        (layers.len() == (nodes * nodes) as usize).then_some(Self { nodes: nodes as usize, base, layers })
     }
 
     /// The highest surface not above `under`, else the lowest.
@@ -81,8 +100,8 @@ pub struct Ground {
 }
 
 impl Ground {
-    pub fn add(&mut self, tile: &Tile) {
-        self.tiles.insert(tile.id, Raster::new(tile));
+    pub fn add(&mut self, id: TileId, raster: Raster) {
+        self.tiles.insert(id, raster);
     }
 
     pub fn remove(&mut self, id: TileId) {
@@ -154,7 +173,7 @@ pub(crate) mod tests {
             (Material::Facade, quad([90_000; 4], [0, 65536])),
         ];
         let mut ground = Ground::default();
-        ground.add(&Tile { id: TILE, base_cm: 27_000, meshes, instances: vec![] });
+        ground.add(TILE, Raster::new(&Tile { id: TILE, base_cm: 27_000, meshes, instances: vec![] }));
         ground
     }
 
@@ -168,6 +187,25 @@ pub(crate) mod tests {
         assert!((g.below(lat, lon, 273.).unwrap() - 271.).abs() < 1e-3);
         let (lat, lon) = TILE.at(1.1, 0.4);
         assert_eq!(g.top(lat, lon), None);
+    }
+
+    #[test]
+    fn a_tile_survives_the_way_from_the_worker() {
+        use crate::piece::Piece;
+        use map_format::mesh::Copy;
+        use map_format::proto::Model;
+        use map_runtime::{Build, Wire};
+        let copies = vec![Copy { at: [500, 900, 0], yaw: 0, height: 0, width: 0 }; 60];
+        for instances in [vec![], vec![(Model::Lamp, copies)]] {
+            let meshes = vec![(Material::Grass, quad([0, 10_000, 10_000, 0], [0, 65536]))];
+            let piece = Piece::build(Tile { id: TILE, base_cm: 27_000, meshes, instances });
+            let mut bytes = vec![];
+            piece.write(&mut bytes);
+            let mut again = vec![];
+            Piece::read(bytes.clone()).unwrap().write(&mut again);
+            assert!(again == bytes);
+            assert!(Piece::read(bytes[..bytes.len() - 1].to_vec()).is_none() && Piece::read(vec![]).is_none());
+        }
     }
 
     #[test]

@@ -52,7 +52,7 @@ export function panel(root: HTMLElement, current: () => unknown, wake: () => voi
       const s = explorer()?.stats();
       if (!s) return;
       stats.textContent = [
-        `${s.backend} · CPU ${s.cpu.toFixed(1)} ms · frame ${s.pace.toFixed(0)} ms`,
+        `${s.backend} · CPU ${s.cpu.toFixed(1)} ms, at most ${s.peak.toFixed(1)} · frame ${s.pace.toFixed(0)} ms`,
         `${s.draws} draws · ${(s.triangles / 1000).toFixed(0)}k triangles · ${s.instances} copies`,
         `${s.tiles} tiles drawn, ${s.known} known, ${s.waiting} to come`,
         `GPU ${mega(s.gpuBytes)} + ${mega(s.fixedBytes)} MB · CPU ${mega(s.cpuBytes)} MB`,

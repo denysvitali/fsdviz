@@ -1,6 +1,5 @@
 use crate::eye::{corners, Corners};
 use crate::load::Load;
-use crate::Tile;
 use map_format::proto::{Object, TileEntry};
 use map_format::{TileId, LEVELS, SHARD};
 use std::cell::OnceCell;
@@ -8,21 +7,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Default)]
-pub enum Phase {
+pub enum Phase<T> {
     /// Also while its request runs.
     #[default]
     Unloaded,
     Fetched(Vec<u8>),
     Decoding,
-    Ready(Arc<Tile>),
+    Ready(Arc<T>),
     /// With the renderer. Memory held.
     Uploading(u64),
     Uploaded,
 }
 
 /// A tile known from an index.
-#[derive(Default)]
-pub struct Node {
+pub struct Node<T> {
     /// None for one that only has finer ones below.
     pub object: Option<Object>,
     /// Which of the next level's tiles exist, row by row.
@@ -31,7 +29,7 @@ pub struct Node {
     pub range: [f32; 2],
     corners: OnceCell<Box<Corners>>,
     pub load: Load,
-    pub phase: Phase,
+    pub phase: Phase<T>,
     /// Bytes on the GPU once known.
     pub gpu: Option<u64>,
     /// The last frames it was planned and drawn in.
@@ -40,7 +38,13 @@ pub struct Node {
     pub refined: bool,
 }
 
-impl Node {
+impl<T> Node<T> {
+    fn new(range: [f32; 2]) -> Self {
+        Self {
+            object: None, kids: 0, range, corners: OnceCell::new(), load: Load::default(), phase: Phase::Unloaded, gpu: None, wanted: 0, used: 0, refined: false,
+        }
+    }
+
     /// Nothing to draw at this level, ever.
     pub fn dead(&self) -> bool {
         self.object.is_none() || self.load.dead
@@ -84,7 +88,7 @@ pub fn kids(id: TileId, mask: u16) -> impl Iterator<Item = TileId> + Clone {
 }
 
 /// Adds a shard's tiles that are where they claim to be.
-pub fn insert(nodes: &mut HashMap<TileId, Node>, shard: TileId, entries: Vec<TileEntry>, fits: impl Fn(&Object) -> bool) {
+pub fn insert<T>(nodes: &mut HashMap<TileId, Node<T>>, shard: TileId, entries: Vec<TileEntry>, fits: impl Fn(&Object) -> bool) {
     let mut all: Vec<_> = entries.into_iter().filter_map(|e| {
         let id = TileId::new(u8::try_from(e.z).ok()?, e.x, e.y)?;
         let object = e.render.filter(|o| o.valid() && fits(o))?;
@@ -95,13 +99,13 @@ pub fn insert(nodes: &mut HashMap<TileId, Node>, shard: TileId, entries: Vec<Til
     all.dedup_by_key(|t| t.0);
     // Fine to coarse, so parents that aren't listed gather their children's heights.
     for (mut id, object, range) in all.into_iter().rev() {
-        let node = nodes.entry(id).or_insert_with(|| Node { range, ..Default::default() });
+        let node = nodes.entry(id).or_insert_with(|| Node::new(range));
         node.range = join(node.range, range);
         node.object = Some(object);
         while let Some(up) = parent(id) {
             let d = id.z - up.z;
             let bit = 1 << ((id.y & ((1 << d) - 1)) << d | id.x & ((1 << d) - 1));
-            let node = nodes.entry(up).or_insert_with(|| Node { range, ..Default::default() });
+            let node = nodes.entry(up).or_insert_with(|| Node::new(range));
             node.range = join(node.range, range);
             node.kids |= bit;
             id = up;

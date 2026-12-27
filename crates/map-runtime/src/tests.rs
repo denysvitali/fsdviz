@@ -1,9 +1,12 @@
+use crate::decode::{Done, Job};
 use crate::fixture::{publish, store};
+use crate::map::What;
+use crate::remote::{read, request};
 use crate::*;
 use glam::{DVec3, DVec4};
 use map_format::geo::{axes, ecef};
 use map_format::mesh::{Triangles, Vertex};
-use map_format::proto::{Channel, Material, RenderTile, Run, SemanticTile, Snapshot, TileIndex};
+use map_format::proto::{Channel, Material, Object, RenderTile, Run, SemanticTile, Snapshot, TileEntry, TileIndex};
 use map_format::{Message, TileId, FORMAT, LEVELS};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -97,6 +100,20 @@ impl MapSource for Fake {
     }
 }
 
+impl Wire for Tile {
+    fn write(&self, out: &mut Vec<u8>) {
+        let encode = |m: &(Material, Triangles)| m.1.encode(m.0);
+        let instances = self.instances.iter().map(|(m, c)| map_format::proto::Instances::new(*m, c)).collect();
+        let tile = RenderTile { z: self.id.z.into(), x: self.id.x, y: self.id.y, base_cm: self.base_cm, meshes: self.meshes.iter().map(encode).collect(), instances };
+        out.extend(tile.encode_to_vec());
+    }
+
+    fn read(bytes: Vec<u8>) -> Option<Self> {
+        let tile = RenderTile::decode(&bytes[..]).ok()?;
+        Tile::new(TileId::new(tile.z as u8, tile.x, tile.y)?, &tile).ok()
+    }
+}
+
 /// A map, and a renderer that checks all it is told.
 struct Drive {
     map: Map,
@@ -123,14 +140,14 @@ fn looking((lat, lon): (f64, f64), height: f64, heading: f64) -> View {
 }
 
 fn budget() -> Budget {
-    Budget { threads: 0, decode_ms: 1e9, ..Budget::default() }
+    Budget::default()
 }
 
 impl Drive {
     fn new(files: &Memory, budget: Budget, place: (f64, f64)) -> Self {
         let script = Rc::new(RefCell::new(Script { latency: 50., ..Default::default() }));
         let source = Fake { files: files.clone(), script: script.clone(), running: vec![] };
-        let map = Map::new(Box::new(source), Select::Channel("stable".into()), budget);
+        let map = Map::new(Box::new(source), Select::Channel("stable".into()), budget, Decoder::inline(1e9));
         Self { map, script, budget, held: HashMap::new(), uploads: vec![], draw: vec![], view: looking(at(place), 450., 0.), speed: 8 }
     }
 
@@ -389,12 +406,15 @@ fn only_a_readable_snapshot_is_pinned() {
     // Falls back to the one before.
     files.files.insert("channels/stable.pb".into(), channel("00000000000000000000", &good));
     assert_eq!(state(&files), State::Ready);
-    for broken in [channel("../../../../etc/pwd1", "x"), vec![], vec![255; 40], channel("00000000000000000000", "")] {
-        files.files.insert("channels/stable.pb".into(), broken);
-        assert_eq!(state(&files), State::Unavailable);
+    files.files.insert("channels/stable.pb".into(), channel("00000000000000000000", ""));
+    assert_eq!(state(&files), State::Unavailable);
+    // As from a server that sends its front page for what it doesn't have.
+    for other in [channel("../../../../etc/pwd1", "x"), vec![], vec![255; 40], b"<!doctype html>".to_vec()] {
+        files.files.insert("channels/stable.pb".into(), other);
+        assert_eq!(state(&files), State::Absent);
     }
     files.files.remove("channels/stable.pb");
-    assert_eq!(state(&files), State::Unavailable);
+    assert_eq!(state(&files), State::Absent);
     publish(&mut files, &Snapshot { format: FORMAT + 1, ..Default::default() });
     assert_eq!(state(&files), State::Incompatible);
     // Later releases don't change a running session.
@@ -474,6 +494,22 @@ fn hostile_indices_and_views_do_no_harm() {
 }
 
 #[test]
+fn a_worker_answers_like_this_thread() {
+    let id = TileId::containing(at(ZURICH).0, at(ZURICH).1, 16);
+    let (object, bytes) = map_format::object::seal(&tile(id, 300));
+    let ask = |what, object: &Object, bytes: &[u8]| read::<Tile>(what, answer::<Tile>(&request(&Job { what, object: object.clone(), bytes: bytes.to_vec() })));
+    let expected = Tile::new(id, &tile(id, 300)).unwrap();
+    assert!(matches!(ask(What::Render(id), &object, &bytes), Ok(Done::Render(t)) if t == expected));
+    let mut bad = bytes.clone();
+    bad[9] ^= 1;
+    assert!(ask(What::Render(id), &object, &bad).is_err());
+    let index = TileIndex { tiles: vec![TileEntry { z: 16, x: id.x, y: id.y, ..Default::default() }] };
+    let (object, bytes) = map_format::object::seal(&index);
+    assert!(matches!(ask(What::Index(id), &object, &bytes), Ok(Done::Index(tiles)) if tiles == index.tiles));
+    assert!(read::<Tile>(What::Render(id), vec![]).is_err() && answer::<Tile>(&[1, 2]).is_empty());
+}
+
+#[test]
 fn threads_and_folders_work_together() {
     let root = std::env::temp_dir().join(format!("map-store-{}", std::process::id()));
     for (path, bytes) in world(&[ZURICH], 0).files {
@@ -481,7 +517,7 @@ fn threads_and_folders_work_together() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(file, bytes).unwrap();
     }
-    let mut map = Map::new(Box::new(Folder::new(&root)), Select::Channel("rolling".into()), Budget::default());
+    let mut map = Map::<Tile>::new(Box::new(Folder::new(&root)), Select::Channel("rolling".into()), Budget::default(), Decoder::threads(2));
     let view = looking(at(ZURICH), 450., 0.);
     let start = std::time::Instant::now();
     loop {
@@ -529,7 +565,7 @@ fn benchmark() {
 
     let Ok(root) = std::env::var("FSDVIZ_MAPS") else { return };
     let place = std::env::var("MAP_AT").ok().and_then(|p| { let (a, b) = p.split_once(',')?; Some((a.parse().ok()?, b.parse().ok()?)) }).unwrap_or(ZURICH);
-    let mut map = Map::new(Box::new(Folder::new(root)), Select::Channel("rolling".into()), Budget::default());
+    let mut map = Map::<Tile>::new(Box::new(Folder::new(root)), Select::Channel("rolling".into()), Budget::default(), Decoder::threads(2));
     let view = looking(at(place), 450., 0.);
     let (start, mut first, mut slowest) = (Instant::now(), None, 0f64);
     let mut bytes = 0;

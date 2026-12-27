@@ -1,4 +1,4 @@
-use crate::decode::{Decoder, Done, Job};
+use crate::decode::{Build, Decoder, Done, Job};
 use crate::eye::Eye;
 use crate::load::Load;
 use crate::node::{insert, kids, parent, Node, Phase};
@@ -36,15 +36,11 @@ pub struct Budget {
     /// A tile that might need more than half of it is never loaded.
     pub cpu: u64,
     pub requests: usize,
-    /// Decoding threads. 0, and always in the browser, decodes in `update`.
-    pub threads: usize,
-    /// When decoding in `update`: start no other tile after this long.
-    pub decode_ms: f64,
 }
 
 impl Default for Budget {
     fn default() -> Self {
-        Self { gpu: 256 << 20, cpu: 128 << 20, requests: 8, threads: 2, decode_ms: 4. }
+        Self { gpu: 256 << 20, cpu: 128 << 20, requests: 8 }
     }
 }
 
@@ -70,14 +66,20 @@ impl View {
 }
 
 /// What to do this frame, in this order.
-#[derive(Clone, Debug, Default)]
-pub struct Selection {
+#[derive(Clone, Debug)]
+pub struct Selection<T = Tile> {
     /// Free these. May name one that is still to be uploaded: skip it then.
     pub evicted: Vec<TileId>,
     /// Upload these. Each comes once.
-    pub ready: Vec<Arc<Tile>>,
+    pub ready: Vec<Arc<T>>,
     /// Draw these, nearest first. They were all uploaded and don't overlap.
     pub draw: Vec<TileId>,
+}
+
+impl<T> Default for Selection<T> {
+    fn default() -> Self {
+        Self { evicted: vec![], ready: vec![], draw: vec![] }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,8 @@ pub enum State {
     Ready,
     /// The store needs a newer viewer.
     Incompatible,
+    /// The store answers but has no map, still asking.
+    Absent,
     /// No map yet, still trying.
     Unavailable,
 }
@@ -146,7 +150,7 @@ struct Running {
     size: u64,
 }
 
-pub struct Map {
+pub struct Map<T = Tile> {
     source: Box<dyn MapSource>,
     select: Select,
     budget: Budget,
@@ -158,13 +162,13 @@ pub struct Map {
     requests: u64,
     running: HashMap<RequestId, Running>,
     failures: u32,
-    decoder: Decoder,
+    decoder: Decoder<T>,
     /// What is being decoded, with the memory set aside for it.
     decoding: HashMap<What, u64>,
     shards: HashMap<TileId, Shard>,
     /// Of this view, nearest first.
     near: Vec<TileId>,
-    nodes: HashMap<TileId, Node>,
+    nodes: HashMap<TileId, Node<T>>,
     /// Nodes that hold or await something.
     live: BTreeSet<TileId>,
     /// Wanted, not uploaded yet, most urgent first.
@@ -175,12 +179,12 @@ pub struct Map {
     frame: u64,
     /// GPU bytes seen for how many raw ones and decoded ones.
     learnt: [f64; 3],
-    selection: Selection,
+    selection: Selection<T>,
     stats: Stats,
 }
 
-impl Map {
-    pub fn new(source: Box<dyn MapSource>, select: Select, budget: Budget) -> Self {
+impl<T: Build> Map<T> {
+    pub fn new(source: Box<dyn MapSource>, select: Select, budget: Budget, decoder: Decoder<T>) -> Self {
         Self {
             source, select, budget,
             state: State::Loading,
@@ -190,7 +194,7 @@ impl Map {
             requests: 0,
             running: HashMap::new(),
             failures: 0,
-            decoder: Decoder::new(budget.threads, budget.decode_ms),
+            decoder,
             decoding: HashMap::new(),
             shards: HashMap::new(),
             near: vec![],
@@ -208,7 +212,7 @@ impl Map {
     }
 
     /// Call once per frame. `now` in milliseconds, on any clock.
-    pub fn update(&mut self, view: &View, now: f64) -> &Selection {
+    pub fn update(&mut self, view: &View, now: f64) -> &Selection<T> {
         self.frame += 1;
         self.selection.ready.clear();
         self.selection.evicted.clear();
@@ -339,6 +343,8 @@ impl Map {
             }
             if self.candidates.is_empty() {
                 self.unavailable(now);
+                // Some servers send a page for whatever they don't have.
+                self.state = State::Absent;
             }
             return;
         }
@@ -431,7 +437,7 @@ impl Map {
                     if self.snapshot.is_none() {
                         // Keep trying, however long it takes.
                         self.link.dead = false;
-                        self.state = State::Unavailable;
+                        self.state = if missing { State::Absent } else { State::Unavailable };
                     }
                 }
             }
@@ -620,7 +626,7 @@ impl Map {
         self.nodes.get(&id).is_some_and(|n| n.uploaded() || self.kids_cover(id, n))
     }
 
-    fn kids_cover(&self, id: TileId, node: &Node) -> bool {
+    fn kids_cover(&self, id: TileId, node: &Node<T>) -> bool {
         node.kids != 0 && kids(id, node.kids).all(|k| self.covered(k))
     }
 
@@ -763,7 +769,7 @@ impl Map {
         }
     }
 
-    fn decoded(&mut self, what: What, outcome: Result<Done, Error>) {
+    fn decoded(&mut self, what: What, outcome: Result<Done<T>, Error>) {
         self.stats.decoded += 1;
         match (what, outcome) {
             (_, Err(_)) => {
