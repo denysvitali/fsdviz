@@ -1,4 +1,28 @@
+import { parentKey } from "./surfaces";
 import border from "../../assets/landscape/swiss-border.bin?url";
+
+import { PMTiles } from "pmtiles";
+
+// Only the catalog is fetched up front. Fetch directories and image bytes
+// with Range as the camera enters a published cell. Bound the directory
+// cache across regions and fall through if the host cannot serve ranges.
+const catalog = fetch("./ortho/index.json", { cache: "no-cache" })
+  .then((r) => r.json() as Promise<Record<string, string>>)
+  .catch(() => undefined);
+const archives = new Map<string, PMTiles>();
+async function compiled(z: number, x: number, y: number, signal: AbortSignal) {
+  const key = parentKey(z, x, y);
+  if (!key) return;
+  const name = (await catalog)?.[key];
+  if (!name || !/^[a-f0-9]{16}$/.test(name)) return;
+  let archive = archives.get(name);
+  if (!archive) {
+    archive = new PMTiles(new URL("./ortho/" + name + ".pmtiles", document.baseURI).href);
+    archives.set(name, archive);
+    if (archives.size > 4) archives.delete(archives.keys().next().value!);
+  }
+  return (await archive.getZxy(z, x, y, signal))?.data;
+}
 
 const boundary = fetch(border)
   .then(async (response) => new DataView(await response.arrayBuffer()))
@@ -26,6 +50,9 @@ export function swissImage(z: number, x: number, y: number) {
 }
 
 export async function aerial(z: number, x: number, y: number, signal: AbortSignal) {
+  const packet = await compiled(z, x, y, signal).catch(() => undefined);
+  if (packet) return packet;
+  signal.throwIfAborted();
   const get = (url: string) => fetch(url, { signal, credentials: "omit", referrerPolicy: "no-referrer" });
   const n = 2 ** z;
   const lng = (u: number) => (u / n) * 360 - 180;

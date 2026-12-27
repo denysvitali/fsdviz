@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { unpack } from "./buildings";
 import { advance, coordinates } from "./camera";
-import { tileLookup } from "./surfaces";
+import { parentKey, tileLookup } from "./surfaces";
 import { toTile } from "./riva";
 
 it("accepts a latitude-first pair within the map extent", () => {
@@ -47,4 +47,14 @@ it("decodes a mesh crossing a tile boundary with a shared floor height", () => {
   expect(() => unpack(bytes.slice(0, 25))).toThrow();
   data.setUint32(0, 1, true);
   expect(() => unpack(bytes)).toThrow();
+});
+
+it("selects the local photo archive across zoom levels and tile edges", () => {
+  for (let z = 16; z <= 19; z++) {
+    const n = 2 ** (z - 16);
+    expect(parentKey(z, 42 * n - 1, 15 * n)).toBe("41-15");
+    expect(parentKey(z, 42 * n, 15 * n - 1)).toBe("42-14");
+  }
+  expect(parentKey(15, 1, 1)).toBeUndefined();
+  expect(parentKey(20, 1, 1)).toBeUndefined();
 });

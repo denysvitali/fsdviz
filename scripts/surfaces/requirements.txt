@@ -7,3 +7,5 @@ laspy==2.7.0
 numpy==2.4.6
 pillow==13.0.0
 scipy==1.17.1
+rasterio==1.4.4
+pmtiles==3.8.2

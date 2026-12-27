@@ -44,6 +44,24 @@ python scripts/surfaces/buildings.py /tmp/sheets/*.zip \
 
 The building index maps zoom 16 XYZ tile coordinates to content hashes. Each gzip file contains little-endian records with a uint32 vertex count, a float32 floor elevation in metres and that many triangle vertices. Each vertex has signed int16 x and y in 8192 units per tile and a uint16 elevation in 5 cm steps. Buildings belong to the tile of their first vertex. The viewer keeps a 3 × 3 neighbourhood and drops GPU buffers and cancels pending requests on eviction.
 
+### Lugano aerial detail
+
+The waterfront pilot uses 2024 [SWISSIMAGE DOP10](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10) © swisstopo. Download the 10 cm LV95 GeoTIFFs as `2716-1095.tif` and `2717-1095.tif`. After building the street and building data, run the following in the Python environment below, using fresh output directories.
+
+```sh
+python scripts/surfaces/ortho.py /tmp/dop/*.tif --out public/ortho \
+  --tiles 34397-23314 34397-23315
+python scripts/surfaces/detail.py /tmp/dop/*.tif --out public/detail \
+  --tiles 34397-23314 34397-23315 34396-23314 34396-23315 34398-23314
+python scripts/surfaces/foliage.py --las /tmp/laser/*.las --photos /tmp/dop/*.tif \
+  --survey public/surfaces/*/8599-5828.pbf --out public/foliage
+```
+
+- The ground pyramid has 170 WebP tiles of 512 pixels at zooms 16–19. Each zoom 16 key points to a PMTiles archive. Serve archives uncompressed with HTTP byte ranges. The explorer uses provider imagery for missing tiles. The four most recently opened archives retain their directories in memory.
+- For each building solid, the compiler matches the roof silhouette to image gradients within six metres. The building file hash selects a 1024 px preview, a 4096 px atlas and a shadow height field computed from nearby roofs for a fixed sun angle. Only the camera's central tile gets a full atlas. Registration is approximate. Aerial imagery can show displaced trees, vehicles and roof edges on the ground.
+- Foliage files use the street pilot's accepted trunk sites and nearby vegetation returns from swissSURFACE3D © swisstopo. Each gzip payload contains a little-endian u32 trunk count, four floats per trunk (tile x, y, reserved ground height, tree height) followed by 12-byte clusters. These store four signed 16-bit values (tile x, y, altitude and height in 5 cm units) and four bytes (RGB and radius in 1/80 m). Tile coordinates use extent 8192. The renderer keeps a 3×3 tile neighbourhood.
+- Keep build batches small. Each command replaces its output index. For additional regions, merge disjoint staged indices and publish the hash-named files before the indices. Revalidate indices and cache the hash-named files immutably. The ground compiler accepts georeferenced RGB rasters. Building conversion, local coordinates, tree screening and survey inputs are currently Swiss-specific. New countries need compatible source adapters, redistribution rights, attribution and local registration checks.
+
 ## Coverage and credits
 
 - Lugano, 25 tiles. [Misurazione ufficiale, Cantone Ticino](https://www4.ti.ch/dfe/de/ucr/prodotti-servizi/reperibilita-dati-mu), via [geodienste.ch](https://geodienste.ch/), MOpublic LCSF, © Cantone Ticino. The importer keeps only TI records. Roads and paths share one class. A hard surface may be a courtyard, parking space or paved apron.

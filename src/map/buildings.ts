@@ -1,4 +1,5 @@
 import { MercatorCoordinate, type CustomLayerInterface, type Map as MapView } from "maplibre-gl";
+import palace from "../../assets/landscape/palazzo.webp?url";
 import facade from "../../assets/landscape/facades.webp?url";
 import { link, texture } from "./gl";
 import { swissImage } from "./imagery";
@@ -25,6 +26,10 @@ in vec3 local;
 in vec2 uv;
 in float above;
 uniform sampler2D walls;
+uniform sampler2D stucco;
+uniform sampler2D shadow;
+uniform bool shaded;
+uniform bool registered;
 uniform sampler2D photo;
 uniform bool ready;
 out vec4 color;
@@ -35,9 +40,9 @@ void main() {
   float id = fract(floor((local.z-above)*10.+.5)*.618034);
   vec3 paint;
   if (abs(n.z) > .42) {
-    vec3 ortho = texture(photo, clamp(uv,.002,.998)).rgb;
+    vec3 ortho = texture(photo, clamp(registered ? uv*.8+.1 : uv,.002,.998)).rgb;
     vec3 tile = mix(vec3(.52,.32,.24),vec3(.76,.52,.38),id);
-    paint = ready ? mix(tile,ortho,.89) : tile;
+    paint = ready ? mix(tile,ortho,registered ? 1. : .89) : tile;
     // Fine roof courses follow the slope. Fade before the ridges alias.
     vec2 downslope = length(n.xy)>.1 ? normalize(n.xy) : vec2(1.,0.);
     vec2 p = vec2(dot(local.xy,downslope),dot(local.xy,vec2(-downslope.y,downslope.x)));
@@ -45,25 +50,29 @@ void main() {
     float rhythm = sin(26.*p.y);
     float strength = 1.-smoothstep(.04,.26,length(fwidth(p)));
     paint *= 1. + strength*(.15*edge+.055*rhythm-.10);
-    paint *= .69+.48*sun;
+    paint *= registered ? .90+.17*sun : .69+.48*sun;
   } else {
     vec2 along = normalize(vec2(-n.y,n.x));
-    vec2 p = vec2(dot(local.xy,along)/(11.+floor(id*4.)),-above/12.8);
-    vec2 cell = fract(p*4.);
-    vec2 d = abs(cell-.5);
-    vec3 original = texture(walls,p).rgb;
-    vec3 stucco = mix(vec3(.88,.64,.47),vec3(1.02,.94,.79),smoothstep(.05,.52,id));
-    stucco = mix(stucco,vec3(.74,.78,.74),smoothstep(.72,.98,id));
-    float trim = 1.-smoothstep(.31,.36,max(d.x,d.y*.96));
-    vec3 wall = stucco * (.85 + .18*original.r);
-    if (id < .48 && d.x>.32 && d.x<.47 && d.y<.33) {
-      wall = mix(vec3(.17,.24,.20),vec3(.36,.19,.14),id*2.)*(.85+.15*sin(cell.y*105.));
+    // Match wall courses across coplanar triangles. In the traditional
+    // finish only the first floor has storefronts.
+    vec2 p = vec2(dot(local.xy,along)/(13.+floor(id*4.)),-above/14.);
+    vec2 gradX=dFdx(p), gradY=dFdy(p);
+    if (p.y < -1.) p.y=-.25-mod(-p.y-1.,.75);
+    vec3 historic = textureGrad(stucco,p,gradX,gradY).rgb;
+    vec3 modern = textureGrad(walls,p,gradX,gradY).rgb;
+    paint = (id<.67?historic:modern);
+    paint *= mix(vec3(1.,.9,.81),vec3(.93,.98,1.03),id);
+    float course = fract(above/3.5);
+    float fade = 1.-smoothstep(.02,.20,fwidth(above/3.5));
+    paint *= 1.-.18*fade*(1.-smoothstep(.0,.07,course));
+    if (shaded) {
+      // Bias away from the wall to avoid self-shadowing at roof edges.
+      vec2 q=uv*.8+.1+vec2(-.63,.78)*.002;
+      float ceiling=dot(textureLod(shadow,q,0.).rg,vec2(65280.,255.));
+      sun*=smoothstep(-1.,1.,local.z+1.-ceiling);
     }
-    paint = mix(wall, original, trim);
-    paint = mix(stucco*.62,paint,smoothstep(.15,.42,above));
-    paint *= .86 + .14*smoothstep(.0,.06,cell.y);
-    paint *= mix(vec3(.54,.59,.66),vec3(1.24,1.19,1.12),sun);
-    paint *= .55+.45*smoothstep(.0,4.,above);
+    paint *= mix(vec3(.34,.40,.50),vec3(1.16,1.12,1.05),sun);
+    paint *= .37+.63*smoothstep(-2.,11.,above);
   }
   color = vec4(mix(paint,vec3(.73,.81,.89),smoothstep(0.,2200.,gl_FragCoord.z/gl_FragCoord.w)*.36),1.);
 }`;
@@ -89,6 +98,7 @@ export function unpack(bytes: ArrayBuffer) {
   return points.subarray(0, out);
 }
 
+type Material = [string, string, string];
 type Block = {
   x: number;
   y: number;
@@ -96,10 +106,13 @@ type Block = {
   points?: Float32Array;
   buffer?: WebGLBuffer;
   count?: number;
-  detail?: boolean;
-  highRes?: boolean;
-  image?: ImageBitmap;
-  roof?: WebGLTexture;
+  material?: Material;
+  preview?: WebGLTexture;
+  shadow?: WebGLTexture;
+  mask?: ImageBitmap;
+  low?: ImageBitmap;
+  high?: ImageBitmap;
+  pending?: AbortController;
 };
 
 async function load(block: Block, name: string, map: MapView) {
@@ -109,47 +122,67 @@ async function load(block: Block, name: string, map: MapView) {
   const raw = file.body.pipeThrough(new DecompressionStream("gzip"));
   block.points = unpack(await new Response(raw).arrayBuffer());
   map.triggerRepaint();
-  await roofs(block, map, false);
+  if (block.material) {
+    void material(block, 2, signal)
+      .then((mask) => {
+        if (signal.aborted) return mask.close();
+        block.mask = mask;
+        map.triggerRepaint();
+      })
+      .catch(() => {});
+  }
+  const image = await material(block, 0, signal);
+  if (signal.aborted) return image.close();
+  block.low = image;
+  map.triggerRepaint();
 }
 
-// Use the aerial image for the roof material. Fetch extra detail only near
-// the camera. Each overlay shares immutable WMTS URLs with the terrain.
-async function roofs(block: Block, map: MapView, detail: boolean) {
-  const { signal } = block.controller;
-  const size = detail ? 4 : 1;
+async function material(block: Block, level: 0 | 1 | 2, signal: AbortSignal) {
+  const id = block.material?.[level];
+  if (id && /^[a-f0-9]{16}$/.test(id)) {
+    const response = await fetch(`./detail/${id}.webp`, { signal });
+    if (!response.ok) throw Error("Missing roof material");
+    return createImageBitmap(await response.blob());
+  }
+  if (level === 2) throw Error("Missing shadow texture");
+  const size = level === 0 ? 1 : 4;
   const canvas = new OffscreenCanvas(256 * size, 256 * size);
   const ctx = canvas.getContext("2d")!;
-  const stamp = async (i: number) => {
-    const x = i % size,
-      y = Math.floor(i / size);
-    const url = swissImage(detail ? 18 : 16, block.x * size + x, block.y * size + y);
-    const image = await fetch(url, { signal, referrerPolicy: "no-referrer" });
-    if (!image.ok) throw Error("Missing roof texture");
-    const bitmap = await createImageBitmap(await image.blob());
-    ctx.drawImage(bitmap, 256 * x, 256 * y);
-    bitmap.close();
-  };
-  for (let i = 0; i < size * size; i += 4) {
-    await Promise.all(Array.from({ length: Math.min(4, size * size - i) }, (_, k) => stamp(i + k)));
+  for (let y = 0; y < size; y++) {
+    await Promise.all(
+      Array.from({ length: size }, async (_, x) => {
+        const url = swissImage(level === 0 ? 16 : 18, block.x * size + x, block.y * size + y);
+        const response = await fetch(url, { signal, referrerPolicy: "no-referrer" });
+        if (!response.ok) throw Error("Missing roof texture");
+        const bitmap = await createImageBitmap(await response.blob());
+        ctx.drawImage(bitmap, x * 256, y * 256);
+        bitmap.close();
+      }),
+    );
   }
-  if (signal.aborted || (!detail && block.highRes)) return;
-  block.highRes = detail;
-  block.image?.close();
-  block.image = canvas.transferToImageBitmap();
-  map.triggerRepaint();
+  return canvas.transferToImageBitmap();
 }
 
 export function architecture(map: MapView): CustomLayerInterface {
   const blocks = new Map<string, Block>();
+  let materials: Record<string, Material> = {};
+  let traditional: WebGLTexture;
+  // Only one full-size atlas is resident, even on long flights.
+  let focus: Block | undefined;
+  let full: WebGLTexture | undefined;
   let catalog: Record<string, string> = {};
   let program: WebGLProgram, vao: WebGLVertexArrayObject, walls: WebGLTexture;
   let scale: WebGLUniformLocation | null, matrix: WebGLUniformLocation | null, ready: WebGLUniformLocation | null;
   const controller = new AbortController();
   function release(gl: WebGL2RenderingContext, block: Block) {
     block.controller.abort();
-    block.image?.close();
+    block.low?.close();
+    block.mask?.close();
+    if (block.shadow) gl.deleteTexture(block.shadow);
+    block.high?.close();
+    block.pending?.abort();
     if (block.buffer) gl.deleteBuffer(block.buffer);
-    if (block.roof) gl.deleteTexture(block.roof);
+    if (block.preview) gl.deleteTexture(block.preview);
   }
   return {
     id: "architecture",
@@ -163,19 +196,30 @@ export function architecture(map: MapView): CustomLayerInterface {
       ready = gl.getUniformLocation(program, "ready");
       gl.useProgram(program);
       gl.uniform1i(gl.getUniformLocation(program, "photo"), 1);
+      gl.uniform1i(gl.getUniformLocation(program, "stucco"), 2);
+      gl.uniform1i(gl.getUniformLocation(program, "shadow"), 3);
       const { signal } = controller;
       void Promise.all([
         fetch("./buildings/index.json", { signal, cache: "no-cache" }).then((r) => r.json()),
+        fetch("./detail/index.json", { signal })
+          .then((r) => r.json())
+          .catch(() => ({})),
+        fetch(palace, { signal })
+          .then((r) => r.blob())
+          .then((blob) => createImageBitmap(blob)),
         fetch(facade, { signal })
           .then((r) => r.blob())
           .then((image) => createImageBitmap(image)),
       ])
-        .then(([index, image]) => {
+        .then(([index, detail, house, image]) => {
           if (!signal.aborted) {
             catalog = index;
+            materials = detail;
+            traditional = texture(gl, house, true);
             walls = texture(gl, image, true);
             map.triggerRepaint();
           }
+          house.close();
           image.close();
         })
         .catch(() => {});
@@ -195,12 +239,27 @@ export function architecture(map: MapView): CustomLayerInterface {
           const key = x + "-" + y;
           const name = catalog[key];
           if (!name || blocks.has(key) || !/^[0-9a-f]{16}$/.test(name)) continue;
-          const block = { x, y, controller: new AbortController() };
+          const block = { x, y, material: materials[name], controller: new AbortController() };
           blocks.set(key, block);
           void load(block, name, map).catch(() => {});
         }
       }
+      const next = map.getZoom() >= 17 ? blocks.get(cx + "-" + cy) : undefined;
+      if (next !== focus) {
+        focus?.pending?.abort();
+        if (focus) {
+          focus.high?.close();
+          focus.high = undefined;
+          focus.pending = undefined;
+        }
+        if (full) gl.deleteTexture(full);
+        full = undefined;
+        focus = next;
+      }
       if (!blocks.size) return;
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, traditional);
+      gl.activeTexture(gl.TEXTURE0);
       gl.useProgram(program);
       gl.bindVertexArray(vao);
       gl.enableVertexAttribArray(0);
@@ -216,21 +275,41 @@ export function architecture(map: MapView): CustomLayerInterface {
           block.points = undefined;
         }
         if (!block.buffer) continue;
-        if (!block.detail && map.getZoom() >= 17 && cx === x && cy === y && !map.isZooming()) {
-          block.detail = true;
-          void roofs(block, map, true).catch(() => {});
+        if (block.low) {
+          block.preview = texture(gl, block.low);
+          block.low.close();
+          block.low = undefined;
         }
-        if (block.image) {
-          if (block.roof) gl.deleteTexture(block.roof);
-          block.roof = texture(gl, block.image);
-          block.image.close();
-          block.image = undefined;
+        if (block === focus && !block.pending && !full && !map.isZooming()) {
+          const { signal } = (block.pending = new AbortController());
+          void material(block, 1, signal)
+            .then((image) => {
+              if (signal.aborted) return image.close();
+              block.high = image;
+              map.triggerRepaint();
+            })
+            .catch(() => {});
         }
+        if (block === focus && block.high) {
+          full = texture(gl, block.high);
+          block.high.close();
+          block.high = undefined;
+        }
+        if (block.mask) {
+          block.shadow = texture(gl, block.mask);
+          block.mask.close();
+          block.mask = undefined;
+        }
+        gl.uniform1i(gl.getUniformLocation(program, "shaded"), Number(!!block.shadow));
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, block.shadow ?? walls);
+        const roof = block === focus && full ? full : block.preview;
+        gl.uniform1i(gl.getUniformLocation(program, "registered"), Number(!!block.material));
         gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, block.roof ?? walls);
+        gl.bindTexture(gl.TEXTURE_2D, roof ?? walls);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, walls);
-        gl.uniform1i(ready, Number(!!block.roof));
+        gl.uniform1i(ready, Number(!!roof));
         gl.bindBuffer(gl.ARRAY_BUFFER, block.buffer);
         gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 0, 0);
         const projection = frame.getProjectionData({ tileID: { canonical: { z: 16, x, y } } });
@@ -243,6 +322,8 @@ export function architecture(map: MapView): CustomLayerInterface {
       controller.abort();
       for (const block of blocks.values()) release(gl, block);
       if (walls) gl.deleteTexture(walls);
+      if (traditional) gl.deleteTexture(traditional);
+      if (full) gl.deleteTexture(full);
       gl.deleteVertexArray(vao);
       gl.deleteProgram(program);
     },

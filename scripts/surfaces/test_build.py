@@ -155,3 +155,50 @@ class StreetTests(unittest.TestCase):
                 )
             start += count
         self.assertEqual((path / "relief.bin").stat().st_size, 385 * 385 * 2)
+
+    def test_published_materials(self):
+        import gzip
+        import hashlib
+        import io
+        import struct
+
+        from PIL import Image
+        from pmtiles.reader import MmapSource, Reader
+
+        public = Path(__file__).resolve().parents[2] / "public"
+
+        def index(folder):
+            return json.loads((public / folder / "index.json").read_text())
+
+        def asset(folder, name, extension):
+            path = public / folder / f"{name}.{extension}"
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest()[:16], name)
+            return path
+
+        for mesh, levels in index("detail").items():
+            self.assertIn(mesh, index("buildings").values())
+            for name, size in zip(levels, (1024, 4096, 1024), strict=True):
+                with Image.open(asset("detail", name, "webp")) as image:
+                    self.assertEqual(image.size, (size, size))
+        stems = 0
+        for name in index("foliage").values():
+            data = gzip.decompress(asset("foliage", name, "bin").read_bytes())
+            count = struct.unpack_from("<I", data)[0]
+            stems += count
+            remaining = len(data) - 4 - count * 16
+            self.assertGreaterEqual(remaining, 0)
+            self.assertEqual(remaining % 12, 0)
+        self.assertEqual(
+            stems, len(json.loads((public / "riva/trees.json").read_text()))
+        )
+        for key, name in index("ortho").items():
+            x, y = map(int, key.split("-"))
+            with asset("ortho", name, "pmtiles").open("rb") as stream:
+                archive = Reader(MmapSource(stream))
+                for z in range(16, 20):
+                    n = 2 ** (z - 16)
+                    for i in range(n):
+                        for j in range(n):
+                            packet = archive.get(z, x * n + i, y * n + j)
+                            with Image.open(io.BytesIO(packet)) as image:
+                                self.assertEqual(image.size, (512, 512))

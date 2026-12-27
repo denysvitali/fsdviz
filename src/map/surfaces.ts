@@ -34,9 +34,15 @@ export async function readSurface(path: string, signal: AbortSignal) {
   } catch {
     // Private browsing can deny access to Cache Storage.
   }
-  const result = hit ?? await fetch(url, { signal, credentials: "omit", referrerPolicy: "no-referrer" });
+  const result = hit ?? (await fetch(url, { signal, credentials: "omit", referrerPolicy: "no-referrer" }));
   if (!result.ok) throw Error("Surface tile unavailable");
   const data = await result.arrayBuffer();
   if (data.byteLength > 4 << 20) throw Error("Surface tile too large");
   return data;
+}
+
+export function parentKey(z: number, x: number, y: number) {
+  if (z < 16 || z > 19) return;
+  const step = 2 ** (z - 16);
+  return Math.floor(x / step) + "-" + Math.floor(y / step);
 }
