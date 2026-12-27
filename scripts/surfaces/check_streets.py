@@ -16,7 +16,7 @@ import shapely as geo
 import zstandard
 from city import TILE, City
 from google.protobuf.message import DecodeError
-from live import EXTENT, Z, tiles
+from live import COURTS, EXTENT, Z, tiles
 from mapbox_vector_tile.Mapbox import vector_tile_pb2
 from PIL import Image
 
@@ -61,7 +61,7 @@ def asset(directory, digest, ext="bin"):
 
 def check_live(city, load):
     """Cover the same square in z14 tiles, with frames the car can decode."""
-    region = City(**{f.name: city[f.name] for f in fields(City)})
+    region = City(**{f.name: city[f.name] for f in fields(City) if f.name in city})
     expected = {(x, y) for x, y, _ in tiles(region)}
     decoder = zstandard.ZstdDecompressor()
     for x, y, digest in city["live"]:
@@ -82,13 +82,20 @@ def check_live(city, load):
                 for layer in layers
             ):
                 raise ValueError(f"Missing regional coverage {x},{y}")
+            if any(layer.name == "car" and layer.features for layer in layers):
+                raise ValueError(f"Simulated cars in live tile {x},{y}")
+            for layer in layers:
+                if layer.name.startswith("court_") and (
+                    layer.name not in COURTS or any(f.type != 3 for f in layer.features)
+                ):
+                    raise ValueError(f"Invalid court surface in live tile {x},{y}")
         except (zstandard.ZstdError, DecodeError) as exc:
             raise ValueError(f"Corrupt regional tile {x},{y}") from exc
     if expected:
         raise ValueError(f"Missing regional tiles {sorted(expected)}")
 
 
-def check_graph(data, side):
+def check_graph(data, side, radius=None):
     # Connectivity ignores travel restrictions. One-way streets may end at
     # the coverage boundary. Every endpoint must still identify a single site.
     segments = []
@@ -109,11 +116,22 @@ def check_graph(data, side):
         neighbors[b].add(a)
     if not nodes:
         raise ValueError("Missing road graph")
-    pending = [next(iter(nodes))]
-    while pending:
-        pending.extend(neighbors.pop(pending.pop(), ()))
-    if neighbors:
-        raise ValueError(f"{len(neighbors)} disconnected nodes")
+    # A road on the far side of a lake can reconnect in the adjoining
+    # compiler square. Only one network may be wholly inside this one.
+    interior = 0
+    while neighbors:
+        pending = [next(iter(neighbors))]
+        touches = False
+        while pending:
+            node = pending.pop()
+            x, _, z = nodes[node]
+            if radius is not None and max(abs(x), abs(z)) >= radius * 100 - 1:
+                touches = True
+            pending.extend(neighbors.pop(node, ()))
+        if not touches:
+            interior += 1
+        if interior > 1:
+            raise ValueError("Disconnected interior road network")
     # Test both deck heights where an actual route crosses a seam. An asphalt
     # edge can run along the seam for many metres without crossing it.
     segments = np.concatenate(segments)
@@ -149,7 +167,9 @@ def decode(data, origin):
         return delta.reshape(shape).cumsum(axis=-1, dtype=np.int16)
 
     for key, count, unique, stride in header["meshes"]:
-        if stride != (5 if key.startswith("wall_") else 3):
+        if key.startswith("court_") and key not in COURTS:
+            raise ValueError(f"Unknown court material {key}")
+        if stride != (5 if key.startswith("wall_") or key == "roof_sampled" else 3):
             raise ValueError(f"Invalid {key} vertex stride")
         vertex = read(stride, unique)
         index = read(count).view(np.uint16)
@@ -202,12 +222,16 @@ def check(city, directory):
     graph = json.loads(gzip.decompress(load(city["graph"])))
     if len(gzip.decompress(load(city["elevation"]))) != 385 * 385 * 2:
         raise ValueError("Bad horizon size")
-    for key in ("photo", "shade"):
+    for key in ("photo", "shade", "surface"):
+        if key == "surface" and key not in city:
+            continue
         with Image.open(BytesIO(load(city[key], "webp")), formats=["WEBP"]) as image:
+            if key == "surface" and image.size != (city["radius"] // 2,) * 2:
+                raise ValueError("Misaligned regional surface texture")
             image.load()
     n = city["radius"] // city["tile"]
     side = city["tile"] * 100
-    samples = check_graph(graph, side)
+    samples = check_graph(graph, side, city["radius"] if city.get("core") else None)
     sites = geo.STRtree(geo.points(samples))
     elevation = np.full(len(samples), np.nan)
     groups = defaultdict(list)

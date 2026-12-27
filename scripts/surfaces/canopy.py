@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+import shapely as geo
 from city import RADIUS, select
 from rasterio.warp import Resampling, reproject
 from scipy import ndimage
@@ -201,7 +202,7 @@ def inventory(path, city):
             )
 
 
-def register(crowns, trees, radius):
+def register(crowns, trees, radius, extra=None):
     """Align satellite crown positions to surveyed or OSM trunks in place.
 
     Nearby crown/trunk pairs vote for a shift in metres. Different image
@@ -232,13 +233,63 @@ def register(crowns, trees, radius):
     for cell in np.ndindex((n, n)):
         within = (abs(sites - cell) < 0.65).all(axis=1)
         grid[cell] = shift(offsets[within], fallback)
-    for axis in range(2):
-        crowns[:, axis] += ndimage.map_coordinates(
-            grid[:, :, axis], pos.T, order=1, mode="nearest"
-        )
+    # Only observed peaks may vote. Apply their displacement field to the
+    # additional sites in the same image without letting them bias the fit.
+    for group in (crowns, extra):
+        if group is None or not len(group):
+            continue
+        pos = (group[:, :2] + radius) * (n / (2 * radius)) - 0.5
+        for axis in range(2):
+            group[:, axis] += ndimage.map_coordinates(
+                grid[:, :, axis], pos.T, order=1, mode="nearest"
+            )
 
 
-def combine(city, folder, points):
+def dense_sites(pixels):
+    """Sample broad canopy where connected crowns have no distinct peaks."""
+    radius = len(pixels) // 2
+    row, col = np.mgrid[4 : len(pixels) - 7 : 7, 4 : len(pixels) - 7 : 7]
+    col[1::2] += 3
+    height = pixels[row, col]
+    keep = (height >= 6) & (height <= 40)
+    for dx, dz in [(2, 0), (-2, 0), (0, 2), (0, -2)]:
+        sample = pixels[row + dz, col + dx]
+        keep &= (sample >= 4.5) & (sample <= 40)
+        np.maximum(height, sample, out=height)
+    return np.column_stack(
+        [col[keep] + 0.5 - radius, row[keep] + 0.5 - radius, height[keep]]
+    )
+
+
+def fill(candidates, points, woods, paths):
+    """Retain only gaps inside mapped woodland or parks, clear of paths."""
+    if not len(candidates):
+        return
+    sites = geo.points(candidates[:, :2])
+    keep = np.zeros(len(sites), bool)
+    keep[geo.STRtree(woods).query(sites, predicate="within")[0]] = True
+    keep[geo.STRtree(paths).query(sites, predicate="dwithin", distance=1.9)[0]] = False
+    trees = [p for p, kind, *_ in points if kind == "tree"]
+    if trees:
+        distance, _ = cKDTree(trees).query(candidates[:, :2])
+        keep &= distance > np.clip(candidates[:, 2] * 0.55, 6.5, 11)
+    points.extend(
+        ((x, z), "tree", i, f"{h:.2f}") for i, (x, z, h) in enumerate(candidates[keep])
+    )
+
+
+def combine(
+    city,
+    folder,
+    points,
+    woods=(),
+    paths=(),
+    *,
+    photos=None,
+    walks=(),
+    water=(),
+    sidewalks=None,
+):
     """Prefer surveyed trunks, retain independent OSM trees, then fill gaps.
 
     Survey and inferred sites still go through the road and building
@@ -264,15 +315,15 @@ def combine(city, folder, points):
     if not valid.any():
         raise ValueError(f"No matching height observations in {source}")
     detected = np.array(list(peaks(pixels))).reshape(-1, 3)
-    if not len(detected):
-        return valid
+    extra = dense_sites(pixels) if len(woods) else None
     trees = [i for i, p in enumerate(points) if p[1] == "tree"]
     keep = np.ones(len(detected), bool)
-    if trees:
+    with rasterio.open(source) as data:
+        estimated = data.tags().get("estimated_canopy")
+    if trees and len(detected):
         nearby = cKDTree([points[i][0] for i in trees])
-        with rasterio.open(source) as data:
-            if data.tags().get("estimated_canopy") == "CHMv2":
-                register(detected, nearby, city.radius)
+        if estimated == "CHMv2":
+            register(detected, nearby, city.radius, extra)
         distance, index = nearby.query(detected[:, :2])
         keep = distance > np.clip(detected[:, 2] * 0.32, 3.5, 6.5)
         # Preserve an explicit height on a mapped tree where present.
@@ -286,6 +337,12 @@ def combine(city, folder, points):
         ((x, z), "tree", ident, f"{h:.2f}")
         for ident, (x, z, h) in enumerate(detected[keep])
     )
+    if extra is not None:
+        fill(extra, points, woods, paths)
+    if not estimated and photos and walks and water and sidewalks:
+        import promenade
+
+        promenade.fill(city, photos, pixels, points, walks, water, sidewalks)
     return valid
 
 

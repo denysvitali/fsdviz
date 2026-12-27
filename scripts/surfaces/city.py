@@ -1,6 +1,7 @@
 """A common local metre grid for the street compiler and web navigator."""
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 
@@ -76,12 +77,46 @@ class City:
         return (*self.inverse(-d, d), *self.inverse(d, -d))
 
 
+def block(group, name, country, x, y):
+    """One 2 × 2 z14 core with at least one extra scenery cell per side."""
+    latitude = math.atan(math.sinh(math.pi * (1 - 2 * (y + 1) / Z14)))
+    side = 2 * math.pi * RADIUS * math.cos(latitude) / Z14
+    return City(
+        f"{group}-{x}-{y}",
+        name,
+        country,
+        math.degrees(latitude),
+        (x + 1) * 360 / Z14 - 180,
+        math.ceil(side / TILE + 1) * TILE,
+        core=[x, y, x + 2, y + 2],
+        group=group,
+    )
+
+
 cities = {
     place.id: place
     for place in [
         City("zurich", "Zurich", "CH", 47.3716, 8.5412),
-        City("lugano", "Lugano", "CH", 46.0043, 8.9501),
-        City("como", "Como", "IT", 45.8127, 9.0838),
+        City(
+            "lugano",
+            "Lugano",
+            "CH",
+            46.0043,
+            8.9501,
+            3072,
+            [8598, 5828, 8600, 5830],
+            "lugano",
+        ),
+        City(
+            "como",
+            "Como",
+            "IT",
+            45.8127,
+            9.0838,
+            2816,
+            [8604, 5840, 8606, 5842],
+            "como",
+        ),
         City("bern", "Bern", "CH", 46.9484, 7.4450),
         City("berlin", "Berlin", "DE", 52.5186, 13.3980),
         City("ljubljana", "Ljubljana", "SI", 46.0520, 14.5051),
@@ -90,6 +125,29 @@ cities = {
         City("vienna", "Vienna", "AT", 48.2083, 16.3732),
     ]
 }
+
+# The two original centres keep their camera origins, public links and wider
+# overlap. These neighbours follow the lakeshore and the Mendrisiotto.
+for _place, _rows in (
+    (
+        "lugano",
+        {
+            5826: (8598, 8600),
+            5828: (8600,),
+            5830: (8598, 8600),
+            5832: (8598, 8600),
+            5834: (8598, 8600),
+            5836: (8600, 8602),
+            5838: (8600, 8602),
+            5840: (8600,),
+        },
+    ),
+    ("como", {5838: (8604, 8606), 5840: (8602, 8606), 5842: (8604, 8606)}),
+):
+    for _y, _cols in _rows.items():
+        for _x in _cols:
+            _p = block(_place, cities[_place].name, cities[_place].country, _x, _y)
+            cities[_p.id] = _p
 
 
 def select(names, config=None):

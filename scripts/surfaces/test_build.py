@@ -174,6 +174,19 @@ class FacadeTests(unittest.TestCase):
 
 
 class StreetTests(unittest.TestCase):
+    def test_mesh_recovery_closes_scan_cracks_but_preserves_paint(self):
+        from city_detail import recover
+
+        # The two metre strips just fail to meet along the third edge of
+        # the first scan. A real gap between paint marks must remain open.
+        pieces = geo.get_parts(
+            geo.constrained_delaunay_triangles(
+                geo.MultiPolygon([geo.box(0, 0, 6, 2), geo.box(0, 2.002, 6, 4)])
+            )
+        )
+        self.assertTrue(recover(pieces, True).covers(geo.box(0.1, 0.1, 5.9, 3.9)))
+        self.assertEqual(geo.get_num_geometries(recover(pieces, False)), 2)
+
     def test_published_street(self):
         import gzip
 

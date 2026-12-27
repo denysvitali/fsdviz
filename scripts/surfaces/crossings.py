@@ -4,6 +4,9 @@ import numpy as np
 import shapely as geo
 from markings import stroke
 from network import carriageway
+from ortho_paint import STEP
+from scipy.ndimage import map_coordinates
+from scipy.signal import find_peaks
 
 ZEBRA = {"zebra", "zebra:paired", "ladder", "marked", "yes"}
 REFUGE = 0.725  # half-width in metres
@@ -39,7 +42,10 @@ def raised_surface(asphalt, level, tables):
             np.maximum(height, 0.10 * factor, out=height)
         return level(xz) + height
 
-    return geo.GeometryCollection([asphalt, *pieces]), raised
+    # A tile can cut the incline without touching the plateau. GEOS 3.14
+    # crashes in segmentize on a collection containing an empty polygon.
+    faces = [part for part in [asphalt, *pieces] if part.area > 0]
+    return geo.GeometryCollection(faces), raised
 
 
 def choker(edge, point, direction, normal):
@@ -147,7 +153,49 @@ def approaches(country, edge, line, station):
     return strokes
 
 
-def hatched_refuge(country, edge, line, station):
+def _taper(rgb):
+    """Fit a pair of converging white borders, then the oblique strokes inside."""
+    grey = rgb.min(axis=2).astype(float)
+    col = grey.shape[1] // 2
+    # The 10 cm crop starts 2.5 m before the mapped base of the taper.
+    rows = np.arange(25, 78)
+    base = (np.roll(grey, -5, 1) + np.roll(grey, 5, 1)) / 2
+    ridge = np.clip((grey - 1.035 * base - 1) / (0.18 * base + 5), 0, 1)
+    borders = []
+    for sign in (-1, 1):
+        starts = sign * np.arange(3, 18)
+        slopes = sign * np.arange(-0.34, 0.04, 0.01)
+        x = starts[:, None, None] + slopes[:, None] * (rows - 25)
+        scores = ridge[rows, col + np.rint(x).astype(int)].mean(axis=2)
+        i, j = np.unravel_index(scores.argmax(), scores.shape)
+        if scores[i, j] < 0.40:
+            return
+        borders.append((starts[i] * STEP, slopes[j]))
+    (left, dl), (right, dr) = borders
+    length = (right - left) / max(0.01, dl - dr)
+    end = left + length * dl
+    if not (1.3 <= right - left <= 2.8 and 5.5 <= length <= 11 and abs(end) < 0.7):
+        return
+    # A triangle may be unfilled. Require several regular, bright diagonals
+    # separated by dark gaps before adding any internal stripes.
+    base = (np.roll(grey, -5, 0) + np.roll(grey, 5, 0)) / 2
+    bright = np.clip((grey - base - 2) / (6 + 0.24 * base), 0, 1)
+    x, y = np.meshgrid(np.arange(-7, 8), np.arange(21, 105))
+    offsets, slope, best = [], 0, 0
+    for skew in np.arange(0.75, 2, 0.125):
+        runs = map_coordinates(bright, (y + x * skew, col + x), order=1)
+        support = runs.mean(axis=1)
+        peaks = find_peaks(support, height=0.28, prominence=0.12, distance=7)[0]
+        if len(peaks) < 3 or np.ptp(np.diff(peaks)) > 3:
+            continue
+        if support[peaks].sum() > best:
+            best = support[peaks].sum()
+            offsets = (peaks + 21 - 25) * STEP
+            slope = skew
+    return left, right, length, end, offsets, slope
+
+
+def hatched_refuge(country, edge, line, station, aerial=None):
     """Taper the broken centre line around a mapped German refuge island.
 
     Keep the zebra and the island itself clear per R-FGÜ §3.3. Only apply
@@ -184,13 +232,39 @@ def hatched_refuge(country, edge, line, station):
         b = samples[3] + normal * center * side
         first = a - normal * (REFUGE + 0.09)
         last = a + normal * (REFUGE + 0.09)
+        offsets, skew = (2.0, 5.0, 8.0), 1.8
+        if aerial:
+            middle = (a + b) / 2
+            rgb = aerial.patch(middle, direction, normal, 2)
+            if np.count_nonzero(rgb) > 0.95 * rgb.size:
+                taper = _taper(rgb)
+                if taper is None:
+                    # Do not reinstate a guessed dashed divider across a
+                    # clearly visible stretch of bare asphalt at the island.
+                    grey = rgb[29:125].min(axis=2).astype(float)
+                    flank = np.maximum(np.roll(grey, 4, 1), np.roll(grey, -4, 1))
+                    c = grey.shape[1] // 2
+                    ridge = (grey > 1.13 * flank + 2)[:, c - 8 : c + 9]
+                    if (
+                        edge.divider == "dashed"
+                        and np.median(grey) > 65
+                        and not ridge.any()
+                    ):
+                        wipe.append(stroke([a, b], 2))
+                    continue
+                lo, hi, depth, end, offsets, skew = taper
+                a = middle - direction * 5
+                first, last = a + normal * lo, a + normal * hi
+                b = a + direction * depth + normal * end
         area = geo.Polygon([first, b, last])
         wipe.append(stroke([a, b + direction * 0.1], 2.0))
         paint.append(stroke([first, b, last], 0.14))
-        for offset in (2.0, 5.0, 8.0):
+        for offset in offsets:
             p = a + direction * offset
-            slope = normal + direction * 1.8
-            paint.append(stroke([p - slope, p + slope], 0.31).intersection(area))
+            slope = (normal + direction * skew) * 2
+            bar = stroke([p - slope, p + slope], 0.31).intersection(area)
+            if bar.area > 0.015:
+                paint.append(bar)
     return wipe, paint
 
 
@@ -276,36 +350,39 @@ def turn_arrows(edge, line):
             if (i == 0 and edge.bus[0]) or (i == edge.lanes - 1 and edge.bus[1]):
                 continue
             center = at + normal * sign * (left + lane * (i + 0.5))
-            choices = set(text.split(";"))
-            if "through" in choices:
-                result.append(
-                    stroke([center - 2.65 * direction, center + direction], 0.19)
-                )
-                tip = center + 2.75 * direction
-                base = center + 0.78 * direction
-                result.append(
-                    geo.Polygon([tip, base + 0.43 * normal, base - 0.43 * normal])
-                )
-            for kind, side in (("left", -1), ("right", 1)):
-                if kind not in choices:
-                    continue
-                across = normal * side
-                elbow = center + 0.24 * across + 0.36 * direction
-                result.append(
-                    stroke(
-                        [center - 2.65 * direction, center - 0.62 * direction, elbow],
-                        0.19,
-                    )
-                )
-                result.append(
-                    geo.Polygon(
-                        [
-                            elbow + 0.7 * across + 1.25 * direction,
-                            elbow - 0.31 * across + 0.56 * direction,
-                            elbow + 0.29 * across - 0.48 * direction,
-                        ]
-                    )
-                )
+            result.extend(arrow(text, center, direction, normal))
+    return result
+
+
+def arrow(text, center, direction, normal):
+    """One lane arrow at a tagged or measured site."""
+    result = []
+    choices = set(text.split(";"))
+    if "through" in choices:
+        result.append(stroke([center - 2.65 * direction, center + direction], 0.19))
+        tip = center + 2.75 * direction
+        base = center + 0.78 * direction
+        result.append(geo.Polygon([tip, base + 0.43 * normal, base - 0.43 * normal]))
+    for kind, side in (("left", -1), ("right", 1)):
+        if kind not in choices:
+            continue
+        across = normal * side
+        elbow = center + 0.24 * across + 0.36 * direction
+        result.append(
+            stroke(
+                [center - 2.65 * direction, center - 0.62 * direction, elbow],
+                0.19,
+            )
+        )
+        result.append(
+            geo.Polygon(
+                [
+                    elbow + 0.7 * across + 1.25 * direction,
+                    elbow - 0.31 * across + 0.56 * direction,
+                    elbow + 0.29 * across - 0.48 * direction,
+                ]
+            )
+        )
     return result
 
 

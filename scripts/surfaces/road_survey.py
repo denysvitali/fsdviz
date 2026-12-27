@@ -1,6 +1,6 @@
 """Stage public road polygons and use optional WGS84 municipal survey overlays.
 
-Each <city>.geojson contains 'surface' polygons (road, walk, island) or
+Each <city>.geojson contains 'surface' polygons (road, walk, island, parking, rail) or
 additional 'kind' polygons (bus, crossing). A crossing polygon is the
 footprint of the whole marked crossing.
 """
@@ -12,12 +12,13 @@ from collections import defaultdict
 from pathlib import Path
 from zipfile import ZipFile
 
+import countries
 import lombardy
 import numpy as np
 import requests
 import shapely as geo
 from build import TO_MERCATOR, TO_SWISS, swiss
-from city import cities
+from city import cities, select
 from markings import stroke
 from pyproj import Transformer
 from requests.adapters import HTTPAdapter, Retry
@@ -48,6 +49,7 @@ LOMBARDY = {
     33: ("AC_VEI", {"01": "road", "02": "road", "04": "parking", "06": "road"}),
     37: ("AC_PED", {"01": "walk", "03": "island", "07": "walk"}),
 }
+DBGT_CREDIT = "Regione Lombardia, DBGT 2.0 (CC BY 4.0)"
 
 
 def vienna_file(cache):
@@ -88,7 +90,7 @@ def stage_vienna(city, folder, cache, source=None):
     meta, _, wkb, columns = read(
         path,
         columns=["F_KLASSE", "KLASSE_SUB"],
-        where="F_KLASSE IN (21,22,23,24,30,33) OR KLASSE_SUB IN (21,22,23,24,30,33)",
+        where="F_KLASSE IN (21,22,23,24,27,30,33) OR KLASSE_SUB IN (21,22,23,24,30,33)",
         bbox=bbox,
     )
     if meta["crs"] != "EPSG:31256":
@@ -96,11 +98,15 @@ def stage_vienna(city, folder, cache, source=None):
     main, below = columns
     # Under covered passages, roofs and elevated railways use the ground surface.
     codes = np.where(np.isin(main, [12, 13, 27, 28, 29]), below, main)
+    # At grade, keep each rail strip separate until a cross section confirms
+    # carriageway on both sides of it. Dedicated tram and railway beds stay out.
+    codes[(main == 27) & (below == 0)] = 27
     labels = {
         21: "road",
         22: "island",
         23: "walk",
         24: "walk",
+        27: "rail",
         30: "road",
         33: "parking",
     }
@@ -188,7 +194,7 @@ def stage_berlin(city, folder, source=None):
     )
 
 
-def stage_lombardy(city, folder, source=None):
+def lombardy_surfaces(city, source=None):
     """Use only at-grade surfaces from the regional topographic database."""
     result = []
     for layer, (prefix, zones) in LOMBARDY.items():
@@ -207,9 +213,14 @@ def stage_lombardy(city, folder, source=None):
                 feature.pop("id", None)
                 feature["properties"] = {"surface": surface}
                 result.append(feature)
+    return result
+
+
+def stage_lombardy(city, folder, source=None):
+    result = lombardy_surfaces(city, source)
     if not result:
         raise ValueError(f"No DBGT road surfaces in {city.id}")
-    return write(folder, city.id, "Regione Lombardia, DBGT 2.0 (CC BY 4.0)", result)
+    return write(folder, city.id, DBGT_CREDIT, result)
 
 
 def stage_paris(folder, source=None):
@@ -244,9 +255,8 @@ def stage_paris(folder, source=None):
     )
 
 
-def stage_swiss(city, folder, cache):
+def swiss_surfaces(city, cache, canton):
     """Reuse the LCSF downloader for roads, paths and surveyed sidewalks."""
-    canton, credit = SWISS[city.id]
     cache.mkdir(parents=True, exist_ok=True)
     w, s, e, n = TO_MERCATOR.transform_bounds(*city.bounds(40))
     clip = geo.box(w, s, e, n)
@@ -279,8 +289,6 @@ def stage_swiss(city, folder, cache):
                             for g in geo.get_parts(shape.intersection(clip))
                             if g.area > 1
                         )
-    if not any(kind == "road" for kind, _ in surfaces):
-        raise ValueError(f"No roads from LCSF for {city.id}")
     result = []
     for kind, surface in sorted(surfaces, key=lambda p: (p[0], p[1].wkb)):
         shape = geo.transform(surface, inverse.transform, interleaved=False)
@@ -291,7 +299,49 @@ def stage_swiss(city, folder, cache):
                 "geometry": geo.geometry.mapping(geo.set_precision(shape, 1e-8)),
             }
         )
+    return result
+
+
+def stage_swiss(city, folder, cache):
+    canton, credit = SWISS[city.group or city.id]
+    result = swiss_surfaces(city, cache, canton)
+    if not any(f["properties"]["surface"] == "road" for f in result):
+        raise ValueError(f"No roads from LCSF for {city.id}")
     return write(folder, city.id, f"{credit}, via geodienste.ch", result)
+
+
+def stage_lakes(city, folder, cache):
+    """A shard may span Ticino, Lombardy and water on either side of the border."""
+    area = geo.box(-city.radius, -city.radius, city.radius, city.radius)
+    regions = {
+        name
+        for name, shape in countries.Countries(city, folder).areas
+        if shape.intersection(area).area > 0
+    }
+    if not regions or regions - {"CH", "IT"}:
+        raise ValueError(f"Missing or unexpected country coverage for {city.id}")
+    result, credits = [], []
+    if "CH" in regions:
+        canton, credit = SWISS["lugano"]
+        result.extend(swiss_surfaces(city, cache, canton))
+        credits.append(f"{credit}, via geodienste.ch")
+    if "IT" in regions:
+        # The WFS already caches by window. Key the completed DBGT query by
+        # its exact envelope too, including successful empty lake windows.
+        key = "dbgt-" + "-".join(f"{v:.8f}" for v in city.bounds(150))
+        path = cache / f"{key}.geojson"
+        if path.exists():
+            features = json.loads(path.read_bytes())["features"]
+        else:
+            features = lombardy_surfaces(city)
+            write(cache, key, DBGT_CREDIT, features)
+        result.extend(features)
+        credits.append(DBGT_CREDIT)
+    # Let transport, parsing and incomplete-page errors propagate. Never
+    # replace a complete shard with one side of a failed cross-border read.
+    if not any(f["properties"]["surface"] == "road" for f in result):
+        raise ValueError(f"No surveyed roads on either side of {city.id}")
+    return write(folder, city.id, " · ".join(credits), result)
 
 
 def write(folder, name, source, features):
@@ -327,7 +377,7 @@ def load(city, folder):
         local = geo.transform(values, lambda xy: np.column_stack(city.project(*xy.T)))
         shapes = geo.get_parts(local)
         layers[key] = shapes[geo.is_valid(shapes) & (geo.area(shapes) > 1)]
-    return Survey(
+    survey = Survey(
         layers["road"],
         layers["bus"],
         layers["crossing"],
@@ -335,7 +385,25 @@ def load(city, folder):
         layers["island"],
         layers["parking"],
         max_change=0.15 if city.id == "berlin" else None,
+        rails=layers["rail"],
     )
+    context = path.with_suffix(".context.geojson")
+    if context.exists():
+        survey.context = context
+    return survey
+
+
+def transverse(line, d):
+    """Transverse survey probes in the local frame of a curved road."""
+    a, points, b = geo.get_coordinates(
+        geo.line_interpolate_point(line, [d - 1.5, d, d + 1.5])
+    ).reshape(3, -1, 2)
+    normals = (b - a)[:, ::-1] * [-1, 1]
+    normals /= np.maximum(0.01, np.linalg.norm(normals, axis=1)[:, None])
+    probes = geo.linestrings(
+        np.stack([points - 22 * normals, points + 22 * normals], axis=1)
+    )
+    return probes, points, normals
 
 
 def spans(tree, probes, points, normals):
@@ -369,15 +437,25 @@ def clipped(tree, area):
 
 class Survey:
     def __init__(
-        self, roads, buses, crossings, walks=(), islands=(), parking=(), max_change=None
+        self,
+        roads,
+        buses,
+        crossings,
+        walks=(),
+        islands=(),
+        parking=(),
+        max_change=None,
+        rails=(),
     ):
         self.max_change = max_change
+        self.context = None
         self.roads = geo.STRtree(roads)
         self.buses = geo.STRtree(buses)
         self.crossings = geo.STRtree(crossings)
         self.sidewalks = geo.STRtree(walks)
         self.islets = geo.STRtree(islands)
         self.parking = geo.STRtree(parking)
+        self.rails = geo.STRtree(rails)
         self.bays = []
         self.stops = geo.STRtree([])
 
@@ -391,6 +469,214 @@ class Survey:
     def islands(self, area):
         return clipped(self.islets, area)
 
+    def repair_junctions(self, edges, asphalt, verge):
+        """Restore missed junction corners where straight road buffers diverge.
+
+        Only a measured crossing bridging two ground-level arms can justify
+        the extra road. Keep the graph, through-lane widths and paint intact.
+        """
+        if not self.roads or not self.crossings or self.max_change is not None:
+            return
+        # A newly recovered corner cannot support another nearby recovery.
+        # Base each decision on the original fitted roads in any graph order.
+        original = np.array(asphalt, dtype=object, copy=True)
+        incident = defaultdict(list)
+        for i, edge in enumerate(edges):
+            if edge.bridge or edge.layer or edge.junction == "roundabout":
+                continue
+            incident[edge.a].append(i)
+            if edge.b != edge.a:
+                incident[edge.b].append(i)
+        for node, ids in incident.items():
+            if len(ids) < 3:
+                continue
+            edge = edges[ids[0]]
+            center = geo.Point(edge.points[0 if node == edge.a else -1])
+            radius = min(30, max(14, 3.2 * max(edges[i].width for i in ids)))
+            hits = self.crossings.query(center, predicate="dwithin", distance=radius)
+            if not len(hits):
+                continue
+            window = center.buffer(radius, quad_segs=6)
+            fields = geo.intersection(self.crossings.geometries[hits], window)
+            arms = original[ids]
+            present = geo.union_all(geo.intersection(arms, window), grid_size=0.001)
+            if not np.any(geo.area(geo.difference(fields, present)) > 1):
+                continue
+            # No isolated spurs and at most two extra lanes of flare.
+            reach = present.buffer(7, quad_segs=3).intersection(window)
+            measured = self.asphalt(reach)
+            if self.rails:
+                # Bridge narrow rail strips surrounded by the carriageway.
+                # A separate track beyond its kerb has no far-side support.
+                embedded = measured.buffer(1.8).buffer(-1.8)
+                measured = measured.union(
+                    clipped(self.rails, reach).intersection(embedded)
+                )
+            # Survey polygons can be simplified independently by a few cm.
+            measured = measured.buffer(0.04, quad_segs=2).buffer(-0.04, quad_segs=2)
+            for tree in (self.sidewalks, self.islets, self.parking):
+                if tree:
+                    measured = measured.difference(clipped(tree, reach))
+            for part in geo.get_parts(measured.difference(present)):
+                if not 5 < part.area < 230 or part.buffer(-0.55).is_empty:
+                    continue
+                if geo.area(geo.intersection(fields, part)).sum() < 1:
+                    continue
+                contact = part.buffer(0.08, quad_segs=2)
+                shared = geo.length(geo.intersection(geo.boundary(arms), contact))
+                if np.count_nonzero(shared > 1.5) < 2:
+                    continue
+                if any(
+                    contact.distance(geo.Point(p)) < 4
+                    for i in ids
+                    for p in edges[i].chokers
+                ):
+                    continue
+                owner = ids[shared.argmax()]
+                patch = contact.intersection(measured)
+                asphalt[owner] = asphalt[owner].union(patch)
+                verge[owner] = verge[owner].union(patch)
+
+    def sections(self, probes, points, normals):
+        """Join only embedded rail strips, bounded by road on both sides."""
+        roads = list(spans(self.roads, probes, points, normals))
+        embedded = 0
+        if self.rails:
+            rails = spans(self.rails, probes, points, normals)
+            for row, strips in zip(roads, rails, strict=True):
+                joined = False
+                for a, b in strips:
+                    if b - a > 3.6:
+                        continue
+                    for i in range(len(row) - 1):
+                        lo, end = row[i]
+                        start, hi = row[i + 1]
+                        if abs(a - end) <= 0.08 and abs(b - start) <= 0.08:
+                            row[i : i + 2] = [(lo, hi)]
+                            joined |= lo < 0 < hi
+                            break
+                embedded += int(joined)
+        return roads, embedded
+
+    def kerbs(self, edge, point, direction, normal):
+        """Local crossing limits relative to the unchanged through-lane axis."""
+        if (
+            self.max_change is not None
+            or edge.fixed_width
+            or edge.layer
+            or edge.bridge
+            or edge.junction
+            or edge.bay is not None
+            or any(edge.parking)
+            or not self.sidewalks
+        ):
+            return None
+        # An intersection, turning pocket or parking opening can be much wider
+        # than the crossing. Demand both measured kerbs over the zebra itself.
+        points = point + np.arange(-2, 3)[:, None] * 1.5 * direction
+        normals = np.broadcast_to(normal, points.shape)
+        probes = geo.linestrings(
+            np.stack([points - 22 * normal, points + 22 * normal], axis=1)
+        )
+        roads, embedded = self.sections(probes, points, normals)
+        walks = spans(self.sidewalks, probes, points, normals)
+        limits = np.full((len(points), 2), np.nan)
+        for i, (road, walk) in enumerate(zip(roads, walks, strict=True)):
+            for lo, hi in road:
+                if (
+                    lo < 0 < hi
+                    and any(abs(b - lo) < 0.15 for a, b in walk)
+                    and any(abs(a - hi) < 0.15 for a, b in walk)
+                ):
+                    limits[i] = lo, hi
+        supported = limits[np.max(abs(limits - limits[2]), axis=1) <= 0.45]
+        if len(supported) < 4:
+            return None
+        lo, hi = np.median(supported, axis=0)
+        width = hi - lo
+        lane = (width - sum(edge.cycle_width)) / edge.lanes
+        half = edge.width / 2
+        if (
+            not 2.15 <= lane <= (5.0 if embedded >= 3 else 4.7)
+            or abs(lo + hi) > 2.2
+            or min(-lo, hi) < half - 0.72
+            or max(-lo, hi) > half + 1.25
+        ):
+            return None
+        return lo, hi
+
+    def approaches(self, edge, line, station, kerbs, pattern):
+        """Continue an aerial-confirmed crossing along surveyed kerbs.
+
+        The mapped centreline can follow the through lanes on a wider street.
+        Keep those lanes intact, stopping the extra pavement at intersections,
+        nearby crossings, tight bends or abrupt changes in road width.
+        """
+        lo, hi = kerbs
+        width = hi - lo
+        half = edge.width / 2
+        painted = (pattern.count - 1) * pattern.spacing + 0.5
+        if (
+            max(-lo, hi) < half + 0.25
+            or not 0.74 * width <= painted <= width + 0.4
+            or abs(pattern.distance) > 1.8
+        ):
+            return None
+        nearby = [
+            line.project(geo.Point(p)) - station
+            for p in (*edge.crossings, *edge.chokers, *edge.tables, *edge.islands)
+        ]
+        station += pattern.distance
+        strips = []
+        for sign, room in ((-1, station), (1, line.length - station)):
+            for offset in nearby:
+                if sign * offset > 0.1:
+                    room = min(room, sign * (offset - pattern.distance) - 5)
+            if room < 14:
+                continue
+            d = np.arange(0, min(60, room - 1.6), 3)
+            probes, p, n = transverse(line, station + sign * d)
+            roads = spans(self.roads, probes, p, n)
+            walks = spans(self.sidewalks, probes, p, n)
+            limits = []
+            for i, (road, walk) in enumerate(zip(roads, walks, strict=True)):
+                if not i:
+                    limits.append(kerbs)
+                    continue
+                left, right = next(((a, b) for a, b in road if a < 0 < b), (0, 0))
+                lane = (right - left - sum(edge.cycle_width)) / edge.lanes
+                # Allow a step at the crossing, where a kerb extension can
+                # finish. Beyond it require slowly varying kerbs on both sides.
+                if (
+                    not 2.15 <= lane <= 4.7
+                    or min(-left, right) < half - 0.72
+                    or max(-left, right) > half + 3
+                    or abs(left + right) > 2.9
+                    or n[i] @ n[i - 1] < 0.98
+                    or not any(
+                        abs(b - left) < 0.15 or abs(a - right) < 0.15 for a, b in walk
+                    )
+                    or max(abs(left - limits[-1][0]), abs(right - limits[-1][1]))
+                    > (1.65 if i == 1 else 0.48)
+                ):
+                    break
+                limits.append((left, right))
+            if len(limits) < 4:
+                continue
+            k = len(limits)
+            # Fade to the graph width before the evidence runs out. Use
+            # measured parcels as a final clip, retaining small kerb returns.
+            widths = np.array(limits)
+            fade = np.clip((d[k - 1] - d[:k]) / 7, 0, 1)[:, None]
+            margins = widths * fade + np.array([-half + 0.12, half - 0.12]) * (1 - fade)
+            sides = p[:k, None, :] + margins[:, :, None] * n[:k, None, :]
+            strip = geo.Polygon(np.vstack([sides[:, 0], sides[::-1, 1]]))
+            if strip.is_valid:
+                strips.append(strip)
+        if strips:
+            return self.asphalt(geo.union_all(strips, grid_size=0.001))
+        return None
+
     def fit(self, edge, rows=None):
         """Measure a stable road cross-section, preserving the graph centreline."""
         if edge.bridge or edge.layer or edge.junction == "roundabout":
@@ -399,17 +685,14 @@ class Survey:
         if line.length < 18:
             return
         d = np.linspace(0.2, 0.8, 5) * line.length
-        a, points, b = geo.get_coordinates(
-            geo.line_interpolate_point(line, [d - 1.5, d, d + 1.5])
-        ).reshape(3, -1, 2)
-        normals = (b - a)[:, ::-1] * [-1, 1]
-        normals /= np.maximum(0.01, np.linalg.norm(normals, axis=1)[:, None])
-        probes = geo.linestrings(
-            np.stack([points - 22 * normals, points + 22 * normals], axis=1)
-        )
+        probes, points, normals = transverse(line, d)
         widths = []
-        measured = spans(self.roads, probes, points, normals)
-        if rows and self._bay(edge, line, rows, measured, probes, points, normals):
+        measured, embedded = self.sections(probes, points, normals)
+        if (
+            self.max_change is None
+            and rows
+            and self._bay(edge, line, rows, measured, probes, points, normals)
+        ):
             return
         for row in measured:
             for left, right in row:
@@ -427,7 +710,10 @@ class Survey:
             and abs(width - edge.width) > self.max_change * edge.width
         ):
             return
-        if np.count_nonzero(np.abs(np.array(widths) - width) <= 0.65) < 4:
+        # On an embedded tramway the road can vary by a parking bay's
+        # width between blocks while still carrying the same through lanes.
+        tolerance = 1.05 if embedded >= 4 else 0.65
+        if np.count_nonzero(np.abs(np.array(widths) - width) <= tolerance) < 4:
             return
         lanes = edge.lanes
         # The legacy lane count can omit a single shared bus/bicycle lane.
@@ -451,7 +737,7 @@ class Survey:
             if matches >= 3:
                 lanes = 3
         usable = width - sum(edge.cycle_width) - 2 * sum(edge.parking)
-        if 2.15 <= usable / lanes <= 4.7:
+        if 2.15 <= usable / lanes <= (5.0 if embedded >= 4 else 4.7):
             if lanes != edge.lanes:
                 edge.lanes = lanes
                 edge.forward = 1 + int(edge.shared_bus[1])
@@ -577,42 +863,56 @@ class Survey:
         return bars or None
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "city",
-        nargs="?",
-        choices=["paris", "como", "berlin", "vienna", *SWISS],
-        default="paris",
+        nargs="*",
+        default=["paris"],
+        help="Survey target(s), including complete @lugano and @como groups",
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
-        "--cache", type=Path, help="Reusable Swiss WFS or Vienna GeoPackage cache"
+        "--cache", type=Path, help="Reusable survey and boundary download cache"
     )
     parser.add_argument(
         "--source",
         type=Path,
         help="Directory of saved pvp-*, dbgt-* or berlin-*.geojson exports or FMZK_WIEN_GP.gpkg",
     )
-    args = parser.parse_args()
-    if args.city in SWISS:
-        if args.source:
-            parser.error("Use --cache for Swiss WFS data")
-        print(
-            stage_swiss(cities[args.city], args.out, args.cache or args.out / "cache")
+    args = parser.parse_args(argv)
+    try:
+        targets = select(args.city)
+    except (KeyError, ValueError) as err:
+        parser.error(f"Unknown survey target: {err}")
+    for city in targets:
+        if (city.group or city.id) not in {"paris", "como", "berlin", "vienna", *SWISS}:
+            parser.error(f"No survey provider for {city.id}")
+    if args.source and (
+        len(targets) != 1 or targets[0].id not in {"paris", "como", "berlin", "vienna"}
+    ):
+        parser.error(
+            "Use --source for one local export, or --cache for regional surveys"
         )
-    elif args.city == "como":
-        print(stage_lombardy(cities[args.city], args.out, args.source))
-    elif args.city == "berlin":
-        print(stage_berlin(cities[args.city], args.out, args.source))
-    elif args.city == "vienna":
-        print(
-            stage_vienna(
-                cities[args.city],
-                args.out,
-                args.cache or args.out / "cache",
-                args.source,
-            )
-        )
-    else:
-        print(stage_paris(args.out, args.source))
+    cache = args.cache or args.out / "cache"
+    borders = args.out / "countries.geojson"
+    if any(c.group and c.id != c.group for c in targets) and not borders.exists():
+        countries.stage(args.out, cache)
+    for city in targets:
+        if city.group in ("lugano", "como") and borders.exists() and not args.source:
+            path = stage_lakes(city, args.out, cache)
+        elif city.id in SWISS:
+            path = stage_swiss(city, args.out, cache)
+        elif city.id == "como":
+            path = stage_lombardy(city, args.out, args.source)
+        elif city.id == "berlin":
+            path = stage_berlin(city, args.out, args.source)
+        elif city.id == "vienna":
+            path = stage_vienna(city, args.out, cache, args.source)
+        else:
+            path = stage_paris(args.out, args.source)
+        print(path, flush=True)
+
+
+if __name__ == "__main__":
+    main()

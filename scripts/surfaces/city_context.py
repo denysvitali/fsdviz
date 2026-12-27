@@ -13,6 +13,7 @@ import osmium
 import shapely as geo
 from build import polygons
 from city import RADIUS
+from city_buildings import building_mesh, fittings
 from pyproj import Transformer
 from scipy.spatial import cKDTree
 
@@ -30,7 +31,7 @@ def number(value):
 def registry(city, gwr, limit):
     if not gwr or city.country != "CH":
         return None
-    canton = {"zurich": "zh", "bern": "be", "lugano": "ti"}.get(city.id)
+    canton = {"zurich": "zh", "bern": "be", "lugano": "ti"}.get(city.group or city.id)
     if not canton:
         return None
     scale = city.scale / RADIUS
@@ -85,6 +86,24 @@ def area_kind(tags):
         return "wood"
     if leisure == "park":
         return "park"
+    if leisure in ("pitch", "track"):
+        # Closed track centrelines enclose a field. Only area=yes traces
+        # the track surface itself. Leave indoor or rooftop areas alone.
+        if (
+            (leisure == "track" and tags.get("area") != "yes")
+            or tags.get("indoor") == "yes"
+            or tags.get("location") in ("indoor", "roof", "rooftop")
+        ):
+            return None
+        surface = tags.get("surface")
+        if surface in ("tartan", "clay", "red_clay", "rubber"):
+            return "court_red"
+        if surface in ("grass", "artificial_turf", "artificial_grass"):
+            return "court_green"
+        if surface in ("asphalt", "concrete", "paving_stones"):
+            return "paving"
+        if surface in ("sand", "gravel", "earth"):
+            return "earth"
     if (
         nature in ("grassland", "heath", "scrub", "wetland")
         or use
@@ -153,6 +172,29 @@ def storefront(tags):
     )
 
 
+def sidelines(shape, tags):
+    """Infer a narrow boundary only on mapped rectangular playing fields.
+    Use the full sports outline so clipping cannot add a line on a tile seam.
+    """
+    if tags.get("leisure") != "pitch" or tags.get("sport") not in (
+        "soccer",
+        "tennis",
+        "basketball",
+        "handball",
+        "volleyball",
+        "field_hockey",
+    ):
+        return
+    for pitch in polygons(shape):
+        if pitch.interiors or pitch.area < 80:
+            continue
+        if pitch.area < 0.95 * geo.minimum_rotated_rectangle(pitch).area:
+            continue
+        edge = pitch.buffer(-0.4, join_style="mitre")
+        if not edge.is_empty:
+            yield from polygons(edge.difference(edge.buffer(-0.1, join_style="mitre")))
+
+
 def scan(path, city, limit):
     """Pass entire multipolygons through libosmium, retaining inner courtyards and islands."""
     source = osmium.FileProcessor(path).with_areas()
@@ -180,7 +222,9 @@ def scan(path, city, limit):
                     (
                         kind,
                         obj.id,
-                        dict(obj.tags) if kind in ("building", "part") else None,
+                        dict(obj.tags)
+                        if kind in ("building", "part", "court_green", "court_red")
+                        else None,
                     )
                 )
         elif obj.is_way():
@@ -246,7 +290,12 @@ def scan(path, city, limit):
             continue
         if not shape.is_valid:
             shape = geo.make_valid(shape)
-        if tags is not None:
+        if kind in ("court_green", "court_red"):
+            plan = shape.simplify(0.1)
+            layers[kind].extend(polygons(plan.intersection(limit)))
+            for line in sidelines(plan, tags):
+                layers["court_white"].extend(polygons(line.intersection(limit)))
+        elif tags is not None:
             for poly in polygons(shape.simplify(0.15)):
                 if poly.area > 2 and poly.intersects(limit):
                     layers[kind].append((poly, ident, tags))
@@ -255,7 +304,7 @@ def scan(path, city, limit):
     return layers
 
 
-def footprints(layers):
+def footprints(layers, heights=None):
     """Let detailed parts replace the corresponding area of their outline."""
     parts = layers["part"]
     index = geo.STRtree([p for p, _, _ in parts])
@@ -271,17 +320,27 @@ def footprints(layers):
     for shape, ident, tags in unique.values():
         cut = []
         raised = []
+        members = []
         for i in index.query(shape, predicate="intersects"):
             part, _, detail = parts[i]
             if not shape.covers(part.representative_point()):
                 continue
             parents[i] = tags
+            members.append(i)
             if number(detail.get("min_height")) or number(
                 detail.get("building:min_level")
             ):
                 raised.append(part)
             else:
                 cut.append(part)
+        if members and heights is not None:
+            # A tower and its lower podium can share a facade treatment.
+            # Keep their measured roof elevations independent.
+            peak = max(number(parts[i][2].get("height")) for i in members)
+            if peak >= 42:
+                heights[ident] = peak
+                for i in members:
+                    heights[parts[i][1]] = peak
         # Roofs and raised arcades can cover a whole outline. In that case
         # extruding it from the ground would fill the space beneath them.
         if (
@@ -299,7 +358,15 @@ def footprints(layers):
         else:
             yield shape, ident, tags
     for i, (shape, ident, tags) in enumerate(parts):
-        yield shape, ident, parents.get(i, {}) | tags
+        parent = parents.get(i, {})
+        if tags.get("roof:shape") and tags["roof:shape"] != parent.get("roof:shape"):
+            # A steeple's roof is independent of the nave below it.
+            parent = {
+                k: v
+                for k, v in parent.items()
+                if k not in ("roof:height", "roof:levels")
+            }
+        yield shape, ident, parent | tags
 
 
 @dataclass(slots=True)
@@ -317,9 +384,13 @@ class Block:
     shop: bool
     residential: bool
     supports: list | None = None
+    permits: tuple = ()
+    belfry: bool = False
+    institutional: bool = False
+    colour: str | None = None
 
 
-def describe(shape, ident, tags, entry, country):
+def describe(shape, ident, tags, entry, country, survey=None, occupied=False, peak=0):
     """Explicit dimensions take precedence over register counts and typology."""
     kind = tags.get("building:part")
     if not kind or kind == "yes":
@@ -339,11 +410,21 @@ def describe(shape, ident, tags, entry, country):
         )
         or shape.area < 34
     )
+    belfry = kind == "bell_tower" or tags.get("tower:type") == "bell_tower"
     church = (
-        kind in ("church", "cathedral", "chapel", "mosque", "synagogue", "bell_tower")
+        belfry
+        or kind in ("church", "cathedral", "chapel", "mosque", "synagogue")
         or entry.use == 1272
     )
-    age = number(tags.get("start_date")) or entry.year
+    shop = (
+        occupied
+        or storefront(tags)
+        or kind in ("retail", "kiosk", "hotel")
+        or entry.use in (1211, 1230)
+    )
+    survey = survey or {}
+    age = number(tags.get("start_date")) or entry.year or survey.get("year")
+    historic = age <= 1914 if age else survey.get("era") == "historic"
     residential = kind in (
         "residential",
         "apartments",
@@ -352,10 +433,57 @@ def describe(shape, ident, tags, entry, country):
         "terrace",
         "semidetached_house",
     ) or entry.use in (1110, 1121, 1122, 1130)
+    institutional = kind in (
+        "public",
+        "government",
+        "civic",
+        "university",
+        "school",
+        "college",
+        "hospital",
+        "kindergarten",
+        "museum",
+        "townhall",
+        "fire_station",
+    ) or tags.get("amenity") in (
+        "school",
+        "university",
+        "kindergarten",
+        "hospital",
+        "courthouse",
+        "townhall",
+        "library",
+        "fire_station",
+        "police",
+    )
     # OSM way areas have even IDs, relations odd. Vary bays independently
     # of that parity and of the row order in the extract.
     seed = (ident >> 1) ^ (ident >> 12)
-    modern = (
+    minimum = round(number(tags.get("building:min_level")))
+    base = number(tags.get("min_height")) or minimum * 3.1
+    total = number(tags.get("height"))
+    floors = round(number(tags.get("building:levels")) or entry.floors)
+    roof = tags.get("roof:shape")
+    if not roof and not small and not church and not base:
+        roof = survey.get("roof")
+    # A low shop and a multi-storey office block can both be tagged
+    # commercial. Require evidence of the roofline as well as the size.
+    commercial = (
+        kind == "commercial"
+        and floors >= 4
+        and not (tags.get("heritage") or tags.get("historic"))
+        and (not age or age >= 1950)
+        and tags.get("building:material") not in ("marble", "sandstone")
+        and (
+            roof == "flat"
+            or (
+                not roof
+                and tags.get("roof:levels") == "0"
+                and not number(tags.get("roof:height"))
+            )
+        )
+    )
+    modern = not historic and (
         kind
         in (
             "office",
@@ -366,24 +494,23 @@ def describe(shape, ident, tags, entry, country):
             "factory",
             "supermarket",
         )
-        or age >= 1950
+        or commercial
+        or (age >= 1950 if age else survey.get("era") == "modern")
     )
-    if small or church or kind in ("tower", "castle", "fortress"):
+    if small and shop and kind in ("kiosk", "yes", "retail", "commercial"):
+        style = "cream"
+    elif small or church or kind in ("tower", "castle", "fortress"):
         style = "masonry"
+    elif tags.get("building:material") == "glass":
+        style = "glass"
     elif kind == "hotel" or tags.get("tourism") == "hotel" or entry.use == 1211:
         style = "hotel"
     # Cladding tags describe the opaque portions of an occupied building.
     # They must not replace several storeys of windows with a solid wall.
-    elif tags.get("historic") or kind in (
-        "townhall",
-        "museum",
-        "public",
-        "government",
-        "university",
-    ):
+    elif tags.get("historic") or (institutional and not modern):
         style = "civic"
-    elif tags.get("building:material") == "glass":
-        style = "office"
+    elif historic:
+        style = ("palace", "cream", "civic")[seed % 3]
     elif modern:
         style = ("flat" if seed % 4 else "cream") if residential else "office"
     elif tags.get("building:material") in ("marble", "sandstone"):
@@ -391,10 +518,18 @@ def describe(shape, ident, tags, entry, country):
     else:
         styles = ["flat", "cream", "civic", "palace", "flat", "cream"]
         style = styles[seed % len(styles)]
-    minimum = round(number(tags.get("building:min_level")))
-    base = number(tags.get("min_height")) or minimum * 3.1
-    total = number(tags.get("height"))
-    floors = round(number(tags.get("building:levels")) or entry.floors)
+    # Surveyed roof medians can include a low rear extension. Reject a
+    # conflict with explicit floors or the base of an elevated volume.
+    measured = survey.get("height") or 0
+    if (
+        not total
+        and not base
+        and (not small or (shop and measured <= 5.7))
+        and not church
+        and 3 <= measured <= 200
+        and (not floors or 2.5 <= measured / floors <= 5.7)
+    ):
+        total = measured
     if not floors and not total:
         if small:
             floors = 1
@@ -411,7 +546,6 @@ def describe(shape, ident, tags, entry, country):
     if kind == "roof":
         total = total or max(base + 0.4, 3.4)
         base = max(0, total - 0.35)
-    roof = tags.get("roof:shape")
     if not roof:
         if (
             small
@@ -424,23 +558,54 @@ def describe(shape, ident, tags, entry, country):
     extra = number(tags.get("roof:height")) or number(tags.get("roof:levels")) * 2.3
     if roof == "flat":
         extra = 0
+    elif not extra and roof in ("onion", "dome", "cone"):
+        aspect = {"onion": 2.35 if belfry else 1.0, "dome": 0.45, "cone": 0.85}
+        extra = min(42, np.sqrt(shape.area) * aspect[roof])
     elif not extra:
         extra = min(4.5, np.sqrt(shape.area) * 0.15)
+        if roof == "mansard":
+            extra = min(4.5, max(2.8, extra * 1.3))
+        if survey and floors and total:
+            extra = min(extra, max(0, total - 2.5 * floors))
     extra = min(extra, max(0, (total - base) * 0.45)) if total else extra
     if not floors:
         floors = min(100, max(1, round((total - base - extra) / 3.4)))
     if not total:
         total = base + floors * (2.9 if small else 3.25) + extra
+    # Infer curtain walls only for tall, modern commercial buildings
+    # with no recorded cladding. Explicit glass also covers low offices.
+    skyline = max(total, peak)
+    if (
+        not tags.get("building:material")
+        and not tags.get("historic")
+        and (not age or age >= 1950)
+        and not historic
+        and roof == "flat"
+        and (
+            (kind == "office" and (floors >= 12 or skyline >= 42))
+            or (style == "hotel" and skyline >= 60)
+        )
+    ):
+        style = "glass"
     material = tags.get("roof:material")
     color = tags.get("roof:colour")
+    if not (material or color):
+        material = survey.get("material")
     cover = "roof"
-    if roof == "flat" or material in ("metal", "tin", "zinc", "concrete"):
+    if material in ("green", "grass", "vegetation"):
+        cover = "roof_green"
+    elif material in ("metal", "tin", "zinc", "concrete"):
         cover = "roof_metal"
     elif (
         material == "slate"
         or color in ("gray", "grey", "darkgrey", "black")
-        or (country == "FR" and not material)
+        or roof == "onion"
+        and not (material or color)
     ):
+        cover = "roof_slate"
+    elif roof == "flat" and not material:
+        cover = "roof_metal"
+    elif country == "FR" and not material:
         cover = "roof_slate"
     if base >= total or total > 500:
         return None
@@ -455,221 +620,14 @@ def describe(shape, ident, tags, entry, country):
         cover,
         tags.get("roof:orientation") == "across",
         seed,
-        storefront(tags) or kind in ("retail", "hotel") or entry.use in (1211, 1230),
+        shop,
         residential,
+        belfry=belfry,
+        institutional=institutional,
+        colour=color.lower()
+        if color and re.fullmatch("#[a-fA-F0-9]{6}", color)
+        else None,
     )
-
-
-def building_mesh(block, level, mesh, fronts):
-    """Wall bays follow complete survey edges. Eaves stay level even on a slope."""
-    shape = block.shape
-    heights = level(geo.get_coordinates(shape))
-    datum = np.median(heights)
-    base = datum + block.bottom
-    # Bury the lowest edge on hillsides, avoiding gaps under walls.
-    floor = base if block.bottom else min(heights.min(), datum) - 0.7
-    eave = max(datum + block.height, heights.max() + 0.6)
-    bottom = (floor - base) * block.floors / (eave - base)
-    if block.supports:
-        # Both parts use one vertical datum. Sloped ground must not open a
-        # vertical gap between the upper storeys and a supporting side wall.
-        ceiling = max(base + (eave - base) / block.floors, heights.max() + 3.9)
-        ceiling = min(ceiling, eave - 0.4)
-        for part in block.supports:
-            wall_mesh(part, block, floor, ceiling, bottom, 1, mesh)
-        floor, bottom = ceiling, 1
-    ends, exterior, width, bays = wall_mesh(
-        shape, block, floor, eave, bottom, block.floors, mesh
-    )
-    if block.bottom or block.supports:
-        roof_mesh(shape, floor, "trim", mesh)
-    if (
-        not block.bottom
-        and not block.supports
-        and block.style not in ("masonry", "marble")
-        and eave - base > 5.5
-    ):
-        for j in np.flatnonzero(exterior & (width >= 3.0)):
-            fronts.append((ends[j], int(bays[j]), block, base, eave))
-    if block.pitch > 0.1 and block.roof != "flat":
-        pitched(block, eave, mesh)
-    else:
-        roof_mesh(shape, eave, block.material, mesh)
-
-
-def wall_mesh(shape, block, floor, eave, bottom, top, mesh):
-    points, ids = geo.get_coordinates(geo.get_rings(shape), return_index=True)
-    i = np.nonzero(ids[1:] == ids[:-1])[0]
-    ends = np.stack([points[i], points[i + 1]], axis=1)
-    width = np.linalg.norm(ends[:, 1] - ends[:, 0], axis=1)
-    bays = np.maximum(
-        1, np.rint(width / (3.74 if block.style in ("office", "civic") else 3.15))
-    )
-    # Door and window textures should not compress into a 20cm return wall.
-    bays = np.where(width < 1.3, width / 5, bays)
-    walls = np.empty((len(ends), 4, 5))
-    walls[:, :, [0, 2]] = ends[:, [0, 1, 0, 1]]
-    walls[:, :, 1] = [floor, floor, eave, eave]
-    walls[:, :, 3] = bays[:, None] * [0, 1, 0, 1] + block.seed % 4
-    walls[:, :, 4] = np.array([bottom, bottom, top, top]) + int(
-        block.bottom > 0 or (block.residential and not block.shop)
-    )
-    mesh("wall_" + block.style, walls[:, [0, 1, 2, 2, 1, 3]].reshape(-1, 5))
-    return ends, ids[i] == 0, width, bays
-
-
-def fittings(fronts, roads, buildings, mesh, prop):
-    """Only fit walls with an unobstructed view of the street. Do this in
-    one batch per tile, so a dense block doesn't require a query per bay."""
-    if not fronts or roads.is_empty:
-        return
-    edges = np.array([f[0] for f in fronts])
-    centers = edges.mean(axis=1)
-    vectors = edges[:, 1] - edges[:, 0]
-    widths = np.linalg.norm(vectors, axis=1)
-    normals = vectors[:, ::-1] * [-1, 1] / widths[:, None]
-    nearest = geo.get_coordinates(
-        geo.get_point(geo.shortest_line(geo.points(centers), roads), 1)
-    )
-    delta = nearest - centers
-    distance = np.linalg.norm(delta, axis=1)
-    visible = (
-        (distance > 0.65)
-        & (distance < 18)
-        & ((delta * normals).sum(axis=1) > distance * 0.68)
-    )
-    ids = np.flatnonzero(visible)
-    if not len(ids):
-        return
-    sight = geo.linestrings(
-        np.stack([centers[ids] + normals[ids] * 0.1, nearest[ids]], axis=1)
-    )
-    visible[ids[buildings.query(sight, predicate="intersects")[0]]] = False
-    shelves = defaultdict(list)
-    for i in np.flatnonzero(visible):
-        (a, b), bays, block, base, eave = fronts[i]
-        n = normals[i]
-        rise = (eave - base) / block.floors
-        shelves["trim"].append((a, b, n, eave, 0.27, 0.0))
-        if block.shop and rise > 2.8 and distance[i] > 1.8:
-            colour = "wine" if block.seed % 3 == 0 else "linen"
-            for j in range(min(bays, 6)):
-                start = a + vectors[i] * (j + 0.05) / bays
-                shelves[colour].append(
-                    (
-                        start,
-                        start + vectors[i] * 0.9 / bays,
-                        n,
-                        base + rise * 0.96,
-                        1.35,
-                        0.4,
-                    )
-                )
-        elif block.style in ("palace", "hotel", "civic") and block.floors >= 3:
-            shelves["trim"].append((a, b, n, base + rise, 0.18, 0.0))
-        if (
-            block.style in ("hotel", "palace")
-            and block.floors >= 3
-            and distance[i] > 1.4
-        ):
-            angle = np.arctan2(-n[1], n[0])
-            for j in range(block.seed % 3, min(8, bays), 3):
-                x, z = a + vectors[i] * (j + 0.5) / bays
-                prop(
-                    "balcony", x, base + rise * 1.04, z, angle, widths[i] * 0.69 / bays
-                )
-    for material, parts in shelves.items():
-        verts = np.zeros((len(parts), 6, 5))
-        for j, (a, b, n, h, depth, fall) in enumerate(parts):
-            q, r = a + n * depth, b + n * depth
-            verts[j, :, 0] = [a[0], b[0], q[0], r[0], q[0], r[0]]
-            verts[j, :, 2] = [a[1], b[1], q[1], r[1], q[1], r[1]]
-            verts[j, :, 1] = h - np.array([0, 0, fall, fall, fall + 0.15, fall + 0.15])
-        mesh(material, verts[:, [0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]].reshape(-1, 5))
-
-
-def triangles(polygon):
-    faces = geo.get_parts(geo.constrained_delaunay_triangles(polygon))
-    return geo.get_coordinates(faces).reshape(-1, 4, 2)[:, :3].reshape(-1, 2)
-
-
-def roof_mesh(shape, height, material, mesh):
-    points = triangles(shape)
-    world = height(points) if callable(height) else np.full(len(points), height)
-    if len(points):
-        uv = points / 7
-        mesh(
-            material,
-            np.column_stack(
-                [points[:, 0], world, points[:, 1], uv - np.floor(uv.mean(axis=0))]
-            ),
-        )
-
-
-def pitched(block, eave, mesh):
-    """Intersect the footprint with roof planes so the ridge never crosses a courtyard."""
-    box = geo.get_coordinates(geo.minimum_rotated_rectangle(block.shape))[:-1]
-    deltas = np.roll(box, -1, axis=0) - box
-    sizes = np.linalg.norm(deltas, axis=1)
-    k = sizes.argmin() if block.across else sizes.argmax()
-    axis = deltas[k] / sizes[k]
-    frame = np.stack([axis, axis[::-1] * [1, -1]])
-    center = box.mean(axis=0)
-    a, b = sizes[k] / 2 + 0.001, sizes[(k + 1) % 4] / 2 + 0.001
-    if block.roof in ("pyramidal", "dome", "onion", "cone"):
-        ridge = 0
-    elif block.roof in ("gabled", "round", "gambrel", "skillion"):
-        ridge = a
-    else:
-        ridge = max(0, a - b)
-    regions = [
-        [[-a, -b], [a, -b], [ridge, 0], [-ridge, 0]],
-        [[-a, b], [a, b], [ridge, 0], [-ridge, 0]],
-    ]
-    if block.roof == "skillion":
-        regions = [[[-a, -b], [a, -b], [a, b], [-a, b]]]
-    elif ridge < a:
-        regions.extend(
-            [
-                [[-a, -b], [-ridge, 0], [-a, b]],
-                [[a, -b], [ridge, 0], [a, b]],
-            ]
-        )
-    planes = geo.polygons(
-        [geo.linearrings(np.array(section) @ frame + center) for section in regions]
-    )
-
-    def heights(xy):
-        if block.roof == "skillion":
-            return eave + block.pitch * np.clip(
-                0.5 + (xy - center) @ frame[1] / (2 * b), 0, 1
-            )
-        u, v = np.abs((xy - center) @ frame.T).T
-        slope = 1 - v / b
-        if ridge < a:
-            slope = np.minimum(slope, (a - u) / (a - ridge))
-        return eave + block.pitch * np.clip(slope, 0, 1)
-
-    cuts = geo.intersection(planes, block.shape)
-    roof_mesh(cuts, heights, block.material, mesh)
-    # Fill exposed gables where an irregular wall intersects a sloping plane.
-    lines = geo.get_parts(geo.intersection(planes, block.shape.boundary))
-    pts, ids = geo.get_coordinates(lines, return_index=True)
-    if len(pts) < 2:
-        return
-    h = heights(pts)
-    i = np.flatnonzero(
-        (ids[:-1] == ids[1:]) & (np.maximum(h[:-1], h[1:]) > eave + 0.025)
-    )
-    if len(i):
-        ij = i[:, None] + [0, 1, 0, 0, 1, 1]
-        y = np.where([0, 0, 1, 1, 0, 1], h[ij], eave)
-        width = np.linalg.norm(pts[i + 1] - pts[i], axis=1)
-        u = width[:, None] / 3 * [0, 1, 0, 0, 1, 1]
-        valid = (h[ij[:, [2, 5]]] > eave + 0.015) & (width[:, None] > 0.015)
-        x, z = pts[ij].transpose(2, 0, 1)
-        faces = np.stack([x, y, z, u, 1 + (y - eave) / 3], axis=-1).reshape(-1, 3, 5)
-        mesh("wall_masonry", faces[valid.ravel()].reshape(-1, 5))
 
 
 def terrain(mesh, surface, points, heights, repeat):
@@ -681,13 +639,24 @@ def terrain(mesh, surface, points, heights, repeat):
 
 
 class Context:
-    def __init__(self, blocks, layers, measured=None, survey=None):
+    def __init__(self, blocks, layers, measured=None, survey=None, inventory=None):
         self.measured = measured
         self.index_blocks(blocks)
         self.passages = layers["passage"]
+        # Higher-priority surfaces cut later ones. Sports lines are part
+        # of the ground, and never enter either renderer's lane paint.
         self.cover = {
             kind: geo.STRtree(layers[kind])
-            for kind in ("wood", "park", "grass", "paving")
+            for kind in (
+                "court_white",
+                "court_red",
+                "court_green",
+                "earth",
+                "paving",
+                "wood",
+                "grass",
+                "park",
+            )
         }
         self.paths = geo.STRtree(layers["path"])
         self.sidewalks = geo.STRtree(
@@ -695,6 +664,11 @@ class Context:
                 line.simplify(0.045).buffer(width / 2, quad_segs=3)
                 for line, width in layers["walk"]
             ]
+        )
+        # Roads.emit raises both surveyed and OSM sidewalks. Use both
+        # indexes for the feet of furniture, including wide promenades.
+        self.walk_indexes = (
+            (self.sidewalks, survey.sidewalks) if survey else (self.sidewalks,)
         )
         self.barriers = {
             kind: geo.STRtree(layers[kind])
@@ -727,6 +701,8 @@ class Context:
                 (pt, "tree", i, None)
                 for i, pt in enumerate(geo.get_coordinates(points[free]))
             )
+        if inventory:
+            inventory.apply(self)
         self.points = geo.STRtree([geo.Point(pt) for pt, *_ in self.objects])
 
     def index_blocks(self, blocks):
@@ -785,7 +761,8 @@ class Context:
 
     def walk_surface(self, pts, dist):
         on_walk = dist <= 1.92
-        on_walk[self.sidewalks.query(pts, predicate="intersects")[0]] = True
+        for index in self.walk_indexes:
+            on_walk[index.query(pts, predicate="intersects")[0]] = True
         return on_walk
 
     def surface(self, i, points, level):
@@ -888,8 +865,7 @@ class Context:
         water = self.banks(tile, level, mesh)
         occupied = roads.union(water)
         areas = {}
-        for kind in ("paving", "wood", "grass", "park"):
-            tree = self.cover[kind]
+        for kind, tree in self.cover.items():
             nearby = tree.geometries[tree.query(tile)]
             if not len(nearby):
                 continue
@@ -907,14 +883,16 @@ class Context:
                     path = geo.union_all(
                         geo.buffer(routes, 0.92, quad_segs=2), grid_size=0.01
                     ).intersection(plan)
-                    pts = ground.triangles(path, tile, step=16).reshape(-1, 2)
+                    pts = ground.triangles(path, tile, step=8).reshape(-1, 2)
                     terrain(mesh, "paving", pts, level(pts) - 0.05, 3)
                     plan = plan.difference(path)
             areas[kind] = plan
-            pts = ground.triangles(plan, tile, step=16).reshape(-1, 2)
+            # Drape against the same eight-metre grid as the base terrain.
+            # Coarser triangles cut across steep slopes and expose the base.
+            pts = ground.triangles(plan, tile, step=8).reshape(-1, 2)
             terrain(
                 mesh,
-                "paving" if kind == "paving" else "grass",
+                "grass" if kind in ("wood", "park") else kind,
                 pts,
                 level(pts) - 0.05,
                 5,
@@ -1031,8 +1009,12 @@ class Context:
         for index in (self.solids, self.water):
             skip[index.query(pts, predicate="dwithin", distance=clear)[0]] = True
         bases = level(geo.get_coordinates(pts)) - 0.32
-        for area in areas.values():
-            bases[geo.contains(area, pts)] += 0.27
+        for name, area in areas.items():
+            inside = geo.contains(area, pts)
+            bases[inside] += 0.27
+            if name.startswith("court_"):
+                # Tall crowns beside a fence can project into the field.
+                skip |= inside & np.array([kind == "tree" for _, kind, _ in objects])
         walk = self.walk_surface(pts, distance)
         bases[walk] = level(geo.get_coordinates(pts[walk])) + 0.13
         for i, (pt, kind, size) in enumerate(objects):
@@ -1040,6 +1022,8 @@ class Context:
                 continue
             if kind == "tree":
                 prop("tree", pt[0], bases[i] - 0.05, pt[1], 0, size)
+            elif kind == "post" and distance[i] <= 25:
+                prop(kind, pt[0], bases[i], pt[1], 0, size)
             elif distance[i] <= 25:
                 dx, dz = np.diff(
                     geo.get_coordinates(geo.shortest_line(roads, pts[i])), axis=0
@@ -1047,14 +1031,23 @@ class Context:
                 prop(kind, pt[0], bases[i], pt[1], np.arctan2(-dz, dx), size)
 
 
-def read(path, city, gwr=None, canopy=None, survey=None):
+def read(path, city, gwr=None, canopy=None, survey=None, photos=None):
     d = city.radius + 160
     limit = geo.box(-d, -d, d, d)
     layers = scan(path, city, limit)
     register = registry(city, gwr, limit)
+    inventory = None
+    if survey and survey.context:
+        from municipal import Inventory
+
+        inventory = Inventory(city, survey.context)
     blocks = []
-    shops = geo.STRtree(layers["shop"])
-    for shape, ident, tags in footprints(layers):
+    # A licensed shop or terrace can occupy a small, otherwise untagged
+    # pavilion. Resolve occupancy before choosing its ground-floor material.
+    permits = list(geo.points(inventory.shops)) if inventory else []
+    shops = geo.STRtree(layers["shop"] + permits)
+    heights = {}
+    for shape, ident, tags in footprints(layers, heights):
         if not limit.contains(shape.centroid):
             continue
         entry = frontage.Building()
@@ -1065,9 +1058,31 @@ def read(path, city, gwr=None, canopy=None, survey=None):
                     register.index.geometries[idx], shape.centroid
                 ).argmin()
                 entry = register.entries[idx[i]]
-        block = describe(shape, ident, tags, entry, city.country)
+        data = inventory.building(shape) if inventory else None
+        occupied = bool(len(shops.query(shape, predicate="intersects")))
+        block = describe(
+            shape,
+            ident,
+            tags,
+            entry,
+            city.country,
+            data,
+            occupied,
+            heights.get(ident, 0),
+        )
         if block:
-            block.shop |= bool(len(shops.query(shape, predicate="intersects")))
             blocks.append(block)
-    measured = canopy_data.combine(city, canopy, layers["point"]) if canopy else None
-    return Context(blocks, layers, measured, survey)
+    measured = None
+    if canopy:
+        measured = canopy_data.combine(
+            city,
+            canopy,
+            layers["point"],
+            layers["wood"] + layers["park"],
+            layers["path"],
+            photos=photos,
+            walks=layers["walk"],
+            water=layers["lake"] + layers["water"],
+            sidewalks=survey.sidewalks if survey else None,
+        )
+    return Context(blocks, layers, measured, survey, inventory)

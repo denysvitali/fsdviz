@@ -24,10 +24,12 @@ class ExtractTests(unittest.TestCase):
         self.place = cities["zurich"]
         self.outer = replace(self.place, id="zurich-north", lat=self.place.lat + 0.1)
 
-    def pbf(self, filename="source.osm.pbf", broken=False):
+    def pbf(self, filename="source.osm.pbf", broken=False, timestamp=None):
         path = self.folder / filename
         header = osmium.io.Header()
         header.add_box(osmium.osm.Box(*self.place.bounds(1200)))
+        if timestamp:
+            header.set("osmosis_replication_timestamp", timestamp)
         with osmium.SimpleWriter(str(path), header=header) as writer:
             for ident, dx in [(1, 0), (12_000_000_001, 0.001)]:
                 writer.add_node(
@@ -43,6 +45,67 @@ class ExtractTests(unittest.TestCase):
             if broken:
                 writer.add_way(osmium.osm.mutable.Way(id=2, nodes=[1, 5]))
         return path
+
+    def test_mosaic_rejects_mixed_or_unknown_snapshots_before_clipping(self):
+        west = self.pbf("west.osm.pbf", timestamp="2025-01-01T00:00:00Z")
+        east = self.pbf("east.osm.pbf", timestamp="2025-01-02T00:00:00Z")
+        missing = self.pbf()
+
+        def prepare(paths):
+            list(extract.mosaics(self.folder, [self.place], paths, 32))
+
+        with patch("network_extract.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "timestamps differ"):
+                prepare([west, east])
+            with self.assertRaisesRegex(ValueError, "timestamped"):
+                prepare([west, missing])
+            with self.assertRaisesRegex(ValueError, "distinct"):
+                prepare([west, west])
+            with self.assertRaisesRegex(ValueError, "city outputs"):
+                prepare([west, self.pbf("zurich.osm.pbf")])
+            run.assert_not_called()
+
+    def test_mosaic_clips_first_pins_the_merge_and_forwards_replication_time(self):
+        stamp = "2025-01-01T00:00:00Z"
+        west = self.pbf("west.osm.pbf", timestamp=stamp)
+        east = self.pbf("east.osm.pbf", timestamp=stamp)
+        region = self.folder / "cache"
+
+        def run(command, **kw):
+            if command[0] == "osmconvert":
+                self.assertIn("--complete-ways", command)
+                self.assertIn("--complete-multipolygons", command)
+                self.assertNotIn("--drop-relations", command)
+                shutil.copyfile(command[1], command[-1].removeprefix("-o="))
+            else:
+                self.assertEqual(command[:2], ["osmium", "merge"])
+                self.assertNotIn(west, command)
+                self.assertNotIn(east, command)
+                self.assertIn(
+                    f"--output-header=osmosis_replication_timestamp={stamp}", command
+                )
+                shutil.copyfile(command[2], command[-1])
+
+        with patch("network_extract.subprocess.run", side_effect=run) as call:
+
+            def prepare(a, b, target, dry=False):
+                rows = list(extract.mosaics(region, [target], [a, b], 64, dry))
+                return rows[0][1]
+
+            with self.assertRaisesRegex(ValueError, "cover"):
+                prepare(west, east, self.outer)
+            planned = prepare(west, east, self.place, True)
+            call.assert_not_called()
+            output = prepare(west, east, self.place)
+            self.assertEqual(planned, output)
+            self.assertTrue(output.is_file())
+            self.assertEqual(call.call_count, 3)
+            smaller = replace(self.place, radius=1024)
+            self.assertEqual(prepare(east, west, smaller), output)
+            self.assertEqual(call.call_count, 3)
+            east.touch()
+            prepare(west, east, smaller)
+            self.assertEqual(call.call_count, 6)
 
     def test_full_apron_and_holes_determine_which_source_covers_the_batch(self):
         def feature(key, shape, **attributes):

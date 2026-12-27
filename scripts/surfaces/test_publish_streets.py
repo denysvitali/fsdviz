@@ -126,3 +126,19 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing regional coverage"):
             publish([self.b], self.out)
         self.assertFalse((self.out / "index.json").exists())
+
+    def test_illustrative_parking_never_reaches_the_car_renderer(self):
+        bounds = (0, 0, 10, 10)
+        layers = {
+            "coverage": [{"geometry": geo.box(*bounds)}],
+            "car": [{"geometry": geo.Point(5, 5)}],
+        }
+        self.new["live"][0][2] = store(
+            self.b / "alpha", live.encode(layers, bounds), "zst"
+        )
+        (self.b / "index.json").write_bytes(
+            compact({"version": 1, "cities": {"alpha": self.new}})
+        )
+        with self.assertRaisesRegex(ValueError, "Simulated cars"):
+            publish([self.b], self.out)
+        self.assertFalse((self.out / "index.json").exists())

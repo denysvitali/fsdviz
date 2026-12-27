@@ -53,6 +53,27 @@ class CrossingTests(unittest.TestCase):
         )
         self.assertTrue(choker(street(width="6"), *frame)[0].is_empty)
 
+    def test_choker_kerbs_cannot_become_partial_zebra_bars(self):
+        from unittest.mock import Mock, patch
+
+        from city import cities
+        from city_roads import Roads
+        from ortho_paint import Pattern
+
+        edge = street(width="9")
+        edge.a, edge.b, edge.bay = 1, 2, None
+        edge.crossings = edge.chokers = [(30, 0)]
+        edge.crossing_types = ["zebra"]
+        edge.signal_directions = edge.islands = []
+        aerial = Mock()
+        aerial.crossing.return_value = Pattern(-0.1, -3.05, 7, 1.005, -0.03, 0, 3.8)
+        with patch.object(Roads, "_grades"):
+            roads = Roads(cities["berlin"], [edge], None, aerial=aerial)
+        bars = roads.paint["cross"]
+        self.assertEqual(len(bars), 5)
+        self.assertTrue(all(roads.asphalt[0].covers(bar) for bar in bars))
+        self.assertAlmostEqual(roads.crossings[0][0][0], 29.9)
+
     def test_crosswalk_style_and_rotation(self):
         frame = self.point, self.right, -self.east
         bars = list(crosswalk("DE", 3, "zebra", *frame))
@@ -94,6 +115,45 @@ class CrossingTests(unittest.TestCase):
         edge.signals = [(40, 0)]
         self.assertEqual(len(hatched_refuge("DE", edge, line, 30)[1]), 4)
         self.assertEqual(hatched_refuge("AT", edge, line, 30), ([], []))
+
+    def test_aerial_hatching_is_measured_independently_on_each_side(self):
+        from unittest.mock import Mock
+
+        edge = street()
+        line = geo.LineString(edge.points)
+        edge.islands = [self.point]
+        x, y = np.meshgrid(np.arange(-33, 34) / 10, np.arange(-25, 126) / 10)
+        width = 1.2 - 0.15 * y
+        border = (abs(abs(x) - width) < 0.10) & (y >= 0)
+        stripes = (abs(x) < width) & (y > 0) & (abs((y - x) % 1.3 - 0.65) < 0.16)
+        aerial = Mock()
+
+        def crop(mask):
+            return np.where(mask[:, :, None], 205, 105)
+
+        # A single bright divider on one approach cannot create a wedge.
+        aerial.patch.side_effect = [crop(abs(x) < 0.1), crop(border | stripes)]
+        wipe, paint = hatched_refuge("DE", edge, line, 30, aerial)
+        self.assertEqual(len(wipe), 1)
+        self.assertGreaterEqual(len(paint), 4)
+        for part in paint:
+            self.assertTrue(part.is_valid)
+            self.assertGreater(part.bounds[0], 33.8)
+            self.assertLess(part.bounds[2], 43)
+        # The two converging borders alone do not justify diagonal strokes.
+        aerial.patch.side_effect = [crop(border), crop(border)]
+        self.assertEqual(len(hatched_refuge("DE", edge, line, 30, aerial)[1]), 2)
+        aerial.patch.side_effect = [crop(x > 10), crop(x > 10)]
+        wipe, paint = hatched_refuge("DE", edge, line, 30, aerial)
+        self.assertEqual(len(wipe), 2)
+        self.assertFalse(paint)
+        # Missing coverage leaves the original mapped fallback untouched.
+        aerial.patch.side_effect = None
+        aerial.patch.return_value = np.zeros((151, 67, 3), np.uint8)
+        self.assertEqual(
+            hatched_refuge("DE", edge, line, 30, aerial),
+            hatched_refuge("DE", edge, line, 30),
+        )
 
     def test_table_triangles_follow_approach_directions(self):
         edge = street()
@@ -139,3 +199,12 @@ class CrossingTests(unittest.TestCase):
             self.assertEqual(p.centroid.y > 0, p.centroid.x > 30)
         self.assertFalse(turn_arrows(street(), line))
         self.assertFalse(turn_arrows(edge, geo.LineString([(0, 0), (10, 0)])))
+
+    def test_tile_clipped_through_one_ramp_has_no_empty_deck(self):
+        road = geo.box(25, -3, 26, 3)
+        deck, _ = raised_surface(
+            road, lambda xy: xy[:, 1], [(self.point, self.east, 3)]
+        )
+        self.assertAlmostEqual(deck.area, road.area)
+        self.assertTrue(all(face.area > 0 for face in deck.geoms))
+        self.assertAlmostEqual(geo.segmentize(deck, 6).area, road.area)

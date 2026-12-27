@@ -3,6 +3,8 @@
 Requires osmconvert (osmctools) and the Python dependencies. Keep source and
 cache outside the checkout. Reuse a pinned cache or pass --refresh to check
 upstream. Repeated --source options override a city, @group, country, or the batch.
+For a border, supply multiple --mosaic files from a single snapshot. This
+also needs osmium-tool. Only local windows are clipped and merged.
 """
 
 import argparse
@@ -35,7 +37,7 @@ class Region:
 
 @dataclass(frozen=True)
 class Block:
-    """A shared clip of up to sixteen neighbouring 2 × 2 shards."""
+    """The bounds of a shared clip, including each member's apron."""
 
     id: str
     places: list[city.City]
@@ -202,19 +204,24 @@ def metadata(path):
         return {}
 
 
+def extent(header):
+    box = header.box()
+    if box.valid():
+        a, b = box.bottom_left, box.top_right
+        return geo.box(a.lon, a.lat, b.lon, b.lat)
+    return None
+
+
 def verify(path, place):
     """Reject a wrong source before it can replace a working cached file."""
     with osmium.io.Reader(
         osmium.io.File(str(path), "pbf"), osmium.osm.NOTHING
     ) as reader:
-        box = reader.header().box()
-        if box.valid():
-            a, b = box.bottom_left, box.top_right
-            extent = geo.box(a.lon, a.lat, b.lon, b.lat)
-            if not extent.buffer(1e-6).covers(geo.box(*place.bounds(APRON))):
-                raise ValueError(
-                    f"{path.name} does not cover {place.id} plus its apron"
-                )
+        region = extent(reader.header())
+        if region is not None and not region.buffer(1e-6).covers(
+            geo.box(*place.bounds(APRON))
+        ):
+            raise ValueError(f"{path.name} does not cover {place.id} plus its apron")
 
 
 class Highways(osmium.SimpleHandler):
@@ -315,6 +322,132 @@ def fetch(path, url, place, refresh=False):
     info.unlink(missing_ok=True)
 
 
+def convert(source, target, bounds, memory):
+    subprocess.run(
+        [
+            "osmconvert",
+            source,
+            "--complete-ways",
+            "--complete-multipolygons",
+            f"--hash-memory={memory}",
+            f"-b={bounds}",
+            f"-o={target}",
+        ],
+        check=True,
+        cwd=target.parent,
+    )
+
+
+def merge(folder, block, sources, timestamp, memory):
+    """Clip sequentially before merging. Never materialize a whole-country union."""
+    output = folder / f"{block.id}.osm.pbf"
+    stamp = output.with_suffix(".json")
+    bounds = block.bounds(APRON)
+    key = {
+        "version": 1,
+        "inputs": {str(p): identity(p) for p in sources},
+        "timestamp": timestamp,
+        "memory": memory,
+    }
+    previous = metadata(stamp)
+    stored_bounds = previous.get("bounds")
+    if (
+        output.is_file()
+        and previous.get("file") == identity(output)
+        and all(previous.get(k) == v for k, v in key.items())
+        and isinstance(stored_bounds, list)
+        and len(stored_bounds) == 4
+        and all(isinstance(v, (float, int)) for v in stored_bounds)
+        and geo.box(*stored_bounds).covers(geo.box(*bounds))
+    ):
+        return output
+    folder.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        box = ",".join(f"{coord:.8f}" for coord in bounds)
+        parts = []
+        for i, src in enumerate(sources):
+            part = Path(tmp) / f"{i}.osm.pbf"
+            convert(src, part, box, memory)
+            parts.append(part)
+        merged = Path(tmp) / output.name
+        subprocess.run(
+            [
+                "osmium",
+                "merge",
+                *parts,
+                f"--output-header=osmosis_replication_timestamp={timestamp}",
+                "-o",
+                merged,
+            ],
+            check=True,
+        )
+        verify(merged, block)
+        if any(identity(p) != key["inputs"][str(p)] for p in sources):
+            raise ValueError(f"Source changed during merge of {block.id}")
+        merged.replace(output)
+        write(
+            stamp,
+            json.dumps({**key, "bounds": bounds, "file": identity(output)}).encode(),
+        )
+    return output
+
+
+def mosaics(cache, places, paths, memory, dry=False):
+    """Plan same-time regional snapshots. Sequence numbers vary by country."""
+    sources = sorted({p.expanduser().resolve() for p in paths})
+    if len(sources) < 2:
+        raise ValueError("Use --mosaic once for each of at least two distinct PBFs")
+    if any((cache / f"{p.id}.osm.pbf").resolve() in sources for p in places):
+        raise ValueError("Mosaic inputs must differ from city outputs")
+    times = set()
+    regions = {}
+    for path in sources:
+        with osmium.io.Reader(str(path), osmium.osm.NOTHING) as reader:
+            header = reader.header()
+            timestamp = header.get("osmosis_replication_timestamp") or header.get(
+                "timestamp"
+            )
+            if header.has_multiple_object_versions or not timestamp:
+                raise ValueError(
+                    f"Expected a timestamped, non-history snapshot for {path}"
+                )
+            times.add(timestamp)
+            regions[path] = extent(header)
+    if len(times) != 1:
+        raise ValueError(f"Mosaic snapshot timestamps differ: {sorted(times)}")
+    timestamp = times.pop()
+    # The 32 × 32 z14 grid bounds the size of a mixed-country PBF. The
+    # normal 8 × 8 block and final per-shard validation stages still apply.
+    groups = defaultdict(list)
+    for place in places:
+        key = f"{place.core[0] // 32}-{place.core[1] // 32}" if place.core else place.id
+        groups[key].append(place)
+    for key, members in groups.items():
+        block = Block(key, members)
+        scope = geo.box(*block.bounds(APRON))
+        local = [
+            p for p in sources if regions[p] is None or regions[p].intersects(scope)
+        ]
+        if all(regions[p] is not None for p in local):
+            coverage = geo.union_all([regions[p] for p in local]).buffer(1e-6)
+            for place in members:
+                if not coverage.covers(geo.box(*place.bounds(APRON))):
+                    raise ValueError(f"Mosaic does not cover {place.id} plus its apron")
+        if len(local) == 1:
+            output = local[0]
+        else:
+            identifier = hashlib.sha256(b"\0".join(map(bytes, local))).hexdigest()[:16]
+            block = Block(f"{identifier}-{key}", members)
+            folder = cache / "mosaics"
+            if dry:
+                output = folder / f"{block.id}.osm.pbf"
+                print("Merge", timestamp, *local, "into", output)
+            else:
+                output = merge(folder, block, local, timestamp, memory)
+        for place in members:
+            yield place, output, None
+
+
 def extract(cache, place, source, memory=512, block=None):
     output = cache / f"{place.id}.osm.pbf"
     if source.resolve() == output.resolve():
@@ -342,19 +475,7 @@ def extract(cache, place, source, memory=512, block=None):
     # Isolated scratch directories also keep osmconvert's passes off /tmp.
     with tempfile.TemporaryDirectory(dir=cache) as tmp:
         part = Path(tmp) / output.name
-        subprocess.run(
-            [
-                "osmconvert",
-                clip,
-                "--complete-ways",
-                "--complete-multipolygons",
-                f"--hash-memory={memory}",
-                f"-b={bounds}",
-                f"-o={part}",
-            ],
-            check=True,
-            cwd=tmp,
-        )
+        convert(clip, part, bounds, memory)
         verify(part, place)
         # Validate every final extract. Building a second node index over a
         # whole intermediate block would defeat the bounded-memory compiler.
@@ -371,12 +492,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cities", nargs="+")
     parser.add_argument("--cache", required=True, type=Path)
-    parser.add_argument(
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument(
         "--source",
         action="append",
         default=[],
         metavar="[ID=]FILE",
         help="PBF for a city, @group, country or the batch. Repeat as needed.",
+    )
+    inputs.add_argument(
+        "--mosaic",
+        action="append",
+        type=Path,
+        metavar="PBF",
+        help="Merge sorted, same-time extracts across borders. Repeat per input.",
     )
     parser.add_argument("--config", type=Path, help="JSON list of additional cities")
     parser.add_argument(
@@ -401,9 +530,16 @@ def main():
     cache = args.cache.resolve()
     folder = cache / "source"
     folder.mkdir(parents=True, exist_ok=True)
-    local = overrides(places, args.source)
+    if args.mosaic:
+        if not args.plan and not shutil.which("osmium"):
+            parser.error("Install osmium-tool for --mosaic")
+        assignments = list(
+            mosaics(cache, places, args.mosaic, args.hash_memory, args.plan)
+        )
+    else:
+        local = overrides(places, args.source)
+        assignments = list(plan(folder, places, local, args.refresh))
     done = set()
-    assignments = list(plan(folder, places, local, args.refresh))
     shared = blocks(assignments)
     for place, source, url in assignments:
         block = shared.get(place.id)

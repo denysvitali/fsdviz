@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 import shapely as geo
-from city import RADIUS, TILE, Z14, City
+from city import Z14, block
 
 
 def area(bbox, footprint):
@@ -67,20 +67,8 @@ def shards(group, name, country, shape):
         selected = geo.covers(shape, boxes)
         border = ~selected & geo.intersects(shape, boxes)
         selected[border] = geo.relate_pattern(shape, boxes[border], "2********")
-        latitude = lat(y + 1)
-        side = 2 * math.pi * RADIUS * math.cos(math.radians(latitude)) / Z14
-        radius = math.ceil(side / TILE + 1) * TILE
         for x in xs[selected].tolist():
-            yield City(
-                f"{group}-{x}-{y}",
-                name,
-                country,
-                latitude,
-                lon(x + 1),
-                radius,
-                core=[x, y, x + 2, y + 2],
-                group=group,
-            )
+            yield block(group, name, country, x, y)
 
 
 def write(path, places):

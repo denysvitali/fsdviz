@@ -36,8 +36,7 @@ def read(city, directory):
     ):
         return None
 
-    # Recover surveyed surfaces before clipping. Snap to a few millimetres to
-    # keep shared edges coincident after transforming float32 triangle soup.
+    # Recover surveyed surfaces before clipping.
     data = np.frombuffer(
         gzip.decompress((directory / "street.bin").read_bytes()), "<f4"
     ).reshape(-1, 5)
@@ -47,9 +46,7 @@ def read(city, directory):
         if key in ("asphalt", "white", "yellow"):
             xy = data[start : start + count, ::2][:, :2].astype(float) * scale + offset
             triangles = geo.polygons(xy.reshape(-1, 3, 2))
-            shapes[key] = geo.union_all(
-                triangles[geo.area(triangles) > 1e-6], grid_size=0.002
-            ).simplify(0.008)
+            shapes[key] = recover(triangles, key == "asphalt")
         start += count
 
     def world_site(x, z):
@@ -64,6 +61,17 @@ def read(city, directory):
     return Detail(path, route[:, 1] + datum, shapes, props)
 
 
+def recover(triangles, asphalt):
+    shape = geo.union_all(triangles[geo.area(triangles) > 1e-6], grid_size=0.002)
+    if asphalt:
+        # Float32 triangles use different subdivisions at neighbouring
+        # scan strips. A millimetre-wide slit would extrude two full kerbs
+        # across the road. Close sub-pixel gaps *before* simplifying. Never
+        # close holes in lettering or bridge the gap between two paint lines.
+        shape = shape.buffer(0.015, quad_segs=2).buffer(-0.015, quad_segs=2)
+    return shape.simplify(0.008)
+
+
 class Detail:
     def __init__(self, path, heights, shapes, props):
         self.path = path
@@ -73,13 +81,25 @@ class Detail:
         self.street = shapes["asphalt"].intersection(self.area)
         self.walk = center.buffer(23, quad_segs=4, cap_style="flat")
         geo.prepare(self.walk)
+        # The quay curves away from the road and back again. Keep entire
+        # surveyed railing runs, including the gaps at landing stages.
+        self.rails = geo.STRtree([geo.Point(p) for k, p, *_ in props if k == "rail"])
         self.paint = {k: shapes[k].intersection(self.area) for k in ("white", "yellow")}
         self.props = defaultdict(list)
         for key, point, angle, size in props:
-            if geo.contains_xy(self.walk, *point):
+            if key == "rail" or geo.contains_xy(self.walk, *point):
                 self.props[tuple(np.floor(point / TILE).astype(int))].append(
                     (key, point, angle, size)
                 )
+
+    def replaces(self, key, x, z):
+        if key == "balcony":
+            return False
+        if geo.contains_xy(self.walk, x, z):
+            return True
+        return key == "rail" and bool(
+            self.rails.query(geo.Point(x, z), predicate="dwithin", distance=2.5).size
+        )
 
     def fit(self, roads):
         ids = roads.index.query(self.area, predicate="intersects")
@@ -128,7 +148,7 @@ class Detail:
             p = geo.Point(point)
             gap = p.distance(paved)
             if key not in ("drain", "pontoon") and gap < (
-                0.85 if key == "tree" else 0.15
+                1.01 if key == "tree" else 0.15
             ):
                 continue
             if (

@@ -11,19 +11,21 @@ import hashlib
 import json
 import struct
 from collections import defaultdict
-from dataclasses import asdict
 from pathlib import Path
 
 import city_context
 import city_detail
+import land_colour
 import network
 import numpy as np
+import ortho_paint
 import road_survey
 import shapely as geo
 from city import TILE, select
 from city_light import Light
 from city_roads import Roads, lanes
 from city_terrain import Terrain
+from countries import Countries
 from live import Live
 
 
@@ -47,9 +49,13 @@ def publish(directory, data, extension="bin"):
     return key
 
 
-def graph(roads):
+def graph(roads, shared=False):
     nodes, names, records = {}, {}, []
     for e, line in zip(roads.edges, roads.lines, strict=True):
+        offsets = lanes(e)
+        if e.corridor is not None:
+            line = e.corridor.path
+            offsets = (e.corridor.offset,) * 2
         xy = geo.get_coordinates(geo.segmentize(line, 8))
         y = roads.terrain.level(xy)
         xyz = np.column_stack([xy[:, 0], y, xy[:, 1]])
@@ -62,7 +68,10 @@ def graph(roads):
                 names.setdefault(e.name, len(names)),
                 round(e.width * 100),
                 points.ravel().tolist(),
-                *lanes(e),
+                *offsets,
+                # Adjacent regions split a road at different local nodes.
+                # Retain its public OSM way ID for an unambiguous handoff.
+                *([e.way, int(e.highway == "service")] if shared else []),
             ]
         )
     return {"names": list(names), "edges": records}
@@ -112,7 +121,9 @@ def encode(points, origin, stride):
 def parking(path, city, roads, scenery):
     """Orient each parked car to its bay and the local slope."""
     cells = defaultdict(list)
-    candidates = network.parked(path, city, roads.edges, roads.survey)
+    candidates = network.parked(
+        path, city, roads.edges, roads.survey, roads.parking_rows
+    )
     if not candidates:
         return cells
     x, z, angle = np.array(candidates).T
@@ -169,11 +180,7 @@ def cell(i, j, roads, scenery, light, cars, live):
         )
 
     def prop(key, px, py, pz, angle, size=1):
-        if (
-            roads.detail
-            and key != "balcony"
-            and geo.contains_xy(roads.detail.walk, px, pz)
-        ):
+        if roads.detail and roads.detail.replaces(key, px, pz):
             return
         record(key, px, py, pz, angle, size)
 
@@ -198,9 +205,9 @@ def cell(i, j, roads, scenery, light, cars, live):
     chunks = [quantized(np.rint((ground - 0.32) * 100) - base * 100).tobytes()]
     meshes = []
     for key, values in sorted(layers.items()):
-        # Ground texture coordinates derive from position. Only facades
-        # require independent coordinates for windows and storeys.
-        stride = 5 if key.startswith("wall_") else 3
+        # Most UVs derive from position. Facades need bay coordinates,
+        # and sampled roofs carry the two words of their registered colour.
+        stride = 5 if key.startswith("wall_") or key == "roof_sampled" else 3
         size, data = encode(values, origin, stride)
         meshes.append([key, len(values), size, stride])
         chunks.append(data)
@@ -210,22 +217,45 @@ def cell(i, j, roads, scenery, light, cars, live):
 
 
 def build(
-    city, cache, out, gwr=None, canopy=None, survey_folder=None, detail_folder=None
+    city,
+    cache,
+    out,
+    gwr=None,
+    canopy=None,
+    survey_folder=None,
+    detail_folder=None,
+    photos=None,
 ):
     path = cache / f"{city.id}.osm.pbf"
     terrain = Terrain(city, cache / "dem")
     survey = road_survey.load(city, survey_folder)
     detail = city_detail.read(city, detail_folder)
-    roads = Roads(
-        city,
-        network.read(path, city, survey),
-        terrain,
-        network.trams(path, city),
-        survey,
-        detail,
-    )
-    scenery = city_context.read(path, city, gwr, canopy, survey)
+    countries = Countries(city, survey_folder)
+    background = []
+    with ortho_paint.survey(city, photos) as aerial:
+        roads = Roads(
+            city,
+            network.read(path, city, survey, background),
+            terrain,
+            network.trams(path, city),
+            survey,
+            detail,
+            aerial,
+            countries,
+        )
+        if aerial:
+            print(
+                f"{city.id}: registered {aerial.detected} of {aerial.checked} zebra crossings"
+                f" and {aerial.stops} stop lines from aerial images, {aerial.solids} solid approaches",
+                flush=True,
+            )
+    scenery = city_context.read(path, city, gwr, canopy, survey, photos=photos)
     scenery.clear_roads(roads.asphalt)
+    colour = land_colour.surface(terrain, photos)
+    land_colour.roofs(scenery.blocks, colour)
+    surface = land_colour.webp(colour)
+    del colour
+    roads.add_background(background, scenery)
     light = Light(city, scenery)
     live = Live(city, roads, scenery)
     cars = parking(path, city, roads, scenery)
@@ -234,7 +264,7 @@ def build(
         f"{city.id}: {len(roads.edges)} edges, {km:.1f} km, {len(scenery.blocks)} buildings",
         flush=True,
     )
-    data = graph(roads)
+    data = graph(roads, shared=bool(city.core))
     packs = defaultdict(list)
     n = city.radius // TILE
     for j in range(-n, n):
@@ -262,7 +292,8 @@ def build(
     maps = [[x, y, publish(directory, blob, "zst")] for x, y, blob in live.packs()]
     print(city.id, len(maps), "regional tiles", flush=True)
     return {
-        **asdict(city),
+        **city.metadata(),
+        **({"countries": countries.names} if len(countries.names) > 1 else {}),
         "tile": TILE,
         "km": round(km, 1),
         "buildings": len(scenery.blocks),
@@ -272,6 +303,7 @@ def build(
         "elevation": publish(directory, compressed(elev)),
         "photo": publish(directory, photo, "webp"),
         "shade": publish(directory, light.webp(), "webp"),
+        "surface": publish(directory, surface, "webp"),
         "live": maps,
     }
 
@@ -286,6 +318,9 @@ def main():
     )
     ap.add_argument("--config", type=Path)
     ap.add_argument("--canopy", type=Path, help="Canopy rasters and tree inventories")
+    ap.add_argument(
+        "--photos", type=Path, help="Projected 1 km orthophoto tiles by city"
+    )
     ap.add_argument("--survey", type=Path, help="Surveyed road and crossing polygons")
     ap.add_argument(
         "--detail", type=Path, help="Local street survey (e.g. public/riva)"
@@ -299,7 +334,14 @@ def main():
     )
     for city in select(args.cities, args.config):
         index["cities"][city.id] = build(
-            city, args.cache, args.out, args.gwr, args.canopy, args.survey, args.detail
+            city,
+            args.cache,
+            args.out,
+            args.gwr,
+            args.canopy,
+            args.survey,
+            args.detail,
+            args.photos,
         )
         pending = manifest.with_suffix(".tmp")
         pending.write_bytes(compact(index) + b"\n")

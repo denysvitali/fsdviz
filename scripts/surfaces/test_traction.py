@@ -46,7 +46,7 @@ class TractionTests(unittest.TestCase):
     def test_live_tiles_store_metres_as_millimetres(self):
         city = City("test", "Test", "CH", 47.3769, 8.5417, radius=256)
         roads = SimpleNamespace(lines=[], crossings=[], traction=self.trams)
-        live = Live(city, roads, SimpleNamespace(solids=geo.STRtree([])))
+        live = Live(city, roads, SimpleNamespace(solids=geo.STRtree([]), cover={}))
         gauges = set()
         for _, _, data in live.packs():
             tile = mvt.decode(zstandard.ZstdDecompressor().decompress(data))

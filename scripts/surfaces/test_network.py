@@ -10,6 +10,7 @@ import osmium
 import shapely as geo
 from city import cities
 from network import (
+    background_road,
     bay_places,
     footprint,
     parked,
@@ -59,6 +60,7 @@ class NetworkTests(unittest.TestCase):
             # Geometrically crossing at x=-10, with no common node.
             ([7, 8], {"highway": "primary", "bridge": "yes"}),
             ([2, 6], {"highway": "service", "access": "private"}),
+            ([1, 6], {"highway": "residential", "access": "private", "width": "4"}),
             (
                 [1, 2],
                 {"railway": "tram", "gauge": "1435", "electrified": "contact_line"},
@@ -84,6 +86,12 @@ class NetworkTests(unittest.TestCase):
             self.assertAlmostEqual(tracks[0].line.length, 30, delta=0.01)
             edges = read(path, city)
             self.assertEqual(read(path, city), edges)
+            backdrop = []
+            self.assertEqual(read(path, city, background=backdrop), edges)
+            self.assertEqual(len(backdrop), 1)
+            line, width = backdrop[0]
+            self.assertEqual(width, 4)
+            np.testing.assert_allclose(line.coords, [points[0], points[5]], atol=0.01)
         self.assertEqual([(e.a, e.b) for e in edges], [(1, 3), (3, 5), (3, 6)])
         left, right, side = edges
         self.assertFalse(left.oneway)
@@ -98,6 +106,15 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(list(signal_posts(side)), [(side.points[0], 1)])
         self.assertEqual(list(signal_posts(right)), [(side.points[0], -1)])
         self.assertAlmostEqual(side.points[-1][1], 50, delta=0.01)
+
+    def test_background_only_includes_physical_ground_roads(self):
+        tags = {"highway": "service", "access": "private"}
+        self.assertFalse(background_road(tags))
+        tags["surface"] = "asphalt"
+        self.assertTrue(background_road(tags))
+        self.assertFalse(street(tags))
+        for key in ("bridge", "tunnel", "covered", "indoor", "area"):
+            self.assertFalse(background_road({**tags, key: "yes"}))
 
     def test_surface_parking_avoids_travel_lanes_and_crossings(self):
         city = cities["zurich"]
@@ -327,3 +344,135 @@ class NetworkTests(unittest.TestCase):
                 strip.buffer(0.24).covers(footprint(point, axis, 2.25, 0.9))
             )
         self.assertEqual(list(bay_places(geo.box(0, 0, 21, 5), "diagonal")), [])
+
+    def diagonal_road(self, tags=None, side=1, crossing=0, stop=False):
+        city = cities["zurich"]
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "parking.osm.pbf"
+        points = [
+            (-60, 0),
+            (crossing, 0),
+            (60, 0),
+            (-36, side * 0.55),
+            (-16, side * 0.55),
+            (-12, side * 5.55),
+            (-32, side * 5.55),
+        ]
+        signs = {2: {"highway": "crossing", "traffic_calming": "choker"}}
+        if stop:
+            signs[7] = {"highway": "bus_stop"}
+        street_tags = {"highway": "residential", "width": "9", "maxspeed": "30"}
+        area = {"parking": "surface", "orientation": "diagonal"}
+        with osmium.SimpleWriter(str(path)) as writer:
+            for i, pt in enumerate(points, 1):
+                writer.add_node(
+                    osmium.osm.mutable.Node(
+                        id=i, location=city.inverse(*pt), tags=signs.get(i, {})
+                    )
+                )
+            writer.add_way(
+                osmium.osm.mutable.Way(
+                    id=1, nodes=[1, 2, 3], tags=street_tags | (tags or {})
+                )
+            )
+            writer.add_way(
+                osmium.osm.mutable.Way(id=2, nodes=[4, 5, 6, 7, 4], tags=area)
+            )
+        return path, city, read(path, city)[0]
+
+    def test_diagonal_bays_leave_two_lanes_and_return_to_the_crossing(self):
+        from streets import graph
+
+        for side in [-1, 1]:
+            path, city, edge = self.diagonal_road(side=side)
+            line = geo.LineString(edge.points)
+            self.assertAlmostEqual(line.length, 120, places=1)
+            self.assertEqual(edge.chokers, [edge.points[1]])
+            roads = SimpleNamespace(
+                edges=[edge],
+                lines=[line],
+                terrain=SimpleNamespace(level=lambda xy: np.zeros(len(xy))),
+            )
+            *_, xyz, forward, reverse = graph(roads)["edges"][0]
+            route = geo.LineString(np.array(xyz).reshape(-1, 3)[:, ::2] / 100)
+            self.assertEqual(forward, reverse)
+            self.assertGreaterEqual(forward, 117)
+            self.assertEqual(route.distance(geo.Point(edge.chokers[0])), 0)
+            self.assertGreater(route.distance(edge.bay), 2.4)
+            spaces = parked(path, city, [edge])
+            self.assertGreater(len(spaces), 0)
+            for x, z, a in spaces:
+                axis = np.array([np.sin(a), -np.cos(a)])
+                body = footprint(np.array([x, z]), axis, 2.25, 0.91)
+                self.assertTrue(edge.bay.covers(body))
+                self.assertGreater(route.distance(body), 2.4)
+
+    def test_diagonal_bays_never_override_width_markings_stops_or_crossings(self):
+        for tags in [
+            {"width": "7"},
+            {"width:carriageway": "9"},
+            {"lane_markings": "yes"},
+            {"oneway": "yes"},
+            {"parking:both": "no"},
+            {"parking:both": "separate"},
+            {"cycleway": "lane"},
+            {"turn:lanes": "left|through"},
+            {"maxspeed": "50"},
+        ]:
+            self.assertIsNone(self.diagonal_road(tags)[2].corridor)
+        self.assertIsNone(self.diagonal_road(stop=True)[2].corridor)
+        self.assertIsNone(self.diagonal_road(crossing=-8)[2].corridor)
+
+    def test_parking_paint_needs_a_mapped_row_and_measured_separators(self):
+        from unittest.mock import Mock, patch
+
+        from city_roads import Roads
+        from live import Live
+        from ortho_paint import DISTANCE
+
+        # Synthetic white buffer and six stripes on asphalt, in the
+        # road-aligned 10 cm aerial frame of diagonal_road().
+        x = np.arange(-160, 161) / 10
+        y = DISTANCE[:, None]
+        across = x - (y - 0.55) * 0.8
+        stripes = (
+            (y > np.where(across < 0, -0.5, 0.55))
+            & (y < 5.55)
+            & (abs((across + 12.2) % 3.4 - 1.7) < 0.1)
+        )
+        rails = (abs(x + 2) < 10) & (abs(abs(y) - 0.5) < 0.08)
+        aerial = Mock()
+        aerial.crossing.return_value = None
+        aerial.patch.return_value = np.where((stripes | rails)[:, :, None], 220, 75)
+        with patch.object(Roads, "_grades"):
+            for side in [-1, 1]:
+                path, city, edge = self.diagonal_road(side=side)
+                roads = Roads(city, [edge], None, aerial=aerial)
+                self.assertEqual(len(roads.parking_rows[edge.bay]), 5)
+                marks = roads.paint["white"]
+                self.assertEqual(len(marks), 8)
+                # Only the four observed links reach through the door zone.
+                middle = geo.LineString([(-40, 0), (-10, 0)])
+                self.assertEqual(sum(m.intersects(middle) for m in marks), 4)
+                self.assertTrue(all(roads.asphalt[0].covers(m) for m in marks))
+                places = parked(path, city, [edge], measured=roads.parking_rows)
+                self.assertTrue(places)
+                live = Live(city, roads, None)
+                for u, v, angle in places:
+                    axis = np.array([np.sin(angle), -np.cos(angle)])
+                    self.assertGreater(axis[1] * side, 0)
+                    body = footprint(np.array([u, v]), axis, 2.25, 0.91)
+                    self.assertGreater(body.distance(geo.union_all(marks)), 0.1)
+                    self.assertGreater(body.distance(geo.Point(edge.chokers[0])), 7)
+                    live.prop("car", u, v, 1)
+                self.assertEqual({name for name, _ in live.info}, {"crossing"})
+
+            for opts in [{"crossing": -8}, {"tags": {"parking:both": "separate"}}]:
+                _, city, blocked = self.diagonal_road(**opts)
+                self.assertFalse(
+                    Roads(city, [blocked], None, aerial=aerial).parking_rows
+                )
+            for mask in [rails, stripes, stripes & (x < -3) | rails]:
+                aerial.patch.return_value = np.where(mask[:, :, None], 220, 75)
+                self.assertFalse(Roads(city, [edge], None, aerial=aerial).parking_rows)

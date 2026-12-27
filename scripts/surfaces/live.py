@@ -16,14 +16,18 @@ import zstandard
 # About 13 mm in central Europe, well below the width of a painted line.
 EXTENT = 1 << 17
 Z = 1 << 14
+COURTS = ("court_green", "court_red", "court_white")
 
 
 def tiles(city):
-    """Cover the compiler square in the exact Web Mercator grid, X east, Y south."""
+    """Cover the owned core or entire compiler square, X east, Y south."""
     side = city.scale * 2 * pi / Z
     at = Z * np.array([pi + np.deg2rad(city.lon), pi - city.origin]) / (2 * pi)
-    lo = np.floor(at - city.radius / side).astype(int)
-    hi = np.ceil(at + city.radius / side).astype(int)
+    if city.core is not None:
+        lo, hi = city.core[:2], city.core[2:]
+    else:
+        lo = np.floor(at - city.radius / side).astype(int)
+        hi = np.ceil(at + city.radius / side).astype(int)
     for y in range(lo[1], hi[1]):
         for x in range(lo[0], hi[0]):
             west, north = ([x, y] - at) * side
@@ -35,9 +39,11 @@ def building(block):
         "height": round(float(block.height + block.pitch), 1),
         "num_floors": int(block.floors),
         "roof_shape": block.roof,
-        "roof_color": {
+        "roof_color": block.colour
+        or {
             "roof": "#9c634b",
             "roof_slate": "#514f55",
+            "roof_green": "#697b54",
             "roof_metal": "#96969a",
         }[block.material],
     }
@@ -47,7 +53,10 @@ def building(block):
         tags["roof_height"] = round(float(block.pitch), 1)
     if block.across:
         tags["roof_orientation"] = "across"
-    if block.residential:
+    if block.style == "glass":
+        tags["class"] = "office"
+        tags["facade_material"] = "glass"
+    elif block.residential:
         tags["class"] = "apartments" if block.floors > 3 else "house"
     elif block.shop:
         tags["class"] = "retail"
@@ -85,14 +94,14 @@ class Live:
         self.shapes = defaultdict(list)
         self.points = []
         self.info = []
-        for point, zebra, island, signals in roads.crossings:
+        for point, zebra, island, signals, yellow in roads.crossings:
             self.points.append(geo.Point(point))
             self.info.append(
                 (
                     "crossing",
                     {
                         "zebra": bool(zebra),
-                        "yellow": city.country == "CH",
+                        "yellow": yellow,
                         "island": bool(island),
                         "signals": bool(signals),
                     },
@@ -123,6 +132,9 @@ class Live:
         city, roads, scenery = self.city, self.roads, self.scenery
         extent = geo.box(-city.radius, -city.radius, city.radius, city.radius)
         trees = {k: geo.STRtree(shapes) for k, shapes in self.shapes.items()}
+        for name in COURTS:
+            if name in scenery.cover:
+                trees[name] = scenery.cover[name]
         points = geo.STRtree(self.points)
         lines = geo.STRtree(roads.lines)
         for x, y, bounds in tiles(city):

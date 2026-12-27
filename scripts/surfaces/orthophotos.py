@@ -1,11 +1,15 @@
 """Stage open orthophotography as cached, north-up, kilometre GeoTIFFs."""
 
 import argparse
+import hashlib
+import re
+import shutil
 from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
 from math import ceil, floor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 import numpy as np
@@ -205,10 +209,115 @@ SURVEYS = {
 }
 
 
+def swiss_sheets(city, session):
+    """Select the latest available 10 cm sheet for each kilometre of coverage."""
+    url = "https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10/items"
+    params = {"bbox": ",".join(f"{v:.8f}" for v in city.bounds(100)), "limit": 100}
+    sheets = {}
+    while url:
+        response = session.get(url, params=params, timeout=60)
+        response.raise_for_status()
+        page = response.json()
+        for image in page["features"]:
+            stamp = image["id"]
+            match = re.fullmatch(r"swissimage-dop10_(\d{4})_(\d{4}-\d{4})", stamp)
+            if not match or image["properties"]["datetime"][:4] != match[1]:
+                raise ValueError(f"Unexpected SWISSIMAGE sheet or year {stamp}")
+            name = match[2]
+            source = image["assets"].get(f"{stamp}_0.1_2056.tif")
+            if source and (name not in sheets or stamp > sheets[name][0]):
+                # STAC multihash prefix 12 20 indicates a 32-byte SHA-256.
+                checksum = source.get("checksum:multihash", "").lower()
+                if not re.fullmatch("1220[0-9a-f]{64}", checksum):
+                    raise ValueError(f"Missing SWISSIMAGE checksum for {stamp}")
+                sheets[name] = stamp, source["href"], checksum[4:]
+        url = next(
+            (link["href"] for link in page["links"] if link["rel"] == "next"), None
+        )
+        params = {}
+    return sheets
+
+
+def verified_sheet(path, name, digest, verified):
+    """Verify each distinct sheet once per invocation, even with many hard links."""
+    if not path.is_file():
+        return False
+    info = path.stat()
+    key = (name, digest, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    if key in verified:
+        return True
+    with path.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+            return False
+    with rasterio.open(path) as ds:
+        x, y = (int(v) * 1000 for v in name.split("-"))
+        if (
+            not ds.crs
+            or ds.crs.to_epsg() != 2056
+            or ds.count < 3
+            or ds.width != 10000
+            or ds.height != 10000
+            or not ds.transform.almost_equals(
+                rasterio.transform.from_origin(x, y + 1000, 0.1, 0.1)
+            )
+        ):
+            raise ValueError(f"Misregistered SWISSIMAGE sheet {path}")
+        ds.read(1, window=Window(ds.width - 2, ds.height - 2, 2, 2))
+    verified.add(key)
+    return True
+
+
+def link_sheet(source, target):
+    """Replace a single link atomically, preserving adjacent shards and snapshots."""
+    if target.is_file() and target.samefile(source):
+        return
+    with TemporaryDirectory(dir=target.parent) as directory:
+        pending = Path(directory) / target.name
+        try:
+            pending.hardlink_to(source)
+        except OSError:
+            shutil.copyfile(source, pending)
+        pending.replace(target)
+
+
+def stage_swiss(city, session, folder, verified=None):
+    sheets = swiss_sheets(city, session)
+    if not sheets:
+        print(f"No SWISSIMAGE coverage for {city.id}", flush=True)
+        return
+    if verified is None:
+        verified = set()
+    cache = folder.parent / "sheets"
+    cache.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(exist_ok=True)
+    for name, (stamp, url, digest) in sorted(sheets.items()):
+        path = folder / f"{name}.tif"
+        shared = cache / f"{stamp}.tif"
+        if not verified_sheet(shared, name, digest, verified):
+            # Adopt a valid pre-cache download. A short name alone cannot
+            # distinguish different flight years or a revised STAC asset.
+            if verified_sheet(path, name, digest, verified):
+                link_sheet(path, shared)
+                continue
+            print(stamp, flush=True)
+            with TemporaryDirectory(dir=cache) as directory:
+                pending = Path(directory) / shared.name
+                with session.get(url, stream=True, timeout=(15, 180)) as response:
+                    response.raise_for_status()
+                    with pending.open("wb") as output:
+                        for chunk in response.iter_content(512 * 1024):
+                            output.write(chunk)
+                if not verified_sheet(pending, name, digest, verified):
+                    raise ValueError(f"SWISSIMAGE checksum mismatch for {stamp}")
+                pending.replace(shared)
+        link_sheet(shared, path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("cities", nargs="+", choices=SURVEYS)
+    parser.add_argument("cities", nargs="+")
+    parser.add_argument("--config", type=Path)
     args = parser.parse_args()
     with requests.Session() as session, rasterio.Env(GDAL_CACHEMAX=32 * 1024 * 1024):
         session.mount(
@@ -221,9 +330,20 @@ def main():
                 )
             ),
         )
-        for city in select(args.cities):
-            survey = SURVEYS[city.id]
+        verified = set()
+        for city in select(args.cities, args.config):
             folder = args.out / city.id
+            # Border shards can straddle Switzerland even when their centre
+            # is in another country. Use STAC for coverage near its envelope.
+            west, south, east, north = city.bounds(100)
+            if city.country == "CH" or (
+                west < 10.6 and east > 5.9 and south < 47.9 and north > 45.7
+            ):
+                stage_swiss(city, session, folder, verified)
+                continue
+            if city.id not in SURVEYS:
+                parser.error(f"Provide local orthophotos for {city.id}")
+            survey = SURVEYS[city.id]
             folder.mkdir(parents=True, exist_ok=True)
             for x, y in survey.tiles(city):
                 survey.stage(session, folder, x, y)

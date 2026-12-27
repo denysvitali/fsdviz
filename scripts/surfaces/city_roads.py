@@ -2,7 +2,10 @@
 
 from collections import Counter, defaultdict
 
+import approach_arrows
+import cycle_paint
 import numpy as np
+import parking_marks
 import shapely as geo
 from crossings import (
     TABLE_END,
@@ -210,7 +213,9 @@ def span(i, point, normal, edges, lines, paired):
     a, b = -half, half
     bay = edges[i].bay
     if bay is not None:
-        cut = bay.intersection(geo.LineString([point - normal * 12, point + normal * 12]))
+        cut = bay.intersection(
+            geo.LineString([point - normal * 12, point + normal * 12])
+        )
         if not cut.is_empty:
             offsets = (geo.get_coordinates(cut) - point) @ normal
             a, b = min(a, offsets.min()), max(b, offsets.max())
@@ -226,6 +231,16 @@ def span(i, point, normal, edges, lines, paired):
             a = min(a, offset - radius)
             b = max(b, offset + radius)
     return point + (a + b) * 0.5 * normal, (b - a) * 0.5
+
+
+def margin(spot, normal, half, asphalt):
+    """Distance to the actual kerb where a surveyed crossing changes width."""
+    if asphalt is not None:
+        ray = geo.LineString([spot, spot + normal * (half + 3.3)])
+        ends = asphalt.boundary.intersection(ray)
+        if not ends.is_empty:
+            return ends.distance(geo.Point(spot))
+    return half
 
 
 def lanes(edge):
@@ -257,7 +272,17 @@ def lanes(edge):
 
 
 class Roads:
-    def __init__(self, city, edges, terrain, tracks=(), survey=None, detail=None):
+    def __init__(
+        self,
+        city,
+        edges,
+        terrain,
+        tracks=(),
+        survey=None,
+        detail=None,
+        aerial=None,
+        countries=None,
+    ):
         self.edges = edges
         self.detail = detail
         self.survey = survey
@@ -288,17 +313,37 @@ class Roads:
         signals = set()
         self.crossings = []
         crossings = set()
+        repeated = approach_arrows.continuations(edges, lines) if aerial else {}
+        cycles = (
+            cycle_paint.continuations(edges, lines)
+            if aerial
+            and survey
+            and ("CH" in countries.names if countries else city.country == "CH")
+            else {}
+        )
+        self.parking_rows = {}
         self.raised = []
         for i, (edge, line) in enumerate(zip(edges, lines)):
-            for color, items in markings(edge, line, degree, city.country):
+            country = (
+                countries.at(line.interpolate(0.5, normalized=True).coords[0])
+                if countries and countries.areas
+                else city.country
+            )
+            for color, items in markings(edge, line, degree, country):
                 self.paint[color].extend(items)
             self.paint["white"].extend(turn_arrows(edge, line))
+            if aerial and getattr(edge, "corridor", None) is not None:
+                marks, spaces = parking_marks.measured(aerial, line, edge.bay)
+                if spaces:
+                    self.paint["white"].extend(marks)
+                    self.parking_rows[edge.bay] = spaces
             raised = set()
+            adjusted = False
             for table in edge.tables:
                 s = line.project(geo.Point(table))
                 point, direction, n = frame(line, s)
                 if (
-                    city.country == "SI"
+                    country == "SI"
                     and table in edge.crossings
                     and table not in edge.islands
                     and table not in edge.chokers
@@ -308,9 +353,7 @@ class Roads:
                     raised.add(tuple(table))
                     self.raised.append((point, direction, edge.width / 2))
                     self.paint.setdefault("table", []).extend(
-                        table_marks(
-                            edge, s, point, direction, n, city.country, raised=True
-                        )
+                        table_marks(edge, s, point, direction, n, country, raised=True)
                     )
                     # Interrupt longitudinal paint before both toe lines.
                     delta = direction * (TABLE_END + 0.5)
@@ -318,17 +361,23 @@ class Roads:
                         stroke([point - delta, point + delta], edge.width + 0.2)
                     )
                     continue
-                self.paint["yellow" if city.country == "SI" else "white"].extend(
-                    table_marks(edge, s, point, direction, n, city.country)
+                self.paint["yellow" if country == "SI" else "white"].extend(
+                    table_marks(edge, s, point, direction, n, country)
                 )
             for point, kind in zip(edge.crossings, edge.crossing_types):
                 marker = tuple(point)
+                country = countries.at(marker) if countries else city.country
+                cross = (
+                    "cross"
+                    if (country == "CH") == (city.country == "CH")
+                    else "foreign_cross"
+                )
                 if marker in crossings:
                     continue
                 crossings.add(marker)
                 station = line.project(geo.Point(point))
-                point, direction, n = frame(line, station)
-                point, half_span = span(i, point, n, edges, lines, paired)
+                axis, direction, n = frame(line, station)
+                point, half_span = span(i, axis, n, edges, lines, paired)
                 # When both of a pair of ways carry crossing nodes, paint once.
                 if i in paired:
                     key = (round(point[0]), round(point[1]))
@@ -342,9 +391,11 @@ class Roads:
                     cuts, half_span = choker(edge, point, direction, n)
                     self.asphalt[i] = self.asphalt[i].difference(cuts)
                 if island:
-                    wipe, lines_in = hatched_refuge(city.country, edge, line, station)
+                    wipe, lines_in = hatched_refuge(
+                        country, edge, line, station, aerial
+                    )
                     self.paint["gap"].extend(wipe)
-                    self.paint.setdefault("cross", []).extend(lines_in)
+                    self.paint.setdefault(cross, []).extend(lines_in)
                     for sign in [-1, 1]:
                         at = point - direction * 4.05 * sign
                         self.island_signs.append(
@@ -354,25 +405,102 @@ class Roads:
                     self.paint["gap"].append(
                         stroke([point - direction * 5, point + direction * 5], 1.55)
                     )
-                self.paint["white"].extend(
-                    approaches(city.country, edge, line, station)
-                )
+                self.paint["white"].extend(approaches(country, edge, line, station))
                 if any(edge.parking) and half_span - sum(edge.parking) > 1.8:
                     point = point + n * (int(edge.parking[0]) - int(edge.parking[1]))
                     half_span -= sum(edge.parking)
+                local = None
+                if (
+                    survey
+                    and i not in paired
+                    and marker not in edge.islands
+                    and marker not in edge.chokers
+                    and marker not in edge.tables
+                    and min(station, line.length - station) >= 6
+                    and not (detail and geo.contains_xy(detail.area, *point))
+                ):
+                    local = survey.kerbs(edge, axis, direction, n)
+                    if local:
+                        left, right = local
+                        point = axis + n * ((left + right) / 2)
+                        half_span = (right - left) / 2
                 bars = (
                     survey.crosswalk(point, direction, n, half_span)
                     if survey and not island
                     else None
                 )
-                zebra = bars is not None or not transverse_lines(city.country, kind)
+                zebra = bars is not None or not transverse_lines(country, kind)
+                measured = None
+                if (
+                    aerial
+                    and zebra
+                    and not island
+                    and marker not in raised
+                    and not (detail and geo.contains_xy(detail.area, *point))
+                ):
+                    measured = aerial.crossing(point, direction, n, half_span, country)
+                    if measured:
+                        detected = list(measured.bars(point, direction, n))
+                        if marker in edge.chokers:
+                            # Bright kerbs can look like two more bars in
+                            # aerials. Retain only complete stripes on asphalt.
+                            detected = [
+                                bar for bar in detected if self.asphalt[i].covers(bar)
+                            ]
+                        if len(detected) >= 3:
+                            bars = detected
+                            point = point + measured.distance * direction
+                            axis = axis + measured.distance * direction
+                        else:
+                            measured = None
+                crossing_road = None
+                if local or (
+                    measured
+                    and i not in paired
+                    and not any(edge.parking)
+                    and marker not in edge.chokers
+                ):
+                    self.widen(
+                        i, axis, direction, n, half_span, measured, walks[i], local
+                    )
+                    if local and measured and country == "CH":
+                        extra = survey.approaches(edge, line, station, local, measured)
+                        if extra is not None and not (
+                            detail and detail.area.intersects(extra)
+                        ):
+                            self.asphalt[i] = self.asphalt[i].union(extra)
+                            self.verge[i] = self.verge[i].union(
+                                extra.buffer(walks[i], quad_segs=4)
+                            )
+                        for extra, yellow, white in cycle_paint.shoulders(
+                            aerial,
+                            survey,
+                            edge,
+                            line,
+                            station + measured.distance,
+                            cycles.get(i),
+                        ):
+                            if detail and detail.area.intersects(extra):
+                                continue
+                            self.asphalt[i] = self.asphalt[i].union(extra)
+                            self.verge[i] = self.verge[i].union(
+                                extra.buffer(walks[i], quad_segs=4)
+                            )
+                            self.paint["yellow"].extend(yellow)
+                            self.paint["white"].extend(white)
+                    crossing_road = self.asphalt[i]
+                    adjusted = True
                 if bars is not None:
                     self.paint["gap"].append(
                         geo.union_all(bars).convex_hull.buffer(0.35)
                     )
+                    if measured and country == "CH" and i not in paired:
+                        self.solid_lines(
+                            aerial, edge, line, station + measured.distance
+                        )
                 else:
                     bars = crosswalk(
-                        city.country,
+                        country,
                         half_span,
                         kind,
                         point,
@@ -383,19 +511,22 @@ class Roads:
                     )
                 if (
                     (
-                        city.country in ("DE", "CH", "AT")
+                        country in ("DE", "CH", "AT")
                         or marker in raised
-                        or (city.country == "IT" and min(station, line.length - station) > 8)
+                        or (country == "IT" and min(station, line.length - station) > 8)
                     )
                     and kind in {"zebra", "uncontrolled", "marked"}
                     and marker not in edge.signals
                 ):
                     for side in (1, -1):
-                        xy = (
-                            point
-                            + n * side * (half_span + 0.64)
-                            - direction * side * 2.4
+                        base = point - direction * side * 2.4
+                        distance = margin(
+                            base,
+                            n * side,
+                            half_span,
+                            crossing_road,
                         )
+                        xy = base + n * side * (distance + 0.64)
                         self.props.append(
                             (
                                 "crossing",
@@ -409,11 +540,13 @@ class Roads:
                         4.8,
                     )
                 )
-                self.crossings.append((point, zebra, island, marker in edge.signals))
-                self.paint.setdefault("cross", []).extend(bars)
+                self.crossings.append(
+                    (point, zebra, island, marker in edge.signals, country == "CH")
+                )
+                self.paint.setdefault(cross, []).extend(bars)
                 # Signal nodes often occur on both sides of the same zebra.
                 # Stop bars span the approach lanes only, clear of the stripes.
-                if city.country in ("CH", "AT", "DE", "SI") and any(
+                if country in ("CH", "AT", "DE", "SI") and any(
                     np.linalg.norm(point - q) < 6 for q in edge.signals
                 ):
                     left, right = carriageway(edge)
@@ -423,6 +556,13 @@ class Roads:
                         * (edge.lanes - (edge.forward or edge.lanes // 2))
                         / edge.lanes
                     )
+                    # A local flare widens the outer traffic lanes. Leave
+                    # dividers and any cycle lanes on their original paths.
+                    if local:
+                        if not edge.cycle[0]:
+                            left = local[0]
+                        if not edge.cycle[1]:
+                            right = local[1]
                     for sign in [1] if edge.oneway else [1, -1]:
                         a, b = (
                             (left, right)
@@ -434,10 +574,40 @@ class Roads:
                             or (station if sign > 0 else line.length - station) < 4
                         ):
                             continue
-                        base = point - direction * sign * 3.55
+                        setback = 3.55
+                        if measured:
+                            fit = aerial.stop(axis, direction, n, a, b, sign, measured)
+                            if fit and abs(fit.midpoint) + 0.5 < (
+                                station if sign > 0 else line.length - station
+                            ):
+                                self.paint["white"].append(
+                                    fit.bar(axis, direction, n, a, b)
+                                )
+                                if i in repeated:
+                                    row = approach_arrows.measured(
+                                        aerial,
+                                        edge,
+                                        line,
+                                        repeated[i],
+                                        axis + direction * fit.midpoint,
+                                        direction,
+                                        n,
+                                    )
+                                    if row:
+                                        self.paint["white"].extend(row)
+                                        del repeated[i]
+                                continue
+                            setback = max(
+                                setback,
+                                0.5 * measured.length
+                                + 0.8
+                                + abs(measured.skew) * half_span,
+                            )
+                        base = axis - direction * sign * setback
                         self.paint["white"].append(
                             stroke([base + n * (a + 0.09), base + n * (b - 0.09)], 0.42)
                         )
+            adjusted_road = self.asphalt[i] if adjusted else None
             for point, facing in signal_posts(edge):
                 key = (tuple(point), facing)
                 if key in signals:
@@ -446,14 +616,16 @@ class Roads:
                 spot, _, n = frame(line, line.project(geo.Point(point)))
                 # Prefer kerb-mounted signals on narrow city streets. Several
                 # OSM traffic lights may refer to a single crossing.
-                short = edge.width < 10 or city.country in ("CH", "FR")
+                country = countries.at(point) if countries else city.country
+                short = edge.width < 10 or country in ("CH", "FR")
                 for sign in (
                     [1, -1] if short and edge.oneway and edge.lanes >= 2 else [facing]
                 ):
+                    distance = margin(spot, n * sign, edge.width / 2, adjusted_road)
                     self.props.append(
                         (
                             "light" if short else "signal",
-                            spot + n * sign * (edge.width / 2 + 0.78),
+                            spot + n * sign * (distance + 0.78),
                             np.arctan2(-n[1], n[0]) + (np.pi if facing < 0 else 0),
                         )
                     )
@@ -464,13 +636,16 @@ class Roads:
                 continue
             for station in np.arange(13, line.length - 8, 32):
                 spot, _, n = frame(line, station)
+                distance = margin(spot, n, edge.width / 2, adjusted_road)
                 self.props.append(
                     (
                         "lamp",
-                        spot + n * (edge.width / 2 + 0.75),
+                        spot + n * (distance + 0.75),
                         np.arctan2(-n[1], n[0]),
                     )
                 )
+        if survey:
+            survey.repair_junctions(edges, self.asphalt, self.verge)
         self.index = geo.STRtree(self.asphalt)
         self.cross_color = "yellow" if city.country == "CH" else "white"
         self.paints = {name: geo.STRtree(items) for name, items in self.paint.items()}
@@ -479,6 +654,58 @@ class Roads:
         self._grades()
         if detail:
             detail.fit(self)
+
+    def solid_lines(self, aerial, edge, line, station):
+        """Fill only supported lengths of a mapped broken line. Retain the
+        same lane offsets on the bend and let the crossing gap cut the end.
+        """
+        if edge.junction == "roundabout":
+            return
+        a, b = carriageway(edge)
+        candidates = [
+            (x, "yellow", 0.13)
+            for side, x in enumerate((a, b))
+            if edge.cycle[side] and not edge.cycle_solid[side]
+        ]
+        if edge.lanes == 2 and not edge.oneway and edge.divider == "dashed":
+            candidates.append(((a + b) / 2, "white", 0.14))
+        for offset, ink, width in candidates:
+            lengths = {
+                sign: aerial.solid(line, station, sign, offset, ink == "yellow")
+                for sign in (-1, 1)
+            }
+            for sign, run in lengths.items():
+                if not run and ink == "white" and lengths[-sign] >= 20:
+                    run = aerial.solid(
+                        line, station, sign, offset, False, obscured=True
+                    )
+                if run:
+                    start, end = sorted([station, station + sign * run])
+                    self.paint[ink].extend(
+                        stripe(line, offset, start, end, None, width)
+                    )
+
+    def add_background(self, paths, scenery):
+        """Append ground only. Never add lanes, street names or route edges.
+
+        A driveway can terminate at a garage door or be mapped partway into
+        the building. Clip these footprints to the existing solids instead
+        of cutting buildings or water to fit an estimated access width.
+        """
+        if not paths:
+            return
+        lines, widths = zip(*paths)
+        footprints = geo.buffer(
+            lines, np.asarray(widths) / 2, quad_segs=3, cap_style="flat"
+        )
+        for tree in (scenery.solids, scenery.water):
+            ids, obstacles = tree.query(footprints, predicate="intersects")
+            for i, j in zip(ids, obstacles):
+                footprints[i] = footprints[i].difference(tree.geometries[j])
+        footprints = footprints[geo.area(footprints) > 0.2]
+        self.asphalt = np.concatenate((self.asphalt, footprints))
+        self.verge = np.concatenate((self.verge, footprints))
+        self.index = geo.STRtree(self.asphalt)
 
     def _grades(self):
         """Blend out sharp crossfall and span the river between bridgeheads."""
@@ -505,6 +732,50 @@ class Roads:
         k = ndimage.gaussian_filter(weights, 1.55)
         y = ndimage.gaussian_filter(grades, 1.55) / np.maximum(k, 0.001)
         terrain.grid += np.minimum(k * 8, 1) * (y - terrain.grid)
+
+    def widen(self, i, at, direction, normal, span, measured, walk, local=None):
+        """Blend surveyed kerbs and any wider visible bars into a through road."""
+        half = self.edges[i].width / 2
+        left, right = local or (-span, span)
+        length = 2.6
+        if measured:
+            first = (left + right) / 2 + measured.across
+            outer = first + (measured.count - 1) * measured.spacing
+            extra = 0.43 + abs(measured.slope) * measured.length * 0.5
+            left = min(left, first - extra)
+            right = max(right, outer + extra)
+            length = measured.length / 2 + abs(measured.skew) * span + 0.6
+        if max(abs(left + half), abs(right - half)) <= 0.04:
+            return
+        for sign, limit in [(-1, left), (1, right)]:
+            if sign * limit < half - 0.04:
+                # Only a surveyed kerb may take away pavement. Taper the
+                # cut outside the crossing to avoid a step at either end.
+                outer = sign * (half + 1.6)
+                cut = [
+                    (-length - 5, outer),
+                    (-length, limit),
+                    (length, limit),
+                    (length + 5, outer),
+                ]
+                shape = geo.Polygon([at + y * direction + x * normal for y, x in cut])
+                self.asphalt[i] = self.asphalt[i].difference(shape)
+        corners = [
+            (-length - 5, -half + 0.28),
+            (-length, left),
+            (length, left),
+            (length + 5, -half + 0.28),
+            (length + 5, half - 0.28),
+            (length, right),
+            (-length, right),
+            (-length - 5, half - 0.28),
+        ]
+        flare = geo.Polygon([at + y * direction + x * normal for y, x in corners])
+        # Avoid creating spurs where the crossing is at a short segment
+        # or bend. Another road may continue around the corner.
+        flare = flare.intersection(self.asphalt[i].buffer(1.25, quad_segs=4))
+        self.asphalt[i] = self.asphalt[i].union(flare)
+        self.verge[i] = self.verge[i].union(flare.buffer(walk, quad_segs=4))
 
     def emit(self, bounds, mesh, prop, has_lamp=None, walks=None, live=None):
         tile = geo.box(*bounds)
@@ -547,7 +818,9 @@ class Roads:
         tri, y = surface(mesh, "asphalt", deck, height, 0)
         surface(mesh, "paving", pavement, level, 0.13)
         kerb(mesh, paved.boundary.intersection(tile), level)
-        kerb(mesh, wider.boundary.intersection(tile), level)
+        # A fitted bay or detailed survey can extend beyond the original
+        # verge. Only build the outer wall where a sidewalk still exists.
+        kerb(mesh, wider.boundary.intersection(tile).difference(paved), level)
         if len(tri):
             layers = {}
             for key, index in self.paints.items():
@@ -560,7 +833,8 @@ class Roads:
                 # Keep the navigable centre clear on undivided roads.
                 islands = self.survey.islands(tile)
                 if not islands.is_empty:
-                    keep = geo.union_all(geo.buffer(self.lines[ids], 1.24, quad_segs=3))
+                    routed = self.lines[ids[ids < len(self.lines)]]
+                    keep = geo.union_all(geo.buffer(routed, 1.24, quad_segs=3))
                     measured = islands.intersection(asphalt).difference(keep)
                     safety = geo.union_all([safety, measured], grid_size=0.001)
             safety = areas(safety)
@@ -572,6 +846,9 @@ class Roads:
             layers[self.cross_color] = layers[self.cross_color].union(
                 layers.pop("cross", geo.Polygon())
             )
+            if "foreign_cross" in layers:
+                other = "white" if self.cross_color == "yellow" else "yellow"
+                layers[other] = layers[other].union(layers.pop("foreign_cross"))
             if "table" in layers:
                 layers["yellow"] = layers["yellow"].union(layers.pop("table"))
             if self.detail:
