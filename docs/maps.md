@@ -9,17 +9,18 @@ flowchart LR
   R --> E[map-environment] --> B
   B --> S[(objects + snapshot)]
   S --> T[map-runtime] --> D[map-render] --> X[Explore, Inspector, native]
-  S --> V[viewer scenery] --> C[car pane, replay]
+  D --> C[replay, car pane]
+  S -- semantics --> C
 ```
 
 ## Design
 
-- **Two views of one world.** A tile's *render* object is triangles, ready to upload. Its *semantic* object says what they are. The explorer draws the first. The car reads the second, since it must let what it sees right now overrule the map, and it can't tell a mesh to make room. A third, *debug*, has provenance and is only fetched by the inspector.
+- **One renderer for everything.** The replay, the car and the explorer draw a tile's *render* object, triangles ready to upload, with [map-render](../crates/map-render). The replay and the car also read its *semantic* object, which says what is where, to match the drive to the map and to let what the car sees overrule it: the map gives way wherever live observations disagree. A third, *debug*, has provenance and is only fetched by the inspector.
 - **Format**: [map.proto](../proto/fsdviz/map/v1/map.proto), Protocol Buffers in Zstandard frames, named by their SHA-256. A new snapshot shares every object that didn't change.
 - **Unit of work**: one z14 tile with 250 m around it. Nothing farther away may influence it, so a tile is the same whichever region it was built with. `cargo run --release -p map-roads --example seam REGION.toml CACHE` compares neighbours along their edge.
 - **Placement**: tiles hang on their four corners on the WGS84 ellipsoid ([geo.rs](../crates/map-format/src/geo.rs)). Neighbours share corners, so there is no seam and no drift over any distance.
 - **Ground**: heights on a global z22 grid. All that lies on the ground is cut along its triangles ([ground.rs](../crates/map-core/src/ground.rs)), so surfaces meet without cracks.
-- **Dependencies**: `viewer/` keeps its own lockfile and may use `map-format` only. The compiler's libraries can't reach the car.
+- **Dependencies**: `viewer/` keeps its own lockfile and may use `map-format`, `map-runtime` and `map-render`. The compiler's libraries can't reach the car.
 - **Evidence**: every feature says whether it was surveyed, detected, mapped, inferred or made up. Don't show an inferred one as measured.
 
 ## Build a region
