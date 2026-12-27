@@ -61,7 +61,7 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    # These end before the build does. Only `browser` would hold it up.
+    # The tests add about three minutes. `browser` would add nine.
     needs: [build, test, tools]
     # Let an active publish finish while the next revision builds.
     concurrency: site-pages
