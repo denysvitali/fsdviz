@@ -17,7 +17,8 @@ jobs:
   build:
     concurrency:
       group: site-build-${{ github.ref }}
-      cancel-in-progress: true
+      # On main a run finishes: quick pushes would keep the site from deploying.
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -77,7 +78,7 @@ jobs:
     needs: build
     concurrency:
       group: site-browser-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -113,7 +114,7 @@ jobs:
     needs: build
     concurrency:
       group: site-explore-${{ github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -134,7 +135,7 @@ jobs:
   test:
     concurrency:
       group: site-test-${{ github.ref }}-${{ matrix.name }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30

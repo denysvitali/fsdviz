@@ -37,7 +37,8 @@ jobs:
     timeout-minutes: 40
     concurrency:
       group: maps-check-${{ github.ref }}
-      cancel-in-progress: true
+      # On main a run finishes: quick pushes would keep the site from deploying.
+      cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
