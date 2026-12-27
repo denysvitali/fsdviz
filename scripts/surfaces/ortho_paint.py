@@ -366,6 +366,7 @@ class Aerial:
         self.extra = []
         self.detected = 0
         self.checked = 0
+        self.uncovered = 0
         self.stops = 0
         self.solids = 0
         with rasterio.open(next(folder.glob("*.tif"))) as ds:
@@ -496,6 +497,9 @@ class Aerial:
             return None
         self.checked += 1
         rgb = self.patch(at, direction, normal, half)
+        if not rgb.any():
+            self.uncovered += 1
+            return None
         # Allow small offsets of the centreline relative to a survey.
         # The original road envelope still clips every final polygon.
         country = country or self.city.country

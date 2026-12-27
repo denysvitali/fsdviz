@@ -203,6 +203,25 @@ class Vienna(Survey):
         return result
 
 
+NATIONAL = {
+    "FR": Survey(
+        "https://data.geopf.fr/wms-r/wms",
+        "ORTHOIMAGERY.ORTHOPHOTOS",
+        2154,
+        "IGN – BD ORTHO",
+        "https://www.etalab.gouv.fr/licence-ouverte-open-licence/",
+    ),
+    "SI": Survey(
+        "https://ipi.eprostor.gov.si/wms-si-gurs-dts/wms",
+        "SI.GURS.ZPDZ:DOF025_3857",
+        3857,
+        "Geodetska uprava Republike Slovenije – DOF025",
+        "https://creativecommons.org/licenses/by/4.0/",
+        pixels_per_metre=4,
+    ),
+}
+
+
 SURVEYS = {
     "lombardy": Survey(
         "https://www.cartografia.servizirl.it/arcgis5/services/BaseMap/Ortofoto2024/ImageServer/WMSServer",
@@ -356,6 +375,52 @@ def coverage(path, country, survey):
     return result
 
 
+class Local(Survey):
+    """Read a projected RGB mosaic in windows, including partial sheets."""
+
+    def image(self, source, folder, x, y, size):
+        side = size * self.pixels_per_metre
+        return source.read(
+            (1, 2, 3),
+            window=source.window(x, y, x + size, y + size),
+            out_shape=(3, side, side),
+            boundless=True,
+            masked=True,
+            resampling=Resampling.bilinear,
+        ).filled(0)
+
+
+def stage_local(city, root, source, credit, license):
+    if (
+        not source.crs
+        or not source.crs.is_projected
+        or not source.crs.to_epsg()
+        or source.crs.linear_units != "metre"
+        or not source.transform.is_rectilinear
+        or source.transform.a <= 0
+        or source.transform.e >= 0
+        or max(source.res) > 0.25
+        or source.dtypes[:3] != ("uint8",) * 3
+    ):
+        raise ValueError("Expected north-up 8-bit RGB, projected metric EPSG, ≤25 cm")
+    folder = root / city.id
+    if folder.exists():
+        raise ValueError(f"Use a fresh output folder to avoid mixing surveys in {folder}")
+    rate = min(10, ceil(1 / max(source.res)))
+    survey = Local(source.name, "RGB", source.crs.to_epsg(), credit, license, rate)
+    tiles = list(survey.tiles(city, geo.box(*source.bounds)))
+    if not tiles:
+        raise ValueError(f"No local orthophoto coverage for {city.id}")
+    # An interrupted import must not leave a partial survey for the compiler.
+    root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=root) as temp:
+        pending = Path(temp) / city.id
+        pending.mkdir()
+        for x, y in tiles:
+            survey.stage(source, pending, x, y)
+        pending.rename(folder)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
@@ -367,7 +432,22 @@ def main():
         metavar="COUNTRIES",
         help="Stage Italian 2024 sheets as a second grid using countries.geojson",
     )
+    parser.add_argument(
+        "--source", type=Path, help="Local projected RGB GeoTIFF or VRT"
+    )
+    parser.add_argument("--credit")
+    parser.add_argument("--license")
     args = parser.parse_args()
+    targets = select(args.cities, args.config)
+    if args.source and args.lombardy:
+        parser.error("Choose either --source or --lombardy")
+    if args.source:
+        if not args.credit or not args.license:
+            parser.error("--source requires --credit and --license")
+        with rasterio.open(args.source) as source:
+            for city in targets:
+                stage_local(city, args.out, source, args.credit, args.license)
+        return
     boundary = (
         coverage(args.lombardy, "IT", SURVEYS["lombardy"]) if args.lombardy else None
     )
@@ -383,7 +463,7 @@ def main():
             ),
         )
         verified = set()
-        for city in select(args.cities, args.config):
+        for city in targets:
             folder = args.out / city.id
             # Border shards can straddle Switzerland even when their centre
             # is in another country. Use STAC for coverage near its envelope.
@@ -392,14 +472,16 @@ def main():
             if boundary is not None:
                 group = "lombardy"
                 folder = folder / group
+            elif group not in SURVEYS and city.country in NATIONAL:
+                group = city.country
             elif city.country == "CH" or (
                 west < 10.6 and east > 5.9 and south < 47.9 and north > 45.7
             ):
                 stage_swiss(city, session, folder, verified)
                 continue
-            if group not in SURVEYS:
-                parser.error(f"Provide local orthophotos for {city.id}")
-            survey = SURVEYS[group]
+            survey = SURVEYS.get(group) or NATIONAL.get(group)
+            if not survey:
+                parser.error(f"Provide local orthophotos for {city.id} with --source")
             folder.mkdir(parents=True, exist_ok=True)
             for x, y in survey.tiles(city, boundary):
                 # Overlapping regions share the same projected kilometre

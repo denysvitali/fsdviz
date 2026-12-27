@@ -11,8 +11,10 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import rasterio
 from city import cities
-from orthophotos import Survey, Vienna, main, stage_swiss
+from ortho_paint import survey as open_photos
+from orthophotos import NATIONAL, SURVEYS, Survey, Vienna, main, stage_swiss
 from PIL import Image
+from pyproj import Transformer
 from rasterio.io import MemoryFile
 
 
@@ -228,3 +230,60 @@ class OrthophotoTests(unittest.TestCase):
             with rasterio.open(folder / f"{x}-{y}.tif") as tile:
                 self.assertEqual(tile.tags()["layer"], "photo")
                 self.assertEqual(np.max(tile.read(1)), 3)
+
+
+class RegionalTests(unittest.TestCase):
+    def test_country_and_city_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for name, expected in [
+                ("berlin", SURVEYS["berlin"]),
+                ("stuttgart", SURVEYS["stuttgart"]),
+                ("vienna", SURVEYS["vienna"]),
+                ("ljubljana", NATIONAL["SI"]),
+                ("paris", NATIONAL["FR"]),
+            ]:
+                with (
+                    self.subTest(city=name),
+                    patch("sys.argv", ["photos", "--out", temp, name]),
+                    patch.object(Survey, "tiles", autospec=True, return_value=[]) as tiles,
+                ):
+                    main()
+                    self.assertIs(tiles.call_args.args[0], expected)
+
+    def test_quarter_metre_local_mosaic_to_crossing(self):
+        city = cities["zurich"]
+        x, y = Transformer.from_crs(4326, 2056, always_xy=True).transform(
+            city.lon, city.lat
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder / "local.tif"
+            with rasterio.open(
+                path, "w", driver="GTiff", width=80, height=80, count=3,
+                crs="EPSG:2056", dtype="uint8",
+                transform=rasterio.transform.from_origin(
+                    round(x) - 10, round(y) + 10, 0.25, 0.25
+                ),
+            ) as ds:
+                patch_rgb = np.full((3, 80, 80), 85, np.uint8)
+                for col in range(27, 52, 4):
+                    patch_rgb[:, 32:48, col : col + 2] = 210
+                ds.write(patch_rgb)
+            args = [
+                "photos", "--out", tmp, "--source", str(path),
+                "--credit", "test", "--license", "synthetic", city.id,
+            ]
+            with patch("sys.argv", args):
+                main()
+                with self.assertRaisesRegex(ValueError, "mixing surveys"):
+                    main()
+            with open_photos(city, folder) as detector:
+                axes = (np.array([0, -1]), np.array([1, 0]), 3.5)
+                for country in ("DE", "AT", "IT", "SI", "FR"):
+                    with self.subTest(country=country):
+                        fit = detector.crossing(np.zeros(2), *axes, country)
+                        self.assertIsNotNone(fit)
+                        self.assertEqual(fit.count, 7)
+                self.assertIsNone(detector.crossing(np.zeros(2), *axes, "CH"))
+                self.assertIsNone(detector.crossing(np.array([40, 0]), *axes, "IT"))
+                self.assertEqual(detector.uncovered, 1)

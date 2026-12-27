@@ -229,6 +229,8 @@ def build(
     detail_folder=None,
     photos=None,
 ):
+    if photos is None:
+        photos = cache / "photos"
     path = cache / f"{city.id}.osm.pbf"
     terrain = Terrain(city, cache / "dem")
     survey = road_survey.load(city, survey_folder)
@@ -237,6 +239,12 @@ def build(
     background = []
     cycleways = []
     with ortho_paint.survey(city, photos) as aerial:
+        if not aerial:
+            print(
+                f"{city.id}: no aerial tiles in {photos / city.id}, "
+                "using survey and mapped markings",
+                flush=True,
+            )
         roads = Roads(
             city,
             network.read(path, city, survey, background, cycleways),
@@ -252,6 +260,7 @@ def build(
         if aerial:
             print(
                 f"{city.id}: registered {aerial.detected} of {aerial.checked} zebra crossings"
+                f" ({aerial.uncovered} outside coverage)"
                 f" and {aerial.stops} stop lines from aerial images, {aerial.solids} solid approaches",
                 flush=True,
             )
@@ -328,7 +337,9 @@ def main():
     ap.add_argument("--config", type=Path)
     ap.add_argument("--canopy", type=Path, help="Canopy rasters and tree inventories")
     ap.add_argument(
-        "--photos", type=Path, help="Projected 1 km orthophoto tiles by city"
+        "--photos",
+        type=Path,
+        help="Projected 1 km orthophoto tiles by city (default CACHE/photos)"
     )
     ap.add_argument("--survey", type=Path, help="Surveyed road and crossing polygons")
     ap.add_argument(

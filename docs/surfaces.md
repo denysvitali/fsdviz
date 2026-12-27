@@ -32,6 +32,7 @@ cache=/tmp/fsdviz-map
 out=/tmp/fsdviz-publish
 tools=scripts/surfaces
 python "$tools/network_extract.py" --cache "$cache" lugano
+python "$tools/orthophotos.py" --out "$cache/photos" lugano
 python "$tools/road_survey.py" --out "$cache/survey" lugano
 python "$tools/canopy.py" --out "$cache/canopy" --nfi 2024 lugano
 # Place the Ticino register archive in "$cache/gwr/ti.zip" or omit --gwr.
@@ -49,6 +50,34 @@ Use `--config` with the same JSON array in the extractor and compiler to add reg
 - `road_survey.py` stages public cadastral and road plans or reads a supplied export. A local `<city>.geojson` may also supply WGS84 polygons with `surface` (road, walk, island) or `kind` (crossing, bus).
 - `tree_inventory.py` prepares municipal data for Como, Paris or Vienna. `canopy.py` supports `--meta` for CHMv2 or `--source` for vegetation heights above ground. The Swiss NFI years used here are 2024 for Lugano, 2022 for Zurich and 2021 for Bern. Swiss building archives use the canton filenames `ti.zip`, `zh.zip` and `be.zip`.
 - The validator reads the actual published bytes, checks references, connectivity, road continuity at tile boundaries, surface and paint heights, trunk clearance, and the integrity and extent of the regional vector files. Compare the final renders with Street View in both directions, especially crossings, gaps, refuge islands and lane markings. Record disagreements and dates. Keep validation imagery out of the publication.
+
+#### Measuring crossings across regions
+
+The [regional compiler](../scripts/surfaces/streets.py) looks for staged images in `$cache/photos/<city>/` by default. Pass `--photos DIR` to select another snapshot. Compilation itself does not download orthophotos. Stage only the regions being rebuilt.
+
+```sh
+python "$tools/orthophotos.py" --out "$cache/photos" berlin stuttgart vienna ljubljana paris
+
+# Around the Swiss–Italian border, keep the two national grids separate.
+python "$tools/countries.py" --out "$cache/survey" --cache "$cache"
+python "$tools/orthophotos.py" --out "$cache/photos" @como @lugano
+python "$tools/orthophotos.py" --out "$cache/photos" --lombardy "$cache/survey/countries.geojson" @como @lugano
+# Also pass --survey "$cache/survey" to streets.py for per-road country selection.
+```
+
+| Region | Aerial source |
+| --- | --- |
+| Berlin and Stuttgart | Geoportal Berlin TrueDOP and LGL-BW DOP20 respectively |
+| Vienna | Stadt Wien MA 41 orthophoto sheets |
+| Como and Lugano | SWISSIMAGE where available, then Ortofoto 2024 © MASAF, AgEA / Regione Lombardia in the Italian coverage area |
+| Slovenia | [GURS DOF025](https://podatki.gov.si/dataset/ortofoto), 25 cm RGB, CC BY 4.0 |
+| Metropolitan France | IGN BD ORTHO via [Géoplateforme](https://data.geopf.fr/wms-r/wms?SERVICE=WMS&REQUEST=GetCapabilities) |
+
+For another region or an offline survey, use `orthophotos.py --out DIR --source mosaic.tif --credit "Provider and year" --license URL CITY` with a fresh output directory. Supply a north-up 8-bit RGB GeoTIFF or VRT with a projected metric EPSG code and pixels no larger than 25 cm. Use the same `--config` as the compiler for custom cities. Verify reuse rights for ground colours as well as paint and include credits when publishing.
+
+1. [City roads](../scripts/surfaces/city_roads.py) starts at mapped crossings. Surveyed kerbs can refine the span. Explicit transverse lines, refuge islands, raised crossings and the detailed waterfront have separate handling.
+2. [Aerial registration](../scripts/surfaces/ortho_paint.py) samples along and across the road every 10 cm. It fits repeated white bars, or yellow in Switzerland, and checks for a red background in Italy. The sampling interval does not increase the source resolution. A successful fit supplies the offset, angle, length, spacing and count for both explorer and car geometry.
+3. Missing or ambiguous images leave the surveyed crossing footprint or [local marking rules](../scripts/surfaces/crossings.py) in control. Check the build log for missing tiles, empty patches and matches among eligible candidates. The match count measures detector fits before clipping. It does not count every crossing or prove the published geometry is correct. Validate the renders from both approaches with Street View before publishing.
 
 #### Publication and format
 
