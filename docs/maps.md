@@ -36,6 +36,20 @@ Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP
 
 Trees come from laser scans where `scan` in the region file names one: [scan.rs](../crates/map-ingest/src/scan.rs) keeps a half-metre raster of each square kilometre and finds the crowns in it. Along the Lugano waterfront four in five of the hand-checked pilot's trees have one within 2.5 m, with a median height error of 0.4 m. What a scan covers gets no guessed trees.
 
+[map-environment](../crates/map-environment/src/lib.rs) furnishes streets by rule, the same in every town:
+
+| What | Where |
+| --- | --- |
+| Quay with a railing | paving within 8 m of water at least 0.8 m below. Open at piers, slipways and steps, and where a fence is mapped |
+| Railing or crash barrier | on retaining walls below a walkway, and where the terrain drops 1.3 m within 3 m of a street |
+| Tables | cafes and the like tagged `outdoor_seating`, at the wall towards paving, with 1.5 m to walk past. Mapped seating areas |
+| Contact wires | above trams, and ways with `trolley_wire`. Spans about every 27 m, to walls or else masts |
+| Lamps | mapped ones. Elsewhere on wires between houses, on walls, on masts or as lanterns |
+| Grates, drains, covers | trunks in paving, kerbs and lanes. Always made up |
+| Bollards | mapped, at the mouth of pedestrian streets, and along squares without parking or trams |
+
+What a rule derives from mapped things is `INFERRED`, what is merely plausible `PROCEDURAL`: the car leaves that out. To see it from above run `cargo run --release -p map-environment --example environment`.
+
 To add a region write its TOML file and check each provider's coverage and licence. City names and coordinates don't belong in code.
 
 ## Look at it

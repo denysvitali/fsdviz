@@ -174,6 +174,18 @@ fn neighbouring_units_agree() {
     add(&mut inputs, 2040, &[("natural", "water"), ("water", "lake")], area(half - 260., -760., 520., 80.));
     add(&mut inputs, 2041, &[("highway", "pedestrian")], area(half - 260., -680., 520., 12.));
     add(&mut inputs, 2042, &[("man_made", "pier")], area(half + 10., -690., 2., 12.));
+    // A tram and cafes between houses, along the streets.
+    for (i, [(ax, ay), (bx, by)]) in [[(half - 180., -300.), (half + 190., -260.)], [(200., half - 150.), (240., half + 180.)]].into_iter().enumerate() {
+        let (a, b, i) = (P::new(ax, ay), P::new(bx, by), i as u64);
+        let (u, n) = ((b - a).normalize(), (b - a).normalize().perp());
+        add(&mut inputs, 2050 + i, &[("railway", "tram")], Geometry::Line(vec![(97 + 2 * i, a + n), (98 + 2 * i, b + n)]));
+        for k in 0..9 {
+            let c = a + u * (f64::from(k) * 38. + 30.) + n * 18.;
+            add(&mut inputs, 2100 + 20 * i + k as u64, &[("building", "apartments"), ("height", "15"), ("amenity", "cafe"), ("outdoor_seating", "yes")],
+                Geometry::Area(Polygon::quad([c - u * 12. - n * 6., c + u * 12. - n * 6., c + u * 12. + n * 6., c - u * 12. + n * 6.])));
+        }
+        add(&mut inputs, 2150 + i, &[("highway", "pedestrian")], Geometry::Area(Polygon::quad([a + n * 4., b + n * 4., b + n * 12., a + n * 12.])));
+    }
     let (_, here) = build_town(&inputs, 60.);
     for (dx, dy) in [(1, 0), (0, -1)] {
         let frame = next(&inputs.frame, dx, dy);
@@ -192,6 +204,13 @@ fn neighbouring_units_agree() {
         }
         let rails = |all: &[Prop]| all.iter().filter(|p| p.model == Model::Railing).count();
         assert!(dx == 0 || rails(&mine) > 20, "{}", rails(&mine));
+        assert!([Model::CafeSet, Model::Mast].iter().all(|m| mine.iter().any(|p| p.model == *m)));
+        let ends = |env: &Environment, back: &dyn Fn(P) -> P| -> Vec<(P, bool)> {
+            env.wires.iter().flat_map(|w| w.line.iter().map(|&p| (back(p), w.contact))).filter(|w| strip(w.0)).collect()
+        };
+        let (wires, others) = (ends(&here, &|p| p), ends(&other, &back));
+        assert!(wires.len() > 10 && wires.len() == others.len());
+        assert!(wires.iter().all(|w| others.iter().any(|o| o.0.distance(w.0) < 0.02 && o.1 == w.1)));
         for (shape, h) in &here.water {
             for q in shape.0.iter().map(buildings::interior).filter(|&p| strip(p)) {
                 let (lat, lon) = inputs.frame.unproject(q);
