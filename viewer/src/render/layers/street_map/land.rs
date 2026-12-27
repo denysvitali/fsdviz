@@ -42,8 +42,8 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
         Sand => ([142, 119, 82], LOOSE),
         Rock => ([98, 96, 92], LOOSE),
         Wetland => ([46, 70, 41], GREEN),
-        Asphalt => ([40, 42, 45], TAR),
-        Paving => ([62, 60, 56], PAVED),
+        Asphalt | Carriageway => ([40, 42, 45], TAR),
+        Hard | Paving | Sidewalk | TrafficIsland => ([62, 60, 56], PAVED),
         Pitch => ([42, 92, 36], GREEN),
         Playground => ([128, 92, 60], LOOSE),
         Water => ([5, 15, 19], WET),
@@ -54,7 +54,7 @@ fn style(surface: Surface) -> ([u8; 3], Kind) {
 /// What a traced polygon leaves on the grid.
 #[derive(Clone, Copy)]
 enum Brush {
-    Cover([u8; 3], Kind),
+    Cover([u8; 3], Kind, i16),
     Zone(u8),
     Roof,
 }
@@ -259,6 +259,8 @@ impl Land {
 pub(super) struct Painter {
     grid: Grid,
     pub land: Land,
+    // Signed subpixel coverage. Opposite sides of a boundary cancel.
+    edges: Vec<i16>,
     roofs: Vec<u8>,
     zones: Vec<u8>,
     /// Built-up and zoned levels per block, once softened.
@@ -285,7 +287,7 @@ impl Painter {
             pixels.resize(SIZE * SIZE, value);
         }
         Self {
-            grid, land, roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
+            grid, land, edges: vec![], roofs: vec![0; SIZE * SIZE], zones: vec![0; SIZE * SIZE], blocks: Default::default(), least: vec![],
             rows: vec![vec![]; ROWS], delta: vec![0; SIZE + 2], crossings: MAX_CROSSINGS, work: MAX_WORK,
         }
     }
@@ -419,7 +421,26 @@ impl Painter {
     fn fill(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2, chosen: impl Fn(Surface) -> bool) {
         for patch in areas.patches.iter().filter(|p| chosen(p.surface) && on_grid(areas, p, &project)) {
             let (colour, kind) = style(patch.surface);
-            self.trace(&areas.points, &areas.rings[patch.rings.clone()], &project, Brush::Cover(colour, kind));
+            let side = match patch.surface {
+                Surface::Carriageway => 1,
+                Surface::Sidewalk | Surface::TrafficIsland => -1,
+                _ => 0,
+            };
+            self.trace(&areas.points, &areas.rings[patch.rings.clone()], &project, Brush::Cover(colour, kind, side));
+        }
+    }
+
+    /// Swiss roads and paths share a class. Only move an existing street
+    /// edge, never promote a detached path or paved yard to a street. The
+    /// coarse grid cannot resolve a sidewalk. Measured edges still win later.
+    pub fn adjust_edges(&self, roads: &mut [u8]) {
+        let shift = 0.75 * 127.5 / RIM;
+        for (road, &edge) in roads.iter_mut().zip(&self.edges) {
+            if edge == 0 { continue; }
+            let old = f32::from(*road);
+            let weight = (1. - (old - 127.5).abs() / 64.).max(0.);
+            let change = f32::from(edge.clamp(-256, 256)) / 256. * shift;
+            *road = rounded_byte(old + weight * change);
         }
     }
 
@@ -568,12 +589,20 @@ impl Painter {
             let cells = y * SIZE + left + from..y * SIZE + left + to;
             from = to;
             let alpha = alpha as u16;
+            if let Brush::Cover(_, _, side) = brush {
+                if side != 0 && self.grid.step < 1. {
+                    if self.edges.is_empty() { self.edges.resize(SIZE * SIZE, 0); }
+                    for value in &mut self.edges[cells.clone()] {
+                        *value = value.saturating_add(side * alpha as i16);
+                    }
+                }
+            }
             match brush {
-                Brush::Cover(colour, kind) if alpha == 256 => {
+                Brush::Cover(colour, kind, _) if alpha == 256 => {
                     self.land.cover[cells.clone()].iter_mut().for_each(|c| c[..3].copy_from_slice(&colour));
                     self.land.kinds[cells].fill(kind);
                 }
-                Brush::Cover(colour, kind) => {
+                Brush::Cover(colour, kind, _) => {
                     self.land.cover[cells.clone()].iter_mut().for_each(|c| blend(&mut c[..3], &colour, alpha));
                     self.land.kinds[cells].iter_mut().for_each(|k| blend(k, &kind, alpha));
                 }

@@ -158,6 +158,12 @@ pub fn LayersPanel(
                             <Show when=move || has(Layer::RealBuildings)>
                                 <small>{crate::scenery::BUILDINGS_CREDIT}</small>
                                 <small>
+                                    "Street surfaces · © "
+                                    <a href="https://www4.ti.ch/dfe/de/ucr/prodotti-servizi/reperibilita-dati-mu" target="_blank" rel="noreferrer">"Misurazione ufficiale, Cantone Ticino"</a>
+                                    " · © "
+                                    <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">"OpenStreetMap contributors (ODbL)"</a>
+                                </small>
+                                <small>
                                     "Trees on the map · "
                                     <a href=crate::scenery::CANOPY_SOURCE target="_blank" rel="noreferrer">{crate::scenery::CANOPY_CREDIT}</a>
                                     ", placed one by one from its canopy heights"

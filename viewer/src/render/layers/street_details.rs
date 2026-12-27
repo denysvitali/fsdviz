@@ -48,6 +48,7 @@ impl SceneLayer for StreetDetails {
                 let source = match theme {
                     Theme::Roads => Source::OvertureRoads,
                     Theme::Base => Source::OvertureBase,
+                    Theme::Surfaces => Source::Surfaces,
                 };
                 r.scenery.optional(source, id)
             });

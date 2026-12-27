@@ -11,6 +11,7 @@ mod medians;
 pub mod overture;
 pub mod roundabouts;
 pub mod segments;
+pub mod surfaces;
 
 /// Points kept per tile (8 MiB of coordinates).
 pub const MAX_POINTS: usize = 1 << 20;

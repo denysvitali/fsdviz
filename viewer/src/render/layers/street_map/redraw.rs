@@ -113,7 +113,13 @@ impl Redraw {
             }
             Part::Cover(done) => {
                 let before = self.painter.traced();
-                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(details.tiles.iter().map(|(id, d)| (*id, &d.land)));
+                // The catalogued surfaces are finer than either general
+                // land layer. Arrival order and distance must not hide them.
+                let detail = |survey| details.tiles.iter().filter_map(move |(id, d)| {
+                    let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
+                    (mapped == survey).then_some((*id, &d.land))
+                });
+                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(detail(false)).chain(detail(true));
                 let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
                     if self.painter.traced() - before > TRACED { return Some(i); }
                     self.painter.cover(land, cell(grid, model(tile)));
@@ -177,6 +183,7 @@ impl Redraw {
                 if end < SIZE { Part::Walks(end) } else { Part::Cover(0) }
             }
             Part::Finish => {
+                self.painter.adjust_edges(&mut self.pixels);
                 raster::filter_gaps(&mut self.pixels, grid.step > 1.);
                 // A coarse cell is wider than they are.
                 if grid.step < 1. { for &line in &self.refuges { raster::refuge(grid, &mut self.pixels, line); } }

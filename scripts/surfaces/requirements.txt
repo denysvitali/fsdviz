@@ -1,0 +1,5 @@
+mapbox-vector-tile==2.3.0
+osmium==4.4.0
+pyproj==3.7.2
+requests==2.34.2
+shapely==2.2.0

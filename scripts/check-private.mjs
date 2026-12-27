@@ -12,6 +12,7 @@ const RULES = [
   ["Google API key", /AIza[0-9A-Za-z_-]{35}/],
   ["token or private key", /gh[pousr]_[0-9A-Za-z]{36}|github_pat_\w{40}|-----BEGIN [A-Z ]*PRIVATE KEY/],
   ["shared drive link", /(drive|docs)\.google\.com\/|drive\.usercontent\.google/],
+  ["private cluster link", /\.svc\.cluster\.local\b/i],
   // Recorder file names carry the time of a real drive. Made-up ones in tests
   // end in .000000000Z.
   ["recording name", /20\d{6}T\d{6}(?!\.000000000Z)/],

@@ -41,6 +41,8 @@ pub enum Source {
     /// Heights of trees (canopy.rs).
     #[cfg(target_arch = "wasm32")]
     Canopy = 8,
+    #[cfg(target_arch = "wasm32")]
+    Surfaces = 9,
 }
 
 impl Source {
@@ -55,7 +57,7 @@ impl Source {
         match self {
             Source::OpenFreeMap => 14,
             #[cfg(target_arch = "wasm32")]
-            Source::Overture | Source::OvertureRoads => 14,
+            Source::Overture | Source::OvertureRoads | Source::Surfaces => 14,
             #[cfg(target_arch = "wasm32")]
             Source::OvertureBase => 13,
             Source::Mapterhorn => super::elevation::ZOOM,
@@ -71,6 +73,11 @@ impl Source {
     /// ([`openfreemap_template`]); Google a session ([`google_tile_url`]).
     pub fn url(self, tile: TileId, openfreemap: Option<&str>) -> Option<String> {
         let template = match self {
+            #[cfg(target_arch = "wasm32")]
+            Source::Surfaces => {
+                let version = super::mvt::surfaces::pack(tile)?;
+                return Some(format!("./surfaces/{version}/{}-{}.pbf", tile.x, tile.y));
+            }
             Source::OpenFreeMap => openfreemap?,
             Source::SwissImage => SWISSIMAGE,
             Source::Esri => ESRI,
@@ -84,13 +91,15 @@ impl Source {
 
     /// Providers whose terms allow keeping tiles beyond the HTTP cache.
     pub fn persistable(self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if self == Source::Surfaces { return true; }
         matches!(self, Source::OpenFreeMap | Source::SwissImage)
     }
 
     /// Extra detail with a fallback: its failures never pause other providers.
     pub fn optional(self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy);
+        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy | Source::Surfaces);
         #[cfg(not(target_arch = "wasm32"))]
         matches!(self, Source::Mapterhorn)
     }

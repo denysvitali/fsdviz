@@ -258,3 +258,61 @@ fn blur_is_the_mean_along_the_rows_then_the_columns() {
         assert!(soft == both, "{reach}");
     }
 }
+
+#[test]
+fn regional_surfaces_adjust_only_existing_edges() {
+    let mut painter = Painter::new(NEAR, Land::default());
+    painter.cover(&areas(square(0., 6.), Surface::Carriageway), |p| p);
+    painter.cover(&areas(square(6., 9.), Surface::Sidewalk), |p| p);
+    painter.cover(&areas(square(9., 12.), Surface::Hard), |p| p);
+    let mut roads = vec![128; SIZE * SIZE];
+    roads[0] = 0;
+    roads[1] = 255;
+    painter.adjust_edges(&mut roads);
+    assert_eq!(&roads[..2], &[0, 255]);
+    assert!(roads[2] > 128 && roads[6 * SIZE + 6] < 128);
+    assert_eq!(roads[9 * SIZE + 9], 128);
+    assert_eq!(roads[20], 128);
+}
+
+/// Offline check of the published catalog through the real detail loader.
+/// GPS can drift. A miss need not mean the polygon is wrong.
+#[test]
+#[ignore = "needs FSDVIZ_FSDLOG recording"]
+fn surface_replay() {
+    use crate::analysis::route::local_position;
+    use crate::render::layers::buildings_mesh::winds;
+    use crate::scenery::{details::Nearby, mvt::surfaces::pack, nearby::{Loader, Theme}, TileId, TileState};
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../public/surfaces");
+    let (_, log) = crate::log::parity::recording();
+    let (mut loader, mut near) = (Loader::default(), Nearby::default());
+    let (mut sampled, mut covered, mut inside) = (0, 0, 0);
+    let mut last = None;
+    for fix in log.route {
+        let at = (fix.lat, fix.lon);
+        if last.is_some_and(|p| {
+            let (x, y) = local_position(p, at);
+            x.hypot(y) < 5.
+        }) { continue; }
+        last = Some(at);
+        sampled += 1;
+        let tile = TileId::containing(at.0, at.1, 14);
+        if pack(tile).is_none() { continue; }
+        covered += 1;
+        while loader.update(at, &[], &mut near, |theme, id| {
+            if theme != Theme::Surfaces { return TileState::Missing; }
+            let path = root.join(format!("{}/{}-{}.pbf", pack(id).unwrap(), id.x, id.y));
+            TileState::Ready(std::fs::read(path).unwrap().into())
+        }) {}
+        let (x, y) = local_position(tile.center(), at);
+        let p = [x as f32, y as f32];
+        inside += usize::from(near.tiles.iter().any(|(id, d)| {
+            let land = &d.land;
+            *id == tile && land.patches.iter().any(|patch| {
+                patch.surface == Surface::Carriageway && land.rings[patch.rings.clone()].iter()
+                    .filter(|r| winds(&land.points[(*r).clone()], p)).count() % 2 == 1
+            })
+        }));
+    }
+    println!("{sampled} GPS samples, {covered} in published tiles, {inside} on road/path polygons");
+}

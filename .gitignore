@@ -10,3 +10,4 @@ node_modules/
 *.glb
 !/assets/models/*.glb
 .env*
+__pycache__/

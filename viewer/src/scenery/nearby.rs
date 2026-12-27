@@ -1,7 +1,7 @@
 //! Fills [`Nearby`]: asks for the tiles around the car and along its road,
 //! decodes them one step per frame and hands renderers only what is near.
 use super::details::{Details, Nearby, Road};
-use super::mvt::{base, ground, segments::{self, Borders}};
+use super::mvt::{base, ground, surfaces, segments::{self, Borders}};
 use super::tile::{around, TileId};
 use super::{Bytes, TileState};
 use crate::analysis::route::local_position;
@@ -22,12 +22,13 @@ const PENDING: usize = 2;
 pub enum Theme {
     Roads,
     Base,
+    Surfaces,
 }
 
 impl Theme {
     fn zoom(self) -> u8 {
         match self {
-            Theme::Roads => 14,
+            Theme::Roads | Theme::Surfaces => 14,
             Theme::Base => 13,
         }
     }
@@ -37,7 +38,7 @@ impl Theme {
     pub const fn beside(self) -> f64 {
         match self {
             Theme::Roads => 300.,
-            Theme::Base => 65.,
+            Theme::Base | Theme::Surfaces => 65.,
         }
     }
 }
@@ -67,6 +68,10 @@ impl Decoder {
                 return true;
             }
             Theme::Roads => self.last = !segments::decode(&self.bytes, id, step, borders, &mut self.roads),
+            Theme::Surfaces => {
+                surfaces::decode(&self.bytes, &mut self.out);
+                return true;
+            }
             Theme::Base => {
                 base::decode(&self.bytes, base::LAYERS[step], id, &mut self.out);
                 return self.step == base::LAYERS.len();
@@ -110,6 +115,9 @@ fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64) -> Vec<(Theme,
     // Its radius bounds their number: tiles are smaller to the far north.
     let near = |(lat, lon), radius, t: Theme| around(lat, lon, radius, t.zoom(), 16).into_iter().enumerate().map(move |(i, id)| (i, t, id));
     let mut all: Vec<_> = [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near((lat, lon), REACH + DRIFT + more, t)).collect();
+    // Only used for ground cover around the car. No need to prefetch
+    // along the future route or query the server for missing regions.
+    all.extend(near((lat, lon), REACH + DRIFT + more, Theme::Surfaces).filter(|(_, _, id)| surfaces::pack(*id).is_some()));
     all.sort_by_key(|t| t.0);
     for &at in road {
         for (i, t, id) in [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near(at, t.beside() + more, t)) {
@@ -152,6 +160,7 @@ impl Loader {
                 }
                 TileState::Missing => (s.data, changed) = (Data::Empty, true),
                 TileState::Pending => pending += 1,
+                TileState::Failed if s.theme == Theme::Surfaces => s.data = Data::Empty,
                 TileState::Failed => {}
             }
         }
