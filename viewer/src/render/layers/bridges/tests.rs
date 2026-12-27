@@ -333,6 +333,26 @@ fn aerial_keeps_the_tunnel_clear_without_drawing_a_lining() {
 }
 
 #[test]
+fn tunnel_drift_leaves_room_for_the_lanes_on_that_side() {
+    for line in [NORTH, [NORTH[1], NORTH[0]]] {
+        let roads = [Road { width: 11., structure: true, tunnel: true, ..road(&line) }];
+        let works = plan(&[], &roads, &[]);
+        for side in [-1., 1.] {
+            let route = drive(&NORTH.map(|[_, y]| [side * 11., y]));
+            let corrected = |lanes| {
+                let by = works.astray(&route, |_| Some(lanes));
+                let i = route.len() / 2;
+                (route[i].at - by[i]).x * side
+            };
+            let near = |width| if side > 0. { [2., width] } else { [width, 2.] };
+            assert_eq!(corrected(near(5.)), 0.5);
+            assert_eq!(corrected(near(9.)), 0.);
+            assert_eq!(corrected([5., 2.]), if side > 0. { 3.5 } else { 0.5 });
+        }
+    }
+}
+
+#[test]
 fn a_position_astray_in_a_tunnel_is_brought_back_to_the_road_until_it_is() {
     let tube = Road { structure: true, tunnel: true, ..road(&[[0., 0.], [0., 300.]]) };
     // A street above, where the position goes.
@@ -344,13 +364,13 @@ fn a_position_astray_in_a_tunnel_is_brought_back_to_the_road_until_it_is() {
     let route = drive(&|y| 16. * (y / 150.).clamp(0., 1.) * ((520. - y) / 120.).clamp(0., 1.));
     let half = works.tubes[0].half;
     for k in [route.len(), route.partition_point(|s| s.at.y < 420.)] {
-        for (s, by) in route.iter().zip(works.astray(&route[..k])) {
+        for (s, by) in route.iter().zip(works.astray(&route[..k], |_| None)) {
             assert!((s.at - by).x.abs() < half && by.y.abs() < 3., "{} {by}", s.at);
             if s.at.y < 0. || s.at.y > 530. { assert_eq!(by, Vec2::ZERO); }
         }
     }
     // On the road beside the tunnel, or in it as mapped, nothing is off.
-    for x in [60., 1.] { assert!(works.astray(&drive(&|_| x)).iter().all(|by| *by == Vec2::ZERO), "{x}"); }
+    for x in [60., 1.] { assert!(works.astray(&drive(&|_| x), |_| None).iter().all(|by| *by == Vec2::ZERO), "{x}"); }
 }
 
 /// The map gives the bank between a tunnel and a bridge a level, but no bridge.

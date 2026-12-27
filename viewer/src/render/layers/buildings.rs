@@ -506,12 +506,17 @@ impl SceneLayer for RealBuildings {
         r.scenery.settle(&f.log.route, &pose, f.time, estimate);
         // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
-        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt, sink: r.display_mode == DisplayMode::Map, astray: r.scenery.astray() }, self.tiles.iter().filter_map(|t| match &t.data {
+        // A tunnel tile may arrive while paused. There is no playback time
+        // to ease the correction over, even if the seek was several draws ago.
+        let ease = dt.filter(|_| f.playing || !f.seekable);
+        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt: ease, sink: r.display_mode == DisplayMode::Map, astray: r.scenery.astray() }, self.tiles.iter().filter_map(|t| match &t.data {
             Data::Planned(plan) => Some(&**plan),
             _ => None,
         }), &r.scenery.details);
         self.overpasses.carried(&r.built.carrying);
-        if r.scenery.steer(self.overpasses.astray, dt.is_none()) { r.request_redraw(); }
+        // This draw still uses the old geo frame. Place the meshes again
+        // even if the other inputs to the paused scene stay unchanged.
+        self.busy |= r.scenery.steer(self.overpasses.astray, ease.is_none());
         r.hillside.way = self.overpasses.way.clone();
         r.street_map.overhead = self.overpasses.overhead.clone();
         // Satellite draws its streets from the map as well, in the country too.
@@ -627,7 +632,7 @@ impl SceneLayer for RealBuildings {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
                     t.fit.plan(plan, &to_local, &ahead);
-                    t.fit.reveal(plan, &to_local, &occupied, f.time, dt.filter(|_| f.playing || !f.seekable));
+                    t.fit.reveal(plan, &to_local, &occupied, f.time, ease);
                     p.place(t.id, model, fade, window_range, f.body_z, &t.fit.openings);
                 }
                 Data::Empty => cover.push((t.id, to_local, tile_bounds(t.id))),
@@ -665,10 +670,8 @@ impl SceneLayer for RealBuildings {
             }
             None => self.open.each(f.log, f.time, |scan| look(car, false, false, &|p| scan.at(p))),
         }
-        // Paused, show the result and not the way there.
-        let dt = dt.filter(|_| f.playing || !f.seekable);
         for t in self.tiles.iter_mut().filter(|t| t.fit.settled()) {
-            t.fit.ease(dt);
+            t.fit.ease(ease);
             let Data::Planned(plan) = &t.data else { continue };
             if t.raised.follow(&r.hillside, plan) | t.raised.sink(&self.overpasses, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
         }

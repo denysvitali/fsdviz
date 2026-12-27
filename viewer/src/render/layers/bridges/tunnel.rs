@@ -15,10 +15,11 @@ use glam::{Vec2, Vec3};
 pub const LONG: f32 = 60.;
 /// From the edge of the road to the panels, metres.
 const VERGE: f32 = 1.2;
-/// Height of the panels and of the crown, metres: above the chase camera, up to
-/// 6.5 m (camera.rs `live_follow`).
+/// The portrait chase camera can sit over 8 m up and off centre on
+/// a bend (camera.rs `follow_at`). Keep it below both rows of lamps.
 const PANEL: f32 = 3.6;
-const CROWN: f32 = 8.6;
+const LAMP_ROW: f32 = 9.6;
+const CROWN: f32 = LAMP_ROW + 0.6;
 /// The daylight goes over this stretch, metres before and past the portal.
 const PORTAL: [f32; 2] = [4., 16.];
 /// Metres between cross-sections, and between lamps.
@@ -179,7 +180,7 @@ impl Tunnel {
     /// Half the section from the foot of the panels to the crown: metres from
     /// the middle and up.
     fn section(half: f32) -> [[f32; 2]; 5] {
-        [[half, -0.3], [half, PANEL], [half - 0.4, 6.4], [half * 0.55, 8.], [0., CROWN]]
+        [[half, -0.3], [half, PANEL], [half - 0.4, 8.], [half * 0.55, LAMP_ROW], [0., CROWN]]
     }
 
     pub fn mesh(&self, b: &mut Builder) {
@@ -197,7 +198,7 @@ impl Tunnel {
                 if i % 2 == 0 {
                     let along = (w[1].at - w[0].at).normalize_or_zero();
                     let middle = w[0].at + w[0].side * sign * w[0].half[k] * 0.55;
-                    let corner = |a: f32, x: f32| ((middle + along * a + w[0].side * x).extend(7.85), [0.; 2], [super::mesh::OPEN, 0.]);
+                    let corner = |a: f32, x: f32| ((middle + along * a + w[0].side * x).extend(LAMP_ROW - 0.15), [0.; 2], [super::mesh::OPEN, 0.]);
                     inwards(b, [corner(0., -0.16), corner(1.8, -0.16), corner(1.8, 0.16), corner(0., 0.16)], w[0].at, Finish::Lamp);
                 }
             }
@@ -263,7 +264,9 @@ mod tests {
         for t in mesh.indices.chunks(3) {
             let [a, b, c] = [0, 1, 2].map(|k| Vec3::from(mesh.vertices[t[k] as usize].position));
             let normal = (b - a).cross(c - a);
-            for eye in [4.7, 6.6] { assert!(normal.dot(Vec3::new(0., a.y, eye) - a) > 0., "{a} {b} {c}"); }
+            for (side, eye) in [(0., 4.7), (0., 6.6), (-2.5, 8.8), (2.5, 8.8)] {
+                assert!(normal.dot(Vec3::new(side, a.y, eye) - a) > 0., "{a} {b} {c}");
+            }
         }
     }
 }

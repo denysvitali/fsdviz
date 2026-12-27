@@ -37,6 +37,8 @@ pub const EVIDENCE: usize = 50;
 pub struct Sample {
     pub at: Vec2,
     pub heading: Vec2,
+    /// Time of the observation, used only on the driven route.
+    pub time: f64,
     /// Metres driven.
     pub meters: f32,
 }
@@ -48,7 +50,7 @@ pub fn along(path: &[Vec2], meters: f32) -> Vec<Sample> {
     for w in path.windows(2) {
         let long = w[0].distance(w[1]);
         while due <= done + long {
-            out.push(Sample { at: w[0].lerp(w[1], (due - done) / long), heading: (w[1] - w[0]) / long, meters: meters + due });
+            out.push(Sample { at: w[0].lerp(w[1], (due - done) / long), heading: (w[1] - w[0]) / long, time: 0., meters: meters + due });
             due += STEP;
         }
         done += long;
@@ -192,7 +194,7 @@ impl Works {
     /// How far each position of a route is off the road it must be on. Without
     /// GPS it strays from a tunnel, and takes a while to come back after its
     /// end: until then we are still on the road that goes on there.
-    pub fn astray(&self, route: &[Sample]) -> Vec<Vec2> {
+    pub fn astray(&self, route: &[Sample], lanes: impl Fn(f64) -> Option<[f32; 2]>) -> Vec<Vec2> {
         /// From the edge of the road at least, metres.
         const EDGE: f32 = 2.;
         let mut out = vec![Vec2::ZERO; route.len()];
@@ -211,8 +213,15 @@ impl Works {
         let (mut by, mut own, mut past, mut line) = (Vec2::ZERO, 0, f32::INFINITY, vec![]);
         for (i, s) in route.iter().enumerate() {
             let beyond = |q: Vec2, dir: Vec2, tube: usize| {
-                let aside = (s.at - q).dot(dir.perp());
-                dir.perp() * aside.signum() * (aside.abs() - self.tubes[tube].half + EDGE).max(0.)
+                // The map can run either way. Reserve space on the side we
+                // drift towards for the neighbouring lanes as well as ours.
+                // A diverging slip lane must never push us past the middle.
+                let left = if dir.dot(s.heading) >= 0. { dir.perp() } else { -dir.perp() };
+                let aside = (s.at - q).dot(left);
+                let half = self.tubes[tube].half;
+                let width = lanes(s.time).map_or(EDGE, |h| h[usize::from(aside < 0.)]);
+                let limit = (half - width.max(EDGE)).max(0.);
+                left * (aside - aside.clamp(-limit, limit))
             };
             if inside[i] {
                 if let Some(((_, q, dir, _), k)) = near[i] {

@@ -21,7 +21,7 @@ use super::buildings_mesh::{tile_bounds, Plan, TileFrame};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::geometry::{self, length};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample, Poses};
-use crate::analysis::route::{local_position, Pose};
+use crate::analysis::route::{local_position, Pose, Timed};
 use crate::log::Log;
 use crate::scenery::{details::{Nearby, Road}, mvt::{ground::Areas, Bridge}, TileId};
 use glam::Vec2;
@@ -472,7 +472,7 @@ impl Overpasses {
             self.works = Works::plan(&sources, &self.route, sink);
             // Now that the roads are known, so is where we are, and live
             // where ours goes on.
-            let strays = self.steer(pose);
+            let strays = self.steer(pose, look.log);
             if live { self.look_ahead(pose, false); }
             if !live {
                 let line = if strays { self.route.iter().map(|s| s.at).collect() } else { vec![] };
@@ -497,7 +497,7 @@ impl Overpasses {
             self.read = Some(pose.time);
             if live {
                 self.route = self.driven(look);
-                self.steer(pose);
+                self.steer(pose, look.log);
                 self.look_ahead(pose, true);
             }
             self.owned = self.works.owned(&self.route);
@@ -557,8 +557,8 @@ impl Overpasses {
     }
 
     /// Takes what the position is off by from the route. Whether it is at all.
-    fn steer(&mut self, pose: &PoseSample) -> bool {
-        self.off = self.works.astray(&self.route);
+    fn steer(&mut self, pose: &PoseSample, log: &Log) -> bool {
+        self.off = self.works.astray(&self.route, |time| super::aerial::half_widths(log, time).map(|h| h.map(|v| v as f32)));
         for (s, by) in self.route.iter_mut().zip(&self.off) { s.at -= *by; }
         self.astray = self.off_at(pose);
         self.off.iter().any(|by| *by != Vec2::ZERO)
@@ -611,7 +611,7 @@ impl Overpasses {
                 last = p.meters();
                 let (at, heading) = self.place(p);
                 let at = at + self.applied;
-                (at.length() < REACH).then_some(Sample { at, heading, meters: p.meters() as f32 })
+                (at.length() < REACH).then_some(Sample { at, heading, time: p.time(), meters: p.meters() as f32 })
             }).collect()
         })
     }
