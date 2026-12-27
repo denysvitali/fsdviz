@@ -1,14 +1,23 @@
 import * as T from "three";
 import asphalt from "../../../assets/landscape/asphalt.webp?url";
-import palazzo from "../../../assets/landscape/palazzo.webp?url";
-import facade from "../../../assets/landscape/facades.webp?url";
+import interiors from "../../../assets/landscape/facades.webp?url";
 import tree from "../../../assets/landscape/plane-tree.webp?url";
 import sky from "../../../assets/landscape/hills.webp?url";
 import { metres, type Tree } from "../riva";
+import { design, facadeMaterial, type Building, type Facade } from "./facades";
 import { furniture, type Prop } from "./furniture";
+import { ornament } from "./ornament";
 
 export type Track = [number, number, number, number, number][];
-type Layout = { meshes: Record<string, number>; props: Prop[]; route: Track };
+type Layout = {
+  meshes: Record<string, number>;
+  props: Prop[];
+  route: Track;
+  buildings: Building[];
+  facades: Facade[];
+};
+const SUN = new T.Vector3(66, 68, 31);
+const SKY_TURN = 2.5;
 
 async function file(name: string) {
   const r = await fetch("./riva/" + name, { cache: "no-cache" });
@@ -160,84 +169,93 @@ function shadeGround(mat: T.MeshStandardMaterial, key: string, atlas: T.Texture,
   };
 }
 
+// Aerial photos include haze and shade, so only borrow part of the contrast.
+function roofColours(geo: T.BufferGeometry, buildings: Building[]) {
+  const uv = geo.getAttribute("uv");
+  const palette = buildings.map(([pitched, photo]) =>
+    photo
+      ? new T.Color().setRGB(photo[0] / 255, photo[1] / 255, photo[2] / 255, T.SRGBColorSpace)
+      : new T.Color(pitched ? 0x9c634b : 0xa9a7a1),
+  );
+  const data = new Float32Array(uv.count * 3);
+  for (let i = 0; i < uv.count; i++) palette[uv.getX(i)].toArray(data, i * 3);
+  return new T.BufferAttribute(data, 3);
+}
+
+// Walls close enough to show their relief, seen from the front.
+function facesRoute([, , , , p]: Facade, route: Track) {
+  const n = p.length;
+  const x = (p[0] + p[n - 2]) / 2,
+    z = (p[1] + p[n - 1]) / 2;
+  const dx = p[n - 2] - p[0],
+    dz = p[n - 1] - p[1];
+  return route.some(([u, , v]) => Math.hypot(u - x, v - z) < 75 && dx * (v - z) - dz * (u - x) > 0);
+}
+
 export async function loadScene(scene: T.Scene) {
-  const [layout, stream, ground, windows, background, leaves, sites, heights, satellite, stucco, shade] =
+  const [layout, stream, ground, rooms, background, leaves, sites, heights, satellite, shade] =
     await Promise.all([
       file("street.json").then((r) => r.json() as Promise<Layout>),
       file("street.bin").then((r) =>
         new Response(r.body!.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
       ),
       photo(asphalt),
-      photo(facade),
+      photo(interiors),
       photo(sky),
       photo(tree),
       file("trees.json").then((r) => r.json() as Promise<Tree[]>),
       file("relief.bin").then((r) => r.arrayBuffer()),
       photo("./riva/relief.webp"),
-      photo(palazzo),
       photo("./riva/shade.webp"),
     ]);
   background.mapping = T.EquirectangularReflectionMapping;
   scene.background = background;
-  scene.backgroundRotation.y = 2.5;
+  scene.backgroundRotation.y = SKY_TURN;
   shade.colorSpace = T.NoColorSpace;
   shade.wrapS = shade.wrapT = T.ClampToEdgeWrapping;
   scene.fog = new T.FogExp2(0xa8c2d7, 0.000185);
   land(scene, new Int16Array(heights), satellite);
   const colors: Record<string, number> = {
-    trim: 0xd2c6b2,
-    linen: 0xf4e4ca,
-    wine: 0x772123,
     asphalt: 0x92959b,
     paving: 0x969393,
     gutter: 0x68635e,
     stone: 0xc4bcaf,
-    roof: 0x9c634b,
     white: 0xf4f4ec,
     yellow: 0xeec46a,
-    wall0: 0xfff9ed,
-    wall1: 0xfffafa,
-    wall2: 0xffeac1,
-    wall3: 0xd6dce0,
   };
+  const street = layout.facades.map((f) => facesRoute(f, layout.route));
+  const designs = layout.facades.map((f, i) => design(f, layout.buildings[f[0]][0] === 1, street[i]));
   let offset = 0;
   for (const [key, count] of Object.entries(layout.meshes)) {
-    const wall = key.startsWith("wall");
     const vertices = new T.InterleavedBuffer(new Float32Array(stream, offset, count * 5), 5);
     offset += count * 20;
     const geo = new T.BufferGeometry();
     geo.setAttribute("position", new T.InterleavedBufferAttribute(vertices, 3, 0));
     geo.setAttribute("uv", new T.InterleavedBufferAttribute(vertices, 2, 3));
     geo.computeVertexNormals();
+    if (key === "wall") {
+      surface(geo, facadeMaterial(designs, rooms, background, SKY_TURN, SUN), scene, true);
+      continue;
+    }
     const mat = new T.MeshStandardMaterial({
-      color: colors[key],
-      map: wall ? (key === "wall1" ? windows : stucco) : key === "asphalt" ? ground : null,
+      color: colors[key] ?? 0xffffff,
+      map: key === "asphalt" ? ground : null,
       roughness: 0.88,
       side: T.DoubleSide,
     });
-    if (wall) {
-      // The lowest quarter of the facade has shops. Tile only the upper
-      // three storeys above the first four floors.
-      mat.onBeforeCompile = (shader) => {
-        shader.fragmentShader = shader.fragmentShader.replace(
-          "#include <map_fragment>",
-          `
-          vec2 bay=vMapUv;
-          if(bay.y>=1.)bay.y=.25+mod(bay.y-1.,.75);
-          diffuseColor*=texture2D(map,bay);
-          diffuseColor.rgb*=.63+.37*smoothstep(0.,.16,bay.y);
-        `,
-        );
-      };
+    if (key === "roof") {
+      geo.setAttribute("color", roofColours(geo, layout.buildings));
+      mat.vertexColors = true;
     } else if (["asphalt", "paving", "gutter", "stone", "white", "yellow"].includes(key)) {
       shadeGround(mat, key, shade, ground);
       mat.bumpMap = ground;
       mat.bumpScale = 0.032;
       if (key === "asphalt") mat.color.set(0xf8faff);
     }
-    surface(geo, mat, scene, wall || ["roof", "linen", "wine", "trim"].includes(key));
+    surface(geo, mat, scene, key === "roof");
   }
   if (offset !== stream.byteLength) throw Error("Unexpected street mesh length");
+  ornament(scene, layout.facades, designs, street);
   furniture(scene, layout.props);
   const faceCamera = grove(scene, sites, leaves, layout.route);
   const sun = new T.DirectionalLight(0xfff2de, 2.45);
@@ -253,7 +271,7 @@ export async function loadScene(scene: T.Scene) {
     update(camera: T.Camera) {
       faceCamera(camera);
       sun.target.position.copy(camera.position);
-      sun.position.copy(camera.position).add(new T.Vector3(66, 68, 31));
+      sun.position.copy(camera.position).add(SUN);
     },
   };
 }

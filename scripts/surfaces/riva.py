@@ -11,6 +11,7 @@ import markings
 import numpy as np
 import riva_paint
 import shapely as geo
+from facades import compile_buildings
 from pyproj import Transformer
 from scipy import ndimage
 from shapely.affinity import affine_transform
@@ -124,110 +125,6 @@ def stations(terrain, road):
     u, v = np.rint((centers + [450, 650]) * 2).astype(int).T
     h = ndimage.gaussian_filter1d(np.clip(terrain[v, u], 272, 274), 6)
     return distances, centers, normals, edges, h
-
-
-def buildings(folder, meshes):
-    """Reproject just the street's visible buildings into the local mesh."""
-    import struct
-
-    for key, name in json.loads((folder / "index.json").read_text()).items():
-        x, y = map(int, key.split("-"))
-        origin = np.array([x * 1024 - OX, y * 1024 - OZ]) * K
-        if np.any(origin > [380, 270]) or np.any(origin + 1024 * K < [-200, -420]):
-            continue
-        raw = gzip.decompress((folder / (name + ".bin")).read_bytes())
-        offset = 0
-        while offset < len(raw):
-            count, floor = struct.unpack_from("<If", raw, offset)
-            offset += 8
-            positions = (
-                np.frombuffer(raw, dtype="<i2", count=count * 3, offset=offset)
-                .astype(float)
-                .reshape(-1, 3)
-            )
-            offset += count * 6
-            positions[:, :2] = positions[:, :2] * K / 8 + origin
-            center = positions[:, :2].mean(axis=0)
-            if LINE.distance(geo.Point(center)) > 155:
-                continue
-            positions[:, 2] = positions[:, 2] / 20 - 272
-            floor -= 272
-            positions[positions[:, 2] < floor + 0.08, 2] = min(-1, floor - 2)
-            tris = positions.reshape(-1, 3, 3)
-            normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-            norm = np.linalg.norm(normals, axis=1)
-            normals /= np.maximum(norm[:, None], 0.0001)
-            roof = abs(normals[:, 2]) > 0.52
-            along = normals[:, [1, 0]] * [-1, 1]
-            # Restrained 3D window ledges, cornices and awnings on the
-            # street-facing elevations. Use the continuous bottom edges of
-            # surveyed wall triangles, never cross the pavement boundary.
-            if LINE.distance(geo.Point(center)) < 46:
-                for face in tris[~roof]:
-                    bottom = face[face[:, 2] <= -1, :2]
-                    if len(bottom) != 2:
-                        continue
-                    a, b = bottom
-                    length = np.linalg.norm(b - a)
-                    if length < 2.5:
-                        continue
-                    midpoint = (a + b) * 0.5
-                    station = LINE.interpolate(LINE.project(geo.Point(midpoint)))
-                    front = np.array([station.x, station.y]) - midpoint
-                    if np.linalg.norm(front) > 41:
-                        continue
-                    normal = np.array([a[1] - b[1], b[0] - a[0]]) / length
-                    if normal @ front < 0:
-                        normal *= -1
-                    if normal @ front < 4.6:
-                        continue
-
-                    def ledge(key, y, depth, rise):
-                        q, r = a + depth * normal, b + depth * normal
-                        verts = np.array(
-                            [
-                                [u[0], h, u[1], 0, 0]
-                                for u, h in [
-                                    (a, y),
-                                    (b, y),
-                                    (r, y + rise),
-                                    (q, y + rise),
-                                    (q, y + rise - 0.12),
-                                    (r, y + rise - 0.12),
-                                ]
-                            ],
-                            dtype="<f4",
-                        )
-                        meshes.setdefault(key, []).append(
-                            verts[[0, 1, 2, 0, 2, 3, 3, 2, 4, 4, 2, 5]].tobytes()
-                        )
-
-                    high = face[:, 2].max()
-                    if high < 4:
-                        continue
-                    ledge("trim", high - 0.24, 0.27, 0)
-                    start = max(0.12, floor)
-                    if high > start + 4.2:
-                        ledge("trim", start + 3.65, 0.18, 0)
-                        if length > 4 and int(length * 17) % 3:
-                            ledge(
-                                "wine" if int(length * 13) % 3 == 0 else "linen",
-                                start + 3.16,
-                                1.24,
-                                -0.53,
-                            )
-            uv = np.empty((len(tris), 3, 2))
-            uv[:, :, 0] = (tris[:, :, :2] * along[:, None, :]).sum(axis=2) / (
-                12 + (floor % 2)
-            )
-            uv[:, :, 1] = (tris[:, :, 2] - max(0.12, floor)) / 14.0
-            uv[roof] = tris[roof, :, :2] / 7
-            for kind, mask in [
-                ("roof", roof),
-                ("wall" + str(int(abs(floor * 13)) % 4), ~roof),
-            ]:
-                faces = np.concatenate((tris[mask][:, :, [0, 2, 1]], uv[mask]), axis=2)
-                meshes.setdefault(kind, []).append(faces.astype("<f4").tobytes())
 
 
 def ground_light(out, meshes, trees, paths, props):
@@ -379,7 +276,9 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     clear = clearance > 3
     # A compact binary stream. The JSON header gives each material's
     # vertex count. Vertices are little-endian interleaved XYZ, UV.
-    buildings(folder, meshes)
+    buildings, facades = compile_buildings(
+        folder, Path("public/ortho"), (OX, OZ), K, LINE, meshes
+    )
     header = {key: sum(map(len, data)) // 20 for key, data in meshes.items()}
     body = b"".join(chunk for group in meshes.values() for chunk in group)
     (out / "street.bin").write_bytes(gzip.compress(body, 6, mtime=0))
@@ -433,6 +332,8 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     data = {
         "meshes": header,
         "props": props,
+        "buildings": buildings,
+        "facades": facades,
         "route": np.column_stack([camera[:, 0], h, camera[:, 1], normal])
         .round(5)
         .tolist(),

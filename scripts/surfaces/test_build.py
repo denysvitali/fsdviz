@@ -125,6 +125,53 @@ class BuildingTests(unittest.TestCase):
             self.assertLess(north, y)
 
 
+class FacadeTests(unittest.TestCase):
+    def test_walls(self):
+        import numpy as np
+        from facades import elevations, outward, planes, unroll
+
+        def prism(corners, height):
+            tris = []
+            n = len(corners)
+            for i, (a, b) in enumerate(zip(corners, corners[1:] + corners[:1])):
+                a0, b0, a1, b1 = [(*p, y) for y in (0, height) for p in (a, b)]
+                tris += [(a0, b0, b1), (a0, b1, a1)]
+                if 0 < i < n - 1:
+                    c = corners
+                    tris.append([(*c[j], height) for j in (0, i, i + 1)])
+                    tris.append([(*c[j], 0) for j in (0, i + 1, i)])
+            return np.array(tris, dtype=float)
+
+        # A block with one corner cut into short facets, like a round tower.
+        arc = np.radians([0, 30, 60, 90])
+        curve = [(10 + 3 * float(np.sin(a)), 3 - 3 * float(np.cos(a))) for a in arc]
+        tris = prism([(0, 0), *curve, (13, 12), (0, 12)], 15)
+
+        def walls(neighbour):
+            normals = outward(tris)
+            side = abs(normals[:, 2]) < 0.2
+            found = []
+            for normal, faces in planes(tris[side], normals[side]):
+                found += elevations(normal, faces, 0, neighbour)
+            return unroll(found)
+
+        found = walls(lambda points: np.full(len(points), -10.0))
+        # The facets join the straight walls on either side.
+        self.assertEqual(sorted(len(w["path"]) for w in found), [2, 2, 6])
+        for wall in found:
+            self.assertAlmostEqual(wall["eave"], 15, places=1)
+            # The outside is on the left of the path in x east, z south.
+            a, b = wall["path"][0], wall["path"][-1]
+            outside = (a + b) / 2 + np.array([a[1] - b[1], b[0] - a[0]])
+            self.assertGreater(np.linalg.norm(outside - [6, 6]), 6)
+        # A lower neighbour against half of the back wall leaves a step.
+        found = walls(
+            lambda points: np.where((points[:, 1] > 12) & (points[:, 0] < 6), 9, -10.0)
+        )
+        back = [w for w in found if all(abs(p[1] - 12) < 0.01 for p in w["path"])]
+        self.assertEqual(sorted(w["base"] for w in back), [0.15, 9])
+
+
 class StreetTests(unittest.TestCase):
     def test_published_street(self):
         import gzip
@@ -153,6 +200,19 @@ class StreetTests(unittest.TestCase):
                 self.assertGreaterEqual(
                     points.distance(geo.union_all(geo.polygons(faces))), 1
                 )
+            if key == "wall":
+                # Each vertex names its wall and stays between its ends. Facets
+                # of a curved wall join across gaps of up to 20 cm.
+                along, number = data[start : start + count, 3:].T
+                paths = [np.reshape(f[4], (-1, 2)) for f in header["facades"]]
+                length = np.array(
+                    [np.linalg.norm(np.diff(p, axis=0), axis=1).sum() for p in paths]
+                )
+                self.assertTrue(np.all(along > -0.05))
+                self.assertTrue(np.all(along < length[number.astype(int)] + 0.2))
+            if key == "roof":
+                numbers = np.unique(data[start : start + count, 3])
+                np.testing.assert_array_equal(numbers, range(len(header["buildings"])))
             start += count
         self.assertEqual((path / "relief.bin").stat().st_size, 385 * 385 * 2)
 

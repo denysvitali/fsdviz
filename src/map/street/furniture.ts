@@ -1,15 +1,16 @@
 import * as T from "three";
+import { instances, type Instance } from "./instances";
 
 export type Prop = [string, number, number, number, number];
 
-// One draw per primitive type. All anchors and kerb orientations come from
+// All anchors and kerb orientations come from
 // the compiled scene, so the repeated hardware need not be sent per vertex.
 export function furniture(scene: T.Scene, props: Prop[]) {
   const box = new T.BoxGeometry(),
     pole = new T.CylinderGeometry(0.5, 0.5, 1, 12);
   const umbrella = new T.CylinderGeometry(0.06, 0.5, 1, 8);
   const ring = new T.TorusGeometry(0.24, 0.012, 5, 16);
-  const batches = new Map<T.BufferGeometry, [T.Matrix4, T.Color][]>();
+  const batches = new Map<T.BufferGeometry, Instance[]>();
   const parent = new T.Object3D(),
     part = new T.Object3D();
   const iron = 0x343b3d,
@@ -101,13 +102,5 @@ export function furniture(scene: T.Scene, props: Prop[]) {
     }
   }
   const material = new T.MeshStandardMaterial({ roughness: 0.66, metalness: 0.16 });
-  for (const [geometry, instances] of batches) {
-    const mesh = new T.InstancedMesh(geometry, material, instances.length);
-    instances.forEach(([matrix, color], i) => {
-      mesh.setMatrixAt(i, matrix);
-      mesh.setColorAt(i, color);
-    });
-    mesh.castShadow = mesh.receiveShadow = true;
-    scene.add(mesh);
-  }
+  for (const [geometry, items] of batches) instances(scene, geometry, material, items);
 }

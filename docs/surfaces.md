@@ -16,7 +16,7 @@ The explorer uses [MapLibre GL JS](https://maplibre.org/) and WebGL2. It loads s
 
 The street viewer loads one precomputed corridor pack and shared textures on demand through the browser cache. It uses Three.js and WebGL2. The browser decompresses triangle data, places instances, projects shadows and moves the camera. The explorer, street pilot and Rust replay are separate renderers. Their coverage differs.
 
-The offline build samples the 2020 [swissSURFACE3D](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) laser scan © swisstopo, using classified ground returns and vegetation peaks. It fits cross sections to the Ticino survey. Both the map and the street view read the resulting tree positions. The generator leaves a metre of clearance from both surveyed roads and rendered asphalt, including for inferred gaps in the promenade rows. The test reads back the published triangles to check this. Branches can overhang the pavement. Aerial photos can still contain shadows or trees. Markings, street furniture and facade materials are approximate. Trees use camera-facing cutouts. The tree and palazzo textures were made with OpenAI image generation. No recording is needed to rebuild.
+The offline build samples the 2020 [swissSURFACE3D](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) laser scan © swisstopo, using classified ground returns and vegetation peaks. It fits cross sections to the Ticino survey. Both the map and the street view read the resulting tree positions. The generator leaves a metre of clearance from both surveyed roads and rendered asphalt, including for inferred gaps in the promenade rows. The test reads back the published triangles to check this. Branches can overhang the pavement. Aerial photos can still contain shadows or trees. Markings, street furniture and facade materials are approximate. Trees use camera-facing cutouts. The tree and window interior textures were made with OpenAI image generation. No recording is needed to rebuild.
 
 The route follows © OpenStreetMap contributors via OpenFreeMap, [ODbL 1.0](https://www.openstreetmap.org/copyright). The derived route and street data are available under that licence in [public/riva](../public/riva/). The distant terrain uses [Mapterhorn](https://mapterhorn.com/attribution) and SWISSIMAGE © swisstopo. See below for the building and street polygon sources.
 
@@ -26,6 +26,7 @@ Road paint comes from [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-
 
 | Slider position | Check |
 |---|---|
+| 100, 181, 260, 333 and 480, looking left | Building outlines, roof edges and storey counts |
 | 65, reversed | Southern signal, stop line and zigzag. Street View can snap to the promenade here. |
 | 181 and 219 reversed | Seven yellow bars and the change from broken to solid white |
 | [333](https://denysvitali.github.io/fsdviz/?map&street#333) | White dashes on the left, yellow boundary on the right, bicycle and BUS beyond it |
@@ -41,7 +42,9 @@ python scripts/surfaces/horizon.py --cache /tmp/relief --out public/riva
 python -m unittest discover scripts/surfaces
 ```
 
-The street mesh is gzip-compressed little-endian float32 XYZ and UV per vertex. Material counts in `street.json` give the ordered ranges. The same file lists station frames and prop transforms. The local frame has x east, y up from 272 m and z south. Relief uses a 385 × 385 signed int16 grid with quarter-metre heights. Keep the whole pack together when deploying.
+**Building fronts.** `facades.py` turns the surveyed solids into whole walls. It joins coplanar triangles, unrolls curved corners and splits where the roofline or an adjoining roof steps. `street.json` lists each wall's building, exposed base, eave and path, plus each building's roof type and median SWISSIMAGE roof colour. The browser fits whole bays and storeys to each wall in [facades.ts](../src/map/street/facades.ts). Pitched roofs get plastered fronts with shutters and flat roofs get modern ones. The shader traces the window recesses and mirrors the sky. [ornament.ts](../src/map/street/ornament.ts) adds sills, shutters, balconies, cornices and awnings within 75 m of the route, using the same layout. Heights, outlines and roof types follow the survey. Colours, windows, shops and balconies are invented, so expect them to differ from Street View. Don't copy them from it. For local evidence add an open source such as OSM `building:colour`.
+
+The street mesh is gzip-compressed little-endian float32 XYZ and UV per vertex. For walls, U is metres along the wall and V is its number in `facades`. For roofs, U is the building's number. Material counts in `street.json` give the ordered ranges. The same file lists station frames and prop transforms. The local frame has x east, y up from 272 m and z south. Relief uses a 385 × 385 signed int16 grid with quarter-metre heights. Keep the whole pack together when deploying.
 
 ### Surveyed buildings in the aerial view
 
