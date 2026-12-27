@@ -1,0 +1,199 @@
+"""Project the same measured streets into the car renderer's z14 tile grid.
+
+The car already has geometry, road-slope and lighting passes. Supply small
+vector inputs for them, keeping paint polygons intact until after the car
+can mask them with its own lane observations. No simulated traffic.
+"""
+
+from collections import defaultdict
+from math import pi
+
+import mapbox_vector_tile as mvt
+import numpy as np
+import shapely as geo
+import zstandard
+
+# About 13 mm in central Europe, well below the width of a painted line.
+EXTENT = 1 << 17
+Z = 1 << 14
+
+
+def tiles(city):
+    """Cover the compiler square in the exact Web Mercator grid, X east, Y south."""
+    side = city.scale * 2 * pi / Z
+    at = Z * np.array([pi + np.deg2rad(city.lon), pi - city.origin]) / (2 * pi)
+    lo = np.floor(at - city.radius / side).astype(int)
+    hi = np.ceil(at + city.radius / side).astype(int)
+    for y in range(lo[1], hi[1]):
+        for x in range(lo[0], hi[0]):
+            west, north = ([x, y] - at) * side
+            yield int(x), int(y), (west, north, west + side, north + side)
+
+
+def building(block):
+    tags = {
+        "height": round(float(block.height + block.pitch), 1),
+        "num_floors": int(block.floors),
+        "roof_shape": block.roof,
+        "roof_color": {
+            "roof": "#9c634b",
+            "roof_slate": "#514f55",
+            "roof_metal": "#96969a",
+        }[block.material],
+    }
+    if block.bottom:
+        tags["min_height"] = round(float(block.bottom), 1)
+    if block.pitch:
+        tags["roof_height"] = round(float(block.pitch), 1)
+    if block.across:
+        tags["roof_orientation"] = "across"
+    if block.residential:
+        tags["class"] = "apartments" if block.floors > 3 else "house"
+    elif block.shop:
+        tags["class"] = "retail"
+    elif block.style == "office":
+        tags["class"] = "office"
+    return tags
+
+
+def polygons(shape):
+    for part in geo.get_parts(shape):
+        if part.geom_type == "Polygon" and part.area > 0.001:
+            yield part
+        elif part.geom_type in ("GeometryCollection", "MultiPolygon"):
+            yield from polygons(part)
+
+
+def encode(layers, bounds):
+    data = mvt.encode(
+        [{"name": k, "features": v} for k, v in layers.items() if v],
+        default_options={
+            "quantize_bounds": bounds,
+            "extents": EXTENT,
+            "y_coord_down": True,
+            "on_invalid_geometry": mvt.encoder.on_invalid_geometry_make_valid,
+        },
+    )
+    return zstandard.ZstdCompressor(level=9, write_checksum=True).compress(data)
+
+
+class Live:
+    def __init__(self, city, roads, scenery):
+        self.city = city
+        self.roads = roads
+        self.scenery = scenery
+        self.shapes = defaultdict(list)
+        self.points = []
+        self.info = []
+        for point, zebra, island, signals in roads.crossings:
+            self.points.append(geo.Point(point))
+            self.info.append(
+                (
+                    "crossing",
+                    {
+                        "zebra": bool(zebra),
+                        "yellow": city.country == "CH",
+                        "island": bool(island),
+                        "signals": bool(signals),
+                    },
+                )
+            )
+
+    def ground(self, asphalt, pavement, safety, paint):
+        # Capture precisely the outlines used to drape the GL meshes, before
+        # triangulation. The live GPU generates its own kerbs and road slope.
+        for key, shape in (("road", asphalt), ("walk", pavement), ("island", safety)):
+            if not shape.is_empty:
+                self.shapes[key].append(shape.simplify(0.085))
+        for key in ("white", "yellow"):
+            if not paint[key].is_empty:
+                self.shapes[key].append(
+                    paint[key].intersection(asphalt).simplify(0.012)
+                )
+
+    def prop(self, kind, x, z, size):
+        if kind not in ("tree", "lamp"):
+            return
+        self.points.append(geo.Point(x, z))
+        self.info.append(
+            (kind, {"height": round(float(size), 1)} if kind == "tree" else {})
+        )
+
+    def packs(self):
+        city, roads, scenery = self.city, self.roads, self.scenery
+        extent = geo.box(-city.radius, -city.radius, city.radius, city.radius)
+        trees = {k: geo.STRtree(shapes) for k, shapes in self.shapes.items()}
+        points = geo.STRtree(self.points)
+        lines = geo.STRtree(roads.lines)
+        for x, y, bounds in tiles(city):
+            layers = defaultdict(list)
+            window = geo.box(*bounds)
+            zone = extent.intersection(window)
+
+            def add(layer, shape, properties=None, layers=layers):
+                layers[layer].append(
+                    {"geometry": shape, "properties": properties or {}}
+                )
+
+            add("coverage", zone)
+            for k in sorted(points.query(zone)):
+                p = self.points[k]
+                name, tags = self.info[k]
+                if bounds[0] <= p.x < bounds[2] and bounds[1] <= p.y < bounds[3]:
+                    add(name, p, tags)
+            for k in sorted(lines.query(zone)):
+                e = roads.edges[k]
+                line = roads.lines[k].intersection(zone)
+                if line.length > 0.1:
+                    add(
+                        "street",
+                        line,
+                        {
+                            "class": e.highway,
+                            "width": round(float(e.width), 2),
+                            "oneway": bool(e.oneway),
+                            "structure": bool(e.bridge or e.layer),
+                            "roundabout": e.junction == "roundabout",
+                        },
+                    )
+            for k in sorted(scenery.solids.query(zone, predicate="intersects")):
+                block = scenery.blocks[k]
+                # Split the footprint at real rendering-tile edges, not at
+                # the 256 m boundaries of the explorer's meshes.
+                tags = building(block)
+                for polygon in polygons(block.shape.intersection(window)):
+                    if block.supports:
+                        under = round(
+                            max(
+                                block.bottom
+                                + (block.height - block.bottom) / block.floors,
+                                3.9,
+                            ),
+                            1,
+                        )
+                        for pier in block.supports:
+                            for part in polygons(pier.intersection(window)):
+                                add(
+                                    "building",
+                                    part,
+                                    {
+                                        "height": under,
+                                        "num_floors": 1,
+                                        "roof_shape": "flat",
+                                    },
+                                )
+                        tags["min_height"] = under
+                    add("building", polygon, tags)
+            for key, tree in trees.items():
+                for i in sorted(tree.query(zone)):
+                    # Keep the graphics decoder simple. Holes in lettering
+                    # become a few solid faces. Ground retains parcel holes.
+                    for part in polygons(tree.geometries[i].intersection(zone)):
+                        if key in ("white", "yellow") and part.interiors:
+                            for triangle in geo.get_parts(
+                                geo.constrained_delaunay_triangles(part)
+                            ):
+                                add(key, triangle)
+                        else:
+                            add(key, part)
+            yield x, y, encode(layers, bounds)

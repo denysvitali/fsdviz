@@ -1,0 +1,414 @@
+import * as T from "three";
+import {
+  catalog,
+  coordinates,
+  degrees,
+  link,
+  point,
+  pose,
+  project,
+  radians,
+  starts,
+  type Position,
+} from "./catalog";
+import { dragView, panorama } from "./controls";
+import { district } from "./district";
+import { minimap } from "./minimap";
+import { at, Journey, Network, turnAngle } from "./network";
+import { loadGraph, Stream } from "./stream";
+import "../explore.css";
+import "./view.css";
+import "./city.css";
+
+const root = document.getElementById("root")!;
+root.className = "city";
+root.innerHTML = `
+  <canvas id="streetview" aria-label="Street explorer. Drag to look around, W and S to move."></canvas>
+  <nav class="places glass" aria-label="Places">
+    <a id="overview" href="?map">← Map</a>
+    <button id="places" aria-controls="destinations" aria-expanded="false">Streets</button>
+  </nav>
+  <section class="glass panel" id="destinations" hidden>
+    <h2>Explore streets</h2>
+    <div id="cities"></div>
+    <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
+    <form id="go"><label for="find">Jump to a street</label>
+      <div><input id="find" type="search" autocomplete="off" list="streets" required><button>Go</button></div>
+      <datalist id="streets"></datalist>
+    </form>
+    <small id="extent"></small>
+    <small>Drag to look around. W and S move, A and D select a turn. Space starts or stops the ride. Tap the inset map to jump.</small>
+    <small>Roads and buildings are reconstructed from public data. Paint, lanes and facades are approximate. For exploration only.</small>
+  </section>
+  <div class="actions glass">
+    <button id="turn" title="Reverse direction" aria-label="Reverse direction">↻ 180°</button>
+    <button id="reset" title="Face the road">Ahead</button>
+  </div>
+  <a id="compare" class="glass" target="_blank" rel="noopener noreferrer">Google Street View ↗</a>
+  <aside id="radar" class="glass">
+    <canvas id="mini" aria-label="Jump to a nearby street"></canvas>
+    <button id="expand" aria-label="Show all streets" aria-expanded="false">⤢</button>
+  </aside>
+  <section id="drive" class="glass" aria-label="Street controls">
+    <header><strong id="road"></strong><span id="distance"></span></header>
+    <div id="choices" aria-label="Next turn"></div>
+    <div class="motion">
+      <button id="back" title="Move back (S)" aria-label="Move back">−</button>
+      <button id="play">Ride</button>
+      <button id="forward" title="Move forward (W)" aria-label="Move forward">+</button>
+      <button id="speed" title="Change ride speed">1×</button>
+    </div>
+  </section>
+  <div id="status" role="status" class="glass">Loading streets…</div>
+  <button id="retry" class="glass" hidden>Retry missing tiles</button>
+  <div id="credit">© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap contributors</a> · <a href="https://mapterhorn.com/attribution/" target="_blank" rel="noopener noreferrer">Mapterhorn</a><span id="local-credits"></span> · <a href="https://github.com/denysvitali/fsdviz/blob/main/docs/surfaces.md#regional-data-credits" target="_blank" rel="noopener noreferrer">Sources</a></div>`;
+
+const el = <E extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as E;
+const canvas = el<HTMLCanvasElement>("streetview");
+const status = el("status");
+const params = new URLSearchParams(location.search);
+const regions = await catalog();
+const city = regions.find((c) => c.id === params.get("street")) ?? regions[0];
+if (!city) throw Error("No streets available");
+document.title = city.name + " streets · FSD Replay";
+el("places").textContent = city.name + " ▾";
+const localCredits: Record<string, string> = {
+  bern: "Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern",
+  zurich: "Amtliche Vermessung © GIS-ZH, Kanton Zürich",
+  lugano: "Misurazione ufficiale © Cantone Ticino",
+  paris: "Ville de Paris · ODbL",
+  vienna: "Datenquelle: Stadt Wien – data.wien.gv.at · CC BY 4.0",
+  berlin: "Geoportal Berlin",
+  stuttgart: "LGL-BW (2026) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de",
+  como: "Regione Lombardia · DBGT 2.0 · CC BY 4.0",
+};
+const sources = [
+  localCredits[city.id],
+  city.country === "CH" && "© swisstopo · FSO GWR · WSL / FOEN",
+  ["como", "stuttgart", "ljubljana"].includes(city.id) && "© Meta / WRI · CC BY 4.0",
+];
+el("local-credits").textContent = sources
+  .filter(Boolean)
+  .map((c) => " · " + c)
+  .join("");
+for (const region of regions) {
+  const choice = document.createElement("button");
+  choice.textContent = region.name;
+  choice.setAttribute("aria-current", String(region === city));
+  choice.onclick = () => location.assign(link(region.id));
+  el("cities").append(choice);
+}
+el("extent").textContent =
+  `${city.km.toFixed(1)} km of streets · ${((city.radius * 2) / 1000).toFixed(1)} km across`;
+status.textContent = "Loading " + city.name + "…";
+const graph = await loadGraph(city);
+const network = new Network(graph);
+const stream = new Stream(city, graph);
+const scene = new T.Scene();
+const camera = new T.PerspectiveCamera(62, 1, 0.13, 12000);
+const renderer = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFShadowMap;
+renderer.shadowMap.autoUpdate = false;
+renderer.setPixelRatio(Math.min(1.6, devicePixelRatio));
+const world = await district(scene, stream, redraw);
+
+const compare = el<HTMLAnchorElement>("compare"),
+  overview = el<HTMLAnchorElement>("overview");
+const play = el("play"),
+  panel = el("destinations"),
+  choices = el("choices");
+const search = el<HTMLInputElement>("find");
+const mini = minimap(city, network, el<HTMLCanvasElement>("mini"), (position) => jump(position));
+const keys = new Set<string>();
+let trip: Journey;
+let previous = 0,
+  frame = 0,
+  pitch = -2 * radians,
+  yaw = 0,
+  speed = 1,
+  held = 0,
+  cruise = false,
+  expanded = false,
+  lastChoice = "",
+  bookmark = "",
+  savedAt = 0;
+let ready = false;
+
+function ride(active: boolean) {
+  cruise = active;
+  play.textContent = active ? "Pause" : "Ride";
+  play.setAttribute("aria-pressed", String(active));
+  redraw();
+}
+function stop() {
+  keys.clear();
+  held = 0;
+  ride(false);
+}
+
+function showPanel(open: boolean) {
+  panel.hidden = !open;
+  el("places").setAttribute("aria-expanded", String(open));
+  if (open) {
+    stop();
+    expand(false);
+  }
+}
+
+function expand(open: boolean) {
+  expanded = open;
+  if (expanded) {
+    showPanel(false);
+    stop();
+  }
+  el("radar").classList.toggle("expanded", open);
+  el("expand").textContent = open ? "×" : "⤢";
+  el("expand").setAttribute("aria-expanded", String(open));
+  el("expand").setAttribute("aria-label", open ? "Shrink map" : "Show all streets");
+  redraw();
+}
+
+function jump(position: Position, heading?: number) {
+  stop();
+  showPanel(false);
+  expand(false);
+  trip = new Journey(network, network.nearest(position, heading));
+  yaw = heading === undefined ? 0 : turnAngle((heading - trip.camera().bearing) * radians);
+  pitch = -2 * radians;
+  ready = false;
+  previous = 0;
+  redraw();
+}
+
+function start() {
+  const [lat, lon, bearing] = starts[city.id] ?? [city.lat, city.lon, 0];
+  const target = pose(location.hash) ?? { lat, lon, bearing };
+  jump(project(city, target), target.bearing);
+  if (params.has("ride")) {
+    params.delete("ride");
+    history.replaceState(null, "", link(city.id, target, target.bearing));
+    ride(true);
+  }
+}
+
+const angleIcon = (angle: number) =>
+  Math.abs(angle) < 0.46 ? "↑" : angle < 0 ? (angle < -1.1 ? "←" : "↖") : angle > 1.1 ? "→" : "↗";
+function turns() {
+  const decision = trip.junction();
+  const road = trip.road;
+  if (el("road").textContent !== road) el("road").textContent = road;
+  const count = decision?.options.length ?? 0;
+  let hint = "";
+  if (decision) {
+    hint = Math.ceil(decision.distance) + " m";
+    if (!count) {
+      const end = decision.target;
+      const boundary = Math.max(Math.abs(end.x), Math.abs(end.z)) >= city.radius - 0.1;
+      const label = boundary ? "Coverage edge" : "Street ends";
+      hint = decision.distance > 1 ? label + " · " + hint : label + " · Turn around";
+    }
+  }
+  if (el("distance").textContent !== hint) el("distance").textContent = hint;
+  const key = decision
+    ? [decision.at, decision.selected, trip.position.edge.a, trip.position.flip].join()
+    : "";
+  if (key === lastChoice) return;
+  lastChoice = key;
+  choices.replaceChildren();
+  if (!decision) return;
+  for (const [i, option] of decision.options.entries()) {
+    const button = document.createElement("button");
+    const angle = angleIcon(option.angle);
+    button.title = angle + " " + (option.edge.name || "Unnamed street");
+    button.setAttribute("aria-pressed", String(i === decision.selected));
+    const symbol = document.createElement("b");
+    symbol.textContent = angle;
+    const name = document.createElement("span");
+    name.textContent = option.edge.name || "Unnamed";
+    button.append(symbol, name);
+    button.onclick = () => {
+      trip.choose(i);
+      redraw();
+    };
+    choices.append(button);
+  }
+}
+
+function forward(distance: number) {
+  if (!trip.advance(distance)) stop();
+  redraw();
+}
+
+function draw(time: number) {
+  frame = 0;
+  const elapsed = previous ? Math.min(0.1, (time - previous) / 1000) : 0;
+  previous = time;
+  const key = (name: string) => Number(keys.has(name));
+  const moving = key("w") - key("s") + held;
+  if (ready && (moving || cruise)) {
+    if (!trip.advance(elapsed * speed * (moving ? moving * 9 : 7))) stop();
+  }
+  const p = trip.camera();
+  const heading = p.bearing * radians + yaw;
+  camera.position.set(p.x, p.y + 2.35, p.z);
+  camera.rotation.set(pitch, -heading, 0, "YXZ");
+  const state = world.update(camera);
+  ready = state.ready;
+  el("retry").hidden = !state.errors;
+  status.hidden = !state.remaining;
+  status.classList.toggle("streaming", ready);
+  status.textContent = ready ? "Loading nearby streets…" : "Loading " + city.name + "…";
+  // During the first batch, draw as soon as the camera cell arrives. Avoid
+  // recompiling shadows for every distant cell while the camera is stationary.
+  if (ready) {
+    if (state.update) renderer.shadowMap.needsUpdate = true;
+    renderer.render(scene, camera);
+  }
+  turns();
+  mini(trip, p, heading, expanded);
+  const here = coordinates(city, p);
+  const bearing = heading * degrees;
+  compare.href = panorama(here, camera);
+  overview.href = `?map#17/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/${bearing.toFixed(1)}/55`;
+  if ((!cruise && !moving) || time - savedAt > 800) {
+    const target = point(coordinates(city, at(trip.position, trip.position.distance)), bearing);
+    if (target !== bookmark) {
+      history.replaceState(null, "", link(city.id) + "#" + target);
+      bookmark = target;
+      savedAt = time;
+    }
+  }
+  if ((cruise || moving) && ready) redraw();
+}
+
+function redraw() {
+  if (!frame) frame = requestAnimationFrame(draw);
+}
+
+function resize() {
+  const { clientWidth, clientHeight } = canvas;
+  renderer.setSize(clientWidth, clientHeight, false);
+  camera.aspect = clientWidth / clientHeight;
+  camera.fov = Math.min(88, Math.max(62, 2 * Math.atan(Math.tan(24 * radians) / camera.aspect) * degrees));
+  camera.updateProjectionMatrix();
+  redraw();
+}
+
+for (const name of [...network.byStreet.keys()].sort((a, b) => a.localeCompare(b))) {
+  el("streets").append(new Option(name, name));
+}
+search.placeholder = "Street in " + city.name;
+search.oninput = () => search.setCustomValidity("");
+el("go").onsubmit = (e) => {
+  e.preventDefault();
+  const q = search.value.toLocaleLowerCase().trim();
+  const names = [...network.byStreet.keys()];
+  const found =
+    names.find((n) => n.toLocaleLowerCase() === q) ?? names.find((n) => n.toLocaleLowerCase().includes(q));
+  if (!found || !q) {
+    search.setCustomValidity("Choose a street in " + city.name + ".");
+    search.reportValidity();
+    return;
+  }
+  const edges = network.byStreet.get(found)!;
+  const edge = edges.reduce((a, b) => (a.length > b.length ? a : b));
+  const d = edge.length * 0.5;
+  const p = at({ edge, flip: false }, d),
+    next = at({ edge, flip: false }, d + 3);
+  jump(p, Math.atan2(next.x - p.x, p.z - next.z) * degrees);
+  search.value = "";
+  search.blur();
+};
+el("places").onclick = () => showPanel(!!panel.hidden);
+el("expand").onclick = () => expand(!expanded);
+el("retry").onclick = world.retry;
+el("reset").onclick = () => {
+  yaw = 0;
+  pitch = -2 * radians;
+  redraw();
+};
+el("turn").onclick = () => {
+  stop();
+  trip.turnAround();
+  yaw = 0;
+  redraw();
+};
+el("speed").onclick = () => {
+  speed = speed === 1 ? 2 : speed === 2 ? 4 : 1;
+  el("speed").textContent = speed + "×";
+};
+play.onclick = () => ride(!cruise);
+for (const [id, direction] of [
+  ["forward", 1],
+  ["back", -1],
+] as const) {
+  const button = el(id);
+  button.onpointerdown = (e) => {
+    button.setPointerCapture(e.pointerId);
+    stop();
+    held = direction;
+    forward(2.5 * direction);
+  };
+  button.onlostpointercapture = () => {
+    held = 0;
+    redraw();
+  };
+  button.onclick = (e) => {
+    if (e.detail === 0) forward(direction * 4);
+  };
+}
+dragView(canvas, (dx, dy) => {
+  yaw -= dx;
+  pitch = T.MathUtils.clamp(pitch + dy, -1.3, 1.3);
+  redraw();
+});
+canvas.onwheel = (e) => {
+  stop();
+  forward(-T.MathUtils.clamp(e.deltaY * 0.04, -30, 30));
+};
+canvas.addEventListener("pointerdown", () => {
+  showPanel(false);
+  expand(false);
+});
+window.onkeydown = (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Escape") {
+    stop();
+    showPanel(false);
+    expand(false);
+    search.blur();
+    return;
+  }
+  if (e.target === search) return;
+  const k = e.key.toLowerCase();
+  const mapped: Record<string, string> = { arrowup: "w", arrowdown: "s", arrowleft: "a", arrowright: "d" };
+  const action = mapped[k] ?? k;
+  if (action === " " && !(e.target instanceof HTMLButtonElement)) {
+    e.preventDefault();
+    if (!e.repeat) ride(!cruise);
+  }
+  if (action === "w" || action === "s") {
+    e.preventDefault();
+    ride(false);
+    keys.add(action);
+    if (!e.repeat) forward(action === "w" ? 1 : -1);
+  }
+  if ((action === "a" || action === "d") && !e.repeat) {
+    e.preventDefault();
+    const turn = trip.junction();
+    if (turn?.options.length)
+      trip.choose(T.MathUtils.clamp(turn.selected + (action === "a" ? -1 : 1), 0, turn.options.length - 1));
+    redraw();
+  }
+};
+window.onkeyup = (e) => {
+  const k = e.key.toLowerCase();
+  keys.delete(k === "arrowup" ? "w" : k === "arrowdown" ? "s" : k);
+  redraw();
+};
+window.onblur = stop;
+window.onhashchange = start;
+window.onresize = resize;
+start();
+resize();

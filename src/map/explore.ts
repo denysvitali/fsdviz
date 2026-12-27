@@ -1,3 +1,4 @@
+import { catalog as districts, link, region, type City } from "./street/catalog";
 import { architecture } from "./buildings";
 import { aerial } from "./imagery";
 import { trees } from "./trees";
@@ -24,16 +25,24 @@ root.innerHTML = `
   <section class="glass panel" id="destinations" hidden>
     <h2>Jump to a place</h2>
     <div id="cities"></div>
+    <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
     <form id="go"><label for="coords">Latitude, longitude</label>
       <div><input id="coords" placeholder="46.0034, 8.9521" autocomplete="off" required><button>Go</button></div>
     </form>
   </section>
   <div class="actions glass">
-    <button id="street" title="Explore Riva Vincenzo Vela">Street</button>
+    <button id="street" title="Open a street" aria-expanded="false" aria-controls="streets">Street</button>
     <button id="fly" aria-pressed="false">Fly</button>
     <button id="layers" aria-label="Layers" aria-expanded="false" aria-controls="options">${icon("m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5")}</button>
     <button id="help" aria-label="Controls" aria-expanded="false" aria-controls="guide">${icon("M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9a3 3 0 116 0c0 2-3 2-3 5m0 3v.1")}</button>
   </div>
+  <section class="glass panel" id="streets" hidden>
+    <h2>Explore streets</h2>
+    <button id="center-road" hidden>Enter at map centre</button>
+    <div id="street-list"></div>
+    <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
+    <small id="streets-info">Loading street coverage…</small>
+  </section>
   <section class="glass panel" id="options" hidden>
     <h2>Map layers</h2>
     <label><input id="photo" type="checkbox" checked>Aerial imagery</label>
@@ -48,6 +57,7 @@ root.innerHTML = `
   <section class="glass panel" id="guide" hidden>
     <h2>Explore the map</h2>
     <p>Drag to move. Scroll or pinch to zoom. Right-drag or use two fingers to tilt and rotate.</p>
+    <p><b>Street</b> opens a connected road network. Choose a city or enter at the map centre inside a published area.</p>
     <p><b>Fly</b> moves forward. Drag or press Escape to stop.</p>
     <dl><dt>W / S</dt><dd>Forward / reverse</dd><dt>A / D</dt><dd>Turn</dd><dt>Q / E</dt><dd>Tilt</dd></dl>
     <small>Share the current viewpoint by copying the address bar. Map providers see the area in view.</small>
@@ -81,9 +91,21 @@ const tilt = el("tilt");
 tilt.classList.add("maplibregl-ctrl");
 map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
 map.addControl(new ScaleControl({ maxWidth: 100 }));
-el("street").onclick = () => location.assign("?map&street");
+let coverage: City[] = [];
+void districts().then(list=>{
+  coverage=list;
+  for(const place of list){
+    const button=document.createElement("button");
+    button.textContent=place.name;
+    button.onclick=()=>location.assign(link(place.id));
+    el("street-list").append(button);
+    if(!places.some(([name])=>name===place.name))addPlace([place.name,place.lon,place.lat,16,0]);
+  }
+  el("streets-info").textContent="Choose an area, then ride, turn at junctions or tap the inset map to jump to another street.";
+  refresh();
+}).catch(()=>{el("streets-info").textContent="Street coverage could not be loaded. The waterfront survey is still available.";});
 const stop = flight(map, el("fly"));
-const menus = ["places", "layers", "help"].map(id => {
+const menus = ["places", "street", "layers", "help"].map(id => {
   const button = el(id);
   const panel = el(button.getAttribute("aria-controls")!);
   button.onclick = () => {
@@ -115,12 +137,13 @@ function visit(camera: ReturnType<typeof viewpoint>) {
   stop();
   map.flyTo({ ...camera, duration: 1800 });
 }
-for (const place of places) {
+function addPlace(place: typeof places[number]) {
   const button = document.createElement("button");
   button.textContent = place[0];
   button.onclick = () => visit(viewpoint(place));
   el("cities").appendChild(button);
 }
+for(const place of places)addPlace(place);
 const input = el<HTMLInputElement>("coords");
 input.oninput = () => input.setCustomValidity("");
 el("go").onsubmit = e => {
@@ -137,7 +160,15 @@ let lookup: Awaited<typeof catalog>;
 function refresh() {
   const center = map.getCenter().wrap();
   const local = places.find(place => center.distanceTo(new LngLat(place[1], place[2])) < 3400);
-  const name = local?.[0] ?? "Explore";
+  const position={lat:center.lat,lon:center.lng};
+  const here=region(coverage,position);
+  const name=here?.name ?? local?.[0] ?? "Explore";
+  const enter=el("center-road");
+  enter.hidden=!here;
+  if(here){
+    enter.textContent="Enter "+here.name+" at map centre";
+    enter.onclick=()=>location.assign(link(here.id,position,map.getBearing()));
+  }
   if (el("here").textContent !== name) el("here").textContent = name;
   const mode = map.getPitch() < 10 ? "3D" : "2D";
   if (tilt.textContent !== mode) tilt.textContent = mode;

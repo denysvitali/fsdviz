@@ -1,4 +1,6 @@
 import * as T from "three";
+import { link } from "./catalog";
+import { panorama, dragView } from "./controls";
 import { loadScene } from "./scene";
 import { toTile } from "../riva";
 import "../explore.css";
@@ -10,6 +12,7 @@ root.innerHTML = `
   <canvas id="streetview" aria-label="Lugano waterfront. Drag to look around. W and S move."></canvas>
   <div id="status" class="glass" role="status">Loading Riva Vincenzo Vela…</div>
   <nav class="places glass"><a href="?map" title="Back to map">← Map</a><strong>Riva Vincenzo Vela</strong></nav>
+  <a class="glass" id="more-roads">Explore roads →</a>
   <div class="glass actions"><button id="turn" title="Look the other way">↻ 180°</button></div>
   <div class="glass ride">
     <button id="play">Ride</button>
@@ -35,7 +38,13 @@ let yaw = 0,
   riding = false,
   last = 0,
   frame = 0;
-let drag: { x: number; y: number } | undefined;
+const more = document.getElementById("more-roads") as HTMLAnchorElement;
+function continueOnRoads() {
+  // Continue along the nearest published road when the survey runs out.
+  const destination = new URL(more.href);
+  if (riding) destination.searchParams.set("ride", "");
+  location.assign(destination);
+}
 const { route, update } = await loadScene(scene);
 slider.min = "52";
 slider.max = String(route.length - 37);
@@ -47,8 +56,8 @@ function draw(time: number) {
   last = time;
   const axis = (a: string, b: string) => Number(keys.has(a)) - Number(keys.has(b));
   const speed = axis("w", "s") * 7 + (riding ? 5 : 0);
-  if (speed) slider.value = String(Number(slider.value) + dt * speed);
-  if (riding && slider.value === slider.max) ride(false);
+  const movement = Number(slider.value) + dt * speed;
+  if (speed) slider.value = String(movement);
   yaw += axis("a", "d") * dt;
   const f = Number(slider.value),
     i = Math.floor(f);
@@ -60,12 +69,9 @@ function draw(time: number) {
   const lng = (u / 65536) * 360 - 180;
   const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * v) / 65536))) * 180) / Math.PI;
   const bearing = Math.round((-camera.rotation.y * 180) / Math.PI + 360) % 360;
-  // Street View takes the horizontal field of view. Three.js gives the vertical one.
-  const halfHeight = Math.tan(T.MathUtils.degToRad(camera.fov / 2));
-  const fov = Math.round(T.MathUtils.radToDeg(2 * Math.atan(halfHeight * camera.aspect)));
-  compare.href =
-    "https://www.google.com/maps/@?api=1&map_action=pano" +
-    `&viewpoint=${lat.toFixed(7)},${lng.toFixed(7)}&heading=${bearing}&pitch=${Math.round((pitch * 180) / Math.PI)}&fov=${T.MathUtils.clamp(fov, 10, 100)}`;
+  more.href = link("lugano", { lat, lon: lng }, bearing);
+  compare.href = panorama({ lat, lon: lng }, camera);
+  if (movement > Number(slider.max) || movement < Number(slider.min)) return continueOnRoads();
   update(camera);
   renderer.render(scene, camera);
   if (riding || keys.size) request();
@@ -89,7 +95,10 @@ function resize() {
 slider.oninput = () => ride(false);
 slider.onchange = () => history.replaceState(null, "", "#" + slider.value);
 play.onclick = () => {
-  if (slider.value === slider.max) slider.value = slider.min;
+  if (slider.value === slider.max) {
+    ride(true);
+    return continueOnRoads();
+  }
   ride(!riding);
 };
 document.getElementById("turn")!.onclick = () => {
@@ -101,20 +110,15 @@ document.getElementById("reset")!.onclick = () => {
   pitch = -0.035;
   request();
 };
-canvas.onpointerdown = (e) => {
-  canvas.setPointerCapture(e.pointerId);
-  drag = { x: e.clientX, y: e.clientY };
-};
-canvas.onpointermove = (e) => {
-  if (!drag) return;
-  yaw += (e.clientX - drag.x) * 0.004;
-  pitch = Math.max(-1.3, Math.min(1.3, pitch + (e.clientY - drag.y) * 0.004));
-  drag = { x: e.clientX, y: e.clientY };
+dragView(canvas, (dx, dy) => {
+  yaw += dx;
+  pitch = T.MathUtils.clamp(pitch + dy, -1.3, 1.3);
   request();
-};
-canvas.onlostpointercapture = () => (drag = undefined);
+});
 canvas.onwheel = (e) => {
-  slider.value = String(Number(slider.value) - e.deltaY * 0.035);
+  const next = Number(slider.value) - e.deltaY * 0.035;
+  if (next > Number(slider.max) || next < Number(slider.min)) return continueOnRoads();
+  slider.value = String(next);
   ride(false);
 };
 window.onkeydown = (e) => {

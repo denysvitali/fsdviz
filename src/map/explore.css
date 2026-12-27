@@ -65,3 +65,9 @@
   #help { display:none; }
   #here { max-width:calc(100vw - 260px); }
 }
+#street-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
+#street-list button{background:#ffffff10}
+#street-list button:hover{background:#ffffff22}
+#streets #center-road{width:100%;background:#2178ea;margin-bottom:10px}
+#streets #center-road[hidden]{display:none}
+.survey-link{display:inline-flex;align-items:center;min-height:44px;color:#9bd4ff;text-decoration:none}

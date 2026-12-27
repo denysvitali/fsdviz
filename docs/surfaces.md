@@ -1,6 +1,6 @@
 # Regional street surfaces
 
-The browser's full 3D map and Hybrid views stream additional ground polygons wherever the [catalog](../public/surfaces/index.json) has data. The existing road network supplies street classes and connectivity everywhere. Measured kerbs, traffic and paint still come from the recording. The native pane and capture mode keep their existing sources.
+The browser's full 3D map and Hybrid views stream additional ground polygons wherever the [catalog](../public/surfaces/index.json) has data. The existing road network supplies street classes and connectivity everywhere. Measured kerbs, traffic and paint still come from the recording. The [connected street regions](#connected-streets) also supply precomputed vectors to the native pane and capture mode.
 
 ## Exploring without a recording
 
@@ -9,6 +9,68 @@ The browser's full 3D map and Hybrid views stream additional ground polygons whe
 To compare the road shapes in Lugano, open **Layers**, turn off **Aerial imagery**, then toggle **Regional surfaces**. Zoom 14 and above uses the same packs as replay. Aerial imagery covers the vector ground layers. Outside the pilots the explorer still shows the general map.
 
 The explorer uses [MapLibre GL JS](https://maplibre.org/) and WebGL2. It loads separately from the Rust viewer. The default view drapes SWISSIMAGE over terrain inside Switzerland and uses Esri imagery elsewhere. In vector mode the simplified building shapes and heights come from OpenFreeMap. The explorer draws individual trees at zoom 15 and above only in the Lugano area with clearance checks. See the [map providers and credits](scenery.md). Map requests reveal the area in view to providers. Published surface tiles reuse the replay cache when available, then the browser HTTP cache.
+
+### Connected streets
+
+Choose **Street** on the map and pick a city. From the [Lugano waterfront](https://denysvitali.github.io/fsdviz/?map&street#333), **Explore roads** carries the camera into the connected network. Ride to either end of the survey to continue automatically. Use the following controls on a connected street.
+
+- Press **Ride** or Space. Move with W/S or the two hold buttons. Pick a turn with A/D or tap its name as you approach an intersection.
+- Drag to look around, tap **Ahead** to align, or turn 180°. One-way connections constrain the suggested turns. This is a free camera, never a routing or driving aid.
+- Tap the inset map to jump. Expand it to see the available area. Open the city menu to jump by street name. The URL stores latitude, longitude and heading.
+- Use the Street View link to compare the camera position and heading. Google gets those coordinates when you follow the link. Only use Google for visual checks.
+
+The [city catalogue](../public/streets/index.json) gives the current extent, combined road length and asset hashes. Each pilot spans 4,096 metres on each side. A coverage edge ends the available data. A dead end belongs to the road network. Each city keeps the largest connected component of the extracted street graph. Some restrictions, temporary layouts and private access may be missing.
+
+The explorer and the car read two outputs from the same compiler. Three.js draws the detailed street meshes. The Rust renderer gets the roads, ground, paint outlines, trees, lamps and buildings as compact vectors and projects them into the car's coordinate frame. The car's own road observations have priority. Parked cars from the explorer never enter the live view. The native AP renderer, dashboard and offline capture bring the vector subset with them. The website requests nearby vectors on demand. Outside the pilot regions the existing scenery providers still apply.
+
+#### Rebuilding a region
+
+Install the [Python dependencies](../scripts/surfaces/requirements.txt), `osmctools` and `osmium-tool`. Run from the repository root. Use a dedicated cache outside the checkout and retain it to reproduce an input snapshot. Run one region at a time on small machines. The minimum build needs a PBF and Mapterhorn coverage. The supplementary inputs below improve accuracy.
+
+```sh
+cache=/tmp/fsdviz-map
+out=/tmp/fsdviz-publish
+tools=scripts/surfaces
+python "$tools/network_extract.py" --cache "$cache" lugano
+python "$tools/road_survey.py" --out "$cache/survey" lugano
+python "$tools/canopy.py" --out "$cache/canopy" --nfi 2024 lugano
+# Place the Ticino register archive in "$cache/gwr/ti.zip" or omit --gwr.
+python "$tools/streets.py" --cache "$cache" --out "$out" --survey "$cache/survey" \
+  --detail public/riva --gwr "$cache/gwr" --canopy "$cache/canopy" lugano
+python "$tools/check_streets.py" "$out"
+```
+
+Use `--config` with the same JSON array in the extractor and compiler to add regions. Supply a local regional `.osm.pbf` with `--source` where the extractor has no default. The radius in metres is a multiple of 256. Keep city IDs unique and their z14 tile extents disjoint within a publication.
+
+```json
+[{"id":"zurich-east","name":"Zürich East","country":"CH","lat":47.38,"lon":8.64,"radius":1024}]
+```
+
+- `road_survey.py` stages public cadastral and road plans or reads a supplied export. A local `<city>.geojson` may also supply WGS84 polygons with `surface` (road, walk, island) or `kind` (crossing, bus).
+- `tree_inventory.py` prepares municipal data for Como, Paris or Vienna. `canopy.py` supports `--meta` for CHMv2 or `--source` for vegetation heights above ground. The Swiss NFI years used here are 2024 for Lugano, 2022 for Zurich and 2021 for Bern. Swiss building archives use the canton filenames `ti.zip`, `zh.zip` and `be.zip`.
+- The validator reads the actual published bytes, checks references, connectivity, road continuity at tile boundaries, surface and paint heights, trunk clearance, and the integrity and extent of the regional vector files. Compare the final renders with Street View in both directions, especially crossings, gaps, refuge islands and lane markings. Record disagreements and dates. Keep validation imagery out of the publication.
+
+#### Publication and format
+
+Serve the completed directory as `streets/` under the application root. Serve the binary files as bytes without an additional Content-Encoding. Publish immutable objects before replacing the small, revalidated `index.json`. Keep older objects available through the client cache lifetime. For a repository release replace `public/streets` with a validated, clean build, then rebuild both viewers.
+
+- The catalogue and compressed graph have versioned readers in [catalog.ts](../src/map/street/catalog.ts) and [network.ts](../src/map/street/network.ts). All coordinates refer to the city's local Mercator frame scaled to metres at its latitude. X increases east and Z south. Heights are relative to the datum. A graph has street names, directed edges with node identities and centimetre polylines, and a dictionary of cell indices to [pack hash, byte offset, length].
+- An explorer pack groups up to 4 × 4 independent 256 m gzip members. A range request retrieves one member. A host returning HTTP 200 can serve the entire pack. The browser retains five full packs in memory and up to 256 validated compressed members in Cache Storage.
+- [stream.ts](../src/map/street/stream.ts) reads a little-endian u32 JSON header length, the padded header, 33 × 33 int16 ground heights in centimetres, then meshes. Each mesh stores transposed, delta-encoded zigzag uint16 data with low bytes first, followed by indices in the same representation. Positions use 2 cm in X/Z relative to the cell centre and 1 cm in height relative to its base. Optional UVs use 1/64 units. Props use city coordinates.
+- Each `live` record gives the Web Mercator z14 tile X, Y and hash of a checksummed Zstandard-compressed vector tile, extent 131072. The coverage rectangle allows the base map to fill partial tiles. The Rust build checks the catalogue, generates a sorted spatial index and embeds vectors only for offline clients. Updating the car's regions requires rebuilding its artifact.
+
+#### Regional data credits
+
+Derived OSM data in [public/streets](../public/streets/) is available under [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). The compiler clips, reprojects, simplifies and classifies source features. It estimates omitted lane widths, markings, façade styles and some tree sites. The following sources contribute to the regional builds.
+
+- © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright) via [Geofabrik](https://download.geofabrik.de/europe.html), [Mapterhorn](https://mapterhorn.com/attribution/) for elevation and landscape imagery.
+- Switzerland uses SWISSIMAGE and swissSURFACE3D © swisstopo, [Swiss NFI vegetation heights](https://www.lfi.ch/) © WSL and FOEN, and the [Federal Register of Buildings and Dwellings](https://www.housing-stat.ch/) of the Swiss Federal Statistical Office. Misurazione ufficiale © Cantone Ticino. Amtliche Vermessung © GIS-ZH, Kanton Zürich. Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern.
+- Como uses Regione Lombardia, [DBGT 2.0](https://www.geoportale.regione.lombardia.it/), road and tree data, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Berlin uses Straßenbefahrung 2014/2015 SenMVKU, Geoportal Berlin TrueDOP20RGBI 2026 and vegetation heights 2020, [dl-de/zero-2-0](https://www.govdata.de/dl-de/zero-2-0).
+- Stuttgart uses LGL-BW (2026) Datenlizenz Deutschland - Namensnennung - Version 2.0, [www.lgl-bw.de](https://www.lgl-bw.de/), [dl-de/by-2-0](https://www.govdata.de/dl-de/by-2-0).
+- [Ville de Paris](https://opendata.paris.fr/) provides the Plan de voirie and tree inventory under ODbL.
+- Vienna uses FMZK, orthophotos and the tree inventory. Datenquelle: Stadt Wien – [data.wien.gv.at](https://data.wien.gv.at/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- [CHMv2](https://registry.opendata.aws/dataforgood-fb-forestsv2/) © Meta and World Resources Institute, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), for canopy height estimates in Como, Stuttgart and Ljubljana.
 
 ### Riva Vincenzo Vela street pilot
 

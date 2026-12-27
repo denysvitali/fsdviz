@@ -1,6 +1,7 @@
 mapbox-vector-tile==2.3.0
 osmium==4.4.0
 pyproj==3.7.2
+pyogrio==0.13.0
 requests==2.34.2
 shapely==2.2.0
 laspy==2.7.0
@@ -9,3 +10,4 @@ pillow==13.0.0
 scipy==1.17.1
 rasterio==1.4.4
 pmtiles==3.8.2
+zstandard==0.25.0
