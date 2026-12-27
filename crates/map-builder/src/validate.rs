@@ -58,9 +58,10 @@ pub fn check(store: &Store, snapshot: &Snapshot) -> Result<Report> {
     for (id, _) in tiles.iter().filter(|t| t.0.z == 16) {
         for (mine, theirs, next) in [('e', 'w', TileId { x: id.x + 1, ..*id }), ('s', 'n', TileId { y: id.y + 1, ..*id })] {
             let (Some(a), Some(b)) = (rims.get(&(*id, mine)), rims.get(&(next, theirs))) else { continue };
-            let gap = a.iter().filter_map(|(k, ha)| {
-                let hb = b.get(k)?;
-                ha.iter().flat_map(|x| hb.iter().map(move |y| (x - y).abs())).min()
+            let gap = a.iter().filter(|(k, _)| b.contains_key(k)).filter_map(|(k, ha)| {
+                // A wall that crosses the edge has two heights a hair apart.
+                let hb = (k - 2..=k + 2).filter_map(|k| b.get(&k)).flatten();
+                hb.flat_map(|y| ha.iter().map(move |x| (x - y).abs())).min()
             }).max().unwrap_or(0);
             if gap > 20 { r.problems.push(format!("{id} and {next} are {gap} mm apart in height")); }
         }
