@@ -178,6 +178,7 @@ def cell(i, j, roads, scenery, light, cars, live):
         record(key, px, py, pz, angle, size)
 
     paved = roads.emit(bounds, mesh, prop, scenery.has_lamp, scenery.walks, live)
+    roads.traction.overhead(bounds, level, paved, mesh)
     scenery.emit(bounds, level, paved, mesh, prop)
     if roads.detail:
         roads.detail.emit(i, j, level, paved, scenery, record)
@@ -223,7 +224,7 @@ def build(
         survey,
         detail,
     )
-    scenery = city_context.read(path, city, gwr, canopy)
+    scenery = city_context.read(path, city, gwr, canopy, survey)
     scenery.clear_roads(roads.asphalt)
     light = Light(city, scenery)
     live = Live(city, roads, scenery)

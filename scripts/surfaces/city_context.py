@@ -681,7 +681,7 @@ def terrain(mesh, surface, points, heights, repeat):
 
 
 class Context:
-    def __init__(self, blocks, layers, measured=None):
+    def __init__(self, blocks, layers, measured=None, survey=None):
         self.measured = measured
         self.index_blocks(blocks)
         self.passages = layers["passage"]
@@ -716,8 +716,11 @@ class Context:
         stems = geo.STRtree(
             [geo.Point(pt) for pt, kind, *_ in self.objects if kind == "tree"]
         )
+        bays = geo.union_all(survey.bays) if survey and survey.bays else None
         for line in layers["row"]:
             points = geo.line_interpolate_point(line, np.arange(0, line.length, 7.5))
+            if bays is not None:
+                survey.align_row(points, bays)
             free = np.ones(len(points), bool)
             free[stems.query(points, predicate="dwithin", distance=3.5)[0]] = False
             self.objects.extend(
@@ -1044,7 +1047,7 @@ class Context:
                 prop(kind, pt[0], bases[i], pt[1], np.arctan2(-dz, dx), size)
 
 
-def read(path, city, gwr=None, canopy=None):
+def read(path, city, gwr=None, canopy=None, survey=None):
     d = city.radius + 160
     limit = geo.box(-d, -d, d, d)
     layers = scan(path, city, limit)
@@ -1067,4 +1070,4 @@ def read(path, city, gwr=None, canopy=None):
             block.shop |= bool(len(shops.query(shape, predicate="intersects")))
             blocks.append(block)
     measured = canopy_data.combine(city, canopy, layers["point"]) if canopy else None
-    return Context(blocks, layers, measured)
+    return Context(blocks, layers, measured, survey)

@@ -20,7 +20,7 @@ mod style;
 use self::roof::End;
 use crate::scenery::mvt::overture::Use;
 use crate::scenery::mvt::{self, Buildings};
-use crate::scenery::{details::Class, street::Line, TileId};
+use crate::scenery::{details::{Class, Details, Road}, street::Line, TileId};
 use glam::Vec2;
 use std::ops::Range;
 
@@ -112,7 +112,7 @@ pub struct Plan {
     pub bridges: Vec<super::bridges::Way>,
     pub streets: Vec<Line>,
     /// Centrelines in local metres.
-    pub roads: Vec<crate::scenery::details::Road>,
+    pub roads: Vec<Road>,
     pub land: mvt::ground::Areas,
     /// Where they run through buildings.
     passages: Vec<passage::Passage>,
@@ -180,9 +180,80 @@ impl Plan {
     }
 
     /// With the land and the shops of an earlier plan, in local metres.
-    #[cfg(any(test, target_arch = "wasm32"))]
     pub fn around(tile: TileId, b: &Buildings, land: mvt::ground::Areas, shops: Vec<[f32; 2]>) -> Plan {
         Self::from_features(tile, b, mvt::Transportation::default(), land, shops)
+    }
+
+    /// Prefer surveyed buildings even if the base tile arrives later. Keep
+    /// registration streets and bridges from the base whenever available.
+    /// `details` is the whole z14 tile, in u/v, never the car's moving cut.
+    pub fn regional(tile: TileId, previous: Option<Self>, details: &Details) -> Option<Self> {
+        let Some(region) = &details.regional else { return previous };
+        let Some(buildings) = region.buildings.as_deref() else { return previous };
+        let frame = TileFrame::new(tile);
+        let local = |p: &[f32; 2]| frame.local(p[0], p[1]);
+        let mut previous = previous;
+        let mut land = previous.as_mut().map(|p| std::mem::take(&mut p.land)).unwrap_or_default();
+        if land.patches.is_empty() && land.tracks.is_empty() {
+            land = details.land.clone();
+            land.points.iter_mut().for_each(|p| *p = local(p));
+        } else if land.tracks.is_empty() {
+            // Some base tiles have land and no rails. Supply the local
+            // tram survey once, keeping the base polygons in metres.
+            for track in &details.land.tracks {
+                let line = details.land.points[track.line.clone()].iter().map(local).collect();
+                land.track(line, track.gauge, track.ballast, 1.);
+            }
+        }
+        let shops = previous.as_mut().map(|p| std::mem::take(&mut p.shops))
+            .unwrap_or_else(|| buildings.shops.iter().map(local).collect());
+        let mut plan = Self::around(tile, buildings, land, shops);
+        if let Some(old) = previous {
+            plan.keep_outside(&old, &frame, region.bounds);
+            plan.bridges = old.bridges;
+            plan.streets = old.streets;
+            plan.roads = old.roads;
+            plan.fuel = old.fuel;
+        }
+        if plan.roads.is_empty() {
+            plan.roads = details.roads.clone();
+            for road in &mut plan.roads {
+                road.line.iter_mut().for_each(|p| *p = local(p));
+                registration(&mut plan.streets, road);
+            }
+        }
+        plan.find_passages();
+        Some(plan)
+    }
+
+    /// A city can stop mid-tile. Never cut an exterior wall at the
+    /// coverage edge. A building straddling it can be present in both
+    /// surveys, even with its centroid on the unmeasured side.
+    fn keep_outside(&mut self, old: &Self, frame: &TileFrame, [lo, hi]: [[f32; 2]; 2]) {
+        if lo == [0., 0.] && hi == [1., 1.] { return; }
+        let min = frame.local(lo[0], hi[1]);
+        let max = frame.local(hi[0], lo[1]);
+        let surveyed = self.parts.len();
+        for part in &old.parts {
+            let (x, y) = centroid(&old.points[old.rings[part.rings.start].clone()]);
+            let center = [x as f32, y as f32];
+            if (0..2).all(|i| min[i] <= center[i] && center[i] <= max[i]) { continue; }
+            // Only surveyed parts have been indexed so far.
+            let mut duplicate = false;
+            self.near(center, 0., |id| duplicate |= self.inside(id, center));
+            if duplicate { continue; }
+            let mut kept = part.clone();
+            let start = self.rings.len();
+            for ring in &old.rings[part.rings.clone()] {
+                let at = self.points.len();
+                self.points.extend_from_slice(&old.points[ring.clone()]);
+                self.rings.push(at..self.points.len());
+            }
+            kept.rings = start..self.rings.len();
+            self.chunks[kept.chunk as usize].push(self.parts.len() as u32);
+            self.parts.push(kept);
+        }
+        if self.parts.len() != surveyed { self.index(); }
     }
 
     fn from_features(tile: TileId, b: &Buildings, roads: mvt::Transportation, land: mvt::ground::Areas, shops: Vec<[f32; 2]>) -> Self {
@@ -191,13 +262,9 @@ impl Plan {
         let mut ground = Vec::new();
         for road in roads.streets {
             let line: Vec<_> = road.line.iter().map(|&[x, y]| frame.local(x, y)).collect();
-            if road.class != Class::Service {
-                streets.extend(line.windows(2).map(|w| Line {
-                    ends: [w[0].into(), w[1].into()], oneway: road.oneway, raised: road.structure,
-                    residential: matches!(road.class, Class::Residential | Class::Restricted) && !road.ramp,
-                }));
-            }
-            ground.push(road.placed(line));
+            let placed = road.placed(line);
+            registration(&mut streets, &placed);
+            ground.push(placed);
         }
         let bridges = super::bridges::Way::tile(&frame, roads.bridges);
         let mut plan = Plan {
@@ -413,6 +480,14 @@ impl Plan {
         let mut rings = self.rings[self.parts[id as usize].rings.clone()].iter().map(|r| winds(&self.points[r.clone()], p));
         rings.next().unwrap_or(false) && !rings.any(|hole| hole)
     }
+}
+
+fn registration(streets: &mut Vec<Line>, road: &Road) {
+    if road.class <= Class::Service { return; }
+    streets.extend(road.line.windows(2).map(|w| Line {
+        ends: [w[0].into(), w[1].into()], oneway: road.oneway, raised: road.structure,
+        residential: matches!(road.class, Class::Residential | Class::Restricted) && !road.link,
+    }));
 }
 
 fn bounds(points: &[[f32; 2]]) -> ([f32; 2], [f32; 2]) {

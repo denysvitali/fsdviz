@@ -13,6 +13,7 @@ from math import dist, isfinite
 import numpy as np
 import osmium
 import shapely as geo
+from traction import Track
 
 Point = tuple[float, float]
 Sides = tuple[bool, bool]  # left, right, looking along the edge
@@ -65,6 +66,7 @@ class Edge:
     crossing_types: list[str]
     forward: int  # number of forward lanes, 0 where the split is unknown
     separate_bays: bool = False
+    bay: geo.Polygon | None = None
 
 
 def street(tags):
@@ -269,9 +271,8 @@ def properties(tags, country=""):
     elif paired_bus and "lane_markings" not in tags:
         divider = "bus"
     bridge = tags.get("bridge", "no") != "no"
-    # Some low-speed residential ways include marked bays in their measured
-    # width, but refer to missing separate parking polygons. Do not infer
-    # lane paint, nor reserve space where either through lane would be narrow.
+    # Some low-speed residential streets report the kerb-to-kerb width.
+    # Confirm against separately surveyed spaces before narrowing traffic.
     separate_bays = (
         kind == "residential"
         and 0 < number(tags.get("maxspeed")) <= 30
@@ -311,10 +312,9 @@ def properties(tags, country=""):
 
 def carriageway(edge):
     """Usable width for car lanes, signed offsets to the left and right."""
-    parking = (True, True) if edge.separate_bays else edge.parking
     return (
-        -edge.width / 2 + 2 * parking[0] + edge.cycle_width[0],
-        edge.width / 2 - 2 * parking[1] - edge.cycle_width[1],
+        -edge.width / 2 + 2 * edge.parking[0] + edge.cycle_width[0],
+        edge.width / 2 - 2 * edge.parking[1] - edge.cycle_width[1],
     )
 
 
@@ -414,6 +414,8 @@ def read(path, city, survey=None):
     tables = set()
     chokers = set()
     lights = {}
+    rows = []
+    stops = []
     features = (
         osmium.FileProcessor(str(path))
         .with_locations()
@@ -426,13 +428,31 @@ def read(path, city, survey=None):
                 "crossing_ref",
                 "crossing:island",
                 "traffic_calming",
+                *(["natural"] if survey is not None else []),
             )
         )
     )
     for feature in features:
         tags = feature.tags
+        if (
+            survey is not None
+            and feature.is_way()
+            and tags.get("natural") == "tree_row"
+        ):
+            nodes = feature.nodes
+            if len(nodes) >= 2 and all(n.location.valid() for n in nodes):
+                rows.append(geo.LineString([city.project(n.lon, n.lat) for n in nodes]))
+            continue
         if feature.is_node():
             highway = tags.get("highway")
+            if (
+                survey is not None
+                and highway == "bus_stop"
+                and feature.location.valid()
+            ):
+                stops.append(
+                    geo.Point(city.project(feature.location.lon, feature.location.lat))
+                )
             if (
                 tags.get("crossing:island") == "yes"
                 or tags.get("traffic_calming") == "island"
@@ -494,17 +514,23 @@ def read(path, city, survey=None):
         ):
             continue
         nodes = list(zip(refs, zip(xs.tolist(), zs.tolist(), strict=True), strict=True))
-        info, reverse = properties(dict(tags), city.country)
+        values = dict(tags)
+        info, reverse = properties(values, city.country)
         if reverse:
             nodes.reverse()
         usage.update(refs)
         fixed_width = any(k in tags for k in ("width:carriageway", "width"))
-        ways.append((feature.id, nodes, info, reverse, fixed_width))
+        clear = not any(
+            k.startswith(("parking", "shoulder", "turn:", "bus", "psv", "cycleway"))
+            for k in values
+        )
+        ways.append((feature.id, nodes, info, reverse, fixed_width, clear))
 
     shared = {node for node, n in usage.items() if n > 1}
     ids = count(min(0, min(usage, default=0)) - 1, -1)
     edges = []
-    for way, nodes, info, reverse, fixed_width in ways:
+    rows = geo.STRtree(rows)
+    for way, nodes, info, reverse, fixed_width, clear in ways:
         for section in sections(nodes, shared, city.radius, ids):
             points = []
             for _, point in section:
@@ -535,19 +561,37 @@ def read(path, city, survey=None):
                 )
             )
             if survey is not None and not fixed_width:
-                survey.fit(edges[-1])
+                survey.fit(edges[-1], rows if clear else None)
     if not edges:
         raise ValueError(f"No drivable streets in {city.id}")
     edges = connected(edges)
-    missing = [e for e in edges if e.separate_bays]
-    if missing:
+    if survey is not None:
+        survey.bays = [e.bay for e in edges if e.bay is not None]
+        survey.stops = geo.STRtree(stops)
+    wide = [e for e in edges if e.separate_bays]
+    if wide:
         mapped = [geo.Point(p) for p, _ in parking_bays(path, city)]
         if survey is not None:
-            mapped.extend(survey.parking.geometries)
+            for shape in survey.parking.geometries:
+                mapped.extend(geo.Point(p) for p, _ in bay_places(shape))
         index = geo.STRtree(mapped)
-        for e in missing:
-            if len(index.query(geo.LineString(e.points), predicate="dwithin", distance=e.width / 2 + 3)):
-                e.separate_bays = False
+        for e in wide:
+            line = geo.LineString(e.points)
+            half = e.width / 2
+            # A row of mapped spaces in the outer two metres is positive
+            # evidence that the reported width includes them on that side.
+            e.parking = tuple(
+                len(
+                    index.query(
+                        line.offset_curve(side * (half - 1)),
+                        predicate="dwithin",
+                        distance=1,
+                    )
+                )
+                >= 3
+                for side in (-1, 1)
+            )
+            e.separate_bays = any(e.parking)
     return edges
 
 
@@ -593,7 +637,9 @@ def trams(path, city):
             gauge = 1000 if city.country == "CH" else 1435
         for line in geo.get_parts(path_xy.intersection(limit)):
             if line.length > 0.1:
-                tracks.append((line, gauge / 1000))
+                tracks.append(
+                    Track(line, gauge / 1000, tags.get("electrified") == "contact_line")
+                )
     return tracks
 
 
@@ -705,17 +751,27 @@ def parked(path, city, edges, survey=None):
     if survey is not None:
         for shape in survey.parking.geometries:
             candidates.extend(bay_places(shape))
+        for shape in survey.bays:
+            for p, axis in bay_places(shape, "parallel"):
+                if not len(
+                    survey.stops.query(geo.Point(p), predicate="dwithin", distance=12)
+                ):
+                    candidates.append((p, axis))
+    mapped = (
+        geo.STRtree([geo.Point(p) for p, _ in candidates])
+        if any(e.separate_bays for e in edges)
+        else None
+    )
     for line, e in zip(lines, edges, strict=True):
         half = e.width / 2
-        lanes = (True, True) if e.separate_bays else e.parking
-        if not any(lanes):
+        if not any(e.parking):
             forbidden.append(line.buffer(half, quad_segs=3))
         else:
             # Street parking shares the asphalt, never the through or cycle lanes.
             for k, side in enumerate((-1, 1)):
-                width = max(half - 2 * lanes[k], 1.4 if e.oneway else 2.25)
+                width = max(half - 2 * e.parking[k], 1.4 if e.oneway else 2.25)
                 forbidden.append(line.buffer(side * width, single_sided=True))
-                if not lanes[k] or half - width < 1.95:
+                if not e.parking[k] or half - width < 1.95:
                     continue
                 for d in np.arange(8, line.length - 7, 5.9):
                     a, p, b = geo.get_coordinates(
@@ -725,9 +781,14 @@ def parked(path, city, edges, survey=None):
                         continue
                     axis = (b - a) / np.linalg.norm(b - a)
                     point = p + axis[::-1] * [-1, 1] * side * (half - 1)
+                    if e.separate_bays and len(
+                        mapped.query(geo.Point(point), predicate="dwithin", distance=6)
+                    ):
+                        continue
                     candidates.append((point, axis if e.oneway else axis * side))
         for p in e.crossings + e.signals + e.chokers + e.tables:
-            forbidden.append(geo.Point(p).buffer(4.5, quad_segs=3))
+            clear = 7 if e.separate_bays or e.bay is not None else 4.5
+            forbidden.append(geo.Point(p).buffer(clear, quad_segs=3))
     if not candidates:
         return []
     placements = [footprint(p, axis, 2.5, 1.05) for p, axis in candidates]

@@ -21,6 +21,7 @@ from city import cities
 from markings import stroke
 from pyproj import Transformer
 from requests.adapters import HTTPAdapter, Retry
+from shapely.ops import substring
 
 SWISS = {
     "bern": (
@@ -377,6 +378,8 @@ class Survey:
         self.sidewalks = geo.STRtree(walks)
         self.islets = geo.STRtree(islands)
         self.parking = geo.STRtree(parking)
+        self.bays = []
+        self.stops = geo.STRtree([])
 
     def asphalt(self, area):
         """Surveyed pavement inside a caller-supplied corridor, in scene metres."""
@@ -388,7 +391,7 @@ class Survey:
     def islands(self, area):
         return clipped(self.islets, area)
 
-    def fit(self, edge):
+    def fit(self, edge, rows=None):
         """Measure a stable road cross-section, preserving the graph centreline."""
         if edge.bridge or edge.layer or edge.junction == "roundabout":
             return
@@ -405,7 +408,10 @@ class Survey:
             np.stack([points - 22 * normals, points + 22 * normals], axis=1)
         )
         widths = []
-        for row in spans(self.roads, probes, points, normals):
+        measured = spans(self.roads, probes, points, normals)
+        if rows and self._bay(edge, line, rows, measured, probes, points, normals):
+            return
+        for row in measured:
             for left, right in row:
                 # Reject an off-centre match to adjoining parking, a parallel
                 # service road or the other side of a central reservation.
@@ -450,6 +456,85 @@ class Survey:
                 edge.lanes = lanes
                 edge.forward = 1 + int(edge.shared_bus[1])
             edge.width = round(width, 2)
+
+    def _bay(self, edge, line, rows, measured, probes, points, normals):
+        """Recognise stable roadside strips where the OSM line follows traffic.
+
+        A survey can include a parking lane in the same polygon as the road.
+        Require corroborating kerb and tree-row geometry on the wider side.
+        Keep the through lanes centred and do not infer parking paint.
+        """
+        if (
+            edge.oneway
+            or edge.lanes != 2
+            or edge.junction
+            or edge.highway not in ("residential", "unclassified", "tertiary")
+            or edge.signals
+            or edge.chokers
+            or edge.tables
+            or edge.islands
+            or not 0 < edge.speed <= 50
+            or not 32 <= line.length <= 135
+            or any(edge.bus)
+            or any(edge.parking)
+            or any(edge.cycle)
+        ):
+            return False
+        sides = np.array([[-a, b] for row in measured for a, b in row if a < 0 < b])
+        if len(sides) < 4:
+            return False
+        median = np.median(sides, axis=0)
+        narrow, wide = sorted(median)
+        if not (
+            2.7 <= narrow <= 3.85
+            and 2.5 <= wide - narrow <= 3.9
+            and np.sum(np.max(abs(sides - median), axis=1) < 0.55) >= 4
+        ):
+            return False
+        sign = 1 if median[1] > median[0] else -1
+        kerbs = spans(self.sidewalks, probes, points, normals)
+        if (
+            sum(
+                any(abs((a if sign > 0 else -b) - wide) < 0.7 for a, b in row)
+                for row in kerbs
+            )
+            < 4
+        ):
+            return False
+        centres = geo.points(points + sign * (narrow + 1.15) * normals)
+        nearby, _ = rows.query(centres, predicate="dwithin", distance=0.9)
+        if len(np.unique(nearby)) < 4 or len(
+            self.parking.query(line, predicate="dwithin", distance=wide)
+        ):
+            return False
+        lane = substring(line, 7, line.length - 7)
+        half = round(float(narrow), 2)
+        strip = lane.buffer(sign * (half + 2.3), single_sided=True).difference(
+            line.buffer(half)
+        )
+        if (
+            not isinstance(strip, geo.Polygon)
+            or strip.area < 30
+            or not self.asphalt(strip).buffer(0.02).covers(strip)
+        ):
+            return False
+        edge.width = 2 * half
+        edge.bay = strip
+        return True
+
+    def align_row(self, points, bays):
+        """Move interpolated row points inside a bay to the surveyed sidewalk."""
+        for i in np.flatnonzero(geo.contains(bays, points)):
+            nearest = self.sidewalks.nearest(points[i])
+            if nearest is None:
+                continue
+            walk = self.sidewalks.geometries[nearest]
+            a, b = geo.get_coordinates(geo.shortest_line(points[i], walk))
+            distance = np.linalg.norm(b - a)
+            if 0.2 < distance < 3:
+                stem = geo.Point(b + (b - a) * (0.5 / distance))
+                if walk.contains(stem) and bays.distance(stem) > 1.1:
+                    points[i] = stem
 
     def crosswalk(self, point, direction, normal, half):
         """Fit white stripes to a matched crossing field, including its skew."""

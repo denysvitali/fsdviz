@@ -218,6 +218,8 @@ struct Quarter {
     id: TileId,
     source: Source,
     side: f32,
+    /// Where its streets supersede the coarser sources for this tile.
+    region: Option<[Vec2; 2]>,
     lots: Land,
     bars: Land,
     lanes: Field<Lane>,
@@ -245,6 +247,10 @@ impl Quarter {
             let (east, north) = id.local(f64::from(p[0]), f64::from(p[1]));
             Vec2::new(east as f32, north as f32)
         };
+        new.region = all.regional.as_ref().map(|r| {
+            let [a, b] = r.bounds.map(place);
+            [a.min(b), a.max(b)]
+        });
         new.settle(&all.land, place);
         let lanes = all.roads.iter().filter(|r| r.class >= Class::Service && !r.unpaved).flat_map(|r| Lane::along(r, place));
         new.lanes = Self::paved(lanes.collect());
@@ -254,7 +260,7 @@ impl Quarter {
     }
 
     fn new(id: TileId, source: Source) -> Self {
-        Self { id, source, side: id.width_m() as f32, lots: Land::new(vec![]), bars: Land::new(vec![]), lanes: Self::paved(vec![]), houses: Field::new(CELL, vec![], |&b| b), places: Field::new(CELL, vec![], |&p| [p; 2]) }
+        Self { id, source, side: id.width_m() as f32, region: None, lots: Land::new(vec![]), bars: Land::new(vec![]), lanes: Self::paved(vec![]), houses: Field::new(CELL, vec![], |&b| b), places: Field::new(CELL, vec![], |&p| [p; 2]) }
     }
 
     fn paved(all: Vec<Lane>) -> Field<Lane> {
@@ -420,7 +426,15 @@ impl About<'_> {
     }
 
     fn lanes(&self, at: Vec2, reach: f32) -> impl Iterator<Item = (Vec2, Lane)> + use<'_> {
-        self.at(at, reach).filter(|(n, _)| n.streets).flat_map(move |(n, p)| n.quarter.lanes.around(p, reach).map(|l| (n.by, *l)))
+        // Another map's version of the same road is not a parallel lane.
+        // A survey can cover just one corner of a tile.
+        let surveyed = self.quarters.iter().find_map(|n| {
+            let [lo, hi] = n.quarter.region?;
+            let p = at - n.by;
+            (p.cmpge(lo).all() && p.cmple(hi).all()).then_some(n.quarter.id)
+        });
+        self.at(at, reach).filter(move |(n, _)| n.streets && (Some(n.quarter.id) != surveyed || n.quarter.region.is_some()))
+            .flat_map(move |(n, p)| n.quarter.lanes.around(p, reach).map(|l| (n.by, *l)))
     }
 
     /// Whether another carriageway of the same road lies right beside this one,
@@ -537,6 +551,25 @@ mod tests {
 
     fn crossings(at: &[[f32; 2]]) -> Details {
         Details { crossings: at.iter().map(|&at| Crossing { at: units(at), zebra: true, yellow: true, signals: false, island: false }).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_regional_lane_is_not_another_carriageway_of_the_base_road() {
+        let mut plan = plan(&[], &[]);
+        plan.roads.push(road(Class::Primary, true, &[[-200., 0.], [200., 0.]]));
+        let regional = crate::scenery::region::Region { bounds: [units([-50., 50.]), units([50., -50.])], ..Default::default() };
+        let roads = vec![road(Class::Secondary, true, &[units([-50., 2.]), units([50., 2.])])];
+        let d = Details { roads, regional: Some(regional), ..Default::default() };
+        let details = Nearby { whole: vec![(Theme::Region, TILE, Some(Rc::new(d)))], ..Default::default() };
+        let mut town = Town::default();
+        town.learn(std::iter::once((TILE, Some(&plan))), &details, || true);
+        let here = town.about(TILE.center());
+        for (x, expected) in [(0., Class::Secondary), (140., Class::Primary)] {
+            // A segment can be returned by more than one spatial cell.
+            let mut lanes = here.lanes(Vec2::new(x, 0.), 10.);
+            assert_eq!(lanes.next().map(|(_, l)| l.class), Some(expected));
+            assert!(lanes.all(|(_, l)| l.class == expected));
+        }
     }
 
     /// Left and right of each road's middle, heading east.

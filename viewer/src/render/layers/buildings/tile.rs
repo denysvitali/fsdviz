@@ -3,25 +3,71 @@ use crate::render::layers::buildings_fit::{Affine2, TileFit};
 use crate::render::layers::buildings_mesh::Plan;
 #[cfg(target_arch = "wasm32")]
 use crate::render::quality::Quality;
-use crate::scenery::TileId;
+use crate::scenery::{details::Details, TileId};
+use std::rc::Rc;
 
-pub enum Data {
-    /// Not fetched yet (or failed: retried by the cache).
+/// A regional plan can already be visible while OpenFreeMap is pending.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Base {
     Waiting,
     Decoding,
+    Finished,
+}
+
+pub enum Data {
+    Waiting,
     Planned(Box<Plan>),
-    /// OSM has no buildings here (missing tile, or nothing decodable).
+    /// Missing tile, or nothing decodable.
     Empty,
 }
 
 pub struct Tile {
     pub id: TileId,
+    pub base: Base,
+    /// Keep the whole survey when the moving details window leaves this tile.
+    pub regional: Option<Rc<Details>>,
     pub data: Data,
     #[cfg(target_arch = "wasm32")]
     pub detail: Detail,
     pub fit: TileFit,
     pub raised: crate::render::layers::hillside::Raised,
     pub to_local: Option<Affine2>,
+}
+
+impl Tile {
+    /// A failed refresh must not displace a good survey. The same whole
+    /// tile can be cut hundreds of times while driving through it.
+    pub fn remember(&mut self, incoming: &Rc<Details>) -> bool {
+        let Some(region) = &incoming.regional else { return false };
+        if region.buildings.is_none() || self.regional.as_ref().is_some_and(|held| Rc::ptr_eq(held, incoming)) {
+            return false;
+        }
+        self.regional = Some(incoming.clone());
+        #[cfg(target_arch = "wasm32")]
+        if region.bounds == [[0., 0.], [1., 1.]] {
+            self.detail = Detail::Settled;
+        } else if matches!(self.detail, Detail::Awaited(_)) {
+            // Don't wait on Overture before showing the corrected blocks.
+            self.detail = Detail::Late(crate::render::now_ms());
+        }
+        true
+    }
+
+    pub fn take_plan(&mut self) -> Option<Plan> {
+        match std::mem::replace(&mut self.data, Data::Waiting) {
+            Data::Planned(plan) => Some(*plan),
+            _ => None,
+        }
+    }
+
+    /// Apply the same coverage rule to an arriving survey, an asynchronous
+    /// basemap decode and a late browser detail upgrade.
+    pub fn combine(&self, base: Option<Plan>) -> Option<Plan> {
+        match &self.regional {
+            Some(details) => Plan::regional(self.id, base, details),
+            None => base,
+        }
+    }
 }
 
 /// Where a tile stands with its Overture buildings.

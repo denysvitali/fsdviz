@@ -43,6 +43,9 @@ pub enum Source {
     Canopy = 8,
     #[cfg(target_arch = "wasm32")]
     Surfaces = 9,
+    /// Regional scenery vectors. Never requested over the native wire.
+    #[cfg(target_arch = "wasm32")]
+    Regional = 10,
 }
 
 impl Source {
@@ -57,7 +60,7 @@ impl Source {
         match self {
             Source::OpenFreeMap => 14,
             #[cfg(target_arch = "wasm32")]
-            Source::Overture | Source::OvertureRoads | Source::Surfaces => 14,
+            Source::Overture | Source::OvertureRoads | Source::Surfaces | Source::Regional => 14,
             #[cfg(target_arch = "wasm32")]
             Source::OvertureBase => 13,
             Source::Mapterhorn => super::elevation::ZOOM,
@@ -73,6 +76,8 @@ impl Source {
     /// ([`openfreemap_template`]); Google a session ([`google_tile_url`]).
     pub fn url(self, tile: TileId, openfreemap: Option<&str>) -> Option<String> {
         let template = match self {
+            #[cfg(target_arch = "wasm32")]
+            Source::Regional => return super::regional::path(tile).map(str::to_owned),
             #[cfg(target_arch = "wasm32")]
             Source::Surfaces => {
                 let version = super::mvt::surfaces::pack(tile)?;
@@ -92,14 +97,14 @@ impl Source {
     /// Providers whose terms allow keeping tiles beyond the HTTP cache.
     pub fn persistable(self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        if self == Source::Surfaces { return true; }
+        if matches!(self, Source::Surfaces | Source::Regional) { return true; }
         matches!(self, Source::OpenFreeMap | Source::SwissImage)
     }
 
     /// Extra detail with a fallback: its failures never pause other providers.
     pub fn optional(self) -> bool {
         #[cfg(target_arch = "wasm32")]
-        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy | Source::Surfaces);
+        return matches!(self, Source::Overture | Source::OvertureBase | Source::OvertureRoads | Source::Mapterhorn | Source::Canopy | Source::Surfaces | Source::Regional);
         #[cfg(not(target_arch = "wasm32"))]
         matches!(self, Source::Mapterhorn)
     }

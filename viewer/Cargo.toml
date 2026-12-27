@@ -9,6 +9,9 @@ description = "FSD replay viewer: log decoding, analysis, wgpu renderer and Lept
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[build-dependencies]
+serde_json = "1"
+
 # Pure core (log, analysis): no web dependencies, so `cargo test` runs natively.
 [dependencies]
 glam = { version = "0.34", default-features = false, features = ["std", "f64", "bytemuck", "serde"] }
@@ -24,7 +27,7 @@ image-webp = { version = "0.2", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 bincode = { version = "2.0.1", features = ["serde"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 
 # On-car AP pane. The Go controller owns the window, gear checks and capture.
 [[bin]]
@@ -33,6 +36,9 @@ path = "src/apviz.rs"
 required-features = ["native"]
 
 [features]
+# The dashboard host has no public map directory. Bundle only the compact
+# vector subsets, keeping the same JS and native host contracts.
+dashboard = []
 native = ["dep:crc32fast", "dep:wgpu", "dep:pollster", "dep:image", "dep:raw-window-handle", "dep:x11rb"]
 # Local CLI only. Neither the site nor the car ships the capture driver.
 capture = []

@@ -9,6 +9,7 @@ pub mod base;
 pub mod ground;
 mod medians;
 pub mod overture;
+pub mod region;
 pub mod roundabouts;
 pub mod segments;
 pub mod surfaces;

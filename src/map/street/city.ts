@@ -267,12 +267,14 @@ function draw(time: number) {
   }
   turns();
   mini(trip, p, heading, expanded);
-  const here = coordinates(city, p);
+  // The offset camera can be closer to an indoor panorama than to the
+  // road (e.g. Paris). Share and validate the same point on the centreline.
+  const here = coordinates(city, at(trip.position, trip.position.distance));
   const bearing = heading * degrees;
   compare.href = panorama(here, camera);
   overview.href = `?map#17/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/${bearing.toFixed(1)}/55`;
   if ((!cruise && !moving) || time - savedAt > 800) {
-    const target = point(coordinates(city, at(trip.position, trip.position.distance)), bearing);
+    const target = point(here, bearing);
     if (target !== bookmark) {
       history.replaceState(null, "", link(city.id) + "#" + target);
       bookmark = target;

@@ -33,6 +33,8 @@ struct Uniform {
     /// `Yielding`.
     memory: [f32; 4],
     seen: [f32; 4],
+    /// Regional paint wins over generated strokes up to its exact border.
+    region: [f32; 4],
 }
 
 /// Nearby, consecutive strokes. Keep blend order and the static instance
@@ -260,6 +262,7 @@ impl SceneLayer for StreetPaint {
                 lanes: placement,
                 memory: yielding.memory,
                 seen: yielding.seen,
+                region: tile.network.region,
             };
             if uniform != tile.written {
                 Run::select(&tile.runs, &uniform, &mut tile.shown);

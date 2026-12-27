@@ -1,0 +1,304 @@
+//! Precomputed, measured streets from scripts/surfaces/live.py. Like ordinary
+//! detail tiles, these stay in tile units until cut around the car.
+use super::{feature, layer, lines, overture, polygon_rings, segments, surfaces, zigzag, Buildings, Error, Result, Value};
+use crate::protobuf::Reader;
+use crate::scenery::{regional::MAX_DECOMPRESSED, details::{Class, Crossing, Details, Road, Tree}};
+use std::sync::Arc;
+
+#[derive(Debug, Default, Clone)]
+pub struct Region {
+    /// Covered rectangle, min then max. Leave the rest to the base map.
+    pub bounds: [[f32; 2]; 2],
+    pub paint: Vec<Paint>,
+    /// A measured tile may have no buildings. None means decoding failed.
+    pub buildings: Option<Arc<Buildings>>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Paint {
+    /// One simple polygon, without a repeated closing vertex.
+    pub points: Vec<[f32; 2]>,
+    pub yellow: bool,
+}
+
+fn checked(points: &[[f32; 2]]) -> Result<()> {
+    if points.iter().flatten().any(|v| !(0.0..=1.0).contains(v)) {
+        return Err(Error::Malformed("outside regional tile"));
+    }
+    Ok(())
+}
+
+fn coverage(tile: &[u8]) -> Result<[[f32; 2]; 2]> {
+    let bad = Error::Malformed("regional coverage");
+    let Some(layer) = layer(tile, b"coverage")? else { return Err(bad) };
+    let mut bounds: [[f32; 2]; 2] = [[1.; 2], [0.; 2]];
+    if layer.features.is_empty() || layer.features.len() > 64 { return Err(bad); }
+    for f in layer.features {
+        let (3, _, geom) = feature(f)? else { return Err(bad) };
+        let mut points = Vec::new();
+        polygon_rings(&mut points, geom, layer.scale, 4, 1)?;
+        checked(&points)?;
+        if points.len() != 4 { return Err(bad); }
+        for (i, p) in points.iter().enumerate() {
+            let q = points[(i + 1) % 4];
+            if (p[0] == q[0]) == (p[1] == q[1]) { return Err(bad); }
+            for (axis, &v) in p.iter().enumerate() {
+                bounds[0][axis] = bounds[0][axis].min(v);
+                bounds[1][axis] = bounds[1][axis].max(v);
+            }
+        }
+    }
+    Ok(bounds)
+}
+
+fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
+    let mut paint = Vec::new();
+    let mut remaining = 1 << 18;
+    for (name, yellow) in [(b"white" as &[u8], false), (b"yellow", true)] {
+        let Some(layer) = layer(tile, name)? else { continue };
+        for f in layer.features {
+            let (3, _, geom) = feature(f)? else { return Err(Error::Malformed("paint polygon")) };
+            let mut points = Vec::new();
+            let rings = polygon_rings(&mut points, geom, layer.scale, remaining.min(4096), 128)?;
+            remaining -= points.len();
+            checked(&points)?;
+            if rings.len() == 1 {
+                if points.first() == points.last() { points.pop(); }
+                paint.push(Paint { points, yellow });
+                continue;
+            }
+            // Quantization can split a feature or collapse it entirely.
+            for (range, _) in rings {
+                let mut ring = points[range].to_vec();
+                if ring.first() == ring.last() { ring.pop(); }
+                paint.push(Paint { points: ring, yellow });
+            }
+        }
+    }
+    Ok(paint)
+}
+
+fn props(tile: &[u8], out: &mut Details) -> Result<()> {
+    let mut remaining = 1 << 16;
+    for name in [b"tree" as &[u8], b"lamp", b"crossing"] {
+        let Some(layer) = layer(tile, name)? else { continue };
+        if layer.features.len() > remaining { return Err(Error::TooLarge); }
+        remaining -= layer.features.len();
+        for &f in &layer.features {
+            let bad = Error::Malformed("regional point");
+            let (1, tags, geom) = feature(f)? else { return Err(bad) };
+            let mut ints = Reader::packed(geom);
+            let mut next = || ints.next().ok_or(bad.clone())?.map_err(Error::from);
+            if next()? != 9 { return Err(bad); }
+            let at = [next()?, next()?].map(|v| zigzag(v) as f32 * layer.scale);
+            if ints.next().is_some() { return Err(bad); }
+            checked(&[at])?;
+            let mut height = 0.;
+            let mut crossing = Crossing { at, zebra: false, yellow: false, signals: false, island: false };
+            layer.tags(tags, |key, v| match (key, v) {
+                (b"height", Value::Number(h)) if (0.0..=80.0).contains(&h) => height = h as f32,
+                (b"zebra", Value::Bool(b)) => crossing.zebra = b,
+                (b"yellow", Value::Bool(b)) => crossing.yellow = b,
+                (b"island", Value::Bool(b)) => crossing.island = b,
+                (b"signals", Value::Bool(b)) => crossing.signals = b,
+                _ => {}
+            })?;
+            match name {
+                b"tree" => out.trees.push(Tree { at, height, conifer: false }),
+                b"lamp" => out.lamps.push(at),
+                _ => out.crossings.push(crossing),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn streets(tile: &[u8], out: &mut Details) -> Result<()> {
+    let Some(layer) = layer(tile, b"street")? else { return Ok(()) };
+    let mut remaining = 1 << 17;
+    for &f in &layer.features {
+        let (2, tags, geom) = feature(f)? else { return Err(Error::Malformed("regional street")) };
+        let (mut class, mut width) = (None, 0.);
+        let (mut link, mut oneway, mut structure, mut roundabout) = (false, false, false, false);
+        layer.tags(tags, |key, v| match (key, v) {
+            (b"class", Value::Text(raw)) => {
+                link = raw.ends_with(b"_link");
+                class = match raw {
+                    b"road" => Some(Class::Unclassified),
+                    _ => segments::class(raw.strip_suffix(b"_link").unwrap_or(raw)),
+                };
+            }
+            (b"width", Value::Number(w)) if (0.0..=80.0).contains(&w) => width = w as f32,
+            (b"oneway", Value::Bool(b)) => oneway = b,
+            (b"structure", Value::Bool(b)) => structure = b,
+            (b"roundabout", Value::Bool(b)) => roundabout = b,
+            _ => {}
+        })?;
+        let Some(class) = class else { continue };
+        lines(geom, layer.scale, &mut remaining, |line| {
+            checked(&line)?;
+            out.roads.push(Road {
+                line, class, width, oneway, link, structure, roundabout,
+                unpaved: false, covered: false, tunnel: false,
+            });
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn trams(tile: &[u8], out: &mut Details) -> Result<()> {
+    let Some(layer) = layer(tile, b"tram")? else { return Ok(()) };
+    let mut remaining = 32_768;
+    for &f in &layer.features {
+        let (2, tags, geom) = feature(f)? else { return Err(Error::Malformed("regional tram")) };
+        let mut gauge = None;
+        layer.tags(tags, |key, v| match (key, v) {
+            (b"gauge", Value::Number(mm)) if (600.0..=2000.0).contains(&mm) && mm.fract() == 0.0 => {
+                gauge = Some(mm as f32 / 1000.)
+            }
+            _ => {}
+        })?;
+        let Some(gauge) = gauge else { continue };
+        lines(geom, layer.scale, &mut remaining, |line| {
+            checked(&line)?;
+            out.land.track(line, gauge, false, 1.);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn read(tile: &[u8]) -> Result<Details> {
+    if tile.len() > MAX_DECOMPRESSED { return Err(Error::TooLarge); }
+    let bounds = coverage(tile)?;
+    let paint = markings(tile)?;
+    let mut out = Details::default();
+    props(tile, &mut out)?;
+    streets(tile, &mut out)?;
+    trams(tile, &mut out)?;
+    surfaces::decode(tile, &mut out);
+    checked(&out.land.points)?;
+    let buildings = overture::buildings(tile).ok().filter(|b| checked(&b.points).is_ok()).map(Arc::new);
+    out.regional = Some(Region { bounds, paint, buildings });
+    Ok(out)
+}
+
+/// Accept a decompressed tile atomically. A broken tile must not suppress
+/// underlying streets, and a broken building layer can fall back separately.
+pub fn decode(tile: &[u8], out: &mut Details) {
+    if let Ok(details) = read(tile) { *out = details; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protobuf::build::{nested, varint};
+    use crate::scenery::mvt::ground::Surface;
+
+    // Western half of the tile, extent 131072.
+    const RECT: &[u64] = &[9, 0, 0, 26, 131072, 0, 0, 262144, 131071, 0, 15];
+    const AT: &[u64] = &[9, 65536, 131072];
+
+    fn one(name: &[u8], kind: u8, geom: &[u64], attrs: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut body = nested(1, name);
+        let mut tags = Vec::new();
+        for (i, (key, value)) in attrs.iter().enumerate() {
+            body.extend(nested(3, key));
+            body.extend(nested(4, value));
+            tags.extend([i as u8, i as u8]);
+        }
+        let mut feature = nested(2, &tags);
+        feature.extend([24, kind]);
+        feature.extend(nested(4, &geom.iter().copied().flat_map(varint).collect::<Vec<_>>()));
+        body.extend(nested(2, &feature));
+        body.push(40);
+        body.extend(varint(1 << 17));
+        nested(3, &body)
+    }
+
+    #[test]
+    fn streets_and_paint_share_tile_coordinates() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        tile.extend(one(b"yellow", 3, RECT, &[]));
+        tile.extend(one(b"white", 3, RECT, &[]));
+        tile.extend(one(b"walk", 3, RECT, &[]));
+        tile.extend(one(b"building", 3, RECT, &[(b"height", &[40, 12])]));
+        tile.extend(one(b"lamp", 1, AT, &[]));
+        tile.extend(one(b"tree", 1, AT, &[(b"height", &[40, 8])]));
+        tile.extend(one(b"crossing", 1, AT, &[
+            (b"zebra", &[56, 1]), (b"yellow", &[56, 1]), (b"signals", &[56, 0]), (b"island", &[56, 1]),
+        ]));
+        tile.extend(one(b"street", 2, &[9, 0, 0, 10, 65536, 131072], &[
+            (b"class", &nested(1, b"primary_link")), (b"width", &[40, 7]),
+            (b"oneway", &[56, 1]), (b"structure", &[56, 1]), (b"roundabout", &[56, 0]),
+        ]));
+        let out = read(&tile).unwrap();
+        let at = [0.25, 0.5];
+        assert_eq!(out.lamps, [at]);
+        assert_eq!(out.trees, [Tree { at, height: 8., conifer: false }]);
+        assert_eq!(out.crossings, [Crossing { at, zebra: true, yellow: true, island: true, signals: false }]);
+        let road = &out.roads[0];
+        assert_eq!(road.line, [[0., 0.], at]);
+        assert_eq!((road.class, road.width), (Class::Primary, 7.));
+        assert!(road.oneway && road.link && road.structure && !road.roundabout);
+        let region = out.regional.unwrap();
+        assert_eq!(region.bounds, [[0., 0.], [0.5, 1.]]);
+        assert_eq!(region.paint.len(), 2);
+        assert!(!region.paint[0].yellow && region.paint[1].yellow);
+        assert_eq!(region.paint[0].points, [[0., 0.], [0.5, 0.], [0.5, 1.], [0., 1.]]);
+        assert_eq!(region.paint[1].points, out.land.points);
+        assert_eq!(out.land.patches[0].surface, Surface::Sidewalk);
+        assert_eq!(region.buildings.unwrap().footprints[0].height, 12.);
+    }
+
+    #[test]
+    fn measured_empty_area_differs_from_failed_building_layer() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        let mut out = Details::default();
+        decode(&tile, &mut out);
+        assert!(!out.is_empty());
+        assert!(out.regional.unwrap().buildings.unwrap().footprints.is_empty());
+        tile.extend(one(b"building", 3, &[9, 1], &[]));
+        assert!(read(&tile).unwrap().regional.unwrap().buildings.is_none());
+    }
+
+    #[test]
+    fn tram_gauge_uses_millimetres_and_shares_the_land_point_buffer() {
+        for mm in [599, 600, 1000, 1435, 2000, 2001] {
+            let mut tile = one(b"coverage", 3, RECT, &[]);
+            let gauge = [vec![40], varint(mm)].concat();
+            tile.extend(one(b"tram", 2, &[9, 0, 0, 10, 65536, 131072], &[(b"gauge", &gauge)]));
+            tile.extend(one(b"road", 3, RECT, &[]));
+            let land = read(&tile).unwrap().land;
+            if (600..=2000).contains(&mm) {
+                let track = &land.tracks[0];
+                assert_eq!(track.gauge, mm as f32 / 1000.);
+                assert!(!track.ballast);
+                assert_eq!(land.points[track.line.clone()], [[0., 0.], [0.25, 0.5]]);
+                assert_eq!(land.rings[0], 2..6);
+            } else {
+                assert!(land.tracks.is_empty());
+                assert_eq!(land.rings[0], 0..4);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_coverage_and_bad_geometry_cannot_hide_fallback_streets() {
+        let mut out = Details::default();
+        decode(&one(b"road", 3, RECT, &[]), &mut out);
+        decode(&one(b"coverage", 3, &[9, 0, 0, 18, 2, 0, 0, 2, 15], &[]), &mut out);
+        for broken in [
+            one(b"lamp", 1, &[9, 1, 0], &[]),
+            one(b"tree", 1, &[9, 0], &[]),
+            one(b"white", 3, &[9, 0, 0, 26, 2, 0], &[]),
+        ] {
+            let mut tile = one(b"coverage", 3, RECT, &[]);
+            tile.extend(broken);
+            decode(&tile, &mut out);
+        }
+        assert!(out.is_empty());
+        assert!(matches!(read(&vec![0; MAX_DECOMPRESSED + 1]), Err(Error::TooLarge)));
+    }
+}

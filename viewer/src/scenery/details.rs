@@ -85,11 +85,13 @@ pub struct Details {
     pub roads: Vec<Road>,
     /// Land use and water, in metres like everything here. Broad areas first.
     pub land: Areas,
+    /// Precomputed street geometry and coverage for a regional tile.
+    pub regional: Option<super::mvt::region::Region>,
 }
 
 impl Details {
     pub fn is_empty(&self) -> bool {
-        self.trees.is_empty() && self.lamps.is_empty() && self.crossings.is_empty() && self.barriers.is_empty() && self.roads.is_empty() && self.land.patches.is_empty()
+        self.regional.is_none() && self.trees.is_empty() && self.lamps.is_empty() && self.crossings.is_empty() && self.barriers.is_empty() && self.roads.is_empty() && self.land.patches.is_empty()
     }
 }
 

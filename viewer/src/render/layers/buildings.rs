@@ -33,7 +33,7 @@ mod residency;
 mod tile;
 
 use residency::{Residency, Slot};
-use tile::{Data, Tile};
+use tile::{Base, Data, Tile};
 #[cfg(target_arch = "wasm32")]
 use tile::{Detail, PATIENCE_MS};
 
@@ -433,6 +433,8 @@ impl SceneLayer for RealBuildings {
             if !self.tiles.iter().any(|t| t.id == id) {
                 self.tiles.push(Tile {
                     id,
+                    base: Base::Waiting,
+                    regional: None,
                     data: Data::Waiting,
                     #[cfg(target_arch = "wasm32")]
                     detail: if BROWSER_DETAIL { Detail::Awaited(None) } else { Detail::Settled },
@@ -442,19 +444,29 @@ impl SceneLayer for RealBuildings {
                 });
             }
             let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
-            match (&t.data, state) {
-                (Data::Waiting, TileState::Ready(bytes)) if self.decoder.idle() => {
-                    t.data = Data::Decoding;
+            match (t.base, state) {
+                (Base::Waiting, TileState::Ready(bytes)) if self.decoder.idle() => {
+                    t.base = Base::Decoding;
                     self.decoder.submit(id, &bytes, &mut decoded);
                 }
-                (Data::Waiting, TileState::Ready(_)) => self.busy = true,
-                (Data::Waiting, TileState::Missing) => t.data = Data::Empty,
+                (Base::Waiting, TileState::Ready(_)) => self.busy = true,
+                (Base::Waiting, TileState::Missing) => {
+                    t.base = Base::Finished;
+                    if matches!(t.data, Data::Waiting) { t.data = Data::Empty; }
+                }
                 _ => {}
+            }
+            let region = r.scenery.details.whole.iter().find(|(theme, key, _)| *theme == Theme::Region && *key == id);
+            if let Some((_, _, Some(details))) = region {
+                if t.remember(details) && t.base != Base::Decoding {
+                    decoded.push((id, t.take_plan()));
+                    continue;
+                }
             }
             // Full-quality browser scenes upgrade one tile per frame, after
             // base coverage. Range fetches share the normal tile cache limits.
             #[cfg(target_arch = "wasm32")]
-            if f.quality == Quality::Full && matches!(t.data, Data::Planned(_) | Data::Empty) {
+            if f.quality == Quality::Full && t.base == Base::Finished {
                 let patience = if signature.preparing { 900. } else { PATIENCE_MS };
                 if t.detail.welcome(crate::render::now_ms(), patience, sought || !f.playing) {
                     self.busy |= !t.ready(f.quality);
@@ -473,7 +485,8 @@ impl SceneLayer for RealBuildings {
         }
         for (id, plan) in decoded {
             let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
-            t.data = match plan {
+            if t.base == Base::Decoding { t.base = Base::Finished; }
+            t.data = match t.combine(plan) {
                 Some(plan) => {
                     self.residency.forget(id);
                     self.grove.borrow_mut().forget(id);
@@ -485,7 +498,7 @@ impl SceneLayer for RealBuildings {
                 _ => Data::Empty,
             };
         }
-        self.busy |= self.tiles.iter().any(|t| matches!(t.data, Data::Decoding));
+        self.busy |= self.tiles.iter().any(|t| t.base == Base::Decoding);
 
         let mapped = r.display_mode.uses_map();
         let held = if r.scenery.solved() { 0. } else { r.scenery.snap().right };
@@ -531,7 +544,7 @@ impl SceneLayer for RealBuildings {
                 let pending = r.street_map.update(&geo, route, self.tiles.iter().filter_map(|t| match &t.data {
                     Data::Planned(plan) => Some((t.id, Some(&**plan))),
                     Data::Empty => Some((t.id, None)),
-                    Data::Waiting | Data::Decoding => None,
+                    Data::Waiting => None,
                 }), &r.scenery.details, || r.turn.may(Job::Map));
                 if !pending || !r.turn.more(crate::render::now_ms()) {
                     self.busy |= pending;
@@ -563,7 +576,7 @@ impl SceneLayer for RealBuildings {
             let waiting = self.tiles.iter().filter(|t| nearby.contains(&t.id)).any(|t| {
                 #[cfg(target_arch = "wasm32")]
                 if !t.ready(f.quality) { return true; }
-                matches!(t.data, Data::Waiting | Data::Decoding)
+                matches!(t.data, Data::Waiting)
             });
             r.scenery.wait_for_map(waiting || signature.pending || r.street_map.redrawing());
             drop(p);

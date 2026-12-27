@@ -1,5 +1,127 @@
 use super::{residency::FRAME_CHUNKS, tile::{Detail, LOADING_MS}, *};
-use crate::render::layers::buildings_mesh::{Plan, CHUNK_VERTICES};
+use crate::render::layers::buildings_mesh::{Plan, TileFrame, CHUNK_VERTICES};
+use crate::scenery::{details::{Class, Details, Road}, mvt::{ground::{Patch, Surface}, overture::Roof, region::Region, Bridge, Buildings, Footprint}};
+
+fn zurich() -> TileId {
+    TileId::containing(47.3716_f64.to_radians(), 8.5412_f64.to_radians(), ZOOM)
+}
+
+fn blocks(squares: &[(f32, f32)]) -> Buildings {
+    let mut b = Buildings::default();
+    for &(x, height) in squares {
+        let r = b.rings.len();
+        let i = b.points.len();
+        b.points.extend([[x, 0.4], [x + 0.02, 0.4], [x + 0.02, 0.42], [x, 0.42]]);
+        b.rings.push(i..i + 4);
+        b.footprints.push(Footprint {
+            rings: r..r + 1, height, min_height: 0., colour: Some([80, 110, 140]), design: Default::default(),
+        });
+    }
+    b
+}
+
+fn surveyed(blocks: Buildings) -> Details {
+    let mut d = Details {
+        regional: Some(Region {
+            bounds: [[0., 0.], [0.5, 1.]], buildings: Some(blocks.into()), ..Region::default()
+        }),
+        roads: vec![Road {
+            line: vec![[0.1, 0.55], [0.5, 0.55]], width: 6.8, class: Class::Residential, oneway: false,
+            link: false, structure: false, roundabout: false, unpaved: false, covered: false, tunnel: false,
+        }],
+        ..Details::default()
+    };
+    d.land.points.extend([[0.2, 0.5], [0.2, 0.6], [0.3, 0.6], [0.3, 0.5]]);
+    d.land.rings.push(0..4);
+    d.land.patches.push(Patch::new(0..1, Surface::Grass));
+    d
+}
+
+#[test]
+fn region_without_basemap_registers_roads_and_places_land_in_tile_metres() {
+    let id = zurich();
+    let mut b = blocks(&[(0.2, 19.)]);
+    b.footprints[0].design.floors = 5;
+    b.footprints[0].design.roof = Roof::Hip;
+    let plan = Plan::regional(id, None, &surveyed(b)).unwrap();
+    let frame = TileFrame::new(id);
+    assert_eq!(plan.roads.len(), 1);
+    assert_eq!(plan.roads[0].line[0], frame.local(0.1, 0.55));
+    assert_eq!(plan.roads[0].width, 6.8);
+    assert_eq!(plan.streets.len(), 1);
+    assert_eq!(plan.streets[0].ends[1].to_array(), frame.local(0.5, 0.55));
+    assert_eq!(plan.land.points[2], frame.local(0.3, 0.6));
+    assert!(plan.inside(0, frame.local(0.21, 0.41)));
+    let part = &plan.parts[0];
+    assert_eq!((part.height, part.design.floors, part.design.roof), (19., 5, Roof::Hip));
+    assert_eq!(part.colour, Some([80, 110, 140]));
+}
+
+#[test]
+fn regional_trams_fill_missing_tracks_once_and_preserve_base_rails() {
+    let id = zurich();
+    let frame = TileFrame::new(id);
+    let mut region = surveyed(Buildings::default());
+    region.land.track(vec![[0.15, 0.55], [0.35, 0.55]], 1., false, 1.);
+    for with_track in [false, true] {
+        let mut base = Plan::new(id, &Buildings::default());
+        base.land.points.extend([[0., 0.], [0., 8.], [8., 0.]]);
+        base.land.rings.push(0..3);
+        base.land.patches.push(Patch::new(0..1, Surface::Water));
+        if with_track { base.land.track(vec![[10., 20.], [12., 20.]], 1.435, false, 1.); }
+        for _ in 0..2 {
+            base = Plan::regional(id, Some(base), &region).unwrap();
+            assert_eq!(base.land.patches[0].surface, Surface::Water);
+            assert_eq!(base.land.tracks.len(), 1);
+            let track = &base.land.tracks[0];
+            assert_eq!(track.gauge, if with_track { 1.435 } else { 1. });
+            assert_eq!(base.land.points[track.line.start], if with_track { [10., 20.] } else { frame.local(0.15, 0.55) });
+        }
+    }
+}
+
+#[test]
+fn partial_survey_replaces_crossing_footprints_once_and_preserves_the_base_context() {
+    let id = zurich();
+    let frame = TileFrame::new(id);
+    let mut base = Plan::new(id, &blocks(&[(0.19, 7.), (0.495, 8.), (0.74, 9.)]));
+    base.bridges = super::super::bridges::Way::tile(&frame, vec![Bridge {
+        line: vec![[0.1, 0.75], [0.9, 0.75]], half_width: 4., layer: 1,
+        railway: false, path: false, oneway: false,
+    }]);
+    let mut road = surveyed(Buildings::default()).roads.remove(0);
+    road.line = vec![[-24., -20.], [44., -20.]];
+    base.streets.push(street::Line {
+        ends: [road.line[0].into(), road.line[1].into()], oneway: true, raised: false, residential: false,
+    });
+    base.roads.push(road.clone());
+    base.shops.push([400., 30.]);
+    let region = surveyed(blocks(&[(0.20, 17.), (0.494, 22.)]));
+    for _ in 0..2 {
+        base = Plan::regional(id, Some(base), &region).unwrap();
+        assert_eq!(base.parts.iter().map(|p| p.height).collect::<Vec<_>>(), [17., 22., 9.]);
+        assert_eq!(base.chunks.iter().flatten().count(), 3);
+        assert_eq!(base.bridges.len(), 1);
+        assert_eq!(base.roads, std::slice::from_ref(&road));
+        assert!(base.streets.len() == 1 && base.streets[0].oneway);
+        assert_eq!(base.shops, [[400., 30.]]);
+        assert!(base.inside(2, frame.local(0.75, 0.41)));
+        assert_eq!(base.clearance(frame.local(0.75, 0.41), 10.), 0.);
+    }
+}
+
+#[test]
+fn measured_empty_area_and_failed_decode_are_distinct() {
+    let id = zurich();
+    let base = Plan::new(id, &blocks(&[(0.2, 4.), (0.8, 6.)]));
+    let mut failed = surveyed(Buildings::default());
+    failed.regional.as_mut().unwrap().buildings = None;
+    let base = Plan::regional(id, Some(base), &failed).unwrap();
+    assert_eq!(base.parts.len(), 2);
+    let plan = Plan::regional(id, Some(base), &surveyed(Buildings::default())).unwrap();
+    assert_eq!(plan.parts.len(), 1);
+    assert_eq!(plan.parts[0].height, 6.);
+}
 
 fn slot(chunk: usize, distance: f64) -> Slot {
     Slot { tile: TileId { z: 14, x: 1, y: 1 }, chunk, distance, fine: false }

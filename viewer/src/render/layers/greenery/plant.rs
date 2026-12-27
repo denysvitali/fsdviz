@@ -5,7 +5,7 @@ use super::crowns::Canopy;
 use super::needles::{self, grows, stand};
 use crate::analysis::geometry::foot;
 use crate::analysis::route::local_position;
-use crate::render::layers::buildings_mesh::Plan;
+use crate::render::layers::buildings_mesh::{winds, Plan};
 use crate::scenery::details::{Class, Details, Fence};
 use crate::scenery::mvt::ground::{Areas, Patch, Surface};
 use crate::scenery::TileId;
@@ -402,6 +402,16 @@ pub fn street_tree([east, north]: [f64; 2], apart: f64) -> Plant {
 pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piece>) {
     let ground = Ground::new(chunk);
     let roads = roads(site, &ground);
+    let survey = site.details.iter().filter(|(tile, _)| *tile == site.plan.tile)
+        .find_map(|(_, d)| Some((d.regional.as_ref()?.bounds.map(Vec2::from), &d.land)));
+    let covered = |at: Vec2| survey.is_some_and(|([lo, hi], _)| at.cmpge(lo).all() && at.cmple(hi).all());
+    // At a junction a trunk can clear both centrelines and still stand
+    // on asphalt. Test the measured pavement, including holes for islands.
+    let paved = |at: Vec2| survey.is_some_and(|(_, land)| {
+        land.patches.iter().filter(|p| p.surface == Surface::Carriageway).any(|p| {
+            land.rings[p.rings.clone()].iter().fold(false, |inside, ring| inside ^ winds(&land.points[ring.clone()], at.to_array()))
+        })
+    });
     // Cypresses line gardens south of the Alps.
     let south = chunk.center().0 < 46.55_f64.to_radians();
     let walls = |p: Vec2, reach: f32| site.plan.clearance(p.to_array(), reach);
@@ -426,6 +436,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             if plants.len() == PLANTS || !ground.near(p, p, 3.) { continue; }
             let at = place(tree.at);
             if !ground.holds(at) || walls(at, 0.7) < 0.7 || roads.iter().any(|r| r.sidewalk > 1. && r.beyond(at) < 0.4) { continue; }
+            if covered(at) && (details.regional.is_none() || paved(at)) { continue; }
             let r = random((tree.at[0] * 10.) as i32 as u32, (tree.at[1] * 10.) as i32 as u32);
             let species = if tree.conifer {
                 if south && r[0] < 0.5 { Species::Cypress } else { Species::Conifer }
@@ -445,6 +456,12 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         }
     }
     let mapped = plants.len();
+    // The survey already includes both street trees and woodland. Avoid
+    // running canopy detection or filling its gaps with imaginary gardens.
+    if covered(ground.corner) && covered(ground.at([1.; 2])) {
+        let pieces = pieces(site, &ground, &roads, &mut plants);
+        return (plants, pieces);
+    }
 
     let mut land = [[Cover::Unknown; CELLS]; CELLS];
     let region = needles::share(chunk.center());
@@ -483,6 +500,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
         if plants.len() == PLANTS { break; }
         let [i, j] = cell(crown.at);
         let Some(at) = beside(&roads, ground.at(crown.at)) else { continue };
+        if covered(at) { continue; }
         let house = walls(at, 32.);
         let radius = crown.radius.min(house * 0.95);
         if radius < 0.8 || under_deck(&roads, at, crown.height, radius) || plants[..mapped].iter().any(|p| p.at.distance(at) < 0.6 * (p.radius + radius)) { continue; }
@@ -514,7 +532,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
     if let Some(leaves) = canopy.as_ref().filter(|_| !town) {
         let open = |at: [f32; 2]| {
             let [i, j] = cell(at);
-            matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Bare)
+            covered(ground.at(at)) || matches!(land[j][i], Cover::Garden | Cover::Yard | Cover::Paved | Cover::Bare)
         };
         undergrowth(&ground, &roads, leaves, open, &mut plants);
     }
@@ -544,6 +562,7 @@ pub fn plant(chunk: TileId, site: &Site, photo: &Photo) -> (Vec<Plant>, Vec<Piec
             };
             if r[0] > often { continue; }
             let at = ground.at(if green && !wood { spot(chunk, i, j, photo.quarter[j] >> (2 * i) & 3) } else { jitter(chunk, i, j) });
+            if covered(at) { continue; }
             let house = walls(at, 32.);
             // Open country between villages stays open.
             if !wood && !green && land[j][i] == Cover::Unknown && house >= 32. { continue; }

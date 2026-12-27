@@ -3,13 +3,15 @@ import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
 
 const capture = process.argv.includes("--capture");
-const out = capture ? "viewer/target/capture" : "viewer/pkg";
+const dashboard = process.argv.includes("--dashboard");
+const out = capture ? "viewer/target/capture" : dashboard ? "viewer/target/dashboard" : "viewer/pkg";
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: "inherit" });
 // No rlib: its metadata alone takes ~300 MB (viewer/Cargo.toml).
 const build = execFileSync("cargo", [
   "rustc", "--lib", "--crate-type", "cdylib", "--locked", "--release", "--target", "wasm32-unknown-unknown",
   "--manifest-path", "viewer/Cargo.toml", "--message-format=json-render-diagnostics",
   ...(capture ? ["--features", "capture", "--", "-Ccodegen-units=8"] : []),
+  ...(dashboard ? ["--features", "dashboard"] : []),
 ], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 16 << 20 });
 const wasm = build.trim().split("\n").map((line) => JSON.parse(line))
   .find((m) => m.reason === "compiler-artifact" && m.target.name === "fsd_viewer")?.filenames.find((f) => f.endsWith(".wasm"));

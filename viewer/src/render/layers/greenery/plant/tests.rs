@@ -141,6 +141,31 @@ fn mapped_trees_and_hedges_stand_where_they_are() {
 }
 
 #[test]
+fn the_survey_owns_only_its_side_of_a_chunk_and_keeps_the_junction_clear() {
+    use crate::scenery::region::Region;
+    let plan = wood();
+    let tree = |x| Tree { at: [x, -20.], height: 12., conifer: false };
+    let survey = Details {
+        trees: vec![tree(5.), tree(15.), tree(25.)],
+        regional: Some(Region { bounds: [[0., -150.], [50., 0.]], ..Default::default() }),
+        land: Areas {
+            points: vec![[10., -30.], [40., -30.], [40., -10.], [10., -10.],
+                         [20., -25.], [30., -25.], [30., -15.], [20., -15.]],
+            rings: vec![0..4, 4..8],
+            patches: vec![Patch::new(0..2, Surface::Carriageway)],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let details = [(TILE, Rc::new(survey)), (TILE, Rc::new(Details { trees: vec![tree(5.), tree(80.)], ..Default::default() }))];
+    let photo = Photo { known: [u16::MAX; CELLS], green: [u16::MAX; CELLS], ..Default::default() };
+    let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &details, canopy: None }, &photo);
+    let surveyed: Vec<_> = plants.iter().filter_map(|p| (p.at.x < 50.).then_some(p.at.x)).collect();
+    assert_eq!(surveyed, [5., 25.], "one trunk beside the road and one on the island");
+    assert!(plants.iter().any(|p| p.at.x == 80.) && plants.iter().any(|p| p.at.x > 50. && !p.placed));
+}
+
+#[test]
 fn known_trees_replace_invented_ones_and_keep_off_the_road() {
     use super::super::crowns::tests::tile;
     let plan = wood();

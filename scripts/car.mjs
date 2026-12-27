@@ -1,8 +1,8 @@
 // car: builds what the car embeds into dist-car/files, and
-// packs it as dist-car/fsdviz-car.tar.gz (docs/car.md). Run
-// `pnpm run wasm` first.
+// packs it as dist-car/fsdviz-car.tar.gz (docs/car.md).
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { build } from "vite";
 
@@ -12,8 +12,13 @@ const out = "dist-car/files", archive = "dist-car/fsdviz-car.tar.gz";
 const CONTRACT = 1;
 // The dashboard and the controller open these files by name.
 const names = { entryFileNames: "viewer.js", chunkFileNames: "[name].js", assetFileNames: "[name][extname]" };
+// Bundle the regional vectors for the dashboard's offline view. Its worker
+// and main thread must both load these bindings. Leave the site's pkg alone.
+execFileSync(process.execPath, ["scripts/wasm.mjs", "--dashboard"], { stdio: "inherit" });
+const bindings = resolve("viewer/target/dashboard");
 await build({
   publicDir: false,
+  resolve: { alias: [{ find: /^\.\.\/viewer\/pkg\//, replacement: bindings + "/" }] },
   build: {
     outDir: out, emptyOutDir: true, modulePreload: false,
     rollupOptions: { input: { viewer: "src/car.ts" }, preserveEntrySignatures: "strict", output: names },
@@ -21,7 +26,7 @@ await build({
   worker: { format: "es", rollupOptions: { output: { entryFileNames: "worker.js" } } },
 });
 writeFileSync(`${out}/contract`, `${CONTRACT}\n`);
-copyFileSync("viewer/pkg/fsd_viewer.d.ts", `${out}/fsd_viewer.d.ts`);
+copyFileSync(`${bindings}/fsd_viewer.d.ts`, `${out}/fsd_viewer.d.ts`);
 writeFileSync(`${out}/viewer.d.ts`, `import type { mount } from "./fsd_viewer";
 export { LiveScene } from "./fsd_viewer";
 /** Loads the viewer once. Resolves to its \`mount\`. */

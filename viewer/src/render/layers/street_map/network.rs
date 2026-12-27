@@ -8,6 +8,7 @@ use crate::analysis::crossings::Zebra;
 use crate::analysis::geometry::length;
 use crate::scenery::details::{Class, Crossing, Road};
 use crate::scenery::mvt::ground::Areas;
+use crate::scenery::region::Region;
 use crate::render::layers::underpass::Decks;
 use glam::Vec2;
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ pub struct Network {
     pub ways: Vec<Way>,
     pub rings: Vec<Ring>,
     pub strokes: Vec<Stroke>,
+    /// Regional paint bounds in tile metres, min then max. Empty on fallback.
+    pub region: [f32; 4],
     pub zebras: Vec<Zebra>,
     /// Traffic islands at crossings.
     pub refuges: Vec<strokes::Refuge>,
@@ -423,6 +426,29 @@ impl Network {
         self.strokes.iter().rev().take_while(|s| s.ink.is_rail())
     }
 
+    /// Replace only the paint. Keep the crossing and island records used by
+    /// the rest of the scene, and the tracks at the end of the draw order.
+    pub fn regional(&mut self, region: &Region, bounds: [Vec2; 2]) {
+        let [lo, hi] = region.bounds.map(Vec2::from);
+        if !lo.cmplt(hi).all() { return; }
+        let Some(mut paint) = strokes::measured(&region.paint) else { return };
+        // Discard strokes wholly in the region on the CPU. A stroke belongs
+        // to the tile of its midpoint, so an end can poke beyond a tile edge.
+        // The shader clips strokes crossing an interior boundary per pixel.
+        let inside = |p: Vec2| {
+            let q = p.clamp(bounds[0], bounds[1]);
+            q.cmpge(lo).all() && q.cmple(hi).all()
+        };
+        for stroke in &self.strokes {
+            if stroke.ink.is_rail() || !stroke.ends.iter().all(|&p| inside(p - stroke.half) && inside(p + stroke.half)) {
+                if paint.len() == strokes::MAX_STROKES { return; }
+                paint.push(*stroke);
+            }
+        }
+        self.strokes = paint;
+        self.region = [lo.x, lo.y, hi.x, hi.y];
+    }
+
     /// `roads`, `crossings` and the tracks of `land` in metres from the
     /// tile's centre. Paint stays within `bounds`: the neighbour draws its own.
     pub fn build(roads: impl Iterator<Item = Road>, crossings: &[Crossing], land: &Areas, decks: &Decks, bounds: [Vec2; 2], style: Style) -> Self {
@@ -439,7 +465,7 @@ impl Network {
         let next: Vec<_> = onwards.iter().map(|n| n.map(|n| n.map(|(w, _)| w))).collect();
         let (strokes, zebras, refuges) = strokes::paint(&strokes::Input { ways: &ways, raw: &raw, nodes: &nodes, rings: &rings, next: &next, crossings, land, decks, bounds, style });
         let junctions = junctions::find(&raw, &nodes, &rings);
-        Network { ways, rings, strokes, zebras, refuges, junctions }
+        Network { ways, rings, strokes, zebras, refuges, junctions, region: [0.; 4] }
     }
 }
 
@@ -460,6 +486,31 @@ pub mod tests {
 
     pub fn build(roads: &[Road], crossings: &[Crossing]) -> Network {
         Network::build(roads.iter().cloned(), crossings, &Areas::default(), &Decks::default(), [Vec2::splat(-800.), Vec2::splat(800.)], STYLE)
+    }
+
+    #[test]
+    fn regional_paint_replaces_lines_but_keeps_tracks_and_crossing_records() {
+        let bounds = [Vec2::splat(-80.), Vec2::splat(80.)];
+        let mut land = Areas::default();
+        land.track(vec![[-60., 10.], [60., 10.]], 1., false, 1.);
+        let crossing = Crossing { at: [0.; 2], signals: false, zebra: true, yellow: true, island: true };
+        let street = road(Class::Primary, false, &[[-70., 0.], [70., 0.]]);
+        let mut n = Network::build(std::iter::once(street), &[crossing], &land, &Decks::default(), bounds, STYLE);
+        let rails: Vec<_> = n.rails().copied().collect();
+        assert!(!rails.is_empty() && rails.len() < n.strokes.len());
+        let mut region = Region { bounds: bounds.map(|p| p.to_array()), ..Default::default() };
+        let long = 1_000_000.;
+        region.paint.push(crate::scenery::region::Paint { points: vec![[0., 0.], [long, 0.], [long, 1.], [0., 1.]], yellow: false });
+        let before = n.strokes.clone();
+        n.regional(&region, bounds);
+        assert_eq!(n.region, [0.; 4]);
+        assert_eq!(n.strokes, before);
+        // Even an unpainted region is evidence against guessing a centreline.
+        region.paint.clear();
+        n.regional(&region, bounds);
+        assert_eq!(n.rails().copied().collect::<Vec<_>>(), rails);
+        assert_eq!(n.strokes.len(), rails.len());
+        assert_eq!((n.zebras.len(), n.refuges.len()), (1, 2));
     }
 
     /// A ring of three ways, drawn with eight coarse vertices.

@@ -164,6 +164,12 @@ pub fn LayersPanel(
                                     <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">"OpenStreetMap contributors (ODbL)"</a>
                                 </small>
                                 <small>
+                                    <a href="https://github.com/denysvitali/fsdviz/blob/main/docs/surfaces.md#regional-data-credits" target="_blank" rel="noreferrer">
+                                        "Regional sources and licences"
+                                    </a>
+                                    " · Amtliche Vermessung © GIS-ZH · Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern · swisstopo · FSO GWR · WSL / FOEN · Ville de Paris (ODbL) · Geoportal Berlin · Regione Lombardia DBGT 2.0 (CC BY 4.0) · Datenquelle: Stadt Wien – data.wien.gv.at (CC BY 4.0) · LGL-BW (2026) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de"
+                                </small>
+                                <small>
                                     "Trees on the map · "
                                     <a href=crate::scenery::CANOPY_SOURCE target="_blank" rel="noreferrer">{crate::scenery::CANOPY_CREDIT}</a>
                                     ", placed one by one from its canopy heights"

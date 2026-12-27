@@ -235,7 +235,9 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
   const materials = new Map<string, T.Material>();
   const colors: Record<string, number> = {
     trim: 0xd2c6b2,
-    steel: 0x59606a,
+    steel: 0xcbd1d5,
+    groove: 0x202329,
+    wire: 0x262727,
     linen: 0xf4e4ca,
     wine: 0x772123,
     asphalt: 0x92959b,
@@ -267,6 +269,11 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     });
     if (wall) {
       frontage(mat, key.slice(5), bays, stucco, windows, ground);
+    } else if (key === "steel") {
+      mat.roughness = 0.28;
+      mat.metalness = 0.48;
+      // A little sky in the polished rail even in the shadow of facades.
+      mat.emissive.set(0x475264);
     } else if (["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow"].includes(key)) {
       shadeGround(mat, key, shade, ground, radius);
       mat.bumpMap = ground;

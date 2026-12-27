@@ -59,7 +59,10 @@ class NetworkTests(unittest.TestCase):
             # Geometrically crossing at x=-10, with no common node.
             ([7, 8], {"highway": "primary", "bridge": "yes"}),
             ([2, 6], {"highway": "service", "access": "private"}),
-            ([1, 2], {"railway": "tram", "gauge": "1435"}),
+            (
+                [1, 2],
+                {"railway": "tram", "gauge": "1435", "electrified": "contact_line"},
+            ),
             ([2, 3], {"railway": "tram"}),
             ([3, 4], {"railway": "tram", "tunnel": "yes"}),
             ([4, 5], {"railway": "tram", "layer": "-1"}),
@@ -76,8 +79,9 @@ class NetworkTests(unittest.TestCase):
                 for i, (refs, tags) in enumerate(ways, 1):
                     writer.add_way(osmium.osm.mutable.Way(id=i, nodes=refs, tags=tags))
             tracks = trams(path, city)
-            self.assertEqual([g for _, g in tracks], [1.435, 1])
-            self.assertAlmostEqual(tracks[0][0].length, 30, delta=0.01)
+            self.assertEqual([t.gauge for t in tracks], [1.435, 1])
+            self.assertEqual([t.contact for t in tracks], [True, False])
+            self.assertAlmostEqual(tracks[0].line.length, 30, delta=0.01)
             edges = read(path, city)
             self.assertEqual(read(path, city), edges)
         self.assertEqual([(e.a, e.b) for e in edges], [(1, 3), (3, 5), (3, 6)])
@@ -246,6 +250,63 @@ class NetworkTests(unittest.TestCase):
             {**tags, "parking:both": "yes", "parking:both:orientation": "parallel"}
         )
         self.assertTrue(all(info["parking"]))
+
+    def test_separate_bays_need_explicit_width_and_slow_residential_road(self):
+        tags = {
+            "highway": "residential",
+            "width": "10",
+            "parking:both": "separate",
+            "maxspeed": "30",
+        }
+        self.assertTrue(properties(tags)[0]["separate_bays"])
+        for change in (
+            {"width": "9"},
+            {"width:carriageway": "10"},
+            {"parking:left": "no"},
+            {"cycleway": "lane"},
+            {"turn:lanes": "left|through"},
+            {"lanes": "3"},
+            {"maxspeed": "50"},
+        ):
+            self.assertFalse(properties(tags | change)[0]["separate_bays"])
+
+        city = cities["zurich"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bays.osm.pbf"
+            points = [
+                (-60, 0),
+                (0, 0),
+                (60, 0),
+                (-40, -3),
+                (-10, -3),
+                (-10, -5),
+                (-40, -5),
+            ]
+            with osmium.SimpleWriter(str(path)) as writer:
+                for i, pt in enumerate(points, 1):
+                    attr = {"highway": "crossing"} if i == 2 else {}
+                    writer.add_node(
+                        osmium.osm.mutable.Node(
+                            id=i, location=city.inverse(*pt), tags=attr
+                        )
+                    )
+                writer.add_way(osmium.osm.mutable.Way(id=1, nodes=[1, 2, 3], tags=tags))
+                writer.add_way(
+                    osmium.osm.mutable.Way(
+                        id=2,
+                        nodes=[4, 5, 6, 7, 4],
+                        tags={
+                            "amenity": "parking",
+                            "parking": "lane",
+                            "orientation": "parallel",
+                        },
+                    )
+                )
+            edges = read(path, city)
+            self.assertEqual(edges[0].parking, (True, False))
+            places = parked(path, city, edges)
+            self.assertGreater(len(places), 2)
+            self.assertTrue(all(abs(x) > 7 and -5 < z < -3 for x, z, _ in places))
 
     def test_directional_signals_displace_crossing_proxies(self):
         edge = SimpleNamespace(

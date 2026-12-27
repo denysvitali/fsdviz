@@ -5,6 +5,7 @@ use super::network::{cell, exits, turn, Cells, Nodes, Ring, Way};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing};
 use crate::scenery::mvt::ground::Areas;
+use crate::scenery::region::Paint;
 use crate::render::layers::underpass::Decks;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -30,11 +31,14 @@ pub struct Stroke {
     pub half: f32,
     /// Of a track, half the distance between its rails.
     pub taper: f32,
-    /// Paint and period, 0 when solid, and where the line starts and stops.
+    /// Paint and period, 0 when solid. For a regional polygon, its two
+    /// half widths instead.
     pub dash: [f32; 2],
+    /// Where the line starts and stops.
     pub span: [f32; 2],
     pub ink: Ink,
-    pub pad: f32,
+    /// Length of a regional strip, otherwise 0.
+    pub sweep: f32,
 }
 
 /// What a stroke is made of.
@@ -60,6 +64,31 @@ impl Ink {
 }
 
 impl Stroke {
+    /// Most measured dashes have four corners. Quantization makes their
+    /// caps slightly oblique. Keep all four corners in a single strip.
+    fn quad([a, b, c, d]: [[f32; 2]; 4], ink: Ink) -> Option<Self> {
+        let mut points = [a, b, c, d].map(Vec2::from);
+        let [a, b, c, d] = points;
+        if a.distance_squared(b) + c.distance_squared(d) < b.distance_squared(c) + d.distance_squared(a) {
+            points.rotate_left(1);
+        }
+        let [a, b, c, d] = points;
+        let ends = [(a + d) * 0.5, (b + c) * 0.5];
+        let axis = ends[1] - ends[0];
+        let long = axis.length();
+        let dir = axis.try_normalize()?;
+        let offsets = [(d - a) * 0.5, (c - b) * 0.5];
+        let dash = offsets.map(Vec2::length);
+        let sides = offsets.map(|v| v.normalize_or_zero() * dir.perp_dot(v).signum());
+        // Split long strips as usual. Also leave concave and sharply
+        // slanted shapes to the sweep, where the filter has more room.
+        if long > PIECE || offsets[0].dot(offsets[1]) <= 0. || sides.iter().any(|&s| dir.perp_dot(s) < 0.97)
+            || dir.dot(b - a) <= 0. || dir.dot(c - d) <= 0. { return None; }
+        let sweep = axis.perp_dot(offsets[0] + offsets[1]).abs() / (dash[0] + dash[1]);
+        Some(Self { ends, sides, along: [0., sweep], half: dash[0].max(dash[1]), taper: 0.,
+            dash, span: [0., sweep], ink, sweep })
+    }
+
     /// From one share of its length to another.
     pub fn part(&self, part: [f32; 2]) -> Self {
         let ends = part.map(|t| self.ends[0].lerp(self.ends[1], t));
@@ -67,6 +96,90 @@ impl Stroke {
         let along = part.map(|t| self.along[0] + (self.along[1] - self.along[0]) * t);
         Self { ends, sides, along, ..*self }
     }
+}
+
+/// Slice each polygon parallel to its longest edge. Each pair of consecutive
+/// stations bounds trapezoids, including the two arms of a concave marking.
+/// This keeps the filter on the outline instead of fading triangle seams.
+#[derive(Default)]
+struct Sweep {
+    stations: Vec<f32>,
+    edges: Vec<[Vec2; 2]>,
+    active: Vec<[Vec2; 2]>,
+    heights: Vec<Vec2>,
+}
+
+impl Sweep {
+    fn polygon(&mut self, paint: &Paint, out: &mut Vec<Stroke>) -> Option<()> {
+        let points = &paint.points;
+        if let Ok(quad) = points.as_slice().try_into() {
+            if let Some(s) = Stroke::quad(quad, Ink::paint(paint.yellow)) {
+                if out.len() == MAX_STROKES { return None; }
+                out.push(s);
+                return Some(());
+            }
+        }
+        let pairs = || points.iter().zip(points.iter().cycle().skip(1)).map(|(&a, &b)| (Vec2::from(a), Vec2::from(b)));
+        let (origin, end) = pairs().max_by(|(a, b), (c, d)| a.distance_squared(*b).total_cmp(&c.distance_squared(*d)))?;
+        let axis = (end - origin).try_normalize()?;
+        let side = axis.perp();
+        let local = |p: Vec2| Vec2::new((p - origin).dot(axis), (p - origin).dot(side));
+        self.edges.clear();
+        self.stations.clear();
+        self.active.clear();
+        for (a, b) in pairs() {
+            let (a, b) = (local(a), local(b));
+            self.stations.push(a.x);
+            if a.x != b.x { self.edges.push(if a.x < b.x { [a, b] } else { [b, a] }); }
+        }
+        self.stations.sort_unstable_by(f32::total_cmp);
+        self.stations.dedup();
+        self.edges.sort_unstable_by(|a, b| a[0].x.total_cmp(&b[0].x));
+        let mut next = self.edges.iter().peekable();
+        let (start, stop) = (self.stations[0], *self.stations.last()?);
+        for interval in self.stations.windows(2) {
+            let (x, y) = (interval[0], interval[1]);
+            self.active.retain(|[_, b]| b.x > x);
+            while let Some(edge) = next.next_if(|e| e[0].x <= x) { self.active.push(*edge); }
+            self.heights.clear();
+            for &[a, b] in &self.active {
+                let at = |s| a.y + (b.y - a.y) * ((s - a.x) / (b.x - a.x));
+                self.heights.push(Vec2::new(at(x), at(y)));
+            }
+            self.heights.sort_unstable_by(|a, b| (a.x + a.y).total_cmp(&(b.x + b.y)));
+            for pair in self.heights.chunks_exact(2) {
+                let half = (pair[1] - pair[0]).abs() * 0.5;
+                let mid = (pair[1] + pair[0]) * 0.5;
+                let a = origin + axis * x + side * mid.x;
+                let b = origin + axis * y + side * mid.y;
+                // Keep slope, culling and underpass cuts local, like run().
+                let pieces = (a.distance(b) / PIECE).ceil() as usize;
+                if pieces > MAX_STROKES - out.len() { return None; }
+                for i in 0..pieces {
+                    let ts = [i, i + 1].map(|k| k as f32 / pieces as f32);
+                    let sweep = (y - x) / pieces as f32;
+                    let s = x + ts[0] * (y - x);
+                    let dash = ts.map(|t| half.x + (half.y - half.x) * t);
+                    let last = if y == stop && i + 1 == pieces { sweep } else { stop - s };
+                    out.push(Stroke {
+                        ends: ts.map(|t| a.lerp(b, t)), sides: [side; 2],
+                        along: [0., sweep], half: dash[0].max(dash[1]), taper: 0.,
+                        dash, span: [start - s, last], ink: Ink::paint(paint.yellow), sweep,
+                    });
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+/// Keep the normal map if a tile would overflow. A partial batch must never
+/// mask the fallback lines on the rest of its streets.
+pub(super) fn measured(paint: &[Paint]) -> Option<Vec<Stroke>> {
+    let mut sweep = Sweep::default();
+    let mut out = Vec::with_capacity(paint.len().min(MAX_STROKES));
+    for p in paint { sweep.polygon(p, &mut out)?; }
+    Some(out)
 }
 
 /// Local habits.
@@ -289,7 +402,7 @@ impl Painter<'_> {
         let long = a.distance(b);
         self.push(Stroke {
             ends: [a, b], sides: [side; 2], along: [0., long], half, taper: f32::from(taper),
-            dash: [0.; 2], span: [0., long], ink: Ink::paint(yellow), pad: 0.,
+            dash: [0.; 2], span: [0., long], ink: Ink::paint(yellow), sweep: 0.,
         });
     }
 
@@ -382,7 +495,7 @@ impl Painter<'_> {
                 dash,
                 span: [0., long],
                 ink: line.ink,
-                pad: 0.,
+                sweep: 0.,
             });
             (s, a) = (e, b);
         }
@@ -534,6 +647,32 @@ mod tests {
 
     fn mid(s: &Stroke) -> Vec2 {
         (s.ends[0] + s.ends[1]) * 0.5
+    }
+
+    #[test]
+    fn regional_paint_keeps_the_outline_in_both_windings() {
+        // Rotated fork with a long unpainted slot between two narrow arms.
+        let rotate = |[x, y]: [f32; 2]| [100. + 0.6 * x - 0.8 * y, -31. + 0.8 * x + 0.6 * y];
+        let mut points = [[0., 0.], [20., 0.], [20., 1.], [4., 1.], [4., 3.], [20., 3.], [20., 4.], [0., 4.]].map(rotate);
+        for _ in 0..2 {
+            let strokes = measured(&[Paint { points: points.to_vec(), yellow: true }]).unwrap();
+            let area: f32 = strokes.iter().map(|s| s.sweep * (s.dash[0] + s.dash[1])).sum();
+            assert!((area - 48.).abs() < 0.001);
+            assert!(strokes.iter().all(|s| s.ink == Ink::YELLOW && s.sweep > 0. && s.ends[0].distance(s.ends[1]) < PIECE + 0.01));
+            let painted = |p| strokes.iter().any(|s| {
+                let p = Vec2::from(rotate(p));
+                let t = (p - s.ends[0]).dot(-s.sides[0].perp()) / s.sweep;
+                let offset = (p - s.ends[0].lerp(s.ends[1], t)).dot(s.sides[0]);
+                (0. ..1.).contains(&t) && offset.abs() < s.dash[0] + t * (s.dash[1] - s.dash[0])
+            });
+            assert!(painted([2., 2.]) && painted([9., 0.5]) && painted([9., 3.5]) && !painted([9., 2.]));
+            points.reverse();
+        }
+        let triangle = Paint { points: vec![[0., 0.], [5., 0.], [2., 1.]], yellow: false };
+        let teeth = measured(&[triangle]).unwrap();
+        assert_eq!(teeth.len(), 2);
+        assert_eq!([teeth[0].dash, teeth[1].dash], [[0., 0.5], [0.5, 0.]]);
+        assert_eq!([teeth[0].span, teeth[1].span], [[0., 5.], [-2., 3.]]);
     }
 
     fn inside(p: Vec2, way: &Way) -> bool {

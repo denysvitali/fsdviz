@@ -20,7 +20,7 @@ pub struct Tile {
     /// What the network was built from.
     sources: Vec<Rc<Details>>,
     /// The tiles around it when we looked for arcs there, with their details.
-    beside: Vec<(TileId, Option<Rc<Details>>)>,
+    beside: Vec<(TileId, Vec<Rc<Details>>)>,
     /// What they hold of the roundabouts on our border.
     arcs: Vec<Road>,
     /// Its roads are those of the plain map, not of street details.
@@ -53,17 +53,61 @@ fn moved(from: TileId, to: TileId) -> Vec2 {
 }
 
 fn details_of(tile: TileId, details: &Nearby) -> Vec<(TileId, Rc<Details>)> {
-    details.tiles.iter().filter(|(id, _)| related(*id, tile)).cloned().collect()
+    details.tiles.iter().filter(|(id, d)| {
+        if d.regional.is_some() { *id == tile } else { related(*id, tile) }
+    }).cloned().collect()
+}
+
+/// Keep the runs of a base road outside the rectangular survey. A long
+/// segment can cross both borders without a single vertex inside.
+fn outside(road: &Road, by: Vec2, [lo, hi]: [Vec2; 2], out: &mut Vec<Road>) {
+    let mut open = false;
+    for w in road.line.windows(2) {
+        let (a, b) = (Vec2::from(w[0]) + by, Vec2::from(w[1]) + by);
+        let (mut enter, mut leave) = (0f32, 1f32);
+        for k in 0..2 {
+            let d = b[k] - a[k];
+            if d == 0. {
+                if a[k] < lo[k] || a[k] > hi[k] { leave = -1.; }
+            } else {
+                let (s, t) = ((lo[k] - a[k]) / d, (hi[k] - a[k]) / d);
+                enter = enter.max(s.min(t));
+                leave = leave.min(s.max(t));
+            }
+        }
+        if enter >= leave { (enter, leave) = (1., 1.); }
+        for [start, end] in [[0., enter], [leave, 1.]] {
+            if start >= end { continue; }
+            if start > 0. || !open {
+                out.push(Road { line: vec![a.lerp(b, start).into()], ..*road });
+            }
+            out.last_mut().expect("open road").line.push(a.lerp(b, end).into());
+        }
+        open = enter == 1. || leave < 1.;
+    }
 }
 
 /// The roads of a tile about the centre of `about`, those `within` reach.
 fn piece(plan: &Plan, near: &[(TileId, Rc<Details>)], about: TileId, within: impl Fn(&Road, Vec2) -> bool) -> Piece {
     // Details can come in coarser tiles with their own centre.
-    let (from, roads) = near.iter().find(|(_, d)| has_streets(d)).map_or((plan.tile, &plan.roads), |(id, d)| (*id, &d.roads));
-    let by = moved(from, about);
-    let roads = roads.iter().filter(|r| r.line.iter().any(|&p| within(r, Vec2::from(p) + by)))
-        .map(|r| Road { line: r.line.iter().map(|&p| (Vec2::from(p) + by).into()).collect(), ..*r }).collect();
+    let (from, base) = near.iter().find(|(_, d)| d.regional.is_none() && has_streets(d)).map_or((plan.tile, &plan.roads), |(id, d)| (*id, &d.roads));
     let (by, (lo, hi)) = (moved(plan.tile, about), tile_bounds(plan.tile));
+    let mut roads = vec![];
+    let mut add = |source: &[Road], shift: Vec2, clip| {
+        for r in source.iter().filter(|r| r.line.iter().any(|&p| within(r, Vec2::from(p) + shift))) {
+            if let Some(bounds) = clip {
+                outside(r, shift, bounds, &mut roads);
+            } else {
+                roads.push(Road { line: r.line.iter().map(|&p| (Vec2::from(p) + shift).into()).collect(), ..*r });
+            }
+        }
+    };
+    let region = near.iter().find_map(|(_, d)| {
+        let region = d.regional.as_ref()?;
+        add(&d.roads, by, None);
+        Some(region.bounds.map(|p| Vec2::from(p) + by))
+    });
+    add(base, moved(from, about), region);
     Piece { roads, bounds: [Vec2::from(lo) + by, Vec2::from(hi) + by] }
 }
 
@@ -91,7 +135,11 @@ fn build(plan: &Plan, near: &[(TileId, Rc<Details>)], roads: impl Iterator<Item 
         d.crossings.iter().map(move |c| Crossing { at: (Vec2::from(c.at) + by).into(), ..*c })
     }).filter(|c| within(c.at.into())).collect();
     let decks = Decks::new(plan.bridges.iter().flat_map(|b| b.pieces()));
-    Network::build(roads, &crossings, &plan.land, &decks, bounds, style(plan.tile))
+    let mut network = Network::build(roads, &crossings, &plan.land, &decks, bounds, style(plan.tile));
+    if let Some(region) = near.iter().find_map(|(_, d)| d.regional.as_ref()) {
+        network.regional(region, bounds);
+    }
+    network
 }
 
 /// Brings `tiles` in line with `plans`, one network at a time. True until
@@ -109,11 +157,13 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
         let next: Vec<_> = plans.iter().copied().filter(|p| {
             p.tile != plan.tile && p.tile.z == plan.tile.z && p.tile.x.abs_diff(plan.tile.x) < 2 && p.tile.y.abs_diff(plan.tile.y) < 2
         }).collect();
-        let streets = |id: TileId| details.tiles.iter().find(|(d, all)| related(*d, id) && has_streets(all)).map(|d| &d.1);
+        let streets = |id: TileId| details.tiles.iter().filter(move |(d, all)| {
+            if all.regional.is_some() { *d == id } else { related(*d, id) && has_streets(all) }
+        }).map(|d| &d.1);
         // Details withdrawn under load still describe the same streets.
         let same = |t: &Tile| near.iter().all(|(_, d)| t.sources.iter().any(|s| Rc::ptr_eq(s, d)));
         let looked = |t: &Tile| next.iter().all(|p| {
-            t.beside.iter().any(|(id, seen)| *id == p.tile && streets(*id).is_none_or(|d| seen.as_ref().is_some_and(|s| Rc::ptr_eq(s, d))))
+            t.beside.iter().any(|(id, seen)| *id == p.tile && streets(*id).all(|d| seen.iter().any(|s| Rc::ptr_eq(s, d))))
         });
         tiles.push(match kept {
             // Another new one is up to the next call.
@@ -122,7 +172,7 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
             kept => {
                 changed = true;
                 let [own, arcs] = roads(plan, &near, &next, details);
-                let beside = next.iter().map(|p| (p.tile, streets(p.tile).cloned())).collect();
+                let beside = next.iter().map(|p| (p.tile, streets(p.tile).cloned().collect())).collect();
                 match kept {
                     // Most borders cut no roundabout.
                     Some(t) if same(&t) && t.arcs == arcs => Tile { beside, ..t },
@@ -141,6 +191,39 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
 mod tests {
     use super::*;
     use crate::render::layers::street_map::network::tests::road;
+
+    #[test]
+    fn a_partial_region_keeps_both_ends_of_the_base_road() {
+        let id = TileId { z: 14, x: 8549, y: 5810 };
+        let mut plan = Plan::new(id, &Default::default());
+        let line = [[-90., 0.], [-80., 0.], [80., 0.], [90., 0.]];
+        plan.roads = vec![road(Class::Residential, false, &line)];
+        let base = Details { roads: vec![road(Class::Primary, false, &line)], ..Default::default() };
+        let region = crate::scenery::region::Region {
+            bounds: [[-40., -40.], [40., 40.]],
+            paint: vec![crate::scenery::region::Paint { points: vec![[2., -1.], [4., -1.], [4., 1.], [2., 1.]], yellow: true }],
+            ..Default::default()
+        };
+        let street = road(Class::Secondary, false, &[[-40., 0.], [40., 0.]]);
+        let area = Details { regional: Some(region), roads: vec![street.clone()], ..Default::default() };
+        let mut details = Nearby { tiles: vec![(id, Rc::new(base)), (id, Rc::new(area))], ..Default::default() };
+        for class in [Class::Primary, Class::Residential] {
+            let cut = piece(&plan, &details.tiles, id, |_, _| true);
+            assert_eq!(cut.roads, [
+                street.clone(),
+                road(class, false, &[[-90., 0.], [-80., 0.], [-40., 0.]]),
+                road(class, false, &[[40., 0.], [80., 0.], [90., 0.]]),
+            ]);
+            let mut tiles = vec![];
+            assert!(refresh(&mut tiles, std::iter::once(&plan), &details));
+            let n = &tiles[0].network;
+            assert_eq!(n.region, [-40., -40., 40., 40.]);
+            assert_eq!(n.strokes.iter().filter(|s| s.sweep > 0.).count(), 1);
+            assert!(n.strokes.iter().filter(|s| s.sweep == 0.).all(|s| s.ends.iter().any(|p| p.x.abs() >= 39.)));
+            assert!(!refresh(&mut tiles, std::iter::once(&plan), &details));
+            details.tiles.remove(0);
+        }
+    }
 
     #[test]
     fn local_crossings_follow_the_coarse_road() {

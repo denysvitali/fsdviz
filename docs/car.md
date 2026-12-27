@@ -14,7 +14,10 @@ git tag v1.2.0 && git push origin v1.2.0
 
 [`car.yml`](../.github/workflows/car.yml) tests, builds and publishes `fsdviz-car.tar.gz` with its SHA-256. Within the hour the controller's CI signs the latest release and offers it to cars, whose owner installs it from the dashboard. So a tag ships: test it first, and never replace a published file.
 
-Locally: `mise exec -- pnpm run wasm && mise exec -- pnpm run build:car` writes `dist-car/`.
+Run `mise exec -- pnpm run build:car` locally to generate `dist-car/`.
+The dashboard and native renderer include compressed regional vectors from
+`public/streets/index.json`. They decode only nearby tiles. The public browser
+streams the same files. The controller needs no extra messages or file routes.
 
 ## Contents
 

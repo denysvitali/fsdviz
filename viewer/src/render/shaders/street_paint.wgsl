@@ -9,6 +9,7 @@ struct Streets {
     lanes: vec4f, // scene to the seen lanes, or zero
     memory: vec4f, // of `remembered`
     scanned: vec4f,
+    region: vec4f, // where regional polygons replace generated markings
 }
 
 @group(1) @binding(8) var<uniform> streets: Streets;
@@ -25,7 +26,7 @@ struct Stroke {
     @location(0) world: vec3f,
     @location(1) at: vec2f, // across, along
     @location(2) @interpolate(flat) shape: vec4f, // half width, taper, start, end
-    @location(3) @interpolate(flat) dash: vec3f, // paint, period, ink
+    @location(3) @interpolate(flat) dash: vec4f, // paint, period, ink, sweep length
     @location(4) tile: vec2f, // ground metres
 }
 
@@ -48,7 +49,7 @@ fn vs_street(
     @location(1) sides: vec4f,
     @location(2) line: vec4f, // along at both ends, half width, taper or half between rails
     @location(3) dash: vec4f, // paint, period, start, end
-    @location(4) ink: vec2f,
+    @location(4) ink: vec2f, // ink, positive sweep length for regional polygons
 ) -> Stroke {
     let far = k >= 2u;
     let sign = select(-1.0, 1.0, (k & 1u) == 1u);
@@ -59,10 +60,14 @@ fn vs_street(
     // Room for the filter outside the stroke, along it only at its ends.
     let depth = project(vec3f(here.x, PAINT_Y, here.y)).w;
     let pad = clamp(depth * streets.look.w * 2.0, 0.01, 1.2);
-    let tangent = normalize(ends.zw - ends.xy);
-    let last = select(along <= dash.z + 0.001, along >= dash.w - 0.001, far);
+    // A trapezoid's midpoints may not be perpendicular to its ends.
+    let side = select(sides.xy, sides.zw, far);
+    let tangent = select(normalize(ends.zw - ends.xy), vec2f(side.y, -side.x), ink.y > 0.0);
+    let width = select(line.z, select(dash.x, dash.y, far), ink.y > 0.0);
+    let epsilon = select(0.001, 0.0, ink.y > 0.0);
+    let last = select(along <= dash.z + epsilon, along >= dash.w - epsilon, far);
     let extend = select(0.0, select(-pad, pad, far), last);
-    p += tangent * extend + select(sides.xy, sides.zw, far) * sign * (line.z + pad);
+    p += tangent * extend + side * sign * (width + pad);
     along += extend;
     let ground = streets.axes.xy * p.x + streets.axes.zw * p.y + origin;
     let lift = lift_at(ground);
@@ -76,9 +81,9 @@ fn vs_street(
         out.clip = vec4f(0.0, 0.0, -1.0, 1.0);
     }
     out.world = world;
-    out.at = vec2f(sign * (line.z + pad), along);
+    out.at = vec2f(sign * (width + pad), along);
     out.shape = vec4f(line.z, line.w, dash.z, dash.w);
-    out.dash = vec3f(dash.xy, ink.x);
+    out.dash = vec4f(dash.xy, ink);
     out.tile = p;
     return out;
 }
@@ -171,10 +176,18 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
         let lit = env_lit(track.colour, up, in.world) + sky;
         return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * cover, cover);
     }
+    let regional = in.dash.w > 0.0;
+    if (!regional && all(in.tile >= streets.region.xy) && all(in.tile < streets.region.zw)) {
+        discard;
+    }
     let length_ = in.shape.w - in.shape.z;
-    let half = in.shape.x * (1.0 - in.shape.y * clamp((in.at.y - in.shape.z) / max(length_, 0.01), 0.0, 1.0));
+    var half = in.shape.x * (1.0 - in.shape.y * clamp((in.at.y - in.shape.z) / max(length_, 0.01), 0.0, 1.0));
+    if (regional) {
+        // A measured trapezoid has widths in place of a dash pattern.
+        half = mix(in.dash.x, in.dash.y, clamp(in.at.y / in.dash.w, 0.0, 1.0));
+    }
     var cover = share(in.at.x, foot.x, -half, half);
-    if (in.dash.y > 0.0) {
+    if (!regional && in.dash.y > 0.0) {
         let lo = clamp(in.at.y - 0.5 * foot.y, in.shape.z, in.shape.w);
         let hi = clamp(in.at.y + 0.5 * foot.y, in.shape.z, in.shape.w);
         cover *= (painted(hi, in.dash.x, in.dash.y) - painted(lo, in.dash.x, in.dash.y)) / foot.y;

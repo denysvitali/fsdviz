@@ -175,7 +175,11 @@ impl Grove {
             let known = matches!(leaves, Leaves::Known(..));
             if old.is_some_and(|i| !self.chunks[i].stale && self.chunks[i].known == known) { continue; }
             let Some(plan) = plan(id.ancestor(14)) else { continue };
-            if old.is_none() && matches!(leaves, Leaves::Awaited) {
+            // A regional tile carries its own street trees, including
+            // heights. The car can plant them without a photo or a web
+            // canopy tile. At a survey edge those still fill in later.
+            let surveyed = details.tiles.iter().any(|(tile, d)| *tile == plan.tile && d.regional.is_some());
+            if old.is_none() && !surveyed && matches!(leaves, Leaves::Awaited) {
                 waiting = true;
                 continue;
             }
@@ -183,7 +187,7 @@ impl Grove {
             let photo = old.map(|i| self.chunks[i].photo).unwrap_or_default();
             // A photo can arrive after planting. Leave room for its mask
             // without walking the entire map or generating unseen woodland.
-            let (mut plants, mut pieces) = if photo_only && photo.green == [0; CELLS] {
+            let (mut plants, mut pieces) = if photo_only && !surveyed && photo.green == [0; CELLS] {
                 (vec![], vec![])
             } else {
                 if planted == budget { return true; }
@@ -491,6 +495,32 @@ mod tests {
         let c = grove.chunks.iter().find(|c| c.id == CHUNK).unwrap();
         assert!(grove.news && c.stale && c.photo.known == [u16::MAX; CELLS]);
         assert!(c.photo.green[2] & 0xff == 0 && c.photo.green[2] >> 8 != 0 && c.photo.green[12] == 0);
+    }
+
+    #[test]
+    fn a_regional_avenue_needs_neither_a_photo_nor_a_canopy_download() {
+        use crate::scenery::{details::Tree, nearby::Theme, region::Region, TileState};
+        let plan = wood();
+        let mut grove = Grove::default();
+        let cut = Rc::new(Details {
+            regional: Some(Region { bounds: [[-500.; 2], [500.; 2]], ..Default::default() }),
+            trees: vec![Tree { at: [10., -40.], height: 9., conifer: false }, Tree { at: [10., -50.], height: 9., conifer: false }],
+            ..Default::default()
+        });
+        let mut details = Nearby {
+            whole: vec![(Theme::Region, TILE, Some(cut.clone()))], tiles: vec![(TILE, cut)], loaded: 1, ..Default::default()
+        };
+        for photo_only in [true, false] {
+            if !photo_only { details.canopy.update(CHUNK.center(), &[], 0., |_| TileState::Pending); }
+            let mut frames = 0;
+            while grove.tend(CHUNK.center(), |t| (t == TILE).then_some(&plan), &details, photo_only, 0.) {
+                frames += 1;
+                assert!(frames < CHUNKS);
+            }
+            let plants: Vec<_> = grove.chunks.iter().flat_map(|c| &c.plants).collect();
+            assert_eq!(plants.len(), 1, "the road must stay clear");
+            assert_eq!((plants[0].at, plants[0].height), (Vec2::new(10., -40.), 9.));
+        }
     }
 
     #[test]

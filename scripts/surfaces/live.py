@@ -136,6 +136,8 @@ class Live:
                 )
 
             add("coverage", zone)
+            for track, line in roads.traction.clipped(zone):
+                add("tram", line, {"gauge": round(track.gauge * 1000)})
             for k in sorted(points.query(zone)):
                 p = self.points[k]
                 name, tags = self.info[k]

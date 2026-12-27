@@ -151,6 +151,7 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
           loaded.set(key, tile);
           scene.add(tile.group);
           if (cells.some((c) => c.key === key && c.distance < 155)) shadowsDirty = true;
+          if (key === cells[0]?.key) redraw();
         })
         .catch((error) => {
           if (controller.signal.aborted) return;

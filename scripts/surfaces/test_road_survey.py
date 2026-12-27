@@ -149,6 +149,38 @@ class RoadSurveyTests(unittest.TestCase):
         taper.fit(edge)
         self.assertEqual(edge.width, 6.2)
 
+    def test_lateral_bay_needs_consistent_kerb_and_tree_row(self):
+        surface = [geo.box(0, -6.2, 100, 3)]
+        walks = [geo.box(0, -9, 100, -6.2)]
+        rows = geo.STRtree([geo.LineString([(0, -4.4), (100, -4.4)])])
+
+        def candidate():
+            edge = road(highway="tertiary", lanes="2", maxspeed="50")
+            edge.chokers = edge.islands = edge.signals = edge.tables = []
+            edge.bay = None
+            return edge
+
+        survey = Survey(surface, [], [], walks)
+        edge = candidate()
+        survey.fit(edge, rows)
+        self.assertEqual(edge.width, 6)
+        self.assertTrue(surface[0].covers(edge.bay))
+        self.assertTrue(edge.bay.contains(geo.Point(50, -4)))
+        self.assertFalse(edge.bay.intersects(geo.box(30, -2.99, 50, 2.99)))
+        points = geo.points([[50, -4.4], [50, 1]])
+        survey.align_row(points, edge.bay)
+        self.assertTrue(walks[0].contains(points[0]))
+        self.assertGreater(points[0].distance(edge.bay), 1.1)
+        self.assertEqual(points[1], geo.Point(50, 1))
+        for test, mapped in [
+            (survey, None),
+            (Survey(surface, [], []), rows),
+            (Survey(surface, [], [], walks, parking=[edge.bay]), rows),
+        ]:
+            edge = candidate()
+            test.fit(edge, mapped)
+            self.assertIsNone(edge.bay)
+
     def test_extra_bus_lane_is_directional_and_needs_a_survey(self):
         tags = {"cycleway:right": "share_busway", "lanes": "2"}
         pavement = [geo.box(0, -4.5, 100, 4.5)]

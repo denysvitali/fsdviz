@@ -23,12 +23,13 @@ pub enum Theme {
     Roads,
     Base,
     Surfaces,
+    Region,
 }
 
 impl Theme {
     fn zoom(self) -> u8 {
         match self {
-            Theme::Roads | Theme::Surfaces => 14,
+            Theme::Roads | Theme::Surfaces | Theme::Region => 14,
             Theme::Base => 13,
         }
     }
@@ -38,7 +39,7 @@ impl Theme {
     pub const fn beside(self) -> f64 {
         match self {
             Theme::Roads => 300.,
-            Theme::Base | Theme::Surfaces => 65.,
+            Theme::Base | Theme::Surfaces | Theme::Region => 65.,
         }
     }
 }
@@ -63,6 +64,15 @@ impl Decoder {
         let step = self.step;
         self.step += 1;
         match theme {
+            Theme::Region => {
+                if step == 0 {
+                    let Some(raw) = super::regional::inflate(&self.bytes) else { return true };
+                    self.bytes = raw.into();
+                } else {
+                    super::region::decode(&self.bytes, &mut self.out);
+                    return true;
+                }
+            }
             Theme::Roads if self.last => {
                 segments::finish(std::mem::take(&mut self.roads), id.width_m() as f32, &mut self.out);
                 return true;
@@ -97,6 +107,9 @@ struct Slot {
 
 #[derive(Default)]
 pub struct Loader {
+    scope: Scope,
+    #[cfg(feature = "native")]
+    worker: super::regional::worker::Worker,
     slots: Vec<Slot>,
     anchor: Option<(f64, f64)>,
     /// Kept for the drive: a few dozen roads per tile.
@@ -110,17 +123,33 @@ pub struct Loader {
     settled: Vec<(f64, f64)>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    General,
+    WithRegions,
+    RegionsOnly,
+}
+
 /// Nearest first, then along the `road`.
-fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64) -> Vec<(Theme, TileId)> {
+fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64, scope: Scope) -> Vec<(Theme, TileId)> {
     // Its radius bounds their number: tiles are smaller to the far north.
     let near = |(lat, lon), radius, t: Theme| around(lat, lon, radius, t.zoom(), 16).into_iter().enumerate().map(move |(i, id)| (i, t, id));
-    let mut all: Vec<_> = [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near((lat, lon), REACH + DRIFT + more, t)).collect();
+    let themes: &[Theme] = match scope {
+        Scope::General => &[Theme::Roads, Theme::Base],
+        Scope::WithRegions => &[Theme::Region, Theme::Roads, Theme::Base],
+        Scope::RegionsOnly => &[Theme::Region],
+    };
+    let known = |(_, t, id): &(usize, Theme, TileId)| *t != Theme::Region || super::regional::path(*id).is_some();
+    let mut all: Vec<_> = themes.iter().flat_map(|&t| near((lat, lon), REACH + DRIFT + more, t)).filter(known).collect();
     // Only used for ground cover around the car. No need to prefetch
     // along the future route or query the server for missing regions.
-    all.extend(near((lat, lon), REACH + DRIFT + more, Theme::Surfaces).filter(|(_, _, id)| surfaces::pack(*id).is_some()));
+    if scope != Scope::RegionsOnly {
+        all.extend(near((lat, lon), REACH + DRIFT + more, Theme::Surfaces).filter(|(_, _, id)| surfaces::pack(*id).is_some()));
+    }
     all.sort_by_key(|t| t.0);
     for &at in road {
-        for (i, t, id) in [Theme::Roads, Theme::Base].into_iter().flat_map(|t| near(at, t.beside() + more, t)) {
+        for (i, t, id) in themes.iter().flat_map(|&t| near(at, t.beside() + more, t)).filter(known) {
             if !all.iter().any(|a| (a.1, a.2) == (t, id)) { all.push((i, t, id)); }
         }
     }
@@ -128,14 +157,23 @@ fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64) -> Vec<(Theme,
 }
 
 impl Loader {
+    /// A car and an offline capture need no supplementary web requests.
+    pub fn regions(&mut self, local_only: bool) {
+        let scope = if local_only { Scope::RegionsOnly } else { Scope::WithRegions };
+        if self.scope != scope {
+            self.scope = scope;
+            self.settled.clear();
+        }
+    }
+
     /// One frame's work around (lat, lon) and the places the `road` goes
     /// through. True while more is waiting.
     pub fn update(&mut self, (lat, lon): (f64, f64), road: &[(f64, f64)], out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
         // Until the car has moved on, the same tiles are wanted.
         let here = |at: (f64, f64)| { let (e, n) = local_position(at, (lat, lon)); e.hypot(n) < STEP };
-        if !out.tiles.is_empty() && self.settled.split_first().is_some_and(|(at, along)| along == road && here(*at)) { return false; }
-        let want = wanted((lat, lon), road, 0.);
-        let keep = wanted((lat, lon), road, KEEP);
+        if (!out.tiles.is_empty() || self.slots.is_empty()) && self.settled.split_first().is_some_and(|(at, along)| along == road && here(*at)) { return false; }
+        let want = wanted((lat, lon), road, 0., self.scope);
+        let keep = wanted((lat, lon), road, KEEP, self.scope);
         let mut changed = false;
         self.slots.retain(|s| {
             let kept = keep.contains(&(s.theme, s.id));
@@ -154,13 +192,24 @@ impl Loader {
         for s in self.slots.iter_mut().take(want.len()) {
             if pending >= PENDING { break; }
             if !matches!(s.data, Data::Waiting) { continue; }
+            #[cfg(feature = "native")]
+            if s.theme == Theme::Region {
+                if !busy {
+                    busy = true;
+                    if let std::task::Poll::Ready(tile) = self.worker.poll(s.id) {
+                        s.data = tile.map_or(Data::Empty, |d| Data::Ready(Rc::new(d), None));
+                        changed = true;
+                    }
+                }
+                continue;
+            }
             match ask(s.theme, s.id) {
                 TileState::Ready(bytes) => {
                     s.data = Data::Decoding(Box::new(Decoder::new(bytes)));
                 }
                 TileState::Missing => (s.data, changed) = (Data::Empty, true),
                 TileState::Pending => pending += 1,
-                TileState::Failed if s.theme == Theme::Surfaces => s.data = Data::Empty,
+                TileState::Failed if matches!(s.theme, Theme::Surfaces | Theme::Region) => (s.data, changed) = (Data::Empty, true),
                 TileState::Failed => {}
             }
         }
@@ -178,10 +227,31 @@ impl Loader {
             east.hypot(north) > DRIFT
         });
         if moved { self.anchor = Some((lat, lon)); }
+        let coverage: Vec<_> = self.slots.iter().filter_map(|s| match &s.data {
+            Data::Ready(all, _) => Some((s.id, all.regional.as_ref()?.bounds)),
+            _ => None,
+        }).collect();
+        let coverage_changed = coverage.iter().copied().ne(out.whole.iter().filter_map(|(_, id, d)| Some((*id, d.as_ref()?.regional.as_ref()?.bounds))));
         for s in &mut self.slots {
             if let Data::Ready(all, near) = &mut s.data {
-                if moved || near.is_none() {
-                    *near = Some(Rc::new(cut(all, s.id, (lat, lon))));
+                if moved || near.is_none() || (coverage_changed && s.theme == Theme::Base) {
+                    let mut local = cut(all, s.id, (lat, lon));
+                    if s.theme == Theme::Base && !coverage.is_empty() {
+                        // The z13 point layer and surveyed z14 tiles often
+                        // describe the same tree or lamppost.
+                        let outside = |p: [f32; 2]| {
+                            let (lat, lon) = crate::analysis::route::geographic(s.id.center(), p[0].into(), p[1].into());
+                            let (x, y) = super::tile::mercator(lat, lon, 14);
+                            !coverage.iter().any(|(id, [lo, hi])| {
+                                let (u, v) = ((x - f64::from(id.x)) as f32, (y - f64::from(id.y)) as f32);
+                                (lo[0]..=hi[0]).contains(&u) && (lo[1]..=hi[1]).contains(&v)
+                            })
+                        };
+                        local.trees.retain(|t| outside(t.at));
+                        local.lamps.retain(|&p| outside(p));
+                        local.crossings.retain(|c| outside(c.at));
+                    }
+                    *near = Some(Rc::new(local));
                     changed = true;
                 }
             }
@@ -285,12 +355,33 @@ impl Window {
 
 fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
     let w = Window::new(id, car);
+    // The regional decoder bounds all coordinates to a single z14 tile.
+    // Project thousands of paint vertices with a second-order expansion
+    // of inverse Mercator at its centre (under 0.1 mm error).
+    let width = id.width_m();
+    let bend = std::f64::consts::PI * id.center().0.sin() / f64::from(1 << id.z);
     let place = |p: [f32; 2]| {
-        let (east, north) = id.local(f64::from(p[0]), f64::from(p[1]));
-        [east as f32, north as f32]
+        if all.regional.is_some() {
+            let (u, v) = (f64::from(p[0]) - 0.5, 0.5 - f64::from(p[1]));
+            [(u * width) as f32, (v * width * (1. - v * bend)) as f32]
+        } else {
+            let (east, north) = id.local(f64::from(p[0]), f64::from(p[1]));
+            [east as f32, north as f32]
+        }
     };
     let line = |l: &[[f32; 2]]| l.iter().map(|&p| place(p)).collect::<Vec<_>>();
     let mut out = Details::default();
+    if let Some(region) = all.regional.as_ref().filter(|r| w.touches(&r.bounds)) {
+        let [a, b] = region.bounds.map(place);
+        out.regional = Some(super::region::Region {
+            bounds: [[a[0], b[1]], [b[0], a[1]]],
+            paint: region.paint.iter().filter(|p| w.touches(&p.points)).map(|p| super::region::Paint {
+                points: line(&p.points), yellow: p.yellow,
+            }).collect(),
+            // Buildings use the whole tile, never the moving cut.
+            buildings: None,
+        });
+    }
     out.trees.extend(all.trees.iter().filter(|t| w.holds(t.at)).map(|t| super::details::Tree { at: place(t.at), ..*t }));
     out.lamps.extend(all.lamps.iter().filter(|p| w.holds(**p)).map(|&p| place(p)));
     out.crossings.extend(all.crossings.iter().filter(|c| w.holds(c.at)).map(|c| super::details::Crossing { at: place(c.at), ..*c }));
@@ -453,6 +544,49 @@ mod tests {
                 cut(&d.out, id, id.center());
             }
         }
+    }
+
+    #[test]
+    fn measured_bounds_and_paint_project_to_the_same_local_frame() {
+        use super::super::region::{Paint, Region};
+        for lat in [0., 46., 52., 80.] {
+            let (lat, lon) = at(lat, 8.);
+            let id = TileId::containing(lat, lon, 14);
+            let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            let region = Region {
+                bounds: [corners[0], corners[2]],
+                paint: vec![Paint { points: corners.to_vec(), yellow: true }],
+                buildings: None,
+            };
+            let all = Details { regional: Some(region), ..Details::default() };
+            let local = cut(&all, id, id.center()).regional.unwrap();
+            let [lo, hi] = local.bounds;
+            assert!(lo[0] < 0. && lo[1] < 0. && hi[0] > 0. && hi[1] > 0.);
+            assert!(local.paint[0].yellow);
+            for (p, [u, v]) in local.paint[0].points.iter().zip(corners) {
+                let (e, n) = id.local(u.into(), v.into());
+                assert!((e - f64::from(p[0])).hypot(n - f64::from(p[1])) < 0.0002);
+            }
+        }
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn embedded_detail_needs_no_host_requests_and_unloads_after_a_jump() {
+        let (mut loader, mut near) = (Loader::default(), Nearby::default());
+        loader.regions(true);
+        let car = at(47.3716, 8.5412);
+        let ask = |_, _| panic!("unexpected external map request");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while loader.update(car, &[], &mut near, ask) {
+            assert!(std::time::Instant::now() < until, "stalled regional loader");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!near.pending);
+        assert!(near.tiles.iter().any(|(_, d)| d.regional.as_ref().is_some_and(|d| !d.paint.is_empty())));
+        assert!(near.whole.iter().any(|(_, _, t)| t.as_ref().is_some_and(|t| !t.roads.is_empty())));
+        assert!(!loader.update(at(0., 0.), &[], &mut near, ask));
+        assert!(near.tiles.is_empty() && near.whole.is_empty() && !near.pending);
     }
 
     #[test]

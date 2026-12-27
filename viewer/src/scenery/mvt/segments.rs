@@ -77,7 +77,7 @@ fn access(json: &[u8]) -> Parts<Limit> {
     }).collect()
 }
 
-fn class(name: &[u8]) -> Option<Class> {
+pub(super) fn class(name: &[u8]) -> Option<Class> {
     Some(match name {
         b"motorway" => Class::Motorway,
         b"trunk" => Class::Trunk,

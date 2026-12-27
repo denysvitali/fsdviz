@@ -49,7 +49,7 @@ pub mod street_map;
 mod underpass;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod street_paint;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod street_details;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod aerial_gpu;
@@ -117,7 +117,6 @@ pub fn all() -> Vec<Box<dyn SceneLayer>> {
     let street_paint = street_paint::StreetPaint::new(parking.paint.clone());
     vec![
         // Before every layer that draws from `scenery.details`.
-        #[cfg(target_arch = "wasm32")]
         Box::new(street_details::StreetDetails::default()),
         #[cfg(target_arch = "wasm32")]
         Box::new(env),

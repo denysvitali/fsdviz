@@ -20,6 +20,7 @@ from crossings import (
 from markings import stroke
 from network import carriageway, signal_posts
 from scipy import ndimage
+from traction import Traction
 
 
 def frame(line, station):
@@ -39,7 +40,7 @@ def markings(edge, line, degree, country):
     end = line.length - (edge.width * 0.56 if degree[edge.b] > 2 else 0)
     a, b = carriageway(edge)
     for k in range(2):
-        if edge.parking[k]:
+        if edge.parking[k] and not edge.separate_bays:
             at = -edge.width / 2 + 2 if k == 0 else edge.width / 2 - 2
             yield "white", stripe(line, at, start, end, (0.65, 1.35), 0.1)
         if edge.cycle[k]:
@@ -207,6 +208,12 @@ def bus_lanes(edges, lines, asphalt, paint, white):
 def span(i, point, normal, edges, lines, paired):
     half = edges[i].width / 2
     a, b = -half, half
+    bay = edges[i].bay
+    if bay is not None:
+        cut = bay.intersection(geo.LineString([point - normal * 12, point + normal * 12]))
+        if not cut.is_empty:
+            offsets = (geo.get_coordinates(cut) - point) @ normal
+            a, b = min(a, offsets.min()), max(b, offsets.max())
     for j in paired.get(i, []):
         projection = geo.shortest_line(geo.Point(point), lines[j])
         vec = geo.get_coordinates(projection)[-1] - point
@@ -261,16 +268,14 @@ class Roads:
         self.asphalt = geo.buffer(lines, half, quad_segs=4, join_style="round")
         walks = np.array([1.92 if any(e.sidewalk) else 0.23 for e in edges])
         self.verge = geo.buffer(lines, half + walks, quad_segs=4)
+        for i, edge in enumerate(edges):
+            if edge.bay is not None:
+                self.asphalt[i] = self.asphalt[i].union(edge.bay.buffer(0.015))
+                self.verge[i] = self.verge[i].union(edge.bay.buffer(walks[i]))
         degree = Counter(v for edge in edges for v in (edge.a, edge.b))
         self.lines = lines
         self.paint = {"white": [], "yellow": [], "gap": [], "refuge": []}
-        # Use the two surveyed rails of each tram track, irrespective of how
-        # OSM chose to split the lane centre lines beside it.
-        for line, gauge in tracks:
-            for side in [-1, 1]:
-                self.paint.setdefault("steel", []).extend(
-                    stripe(line, side * gauge * 0.5, 0, line.length, None, 0.108)
-                )
+        self.traction = Traction(tracks, self.paint)
         paired = bus_lanes(
             edges,
             lines,
@@ -377,7 +382,11 @@ class Roads:
                         raised=marker in raised,
                     )
                 if (
-                    (city.country in ("DE", "CH", "AT") or marker in raised)
+                    (
+                        city.country in ("DE", "CH", "AT")
+                        or marker in raised
+                        or (city.country == "IT" and min(station, line.length - station) > 8)
+                    )
                     and kind in {"zebra", "uncontrolled", "marked"}
                     and marker not in edge.signals
                 ):
@@ -570,7 +579,8 @@ class Roads:
             layers["white"] = layers["white"].difference(layers["yellow"])
             if "steel" in layers:
                 for color in ("white", "yellow"):
-                    layers[color] = layers[color].difference(layers["steel"])
+                    layers[color] = layers[color].difference(layers["groove"])
+                layers["groove"] = layers["groove"].difference(layers["steel"])
             if not safety.is_empty:
                 for color in ("white", "yellow"):
                     layers[color] = layers[color].difference(safety)
