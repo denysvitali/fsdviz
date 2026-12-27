@@ -1,5 +1,5 @@
 body{margin:0;background:#172328;overflow:hidden}
-#streetview{display:block;touch-action:none;cursor:grab}
+#streetview{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
 #streetview:active{cursor:grabbing}
 .places a {padding:0 10px;text-decoration:none;color:#acdafe}
 .places strong{margin:0 14px 0 6px}

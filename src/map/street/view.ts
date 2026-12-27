@@ -79,8 +79,10 @@ function ride(active: boolean) {
   request();
 }
 function resize() {
-  renderer.setSize(innerWidth, innerHeight);
-  camera.aspect = innerWidth / innerHeight;
+  // CSS sizes the canvas. A pixel size here would widen the page on phones, and innerWidth with it.
+  const { clientWidth, clientHeight } = canvas;
+  renderer.setSize(clientWidth, clientHeight, false);
+  camera.aspect = clientWidth / clientHeight;
   camera.updateProjectionMatrix();
   request();
 }
