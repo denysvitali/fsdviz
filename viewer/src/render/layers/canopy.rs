@@ -3,18 +3,21 @@
 //! gets smaller on the screen, so detail never switches visibly.
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::greenery::leaves;
-use crate::render::{gpu::texture_2d, quality::BROWSER_DETAIL, texture::write_level};
+use crate::render::{gpu::texture_2d, texture::write_level};
 use glam::Vec2;
 use std::ops::Range;
 
 /// Instances with up to this many cards, near to far (canopy.wgsl).
 const LEVELS: [(u32, usize); 3] = [(44, 320), (18, 640), (9, 1200)];
-/// The shaded inside of the crown and the trunk, on the web its branches too.
-const BODY: u32 = if BROWSER_DETAIL { 3 } else { 2 };
+/// The shaded inside of the crown, the trunk and its branches.
+const BODY: u32 = 3;
 /// The quad of the branches (canopy.wgsl).
 const BOUGHS: u32 = 63;
 /// x, z, height, radius; species, seed, cards, growth.
 pub type Tree = [f32; 8];
+/// Street mode's sprays (src/map/street/trees.ts).
+#[cfg(feature = "native")]
+pub const SPRAYS: &[u8] = include_bytes!("../../../../assets/landscape/crowns.webp");
 const ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4];
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -68,7 +71,7 @@ fn index_range(trees: &[Tree]) -> Range<u32> {
 /// branches, mostly air, go last: the leaves hide most of them.
 fn quads() -> Vec<u32> {
     (0..=LEVELS[0].0)
-        .flat_map(|cards| std::iter::once(1).chain(2..2 + cards).chain([0, BOUGHS].into_iter().take(BODY as usize - 1)))
+        .flat_map(|cards| std::iter::once(1).chain(2..2 + cards).chain([0, BOUGHS]))
         .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q * 4 + k))
         .collect()
 }
@@ -77,7 +80,12 @@ pub struct Canopy {
     pipeline: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     contact: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    leaves: wgpu::TextureView,
     group: wgpu::BindGroup,
+    /// The photo of the sprays on its way. The AP pane has it from the start.
+    #[cfg(target_arch = "wasm32")]
+    photo: Option<super::env_sky::Slot>,
     instances: [wgpu::Buffer; 3],
     indices: wgpu::Buffer,
     counts: [(Range<u32>, u32); 3],
@@ -86,12 +94,13 @@ pub struct Canopy {
 impl Canopy {
     pub fn new(kit: &Kit) -> Self {
         let module = kit.module("canopy", include_str!("../shaders/canopy.wgsl"));
-        let layout = kit.layout("canopy", &[(8, Binding::Texture), (9, Binding::Sampler)]);
-        let texture = leaf_texture(kit);
-        let group = kit.group("canopy", &layout, &[
-            (8, wgpu::BindingResource::TextureView(&texture.create_view(&Default::default()))),
-            (9, wgpu::BindingResource::Sampler(&kit.sampler(false))),
-        ]);
+        let layout = kit.layout("canopy", &[(8, Binding::Texture), (9, Binding::Sampler), (10, Binding::Texture)]);
+        let leaves = leaf_texture(kit, leaves::SIZE, wgpu::TextureFormat::Rgba8Unorm, &leaves::levels());
+        #[cfg(feature = "native")]
+        let sprays = crate::render::texture::decode_rgba(SPRAYS, "image/webp", leaves::PHOTO as u32).ok().map(|photo| spray_texture(kit, &photo));
+        #[cfg(target_arch = "wasm32")]
+        let sprays = None;
+        let group = group(kit, &layout, &leaves, &sprays.unwrap_or_else(|| kit.solid([255; 4])));
         let buffers = [Some(floats(8, wgpu::VertexStepMode::Instance, &ATTRS))];
         let pipe = |vs, fs, blend: Option<wgpu::BlendState>| Pipe {
             label: "canopy", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
@@ -100,11 +109,24 @@ impl Canopy {
             pipeline: kit.pipeline(&pipe("vs_canopy", "fs_canopy", None)),
             shadow: kit.shadow_pipeline(&pipe("vs_canopy_shadow", "fs_canopy_shadow", None)),
             contact: kit.pipeline(&pipe("vs_contact", "fs_contact", Some(wgpu::BlendState::ALPHA_BLENDING))),
-            group,
+            layout, leaves, group,
+            // The website's recorded light never shows them.
+            #[cfg(target_arch = "wasm32")]
+            photo: (!kit.target.recorded).then(|| load_sprays(kit)),
             instances: LEVELS.map(|(_, limit)| kit.vertices("canopy", &vec![[0_f32; 8]; limit])),
             indices: kit.indices("canopy", &quads()),
             counts: Default::default(),
         }
+    }
+
+    /// Whether the photo of the sprays arrived just now.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load(&mut self, kit: &Kit) -> bool {
+        let Some(sprays) = self.photo.as_ref().and_then(|slot| slot.borrow_mut().take()) else { return false };
+        self.photo = None;
+        let Ok(sprays) = sprays else { return false };
+        self.group = group(kit, &self.layout, &self.leaves, &sprays);
+        true
     }
 
     pub fn update(&mut self, kit: &Kit, trees: &Trees) {
@@ -156,16 +178,40 @@ impl Canopy {
     }
 }
 
-fn leaf_texture(kit: &Kit) -> wgpu::Texture {
-    let levels = leaves::levels();
+fn group(kit: &Kit, layout: &wgpu::BindGroupLayout, leaves: &wgpu::TextureView, sprays: &wgpu::TextureView) -> wgpu::BindGroup {
+    kit.group("canopy", layout, &[
+        (8, wgpu::BindingResource::TextureView(leaves)),
+        (9, wgpu::BindingResource::Sampler(&kit.sampler(false))),
+        (10, wgpu::BindingResource::TextureView(sprays)),
+    ])
+}
+
+fn leaf_texture(kit: &Kit, size: usize, format: wgpu::TextureFormat, levels: &[Vec<u8>]) -> wgpu::TextureView {
     let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
     let texture = kit.device.create_texture(&wgpu::TextureDescriptor {
-        mip_level_count: levels.len() as u32, ..texture_2d("leaves", [leaves::SIZE as u32; 2], wgpu::TextureFormat::Rgba8Unorm, usage)
+        mip_level_count: levels.len() as u32, ..texture_2d("leaves", [size as u32; 2], format, usage)
     });
     for (level, pixels) in levels.iter().enumerate() {
         write_level(&kit.queue, &texture, level as u32, pixels);
     }
-    texture
+    texture.create_view(&Default::default())
+}
+
+fn spray_texture(kit: &Kit, rgba: &[u8]) -> wgpu::TextureView {
+    leaf_texture(kit, leaves::PHOTO, wgpu::TextureFormat::Rgba8UnormSrgb, &leaves::photo_levels(rgba))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_sprays(kit: &Kit) -> super::env_sky::Slot {
+    let slot = super::env_sky::Slot::default();
+    let (kit, out) = (kit.clone(), slot.clone());
+    let request = crate::render::assets::photo("crowns");
+    crate::render::spawn_local(async move {
+        let edge = leaves::PHOTO as u32;
+        let photo = super::road_maps::pixels(request.bytes().await, Some((edge, edge))).await;
+        *out.borrow_mut() = Some(photo.map(|(rgba, ..)| spray_texture(&kit, &rgba)));
+    });
+    slot
 }
 
 #[cfg(test)]

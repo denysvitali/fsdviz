@@ -62,10 +62,6 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
     let turn = mat2x2f(0.8, -0.6, 0.6, 0.8) * (1.0 / 13.0);
     let stones = textureSampleGrad(map, tiles, xy / 4.6, d.xy / 4.6, d.zw / 4.6).a * (255.0 / 180.0) - 1.0;
     let coarse = textureSampleGrad(map, tiles, turn * xy, turn * d.xy, turn * d.zw).r - 91.0 / 255.0;
-    if (!REPLAY) {
-        let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
-        return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
-    }
     return clamp(1.75 * stones + 1.15 * coarse, -0.52, 0.74);
 }
 

@@ -2,7 +2,7 @@
 // metres (east, north, up) placed by the tile's matrix. Parts give way to
 // the driven road (buildings_fit.rs): moved aside in the vertex stage,
 // faded in the fragment stage. Plaster walls
-// with fitted rows of windows (Full),
+// with photographed rows of windows (Full),
 // softened light, darker at the foot, the environment layers' haze.
 // The 3D map's materials: buildings_map.wgsl.
 // Blended: registration quality and distance fade them into the haze.
@@ -23,6 +23,7 @@ struct BuildingsTile {
 @group(1) @binding(9) var parts: texture_2d<f32>;
 @group(1) @binding(14) var facades: texture_2d<f32>;
 @group(1) @binding(15) var palazzo: texture_2d<f32>;
+@group(1) @binding(16) var bays: texture_2d<f32>;
 
 struct BuildingIn {
     @location(0) position: vec3f,
@@ -70,8 +71,7 @@ fn slope(packed_id: u32) -> f32 {
 }
 
 // Minimum start distances also used by buildings_gpu.rs to batch solid walls.
-const FADE_NEAR: f32 = 150.0;
-const FADE_NEAR_CLEAR: f32 = 220.0; // recorded light's air is clearer
+const FADE_NEAR: f32 = 220.0;
 const FADE_FAR: f32 = 300.0;
 
 fn building_world(v: BuildingIn, stands: vec4f) -> vec3f {
@@ -145,11 +145,8 @@ fn vs_buildings_shadow(v: BuildingIn) -> @builtin(position) vec4f {
 // after the daylight.
 var<private> lamplight: vec3f;
 
-// Who is home: a lamp per bay, mostly warm. Offices keep more on.
+// Recorded light only, as `facade_bay`. Who is home: a lamp per bay, mostly warm. Offices keep more on.
 fn room_light(bay: vec2f, seed: f32, business: bool) -> vec3f {
-    if (!recorded_light()) {
-        return vec3f(0.);
-    }
     let home = cloud_hash(bay * 3.7 + seed * 91.);
     let tone = cloud_hash(bay * 5.3 + seed * 37.);
     let colour = mix(vec3f(1.15, 0.63, 0.25), vec3f(0.86, 0.90, 0.92), step(select(0.86, 0.45, business), tone));
@@ -189,16 +186,11 @@ fn facade_bay(input: BuildingOut, wall: vec3f, uv: vec2f, row: f32, variant: f32
     let pane_mask = (1.0 - stucco) * (1.0 - smoothstep(0.06, 0.16, chroma)) * smoothstep(0.02, 0.16, opening);
     let tint = mix(vec3f(0.72, 0.83, 0.96), vec3f(0.92, 0.96, 1.02), arrangement);
     var glass = sample * tint;
-    if (recorded_light()) {
-        let ray = reflect(-view, normal);
-        let sky_ref = heavens(normalize(vec3f(ray.x, max(ray.y, 0.08), ray.z)));
-        let fresnel = (0.10 + 0.52 * schlick(facing)) * pane_mask;
-        glass = mix(glass, sky_ref * 0.45, fresnel * 0.45);
-        lamplight = room * (1.0 - stucco) * (0.55 + 1.6 * value) + sky_ref * fresnel * 0.42 * (1.0 - frame.scenery.w);
-    } else {
-        glass += vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
-        lamplight = room * (1.0 - stucco) * (0.55 + 1.6 * value);
-    }
+    let ray = reflect(-view, normal);
+    let sky_ref = heavens(normalize(vec3f(ray.x, max(ray.y, 0.08), ray.z)));
+    let fresnel = (0.10 + 0.52 * schlick(facing)) * pane_mask;
+    glass = mix(glass, sky_ref * 0.45, fresnel * 0.45);
+    lamplight = room * (1.0 - stucco) * (0.55 + 1.6 * value) + sky_ref * fresnel * 0.42 * (1.0 - frame.scenery.w);
     let finish = mix(glass, wall * (value / 0.76), stucco);
     let border = min(uv, 1.0 - uv);
     let feather = smoothstep(0.0, 0.06, min(border.x, select(border.y, 1.0 - uv.y, row == 3.0)));
@@ -206,9 +198,97 @@ fn facade_bay(input: BuildingOut, wall: vec3f, uv: vec2f, row: f32, variant: f32
     return mix(wall, finish, feather);
 }
 
+// How `facade` changes per pixel, across then down the screen.
+var<private> facade_step: vec4f;
+
+// The fronts of the street explorer (`frontage` in src/map/street/environment.ts)
+// under the car's display light: whole bays and storeys of three photographed
+// atlases of 4 × 4 cells, the ground floor in the bottom row. The storeys above
+// repeat every three. Mips average a front out in the distance.
+const CIVIC = 0u;
+const HOTEL = 1u;
+const OFFICE = 2u;
+const PALACE = 3u;
+const CREAM = 4u;
+const FLAT = 5u;
+
+fn front_style(draw: f32, kind: u32, floors: f32) -> u32 {
+    if (kind == 3u) { return select(OFFICE, CIVIC, draw < 0.12 && floors > 2.0); }
+    if (floors > 6.0) { return select(FLAT, CREAM, draw < 0.25); }
+    // Carved stone belongs on a town house.
+    if (floors < 3.0) { return select(FLAT, CREAM, draw < 0.3); }
+    if (draw < 0.32) { return FLAT; }
+    if (draw < 0.58) { return CREAM; }
+    if (draw < 0.76) { return CIVIC; }
+    return select(PALACE, HOTEL, draw > 0.94);
+}
+
+fn street_front(input: BuildingOut, paint: vec3f, kind: u32, floors: f32, shop: bool, under_gable: bool) -> vec3f {
+    let size = input.size;
+    let h = input.facade.y;
+    let luma = vec3f(0.2126, 0.7152, 0.0722);
+    let foot = 0.42 + 0.58 * smoothstep(-0.1, 0.75, h);
+    let eaves = select(mix(0.66, 1.0, smoothstep(0.0, 0.7, size.y - h)), 1.0, under_gable);
+    let shade = foot * eaves;
+    if (textureDimensions(bays).x < 2u || size.x < 0.4 || size.y < 2.2) {
+        return paint * 0.85 * shade;
+    }
+    let style = front_style(fract(input.style * 7.31), kind, floors);
+    let width = select(3.15, 3.74, style == OFFICE || style == CIVIC);
+    // A window should not squeeze into a short return wall.
+    let count = select(max(1.0, round(size.x / width)), size.x / 5.0, size.x < 1.3);
+    let storey = size.y / floors;
+    let open = shop || kind == 3u;
+    let p = vec2f(abs(input.facade.x) / size.x * count + floor(input.style * 4.0), h / storey + select(1.0, 0.0, open));
+    let level = max(0.0, floor(p.y));
+    let at = vec2f(fract(p.x), fract(max(p.y, 0.0)));
+    let row = select(1.0 + (level - 1.0) % 3.0, 0.0, level < 1.0);
+    // Continuous derivatives, or a seam shows at every floor.
+    let scale = 0.18 * vec2f(count / size.x, 1.0 / storey);
+    let dx = facade_step.xy * scale;
+    let dy = facade_step.zw * scale;
+    // Bays shift from floor to floor, but not under a palazzo's balconies.
+    let shifted = 0.25 * (p.x + (level * 3.0) % 4.0);
+    let ground = level < 1.0;
+    var photo: vec3f;
+    if (style == PALACE) {
+        photo = textureSampleGrad(palazzo, ortho_sampler, vec2f(fract(0.25 * p.x), 1.0 - 0.25 * (row + 0.014 + 0.972 * at.y)), dx, dy).rgb;
+    } else if (style == FLAT || (ground && (style == OFFICE || style == CREAM))) {
+        photo = textureSampleGrad(facades, ortho_sampler, vec2f(fract(shifted), 1.0 - 0.25 * (row + 0.014 + 0.972 * at.y)), dx, dy).rgb;
+    } else {
+        let band = select(select(1.0, f32(style) + 1.0, style != CREAM), 0.0, ground);
+        photo = textureSampleGrad(bays, ortho_sampler, vec2f(fract(shifted), 1.0 - 0.25 * (band + 0.02 + 0.96 * at.y)), dx, dy).rgb;
+        if (style == CREAM) { photo *= vec3f(1.07, 0.88, 0.75); }
+    }
+    // Neighbours differ by their mapped or regional paint.
+    let value = dot(photo, luma);
+    let hue = clamp(paint / max(dot(paint, luma), 0.02), vec3f(0.6), vec3f(1.5));
+    let plaster = smoothstep(0.18, 0.45, value);
+    var colour = photo * mix(vec3f(1.0), hue * (0.90 + 0.22 * fract(input.style * 3.7)), 0.55 * plaster);
+    colour *= 1.0 + 0.16 * (cloud_noise(vec2f(input.facade.x * 0.45 + input.style * 40.0, h * 0.3)) - 0.5);
+    // Cool skylight on the glass, a little different in every bay.
+    let glazing = 1.0 - smoothstep(0.05, 0.20, photo.g);
+    let facing = abs(dot(normalize(frame.camera.xyz - input.world), normalize(input.normal)));
+    let unit = cloud_hash(vec2f(floor(p.x), level) + input.style * 31.0);
+    let dark = night();
+    colour += vec3f(0.033, 0.053, 0.072) * glazing * (0.32 + 0.52 * unit + pow(saturate(1.0 - facing), 3.0)) * (1.0 - dark);
+    if (dark > 0.0) {
+        let bay = vec2f(floor(p.x), level);
+        let room = select(map_room(bay, input.style, kind == 3u), vec3f(1.0, 0.72, 0.42) * 0.5, ground);
+        lamplight = room * dark * (0.55 * glazing + select(0.0, 1.4 * value, ground) * (1.0 - plaster));
+    }
+    return colour * shade;
+}
+
 // Fit complete bays between corners and complete storeys below the eaves.
 fn wall_finish(input: BuildingOut, plaster: vec3f, blur: vec2f) -> vec3f {
     let size = input.size;
+    if (!recorded_light() && tile.params.y > 0.0 && (input.material & 15u) != 4u) {
+        let storeys = f32(input.material >> 4u);
+        let fitted = max(1.0, round(size.y / 3.05));
+        let use_kind = input.material & 15u;
+        return street_front(input, plaster, use_kind, select(fitted, storeys, storeys >= 1.0 && size.y / storeys > 1.9), use_kind == 3u, false);
+    }
     let h = input.facade.y;
     let edge = size.y - h;
     let aa = max(blur * 0.55, vec2f(0.008));
@@ -372,6 +452,7 @@ fn fs_map_buildings(in: BuildingOut) -> @location(0) vec4f {
 fn building(in: BuildingOut, map_only: bool) -> vec4f {
     // Derivatives first, in uniform control flow.
     let blur = fwidth(in.facade);
+    facade_step = vec4f(dpdx(in.facade), dpdy(in.facade));
     let rise = fwidth(in.world.y);
     var around = vec4f(0.);
     var roof_photo = vec4f(0.);
@@ -387,7 +468,7 @@ fn building(in: BuildingOut, map_only: bool) -> vec4f {
     let opening = opened(in);
     let radius = length(in.world.xz);
     let far = max(FADE_FAR, tile.params.y);
-    let start = max(select(FADE_NEAR, FADE_NEAR_CLEAR, recorded_light()), far - 150.0);
+    let start = max(FADE_NEAR, far - 150.0);
     let alpha = tile.params.x * (1.0 - smoothstep(start, far, radius)) * (1.0 - opening.x);
     if (alpha <= 0.003) {
         discard;

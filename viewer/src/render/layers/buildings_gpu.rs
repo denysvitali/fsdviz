@@ -83,9 +83,8 @@ struct Bounds {
 /// a surface may look for its shade: foliage does.
 const SHADE: f32 = 125.;
 const ASIDE: f32 = 8.;
-/// Nearer than this nothing fades, and in recorded light's clearer air
-/// (buildings.wgsl).
-const FADE_NEAR: [f32; 2] = [150., 220.];
+/// Nearer than this nothing fades (buildings.wgsl).
+const FADE_NEAR: f32 = 220.;
 
 impl Bounds {
     fn new<'a>(vertices: impl IntoIterator<Item = &'a Vertex>) -> Self {
@@ -244,26 +243,31 @@ struct Tile {
     chunks: Vec<Chunk>,
 }
 
+/// The photographed fronts by file name, with the longest edge to keep.
+/// Shared with the street explorer (src/map/street/environment.ts).
+const ATLASES: [(&str, u32); 3] = [("facades", 768), ("palazzo", 1024), ("bays", 1024)];
+/// Their bindings in buildings.wgsl.
+const ATLAS_BINDINGS: [u32; 3] = [14, 15, 16];
+
 #[cfg(any(test, feature = "native"))]
-const FACADES: &[u8] = include_bytes!("../../../../assets/landscape/facades.webp");
+const PHOTOS: [&[u8]; 3] = [
+    include_bytes!("../../../../assets/landscape/facades.webp"),
+    include_bytes!("../../../../assets/landscape/palazzo.webp"),
+    include_bytes!("../../../../assets/landscape/bays.webp"),
+];
 
 #[cfg(feature = "native")]
-#[derive(Debug, PartialEq)]
-enum Atlas { Facades, Palazzo }
-
-#[cfg(feature = "native")]
-type Uploads = std::sync::mpsc::Receiver<(Atlas, image::RgbaImage)>;
+type Uploads = std::sync::mpsc::Receiver<(usize, image::RgbaImage)>;
 
 /// Start during AP warm-up. A separate thread lets the building worker
 /// plan incoming tiles while the WebP images decode.
 #[cfg(feature = "native")]
 fn decode_atlases(limit: u32) -> Option<Uploads> {
-    const PALAZZO: &[u8] = include_bytes!("../../../../assets/landscape/palazzo.webp");
-    let (tx, uploads) = std::sync::mpsc::sync_channel(2);
+    let (tx, uploads) = std::sync::mpsc::sync_channel(ATLASES.len());
     std::thread::Builder::new().name("facades".into()).spawn(move || {
-        for (kind, bytes, edge) in [(Atlas::Facades, FACADES, 768), (Atlas::Palazzo, PALAZZO, 1024)] {
+        for (i, (bytes, (_, edge))) in PHOTOS.into_iter().zip(ATLASES).enumerate() {
             let Ok(image) = crate::render::texture::decode_rgba(bytes, "image/webp", edge.min(limit)) else { continue };
-            if tx.send((kind, image)).is_err() { break; }
+            if tx.send((i, image)).is_err() { break; }
         }
     }).ok()?;
     Some(uploads)
@@ -281,11 +285,8 @@ pub struct BuildingsPainter {
     #[cfg(feature = "native")]
     uploads: Option<Uploads>,
     #[cfg(target_arch = "wasm32")]
-    atlas: Atlas,
-    #[cfg(target_arch = "wasm32")]
-    palazzo_atlas: Atlas,
-    facades: wgpu::TextureView,
-    palazzo: wgpu::TextureView,
+    loads: [Atlas; 3],
+    atlases: [wgpu::TextureView; 3],
     kit: Kit,
     photo: Rc<Orthophoto>,
     module: Shader,
@@ -328,23 +329,19 @@ impl BuildingsPainter {
         let module = kit.module("buildings", concat!(include_str!("../shaders/ortho_sample.wgsl"), include_str!("../shaders/buildings.wgsl"), include_str!("../shaders/buildings_map.wgsl")));
         let mut bindings = vec![(8, Binding::Uniform), (9, Binding::Texture)];
         bindings.extend(orthophoto::BINDINGS);
-        bindings.push((14, Binding::Texture));
-        bindings.push((15, Binding::Texture));
+        bindings.extend(ATLAS_BINDINGS.map(|at| (at, Binding::Texture)));
         let layout = kit.layout("buildings", &bindings);
         let photo = Orthophoto::shared(photo, &kit);
-        // The placeholder selects procedural windows until the atlases
-        // arrive. Both stay resident across mode and target changes.
+        // The placeholder leaves the walls plain until the atlases
+        // arrive. They stay resident across mode and target changes.
         let placeholder = kit.solid([255; 4]);
         BuildingsPainter {
             pages: Pages::new("buildings", &[size_of::<Vertex>()], [128 << 10, 192 << 10]),
             #[cfg(feature = "native")]
             uploads: decode_atlases(kit.device.limits().max_texture_dimension_2d),
             #[cfg(target_arch = "wasm32")]
-            atlas: Atlas::Idle,
-            #[cfg(target_arch = "wasm32")]
-            palazzo_atlas: Atlas::Idle,
-            facades: placeholder.clone(),
-            palazzo: placeholder,
+            loads: [const { Atlas::Idle }; 3],
+            atlases: [placeholder.clone(), placeholder.clone(), placeholder],
             bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines: Default::default(), map_only: false,
             tiles: Vec::new(), order: Vec::new(), open: Vec::new(), visible: false, shadows: false,
         }
@@ -354,7 +351,7 @@ impl BuildingsPainter {
     #[cfg(feature = "native")]
     pub fn upload_facade(&mut self) -> bool {
         let Some(rx) = &self.uploads else { return false };
-        let (kind, image) = match rx.try_recv() {
+        let (i, image) = match rx.try_recv() {
             Ok(pair) => pair,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -363,42 +360,31 @@ impl BuildingsPainter {
             }
         };
         let texture = self.kit.mips.upload_rgba(&self.kit.device, &self.kit.queue, &image, true);
-        let view = texture.create_view(&Default::default());
-        match kind {
-            Atlas::Facades => self.facades = view,
-            Atlas::Palazzo => self.palazzo = view,
-        }
+        self.atlases[i] = texture.create_view(&Default::default());
         self.rebind();
         true
     }
 
     /// Bind the facade atlases once for all resident tiles, including those
-    /// that loaded before the images. A 1 px texture selects procedural windows.
+    /// that loaded before the images.
     #[cfg(target_arch = "wasm32")]
     pub fn load_facades(&mut self) -> bool {
-        fn step(kit: &Kit, atlas: &mut Atlas, view: &mut wgpu::TextureView, name: &str, edge: u32) -> (bool, bool) {
-            let ready = match atlas {
+        let (mut waiting, mut changed) = (false, false);
+        for ((load, view), (name, edge)) in self.loads.iter_mut().zip(&mut self.atlases).zip(ATLASES) {
+            let ready = match load {
                 Atlas::Idle => {
-                    *atlas = Atlas::Loading(super::env_sky::load(kit, name, edge));
-                    return (true, false);
+                    *load = Atlas::Loading(super::env_sky::load(&self.kit, name, edge));
+                    None
                 }
                 Atlas::Loading(slot) => slot.borrow_mut().take(),
-                Atlas::Settled => return (false, false),
+                Atlas::Settled => continue,
             };
-            let Some(result) = ready else { return (true, false) };
-            *atlas = Atlas::Settled;
-            match result {
-                Ok(tex) => {
-                    *view = tex;
-                    (false, true)
-                }
-                Err(_) => (false, false),
-            }
+            let Some(result) = ready else { waiting = true; continue };
+            *load = Atlas::Settled;
+            if let Ok(texture) = result { (*view, changed) = (texture, true); }
         }
-        let (p1, c1) = step(&self.kit, &mut self.atlas, &mut self.facades, "facades", 768);
-        let (p2, c2) = step(&self.kit, &mut self.palazzo_atlas, &mut self.palazzo, "palazzo", 1024);
-        if c1 || c2 { self.rebind(); }
-        p1 || p2
+        if changed { self.rebind(); }
+        waiting
     }
 
     fn rebind(&mut self) {
@@ -412,8 +398,7 @@ impl BuildingsPainter {
         let view = parts.create_view(&Default::default());
         let mut entries = vec![(8, uniform.as_entire_binding()), (9, wgpu::BindingResource::TextureView(&view))];
         entries.extend(self.photo.entries());
-        entries.push((14, wgpu::BindingResource::TextureView(&self.facades)));
-        entries.push((15, wgpu::BindingResource::TextureView(&self.palazzo)));
+        entries.extend(ATLAS_BINDINGS.into_iter().zip(&self.atlases).map(|(at, view)| (at, wgpu::BindingResource::TextureView(view))));
         self.kit.group("buildings", &self.layout, &entries)
     }
 
@@ -576,7 +561,6 @@ impl Painter for BuildingsPainter {
         // `night` and `map_spill` in buildings_map.wgsl.
         let dark = if frame.solar[3] > 0.5 { frame.scenery[3] } else { f32::from(frame.zenith[3] == 1.) };
         let lit = map && dark > 0.03;
-        let fade_near = FADE_NEAR[usize::from(self.kit.target.recorded)];
         for (nth, tile) in self.tiles.iter_mut().enumerate().filter(|(_, t)| !t.chunks.is_empty()) {
             // An offscreen building can still cast a shadow across the road.
             let planes = |m| super::meadow::frustum(Mat4::from_cols_array_2d(m) * tile.model);
@@ -613,7 +597,7 @@ impl Painter for BuildingsPainter {
                         let end = (b.centre - around).truncate().length() + b.half.truncate().length() + pad;
                         let look = if hides && b.crossed(from, to, reach) || tile.fading.contains(&part.id) {
                             Look::Open
-                        } else if tile.fade < 1. || end >= fade_near {
+                        } else if tile.fade < 1. || end >= FADE_NEAR {
                             Look::Hazed
                         } else {
                             Look::Solid
@@ -688,14 +672,14 @@ impl Painter for BuildingsPainter {
 #[test]
 fn native_facade_worker_returns_each_atlas_once_at_the_browser_resolution() {
     let uploads = decode_atlases(2048).unwrap();
-    let loaded = uploads.into_iter().map(|(kind, image)| (kind, image.dimensions())).collect::<Vec<_>>();
-    assert_eq!(loaded, [(Atlas::Facades, (768, 768)), (Atlas::Palazzo, (1024, 1024))]);
+    let loaded = uploads.into_iter().map(|(i, image)| (i, image.dimensions())).collect::<Vec<_>>();
+    assert_eq!(loaded, [(0, (768, 768)), (1, (1024, 1024)), (2, (1024, 1024))]);
 }
 
 #[cfg(all(test, feature = "native"))]
 #[test]
 fn facade_atlas_has_four_rows_of_four_complete_bays() {
-    let image = image::load_from_memory(FACADES).unwrap().into_rgb8();
+    let image = image::load_from_memory(PHOTOS[0]).unwrap().into_rgb8();
     assert_eq!(image.dimensions(), (768, 768));
     for y in (0..768).step_by(192) {
         for x in (0..768).step_by(192) {

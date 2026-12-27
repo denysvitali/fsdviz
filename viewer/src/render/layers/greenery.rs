@@ -342,6 +342,11 @@ mod layer {
 
             let painter = self.painter(r);
             let mut p = painter.borrow_mut();
+            #[cfg(target_arch = "wasm32")]
+            {
+                let GreeneryPainter { kit, canopy, .. } = &mut *p;
+                if canopy.load(kit) { r.request_redraw(); }
+            }
             let changed = self.next != self.drawn;
             if changed {
                 let GreeneryPainter { kit, canopy, hedges, .. } = &mut *p;

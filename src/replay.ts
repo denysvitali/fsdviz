@@ -4,6 +4,8 @@ import wasm from "../viewer/pkg/fsd_viewer_bg.wasm?url";
 import car from "../assets/models/car.glb?url";
 import pedestrian from "../assets/models/pedestrian.glb?url";
 import asphalt from "../assets/landscape/asphalt.webp?url";
+import bays from "../assets/landscape/bays.webp?url";
+import crowns from "../assets/landscape/crowns.webp?url";
 import facades from "../assets/landscape/facades.webp?url";
 import grass from "../assets/landscape/grass.webp?url";
 import hills from "../assets/landscape/hills.webp?url";

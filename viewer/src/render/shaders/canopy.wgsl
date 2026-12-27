@@ -1,10 +1,13 @@
-// Crowns of leaf cards (render/layers/canopy.rs). Quad 0 is the trunk, on the
-// web without its branches, which are BOUGHS. Quad 1 is the shaded inside, the
+// Crowns of leaf cards (render/layers/canopy.rs). Quad 0 is the trunk without
+// its branches, which are BOUGHS. Quad 1 is the shaded inside, the
 // rest are cards spread over the crown by a
 // low-discrepancy sequence: any prefix of it covers the crown evenly.
-// The car's own pane draws `canopy_vertex`, the web `tree_vertex`.
+// Recorded light draws sprays that face the camera (`tree_vertex`), the car's
+// display light street mode's photographed ones (`street_vertex`).
 @group(1) @binding(8) var leaf_map: texture_2d<f32>;
 @group(1) @binding(9) var leaf_sampler: sampler;
+// Four sprays with their coverage: two of a plane, a lime and a pine.
+@group(1) @binding(10) var sprays: texture_2d<f32>;
 
 const BROADLEAF = 0u;
 const CYPRESS = 1u;
@@ -16,11 +19,11 @@ const THICKET = 5u; // the edge of a wood: leaves hide the trunk
 struct Leaf {
     @builtin(position) clip: vec4f,
     @location(0) world: vec3f,
-    // On the web the sunlight on a card and across the trunk.
+    // The sunlight on a card, or across the trunk.
     @location(1) normal: vec3f,
-    // Metres across and up the web's trunk.
+    // Metres across and up the trunk.
     @location(2) uv: vec2f,
-    // On the web the other light on a card.
+    // The other light on a card.
     @location(3) tint: vec3f,
     // Quad (0 trunk, 1 inside, 2 card), veil before the car, height of the
     // tree and of its first fork.
@@ -49,145 +52,19 @@ struct Corner {
     // Where this card asks for shade, and the reach of the crown.
     spot: vec3f,
     radius: f32,
-    // The web's: open to the sky 0..1, height, first fork, branches.
+    // Open to the sky 0..1, height, first fork, branches.
     open: f32,
     height: f32,
     fork: f32,
     limbs: vec4f,
 }
 
-// Bottom of the crown as a share of the height.
-fn crown_base(species: u32) -> f32 {
-    switch species {
-        case CYPRESS: { return 0.04; }
-        case CONIFER: { return 0.10; }
-        case ORNAMENTAL: { return 0.34; }
-        case BUSH: { return -0.22; }
-        case THICKET: { return -0.30; }
-        default: { return 0.25; }
-    }
-}
-
-// Radius at y (-1 bottom, 1 top) as a share of the widest.
-fn crown_width(species: u32, y: f32) -> f32 {
-    let round = sqrt(max(1.0 - y * y, 0.0));
-    switch species {
-        case CYPRESS: { return round * (1.0 - 0.32 * y); }
-        case CONIFER: { return 0.04 + 0.94 * (0.5 - 0.5 * y); }
-        default: { return round * (1.0 - 0.12 * y); }
-    }
-}
-
-fn crown_colour(species: u32, seed: f32) -> vec3f {
-    // Hue drifts from blue-green to a warm olive between neighbours.
-    let drift = fract(seed * 7.3);
-    switch species {
-        case CYPRESS: { return mix(vec3f(0.040, 0.125, 0.062), vec3f(0.062, 0.150, 0.060), drift); }
-        case CONIFER: { return mix(vec3f(0.052, 0.135, 0.070), vec3f(0.078, 0.168, 0.066), drift); }
-        case ORNAMENTAL: { return mix(vec3f(0.130, 0.205, 0.078), vec3f(0.180, 0.222, 0.088), drift); }
-        case BUSH: { return mix(vec3f(0.080, 0.160, 0.072), vec3f(0.122, 0.182, 0.074), drift); }
-        default: { return mix(vec3f(0.076, 0.165, 0.076), vec3f(0.138, 0.196, 0.078), drift); }
-    }
-}
-
 // Share of the crown to dissolve where it hides the car from the camera.
-fn veil(centre: vec3f, radius: f32) -> f32 {
-    return hides(centre, radius, frame.camera.xyz, vec3f(0.0, 0.8, 0.0));
-}
-
 fn hides(centre: vec3f, radius: f32, eye: vec3f, car: vec3f) -> f32 {
     let ray = eye - car;
     let t = clamp(dot(centre - car, ray) / dot(ray, ray), 0.0, 1.0);
     let gap = distance(centre, car + ray * t) - radius;
     return 0.86 * (1.0 - smoothstep(0.3, 1.6, gap));
-}
-
-fn canopy_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
-    let quad = i / 4u;
-    let corner = vec2f(select(-1.0, 1.0, (i & 3u) == 1u || (i & 3u) == 2u), select(-1.0, 1.0, (i & 3u) >= 2u));
-    let species = u32(look.x);
-    let seed = look.y;
-    let height = place.z * look.w;
-    let radius = place.w;
-    let base = crown_base(species);
-    let half_height = 0.5 * (1.0 - base) * height;
-    let foot = vec3f(place.x, lift_at(place.xy), place.y);
-    let centre = foot + vec3f(0.0, height - half_height, 0.0);
-    let toward = select(normalize(frame.camera.xyz - centre), frame.to_sun.xyz, toward_sun);
-    let right = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
-    let up = cross(toward, right);
-
-    var out: Corner;
-    out.uv = corner;
-    out.spot = centre;
-    let through = select(veil(centre, max(radius, half_height * 0.7)), 0.0, toward_sun);
-    out.quad = min(f32(quad), 2.0);
-    out.radius = radius;
-    let colour = crown_colour(species, seed);
-    if (quad == 0u) {
-        let top = height * (max(base, 0.0) + 0.3 * (1.0 - base));
-        let width = select(0.018 * height + 0.03, 0.0, species == BUSH) * select(1.25, 0.8, corner.y > 0.0);
-        out.world = foot + right * (corner.x * width) + vec3f(0.0, select(-0.05, top, corner.y > 0.0), 0.0);
-        out.normal = right * corner.x + toward * 0.6;
-        out.tint = vec3f(0.120, 0.088, 0.064) * select(1.0, 0.45, corner.y > 0.0);
-    } else if (quad == 1u) {
-        // The crown's outline from this height of view.
-        let reach = length(vec2f(half_height * up.y, radius * length(up.xz))) * 0.80;
-        var across = radius * select(0.78, 0.92, species == CYPRESS);
-        if (species == CONIFER) {
-            across *= select(1.0, 0.10, corner.y > 0.0);
-            out.uv = corner * 0.7;
-        }
-        out.world = centre + right * (corner.x * across) + up * (corner.y * reach);
-        out.normal = normalize(right * corner.x * 0.6 + up * corner.y * 0.6 + toward * 0.6);
-        out.tint = colour * mix(0.42, 0.60, corner.y * 0.5 + 0.5);
-    } else {
-        let k = f32(quad - 2u);
-        let spread = fract(k * 0.7548777 + seed);
-        let turn = 2.0 * PI * fract(k * 0.5698403 + seed * 7.0);
-        let y = select(spread * 2.0 - 1.0, 1.0 - 2.0 * sqrt(spread), species == CONIFER);
-        // Large boughs swell the round crowns unevenly.
-        let bough = select(0.0, 0.13, species == BROADLEAF || species == THICKET) * sin(turn * 2.0 + seed * 40.0) * cos(y * 4.0 + seed * 17.0);
-        let reach = crown_width(species, y) * (1.0 + bough);
-        let shell = vec3f(cos(turn) * reach, y, sin(turn) * reach);
-        let outward = normalize(shell / vec3f(radius, half_height, radius));
-        // The k-th card fades in as detail rises; the others make room.
-        let count = look.z;
-        let grown = saturate(count - k);
-        let facing = smoothstep(-0.62, -0.25, dot(outward, toward));
-        let taper = select(1.0, 1.18 - 0.72 * spread_top(y), species == CONIFER);
-        // Slim crowns keep a smooth edge.
-        let size = min(0.47 * sqrt(radius * half_height), 0.72 * radius) * pow(44.0 / max(count, 5.0), 0.36)
-            * (0.84 + 0.32 * fract(k * 0.381 + seed)) * taper * grown * facing;
-        // A cypress is a flame of upright boughs.
-        let slim = species == CYPRESS;
-        let roll = select(6.2832, 0.5, slim) * (fract(k * 0.618 + seed * 3.0) - 0.5);
-        let stretched = corner * vec2f(1.0, select(1.0, 2.6, slim));
-        let turned = vec2f(stretched.x * cos(roll) - stretched.y * sin(roll), stretched.x * sin(roll) + stretched.y * cos(roll));
-        let middle = centre + shell * vec3f(radius, half_height, radius) * select(vec3f(0.80), vec3f(0.55, 0.80, 0.55), slim);
-        let bend = right * turned.x + up * turned.y;
-        out.world = middle + bend * size;
-        // Scattered, so the edge of a shadow breaks up among the cards.
-        let stray = fract(vec3f(k) * vec3f(0.819, 0.671, 0.550) + seed) - 0.5;
-        out.spot = middle + stray * vec3f(radius, half_height, radius) * 0.9;
-        out.normal = normalize(outward + (right * corner.x + up * corner.y) * 0.45 + toward * 0.15);
-        // Shade gathers low in the crown; the top catches the sky.
-        let level = saturate((out.world.y - (height - 2.0 * half_height)) / (2.0 * half_height));
-        out.tint = colour * mix(0.56, 1.24, level) * (0.86 + 0.28 * fract(k * 0.273 + seed * 5.0));
-    }
-    // Nothing right in front of the lens. It dissolves on the way there.
-    let near = distance(frame.camera.xyz, centre) - max(radius, half_height);
-    if (!toward_sun) {
-        out.veil = max(through, 1.0 - smoothstep(0.8, 2.6, near));
-        if (near < 0.8) {
-            out.world = foot;
-        }
-    }
-    return out;
-}
-
-fn spread_top(y: f32) -> f32 {
-    return 0.5 + 0.5 * y;
 }
 
 // How a kind of tree grows. Broadleaves are planes, limes, maples and
@@ -377,19 +254,89 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
         out.tint = kind.leaf * mix(vec3f(0.84, 0.90, 0.96), vec3f(1.14, 1.08, 0.92), hue)
             * mix(vec3f(0.88, 0.94, 1.06), vec3f(1.10, 1.04, 0.90), fract(seed * 23.7));
     }
-    // As in `canopy_vertex`: it hides neither the car nor the lens.
-    // Measured with the crown squeezed to a ball: a tall one beside the road
-    // is not in the way.
-    let squeeze = vec3f(1.0, size.x / half_height, 1.0);
+    settle_veil(&out, centre, size, foot, toward_sun);
+    return out;
+}
+
+// Street mode's crowns (`woodland` in src/map/street/trees.ts): crossed pairs
+// of photographed sprays that stay put as the camera passes, so the tree has
+// sides and its shadow agrees with it.
+fn street_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
+    var out = tree_vertex(i, place, look, toward_sun);
+    let quad = i / 4u;
+    if (quad == 0u || quad == BOUGHS) { return out; }
+    let corner = vec2f(select(-1.0, 1.0, (i & 3u) == 1u || (i & 3u) == 2u), select(-1.0, 1.0, (i & 3u) >= 2u));
+    let species = u32(look.x);
+    let seed = look.y;
+    let kind = habit(species, seed);
+    let height = place.z * look.w;
+    let half_height = 0.5 * (1.0 - kind.base) * height;
+    let wide = place.w * kind.wide;
+    let centre = vec3f(place.x, lift_at(place.xy) + height - half_height, place.y);
+    let needles = species == CONIFER || species == CYPRESS;
+    let shift = vec3f(wide, half_height, wide);
+
+    let k = f32(max(quad, 2u) - 2u);
+    let pair = floor(0.5 * k);
+    let crossed = k - 2.0 * pair;
+    let rise = fract(pair * 0.7548777 + seed);
+    var y = 2.0 * rise - 1.0;
+    var reach = sqrt(max(1.0 - y * y, 0.06)) * (1.0 - 0.6 * kind.taper * y) * select(0.60, 0.36, pair % 3.0 == 0.0);
+    var card = min(0.44 * sqrt(wide * half_height), 0.62 * wide);
+    if (species == CONIFER) {
+        // Boughs that shorten towards the top.
+        y = 1.0 - 2.0 * sqrt(1.0 - rise * 0.98);
+        reach = 0.52 * (0.5 - 0.5 * y);
+        card *= mix(1.25, 0.45, 0.5 + 0.5 * y);
+    } else if (species == CYPRESS) {
+        reach *= 0.55;
+    }
+    let turn = 2.0 * PI * fract(pair * 0.5698403 + seed * 7.0);
+    let way = vec3f(cos(turn) * reach, 0.80 * y, sin(turn) * reach);
+    let middle = centre + way * shift;
+    // Fewer, larger cards from afar. The last one grows from nothing.
+    let half = card * pow(44.0 / max(look.z, 5.0), 0.36) * (0.86 + 0.28 * fract(k * 0.381 + seed)) * saturate(look.z - k);
+    let angle = turn + 2.4 * fract(pair * 0.618 + seed) + 0.5 * PI * crossed;
+    // The second of a pair lies flatter: this camera looks down.
+    let tilt = select(0.9, 1.7, crossed > 0.5) * (fract(pair * 0.414 + seed * 5.0) - 0.5) + select(0.0, 0.75, crossed > 0.5);
+    var across = vec3f(cos(angle), 0.0, sin(angle));
+    var along = vec3f(-sin(angle) * sin(tilt), cos(tilt), cos(angle) * sin(tilt));
+    var size = half;
+    var at = middle;
+    var cell = select(select(f32(fract(k * 0.29 + seed * 3.0) > 0.5), 2.0, fract(seed * 4.7 + 0.1 * rise) > 0.64), 3.0, needles);
+    if (quad == 1u) {
+        // Leaves far inside, in the dark, close the gaps between the cards.
+        let toward = select(normalize(frame.camera.xyz - centre), frame.to_sun.xyz, toward_sun);
+        across = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
+        along = cross(toward, across);
+        size = select(0.86, 0.6, needles) * min(wide, half_height);
+        at = centre - vec3f(0.0, select(0.0, 0.3 * half_height, species == CONIFER), 0.0);
+    }
+    out.world = at + (across * corner.x + along * corner.y) * size;
+    // The volume of the crown lights a card, whichever way it is turned.
+    let from_centre = (out.world - centre) / shift;
+    out.normal = normalize(vec3f(from_centre.x, 0.6 * from_centre.y + 0.42, from_centre.z));
+    let level = saturate(0.5 + 0.5 * from_centre.y);
+    out.open = select(mix(0.42, 1.0, smoothstep(0.15, 1.0, length(from_centre))) * mix(0.55, 1.0, level), 0.34, quad == 1u);
+    out.spot = select(middle, centre, quad == 1u);
+    let lively = vec3f(0.82 + 0.24 * cos(seed * 91.0), 0.89 + 0.15 * cos(seed * 57.0), 0.87 + 0.15 * sin(seed * 73.0));
+    out.tint = lively * mix(vec3f(0.60, 0.66, 0.56), vec3f(0.87, 0.89, 0.80), level);
+    // Inside its own cell, or the mips bleed.
+    let inside = 0.25 + 0.244 * vec2f(corner.x, -corner.y);
+    out.uv = 0.5 * vec2f(cell % 2.0, floor(0.5 * cell)) + inside;
+    settle_veil(&out, centre, shift, vec3f(place.x, centre.y, place.y), toward_sun);
+    return out;
+}
+
+// It hides neither the car nor the lens. Measured with the crown squeezed to a
+// ball: a tall one beside the road is not in the way.
+fn settle_veil(out: ptr<function, Corner>, centre: vec3f, size: vec3f, foot: vec3f, toward_sun: bool) {
+    if (toward_sun) { return; }
+    let squeeze = vec3f(1.0, size.x / size.y, 1.0);
     let eye = frame.camera.xyz * squeeze;
     let near = distance(eye, centre * squeeze) - size.x;
-    if (!toward_sun) {
-        out.veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
-        if (near < 0.8) {
-            out.world = foot;
-        }
-    }
-    return out;
+    (*out).veil = max(hides(centre * squeeze, size.x, eye, vec3f(0.0, 0.8, 0.0) * squeeze), 1.0 - smoothstep(0.8, 2.6, near));
+    if (near < 0.8) { (*out).world = foot; }
 }
 
 // Half the width of a trunk above its flare, metres.
@@ -398,10 +345,10 @@ fn trunk_width(height: f32) -> f32 {
 }
 
 fn corner_of(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
-    if (REPLAY) {
+    if (recorded_light()) {
         return tree_vertex(i, place, look, toward_sun);
     }
-    return canopy_vertex(i, place, look, toward_sun);
+    return street_vertex(i, place, look, toward_sun);
 }
 
 @vertex
@@ -422,11 +369,9 @@ fn vs_canopy(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @location
         let spot = c.spot + frame.to_sun.xyz * c.radius * 1.3;
         let apart = vec3f(0.0, c.radius * 0.3, 0.0);
         out.sunlit = 0.28 + 0.36 * (sun_visibility(spot + apart, c.normal) + sun_visibility(spot - apart, c.normal));
-        if (REPLAY) {
-            let albedo = over_photo(c.tint);
-            out.normal = albedo * leaf_sun(c.normal, c.world, c.open) * out.sunlit;
-            out.tint = albedo * leaf_fill(c.normal, c.world) * c.open;
-        }
+        let albedo = over_photo(c.tint);
+        out.normal = albedo * leaf_sun(c.normal, c.world, c.open) * out.sunlit;
+        out.tint = albedo * leaf_fill(c.normal, c.world) * c.open;
     }
     return out;
 }
@@ -440,24 +385,26 @@ fn vs_canopy_shadow(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @l
     return Shade(frame.shadow * vec4f(c.world, 1.0), c.uv, c.quad);
 }
 
-fn outside(part: f32, uv: vec2f, cover: f32) -> bool {
-    return (part > 1.5 && cover < 0.5) || (part > 0.5 && part < 1.5 && dot(uv, uv) > 1.0);
+// Leaves here, once the photo is there. Until then the generated spray stands in.
+fn leaves_at(uv: vec2f) -> vec4f {
+    if (textureDimensions(sprays).x > 1u) { return textureSample(sprays, leaf_sampler, uv); }
+    let leaf = textureSample(leaf_map, leaf_sampler, fract(2.0 * uv));
+    return vec4f(vec3f(0.16, 0.24, 0.05) * (0.3 + leaf.a), leaf.b);
 }
 
 @fragment
 fn fs_canopy_shadow(in: Shade) {
-    let leaf = textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5);
-    if (REPLAY) {
+    if (recorded_light()) {
         // Holes in the inside too: they let flecks of sun through.
-        if (in.quad > 0.5 && leaf.b < 0.5) {
-            discard;
-        }
-    } else if (outside(in.quad, in.uv, leaf.r)) {
-        discard;
+        let leaf = textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5);
+        if (in.quad > 0.5 && leaf.b < 0.5) { discard; }
+    } else {
+        let leaf = leaves_at(in.uv);
+        if (in.quad > 0.5 && leaf.a < 0.5) { discard; }
     }
 }
 
-// The web's sunlight on leaves: scattered around the lit side, and warm
+// Sunlight on leaves: scattered around the lit side, and warm
 // translucency through thin outer leaves standing against the sun.
 fn leaf_sun(n: vec3f, world: vec3f, open: f32) -> vec3f {
     let sun = frame.to_sun.xyz;
@@ -475,18 +422,6 @@ fn over_photo(albedo: vec3f) -> vec3f {
     return albedo;
 }
 
-// Leaves pass some light on: a wide wrap, a glow against the sun, and a
-// brighter rim from the sky that lifts crowns off the night's ground.
-fn leaf_light(albedo: vec3f, n: vec3f, in: Leaf) -> vec3f {
-    let sun = frame.to_sun.xyz;
-    let eye = normalize(frame.camera.xyz - in.world);
-    let wrap = saturate((dot(n, sun) + 0.4) / 1.4);
-    let behind = saturate(-dot(eye, sun));
-    let glow = behind * behind * (0.25 + 0.75 * saturate(1.0 - dot(n, eye)));
-    let direct = frame.sun.rgb / PI * in.sunlit * (0.85 * wrap * wrap + glow * vec3f(0.60, 0.62, 0.24));
-    return albedo * (direct + leaf_fill(n, in.world));
-}
-
 // Everything but the sun.
 fn leaf_fill(n: vec3f, world: vec3f) -> vec3f {
     let eye = normalize(frame.camera.xyz - world);
@@ -501,7 +436,7 @@ fn leaf_fill(n: vec3f, world: vec3f) -> vec3f {
     return fill * (1.0 + (2.9 + 1.5 * close) * frame.scenery.w) + sky + rim + headlights(low, n) * 0.8;
 }
 
-// The web's trunk and four main branches, cut out of one quad. `pixel` is
+// The trunk and four main branches, cut out of one quad. `pixel` is
 // its footprint: they never get thinner, or they would flicker.
 fn trunk(in: Leaf, pixel: f32) -> vec3f {
     let y = in.uv.y;
@@ -539,35 +474,31 @@ fn trunk(in: Leaf, pixel: f32) -> vec3f {
 
 @fragment
 fn fs_canopy(in: Leaf) -> @location(0) vec4f {
-    let leaf = textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5);
     let pixel = fwidth(in.uv.x);
-    let core = REPLAY && in.part.x < 1.5 && dot(in.uv, in.uv) < 0.30;
-    if (REPLAY && in.part.x > 0.5 && !core && leaf.b < 0.5) {
-        discard;
+    var leaf: vec4f;
+    var cover = 0.0;
+    if (recorded_light()) {
+        leaf = textureSample(leaf_map, leaf_sampler, in.uv * 0.5 + 0.5);
+        cover = select(leaf.b, 1.0, in.part.x < 1.5 && dot(in.uv, in.uv) < 0.30);
+    } else {
+        leaf = leaves_at(in.uv);
+        cover = leaf.a;
     }
-    if (!REPLAY && outside(in.part.x, in.uv, leaf.r)) {
+    if (in.part.x > 0.5 && cover < 0.5) {
         discard;
     }
     let grid = fract(52.9829189 * fract(dot(floor(in.clip.xy), vec2f(0.06711056, 0.00583715))));
     if (grid < in.part.y) {
         discard;
     }
-    if (REPLAY) {
-        if (in.part.x < 0.5) {
-            return leaf_out(trunk(in, pixel), in);
-        }
-        // Upper leaves of a spray catch the sun, those below sit in deeper shade.
-        return leaf_out(in.tint * (0.36 + 0.92 * leaf.a) + in.normal * (0.14 + 1.85 * leaf.a * leaf.a), in);
-    }
-    let n = normalize(in.normal);
     if (in.part.x < 0.5) {
-        return leaf_out(env_lit(in.tint, n, in.world), in);
+        return leaf_out(trunk(in, pixel), in);
     }
-    var albedo = in.tint;
-    if (in.part.x > 1.5) {
-        albedo *= 0.52 + 0.78 * leaf.g;
+    if (!recorded_light()) {
+        return leaf_out(leaf.rgb * (in.tint + in.normal), in);
     }
-    return leaf_out(leaf_light(over_photo(albedo), n, in), in);
+    // Upper leaves of a spray catch the sun, those below sit in deeper shade.
+    return leaf_out(in.tint * (0.36 + 0.92 * leaf.a) + in.normal * (0.14 + 1.85 * leaf.a * leaf.a), in);
 }
 
 fn leaf_out(color: vec3f, in: Leaf) -> vec4f {
@@ -599,10 +530,8 @@ fn vs_contact(@builtin(vertex_index) i: u32, @location(0) place: vec4f, @locatio
 fn fs_contact(in: Contact) -> @location(0) vec4f {
     let shade = saturate(1.0 - dot(in.uv, in.uv));
     var dark = shade * sqrt(shade);
-    if (REPLAY) {
-        // Darkest where the trunk meets the ground.
-        let trunk = length(in.uv) * in.blob.y;
-        dark = 0.85 * dark + 0.75 * shade * exp2(-5.0 * trunk * trunk);
-    }
+    // Darkest where the trunk meets the ground.
+    let trunk = length(in.uv) * in.blob.y;
+    dark = 0.85 * dark + 0.75 * shade * exp2(-5.0 * trunk * trunk);
     return vec4f(0.0, 0.0, 0.0, in.blob.x * dark * (1.0 - haze(in.world)));
 }

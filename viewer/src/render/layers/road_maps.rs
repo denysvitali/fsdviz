@@ -150,7 +150,7 @@ fn tile_bytes(w: u32, h: u32) -> u64 {
 
 /// Decodes `bytes` (WebP) and reads it back top-down at `size` (or its own).
 #[cfg(target_arch = "wasm32")]
-async fn pixels(bytes: Result<Vec<u8>, String>, size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
+pub(super) async fn pixels(bytes: Result<Vec<u8>, String>, size: Option<(u32, u32)>) -> Result<(Vec<u8>, u32, u32), String> {
     let array = js_sys::Uint8Array::from(&bytes?[..]);
     let bag = web_sys::BlobPropertyBag::new();
     bag.set_type("image/webp");

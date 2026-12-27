@@ -84,11 +84,11 @@ fn mineral(colour: vec3f, s: Site, loose: f32, aggregate: f32) -> vec3f {
 // world coordinates avoids radial seams around curved street corners.
 fn sidewalk(s: Site, aggregate: f32) -> vec3f {
     let worn = 1.0 + 0.14 * patches(s, 2.6) + 0.08 * patches(s, 0.5);
-    // Full map paving shares the replay's joints. Keep the map's own
-    // albedo and fade to it before the joints become subpixel.
-    let plain = tarmac(vec3f(0.195), aggregate) * worn;
+    // Fade to the plain stone before the joints become subpixel. Street mode's
+    // paving is pale beside the road.
+    let plain = tarmac(vec3f(0.30), aggregate) * worn;
     let seen = 1.0 - smoothstep(0.04, 0.09, s.foot);
-    if (!recorded_light() && (aerial.pavement.x <= 0.0 || aerial.look.y > 0.5 || seen <= 0.0)) {
+    if (!recorded_light() && (aerial.pavement.x <= 0.0 || seen <= 0.0)) {
         return plain;
     }
     let tile_size = vec2f(0.86, 0.56);
@@ -105,7 +105,7 @@ fn sidewalk(s: Site, aggregate: f32) -> vec3f {
     let seam = joint * min(1.0, 0.024 / max(s.foot, 0.005));
     let tone = 0.11 * (slab_tone - 0.5) - 0.08 * step(0.86, slab_tone) - 0.24 * seam;
     if (!recorded_light()) {
-        return plain * (1.0 + tone * seen);
+        return plain * (1.0 + 1.4 * tone * seen);
     }
     let stains = 0.12 * smoothstep(0.12, 0.38, patches(s, 1.1) + 0.45 * patches(s, 0.30));
     let warm = mix(vec3f(0.97, 0.98, 1.01), vec3f(1.03, 1.01, 0.97), fract(slab_tone * 7.3));
@@ -415,6 +415,10 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
                             // Lots are worn asphalt, paler than the street.
                             land = mix(land, tarmac(grey, aggregate) * (1.0 + 0.22 * patches(s, 3.3)), 0.8 * sealed);
                         }
+                        if (!recorded_light()) {
+                            // All of a street's paving in the same slabs, up to the houses.
+                            land = mix(land, sidewalk(s, aggregate), kind.y / max(1.0 - kind.x, 0.02));
+                        }
                         land = mix(land, colour, kind.w / max(1.0 - kind.x, 0.02));
                     }
                     if (kind.x > 0.004) {
@@ -574,8 +578,9 @@ fn tarmac_base(world: vec3f, s: Site, aggregate: f32, hybrid: bool) -> vec3f {
         }
     }
     if (textured()) {
-        if (REPLAY && !hybrid) {
-            return ASPHALT_ALBEDO * asphalt_tone(s.p, s.step) * (1.0 + aggregate);
+        if (!hybrid) {
+            // The display's light leaves asphalt darker than a recorded day.
+            return ASPHALT_ALBEDO * select(1.3, 1.0, recorded_light()) * asphalt_tone(s.p, s.step) * (1.0 + aggregate);
         }
         street = tarmac(street * 1.12, aggregate);
     }

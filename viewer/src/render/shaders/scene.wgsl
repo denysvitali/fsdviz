@@ -439,15 +439,12 @@ fn penumbra(uv: vec2f, z: f32) -> f32 {
 // (render/haze.rs): ~2% at 100 m, 39% at 200 m, complete by 320 m
 // (HAZE_END), or 82% with the valley. Never thicker than stock.
 fn scenery_haze(stock: f32, r: f32) -> f32 {
-    if (recorded_light()) {
+    if (recorded_light() || frame.scenery.y > 0.5) {
         // Clear air: 1% at 100 m, 13% at 150 m, 45% at 200 m, complete by
         // 290 m on the ground. Night air is thicker.
         let t = saturate((r - 30.0) / 260.0);
-        return pow(t * t * (3.0 - 2.0 * t), mix(2.5, 1.25, frame.scenery.w));
-    }
-    if (frame.scenery.y > 0.5) {
-        let t = saturate((r - 9.0) / 173.0);
-        return mix(t, smoothstep(0.0, 1.0, t), 0.82);
+        let dark = select(select(0.0, 1.0, frame.zenith.w == 1.0), frame.scenery.w, recorded_light());
+        return pow(t * t * (3.0 - 2.0 * t), mix(2.5, 1.25, dark));
     }
     let s = smoothstep(30.0, 320.0, r);
     let open = s * s * mix(1.0, 0.82, frame.horizon.w);
