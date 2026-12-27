@@ -70,4 +70,8 @@
 #street-list button:hover{background:#ffffff22}
 #streets #center-road{width:100%;background:#2178ea;margin-bottom:10px}
 #streets #center-road[hidden]{display:none}
+#streets #pick-road{width:100%;gap:9px;margin-bottom:10px;border:1px solid #72c8ff55;color:#a7dbff}
+#pick-road::before{content:"";width:17px;height:4px;background:#32bbff;border-radius:3px;transform:rotate(-28deg)}
+#picking:not([hidden]){top:79px;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 24px);display:flex;align-items:center;gap:6px;padding:2px 2px 2px 15px}
+#picking button{font-size:22px}
 .survey-link{display:inline-flex;align-items:center;min-height:44px;color:#9bd4ff;text-decoration:none}

@@ -5,6 +5,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preview } from "vite";
+import { pose as cameraPose, region } from "../src/map/street/catalog.ts";
 import { flags, launchWith } from "./replay-page.mjs";
 
 const args = process.argv.slice(2);
@@ -73,6 +74,26 @@ try {
     assert.deepEqual(errors, []);
   }
 
+  async function picker() {
+    await page.goto(new URL("?map&pick#17/46.00221/8.95028/20/0", site).href);
+    const picking = page.locator("#picking");
+    const ready = picking.getByText("Tap a blue road to enter");
+    await ready.waitFor();
+    await page.keyboard.press("Escape");
+    await picking.waitFor({ state: "hidden" });
+    assert.ok(!new URL(page.url()).searchParams.has("pick"));
+    await page.locator("#street").click();
+    await page.locator("#pick-road").click();
+    await ready.waitFor();
+    await tick();
+    const { width, height } = page.viewportSize();
+    await page.mouse.click(width / 2, height / 2);
+    await page.waitForURL(/street=lugano/);
+    await settled("lugano");
+    assert.equal(await page.locator("#road").textContent(), "Riva Vincenzo Vela");
+    console.log("Opened the waterfront directly from a selectable map road.");
+  }
+
   async function rides() {
     const reverse = expected.cities.como?.rides?.find((r) => r.to === "lugano");
     if (!reverse) return;
@@ -131,19 +152,22 @@ try {
     const out = await mkdtemp(join(tmpdir(), "fsdviz-streets-"));
     for (const [i, view] of views.entries()) {
       const [id, ...pose] = view.split(",");
-      const city = expected.cities[id];
+      const target = pose.length ? cameraPose(pose.join(",")) : undefined;
       assert.ok(
-        city && (!pose.length || (pose.length === 3 && pose.every((x) => x && Number.isFinite(+x)))),
-        "Expected city or city,lat,lon,heading",
+        expected.cities[id] && (!pose.length || (pose.length >= 3 && target)),
+        "Expected city or city,lat,lon,heading[,travel]",
       );
+      const city = (target && region(Object.values(expected.cities), target)) ?? expected.cities[id];
       await page.goto(new URL("?map&street=" + id + "#" + pose.join(","), site).href);
-      await settled(id);
+      await settled(city.id);
       const link = await page.locator("#compare").getAttribute("href");
-      const path = join(out, i + "-" + id + ".png");
+      const path = join(out, i + "-" + city.id + ".png");
       await page.addStyleTag({ content: "#root > :not(#streetview){opacity:0!important}" });
       await page.screenshot({ path });
       console.log(path, city.graph, await page.locator("#road").textContent(), link);
     }
+  } else if (args.includes("--pick")) {
+    await picker();
   } else if (args.includes("--rides")) {
     await rides();
   } else {
@@ -210,6 +234,7 @@ try {
     await settled("bern");
     assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
     console.log("Street controls and retry passed.", before, "initial ranges.", ranges, "total.");
+    await picker();
     await page.setViewportSize({ width: 890, height: 580 });
     for (const end of ["max", "min"]) {
       await page.goto(new URL("?map&street#333", site).href);

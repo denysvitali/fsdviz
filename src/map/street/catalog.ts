@@ -111,8 +111,14 @@ export function neighbors(cities: City[], current: City) {
   };
 }
 
-export function point({ lat, lon }: Location, bearing: number) {
-  return [lat.toFixed(7), lon.toFixed(7), (((bearing % 360) + 360) % 360).toFixed(1)].join(",");
+const azimuth = (angle: number) => (((angle % 360) + 360) % 360).toFixed(1);
+
+export function point({ lat, lon }: Location, bearing: number, travel?: number) {
+  const values = [lat.toFixed(7), lon.toFixed(7), azimuth(bearing)];
+  // Looking sideways or backwards must not move a shared camera to the
+  // other carriageway. Older links use the viewing angle for both.
+  if (travel !== undefined && azimuth(travel) !== values[2]) values.push(azimuth(travel));
+  return values.join(",");
 }
 
 export function link(city: string, where?: Location, bearing = 0) {
@@ -121,9 +127,9 @@ export function link(city: string, where?: Location, bearing = 0) {
 
 export function pose(hash: string) {
   const values = hash.replace(/^#/, "").split(",");
-  if (values.length < 2 || values.some((v) => !v || !Number.isFinite(+v))) return;
-  const [lat, lon, bearing = 0] = values.map(Number);
-  if (Math.abs(lat) <= 85 && Math.abs(lon) <= 180) return { lat, lon, bearing };
+  if (values.length < 2 || values.length > 4 || values.some((v) => !v || !Number.isFinite(+v))) return;
+  const [lat, lon, bearing = 0, travel] = values.map(Number);
+  if (Math.abs(lat) <= 85 && Math.abs(lon) <= 180) return { lat, lon, bearing, travel };
 }
 
 export async function catalog(): Promise<City[]> {

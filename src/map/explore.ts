@@ -1,4 +1,5 @@
 import {listRides} from "./street/ride";
+import { streetPicker } from "./street/pick";
 import { catalog as districts, destinations, link, region, type City } from "./street/catalog";
 import { architecture } from "./buildings";
 import { aerial } from "./imagery";
@@ -40,11 +41,16 @@ root.innerHTML = `
   <section class="glass panel" id="streets" hidden>
     <h2>Explore streets</h2>
     <button id="center-road" hidden>Enter at map centre</button>
+    <button id="pick-road" disabled>Pick a road on the map</button>
     <div id="street-list"></div>
     <div id="map-rides"></div>
     <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
     <small id="streets-info">Loading street coverage…</small>
   </section>
+  <div id="picking" class="glass" hidden>
+    <span role="status">Loading streets…</span>
+    <button title="Stop picking streets" aria-label="Stop picking streets">×</button>
+  </div>
   <section class="glass panel" id="options" hidden>
     <h2>Map layers</h2>
     <label><input id="photo" type="checkbox" checked>Aerial imagery</label>
@@ -59,7 +65,7 @@ root.innerHTML = `
   <section class="glass panel" id="guide" hidden>
     <h2>Explore the map</h2>
     <p>Drag to move. Scroll or pinch to zoom. Right-drag or use two fingers to tilt and rotate.</p>
-    <p><b>Street</b> opens a connected road network. Choose a city or enter at the map centre inside a published area.</p>
+    <p><b>Street</b> opens a connected road network. Pick a city or choose a blue road on the map. Zoom in for individual streets.</p>
     <p><b>Fly</b> moves forward. Drag or press Escape to stop.</p>
     <dl><dt>W / S</dt><dd>Forward / reverse</dd><dt>A / D</dt><dd>Turn</dd><dt>Q / E</dt><dd>Tilt</dd></dl>
     <small>Share the current viewpoint by copying the address bar. Map providers see the area in view.</small>
@@ -94,6 +100,8 @@ tilt.classList.add("maplibregl-ctrl");
 map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
 map.addControl(new ScaleControl({ maxWidth: 100 }));
 let coverage: City[] = [];
+let pick: ReturnType<typeof streetPicker> | undefined;
+const styleReady = map.once("style.load");
 void districts().then(list=>{
   coverage=list;
   listRides(el("map-rides"),list);
@@ -106,12 +114,20 @@ void districts().then(list=>{
   }
   el("streets-info").textContent="Choose an area, then ride, turn at junctions or tap the inset map to jump to another street.";
   refresh();
+  void styleReady.then(()=>{
+    const button=el<HTMLButtonElement>("pick-road");
+    pick=streetPicker(map,coverage,el("picking"),button);
+    button.onclick=()=>{ closeMenus(); stop(); pick?.(true); };
+    if(new URLSearchParams(location.search).has("pick")) button.click();
+  });
 }).catch(()=>{el("streets-info").textContent="Street coverage could not be loaded. The waterfront survey is still available.";});
 const stop = flight(map, el("fly"));
+el("fly").addEventListener("click",()=>pick?.(false));
 const menus = ["places", "street", "layers", "help"].map(id => {
   const button = el(id);
   const panel = el(button.getAttribute("aria-controls")!);
   button.onclick = () => {
+    pick?.(false);
     const open = panel.hidden;
     closeMenus();
     if (open) {
@@ -137,6 +153,7 @@ document.addEventListener("keydown", e => {
 });
 function visit(camera: ReturnType<typeof viewpoint>) {
   closeMenus();
+  pick?.(false);
   stop();
   map.flyTo({ ...camera, duration: 1800 });
 }

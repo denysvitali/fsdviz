@@ -44,6 +44,7 @@ root.innerHTML = `
     <small id="search-status" role="status" hidden></small>
     <div id="cities"></div>
     <div id="rides"></div>
+    <a class="survey-link" id="pick-map" href="?map&pick">Pick a road on the map ↗</a>
     <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
     <small id="extent"></small>
     <small>Drag to look around. W and S move, A and D select a turn. Space starts or stops the ride. Tap the inset map to jump.</small>
@@ -92,7 +93,7 @@ const localCredits: Record<string, string> = {
   vienna: "Datenquelle: Stadt Wien – data.wien.gv.at · CC BY 4.0",
   berlin: "Geoportal Berlin",
   stuttgart: "LGL-BW (2026) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de",
-  como: "Regione Lombardia · DBGT 2.0 · CC BY 4.0",
+  como: "Regione Lombardia · DBGT 2.0 · MASAF / AgEA 2024 · CC BY 4.0",
 };
 function describe() {
   document.title = city.name + " streets · FSD Replay";
@@ -285,14 +286,14 @@ function expand(open: boolean) {
   redraw();
 }
 
-function jump(position: Position, heading?: number) {
+function jump(position: Position, heading?: number, travel = heading) {
   jumping?.abort();
   jumping = undefined;
   leave();
   stop();
   showPanel(false);
   expand(false);
-  trip = new Journey(network, network.nearest(position, heading));
+  trip = new Journey(network, network.nearest(position, travel));
   yaw = heading === undefined ? 0 : turnAngle((heading - trip.camera().bearing) * radians);
   pitch = -2 * radians;
   ready = false;
@@ -302,7 +303,7 @@ function jump(position: Position, heading?: number) {
 
 // Keep the current scene usable until the destination can be drawn. A newer
 // jump, including a local one or the browser's back button, takes precedence.
-async function jumpTo(target: City, position: Position, heading?: number): Promise<boolean> {
+async function jumpTo(target: City, position: Position, heading?: number, travel = heading): Promise<boolean> {
   if (target !== city) {
     stop();
     jumping?.abort();
@@ -327,16 +328,16 @@ async function jumpTo(target: City, position: Position, heading?: number): Promi
     }
     jumping = undefined;
   }
-  jump(position, heading);
+  jump(position, heading, travel);
   return true;
 }
 
 function start() {
   const [lat, lon, bearing] = starts[city.id] ?? [city.lat, city.lon, 0];
-  const target = pose(location.hash) ?? { lat, lon, bearing };
+  const target = pose(location.hash) ?? { lat, lon, bearing, travel: undefined };
   const owner = region(regions, target) ?? city;
-  if (owner !== city) return jumpTo(owner, project(owner, target), target.bearing);
-  jump(project(owner, target), target.bearing);
+  if (owner !== city) return jumpTo(owner, project(owner, target), target.bearing, target.travel);
+  jump(project(owner, target), target.bearing, target.travel);
   if (params.has("ride")) {
     params.delete("ride");
     history.replaceState(null, "", link(city.id, target, target.bearing));
@@ -452,8 +453,9 @@ function draw(time: number) {
   const bearing = heading * degrees;
   compare.href = panorama(here, camera);
   overview.href = `?map#17/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/${bearing.toFixed(1)}/55`;
+  el<HTMLAnchorElement>("pick-map").href = `?map&pick#14/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/0/0`;
   if (!guide && ((!cruise && !moving) || time - savedAt > 800)) {
-    const target = point(here, bearing);
+    const target = point(here, bearing, p.bearing);
     if (target !== bookmark) {
       history.replaceState(null, "", link(city.id) + "#" + target);
       bookmark = target;

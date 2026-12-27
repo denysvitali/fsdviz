@@ -1,6 +1,37 @@
 import { expect, it } from "vitest";
-import { coordinates, destinations, link, neighbors, pose, project, region, type City } from "./catalog";
+import { coordinates, destinations, link, neighbors, point, pose, project, region, type City } from "./catalog";
 import { at, Journey, Network, turnAngle, type Graph } from "./network";
+import { extent, roadLayer } from "./pick";
+
+it("shows selectable road segments only inside their owner and snaps onto a legal direction", () => {
+  const city = {
+    id: "zurich",
+    core: [8580, 5736, 8582, 5738],
+    lat: 47.383473872,
+    lon: 8.54736328125,
+    radius: 2048,
+  } as City;
+  const [[west, north], , [east, south], , close] = extent(city);
+  expect(close).toEqual([west, north]);
+  expect(south).toBeLessThan(city.lat);
+  expect(north).toBeGreaterThan(city.lat);
+  const layer = roadLayer(city, {
+    names: ["Test"],
+    edges: [
+      [1, 2, 1, 0, 610, [-200000, 0, 0, 0, 0, 0, 200000, 0, 0]],
+      [3, 4, 0, 0, 610, [190000, 0, -10000, 190000, 0, 10000]],
+    ],
+    tiles: {},
+  });
+  expect(layer.lines).toEqual([[[west, city.lat], [city.lon, city.lat], [east, city.lat]]]);
+  expect(layer.pick(coordinates(city, {x: 1900, z: 20}), 0, 5)).toBeUndefined();
+  expect(layer.pick(coordinates(city, {x: 12, z: 40}), 0, 10)).toBeUndefined();
+  const picked = layer.pick(coordinates(city, {x: 12, z: 3}), 270, 8)!;
+  expect(picked.distance).toBeCloseTo(3);
+  const landing = pose(new URL(picked.href, "https://example.org/").hash)!;
+  expect(landing.bearing).toBe(90);
+  expect(project(city, landing).z).toBeCloseTo(0, 1);
+});
 
 // Main runs north, split at node 1. A bridge crosses above it without
 // connecting. The first junction is node 2. Coordinates are centimetres.
@@ -212,6 +243,21 @@ it("rejects invalid shared coordinates and leaves a missing bearing at north", (
     expect(pose(hash)).toBeUndefined();
   }
   expect(pose("#47.37,8.54")).toEqual({ lat: 47.37, lon: 8.54, bearing: 0 });
+});
+
+it("keeps the travel lane when a shared camera is turned around", () => {
+  const network = new Network({
+    names: ["Main"],
+    edges: [[0, 1, 0, 0, 640, [0, 0, 10000, 0, 0, 0], 160, 160]],
+    tiles: {},
+  });
+  const where = { lat: 47.37, lon: 8.54 };
+  expect(point(where, 15, 375)).toBe("47.3700000,8.5400000,15.0");
+  const saved = pose("#" + point(where, -180, 0))!;
+  const trip = new Journey(network, network.nearest({ x: 0, z: 50 }, saved.travel));
+  expect(saved.bearing).toBe(180);
+  expect(trip.camera().x).toBeCloseTo(1.6);
+  expect(pose("#47,8,180,0,0")).toBeUndefined();
 });
 
 it("uses the owning rectangle for links and a buffer when riding along a border", () => {
