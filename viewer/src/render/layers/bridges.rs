@@ -17,7 +17,7 @@ pub mod tunnel;
 
 use super::barriers::{Soffit, Tube};
 use super::buildings_fit::Affine2;
-use super::buildings_mesh::{tile_bounds, Plan, TileFrame};
+use super::buildings_mesh::{tile_bounds, GroundKey, Plan, TileFrame};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::geometry::{self, length};
 use crate::analysis::pose::{drive_poses, with_poses, PoseSample, Poses};
@@ -388,7 +388,7 @@ pub struct Overpasses {
     pub astray: Vec2,
     /// Bumps with every plan.
     pub revision: u64,
-    tiles: Vec<TileId>,
+    tiles: Vec<GroundKey>,
     sink: bool,
     /// The `Nearby::revision` the galleries were found in.
     details: u64,
@@ -449,7 +449,7 @@ impl Overpasses {
         let Look { geo, pose, live, dt, sink, astray, .. } = *look;
         let car = Vec2::new(pose.east as f32, pose.north as f32);
         let away = geo.to_scene(self.anchor.0, self.anchor.1).length();
-        let same = self.basis.is_some() && self.sink == sink && away < MOVE && self.tiles.iter().copied().eq(plans.clone().map(|p| p.tile));
+        let same = self.basis.is_some() && self.sink == sink && away < MOVE && self.tiles.iter().copied().eq(plans.clone().map(|p| p.ground_key));
         let anchor = if same { self.anchor } else { geo.car() };
         let Some(basis) = basis(geo, pose, anchor) else { return };
         let moved = self.basis.is_none_or(|old| [[0., 0.], [100., 0.], [0., 100.]].iter().any(|d| {
@@ -464,7 +464,7 @@ impl Overpasses {
         if live || plan || astray != self.applied { (self.basis, self.applied) = (Some(basis), astray); }
         if plan {
             (self.anchor, self.sink) = (anchor, sink);
-            self.tiles = plans.clone().map(|p| p.tile).collect();
+            self.tiles = plans.clone().map(|p| p.ground_key).collect();
             self.revision += 1;
             self.route = self.driven(look);
             let sources: Vec<Source> = plans.clone().map(|plan| {

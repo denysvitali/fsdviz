@@ -247,6 +247,28 @@ struct Tile {
 #[cfg(any(test, feature = "native"))]
 const FACADES: &[u8] = include_bytes!("../../../../assets/landscape/facades.webp");
 
+#[cfg(feature = "native")]
+#[derive(Debug, PartialEq)]
+enum Atlas { Facades, Palazzo }
+
+#[cfg(feature = "native")]
+type Uploads = std::sync::mpsc::Receiver<(Atlas, image::RgbaImage)>;
+
+/// Start during AP warm-up. A separate thread lets the building worker
+/// plan incoming tiles while the WebP images decode.
+#[cfg(feature = "native")]
+fn decode_atlases(limit: u32) -> Option<Uploads> {
+    const PALAZZO: &[u8] = include_bytes!("../../../../assets/landscape/palazzo.webp");
+    let (tx, uploads) = std::sync::mpsc::sync_channel(2);
+    std::thread::Builder::new().name("facades".into()).spawn(move || {
+        for (kind, bytes, edge) in [(Atlas::Facades, FACADES, 768), (Atlas::Palazzo, PALAZZO, 1024)] {
+            let Ok(image) = crate::render::texture::decode_rgba(bytes, "image/webp", edge.min(limit)) else { continue };
+            if tx.send((kind, image)).is_err() { break; }
+        }
+    }).ok()?;
+    Some(uploads)
+}
+
 #[cfg(target_arch = "wasm32")]
 enum Atlas {
     Idle,
@@ -256,6 +278,8 @@ enum Atlas {
 
 pub struct BuildingsPainter {
     pages: Pages,
+    #[cfg(feature = "native")]
+    uploads: Option<Uploads>,
     #[cfg(target_arch = "wasm32")]
     atlas: Atlas,
     #[cfg(target_arch = "wasm32")]
@@ -308,26 +332,44 @@ impl BuildingsPainter {
         bindings.push((15, Binding::Texture));
         let layout = kit.layout("buildings", &bindings);
         let photo = Orthophoto::shared(photo, &kit);
-        // A single shared atlas for the whole town (3 MiB with mips).
-        // Native uploads it once with the rest of the warm-up textures.
-        #[cfg(feature = "native")]
-        let facades = pollster::block_on(crate::render::texture::decode(
-            &kit.device, &kit.queue, &kit.mips, FACADES, "image/webp", true, 768,
-        )).map_or_else(|_| kit.solid([255; 4]), |t| t.create_view(&Default::default()));
-        #[cfg(target_arch = "wasm32")]
-        let facades = kit.solid([255; 4]);
-        let palazzo = kit.solid([255; 4]);
+        // The placeholder selects procedural windows until the atlases
+        // arrive. Both stay resident across mode and target changes.
+        let placeholder = kit.solid([255; 4]);
         BuildingsPainter {
             pages: Pages::new("buildings", &[size_of::<Vertex>()], [128 << 10, 192 << 10]),
+            #[cfg(feature = "native")]
+            uploads: decode_atlases(kit.device.limits().max_texture_dimension_2d),
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
             #[cfg(target_arch = "wasm32")]
             palazzo_atlas: Atlas::Idle,
-            facades,
-            palazzo,
+            facades: placeholder.clone(),
+            palazzo: placeholder,
             bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines: Default::default(), map_only: false,
             tiles: Vec::new(), order: Vec::new(), open: Vec::new(), visible: false, shadows: false,
         }
+    }
+
+    /// Poll even while hidden. Limit the GPU work to one atlas per tick.
+    #[cfg(feature = "native")]
+    pub fn upload_facade(&mut self) -> bool {
+        let Some(rx) = &self.uploads else { return false };
+        let (kind, image) = match rx.try_recv() {
+            Ok(pair) => pair,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.uploads = None;
+                return false;
+            }
+        };
+        let texture = self.kit.mips.upload_rgba(&self.kit.device, &self.kit.queue, &image, true);
+        let view = texture.create_view(&Default::default());
+        match kind {
+            Atlas::Facades => self.facades = view,
+            Atlas::Palazzo => self.palazzo = view,
+        }
+        self.rebind();
+        true
     }
 
     /// Bind the facade atlases once for all resident tiles, including those
@@ -355,13 +397,15 @@ impl BuildingsPainter {
         }
         let (p1, c1) = step(&self.kit, &mut self.atlas, &mut self.facades, "facades", 768);
         let (p2, c2) = step(&self.kit, &mut self.palazzo_atlas, &mut self.palazzo, "palazzo", 1024);
-        if c1 || c2 {
-            for i in 0..self.tiles.len() {
-                let t = &self.tiles[i];
-                self.tiles[i].group = self.group(&t.uniform, &t.parts);
-            }
-        }
+        if c1 || c2 { self.rebind(); }
         p1 || p2
+    }
+
+    fn rebind(&mut self) {
+        for i in 0..self.tiles.len() {
+            let t = &self.tiles[i];
+            self.tiles[i].group = self.group(&t.uniform, &t.parts);
+        }
     }
 
     fn group(&self, uniform: &wgpu::Buffer, parts: &wgpu::Texture) -> wgpu::BindGroup {
@@ -638,6 +682,14 @@ impl Painter for BuildingsPainter {
             self.bridges.draw(pass, false);
         }
     }
+}
+
+#[cfg(all(test, feature = "native"))]
+#[test]
+fn native_facade_worker_returns_each_atlas_once_at_the_browser_resolution() {
+    let uploads = decode_atlases(2048).unwrap();
+    let loaded = uploads.into_iter().map(|(kind, image)| (kind, image.dimensions())).collect::<Vec<_>>();
+    assert_eq!(loaded, [(Atlas::Facades, (768, 768)), (Atlas::Palazzo, (1024, 1024))]);
 }
 
 #[cfg(all(test, feature = "native"))]

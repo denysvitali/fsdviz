@@ -15,7 +15,7 @@ pub mod town;
 pub mod walks;
 
 use super::bridges::{Overhead, ALONGSIDE};
-use super::buildings_mesh::Plan;
+use super::buildings_mesh::{GroundKey, Plan};
 use super::laid::streets::{Mapped, REACH};
 use crate::analysis::crossings::Zebra;
 use crate::analysis::geo::GeoFrame;
@@ -100,7 +100,7 @@ fn follows(a: Vec2, b: Vec2, route: &[Vec2]) -> bool {
 #[derive(Clone, Default, PartialEq)]
 struct Source {
     /// In no order of nearness: that changes on the way.
-    tiles: Vec<TileId>,
+    tiles: Vec<GroundKey>,
     /// The `Nearby::content`. A new cut about the car changes nothing: the
     /// near map lies within any, and the far one is in the haze past it.
     details: u64,
@@ -248,8 +248,8 @@ impl StreetMap {
         let (lat, lon) = geo.car();
         let [near, held] = [0., HELD].map(|more| around(lat, lon, f64::from(FAR_REACH) + more, 14, 16));
         let old = self.near.source.tiles.clone();
-        let features = loaded.clone().filter_map(|(_, plan)| plan).filter(move |p| near.contains(&p.tile) || held.contains(&p.tile) && old.contains(&p.tile));
-        let mut tiles: Vec<_> = features.clone().map(|p| p.tile).collect();
+        let features = loaded.clone().filter_map(|(_, plan)| plan).filter(move |p| near.contains(&p.tile) || held.contains(&p.tile) && old.iter().any(|k| k.id == p.tile));
+        let mut tiles: Vec<_> = features.clone().map(|p| p.ground_key).collect();
         tiles.sort_unstable();
         // Not one from before the first tile came, nor of another place.
         let useful = |level: &Level, grid: Grid| level.away(geo) < grid.span() * 0.25 && (tiles.is_empty() || !level.source.tiles.is_empty());
@@ -420,6 +420,43 @@ mod tests {
         whole.update(&geo, |_| vec![], loaded(&plans), &details, || true);
         assert_eq!((paused.revision(), paused.networks().count()), (3, 2));
         assert!(paused.near.pixels == whole.near.pixels && paused.near.land.cover == whole.near.land.cover);
+    }
+
+    #[test]
+    fn a_late_basemap_replaces_regional_ground_once_even_when_paused() {
+        use crate::scenery::{details::Details, mvt::ground::{Areas, Patch, Surface}, region::Region};
+        let id = TileId::containing(0.82, 0.3, 14);
+        let geo = drive(id, 300, 0.)(30.);
+        let survey = Details {
+            regional: Some(Region {
+                bounds: [[0., 0.], [1., 1.]], buildings: Some(Default::default()), ..Default::default()
+            }),
+            roads: vec![network::tests::road(Class::Residential, false, &[[0.46, 0.5], [0.54, 0.5]])],
+            ..Default::default()
+        };
+        let surveyed = Plan::regional(id, None, &survey).unwrap();
+        let land = Areas {
+            points: vec![[-20., -20.], [20., -20.], [20., 20.], [-20., 20.]],
+            rings: std::iter::once(0..4).collect(),
+            patches: vec![Patch::new(0..1, Surface::Water)],
+            ..Default::default()
+        };
+        let mut base = Plan::around(id, &Default::default(), land, vec![]);
+        base.roads.push(network::tests::road(Class::Residential, false, &[[-80., 35.], [80., 35.]]));
+        let merged = Plan::regional(id, Some(base), &survey).unwrap();
+        let nearby = Nearby::default();
+        let mut field = StreetMap::default();
+        for (revision, plan) in [(1, &surveyed), (2, &merged)] {
+            let mut frames = 0;
+            while field.update(&geo, |_| vec![], loaded([plan]), &nearby, || true) {
+                frames += 1;
+                assert!(frames < 100);
+            }
+            assert_eq!((field.revision(), field.known, field.town.version), (revision, revision, revision));
+            assert_eq!(field.wet(field.placement(&geo), [0., 0.]), revision == 2);
+        }
+        let again = Plan::regional(id, Some(merged), &survey).unwrap();
+        assert!(!field.update(&geo, |_| vec![], loaded([&again]), &nearby, || true));
     }
 
     #[test]

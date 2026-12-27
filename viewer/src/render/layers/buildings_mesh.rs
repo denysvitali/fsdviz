@@ -101,10 +101,22 @@ impl Part {
     }
 }
 
+/// Each input tile is immutable, but either the regional survey or the
+/// base map can arrive first. A building-only upgrade keeps this key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct GroundKey {
+    pub id: TileId,
+    base: bool,
+    survey_roads: bool,
+    survey_land: bool,
+    survey_tracks: bool,
+}
+
 /// A tile's buildings, ready to mesh and to test against the road.
 #[derive(Clone, Debug)]
 pub struct Plan {
     pub tile: TileId,
+    pub(super) ground_key: GroundKey,
     palette: &'static region::Palette,
     pub points: Vec<[f32; 2]>,
     pub rings: Vec<Range<usize>>,
@@ -194,6 +206,8 @@ impl Plan {
         let local = |p: &[f32; 2]| frame.local(p[0], p[1]);
         let mut previous = previous;
         let mut land = previous.as_mut().map(|p| std::mem::take(&mut p.land)).unwrap_or_default();
+        let surveyed_land = land.patches.is_empty() && land.tracks.is_empty() && !details.land.patches.is_empty();
+        let surveyed_tracks = land.tracks.is_empty() && !details.land.tracks.is_empty();
         if land.patches.is_empty() && land.tracks.is_empty() {
             land = details.land.clone();
             land.points.iter_mut().for_each(|p| *p = local(p));
@@ -210,13 +224,19 @@ impl Plan {
         let mut plan = Self::around(tile, buildings, land, shops);
         if let Some(old) = previous {
             plan.keep_outside(&old, &frame, region.bounds);
+            plan.ground_key = old.ground_key;
             plan.bridges = old.bridges;
             plan.streets = old.streets;
             plan.roads = old.roads;
             plan.fuel = old.fuel;
+        } else {
+            plan.ground_key.base = false;
         }
+        plan.ground_key.survey_land |= surveyed_land;
+        plan.ground_key.survey_tracks |= surveyed_tracks;
         if plan.roads.is_empty() {
             plan.roads = details.roads.clone();
+            plan.ground_key.survey_roads = !plan.roads.is_empty();
             for road in &mut plan.roads {
                 road.line.iter_mut().for_each(|p| *p = local(p));
                 registration(&mut plan.streets, road);
@@ -268,6 +288,11 @@ impl Plan {
         }
         let bridges = super::bridges::Way::tile(&frame, roads.bridges);
         let mut plan = Plan {
+            ground_key: GroundKey {
+                id: tile,
+                base: !(ground.is_empty() && bridges.is_empty() && land.patches.is_empty() && land.tracks.is_empty()),
+                survey_roads: false, survey_land: false, survey_tracks: false,
+            },
             streets,
             roads: ground,
             land,

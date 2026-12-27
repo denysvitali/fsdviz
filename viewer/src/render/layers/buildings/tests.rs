@@ -69,8 +69,10 @@ fn regional_trams_fill_missing_tracks_once_and_preserve_base_rails() {
         base.land.rings.push(0..3);
         base.land.patches.push(Patch::new(0..1, Surface::Water));
         if with_track { base.land.track(vec![[10., 20.], [12., 20.]], 1.435, false, 1.); }
+        let mut ground = None;
         for _ in 0..2 {
             base = Plan::regional(id, Some(base), &region).unwrap();
+            assert_eq!(*ground.get_or_insert(base.ground_key), base.ground_key);
             assert_eq!(base.land.patches[0].surface, Surface::Water);
             assert_eq!(base.land.tracks.len(), 1);
             let track = &base.land.tracks[0];
@@ -96,9 +98,12 @@ fn partial_survey_replaces_crossing_footprints_once_and_preserves_the_base_conte
     });
     base.roads.push(road.clone());
     base.shops.push([400., 30.]);
-    let region = surveyed(blocks(&[(0.20, 17.), (0.494, 22.)]));
+    let mut region = surveyed(blocks(&[(0.20, 17.), (0.494, 22.)]));
+    region.land = Default::default();
+    let ground = base.ground_key;
     for _ in 0..2 {
         base = Plan::regional(id, Some(base), &region).unwrap();
+        assert_eq!(base.ground_key, ground);
         assert_eq!(base.parts.iter().map(|p| p.height).collect::<Vec<_>>(), [17., 22., 9.]);
         assert_eq!(base.chunks.iter().flatten().count(), 3);
         assert_eq!(base.bridges.len(), 1);
@@ -107,6 +112,43 @@ fn partial_survey_replaces_crossing_footprints_once_and_preserves_the_base_conte
         assert_eq!(base.shops, [[400., 30.]]);
         assert!(base.inside(2, frame.local(0.75, 0.41)));
         assert_eq!(base.clearance(frame.local(0.75, 0.41), 10.), 0.);
+    }
+}
+
+#[test]
+#[cfg(feature = "native")]
+fn worker_keeps_the_base_visible_and_queues_a_third_survey() {
+    use std::time::{Duration, Instant};
+    let mut decoder = decode::Decoder::default();
+    let (mut raw, mut ready) = (Vec::new(), Vec::new());
+    let ids = [0, 1, 2].map(|offset| TileId { x: zurich().x + offset, ..zurich() });
+    let survey = Rc::new(surveyed(blocks(&[(0.2, 19.)])));
+    let mut broken = surveyed(Buildings::default());
+    broken.regional.as_mut().unwrap().buildings = None;
+    for id in ids {
+        let base = Plan::new(id, &blocks(&[(0.2, 6.), (0.75, 11.)]));
+        let mut tile = Tile {
+            id, base: Base::Finished, regional: None, data: Data::Planned(base.into()),
+            fit: TileFit::default(), raised: Default::default(), to_local: None,
+        };
+        assert!(tile.remember(&survey));
+        assert!(!tile.remember(&survey));
+        assert!(!tile.remember(&Rc::new(broken.clone())));
+        decoder.finish(&tile, None, &mut ready);
+        let Data::Planned(old) = tile.data else { panic!("the displayed tile disappeared") };
+        assert_eq!(old.parts[0].height, 6.);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ready.len() < ids.len() {
+        assert!(Instant::now() < deadline);
+        decoder.poll(&ids, &mut raw, &mut ready);
+        std::thread::yield_now();
+    }
+    assert!(raw.is_empty());
+    for id in ids {
+        assert!(!decoder.pending(id));
+        let updated = ready.iter().find(|r| r.0 == id).unwrap().1.as_ref().unwrap();
+        assert_eq!(updated.parts.iter().map(|p| p.height).collect::<Vec<_>>(), [19., 11.]);
     }
 }
 

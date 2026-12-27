@@ -67,6 +67,16 @@ impl MipGen {
         }
         queue.submit([encoder.finish()]);
     }
+
+    /// Upload an image decoded on a worker. Native EGL calls remain on
+    /// the thread owning the render context.
+    #[cfg(feature = "native")]
+    pub(super) fn upload_rgba(&self, device: &wgpu::Device, queue: &wgpu::Queue, image: &image::RgbaImage, srgb: bool) -> wgpu::Texture {
+        let texture = image_texture(device, image.width(), image.height(), srgb);
+        write_pixels(queue, &texture, image);
+        self.generate(device, queue, &texture);
+        texture
+    }
 }
 
 /// A 1×1 texture of one colour (fallback for untextured materials).
@@ -173,6 +183,22 @@ pub async fn decode_luma(
     Ok((texture, luma.ok_or("no pixels")?))
 }
 
+#[cfg(feature = "native")]
+pub(super) fn decode_rgba(bytes: &[u8], mime: &str, max: u32) -> Result<image::RgbaImage, String> {
+    let format = image::ImageFormat::from_mime_type(mime).ok_or("Unknown model texture type")?;
+    let img = image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?;
+    Ok(if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.into_rgba8())
+}
+
+fn image_texture(device: &wgpu::Device, width: u32, height: u32, srgb: bool) -> wgpu::Texture {
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+    device.create_texture(&wgpu::TextureDescriptor {
+        mip_level_count: size.max_mips(wgpu::TextureDimension::D2), ..texture_2d("image", [width, height], format, usage)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn decode_with(
     device: &wgpu::Device,
@@ -205,39 +231,32 @@ async fn decode_with(
         image
     };
     #[cfg(feature = "native")]
-    let image = {
-        let format = image::ImageFormat::from_mime_type(mime).ok_or("Unknown model texture type")?;
-        let img = image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?;
-        let max = max_edge.min(device.limits().max_texture_dimension_2d);
-        if img.width().max(img.height()) > max { img.thumbnail(max, max) } else { img }.into_rgba8()
-    };
-    let size = wgpu::Extent3d { width: image.width(), height: image.height(), depth_or_array_layers: 1 };
-    let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-    let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        mip_level_count: size.max_mips(wgpu::TextureDimension::D2), ..texture_2d("image", [size.width, size.height], format, usage)
-    });
+    let image = decode_rgba(bytes, mime, max_edge.min(device.limits().max_texture_dimension_2d))?;
     #[cfg(feature = "native")]
-    let luma = keep.then(|| crate::scenery::snap::photo::Luma::from_rgba(size.width, size.height, &image));
+    let luma = keep.then(|| crate::scenery::snap::photo::Luma::from_rgba(image.width(), image.height(), &image));
     #[cfg(feature = "native")]
-    write_pixels(queue, &texture, &image);
+    let texture = mips.upload_rgba(device, queue, &image, srgb);
+    #[cfg(target_arch = "wasm32")]
+    let texture = image_texture(device, image.width(), image.height(), srgb);
     #[cfg(target_arch = "wasm32")]
     let mut luma = None;
     #[cfg(target_arch = "wasm32")]
     // Chromium can decode a 16-bit PNG (e.g. an exported plate) but
     // rejects the bitmap at copyExternalImageToTexture. Read back only those images. All others stay on GPU.
     if keep || (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(24) == Some(&16)) {
-        let rgba = rgba8(&image, size.width, size.height).inspect_err(|_| image.close())?;
+        let rgba = rgba8(&image, image.width(), image.height()).inspect_err(|_| image.close())?;
         write_pixels(queue, &texture, &rgba);
         if keep {
-            luma = Some(crate::scenery::snap::photo::Luma::from_rgba(size.width, size.height, &rgba));
+            luma = Some(crate::scenery::snap::photo::Luma::from_rgba(image.width(), image.height(), &rgba));
         }
     } else {
         super::gpu::copy_image(queue, wgpu::ExternalImageSource::ImageBitmap(image.clone()), &texture).inspect_err(|_| image.close())?;
     }
     // WebGL2 performs the copy at the next submit: close the bitmap after.
-    mips.generate(device, queue, &texture);
     #[cfg(target_arch = "wasm32")]
-    image.close();
+    {
+        mips.generate(device, queue, &texture);
+        image.close();
+    }
     Ok((texture, luma))
 }

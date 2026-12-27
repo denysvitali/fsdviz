@@ -4,7 +4,7 @@
 //! tile still on its way is None.
 use super::network::{self, Way};
 use super::walks::Side;
-use super::{Plan, Vec2};
+use super::{GroundKey, Plan, Vec2};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::winds;
@@ -190,12 +190,16 @@ impl Lane {
 
 /// What a tile was read from: to tell when it changes.
 enum Source {
-    /// How many points its houses have. None where the map has nothing.
-    Plan(Option<usize>),
+    /// House footprint count in points and which layers supply its ground.
+    Plan(Option<(usize, GroundKey)>),
     Details(Theme, Option<Rc<Details>>),
 }
 
 impl Source {
+    fn plan(plan: Option<&Plan>) -> Self {
+        Self::Plan(plan.map(|p| (p.points.len(), p.ground_key)))
+    }
+
     /// None for a tile's plan.
     fn theme(&self) -> Option<Theme> {
         match self {
@@ -231,7 +235,7 @@ struct Quarter {
 
 impl Quarter {
     fn of_plan(id: TileId, plan: Option<&Plan>) -> Self {
-        let mut new = Self::new(id, Source::Plan(plan.map(|p| p.points.len())));
+        let mut new = Self::new(id, Source::plan(plan));
         let Some(plan) = plan else { return new };
         new.settle(&plan.land, Vec2::from);
         let lanes = plan.roads.iter().filter(|r| r.class >= Class::Service && !r.unpaved).flat_map(|r| Lane::along(r, Vec2::from));
@@ -302,7 +306,7 @@ impl Town {
         let mut old = std::mem::take(&mut self.quarters);
         let before = (old.len(), self.coming);
         let (mut kept, mut ready) = (0, true);
-        let plans = plans.map(|(id, plan)| (id, plan, Source::Plan(plan.map(|p| p.points.len()))));
+        let plans = plans.map(|(id, plan)| (id, plan, Source::plan(plan)));
         let details_of = details.whole.iter().map(|(theme, id, all)| (*id, None, Source::Details(*theme, all.clone())));
         for (id, plan, source) in plans.chain(details_of) {
             let same = old.iter().position(|q| q.id == id && q.source.same(&source));

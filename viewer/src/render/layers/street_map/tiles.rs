@@ -5,7 +5,7 @@ use super::strokes::Style;
 use crate::render::layers::underpass::{Cuts, Decks};
 use crate::analysis::road_paint::{left_hand, paint_rules};
 use crate::analysis::route::local_position;
-use crate::render::layers::buildings_mesh::{tile_bounds, Plan};
+use crate::render::layers::buildings_mesh::{tile_bounds, GroundKey, Plan};
 use crate::scenery::details::{Class, Crossing, Details, Nearby, Road};
 use crate::scenery::TileId;
 use glam::Vec2;
@@ -18,9 +18,10 @@ const MARGIN: f32 = 30.;
 pub struct Tile {
     pub id: TileId,
     /// What the network was built from.
+    ground: GroundKey,
     sources: Vec<Rc<Details>>,
     /// The tiles around it when we looked for arcs there, with their details.
-    beside: Vec<(TileId, Vec<Rc<Details>>)>,
+    beside: Vec<(GroundKey, Vec<Rc<Details>>)>,
     /// What they hold of the roundabouts on our border.
     arcs: Vec<Road>,
     /// Its roads are those of the plain map, not of street details.
@@ -161,9 +162,9 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
             if all.regional.is_some() { *d == id } else { related(*d, id) && has_streets(all) }
         }).map(|d| &d.1);
         // Details withdrawn under load still describe the same streets.
-        let same = |t: &Tile| near.iter().all(|(_, d)| t.sources.iter().any(|s| Rc::ptr_eq(s, d)));
+        let same = |t: &Tile| t.ground == plan.ground_key && near.iter().all(|(_, d)| t.sources.iter().any(|s| Rc::ptr_eq(s, d)));
         let looked = |t: &Tile| next.iter().all(|p| {
-            t.beside.iter().any(|(id, seen)| *id == p.tile && streets(*id).all(|d| seen.iter().any(|s| Rc::ptr_eq(s, d))))
+            t.beside.iter().any(|(key, seen)| *key == p.ground_key && streets(key.id).all(|d| seen.iter().any(|s| Rc::ptr_eq(s, d))))
         });
         tiles.push(match kept {
             // Another new one is up to the next call.
@@ -172,13 +173,13 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
             kept => {
                 changed = true;
                 let [own, arcs] = roads(plan, &near, &next, details);
-                let beside = next.iter().map(|p| (p.tile, streets(p.tile).cloned().collect())).collect();
+                let beside = next.iter().map(|p| (p.ground_key, streets(p.tile).cloned().collect())).collect();
                 match kept {
                     // Most borders cut no roundabout.
                     Some(t) if same(&t) && t.arcs == arcs => Tile { beside, ..t },
                     _ => {
                         let (network, coarse) = (Rc::new(build(plan, &near, own.into_iter().chain(arcs.iter().cloned()))), !near.iter().any(|(_, d)| has_streets(d)));
-                        Tile { id: plan.tile, sources: near.into_iter().map(|n| n.1).collect(), beside, arcs, coarse, network, cuts: Cuts::default(), decks: Decks::default() }
+                        Tile { id: plan.tile, ground: plan.ground_key, sources: near.into_iter().map(|n| n.1).collect(), beside, arcs, coarse, network, cuts: Cuts::default(), decks: Decks::default() }
                     }
                 }
             }

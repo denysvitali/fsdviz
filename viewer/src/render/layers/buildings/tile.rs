@@ -16,6 +16,11 @@ pub enum Base {
 
 pub enum Data {
     Waiting,
+    // Keep the displayed plan readable while the native worker fits a
+    // newly arrived survey. The browser replaces it in a single frame.
+    #[cfg(feature = "native")]
+    Planned(std::sync::Arc<Plan>),
+    #[cfg(not(feature = "native"))]
     Planned(Box<Plan>),
     /// Missing tile, or nothing decodable.
     Empty,
@@ -53,6 +58,7 @@ impl Tile {
         true
     }
 
+    #[cfg(not(feature = "native"))]
     pub fn take_plan(&mut self) -> Option<Plan> {
         match std::mem::replace(&mut self.data, Data::Waiting) {
             Data::Planned(plan) => Some(*plan),
@@ -62,6 +68,7 @@ impl Tile {
 
     /// Apply the same coverage rule to an arriving survey, an asynchronous
     /// basemap decode and a late browser detail upgrade.
+    #[cfg(not(feature = "native"))]
     pub fn combine(&self, base: Option<Plan>) -> Option<Plan> {
         match &self.regional {
             Some(details) => Plan::regional(self.id, base, details),
@@ -130,6 +137,7 @@ impl Tile {
             (old.land, old.shops) = (plan.land, plan.shops);
             return None;
         }
+        plan.ground_key = old.ground_key;
         plan.streets = std::mem::take(&mut old.streets);
         plan.roads = std::mem::take(&mut old.roads);
         plan.bridges = std::mem::take(&mut old.bridges);

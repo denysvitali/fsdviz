@@ -328,7 +328,9 @@ impl SceneLayer for RealBuildings {
         // The AP pane builds its pipelines while hidden. They take over a
         // second on the car, and the first map tile arrives in Drive.
         #[cfg(feature = "native")]
-        self.painter(r);
+        if self.painter(r).borrow_mut().upload_facade() {
+            r.request_redraw();
+        }
         // The mode decides how much slow frames may drop.
         let (mode, hybrid_mix) = (f.layers.render_mode(), f.layers.hybrid_mix());
         if r.display_mode != mode || r.hybrid_mix != hybrid_mix {
@@ -426,8 +428,8 @@ impl SceneLayer for RealBuildings {
             }
             kept
         });
-        let mut decoded = Vec::new();
-        self.decoder.poll(&mut decoded);
+        let (mut decoded, mut ready) = (Vec::new(), Vec::new());
+        self.decoder.poll(&keep, &mut decoded, &mut ready);
         for &id in &wanted {
             let state = r.scenery.tile(TileKind::Buildings, id).1;
             if !self.tiles.iter().any(|t| t.id == id) {
@@ -444,6 +446,17 @@ impl SceneLayer for RealBuildings {
                 });
             }
             let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
+            #[cfg(feature = "native")]
+            {
+                // Never start another job for a tile until its previous
+                // plan has been installed. This also covers quick seeks
+                // away and back while a job is on the worker.
+                if self.decoder.pending(id) || ready.iter().any(|p| p.0 == id) {
+                    self.busy = true;
+                    continue;
+                }
+                if decoded.iter().any(|p| p.0 == id) { t.base = Base::Decoding; }
+            }
             match (t.base, state) {
                 (Base::Waiting, TileState::Ready(bytes)) if self.decoder.idle() => {
                     t.base = Base::Decoding;
@@ -459,7 +472,7 @@ impl SceneLayer for RealBuildings {
             let region = r.scenery.details.whole.iter().find(|(theme, key, _)| *theme == Theme::Region && *key == id);
             if let Some((_, _, Some(details))) = region {
                 if t.remember(details) && t.base != Base::Decoding {
-                    decoded.push((id, t.take_plan()));
+                    decoded.push((id, None));
                     continue;
                 }
             }
@@ -479,21 +492,26 @@ impl SceneLayer for RealBuildings {
                 }
             }
         }
-        if !decoded.is_empty() {
-            self.open.restart();
-            self.tiles.iter_mut().for_each(|t| t.fit.recount());
-        }
         for (id, plan) in decoded {
             let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
             if t.base == Base::Decoding { t.base = Base::Finished; }
-            t.data = match t.combine(plan) {
+            self.decoder.finish(t, plan, &mut ready);
+            self.busy = true;
+        }
+        if !ready.is_empty() {
+            self.open.restart();
+            self.tiles.iter_mut().for_each(|t| t.fit.recount());
+        }
+        for (id, plan) in ready {
+            let Some(t) = self.tiles.iter_mut().find(|t| t.id == id) else { continue };
+            t.data = match plan {
                 Some(plan) => {
                     self.residency.forget(id);
                     self.grove.borrow_mut().forget(id);
                     (t.fit, t.raised) = Default::default();
                     self.busy = true;
                     p.add_tile(id, &super::hillside::feet(&plan));
-                    Data::Planned(Box::new(plan))
+                    Data::Planned(plan.into())
                 }
                 _ => Data::Empty,
             };
@@ -576,6 +594,8 @@ impl SceneLayer for RealBuildings {
             let waiting = self.tiles.iter().filter(|t| nearby.contains(&t.id)).any(|t| {
                 #[cfg(target_arch = "wasm32")]
                 if !t.ready(f.quality) { return true; }
+                #[cfg(feature = "native")]
+                if matches!(t.data, Data::Empty) && self.decoder.pending(t.id) { return true; }
                 matches!(t.data, Data::Waiting)
             });
             r.scenery.wait_for_map(waiting || signature.pending || r.street_map.redrawing());

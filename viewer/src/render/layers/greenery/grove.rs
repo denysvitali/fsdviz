@@ -309,16 +309,22 @@ impl Grove {
             let step = if first { 1. } else { step };
             for root in c.roots() { root.grow(step); }
         }
-        self.measure(&models, look, jumped, past);
+        self.measure(&models, look, jumped, past, |p| covered(p, TRUNK));
         for (_, p) in &mut self.measured { p.root.grow(step); }
     }
 
     /// Adds the trees the car measured where the map has none. What stands
     /// at a building is one of its pillars.
-    fn measure(&mut self, models: &Models, look: &Look, jumped: bool, past: impl Fn(Vec2) -> Option<f32>) {
+    fn measure(&mut self, models: &Models, look: &Look, jumped: bool, past: impl Fn(Vec2) -> Option<f32>, covered: impl Fn(Vec2) -> bool) {
         let scene = |p: [f64; 2]| from_world(look.pose, p);
         if jumped || look.laid.is_none() { self.measured.clear(); }
-        self.measured.retain(|(at, _)| scene(*at).length() < REACH + 50.);
+        // Trunks inferred from a line of roadside detections can predate
+        // the measured kerb or a newly arrived street tile. Recheck them
+        // against the same road mask as planted trees on every update.
+        self.measured.retain(|(at, _)| {
+            let p = scene(*at);
+            p.length() < REACH + 50. && !covered(p)
+        });
         let new: Vec<_> = look.trunks.iter().filter(|t| !self.measured.iter().any(|(at, _)| (at[0] - t.at[0]).hypot(at[1] - t.at[1]) < 1.5)).collect();
         if new.is_empty() { return; }
         let mapped: Vec<Vec2> = self.chunks.iter().flat_map(|c| {
@@ -327,7 +333,7 @@ impl Grove {
         }).collect();
         for t in new {
             let at = scene(t.at);
-            if mapped.iter().any(|p| p.distance(at) < TWICE) || look.built.claims(t.at, t.along) { continue; }
+            if covered(at) || mapped.iter().any(|p| p.distance(at) < TWICE) || look.built.claims(t.at, t.along) { continue; }
             let mut tree = street_tree(t.at, t.apart);
             tree.prune(past(at).unwrap_or(0.));
             self.measured.push((t.at, tree));
@@ -665,7 +671,7 @@ mod tests {
         // A house at the second.
         let mut built = Built::default();
         built.set(vec![[(4., -26.), (9., -26.), (9., -30.), (4., -30.)].map(|(x, z)| world(x, z)).to_vec()], vec![]);
-        let course = crate::render::layers::laid::course::Course::of(|_| [9.; 2]);
+        let course = crate::render::layers::laid::course::Course::of(|p| [p.x.abs() - 3., 9.]);
         let mut grove = Grove { presence: 1., ..Grove::default() };
         let mut seen = |time, trunks: &[Trunk], laid: bool| {
             let laid = laid.then_some(Seen { course: &course, placement: [1., 0., 0., 0.] });
@@ -674,6 +680,8 @@ mod tests {
             grove.visit(&geo, &look, |at, p, shown| if shown > 0. { seen.push((at, p.radius)) }, |_, _, _, _| {});
             seen
         };
+        let on_road = [Trunk { at: world(1., -6.), along: [1., 0.], apart: 8. }];
+        assert!(seen(5.9, &on_road, true).is_empty());
         let first = seen(6., &trunks, true);
         assert_eq!(first.iter().map(|(at, _)| at.y.round() as i32).collect::<Vec<_>>(), [-20, -36, -44, -52]);
         assert!(first.iter().all(|(at, r)| (at.x - 5.).abs() < 0.01 && (2. ..3.7).contains(r)));
