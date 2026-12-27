@@ -400,7 +400,7 @@ mod tests {
         for i in 0..200 * 200 {
             let (x, y) = (f64::from(i % 200) * 0.5 + 0.2, f64::from(i / 200) * 0.5 + 0.2);
             let ground = 300. + 0.1 * x;
-            let crown = trees.iter().filter_map(|&[tx, ty, h, r]| { let d = (x - tx).hypot(y - ty) / r; (d < 1.).then(|| h * (1. - 0.4 * d * d)) }).fold(0., f64::max);
+            let crown = trees.iter().filter_map(|&[tx, ty, h, r]| { let d = (x - tx).hypot(y - ty) / r; (d < 1.).then_some(h * (1. - 0.4 * d * d)) }).fold(0., f64::max);
             if crown > 0. { point(e + x, n + y, ground + crown, PLANT); }
             if crown == 0. || i % 7 == 0 { point(e + x, n + y, ground, GROUND); }
         }
