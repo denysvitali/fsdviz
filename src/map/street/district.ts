@@ -6,6 +6,7 @@ import { woodland } from "./trees";
 import { Stream, asset, loadGraph, read, type Tile } from "./stream";
 import { project, type City, type Location, type Position } from "./catalog";
 import { Network } from "./network";
+import { detailSwitch, skyline } from "./skyline";
 
 async function backdrop(city: City, signal?: AbortSignal) {
   const [bytes, imagery] = await Promise.all([
@@ -144,17 +145,47 @@ export async function prepare(city: City, where: Location, signal: AbortSignal) 
 
 export async function district(scene: T.Scene, stream: Stream, redraw: () => void) {
   const { city } = stream;
+  const detail = detailSwitch();
   const [palette, park, initial] = await Promise.all([
     environment(
       scene,
       asset(city, city.shade, "webp"),
       city.radius,
       city.surface && asset(city, city.surface, "webp"),
+      detail.setup,
     ),
     parking(),
     backdrop(city),
   ]);
   let horizon = initial;
+  palette.lake.terrain(horizon.geometry, horizon.material.map!);
+  let distant: ReturnType<typeof skyline> | undefined;
+  let fetching: AbortController | undefined;
+  let attempted = false;
+
+  // Give the first navigable cell priority. Older packs and a missing or
+  // interrupted skyline retain the ordinary street mesh and terrain.
+  function loadSkyline(city: City) {
+    if (attempted || !city.skyline) return;
+    attempted = true;
+    const controller = (fetching = new AbortController());
+    read(city, city.skyline, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        distant = skyline(data, city);
+        scene.add(distant.mesh);
+        detail.enabled.value = true;
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) console.warn("Skyline unavailable", error);
+      })
+      .finally(() => {
+        if (fetching === controller) {
+          fetching = undefined;
+          redraw();
+        }
+      });
+  }
   scene.add(horizon);
   scene.fog = new T.FogExp2(0xbdd2e2, 0.0027);
   const plant = woodland(palette.leaves, palette.ground);
@@ -207,6 +238,12 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
       for (const tile of loaded.values()) tile.dispose();
       loaded.clear();
       failed.clear();
+      fetching?.abort();
+      fetching = undefined;
+      attempted = false;
+      distant?.dispose();
+      distant = undefined;
+      detail.enabled.value = false;
       horizon.removeFromParent();
       horizon.geometry.dispose();
       horizon.material.map?.dispose();
@@ -214,6 +251,7 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
       stream = next.stream;
       size = stream.city.tile;
       horizon = next.horizon;
+      palette.lake.terrain(horizon.geometry, horizon.material.map!);
       scene.add(horizon);
       palette.region(next.shade, stream.city.radius, next.cover);
       for (const { key, i, j, data } of next.tiles) insert(key, i, j, data);
@@ -249,8 +287,11 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
         shadowsDirty = false;
       }
       const keyAtCamera = Math.floor(x / size) + "," + Math.floor(z / size);
+      const ready = loaded.has(keyAtCamera);
+      if (ready) loadSkyline(stream.city);
+      distant?.update(camera, loaded);
       const remaining = cells.filter((c) => !loaded.has(c.key) && !failed.has(c.key)).length;
-      return { update, remaining, errors: failed.size, ready: loaded.has(keyAtCamera) };
+      return { update, remaining: remaining + Number(!!fetching), errors: failed.size, ready };
     },
     retry() {
       failed.clear();

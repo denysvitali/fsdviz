@@ -31,6 +31,8 @@ try {
   const errors = [];
   let ranges = 0;
   let failNext = false;
+  let blocked = "";
+  let failures = 0;
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("console", (message) => {
     if (/GL_INVALID|shader error|VALIDATE_STATUS/i.test(message.text())) errors.push(message.text());
@@ -42,6 +44,10 @@ try {
     const request = route.request();
     const url = request.url();
     if (url.startsWith("http") && !url.startsWith(site.href)) return route.abort();
+    if (blocked && url.endsWith(blocked)) {
+      failures++;
+      return route.fulfill({ status: 503, body: "Retry test" });
+    }
     if (url.includes("/streets/") && request.headers().range) {
       ranges++;
       if (failNext) {
@@ -66,6 +72,61 @@ try {
     assert.equal(new URL(page.url()).searchParams.get("street"), id);
     assert.deepEqual(errors, []);
   }
+
+  async function rides() {
+    const reverse = expected.cities.como?.rides?.find((r) => r.to === "lugano");
+    if (!reverse) return;
+    await page.setViewportSize({ width: 680, height: 422 });
+    await page.goto(new URL("?map&street=como&tour=lugano", site).href);
+    const tour = page.locator("#tour");
+    await tour.waitFor({ state: "visible" });
+    assert.equal(await tour.textContent(), "To Lugano · " + reverse.km.toFixed(1) + " km");
+    await page.locator("#play[aria-pressed=true]").evaluate((el) => el.click());
+    await settled("como");
+    const choice = page.locator("#choices button[aria-pressed=false]").first();
+    const exit = await choice.getAttribute("title");
+    await choice.click();
+    await tour.waitFor({ state: "hidden" });
+    assert.equal(await page.locator("#choices button[aria-pressed=true]").getAttribute("title"), exit);
+    assert.ok(!new URL(page.url()).searchParams.has("tour"));
+    console.log("Chose a different turn in Como and resumed free exploration.");
+
+    // A failed itinerary must not prevent the normal controls from working.
+    const ride = expected.cities.lugano.rides.find((r) => r.to === "como");
+    blocked = ride.file + ".bin";
+    await page.goto(new URL("?map&street=lugano&tour=como", site).href);
+    await settled("lugano");
+    assert.match(await tour.textContent(), /Route unavailable/);
+    assert.equal(await page.locator("#play").getAttribute("aria-pressed"), "false");
+    assert.equal(failures, 1);
+
+    // Approach the first handoff on Riva Paradiso. Retry on the current
+    // page, cross into the next region, then turn round and come back.
+    const other = "lugano-8598-5830";
+    blocked = expected.cities[other].graph + ".bin";
+    await page.goto(new URL("?map&street=lugano#45.981685,8.954843,173", site).href);
+    await page.locator("#retry:visible").waitFor();
+    let reloads = 0;
+    page.on("load", () => reloads++);
+    assert.ok(failures >= 2);
+    blocked = "";
+    await page.locator("#retry").click();
+    await settled("lugano");
+    await page.locator("#speed").evaluate((el) => {
+      el.click();
+      el.click();
+    });
+    for (const id of [other, "lugano"]) {
+      if (id === "lugano") await page.locator("#turn").click();
+      await page.locator("#play").evaluate((el) => el.click());
+      await page.waitForURL((url) => url.searchParams.get("street") === id);
+      await page.locator("#play[aria-pressed=true]").evaluate((el) => el.click());
+      await settled(id);
+      assert.equal(await page.locator("#road").textContent(), "Riva Paradiso");
+    }
+    assert.equal(reloads, 0);
+    console.log("Recovered from two 503s and rode across the boundary in both directions.");
+  }
   if (views.length) {
     const out = await mkdtemp(join(tmpdir(), "fsdviz-streets-"));
     for (const [i, view] of views.entries()) {
@@ -83,6 +144,8 @@ try {
       await page.screenshot({ path });
       console.log(path, city.graph, await page.locator("#road").textContent(), link);
     }
+  } else if (args.includes("--rides")) {
+    await rides();
   } else {
     await page.goto(new URL("?map", site).href);
     const list = page.locator("#street-list button");
@@ -117,6 +180,9 @@ try {
     await page.locator("#turn").click();
     await tick();
     assert.ok(Math.abs(direction - (await heading())) > 150);
+    // The first fork is on the northward approach.
+    await page.locator("#turn").click();
+    await tick();
     const choice = page.locator("#choices button[aria-pressed=false]").first();
     await choice.click();
     await page.locator("#speed").click();
@@ -129,7 +195,7 @@ try {
     await tick();
     assert.notEqual(start, position());
     await page.locator("#expand").click();
-    await page.locator("#mini").click({ position: { x: 69, y: 106 } });
+    await page.locator("#mini").click();
     await settled("lugano");
     assert.equal(await page.locator("#expand").getAttribute("aria-expanded"), "false");
     await page.setViewportSize({ width: 390, height: 844 });
@@ -162,6 +228,7 @@ try {
       await settled("lugano");
       console.log("Waterfront exit", end, await page.locator("#road").textContent());
     }
+    await rides();
   }
 } finally {
   await browser?.close();

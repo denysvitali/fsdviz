@@ -10,6 +10,7 @@ import {
   pose,
   project,
   radians,
+  region,
   starts,
   type City,
   type Position,
@@ -19,6 +20,7 @@ import { district, prepare } from "./district";
 import { minimap } from "./minimap";
 import { at, Journey, Network, turnAngle } from "./network";
 import { listRides, loadRide, type Ride } from "./ride";
+import { streetPicker } from "./search";
 import { loadGraph, Stream } from "./stream";
 import "../explore.css";
 import "./view.css";
@@ -34,13 +36,15 @@ root.innerHTML = `
   </nav>
   <section class="glass panel" id="destinations" hidden>
     <h2>Explore streets</h2>
+    <form id="go"><label for="find">Jump to a street</label>
+      <div><input id="find" type="search" autocomplete="off" enterkeyhint="go" required
+        role="combobox" aria-autocomplete="list" aria-controls="streets" aria-expanded="false"><button>Go</button></div>
+    </form>
+    <div id="streets" role="listbox" aria-label="Matching streets" hidden></div>
+    <small id="search-status" role="status" hidden></small>
     <div id="cities"></div>
     <div id="rides"></div>
     <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
-    <form id="go"><label for="find">Jump to a street</label>
-      <div><input id="find" type="search" autocomplete="off" list="streets" required><button>Go</button></div>
-      <datalist id="streets"></datalist>
-    </form>
     <small id="extent"></small>
     <small>Drag to look around. W and S move, A and D select a turn. Space starts or stops the ride. Tap the inset map to jump.</small>
     <small>Roads and buildings are reconstructed from public data. Paint, lanes and facades are approximate. For exploration only.</small>
@@ -74,7 +78,11 @@ const canvas = el<HTMLCanvasElement>("streetview");
 const status = el("status");
 const params = new URLSearchParams(location.search);
 const regions = await catalog();
-let city = regions.find((c) => c.id === params.get("street")) ?? regions[0];
+const saved = !params.has("tour") && pose(location.hash);
+// Bookmarks made before a city was subdivided still point at the original
+// city ID. Load the block owning the saved position before snapping to a road.
+let city = (saved ? region(regions, saved) : undefined) ??
+  regions.find((c) => c.id === params.get("street")) ?? regions[0];
 if (!city) throw Error("No streets available");
 const localCredits: Record<string, string> = {
   bern: "Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern",
@@ -167,6 +175,20 @@ type Crossing = {
   retryAt?: number;
 };
 let crossing: Crossing | undefined;
+let jumping: AbortController | undefined;
+
+function enter(target: City, data: Awaited<ReturnType<typeof prepare>>) {
+  world.enter(data);
+  city = target;
+  network = data.network;
+  crossing = undefined;
+  nearby = neighbors(regions, city);
+  lastChoice = bookmark = "";
+  savedAt = -Infinity;
+  mini = inset();
+  describe();
+  streetNames();
+}
 
 function crossBoundary() {
   if (!city.core) return;
@@ -201,17 +223,8 @@ function crossBoundary() {
   const data = crossing.data;
   const next = trip.transfer(data.network, (pos) => project(target, coordinates(city, pos)));
   if (!next) return;
-  world.enter(data);
-  city = target;
-  network = data.network;
+  enter(target, data);
   trip = next;
-  crossing = undefined;
-  nearby = neighbors(regions, city);
-  lastChoice = bookmark = "";
-  savedAt = -Infinity;
-  mini = inset();
-  describe();
-  streetNames();
 }
 
 function ride(active: boolean) {
@@ -255,7 +268,8 @@ function showPanel(open: boolean) {
   if (open) {
     stop();
     expand(false);
-  }
+    streetNames();
+  } else picker.close();
 }
 
 function expand(open: boolean) {
@@ -272,6 +286,8 @@ function expand(open: boolean) {
 }
 
 function jump(position: Position, heading?: number) {
+  jumping?.abort();
+  jumping = undefined;
   leave();
   stop();
   showPanel(false);
@@ -284,10 +300,43 @@ function jump(position: Position, heading?: number) {
   redraw();
 }
 
+// Keep the current scene usable until the destination can be drawn. A newer
+// jump, including a local one or the browser's back button, takes precedence.
+async function jumpTo(target: City, position: Position, heading?: number): Promise<boolean> {
+  if (target !== city) {
+    stop();
+    jumping?.abort();
+    crossing?.request.abort();
+    crossing = undefined;
+    const request = (jumping = new AbortController());
+    status.hidden = false;
+    status.textContent = "Loading " + target.name + "…";
+    try {
+      const data = await prepare(target, coordinates(target, position), request.signal);
+      if (jumping !== request) return false;
+      enter(target, data);
+    } catch (error) {
+      if (request.signal.aborted) return false;
+      console.warn("Street unavailable", error);
+      request.abort();
+      jumping = undefined;
+      bookmark = "";
+      leave("Street unavailable · Try again");
+      redraw();
+      return false;
+    }
+    jumping = undefined;
+  }
+  jump(position, heading);
+  return true;
+}
+
 function start() {
   const [lat, lon, bearing] = starts[city.id] ?? [city.lat, city.lon, 0];
   const target = pose(location.hash) ?? { lat, lon, bearing };
-  jump(project(city, target), target.bearing);
+  const owner = region(regions, target) ?? city;
+  if (owner !== city) return jumpTo(owner, project(owner, target), target.bearing);
+  jump(project(owner, target), target.bearing);
   if (params.has("ride")) {
     params.delete("ride");
     history.replaceState(null, "", link(city.id, target, target.bearing));
@@ -369,7 +418,7 @@ function forward(distance: number) {
 
 function draw(time: number) {
   frame = 0;
-  if (!trip) return;
+  if (!trip || jumping) return;
   const elapsed = previous ? Math.min(0.1, (time - previous) / 1000) : 0;
   previous = time;
   const key = (name: string) => Number(keys.has(name));
@@ -427,34 +476,10 @@ function resize() {
   redraw();
 }
 
+const picker = streetPicker(regions, search, el("streets"), el("search-status"), jumpTo);
 function streetNames() {
-  el("streets").replaceChildren(
-    ...[...network.byStreet.keys()].sort((a, b) => a.localeCompare(b)).map((name) => new Option(name, name)),
-  );
-  search.placeholder = "Street in " + city.name;
+  if (!panel.hidden) picker.open(city, network, at(trip.position, trip.position.distance));
 }
-streetNames();
-search.oninput = () => search.setCustomValidity("");
-el("go").onsubmit = (e) => {
-  e.preventDefault();
-  const q = search.value.toLocaleLowerCase().trim();
-  const names = [...network.byStreet.keys()];
-  const found =
-    names.find((n) => n.toLocaleLowerCase() === q) ?? names.find((n) => n.toLocaleLowerCase().includes(q));
-  if (!found || !q) {
-    search.setCustomValidity("Choose a street in " + city.name + ".");
-    search.reportValidity();
-    return;
-  }
-  const edges = network.byStreet.get(found)!;
-  const edge = edges.reduce((a, b) => (a.length > b.length ? a : b));
-  const d = edge.length * 0.5;
-  const p = at({ edge, flip: false }, d),
-    next = at({ edge, flip: false }, d + 3);
-  jump(p, Math.atan2(next.x - p.x, p.z - next.z) * degrees);
-  search.value = "";
-  search.blur();
-};
 el("places").onclick = () => showPanel(!!panel.hidden);
 el("expand").onclick = () => expand(!expanded);
 el("retry").onclick = () => {
@@ -513,6 +538,8 @@ canvas.addEventListener("pointerdown", () => {
 window.onkeydown = (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "Escape") {
+    jumping?.abort();
+    jumping = undefined;
     stop();
     showPanel(false);
     expand(false);

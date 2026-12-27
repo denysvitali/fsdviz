@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import shapely as geo
 import skyline
+import street_search
 import zstandard
 from city import TILE, City
 from google.protobuf.message import DecodeError
@@ -52,6 +53,22 @@ def check_coverage(cities):
                     f"Overlapping z14 tile {x},{y}: {owners[x, y]} and {slug}"
                 )
             owners[x, y] = slug
+
+
+def check_search(cities, directory):
+    """Older releases can omit search. Reject stale or misplaced indexes."""
+    groups = street_search.groups(cities)
+    for key, city in cities.items():
+        if "search" not in city:
+            continue
+        if key not in groups:
+            raise ValueError(f"Unexpected street search in {key}")
+        data = asset(directory / key, city["search"])
+        expected = street_search.index(
+            groups[key], lambda slug, digest: asset(directory / slug, digest)
+        )
+        if json.loads(gzip.decompress(data)) != expected:
+            raise ValueError(f"Inconsistent street search in {key}")
 
 
 def asset(directory, digest, ext="bin"):
@@ -261,6 +278,8 @@ def check(city, directory):
     ):
         raise ValueError(f"Invalid metadata for {city['id']}")
     region = check_live(city, load)
+    if "search" in city:
+        load(city["search"])
     if "skyline" in city:
         skyline.check(gzip.decompress(load(city["skyline"])), city["radius"])
     for item in city.get("rides", []):
@@ -386,6 +405,7 @@ def main():
     args = parser.parse_args()
     cities = catalog(args.directory)
     check_coverage(cities)
+    check_search(cities, args.directory)
     for city in args.cities or cities:
         if city not in cities:
             parser.error(f"Unknown city {city}")

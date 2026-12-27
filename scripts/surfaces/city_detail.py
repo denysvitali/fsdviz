@@ -13,6 +13,8 @@ import shapely as geo
 from city import TILE
 from scipy.spatial import cKDTree
 
+DOCKS = ("pontoon", "gangway", "landing")
+
 
 def read(city, directory):
     if directory is None:
@@ -87,7 +89,12 @@ class Detail:
         self.paint = {k: shapes[k].intersection(self.area) for k in ("white", "yellow")}
         self.props = defaultdict(list)
         for key, point, angle, size in props:
-            if key == "rail" or geo.contains_xy(self.walk, *point):
+            if (
+                key == "rail"
+                or key in DOCKS
+                or key == "pierhouse"
+                or geo.contains_xy(self.walk, *point)
+            ):
                 self.props[tuple(np.floor(point / TILE).astype(int))].append(
                     (key, point, angle, size)
                 )
@@ -159,8 +166,15 @@ class Detail:
             y = level(point[None, :])[0]
             if key == "drain":
                 y += 0.02
-            elif key == "pontoon":
-                y -= 0.95
+            elif key in DOCKS:
+                # Float on the local lake datum. The nearest road or coarse
+                # bank can be metres above the water surface.
+                k = scenery.water.nearest(p)
+                if k is None or p.distance(scenery.water.geometries[k]) > 2:
+                    continue
+                y = scenery.surface(k, point[None, :], level)[0] + (
+                    1.0 if key == "pontoon" else 0.62
+                )
             else:
                 # Surveyed promenades can run several metres past the kerb.
                 # Height from road distance alone buries grates and benches.

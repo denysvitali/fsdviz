@@ -132,6 +132,31 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
       }
       add(box, 0xd4c2a1, -1.85, 1.01, -1.75, 2.14, 2.05, 3.22);
       add(box, 0x45545b, -1.85, 1.68, -0.13, 1.68, 0.91, 0.05);
+    } else if (kind === "landing" || kind === "gangway") {
+      const half = kind === "landing" ? 1.57 : 0.7;
+      parent.scale.z = 1;
+      parent.updateMatrix();
+      add(box, 0x574e43, 0, -0.155, 0, 2 * half, 0.23, width);
+      const planks = Math.ceil(width / 0.24);
+      for (let i = 0; i < planks; i++)
+        add(
+          box,
+          [0x968575, 0x877562, 0x9b8975][i % 3],
+          0,
+          -0.025,
+          width * ((i + 0.5) / planks - 0.5),
+          2 * half - 0.07,
+          0.06,
+          width / planks - 0.008,
+        );
+      for (const side of [-1, 1]) {
+        add(box, steel, half * side, -0.06, 0, 0.045, 0.13, width);
+        for (const end of [-1, 1]) {
+          const offset = end * (width / 2 - 0.2);
+          add(pole, iron, half * side, -0.48, offset, 0.14, 2.25, 0.14);
+          add(pole, ivory, half * side, 0.6, offset, 0.15, 0.16, 0.15);
+        }
+      }
     } else if (kind === "pontoon") {
       add(box, 0x836c57, 0, 0, 0, 3.37, 0.41, 1.42);
       for (const s of [-1, 1]) {

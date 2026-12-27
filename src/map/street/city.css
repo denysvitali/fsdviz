@@ -18,6 +18,9 @@
 .city #cities [aria-current="true"] {
   background: #285881;
 }
+.city #cities {
+  margin-top: 12px;
+}
 .city #find {
   min-width: 0;
   width: 100%;
@@ -27,6 +30,21 @@
   border-radius: 10px;
   padding: 0 9px;
   font-size: 16px;
+}
+.city #streets button {
+  width: 100%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  justify-content: space-between;
+  gap: 8px;
+}
+.city #streets [aria-selected="true"] {
+  background: #285881;
+}
+.city #streets span {
+  color: #b9e3ff;
+  white-space: nowrap;
+  font-size: 12px;
 }
 .city #reset {
   padding: 0 13px;

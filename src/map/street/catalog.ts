@@ -22,6 +22,7 @@ export type City = {
   photo: string;
   surface?: string;
   skyline?: string;
+  search?: string;
   shade: string;
   elevation: string;
   core?: [number, number, number, number];

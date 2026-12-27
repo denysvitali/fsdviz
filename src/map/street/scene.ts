@@ -1,5 +1,5 @@
 import * as T from "three";
-import { environment, photo, surface, water } from "./environment";
+import { environment, photo, surface, type Environment } from "./environment";
 import { grove, plantings } from "./trees";
 import { metres } from "../riva";
 import { furniture, type Prop } from "./furniture";
@@ -21,7 +21,7 @@ async function file(name: string) {
   return r;
 }
 
-function land(scene: T.Scene, heights: Int16Array, image: T.Texture) {
+function land(scene: T.Scene, heights: Int16Array, image: T.Texture, palette: Environment) {
   const width = 6 * 4096 * metres;
   const g = new T.PlaneGeometry(width, width, 384, 384);
   g.rotateX(-Math.PI / 2);
@@ -36,7 +36,8 @@ function land(scene: T.Scene, heights: Int16Array, image: T.Texture) {
   mesh.receiveShadow = false;
   const waterPlane = new T.PlaneGeometry(8000, 8000);
   waterPlane.rotateX(-Math.PI / 2);
-  const lake = surface(waterPlane, water(), scene);
+  palette.lake.terrain(g, image);
+  const lake = surface(waterPlane, palette.lake.material, scene);
   lake.position.y = -1.48;
 }
 
@@ -76,7 +77,7 @@ export async function loadScene(scene: T.Scene) {
     environment(scene, "./riva/shade.webp"),
   ]);
   scene.fog = new T.FogExp2(0xa8c2d7, 0.000185);
-  land(scene, new Int16Array(heights), satellite);
+  land(scene, new Int16Array(heights), satellite, palette);
   const street = layout.facades.map((f) => facesRoute(f, layout.route));
   const designs = layout.facades.map((f, i) => {
     const building = layout.buildings[f[0]];

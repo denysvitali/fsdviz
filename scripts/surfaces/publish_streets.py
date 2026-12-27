@@ -18,6 +18,7 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import street_search
 from check_streets import asset, catalog, check, check_coverage, check_vectors
 
 # Keep in sync with the native regional reader in scenery/regional/mirror.rs.
@@ -46,7 +47,11 @@ def publish(sources, out, cities=None, hardlink=False, *, vectors_only=False):
     missing = set(names) - selected.keys()
     if missing:
         raise ValueError(f"Unknown cities: {', '.join(sorted(missing))}")
-    release = {slug: selected[slug][0] for slug in names}
+    # Search is derived from the final selection, including incremental
+    # updates to a single block and releases with a different group owner.
+    release = {slug: selected[slug][0].copy() for slug in names}
+    for city in release.values():
+        city.pop("search", None)
     if vectors_only:
         if out.is_symlink() or (out / "index.json").is_symlink():
             raise ValueError("The vector mirror cannot use symbolic links")
@@ -62,9 +67,11 @@ def publish(sources, out, cities=None, hardlink=False, *, vectors_only=False):
         raise ValueError("Vector-only sources require --vectors-only")
     check_coverage(release)
 
-    data = {"version": 1, "cities": release}
-    encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-    if vectors_only and len(encoded) > MAX_VECTOR_INDEX:
+    def encode():
+        data = {"version": 1, "cities": release}
+        return json.dumps(data, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+
+    if vectors_only and len(encode()) > MAX_VECTOR_INDEX:
         raise ValueError("Oversized vector index, select a smaller set with --cities")
 
     out.mkdir(parents=True, exist_ok=True)
@@ -80,6 +87,8 @@ def publish(sources, out, cities=None, hardlink=False, *, vectors_only=False):
                 raise ValueError(f"Expected a directory at {target}")
             (tmp / slug).mkdir()
             for digest, ext in validate(city, source):
+                if ext == "bin" and digest == city.get("search"):
+                    continue
                 name = f"{digest}.{ext}"
                 if vectors_only and (target / name).is_symlink():
                     raise ValueError(f"Unexpected symbolic link at {target / name}")
@@ -89,8 +98,18 @@ def publish(sources, out, cities=None, hardlink=False, *, vectors_only=False):
                 stage(source / name, tmp / slug / name, hardlink)
                 asset(tmp / slug, digest, ext)
 
+        for owner, members in street_search.groups(release).items():
+            from streets import compact, compressed
+            from streets import publish as store
+
+            rows = street_search.index(
+                members, lambda key, digest: asset(selected[key][1], digest)
+            )
+            if rows:
+                release[owner]["search"] = store(tmp / owner, compressed(compact(rows)))
+
         index = tmp / "index.json"
-        index.write_bytes(encoded)
+        index.write_bytes(encode())
         for slug in release:
             (out / slug).mkdir(exist_ok=True)
             for path in (tmp / slug).iterdir():

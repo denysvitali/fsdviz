@@ -200,6 +200,53 @@ def railings(props, lake, level):
     return result
 
 
+def landings(props, d, p, n):
+    """Surveyed docks at the small harbour. SWISSIMAGE 2024, 2717-1095.
+
+    The two ferry pontoons in OSM are separate structures farther north.
+    Endpoints here use the same station and offset frame as the lane survey.
+    """
+
+    def site(t, offset):
+        return np.array(
+            [
+                np.interp(t, d, a) + offset * np.interp(t, d, b)
+                for a, b in zip(p.T, n.T, strict=True)
+            ]
+        )
+
+    structures = []
+    gates = []
+    for kind, start, end in (
+        ("gangway", (397.1, 12.9), (397.1, 23.2)),
+        ("landing", (394.2, 24.6), (400.3, 24.6)),
+        ("gangway", (413.4, 17.0), (413.4, 24.1)),
+        ("landing", (410.3, 25.4), (416.6, 25.4)),
+        ("landing", (448.8, 17.4), (444.0, 32.2)),
+        ("gangway", (472.0, 12.4), (470.6, 26.2)),
+    ):
+        a, b = site(*start), site(*end)
+        x, z = (a + b) / 2
+        gates.append(geo.LineString([a, b]).buffer(0.78 if kind == "gangway" else 1.65))
+        structures.append(
+            [
+                kind,
+                round(float(x), 3),
+                -0.86,
+                round(float(z), 3),
+                round(float(np.arctan2(*(b - a))), 5),
+                round(float(np.linalg.norm(b - a)), 3),
+            ]
+        )
+    gates = geo.union_all(gates)
+    props[:] = [
+        obj
+        for obj in props
+        if obj[0] != "rail" or not geo.contains_xy(gates, obj[1], obj[3])
+    ]
+    props.extend(structures)
+
+
 def waterfront(cache, road, shape, guard, features):
     extent = geo.box(-405, -484, 705, 412)
     cover = ground.parcels((8599, 5828), cache, LOCAL, extent)
@@ -358,6 +405,7 @@ def compile_street(
     quays = railings(props, lake, level)
     fixtures.place(features, props, p, n, e, level, lake, asphalt, keep)
     ground_light(out, meshes, keep, [path(left), path(right), *quays], props)
+    landings(props, d, p, n)
     camera, normal = riva_paint.ride_path(d, p, n, e)
     data = {
         # Web Mercator origin (fractions of one world), metres per world,

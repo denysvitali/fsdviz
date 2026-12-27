@@ -1,5 +1,6 @@
 """End-to-end publisher tests with tiny, self-contained synthetic regions."""
 
+import gzip
 import json
 import struct
 import tempfile
@@ -12,7 +13,8 @@ from unittest.mock import patch
 import live
 import numpy as np
 import shapely as geo
-from check_streets import catalog
+import street_search
+from check_streets import asset, catalog, check_search
 from city import TILE, City
 from PIL import Image
 from publish_streets import publish
@@ -95,6 +97,59 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(list(catalog(self.out)), ["beta", "alpha"])
         self.assertEqual(catalog(self.out)["alpha"], self.new)
         self.assertTrue((self.out / photo).is_file())
+
+    def test_search_regenerates_for_the_published_group_only(self):
+        cities = catalog(self.a)
+        for item in cities.values():
+            item["group"] = "alpha"
+        index = self.a / "index.json"
+        index.write_bytes(compact({"version": 1, "cities": cities}))
+        published = publish([self.a], self.out, ["beta", "alpha"])
+        self.assertNotIn("search", published["beta"])
+        check_search(published, self.out)
+        key = published["alpha"]["search"]
+        rows = json.loads(gzip.decompress(asset(self.out / "alpha", key)))
+        self.assertEqual(
+            rows,
+            [["Road", "alpha", 0, -400, 900], ["Road", "beta", 0, -400, 900]],
+        )
+        # A changed graph in the second block updates the first block's index.
+        folder = self.a / "beta"
+        graph = json.loads(gzip.decompress(asset(folder, cities["beta"]["graph"])))
+        graph["names"][0] = "Auguststraße"
+        cities["beta"]["graph"] = store(folder, compressed(compact(graph)))
+        index.write_bytes(compact({"version": 1, "cities": {"beta": cities["beta"]}}))
+        changed = publish([self.out, self.a], self.out)
+        check_search(changed, self.out)
+        self.assertNotEqual(key, changed["alpha"]["search"])
+        changed["alpha"]["search"] = key
+        with self.assertRaisesRegex(ValueError, "Inconsistent street search"):
+            check_search(changed, self.out)
+        self.assertNotIn("search", publish([self.out], self.out, ["alpha"])["alpha"])
+
+    def test_search_ignores_apron_roads_and_prefers_through_streets(self):
+        city = City(
+            "alpha", "Alpha", "CH", 47.37, 8.54, 4096, [8580, 5736, 8582, 5738], "alpha"
+        )
+        left, top, right, bottom = city.core_bounds() * 100
+        x, z = round((left + right) / 2), round((top + bottom) / 2)
+
+        def edge(name, a, b, service=0):
+            return [0, 1, 1, name, 500, [a, 0, z, b, 0, z], 0, 0, 1, service]
+
+        graph = {
+            "names": ["Auguststraße", "Apron", ""],
+            "edges": [
+                edge(0, x - 2000, x + 2000, 1),
+                edge(0, x + 500, x - 500),
+                edge(1, round(left) - 200, round(left) - 100),
+                edge(2, x - 600, x + 600),
+            ],
+        }
+        self.assertEqual(
+            street_search.positions(city.metadata(), graph),
+            [["Auguststraße", "alpha", x, z, 2700]],
+        )
 
     def test_vector_mirror_omits_explorer_files_and_uninstalled_ride_endpoints(self):
         self.new["rides"] = [{"to": "beta"}]

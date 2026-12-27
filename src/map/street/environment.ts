@@ -1,4 +1,5 @@
 import * as T from "three";
+import { skySample, water } from "./water";
 import turf from "../../../assets/landscape/turf.webp?url";
 import asphalt from "../../../assets/landscape/asphalt.webp?url";
 import architectural from "../../../assets/landscape/bays.webp?url";
@@ -21,34 +22,6 @@ export function surface(geometry: T.BufferGeometry, material: T.Material, scene:
   mesh.receiveShadow = true;
   scene.add(mesh);
   return mesh;
-}
-
-// Suppress the subpixel ripples near the horizon, where they would alias.
-export function water() {
-  return new T.ShaderMaterial({
-    side: T.DoubleSide,
-    vertexShader: `varying vec3 world;
-      void main(){world=(modelMatrix*vec4(position,1.)).xyz;gl_Position=projectionMatrix*viewMatrix*vec4(world,1.);}`,
-    fragmentShader: `varying vec3 world;
-    void main(){
-      vec3 view=cameraPosition-world;
-      vec3 v=normalize(view);
-      vec2 p=world.xz;
-      float footprint=length(fwidth(p));
-      float fine=sin(p.y*23.+sin(p.x*1.37)*2.1)*.053+sin(p.y*46.+p.x*3.6)*.028;
-      float mid=sin(p.y*6.2+sin(p.x*.93+p.y*.73)*2.)*.023;
-      float ripples=fine*(1.-smoothstep(.05,.31,footprint))+mid*(1.-smoothstep(.12,1.3,footprint));
-      vec3 n=normalize(vec3(.2*ripples,1.,ripples));
-      float horizon=pow(1.-clamp(dot(v,n),0.,1.),5.);
-      vec3 light=normalize(vec3(66.,68.,31.));
-      vec3 r=reflect(-v,n);
-      float spec=pow(max(.0,dot(r,light)),260.);
-      vec3 c=mix(vec3(.013,.082,.097),vec3(.16,.32,.43),horizon)+vec3(.64,.6,.52)*spec;
-      c=mix(c,vec3(.43,.56,.63),smoothstep(500.,5800.,length(view)));
-      gl_FragColor=vec4(c,1.);
-      #include <colorspace_fragment>
-    }`,
-  });
 }
 
 // A light atlas in local metres keeps the soft shade stable while moving.
@@ -232,15 +205,9 @@ function skyDome(scene: T.Scene, image: T.Texture) {
         gl_Position=p.xyww;
       }`,
     fragmentShader: `varying vec3 direction;
-      uniform sampler2D sky;
+      ${skySample}
       void main(){
-        vec3 d=normalize(direction);
-        float u=.5+atan(d.z,d.x)*.15915494+2.5*.15915494;
-        float h=asin(clamp(d.y,-1.,1.))*.31830989;
-        vec3 c=texture2D(sky,vec2(u,.568+.856*max(h,0.))).rgb;
-        vec3 haze=vec3(.65,.735,.805);
-        c=mix(haze,c,.07+.89*smoothstep(-.018,.17,h));
-        gl_FragColor=vec4(c,1.);
+        gl_FragColor=vec4(skylight(normalize(direction)),1.);
         #include <colorspace_fragment>
       }`,
   });
@@ -250,7 +217,13 @@ function skyDome(scene: T.Scene, image: T.Texture) {
   scene.add(mesh);
 }
 
-export async function environment(scene: T.Scene, shadeUrl?: string, radius?: number, coverUrl?: string) {
+export async function environment(
+  scene: T.Scene,
+  shadeUrl?: string,
+  radius?: number,
+  coverUrl?: string,
+  onBuilding?: (material: T.MeshStandardMaterial) => void,
+) {
   const [ground, windows, background, leaves, stucco, lawn, bays, shade, tint] = await Promise.all([
     photo(asphalt),
     photo(facade),
@@ -264,6 +237,7 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
   ]);
   const cover = new T.Uniform<T.Texture | null>(tint);
   skyDome(scene, background);
+  const lake = water(background);
   scene.backgroundRotation.y = 2.5;
   shade.colorSpace = T.NoColorSpace;
   shade.wrapS = shade.wrapT = T.ClampToEdgeWrapping;
@@ -299,9 +273,7 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     const known = materials.get(key);
     if (known) return known;
     if (key === "water") {
-      const lake = water();
-      materials.set(key, lake);
-      return lake;
+      return lake.material;
     }
     const wall = key.startsWith("wall");
     const mat = new T.MeshStandardMaterial({
@@ -330,6 +302,7 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
       mat.bumpScale = 0.032;
       if (key === "asphalt") mat.color.set(0xf8faff);
     }
+    if (wall || key.startsWith("roof") || ["linen", "wine", "trim"].includes(key)) onBuilding?.(mat);
     materials.set(key, mat);
     return mat;
   }
@@ -371,6 +344,7 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
   return {
     add,
     material,
+    lake,
     leaves,
     ground,
     sun,
