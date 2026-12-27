@@ -7,7 +7,7 @@ import pwCore from "playwright-core/lib/coreBundle";
 import sharp from "sharp";
 import { build } from "vite";
 import { launch } from "./replay-page.mjs";
-import { addChange, directory, help, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
+import { addChange, directory, help, mapFile, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
 import { reviewPage } from "./capture-review.mjs";
 import { webm } from "./webm.mjs";
 
@@ -115,7 +115,7 @@ async function capture(o) {
   let encoder;
   try {
     const page = await browser.newPage({ viewport: { width, height } });
-    let failure, tiles = 0, vectors = 0;
+    let failure, tiles = 0, vectors = 0, streets = 0;
     page.on("pageerror", (e) => { failure ??= e; });
     page.on("console", (line) => {
       if (/^wgpu error|Error while parsing WGSL|GPUValidationError|panicked at/.test(line.text())) failure ??= Error(line.text());
@@ -132,6 +132,11 @@ async function capture(o) {
         const allowed = scenery && (o.background !== "osm" || open.includes(url.origin));
         return allowed ? route.continue() : route.abort();
       }
+      if (o.maps && url.pathname.startsWith("/maps/")) {
+        const body = mapFile(o.maps, url.pathname.slice(6));
+        if (body && url.pathname.startsWith("/maps/objects/")) streets++;
+        return route.fulfill(body ? { contentType: "application/octet-stream", body } : { status: 404 });
+      }
       const asset = assets.get(url.pathname);
       return asset ? route.fulfill(asset) : route.abort();
     });
@@ -140,7 +145,7 @@ async function capture(o) {
     await page.setInputFiles("input", recording);
     const duration = await page.evaluate((opts) => window.openCapture(opts), {
       crossings: scenery && process.env.FSDVIZ_CROSSINGS ? readFileSync(process.env.FSDVIZ_CROSSINGS, "utf8") : undefined,
-      width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, links: !!(o.links || o.streetview),
+      width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, maps: !!o.maps, links: !!(o.links || o.streetview),
     });
     const schedule = plan(o, duration);
     console.log(`${duration.toFixed(3)} s recording · ${schedule.stills} PNGs · ${schedule.frames} video frames`);
@@ -177,6 +182,8 @@ async function capture(o) {
       }
     }
     if (jumps.length) console.log("Largest changes at", jumps.map(({ time }) => time.toFixed(3) + " s").join(", "));
+    // The first is an index.
+    if (o.maps && streets < 2) console.warn("The map store has nothing here. The other streets stand in.");
     if (scenery && o.background === "osm" && !vectors) console.warn("No open map tiles received. Check GPS, coverage or the network.");
     if (scenery && ["hybrid", "satellite"].includes(o.background) && !tiles) console.warn("No aerial imagery received. Check GPS, coverage or the network.");
     await review(out, o, schedule, shots, jumps, points);

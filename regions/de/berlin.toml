@@ -1,0 +1,11 @@
+id = "de-berlin"
+name = "Berlin"
+country = "DE"
+start = [52.51548, 13.37746, 182.0]
+bbox = [13.374, 52.513, 13.3785, 52.519]
+photo = ["berlin"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/germany/berlin-261226.osm.pbf"
+md5 = "f3af5d2cc3e3bf5411dc9399f6f327c6"

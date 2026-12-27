@@ -1,0 +1,397 @@
+use crate::areas::Item;
+use crate::cache::{hash, hex, Check, Lock, Store};
+use crate::dem::{self, Layer};
+use crate::osm::{self, Extract};
+use crate::photo::{self, Provider};
+use crate::{Error, Region, Relief, SourceInfo};
+use map_core::{Evidence, Feature, Frame, Geometry, Inputs, MARGIN, P};
+use map_format::{geo, TileId, UNIT};
+use md5::Md5;
+use rayon::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Raise it when the same files give different inputs than before.
+const VERSION: u32 = 2;
+/// Raise it when an [`Extract`] holds something else than before.
+const EXTRACT: u32 = 1;
+/// The coarsest tiles that viewers draw.
+const BACKDROP: u8 = 12;
+/// Downloads at a time.
+const CONNECTIONS: usize = 6;
+
+/// Of all that decides which files a region needs.
+fn config(region: &Region) -> String {
+    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey } = region;
+    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?}")))
+}
+
+/// Downloads what is missing and locks it. Repeating it verifies the files.
+/// Sources a region can do without are left out if they fail, with a word on
+/// stderr, and tried again the next time.
+pub fn fetch(region: &Region, cache: &Path) -> Result<Vec<SourceInfo>, Error> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(CONNECTIONS).build().map_err(Error::at(cache))?;
+    pool.install(|| {
+        let path = Lock::path(cache, &region.id);
+        if let Some(lock) = Lock::read(&path).ok().filter(|l| l.config == config(region) && l.missing.is_empty()) {
+            if restore(&lock, cache)? { return Ok(lock.sources); }
+        }
+        let lock = resolve(region, cache)?;
+        lock.write(&path)?;
+        Ok(lock.sources)
+    })
+}
+
+/// Brings back the files of a lock, exactly. False if one was made here.
+fn restore(lock: &Lock, cache: &Path) -> Result<bool, Error> {
+    let store = Store::new(cache);
+    lock.files.par_iter().map(|(path, entry)| {
+        if entry.url.is_empty() {
+            return Ok(hash::<Sha256>(&cache.join(path)).is_ok_and(|h| h.0 == entry.sha256));
+        }
+        let found = store.get(path, &entry.url, Check::Sha256(&entry.sha256)).map_err(|e| {
+            Error(format!("{e}. If it was published anew, delete {}", cache.join("regions").display()))
+        })?;
+        if found { Ok(true) } else { Err(Error(format!("{} is gone from {}", path, entry.url))) }
+    }).try_reduce(|| true, |a, b| Ok(a && b))
+}
+
+fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
+    let store = Store::new(cache);
+    let extract = fetch_osm(region, &store)?;
+    let mut sources = vec![
+        SourceInfo {
+            id: "osm".into(), version: region.osm.url.rsplit('/').next().unwrap_or_default().trim_end_matches(".osm.pbf").into(),
+            credit: "© OpenStreetMap contributors".into(), license: "https://opendatacommons.org/licenses/odbl/".into(), url: region.osm.url.clone(),
+        },
+        mapterhorn("terrain", "https://mapterhorn.com/attribution"),
+    ];
+    let mut missing = vec![];
+    let mut optional = |id: &str, result: Result<SourceInfo, Error>| match result {
+        Ok(info) => sources.push(info),
+        Err(e) => {
+            eprintln!("Without {id}: {e}");
+            missing.push(id.to_owned());
+        }
+    };
+    let far: BTreeSet<TileId> = distant(region).into_iter().flat_map(dem::relief_tiles).collect();
+    let near: BTreeSet<TileId> = region.units.iter().flat_map(|u| dem::terrain_tiles(*u)).collect();
+    Layer::Terrain.fetch(&store, &near.union(&far).copied().collect())?;
+    optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution")));
+    let (items, _) = extract.items();
+    let units: Vec<_> = region.units.iter().map(|&u| {
+        let frame = Frame::new(u);
+        let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
+        (frame, photo::roads(&frame, &features))
+    }).collect();
+    for source in &region.photo {
+        match source {
+            crate::PhotoSource::Named(id) => optional(id, Provider::named(id).and_then(|p| p.fetch(&store, &units))),
+            // The user's own file must be there.
+            crate::PhotoSource::File(file) => {
+                let info = photo::adopt(&store, file, "photo")?;
+                Provider::local(cache, file)?;
+                optional("", Ok(info));
+            }
+        }
+    }
+    for source in &region.survey {
+        match source {
+            crate::SurveySource::Named(id) => optional(id, source.fetch(&store, &region.id, &region.units)),
+            crate::SurveySource::File(_) => optional("", Ok(source.fetch(&store, &region.id, &region.units)?)),
+        }
+    }
+    let files = store.files();
+    // Its tiles have no version: say which these are.
+    for source in &mut sources {
+        let prefix = format!("{}/", source.id);
+        if source.version.is_empty() {
+            let mut all = Sha256::new();
+            files.iter().filter(|f| f.0.starts_with(&prefix) || f.0.starts_with(&format!("photo/{prefix}"))).for_each(|f| all.update(&f.1.sha256));
+            source.version = hex(&all.finalize()[..6]);
+        }
+    }
+    Ok(Lock { config: config(region), sources, files, missing })
+}
+
+fn mapterhorn(id: &str, license: &str) -> SourceInfo {
+    let credit = if id == "terrain" { "Mapterhorn, from national terrain models" } else { "Mapterhorn, from national aerial photos and satellites" };
+    SourceInfo { id: id.into(), version: String::new(), credit: credit.into(), license: license.into(), url: "https://mapterhorn.com".into() }
+}
+
+fn extract_path(region: &Region) -> String {
+    let key = Sha256::digest(format!("{EXTRACT} {} {:?}", region.osm.md5, region.units));
+    format!("regions/{}/osm-{}.gz", region.id, hex(&key[..6]))
+}
+
+/// The country's file is only needed for the first extract of a region.
+fn fetch_osm(region: &Region, store: &Store) -> Result<Extract, Error> {
+    let path = extract_path(region);
+    let full = store.root.join(&path);
+    if let Ok(extract) = Extract::read(&full) {
+        store.made(&path)?;
+        return Ok(extract);
+    }
+    let url = &region.osm.url;
+    let pbf = store.root.join("osm").join(url.rsplit('/').next().unwrap_or_default());
+    let mut md5 = hash::<Md5>(&pbf).ok().map(|h| h.0);
+    if md5.as_ref() != Some(&region.osm.md5) {
+        md5 = store.download::<Md5>(&pbf, url, Check::Starts(&[0, 0, 0]))?.map(|h| h.0);
+    }
+    match md5 {
+        Some(md5) if md5 == region.osm.md5 => {}
+        Some(md5) => return Err(Error(format!("{url}: MD5 is {md5} instead of {}", region.osm.md5))),
+        None => return Err(Error(format!("{url}: not found. Old extracts are deleted: pin a newer one"))),
+    }
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for unit in &region.units {
+        let frame = Frame::new(*unit);
+        // A metre more, for rounding.
+        let reach = P::splat(frame.side / 2. + MARGIN + 1.);
+        let ((s, w), (n, e)) = (frame.unproject(-reach), frame.unproject(reach));
+        bounds = [bounds[0].min(w), bounds[1].min(s), bounds[2].max(e), bounds[3].max(n)];
+    }
+    let extract = osm::extract(&pbf, bounds)?;
+    extract.write(&full)?;
+    store.made(&path)?;
+    Ok(extract)
+}
+
+/// Kilometres between two tiles, on a sphere flat enough for it.
+fn apart(a: TileId, b: TileId) -> f64 {
+    let ((n1, w1), (s1, e1)) = (a.at(0., 0.), a.at(1., 1.));
+    let ((n2, w2), (s2, e2)) = (b.at(0., 0.), b.at(1., 1.));
+    let gap = |a: f64, b: f64| a.max(b).max(0.);
+    let (y, x) = (gap(s1 - n2, s2 - n1), gap(w1 - e2, w2 - e1) * ((n1 + n2) / 2.).cos());
+    6371. * x.hypot(y)
+}
+
+fn backdrop(region: &Region) -> Vec<TileId> {
+    let mut out = BTreeSet::new();
+    for unit in &region.units {
+        let (lat, lon) = unit.at(0.5, 0.5);
+        // Generous: exact below.
+        let angle = (region.backdrop + 10.) / 6371.;
+        let (lo, hi) = (geo::mercator(lat + angle, lon - angle / lat.cos(), BACKDROP), geo::mercator(lat - angle, lon + angle / lat.cos(), BACKDROP));
+        for x in lo[0] as u32..=hi[0] as u32 {
+            for y in lo[1] as u32..=hi[1] as u32 {
+                let Some(tile) = TileId::new(BACKDROP, x, y) else { continue };
+                if unit.ancestor(BACKDROP) == tile || apart(*unit, tile) <= region.backdrop { out.insert(tile); }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// Tiles that relief may be asked for: the backdrop, and the finer ones in
+/// each of its tiles that contains a unit.
+fn distant(region: &Region) -> BTreeSet<TileId> {
+    let around: BTreeSet<_> = region.units.iter().map(|u| u.ancestor(BACKDROP)).collect();
+    backdrop(region).into_iter().chain(around.into_iter().flat_map(|t| t.descendants(UNIT))).collect()
+}
+
+/// A region's cached sources.
+pub struct Library {
+    region: Region,
+    cache: PathBuf,
+    lock: Lock,
+    /// By source, sorted by id, each id once.
+    items: Vec<(u32, Evidence, Item)>,
+    photos: Vec<(u32, Provider)>,
+    backdrop: Vec<TileId>,
+    distant: BTreeSet<TileId>,
+}
+
+impl Library {
+    /// Never touches the network: run [`fetch`] before.
+    pub fn open(region: &Region, cache: &Path) -> Result<Self, Error> {
+        let path = Lock::path(cache, &region.id);
+        let lock = Lock::read(&path).map_err(|e| Error(format!("{e}. Fetch {} first", region.id)))?;
+        if lock.config != config(region) { return Err(Error(format!("{} has changed. Fetch it again", region.id))); }
+        for (file, entry) in &lock.files {
+            if std::fs::metadata(cache.join(file)).map(|m| m.len()).ok() != Some(entry.bytes) {
+                return Err(Error(format!("{file} is missing or damaged. Fetch {} again", region.id)));
+            }
+        }
+        let source = |id: &str| lock.sources.iter().position(|s| s.id == id).map(|i| i as u32);
+        let (found, broken) = Extract::read(&cache.join(extract_path(region)))?.items();
+        if broken > 0 { eprintln!("{}: {broken} multipolygons aren't closed or reach beyond the extract", region.id); }
+        let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
+        for survey in &region.survey {
+            let id = match survey { crate::SurveySource::Named(id) => id.clone(), crate::SurveySource::File(f) => f.id()? };
+            let Some(source) = source(&id) else { continue };
+            items.extend(survey.items(cache, &region.id, &region.units)?.into_iter().map(|i| (source, Evidence::Surveyed, i)));
+        }
+        items.sort_by_key(|i| i.2.id);
+        items.dedup_by_key(|i| i.2.id);
+        let mut photos = vec![];
+        for photo in &region.photo {
+            let id = match photo { crate::PhotoSource::Named(id) => id.clone(), crate::PhotoSource::File(f) => f.id()? };
+            if let Some(source) = source(&id) { photos.push((source, Provider::read(cache, photo)?)); }
+        }
+        Ok(Self { region: region.clone(), cache: cache.into(), lock, items, photos, backdrop: backdrop(region), distant: distant(region) })
+    }
+
+    /// In the order that [`Inputs::sources`] has.
+    pub fn sources(&self) -> &[SourceInfo] {
+        &self.lock.sources
+    }
+
+    /// Optional sources that the last fetch couldn't get.
+    pub fn missing(&self) -> &[String] {
+        &self.lock.missing
+    }
+
+    fn features(&self, unit: TileId) -> Result<(Frame, Vec<Feature>), Error> {
+        if !self.region.units.contains(&unit) { return Err(Error(format!("{unit} isn't in {}", self.region.id))); }
+        let frame = Frame::new(unit);
+        let features = self.items.par_iter().filter_map(|(source, evidence, item)| item.feature(&frame, *source, *evidence)).collect();
+        Ok((frame, features))
+    }
+
+    pub fn inputs(&self, unit: TileId) -> Result<Inputs, Error> {
+        let (frame, features) = self.features(unit)?;
+        let photo = photo::load(&self.cache, &self.lock.files, &frame, &photo::roads(&frame, &features), &self.photos)?;
+        Ok(Inputs {
+            frame, country: self.region.country, borders: vec![], features, photo,
+            terrain: dem::terrain(&self.cache, &self.lock.files, unit)?,
+            sources: self.lock.sources.iter().map(|s| s.id.clone()).collect(),
+        })
+    }
+
+    /// Changes whenever [`inputs`](Self::inputs) may, for much less work. The
+    /// same in another region with the same sources.
+    pub fn digest(&self, unit: TileId) -> Result<[u8; 32], Error> {
+        let (frame, features) = self.features(unit)?;
+        let mut all = Sha256::new();
+        all.update(format!("{VERSION} {unit} {:?} ", self.region.country));
+        for source in &self.lock.sources { text(&mut all, &source.id); }
+        for f in &features {
+            all.update(f.id.0.to_le_bytes());
+            all.update([f.source as u8, f.evidence as u8, f.tags.len() as u8]);
+            for (k, v) in &f.tags {
+                text(&mut all, k);
+                text(&mut all, v);
+            }
+            let mut place = |p: &P| all.update([p.x.to_le_bytes(), p.y.to_le_bytes()].concat());
+            match &f.geometry {
+                Geometry::Point(p) => place(p),
+                Geometry::Line(line) => line.iter().for_each(|(id, p)| { place(p); place(&P::new(f64::from_bits(*id), 0.)); }),
+                Geometry::Area(polygon) => polygon.rings.iter().for_each(|r| { place(&P::splat(r.len() as f64)); r.iter().for_each(&mut place); }),
+            }
+        }
+        for sha in dem::hashes(&self.lock.files, Layer::Terrain, dem::terrain_tiles(unit)) { all.update(sha); }
+        let roads = photo::roads(&frame, &features);
+        for (_, provider) in &self.photos {
+            for sha in provider.hashes(&self.lock.files, &frame, &roads) { all.update(sha); }
+        }
+        Ok(all.finalize().into())
+    }
+
+    /// z12 tiles to draw around the units: those that contain one, and all
+    /// that are near enough. Sorted.
+    pub fn backdrop(&self) -> &[TileId] {
+        &self.backdrop
+    }
+
+    /// Terrain on `cells` + 1 nodes along each edge, a divisor of 512. Tiles
+    /// of a level agree along their edges. For the backdrop, and all z14
+    /// tiles in those of its tiles that contain a unit. None without data.
+    pub fn relief(&self, tile: TileId, cells: usize) -> Result<Option<Relief>, Error> {
+        self.check(tile)?;
+        if cells == 0 || 512 % cells != 0 { return Err(Error(format!("{cells} isn't a divisor of 512"))); }
+        dem::relief(&self.cache, &self.lock.files, tile, cells)
+    }
+
+    /// Changes whenever [`relief`](Self::relief) may.
+    pub fn relief_digest(&self, tile: TileId) -> Result<[u8; 32], Error> {
+        self.check(tile)?;
+        let mut all = Sha256::new();
+        all.update(format!("{VERSION} {tile} "));
+        for layer in [Layer::Terrain, Layer::Imagery] {
+            for sha in dem::hashes(&self.lock.files, layer, dem::relief_tiles(tile)) { all.update(sha); }
+            all.update(" ");
+        }
+        Ok(all.finalize().into())
+    }
+
+    fn check(&self, tile: TileId) -> Result<(), Error> {
+        if self.distant.contains(&tile) { Ok(()) } else { Err(Error(format!("{tile} isn't around {}", self.region.id))) }
+    }
+}
+
+fn text(all: &mut Sha256, text: &str) {
+    all.update((text.len() as u32).to_le_bytes());
+    all.update(text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::{tests::Temp, write, Entry};
+
+    /// A cache as `fetch` leaves it, from a made-up extract and no terrain.
+    fn stage(temp: &Temp) -> Region {
+        let pbf = osm::tests::sample();
+        let md5 = hex(&Md5::digest(&pbf));
+        write(&temp.0.join("osm/x.osm.pbf"), &pbf).unwrap();
+        let text = crate::tests::REGION.replace("md5 = \"00\"", &format!("md5 = \"{md5}\"")).replace("47.377, 8.54,", "47.37, 8.54,")
+            .replace("[8.53, 47.375, 8.54, 47.378]", "[8.5385, 47.3695, 8.5405, 47.3705]");
+        let mut region = Region::parse(&text, Path::new("")).unwrap();
+        region.photo.clear();
+        region.survey.clear();
+        let store = Store::new(&temp.0);
+        fetch_osm(&region, &store).unwrap();
+        let sources = vec![SourceInfo { id: "osm".into(), version: String::new(), credit: String::new(), license: String::new(), url: String::new() }];
+        Lock { config: config(&region), sources, files: store.files(), missing: vec![] }.write(&Lock::path(&temp.0, "town")).unwrap();
+        region
+    }
+
+    #[test]
+    fn opens_offline_and_repeats() {
+        let temp = Temp::new("library");
+        let region = stage(&temp);
+        // The lock is complete, so this doesn't need the network either.
+        assert_eq!(fetch(&region, &temp.0).unwrap().len(), 1);
+        let unit = region.units[0];
+        let (a, b) = (Library::open(&region, &temp.0).unwrap(), Library::open(&region, &temp.0).unwrap());
+        let inputs = a.inputs(unit).unwrap();
+        assert!(inputs.features.len() >= 3 && inputs.features.windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(inputs.features, b.inputs(unit).unwrap().features);
+        assert!(inputs.photo.is_none() && inputs.terrain.at(P::ZERO).is_none());
+        assert_eq!(a.digest(unit).unwrap(), b.digest(unit).unwrap());
+        assert!(a.inputs(TileId { x: 1, ..unit }).is_err());
+        let mut other = region.clone();
+        other.backdrop = 1.;
+        assert!(Library::open(&other, &temp.0).is_err());
+    }
+
+    #[test]
+    fn digest_follows_the_files_used() {
+        let temp = Temp::new("digest");
+        let region = stage(&temp);
+        let unit = region.units[0];
+        let mut library = Library::open(&region, &temp.0).unwrap();
+        let before = library.digest(unit).unwrap();
+        let mut add = |tile: TileId| {
+            library.lock.files.insert(format!("terrain/{tile}.webp"), Entry { sha256: tile.to_string(), bytes: 0, url: String::new() });
+            library.digest(unit).unwrap()
+        };
+        assert_eq!(add(TileId { z: 12, x: 0, y: 0 }), before);
+        assert_ne!(add(unit.ancestor(12)), before);
+    }
+
+    #[test]
+    fn backdrop_surrounds_the_units() {
+        let mut region = Region::parse(crate::tests::REGION, Path::new("")).unwrap();
+        let home = region.units[0].ancestor(12);
+        let tiles = backdrop(&region);
+        assert!(tiles.contains(&home) && tiles.windows(2).all(|w| w[0] < w[1]));
+        // Tiles are 6.6 km here: two or three each way.
+        assert!((20..=36).contains(&tiles.len()), "{}", tiles.len());
+        assert_eq!(distant(&region).len(), tiles.len() + 16);
+        region.backdrop = 0.;
+        assert!(backdrop(&region).len() <= 2);
+    }
+}

@@ -1,0 +1,11 @@
+id = "de-stuttgart"
+name = "Stuttgart"
+country = "DE"
+start = [48.78332, 9.18083, 302.0]
+bbox = [9.175, 48.779, 9.183, 48.785]
+photo = ["stuttgart"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/germany/baden-wuerttemberg/stuttgart-regbez-261226.osm.pbf"
+md5 = "b75e4a5f165b2298b6c598d032747349"

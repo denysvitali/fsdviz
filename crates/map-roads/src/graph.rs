@@ -1,0 +1,352 @@
+//! Ways cut into roads between shared nodes, with bends as they are driven.
+use crate::index::Index;
+use crate::tags;
+use map_core::{geom, Evidence, Geometry, Inputs, Polygon, Road, Structure, P};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Roads shorter than this lie, with all that shapes them, within the inputs
+/// of every unit they touch. Only they may be judged as a whole.
+const WHOLE: f64 = 200.;
+
+/// The end of a road at a node.
+#[derive(Clone, Copy, Debug)]
+pub struct Arm {
+    pub road: usize,
+    /// The road starts here.
+    pub start: bool,
+    /// Unit vector away from the node, over the road's first metres.
+    pub away: P,
+}
+
+#[derive(Default)]
+pub struct Network {
+    pub roads: Vec<Road>,
+    /// Per road the map's nodes on it and their stations.
+    pub nodes: Vec<Vec<(u64, f64)>>,
+    pub arms: BTreeMap<u64, Vec<Arm>>,
+}
+
+impl Network {
+    /// A road's line seen from an arm's node.
+    pub fn outward(&self, arm: Arm) -> Vec<P> {
+        let mut line = self.roads[arm.road].line.clone();
+        if !arm.start { line.reverse(); }
+        line
+    }
+}
+
+struct Cut {
+    road: Road,
+    nodes: Vec<(u64, P)>,
+    walks_known: bool,
+}
+
+/// Away from the first node, looking past its immediate neighbour.
+fn heading(nodes: &[(u64, P)]) -> P {
+    let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
+    geom::at(&line, 6.).map_or(P::ZERO, |(p, _)| (p - line[0]).normalize_or_zero())
+}
+
+/// Indices of two of `arms` that continue one another, the straightest and
+/// most important pair. Two arms alone always do.
+pub fn through(arms: &[(P, u8)]) -> Option<(usize, usize)> {
+    if arms.len() == 2 { return Some((0, 1)); }
+    let mut best: Option<(f64, usize, usize)> = None;
+    for i in 0..arms.len() {
+        for j in i + 1..arms.len() {
+            let bend = 1. + arms[i].0.dot(arms[j].0);
+            let score = bend + 0.05 * f64::from(arms[i].1 + arms[j].1);
+            if bend < 0.35 && best.is_none_or(|(s, ..)| score < s) { best = Some((score, i, j)); }
+        }
+    }
+    best.map(|(_, i, j)| (i, j))
+}
+
+pub fn build(inputs: &Inputs) -> Network {
+    let ways = ways(inputs);
+    let mut usage: HashMap<u64, u32> = HashMap::new();
+    for way in &ways {
+        for &(id, _) in &way.nodes { *usage.entry(id).or_default() += 1; }
+    }
+    let mut cuts = vec![];
+    for way in ways {
+        let last = way.nodes.len() - 1;
+        let mut from = 0;
+        for i in 1..=last {
+            if i < last && usage[&way.nodes[i].0] < 2 { continue; }
+            let run = &way.nodes[from..=i];
+            from = i;
+            // Two distinct ends, also for a loop.
+            let far = if run[0].0 == run[run.len() - 1].0 {
+                (0..run.len()).max_by(|&a, &b| run[a].1.distance(run[0].1).total_cmp(&run[b].1.distance(run[0].1))).filter(|&f| f > 0)
+            } else {
+                None
+            };
+            for part in far.map_or(vec![run], |f| vec![&run[..=f], &run[f..]]) {
+                if part.windows(2).map(|w| w[0].1.distance(w[1].1)).sum::<f64>() < 0.05 { continue; }
+                let road = Road { from: part[0].0, to: part[part.len() - 1].0, ..way.road.clone() };
+                cuts.push(Cut { road, nodes: part.to_vec(), walks_known: way.walks_known });
+            }
+        }
+    }
+    // The same stretch mapped twice. The more important road stays.
+    let mut order: Vec<usize> = (0..cuts.len()).collect();
+    order.sort_by_key(|&i| (tags::rank(&cuts[i].road.class), i));
+    let mut seen = HashSet::new();
+    let keep: HashSet<usize> = order.into_iter().filter(|&i| {
+        let mut ids: Vec<u64> = cuts[i].nodes.iter().map(|n| n.0).collect();
+        if ids[0] > ids[ids.len() - 1] { ids.reverse(); }
+        seen.insert(ids)
+    }).collect();
+    let mut i = 0;
+    cuts.retain(|_| { i += 1; keep.contains(&(i - 1)) });
+
+    let mut net = Network::default();
+    for (i, cut) in cuts.iter().enumerate() {
+        let back: Vec<_> = cut.nodes.iter().rev().copied().collect();
+        for (start, nodes) in [(true, &cut.nodes), (false, &back)] {
+            net.arms.entry(nodes[0].0).or_default().push(Arm { road: i, start, away: heading(nodes) });
+        }
+    }
+    // Per road the direction of travel at both ends.
+    let mut ends = vec![[None; 2]; cuts.len()];
+    for arms in net.arms.values() {
+        let known: Vec<_> = arms.iter().map(|a| (a.away, tags::rank(&cuts[a.road].road.class))).collect();
+        let Some((i, j)) = through(&known) else { continue };
+        let next = |arm: Arm| {
+            let nodes = &cuts[arm.road].nodes;
+            let at = |k: usize| nodes[if arm.start { k } else { nodes.len() - 1 - k }].1;
+            (1..nodes.len()).map(at).find(|p| p.distance(at(0)) > 0.3).unwrap_or(at(nodes.len() - 1))
+        };
+        let node = if arms[i].start { cuts[arms[i].road].nodes[0].1 } else { cuts[arms[i].road].nodes.last().unwrap().1 };
+        let Some(tangent) = tangent(next(arms[i]), node, next(arms[j])) else { continue };
+        for (arm, forward) in [(arms[i], false), (arms[j], true)] {
+            ends[arm.road][usize::from(!arm.start)] = Some(if forward == arm.start { tangent } else { -tangent });
+        }
+    }
+    let mut assumed = vec![];
+    for (cut, ends) in cuts.into_iter().zip(ends) {
+        let points: Vec<P> = cut.nodes.iter().map(|n| n.1).collect();
+        let (line, stations) = smooth(&points, ends, cut.road.roundabout);
+        net.nodes.push(cut.nodes.iter().map(|n| n.0).zip(stations).collect());
+        net.roads.push(Road { line, ..cut.road });
+        assumed.push(!cut.walks_known);
+    }
+    for arms in net.arms.values_mut() {
+        for arm in arms.iter_mut() {
+            let road = &net.roads[arm.road];
+            let n = geom::length(&road.line);
+            let (end, inner) = if arm.start { (0., n.min(4.)) } else { (n, (n - 4.).max(0.)) };
+            if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
+        }
+    }
+    survey(inputs, &mut net);
+    dual(&mut net, &assumed);
+    net
+}
+
+fn ways(inputs: &Inputs) -> Vec<Cut> {
+    let mut seen = HashSet::new();
+    inputs.features.iter().filter_map(|f| {
+        let Geometry::Line(line) = &f.geometry else { return None };
+        if !tags::drivable(&f.tags) { return None; }
+        let mut nodes: Vec<(u64, P)> = vec![];
+        for &(id, p) in line {
+            if p.is_finite() && nodes.last().is_none_or(|n| n.0 != id) { nodes.push((id, p)); }
+        }
+        if nodes.len() < 2 { return None; }
+        let middle = nodes[nodes.len() / 2].1;
+        let section = tags::section(&f.tags, inputs.country_at(middle))?;
+        if section.reverse { nodes.reverse(); }
+        let mut ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
+        if ids[0] > ids[ids.len() - 1] { ids.reverse(); }
+        if !seen.insert(ids) { return None; }
+        Some(Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known })
+    }).collect()
+}
+
+/// Of the circle through three points, at the middle one.
+fn tangent(a: P, b: P, c: P) -> Option<P> {
+    let (u, v) = (b - a, c - b);
+    let (l, m) = (u.length(), v.length());
+    if l < 1e-6 || m < 1e-6 { return None; }
+    let (u, v) = (u / l, v / m);
+    let bend = u.angle_to(v).abs();
+    // A street corner, not a curve drawn with too few points.
+    if bend > 1.8 || l.min(m) * (bend / 2.).tan() * 4. / 27. > 1.2 { return None; }
+    (u * m + v * l).try_normalize()
+}
+
+/// A curve through all points, with the station of each. It leaves the ends
+/// along the given directions, and only the neighbours of a point shape it.
+fn smooth(raw: &[P], ends: [Option<P>; 2], round: bool) -> (Vec<P>, Vec<f64>) {
+    let last = raw.len() - 1;
+    let before = |i: usize| (0..i).rev().map(|k| raw[k]).find(|p| p.distance(raw[i]) > 0.3);
+    let after = |i: usize| (i + 1..=last).map(|k| raw[k]).find(|p| p.distance(raw[i]) > 0.3);
+    let tangents: Vec<Option<P>> = (0..=last).map(|i| match i {
+        0 => ends[0],
+        i if i == last => ends[1],
+        _ => tangent(before(i)?, raw[i], after(i)?),
+    }).collect();
+    // How much of a real corner to cut on both sides.
+    let corner = |i: usize| -> f64 {
+        if i == 0 || i == last || tangents[i].is_some() { return 0.; }
+        let (u, v) = (raw[i] - raw[i - 1], raw[i + 1] - raw[i]);
+        // 0.3 m off the point, more only where the corner is sharp.
+        let reach = (0.6 / (u.angle_to(v).abs() / 2.).sin().max(0.01)).max(2.5);
+        (u.length().min(v.length()) * 0.35).min(reach)
+    };
+    let mut line = vec![raw[0]];
+    let mut marks = vec![0usize; raw.len()];
+    for i in 0..last {
+        let (a, b) = (raw[i], raw[i + 1]);
+        let l = a.distance(b);
+        if l > 1e-6 {
+            let u = (b - a) / l;
+            let slope = |t: Option<P>| t.map_or(0., |t| if t.dot(u) > 0.3 { t.perp_dot(u) / -t.dot(u) } else { 0. });
+            let (ta, tb) = (slope(tangents[i]), -slope(tangents[i + 1]));
+            // Both ends bend the same way: an arc. Otherwise a long straight
+            // must not bow out because of a bend at its end.
+            let arc = l < 100. && ta * tb > 0. && (ta / tb).ln().abs() < 0.7;
+            let cap = if round { 4. } else if arc { 1. } else { 0.35 };
+            // Not far: the next unit may not know what is at the other end.
+            let reach = |t: f64| if t.abs() < 1e-6 { 0. } else { l.min(100.).min(cap * 6.75 / t.abs()) };
+            let (ea, eb) = (reach(ta), reach(tb));
+            let bump = |s: f64, e: f64| if s < e { s * (1. - s / e).powi(2) } else { 0. };
+            let (ca, cb) = (corner(i), corner(i + 1));
+            let mut stations: Vec<f64> = vec![];
+            for (e, t, far) in [(ea, ta, false), (eb, tb, true)] {
+                let n = (t.abs() / 0.045).ceil().min(12.) as usize;
+                stations.extend((1..=n).map(|k| e * k as f64 / n as f64).map(|s| if far { l - s } else { s }));
+            }
+            let n = ((l - ca - cb) / 8.).ceil().max(1.) as usize;
+            stations.extend((1..n).map(|k| ca + (l - ca - cb) * k as f64 / n as f64));
+            stations.sort_by(f64::total_cmp);
+            let mut done = ca;
+            for s in stations {
+                if s < done + 0.6 || s > l - cb - 0.6 { continue; }
+                done = s;
+                line.push(a + u * s + u.perp() * (ta * bump(s, ea) + tb * bump(l - s, eb)));
+            }
+        }
+        let c = corner(i + 1);
+        if c > 0.05 {
+            let (p, q) = (b + (a - b).normalize_or_zero() * c, b + (raw[i + 2] - b).normalize_or_zero() * c);
+            for k in 0..=4 {
+                let t = f64::from(k) / 4.;
+                if k == 2 { marks[i + 1] = line.len(); }
+                line.push(p.lerp(b, t).lerp(b.lerp(q, t), t));
+            }
+        } else {
+            if line[line.len() - 1].distance(b) > 1e-6 { line.push(b); }
+            marks[i + 1] = line.len() - 1;
+        }
+    }
+    let mut along = vec![0.];
+    for w in line.windows(2) { along.push(along[along.len() - 1] + w[0].distance(w[1])); }
+    let stations = marks.into_iter().map(|m| along[m]).collect();
+    (line, stations)
+}
+
+/// Untagged widths from surveyed kerbs. Only for roads that
+/// are known [`WHOLE`] in every unit.
+fn survey(inputs: &Inputs, net: &mut Network) {
+    let kerbs: Vec<([P; 2], &Polygon)> = inputs.features.iter().filter_map(|f| match &f.geometry {
+        Geometry::Area(p) if f.is("survey:surface", "road") => Some((p.bounds(), p)),
+        _ => None,
+    }).collect();
+    if kerbs.is_empty() { return; }
+    for road in &mut net.roads {
+        let n = geom::length(&road.line);
+        if road.width_evidence == Evidence::Mapped || road.structure != Structure::Ground || !(20. ..=WHOLE).contains(&n) { continue; }
+        let count = ((n - 14.) / 5.) as usize;
+        let mut widths = vec![];
+        for k in 0..=count {
+            let Some((p, along)) = geom::at(&road.line, 7. + (n - 14.) * k as f64 / count.max(1) as f64) else { continue };
+            let Some((_, polygon)) = kerbs.iter().find(|(b, s)| geom::overlaps(*b, [p, p]) && s.contains(p)) else { continue };
+            let ray = [p - along.perp() * 20., p + along.perp() * 20.];
+            let mut sides = [f64::INFINITY; 2];
+            for ring in &polygon.rings {
+                for (i, &a) in ring.iter().enumerate() {
+                    let Some((s, _)) = crate::index::cross(ray, [a, ring[(i + 1) % ring.len()]]) else { continue };
+                    let d = s * 40. - 20.;
+                    sides[usize::from(d > 0.)] = sides[usize::from(d > 0.)].min(d.abs());
+                }
+            }
+            // The line should run near the middle, or it isn't this road's.
+            if sides[0] + sides[1] < 30. && (sides[0] - sides[1]).abs() < 3. { widths.push(sides[0] + sides[1]); }
+        }
+        widths.sort_by(f64::total_cmp);
+        if widths.len() * 2 <= count { continue; }
+        let width = widths[widths.len() / 2];
+        let strips = road.left.parking + road.left.cycle + road.right.parking + road.right.cycle;
+        if width - strips >= 2.3 && width / f64::from(road.lanes) >= 2.1 && (width / road.width).ln().abs() < 0.7 {
+            road.width = width;
+            road.width_evidence = Evidence::Surveyed;
+        }
+    }
+}
+
+/// The other half of a dual carriageway to the left of a point: its nearest
+/// point, and the gap between the kerbs.
+pub fn opposite(roads: &[Road], index: &Index, i: usize, p: P, along: P, reach: f64) -> Option<(usize, P, f64)> {
+    let road = &roads[i];
+    index.near(p, reach + road.width / 2. + 8.).into_iter().filter_map(|n| {
+        let other = &roads[n.line];
+        let twin = n.line != i && other.oneway && !other.roundabout && other.structure == road.structure && other.layer == road.layer
+            && (other.class == road.class || !road.name.is_empty() && other.name == road.name);
+        let gap = n.distance - (road.width + other.width) / 2.;
+        let beside = along.perp_dot(n.at - p) > 0.97 * n.distance && n.along.dot(along) < -0.9;
+        (twin && beside && gap < reach).then_some((n.line, n.at, gap))
+    }).min_by(|a, b| a.2.total_cmp(&b.2))
+}
+
+/// Nobody walks between the halves of a dual carriageway.
+fn dual(net: &mut Network, assumed: &[bool]) {
+    let index = Index::roads(&net.roads);
+    let bare: Vec<usize> = (0..net.roads.len()).filter(|&i| {
+        let road = &net.roads[i];
+        let n = geom::length(&road.line);
+        if !assumed[i] || !road.oneway || road.roundabout || road.left.sidewalk == 0. || n > WHOLE { return false; }
+        let hits = [0.25, 0.5, 0.75].into_iter().filter(|f| {
+            geom::at(&road.line, n * f).is_some_and(|(p, along)| opposite(&net.roads, &index, i, p, along, 12.).is_some())
+        }).count();
+        hits >= 2
+    }).collect();
+    for i in bare { net.roads[i].left.sidewalk = 0.; }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curves_pass_through_their_points() {
+        let arc: Vec<P> = (0..7).map(|i| P::from_angle(f64::from(i) * 0.3) * 40.).collect();
+        let (line, stations) = smooth(&arc, [None; 2], false);
+        for (p, s) in arc.iter().zip(&stations) { assert!(geom::at(&line, *s).unwrap().0.distance(*p) < 1e-6); }
+        // Between the ends, where the tangents are known, it is round.
+        let middle = geom::slice(&line, stations[1], stations[5]);
+        assert!(middle.iter().all(|p| (p.length() - 40.).abs() < 0.05));
+        let bend = line.windows(3).map(|w| (w[1] - w[0]).angle_to(w[2] - w[1]).abs()).fold(0., f64::max);
+        assert!(bend < 0.12, "{bend}");
+    }
+
+    #[test]
+    fn corners_and_straights_stay() {
+        let (line, _) = smooth(&[P::ZERO, P::new(60., 0.), P::new(60., 60.)], [None; 2], false);
+        assert!(line.iter().all(|p| p.x <= 60. + 1e-9 && p.y >= -1e-9));
+        assert!(geom::project(&line, P::new(60., 0.)).1 < 1.);
+        // A gentle bend at the end of a long straight.
+        let (line, _) = smooth(&[P::ZERO, P::new(150., 0.), P::new(158., 2.), P::new(165., 5.)], [None; 2], false);
+        assert!(line.iter().filter(|p| p.x < 150.).all(|p| p.y.abs() < 0.36));
+    }
+
+    #[test]
+    fn the_main_road_goes_through() {
+        let arms = [(P::X, 4), (P::new(-1., 0.1).normalize(), 4), (P::Y, 16)];
+        assert_eq!(through(&arms), Some((0, 1)));
+        assert_eq!(through(&[(P::X, 1), (P::Y, 1)]), Some((0, 1)));
+        assert_eq!(through(&[(P::X, 1), (P::Y, 1), (P::new(1., 1.).normalize(), 1)]), None);
+    }
+}

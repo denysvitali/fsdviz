@@ -1,0 +1,143 @@
+//! Everything that isn't the road: buildings, ground cover, water, plants and
+//! street furniture.
+//!
+//! Neighbouring units must agree on whatever both see. So places come from
+//! mapped points, distances along whole features or a lattice over the world,
+//! and choices from hashes of ids and lattice cells. Nothing is counted across
+//! a unit.
+mod buildings;
+mod index;
+mod land;
+mod plants;
+mod street;
+mod tags;
+
+use index::{Blocks, Segments};
+use map_core::{Environment, Frame, Ground, Inputs, Polygon, Prop, Road, Roads, Shape, Structure, P};
+
+/// Between anything upright and the asphalt.
+const CLEAR: f64 = 0.62;
+
+/// Props are inside the unit, so each belongs to one. Buildings and barriers
+/// are whole or cut a little beyond its edge.
+pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Environment {
+    compile(inputs, roads, ground, 0.)
+}
+
+fn compile(inputs: &Inputs, roads: &Roads, ground: &Ground, reach: f64) -> Environment {
+    let frame = &inputs.frame;
+    let asphalt = Segments::of(frame, &roads.asphalt);
+    let (buildings, mut notes) = buildings::build(inputs, roads, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
+    let water = land::water(inputs, ground);
+    let land = land::land(inputs, roads);
+    let mut solids = Segments::new(frame);
+    for (i, b) in buildings.iter().enumerate() { solids.area(&b.polygon.rings, i as u32); }
+    let site = Site {
+        wet: land::wet(frame, &water, &land),
+        keep: keep_free(frame, roads),
+        lines: road_lines(frame, roads),
+        inputs, roads, asphalt, solids, land,
+        roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
+        half: frame.side / 2. + reach,
+    };
+    let mut props = street::props(&site);
+    plants::props(&site, &mut props);
+    let barriers = street::barriers(&site);
+    let mut layers = land::unmapped(inputs, &site.land, &site.lines, &site.solids);
+    layers.extend(site.land.layers);
+    notes.retain(|n| n.at.abs().max_element() <= frame.side / 2.);
+    let edge = Shape::from(Polygon::rectangle([P::splat(-frame.side / 2. - 60.), P::splat(frame.side / 2. + 60.)]));
+    let layers = layers.into_iter().map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
+    let water = water.into_iter().map(|(s, h)| (s.and(&edge), h)).filter(|w| !w.0.is_empty()).collect();
+    Environment { buildings, props, barriers, land: layers, water, notes }
+}
+
+/// Crossings with room to walk up to them, and bridges: a prop stands on the
+/// ground, so there it would stick through the deck.
+fn keep_free(frame: &Frame, roads: &Roads) -> Segments {
+    let mut out = Segments::new(frame);
+    let mut n = 0;
+    for site in &roads.sites {
+        let Some(road) = roads.roads.get(site.road) else { continue };
+        if let Some((at, along)) = map_core::geom::at(&road.line, site.station) {
+            let (u, v) = (along * 2.2, along.perp() * (road.width / 2. + 1.6));
+            out.area(&Polygon::quad([at - u - v, at + u - v, at + u + v, at - u + v]).rings, n);
+            n += 1;
+        }
+    }
+    for deck in roads.decks.iter().filter(|d| d.structure == Structure::Bridge) {
+        out.area(deck.outline.0.iter().flat_map(|p| &p.rings), n);
+        n += 1;
+    }
+    out
+}
+
+fn road_lines(frame: &Frame, roads: &Roads) -> Segments {
+    let mut out = Segments::new(frame);
+    for (i, road) in roads.roads.iter().enumerate().filter(|r| r.1.structure == Structure::Ground) { out.line(&road.line, i as u32); }
+    out
+}
+
+/// What decides where things may stand.
+struct Site<'a> {
+    inputs: &'a Inputs,
+    roads: &'a Roads,
+    asphalt: Segments,
+    /// Buildings, by index into `roofs`: the height of their undersides.
+    solids: Segments,
+    roofs: Vec<f64>,
+    wet: Segments,
+    keep: Segments,
+    /// Centre lines of roads on the ground, by index.
+    lines: Segments,
+    land: land::Land,
+    /// Props go this far from the unit's middle.
+    half: f64,
+}
+
+impl Site<'_> {
+    fn owns(&self, p: P) -> bool {
+        p.cmpge(P::splat(-self.half)).all() && p.cmplt(P::splat(self.half)).all()
+    }
+
+    /// Whether something of this radius and height may stand here, `gap` from
+    /// the asphalt.
+    fn free(&self, p: P, gap: f64, radius: f64, height: f64) -> bool {
+        !self.asphalt.within(p, gap) && !self.wet.within(p, radius) && !self.keep.within(p, radius.min(0.3)) && !self.built(p, radius, height)
+    }
+
+    fn built(&self, p: P, radius: f64, height: f64) -> bool {
+        let low = |i: u32| self.roofs[i as usize] < height + 0.1;
+        self.solids.nearest_of(p, radius, low).is_some() || self.solids.containing(p).into_iter().any(low)
+    }
+
+    /// The place itself, or the nearest one `gap` beside the asphalt if that
+    /// is within `limit`: widths are often estimates, mapped points better.
+    fn beside(&self, p: P, gap: f64, limit: f64) -> Option<P> {
+        let mut q = p;
+        for _ in 0..4 {
+            let inside = self.asphalt.contains(q);
+            let Some((edge, _, d)) = self.asphalt.nearest(q, if inside { limit } else { gap }) else { return (!inside).then_some(q) };
+            let out = (if inside { edge - q } else { q - edge }).try_normalize()?;
+            q = if inside { edge + out * (gap + 0.01) } else { q + out * (gap + 0.01 - d) };
+            if q.distance(p) > limit + gap { return None; }
+        }
+        (!self.asphalt.within(q, gap)).then_some(q)
+    }
+
+    fn road(&self, i: u32) -> &Road {
+        &self.roads.roads[i as usize]
+    }
+
+    /// The direction from here to the nearest road.
+    fn to_road(&self, p: P, reach: f64) -> Option<P> {
+        self.lines.nearest(p, reach).and_then(|(q, ..)| (q - p).try_normalize())
+    }
+}
+
+fn prop(model: map_core::Model, at: P, yaw: f64, [height, width]: [f64; 2], evidence: map_core::Evidence) -> Prop {
+    Prop { model, at, yaw, height, width, evidence }
+}
+
+#[cfg(test)]
+mod tests;

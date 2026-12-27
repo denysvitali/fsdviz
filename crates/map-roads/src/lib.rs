@@ -1,0 +1,24 @@
+//! From tagged ways to surfaces a car could stand on.
+mod decks;
+mod grade;
+mod graph;
+pub mod index;
+mod sites;
+mod surfaces;
+mod tags;
+
+use map_core::{Ground, Inputs, Roads};
+
+pub fn build(inputs: &Inputs) -> (Roads, Ground) {
+    let bare = Ground::new(&inputs.frame, &inputs.terrain);
+    let mut net = graph::build(inputs);
+    let mut out = Roads::default();
+    let mut profile = grade::Profile::new(&net, inputs, &bare);
+    let (decks, ground) = decks::build(inputs, &mut net, &mut profile, &bare, &mut out.notes);
+    out.decks = decks;
+    let sites = sites::build(inputs, &net);
+    surfaces::build(inputs, &net, &sites, &mut out);
+    out.sites = sites;
+    out.roads = net.roads;
+    (out, ground)
+}

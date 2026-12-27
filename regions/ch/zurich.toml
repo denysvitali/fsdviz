@@ -1,0 +1,11 @@
+id = "ch-zurich"
+name = "Zürich"
+country = "CH"
+start = [47.37692, 8.54032, 92.0]
+bbox = [8.535, 47.374, 8.550, 47.380]
+photo = ["swissimage"]
+survey = ["av-zh", "gwr-zh"]
+
+[osm]
+url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"
+md5 = "27e0484df9fb09fd3ff6ebd254851217"

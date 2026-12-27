@@ -1,0 +1,11 @@
+id = "fr-paris"
+name = "Paris"
+country = "FR"
+start = [48.8572, 2.35291, 110.0]
+bbox = [2.3505, 48.853, 2.358, 48.858]
+photo = ["france"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/france/ile-de-france-261226.osm.pbf"
+md5 = "d70f17d45f08c0bac1bf87f23c8a0d51"

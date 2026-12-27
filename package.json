@@ -4,7 +4,7 @@
   "packageManager": "pnpm@10.34.10",
   "type": "module",
   "scripts": {
-    "wasm": "node scripts/wasm.mjs",
+    "wasm": "node scripts/wasm.mjs && node scripts/wasm.mjs --explorer",
     "capture": "node scripts/capture.mjs",
     "audit": "node scripts/audit.mjs",
     "dev": "vite",

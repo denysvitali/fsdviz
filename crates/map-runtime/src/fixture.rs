@@ -1,0 +1,44 @@
+//! Stores for tests and demos.
+use crate::Memory;
+use map_format::object::{seal, snapshot_id};
+use map_format::proto::{Channel, Object, RenderTile, SemanticTile, Shard, Snapshot, TileEntry, TileIndex};
+use map_format::{Message, TileId, FORMAT, SHARD, UNIT};
+use std::collections::BTreeMap;
+
+/// Packs tiles into a store whose channels `stable` and `rolling` name it.
+pub fn store(render: impl IntoIterator<Item = RenderTile>, semantic: impl IntoIterator<Item = SemanticTile>) -> Memory {
+    let mut out = Memory::default();
+    let mut entries = BTreeMap::<TileId, TileEntry>::new();
+    let put = |out: &mut Memory, (object, bytes): (Object, Vec<u8>)| {
+        out.files.insert(object.path(), bytes);
+        object
+    };
+    let entry = |id: TileId| TileEntry { z: id.z.into(), x: id.x, y: id.y, max_cm: 100_000, ..Default::default() };
+    for tile in render {
+        let id = TileId::new(tile.z as u8, tile.x, tile.y).expect("tile address");
+        entries.entry(id).or_insert_with(|| entry(id)).render = Some(put(&mut out, seal(&tile)));
+    }
+    for tile in semantic {
+        let id = TileId::new(UNIT, tile.x, tile.y).expect("tile address");
+        entries.entry(id).or_insert_with(|| entry(id)).semantic = Some(put(&mut out, seal(&tile)));
+    }
+    let mut indices = BTreeMap::<TileId, TileIndex>::new();
+    for (id, entry) in entries {
+        indices.entry(id.ancestor(SHARD)).or_default().tiles.push(entry);
+    }
+    let shards = indices.into_iter().map(|(id, index)| Shard { x: id.x, y: id.y, index: Some(put(&mut out, seal(&index))) }).collect();
+    publish(&mut out, &Snapshot { format: FORMAT, shards, ..Default::default() });
+    out
+}
+
+/// Points both channels at a snapshot.
+pub fn publish(store: &mut Memory, snapshot: &Snapshot) -> String {
+    let bytes = snapshot.encode_to_vec();
+    let id = snapshot_id(&bytes);
+    store.files.insert(format!("snapshots/{id}.pb"), bytes);
+    let channel = Channel { snapshot: id.clone(), previous: vec![] }.encode_to_vec();
+    for name in ["stable", "rolling"] {
+        store.files.insert(format!("channels/{name}.pb"), channel.clone());
+    }
+    id
+}

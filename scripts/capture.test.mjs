@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { expect, test } from "vitest";
-import { addChange, directory, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
+import { addChange, directory, mapFile, mapLinks, offset, parse, plan } from "./capture-plan.mjs";
 import { reviewPage } from "./capture-review.mjs";
 import { detail, project } from "./capture-map.mjs";
 
@@ -27,6 +27,23 @@ test("the driven path is explicitly a replay, never the car camera", () => {
   expect(html).toContain("<h1>Overview · driven path</h1>");
   expect(() => options("--view", "car", "--path", "driven")).toThrow(/replay/);
   expect(() => options("--path", "unknown")).toThrow(/--path/);
+});
+
+test("a map store serves its own files and nothing else", () => {
+  const root = mkdtempSync(join(tmpdir(), "fsdviz-store-"));
+  try {
+    expect(() => options("--maps", root)).toThrow(/--maps/);
+    mkdirSync(join(root, "channels"));
+    writeFileSync(join(root, "channels/rolling.pb"), "x");
+    writeFileSync(join(root, "secret"), "x");
+    symlinkSync(join(root, "secret"), join(root, "channels/stable.pb"));
+    expect(options("--maps", root, "--offline").scenery).toBe(false);
+    expect(mapFile(root, "channels/rolling.pb")?.toString()).toBe("x");
+    for (const path of ["channels/stable.pb", "channels/none.pb", "secret", "channels/../secret", "../secret", "channels", `objects/ab/${"0".repeat(64)}`])
+      expect(mapFile(root, path)).toBeUndefined();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an overview capture labels the alternate camera", () => {

@@ -1,0 +1,236 @@
+//! Open geodata in one shape.
+//!
+//! [`fetch`] downloads what a region's file names into a cache and locks the
+//! exact versions. [`Library`] turns the cache into [`Inputs`], without the
+//! network and the same every time.
+//!
+//! | Provider | Features | Tags |
+//! |---|---|---|
+//! | OpenStreetMap | nodes, ways, multipolygons | as mapped. Closed ways are areas or lines by the usual rules |
+//! | `av-ti`, `av-zh`, `av-be` | areas of the official land survey | below |
+//! | `gwr-ti` and other cantons | a point in each building | `survey:register=building`, `building:levels`, `start_date` |
+//!
+//! | `survey:surface` | `area:highway` | |
+//! |---|---|---|
+//! | `road` | `road` | carriageways and paths, also private ones |
+//! | `walk` | `footway` | sidewalks |
+//! | `island` | `traffic_island` | refuges and medians |
+//! | `crossing` | `crossing` | a crossing's footprint. Only in local files, as are the next |
+//! | `parking`, `bus`, `rail` | | |
+//! | `lake` | | the official shore, cut at parcels |
+//!
+//! Photos: `swissimage`, `lombardy`, `berlin`, `stuttgart`, `france`,
+//! `austria`, `slovenia`. Photos (projected GeoTIFF) and surveys (GeoJSON in
+//! degrees with a `surface`) can also be local files.
+mod areas;
+mod cache;
+mod crs;
+mod dem;
+mod library;
+mod osm;
+mod photo;
+mod survey;
+
+pub use library::{fetch, Library};
+
+use map_core::Country;
+use map_format::{TileId, UNIT};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// What went wrong, for people.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Error(pub String);
+
+impl Error {
+    /// Says where.
+    fn at<E: std::fmt::Display>(place: impl AsRef<Path>) -> impl FnOnce(E) -> Self {
+        move |e| Self(format!("{}: {e}", place.as_ref().display()))
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SourceInfo {
+    pub id: String,
+    /// What exactly was used: a date, flight years, or a hash of the content.
+    pub version: String,
+    pub credit: String,
+    pub license: String,
+    pub url: String,
+}
+
+/// A place to build, from regions/<country>/<name>.toml.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    /// <country>-<name>, as in the path.
+    pub id: String,
+    pub name: String,
+    pub country: Country,
+    /// Latitude, longitude and heading, degrees.
+    pub start: (f64, f64, f32),
+    /// Those the bounds touch, sorted.
+    pub units: Vec<TileId>,
+    /// Kilometres around the units that are drawn as distant terrain.
+    backdrop: f64,
+    osm: OsmSource,
+    photo: Vec<PhotoSource>,
+    survey: Vec<SurveySource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OsmSource {
+    /// A dated extract. The hash pins it.
+    url: String,
+    md5: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum PhotoSource {
+    Named(String),
+    File(LocalFile),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum SurveySource {
+    Named(String),
+    File(LocalFile),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalFile {
+    /// From the region's folder.
+    path: PathBuf,
+    credit: String,
+    license: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegionFile {
+    id: String,
+    name: String,
+    country: String,
+    start: (f64, f64, f32),
+    /// West, south, east, north.
+    bbox: [f64; 4],
+    #[serde(default = "backdrop")]
+    backdrop: f64,
+    osm: OsmSource,
+    #[serde(default)]
+    photo: Vec<PhotoSource>,
+    #[serde(default)]
+    survey: Vec<SurveySource>,
+}
+
+fn backdrop() -> f64 {
+    12.
+}
+
+impl Region {
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let text = std::fs::read_to_string(path).map_err(Error::at(path))?;
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let region = Self::parse(&text, folder).map_err(Error::at(path))?;
+        // Unique, and what people type.
+        let name = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let id = format!("{}-{}", name(folder), name(path));
+        if region.id != id { return Err(Error(format!("{}: id must be {id}", path.display()))); }
+        Ok(region)
+    }
+
+    fn parse(text: &str, folder: &Path) -> Result<Self, Error> {
+        let mut file: RegionFile = toml::from_str(text).map_err(|e| Error(e.to_string()))?;
+        let bad = |text: &str| Err(Error(text.into()));
+        if file.id.is_empty() || !file.id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+            return bad("id: only lower case letters, digits and -");
+        }
+        let &[a, b] = file.country.as_bytes() else { return bad("country: two capital letters") };
+        if !a.is_ascii_uppercase() || !b.is_ascii_uppercase() { return bad("country: two capital letters"); }
+        let [west, south, east, north] = file.bbox;
+        if !(-180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.) {
+            return bad("bbox: west, south, east, north in degrees");
+        }
+        if !(0. ..=60.).contains(&file.backdrop) { return bad("backdrop: 0 to 60 km"); }
+        let tile = |lat: f64, lon: f64| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT);
+        let (nw, se) = (tile(north, west), tile(south, east));
+        if (se.x - nw.x + 1) * (se.y - nw.y + 1) > 1024 { return bad("bbox: more than 1024 units"); }
+        let mut units: Vec<_> = (nw.x..=se.x).flat_map(|x| (nw.y..=se.y).map(move |y| TileId { z: UNIT, x, y })).collect();
+        units.sort();
+        if !units.contains(&tile(file.start.0, file.start.1)) { return bad("start: outside the bbox"); }
+        for source in &mut file.photo {
+            match source {
+                PhotoSource::Named(id) => { photo::Provider::named(id)?; }
+                PhotoSource::File(f) => { f.path = folder.join(&f.path); f.id()?; }
+            }
+        }
+        for source in &mut file.survey {
+            if let SurveySource::File(f) = source { f.path = folder.join(&f.path); f.id()?; }
+            source.check()?;
+        }
+        Ok(Self {
+            id: file.id, name: file.name, country: Country([a, b]), start: file.start, units,
+            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey,
+        })
+    }
+}
+
+/// Terrain far from any unit, as a grid over a tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Relief {
+    /// Metres above sea level at the corners of the cells, row by row from
+    /// the north-west.
+    pub heights: Vec<f32>,
+    /// From an aerial or satellite photo. Empty without one.
+    pub rgb: Vec<[u8; 3]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub const REGION: &str = r#"
+        id = "town"
+        name = "Town"
+        country = "CH"
+        start = [47.377, 8.54, 90.0]
+        bbox = [8.53, 47.375, 8.54, 47.378]
+        photo = ["swissimage", { path = "a.tif", credit = "A", license = "B" }]
+        survey = ["av-zh"]
+        osm = { url = "https://example.org/x.osm.pbf", md5 = "00" }
+    "#;
+
+    #[test]
+    fn reads_regions() {
+        let region = Region::parse(REGION, Path::new("/regions/ch")).unwrap();
+        assert_eq!(region.units, [TileId { z: 14, x: 8580, y: 5737 }]);
+        assert_eq!((region.country, region.backdrop), (Country::CH, 12.));
+        assert!(matches!(&region.photo[1], PhotoSource::File(f) if f.path == Path::new("/regions/ch/a.tif")));
+        for (from, to) in [("swissimage", "nowhere"), ("av-zh", "av-xx"), ("\"CH\"", "\"ch\""), ("8.54, 90", "9.54, 90"), ("name", "nam"), ("47.378", "47.3")] {
+            assert!(Region::parse(&REGION.replace(from, to), Path::new("")).is_err(), "{from} {to}");
+        }
+    }
+
+    #[test]
+    fn the_checked_in_regions_are_valid() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../regions");
+        let mut ids = std::collections::BTreeSet::new();
+        for country in std::fs::read_dir(root).unwrap() {
+            for file in std::fs::read_dir(country.unwrap().path()).unwrap() {
+                assert!(ids.insert(Region::read(&file.unwrap().path()).unwrap().id));
+            }
+        }
+        assert!(ids.contains("ch-lugano"));
+    }
+}

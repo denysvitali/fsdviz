@@ -1,0 +1,293 @@
+//! The generated world of one unit, before it is cut into tiles.
+use crate::frame::P;
+use crate::geom::{Polygon, Shape};
+use map_format::proto::{Evidence, Marking, Material, Model, Roof, Structure};
+
+/// Stable across builds: the kind of object in the top byte, its number at
+/// the source below.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Id(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    OsmNode = 1,
+    OsmWay = 2,
+    OsmRelation = 3,
+    /// A record of a survey or inventory.
+    Survey = 4,
+    /// Made by the compiler. Hash its position, not a counter.
+    Derived = 5,
+}
+
+impl Id {
+    pub fn new(kind: Kind, number: u64) -> Self {
+        Self((kind as u64) << 56 | number & ((1 << 56) - 1))
+    }
+
+    /// For something without an id of its own: the same place and purpose
+    /// give the same id in every unit.
+    pub fn derived(purpose: &str, latitude: f64, longitude: f64) -> Self {
+        // FNV-1a over the purpose and centimetres.
+        let place = [latitude, longitude].map(|d| (d * 1e7).round() as i64);
+        let bytes = purpose.bytes().chain(place.iter().flat_map(|v| v.to_le_bytes()));
+        Self::new(Kind::Derived, bytes.fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)))
+    }
+
+    pub fn number(self) -> u64 {
+        self.0 & ((1 << 56) - 1)
+    }
+
+    /// For people: "osm way 123".
+    pub fn describe(self) -> String {
+        let kind = match self.0 >> 56 {
+            1 => "osm node",
+            2 => "osm way",
+            3 => "osm relation",
+            4 => "survey",
+            _ => "derived",
+        };
+        // Above bit 40 a relation's further outer rings are counted.
+        let number = if self.0 >> 56 == 3 { self.number() & ((1 << 40) - 1) } else { self.number() };
+        format!("{kind} {number}")
+    }
+}
+
+/// One side of a road, seen along its line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Side {
+    /// Widths in metres, 0 without one.
+    pub sidewalk: f64,
+    pub parking: f64,
+    pub cycle: f64,
+    /// The outermost lane is reserved for buses.
+    pub bus: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Divider {
+    #[default]
+    None,
+    Dashed,
+    Solid,
+}
+
+/// Between two junctions. A one-way road runs along its line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Road {
+    /// The way it is part of. Roads cut from one way share it.
+    pub id: Id,
+    /// Graph nodes. Roads with a node in common are connected.
+    pub from: u64,
+    pub to: u64,
+    pub line: Vec<P>,
+    /// The surface at each point of the line, metres above sea level.
+    pub heights: Vec<f64>,
+    /// The OSM highway value, with _link.
+    pub class: String,
+    pub name: String,
+    /// Kerb to kerb, with parking and cycle lanes, centred on the line.
+    pub width: f64,
+    pub width_evidence: Evidence,
+    pub lanes: u32,
+    /// Of `lanes`, those along the line. All of a one-way road's.
+    pub forward: u32,
+    pub oneway: bool,
+    pub roundabout: bool,
+    pub layer: i32,
+    pub structure: Structure,
+    /// km/h, 0 when unknown.
+    pub speed: u32,
+    pub unpaved: bool,
+    pub divider: Divider,
+    pub left: Side,
+    pub right: Side,
+    /// Per lane from the left, as tagged ("through;right"). Empty if unknown.
+    pub turns: Vec<String>,
+    /// The same for the opposite direction, seen by it.
+    pub turns_back: Vec<String>,
+}
+
+impl Road {
+    /// Offsets of the part for moving traffic, to the left. Left edge first.
+    pub fn carriageway(&self) -> [f64; 2] {
+        [self.width / 2. - self.left.parking - self.left.cycle, self.right.parking + self.right.cycle - self.width / 2.]
+    }
+}
+
+/// Where people cross, before anyone has looked for paint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Site {
+    pub id: Id,
+    /// Index into [`Roads::roads`], and metres along its line.
+    pub road: usize,
+    pub station: f64,
+    /// Tagged or known by local rules to have bars.
+    pub zebra: bool,
+    pub signals: bool,
+    pub island: bool,
+}
+
+/// A road on a bridge or in a tunnel, apart from the ground.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deck {
+    pub structure: Structure,
+    pub layer: i32,
+    /// The centre line with the running surface's height at each point.
+    pub line: Vec<P>,
+    pub heights: Vec<f64>,
+    /// Outer edge of the structure, and what is paved for vehicles on it.
+    pub outline: Shape,
+    pub asphalt: Shape,
+    /// Which of [`Roads::roads`] it carries.
+    pub roads: Vec<usize>,
+}
+
+impl Deck {
+    /// The surface beside the nearest point of the line.
+    pub fn height(&self, p: P) -> f64 {
+        let (station, _) = crate::geom::project(&self.line, p);
+        let mut along = 0.;
+        for (i, w) in self.line.windows(2).enumerate() {
+            let n = w[0].distance(w[1]);
+            if station <= along + n && n > 0. {
+                return self.heights[i] + (self.heights[i + 1] - self.heights[i]) * (station - along) / n;
+            }
+            along += n;
+        }
+        self.heights.last().copied().unwrap_or_default()
+    }
+}
+
+/// The road stage's result. The surfaces are at ground level, merged over all
+/// roads and disjoint from one another. Decks are extra.
+#[derive(Clone, Debug, Default)]
+pub struct Roads {
+    pub roads: Vec<Road>,
+    pub sites: Vec<Site>,
+    pub decks: Vec<Deck>,
+    pub asphalt: Shape,
+    /// Raised by a kerb: sidewalks and squares beside the road.
+    pub sidewalk: Shape,
+    /// Raised, within the road: refuges, medians, the middle of roundabouts.
+    pub island: Shape,
+    pub notes: Vec<Note>,
+}
+
+/// One painted polygon. On the ground, or on a deck.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paint {
+    /// One of the Paint materials.
+    pub material: Material,
+    pub kind: Marking,
+    pub polygon: Polygon,
+    pub evidence: Evidence,
+    /// Of a measurement, 0 to 1.
+    pub confidence: f64,
+    /// Index into [`Roads::decks`].
+    pub deck: Option<usize>,
+}
+
+/// What became of a [`Site`]. Same order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Crossing {
+    /// The middle of the paint. The site's own place without any.
+    pub at: P,
+    /// Unit vector along the road.
+    pub along: P,
+    pub zebra: bool,
+    pub yellow: bool,
+    pub stripes: u32,
+    pub evidence: Evidence,
+    pub confidence: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Markings {
+    pub paint: Vec<Paint>,
+    pub crossings: Vec<Crossing>,
+    pub notes: Vec<Note>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Building {
+    pub id: Id,
+    pub polygon: Polygon,
+    /// From the ground at the building's lowest corner to its highest point,
+    /// roof included. Metres.
+    pub height: f64,
+    /// To its underside, for passages and overhangs.
+    pub min_height: f64,
+    pub levels: u32,
+    pub roof: Roof,
+    pub roof_height: f64,
+    /// 0xRRGGBB.
+    pub wall_rgb: u32,
+    pub roof_rgb: u32,
+    pub usage: String,
+    pub height_evidence: Evidence,
+}
+
+/// A copy of one of the renderer's models.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prop {
+    pub model: Model,
+    pub at: P,
+    /// Radians clockwise from north.
+    pub yaw: f64,
+    pub height: f64,
+    pub width: f64,
+    pub evidence: Evidence,
+}
+
+/// A wall, fence or railing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Barrier {
+    pub id: Id,
+    pub material: Material,
+    pub line: Vec<P>,
+    pub height: f64,
+    pub thickness: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Environment {
+    pub buildings: Vec<Building>,
+    pub props: Vec<Prop>,
+    pub barriers: Vec<Barrier>,
+    /// Ground cover, later ones over earlier. Roads, sidewalks and islands go
+    /// over all of it. Water is level: see `water`.
+    pub land: Vec<(Material, Shape)>,
+    /// Each body with the height of its surface, metres above sea level.
+    pub water: Vec<(Shape, f64)>,
+    pub notes: Vec<Note>,
+}
+
+/// A decision worth looking at in the inspector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub at: P,
+    pub stage: &'static str,
+    pub text: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_say_where_they_come_from() {
+        assert_eq!(Id::new(Kind::OsmWay, 42).describe(), "osm way 42");
+        assert_eq!(Id::derived("tree", 46.1, 8.9), Id::derived("tree", 46.1, 8.9));
+        assert_ne!(Id::derived("tree", 46.1, 8.9), Id::derived("lamp", 46.1, 8.9));
+    }
+
+    #[test]
+    fn decks_slope_between_their_ends() {
+        let deck = Deck {
+            structure: Structure::Bridge, layer: 1, line: vec![P::ZERO, P::new(10., 0.), P::new(20., 0.)], heights: vec![0., 5., 5.],
+            outline: Shape::default(), asphalt: Shape::default(), roads: vec![],
+        };
+        assert_eq!([-3., 5., 15., 40.].map(|x| deck.height(P::new(x, 3.))), [0., 2.5, 5., 5.]);
+    }
+}

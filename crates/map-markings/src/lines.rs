@@ -1,0 +1,251 @@
+//! Lines along a road, and the bays beside it.
+use crate::photo::ridges::{self, Strip};
+use crate::{canvas::Canvas, canvas::Ink, canvas::PIECE, rules, track::Track, Scene};
+use map_core::{geom, Country, Divider, Evidence, Marking, Material, Road, Structure};
+
+#[derive(Clone, Debug)]
+pub struct Line {
+    pub material: Material,
+    pub kind: Marking,
+    pub evidence: Evidence,
+    pub width: f64,
+    /// Offset to the left.
+    pub left: f64,
+    /// Paint and gap. Unbroken without.
+    pub dash: Option<[f64; 2]>,
+    /// Between opposite directions.
+    pub divider: bool,
+}
+
+/// A stretch of a line painted in one way.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub from: f64,
+    pub to: f64,
+    /// Paint and gap, counted from the road's start.
+    pub dash: Option<[f64; 2]>,
+}
+
+/// Offsets of the lanes' borders, the left one first. A motorway's lanes
+/// leave room for its shoulders.
+pub fn borders(road: &Road) -> Vec<f64> {
+    let [a, b] = road.carriageway();
+    let n = f64::from(road.lanes.max(1));
+    let lane = (a - b) / n;
+    let (first, lane) = if rules::fast(road) && lane > 3.9 {
+        let spare = a - b - 3.75 * n;
+        (a - if road.oneway { (spare / 4.).min(1.) } else { spare / 2. }, 3.75)
+    } else {
+        (a, lane)
+    };
+    (0..=road.lanes.max(1)).map(|i| first - lane * f64::from(i)).collect()
+}
+
+/// The border between opposite directions, counted from the left.
+pub fn middle(road: &Road) -> Option<u32> {
+    (!road.oneway && road.lanes > 1).then(|| if road.forward > 0 { road.lanes.saturating_sub(road.forward) } else { road.lanes / 2 })
+}
+
+/// What a road's tags and local rules ask for.
+pub fn expected(country: Country, road: &Road) -> Vec<Line> {
+    let mut lines = vec![];
+    if road.unpaved { return lines; }
+    let borders = borders(road);
+    let white = Line {
+        material: Material::PaintWhite, kind: Marking::Lane, evidence: Evidence::Inferred, width: rules::line_width(road), left: 0.,
+        dash: Some(rules::dash(country, road)), divider: false,
+    };
+    let [a, b] = road.carriageway();
+    for (cycle, left) in [(road.left.cycle, a), (road.right.cycle, b)] {
+        if cycle > 0. {
+            lines.push(Line { material: rules::cycle_ink(country), kind: Marking::Cycle, evidence: Evidence::Mapped, width: 0.13, left, dash: Some([1., 1.]), ..white });
+        }
+    }
+    if road.roundabout || borders[0] - borders[1] < 2. { return lines; }
+    if rules::fast(road) {
+        let inset = |outer: f64, border: f64| if outer - border < 0.3 { outer - 0.3 } else { border };
+        for left in [inset(road.width / 2., borders[0]), -inset(road.width / 2., -borders[borders.len() - 1])] {
+            lines.push(Line { kind: Marking::Edge, left, dash: None, ..white });
+        }
+    }
+    for i in 1..road.lanes {
+        let left = borders[i as usize];
+        let divider = middle(road) == Some(i);
+        if i == 1 && road.left.bus || i == road.lanes - 1 && road.right.bus {
+            let dash = (country == Country::FR).then_some([3., 1.33]);
+            lines.push(Line { material: rules::bus_ink(country), kind: Marking::Bus, evidence: Evidence::Mapped, width: if dash.is_some() { 0.25 } else { 0.16 }, left, dash, divider });
+        } else if road.divider != Divider::None {
+            let solid = divider && road.divider == Divider::Solid;
+            lines.push(Line { left, dash: white.dash.filter(|_| !solid), divider, ..white });
+        }
+    }
+    lines
+}
+
+/// Swiss practice on faster roads: the line is unbroken before a crossing.
+pub fn approaches(country: Country, road: &Road, line: &Line, crossings: &[(f64, bool)], length: f64) -> Vec<[f64; 2]> {
+    if country != Country::CH || line.kind != Marking::Lane || line.dash.is_none() || road.speed < 40 { return vec![]; }
+    crossings.iter().filter(|c| line.divider || road.oneway && c.1).map(|&(at, _)| {
+        [(at - 15.).max(0.), if line.divider { (at + 15.).min(length) } else { at }]
+    }).collect()
+}
+
+/// The line as expected, unbroken in `solid`.
+pub fn runs(line: &Line, length: f64, solid: &[[f64; 2]]) -> Vec<Run> {
+    let run = |from, to, dash| Run { from, to, dash };
+    if line.dash.is_none() { return vec![run(0., length, None)]; }
+    let mut out: Vec<Run> = solid.iter().map(|s| run(s[0], s[1], None)).collect();
+    // The canvas leaves out what is already there.
+    out.push(run(0., length, line.dash));
+    out
+}
+
+/// Metres judged at once, counted from the road's start.
+const HOP: f64 = 12.;
+/// Lanes are wider: no guessed line comes closer to a measured one.
+const LANE: f64 = 2.2;
+
+/// What the photo shows of a road's lines.
+pub struct Sight {
+    strip: Strip,
+    pub lines: Vec<ridges::Line>,
+}
+
+/// Looks for lines over the whole width. None without a photo or where the
+/// road is hidden for good.
+pub fn look(scene: &Scene, index: usize, track: &Track, crossings: &[(f64, bool)]) -> Option<Sight> {
+    // Lines cross the junctions at both ends and tell those of a short road.
+    const BEYOND: f64 = 15.;
+    let photo = scene.inputs.photo.as_ref()?;
+    let road = &scene.roads.roads[index];
+    if road.structure == Structure::Tunnel || road.roundabout || road.unpaved || rules::access(road) || road.width < 4.5 { return None; }
+    let length = track.length();
+    let near = |s: f64| scene.near(track.at(s, 0.));
+    let all = (length / 10.) as i64;
+    let (first, last) = ((0..=all).find(|&k| near(k as f64 * 10.))?, (0..=all).rev().find(|&k| near(k as f64 * 10.))?);
+    let (from, to) = ((first as f64 * 10. - 40.).max(-BEYOND), (last as f64 * 10. + 50.).min(length + BEYOND));
+    let strip = Strip::new(from, to, road.width / 2. + 0.3, |s, left| photo.at(track.at(s, left)));
+    let rails = scene.rails(track);
+    let ignore = |s: f64| crossings.iter().any(|c| (c.0 - s).abs() < 3.4);
+    let mut lines = strip.lines(&ignore, &|s, left| { let p = track.at(s, left); rails.iter().any(|r| geom::project(r, p).1 < 1.) });
+    lines.retain(|l| l.pieces.iter().any(|p| p.to > 0. && p.from < length));
+    Some(Sight { strip, lines })
+}
+
+impl Sight {
+    /// Whether an expected line may be painted around a station: nothing is
+    /// measured there and the place isn't in plain view.
+    fn admits(&self, station: f64, left: f64) -> bool {
+        let (from, to) = (station - HOP / 2., station + HOP / 2.);
+        if self.lines.iter().any(|l| l.covers(station) && (l.left(station) - left).abs() < LANE) { return false; }
+        self.strip.clear(from, to, left) < 0.6
+    }
+
+    /// The offsets of the measured line that an expected one stands for.
+    pub fn like(&self, line: &Line) -> Vec<[f64; 2]> {
+        let yellow = line.material == Material::PaintYellow;
+        let same: Vec<_> = self.lines.iter().filter(|l| l.yellow == yellow).collect();
+        let off = |left: f64| (left - line.left).abs();
+        let mut path: Vec<[f64; 2]> = same.iter().flat_map(|l| &l.path).copied()
+            .filter(|p| off(p[1]) < 1.1 && same.iter().all(|o| !o.covers(p[0]) || off(o.left(p[0])) > off(p[1]) - 0.01)).collect();
+        path.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        path
+    }
+
+    /// The parts of expected runs that the photo leaves open.
+    pub fn open(&self, runs: Vec<Run>, left: &dyn Fn(f64) -> f64) -> Vec<Run> {
+        let mut out = vec![];
+        for r in runs {
+            for k in (r.from / HOP) as usize..(r.to / HOP).ceil() as usize {
+                let (from, to) = ((k as f64 * HOP).max(r.from), ((k + 1) as f64 * HOP).min(r.to));
+                let middle = (k as f64 + 0.5) * HOP;
+                if to > from && self.admits(middle, left(middle)) { out.push(Run { from, to, ..r }); }
+            }
+        }
+        out
+    }
+}
+
+/// Paints the lines as measured.
+pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, sight: &Sight) {
+    let road = &scene.roads.roads[index];
+    for line in &sight.lines {
+        // At its median place.
+        let mut lefts: Vec<f64> = line.path.iter().map(|p| p[1]).collect();
+        lefts.sort_by(f64::total_cmp);
+        let left = lefts[lefts.len() / 2];
+        let kind = if line.yellow {
+            if road.left.bus || road.right.bus { Marking::Bus } else { Marking::Cycle }
+        } else if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane };
+        let ink = |seen: bool| Ink {
+            material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],
+            evidence: if seen { Evidence::Detected } else { Evidence::Inferred }, confidence: if seen { line.confidence } else { 0. },
+        };
+        for p in &line.pieces {
+            let (from, to) = (p.from.max(0.), p.to.min(track.length()));
+            for k in (from / PIECE).floor() as i64..=(to / PIECE).floor() as i64 {
+                let (a, b) = ((k as f64 * PIECE).max(from), ((k + 1) as f64 * PIECE).min(to));
+                if b - a < 0.3 || !scene.near(track.at((a + b) / 2., 0.)) { continue; }
+                // Two roads side by side may both have seen it.
+                canvas.put(ink(p.seen), track.ribbon(a, b, rules::line_width(road), &|s| line.left(s)), 0.6);
+            }
+        }
+    }
+}
+
+/// Between places as [station, offset], sorted. None without any.
+pub fn between(lefts: &[[f64; 2]], station: f64) -> Option<f64> {
+    let i = lefts.partition_point(|l| l[0] < station);
+    let (a, b) = (lefts.get(i.max(1) - 1)?, lefts.get(i).or(lefts.last())?);
+    Some(if b[0] - a[0] < 1e-6 { a[1] } else { a[1] + (b[1] - a[1]) * ((station - a[0]) / (b[0] - a[0])).clamp(0., 1.) })
+}
+
+pub fn paint(canvas: &mut Canvas, scene: &Scene, road: usize, track: &Track, line: &Line, runs: &[Run], left: &dyn Fn(f64) -> f64) {
+    let mut runs: Vec<&Run> = runs.iter().collect();
+    runs.sort_by_key(|r| r.dash.is_some());
+    for run in runs {
+        let ink = Ink { material: line.material, kind: line.kind, evidence: line.evidence, confidence: 0., deck: scene.decks[road] };
+        // Whole numbers of pieces from the road's start, wherever the run is.
+        let (piece, pitch) = run.dash.map_or((PIECE, PIECE), |[on, off]| (on, on + off));
+        for k in (run.from / pitch).floor() as i64..=(run.to / pitch).ceil() as i64 {
+            let start = k as f64 * pitch;
+            let (from, to) = if run.dash.is_some() {
+                // Whole, by the run its middle is in.
+                if !(run.from..run.to).contains(&(start + piece / 2.)) { continue; }
+                (start.max(0.), (start + piece).min(track.length()))
+            } else {
+                (start.max(run.from), (start + piece).min(run.to))
+            };
+            if to - from < 0.3 || !scene.near(track.at((from + to) / 2., 0.)) { continue; }
+            let least = if run.dash.is_some() { 0.35 } else { 0. };
+            canvas.put(ink, track.ribbon(from, to, line.width, left), least);
+        }
+    }
+}
+
+/// Bays along the kerb, clear of junctions and crossings.
+pub fn bays(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, crossings: &[(f64, bool)]) {
+    const CLEAR: f64 = 5.;
+    let road = &scene.roads.roads[index];
+    let ink = Ink { material: Material::PaintWhite, kind: Marking::Parking, evidence: Evidence::Procedural, confidence: 0., deck: scene.decks[index] };
+    let cuts = scene.junctions.cuts[index];
+    let ends = [if cuts[0] > 0. { cuts[0] + CLEAR } else { 0. }, track.length() - if cuts[1] > 0. { cuts[1] + CLEAR } else { 0. }];
+    for (sign, depth) in [(1., road.left.parking), (-1., road.right.parking)] {
+        if depth < 1.5 || road.unpaved { continue; }
+        // Cars stand along the kerb, or at a right angle to it.
+        let pitch = if depth > 3.5 { 2.5 } else { 5.5 };
+        let inner = sign * (road.width / 2. - depth);
+        let clear = |from: f64, to: f64| from >= ends[0] && to <= ends[1] && crossings.iter().all(|c| to < c.0 - CLEAR || from > c.0 + CLEAR);
+        let mut before = false;
+        for k in 0..(track.length() / pitch) as usize {
+            let from = k as f64 * pitch;
+            let bay = clear(from, from + pitch) && scene.near(track.at(from, 0.));
+            if bay || before {
+                let middle = sign * (road.width / 2. - depth / 2. - 0.05);
+                canvas.put(ink, track.ribbon(from - 0.05, from + 0.05, depth - 0.1, &|_| middle), 0.5);
+            }
+            if bay { canvas.put(ink, track.ribbon(from + 0.05, from + pitch - 0.05, 0.1, &|_| inner), 0.5); }
+            before = bay;
+        }
+    }
+}

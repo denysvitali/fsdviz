@@ -1,0 +1,11 @@
+id = "ch-lugano"
+name = "Lugano"
+country = "CH"
+start = [46.00312, 8.95165, 60.0]
+bbox = [8.945, 45.9985, 8.956, 46.006]
+photo = ["swissimage"]
+survey = ["av-ti", "gwr-ti"]
+
+[osm]
+url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"
+md5 = "27e0484df9fb09fd3ff6ebd254851217"

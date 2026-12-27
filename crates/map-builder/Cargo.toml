@@ -1,0 +1,17 @@
+[package]
+name = "map-builder"
+description = "Builds, checks and publishes map snapshots"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+map-core.workspace = true
+map-format = { workspace = true, features = ["write"] }
+map-ingest.workspace = true
+map-roads.workspace = true
+map-markings.workspace = true
+map-environment.workspace = true
+glam.workspace = true
+sha2 = "0.10"

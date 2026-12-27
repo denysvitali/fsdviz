@@ -1,0 +1,356 @@
+//! Things that stand up: walls, buildings, bridges and tunnels.
+use crate::drape::{cells, stations, Builder, Local, Surface};
+use map_core::geom::{self, bounds, length, offset};
+use map_core::{Barrier, Building, Deck, Polygon, Roof, Shape, Structure, P};
+use map_format::mesh::Vertex;
+use map_format::proto::Material;
+use std::collections::BTreeMap;
+
+pub type Meshes = BTreeMap<i32, Builder>;
+
+pub fn mesh(meshes: &mut Meshes, material: Material) -> &mut Builder {
+    meshes.entry(material as i32).or_default()
+}
+
+/// A wall seen from the right of a → b, between two heights at each end.
+pub fn wall(out: &mut Builder, local: &Local, [a, b]: [P; 2], low: [f64; 2], high: [f64; 2], rgb: u32) {
+    let [la, lb] = [local.at(a, low[0]), local.at(b, low[1])];
+    let [ha, hb] = [local.at(a, high[0]), local.at(b, high[1])];
+    out.face([la, lb, hb], rgb);
+    out.face([la, hb, ha], rgb);
+}
+
+/// Walls down or up from every outline of a shape, following the ground, but
+/// not where a tile was cut. `inward` faces the inside.
+pub fn curtain(out: &mut Builder, local: &Local, surface: &Surface, shape: &Shape, inward: bool, heights: impl Fn(P) -> [f64; 2]) {
+    for ring in shape.0.iter().flat_map(|p| &p.rings) {
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            if on_rim(local, a, b) { continue; }
+            out.edge();
+            for w in stations(surface, a, b).windows(2) {
+                let [mut p, mut q] = [w[0], w[1]];
+                if inward { (p, q) = (q, p); }
+                let ([lp, hp], [lq, hq]) = (heights(p), heights(q));
+                if hp > lp || hq > lq { wall(out, local, [p, q], [lp, lq], [hp.max(lp), hq.max(lq)], 0); }
+            }
+        }
+    }
+}
+
+/// Whether an edge runs along the rim of the tile.
+fn on_rim(local: &Local, a: P, b: P) -> bool {
+    let [lo, hi] = local.bounds;
+    [(a.x, b.x, lo.x, hi.x), (a.y, b.y, lo.y, hi.y)].into_iter()
+        .any(|(a, b, lo, hi)| [lo, hi].iter().any(|k| (a - k).abs() < 2e-3 && (b - k).abs() < 2e-3))
+}
+
+/// A roof is the lowest of a few planes above the eaves: (gradient, offset).
+type Plane = (P, f64);
+
+fn above_eaves(planes: &[Plane], p: P) -> f64 {
+    planes.iter().map(|(g, c)| g.dot(p) + c).fold(f64::INFINITY, f64::min).max(0.)
+}
+
+/// The tightest box around an outline: its middle, the long axis and half
+/// the extents along and across.
+fn frame(ring: &[P]) -> (P, P, P) {
+    let mut best = (f64::INFINITY, (P::ZERO, P::X, P::ZERO));
+    for i in 0..ring.len() {
+        let d = (ring[(i + 1) % ring.len()] - ring[i]).normalize_or_zero();
+        if d == P::ZERO { continue; }
+        let turned: Vec<P> = ring.iter().map(|p| P::new(p.dot(d), p.dot(d.perp()))).collect();
+        let [lo, hi] = bounds(&turned);
+        let (size, middle) = (hi - lo, (lo + hi) / 2.);
+        if size.x * size.y < best.0 - 1e-6 {
+            let centre = d * middle.x + d.perp() * middle.y;
+            best = (size.x * size.y, if size.x >= size.y { (centre, d, size / 2.) } else { (centre, d.perp(), P::new(size.y, size.x) / 2.) });
+        }
+    }
+    best.1
+}
+
+fn planes(b: &Building) -> Vec<Plane> {
+    let (centre, along, half) = frame(&b.polygon.rings[0]);
+    if b.roof == Roof::Flat || b.roof_height < 0.2 || half.y < 0.5 { return vec![(P::ZERO, 0.)]; }
+    let rise = b.roof_height;
+    // Zero at `reach` from the middle on that side, `rise` at `run` inwards.
+    let side = |d: P, reach: f64, run: f64| (-d * (rise / run), (reach + centre.dot(d)) * rise / run);
+    let across = along.perp();
+    let mut planes = vec![side(across, half.y, half.y), side(-across, half.y, half.y)];
+    let run = match b.roof {
+        Roof::Hipped => half.y,
+        Roof::Pyramidal => half.x,
+        _ => return planes,
+    };
+    planes.extend([side(along, half.x, run), side(-along, half.x, run)]);
+    planes
+}
+
+/// The side of a line where `g · p + c <= 0`, as far as buildings go.
+fn half_plane(g: P, c: f64, near: P) -> Shape {
+    let n = g.normalize();
+    let foot = near - n * ((near.dot(g) + c) / g.length());
+    let (t, far) = (n.perp() * 1000., n * 1000.);
+    Polygon::quad([foot - t, foot + t, foot + t - far, foot - t - far]).into()
+}
+
+pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Building) {
+    let Some(ring) = b.polygon.rings.first().filter(|r| r.len() > 2) else { return };
+    let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
+    let planes = planes(b);
+    let rise = if planes.len() > 1 { b.roof_height } else { 0. };
+    let eaves = foot + (b.height - rise).max(b.min_height + 0.2);
+    let top = |p: P| eaves + above_eaves(&planes, p);
+    let floor = if b.min_height > 0. { foot + b.min_height } else { foot - 0.3 };
+
+    // Canopies and sheds have no windows.
+    let material = if b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
+    let walls = mesh(meshes, material);
+    for ring in &b.polygon.rings {
+        let mut along = 0.;
+        for i in 0..ring.len() {
+            let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
+            let n = a.distance(c);
+            // The roof line bends where two planes cross.
+            let mut at = vec![0., 1.];
+            for (i, p) in planes.iter().enumerate() {
+                for q in &planes[i + 1..] {
+                    let (s, e) = ((p.0 - q.0).dot(a) + p.1 - q.1, (p.0 - q.0).dot(c) + p.1 - q.1);
+                    if s * e < 0. { at.push(s / (s - e)); }
+                }
+            }
+            at.sort_by(f64::total_cmp);
+            walls.edge();
+            for w in at.windows(2) {
+                let corner = |t: f64, height: f64| Vertex {
+                    at: local.at(a.lerp(c, t), height),
+                    uv: [((along + n * t) * 100.).round() as i32, ((height - foot) * 100.).round() as i32],
+                };
+                let (p, q) = (a.lerp(c, w[0]), a.lerp(c, w[1]));
+                let quad = [corner(w[0], floor), corner(w[1], floor), corner(w[1], top(q)), corner(w[0], top(p))];
+                walls.textured([quad[0], quad[1], quad[2]], b.wall_rgb);
+                walls.textured([quad[0], quad[2], quad[3]], b.wall_rgb);
+            }
+            along += n;
+        }
+    }
+
+    let roof = mesh(meshes, if planes.len() > 1 { Material::RoofTile } else { Material::RoofFlat });
+    let near = b.polygon.centroid();
+    for (i, p) in planes.iter().enumerate() {
+        let mut part = Shape::from(b.polygon.clone());
+        for (j, q) in planes.iter().enumerate() {
+            let g = p.0 - q.0;
+            if i != j && g.length() > 1e-9 { part = part.and(&half_plane(g, p.1 - q.1, near)); }
+        }
+        roof.edge();
+        for piece in &part.0 {
+            let (points, faces) = piece.triangulate();
+            for f in faces {
+                roof.face(f.map(|i| local.at(points[i as usize], top(points[i as usize]))), b.roof_rgb);
+            }
+        }
+    }
+    if b.min_height > 0. {
+        let (points, faces) = b.polygon.triangulate();
+        roof.edge();
+        for [a, b, c] in faces { roof.face([a, c, b].map(|i| local.at(points[i as usize], floor)), 0); }
+    }
+}
+
+/// A wall or fence with some thickness, cut at the tile's edge.
+pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier) {
+    let half = b.thickness.max(0.04) / 2.;
+    let out = mesh(meshes, b.material);
+    for part in local.shape().clip(&b.line, true) {
+        for w in part.windows(2) {
+            let side = (w[1] - w[0]).normalize_or_zero().perp() * half;
+            if side == P::ZERO { continue; }
+            for s in stations(surface, w[0], w[1]).windows(2) {
+                let low = [s[0], s[1]].map(|p| surface.at(p) - 0.1);
+                block(out, local, [s[0], s[1]], side, low, low.map(|h| h + 0.1 + b.height));
+            }
+        }
+    }
+}
+
+/// Two long sides and the top.
+fn block(out: &mut Builder, local: &Local, [a, b]: [P; 2], side: P, low: [f64; 2], high: [f64; 2]) {
+    out.edge();
+    wall(out, local, [a - side, b - side], low, high, 0);
+    out.edge();
+    wall(out, local, [b + side, a + side], [low[1], low[0]], [high[1], high[0]], 0);
+    out.edge();
+    let [p, q, r, s] = [local.at(a - side, high[0]), local.at(b - side, high[1]), local.at(b + side, high[1]), local.at(a + side, high[0])];
+    out.face([p, q, r], 0);
+    out.face([p, r, s], 0);
+}
+
+/// Clear height inside a tunnel, and what covers it at least.
+const INSIDE: f64 = 5.2;
+const COVER: f64 = 0.6;
+const SLAB: f64 = 0.9;
+const KERB: f64 = 0.12;
+
+/// Where a tunnel is too shallow for a roof, so the ground is open above it.
+/// Ground surfaces leave this out.
+pub fn cutting(deck: &Deck, surface: &Surface) -> Shape {
+    if deck.structure != Structure::Tunnel { return Shape::default(); }
+    let total = length(&deck.line);
+    let steps = (total / 2.).ceil().max(1.) as usize;
+    let shallow = |s: f64| geom::at(&deck.line, s).is_none_or(|(p, _)| surface.at(p) - deck.height(p) < INSIDE + COVER);
+    let mut open = Shape::default();
+    let mut start = None;
+    for i in 0..=steps {
+        let s = total * i as f64 / steps as f64;
+        match (shallow(s), start) {
+            (true, None) => start = Some(s),
+            (false, Some(from)) => {
+                open = open.or(&across(deck, from, s));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start { open = open.or(&across(deck, from, total)); }
+    open.and(&deck.outline)
+}
+
+fn across(deck: &Deck, from: f64, to: f64) -> Shape {
+    geom::stroke(&geom::slice(&deck.line, from, to), 60., geom::Cap::Butt)
+}
+
+pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape) {
+    let tile = local.shape();
+    let outline = deck.outline.and(&tile);
+    if outline.is_empty() { return; }
+    let asphalt = deck.asphalt.and(&outline);
+    let step = surface.step();
+    let flat = |out: &mut Builder, shape: &Shape, raise: f64, up: bool| {
+        out.edge();
+        cells(shape, local.bounds, step, &mut |piece| {
+            out.fan(up, piece, |p| local.at(p, deck.height(p) + raise));
+        });
+    };
+    let walk = outline.minus(&asphalt);
+    flat(mesh(meshes, Material::Asphalt), &asphalt, 0., true);
+    flat(mesh(meshes, Material::Paving), &walk, KERB, true);
+    curtain(mesh(meshes, Material::Kerb), local, surface, &walk, false, |p| [deck.height(p), deck.height(p) + KERB]);
+    let total = length(&deck.line);
+    // The ends stay open for traffic.
+    let sides: Vec<[P; 2]> = deck.outline.0.iter().flat_map(|p| &p.rings).flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]]))
+        .filter(|[a, b]| {
+            let middle = (*a + *b) / 2.;
+            let (s, _) = geom::project(&deck.line, middle);
+            let along = geom::at(&deck.line, s).map_or(P::X, |a| a.1);
+            let end = s < 0.3 || s > total - 0.3;
+            !end || (*b - *a).normalize_or_zero().dot(along).abs() > 0.7
+        }).collect();
+    let run = |emit: &mut dyn FnMut(P, P)| {
+        for [a, b] in &sides {
+            for part in tile.clip(&[*a, *b], true) {
+                for w in part.windows(2) {
+                    for s in stations(surface, w[0], w[1]).windows(2) { emit(s[0], s[1]); }
+                }
+            }
+        }
+    };
+    if deck.structure == Structure::Tunnel {
+        let inside = |p: P| {
+            let road = deck.height(p);
+            if open.contains(p) { [road, surface.at(p).max(road)] } else { [road, road + INSIDE] }
+        };
+        let lining = mesh(meshes, Material::TunnelLining);
+        run(&mut |a, b| {
+            lining.edge();
+            // A wall belongs to the stretch its middle is in.
+            let middle = inside((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.3);
+            let covered = middle[1] - middle[0] == INSIDE;
+            let height = |p: P| if covered { deck.height(p) + INSIDE } else { surface.at(p).max(deck.height(p)) };
+            wall(lining, local, [b, a], [deck.height(b), deck.height(a)], [height(b), height(a)], 0);
+        });
+        let covered = outline.minus(open);
+        flat(mesh(meshes, Material::TunnelLining), &covered, INSIDE, false);
+        // The front above the mouth.
+        let front = mesh(meshes, Material::Concrete);
+        for part in &open.and(&tile).0 {
+            for i in 0..part.rings[0].len() {
+                let (a, b) = (part.rings[0][i], part.rings[0][(i + 1) % part.rings[0].len()]);
+                let beyond = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.3;
+                if on_rim(local, a, b) || !covered.contains(beyond) { continue; }
+                front.edge();
+                for w in stations(surface, a, b).windows(2) {
+                    let low = [w[1], w[0]].map(|p| deck.height(p) + INSIDE);
+                    let high = [w[1], w[0]].map(|p| surface.at(p) + 0.6);
+                    wall(front, local, [w[1], w[0]], low, [high[0].max(low[0]), high[1].max(low[1])], 0);
+                }
+            }
+        }
+        return;
+    }
+    flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
+    let edge = mesh(meshes, Material::Concrete);
+    run(&mut |a, b| {
+        edge.edge();
+        let h = [a, b].map(|p| deck.height(p));
+        wall(edge, local, [a, b], h.map(|h| h - SLAB), h.map(|h| h + KERB), 0);
+    });
+    let rail = mesh(meshes, Material::Metal);
+    run(&mut |a, b| {
+        let line = offset(&[a, b], 0.12);
+        if let [a, b] = line[..] {
+            let h = [a, b].map(|p| deck.height(p));
+            // A gap below, so that it reads as a railing.
+            block(rail, local, [a, b], (b - a).normalize().perp() * 0.04, h.map(|h| h + 0.85), h.map(|h| h + 1.05));
+            block(rail, local, [a, b], (b - a).normalize().perp() * 0.02, h.map(|h| h + 0.45), h.map(|h| h + 0.52));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::{Evidence, Ground, Id, Terrain};
+    use map_format::TileId;
+
+    fn house(roof: Roof) -> Building {
+        Building {
+            id: Id(1), polygon: Polygon::rectangle([P::new(10., 10.), P::new(30., 20.)]), height: 12., min_height: 0., levels: 3,
+            roof, roof_height: 4., wall_rgb: 0xd0c0a0, roof_rgb: 0x904030, usage: "house".into(), height_evidence: Evidence::Mapped,
+        }
+    }
+
+    /// Volume by the divergence theorem: right only if closed and outward.
+    fn volume(meshes: Meshes, scale: f64) -> f64 {
+        meshes.into_values().map(Builder::finish).map(|t| t.indices.chunks(3).map(|f| {
+            let [a, b, c] = [f[0], f[1], f[2]].map(|i| {
+                let [x, y, h] = t.vertices[i as usize].at.map(f64::from);
+                glam::DVec3::new(x * scale, -y * scale, h / 1000.)
+            });
+            a.dot(b.cross(c)) / 6.
+        }).sum::<f64>()).sum()
+    }
+
+    #[test]
+    fn roofs_close_their_buildings() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let ground = Ground::new(&frame, &Terrain::default());
+        let surface = Surface { ground: &ground, stride: 1 };
+        let tile = frame.tile.descendants(16).find(|t| frame.bounds(*t)[0].cmple(P::splat(5.)).all() && frame.bounds(*t)[1].cmpge(P::splat(40.)).all()).unwrap();
+        let local = Local { tile, bounds: frame.bounds(tile), base: 0. };
+        let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
+        for (roof, expected) in [
+            (Roof::Flat, 2400.), (Roof::Gabled, 1600. + 400.),
+            // Of the attic the hips take away a third of the box at each end.
+            (Roof::Hipped, 1600. + 400. - 2. * (5. * 10. * 4. / 6.)), (Roof::Pyramidal, 1600. + 800. / 3.),
+        ] {
+            let mut meshes = Meshes::new();
+            building(&mut meshes, &local, &surface, &house(roof));
+            // The walls start 0.3 m below the ground, where the open bottom
+            // leaves out a third of that slab.
+            let v = volume(meshes, scale) + 200. * 0.3 / 3.;
+            assert!((v - expected - 200. * 0.3).abs() < 3., "{roof:?}: {v} {expected}");
+        }
+    }
+}

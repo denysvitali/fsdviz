@@ -1,20 +1,17 @@
 //! Optional local output of publish_streets.py --vectors-only. The worker
 //! pins one release for the process lifetime, including its root directory.
-use super::TileId;
+use super::{folder::{bounded, open, subdirectory}, TileId};
 use crate::scenery::cache::MAX_TILE_BYTES;
-use rustix::fs::{openat, Mode, OFlags, CWD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
 const MAX_INDEX: usize = 8 << 20;
-const FLAGS: OFlags = OFlags::RDONLY.union(OFlags::CLOEXEC).union(OFlags::NOFOLLOW);
 static INSTALLED: OnceLock<Option<Mirror>> = OnceLock::new();
 
 fn directory() -> Option<&'static Path> {
@@ -55,20 +52,9 @@ pub(super) struct Mirror {
     tiles: BTreeMap<TileId, (Arc<str>, String)>,
 }
 
-// All catalog-derived components are validated and opened separately
-// relative to a directory descriptor. Never follow links or wait on a FIFO.
-fn bounded(dir: &File, name: &str, max: usize) -> Option<Vec<u8>> {
-    let file = File::from(openat(dir, name, FLAGS | OFlags::NONBLOCK, Mode::empty()).ok()?);
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || !(1..=max as u64).contains(&meta.len()) { return None; }
-    let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
-    file.take(meta.len() + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() == meta.len() as usize).then_some(bytes)
-}
-
 impl Mirror {
     fn open(dir: &Path) -> Option<Self> {
-        let root = File::from(openat(CWD, dir, FLAGS | OFlags::DIRECTORY, Mode::empty()).ok()?);
+        let root = open(dir)?;
         let index: Catalog = serde_json::from_slice(&bounded(&root, "index.json", MAX_INDEX)?).ok()?;
         if index.version != 1 || index.cities.is_empty() { return None; }
         let mut tiles = BTreeMap::new();
@@ -94,7 +80,7 @@ impl Mirror {
 
     pub(super) fn read(&self, id: TileId) -> Option<Vec<u8>> {
         let (name, key) = self.tiles.get(&id)?;
-        let dir = File::from(openat(&self.root, name.as_ref(), FLAGS | OFlags::DIRECTORY, Mode::empty()).ok()?);
+        let dir = subdirectory(&self.root, name)?;
         let bytes = bounded(&dir, &format!("{key}.zst"), MAX_TILE_BYTES)?;
         format!("{:x}", Sha256::digest(&bytes)).starts_with(key.as_str()).then_some(bytes)
     }
@@ -152,15 +138,15 @@ mod tests {
         let ((x, y), _, _) = TILES[0];
         let id = TileId { z: 14, x, y };
         let mirror = f.open(json!([[x, y, KEY]])).unwrap();
-        let installed = worker::read(id, Some(&mirror)).unwrap().regional.unwrap();
+        let installed = worker::read(id, None, Some(&mirror)).unwrap().regional.unwrap();
         assert_eq!(installed.paint.len(), 1);
         assert_eq!(installed.paint[0].colour, crate::scenery::region::Colour::Yellow);
         let mut changed = DATA.to_vec();
         changed[0] ^= 1;
         fs::write(f.file(), changed).unwrap();
         assert!(mirror.read(id).is_none());
-        let fallback = worker::read(id, Some(&mirror)).unwrap().regional.unwrap();
-        let embedded = worker::read(id, None).unwrap().regional.unwrap();
+        let fallback = worker::read(id, None, Some(&mirror)).unwrap().regional.unwrap();
+        let embedded = worker::read(id, None, None).unwrap().regional.unwrap();
         assert_eq!(fallback.paint.len(), embedded.paint.len());
         assert_eq!(fallback.bounds, embedded.bounds);
     }

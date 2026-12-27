@@ -1,0 +1,176 @@
+//! Copies of models: which level of detail each needs, in one list per model
+//! and level for the whole view.
+use crate::models::{usual, LODS, MODELS, PIXELS};
+use crate::view::{Frustum, Pose};
+use glam::Vec3;
+use map_format::geo::{self, TileId};
+use map_format::mesh::Copy;
+use map_format::proto::Model;
+use map_format::RENDER_EXTENT;
+use std::ops::Range;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Instance {
+    pub foot: [f32; 3],
+    /// Yaw in 1/65536 of a turn, then the height in millimetres.
+    pub turn: u32,
+    /// The width in millimetres, then a random number.
+    pub width: u32,
+}
+
+const CHUNK: usize = 48;
+
+/// Neighbours, culled together.
+struct Chunk {
+    centre: Vec3,
+    radius: f32,
+    copies: Range<usize>,
+}
+
+/// The copies of one tile, relative to its middle.
+pub struct Copies {
+    pose: Pose,
+    centre: Vec3,
+    radius: f32,
+    chunks: Vec<(usize, Chunk)>,
+    all: Vec<Instance>,
+}
+
+impl Copies {
+    pub fn new(id: TileId, base: f64, groups: &[(Model, Vec<Copy>)]) -> Option<Self> {
+        let (lat, lon) = id.at(0.5, 0.5);
+        let pose = Pose { origin: geo::ecef(lat, lon, base), axes: geo::axes(lat, lon) };
+        let corners = id.corners().map(|(p, up)| (p + up * base, up));
+        let place = |c: &Copy| {
+            let [u, v] = [c.at[0], c.at[1]].map(|v| f64::from(v) / RENDER_EXTENT);
+            let c = corners.map(|(p, up)| p + up * (f64::from(c.at[2]) * 1e-3));
+            c[0].lerp(c[1], u).lerp(c[2].lerp(c[3], u), v)
+        };
+        let mut out = Self { pose, centre: Vec3::ZERO, radius: 0., chunks: vec![], all: vec![] };
+        for (model, copies) in groups {
+            let Some(index) = MODELS.iter().position(|m| m == model) else { continue };
+            // Along a Z-order curve neighbours stay together.
+            let mut order: Vec<&Copy> = copies.iter().collect();
+            order.sort_by_cached_key(|c| interleave(c.at[0]) | interleave(c.at[1]) << 1);
+            let [height, width] = usual(*model).map(|m| (m * 1000.) as i32);
+            for part in order.chunks(CHUNK) {
+                let first = out.all.len();
+                out.all.extend(part.iter().map(|c| {
+                    let mm = |v: i32, usual: i32| (if v > 0 { v } else { usual }).min(0xffff) as u32;
+                    let yaw = (f64::from(c.yaw) * 1e-3 / std::f64::consts::TAU).rem_euclid(1.);
+                    let seed = (c.at[0] as u32).wrapping_mul(0x9e37_79b1) ^ (c.at[1] as u32).wrapping_mul(0xc2b2_ae3d);
+                    Instance {
+                        foot: pose.relative(place(c)).to_array(),
+                        turn: (yaw * 65536.) as u32 & 0xffff | mm(c.height, height) << 16,
+                        width: mm(c.width, width) | (seed ^ seed >> 15) << 16,
+                    }
+                }));
+                let copies = first..out.all.len();
+                let (centre, radius) = sphere(&out.all[copies.clone()]);
+                out.chunks.push((index, Chunk { centre, radius, copies }));
+            }
+        }
+        if out.all.is_empty() { return None; }
+        (out.centre, out.radius) = sphere(&out.all);
+        Some(out)
+    }
+
+    pub fn len(&self) -> usize {
+        self.all.len()
+    }
+}
+
+fn interleave(v: i32) -> u64 {
+    // From -65536 to twice the tile, coarse enough for 16 bits.
+    let v = (v.saturating_add(65536).clamp(0, 262_143) >> 2) as u64;
+    (0..16).fold(0, |out, i| out | (v >> i & 1) << (2 * i))
+}
+
+fn sphere(copies: &[Instance]) -> (Vec3, f32) {
+    let points = || copies.iter().map(|c| Vec3::from(c.foot));
+    let lo = points().fold(Vec3::INFINITY, Vec3::min);
+    let hi = points().fold(Vec3::NEG_INFINITY, Vec3::max);
+    let reach = copies.iter().map(|c| (c.turn >> 16).max(c.width & 0xffff)).max().unwrap_or(0) as f32 * 1e-3;
+    ((lo + hi) / 2., (hi - lo).length() / 2. + reach * 1.1)
+}
+
+/// The lists of one pass.
+pub struct Lists {
+    pub lists: [[Vec<Instance>; LODS]; MODELS.len()],
+}
+
+/// How large a metre looks.
+#[derive(Clone, Copy)]
+pub enum Scale {
+    /// Pixels at one metre's distance.
+    Eye(f32),
+    /// Pixels, everywhere the same.
+    Flat(f32),
+}
+
+impl Default for Lists {
+    fn default() -> Self {
+        Self { lists: std::array::from_fn(|_| std::array::from_fn(|_| vec![])) }
+    }
+}
+
+impl Lists {
+    pub fn clear(&mut self) {
+        self.lists.iter_mut().flatten().for_each(Vec::clear);
+    }
+
+    pub fn add(&mut self, tile: &Copies, pose: &Pose, frustum: &Frustum, scale: Scale) {
+        let to = tile.pose.to(pose);
+        if !frustum.sphere(to.transform_point3(tile.centre), tile.radius) { return; }
+        for (model, chunk) in &tile.chunks {
+            let centre = to.transform_point3(chunk.centre);
+            if !frustum.sphere(centre, chunk.radius) { continue; }
+            // Nothing in it shows from here on.
+            let nearest = (centre.length() - chunk.radius).max(0.1);
+            let pixels = |size: f32, distance: f32| match scale {
+                Scale::Eye(focal) => size * focal / distance,
+                Scale::Flat(focal) => size * focal,
+            };
+            if pixels(chunk.radius.min(40.), nearest) < PIXELS[LODS - 1] { continue; }
+            for copy in &tile.all[chunk.copies.clone()] {
+                let foot = to.transform_point3(copy.foot.into());
+                let size = (copy.turn >> 16).max(copy.width & 0xffff) as f32 * 1e-3;
+                let seen = pixels(size, foot.length().max(0.1));
+                let Some(lod) = PIXELS.iter().position(|p| seen >= *p) else { continue };
+                self.lists[*model][lod].push(Instance { foot: foot.to_array(), ..*copy });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::View;
+
+    #[test]
+    fn copies_stand_where_the_format_says_and_get_coarser_afar() {
+        let id = TileId { z: 16, x: 34397, y: 23314 };
+        let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0 };
+        let copies: Vec<_> = (0..100).map(|i| copy(i * 650, 60_000 - i * 590)).collect();
+        let tile = Copies::new(id, 270., &[(Model::TreeBroadleaf, copies.clone())]).unwrap();
+        assert_eq!((tile.len(), tile.chunks.len()), (100, 3));
+        let exact = id.place(0., 60_000. / 65536., 272.5);
+        assert!(tile.all.iter().any(|c| (tile.pose.world(Vec3::from(c.foot).as_dvec3()) - exact).length() < 1e-3));
+        assert_eq!((tile.all[0].turn & 0xffff, tile.all[0].turn >> 16, tile.all[0].width & 0xffff), (16386, 9000, 6500));
+
+        let (lat, lon) = id.at(-0.01, 0.95);
+        let view = View { pose: Pose::new(lat, lon, 274.), heading: 0.75, pitch: 0., fov: 1., size: [800, 600], above: 1.6 };
+        let mut lists = Lists::default();
+        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()));
+        let counts: Vec<_> = lists.lists[0].iter().map(Vec::len).collect();
+        assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
+        // Turned away, and far enough for whole chunks to be behind.
+        let (lat, lon) = id.at(-0.5, 1.5);
+        let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };
+        lists.clear();
+        lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()));
+        assert!(lists.lists[0].iter().all(Vec::is_empty));
+    }
+}

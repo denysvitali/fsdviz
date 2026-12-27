@@ -1,0 +1,186 @@
+//! Heights of the drawn surfaces, to stand on.
+use map_format::proto::Material;
+use map_format::{geo, TileId, LEVELS, RENDER_EXTENT};
+use map_runtime::Tile;
+use std::collections::HashMap;
+
+/// Two heights at each node of a grid: a bridge and the road under it, or the
+/// hill above a tunnel and its floor.
+struct Raster {
+    /// Nodes along an edge.
+    nodes: usize,
+    base: f64,
+    /// Lowest and highest, metres above `base`. NaN where nothing was drawn.
+    layers: Vec<[f32; 2]>,
+}
+
+/// A step down of this much is another storey.
+const STOREY: f32 = 2.2;
+
+fn solid(material: Material) -> bool {
+    use Material::*;
+    matches!(material, Land | Grass | Woodland | Farmland | Sand | Rock | Water | Asphalt | Paving | Gravel | Ballast | Pitch)
+}
+
+impl Raster {
+    fn new(tile: &Tile) -> Self {
+        let nodes = if tile.id.z >= 16 { 193 } else { 129 };
+        let mut layers = vec![[f32::NAN; 2]; nodes * nodes];
+        let scale = (nodes - 1) as f64 / RENDER_EXTENT;
+        for (_, mesh) in tile.meshes.iter().filter(|m| solid(m.0)) {
+            for t in mesh.indices.chunks_exact(3) {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
+                    let at = mesh.vertices[i as usize].at;
+                    [f64::from(at[0]) * scale, f64::from(at[1]) * scale, f64::from(at[2]) * 1e-3]
+                });
+                let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                if area.abs() < 1e-12 { continue; }
+                let range = |k: usize| {
+                    let (lo, hi) = (a[k].min(b[k]).min(c[k]), a[k].max(b[k]).max(c[k]));
+                    (lo.ceil().max(0.) as usize)..=(hi.floor().min((nodes - 1) as f64).max(-1.) + 1.) as usize
+                };
+                for y in range(1).take_while(|y| *y < nodes) {
+                    for x in range(0).take_while(|x| *x < nodes) {
+                        let p = [x as f64, y as f64];
+                        let side = |u: [f64; 3], v: [f64; 3]| ((v[0] - u[0]) * (p[1] - u[1]) - (v[1] - u[1]) * (p[0] - u[0])) / area;
+                        let (wa, wb, wc) = (side(b, c), side(c, a), side(a, b));
+                        if wa < -1e-6 || wb < -1e-6 || wc < -1e-6 { continue; }
+                        let h = (a[2] * wa + b[2] * wb + c[2] * wc) as f32;
+                        let l = &mut layers[y * nodes + x];
+                        *l = [l[0].min(h), l[1].max(h)];
+                    }
+                }
+            }
+        }
+        Self { nodes, base: f64::from(tile.base_cm) * 0.01, layers }
+    }
+
+    /// The highest surface not above `under`, else the lowest.
+    fn at(&self, [u, v]: [f64; 2], under: f64) -> Option<f64> {
+        let last = self.nodes - 1;
+        let (x, y) = (u.clamp(0., 1.) * last as f64, v.clamp(0., 1.) * last as f64);
+        let (i, j) = ((x as usize).min(last - 1), (y as usize).min(last - 1));
+        let (fx, fy) = (x - i as f64, y - j as f64);
+        let under = (under - self.base) as f32;
+        let (mut sum, mut weight) = (0., 0.);
+        for (dx, dy, w) in [(0, 0, (1. - fx) * (1. - fy)), (1, 0, fx * (1. - fy)), (0, 1, (1. - fx) * fy), (1, 1, fx * fy)] {
+            let [low, high] = self.layers[(j + dy) * self.nodes + i + dx];
+            if low.is_nan() { continue; }
+            let h = if high <= under || high - low < STOREY { high } else { low };
+            sum += f64::from(h) * (w + 1e-9);
+            weight += w + 1e-9;
+        }
+        (weight > 0.).then(|| self.base + sum / weight)
+    }
+}
+
+/// The surfaces of all loaded tiles.
+#[derive(Default)]
+pub struct Ground {
+    tiles: HashMap<TileId, Raster>,
+}
+
+impl Ground {
+    pub fn add(&mut self, tile: &Tile) {
+        self.tiles.insert(tile.id, Raster::new(tile));
+    }
+
+    pub fn remove(&mut self, id: TileId) {
+        self.tiles.remove(&id);
+    }
+
+    /// Metres above sea level at a place in radians, from the finest tile
+    /// there: the highest surface below `under`.
+    pub fn below(&self, lat: f64, lon: f64, under: f64) -> Option<f64> {
+        LEVELS.iter().rev().find_map(|&z| {
+            let id = TileId::containing(lat, lon, z);
+            self.tiles.get(&id)?.at(id.fraction(lat, lon), under)
+        })
+    }
+
+    pub fn top(&self, lat: f64, lon: f64) -> Option<f64> {
+        self.below(lat, lon, f64::INFINITY)
+    }
+
+    /// Where a ray from `eye` first meets the ground, as latitude, longitude
+    /// and height. Directions are Earth-centred.
+    pub fn hit(&self, eye: glam::DVec3, ray: glam::DVec3, reach: f64) -> Option<(f64, f64, f64)> {
+        let over = |t: f64| {
+            let (lat, lon, h) = geo::geographic(eye + ray * t);
+            self.below(lat, lon, h + 1.5).map(|g| h - g)
+        };
+        let (mut last, mut t) = (0., 0.5);
+        while t < reach {
+            let gap = over(t)?;
+            if gap <= 0. {
+                let (mut lo, mut hi) = (last, t);
+                for _ in 0..24 {
+                    let middle = (lo + hi) / 2.;
+                    if over(middle).is_some_and(|g| g > 0.) { lo = middle } else { hi = middle }
+                }
+                return Some(geo::geographic(eye + ray * hi));
+            }
+            last = t;
+            // Slopes steeper than about 45° can be stepped over by little.
+            t += (gap * 0.6).clamp(0.3, 200.);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use glam::DVec3;
+    use map_format::mesh::{Triangles, Vertex};
+    use map_format::proto::Run;
+
+    pub const TILE: TileId = TileId { z: 16, x: 34397, y: 23314 };
+
+    pub fn quad(z: [i32; 4], x: [i32; 2]) -> Triangles {
+        let v = |x, y, h| Vertex { at: [x, y, h], uv: [0; 2] };
+        Triangles {
+            vertices: vec![v(x[0], 65536, z[0]), v(x[1], 65536, z[1]), v(x[1], 0, z[2]), v(x[0], 0, z[3])],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            runs: vec![Run { vertices: 4, rgb: 0 }],
+        }
+    }
+
+    /// 10 m higher in the east, a bridge 6 m up over the western third.
+    pub fn slope() -> Ground {
+        let meshes = vec![
+            (Material::Grass, quad([0, 10_000, 10_000, 0], [0, 65536])),
+            (Material::Asphalt, quad([6000; 4], [-100, 22_000])),
+            (Material::Facade, quad([90_000; 4], [0, 65536])),
+        ];
+        let mut ground = Ground::default();
+        ground.add(&Tile { id: TILE, base_cm: 27_000, meshes, instances: vec![] });
+        ground
+    }
+
+    #[test]
+    fn stands_on_the_nearest_surface_below() {
+        let g = slope();
+        let (lat, lon) = TILE.at(0.8, 0.4);
+        assert!((g.top(lat, lon).unwrap() - 278.).abs() < 1e-3);
+        let (lat, lon) = TILE.at(0.1, 0.4);
+        assert!((g.top(lat, lon).unwrap() - 276.).abs() < 1e-3);
+        assert!((g.below(lat, lon, 273.).unwrap() - 271.).abs() < 1e-3);
+        let (lat, lon) = TILE.at(1.1, 0.4);
+        assert_eq!(g.top(lat, lon), None);
+    }
+
+    #[test]
+    fn rays_meet_the_ground() {
+        let g = slope();
+        let (lat, lon) = TILE.at(0.6, 0.5);
+        let [east, up, south] = geo::axes(lat, lon);
+        let eye = geo::ecef(lat, lon, 276. + 40.);
+        let (a, b, h) = g.hit(eye, -up, 500.).unwrap();
+        assert!((a - lat).abs() < 1e-9 && (b - lon).abs() < 1e-9 && (h - 276.).abs() < 0.01);
+        let ray: DVec3 = (south * 0.3 - up * 0.5 + east * 0.2).normalize();
+        let (a, b, h) = g.hit(eye, ray, 500.).unwrap();
+        assert!((g.top(a, b).unwrap() - h).abs() < 0.02 && b > lon && a < lat);
+        assert_eq!(g.hit(eye, up, 100.), None);
+    }
+}

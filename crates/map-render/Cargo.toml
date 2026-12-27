@@ -1,0 +1,23 @@
+[package]
+name = "map-render"
+description = "Draws map tiles with wgpu, the same in a browser, natively and in the inspector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# Debug colours, wireframes and overlay lines.
+inspector = []
+
+# The program that opens the device picks wgpu's backends.
+[dependencies]
+map-format.workspace = true
+glam = { workspace = true, features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive", "min_const_generics", "extern_crate_alloc"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl"] }
+
+[dev-dependencies]
+# A device that checks every call and draws nothing.
+wgpu = { version = "31", default-features = false, features = ["std", "noop"] }
+pollster = "0.4"

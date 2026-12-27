@@ -1,0 +1,257 @@
+use super::*;
+use map_core::geom::{stroke, Cap};
+use map_core::{fixture, Divider, Evidence, Feature, Geometry, Id, Kind, Material, Model, Side, Site as Crossing, Terrain};
+
+fn next(frame: &Frame, dx: i32, dy: i32) -> Frame {
+    let mut tile = frame.tile;
+    tile.x = tile.x.wrapping_add_signed(dx);
+    tile.y = tile.y.wrapping_add_signed(dy);
+    Frame::new(tile)
+}
+
+/// Roads good enough to stand beside, without the road stage.
+fn roads(inputs: &Inputs) -> Roads {
+    let mut out = Roads::default();
+    let mut asphalt = vec![];
+    for f in &inputs.features {
+        let Geometry::Line(nodes) = &f.geometry else { continue };
+        let Some(class) = f.tag("highway").filter(|c| *c != "footway") else { continue };
+        let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
+        let structure = if f.is("bridge", "yes") { Structure::Bridge } else if f.is("tunnel", "yes") { Structure::Tunnel } else { Structure::Ground };
+        if structure == Structure::Ground { asphalt.extend(stroke(&line, 7., Cap::Butt).0); }
+        out.roads.push(Road {
+            id: f.id, from: nodes[0].0, to: nodes[nodes.len() - 1].0, heights: vec![0.; line.len()], line, class: class.into(), name: String::new(), width: 7.,
+            width_evidence: Evidence::Inferred, lanes: 2, forward: 1, oneway: f.is("oneway", "yes"), roundabout: false, layer: 0, structure, speed: 50,
+            unpaved: false, divider: Divider::None, left: Side::default(), right: Side { sidewalk: 2., ..Side::default() }, turns: vec![], turns_back: vec![],
+        });
+    }
+    for f in inputs.features.iter().filter(|f| f.is("highway", "crossing")) {
+        let Geometry::Point(p) = f.geometry else { continue };
+        let Some(road) = out.roads.iter().position(|r| r.structure == Structure::Ground && map_core::geom::project(&r.line, p).1 < 0.2) else { continue };
+        let station = map_core::geom::project(&out.roads[road].line, p).0;
+        let signals = f.is("crossing", "traffic_signals");
+        out.sites.push(Crossing { id: f.id, road, station, zebra: true, signals, island: false });
+    }
+    out.asphalt = Shape::union(asphalt);
+    out
+}
+
+fn build_town(inputs: &Inputs, reach: f64) -> (Roads, Environment) {
+    let roads = roads(inputs);
+    let ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let env = compile(inputs, &roads, &ground, reach);
+    (roads, env)
+}
+
+/// The same place as another unit sees it.
+fn seen_from(inputs: &Inputs, frame: Frame) -> Inputs {
+    let to = |p: P| { let (lat, lon) = inputs.frame.unproject(p); frame.project(lat, lon) };
+    let mut out = inputs.clone();
+    for f in &mut out.features {
+        match &mut f.geometry {
+            Geometry::Point(p) => *p = to(*p),
+            Geometry::Line(nodes) => for n in nodes { n.1 = to(n.1); },
+            Geometry::Area(a) => for p in a.rings.iter_mut().flatten() { *p = to(*p); },
+        }
+    }
+    let step = 8.;
+    let columns = 301;
+    let origin = P::splat(-150. * step);
+    let heights = (0..columns * columns).map(|i| {
+        let (lat, lon) = frame.unproject(origin + P::new((i % columns) as f64, (i / columns) as f64) * step);
+        fixture::height(inputs.frame.project(lat, lon)) as f32
+    }).collect();
+    out.terrain = Terrain { origin, step, columns, heights };
+    out.frame = frame;
+    out
+}
+
+fn add(inputs: &mut Inputs, id: u64, tags: &[(&str, &str)], geometry: Geometry) {
+    let tags = tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    inputs.features.push(Feature { id: Id::new(Kind::OsmWay, id), source: 0, evidence: Evidence::Mapped, tags, geometry });
+    inputs.features.sort_by_key(|f| f.id);
+}
+
+fn area(x: f64, y: f64, w: f64, d: f64) -> Geometry {
+    Geometry::Area(Polygon::rectangle([P::new(x, y), P::new(x + w, y + d)]))
+}
+
+/// Things where they mustn't be, and all sorts of others.
+fn crowded() -> Inputs {
+    let mut inputs = fixture::town();
+    let point = |x, y| Geometry::Point(P::new(x, y));
+    let line = |points: &[[f64; 2]]| Geometry::Line(points.iter().enumerate().map(|(i, &p)| (i as u64 + 1, P::from(p))).collect());
+    let tree: &[(&str, &str)] = &[("natural", "tree")];
+    for (i, (x, y)) in [(30., 0.), (32., 3.2), (34., 5.), (-25., 3.4), (-50., 20.), (-160., -90.), (0., 36.), (150., 30.)].into_iter().enumerate() {
+        add(&mut inputs, 1000 + i as u64, tree, point(x, y));
+    }
+    add(&mut inputs, 1100, &[("natural", "tree_row"), ("species", "Tilia cordata")], line(&[[-300., -2.], [60., 12.]]));
+    add(&mut inputs, 1101, &[("barrier", "fence")], line(&[[80., -30.], [80., 30.]]));
+    add(&mut inputs, 1102, &[("barrier", "hedge")], line(&[[-190., -90.], [-120., -88.]]));
+    add(&mut inputs, 1103, &[("barrier", "bollard")], line(&[[-100., -10.], [-100., 10.]]));
+    add(&mut inputs, 1104, &[("natural", "wood")], area(-600., 100., 330., 260.));
+    add(&mut inputs, 1105, &[("natural", "tree"), ("genus", "Trachycarpus")], point(200., -60.));
+    add(&mut inputs, 1106, &[("amenity", "bicycle_parking"), ("capacity", "20")], area(-260., -40., 12., 4.));
+    inputs
+}
+
+#[test]
+fn props_keep_clear() {
+    let inputs = crowded();
+    let (roads, env) = build_town(&inputs, 0.);
+    assert!(env.props.len() > 300, "{}", env.props.len());
+    let half = inputs.frame.side / 2.;
+    for p in &env.props {
+        assert!(p.at.abs().max_element() <= half);
+        assert!(!roads.asphalt.contains(p.at), "{p:?} on the road");
+        let gap = roads.asphalt.0.iter().flat_map(|q| &q.rings).map(|r| {
+            let closed: Vec<P> = r.iter().chain(r.first()).copied().collect();
+            map_core::geom::project(&closed, p.at).1
+        }).fold(f64::INFINITY, f64::min);
+        assert!(gap >= 0.6, "{p:?} {gap} from the road");
+        for s in &roads.sites {
+            let road = &roads.roads[s.road];
+            let (at, along) = map_core::geom::at(&road.line, s.station).unwrap();
+            let d = p.at - at;
+            assert!(d.dot(along).abs() > 2. || d.perp_dot(along).abs() > road.width / 2. + 1.5, "{p:?} on a crossing");
+        }
+        assert!(!env.buildings.iter().any(|b| b.min_height < p.height && b.polygon.contains(p.at)), "{p:?} in a building");
+        assert!(!env.water.iter().any(|w| w.0.contains(p.at)), "{p:?} in water");
+        assert!(p.height > 0. && p.width > 0. && (0. ..std::f64::consts::TAU).contains(&p.yaw));
+    }
+    for b in &env.barriers {
+        for w in b.line.windows(2) {
+            let middle = (w[0] + w[1]) / 2.;
+            assert!(!roads.asphalt.contains(middle) && !env.water.iter().any(|w| w.0.contains(middle)));
+        }
+        assert!(roads.asphalt.clip(&b.line, true).iter().map(|l| map_core::geom::length(l)).sum::<f64>() < 0.5);
+    }
+    let count = |m: Model| env.props.iter().filter(|p| p.model == m).count();
+    for m in [Model::Lamp, Model::TrafficLight, Model::SignCrossing, Model::Bench, Model::BusShelter, Model::BicycleRack, Model::Bollard, Model::TreePalm, Model::TreeConifer, Model::TreeBroadleaf] {
+        assert!(count(m) > 0, "no {m:?}");
+    }
+    // Mapped ones stay about where they are, others say they are made up.
+    assert!(env.props.iter().filter(|p| p.model == Model::Lamp && p.evidence == Evidence::Mapped).count() == 5);
+    assert!(env.props.iter().any(|p| p.model == Model::Lamp && p.evidence == Evidence::Procedural));
+}
+
+#[test]
+fn signs_face_drivers_and_lamps_the_road() {
+    let inputs = fixture::town();
+    let (roads, env) = build_town(&inputs, 0.);
+    let facing = |p: &Prop| P::new(p.yaw.sin(), p.yaw.cos());
+    for p in env.props.iter().filter(|p| matches!(p.model, Model::Lamp | Model::BusShelter)) {
+        let near = roads.roads.iter().filter(|r| r.structure == Structure::Ground)
+            .filter_map(|r| { let (s, d) = map_core::geom::project(&r.line, p.at); Some((d, map_core::geom::at(&r.line, s)?.0)) }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        assert!((near.1 - p.at).normalize().dot(facing(p)) > 0.5, "{p:?}");
+    }
+    // Eastbound drivers keep right, so their sign is south and looks west.
+    let sign = env.props.iter().find(|p| p.model == Model::SignCrossing && p.at.distance(P::new(117., -4.2)) < 2.).expect("a sign before the crossing");
+    assert!(facing(sign).x < -0.9);
+}
+
+#[test]
+fn neighbouring_units_agree() {
+    let mut inputs = crowded();
+    let half = inputs.frame.side / 2.;
+    // Something across each edge: a wood, a street, a lake and a river.
+    for (i, [x, y, w, d]) in [[half - 150., 200., 300., 200.], [-300., half - 120., 400., 260.]].into_iter().enumerate() {
+        add(&mut inputs, 2000 + i as u64, &[("natural", "wood")], area(x, y, w, d));
+        add(&mut inputs, 2010 + i as u64, &[("leisure", "park")], area(x - 400., y - 100., w + 200., d));
+    }
+    add(&mut inputs, 2020, &[("natural", "water"), ("water", "river")], area(half - 200., -400., 420., 30.));
+    let street: Vec<(u64, P)> = [(half - 180., -300.), (half + 190., -260.)].iter().enumerate().map(|(i, p)| (77 + i as u64, P::new(p.0, p.1))).collect();
+    add(&mut inputs, 2030, &[("highway", "residential"), ("lit", "yes")], Geometry::Line(street));
+    let street = [(200., half - 150.), (240., half + 180.)].iter().enumerate().map(|(i, p)| (87 + i as u64, P::new(p.0, p.1))).collect();
+    add(&mut inputs, 2031, &[("highway", "residential"), ("lit", "yes")], Geometry::Line(street));
+    let (_, here) = build_town(&inputs, 60.);
+    for (dx, dy) in [(1, 0), (0, -1)] {
+        let frame = next(&inputs.frame, dx, dy);
+        let there = seen_from(&inputs, frame);
+        let (_, other) = build_town(&there, 60.);
+        // Both see the strip along their common edge.
+        let strip = |p: P| if dx == 1 { (p.x - half).abs() < 50. && p.y.abs() < half - 5. } else { (p.y - half).abs() < 50. && p.x.abs() < half - 5. };
+        let back = |p: P| { let (lat, lon) = frame.unproject(p); inputs.frame.project(lat, lon) };
+        let mine: Vec<Prop> = here.props.iter().filter(|p| strip(p.at)).cloned().collect();
+        let theirs: Vec<Prop> = other.props.iter().map(|p| Prop { at: back(p.at), ..p.clone() }).filter(|p| strip(p.at)).collect();
+        assert!(mine.len() > 60 && mine.iter().any(|p| p.model == Model::Lamp), "{}", mine.len());
+        assert_eq!(mine.len(), theirs.len());
+        for p in &mine {
+            let twin = theirs.iter().find(|q| q.at.distance(p.at) < 0.02).unwrap_or_else(|| panic!("{p:?} is missing next door"));
+            assert!(twin.model == p.model && (twin.height - p.height).abs() < 0.01 && (twin.width - p.width).abs() < 0.03 && (twin.yaw - p.yaw).abs() < 0.01, "{p:?} {twin:?}");
+        }
+        for (shape, h) in &here.water {
+            for q in shape.0.iter().map(buildings::interior).filter(|&p| strip(p)) {
+                let (lat, lon) = inputs.frame.unproject(q);
+                let twin = other.water.iter().find(|w| w.0.contains(frame.project(lat, lon)));
+                assert!(twin.is_some_and(|t| (t.1 - h).abs() < 1e-6), "water at {h}, next door {:?}", twin.map(|t| t.1));
+            }
+        }
+        // Without the strip each has only its own.
+        let (a, b) = (build_town(&inputs, 0.).1, build_town(&there, 0.).1);
+        let both: Vec<P> = a.props.iter().map(|p| p.at).chain(b.props.iter().map(|p| back(p.at))).filter(|&p| strip(p)).collect();
+        assert_eq!(both.len(), mine.len());
+    }
+}
+
+#[test]
+fn a_lake_is_level_and_a_river_steps_down() {
+    let mut inputs = fixture::town();
+    let n = inputs.terrain.columns;
+    for (i, h) in inputs.terrain.heights.iter_mut().enumerate() {
+        let p = inputs.terrain.origin + P::new((i % n) as f64, (i / n) as f64) * inputs.terrain.step;
+        *h = if p.y < -400. { 400. } else { 400. + 0.01 * (p.x + 1000.) as f32 };
+    }
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "lake")], area(-3000., -3000., 6000., 2550.));
+    add(&mut inputs, 2, &[("natural", "water"), ("water", "river")], area(-900., 300., 1800., 24.));
+    let (_, env) = build_town(&inputs, 0.);
+    let level = |p: P| env.water.iter().find(|w| w.0.contains(p)).map(|w| w.1).unwrap();
+    assert_eq!(level(P::new(0., -500.)), 400.);
+    let river = [-800., -400., 0., 400., 800.].map(|x| level(P::new(x, 310.)));
+    assert!(river.windows(2).all(|w| w[1] > w[0]));
+    for (x, h) in [-800., -400., 0., 400., 800.].into_iter().zip(river) { assert!((h - (410. + 0.01 * x)).abs() < 0.5, "{x} {h}"); }
+}
+
+#[test]
+fn smaller_areas_lie_over_larger_ones() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    add(&mut inputs, 1, &[("landuse", "meadow")], area(20., 20., 10., 10.));
+    add(&mut inputs, 2, &[("landuse", "forest")], area(0., 0., 100., 100.));
+    add(&mut inputs, 3, &[("landuse", "farmland")], area(-50., -50., 300., 300.));
+    add(&mut inputs, 4, &[("natural", "wood")], area(22., 22., 3., 3.));
+    let line = vec![(1, P::new(-20., 50.)), (2, P::new(120., 50.))];
+    add(&mut inputs, 5, &[("railway", "rail")], Geometry::Line(line));
+    let (_, env) = build_town(&inputs, 0.);
+    let top = |x, y| env.land.iter().rev().find(|l| l.1.contains(P::new(x, y))).map(|l| l.0);
+    assert_eq!(
+        [top(-10., 0.), top(50., 5.), top(28., 28.), top(23., 23.), top(60., 50.), top(300., 300.)],
+        [Some(Material::Farmland), Some(Material::Woodland), Some(Material::Grass), Some(Material::Woodland), Some(Material::Ballast), None]
+    );
+    // Trees leave out the meadow and the tracks.
+    let trees: Vec<_> = env.props.iter().filter(|p| p.model != Model::Shrub).collect();
+    assert!(trees.len() > 15 && trees.iter().all(|p| (p.at.y - 50.).abs() > 3.));
+}
+
+#[test]
+fn everything_is_reproducible() {
+    let inputs = crowded();
+    let (a, b) = (build_town(&inputs, 0.).1, build_town(&inputs, 0.).1);
+    assert!(a.props == b.props && a.buildings == b.buildings && a.land == b.land && a.water == b.water && a.barriers == b.barriers);
+}
+
+#[test]
+fn a_photo_tells_grass_from_paving_and_colours_roofs() {
+    let mut inputs = fixture::town();
+    // One metre per pixel: grass north of the main road, concrete south, and
+    // the office with a red roof.
+    let (n, office) = (1200usize, Polygon::rectangle([P::new(140., 18.), P::new(166., 40.)]));
+    let at = |i: usize| P::new((i % n) as f64 - 599.5, 599.5 - (i / n) as f64);
+    let rgb: Vec<[u8; 3]> = (0..n * n).map(|i| if office.contains(at(i)) { [170, 90, 70] } else if at(i).y > 0. { [80, 120, 60] } else { [170, 168, 165] }).collect();
+    inputs.photo = Some(map_core::Photo::new(n, &rgb, P::splat(600.), glam::DMat2::from_diagonal(P::new(1., -1.)), 1., 0));
+    let (_, env) = build_town(&inputs, 0.);
+    let top = |x, y| env.land.iter().rev().find(|l| l.1.contains(P::new(x, y))).map(|l| l.0);
+    assert_eq!([top(80., 30.), top(80., -30.), top(200., -400.)], [Some(Material::Grass), Some(Material::Paving), None]);
+    let roof = env.buildings.iter().find(|b| b.usage == "office").unwrap().roof_rgb;
+    assert!(tags::channels(roof)[0] > tags::channels(roof)[2] + 60., "{roof:06x}");
+}

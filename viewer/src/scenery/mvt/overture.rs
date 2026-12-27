@@ -69,6 +69,20 @@ fn material(name: &[u8]) -> Option<[u8; 3]> {
     })
 }
 
+/// By the class, OpenStreetMap's building value.
+pub fn usage(class: &[u8]) -> Use {
+    match class {
+        b"house" | b"detached" | b"semidetached_house" | b"terrace" | b"bungalow" => Use::House,
+        b"apartments" | b"residential" | b"hotel" | b"dormitory" => Use::Apartments,
+        b"office" | b"commercial" | b"retail" | b"supermarket" => Use::Commercial,
+        b"industrial" | b"warehouse" | b"hangar" | b"factory" | b"manufacture" => Use::Industrial,
+        b"barn" | b"stable" | b"cowshed" | b"farm_auxiliary" | b"sty" => Use::Barn,
+        b"roof" | b"carport" => Use::Canopy,
+        b"garage" | b"garages" | b"shed" | b"outbuilding" | b"kiosk" | b"greenhouse" => Use::Shed,
+        _ => Use::Unknown,
+    }
+}
+
 #[derive(Default)]
 struct Properties<'a> {
     id: Option<&'a [u8]>,
@@ -113,16 +127,7 @@ impl<'a> Properties<'a> {
                 }
             }
             (b"class", Value::Text(t)) => {
-                self.design.usage = match t {
-                    b"house" | b"detached" | b"semidetached_house" | b"terrace" | b"bungalow" => Use::House,
-                    b"apartments" | b"residential" | b"hotel" | b"dormitory" => Use::Apartments,
-                    b"office" | b"commercial" | b"retail" | b"supermarket" => Use::Commercial,
-                    b"industrial" | b"warehouse" | b"hangar" | b"factory" | b"manufacture" => Use::Industrial,
-                    b"barn" | b"stable" | b"cowshed" | b"farm_auxiliary" | b"sty" => Use::Barn,
-                    b"roof" | b"carport" => Use::Canopy,
-                    b"garage" | b"garages" | b"shed" | b"outbuilding" | b"kiosk" | b"greenhouse" => Use::Shed,
-                    _ => Use::Unknown,
-                };
+                self.design.usage = usage(t);
             }
             (b"subtype", Value::Text(t)) => {
                 self.broad = match t {

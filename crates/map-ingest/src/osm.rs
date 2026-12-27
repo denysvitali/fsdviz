@@ -1,0 +1,427 @@
+//! OpenStreetMap: from a country's extract to the few objects around a
+//! region's units, whole and with all their nodes.
+use crate::areas::Item;
+use crate::Error;
+use osmpbf::{BlobDecode, BlobReader, ByteOffset, PrimitiveBlock, RelMemberType};
+use prost::Message;
+use rayon::prelude::*;
+use std::collections::HashMap;
+use std::path::Path;
+
+/// Blobs decoded at a time, one thread each. A blob is up to 32 MB.
+const THREADS: usize = 4;
+/// Degrees to the units of the file format.
+const DEGREE: f64 = 1e7;
+
+/// West, south, east, north in degrees.
+pub type Bounds = [f64; 4];
+
+/// The cached result of [`extract`], still as in the source.
+#[derive(Clone, PartialEq, Message)]
+pub struct Extract {
+    /// Sorted, as differences. So are the coordinates, in 1e-7 degrees.
+    #[prost(sint64, repeated, tag = "1")]
+    pub nodes: Vec<i64>,
+    #[prost(sint32, repeated, tag = "2")]
+    pub latitudes: Vec<i32>,
+    #[prost(sint32, repeated, tag = "3")]
+    pub longitudes: Vec<i32>,
+    /// With tags and within the bounds.
+    #[prost(message, repeated, tag = "4")]
+    pub points: Vec<Object>,
+    #[prost(message, repeated, tag = "5")]
+    pub ways: Vec<Object>,
+    /// Multipolygons.
+    #[prost(message, repeated, tag = "6")]
+    pub relations: Vec<Object>,
+    #[prost(string, repeated, tag = "7")]
+    pub strings: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Object {
+    #[prost(int64, tag = "1")]
+    pub id: i64,
+    /// Keys and values in turn, from the strings.
+    #[prost(uint32, repeated, tag = "2")]
+    pub tags: Vec<u32>,
+    /// A way's nodes or a relation's ways, as differences.
+    #[prost(sint64, repeated, tag = "3")]
+    pub refs: Vec<i64>,
+    /// Of a relation's members, those that are explicitly holes.
+    #[prost(uint32, repeated, tag = "4")]
+    pub inner: Vec<u32>,
+}
+
+/// Ids in ascending order with a byte each, five bytes an entry. Switzerland
+/// alone has 60 million nodes.
+#[derive(Default)]
+struct Codes(Vec<Chunk>);
+
+struct Chunk {
+    first: i64,
+    last: i64,
+    blob: ByteOffset,
+    offsets: Vec<u32>,
+    codes: Vec<u8>,
+}
+
+impl Codes {
+    /// One blob's.
+    fn push(&mut self, blob: ByteOffset, ids: &[(i64, u8)]) -> Result<(), Error> {
+        let mut rest = ids;
+        while let Some(&(first, _)) = rest.first() {
+            let n = rest.partition_point(|i| i.0 - first <= i64::from(u32::MAX));
+            let part = &rest[..n];
+            if self.0.last().is_some_and(|c| c.last >= first) || part.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(Error("The OpenStreetMap extract isn't sorted by type and id".into()));
+            }
+            self.0.push(Chunk {
+                first, last: part[n - 1].0, blob,
+                offsets: part.iter().map(|i| (i.0 - first) as u32).collect(),
+                codes: part.iter().map(|i| i.1).collect(),
+            });
+            rest = &rest[n..];
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: i64) -> Option<u8> {
+        let chunk = &self.0[..self.0.partition_point(|c| c.first <= id)].last()?;
+        let offset = u32::try_from(id - chunk.first).ok()?;
+        Some(chunk.codes[chunk.offsets.binary_search(&offset).ok()?])
+    }
+
+    /// Blobs that may hold any of these sorted ids.
+    fn blobs(&self, ids: &[i64]) -> Vec<ByteOffset> {
+        let mut out: Vec<_> = self.0.iter().filter(|c| ids.get(ids.partition_point(|i| *i < c.first)).is_some_and(|i| *i <= c.last)).map(|c| c.blob).collect();
+        out.dedup();
+        out
+    }
+}
+
+/// Which sides of the box a point is beyond, a bit each. Something none of
+/// whose bits are common to all its points may reach into the box.
+fn code([w, s, e, n]: Bounds, lat: f64, lon: f64) -> u8 {
+    u8::from(lon < w) | u8::from(lon > e) << 1 | u8::from(lat < s) << 2 | u8::from(lat > n) << 3
+}
+
+const NOWHERE: u8 = 0xf;
+
+type Tagged = (i64, Vec<(String, String)>);
+
+fn tags<'a>(tags: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
+    let dull = |k: &str| matches!(k, "created_by" | "source" | "note" | "fixme" | "attribution") || k.starts_with("source:") || k.starts_with("note:");
+    tags.filter(|t| !dull(t.0)).map(|(k, v)| (k.into(), v.into())).collect()
+}
+
+fn each_node(block: &PrimitiveBlock, mut f: impl FnMut(i64, i32, i32, &mut dyn FnMut() -> Vec<(String, String)>)) {
+    for group in block.groups() {
+        for n in group.dense_nodes() { f(n.id(), n.decimicro_lat(), n.decimicro_lon(), &mut || tags(n.tags())); }
+        for n in group.nodes() { f(n.id(), n.decimicro_lat(), n.decimicro_lon(), &mut || tags(n.tags())); }
+    }
+}
+
+struct Ways {
+    codes: Vec<(i64, u8)>,
+    kept: Vec<(Tagged, Vec<i64>)>,
+}
+
+struct Relation {
+    tagged: Tagged,
+    /// Ways, and whether they are holes.
+    members: Vec<(i64, bool)>,
+}
+
+fn ways(block: &PrimitiveBlock, nodes: &Codes) -> Ways {
+    let mut out = Ways { codes: vec![], kept: vec![] };
+    for way in block.groups().flat_map(|g| g.ways()) {
+        let code = way.refs().filter_map(|n| nodes.get(n)).fold(NOWHERE, |a, b| a & b);
+        out.codes.push((way.id(), code));
+        if code == 0 {
+            let tags = tags(way.tags());
+            if !tags.is_empty() { out.kept.push(((way.id(), tags), way.refs().collect())); }
+        }
+    }
+    out
+}
+
+fn relations(block: &PrimitiveBlock, ways: &Codes) -> Vec<Relation> {
+    block.groups().flat_map(|g| g.relations()).filter(|r| r.tags().any(|t| t == ("type", "multipolygon"))).filter_map(|r| {
+        let members: Vec<_> = r.members().filter(|m| m.member_type == RelMemberType::Way)
+            .map(|m| (m.member_id, m.role().is_ok_and(|r| r == "inner"))).collect();
+        let code = members.iter().filter(|m| !m.1).filter_map(|m| ways.get(m.0)).fold(NOWHERE, |a, b| a & b);
+        let mut tags = tags(r.tags());
+        tags.retain(|t| t.0 != "type");
+        (code == 0 && !tags.is_empty()).then(|| Relation { tagged: (r.id(), tags), members })
+    }).collect()
+}
+
+fn failed(e: osmpbf::Error) -> Error {
+    Error(format!("OpenStreetMap extract: {e}"))
+}
+
+/// Decodes blobs a few at a time, in order.
+fn batches<'a>(blobs: impl Iterator<Item = Result<osmpbf::Blob, osmpbf::Error>> + 'a) -> impl Iterator<Item = Result<Vec<(ByteOffset, PrimitiveBlock)>, Error>> + 'a {
+    let mut blobs = blobs.peekable();
+    std::iter::from_fn(move || {
+        blobs.peek()?;
+        let batch: Result<Vec<_>, _> = blobs.by_ref().take(THREADS).collect();
+        Some(batch.and_then(|batch| batch.par_iter().map(|blob| Ok(match blob.decode()? {
+            BlobDecode::OsmData(block) => Some((blob.offset().expect("a seekable reader"), block)),
+            _ => None,
+        })).collect::<Result<Vec<_>, osmpbf::Error>>()).map(|v| v.into_iter().flatten().collect()).map_err(failed))
+    })
+}
+
+/// Everything tagged that touches the box. Three passes, the last two only
+/// over the parts of the file that matter. Peaks at some 5 bytes a node.
+pub fn extract(pbf: &Path, bounds: Bounds) -> Result<Extract, Error> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(THREADS).build().map_err(Error::at(pbf))?;
+    pool.install(|| {
+        let (mut node_codes, mut way_codes) = (Codes::default(), Codes::default());
+        let (mut points, mut kept, mut multipolygons) = (vec![], vec![], vec![]);
+        for batch in batches(BlobReader::seekable_from_path(pbf).map_err(failed)?) {
+            let batch = batch?;
+            let nodes: Vec<_> = batch.par_iter().map(|(_, block)| {
+                let (mut codes, mut points) = (vec![], vec![]);
+                each_node(block, |id, lat, lon, tags| {
+                    let code = code(bounds, f64::from(lat) / DEGREE, f64::from(lon) / DEGREE);
+                    codes.push((id, code));
+                    if code == 0 {
+                        let tags = tags();
+                        if !tags.is_empty() { points.push((id, tags)); }
+                    }
+                });
+                (codes, points)
+            }).collect();
+            for ((blob, _), (codes, found)) in batch.iter().zip(nodes) {
+                node_codes.push(*blob, &codes)?;
+                points.extend(found);
+            }
+            let found: Vec<_> = batch.par_iter().map(|(_, block)| ways(block, &node_codes)).collect();
+            for ((blob, _), found) in batch.iter().zip(found) {
+                way_codes.push(*blob, &found.codes)?;
+                kept.extend(found.kept);
+            }
+            multipolygons.par_extend(batch.par_iter().flat_map_iter(|(_, block)| relations(block, &way_codes)));
+        }
+        let mut reader = BlobReader::seekable_from_path(pbf).map_err(failed)?;
+        let mut again = |offsets: Vec<ByteOffset>, f: &mut dyn FnMut(&PrimitiveBlock)| -> Result<(), Error> {
+            for batch in batches(offsets.into_iter().map(|o| reader.blob_from_offset(o))) {
+                for (_, block) in batch? { f(&block); }
+            }
+            Ok(())
+        };
+        // Members that are nothing by themselves, or lie elsewhere.
+        kept.sort_by_key(|w: &(Tagged, _)| w.0 .0);
+        let mut wanted: Vec<i64> = multipolygons.iter().flat_map(|r: &Relation| r.members.iter().map(|m| m.0))
+            .filter(|id| kept.binary_search_by_key(id, |w| w.0 .0).is_err()).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        again(way_codes.blobs(&wanted), &mut |block| {
+            for way in block.groups().flat_map(|g| g.ways()).filter(|w| wanted.binary_search(&w.id()).is_ok()) {
+                kept.push(((way.id(), tags(way.tags())), way.refs().collect()));
+            }
+        })?;
+        let mut ids: Vec<i64> = kept.iter().flat_map(|w| &w.1).copied().chain(points.iter().map(|p: &Tagged| p.0)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut nodes = vec![];
+        again(node_codes.blobs(&ids), &mut |block| each_node(block, |id, lat, lon, _| {
+            if ids.binary_search(&id).is_ok() { nodes.push((id, lat, lon)); }
+        }))?;
+        Ok(pack(nodes, points, kept, multipolygons))
+    })
+}
+
+fn differences(values: impl Iterator<Item = i64>) -> Vec<i64> {
+    let mut last = 0;
+    values.map(|v| v - std::mem::replace(&mut last, v)).collect()
+}
+
+fn sums(values: &[i64]) -> impl Iterator<Item = i64> + '_ {
+    values.iter().scan(0, |sum, v| { *sum += v; Some(*sum) })
+}
+
+fn pack(nodes: Vec<(i64, i32, i32)>, mut points: Vec<Tagged>, mut ways: Vec<(Tagged, Vec<i64>)>, mut relations: Vec<Relation>) -> Extract {
+    points.sort_by_key(|p| p.0);
+    ways.sort_by_key(|w| w.0 .0);
+    relations.sort_by_key(|r| r.tagged.0);
+    let mut strings: Vec<String> = points.iter().chain(ways.iter().map(|w| &w.0)).chain(relations.iter().map(|r| &r.tagged))
+        .flat_map(|t| t.1.iter().flat_map(|(k, v)| [k.clone(), v.clone()])).collect();
+    strings.sort_unstable();
+    strings.dedup();
+    let object = |(id, tags): &Tagged, refs, inner| Object {
+        id: *id, refs, inner,
+        tags: tags.iter().flat_map(|(k, v)| [k, v]).map(|s| strings.binary_search(s).expect("collected above") as u32).collect(),
+    };
+    let narrow = |values: Vec<i64>| values.into_iter().map(|v| v as i32).collect();
+    Extract {
+        points: points.iter().map(|p| object(p, vec![], vec![])).collect(),
+        ways: ways.iter().map(|(t, refs)| object(t, differences(refs.iter().copied()), vec![])).collect(),
+        relations: relations.iter().map(|r| object(
+            &r.tagged, differences(r.members.iter().map(|m| m.0)),
+            r.members.iter().enumerate().filter(|m| m.1 .1).map(|m| m.0 as u32).collect(),
+        )).collect(),
+        nodes: differences(nodes.iter().map(|n| n.0)),
+        // Wraps around at the date line, and back in `items`.
+        latitudes: narrow(differences(nodes.iter().map(|n| i64::from(n.1)))),
+        longitudes: narrow(differences(nodes.iter().map(|n| i64::from(n.2)))),
+        strings,
+    }
+}
+
+impl Extract {
+    pub fn read(path: &Path) -> Result<Self, Error> {
+        let mut raw = vec![];
+        let file = std::fs::File::open(path).map_err(Error::at(path))?;
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(file), &mut raw).map_err(Error::at(path))?;
+        Self::decode(&*raw).map_err(Error::at(path))
+    }
+
+    pub fn write(&self, path: &Path) -> Result<(), Error> {
+        let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::new(6));
+        std::io::Write::write_all(&mut out, &self.encode_to_vec()).and_then(|()| out.finish()).map_err(Error::at(path))
+            .and_then(|bytes| crate::cache::write(path, &bytes))
+    }
+
+    /// The objects as points, lines and areas, and how many multipolygons
+    /// are broken or cut off at the extract's border.
+    pub fn items(&self) -> (Vec<Item>, usize) {
+        let places = |v: &[i32]| v.iter().scan(0_i32, |sum, v| { *sum = sum.wrapping_add(*v); Some(f64::from(*sum) / DEGREE) }).collect::<Vec<_>>();
+        let (lat, lon) = (places(&self.latitudes), places(&self.longitudes));
+        let nodes: HashMap<i64, [f64; 2]> = sums(&self.nodes).zip(lat.into_iter().zip(lon).map(|(a, b)| [a, b])).collect();
+        let tags = |o: &Object| o.tags.chunks_exact(2).map(|t| (self.strings[t[0] as usize].clone(), self.strings[t[1] as usize].clone())).collect();
+        // At the border of the extract some nodes are missing.
+        let line = |o: &Object| sums(&o.refs).filter_map(|id| Some((id as u64, *nodes.get(&id)?))).collect::<Vec<_>>();
+        let mut items: Vec<Item> = self.points.iter().filter_map(|o| Some(Item::point(o.id as u64, tags(o), *nodes.get(&o.id)?))).collect();
+        items.extend(self.ways.iter().filter(|o| !o.tags.is_empty()).filter_map(|o| Item::way(o.id as u64, tags(o), line(o))));
+        let mut broken = 0;
+        for o in &self.relations {
+            let members: Vec<_> = sums(&o.refs).enumerate().filter_map(|(i, id)| {
+                let way = &self.ways[self.ways.binary_search_by_key(&id, |w| w.id).ok()?];
+                Some((line(way), o.inner.contains(&(i as u32))))
+            }).collect();
+            let (areas, whole) = Item::relation(o.id as u64, tags(o), &members);
+            broken += usize::from(!whole || members.len() < o.refs.len());
+            items.extend(areas);
+        }
+        items.sort_by_key(|i| i.id);
+        (items, broken)
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use map_core::world::{Id, Kind};
+
+    /// The file format's fields that matter, written by hand: a header blob
+    /// and one with everything.
+    mod pbf {
+        use prost::Message;
+        #[derive(Clone, PartialEq, Message)]
+        pub struct BlobHeader { #[prost(string, tag = "1")] pub kind: String, #[prost(int32, tag = "3")] pub size: i32 }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Blob { #[prost(bytes = "vec", optional, tag = "1")] pub raw: Option<Vec<u8>> }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Header { #[prost(string, repeated, tag = "4")] pub features: Vec<String> }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Strings { #[prost(bytes = "vec", repeated, tag = "1")] pub s: Vec<Vec<u8>> }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Block { #[prost(message, required, tag = "1")] pub strings: Strings, #[prost(message, repeated, tag = "2")] pub groups: Vec<Group> }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Group {
+            #[prost(message, repeated, tag = "1")] pub nodes: Vec<Node>,
+            #[prost(message, repeated, tag = "3")] pub ways: Vec<Way>,
+            #[prost(message, repeated, tag = "4")] pub relations: Vec<Relation>,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Node {
+            #[prost(sint64, required, tag = "1")] pub id: i64,
+            #[prost(uint32, repeated, tag = "2")] pub keys: Vec<u32>,
+            #[prost(uint32, repeated, tag = "3")] pub vals: Vec<u32>,
+            #[prost(sint64, required, tag = "8")] pub lat: i64,
+            #[prost(sint64, required, tag = "9")] pub lon: i64,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Way {
+            #[prost(int64, required, tag = "1")] pub id: i64,
+            #[prost(uint32, repeated, tag = "2")] pub keys: Vec<u32>,
+            #[prost(uint32, repeated, tag = "3")] pub vals: Vec<u32>,
+            #[prost(sint64, repeated, tag = "8")] pub refs: Vec<i64>,
+        }
+        #[derive(Clone, PartialEq, Message)]
+        pub struct Relation {
+            #[prost(int64, required, tag = "1")] pub id: i64,
+            #[prost(uint32, repeated, tag = "2")] pub keys: Vec<u32>,
+            #[prost(uint32, repeated, tag = "3")] pub vals: Vec<u32>,
+            #[prost(int32, repeated, tag = "8")] pub roles: Vec<i32>,
+            #[prost(sint64, repeated, tag = "9")] pub members: Vec<i64>,
+            #[prost(int32, repeated, tag = "10")] pub types: Vec<i32>,
+        }
+
+        pub fn blob(kind: &str, data: Vec<u8>) -> Vec<u8> {
+            let blob = Blob { raw: Some(data) }.encode_to_vec();
+            let header = BlobHeader { kind: kind.into(), size: blob.len() as i32 }.encode_to_vec();
+            [&(header.len() as u32).to_be_bytes()[..], &header, &blob].concat()
+        }
+    }
+
+    /// Around 47.37 N, 8.54 E in units of 0.001°: a road that crosses the box
+    /// without a node inside, one far away, and a wood with a clearing whose
+    /// outline is two ways and surrounds the box.
+    pub fn sample() -> Vec<u8> {
+        const WORDS: [&str; 11] = ["", "highway", "residential", "natural", "wood", "type", "multipolygon", "inner", "outer", "crossing", "source"];
+        let node = |id, x: i64, y: i64, tag: &[u32]| pbf::Node {
+            id, lat: 473_700_000 + y * 10_000, lon: 85_400_000 + x * 10_000,
+            keys: tag.iter().step_by(2).copied().collect(), vals: tag.iter().skip(1).step_by(2).copied().collect(),
+        };
+        let way = |id, refs: &[i64], tag: &[u32]| pbf::Way {
+            id, refs: differences(refs.iter().copied()),
+            keys: tag.iter().step_by(2).copied().collect(), vals: tag.iter().skip(1).step_by(2).copied().collect(),
+        };
+        let nodes = vec![
+            node(1, -5, 0, &[]), node(2, 5, 0, &[]), node(3, 50, 0, &[]), node(4, 60, 0, &[1, 9]), node(5, 0, 0, &[1, 9]), node(6, 0, 0, &[10, 9]),
+            node(11, -20, -20, &[]), node(12, 20, -20, &[]), node(13, 20, 20, &[]), node(14, -20, 20, &[]),
+            node(21, 10, 10, &[]), node(22, 12, 10, &[]), node(23, 12, 12, &[]),
+        ];
+        let ways = vec![
+            way(100, &[1, 2], &[1, 2]), way(101, &[3, 4], &[1, 2]),
+            way(102, &[11, 12, 13], &[]), way(103, &[11, 14, 13], &[]), way(104, &[21, 22, 23, 21], &[]),
+        ];
+        let relation = pbf::Relation {
+            id: 7, keys: vec![3, 5], vals: vec![4, 6], roles: vec![8, 8, 7], members: differences([102, 103, 104].into_iter()), types: vec![1; 3],
+        };
+        let block = |group| pbf::blob("OSMData", pbf::Block {
+            strings: pbf::Strings { s: WORDS.iter().map(|w| w.as_bytes().to_vec()).collect() }, groups: vec![group],
+        }.encode_to_vec());
+        [
+            pbf::blob("OSMHeader", pbf::Header { features: vec!["OsmSchema-V0.6".into()] }.encode_to_vec()),
+            block(pbf::Group { nodes, ..Default::default() }),
+            block(pbf::Group { ways, ..Default::default() }),
+            block(pbf::Group { relations: vec![relation], ..Default::default() }),
+        ].concat()
+    }
+
+    #[test]
+    fn extracts_whole_objects() {
+        let temp = crate::cache::tests::Temp::new("osm");
+        let (pbf, out) = (temp.0.join("a.osm.pbf"), temp.0.join("a.gz"));
+        std::fs::write(&pbf, sample()).unwrap();
+        let extract = extract(&pbf, [8.538, 47.368, 8.542, 47.372]).unwrap();
+        extract.write(&out).unwrap();
+        let read = Extract::read(&out).unwrap();
+        assert_eq!(read, extract);
+        let (items, broken) = read.items();
+        assert_eq!(broken, 0);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [Id::new(Kind::OsmNode, 5), Id::new(Kind::OsmWay, 100), Id::new(Kind::OsmRelation, 7)]);
+        let crate::areas::Shape::Line(line) = &items[1].shape else { panic!() };
+        assert_eq!(line[0].0, 1);
+        assert!((line[0].1[1] - 8.535).abs() < 1e-9);
+        let crate::areas::Shape::Area(rings) = &items[2].shape else { panic!() };
+        assert_eq!(rings.iter().map(Vec::len).collect::<Vec<_>>(), [4, 3]);
+        assert_eq!(items[2].tags.len(), 1);
+    }
+}

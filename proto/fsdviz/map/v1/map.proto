@@ -1,0 +1,383 @@
+// The map's storage format (docs/maps.md).
+//
+// Every file is one message. Objects (TileIndex, RenderTile, SemanticTile,
+// DebugTile) are Zstandard frames named by the SHA-256 of their bytes and
+// never change. A channel is the only thing that does.
+//
+//   channels/<name>.pb        Channel
+//   snapshots/<id>.pb         Snapshot
+//   objects/<ab>/<sha256>     the rest
+//
+// Compatibility: add fields and enum values freely, a reader skips what it
+// doesn't know. Raise FORMAT in crates/map-format only for what an old reader
+// would get wrong.
+syntax = "proto3";
+package fsdviz.map.v1;
+
+message Channel {
+  string snapshot = 1;
+  // Earlier snapshots that can still be loaded, latest first.
+  repeated string previous = 2;
+}
+
+// Named by the hash of its bytes, so it holds nothing that varies between
+// two builds of the same inputs.
+message Snapshot {
+  uint32 format = 1;
+  repeated Region regions = 2;
+  repeated Shard shards = 3;
+  repeated Source sources = 4;
+}
+
+message Region {
+  string id = 1;
+  string name = 2;
+  // A place worth opening first.
+  Place start = 3;
+  // Indices into Snapshot.sources.
+  repeated uint32 sources = 4;
+  // A TileIndex of the region's own tiles, for combining snapshots. Viewers
+  // use the shards.
+  Object index = 5;
+}
+
+message Place {
+  // Degrees.
+  double latitude = 1;
+  double longitude = 2;
+  // Clockwise from north, degrees.
+  float heading = 3;
+}
+
+message Source {
+  string id = 1;
+  // Exact input version: a dated extract, a flight year, an ETag.
+  string version = 2;
+  string credit = 3;
+  string license = 4;
+  string url = 5;
+}
+
+// The index of everything within one z10 tile.
+message Shard {
+  uint32 x = 1;
+  uint32 y = 2;
+  Object index = 3;
+}
+
+message Object {
+  bytes sha256 = 1;
+  // Bytes stored and after decompression. A reader checks both before it
+  // allocates.
+  uint32 size = 2;
+  uint32 raw = 3;
+}
+
+message TileIndex {
+  repeated TileEntry tiles = 1;
+}
+
+message TileEntry {
+  uint32 z = 1;
+  uint32 x = 2;
+  uint32 y = 3;
+  Object render = 4;
+  // z14 only.
+  Object semantic = 5;
+  // Never needed to draw. The inspector asks for it.
+  Object debug = 6;
+  // Heights in the render tile, for culling before it is loaded, in
+  // centimetres above sea level.
+  sint32 min_cm = 7;
+  sint32 max_cm = 8;
+}
+
+// ---------------------------------------------------------------- rendering
+
+// One Web Mercator tile, ready to upload. A tile replaces its parent once all
+// the parent's children are resident.
+//
+// x runs east and y south from the north-west corner in 1/65536 of the tile,
+// h is up from base_cm in millimetres. Geometry may overhang the tile. Every
+// feature belongs to exactly one tile per level or is cut at the edge.
+message RenderTile {
+  uint32 z = 1;
+  uint32 x = 2;
+  uint32 y = 3;
+  sint32 base_cm = 4;
+  repeated Mesh meshes = 5;
+  repeated Instances instances = 6;
+}
+
+// Triangles, counterclockwise seen from outside. Each coordinate column holds the difference to the vertex before.
+// Normals follow from the triangles: vertices shared between faces are smooth,
+// duplicated ones make an edge.
+message Mesh {
+  Material material = 1;
+  repeated sint32 x = 2;
+  repeated sint32 y = 3;
+  repeated sint32 h = 4;
+  // Difference to the index before.
+  repeated sint32 indices = 5;
+  // Consecutive vertices of one feature. They cover all vertices.
+  repeated Run runs = 6;
+  // Facades only, in centimetres, also differences: metres along the wall and
+  // above its foot.
+  repeated sint32 u = 7;
+  repeated sint32 v = 8;
+}
+
+message Run {
+  uint32 vertices = 1;
+  // 0xRRGGBB, sRGB. 0 keeps the material's colour.
+  uint32 rgb = 2;
+}
+
+// Copies of one of the renderer's own models. Columns hold differences.
+message Instances {
+  Model model = 1;
+  repeated sint32 x = 2;
+  repeated sint32 y = 3;
+  repeated sint32 h = 4;
+  // Clockwise from north, milliradians.
+  repeated sint32 yaw = 5;
+  // Millimetres.
+  repeated sint32 height = 6;
+  repeated sint32 width = 7;
+}
+
+enum Material {
+  MATERIAL_UNSPECIFIED = 0;
+  // Unclassified land.
+  LAND = 1;
+  GRASS = 2;
+  WOODLAND = 3;
+  FARMLAND = 4;
+  SAND = 5;
+  ROCK = 6;
+  WATER = 7;
+  ASPHALT = 8;
+  // Sidewalks and squares.
+  PAVING = 9;
+  KERB = 10;
+  GRAVEL = 11;
+  PAINT_WHITE = 12;
+  PAINT_YELLOW = 13;
+  PAINT_RED = 14;
+  // With windows drawn from u and v.
+  FACADE = 15;
+  // Blind walls.
+  WALL = 16;
+  ROOF_TILE = 17;
+  ROOF_FLAT = 18;
+  CONCRETE = 19;
+  RAIL = 20;
+  BALLAST = 21;
+  PITCH = 22;
+  // The inside of a tunnel.
+  TUNNEL_LINING = 23;
+  METAL = 24;
+}
+
+enum Model {
+  MODEL_UNSPECIFIED = 0;
+  TREE_BROADLEAF = 1;
+  TREE_CONIFER = 2;
+  SHRUB = 3;
+  LAMP = 4;
+  TRAFFIC_LIGHT = 5;
+  SIGN_CROSSING = 6;
+  BOLLARD = 7;
+  BENCH = 8;
+  BUS_SHELTER = 9;
+  BICYCLE_RACK = 10;
+  TREE_PALM = 11;
+}
+
+// ---------------------------------------------------------------- semantics
+
+// What the car needs to know, one per z14 tile. Coordinates are x east and y
+// south in 1/262144 of the tile (about 7 mm in central Europe), as differences
+// within a line or ring. Everything is cut at the tile's edge.
+message SemanticTile {
+  uint32 x = 1;
+  uint32 y = 2;
+  repeated Road roads = 3;
+  repeated Area areas = 4;
+  repeated Paint paint = 5;
+  repeated Crossing crossings = 6;
+  repeated Building buildings = 7;
+  repeated Prop props = 8;
+  repeated Track tracks = 9;
+}
+
+message Line {
+  repeated sint32 x = 1;
+  repeated sint32 y = 2;
+}
+
+// The outer ring first, then holes. Rings are open: no repeated last point.
+message Polygon {
+  repeated Line rings = 1;
+}
+
+// How a feature came to be. Never show an inferred one as measured.
+enum Evidence {
+  EVIDENCE_UNKNOWN = 0;
+  // A land survey or municipal inventory.
+  SURVEYED = 1;
+  // Read directly off laser scans or terrain models.
+  MEASURED = 2;
+  // Mapped by hand, as in OpenStreetMap.
+  MAPPED = 3;
+  // Found in an aerial photo by the compiler.
+  DETECTED = 4;
+  // Follows from other features and local rules.
+  INFERRED = 5;
+  // Made up, only plausible.
+  PROCEDURAL = 6;
+}
+
+message Road {
+  uint64 id = 1;
+  // In the direction of travel for a one-way road.
+  Line line = 2;
+  // The OSM highway value, with _link.
+  string class = 3;
+  string name = 4;
+  // Kerb to kerb.
+  uint32 width_cm = 5;
+  uint32 lanes = 6;
+  // Of `lanes`, those along the line. 0 when unknown.
+  uint32 lanes_forward = 7;
+  bool oneway = 8;
+  bool roundabout = 9;
+  sint32 layer = 10;
+  Structure structure = 11;
+  // km/h, 0 when unknown.
+  uint32 speed = 12;
+  bool unpaved = 13;
+  Evidence width_evidence = 14;
+  // Graph nodes at the ends, also across tiles.
+  uint64 from = 15;
+  uint64 to = 16;
+}
+
+enum Structure {
+  GROUND = 0;
+  BRIDGE = 1;
+  TUNNEL = 2;
+}
+
+message Area {
+  Material material = 1;
+  Polygon polygon = 2;
+}
+
+message Paint {
+  // One of the PAINT materials.
+  Material material = 1;
+  Marking kind = 2;
+  Polygon polygon = 3;
+  Evidence evidence = 4;
+  // Of the measurement, 0 to 100. 0 without one.
+  uint32 confidence = 5;
+}
+
+enum Marking {
+  MARKING_UNSPECIFIED = 0;
+  ZEBRA = 1;
+  LANE = 2;
+  EDGE = 3;
+  STOP = 4;
+  GIVE_WAY = 5;
+  ARROW = 6;
+  HATCH = 7;
+  PARKING = 8;
+  CYCLE = 9;
+  BUS = 10;
+  BACKGROUND = 11;
+}
+
+message Crossing {
+  uint64 id = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  bool zebra = 4;
+  bool yellow = 5;
+  bool signals = 6;
+  bool island = 7;
+  uint32 stripes = 8;
+  Evidence evidence = 9;
+  uint32 confidence = 10;
+}
+
+message Building {
+  uint64 id = 1;
+  Polygon polygon = 2;
+  uint32 height_cm = 3;
+  // Of its underside, for passages and overhangs.
+  uint32 min_height_cm = 4;
+  uint32 levels = 5;
+  Roof roof = 6;
+  uint32 roof_height_cm = 7;
+  uint32 wall_rgb = 8;
+  uint32 roof_rgb = 9;
+  // The OSM building value.
+  string use = 10;
+  Evidence height_evidence = 11;
+}
+
+enum Roof {
+  FLAT = 0;
+  GABLED = 1;
+  HIPPED = 2;
+  PYRAMIDAL = 3;
+}
+
+// The middle of a tram's rails in the street.
+message Track {
+  Line line = 1;
+  uint32 gauge_mm = 2;
+  bool bridge = 3;
+}
+
+message Prop {
+  Model model = 1;
+  sint32 x = 2;
+  sint32 y = 3;
+  sint32 yaw = 4;
+  uint32 height_mm = 5;
+  uint32 width_mm = 6;
+  Evidence evidence = 7;
+}
+
+// ---------------------------------------------------------------- debugging
+
+// Where things came from. One per z14 tile, same coordinates as SemanticTile.
+message DebugTile {
+  uint32 x = 1;
+  uint32 y = 2;
+  repeated Feature features = 3;
+  repeated Note notes = 4;
+}
+
+message Feature {
+  uint64 id = 1;
+  // "osm way 123", for links.
+  string source = 2;
+  // Index into Snapshot.sources.
+  uint32 dataset = 3;
+  Evidence evidence = 4;
+  uint32 confidence = 5;
+  map<string, string> tags = 6;
+  Line line = 7;
+}
+
+// Something the compiler decided or gave up on, at a place.
+message Note {
+  sint32 x = 1;
+  sint32 y = 2;
+  string stage = 3;
+  string text = 4;
+}

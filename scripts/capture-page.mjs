@@ -9,7 +9,8 @@ import { Capture } from "../viewer/pkg/fsd_viewer.js";
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const image = (canvas, type) => canvas.toDataURL("image/" + type, 0.95).split(",")[1];
 
-window.openCapture = async ({ width, height, view, driven, background, detail, night, hills, offline, links, crossings }) => {
+window.openCapture = async ({ width, height, view, driven, background, detail, night, hills, offline, maps, links, crossings }) => {
+  if (maps) globalThis.__FSDVIZ_MAPS__ = "/maps";
   globalThis.__FSDVIZ_MODEL__ = fileLoader({ Generic: car, walking_ped: pedestrian });
   await start();
   const canvas = (width, height) => Object.assign(document.createElement("canvas"), { width, height });

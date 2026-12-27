@@ -20,11 +20,19 @@ pub fn path(id: TileId) -> Option<&'static str> {
 }
 
 #[cfg(feature = "native")]
+mod folder;
+#[cfg(any(feature = "native", target_arch = "wasm32", test))]
+pub mod maps;
+#[cfg(feature = "native")]
 mod mirror;
 
 pub(super) fn known(id: TileId) -> bool {
     #[cfg(feature = "native")]
-    if mirror::known(id) {
+    if maps::folder::known(id) || mirror::known(id) {
+        return true;
+    }
+    #[cfg(target_arch = "wasm32")]
+    if maps::web::configured() {
         return true;
     }
     path(id).is_some()
@@ -86,7 +94,7 @@ pub fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
 /// job is in flight, so a GPS jump never leaves a backlog of old requests.
 #[cfg(feature = "native")]
 pub(super) mod worker {
-    use super::{entry, inflate, mirror, TileId};
+    use super::{entry, inflate, maps::folder::{self, Maps}, mirror, TileId};
     use crate::scenery::details::Details;
     use std::{sync::mpsc, task::Poll};
 
@@ -98,8 +106,8 @@ pub(super) mod worker {
         Some(d)
     }
 
-    pub(super) fn read(id: TileId, installed: Option<&mirror::Mirror>) -> Option<Details> {
-        installed.and_then(|m| m.read(id)).and_then(|bytes| decode(&bytes)).or_else(|| decode(entry(id)?.2))
+    pub(super) fn read(id: TileId, maps: Option<&Maps>, installed: Option<&mirror::Mirror>) -> Option<Details> {
+        maps.and_then(|m| m.read(id)).or_else(|| installed.and_then(|m| m.read(id)).and_then(|bytes| decode(&bytes))).or_else(|| decode(entry(id)?.2))
     }
 
     pub struct Thread {
@@ -115,9 +123,10 @@ pub(super) mod worker {
             std::thread::Builder::new()
                 .name("regional".into())
                 .spawn(move || {
+                    let maps = folder::installed();
                     let installed = mirror::installed();
                     while let Ok(id) = jobs.recv() {
-                        if finished.send((id, read(id, installed))).is_err() {
+                        if finished.send((id, read(id, maps.as_ref(), installed))).is_err() {
                             break;
                         }
                     }
@@ -152,7 +161,7 @@ pub(super) mod worker {
         pub fn poll(&mut self, id: TileId) -> Poll<Option<Details>> {
             self.0.get_or_init(Thread::start);
             // If the worker couldn't start, only the embedded data is safe to use here.
-            self.0.get_mut().and_then(Option::as_mut).and_then(|t| t.poll(id)).unwrap_or_else(|| Poll::Ready(read(id, None)))
+            self.0.get_mut().and_then(Option::as_mut).and_then(|t| t.poll(id)).unwrap_or_else(|| Poll::Ready(read(id, None, None)))
         }
     }
 }

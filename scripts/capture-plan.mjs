@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,7 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --hills            Raise the ground beside the road (terrain tiles from Mapterhorn)
   --day, --night     Force a theme (default: estimate from GPS and clock)
   --offline          Disable all map requests
+  --maps directory   Streets from a local map store (docs/maps.md), also with --offline
   --links            Include GPS-based Street View and satellite links in index.html
   --streetview       Send still positions to Google for side-by-side camera views
   --out directory    Empty directory outside this checkout (default: private temp folder)
@@ -41,6 +42,17 @@ export function directory(out) {
   return path;
 }
 
+/** A file of a local map store by its address below `/maps/`, else undefined. */
+export function mapFile(root, path) {
+  if (!/^(channels\/[a-z0-9-]+\.pb|snapshots\/[0-9a-f]{20}\.pb|objects\/[0-9a-f]{2}\/[0-9a-f]{64})$/.test(path)) return;
+  const parts = path.split("/");
+  for (let i = 1; i <= parts.length; i++) {
+    const at = lstatSync(join(root, ...parts.slice(0, i)), { throwIfNoEntry: false });
+    if (!at || (i < parts.length ? !at.isDirectory() : !at.isFile())) return;
+  }
+  return readFileSync(join(root, path));
+}
+
 function seconds(value) {
   if (!/^\d+(?:\.\d{1,9})?$/.test(value) || !Number.isFinite(Number(value))) throw Error("Use non-negative seconds, e.g. 12.75");
   return Number(value);
@@ -54,7 +66,7 @@ export function parse(args) {
     background: { type: "string", default: "satellite" }, out: { type: "string" },
     detail: { type: "string", default: "full" },
     offline: { type: "boolean" }, night: { type: "boolean" }, day: { type: "boolean" }, links: { type: "boolean" },
-    streetview: { type: "boolean" }, hills: { type: "boolean" },
+    streetview: { type: "boolean" }, hills: { type: "boolean" }, maps: { type: "string" },
   } });
   if (positionals.length !== 1) throw Error(help);
   const at = [...new Set(values.at?.flatMap((s) => s.split(",").map(seconds)))].sort((a, b) => a - b);
@@ -77,6 +89,7 @@ export function parse(args) {
   if (!["full", "compact", "unshadowed", "fast"].includes(values.detail)) throw Error("Choose --detail full, compact, unshadowed or fast");
   if (values.night && values.day) throw Error("Choose one of --day and --night");
   if (values.streetview && values.offline) throw Error("--streetview needs network access. Remove --offline or use --links instead.");
+  if (values.maps != null && !existsSync(join(values.maps, "channels"))) throw Error("Use --maps with a map store, a directory with channels in it");
   if (values.out === "") throw Error("Use --out with a directory");
   const night = values.day ? false : values.night;
   // Match LiveDetail::scenery. Only an explicit --offline also rules out

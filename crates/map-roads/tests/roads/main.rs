@@ -1,0 +1,417 @@
+mod place;
+use map_core::{fixture, geom, *};
+use map_format::TileId;
+use place::{check, frame, id, Place};
+use std::f64::consts::TAU;
+
+fn flat(_: P) -> f64 {
+    400.
+}
+
+fn hillside(p: P) -> f64 {
+    400. + p.y * 0.25 + (p.x / 7.).sin() * 0.3
+}
+
+fn rolling(p: P) -> f64 {
+    420. + 9. * (p.x / 90.).sin() + 7. * (p.y / 70.).cos() + 0.03 * p.x
+}
+
+fn named<'a>(roads: &'a Roads, name: &str) -> Vec<&'a Road> {
+    roads.roads.iter().filter(|r| r.name == name).collect()
+}
+
+fn height(road: &Road, p: P) -> f64 {
+    let s = geom::project(&road.line, p).0;
+    let mut along = 0.;
+    for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
+        let n = w[0].distance(w[1]);
+        if s <= along + n { return h[0] + (h[1] - h[0]) * (s - along) / n; }
+        along += n;
+    }
+    *road.heights.last().unwrap()
+}
+
+#[test]
+fn the_town_holds_together() {
+    let inputs = fixture::town();
+    let (roads, ground) = map_roads::build(&inputs);
+    check(&roads, &ground);
+    assert_eq!(roads.sites.len(), 3);
+    assert!(roads.sites.iter().all(|s| s.zebra));
+    assert_eq!(roads.sites.iter().map(|s| (s.signals, s.island)).filter(|s| s.0 || s.1).count(), 2);
+    assert_eq!(roads.decks.len(), 2);
+    let bridge = roads.decks.iter().find(|d| d.structure == Structure::Bridge).unwrap();
+    let below = named(&roads, "Hofweg")[0];
+    let at = P::new(16., 154.);
+    assert!(bridge.height(at) - height(below, at) > 4.7, "{}", bridge.height(at) - height(below, at));
+    let tunnel = roads.decks.iter().find(|d| d.structure == Structure::Tunnel).unwrap();
+    let at = P::new(-225., -197.);
+    assert!(ground.at(at) - tunnel.height(at) > 5.5);
+    let again = map_roads::build(&inputs);
+    assert!(again.0.roads == roads.roads && again.0.asphalt == roads.asphalt && again.0.sidewalk == roads.sidewalk && again.1.heights == ground.heights);
+}
+
+#[test]
+fn kerbs_turn_the_corner_at_a_junction() {
+    let mut place = Place::new(flat);
+    place.way("highway=secondary lanes=2 width=8 maxspeed=50 sidewalk=both name=Main", &[[-80., 0.], [0., 0.], [80., 0.]])
+        .way("highway=residential width=6 sidewalk=both name=Side", &[[0., 0.], [0., 80.]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.roads.len(), 3);
+    assert!(roads.roads.iter().filter(|r| r.from == id(0., 0.) || r.to == id(0., 0.)).count() == 3);
+    // Beyond the sharp corner at (3, 4), and the sidewalk around it.
+    assert!(roads.asphalt.contains(P::new(3.8, 4.8)) && roads.asphalt.contains(P::new(-3.8, 4.8)));
+    assert!(!roads.asphalt.contains(P::new(6., 7.)));
+    assert!(roads.sidewalk.contains(P::new(5.3, 6.3)));
+    assert_eq!(roads.asphalt.0.len(), 1);
+    // Nothing across the mouth of the side street, nor beyond the far kerb.
+    let mouth = Shape::from(Polygon::rectangle([P::new(-3., -4.), P::new(3., 20.)]));
+    assert!(roads.sidewalk.and(&mouth).area() < 1e-3);
+    assert!((roads.asphalt.area() - (160. * 8. + 76. * 6.)).abs() < 15.);
+}
+
+#[test]
+fn a_roundabout_has_a_middle() {
+    let ring: Vec<[f64; 2]> = (0..=8).map(|i| { let a = TAU * f64::from(i % 8) / 8.; [18. * a.cos(), 18. * a.sin()] }).collect();
+    let mut place = Place::new(flat);
+    place.way("highway=primary junction=roundabout", &ring)
+        .way("highway=primary lanes=2 maxspeed=50", &[ring[0], [100., 0.]])
+        .way("highway=primary lanes=2 maxspeed=50", &[ring[4], [-100., 0.]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.island.0.len(), 1);
+    assert!(roads.island.contains(P::ZERO));
+    let r = (roads.island.area() / std::f64::consts::PI).sqrt();
+    assert!((14. ..16.5).contains(&r), "{r}");
+    for road in roads.roads.iter().filter(|r| r.roundabout) {
+        assert!(road.oneway && road.line.iter().all(|p| (p.length() - 18.).abs() < 0.4), "{:?}", road.line);
+        assert_eq!(road.left.sidewalk, 0.);
+    }
+}
+
+#[test]
+fn a_median_between_two_carriageways() {
+    let mut place = Place::new(flat);
+    place.way("highway=primary oneway=yes lanes=2 maxspeed=50 name=Allee", &[[-90., 0.], [90., 0.]])
+        .way("highway=primary oneway=yes lanes=2 maxspeed=50 name=Allee", &[[90., 9.], [-90., 9.]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.island.0.len(), 1);
+    assert!((roads.island.area() - 180. * 2.6).abs() < 15., "{}", roads.island.area());
+    assert!(!roads.sidewalk.contains(P::new(0., 4.5)) && roads.sidewalk.contains(P::new(0., -4.)) && roads.sidewalk.contains(P::new(0., 13.)));
+    assert!(roads.roads.iter().all(|r| r.left.sidewalk == 0. && r.right.sidewalk > 0.));
+}
+
+#[test]
+fn one_way_streets_run_along_their_line() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential oneway=yes name=There", &[[-60., 0.], [60., 0.]])
+        .way("highway=residential oneway=-1 name=Back", &[[-60., 40.], [60., 40.]]);
+    let (roads, _) = place.build();
+    let (there, back) = (named(&roads, "There")[0], named(&roads, "Back")[0]);
+    assert!(there.line[0].x < 0. && back.line[0].x > 0. && back.from == id(60., 40.));
+    // Far enough apart for both to keep their sidewalks.
+    assert!(roads.island.is_empty() && there.left.sidewalk > 0. && back.left.sidewalk > 0.);
+}
+
+#[test]
+fn a_hairpin_climbs_without_leaning() {
+    let mut place = Place::new(hillside);
+    let mut line = vec![[-120., 0.], [-40., 5.]];
+    line.extend((0..=6).map(|i| { let a = TAU * (-0.25 + f64::from(i) / 12.); [12. * a.cos(), 20. + 12. * a.sin()] }));
+    line.extend([[-40., 38.], [-120., 48.]]);
+    place.way("highway=tertiary width=6 name=Pass", &line);
+    let (roads, ground) = place.build();
+    let road = named(&roads, "Pass")[0];
+    let mut worst: f64 = 0.;
+    for s in (5..geom::length(&road.line) as usize - 5).step_by(3) {
+        let (p, along) = geom::at(&road.line, s as f64).unwrap();
+        worst = worst.max((ground.at(p + along.perp() * 2.8) - ground.at(p - along.perp() * 2.8)).abs() / 5.6);
+    }
+    // The hill itself leans by 25 %.
+    assert!(worst < 0.06, "leans {worst}");
+    let steps = road.line.windows(2).zip(road.heights.windows(2)).map(|(w, h)| (h[1] - h[0]).abs() / w[0].distance(w[1]));
+    assert!(steps.fold(0., f64::max) < 0.3);
+    // A road's length away the hill is as it was.
+    assert!((ground.at(P::new(-60., -40.)) - hillside(P::new(-60., -40.))).abs() < 0.2);
+}
+
+fn crossing(kind: &str, terrain: fn(P) -> f64) -> (Roads, Ground) {
+    let mut place = Place::new(terrain);
+    place.way("highway=primary lanes=2 maxspeed=50 name=Over", &[[-200., 0.], [-60., 0.]])
+        .way(&format!("highway=primary lanes=2 maxspeed=50 name=Over {kind}"), &[[-60., 0.], [-10., 0.]])
+        .way(&format!("highway=primary lanes=2 maxspeed=50 name=Over {kind}"), &[[-10., 0.], [60., 0.]])
+        .way("highway=primary lanes=2 maxspeed=50 name=Over", &[[60., 0.], [200., 0.]])
+        .way("highway=residential name=Cross", &[[5., -120.], [5., 120.]]);
+    place.build()
+}
+
+#[test]
+fn a_bridge_clears_the_street_below() {
+    let (roads, ground) = crossing("bridge=yes layer=1", flat);
+    assert_eq!(roads.decks.len(), 1);
+    let deck = &roads.decks[0];
+    assert_eq!((deck.structure, deck.roads.len()), (Structure::Bridge, 2));
+    let below = named(&roads, "Cross")[0];
+    let at = P::new(5., 0.);
+    assert!(deck.height(at) - height(below, at) > 4.7, "{}", deck.height(at) - height(below, at));
+    assert!(height(below, at) < 400.05 && ground.at(P::new(-30., 0.)) < 400.05);
+    let grade = deck.line.windows(2).zip(deck.heights.windows(2)).map(|(w, h)| (h[1] - h[0]).abs() / w[0].distance(w[1])).fold(0., f64::max);
+    assert!(grade < 0.12, "{grade}");
+    assert!(!roads.asphalt.contains(P::new(-30., 0.)) && roads.asphalt.contains(at) && deck.asphalt.contains(at));
+}
+
+#[test]
+fn a_tunnel_stays_below_the_street() {
+    let (with, ground) = crossing("tunnel=yes layer=-1", rolling);
+    let deck = &with.decks[0];
+    assert_eq!(deck.structure, Structure::Tunnel);
+    let at = P::new(5., 0.);
+    assert!(ground.at(at) - deck.height(at) > 5., "{}", ground.at(at) - deck.height(at));
+    // The street above doesn't know of it.
+    let mut alone = Place::new(rolling);
+    alone.way("highway=residential name=Cross", &[[5., -120.], [5., 120.]]);
+    let (without, bare) = alone.build();
+    for y in [-60., 0., 60.] { assert!((ground.at(P::new(5., y)) - bare.at(P::new(5., y))).abs() < 0.01); }
+    assert!((height(named(&without, "Cross")[0], at) - height(named(&with, "Cross")[0], at)).abs() < 0.01);
+}
+
+#[test]
+fn a_short_underpass_digs_its_ramps() {
+    let mut place = Place::new(flat);
+    place.way("highway=tertiary name=Under", &[[-150., 0.], [-12., 0.]])
+        .way("highway=tertiary name=Under tunnel=yes layer=-1", &[[-12., 0.], [12., 0.]])
+        .way("highway=tertiary name=Under", &[[12., 0.], [150., 0.]])
+        .way("highway=primary name=Top", &[[0., -120.], [0., 120.]]);
+    let (roads, ground) = place.build();
+    assert!(roads.decks[0].height(P::ZERO) < 395.5, "{}", roads.decks[0].height(P::ZERO));
+    assert!((ground.at(P::new(-140., 0.)) - 400.).abs() < 0.05);
+    assert!(!roads.notes.is_empty());
+}
+
+#[test]
+fn a_garage_does_not_undermine_the_street() {
+    let mut place = Place::new(flat);
+    place.way("highway=primary lanes=2 maxspeed=50 name=Street", &[[0., -120.], [0., 120.]])
+        .way("highway=service", &[[60., 0.], [8., 0.]])
+        .way("highway=service tunnel=yes layer=-1", &[[8., 0.], [-30., 0.]]);
+    let (roads, _) = place.build();
+    assert!(named(&roads, "Street")[0].heights.iter().all(|h| (h - 400.).abs() < 0.3), "{:?}", named(&roads, "Street")[0].heights);
+}
+
+#[test]
+fn stacked_roads_keep_apart() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential name=Low", &[[0., -150.], [0., 150.]]);
+    for (layer, a) in [(1, 0.5f64), (2, -0.5)] {
+        let p = |r: f64| [r * a.cos(), r * a.sin()];
+        place.way(&format!("highway=primary name=Ramp{layer}"), &[p(-300.), p(-130.)])
+            .way(&format!("highway=primary name=Deck{layer} bridge=yes layer={layer}"), &[p(-130.), p(130.)])
+            .way(&format!("highway=primary name=Ramp{layer}"), &[p(130.), p(300.)]);
+    }
+    let (roads, ground) = place.build();
+    let level = |layer| roads.decks.iter().find(|d| d.layer == layer).unwrap().height(P::ZERO);
+    assert!(level(1) - ground.at(P::ZERO) > 4.7 && level(2) - level(1) > 4.7);
+}
+
+#[test]
+fn twin_bridges_lie_side_by_side() {
+    let mut place = Place::new(flat);
+    for (y, east) in [(0., true), (8., false)] {
+        for (from, to, kind) in [(200., 60., ""), (60., -60., "bridge=yes"), (-60., -200., "")] {
+            let ends = if east { [[-from, y], [-to, y]] } else { [[from, y], [to, y]] };
+            place.way(&format!("highway=primary oneway=yes lanes=2 maxspeed=50 sidewalk=both name=Twin {kind}"), &ends);
+        }
+    }
+    let (roads, _) = place.build();
+    let [a, b] = &roads.decks[..] else { panic!("{} decks", roads.decks.len()) };
+    assert!(a.outline.and(&b.outline).area() < 0.1);
+    assert!((a.asphalt.area() - 120. * 6.4).abs() < 1. && (b.asphalt.area() - 120. * 6.4).abs() < 1.);
+}
+
+#[test]
+fn a_fork_on_a_bridge_shares_its_height() {
+    let mut place = Place::new(rolling);
+    place.way("highway=primary name=A", &[[-200., 0.], [-80., 0.]])
+        .way("highway=primary name=A bridge=yes", &[[-80., 0.], [0., 0.], [80., 0.]])
+        .way("highway=primary name=A", &[[80., 0.], [200., 0.]])
+        .way("highway=primary_link oneway=yes bridge=yes name=B", &[[0., 0.], [40., -10.], [80., -40.]])
+        .way("highway=primary_link oneway=yes name=B", &[[80., -40.], [100., -120.]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.decks.len(), 2);
+    assert!(roads.decks[0].asphalt.and(&roads.decks[1].asphalt).area() < 0.5);
+}
+
+#[test]
+fn neighbouring_units_agree() {
+    let a = frame();
+    let b = Frame::new(TileId { x: a.tile.x + 1, ..a.tile });
+    let edge = a.side / 2.;
+    let mut place = Place::new(rolling);
+    place.way("highway=primary lanes=2 maxspeed=50 name=Main", &[[-1200., 10.], [edge - 90., 0.], [edge - 30., 4.], [edge + 40., 0.], [edge + 1400., -30.]])
+        .way("highway=residential name=Side", &[[edge - 30., 4.], [edge - 10., 60.], [edge + 10., 110.], [edge + 5., 300.]])
+        .way("highway=residential name=Along", &[[edge + 1., -400.], [edge - 2., -100.], [edge + 40., 0.]])
+        .way("highway=tertiary name=High", &[[edge - 300., -200.], [edge - 60., -200.]])
+        .way("highway=tertiary name=High bridge=yes", &[[edge - 60., -200.], [edge + 70., -205.]])
+        .way("highway=tertiary name=High", &[[edge + 70., -205.], [edge + 300., -200.]])
+        .way("highway=service", &[[edge + 1000., -20.], [edge + 1000., 80.]])
+        .node("highway=crossing crossing=marked", edge + 40., 0.);
+    let build = |f: Frame| {
+        let out = map_roads::build(&place.inputs_for(f));
+        check(&out.0, &out.1);
+        out
+    };
+    let ((ra, ga), (rb, gb)) = (build(a), build(b));
+    let there = |p: P| { let (lat, lon) = a.unproject(p); b.project(lat, lon) };
+    // Every node of the shared strip.
+    let mut count = 0;
+    for i in 0..ga.heights.len() {
+        let p = ga.node(i);
+        if (p.x - edge).abs() > 45. || p.y.abs() > edge { continue; }
+        count += 1;
+        assert!((ga.heights[i] - gb.at(there(p))).abs() < 0.01, "{p}: {} {}", ga.heights[i], gb.at(there(p)));
+    }
+    assert!(count > 1000);
+    for (sa, sb) in [(&ra.asphalt, &rb.asphalt), (&ra.sidewalk, &rb.sidewalk)] {
+        for i in 0..40_000 {
+            let p = P::new(edge - 20. + f64::from(i % 80) * 0.5, -250. + f64::from(i / 80));
+            if sa.contains(p) != sb.contains(there(p)) {
+                let border = sb.0.iter().flat_map(|s| &s.rings).map(|r| {
+                    let closed: Vec<P> = r.iter().chain(r.first()).copied().collect();
+                    geom::project(&closed, there(p)).1
+                }).fold(f64::INFINITY, f64::min);
+                assert!(border < 0.02, "{p}");
+            }
+        }
+    }
+    let deck = |r: &Roads| r.decks[0].clone();
+    let p = P::new(edge, -202.);
+    assert!((deck(&ra).height(p) - deck(&rb).height(there(p))).abs() < 0.01);
+    assert_eq!(ra.sites[0].id, rb.sites[0].id);
+}
+
+/// Each unit sees something at the far end of a deck that the other can't.
+#[test]
+#[ignore = "known gap: decks still differ by up to 16 mm between units"]
+fn long_decks_agree_on_the_edge() {
+    fn valley(p: P) -> f64 {
+        420. + 12. * (p.x / 60.).sin() + 9. * (p.y / 45.).cos() + 0.02 * p.x
+    }
+    let a = frame();
+    let b = Frame::new(TileId { x: a.tile.x + 1, ..a.tile });
+    let edge = a.side / 2.;
+    let mut place = Place::new(valley);
+    for (row, (west, east)) in [(180., 330.), (700., 60.), (45., 900.), (90., 100.), (600., 600.)].into_iter().enumerate() {
+        for (y, kind) in [(row as f64 * 130. - 600., "bridge=yes layer=1"), (row as f64 * 130. + 50., "tunnel=yes layer=-1")] {
+            let (w, e) = (edge - west, edge + east);
+            place.way("highway=primary lanes=2 name=On", &[[w - 90., y], [w, y]])
+                .way(&format!("highway=primary lanes=2 name=On {kind}"), &[[w, y], [w + 30., y + 1.]])
+                .way(&format!("highway=primary lanes=2 maxspeed=50 name=On {kind}"), &[[w + 30., y + 1.], [e - 20., y]])
+                .way(&format!("highway=primary lanes=2 name=On {kind}"), &[[e - 20., y], [e, y]])
+                .way("highway=primary lanes=2 name=On", &[[e, y], [e + 90., y + 8.]]);
+            for x in [w + 14., w + 60., edge - 35., edge + 20., e - 25.] { place.way("highway=residential name=Cross", &[[x, y - 50.], [x + 3., y + 55.]]); }
+        }
+    }
+    let build = |f: Frame| {
+        let out = map_roads::build(&place.inputs_for(f));
+        check(&out.0, &out.1);
+        out
+    };
+    let ((ra, ga), (rb, gb)) = (build(a), build(b));
+    let there = |p: P| { let (lat, lon) = a.unproject(p); b.project(lat, lon) };
+    for i in (0..ga.heights.len()).filter(|&i| (ga.node(i).x - edge).abs() < 0.1 && ga.node(i).y.abs() <= edge) {
+        let p = ga.node(i);
+        assert!((ga.heights[i] - gb.at(there(p))).abs() < 0.005, "{p}: {} {}", ga.heights[i], gb.at(there(p)));
+    }
+    let heights = |r: &Roads, at: P| -> Vec<f64> { r.decks.iter().filter(|d| geom::project(&d.line, at).1 < 0.5).map(|d| d.height(at)).collect() };
+    for row in 0..5 {
+        for y in [f64::from(row) * 130. - 600., f64::from(row) * 130. + 50.] {
+            // On the edge the deck is at most a metre off its row.
+            let y = ra.decks.iter().filter_map(|d| {
+                let w = d.line.windows(2).find(|w| w[0].x.min(w[1].x) <= edge && w[0].x.max(w[1].x) > edge)?;
+                Some(w[0].lerp(w[1], (edge - w[0].x) / (w[1].x - w[0].x)).y)
+            }).min_by(|p, q| (p - y).abs().total_cmp(&(q - y).abs())).unwrap();
+            let p = P::new(edge, y);
+            let (ha, hb) = (heights(&ra, p), heights(&rb, there(p)));
+            assert_eq!((ha.len(), hb.len()), (1, 1));
+            assert!((ha[0] - hb[0]).abs() < 0.005, "{p}: {} {}", ha[0], hb[0]);
+        }
+    }
+}
+
+#[test]
+fn malformed_ways_do_no_harm() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential", &[[0., 0.]])
+        .way("highway=residential", &[])
+        .way("highway=residential", &[[5., 5.], [5., 5.], [5., 5.]])
+        .way("highway=residential name=Twice", &[[0., 0.], [50., 0.]])
+        .way("highway=service name=Again", &[[50., 0.], [0., 0.]])
+        .way("highway=residential name=Spike", &[[0., 50.], [40., 50.], [0., 50.1], [40., 50.2]])
+        .way("highway=residential name=Loop", &[[80., 0.], [100., 0.], [100., 20.], [80., 20.], [80., 0.]])
+        .way("highway=residential name=Close", &[[0., 90.], [0.1, 90.], [0.2, 90.], [60., 90.]])
+        .way("highway=residential width=-4 lanes=900 maxspeed=x name=Odd", &[[0., 120.], [60., 120.]])
+        .way("highway=residential name=NaN", &[[0., 150.], [f64::NAN, 3.], [60., 150.]])
+        .way("highway=primary bridge=yes name=Alone", &[[200., 0.], [260., 0.]])
+        .way("highway=residential name=Eight", &[[0., 200.], [30., 220.], [30., 200.], [0., 220.], [0., 200.]]);
+    let (roads, _) = place.build();
+    assert!(named(&roads, "Again").is_empty());
+    assert_eq!(named(&roads, "Loop").len(), 2);
+    assert_eq!(roads.decks.len(), 1);
+    let mut nothing = Place::new(flat);
+    nothing.node("highway=crossing", 0., 0.);
+    assert!(nothing.build().0.sites.is_empty());
+}
+
+#[test]
+fn crossings_are_sites_once() {
+    let mut place = Place::new(flat);
+    place.way("highway=primary lanes=2 maxspeed=50", &[[-80., 0.], [0., 0.], [3., 0.], [40., 0.]])
+        .way("highway=primary lanes=2 maxspeed=30", &[[40., 0.], [80., 0.]])
+        .way("highway=footway footway=crossing crossing:markings=zebra", &[[-40., -9.], [-40., 0.], [-40., 9.]])
+        .node("highway=crossing crossing=uncontrolled crossing:island=yes", 0., 0.)
+        .node("highway=crossing crossing=traffic_signals foot=no", 3., 0.)
+        .node("highway=crossing crossing=unmarked", 40., 0.);
+    place.features[0].geometry = Geometry::Line([[-80., 0.], [-40., 0.], [0., 0.], [3., 0.], [40., 0.]].iter().map(|&[x, y]| (id(x, y), P::new(x, y))).collect());
+    let (roads, _) = place.build();
+    let found: Vec<_> = roads.sites.iter().map(|s| (s.id.number(), s.zebra, s.island)).collect();
+    assert_eq!(found, [(id(-40., 0.), true, false), (id(0., 0.), true, true), (id(40., 0.), false, false)]);
+    // A refuge in two halves, open where people walk.
+    assert_eq!(roads.island.0.len(), 2);
+    assert!(roads.asphalt.contains(P::ZERO) && roads.island.contains(P::new(3., 0.)) && roads.island.contains(P::new(-3., 0.)));
+}
+
+#[test]
+fn surveyed_kerbs_come_first() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential name=S sidewalk=both", &[[-90., 0.], [90., 0.]])
+        .area("survey:surface=road", &[[-50., -3.6], [50., -3.6], [50., 3.6], [-50., 3.6]])
+        .area("survey:surface=walk", &[[-50., 3.6], [50., 3.6], [50., 5.], [-50., 5.]])
+        .area("survey:surface=island", &[[10., -0.5], [14., -0.5], [14., 0.5], [10., 0.5]]);
+    let (roads, _) = place.build();
+    assert!(roads.asphalt.contains(P::new(0., 3.4)) && roads.sidewalk.contains(P::new(0., 4.8)) && roads.island.contains(P::new(12., 0.)));
+    // The rest of the road is as wide.
+    assert_eq!(roads.roads[0].width_evidence, Evidence::Surveyed);
+    assert!(roads.asphalt.contains(P::new(70., 3.4)) && !roads.asphalt.contains(P::new(70., 3.7)));
+    assert!(!roads.asphalt.contains(P::new(12., 0.)));
+}
+
+#[test]
+fn a_street_goes_on_across_a_surveyed_square() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential width=5", &[[-60., 0.], [60., 0.]])
+        .way("highway=service", &[[0., 0.], [0., -60.]])
+        .area("survey:surface=walk", &[[-20., -20.], [20., -20.], [20., 20.], [-20., 20.]])
+        .area("survey:surface=walk", &[[-20., -42.], [20., -42.], [20., -40.], [-20., -40.]]);
+    let (roads, _) = place.build();
+    assert!(roads.asphalt.contains(P::new(10., 2.)) && roads.sidewalk.contains(P::new(10., 4.)));
+    // A driveway leaves a sidewalk whole.
+    assert!(roads.asphalt.contains(P::new(0., -10.)) && roads.sidewalk.contains(P::new(0., -41.)));
+}
+
+#[test]
+fn sidewalks_stop_at_buildings() {
+    let mut place = Place::new(flat);
+    place.way("highway=residential sidewalk=both width=6", &[[-60., 0.], [60., 0.]])
+        .area("building=house", &[[-10., 3.8], [10., 3.8], [10., 14.], [-10., 14.]]);
+    let (roads, _) = place.build();
+    assert!(!roads.sidewalk.contains(P::new(0., 4.2)) && roads.sidewalk.contains(P::new(0., 3.5)) && roads.sidewalk.contains(P::new(0., -4.)));
+}

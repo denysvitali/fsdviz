@@ -40,6 +40,14 @@ have restarted. Use real directories and files. The reader rejects symbolic
 links, duplicate coordinates, indexes over 8 MiB and tiles over 4 MiB. An
 unavailable or corrupt tile falls back to the embedded coverage.
 
+### Optional map store
+
+`FSDVIZ_MAPS=/srv/maps` points `fsd-apviz` at a store of the [map platform](maps.md).
+It reads the semantic tiles of channel `stable`, or `rolling` without one, and
+pins the snapshot until it restarts. Where that has no readable tile,
+`FSDVIZ_STREETS` and then the embedded coverage take over. This is scenery:
+what the car sees still comes first.
+
 ## Contents
 
 - `viewer.js`, `viewer.css`, `viewer.d.ts`, `fsd_viewer.d.ts`, `fsd_viewer_bg.wasm`, `worker.js`, and the traffic models (`sedan.glb`, …) — an ES module for a dashboard. It finds all but the first four through `import.meta.url`. The website fetches its photos of sky, ground and façades, `viewer.js` holds them: a host needn't serve files its contract doesn't name.
@@ -55,6 +63,7 @@ Change these together with the controller. Cars run any release of their contrac
 - `globalThis.__FSDVIZ_MODEL__(name)` returns a model as an `ArrayBuffer`: `Model3`, `ModelY`, `Highland`, `Juniper`, and `walking_ped`. Other road users come with the bundle.
 - `globalThis.__FSDVIZ_USB__` lists TeslaCam events for Time Machine. Optional.
 - `globalThis.__FSDVIZ_GOOGLE_KEY__` is a Map Tiles API key. Set it before `start()`. Optional.
+- `globalThis.__FSDVIZ_MAPS__` is the address of a map store, e.g. `./maps`, used like `FSDVIZ_MAPS` above. Set it before `start()`. The CSP must allow it. Optional.
 - The dashboard's CSP blocks inline `style` attributes. Use Leptos `style:property=` or a class.
 - `fsd-apviz` still reads the five traffic models on stdin, but draws its own. Send them empty (length 0) to save the time.
 - `fsd-apviz` arguments and its stdin and stdout records: [`apviz.rs`](../viewer/src/apviz.rs), [`ui/native.rs`](../viewer/src/ui/native.rs), [`native/input.rs`](../viewer/src/ui/native/input.rs) and [the tile and background records](scenery.md#native-protocol).

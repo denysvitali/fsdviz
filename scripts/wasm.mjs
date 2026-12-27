@@ -4,20 +4,18 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } fro
 import { dirname, join } from "node:path";
 import { embedStreets } from "./embed-streets.mjs";
 
+if (process.argv.includes("--explorer")) {
+  explorer();
+  process.exit();
+}
 const capture = process.argv.includes("--capture");
 const dashboard = process.argv.includes("--dashboard");
 const out = capture ? "viewer/target/capture" : dashboard ? "viewer/target/dashboard" : "viewer/pkg";
-const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: "inherit" });
-// No rlib: its metadata alone takes ~300 MB (viewer/Cargo.toml).
-const build = execFileSync("cargo", [
-  "rustc", "--lib", "--crate-type", "cdylib", "--locked", "--release", "--target", "wasm32-unknown-unknown",
-  "--manifest-path", "viewer/Cargo.toml", "--message-format=json-render-diagnostics",
+const wasm = compile("fsd_viewer", [
+  "--manifest-path", "viewer/Cargo.toml",
   ...(capture ? ["--features", "capture", "--", "-Ccodegen-units=8"] : []),
   ...(dashboard ? ["--features", "dashboard"] : []),
-], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 16 << 20 });
-const wasm = build.trim().split("\n").map((line) => JSON.parse(line))
-  .find((m) => m.reason === "compiler-artifact" && m.target.name === "fsd_viewer")?.filenames.find((f) => f.endsWith(".wasm"));
-if (!wasm) throw Error("Cargo produced no viewer WebAssembly");
+]);
 // Captures can run side by side, so leave up-to-date bindings alone.
 const made = (file) => statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
 if (capture && made(`${out}/fsd_viewer_bg.wasm`) > Math.max(
@@ -47,4 +45,32 @@ try {
   }
 } finally {
   if (capture) rmSync(stage, { recursive: true, force: true });
+}
+
+function run(cmd, ...args) {
+  execFileSync(cmd, args, { stdio: "inherit" });
+}
+
+/** Builds a library to WebAssembly and returns its path. */
+function compile(name, args) {
+  // No rlib: its metadata alone takes ~300 MB (viewer/Cargo.toml).
+  const messages = execFileSync("cargo", [
+    "rustc", "--lib", "--crate-type", "cdylib", "--locked", "--release", "--target", "wasm32-unknown-unknown",
+    "--message-format=json-render-diagnostics", ...args,
+  ], { stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", maxBuffer: 16 << 20 });
+  const wasm = messages.trim().split("\n").map((line) => JSON.parse(line))
+    .find((m) => m.reason === "compiler-artifact" && m.target.name === name)?.filenames.find((f) => f.endsWith(".wasm"));
+  if (!wasm) throw Error(`Cargo produced no ${name} WebAssembly`);
+  return wasm;
+}
+
+/** The map explorer, and with more code its inspector (docs/maps.md). */
+function explorer() {
+  for (const [out, features] of [["pkg", []], ["pkg/inspector", ["--features", "inspector"]]]) {
+    const dir = join("crates/map-explorer", out);
+    const wasm = compile("map_explorer", ["-p", "map-explorer", ...features]);
+    run("wasm-bindgen", "--target", "web", "--omit-default-module-path", "--out-dir", dir, wasm);
+    const binary = join(dir, "map_explorer_bg.wasm");
+    run("wasm-opt", "-O3", "--all-features", binary, "-o", binary);
+  }
 }

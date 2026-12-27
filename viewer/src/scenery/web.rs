@@ -32,6 +32,9 @@ const INDEX: &str = "fsd-scenery-index";
 /// Wait before asking for the TileJSON again after a failure.
 const RETRY_MS: f64 = 60_000.0;
 
+/// A map store that takes longer counts as missing.
+const FILE_MS: u32 = 10_000;
+
 enum Template {
     Unknown,
     Resolving,
@@ -224,6 +227,19 @@ async fn get(url: &str, max: usize) -> Result<(u16, Vec<u8>), JsValue> {
         return Ok((status, Vec::new()));
     }
     Ok(body(&response, max).await?.map_or((413, Vec::new()), |b| (200, b)))
+}
+
+/// Part of a map store. `changes` asks the server whether it did.
+pub async fn file(url: &str, max: usize, changes: bool) -> Option<Vec<u8>> {
+    let init = web_sys::RequestInit::new();
+    init.set_credentials(web_sys::RequestCredentials::Omit);
+    init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
+    init.set_cache(if changes { web_sys::RequestCache::NoCache } else { web_sys::RequestCache::ForceCache });
+    init.set_signal(Some(&web_sys::AbortSignal::timeout_with_u32(FILE_MS)));
+    let fetched = JsFuture::from(window()?.fetch_with_str_and_init(url, &init)).await.ok()?;
+    let response: web_sys::Response = fetched.dyn_into().ok()?;
+    if response.status() != 200 { return None; }
+    body(&response, max).await.ok()?
 }
 
 async fn body(response: &web_sys::Response, max: usize) -> Result<Option<Vec<u8>>, JsValue> {

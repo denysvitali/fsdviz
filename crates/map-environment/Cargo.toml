@@ -1,0 +1,15 @@
+[package]
+name = "map-environment"
+description = "Buildings, trees, land and street furniture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+map-core.workspace = true
+
+[dev-dependencies]
+glam.workspace = true
+map-ingest.workspace = true
+map-roads.workspace = true

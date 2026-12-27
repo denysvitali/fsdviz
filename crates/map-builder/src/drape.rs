@@ -1,0 +1,249 @@
+//! Flat shapes laid over the ground, and the meshes they become.
+use map_core::geom::{bounds, overlaps};
+use map_core::{Ground, Polygon, Shape, P};
+use map_format::mesh::{Triangles, Vertex};
+use map_format::proto::Run;
+use map_format::{TileId, RENDER_EXTENT};
+use std::collections::HashMap;
+
+/// A render tile's own units about its place in the unit's frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Local {
+    pub tile: TileId,
+    /// South-west and north-east corners in the frame.
+    pub bounds: [P; 2],
+    /// Metres above sea level of h = 0.
+    pub base: f64,
+}
+
+impl Local {
+    pub fn at(&self, p: P, height: f64) -> [i32; 3] {
+        let scale = RENDER_EXTENT / (self.bounds[1].x - self.bounds[0].x);
+        [
+            ((p.x - self.bounds[0].x) * scale).round() as i32,
+            ((self.bounds[1].y - p.y) * scale).round() as i32,
+            ((height - self.base) * 1000.).round() as i32,
+        ]
+    }
+
+    pub fn owns(&self, p: P) -> bool {
+        p.cmpge(self.bounds[0]).all() && p.cmplt(self.bounds[1]).all()
+    }
+
+    pub fn shape(&self) -> Shape {
+        Polygon::rectangle(self.bounds).into()
+    }
+}
+
+/// Collects triangles. Vertices with equal coordinates are shared, so smooth
+/// surfaces shade smoothly. [`Self::edge`] starts afresh where they mustn't.
+#[derive(Default)]
+pub struct Builder {
+    out: Triangles,
+    seen: HashMap<Vertex, u32>,
+}
+
+impl Builder {
+    pub fn vertex(&mut self, vertex: Vertex, rgb: u32) -> u32 {
+        *self.seen.entry(vertex).or_insert_with(|| {
+            self.out.vertices.push(vertex);
+            match self.out.runs.last_mut() {
+                Some(run) if run.rgb == rgb => run.vertices += 1,
+                _ => self.out.runs.push(Run { vertices: 1, rgb }),
+            }
+            self.out.vertices.len() as u32 - 1
+        })
+    }
+
+    pub fn edge(&mut self) {
+        self.seen.clear();
+    }
+
+    /// Counterclockwise seen from outside. Drops what rounding collapsed.
+    pub fn face(&mut self, [a, b, c]: [[i32; 3]; 3], rgb: u32) {
+        self.textured([a, b, c].map(|at| Vertex { at, uv: [0; 2] }), rgb);
+    }
+
+    pub fn textured(&mut self, [a, b, c]: [Vertex; 3], rgb: u32) {
+        let area = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| {
+            let d = |v: Vertex, k: usize| i64::from(v.at[k] - a.at[k]);
+            d(b, i) * d(c, j) - d(b, j) * d(c, i)
+        });
+        if area == [0; 3] { return; }
+        let ids = [a, b, c].map(|v| self.vertex(v, rgb));
+        self.out.indices.extend(ids);
+    }
+
+    /// A convex piece of something flat, seen from above or below. Rounding can
+    /// turn a sliver over. Those are left out.
+    pub fn fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> [i32; 3]) {
+        for i in 1..piece.len() - 1 {
+            let [a, b, c] = [piece[0], piece[i], piece[i + 1]].map(&at);
+            let side = |p: [i32; 3], k: usize| i64::from(p[k] - a[k]);
+            // y runs south.
+            if side(b, 0) * side(c, 1) >= side(b, 1) * side(c, 0) { continue; }
+            self.face(if up { [a, b, c] } else { [a, c, b] }, 0);
+        }
+    }
+
+    pub fn finish(self) -> Triangles {
+        self.out
+    }
+}
+
+/// The ground at one level of detail: every `stride`th node of the grid.
+#[derive(Clone, Copy)]
+pub struct Surface<'a> {
+    pub ground: &'a Ground,
+    pub stride: usize,
+}
+
+impl Surface<'_> {
+    pub fn step(&self) -> f64 {
+        self.ground.step * self.stride as f64
+    }
+
+    pub fn at(&self, p: P) -> f64 {
+        if self.stride == 1 { return self.ground.at(p); }
+        let step = self.step();
+        let q = (p - self.ground.origin) / step;
+        // The apron is a whole number of strides, so tile corners are nodes.
+        let last = ((Ground::NODES - 1) / self.stride) as f64;
+        let q = q.clamp(P::ZERO, P::splat(last));
+        let cell = q.floor().min(P::splat(last - 1.));
+        let (fx, fy) = ((q - cell).x, (q - cell).y);
+        let h = |dx: f64, dy: f64| {
+            let (x, y) = ((cell.x + dx) as usize * self.stride, (cell.y + dy) as usize * self.stride);
+            self.ground.heights[y * Ground::NODES + x]
+        };
+        if fx + fy <= 1. {
+            h(0., 0.) + (h(1., 0.) - h(0., 0.)) * fx + (h(0., 1.) - h(0., 0.)) * fy
+        } else {
+            h(1., 1.) + (h(0., 1.) - h(1., 1.)) * (1. - fx) + (h(1., 0.) - h(1., 1.)) * (1. - fy)
+        }
+    }
+}
+
+/// Splits a shape into cells of `step` metres from the corner of `area`, each
+/// further cut by its diagonal. Whole cells cost no overlay, so the pieces
+/// follow the outline and stay few inside. Pieces are counterclockwise.
+pub fn cells(shape: &Shape, area: [P; 2], step: f64, emit: &mut impl FnMut(&[P])) {
+    let count = ((area[1].x - area[0].x) / step).round() as i64;
+    split(shape, area[0], step, [0, 0, count, count], emit);
+}
+
+fn split(shape: &Shape, origin: P, step: f64, [x0, y0, x1, y1]: [i64; 4], emit: &mut impl FnMut(&[P])) {
+    let corner = |x: i64, y: i64| origin + P::new(x as f64, y as f64) * step;
+    let rect = [corner(x0, y0), corner(x1, y1)];
+    if shape.is_empty() || !overlaps(shape.bounds(), rect) { return; }
+    if !crossed(shape, rect) {
+        if !shape.contains((rect[0] + rect[1]) / 2.) { return; }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let [sw, se, ne, nw] = [corner(x, y), corner(x + 1, y), corner(x + 1, y + 1), corner(x, y + 1)];
+                emit(&[sw, se, nw]);
+                emit(&[se, ne, nw]);
+            }
+        }
+        return;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 1 && h <= 1 {
+        let [sw, se, ne, nw] = [corner(x0, y0), corner(x1, y0), corner(x1, y1), corner(x0, y1)];
+        for half in [vec![sw, se, nw], vec![se, ne, nw]] {
+            for piece in &shape.and(&Polygon::new(vec![half]).into()).0 {
+                let (points, faces) = piece.triangulate();
+                for f in faces { emit(&f.map(|i| points[i as usize])); }
+            }
+        }
+        return;
+    }
+    let halves = if w >= h { [[x0, y0, x0 + w / 2, y1], [x0 + w / 2, y0, x1, y1]] } else { [[x0, y0, x1, y0 + h / 2], [x0, y0 + h / 2, x1, y1]] };
+    for half in halves {
+        let part = shape.and(&Polygon::rectangle([corner(half[0], half[1]), corner(half[2], half[3])]).into());
+        split(&part, origin, step, half, emit);
+    }
+}
+
+/// Whether any outline runs through the inside of a rectangle, rather than
+/// along its rim.
+fn crossed(shape: &Shape, [lo, hi]: [P; 2]) -> bool {
+    const RIM: f64 = 2e-3;
+    let inner = [lo + RIM, hi - RIM];
+    shape.0.iter().flat_map(|p| &p.rings).any(|ring| (0..ring.len()).any(|i| {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+        overlaps(bounds([&a, &b]), inner) && through(a, b, inner)
+    }))
+}
+
+fn through(a: P, b: P, [lo, hi]: [P; 2]) -> bool {
+    let d = b - a;
+    let (mut from, mut to) = (0f64, 1f64);
+    for (p, d, lo, hi) in [(a.x, d.x, lo.x, hi.x), (a.y, d.y, lo.y, hi.y)] {
+        if d == 0. {
+            if p < lo || p > hi { return false; }
+            continue;
+        }
+        let (s, t) = ((lo - p) / d, (hi - p) / d);
+        from = from.max(s.min(t));
+        to = to.min(s.max(t));
+    }
+    from < to
+}
+
+/// The points where a segment crosses the grid's three families of lines,
+/// with its ends, in order. Between them the ground is straight.
+pub fn stations(surface: &Surface, a: P, b: P) -> Vec<P> {
+    let step = surface.step();
+    let (p, q) = ((a - surface.ground.origin) / step, (b - surface.ground.origin) / step);
+    let mut at = vec![0., 1.];
+    for axis in [P::X, P::Y, P::ONE] {
+        let (s, t) = (p.dot(axis), q.dot(axis));
+        let (lo, hi) = (s.min(t), s.max(t));
+        for k in lo.ceil() as i64..=hi.floor() as i64 {
+            let f = (k as f64 - s) / (t - s);
+            if f > 1e-6 && f < 1. - 1e-6 { at.push(f); }
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    at.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    at.into_iter().map(|f| a.lerp(b, f)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::geom::ring_area;
+
+    #[test]
+    fn cells_cover_a_shape_once() {
+        let area = [P::ZERO, P::splat(64.)];
+        let hole = Polygon::rectangle([P::splat(20.3), P::splat(31.7)]).into();
+        let shape = Shape::from(Polygon::new(vec![vec![P::new(3., 1.), P::new(60., 9.), P::new(50., 63.), P::new(5., 40.)]])).minus(&hole);
+        let (mut total, mut count) = (0., 0);
+        cells(&shape, area, 4., &mut |piece| {
+            assert!(ring_area(piece) > 0.);
+            total += ring_area(piece);
+            count += 1;
+        });
+        assert!((total - shape.area()).abs() < 0.1, "{total} {}", shape.area());
+        assert!(count < 700, "{count}");
+    }
+
+    #[test]
+    fn strides_agree_at_shared_nodes() {
+        let town = map_core::fixture::town();
+        let ground = Ground::new(&town.frame, &town.terrain);
+        let coarse = Surface { ground: &ground, stride: 4 };
+        let corner = town.frame.bounds(town.frame.tile)[0];
+        for k in [0., 4., 100.] {
+            let p = corner + P::splat(k * ground.step);
+            assert!((coarse.at(p) - ground.at(p)).abs() < 1e-6);
+        }
+        let cuts = stations(&coarse, P::new(1., 1.), P::new(90., 30.));
+        assert!(cuts.windows(2).all(|w| {
+            let middle = (w[0] + w[1]) / 2.;
+            (coarse.at(middle) - (coarse.at(w[0]) + coarse.at(w[1])) / 2.).abs() < 1e-6
+        }));
+    }
+}

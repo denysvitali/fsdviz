@@ -1,0 +1,15 @@
+[package]
+name = "map-roads"
+description = "Road topology, widths, surfaces, decks and the ground under them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+map-core.workspace = true
+rayon = "1"
+
+[dev-dependencies]
+map-format.workspace = true
+map-ingest.workspace = true

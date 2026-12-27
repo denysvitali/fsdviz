@@ -1,0 +1,13 @@
+[package]
+name = "map-core"
+description = "The compiler's model of the world and the geometry its stages share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+map-format.workspace = true
+glam.workspace = true
+i_overlay = "9.5"
+earcut = "0.4"

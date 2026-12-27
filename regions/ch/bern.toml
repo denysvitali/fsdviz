@@ -1,0 +1,11 @@
+id = "ch-bern"
+name = "Bern"
+country = "CH"
+start = [46.94731, 7.44416, 95.0]
+bbox = [7.436, 46.9425, 7.446, 46.9485]
+photo = ["swissimage"]
+survey = ["av-be", "gwr-be"]
+
+[osm]
+url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"
+md5 = "27e0484df9fb09fd3ff6ebd254851217"

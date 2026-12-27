@@ -1,0 +1,11 @@
+id = "at-vienna"
+name = "Vienna"
+country = "AT"
+start = [48.20789, 16.38155, 214.0]
+bbox = [16.372, 48.200, 16.385, 48.208]
+photo = ["austria"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/austria-261226.osm.pbf"
+md5 = "b32658a605695165c4474be9dfe85f95"

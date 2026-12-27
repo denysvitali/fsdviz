@@ -110,6 +110,8 @@ pub struct Loader {
     scope: Scope,
     #[cfg(feature = "native")]
     worker: super::regional::worker::Worker,
+    #[cfg(target_arch = "wasm32")]
+    maps: super::regional::maps::web::Maps,
     slots: Vec<Slot>,
     anchor: Option<(f64, f64)>,
     /// Kept for the drive: a few dozen roads per tile.
@@ -166,6 +168,12 @@ impl Loader {
         }
     }
 
+    /// A map store is still answering.
+    #[cfg(target_arch = "wasm32")]
+    pub fn loading(&self) -> bool {
+        self.maps.loading()
+    }
+
     /// One frame's work around (lat, lon) and the places the `road` goes
     /// through. True while more is waiting.
     pub fn update(&mut self, (lat, lon): (f64, f64), road: &[(f64, f64)], out: &mut Nearby, mut ask: impl FnMut(Theme, TileId) -> TileState) -> bool {
@@ -202,6 +210,17 @@ impl Loader {
                     }
                 }
                 continue;
+            }
+            #[cfg(target_arch = "wasm32")]
+            if s.theme == Theme::Region {
+                match self.maps.poll(s.id) {
+                    std::task::Poll::Ready(None) => {}
+                    std::task::Poll::Ready(Some(tile)) => {
+                        (s.data, changed) = (Data::Ready(Rc::new(tile), None), true);
+                        continue;
+                    }
+                    std::task::Poll::Pending => continue,
+                }
             }
             match ask(s.theme, s.id) {
                 TileState::Ready(bytes) => {

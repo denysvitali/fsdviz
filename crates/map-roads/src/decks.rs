@@ -1,0 +1,528 @@
+//! Bridges and tunnels: roads with a surface of their own.
+//!
+//! A long one can't be known to both units whose edge it crosses. So there are
+//! two profiles: `level` takes all there is, `common` only what every unit
+//! around a place has. On the edge itself the second one counts.
+use crate::grade::Profile;
+use crate::graph::{through, Arm, Network};
+use crate::index::{cross, Index};
+use crate::surfaces::band;
+use crate::tags;
+use map_core::{geom, Deck, Ground, Inputs, Note, Shape, Structure, P};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// From one running surface to the next above it. A truck, its headroom and
+/// the structure, a little more than the 4.7 m that must be left.
+const CLEAR: f64 = 5.;
+/// Of ground over a tunnel's running surface.
+const COVER: f64 = 5.6;
+/// The steepest that clearance may make a deck.
+const GRADE: f64 = 0.1;
+/// Half the length over which a crest is rounded.
+const ROUND: f64 = 8.;
+const STEP: f64 = 4.;
+/// The reach of `common`. With the two below it adds up to
+/// [`MARGIN`](map_core::MARGIN), where it passes over a deck that itself has
+/// to rise over a street: 60 + 60 + 110 and some road widths.
+const RISE: f64 = 60.;
+/// How far to follow a deck from way to way.
+const FOLLOW: f64 = 110.;
+/// And along a single way, as those are known in full. Terrain goes further
+/// than the other inputs.
+const FAR: f64 = 420.;
+/// Over which `common` gives way inside a unit.
+const BLEND: f64 = 80.;
+
+/// Roads that share one deck, with whether each runs along it.
+struct Chain {
+    roads: Vec<(usize, bool)>,
+    from: u64,
+    to: u64,
+    line: Vec<P>,
+    stations: Vec<f64>,
+    /// Where each point of each road's line is in `line`.
+    marks: Vec<Vec<usize>>,
+}
+
+/// Where another road passes above or below.
+struct Pass {
+    station: f64,
+    /// Half its width, seen along the deck.
+    half: f64,
+    line: usize,
+    at: P,
+}
+
+struct Decks<'a> {
+    net: &'a Network,
+    chains: Vec<Chain>,
+    passes: Vec<Vec<Pass>>,
+    /// Nodes where a deck meets the ground.
+    heads: BTreeSet<u64>,
+    /// The arm that a deck goes on to at the end of a road.
+    next: HashMap<(usize, bool), Arm>,
+    inputs: &'a Inputs,
+}
+
+pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &Ground, notes: &mut Vec<Note>) -> (Vec<Deck>, Ground) {
+    let decks = Decks::new(net, inputs);
+    let mut ground = profile.shape(bare);
+    let wants = decks.wants(&ground);
+    if !wants.is_empty() {
+        for want in wants.iter().filter(|w| w.depth > 0.1) {
+            notes.push(Note { at: want.at, stage: "roads", text: format!("terrain lowered by {:.1} m to pass a {}", want.depth, want.what) });
+            profile.cut(&want.samples(profile), want.depth, want.flat);
+        }
+        ground = profile.shape(bare);
+    }
+    let levels = decks.levels(&ground);
+    let wants = decks.wants(&ground);
+    for want in wants.iter().filter(|w| w.short > 0.5) {
+        notes.push(Note { at: want.at, stage: "roads", text: format!("{:.1} m short of clearance at a {}", want.short, want.what) });
+    }
+    for (chain, k) in decks.chains.iter().flat_map(|c| [(c, 0), (c, c.line.len() - 1)]) {
+        let p = chain.line[k];
+        if inputs.terrain.at(p).is_none() || !covered(inputs, p) {
+            notes.push(Note { at: p, stage: "roads", text: "deck ends beyond the terrain".into() });
+        }
+    }
+    let mut shapes = decks.shapes();
+    decks.part(&levels, &mut shapes);
+    let mut heights = vec![];
+    let mut out = vec![];
+    for ((chain, levels), [outline, asphalt]) in decks.chains.iter().zip(levels).zip(shapes) {
+        let first = &net.roads[chain.roads[0].0];
+        for (&(road, _), marks) in chain.roads.iter().zip(&chain.marks) {
+            heights.push((road, marks.iter().map(|&m| levels[m]).collect::<Vec<_>>()));
+        }
+        out.push(Deck {
+            structure: first.structure, layer: first.layer, line: chain.line.clone(), heights: levels, outline, asphalt,
+            roads: chain.roads.iter().map(|r| r.0).collect(),
+        });
+    }
+    for road in &mut net.roads {
+        if road.structure == Structure::Ground { road.heights = road.line.iter().map(|&p| ground.at(p)).collect(); }
+    }
+    for (road, heights) in heights { net.roads[road].heights = heights; }
+    (out, ground)
+}
+
+fn covered(inputs: &Inputs, p: P) -> bool {
+    let t = &inputs.terrain;
+    let rows = t.heights.len().checked_div(t.columns).unwrap_or(0);
+    let far = t.origin + P::new(t.columns as f64, rows as f64) * t.step;
+    p.cmpge(t.origin - t.step).all() && p.cmple(far).all()
+}
+
+/// Ground that has to go down for a deck to fit.
+struct Want {
+    at: P,
+    depth: f64,
+    /// What is missing in all.
+    short: f64,
+    flat: f64,
+    what: &'static str,
+    /// The road that gives way, or the node.
+    road: Option<usize>,
+    node: u64,
+}
+
+impl Want {
+    fn samples(&self, profile: &Profile) -> Vec<(usize, f64)> {
+        self.road.map_or_else(|| profile.node(self.node).map(|i| (i, 0.)).into_iter().collect(), |r| profile.around(r, self.at))
+    }
+}
+
+impl<'a> Decks<'a> {
+    fn new(net: &'a Network, inputs: &'a Inputs) -> Self {
+        let on = |a: &Arm| net.roads[a.road].structure;
+        let mut heads = BTreeSet::new();
+        // Which arm a deck goes on to at each end of a road.
+        let mut next: HashMap<(usize, bool), Arm> = HashMap::new();
+        for (&node, arms) in &net.arms {
+            if arms.iter().any(|a| on(a) == Structure::Ground) {
+                heads.insert(node);
+                continue;
+            }
+            for kind in [Structure::Bridge, Structure::Tunnel] {
+                let same: Vec<Arm> = arms.iter().filter(|a| on(a) == kind).copied().collect();
+                let known: Vec<_> = same.iter().map(|a| (a.away, tags::rank(&net.roads[a.road].class))).collect();
+                if let Some((i, j)) = through(&known).filter(|&(i, j)| same[i].road != same[j].road) {
+                    next.insert((same[i].road, same[i].start), same[j]);
+                    next.insert((same[j].road, same[j].start), same[i]);
+                }
+            }
+        }
+        let mut used = vec![false; net.roads.len()];
+        let mut chains = vec![];
+        for i in 0..net.roads.len() {
+            if used[i] || net.roads[i].structure == Structure::Ground { continue; }
+            // Back to one end, then all the way to the other.
+            let (mut road, mut forward) = (i, true);
+            while let Some(arm) = next.get(&(road, forward)) {
+                (road, forward) = (arm.road, !arm.start);
+                if road == i { break; }
+            }
+            let mut roads = vec![];
+            loop {
+                if used[road] { break; }
+                used[road] = true;
+                roads.push((road, forward));
+                match next.get(&(road, !forward)) {
+                    Some(arm) => (road, forward) = (arm.road, arm.start),
+                    None => break,
+                }
+            }
+            chains.push(Chain::new(net, roads));
+        }
+        // Lower bridges first, then tunnels from the top.
+        let order = |c: &Chain| {
+            let road = &net.roads[c.roads[0].0];
+            (road.structure == Structure::Tunnel, if road.structure == Structure::Tunnel { -road.layer } else { road.layer }, road.id, c.from)
+        };
+        chains.sort_by_key(order);
+        let mut it = Self { net, chains, passes: vec![], heads, next, inputs };
+        it.passes = it.passes();
+        it
+    }
+
+    /// What each deck crosses: ground roads, and decks before it, numbered on
+    /// from the roads.
+    fn passes(&self) -> Vec<Vec<Pass>> {
+        let roads = &self.net.roads;
+        let lines = roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] });
+        let index = Index::new(lines.chain(self.chains.iter().map(|c| &c.line[..])));
+        self.chains.iter().enumerate().map(|(i, chain)| {
+            let me = &roads[chain.roads[0].0];
+            let mut out = vec![];
+            for (k, w) in chain.line.windows(2).enumerate() {
+                for (line, j) in index.segments(geom::bounds(w)) {
+                    let (points, width) = match line.checked_sub(roads.len()) {
+                        None => (&roads[line].line, roads[line].width),
+                        Some(c) => {
+                            let other = &roads[self.chains[c].roads[0].0];
+                            if c >= i || other.structure != me.structure || other.layer == me.layer { continue; }
+                            (&self.chains[c].line, other.width)
+                        }
+                    };
+                    let segment = [points[j], points[j + 1]];
+                    let Some((s, _)) = cross([w[0], w[1]], segment) else { continue };
+                    let at = w[0].lerp(w[1], s);
+                    // Joined there, not crossing.
+                    let ends = [chain.line[0], chain.line[chain.line.len() - 1]];
+                    if ends.iter().any(|e| e.distance(at) < 1. && [points[0], points[points.len() - 1]].iter().any(|p| p.distance(*e) < 1.)) { continue; }
+                    let sin = (w[1] - w[0]).normalize_or_zero().perp_dot((segment[1] - segment[0]).normalize_or_zero()).abs();
+                    out.push(Pass { station: chain.stations[k] + w[0].distance(at), half: (width / 2. + 1.) / sin.max(0.3), line, at });
+                }
+            }
+            out
+        }).collect()
+    }
+
+    /// The height at each point of each chain.
+    fn levels(&self, ground: &Ground) -> Vec<Vec<f64>> {
+        let alone = self.solve(|c, ends, _| self.common(c, ends, ground, None), ground);
+        let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone)), ground);
+        let mut levels = self.solve(|c, ends, levels| self.level(c, ends, ground, levels), ground);
+        for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
+            for ((p, level), common) in chain.line.iter().zip(levels).zip(common) {
+                let t = ((self.inputs.frame.side / 2. - p.abs().max_element()) / BLEND).clamp(0., 1.);
+                *level = common + (*level - common) * t * t * (3. - 2. * t);
+            }
+        }
+        levels
+    }
+
+    /// Profiles by `level`, given a chain and the heights at its ends. A
+    /// deck's end on another deck takes that one's height.
+    fn solve(&self, level: impl Fn(usize, [f64; 2], &[Vec<f64>]) -> Vec<f64>, ground: &Ground) -> Vec<Vec<f64>> {
+        let mut levels: Vec<Vec<f64>> = vec![vec![]; self.chains.len()];
+        let mut on: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut left: Vec<usize> = (0..self.chains.len()).collect();
+        while !left.is_empty() {
+            let inner = |c: usize, node: u64| {
+                let chain = &self.chains[c];
+                chain.roads.iter().skip(1).any(|&(r, f)| node == if f { self.net.roads[r].from } else { self.net.roads[r].to })
+            };
+            let ready = |c: usize| [self.chains[c].from, self.chains[c].to].iter().all(|n| {
+                self.heads.contains(n) || on.contains_key(n) || !left.iter().any(|&o| o != c && inner(o, *n))
+            });
+            let place = left.iter().position(|&c| ready(c)).unwrap_or(0);
+            let c = left.remove(place);
+            let chain = &self.chains[c];
+            let end = |node: u64, p: P| on.get(&node).copied().filter(|_| !self.heads.contains(&node)).unwrap_or_else(|| ground.at(p));
+            let ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
+            levels[c] = level(c, ends, &levels);
+            for (&(r, _), marks) in chain.roads.iter().zip(&chain.marks) {
+                let road = &self.net.roads[r];
+                on.entry(road.from).or_insert(levels[c][marks[0]]);
+                on.entry(road.to).or_insert(levels[c][marks[marks.len() - 1]]);
+            }
+        }
+        levels
+    }
+
+    fn sign(&self, c: usize) -> f64 {
+        if self.net.roads[self.chains[c].roads[0].0].structure == Structure::Tunnel { -1. } else { 1. }
+    }
+
+    /// Where the ground has to give way. Only looks at the ends of decks and
+    /// what passes near them, so that it is the same in every unit.
+    fn wants(&self, ground: &Ground) -> Vec<Want> {
+        let mut wants = vec![];
+        for (chain, passes) in self.chains.iter().zip(&self.passes) {
+            let n = chain.stations[chain.stations.len() - 1];
+            let tunnel = self.net.roads[chain.roads[0].0].structure == Structure::Tunnel;
+            let sign = if tunnel { -1. } else { 1. };
+            let ends = [(chain.from, chain.line[0]), (chain.to, chain.line[chain.line.len() - 1])];
+            let [a, b] = ends.map(|e| ground.at(e.1) * sign);
+            let mut portals = [(0f64, 0f64); 2];
+            for pass in passes.iter().filter(|p| p.line < self.net.roads.len()) {
+                let away = [pass.station, n - pass.station];
+                let near = [0, 1].map(|i| self.heads.contains(&ends[i].0) && away[i] < RISE);
+                if near == [false; 2] { continue; }
+                let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half).max(0.)).fold(f64::INFINITY, f64::min);
+                // Ends that differ make a short deck steep anyway.
+                if n < 2. * RISE { room = room.max(a + (b - a) * pass.station / n); }
+                let short = ground.at(pass.at) * sign + if tunnel { COVER } else { CLEAR } - room;
+                if short < 0.3 { continue; }
+                // The grid can't hold a cut right beside a road that stays up.
+                let depth = short.min(((away[0].min(away[1]) - pass.half) * 0.6).max(0.));
+                if tunnel {
+                    for i in 0..2 {
+                        if near[i] { portals[i] = (portals[i].0.max(depth.min(COVER)), portals[i].1.max(short)); }
+                    }
+                } else {
+                    wants.push(Want { at: pass.at, depth: depth.min(CLEAR), short, flat: 8., what: "bridge", road: Some(pass.line), node: 0 });
+                }
+            }
+            for ((node, at), (depth, short)) in ends.into_iter().zip(portals) {
+                if short > 0. { wants.push(Want { at, depth, short, flat: 10., what: "tunnel", road: None, node }); }
+            }
+        }
+        wants
+    }
+
+    /// The way along a deck from a place on the `i`th of its roads, `left`
+    /// metres before that road's end: how far to its end and the terrain
+    /// there. Farther than `FOLLOW` nobody knows what a node connects.
+    fn end(&self, c: usize, i: usize, mut left: f64, onward: bool) -> (f64, f64) {
+        let terrain = |p: P| self.inputs.terrain.at(p).unwrap_or(0.);
+        let roads = &self.net.roads;
+        let (mut road, along) = self.chains[c].roads[i];
+        let mut forward = along == onward;
+        loop {
+            let line = &roads[road].line;
+            if left > FAR {
+                let back = left - FAR;
+                let station = if forward { geom::length(line) - back } else { back };
+                return (FAR, geom::at(line, station).map_or(0., |p| terrain(p.0)));
+            }
+            let (node, p) = if forward { (roads[road].to, line[line.len() - 1]) } else { (roads[road].from, line[0]) };
+            let arm = if left < FOLLOW {
+                self.next.get(&(road, !forward)).copied()
+            } else {
+                self.net.arms[&node].iter().find(|a| roads[a.road].id == roads[road].id && a.road != road).copied()
+            };
+            let Some(arm) = arm else { return (left, terrain(p)) };
+            (road, forward) = (arm.road, arm.start);
+            left += geom::length(&roads[road].line);
+        }
+    }
+
+    /// A profile that depends on nothing farther than the margin.
+    fn common(&self, c: usize, ends: [f64; 2], ground: &Ground, decks: Option<&[Vec<f64>]>) -> Vec<f64> {
+        let chain = &self.chains[c];
+        let sign = self.sign(c);
+        let n = chain.stations[chain.stations.len() - 1];
+        let terrain = |p: P| self.inputs.terrain.at(p).unwrap_or(0.);
+        let off = [ends[0] - terrain(chain.line[0]), ends[1] - terrain(chain.line[chain.line.len() - 1])];
+        let mut base = vec![0.; chain.line.len()];
+        for (i, marks) in chain.marks.iter().enumerate() {
+            let (first, last) = (marks[0].min(marks[marks.len() - 1]), marks[0].max(marks[marks.len() - 1]));
+            for (&s, base) in chain.stations[first..=last].iter().zip(&mut base[first..=last]) {
+                let (back, a) = self.end(c, i, s - chain.stations[first], false);
+                let (ahead, b) = self.end(c, i, chain.stations[last] - s, true);
+                let whole = (back + ahead).max(1e-6);
+                // The ground at an end isn't quite the terrain.
+                let fade = |d: f64| { let t = (d / RISE.min(n)).min(1.); 1. - t * t * (3. - 2. * t) };
+                *base = sign * ((a * ahead + b * back) / whole + off[0] * fade(s) + off[1] * fade(n - s));
+            }
+        }
+        // Humps over what is in the way.
+        let mut humps: Vec<(f64, f64, f64)> = vec![];
+        let mut need = |s: f64, half: f64, height: f64| {
+            let free = s.min(n - s);
+            let rise = (height - interpolate(&chain.stations, &base, s)).min(GRADE * free);
+            if rise > 0. { humps.push((s, half, rise)); }
+        };
+        for (&p, &s) in chain.line.iter().zip(&chain.stations) {
+            if sign < 0. { need(s, 0., COVER - ground.at(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.at(p) + 0.05); }
+        }
+        for pass in &self.passes[c] {
+            match pass.line.checked_sub(self.net.roads.len()) {
+                None => need(pass.station, pass.half + ROUND, ground.at(pass.at) * sign + if sign < 0. { COVER } else { CLEAR }),
+                Some(o) => if let Some(decks) = decks {
+                    let line = &self.chains[o];
+                    need(pass.station, pass.half + ROUND, sign * interpolate(&line.stations, &decks[o], geom::project(&line.line, pass.at).0) + CLEAR);
+                }
+            }
+        }
+        humps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let risen: Vec<f64> = chain.stations.iter().zip(&base).map(|(&s, base)| {
+            let from = humps.partition_point(|h| h.0 < s - 2. * RISE);
+            base + humps[from..].iter().take_while(|h| h.0 < s + 2. * RISE).map(|&(at, half, rise)| {
+                let free = if s < at { at } else { n - at };
+                let half = half.min(free / 2.);
+                rise * (1. - ((s - at).abs() - half).max(0.) / RISE.min(free - half).max(1e-6)).max(0.)
+            }).fold(0., f64::max)
+        }).collect();
+        rounded(&chain.stations, &chain.stations, &risen).map(|h| sign * h).collect()
+    }
+
+    /// The best profile, from end to end.
+    fn level(&self, c: usize, ends: [f64; 2], ground: &Ground, levels: &[Vec<f64>]) -> Vec<f64> {
+        let chain = &self.chains[c];
+        let n = chain.stations[chain.stations.len() - 1];
+        let tunnel = self.net.roads[chain.roads[0].0].structure == Structure::Tunnel;
+        // A tunnel is a bridge upside down.
+        let sign = if tunnel { -1. } else { 1. };
+        let [a, b] = ends.map(|h| h * sign);
+        // As high as the grade allows. Between ends that are steep already
+        // there is still some play.
+        let grade = GRADE.max((b - a).abs() / n + 0.04);
+        let limit = |s: f64| (a + grade * s).min(b + grade * (n - s));
+        let mut points = vec![(0., a), (n, b)];
+        let mut need = |s: f64, half: f64, height: f64| {
+            for s in [s - half - ROUND, s - half, s, s + half, s + half + ROUND] {
+                if s > 0. && s < n { points.push((s, height.min(limit(s)))); }
+            }
+        };
+        for (&p, &s) in chain.line.iter().zip(&chain.stations) {
+            if tunnel {
+                need(s, 0., COVER - ground.at(p));
+            } else if s.min(n - s) > 10. {
+                need(s, 0., ground.at(p) + 0.05);
+            }
+        }
+        for pass in &self.passes[c] {
+            let other = match pass.line.checked_sub(self.net.roads.len()) {
+                None => ground.at(pass.at),
+                Some(o) => {
+                    let line = &self.chains[o];
+                    if levels[o].is_empty() { continue; }
+                    interpolate(&line.stations, &levels[o], geom::project(&line.line, pass.at).0)
+                }
+            };
+            let height = other * sign + if tunnel && pass.line < self.net.roads.len() { COVER } else { CLEAR };
+            need(pass.station, pass.half, height);
+        }
+        // The string pulled tight over all of it, its kinks rounded.
+        points.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        let mut hull: Vec<(f64, f64)> = vec![];
+        for p in points {
+            while hull.len() > 1 {
+                let (u, v) = (hull[hull.len() - 2], hull[hull.len() - 1]);
+                if (v.0 - u.0) * (p.1 - u.1) - (v.1 - u.1) * (p.0 - u.0) < 0. { break; }
+                hull.pop();
+            }
+            if hull.last().is_some_and(|q| q.0 == p.0) { hull.pop(); }
+            hull.push(p);
+        }
+        let (at, height): (Vec<f64>, Vec<f64>) = hull.into_iter().unzip();
+        rounded(&chain.stations, &at, &height).map(|h| sign * h).collect()
+    }
+
+    /// Decks side by side, as those of a dual carriageway, don't overlap.
+    /// Asphalt comes before another deck's edge.
+    fn part(&self, levels: &[Vec<f64>], shapes: &mut [[Shape; 2]]) {
+        let height = |c: usize, p: P| interpolate(&self.chains[c].stations, &levels[c], geom::project(&self.chains[c].line, p).0);
+        for c in 1..shapes.len() {
+            for o in 0..c {
+                let shared = shapes[c][0].and(&shapes[o][0]);
+                let level = Shape(shared.0.into_iter().filter(|s| { let p = s.centroid(); (height(c, p) - height(o, p)).abs() < 1.5 }).collect());
+                if level.is_empty() { continue; }
+                let kept = shapes[c][1].minus(&shapes[o][1]);
+                let mine = level.and(&kept);
+                shapes[c] = [shapes[c][0].minus(&level.minus(&mine)), shapes[c][1].minus(&level.minus(&mine))];
+                shapes[o][0] = shapes[o][0].minus(&mine);
+            }
+        }
+    }
+
+    /// Outline and asphalt of each deck. Where one joins another its share
+    /// ends at the other's edge.
+    fn shapes(&self) -> Vec<[Shape; 2]> {
+        let whole: Vec<[Shape; 2]> = self.chains.iter().map(|chain| {
+            let mut all = [vec![], vec![]];
+            for &(r, _) in &chain.roads {
+                let road = &self.net.roads[r];
+                let half = road.width / 2.;
+                all[0].extend(band(&road.line, half + road.left.sidewalk + 0.5, half + road.right.sidewalk + 0.5).0);
+                all[1].extend(band(&road.line, half, half).0);
+            }
+            all.map(Shape::union)
+        }).collect();
+        let mut out = whole.clone();
+        for (c, chain) in self.chains.iter().enumerate() {
+            for (node, at) in [(chain.from, chain.line[0]), (chain.to, chain.line[chain.line.len() - 1])] {
+                if self.heads.contains(&node) { continue; }
+                for (o, other) in self.chains.iter().enumerate() {
+                    let inner = other.roads.iter().any(|&(r, _)| [self.net.roads[r].from, self.net.roads[r].to].contains(&node));
+                    if o == c || !inner || (other.from == node || other.to == node) && o > c { continue; }
+                    let near = Shape(whole[c][0].and(&whole[o][0]).0.into_iter().filter(|p| p.contains(at) || p.rings[0].iter().any(|q| q.distance(at) < 6.)).collect());
+                    out[c] = [out[c][0].minus(&near), out[c][1].minus(&near)];
+                    // The mouth has no parapet.
+                    out[o][1] = out[o][1].or(&whole[c][1].and(&near));
+                }
+            }
+        }
+        out
+    }
+}
+
+impl Chain {
+    fn new(net: &Network, roads: Vec<(usize, bool)>) -> Self {
+        let end = |&(r, forward): &(usize, bool), last: bool| if forward == last { net.roads[r].to } else { net.roads[r].from };
+        let mut line: Vec<P> = vec![];
+        let mut marks = vec![];
+        for &(r, forward) in &roads {
+            let points = &net.roads[r].line;
+            let mut mine = vec![0; points.len()];
+            for k in 0..points.len() {
+                let k = if forward { k } else { points.len() - 1 - k };
+                let p = points[k];
+                if let Some(&q) = line.last() {
+                    let n = (q.distance(p) / STEP).ceil() as usize;
+                    line.extend((1..n).map(|i| q.lerp(p, i as f64 / n as f64)));
+                }
+                if line.last().is_none_or(|q| q.distance(p) > 1e-6) { line.push(p); }
+                mine[k] = line.len() - 1;
+            }
+            marks.push(mine);
+        }
+        let mut stations = vec![0.];
+        for w in line.windows(2) { stations.push(stations[stations.len() - 1] + w[0].distance(w[1])); }
+        Self { from: end(&roads[0], false), to: end(&roads[roads.len() - 1], true), roads, line, stations, marks }
+    }
+}
+
+/// A profile with its kinks rounded, at each of `stations`. Ends stay.
+fn rounded<'a>(stations: &'a [f64], at: &'a [f64], heights: &'a [f64]) -> impl Iterator<Item = f64> + 'a {
+    let n = stations[stations.len() - 1];
+    stations.iter().map(move |&s| {
+        let reach = ROUND.min(s).min(n - s);
+        let (sum, weight) = (-4..=4).fold((0., 0.), |(sum, weight), k| {
+            let w = 5. - f64::from(i32::abs(k));
+            (sum + w * interpolate(at, heights, s + reach * f64::from(k) / 4.), weight + w)
+        });
+        sum / weight
+    })
+}
+
+/// Between known points in ascending order.
+fn interpolate(at: &[f64], values: &[f64], x: f64) -> f64 {
+    let i = at.partition_point(|&a| a <= x).clamp(1, at.len() - 1);
+    let t = ((x - at[i - 1]) / (at[i] - at[i - 1]).max(1e-9)).clamp(0., 1.);
+    values[i - 1] + (values[i] - values[i - 1]) * t
+}
