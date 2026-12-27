@@ -117,7 +117,16 @@ impl Scene {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.renderer.render(&mut encoder, self.target.as_ref().unwrap(), canvas, &view, &self.draw);
         self.queue.submit([encoder.finish()]);
-        self.dirty = false;
+        self.dirty = !self.renderer.settled();
+    }
+
+    /// Makes at once what else comes over some pictures.
+    pub fn settle(&mut self, size: [u32; 2]) {
+        let view = self.view(size);
+        loop {
+            self.renderer.approach(&view, &self.draw);
+            if self.renderer.settled() { break; }
+        }
     }
 
     pub fn drawn(&self) -> &[TileId] {

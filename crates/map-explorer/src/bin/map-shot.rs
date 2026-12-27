@@ -178,6 +178,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             let begun = Instant::now();
             scene.camera = camera(place);
             load(&mut scene, start, o.above.then_some(place.height))?;
+            scene.settle(o.size);
             let loaded = ms(begun);
             let begun = Instant::now();
             scene.draw(&canvas, o.size);

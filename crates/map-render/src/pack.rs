@@ -19,7 +19,7 @@ use std::ops::Range;
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
 /// | 2 | normal: 10 + 10 bits octahedral, material: 5 |
 /// | 3 | rgb. Facades: their number in the tile |
-/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: the street's way in 1/65536 of half a turn |
+/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Asphalt, paving and kerbs: the street's way in 1/65536 of half a turn, then centimetres to its kerb |
 pub type Vertex = [u32; 5];
 
 /// Tile units west and north of the tile that still fit, and metres below its
@@ -131,7 +131,7 @@ impl Vertices {
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
             let h = v.at[2].saturating_add(DEEP).clamp(0, (1 << 24) - 1) as u32;
             let rgb = runs.next().unwrap_or_default();
-            let lane = if matches!(material, Material::Paving | Material::Kerb) { self.lanes.at([v.at[0], v.at[1]]) } else { 0 };
+            let lane = if matches!(material, Material::Asphalt | Material::Paving | Material::Kerb | Material::PaintWhite | Material::PaintYellow | Material::PaintRed) { self.lanes.at([v.at[0], v.at[1]]) } else { 0 };
             let (look, along) = of.get(i).map_or((rgb, lane), |&f| {
                 let front = &fronts[f as usize];
                 let cm = |v: i32| v.clamp(0, 0xffff) as u32;
@@ -149,11 +149,19 @@ impl Vertices {
     }
 }
 
+/// A place on a kerb, its own way, and the name of the street's.
+#[derive(Clone, Copy)]
+struct Point {
+    at: [f32; 2],
+    way: [f32; 2],
+    name: u32,
+}
+
 /// Which way the kerbs run, so that slabs follow the street.
 struct Lanes {
     /// Of a few directions, in 1/65536 of half a turn from east to south, that
     /// of the kerbs through each cell.
-    cells: HashMap<[i32; 2], Vec<([f32; 2], u32)>>,
+    cells: HashMap<[i32; 2], Vec<Point>>,
     metres: f32,
 }
 
@@ -176,7 +184,7 @@ impl Lanes {
         // kerbs name the few directions that all others take.
         edges.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)));
         let mut ways: Vec<f32> = vec![];
-        let mut cells: HashMap<[i32; 2], Vec<([f32; 2], u32)>> = HashMap::new();
+        let mut cells: HashMap<[i32; 2], Vec<Point>> = HashMap::new();
         for (from, angle, long) in edges {
             let off = |w: &f32| (angle - w).sin().abs();
             let way = match ways.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))) {
@@ -187,7 +195,7 @@ impl Lanes {
             let (sin, cos) = angle.sin_cos();
             for k in 0..=(long / Self::STEP) as i32 {
                 let p = [from[0] + cos * k as f32 * Self::STEP, from[1] + sin * k as f32 * Self::STEP];
-                cells.entry(p.map(|v| (v / Self::CELL).floor() as i32)).or_default().push((p, name));
+                cells.entry(p.map(|v| (v / Self::CELL).floor() as i32)).or_default().push(Point { at: p, way: [cos, sin], name });
             }
         }
         Self { cells, metres }
@@ -198,7 +206,9 @@ impl Lanes {
         let [x, y] = p.map(|v| (v / Self::CELL).floor() as i32);
         // The nearest within two cells.
         (-2..=2).flat_map(|i| (-2..=2).map(move |j| [x + i, y + j])).filter_map(|c| self.cells.get(&c)).flatten()
-            .map(|(q, name)| ((q[0] - p[0]).hypot(q[1] - p[1]), *name)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |n| n.1)
+            .map(|q| ([p[0] - q.at[0], p[1] - q.at[1]], q)).min_by(|a, b| a.0[0].hypot(a.0[1]).total_cmp(&b.0[0].hypot(b.0[1])))
+            // Beside the line, not to the point.
+            .map_or(0xffff << 16, |(d, q)| q.name | (((d[0] * q.way[1] - d[1] * q.way[0]).abs() * 100.).min(65535.) as u32) << 16)
     }
 }
 
@@ -285,7 +295,8 @@ mod tests {
             mesh.indices.extend([first, first + 1, first + 2]);
         }
         let lanes = Lanes::new([&mesh].into_iter(), 0.0065);
-        assert_eq!([[2000, 700], [21_000, 20_500], [25_900, 26_300], [60_000, 0]].map(|p| lanes.at(p)), [0, 16384, 16384, 0]);
+        assert_eq!([[2000, 700], [21_000, 20_500], [25_900, 26_300], [60_000, 0]].map(|p| lanes.at(p) & 0xffff), [0, 16384, 16384, 0]);
+        assert_eq!([[2000, 700], [60_000, 0]].map(|p| lanes.at(p) >> 16), [455, 0xffff]);
     }
 
     #[test]

@@ -11,15 +11,16 @@ use std::ops::Range;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Slab {
-    /// The middle in steps of [`Slabs::step`], then the way along the wall in
-    /// 1/65536 of a turn.
+    /// The middle in steps of [`Slabs::step`], rounded down, then the way
+    /// along the wall in 1/65536 of a turn.
     pub at: [i16; 3],
     pub yaw: i16,
     /// Millimetres along, up and out.
     pub size: [u16; 3],
     /// How far the top leans back, 1/65536 of a turn.
     pub slope: i16,
-    /// The last is 1 for louvres.
+    /// The last has 1 for louvres and, from the second bit, quarters of a step
+    /// east, up and south, two bits each.
     pub rgb: [u8; 4],
 }
 
@@ -152,7 +153,7 @@ impl Fronts {
         let centre = blocks.iter().map(|b| b.centre).sum::<Vec3>() / blocks.len() as f32;
         let radius = blocks.iter().map(|b| b.centre.distance(centre) + b.radius).fold(0., f32::max);
         // Steps that let 16 bits reach across the tile.
-        let mut out = Self { centre, radius, texels, crown: Slabs::new(centre, (radius / 30_000.).max(STEP)), blocks, walls: walls.into_iter().map(|w| w.1).collect(), pieces };
+        let mut out = Self { centre, radius, texels, crown: Slabs::new(centre, radius.max(100.) / 32_000.), blocks, walls: walls.into_iter().map(|w| w.1).collect(), pieces };
         let mut crown = std::mem::take(&mut out.crown);
         for w in &out.walls { crown.crown(&out.wall(w)); }
         out.crown = crown;
@@ -164,10 +165,30 @@ impl Fronts {
     }
 
     /// What stands before the walls of a block, the bars of railings apart.
-    pub fn decorate(&self, block: &Block) -> (Slabs, Slabs) {
-        let mut out = (Slabs::new(block.centre, STEP), Slabs::new(block.centre, STEP));
-        for w in &self.walls[block.walls.clone()] { out.0.front(&self.wall(w), &mut out.1); }
-        out
+    /// About the same place and in the steps of [`Self::crown`].
+    pub fn decorate(&self, block: &Block) -> [Vec<Slab>; 2] {
+        let [mut out, mut bars] = [(); 2].map(|()| Slabs::new(self.crown.origin, self.crown.step));
+        for w in &self.walls[block.walls.clone()] { out.front(&self.wall(w), &mut bars); }
+        [out.all, bars.all]
+    }
+
+    /// Raises `horizon`, the tangents of how high walls stand in directions
+    /// from east over south, to what is seen from `eye`.
+    pub fn hide(&self, eye: Vec3, ways: &[Vec2], horizon: &mut [f32]) {
+        for b in self.blocks.iter().filter(|b| b.centre.distance(eye) - b.radius < 60.) {
+            for w in &self.walls[b.walls.clone()] {
+                for p in &self.pieces[w.first as usize..(w.first + w.count) as usize] {
+                    let from = Vec2::new(p.at.x - eye.x, p.at.z - eye.z);
+                    let up = p.at.y + w.eaves - eye.y;
+                    for (d, h) in ways.iter().zip(&mut *horizon) {
+                        let turn = d.perp_dot(p.right);
+                        if turn.abs() < 1e-4 { continue; }
+                        let (away, along) = (from.perp_dot(p.right) / turn, from.perp_dot(*d) / turn);
+                        if away > 0.3 && (0. ..p.length).contains(&along) { *h = h.max(up / away); }
+                    }
+                }
+            }
+        }
     }
 
     /// What it takes on the GPU while the viewer is far.
@@ -195,9 +216,6 @@ impl Fronts {
     }
 }
 
-/// Metres to a step of boxes near by.
-const STEP: f32 = 1. / 400.;
-
 impl Slabs {
     fn new(origin: Vec3, step: f32) -> Self {
         Self { origin, step, all: vec![] }
@@ -208,11 +226,12 @@ impl Slabs {
         let p = w.pieces.iter().find(|p| u < p.from + p.length).unwrap_or(&w.pieces[w.pieces.len() - 1]);
         let flat = p.right * (u - p.from) + p.out() * out;
         let at = (p.at + Vec3::new(flat.x, y, flat.y) - self.origin) / self.step;
+        let fine = (at.map(f32::fract).map(|v| v.rem_euclid(1.)) * 4.).map(f32::floor);
         let turn = |a: f32| (a / std::f32::consts::TAU * 65536.).round() as i32 as i16;
         self.all.push(Slab {
-            at: at.to_array().map(|v| v.round() as i16), yaw: turn(p.right.y.atan2(p.right.x)),
+            at: at.map(f32::floor).to_array().map(|v| v as i16), yaw: turn(p.right.y.atan2(p.right.x)),
             size: size.map(|v| (v * 1000.).round() as u16), slope: turn(slope),
-            rgb: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, u8::from(louvre)],
+            rgb: [(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, u8::from(louvre) | (fine.x as u8) << 1 | (fine.y as u8) << 3 | (fine.z as u8) << 5],
         });
     }
 
@@ -384,13 +403,19 @@ mod tests {
         let mut rest = &bytes[..];
         let read = Fronts::read(&mut rest).unwrap();
         assert!(rest.is_empty());
-        let own = Fronts { blocks: vec![], ..read.clone() };
-        let (mut near, mut bars) = (Slabs::new(site.relative([32_925, 32_000, 0]), STEP), Slabs::new(site.relative([32_925, 32_000, 0]), STEP));
-        near.front(&own.wall(&own.walls[0]), &mut bars);
+        let (mut near, mut bars) = (Slabs::new(read.crown.origin, read.crown.step), Slabs::new(read.crown.origin, read.crown.step));
+        near.front(&read.wall(&read.walls[0]), &mut bars);
         assert!(near.all.len() > 60, "{}", near.all.len());
-        assert_eq!(read.blocks.iter().map(|b| read.decorate(b).0.all.len()).sum::<usize>(), 2 * near.all.len());
-        let south = |s: &Slab| f32::from(s.at[2]) * STEP;
-        assert!(near.all.iter().chain(&bars.all).all(|s| (0. ..1.3).contains(&south(s))));
-        assert!(near.all.iter().all(|s| (f32::from(s.at[0]) * STEP).abs() < 6.5));
+        assert_eq!(read.blocks.iter().map(|b| read.decorate(b)[0].len()).sum::<usize>(), 2 * near.all.len());
+        // One of the two faces south, from its line on.
+        let line = site.relative([32_925, 32_000, 0]) - near.origin;
+        let place = |s: &Slab| Vec3::from_array(std::array::from_fn(|k| (f32::from(s.at[k]) + f32::from(s.rgb[3] >> (1 + 2 * k) & 3) / 4.) * near.step)) - line;
+        let faces = |south: bool| near.all.iter().chain(&bars.all).filter(|s| (s.yaw.unsigned_abs() < 99) == south).count();
+        assert!(faces(true) > 60);
+        assert!(near.all.iter().chain(&bars.all).filter(|s| s.yaw.unsigned_abs() < 99).all(|s| (-0.01..1.3).contains(&place(s).z) && place(s).x.abs() < 6.5));
+        // It hides the sky from the south, not from the north-west.
+        let mut horizon = [0.; 2];
+        read.hide(site.relative([32_925, 32_000, 1600]) + Vec3::Z * 10., &[Vec2::NEG_Y, Vec2::Y], &mut horizon);
+        assert!((horizon[0] - 1.34).abs() < 0.02 && horizon[1] == 0., "{horizon:?}");
     }
 }

@@ -62,9 +62,11 @@ fn facade(in: FacadeOut) -> Look {
     let px = max(fwidth(in.at) * 0.7, vec2f(0.002));
     let gx = dpdx(in.at);
     let gy = dpdy(in.at);
-    let along = vec3f(in.normal.z, 0.0, -in.normal.x);
     let ray = normalize(in.rel);
-    let dir = vec3f(dot(ray, along), ray.y, min(dot(ray, in.normal), -0.04));
+    // Toward the viewer, also from within an open building.
+    let outward = select(in.normal, -in.normal, dot(in.normal, ray) > 0.0);
+    let along = vec3f(in.normal.z, 0.0, -in.normal.x);
+    let dir = vec3f(dot(ray, along), ray.y, min(dot(ray, outward), -0.04));
     let front = in.bays.w;
     let h = in.at.y;
     let seed = in.wall.w * 97.0;
@@ -141,7 +143,7 @@ fn facade(in: FacadeOut) -> Look {
     }
     c *= 1.0 - 0.16 * (1.0 - smoothstep(0.0, 1.1, h));
     c *= 0.7 + 0.3 * smoothstep(0.0, 1.5, in.floors.w - h);
-    var out = Look(c, in.normal, vec3f(0.0), 0.0);
+    var out = Look(c, outward, vec3f(0.0), 0.0);
     if (!real) { return out; }
 
     var hole = boxed(q, vec2f(-half, 0.0), vec2f(half, size.y), px);
@@ -171,7 +173,7 @@ fn facade(in: FacadeOut) -> Look {
     let deep = select(select(0.24, 0.32, front == MODERN), 0.06, glazed) + select(0.0, 0.3, arched && ground);
     let g = q + dir.xy * (deep / -dir.z);
     var inside: vec3f;
-    var facing = in.normal;
+    var facing = outward;
     if (g.y < 0.0) {
         inside = stone;
         facing = vec3f(0.0, 1.0, 0.0);
@@ -213,7 +215,7 @@ fn facade(in: FacadeOut) -> Look {
         inside = mix(inside, paint, sash);
         clear *= 1.0 - sash;
         // The edge of the opening shades the glass on the sunny side.
-        let sun = dot(frame.sun.xyz, in.normal);
+        let sun = dot(frame.sun.xyz, outward);
         if (sun > 0.02) {
             let s = g + vec2f(dot(frame.sun.xyz, along), frame.sun.y) * (deep / sun);
             inside *= mix(0.5, 1.0, boxed(s, vec2f(-half, 0.0), vec2f(half, size.y), vec2f(0.015)));
@@ -221,7 +223,7 @@ fn facade(in: FacadeOut) -> Look {
             inside *= 0.8;
         }
         // Panes never sit quite flat, so neighbours reflect different clouds.
-        let tilt = normalize(in.normal + along * (luck - 0.5) * 0.05 + vec3f(0.0, (luck2 - 0.5) * 0.035, 0.0));
+        let tilt = normalize(outward + along * (luck - 0.5) * 0.05 + vec3f(0.0, (luck2 - 0.5) * 0.035, 0.0));
         let r = reflect(ray, tilt);
         // Below the horizon it mirrors the houses across the street.
         let clouds = sky(r, 2.0);
@@ -229,7 +231,7 @@ fn facade(in: FacadeOut) -> Look {
         out.shine = clear * hole * (select(0.17, 0.34, glazed) + 0.83 * pow(1.0 - clamp(dot(-ray, tilt), 0.0, 1.0), 4.0));
         inside *= 1.0 - out.shine;
     }
-    out.normal = normalize(mix(in.normal, facing, hole));
+    out.normal = normalize(mix(outward, facing, hole));
     out.albedo = mix(c, inside, hole);
     return out;
 }

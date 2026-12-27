@@ -21,8 +21,10 @@ struct TileOut {
     @location(3) rgb: vec3f,
     // Material, and 1 for a colour of its own.
     @location(4) @interpolate(flat) kind: vec2u,
-    // The way of the street, for paving and kerbs.
+    // The way of the street, for asphalt, paving and kerbs.
     @location(5) @interpolate(flat) lane: vec2f,
+    // Metres to the kerb.
+    @location(6) aside: f32,
 }
 
 const GRASS = 2u;
@@ -86,6 +88,7 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     out.rgb = unpack_rgb(a.w);
     let way = f32(b & 0xffffu) / 65536.0 * PI;
     out.lane = vec2f(cos(way), sin(way));
+    out.aside = f32(b >> 16u) * 0.01;
     out.kind = vec2u(material, select(0u, 1u, (a.w & 0xffffffu) != 0u && material != FACADE));
     return out;
 }
@@ -139,14 +142,36 @@ fn stones(p: vec2f, size: f32) -> f32 {
     return mix(grain(p, size), other, w);
 }
 
-fn asphalt(p: vec2f, foot: f32) -> vec3f {
+fn asphalt(in: TileOut, foot: f32) -> vec3f {
+    let p = in.site.xz;
     relief = stones(p, 3.5);
-    let wear = 0.26 * patches(p, 7.3, foot) + 0.16 * patches(p.yx, 1.9, foot) + 0.2 * patches(p, 23.0, foot);
-    // Hairlines wander where the surface is old.
+    var tone = 1.0 + 0.30 * patches(p, 7.3, foot) + 0.16 * patches(p.yx, 1.9, foot) + 0.34 * patches(p, 31.0, foot) + 0.14 * patches(p, 0.45, foot);
+    let q = vec2f(dot(p, in.lane), dot(p, vec2f(-in.lane.y, in.lane.x)));
+    // Wheels polish two tracks in each lane, and oil drips between them.
+    let lane = abs(fract(in.aside / 3.3) - 0.5) * 3.3;
+    let worn = (0.4 + noise(vec2f(q.x / 23.0, q.y / 9.0), foot / 9.0)) * smoothstep(0.6, 1.2, in.aside) * (1.0 - smoothstep(8.0, 12.0, in.aside));
+    let track = worn * (1.0 - smoothstep(0.10, 0.42, abs(lane - 0.75)));
+    tone *= 1.0 - 0.10 * track - 0.08 * worn * (1.0 - smoothstep(0.05, 0.35, lane));
+    // Where pipes were laid the surface is younger, with a seam around.
+    let cell = floor(q / vec2f(19.0, 5.3));
+    let luck = hash(cell);
+    var sealed = 0.0;
+    if (luck > 0.80) {
+        let half = vec2f(1.0 + 4.5 * hash(cell + 9.0), 0.45 + 0.9 * hash(cell + 5.0));
+        let d = abs(q - (cell + 0.5) * vec2f(19.0, 5.3)) - half;
+        let edge = max(d.x, d.y);
+        let soft = foot * 0.7 + 0.004;
+        tone *= mix(1.0, select(0.80, 1.13, luck > 0.92), 1.0 - smoothstep(-soft, soft, edge));
+        sealed = (1.0 - smoothstep(0.012, 0.022 + soft, abs(edge))) * min(1.0, 0.03 / foot);
+    }
+    // Hairlines wander where it is old.
     let wander = noise(p / 3.7, foot / 3.7) - 0.5 + 0.10 * (noise(p.yx / 0.7, foot / 0.7) - 0.5) + 0.03 * (noise(p / 0.17, foot / 0.17) - 0.5);
     let old = smoothstep(0.62, 0.72, noise(p / 9.0 + 7.7, foot / 9.0)) * smoothstep(0.35, 0.6, noise(p / 1.9 + 3.1, foot / 1.9));
     let crack = old * (1.0 - smoothstep(0.0006, 0.0028 + foot * 0.12, abs(wander))) * min(1.0, 0.012 / foot);
-    return vec3f(0.106, 0.107, 0.110) * (0.56 + 7.0 * relief) * (1.0 + wear) * (1.0 - 0.62 * crack);
+    // Dust and damp gather in the gutter, in the corner of the kerb.
+    let gutter = (1.0 - smoothstep(0.0, 0.45, in.aside)) * (0.6 + 0.8 * noise(p / 1.3, foot / 1.3));
+    tone *= (1.0 - 0.6 * max(crack, 0.45 * sealed)) * (1.0 - 0.28 * gutter) * (1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.07, in.aside)));
+    return vec3f(0.106, 0.107, 0.110) * (0.80 + (4.9 - 1.6 * track) * relief) * tone;
 }
 
 // Joints between slabs, and a tone for each.
@@ -219,14 +244,17 @@ fn distant(in: TileOut, p: vec2f, foot: f32) -> vec3f {
     let green = smoothstep(0.02, 0.35, (c.g - max(c.r, c.b)) / max(c.g, 0.01));
     let wood = clamp(green * (1.0 - smoothstep(0.10, 0.24, luma(c))) + 0.7 * smoothstep(0.10, 0.35, 1.0 - in.normal.y) * green, 0.0, 1.0);
     let q = vec2f(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y);
-    let crowns = patches(p, 7.0, foot) + 0.8 * patches(q, 13.0, foot) + 0.7 * patches(q, 31.0, foot) + 0.5 * patches(p, 83.0, foot);
-    return c * mix(vec3f(1.0 + 0.35 * meadow(p, foot)), mix(vec3f(0.80, 0.92, 0.82), vec3f(1.06, 1.05, 0.92), 0.5 + 0.5 * crowns) * (1.0 + 0.85 * crowns), wood);
+    let crowns = patches(p, 7.0, foot) + 0.9 * patches(q, 13.0, foot) + 0.9 * patches(q, 31.0, foot) + 0.7 * patches(p, 83.0, foot) + 0.5 * patches(q, 240.0, foot);
+    // From the side a wood is darker than the photo from above, and the
+    // conifers in it darker still.
+    let wooded = mix(vec3f(0.62, 0.76, 0.66), vec3f(1.02, 1.03, 0.82), clamp(0.5 + 0.8 * crowns, 0.0, 1.0)) * (1.0 + 1.1 * crowns);
+    return c * mix(vec3f(1.0 + 0.35 * meadow(p, foot)), wooded, wood);
 }
 
 fn ground_albedo(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
     switch in.kind.x {
-        case ASPHALT: { return asphalt(p, foot) * select(vec3f(1.0), in.rgb / 0.12, in.kind.y != 0u); }
+        case ASPHALT: { return asphalt(in, foot) * select(vec3f(1.0), in.rgb / 0.12, in.kind.y != 0u); }
         case PAVING: { return paving(p, in.lane, foot) * select(vec3f(1.0), in.rgb / 0.33, in.kind.y != 0u); }
         case KERB: {
             // Blocks of a metre, each a little different.
@@ -270,7 +298,7 @@ fn painted(in: TileOut, foot: f32) -> vec3f {
     if (in.kind.x == PAINT_YELLOW) { c = vec3f(0.68, 0.42, 0.075); }
     if (in.kind.x == PAINT_RED) { c = vec3f(0.36, 0.085, 0.060); }
     // Traffic wears it down to the stones of the asphalt below.
-    let under = asphalt(p, foot);
+    let under = asphalt(in, foot);
     let detail = grain(p, 2.4);
     let worn = smoothstep(0.025, 0.17, relief) * smoothstep(0.025, 0.14, detail);
     let bare = smoothstep(0.10, 0.36, patches(p, 0.9, foot) * 0.8 + patches(p, 0.07, foot) * 0.6);

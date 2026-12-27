@@ -27,12 +27,13 @@ fn vs_trim(@location(0) corner: vec4f, @location(1) normal: vec4f, @location(2) 
     let tall = vec3f(0.0, cos(slope), 0.0) - out_ * sin(slope);
     let face = out_ * cos(slope) + vec3f(0.0, sin(slope), 0.0);
     let p = corner.xyz * 0.5 * vec3f(size.xyz) * 0.001;
-    let local = vec3f(at.xyz) * block.step.x + right * p.x + tall * p.y + face * p.z;
+    let fine = vec3f(vec3u(rgb.a >> 1u, rgb.a >> 3u, rgb.a >> 5u) & vec3u(3u)) * 0.25;
+    let local = (vec3f(at.xyz) + fine) * block.step.x + right * p.x + tall * p.y + face * p.z;
     var out: TrimOut;
     out.rel = (block.place * vec4f(local, 1.0)).xyz;
     out.normal = (block.place * vec4f(right * normal.x + tall * normal.y + face * normal.z, 0.0)).xyz;
     out.rgb = linear(vec3f(rgb.rgb) / 255.0);
-    out.slats = vec2f(p.y, f32(rgb.a));
+    out.slats = vec2f(p.y, f32(rgb.a & 1u));
     out.clip = frame.clip * vec4f(out.rel, 1.0);
     return out;
 }

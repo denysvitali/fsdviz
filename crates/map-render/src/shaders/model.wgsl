@@ -60,7 +60,7 @@ fn vs_model(in: ModelIn) -> ModelOut {
     }
     if (leaves) {
         // Some trees are darker, some yellower.
-        out.rgb *= mix(vec3f(0.90, 0.97, 1.04), vec3f(1.16, 1.05, 0.84), fract(seed * 7.31)) * (0.84 + 0.36 * fract(seed * 31.7));
+        out.rgb *= mix(vec3f(0.80, 0.95, 1.06), vec3f(1.15, 1.05, 0.84), fract(seed * 7.31)) * (0.80 + 0.45 * fract(seed * 31.7));
         // One direction for the whole crown: parallel cards don't cut each
         // other in straight lines.
         let shaded = frame.facing.w > 0.5;
@@ -84,7 +84,7 @@ fn vs_model(in: ModelIn) -> ModelOut {
         let across = vec2f(along.y, -along.x);
         let size = in.share.w * width;
         // Smaller ones let spots of sun through.
-        let r = (across * corner.x + along * corner.y * long) * size * select(1.0, 0.72, shaded);
+        let r = (across * corner.x + along * corner.y * long) * size * select(1.0, 0.76, shaded);
         out.rel += right * r.x + up * r.y;
         // Asked well in front of the crown: its own leaves would cover it
         // with noise.
@@ -127,8 +127,7 @@ fn limb(p: vec2f, a: vec2f, b: vec2f, r: f32) -> f32 {
     return length(p - a - d * clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0)) - r;
 }
 
-@fragment
-fn fs_model(in: ModelOut) -> @location(0) vec4f {
+fn solid(in: ModelOut) -> vec3f {
     let part = u32(in.part.x + 0.5);
     var n = normalize(in.normal);
     var albedo = in.rgb;
@@ -142,7 +141,7 @@ fn fs_model(in: ModelOut) -> @location(0) vec4f {
             albedo *= textureSampleGrad(bark_map, tiled, in.uv, dpdx(in.uv), dpdy(in.uv)).r / 0.22;
         }
         case METAL: { gloss = 0.16; }
-        case LENS: { return finished(albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))), in.rel); }
+        case LENS: { return albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))); }
         case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); gloss = 0.05; }
         case WOOD: { albedo *= 0.88 + 0.5 * (noise(vec2f((site.x + site.z) * 3.0, site.y * 40.0), foot * 20.0) - 0.5); }
         default: {}
@@ -154,26 +153,32 @@ fn fs_model(in: ModelOut) -> @location(0) vec4f {
         let seen = sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 4.0);
         c += mix(seen, vec3f(luma(seen)), 0.6) * gloss;
     }
-    return finished(c, in.rel);
+    return c;
+}
+
+@fragment
+fn fs_model(in: ModelOut) -> @location(0) vec4f {
+    return finished(solid(in), in.rel);
 }
 
 fn holed(in: ModelOut) -> vec4f {
+    if (in.part.x < 7.5) { return vec4f(solid(in), 1.0); }
     if (in.part.x < 15.5) {
         let texel = in.cell * vec2f(1024.0, 512.0);
         let mip = 0.5 * log2(max(max(dot(dpdx(texel), dpdx(texel)), dot(dpdy(texel), dpdy(texel))), 1.0));
         let leaf = textureSampleLevel(leaf_map, tiled, in.cell, max(mip - 0.4, 0.0));
         // The picture averages 22 % grey, so that the tree's colour tints it.
-        let albedo = mix(leaf.rgb, vec3f(0.22), 0.25) / 0.22 * in.rgb;
+        let albedo = mix(leaf.rgb, vec3f(0.22), 0.12) / 0.22 * in.rgb;
         let n = normalize(in.normal);
         let facing = dot(n, frame.sun.xyz);
         // Thin leaves glow when the sun stands behind them.
         let behind = max(dot(normalize(in.rel), frame.sun.xyz), 0.0);
         var light = clamp(facing * 0.62 + 0.38, 0.0, 1.0);
-        light = min(light + (1.0 - light) * behind * behind * behind * 0.55, 1.0);
+        let through = (1.0 - light) * (0.12 + 0.75 * behind * behind * behind);
         // Light seeps through the leaves above.
-        if (light > 0.0) { light *= mix(0.42, 1.0, sunlit(in.spot, frame.sun.xyz)); }
+        let sun = mix(0.40, 1.0, sunlit(in.spot, frame.sun.xyz));
         // Averaging thins out small leaves in the distance.
-        return vec4f(albedo * in.open * (SUN * light + ambient(n)), leaf.a * (1.0 + mip * 0.28));
+        return vec4f(albedo * in.open * (SUN * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) + 0.12), leaf.a * (1.0 + mip * 0.28));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);
@@ -188,7 +193,7 @@ fn fs_cover(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
     if (c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
     var a = c.a;
-    if (in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
+    if (in.part.x > 7.5 && in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
     return vec4f(finished(c.rgb, in.rel).rgb, a);
 }
 
@@ -201,5 +206,6 @@ fn fs_cut(in: ModelOut) -> @location(0) vec4f {
 
 @fragment
 fn fs_model_shadow(in: ModelOut) {
-    if (in.part.x > 15.5 || textureSampleLevel(leaf_map, tiled, in.cell, 2.0).a < 0.42) { discard; }
+    if (in.part.x < 7.5) { return; }
+    if (in.part.x > 15.5 || textureSampleLevel(leaf_map, tiled, in.cell, 1.0).a < 0.42) { discard; }
 }

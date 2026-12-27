@@ -36,5 +36,5 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4f {
     let ground = land(d);
     if (ground.w > 0.0) { return finished(ground.rgb, d * ground.w); }
     // The photo is already exposed. Haze takes over toward the horizon.
-    return written(mix(tone(haze_colour(d)), sky(d, 0.0), smoothstep(-0.01, 0.14, d.y)));
+    return written(mix(tone(haze_colour(d)), sky(d, 0.0), smoothstep(-0.01, 0.14, d.y)) * mix(1.0, frame.canopy.z, 0.5));
 }

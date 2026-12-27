@@ -23,7 +23,7 @@ struct Frame {
     // To the map of what hides the sky, drawn from straight above. Depth is 0
     // at the top.
     cover: mat4x4f,
-    // Its depth in metres, 0 without one, and its radius.
+    // Its depth in metres, 0 without one, its radius, and the exposure.
     canopy: vec4f,
 }
 
@@ -43,8 +43,10 @@ struct Frame {
 const PI: f32 = 3.14159265;
 // A white surface facing the sun, the sky and the ground in turn.
 const SUN: vec3f = vec3f(1.18, 1.01, 0.79);
-const SKY_FILL: vec3f = vec3f(0.54, 0.56, 0.60);
+const SKY_FILL: vec3f = vec3f(0.60, 0.62, 0.66);
 const GROUND_FILL: vec3f = vec3f(0.36, 0.29, 0.21);
+// What walls and ground nearby send into the shade.
+const BOUNCE: vec3f = vec3f(0.42, 0.40, 0.37);
 const HAZE: vec3f = vec3f(0.42, 0.53, 0.64);
 const EARTH: f32 = 6371000.0;
 
@@ -131,14 +133,18 @@ fn inside(q: vec3f, c: u32) -> bool {
     return x > 0.004 && x < 0.996 && q.y > 0.004 && q.y < 0.996 && q.z < 1.0;
 }
 
-fn penumbra(q: vec3f) -> f32 {
+fn penumbra(q: vec3f, wide: f32) -> f32 {
     let s = frame.texel.z;
-    let e = vec2f(s, 2.0 * s) * 1.1;
-    return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(-0.4, -1.0), q.z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(1.0, -0.4), q.z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(0.4, 1.0), q.z)
-        + textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(-1.0, 0.4), q.z));
+    let e = vec2f(s, 2.0 * s) * wide;
+    var light = 0.0;
+    for (var i = 0u; i < 8u; i++) { light += textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * DISC[i], q.z); }
+    return light / 8.0;
 }
+
+const DISC = array<vec2f, 8>(
+    vec2f(0.10, -0.95), vec2f(0.88, -0.42), vec2f(-0.75, -0.52), vec2f(0.28, -0.24),
+    vec2f(-0.34, 0.16), vec2f(0.72, 0.55), vec2f(-0.92, 0.42), vec2f(-0.02, 0.92),
+);
 
 // How much sun arrives, 0..1.
 fn sunlit(rel: vec3f, n: vec3f) -> f32 {
@@ -146,11 +152,11 @@ fn sunlit(rel: vec3f, n: vec3f) -> f32 {
     var light = 1.0;
     let near = shadow_at(0u, rel, n).xyz;
     if (inside(near, 0u)) {
-        light = penumbra(near);
+        light = penumbra(near, 2.4);
     } else {
         let far = shadow_at(1u, rel, n).xyz;
         if (!inside(far, 1u)) { return 1.0; }
-        light = mix(penumbra(far), 1.0, smoothstep(frame.texel.w, frame.texel.w * 1.12, length(rel)));
+        light = mix(penumbra(far, 1.3), 1.0, smoothstep(frame.texel.w, frame.texel.w * 1.12, length(rel)));
     }
     return mix(1.0, light, frame.sun.w);
 }
@@ -164,28 +170,39 @@ const SPIRAL = array<vec2f, 8>(
     vec2f(1.5, 1.7), vec2f(-2.6, 0.9), vec2f(-1.2, -3.1), vec2f(3.7, 0.6),
 );
 
-// The share of the sky seen from here past walls and crowns, 1 for all.
-fn openness(rel: vec3f, n: vec3f) -> f32 {
+// The light of the sky, less what walls and crowns hide of it, and what they
+// send back instead.
+fn skylight(rel: vec3f, n: vec3f, open: f32) -> vec3f {
+    let o = openness(rel, n);
+    return (ambient(n) * o.x + BOUNCE * (1.0 - o.x)) * o.y * open;
+}
+
+// The share of the sky seen from here past walls and crowns, 1 for all, and
+// how much a corner close by darkens.
+fn openness(rel: vec3f, n: vec3f) -> vec2f {
     let depth = frame.canopy.x;
-    if (depth <= 0.0) { return 1.0; }
+    if (depth <= 0.0) { return vec2f(1.0); }
     let at = (frame.cover * vec4f(rel + n * 0.3, 1.0)).xyz;
     let rim = max(abs(at.x - 0.5), abs(at.y - 0.5)) * 2.0;
-    if (rim > 0.96) { return 1.0; }
+    if (rim > 0.96) { return vec2f(1.0); }
     var seen = 0.0;
+    var near = 0.0;
     for (var i = 0u; i < 8u; i++) {
         let step = SPIRAL[i];
         // What is farther away must be higher to hide as much.
         let off = (step + n.xz * length(step)) * vec2f(0.5, 0.5) / frame.canopy.y;
-        seen += textureSampleCompareLevel(cover_map, shadow_sampler, at.xy + off, at.z - (0.35 + 0.7 * length(step)) / depth);
+        let free = textureSampleCompareLevel(cover_map, shadow_sampler, at.xy + off, at.z - (0.35 + 0.7 * length(step)) / depth);
+        seen += free;
+        if (i < 4u) { near += free; }
     }
-    return mix(0.36 + 0.64 * seen / 8.0, 1.0, smoothstep(0.8, 0.96, rim));
+    return mix(vec2f(seen / 8.0, 0.72 + 0.28 * near / 4.0), vec2f(1.0), smoothstep(0.8, 0.96, rim));
 }
 
 fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
     let facing = dot(n, frame.sun.xyz);
     var sun = 0.0;
     if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (SUN * sun + ambient(n) * open * openness(rel, n));
+    return albedo * (SUN * sun + skylight(rel, n, open));
 }
 
 // ------------------------------------------------------------------ output
@@ -207,7 +224,7 @@ fn written(c: vec3f) -> vec4f {
 }
 
 fn encoded(c: vec3f) -> vec4f {
-    return written(tone(c));
+    return written(tone(c * frame.canopy.z));
 }
 
 fn finished(c: vec3f, rel: vec3f) -> vec4f {

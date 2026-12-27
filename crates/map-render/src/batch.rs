@@ -1,6 +1,6 @@
 //! Copies of models: which level of detail each needs, in one list per form of
 //! a model and level for the whole view.
-use crate::models::{form, usual, COUNT, LODS, MODELS, PIXELS};
+use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS};
 use crate::view::{Frustum, Pose};
 use crate::wire::{put, take};
 use glam::{DVec3, Vec3};
@@ -66,7 +66,7 @@ impl Copies {
         let mut out = Self { pose: site.pose, centre: Vec3::ZERO, radius: 0., chunks: vec![], all: vec![] };
         for (model, copies) in groups {
             let Some(index) = MODELS.iter().position(|m| m == model) else { continue };
-            let plant = matches!(model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub);
+            let plant = grows(*model);
             // Along a Z-order curve neighbours stay together.
             let mut order: Vec<&Copy> = copies.iter().collect();
             order.sort_by_cached_key(|c| interleave(c.at[0]) | interleave(c.at[1]) << 1);

@@ -6,7 +6,7 @@ use crate::shadow::{Cascade, CASCADES, COVER};
 use crate::texture::{Pictures, Textures};
 use crate::trim::{Fronts, Slab, Slabs, ROW};
 use crate::view::{Frustum, Pose, View};
-use glam::{DVec3, Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec2, Vec3};
 use map_format::geo::{self, TileId};
 use map_format::mesh::{self, Triangles};
 use map_format::proto::{Material, Run};
@@ -91,8 +91,10 @@ struct GpuFronts {
     pose: Pose,
     designs: BindGroup,
     crown: Option<Trim>,
-    /// By block, of those the viewer is near.
-    near: Vec<Option<Trim>>,
+    /// By block, of those the viewer is near: how close, and its boxes.
+    near: Vec<Option<(bool, [Vec<Slab>; 2])>>,
+    /// All of them.
+    close: Option<Trim>,
 }
 
 struct GpuTile {
@@ -144,9 +146,9 @@ struct TrimUniform {
     step: [f32; 4],
 }
 
-/// Boxes to draw: which tile's, which of its blocks' or its roofs', where
-/// their uniform is, and whether with bars.
-type Shown = (TileId, Option<usize>, u32, bool);
+/// Boxes to draw: which tile's, whether with those close to the viewer besides
+/// its roofs', and where their uniform is.
+type Shown = (TileId, bool, u32);
 
 struct Pass {
     uniform: Buffer,
@@ -164,6 +166,8 @@ const SKYWARD: u32 = 512;
 const CROWNS: f32 = 320.;
 const TRIMS: f32 = 75.;
 const BARS: f32 = 45.;
+/// Blocks of walls decorated in one frame.
+const AT_ONCE: usize = 4;
 /// Bytes uploaded at once.
 const PART: usize = 256 << 10;
 /// Metres the viewer may go before the ground's textures get a new origin.
@@ -195,6 +199,10 @@ pub struct MapRenderer {
     stale: bool,
     anchor: Option<Pose>,
     stats: Stats,
+    /// Nothing more to make for this view.
+    settled: bool,
+    /// How much brighter the picture is than in the open, and where.
+    exposure: (f32, Option<DVec3>),
     #[cfg(feature = "inspector")]
     pub debug: Debug,
     #[cfg(feature = "inspector")]
@@ -272,11 +280,11 @@ fn cube() -> (Vec<[[i8; 4]; 2]>, Vec<u16>) {
 }
 
 impl Trim {
-    fn new(device: &Device, queue: &Queue, slabs: &Slabs, bars: &[Slab]) -> Option<Self> {
-        let (solid, all) = (slabs.all.len(), slabs.all.len() + bars.len());
-        let bytes: Vec<u8> = [&slabs.all[..], bars].into_iter().flat_map(|s| bytemuck::cast_slice(s).iter().copied()).collect();
-        (all > 0).then(|| Self {
-            buffer: filled(device, queue, "trims", &bytes, BufferUsages::VERTEX), origin: slabs.origin, step: slabs.step, solid: solid as u32, all: all as u32,
+    /// About the place and in the steps of `like`.
+    fn new(device: &Device, queue: &Queue, like: &Slabs, solid: &[Slab], bars: &[Slab]) -> Option<Self> {
+        let bytes: Vec<u8> = [solid, bars].into_iter().flat_map(|s| bytemuck::cast_slice(s).iter().copied()).collect();
+        (!bytes.is_empty()).then(|| Self {
+            buffer: filled(device, queue, "trims", &bytes, BufferUsages::VERTEX), origin: like.origin, step: like.step, solid: solid.len() as u32, all: (solid.len() + bars.len()) as u32,
         })
     }
 
@@ -296,20 +304,33 @@ impl GpuFronts {
         let designs = device.create_bind_group(&BindGroupDescriptor {
             label: Some("designs"), layout, entries: &[BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&texture.create_view(&Default::default())) }],
         });
-        Self { pose, designs, crown: Trim::new(device, queue, &walls.crown, &[]), near: walls.blocks.iter().map(|_| None).collect(), walls: walls.clone() }
+        Self { pose, designs, crown: Trim::new(device, queue, &walls.crown, &walls.crown.all, &[]), near: vec![None; walls.blocks.len()], close: None, walls: walls.clone() }
     }
 
-    /// Makes what the viewer comes near to, and drops what lies well behind.
-    fn follow(&mut self, device: &Device, queue: &Queue, eye: Vec3, reach: f32) {
-        if self.walls.centre.distance(eye) - self.walls.radius > reach * 1.6 { return self.near.fill_with(|| None); }
-        for (i, near) in self.near.iter_mut().enumerate() {
-            let b = &self.walls.blocks[i];
+    /// Makes what the viewer comes near to, `count` blocks at most, and drops
+    /// what lies well behind.
+    fn follow(&mut self, device: &Device, queue: &Queue, eye: Vec3, [reach, bars]: [f32; 2], count: &mut usize) {
+        if self.close.is_none() && self.walls.centre.distance(eye) - self.walls.radius > reach { return; }
+        let mut changed = false;
+        for (b, near) in self.walls.blocks.iter().zip(&mut self.near) {
             let away = b.centre.distance(eye) - b.radius;
-            if away > reach * 1.6 { *near = None; }
-            if away > reach || near.is_some() { continue; }
-            let (slabs, bars) = self.walls.decorate(b);
-            *near = Trim::new(device, queue, &slabs, &bars.all);
+            if away > reach * 1.3 { changed |= near.take().is_some(); }
+            if away < reach && near.is_none() && *count > 0 {
+                *near = Some((away < bars, self.walls.decorate(b)));
+                *count -= 1;
+                changed = true;
+            }
+            if let Some((close, _)) = near {
+                let now = away < if *close { bars * 1.3 } else { bars };
+                changed |= now != *close;
+                *close = now;
+            }
         }
+        if !changed { return; }
+        // One buffer for the tile, and so one draw.
+        let solid: Vec<Slab> = self.near.iter().flatten().flat_map(|n| &n.1[0]).copied().collect();
+        let bars: Vec<Slab> = self.near.iter().flatten().filter(|n| n.0).flat_map(|n| &n.1[1]).copied().collect();
+        self.close = Trim::new(device, queue, &self.walls.crown, &solid, &bars);
     }
 }
 
@@ -384,7 +405,7 @@ impl MapRenderer {
             #[cfg(feature = "inspector")]
             lines: (vec![], filled(device, queue, "lines", &[0; 32], BufferUsages::VERTEX)),
             device: device.clone(), queue: queue.clone(), format, samples, quality, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
-            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Stats::default(),
+            lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Stats::default(), settled: false, exposure: (1., None),
         }
     }
 
@@ -462,7 +483,7 @@ impl MapRenderer {
 
     /// Bytes besides the tiles.
     pub fn fixed_bytes(&self, target: &Target) -> u64 {
-        let trims: u64 = self.tiles.values().filter_map(|t| t.fronts.as_ref()).flat_map(|f| f.near.iter().flatten()).map(|n| n.buffer.size()).sum();
+        let trims: u64 = self.tiles.values().filter_map(|t| t.fronts.as_ref()).filter_map(|f| f.close.as_ref()).map(|n| n.buffer.size()).sum();
         target.bytes + (u64::from(self.shadow.side).pow(2) * CASCADES as u64 + u64::from(SKYWARD).pow(2)) * 4 + self.pictures + trims
             + self.models.0.size() + self.models.1.size() + self.copies.size() + self.slots.size()
     }
@@ -515,10 +536,8 @@ impl MapRenderer {
             }
         };
         let sun = SUN.normalize();
-        for id in &tiles {
-            let tile = self.tiles.get_mut(id).unwrap();
-            if let Some(f) = &mut tile.fronts { f.follow(&self.device, &self.queue, f.pose.relative(view.pose.origin), TRIMS * self.quality.models); }
-        }
+        self.approach(view, &tiles);
+        self.adapt(view, &tiles, sun);
         if self.shadow.side != self.quality.shadows.min(self.device.limits().max_texture_dimension_2d / CASCADES as u32) {
             self.shadow = Shadow::new(&self.device, &self.pipelines.shadow, self.quality.shadows);
             self.cascades = [None; CASCADES + 1];
@@ -551,7 +570,7 @@ impl MapRenderer {
                 [t(0), t(1), 1. / (side.max(1) * CASCADES as u32) as f32, self.cascades[1].map_or(1., |c| c.radius * 1.35).max(view.above * 1.6)]
             },
             cover: self.cascades[COVER].map_or(Mat4::ZERO, |c| c.atlas(COVER, Vec3::Y, &view.pose)),
-            canopy: self.cascades[COVER].map_or([0.; 4], |c| [c.depth(), c.radius, 0., 0.]),
+            canopy: self.cascades[COVER].map_or([0., 0., self.exposure.0, 0.], |c| [c.depth(), c.radius, self.exposure.0, 0.]),
             look: [view.above, if self.format.has_srgb_suffix() { 0. } else { 1. }, 1. / view.focal(), self.debug_mode()],
         };
         self.queue.write_buffer(&self.passes[0].uniform, 0, bytemuck::bytes_of(&frame));
@@ -560,7 +579,7 @@ impl MapRenderer {
         let mut uniforms: Vec<u8> = vec![];
         let mut copies: Vec<Instance> = vec![];
         let fine = self.quality.models;
-        let mut plan = |this: &mut Self, pose: &Pose, clip: Mat4, scale: Scale, reach: [f32; 3]| {
+        let mut plan = |this: &mut Self, pose: &Pose, clip: Mat4, scale: Scale, reach: [f32; 2]| {
             let frustum = Frustum::new(clip);
             let level = geo::geographic(pose.origin).2.round();
             let mut shown = vec![];
@@ -583,11 +602,7 @@ impl MapRenderer {
                 let to = f.pose.to(pose);
                 let seen = |centre: Vec3, radius: f32, reach: f32| centre.distance(eye) - radius < reach && frustum.sphere(to.transform_point3(centre), radius);
                 if !seen(f.walls.centre, f.walls.radius, reach[0]) { continue; }
-                if let Some(c) = &f.crown { trims.push((*id, None, slot(bytemuck::bytes_of(&c.uniform(&f.pose, pose))), false)); }
-                for (i, (b, near)) in f.walls.blocks.iter().zip(&f.near).enumerate() {
-                    let Some(n) = near.as_ref().filter(|_| seen(b.centre, b.radius, reach[1])) else { continue };
-                    trims.push((*id, Some(i), slot(bytemuck::bytes_of(&n.uniform(&f.pose, pose))), b.centre.distance(eye) - b.radius < reach[2]));
-                }
+                if let Some(c) = f.crown.as_ref().or(f.close.as_ref()) { trims.push((*id, f.close.is_some() && seen(f.walls.centre, f.walls.radius, reach[1]), slot(bytemuck::bytes_of(&c.uniform(&f.pose, pose))))); }
             }
             let mut batches = vec![];
             for (model, lods) in this.lists.lists.iter().enumerate() {
@@ -598,7 +613,7 @@ impl MapRenderer {
             }
             (shown, batches, trims)
         };
-        let main = plan(self, &view.pose, clip, Scale::Eye(view.focal() * fine), [CROWNS, TRIMS, BARS].map(|m| m * fine));
+        let main = plan(self, &view.pose, clip, Scale::Eye(view.focal() * fine), [CROWNS, TRIMS].map(|m| m * fine));
         let mut casts = vec![];
         for (i, c) in self.cascades.into_iter().enumerate() {
             let Some(c) = c.filter(|_| redraw[i]) else { continue };
@@ -608,7 +623,7 @@ impl MapRenderer {
             (frame.clip, frame.ground, frame.facing) = (light, c.pose.to(&anchor), from.extend(1.).to_array());
             self.queue.write_buffer(&self.passes[1 + i].uniform, 0, bytemuck::bytes_of(&frame));
             // Trims only throw shadows sharp enough to see.
-            let reach = [[CROWNS, TRIMS, 0.], [CROWNS, 0., 0.], [0.; 3]][i];
+            let reach = [[CROWNS, TRIMS * fine], [CROWNS, -1e9], [-1e9; 2]][i];
             casts.push((i, plan(self, &c.pose, light, Scale::Flat(texels as f32 / (2. * c.radius) * if i == COVER { 1.6 } else { 0.6 }), reach)));
         }
         if uniforms.len() as u64 > self.slots.size() {
@@ -645,7 +660,7 @@ impl MapRenderer {
                     pass.set_index_buffer(tile.indices.slice(..), IndexFormat::Uint32);
                     stats.draw(&mut pass, 0..tile.end, 0..1);
                 }
-                self.trims(&mut pass, trims, &mut stats, &self.pipelines.trim_shadow);
+                self.trims(&mut pass, trims, &mut stats, &self.pipelines.trim_shadow, false);
                 self.batches(&mut pass, batches, &mut stats, [&self.pipelines.solid_shadow, &self.pipelines.holed_shadow]);
             }
         }
@@ -685,7 +700,7 @@ impl MapRenderer {
                 stats.draw(&mut pass, range, 0..1);
             }
             if layer == 1 {
-                self.trims(&mut pass, &trims, &mut stats, &self.pipelines.trim);
+                self.trims(&mut pass, &trims, &mut stats, &self.pipelines.trim, true);
                 self.batches(&mut pass, &batches, &mut stats, [&self.pipelines.solid, &self.pipelines.holed]);
             }
         }
@@ -698,19 +713,56 @@ impl MapRenderer {
         self.stats = stats;
     }
 
-    fn trims(&self, pass: &mut RenderPass, shown: &[Shown], stats: &mut Stats, pipeline: &RenderPipeline) {
+    /// Decorates walls the viewer comes near to, which each picture does too.
+    pub fn approach(&mut self, view: &View, tiles: &[TileId]) {
+        let mut left = AT_ONCE;
+        for id in tiles {
+            let Some(f) = self.tiles.get_mut(id).and_then(|t| t.fronts.as_mut()) else { continue };
+            f.follow(&self.device, &self.queue, f.pose.relative(view.pose.origin), [TRIMS, BARS].map(|m| m * self.quality.models), &mut left);
+        }
+        // The last ones bring their shadows.
+        if left > 0 && !self.settled { self.stale = true; }
+        self.settled = left > 0;
+    }
+
+    /// Whether the next picture would show the same. Walls get their trims a
+    /// few at a time.
+    pub fn settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Opens up in narrow streets and courtyards, as eyes do.
+    fn adapt(&mut self, view: &View, tiles: &[TileId], sun: Vec3) {
+        const WAYS: usize = 16;
+        if self.exposure.1.is_some_and(|p| p.distance(view.pose.origin) < 0.5) && !self.stale { return; }
+        let start = sun.z.atan2(sun.x);
+        let ways: [Vec2; WAYS] = std::array::from_fn(|i| Vec2::from_angle(start + i as f32 / WAYS as f32 * std::f32::consts::TAU));
+        let mut horizon = [0.; WAYS];
+        for id in tiles {
+            let Some(f) = &self.tiles[id].fronts else { continue };
+            let eye = f.pose.relative(view.pose.origin);
+            if f.walls.centre.distance(eye) - f.walls.radius < 60. { f.walls.hide(eye, &ways, &mut horizon); }
+        }
+        // Of the light that would fall on level ground.
+        let open = horizon.iter().map(|t| 1. / (1. + t * t)).sum::<f32>() / WAYS as f32;
+        let shaded = if horizon[0] > sun.y / sun.x.hypot(sun.z) { 0.2 } else { 0. };
+        self.exposure = (1. + (0.45 + shaded) * ((0.8 - open) / 0.55).clamp(0., 1.), Some(view.pose.origin));
+    }
+
+    fn trims(&self, pass: &mut RenderPass, shown: &[Shown], stats: &mut Stats, pipeline: &RenderPipeline, bars: bool) {
         if shown.is_empty() { return; }
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(0, self.cube[0].slice(..));
         pass.set_index_buffer(self.cube[1].slice(..), IndexFormat::Uint16);
-        for (id, block, slot, bars) in shown {
-            let f = self.tiles[id].fronts.as_ref();
-            let Some(t) = f.and_then(|f| block.map_or(f.crown.as_ref(), |b| f.near[b].as_ref())) else { continue };
+        for (id, close, slot) in shown {
+            let Some(f) = &self.tiles[id].fronts else { continue };
             pass.set_bind_group(2, &self.slot_group, &[*slot]);
-            pass.set_vertex_buffer(1, t.buffer.slice(..));
-            if t.solid > 0 { stats.draw(pass, 0..30, 0..t.solid); }
-            // Bars are too thin to show their ends.
-            if *bars && t.all > t.solid { stats.draw(pass, 0..18, t.solid..t.all); }
+            for t in [f.crown.as_ref(), f.close.as_ref().filter(|_| *close)].into_iter().flatten() {
+                pass.set_vertex_buffer(1, t.buffer.slice(..));
+                if t.solid > 0 { stats.draw(pass, 0..30, 0..t.solid); }
+                // Bars are too thin to show their ends, or a shadow.
+                if bars && t.all > t.solid { stats.draw(pass, 0..18, t.solid..t.all); }
+            }
         }
     }
 

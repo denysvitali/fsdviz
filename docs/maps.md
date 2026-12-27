@@ -80,6 +80,15 @@ The browser unpacks tiles in a Web Worker ([decoder.ts](../src/explore/decoder.t
 
 Fixed buffers and targets take another 51 MB. The upload peaks (up to 30 ms) come from the stand-in, which clears each new buffer. Writing a part takes about 0.1 ms.
 
+## How it is drawn
+
+The goal is a photo, not a model. The reference is the [waterfront pilot](surfaces.md#riva-vincenzo-vela-street-pilot).
+
+- **Pictures**: leaves, bark, asphalt, rooms, turf and the sky, about 1.4 MB, listed in [texture.rs](../crates/map-render/src/texture.rs). The host decodes them and hands them to `MapRenderer::new`.
+- **Walls**: the compiler says how a building looks (`Run.front`), how many storeys it has, and which walls have shops or neighbours. [facade.rs](../crates/map-render/src/facade.rs) fits bays and storeys to each wall. The shader paints them, and [trim.rs](../crates/map-render/src/trim.rs) puts sills, shutters and balconies in front of those within 75 m. Both read the same `Design`.
+- **Light**: two squares of sun shadows and one seen from straight above, which tells how much of the sky a place sees. The exposure rises in narrow streets.
+- **Shaders** must also compile in Chrome, which is stricter than naga. Compile and draw every pipeline in `warm`.
+
 ## Levels
 
 | Level | Edge at 46° N | Holds |

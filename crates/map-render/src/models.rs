@@ -66,6 +66,10 @@ pub const COUNT: usize = {
     }
     sum
 };
+pub fn grows(model: Model) -> bool {
+    matches!(model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub)
+}
+
 pub const LODS: usize = 4;
 /// A model gives way to the next coarser one below this many pixels of its
 /// height, and disappears below the last.
@@ -143,6 +147,8 @@ impl Library {
             out.parts.push(std::array::from_fn(|lod| {
                 let mut m = Mesh::default();
                 m.build(model, form, lod);
+                // Trees in one draw rather than two.
+                if grows(model) { m.holed = std::mem::take(&mut m.solid).into_iter().chain(std::mem::take(&mut m.holed)).collect(); }
                 let part = Part { first: out.indices.len() as u32, solid: m.solid.len() as u32, holed: m.holed.len() as u32 };
                 // Not a base vertex per draw: WebGL2 has none with instances.
                 let base = out.vertices.len() as u32;
@@ -403,12 +409,14 @@ impl Mesh {
     fn broadleaf(&mut self, form: usize, lod: usize, random: &mut Random) {
         let large = form == 3;
         let crown = [
-            Crown { low: 0.30, wide: 0.42, lumps: 0.13, size: 0.31 }, Crown { low: 0.36, wide: 0.41, lumps: 0.19, size: 0.31 },
-            Crown { low: 0.26, wide: 0.40, lumps: 0.16, size: 0.33 }, Crown { low: 0.24, wide: 0.43, lumps: 0.20, size: 0.215 },
+            Crown { low: 0.30, wide: 0.40, lumps: 0.09, size: 0.29 }, Crown { low: 0.36, wide: 0.39, lumps: 0.12, size: 0.28 },
+            Crown { low: 0.26, wide: 0.38, lumps: 0.10, size: 0.30 }, Crown { low: 0.24, wide: 0.41, lumps: 0.12, size: 0.20 },
         ][form];
         let count = if large { 170 } else { 72 };
         let sprays = crown.sprays([count, count * 4 / 9, count / 5, if large { 9 } else { 6 }][lod], count, random);
-        for (i, c) in sprays.iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAF, random)); }
+        for (i, c) in sprays.iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random)); }
+        let outer = [if large { 130 } else { 90 }, 26, 0, 0][lod];
+        for (i, c) in Crown::fringe(&sprays, outer, random).iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAVES_OF[form], random)); }
         let sides = [9, 6, 4, 3][lod];
         let bark = BARKS[form];
         let girth = if large { 0.029 } else { 0.037 };
@@ -461,7 +469,7 @@ impl Mesh {
 
     /// An open crown on a tall bare stem.
     fn pine(&mut self, lod: usize, random: &mut Random) {
-        let crown = Crown { low: 0.52, wide: 0.42, lumps: 0.24, size: 0.22 };
+        let crown = Crown { low: 0.52, wide: 0.41, lumps: 0.16, size: 0.22 };
         let sprays = crown.sprays([120, 52, 22, 8][lod], 120, random);
         for (i, c) in sprays.iter().enumerate() { self.spray(c, 4 + (i % 2) as u8, shaded(NEEDLES, random)); }
         let sides = [9, 6, 4, 3][lod];
@@ -498,6 +506,8 @@ impl Mesh {
 }
 
 const LEAF: u32 = 0x566d46;
+/// By form of broadleaf: plane, lime, chestnut and an old plane.
+const LEAVES_OF: [u32; 4] = [0x566d46, 0x5d6f3f, 0x49643f, 0x5a6d49];
 const NEEDLES: u32 = 0x4b5a43;
 const STEEL: u32 = 0x7b8387;
 const BARKS: [u32; 4] = [0x625b54, 0x69625a, 0x6c6159, 0x625b54];
@@ -547,6 +557,8 @@ impl Crown {
     /// The first of `full` sprays, larger so that the gaps still close. Any
     /// number of them covers the crown.
     fn sprays(&self, count: usize, full: usize, random: &mut Random) -> Vec<Spray> {
+        // Boughs that carry the crown beyond an egg.
+        let boughs: [Vec3; 11] = std::array::from_fn(|_| Vec3::new(random.range(-1., 1.), random.range(-0.5, 1.), random.range(-1., 1.)).normalize_or(Vec3::Y));
         let size = self.size * (full as f32 / count as f32).powf(0.42);
         let middle = Vec3::new(0., (1. + self.low) / 2., 0.);
         let phase = random.range(0., TAU);
@@ -555,12 +567,25 @@ impl Crown {
             let (sin, cos) = (i as f32 * 2.399_963 + phase).sin_cos();
             let flat = (1. - y * y).sqrt();
             let d = Vec3::new(cos * flat, y, sin * flat);
-            let lump = 1. + self.lumps * ((d.x * 4.1 + phase).sin() * (d.z * 3.7 + phase).cos() + 0.6 * (d.y * 5.3 + phase).sin());
+            let bough = boughs.iter().map(|b| b.dot(d)).fold(0., f32::max);
+            let lump = 1. + self.lumps * (3.2 * smooth((bough - 0.72) / 0.28) - 1.1);
             // Most hang near the surface.
             let away = if i % 4 == 3 { random.range(0.35, 0.7) } else { random.range(0.8, 1.) };
             let reach = Vec3::new(self.wide, (1. - self.low) / 2. - size * 0.27, self.wide);
             let open = (0.62 + 0.38 * smooth((away - 0.2) / 0.8)) * (0.86 + 0.14 * y);
             Spray { at: middle + d * reach * away * lump, out: d, size: size * random.range(0.9, 1.15), roll: random.next(), open }
+        }).collect()
+    }
+
+    /// Small sprays about the outermost of `sprays`: a fringe with the sky in
+    /// it.
+    fn fringe(sprays: &[Spray], count: usize, random: &mut Random) -> Vec<Spray> {
+        (0..count).map(|i| {
+            let from = &sprays[i % sprays.len()];
+            let side = Vec3::new(random.range(-1., 1.), random.range(-1., 1.), random.range(-1., 1.));
+            let out = (from.out + side * 0.55).normalize_or(Vec3::Y);
+            let at = from.at + out * from.size * random.range(0.42, 0.6) * Vec3::new(1., SIZE.x / SIZE.y, 1.);
+            Spray { at, out, size: from.size * random.range(0.36, 0.5), roll: random.next(), open: 1. }
         }).collect()
     }
 }
@@ -584,7 +609,7 @@ mod tests {
             let [height, width] = usual(model);
             let counts = lods.map(|p| p.solid + p.holed);
             assert!(counts.iter().all(|c| *c > 0 && c % 3 == 0) && counts[0] >= counts[3], "{model:?} {counts:?}");
-            assert!(counts[0] / 3 < 1600 && counts[2] / 3 < 160 && counts[3] / 3 <= 70, "{model:?} {counts:?}");
+            assert!(counts[0] / 3 < 1800 && counts[2] / 3 < 160 && counts[3] / 3 <= 70, "{model:?} {counts:?}");
             for p in lods {
                 let ids = &lib.indices[p.first as usize..(p.first + p.solid + p.holed) as usize];
                 let points: Vec<Vec3> = ids.iter().map(|&i| {
