@@ -28,6 +28,10 @@ pub fn pack(id: TileId) -> Option<&'static str> {
 pub fn decode(tile: &[u8], out: &mut Details) {
     for (name, surface) in [
         (b"hard" as &[u8], Surface::Hard),
+        // Keep court markings in land cover, below the surveyed kerbs.
+        (b"court_green", Surface::CourtGreen),
+        (b"court_red", Surface::CourtRed),
+        (b"court_white", Surface::CourtWhite),
         (b"road", Surface::Carriageway),
         (b"walk", Surface::Sidewalk),
         (b"island", Surface::TrafficIsland),

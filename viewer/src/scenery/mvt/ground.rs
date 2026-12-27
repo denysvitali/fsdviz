@@ -19,7 +19,7 @@ pub enum Surface {
     Field, Meadow, Wood, Scrub, Grass, Cemetery, Sand, Rock, Wetland,
     Asphalt, Paving, Pitch, Playground, Water, Ballast,
     // Regional survey or explicit area:highway, drawn after general land use.
-    Hard, Carriageway, Sidewalk, TrafficIsland,
+    Hard, CourtGreen, CourtRed, CourtWhite, Carriageway, Sidewalk, TrafficIsland,
 }
 
 impl Surface {

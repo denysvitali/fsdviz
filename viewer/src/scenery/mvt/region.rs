@@ -218,6 +218,19 @@ mod tests {
     }
 
     #[test]
+    fn court_boundaries_stay_under_streets_and_out_of_lane_paint() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        tile.extend(one(b"road", 3, RECT, &[]));
+        tile.extend(one(b"court_white", 3, RECT, &[]));
+        tile.extend(one(b"court_red", 3, RECT, &[]));
+        tile.extend(one(b"court_green", 3, RECT, &[]));
+        let details = read(&tile).unwrap();
+        let materials: Vec<_> = details.land.patches.iter().map(|p| p.surface).collect();
+        assert_eq!(materials, [Surface::CourtGreen, Surface::CourtRed, Surface::CourtWhite, Surface::Carriageway]);
+        assert!(details.regional.unwrap().paint.is_empty());
+    }
+
+    #[test]
     fn streets_and_paint_share_tile_coordinates() {
         let mut tile = one(b"coverage", 3, RECT, &[]);
         tile.extend(one(b"yellow", 3, RECT, &[]));
