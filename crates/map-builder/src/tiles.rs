@@ -133,6 +133,11 @@ impl<'a> World<'a> {
         for p in &self.environment.platforms {
             if local.owns(p.polygon.centroid()) { solid::platform(&mut meshes, &local, p); }
         }
+        for w in &self.environment.wires {
+            if !map_core::geom::overlaps(map_core::geom::bounds(&w.line), local.bounds) { continue; }
+            let deck = w.deck.and_then(|d| self.roads.decks.get(d));
+            solid::wire(&mut meshes, &local, w, |p| deck.map_or_else(|| surface.at(p), |d| d.height(p)));
+        }
         self.skirt(&mut meshes, &local, &surface, 1.5);
         let props = self.environment.props.iter().filter(|p| local.owns(p.at));
         self.finish(&local, meshes, props, &surface)
@@ -295,7 +300,15 @@ impl<'a> World<'a> {
                 line: Some(Line::new(line.iter().map(|&p| unit(p)))), gauge_mm: (t.gauge * 1000.).round() as u32, bridge: t.bridge,
             }));
         }
-        for p in self.environment.props.iter().filter(|p| inside(p.at)) {
+        for w in &self.environment.wires {
+            out.wires.extend(area.clip(&w.line, true).into_iter().map(|line| proto::Wire {
+                height_cm: line.iter().map(|&p| (map_core::geom::value(&w.line, &w.heights, p) * 100.).round() as u32).collect(),
+                line: Some(Line::new(line.iter().map(|&p| unit(p)))), contact: w.contact, evidence: w.evidence as i32,
+            }));
+        }
+        // What lies flush with the ground is nothing to a car.
+        let flush = |m: Model| matches!(m, Model::Drain | Model::Manhole | Model::TreeGrate | Model::TreePit);
+        for p in self.environment.props.iter().filter(|p| inside(p.at) && !flush(p.model)) {
             let [x, y] = unit(p.at);
             out.props.push(proto::Prop {
                 model: p.model as i32, x, y, yaw: (p.yaw * 1000.).round() as i32, height_mm: (p.height * 1000.).round() as u32,

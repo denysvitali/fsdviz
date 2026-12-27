@@ -4,7 +4,7 @@
 use super::TileId;
 use crate::scenery::details::{Class, Crossing, Details, Road, Tree};
 use crate::scenery::mvt::{ground::{Patch, Surface, TrackBed}, overture, segments, Buildings, Footprint, DEFAULT_HEIGHT};
-use crate::scenery::region::{Colour, Fixture, Item, Paint, Region};
+use crate::scenery::region::{Colour, Fixture, Item, Paint, Region, Wire};
 use map_format::object::snapshot_id;
 use map_format::proto::{self, Channel, Evidence, Material, Model, Object, Roof, SemanticTile, Snapshot, Structure, TileIndex};
 use map_format::{Message, FORMAT, SEMANTIC_EXTENT, SHARD, UNIT};
@@ -29,6 +29,7 @@ const PAINT: usize = 1 << 18;
 const ROADS: usize = 1 << 17;
 const PROPS: usize = 1 << 16;
 const WALLS: usize = 1 << 18;
+const WIRES: usize = 1 << 15;
 const STREETS: [usize; 2] = [1 << 17, 1 << 14];
 const COVER: [usize; 2] = [1 << 15, 1 << 12];
 
@@ -297,11 +298,21 @@ fn details(tile: &SemanticTile) -> Option<Details> {
             }
             Model::Bollard if !made_up => furniture.push(Fixture { at, half: [0., -0.04], kind: Item::Bollard }),
             Model::Bench if !made_up => furniture.push(Fixture { at, half: along(2.), kind: Item::Bench }),
+            Model::Railing if !made_up => furniture.push(Fixture { at, half: along(2.1), kind: Item::Railing }),
             Model::BicycleRack if !made_up => furniture.push(Fixture { at, half: along(2.48), kind: Item::Rack }),
             _ => {}
         }
     }
-    out.regional = Some(Region { bounds: [[0.; 2], [1.; 2]], paint, furniture, wires: vec![], buildings: Some(Arc::new(buildings)) });
+    let mut wires = Vec::new();
+    let mut left = WIRES;
+    for w in tile.wires.iter().filter(|w| w.evidence() != Evidence::Procedural) {
+        let line = line(w.line.as_ref()?, &mut left)?;
+        if line.len() != w.height_cm.len() { return None; }
+        let highest = if w.contact { 700 } else { 1600 };
+        wires.extend(line.windows(2).zip(w.height_cm.windows(2)).filter(|(l, h)| l[0] != l[1] && h.iter().all(|h| (400..=highest).contains(h)))
+            .map(|(l, h)| Wire { ends: [l[0], l[1]], heights: [h[0], h[1]].map(|cm| cm as f32 / 100.), contact: w.contact }));
+    }
+    out.regional = Some(Region { bounds: [[0.; 2], [1.; 2]], paint, furniture, wires, buildings: Some(Arc::new(buildings)) });
     Some(out)
 }
 

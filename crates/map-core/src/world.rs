@@ -146,16 +146,7 @@ pub struct Deck {
 impl Deck {
     /// The surface beside the nearest point of the line.
     pub fn height(&self, p: P) -> f64 {
-        let (station, _) = crate::geom::project(&self.line, p);
-        let mut along = 0.;
-        for (i, w) in self.line.windows(2).enumerate() {
-            let n = w[0].distance(w[1]);
-            if station <= along + n && n > 0. {
-                return self.heights[i] + (self.heights[i + 1] - self.heights[i]) * (station - along) / n;
-            }
-            along += n;
-        }
-        self.heights.last().copied().unwrap_or_default()
+        crate::geom::value(&self.line, &self.heights, p)
     }
 }
 

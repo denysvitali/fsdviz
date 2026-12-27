@@ -66,6 +66,10 @@ fn main() {
     eprintln!("{} in {:.2?}: {} buildings, {} barriers, {} layers of land, {} of water", inputs.frame.tile, clock.elapsed(), env.buildings.len(), env.barriers.len(), env.land.len(), env.water.len());
     let known = (1..).map_while(|i| Model::try_from(i).ok()).filter(|&m| count(m) > 0).map(|m| format!("{m:?} {}", count(m)));
     eprintln!("  {}", known.collect::<Vec<_>>().join(", "));
+    let mut origins: std::collections::BTreeMap<_, usize> = Default::default();
+    for p in &env.props { *origins.entry(p.evidence as i32).or_default() += 1; }
+    let origins = origins.into_iter().map(|(e, n)| format!("{:?} {n}", map_core::Evidence::try_from(e).unwrap()));
+    eprintln!("  props by evidence: {}", origins.collect::<Vec<_>>().join(", "));
     eprintln!("  {} platforms, {} wires", env.platforms.len(), env.wires.len());
     for (shape, h) in env.water.iter().filter(|w| w.0.area() > 400.) { eprintln!("  water {:.0} m² at {h:.2} m", shape.area()); }
     for n in env.notes.iter().take(25) { eprintln!("  {:.0} {}", n.at, n.text); }

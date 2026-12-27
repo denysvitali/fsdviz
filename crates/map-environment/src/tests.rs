@@ -103,6 +103,12 @@ fn props_keep_clear() {
     let half = inputs.frame.side / 2.;
     for p in &env.props {
         assert!(p.at.abs().max_element() <= half);
+        // Flush with the road, or far above it.
+        if matches!(p.model, Model::Drain | Model::Manhole) {
+            assert!(roads.asphalt.contains(p.at) && p.height < 0.01);
+            continue;
+        }
+        if p.model == Model::LampSuspended { assert!(p.height > 5.4); continue; }
         assert!(!roads.asphalt.contains(p.at), "{p:?} on the road");
         let gap = roads.asphalt.0.iter().flat_map(|q| &q.rings).map(|r| {
             let closed: Vec<P> = r.iter().chain(r.first()).copied().collect();
@@ -246,6 +252,59 @@ fn a_promenade_ends_in_a_quay_with_a_railing() {
     let [fixed, floating] = &env.platforms[..] else { panic!("{:?}", env.platforms) };
     assert!((fixed.top - 401.6).abs() < 0.1 && (floating.top - 400.45).abs() < 0.1);
     assert!(env.barriers.iter().any(|b| b.height < 0.2 && map_core::geom::length(&b.line) > 190.));
+}
+
+#[test]
+fn a_tram_gets_wires_and_a_cafe_its_tables() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let line = |points: &[[f64; 2]]| Geometry::Line(points.iter().enumerate().map(|(i, &p)| (i as u64 + 1, P::from(p))).collect());
+    add(&mut inputs, 1, &[("highway", "residential")], line(&[[-150., 0.], [150., 0.]]));
+    add(&mut inputs, 2, &[("railway", "tram"), ("electrified", "contact_line")], line(&[[-150., 1.6], [150., 1.6]]));
+    add(&mut inputs, 3, &[("railway", "tram")], line(&[[-150., -1.6], [150., -1.6]]));
+    // Houses along the western half, paving everywhere.
+    for (i, y) in [10., -22.].into_iter().enumerate() {
+        add(&mut inputs, 10 + i as u64, &[("building", "apartments"), ("building:levels", "5")], area(-150., y, 150., 12.));
+        add(&mut inputs, 20 + i as u64, &[("highway", "pedestrian")], area(-150., if i == 0 { 3.5 } else { -12. }, 300., 8.5));
+    }
+    let point = |x, y| Geometry::Point(P::new(x, y));
+    add(&mut inputs, 30, &[("amenity", "cafe"), ("outdoor_seating", "yes")], point(-60., 12.));
+    add(&mut inputs, 31, &[("amenity", "restaurant")], point(-110., 12.));
+    add(&mut inputs, 32, &[("shop", "books")], point(-60., -11.));
+    add(&mut inputs, 33, &[("office", "lawyer")], point(-61., -11.));
+    let (_, env) = build_town(&inputs, 0.);
+    let contact: f64 = env.wires.iter().filter(|w| w.contact).map(|w| map_core::geom::length(&w.line)).sum();
+    assert!((contact - 600.).abs() < 1., "{contact}");
+    assert!(env.wires.iter().all(|w| w.line.len() == w.heights.len() && w.heights.iter().all(|h| (5. ..10.).contains(h))));
+    // Spans hold both wires, from walls or from masts clear of the track.
+    let spans: Vec<_> = env.wires.iter().filter(|w| !w.contact && w.line.len() == 4).collect();
+    assert!((8..=16).contains(&spans.len()), "{}", spans.len());
+    let masts: Vec<_> = env.props.iter().filter(|p| p.model == Model::Mast).collect();
+    assert!(!masts.is_empty() && masts.iter().all(|p| p.at.x > -1. && p.at.y.abs() > 3.5));
+    assert!(spans.iter().any(|w| w.line[0].x < -5. && w.line[0].y.abs() > 9.9 && w.line[3].y.abs() > 9.9));
+    // Tables only where the map says so, with a way past them.
+    let tables: Vec<_> = env.props.iter().filter(|p| matches!(p.model, Model::CafeSet | Model::CafeTable)).collect();
+    assert!(tables.len() > 2 && tables.iter().all(|p| (p.at.x + 60.).abs() < 14. && p.at.y - 3.5 > 1.5 && p.at.y < 9.7 && p.evidence == Evidence::Inferred), "{tables:?}");
+    let uses: Vec<_> = env.buildings.iter().map(|b| b.ground_use.as_str()).collect();
+    // Of two of a kind the one with the lower id, and shops before offices.
+    assert_eq!(uses, ["cafe", "books"]);
+}
+
+#[test]
+fn a_retaining_wall_is_as_high_as_its_terrace() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let (step, columns) = (2., 401);
+    let origin = P::new(-400., -401.);
+    let heights = (0..columns * columns).map(|i| if origin.y + (i / columns) as f64 * step < 0. { 400. } else { 402.5 }).collect();
+    inputs.terrain = Terrain { origin, step, columns, heights };
+    add(&mut inputs, 1, &[("barrier", "retaining_wall")], Geometry::Line(vec![(1, P::new(-20., 0.)), (2, P::new(20., 0.))]));
+    add(&mut inputs, 2, &[("highway", "pedestrian")], area(-20., 0.4, 40., 5.));
+    let (_, env) = build_town(&inputs, 0.);
+    let [wall] = &env.barriers[..] else { panic!("{:?}", env.barriers) };
+    assert!(wall.tops.len() == wall.line.len() && wall.tops.iter().all(|t| (t - 402.58).abs() < 0.05), "{:?}", wall.tops);
+    let rails: Vec<_> = env.props.iter().filter(|p| p.model == Model::Railing).collect();
+    assert!(rails.len() > 15 && rails.iter().all(|p| p.foot.is_some_and(|h| (h - 402.58).abs() < 0.05)));
 }
 
 #[test]

@@ -6,13 +6,19 @@
 //! and choices from hashes of ids and lattice cells. Nothing is counted across
 //! a unit.
 mod buildings;
+mod crowd;
 mod edges;
+mod fixtures;
 mod index;
+mod lamps;
 mod land;
 mod plants;
 mod street;
 mod tags;
+mod terraces;
+mod wires;
 
+use crowd::Crowd;
 use index::{Blocks, Segments};
 use map_core::{Environment, Frame, Ground, Inputs, Polygon, Prop, Road, Roads, Shape, Structure, P};
 
@@ -41,14 +47,26 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
         lines: road_lines(frame, roads),
         walks: Segments::of(frame, &roads.sidewalk),
         water: &water,
+        buildings: &buildings,
         inputs, roads, ground, asphalt, solids, land,
         roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
         half: frame.side / 2. + reach,
     };
     let mut props = street::props(&site);
-    plants::props(&site, &mut props);
+    let mut overhead = lamps::build(&site, &mut props);
     let mut barriers = street::barriers(&site, &mut props);
     let (platforms, strips) = edges::build(&site, &mut props, &mut barriers);
+    let mut crowd = Crowd::new(props);
+    fixtures::mapped(&site, &mut crowd);
+    let mut props = crowd.all;
+    plants::props(&site, &mut props);
+    let mut crowd = Crowd::new(props);
+    overhead.extend(wires::build(&site, &mut crowd));
+    terraces::build(&site, &mut crowd);
+    fixtures::bicycles(&site, &mut crowd);
+    fixtures::pits(&site, &Segments::of(frame, &strips), &mut crowd);
+    fixtures::streets(&site, &mut crowd);
+    let mut props = crowd.all;
     props.retain(|p| site.owns(p.at));
     let mut layers = land::unmapped(inputs, &site.land, &site.lines, &site.solids);
     layers.push((map_core::Material::Paving, strips));
@@ -57,7 +75,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
     let edge = Shape::from(Polygon::rectangle([P::splat(-frame.side / 2. - 60.), P::splat(frame.side / 2. + 60.)]));
     let layers = layers.into_iter().map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
     let water = water.into_iter().map(|(s, h)| (s.and(&edge), h)).filter(|w| !w.0.is_empty()).collect();
-    Environment { buildings, props, barriers, platforms, wires: vec![], land: layers, water, notes }
+    Environment { buildings, props, barriers, platforms, wires: overhead, land: layers, water, notes }
 }
 
 /// Crossings with room to walk up to them, and bridges: a prop stands on the
@@ -99,6 +117,7 @@ struct Site<'a> {
     /// Buildings, by index into `roofs`: the height of their undersides.
     solids: Segments,
     roofs: Vec<f64>,
+    buildings: &'a [map_core::Building],
     wet: Segments,
     keep: Segments,
     /// Centre lines of roads on the ground, by index.
@@ -111,6 +130,11 @@ struct Site<'a> {
 impl Site<'_> {
     fn owns(&self, p: P) -> bool {
         p.cmpge(P::splat(-self.half)).all() && p.cmplt(P::splat(self.half)).all()
+    }
+
+    /// The same with a little beyond, for what decides about its neighbours.
+    fn owns_near(&self, p: P) -> bool {
+        p.abs().max_element() < self.half + 20.
     }
 
     /// Whether something of this radius and height may stand here, `gap` from

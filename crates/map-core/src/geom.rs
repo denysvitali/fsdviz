@@ -253,6 +253,18 @@ pub fn project(line: &[P], p: P) -> (f64, f64) {
     best
 }
 
+/// Between values given at a line's points, at the place on it nearest to `p`.
+pub fn value(line: &[P], values: &[f64], p: P) -> f64 {
+    let (station, _) = project(line, p);
+    let mut along = 0.;
+    for (w, v) in line.windows(2).zip(values.windows(2)) {
+        let n = w[0].distance(w[1]);
+        if station <= along + n && n > 0. { return v[0] + (v[1] - v[0]) * (station - along) / n; }
+        along += n;
+    }
+    values.last().copied().unwrap_or_default()
+}
+
 /// The part of a line between two stations.
 pub fn slice(line: &[P], from: f64, to: f64) -> Vec<P> {
     let mut out = vec![];

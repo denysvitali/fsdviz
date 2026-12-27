@@ -236,7 +236,14 @@ fn unzip<'a>(zip: &'a [u8], name: &str) -> Option<Box<dyn Read + 'a>> {
     None
 }
 
-const COLUMNS: [&str; 6] = ["EGID", "GKODE", "GKODN", "GASTW", "GBAUJ", "GSTAT"];
+const COLUMNS: [&str; 7] = ["EGID", "GKODE", "GKODN", "GASTW", "GBAUJ", "GSTAT", "GBAUP"];
+
+/// The register's construction periods from code 8011 on, as OpenStreetMap
+/// writes them. Many older houses have no year.
+const PERIODS: [&str; 13] = [
+    "..1918", "1919..1945", "1946..1960", "1961..1970", "1971..1980", "1981..1985", "1986..1990", "1991..1995", "1996..2000", "2001..2005",
+    "2006..2010", "2011..2015", "2016..",
+];
 
 /// Existing buildings with a known number of storeys, by number. Also the
 /// date of the export.
@@ -252,9 +259,11 @@ fn select(table: impl BufRead, near: impl Fn(f64, f64) -> bool) -> std::io::Resu
     for line in lines {
         let line = line?;
         let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
-        let [id, e, n, storeys, year, status] = at.map(|i| cells.get(i).copied().unwrap_or_default());
+        let [id, e, n, storeys, year, status, period] = at.map(|i| cells.get(i).copied().unwrap_or_default());
         if date.is_empty() { date = cells.get(export).copied().unwrap_or_default().into(); }
         let (Ok(id), Ok(east), Ok(north), Ok(_)) = (id.parse::<u64>(), e.parse(), n.parse(), storeys.parse::<u32>()) else { continue };
+        let period = || PERIODS.get(period.parse::<usize>().ok()?.checked_sub(8011)?).copied();
+        let year = if year.is_empty() { period().unwrap_or_default() } else { year };
         // 1004: standing.
         if status == "1004" && near(east, north) { rows.push((id, format!("{id}\t{e}\t{n}\t{storeys}\t{year}\n"))); }
     }
@@ -334,11 +343,11 @@ mod tests {
 
     #[test]
     fn register_rows() {
-        let table = "EGID\tGKODE\tGKODN\tGSTAT\tGBAUJ\tGASTW\tGEXPDAT\n\
-            9\t2683000.5\t1248000.5\t1004\t1931\t5\t2026-01-02\n3\t2683001\t1248001\t1004\t\t2\t2026-01-02\n\
+        let table = "EGID\tGKODE\tGKODN\tGSTAT\tGBAUJ\tGASTW\tGEXPDAT\tGBAUP\n\
+            9\t2683000.5\t1248000.5\t1004\t1931\t5\t2026-01-02\t8012\n3\t2683001\t1248001\t1004\t\t2\t2026-01-02\t8011\n\
             4\t2683001\t1248001\t1007\t\t2\t2026-01-02\n5\t2683001\t1248001\t1004\t\t\t2026-01-02\n6\t1\t1\t1004\t\t2\t2026-01-02\n";
         let (rows, date) = select(table.as_bytes(), |e, _| e > 2.6e6).unwrap();
-        assert_eq!((rows.as_str(), date.as_str()), ("3\t2683001\t1248001\t2\t\n9\t2683000.5\t1248000.5\t5\t1931\n", "2026-01-02"));
+        assert_eq!((rows.as_str(), date.as_str()), ("3\t2683001\t1248001\t2\t..1918\n9\t2683000.5\t1248000.5\t5\t1931\n", "2026-01-02"));
         let temp = crate::cache::tests::Temp::new("register");
         std::fs::write(temp.0.join("a.tsv"), rows).unwrap();
         let items = read_register(&temp.0.join("a.tsv")).unwrap();

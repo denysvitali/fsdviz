@@ -1,5 +1,5 @@
 //! Where paving ends at water: quays, railings and piers. And steps.
-use crate::index::{panels, yaw, Blocks, Segments};
+use crate::index::{panels, yaw, Blocks, Points, Segments};
 use crate::land::{path, water_area};
 use crate::tags::{hidden, length, one_of, yes};
 use crate::{prop, Site, CLEAR};
@@ -98,23 +98,26 @@ fn steps(site: &Site, out: &mut Vec<Platform>) {
     }
 }
 
-/// Gaps in a railing.
+/// Gaps in a railing, and what stands there already.
 struct Openings {
     piers: Segments,
     ways: Segments,
     fences: Segments,
+    /// Mapped ones.
+    lamps: Points,
 }
 
 impl Openings {
     fn new(site: &Site, piers: &[(Platform, Shape)]) -> Self {
         let new = || Segments::new(&site.inputs.frame);
-        let mut out = Self { piers: new(), ways: new(), fences: new() };
+        let mut out = Self { piers: new(), ways: new(), fences: new(), lamps: Points::default() };
         for (_, shape) in piers { out.piers.area(shape.0.iter().flat_map(|p| &p.rings), 0); }
         for f in &site.inputs.features {
+            if let (true, Geometry::Point(p)) = (f.is("highway", "street_lamp"), &f.geometry) { out.lamps.push(*p, 0); }
             let line = line_of(f).or_else(|| match &f.geometry { Geometry::Area(a) => Some(a.rings[0].clone()), _ => None });
             let Some(line) = line.filter(|_| !hidden(f)) else { continue };
             if f.is("highway", "steps") || f.is("leisure", "slipway") || f.tags.contains_key("highway") && yes(f, "bridge") { out.ways.line(&line, 0); }
-            if f.is("barrier", "wall") || f.is("barrier", "hedge") || is_railing(f) || f.is("barrier", "fence") { out.fences.line(&line, 0); }
+            if one_of(f, "barrier", &["wall", "hedge", "retaining_wall", "guard_rail"]) || is_railing(f) || f.is("barrier", "fence") { out.fences.line(&line, 0); }
         }
         out
     }
@@ -145,6 +148,7 @@ pub fn build(site: &Site, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) ->
         if water_area(f, area).is_none() || f.is("leisure", "swimming_pool") || f.is("amenity", "fountain") { continue; }
         for ring in &area.rings { shore(site, f, ring, &openings, props, barriers, &mut strips); }
     }
+    slopes(site, &openings, props, barriers);
     let mut out: Vec<Platform> = piers.into_iter().map(|p| p.0).collect();
     steps(site, &mut out);
     (out, Shape::union(strips))
@@ -190,7 +194,12 @@ fn shore(site: &Site, f: &Feature, ring: &[P], openings: &Openings, props: &mut 
             Rail::No => rail(i + 1) == Rail::Yes && rail(i + n - 1) == Rail::Yes && !site.asphalt.within((a + b) / 2. + land * INSET, 0.15),
         };
         let m = (a + b) / 2. + land * INSET;
-        if on && site.owns(m) { props.push(prop(Model::Railing, m, yaw(land), [1.05, a.distance(b)], Evidence::Inferred)); }
+        if !on || !site.owns_near(m) { continue; }
+        props.push(prop(Model::Railing, m, yaw(land), [1.05, a.distance(b)], Evidence::Inferred));
+        // A promenade is lit, on its railing.
+        if i % 7 == 3 && rail(i + 1) == Rail::Yes && !openings.lamps.any(m, 30.) && site.asphalt.nearest(m, 3.).is_none() {
+            props.push(prop(Model::Lantern, a + land * INSET, yaw(land), [4.2, 0.48], Evidence::Procedural));
+        }
     }
     // Stones along the edge, over what the paving leaves open.
     let mut i = 0;
@@ -213,5 +222,83 @@ pub fn mapped(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
         let m = (a + b) / 2.;
         if !site.free(m, CLEAR.min(0.25), 0.05, height) { continue; }
         out.push(prop(Model::Railing, m, yaw((b - a).perp()), [height, a.distance(b)], f.evidence));
+    }
+}
+
+/// Runs of at least three where `yes` holds, as ranges of indices.
+fn runs(yes: &[bool]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut at = 0;
+    yes.chunk_by(|a, b| a == b).filter_map(move |c| {
+        at += c.len();
+        (c[0] && c.len() > 2).then(|| at - c.len()..at)
+    })
+}
+
+/// A wall that holds up the ground on one side: as high as the terrain has
+/// it, with a railing where people walk above. False if there is no such drop.
+pub fn retaining(site: &Site, f: &Feature, line: &[P], thickness: f64, props: &mut Vec<Prop>, out: &mut Vec<Barrier>) -> bool {
+    let panels = panels(&site.inputs.frame, line, false, PANEL);
+    // Up the slope, and how high it is on both sides.
+    let sides: Vec<Option<(P, f64, f64)>> = panels.iter().map(|&[a, b]| {
+        let (m, n) = ((a + b) / 2., (b - a).try_normalize()?.perp());
+        if m.abs().max_element() > site.half + 20. || site.keep.within(m, 0.1) || site.asphalt.within(m, 0.3) || site.wet.contains(m) || site.built(m, 0., 1.5) { return None; }
+        let [l, r] = [n, -n].map(|n| site.inputs.terrain.at(m + n * 1.7));
+        let (l, r) = (l?, r?);
+        Some(if l > r { (n, l, r) } else { (-n, r, l) })
+    }).collect();
+    let deep: Vec<bool> = sides.iter().map(|s| s.is_some_and(|s| s.1 - s.2 > STEP)).collect();
+    if !deep.contains(&true) { return false; }
+    for range in runs(&deep) {
+        let line: Vec<P> = panels[range.start][..1].iter().copied().chain(panels[range.clone()].iter().map(|p| p[1])).collect();
+        let top = |i: usize| sides[i.clamp(range.start, range.end - 1)].map_or(0., |s| s.1);
+        let tops: Vec<f64> = line.iter().enumerate().map(|(k, &p)| (top(range.start + k).max(top((range.start + k).saturating_sub(1))) + 0.08).max(site.ground.at(p) + 0.2)).collect();
+        for i in range.clone() {
+            let Some((up, high, low)) = sides[i] else { continue };
+            let [a, b] = panels[i];
+            let m = (a + b) / 2.;
+            if high - low < DROP || ![1., 2.2].iter().any(|&d| site.paved(m + up * d)) { continue; }
+            let k = i - range.start;
+            props.push(Prop { foot: Some((tops[k] + tops[k + 1]) / 2.), ..prop(Model::Railing, m, yaw(up), [1., a.distance(b)], Evidence::Inferred) });
+        }
+        out.push(Barrier { id: f.id, material: Material::Concrete, line, height: 1., thickness, tops });
+    }
+    true
+}
+
+/// Where the ground falls away beside a street: a railing for people on its
+/// sidewalk, or else a crash barrier.
+fn slopes(site: &Site, openings: &Openings, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) {
+    for f in &site.inputs.features {
+        let (Some(line), true) = (line_of(f), one_of(f, "highway", &["primary", "secondary", "tertiary", "unclassified", "residential", "living_street"])) else { continue };
+        let panels = panels(&site.inputs.frame, &line, false, PANEL);
+        for side in [1., -1.] {
+            let edge: Vec<Option<([P; 2], P, bool)>> = panels.iter().map(|&[a, b]| {
+                let m = (a + b) / 2.;
+                if m.abs().max_element() > site.half + 20. { return None; }
+                let (_, i, _) = site.lines.nearest_of(m, 3., |r| site.road(r).id == f.id)?;
+                let road = site.road(i);
+                let out = (b - a).try_normalize()?.perp() * side;
+                // Its sides, as the way runs.
+                let along = at(&road.line, map_core::geom::project(&road.line, m).0)?.1;
+                let walk = if along.perp().dot(out) > 0. { road.left } else { road.right }.sidewalk;
+                let by = road.width / 2. + walk + if walk > 0. { 0.15 } else { 0.5 };
+                let q = m + out * by;
+                let height = |d: f64| site.inputs.terrain.at(q + out * d);
+                let drop = height(-0.5)? - height(2.5)?;
+                let free = !site.asphalt.within(q, 0.3) && !site.asphalt.within(q + out * 3., 0.5) && !site.keep.within(q, 1.5) && !site.wet.within(q, 3.) && site.solids.nearest(q, 4.).is_none()
+                    && !site.solids.contains(q) && openings.fences.nearest(q, 3.).is_none() && openings.ways.nearest(q, 1.7).is_none();
+                (drop > 1.3 && free).then_some(([a + out * by, b + out * by], out, walk > 0.))
+            }).collect();
+            let deep: Vec<bool> = edge.iter().map(Option::is_some).collect();
+            for range in runs(&deep) {
+                let part: Vec<_> = edge[range].iter().flatten().copied().collect();
+                if part.iter().filter(|p| p.2).count() * 2 > part.len() {
+                    props.extend(part.iter().map(|&([a, b], out, _)| prop(Model::Railing, (a + b) / 2., yaw(-out), [1.05, a.distance(b)], Evidence::Inferred)));
+                } else {
+                    let line = part.iter().map(|p| p.0[0]).chain(part.last().map(|p| p.0[1])).collect();
+                    barriers.push(Barrier { id: f.id, material: Material::Metal, line, height: 0.75, thickness: 0.1, tops: vec![] });
+                }
+            }
+        }
     }
 }

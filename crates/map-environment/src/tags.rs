@@ -46,6 +46,29 @@ pub fn direction(value: &str) -> Option<f64> {
     degrees.is_finite().then(|| degrees.rem_euclid(360.).to_radians())
 }
 
+/// The first and last year of "1931", "1919..1945", "..1918", "C19" or "~1890".
+/// 0 where it is open.
+pub fn years(value: &str) -> [u32; 2] {
+    let one = |v: &str| {
+        let v = v.trim().trim_start_matches(['~', '<', '>']).trim_start_matches("before ").trim_start_matches("after ");
+        if let Some(century) = v.strip_prefix('C').and_then(|c| c.parse::<u32>().ok()) { return [(century.max(1) - 1) * 100 + 1, century * 100]; }
+        let year = v.get(..4).and_then(|y| y.parse::<u32>().ok()).unwrap_or(0);
+        if v.ends_with("0s") { [year, year + 9] } else { [year; 2] }
+    };
+    match value.split_once("..") {
+        Some((a, b)) => [one(a)[0], one(b)[1]],
+        None if value.starts_with(['<', 'b']) => [0, one(value)[1]],
+        None if value.starts_with(['>', 'a']) => [one(value)[0], 0],
+        None => one(value),
+    }
+}
+
+/// One for them all, if any is known.
+pub fn year(value: &str) -> Option<i32> {
+    let [a, b] = years(value);
+    [(a + b) / 2, a.max(b)][usize::from(a == 0 || b == 0)].try_into().ok().filter(|y| *y > 0)
+}
+
 /// 0xRRGGBB from a hex value or a name.
 pub fn colour(value: &str) -> Option<u32> {
     let value = value.split(';').next()?.trim().to_lowercase();
@@ -123,6 +146,9 @@ mod tests {
         assert!(channels(colour("darkred").unwrap())[0] < channels(colour("red").unwrap())[0]);
         assert_eq!(direction("90"), direction("E"));
         assert_eq!(direction("up"), None);
+        assert_eq!(["1931", "1919..1945", "..1918", "2016..", "C19", "1890s", "before 1900", "old"].map(years),
+            [[1931, 1931], [1919, 1945], [0, 1918], [2016, 0], [1801, 1900], [1890, 1899], [0, 1900], [0, 0]]);
+        assert_eq!([year("..1918"), year("1919..1945"), year("old")], [Some(1918), Some(1932), None]);
         let c = channels(plausible(0xff0000));
         assert!(c[0] - c[1] < 100.);
     }

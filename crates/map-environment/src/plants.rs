@@ -118,7 +118,7 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         let Some(at) = site.beside(p, CLEAR, 1.6) else { continue };
         if !site.free(at, CLEAR - 0.01, 0.35, 3.) { continue; }
         mapped.push(at, 0);
-        if !site.owns(at) || taken.any(at, 0.7) { continue; }
+        if !site.owns_near(at) || taken.any(at, 0.7) { continue; }
         let seed = hash(f.id.0, 30);
         if shrub {
             let h = length(f, "height").unwrap_or(between(seed, 1, 0.9, 1.7)).min(4.);
@@ -145,7 +145,7 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         }
         if chance(seed, 3) >= thin { continue; }
         rows.push(at, 0);
-        if !site.owns(at) || taken.any(at, 0.7) { continue; }
+        if !site.owns_near(at) || taken.any(at, 0.7) { continue; }
         let model = kind(f).map_or(Model::TreeBroadleaf, |k| k.0);
         place(at, seed, model, [height, width * (1. + 0.5 * (1. - thin))], Evidence::Measured);
     }
@@ -161,7 +161,7 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
             let Some(at) = map_core::geom::at(&line, s).and_then(|(p, _)| site.beside(p, CLEAR, 1.6)) else { continue };
             if scan.covers(at) || mapped.any(at, 3.5) || !site.free(at, CLEAR - 0.01, 0.35, 3.) { continue; }
             rows.push(at, 0);
-            if !site.owns(at) || taken.any(at, 0.7) { continue; }
+            if !site.owns_near(at) || taken.any(at, 0.7) { continue; }
             place(at, seed, model, [height, width].map(|v| v * between(seed, 3, 0.88, 1.1)), Evidence::Inferred);
         }
     }
@@ -237,13 +237,13 @@ fn fill(site: &Site, scan: &Scan, planted: impl Fn(P, f64) -> bool, taken: impl 
             _ => {}
         }
     }
-    let half = P::splat(site.half);
-    for (x, y) in lattice.cells([-half, half], site.half - frame.side / 2. + lattice.step()) {
+    let half = P::splat(site.half + 20.);
+    for (x, y) in lattice.cells([-half, half], half.x - frame.side / 2. + lattice.step()) {
         let seed = lattice.seed(x, y);
         let jitter = P::new(chance(seed, 1), chance(seed, 2)) - 0.5;
         let p = lattice.middle(x, y) + jitter * 0.8 * lattice.step();
         // What a scan didn't find isn't there.
-        if !site.owns(p) || scan.covers(p) { continue; }
+        if !site.owns_near(p) || scan.covers(p) { continue; }
         let found = areas.containing(p);
         let seen = site.inputs.photo.as_ref().and_then(|photo| canopy(photo, p));
         if found.is_empty() && seen != Some(true) { continue; }

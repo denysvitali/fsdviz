@@ -49,10 +49,13 @@ fn town() -> SemanticTile {
         ],
         props: vec![
             prop(Model::TreeConifer, 0, Evidence::Measured), prop(Model::Bench, 0, Evidence::Mapped), prop(Model::Lamp, 1571, Evidence::Surveyed),
-            prop(Model::Lamp, 0, Evidence::Procedural), prop(Model::TrafficLight, 0, Evidence::Inferred),
+            prop(Model::Lamp, 0, Evidence::Procedural), prop(Model::Railing, 0, Evidence::Inferred), prop(Model::TrafficLight, 0, Evidence::Inferred),
         ],
         tracks: vec![proto::Track { line: Some(Line::new([[0, HALF], [EDGE, HALF]])), gauge_mm: 1000, bridge: false }],
-        ..Default::default()
+        wires: vec![
+            proto::Wire { line: Some(Line::new([[0, HALF], [HALF, HALF], [EDGE, HALF]])), height_cm: vec![550, 560, 300], contact: true, evidence: Evidence::Inferred as i32 },
+            proto::Wire { line: Some(Line::new([[0, 0], [EDGE, 0]])), height_cm: vec![800, 800], contact: false, evidence: Evidence::Procedural as i32 },
+        ],
     }
 }
 
@@ -72,7 +75,9 @@ fn a_tile_becomes_the_details_of_the_other_sources() {
     let region = d.regional.unwrap();
     // The bench faces north, the lamp reaches east.
     let halves: Vec<_> = region.furniture.iter().map(|f| (f.kind, f.half.map(|v| (v * 100.).round()))).collect();
-    assert_eq!(halves, [(Item::Bench, [-100., 0.]), (Item::Lamp, [9., 0.])]);
+    assert_eq!(halves, [(Item::Bench, [-100., 0.]), (Item::Lamp, [9., 0.]), (Item::Railing, [-100., 0.])]);
+    // Spans that are made up stay out, and so does what hangs too low.
+    assert_eq!(region.wires, [Wire { ends: [[0., 0.5], [0.5, 0.5]], heights: [5.5, 5.6], contact: true }]);
     let [paint] = &region.paint[..] else { panic!("{:?}", region.paint) };
     assert_eq!(paint.colour, Colour::Yellow);
     assert!((area(&paint.points) - 2. * (0.25 - 1. / 64.)).abs() < 1e-9, "the hole stays open");
@@ -95,6 +100,7 @@ fn an_empty_or_broken_tile_hides_nothing() {
         |t| t.paint[0].polygon = None,
         |t| t.crossings[0].x = -1,
         |t| t.props[0].y = i32::MIN,
+        |t| t.wires[0].height_cm.truncate(1),
         |t| t.buildings[0].polygon.as_mut().unwrap().rings[0].y = differences([i32::MAX, i32::MIN, 0, 7]),
         |t| t.props = vec![t.props[0]; PROPS + 1],
     ] {

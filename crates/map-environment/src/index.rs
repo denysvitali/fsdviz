@@ -259,7 +259,7 @@ pub fn panels(frame: &Frame, line: &[P], closed: bool, size: f64) -> Vec<[P; 2]>
     let mark = |i: usize| { let (lat, lon) = frame.unproject(points[i]); map_core::Id::derived("panel", lat, lon).0 };
     let anchor = |i: usize| {
         let (a, b) = (points[i] - points[(i + n - 1) % n], points[(i + 1) % n] - points[i]);
-        a.angle_to(b).abs() > 0.45 || mark(i) % 5 == 0
+        a.angle_to(b).abs() > 0.45 || mark(i).is_multiple_of(5)
     };
     let mut at: Vec<usize> = (0..n).filter(|&i| !closed && (i == 0 || i == n - 1) || anchor(i)).collect();
     if at.is_empty() { at.push((0..n).min_by_key(|&i| mark(i)).unwrap_or(0)); }

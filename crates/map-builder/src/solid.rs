@@ -1,9 +1,9 @@
 //! Things that stand up: walls, buildings, bridges and tunnels.
 use crate::drape::{cells, stations, Builder, Local, Surface};
 use map_core::geom::{self, bounds, length, offset};
-use map_core::{Barrier, Building, Deck, Geometry, Inputs, Platform, Polygon, Roof, Shape, Structure, P};
+use map_core::{Barrier, Building, Deck, Geometry, Inputs, Platform, Polygon, Roof, Shape, Structure, Wire, P};
 use map_format::mesh::Vertex;
-use map_format::proto::{Material, Run};
+use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
 pub type Meshes = BTreeMap<i32, Builder>;
@@ -153,6 +153,16 @@ impl<'a> Around<'a> {
     }
 }
 
+fn ground(usage: &str) -> GroundFloor {
+    match usage {
+        "" => GroundFloor::Unknown,
+        "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "ice_cream" | "biergarten" | "food_court" => GroundFloor::Food,
+        "bank" | "post_office" | "bureau_de_change" | "cinema" | "theatre" | "library" | "clinic" | "doctors" | "dentist" | "veterinary" | "kindergarten"
+        | "office" => GroundFloor::Service,
+        _ => GroundFloor::Shop,
+    }
+}
+
 pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &Around, b: &Building) {
     let Some(ring) = b.polygon.rings.first().filter(|r| r.len() > 2) else { return };
     let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
@@ -166,7 +176,8 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     let material = if b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
     let walls = mesh(meshes, material);
     let facade = material == Material::Facade;
-    walls.begin(Run { rgb: b.wall_rgb, front: if facade { b.front as i32 } else { 0 }, levels: if facade { b.levels } else { 0 }, ..Default::default() });
+    let looks = Run { rgb: b.wall_rgb, ..Default::default() };
+    walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
     for ring in &b.polygon.rings {
         let mut along = 0.;
         for i in 0..ring.len() {
@@ -223,24 +234,34 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
 pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier) {
     let half = b.thickness.max(0.04) / 2.;
     let out = mesh(meshes, b.material);
-    let top = |p: P| {
-        let (station, _) = geom::project(&b.line, p);
-        let mut along = 0.;
-        for (w, h) in b.line.windows(2).zip(b.tops.windows(2)) {
-            let n = w[0].distance(w[1]);
-            if station <= along + n && n > 0. { return h[0] + (h[1] - h[0]) * (station - along) / n; }
-            along += n;
-        }
-        b.tops[b.tops.len() - 1]
-    };
     for part in local.shape().clip(&b.line, true) {
         for w in part.windows(2) {
             let side = (w[1] - w[0]).normalize_or_zero().perp() * half;
             if side == P::ZERO { continue; }
             for s in stations(surface, w[0], w[1]).windows(2) {
                 let low = [s[0], s[1]].map(|p| surface.at(p) - 0.1);
-                let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [s[0], s[1]].map(top) };
+                let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [s[0], s[1]].map(|p| geom::value(&b.line, &b.tops, p)) };
                 block(out, local, [s[0], s[1]], side, low, high);
+            }
+        }
+    }
+}
+
+/// Thin prisms, straight between a wire's points. Cut at the tile's edge.
+pub fn wire(meshes: &mut Meshes, local: &Local, w: &Wire, foot: impl Fn(P) -> f64) {
+    let out = mesh(meshes, Material::Metal);
+    let r = if w.contact { 0.013 } else { 0.009 };
+    let tops: Vec<f64> = w.line.iter().zip(&w.heights).map(|(p, h)| foot(*p) + h).collect();
+    for part in local.shape().clip(&w.line, true) {
+        for e in part.windows(2) {
+            let side = (e[1] - e[0]).normalize_or_zero().perp() * r;
+            out.edge();
+            let ring = |p: P| { let h = geom::value(&w.line, &tops, p); [local.at(p, h + r), local.at(p + side, h - r), local.at(p - side, h - r)] };
+            let (a, b) = (ring(e[0]), ring(e[1]));
+            for k in 0..3 {
+                let next = (k + 1) % 3;
+                out.face([a[k], a[next], b[next]], 0x33383b);
+                out.face([a[k], b[next], b[k]], 0x33383b);
             }
         }
     }

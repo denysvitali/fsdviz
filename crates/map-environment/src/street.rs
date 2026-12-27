@@ -1,5 +1,5 @@
-//! Lamps, signs, benches and whatever else stands beside a road, and barriers.
-use crate::index::{chance, hash, stations, yaw, Points};
+//! Signals, signs, benches and whatever else stands beside a road, and barriers.
+use crate::index::{stations, yaw, Points};
 use crate::tags::{direction, hidden, length, one_of, yes};
 use crate::{edges, prop, Site, CLEAR};
 use map_core::geom::{at, project, simplify, slice};
@@ -10,13 +10,11 @@ pub fn props(site: &Site) -> Vec<Prop> {
     signals(site, &mut out);
     crossing_signs(site, &mut out);
     furniture(site, &mut out);
-    lamps(site, &mut out);
-    out.retain(|p| site.owns(p.at));
     out
 }
 
 /// Clockwise from the direction of travel.
-fn right(d: P) -> P {
+pub fn right(d: P) -> P {
     -d.perp()
 }
 
@@ -37,7 +35,7 @@ fn directions(road: &Road) -> &'static [f64] {
     if road.oneway { &[1.] } else { &[1., -1.] }
 }
 
-fn is_street(road: &Road) -> bool {
+pub fn is_street(road: &Road) -> bool {
     road.structure == Structure::Ground && !matches!(road.class.as_str(), "footway" | "path" | "cycleway" | "steps" | "track" | "pedestrian" | "bridleway" | "corridor")
 }
 
@@ -197,69 +195,6 @@ fn racks(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
     }
 }
 
-fn lamps(site: &Site, out: &mut Vec<Prop>) {
-    let mut mapped = Points::default();
-    for f in &site.inputs.features {
-        let Geometry::Point(p) = f.geometry else { continue };
-        if !f.is("highway", "street_lamp") || hidden(f) { continue; }
-        mapped.push(p, 0);
-        if one_of(f, "support", &["wall", "wall_mounted", "ceiling", "suspended", "catenary"]) || one_of(f, "lamp_mount", &["wall", "wall_mounted", "ceiling", "suspended"]) { continue; }
-        let Some(q) = site.beside(p, CLEAR, 2.5) else { continue };
-        let near = site.lines.nearest(q, 25.);
-        let usual = near.map_or(4.5, |(_, i, _)| mast(&site.road(i).class));
-        let height = length(f, "height").filter(|h| (2.0..30.).contains(h)).unwrap_or(usual);
-        if !site.free(q, CLEAR - 0.01, 0.2, height) { continue; }
-        let d = f.tag("light:direction").or_else(|| f.tag("direction")).and_then(direction)
-            .or_else(|| near.and_then(|n| (n.0 - q).try_normalize()).map(yaw)).unwrap_or(0.);
-        out.push(prop(Model::Lamp, q, d, [height, height * 0.2], f.evidence));
-    }
-    let mut placed = Points::default();
-    for p in out.iter() { placed.push(p.at, 0); }
-    // Along whole ways, not roads: where those are cut may depend on ways that
-    // only one of two units knows.
-    for f in &site.inputs.features {
-        let (Geometry::Line(nodes), Some(class)) = (&f.geometry, f.tag("highway")) else { continue };
-        let lit = f.tag("lit");
-        let street = matches!(class, "primary" | "secondary" | "tertiary" | "unclassified" | "residential" | "living_street");
-        if lit == Some("no") || !street && (lit.is_none() || matches!(class, "service" | "footway" | "path" | "cycleway" | "steps")) { continue; }
-        let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
-        let height = mast(class);
-        let coin = chance(hash(f.id.0, 40), 0) < 0.5;
-        for (i, s) in stations(&site.inputs.frame, &line, height * 4.2).into_iter().enumerate() {
-            let found = [0., 2.5, -2.5, 5., -5.].into_iter().find_map(|shift| {
-                let (p, along) = at(&line, s + shift)?;
-                let (p, i_road, _) = site.lines.nearest_of(p, 6., |r| site.road(r).id == f.id)?;
-                let road = site.road(i_road);
-                if !is_street(road) || road.unpaved || lit.is_none() && road.speed > 60 { return None; }
-                // Sides as the way runs, which a one-way road may not.
-                let turned = at(&road.line, project(&road.line, p).0)?.1.dot(along) < 0.;
-                let (left, right) = if turned { (road.right, road.left) } else { (road.left, road.right) };
-                let left = match (left.sidewalk > 0., right.sidewalk > 0.) { (true, false) => true, (false, true) => false, _ => coin };
-                // Wide roads have them on both sides in turn.
-                let left = left != (road.width > 11. && i % 2 == 1);
-                let q = site.beside(p + along.perp() * if left { 1. } else { -1. } * (road.width / 2. + CLEAR + 0.1), CLEAR, 1.2)?;
-                site.free(q, CLEAR - 0.01, 0.3, height).then(|| (q, (p - q).normalize_or_zero()))
-            });
-            let Some((q, d)) = found else { continue };
-            let urban = lit.is_some() || site.solids.nearest(q, 35.).is_some();
-            if !urban || mapped.any(q, 60.) || placed.any(q, height * 2.2) { continue; }
-            placed.push(q, 0);
-            out.push(prop(Model::Lamp, q, yaw(d), [height, height * 0.2], Evidence::Procedural));
-        }
-    }
-}
-
-/// The usual height of a road's lamps.
-fn mast(class: &str) -> f64 {
-    match class {
-        "motorway" | "trunk" => 11.,
-        "primary" | "secondary" => 9.,
-        "tertiary" | "unclassified" => 7.5,
-        "footway" | "path" | "pedestrian" | "cycleway" | "steps" | "living_street" => 4.5,
-        _ => 6.,
-    }
-}
-
 /// Material, height and thickness.
 fn barrier(f: &Feature) -> Option<(Material, f64, f64)> {
     let (material, height, thickness) = match f.tag("barrier")? {
@@ -281,6 +216,14 @@ pub fn barriers(site: &Site, props: &mut Vec<Prop>) -> Vec<Barrier> {
     let mut out = vec![];
     for f in &site.inputs.features {
         if hidden(f) || yes(f, "bridge") || yes(f, "tunnel") { continue; }
+        if let (true, Geometry::Area(basin)) = (f.is("amenity", "fountain"), &f.geometry) {
+            // Around the water of a larger one.
+            let line: Vec<P> = basin.rings[0].iter().chain(basin.rings[0].first()).copied().collect();
+            if basin.area() > 6. && site.wet.within(line[0], 0.1) && line.iter().all(|&p| p.abs().max_element() < site.half + 60. && !site.asphalt.contains(p)) {
+                out.push(Barrier { id: f.id, material: Material::Concrete, line, height: 0.5, thickness: 0.4, tops: vec![] });
+            }
+            continue;
+        }
         if edges::is_railing(f) {
             edges::mapped(site, f, props);
             continue;
@@ -292,6 +235,7 @@ pub fn barriers(site: &Site, props: &mut Vec<Prop>) -> Vec<Barrier> {
             Geometry::Point(_) => continue,
         };
         for line in lines {
+            if f.is("barrier", "retaining_wall") && edges::retaining(site, f, &line, thickness, props, &mut out) { continue; }
             // About a metre each, from the line's own start.
             let total = map_core::geom::length(&line);
             let n = (total * site.inputs.frame.scale(line[0])).ceil().max(1.);

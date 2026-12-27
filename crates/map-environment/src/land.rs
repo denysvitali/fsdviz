@@ -266,15 +266,16 @@ pub fn water(inputs: &Inputs, ground: &Ground) -> Vec<(Shape, f64)> {
         let Some(still) = water_area(f, polygon) else { continue };
         let shape = Shape(vec![polygon.clone()]).and(&window);
         if shape.is_empty() { continue; }
-        if still { lakes.push((polygon.area(), f.id, shape)); } else { rivers.extend(shape.0); }
+        // A fountain's basin stands on the ground.
+        if still { lakes.push((polygon.area(), f.id, shape, if f.is("amenity", "fountain") { 0.38 } else { 0. })); } else { rivers.extend(shape.0); }
     }
     lakes.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let mut out: Vec<(Shape, f64)> = vec![];
     let mut taken = Shape::default();
-    for (_, _, shape) in lakes {
+    for (_, _, shape, raised) in lakes {
         let shape = shape.minus(&taken);
         if shape.is_empty() { continue; }
-        out.push((shape.clone(), level(inputs, &shape, height)));
+        out.push((shape.clone(), level(inputs, &shape, height) + raised));
         taken = taken.or(&shape);
     }
     let rivers = Shape::union(rivers).minus(&taken);

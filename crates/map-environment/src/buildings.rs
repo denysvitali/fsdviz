@@ -1,7 +1,7 @@
 //! Volumes from footprints, with what tags leave open filled in from the use,
 //! the size and the neighbours.
 use crate::index::{between, chance, hash, Blocks, Points, Segments};
-use crate::tags::{channels, colour, hidden, length, metres, one_of, pack, plausible};
+use crate::tags::{channels, colour, hidden, length, metres, one_of, pack, plausible, year, years};
 use map_core::geom::{bounds, overlaps, ring_area, simplify, stroke, Cap};
 use map_core::{Building, Country, Evidence, Feature, Front, Geometry, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
 use std::collections::BTreeMap;
@@ -77,6 +77,7 @@ pub fn build(inputs: &Inputs, roads: &Roads, asphalt: &Segments, blocks: &Blocks
         let building = describe(inputs, v, near);
         clear(building, &passages, asphalt, blocks, &mut out, &mut notes);
     }
+    ground_floors(inputs, &mut out);
     (out, notes)
 }
 
@@ -201,6 +202,40 @@ fn register(inputs: &Inputs, volumes: &mut [Volume]) {
     }
 }
 
+/// What the ground floor sells or serves, and how much it shows: shops have
+/// windows, offices rarely.
+fn trade(f: &Feature) -> Option<(u8, &str)> {
+    if hidden(f) || one_of(f, "amenity", &["parking", "bicycle_parking", "shelter"]) { return None; }
+    let is = |key: &str| f.tag(key).filter(|v| !matches!(*v, "no" | "vacant" | "yes"));
+    let amenity = |list: &[&str]| f.tag("amenity").filter(|a| list.contains(a));
+    is("shop").map(|v| (0, v)).or_else(|| f.is("shop", "yes").then_some((0, "shop")))
+        .or_else(|| amenity(&FOOD).map(|v| (1, v)))
+        .or_else(|| amenity(&["bank", "pharmacy", "post_office", "bureau_de_change", "cinema", "theatre", "library", "nightclub", "marketplace", "clinic", "doctors", "dentist", "veterinary", "kindergarten"]).map(|v| (2, v)))
+        .or_else(|| is("craft").map(|v| (2, v))).or_else(|| is("office").map(|_| (3, "office"))).or_else(|| is("healthcare").map(|_| (3, "clinic")))
+}
+
+pub const FOOD: [&str; 8] = ["restaurant", "cafe", "bar", "pub", "fast_food", "ice_cream", "biergarten", "food_court"];
+
+/// From what is mapped in a building or just outside its door.
+fn ground_floors(inputs: &Inputs, out: &mut [Building]) {
+    let mut walls = Segments::new(&inputs.frame);
+    for (i, b) in out.iter().enumerate() { if b.min_height < 0.5 { walls.area(&b.polygon.rings, i as u32); } }
+    let mut best: BTreeMap<u32, (u8, Id, &str)> = BTreeMap::new();
+    for f in &inputs.features {
+        let Some((rank, value)) = trade(f) else { continue };
+        let owners = match &f.geometry {
+            Geometry::Point(p) => match &walls.containing(*p)[..] { [] => walls.nearest(*p, 2.5).map(|n| n.1).into_iter().collect(), all => all.to_vec() },
+            Geometry::Area(a) => walls.containing(interior(a)),
+            Geometry::Line(_) => continue,
+        };
+        for i in owners {
+            let new = (rank, f.id, value);
+            best.entry(i).and_modify(|old| if new < *old { *old = new }).or_insert(new);
+        }
+    }
+    for (i, (.., value)) in best { out[i as usize].ground_use = value.into(); }
+}
+
 /// A point inside, near the middle.
 pub fn interior(polygon: &Polygon) -> P {
     let middle = polygon.centroid();
@@ -286,7 +321,7 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
         _ if tiled && compact && size.y <= 22. => if boxy && size.y <= 14. && chance(seed, 5) < 0.4 { Roof::Gabled } else { Roof::Hipped },
         // A modern block says so by its depth and length.
         _ if is_dwelling(usage) && size.y <= 16. && size.x < 60. => {
-            let flat = match v.tag("start_date").and_then(|y| y.get(..4)?.parse::<i32>().ok()) {
+            let flat = match v.tag("start_date").and_then(year) {
                 Some(year) if year >= 1965 => if is_house(usage) { 0.25 } else { 0.65 },
                 Some(_) => 0.06,
                 None => if is_house(usage) { 0.12 } else if area > 350. { 0.45 } else { 0.2 },
@@ -330,14 +365,15 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     Building {
         id: v.id, polygon: v.polygon.clone(), height: total, min_height: base, levels: levels.round() as u32, roof: if rise < 0.3 { Roof::Flat } else { roof },
         roof_height: if rise < 0.3 { 0. } else { rise }, wall_rgb, roof_rgb, front: front(v, usage, [south, rise >= 0.3, church], levels, seed), usage: usage.into(), height_evidence: evidence,
-        levels_evidence: Evidence::Inferred, ground_use: String::new(), built: [0; 2],
+        levels_evidence: if v.levels().is_some() && levels > 0. { v.levels_evidence } else { Evidence::Inferred }, ground_use: String::new(),
+        built: v.tag("start_date").map_or([0; 2], years),
     }
 }
 
 /// What people built for this use, then and there. Without a year a pitched
 /// roof speaks for an old house.
 fn front(v: &Volume, usage: &str, [south, sloped, church]: [bool; 3], levels: f64, seed: u64) -> Front {
-    let year = v.tag("start_date").and_then(|y| y.get(..4)?.parse::<i32>().ok());
+    let year = v.tag("start_date").and_then(year);
     let old = year.map_or(sloped, |y| y < 1945);
     let modern = |glass: f64| if chance(seed, 8) < glass { Front::Glass } else if chance(seed, 9) < 0.6 { Front::Modern } else { Front::Plain };
     match v.tag("building:material") {
