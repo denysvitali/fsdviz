@@ -1,6 +1,7 @@
 // Free navigation doesn't need the replay engine, decoders or car models.
 const params = new URLSearchParams(location.search);
-const page = params.has("map") && !params.has("url") ? import("./map/explore") : import("./replay");
+const page = !params.has("map") || params.has("url") ? import("./replay")
+  : params.has("street") ? import("./map/street/view") : import("./map/explore");
 page.catch((error) => {
   const root = document.getElementById("root")!;
   root.textContent = `Could not open viewer · ${error} `;

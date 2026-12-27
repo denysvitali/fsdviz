@@ -1,0 +1,129 @@
+import * as T from "three";
+import { loadScene } from "./scene";
+import { toTile } from "../riva";
+import "../explore.css";
+import "./view.css";
+
+document.title = "Riva Vincenzo Vela · FSD Replay";
+const root = document.getElementById("root")!;
+root.innerHTML = `
+  <canvas id="streetview" aria-label="Lugano waterfront. Drag to look around. W and S move."></canvas>
+  <div id="status" class="glass" role="status">Loading Riva Vincenzo Vela…</div>
+  <nav class="places glass"><a href="?map" title="Back to map">← Map</a><strong>Riva Vincenzo Vela</strong></nav>
+  <div class="glass actions"><button id="turn" title="Look the other way">↻ 180°</button></div>
+  <div class="glass ride">
+    <button id="play">Ride</button>
+    <input type="range" step="0.1" aria-label="Position on the waterfront">
+    <button id="reset">Ahead</button>
+  </div>
+  <a id="compare" class="glass" target="_blank" rel="noopener noreferrer">Google Street View ↗</a>
+  <div id="credit">© swisstopo · Mapterhorn · MU Cantone Ticino · OpenStreetMap contributors</div>`;
+const canvas = document.querySelector("canvas")!;
+const renderer = new T.WebGLRenderer({ canvas, antialias: true });
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = T.PCFShadowMap;
+renderer.setPixelRatio(Math.min(1.6, devicePixelRatio));
+const camera = new T.PerspectiveCamera(62, 1, 0.08, 8000);
+const scene = new T.Scene();
+const slider = document.querySelector("input")!;
+const compare = document.getElementById("compare") as HTMLAnchorElement;
+const play = document.getElementById("play")!;
+const status = document.getElementById("status")!;
+const keys = new Set<string>();
+let yaw = 0,
+  pitch = -0.035,
+  riding = false,
+  last = 0,
+  frame = 0;
+let drag: { x: number; y: number } | undefined;
+const { route, update } = await loadScene(scene);
+slider.min = "52";
+slider.max = String(route.length - 37);
+slider.value = String(Number(location.hash.slice(1)) || 181);
+status.hidden = true;
+function draw(time: number) {
+  frame = 0;
+  const dt = Math.min(0.1, (time - last) / 1000);
+  last = time;
+  const axis = (a: string, b: string) => Number(keys.has(a)) - Number(keys.has(b));
+  const speed = axis("w", "s") * 7 + (riding ? 5 : 0);
+  if (speed) slider.value = String(Number(slider.value) + dt * speed);
+  if (riding && slider.value === slider.max) ride(false);
+  yaw += axis("a", "d") * dt;
+  const f = Number(slider.value),
+    i = Math.floor(f);
+  const [x, y, z, nx, nz] = route[i].map((v, k) => T.MathUtils.lerp(v, route[i + 1][k], f - i));
+  camera.position.set(x + nx * 1.6, y + 2.35, z + nz * 1.6);
+  camera.rotation.set(pitch, Math.atan2(-nz, nx) + yaw, 0, "YXZ");
+  const [u, v] = toTile(camera.position.x, camera.position.z);
+  const lng = (u / 65536) * 360 - 180;
+  const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * v) / 65536))) * 180) / Math.PI;
+  const bearing = Math.round((-camera.rotation.y * 180) / Math.PI + 360) % 360;
+  compare.href =
+    "https://www.google.com/maps/@?api=1&map_action=pano" +
+    `&viewpoint=${lat.toFixed(7)},${lng.toFixed(7)}&heading=${bearing}&pitch=${Math.round((pitch * 180) / Math.PI)}&fov=90`;
+  update(camera);
+  renderer.render(scene, camera);
+  if (riding || keys.size) request();
+}
+function request() {
+  if (!frame) frame = requestAnimationFrame(draw);
+}
+function ride(active: boolean) {
+  riding = active;
+  play.textContent = active ? "Pause" : "Ride";
+  request();
+}
+function resize() {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  request();
+}
+slider.oninput = () => ride(false);
+slider.onchange = () => history.replaceState(null, "", "#" + slider.value);
+play.onclick = () => {
+  if (slider.value === slider.max) slider.value = slider.min;
+  ride(!riding);
+};
+document.getElementById("turn")!.onclick = () => {
+  yaw += Math.PI;
+  request();
+};
+document.getElementById("reset")!.onclick = () => {
+  yaw = 0;
+  pitch = -0.035;
+  request();
+};
+canvas.onpointerdown = (e) => {
+  canvas.setPointerCapture(e.pointerId);
+  drag = { x: e.clientX, y: e.clientY };
+};
+canvas.onpointermove = (e) => {
+  if (!drag) return;
+  yaw += (e.clientX - drag.x) * 0.004;
+  pitch = Math.max(-1.3, Math.min(1.3, pitch + (e.clientY - drag.y) * 0.004));
+  drag = { x: e.clientX, y: e.clientY };
+  request();
+};
+canvas.onlostpointercapture = () => (drag = undefined);
+canvas.onwheel = (e) => {
+  slider.value = String(Number(slider.value) - e.deltaY * 0.035);
+  ride(false);
+};
+window.onkeydown = (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const key = e.key.toLowerCase();
+  if (key === "escape") ride(false);
+  if (["w", "a", "s", "d"].includes(key)) {
+    keys.add(key);
+    ride(false);
+  }
+};
+window.onkeyup = (e) => keys.delete(e.key.toLowerCase());
+window.onblur = () => {
+  keys.clear();
+  ride(false);
+};
+window.onresize = resize;
+resize();

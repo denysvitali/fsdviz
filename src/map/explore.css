@@ -56,3 +56,12 @@
   #fly { padding:0 9px; }
   #here { max-width:calc(100vw - 245px); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 }
+#street { font-weight:650; margin:0 6px; }
+@media(max-width:530px) {
+  #street { margin:0 3px 0 0; }
+  #here { max-width:calc(100vw - 305px); }
+}
+@media(max-width:360px) {
+  #help { display:none; }
+  #here { max-width:calc(100vw - 260px); }
+}

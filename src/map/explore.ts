@@ -1,3 +1,5 @@
+import { architecture } from "./buildings";
+import { aerial } from "./imagery";
 import { trees } from "./trees";
 import { MercatorCoordinate, LngLat, Map as MapView, NavigationControl, ScaleControl, addProtocol, setWorkerUrl } from "maplibre-gl";
 import worker from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
@@ -27,18 +29,20 @@ root.innerHTML = `
     </form>
   </section>
   <div class="actions glass">
+    <button id="street" title="Explore Riva Vincenzo Vela">Street</button>
     <button id="fly" aria-pressed="false">Fly</button>
     <button id="layers" aria-label="Layers" aria-expanded="false" aria-controls="options">${icon("m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5")}</button>
     <button id="help" aria-label="Controls" aria-expanded="false" aria-controls="guide">${icon("M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9a3 3 0 116 0c0 2-3 2-3 5m0 3v.1")}</button>
   </div>
   <section class="glass panel" id="options" hidden>
     <h2>Map layers</h2>
-    <label><input id="photo" type="checkbox">Aerial imagery</label>
+    <label><input id="photo" type="checkbox" checked>Aerial imagery</label>
     <label><input id="heights" type="checkbox" checked>Terrain</label>
     <label><input id="buildings" type="checkbox" checked>3D buildings</label>
-    <label><input id="trees" type="checkbox" checked>Tree canopy</label>
-    <label><input id="labels" type="checkbox" checked>Place and street names</label>
+    <label><input id="trees" type="checkbox" checked>Lugano survey trees</label>
+    <label><input id="labels" type="checkbox">Place and street names</label>
     <label><input id="survey" type="checkbox" checked>Regional surfaces</label>
+    <small>With imagery, surveyed buildings appear at zoom 16+ in parts of Lugano, Pura and Malcantone. Facades are illustrative.</small>
     <small id="coverage"></small>
   </section>
   <section class="glass panel" id="guide" hidden>
@@ -55,14 +59,19 @@ const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElem
 const status = el("status");
 const catalog = loadCatalog().catch(() => undefined);
 setWorkerUrl(worker);
+addProtocol("ortho", async ({ url }, { signal }) => {
+  const [, z, x, y] = url.match(/^ortho:\/\/tile\/(\d+)\/(\d+)\/(\d+)$/) ?? [];
+  return { data: await aerial(Number(z), Number(x), Number(y), signal) };
+});
 addProtocol("surfaces", async ({ url }, { signal }) => {
   const [, x, y] = url.match(/^surfaces:\/\/tile\/14\/(\d+)\/(\d+)$/) ?? [];
   const path = (await catalog)?.(Number(x), Number(y));
   return { data: path ? await readSurface(path, signal) : new ArrayBuffer(0) };
 });
 const map = new MapView({
-  attributionControl: { compact: true, customAttribution: '<a href="https://source.coop/tge-labs/meta-chm-v2">Canopy © Meta, World Resources Institute, Taylor Geospatial</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)' },
+  attributionControl: { compact: true, customAttribution: "swissSURFACE3D © swisstopo" },
   container: "terrain", style: landscape(), ...viewpoint(places[0]), hash: true,
+  canvasContextAttributes: { antialias: devicePixelRatio < 1.5 },
   pixelRatio: Math.min(devicePixelRatio, 2),
   maxPitch: 75, minZoom: 3, maxZoom: 20, maxTileCacheSize: 128,
   transformRequest: url => ({ url, referrerPolicy: "no-referrer" }),
@@ -72,6 +81,7 @@ const tilt = el("tilt");
 tilt.classList.add("maplibregl-ctrl");
 map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
 map.addControl(new ScaleControl({ maxWidth: 100 }));
+el("street").onclick = () => location.assign("?map&street");
 const stop = flight(map, el("fly"));
 const menus = ["places", "layers", "help"].map(id => {
   const button = el(id);
@@ -149,7 +159,11 @@ function layers() {
   show(["relief"], checked("heights"));
   show(["photo"], checked("photo"));
   show(surveyLayers, checked("survey") && !checked("photo"));
-  show(buildings, checked("buildings"));
+  show(buildings, checked("buildings") && !checked("photo"));
+  const detailed = checked("buildings") && checked("photo") && checked("heights");
+  el<HTMLInputElement>("buildings").disabled = checked("photo") && !checked("heights");
+  if (detailed && !map.getLayer("architecture")) map.addLayer(architecture(map), "street-label");
+  if (!detailed && map.getLayer("architecture")) map.removeLayer("architecture");
   if (checked("trees") && !map.getLayer("trees")) map.addLayer(trees(map), "street-label");
   if (!checked("trees") && map.getLayer("trees")) map.removeLayer("trees");
   show(labels, checked("labels"));

@@ -6,9 +6,43 @@ The browser's full 3D map and Hybrid views stream additional ground polygons whe
 
 [Open the explorer](https://denysvitali.github.io/fsdviz/?map) or choose **Explore the 3D map** on the welcome screen. The place menu accepts decimal latitude and longitude. Drag to move, scroll or pinch to zoom, and right-drag or use two fingers to tilt and rotate. **Fly** cruises forward until you pause, drag or press Escape. Use W/S to move, A/D to steer and Q/E to tilt. Copy the URL to share the camera position.
 
-To compare the road shapes in Lugano, open **Layers** and toggle **Regional surfaces**. Zoom 14 and above uses the same packs as replay. Aerial imagery covers the vector ground layers. Outside the pilots the explorer still shows the general map.
+To compare the road shapes in Lugano, open **Layers**, turn off **Aerial imagery**, then toggle **Regional surfaces**. Zoom 14 and above uses the same packs as replay. Aerial imagery covers the vector ground layers. Outside the pilots the explorer still shows the general map.
 
-The explorer uses [MapLibre GL JS](https://maplibre.org/) and WebGL2. It loads separately from the Rust viewer. Building shapes and heights come from OpenFreeMap, with illustrative roofs. Nearby trees at zoom 15 and above are estimates from canopy heights. The explorer shares the [map providers and credits](scenery.md) and canopy reader with replay. Map requests reveal the area in view to providers. Published surface tiles reuse the replay cache when available, then the browser HTTP cache.
+The explorer uses [MapLibre GL JS](https://maplibre.org/) and WebGL2. It loads separately from the Rust viewer. The default view drapes SWISSIMAGE over terrain inside Switzerland and uses Esri imagery elsewhere. In vector mode the simplified building shapes and heights come from OpenFreeMap. The explorer draws individual trees at zoom 15 and above only in the Lugano area with clearance checks. See the [map providers and credits](scenery.md). Map requests reveal the area in view to providers. Published surface tiles reuse the replay cache when available, then the browser HTTP cache.
+
+### Riva Vincenzo Vela street pilot
+
+[Open the waterfront](https://denysvitali.github.io/fsdviz/?map&street) or select **Street** on the map. **Ride** moves along the street. Drag to look around, use the slider or scroll to move, or use W/S and A/D. **Google Street View** opens a separate page at the current position and heading. No Google images are included. The latest available panorama may differ from the survey.
+
+The street viewer loads one precomputed corridor pack and shared textures on demand through the browser cache. It uses Three.js and WebGL2. The browser decompresses triangle data, places instances, projects shadows and moves the camera. The explorer, street pilot and Rust replay are separate renderers. Their coverage differs.
+
+The offline build samples the 2020 [swissSURFACE3D](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) laser scan © swisstopo, using classified ground returns and vegetation peaks. It fits cross sections to the Ticino survey. Both the map and the street view read the resulting tree positions. The generator leaves a metre of clearance from both surveyed roads and rendered asphalt, including for inferred gaps in the promenade rows. The test reads back the published triangles to check this. Branches can overhang the pavement. Aerial photos can still contain shadows or trees. Markings, street furniture and facade materials are approximate. Trees use camera-facing cutouts. The tree and palazzo textures were made with OpenAI image generation. No recording is needed to rebuild.
+
+The route follows © OpenStreetMap contributors via OpenFreeMap, [ODbL 1.0](https://www.openstreetmap.org/copyright). The derived route and street data are available under that licence in [public/riva](../public/riva/). The distant terrain uses [Mapterhorn](https://mapterhorn.com/attribution) and SWISSIMAGE © swisstopo. See below for the building and street polygon sources.
+
+To rebuild, generate the building packs below first. Extract sheets 2716-1095 and 2717-1095 from the [laser scan collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d) into a temporary folder. Run in the Python environment below.
+
+```sh
+python scripts/surfaces/riva.py /tmp/laser/*.las --survey public/surfaces/*/8599-5828.pbf --out public/riva
+python scripts/surfaces/horizon.py --cache /tmp/relief --out public/riva
+python -m unittest discover scripts/surfaces
+```
+
+The street mesh is gzip-compressed little-endian float32 XYZ and UV per vertex. Material counts in `street.json` give the ordered ranges. The same file lists station frames and prop transforms. The local frame has x east, y up from 272 m and z south. Relief uses a 385 × 385 signed int16 grid with quarter-metre heights. Keep the whole pack together when deploying.
+
+### Surveyed buildings in the aerial view
+
+At zoom 16+ with terrain on, the explorer streams [swissBUILDINGS3D 3.0](https://www.swisstopo.admin.ch/en/landscape-model-swissbuildings3d-3-0-beta) © swisstopo in parts of Lugano, Pura and Malcantone. Roofs sample SWISSIMAGE © swisstopo. Windows, wall materials and foliage are illustrative. Surveys, aerial photos and terrain may differ in age and resolution. At street level expect some seams, objects baked into the imagery and missing details such as guardrails. Outside these samples the aerial view shows terrain and imagery.
+
+To regenerate the pilot, download the 2024 CityGML ZIPs for sheets 1333-33, 1353-11, 1353-12, 1353-13 and 1353-21 from the [swisstopo collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissbuildings3d_3_0). Use the environment below. Build into an empty directory and replace `public/buildings` with the result.
+
+```sh
+python scripts/surfaces/buildings.py /tmp/sheets/*.zip \
+  --bbox 8.942 46.000 8.962 46.012 --bbox 8.855 45.98 8.88 45.996 \
+  --bbox 8.846 46.015 8.866 46.028 --out /tmp/buildings
+```
+
+The building index maps zoom 16 XYZ tile coordinates to content hashes. Each gzip file contains little-endian records with a uint32 vertex count, a float32 floor elevation in metres and that many triangle vertices. Each vertex has signed int16 x and y in 8192 units per tile and a uint16 elevation in 5 cm steps. Buildings belong to the tile of their first vertex. The viewer keeps a 3 × 3 neighbourhood and drops GPU buffers and cancels pending requests on eviction.
 
 ## Coverage and credits
 

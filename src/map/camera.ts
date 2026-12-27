@@ -2,8 +2,9 @@ import type { Map as MapView } from "maplibre-gl";
 
 // Longitude, latitude, zoom, bearing. Public viewpoints, independent of recordings.
 export const places: [string, number, number, number, number][] = [
-  ["Lugano", 8.9521, 46.0034, 16.2, 28],
-  ["Malcantone", 8.8572, 46.0218, 14.5, 114],
+  ["Lugano", 8.95214, 46.00353, 18.1, 54],
+  ["Pura", 8.8678, 45.98735, 18.4, 120],
+  ["Malcantone", 8.8572, 46.0218, 16.8, 114],
   ["Zurich", 8.5423, 47.3725, 16, 165],
   ["Milan", 9.188, 45.4642, 16, 32],
   ["Berlin", 13.403, 52.5205, 16, -32],
@@ -12,7 +13,7 @@ export const places: [string, number, number, number, number][] = [
 ];
 
 export function viewpoint([, lng, lat, zoom, bearing]: typeof places[number]) {
-  return { center: [lng, lat] as [number, number], zoom, bearing, pitch: 65 };
+  return { center: [lng, lat] as [number, number], zoom, bearing, pitch: 69 };
 }
 
 export function coordinates(value: string): [number, number] | undefined {

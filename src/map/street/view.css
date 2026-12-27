@@ -1,0 +1,14 @@
+body{margin:0;background:#172328;overflow:hidden}
+#streetview{display:block;touch-action:none;cursor:grab}
+#streetview:active{cursor:grabbing}
+.places a {padding:0 10px;text-decoration:none;color:#acdafe}
+.places strong{margin:0 14px 0 6px}
+#turn{padding:0 12px}
+.ride{bottom:34px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:10px;padding:6px;max-width:90vw}
+.ride input{width:min(42vw,390px);accent-color:#50a3ff}
+.ride button{width:62px}
+#play{background:#2178ea}
+#credit{position:fixed;bottom:0;left:0;background:#101920b8;color:white;font:10px/14px system-ui;padding:3px 7px}
+@media(max-width:380px){.places strong{font-size:12px;margin:0 6px 0 0}}
+#compare{right:16px;bottom:42px;padding:10px 14px;text-decoration:none;font-size:12px}
+@media(max-width:940px){#compare{top:68px;bottom:auto;right:10px;padding:7px 10px}}

@@ -17,7 +17,9 @@ class SurfaceTests(unittest.TestCase):
     def test_seam_hole_and_duplicate_windows(self):
         key = next(tiles(TO_MERCATOR.transform_bounds(8.54, 47.37, 8.541, 47.371)))
         _, y, x, _ = bounds(*key)
-        road = geo.box(x - 100, y + 10, x + 100, y + 30) - geo.box(x - 50, y + 15, x - 45, y + 25)
+        road = geo.box(x - 100, y + 10, x + 100, y + 30) - geo.box(
+            x - 50, y + 15, x - 45, y + 25
+        )
         feature = ("road", road)
         left = encode(key, [feature])
         self.assertEqual(left, encode(key, [feature, feature]))
@@ -38,11 +40,18 @@ class SurfaceTests(unittest.TestCase):
 
             def build(xs):
                 ids = [(x, 5759) for x in xs]
-                publish([(key, [("road", geo.box(*bounds(*key)))]) for key in ids], out, set(ids))
+                publish(
+                    [(key, [("road", geo.box(*bounds(*key)))]) for key in ids],
+                    out,
+                    set(ids),
+                )
 
             build([8570, 8571, 8573])
             before = (out / "index.json").read_bytes()
-            self.assertEqual(list(json.loads(before).values()), [[[5759, 8570, 8571], [5759, 8573, 8573]]])
+            self.assertEqual(
+                list(json.loads(before).values()),
+                [[[5759, 8570, 8571], [5759, 8573, 8573]]],
+            )
             build([8570, 8571, 8573])
             self.assertEqual(before, (out / "index.json").read_bytes())
             with self.assertRaises(ValueError):
@@ -59,7 +68,8 @@ class SurfaceTests(unittest.TestCase):
         session = Mock()
         pages = [{"numberMatched": 1, "features": []}] + [{"features": []}] * 4
         session.get.side_effect = [
-            Mock(content=json.dumps(p).encode(), json=Mock(return_value=p)) for p in pages
+            Mock(content=json.dumps(p).encode(), json=Mock(return_value=p))
+            for p in pages
         ]
         with tempfile.TemporaryDirectory() as cache:
             for _ in range(2):
@@ -76,7 +86,9 @@ class SurfaceTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "data.geojson"
-            path.write_text(json.dumps({"type": "FeatureCollection", "features": [feature]}))
+            path.write_text(
+                json.dumps({"type": "FeatureCollection", "features": [feature]})
+            )
             keys = set(tiles(TO_MERCATOR.transform_bounds(8.54, 47.37, 8.541, 47.371)))
             chunks = distribute(keys, local(path))
             self.assertTrue(chunks)
@@ -84,3 +96,62 @@ class SurfaceTests(unittest.TestCase):
                 layers = mvt.decode(encode(key, features))
                 self.assertEqual(set(layers), {"walk"})
                 self.assertEqual(layers["walk"]["features"][0]["properties"], {})
+
+
+class BuildingTests(unittest.TestCase):
+    def test_solid_roundtrip(self):
+        import gzip
+        import struct
+        import zipfile
+        from buildings import build
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "survey.zip"
+            triangle = "2683000 1247000 410 2683004 1247000 421 2683000 1247004 410 2683000 1247000 410"
+            with zipfile.ZipFile(path, "w") as sheet:
+                sheet.writestr(
+                    "test.gml",
+                    f"<bldg:lod2Solid>\n<gml:posList>{triangle}</gml:posList>\n</bldg:lod2Solid>\n",
+                )
+            output = Path(tmp) / "pack"
+            build([path], output, [(8.50, 47.35, 8.56, 47.40)])
+            (name,) = json.loads((output / "index.json").read_text()).values()
+            data = gzip.decompress((output / f"{name}.bin").read_bytes())
+            count, floor, x, y, z, east, _, top, _, north, _ = struct.unpack(
+                "<IfhhHhhHhhH", data
+            )
+            self.assertEqual((count, floor, z, top), (3, 410, 8200, 8420))
+            self.assertGreater(east, x)
+            self.assertLess(north, y)
+
+
+class StreetTests(unittest.TestCase):
+    def test_published_street(self):
+        import gzip
+        import numpy as np
+        from riva import survey
+
+        public = Path(__file__).resolve().parents[2] / "public"
+        path = public / "riva"
+        trees = np.array(json.loads((path / "trees.json").read_text()))
+        self.assertGreater(len(trees), 0)
+        self.assertTrue(np.isfinite(trees).all())
+        points = geo.MultiPoint(trees[:, :2])
+        road = survey(next((public / "surfaces").glob("*/8599-5828.pbf")))
+        self.assertGreaterEqual(points.distance(road), 1)
+        header = json.loads((path / "street.json").read_text())
+        data = np.frombuffer(
+            gzip.decompress((path / "street.bin").read_bytes()), dtype="<f4"
+        ).reshape(-1, 5)
+        self.assertTrue(np.isfinite(data).all())
+        self.assertEqual(len(data), sum(header["meshes"].values()))
+        start = 0
+        for key, count in header["meshes"].items():
+            self.assertEqual(count % 3, 0)
+            if key == "asphalt":
+                faces = data[start : start + count][:, [0, 2]].reshape(-1, 3, 2)
+                self.assertGreaterEqual(
+                    points.distance(geo.union_all(geo.polygons(faces))), 1
+                )
+            start += count
+        self.assertEqual((path / "relief.bin").stat().st_size, 385 * 385 * 2)

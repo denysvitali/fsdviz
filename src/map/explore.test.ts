@@ -1,7 +1,8 @@
 import { expect, it } from "vitest";
+import { unpack } from "./buildings";
 import { advance, coordinates } from "./camera";
 import { tileLookup } from "./surfaces";
-import { crowns } from "./trees";
+import { toTile } from "./riva";
 
 it("accepts a latitude-first pair within the map extent", () => {
   expect(coordinates(" 47.37, 8.54 ")).toEqual([8.54, 47.37]);
@@ -18,18 +19,32 @@ it("advances on the camera heading and allows reversing", () => {
 });
 
 it("fetches only catalogued tiles, including both ends of a run", () => {
-  const find = tileLookup({ "1234567890abcdef": [[10, 12, 14], [10, 16, 16]] });
+  const find = tileLookup({
+    "1234567890abcdef": [
+      [10, 12, 14],
+      [10, 16, 16],
+    ],
+  });
   for (const x of [12, 14, 16]) expect(find(x, 10)).toBe(`surfaces/1234567890abcdef/${x}-10.pbf`);
   expect(find(15, 10)).toBeUndefined();
   expect(find(14, 11)).toBeUndefined();
   expect(() => tileLookup({ "../bad": [] })).toThrow();
 });
 
-it("locates canopy peaks at pixel centres, skipping low vegetation", () => {
-  const tile = new Uint8Array(512 * 512);
-  tile[0] = 6;
-  tile[2] = 9;
-  tile[16] = 3;
-  tile[tile.length - 1] = 50;
-  expect([...crowns(tile)]).toEqual([40, 8, 0, 9, 8184, 8184, 0, 35]);
+it("registers the street survey on the aerial tile grid", () => {
+  expect(toTile(0, 0)).toEqual([34397.25, 23314.9609375]);
+});
+
+it("decodes a mesh crossing a tile boundary with a shared floor height", () => {
+  const bytes = new ArrayBuffer(26);
+  const data = new DataView(bytes);
+  data.setUint32(0, 3, true);
+  data.setFloat32(4, 410, true);
+  data.setInt16(8, -3, true);
+  data.setInt16(10, 8500, true);
+  data.setUint16(12, 8420, true);
+  expect([...unpack(bytes).slice(0, 4)]).toEqual([-3, 8500, 421, 410]);
+  expect(() => unpack(bytes.slice(0, 25))).toThrow();
+  data.setUint32(0, 1, true);
+  expect(() => unpack(bytes)).toThrow();
 });
