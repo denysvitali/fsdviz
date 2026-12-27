@@ -1,44 +1,35 @@
 import * as T from "three";
-import { environment, photo, surface, type Environment } from "./environment";
-import { grove, plantings } from "./trees";
-import { metres } from "../riva";
-import { furniture, type Prop } from "./furniture";
-
+import interiors from "../../../assets/landscape/facades.webp?url";
+import { photo, surface } from "./environment";
 import { design, facadeMaterial, type Building, type Facade } from "./facades";
+import { furniture, strands, type Prop, type Strand } from "./furniture";
+import { groundMaterial } from "./ground";
+import { dropDistant } from "./instances";
+import { hills, water } from "./lake";
 import { ornament } from "./ornament";
+import { daylight, loadSky } from "./sky";
+import type { Paths, traffic } from "./traffic";
+import { trees, type Tree } from "./trees";
 
 export type Track = [number, number, number, number, number][];
 type Layout = {
   meshes: Record<string, number>;
+  trees: Tree[];
   props: Prop[];
+  wires: Strand[];
+  chains: Strand[];
+  /** Parked: x, y, z, heading, length and width. */
+  cars: number[][];
   route: Track;
+  paths: Paths;
   buildings: Building[];
   facades: Facade[];
 };
+
 async function file(name: string) {
   const r = await fetch("./riva/" + name, { cache: "no-cache" });
   if (!r.ok) throw Error("Missing scene file " + name);
   return r;
-}
-
-function land(scene: T.Scene, heights: Int16Array, image: T.Texture, palette: Environment) {
-  const width = 6 * 4096 * metres;
-  const g = new T.PlaneGeometry(width, width, 384, 384);
-  g.rotateX(-Math.PI / 2);
-  g.translate(-1280 * metres, 0, (4096 - 3032) * metres);
-  const p = g.getAttribute("position");
-  for (let i = 0; i < p.count; i++) {
-    const d = Math.hypot(p.getX(i) - 70, p.getZ(i) + 80);
-    const level = heights[i] / 4 - 272;
-    p.setY(i, Math.min(level <= -1.1 ? level - 1.3 : level, (d - 490) * 0.69 - 4));
-  }
-  const mesh = surface(g, new T.MeshBasicMaterial({ map: image }), scene);
-  mesh.receiveShadow = false;
-  const waterPlane = new T.PlaneGeometry(8000, 8000);
-  waterPlane.rotateX(-Math.PI / 2);
-  palette.lake.terrain(g, image);
-  const lake = surface(waterPlane, palette.lake.material, scene);
-  lake.position.y = -1.48;
 }
 
 // Aerial photos include haze and shade, so only borrow part of the contrast.
@@ -55,7 +46,7 @@ function roofColours(geo: T.BufferGeometry, buildings: Building[]) {
 }
 
 // Walls close enough to show their relief, seen from the front.
-function facesRoute([, , , , p]: Facade, route: Track) {
+function facesRoute([, , , , , p]: Facade, route: Track) {
   const n = p.length;
   const x = (p[0] + p[n - 2]) / 2,
     z = (p[1] + p[n - 1]) / 2;
@@ -65,45 +56,74 @@ function facesRoute([, , , , p]: Facade, route: Track) {
 }
 
 export async function loadScene(scene: T.Scene) {
-  const routeData = file("street.json").then((r) => r.json() as Promise<Layout>);
-  const [layout, stream, sites, heights, satellite, palette] = await Promise.all([
-    routeData,
+  const [layout, stream, grain, rooms, sky, heights, satellite, tones, shade] = await Promise.all([
+    file("street.json").then((r) => r.json() as Promise<Layout>),
     file("street.bin").then((r) =>
       new Response(r.body!.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer(),
     ),
-    routeData.then(({ route }) => plantings(route)),
+    photo("./riva/asphalt.webp"),
+    photo(interiors),
+    loadSky(scene, photo),
     file("relief.bin").then((r) => r.arrayBuffer()),
     photo("./riva/relief.webp"),
-    environment(scene, "./riva/shade.webp"),
+    photo("./riva/ground.webp"),
+    photo("./riva/shade.webp"),
   ]);
-  scene.fog = new T.FogExp2(0xa8c2d7, 0.000185);
-  land(scene, new Int16Array(heights), satellite, palette);
-  const street = layout.facades.map((f) => facesRoute(f, layout.route));
+  shade.colorSpace = T.NoColorSpace;
+  grain.anisotropy = 4;
+  for (const atlas of [tones, shade]) atlas.wrapS = atlas.wrapT = T.ClampToEdgeWrapping;
+  scene.fog = new T.FogExp2(0xaabdcc, 0.00018);
+  hills(scene, new Int16Array(heights), satellite);
+  const flow = water(scene, sky);
+  const { route } = layout;
+  const street = layout.facades.map((f) => facesRoute(f, route));
   const designs = layout.facades.map((f, i) => {
-    const building = layout.buildings[f[0]];
-    return design(f, building[0] === 1, street[i], building[2], building[3]);
+    const [pitched, , floors, finish] = layout.buildings[f[0]];
+    return design(f, pitched === 1, street[i], floors, finish);
   });
   let offset = 0;
   for (const [key, count] of Object.entries(layout.meshes)) {
-    const mesh = palette.add(scene, key, new Float32Array(stream, offset, count * 5));
-    if (key === "wall") {
-      mesh.material = facadeMaterial(
-        designs,
-        palette.windows,
-        palette.background,
-        scene.backgroundRotation.y,
-        new T.Vector3(66, 68, 31),
-      );
-    }
-    if (key === "roof") {
-      mesh.geometry.setAttribute("color", roofColours(mesh.geometry, layout.buildings));
-      mesh.material = new T.MeshStandardMaterial({ roughness: 0.9, vertexColors: true, side: T.DoubleSide });
-    }
+    const vertices = new T.InterleavedBuffer(new Float32Array(stream, offset, count * 5), 5);
     offset += count * 20;
+    const geo = new T.BufferGeometry();
+    geo.setAttribute("position", new T.InterleavedBufferAttribute(vertices, 3, 0));
+    geo.setAttribute("uv", new T.InterleavedBufferAttribute(vertices, 2, 3));
+    geo.computeVertexNormals();
+    if (key === "wall") {
+      surface(geo, facadeMaterial(designs, rooms, sky), scene, true);
+    } else if (key === "roof") {
+      geo.setAttribute("color", roofColours(geo, layout.buildings));
+      const tiles = new T.MeshStandardMaterial({ roughness: 0.88, vertexColors: true, side: T.DoubleSide });
+      surface(geo, tiles, scene, true);
+    } else {
+      surface(geo, groundMaterial(key, tones, shade, grain), scene, key === "timber");
+    }
   }
-  if (offset !== stream.byteLength) throw Error("Unexpected street mesh length");
+  const near = (x: number, z: number) => Math.min(...route.map(([u, , v]) => Math.hypot(u - x, v - z)));
+  const leaves = new Int16Array(stream, offset);
+  if (leaves.length !== 4 * layout.trees.reduce((sum, tree) => sum + tree[10], 0))
+    throw Error("Unexpected street pack");
   ornament(scene, layout.facades, designs, street);
   furniture(scene, layout.props);
-  grove(scene, sites, palette.leaves, palette.ground);
-  return { route: layout.route, update: palette.update };
+  strands(scene, layout.wires, layout.chains);
+  const follow = await trees(scene, layout.trees, leaves, sky, near);
+  const shine = daylight(scene);
+  const drop = dropDistant(scene);
+  let live: Awaited<ReturnType<typeof traffic>> | undefined;
+  return {
+    route,
+    /** Adds cars and people once the street itself is on screen. */
+    async populate() {
+      const { traffic } = await import("./traffic");
+      live = await traffic(scene, layout.paths, layout.cars, sky);
+    },
+    /** `station` is the place on the route, `seconds` the time spent moving. */
+    update(camera: T.Camera, station: number, seconds: number) {
+      follow(camera);
+      drop(camera);
+      flow(seconds);
+      shine(camera);
+      live?.(camera, station, seconds);
+    },
+  };
 }

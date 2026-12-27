@@ -24,7 +24,7 @@ it("fits whole windows inside every surveyed wall", () => {
 });
 
 it("gives a building one style and picks it from the surveyed roof", () => {
-  const wall = (path: number[]): Facade => [4, 0.15, 18, 1, path];
+  const wall = (path: number[]): Facade => [4, 0.15, 18, 1, 1, path];
   for (const pitched of [true, false]) {
     const a = design(wall([0, 0, 12, 0]), pitched, true);
     const b = design(wall([12, 0, 12, -30]), pitched, false);
@@ -34,7 +34,7 @@ it("gives a building one style and picks it from the surveyed roof", () => {
 });
 
 it("leaves slivers blank and turns a low annex into a ground floor", () => {
-  expect(design([0, 0.15, 18, 1, [0, 0, 0.6, 0]], true, true).bays).toBe(0);
-  const annex = design([0, 0.15, 4.4, 1, [0, 0, 14, 0]], true, true);
+  expect(design([0, 0.15, 18, 1, 1, [0, 0, 0.6, 0]], true, true).bays).toBe(0);
+  const annex = design([0, 0.15, 4.4, 1, 1, [0, 0, 14, 0]], true, true);
   expect(annex).toMatchObject({ storeys: 0, shops: true });
 });

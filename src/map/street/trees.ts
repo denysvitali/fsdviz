@@ -1,334 +1,400 @@
 import * as T from "three";
-import { metres, origin, toTile } from "../riva";
-import type { Prop } from "./furniture";
-import type { Track } from "./scene";
+import leafAtlas from "../../../assets/landscape/leaves.webp?url";
+import barkPhoto from "../../../assets/landscape/bark.webp?url";
+import { byBlock } from "./instances";
+import type { Sky } from "./sky";
 
-type Crown = { point: T.Vector3; radius: number; tint: T.Color };
-type Stem = { base: T.Vector3; height: number; leaves: Crown[] };
+// Foot x, y, z, height, lowest leaves, crown radius, kind, sRGB leaf colour, clump count.
+export type Tree = [
+  x: number,
+  y: number,
+  z: number,
+  height: number,
+  base: number,
+  radius: number,
+  kind: number,
+  red: number,
+  green: number,
+  blue: number,
+  clumps: number,
+];
+type Clump = [x: number, y: number, z: number, size: number];
+type Plant = { tree: Tree; clumps: Clump[]; colour: T.Color; random: (n: number) => number };
 
-// The same content-addressed z16 packs as the aerial viewer. Skip the hillside
-// cells beyond the corridor. The first sample for each stem follows the last
-// sample of the previous stem.
-export async function plantings(route: Track) {
-  const catalog: Record<string, string> = await fetch("./foliage/index.json", { cache: "no-cache" }).then(
-    (r) => r.json(),
-  );
-  const corridor = route.filter((_, i) => i % 12 === 0);
-  const cells = new Set<string>();
-  for (const [x, , z] of corridor) {
-    const [a, b] = toTile(x - 185, z - 185);
-    const [u, v] = toTile(x + 185, z + 185);
-    for (let i = Math.floor(a); i <= u; i++) for (let j = Math.floor(b); j <= v; j++) cells.add(i + "-" + j);
+const PINE = 2,
+  CONIFER = 3,
+  PALM = 4;
+const BARK = [0x625b54, 0x69625a, 0x866752, 0x6c6159, 0x7b6b58];
+
+// The first clumps of every tree already cover its whole crown. Distant trees
+// draw only those, enlarged to close the gaps.
+const place = `
+attribute vec4 clump;
+attribute vec4 look;
+attribute vec3 outward;
+uniform vec3 eye;
+vec2 leafCell;
+vec2 leafCorner;
+vec4 leafPosition() {
+  float share=clamp(34./distance(eye,clump.xyz),.22,1.);
+  float size=clump.w*pow(share,-.42)*clamp((share-look.z)*9.+.15,0.,1.);
+  vec4 middle=viewMatrix*vec4(clump.xyz,1.);
+  vec2 corner=position.xy;
+  vec2 across, along;
+  if(look.x>6.5) {
+    // A palm leaf points away from the trunk and shortens as it turns to us.
+    vec2 stalk=(viewMatrix*vec4(outward,0.)).xy;
+    float seen=length(stalk);
+    along=seen>.05?stalk/seen:vec2(0.,1.);
+    across=vec2(along.y,-along.x);
+    along*=max(.45,seen);
+  } else {
+    along=vec2(-sin(look.y),cos(look.y));
+    across=vec2(along.y,-along.x);
+    if(look.x>5.5) along*=.62;
   }
-  const files = await Promise.all(
-    [...cells]
-      .filter((key) => catalog[key])
-      .map(async (key) => {
-        const response = await fetch("./foliage/" + catalog[key] + ".bin");
-        if (!response.ok || !response.body) throw Error("Missing foliage " + key);
-        const buf = await new Response(
-          response.body.pipeThrough(new DecompressionStream("gzip")),
-        ).arrayBuffer();
-        const [a, b] = key.split("-").map(Number);
-        const tx = a * 1024 - origin[0],
-          tz = b * 1024 - origin[1];
-        const data = new DataView(buf);
-        const n = data.getUint32(0, true);
-        let j = 4 + n * 16;
-        const stems: Stem[] = [];
-        for (let i = 4; i < 4 + n * 16; i += 16) {
-          const count = data.getUint16(i + 10, true);
-          const x = (tx + data.getFloat32(i, true) / 8) * metres,
-            z = (tz + data.getFloat32(i + 4, true) / 8) * metres;
-          if (!corridor.some(([p, , q]) => (p - x) ** 2 + (q - z) ** 2 < 182 ** 2)) {
-            j += count * 12;
-            continue;
-          }
-          const y = data.getInt16(i + 8, true) * 0.01;
-          const base = new T.Vector3(x, y, z);
-          const height = data.getFloat32(i + 12, true);
-          const leaves: Crown[] = [];
-          for (let k = 0; k < count; k++, j += 12) {
-            const point = new T.Vector3(
-              (tx + data.getInt16(j, true) / 8) * metres,
-              y + data.getInt16(j + 6, true) * 0.05,
-              (tz + data.getInt16(j + 2, true) / 8) * metres,
-            );
-            // Preserve local hue and canopy density. The atlas already supplies
-            // the high frequency light and dark detail of individual leaves.
-            const tint = new T.Color().setRGB(
-              data.getUint8(j + 8) / 99,
-              data.getUint8(j + 9) / 128,
-              data.getUint8(j + 10) / 80,
-            );
-            leaves.push({ point, tint, radius: data.getUint8(j + 11) / 80 });
-          }
-          if (count) stems.push({ base, height, leaves });
-        }
-        if (j !== buf.byteLength) throw Error("Unexpected foliage length");
-        return stems;
-      }),
-  );
-  return files.flat();
-}
+  leafCorner=across*corner.x+along*corner.y;
+  middle.xy+=leafCorner*size;
+  leafCell=(vec2(mod(look.x,4.),1.-floor(look.x*.25))+corner+.5)*vec2(.25,.5);
+  return middle;
+}`;
 
-const up = new T.Vector3(0, 1, 0);
-const unit = new T.CylinderGeometry(0.79, 1, 1, 9);
-
-// The planes sit in fixed, differently oriented pairs at survey voxels. Their
-// normals follow the volume of the crown, independent of the camera or sun.
-class Copse {
-  wood: [T.Matrix4, T.Color][] = [];
-  positions: number[] = [];
-  normals: number[] = [];
-  colors: number[] = [];
-  uvs: number[] = [];
-  indices: number[] = [];
-
-  limb(a: T.Vector3, b: T.Vector3, radius: number, tint: T.Color) {
-    const axis = b.clone().sub(a);
-    const length = axis.length();
-    if (length < 0.05) return;
-    this.wood.push([
-      new T.Matrix4().compose(
-        a.clone().lerp(b, 0.5),
-        new T.Quaternion().setFromUnitVectors(up, axis.normalize()),
-        new T.Vector3(radius, length + Math.min(radius, 0.13), radius),
-      ),
-      tint,
-    ]);
-  }
-
-  cluster(center: T.Vector3, leaf: Crown, cell: number, angle: number, tilt: number) {
-    const { point, radius, tint } = leaf;
-    const across = new T.Vector3(Math.cos(angle), 0, Math.sin(angle)).multiplyScalar(radius);
-    const along = new T.Vector3(
-      -Math.sin(angle) * Math.sin(tilt),
-      Math.cos(tilt),
-      Math.cos(angle) * Math.sin(tilt),
-    ).multiplyScalar(radius);
-    const i = this.positions.length / 3;
-    for (const u of [-1, 1])
-      for (const v of [-1, 1]) {
-        const pos = point.clone().addScaledVector(across, u).addScaledVector(along, v);
-        const normal = pos.clone().sub(center);
-        normal.y = normal.y * 0.6 + radius;
-        normal.normalize();
-        this.positions.push(pos.x, pos.y, pos.z);
-        this.normals.push(normal.x, normal.y, normal.z);
-        this.colors.push(tint.r, tint.g, tint.b);
-        this.uvs.push((cell % 2) * 0.5 + 0.25 + u * 0.248, (cell < 2 ? 0.5 : 0) + 0.25 + v * 0.248);
-      }
-    this.indices.push(i, i + 2, i + 1, i + 2, i + 3, i + 1);
-  }
-
-  add({ base, height: h, leaves }: Stem) {
-    // Seed from the site. Loading a neighbouring tile cannot rearrange branches.
-    let seed = (base.x * 1153 + base.z * 72131) | 0;
-    const rand = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
-    const thick = T.MathUtils.clamp(h * 0.028, 0.115, 0.51);
-    const trunk = new T.Color(0x847868).multiplyScalar(0.68 + rand() * 0.48);
-    const middle = base.clone().add(new T.Vector3((rand() - 0.5) * 0.22, h * 0.24, (rand() - 0.5) * 0.2));
-    const fork = base.clone().add(new T.Vector3((rand() - 0.5) * 0.4, h * 0.43, (rand() - 0.5) * 0.4));
-    this.limb(base.clone().addScaledVector(up, -0.28), middle, thick * 1.22, trunk);
-    this.limb(middle, fork, thick, trunk);
-    const top = base.clone().addScaledVector(up, h * 0.74);
-    const pine = h > 14 && rand() < 0.65;
-    const sectors = Array.from({ length: h > 10 ? 8 : 5 }, () => [] as T.Vector3[]);
-    for (const leaf of leaves) {
-      const delta = leaf.point.clone().sub(base);
-      const a = Math.atan2(delta.z, delta.x);
-      sectors[Math.floor((a / (2 * Math.PI) + 1) * sectors.length) % sectors.length].push(leaf.point);
-      const angle = rand() * Math.PI;
-      const pick = pine ? 3 : Math.floor(rand() * 2.23);
-      this.cluster(top, leaf, pick, angle, (rand() - 0.5) * 1.1);
-      this.cluster(top, leaf, pick, angle + Math.PI * 0.5, (rand() - 0.5) * 1.8);
-    }
-    for (const points of sectors) {
-      if (!points.length) continue;
-      const end = new T.Vector3();
-      for (const p of points) end.add(p);
-      end.multiplyScalar(1 / points.length);
-      const joint = fork.clone().lerp(end, 0.42);
-      joint.y -= (0.03 + rand() * 0.06) * h;
-      this.limb(fork, joint, thick * 0.52, trunk);
-      this.limb(joint, end, thick * 0.32, trunk);
-      for (let i = 0; i < points.length; i += 4) {
-        const start = joint.clone().lerp(end, rand() * 0.6);
-        this.limb(start, points[i], thick * 0.15, trunk);
-      }
-    }
-  }
-
-  draw(scene: T.Scene, bark: T.Material, leaf: T.Material) {
-    const wood = new T.InstancedMesh(unit, bark, this.wood.length);
-    this.wood.forEach(([m, c], i) => {
-      wood.setMatrixAt(i, m);
-      wood.setColorAt(i, c);
-    });
-    const crown = new T.Mesh(this.geometry(), leaf);
-    wood.castShadow = wood.receiveShadow = crown.castShadow = crown.receiveShadow = true;
-    scene.add(wood, crown);
-  }
-
-  geometry() {
-    const geo = new T.BufferGeometry();
-    for (const [key, data, size] of [
-      ["position", this.positions, 3],
-      ["normal", this.normals, 3],
-      ["color", this.colors, 3],
-      ["uv", this.uvs, 2],
-    ] as const)
-      geo.setAttribute(key, new T.Float32BufferAttribute(data, size));
-    geo.setIndex(this.indices);
-    return geo;
-  }
-}
-
-function materials(image: T.Texture, surface: T.Texture) {
-  image.wrapS = image.wrapT = T.ClampToEdgeWrapping;
-  image.anisotropy = 2;
-  const leaves = new T.MeshLambertMaterial({
-    map: image,
-    vertexColors: true,
-    alphaTest: 0.43,
-    side: T.DoubleSide,
+function leafMaterials(atlas: T.Texture, eye: T.IUniform<T.Vector3>, sunward: Sky["sunward"]) {
+  // Cards always face the viewer, which is the sun while it draws shadows.
+  const material = new T.MeshLambertMaterial({
+    map: atlas,
+    alphaTest: 0.42,
+    alphaToCoverage: true,
+    shadowSide: T.DoubleSide,
   });
-  leaves.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      "#include <normal_fragment_begin>",
-      "#include <normal_fragment_begin>\nnormal=normalize(vNormal);",
-    );
-  };
-  const bark = new T.MeshStandardMaterial({ roughness: 0.98, bumpMap: surface, bumpScale: 0.026 });
-  bark.onBeforeCompile = (shader) => {
-    shader.fragmentShader = shader.fragmentShader.replace(
-      "#include <color_fragment>",
-      `
-      #include <color_fragment>
-      float bark=texture2D(bumpMap,vBumpMapUv*vec2(.44,.19)).r;
-      diffuseColor.rgb*=clamp(.29+4.4*bark,.4,1.62);
-    `,
-    );
-  };
-  return { bark, leaves };
-}
-
-export function grove(scene: T.Scene, sites: Stem[], image: T.Texture, surface: T.Texture) {
-  const { bark, leaves } = materials(image, surface);
-  const cells = new Map<string, Copse>();
-  for (const site of sites) {
-    const key = Math.floor(site.base.x / 76) + "," + Math.floor(site.base.z / 76);
-    let group = cells.get(key);
-    if (!group) cells.set(key, (group = new Copse()));
-    group.add(site);
-  }
-  for (const group of cells.values()) group.draw(scene, bark, leaves);
-}
-
-// Outside the laser survey, instance a small library of whole trees at
-// mapped trunk positions. Each tree has fixed branches and clusters so that
-// a side view and its shadow agree when the camera circles it.
-export function woodland(image: T.Texture, ground: T.Texture) {
-  const { bark, leaves } = materials(image, ground);
-  const forms = [0.82, 1.01, 0.67].map((shape, k) => {
-    const tree = new Copse();
-    const clusters: Crown[] = [];
-    for (let n = 0; n < 21; n++) {
-      const v = n / 21,
-        a = n * 2.39996 + Math.sin(n + k * 9) * 0.45;
-      const distance = shape * Math.sqrt(Math.max(0.01, 1 - (2 * v - 1) ** 2)) * (n % 3 === 0 ? 1.4 : 2.47);
-      const tint = new T.Color().setRGB(0.52 + v * 0.35, 0.58 + v * 0.31, 0.48 + v * 0.32);
-      clusters.push({
-        point: new T.Vector3(Math.cos(a) * distance, 4.48 + 4.5 * v, Math.sin(a) * distance),
-        radius: 1.62 + 0.46 * Math.sin(k + n * 0.87),
-        tint,
-      });
-    }
-    tree.add({ base: new T.Vector3(), height: 10, leaves: clusters });
-    return { crown: tree.geometry(), wood: tree.wood };
-  });
-  const simple = new T.CylinderGeometry(0.16, 0.27, 5.1, 6, 1, true).translate(0, 2.3, 0);
-  const distant = new Copse();
-  for (let i = 0; i < 6; i++) {
-    const p = new T.Vector3(Math.cos(i) * 1.18, 6.4 + Math.sin(i * 3.5), Math.sin(i) * 1.18);
-    distant.cluster(
-      new T.Vector3(0, 6.4, 0),
-      { point: p, radius: 2.8, tint: new T.Color(0.57, 0.67, 0.52) },
-      i % 2,
-      i * 2.39,
-      0.17 * Math.sin(i),
-    );
-  }
-  const farCrown = distant.geometry();
-  function instantiate(parent: T.Object3D, sites: Prop[]) {
-    if (!sites.length) return;
-    const trunk = new T.InstancedMesh(
-      unit,
-      bark,
-      sites.length * Math.max(...forms.map((f) => f.wood.length)),
-    );
-    trunk.count = 0;
-    const temp = new T.Object3D(),
-      matrix = new T.Matrix4();
-    const simplified = new T.InstancedMesh(farCrown, leaves, sites.length);
-    const stems = new T.InstancedMesh(simple, bark, sites.length);
-    const crowns = forms.map(({ crown }) => {
-      const mesh = new T.InstancedMesh(crown, leaves, sites.length);
-      mesh.count = 0;
-      return mesh;
-    });
-    for (const [j, [, x, y, z, , height = 8]] of sites.entries()) {
-      const seed = Math.abs(Math.floor(733 * x + 1099 * z));
-      const i = seed % forms.length;
-      const radius = (height / 10) * (0.75 + ((seed >> 4) % 29) * 0.01);
-      temp.scale.set(radius, height / 10, radius);
-      temp.position.set(x, y, z);
-      temp.rotation.y = seed * 0.061;
-      temp.updateMatrix();
-      simplified.setMatrixAt(j, temp.matrix);
-      stems.setMatrixAt(j, temp.matrix);
-      stems.setColorAt(j, forms[i].wood[0][1]);
-      const crown = crowns[i];
-      crown.setMatrixAt(crown.count, temp.matrix);
-      const color = new T.Color().setRGB(
-        0.82 + Math.cos(seed) * 0.24,
-        0.89 + Math.cos(seed * 13) * 0.15,
-        0.87 + Math.sin(seed) * 0.15,
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, { eye, sunward });
+    shader.vertexShader = `${place}
+      attribute vec3 tint;
+      uniform vec3 sunward;
+      varying vec3 vTint;
+      varying vec3 vRound;
+      ${shader.vertexShader}`
+      .replace(
+        "#include <project_vertex>",
+        `vec4 mvPosition=leafPosition();
+        gl_Position=projectionMatrix*mvPosition;
+        vMapUv=leafCell;
+        vTint=tint*look.w;
+        vRound=(viewMatrix*vec4(outward,0.)).xyz+vec3(leafCorner*1.3,.25);`,
+      )
+      // Look for shadows well in front of the crown, so that its own leaves
+      // don't cover it with noise.
+      .replace(
+        "#include <worldpos_vertex>",
+        "vec4 worldPosition=vec4(clump.xyz+vec3(leafCorner,0.)*mat3(viewMatrix)*clump.w+sunward*(1.+clump.w*.6),1.);",
       );
-      crown.setColorAt(crown.count++, color);
-      simplified.setColorAt(j, color);
-      for (const [m, c] of forms[i].wood) {
-        trunk.setMatrixAt(trunk.count, matrix.multiplyMatrices(temp.matrix, m));
-        trunk.setColorAt(trunk.count++, c);
-      }
-    }
-    const near = new T.Group(),
-      far = new T.Group();
-    for (const mesh of [...crowns, trunk])
-      if (mesh.count) {
-        mesh.castShadow = mesh.receiveShadow = true;
-        near.add(mesh);
-      }
-    far.add(simplified, stems);
-    const lod = new T.LOD();
-    const x = Math.floor(sites[0][1] / 54) * 54 + 27;
-    const z = Math.floor(sites[0][3] / 54) * 54 + 27;
-    lod.position.set(x, sites[0][2], z);
-    near.position.copy(lod.position).negate();
-    far.position.copy(near.position);
-    lod.addLevel(near, 0).addLevel(far, 120, 0.12);
-    parent.add(lod);
-  }
-  return (group: T.Object3D, props: Prop[]) => {
-    const blocks = new Map<string, Prop[]>();
-    for (const item of props) {
-      if (item[0] !== "tree") continue;
-      const key = Math.floor(item[1] / 54) + "," + Math.floor(item[3] / 54);
-      const block = blocks.get(key) ?? [];
-      block.push(item);
-      blocks.set(key, block);
-    }
-    for (const items of blocks.values()) instantiate(group, items);
+    shader.fragmentShader = `
+      varying vec3 vTint;
+      varying vec3 vRound;
+      ${shader.fragmentShader}`
+      .replace(
+        "#include <map_fragment>",
+        `vec4 leaf=texture2D(map,vMapUv);
+        // Averaging thins out small leaves in the distance.
+        vec2 texel=vMapUv*vec2(1024.,512.);
+        float mip=max(0.,.5*log2(max(dot(dFdx(texel),dFdx(texel)),dot(dFdy(texel),dFdy(texel)))));
+        diffuseColor=vec4(mix(leaf.rgb,vec3(.22),.25)*vTint,leaf.a*(1.+mip*.28));`,
+      )
+      .replace(
+        "#include <normal_fragment_maps>",
+        `vec3 round_=normalize(vRound);
+        vec3 sun=directionalLights[0].direction;
+        float facing=dot(round_,sun);
+        // Thin leaves glow when the sun stands behind them.
+        float behind=max(0.,dot(-normalize(vViewPosition),sun));
+        float lit=clamp(facing*.62+.38,0.,1.);
+        lit=min(1.,lit+(1.-lit)*pow(behind,3.)*.55);
+        vec3 side=round_-sun*facing;
+        normal=normalize(sun*lit+side*(sqrt(1.-lit*lit)/max(.05,length(side))));`,
+      )
+      // Light seeps through the leaves above.
+      .replace(
+        "#include <lights_fragment_begin>",
+        T.ShaderChunk.lights_fragment_begin.replace(
+          /\? (getShadow\( directional.*?\)) : 1/s,
+          "? mix(.42,1.,$1) : 1",
+        ),
+      );
   };
+  const depth = new T.MeshDepthMaterial({ map: atlas });
+  depth.onBeforeCompile = (shader) => {
+    shader.uniforms.eye = eye;
+    shader.vertexShader = `${place}
+      ${shader.vertexShader}`.replace(
+      "#include <project_vertex>",
+      // Cards that shrink a little let spots of sun through.
+      `vec4 mvPosition=leafPosition();
+      mvPosition.xy-=leafCorner*clump.w*.2;
+      gl_Position=projectionMatrix*mvPosition;
+      vMapUv=leafCell;`,
+    );
+  };
+  return { material, depth };
+}
+
+function crown(
+  { tree, clumps, colour, random }: Plant,
+  out: Record<"clump" | "look" | "outward" | "tint", number[]>,
+) {
+  const [x, y, z, height, base, radius, kind] = tree;
+  const middle = kind === PALM ? height - radius * 0.7 : (height + base) / 2,
+    tall = Math.max(0.8, (height - base) / 2),
+    wide = Math.max(0.8, radius);
+  clumps.forEach(([u, v, w, size], i) => {
+    const dx = u / wide,
+      dy = (v - middle) / tall,
+      dz = w / wide;
+    const away = Math.max(0.01, Math.hypot(dx, dy, dz));
+    const tile = kind === PALM ? 7 : kind === CONIFER ? 6 : kind === PINE ? 4 + (i % 2) : i % 4;
+    const roll = kind === CONIFER ? (random(i) - 0.5) * 0.6 : random(i) * 2 * Math.PI;
+    // Little skylight reaches the inside and the underside of a crown.
+    const open =
+      (0.62 + 0.38 * T.MathUtils.smoothstep(away, 0.2, 1)) * (0.86 + 0.14 * T.MathUtils.clamp(dy, -1, 1));
+    const shift = 0.86 + 0.28 * random(i + 500);
+    out.clump.push(x + u, y + v, z + w, size * (0.9 + 0.25 * random(i + 900)));
+    out.look.push(tile, roll, i / clumps.length, open);
+    out.outward.push(dx / away, dy / away, dz / away);
+    out.tint.push(colour.r * shift * (0.94 + 0.12 * random(i + 300)), colour.g * shift, colour.b * shift);
+  });
+}
+
+type Wood = { position: number[]; normal: number[]; uv: number[]; color: number[]; index: number[] };
+
+/** A tapered tube through the points, with metres of bark in its texture coordinates. */
+function limb(out: Wood, points: T.Vector3[], radii: number[], sides: number, colour: T.Color) {
+  const first = out.position.length / 3;
+  const u = new T.Vector3(),
+    v = new T.Vector3(),
+    along = new T.Vector3();
+  let run = 0;
+  points.forEach((point, i) => {
+    along.subVectors(points[Math.min(i + 1, points.length - 1)], points[Math.max(i - 1, 0)]).normalize();
+    u.set(along.y, -along.x, along.z * 0.01 + 0.001)
+      .cross(along)
+      .normalize();
+    v.crossVectors(along, u);
+    if (i) run += point.distanceTo(points[i - 1]);
+    for (let k = 0; k <= sides; k++) {
+      const a = (k / sides) * 2 * Math.PI;
+      const nx = u.x * Math.cos(a) + v.x * Math.sin(a),
+        ny = u.y * Math.cos(a) + v.y * Math.sin(a),
+        nz = u.z * Math.cos(a) + v.z * Math.sin(a);
+      out.position.push(point.x + nx * radii[i], point.y + ny * radii[i], point.z + nz * radii[i]);
+      out.normal.push(nx, ny, nz);
+      out.uv.push((k / sides) * Math.max(1, Math.round(radii[0] * 7)), run * 0.62);
+      out.color.push(colour.r, colour.g, colour.b);
+      if (i && k) {
+        const c = first + i * (sides + 1) + k,
+          d = c - sides - 1;
+        out.index.push(d - 1, c - 1, d, d, c - 1, c);
+      }
+    }
+  });
+}
+
+type Timber = Record<"trunks" | "limbs" | "twigs", Wood>;
+
+function wood({ tree, clumps, random }: Plant, { trunks, limbs, twigs }: Timber, detail: boolean) {
+  const [x, y, z, height, base, radius, kind] = tree;
+  const bark = new T.Color(BARK[kind]).multiplyScalar(0.85 + 0.3 * random(1));
+  const girth = kind === PALM ? 0.12 : T.MathUtils.clamp(0.022 * height + 0.045, 0.08, 0.6);
+  const lean = (n: number, reach: number) => (random(n) - 0.5) * reach;
+  // Conifers keep one stem to the top. Others split below their leaves.
+  const single = kind === CONIFER || kind === PINE;
+  const fork =
+    kind === PALM
+      ? height - radius
+      : kind === CONIFER
+        ? height * 0.92
+        : kind === PINE
+          ? base + (height - base) * 0.25
+          : base * 0.86;
+  const spine = [0, 0.03, 0.25, 0.6, 1].map(
+    (f, i) =>
+      new T.Vector3(
+        x + (i > 1 ? lean(i, 0.04 * height) : 0),
+        y - 0.15 + (fork + 0.15) * f,
+        z + (i > 1 ? lean(i + 9, 0.04 * height) : 0),
+      ),
+  );
+  const taper =
+    kind === PALM
+      ? [1.25, 1.1, 1, 0.95, 0.9]
+      : kind === CONIFER
+        ? [1.35, 1.08, 0.86, 0.5, 0.1]
+        : [1.4, 1.1, 0.95, 0.9, single ? 0.4 : 0.85];
+  const top = spine[4].clone().setY(spine[4].y + 0.7 * girth);
+  limb(
+    trunks,
+    [...spine, top],
+    [...taper, taper[4] * 0.55].map((k) => k * girth),
+    detail ? 8 : 5,
+    bark,
+  );
+  if (kind === PALM || !detail) return;
+  const at = ([u, v, w]: Clump, wide: number, high: number) =>
+    new T.Vector3(x + u * wide, y + v * high, z + w * wide);
+  /** A branch that leaves in its own direction and bends up towards its leaves. */
+  const branch = (
+    into: Wood,
+    from: T.Vector3,
+    to: T.Vector3,
+    thick: number,
+    thin: number,
+    sag: number,
+    n: number,
+    sides: number,
+  ) => {
+    const length = from.distanceTo(to);
+    const point = (f: number, k: number) =>
+      from
+        .clone()
+        .lerp(to, f)
+        .add(new T.Vector3(lean(n + k, 0.14), sag, lean(n + k + 7, 0.14)).multiplyScalar(length));
+    const path = [from, point(0.33, 1), point(0.67, 2), to];
+    limb(
+      into,
+      path,
+      [thick, T.MathUtils.lerp(thick, thin, 0.4), T.MathUtils.lerp(thick, thin, 0.75), thin],
+      sides,
+      bark,
+    );
+    return path;
+  };
+  if (single) {
+    const rise = kind === CONIFER ? 0.12 : 0.45;
+    for (const clump of clumps.slice(0, kind === CONIFER ? 14 : 5 + Math.round(radius))) {
+      const [u, v, w] = clump;
+      const reach = Math.hypot(u, w);
+      // Those of a cedar stay level.
+      const share = T.MathUtils.clamp((v - reach * rise) / fork, kind === CONIFER ? 0.15 : 0.55, 0.97);
+      const from =
+        share < 0.6
+          ? spine[2].clone().lerp(spine[3], (share - 0.25) / 0.35)
+          : spine[3].clone().lerp(spine[4], (share - 0.6) / 0.4);
+      const thick = girth * T.MathUtils.clamp(0.3 + 0.03 * reach, 0.3, 0.5);
+      if (reach > 0.4)
+        branch(
+          limbs,
+          from,
+          at(clump, 0.75, 0.97),
+          thick,
+          0.015,
+          kind === CONIFER ? -0.02 : 0.05,
+          20 + reach,
+          5,
+        );
+    }
+    return;
+  }
+  // A few heavy limbs carry the crown, each with branches of its own.
+  const main = T.MathUtils.clamp(Math.round(radius * 1.2) + 2, 4, 8);
+  const heart = spine[4].clone().setY(spine[4].y - girth);
+  const paths = clumps
+    .slice(0, main)
+    .map((clump, i) =>
+      branch(limbs, heart, at(clump, 0.66, 0.9), girth * 0.68, girth * 0.16, -0.06, 40 + i * 5, 6),
+    );
+  clumps.slice(main, main * 4).forEach((clump, i) => {
+    const to = at(clump, 0.84, 0.97);
+    const from = paths
+      .flatMap((path) => path.slice(1, 3))
+      .reduce((a, b) => (a.distanceTo(to) < b.distanceTo(to) ? a : b));
+    if (from.distanceTo(to) > 0.35) branch(twigs, from, to, girth * 0.24, 0.012, 0.03, 90 + i * 3, 4);
+  });
+}
+
+export async function trees(
+  scene: T.Scene,
+  sites: Tree[],
+  clumps: Int16Array,
+  { sunward }: Sky,
+  near: (x: number, z: number) => number,
+) {
+  const loader = new T.TextureLoader();
+  const [atlas, bark] = await Promise.all([loader.loadAsync(leafAtlas), loader.loadAsync(barkPhoto)]);
+  atlas.colorSpace = bark.colorSpace = T.SRGBColorSpace;
+  atlas.anisotropy = 4;
+  bark.wrapS = bark.wrapT = T.RepeatWrapping;
+  let start = 0;
+  const plants = sites.map((tree, n): Plant => {
+    const own = clumps.subarray(start, (start += tree[10] * 4));
+    const random = (i: number) => {
+      const s = Math.sin(n * 91.7 + i * 47.3) * 43758.5453;
+      return s - Math.floor(s);
+    };
+    return {
+      tree,
+      random,
+      // Tiles average 22 % grey, so that the colour of the tree tints them.
+      colour: new T.Color()
+        .setRGB(tree[7] / 255, tree[8] / 255, tree[9] / 255, T.SRGBColorSpace)
+        .multiplyScalar(1 / 0.22),
+      clumps: Array.from({ length: tree[10] }, (_, i): Clump => {
+        const [x, z, y, size] = own.subarray(i * 4, i * 4 + 4);
+        return [x / 100, y / 100, z / 100, size / 100];
+      }),
+    };
+  });
+  const eye = { value: new T.Vector3() };
+  const { material, depth } = leafMaterials(atlas, eye, sunward);
+  const timber = new T.MeshLambertMaterial({ map: bark, vertexColors: true });
+  timber.color.setScalar(1 / 0.22);
+  const card = new T.PlaneGeometry();
+  for (const group of byBlock(plants, ({ tree }) => [tree[0], tree[2]])) {
+    const leaves = { clump: [], look: [], outward: [], tint: [] };
+    const wooden = (): Wood => ({ position: [], normal: [], uv: [], color: [], index: [] });
+    const timbers: Timber = { trunks: wooden(), limbs: wooden(), twigs: wooden() };
+    for (const plant of group) {
+      crown(plant, leaves);
+      wood(plant, timbers, near(plant.tree[0], plant.tree[2]) < 45);
+    }
+    const geometry = new T.InstancedBufferGeometry();
+    geometry.index = card.index;
+    geometry.setAttribute("position", card.getAttribute("position"));
+    geometry.setAttribute("normal", card.getAttribute("normal"));
+    geometry.setAttribute("uv", card.getAttribute("uv"));
+    for (const [name, values] of Object.entries(leaves))
+      geometry.setAttribute(
+        name,
+        new T.InstancedBufferAttribute(new Float32Array(values), name === "clump" || name === "look" ? 4 : 3),
+      );
+    geometry.instanceCount = leaves.clump.length / 4;
+    const bounds = new T.Box3();
+    for (const { tree } of group) {
+      const [x, y, z, height, , radius] = tree;
+      bounds.expandByPoint(new T.Vector3(x - radius, y, z - radius));
+      bounds.expandByPoint(new T.Vector3(x + radius, y + height, z + radius));
+    }
+    geometry.boundingSphere = bounds.getBoundingSphere(new T.Sphere());
+    geometry.boundingSphere.radius += 2;
+    const foliage = new T.Mesh(geometry, material);
+    foliage.customDepthMaterial = depth;
+
+    const add = (mesh: T.Mesh, reach?: number) => {
+      mesh.castShadow = mesh.receiveShadow = true;
+      mesh.userData.reach = reach;
+      scene.add(mesh);
+    };
+    add(foliage);
+    for (const [part, reach] of [[timbers.trunks], [timbers.limbs, 110], [timbers.twigs, 60]] as [
+      Wood,
+      number?,
+    ][]) {
+      if (!part.index.length) continue;
+      const geometry = new T.BufferGeometry();
+      for (const [name, size] of Object.entries({ position: 3, normal: 3, uv: 2, color: 3 }))
+        geometry.setAttribute(name, new T.Float32BufferAttribute(part[name as keyof Wood], size));
+      geometry.setIndex(part.index);
+      geometry.computeBoundingSphere();
+      add(new T.Mesh(geometry, timber), reach);
+    }
+  }
+  return (camera: T.Camera) => eye.value.copy(camera.position);
 }

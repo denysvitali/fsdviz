@@ -25,6 +25,7 @@ const canvas = document.querySelector("canvas")!;
 const renderer = new T.WebGLRenderer({ canvas, antialias: true });
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFShadowMap;
+renderer.toneMapping = T.NeutralToneMapping;
 renderer.setPixelRatio(Math.min(1.6, devicePixelRatio));
 const camera = new T.PerspectiveCamera(62, 1, 0.08, 8000);
 const scene = new T.Scene();
@@ -37,6 +38,7 @@ let yaw = 0,
   pitch = -0.035,
   riding = false,
   last = 0,
+  moved = 0,
   frame = 0;
 const more = document.getElementById("more-roads") as HTMLAnchorElement;
 function continueOnRoads() {
@@ -45,9 +47,9 @@ function continueOnRoads() {
   if (riding) destination.searchParams.set("ride", "");
   location.assign(destination);
 }
-const { route, update } = await loadScene(scene);
-slider.min = "52";
-slider.max = String(route.length - 37);
+const { route, update, populate } = await loadScene(scene);
+slider.min = "8";
+slider.max = String(route.length - 2);
 slider.value = String(Number(location.hash.slice(1)) || 181);
 status.hidden = true;
 function draw(time: number) {
@@ -72,7 +74,9 @@ function draw(time: number) {
   more.href = link("lugano", { lat, lon: lng }, bearing);
   compare.href = panorama({ lat, lon: lng }, camera);
   if (movement > Number(slider.max) || movement < Number(slider.min)) return continueOnRoads();
-  update(camera);
+  // Traffic and waves stand still while the view does, like in a photo.
+  if (riding || keys.size) moved += dt;
+  update(camera, f, moved);
   renderer.render(scene, camera);
   if (riding || keys.size) request();
 }
@@ -137,3 +141,4 @@ window.onblur = () => {
 };
 window.onresize = resize;
 resize();
+populate().then(request, (error) => console.warn("Street without traffic", error));

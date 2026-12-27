@@ -13,6 +13,8 @@ import shapely as geo
 from city import TILE
 from scipy.spatial import cKDTree
 
+# These hang from wires, float or stand on a lower quay the region lacks.
+ELSEWHERE = {"boat", "guard", "mooring", "pendant", "ship"}
 DOCKS = ("pontoon", "gangway", "landing")
 
 
@@ -38,14 +40,16 @@ def read(city, directory):
     ):
         return None
 
-    # Recover surveyed surfaces before clipping.
+    # Recover surveyed surfaces before clipping. Leaves follow the triangles.
     data = np.frombuffer(
-        gzip.decompress((directory / "street.bin").read_bytes()), "<f4"
+        gzip.decompress((directory / "street.bin").read_bytes()),
+        "<f4",
+        5 * sum(info["meshes"].values()),
     ).reshape(-1, 5)
     shapes = {}
     start = 0
     for key, count in info["meshes"].items():
-        if key in ("asphalt", "white", "yellow"):
+        if key in ("asphalt", "white", "yellow", "timber"):
             xy = data[start : start + count, ::2][:, :2].astype(float) * scale + offset
             triangles = geo.polygons(xy.reshape(-1, 3, 2))
             shapes[key] = recover(triangles, key == "asphalt")
@@ -56,11 +60,36 @@ def read(city, directory):
 
     props = []
     for kind, x, _, z, angle, *size in info["props"]:
-        props.append((kind, world_site(x, z), angle, size[0] if size else 1))
-    for x, z, h, _ in json.loads((directory / "trees.json").read_bytes()):
-        props.append(("tree", world_site(x, z), 0, h))
+        if kind == "pole":
+            # Street lamps carry their own arm here instead of a wire.
+            kind, size = "lamp", ()
+        if kind not in ELSEWHERE:
+            props.append((kind, world_site(x, z), angle, size[0] if size else 1))
+    for x, _, z, height, *_ in info["trees"]:
+        props.append(("tree", world_site(x, z), 0, height))
+    props += docks(shapes["timber"])
 
     return Detail(path, route[:, 1] + datum, shapes, props)
+
+
+def docks(decks):
+    """Jetties as models with planks: broad landings and narrow gangways."""
+
+    def wider(shape, width):
+        return shape.buffer(-width / 2).buffer(width / 2, join_style="mitre")
+
+    broad = wider(decks, 2.1)
+    narrow = wider(decks.difference(broad.buffer(0.1)), 0.7)
+    for kind, shape in (("landing", broad), ("gangway", narrow)):
+        for part in geo.get_parts(shape):
+            corners = geo.get_coordinates(part.minimum_rotated_rectangle)
+            sides = np.diff(corners[:3], axis=0)
+            length, width = sorted(np.hypot(*sides.T), reverse=True)
+            # The boardwalk is part of the promenade.
+            if 2.4 < length < 30 and part.area > 0.4 * length * width:
+                along = max(sides, key=np.linalg.norm)
+                middle = corners[:4].mean(axis=0)
+                yield kind, middle, np.arctan2(*along), length
 
 
 def recover(triangles, asphalt):
@@ -89,12 +118,7 @@ class Detail:
         self.paint = {k: shapes[k].intersection(self.area) for k in ("white", "yellow")}
         self.props = defaultdict(list)
         for key, point, angle, size in props:
-            if (
-                key == "rail"
-                or key in DOCKS
-                or key == "pierhouse"
-                or geo.contains_xy(self.walk, *point)
-            ):
+            if key in ("rail", "hall", *DOCKS) or geo.contains_xy(self.walk, *point):
                 self.props[tuple(np.floor(point / TILE).astype(int))].append(
                     (key, point, angle, size)
                 )

@@ -8,18 +8,19 @@ const iron = 0x2c3032,
   copper = 0x5b4f47;
 const cloth = [0xe9dfca, 0x9c2f2c, 0x3b5147, 0xd8cdb8, 0x39465a, 0xeeeae0];
 
-type Kind = "box" | "bar" | "louvre";
+type Kind = "box" | "trim" | "bar" | "louvre";
 
 // Everything that stands proud of a wall, as instanced boxes. Walls away
 // from the route keep the flat version drawn by the facade shader.
 export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], street: boolean[]) {
-  const batches: Record<Kind, Instance[]> = { box: [], bar: [], louvre: [] };
+  const batches: Record<Kind, Instance[]> = { box: [], trim: [], bar: [], louvre: [] };
   const up = new T.Vector3(0, 1, 0);
   // Where a wall meets the next one round a corner, for mitred cornices.
-  const key = (building: number, x: number, z: number) => `${building} ${Math.round(x * 5)} ${Math.round(z * 5)}`;
+  const key = (building: number, x: number, z: number) =>
+    `${building} ${Math.round(x * 5)} ${Math.round(z * 5)}`;
   const starts = new Map<string, T.Vector3>(),
     ends = new Map<string, T.Vector3>();
-  const segments = facades.map(([building, , , , p]) => {
+  const segments = facades.map(([building, , , , , p]) => {
     const list = [];
     let from = 0;
     for (let i = 2; i < p.length; i += 2) {
@@ -40,7 +41,7 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
     return turn > 0 ? Math.min(1, Math.tan(turn / 2)) : 0;
   };
 
-  facades.forEach(([building, , , level, p], index) => {
+  facades.forEach(([building, , , level, , p], index) => {
     const d = designs[index];
     if (!d.bays) return;
     const parts = segments[index];
@@ -62,11 +63,7 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
       const face = s.out.clone().multiplyScalar(Math.cos(slope)).addScaledVector(up, Math.sin(slope));
       batches[kind].push([
         new T.Matrix4()
-          .makeBasis(
-            s.right.clone().multiplyScalar(w),
-            tall.multiplyScalar(h),
-            face.multiplyScalar(depth),
-          )
+          .makeBasis(s.right.clone().multiplyScalar(w), tall.multiplyScalar(h), face.multiplyScalar(depth))
           .setPosition(
             s.x + s.right.x * (u - s.from) + s.out.x * out,
             y,
@@ -96,14 +93,15 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
 
     if (eaves)
       for (let u = 0.45; u < d.length - 0.2; u += d.style === PALAZZO ? 0.78 : 0.95)
-        box(u, d.eave - 0.12, 0.3, 0.12, 0.18, 0.56, d.style === PALAZZO ? stone : timber);
+        box(u, d.eave - 0.12, 0.3, 0.12, 0.18, 0.56, d.style === PALAZZO ? stone : timber, "trim");
     if (d.ground && d.storeys) {
       const y = d.base + d.ground;
       if (old) {
         strip(y - 0.06, 0.2, 0.2, stone);
         strip(y - 0.23, 0.14, 0.11, stone);
       } else strip(y - 0.05, 0.16, 0.08, 0xaaa9a4);
-      if (d.style === PALAZZO && d.storeys > 2) strip(y + d.storey * (d.storeys - 1) - 0.05, 0.13, 0.12, stone);
+      if (d.style === PALAZZO && d.storeys > 2)
+        strip(y + d.storey * (d.storeys - 1) - 0.05, 0.13, 0.12, stone);
     }
     // A rain pipe from the gutter, at one end of the longer walls.
     if (eaves && d.length > 6) box(0.2, (d.base + d.eave) / 2, 0.09, 0.09, d.eave - d.base, 0.09, copper);
@@ -122,9 +120,11 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
           if (roll(22) < 0.5) {
             box(mid, floor + 0.6, 1.17, wide, 0.88, 0.03, 0xa9babd);
             box(mid, floor + 1.08, 1.17, wide, 0.05, 0.06, 0x8f9699);
-          } else for (let k = 1; k <= 6; k++) box(mid, floor + 0.12 + k * 0.155, 1.17, wide, 0.03, 0.03, iron);
+          } else
+            for (let k = 1; k <= 6; k++)
+              box(mid, floor + 0.12 + k * 0.155, 1.17, wide, 0.03, 0.03, iron, "trim");
           for (let u = 0.3; u <= d.length - 0.29; u += (d.length - 0.6) / Math.max(1, Math.round(wide / 4)))
-            box(u, floor + 0.6, 1.14, 0.05, 1, 0.05, iron);
+            box(u, floor + 0.6, 1.14, 0.05, 1, 0.05, iron, "trim");
         }
       }
       for (let bay = 0; bay < d.bays; bay++) {
@@ -132,18 +132,19 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
         // Rigid frames can't bend round a corner. The shader's flat ones do.
         if (parts.some((s) => s.from && Math.abs(s.from - u) < d.width + 0.1)) continue;
         const jitter = roll(30 + bay, row);
-        box(u, sill - 0.06, 0.09, d.width + 0.34, 0.1, 0.2, old ? stone : 0xb9b8b3);
+        box(u, sill - 0.06, 0.09, d.width + 0.34, 0.1, 0.2, old ? stone : 0xb9b8b3, "trim");
         if (!old) {
           // Shading boxes over some of the punched windows.
-          if (d.style === PLAIN) box(u, sill + d.high + 0.05, 0.05, d.width + 0.12, 0.1, 0.1, 0xa5a5a0);
+          if (d.style === PLAIN)
+            box(u, sill + d.high + 0.05, 0.05, d.width + 0.12, 0.1, 0.1, 0xa5a5a0, "trim");
           continue;
         }
         for (const side of [-1, 1])
-          box(u + side * (d.width / 2 + 0.07), sill + d.high / 2, 0.025, 0.14, d.high, 0.05, stone);
-        box(u, sill + d.high + 0.08, 0.035, d.width + 0.28, 0.16, 0.07, stone);
+          box(u + side * (d.width / 2 + 0.07), sill + d.high / 2, 0.025, 0.14, d.high, 0.05, stone, "trim");
+        box(u, sill + d.high + 0.08, 0.035, d.width + 0.28, 0.16, 0.07, stone, "trim");
         if (d.style === PALAZZO && row < d.storeys - 1) {
-          box(u, sill + d.high + 0.28, 0.13, d.width + 0.6, 0.09, 0.26, stone);
-          box(u, sill + d.high + 0.2, 0.07, d.width + 0.4, 0.09, 0.14, stone);
+          box(u, sill + d.high + 0.28, 0.13, d.width + 0.6, 0.09, 0.26, stone, "trim");
+          box(u, sill + d.high + 0.2, 0.07, d.width + 0.4, 0.09, 0.14, stone, "trim");
         }
         if (d.shutter !== undefined) {
           // Mostly folded back on the wall. A few are pulled to.
@@ -151,7 +152,16 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
           for (const side of [-1, 1]) {
             const leaf = d.width / 2;
             const at = closed ? leaf / 2 : d.width / 2 + leaf / 2 + 0.05;
-            box(u + side * at, sill + d.high / 2, closed ? 0.03 : 0.085, leaf - 0.02, d.high, 0.045, d.shutter, "louvre");
+            box(
+              u + side * at,
+              sill + d.high / 2,
+              closed ? 0.03 : 0.085,
+              leaf - 0.02,
+              d.high,
+              0.045,
+              d.shutter,
+              "louvre",
+            );
           }
         }
         const balcony = roll(23) < 0.75 && row < d.storeys - 1 && bay % every === Math.floor(every / 2);
@@ -161,12 +171,21 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
           box(u, floor + 0.12, deep / 2, wide, 0.16, deep, stone);
           for (const side of [-1, 1]) {
             box(u + side * wide * 0.36, floor - 0.12, 0.24, 0.16, 0.34, 0.48, stone);
-            box(u + side * (wide / 2 - 0.03), floor + 1.14, deep / 2, 0.045, 0.045, deep, iron);
+            box(u + side * (wide / 2 - 0.03), floor + 1.14, deep / 2, 0.045, 0.045, deep, iron, "trim");
             for (let k = 0; k < 6; k++)
-              box(u + side * (wide / 2 - 0.03), floor + 0.66, 0.08 + k * 0.14, 0.018, 0.94, 0.018, iron, "bar");
+              box(
+                u + side * (wide / 2 - 0.03),
+                floor + 0.66,
+                0.08 + k * 0.14,
+                0.018,
+                0.94,
+                0.018,
+                iron,
+                "bar",
+              );
           }
-          box(u, floor + 1.14, deep - 0.03, wide, 0.05, 0.055, iron);
-          box(u, floor + 0.28, deep - 0.03, wide, 0.03, 0.03, iron);
+          box(u, floor + 1.14, deep - 0.03, wide, 0.05, 0.055, iron, "trim");
+          box(u, floor + 0.28, deep - 0.03, wide, 0.03, 0.03, iron, "trim");
           const bars = Math.round(wide / 0.13);
           for (let k = 0; k <= bars; k++)
             box(u - wide / 2 + (k * wide) / bars, floor + 0.66, deep - 0.03, 0.018, 0.94, 0.018, iron, "bar");
@@ -206,6 +225,10 @@ export function ornament(scene: T.Scene, facades: Facade[], designs: Design[], s
   const bar = new T.CylinderGeometry(0.7, 0.7, 1, 4, 1, true, Math.PI / 4);
   const plain = new T.MeshStandardMaterial({ roughness: 0.85 });
   instances(scene, cube, plain, batches.box);
-  instances(scene, bar, plain, batches.bar, false);
-  instances(scene, cube, new T.MeshStandardMaterial({ roughness: 0.85, map: louvre }), batches.louvre);
+  // The shader paints the same frames on the wall, so these can go early.
+  instances(scene, cube, plain, batches.trim, { reach: 90 });
+  instances(scene, bar, plain, batches.bar, { cast: false, reach: 75 });
+  instances(scene, cube, new T.MeshStandardMaterial({ roughness: 0.85, map: louvre }), batches.louvre, {
+    reach: 130,
+  });
 }

@@ -2,7 +2,7 @@ import * as T from "three";
 import { environment, photo, surface, type Environment } from "./environment";
 import { furniture } from "./furniture";
 import { parking } from "./parking";
-import { woodland } from "./trees";
+import { woodland } from "./woodland";
 import { Stream, asset, loadGraph, read, type Tile } from "./stream";
 import { project, type City, type Location, type Position } from "./catalog";
 import { Network } from "./network";
@@ -78,7 +78,7 @@ function landscape(
     update(camera: T.Camera) {
       for (const mesh of fittings.children)
         if (mesh instanceof T.InstancedMesh && mesh.boundingSphere) {
-          mesh.visible = mesh.boundingSphere.distanceToPoint(camera.position) < 132;
+          mesh.visible = mesh.boundingSphere.distanceToPoint(camera.position) < (mesh.userData.reach ?? 132);
         }
       for (const mesh of cars.children)
         if (mesh instanceof T.InstancedMesh && mesh.boundingSphere) {

@@ -19,7 +19,6 @@ from pmtiles.reader import MmapSource, Reader
 from scipy import ndimage
 
 STEP = 0.25
-GROUND = 0.15
 RASTER = 4  # Roof height samples per metre.
 
 
@@ -125,7 +124,7 @@ def survey_corners(faces, flat):
     return locate
 
 
-def elevations(normal, faces, floor, neighbour):
+def elevations(normal, faces, floor, neighbour, earth):
     """Split one plane into walls with a steady roofline and exposed height."""
     right = np.array([normal[1], -normal[0]])
     plane = float(np.median(faces[:, :, :2] @ normal))
@@ -157,8 +156,9 @@ def elevations(normal, faces, floor, neighbour):
     outside = s[:, None] * right + (plane + 0.8) * normal
     # Neighbours a little lower than the roofline cover the whole wall.
     cover = ndimage.median_filter(neighbour(outside), 5, mode="nearest")
-    start = np.where(rows[:, 0] < floor + 2, GROUND, rows[:, 0])
-    start = np.maximum(start, np.where(cover > 1.5, cover, GROUND))
+    street = earth(outside)
+    start = np.where(rows[:, 0] < floor + 2, street, rows[:, 0])
+    start = np.maximum(start, np.where(cover > street + 1.5, cover, street))
     jumps = (abs(np.diff(rows[:, 1])) > 1.5) | (abs(np.diff(start)) > 1.8)
     cuts = [left, *(s[:-1][jumps] + STEP / 2), end]
     for a, b in itertools.pairwise(cuts):
@@ -170,6 +170,7 @@ def elevations(normal, faces, floor, neighbour):
         yield {
             "path": list(locate(np.array([[a, bottom], [b, bottom]]))),
             "base": float(np.median(start[inside])),
+            "grounded": bool(np.median((start - street)[inside]) < 0.3),
             "eave": float(np.percentile(roof, 12)),
             "level": bool(np.ptp(roof) < 0.6),
             "shapes": [(piece, a, locate)],
@@ -275,7 +276,7 @@ def roof_colours(folder, roofs, origin, metres):
         )
 
 
-def compile_buildings(folder, photos, origin, metres, line, meshes, register=None):
+def compile_buildings(folder, photos, origin, metres, line, ground, register, meshes):
     """Append walls and roofs to the street mesh. Return the tables they index."""
     origin = np.array(origin)
     found = list(
@@ -298,7 +299,7 @@ def compile_buildings(folder, photos, origin, metres, line, meshes, register=Non
             np.cross(tris[up, 1] - tris[up, 0], tris[up, 2] - tris[up, 0]), axis=1
         )
         pitched = area[normals[up, 2] < 0.985].sum() > area.sum() * 0.4
-        entry = register.match(tris[up]) if register else frontage.Building()
+        entry = register.match(tris[up])
         finish = frontage.finish(entry, tris[:, :, :2].mean(axis=(0, 1)), number)
         buildings.append([int(pitched), colour, entry.floors, finish])
         # Keep the undersides of overhangs, but not the buried floor.
@@ -311,7 +312,7 @@ def compile_buildings(folder, photos, origin, metres, line, meshes, register=Non
         )
         walls = []
         for normal, group in planes(tris[vertical], normals[vertical]):
-            walls += elevations(normal, group, floor, neighbour)
+            walls += elevations(normal, group, floor, neighbour, ground.at)
         for wall in unroll(walls):
             for face in wall_mesh(wall, len(facades)):
                 meshes.setdefault("wall", []).append(face.astype("<f4").tobytes())
@@ -321,6 +322,7 @@ def compile_buildings(folder, photos, origin, metres, line, meshes, register=Non
                     round(wall["base"], 2),
                     round(wall["eave"], 2),
                     int(wall["level"]),
+                    int(wall["grounded"]),
                     np.round(wall["path"], 2).ravel().tolist(),
                 ]
             )

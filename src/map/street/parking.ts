@@ -73,6 +73,8 @@ export async function parking() {
         new T.Color(finishes[seed % finishes.length]),
       ]);
     }
-    models.forEach(({ geometry, material }, i) => instances(group, geometry, material, batches[i], true, 32));
+    models.forEach(({ geometry, material }, i) =>
+      instances(group, geometry, material, batches[i], { block: 32 }),
+    );
   };
 }

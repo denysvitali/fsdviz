@@ -44,6 +44,10 @@ DIVIDER = [
     (655, -0.2),
     (675, -0.16),
     (694, 0.2),
+    (713, -0.4),
+    (716, -1.9),
+    (745, -1.1),
+    (811, -1.7),
 ]
 LAKE_SIDE = [
     (295, 3.4),
@@ -84,6 +88,9 @@ THROUGH = [
     (654, 3.18),
     (670, 3.26),
     (694, 3.68),
+    (713, 1),
+    (745, -1.1),
+    (811, -1.7),
 ]
 
 
@@ -107,6 +114,11 @@ def ride_path(d, p, n, edges):
     direction = ndimage.gaussian_filter1d(np.gradient(center, axis=0), 2, axis=0)
     normal = np.stack([-direction[:, 1], direction[:, 0]], axis=1)
     return center, normal / np.linalg.norm(normal, axis=1)[:, None]
+
+
+def oncoming(d, edges):
+    """Middle of the lane towards the rider, metres to the right of the route."""
+    return ndimage.gaussian_filter1d((edges[:, 0] + curve(d, DIVIDER)) / 2, 5)
 
 
 def paint(d):
@@ -296,7 +308,7 @@ def bus(parts, t, x, city=True, arrow_first=False):
 
 
 def approaches():
-    """DOP10 control lines outside the ride, in the local east/south frame."""
+    """DOP10 control lines beyond the ride, in the local east/south frame."""
     white, yellow = [], []
 
     def bars(origin, step, along, count):

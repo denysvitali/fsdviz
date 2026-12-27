@@ -114,7 +114,7 @@ def stroke(points, width=0.13):
     )
 
 
-def drape(meshes, d, p, n, edges, h, paint, zebras):
+def drape(meshes, d, p, n, edges, ground, paint, zebras):
     """Clip paint to asphalt, cut out crossings and tessellate on the grade grid."""
     left, right = edges.T
     road = geo.Polygon(
@@ -151,37 +151,35 @@ def drape(meshes, d, p, n, edges, h, paint, zebras):
         triangles = geo.get_coordinates(faces).reshape(-1, 4, 2)[:, :3]
         t, w = triangles.reshape(-1, 2).T
         x, z = [np.interp(t, d, c) + w * np.interp(t, d, u) for c, u in zip(p.T, n.T)]
-        y = np.interp(t, d, h) + 0.012
-        vertices = np.column_stack([x, y, z, w / 7, t / 7])
+        y = ground.level(t - d[0], w) + 0.012
+        vertices = np.column_stack([x, y, z, w, t - d[0]])
         meshes[color] = [vertices.astype("<f4").tobytes()]
 
 
-def drape_triangles(meshes, surface, paint):
-    """Cut markings against the actual road facets and interpolate their heights.
+def clip(vertices, shape):
+    """The part of a surface inside a shape, with its slopes and textures.
 
-    On a junction a line can run in any direction across several triangles.
-    Sampling the DTM again there would bury paint or leave it floating.
+    `vertices` are rows of x, y, z, u, v, three to a triangle. Cutting the
+    facets themselves keeps paint on the road and leaves no gaps at a border.
     """
-    vertices = np.frombuffer(surface, dtype="<f4").reshape(-1, 3, 5)
-    triangles = vertices[:, :, [0, 2]].astype(float)
-    shapes = geo.polygons(triangles)
-    usable = geo.area(shapes) > 1e-7
-    for color, layer in paint.items():
-        selected = np.flatnonzero(usable & geo.intersects(shapes, layer))
-        pieces = geo.intersection(shapes[selected], layer)
-        parts, indices = geo.get_parts(
-            geo.constrained_delaunay_triangles(pieces), return_index=True
-        )
-        if not len(parts):
-            continue
-        xy = geo.get_coordinates(parts).reshape(-1, 4, 2)[:, :3]
-        source = selected[indices]
-        tri = triangles[source]
-        altitude = vertices[source, :, 1].astype(float)
-        slope = np.linalg.solve(
-            tri[:, 1:] - tri[:, :1], (altitude[:, 1:] - altitude[:, :1])[:, :, None]
-        )
-        y = altitude[:, :1] + ((xy - tri[:, :1]) @ slope)[:, :, 0]
-        xy = xy.reshape(-1, 2)
-        data = np.column_stack([xy[:, 0], y.ravel() + 0.012, xy[:, 1], xy / 7])
-        meshes[color].append(data.astype("<f4").tobytes())
+    facets = np.asarray(vertices, float).reshape(-1, 3, 5)
+    plan = facets[:, :, [0, 2]]
+    outlines = geo.polygons(plan)
+    geo.prepare(shape)
+    usable = geo.area(outlines) > 1e-7
+    whole = usable & geo.contains(shape, outlines)
+    cut = np.flatnonzero(usable & ~whole & geo.intersects(shape, outlines))
+    pieces = geo.intersection(outlines[cut], shape)
+    parts, owner = geo.get_parts(
+        geo.constrained_delaunay_triangles(pieces), return_index=True
+    )
+    if not len(parts):
+        return facets[whole].reshape(-1, 5)
+    spots = geo.get_coordinates(parts).reshape(-1, 4, 2)[:, :3]
+    source = cut[owner]
+    corner = plan[source, :1]
+    values = facets[source][:, :, [1, 3, 4]]
+    slope = np.linalg.solve(plan[source, 1:] - corner, values[:, 1:] - values[:, :1])
+    y, u, v = np.moveaxis(values[:, :1] + (spots - corner) @ slope, -1, 0)
+    fresh = np.stack([spots[:, :, 0], y, spots[:, :, 1], u, v], axis=-1)
+    return np.concatenate([facets[whole], fresh]).reshape(-1, 5)

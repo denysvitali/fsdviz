@@ -219,8 +219,8 @@ function skyDome(scene: T.Scene, image: T.Texture) {
 
 export async function environment(
   scene: T.Scene,
-  shadeUrl?: string,
-  radius?: number,
+  shadeUrl: string,
+  radius: number,
   coverUrl?: string,
   onBuilding?: (material: T.MeshStandardMaterial) => void,
 ) {
@@ -232,7 +232,7 @@ export async function environment(
     photo(palazzo),
     photo(turf),
     photo(architectural),
-    shadeUrl ? photo(shadeUrl) : new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1),
+    photo(shadeUrl),
     coverUrl ? photo(coverUrl) : null,
   ]);
   const cover = new T.Uniform<T.Texture | null>(tint);
@@ -242,9 +242,7 @@ export async function environment(
   shade.colorSpace = T.NoColorSpace;
   shade.wrapS = shade.wrapT = T.ClampToEdgeWrapping;
   shade.needsUpdate = true;
-  const bounds = radius
-    ? new T.Vector4(radius, radius, 2 * radius, 2 * radius)
-    : new T.Vector4(120, 380, 480, 640);
+  const bounds = new T.Vector4(radius, radius, 2 * radius, 2 * radius);
   const materials = new Map<string, T.Material>();
   const colors: Record<string, number> = {
     trim: 0xd2c6b2,

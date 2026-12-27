@@ -1,8 +1,10 @@
+import gzip
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
 from build import TO_MERCATOR, bounds, encode, geo, mvt, osm_kind, publish, tiles
 
 
@@ -100,7 +102,6 @@ class SurfaceTests(unittest.TestCase):
 
 class BuildingTests(unittest.TestCase):
     def test_solid_roundtrip(self):
-        import gzip
         import struct
         import zipfile
 
@@ -128,7 +129,6 @@ class BuildingTests(unittest.TestCase):
 
 class FacadeTests(unittest.TestCase):
     def test_walls(self):
-        import numpy as np
         from facades import elevations, outward, planes, unroll
 
         def prism(corners, height):
@@ -153,7 +153,9 @@ class FacadeTests(unittest.TestCase):
             side = abs(normals[:, 2]) < 0.2
             found = []
             for normal, faces in planes(tris[side], normals[side]):
-                found += elevations(normal, faces, 0, neighbour)
+                found += elevations(
+                    normal, faces, 0, neighbour, lambda p: np.full(len(p), 0.15)
+                )
             return unroll(found)
 
         found = walls(lambda points: np.full(len(points), -10.0))
@@ -170,7 +172,39 @@ class FacadeTests(unittest.TestCase):
             lambda points: np.where((points[:, 1] > 12) & (points[:, 0] < 6), 9, -10.0)
         )
         back = [w for w in found if all(abs(p[1] - 12) < 0.01 for p in w["path"])]
-        self.assertEqual(sorted(w["base"] for w in back), [0.15, 9])
+        # Only what stands on the ground gets a ground floor.
+        self.assertEqual(
+            sorted((w["base"], w["grounded"]) for w in back), [(0.15, True), (9, False)]
+        )
+
+
+PUBLIC = Path(__file__).resolve().parents[2] / "public"
+
+
+def street():
+    """The published street: its table, triangles by material and leaf clumps."""
+    header = json.loads((PUBLIC / "riva/street.json").read_text())
+    raw = gzip.decompress((PUBLIC / "riva/street.bin").read_bytes())
+    total = sum(header["meshes"].values())
+    data = np.frombuffer(raw, "<f4", total * 5).reshape(-1, 5)
+    ends = np.cumsum(list(header["meshes"].values()))
+    meshes = dict(zip(header["meshes"], np.split(data, ends[:-1])))
+    return header, meshes, np.frombuffer(raw, "<i2", offset=total * 20)
+
+
+def trunks():
+    """Local x, z of every tree in the aerial view."""
+    from riva_scan import OX, OZ, K
+
+    found = []
+    index = json.loads((PUBLIC / "foliage/index.json").read_text())
+    for key, name in index.items():
+        data = gzip.decompress((PUBLIC / f"foliage/{name}.bin").read_bytes())
+        count = int(np.frombuffer(data, "<u4", 1)[0])
+        stems = np.frombuffer(data, "<f4", count * 4, 4).reshape(-1, 4)
+        corner = np.array([int(v) * 1024 for v in key.split("-")]) - [OX, OZ]
+        found.append((stems[:, :2] / 8 + corner) * K)
+    return np.vstack(found)
 
 
 class StreetTests(unittest.TestCase):
@@ -188,60 +222,66 @@ class StreetTests(unittest.TestCase):
         self.assertEqual(geo.get_num_geometries(recover(pieces, False)), 2)
 
     def test_published_street(self):
-        import gzip
-
-        import numpy as np
+        from PIL import Image
         from riva import survey
 
-        public = Path(__file__).resolve().parents[2] / "public"
-        path = public / "riva"
-        trees = np.array(json.loads((path / "trees.json").read_text()))
-        self.assertGreater(len(trees), 0)
-        self.assertTrue(np.isfinite(trees).all())
-        points = geo.MultiPoint(trees[:, :2])
-        road = survey(next((public / "surfaces").glob("*/8599-5828.pbf")))
-        self.assertGreaterEqual(points.distance(road), 1)
-        header = json.loads((path / "street.json").read_text())
-        data = np.frombuffer(
-            gzip.decompress((path / "street.bin").read_bytes()), dtype="<f4"
-        ).reshape(-1, 5)
-        self.assertTrue(np.isfinite(data).all())
-        self.assertEqual(len(data), sum(header["meshes"].values()))
-        start = 0
-        for key, count in header["meshes"].items():
-            self.assertEqual(count % 3, 0)
-            if key == "asphalt":
-                faces = data[start : start + count][:, [0, 2]].reshape(-1, 3, 2)
-                self.assertGreaterEqual(
-                    points.distance(geo.union_all(geo.polygons(faces))), 1
-                )
-            if key == "wall":
-                # Each vertex names its wall and stays between its ends. Facets
-                # of a curved wall join across gaps of up to 20 cm.
-                along, number = data[start : start + count, 3:].T
-                paths = [np.reshape(f[4], (-1, 2)) for f in header["facades"]]
-                length = np.array(
-                    [np.linalg.norm(np.diff(p, axis=0), axis=1).sum() for p in paths]
-                )
-                self.assertTrue(np.all(along > -0.05))
-                self.assertTrue(np.all(along < length[number.astype(int)] + 0.2))
-            if key == "roof":
-                numbers = np.unique(data[start : start + count, 3])
-                np.testing.assert_array_equal(numbers, range(len(header["buildings"])))
-            start += count
-        self.assertEqual((path / "relief.bin").stat().st_size, 385 * 385 * 2)
+        header, meshes, clumps = street()
+        points = geo.MultiPoint(trunks())
+        self.assertGreater(len(points.geoms), 1000)
+        road = survey(next((PUBLIC / "surfaces").glob("*/8599-5828.pbf")))
+        faces = meshes["asphalt"][:, [0, 2]].reshape(-1, 3, 2)
+        for paved in (road, geo.union_all(geo.polygons(faces))):
+            self.assertGreaterEqual(points.distance(paved), 1)
+        self.assertEqual(len(clumps), 4 * sum(tree[10] for tree in header["trees"]))
+        for data in meshes.values():
+            self.assertEqual(len(data) % 3, 0)
+            self.assertTrue(np.isfinite(data).all())
+        # Each vertex names its wall and stays between its ends. Facets of a
+        # curved wall join across gaps of up to 20 cm.
+        along, number = meshes["wall"][:, 3:].T
+        paths = [np.reshape(f[5], (-1, 2)) for f in header["facades"]]
+        length = np.array(
+            [np.linalg.norm(np.diff(p, axis=0), axis=1).sum() for p in paths]
+        )
+        self.assertTrue(np.all(along > -0.05))
+        self.assertTrue(np.all(along < length[number.astype(int)] + 0.2))
+        np.testing.assert_array_equal(
+            np.unique(meshes["roof"][:, 3]), range(len(header["buildings"]))
+        )
+        self.assertEqual((PUBLIC / "riva/relief.bin").stat().st_size, 385 * 385 * 2)
+        # The shader relies on the frame of the two atlases.
+        for name, size in [
+            ("ground", (2048, 256)),
+            ("shade", (4096, 512)),
+            ("asphalt", (512, 512)),
+        ]:
+            with Image.open(PUBLIC / f"riva/{name}.webp") as image:
+                self.assertEqual(image.size, size)
+
+    def test_traffic_keeps_clear(self):
+        header, *_ = street()
+        lines = {}
+        for name, path in header["paths"].items():
+            self.assertEqual(len(path), 732)
+            lines[name] = geo.LineString(np.array(path)[:, [0, 2]])
+        track = np.array(header["route"])[:, :3]
+        np.testing.assert_array_equal(track, header["paths"]["ride"][: len(track)])
+        self.assertGreater(lines["ride"].distance(lines["oncoming"]), 2.8)
+        for x, _, z, _, _, width in header["cars"]:
+            for lane in ("ride", "oncoming"):
+                self.assertGreater(lines[lane].distance(geo.Point(x, z)), 1 + width)
+        trees = geo.MultiPoint([[tree[0], tree[2]] for tree in header["trees"]])
+        for walk in ("promenade", "town"):
+            self.assertGreater(lines[walk].distance(trees), 0.6)
+            self.assertGreater(lines[walk].distance(lines["ride"]), 2.5)
 
     def test_published_markings(self):
-        import gzip
-
-        import numpy as np
         from markings import crossings, sample_road
-        from riva import OX, OZ, K, stations, survey
+        from riva import OX, OZ, RIDE, K, stations, survey
 
-        public = Path(__file__).resolve().parents[2] / "public"
-        road = survey(next((public / "surfaces").glob("*/8599-5828.pbf")))
-        d, p, n, edges, _ = stations(np.zeros((2400, 2400), np.float32), road)
-        photo = sample_road(public / "ortho", d, p, n, (OX, OZ), K)
+        road = survey(next((PUBLIC / "surfaces").glob("*/8599-5828.pbf")))
+        d, p, n, edges = (rows[:RIDE] for rows in stations(road)[:4])
+        photo = sample_road(PUBLIC / "ortho", d, p, n, (OX, OZ), K)
         stripes = crossings(photo, d[0], edges)
         self.assertEqual([c.count for c in stripes], [7, 7, 11, 11])
         np.testing.assert_allclose(
@@ -250,20 +290,13 @@ class StreetTests(unittest.TestCase):
 
         # Check the actual published triangles, including the direction of
         # the through lane after it passes the hatched island.
-        path = public / "riva"
-        header = json.loads((path / "street.json").read_text())
-        data = np.frombuffer(
-            gzip.decompress((path / "street.bin").read_bytes()), dtype="<f4"
-        ).reshape(-1, 5)
+        header, meshes, _ = street()
         layers = {}
-        start = 0
-        for name, count in header["meshes"].items():
-            if name in ("white", "yellow", "asphalt"):
-                xyz = data[start : start + count][:, [0, 2]].reshape(-1, 3, 2)
-                layers[name] = geo.union_all(geo.polygons(xyz))
-            start += count
-        # Float32 endpoints and the overlay grid can leave submillimetre slivers.
-        asphalt = layers["asphalt"].buffer(0.001)
+        for name in ("white", "yellow", "asphalt"):
+            xz = meshes[name][:, [0, 2]].reshape(-1, 3, 2)
+            layers[name] = geo.union_all(geo.polygons(xz), grid_size=0.0001)
+        # Vertices are rounded to 2 mm.
+        asphalt = layers["asphalt"].buffer(0.004)
         for color in ("white", "yellow"):
             self.assertTrue(asphalt.covers(layers[color]))
         self.assertLess(layers["white"].intersection(layers["yellow"]).area, 0.003)
@@ -301,21 +334,17 @@ class StreetTests(unittest.TestCase):
         self.assertTrue(np.all(lateral[(d >= 515) & (d <= 658)] > 3.75))
 
     def test_published_materials(self):
-        import gzip
         import hashlib
         import io
-        import struct
 
         from PIL import Image
         from pmtiles.reader import MmapSource, Reader
 
-        public = Path(__file__).resolve().parents[2] / "public"
-
         def index(folder):
-            return json.loads((public / folder / "index.json").read_text())
+            return json.loads((PUBLIC / folder / "index.json").read_text())
 
         def asset(folder, name, extension):
-            path = public / folder / f"{name}.{extension}"
+            path = PUBLIC / folder / f"{name}.{extension}"
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest()[:16], name)
             return path
 
@@ -324,17 +353,12 @@ class StreetTests(unittest.TestCase):
             for name, size in zip(levels, (1024, 4096, 1024), strict=True):
                 with Image.open(asset("detail", name, "webp")) as image:
                     self.assertEqual(image.size, (size, size))
-        stems = 0
         for name in index("foliage").values():
             data = gzip.decompress(asset("foliage", name, "bin").read_bytes())
-            count = struct.unpack_from("<I", data)[0]
-            stems += count
-            remaining = len(data) - 4 - count * 16
-            self.assertGreaterEqual(remaining, 0)
-            self.assertEqual(remaining % 12, 0)
-        self.assertEqual(
-            stems, len(json.loads((public / "riva/trees.json").read_text()))
-        )
+            count = int(np.frombuffer(data, "<u4", 1)[0])
+            clumps = len(data) - 4 - count * 16
+            self.assertGreater(clumps, 0)
+            self.assertEqual(clumps % 12, 0)
         for key, name in index("ortho").items():
             x, y = map(int, key.split("-"))
             with asset("ortho", name, "pmtiles").open("rb") as stream:

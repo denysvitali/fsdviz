@@ -1,7 +1,9 @@
 import * as T from "three";
+import { skyGlsl, type Sky } from "./sky";
 
-// [building, base, eave, level roofline, x and z along the foot of the wall], in metres.
-export type Facade = [number, number, number, number, number[]];
+// [building, base, eave, level roofline, stands on the ground, x and z along the
+// foot of the wall], in metres.
+export type Facade = [number, number, number, number, number, number[]];
 // [pitched, surveyed roof colour, registered storeys, estimated wall finish]
 export type Building = [number, [number, number, number] | null, number, string];
 
@@ -32,7 +34,7 @@ export function pick<V>(list: V[], r: number) {
 // Fit whole bays and storeys to one surveyed wall. The shader and the
 // geometry in front of it both read this, so they always line up.
 export function design(
-  [building, base, eave, , path]: Facade,
+  [building, base, eave, , grounded, path]: Facade,
   pitched: boolean,
   street: boolean,
   floors = 0,
@@ -64,7 +66,6 @@ export function design(
     [3.9, 3.15, 3.2, 2.2, 0.45],
     [2.75, 3.3, 1.45, 1.85, 0.75],
   ][style];
-  const grounded = base < 0.2;
   const height = eave - base - 0.45;
   // A low annex along the pavement is all ground floor.
   const ground = !grounded ? 0 : height < 5.4 ? Math.max(0, height) : 4.3;
@@ -95,8 +96,8 @@ export function design(
     width: style === MODERN ? pitch - 0.7 : Math.min(width, pitch * 0.55),
     high: opening,
     sill: Math.min(sill, storey - opening - 0.3),
-    shops: ground > 2.7 && (street || r(2) < 0.35),
-    wall: finish === "marble" ? 0x48695f : finish === "masonry" ? 0xd5c6b3 : pick(walls[style], r(3)),
+    shops: ground > 2.2 && (street || r(2) < 0.35),
+    wall: finish === "marble" ? 0x56635a : finish === "masonry" ? 0xd5c6b3 : pick(walls[style], r(3)),
     shutter: style === PALAZZO || (style === STUCCO && r(4) < 0.85) ? pick(shutters, r(5)) : undefined,
     seed: r(6),
   };
@@ -134,8 +135,8 @@ varying vec2 vWall; varying vec3 vSite; flat varying vec3 vOut;
 flat varying vec4 f0; flat varying vec4 f1; flat varying vec4 f2; flat varying vec4 f3; flat varying vec4 f4;
 `;
 
-const fragment = `
-uniform sampler2D rooms; uniform sampler2D sky; uniform vec3 sunward; uniform float skyTurn;
+const fragment = `${skyGlsl}
+uniform sampler2D rooms;
 varying vec2 vWall; varying vec3 vSite; flat varying vec3 vOut;
 flat varying vec4 f0; flat varying vec4 f1; flat varying vec4 f2; flat varying vec4 f3; flat varying vec4 f4;
 vec3 wallNormal; vec3 mirror; float shine;
@@ -272,8 +273,7 @@ vec3 facade(){
     // Panes never sit quite flat, so neighbours reflect different clouds.
     vec3 tilt=normalize(vOut+along*(luck-.5)*.05+vec3(0.,(luck2-.5)*.035,0.));
     vec3 r=reflect(ray,tilt);
-    float turn=atan(r.z,r.x)*.15915494+.5+skyTurn;
-    vec3 seen=textureLod(sky,vec2(turn,asin(clamp(r.y,-1.,1.))*.31830989+.5),2.).rgb;
+    vec3 seen=skyAlong(r,2.);
     seen=mix(vec3(.09,.095,.1),seen,smoothstep(-.02,.03,r.y));
     shine=glass*hole*(.17+.83*pow(1.-clamp(dot(-ray,tilt),0.,1.),4.));
     mirror=seen;
@@ -284,22 +284,10 @@ vec3 facade(){
 }
 `;
 
-export function facadeMaterial(
-  designs: Design[],
-  rooms: T.Texture,
-  sky: T.Texture,
-  skyTurn: number,
-  sun: T.Vector3,
-) {
+export function facadeMaterial(designs: Design[], rooms: T.Texture, sky: Sky) {
   const material = new T.MeshStandardMaterial({ roughness: 0.92 });
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, {
-      facades: { value: table(designs) },
-      rooms: { value: rooms },
-      sky: { value: sky },
-      skyTurn: { value: skyTurn / (2 * Math.PI) },
-      sunward: { value: sun.clone().normalize() },
-    });
+    Object.assign(shader.uniforms, sky, { facades: { value: table(designs) }, rooms: { value: rooms } });
     shader.vertexShader =
       vertex +
       shader.vertexShader.replace(

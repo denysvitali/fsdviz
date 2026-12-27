@@ -76,9 +76,21 @@ Derived OSM data in [public/streets](../public/streets/) is available under [ODb
 
 [Open the waterfront](https://denysvitali.github.io/fsdviz/?map&street) or select **Street** on the map. **Ride** moves along the street. Drag to look around, use the slider or scroll to move, or use W/S and A/D. **Google Street View** opens a separate page at the current position and heading. No Google images are included. The latest available panorama may differ from the survey.
 
-The street viewer loads one precomputed corridor pack and shared textures on demand through the browser cache. It uses Three.js and WebGL2. The browser decompresses triangle data, places instances, projects shadows and moves the camera. The explorer, street pilot and Rust replay are separate renderers. Their coverage differs.
+The street viewer loads one precomputed corridor pack and shared textures on demand through the browser cache. It uses Three.js and WebGL2. The browser decompresses triangle data, places instances, projects shadows and moves the camera. It draws a frame only when something changes. Railing bars, louvres, cobbles and twigs are skipped beyond 60–130 m (`reach` in [instances.ts](../src/map/street/instances.ts)). The explorer, street pilot and Rust replay are separate renderers. Their coverage differs.
 
-The offline build samples the 2020 [swissSURFACE3D](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) laser scan © swisstopo, using classified ground returns and vegetation peaks. It fits cross sections to the Ticino survey. Both the map and the street view read the resulting tree positions. The generator leaves a metre of clearance from both surveyed roads and rendered asphalt, including for inferred gaps in the promenade rows. The test reads back the published triangles to check this. Branches can overhang the pavement. Aerial photos can still contain shadows or trees. Markings, street furniture and facade materials are approximate. In the street viewer, trunks and branches support clusters of leaves fitted to the scan and supplemented from aerial imagery. The overhead view uses cutouts at a distance. The tree and window interior textures were made with OpenAI image generation. No recording is needed to rebuild.
+The offline build combines these open sources:
+
+- The 2020 [swissSURFACE3D](https://www.swisstopo.admin.ch/en/height-model-swisssurface3d) laser scan © swisstopo gives ground heights, the shoreline, jetties, mooring posts, boats, lamps, parked cars and most trees. The kiosks and vaulted halls on the quay are measured in it too, as swissBUILDINGS3D leaves them out.
+- The Ticino survey gives the kerbs, side streets, lawns and the lake.
+- The 2024 aerial photo, SWISSIMAGE © swisstopo, is newer than the scan. It gives the colours of road, paving and leaves, the red benches, and which trees still stand. The clipped trees along the promenade changed after the scan, so their outlines come from the photo and only their heights from the scan. Railings, lanterns, chains, manhole covers, the signal gantry, pedal boats and the lake steamer are lists read off the photo by hand in `riva_furniture.py`, and the cobbled squares are outlines in `riva.py`.
+- © OpenStreetMap contributors for bins, bus shelters, terraces, fountains, parks and more benches.
+- The [Federal Register of Buildings and Dwellings](https://www.housing-stat.ch/) of the Swiss Federal Statistical Office gives storey counts and construction periods where matched.
+
+The detailed strip runs 54 m into the town and about 120 m past the end of the ride. Beyond it the ground has plain colours and only follows the outlines of the survey.
+
+Both the map and the street view use the resulting trees. Trunks stand at least a metre from surveyed roads and rendered asphalt. The tests read back the published files to check this. Branches can overhang the pavement. Markings, furniture and facade materials are approximate. Leaves are camera-facing cards placed on the scanned crown. `leaves.py` bakes their textures and cuts the broadleaf ones from a picture made with OpenAI image generation. The window interiors were made the same way. The road grain is [Asphalt 02](https://polyhaven.com/a/asphalt_02) (CC0) without its cracks, which would repeat. No recording is needed to rebuild.
+
+Cars, the bus and people are invented. [traffic.ts](../src/map/street/traffic.ts) takes them from `assets/models`. Like the waves they move only while you ride or hold a key.
 
 The route follows © OpenStreetMap contributors via OpenFreeMap, [ODbL 1.0](https://www.openstreetmap.org/copyright). The derived route and street data are available under that licence in [public/riva](../public/riva/). The distant terrain uses [Mapterhorn](https://mapterhorn.com/attribution) and SWISSIMAGE © swisstopo. See below for the building and street polygon sources.
 
@@ -107,22 +119,30 @@ The surrounding lane transitions, bay outlines and symbols in [`riva_paint.py`](
 | [333](https://denysvitali.github.io/fsdviz/?map&street#333) | White dashes on the left, yellow boundary on the right, bicycle and BUS beyond it |
 | [375](https://denysvitali.github.io/fsdviz/?map&street#375) and 400 reversed | Eleven bars, white taper and yellow dashes beyond the crossing |
 | 430, 488 and 525 reversed | Hatching gives way to the central BUS CITY lane and the signal crossing |
+| 130, 181 and 260, looking right | Trunks and gaps between crowns, lanterns, railing, benches and jetties |
+| 471 and 578, looking right | Vaulted halls at the two landing stages, a cabin on their left, and cobbles in front of the first |
+| 560 reversed | Chained posts, plain railing at the water and the square behind the lanes |
+| 613 | Next junction with two crossings, a hatched island and the signal gantry, clipped trees in two rows |
+| 30 reversed | The lawn on the left, the curve to the roundabout and the arts centre on the right |
 
-To rebuild, generate the building packs and ground pyramid below first. Extract sheets 2716-1095 and 2717-1095 from the [laser scan collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d) into a temporary folder. Run in the Python environment below. Rebuild the foliage pack after changes to the tree sites, then run the tests.
+Known differences from the 2022 panoramas: autumn leaves, scooters and bicycles, hedges and flower beds, the scrolls of the railing, adverts, the building site beside 333, the chain that continues to 625, and the brick base and window band of the arts centre.
+
+To rebuild, generate the building packs and ground pyramid below first. Extract sheets 2716-1095 and 2717-1095 from the [laser scan collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d) into a temporary folder. The aerial photos are the GeoTIFFs described under Lugano aerial detail. Run in the Python environment below.
 
 ```sh
 curl -fL 'https://public.madd.bfs.admin.ch/ti.zip' -o /tmp/ti.zip
-curl -fL 'https://api.openstreetmap.org/api/0.6/map?bbox=8.9470,45.9980,8.9560,46.0053' -o /tmp/riva.osm
-python scripts/surfaces/riva.py /tmp/laser/*.las --survey public/surfaces/*/8599-5828.pbf \
-  --ticino /tmp/av --photos /tmp/dop/*.tif --gwr /tmp/ti.zip --osm /tmp/riva.osm --out public/riva
+python scripts/surfaces/riva_osm.py --out /tmp/osm.json
+python scripts/surfaces/riva.py /tmp/laser/*.las --photos /tmp/dop/*.tif --osm /tmp/osm.json \
+  --survey public/surfaces/*/8599-5828.pbf --ticino /tmp/av --gwr /tmp/ti.zip
 python scripts/surfaces/horizon.py --cache /tmp/relief --out public/riva
-# Regenerate foliage as described under Lugano aerial detail.
 python -m unittest discover scripts/surfaces
 ```
 
-**Building fronts.** `facades.py` turns the surveyed solids into whole walls. It joins coplanar triangles, unrolls curved corners and splits where the roofline or an adjoining roof steps. `street.json` lists each wall's building, exposed base, eave and path, plus each building's roof type and median SWISSIMAGE roof colour. The browser fits whole bays and storeys to each wall in [facades.ts](../src/map/street/facades.ts). Pitched roofs get plastered fronts with shutters and flat roofs get modern ones. The shader traces the window recesses and mirrors the sky. [ornament.ts](../src/map/street/ornament.ts) adds sills, shutters, balconies, cornices and awnings within 75 m of the route, using the same layout. Heights, outlines and roof types follow the survey. The Swiss Federal Statistical Office’s [Federal Register of Buildings and Dwellings](https://www.housing-stat.ch/) supplies storey counts and construction periods where matched. Colours, windows, shops and balconies are invented, so expect them to differ from Street View. Don't copy them from it. For local evidence add an open source such as OSM `building:colour`.
+`riva.py` writes `public/riva` and the trees of the aerial view in `public/foliage`. The same inputs give the same files.
 
-The street mesh is gzip-compressed little-endian float32 XYZ and UV per vertex. For walls, U is metres along the wall and V is its number in `facades`. For roofs, U is the building's number. Material counts in `street.json` give the ordered ranges. The same file lists station frames and prop transforms. The local frame has x east, y up from 272 m and z south. Relief uses a 385 × 385 signed int16 grid with quarter-metre heights. Keep the whole pack together when deploying.
+**Building fronts.** `facades.py` turns the surveyed solids into whole walls. It joins coplanar triangles, unrolls curved corners and splits where the roofline or an adjoining roof steps. `street.json` lists each wall's building, exposed base, eave, path and whether it stands on the ground, plus each building's roof type, median SWISSIMAGE roof colour, storeys and finish. The browser fits whole bays and storeys to each wall in [facades.ts](../src/map/street/facades.ts). Pitched roofs get plastered fronts with shutters and flat roofs get modern ones. The shader traces the window recesses and mirrors the sky. [ornament.ts](../src/map/street/ornament.ts) adds sills, shutters, balconies, cornices and awnings within 75 m of the route, using the same layout. Heights, outlines, storeys and roof types follow the survey and the register. Colours, windows, shops and balconies are invented, so expect them to differ from Street View. Don't copy them from it. For local evidence add an open source such as OSM `building:colour`.
+
+`street.bin` is gzip-compressed. It starts with triangles as little-endian float32 XYZ and UV per vertex, material by material. For walls, U is metres along the wall and V is its number in `facades`. For roofs, U is the building's number. For the ground, U is metres to the right of the route and V metres along it. The colours in `ground.webp` and the baked sky light in `shade.webp` use the same frame. The leaf clumps of each tree follow as int16 centimetres: x, z, height and width. `street.json` gives the counts, trees, furniture as `[kind, x, y, z, heading, ...sizes]`, the camera's track and the paths of cars and people, a metre apart. The local frame has x east, y up from 272 m and z south. `frame` anchors it for `streets.py --detail`. Relief uses a 385 × 385 signed int16 grid with quarter-metre heights. Keep the whole pack together when deploying.
 
 ### Surveyed buildings in the aerial view
 
@@ -140,20 +160,18 @@ The building index maps zoom 16 XYZ tile coordinates to content hashes. Each gzi
 
 ### Lugano aerial detail
 
-The waterfront pilot uses 2024 [SWISSIMAGE DOP10](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10) © swisstopo. Download the 10 cm LV95 GeoTIFFs as `2716-1095.tif` and `2717-1095.tif`. Use fresh output directories. Build the ground pyramid before the street mesh, roof detail after the building packs, and foliage after the street mesh.
+The waterfront pilot uses 2024 [SWISSIMAGE DOP10](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10) © swisstopo. Download the 10 cm LV95 GeoTIFFs as `2716-1095.tif` and `2717-1095.tif`. Use fresh output directories. Build the ground pyramid before the street, and roof detail after the building packs.
 
 ```sh
 python scripts/surfaces/ortho.py /tmp/dop/*.tif --out public/ortho \
   --tiles 34397-23314 34397-23315
 python scripts/surfaces/detail.py /tmp/dop/*.tif --out public/detail \
   --tiles 34397-23314 34397-23315 34396-23314 34396-23315 34398-23314
-python scripts/surfaces/foliage.py --las /tmp/laser/*.las --photos /tmp/dop/*.tif \
-  --survey public/surfaces/*/8599-5828.pbf --out public/foliage
 ```
 
 - The ground pyramid has 170 WebP tiles of 512 pixels at zooms 16–19. Each zoom 16 key points to a PMTiles archive. Serve archives uncompressed with HTTP byte ranges. The explorer uses provider imagery for missing tiles. The four most recently opened archives retain their directories in memory.
 - For each building solid, the compiler matches the roof silhouette to image gradients within six metres. The building file hash selects a 1024 px preview, a 4096 px atlas and a shadow height field computed from nearby roofs for a fixed sun angle. Only the camera's central tile gets a full atlas. Registration is approximate. Aerial imagery can show displaced trees, vehicles and roof edges on the ground.
-- Foliage files use the street pilot's accepted trunk sites and nearby vegetation returns from swissSURFACE3D © swisstopo. Each gzip payload contains a little-endian u32 trunk count, four floats per trunk (tile x, y, reserved ground height, tree height) followed by 12-byte clusters. These store four signed 16-bit values (tile x, y, altitude and height in 5 cm units) and four bytes (RGB and radius in 1/80 m). Tile coordinates use extent 8192. The renderer keeps a 3×3 tile neighbourhood.
+- The foliage pack comes from the street build above and holds up to 44 leaf clusters per tree. Each gzip payload contains a little-endian u32 trunk count, four floats per trunk (tile x, y, reserved ground height, tree height) followed by 12-byte clusters. These store four signed 16-bit values (tile x, y, altitude and height in 5 cm units) and four bytes (RGB and radius in 1/80 m). Tile coordinates use extent 8192. The renderer keeps a 3×3 tile neighbourhood.
 - Keep build batches small. Each command replaces its output index. For additional regions, merge disjoint staged indices and publish the hash-named files before the indices. Revalidate indices and cache the hash-named files immutably. The ground compiler accepts georeferenced RGB rasters. Building conversion, local coordinates, tree screening and survey inputs are currently Swiss-specific. New countries need compatible source adapters, redistribution rights, attribution and local registration checks.
 
 ## Coverage and credits
