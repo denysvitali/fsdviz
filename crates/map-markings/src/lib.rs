@@ -15,7 +15,7 @@ mod track;
 
 use canvas::{Canvas, Ink};
 use junctions::Junctions;
-use map_core::{geom, Country, Crossing, Evidence, Feature, Geometry, Id, Inputs, Marking, Markings, Material, Note, Roads, Structure, P};
+use map_core::{geom, Country, Crossing, Evidence, Feature, Geometry, Id, Inputs, Marking, Markings, Material, Note, Polygon, Roads, Site, Structure, P};
 use track::{Spot, Track};
 
 /// Paint that far outside the unit is still made, for what overhangs its edge.
@@ -32,6 +32,8 @@ struct Scene<'a> {
     countries: Vec<Country>,
     within: [P; 2],
     rails: Vec<Vec<P>>,
+    /// Buildings with their bounds.
+    houses: Vec<(&'a Polygon, [P; 2])>,
 }
 
 impl<'a> Scene<'a> {
@@ -50,7 +52,11 @@ impl<'a> Scene<'a> {
             Geometry::Line(line) => Some(line.iter().map(|n| n.1).collect()),
             _ => None,
         }).collect();
-        Self { inputs, roads, rails, tracks, junctions, decks, countries, within: [lo - APRON, hi + APRON] }
+        let houses = inputs.features.iter().filter(|f| f.tag("building").is_some()).filter_map(|f| match &f.geometry {
+            Geometry::Area(area) => Some((area, area.bounds())),
+            _ => None,
+        }).collect();
+        Self { inputs, roads, rails, houses, tracks, junctions, decks, countries, within: [lo - APRON, hi + APRON] }
     }
 
     fn near(&self, p: P) -> bool {
@@ -115,14 +121,14 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     for (i, road) in roads.roads.iter().enumerate() {
         let Some(track) = &scene.tracks[i] else { continue };
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
-        let sight = lines::look(&scene, i, track, &on[i]);
+        let sight = lines::look(&scene, &canvas, i, track, &on[i]);
         if let Some(sight) = &sight { lines::paint_seen(&mut canvas, &scene, i, track, sight); }
         for line in lines::expected(scene.countries[i], road) {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);
             let path = sight.as_ref().map_or(vec![], |s| s.like(&line));
             let left = |s: f64| lines::between(&path, s).unwrap_or(line.left);
-            if let Some(sight) = &sight { runs = sight.open(runs, &left); }
+            if let Some(sight) = &sight { runs = sight.open(&line, track.length(), runs, &left); }
             lines::paint(&mut canvas, &scene, i, track, &line, &runs, &left);
         }
         lines::bays(&mut canvas, &scene, i, track, &on[i]);
@@ -158,7 +164,7 @@ fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &m
             }
             done.push((spot, layout.crossing.at));
             crossings::table(scene, canvas, site, spot);
-            if site.signals { signals(scene, canvas, stops, site.road, track.locate(layout.crossing.at).0, &layout); }
+            if site.signals || layout.crossing.evidence == Evidence::Detected { signals(scene, canvas, stops, site, track.locate(layout.crossing.at).0, &layout); }
             if site.island { wedges(scene, canvas, site.road, site.station); }
         }
         out.push(layout.crossing);
@@ -170,18 +176,21 @@ fn inputs_show(scene: &Scene, p: P) -> bool {
     scene.inputs.photo.as_ref().is_some_and(|photo| photo.at(p).is_some())
 }
 
-/// Stop lines before a signalled crossing, for those who don't come out of a
-/// junction right behind it.
-fn signals(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, road: usize, station: f64, layout: &crossings::Layout) {
+/// Stop lines before a crossing, for those who don't come out of a junction
+/// right behind it. Without signals only those in the photo.
+fn signals(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, site: &Site, station: f64, layout: &crossings::Layout) {
+    let road = site.road;
     for sign in [1., -1.] {
         if sign < 0. && scene.roads.roads[road].oneway { continue; }
         let at = station - sign * (layout.half + 1.25);
         let (behind, cut) = stops::ahead(scene, road, -sign, at);
         if behind < if cut > 0. { cut + 4. } else { 0.6 } { continue; }
-        stops.push((road, sign, at));
         let spot = Spot { at: layout.crossing.at, along: layout.crossing.along };
         let before = |along: f64, left: f64| -sign * (along - layout.skew * left) - layout.reach;
-        if !stops::seen(scene, canvas, road, sign, spot, &before) { stops::bar(scene, canvas, road, sign, at, Evidence::Inferred); }
+        let bars = canvas.paint.len();
+        let seen = stops::seen(scene, canvas, road, sign, spot, &before);
+        if !seen && site.signals { stops::bar(scene, canvas, road, sign, at, Evidence::Inferred); }
+        if site.signals || canvas.paint.len() > bars { stops.push((road, sign, at)); }
     }
 }
 

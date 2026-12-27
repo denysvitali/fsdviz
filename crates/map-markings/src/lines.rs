@@ -102,18 +102,24 @@ pub fn runs(line: &Line, length: f64, solid: &[[f64; 2]]) -> Vec<Run> {
 
 /// Metres judged at once, counted from the road's start.
 const HOP: f64 = 12.;
+/// As many of them tell about one out of view.
+const FAR: usize = 5;
 /// Lanes are wider: no guessed line comes closer to a measured one.
 const LANE: f64 = 2.2;
+/// How far off its expected place a measured line may be.
+const ALIKE: f64 = 1.1;
 
 /// What the photo shows of a road's lines.
 pub struct Sight {
     strip: Strip,
     pub lines: Vec<ridges::Line>,
+    /// Lines of building sites. They hide what is usually there.
+    sites: Vec<ridges::Line>,
 }
 
 /// Looks for lines over the whole width. None without a photo or where the
 /// road is hidden for good.
-pub fn look(scene: &Scene, index: usize, track: &Track, crossings: &[(f64, bool)]) -> Option<Sight> {
+pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossings: &[(f64, bool)]) -> Option<Sight> {
     // Lines cross the junctions at both ends and tell those of a short road.
     const BEYOND: f64 = 15.;
     let photo = scene.inputs.photo.as_ref()?;
@@ -124,21 +130,48 @@ pub fn look(scene: &Scene, index: usize, track: &Track, crossings: &[(f64, bool)
     let all = (length / 10.) as i64;
     let (first, last) = ((0..=all).find(|&k| near(k as f64 * 10.))?, (0..=all).rev().find(|&k| near(k as f64 * 10.))?);
     let (from, to) = ((first as f64 * 10. - 40.).max(-BEYOND), (last as f64 * 10. + 50.).min(length + BEYOND));
-    let strip = Strip::new(from, to, road.width / 2. + 0.3, |s, left| photo.at(track.at(s, left)));
+    let paved = |s: f64, left: f64| canvas.paved(scene.decks[index], track.at(s, left));
+    // The road may be wider than its tags say, or run off its line.
+    let half = road.width / 2. + 0.3;
+    let wide = (1..=8).map(|i| half + 0.5 * f64::from(i)).take_while(|left| {
+        (first..=last).filter(|&k| [-left, *left].iter().any(|l| paved(k as f64 * 10., *l))).count() as i64 * 4 > last - first
+    }).last().unwrap_or(half);
+    let strip = Strip::new(from, to, wide, |s, left| photo.at(track.at(s, left)));
     let rails = scene.rails(track);
     let ignore = |s: f64| crossings.iter().any(|c| (c.0 - s).abs() < 3.4);
-    let mut lines = strip.lines(&ignore, &|s, left| { let p = track.at(s, left); rails.iter().any(|r| geom::project(r, p).1 < 1.) });
+    // Light stones along the edge are no line. A motorway has none.
+    let kerb = |s: f64, left: f64| !rules::fast(road) && [-0.4, 0.4].iter().any(|by| !paved(s, left + by));
+    let steel = |s: f64, left: f64| { let p = track.at(s, left); rails.iter().any(|r| geom::project(r, p).1 < 1.) };
+    // Eaves and balconies reach a bit beyond a building's walls.
+    let [lo, hi] = track.bounds();
+    let houses: Vec<_> = scene.houses.iter().filter(|h| geom::overlaps(h.1, [lo - wide, hi + wide])).collect();
+    let roof = |s: f64, left: f64| [-0.9, 0., 0.9].iter().any(|by| {
+        let p = track.at(s, left + by);
+        houses.iter().any(|h| geom::overlaps(h.1, [p, p]) && h.0.contains(p))
+    });
+    let mut lines = strip.lines(&ignore, &|s, left, yellow| roof(s, left) || steel(s, left) || !yellow && kerb(s, left));
     lines.retain(|l| l.pieces.iter().any(|p| p.to > 0. && p.from < length));
-    Some(Sight { strip, lines })
+    let (sites, lines) = lines.into_iter().partition(|l| l.temporary);
+    Some(Sight { strip, lines, sites })
+}
+
+/// What the photo says about an expected line at one place.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Like,
+    None,
+    Unknown,
 }
 
 impl Sight {
-    /// Whether an expected line may be painted around a station: nothing is
-    /// measured there and the place isn't in plain view.
-    fn admits(&self, station: f64, left: f64) -> bool {
-        let (from, to) = (station - HOP / 2., station + HOP / 2.);
-        if self.lines.iter().any(|l| l.covers(station) && (l.left(station) - left).abs() < LANE) { return false; }
-        self.strip.clear(from, to, left) < 0.6
+    fn answer(&self, line: &Line, hop: usize, left: f64) -> Answer {
+        let (from, to) = (hop as f64 * HOP, (hop + 1) as f64 * HOP);
+        let yellow = line.material == Material::PaintYellow;
+        let near = |l: &&ridges::Line| l.covers((from + to) / 2.);
+        if self.lines.iter().filter(near).any(|l| l.yellow == yellow && (l.left((from + to) / 2.) - left).abs() < ALIKE) { return Answer::Like; }
+        let taken = self.lines.iter().filter(near).any(|l| (l.left((from + to) / 2.) - left).abs() < LANE);
+        if self.sites.iter().any(|l| l.covers((from + to) / 2.)) { return Answer::Unknown; }
+        if taken || self.strip.clear(from, to, left, yellow) > 0.6 { Answer::None } else { Answer::Unknown }
     }
 
     /// The offsets of the measured line that an expected one stands for.
@@ -147,19 +180,23 @@ impl Sight {
         let same: Vec<_> = self.lines.iter().filter(|l| l.yellow == yellow).collect();
         let off = |left: f64| (left - line.left).abs();
         let mut path: Vec<[f64; 2]> = same.iter().flat_map(|l| &l.path).copied()
-            .filter(|p| off(p[1]) < 1.1 && same.iter().all(|o| !o.covers(p[0]) || off(o.left(p[0])) > off(p[1]) - 0.01)).collect();
+            .filter(|p| off(p[1]) < ALIKE && same.iter().all(|o| !o.covers(p[0]) || off(o.left(p[0])) > off(p[1]) - 0.01)).collect();
         path.sort_by(|a, b| a[0].total_cmp(&b[0]));
         path
     }
 
-    /// The parts of expected runs that the photo leaves open.
-    pub fn open(&self, runs: Vec<Run>, left: &dyn Fn(f64) -> f64) -> Vec<Run> {
+    /// The parts of expected runs that the photo leaves open: out of view,
+    /// and with nothing in view nearby that speaks against the line.
+    pub fn open(&self, line: &Line, length: f64, runs: Vec<Run>, left: &dyn Fn(f64) -> f64) -> Vec<Run> {
+        let answers: Vec<Answer> = (0..(length / HOP).ceil() as usize).map(|k| self.answer(line, k, left((k as f64 + 0.5) * HOP))).collect();
+        let nearest = |hops: &mut dyn Iterator<Item = &Answer>| hops.take(FAR).find(|a| **a != Answer::Unknown).copied();
+        let open = |k: usize| answers[k] == Answer::Unknown
+            && nearest(&mut answers[..k].iter().rev()) != Some(Answer::None) && nearest(&mut answers[k..].iter()) != Some(Answer::None);
         let mut out = vec![];
         for r in runs {
             for k in (r.from / HOP) as usize..(r.to / HOP).ceil() as usize {
                 let (from, to) = ((k as f64 * HOP).max(r.from), ((k + 1) as f64 * HOP).min(r.to));
-                let middle = (k as f64 + 0.5) * HOP;
-                if to > from && self.admits(middle, left(middle)) { out.push(Run { from, to, ..r }); }
+                if to > from && open(k) { out.push(Run { from, to, ..r }); }
             }
         }
         out

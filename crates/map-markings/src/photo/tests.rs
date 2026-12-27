@@ -283,7 +283,7 @@ fn drive(strokes: &[Stroke], resolution: f64, dice: &mut Dice, over: impl Fn(f64
         over(a, l, c)
     });
     let strip = ridges::Strip::new(0., 80., 6.3, |s, l| photo.at(spot.point(s - 40., l)));
-    let lines = strip.lines(&|_| false, &|_, _| false);
+    let lines = strip.lines(&|_| false, &|_, _, _| false);
     (strip, lines)
 }
 
@@ -351,18 +351,30 @@ fn what_only_resembles_a_line() {
         for resolution in [0.1, 0.2] {
             let (strip, lines) = drive(&[], resolution, &mut dice, over);
             assert!(lines.is_empty(), "{name} at {resolution}: {lines:?}");
-            if name == "bare" { assert!(strip.clear(20., 60., 0.) > 0.95); }
-            if name == "tree" { assert!(strip.clear(20., 60., 0.) < 0.6); }
+            if name == "bare" { assert!(strip.clear(20., 60., 0., false) > 0.95); }
+            if name == "tree" { assert!(strip.clear(20., 60., 0., false) < 0.6); }
         }
     }
 }
 
 #[test]
-#[ignore = "known gap: a straight strip of sun between two shadows still passes for a white line"]
 fn sun_between_shadows_is_no_line() {
     let mut dice = Dice(31);
     for resolution in [0.1, 0.2] {
         let (_, lines) = drive(&[], resolution, &mut dice, |a, l, c| if (l - 1. - a * 0.02).abs() > 0.12 && l.abs() < 5. { c.map(|v| v * 0.36) } else { c });
         assert!(lines.is_empty(), "{resolution}: {lines:?}");
+    }
+}
+
+#[test]
+fn yellow_shows_in_the_shade_and_orange_is_temporary() {
+    let mut dice = Dice(41);
+    let line = Stroke { yellow: true, left: 1., drift: 0., dash: None };
+    // At 0.2 m compression blurs the tint, and yellow in the shade reads as white.
+    let (_, lines) = drive(&[line], 0.1, &mut dice, |_, l, c| if l < 5. { [c[0] * 0.33, c[1] * 0.37, c[2] * 0.45] } else { c });
+    assert!(lines.len() == 1 && lines[0].yellow && !lines[0].temporary, "{lines:?}");
+    for resolution in [0.1, 0.2] {
+        let (_, lines) = drive(&[], resolution, &mut dice, |_, l, c| if (l - 1.).abs() < 0.09 { [236., 152., 84.] } else { c });
+        assert!(lines.len() == 1 && lines[0].temporary, "{resolution}: {lines:?}");
     }
 }

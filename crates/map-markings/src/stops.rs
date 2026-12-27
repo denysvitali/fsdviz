@@ -43,11 +43,20 @@ pub fn seen(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, spot: Sp
     let r = &scene.roads.roads[road];
     if r.structure == Structure::Tunnel { return false; }
     let middle = track.locate(spot.at).1;
-    // To the kerb: cyclists stop too.
+    // To the kerb: cyclists stop too. The middle may be painted elsewhere
+    // than expected, and this side of the place is for this direction only.
     let span = if sign > 0. { [-r.width / 2., a] } else { [b, r.width / 2.] }.map(|x| x - middle);
+    let wide = [-r.width / 2. - middle, r.width / 2. - middle];
     let patch = Patch::of(photo, spot, [stop::ALONG, r.width / 2. + middle.abs() + 0.5]);
     if patch.known() < 0.9 { return false; }
-    let found = stop::find(&patch, span, before);
+    let mut found = stop::find(&patch, wide, before);
+    let opposite = wide[1] - wide[0] - (span[1] - span[0]);
+    found.retain(|s| {
+        let own = s.span[1].min(span[1]) - s.span[0].max(span[0]);
+        let beyond = s.span[1] - s.span[0] - own;
+        // A bar across both directions is a gantry above the road.
+        own > 0.5 * (s.span[1] - s.span[0]).min(span[1] - span[0]) && (opposite < 1. || beyond < 0.6 * opposite)
+    });
     for s in &found {
         let end = |left: f64, by: f64| [s.along + s.skew * left + by * s.thickness / 2., left];
         let ink = Ink { material: if s.yellow { Material::PaintYellow } else { Material::PaintWhite }, confidence: s.confidence, ..ink(scene, road, Marking::Stop, Evidence::Detected) };
