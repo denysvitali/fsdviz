@@ -8,7 +8,7 @@ on:
     inputs:
       regions:
         description: Regions to rebuild, as a JSON array
-        default: '["ch-lugano"]'
+        default: '["ch-lugano", "ch-zurich"]'
       publish:
         description: Publish the result
         type: boolean
@@ -36,7 +36,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
-      group: maps-check-${{ github.ref }}
+      # A run by hand has a group of its own: a push must never replace it.
+      group: maps-check-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
       # On main a run finishes: quick pushes would keep the site from deploying.
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     steps:
@@ -71,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        region: ${{ fromJSON(inputs.regions || '["ch-lugano"]') }}
+        region: ${{ fromJSON(inputs.regions || '["ch-lugano", "ch-zurich"]') }}
     env:
       REGION: ${{ matrix.region }}
       FSDVIZ_MAP_CACHE: ${{ github.workspace }}/.maps
