@@ -28,6 +28,7 @@ it("expands a quantized triangle about its cell centre and preserves global prop
     -128, 19, 384, -127, 19, 384, -128, 19, 385,
   ]);
   expect(props[0]).toEqual(["tree", 5, 2.6, 4, 0, 7]);
+  expect(decode(tile(), 128, 128).props[0]).toEqual(["tree", 5, 18.95, 4, 0, 7]);
   expect(() => decode(tile(0, 3), 0, 0)).toThrow("Invalid vertex index");
   expect(() => decode(tile().slice(0, -1), 0, 0)).toThrow();
 });

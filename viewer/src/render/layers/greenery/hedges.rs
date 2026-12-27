@@ -1,9 +1,10 @@
 //! Hedges, walls and noise barriers as extruded profiles, fences and guard rails as
 //! upright strips whose posts and rails are drawn in the shader.
 use super::super::env_gpu::{floats, Kit, Pipe};
-use crate::scenery::details::Fence;
+use crate::analysis::geo::GeoFrame;
+use crate::scenery::details::{Fence, Nearby};
 use crate::scenery::region::Item;
-use glam::Vec2;
+use glam::{Vec2, Vec3, Vec3Swizzles};
 
 const LIMIT: usize = 1024;
 /// Lower ones are not drawn, metres.
@@ -19,6 +20,31 @@ const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x
 pub struct Strips([Vec<Strip>; 2]);
 
 impl Strips {
+    /// Use the nearby cut, already in tile-local metres. The transparent
+    /// rail pipeline can also draw thin, camera-facing spans. Spend only
+    /// the space left after road barriers and ground-level furniture.
+    pub fn overhead(&mut self, geo: &GeoFrame, nearby: &Nearby, opacity: f32, live: bool) {
+        let list = &mut self.0[1];
+        let (reach, count) = if live { (65., 128) } else { (108., 384) };
+        let max = LIMIT.min(list.len() + count);
+        for (tile, details) in &nearby.tiles {
+            let Some(region) = &details.regional else { continue };
+            if region.wires.is_empty() { continue; }
+            let model = geo.enu_to_scene(tile.center());
+            for wire in &region.wires {
+                if list.len() >= max { return; }
+                let [a, b] = wire.ends.map(|[x, y]| model.transform_point3(Vec3::new(x, y, 0.)).xz());
+                let ab = b - a;
+                let distance = (a + ab * (-a.dot(ab) / ab.length_squared().max(0.0001)).clamp(0., 1.)).length();
+                if distance >= reach { continue; }
+                let shown = opacity * super::grove::growth(0., distance, reach);
+                if shown <= 0.005 { continue; }
+                let radius = if wire.contact { 0.016 } else { 0.011 };
+                list.push([a.x, a.y, b.x, b.y, wire.heights[0], radius, 15., wire.heights[1], shown]);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.0.iter_mut().for_each(Vec::clear);
     }
@@ -71,6 +97,7 @@ impl Strips {
         };
         match item {
             Item::Bollard => part(a, b, 0., 0.82, 0.04, POST),
+            Item::Mast(cm) => part(a, b, 0., f32::from(cm) * 0.01, 0.085, MAST),
             Item::Railing => part(a, b, 0., 1.08, 0., RAILING),
             Item::Rack => {
                 // One transparent profile per hoop in the rail pass.
@@ -209,6 +236,47 @@ impl Hedges {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spans_crossing_the_view_keep_their_heights_and_respect_the_live_budget() {
+        use super::{Nearby, Strips, LIMIT};
+        use crate::analysis::{geo::Registration, pose::{pose_at, Poses}, route::{add_fix, geographic}};
+        use crate::scenery::{details::Details, region::{Region, Wire}, TileId};
+        let tile = TileId::containing(47_f64.to_radians(), 0.15, 14);
+        let mut route = vec![];
+        for i in -300..=0 {
+            let (lat, lon) = geographic(tile.center(), f64::from(i), 0.);
+            add_fix(&mut route, 30. + f64::from(i) / 10., lat, lon, 0.);
+        }
+        let geo = Registration::default().at(&route, Poses::Gps(&route), pose_at(&route, 30.).as_ref(), 30.).unwrap();
+        let near = Wire { ends: [[-40., 10.], [40., 10.]], heights: [5.2, 5.6], contact: true };
+        let far = Wire { ends: [[-5., 84.], [5., 84.]], contact: false, ..near };
+        let details = Details { regional: Some(Region { wires: [far, near].repeat(150), ..Default::default() }), ..Default::default() };
+        let mut map = Nearby::default();
+        map.tiles.push((tile, details.into()));
+        let mut strips = Strips::default();
+        strips.overhead(&geo, &map, 0.85, true);
+        assert_eq!(strips.0[1].len(), 128);
+        assert!(strips.0[1].iter().all(|s| s[4..] == [5.2, 0.016, 15., 5.6, 0.85]));
+        strips.clear();
+        strips.overhead(&geo, &map, 1., false);
+        assert_eq!(strips.0[1].len(), 300);
+        assert_eq!(strips.0[1][0][5], 0.011);
+        strips.0[1].resize(LIMIT - 1, [0.; 9]);
+        strips.overhead(&geo, &map, 1., false);
+        assert_eq!(strips.0[1].len(), LIMIT);
+    }
+
+    #[test]
+    fn wire_support_uses_the_surveyed_height_without_a_light() {
+        use super::{Item, Strips, Vec2};
+        let mut strips = Strips::default();
+        let half = Vec2::X * 0.085;
+        strips.furniture(-half, half, Item::Mast(775), 0.75);
+        assert_eq!(strips.0[0].len(), 1);
+        assert!(strips.0[1].is_empty());
+        assert_eq!(strips.0[0][0][4..], [7.75, 0.085, 11., 0., 0.75]);
+    }
+
     #[test]
     fn five_bicycle_stands_are_perpendicular_to_the_row() {
         use super::{Item, Strips, Vec2, LIMIT};

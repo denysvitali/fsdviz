@@ -23,6 +23,7 @@ import road_grades
 import road_survey
 import shapely as geo
 import skyline
+import wires
 from city import TILE, select
 from city_light import Light
 from city_roads import Roads, lanes
@@ -157,7 +158,7 @@ def parking(path, city, roads, scenery):
     return cells
 
 
-def cell(i, j, roads, scenery, light, cars, live):
+def cell(i, j, roads, scenery, light, cars, live, no_trees):
     x, z = i * TILE, j * TILE
     bounds = (x, z, x + TILE, z + TILE)
     layers = defaultdict(list)
@@ -169,6 +170,14 @@ def cell(i, j, roads, scenery, light, cars, live):
             layers[name].append(values)
 
     def record(key, px, py, pz, angle, size=1):
+        # Survey props also pass here. Keep the mesh, shadow atlas and
+        # car vectors in agreement before any of them record the trunk.
+        if (
+            key in ("tree", "grate")
+            and no_trees is not None
+            and geo.intersects_xy(no_trees, px, pz)
+        ):
+            return
         live.prop(key, px, pz, size, angle)
         light.prop(key, px, py, pz, angle, size)
         props.append(
@@ -188,7 +197,7 @@ def cell(i, j, roads, scenery, light, cars, live):
         record(key, px, py, pz, angle, size)
 
     paved = roads.emit(bounds, mesh, prop, scenery.has_lamp, scenery.walks, live)
-    roads.traction.overhead(bounds, level, paved, mesh)
+    roads.traction.overhead(bounds, level, paved, mesh, live, prop)
     scenery.emit(bounds, level, paved, mesh, prop)
     if roads.detail:
         roads.detail.emit(i, j, level, paved, scenery, record)
@@ -264,6 +273,7 @@ def build(
                 f" and {aerial.stops} stop lines from aerial images, {aerial.solids} solid approaches",
                 flush=True,
             )
+    roads.traction.overlay = wires.read(city, survey_folder, roads.edges, roads.lines)
     scenery = city_context.read(path, city, gwr, canopy, survey, photos=photos)
     scenery.clear_roads(roads.asphalt)
     colour = land_colour.surface(terrain, photos)
@@ -271,6 +281,7 @@ def build(
     surface = land_colour.webp(colour)
     del colour
     roads.add_background(background, scenery)
+    no_trees = city_context.tree_exclusion(roads.decks)
     light = Light(city, scenery)
     live = Live(city, roads, scenery)
     cars = parking(path, city, roads, scenery)
@@ -293,7 +304,7 @@ def build(
         offsets = {}
         for i, j in ids:
             try:
-                payload = cell(i, j, roads, scenery, light, cars, live)
+                payload = cell(i, j, roads, scenery, light, cars, live, no_trees)
             except Exception as error:
                 raise RuntimeError(f"{city.id} tile {i},{j}") from error
             offsets[f"{i},{j}"] = (len(buf), len(payload))

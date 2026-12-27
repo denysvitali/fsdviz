@@ -98,6 +98,7 @@ class Live:
         self.points = []
         self.info = []
         self.fittings = []
+        self.wires = []
         for point, zebra, island, signals, yellow in roads.crossings:
             self.points.append(geo.Point(point))
             self.info.append(
@@ -137,11 +138,15 @@ class Live:
                 )
             )
             return
-        if kind not in ("tree", "lamp"):
+        if kind not in ("tree", "lamp", "mast"):
             return
         tags = {}
         if kind == "tree":
             tags["height"] = round(float(size), 1)
+        elif kind == "mast":
+            tags["height"] = round(float(size) * 100)
+            if angle:
+                tags["yaw"] = round(float(angle) * 1000)
         elif self.scenery.has_lamp((x, z), distance=0.01):
             # Reserve yaw for mapped masts. Regularly spaced fallback lamps
             # still contribute to replay lighting, never to live furniture.
@@ -192,6 +197,7 @@ class Live:
                 trees[name] = scenery.cover[name]
         points = geo.STRtree(self.points)
         lines = geo.STRtree(roads.lines)
+        wires = geo.STRtree([w.line for w in self.wires])
         for x, y, bounds in tiles(city):
             layers = defaultdict(list)
             window = geo.box(*bounds)
@@ -203,6 +209,18 @@ class Live:
                 )
 
             add("coverage", zone)
+            for i in sorted(wires.query(zone)):
+                wire = self.wires[i].clip(zone)
+                if wire is not None:
+                    add(
+                        "wire",
+                        wire.line,
+                        {
+                            "height": round(wire.start * 100),
+                            "end": round(wire.end * 100),
+                            "contact": wire.contact,
+                        },
+                    )
             for track, line in roads.traction.clipped(zone):
                 tags = {"gauge": round(track.gauge * 1000)}
                 if track.bridge:

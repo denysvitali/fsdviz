@@ -648,6 +648,19 @@ def describe(shape, ident, tags, entry, country, survey=None, occupied=False, pe
     )
 
 
+def tree_exclusion(decks):
+    """Upper decks are absent from the asphalt used to place ground props.
+
+    Keep the full span and its sidewalks clear of trunks across cell seams.
+    Use the same metre of clearance and quantization allowance as roads.
+    """
+    if not decks:
+        return None
+    mask = geo.union_all([d.slab.buffer(1.04) for d in decks.values()])
+    geo.prepare(mask)
+    return mask
+
+
 def terrain(mesh, surface, points, heights, repeat):
     if len(points):
         # Shift whole repeats so distant cities fit the signed UV channel.

@@ -71,6 +71,7 @@ function landscape(
   furniture(
     fittings,
     data.props.filter(([kind]) => kind !== "tree" && kind !== "car"),
+    planet.leaves,
   );
   group.add(trees, fittings, cars);
   return {

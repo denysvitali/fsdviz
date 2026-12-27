@@ -381,6 +381,14 @@ fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
             furniture: region.furniture.iter().filter(|p| w.holds(p.at)).map(|p| super::region::Fixture {
                 at: place(p.at), ..*p
             }).collect(),
+            wires: region.wires.iter().filter(|p| w.touches(&p.ends)).filter_map(|wire| {
+                let ends = wire.ends.map(place);
+                let [a, b] = ends;
+                let length = (a[0] - b[0]).hypot(a[1] - b[1]);
+                // Height is surveyed at both endpoints. Do not draw a
+                // corrupt span across half the city, or a vertical speck.
+                (0.05..=91.).contains(&length).then_some(super::region::Wire { ends, ..*wire })
+            }).collect(),
             // Buildings use the whole tile, never the moving cut.
             buildings: None,
         });
@@ -551,7 +559,7 @@ mod tests {
 
     #[test]
     fn measured_bounds_and_paint_project_to_the_same_local_frame() {
-        use super::super::region::{Colour, Fixture, Item, Paint, Region};
+        use super::super::region::{Colour, Fixture, Item, Paint, Region, Wire};
         for lat in [0., 46., 52., 80.] {
             let (lat, lon) = at(lat, 8.);
             let id = TileId::containing(lat, lon, 14);
@@ -561,12 +569,20 @@ mod tests {
                 bounds: [corners[0], corners[2]],
                 paint: vec![Paint { points: corners.to_vec(), colour: Colour::Yellow }],
                 furniture: vec![seat],
+                wires: vec![
+                    Wire { ends: [[0.495, 0.5], [0.505, 0.5]], heights: [5., 5.5], contact: true },
+                    Wire { ends: [[0., 0.5], [1., 0.5]], heights: [5., 5.], contact: true },
+                ],
                 buildings: None,
             };
             let all = Details { regional: Some(region), ..Details::default() };
             let local = cut(&all, id, id.center()).regional.unwrap();
             let [lo, hi] = local.bounds;
             assert_eq!(local.furniture, [Fixture { at: [0., 0.], ..seat }]);
+            assert_eq!(local.wires.len(), 1);
+            assert_eq!(local.wires[0].heights, [5., 5.5]);
+            let [a, b] = local.wires[0].ends;
+            assert!(a[0] < 0. && b[0] > 0. && a[1] == b[1]);
             assert!(lo[0] < 0. && lo[1] < 0. && hi[0] > 0. && hi[1] > 0.);
             assert_eq!(local.paint[0].colour, Colour::Yellow);
             for (p, [u, v]) in local.paint[0].points.iter().zip(corners) {

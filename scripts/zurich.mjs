@@ -19,16 +19,21 @@ const STREETS = [
 ];
 /** The mocked map: where each street starts in STREETS, RoadClass, lanes and limit. */
 const ROADS = [
-  { from: 0, class: 6, lanes: 1, limit: 50 }, // Dreikönigstrasse
-  { from: 2, class: 6, lanes: 1, limit: 30 }, // … and its 30 zone
-  { from: 6, class: 6, lanes: 1, limit: 50 },
+  { from: 0, class: 6, lanes: 2, limit: 50 }, // Dreikönigstrasse
+  { from: 2, class: 6, lanes: 2, limit: 30 }, // … and its 30 zone
+  { from: 6, class: 6, lanes: 3, limit: 50 },
   { from: 8, class: 3, lanes: 1, limit: 50 }, // Talstrasse
+  { from: 11, class: 3, lanes: 2, limit: 50 }, // Quay approach
+  { from: 12, class: 3, lanes: 3, limit: 50 },
+  { from: 15, class: 2, lanes: 2, limit: 50 }, // Bürkliplatz
   { from: 18, class: 2, lanes: 2, limit: 50, bridge: true }, // Quaibrücke
   { from: 22, class: 2, lanes: 2, limit: 50 }, // Bellevue
-  { from: 25, class: 2, lanes: 2, limit: 50 }, // Utoquai
+  { from: 25, class: 2, lanes: 4, limit: 50 }, // Utoquai, two left turns beside the through lanes
+  { from: 26, class: 2, lanes: 2, limit: 50 },
+  { from: 29, class: 2, lanes: 3, limit: 50 },
 ];
 const START = Date.UTC(2026, 5, 15, 8, 30); // 10:30 in Zurich
-const RADIUS = 6_371_000, RAD = PI / 180, LANE = 3.3;
+const RADIUS = 6_371_000, RAD = PI / 180;
 const HZ = 20;
 
 /** A number for `x` in a table of [x, number], linear in between. */
@@ -42,8 +47,16 @@ const between = (table, x) => {
 const dice = (i) => { const v = sin(i * 127.1 + 11.7) * 43758.5453; return 2 * (v - floor(v)) - 1; };
 
 // ── Route: one point per metre in east/north metres, corners rounded. ──
-/** Metres it keeps left of the middle of the street: past the cars parked in the first one, in its own half of Talstrasse. */
-const BESIDE = [[0, 0.8], [445, 0.8], [480, -1.6], [585, -1.6], [625, 0]];
+/** Lane centre to the left of STREETS, in metres. The OSM way through
+ * Quaibrücke runs along the divider of the two eastbound lanes. The
+ * opposite carriageway is on the far side of the tram reservation. */
+const BESIDE = [
+  [0, 1.4], [365, 1.4], [396, 0], [445, 0], // left lane past the parked cars
+  [480, -1.6], [585, -1.6], [611, 1.1], [621, 1.1], // the middle lane at the lights
+  [639, 0.1], [661, -1.45], [680, -1.12], [700, -1.45], [755, -1.45],
+  [783, -0.08], [804, -1.5], [903, -1.5], [925, -0.5], [940, -0.8], [951, -0.46], // Quaibrücke
+  [976, -1.5], [1025, -1.5], [1065, -3.35], [1165, -3.35], [1210, -3.2],
+];
 const [LAT, LON] = STREETS[0].map((v) => v * RAD);
 const line = STREETS.map(([lat, lon]) => [(lon * RAD - LON) * RADIUS * cos(LAT), (lat * RAD - LAT) * RADIUS]);
 const raw = [];
@@ -166,7 +179,7 @@ add(17, (t) => { const s = lead[round(t * HZ)]?.s; return s && s < STOP + 220 ? 
 through(8, 78, -1, 7, 3.6); through(6, 78, 1, 4.6, 6.2);
 through(1, 141, -1, 9, 4); through(9, 141, 1, 8, 7.4); through(17, 141, -1, 9, 8.8); through(6, 141, -1, 4.8, 11.4); through(16, 141, 1, 9, 12.2); through(5, 141, -1, 9, 13.4);
 waits(15, 141, 1, 12, 17); waits(1, 141, -1, 13, 19);
-waits(8, 217, 1, 11.5, 22); waits(6, 217, -1, 12.5, 24); waits(18, 316, 1, 13, 36); waits(1, 316, -1, 12, 38);
+waits(8, 215.3, 1, 11.5, 22); waits(6, 217, -1, 12.5, 24); waits(18, 314.2, 1, 13, 36); waits(1, 316, -1, 12, 38);
 for (const [to, pace, t0] of [[1, 1.4, 8], [1, 1.25, 9.2], [-1, 1.35, 10]]) over(7, 132, to, pace, t0);
 for (const [to, pace, t0] of [[-1, 1.3, 9], [1, 1.4, 11]]) over(7, 151, to, pace, t0);
 // People on both pavements, some in pairs, one with a dog.
@@ -190,19 +203,32 @@ for (const [s, left, turn] of [[165.4, -4.6, 2.6], [180, -4.9, 0.7], [181, -5.1,
 // The bins are being emptied, the gutter swept.
 park(24, 247.5, -3.2);
 add(25, (t) => [...at(max(281, min(302, 288 + 0.6 * (t - when(288)))), -3.1), 1]);
-// Towards us from the lake: in the lane left of ours, on Talstrasse past the bend, further on beyond our second lane.
-const oncoming = (s) => {
-  const corner = 486, left = LANE * between([[0, 1], [590, 1], [626, 2]], s), [x, y, h] = at(max(s, corner), left), on = min(0, s - corner);
+// Each stream of oncoming traffic continues straight past our turn.
+// Offsets measured across the open street polygons, in metres to our left.
+const TAL = [[486, 3.2], [581, 3.2]];
+const QUAY = [[673, 14], [700, 12.5], [737, 14], [768, 12], [798, 11.9], [905, 12.4]];
+const LAKE = [[955, 14.5], [964, 14.6], [980, 16], [998, 18], [1010, 18], [1020, 16], [1030, 12], [1040, 8.5], [1060, 6.7], [LENGTH, 6.4]];
+const oncoming = (s, carriageway) => {
+  const along = max(carriageway[0][0], min(s, carriageway.at(-1)[0]));
+  const point = (m) => at(m, between(carriageway, m));
+  const [x, y] = point(along), a = point(along - 1), b = point(along + 1);
+  const h = atan2(b[1] - a[1], b[0] - a[0]), on = s - along;
   return [x + on * cos(h), y + on * sin(h), h, -1];
 };
 for (let i = 0; i < 17; i++) {
   const kind = [1, 17, 8, 2, 3, 9, 5, 4, 11, 10, 13, 12, 24, 15, 18, 27, 1][i], speed = 8.5 + (i % 3);
-  add(kind, (t) => { const s = LENGTH - 4 - speed * (t - GO - i * 11 + 120); return s > 400 && s < LENGTH - 4 && state(t).s > 425 ? oncoming(s) : null; });
+  const way = i < 3 ? TAL : i < 9 ? QUAY : LAKE;
+  add(kind, (t) => {
+    const s = way === TAL ? 542 - speed * (t - 65 - i * 2) : LENGTH - 4 - speed * (t - GO - i * 11 + 120);
+    return s > way[0][0] - 80 && s < way.at(-1)[0] + 80 ? oncoming(s, way) : null;
+  });
 }
 // Another car leads after the second light.
-add(1, (t) => { const s = 70 + state(t).s + 11 * sin((t - GO) / 19 - 1.4); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, LANE), 1] : null; });
+const MERGE = [[0, 2.9], [995, 2.9], [1030, 0]];
+add(1, (t) => { const s = 70 + state(t).s + 11 * sin((t - GO) / 19 - 1.4); return t > GO + 4 && s < LENGTH - 30 ? [...at(s, between(MERGE, s)), 1] : null; });
 // A tram meets us on Quaibrücke, in a gap between them.
-add(26, (t) => { const s = 933 - 9.5 * (t - GO); return s > 700 && s < 1000 ? [...at(s, 2 * LANE), -1] : null; });
+const TRAM = [[718, 11.5], [742, 12.6], [780, 10.4], [800, 9], [905, 8.9]];
+add(26, (t) => { const s = 933 - 9.5 * (t - GO); return s > 700 && s < 1000 ? oncoming(s, TRAM) : null; });
 // A train beside the lake road.
 add(23, (t) => { const s = 1747 - 9 * (t - GO); return s > 1000 && s < LENGTH - 15 ? [...at(s, 13), -1] : null; });
 // People cross while the light is red, others walk along the lake.
@@ -245,13 +271,22 @@ const put = (kind, s, left, { turn = 0, value = 0, height = 0 } = {}) => {
   things.push({ id: things.length + 1, kind, value, height, pose: [x, y, h + turn] });
 };
 /** On a post at the edge of the pavement. Speed signs count only at a plausible height. */
-const sign = (kind, s, value, height = 2.2) => put(kind, s, s < 460 ? -4.4 : -4.9, { value, height });
+const sign = (kind, s, value, height = 2.2) => put(kind, s, s < 1059 ? -4.9 : -5.9, { value, height });
 const row = (kind, from, to, step, left, o) => { for (let s = from; s <= to; s += step) put(kind, s, left, o); };
 const SIDEWAYS = { turn: PI / 2 };
+// The car's own crosswalk reports, fitted to the open survey's yellow
+// stripes. After a traffic island only report the half in our path.
+for (const [s, left, turn = 0] of [
+  [71.8, -1.5, -0.06], [83.9, -1.5, 0.03], [131.5, -1.3], [150.8, -1.3],
+  [207.8, -1], [223.7, -0.9], [308, -1.3, -0.1], [323.4, -0.6, -0.03], [366.3, -0.8],
+  [449.5, 0, 0.09], [470.8, 1.1], [533.7, 1.1, -0.04], [631, -0.5, -0.03], [658.7, 0.4, 0.05],
+  [774.2, 0.9, -0.14], [935.4, 1.2, -0.14], [964.7, 1.3, 0.04],
+  [1029.6, 1.7], [1177, -1.1, -0.03], [1284.8, -0.6],
+]) put(29, s, left, { turn });
 // Dreikönigstrasse: a yard's boom, crossings with their stop lines, the 30 zone and its speed bump, a gateway.
 sign(68, 9, 50); put(38, 34, -7, SIDEWAYS);
-for (const s of [68.6, 129.4, 205.6, 304.6]) put(43, s, 0);
-sign(68, 87, 30); sign(74, 98, 20); put(80, BUMP, 0); put(40, 112, 7.2, SIDEWAYS);
+for (const [s, left] of [[66.6, -1.5], [126.3, -1.2], [203.4, -1], [304.6, -1.3]]) put(43, s, left);
+sign(68, 87, 30); sign(74, 98, 20); put(80, BUMP, 0); put(40, 112, 4.1, SIDEWAYS);
 // Cones lead past the accident, by hand. What fell off lies behind them.
 for (const [i, left] of [-3.9, -3.4, -2.9, -2.4, -2.05, -1.95, -1.95].entries()) put(34, 157 + 2.3 * i + 0.3 * dice(i), left + 0.08 * dice(i + 9));
 put(34, 178, -1.95); put(34, 188.8, -1.98); put(34, 197.4, -2.02);
@@ -259,28 +294,38 @@ put(37, 176.2, -3.4, { turn: 0.5 }); put(37, 179.6, -2.7, { turn: 2.2 });
 // Bins beside the garbage truck, posts along the pavement opposite.
 put(41, 242.2, -4.7, { turn: 0.2 }); put(41, 243.1, -4.6, { turn: -0.3 }); put(41, 252.4, -4.8);
 row(45, 328, 354, 3.25, 2.75);
-sign(33, 364.4); sign(71, 369, 30); sign(28, 446); put(30, 444, 0);
+sign(33, 364.4); sign(71, 369, 30); put(28, 446, -5.8, { height: 2.2 }); put(30, 444, 0);
 // Talstrasse: arrows, the stop line and the crossing.
-put(31, 476, 0); put(32, 505, LANE); put(49, 590, 0); put(50, 602, LANE);
+put(31, 476, 0); put(32, 505, 3.2); put(49, 590, 0); put(50, 612, 2.7);
 sign(69, 480); sign(73, 510, 30); sign(1, 540); sign(44, 570);
-put(43, STOP + 5.4, 0); put(43, STOP + 5.4, LANE); sign(33, STOP + 6); put(29, STOP + 8.2, LANE / 2);
+for (const left of [-3.65, -1.5, 0.7]) put(43, STOP + 2.7, left);
+put(33, STOP + 6, -6.6, { height: 2.2 });
 // Roadworks at Bürkliplatz, in full view from the red light.
-sign(82, 641, 30); put(39, 644, -3); put(42, 642.6, -3.4); put(42, 642.6, -4.3);
+put(82, 641, -6.6, { value: 30, height: 2.2 }); put(39, 644, -3); put(42, 642.6, -3.4); put(42, 642.6, -4.3);
 for (let i = 0; i < 3; i++) put(34, 646 + 2.5 * i, -3.2 + 0.4 * i);
 row(34, 654, 690, 4, -2.2); row(36, 656, 684, 1.15, -3.1, SIDEWAYS);
 put(37, 647, -4.6, { turn: 1 }); put(37, 650, -5.6, { turn: 3 }); put(40, 692, -4.4);
 sign(71, 708, 30);
 // Quaibrücke, then bins, bollards and bicycles along the lake.
-row(45, 736, 910, 6, -2.6);
-sign(83, 745, 30); sign(84, 777, 50); sign(70, 809, 40); sign(75, 841, 40); sign(76, 873, 50, 4.6); sign(78, 905, 50);
-row(63, 1010, 1430, 60, -2.8); row(45, 1040, 1420, 10, -4.3); row(41, 1065, 1420, 90, -4.8);
+row(45, 802, 910, 6, -2.6);
+sign(83, 745, 30); put(84, 777, -3.4, { value: 50, height: 2.2 }); sign(70, 809, 40); sign(75, 841, 40); sign(76, 873, 50, 4.6); sign(78, 905, 50);
+row(63, 1076.5, 1430, 68, -3.45); row(45, 1070, 1420, 10, -5.9); row(41, 1072, 1420, 90, -6.2);
 // All the zones and limits, some of them foreign.
+put(68, 1045, -4, { value: 50, height: 2.2 });
 for (const [i, [kind, value]] of [
-  [68, 50], [88], [85, 25], [86, 25], [87, 35], [35], [94], [95], [79, 30], [81, 50], [77, 50], [90], [91], [92], [93], [72, 30], [98], [99], [100], [101], [96], [97], [89],
-].entries()) sign(kind, 985 + 20 * i, value);
+  [88], [85, 25], [86, 25], [87, 35], [35], [94], [95], [79, 30], [81, 50], [77, 50], [90], [91], [92], [93], [72, 30], [98], [99], [100], [101], [96], [97], [89],
+].entries()) sign(kind, 1065 + 20 * i, value);
+// Two left turns at Bellevue and one farther along Utoquai.
+for (const left of [6.5, 3.3]) put(46, 992.8, left);
+for (const left of [-0.1, -3.3]) put(49, 993.3, left);
+for (const s of [1299, 1482.5]) {
+  put(46, s, 3.2);
+  put(49, s, 0);
+  put(49, s, -3.1);
+}
 // Every other marking, in the lane beside ours. The last one is just paint.
-[46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66].forEach((kind, i) => put(kind, 1000 + 16 * i, LANE));
-put(67, 1325, -3.1); put(0, 1350, 0);
+[47, 48, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 64, 65, 66].forEach((kind, i) => put(kind, 1068 + 17 * i, kind === 62 ? 0 : -3));
+put(67, 1331.5, -3.1); put(0, 1350, 0);
 
 // ── FlatBuffers, as in viewer/src/log/table.rs `build`. ──
 const num = (size, write) => (...v) => { const b = Buffer.alloc(size * v.length); v.forEach((x, i) => b[write](x, i * size)); return b; };
@@ -344,13 +389,14 @@ const turning = (way, changes) => changes.map(([t, colour]) => [t, `${colour} ${
 const [first, second] = [[[0, "red"], [FIRST.opens - 1.2, "amber"], [FIRST.opens, "green"]], [[0, "green"], [GO - 31, "amber"], [GO - 28.5, "red"], [GO - 1.5, "amber"], [GO, "green"]]];
 const SIGNALS = [
   // Green when we get there.
-  ...[63.5, 200.5, 299.5].flatMap((s) => [[-4.4, 5], [2.6, 24]].map(([left, ahead]) => [s, ahead, left, 3.2, turning("any", [[0, "green"]])])),
-  [FIRST.at, 5, -4.4, 3.2, turning("any", first)], [FIRST.at, 28, 2.6, 3.2, turning("any", first)],
-  [STOP, 5, -3.4, 3.2, turning("any", second)], [STOP, 5, LANE * 2.5 + 1, 3.2, turning("any", second)], [STOP, 28, -2.6, 3.6, turning("straight", second)],
-  [STOP, 28, -3.8, 3.6, turning("right", [[0, "green"], [GO - 24, "amber"], [GO - 22, "red"], [GO - 8, "amber"], [GO - 6.5, "green"]])],
-  [STOP, 28, -0.2, 3.6, turning("left", [[0, "red"], [GO - 22, "amber"], [GO - 20.5, "green"], [GO - 13, "amber"], [GO - 11, "red"]])],
-  [STOP, 28, -1.4, 3.6, turning("u", [[0, "red"], [GO - 16, "amber"], [GO - 14.5, "green"], [GO - 6, "amber"], [GO - 4, "red"]])],
-  [STOP, 28, -5.3, 3.6, [[0, "white straight"], [GO - 23, "white left"], [GO - 18, "white right"], [GO - 13, "white u"], [GO - 8, "white any"]]],
+  ...[63.5, 200.5, 299.5].flatMap((s) => [[-4.9, 5], [3.3, 24]].map(([left, ahead]) => [s, ahead, left, 3.2, turning("any", [[0, "green"]])])),
+  [FIRST.at, 5, -4.9, 3.2, turning("any", first)], [FIRST.at, 28, 2.6, 3.2, turning("any", first)],
+  // At the quay, keep the signal poles on the sidewalks or refuges.
+  [STOP, 5, -6.6, 3.2, turning("any", second)], [STOP, 5, 4.9, 3.2, turning("any", second)], [STOP, 35, -0.45, 3.6, turning("straight", second)],
+  [STOP, 19, -7, 3.6, turning("right", [[0, "green"], [GO - 24, "amber"], [GO - 22, "red"], [GO - 8, "amber"], [GO - 6.5, "green"]])],
+  [STOP, 35, 1.15, 3.6, turning("left", [[0, "red"], [GO - 22, "amber"], [GO - 20.5, "green"], [GO - 13, "amber"], [GO - 11, "red"]])],
+  [STOP, 34, -2.25, 3.6, turning("u", [[0, "red"], [GO - 16, "amber"], [GO - 14.5, "green"], [GO - 6, "amber"], [GO - 4, "red"]])],
+  [STOP, 5, 5.7, 3.6, [[0, "white straight"], [GO - 23, "white left"], [GO - 18, "white right"], [GO - 13, "white u"], [GO - 8, "white any"]]],
 ];
 const [WAYS, COLOURS] = [["left", "straight", "right", "u", "any"], ["other", "red", "green", "amber", "white"]];
 /** Each light as Furniture and Objects tell it. */
@@ -360,8 +406,8 @@ const signals = (t, me) => SIGNALS.flatMap(([from, ahead, left, height, shows]) 
   const known = x < 50 ? COLOURS.indexOf(colour) : 0;
   return [{ x, y, height, state: x > 75 ? 0 : known || 5, kind: x > 75 ? 2 : 3 + 5 * WAYS.indexOf(way) + known }];
 });
-/** A lane's centre and edges between two metres of the route, as seen from the car. Edge styles: 4 solid, 6 dashed, 0 no paint. */
-const lane = (me, s, left, styles, { ego = 0, half = LANE / 2, from = 0, to = LENGTH } = {}) => {
+/** A lane's centre and edges within the visible part of a route section. */
+const lane = (me, s, left, styles, { ego, half, from, to }) => {
   const stops = [];
   for (let d = -20; d <= 100; d += 8) { const p = max(from, min(to, s + d)); if (p !== stops.at(-1)) stops.push(p); }
   if (stops.length < 2) return [];
@@ -371,8 +417,38 @@ const lane = (me, s, left, styles, { ego = 0, half = LANE / 2, from = 0, to = LE
   })));
   return [{ 3: edge(0), 4: edge(half), 5: edge(-half), 6: u8(ego), 9: u8(styles[0]), 10: u8(styles[1]) }];
 };
-/** Where cars may park, beside a line. */
-const BAYS = [[9, 29], [38, 68], [87, 127], [154, 206], [228, 279], [327, 356], [370, 379], [411, 440]];
+// Synthetic lane reports fitted to the open regional road polygons. Each
+// row is [from, to, lane width, our lane from the left, edges left to right].
+// Boundaries stop short of crossings and junctions. Zero is an unpainted
+// edge, 4 a solid line, 5 a solid divider and 6 a dashed line.
+const LANES = [
+  [4, 68, 2.9, 0, [0, 6, 0]], [88, 128, 2.8, 0, [0, 6, 0]],
+  [155, 204, 2.65, 0, [0, 6, 0]], [228, 304, 2.65, 0, [0, 6, 0]], [328, 362, 2.6, 0, [0, 6, 0]],
+  [388, 437, 3, 1, [0, 6, 6, 0]], // three one-way lanes before the turn
+  [476, 530, 3.2, 1, [0, 6, 0]], [538, 585, 3.2, 1, [0, 6, 0]], // two-way Talstrasse
+  [610, 616, 2.7, 1, [0, 4, 4, 0]], [616, 625, 2.7, 0, [4, 4, 0]], // the refuge cuts off the left lane
+  [675, 758, 2.65, 1, [0, 6, 0]], [779, 932, 2.8, 1, [0, 6, 0]],
+  [974, 1002, 3.1, 2, [0, 6, 6, 6, 0]], [1011, 1025, 3, 1, [0, 6, 0]],
+  [1067, 1170, 3.35, 1, [6, 4, 6, 0]], // two through lanes beside opposing traffic
+  [1184, 1267, 3, 1, [5, 6, 6, 0]], [1291, LENGTH, 3, 1, [5, 6, 6, 0]],
+];
+function lanes(me, s) {
+  const out = [];
+  const report = (from, to, width, ours, edges) => {
+    if (from >= s + 100 || to <= s - 20) return;
+    for (let i = 0; i + 1 < edges.length; i++) {
+      const ego = Number(i === ours && from <= s && s < to);
+      out.push(...lane(me, s, (ours - i) * width, edges.slice(i, i + 2), { ego, half: width / 2, from, to }));
+    }
+  };
+  let end = 0;
+  for (const section of LANES) {
+    if (end < section[0]) report(end, section[0], 2.9, 0, [0, 0]);
+    report(...section);
+    end = section[1];
+  }
+  return out;
+}
 drive.forEach(({ t, s, v, a }, i) => {
   const me = own(s), k = bend(s + 1);
   const turn = [6, 12, 20, 28].map((d) => wrap(own(s + d)[2] - me[2])).reduce((x, y) => (abs(y) > abs(x) ? y : x));
@@ -413,11 +489,7 @@ drive.forEach(({ t, s, v, a }, i) => {
   }
   send(t + 0.016, 23, { 3: u16(i / 2 + 1), 4: vector(40, Buffer.concat(ahead)), 14: vector(40, Buffer.concat(timing)) });
   if (i % 4) return;
-  // One way first, with nothing painted but the bays. From Talstrasse on there is another lane, from its end two.
-  send(t + 0.008, 4, { 0: [
-    lane(me, s, 0, s < 460 ? [0, 0] : [6, 4], { ego: 1 }), lane(me, s, LANE, [4, 6], { from: 464 }), lane(me, s, 2 * LANE, [4, 4], { from: 598 }),
-    ...BAYS.map(([from, to]) => lane(me, s, -2.9, [4, 0], { half: 1.1, from, to })),
-  ].flat() });
+  send(t + 0.008, 4, { 0: lanes(me, s) });
   const lights = signals(t, me).map(({ x, y, height, state }) => ({ 0: u8(3), 1: u8(state), 11: f32(x, y, height) }));
   send(t + 0.012, 3, { 0: lights });
   send(t + 0.02, 9, {

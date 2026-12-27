@@ -253,7 +253,7 @@ mod layer {
                 let mut allocation = Allocation::default();
                 let furnishings = map && !fast && !f.layers.has(Toggle::SignalsOnly);
                 // Recorded lighting draws its own masts, day and night.
-                let lamps = (furnishings && r.recorded.is_none()).then(|| (
+                let observed = furnishings.then(|| (
                     f.log.signals.sample(f.time).map_or(&[][..], |i| f.log.signals.items(i)),
                     f.log.landmarks.sample(f.time).map_or(&[][..], |i| f.log.landmarks.items(i)),
                 ));
@@ -263,8 +263,11 @@ mod layer {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
                     if matches!(p.kind, PieceKind::Border(Fence::Wall | Fence::Hedge)) && distance < FENCES + 6. { borders.push([a, b]); }
-                    let lamp = p.kind == PieceKind::Furniture(Item::Lamp);
-                    let (height, radius) = if lamp { (4., 5.4) } else { (0.7, 4.) };
+                    let (height, radius) = match p.kind {
+                        PieceKind::Furniture(Item::Lamp) => (4., 5.4),
+                        PieceKind::Furniture(Item::Mast(cm)) => (f32::from(cm) * 0.005, f32::from(cm) * 0.005 + 0.2),
+                        _ => (0.7, 4.),
+                    };
                     if !map || distance >= FENCES || (distance >= SHADOW && !screen.visible(r.lift.grade.bend(Vec3::new(middle.x, height, middle.y)), radius)) { return; }
                     match p.kind {
                         PieceKind::Border(kind) => strips.push(a, b, kind, p.along, growth(0., distance, FENCES) * shown),
@@ -273,11 +276,14 @@ mod layer {
                             if !furnishings || distance >= reach || !allocation.accepts(item, furniture.len(), count_limit) { return; }
                             let opacity = growth(0., distance, reach) * shown;
                             if opacity <= 0.005 { return; }
-                            if lamp {
-                                let Some((signals, fixed)) = lamps else { return };
+                            if matches!(item, Item::Lamp | Item::Mast(_)) {
+                                if item == Item::Lamp && r.recorded.is_some() { return; }
+                                let Some((signals, fixed)) = observed else { return };
                                 if observed_mast(middle, signals, fixed) { return; }
+                                if furniture.iter().any(|&(u, v, kind, _)| matches!(kind, Item::Mast(_) | Item::Lamp)
+                                    && middle.distance_squared((u + v) * 0.5) < 1.) { return; }
                             }
-                            if matches!(item, Item::Lamp | Item::Rack)
+                            if item == Item::Rack
                                 && furniture.iter().any(|&(u, v, kind, _)| kind == item && middle.distance_squared((u + v) * 0.5) < 1.)
                             { return; }
                             // A partial tile can arrive before the road below
@@ -329,6 +335,9 @@ mod layer {
                 }
             }
             for &(a, b, item, shown) in &self.furniture { strips.furniture(a, b, item, shown); }
+            if let Some(geo) = geo.filter(|_| map && !fast && !f.layers.has(Toggle::SignalsOnly)) {
+                strips.overhead(&geo, &r.scenery.details, self.grove.borrow().presence, r.live.is_some());
+            }
             trees.sort(Vec2::new(eye.x, eye.z));
 
             let painter = self.painter(r);

@@ -97,16 +97,54 @@ function cobbles() {
 }
 
 const covers = [0xe9e7e0, 0x274066, 0xd9d2c0, 0x8f2a28, 0xf0f0ec, 0x3a5a78];
+// The centre of each tree crown is dense enough for an opaque leaf canopy.
+// Use different leaves on opposite faces and round the clipped shrub back
+// towards its stem. The ends overlap slightly where two panels meet.
+function hedgePanel() {
+  const mesh = new T.BoxGeometry(0.76, 1.2, 2.28, 2, 3, 4);
+  const { position, normal, uv } = mesh.attributes;
+  const colors = [];
+  const p = new T.Vector3(),
+    edge = new T.Vector3();
+  for (let i = 0; i < position.count; i++) {
+    p.fromBufferAttribute(position, i);
+    const variation = Math.sin(37 * p.x + 51 * p.y + 21 * p.z);
+    // Project the box corners onto a rounded edge. Duplicate vertices at a
+    // UV seam must receive exactly the same displacement and normal.
+    edge.set(
+      p.x - T.MathUtils.clamp(p.x, -0.23, 0.23),
+      p.y - T.MathUtils.clamp(p.y, -0.45, 0.45),
+      p.z - T.MathUtils.clamp(p.z, -0.99, 0.99),
+    );
+    p.sub(edge);
+    p.addScaledVector(edge.normalize(), 0.15 + variation * 0.026);
+    position.setXYZ(i, p.x, p.y, p.z);
+    const tone = 0.73 + 0.41 * p.y + 0.12 * variation;
+    colors.push(tone, tone, tone);
+    // Mirror a small crop per half metre. Vary the corners to break up
+    // repeats while sharing the same UV along each edge.
+    const u = Math.round(uv.getX(i) * (normal.getX(i) ? 4 : 2));
+    const v = Math.round(uv.getY(i) * (normal.getY(i) ? 4 : 3));
+    const cell = normal.getX(i) < 0 ? 0.75 : 0.25;
+    uv.setXY(i, cell + (u % 2 ? 0.16 : -0.16) + 0.03 * variation, (v % 2 ? 0.88 : 0.62) - 0.03 * variation);
+    normal.setXYZ(i, edge.x, edge.y, edge.z);
+  }
+  mesh.setAttribute("color", new T.Float32BufferAttribute(colors, 3));
+  return mesh;
+}
+
 // Kinds whose size stretches them along the kerb.
 const LENGTHS = new Set(["balcony", "fence", "guard", "hedge", "rail", "pontoon"]);
 
 // One draw per primitive type. All anchors and kerb orientations come from
 // the compiled scene, so the repeated hardware need not be sent per vertex.
-export function furniture(scene: T.Object3D, props: Prop[]) {
+export function furniture(scene: T.Object3D, props: Prop[], leaves?: T.Texture) {
+  let hedge: T.BufferGeometry | undefined;
   const box = new T.BoxGeometry(),
     pole = new T.CylinderGeometry(0.5, 0.5, 1, 12);
   const canopy = new T.CylinderGeometry(0.07, Math.SQRT1_2, 1, 4).rotateY(Math.PI / 4);
   const ring = new T.TorusGeometry(0.24, 0.012, 5, 16);
+  const rackBend = new T.TorusGeometry(0.1, 0.0205, 6, 5, Math.PI / 2);
   const mast = new T.CylinderGeometry(0.36, 0.5, 1, 12),
     ball = new T.SphereGeometry(0.5, 10, 7),
     wall = new T.CylinderGeometry(0.5, 0.5, 1, 40, 1, true),
@@ -192,7 +230,9 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
       for (const h of [0.22, 2.06]) add(box, iron, 0, h, 0, 0.042, 0.044, 2.1);
       for (let j = 1; j <= 12; j++) add(box, iron, 0, 1.16, -1.05 + (j * 2.1) / 13, 0.019, 2.17, 0.018);
     } else if (kind === "hedge") {
-      add(box, 0x4a642f, 0, 0.6, 0, 0.76, 1.22, 2.11);
+      hedge ??= hedgePanel();
+      const mix = Math.sin(31 * x + 43 * z);
+      add(hedge, leaves ? 0x9fd2fa : 0x4a642f, 0, 0.56, 0, 1, 1 + 0.04 * mix, 1, mix < 0 ? Math.PI : 0);
     } else if (kind === "rail") {
       add(pole, iron, 0, 0.56, 1.05, 0.075, 1.12, 0.075);
       for (const level of [0.14, 0.88, 1.05]) add(box, iron, 0, level, 0, 0.05, 0.042, 2.12);
@@ -217,8 +257,12 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
       add(pole, steel, 0, 0.16, 0, 0.465, 0.044, 0.465);
     } else if (kind === "rack") {
       for (let i = -2; i <= 2; i++) {
-        add(ring, steel, 0, 0.59, i * 0.62, 1.6, 1.22, 1);
-        for (const dx of [-0.38, 0.38]) add(pole, steel, dx, 0.3, i * 0.62, 0.041, 0.62, 0.041);
+        const dz = i * 0.62;
+        add(pole, steel, 0, 0.87, dz, 0.041, 0.56, 0.041, 0, Math.PI / 2);
+        for (const side of [-1, 1]) {
+          add(rackBend, steel, 0.28 * side, 0.77, dz, 1, 1, 1, side < 0 ? Math.PI : 0);
+          add(pole, steel, 0.38 * side, 0.35, dz, 0.041, 0.84, 0.041);
+        }
       }
     } else if (kind === "tap") {
       add(pole, iron, 0, 0.63, 0, 0.19, 1.26, 0.19);
@@ -417,6 +461,11 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
     } else if (kind === "post") {
       add(pole, 0x484844, 0, 0.41, 0, 0.071, 0.82, 0.071);
       add(pole, 0xe2e1dc, 0, 0.74, 0, 0.074, 0.04, 0.074);
+    } else if (kind === "mast") {
+      const height = Math.min(18, Math.max(4, size));
+      add(mast, zinc, 0, height / 2 - 0.18, 0, 0.2, height + 0.36, 0.2);
+      add(pole, iron, 0, 0.51, 0, 0.24, 1.06, 0.24);
+      add(pole, steel, 0, height - 0.04, 0, 0.17, 0.08, 0.17);
     } else if (kind === "lamp") {
       add(pole, steel, 0, 4, 0, 0.126, 8, 0.126);
       add(pole, iron, 0, 0.45, 0, 0.18, 0.9, 0.18);
@@ -552,6 +601,10 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
     [bar, [material, { reach: 75 }]],
     [loop, [material, { reach: 75 }]],
   ]);
+  if (hedge) {
+    const foliage = new T.MeshLambertMaterial({ map: leaves ?? null, alphaTest: 0.25, vertexColors: true });
+    special.set(hedge, [foliage, {}]);
+  }
   for (const [geometry, items] of batches) {
     const [look, options] = special.get(geometry) ?? [material];
     instances(scene, geometry, look, items, { block: 65, ...options });

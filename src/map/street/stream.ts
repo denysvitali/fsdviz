@@ -1,6 +1,7 @@
 import type { City } from "./catalog";
 import type { Graph } from "./network";
 import type { Prop } from "./furniture";
+import { groundPlants } from "./roots";
 
 export const asset = (city: City, key: string, ext = "bin") => `./streets/${city.id}/${key}.${ext}`;
 
@@ -29,7 +30,7 @@ type Header = {
   props: [string, number, number, number, number, number][];
 };
 
-export function decode(data: ArrayBuffer, x: number, z: number) {
+export function decode(data: ArrayBuffer, x: number, z: number, width = 256) {
   const size = new DataView(data).getUint32(0, true);
   const meta: Header = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 4, size)));
   if (!Number.isFinite(meta.y) || !Array.isArray(meta.meshes) || !Array.isArray(meta.props)) {
@@ -91,7 +92,8 @@ export function decode(data: ArrayBuffer, x: number, z: number) {
     angle / 1000,
     size / 100,
   ]);
-  return { base: meta.y, meshes, heights, props };
+  const grounded = groundPlants(props, meshes, heights, meta.y, x - width / 2, z - width / 2, width);
+  return { base: meta.y, meshes, heights, props: grounded };
 }
 
 export type Tile = ReturnType<typeof decode>;
@@ -179,7 +181,7 @@ export class Stream {
       if (bytes.byteLength !== size) throw Error("Incomplete street tile");
       const data = await inflate(bytes);
       signal.throwIfAborted();
-      return decode(data, (i + 0.5) * this.city.tile, (j + 0.5) * this.city.tile);
+      return decode(data, (i + 0.5) * this.city.tile, (j + 0.5) * this.city.tile, this.city.tile);
     };
     if (cached) {
       try {

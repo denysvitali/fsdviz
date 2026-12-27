@@ -224,8 +224,20 @@ class Stop:
 
         return stroke([site(left + 0.09), site(right - 0.09)], self.thickness)
 
+    def clearance(self, axis, direction, normal, left, right):
+        """Interrupt dividers between the far edge of the stop bar and the zebra."""
+        center = (left + right) / 2
+        inset = (self.thickness / 2 + 0.01) * np.hypot(1, self.slope)
 
-def stop_line(rgb, left, right, sign, crossing):
+        def end(x):
+            y = self.midpoint + (x - center) * self.slope
+            return axis + normal * x + direction * (y - np.copysign(inset, y))
+
+        a, b = left + 0.16, right - 0.16
+        return geo.Polygon([end(a), end(b), axis + normal * b, axis + normal * a])
+
+
+def stop_line(rgb, left, right, sign, crossing, signal=None):
     """Find a solid transverse white line upstream of a measured zebra.
 
     Search only the lanes facing the signal. Test how far a bright ridge
@@ -256,9 +268,14 @@ def stop_line(rgb, left, right, sign, crossing):
     )
     # A row near the middle of a bar should be bright over nearly the
     # whole carriageway. The zebra might run obliquely across the street.
-    y = DISTANCE[:, None]
+    # At a set-back signal a cycle crossing can separate the stop bar
+    # from the zebra. Translate the search window only when the map
+    # explicitly gives a stop position on this approach. Require the
+    # same continuous paint evidence as for an adjacent stop bar.
+    shift = 0 if signal is None else -sign * (signal - 4.5)
+    y = DISTANCE[:, None] + shift
     gap = -sign * (y - crossing.skew * x)
-    score[(gap < crossing.length / 2 + 0.18) | (gap > 6.65)] = 0
+    score[(gap < crossing.length / 2 + 0.18) | (gap > 6.65 + abs(shift))] = 0
     if score.sum() < len(u) * 1.25:
         return None
     scores = ndimage.uniform_filter1d(score, 3, axis=0)
@@ -273,7 +290,7 @@ def stop_line(rgb, left, right, sign, crossing):
     if quality[i, j] < 0.59:
         return None
     ref = (trial[j] + rows[i] - 75) * STEP
-    ridge = (np.abs(y - ref) <= 0.55) & (score > 0.4)
+    ridge = (np.abs(DISTANCE[:, None] - ref) <= 0.55) & (score > 0.4)
     first = DISTANCE[np.argmax(ridge, axis=0)]
     last = DISTANCE[-1 - np.argmax(ridge[::-1], axis=0)]
     thick = last - first + STEP
@@ -289,12 +306,14 @@ def stop_line(rgb, left, right, sign, crossing):
     slope, midpoint = np.polyfit(u[keep], middle[keep], 1)
     thickness = float(np.median(thick[keep]))
     error = np.median(abs(middle[keep] - midpoint - slope * u[keep]))
+    midpoint += shift
     edge = -sign * (midpoint + slope * u - crossing.skew * x) - thickness / 2
     if (
         error > 0.095
         or abs(slope) > 0.25
         or edge.min() < crossing.length / 2 + 0.21
         or np.median(abs(thick[keep] - thickness)) > 0.15
+        or (signal is not None and abs(midpoint + sign * signal) > 1.5)
     ):
         return None
     return Stop(float(midpoint), float(slope), thickness)
@@ -482,12 +501,14 @@ class Aerial:
                     )
         return rgb
 
-    def stop(self, at, direction, normal, left, right, sign, crossing):
+    def stop(self, at, direction, normal, left, right, sign, crossing, signal=None):
         half = max(abs(left), abs(right))
         if not 1.6 < half < 16:
             return None
+        if signal is not None:
+            at = at - sign * (signal - 4.5) * direction
         rgb = self.patch(at, direction, normal, half)
-        result = stop_line(rgb, left, right, sign, crossing)
+        result = stop_line(rgb, left, right, sign, crossing, signal)
         if result:
             self.stops += 1
         return result

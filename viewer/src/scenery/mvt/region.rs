@@ -11,13 +11,24 @@ pub struct Region {
     pub bounds: [[f32; 2]; 2],
     pub paint: Vec<Paint>,
     pub furniture: Vec<Fixture>,
+    pub wires: Vec<Wire>,
     /// A measured tile may have no buildings. None means decoding failed.
     pub buildings: Option<Arc<Buildings>>,
 }
 
 /// Static map scenery. Never entered into a list of detected objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Item { Bollard, Bench, Railing, Lamp, Rack }
+pub enum Item { Bollard, Bench, Railing, Lamp, Rack, Mast(u16) }
+
+/// A span of overhead line. Ends share the road tile's coordinates.
+/// The two elevations are metres above the local street, independent
+/// of the vertical datum of the city that supplied the data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Wire {
+    pub ends: [[f32; 2]; 2],
+    pub heights: [f32; 2],
+    pub contact: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fixture {
@@ -104,7 +115,7 @@ fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
 fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
     let mut remaining = 1 << 16;
     let mut furniture = Vec::new();
-    for name in [b"tree" as &[u8], b"lamp", b"crossing", b"post", b"bench", b"rail", b"rack"] {
+    for name in [b"tree" as &[u8], b"lamp", b"crossing", b"post", b"bench", b"rail", b"rack", b"mast"] {
         let Some(layer) = layer(tile, name)? else { continue };
         if layer.features.len() > remaining { return Err(Error::TooLarge); }
         remaining -= layer.features.len();
@@ -121,7 +132,8 @@ fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
             let (mut yaw, mut length) = (None, None);
             let mut crossing = Crossing { at, zebra: false, yellow: false, signals: false, island: false };
             layer.tags(tags, |key, v| match (key, v) {
-                (b"height", Value::Number(h)) if (0.0..=80.0).contains(&h) => height = h as f32,
+                (b"height", Value::Number(h)) if name == b"tree" && (0.0..=80.0).contains(&h) => height = h as f32,
+                (b"height", Value::Number(cm)) if name == b"mast" && (400.0..=1800.0).contains(&cm) && cm.fract() == 0.0 => height = cm as f32,
                 (b"zebra", Value::Bool(b)) => crossing.zebra = b,
                 (b"yellow", Value::Bool(b)) => crossing.yellow = b,
                 (b"island", Value::Bool(b)) => crossing.island = b,
@@ -132,6 +144,10 @@ fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
             })?;
             match name {
                 b"tree" => out.trees.push(Tree { at, height, conifer: false }),
+                b"mast" if height >= 400. => {
+                    let (sin, cos) = yaw.unwrap_or(0.).sin_cos();
+                    furniture.push(Fixture { at, half: [sin * 0.085, -cos * 0.085], kind: Item::Mast(height as u16) });
+                }
                 b"lamp" => {
                     // Only inventoried positions carry an orientation.
                     // Keep all the points for the recorded light layer.
@@ -222,19 +238,48 @@ fn trams(tile: &[u8], out: &mut Details) -> Result<()> {
     Ok(())
 }
 
+fn overhead(tile: &[u8]) -> Result<Vec<Wire>> {
+    let Some(layer) = layer(tile, b"wire")? else { return Ok(vec![]) };
+    let mut remaining = 32_768;
+    if layer.features.len() > remaining / 2 { return Err(Error::TooLarge); }
+    let mut out = Vec::with_capacity(layer.features.len());
+    for &f in &layer.features {
+        let (2, tags, geom) = feature(f)? else { return Err(Error::Malformed("regional wire")) };
+        let mut contact = None;
+        let mut heights = [0.; 2];
+        layer.tags(tags, |key, value| match (key, value) {
+            (b"contact", Value::Bool(b)) => contact = Some(b),
+            (b"height" | b"end", Value::Number(cm)) if (400.0..=1600.0).contains(&cm) && cm.fract() == 0.0 => {
+                heights[usize::from(key == b"end")] = cm as f32 * 0.01;
+            }
+            _ => {}
+        })?;
+        let Some(contact) = contact else { continue };
+        if heights.iter().any(|&h| h == 0. || contact && h > 7.) { continue; }
+        lines(geom, layer.scale, &mut remaining, |line| {
+            checked(&line)?;
+            let [a, b] = line[..] else { return Err(Error::Malformed("regional wire span")) };
+            if a != b { out.push(Wire { ends: [a, b], heights, contact }); }
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
 fn read(tile: &[u8]) -> Result<Details> {
     if tile.len() > MAX_DECOMPRESSED { return Err(Error::TooLarge); }
     let bounds = coverage(tile)?;
     let paint = markings(tile)?;
     let mut out = Details::default();
     let furniture = props(tile, &mut out)?;
+    let wires = overhead(tile)?;
     streets(tile, &mut out)?;
     trams(tile, &mut out)?;
     surfaces::decode(tile, &mut out);
     surfaces::cover(tile, &mut out);
     checked(&out.land.points)?;
     let buildings = overture::buildings(tile).ok().filter(|b| checked(&b.points).is_ok()).map(Arc::new);
-    out.regional = Some(Region { bounds, paint, furniture, buildings });
+    out.regional = Some(Region { bounds, paint, furniture, wires, buildings });
     Ok(out)
 }
 
@@ -269,6 +314,31 @@ mod tests {
         body.push(40);
         body.extend(varint(1 << 17));
         nested(3, &body)
+    }
+
+    #[test]
+    fn requires_two_measured_ends_and_rejects_unsafe_wire_heights() {
+        let cm = |n| [vec![40], varint(n)].concat();
+        for (contact, height, end, good) in [
+            (true, 550, 575, true), (false, 580, 870, true),
+            (true, 399, 500, false), (true, 500, 701, false), (false, 400, 1601, false),
+        ] {
+            let mut tile = one(b"coverage", 3, RECT, &[]);
+            tile.extend(one(b"wire", 2, &[9, 1024, 1024, 10, 2048, 0], &[
+                (b"contact", &[56, u8::from(contact)]), (b"height", &cm(height)), (b"end", &cm(end)),
+            ]));
+            tile.extend(one(b"mast", 1, AT, &[(b"height", &cm(880))]));
+            let d = read(&tile).unwrap();
+            let r = d.regional.unwrap();
+            assert_eq!(r.wires.len(), usize::from(good));
+            if good {
+                assert_eq!(r.wires[0].contact, contact);
+                assert_eq!(r.wires[0].heights, [height as f32 * 0.01, end as f32 * 0.01]);
+                assert!(r.wires[0].ends[1][0] > r.wires[0].ends[0][0]);
+            }
+            assert_eq!(r.furniture[0].kind, Item::Mast(880));
+            assert!(d.lamps.is_empty() && d.roads.is_empty() && d.trees.is_empty() && r.paint.is_empty());
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ const MAST = 11.0;
 const ARM = 12.0;
 const LANTERN = 13.0;
 const RACK = 14.0;
+const WIRE = 15.0;
 
 struct Strip {
     @builtin(position) clip: vec4f,
@@ -207,6 +208,23 @@ fn vs_rail(@builtin(vertex_index) i: u32, @location(0) ends: vec4f, @location(1)
     let ground = select(ends.xy, ends.zw, end);
     let run = ends.zw - ends.xy;
     var out: Strip;
+    if (size.z == WIRE) {
+        // The survey records heights at both ends. A camera-facing
+        // ribbon remains visible from above even for a level wire.
+        let a = vec3f(ends.x, lift_at(ends.xy) + size.x, ends.y);
+        let b = vec3f(ends.z, lift_at(ends.zw) + size.w, ends.w);
+        let p = select(a, b, end);
+        let eye = frame.camera.xyz - p;
+        let side = cross(b - a, eye);
+        let pad = size.y + clamp(length(eye) * 0.0022, 0.008, 0.32);
+        let across = select(-pad, pad, top);
+        out.world = p + across * side * inverseSqrt(max(1e-8, dot(side, side)));
+        out.normal = vec3f(0.0, 1.0, 0.0);
+        out.at = vec2f(size.y, across);
+        out.look = vec3f(WIRE, 1.0, shown);
+        out.clip = project(out.world);
+        return out;
+    }
     out.world = vec3f(ground.x, lift_at(ground) + select(0.0, size.x, top), ground.y);
     let normal = normalize(vec3f(-run.y, 0.0, run.x));
     out.normal = normal * sign(dot(frame.camera.xyz - out.world, normal) + 1e-5);
@@ -233,6 +251,17 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
     let y = in.at.y * in.look.y;
     let px = max(vec2f(fwidth(in.at.x), fwidth(y)), vec2f(0.002));
     let n = normalize(in.normal);
+    if (in.look.x == WIRE) {
+        // Integrate over the pixel footprint. Fade at the camera and
+        // above the ego car so no cable obscures nearby observations.
+        let radius = in.at.x;
+        let lo = max(y - 0.5 * px.y, -radius);
+        let hi = min(y + 0.5 * px.y, radius);
+        let coverage = saturate((hi - lo) / px.y);
+        let clear = smoothstep(4.0, 11.0, length(in.world.xz)) * smoothstep(1.0, 5.0, distance(in.world, frame.camera.xyz));
+        let tone = env_out(env_lit(vec3f(0.042, 0.040, 0.035), n, in.world), in.world);
+        return vec4f(tone.rgb, 0.82 * coverage * in.look.z * clear);
+    }
     var alpha = 0.0;
     var colour = vec3f(0.30, 0.31, 0.32);
     var bent = n;

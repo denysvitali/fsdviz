@@ -8,7 +8,7 @@ type Output = (TileId, Option<Plan>);
 mod native {
     use super::{Output, Plan, TileId};
     use super::super::tile::{Data, Tile};
-    use crate::scenery::{details::Details, region::Region};
+    use crate::scenery::{details::Details, mvt::ground::{Areas, TrackBed}, region::Region};
     use std::collections::VecDeque;
     use std::sync::{mpsc, Arc};
 
@@ -90,9 +90,21 @@ mod native {
                     bounds: r.bounds, buildings: r.buildings.clone(), ..Default::default()
                 }),
                 roads: if previous.as_ref().is_none_or(|p| p.roads.is_empty()) { d.roads.clone() } else { vec![] },
-                land: if previous.as_ref().is_none_or(|p| p.land.tracks.is_empty() && (p.land.patches.is_empty() || !d.land.tracks.is_empty())) {
-                    d.land.clone()
-                } else { Default::default() },
+                land: match previous.as_ref() {
+                    None => d.land.clone(),
+                    Some(p) if p.land.tracks.is_empty() && p.land.patches.is_empty() => d.land.clone(),
+                    Some(p) => {
+                        // Do not clone a city's parcel polygons to supply
+                        // a handful of trams on top of an existing map.
+                        let mut land = Areas::default();
+                        for t in &d.land.tracks {
+                            if p.land.tracks.is_empty() || t.bed == TrackBed::Bridge {
+                                land.track(d.land.points[t.line.clone()].to_vec(), t.gauge, t.bed, 1.);
+                            }
+                        }
+                        land
+                    }
+                },
                 ..Default::default()
             };
             let work = Work::Survey(previous, Box::new(details));

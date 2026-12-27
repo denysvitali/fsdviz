@@ -94,11 +94,20 @@ def transverse_lines(country, crossing):
 
 
 def crosswalk(
-    country, width, crossing, at, direction, normal, island=False, raised=False
+    country,
+    width,
+    crossing,
+    at,
+    direction,
+    normal,
+    island=False,
+    raised=False,
+    split=None,
 ):
     """Generate paint within the half-width of a tagged crossing."""
     dashed = transverse_lines(country, crossing)
-    sides = [(-width, -REFUGE), (REFUGE, width)] if island else [(-width, width)]
+    left, right = split or (-REFUGE, REFUGE)
+    sides = [(-width, left), (right, width)] if island else [(-width, width)]
     for first, last in sides:
         if last - first < 0.65:
             continue

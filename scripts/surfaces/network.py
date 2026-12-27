@@ -79,6 +79,7 @@ class Edge:
     corridor: Corridor | None = None
     bridge_span: geo.LineString | None = None
     platforms: tuple[Point, ...] = ()
+    trolley: Sides = (False, False)  # explicitly wired, against / along the edge
 
 
 def surface_road(tags):
@@ -156,6 +157,12 @@ def properties(tags, country=""):
     oneway = reverse or direction in {"yes", "true", "1"}
     sides = ("right", "left") if reverse else ("left", "right")
     along, against = ("backward", "forward") if reverse else ("forward", "backward")
+
+    def wired(direction):
+        value = tags.get(f"trolley_wire:{direction}")
+        if value is not None:
+            return value == "yes"
+        return tags.get("trolley_wire") in ("yes", direction)
 
     def side(key, name, default=""):
         return tags.get(f"{key}:{name}", tags.get(f"{key}:both", default))
@@ -330,6 +337,7 @@ def properties(tags, country=""):
         "sidewalk": sidewalk,
         "bus": tuple(bus),
         "shared_bus": shared_bus,
+        "trolley": (not oneway and wired(against), wired(along)),
         "cycle": cycle,
         "cycle_width": cycle_width,
         "cycle_solid": cycle_solid,

@@ -1,17 +1,19 @@
+import gzip
 import unittest
 from collections import defaultdict
+from types import SimpleNamespace
 
 import bridge_decks
 import numpy as np
 import shapely as geo
-from check_streets import support
+from check_streets import decode, support
 from city import cities
-from city_context import Context, area_kind
+from city_context import Context, area_kind, tree_exclusion
 from city_roads import Roads
 from city_terrain import Terrain
 from live import Live
 from network import Edge, properties
-from streets import graph
+from streets import cell, graph
 from traction import Track
 
 
@@ -80,6 +82,39 @@ class BridgeTests(unittest.TestCase):
         # A rounded road cap must not leave a kerb across a bridge entrance.
         walls = np.concatenate(layers["stone"])
         self.assertFalse(((abs(walls[:, 0] + 80) < 7) & (abs(walls[:, 2]) < 2)).any())
+
+    def test_trees_clear_the_upper_deck_in_cells_shadows_and_car_tiles(self):
+        roads = Roads(self.city, self.edges, self.terrain)
+        scene = Context(
+            [],
+            defaultdict(
+                list,
+                point=[
+                    ((20, 1), "tree", 1, "25"),  # Above the lower road.
+                    ((30, 14), "tree", 2, "7"),
+                    ((4.7, 1), "tree", 3, "9"),  # With a tree grate.
+                ],
+            ),
+        )
+        live = Live(self.city, roads, scene)
+        shadows = []
+        light = SimpleNamespace(prop=lambda *args: shadows.append(args))
+        mask = tree_exclusion(roads.decks)
+        self.assertTrue(mask.intersects(geo.Point(20, 1)))
+        self.assertIsNone(tree_exclusion({}))
+        data = cell(0, 0, roads, scene, light, {}, live, mask)
+        _, _, props = decode(gzip.decompress(data), (12800, 12800))
+        self.assertEqual(
+            [(x, z) for k, x, _, z, *_ in props if k == "tree"], [(3000, 1400)]
+        )
+        self.assertNotIn("grate", [p[0] for p in props])
+        self.assertEqual(
+            [(x, z) for k, x, _, z, *_ in shadows if k == "tree"], [(30, 14)]
+        )
+        self.assertEqual(
+            [(p.x, p.y) for p, (k, _) in zip(live.points, live.info) if k == "tree"],
+            [(30, 14)],
+        )
 
     def test_unclear_elevation_or_tram_stays_on_the_ground_fit(self):
         lines = np.array([geo.LineString(e.points) for e in self.edges])

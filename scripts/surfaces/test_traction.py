@@ -10,7 +10,7 @@ from city import City
 from city_context import Context
 from live import Live
 from road_survey import Survey
-from traction import Track, Traction
+from traction import Track, Traction, Wire
 
 
 class TractionTests(unittest.TestCase):
@@ -45,6 +45,39 @@ class TractionTests(unittest.TestCase):
         self.assertEqual((x.min(), x.max()), (-15, 8))
         self.assertLess(max(abs(z)), 0.02)
         np.testing.assert_allclose(y - x * 0.05, 7.5, atol=0.02)
+
+    def test_wires_interpolate_heights_and_own_boundary_once(self):
+        wire = Wire(geo.LineString([(0, -5), (0, 15)]), 5, 8, False)
+        self.assertIsNone(wire.clip(geo.box(-10, 0, 0, 10)))
+        middle = wire.clip(geo.box(0, 0, 10, 10))
+        self.assertEqual(list(middle.line.coords), [(0, 0), (0, 10)])
+        self.assertEqual((middle.start, middle.end), (5.75, 7.25))
+        self.assertFalse(middle.contact)
+
+    def test_live_wires_follow_visible_contact_and_keep_measured_support_heights(self):
+        city = City("test", "Test", "CH", 47.3769, 8.5417, radius=256)
+        roads = SimpleNamespace(lines=[], crossings=[], traction=self.trams)
+        live = Live(city, roads, Context([], defaultdict(list)))
+        self.trams.overhead(
+            (-15, -10, 15, 10),
+            lambda p: np.zeros(len(p)),
+            geo.box(-20, -6, 8, 6),
+            lambda *_: None,
+            live,
+        )
+        self.assertEqual(len(live.wires), 1)
+        self.assertEqual(live.wires[0].line.bounds, (-15, 0, 8, 0))
+        live.wires.append(Wire(geo.LineString([(1, 0), (1, 2)]), 6, 8, False))
+        live.prop("mast", 1, 2, 8.3, 0.2)
+        tags = defaultdict(list)
+        for _, _, data in live.packs():
+            tile = mvt.decode(zstandard.ZstdDecompressor().decompress(data))
+            for key in ("wire", "mast"):
+                for f in tile.get(key, {}).get("features", []):
+                    tags[key].append(f["properties"])
+        self.assertIn({"height": 550, "end": 550, "contact": True}, tags["wire"])
+        self.assertIn({"height": 600, "end": 800, "contact": False}, tags["wire"])
+        self.assertEqual(tags["mast"], [{"height": 830, "yaw": 200}])
 
     def test_recover_only_surveyed_beds_under_ground_tracks(self):
         self.assertEqual(self.trams.survey_beds(None), [])

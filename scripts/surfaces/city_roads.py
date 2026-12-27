@@ -10,6 +10,7 @@ import parking_marks
 import road_grades
 import shapely as geo
 from crossings import (
+    REFUGE,
     TABLE_END,
     approaches,
     choker,
@@ -28,6 +29,10 @@ from scipy import ndimage
 from shapely.affinity import affine_transform
 from traction import Traction
 
+# Protect the route through untagged junction islands. An explicitly mapped
+# refuge can instead match this corridor or the divider on a multilane road.
+AXIS_CLEARANCE = 1.24
+
 
 def frame(line, station):
     xy = geo.get_coordinates(
@@ -39,6 +44,19 @@ def frame(line, station):
     tangent = xy[2] - xy[0]
     tangent /= max(np.linalg.norm(tangent), 0.0001)
     return xy[1], tangent, tangent[::-1] * [-1, 1]
+
+
+def upstream_signal(edge, axis, direction, normal, sign):
+    """A mapped directional stop point beyond the usual search window."""
+    candidates = []
+    for point, facing in zip(edge.signals, edge.signal_directions, strict=True):
+        if facing != sign or abs((axis - point) @ normal) > 1.5:
+            continue
+        offset = sign * ((axis - point) @ direction)
+        if offset > 1:
+            candidates.append(offset)
+    nearest = min(candidates, default=0)
+    return nearest if 5.8 <= nearest <= 10.5 else None
 
 
 def stop_paint(edge, line):
@@ -303,6 +321,55 @@ def margin(spot, normal, half, asphalt):
     return half
 
 
+def crossing_island(survey, edge, point, direction, normal, half):
+    """Match surveyed tips on either side of a level pedestrian passage."""
+    candidates = []
+    if survey and survey.islets and survey.max_change is None:
+        left, right = carriageway(edge)
+        forward = edge.forward or edge.lanes // 2
+        divider = right - (right - left) * forward / edge.lanes
+        axis = geo.LineString([point - direction * 7, point + direction * 7])
+        zone = axis.buffer(half, cap_style="flat")
+        for cap in geo.get_parts(survey.islands(zone)):
+            if cap.area < 0.2:
+                continue
+            xy = geo.get_coordinates(cap) - point
+            along, across = xy @ direction, xy @ normal
+            side = 1 if along.mean() > 0 else -1
+            # Reject passing medians, wide junction islands and traffic
+            # separators beside parking or cycle lanes at the kerb.
+            if not 1.4 <= (along * side).min() <= 5.6:
+                continue
+            a, b = across.min(), across.max()
+            if not 0.65 <= b - a <= 3.5 or max(-a, b) > half - 2:
+                continue
+            center = (a + b) / 2
+            if min(abs(center), abs(center - divider)) > AXIS_CLEARANCE:
+                continue
+            circle = geo.maximum_inscribed_circle(cap, tolerance=0.04)
+            if circle.length > 0.22:
+                candidates.append((center, side, a, b, cap, np.array(circle.coords[0])))
+    if candidates:
+        # A single measured tip may border an open junction. Do not
+        # invent a second one on the far side of the crossing.
+        candidates.sort(key=lambda c: abs(c[0] - divider))
+        tips = {}
+        for center, side, a, b, cap, post in candidates:
+            if abs(center - candidates[0][0]) < 0.65:
+                tips.setdefault(side, (a, b, cap, post))
+        limits = min(t[0] for t in tips.values()), max(t[1] for t in tips.values())
+        return (
+            limits,
+            geo.union_all([t[2] for t in tips.values()]),
+            [(side, t[3]) for side, t in tips.items()],
+        )
+    return (
+        (-REFUGE, REFUGE),
+        refuge(point, direction, normal),
+        [(side, point + side * direction * 4.05) for side in (1, -1)],
+    )
+
+
 def lanes(edge):
     """Signed offsets from the centreline for forward and reverse travel."""
     left, right = carriageway(edge)
@@ -454,6 +521,7 @@ class Roads:
                 island = (
                     not edge.oneway and marker in edge.islands and half_span >= 3.45
                 )
+                split = None
                 if marker in edge.chokers:
                     cuts, half_span = choker(edge, point, direction, n)
                     self.asphalt[i] = self.asphalt[i].difference(cuts)
@@ -463,18 +531,27 @@ class Roads:
                     )
                     self.paint["gap"].extend(wipe)
                     self.paint.setdefault(cross, []).extend(lines_in)
-                    for sign in [-1, 1]:
-                        at = point - direction * 4.05 * sign
+                    split, tips, posts = crossing_island(
+                        survey, edge, point, direction, n, half_span
+                    )
+                    for side, at in posts:
                         self.island_signs.append(
-                            (at, np.arctan2(-direction[0] * sign, -direction[1] * sign))
+                            (at, np.arctan2(direction[0] * side, direction[1] * side))
                         )
-                    self.paint["refuge"].append(refuge(point, direction, n))
+                    self.paint["refuge"].append(tips)
+                    center = point + n * (sum(split) / 2)
                     self.paint["gap"].append(
-                        stroke([point - direction * 5, point + direction * 5], 1.55)
+                        stroke(
+                            [center - direction * 5, center + direction * 5],
+                            split[1] - split[0] + 0.1,
+                        )
                     )
                 self.paint["white"].extend(approaches(country, edge, line, station))
                 if any(edge.parking) and half_span - sum(edge.parking) > 1.8:
-                    point = point + n * (int(edge.parking[0]) - int(edge.parking[1]))
+                    shift = int(edge.parking[0]) - int(edge.parking[1])
+                    point = point + n * shift
+                    if split:
+                        split = split[0] - shift, split[1] - shift
                     half_span -= sum(edge.parking)
                 local = None
                 if (
@@ -578,6 +655,7 @@ class Roads:
                         n,
                         island,
                         raised=marker in raised,
+                        split=split,
                     )
                 if (
                     (
@@ -646,13 +724,20 @@ class Roads:
                             continue
                         setback = 3.55
                         if measured:
-                            fit = aerial.stop(axis, direction, n, a, b, sign, measured)
+                            signal = upstream_signal(edge, axis, direction, n, sign)
+                            fit = aerial.stop(
+                                axis, direction, n, a, b, sign, measured, signal
+                            )
                             if fit and abs(fit.midpoint) + 0.5 < (
                                 station if sign > 0 else line.length - station
                             ):
                                 self.paint["white"].append(
                                     fit.bar(axis, direction, n, a, b)
                                 )
+                                if signal is not None:
+                                    self.paint["gap"].append(
+                                        fit.clearance(axis, direction, n, a, b)
+                                    )
                                 if i in repeated:
                                     row = approach_arrows.measured(
                                         aerial,
@@ -974,7 +1059,9 @@ class Roads:
                 islands = self.survey.islands(tile)
                 if not islands.is_empty:
                     routed = self.lines[ids[ids < len(self.lines)]]
-                    keep = geo.union_all(geo.buffer(routed, 1.24, quad_segs=3))
+                    keep = geo.union_all(
+                        geo.buffer(routed, AXIS_CLEARANCE, quad_segs=3)
+                    )
                     measured = islands.intersection(asphalt).difference(keep)
                     safety = geo.union_all([safety, measured], grid_size=0.001)
             safety = areas(safety)

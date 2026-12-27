@@ -1,13 +1,17 @@
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import rasterio
+import shapely as geo
 from city import cities
+from city_roads import upstream_signal
 from ortho_paint import (
     DISTANCE,
     STEP,
+    Aerial,
     Pattern,
     continuous,
     italian_crossing,
@@ -126,6 +130,36 @@ class AerialTests(unittest.TestCase):
         for bright in (y > -4, (abs(y + 4) < 0.35) & (x % 1 < 0.46)):
             rgb = np.where(bright[:, :, None], [188, 188, 191], [41, 45, 55])
             self.assertIsNone(stop_line(rgb, -3.5, 3.5, 1, cross))
+
+    def test_setback_requires_a_matching_signal_and_continuous_paint(self):
+        cross = Pattern(0, -2.5, 6, 1, 0, -0.2, 3.9)
+        axis, along, normal = np.array([20, 0]), np.array([1, 0]), np.array([0, 1])
+        for sign in (-1, 1):
+            edge = SimpleNamespace(
+                signals=[(20, 0), (20 - sign * 8.1, -0.2), (20 + sign * 7, 3)],
+                signal_directions=[0, sign, -sign],
+            )
+            target = upstream_signal(edge, axis, along, normal, sign)
+            self.assertAlmostEqual(target, 8.1)
+            self.assertIsNone(upstream_signal(edge, axis, along, normal, -sign))
+
+            def patch(at, _d, _n, _half):
+                x = np.arange(-41, 42) * STEP
+                y = DISTANCE[:, None] + at[0] - axis[0]
+                bar = (abs(y + sign * 8.2 - x * 0.055) < 0.25) & (abs(x) < 2.96)
+                return np.where(bar[:, :, None], [191, 187, 181], [82, 81, 88])
+
+            image = SimpleNamespace(patch=patch, stops=0)
+            args = (axis, along, normal, -3, 3, sign, cross)
+            self.assertIsNone(Aerial.stop(image, *args))
+            self.assertIsNone(Aerial.stop(image, *args, 6.5))
+            stop = Aerial.stop(image, *args, target)
+            self.assertAlmostEqual(stop.midpoint, -sign * 8.2, delta=0.03)
+            self.assertEqual(image.stops, 1)
+            gap = stop.clearance(axis, along, normal, -3, 3)
+            self.assertTrue(gap.disjoint(stop.bar(axis, along, normal, -3, 3)))
+            self.assertTrue(gap.contains(geo.Point(20 - sign * 6, 0)))
+            self.assertFalse(gap.contains(geo.Point(20 - sign * 9, 0)))
 
     def test_yellow_stripes_follow_alignment_across_a_shadow(self):
         fit = match(

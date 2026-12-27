@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import shapely as geo
-from city_roads import areas
+from city_roads import areas, crossing_island
 from crossings import (
     approaches,
     choker,
@@ -15,6 +15,7 @@ from crossings import (
     turn_arrows,
 )
 from network import properties
+from road_survey import Survey
 
 
 def street(**tags):
@@ -42,6 +43,60 @@ class CrossingTests(unittest.TestCase):
         self.assertTrue(tip.is_valid)
         self.assertTrue(tip.disjoint(geo.box(28, -5, 32, 5)))
         self.assertTrue(all(p.disjoint(geo.box(28, -0.725, 32, 0.725)) for p in paint))
+
+    def test_single_surveyed_tip_moves_sign_and_split_on_a_three_plus_two_road(self):
+        from unittest.mock import patch
+
+        from city import cities
+        from city_roads import Roads
+        from live import Live
+
+        edge = street(width="15", lanes="5", **{"lanes:forward": "3"})
+        edge.a, edge.b, edge.bay = 1, 2, None
+        edge.crossings = edge.islands = [(30, 0)]
+        edge.crossing_types = ["zebra"]
+        edge.signal_directions = edge.chokers = []
+        # The mapped tip is wholly inside the road, but partly in the
+        # centreline exclusion used for unrelated traffic islands.
+        cap = geo.box(32.7, -2.6, 35, -0.6)
+        survey = Survey([], [], [], islands=[cap])
+        flat = SimpleNamespace(level=lambda p: np.zeros(len(p)))
+        with patch.object(Roads, "_grades"):
+            roads = Roads(cities["zurich"], [edge], flat, survey=survey)
+        self.assertEqual(len(roads.island_signs), 1)
+        self.assertTrue(cap.contains(geo.Point(roads.island_signs[0][0])))
+        live = Live(cities["zurich"], roads, None)
+        roads.emit((10, -10, 50, 10), lambda *_: None, lambda *_: None, live=live)
+        self.assertTrue(geo.union_all(live.shapes["island"]).equals(cap))
+        bars = geo.union_all(live.shapes["yellow"])
+        self.assertTrue(bars.disjoint(geo.box(27, -2.6, 33, -0.6)))
+        self.assertTrue(bars.intersects(geo.box(29, -0.4, 31, 0.4)))
+
+    def test_refuge_tips_on_both_approaches_follow_the_rotated_crossing(self):
+        edge = street(width="10")
+        caps = [geo.box(29.9, 4.7, 31.8, 5.8), geo.box(30.2, -6.1, 32.1, -5)]
+        survey = Survey([], [], [], islands=caps)
+        bounds, tips, posts = crossing_island(
+            survey, edge, self.point, self.right, -self.east, 5
+        )
+        np.testing.assert_allclose(bounds, [-2.1, 0.1])
+        self.assertTrue(tips.equals(geo.union_all(caps)))
+        self.assertEqual({side for side, _ in posts}, {-1, 1})
+        for side, at in posts:
+            self.assertTrue(tips.contains(geo.Point(at)))
+            self.assertGreater(at[1] * side, 4.5)
+
+    def test_adjacent_islands_and_stale_surveys_leave_fallback_refuge_intact(self):
+        frame = self.point, self.east, self.right
+        for shape, limit in [
+            (geo.box(33, 3.5, 36, 4.5), None),
+            (geo.box(24, -0.4, 36, 1.4), None),
+            (geo.box(33, -1.3, 36, 1.3), 0.15),
+        ]:
+            survey = Survey([], [], [], islands=[shape], max_change=limit)
+            _, tips, posts = crossing_island(survey, street(), *frame, 5)
+            self.assertTrue(tips.equals(refuge(*frame)))
+            self.assertEqual(len(posts), 2)
 
     def test_wide_street_choker_protects_the_zebra(self):
         frame = self.point, self.east, self.right
