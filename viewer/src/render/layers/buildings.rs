@@ -506,11 +506,12 @@ impl SceneLayer for RealBuildings {
         r.scenery.settle(&f.log.route, &pose, f.time, estimate);
         // Only an undivided street owns the kerbs and parking on both sides.
         r.scenery.street = street.filter(|s| s.twoway && self.urban(geo, f));
-        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt, sink: r.display_mode == DisplayMode::Map }, self.tiles.iter().filter_map(|t| match &t.data {
+        self.overpasses.update(&Look { geo: &geo, log: f.log, poses: f.poses, pose: &pose, live: f.live_edge, dt, sink: r.display_mode == DisplayMode::Map, astray: r.scenery.astray() }, self.tiles.iter().filter_map(|t| match &t.data {
             Data::Planned(plan) => Some(&**plan),
             _ => None,
         }), &r.scenery.details);
         self.overpasses.carried(&r.built.carrying);
+        if r.scenery.steer(self.overpasses.astray, dt.is_none()) { r.request_redraw(); }
         r.hillside.way = self.overpasses.way.clone();
         r.street_map.overhead = self.overpasses.overhead.clone();
         // Satellite draws its streets from the map as well, in the country too.

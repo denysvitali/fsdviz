@@ -55,7 +55,8 @@ fn hills_replay() {
         scenery.step_snap(time, time * 1000., raw.presence, observation, Clock::Replay);
         let Some(geo) = scenery.geo(&log.route, poses, Some(&pose), time).filter(|_| looking) else { continue };
         let plans: Vec<&Plan> = close(600.).map(|t| &t.1).collect();
-        over.update(&Look { geo: &geo, log: &log, poses, pose: &pose, live: true, dt: None, sink: true }, plans.iter().copied(), &Default::default());
+        over.update(&Look { geo: &geo, log: &log, poses, pose: &pose, live: true, dt: None, sink: true, astray: scenery.astray() }, plans.iter().copied(), &Default::default());
+        scenery.steer(over.astray, false);
         map.overhead = over.overhead.clone();
         let place = geo.enu_to_scene(over.anchor);
         let route = |_: f32| over.way.line.iter().map(|p| place.transform_point3(p.extend(0.)).xz().into()).collect();

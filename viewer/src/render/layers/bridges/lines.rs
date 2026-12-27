@@ -75,9 +75,10 @@ pub fn clip(line: &[Vec2], [lo, hi]: [Vec2; 2]) -> Vec<(Vec<Vec2>, [bool; 2])> {
 }
 
 /// Every line once: tiles repeat what lies in their buffer, so each keeps
-/// only its own square. Bridges, roads on the ground and railways there.
-pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>) {
-    let (mut lines, mut streets, mut rails) = (vec![], vec![], vec![]);
+/// only its own square. Bridges, roads on the ground, railways there, and
+/// roads that have a level of their own but neither bridge nor tunnel.
+pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>, Vec<Street>) {
+    let (mut lines, mut streets, mut rails, mut banks) = (vec![], vec![], vec![], vec![]);
     let window = [Vec2::splat(-REACH), Vec2::splat(REACH)];
     for s in sources {
         let area = [s.bounds[0].max(window[0] - s.offset), s.bounds[1].min(window[1] - s.offset)];
@@ -89,14 +90,16 @@ pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>) {
                 lines.push(Line { points: moved(points), half: w.half, layer: w.layer, kind: w.kind, cut, flow: Flow::of(w.oneway) });
             }
         }
-        for r in s.roads.iter().filter(|r| !r.structure) {
+        let bridge = |line: &[[f32; 2]]| s.ways.iter().any(|w| w.line.len() == line.len() && w.line.iter().zip(line).all(|(a, &b)| a.distance(b.into()) < 0.1));
+        for r in s.roads.iter().filter(|r| !r.structure || !r.tunnel && !bridge(&r.line)) {
             // Most of a tile is out of reach.
             let (lo, hi) = r.line.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| (lo.min(p.into()), hi.max(p.into())));
             if outside(lo, hi) { continue; }
             let line: Vec<Vec2> = r.line.iter().map(|&p| p.into()).collect();
             for (points, _) in clip(&line, area) {
                 let points = moved(points);
-                streets.push(Street { bounds: bounds(&points), points, half: half_width(r), flow: Flow::of(r.oneway) });
+                let to = if r.structure { &mut banks } else { &mut streets };
+                to.push(Street { bounds: bounds(&points), points, half: half_width(r), flow: Flow::of(r.oneway) });
             }
         }
         // Trams run in the street.
@@ -110,7 +113,7 @@ pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>) {
             }));
         }
     }
-    (lines, streets, rails)
+    (lines, streets, rails, banks)
 }
 
 /// The end of a line and its direction outwards.

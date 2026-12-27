@@ -121,6 +121,11 @@ impl GeoFrame {
         GeoFrame { fix: Fix2 { sin, cos, right, forward }, ..self }
     }
 
+    /// The map moved by so many metres east and north.
+    pub fn moved(self, e: f64, n: f64) -> GeoFrame {
+        GeoFrame { tx: self.tx + self.cos * e - self.sin * n, ty: self.ty + self.sin * e + self.cos * n, ..self }
+    }
+
     /// Rotation of the registered map relative to the pose plane, before
     /// turning into the car's local frame.
     pub fn map_rotation(&self) -> f64 {

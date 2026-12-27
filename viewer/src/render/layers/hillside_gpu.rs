@@ -24,8 +24,9 @@ use std::rc::Rc;
 const SEEN: f32 = 0.05;
 /// Milliseconds between two shapes of the same land.
 const PATIENCE: f64 = 1000.;
-/// Live, the way ahead is a guess. The land is found again once it leads this
-/// far from the last one, within a reach of the car. Metres.
+/// Live, the way ahead is a guess, and a course changes where positions stray.
+/// The land is found again once it leads this far from the last one, within a
+/// reach of the car. Metres.
 const STRAYED: f32 = 6.;
 const SOON: f32 = 120.;
 /// While another field shows, the next takes a step after driving this far, or
@@ -66,7 +67,7 @@ pub struct Ground {
     /// The street map, the tiles, the route and the spots driven that these
     /// show.
     of: (u64, usize, u64, usize),
-    /// Live, the way it was found for, about its anchor, and the last one looked at.
+    /// The way it was found for, about its anchor, and the last course looked at.
     way: Vec<Vec2>,
     looked: Option<Rc<Course>>,
     /// What the shape shown knew: the roadside, the spots and a recording's
@@ -173,9 +174,10 @@ impl Ground {
     }
 
     /// The way we drive about the anchor. Live, on along the road we are on.
+    /// A recording has a course only where its positions stray from the road.
     fn route(r: &Renderer, f: &Frame, anchor: (f64, f64)) -> Vec<Vec2> {
         let to = |(e, n): (f64, f64)| Vec2::new(e as f32, n as f32);
-        let way: Vec<Vec2> = if f.live_edge {
+        let way: Vec<Vec2> = if f.live_edge || !r.hillside.way.line.is_empty() {
             let by = to(local_position(anchor, r.hillside.way.anchor));
             r.hillside.way.line.iter().map(|&p| p + by).collect()
         } else {
@@ -246,7 +248,7 @@ impl Ground {
         // What was just found shows first, or a way that keeps changing would
         // never let any.
         let shown = self.shaped.is_some() || self.relief.is_none();
-        if f.live_edge && !another && waited && shown && self.half.is_none() && !self.looked.as_ref().is_some_and(|w| Rc::ptr_eq(w, &r.hillside.way)) {
+        if !another && waited && shown && self.half.is_none() && !self.looked.as_ref().is_some_and(|w| Rc::ptr_eq(w, &r.hillside.way)) {
             self.looked = Some(r.hillside.way.clone());
             another = self.strayed(&Self::route(r, f, anchor), inverse.transform_point3(Vec3::ZERO).xy());
         }
@@ -266,7 +268,7 @@ impl Ground {
             let heights: Vec<&Heights> = self.tiles.iter().filter_map(|t| t.1.as_ref()).collect();
             self.half = (!heights.is_empty()).then(|| Half::Heights(grid(&heights, anchor, WIDE, f64::from(STEP))));
             (self.of, self.shaped, r.hillside.coming) = (of, None, None);
-            self.way = if f.live_edge { Self::route(r, f, anchor) } else { vec![] };
+            self.way = Self::route(r, f, anchor);
             if self.half.is_none() { self.flatten(r, anchor); } else { return r.request_redraw(); }
         }
         let surveying = self.half.is_some();
@@ -278,7 +280,7 @@ impl Ground {
             self.half = Some(match half {
                 Half::Heights(heights) => {
                     let car = [inverse.transform_point3(Vec3::ZERO).xy(), inverse.transform_vector3(Vec3::NEG_Z).xy()];
-                    Half::Places(Land::new(heights, ways(&r.street_map, anchor), if f.live_edge { self.way.clone() } else { Self::route(r, f, anchor) }, car))
+                    Half::Places(Land::new(heights, ways(&r.street_map, anchor), self.way.clone(), car))
                 }
                 Half::Places(land) => match land.surveyed() {
                     Some(land) => Half::Surveyed(land),

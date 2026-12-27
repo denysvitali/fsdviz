@@ -1,8 +1,8 @@
-//! Overture has no roundabout flag, and leaves the ring two-way where OSM
-//! implies the direction. Rings are drawn with their traffic, so follow the
+//! Neither map has a roundabout flag, and both leave the ring two-way where
+//! OSM implies the direction. Rings are drawn with their traffic, so follow the
 //! lines keeping to one side: a round island leads back to the start.
 use crate::scenery::details::{Class, Road};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MIN_LENGTH: f32 = 20.;
 const MAX_LENGTH: f32 = 380.;
@@ -18,7 +18,8 @@ const AWAY: f32 = 0.6;
 /// Give up on a road that stays straight: metres, then radians per metre.
 const STRAIGHT: (f32, f32) = (60., 0.006);
 
-type Edge = (usize, usize);
+/// A road and one of its pieces.
+pub type Edge = (usize, usize);
 type Node = (i32, i32);
 
 struct Graph<'a> {
@@ -77,8 +78,14 @@ impl Graph<'_> {
 
 /// Marks circulating roads, cutting lines that also carry an entry or exit.
 pub fn mark(roads: Vec<Road>, width: f32) -> Vec<Road> {
+    let found = loops(&roads, width);
+    cut(roads, found.into_iter().flatten())
+}
+
+/// The way around each island.
+pub fn loops(roads: &[Road], width: f32) -> Vec<Vec<Edge>> {
     let candidate = |r: &Road| r.class > Class::Service;
-    let mut graph = Graph { roads: &roads, out: HashMap::new(), arrivals: HashMap::new() };
+    let mut graph = Graph { roads, out: HashMap::new(), arrivals: HashMap::new() };
     for (i, r) in roads.iter().enumerate().filter(|(_, r)| candidate(r)) {
         for (j, w) in r.line.windows(2).enumerate() {
             if node(w[0]) == node(w[1]) { continue; }
@@ -86,18 +93,26 @@ pub fn mark(roads: Vec<Road>, width: f32) -> Vec<Road> {
             *graph.arrivals.entry(node(w[1])).or_default() += 1;
         }
     }
-    let mut marks: HashMap<usize, Vec<bool>> = HashMap::new();
+    let (mut found, mut used) = (vec![], HashSet::new());
     for (i, r) in roads.iter().enumerate().filter(|(_, r)| candidate(r)) {
-        for j in 0..r.line.len() - 1 {
-            let from = node(r.line[j]);
+        for (j, w) in r.line.windows(2).enumerate() {
+            let from = node(w[0]);
             // Every loop has a line start or a junction.
             if j > 0 && !graph.junction(from) { continue; }
-            if node(r.line[j + 1]) == from || marks.get(&i).is_some_and(|m| m[j]) { continue; }
+            if node(w[1]) == from || used.contains(&(i, j)) { continue; }
             let Some(path) = [-1., 1.].into_iter().find_map(|side| graph.trace((i, j), side, width)) else { continue };
-            for (road, edge) in path {
-                marks.entry(road).or_insert_with(|| vec![false; roads[road].line.len() - 1])[edge] = true;
-            }
+            used.extend(path.iter().copied());
+            found.push(path);
         }
+    }
+    found
+}
+
+/// Cuts the pieces of rings out of their roads and marks them.
+pub fn cut(roads: Vec<Road>, rings: impl Iterator<Item = Edge>) -> Vec<Road> {
+    let mut marks: HashMap<usize, Vec<bool>> = HashMap::new();
+    for (road, edge) in rings {
+        marks.entry(road).or_insert_with(|| vec![false; roads[road].line.len() - 1])[edge] = true;
     }
     let mut out = Vec::with_capacity(roads.len());
     for (i, road) in roads.into_iter().enumerate() {
@@ -107,7 +122,7 @@ pub fn mark(roads: Vec<Road>, width: f32) -> Vec<Road> {
         };
         let mut start = 0;
         for run in marks.chunk_by(|a, b| a == b) {
-            out.push(Road { line: road.line[start..=start + run.len()].to_vec(), roundabout: run[0], oneway: road.oneway || run[0], ..road });
+            out.push(Road { line: road.line[start..=start + run.len()].to_vec(), roundabout: road.roundabout || run[0], oneway: road.oneway || run[0], ..road });
             start += run.len();
         }
     }

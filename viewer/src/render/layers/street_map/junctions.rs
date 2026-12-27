@@ -105,10 +105,7 @@ pub(super) fn find(ways: &[Way], nodes: &Nodes, rings: &[Ring]) -> Vec<Junction>
             [0, w.line.len() - 1].into_iter().zip(w.rings).filter(move |(_, r)| *r == Some(k))
                 .filter_map(|(i, _)| Some(Arm { at: w.line[i], dir: exits(&w.line, i).next()?, half: w.half, class: w.class }))
         }).collect();
-        // The loop at the end of a road is none.
-        if distinct(arms.iter().copied()).len() >= 2 {
-            found.push(Junction { at: ring.centre, ring: ring.radius + ring.half, arms, structure: false });
-        }
+        found.push(Junction { at: ring.centre, ring: ring.radius + ring.half, arms, structure: false });
     }
     found
 }
@@ -170,11 +167,14 @@ impl Near {
                 // The next tile has those at the border too, with the arms on
                 // its side.
                 match all.iter_mut().find(|o| o.at.distance(j.at + by) < 2. && (o.ring > 0.) == (j.ring > 0.) && o.structure == j.structure) {
+                    Some(o) if o.ring > 0. => o.arms.extend(arms),
                     Some(o) => o.arms = distinct(o.arms.iter().copied().chain(arms)),
                     None => all.push(Junction { at: j.at + by, arms: arms.collect(), ..*j }),
                 }
             }
         }
+        // The loop at the end of a road is none.
+        all.retain(|j| j.ring == 0. || distinct(j.arms.iter().copied()).len() >= 2);
         // Roundabouts first, then the same order from any anchor.
         all.sort_by(|a, b| b.ring.total_cmp(&a.ring).then((a.at.x + a.at.y).total_cmp(&(b.at.x + b.at.y))));
         let mut groups: Vec<Vec<Junction>> = vec![];
@@ -236,9 +236,9 @@ impl Near {
             }).filter_map(|(s, i, along)| {
                 let [a, b] = if along { [s.line[0], s.line[1]] } else { [s.line[i + 1], s.line[i]] };
                 let cos = (b - a).normalize_or_zero().dot(dir);
-                // A bend that a border cuts can lack a few metres.
+                // Each tile rounds its end at a border.
                 let gap = a.distance(here);
-                (gap < 3.5 && cos > 0.25).then_some((cos - 0.2 * gap, (s, i, along)))
+                (gap < 1. && cos > 0.25).then_some((cos - 0.2 * gap, (s, i, along)))
             }).max_by(|a, b| a.0.total_cmp(&b.0));
             // A tile can go on a little past its border, so that the same road
             // in the next one begins before this one ends.

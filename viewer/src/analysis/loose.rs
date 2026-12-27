@@ -27,9 +27,16 @@ const NEAR: f32 = 14.;
 const LOW: f32 = 0.15;
 /// Returns in the same or a neighbouring cell are one group, metres.
 const CELL: f64 = 0.4;
-/// Packets and returns it takes. What moves is gone by the third.
-const PACKETS: usize = 3;
+/// Returns it takes.
 const RETURNS: usize = 8;
+/// The dense edge raster comes six times as often as packets, so it tells
+/// sooner what stays. This share of the rasters has to show a thing: nearly
+/// all of them if only one packet has it so far.
+const SEEN: f32 = 0.25;
+const SURE: f32 = 0.95;
+/// From this value on, and this many cells around, a raster shows something.
+const LIT: u8 = 32;
+const SPREAD: usize = 2;
 /// So much of a group has to stand on the road: the rest is the roadside's.
 const ON_ROAD: f64 = 0.7;
 /// Longer ones are fences, metres.
@@ -77,6 +84,8 @@ struct Return {
     height: f32,
     road: bool,
     near: bool,
+    /// The share of the rasters since the packet before that show it.
+    seen: f32,
     /// The number of its packet.
     packet: usize,
 }
@@ -113,6 +122,11 @@ fn users(log: &Log, time: f64) -> Vec<User> {
     tracks.iter().map(User::of).filter(|u| u.0.length() < 2. * f64::from(REACH)).map(|u| u.moved(&pose)).collect()
 }
 
+/// Where road users were in the [`GONE`] seconds up to `time`.
+fn passed(log: &Log, time: f64) -> Vec<User> {
+    (0..5).flat_map(|k| users(log, time - f64::from(k) * GONE / 4.)).collect()
+}
+
 /// The recording car in its own frame.
 fn own() -> User {
     let [half, rear, front] = BODY.map(f64::from);
@@ -145,7 +159,7 @@ impl Loose {
         let from = self.until.unwrap_or(time);
         let since = || through(&log.poses, time).iter().rev().take_while(|p| p.time > from);
         if since().any(|p| p.gap) { return vec![]; }
-        let users: Vec<_> = if self.things.is_empty() { vec![] } else { (0..5).flat_map(|k| users(log, time - f64::from(k) * GONE / 4.)).collect() };
+        let users: Vec<_> = if self.things.is_empty() { vec![] } else { passed(log, time) };
         let own = |p: &PoseSample| own().moved(p);
         self.things.iter()
             .filter(|t| !own(now).covers(t) && !since().any(|p| own(&PoseSample::of(p)).covers(t)) && !users.iter().any(|u| u.covers(t)))
@@ -197,7 +211,7 @@ impl Loose {
     /// The loose returns of a packet. `None` while the raster is loading.
     fn read(&mut self, log: &Log, i: usize) -> Option<Packet> {
         let time = log.edges.time(i);
-        let mut packet = Packet { time, returns: vec![], users: users(log, time) };
+        let mut packet = Packet { time, returns: vec![], users: passed(log, time) };
         let poses = through(&log.poses, time + SCAN_CLOSE);
         let Some(pose) = pose_at(poses, time).filter(|p| p.heading.is_finite()) else { return Some(packet) };
         let near: Vec<_> = log.edges.items(i).iter()
@@ -214,14 +228,29 @@ impl Loose {
         let Some(taken) = pose_at(poses, log.raster.time(scan) - LAG).filter(|p| p.heading.is_finite()) else { return Some(packet) };
         packet.returns.extend(near.iter().map(|p| {
             let at = plane(&pose, DVec2::new(p.x.into(), p.y.into()));
-            Return { at, height: p.z, road: self.road(local(&taken, at)), near: p.x.hypot(p.y) < NEAR, packet: i }
+            let road = pixel(local(&taken, at)).is_some_and(|[u, v]| self.pixels[v * WIDTH + u] < 120);
+            Return { at, height: p.z, road, near: p.x.hypot(p.y) < NEAR, seen: 0., packet: i }
         }));
+        let mut looks = 0.;
+        for j in (0..=scan).rev().take_while(|&j| log.raster.time(j) > time - GONE) {
+            match unpack_channel(log, j, ScanChannel::Pixels, &mut self.pixels) {
+                Ok(true) => {}
+                Err(RasterError::Pending) => return None,
+                Ok(false) | Err(RasterError::Malformed) => continue,
+            }
+            let Some(taken) = pose_at(poses, log.raster.time(j) - LAG).filter(|p| p.heading.is_finite()) else { continue };
+            looks += 1.;
+            for r in &mut packet.returns { r.seen += f32::from(self.lit(local(&taken, r.at))); }
+        }
+        for r in &mut packet.returns { r.seen /= f32::max(looks, 1.); }
         Some(packet)
     }
 
-    fn road(&self, p: DVec2) -> bool {
-        let (u, v) = (COL - SCALE * p.y, ROW - SCALE * p.x);
-        (0. ..WIDTH as f64).contains(&u) && (0. ..HEIGHT as f64).contains(&v) && self.pixels[v as usize * WIDTH + u as usize] < 120
+    /// Whether the dense edge raster shows something at `p`.
+    fn lit(&self, p: DVec2) -> bool {
+        let Some([u, v]) = pixel(p) else { return false };
+        let columns = u.saturating_sub(SPREAD)..(u + SPREAD + 1).min(WIDTH);
+        (v.saturating_sub(SPREAD)..(v + SPREAD + 1).min(HEIGHT)).any(|v| self.pixels[v * WIDTH..][columns.clone()].iter().any(|&x| x >= LIT))
     }
 
     /// Groups the returns so far into things.
@@ -270,17 +299,23 @@ fn local(pose: &PoseSample, p: DVec2) -> DVec2 {
     DVec2::from_angle(-pose.heading).rotate(p - DVec2::new(pose.east, pose.north))
 }
 
+/// The column and row of a raster that has `p` metres from the car.
+fn pixel(p: DVec2) -> Option<[usize; 2]> {
+    let (u, v) = (COL - SCALE * p.y, ROW - SCALE * p.x);
+    ((0. ..WIDTH as f64).contains(&u) && (0. ..HEIGHT as f64).contains(&v)).then_some([u as usize, v as usize])
+}
+
 fn cell(p: DVec2) -> [i32; 2] {
     (p / CELL).floor().to_array().map(|v| v as i32)
 }
 
 /// Whether returns are off something that stays, on the road.
 fn stands(found: &[Return]) -> bool {
-    let mut packets: Vec<_> = found.iter().map(|r| r.packet).collect();
-    packets.sort_unstable();
-    packets.dedup();
+    let n = found.len();
     let road = found.iter().filter(|r| r.road).count();
-    found.len() >= RETURNS && packets.len() >= PACKETS && road as f64 >= ON_ROAD * found.len() as f64
+    let seen: f32 = found.iter().map(|r| r.seen).sum();
+    let least = if found.iter().any(|r| r.packet != found[0].packet) { SEEN } else { SURE };
+    n >= RETURNS && road as f64 >= ON_ROAD * n as f64 && seen >= least * n as f32
 }
 
 /// The boxes that a group of returns fills, halved at most `times` times.

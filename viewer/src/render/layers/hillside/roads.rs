@@ -10,7 +10,7 @@ mod profile;
 
 use super::{bilinear, border, centre, felt, MOST, SIZE, SLOPE, STEP};
 use crate::analysis::geometry::length;
-use crate::render::layers::bridges::tunnel::{self, Beside, BACK, STRAYS};
+use crate::render::layers::bridges::tunnel::{self, Beside, STRAYS};
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::street_map::network::Way;
 use crate::scenery::details::Class;
@@ -235,9 +235,23 @@ fn places<'a>(ways: impl Iterator<Item = (Vec2, &'a Way)>) -> (Vec<Place>, Squar
     }
     let mut squares = Squares::new();
     for (i, p) in places.iter().enumerate() { squares.entry(square(p.at)).or_default().push(i as u32); }
+    let mut last = vec![false; places.len()];
+    for &end in &ends { last[end] = true; }
     for end in ends {
-        let at = places[end].at;
-        let others: Vec<usize> = within(&squares, at - TOUCH, at + TOUCH).filter(|&i| i != end && places[i].at.distance(at) < TOUCH).collect();
+        let all = &places;
+        let near = |i: usize| {
+            let at = all[i].at;
+            within(&squares, at - TOUCH, at + TOUCH).filter(move |&j| j != i && all[j].at.distance(at) < TOUCH)
+        };
+        // A street above a tunnel doesn't lead down into it, even where the
+        // map's tiles cut both. Only where the tunnel ends.
+        let ends_here = |i: usize| last[i] && !near(i).any(|j| last[j] && all[j].structure);
+        let meets = |i: usize| match [all[i].structure, all[end].structure] {
+            [true, false] => ends_here(i),
+            [false, true] => ends_here(end),
+            _ => true,
+        };
+        let others: Vec<usize> = near(end).filter(|&i| meets(i)).collect();
         for i in others {
             if !places[end].next.contains(&i) { places[end].next.push(i); places[i].next.push(end); }
         }
@@ -366,19 +380,10 @@ impl Land {
 
     /// Where we drive on a bridge or in a tunnel, how far that is level to
     /// either side. Nothing over a tunnel may come down into it, whatever
-    /// crosses there. While we are astray in one it is level as much wider,
-    /// also a while past its end: the way ahead leads back to its line, but
-    /// the position doesn't yet.
+    /// crosses there.
     pub fn carried(&self, mut each: impl FnMut(Vec2, f32)) {
-        let runs: Vec<_> = self.route.chunk_by(|a, b| a.distance(*b) < GAP).map(|run| (run, self.own(run))).collect();
-        let near = runs.iter().flat_map(|(run, own)| run.iter().zip(own)).filter(|(at, own)| own.1 && at.distance(self.car[0]) < BACK);
-        let astray = near.filter_map(|(at, own)| own.0.map(|k| &self.places[k]).map(|p| ((*at - p.at).perp_dot(p.along).abs(), p.half)))
-            .filter(|(off, half)| off > half).map(|a| a.0).fold(0., f32::max);
-        let mut out = f32::INFINITY;
-        for (run, own) in runs {
-            for (i, (own, inside)) in own.into_iter().enumerate() {
-                out = if inside { 0. } else if i > 0 { out + run[i].distance(run[i - 1]) } else { out };
-                if astray > 0. && out < BACK { each(run[i], own.map_or(0., |k| self.places[k].half) + INSIDE[1] + astray * ((BACK - out) / 30.).min(1.)); }
+        for run in self.route.chunk_by(|a, b| a.distance(*b) < GAP) {
+            for (i, (own, inside)) in self.own(run).into_iter().enumerate() {
                 self.carrying(run, i).map(|k| &self.places[k]).for_each(|p| each(p.at, p.half + INSIDE[usize::from(p.vault)]));
                 // Off its line on the map we are inside all the same.
                 if inside { each(run[i], own.map_or(0., |k| self.places[k].half) + INSIDE[1]); }
@@ -409,10 +414,12 @@ impl Land {
 
     /// A stretch we drive, and the road before and after it.
     fn stations(&self, run: &[Vec2]) -> Vec<Station> {
-        let mut all = self.onward(run[0], run[0] - run[1]);
+        let (own, last) = (self.own(run), run.len() - 1);
+        let mut all = self.onward(own[0].0, run[0], run[0] - run[1]);
         all.reverse();
-        all.extend(self.own(run).into_iter().enumerate().map(|(i, (own, inside))| Station { at: run[i], along: Self::heading(run, i), own, inside }));
-        all.extend(self.onward(run[run.len() - 1], run[run.len() - 1] - run[run.len() - 2]));
+        let end = self.onward(own[last].0, run[last], run[last] - run[last - 1]);
+        all.extend(own.into_iter().enumerate().map(|(i, (own, inside))| Station { at: run[i], along: Self::heading(run, i), own, inside }));
+        all.extend(end);
         all
     }
 
@@ -457,13 +464,12 @@ impl Land {
         }
     }
 
-    /// The road past an end of the route, straight on wherever it forks.
-    fn onward(&self, from: Vec2, dir: Vec2) -> Vec<Station> {
+    /// The road past an end of the route, straight on wherever it forks. It
+    /// goes on from the place `on` it: a nearer one can be a street above.
+    fn onward(&self, on: Option<usize>, from: Vec2, dir: Vec2) -> Vec<Station> {
         let mut dir = dir.normalize_or_zero();
         let mut out = vec![];
-        let start = self.places.iter().enumerate().filter(|(_, p)| p.at.distance(from) < 2. * EVERY && p.along.perp_dot(dir).abs() < ASKEW)
-            .min_by(|a, b| a.1.at.distance_squared(from).total_cmp(&b.1.at.distance_squared(from)));
-        let Some((mut here, _)) = start else { return out };
+        let Some(mut here) = on.filter(|&i| self.places[i].at.distance(from) < 2. * EVERY) else { return out };
         for _ in 0..(3. * REACH / EVERY) as usize {
             let at = self.places[here].at;
             let ahead = |i: &usize| (self.places[*i].at - at).normalize_or_zero().dot(dir);

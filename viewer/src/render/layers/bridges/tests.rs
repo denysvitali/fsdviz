@@ -277,13 +277,13 @@ fn a_slip_road_merges_without_a_notch_in_the_edge() {
 fn live_follows_the_mapped_road_ahead() {
     let bend = [[0., 30.], [0., 100.], [30., 160.], [90., 200.]];
     let works = plan(&[way(&[[0., -30.], [0., 30.]], 4.)], &[road(&[[0., -200.], [0., -30.]]), road(&bend), road(&[[-90., 0.], [90., 0.]])], &[]);
-    let ahead = works.ahead(Vec2::new(2., -100.), Vec2::Y, 260.);
+    let ahead = works.ahead(Vec2::new(2., -100.), Vec2::Y, 260., None);
     let route = along(&ahead, 0.);
     assert!((length(&ahead) - 260.).abs() < 1.);
     assert!(ahead.last().unwrap().x > 20.);
     // So the bridge ahead is ours before we get there.
     assert_eq!(stands(&works, &route, 0.)[0].0, 0.);
-    assert!(works.ahead(Vec2::new(300., 0.), Vec2::X, 260.).is_empty());
+    assert!(works.ahead(Vec2::new(300., 0.), Vec2::X, 260., None).is_empty());
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn pulling_out_of_a_driveway_does_not_survey_the_hill_opposite() {
     let works = plan(&[], &[road(&[[0., -200.], [0., 200.]])], &[]);
     let at = Vec2::new(-3., 0.);
     let facing = Vec2::new(0.96, 0.28);
-    assert!(works.ahead(at, facing, 100.).is_empty());
+    assert!(works.ahead(at, facing, 100., None).is_empty());
     let street = works.crossing(at, facing);
     assert_eq!(street[0], Vec2::ZERO);
     assert!(street.last().unwrap().y > 100.);
@@ -303,7 +303,7 @@ fn pulling_out_of_a_driveway_does_not_survey_the_hill_opposite() {
 fn live_knows_the_bridge_over_a_mapped_underpass() {
     let under = Road { structure: true, tunnel: true, ..road(&[[0., -15.], [0., 15.]]) };
     let works = plan(&[way(&[[-60., 0.], [60., 0.]], 4.)], &[road(&[[0., -200.], [0., -15.]]), under, road(&[[0., 15.], [0., 200.]])], &[]);
-    let route = along(&works.ahead(Vec2::new(1., -100.), Vec2::Y, 250.), 0.);
+    let route = along(&works.ahead(Vec2::new(1., -100.), Vec2::Y, 250., None), 0.);
     assert!(route.last().unwrap().at.y > 140.);
     assert_eq!(stands(&works, &route, 0.), [(1., 0.)]);
 }
@@ -315,31 +315,54 @@ fn live_knows_the_tunnel_ahead() {
     let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
     let works = Works::plan(&[source], &[], true);
     assert!(works.tubes.len() == 1 && works.ours.is_empty());
-    let ours = |y: f32| tunnel::ours(&works.tubes, &works.streets, &along(&works.ahead(Vec2::new(1., y), Vec2::Y, 100.), 0.));
+    let ours = |y: f32| tunnel::ours(&works.tubes, &works.streets, &along(&works.ahead(Vec2::new(1., y), Vec2::Y, 100., None), 0.));
     // Out of sight, well before the portal, and inside. Then it's behind us.
     assert_eq!([-150., -20., 60., 200.].map(|y| ours(y).len()), [0, 1, 1, 0]);
 }
 
 #[test]
-fn a_tunnel_goes_with_a_position_astray_in_it() {
+fn a_position_astray_in_a_tunnel_is_brought_back_to_the_road_until_it_is() {
     let tube = Road { structure: true, tunnel: true, ..road(&[[0., 0.], [0., 300.]]) };
-    let roads = [road(&[[0., -200.], [0., 0.]]), tube, road(&[[0., 300.], [0., 700.]])];
+    // A street above, where the position goes.
+    let roads = [road(&[[0., -200.], [0., 0.]]), tube, road(&[[0., 300.], [0., 700.]]), road(&[[16., 120.], [16., 200.]])];
     let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
-    let mut works = Works::plan(&[source], &[], true);
-    // Off by up to 16 m and still so past the end.
-    let x = |y: f32| 16. * (y / 150.).clamp(0., 1.);
-    let route = along(&(-20..=60).map(|k| Vec2::new(x(k as f32 * 10.), k as f32 * 10.)).collect::<Vec<_>>(), 0.);
-    let (mut was, mut seen) = (None, vec![]);
-    for (i, s) in route.iter().enumerate() {
-        works.astray = works.strayed(was, &route[..=i], s.at, s.heading);
-        was = works.astray.map(|a| a.1);
-        if (180. ..290.).contains(&s.at.y) {
-            assert!(works.tunnels().any(|t| t.depth(s.at - works.moved()) > 0.5), "{}", s.at);
+    let works = Works::plan(&[source], &[], true);
+    let drive = |x: &dyn Fn(f32) -> f32| along(&(-20..=68).map(|k| Vec2::new(x(k as f32 * 10.), k as f32 * 10.)).collect::<Vec<_>>(), 0.);
+    // Off by up to 16 m, and back from 100 m past the end on.
+    let route = drive(&|y| 16. * (y / 150.).clamp(0., 1.) * ((520. - y) / 120.).clamp(0., 1.));
+    let half = works.tubes[0].half;
+    for k in [route.len(), route.partition_point(|s| s.at.y < 420.)] {
+        for (s, by) in route.iter().zip(works.astray(&route[..k])) {
+            assert!((s.at - by).x.abs() < half && by.y.abs() < 3., "{} {by}", s.at);
+            if s.at.y < 0. || s.at.y > 530. { assert_eq!(by, Vec2::ZERO); }
         }
-        seen.push((s.at.y, was.is_some()));
     }
-    let moved = |from: f32, to: f32| seen.iter().filter(move |s| (from..to).contains(&s.0)).map(|s| s.1);
-    assert!(moved(150., 420.).all(|m| m) && !moved(-200., 0.).any(|m| m) && !moved(500., 580.).any(|m| m));
+    // On the road beside the tunnel, or in it as mapped, nothing is off.
+    for x in [60., 1.] { assert!(works.astray(&drive(&|_| x)).iter().all(|by| *by == Vec2::ZERO), "{x}"); }
+}
+
+/// The map gives the bank between a tunnel and a bridge a level, but no bridge.
+#[test]
+fn the_way_past_a_tunnel_leads_over_the_bank_onto_the_bridge() {
+    let tube = Road { structure: true, tunnel: true, ..road(&[[0., -150.], [0., 0.]]) };
+    let [bank, span] = [[[0., 0.], [0., 50.]], [[0., 50.], [0., 150.]]].map(|line| Road { structure: true, ..road(&line) });
+    let slip = road(&[[0., 0.], [20., 80.], [90., 150.]]);
+    let (ways, roads) = ([way(&[[0., 50.], [0., 150.]], 4.)], [road(&[[0., -300.], [0., -150.]]), tube, slip, bank, span, road(&[[-90., 100.], [90., 100.]])]);
+    let works = Works::plan(&[Source { offset: Vec2::ZERO, bounds: BOX, ways: &ways, roads: &roads, land: &Areas::default() }], &[], true);
+    let tube = works.decks.len() + works.streets.len() + works.under.len();
+    assert_eq!((works.decks.len(), works.under.len()), (1, 1));
+    let ahead = works.ahead(Vec2::new(1., -50.), Vec2::Y, 180., Some(tube));
+    assert!(ahead.last().unwrap().distance(Vec2::new(0., 130.)) < 1., "{ahead:?}");
+}
+
+#[test]
+fn live_stays_on_the_bridge_above_a_street() {
+    let works = plan(&[way(&[[0., -60.], [0., 60.]], 4.)], &[road(&[[0., -300.], [0., -60.]]), road(&[[0., 60.], [0., 300.]]), road(&[[3., -100.], [3., 20.], [60., 200.]])], &[]);
+    let route = along(&[Vec2::new(1., -250.), Vec2::new(1., -40.), Vec2::new(2.5, 0.)], 0.);
+    let at = Vec2::new(2.5, 0.);
+    let end = |on| works.ahead(at, Vec2::Y, 200., on).last().unwrap().x;
+    assert!(end(None) > 20.);
+    assert!(end(works.ridden(&route).last().copied()).abs() < 0.1);
 }
 
 #[test]

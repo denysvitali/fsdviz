@@ -74,6 +74,8 @@ pub fn course(route: &[Fix], time: f64) -> Vec<(f64, f64)> {
 
 /// Frames without new records after which a file counts as loaded.
 const SETTLED: u32 = 30;
+/// Metres a second that the map moves to where we are on it.
+const FOLLOWS: f32 = 8.;
 
 /// Credit lines, shown wherever the layer is on.
 pub const BUILDINGS_CREDIT: &str = "Buildings · © OpenStreetMap contributors · OpenFreeMap · OpenMapTiles · © Overture Maps Foundation";
@@ -100,6 +102,9 @@ pub struct Scenery {
     solutions: u64,
     last: Option<((f64, u64, u64), Option<GeoFrame>)>,
     leaving_stop: bool,
+    /// How far GPS is off by the road we must be on, metres east and north,
+    /// and how much of that is in [`Self::geo`].
+    astray: [glam::Vec2; 2],
     snap: snap::Snap,
     /// The building layer matches the street before the aerial pass.
     pub street: Option<street::Street>,
@@ -155,6 +160,7 @@ impl Scenery {
             solutions: 0,
             last: None,
             leaving_stop: false,
+            astray: Default::default(),
             snap: snap::Snap::default(),
             street: None,
             road: None,
@@ -259,6 +265,8 @@ impl Scenery {
                     _ => self.geo.at(route, poses, pose, time),
                 };
                 let frame = raw.map(|current| self.steady(poses, pose, time, current));
+                let passed = self.last.map_or(f64::INFINITY, |((then, ..), _)| time - then);
+                self.astray[1] = if (0. ..0.5).contains(&passed) { self.astray[1] + (self.astray[0] - self.astray[1]).clamp_length_max(FOLLOWS * passed as f32) } else { self.astray[0] };
                 self.leaving_stop = frame != raw;
                 self.last = Some((key, frame));
                 if let Some(p) = pose.filter(|p| p.heading.is_finite()) {
@@ -268,7 +276,8 @@ impl Scenery {
             }
         };
         let n = NUDGE.with(std::cell::Cell::get);
-        frame.map(|f| f.corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
+        let by = self.astray[1].as_dvec2();
+        frame.map(|f| f.moved(by.x, by.y).corrected(self.snap.right + n.right, self.snap.forward + n.forward, self.snap.yaw + n.yaw))
     }
 
     /// Use local odometry to bound GPS drift while stopped or creeping.
@@ -284,6 +293,18 @@ impl Scenery {
             if p.meters - q.meters >= crate::analysis::geo::MOVING * (p.time - q.time) { return current; }
         }
         current.leaving_stop(before, time - t)
+    }
+
+    /// Moves the map to where we are on it, gently or at once. True when that
+    /// shows.
+    pub fn steer(&mut self, by: glam::Vec2, at_once: bool) -> bool {
+        self.astray[0] = by;
+        at_once && std::mem::replace(&mut self.astray[1], by) != by
+    }
+
+    /// How far [`Self::geo`] is moved.
+    pub fn astray(&self) -> glam::Vec2 {
+        self.astray[1]
     }
 
     /// Where the map lies around any `pose` of the recording, once it was

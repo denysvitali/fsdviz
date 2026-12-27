@@ -1,8 +1,8 @@
 //! Which decks we drive on and which pass overhead, from the driven route
 //! and the roads on the map. A viaduct and the street below it can lie
 //! within a metre of each other, and the map several metres off both.
-use super::tunnel::{self, Beside, STRAYS};
-use super::{apart, bounds, foot, length, lines, nearest, Deck, Stand, Works, ALONGSIDE, LEVEL};
+use super::tunnel::{self, Beside, BACK, STRAYS};
+use super::{apart, bounds, foot, length, lines::{self, Street}, nearest, Deck, Flow, Stand, Works, ALONGSIDE, LEVEL};
 use glam::Vec2;
 
 /// Metres between samples of the route.
@@ -29,6 +29,8 @@ pub const LEADS: usize = (APPROACH / STEP) as usize;
 /// Route that matters around the car, metres. A loop can pass under the
 /// deck it leads to: whichever comes sooner counts.
 pub const WINDOW: f32 = 250.;
+/// Samples of the route so far that tell which road we are on.
+pub const EVIDENCE: usize = 50;
 
 /// A point of the route about the anchor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,14 +57,21 @@ pub fn along(path: &[Vec2], meters: f32) -> Vec<Sample> {
 }
 
 impl Works {
-    /// The deck each sample drives on: the likeliest way along the map as a
-    /// whole. A street below a viaduct may well be nearer, but we only
-    /// change between roads that meet.
+    /// The deck each sample drives on.
     pub fn owned(&self, route: &[Sample]) -> Vec<Option<usize>> {
+        self.ridden(route).into_iter().map(|w| Some(w).filter(|&w| w < self.decks.len())).collect()
+    }
+
+    /// The way each sample drives on, of [`Self::ahead`]'s, `usize::MAX` for
+    /// none: the likeliest along the map as a whole. A street below a viaduct
+    /// may well be nearer, but we only change between roads that meet.
+    pub fn ridden(&self, route: &[Sample]) -> Vec<usize> {
         let lines: Vec<Vec<Vec2>> = self.decks.iter().map(|d| d.line()).collect();
         let n = lines.len();
-        let line = |w: usize| if w < n { &lines[w][..] } else { &self.streets[w - n].points[..] };
-        let areas: Vec<_> = (0..n + self.streets.len()).map(|w| if w < n { bounds(line(w)) } else { self.streets[w - n].bounds }).collect();
+        let streets: Vec<&Street> = self.streets.iter().chain(&self.under).collect();
+        let m = n + streets.len();
+        let line = |w: usize| if w < n { &lines[w][..] } else if w < m { &streets[w - n].points[..] } else { &self.tubes[w - m].line[..] };
+        let areas: Vec<_> = (0..m + self.tubes.len()).map(|w| if w < n { bounds(line(w)) } else if w < m { streets[w - n].bounds } else { self.tubes[w - m].bounds }).collect();
         let mut known = std::collections::HashMap::new();
         let mut meet = |a: usize, b: usize| *known.entry((a.min(b), a.max(b))).or_insert_with(|| {
             let (a, b) = (a.min(b), a.max(b));
@@ -76,7 +85,7 @@ impl Works {
         for (i, s) in route.iter().enumerate() {
             let mut here = vec![(nowhere, ASTRAY / LASTING, 0)];
             for w in (0..areas.len()).filter(|&w| !apart([s.at, s.at], areas[w], LIMITS[0])) {
-                let flow = if w < n { self.decks[w].flow } else { self.streets[w - n].flow };
+                let flow = if w < n { self.decks[w].flow } else if w < m { streets[w - n].flow } else { Flow::Both };
                 let best = line(w).windows(2).filter_map(|e| {
                     let dir = (e[1] - e[0]).normalize_or_zero();
                     let askew = dir.perp_dot(s.heading).abs();
@@ -98,12 +107,12 @@ impl Works {
             }
             steps.push(here);
         }
-        let mut out = vec![None; route.len()];
+        let mut out = vec![nowhere; route.len()];
         let mut at: Option<usize> = None;
         for i in (0..route.len()).rev() {
             let here = &steps[i];
             let k = at.unwrap_or_else(|| (0..here.len()).min_by(|&a, &b| here[a].1.total_cmp(&here[b].1)).unwrap_or(0));
-            out[i] = Some(here[k].0).filter(|&w| w < n);
+            out[i] = here[k].0;
             let joined = i > 0 && (route[i].meters - route[i - 1].meters).abs() < 3. * STEP && route[i].at.distance(route[i - 1].at) < 3. * STEP;
             at = joined.then_some(here[k].2);
         }
@@ -149,13 +158,14 @@ impl Works {
         }).collect()
     }
 
-    /// Live can't know the route. Follow a road we are facing, if any.
-    pub fn ahead(&self, at: Vec2, heading: Vec2, metres: f32) -> Vec<Vec2> {
+    /// Live can't know the route. Follow the road we are on, or else the
+    /// nearest one we are facing, if any.
+    pub fn ahead(&self, at: Vec2, heading: Vec2, metres: f32, on: Option<usize>) -> Vec<Vec2> {
         let decks: Vec<Vec<Vec2>> = self.decks.iter().map(Deck::line).collect();
         let lines = decks.iter().map(|l| &l[..]).chain(self.streets.iter().chain(&self.under).map(|s| &s.points[..])).chain(self.tubes.iter().map(|t| &t.line[..]));
-        let mine = lines.clone().filter_map(|l| foot(at, l).map(|f| (f, l)))
-            .filter(|(f, _)| f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE)
-            .min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        let beside = |l| foot(at, l).filter(|f| f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE).map(|f| (f, l));
+        let mine = on.and_then(|w| lines.clone().nth(w)).and_then(beside)
+            .or_else(|| lines.clone().filter_map(beside).min_by(|a, b| a.0.0.total_cmp(&b.0.0)));
         let Some(((_, q, dir, done), line)) = mine else { return vec![] };
         let mut rest: Vec<Vec2> = line.to_vec();
         let mut from = done;
@@ -170,41 +180,56 @@ impl Works {
             if walked > from + 0.1 { path.push(w[1]); }
         }
         let left = metres - length(&path);
-        if left > 0. && path.len() > 1 {
+        if left > 0. {
             let n = path.len();
-            let dir = (path[n - 1] - path[n - 2]).normalize_or_zero();
+            // Right at its end, or a little past.
+            let dir = if n > 1 { (path[n - 1] - path[n - 2]).normalize_or_zero() } else { heading };
             if let Some((more, _)) = lines::follow(lines, path[n - 1], dir, left) { path.extend_from_slice(&more[1..]); }
         }
         path
     }
 
-    /// The tunnel the route so far leads into, the place in it beside us, and
-    /// how far that is from its end ahead.
-    pub fn enclosed(&self, route: &[Sample], at: Vec2, heading: Vec2) -> Option<(usize, Vec2, f32)> {
-        let tubes = |at: Vec2, heading: Vec2| self.tubes.iter().enumerate().filter_map(move |(k, t)| foot(at, &t.line).map(|f| (f, k)))
-            .filter(move |(f, _)| f.0 < STRAYS && f.2.perp_dot(heading).abs() < ALONGSIDE).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
-        let ((_, q, dir, done), k) = tubes(at, heading)?;
-        let beside = |s: &Sample| {
-            let along = |p: Vec2, line: &[Vec2]| foot(p, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
-            let ground = self.streets.iter().filter(|o| !apart([s.at; 2], o.bounds, STRAYS)).filter_map(|o| along(s.at, &o.points)).fold(f32::INFINITY, f32::min);
+    /// How far each position of a route is off the road it must be on. Without
+    /// GPS it strays from a tunnel, and takes a while to come back after its
+    /// end: until then we are still on the road that goes on there.
+    pub fn astray(&self, route: &[Sample]) -> Vec<Vec2> {
+        /// From the edge of the road at least, metres.
+        const EDGE: f32 = 2.;
+        let mut out = vec![Vec2::ZERO; route.len()];
+        let tube = |s: &Sample| self.tubes.iter().enumerate().filter(|(_, t)| !apart([s.at; 2], t.bounds, STRAYS)).filter_map(|(k, t)| foot(s.at, &t.line).map(|f| (f, k)))
+            .filter(|(f, _)| f.0 < STRAYS && f.2.perp_dot(s.heading).abs() < ALONGSIDE).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        let near: Vec<_> = route.iter().map(tube).collect();
+        if near.iter().all(Option::is_none) { return out; }
+        let inside = tunnel::inside(route.iter().zip(&near).map(|(s, tube)| {
+            let along = |line: &[Vec2]| foot(s.at, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
             Beside {
-                ground, tunnel: tubes(s.at, s.heading).map_or(f32::INFINITY, |t| t.0.0),
+                ground: self.streets.iter().filter(|o| !apart([s.at; 2], o.bounds, STRAYS)).filter_map(|o| along(&o.points)).fold(f32::INFINITY, f32::min),
+                tunnel: tube.map_or(f32::INFINITY, |t| t.0.0),
                 portal: self.tubes.iter().any(|t| t.portals().any(|p| p.distance(s.at) < STRAYS)),
             }
-        };
-        if tunnel::inside(route.iter().map(beside)).last() != Some(&true) { return None; }
-        Some((k, q, if dir.dot(heading) < 0. { done } else { length(&self.tubes[k].line) - done }))
-    }
-
-    /// The way ahead from a place in a tunnel. Without GPS we are `astray`
-    /// beside its line, go on alongside and meet it at its end, `left` on.
-    pub fn alongside(&self, from: Vec2, astray: Vec2, mut left: f32, heading: Vec2, metres: f32) -> Vec<Vec2> {
-        const BACK: f32 = 100.;
-        let mut before = from;
-        self.ahead(from, heading, metres).into_iter().map(|p| {
-            left -= p.distance(std::mem::replace(&mut before, p));
-            p + astray * (left / BACK).clamp(0., 1.)
-        }).collect()
+        }));
+        let (mut by, mut own, mut past, mut line) = (Vec2::ZERO, 0, f32::INFINITY, vec![]);
+        for (i, s) in route.iter().enumerate() {
+            let beyond = |q: Vec2, dir: Vec2, tube: usize| {
+                let aside = (s.at - q).dot(dir.perp());
+                dir.perp() * aside.signum() * (aside.abs() - self.tubes[tube].half + EDGE).max(0.)
+            };
+            if inside[i] {
+                if let Some(((_, q, dir, _), k)) = near[i] {
+                    (by, own, past, line) = (beyond(q, dir, k), k, 0., vec![]);
+                }
+            } else if past < BACK && by != Vec2::ZERO {
+                past += s.at.distance(route[i - 1].at);
+                if line.is_empty() { line = self.ahead(route[i - 1].at - by, s.heading, 2. * BACK, Some(self.decks.len() + self.streets.len() + self.under.len() + own)); }
+                // It only comes back. Farther off, we took another road.
+                if let Some((_, q, dir, _)) = foot(s.at, &line) {
+                    let left = beyond(q, dir, own);
+                    if left.dot(by) <= 0. { by = Vec2::ZERO } else if left.length() < by.length() { by = left }
+                }
+            } else { by = Vec2::ZERO }
+            out[i] = by;
+        }
+        out
     }
 
     /// Leaving a forecourt, the car can face straight across the street.
@@ -214,7 +239,7 @@ impl Works {
         let nearest = self.streets.iter().filter_map(|s| foot(at, &s.points))
             .filter(|f| f.0 < 6.).min_by(|a, b| a.0.total_cmp(&b.0));
         let Some((_, q, along, _)) = nearest else { return vec![] };
-        self.ahead(q, if heading.dot(along) < 0. { -along } else { along }, WINDOW)
+        self.ahead(q, if heading.dot(along) < 0. { -along } else { along }, WINDOW, None)
     }
 }
 

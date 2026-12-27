@@ -7,9 +7,10 @@ Found in recent drives, described without their places or dates. Screenshots of 
 - [x] **Rollercoaster road.** The survey shows the mountain over a tunnel and the slope below a viaduct. Our road now keeps to [heights such a road can connect](docs/scenery.md#hillsides).
 - [x] **Half a motorway under a hill.** The other carriageway rises only as far as the gap has room for a bank, and no hill comes down where the position strays in a tunnel.
 - [x] **Stone towers for houses.** They stood on the hill where the raised ground had already ended. They now come down with it.
-- [x] **Houses and trees on the road in a tunnel.** The position strayed out of the mapped tunnel, so the town above was drawn around the car. The [tunnel now follows the position](docs/scenery.md#overpasses).
-- [ ] **Jumps in long tunnels.** The height of our road can still change by up to 12 m from one field to the next, where nothing but the far ends is known.
-- [ ] **A house or tree on the road past a tunnel.** Until GPS is back the map is up to 16 m off, and so is what stands on it. Worst where the tunnel leads onto a bridge.
+- [x] **Houses and trees on the road in a tunnel.** The position strayed out of the mapped tunnel, so the town above was drawn around the car. The [map now follows the position](docs/scenery.md#registration).
+- [x] **Jumps in long tunnels.** The road ahead was taken to turn into a street above the tunnel, or below a bridge. It now goes on from [the road we are on](viewer/src/render/layers/bridges/ride.rs).
+- [x] **A house or tree on the road past a tunnel.** Until GPS is back the map was up to 16 m off. It now stays on the road that leaves the tunnel, also over a bridge.
+- [ ] **Jumps where the route crosses itself.** The height of our road can still change by 5 m from one field to the next there, and by up to 4 m in a few other places.
 
 ## Houses on the road
 
@@ -18,12 +19,13 @@ Found in recent drives, described without their places or dates. Screenshots of 
 ## Junctions
 
 - [x] **The Car camera stays close at junctions and roundabouts.** It only framed the car. It now [pulls out and aims over the junction](viewer/src/render/camera/junction.rs), and returns smoothly.
-- [ ] **A roundabout cut by a map tile border isn't seen as one ring.** Its crossings count as one junction, so the view can come late.
+- [x] **Some roundabouts count as a few crossings, so the view comes late.** The plain map draws the ring two-way, often in one line with a street, and only Overture's roads were searched for rings. Now [both are](viewer/src/scenery/mvt/roundabouts.rs), and [a ring that a tile border cuts](viewer/src/render/layers/street_map/arcs.rs) is joined.
 
 ## Cones and other things on the road
 
 - [x] **Things on the road were missing.** Newer car software lists no cones, posts or barriers in `Objects`. What stands on the road still shows in the edge returns and is now drawn as [plain grey markers, boards and blocks](docs/signals.md#things-without-a-name).
-- [ ] **They have no name and many are missed.** Nothing found so far tells a cone from anything else. Only three in ten are known before the car is level with them, and some may be parked cars the software doesn't track. Not yet compared with photos.
+- [x] **They showed up late.** The dense edge raster now confirms them between scans: 63 % are known before the car is level with them, up from 32 %. [How it was checked](docs/signals.md#things-without-a-name).
+- [ ] **They have no name.** Nothing in the recordings tells a cone from anything else: not colour, size, spacing or voxels. Some may be parked cars the software doesn't track. Not yet compared with photos.
 
 # Replay visual bugs
 

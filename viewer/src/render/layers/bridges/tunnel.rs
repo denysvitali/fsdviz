@@ -30,6 +30,7 @@ pub struct Tunnel {
     pub half: f32,
     stations: Vec<Station>,
     pub line: Vec<Vec2>,
+    pub bounds: [Vec2; 2],
     /// Ends out of sight, not where the tunnel ends.
     cut: [bool; 2],
 }
@@ -59,7 +60,7 @@ pub fn find(sources: &[Source]) -> (Vec<Tunnel>, Vec<Street>) {
     let (long, short): (Vec<_>, Vec<_>) = lines::chains(pieces).into_iter().partition(|t| length(&t.points) >= LONG);
     let tubes = long.into_iter().map(|t| {
         let line = steady(even(&lines::smooth(&t.points)));
-        Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), line, cut: t.cut }
+        Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), bounds: bounds(&line), line, cut: t.cut }
     }).collect();
     (tubes, short.into_iter().map(|l| Street { bounds: bounds(&l.points), points: l.points, half: l.half, flow: l.flow }).collect())
 }
@@ -70,7 +71,7 @@ pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize
         let tube = &tubes[k];
         if !lines::driven(&tube.line, tube.half, route) { return false; }
         // A street can run right above it, and a second tube beside it.
-        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (bounds(&t.line), &t.line))
+        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (t.bounds, &t.line))
             .chain(streets.iter().map(|s| (s.bounds, &s.points))).collect();
         let (mut on, mut lost) = (0, 0);
         for s in route {
@@ -86,7 +87,7 @@ pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize
 /// Without GPS a position in a tunnel is off by up to so much, metres.
 pub const STRAYS: f32 = 40.;
 /// And takes about so long to come back past its end, metres.
-pub const BACK: f32 = 160.;
+pub const BACK: f32 = 250.;
 
 /// The roads that run along at a point of a route.
 #[derive(Clone, Copy)]
@@ -221,7 +222,7 @@ mod tests {
     fn found(roads: &[Road], route: &[Sample]) -> Vec<Tunnel> {
         let land = Areas::default();
         let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads, land: &land };
-        let (_, streets, _) = lines::gather(std::slice::from_ref(&source));
+        let (_, streets, ..) = lines::gather(std::slice::from_ref(&source));
         let (mut all, _) = find(&[source]);
         let ours = ours(&all, &streets, route);
         ours.into_iter().rev().map(|k| all.swap_remove(k)).collect()

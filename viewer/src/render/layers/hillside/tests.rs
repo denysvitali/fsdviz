@@ -447,20 +447,24 @@ fn a_position_astray_in_a_tunnel_does_not_climb_the_mountain() {
     for e in -4..=4 { assert_eq!(field.at((Vec2::new(25. + e as f32, 0.) + by).into()), 0.); }
 }
 
-/// The way ahead leads back to the tunnel's line, but the position may not.
+/// Streets above end over the tunnel, one of them right where the known way
+/// does. On the map that looks like a fork.
 #[test]
-fn no_hill_stands_where_a_position_astray_in_a_tunnel_goes_on() {
-    let mountain = |_: f32, n: f32| 400. + 90. * smoothstep(n.abs(), 220., 120.);
+fn the_way_on_through_a_tunnel_does_not_turn_up_into_a_street_above() {
+    let mountain = |_: f32, n: f32| 400. + 90. * smoothstep(n, 60., 160.);
     let mut plan = plan(&[]);
-    plan.roads = [[-330., -200.], [-200., 200.], [200., 330.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
+    plan.roads = [[-330., 50.], [50., 330.]].map(|[a, b]| road(&[[0., a], [0., b]])).into();
     (plan.roads[1].structure, plan.roads[1].tunnel) = (true, true);
-    let back = |anchor| north(anchor).into_iter().map(|p| p + Vec2::X * 16. * smoothstep(p.y, 70., 0.)).collect();
-    let (site, anchor) = built(&frame(), &plan, mountain, back);
+    // In two pieces, and the street's end right above the joint.
+    plan.roads[1].line = vec![[0., 50.], [0., 180.]];
+    plan.roads.push(crate::scenery::details::Road { line: vec![[0., 180.], [-40., 330.]], ..plan.roads[1].clone() });
+    plan.roads.push(road(&[[0.5, 180.], [0.5, 330.]]));
+    plan.roads.push(road(&[[2., 92.], [2., 330.]]));
+    let (site, anchor) = built(&frame(), &plan, mountain, |anchor| north(anchor).into_iter().filter(|p| p.y < 100.).map(|p| p + 1.5 * Vec2::X).collect());
     let (e, n) = local_position(anchor, place().center());
-    let field = Field::new(&relief(site), &[], &[]);
-    let at = |x: f32, y: f32| field.at((Vec2::new(x, y) + Vec2::new(e as f32, n as f32)).into());
-    for y in (-60..180).step_by(10) { assert_eq!([13., 16., 19.].map(|x| at(x, y as f32)), [0.; 3], "{y}"); }
-    assert!(at(60., 60.) > 10.);
+    let climb = site.land.climb();
+    let at = |y: f32| { let i = ((Vec2::new(0., y) + Vec2::new(e as f32, n as f32)) / SPACING + (FINE / 2) as f32).round(); climb[i.y as usize * FINE + i.x as usize] };
+    for y in (-100..=100).step_by(20) { assert!((at(y as f32) - at(-100.)).abs() < 1., "{y}: {}", at(y as f32)); }
 }
 
 /// The raised ground ends some 190 m from the anchor, and comes down before.

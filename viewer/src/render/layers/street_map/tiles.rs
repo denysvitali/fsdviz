@@ -1,4 +1,5 @@
 //! A [`Network`] per loaded tile, rebuilt only when its own data changes.
+use super::arcs::{self, Piece};
 use super::network::Network;
 use super::strokes::Style;
 use crate::render::layers::underpass::{Cuts, Decks};
@@ -18,6 +19,10 @@ pub struct Tile {
     pub id: TileId,
     /// What the network was built from.
     sources: Vec<Rc<Details>>,
+    /// The tiles around it when we looked for arcs there, with their details.
+    beside: Vec<(TileId, Option<Rc<Details>>)>,
+    /// What they hold of the roundabouts on our border.
+    arcs: Vec<Road>,
     /// Its roads are those of the plain map, not of street details.
     pub coarse: bool,
     pub network: Rc<Network>,
@@ -41,53 +46,88 @@ fn has_streets(details: &Details) -> bool {
     details.roads.iter().any(|r| r.class >= Class::Service)
 }
 
-fn build(plan: &Plan, near: &[(TileId, Rc<Details>)]) -> Network {
-    let centre = plan.tile.center();
-    // Details can come in coarser tiles with their own centre.
-    let moved = |id: TileId| {
-        let (e, n) = local_position(centre, id.center());
-        Vec2::new(e as f32, n as f32)
-    };
-    let (lo, hi) = tile_bounds(plan.tile);
-    let (lo, hi) = (Vec2::from(lo), Vec2::from(hi));
-    let within = |p: Vec2| p.cmpge(lo - MARGIN).all() && p.cmple(hi + MARGIN).all();
-    let crossings: Vec<Crossing> = near.iter().flat_map(|(id, d)| {
-        let by = moved(*id);
-        d.crossings.iter().map(move |c| Crossing { at: (Vec2::from(c.at) + by).into(), ..*c })
-    }).filter(|c| within(c.at.into())).collect();
-    let better = near.iter().find(|(_, d)| has_streets(d));
-    let roads: Vec<Road> = match better {
-        Some((id, d)) => {
-            let by = moved(*id);
-            d.roads.iter()
-                .filter(|r| r.line.iter().any(|&p| within(Vec2::from(p) + by)))
-                .map(|r| Road { line: r.line.iter().map(|&p| (Vec2::from(p) + by).into()).collect(), ..*r })
-                .collect()
-        }
-        None => plan.roads.clone(),
-    };
-    let decks = Decks::new(plan.bridges.iter().flat_map(|b| b.pieces()));
-    Network::build(roads.into_iter(), &crossings, &plan.land, &decks, [lo, hi], style(plan.tile))
+/// Metres from the centre of `to` to that of `from`.
+fn moved(from: TileId, to: TileId) -> Vec2 {
+    let (e, n) = local_position(to.center(), from.center());
+    Vec2::new(e as f32, n as f32)
 }
 
-/// Brings `tiles` in line with `plans`, one new network at a time. True until
+fn details_of(tile: TileId, details: &Nearby) -> Vec<(TileId, Rc<Details>)> {
+    details.tiles.iter().filter(|(id, _)| related(*id, tile)).cloned().collect()
+}
+
+/// The roads of a tile about the centre of `about`, those `within` reach.
+fn piece(plan: &Plan, near: &[(TileId, Rc<Details>)], about: TileId, within: impl Fn(&Road, Vec2) -> bool) -> Piece {
+    // Details can come in coarser tiles with their own centre.
+    let (from, roads) = near.iter().find(|(_, d)| has_streets(d)).map_or((plan.tile, &plan.roads), |(id, d)| (*id, &d.roads));
+    let by = moved(from, about);
+    let roads = roads.iter().filter(|r| r.line.iter().any(|&p| within(r, Vec2::from(p) + by)))
+        .map(|r| Road { line: r.line.iter().map(|&p| (Vec2::from(p) + by).into()).collect(), ..*r }).collect();
+    let (by, (lo, hi)) = (moved(plan.tile, about), tile_bounds(plan.tile));
+    Piece { roads, bounds: [Vec2::from(lo) + by, Vec2::from(hi) + by] }
+}
+
+fn inside([lo, hi]: [Vec2; 2], margin: f32) -> impl Fn(Vec2) -> bool {
+    move |p| p.cmpge(lo - margin).all() && p.cmple(hi + margin).all()
+}
+
+/// Its own roads and the arcs of its roundabouts beyond the border.
+fn roads(plan: &Plan, near: &[(TileId, Rc<Details>)], beside: &[&Plan], details: &Nearby) -> [Vec<Road>; 2] {
+    let (lo, hi) = tile_bounds(plan.tile);
+    let bounds = [lo, hi].map(Vec2::from);
+    let (own, reach) = (inside(bounds, MARGIN), inside(bounds, arcs::REACH));
+    let beside = beside.iter().map(|p| {
+        piece(p, &details_of(p.tile, details), plan.tile, |r, p| r.class > Class::Service && !r.structure && reach(p))
+    }).collect();
+    arcs::join(piece(plan, near, plan.tile, |_, p| own(p)), beside)
+}
+
+fn build(plan: &Plan, near: &[(TileId, Rc<Details>)], roads: impl Iterator<Item = Road>) -> Network {
+    let (lo, hi) = tile_bounds(plan.tile);
+    let bounds = [lo, hi].map(Vec2::from);
+    let within = inside(bounds, MARGIN);
+    let crossings: Vec<Crossing> = near.iter().flat_map(|(id, d)| {
+        let by = moved(*id, plan.tile);
+        d.crossings.iter().map(move |c| Crossing { at: (Vec2::from(c.at) + by).into(), ..*c })
+    }).filter(|c| within(c.at.into())).collect();
+    let decks = Decks::new(plan.bridges.iter().flat_map(|b| b.pieces()));
+    Network::build(roads, &crossings, &plan.land, &decks, bounds, style(plan.tile))
+}
+
+/// Brings `tiles` in line with `plans`, one network at a time. True until
 /// there is nothing left to change.
 pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>, details: &Nearby) -> bool {
+    let plans: Vec<_> = plans.collect();
     let mut changed = false;
     let mut old = std::mem::take(tiles);
-    for plan in plans {
-        let near: Vec<_> = details.tiles.iter().filter(|(id, _)| related(*id, plan.tile)).cloned().collect();
+    for &plan in &plans {
+        let near = details_of(plan.tile, details);
         let kept = old.iter().position(|t| t.id == plan.tile).map(|i| old.swap_remove(i));
+        let next: Vec<_> = plans.iter().copied().filter(|p| {
+            p.tile != plan.tile && p.tile.z == plan.tile.z && p.tile.x.abs_diff(plan.tile.x) < 2 && p.tile.y.abs_diff(plan.tile.y) < 2
+        }).collect();
+        let streets = |id: TileId| details.tiles.iter().find(|(d, all)| related(*d, id) && has_streets(all)).map(|d| &d.1);
         // Details withdrawn under load still describe the same streets.
         let same = |t: &Tile| near.iter().all(|(_, d)| t.sources.iter().any(|s| Rc::ptr_eq(s, d)));
+        let looked = |t: &Tile| next.iter().all(|p| {
+            t.beside.iter().any(|(id, seen)| *id == p.tile && streets(*id).is_none_or(|d| seen.as_ref().is_some_and(|s| Rc::ptr_eq(s, d))))
+        });
         tiles.push(match kept {
             // Another new one is up to the next call.
-            Some(t) if changed || same(&t) => t,
+            Some(t) if changed || same(&t) && looked(&t) => t,
             None if changed => continue,
-            _ => {
+            kept => {
                 changed = true;
-                let (network, coarse) = (Rc::new(build(plan, &near)), !near.iter().any(|(_, d)| has_streets(d)));
-                Tile { id: plan.tile, sources: near.into_iter().map(|n| n.1).collect(), coarse, network, cuts: Cuts::default(), decks: Decks::default() }
+                let [own, arcs] = roads(plan, &near, &next, details);
+                let beside = next.iter().map(|p| (p.tile, streets(p.tile).cloned())).collect();
+                match kept {
+                    // Most borders cut no roundabout.
+                    Some(t) if same(&t) && t.arcs == arcs => Tile { beside, ..t },
+                    _ => {
+                        let (network, coarse) = (Rc::new(build(plan, &near, own.into_iter().chain(arcs.iter().cloned()))), !near.iter().any(|(_, d)| has_streets(d)));
+                        Tile { id: plan.tile, sources: near.into_iter().map(|n| n.1).collect(), beside, arcs, coarse, network, cuts: Cuts::default(), decks: Decks::default() }
+                    }
+                }
             }
         });
     }
@@ -124,6 +164,11 @@ mod tests {
         let other = Plan::new(TileId { y: id.y + 1, ..id }, &Default::default());
         let mut step = || (refresh(&mut tiles, [&plan, &other].into_iter(), &near), tiles.len());
         assert_eq!([step(), step(), step()], [(true, 1), (true, 2), (false, 2)]);
+        // The next one only makes them look for arcs in it.
+        let (built, third) = (tiles[0].network.clone(), Plan::new(TileId { x: id.x + 1, ..id }, &Default::default()));
+        let mut step = || (refresh(&mut tiles, [&plan, &other, &third].into_iter(), &near), tiles.len());
+        assert_eq!([step(), step(), step(), step()], [(true, 2), (true, 2), (true, 3), (false, 3)]);
+        assert!(Rc::ptr_eq(&tiles[0].network, &built));
     }
 
     #[test]

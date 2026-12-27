@@ -9,7 +9,7 @@ pub mod base;
 pub mod ground;
 mod medians;
 pub mod overture;
-mod roundabouts;
+pub mod roundabouts;
 pub mod segments;
 
 /// Points kept per tile (8 MiB of coordinates).
