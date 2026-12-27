@@ -4,6 +4,7 @@ Replays `.fsdv2` drive recordings in 3D, in the browser: Rust and WebGPU, with a
 
 **[Open it](https://denysvitali.github.io/fsdviz/)**
 
+- **[Explore the 3D map](https://denysvitali.github.io/fsdviz/?map)** — fly over Lugano or jump to coordinates without loading a recording. [Controls and coverage](docs/surfaces.md#exploring-without-a-recording).
 - **Private** — recordings and your own car model stay in your browser. Map services see which area a drive covers.
 - **Try it** — the Zurich demo is a simulated drive. Nobody recorded it.
 - **Your car** — a generic model by default. **Layers → Car** takes your own `.glb`.

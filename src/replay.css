@@ -519,3 +519,10 @@
 .live-viz button[aria-pressed=true] { border-color: #87d6ff; background: #1d5a7d; }
 .live-viz header { display: flex; align-items: center; gap: 10px; position: relative; z-index: 1; padding: 12px 18px; background: #101419dc; font-size: 14px; }
 .live-viz a { margin-right: 20px; color: #87d6ff; }
+
+.rp-empty .rp-explore {
+  display:flex; align-items:center; gap:10px; margin-top:12px; padding:12px 18px;
+  border:1px solid #8ac9ff52; border-radius:13px; background:#3475a52b;
+  color:#cceaff; font-weight:600; font-size:15px; text-decoration:none;
+}
+.rp-empty .rp-explore:hover { background:#3475a54d; }

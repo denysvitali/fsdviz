@@ -1,0 +1,173 @@
+import { trees } from "./trees";
+import { MercatorCoordinate, LngLat, Map as MapView, NavigationControl, ScaleControl, addProtocol, setWorkerUrl } from "maplibre-gl";
+import worker from "maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url";
+import "maplibre-gl/dist/maplibre-gl.css";
+import { coordinates, flight, places, viewpoint } from "./camera";
+import { buildings, labels, landscape, surveyLayers } from "./style";
+import { loadCatalog, readSurface } from "./surfaces";
+import "./explore.css";
+
+document.title = "Map explorer · FSD Replay";
+const root = document.getElementById("root")!;
+const icon = (path: string) => `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+root.innerHTML = `
+  <div id="terrain" aria-label="Interactive landscape"></div>
+  <nav class="places glass" aria-label="Explore">
+    <a href="./" title="Back to FSD Replay" aria-label="Back to FSD Replay">${icon("M20 12H4m7-7-7 7 7 7")}</a>
+    <button id="places" aria-expanded="false" aria-controls="destinations">
+      ${icon("M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1116 0M15 10a3 3 0 11-6 0 3 3 0 016 0")}
+      <span id="here">Explore</span>${icon("m7 10 5 5 5-5")}
+    </button>
+  </nav>
+  <section class="glass panel" id="destinations" hidden>
+    <h2>Jump to a place</h2>
+    <div id="cities"></div>
+    <form id="go"><label for="coords">Latitude, longitude</label>
+      <div><input id="coords" placeholder="46.0034, 8.9521" autocomplete="off" required><button>Go</button></div>
+    </form>
+  </section>
+  <div class="actions glass">
+    <button id="fly" aria-pressed="false">Fly</button>
+    <button id="layers" aria-label="Layers" aria-expanded="false" aria-controls="options">${icon("m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5")}</button>
+    <button id="help" aria-label="Controls" aria-expanded="false" aria-controls="guide">${icon("M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9a3 3 0 116 0c0 2-3 2-3 5m0 3v.1")}</button>
+  </div>
+  <section class="glass panel" id="options" hidden>
+    <h2>Map layers</h2>
+    <label><input id="photo" type="checkbox">Aerial imagery</label>
+    <label><input id="heights" type="checkbox" checked>Terrain</label>
+    <label><input id="buildings" type="checkbox" checked>3D buildings</label>
+    <label><input id="trees" type="checkbox" checked>Tree canopy</label>
+    <label><input id="labels" type="checkbox" checked>Place and street names</label>
+    <label><input id="survey" type="checkbox" checked>Regional surfaces</label>
+    <small id="coverage"></small>
+  </section>
+  <section class="glass panel" id="guide" hidden>
+    <h2>Explore the map</h2>
+    <p>Drag to move. Scroll or pinch to zoom. Right-drag or use two fingers to tilt and rotate.</p>
+    <p><b>Fly</b> moves forward. Drag or press Escape to stop.</p>
+    <dl><dt>W / S</dt><dd>Forward / reverse</dd><dt>A / D</dt><dd>Turn</dd><dt>Q / E</dt><dd>Tilt</dd></dl>
+    <small>Share the current viewpoint by copying the address bar. Map providers see the area in view.</small>
+  </section>
+  <div id="status" role="status" class="glass">Loading landscape…</div>
+  <button id="tilt" class="glass" title="Switch perspective">2D</button>
+`;
+const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const status = el("status");
+const catalog = loadCatalog().catch(() => undefined);
+setWorkerUrl(worker);
+addProtocol("surfaces", async ({ url }, { signal }) => {
+  const [, x, y] = url.match(/^surfaces:\/\/tile\/14\/(\d+)\/(\d+)$/) ?? [];
+  const path = (await catalog)?.(Number(x), Number(y));
+  return { data: path ? await readSurface(path, signal) : new ArrayBuffer(0) };
+});
+const map = new MapView({
+  attributionControl: { compact: true, customAttribution: '<a href="https://source.coop/tge-labs/meta-chm-v2">Canopy © Meta, World Resources Institute, Taylor Geospatial</a> (<a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>)' },
+  container: "terrain", style: landscape(), ...viewpoint(places[0]), hash: true,
+  pixelRatio: Math.min(devicePixelRatio, 2),
+  maxPitch: 75, minZoom: 3, maxZoom: 20, maxTileCacheSize: 128,
+  transformRequest: url => ({ url, referrerPolicy: "no-referrer" }),
+});
+map.addControl(new NavigationControl({ visualizePitch: true }), "bottom-right");
+const tilt = el("tilt");
+tilt.classList.add("maplibregl-ctrl");
+map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
+map.addControl(new ScaleControl({ maxWidth: 100 }));
+const stop = flight(map, el("fly"));
+const menus = ["places", "layers", "help"].map(id => {
+  const button = el(id);
+  const panel = el(button.getAttribute("aria-controls")!);
+  button.onclick = () => {
+    const open = panel.hidden;
+    closeMenus();
+    if (open) {
+      stop();
+      panel.hidden = false;
+      refresh();
+      button.setAttribute("aria-expanded", "true");
+    }
+  };
+  return { button, panel };
+});
+function closeMenus() {
+  for (const { button, panel } of menus) {
+    panel.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+  }
+}
+document.addEventListener("pointerdown", e => {
+  if (!menus.some(m => m.button.contains(e.target as Node) || m.panel.contains(e.target as Node))) closeMenus();
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") closeMenus();
+});
+function visit(camera: ReturnType<typeof viewpoint>) {
+  closeMenus();
+  stop();
+  map.flyTo({ ...camera, duration: 1800 });
+}
+for (const place of places) {
+  const button = document.createElement("button");
+  button.textContent = place[0];
+  button.onclick = () => visit(viewpoint(place));
+  el("cities").appendChild(button);
+}
+const input = el<HTMLInputElement>("coords");
+input.oninput = () => input.setCustomValidity("");
+el("go").onsubmit = e => {
+  e.preventDefault();
+  const center = coordinates(input.value);
+  if (center) visit({ center, zoom: 16, pitch: 58, bearing: 0 });
+  else {
+    input.setCustomValidity("Enter latitude (−85 to 85) and longitude (−180 to 180).");
+    input.reportValidity();
+  }
+};
+const checked = (id: string) => el<HTMLInputElement>(id).checked;
+let lookup: Awaited<typeof catalog>;
+function refresh() {
+  const center = map.getCenter().wrap();
+  const local = places.find(place => center.distanceTo(new LngLat(place[1], place[2])) < 3400);
+  const name = local?.[0] ?? "Explore";
+  if (el("here").textContent !== name) el("here").textContent = name;
+  const mode = map.getPitch() < 10 ? "3D" : "2D";
+  if (tilt.textContent !== mode) tilt.textContent = mode;
+  if (el("options").hidden) return;
+  const point = MercatorCoordinate.fromLngLat(center);
+  el("coverage").textContent = checked("photo") ? "Turn off imagery to see street surfaces." :
+    !checked("survey") ? "Regional surfaces off." :
+    map.getZoom() < 14 ? "Zoom in for street surfaces." :
+    lookup?.(Math.floor(point.x * 16384), Math.floor(point.y * 16384)) ? "Regional surfaces at map centre." : "General street map in this area.";
+}
+tilt.onclick = () => {
+  stop();
+  map.easeTo(map.getPitch() < 10 ? { pitch: 60 } : { pitch: 0, bearing: 0 });
+};
+function layers() {
+  const show = (ids: string[], on: boolean) => {
+    for (const id of ids) map.setLayoutProperty(id, "visibility", on ? "visible" : "none");
+  };
+  show(["relief"], checked("heights"));
+  show(["photo"], checked("photo"));
+  show(surveyLayers, checked("survey") && !checked("photo"));
+  show(buildings, checked("buildings"));
+  if (checked("trees") && !map.getLayer("trees")) map.addLayer(trees(map), "street-label");
+  if (!checked("trees") && map.getLayer("trees")) map.removeLayer("trees");
+  show(labels, checked("labels"));
+  el<HTMLInputElement>("survey").disabled = checked("photo");
+  refresh();
+}
+map.once("style.load", () => {
+  el("options").onchange = e => {
+    if (e.target === el("heights")) map.setTerrain(checked("heights") ? { source: "elevation", exaggeration: 1 } : null);
+    layers();
+  };
+  layers();
+  void catalog.then(result => { lookup = result; refresh(); });
+  map.on("moveend", refresh);
+  map.on("idle", refresh);
+});
+map.on("error", e => {
+  if (!map.loaded()) status.textContent = "Some map tiles are unavailable";
+  console.warn("Map explorer", e.error.message);
+});
+map.once("load", () => { status.hidden = true; });

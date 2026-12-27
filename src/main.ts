@@ -1,31 +1,11 @@
-// The website: serves its own car model and mounts the viewer. Recordings
-// and a visitor's own car model never leave the browser.
-import wasm from "../viewer/pkg/fsd_viewer_bg.wasm?url";
-import car from "../assets/models/car.glb?url";
-import pedestrian from "../assets/models/pedestrian.glb?url";
-import asphalt from "../assets/landscape/asphalt.webp?url";
-import facades from "../assets/landscape/facades.webp?url";
-import grass from "../assets/landscape/grass.webp?url";
-import hills from "../assets/landscape/hills.webp?url";
-import sunset from "../assets/landscape/sunset.webp?url";
-import turf from "../assets/landscape/turf.webp?url";
-import Decoder from "./block.worker?worker";
-import { fileLoader, startViewer } from "./viewer";
-
-// The car's host reads these two from the car instead.
-Object.assign(globalThis, { __FSDVIZ_MODEL__: fileLoader({ Generic: car, walking_ped: pedestrian }) });
-
-// The viewer itself comes first. Every replay needs these two right after it.
-const photo = fileLoader({ asphalt, facades, grass, hills, sunset, turf }, { priority: "low" });
-const early = new Map(["asphalt", "turf"].map((name) => [name, photo(name).catch(() => undefined)]));
-const take = async (name: string) => {
-  const bytes = await early.get(name);
-  early.delete(name);
-  return bytes ?? photo(name);
-};
-
-const root = document.getElementById("root")!;
-startViewer(wasm, Decoder, take)
-  // ?url=<recording> opens one from a server that allows it (CORS).
-  .then((mount) => mount(root, { explorer: true, url: new URLSearchParams(location.search).get("url"), example: `${import.meta.env.BASE_URL}examples/zurich.fsdv2` }))
-  .catch((e) => { root.textContent = `Could not start replay · ${e}`; });
+// Free navigation doesn't need the replay engine, decoders or car models.
+const params = new URLSearchParams(location.search);
+const page = params.has("map") && !params.has("url") ? import("./map/explore") : import("./replay");
+page.catch((error) => {
+  const root = document.getElementById("root")!;
+  root.textContent = `Could not open viewer · ${error} `;
+  const back = document.createElement("a");
+  back.href = "./";
+  back.textContent = "Back to FSD Replay";
+  root.append(back);
+});

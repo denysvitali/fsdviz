@@ -2,6 +2,14 @@
 
 The browser's full 3D map and Hybrid views stream additional ground polygons wherever the [catalog](../public/surfaces/index.json) has data. The existing road network supplies street classes and connectivity everywhere. Measured kerbs, traffic and paint still come from the recording. The native pane and capture mode keep their existing sources.
 
+## Exploring without a recording
+
+[Open the explorer](https://denysvitali.github.io/fsdviz/?map) or choose **Explore the 3D map** on the welcome screen. The place menu accepts decimal latitude and longitude. Drag to move, scroll or pinch to zoom, and right-drag or use two fingers to tilt and rotate. **Fly** cruises forward until you pause, drag or press Escape. Use W/S to move, A/D to steer and Q/E to tilt. Copy the URL to share the camera position.
+
+To compare the road shapes in Lugano, open **Layers** and toggle **Regional surfaces**. Zoom 14 and above uses the same packs as replay. Aerial imagery covers the vector ground layers. Outside the pilots the explorer still shows the general map.
+
+The explorer uses [MapLibre GL JS](https://maplibre.org/) and WebGL2. It loads separately from the Rust viewer. Building shapes and heights come from OpenFreeMap, with illustrative roofs. Nearby trees at zoom 15 and above are estimates from canopy heights. The explorer shares the [map providers and credits](scenery.md) and canopy reader with replay. Map requests reveal the area in view to providers. Published surface tiles reuse the replay cache when available, then the browser HTTP cache.
+
 ## Coverage and credits
 
 - Lugano, 25 tiles. [Misurazione ufficiale, Cantone Ticino](https://www4.ti.ch/dfe/de/ucr/prodotti-servizi/reperibilita-dati-mu), via [geodienste.ch](https://geodienste.ch/), MOpublic LCSF, © Cantone Ticino. The importer keeps only TI records. Roads and paths share one class. A hard surface may be a courtyard, parking space or paved apron.
