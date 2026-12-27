@@ -15,6 +15,8 @@ const PAINT: f64 = 0.012;
 /// Material, height above the ground and shape, from the top down. Disjoint
 /// once each has given way to those before it.
 type Layers = Vec<(Material, f64, Shape)>;
+/// Among them all that is raised by a kerb.
+const WALKS: usize = 3;
 
 /// Rails set into a street.
 struct Tram {
@@ -42,49 +44,56 @@ pub struct World<'a> {
     cuttings: Vec<Shape>,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
-    /// Those at ground level, for props.
-    walks: Shape,
 }
 
 /// Narrower than anyone plants: where a surveyed kerb and a road's assumed
 /// width don't quite meet.
 const GAP: f64 = 1.5;
+/// Known around a tile while its layers are made, so that nothing in it
+/// depends on where the tile ends.
+const AROUND: f64 = 5.;
 
 /// Strips of bare ground between paved surfaces that are really paved, too.
-fn gaps(paved: &Shape, environment: &Environment) -> Shape {
-    let taken = Shape::union(environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| b.polygon.clone())
-        .chain(environment.water.iter().flat_map(|w| w.0.0.iter().cloned())));
-    paved.buffer(GAP / 2.).buffer(-GAP / 2.).minus(paved).minus(&taken)
+fn gaps(paved: &Shape, taken: &Shape) -> Shape {
+    paved.buffer(GAP / 2.).buffer(-GAP / 2.).minus(paved).minus(taken)
 }
 
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a Environment) -> Self {
         let surface = Surface { ground, stride: 1 };
         let cuttings: Vec<Shape> = roads.decks.iter().map(|d| solid::cutting(d, &surface)).collect();
-        let open = Shape::union(cuttings.iter().flat_map(|c| c.0.iter().cloned()));
-        let paved = roads.sidewalk.or(&roads.island);
-        // Joined, or a kerb would stand along every hairline between them.
-        let walks = paved.or(&gaps(&paved.or(&roads.asphalt), environment)).buffer(0.03).buffer(-0.03).minus(&roads.asphalt).minus(&open);
-        let kerbs = walks.and(&roads.asphalt.buffer(0.15));
-        let mut layers = vec![
-            (Material::Asphalt, 0., roads.asphalt.minus(&open)),
-            (Material::Kerb, RAISED, kerbs),
-            (Material::Paving, RAISED, walks.clone()),
-        ];
-        let mut land: Vec<_> = environment.land.iter().rev().map(|(m, s)| (*m, 0., s.minus(&open))).collect();
-        // The cuttings themselves: nothing, so that the tunnel shows.
-        layers.insert(0, (Material::Unspecified, 0., open));
-        layers.append(&mut land);
-        // By quarters: cutting the whole unit 16 times takes most of a build.
-        let mut layers = BTreeMap::from([(inputs.frame.tile, layers)]);
+        let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
+        let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
+        let open = Shape(cuttings.iter().flat_map(|c| c.0.iter().cloned()).collect());
+        let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
+        let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
+        // By quarters, and only then anything slow: overlays and buffers take
+        // much longer the more there is.
+        let mut parts = vec![(inputs.frame.tile, whole)];
         for z in inputs.frame.tile.z + 1..=16 {
-            let parts: Vec<(TileId, &Layers)> = layers.iter().flat_map(|(tile, layers)| tile.descendants(z).map(move |t| (t, layers))).collect();
-            layers = parts.into_par_iter().map(|(t, layers)| {
-                let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
-                (t, layers.iter().map(|(m, raise, s)| (*m, *raise, area.and(s))).collect())
+            let next: Vec<(TileId, &Vec<Shape>)> = parts.iter().flat_map(|(tile, shapes)| tile.descendants(z).map(move |t| (t, shapes))).collect();
+            parts = next.into_par_iter().map(|(t, shapes)| {
+                let [lo, hi] = inputs.frame.bounds(t);
+                let window = Polygon::rectangle([lo - AROUND, hi + AROUND]).into();
+                (t, shapes.iter().map(|s| s.and(&window)).collect())
             }).collect();
         }
-        Self { inputs, roads, ground, markings, environment, layers, cuttings, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]), walks }
+        let layers = parts.into_par_iter().map(|(t, shapes)| {
+            let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
+            let [open, taken, paved, asphalt, land @ ..] = &shapes[..] else { unreachable!() };
+            // Joined, or a kerb would stand along every hairline between them.
+            let walks = paved.or(&gaps(&paved.or(asphalt), taken)).buffer(0.03).buffer(-0.03).minus(asphalt).minus(open);
+            let mut layers = vec![
+                // The cuttings themselves: nothing, so that the tunnel shows.
+                (Material::Unspecified, 0., open.and(&area)),
+                (Material::Asphalt, 0., asphalt.minus(open).and(&area)),
+                (Material::Kerb, RAISED, walks.and(&asphalt.buffer(0.15)).and(&area)),
+                (Material::Paving, RAISED, walks.and(&area)),
+            ];
+            layers.extend(environment.land.iter().rev().zip(land).map(|(l, s)| (l.0, 0., s.minus(open).and(&area))));
+            (t, layers)
+        }).collect();
+        Self { inputs, roads, ground, markings, environment, layers, cuttings, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -200,7 +209,7 @@ impl<'a> World<'a> {
             solid::curtain(mesh(meshes, Material::Concrete), local, surface, part, true, |p| [level - 0.3, surface.at(p)]);
         }
         if close {
-            solid::curtain(mesh(meshes, Material::Kerb), local, surface, &self.walks.and(&local.shape()), false, |p| {
+            solid::curtain(mesh(meshes, Material::Kerb), local, surface, &layers[WALKS].2, false, |p| {
                 let h = surface.at(p);
                 [h - 0.02, h + RAISED]
             });
@@ -230,9 +239,9 @@ impl<'a> World<'a> {
 
     fn finish<'p>(&self, local: &Local, meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface) -> RenderTile {
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
-        let walks = self.walks.and(&local.shape());
+        let walks = self.layers.get(&local.tile).map(|l| &l[WALKS].2);
         for p in props {
-            let raise = if surface.stride == 1 && walks.contains(p.at) { RAISED } else { 0. };
+            let raise = if walks.is_some_and(|w| w.contains(p.at)) { RAISED } else { 0. };
             copies.entry(p.model as i32).or_default().push(Copy {
                 at: local.at(p.at, p.foot.unwrap_or_else(|| surface.at(p.at) + raise)), yaw: (p.yaw * 1000.).round() as i32,
                 height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32,
@@ -450,7 +459,7 @@ mod tests {
         let strip = |from: f64, to: f64| Polygon::rectangle([P::new(0., from), P::new(50., to)]);
         // A road, a sidewalk 0.6 m beside it and another behind a 2 m verge.
         let paved = Shape::union([strip(0., 6.), strip(6.6, 8.6), strip(10.6, 12.6)]);
-        let gaps = gaps(&paved, &Environment::default());
+        let gaps = gaps(&paved, &Shape::default());
         assert!((gaps.area() - 30.).abs() < 1., "{}", gaps.area());
         assert!(gaps.contains(P::new(25., 6.3)) && !gaps.contains(P::new(25., 9.6)));
     }
