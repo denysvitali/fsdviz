@@ -84,8 +84,13 @@ fn mineral(colour: vec3f, s: Site, loose: f32, aggregate: f32) -> vec3f {
 // world coordinates avoids radial seams around curved street corners.
 fn sidewalk(s: Site, aggregate: f32) -> vec3f {
     let worn = 1.0 + 0.14 * patches(s, 2.6) + 0.08 * patches(s, 0.5);
-    if (!recorded_light()) { return tarmac(vec3f(0.195), aggregate) * worn; }
+    // Full map paving shares the replay's joints. Keep the map's own
+    // albedo and fade to it before the joints become subpixel.
+    let plain = tarmac(vec3f(0.195), aggregate) * worn;
     let seen = 1.0 - smoothstep(0.04, 0.09, s.foot);
+    if (!recorded_light() && (aerial.pavement.x <= 0.0 || aerial.look.y > 0.5 || seen <= 0.0)) {
+        return plain;
+    }
     let tile_size = vec2f(0.86, 0.56);
     let row = floor(s.p.y / tile_size.y);
     let along = s.p.x / tile_size.x + 0.5 * (row - 2.0 * floor(row * 0.5));
@@ -99,6 +104,9 @@ fn sidewalk(s: Site, aggregate: f32) -> vec3f {
     );
     let seam = joint * min(1.0, 0.024 / max(s.foot, 0.005));
     let tone = 0.11 * (slab_tone - 0.5) - 0.08 * step(0.86, slab_tone) - 0.24 * seam;
+    if (!recorded_light()) {
+        return plain * (1.0 + tone * seen);
+    }
     let stains = 0.12 * smoothstep(0.12, 0.38, patches(s, 1.1) + 0.45 * patches(s, 0.30));
     let warm = mix(vec3f(0.97, 0.98, 1.01), vec3f(1.03, 1.01, 0.97), fract(slab_tone * 7.3));
     return tarmac(vec3f(0.188, 0.184, 0.176) * warm, 0.55 * aggregate) * (worn - stains) * (1.0 + tone * seen);

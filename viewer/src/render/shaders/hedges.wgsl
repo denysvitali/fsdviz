@@ -3,6 +3,10 @@ const HEDGE = 0.0;
 const GUARD_RAIL = 3.0;
 const SCREEN = 4.0;
 const MEDIAN = 5.0;
+const POST = 6.0;
+const SEAT = 7.0;
+const BACK = 8.0;
+const RAILING = 10.0;
 
 struct Strip {
     @builtin(position) clip: vec4f,
@@ -37,7 +41,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
     let side = vec2f(-along.y, along.x);
     let p = profile(point, hedge);
     // Overlap at the corners of the line.
-    let past = select(-size.y, size.y, end == 1u) * 0.8;
+    let past = select(-size.y, size.y, end == 1u) * select(0.8, 0.0, size.z >= POST);
     let ground = select(ends.xy, ends.zw, end == 1u) + along * past + side * (p.x * size.y);
 
     var out: Strip;
@@ -47,6 +51,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
         height *= 0.94 + 0.12 * cloud_noise(ground_enu(ground - side * (p.x * size.y)) * 0.14);
     }
     out.world = vec3f(ground.x, lift_at(ground) + p.y * height, ground.y);
+    if (size.z >= POST) { out.world.y += size.w; }
     let face = i >> 2u;
     // Flat faces, rounded at the shoulders only.
     let flat = (face == 1u && point == 2u) || face == 2u || (face == 3u && point == 3u);
@@ -59,6 +64,7 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
         out.normal = vec3f(along.x, 0.0, along.y) * select(-1.0, 1.0, end == 1u);
     }
     out.at = vec2f(size.w + select(0.0, span, end == 1u), p.y);
+    if (size.z == SEAT) { out.at.x = (1.0 + p.x) * size.y; }
     out.look = vec3f(size.z, size.x, shown);
     out.clip = project(out.world);
     return out;
@@ -120,6 +126,21 @@ fn solid_strip(in: Strip) -> vec4f {
     let n = normalize(in.normal);
     // The derivatives come first, in uniform control flow (WGSL requires it).
     let pixel = max(length(dpdx(in.world)), length(dpdy(in.world)));
+    if (in.look.x >= POST) {
+        let y = in.at.y * in.look.y;
+        var base = vec3f(0.052, 0.057, 0.060);
+        let px = max(0.002, pixel);
+        if (in.look.x == POST) {
+            // Matte paint and a pale collar, no warning lights.
+            base = mix(base, vec3f(0.68, 0.66, 0.60), band(y, 0.72, 0.76, px) * min(1.0, 0.04 / px));
+        } else if (in.look.x == SEAT || in.look.x == BACK) {
+            let across = select(y, in.at.x, in.look.x == SEAT);
+            let pitch = select(0.086, 0.104, in.look.x == SEAT);
+            let joint = bars(across + 0.5 * pitch, pitch, 0.012, px);
+            base = vec3f(0.295, 0.041, 0.028) * (1.0 - 0.70 * joint);
+        }
+        return env_out(env_lit(base, n, in.world), in.world);
+    }
     if (in.look.x == SCREEN) {
         return env_out(env_lit(panels(in, pixel), n, in.world), in.world);
     }
@@ -193,7 +214,16 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
     var alpha = 0.0;
     var colour = vec3f(0.30, 0.31, 0.32);
     var bent = n;
-    if (in.look.x == GUARD_RAIL || in.look.x == MEDIAN) {
+    if (in.look.x == RAILING) {
+        // Waterfront and pavement railings. Open between the iron bars.
+        let post = bars(in.at.x, 2.1, 0.074, px.x);
+        let picket = bars(in.at.x, 0.25, 0.020, px.x) * band(y, 0.16, 0.88, px.y);
+        let top = max(band(y, 1.01, 1.07, px.y), band(y, 0.86, 0.91, px.y));
+        let rail = max(top, band(y, 0.14, 0.19, px.y));
+        alpha = max(max(post, rail), picket);
+        colour = vec3f(0.047, 0.058, 0.063);
+        bent = normalize(n + vec3f(0.0, rail * 0.65, 0.0));
+    } else if (in.look.x == GUARD_RAIL || in.look.x == MEDIAN) {
         // Two waves of galvanised steel on posts.
         let foot = in.look.y - 0.34;
         let beam = band(y, foot, foot + 0.32, px.y);

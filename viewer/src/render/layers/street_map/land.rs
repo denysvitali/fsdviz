@@ -420,7 +420,7 @@ impl Painter {
     /// sources before water so one provider's park or wood never buries the
     /// other's river.
     pub fn cover_land(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
-        self.fill(areas, project, |s| s.zone().is_none() && !matches!(s, Surface::Water | Surface::Ballast));
+        self.fill(areas, project, |s| s.zone().is_none() && s < Surface::Water);
     }
 
     /// Open water from all sources, painted over general land cover and below

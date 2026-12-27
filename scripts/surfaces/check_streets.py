@@ -57,7 +57,11 @@ def check_coverage(cities):
 def asset(directory, digest, ext="bin"):
     if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{20}", digest):
         raise ValueError(f"Invalid asset digest {digest!r}")
-    data = (directory / f"{digest}.{ext}").read_bytes()
+    path = directory / f"{digest}.{ext}"
+    # Match the car and browser tile budget before reading a local mirror.
+    if ext == "zst" and path.stat().st_size > 4 << 20:
+        raise ValueError(f"Oversized regional tile {digest}.{ext}")
+    data = path.read_bytes()
     if hashlib.sha256(data).hexdigest()[:20] != digest:
         raise ValueError(f"Corrupt {digest}.{ext}")
     return data
@@ -65,8 +69,16 @@ def asset(directory, digest, ext="bin"):
 
 def check_live(city, load):
     """Cover the same square in z14 tiles, with frames the car can decode."""
-    region = City(**{f.name: city[f.name] for f in fields(City) if f.name in city})
-    expected = {(x, y) for x, y, _ in tiles(region)}
+    if set(city) == {"id", "live"}:
+        # A compact mirror carries only its explicit z14 inventory. A full
+        # source still has to cover the compiler's complete ownership area.
+        region = None
+        expected = {(x, y) for x, y, _ in city["live"]}
+        if not expected:
+            raise ValueError(f"Empty vector region {city['id']}")
+    else:
+        region = City(**{f.name: city[f.name] for f in fields(City) if f.name in city})
+        expected = {(x, y) for x, y, _ in tiles(region)}
     decoder = zstandard.ZstdDecompressor()
     for x, y, digest in city["live"]:
         if (x, y) not in expected:
@@ -81,9 +93,13 @@ def check_live(city, load):
                 raise ValueError(f"Invalid regional payload {x},{y}")
             payload = decoder.decompress(data, allow_extra_data=False)
             layers = vector_tile_pb2.tile.FromString(payload).layers
-            if len(payload) != size or not any(
-                layer.name == "coverage" and layer.extent == EXTENT and layer.features
-                for layer in layers
+            coverage = [layer for layer in layers if layer.name == "coverage"]
+            if (
+                len(payload) != size
+                or len(coverage) != 1
+                or coverage[0].extent != EXTENT
+                or not 1 <= len(coverage[0].features) <= 64
+                or any(f.type != 3 or not f.geometry for f in coverage[0].features)
             ):
                 raise ValueError(f"Missing regional coverage {x},{y}")
             if any(layer.name == "car" and layer.features for layer in layers):
@@ -98,6 +114,12 @@ def check_live(city, load):
     if expected:
         raise ValueError(f"Missing regional tiles {sorted(expected)}")
     return region
+
+
+def check_vectors(city, directory):
+    """Validate only the immutable compressed files read by the car."""
+    check_live(city, lambda digest, ext: asset(directory, digest, ext))
+    return sorted({(digest, "zst") for _, _, digest in city["live"]})
 
 
 def check_graph(data, side, radius=None, core=None):
@@ -117,8 +139,8 @@ def check_graph(data, side, radius=None, core=None):
         for node, point in ((a, xyz[:3]), (b, xyz[-3:])):
             if nodes.setdefault(node, point) != point:
                 raise ValueError(f"Inconsistent junction {node}")
-        points = np.asarray(xyz).reshape(-1, 3)[:, ::2]
-        if seam is not None and geo.dwithin(seam, geo.LineString(points), 1):
+        points = np.asarray(xyz).reshape(-1, 3)
+        if seam is not None and geo.dwithin(seam, geo.LineString(points[:, ::2]), 1):
             continuing.add(a)
         segments.append(np.stack([points[:-1], points[1:]], axis=1))
         neighbors[a].add(b)
@@ -146,8 +168,8 @@ def check_graph(data, side, radius=None, core=None):
     # Test both deck heights where an actual route crosses a seam. An asphalt
     # edge can run along the seam for many metres without crossing it.
     segments = np.concatenate(segments)
-    samples = [segments.reshape(-1, 2)]
-    for axis in range(2):
+    samples = [segments.reshape(-1, 3)]
+    for axis in (0, 2):
         a, b = segments[:, :, axis].T
         crossing = (a // side) != (b // side)
         start, end = a[crossing], b[crossing]
@@ -196,17 +218,24 @@ def decode(data, origin, capture=None):
     return ground + base, surfaces, header["props"]
 
 
-def support(roads, index, xz):
+def support(roads, index, xz, expected=None):
     """Look up the road plane beneath each graph or paint sample."""
-    (_, ids), distance = index.query_nearest(
-        geo.points(xz), all_matches=False, return_distance=True
-    )
-    if len(ids) != len(xz) or (distance > 3).any():
+    (sites, ids), distance = index.query_nearest(geo.points(xz), return_distance=True)
+    if len(ids) < len(xz) or (distance > 3).any():
         raise ValueError("Missing road surface")
     tri = roads[ids]
     delta = tri[:, 1:] - tri[:, :1]
     gradient = np.linalg.solve(delta[:, :, ::2], delta[:, :, 1:2])
-    height = tri[:, 0, 1] + ((xz[:, None, :] - tri[:, :1, ::2]) @ gradient).ravel()
+    height = tri[:, 0, 1] + ((xz[sites, None, :] - tri[:, :1, ::2]) @ gradient).ravel()
+    # At a bridge a single position can have two real road planes. Compare
+    # each graph sample and its paint with the corresponding deck.
+    if len(ids) > len(xz):
+        score = height if expected is None else abs(height - expected[sites])
+        order = np.lexsort((score, sites))
+        first = order[np.r_[True, np.diff(sites[order]) != 0]]
+        if len(first) != len(xz):
+            raise ValueError("Missing road surface")
+        height, distance = height[first], distance[first]
     # Skip extrapolation just outside thin border triangles after quantization.
     height[distance > 0] = np.nan
     return height
@@ -270,7 +299,7 @@ def check(city, directory):
     samples = check_graph(
         graph, side, region.radius if region.core else None, region.core_bounds()
     )
-    sites = geo.STRtree(geo.points(samples))
+    sites = geo.STRtree(geo.points(samples[:, ::2]))
     elevation = np.full(len(samples), np.nan)
     groups = defaultdict(list)
     for cell, (digest, start, size) in graph["tiles"].items():
@@ -300,7 +329,7 @@ def check(city, directory):
             index = geo.STRtree(geo.polygons(road[:, :, ::2]))
             bounds = geo.box(i * side, j * side, (i + 1) * side, (j + 1) * side)
             ids = sites.query(bounds)
-            y = support(road, index, samples[ids])
+            y = support(road, index, samples[ids, ::2], samples[ids, 1])
             seams += np.isfinite(elevation[ids]).sum()
             if (abs(elevation[ids] - y) > 3).any():
                 raise ValueError(f"Road step across tile {i},{j}")
@@ -309,7 +338,7 @@ def check(city, directory):
                 if name not in layers:
                     continue
                 paint = layers[name].mean(axis=1)
-                y = support(road, index, paint[:, ::2])
+                y = support(road, index, paint[:, ::2], paint[:, 1] - 2.1)
                 if (abs(paint[:, 1] - y - 2.1) > 3).any():
                     raise ValueError(f"Undraped paint at {i},{j}")
             for axis in range(2):
@@ -361,7 +390,10 @@ def main():
         if city not in cities:
             parser.error(f"Unknown city {city}")
         try:
-            check(cities[city], args.directory / city)
+            if set(cities[city]) == {"id", "live"}:
+                check_vectors(cities[city], args.directory / city)
+            else:
+                check(cities[city], args.directory / city)
         except ValueError as exc:
             raise ValueError(f"{city}: {exc}") from exc
 

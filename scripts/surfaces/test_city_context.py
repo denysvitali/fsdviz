@@ -440,7 +440,7 @@ class InventoryTests(unittest.TestCase):
 
 class LightingTests(unittest.TestCase):
     def test_world_frame_shadow_direction_and_contact(self):
-        city = replace(cities["zurich"], radius=256)
+        city = replace(cities["zurich"], radius=256, core=None, group=None)
         wall = replace(block(geo.box(18, 25, 38, 38)), height=25)
         scene = context.Context([wall], defaultdict(list))
         light = Light(city, scene)
@@ -500,16 +500,47 @@ class ContextTests(unittest.TestCase):
         roads = SimpleNamespace(
             lines=[], crossings=[], traction=SimpleNamespace(clipped=lambda zone: [])
         )
-        live = Live(replace(cities["zurich"], radius=256), roads, scene)
+        live = Live(
+            replace(cities["zurich"], radius=256, core=None, group=None), roads, scene
+        )
         names = set()
         for _, _, data in live.packs():
             tile = mvt.decode(zstandard.ZstdDecompressor().decompress(data))
             names.update(tile)
         self.assertEqual(names, {"coverage", *COURTS})
 
+    def test_waterfront_objects_and_ground_are_available_offline(self):
+        layers = defaultdict(
+            list, lake=[geo.box(-50, -50, 0, 20)], park=[geo.box(5, 5, 50, 20)]
+        )
+        scene = context.Context([], layers)
+        roads = SimpleNamespace(
+            lines=[], crossings=[], traction=SimpleNamespace(clipped=lambda zone: [])
+        )
+        live = Live(
+            replace(cities["zurich"], radius=256, core=None, group=None), roads, scene
+        )
+        live.prop("bench", 4, 0, 1, 1.57)
+        live.prop("rail", 2, 0, 0.8, -1.12)
+        live.prop("car", 8, 0, 1)
+        features = defaultdict(list)
+        for _, _, data in live.packs():
+            for key, layer in mvt.decode(
+                zstandard.ZstdDecompressor().decompress(data)
+            ).items():
+                features[key].extend(layer["features"])
+        self.assertEqual(set(features), {"coverage", "water", "park", "bench", "rail"})
+        self.assertEqual(
+            [f["properties"] for f in features["rail"]], [{"yaw": -1120, "length": 168}]
+        )
+        self.assertEqual([f["properties"] for f in features["bench"]], [{"yaw": 1570}])
+
     def test_canopy_quadkeys_match_map_extent(self):
         # A small grid around central Zurich fits within one or two COGs.
-        for city in [cities["zurich"], replace(cities["zurich"], radius=256)]:
+        for city in [
+            cities["zurich"],
+            replace(cities["zurich"], radius=256, core=None, group=None),
+        ]:
             expected = set()
             for x in (-city.radius - 12, city.radius + 12):
                 for z in (-city.radius - 12, city.radius + 12):
@@ -530,7 +561,7 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(expected, actual)
 
     def test_canopy_height_raster_surveys_and_road_clearance(self):
-        city = replace(cities["zurich"], radius=256)
+        city = replace(cities["zurich"], radius=256, core=None, group=None)
         size = city.radius + 12
         y, x = np.mgrid[-size:size, -size:size]
         # A broad peak crosses a processing boundary. The isolated high
@@ -560,7 +591,7 @@ class ContextTests(unittest.TestCase):
         self.assertAlmostEqual(max(p[-1] for p in props), 15)
 
     def test_continuous_canopy_only_fills_supported_gaps_in_mapped_woods(self):
-        city = replace(cities["zurich"], radius=256)
+        city = replace(cities["zurich"], radius=256, core=None, group=None)
         size = city.radius + 12
         forest = geo.box(-45, -45, 45, 45)
         path = geo.LineString([(0, -55), (0, 55)])
@@ -706,7 +737,7 @@ class ContextTests(unittest.TestCase):
 
 class SatelliteCanopyTests(unittest.TestCase):
     def test_correct_surveyed_offset_only_on_satellite_estimates(self):
-        city = replace(cities["zurich"], radius=256)
+        city = replace(cities["zurich"], radius=256, core=None, group=None)
         r = city.radius + 12
         raster = np.zeros((2 * r, 2 * r), np.float32)
         trees = []

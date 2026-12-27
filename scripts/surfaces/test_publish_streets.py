@@ -7,6 +7,7 @@ import unittest
 from dataclasses import asdict
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 import live
 import numpy as np
@@ -95,6 +96,83 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(catalog(self.out)["alpha"], self.new)
         self.assertTrue((self.out / photo).is_file())
 
+    def test_vector_mirror_omits_explorer_files_and_uninstalled_ride_endpoints(self):
+        self.new["rides"] = [{"to": "beta"}]
+        (self.b / "index.json").write_bytes(
+            compact({"version": 1, "cities": {"alpha": self.new}})
+        )
+        # A source prepared with just its vector data can still be installed.
+        for path in (self.b / "alpha").glob("*.bin"):
+            path.unlink()
+        store(self.b / "alpha", b"unreferenced", "zst")
+        publish([self.b], self.out, hardlink=True, vectors_only=True)
+        index = json.loads((self.out / "index.json").read_bytes())
+        self.assertEqual(
+            index,
+            {
+                "version": 1,
+                "cities": {"alpha": {"id": "alpha", "live": self.new["live"]}},
+            },
+        )
+        files = {f.name for f in (self.out / "alpha").iterdir()}
+        self.assertEqual(files, {f"{key}.zst" for _, _, key in self.new["live"]})
+        for name in files:
+            self.assertTrue(
+                (self.out / "alpha" / name).samefile(self.b / "alpha" / name)
+            )
+        publish([self.a, self.out], self.out, vectors_only=True)
+        self.assertEqual(list(catalog(self.out)), ["alpha", "beta"])
+        for file in (self.out / "beta").iterdir():
+            self.assertFalse(file.samefile(self.a / "beta" / file.name))
+        with self.assertRaisesRegex(ValueError, "vectors-only"):
+            publish([self.out], self.b)
+
+    def test_vector_mirror_never_downgrades_a_complete_release(self):
+        publish([self.a], self.out)
+        before = (self.out / "index.json").read_bytes()
+        with self.assertRaisesRegex(ValueError, "separate output"):
+            publish([self.out], self.out, vectors_only=True)
+        self.assertEqual((self.out / "index.json").read_bytes(), before)
+
+    def test_vector_export_respects_the_native_file_limits(self):
+        with (
+            patch("publish_streets.MAX_VECTOR_INDEX", 20),
+            self.assertRaisesRegex(ValueError, "Oversized vector index"),
+        ):
+            publish([self.b], self.out, vectors_only=True)
+        self.assertFalse(self.out.exists())
+        directory = self.out / "alpha"
+        directory.mkdir(parents=True)
+        name = f"{self.new['live'][0][2]}.zst"
+        (directory / name).symlink_to(self.b / "alpha" / name)
+        with self.assertRaisesRegex(ValueError, "symbolic link"):
+            publish([self.b], self.out, vectors_only=True)
+        self.assertFalse((self.out / "index.json").exists())
+
+    def test_invalid_vector_update_cannot_replace_installed_tiles(self):
+        publish([self.a], self.out, ["beta"], vectors_only=True)
+        index = self.out / "index.json"
+        before = index.read_bytes()
+        key = self.new["live"][0][2]
+        tile = self.b / "alpha" / f"{key}.zst"
+        tile.write_bytes(b"partial")
+        for reason in ["Corrupt", "Oversized"]:
+            if reason == "Oversized":
+                with tile.open("wb") as f:
+                    f.truncate((4 << 20) + 1)
+            with self.assertRaisesRegex(ValueError, reason):
+                publish([self.out, self.b], self.out, vectors_only=True)
+            self.assertEqual(index.read_bytes(), before)
+            self.assertFalse((self.out / "alpha").exists())
+
+    def test_vector_export_checks_original_ownership_before_stripping_metadata(self):
+        self.new["live"] = []
+        (self.b / "index.json").write_bytes(
+            compact({"version": 1, "cities": {"alpha": self.new}})
+        )
+        with self.assertRaisesRegex(ValueError, "Missing regional tiles"):
+            publish([self.b], self.out, vectors_only=True)
+
     def test_corrupt_update_leaves_running_catalog_and_files_intact(self):
         publish([self.a], self.out, ["alpha"])
         index = self.out / "index.json"
@@ -125,6 +203,8 @@ class PublisherTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Missing regional coverage"):
             publish([self.b], self.out)
+        with self.assertRaisesRegex(ValueError, "Missing regional coverage"):
+            publish([self.b], self.out, vectors_only=True)
         self.assertFalse((self.out / "index.json").exists())
 
     def test_illustrative_parking_never_reaches_the_car_renderer(self):

@@ -44,6 +44,27 @@ pub fn decode(tile: &[u8], out: &mut Details) {
     }
 }
 
+/// A regional tile doubles as an offline land map. Decode this last with a
+/// separate budget, so even a densely traced shoreline cannot displace paint,
+/// tram tracks or the carriageway.
+pub(super) fn cover(tile: &[u8], out: &mut Details) {
+    let points = out.land.points.len() + (1 << 15);
+    let rings = out.land.rings.len() + (1 << 12);
+    for (name, surface) in [
+        (b"water" as &[u8], Surface::Water),
+        (b"park", Surface::Grass),
+        (b"grass", Surface::Grass),
+        (b"wood", Surface::Wood),
+        (b"paving", Surface::Paving),
+    ] {
+        let Ok(Some(layer)) = layer(tile, name) else { continue };
+        for f in layer.features {
+            let Ok((3, _, geom)) = feature(f) else { continue };
+            let _ = out.land.polygon(geom, layer.scale, points, rings, Patch::new(0..0, surface));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -141,6 +141,40 @@ fn mapped_trees_and_hedges_stand_where_they_are() {
 }
 
 #[test]
+fn either_bank_supports_a_quay_railing_but_open_water_does_not() {
+    for ends in [[-Vec2::Y, Vec2::Y], [Vec2::Y, -Vec2::Y]] {
+        let bank = |p: Vec2| p.x < 1.25;
+        assert!(!on_water(Item::Railing, ends, bank));
+        assert!(on_water(Item::Bench, ends, bank));
+        assert!(on_water(Item::Railing, ends, |_| true));
+    }
+}
+
+#[test]
+fn furniture_belongs_to_one_chunk_and_both_ends_clear_the_street() {
+    use crate::scenery::region::{Fixture, Region};
+    let mut plan = wood();
+    plan.roads[0].width = 6.;
+    let furniture = vec![
+        Fixture { at: [25., -20.], half: [0., -0.04], kind: Item::Bollard },
+        Fixture { at: [50., -45.], half: [1., 0.], kind: Item::Bench },
+        Fixture { at: [70., -60.], half: [0., -1.05], kind: Item::Railing },
+        // The centre clears the road at -47 m but one end overlaps it.
+        Fixture { at: [32., -46.3], half: [0., 1.], kind: Item::Bench },
+        Fixture { at: [26., -50.], half: [0., -0.04], kind: Item::Bollard },
+        Fixture { at: [-10., -20.], half: [0., -1.05], kind: Item::Railing },
+    ];
+    let regional = Some(Region { bounds: [[-120., -120.], [120., 0.]], furniture, ..Default::default() });
+    let details = [(TILE, Rc::new(Details { regional, ..Default::default() }))];
+    let site = Site { plan: &plan, details: &details, canopy: None };
+    let (_, pieces) = plant(CHUNK, &site, &Photo::default());
+    assert_eq!(pieces.iter().map(|p| p.kind).collect::<Vec<_>>(),
+        [Item::Bollard, Item::Bench, Item::Railing].map(PieceKind::Furniture));
+    assert_eq!((pieces[1].a, pieces[1].b), (Vec2::new(49., -45.), Vec2::new(51., -45.)));
+    assert!((pieces[2].a.distance(pieces[2].b) - 2.1).abs() < 1e-5);
+}
+
+#[test]
 fn the_survey_owns_only_its_side_of_a_chunk_and_keeps_the_junction_clear() {
     use crate::scenery::region::Region;
     let plan = wood();

@@ -8,6 +8,7 @@ use crate::analysis::route::local_position;
 use crate::render::layers::buildings_mesh::{winds, Plan};
 use crate::scenery::details::{Class, Details, Fence};
 use crate::scenery::mvt::ground::{Areas, Patch, Surface};
+use crate::scenery::region::Item;
 use crate::scenery::TileId;
 use glam::Vec2;
 use std::rc::Rc;
@@ -93,13 +94,27 @@ pub enum Fate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PieceKind { Border(Fence), Furniture(Item) }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Piece {
     pub a: Vec2,
     pub b: Vec2,
-    pub kind: Fence,
+    pub kind: PieceKind,
     /// Metres from the start of the line, so posts keep their spacing.
     pub along: f32,
     pub root: Root,
+}
+
+/// The water mask includes a one-cell fringe on the bank. A railing
+/// stands in that fringe (26 cm from the quay in Lugano). Check for a
+/// dry bank on either side, outside the mask's 3x3 cells at 0.75 m.
+pub fn on_water(kind: Item, [a, b]: [Vec2; 2], wet: impl Fn(Vec2) -> bool) -> bool {
+    let mid = (a + b) * 0.5;
+    if !wet(mid) { return false; }
+    if kind != Item::Railing { return true; }
+    let side = (b - a).normalize_or_zero().perp() * 1.6;
+    wet(mid + side) && wet(mid - side)
 }
 
 /// Greenery in the aerial photo, one bit per cell. The first photo wins.
@@ -630,7 +645,7 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                     if !ground.holds(mid) || roads.iter().any(|r| r.beyond(mid) < gap) { continue; }
                     if *kind == Fence::Median && mapped(mid) { continue; }
                     if out.len() == PIECES { return out; }
-                    out.push(Piece { a, b, kind: *kind, along: along + length * i as f32 / n, root: Root::default() });
+                    out.push(Piece { a, b, kind: PieceKind::Border(*kind), along: along + length * i as f32 / n, root: Root::default() });
                     let r = random((mid.x * 8.) as i32 as u32, (mid.y * 8.) as i32 as u32);
                     if *kind == Fence::Hedge && r[0] < 0.4 && plants.len() < PLANTS {
                         let (at, height) = (a.lerp(b, r[1]), 1.5 + 0.5 * r[2]);
@@ -638,6 +653,23 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
                     }
                 }
             }
+        }
+    }
+    // A survey already cleared these against the measured road. Check
+    // the active map too, including tracks and both ends of each panel.
+    for (tile, details) in site.details {
+        let Some(region) = details.regional.as_ref().filter(|_| *tile == site.plan.tile) else { continue };
+        for fixture in &region.furniture {
+            let mid = Vec2::from(fixture.at);
+            if !ground.holds(mid) { continue; }
+            let half = Vec2::from(fixture.half);
+            let (a, b) = (mid - half, mid + half);
+            let margin = if fixture.kind == Item::Bench { 0.40 } else { 0.16 };
+            let blocked = |p: Vec2| roads.iter().any(|r| r.sidewalk > 1. && r.beyond(p) < margin)
+                || site.plan.clearance(p.to_array(), margin) < margin;
+            if blocked(mid) || fixture.kind != Item::Bollard && (blocked(a) || blocked(b)) { continue; }
+            if out.len() == PIECES { return out; }
+            out.push(Piece { a, b, kind: PieceKind::Furniture(fixture.kind), along: 0., root: Root::default() });
         }
     }
     out

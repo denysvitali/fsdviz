@@ -4,9 +4,11 @@ Later inputs replace earlier versions of the same city without moving it in
 the menu. Use --cities to choose an exact subset and menu order. To update a
 running site incrementally, list its streets directory as the first input.
 Older hashed files stay available to clients holding an earlier index.
+Use --vectors-only with a separate output to install only the z14 car tiles.
 
     python publish_streets.py --out /srv/streets /tmp/west /tmp/east
     python publish_streets.py --out /srv/streets /srv/streets /tmp/refresh
+    python publish_streets.py --vectors-only --out /srv/car /srv/streets
 """
 
 import argparse
@@ -16,7 +18,10 @@ import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from check_streets import asset, catalog, check, check_coverage
+from check_streets import asset, catalog, check, check_coverage, check_vectors
+
+# Keep in sync with the native regional reader in scenery/regional/mirror.rs.
+MAX_VECTOR_INDEX = 8 << 20
 
 
 def stage(source, target, hardlink):
@@ -30,7 +35,7 @@ def stage(source, target, hardlink):
     shutil.copyfile(source, target)
 
 
-def publish(sources, out, cities=None, hardlink=False):
+def publish(sources, out, cities=None, hardlink=False, *, vectors_only=False):
     selected = {}
     for root in sources:
         for slug, city in catalog(root).items():
@@ -42,21 +47,42 @@ def publish(sources, out, cities=None, hardlink=False):
     if missing:
         raise ValueError(f"Unknown cities: {', '.join(sorted(missing))}")
     release = {slug: selected[slug][0] for slug in names}
+    if vectors_only:
+        if out.is_symlink() or (out / "index.json").is_symlink():
+            raise ValueError("The vector mirror cannot use symbolic links")
+        if (out / "index.json").exists() and any(
+            set(item) != {"id", "live"} for item in catalog(out).values()
+        ):
+            raise ValueError("Use a separate output for the vector mirror")
+        # A local install may contain one endpoint of a published ride.
+        release = {
+            slug: {"id": slug, "live": city["live"]} for slug, city in release.items()
+        }
+    elif any(set(item) == {"id", "live"} for item in release.values()):
+        raise ValueError("Vector-only sources require --vectors-only")
     check_coverage(release)
+
+    data = {"version": 1, "cities": release}
+    encoded = json.dumps(data, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    if vectors_only and len(encoded) > MAX_VECTOR_INDEX:
+        raise ValueError("Oversized vector index, select a smaller set with --cities")
 
     out.mkdir(parents=True, exist_ok=True)
     # Use the destination filesystem so that each rename, including the
     # final index switch, is atomic even when the source is on another disk.
     with TemporaryDirectory(dir=out, prefix=".publish-") as directory:
         tmp = Path(directory)
-        for slug, city in release.items():
-            source = selected[slug][1]
+        validate = check_vectors if vectors_only else check
+        for slug in release:
+            city, source = selected[slug]
             target = out / slug
             if target.is_symlink():
                 raise ValueError(f"Expected a directory at {target}")
             (tmp / slug).mkdir()
-            for digest, ext in check(city, source):
+            for digest, ext in validate(city, source):
                 name = f"{digest}.{ext}"
+                if vectors_only and (target / name).is_symlink():
+                    raise ValueError(f"Unexpected symbolic link at {target / name}")
                 if (target / name).exists():
                     asset(target, digest, ext)
                     continue
@@ -64,10 +90,7 @@ def publish(sources, out, cities=None, hardlink=False):
                 asset(tmp / slug, digest, ext)
 
         index = tmp / "index.json"
-        data = {"version": 1, "cities": release}
-        index.write_text(
-            json.dumps(data, separators=(",", ":"), allow_nan=False) + "\n"
-        )
+        index.write_bytes(encoded)
         for slug in release:
             (out / slug).mkdir(exist_ok=True)
             for path in (tmp / slug).iterdir():
@@ -97,9 +120,20 @@ def main():
         action="store_true",
         help="Link immutable inputs on the same filesystem instead of copying",
     )
+    parser.add_argument(
+        "--vectors-only",
+        action="store_true",
+        help="Publish a compact z14 index and .zst tiles to a separate directory",
+    )
     args = parser.parse_args()
     try:
-        release = publish(args.sources, args.out, args.cities, args.hardlink)
+        release = publish(
+            args.sources,
+            args.out,
+            args.cities,
+            args.hardlink,
+            vectors_only=args.vectors_only,
+        )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(f"Published {', '.join(release)} in {args.out}")

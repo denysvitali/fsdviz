@@ -19,16 +19,42 @@ pub fn path(id: TileId) -> Option<&'static str> {
     entry(id).map(|t| t.1)
 }
 
-pub fn tile(scenery: &mut Scenery, id: TileId) -> TileState {
-    let Some((_, _, bytes)) = entry(id) else { return TileState::Missing };
-    if !bytes.is_empty() {
-        return TileState::Ready((*bytes).into());
+#[cfg(feature = "native")]
+mod mirror;
+
+pub(super) fn known(id: TileId) -> bool {
+    #[cfg(feature = "native")]
+    if mirror::known(id) {
+        return true;
     }
-    #[cfg(target_arch = "wasm32")]
+    path(id).is_some()
+}
+
+pub fn tile(scenery: &mut Scenery, id: TileId) -> TileState {
+    let Some(record) = entry(id) else { return TileState::Missing };
+    if !record.2.is_empty() {
+        return TileState::Ready(record.2.into());
+    }
+    #[cfg(all(target_arch = "wasm32", any(feature = "dashboard", feature = "capture")))]
+    {
+        use js_sys::{WebAssembly::Module, Uint8Array};
+        use wasm_bindgen::JsCast;
+
+        // Each compressed tile is its own section. Only a nearby tile
+        // enters this instance's memory, once, when its loader needs it.
+        let sections = Module::custom_sections(wasm_bindgen::module().unchecked_ref(), record.1);
+        if sections.length() == 1 {
+            let bytes = Uint8Array::new(&sections.get(0));
+            if bytes.length() <= 4 << 20 {
+                return TileState::Ready(bytes.to_vec().into());
+            }
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", not(any(feature = "dashboard", feature = "capture"))))]
     if scenery.online() {
         return scenery.optional(super::Source::Regional, id);
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "dashboard", feature = "capture"))]
     let _ = scenery;
     TileState::Missing
 }
@@ -60,16 +86,20 @@ pub fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
 /// job is in flight, so a GPS jump never leaves a backlog of old requests.
 #[cfg(feature = "native")]
 pub(super) mod worker {
-    use super::{entry, inflate, TileId};
+    use super::{entry, inflate, mirror, TileId};
     use crate::scenery::details::Details;
     use std::{sync::mpsc, task::Poll};
 
-    fn read(id: TileId) -> Option<Details> {
-        let data = inflate(entry(id)?.2)?;
+    fn decode(bytes: &[u8]) -> Option<Details> {
+        let data = inflate(bytes)?;
         let mut d = Details::default();
         crate::scenery::region::decode(&data, &mut d);
         d.regional.as_ref()?;
         Some(d)
+    }
+
+    pub(super) fn read(id: TileId, installed: Option<&mirror::Mirror>) -> Option<Details> {
+        installed.and_then(|m| m.read(id)).and_then(|bytes| decode(&bytes)).or_else(|| decode(entry(id)?.2))
     }
 
     pub struct Thread {
@@ -85,8 +115,9 @@ pub(super) mod worker {
             std::thread::Builder::new()
                 .name("regional".into())
                 .spawn(move || {
+                    let installed = mirror::installed();
                     while let Ok(id) = jobs.recv() {
-                        if finished.send((id, read(id))).is_err() {
+                        if finished.send((id, read(id, installed))).is_err() {
                             break;
                         }
                     }
@@ -120,7 +151,8 @@ pub(super) mod worker {
     impl Worker {
         pub fn poll(&mut self, id: TileId) -> Poll<Option<Details>> {
             self.0.get_or_init(Thread::start);
-            self.0.get_mut().and_then(Option::as_mut).and_then(|t| t.poll(id)).unwrap_or_else(|| Poll::Ready(read(id)))
+            // If the worker couldn't start, only the embedded data is safe to use here.
+            self.0.get_mut().and_then(Option::as_mut).and_then(|t| t.poll(id)).unwrap_or_else(|| Poll::Ready(read(id, None)))
         }
     }
 }

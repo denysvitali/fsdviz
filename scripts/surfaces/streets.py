@@ -52,13 +52,14 @@ def publish(directory, data, extension="bin"):
 
 def graph(roads, shared=False):
     nodes, names, records = {}, {}, []
+    decks = getattr(roads, "decks", {})
     for e, line in zip(roads.edges, roads.lines, strict=True):
         offsets = lanes(e)
         if e.corridor is not None:
             line = e.corridor.path
             offsets = (e.corridor.offset,) * 2
         xy = geo.get_coordinates(geo.segmentize(line, 8))
-        y = roads.terrain.level(xy)
+        y = decks.get(len(records), roads.terrain).level(xy)
         xyz = np.column_stack([xy[:, 0], y, xy[:, 1]])
         points = np.rint(xyz * 100).astype(int)
         records.append(
@@ -167,7 +168,7 @@ def cell(i, j, roads, scenery, light, cars, live):
             layers[name].append(values)
 
     def record(key, px, py, pz, angle, size=1):
-        live.prop(key, px, pz, size)
+        live.prop(key, px, pz, size, angle)
         light.prop(key, px, py, pz, angle, size)
         props.append(
             [

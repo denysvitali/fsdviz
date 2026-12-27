@@ -119,7 +119,7 @@ impl Redraw {
                 // or woods never bury OpenFreeMap rivers.
                 let detail = details.tiles.iter().filter_map(|(id, d)| {
                     let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
-                    (d.regional.is_none() && !mapped).then_some((*id, &d.land))
+                    (d.regional.is_some() || !mapped).then_some((*id, &d.land))
                 });
                 let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(detail);
                 let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
@@ -133,7 +133,7 @@ impl Redraw {
                 let before = self.painter.traced();
                 let detail = details.tiles.iter().filter_map(|(id, d)| {
                     let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
-                    (d.regional.is_none() && !mapped).then_some((*id, &d.land))
+                    (d.regional.is_some() || !mapped).then_some((*id, &d.land))
                 });
                 let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(detail);
                 let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {

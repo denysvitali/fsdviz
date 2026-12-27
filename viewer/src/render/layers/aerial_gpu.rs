@@ -596,7 +596,11 @@ impl SceneLayer for Aerial {
             (uniform.map_uv, uniform.far_uv) = (r.street_map.placement(&geo), r.street_map.beyond(&geo));
         }
         if let Some(shared) = &r.pavement {
-            (uniform.lanes, uniform.pavement[0]) = (shared.placement, if settled { 2. } else { 1. });
+            // Sign selects the material detail. Keep the same observed
+            // pavement and settled road at both quality settings.
+            let surface = if settled { 2. } else { 1. };
+            uniform.lanes = shared.placement;
+            uniform.pavement[0] = if fast { -surface } else { surface };
             uniform.pavement[1..].copy_from_slice(&handover.unwrap_or_default());
             // Looking back swaps the sides.
             let [right, left, far] = wake.unwrap_or_default();

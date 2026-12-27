@@ -1,4 +1,5 @@
 import unittest
+from collections import defaultdict
 from types import SimpleNamespace
 
 import mapbox_vector_tile as mvt
@@ -6,6 +7,7 @@ import numpy as np
 import shapely as geo
 import zstandard
 from city import City
+from city_context import Context
 from live import Live
 from traction import Track, Traction
 
@@ -46,7 +48,7 @@ class TractionTests(unittest.TestCase):
     def test_live_tiles_store_metres_as_millimetres(self):
         city = City("test", "Test", "CH", 47.3769, 8.5417, radius=256)
         roads = SimpleNamespace(lines=[], crossings=[], traction=self.trams)
-        live = Live(city, roads, SimpleNamespace(solids=geo.STRtree([]), cover={}))
+        live = Live(city, roads, Context([], defaultdict(list)))
         gauges = set()
         for _, _, data in live.packs():
             tile = mvt.decode(zstandard.ZstdDecompressor().decompress(data))

@@ -18,7 +18,7 @@ struct Aerial {
     points: array<vec4f, 24>,
     map_uv: array<vec4f, 2>, // scene x,z,1 -> local road texture u,v
     lanes: vec4f, // scene -> observed lanes (road.wgsl transforms), or zero
-    pavement: vec4f, // photographed asphalt (0 off, 1 on, 2 on the laid road of a replay); seen half widths and metres ahead where they end
+    pavement: vec4f, // asphalt (0 off, 1 on, 2 on a replay's laid road, negative in Fast), seen half widths and metres ahead where they end
     pose: vec4f, // car heading (cos, sin), east, north (metres)
     wake: vec4f, // manoeuvring 0..1, seen half widths and metres behind where they end
     pull_in: array<vec4f, 2>, // centre and axis, then half widths and fade
@@ -784,12 +784,12 @@ fn ground_coords(p: vec2f) -> vec2f {
 }
 
 fn textured() -> bool {
-    return aerial.pavement.x > 0.5;
+    return abs(aerial.pavement.x) > 0.5;
 }
 
 // On the 3D map of a recording, whose whole road is laid (laid.rs).
 fn settled() -> bool {
-    return aerial.pavement.x > 1.5;
+    return abs(aerial.pavement.x) > 1.5;
 }
 
 // Grey, matte and textured, as road.wgsl draws it beside the map.

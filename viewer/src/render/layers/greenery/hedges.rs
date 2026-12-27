@@ -2,6 +2,7 @@
 //! upright strips whose posts and rails are drawn in the shader.
 use super::super::env_gpu::{floats, Kit, Pipe};
 use crate::scenery::details::Fence;
+use crate::scenery::region::Item;
 use glam::Vec2;
 
 const LIMIT: usize = 1024;
@@ -9,7 +10,7 @@ const LIMIT: usize = 1024;
 const LEAST: f32 = 0.05;
 /// Along the profile: five faces of a quad, and a fan at either end.
 const FACES: u32 = 5;
-/// a.xz, b.xz; height, half width, kind, metres along the line, opacity.
+/// a.xz, b.xz; height, half width, kind, line station or base height, opacity.
 pub type Strip = [f32; 9];
 const ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
 
@@ -42,6 +43,36 @@ impl Strips {
     pub fn extend(&mut self, other: &Strips) {
         for (list, more) in self.0.iter_mut().zip(&other.0) {
             list.extend(&more[..more.len().min(LIMIT - list.len())]);
+        }
+    }
+
+    /// Reuse the extruded profiles and transparent rail pass. These kinds
+    /// follow the six Fence variants in hedges.wgsl. A bench gets room for
+    /// all four parts or none, after everything measured by the car.
+    pub fn furniture(&mut self, a: Vec2, b: Vec2, item: Item, shown: f32) {
+        const POST: f32 = 6.;
+        const SEAT: f32 = 7.;
+        const BACK: f32 = 8.;
+        const LEG: f32 = 9.;
+        const RAILING: f32 = 10.;
+        let list = &mut self.0[usize::from(item == Item::Railing)];
+        let count = if item == Item::Bench { 4 } else { 1 };
+        if shown <= 0.005 || list.len() + count > LIMIT { return; }
+        let mut part = |p: Vec2, q: Vec2, base, height, width, kind| {
+            list.push([p.x, p.y, q.x, q.y, height, width, kind, base, shown]);
+        };
+        match item {
+            Item::Bollard => part(a, b, 0., 0.82, 0.04, POST),
+            Item::Railing => part(a, b, 0., 1.08, 0., RAILING),
+            Item::Bench => {
+                let back = -(b - a).normalize_or_zero().perp();
+                part(a, b, 0.45, 0.06, 0.26, SEAT);
+                part(a + 0.24 * back, b + 0.24 * back, 0.51, 0.43, 0.026, BACK);
+                for t in [0.11, 0.89] {
+                    let p = a.lerp(b, t);
+                    part(p - 0.19 * back, p + 0.19 * back, 0., 0.45, 0.036, LEG);
+                }
+            }
         }
     }
 
@@ -151,6 +182,21 @@ impl Hedges {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bench_follows_the_recorded_axis_and_never_displaces_an_observation() {
+        use super::{Item, Strips, Vec2, LIMIT};
+        let mut strips = Strips::default();
+        strips.furniture(-Vec2::Y, Vec2::Y, Item::Bench, 0.75);
+        strips.furniture(-Vec2::X, Vec2::X, Item::Railing, 0.5);
+        assert_eq!((strips.0[0].len(), strips.0[1].len()), (4, 1));
+        assert_eq!(strips.0[0][1][..4], [0.24, -1., 0.24, 1.]);
+        assert_eq!(strips.0[1][0][8], 0.5);
+        strips.0[0].resize(LIMIT - 2, [0.; 9]);
+        let before = strips.clone();
+        strips.furniture(Vec2::X, Vec2::Y, Item::Bench, 1.);
+        assert_eq!(strips, before, "no partial bench when the existing batch is full");
+    }
+
     #[test]
     fn visibility_changes_coverage_without_rebuilding_the_profile() {
         use super::{Strips, Fence, Vec2};

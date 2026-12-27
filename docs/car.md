@@ -18,6 +18,27 @@ Run `mise exec -- pnpm run build:car` locally to generate `dist-car/`.
 The dashboard and native renderer include compressed regional vectors from
 `public/streets/index.json`. They decode only nearby tiles. The public browser
 streams the same files. The controller needs no extra messages or file routes.
+The dashboard and offline capture keep one named section per tile in the
+compiled Wasm module. Workers share that module and copy only the compressed
+tile they need into their own memory. Native builds put the tiles in the
+executable and decode them on a background thread.
+
+### Optional local street coverage
+
+To add or refresh coverage independently on a native installation, publish
+the vector layer into a separate local directory. The [street compiler](surfaces.md)
+validates the source and installs the new index last.
+
+```sh
+python scripts/surfaces/publish_streets.py --vectors-only --out /srv/car-streets public/streets
+```
+
+Set `FSDVIZ_STREETS=/srv/car-streets` in the environment of `fsd-apviz`.
+The worker opens the directory and pins one index per process. Restart the
+renderer to pick up a new index, and retain old hashed files until readers
+have restarted. Use real directories and files. The reader rejects symbolic
+links, duplicate coordinates, indexes over 8 MiB and tiles over 4 MiB. An
+unavailable or corrupt tile falls back to the embedded coverage.
 
 ## Contents
 

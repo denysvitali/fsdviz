@@ -17,6 +17,8 @@ import zstandard
 EXTENT = 1 << 17
 Z = 1 << 14
 COURTS = ("court_green", "court_red", "court_white")
+COVER = ("park", "grass", "wood", "paving")
+FITTINGS = ("post", "bench", "rail")
 
 
 def tiles(city):
@@ -94,6 +96,7 @@ class Live:
         self.shapes = defaultdict(list)
         self.points = []
         self.info = []
+        self.fittings = []
         for point, zebra, island, signals, yellow in roads.crossings:
             self.points.append(geo.Point(point))
             self.info.append(
@@ -120,13 +123,59 @@ class Live:
                     paint[key].intersection(asphalt).simplify(0.012)
                 )
 
-    def prop(self, kind, x, z, size):
+    def prop(self, kind, x, z, size, angle=0):
+        if kind in FITTINGS:
+            # Match the explorer's centimetre positions and milliradian yaw.
+            self.fittings.append(
+                (
+                    kind,
+                    round(x * 100),
+                    round(z * 100),
+                    round(angle * 1000),
+                    round(size * 100),
+                )
+            )
+            return
         if kind not in ("tree", "lamp"):
             return
         self.points.append(geo.Point(x, z))
         self.info.append(
             (kind, {"height": round(float(size), 1)} if kind == "tree" else {})
         )
+
+    def local_context(self, bounds):
+        """Static roadside objects and land parcels, separate from lane paint."""
+        layers = defaultdict(list)
+        lo_x, lo_z, hi_x, hi_z = bounds
+        for kind, x, z, yaw, size in self.fittings:
+            if lo_x <= x / 100 < hi_x and lo_z <= z / 100 < hi_z:
+                tags = {"yaw": yaw} if kind != "post" else {}
+                if kind == "rail":
+                    tags["length"] = round(size * 2.1)
+                layers[kind].append(
+                    {"geometry": geo.Point(x / 100, z / 100), "properties": tags}
+                )
+        zone = geo.box(*bounds).intersection(
+            geo.box(*([-self.city.radius] * 2 + [self.city.radius] * 2))
+        )
+        for name, index in [
+            ("water", self.scenery.water),
+            *((k, self.scenery.cover[k]) for k in COVER),
+        ]:
+            for i in sorted(index.query(zone)):
+                # Clip first so adjacent tiles retain identical shore points.
+                shape = index.geometries[i].intersection(zone)
+                for part in polygons(shape):
+                    if part.area > 0.25:
+                        layers[name].append(
+                            {
+                                "geometry": part.simplify(
+                                    0.06 if name == "water" else 0.2
+                                ),
+                                "properties": {},
+                            }
+                        )
+        return layers
 
     def packs(self):
         city, roads, scenery = self.city, self.roads, self.scenery
@@ -210,4 +259,5 @@ class Live:
                                 add(key, triangle)
                         else:
                             add(key, part)
+            layers.update(self.local_context(bounds))
             yield x, y, encode(layers, bounds)

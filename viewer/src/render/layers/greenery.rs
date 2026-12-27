@@ -23,12 +23,13 @@ mod layer {
     use super::super::env_gpu::Kit;
     use super::grove::{cards, growth, spread, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
-    use super::{plant::{Plant, Species}, planting::{occupied, Growing, Retaining}, Link};
+    use super::{plant::{PieceKind, Plant, Species}, planting::{occupied, Growing, Retaining}, Link};
     use crate::render::camera::Frustum;
-    use crate::render::frame::{Frame, SceneLayer};
+    use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::quality::{Quality, BROWSER_DETAIL};
     use crate::render::renderer::{Painter, Pavement, Renderer};
     use crate::scenery::details::Fence;
+    use crate::scenery::region::Item;
     use glam::{Vec2, Vec3, Vec3Swizzles};
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -45,6 +46,16 @@ mod layer {
     const SHADOW: f32 = 45.;
     /// What was measured lies nearer.
     const MEASURED: f32 = 60.;
+
+    /// Leave room for the car and for observed objects, including a
+    /// stationary vehicle between detections. Never create a track.
+    fn occupied_by_traffic(f: &Frame, mid: Vec2, radius: f32) -> bool {
+        if mid.x.abs() < 1.6 + radius && (-4.8 - radius..2.0 + radius).contains(&mid.y) { return true; }
+        f.tracks.iter().chain(&f.parked.missing).any(|t| {
+            let clear = radius + 0.5 * t.width.hypot(t.length).max(0.8);
+            mid.distance_squared(Vec2::new(-t.y, -t.x)) < clear * clear
+        })
+    }
 
     struct GreeneryPainter {
         kit: Kit,
@@ -104,6 +115,8 @@ mod layer {
         /// This frame's instances and those on the GPU.
         next: (Trees, Strips),
         drawn: (Trees, Strips),
+        /// Submitted last, so a crowded pavement cannot displace measured rails.
+        furniture: Vec<(Vec2, Vec2, Item, f32)>,
     }
 
     impl Greenery {
@@ -169,6 +182,7 @@ mod layer {
             trees.clear();
             strips.clear();
             strips.extend(&r.roadside);
+            self.furniture.clear();
             let mut borders = vec![];
             let mut woods = vec![];
             if let Some((pose, geo)) = grown {
@@ -185,12 +199,28 @@ mod layer {
                     trees.push([at.x, at.y, p.height, radius * spread(grown), f32::from(p.species as u8), p.seed, cards, grown]);
                 };
                 let raised = r.lift.placement[0][3];
+                let furniture = &mut self.furniture;
+                let furnishings = map && !fast && !f.layers.has(Toggle::SignalsOnly);
+                let (distance_limit, count_limit) = if r.live.is_some() { (55., 64) } else { (95., 192) };
+                let rows = r.street_map.placement(&geo);
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
-                    if matches!(p.kind, Fence::Wall | Fence::Hedge) && distance < FENCES + 6. { borders.push([a, b]); }
-                    if map && distance < FENCES && (distance < SHADOW || screen.visible(r.lift.grade.bend(Vec3::new(middle.x, 0.7, middle.y)), 4.)) {
-                        strips.push(a, b, p.kind, p.along, growth(0., distance, FENCES) * shown);
+                    if matches!(p.kind, PieceKind::Border(Fence::Wall | Fence::Hedge)) && distance < FENCES + 6. { borders.push([a, b]); }
+                    if !map || distance >= FENCES || (distance >= SHADOW && !screen.visible(r.lift.grade.bend(Vec3::new(middle.x, 0.7, middle.y)), 4.)) { return; }
+                    match p.kind {
+                        PieceKind::Border(kind) => strips.push(a, b, kind, p.along, growth(0., distance, FENCES) * shown),
+                        PieceKind::Furniture(item) => {
+                            if !furnishings || distance >= distance_limit || furniture.len() >= count_limit { return; }
+                            // A partial tile can arrive before the road below
+                            // it. Require the drawn kerb before adding detail.
+                            let gap = if item == Item::Bench { 0.48 } else { 0.24 };
+                            let dry = |p: Vec2| r.street_map.beyond_kerb(rows, p.to_array()).is_some_and(|d| d >= gap);
+                            if !dry(middle) || (item != Item::Bollard && (!dry(a) || !dry(b))) { return; }
+                            if super::plant::on_water(item, [a, b], |p| r.street_map.wet(rows, p.to_array())) { return; }
+                            if occupied_by_traffic(f, middle, a.distance(middle) + 0.24) { return; }
+                            furniture.push((a, b, item, growth(0., distance, distance_limit) * shown));
+                        }
                     }
                 };
                 let paved = r.pavement.as_ref().filter(|_| map);
@@ -230,6 +260,7 @@ mod layer {
                     trees.push([s.at.x, s.at.y, s.height, s.radius * spread(s.grown), f32::from(Species::Bush as u8), s.seed, cards, s.grown]);
                 }
             }
+            for &(a, b, item, shown) in &self.furniture { strips.furniture(a, b, item, shown); }
             trees.sort(Vec2::new(eye.x, eye.z));
 
             let painter = self.painter(r);

@@ -10,7 +10,10 @@ fn main() {
     println!("cargo:rerun-if-changed={}", catalog.display());
     let manifest: Value = serde_json::from_slice(&fs::read(catalog).unwrap()).unwrap();
     assert_eq!(manifest["version"], 1);
-    let bundled = ["NATIVE", "DASHBOARD", "CAPTURE"].iter().any(|key| env::var_os(format!("CARGO_FEATURE_{key}")).is_some());
+    // The native binary maps these bytes from disk. Dashboard and capture
+    // use Wasm custom sections so decoder workers don't each initialize a
+    // second copy of every region in their own linear memory.
+    let bundled = env::var_os("CARGO_FEATURE_NATIVE").is_some();
     let mut tiles = std::collections::BTreeMap::new();
     for (name, city) in manifest["cities"].as_object().unwrap() {
         assert!(name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-'));

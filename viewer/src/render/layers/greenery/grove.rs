@@ -1,7 +1,7 @@
 //! The chunks of vegetation around the car: planted a few per frame,
 //! nearest first, then placed in the scene by the map's registration.
 use super::crowns::Canopy;
-use super::plant::{plant, spot, street_tree, Fate, Photo, Piece, Plant, Root, Site, CELLS, CHUNK_ZOOM};
+use super::plant::{plant, spot, street_tree, Fate, Photo, Piece, PieceKind, Plant, Root, Site, CELLS, CHUNK_ZOOM};
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::open_road::{agreed, OpenRoad, TRUSTED};
 use crate::analysis::pose::PoseSample;
@@ -13,6 +13,7 @@ use crate::render::layers::barriers::Built;
 use crate::render::layers::buildings_mesh::Plan;
 use crate::render::layers::{laid::{course::Seen, trunks::Trunk}, street_map::StreetMap};
 use crate::scenery::{canopy::Leaves, details::{Details, Fence, Nearby}, snap::photo::Luma, tile, TileId};
+use crate::scenery::region::Item;
 use glam::{Mat4, Vec2, Vec3};
 use std::rc::Rc;
 
@@ -201,7 +202,7 @@ impl Grove {
                 Some(i) => {
                     let c = &mut self.chunks[i];
                     renew(&c.plants, &mut plants, |a, b| a.at == b.at, |p| &mut p.root);
-                    renew(&c.pieces, &mut pieces, |a, b| a.a == b.a && a.b == b.b, |p| &mut p.root);
+                    renew(&c.pieces, &mut pieces, |a, b| a.kind == b.kind && a.a == b.a && a.b == b.b, |p| &mut p.root);
                     (c.plants, c.pieces, c.known, c.stale) = (plants, pieces, known, false);
                 }
                 None => self.chunks.push(Chunk { id, centre: id.center(), plants, pieces, photo, known, stale: false, checked: false }),
@@ -302,7 +303,18 @@ impl Grove {
                 }
                 for p in c.pieces.iter_mut().filter(|p| p.root.fate == Fate::Stands) {
                     let at = place(&model, (p.a + p.b) * 0.5);
-                    if covered(at, match p.kind { Fence::Median => PAVED, Fence::GuardRail => -0.4, _ => 0.3 }) || recorded(at, p.kind, look.rails) || (look.spanned)(at, RAILING) || inside(at, 0.5) { p.root.fate = Fate::Cleared; }
+                    let blocked = match p.kind {
+                        PieceKind::Border(kind) => {
+                            let gap = match kind { Fence::Median => PAVED, Fence::GuardRail => -0.4, _ => 0.3 };
+                            covered(at, gap) || recorded(at, kind, look.rails)
+                        }
+                        PieceKind::Furniture(kind) => {
+                            let gap = if kind == Item::Bench { 0.48 } else { 0.24 };
+                            covered(at, gap) || recorded(at, Fence::Fence, look.rails)
+                                || kind != Item::Bollard && [p.a, p.b].iter().any(|q| covered(place(&model, *q), gap))
+                        }
+                    };
+                    if blocked || (look.spanned)(at, RAILING) || inside(at, 0.5) { p.root.fate = Fate::Cleared; }
                 }
             }
             // A new chunk is far away, where nothing has grown yet.

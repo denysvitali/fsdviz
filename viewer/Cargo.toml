@@ -39,12 +39,14 @@ required-features = ["native"]
 # The dashboard host has no public map directory. Bundle only the compact
 # vector subsets, keeping the same JS and native host contracts.
 dashboard = []
-native = ["dep:crc32fast", "dep:wgpu", "dep:pollster", "dep:image", "dep:raw-window-handle", "dep:x11rb"]
+native = ["dep:crc32fast", "dep:wgpu", "dep:pollster", "dep:image", "dep:raw-window-handle", "dep:x11rb", "dep:rustix", "dep:sha2"]
 # Local CLI only. Neither the site nor the car ships the capture driver.
 capture = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crc32fast = { version = "1.5", optional = true }
+rustix = { version = "1", default-features = false, features = ["fs", "std"], optional = true }
+sha2 = { version = "0.10", optional = true }
 wgpu = { version = "31", optional = true, default-features = false, features = ["std", "gles", "wgsl", "counters"] }
 pollster = { version = "0.4", optional = true }
 image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "webp"] }

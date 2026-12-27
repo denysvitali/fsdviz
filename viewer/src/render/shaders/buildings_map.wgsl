@@ -76,6 +76,15 @@ fn map_glass(input: BuildingOut, level: f32, tone: f32) -> vec3f {
     return sky * (0.62 + 0.5 * tone);
 }
 
+// The centre of a shopfront in the bottom atlas row. Keep the mip tied
+// to the pane's screen size, including the two panes either side of a mullion.
+fn shop_interior(uv: vec2f, pane: f32, unit: f32, seed: f32, texels: f32) -> vec3f {
+    let cell = floor(hash2(pane, unit, seed) * 4.0);
+    let at = clamp(uv, vec2f(0.0), vec2f(1.0));
+    let st = vec2f((cell + 0.17 + 0.66 * at.x) * 0.25, 0.985 - 0.19 * at.y);
+    return textureSampleLevel(facades, ortho_sampler, st, clamp(log2(texels), 0.0, 4.0)).rgb * 0.75;
+}
+
 // Ground floor of a shop wall: piers, glazing, a sign band.
 fn map_shop(input: BuildingOut, wall: vec3f, x: f32, h: f32, storey: f32, aa: vec2f, seed: f32) -> vec3f {
     let count = max(1.0, round(input.size.x / 3.6));
@@ -90,7 +99,19 @@ fn map_shop(input: BuildingOut, wall: vec3f, x: f32, h: f32, storey: f32, aa: ve
     let accent = mix(mix(vec3f(0.10, 0.13, 0.15), vec3f(0.30, 0.09, 0.07), step(0.55, sign_hue)), vec3f(0.08, 0.18, 0.15), step(0.8, sign_hue));
     let stone = wall * 0.72;
     var colour = mix(stone, accent, span(h, top + 0.12, top + 0.58, aa.y));
-    let glass = map_glass(input, h / top, hash2(bay, 2.0, seed));
+    var glass = map_glass(input, h / top, hash2(bay, 2.0, seed));
+    // Full daytime map. Only the view through the existing glass changes.
+    let seen = 1.0 - smoothstep(0.045, 0.18, max(aa.x, aa.y));
+    if (seen > 0.0 && glazed > 0.0 && top > 0.4 && night() == 0.0 && textureDimensions(facades).x > 1u) {
+        let s = sight_of(input);
+        let pane = 2.0 * at / pitch;
+        let size = vec2f(pitch * 0.5, top - 0.38);
+        let uv = vec2f(fract(pane), (h - 0.38) / size.y) - s.eye * 0.16 / size;
+        let texels = max(aa.x * 200.0 / size.x, aa.y * 250.0 / size.y);
+        let goods = shop_interior(uv, floor(pane), bay, seed, texels);
+        let facing = saturate(dot(s.normal, s.view));
+        glass = mix(glass, goods, seen * (0.40 + 0.43 * facing));
+    }
     colour = mix(colour, mix(glass, vec3f(0.09), 0.8 * bars), glazed);
     // Most windows stay dimly lit after closing.
     let on = step(hash2(unit, 5.0, seed), 0.7);
@@ -334,9 +355,10 @@ fn map_building(input: BuildingOut, n: vec3f, blur: vec2f) -> vec3f {
         colour = input.colour * select(0.6, 1.0, n.y > -0.5);
         if (recorded_light()) {
             colour = natural(colour);
-            if (input.size.y > 0.1 && abs(n.y) < 0.5) {
-                colour = balustrade(input, blur);
-            }
+        }
+        // Railing faces alone have dimensions. Slabs and trim stay solid.
+        if (input.size.y > 0.1 && abs(n.y) < 0.5 && (recorded_light() || (tile.params.y > 0.0 && dark == 0.0))) {
+            colour = balustrade(input, blur);
         }
     } else if (recorded_light()) {
         colour = street_wall(input, blur);
@@ -717,10 +739,8 @@ fn street_shop(input: BuildingOut, wall: vec3f, x: f32, storey: f32, aa: vec2f, 
     // A photographed room behind each pane, or a dim one.
     var goods = vec3f(0.055, 0.052, 0.048);
     if (textureDimensions(facades).x > 1u) {
-        let cell = floor(hash2(floor(along), unit, seed) * 4.0);
-        let st = vec2f((cell + 0.17 + 0.66 * fract(along)) * 0.25, 0.985 - 0.19 * clamp(at.y / top, 0.0, 1.0));
         let texels = max(aa.x * 200.0 / max(half_width / panes, 0.3), aa.y * 250.0 / top);
-        goods = textureSampleLevel(facades, ortho_sampler, st, clamp(log2(texels), 0.0, 4.0)).rgb * 0.75;
+        goods = shop_interior(vec2f(fract(along), at.y / top), floor(along), unit, seed, texels);
     }
     // The street's own light on the glass, more at a slant.
     let glance = pow(1.0 - saturate(dot(s.normal, s.view)), 3.0);
@@ -746,6 +766,10 @@ fn balustrade(input: BuildingOut, blur: vec2f) -> vec3f {
     let post = thin(min(input.facade.x, input.size.x - input.facade.x), 0.03, aa.x);
     if (draw < 0.75) {
         return vec3f(0.43, 0.42, 0.39) * mix(0.84, 1.0, smoothstep(0.0, 0.5, input.facade.y));
+    }
+    if (!recorded_light()) {
+        let pane = map_glass(input, input.facade.y / input.size.y, draw);
+        return mix(pane, input.colour, max(post, thin(edge, 0.035, aa.y)));
     }
     let mirror = mirrored(sight_of(input), 5.0, vec2f(0.0));
     lamplight = mirror.rgb * mirror.a * (1.0 - post);

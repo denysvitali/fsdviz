@@ -140,7 +140,7 @@ fn wanted((lat, lon): (f64, f64), road: &[(f64, f64)], more: f64, scope: Scope) 
         Scope::WithRegions => &[Theme::Region, Theme::Roads, Theme::Base],
         Scope::RegionsOnly => &[Theme::Region],
     };
-    let known = |(_, t, id): &(usize, Theme, TileId)| *t != Theme::Region || super::regional::path(*id).is_some();
+    let known = |(_, t, id): &(usize, Theme, TileId)| *t != Theme::Region || super::regional::known(*id);
     let mut all: Vec<_> = themes.iter().flat_map(|&t| near((lat, lon), REACH + DRIFT + more, t)).filter(known).collect();
     // Only used for ground cover around the car. No need to prefetch
     // along the future route or query the server for missing regions.
@@ -378,6 +378,9 @@ fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
             paint: region.paint.iter().filter(|p| w.touches(&p.points)).map(|p| super::region::Paint {
                 points: line(&p.points), yellow: p.yellow,
             }).collect(),
+            furniture: region.furniture.iter().filter(|p| w.holds(p.at)).map(|p| super::region::Fixture {
+                at: place(p.at), ..*p
+            }).collect(),
             // Buildings use the whole tile, never the moving cut.
             buildings: None,
         });
@@ -548,19 +551,22 @@ mod tests {
 
     #[test]
     fn measured_bounds_and_paint_project_to_the_same_local_frame() {
-        use super::super::region::{Paint, Region};
+        use super::super::region::{Fixture, Item, Paint, Region};
         for lat in [0., 46., 52., 80.] {
             let (lat, lon) = at(lat, 8.);
             let id = TileId::containing(lat, lon, 14);
             let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+            let seat = Fixture { at: [0.5, 0.5], half: [0.6, -0.8], kind: Item::Bench };
             let region = Region {
                 bounds: [corners[0], corners[2]],
                 paint: vec![Paint { points: corners.to_vec(), yellow: true }],
+                furniture: vec![seat],
                 buildings: None,
             };
             let all = Details { regional: Some(region), ..Details::default() };
             let local = cut(&all, id, id.center()).regional.unwrap();
             let [lo, hi] = local.bounds;
+            assert_eq!(local.furniture, [Fixture { at: [0., 0.], ..seat }]);
             assert!(lo[0] < 0. && lo[1] < 0. && hi[0] > 0. && hi[1] > 0.);
             assert!(local.paint[0].yellow);
             for (p, [u, v]) in local.paint[0].points.iter().zip(corners) {

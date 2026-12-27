@@ -10,8 +10,22 @@ pub struct Region {
     /// Covered rectangle, min then max. Leave the rest to the base map.
     pub bounds: [[f32; 2]; 2],
     pub paint: Vec<Paint>,
+    pub furniture: Vec<Fixture>,
     /// A measured tile may have no buildings. None means decoding failed.
     pub buildings: Option<Arc<Buildings>>,
+}
+
+/// Static map scenery. Never entered into a list of detected objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Item { Bollard, Bench, Railing }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fixture {
+    /// Tile coordinates until cut, like the trees and street lamps.
+    pub at: [f32; 2],
+    /// Centre to one end, always in east/north metres.
+    pub half: [f32; 2],
+    pub kind: Item,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -78,9 +92,10 @@ fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
     Ok(paint)
 }
 
-fn props(tile: &[u8], out: &mut Details) -> Result<()> {
+fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
     let mut remaining = 1 << 16;
-    for name in [b"tree" as &[u8], b"lamp", b"crossing"] {
+    let mut furniture = Vec::new();
+    for name in [b"tree" as &[u8], b"lamp", b"crossing", b"post", b"bench", b"rail"] {
         let Some(layer) = layer(tile, name)? else { continue };
         if layer.features.len() > remaining { return Err(Error::TooLarge); }
         remaining -= layer.features.len();
@@ -94,6 +109,7 @@ fn props(tile: &[u8], out: &mut Details) -> Result<()> {
             if ints.next().is_some() { return Err(bad); }
             checked(&[at])?;
             let mut height = 0.;
+            let (mut yaw, mut length) = (None, None);
             let mut crossing = Crossing { at, zebra: false, yellow: false, signals: false, island: false };
             layer.tags(tags, |key, v| match (key, v) {
                 (b"height", Value::Number(h)) if (0.0..=80.0).contains(&h) => height = h as f32,
@@ -101,16 +117,31 @@ fn props(tile: &[u8], out: &mut Details) -> Result<()> {
                 (b"yellow", Value::Bool(b)) => crossing.yellow = b,
                 (b"island", Value::Bool(b)) => crossing.island = b,
                 (b"signals", Value::Bool(b)) => crossing.signals = b,
+                (b"yaw", Value::Number(n)) if n.abs() <= 6284. && n.fract() == 0. => yaw = Some(n as f32 * 0.001),
+                (b"length", Value::Number(n)) if (10.0..=500.0).contains(&n) && n.fract() == 0. => length = Some(n as f32 * 0.01),
                 _ => {}
             })?;
             match name {
                 b"tree" => out.trees.push(Tree { at, height, conifer: false }),
                 b"lamp" => out.lamps.push(at),
-                _ => out.crossings.push(crossing),
+                b"crossing" => out.crossings.push(crossing),
+                b"post" => furniture.push(Fixture { at, half: [0., -0.04], kind: Item::Bollard }),
+                _ => {
+                    // Both the bench and the panel run along the explorer's
+                    // local +Z axis (south before rotation about +Y).
+                    let Some(yaw) = yaw else { continue };
+                    let (kind, span) = match (name, length) {
+                        (b"bench", _) => (Item::Bench, 2.),
+                        (b"rail", Some(length)) => (Item::Railing, length),
+                        _ => continue,
+                    };
+                    let (sin, cos) = yaw.sin_cos();
+                    furniture.push(Fixture { at, half: [sin * span * 0.5, -cos * span * 0.5], kind });
+                }
             }
         }
     }
-    Ok(())
+    Ok(furniture)
 }
 
 fn streets(tile: &[u8], out: &mut Details) -> Result<()> {
@@ -174,13 +205,14 @@ fn read(tile: &[u8]) -> Result<Details> {
     let bounds = coverage(tile)?;
     let paint = markings(tile)?;
     let mut out = Details::default();
-    props(tile, &mut out)?;
+    let furniture = props(tile, &mut out)?;
     streets(tile, &mut out)?;
     trams(tile, &mut out)?;
     surfaces::decode(tile, &mut out);
+    surfaces::cover(tile, &mut out);
     checked(&out.land.points)?;
     let buildings = overture::buildings(tile).ok().filter(|b| checked(&b.points).is_ok()).map(Arc::new);
-    out.regional = Some(Region { bounds, paint, buildings });
+    out.regional = Some(Region { bounds, paint, furniture, buildings });
     Ok(out)
 }
 
@@ -215,6 +247,50 @@ mod tests {
         body.push(40);
         body.extend(varint(1 << 17));
         nested(3, &body)
+    }
+
+    #[test]
+    fn street_furniture_keeps_its_metric_span_and_signed_orientation() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        // Signed zigzag -1571 mrad and unsigned 210 cm.
+        let west = [vec![48], varint(3141)].concat();
+        let span = [vec![40], varint(210)].concat();
+        tile.extend(one(b"post", 1, AT, &[]));
+        tile.extend(one(b"bench", 1, AT, &[(b"yaw", &west)]));
+        tile.extend(one(b"rail", 1, AT, &[(b"yaw", &[40, 0]), (b"length", &span)]));
+        let details = read(&tile).unwrap();
+        assert!(details.crossings.is_empty() && details.lamps.is_empty() && details.trees.is_empty());
+        let f = details.regional.unwrap().furniture;
+        assert_eq!(f.iter().map(|p| p.kind).collect::<Vec<_>>(), [Item::Bollard, Item::Bench, Item::Railing]);
+        assert_eq!(f[0].at, [0.25, 0.5]);
+        assert!((f[1].half[0] + 1.).abs() < 0.001 && f[1].half[1].abs() < 0.001);
+        assert_eq!(f[2].half, [0., -1.05]);
+    }
+
+    #[test]
+    fn incomplete_furniture_does_not_replace_the_underlying_street() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        tile.extend(one(b"rail", 1, AT, &[(b"yaw", &[40, 0]), (b"length", &[40, 0])]));
+        tile.extend(one(b"bench", 1, AT, &[]));
+        tile.extend(one(b"lamp", 1, AT, &[]));
+        let details = read(&tile).unwrap();
+        assert!(details.regional.unwrap().furniture.is_empty());
+        assert_eq!(details.lamps, [[0.25, 0.5]]);
+    }
+
+    #[test]
+    fn offline_lakes_and_parks_share_car_coordinates_without_creating_streets() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        for layer in [b"wood" as &[u8], b"grass", b"water", b"park", b"paving"] {
+            tile.extend(one(layer, 3, RECT, &[]));
+        }
+        let details = read(&tile).unwrap();
+        assert!(details.roads.is_empty());
+        assert!(details.regional.unwrap().paint.is_empty());
+        let materials: Vec<_> = details.land.patches.iter().map(|p| p.surface).collect();
+        assert_eq!(materials, [Surface::Water, Surface::Grass, Surface::Grass, Surface::Wood, Surface::Paving]);
+        assert_eq!(details.land.points[0], [0., 0.]);
+        assert_eq!(details.land.points[2], [0.5, 1.]);
     }
 
     #[test]
