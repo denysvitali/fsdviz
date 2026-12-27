@@ -56,6 +56,28 @@ class BorderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Disconnected"):
             check_graph(data, 25600)
 
+    def test_short_road_crosses_the_owned_core_but_stays_in_the_apron(self):
+        main = SimpleNamespace(a=1, b=2, points=[(-30, 0), (30, 0)])
+        spur = SimpleNamespace(a=3, b=4, points=[(44, 5), (58, 5)])
+        isolated = SimpleNamespace(a=5, b=6, points=[(10, 8), (12, 8)])
+        core = (-50, -50, 50, 50)
+        edges = [main, spur, isolated]
+        self.assertEqual(connected(edges, 100), [main])
+        self.assertEqual(connected(edges, 100, core), [main, spur])
+        data = {
+            "names": ["Main"],
+            "edges": [
+                [1, 2, 0, 0, 600, [-3000, 0, 0, 3000, 0, 0]],
+                [3, 4, 0, 0, 600, [4400, 0, 500, 5800, 0, 500]],
+            ],
+        }
+        check_graph(data, 25600, 100, core)
+        with self.assertRaisesRegex(ValueError, "Disconnected"):
+            check_graph(data, 25600, 100)
+        data["edges"].append([5, 6, 0, 0, 600, [1000, 0, 800, 1200, 0, 800]])
+        with self.assertRaisesRegex(ValueError, "Disconnected"):
+            check_graph(data, 25600, 100, core)
+
     def test_an_enclave_changes_road_paint_and_car_crossing_at_the_same_point(self):
         city = City("border", "Border", "CH", 46, 9)
         outside = geo.box(-100, -100, 100, 100)

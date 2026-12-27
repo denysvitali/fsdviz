@@ -18,6 +18,7 @@ import { dragView, panorama } from "./controls";
 import { district, prepare } from "./district";
 import { minimap } from "./minimap";
 import { at, Journey, Network, turnAngle } from "./network";
+import { listRides, loadRide, type Ride } from "./ride";
 import { loadGraph, Stream } from "./stream";
 import "../explore.css";
 import "./view.css";
@@ -34,6 +35,7 @@ root.innerHTML = `
   <section class="glass panel" id="destinations" hidden>
     <h2>Explore streets</h2>
     <div id="cities"></div>
+    <div id="rides"></div>
     <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
     <form id="go"><label for="find">Jump to a street</label>
       <div><input id="find" type="search" autocomplete="off" list="streets" required><button>Go</button></div>
@@ -53,6 +55,7 @@ root.innerHTML = `
     <button id="expand" aria-label="Show all streets" aria-expanded="false">⤢</button>
   </aside>
   <section id="drive" class="glass" aria-label="Street controls">
+    <button id="tour" hidden title="Leave the route and explore freely"></button>
     <header><strong id="road"></strong><span id="distance"></span></header>
     <div id="choices" aria-label="Next turn"></div>
     <div class="motion">
@@ -86,10 +89,19 @@ const localCredits: Record<string, string> = {
 function describe() {
   document.title = city.name + " streets · FSD Replay";
   el("places").textContent = city.name + " ▾";
+  const countries = city.countries ?? [city.country];
+  listRides(
+    el("rides"),
+    regions.filter((c) => (c.group ?? c.id) === (city.group ?? city.id)),
+    true,
+  );
   const sources = [
     localCredits[city.group ?? city.id],
-    city.country === "CH" && "© swisstopo · FSO GWR · WSL / FOEN",
-    ["como", "stuttgart", "ljubljana"].includes(city.group ?? city.id) && "© Meta / WRI · CC BY 4.0",
+    countries.includes("CH") && "© swisstopo · FSO GWR · WSL / FOEN",
+    city.group === "lugano" && countries.includes("IT") && localCredits.como,
+    city.group === "como" && countries.includes("CH") && localCredits.lugano,
+    ["como", "lugano", "stuttgart", "ljubljana"].includes(city.group ?? city.id) &&
+      "© Meta / WRI · CC BY 4.0",
   ];
   el("local-credits").textContent = sources
     .filter(Boolean)
@@ -98,15 +110,18 @@ function describe() {
   el("extent").textContent = city.group
     ? `${city.km.toFixed(1)} km in this section · Connecting streets load as you ride`
     : `${city.km.toFixed(1)} km of streets · ${((city.radius * 2) / 1000).toFixed(1)} km across`;
+  for (const button of el("cities").querySelectorAll("button")) {
+    button.setAttribute("aria-current", String(button.dataset.place === (city.group ?? city.id)));
+  }
 }
-describe();
 for (const region of destinations(regions)) {
   const choice = document.createElement("button");
   choice.textContent = region.name;
-  choice.setAttribute("aria-current", String((region.group ?? region.id) === (city.group ?? city.id)));
+  choice.dataset.place = region.group ?? region.id;
   choice.onclick = () => location.assign(link(region.id));
   el("cities").append(choice);
 }
+describe();
 status.textContent = "Loading " + city.name + "…";
 const graph = await loadGraph(city);
 let network = new Network(graph);
@@ -125,6 +140,9 @@ const play = el("play"),
   panel = el("destinations"),
   choices = el("choices");
 const search = el<HTMLInputElement>("find");
+const tour = el("tour");
+let guide: Ride | undefined;
+let note = "";
 const inset = () => minimap(city, network, el<HTMLCanvasElement>("mini"), (position) => jump(position));
 let mini = inset();
 const keys = new Set<string>();
@@ -178,7 +196,8 @@ function crossBoundary() {
         redraw();
       });
   }
-  if (!neighbor.enter || !crossing.data) return;
+  if (!neighbor.enter) return;
+  if (!crossing.data) return !!guide || !crossing.retryAt;
   const data = crossing.data;
   const next = trip.transfer(data.network, (pos) => project(target, coordinates(city, pos)));
   if (!next) return;
@@ -207,6 +226,29 @@ function stop() {
   ride(false);
 }
 
+function leave(message = "") {
+  guide = undefined;
+  note = message;
+  bookmark = "";
+  redraw();
+}
+tour.onclick = () => leave();
+
+function move(metres: number) {
+  if (metres < 0) leave();
+  if (!guide) {
+    if (!trip.advance(metres)) stop();
+    return;
+  }
+  const state = guide.advance(trip, city, metres);
+  if (state !== "moving") {
+    stop();
+    leave(
+      state === "arrived" ? "Arrived in " + guide.route.destination : "Route interrupted · Explore freely",
+    );
+  }
+}
+
 function showPanel(open: boolean) {
   panel.hidden = !open;
   el("places").setAttribute("aria-expanded", String(open));
@@ -230,6 +272,7 @@ function expand(open: boolean) {
 }
 
 function jump(position: Position, heading?: number) {
+  leave();
   stop();
   showPanel(false);
   expand(false);
@@ -252,11 +295,34 @@ function start() {
   }
 }
 
+async function begin() {
+  const id = params.get("tour");
+  if (!id) return start();
+  const item = city.rides?.find((r) => r.to === id || r.file === id);
+  if (item) {
+    try {
+      const route = await loadRide(city, item);
+      const [lat, lon, bearing] = route.route.start;
+      jump(project(city, { lat, lon }), bearing);
+      guide = route;
+      ride(true);
+      return;
+    } catch (error) {
+      console.warn("Ride unavailable", error);
+    }
+  }
+  start();
+  leave("Route unavailable · Explore freely");
+}
+
 const angleIcon = (angle: number) =>
   Math.abs(angle) < 0.46 ? "↑" : angle < 0 ? (angle < -1.1 ? "←" : "↖") : angle > 1.1 ? "→" : "↗";
 function turns() {
   const decision = trip.junction();
   const road = trip.road;
+  const banner = guide ? `To ${guide.route.destination} · ${guide.remaining.toFixed(1)} km` : note;
+  tour.hidden = !banner;
+  if (banner && tour.textContent !== banner) tour.textContent = banner;
   if (el("road").textContent !== road) el("road").textContent = road;
   const count = decision?.options.length ?? 0;
   let hint = "";
@@ -288,6 +354,7 @@ function turns() {
     name.textContent = option.edge.name || "Unnamed";
     button.append(symbol, name);
     button.onclick = () => {
+      leave();
       trip.choose(i);
       redraw();
     };
@@ -296,33 +363,35 @@ function turns() {
 }
 
 function forward(distance: number) {
-  if (!trip.advance(distance)) stop();
+  move(distance);
   redraw();
 }
 
 function draw(time: number) {
   frame = 0;
+  if (!trip) return;
   const elapsed = previous ? Math.min(0.1, (time - previous) / 1000) : 0;
   previous = time;
   const key = (name: string) => Number(keys.has(name));
   const moving = key("w") - key("s") + held;
   if (ready && (moving || cruise)) {
-    if (!trip.advance(elapsed * speed * (moving ? moving * 9 : 7))) stop();
+    move(elapsed * speed * (moving ? moving * 9 : 7));
   }
-  crossBoundary();
+  const transitioning = crossBoundary();
+  guide?.select(trip, city);
   const p = trip.camera();
   const heading = p.bearing * radians + yaw;
   camera.position.set(p.x, p.y + 2.35, p.z);
   camera.rotation.set(pitch, -heading, 0, "YXZ");
   const state = world.update(camera);
-  ready = state.ready;
+  ready = state.ready && !transitioning;
   el("retry").hidden = !state.errors && !crossing?.retryAt;
-  status.hidden = !state.remaining;
-  status.classList.toggle("streaming", ready);
-  status.textContent = ready ? "Loading nearby streets…" : "Loading " + city.name + "…";
+  status.hidden = !state.remaining && (!transitioning || !!crossing?.retryAt);
+  status.classList.toggle("streaming", state.ready);
+  status.textContent = state.ready ? "Loading nearby streets…" : "Loading " + city.name + "…";
   // During the first batch, draw as soon as the camera cell arrives. Avoid
   // recompiling shadows for every distant cell while the camera is stationary.
-  if (ready) {
+  if (state.ready) {
     if (state.update) renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, camera);
   }
@@ -334,7 +403,7 @@ function draw(time: number) {
   const bearing = heading * degrees;
   compare.href = panorama(here, camera);
   overview.href = `?map#17/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/${bearing.toFixed(1)}/55`;
-  if ((!cruise && !moving) || time - savedAt > 800) {
+  if (!guide && ((!cruise && !moving) || time - savedAt > 800)) {
     const target = point(here, bearing);
     if (target !== bookmark) {
       history.replaceState(null, "", link(city.id) + "#" + target);
@@ -399,6 +468,7 @@ el("reset").onclick = () => {
 };
 el("turn").onclick = () => {
   stop();
+  leave();
   trip.turnAround();
   yaw = 0;
   redraw();
@@ -464,6 +534,7 @@ window.onkeydown = (e) => {
     if (!e.repeat) forward(action === "w" ? 1 : -1);
   }
   if ((action === "a" || action === "d") && !e.repeat) {
+    leave();
     e.preventDefault();
     const turn = trip.junction();
     if (turn?.options.length)
@@ -479,5 +550,5 @@ window.onkeyup = (e) => {
 window.onblur = stop;
 window.onhashchange = start;
 window.onresize = resize;
-start();
+await begin();
 resize();

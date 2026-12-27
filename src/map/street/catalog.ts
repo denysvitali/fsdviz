@@ -1,5 +1,11 @@
 // Both the overview and the street camera use the compiler's scaled Mercator grid.
-export type RideLink = { to: string; name: string; km:number; start:[number,number,number]; file: string };
+export type RideLink = {
+  to: string;
+  name: string;
+  km: number;
+  start: [number, number, number];
+  file: string;
+};
 export type City = {
   rides?: RideLink[];
   id: string;
@@ -15,6 +21,7 @@ export type City = {
   horizon: number;
   photo: string;
   surface?: string;
+  skyline?: string;
   shade: string;
   elevation: string;
   core?: [number, number, number, number];

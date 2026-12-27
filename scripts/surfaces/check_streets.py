@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import shapely as geo
+import skyline
 import zstandard
 from city import TILE, City
 from google.protobuf.message import DecodeError
@@ -40,6 +41,9 @@ def check_coverage(cities):
     """The native renderer indexes one regional source per z14 tile."""
     owners = {}
     for slug, city in cities.items():
+        for ride in city.get("rides", []):
+            if ride["to"] not in cities:
+                raise ValueError(f"Unpublished ride destination in {slug}")
         for x, y, _ in city["live"]:
             if any(type(n) is not int or not 0 <= n < Z for n in (x, y)):
                 raise ValueError(f"Invalid z14 tile {x},{y} in {slug}")
@@ -93,14 +97,17 @@ def check_live(city, load):
             raise ValueError(f"Corrupt regional tile {x},{y}") from exc
     if expected:
         raise ValueError(f"Missing regional tiles {sorted(expected)}")
+    return region
 
 
-def check_graph(data, side, radius=None):
+def check_graph(data, side, radius=None, core=None):
     # Connectivity ignores travel restrictions. One-way streets may end at
     # the coverage boundary. Every endpoint must still identify a single site.
     segments = []
     nodes = {}
     neighbors = defaultdict(set)
+    seam = geo.box(*(np.asarray(core) * 100)).boundary if core is not None else None
+    continuing = set()
     for edge in data["edges"]:
         a, b, one_way, name, width, xyz = edge[:6]
         if one_way not in (0, 1) or width <= 0 or not 0 <= name < len(data["names"]):
@@ -111,6 +118,8 @@ def check_graph(data, side, radius=None):
             if nodes.setdefault(node, point) != point:
                 raise ValueError(f"Inconsistent junction {node}")
         points = np.asarray(xyz).reshape(-1, 3)[:, ::2]
+        if seam is not None and geo.dwithin(seam, geo.LineString(points), 1):
+            continuing.add(a)
         segments.append(np.stack([points[:-1], points[1:]], axis=1))
         neighbors[a].add(b)
         neighbors[b].add(a)
@@ -126,6 +135,8 @@ def check_graph(data, side, radius=None):
             node = pending.pop()
             x, _, z = nodes[node]
             if radius is not None and max(abs(x), abs(z)) >= radius * 100 - 1:
+                touches = True
+            if node in continuing:
                 touches = True
             pending.extend(neighbors.pop(node, ()))
         if not touches:
@@ -146,7 +157,7 @@ def check_graph(data, side, radius=None):
     return np.unique(np.rint(np.concatenate(samples)), axis=0)
 
 
-def decode(data, origin):
+def decode(data, origin, capture=None):
     """Mirror the browser layout, keeping all positions in integer centimetres."""
     size = struct.unpack_from("<I", data)[0]
     header = json.loads(data[4 : 4 + size])
@@ -175,6 +186,8 @@ def decode(data, origin):
         index = read(count).view(np.uint16)
         if not count or count % 3 or index.max() >= unique:
             raise ValueError(f"Invalid {key} triangle indices")
+        if capture is not None:
+            capture(key, vertex, index, base)
         if key in ("asphalt", "white", "yellow"):
             xyz = vertex[:3].T * [2, 1, 2] + [origin[0], base, origin[1]]
             surfaces[key] = xyz[index].reshape(-1, 3, 3)
@@ -218,7 +231,30 @@ def check(city, directory):
         and city["horizon"] >= city["radius"]
     ):
         raise ValueError(f"Invalid metadata for {city['id']}")
-    check_live(city, load)
+    region = check_live(city, load)
+    if "skyline" in city:
+        skyline.check(gzip.decompress(load(city["skyline"])), city["radius"])
+    for item in city.get("rides", []):
+        route = json.loads(gzip.decompress(load(item["file"])))
+        if (
+            item["name"] != route["destination"]
+            or item["start"] != route["start"]
+            or item["km"] != route["km"]
+            or not 0 < route["km"]
+            or len(route["start"]) != 3
+            or len(route["arrival"]) != 2
+            or not np.isfinite(route["start"] + route["arrival"]).all()
+        ):
+            raise ValueError("Inconsistent ride metadata")
+        for lat, lon, way, flip in route["turns"]:
+            if not (
+                -85 < lat < 85
+                and -180 <= lon <= 180
+                and type(way) is int
+                and way > 0
+                and type(flip) is bool
+            ):
+                raise ValueError("Invalid ride instruction")
     graph = json.loads(gzip.decompress(load(city["graph"])))
     if len(gzip.decompress(load(city["elevation"]))) != 385 * 385 * 2:
         raise ValueError("Bad horizon size")
@@ -231,7 +267,9 @@ def check(city, directory):
             image.load()
     n = city["radius"] // city["tile"]
     side = city["tile"] * 100
-    samples = check_graph(graph, side, city["radius"] if city.get("core") else None)
+    samples = check_graph(
+        graph, side, region.radius if region.core else None, region.core_bounds()
+    )
     sites = geo.STRtree(geo.points(samples))
     elevation = np.full(len(samples), np.nan)
     groups = defaultdict(list)

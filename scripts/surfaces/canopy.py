@@ -96,7 +96,7 @@ def sample(source, city):
     return pixels
 
 
-def write(city, folder, values, *, estimated_canopy=None):
+def write(city, folder, values, *, estimated_canopy=None, filled=None):
     """Save a sampled city window or a mosaic on the same metre grid."""
     if values.shape != (2 * city.radius + 24,) * 2:
         raise ValueError("Incorrect vegetation height extent")
@@ -119,25 +119,48 @@ def write(city, folder, values, *, estimated_canopy=None):
         crs="EPSG:3857",
         transform=transform(city, values.shape[0] // 2),
         dtype="float32",
-        count=1,
+        count=2 if filled is not None else 1,
         nodata=-1,
         compress="DEFLATE",
         predictor=3,
         tiled=True,
+        interleave="band",
     ) as dataset:
         dataset.write(values, 1)
         dataset.set_band_unit(1, "m")
         if estimated_canopy:
             dataset.update_tags(estimated_canopy=estimated_canopy)
+        if filled is not None:
+            # Keep provenance in the same atomic file as the heights. The
+            # compiler only aligns satellite estimates to mapped trunks.
+            dataset.update_tags(canopy_fill="CHMv2")
+            dataset.set_band_description(2, "CHMv2 estimate (1) or original (0)")
+            for _, window in dataset.block_windows(2):
+                dataset.write(filled[window.toslices()], 2, window=window)
     pending.replace(destination)
 
 
-def stage(source, city, folder, scale=1.0):
+def stage(source, city, folder, scale=1.0, *, fill_meta=False):
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("The source height scale must be a positive multiplier")
+    if Path(source).is_dir():
+        source = Path(source) / f"{city.id}.tif"
     heights = sample(source, city)
     if scale != 1:
         np.multiply(heights, scale, out=heights, where=heights >= 0)
+    if fill_meta and heights.min() < 0:
+        estimates = meta(city)
+        # Zero is a surveyed absence of trees. Only nodata may be filled.
+        filled = (heights < 0) & (estimates >= 0)
+        np.copyto(heights, estimates, where=filled)
+        del estimates
+        if filled.any():
+            print(f"{city.id} {filled.mean():.1%} filled by CHMv2", flush=True)
+            if filled.all():
+                write(city, folder, heights, estimated_canopy="CHMv2")
+            else:
+                write(city, folder, heights, filled=filled)
+            return
     write(city, folder, heights)
 
 
@@ -278,6 +301,49 @@ def fill(candidates, points, woods, paths):
     )
 
 
+def sites(pixels, woods):
+    detected = np.array(list(peaks(pixels))).reshape(-1, 3)
+    extra = dense_sites(pixels) if len(woods) else None
+    return detected, extra
+
+
+def blended_sites(data, city, nearby, woods):
+    """Process the two sources independently on the exact staging grid.
+
+    A satellite peak across a seam must neither suppress a survey maximum
+    nor shift a measured tree. Reuse one height buffer for both passes.
+    """
+    radius = city.radius + 12
+    if (
+        data.count != 2
+        or data.shape != (2 * radius, 2 * radius)
+        or data.crs != "EPSG:3857"
+        or data.transform != transform(city, radius)
+    ):
+        raise ValueError(f"Misregistered blended canopy for {city.id}")
+    pixels = data.read(1)
+    filled = data.read(2, out_dtype="uint8").view(bool)
+    valid = pixels >= 0
+    pixels[~filled] = -1
+    estimates, dense = sites(pixels, woods)
+    if nearby and len(estimates):
+        register(estimates, nearby, city.radius, dense)
+    data.read(1, out=pixels)
+    pixels[filled] = -1
+    observed, extra = sites(pixels, woods)
+
+    def merge(original, interpolated):
+        # A displaced estimate can fall back onto the measured side.
+        col, row = np.floor(interpolated[:, :2] + radius).astype(int).T
+        inside = (col >= 0) & (row >= 0) & (col < len(filled)) & (row < len(filled))
+        estimated = interpolated[inside][filled[row[inside], col[inside]]]
+        return np.concatenate([original, estimated])
+
+    if extra is not None:
+        extra = merge(extra, dense)
+    return pixels, valid, merge(observed, estimates), extra
+
+
 def combine(
     city,
     folder,
@@ -310,20 +376,22 @@ def combine(
     source = stem.with_suffix(".tif")
     if not source.exists():
         return None
-    pixels = sample(source, city)
-    valid = pixels >= 0
+    trees = [i for i, p in enumerate(points) if p[1] == "tree"]
+    nearby = cKDTree([points[i][0] for i in trees]) if trees else None
+    with rasterio.Env(GDAL_CACHEMAX=32 * 1024 * 1024), rasterio.open(source) as data:
+        estimated = data.tags().get("estimated_canopy")
+        if data.tags().get("canopy_fill") == "CHMv2":
+            pixels, valid, detected, extra = blended_sites(data, city, nearby, woods)
+        else:
+            pixels = sample(source, city)
+            valid = pixels >= 0
+            detected, extra = sites(pixels, woods)
+            if estimated == "CHMv2" and nearby and len(detected):
+                register(detected, nearby, city.radius, extra)
     if not valid.any():
         raise ValueError(f"No matching height observations in {source}")
-    detected = np.array(list(peaks(pixels))).reshape(-1, 3)
-    extra = dense_sites(pixels) if len(woods) else None
-    trees = [i for i, p in enumerate(points) if p[1] == "tree"]
     keep = np.ones(len(detected), bool)
-    with rasterio.open(source) as data:
-        estimated = data.tags().get("estimated_canopy")
     if trees and len(detected):
-        nearby = cKDTree([points[i][0] for i in trees])
-        if estimated == "CHMv2":
-            register(detected, nearby, city.radius, extra)
         distance, index = nearby.query(detected[:, :2])
         keep = distance > np.clip(detected[:, 2] * 0.32, 3.5, 6.5)
         # Preserve an explicit height on a mapped tree where present.
@@ -355,12 +423,21 @@ def main():
         "--scale", type=float, default=1, help="Metres per source height unit"
     )
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--source", help="Local path or remote COG URL")
+    source.add_argument(
+        "--source", help="Local path, staged city directory or remote COG URL"
+    )
     source.add_argument("--nfi", type=int, help="Swiss NFI stereo survey year")
     source.add_argument(
         "--meta", action="store_true", help="Global WRI and Meta canopy height v2"
     )
+    parser.add_argument(
+        "--fill-meta",
+        action="store_true",
+        help="Fill only missing source or NFI cells from WRI and Meta CHMv2",
+    )
     args = parser.parse_args()
+    if args.fill_meta and args.meta:
+        parser.error("--fill-meta requires --source or --nfi")
     if not args.source and args.scale != 1:
         parser.error("--scale requires --source")
     for city in select(args.cities, args.config):
@@ -370,7 +447,7 @@ def main():
             write(city, args.out, meta(city), estimated_canopy="CHMv2")
         else:
             source = nfi(args.nfi) if args.nfi is not None else args.source
-            stage(source, city, args.out, scale=args.scale)
+            stage(source, city, args.out, scale=args.scale, fill_meta=args.fill_meta)
 
 
 if __name__ == "__main__":

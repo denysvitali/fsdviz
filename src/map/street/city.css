@@ -31,6 +31,22 @@
 .city #reset {
   padding: 0 13px;
 }
+#tour:not([hidden]) {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  width: 100%;
+  color: #b9e3ff;
+  font-size: 13px;
+  margin: -3px 0 7px;
+  min-height: 30px;
+  padding: 0 8px;
+  background: #2d5e813f;
+}
+#tour::after {
+  content: "×";
+  font-size: 18px;
+}
 .city #compare {
   top: 80px;
   bottom: auto;

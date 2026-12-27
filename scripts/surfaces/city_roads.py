@@ -718,7 +718,20 @@ class Roads:
             selected = [i for i, e in enumerate(self.edges) if e.bridge == bridge]
             if not selected:
                 continue
-            line = geo.segmentize(self.lines[selected], 2.5)
+            paths = self.lines[selected]
+            if bridge:
+                # A clipped endpoint can be over a valley. Fit the same full
+                # span as the neighbour wherever both heads are in the DEM
+                # apron. A curving span can enter this scene more than once.
+                spans = set()
+                for j, index in enumerate(selected):
+                    span = self.edges[index].bridge_span
+                    if span is None or max(map(abs, span.bounds)) > terrain.radius:
+                        continue
+                    paths[j] = None if span in spans else span
+                    spans.add(span)
+                paths = paths[~geo.is_missing(paths)]
+            line = geo.segmentize(paths, 2.5)
             points, ids = geo.get_coordinates(line, return_index=True)
             h = terrain.level(points)
             if bridge:

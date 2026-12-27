@@ -21,6 +21,7 @@ import numpy as np
 import ortho_paint
 import road_survey
 import shapely as geo
+import skyline
 from city import TILE, select
 from city_light import Light
 from city_roads import Roads, lanes
@@ -304,6 +305,9 @@ def build(
         "photo": publish(directory, photo, "webp"),
         "shade": publish(directory, light.webp(), "webp"),
         "surface": publish(directory, surface, "webp"),
+        "skyline": publish(
+            directory, compressed(skyline.build(directory, tiles, city.radius))
+        ),
         "live": maps,
     }
 

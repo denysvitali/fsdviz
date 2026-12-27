@@ -41,15 +41,20 @@ class City:
                 or self.core[1] >= self.core[3]
             ):
                 raise ValueError(f"Invalid z14 core: {self.core}")
-            side = 2 * np.pi * self.scale / Z14
-            centre = (
-                Z14
-                * np.array([np.pi + np.deg2rad(self.lon), np.pi - self.origin])
-                / (2 * np.pi)
-            )
-            corners = np.reshape(self.core, (2, 2))
-            if np.max(np.abs(corners - centre)) * side > self.radius - TILE + 1e-6:
+            if np.max(np.abs(self.core_bounds())) > self.radius - TILE + 1e-6:
                 raise ValueError(f"Insufficient overlap around z14 core of {self.id}")
+
+    def core_bounds(self):
+        """Ownership rectangle in the local metre grid, excluding the apron."""
+        if self.core is None:
+            return None
+        centre = (
+            Z14
+            * np.array([np.pi + np.deg2rad(self.lon), np.pi - self.origin])
+            / (2 * np.pi)
+        )
+        corners = np.reshape(self.core, (2, 2))
+        return ((corners - centre) * (2 * np.pi * self.scale / Z14)).ravel()
 
     def metadata(self):
         return {k: v for k, v in asdict(self).items() if v is not None}

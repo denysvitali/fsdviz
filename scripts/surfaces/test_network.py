@@ -24,6 +24,46 @@ from network import (
 
 
 class NetworkTests(unittest.TestCase):
+    def test_clipped_bridge_grade_uses_the_original_heads(self):
+        from dataclasses import replace
+
+        from city_roads import Roads
+        from city_terrain import Terrain
+
+        # This scene cuts the span over a valley. The adjoining one sees
+        # both real bridgeheads on the plateau 25 metres above the cut.
+        city = replace(cities["zurich"], radius=256)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bridge.osm.pbf"
+            with osmium.SimpleWriter(str(path)) as writer:
+                for i, x in enumerate([-380, -250, -120, 40], start=1):
+                    writer.add_node(
+                        osmium.osm.mutable.Node(id=i, location=city.inverse(x, 0))
+                    )
+                writer.add_way(
+                    osmium.osm.mutable.Way(
+                        id=1,
+                        nodes=[1, 2, 3, 4],
+                        tags={"highway": "primary", "bridge": "yes"},
+                    )
+                )
+            clipped = read(path, city)
+            whole = read(path, replace(city, radius=512))
+        self.assertEqual(clipped[0].points[0][0], -256)
+        self.assertEqual(list(clipped[0].bridge_span.coords), whole[0].points)
+
+        def profile(edges):
+            terrain = Terrain.__new__(Terrain)
+            terrain.radius, terrain.step = 512, 4
+            terrain.grid = np.zeros((257, 257), np.float32)
+            terrain.grid[:, 40:82] = -25
+            Roads(city, edges, terrain)
+            return terrain.grid[128, 64:135]
+
+        np.testing.assert_allclose(profile(clipped), profile(whole))
+        clipped[0].bridge_span = None
+        self.assertGreater(np.max(abs(profile(clipped) - profile(whole))), 10)
+
     def test_graph_uses_junction_ids_and_direction(self):
         city = cities["zurich"]
         points = [

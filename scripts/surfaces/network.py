@@ -77,6 +77,7 @@ class Edge:
     bay: geo.Polygon | None = None
     fixed_width: bool = False
     corridor: Corridor | None = None
+    bridge_span: geo.LineString | None = None
 
 
 def surface_road(tags):
@@ -411,13 +412,30 @@ def sections(nodes, shared, radius, ids):
     yield from emit(run)
 
 
-def connected(edges, radius=None):
+def road_sections(nodes, shared, radius, ids, bridge):
+    """Keep real bridgeheads for grade fitting when the road crosses a cut.
+
+    Split the source at the same junctions as an adjoining scene which sees
+    the full bridge. The route itself still stops exactly at the scene edge.
+    """
+    if bridge and any(max(abs(x), abs(z)) > radius for _, (x, z) in nodes):
+        for span in sections(nodes, shared, float("inf"), ids):
+            profile = geo.LineString([point for _, point in span])
+            for part in sections(span, shared, radius, ids):
+                yield part, profile
+    else:
+        for part in sections(nodes, shared, radius, ids):
+            yield part, None
+
+
+def connected(edges, radius=None, core=None):
     """Keep the main network and roads that can rejoin in a neighbouring scene."""
     neighbors = defaultdict(list)
     for i, edge in enumerate(edges):
         neighbors[edge.a].append(i)
         neighbors[edge.b].append(i)
     best, continuing = set(), set()
+    seam = geo.box(*core).boundary if core is not None else None
     length = 0
     while neighbors:
         pending = [next(iter(neighbors))]
@@ -437,6 +455,12 @@ def connected(edges, radius=None):
                         for x, z in (edge.points[0], edge.points[-1])
                     )
                 pending.extend((edge.a, edge.b))
+        if not crosses and seam is not None:
+            # A short road can straddle ownership without reaching the
+            # outer cut. Its opposite end must survive in both graphs.
+            crosses = any(
+                seam.intersects(geo.LineString(edges[i].points)) for i in group
+            )
         if crosses:
             continuing.update(group)
         if distance > length:
@@ -588,7 +612,9 @@ def read(path, city, survey=None, background=None):
     stops = geo.STRtree(stops)
     diagonal = geo.STRtree(diagonal)
     for way, nodes, info, reverse, fixed_width, clear in ways:
-        for section in sections(nodes, shared, city.radius, ids):
+        for section, span in road_sections(
+            nodes, shared, city.radius, ids, info["bridge"]
+        ):
             points = []
             for _, point in section:
                 if not points or points[-1] != point:
@@ -601,6 +627,7 @@ def read(path, city, survey=None, background=None):
                     b=section[-1][0],
                     points=points,
                     way=way,
+                    bridge_span=span,
                     fixed_width=fixed_width,
                     crossings=[point for node, point in section if node in crossings],
                     islands=[point for node, point in section if node in islands],
@@ -624,7 +651,7 @@ def read(path, city, survey=None, background=None):
                 fit_diagonal(edges[-1], diagonal, stops)
     if not edges:
         raise ValueError(f"No drivable streets in {city.id}")
-    active = connected(edges, city.radius if city.core else None)
+    active = connected(edges, city.radius if city.core else None, city.core_bounds())
     if background is not None:
         selected = {id(e) for e in active}
         background.extend(

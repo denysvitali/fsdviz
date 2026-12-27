@@ -280,6 +280,7 @@ def swiss_surfaces(city, cache, canton):
                     {"strada_sentiero": "road"},
                     {"marciapiede": "walk"},
                     {"spartitraffico": "island"},
+                    {"specchio_acqua": "lake"},
                 ]:
                     for kind, shape in swiss(session, cache, rect, label, canton):
                         if not shape.is_valid:
@@ -386,7 +387,15 @@ def load(city, folder):
         layers["parking"],
         max_change=0.15 if city.id == "berlin" else None,
         rails=layers["rail"],
+        lakes=layers["lake"],
     )
+    if len(survey.lakes):
+        # A cadastral lake parcel can end in open water at the national
+        # boundary. Keep the rest of a shared lake in the adjacent country.
+        areas = countries.Countries(city, folder).areas
+        swiss = [area for country, area in areas if country == "CH"]
+        r = city.radius + 4
+        survey.lake_extent = geo.union_all(swiss) if swiss else geo.box(-r, -r, r, r)
     context = path.with_suffix(".context.geojson")
     if context.exists():
         survey.context = context
@@ -446,6 +455,7 @@ class Survey:
         parking=(),
         max_change=None,
         rails=(),
+        lakes=(),
     ):
         self.max_change = max_change
         self.context = None
@@ -456,12 +466,30 @@ class Survey:
         self.islets = geo.STRtree(islands)
         self.parking = geo.STRtree(parking)
         self.rails = geo.STRtree(rails)
+        self.lakes = lakes
+        self.lake_extent = None
         self.bays = []
         self.stops = geo.STRtree([])
 
     def asphalt(self, area):
         """Surveyed pavement inside a caller-supplied corridor, in scene metres."""
         return clipped(self.roads, area)
+
+    def shorelines(self, outlines):
+        """Cut matching water bodies to the same survey as their quays."""
+        if not len(self.lakes) or self.lake_extent is None:
+            return outlines
+        measured = geo.union_all(self.lakes, grid_size=0.01)
+        result = [measured]
+        for lake in outlines:
+            inside = lake.intersection(self.lake_extent)
+            # An isolated garden pond or a partial export is not evidence
+            # that an entire surrounding, unsurveyed reservoir disappeared.
+            if inside.area and inside.intersection(measured).area > 0.5 * inside.area:
+                lake = lake.difference(self.lake_extent)
+            if not lake.is_empty:
+                result.append(lake)
+        return result
 
     def walks(self, area):
         return clipped(self.sidewalks, area)

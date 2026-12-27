@@ -1,23 +1,150 @@
 """Offline checks against a synthetic, north-up survey in central Zurich."""
 
+import hashlib
 import tempfile
 import unittest
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import rasterio
 from city import cities
-from orthophotos import Survey, Vienna
+from orthophotos import Survey, Vienna, main, stage_swiss
 from PIL import Image
+from rasterio.io import MemoryFile
 
 
 def quadrant(value):
     data = BytesIO()
     Image.new("RGB", (500, 500), color=(value, 3, 5)).save(data, "PNG")
     return Mock(content=data.getvalue())
+
+
+def swiss_image(year, easting=2683000):
+    """Sparse GeoTIFF, with the same geometry and digest format as SWISSIMAGE."""
+    with MemoryFile() as source:
+        with source.open(
+            driver="GTiff",
+            width=10000,
+            height=10000,
+            count=3,
+            dtype="uint8",
+            crs="EPSG:2056",
+            tiled=True,
+            sparse_ok=True,
+            transform=rasterio.transform.from_origin(easting, 1248000, 0.1, 0.1),
+        ) as ds:
+            ds.update_tags(survey=year)
+        body = source.read()
+    stamp = f"swissimage-dop10_{year}_2683-1247"
+    asset = {
+        "checksum:multihash": "1220" + hashlib.sha256(body).hexdigest(),
+        "href": f"https://example.org/{stamp}",
+    }
+    return {
+        "id": stamp,
+        "properties": {"datetime": f"{year}-01-01T00:00:00Z"},
+        "assets": {f"{stamp}_0.1_2056.tif": asset},
+    }, body
+
+
+def stac(*features):
+    response = Mock()
+    response.json.return_value = {"features": features, "links": []}
+    return response
+
+
+def download(body):
+    response = MagicMock()
+    response.__enter__.return_value.iter_content.return_value = [body]
+    return response
+
+
+class SwissTests(unittest.TestCase):
+    def test_cli_reuses_latest_sheet_across_border_and_skips_empty_coverage(self):
+        first, _ = swiss_image(2020)
+        last, body = swiss_image(2024)
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("requests.Session") as factory,
+        ):
+            session = factory.return_value.__enter__.return_value
+            session.get.side_effect = [
+                stac(last, first),
+                download(body),
+                stac(last),
+                stac(),
+            ]
+            with patch(
+                "sys.argv",
+                ["photos", "--out", temp, "lugano", "como", "como-8606-5842"],
+            ):
+                main()
+            root = Path(temp)
+            shared = root / "sheets" / (last["id"] + ".tif")
+            self.assertEqual(shared.read_bytes(), body)
+            for city in ("lugano", "como"):
+                self.assertTrue(shared.samefile(root / city / "2683-1247.tif"))
+            self.assertFalse((root / "como-8606-5842").exists())
+            self.assertEqual(session.get.call_count, 4)
+
+    def test_local_adoption_and_atomic_rollover(self):
+        old, initial = swiss_image(2020)
+        new, latest = swiss_image(2024)
+        session = Mock()
+        session.get.side_effect = [
+            stac(old),
+            stac(new),
+            download(b"partial"),
+            stac(new),
+            download(latest),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "zurich"
+            folder.mkdir()
+            path = folder / "2683-1247.tif"
+            path.write_bytes(initial)
+            original = Path(temp) / "sheets" / (old["id"] + ".tif")
+            stage_swiss(cities["zurich"], session, folder)
+            self.assertTrue(original.samefile(path))
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                stage_swiss(cities["zurich"], session, folder)
+            self.assertTrue(original.samefile(path))
+            stage_swiss(cities["zurich"], session, folder)
+            self.assertEqual(path.read_bytes(), latest)
+            self.assertEqual(original.read_bytes(), initial)
+
+    def test_corrupt_cache_and_copy_fallback(self):
+        image, body = swiss_image(2024)
+        session = Mock()
+        session.get.side_effect = [stac(image), download(body)]
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch("os.link", side_effect=OSError),
+        ):
+            root = Path(temp)
+            shared = root / "sheets" / (image["id"] + ".tif")
+            shared.parent.mkdir()
+            shared.write_bytes(b"partial")
+            stage_swiss(cities["zurich"], session, root / "zurich")
+            path = root / "zurich/2683-1247.tif"
+            self.assertFalse(shared.samefile(path))
+            self.assertEqual(shared.read_bytes(), body)
+            self.assertEqual(path.read_bytes(), body)
+
+    def test_inconsistent_year_or_registration_never_installed(self):
+        wrong_date, _ = swiss_image(2024)
+        wrong_date["properties"]["datetime"] = "2019-01-01T00:00:00Z"
+        misplaced, body = swiss_image(2024, 2684000)
+        session = Mock()
+        session.get.side_effect = [stac(wrong_date), stac(misplaced), download(body)]
+        with tempfile.TemporaryDirectory() as temp:
+            for reason in ("year", "Misregistered"):
+                with self.assertRaisesRegex(ValueError, reason):
+                    stage_swiss(cities["zurich"], session, Path(temp) / "zurich")
+            self.assertFalse(list(Path(temp).rglob("*.tif")))
 
 
 class OrthophotoTests(unittest.TestCase):

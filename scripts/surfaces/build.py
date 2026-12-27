@@ -26,6 +26,9 @@ TI = {
     "spartitraffico": "island",
     "altro_rivestimento_duro": "hard",
 }
+# Individual WFS windows are also useful to the regional scenery compiler.
+# Keep the original road tile's default selection separate.
+SURFACES = {**TI, "specchio_acqua": "lake"}
 ROADS = {
     "motorway",
     "trunk",
@@ -55,8 +58,8 @@ def tiles(rect):
 def swiss(session, cache, rect, kinds=TI, canton="TI"):
     """Request complete windows. Subdivide instead of relying on unstable WFS page order."""
     # A single-class query only populates that class's own cache.
-    single = next(iter(kinds)) if len(kinds) == 1 and set(kinds) <= TI.keys() else None
-    suffix = f".{TI[single]}.json" if single else ".json"
+    single = next(iter(kinds)) if len(kinds) == 1 and set(kinds) <= SURFACES.keys() else None
+    suffix = f".{SURFACES[single]}.json" if single else ".json"
     path = cache / ("-".join(map(str, rect)) + suffix)
     if path.exists():
         page = json.loads(path.read_bytes())

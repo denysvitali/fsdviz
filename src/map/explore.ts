@@ -1,3 +1,4 @@
+import {listRides} from "./street/ride";
 import { catalog as districts, destinations, link, region, type City } from "./street/catalog";
 import { architecture } from "./buildings";
 import { aerial } from "./imagery";
@@ -40,6 +41,7 @@ root.innerHTML = `
     <h2>Explore streets</h2>
     <button id="center-road" hidden>Enter at map centre</button>
     <div id="street-list"></div>
+    <div id="map-rides"></div>
     <a class="survey-link" href="?map&street#333">Lugano · Waterfront survey ↗</a>
     <small id="streets-info">Loading street coverage…</small>
   </section>
@@ -94,6 +96,7 @@ map.addControl(new ScaleControl({ maxWidth: 100 }));
 let coverage: City[] = [];
 void districts().then(list=>{
   coverage=list;
+  listRides(el("map-rides"),list);
   for(const place of destinations(list)){
     const button=document.createElement("button");
     button.textContent=place.name;

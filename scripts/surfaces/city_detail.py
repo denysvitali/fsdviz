@@ -162,5 +162,8 @@ class Detail:
             elif key == "pontoon":
                 y -= 0.95
             else:
-                y += 0.13 if gap < 2.05 else -0.05
+                # Surveyed promenades can run several metres past the kerb.
+                # Height from road distance alone buries grates and benches.
+                walk = scenery.walk_surface([p], np.array([gap]))[0]
+                y += 0.13 if walk else -0.05
             prop(key, point[0], y, point[1], angle, size)

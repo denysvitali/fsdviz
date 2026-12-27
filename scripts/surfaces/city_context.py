@@ -1022,6 +1022,8 @@ class Context:
                 continue
             if kind == "tree":
                 prop("tree", pt[0], bases[i] - 0.05, pt[1], 0, size)
+                if walk[i] and distance[i] <= 12:
+                    prop("grate", pt[0], bases[i], pt[1], 0, 1)
             elif kind == "post" and distance[i] <= 25:
                 prop(kind, pt[0], bases[i], pt[1], 0, size)
             elif distance[i] <= 25:
@@ -1035,6 +1037,8 @@ def read(path, city, gwr=None, canopy=None, survey=None, photos=None):
     d = city.radius + 160
     limit = geo.box(-d, -d, d, d)
     layers = scan(path, city, limit)
+    if survey:
+        layers["lake"] = survey.shorelines(layers["lake"])
     register = registry(city, gwr, limit)
     inventory = None
     if survey and survey.context:

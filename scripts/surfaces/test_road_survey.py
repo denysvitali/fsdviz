@@ -30,6 +30,16 @@ def road(**tags):
 
 
 class RoadSurveyTests(unittest.TestCase):
+    def test_quays_replace_only_matching_lakes_within_survey(self):
+        bank = geo.box(0, 0, 12, 10)
+        survey = Survey([], [], [], lakes=[bank])
+        survey.lake_extent = geo.box(-20, -20, 12, 20)
+        # The old shoreline is 2m inland. The far bank in the adjacent
+        # country and an unrelated pond have no replacement.
+        lake, pond = geo.box(-2, 0, 30, 10), geo.box(-15, 0, -10, 8)
+        merged = geo.union_all(survey.shorelines([lake, pond]))
+        self.assertTrue(merged.equals(geo.union_all([pond, geo.box(0, 0, 30, 10)])))
+
     def test_regional_cli_resolves_both_sides_and_caches_empty_lake_windows(self):
         from unittest.mock import patch
 
