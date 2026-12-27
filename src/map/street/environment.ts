@@ -58,16 +58,12 @@ function shadeGround(
   key: string,
   atlas: T.Texture,
   asphalt: T.Texture,
-  radius?: number,
+  bounds: T.Vector4,
 ) {
   mat.customProgramCacheKey = () => key;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.occlusion = { value: atlas };
-    shader.uniforms.bounds = {
-      value: radius
-        ? new T.Vector4(radius, radius, 2 * radius, 2 * radius)
-        : new T.Vector4(120, 380, 480, 640),
-    };
+    shader.uniforms.bounds = { value: bounds };
     shader.uniforms.grain = { value: asphalt };
     shader.vertexShader =
       "varying vec3 localSite;\n" +
@@ -127,18 +123,20 @@ function frontage(
   stucco: T.Texture,
   windows: T.Texture,
   grain: T.Texture,
+  sky: T.Texture,
 ) {
-  const styles = ["civic", "hotel", "office", "palace", "cream", "flat", "masonry", "marble"];
+  const styles = ["civic", "hotel", "office", "palace", "cream", "flat", "masonry", "marble", "glass"];
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.kind = { value: styles.indexOf(kind) };
     shader.uniforms.stucco = { value: stucco };
     shader.uniforms.windows = { value: windows };
     shader.uniforms.bays = { value: bays };
     shader.uniforms.grain = { value: grain };
+    shader.uniforms.skyReflection = { value: sky };
     shader.fragmentShader =
       `
       uniform int kind;
-      uniform sampler2D stucco, windows, bays, grain;
+      uniform sampler2D stucco, windows, bays, grain, skyReflection;
     ` +
       shader.fragmentShader.replace(
         "#include <map_fragment>",
@@ -162,7 +160,7 @@ function frontage(
       if(kind==4) albedo*=vec3(1.07,.88,.75);
       if(kind==0) albedo*=1.09;
       float stone = texture2D(grain,p*vec2(.23,.38)).r;
-      if(kind>=6) {
+      if(kind==6 || kind==7) {
         vec2 grid=fract(p*vec2(2.,3.));
         vec2 edge=smoothstep(vec2(.474),vec2(.5),abs(grid-.5));
         vec3 tile=kind==6 ? vec3(.7,.62,.5) : vec3(.085,.154,.139);
@@ -178,6 +176,24 @@ function frontage(
       float glazing=1.-smoothstep(.06,.24,albedo.g);
       float unit=fract(sin(dot(floor(p),vec2(21.4,31.1)))*1814.61);
       if(kind<6) albedo+=vec3(.033,.053,.072)*glazing*(.32+unit*.52+pow(1.-facing,3.));
+      if(kind==8) {
+        // The glass follows the sky dome as the camera turns. Thin mullions
+        // merge into the glazing as soon as a pane becomes subpixel.
+        vec3 r=inverseTransformDirection(reflect(-v,normalize(vNormal)),viewMatrix);
+        float h=asin(clamp(r.y,-1.,1.))*.31830989;
+        vec2 mirror=vec2(.5+(atan(r.z,r.x)+2.5)*.15915494,.568+.856*max(0.,h));
+        vec3 cloud=texture2D(skyReflection,mirror).rgb;
+        vec2 footprint=max(fwidth(p),vec2(.001));
+        vec2 seam=min(inBay,1.-inBay);
+        vec2 panes=smoothstep(vec2(.022,.013)-footprint*.5,vec2(.022,.013)+footprint*.5,seam);
+        float frame=mix(1.-panes.x*panes.y,.07,smoothstep(.25,.92,max(footprint.x,footprint.y)));
+        float slab=1.-smoothstep(.075-footprint.y*.5,.075+footprint.y*.5,seam.y);
+        vec3 pane=mix(vec3(.033,.069,.083),cloud*vec3(.61,.76,.82),
+          (.29+.55*pow(1.-facing,2.))*smoothstep(-.06,.05,h));
+        pane*=.81+unit*.26;
+        pane+=vec3(.047,.039,.023)*smoothstep(.72,.84,unit)*(1.-slab);
+        albedo=mix(pane*(1.-.38*slab),vec3(.056,.061,.063),frame)*plinth;
+      }
       diffuseColor.rgb*=albedo;
     `,
       );
@@ -232,6 +248,9 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
   shade.colorSpace = T.NoColorSpace;
   shade.wrapS = shade.wrapT = T.ClampToEdgeWrapping;
   shade.needsUpdate = true;
+  const bounds = radius
+    ? new T.Vector4(radius, radius, 2 * radius, 2 * radius)
+    : new T.Vector4(120, 380, 480, 640);
   const materials = new Map<string, T.Material>();
   const colors: Record<string, number> = {
     trim: 0xd2c6b2,
@@ -243,10 +262,14 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     asphalt: 0x92959b,
     paving: 0xa9a6a1,
     grass: 0x9bda92,
+    court_green: 0x54785a,
+    court_red: 0xa25e48,
+    court_white: 0xdcdcd7,
     gutter: 0x68635e,
     stone: 0xc4bcaf,
     roof_metal: 0x96969a,
     roof_slate: 0x514f55,
+    roof_green: 0x697b54,
     earth: 0xafa99e,
     roof: 0x9c634b,
     white: 0xf4f4ec,
@@ -268,14 +291,17 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
       side: T.DoubleSide,
     });
     if (wall) {
-      frontage(mat, key.slice(5), bays, stucco, windows, ground);
+      frontage(mat, key.slice(5), bays, stucco, windows, ground, background);
     } else if (key === "steel") {
       mat.roughness = 0.28;
       mat.metalness = 0.48;
       // A little sky in the polished rail even in the shadow of facades.
       mat.emissive.set(0x475264);
-    } else if (["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow"].includes(key)) {
-      shadeGround(mat, key, shade, ground, radius);
+    } else if (
+      key.startsWith("court_") ||
+      ["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow"].includes(key)
+    ) {
+      shadeGround(mat, key, shade, ground, bounds);
       mat.bumpMap = ground;
       mat.bumpScale = 0.032;
       if (key === "asphalt") mat.color.set(0xf8faff);
@@ -312,6 +338,12 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     sun,
     windows,
     background,
+    region(next: Awaited<ReturnType<typeof photo>>, radius: number) {
+      shade.dispose();
+      shade.image = next.image;
+      shade.needsUpdate = true;
+      bounds.set(radius, radius, radius * 2, radius * 2);
+    },
     update(camera: T.Camera) {
       sun.target.position.copy(camera.position);
       sun.position.copy(camera.position).add(new T.Vector3(66, 68, 31));

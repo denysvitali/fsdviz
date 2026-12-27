@@ -170,8 +170,8 @@ export function furniture(scene: T.Object3D, props: Prop[]) {
         add(box, 0xaf633d, -0.13, 1.11, -2.5, 0.6, 0.81, 0.135);
       }
     } else if (kind === "post") {
-      add(pole, steel, 0, 0.41, 0, 0.071, 0.82, 0.071);
-      add(pole, iron, 0, 0.74, 0, 0.074, 0.04, 0.074);
+      add(pole, 0x484844, 0, 0.41, 0, 0.071, 0.82, 0.071);
+      add(pole, 0xe2e1dc, 0, 0.74, 0, 0.074, 0.04, 0.074);
     } else if (kind === "lamp") {
       add(pole, steel, 0, 4, 0, 0.126, 8, 0.126);
       add(pole, iron, 0, 0.45, 0, 0.18, 0.9, 0.18);

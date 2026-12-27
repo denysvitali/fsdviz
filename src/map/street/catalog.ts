@@ -13,6 +13,8 @@ export type City = {
   photo: string;
   shade: string;
   elevation: string;
+  core?: [number, number, number, number];
+  group?: string;
 };
 export type Position = { x: number; z: number };
 export type Location = { lat: number; lon: number };
@@ -35,11 +37,62 @@ export function coordinates(city: City, { x, z }: Position): Location {
   };
 }
 
+// The same half-open z14 rectangles own the car's vector tiles. Extra
+// scenery outside each rectangle lets a camera cross while loading the next.
+function grid({ lat, lon }: Location) {
+  return { x: (lon + 180) * (16384 / 360), z: (1 - northing(lat) / Math.PI) * 8192 };
+}
+
 export function region(cities: City[], where: Location) {
+  const { x, z } = grid(where);
+  const owner = cities.find(({ core: b }) => b && x >= b[0] && z >= b[1] && x < b[2] && z < b[3]);
+  if (owner) return owner;
   return cities.find((city) => {
     const { x, z } = project(city, where);
     return Math.max(Math.abs(x), Math.abs(z)) < city.radius;
   });
+}
+
+export function destinations(cities: City[]) {
+  const seen = new Set<string>();
+  return cities.filter((city) => {
+    const key = city.group ?? city.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Compare distances in metres, including across rows where the two local
+// coordinate systems have slightly different scales. Keep a short overlap
+// so a road following the boundary doesn't constantly switch regions.
+export function neighbors(cities: City[], current: City) {
+  const origin = grid(current);
+  const metres = (2 * Math.PI * scale(current)) / 16384;
+  const distances = cities.flatMap((city) => {
+    if (!city.core || !current.core || !city.group || city.group !== current.group) return [];
+    const [l, t, r, b] = city.core;
+    const left = (l - origin.x) * metres,
+      top = (t - origin.z) * metres;
+    const right = (r - origin.x) * metres,
+      bottom = (b - origin.z) * metres;
+    const distance = ({ x, z }: Position) => Math.max(left - x, x - right, top - z, z - bottom);
+    return distance({ x: 0, z: 0 }) < current.radius ? [{ city, distance }] : [];
+  });
+  return (p: Position) => {
+    let nearest: City | undefined;
+    let best = 145,
+      outside = 0;
+    for (const { city, distance } of distances) {
+      const d = distance(p);
+      if (city === current) outside = d;
+      else if (d < best) {
+        nearest = city;
+        best = d;
+      }
+    }
+    if (nearest) return { city: nearest, enter: outside > 8 && best <= 0 };
+  };
 }
 
 export function point({ lat, lon }: Location, bearing: number) {

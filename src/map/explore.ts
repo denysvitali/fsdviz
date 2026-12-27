@@ -1,4 +1,4 @@
-import { catalog as districts, link, region, type City } from "./street/catalog";
+import { catalog as districts, destinations, link, region, type City } from "./street/catalog";
 import { architecture } from "./buildings";
 import { aerial } from "./imagery";
 import { trees } from "./trees";
@@ -94,7 +94,7 @@ map.addControl(new ScaleControl({ maxWidth: 100 }));
 let coverage: City[] = [];
 void districts().then(list=>{
   coverage=list;
-  for(const place of list){
+  for(const place of destinations(list)){
     const button=document.createElement("button");
     button.textContent=place.name;
     button.onclick=()=>location.assign(link(place.id));

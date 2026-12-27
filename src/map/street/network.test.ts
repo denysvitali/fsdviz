@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { coordinates, link, pose, project, region, type City } from "./catalog";
-import { at, Journey, Network } from "./network";
+import { coordinates, destinations, link, neighbors, pose, project, region, type City } from "./catalog";
+import { at, Journey, Network, turnAngle, type Graph } from "./network";
 
 // Main runs north, split at node 1. A bridge crosses above it without
 // connecting. The first junction is node 2. Coordinates are centimetres.
@@ -62,6 +62,49 @@ it("backs through incoming one-way segments from a fresh start without travel hi
   expect(trip.camera()).toMatchObject({ x: 0, z: 13 });
   expect(trip.advance(-10)).toBe(false);
   expect(trip.position.distance).toBe(0);
+});
+
+it("replays every selected turn after rewinding across several junctions in one step", () => {
+  const net = new Network({
+    names: ["North", "East", "South"],
+    edges: [
+      [0, 1, 1, 0, 600, [0, 0, 2000, 0, 0, 0]],
+      [1, 2, 1, 0, 600, [0, 0, 0, 0, 0, -2000]],
+      [1, 3, 1, 1, 600, [0, 0, 0, 2000, 0, 0]],
+      [3, 4, 1, 1, 600, [2000, 0, 0, 4000, 0, 0]],
+      [3, 5, 1, 2, 600, [2000, 0, 0, 2000, 0, 2000]],
+    ],
+    tiles: {},
+  });
+  const trip = new Journey(net, net.nearest({ x: 0, z: 10 }));
+  trip.choose(1);
+  expect(trip.advance(14)).toBe(true);
+  trip.choose(1);
+  expect(trip.advance(24)).toBe(true);
+  expect(trip.road).toBe("South");
+  const end = trip.camera();
+  expect(trip.advance(-38)).toBe(true);
+  expect(trip.junction()?.selected).toBe(1);
+  expect(trip.advance(38)).toBe(true);
+  expect(trip.camera()).toEqual(end);
+  expect(trip.advance(-38)).toBe(true);
+  trip.choose(0);
+  expect(trip.advance(15)).toBe(true);
+  expect(trip.camera()).toMatchObject({ x: 0, z: -5 });
+});
+
+it("keeps the original approach after crossing hundreds of one-way fragments", () => {
+  const edges: Graph["edges"] = [
+    [0, 2, 1, 0, 600, [0, 0, 2000, 0, 0, 0]],
+    [1, 2, 1, 1, 600, [-2000, 0, 0, 0, 0, 0]],
+  ];
+  for (let i = 0; i < 320; i++) edges.push([i + 2, i + 3, 1, 1, 600, [i * 200, 0, 0, (i + 1) * 200, 0, 0]]);
+  const net = new Network({ names: ["Approach", "Through"], edges, tiles: {} });
+  const trip = new Journey(net, net.nearest({ x: 0, z: 10 }));
+  expect(trip.advance(649)).toBe(true);
+  expect(trip.advance(-649)).toBe(true);
+  expect(trip.camera()).toMatchObject({ x: 0, z: 10 });
+  expect(trip.advance(Infinity)).toBe(false);
 });
 
 it("stops at a dead end and can turn around in place", () => {
@@ -140,9 +183,100 @@ it("eases the lane offset through a corner with no discontinuity at the graph no
   expect(trip.camera().z).toBeCloseTo(1.5);
 });
 
+it("rotates smoothly through a hairpin split into short approaches", () => {
+  const net = new Network({
+    names: ["Hill"],
+    edges: [
+      [0, 1, 1, 0, 500, [0, 0, 2000, 0, 0, 40], 120],
+      [1, 2, 1, 0, 500, [0, 0, 40, 0, 0, 0], 0],
+      [2, 3, 1, 0, 500, [0, 0, 0, 60, 0, 2000], 120],
+    ],
+    tiles: {},
+  });
+  const trip = new Journey(net, { edge: net.edges[0], distance: 15, flip: false });
+  let rotation = 0;
+  for (let i = 0; i < 100; i++) {
+    const a = trip.camera();
+    expect(trip.advance(0.1)).toBe(true);
+    const b = trip.camera();
+    const turn = turnAngle(((b.bearing - a.bearing) * Math.PI) / 180);
+    expect(Math.abs(turn)).toBeLessThan(0.06);
+    expect(Math.hypot(b.x - a.x, b.z - a.z)).toBeLessThan(0.2);
+    rotation += turn;
+  }
+  expect(rotation).toBeGreaterThan(3.1);
+});
+
 it("rejects invalid shared coordinates and leaves a missing bearing at north", () => {
   for (const hash of ["", "#181", "#NaN,0", "#86,1", "#47,181,90", "#47,8,Infinity", "#47,,90"]) {
     expect(pose(hash)).toBeUndefined();
   }
   expect(pose("#47.37,8.54")).toEqual({ lat: 47.37, lon: 8.54, bearing: 0 });
+});
+
+it("uses the owning rectangle for links and a buffer when riding along a border", () => {
+  const west = {
+    id: "area-w",
+    group: "area",
+    core: [8580, 5736, 8582, 5738],
+    lat: 47.383473872,
+    lon: 8.54736328125,
+    radius: 2048,
+  } as City;
+  const east = { ...west, id: "area-e", lon: 8.59130859375, core: [8582, 5736, 8584, 5738] } as City;
+  const elsewhere = { ...east, id: "other", group: "separate" };
+  const cities = [west, elsewhere, east];
+  expect(destinations(cities)).toEqual([west, elsewhere]);
+  const edge = { lat: west.lat, lon: 8.5693359375 };
+  expect(region([west, east], edge)).toBe(east);
+  expect(region([east, west], { ...edge, lon: edge.lon - 0.00001 })).toBe(west);
+  const border = project(west, edge);
+  const next = neighbors(cities, west);
+  expect(next({ x: border.x - 160, z: 0 })).toBeUndefined();
+  expect(next({ x: border.x - 110, z: 0 })).toEqual({ city: east, enter: false });
+  expect(next({ x: border.x + 4, z: 0 })).toEqual({ city: east, enter: false });
+  expect(next({ x: border.x + 10, z: 0 })).toEqual({ city: east, enter: true });
+  expect(neighbors(cities, east)({ x: 0, z: 0 })).toBeUndefined();
+});
+
+function adjoining(shift: number, id: number, way = 771) {
+  const x = shift * 100;
+  return new Network({
+    names: ["Road", "Side", "Flyover"],
+    tiles: {},
+    edges: [
+      [id, id + 1, 0, 0, 600, [x, 0, 2000, x, 0, 0], 120, 120, way],
+      [id + 1, id + 2, 0, 0, 600, [x, 0, 0, x, 0, -2000], 120, 120, 772],
+      [id + 1, id + 3, 0, 1, 500, [x, 0, 0, x + 2000, 0, 0], 100, 100, 773],
+      [id + 4, id + 5, 0, 2, 600, [x - 10, 500, 2000, x - 10, 500, -2000], 0, 0, 774],
+    ],
+  });
+}
+it("keeps a selected fork, past turns and a backed-up path when changing grids", () => {
+  const a = adjoining(0, 0),
+    b = adjoining(-100, 50);
+  const p =
+    (x: number) =>
+    ({ x: u, z }: { x: number; z: number }) => ({ x: x + u, z });
+  const trip = new Journey(a, a.nearest({ x: 0, z: 10 }, 0));
+  trip.choose(1);
+  const across = trip.transfer(b, p(-100))!;
+  expect(across.camera()).toMatchObject({ z: 10, x: -98.8 });
+  expect(across.advance(17)).toBe(true);
+  expect(across.road).toBe("Side");
+  const back = across.transfer(a, p(100))!;
+  expect(back.advance(-12)).toBe(true);
+  expect(back.camera().z).toBeCloseTo(5);
+  const again = back.transfer(b, p(-100))!;
+  expect(again.advance(9)).toBe(true);
+  expect(again.road).toBe("Side");
+  again.turnAround();
+  expect(again.transfer(a, p(100))?.position.flip).toBe(true);
+});
+it("never transfers to a nearby street with another source way or an unrelated section", () => {
+  const net = adjoining(0, 0);
+  const trip = new Journey(net, net.nearest({ x: 0, z: 7 }, 0));
+  expect(trip.transfer(adjoining(0, 9, 870), (p) => p)).toBeUndefined();
+  expect(trip.transfer(adjoining(4, 10), (p) => p)).toBeUndefined();
+  expect(journey(0, 15).transfer(net, (p) => p)).toBeUndefined();
 });

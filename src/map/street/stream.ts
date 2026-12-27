@@ -8,14 +8,18 @@ function inflate(bytes: ArrayBuffer) {
   return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
 }
 
-export async function read(city: City, key: string) {
-  const response = await fetch(asset(city, key), { cache: "force-cache", referrerPolicy: "no-referrer" });
+export async function read(city: City, key: string, signal?: AbortSignal) {
+  const response = await fetch(asset(city, key), {
+    cache: "force-cache",
+    referrerPolicy: "no-referrer",
+    signal,
+  });
   if (!response.ok) throw Error("Could not load street data");
   return await inflate(await response.arrayBuffer());
 }
 
-export async function loadGraph(city: City): Promise<Graph> {
-  const data = await read(city, city.graph);
+export async function loadGraph(city: City, signal?: AbortSignal): Promise<Graph> {
+  const data = await read(city, city.graph, signal);
   return JSON.parse(new TextDecoder().decode(data));
 }
 

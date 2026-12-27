@@ -3,16 +3,19 @@ import {
   catalog,
   coordinates,
   degrees,
+  destinations,
   link,
+  neighbors,
   point,
   pose,
   project,
   radians,
   starts,
+  type City,
   type Position,
 } from "./catalog";
 import { dragView, panorama } from "./controls";
-import { district } from "./district";
+import { district, prepare } from "./district";
 import { minimap } from "./minimap";
 import { at, Journey, Network, turnAngle } from "./network";
 import { loadGraph, Stream } from "./stream";
@@ -68,42 +71,45 @@ const canvas = el<HTMLCanvasElement>("streetview");
 const status = el("status");
 const params = new URLSearchParams(location.search);
 const regions = await catalog();
-const city = regions.find((c) => c.id === params.get("street")) ?? regions[0];
+let city = regions.find((c) => c.id === params.get("street")) ?? regions[0];
 if (!city) throw Error("No streets available");
-document.title = city.name + " streets · FSD Replay";
-el("places").textContent = city.name + " ▾";
 const localCredits: Record<string, string> = {
   bern: "Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern",
   zurich: "Amtliche Vermessung © GIS-ZH, Kanton Zürich",
   lugano: "Misurazione ufficiale © Cantone Ticino",
-  paris: "Ville de Paris · ODbL",
+  paris: "Ville de Paris · Apur · ODbL",
   vienna: "Datenquelle: Stadt Wien – data.wien.gv.at · CC BY 4.0",
   berlin: "Geoportal Berlin",
   stuttgart: "LGL-BW (2026) Datenlizenz Deutschland - Namensnennung - Version 2.0, www.lgl-bw.de",
   como: "Regione Lombardia · DBGT 2.0 · CC BY 4.0",
 };
-const sources = [
-  localCredits[city.id],
-  city.country === "CH" && "© swisstopo · FSO GWR · WSL / FOEN",
-  ["como", "stuttgart", "ljubljana"].includes(city.id) && "© Meta / WRI · CC BY 4.0",
-];
-el("local-credits").textContent = sources
-  .filter(Boolean)
-  .map((c) => " · " + c)
-  .join("");
-for (const region of regions) {
+function describe() {
+  document.title = city.name + " streets · FSD Replay";
+  el("places").textContent = city.name + " ▾";
+  const sources = [
+    localCredits[city.group ?? city.id],
+    city.country === "CH" && "© swisstopo · FSO GWR · WSL / FOEN",
+    ["como", "stuttgart", "ljubljana"].includes(city.group ?? city.id) && "© Meta / WRI · CC BY 4.0",
+  ];
+  el("local-credits").textContent = sources
+    .filter(Boolean)
+    .map((c) => " · " + c)
+    .join("");
+  el("extent").textContent = city.group
+    ? `${city.km.toFixed(1)} km in this section · Connecting streets load as you ride`
+    : `${city.km.toFixed(1)} km of streets · ${((city.radius * 2) / 1000).toFixed(1)} km across`;
+}
+describe();
+for (const region of destinations(regions)) {
   const choice = document.createElement("button");
   choice.textContent = region.name;
-  choice.setAttribute("aria-current", String(region === city));
+  choice.setAttribute("aria-current", String((region.group ?? region.id) === (city.group ?? city.id)));
   choice.onclick = () => location.assign(link(region.id));
   el("cities").append(choice);
 }
-el("extent").textContent =
-  `${city.km.toFixed(1)} km of streets · ${((city.radius * 2) / 1000).toFixed(1)} km across`;
 status.textContent = "Loading " + city.name + "…";
 const graph = await loadGraph(city);
-const network = new Network(graph);
-const stream = new Stream(city, graph);
+let network = new Network(graph);
 const scene = new T.Scene();
 const camera = new T.PerspectiveCamera(62, 1, 0.13, 12000);
 const renderer = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
@@ -111,7 +117,7 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = T.PCFShadowMap;
 renderer.shadowMap.autoUpdate = false;
 renderer.setPixelRatio(Math.min(1.6, devicePixelRatio));
-const world = await district(scene, stream, redraw);
+const world = await district(scene, new Stream(city, graph), redraw);
 
 const compare = el<HTMLAnchorElement>("compare"),
   overview = el<HTMLAnchorElement>("overview");
@@ -119,7 +125,8 @@ const play = el("play"),
   panel = el("destinations"),
   choices = el("choices");
 const search = el<HTMLInputElement>("find");
-const mini = minimap(city, network, el<HTMLCanvasElement>("mini"), (position) => jump(position));
+const inset = () => minimap(city, network, el<HTMLCanvasElement>("mini"), (position) => jump(position));
+let mini = inset();
 const keys = new Set<string>();
 let trip: Journey;
 let previous = 0,
@@ -134,6 +141,59 @@ let previous = 0,
   bookmark = "",
   savedAt = 0;
 let ready = false;
+let nearby = neighbors(regions, city);
+type Crossing = {
+  city: City;
+  request: AbortController;
+  data?: Awaited<ReturnType<typeof prepare>>;
+  retryAt?: number;
+};
+let crossing: Crossing | undefined;
+
+function crossBoundary() {
+  if (!city.core) return;
+  const p = at(trip.position, trip.position.distance);
+  const neighbor = nearby(p);
+  if (neighbor?.city !== crossing?.city) {
+    crossing?.request.abort();
+    crossing = undefined;
+  }
+  if (!neighbor) return;
+  const target = neighbor.city;
+  if (!crossing || (crossing.retryAt && Date.now() >= crossing.retryAt)) {
+    const request = new AbortController();
+    const stage: Crossing = { city: target, request };
+    crossing = stage;
+    prepare(target, coordinates(city, p), request.signal)
+      .then((data) => {
+        if (stage !== crossing) return;
+        stage.data = data;
+        redraw();
+      })
+      .catch((error) => {
+        if (stage !== crossing) return;
+        console.warn("Adjoining streets unavailable", target.id, error);
+        request.abort();
+        stage.retryAt = Date.now() + 10000;
+        redraw();
+      });
+  }
+  if (!neighbor.enter || !crossing.data) return;
+  const data = crossing.data;
+  const next = trip.transfer(data.network, (pos) => project(target, coordinates(city, pos)));
+  if (!next) return;
+  world.enter(data);
+  city = target;
+  network = data.network;
+  trip = next;
+  crossing = undefined;
+  nearby = neighbors(regions, city);
+  lastChoice = bookmark = "";
+  savedAt = -Infinity;
+  mini = inset();
+  describe();
+  streetNames();
+}
 
 function ride(active: boolean) {
   cruise = active;
@@ -249,13 +309,14 @@ function draw(time: number) {
   if (ready && (moving || cruise)) {
     if (!trip.advance(elapsed * speed * (moving ? moving * 9 : 7))) stop();
   }
+  crossBoundary();
   const p = trip.camera();
   const heading = p.bearing * radians + yaw;
   camera.position.set(p.x, p.y + 2.35, p.z);
   camera.rotation.set(pitch, -heading, 0, "YXZ");
   const state = world.update(camera);
   ready = state.ready;
-  el("retry").hidden = !state.errors;
+  el("retry").hidden = !state.errors && !crossing?.retryAt;
   status.hidden = !state.remaining;
   status.classList.toggle("streaming", ready);
   status.textContent = ready ? "Loading nearby streets…" : "Loading " + city.name + "…";
@@ -297,10 +358,13 @@ function resize() {
   redraw();
 }
 
-for (const name of [...network.byStreet.keys()].sort((a, b) => a.localeCompare(b))) {
-  el("streets").append(new Option(name, name));
+function streetNames() {
+  el("streets").replaceChildren(
+    ...[...network.byStreet.keys()].sort((a, b) => a.localeCompare(b)).map((name) => new Option(name, name)),
+  );
+  search.placeholder = "Street in " + city.name;
 }
-search.placeholder = "Street in " + city.name;
+streetNames();
 search.oninput = () => search.setCustomValidity("");
 el("go").onsubmit = (e) => {
   e.preventDefault();
@@ -324,7 +388,10 @@ el("go").onsubmit = (e) => {
 };
 el("places").onclick = () => showPanel(!!panel.hidden);
 el("expand").onclick = () => expand(!expanded);
-el("retry").onclick = world.retry;
+el("retry").onclick = () => {
+  if (crossing?.retryAt) crossing = undefined;
+  world.retry();
+};
 el("reset").onclick = () => {
   yaw = 0;
   pitch = -2 * radians;

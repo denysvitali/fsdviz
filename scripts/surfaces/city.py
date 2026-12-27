@@ -2,12 +2,13 @@
 
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
 RADIUS = 6378137.0
 TILE = 256
+Z14 = 1 << 14
 
 
 @dataclass(frozen=True)
@@ -18,12 +19,39 @@ class City:
     lat: float
     lon: float
     radius: int = 2048
+    # Half-open z14 ownership. The compiler square extends past each side
+    # for seamless driving, but only this shard supplies its live tiles.
+    core: list[int] | None = field(default=None, hash=False)
+    group: str | None = None
 
     def __post_init__(self):
-        if self.radius <= 0 or self.radius % TILE or abs(self.lat) > 84:
+        if self.radius <= 0 or self.radius % TILE or not -84 <= self.lat <= 84:
             raise ValueError(
                 "City radius must be a positive multiple of 256 metres within Mercator coverage"
             )
+        if self.group is not None and not re.fullmatch("[a-z][a-z0-9-]*", self.group):
+            raise ValueError(f"Invalid group: {self.group}")
+        if self.core is not None:
+            if (
+                not isinstance(self.core, list)
+                or len(self.core) != 4
+                or not all(type(v) is int and 0 <= v <= Z14 for v in self.core)
+                or self.core[0] >= self.core[2]
+                or self.core[1] >= self.core[3]
+            ):
+                raise ValueError(f"Invalid z14 core: {self.core}")
+            side = 2 * np.pi * self.scale / Z14
+            centre = (
+                Z14
+                * np.array([np.pi + np.deg2rad(self.lon), np.pi - self.origin])
+                / (2 * np.pi)
+            )
+            corners = np.reshape(self.core, (2, 2))
+            if np.max(np.abs(corners - centre)) * side > self.radius - TILE + 1e-6:
+                raise ValueError(f"Insufficient overlap around z14 core of {self.id}")
+
+    def metadata(self):
+        return {k: v for k, v in asdict(self).items() if v is not None}
 
     @property
     def scale(self):
@@ -81,4 +109,15 @@ def select(names, config=None):
             ):
                 raise ValueError(f"Invalid or duplicate city: {item.id}")
             available[item.id] = item
-    return [available[name] for name in names] if names else list(available.values())
+    if not names:
+        return list(available.values())
+    selected = {}
+    for name in names:
+        if name.startswith("@"):
+            members = [c for c in available.values() if c.group == name[1:]]
+            if not members:
+                raise ValueError(f"Unknown group: {name}")
+            selected.update((c.id, c) for c in members)
+        else:
+            selected[name] = available[name]
+    return list(selected.values())

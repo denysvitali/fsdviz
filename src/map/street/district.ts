@@ -3,13 +3,13 @@ import { environment, photo, surface, type Environment } from "./environment";
 import { furniture } from "./furniture";
 import { parking } from "./parking";
 import { woodland } from "./trees";
-import { Stream, asset, read, type Tile } from "./stream";
-import type { Position } from "./catalog";
+import { Stream, asset, loadGraph, read, type Tile } from "./stream";
+import { project, type City, type Location, type Position } from "./catalog";
+import { Network } from "./network";
 
-async function backdrop(scene: T.Scene, stream: Stream) {
-  const { city } = stream;
+async function backdrop(city: City, signal?: AbortSignal) {
   const [bytes, imagery] = await Promise.all([
-    read(city, city.elevation),
+    read(city, city.elevation, signal),
     photo(asset(city, city.photo, "webp")),
   ]);
   const heights = new Int16Array(bytes);
@@ -38,8 +38,7 @@ async function backdrop(scene: T.Scene, stream: Stream) {
     `,
     );
   };
-  const mesh = surface(plane, mat, scene);
-  mesh.receiveShadow = false;
+  return new T.Mesh(plane, mat);
 }
 
 function landscape(
@@ -119,23 +118,54 @@ export function neighborhood({ x, z }: Position, size: number) {
   return cells.sort((a, b) => a.distance - b.distance);
 }
 
+// Prepare only one adjoining district. Until its graph, backdrop, lighting
+// and closest streets have arrived, the overlap in the current one is live.
+export async function prepare(city: City, where: Location, signal: AbortSignal) {
+  const [graph, horizon, shade] = await Promise.all([
+    loadGraph(city, signal),
+    backdrop(city, signal),
+    photo(asset(city, city.shade, "webp")),
+  ]);
+  signal.throwIfAborted();
+  const stream = new Stream(city, graph);
+  const near = neighborhood(project(city, where), city.tile)
+    .filter((c) => graph.tiles[c.key])
+    .slice(0, 4);
+  const tiles = await Promise.all(
+    near.map(async (cell) => ({
+      ...cell,
+      data: await stream.tile(cell.i, cell.j, signal),
+    })),
+  );
+  signal.throwIfAborted();
+  return { stream, network: new Network(graph), horizon, shade, tiles };
+}
+
 export async function district(scene: T.Scene, stream: Stream, redraw: () => void) {
   const { city } = stream;
-  const [palette, park] = await Promise.all([
+  const [palette, park, initial] = await Promise.all([
     environment(scene, asset(city, city.shade, "webp"), city.radius),
     parking(),
-    backdrop(scene, stream),
+    backdrop(city),
   ]);
+  let horizon = initial;
+  scene.add(horizon);
   scene.fog = new T.FogExp2(0xbdd2e2, 0.0027);
   const plant = woodland(palette.leaves, palette.ground);
   const loaded = new Map<string, ReturnType<typeof landscape>>();
   const pending = new Map<string, AbortController>();
   const failed = new Map<string, number>();
-  const size = stream.city.tile;
+  let size = stream.city.tile;
   let cells: ReturnType<typeof neighborhood> = [];
   let focus = "",
     shadow = "",
     shadowsDirty = true;
+
+  function insert(key: string, i: number, j: number, data: Tile) {
+    const tile = landscape((i + 0.5) * size, (j + 0.5) * size, size, data, palette, plant, park);
+    loaded.set(key, tile);
+    scene.add(tile.group);
+  }
 
   function pump() {
     for (const { key, i, j } of cells) {
@@ -147,9 +177,7 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
         .tile(i, j, controller.signal)
         .then((data) => {
           if (controller.signal.aborted) return;
-          const tile = landscape((i + 0.5) * size, (j + 0.5) * size, size, data, palette, plant, park);
-          loaded.set(key, tile);
-          scene.add(tile.group);
+          insert(key, i, j, data);
           if (cells.some((c) => c.key === key && c.distance < 155)) shadowsDirty = true;
           if (key === cells[0]?.key) redraw();
         })
@@ -167,6 +195,25 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
     }
   }
   return {
+    enter(next: Awaited<ReturnType<typeof prepare>>) {
+      for (const controller of pending.values()) controller.abort();
+      pending.clear();
+      for (const tile of loaded.values()) tile.dispose();
+      loaded.clear();
+      failed.clear();
+      horizon.removeFromParent();
+      horizon.geometry.dispose();
+      horizon.material.map?.dispose();
+      horizon.material.dispose();
+      stream = next.stream;
+      size = stream.city.tile;
+      horizon = next.horizon;
+      scene.add(horizon);
+      palette.region(next.shade, stream.city.radius);
+      for (const { key, i, j, data } of next.tiles) insert(key, i, j, data);
+      focus = shadow = "";
+      shadowsDirty = true;
+    },
     update(camera: T.Camera) {
       const { x, z } = camera.position;
       const key = Math.floor(x / 16) + "," + Math.floor(z / 16);

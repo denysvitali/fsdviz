@@ -1,12 +1,13 @@
 import { radians, degrees, type Position } from "./catalog";
 
-type RecordEdge = [number, number, number, number, number, number[], number?, number?];
+type RecordEdge = [number, number, number, number, number, number[], number?, number?, number?];
 export type Graph = { names: string[]; edges: RecordEdge[]; tiles: Record<string, [string, number, number]> };
 type Sample = Position & { y: number };
 export type Edge = {
   a: number;
   b: number;
   name: string;
+  way?: number;
   width: number;
   oneWay: boolean;
   length: number;
@@ -25,7 +26,10 @@ export type Decision = {
   selected: number;
 };
 
-function decode([a, b, oneWay, name, width, xyz, forward = 0, back = 0]: RecordEdge, names: string[]): Edge {
+function decode(
+  [a, b, oneWay, name, width, xyz, forward = 0, back = 0, way]: RecordEdge,
+  names: string[],
+): Edge {
   const points: Edge["points"] = [];
   let length = 0;
   for (let i = 0; i < xyz.length; i += 3) {
@@ -43,6 +47,7 @@ function decode([a, b, oneWay, name, width, xyz, forward = 0, back = 0]: RecordE
   return {
     a,
     b,
+    way,
     oneWay: !!oneWay,
     width: width / 100,
     offset: [forward / 100, back / 100],
@@ -60,9 +65,7 @@ const heading = (a: Position, b: Position) => Math.atan2(b.x - a.x, a.z - b.z);
 export const turnAngle = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
 const clamp = (x: number, max: number) => Math.min(max, Math.max(0, x));
 
-export function at(way: Way, distance: number): Sample {
-  const { points, length } = way.edge;
-  const d = directed(way, clamp(distance, length));
+function segment(points: Edge["points"], d: number) {
   let lo = 0,
     hi = points.length - 1;
   while (hi - lo > 1) {
@@ -70,8 +73,15 @@ export function at(way: Way, distance: number): Sample {
     if (points[mid].d > d) hi = mid;
     else lo = mid;
   }
-  const a = points[lo],
-    b = points[hi],
+  return lo;
+}
+
+export function at(way: Way, distance: number): Sample {
+  const { points, length } = way.edge;
+  const d = directed(way, clamp(distance, length));
+  const i = segment(points, d);
+  const a = points[i],
+    b = points[i + 1],
     t = (d - a.d) / (b.d - a.d);
   return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t };
 }
@@ -156,8 +166,35 @@ function through(options: Option[], via: Way) {
   return index;
 }
 
+// At a hairpin the endpoints can be centimetres apart even though the
+// camera has travelled several metres. Average the actual headings along
+// the route, unwrapping turns that cross the south bearing.
+function tangent(path: Sample[]) {
+  let angle = 0,
+    sum = 0,
+    length = 0;
+  for (let i = 1; i < path.length; i++) {
+    const a = path[i - 1],
+      b = path[i],
+      d = Math.hypot(a.x - b.x, a.z - b.z);
+    if (d < 1e-7) continue;
+    angle += turnAngle(heading(a, b) - angle);
+    sum += angle * d;
+    length += d;
+  }
+  return length ? turnAngle(sum / length) : 0;
+}
+
+function remember(stack: Way[], way: Way) {
+  if (stack.length >= 4096) stack.shift();
+  stack.push(way);
+}
+
 export class Journey {
+  // One frame may cross several forks in either direction. Rewinding
+  // remembers each turn until the rider explicitly chooses a new branch.
   private readonly past: Way[] = [];
+  private readonly future: Way[] = [];
   private chosen?: { at: number; edge: Edge };
 
   constructor(
@@ -169,11 +206,61 @@ export class Journey {
     return this.position.edge.name || "Unnamed street";
   }
 
-  private choices(way: Way, distance: number): Decision {
+  // Node indices are local to one graph. Match the source way, travel
+  // direction and location together so an overpass or opposite carriageway
+  // cannot steal the ride. Keep the most recent route through the overlap.
+  transfer(network: Network, project: (p: Position) => Position) {
+    const source = this.position;
+    const way = source.edge.way;
+    if (!way) return;
+    const edges = network.edges.filter((edge) => edge.way === way);
+    if (!edges.length) return;
+    const local = (d: number) => project(at(source, d));
+    const p = local(source.distance);
+    const angle = heading(local(source.distance - 0.5), local(source.distance + 0.5));
+    const match = network.nearest(p, angle * degrees, edges);
+    const q = at(match, match.distance);
+    const nextAngle = heading(at(match, match.distance - 0.5), at(match, match.distance + 0.5));
+    if (Math.hypot(p.x - q.x, p.z - q.z) > 1 || Math.abs(turnAngle(nextAngle - angle)) > 0.35) return;
+    const next = new Journey(network, match);
+    for (const back of [true, false]) {
+      const history = back ? this.past : this.future;
+      const stack: Way[] = [];
+      let via: Way = match;
+      for (let i = history.length - 1; i >= 0; i--) {
+        const prior = history[i];
+        const target = project(at(prior, back ? prior.edge.length : 0));
+        const node = at(via, back ? 0 : via.edge.length);
+        if (Math.hypot(target.x - node.x, target.z - node.z) > 1) break;
+        const options = network.exits(back ? reverse(via) : via, back);
+        const flip = back ? !prior.flip : prior.flip;
+        const found = options.find((option) => option.edge.way === prior.edge.way && option.flip === flip);
+        if (!found) break;
+        via = back ? reverse(found) : found;
+        stack.push(via);
+      }
+      (back ? next.past : next.future).push(...stack.reverse());
+    }
+    if (this.chosen) {
+      const decision = this.junction();
+      const turn = next.junction();
+      if (turn && decision && Math.abs(turn.distance - decision.distance) < 1) {
+        const wanted = decision.options[decision.selected];
+        if (wanted)
+          next.choose(
+            turn.options.findIndex((o) => o.edge.way === wanted.edge.way && o.flip === wanted.flip),
+          );
+      }
+    }
+    return next;
+  }
+
+  private choices(way: Way, distance: number, depth: number): Decision {
     const options = this.network.exits(way);
     const node = end(way);
-    const i =
-      this.chosen?.at === node ? options.findIndex((option) => option.edge === this.chosen?.edge) : -1;
+    const planned =
+      this.future.at(-depth - 1)?.edge ?? (this.chosen?.at === node ? this.chosen.edge : undefined);
+    const i = planned ? options.findIndex((option) => option.edge === planned) : -1;
     return {
       at: node,
       target: at(way, way.edge.length),
@@ -189,7 +276,7 @@ export class Journey {
     let via: Way = this.position;
     let distance = via.edge.length - this.position.distance;
     for (let i = 0; i < 100 && distance <= max; i++) {
-      const decision = this.choices(via, distance);
+      const decision = this.choices(via, distance, i);
       if (decision.options.length !== 1) return decision;
       via = decision.options[0];
       distance += via.edge.length;
@@ -199,7 +286,10 @@ export class Journey {
   choose(index: number) {
     const turn = this.junction();
     const next = turn?.options[index];
-    if (turn && next) this.chosen = { at: turn.at, edge: next.edge };
+    if (turn && next && turn.selected !== index) {
+      this.future.length = 0;
+      this.chosen = { at: turn.at, edge: next.edge };
+    }
   }
 
   turnAround() {
@@ -208,6 +298,7 @@ export class Journey {
       distance: this.position.edge.length - this.position.distance,
     };
     this.past.length = 0;
+    this.future.length = 0;
     this.chosen = undefined;
   }
 
@@ -219,11 +310,12 @@ export class Journey {
       const options = this.network.exits(from, true);
       return options.length ? reverse(options[through(options, from)]) : undefined;
     }
-    const next = this.choices(way, 0);
+    const next = this.choices(way, 0, previous);
     return next.options[next.selected];
   }
 
   advance(metres: number): boolean {
+    if (!Number.isFinite(metres)) return false;
     let remaining = metres;
     while (remaining) {
       const here = this.position;
@@ -236,10 +328,10 @@ export class Journey {
       if (!next) return false;
       if (back) {
         this.past.pop();
-        if (this.network.exits(next).length > 1) this.chosen = { at: start(here), edge: here.edge };
+        remember(this.future, here);
       } else {
-        this.past.push(here);
-        if (this.past.length > 256) this.past.shift();
+        this.future.pop();
+        remember(this.past, here);
         if (this.chosen?.at === end(here)) this.chosen = undefined;
       }
       this.position = { ...next, distance: back ? next.edge.length : 0 };
@@ -247,41 +339,45 @@ export class Journey {
     return true;
   }
 
-  private sample(offset: number): Sample {
+  // Collect the three metres of centreline on one side of the camera.
+  // Ease each lane change over six metres, including short connectors
+  // where several changes can be in progress at once.
+  private side(back: boolean) {
+    const path: Sample[] = [];
+    const lateral = (way: Way) => way.edge.offset[Number(way.flip)];
     let way: Way = this.position;
-    let d = this.position.distance + offset;
-    for (let i = 0; i < 12 && (d < 0 || d > way.edge.length); i++) {
-      const back = d < 0;
+    let d = this.position.distance,
+      travelled = 0,
+      offset = lateral(way);
+    for (let i = 0; i < 24; i++) {
+      if (travelled < 3) {
+        const to = clamp(d + (back ? -1 : 1) * (3 - travelled), way.edge.length);
+        const { points } = way.edge;
+        const a = segment(points, directed(way, d)),
+          b = segment(points, directed(way, to));
+        const inside = points.slice(Math.min(a, b) + 1, Math.max(a, b) + 1);
+        path.push(...(a > b ? inside.reverse() : inside), at(way, to));
+      }
+      travelled += back ? d : way.edge.length - d;
+      if (travelled >= 6) break;
       const next = this.adjacent(way, back, i);
       if (!next) break;
-      d += back ? next.edge.length : -way.edge.length;
+      const t = travelled / 6;
+      offset += (lateral(next) - lateral(way)) * (1 - t * t * (3 - 2 * t));
       way = next;
+      d = back ? way.edge.length : 0;
     }
-    return at(way, d);
-  }
-
-  private laneOffset() {
-    const here = this.position;
-    const lateral = (way: Way) => way.edge.offset[Number(way.flip)];
-    const offset = lateral(here);
-    // Meet each adjoining lane halfway at its node. Apply the resulting
-    // offset along the smoothed tangent, never a single segment's normal.
-    const toStart = here.distance;
-    const toEnd = here.edge.length - here.distance;
-    const fade = Math.min(6, here.edge.length / 2);
-    const t = Math.min(toStart, toEnd) / fade;
-    if (t >= 1) return offset;
-    const neighbor = this.adjacent(here, toStart < toEnd, 0);
-    if (!neighbor) return offset;
-    return offset + (lateral(neighbor) - offset) * 0.5 * (1 - t * t * (3 - 2 * t));
+    return { path, offset };
   }
 
   camera() {
-    const p = this.sample(0),
-      a = this.sample(-3),
-      b = this.sample(3);
-    const bearing = heading(a, b);
-    const offset = this.laneOffset();
+    const p = at(this.position, this.position.distance),
+      before = this.side(true),
+      after = this.side(false);
+    const a = before.path.at(-1)!,
+      b = after.path.at(-1)!;
+    const bearing = tangent([...before.path.reverse(), p, ...after.path]);
+    const offset = (before.offset + after.offset) / 2;
     return {
       x: p.x * 0.64 + (a.x + b.x) * 0.18 + offset * Math.cos(bearing),
       y: p.y * 0.64 + (a.y + b.y) * 0.18,
