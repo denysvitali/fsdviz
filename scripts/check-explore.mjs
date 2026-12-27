@@ -3,6 +3,7 @@
 //   node scripts/check-explore.mjs STORE [--site=URL]
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
@@ -102,6 +103,28 @@ try {
   await inspector.getByText("Tile borders and ids").click();
   await inspector.locator("#labels span").first().waitFor();
   await drawn(inspector, "inspector");
+  await inspector.close();
+
+  // A plain host that says nothing about caching (docs/hosting.md). Routes
+  // like the one above would turn the browser's cache off.
+  let asked = [];
+  const host = createServer((request, response) => {
+    asked.push(request.url.slice(1));
+    const body = mapFile(store, request.url.slice(1));
+    response.writeHead(body ? 200 : 404, { "Access-Control-Allow-Origin": "*" }).end(body);
+  });
+  await new Promise((ready) => host.listen(0, "127.0.0.1", ready));
+  const visitor = await browser.newPage({ viewport: { width: 640, height: 400 } });
+  const address = new URL(`?explore&maps=http://127.0.0.1:${host.address().port}`, site).href;
+  await visitor.goto(address);
+  await drawn(visitor, "elsewhere");
+  assert(asked.some((path) => path.startsWith("objects/")));
+  asked = [];
+  await visitor.goto(address);
+  await drawn(visitor, "again");
+  assert.deepEqual([...new Set(asked)], ["channels/rolling.pb"], "The browser keeps what never changes");
+  await visitor.close();
+  host.close();
   console.log("The explorer and the inspector work.");
 } finally {
   await browser.close();
