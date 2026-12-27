@@ -4,7 +4,7 @@ use crate::index::{between, chance, hash, stations, Lattice, Points, Segments};
 use crate::land::{is_track, leafy, path, tone};
 use crate::tags::{hidden, length, one_of};
 use crate::{prop, Site, CLEAR};
-use map_core::{Country, Evidence, Feature, Geometry, Material, Model, Photo, Prop, P};
+use map_core::{Country, Evidence, Feature, Geometry, Material, Model, Photo, Polygon, Prop, P};
 use std::f64::consts::TAU;
 
 /// Cells of the lattice along a unit's edge that hold a tree at most, about
@@ -49,6 +49,57 @@ fn size(f: &Feature, model: Model, genus: &str, seed: u64) -> [f64; 2] {
     [height, crown.unwrap_or(height * ratio).clamp(0.6, 26.)]
 }
 
+fn scanned(f: &Feature) -> bool {
+    f.is("scan", "yes")
+}
+
+/// Trees that map-ingest found in a laser scan, and where it looked.
+struct Scan<'a> {
+    features: Vec<&'a Feature>,
+    trees: Points,
+    sheets: Vec<&'a Polygon>,
+}
+
+impl<'a> Scan<'a> {
+    fn new(site: &Site<'a>) -> Self {
+        let mut out = Self { features: vec![], trees: Points::default(), sheets: vec![] };
+        for f in &site.inputs.features {
+            match &f.geometry {
+                Geometry::Point(p) if scanned(f) => {
+                    out.trees.push(*p, out.features.len() as u32);
+                    out.features.push(f);
+                }
+                Geometry::Area(area) if f.is("scan:coverage", "tree") => out.sheets.push(area),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn covers(&self, p: P) -> bool {
+        self.sheets.iter().any(|s| s.contains(p))
+    }
+
+    fn size(&self, i: u32) -> [f64; 2] {
+        let f = self.features[i as usize];
+        [length(f, "height").unwrap_or(8.).clamp(2., 60.), length(f, "diameter_crown").unwrap_or(5.).clamp(0.8, 26.)]
+    }
+}
+
+/// Photos are newer than scans: whether one shows bright, bare ground where
+/// the crown was.
+fn felled(photo: &Photo, p: P, width: f64) -> bool {
+    let (mut bare, mut all) = (0, 0);
+    for y in -2..=2 {
+        for x in -2..=2 {
+            let Some(c) = photo.at(p + P::new(f64::from(x), f64::from(y)) * width * 0.14) else { return false };
+            all += 1;
+            bare += i32::from(!leafy(c) && c.iter().sum::<f32>() > 330.);
+        }
+    }
+    bare * 10 > all * 8
+}
+
 pub fn props(site: &Site, out: &mut Vec<Prop>) {
     let mut taken = Points::default();
     for p in out.iter() { taken.push(p.at, 0); }
@@ -58,10 +109,12 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         let room = site.solids.nearest(at, width / 2.).map_or(width, |(.., d)| (2. * d + 0.8).min(width));
         out.push(prop(model, at, chance(seed, 9) * TAU, [height, room], evidence));
     };
+    let scan = Scan::new(site);
+    let mut rows = Points::default();
     for f in &site.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         let shrub = f.is("natural", "shrub");
-        if !shrub && !f.is("natural", "tree") || hidden(f) { continue; }
+        if !shrub && !f.is("natural", "tree") || hidden(f) || scanned(f) { continue; }
         let Some(at) = site.beside(p, CLEAR, 1.6) else { continue };
         if !site.free(at, CLEAR - 0.01, 0.35, 3.) { continue; }
         mapped.push(at, 0);
@@ -73,9 +126,29 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
             continue;
         }
         let (model, genus) = kind(f).unwrap_or((Model::TreeBroadleaf, String::new()));
-        place(at, seed, model, size(f, model, &genus, seed), f.evidence);
+        // The map knows the species, the scan how it has grown.
+        let grown = scan.trees.within(p, 2.5).min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p))).filter(|_| f.tag("height").is_none()).map(|(_, i)| scan.size(i));
+        place(at, seed, model, grown.unwrap_or_else(|| size(f, model, &genus, seed)), f.evidence);
     }
-    let mut rows = Points::default();
+    for (i, f) in scan.features.iter().enumerate() {
+        let Geometry::Point(p) = f.geometry else { continue };
+        let Some(at) = site.beside(p, CLEAR, 1.6) else { continue };
+        let [height, width] = scan.size(i as u32);
+        if mapped.any(p, 2.5) || mapped.any(at, 1.5) || !site.free(at, CLEAR - 0.01, 0.35, height) || site.inputs.photo.as_ref().is_some_and(|photo| felled(photo, p, width)) { continue; }
+        // Nobody sees every tree of a wood from its road. The search stays
+        // within what both of two neighbouring units know.
+        let seed = hash(f.id.0, 32);
+        let mut thin = 1.;
+        if site.land.at(p) == Some(Material::Woodland) {
+            let far = site.lines.nearest(p, 200.).map_or(200., |(.., d)| d);
+            thin = 1. - 0.7 * ((far - 40.) / 110.).clamp(0., 1.);
+        }
+        if chance(seed, 3) >= thin { continue; }
+        rows.push(at, 0);
+        if !site.owns(at) || taken.any(at, 0.7) { continue; }
+        let model = kind(f).map_or(Model::TreeBroadleaf, |k| k.0);
+        place(at, seed, model, [height, width * (1. + 0.5 * (1. - thin))], Evidence::Measured);
+    }
     for f in &site.inputs.features {
         let Geometry::Line(nodes) = &f.geometry else { continue };
         if !f.is("natural", "tree_row") || hidden(f) { continue; }
@@ -86,13 +159,13 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         for (i, s) in stations(&site.inputs.frame, &line, (width * 1.05).clamp(4., 11.)).into_iter().enumerate() {
             let seed = hash(f.id.0, 100 + i as u64);
             let Some(at) = map_core::geom::at(&line, s).and_then(|(p, _)| site.beside(p, CLEAR, 1.6)) else { continue };
-            if mapped.any(at, 3.5) || !site.free(at, CLEAR - 0.01, 0.35, 3.) { continue; }
+            if scan.covers(at) || mapped.any(at, 3.5) || !site.free(at, CLEAR - 0.01, 0.35, 3.) { continue; }
             rows.push(at, 0);
             if !site.owns(at) || taken.any(at, 0.7) { continue; }
             place(at, seed, model, [height, width].map(|v| v * between(seed, 3, 0.88, 1.1)), Evidence::Inferred);
         }
     }
-    fill(site, |p, r| mapped.any(p, r) || rows.any(p, r), |p, r| taken.any(p, r), &mut place);
+    fill(site, &scan, |p, r| mapped.any(p, r) || rows.any(p, r), |p, r| taken.any(p, r), &mut place);
 }
 
 /// What grows in an area, and its share of the lattice's cells beside a road.
@@ -141,7 +214,7 @@ fn canopy(photo: &Photo, p: P) -> Option<bool> {
     Some(green >= 32 && mean < 105. && spread > 15. && spread > mean * 0.17)
 }
 
-fn fill(site: &Site, planted: impl Fn(P, f64) -> bool, taken: impl Fn(P, f64) -> bool, place: &mut impl FnMut(P, u64, Model, [f64; 2], Evidence)) {
+fn fill(site: &Site, scan: &Scan, planted: impl Fn(P, f64) -> bool, taken: impl Fn(P, f64) -> bool, place: &mut impl FnMut(P, u64, Model, [f64; 2], Evidence)) {
     let frame = site.inputs.frame;
     let lattice = Lattice { frame, n: SPOTS };
     let mut areas = Segments::new(&frame);
@@ -169,7 +242,8 @@ fn fill(site: &Site, planted: impl Fn(P, f64) -> bool, taken: impl Fn(P, f64) ->
         let seed = lattice.seed(x, y);
         let jitter = P::new(chance(seed, 1), chance(seed, 2)) - 0.5;
         let p = lattice.middle(x, y) + jitter * 0.8 * lattice.step();
-        if !site.owns(p) { continue; }
+        // What a scan didn't find isn't there.
+        if !site.owns(p) || scan.covers(p) { continue; }
         let found = areas.containing(p);
         let seen = site.inputs.photo.as_ref().and_then(|photo| canopy(photo, p));
         if found.is_empty() && seen != Some(true) { continue; }

@@ -29,6 +29,7 @@ mod dem;
 mod library;
 mod osm;
 mod photo;
+mod scan;
 mod survey;
 
 pub use library::{fetch, Library};
@@ -83,6 +84,7 @@ pub struct Region {
     osm: OsmSource,
     photo: Vec<PhotoSource>,
     survey: Vec<SurveySource>,
+    scan: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -132,6 +134,9 @@ struct RegionFile {
     photo: Vec<PhotoSource>,
     #[serde(default)]
     survey: Vec<SurveySource>,
+    /// Laser scans to find trees in.
+    #[serde(default)]
+    scan: Vec<String>,
 }
 
 fn backdrop() -> f64 {
@@ -179,9 +184,10 @@ impl Region {
             if let SurveySource::File(f) = source { f.path = folder.join(&f.path); f.id()?; }
             source.check()?;
         }
+        if let Some(id) = file.scan.iter().find(|id| !scan::known(id)) { return bad(&format!("Unknown scan {id}")); }
         Ok(Self {
             id: file.id, name: file.name, country: Country([a, b]), start: file.start, units,
-            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey,
+            backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey, scan: file.scan,
         })
     }
 }

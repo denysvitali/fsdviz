@@ -69,8 +69,9 @@ pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> 
         Ok(TileEntry { z: tile.z, x: tile.x, y: tile.y, render: Some(store.put(&tile)?), min_cm, max_cm, ..Default::default() })
     };
     let id = inputs.frame.tile;
-    let mut out = vec![TileEntry { semantic: Some(store.put(&world.semantic())?), debug: Some(store.put(&world.debug(dataset))?), ..entry(world.overview())? }];
-    out.extend(spread(threads, &id.descendants(16).collect::<Vec<_>>(), |&t| entry(world.detail(t)))?);
+    let all: Vec<TileId> = [id].into_iter().chain(id.descendants(16)).collect();
+    let mut out = spread(threads, &all, |&t| entry(if t == id { world.overview() } else { world.detail(t) }))?;
+    (out[0].semantic, out[0].debug) = (Some(store.put(&world.semantic())?), Some(store.put(&world.debug(dataset))?));
     let [measured, zebras] = world.zebras();
     let report = format!(
         "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",

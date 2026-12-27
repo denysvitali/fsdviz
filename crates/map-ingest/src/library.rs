@@ -3,6 +3,7 @@ use crate::cache::{hash, hex, Check, Lock, Store};
 use crate::dem::{self, Layer};
 use crate::osm::{self, Extract};
 use crate::photo::{self, Provider};
+use crate::scan;
 use crate::{Error, Region, Relief, SourceInfo};
 use map_core::{Evidence, Feature, Frame, Geometry, Inputs, MARGIN, P};
 use map_format::{geo, TileId, UNIT};
@@ -13,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 1;
 /// The coarsest tiles that viewers draw.
@@ -23,8 +24,8 @@ const CONNECTIONS: usize = 6;
 
 /// Of all that decides which files a region needs.
 fn config(region: &Region) -> String {
-    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey } = region;
-    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?}")))
+    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan } = region;
+    hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?}")))
 }
 
 /// Downloads what is missing and locks it. Repeating it verifies the files.
@@ -102,6 +103,7 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
             crate::SurveySource::File(_) => optional("", Ok(source.fetch(&store, &region.id, &region.units)?)),
         }
     }
+    for id in &region.scan { optional(id, scan::fetch(&store, &region.id, &region.units)); }
     let files = store.files();
     // Its tiles have no version: say which these are.
     for source in &mut sources {
@@ -222,6 +224,10 @@ impl Library {
             let id = match survey { crate::SurveySource::Named(id) => id.clone(), crate::SurveySource::File(f) => f.id()? };
             let Some(source) = source(&id) else { continue };
             items.extend(survey.items(cache, &region.id, &region.units)?.into_iter().map(|i| (source, Evidence::Surveyed, i)));
+        }
+        for id in &region.scan {
+            let Some(source) = source(id) else { continue };
+            items.extend(scan::items(cache, &region.id, &region.units)?.into_iter().map(|i| (source, Evidence::Measured, i)));
         }
         items.sort_by_key(|i| i.2.id);
         items.dedup_by_key(|i| i.2.id);

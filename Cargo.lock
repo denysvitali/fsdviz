@@ -905,6 +905,7 @@ dependencies = [
  "map-ingest",
  "map-markings",
  "map-roads",
+ "rayon",
  "sha2",
 ]
 

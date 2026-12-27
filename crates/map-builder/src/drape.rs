@@ -12,6 +12,8 @@ pub struct Local {
     pub tile: TileId,
     /// South-west and north-east corners in the frame.
     pub bounds: [P; 2],
+    /// The part in work, also of a tile's own.
+    pub rim: [P; 2],
     /// Metres above sea level of h = 0.
     pub base: f64,
 }
@@ -31,7 +33,7 @@ impl Local {
     }
 
     pub fn shape(&self) -> Shape {
-        Polygon::rectangle(self.bounds).into()
+        Polygon::rectangle(self.rim).into()
     }
 }
 

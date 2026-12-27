@@ -150,7 +150,7 @@ fn land_cover(id: &str, unit: TileId, surface: &str) -> String {
 }
 
 /// Whole metres around a unit and its margin: west, south, east, north.
-fn window(unit: TileId) -> [i64; 4] {
+pub fn window(unit: TileId) -> [i64; 4] {
     let frame = Frame::new(unit);
     let reach = frame.side / 2. + MARGIN;
     let corners = [(-1., -1.), (1., -1.), (-1., 1.), (1., 1.)].map(|(x, y)| {

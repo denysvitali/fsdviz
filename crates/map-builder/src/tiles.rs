@@ -6,6 +6,7 @@ use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Markin
 use map_format::mesh::Copy;
 use map_format::proto::{self, Instances, Line, RenderTile};
 use map_format::{TileId, SEMANTIC_EXTENT};
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 
 /// A sidewalk above the road.
@@ -38,13 +39,23 @@ pub struct World<'a> {
     pub ground: &'a Ground,
     pub markings: &'a Markings,
     pub environment: &'a Environment,
-    layers: Layers,
-    /// The same for each z16 tile, cut.
-    close: BTreeMap<TileId, Layers>,
+    /// For each z16 tile.
+    layers: BTreeMap<TileId, Layers>,
     cuttings: Vec<Shape>,
     trams: Vec<Tram>,
     /// Those at ground level, for props.
     walks: Shape,
+}
+
+/// Narrower than anyone plants: where a surveyed kerb and a road's assumed
+/// width don't quite meet.
+const GAP: f64 = 1.5;
+
+/// Strips of bare ground between paved surfaces that are really paved, too.
+fn gaps(paved: &Shape, environment: &Environment) -> Shape {
+    let taken = Shape::union(environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| b.polygon.clone())
+        .chain(environment.water.iter().flat_map(|w| w.0.0.iter().cloned())));
+    paved.buffer(GAP / 2.).buffer(-GAP / 2.).minus(paved).minus(&taken)
 }
 
 impl<'a> World<'a> {
@@ -52,7 +63,9 @@ impl<'a> World<'a> {
         let surface = Surface { ground, stride: 1 };
         let cuttings: Vec<Shape> = roads.decks.iter().map(|d| solid::cutting(d, &surface)).collect();
         let open = Shape::union(cuttings.iter().flat_map(|c| c.0.iter().cloned()));
-        let walks = roads.sidewalk.or(&roads.island).minus(&open);
+        let paved = roads.sidewalk.or(&roads.island);
+        // Joined, or a kerb would stand along every hairline between them.
+        let walks = paved.or(&gaps(&paved.or(&roads.asphalt), environment)).buffer(0.03).buffer(-0.03).minus(&roads.asphalt).minus(&open);
         let kerbs = walks.and(&roads.asphalt.buffer(0.15));
         let mut layers = vec![
             (Material::Asphalt, 0., roads.asphalt.minus(&open)),
@@ -64,20 +77,21 @@ impl<'a> World<'a> {
         layers.insert(0, (Material::Unspecified, 0., open));
         layers.append(&mut land);
         // By quarters: cutting the whole unit 16 times takes most of a build.
-        let mut close = BTreeMap::from([(inputs.frame.tile, layers.clone())]);
+        let mut layers = BTreeMap::from([(inputs.frame.tile, layers)]);
         for z in inputs.frame.tile.z + 1..=16 {
-            close = close.into_iter().flat_map(|(tile, layers)| tile.descendants(z).map(move |t| {
+            let parts: Vec<(TileId, &Layers)> = layers.iter().flat_map(|(tile, layers)| tile.descendants(z).map(move |t| (t, layers))).collect();
+            layers = parts.into_par_iter().map(|(t, layers)| {
                 let area: Shape = Polygon::rectangle(inputs.frame.bounds(t)).into();
                 (t, layers.iter().map(|(m, raise, s)| (*m, *raise, area.and(s))).collect())
-            })).collect();
+            }).collect();
         }
-        Self { inputs, roads, ground, markings, environment, layers, close, cuttings, trams: trams(inputs), walks }
+        Self { inputs, roads, ground, markings, environment, layers, cuttings, trams: trams(inputs), walks }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
         let bounds = self.inputs.frame.bounds(tile);
         let base = surface.at((bounds[0] + bounds[1]) / 2.).round();
-        Local { tile, bounds, base }
+        Local { tile, bounds, rim: bounds, base }
     }
 
     /// The finest level: everything.
@@ -85,7 +99,7 @@ impl<'a> World<'a> {
         let surface = Surface { ground: self.ground, stride: 1 };
         let local = self.local(tile, &surface);
         let mut meshes = Meshes::new();
-        self.cover(&mut meshes, &local, &surface, true);
+        self.cover(&mut meshes, &local, &surface, &self.layers[&tile], true);
         for (deck, open) in self.roads.decks.iter().zip(&self.cuttings) {
             solid::deck(&mut meshes, &local, &surface, deck, open);
         }
@@ -127,7 +141,9 @@ impl<'a> World<'a> {
         let surface = Surface { ground: self.ground, stride: 4 };
         let local = self.local(self.inputs.frame.tile, &surface);
         let mut meshes = Meshes::new();
-        self.cover(&mut meshes, &local, &surface, false);
+        for (&tile, layers) in &self.layers {
+            self.cover(&mut meshes, &Local { rim: self.inputs.frame.bounds(tile), ..local }, &surface, layers, false);
+        }
         for deck in self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge) {
             let out = mesh(&mut meshes, Material::Asphalt);
             cells(&deck.outline.and(&local.shape()), local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, deck.height(p))));
@@ -144,8 +160,7 @@ impl<'a> World<'a> {
         self.finish(&local, meshes, trees.iter(), &surface)
     }
 
-    fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, close: bool) {
-        let layers = self.close.get(&local.tile).unwrap_or(&self.layers);
+    fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, layers: &Layers, close: bool) {
         let mut rest = local.shape();
         let mut lay = |meshes: &mut Meshes, material: Material, raise: f64, shape: &Shape| {
             // Millimetre slivers between simplified layers aren't worth a face.
@@ -156,7 +171,7 @@ impl<'a> World<'a> {
             let out = mesh(meshes, material);
             // Nothing is raised from afar.
             let raise = if close { raise } else { 0. };
-            cells(&part, local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, surface.at(p) + raise)));
+            cells(&part, local.rim, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, surface.at(p) + raise)));
             part
         };
         // Water lies under roads but over any land.
@@ -208,8 +223,9 @@ impl<'a> World<'a> {
 
     fn finish<'p>(&self, local: &Local, meshes: Meshes, props: impl Iterator<Item = &'p Prop>, surface: &Surface) -> RenderTile {
         let mut copies: BTreeMap<i32, Vec<Copy>> = BTreeMap::new();
+        let walks = self.walks.and(&local.shape());
         for p in props {
-            let raise = if surface.stride == 1 && self.walks.contains(p.at) { RAISED } else { 0. };
+            let raise = if surface.stride == 1 && walks.contains(p.at) { RAISED } else { 0. };
             copies.entry(p.model as i32).or_default().push(Copy {
                 at: local.at(p.at, surface.at(p.at) + raise), yaw: (p.yaw * 1000.).round() as i32,
                 height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32,
@@ -328,7 +344,7 @@ impl<'a> World<'a> {
 pub fn relief(tile: TileId, relief: &map_ingest::Relief, cells: usize) -> RenderTile {
     let base = f64::from(relief.heights[relief.heights.len() / 2]).round();
     // Only the tile's own units matter here, so a unit square will do.
-    let local = Local { tile, bounds: [P::ZERO, P::ONE], base };
+    let local = Local { tile, bounds: [P::ZERO, P::ONE], rim: [P::ZERO, P::ONE], base };
     let mut out = Builder::default();
     let at = |x: usize, y: usize, down: f64| {
         let i = y * (cells + 1) + x;
@@ -405,4 +421,19 @@ pub fn range(tile: &RenderTile) -> [i32; 2] {
     let [lo, hi] = heights.fold([i32::MAX, i32::MIN], |[lo, hi], h| [lo.min(h), hi.max(h)]);
     if lo > hi { return [tile.base_cm; 2]; }
     [tile.base_cm + lo.div_euclid(10), tile.base_cm + hi.div_euclid(10) + 1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slivers_between_paving_close_and_verges_stay() {
+        let strip = |from: f64, to: f64| Polygon::rectangle([P::new(0., from), P::new(50., to)]);
+        // A road, a sidewalk 0.6 m beside it and another behind a 2 m verge.
+        let paved = Shape::union([strip(0., 6.), strip(6.6, 8.6), strip(10.6, 12.6)]);
+        let gaps = gaps(&paved, &Environment::default());
+        assert!((gaps.area() - 30.).abs() < 1., "{}", gaps.area());
+        assert!(gaps.contains(P::new(25., 6.3)) && !gaps.contains(P::new(25., 9.6)));
+    }
 }

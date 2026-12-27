@@ -5,6 +5,7 @@ start = [46.00312, 8.95165, 60.0]
 bbox = [8.945, 45.9985, 8.956, 46.006]
 photo = ["swissimage"]
 survey = ["av-ti", "gwr-ti"]
+scan = ["swisssurface3d"]
 
 [osm]
 url = "https://download.geofabrik.de/europe/switzerland-261226.osm.pbf"

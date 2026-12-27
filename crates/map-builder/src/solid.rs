@@ -40,7 +40,7 @@ pub fn curtain(out: &mut Builder, local: &Local, surface: &Surface, shape: &Shap
 
 /// Whether an edge runs along the rim of the tile.
 fn on_rim(local: &Local, a: P, b: P) -> bool {
-    let [lo, hi] = local.bounds;
+    let [lo, hi] = local.rim;
     [(a.x, b.x, lo.x, hi.x), (a.y, b.y, lo.y, hi.y)].into_iter()
         .any(|(a, b, lo, hi)| [lo, hi].iter().any(|k| (a - k).abs() < 2e-3 && (b - k).abs() < 2e-3))
 }
@@ -229,7 +229,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     let step = surface.step();
     let flat = |out: &mut Builder, shape: &Shape, raise: f64, up: bool| {
         out.edge();
-        cells(shape, local.bounds, step, &mut |piece| {
+        cells(shape, local.rim, step, &mut |piece| {
             out.fan(up, piece, |p| local.at(p, deck.height(p) + raise));
         });
     };
@@ -338,7 +338,7 @@ mod tests {
         let ground = Ground::new(&frame, &Terrain::default());
         let surface = Surface { ground: &ground, stride: 1 };
         let tile = frame.tile.descendants(16).find(|t| frame.bounds(*t)[0].cmple(P::splat(5.)).all() && frame.bounds(*t)[1].cmpge(P::splat(40.)).all()).unwrap();
-        let local = Local { tile, bounds: frame.bounds(tile), base: 0. };
+        let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0. };
         let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
         for (roof, expected) in [
             (Roof::Flat, 2400.), (Roof::Gabled, 1600. + 400.),
