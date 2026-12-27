@@ -76,6 +76,20 @@ fn a_bridge_over_a_stream_sinks_nothing() {
 }
 
 #[test]
+fn a_bridge_over_a_river_is_raised_and_sinks_the_channel() {
+    use crate::scenery::mvt::ground::{Patch, Surface};
+    let route = drive(&[[0., -300.], [0., 300.]]);
+    let mut river = Areas::default();
+    river.points.extend([[-200., -10.], [200., -10.], [200., 10.], [-200., 10.]]);
+    river.rings.push(0..4);
+    river.patches.push(Patch::new(0..1, Surface::Water));
+    let works = plan(&[way(&SPAN, 4.)], &ROADS.map(|r| road(&r)), &river, &route);
+    assert_eq!(works.decks.len(), 1);
+    assert!(works.decks[0].laid && works.decks[0].on_our_level());
+    assert!(depth(&works, 0., 0.) > LEVEL - 0.5);
+}
+
+#[test]
 fn the_land_is_the_same_whatever_came_first_and_wherever_we_look_from() {
     let route = drive(&[[0., -300.], [0., 300.]]);
     let (ways, land) = ([way(&SPAN, 4.)], tracks(&[&across(0.)]));

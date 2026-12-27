@@ -118,10 +118,14 @@ impl Areas {
 
     /// Widen a centreline into one ring. Limit the mitre at sharp bends so
     /// a hairpin never throws paving across the adjacent street.
-    fn path(&mut self, mut line: Vec<[f32; 2]>, half: f32, surface: Surface) {
+    fn path(&mut self, line: Vec<[f32; 2]>, half: f32, surface: Surface) {
+        self.path_with(line, half, surface, POINTS, RINGS);
+    }
+
+    pub(super) fn path_with(&mut self, mut line: Vec<[f32; 2]>, half: f32, surface: Surface, points: usize, rings: usize) {
         line.dedup();
         let n = line.len();
-        if n < 2 || self.rings.len() == RINGS || self.points.len() + 2 * n > POINTS { return; }
+        if n < 2 || self.rings.len() >= rings || self.points.len() + 2 * n > points { return; }
         let start = self.points.len();
         self.points.resize(start + 2 * n, [0.; 2]);
         let normal = |i| (Vec2::from(line[i + 1]) - Vec2::from(line[i])).normalize_or_zero().perp();
@@ -161,7 +165,7 @@ impl Areas {
 
 /// What lies along a line.
 #[derive(Clone, Copy)]
-enum Laid { Paving { half: f32 }, Track { gauge: f32, ballast: bool } }
+enum Laid { Paving { half: f32 }, Track { gauge: f32, ballast: bool }, Water { half: f32 } }
 
 fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Laid> {
     Some(match (class, sub, surface) {
@@ -174,29 +178,48 @@ fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Laid> {
     })
 }
 
+fn waterway(class: &[u8], intermittent: bool) -> Option<Laid> {
+    let half = match class {
+        b"river" => 5.5,
+        b"canal" => 4.5,
+        b"stream" if !intermittent => 2.2,
+        b"drain" | b"ditch" if !intermittent => 1.1,
+        _ => return None,
+    };
+    Some(Laid::Water { half })
+}
+
 pub fn decode(tile: &[u8], width_m: f32) -> Areas {
     let mut out = Areas::default();
-    for name in [b"landcover".as_slice(), b"water", b"landuse", b"transportation"] {
+    for name in [b"landcover".as_slice(), b"water", b"waterway", b"landuse", b"transportation"] {
         let Ok(Some(layer)) = layer(tile, name) else { continue };
         let mut paths = Vec::new();
+        let wet = name == b"water" || name == b"waterway";
         for f in &layer.features {
             let Ok((kind, tags, geom)) = feature(f) else { continue };
-            if kind != 3 && !(kind == 2 && name == b"transportation") { continue; }
+            if kind != 3 && !(kind == 2 && (name == b"transportation" || name == b"waterway")) { continue; }
             let (mut class, mut sub, mut surface) = (&[][..], &[][..], &[][..]);
-            let (mut raised, mut level) = (false, 0.);
+            let (mut raised, mut level, mut intermittent) = (false, 0., false);
             let result = layer.tags(tags, |key, value| match (key, value) {
                 (b"class", Value::Text(t)) => class = t,
                 (b"subclass", Value::Text(t)) => sub = t,
                 (b"surface", Value::Text(t)) => surface = t,
                 (b"brunnel", Value::Text(_)) => raised = true,
                 (b"layer", Value::Number(n)) => level = n,
+                (b"intermittent", Value::Number(n)) => intermittent = n != 0.,
+                (b"intermittent", Value::Bool(b)) => intermittent = b,
                 _ => {}
             });
-            if raised || level < 0. || result.is_err() { continue; }
+            // Rivers under bridges are often tagged layer=-1 without being underground tunnels.
+            if raised || (!wet && level < 0.) || result.is_err() { continue; }
             if kind == 2 {
-                if let Some(laid) = laid(class, sub, surface).filter(|_| paths.len() < RINGS) {
-                    // Railways often carry a layer without any bridge.
-                    if level == 0. || matches!(laid, Laid::Track { .. }) { paths.push((geom, laid)); }
+                let item = if name == b"waterway" {
+                    waterway(class, intermittent)
+                } else {
+                    laid(class, sub, surface).filter(|l| level == 0. || matches!(l, Laid::Track { .. }))
+                };
+                if let Some(laid) = item.filter(|_| paths.len() < RINGS) {
+                    paths.push((geom, laid));
                 }
                 continue;
             }
@@ -205,7 +228,7 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             if out.polygon(geom, layer.scale, POINTS, RINGS, Patch::new(0..0, surface)).is_err() { break; }
         }
         // Spend only the space left over after decoding the mapped areas.
-        // Tracks are few, footways can be many.
+        // Tracks and waterways come before footways.
         let mut remaining = ((POINTS - out.points.len()) / 2).min(8192);
         paths.sort_by_key(|p| matches!(p.1, Laid::Paving { .. }));
         let metres = width_m.max(1.);
@@ -215,6 +238,7 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
                 match laid {
                     Laid::Paving { half } => out.path(line, half / metres, Surface::Paving),
                     Laid::Track { gauge, ballast } => out.track(line, gauge, ballast, metres),
+                    Laid::Water { half } => out.path(line, half / metres, Surface::Water),
                 }
                 Ok(())
             });
@@ -256,5 +280,42 @@ mod tests {
         assert!(Vec2::from(area.points[7]).distance(Vec2::new(12., 0.)) <= 2.001);
         area.path(vec![[1., 1.]; 3], 1., Surface::Paving);
         assert_eq!(area.rings.len(), 2);
+    }
+
+    #[test]
+    fn waterways_decode_into_water_channels_and_skip_tunnels_and_dry_ditches() {
+        use crate::protobuf::build::{nested, varint};
+        let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
+        let packed = |values: &[u64]| values.iter().flat_map(|&v| varint(v)).collect::<Vec<_>>();
+        let mut layer = vec![];
+        layer.extend(nested(1, b"waterway"));
+        // river (layer=-1 under a bridge), stream, tunnelled river, intermittent stream
+        let cases: [&[u64]; 4] = [
+            &[0, 0, 2, 4],
+            &[0, 1],
+            &[0, 0, 1, 2],
+            &[0, 1, 3, 5],
+        ];
+        for (i, tags) in cases.iter().enumerate() {
+            let mut f = vec![];
+            f.extend(nested(2, &packed(tags)));
+            f.extend([3 << 3, 2]);
+            f.extend(nested(4, &packed(&[9, zz(0), zz(500 + 200 * i as i64), 1 << 3 | 2, zz(2048), zz(0)])));
+            layer.extend(nested(2, &f));
+        }
+        for key in [b"class".as_slice(), b"brunnel", b"layer", b"intermittent"] {
+            layer.extend(nested(3, key));
+        }
+        for word in [b"river".as_slice(), b"stream", b"tunnel", b"unused"] {
+            layer.extend(nested(4, &nested(1, word)));
+        }
+        layer.extend(nested(4, &packed(&[6 << 3, zz(-1)])));
+        layer.extend(nested(4, &packed(&[6 << 3, zz(1)])));
+        let mut tile = vec![];
+        tile.extend(nested(3, &layer));
+        let land = decode(&tile, 1024.);
+        assert_eq!(land.patches.iter().map(|p| p.surface).collect::<Vec<_>>(), [Surface::Water; 2]);
+        let river = &land.points[land.rings[0].clone()];
+        assert!(((river[0][1] - river[3][1]).abs() * 1024. - 11.).abs() < 0.05);
     }
 }

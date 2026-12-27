@@ -223,7 +223,7 @@ mod tests {
     fn found(roads: &[Road], route: &[Sample]) -> Vec<Tunnel> {
         let land = Areas::default();
         let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads, land: &land };
-        let (_, streets, ..) = lines::gather(std::slice::from_ref(&source));
+        let streets = lines::gather(std::slice::from_ref(&source)).streets;
         let (mut all, _) = find(&[source]);
         let ours = ours(&all, &streets, route);
         ours.into_iter().rev().map(|k| all.swap_remove(k)).collect()

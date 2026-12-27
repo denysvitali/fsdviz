@@ -76,7 +76,7 @@ const common = ["class", "subtype", "level"];
 const wanted = {
   land: { keys: [...common, "source_tags", "height"] },
   land_use: { keys: common },
-  water: { keys: common },
+  water: { keys: [...common, "is_underground", "is_intermittent"] },
   infrastructure: {
     keys: [...common, "source_tags"],
     classes: new Set(["street_lamp", "crossing", "hedge", "fence", "wall", "retaining_wall", "city_wall", "guard_rail"]),
@@ -240,7 +240,7 @@ async function slimLayer(r, pause) {
     }
     if (rule.classes && !rule.classes.has(cls)) continue;
     if (name === "segment" && sub !== "road") continue;
-    if (name === "water" && type !== 3) continue;
+    if (name === "water" && type !== 2 && type !== 3) continue;
     const packed = new Writer();
     for (let p = 0; p < pairs.length; p += 2) {
       const v = pairs[p + 1];

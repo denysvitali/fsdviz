@@ -288,15 +288,18 @@ fn map_tiles(input: BuildingOut, blur: vec2f) -> vec3f {
     let course = s / 0.36;
     let rows = 1.0 - smoothstep(0.09, 0.26, blur.y);
     let row = fract(course);
-    roof *= 1.0 + rows * (0.10 * row - 0.05 - 0.20 * (1.0 - smoothstep(0.0, 0.18, row)) + 0.024);
+    // Sunlit bevel on each clay/slate course lip and shaded overlap underneath.
+    let overlap = 0.14 * row - 0.05 - 0.26 * (1.0 - smoothstep(0.0, 0.20, row)) + 0.04;
+    roof *= 1.0 + rows * overlap;
     let columns = 1.0 - smoothstep(0.05, 0.16, max(blur.x, blur.y));
     let column = input.facade.x / 0.26 + 0.5 * floor(course);
-    roof *= 1.0 + columns * (select(0.10, 0.26, recorded_light()) * (hash2(floor(column), floor(course), input.style) - 0.5) + 0.07 * sin(column * 6.2832));
+    let barrel = sin(column * 6.2832);
+    roof *= 1.0 + columns * (select(0.10, 0.28, recorded_light()) * (hash2(floor(column), floor(course), input.style) - 0.5) + 0.12 * barrel);
     // Ridge tiles and a dark line under them, the gutter's shade.
     let aa = max(blur.y * 0.6, 0.01);
     let top = slope - s;
-    roof *= 1.0 + 0.16 * (1.0 - smoothstep(0.17 - aa, 0.17 + aa, top)) - 0.22 * span(top, 0.17, 0.27, aa) * rows;
-    return roof * mix(0.74, 1.0, smoothstep(0.02, 0.16 + aa, s));
+    roof *= 1.0 + 0.18 * (1.0 - smoothstep(0.17 - aa, 0.17 + aa, top)) - 0.26 * span(top, 0.17, 0.27, aa) * rows;
+    return roof * mix(0.70, 1.02, smoothstep(0.02, 0.18 + aa, s));
 }
 
 fn map_gable(input: BuildingOut, blur: vec2f) -> vec3f {
@@ -354,12 +357,69 @@ fn map_spill(input: BuildingOut) -> vec3f {
     return WARM * night() * 0.10 * ends * fall * fall;
 }
 
-// Recorded light from here on: walls as they stand in Zurich.
+// Recorded light from here on: sunlit European walls with regional character.
 
-// The palette is that of a map. Lime plaster is greyer and returns 30–60 %.
+// Keep regional limestone, ochre, terracotta and alpine render luminous and warm.
 fn natural(colour: vec3f) -> vec3f {
     let grey = dot(colour, vec3f(0.2126, 0.7152, 0.0722)) * vec3f(1.01, 1.0, 0.98);
-    return mix(grey, colour, 0.46) * 0.66;
+    return mix(grey, colour, 0.64) * 0.74;
+}
+
+// Ornate European masonry & shuttered palazzo atlas (4 bays × 4 storeys, ground
+// floor shops in the bottom quarter). Tinted by the building's regional wall
+// palette so it fits Lugano, Zurich, Milan, Paris, Vienna and across Europe.
+fn palazzo_facade(input: BuildingOut, wall: vec3f, x: f32, h: f32, floors: f32, storey: f32, shop: bool, blur: vec2f, s: Sight, seed: f32) -> vec3f {
+    let size = input.size;
+    let bays = max(2.0, round(size.x / 3.15));
+    let pitch = size.x / bays;
+    let bay_x = x / pitch;
+    let bay_col = min(floor(bay_x), bays - 1.0);
+    let level = min(floor(h / storey), floors - 1.0);
+    let shift = floor(input.style * 4.0);
+    let u = fract((bay_x + shift) * 0.25);
+    // Bottom quarter (v: 0.75..1.0) holds storefronts; upper three quarters
+    // (v: 0.0..0.75) hold three upper storeys with shutters and balconies.
+    var v: f32;
+    let upper = h / storey;
+    if (shop) {
+        if (upper < 1.0) {
+            v = 1.0 - 0.25 * upper;
+        } else {
+            v = 0.75 * (1.0 - fract((upper - 1.0) / 3.0));
+        }
+    } else {
+        v = 0.75 * (1.0 - fract(upper / 3.0));
+    }
+    let pixel = vec2f(blur.x / (pitch * 4.0), blur.y / (storey * 4.0));
+    let half_px = clamp(pixel * 0.5, vec2f(0.0015), vec2f(0.06));
+    let st = clamp(vec2f(u, v), half_px, 1.0 - half_px);
+    let lod = clamp(log2(1024.0 * max(pixel.x, pixel.y)), 0.0, 6.0);
+    let sample = textureSampleLevel(palazzo, ortho_sampler, st, lod).rgb;
+
+    // Tint the ivory/ochre stucco toward the building's regional/OSM wall colour
+    // while preserving green shutters, dark glazing, ironwork and awnings.
+    let val = dot(sample, vec3f(0.2126, 0.7152, 0.0722));
+    let sat = max(sample.r, max(sample.g, sample.b)) - min(sample.r, min(sample.g, sample.b));
+    let warm_stucco = smoothstep(0.28, 0.62, val) * (1.0 - smoothstep(0.18, 0.36, sat));
+    let wall_luma = max(dot(wall, vec3f(0.2126, 0.7152, 0.0722)), 0.08);
+    let regional = wall * (val / max(0.58, wall_luma * 0.4 + 0.42));
+    var colour = mix(sample * 0.92, mix(sample, regional, 0.68), warm_stucco);
+
+    // Subtle per-storey stone cornice shadow & ground contact ambient occlusion.
+    let y_in_floor = fract(upper);
+    let cornice = 1.0 - smoothstep(0.02, 0.16, blur.y / storey);
+    colour *= 1.0 - 0.14 * cornice * (1.0 - smoothstep(0.0, 0.07, y_in_floor));
+    colour *= mix(0.62, 1.0, smoothstep(0.0, 2.2, h));
+
+    // Glass Fresnel reflection by day, warm interior glow at night.
+    let dark_glass = (1.0 - smoothstep(0.04, 0.22, val)) * (1.0 - smoothstep(0.05, 0.16, sat));
+    let seen = 1.0 - smoothstep(0.24, 0.55, max(blur.x / pitch, blur.y / storey));
+    let mirror = mirrored(s, size.y - h, vec2f(0.0));
+    let day_glass = mirror.rgb * mirror.a * dark_glass * 0.55 * (1.0 - frame.scenery.w);
+    let room = map_room(vec2f(bay_col, level), seed, false) * night() * dark_glass * seen;
+    lamplight = day_glass * seen + mix(WARM * 0.03 * night(), room * 1.4, seen);
+    let far_mean = mix(wall, vec3f(0.13, 0.135, 0.14), 0.30 + 0.16 * storey_band(h - level * storey, storey, blur.y));
+    return mix(far_mean, colour, seen);
 }
 
 // How the eye and the sun meet a wall: the shift along it, metres right and
@@ -482,6 +542,12 @@ fn street_wall(input: BuildingOut, blur: vec2f) -> vec3f {
     wall = mix(footing * (1.0 + 0.35 * thin(plinth - h, 0.03, aa.y)), wall, smoothstep(plinth - aa.y, plinth + aa.y, h));
     if (tile.params.y == 0.0 || size.x < 1.9 || size.y < 2.2) {
         return wall * open;
+    }
+    // Classic multi-storey European urban facades: full photographed palazzo
+    // stucco, shutters, balconies, carved stone trim and ground-floor shops.
+    if (textureDimensions(palazzo).x > 1u && classic && shuttered(input.material) && !business
+        && floors >= 2.0 && size.x >= 4.2 && size.y >= 5.5 && hash2(style, 0.61, 0.29) < 0.72) {
+        return palazzo_facade(input, wall, x, h, floors, storey, shop, blur, s, seed) * open;
     }
     if (shop && level < 0.5) {
         return street_shop(input, wall, x, storey, aa, blur, s, seed) * open;

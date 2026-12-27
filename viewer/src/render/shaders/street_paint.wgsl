@@ -204,10 +204,11 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     if (cover < 0.004) {
         discard;
     }
-    // Tyres wear it thin in patches, finer than a pixel further out.
-    let close = 1.0 - smoothstep(0.05, 0.2, max(foot.x, foot.y));
-    let worn = mix(0.5, grain(in.tile * 5.0), close) * 0.5 + grain(in.tile * 0.45) * 0.5;
-    cover *= mix(0.64, 0.94, smoothstep(0.3, 0.62, worn));
+    // Tyres and asphalt aggregate weather it thin in patches, finer than a pixel further out.
+    let close = 1.0 - smoothstep(0.04, 0.18, max(foot.x, foot.y));
+    let fine = mix(0.5, grain(in.tile * 14.0), 1.0 - smoothstep(0.02, 0.08, max(foot.x, foot.y)));
+    let worn = mix(0.5, grain(in.tile * 5.0), close) * 0.45 + grain(in.tile * 0.45) * 0.35 + fine * 0.20;
+    cover *= mix(0.60, 0.94, smoothstep(0.28, 0.64, worn));
     // The recorded paint's albedo and light (paint.wgsl), or a line would
     // change colour where one takes over from the other.
     let ink = mix(vec3f(0.49, 0.48, 0.445), vec3f(0.56, 0.33, 0.036), in.dash.z) * (0.90 + 0.2 * worn);

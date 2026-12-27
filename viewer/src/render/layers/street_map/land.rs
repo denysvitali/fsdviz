@@ -408,8 +408,28 @@ impl Painter {
         }
     }
 
+    #[cfg(test)]
     pub fn cover(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
         self.fill(areas, project, |s| s.zone().is_none() && s != Surface::Ballast);
+    }
+
+    /// Land cover other than open water and ballast. Painted across both tile
+    /// sources before water so one provider's park or wood never buries the
+    /// other's river.
+    pub fn cover_land(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
+        self.fill(areas, project, |s| s.zone().is_none() && !matches!(s, Surface::Water | Surface::Ballast));
+    }
+
+    /// Open water from all sources, painted over general land cover and below
+    /// surveyed street surfaces.
+    pub fn water(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
+        self.fill(areas, project, |s| s == Surface::Water);
+    }
+
+    /// Regional surveyed street polygons (Lugano/OSM area:highway), painted
+    /// after general land cover and water.
+    pub fn surfaces(&mut self, areas: &Areas, project: impl Fn(Vec2) -> Vec2) {
+        self.fill(areas, project, |s| s >= Surface::Hard);
     }
 
     /// The ballast of railway tracks, once all maps have painted their cover:

@@ -23,29 +23,36 @@ fn patches(s: Site, size: f32) -> f32 {
 }
 
 // Blades and leaf litter, 0 on average. Levelling the photo against its
-// own blur hides the repeats.
+// own blur hides the repeats; a second coarser octave keeps slopes and parks
+// organically textured beyond 20 m instead of turning smooth.
 fn blades(s: Site) -> f32 {
-    if (s.foot >= 0.4) { return 0.0; }
-    let uv = s.p / 3.7;
-    let sharp = textureSampleGrad(turf_map, asphalt_sampler, uv, s.step.xy / 3.7, s.step.zw / 3.7).g;
-    return (sharp - textureSampleLevel(turf_map, asphalt_sampler, uv, 6.0).g) * (1.0 - smoothstep(0.1, 0.4, s.foot));
+    var out = 0.0;
+    if (s.foot < 0.48) {
+        let uv = s.p / 3.7;
+        let sharp = textureSampleGrad(turf_map, asphalt_sampler, uv, s.step.xy / 3.7, s.step.zw / 3.7).g;
+        out += (sharp - textureSampleLevel(turf_map, asphalt_sampler, uv, 6.0).g) * (1.0 - smoothstep(0.12, 0.48, s.foot));
+    }
+    if (s.foot < 1.35) {
+        let uv = vec2f(0.8 * s.p.x - 0.6 * s.p.y, 0.6 * s.p.x + 0.8 * s.p.y) / 14.5;
+        let mid = textureSampleGrad(turf_map, asphalt_sampler, uv, s.step.xy / 14.5, s.step.zw / 14.5).g;
+        out += 0.55 * (mid - textureSampleLevel(turf_map, asphalt_sampler, uv, 6.0).g) * (1.0 - smoothstep(0.45, 1.35, s.foot));
+    }
+    return out;
 }
 
-// Mown but not manicured: grey-green, with dry spots and darker weeds.
-// The tone curve deepens saturated greens, so they start out pale.
+// Mown but not manicured: naturalistic European meadow and park turf with
+// deeper shadowed hollows, sunlit warm patches and fine clover/grass clumps.
 fn lawn(colour: vec3f, s: Site) -> vec3f {
     let broad = patches(s, 31.0) + 0.6 * patches(s, 9.0);
     let tufts = patches(s, 0.48) + 0.8 * patches(s, 0.17);
     let weeds = patches(s, 2.6);
-    let straw = vec3f(1.55, 1.12, 0.95);
+    let straw = vec3f(1.48, 1.10, 0.90);
     if (recorded_light()) {
-        let dry = saturate(0.22 + 0.9 * broad + 0.9 * weeds);
-        // Keep most contrast in broad patches. Fine blades on a steep
-        // bank otherwise shimmer as their projected width changes.
-        let green = mix(vec3f(dot(colour, LUMA)), colour, 0.58) * vec3f(0.305, 0.355, 0.375);
-        let hue = mix(vec3f(0.94, 1.0, 1.04), vec3f(1.06, 1.01, 0.92), saturate(0.5 + 0.8 * broad - 0.9 * weeds));
-        let shade = 1.0 + 0.24 * broad + 0.32 * tufts + 0.22 * weeds + 1.8 * blades(s);
-        return green * hue * mix(vec3f(1.0), straw, 0.42 * dry * dry) * clamp(shade, 0.5, 1.48);
+        let dry = saturate(0.20 + 0.85 * broad + 0.85 * weeds);
+        let green = mix(vec3f(dot(colour, LUMA)), colour, 0.62) * vec3f(0.255, 0.305, 0.310);
+        let hue = mix(vec3f(0.92, 0.99, 1.05), vec3f(1.08, 1.02, 0.90), saturate(0.5 + 0.8 * broad - 0.9 * weeds));
+        let shade = 1.0 + 0.28 * broad + 0.36 * tufts + 0.26 * weeds + 2.2 * blades(s);
+        return green * hue * mix(vec3f(1.0), straw, 0.42 * dry * dry) * clamp(shade, 0.44, 1.48);
     }
     let grass = mix(vec3f(dot(colour, LUMA)), colour, 0.70) * vec3f(0.50, 0.55, 0.40);
     let dry = saturate(0.12 + 0.55 * broad + 0.6 * weeds);
@@ -72,19 +79,29 @@ fn mineral(colour: vec3f, s: Site, loose: f32, aggregate: f32) -> vec3f {
     return colour * (1.0 + 0.10 * patches(s, 6.0) + mix(0.16, 0.42, loose) * fine);
 }
 
-// Worn asphalt between the kerb and the back edge, a shade paler than the
-// street: the kerbstones are what sets the two apart. Laid in bays, some of
-// them dug up since and darker.
-fn sidewalk(s: Site, aggregate: f32, station: Station) -> vec3f {
-    let worn = 1.0 + 0.16 * patches(s, 2.6) + 0.10 * patches(s, 0.5);
+// European stone/concrete slab sidewalk: world-fixed running-bond flagstones
+// with subtle mortar joints, per-slab tonal variation and mineral grain. Using
+// world coordinates avoids radial seams around curved street corners.
+fn sidewalk(s: Site, aggregate: f32) -> vec3f {
+    let worn = 1.0 + 0.14 * patches(s, 2.6) + 0.08 * patches(s, 0.5);
     if (!recorded_light()) { return tarmac(vec3f(0.195), aggregate) * worn; }
-    let along = station.along / 2.4;
-    let bay = cloud_hash(vec2f(floor(along), station.angle + 5.0));
-    let joint = 1.0 - smoothstep(0.005, 0.014 + s.foot, 2.4 * abs(fract(along + 0.5) - 0.5));
-    let tone = 0.08 * (bay - 0.5) - 0.14 * step(0.88, bay) - 0.30 * joint * min(1.0, 0.02 / s.foot);
-    let stains = 0.14 * smoothstep(0.12, 0.38, patches(s, 0.9) + 0.5 * patches(s, 0.27));
-    // Finer than what a road is made of.
-    return tarmac(vec3f(0.142, 0.140, 0.136), 0.6 * aggregate) * (worn - stains) * (1.0 + tone * station.seen);
+    let seen = 1.0 - smoothstep(0.04, 0.09, s.foot);
+    let tile_size = vec2f(0.86, 0.56);
+    let row = floor(s.p.y / tile_size.y);
+    let along = s.p.x / tile_size.x + 0.5 * (row - 2.0 * floor(row * 0.5));
+    let slab_id = vec2f(floor(along), row);
+    let slab_tone = cloud_hash(slab_id);
+    let dist_x = abs(fract(along + 0.5) - 0.5) * tile_size.x;
+    let dist_y = abs(fract(s.p.y / tile_size.y + 0.5) - 0.5) * tile_size.y;
+    let joint = max(
+        1.0 - smoothstep(0.005, 0.015 + s.foot, dist_x),
+        1.0 - smoothstep(0.005, 0.015 + s.foot, dist_y),
+    );
+    let seam = joint * min(1.0, 0.024 / max(s.foot, 0.005));
+    let tone = 0.11 * (slab_tone - 0.5) - 0.08 * step(0.86, slab_tone) - 0.24 * seam;
+    let stains = 0.12 * smoothstep(0.12, 0.38, patches(s, 1.1) + 0.45 * patches(s, 0.30));
+    let warm = mix(vec3f(0.97, 0.98, 1.01), vec3f(1.03, 1.01, 0.97), fract(slab_tone * 7.3));
+    return tarmac(vec3f(0.188, 0.184, 0.176) * warm, 0.55 * aggregate) * (worn - stains) * (1.0 + tone * seen);
 }
 
 // Metres along the road and its direction in 15° steps, so that joints across
@@ -122,36 +139,94 @@ fn kerb_face(edge: Edge, world: vec3f, lip: f32) -> f32 {
     return clamp(RAISED * lip * (1.0 - hill) * dot(ray.xz, edge.outward) / max(-ray.y, 0.5), 0.0, 0.3);
 }
 
-// Granite kerbstones, a metre each: a worn light arris over the face, whose
-// foot is dirty and in the shade of the gutter.
+// Granite kerbstones, a metre each: a worn sunlit bevel over the vertical
+// riser face, whose foot sits in the shade of the gutter.
 fn kerbstone(d: f32, face: f32, aa: f32, s: Site, station: Station) -> vec3f {
-    var stone = vec3f(0.340, 0.336, 0.324) * (1.0 + 0.30 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
+    var stone = vec3f(0.365, 0.358, 0.342) * (1.0 + 0.28 * patches(s, 0.05) + 0.18 * patches(s, 0.6));
     let joint = 1.0 - smoothstep(0.004, 0.012 + s.foot, abs(fract(station.along) - 0.5));
-    let tone = 0.16 * cloud_hash(vec2f(floor(station.along), station.angle)) - 0.08;
-    stone *= 1.0 + station.seen * (tone - 0.35 * joint * min(1.0, 0.02 / max(s.foot, 0.005)));
+    let tone = 0.18 * cloud_hash(vec2f(floor(station.along), station.angle)) - 0.09;
+    stone *= 1.0 + station.seen * (tone - 0.38 * joint * min(1.0, 0.022 / max(s.foot, 0.005)));
     if (!recorded_light()) { return stone * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa, d)); }
-    let arris = (1.0 - smoothstep(0.015, 0.03 + aa, abs(d - face))) * min(1.0, 0.03 / aa);
-    let foot = mix(0.75, 1.0, smoothstep(0.0, max(face, 0.03), d));
-    return stone * vec3f(0.82, 0.82, 0.80) * foot * (1.0 + 0.16 * arris);
+    let arris = (1.0 - smoothstep(0.014, 0.032 + aa, abs(d - face))) * min(1.0, 0.032 / max(aa, 0.005));
+    let foot = mix(0.66, 1.0, smoothstep(0.0, max(face, 0.035), d));
+    return stone * vec3f(0.86, 0.85, 0.82) * foot * (1.0 + 0.22 * arris);
 }
 
-// Open water in a breeze. Waves turn the facets one sees far out towards the
-// eye: they mirror less than still water does and a higher, darker part of
-// the sky, never the bright band at the horizon (Bruneton et al. 2010 with a
-// slope of 0.15). Gusts leave broad dull and shiny lanes.
-fn water_lit(body: vec3f, s: Site, world: vec3f) -> vec3f {
-    let swell = vec2f(patches(s, 2.3), patches(Site(s.p.yx + 17.0, s.step, s.foot), 2.9)) * 0.12;
-    let n = normalize(vec3f(swell.x, 1.0, swell.y));
+// Animated realistic water for rivers, canals and lakes across Europe:
+// multi-octave wind & current ripples, shallow-to-deep alpine/river absorption,
+// physically based Fresnel sky reflection, sun specular sparkle masked by
+// real shadows (dark under bridges), and subtle waterline foam.
+fn water_lit(body: vec3f, s: Site, world: vec3f, shore: f32) -> vec3f {
+    let t = frame.compass.z - 600.0 * floor(frame.compass.z / 600.0);
+    // Three distance-filtered wave octaves moving gently in cross directions.
+    let f1 = 1.0 - smoothstep(0.55, 2.0, s.foot);
+    let f2 = 1.0 - smoothstep(0.16, 0.65, s.foot);
+    let f3 = 1.0 - smoothstep(0.04, 0.18, s.foot);
+    let p1 = s.p * 0.36 + vec2f(0.18, 0.11) * t;
+    let p2 = vec2f(0.8 * s.p.x - 0.6 * s.p.y, 0.6 * s.p.x + 0.8 * s.p.y) * 1.15 + vec2f(-0.42, 0.31) * t;
+    let p3 = s.p * 3.4 + vec2f(0.75, -0.58) * t;
+    let eps = 0.08;
+    var grad = vec2f(0.0);
+    if (f1 > 0.0) {
+        let h0 = cloud_noise(p1);
+        grad += vec2f(cloud_noise(p1 + vec2f(eps, 0.0)) - h0, cloud_noise(p1 + vec2f(0.0, eps)) - h0) * (1.15 * f1);
+    }
+    if (f2 > 0.0) {
+        let h0 = cloud_noise(p2);
+        grad += vec2f(cloud_noise(p2 + vec2f(eps, 0.0)) - h0, cloud_noise(p2 + vec2f(0.0, eps)) - h0) * (0.95 * f2);
+    }
+    if (f3 > 0.0) {
+        let h0 = cloud_noise(p3);
+        grad += vec2f(cloud_noise(p3 + vec2f(eps, 0.0)) - h0, cloud_noise(p3 + vec2f(0.0, eps)) - h0) * (0.55 * f3);
+    }
+    let n = normalize(vec3f(-grad.x, 1.0, -grad.y));
     let to_eye = normalize(frame.camera.xyz - world);
-    let gust = 1.0 + 0.55 * patches(s, 70.0) + 0.45 * patches(s, 19.0);
-    let fresnel = 0.02 + 0.42 * gust * pow(1.0 - max(dot(n, to_eye), 0.0), 3.3);
+    let n_dot_v = max(dot(n, to_eye), 0.0);
+    let gust = 1.0 + 0.40 * patches(s, 65.0) + 0.30 * patches(s, 18.0);
+    let fresnel = clamp(0.02 + 0.86 * gust * schlick(n_dot_v), 0.02, 0.92);
+
+    // Shadowed water under bridges and trees stays cool and dark.
+    let vis = sun_visibility(world, vec3f(0.0, 1.0, 0.0));
+    let n_dot_l = max(frame.to_sun.y, 0.0);
+    let sky_fill = mix(frame.ground.rgb, frame.sky.rgb, 0.72) + sky_average() * frame.sky.w * 0.55;
+    let sun_in = frame.sun.rgb / PI * n_dot_l * vis;
+
+    // Shallow gravelly emerald bank grading into deep alpine/river blue-teal.
+    let depth = smoothstep(0.02, 0.75, shore);
+    let pebbles = 0.85 + 0.30 * patches(s, 0.45);
+    let shallow = vec3f(0.048, 0.088, 0.076) * pebbles;
+    let deep = vec3f(0.009, 0.038, 0.054);
+    var water_body = mix(shallow, deep, depth) * (sky_fill + sun_in * 0.65);
+    // Blend softly with the ground's lighting in non-recorded display mode.
+    water_body = mix(body, water_body, select(0.55, 1.0, recorded_light()));
+
+    // Sky reflection, biased slightly above the horizon to keep water rich.
     let r = reflect(-to_eye, n);
-    let up = normalize(vec3f(r.x, abs(r.y) + 0.26, r.z));
-    var sky = sky_reflection(up, 0.2);
+    let up = normalize(vec3f(r.x, max(abs(r.y), 0.06) + 0.16, r.z));
+    var sky = sky_reflection(up, 0.16);
     if (recorded_light()) {
         sky = heavens(up);
+        // Subtle reflected cloud light streaks across the surface.
+        let cloud_ref = smoothstep(0.45, 0.82, cloud_noise(up.xz / (up.y + 0.25) * 2.2 + vec2f(t * 0.004, 0.0)));
+        sky = mix(sky, sky * 1.18 + frame.sun.rgb * 0.06, 0.32 * cloud_ref * (1.0 - frame.scenery.w));
     }
-    return mix(body, sky, fresnel);
+    // Bridge/building shadows also dim the reflected sky slightly for depth.
+    sky *= mix(0.58, 1.0, vis);
+    var colour = mix(water_body, sky, fresnel);
+
+    // Crisp sun specular sparkle on animated wave facets (zero in shadow!).
+    let h = normalize(to_eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
+    let n_dot_h = max(dot(n, h), 0.0);
+    let sparkle = pow(n_dot_h, 190.0) * 3.2 * (0.4 + 0.6 * f2) + pow(n_dot_h, 28.0) * 0.16;
+    colour += frame.sun.rgb * (sparkle * vis * (1.0 - frame.scenery.w) * (0.35 + 0.65 * fresnel));
+
+    // Street lamp & headlight shimmer on dark water at night.
+    colour += headlights(world, n) * (0.14 + 0.55 * fresnel);
+
+    // Subtle waterline foam/ripple lap right along the riverbank.
+    let lap = (1.0 - smoothstep(0.0, 0.16, shore)) * smoothstep(0.0, 0.03, shore) * (0.55 + 0.45 * patches(s, 0.55));
+    colour = mix(colour, (sky_fill + sun_in) * vec3f(0.36, 0.39, 0.40), 0.22 * lap * f2);
+    return colour;
 }
 
 struct Edge {
@@ -241,6 +316,7 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     var aa = edge.aa;
     var base = vec3f(0.0);
     var kind = vec4f(0.0);
+    var raw_water = 0.0;
     var town = 0.0;
     var bare = 0.0;
     var kerbed = 0.0;
@@ -253,7 +329,9 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
         // Meadow until the map is there.
         let missing = 1.0 - at.share.x - at.share.y;
         var colour = MEADOW * missing + cover_here.rgb;
-        kind = crisp(vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at), s);
+        let raw_kinds = vec4f(missing, 0.0, 0.0, 0.0) + map_at(kinds, at);
+        raw_water = raw_kinds.w;
+        kind = crisp(raw_kinds, s);
         // Nobody paves a bank. The map only knows a yard around the houses.
         let level = mix(0.4, WALK + 0.1, smoothstep(0.1, 0.22, town));
         bank = steep * smoothstep(level, level + 0.3, d) * (1.0 - kind.w);
@@ -360,14 +438,27 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
                     let soil = frayed * (1.0 - smoothstep(0.02, 0.17, d + 0.12 * patches(s, 0.3)));
                     land = mix(land, mineral(vec3f(0.115, 0.102, 0.082), s, 1.0, aggregate), 0.75 * soil);
                 }
+                // Damp rocky soil & pebbles along riverbanks and lakeshores.
+                if (raw_water > 0.04 && kind.w < 0.9) {
+                    let bank_edge = smoothstep(0.04, 0.48, raw_water) * (1.0 - kind.w);
+                    let pebble = mineral(vec3f(0.095, 0.088, 0.076), s, 1.0, aggregate);
+                    land = mix(land, pebble, 0.72 * bank_edge);
+                }
+                // Steep bridge embankments and cuttings expose rocky earth
+                // in patches instead of uniform lawn green.
+                if (bank > 0.01 && recorded_light()) {
+                    let scree = smoothstep(0.10, 0.42, patches(s, 4.5) + 0.55 * patches(s, 1.1)) * (1.0 - upward.y) * 2.2;
+                    let earth = mineral(vec3f(0.125, 0.114, 0.096), s, 1.0, aggregate);
+                    land = mix(land, earth, clamp(bank * scree, 0.0, 0.65));
+                }
                 // The lawn or lot meets the back of the sidewalk in its shade.
-                base = land * (1.0 - 0.24 * kerbed * (1.0 - smoothstep(width, width + 0.7, d)));
+                base = land * (1.0 - 0.28 * kerbed * (1.0 - smoothstep(width, width + 0.75, d)));
             }
             // An edging stone outlines sidewalks and islands.
             let top = lip * (1.0 - smoothstep(0.17 - aa, 0.17 + aa, level)) * min(1.0, 0.2 / aa);
             if (max(top, walk) > 0.003) {
                 let station = kerb_station(s, world, edge.known);
-                base = mix(base, sidewalk(s, aggregate, station), walk);
+                base = mix(base, sidewalk(s, aggregate), walk);
                 bare = max(bare, walk);
                 base = mix(base, kerbstone(d, face, aa, s, station), top);
                 let front = top * min(1.0, face / aa) * (1.0 - smoothstep(-aa, aa, level));
@@ -387,8 +478,17 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
             // Grit and leaves collect along the kerb, in patches, and the kerb
             // keeps the sky off the last hand's breadth.
             let grit = gutter * (0.75 + 0.6 * patches(s, 1.3) + 0.3 * patches(s, 0.23));
-            let corner = 0.20 * kerbed * (1.0 - smoothstep(0.0, 0.14, -d));
+            let corner = 0.24 * kerbed * (1.0 - smoothstep(0.0, 0.14, -d));
             tar = paving * (1.0 - saturate(grit) * vec3f(0.84, 0.90, 1.0)) * (1.0 - corner);
+            // Periodic cast-iron storm drain grates in urban gutters.
+            if (kerbed > 0.5 && d > -0.34 && s.foot < 0.06) {
+                let station = kerb_station(s, world, edge.known);
+                let along_drain = abs(fract(station.along / 18.0 + 0.5) - 0.5) * 18.0;
+                let in_drain = (1.0 - smoothstep(0.16, 0.19 + s.foot, along_drain))
+                    * smoothstep(-0.31 - s.foot, -0.28, d) * (1.0 - smoothstep(-0.04, -0.02 + s.foot, d));
+                let bars = select(0.35, 1.0, fract(station.along * 16.0) >= 0.45);
+                tar = mix(tar, vec3f(0.025, 0.026, 0.028) * bars, in_drain * station.seen);
+            }
         }
         base = mix(mix(tar, vec3f(0.79, 0.82, 0.86), stripe), base, ashore);
     }
@@ -412,11 +512,25 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
     base *= 1. - edge.measured * (0.18 + 0.31 * smoothstep(0.18, 0.8, edge.height))
         * (1. - smoothstep(0., 0.38 + edge.height, abs(d)));
     if (cliff > 0.0) { base = mix(base, vec3f(0.17, 0.165, 0.155) * (1.0 + 0.3 * patches(s, 0.6) + 0.3 * patches(s, 3.0)), cliff); }
-    var lit = asphalt_lit(base, upward, tile.world, (1.0 - ashore) * (1.0 - cliff));
+    // Water is always level: steep bridge-abutment banks beside a river render
+    // as wet stone quay embankments instead of water climbing the slope.
+    let flat_water = smoothstep(0.86, 0.96, upward.y);
+    let quay = kind.w * ashore * (1.0 - flat_water);
+    if (quay > 0.004) {
+        let wall_stone = mineral(vec3f(0.135, 0.130, 0.120), s, 1.0, aggregate);
+        base = mix(base, wall_stone, quay);
+    }
+    var ground_n = upward;
+    if (textured() && recorded_light() && ashore < 0.99 && cliff < 0.5) {
+        let bump = asphalt_bump(asphalt_map, asphalt_sampler, s.p, s.step) * (1.0 - ashore);
+        ground_n = normalize(upward + vec3f(bump.x, 0.0, bump.y));
+    }
+    var lit = asphalt_lit(base, ground_n, tile.world, (1.0 - ashore) * (1.0 - cliff));
     lit = adapted(lit, mix(0.75, 0.68 * bare, max(pad, ashore)));
-    let open_water = kind.w * ashore;
+    let open_water = kind.w * ashore * flat_water;
     if (open_water > 0.004) {
-        lit = mix(lit, water_lit(lit, s, tile.world), open_water);
+        let shore = saturate((raw_water - 0.50) * 2.2) * flat_water;
+        lit = mix(lit, water_lit(lit, s, tile.world, shore), open_water);
     }
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
@@ -425,8 +539,15 @@ fn map_ground(tile: AerialOut, at: Place, edge: Edge, scan: Side, reach: f32, pa
 fn midroad_ground(tile: AerialOut, step: vec4f) -> vec3f {
     let s = Site(ground_coords(tile.world.xz), step, max(length(step.xy), length(step.zw)));
     var aggregate = 0.0;
-    if (textured()) { aggregate = grain_at(tile.world, step); }
-    let lit = adapted(asphalt_lit(tarmac_base(tile.world, s, aggregate, false), upward, tile.world, 1.0), 0.75);
+    var ground_n = upward;
+    if (textured()) {
+        aggregate = grain_at(tile.world, step);
+        if (recorded_light()) {
+            let bump = asphalt_bump(asphalt_map, asphalt_sampler, s.p, s.step);
+            ground_n = normalize(upward + vec3f(bump.x, 0.0, bump.y));
+        }
+    }
+    let lit = adapted(asphalt_lit(tarmac_base(tile.world, s, aggregate, false), ground_n, tile.world, 1.0), 0.75);
     return finish(mix(lit, air(tile.world), haze(tile.world)));
 }
 

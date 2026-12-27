@@ -66,7 +66,17 @@ fn asphalt_grain(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> f
         let wear = cloud_noise(xy * vec2f(0.27, 0.31)) - 0.5;
         return clamp(1.4 * stones + 1.0 * coarse + 0.22 * wear, -0.45, 0.6);
     }
-    return clamp(1.55 * stones + coarse, -0.50, 0.70);
+    return clamp(1.75 * stones + 1.15 * coarse, -0.52, 0.74);
+}
+
+// Micro-surface normal from the packed neighbour heights in `asphalt_map.rgb`
+// (road_maps.rs `pack_aggregate`), distance-filtered so distant tarmac stays calm.
+fn asphalt_bump(map: texture_2d<f32>, tiles: sampler, xy: vec2f, d: vec4f) -> vec2f {
+    let span = max(length(d.xy), length(d.zw));
+    let fade = 1.0 - smoothstep(0.025, 0.14, span);
+    if (fade <= 0.0) { return vec2f(0.0); }
+    let h = textureSampleGrad(map, tiles, xy / 4.6, d.xy / 4.6, d.zw / 4.6).rgb;
+    return clamp(vec2f(h.r - h.g, h.r - h.b) * 2.4, vec2f(-0.24), vec2f(0.24)) * fade;
 }
 
 // A jagged line about 0: random heights every unit, straight in between.
@@ -131,8 +141,8 @@ fn asphalt_lit(albedo: vec3f, n: vec3f, world: vec3f, sheen: f32) -> vec3f {
     let mirrored = reflect(-to_eye, n);
     let low = air_toward(normalize(vec3f(mirrored.x, abs(mirrored.y) + 0.05, mirrored.z)));
     let middle = normalize(to_eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
-    let lobe = pow(max(dot(n, middle), 0.0), 20.0) * (0.04 + 0.96 * schlick(dot(to_eye, middle)));
-    let gloss = 0.20 * schlick(dot(n, to_eye)) * low + 0.10 * lobe * sun;
+    let lobe = pow(max(dot(n, middle), 0.0), 26.0) * (0.04 + 0.96 * schlick(dot(to_eye, middle)));
+    let gloss = 0.24 * schlick(dot(n, to_eye)) * low + 0.14 * lobe * sun;
     return albedo * (sun / PI + sky) + lamp_lit(albedo, headlights(world, n)) + sheen * gloss;
 }
 

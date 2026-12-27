@@ -229,7 +229,10 @@ fn fs_bridge(in: Span) -> @location(0) vec4f {
         base *= mix(1.0, mix(0.5, 0.88, smoothstep(0.0, 3.0, below)), smoothstep(-0.03, 0.03, below));
         base *= mix(0.6, 1.0, smoothstep(0.0, 1.8, in.world.y - in.size.w));
     }
-    let lit = adapted(env_lit(base, in.normal, in.world), select(0.6, 0.75, in.finish == LAID));
+    let lit = adapted(
+        select(env_lit(base, in.normal, in.world), asphalt_lit(base, in.normal, in.world, select(0.0, 0.85, in.finish == LAID && abs(in.local.y) < width - WALK)), in.finish == LAID),
+        select(0.6, 0.75, in.finish == LAID),
+    );
     return vec4f(finish(mix(lit, air(in.world), haze(in.world))) * opacity, opacity);
 }
 
@@ -250,15 +253,28 @@ fn deck_top(local: vec2f, width: f32, aa: vec2f, noise: f32) -> vec3f {
     return mix(top, vec3f(0.50, 0.49, 0.465), lip * raised * min(1.0, 0.14 / aa.y));
 }
 
-// The street goes on over our own bridge as the map draws it, between a kerb
-// and a footway on either side. The recorded paint lies on top.
+// The street goes on over our own bridge as the map draws it, between a granite
+// kerb and stone-slab footway on either side. The recorded paint lies on top.
 fn laid(local: vec2f, width: f32, aa: vec2f, noise: f32) -> vec3f {
     let past = abs(local.y) - (width - WALK);
-    let wear = patches_on(local, 7.0, aa) * 0.10 + noise * 0.16;
-    let gutter = 0.42 * (1.0 - smoothstep(0.0, 0.42, -past));
-    let street = vec3f(0.126, 0.117, 0.113) * (1.0 + wear) * (1.0 - gutter);
-    let slab = vec3f(0.312, 0.290, 0.281) * (1.0 + 0.5 * wear);
-    let stone = vec3f(0.42, 0.415, 0.40) * (1.0 + 0.2 * noise) * mix(0.55, 1.0, smoothstep(0.01, 0.05 + aa.y, past));
+    let foot = max(aa.x, aa.y);
+    let fine = (grain(local * 7.5) - 0.5) * (1.0 - smoothstep(0.03, 0.16, foot));
+    let wear = patches_on(local, 7.0, aa) * 0.14 + noise * 0.18 + fine * 0.24;
+    let gutter = 0.44 * (1.0 - smoothstep(0.0, 0.42, -past));
+    let tone = asphalt_tone(local, vec4f(aa.x, 0.0, 0.0, aa.y));
+    let street = ASPHALT_ALBEDO * tone * (1.0 + wear) * (1.0 - gutter);
+    // Running-bond stone slabs matching ground.wgsl's sidewalk.
+    let tile_size = vec2f(0.92, 0.58);
+    let row = floor(max(past - 0.17, 0.0) / tile_size.y);
+    let along = local.x / tile_size.x + 0.5 * (row - 2.0 * floor(row * 0.5));
+    let slab_tone = cloud_hash(vec2f(floor(along), row));
+    let jx = 1.0 - smoothstep(0.005, 0.015 + foot, abs(fract(along + 0.5) - 0.5) * tile_size.x);
+    let jy = 1.0 - smoothstep(0.005, 0.015 + foot, abs(fract(max(past - 0.17, 0.0) / tile_size.y + 0.5) - 0.5) * tile_size.y);
+    let seam = max(jx, jy) * min(1.0, 0.024 / max(foot, 0.005));
+    let slab = vec3f(0.192, 0.188, 0.180) * (1.0 + 0.12 * (slab_tone - 0.5) + 0.35 * wear - 0.26 * seam);
+    let kjoint = 1.0 - smoothstep(0.004, 0.012 + foot, abs(fract(local.x) - 0.5));
+    let stone = vec3f(0.32, 0.315, 0.302) * (1.0 + 0.22 * noise - 0.32 * kjoint * min(1.0, 0.022 / max(foot, 0.005)))
+        * mix(0.62, 1.0, smoothstep(0.01, 0.05 + aa.y, past));
     let top = (1.0 - smoothstep(0.17 - aa.y, 0.17 + aa.y, past)) * min(1.0, 0.2 / aa.y);
     return mix(street, mix(slab, stone, top), smoothstep(-aa.y, aa.y, past));
 }

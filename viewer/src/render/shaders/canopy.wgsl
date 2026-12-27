@@ -205,12 +205,12 @@ struct Habit {
 }
 
 fn habit(species: u32, seed: f32) -> Habit {
-    let brown = vec3f(0.105, 0.088, 0.070);
+    let brown = vec3f(0.095, 0.078, 0.062);
     switch species {
-        case CYPRESS: { return Habit(vec3f(0.030, 0.056, 0.027), brown, 0.04, 0.32, 1.0, 0.0); }
-        case CONIFER: { return Habit(vec3f(0.034, 0.062, 0.034), vec3f(0.115, 0.080, 0.060), 0.10, 0.0, 1.0, 0.0); }
-        case ORNAMENTAL: { return Habit(vec3f(0.074, 0.110, 0.046), brown, 0.32, 0.10, 1.0, 0.2); }
-        case BUSH: { return Habit(vec3f(0.056, 0.092, 0.040), brown, -0.22, 0.10, 1.0, 0.1); }
+        case CYPRESS: { return Habit(vec3f(0.024, 0.046, 0.022), brown, 0.04, 0.32, 1.0, 0.0); }
+        case CONIFER: { return Habit(vec3f(0.025, 0.048, 0.027), vec3f(0.105, 0.072, 0.052), 0.10, 0.0, 1.0, 0.0); }
+        case ORNAMENTAL: { return Habit(vec3f(0.052, 0.082, 0.032), brown, 0.32, 0.10, 1.0, 0.2); }
+        case BUSH: { return Habit(vec3f(0.042, 0.072, 0.029), brown, -0.22, 0.10, 1.0, 0.1); }
         case THICKET: {
             var bushy = broadleaf(seed, brown);
             bushy.base = -0.30;
@@ -222,15 +222,15 @@ fn habit(species: u32, seed: f32) -> Habit {
 
 fn broadleaf(seed: f32, brown: vec3f) -> Habit {
     if (seed < 0.32) {
-        return Habit(vec3f(0.068, 0.106, 0.044), vec3f(0.270, 0.255, 0.200), 0.32, 0.06, 1.0, 0.1);
+        return Habit(vec3f(0.050, 0.082, 0.030), vec3f(0.245, 0.228, 0.180), 0.32, 0.06, 1.0, 0.1);
     }
     if (seed < 0.62) {
-        return Habit(vec3f(0.054, 0.096, 0.037), brown, 0.25, 0.30, 0.94, 0.25);
+        return Habit(vec3f(0.039, 0.072, 0.026), brown, 0.25, 0.30, 0.94, 0.25);
     }
     if (seed < 0.86) {
-        return Habit(vec3f(0.047, 0.083, 0.037), vec3f(0.130, 0.116, 0.100), 0.28, 0.12, 1.0, 0.0);
+        return Habit(vec3f(0.034, 0.064, 0.027), vec3f(0.118, 0.104, 0.088), 0.28, 0.12, 1.0, 0.0);
     }
-    return Habit(vec3f(0.078, 0.116, 0.052), vec3f(0.460, 0.450, 0.420), 0.26, 0.36, 0.74, 0.8);
+    return Habit(vec3f(0.058, 0.088, 0.036), vec3f(0.420, 0.408, 0.380), 0.26, 0.36, 0.74, 0.8);
 }
 
 const CLUMPS = 8u;
@@ -367,14 +367,15 @@ fn tree_vertex(i: u32, place: vec4f, look: vec4f, toward_sun: bool) -> Corner {
         // Scattered, so the edge of a shadow breaks up among the cards.
         out.spot = middle + (fract(vec3f(k) * vec3f(0.819, 0.671, 0.550) + seed) - 0.5) * size * 0.9;
         out.normal = normalize(normal + bend * 0.45 + toward * 0.10);
-        // Darker inside the crown, under each mass and low in the tree.
+        // Darker inside the crown, under each mass and low in the tree for
+        // photographic depth rather than uniform bright canopies.
         let inside = (out.world - centre) / size;
         let dome = (out.world.y - centre.y) / size.y - clump.y;
-        out.open = mix(0.50, 1.0, smoothstep(0.35, 1.05, length(inside)))
-            * mix(0.56, 1.0, smoothstep(-0.45, 0.35, dome)) * mix(0.68, 1.0, saturate(0.5 + 0.5 * inside.y));
+        out.open = mix(0.32, 1.0, smoothstep(0.30, 1.05, length(inside)))
+            * mix(0.44, 1.0, smoothstep(-0.45, 0.38, dome)) * mix(0.56, 1.0, saturate(0.5 + 0.5 * inside.y));
         let hue = fract(f32(card % CLUMPS) * 0.291 + seed * 5.0);
-        out.tint = kind.leaf * mix(vec3f(0.86, 0.90, 0.96), vec3f(1.12, 1.08, 0.96), hue)
-            * mix(vec3f(0.90, 0.94, 1.06), vec3f(1.08, 1.04, 0.94), fract(seed * 23.7));
+        out.tint = kind.leaf * mix(vec3f(0.84, 0.90, 0.96), vec3f(1.14, 1.08, 0.92), hue)
+            * mix(vec3f(0.88, 0.94, 1.06), vec3f(1.10, 1.04, 0.90), fract(seed * 23.7));
     }
     // As in `canopy_vertex`: it hides neither the car nor the lens.
     // Measured with the crown squeezed to a ball: a tall one beside the road
@@ -456,14 +457,14 @@ fn fs_canopy_shadow(in: Shade) {
     }
 }
 
-// The web's sunlight on leaves: scattered around the lit side, and through
-// the thin outer ones where they stand against the sun.
+// The web's sunlight on leaves: scattered around the lit side, and warm
+// translucency through thin outer leaves standing against the sun.
 fn leaf_sun(n: vec3f, world: vec3f, open: f32) -> vec3f {
     let sun = frame.to_sun.xyz;
-    let wrap = saturate((dot(n, sun) + 0.25) / 1.25);
+    let wrap = saturate((dot(n, sun) + 0.20) / 1.20);
     let against = saturate(dot(normalize(world - frame.camera.xyz), sun));
-    let through = (0.10 + 0.75 * against * against * against) * open * open;
-    return frame.sun.rgb / PI * (wrap * mix(0.35, 1.0, open) + through * vec3f(1.25, 1.40, 0.45));
+    let through = (0.08 + 0.58 * against * against * against) * open * open;
+    return frame.sun.rgb / PI * (wrap * mix(0.28, 1.05, open) + through * vec3f(1.15, 1.24, 0.38));
 }
 
 // Over a photo: its muted, darker green.
@@ -555,8 +556,8 @@ fn fs_canopy(in: Leaf) -> @location(0) vec4f {
         if (in.part.x < 0.5) {
             return leaf_out(trunk(in, pixel), in);
         }
-        // Upper leaves of a spray catch the sun, those below its shade.
-        return leaf_out(in.tint * (0.50 + 0.85 * leaf.a) + in.normal * (0.16 + 1.9 * leaf.a * leaf.a), in);
+        // Upper leaves of a spray catch the sun, those below sit in deeper shade.
+        return leaf_out(in.tint * (0.36 + 0.92 * leaf.a) + in.normal * (0.14 + 1.85 * leaf.a * leaf.a), in);
     }
     let n = normalize(in.normal);
     if (in.part.x < 0.5) {

@@ -37,6 +37,8 @@ struct Tags<'a> {
     json: &'a str,
     level: f64,
     height: f32,
+    underground: bool,
+    intermittent: bool,
 }
 
 impl<'a> Tags<'a> {
@@ -47,6 +49,8 @@ impl<'a> Tags<'a> {
             (b"source_tags", Value::Text(t)) => self.json = std::str::from_utf8(t).unwrap_or_default(),
             (b"level", Value::Number(n)) => self.level = n,
             (b"height", Value::Number(n)) if (0.5..=80.).contains(&n) => self.height = n as f32,
+            (b"is_underground", Value::Bool(b)) => self.underground = b,
+            (b"is_intermittent", Value::Bool(b)) => self.intermittent = b,
             _ => {}
         }
     }
@@ -95,7 +99,7 @@ fn surface(layer: &[u8], subtype: &[u8], class: &[u8]) -> Option<Surface> {
     use Surface::*;
     Some(match (layer, subtype, class) {
         // No surface level or enclosing rim. Do not drape a pool over a hill.
-        (b"water", b"human_made", _) => return None,
+        (b"water", b"human_made", b"swimming_pool" | b"reflecting_pool") => return None,
         (b"water", _, _) | (_, _, b"water_hazard") => Water,
         (_, _, b"bunker" | b"beach" | b"sand") => Sand,
         (b"land", b"forest", _) => Wood,
@@ -147,15 +151,27 @@ fn row(out: &mut Vec<Tree>, line: &[[f32; 2]], tree: Tree, width: f32) {
     }
 }
 
+fn waterway_half(subtype: &[u8], class: &[u8], intermittent: bool) -> Option<f32> {
+    Some(match (subtype, class) {
+        (b"river", _) | (_, b"river") => 5.5,
+        (b"canal", _) | (_, b"canal") => 4.5,
+        (b"stream", _) | (_, b"stream") if !intermittent => 2.2,
+        (b"drain" | b"ditch", _) | (_, b"drain" | b"ditch") if !intermittent => 1.1,
+        (b"water", _) if !intermittent => 3.5,
+        _ => return None,
+    })
+}
+
 /// Adds one of [`LAYERS`]. Malformed features are skipped.
 pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
     let Ok(Some(layer)) = layer(tile, name) else { return };
     let width = id.width_m() as f32;
     let mut line_points = LINE_POINTS;
+    let water = name == b"water";
     for f in &layer.features {
         let Ok((kind, raw, geom)) = feature(f) else { continue };
         let mut tags = Tags::default();
-        if layer.tags(raw, |k, v| tags.read(k, v)).is_err() || tags.level < 0. { continue; }
+        if layer.tags(raw, |k, v| tags.read(k, v)).is_err() || tags.underground || (!water && tags.level < 0.) { continue; }
         match (kind, tags.class) {
             (1, b"tree") if out.trees.len() < MAX_POINTS => out.trees.extend(first_point(geom, layer.scale).map(|at| tags.tree(at))),
             (1, b"street_lamp") if out.lamps.len() < MAX_POINTS => out.lamps.extend(first_point(geom, layer.scale)),
@@ -170,6 +186,13 @@ pub fn decode(tile: &[u8], name: &[u8], id: TileId, out: &mut Details) {
                 let tree = tags.tree([0.; 2]);
                 let _ = lines(geom, layer.scale, &mut line_points, |line| {
                     row(&mut out.trees, &line, tree, width);
+                    Ok(())
+                });
+            }
+            (2, _) if water => {
+                let Some(half) = waterway_half(tags.subtype, tags.class, tags.intermittent) else { continue };
+                let _ = lines(geom, layer.scale, &mut line_points, |line| {
+                    out.land.path_with(line, half / width, Surface::Water, LAND_POINTS, LAND_RINGS);
                     Ok(())
                 });
             }
@@ -199,7 +222,46 @@ mod tests {
     #[test]
     fn a_pool_is_not_open_water_on_the_ground() {
         assert_eq!(surface(b"water", b"human_made", b"swimming_pool"), None);
+        assert_eq!(surface(b"water", b"human_made", b"reflecting_pool"), None);
+        assert_eq!(surface(b"water", b"human_made", b"canal"), Some(Surface::Water));
         assert_eq!(surface(b"water", b"pond", b"pond"), Some(Surface::Water));
+    }
+
+    #[test]
+    fn linear_waterways_become_water_polygons() {
+        use crate::protobuf::build::{nested, varint};
+        let zz = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
+        let packed = |values: &[u64]| values.iter().flat_map(|&v| varint(v)).collect::<Vec<_>>();
+        let mut layer = vec![];
+        layer.extend(nested(1, b"water"));
+        // river (layer=-1), canal, underground river, intermittent stream
+        let cases: [&[u64]; 4] = [
+            &[0, 0, 1, 0, 2, 4],
+            &[0, 1, 1, 1],
+            &[0, 0, 1, 0, 3, 5],
+            &[0, 2, 1, 2, 4, 5],
+        ];
+        for (i, tags) in cases.iter().enumerate() {
+            let mut f = vec![];
+            f.extend(nested(2, &packed(tags)));
+            f.extend([3 << 3, 2]);
+            f.extend(nested(4, &packed(&[9, zz(0), zz(400 + 200 * i as i64), 1 << 3 | 2, zz(2048), zz(0)])));
+            layer.extend(nested(2, &f));
+        }
+        for key in [b"subtype".as_slice(), b"class", b"level", b"is_underground", b"is_intermittent"] {
+            layer.extend(nested(3, key));
+        }
+        for word in [b"river".as_slice(), b"canal", b"stream", b"unused"] {
+            layer.extend(nested(4, &nested(1, word)));
+        }
+        layer.extend(nested(4, &packed(&[6 << 3, zz(-1)])));
+        layer.extend(nested(4, &[7 << 3, 1]));
+        let mut tile = vec![];
+        tile.extend(nested(3, &layer));
+        let mut details = Details::default();
+        let id = TileId { z: 13, x: 4285, y: 2879 };
+        decode(&tile, b"water", id, &mut details);
+        assert_eq!(details.land.patches.iter().map(|p| p.surface).collect::<Vec<_>>(), [Surface::Water; 2]);
     }
 
     #[test]

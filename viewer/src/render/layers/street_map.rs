@@ -482,6 +482,34 @@ mod tests {
     }
 
     #[test]
+    fn openfreemap_water_is_not_buried_by_overture_land_cover() {
+        use crate::scenery::details::Details;
+        use crate::scenery::mvt::ground::{Areas, Patch, Surface};
+        let id = TileId::containing(0.82, 0.3, 14);
+        let geo = drive(id, 300, 0.)(30.);
+        let mut plan = Plan::new(id, &Default::default());
+        plan.land = Areas {
+            points: vec![[-20., -20.], [20., -20.], [20., 20.], [-20., 20.]],
+            rings: std::iter::once(0..4).collect(),
+            patches: vec![Patch::new(0..1, Surface::Water)],
+            ..Default::default()
+        };
+        // Overture covers the whole area with grass/park without water.
+        let park = Areas {
+            points: vec![[-80., -80.], [80., -80.], [80., 80.], [-80., 80.]],
+            rings: std::iter::once(0..4).collect(),
+            patches: vec![Patch::new(0..1, Surface::Grass)],
+            ..Default::default()
+        };
+        let details = Nearby { tiles: vec![(id, std::rc::Rc::new(Details { land: park, ..Default::default() }))], revision: 1, ..Default::default() };
+        let mut field = StreetMap::default();
+        field.update(&geo, |_| vec![], loaded([&plan]), &details, || true);
+        let p = geo.to_scene(id.center().0, id.center().1);
+        let [x, y] = field.placement(&geo).map(|[a, b, c, _]| ((a * p.x + b * p.z + c) * SIZE as f32) as usize);
+        assert_eq!(field.near.land.kinds[x + SIZE * y][3], 255);
+    }
+
+    #[test]
     fn a_bridge_joins_the_ground_only_along_the_route() {
         let route: Vec<_> = (0..20).map(|i| Vec2::new(i as f32 * 10., 0.)).collect();
         let deck = |a: [f32; 2], b: [f32; 2]| follows(a.into(), b.into(), &route);

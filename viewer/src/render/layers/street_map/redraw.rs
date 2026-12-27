@@ -15,6 +15,8 @@ enum Part {
     Soften(usize),
     Shade(usize),
     Cover(usize),
+    Water(usize),
+    Surfaces(usize),
     Networks,
     Lanes(usize),
     Aisles,
@@ -113,17 +115,46 @@ impl Redraw {
             }
             Part::Cover(done) => {
                 let before = self.painter.traced();
-                // The catalogued surfaces are finer than either general
-                // land layer. Arrival order and distance must not hide them.
+                // General land cover first (excluding water), so Overture parks
+                // or woods never bury OpenFreeMap rivers.
+                let detail = details.tiles.iter().filter_map(|(id, d)| {
+                    let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
+                    (d.regional.is_none() && !mapped).then_some((*id, &d.land))
+                });
+                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(detail);
+                let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
+                    if self.painter.traced() - before > TRACED { return Some(i); }
+                    self.painter.cover_land(land, cell(grid, model(tile)));
+                    None
+                });
+                next.map_or(Part::Water(0), Part::Cover)
+            }
+            Part::Water(done) => {
+                let before = self.painter.traced();
+                let detail = details.tiles.iter().filter_map(|(id, d)| {
+                    let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
+                    (d.regional.is_none() && !mapped).then_some((*id, &d.land))
+                });
+                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain(detail);
+                let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
+                    if self.painter.traced() - before > TRACED { return Some(i); }
+                    self.painter.water(land, cell(grid, model(tile)));
+                    None
+                });
+                next.map_or(Part::Surfaces(0), Part::Water)
+            }
+            Part::Surfaces(done) => {
+                let before = self.painter.traced();
+                // The catalogued and regional surfaces are finer than either
+                // general land layer. Arrival order must not hide them.
                 let detail = |priority| details.tiles.iter().filter_map(move |(id, d)| {
                     let mapped = d.land.patches.first().is_some_and(|p| p.surface >= crate::scenery::mvt::ground::Surface::Hard);
                     let order = if d.regional.is_some() { 2 } else { u8::from(mapped) };
                     (order == priority).then_some((*id, &d.land))
                 });
-                let lands = plans.clone().map(|p| (p.tile, &p.land)).chain((0..=2).flat_map(detail));
-                let next = lands.enumerate().skip(done).find_map(|(i, (tile, land))| {
+                let next = (1..=2).flat_map(detail).enumerate().skip(done).find_map(|(i, (tile, land))| {
                     if self.painter.traced() - before > TRACED { return Some(i); }
-                    self.painter.cover(land, cell(grid, model(tile)));
+                    self.painter.surfaces(land, cell(grid, model(tile)));
                     None
                 });
                 if next.is_none() {
@@ -131,7 +162,7 @@ impl Redraw {
                         self.painter.tracks(&plan.land, cell(grid, model(plan.tile)));
                     }
                 }
-                next.map_or(Part::Finish, Part::Cover)
+                next.map_or(Part::Finish, Part::Surfaces)
             }
             Part::Networks => {
                 // A fresh tile can spend the frame stitching and painting

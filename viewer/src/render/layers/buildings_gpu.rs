@@ -258,7 +258,10 @@ pub struct BuildingsPainter {
     pages: Pages,
     #[cfg(target_arch = "wasm32")]
     atlas: Atlas,
+    #[cfg(target_arch = "wasm32")]
+    palazzo_atlas: Atlas,
     facades: wgpu::TextureView,
+    palazzo: wgpu::TextureView,
     kit: Kit,
     photo: Rc<Orthophoto>,
     module: Shader,
@@ -302,6 +305,7 @@ impl BuildingsPainter {
         let mut bindings = vec![(8, Binding::Uniform), (9, Binding::Texture)];
         bindings.extend(orthophoto::BINDINGS);
         bindings.push((14, Binding::Texture));
+        bindings.push((15, Binding::Texture));
         let layout = kit.layout("buildings", &bindings);
         let photo = Orthophoto::shared(photo, &kit);
         // A single shared atlas for the whole town (3 MiB with mips).
@@ -312,38 +316,52 @@ impl BuildingsPainter {
         )).map_or_else(|_| kit.solid([255; 4]), |t| t.create_view(&Default::default()));
         #[cfg(target_arch = "wasm32")]
         let facades = kit.solid([255; 4]);
+        let palazzo = kit.solid([255; 4]);
         BuildingsPainter {
             pages: Pages::new("buildings", &[size_of::<Vertex>()], [128 << 10, 192 << 10]),
             #[cfg(target_arch = "wasm32")]
             atlas: Atlas::Idle,
+            #[cfg(target_arch = "wasm32")]
+            palazzo_atlas: Atlas::Idle,
             facades,
+            palazzo,
             bridges: Bridges::new(&kit, &photo), kit, photo, module, layout, pipelines: Default::default(), map_only: false,
             tiles: Vec::new(), order: Vec::new(), open: Vec::new(), visible: false, shadows: false,
         }
     }
 
-    /// Bind the atlas once for all resident tiles, including those that
-    /// loaded before the image. A 1 px texture selects procedural windows.
+    /// Bind the facade atlases once for all resident tiles, including those
+    /// that loaded before the images. A 1 px texture selects procedural windows.
     #[cfg(target_arch = "wasm32")]
     pub fn load_facades(&mut self) -> bool {
-        let image = match &self.atlas {
-            Atlas::Idle => {
-                self.atlas = Atlas::Loading(super::env_sky::load(&self.kit, "facades", 768));
-                return true;
+        fn step(kit: &Kit, atlas: &mut Atlas, view: &mut wgpu::TextureView, name: &str, edge: u32) -> (bool, bool) {
+            let ready = match atlas {
+                Atlas::Idle => {
+                    *atlas = Atlas::Loading(super::env_sky::load(kit, name, edge));
+                    return (true, false);
+                }
+                Atlas::Loading(slot) => slot.borrow_mut().take(),
+                Atlas::Settled => return (false, false),
+            };
+            let Some(result) = ready else { return (true, false) };
+            *atlas = Atlas::Settled;
+            match result {
+                Ok(tex) => {
+                    *view = tex;
+                    (false, true)
+                }
+                Err(_) => (false, false),
             }
-            Atlas::Loading(slot) => slot.borrow_mut().take(),
-            Atlas::Settled => return false,
-        };
-        let Some(result) = image else { return true };
-        self.atlas = Atlas::Settled;
-        if let Ok(view) = result {
-            self.facades = view;
+        }
+        let (p1, c1) = step(&self.kit, &mut self.atlas, &mut self.facades, "facades", 768);
+        let (p2, c2) = step(&self.kit, &mut self.palazzo_atlas, &mut self.palazzo, "palazzo", 1024);
+        if c1 || c2 {
             for i in 0..self.tiles.len() {
                 let t = &self.tiles[i];
                 self.tiles[i].group = self.group(&t.uniform, &t.parts);
             }
         }
-        false
+        p1 || p2
     }
 
     fn group(&self, uniform: &wgpu::Buffer, parts: &wgpu::Texture) -> wgpu::BindGroup {
@@ -351,6 +369,7 @@ impl BuildingsPainter {
         let mut entries = vec![(8, uniform.as_entire_binding()), (9, wgpu::BindingResource::TextureView(&view))];
         entries.extend(self.photo.entries());
         entries.push((14, wgpu::BindingResource::TextureView(&self.facades)));
+        entries.push((15, wgpu::BindingResource::TextureView(&self.palazzo)));
         self.kit.group("buildings", &self.layout, &entries)
     }
 

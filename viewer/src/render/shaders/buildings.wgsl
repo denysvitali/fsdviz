@@ -22,6 +22,7 @@ struct BuildingsTile {
 @group(1) @binding(8) var<uniform> tile: BuildingsTile;
 @group(1) @binding(9) var parts: texture_2d<f32>;
 @group(1) @binding(14) var facades: texture_2d<f32>;
+@group(1) @binding(15) var palazzo: texture_2d<f32>;
 
 struct BuildingIn {
     @location(0) position: vec3f,
@@ -181,15 +182,27 @@ fn facade_bay(input: BuildingOut, wall: vec3f, uv: vec2f, row: f32, variant: f32
     let lod = clamp(log2(192.0 * max(pixel.x, pixel.y)), 0.0, 5.0);
     let sample = textureSampleLevel(facades, ortho_sampler, (cell + st) * 0.25, lod).rgb;
     // Replace the atlas's ivory stucco with the mapped finish. Preserve
-    // glass, wood and metal colours and add a cool reflection at grazing angles.
+    // glass, wood and metal colours and add a Fresnel sky reflection on panes.
     let value = dot(sample, vec3f(0.2126, 0.7152, 0.0722));
-    let stucco = smoothstep(0.29, 0.69, value);
-    let tint = mix(vec3f(0.68, 0.80, 0.94), vec3f(0.89, 0.95, 1.02), arrangement);
-    let glass = sample * tint + vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
+    let chroma = max(sample.r, max(sample.g, sample.b)) - min(sample.r, min(sample.g, sample.b));
+    let stucco = smoothstep(0.30, 0.68, value);
+    let pane_mask = (1.0 - stucco) * (1.0 - smoothstep(0.06, 0.16, chroma)) * smoothstep(0.02, 0.16, opening);
+    let tint = mix(vec3f(0.72, 0.83, 0.96), vec3f(0.92, 0.96, 1.02), arrangement);
+    var glass = sample * tint;
+    if (recorded_light()) {
+        let ray = reflect(-view, normal);
+        let sky_ref = heavens(normalize(vec3f(ray.x, max(ray.y, 0.08), ray.z)));
+        let fresnel = (0.10 + 0.52 * schlick(facing)) * pane_mask;
+        glass = mix(glass, sky_ref * 0.45, fresnel * 0.45);
+        lamplight = room * (1.0 - stucco) * (0.55 + 1.6 * value) + sky_ref * fresnel * 0.42 * (1.0 - frame.scenery.w);
+    } else {
+        glass += vec3f(0.06, 0.085, 0.12) * pow(saturate(1.0 - facing), 3.0);
+        lamplight = room * (1.0 - stucco) * (0.55 + 1.6 * value);
+    }
     let finish = mix(glass, wall * (value / 0.76), stucco);
     let border = min(uv, 1.0 - uv);
     let feather = smoothstep(0.0, 0.06, min(border.x, select(border.y, 1.0 - uv.y, row == 3.0)));
-    lamplight = room * (1.0 - stucco) * feather * (0.55 + 1.6 * value);
+    lamplight *= feather;
     return mix(wall, finish, feather);
 }
 

@@ -230,11 +230,14 @@ impl Works {
     /// `route`: the driven path as far as it is known. `sink`: the land may
     /// lie lower below our own bridges.
     pub fn plan(sources: &[Source], route: &[Sample], sink: bool) -> Self {
-        let (lines, mut streets, mut rails, banks) = lines::gather(sources);
-        if !sink { rails.clear(); }
+        let lines::Gathered { lines, mut streets, mut rails, banks, mut waters } = lines::gather(sources);
+        if !sink {
+            rails.clear();
+            waters.clear();
+        }
         let chains = lines::chains(lines);
         let (tubes, mut under) = tunnel::find(sources);
-        let raised = lines::raised(&chains, [&streets, &under], &rails, route);
+        let raised = lines::raised(&chains, [&streets, &under], &rails, &waters, route);
         under.extend(banks);
         let ranks = lines::ranks(&chains, &raised);
         let mut level = vec![];

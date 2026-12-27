@@ -106,17 +106,17 @@ fn cumulus(d: vec3f, azimuth: f32, row: f32, sun: vec3f, behind: vec3f, pixel: f
     // Puffs shade what lies away from the sun, the heap itself does more.
     let slope = relief - billows(q + sun.xy * 0.16, fine);
     let thick = smoothstep(0.1, 1.1, body);
-    let facing = x * sun.x * 0.40 + (up - 0.35) * (0.30 + 0.35 * sun.y) + 0.30 * sun.z;
-    let light = saturate(0.52 + facing + 1.15 * slope) * (1. - 0.40 * thick * saturate(-sun.z));
-    let shade = frame.sky.rgb * 0.50 + frame.horizon.rgb * (0.20 + 0.18 * light) + frame.ground.rgb * 0.10 * (1. - up) + city_glow(d) * 1.4;
-    // Dusk's glow paints the side that faces it and leaves the rest mauve.
-    var c = shade + frame.sun.rgb * (0.130 * light * (0.35 + 0.65 * light)) + frame.glow.rgb * (0.04 + 0.28 * light * light);
+    let facing = x * sun.x * 0.44 + (up - 0.32) * (0.34 + 0.38 * sun.y) + 0.34 * sun.z;
+    let light = saturate(0.54 + facing + 1.30 * slope) * (1. - 0.42 * thick * saturate(-sun.z));
+    let shade = frame.sky.rgb * 0.48 + frame.horizon.rgb * (0.18 + 0.18 * light) + frame.ground.rgb * 0.08 * (1. - up) + city_glow(d) * 1.4;
+    // Crisp sunlit warm-white cumulus tops against cool-blue shadowed bases.
+    var c = shade + frame.sun.rgb * (0.175 * light * (0.32 + 0.68 * light)) + frame.glow.rgb * (0.04 + 0.30 * light * light);
     // Light leaks through the thin rim around the sun.
     let forward = saturate(-sun.z);
     let f4 = forward * forward * forward * forward;
-    c += frame.sun.rgb * (0.075 * f4 * f4 * (1. - thick));
-    // Kilometres of air: the lowest row is barely there.
-    return vec4f(mix(behind, c, smoothstep(0.015, 0.19, base) * 0.72 + 0.22), cover);
+    c += frame.sun.rgb * (0.085 * f4 * f4 * (1. - thick));
+    // Kilometres of air: keep mid-altitude cumulus bright and sculptural.
+    return vec4f(mix(behind, c, smoothstep(0.012, 0.15, base) * 0.78 + 0.22), cover);
 }
 
 struct Clouds {

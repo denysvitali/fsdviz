@@ -74,11 +74,27 @@ pub fn clip(line: &[Vec2], [lo, hi]: [Vec2; 2]) -> Vec<(Vec<Vec2>, [bool; 2])> {
     out
 }
 
+/// A water polygon ring in anchor metres, with its bounding box.
+#[derive(Clone, Debug)]
+pub struct Water {
+    pub bounds: [Vec2; 2],
+    pub ring: Vec<Vec2>,
+}
+
+/// Features gathered from the tiles around an anchor.
+pub struct Gathered {
+    pub lines: Vec<Line>,
+    pub streets: Vec<Street>,
+    pub rails: Vec<Street>,
+    pub banks: Vec<Street>,
+    pub waters: Vec<Water>,
+}
+
 /// Every line once: tiles repeat what lies in their buffer, so each keeps
-/// only its own square. Bridges, roads on the ground, railways there, and
-/// roads that have a level of their own but neither bridge nor tunnel.
-pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>, Vec<Street>) {
-    let (mut lines, mut streets, mut rails, mut banks) = (vec![], vec![], vec![], vec![]);
+/// only its own square. Bridges, roads on the ground, railways there, roads
+/// that have a level of their own, and water polygons.
+pub fn gather(sources: &[Source]) -> Gathered {
+    let (mut lines, mut streets, mut rails, mut banks, mut waters) = (vec![], vec![], vec![], vec![], vec![]);
     let window = [Vec2::splat(-REACH), Vec2::splat(REACH)];
     for s in sources {
         let area = [s.bounds[0].max(window[0] - s.offset), s.bounds[1].min(window[1] - s.offset)];
@@ -112,8 +128,19 @@ pub fn gather(sources: &[Source]) -> (Vec<Line>, Vec<Street>, Vec<Street>, Vec<S
                 Street { bounds: bounds(&points), points, half: BALLAST, flow: Flow::Both }
             }));
         }
+        // Rivers, canals and lakes beneath bridges.
+        for patch in s.land.patches.iter().filter(|p| p.surface == crate::scenery::mvt::ground::Surface::Water) {
+            for r in &s.land.rings[patch.rings.clone()] {
+                let ring: Vec<Vec2> = s.land.points[r.clone()].iter().map(|&p| p.into()).collect();
+                if ring.len() < 3 { continue; }
+                let [lo, hi] = bounds(&ring);
+                if outside(lo, hi) { continue; }
+                let ring = moved(ring);
+                waters.push(Water { bounds: bounds(&ring), ring });
+            }
+        }
     }
-    (lines, streets, rails, banks)
+    Gathered { lines, streets, rails, banks, waters }
 }
 
 /// The end of a line and its direction outwards.
@@ -202,11 +229,35 @@ pub fn ranks(lines: &[Line], raised: &[bool]) -> Vec<u8> {
     out
 }
 
+fn over_water(line: &[Vec2], area: [Vec2; 2], waters: &[Water]) -> bool {
+    if waters.is_empty() || length(line) < 14. { return false; }
+    let mid = line[line.len() / 2];
+    waters.iter().filter(|w| !apart(area, w.bounds, 0.)).any(|w| {
+        let last = [w.ring[w.ring.len() - 1], w.ring[0]];
+        let edges = w.ring.windows(2).map(|e| [e[0], e[1]]).chain(std::iter::once(last));
+        if line.windows(2).any(|v| edges.clone().any(|e| meeting([v[0], v[1]], e).is_some())) {
+            return true;
+        }
+        // Or the whole bridge lies inside a wide river or lake polygon.
+        let mut inside = false;
+        let mut prev = *w.ring.last().unwrap();
+        for &cur in &w.ring {
+            if (cur.y > mid.y) != (prev.y > mid.y)
+                && mid.x < (prev.x - cur.x) * (mid.y - cur.y) / (prev.y - cur.y) + cur.x
+            {
+                inside = !inside;
+            }
+            prev = cur;
+        }
+        inside
+    })
+}
+
 /// Which decks something on the map passes below: a road, our own path or a
 /// lower deck. Those that run into one of these, or beside it as its other
-/// carriageway, are up there with it. A railway counts below our own road:
-/// elsewhere the bridge is drawn on the ground, without the track.
-pub fn raised(lines: &[Line], streets: [&[Street]; 2], rails: &[Street], route: &[Sample]) -> Vec<bool> {
+/// carriageway, are up there with it. A railway or river counts below our own
+/// road: elsewhere the bridge is drawn on the ground.
+pub fn raised(lines: &[Line], streets: [&[Street]; 2], rails: &[Street], waters: &[Water], route: &[Sample]) -> Vec<bool> {
     // The road that leads onto a deck touches its end, too.
     let inside = |l: &Line, p: Vec2| [l.points[0], l.points[l.points.len() - 1]].iter().all(|e| e.distance(p) > 2. * SAME);
     let below = |l: &Line, a: Vec2, b: Vec2| l.points.windows(2).any(|w| meeting([w[0], w[1]], [a, b]).is_some_and(|p| inside(l, p)));
@@ -215,7 +266,9 @@ pub fn raised(lines: &[Line], streets: [&[Street]; 2], rails: &[Street], route: 
         lines.iter().any(|o| o.layer < l.layer && cross(&l.points, &o.points))
             || streets.into_iter().flatten().filter(|s| !apart(area, s.bounds, 0.)).any(|s| s.points.windows(2).any(|w| below(l, w[0], w[1])))
             || route.windows(2).any(|w| w[0].at.distance(w[1].at) < 20. && below(l, w[0].at, w[1].at))
-            || l.kind == Kind::Road && driven(&l.points, l.half, route) && rails.iter().any(|r| !apart(area, r.bounds, 0.) && cross(&l.points, &r.points))
+            || l.kind == Kind::Road && driven(&l.points, l.half, route)
+                && (rails.iter().any(|r| !apart(area, r.bounds, 0.) && cross(&l.points, &r.points))
+                    || over_water(&l.points, area, waters))
     }).collect();
     let joined = |a: &Line, b: &Line| {
         let ends = |a: &Line, b: &Line| [a.points[0], a.points[a.points.len() - 1]].iter().any(|&p| foot(p, &b.points).is_some_and(|f| f.0 < 2. * SAME));
