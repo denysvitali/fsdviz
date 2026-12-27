@@ -290,7 +290,6 @@ fn neighbouring_units_agree() {
 
 /// Each unit sees something at the far end of a deck that the other can't.
 #[test]
-#[ignore = "known gap: decks still differ by up to 16 mm between units"]
 fn long_decks_agree_on_the_edge() {
     fn valley(p: P) -> f64 {
         420. + 12. * (p.x / 60.).sin() + 9. * (p.y / 45.).cos() + 0.02 * p.x

@@ -225,8 +225,14 @@ impl<'a> Decks<'a> {
         let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone)), ground);
         let mut levels = self.solve(|c, ends, levels| self.level(c, ends, ground, levels), ground);
         for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
+            // Whatever of the deck lies on the edge takes its height from points
+            // of the line this near to it.
+            let near = STEP + 2. + chain.roads.iter().map(|&(r, _)| {
+                let road = &self.net.roads[r];
+                road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + 0.5
+            }).fold(0., f64::max);
             for ((p, level), common) in chain.line.iter().zip(levels).zip(common) {
-                let t = ((self.inputs.frame.side / 2. - p.abs().max_element()) / BLEND).clamp(0., 1.);
+                let t = ((self.inputs.frame.side / 2. - p.abs().max_element() - near) / BLEND).clamp(0., 1.);
                 *level = common + (*level - common) * t * t * (3. - 2. * t);
             }
         }
