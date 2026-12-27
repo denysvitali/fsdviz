@@ -413,7 +413,7 @@ impl GpuModel {
             self.instance_buffer = Some((buffer, group));
         }
         if let Some((buffer, _)) = &self.instance_buffer {
-            res.queue.write_buffer(buffer, 0, bytes);
+            crate::render::gpu::write_buffer(&res.queue, buffer, 0, bytes);
         }
         self.uploaded = true;
     }

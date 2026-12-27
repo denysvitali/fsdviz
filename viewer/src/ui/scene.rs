@@ -46,6 +46,8 @@ mod ego;
 mod offline;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod rest;
+#[cfg(all(test, feature = "native"))]
+pub(super) mod rehearsal;
 
 /// What the player asks the scene to draw this animation frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -477,10 +479,6 @@ impl Scene {
         } else if self.rest.wait(now, *f, self.state, crate::scenery::nudge()) && r.idle(now) {
             return false;
         }
-        // Native cadence and the watchdog count real submissions. The
-        // first benchmark ticks can share a timestamp, as can parked frames.
-        #[cfg(feature = "native")]
-        r.request_redraw();
         let log = drive.log();
         // What the car showed, unless the viewer asks for later reports.
         let sampling = if f.live_edge {
@@ -605,9 +603,13 @@ impl Scene {
         } else {
             r.anchor = pose.map_or([0.; 3], |p| [p.east, p.north, p.heading].map(|v| v as f32));
             r.turn.next_frame(crate::render::now_ms(), (!f.playing && !f.live_edge).then_some(f.time));
+            #[cfg(all(test, feature = "native"))]
+            r.note_change("camera, car or light");
             for layer in &mut self.layers {
                 let _span = trace::span(layer.name());
                 layer.update(&mut r, &frame);
+                #[cfg(all(test, feature = "native"))]
+                r.note_change(layer.name());
             }
         }
         if self.fps_meter.is_none() {
@@ -627,6 +629,10 @@ impl Scene {
             r.gpu.queue.submit([]);
             return true;
         }
+        // Native cadence and the watchdog count real submissions. The
+        // first benchmark ticks can share a timestamp, as can parked frames.
+        #[cfg(feature = "native")]
+        r.submit_unchanged(now);
         let drew = r.tick(now);
         #[cfg(target_arch = "wasm32")]
         if self.rest.image.is_some() {

@@ -34,8 +34,8 @@ fn sky_at(dir: vec3f) -> vec3f {
 
 // Extra forward scattering when looking into the sun.
 fn scatter(world: vec3f) -> f32 {
-    let facing = max(dot(normalize(world - frame.camera.xyz), frame.to_sun.xyz), 0.0);
-    return pow(facing, 6.0) * mix(0.38, 0.94, valley.params.x) * sky.a.w * (1.0 - sky.b.y);
+    let facing = dot(normalize(world - frame.camera.xyz), frame.to_sun.xyz);
+    return pow(max(facing, 0.0), 6.0) * mix(0.38, 0.94, valley.params.x) * sky.a.w * (1.0 - sky.b.y);
 }
 
 fn air_light(s: f32) -> vec3f {

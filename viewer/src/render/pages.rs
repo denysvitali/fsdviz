@@ -85,10 +85,10 @@ impl Pages {
         let shelf = &mut self.shelves[at];
         let first = taken[0].start;
         for ((buffer, bytes), stride) in shelf.page.vertices.iter().zip(vertices).zip(self.strides) {
-            queue.write_buffer(buffer, u64::from(first) * *stride as u64, bytes);
+            crate::render::gpu::write_buffer(queue, buffer, u64::from(first) * *stride as u64, bytes);
         }
         let indices: Vec<u32> = indices.iter().map(|i| i + first).collect();
-        queue.write_buffer(&shelf.page.indices, u64::from(taken[1].start) * 4, bytemuck::cast_slice(&indices));
+        crate::render::gpu::write_buffer(queue, &shelf.page.indices, u64::from(taken[1].start) * 4, bytemuck::cast_slice(&indices));
         let place = Rc::new(Place { page: shelf.page.clone(), taken });
         shelf.places.push(Rc::downgrade(&place));
         place

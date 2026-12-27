@@ -156,7 +156,7 @@ impl Renderer {
                 updated = false;
             }
         }
-        self.gpu.queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uploaded));
+        crate::render::gpu::write_buffer(&self.gpu.queue, &self.frame_buffer, 0, bytemuck::bytes_of(&uploaded));
         let span = trace::span("cull");
         for painter in &self.painters {
             painter.borrow_mut().cull(&uploaded);

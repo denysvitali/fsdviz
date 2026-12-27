@@ -587,7 +587,7 @@ pub fn write_mips(up: &Uploader, texture: &wgpu::Texture, corner: [u32; 2], size
     let mut edge = size as usize;
     for mip in 0..texture.mip_level_count() {
         let [x, y] = corner.map(|v| v >> mip);
-        up.queue.write_texture(
+        crate::render::gpu::write_texture(&up.queue,
             wgpu::TexelCopyTextureInfo { texture, mip_level: mip, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
             &level,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * edge as u32), rows_per_image: None },

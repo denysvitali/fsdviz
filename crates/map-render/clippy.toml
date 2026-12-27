@@ -1,0 +1,1 @@
+disallowed-methods = [{ path = "wgpu::Device::create_shader_module", reason = "list the module in pipelines.rs, which Chrome compiles in CI" }]

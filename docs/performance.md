@@ -154,7 +154,7 @@ node scripts/gpu-census.mjs http://localhost:4173/ public/examples/zurich.fsdv2 
 - Take noise from the baked texture ([noise.rs](../viewer/src/render/noise.rs)): `cloud_noise`, `solid_noise` and `noise_octaves` cost one read each. Two octaves share one read.
 - A shadow's edge needs no search for where it is: four taps on a rotated grid do nearly as well as nine (`penumbra` in scene.wgsl).
 - Most of the screen is asphalt far inside a laid road. `midroad` in aerial.wgsl leaves early there. What can change such asphalt has to be part of that test.
-- Test a new shader on WebGPU too (`replay-frames.mjs` without `--auto`). It rejects derivatives after a branch that WebGL accepts.
+- `pnpm run check:shaders` compiles every shader in Chrome, which rejects derivatives after a branch that WebGL accepts.
 - Bind what all draws share in one group and only the rest per draw. In WebGL every bound texture costs five calls. An instance buffer costs four more per attribute whenever its offset or the pipeline changes: read a uniform array by instance index instead (`Instance` in model.wgsl), or by vertex index (`Leaf` in aerial.wgsl).
 - A vehicle is one draw per material and one for its shadow, whatever turns or opens: `position.w` names the vertex's joint and the shader picks that instance of the copy. Don't split a model by what moves.
 - Another vertex buffer costs four WebGL calls per attribute, so models and chunks of buildings lie in a few shared ones ([pages.rs](../viewer/src/render/pages.rs)). The shades under all vehicles are one draw: `Instance::reach` sizes the quad and its lamps name the cell of the texture.

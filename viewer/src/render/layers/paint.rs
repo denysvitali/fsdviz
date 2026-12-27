@@ -71,7 +71,7 @@ impl Dynamic {
     /// Replaces some of what was written, from element `first` on.
     pub fn patch<T: Pod>(&self, kit: &Kit, first: usize, data: &[T]) {
         let Some(buffer) = &self.buffer else { return };
-        kit.queue.write_buffer(buffer, (first * size_of::<T>()) as u64, bytemuck::cast_slice(data));
+        crate::render::gpu::write_buffer(&kit.queue, buffer, (first * size_of::<T>()) as u64, bytemuck::cast_slice(data));
     }
 
     /// Uploads `data` (truncated to the cap, as scene.ts's `triangles`).
@@ -93,7 +93,7 @@ impl Dynamic {
             }));
         }
         if let Some(b) = &self.buffer {
-            kit.queue.write_buffer(b, 0, bytemuck::cast_slice(&data[..n]));
+            crate::render::gpu::write_buffer(&kit.queue, b, 0, bytemuck::cast_slice(&data[..n]));
         }
     }
 

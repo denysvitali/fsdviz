@@ -4,11 +4,12 @@
 //! is missing. Texture budget: Fast 1024 × 512 day photo only, Full
 //! 2048 × 1024 day and evening photos, both with mips (the skyline reads
 //! a coarse level).
+use crate::render::shader::Wgsl;
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::env_light::{Panorama, SkyState};
 use super::horizon::Horizon;
 use crate::analysis::route::Fix;
-use crate::render::assets::photo;
+use crate::render::assets::{photo, Photo};
 use crate::render::texture;
 use bytemuck::{Pod, Zeroable};
 use std::cell::RefCell;
@@ -16,8 +17,8 @@ use std::rc::Rc;
 
 // Car mode never shows them, so the page serves them on demand
 // (`assets::photo`): together they are as large as all other images.
-pub const HILLS: &str = "hills";
-const SUNSET: &str = "sunset";
+pub const HILLS: Photo = Photo::Hills;
+const SUNSET: Photo = Photo::Sunset;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -33,7 +34,7 @@ struct SkyUniform {
 pub(super) type Slot = Rc<RefCell<Option<Result<wgpu::TextureView, String>>>>;
 
 /// Fetches a photo (WebP) into an sRGB texture with mips.
-pub fn load(kit: &Kit, name: &str, max_edge: u32) -> Slot {
+pub fn load(kit: &Kit, name: Photo, max_edge: u32) -> Slot {
     let request = photo(name);
     let slot: Slot = Rc::new(RefCell::new(None));
     let (kit, out) = (kit.clone(), slot.clone());
@@ -84,7 +85,7 @@ pub struct Sky {
 impl Sky {
     pub fn new(kit: &Kit, full: bool) -> Sky {
         let layout = kit.layout("sky", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
-        let module = kit.module("env sky", include_str!("../shaders/env_sky.wgsl"));
+        let module = kit.module(Wgsl::EnvSky);
         let pipeline = sky_pipeline(kit, &module, &layout);
         let edge = if full { 2048 } else { 1024 };
         Sky {
@@ -108,7 +109,7 @@ impl Sky {
     /// True when a texture arrived since the last call (redraw).
     pub fn update(&mut self, kit: &Kit, state: &SkyState, full: bool, fix: Option<&Fix>) -> bool {
         if kit.target != self.kit.target {
-            let module = kit.module("env sky", include_str!("../shaders/env_sky.wgsl"));
+            let module = kit.module(Wgsl::EnvSky);
             self.pipeline = sky_pipeline(kit, &module, &self.layout);
             self.kit = kit.clone();
         }

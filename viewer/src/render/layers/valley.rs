@@ -251,7 +251,7 @@ mod gpu {
                     data.extend_from_slice(n);
                     data.extend_from_slice(&self.grid.tints[k * 3..k * 3 + 3]);
                 }
-                kit.queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&data));
+                crate::render::gpu::write_buffer(&kit.queue, &gpu.vertices, 0, bytemuck::cast_slice(&data));
                 self.populated = None;
                 self.patches.clear();
                 changed = true;
@@ -267,7 +267,7 @@ mod gpu {
                 hamlet::bake_shadows(&self.houses, f64::from(input.sun.angle), f64::from(input.sun.slope), &mut self.mask);
                 kit.write_mask(&gpu.mask, &self.mask);
                 let data: Vec<[f32; 8]> = self.houses.iter().map(hamlet::instance).collect();
-                kit.queue.write_buffer(&gpu.instances, 0, bytemuck::cast_slice(&data));
+                crate::render::gpu::write_buffer(&kit.queue, &gpu.instances, 0, bytemuck::cast_slice(&data));
                 self.house_count = data.len() as u32;
                 changed = true;
             }
@@ -276,7 +276,7 @@ mod gpu {
             if patches != self.patches {
                 cull(&self.full_index, &patches, &mut self.used);
                 if !self.used.is_empty() {
-                    kit.queue.write_buffer(&gpu.index, 0, bytemuck::cast_slice(&self.used));
+                    crate::render::gpu::write_buffer(&kit.queue, &gpu.index, 0, bytemuck::cast_slice(&self.used));
                 }
                 self.patches = patches;
             }
@@ -338,8 +338,7 @@ mod gpu {
                     (16, Binding::Texture),
                 ],
             );
-            let module =
-                kit.module("valley", &format!("{}\n{}", include_str!("../shaders/env_sky.wgsl"), include_str!("../shaders/valley.wgsl")));
+            let module = kit.module(crate::render::shader::Wgsl::Valley);
             let (ground, house) = pipelines(kit, &module, &layout);
             let mask = kit.mask_texture(MASK as u32, MASK as u32, &vec![255u8; MASK * MASK]);
             let farmhouse = hamlet::farmhouse();
@@ -350,8 +349,8 @@ mod gpu {
             Gpu {
                 uniform: kit.uniform("valley", &Uniform::zeroed()),
                 sampler: kit.sampler(true),
-                grass: load(kit, "grass", 768),
-                turf: load(kit, "turf", 768),
+                grass: load(kit, crate::render::assets::Photo::Grass, 768),
+                turf: load(kit, crate::render::assets::Photo::Turf, 768),
                 placeholder: kit.solid([120, 120, 120, 255]),
                 mask_view: mask.create_view(&Default::default()),
                 mask,

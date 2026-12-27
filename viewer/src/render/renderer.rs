@@ -16,6 +16,7 @@ use crate::render::layers::hillside::Hillside;
 use crate::render::layers::laid::course::{Course, Seen};
 use crate::render::lift::Lift;
 use crate::render::noise::Noise;
+use crate::render::shader;
 use crate::render::street_light::StreetLight;
 use crate::render::uniforms::{FrameUniform, Headlamps};
 use crate::ui::layers::DisplayMode;
@@ -222,10 +223,7 @@ impl Renderer {
     pub(crate) fn with_gpu(canvas: Canvas, gpu: Gpu, quality: Option<Quality>) -> Self {
         let quality = quality.unwrap_or_else(|| Quality::for_adapter(&gpu.adapter));
         let res = Rc::new(Resources::new(&gpu.device, &gpu.queue));
-        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene"),
-            source: wgpu::ShaderSource::Wgsl(crate::render::layers::env_gpu::model_shader().into()),
-        });
+        let shader = shader::compile(&gpu.device, shader::Source::Model);
         let budget = effective(&gpu, quality);
         let pipelines = Pipelines::new(&gpu, &res, &shader, budget);
         let frame_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -694,6 +692,20 @@ impl Renderer {
         !self.dirty
     }
 
+    /// Has the next [`Self::tick`] draw a picture that nothing changed, too.
+    #[cfg(feature = "native")]
+    pub(crate) fn submit_unchanged(&mut self, now: f64) {
+        self.prepare(now);
+        #[cfg(test)]
+        self.note_change("renderer");
+        self.dirty = true;
+    }
+
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn note_change(&self, by: &'static str) {
+        if self.dirty { super::ledger::changed(by); }
+    }
+
     /// Per animation frame: resize, then draw if anything changed.
     /// `now` is performance.now() in ms. Returns whether it drew.
     pub fn tick(&mut self, now: f64) -> bool {
@@ -711,6 +723,12 @@ impl Renderer {
         self.dirty = false;
         self.render(Some(now));
         !self.dirty
+    }
+
+    /// The copies of every model on show.
+    #[cfg(all(test, feature = "native"))]
+    pub fn shown(&self) -> impl Iterator<Item = &[super::uniforms::Instance]> {
+        self.models.iter().map(|m| if m.visible { m.instances() } else { &[] })
     }
 
     /// Models with a material that no draw in `ledger` covered.

@@ -14,7 +14,7 @@ import suv from "../assets/models/suv.glb?url";
 import sweeper from "../assets/models/sweeper.glb?url";
 import truck from "../assets/models/truck.glb?url";
 import van from "../assets/models/van.glb?url";
-import init, { mount, takeTrace, traceFrames, wasmMemory } from "../viewer/pkg/fsd_viewer.js";
+import init, { mount, takeTrace, traceFrames, wasmMemory, type Photo, type TrafficModel } from "../viewer/pkg/fsd_viewer.js";
 import { uiBuild } from "./buildInfo";
 import "./replay.css";
 import "./instruments.css";
@@ -24,21 +24,20 @@ import "./ape.css";
 import "./timeMachine.css";
 
 /** Bytes of one of `files`, for the viewer's hooks. */
-export const fileLoader = (files: Record<string, string>, init?: RequestInit) => async (name: string) => {
+export const fileLoader = <Name extends string>(files: Record<Name, string>, init?: RequestInit) => async (name: Name) => {
   if (!files[name]) return undefined;
   const response = await fetch(files[name], init);
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   return response.arrayBuffer();
 };
 
-// Keyed by the viewer's asset names (viewer/src/render/assets.rs).
-const traffic = fileLoader({
+const traffic = fileLoader<TrafficModel>({
   carmidsize: sedan, suv, pickuptruck: pickup, smalltruck: van, largetruck: truck, minivan, bus,
   ambulance, police, schoolbus, fire, construction, garbage, sweeper,
 });
 
 /** `photo` returns the bytes of a photo in assets/landscape by its name. */
-export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: string) => Promise<ArrayBuffer | undefined>) {
+export async function startViewer(wasm: string, Decoder: new () => Worker, photo: (name: Photo) => Promise<ArrayBuffer | undefined>) {
   const tile = decoder(Decoder);
   const readers = [decoder(Decoder), decoder(Decoder)];
   const pool = expandPool(Decoder);

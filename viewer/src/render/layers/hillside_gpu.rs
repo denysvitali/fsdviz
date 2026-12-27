@@ -137,9 +137,10 @@ impl Ground {
             match r.scenery.optional(Source::Mapterhorn, id) {
                 TileState::Ready(bytes) => match self.decoded(&mut r.turn, id, &bytes) {
                     Some(heights) => self.tiles.push((id, heights)),
-                    None => waiting = true,
+                    None => { waiting = true; r.request_redraw(); }
                 },
                 TileState::Missing => self.tiles.push((id, None)),
+                // Its arrival wakes a paused page. Until then nothing changes.
                 TileState::Pending => waiting = true,
                 TileState::Failed => {}
             }
@@ -237,7 +238,7 @@ impl Ground {
             return;
         };
         if self.relief.is_some() && !r.hillside.flat() { self.look(r, f, &pose, geo.enu_to_scene(r.hillside.anchor).inverse()); }
-        if self.load(r, anchor) { return r.request_redraw(); }
+        if self.load(r, anchor) { return; }
 
         let place = geo.enu_to_scene(anchor);
         let inverse = place.inverse();

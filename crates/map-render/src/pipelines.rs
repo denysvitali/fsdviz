@@ -59,6 +59,31 @@ const MODEL_WGSL: &str = include_str!("shaders/model.wgsl");
 #[cfg(feature = "inspector")]
 const INSPECT_WGSL: &str = include_str!("shaders/inspect.wgsl");
 
+/// All of them, for scripts/check-shaders.mjs too. clippy.toml keeps modules
+/// from being compiled past this list.
+const MODULES: &[(&str, &[&str])] = &[
+    ("sky", &[COMMON, SKY_WGSL]),
+    ("tile", &[COMMON, TILE_WGSL]),
+    ("facade", &[COMMON, TILE_WGSL, FACADE_WGSL]),
+    ("trim", &[COMMON, TRIM_WGSL]),
+    ("model", &[COMMON, MODEL_WGSL]),
+    #[cfg(feature = "inspector")]
+    ("inspect", &[COMMON, TILE_WGSL, INSPECT_WGSL]),
+];
+
+#[allow(clippy::disallowed_methods)] // the one place
+fn compile(device: &Device, name: &str) -> ShaderModule {
+    let (label, parts) = MODULES.iter().find(|m| m.0 == name).expect("a module in MODULES");
+    device.create_shader_module(ShaderModuleDescriptor { label: Some(label), source: ShaderSource::Wgsl(parts.concat().into()) })
+}
+
+/// Chrome compiles them from there.
+#[test]
+fn hands_its_shaders_to_chrome() {
+    let Some(dir) = std::env::var_os("FSDVIZ_SHADERS") else { return };
+    for (name, parts) in MODULES { std::fs::write(std::path::Path::new(&dir).join(format!("map {name}.wgsl")), parts.concat()).unwrap(); }
+}
+
 fn layout(device: &Device, label: &str, entries: &[(ShaderStages, BindingType)]) -> BindGroupLayout {
     let entries: Vec<_> = entries.iter().enumerate()
         .map(|(i, (visibility, ty))| BindGroupLayoutEntry { binding: i as u32, visibility: *visibility, ty: *ty, count: None }).collect();
@@ -83,14 +108,12 @@ impl Pipelines {
         ]);
         let designs = layout(device, "designs", &[(ShaderStages::VERTEX, picture(TextureSampleType::Float { filterable: false }))]);
         let tile = layout(device, "tile", &[(ShaderStages::VERTEX_FRAGMENT, uniform(true))]);
-        let module = |label: &str, parts: &[&str]| device.create_shader_module(ShaderModuleDescriptor {
-            label: Some(label), source: ShaderSource::Wgsl(parts.concat().into()),
-        });
-        let sky_module = module("sky", &[COMMON, SKY_WGSL]);
-        let tile_module = module("tile", &[COMMON, TILE_WGSL]);
-        let facade_module = module("facade", &[COMMON, TILE_WGSL, FACADE_WGSL]);
-        let trim_module = module("trim", &[COMMON, TRIM_WGSL]);
-        let model_module = module("model", &[COMMON, MODEL_WGSL]);
+        let module = |name| compile(device, name);
+        let sky_module = module("sky");
+        let tile_module = module("tile");
+        let facade_module = module("facade");
+        let trim_module = module("trim");
+        let model_module = module("model");
         let groups = |label: &str, groups: &[Option<&BindGroupLayout>]| device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some(label), bind_group_layouts: groups, immediate_size: 0,
         });
@@ -150,7 +173,7 @@ impl Pipelines {
             })
         };
         #[cfg(feature = "inspector")]
-        let inspect = module("inspect", &[COMMON, TILE_WGSL, INSPECT_WGSL]);
+        let inspect = module("inspect");
         Self {
             // Writing depth 0 changes nothing.
             sky: make(Look { label: "sky", layout: &model_layout, module: &sky_module, entries: ["vs_sky", "fs_sky"], buffers: &[], cover: false }),

@@ -9,7 +9,7 @@
 //!   reads the car's own files, and mounts with `firmware`. The AP pane gets
 //!   them on stdin from its controller. Both also supply the pedestrian.
 #[cfg(target_arch = "wasm32")]
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::{prelude::wasm_bindgen, JsCast, JsValue};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen_futures::JsFuture;
 
@@ -177,12 +177,44 @@ impl Request {
     }
 }
 
-/// A photo of the sky, the ground or a façade (assets/landscape), from the
-/// files beside the viewer: together they are a third of its size, and no
-/// look needs all of them.
+macro_rules! photos {
+    ($first:ident = $first_name:literal $(, $name:ident = $file:literal)+ $(,)?) => {
+        /// A photo of the sky, the ground or a façade by its file in
+        /// assets/landscape. Together they are a third of the viewer's size,
+        /// and no look needs all of them.
+        #[cfg(any(target_arch = "wasm32", feature = "native"))]
+        #[cfg_attr(feature = "native", allow(dead_code))] // it has a few built in
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Photo { $first, $($name),+ }
+
+        #[cfg(target_arch = "wasm32")]
+        impl Photo {
+            pub fn name(self) -> &'static str {
+                match self { Self::$first => $first_name, $(Self::$name => $file),+ }
+            }
+        }
+
+        // Each page says where every one of them is, or it doesn't compile.
+        #[cfg(target_arch = "wasm32")]
+        #[wasm_bindgen(typescript_custom_section)]
+        const PHOTO: &'static str = concat!("export type Photo = \"", $first_name, "\"" $(, " | \"", $file, "\"")+, ";");
+    };
+}
+
+photos! {
+    Asphalt = "asphalt", Bays = "bays", Crowns = "crowns", Facades = "facades", Grass = "grass",
+    Hills = "hills", Palazzo = "palazzo", Sunset = "sunset", Turf = "turf",
+}
+
+/// The models that `Asset::traffic` holds for, by name.
+#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen(typescript_custom_section))]
+const TRAFFIC: &str = r#"export type TrafficModel = "carmidsize" | "suv" | "pickuptruck" | "smalltruck" | "largetruck" | "minivan" | "bus"
+  | "ambulance" | "police" | "schoolbus" | "fire" | "construction" | "garbage" | "sweeper";"#;
+
 #[cfg(target_arch = "wasm32")]
-pub fn photo(name: &str) -> Request {
-    ask("__FSDVIZ_PHOTO__", name)
+pub fn photo(photo: Photo) -> Request {
+    ask("__FSDVIZ_PHOTO__", photo.name())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -285,4 +317,18 @@ fn model_header_checks_name_and_length_before_reading() {
     assert_eq!(input.len(), 12);
     bytes[16..20].copy_from_slice(&((1u32 << 20) + 1).to_le_bytes());
     assert!(read_asset(&mut &bytes[..], "plate", 0..=1 << 20).is_err());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_is_asked_for_the_models_it_serves() {
+        let mut typed: Vec<_> = TRAFFIC.split('"').skip(1).step_by(2).collect();
+        let mut asked: Vec<_> = Asset::VEHICLES.into_iter().chain(Asset::SERVICE.map(|s| s.1)).map(Asset::name).collect();
+        typed.sort_unstable();
+        asked.sort_unstable();
+        assert_eq!(typed, asked);
+    }
 }

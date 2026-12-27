@@ -25,8 +25,17 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 - On a fresh checkout run `mise install` and `mise exec -- pnpm install --frozen-lockfile --ignore-scripts`.
 - From the repo root run `mise exec -- pnpm run wasm` before `mise exec -- pnpm run dev`. Rebuild wasm after Rust changes.
 - `(cd viewer && mise exec -- cargo test --locked --features native)`, plus native and wasm Clippy checks (including `capture`) in [site.yml](.github/workflows/site.yml).
-- For the map platform `mise exec -- cargo test --workspace` and Clippy as in [maps.yml](.github/workflows/maps.yml), then `map-builder fixture` and `validate`.
+- For the map platform `mise exec -- cargo test --workspace` and Clippy as in [maps.yml](.github/workflows/maps.yml), then `map-builder fixture` and `validate`. Test the viewer too after a change of `map-format`.
 - `mise exec -- pnpm run wasm && mise exec -- pnpm test && mise exec -- pnpm run build`. Check the built site with `mise exec -- pnpm run check:private dist`.
+- Main deploys itself, so push only what passes. `pnpm run check:shaders` (all WGSL in Chrome), `check:car` (the bundle under the dashboard's CSP, after `build:car`) and `test:surfaces` (Python) also run in CI.
+
+## Guardrails
+
+Most past breakages were of a few kinds. Fix a new one with a rule for its kind, not only for its case.
+
+- New WGSL goes in [`shader.rs`](viewer/src/render/shader.rs), pipelines through `gpu::render_pipeline`. [clippy.toml](viewer/clippy.toml) blocks the direct calls.
+- [`rehearsal.rs`](viewer/src/ui/scene/rehearsal.rs) runs all layers without a GPU: a paused replay rests and takes in late tiles, odd drives don't crash and later reports stay hidden. Add a drive there after a crash.
+- Names that cross into TypeScript are types exported from Rust (`Photo` in [`assets.rs`](viewer/src/render/assets.rs)).
 
 ## Viewer changes
 
@@ -34,7 +43,6 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 - Before calling street changes done, visually compare the rendered scene with Google Street View at matching positions and headings, including both approaches to changed markings. Check lane layout, paint colours, gaps and crossing placement. Report differences or missing coverage. Use Street View only for validation.
 - Judge roads with **Smooth with later data** off or use `pnpm run capture`. When `Frame::live_edge` is true, ignore future reports even in a seekable replay. See [Replay timing](docs/viewer.md#replay-timing).
 - Keep real drives and exports outside the checkout. Map requests reveal the area. Use `pnpm run capture <file> --offline` for local validation. For [Street View comparisons](docs/viewer.md#capture-the-car-view), `--streetview` sends sampled positions to Google.
-- Use `project` in vertex shaders. Direct use of `frame.view_proj` skips [road slope](docs/scenery.md#hillsides).
 - [Warm up the AP pane](docs/performance.md#keep-frames-short) while stock still shows. Compile and draw each shader before the pane becomes visible.
 - The wasm-bindgen versions in `mise.toml` and `viewer/Cargo.toml` must match.
 - `__FSDVIZ_*` hooks, `mount` options and the native stdin protocol are the car contract. After a breaking change raise `CONTRACT` in `scripts/car.mjs` (docs/car.md).

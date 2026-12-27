@@ -2,6 +2,7 @@
 //! 3D map. One static instance buffer per tile, placed every frame. The
 //! shader leaves out whatever lies on lanes the car has seen: there the
 //! recorded paint is the evidence.
+use crate::render::shader::Wgsl;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::parking::ParkingPaint;
 use super::street_map::{network::Network, strokes::Stroke, tiles};
@@ -122,7 +123,7 @@ struct Paint {
 
 impl Paint {
     fn new(kit: Kit, lanes: wgpu::TextureView, scanned: wgpu::TextureView) -> Self {
-        let module = kit.module("street paint", include_str!("../shaders/street_paint.wgsl"));
+        let module = kit.module(Wgsl::StreetPaint);
         let layout = kit.layout("street paint", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler), (11, Binding::Texture)]);
         let pipeline = kit.pipeline_with_topology(&Pipe {
             label: "street paint", module: &module, vs: "vs_street", fs: "fs_street",

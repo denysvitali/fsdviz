@@ -33,6 +33,10 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm run build:car
       - run: pnpm run check:private dist-car/files
+      - name: Open the bundle as the dashboard does
+        run: |
+          pnpm exec playwright install --with-deps chromium-headless-shell
+          pnpm run check:car
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: car
@@ -40,9 +44,19 @@ jobs:
           if-no-files-found: error
           retention-days: 5
 
+  # On main they run by themselves.
+  checks:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/site.yml
+    permissions:
+      contents: read
+      # Its deployment asks for these, and only runs on main.
+      pages: write
+      id-token: write
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, checks]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

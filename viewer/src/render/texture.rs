@@ -1,5 +1,6 @@
 //! Model textures. Use createImageBitmap in the browser and image on native
 //! EGL. Generate mip levels on the GPU after upload.
+use super::shader;
 use super::gpu::{color_target, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, SAMPLER, TEXTURE};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
@@ -16,7 +17,7 @@ pub struct MipGen {
 
 impl MipGen {
     pub fn new(device: &wgpu::Device) -> MipGen {
-        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/mip.wgsl"));
+        let shader = shader::compile(device, shader::Source::Plain(shader::Plain::Mip));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mip"),
             entries: &[layout_entry(0, wgpu::ShaderStages::FRAGMENT, TEXTURE), layout_entry(1, wgpu::ShaderStages::FRAGMENT, SAMPLER)],
@@ -105,7 +106,7 @@ pub fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, rgba: &[u8]) {
 /// The same for one of its mips.
 pub fn write_level(queue: &wgpu::Queue, texture: &wgpu::Texture, mip_level: u32, rgba: &[u8]) {
     let size = texture.size().mip_level_size(mip_level, wgpu::TextureDimension::D2);
-    queue.write_texture(
+    crate::render::gpu::write_texture(queue,
         wgpu::TexelCopyTextureInfo { mip_level, ..texture.as_image_copy() },
         rgba,
         wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texture.format().block_copy_size(None).unwrap() * size.width), rows_per_image: None },

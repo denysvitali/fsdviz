@@ -52,7 +52,7 @@ fn vs_paint(@location(0) position: vec3f, @location(1) shift: vec3f, @location(2
     let world = place(local + vec3f(offset.x, 0.0, offset.y));
     var out: PaintOut;
     out.edge = vec2f(edge.z * (width + pad), width);
-    out.ink = vec4f(select(pow((ink.rgb + 0.055) / 1.055, vec3f(2.4)), ink.rgb / 12.92, ink.rgb <= vec3f(0.04045)), ink.a);
+    out.ink = vec4f(srgb_to_linear(ink.rgb), ink.a);
     // Switch scans at the midpoint. Keep shared stripes opaque and
     // ease only the ones that appear in a single observation.
     out.ink.a = clamp(ink.a * (1. - shift.z * (2. * flat.paint.x) * (1. - join)), 0., 1.);

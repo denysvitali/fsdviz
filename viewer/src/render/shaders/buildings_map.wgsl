@@ -582,7 +582,7 @@ fn street_shop(input: BuildingOut, wall: vec3f, x: f32, storey: f32, aa: vec2f, 
         goods = shop_interior(vec2f(fract(along), at.y / top), floor(along), unit, seed, texels);
     }
     // The street's own light on the glass, more at a slant.
-    let glance = pow(1.0 - saturate(dot(s.normal, s.view)), 3.0);
+    let glance = pow(saturate(1.0 - dot(s.normal, s.view)), 3.0);
     let pane = mix(goods, paint * 0.6, bars) * mix(0.6, 1.0, smoothstep(0.0, 0.5, top - at.y));
     var colour = mix(wall, paint, span(h, top + 0.12, top + 0.56, aa.y) * span(p.x, -half_width - 0.12, half_width + 0.12, aa.x));
     colour = mix(colour, mix(wall * 0.55, pane, glazed / max(opening, 0.001)), opening);

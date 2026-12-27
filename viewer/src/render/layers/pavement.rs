@@ -59,7 +59,7 @@ impl Paved {
             let mut dst = road.texture.as_image_copy();
             dst.origin = wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 };
             let row = 4 * course::SIZE;
-            kit.queue.write_texture(
+            crate::render::gpu::write_texture(&kit.queue,
                 dst, &course.texels[y * row + 4 * x..],
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: None },
                 wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },

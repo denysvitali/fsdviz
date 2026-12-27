@@ -1,4 +1,5 @@
 //! Draws the [`Overlay`].
+use crate::render::shader::Wgsl;
 use super::*;
 use crate::analysis::clearance::presence;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
@@ -33,7 +34,7 @@ struct ParkPainter {
 
 impl ParkPainter {
     fn new(kit: Kit) -> ParkPainter {
-        let module = kit.module("park", include_str!("../../shaders/park.wgsl"));
+        let module = kit.module(Wgsl::Park);
         let layout = kit.layout("park", &[(8, Binding::Uniform)]);
         let pipeline = Self::build(&kit, &module, &layout);
         let uniform = kit.uniform("park", &ParkUniform::default());

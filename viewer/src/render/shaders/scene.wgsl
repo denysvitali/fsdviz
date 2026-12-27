@@ -310,7 +310,7 @@ fn srgb(c: vec3f) -> vec3f {
         let y = (((0.07755349 * x - 0.32481670) * x + 1.11203509) * x + 0.20051248) * x - 0.06522965;
         return select(y, c * 12.92, c <= vec3f(0.0031308));
     }
-    return select(1.055 * pow(c, vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
+    return select(1.055 * pow(max(c, vec3f(0.0)), vec3f(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3f(0.0031308));
 }
 
 // A low winter sun leaves the streets in shade: open up. A high one would
@@ -442,9 +442,8 @@ fn scenery_haze(stock: f32, r: f32) -> f32 {
     if (recorded_light() || frame.scenery.y > 0.5) {
         // Clear air: 1% at 100 m, 13% at 150 m, 45% at 200 m, complete by
         // 290 m on the ground. Night air is thicker.
-        let t = saturate((r - 30.0) / 260.0);
         let dark = select(select(0.0, 1.0, frame.zenith.w == 1.0), frame.scenery.w, recorded_light());
-        return pow(t * t * (3.0 - 2.0 * t), mix(2.5, 1.25, dark));
+        return pow(smoothstep(30.0, 290.0, r), mix(2.5, 1.25, dark));
     }
     let s = smoothstep(30.0, 320.0, r);
     let open = s * s * mix(1.0, 0.82, frame.horizon.w);

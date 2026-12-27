@@ -28,7 +28,7 @@ fn stars(d: vec3f, pixel: f32) -> vec3f {
     let at = cell + 0.25 + 0.5 * vec3f(a, b, fract(a * 7.7 + b * 3.1));
     let r = length(cross(d, at)) / scale;
     // Magnitudes: a few bright, most faint. Below a pixel dim, don't shrink.
-    let bright = pow((seed - 0.90) / 0.10, 6.);
+    let bright = pow(max(seed - 0.90, 0.) / 0.10, 6.);
     let size = max(0.0006 + 0.0007 * bright, 0.62 * pixel);
     let light = (0.13 + 1.6 * bright) * exp2(-2.2 * r * r / (size * size));
     return mix(vec3f(0.72, 0.84, 1.), vec3f(1., 0.86, 0.70), b * b) * light;

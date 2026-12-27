@@ -84,7 +84,7 @@ fn shade(c: vec3f, a: f32, s: vec4f, aa: vec2f) -> vec4f {
         // v up the fence (0…1): a gradient that dies out by the top.
         // Multisampling can ask for it just past an edge.
         let v = saturate(s.y);
-        let body = 0.5 * pow(1. - v, 2.4);
+        let body = 0.5 * pow(saturate(1. - s.y), 2.4);
         let foot = 1. - smoothstep(0., 0.06, v);
         return vec4f(c, min(1., body + 0.5 * foot) * a);
     }

@@ -1,4 +1,5 @@
 //! Draws the ground quads and composites the roof photo.
+use crate::render::shader::{self, Wgsl};
 use super::ground::{GroundTile, Mesh, Patch, PATCH, PATCHES};
 use crate::render::gpu::{color_target, linear, pipeline_layout, render_pipeline, triangles};
 use crate::render::layers::aerial::{ANISOTROPY, MAX_LEAVES, MAX_POINTS};
@@ -115,7 +116,7 @@ pub struct AerialPainter {
 
 impl AerialPainter {
     pub fn new(kit: Kit, photo: &orthophoto::Link) -> Self {
-        let module = kit.module("aerial", concat!(include_str!("../../shaders/aerial.wgsl"), include_str!("../../shaders/ground.wgsl")));
+        let module = kit.module(Wgsl::Aerial);
         let layout = kit.layout("aerial", &[(8, Binding::Uniform), (9, Binding::Uniform), (10, Binding::Texture), (11, Binding::Texture), (12, Binding::Texture),
             (13, Binding::Texture), (14, Binding::Sampler), (15, Binding::Texture), (16, Binding::Texture), (17, Binding::Texture), (18, Binding::Texture), (19, Binding::Uniform)]);
         let photo_layout = kit.layout("aerial photo", &[(0, Binding::Texture), (1, Binding::Sampler)]);
@@ -206,10 +207,7 @@ impl AerialPainter {
 
     /// Tiles into the roof photo: no depth, no blending, its own format.
     fn roof_pipeline(kit: &Kit, layout: &wgpu::BindGroupLayout) -> wgpu::RenderPipeline {
-        let module = kit.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("roof photo"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../../shaders/orthophoto.wgsl").into()),
-        });
+        let module = shader::compile(&kit.device, shader::Source::Plain(shader::Plain::Orthophoto));
         let layout = pipeline_layout(&kit.device, "roof photo", &[Some(layout)]);
         let buffers = [Some(floats(8, wgpu::VertexStepMode::Instance, &ROOF_ATTRS))];
         let targets = [Some(orthophoto::FORMAT.into())];
@@ -221,7 +219,7 @@ impl AerialPainter {
     pub fn compose(&self, level: usize, rects: &[f32], groups: &[wgpu::BindGroup]) {
         let (device, queue) = (&self.kit.device, &self.kit.queue);
         let texture = &self.photo.textures[level];
-        queue.write_buffer(&self.roof_instances, 0, bytemuck::cast_slice(rects));
+        crate::render::gpu::write_buffer(queue, &self.roof_instances, 0, bytemuck::cast_slice(rects));
         let target = texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
         let mut encoder = device.create_command_encoder(&Default::default());
         {
@@ -337,7 +335,7 @@ impl Painter for AerialPainter {
             tile.listed = first..listed.len() as u32;
         }
         if listed != self.listed {
-            self.kit.queue.write_buffer(&self.list, 0, bytemuck::cast_slice(&listed));
+            crate::render::gpu::write_buffer(&self.kit.queue, &self.list, 0, bytemuck::cast_slice(&listed));
             self.listed = listed;
         }
     }

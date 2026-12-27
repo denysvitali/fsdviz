@@ -8,6 +8,7 @@
 //! indices, Fast 0.1 MB + 0.3 MB; floor 9 KB + 25 KB. Live's unshadowed
 //! mesh uses 46 KB + 68 KB. Height and raise come per draw from a
 //! two-entry instance buffer.
+use crate::render::shader::Wgsl;
 use super::env_gpu::{floats, Binding, Kit, Pipe, Shader};
 use super::road_maps::{self, RoadMaps};
 use crate::analysis::relief::{Frustum, BANK_ROWS};
@@ -233,7 +234,7 @@ fn layer_texture(kit: &Kit) -> wgpu::Texture {
 
 impl SurfaceGpu {
     pub fn new(kit: &Kit, fast: bool) -> SurfaceGpu {
-        let module = kit.module("road", include_str!("../shaders/road.wgsl"));
+        let module = kit.module(Wgsl::Road);
         let mut entries = vec![(8, Binding::Uniform)];
         entries.extend((9..13).map(|b| (b, Binding::Texture)));
         entries.push((13, Binding::Sampler));
@@ -363,7 +364,7 @@ impl SurfaceGpu {
             floor.view = view;
             floor.count = indices.len() as u32;
             if !indices.is_empty() {
-                self.kit.queue.write_buffer(&floor.indices, 0, bytemuck::cast_slice(&indices));
+                crate::render::gpu::write_buffer(&self.kit.queue, &floor.indices, 0, bytemuck::cast_slice(&indices));
             }
         }
     }
@@ -390,7 +391,7 @@ impl SurfaceGpu {
                 continue;
             }
             self.versions[i] = layer.version;
-            self.kit.queue.write_texture(
+            crate::render::gpu::write_texture(&self.kit.queue,
                 self.layers[i].as_image_copy(),
                 &layer.data,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * WIDTH as u32), rows_per_image: None },
@@ -410,7 +411,7 @@ impl SurfaceGpu {
         self.versions[slot] = layer.version;
         let mut to = self.layers[slot].as_image_copy();
         to.origin = wgpu::Origin3d { x: columns.start as u32, y: rows.start as u32, z: 0 };
-        self.kit.queue.write_texture(
+        crate::render::gpu::write_texture(&self.kit.queue,
             to,
             &layer.data,
             wgpu::TexelCopyBufferLayout {
@@ -434,7 +435,7 @@ impl SurfaceGpu {
     /// Full: the refined bank triangles.
     pub fn set_bank(&mut self, indices: &[u32]) {
         if !indices.is_empty() {
-            self.kit.queue.write_buffer(&self.bank_indices, 0, bytemuck::cast_slice(indices));
+            crate::render::gpu::write_buffer(&self.kit.queue, &self.bank_indices, 0, bytemuck::cast_slice(indices));
         }
         self.bank_count = indices.len() as u32;
     }

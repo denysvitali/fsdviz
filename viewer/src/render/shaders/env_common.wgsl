@@ -3,8 +3,11 @@
 
 // sRGB hex (as the TypeScript `color(0x…)`) to linear.
 fn rgb(c: u32) -> vec3f {
-    let s = vec3f(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0;
-    return select(pow((s + 0.055) / 1.055, vec3f(2.4)), s / 12.92, s <= vec3f(0.04045));
+    return srgb_to_linear(vec3f(f32((c >> 16u) & 255u), f32((c >> 8u) & 255u), f32(c & 255u)) / 255.0);
+}
+
+fn srgb_to_linear(c: vec3f) -> vec3f {
+    return select(pow((max(c, vec3f(0.0)) + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
 }
 
 // Lamplight on a surface. White light on saturated greens looks fluorescent:

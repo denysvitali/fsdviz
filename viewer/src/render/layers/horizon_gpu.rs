@@ -1,6 +1,7 @@
 //! Surveyed Live skyline. Only the heading changes when the car turns.
 //! The sky is drawn first, then one strip at the far plane. Nothing in
 //! the local scene can be occluded by a distant elevation sample.
+use crate::render::shader::Wgsl;
 use super::env_gpu::{Binding, Kit, Pipe};
 use super::horizon::Survey;
 use crate::analysis::{pose::interpolate, route::{route_index, Fix}};
@@ -73,7 +74,7 @@ impl Skyline {
     }
 
     pub fn new(kit: &Kit) -> Self {
-        let module = kit.module("horizon", include_str!("../shaders/horizon.wgsl"));
+        let module = kit.module(Wgsl::Horizon);
         let layout = kit.layout("horizon", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
         let pipeline = kit.pipeline_with_topology(&Pipe {
             label: "Surveyed horizon",
@@ -109,11 +110,11 @@ impl Skyline {
             let mut pixels = vec![[0; 4]; BEARINGS * SAMPLES];
             let peaks = relief(survey, &mut pixels);
             texture::write_pixels(&kit.queue, &self.relief, bytemuck::cast_slice(&pixels));
-            kit.queue.write_buffer(&self.uniform, 16, bytemuck::cast_slice(&peaks));
+            crate::render::gpu::write_buffer(&kit.queue, &self.uniform, 16, bytemuck::cast_slice(&peaks));
             self.survey = Some(survey);
         }
         if self.heading != Some(heading) {
-            kit.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&heading));
+            crate::render::gpu::write_buffer(&kit.queue, &self.uniform, 0, bytemuck::bytes_of(&heading));
             self.heading = Some(heading);
         }
     }

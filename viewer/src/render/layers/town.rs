@@ -93,7 +93,7 @@ mod gpu {
     impl Town {
         pub fn new(kit: &Kit, full: bool) -> Town {
             let layout = kit.layout("town", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
-            let module = kit.module("town", include_str!("../shaders/town.wgsl"));
+            let module = kit.module(crate::render::shader::Wgsl::Town);
             let (pipeline, shadow) = pipelines(kit, &module, &layout);
             let uniform = kit.uniform("town", &glam::Mat4::IDENTITY.to_cols_array_2d());
             let sampler = kit.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -177,7 +177,7 @@ mod gpu {
                 for (kind, list) in self.kinds.iter_mut().zip(&data) {
                     kind.count = list.len() as u32;
                     if !list.is_empty() {
-                        kit.queue.write_buffer(&kind.lots, 0, bytemuck::cast_slice(list));
+                        crate::render::gpu::write_buffer(&kit.queue, &kind.lots, 0, bytemuck::cast_slice(list));
                     }
                 }
             }

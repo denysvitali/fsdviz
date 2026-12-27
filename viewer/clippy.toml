@@ -1,0 +1,7 @@
+# Calls that skip a check. Each has one home, which allows it.
+disallowed-methods = [
+    { path = "wgpu::Device::create_shader_module", reason = "add the module to render/shader.rs, whose tests compile all of them" },
+    { path = "wgpu::Device::create_render_pipeline", reason = "use gpu::render_pipeline: the AP pane may not compile once it shows, and a test watches there" },
+    { path = "wgpu::Queue::write_buffer", reason = "use gpu::write_buffer: tests compare what is on the GPU" },
+    { path = "wgpu::Queue::write_texture", reason = "use gpu::write_texture: tests compare what is on the GPU" },
+]

@@ -679,7 +679,7 @@ impl SceneLayer for Aerial {
         }
         p.road_photo = uniform.road[2] != 0.;
         p.kit.write(&p.uniform, &uniform);
-        p.kit.queue.write_buffer(&p.leaves, 0, bytemuck::cast_slice(&leaves));
+        crate::render::gpu::write_buffer(&p.kit.queue, &p.leaves, 0, bytemuck::cast_slice(&leaves));
         p.draws = groups;
         p.show_credit = show_credit;
         self.written = (uniform, leaves, keys);

@@ -1,6 +1,7 @@
 //! Crowns made of leaf cards that face the camera: one instanced template
 //! for every species and distance. Fewer, larger cards stand in as a tree
 //! gets smaller on the screen, so detail never switches visibly.
+use crate::render::shader::Wgsl;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::greenery::leaves;
 use crate::render::{gpu::texture_2d, texture::write_level};
@@ -96,7 +97,7 @@ pub struct Canopy {
 
 impl Canopy {
     pub fn new(kit: &Kit) -> Self {
-        let module = kit.module("canopy", include_str!("../shaders/canopy.wgsl"));
+        let module = kit.module(Wgsl::Canopy);
         let layout = kit.layout("canopy", &[(8, Binding::Texture), (9, Binding::Sampler), (10, Binding::Texture)]);
         let leaves = leaf_texture(kit, leaves::SIZE, wgpu::TextureFormat::Rgba8Unorm, &leaves::levels());
         #[cfg(feature = "native")]
@@ -141,7 +142,7 @@ impl Canopy {
         for ((list, buffer), count) in trees.0.iter().zip(&self.instances).zip(&mut self.counts) {
             *count = (index_range(list), list.len() as u32);
             if !list.is_empty() {
-                kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(list));
+                crate::render::gpu::write_buffer(&kit.queue, buffer, 0, bytemuck::cast_slice(list));
             }
         }
     }
@@ -213,7 +214,7 @@ fn spray_texture(kit: &Kit, rgba: &[u8]) -> wgpu::TextureView {
 fn load_sprays(kit: &Kit) -> super::env_sky::Slot {
     let slot = super::env_sky::Slot::default();
     let (kit, out) = (kit.clone(), slot.clone());
-    let request = crate::render::assets::photo("crowns");
+    let request = crate::render::assets::photo(crate::render::assets::Photo::Crowns);
     crate::render::spawn_local(async move {
         let edge = leaves::PHOTO as u32;
         let photo = super::road_maps::pixels(request.bytes().await, Some((edge, edge))).await;

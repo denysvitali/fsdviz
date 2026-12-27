@@ -1,5 +1,6 @@
 //! Hedges, walls and noise barriers as extruded profiles, fences and guard rails as
 //! upright strips whose posts and rails are drawn in the shader.
+use crate::render::shader::Wgsl;
 use super::super::env_gpu::{floats, Kit, Pipe};
 use crate::analysis::geo::GeoFrame;
 use crate::scenery::details::{Fence, Nearby};
@@ -177,7 +178,7 @@ fn template() -> Vec<u32> {
 
 impl Hedges {
     pub fn new(kit: &Kit) -> Self {
-        let module = kit.module("hedges", include_str!("../../shaders/hedges.wgsl"));
+        let module = kit.module(Wgsl::Hedges);
         let layout = kit.layout("hedges", &[]);
         let buffers = [Some(floats(9, wgpu::VertexStepMode::Instance, &ATTRS))];
         let pipe = |vs, fs, depth_write, blend| Pipe {
@@ -199,7 +200,7 @@ impl Hedges {
         for ((list, buffer), count) in strips.0.iter().zip(&self.instances).zip(&mut self.counts) {
             *count = list.len() as u32;
             if !list.is_empty() {
-                kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(list));
+                crate::render::gpu::write_buffer(&kit.queue, buffer, 0, bytemuck::cast_slice(list));
             }
         }
     }

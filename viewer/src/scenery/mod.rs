@@ -415,6 +415,12 @@ impl Scenery {
     }
 
     /// The road snap's state (confidence, evidence of markings).
+    /// Puts the map off its place, as a weak fix does.
+    #[cfg(all(test, feature = "native"))]
+    pub fn stray(&mut self) {
+        self.snap.rebase(3., -1.5, 0.02);
+    }
+
     pub fn snap(&self) -> snap::Snap {
         self.snap
     }

@@ -47,6 +47,8 @@ mod pages;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod renderer;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod shader;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 pub mod lift;
 pub mod street_light;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -73,6 +75,8 @@ pub(crate) fn now_ms() -> f64 {
 }
 #[cfg(feature = "native")]
 pub(crate) fn now_ms() -> f64 {
+    #[cfg(test)]
+    if let Some(now) = ledger::tick() { return now; }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
 }

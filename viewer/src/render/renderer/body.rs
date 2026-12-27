@@ -6,6 +6,7 @@ use crate::render::material::{MaterialParams, Role};
 use crate::render::model::Bound;
 use crate::render::uniforms::{FrameUniform, Instance};
 use glam::{Mat4, Vec2, Vec3};
+use crate::render::shader;
 use crate::render::gpu::{color_target, depth_target, depth_test, filled_buffer, render_pipeline, texture_2d, triangles};
 
 pub(super) struct Body {
@@ -41,7 +42,7 @@ impl Lamps {
 
 impl Body {
     pub fn new(gpu: &Gpu, capture: [wgpu::RenderPipeline; 2], glass: Option<wgpu::RenderPipeline>, samples: u32) -> Self {
-        let shader = gpu.device.create_shader_module(wgpu::include_wgsl!("../shaders/body.wgsl"));
+        let shader = shader::compile(&gpu.device, shader::Source::Plain(shader::Plain::Body));
         let targets = [Some(wgpu::ColorTargetState {
             format: gpu.view_format,
             blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),

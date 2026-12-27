@@ -1,11 +1,13 @@
 //! GPU half of the real buildings (buildings.rs): per tile a placement
 //! uniform and a texel per part that says where it stands (buildings_fit.rs),
 //! per chunk a vertex and index buffer. Shader: shaders/buildings.wgsl.
+use crate::render::shader::Wgsl;
 use super::bridges_gpu::Bridges;
 use super::buildings_fit::{Opening, MOST, OPENINGS, STANDING};
 use super::buildings_mesh::{map::SPILL, ChunkMesh, Vertex};
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::orthophoto::{self, Orthophoto};
+use crate::render::assets::Photo;
 use crate::render::pages::{Page, Pages, Place};
 use crate::render::renderer::Painter;
 use crate::scenery::TileId;
@@ -243,9 +245,9 @@ struct Tile {
     chunks: Vec<Chunk>,
 }
 
-/// The photographed fronts by file name, with the longest edge to keep.
+/// The photographed fronts with the longest edge to keep.
 /// Shared with the street explorer (src/map/street/environment.ts).
-const ATLASES: [(&str, u32); 3] = [("facades", 768), ("palazzo", 1024), ("bays", 1024)];
+const ATLASES: [(Photo, u32); 3] = [(Photo::Facades, 768), (Photo::Palazzo, 1024), (Photo::Bays, 1024)];
 /// Their bindings in buildings.wgsl.
 const ATLAS_BINDINGS: [u32; 3] = [14, 15, 16];
 
@@ -326,7 +328,7 @@ fn pipeline(kit: &Kit, module: &Shader, layout: &wgpu::BindGroupLayout, label: &
 
 impl BuildingsPainter {
     pub fn new(kit: Kit, photo: &orthophoto::Link) -> Self {
-        let module = kit.module("buildings", concat!(include_str!("../shaders/ortho_sample.wgsl"), include_str!("../shaders/buildings.wgsl"), include_str!("../shaders/buildings_map.wgsl")));
+        let module = kit.module(Wgsl::Buildings);
         let mut bindings = vec![(8, Binding::Uniform), (9, Binding::Texture)];
         bindings.extend(orthophoto::BINDINGS);
         bindings.extend(ATLAS_BINDINGS.map(|at| (at, Binding::Texture)));
@@ -471,7 +473,7 @@ impl BuildingsPainter {
                     o.size.extend(0.).to_array(),
                 ];
             }
-            queue.write_buffer(&t.uniform, 0, bytemuck::bytes_of(&u));
+            crate::render::gpu::write_buffer(&queue, &t.uniform, 0, bytemuck::bytes_of(&u));
         }
     }
 

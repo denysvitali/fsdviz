@@ -19,15 +19,15 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsValue;
 
-/// A photo of the ground, `asphalt`, `turf` or `grass`. The page fetches it.
+use crate::render::assets::Photo;
 #[cfg(target_arch = "wasm32")]
 use crate::render::assets::photo;
 
 /// The AP pane has the two it draws built in.
 #[cfg(feature = "native")]
-fn photo(name: &str) -> Embedded {
+fn photo(name: Photo) -> Embedded {
     Embedded(match name {
-        "asphalt" => include_bytes!("../../../../assets/landscape/asphalt.webp"),
+        Photo::Asphalt => include_bytes!("../../../../assets/landscape/asphalt.webp"),
         _ => include_bytes!("../../../../assets/landscape/turf.webp"),
     })
 }
@@ -291,7 +291,7 @@ impl RoadMaps {
         let (kit, maps) = (kit.clone(), maps.clone());
         crate::render::spawn_local(async move {
             // Both on their way at once.
-            let [asphalt, turf] = ["asphalt", "turf"].map(photo);
+            let [asphalt, turf] = [Photo::Asphalt, Photo::Turf].map(photo);
             let asphalt = pixels(asphalt.bytes().await, None).await;
             let turf = pixels(turf.bytes().await, None).await;
             let mut m = maps.borrow_mut();
@@ -333,30 +333,30 @@ impl RoadMaps {
             missing: vec![],
             bytes: 3 * tile_bytes(128, 128),
         }));
-        for name in ["asphalt", "grass", "turf"] {
+        for name in [Photo::Asphalt, Photo::Grass, Photo::Turf] {
             let (kit, maps) = (kit.clone(), maps.clone());
             crate::render::spawn_local(async move {
                 match pixels(photo(name).bytes().await, None).await {
                     Ok((mut rgba, w, h)) => {
                         let (wu, hu) = (w as usize, h as usize);
                         flip_rows(&mut rgba, wu, hu);
-                        if name == "asphalt" {
+                        if name == Photo::Asphalt {
                             rgba = photo_aggregate(&rgba, wu, hu);
                         }
                         let view = tile(&kit, w, h, &rgba);
                         let mut m = maps.borrow_mut();
                         m.bytes += tile_bytes(w, h) - tile_bytes(128, 128);
                         match name {
-                            "asphalt" => {
+                            Photo::Asphalt => {
                                 m.asphalt = view;
                                 m.packed = full;
                             }
-                            "grass" => m.grass = view,
+                            Photo::Grass => m.grass = view,
                             _ => m.turf = view,
                         }
                         m.version += 1;
                     }
-                    Err(_) => maps.borrow_mut().missing.push(name),
+                    Err(_) => maps.borrow_mut().missing.push(name.name()),
                 }
             });
         }
@@ -416,8 +416,8 @@ pub fn load_cpu() -> SharedCpuMaps {
             }
             big
         };
-        let tar = pixels(photo("asphalt").bytes().await, Some((512, 512))).await.map_or_else(|_| noise(96), |p| p.0);
-        let lawn = pixels(photo("turf").bytes().await, Some((512, 512))).await.map_or_else(|_| noise(115), |p| p.0);
+        let tar = pixels(photo(Photo::Asphalt).bytes().await, Some((512, 512))).await.map_or_else(|_| noise(96), |p| p.0);
+        let lawn = pixels(photo(Photo::Turf).bytes().await, Some((512, 512))).await.map_or_else(|_| noise(115), |p| p.0);
         *out.borrow_mut() = Some(CpuMaps { sky, tar, lawn });
     });
     slot

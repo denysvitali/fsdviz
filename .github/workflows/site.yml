@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # A release passes the same checks (car.yml).
+  workflow_call:
 
 permissions:
   contents: read
@@ -59,7 +61,8 @@ jobs:
 
   deploy:
     if: github.ref == 'refs/heads/main'
-    needs: build
+    # These end before the build does. Only `browser` would hold it up.
+    needs: [build, test, tools]
     # Let an active publish finish while the next revision builds.
     concurrency: site-pages
     runs-on: ubuntu-24.04
@@ -144,7 +147,12 @@ jobs:
       matrix:
         include:
           - name: Test
-            run: cargo test --locked --features native,capture
+            run: |
+              cargo test --locked --features native,capture
+              cd ..
+              pnpm install --frozen-lockfile --ignore-scripts
+              pnpm exec playwright install --with-deps chromium-headless-shell
+              pnpm run check:shaders
           - name: Lint (native)
             run: cargo clippy --locked --features native,capture --all-targets -- -D warnings
           - name: Lint (WebAssembly)
@@ -160,3 +168,18 @@ jobs:
           key: ${{ matrix.name }}
       - run: ${{ matrix.run }}
         working-directory: viewer
+
+  # Not part of the site, but what its maps and comparisons are made with.
+  tools:
+    concurrency:
+      group: site-tools-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: node pnpm uv
+      - run: pnpm run test:surfaces
+      - run: go test scripts/streetview*.go

@@ -224,8 +224,8 @@ fn water_lit(body: vec3f, s: Site, world: vec3f, shore: f32) -> vec3f {
 
     // Crisp sun specular sparkle on animated wave facets (zero in shadow!).
     let h = normalize(to_eye + frame.to_sun.xyz + vec3f(0.0, 1e-4, 0.0));
-    let n_dot_h = max(dot(n, h), 0.0);
-    let sparkle = pow(n_dot_h, 190.0) * 3.2 * (0.4 + 0.6 * f2) + pow(n_dot_h, 28.0) * 0.16;
+    let n_dot_h = dot(n, h);
+    let sparkle = pow(max(n_dot_h, 0.0), 190.0) * 3.2 * (0.4 + 0.6 * f2) + pow(max(n_dot_h, 0.0), 28.0) * 0.16;
     colour += frame.sun.rgb * (sparkle * vis * (1.0 - frame.scenery.w) * (0.35 + 0.65 * fresnel));
 
     // Street lamp & headlight shimmer on dark water at night.

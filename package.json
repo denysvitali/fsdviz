@@ -12,9 +12,12 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
+    "test:surfaces": "uv run --quiet --python 3.13 --no-project --with-requirements scripts/surfaces/requirements.txt python -m unittest discover -s scripts/surfaces",
     "models": "node scripts/models.mjs",
     "demo": "node scripts/zurich.mjs",
     "check:phone": "playwright install chromium-headless-shell && pnpm run wasm && pnpm run build && node scripts/check-phone.mjs",
+    "check:shaders": "node scripts/check-shaders.mjs",
+    "check:car": "node scripts/check-car.mjs",
     "check:streets": "node scripts/check-streets.mjs",
     "check:private": "node scripts/check-private.mjs"
   },

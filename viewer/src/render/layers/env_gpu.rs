@@ -1,8 +1,7 @@
-//! GPU plumbing shared by the environment layers: shader assembly (each
-//! layer's WGSL is appended to scene.wgsl and shaders/env_common.wgsl, so
-//! it reads the same frame uniform, shadow map and finishing as the
-//! models), pipelines against the renderer's target, buffers, canvas
+//! GPU plumbing shared by the environment layers: shaders (shader.rs),
+//! pipelines against the renderer's target, buffers, canvas
 //! textures and the anchor that places world-fixed content in the scene.
+use crate::render::shader::{self, Wgsl};
 #[cfg(target_arch = "wasm32")]
 use crate::render::gpu::copy_image;
 use crate::render::gpu::{depth_test, filled_buffer, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, DEPTH, SAMPLER, TEXTURE, UNIFORM};
@@ -13,25 +12,6 @@ use std::rc::Rc;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 
-/// The native AP pane never shows recorded light: its shaders drop those
-/// branches at compile time.
-const SCENE: &str = if crate::render::quality::BROWSER_DETAIL {
-    concat!("const REPLAY: bool = true;\n", include_str!("../shaders/scene.wgsl"))
-} else {
-    concat!("const REPLAY: bool = false;\n", include_str!("../shaders/scene.wgsl"))
-};
-const COMMON: &str = include_str!("../shaders/env_common.wgsl");
-
-// WebGL parses and validates every function in a module, even the ones
-// unused by its entry points. Only the model pipelines need model.wgsl.
-pub fn model_shader() -> String {
-    format!("const RECORDED: i32 = -1;\n{SCENE}\n{}", include_str!("../shaders/model.wgsl"))
-}
-
-fn layer_shader(src: &str, recorded: bool) -> String {
-    format!("const RECORDED: i32 = {};\n{SCENE}\n{COMMON}\n{src}", i32::from(recorded))
-}
-
 /// A layer's shader. Each look is a module of its own, made when a pipeline
 /// first needs it: a page rarely switches.
 #[derive(Clone)]
@@ -39,18 +19,15 @@ pub struct Shader(Rc<Looks>);
 
 struct Looks {
     device: wgpu::Device,
-    label: String,
-    src: String,
+    layer: Wgsl,
     modules: [std::cell::OnceCell<wgpu::ShaderModule>; 2],
 }
 
 impl Shader {
     pub fn module(&self, target: Target) -> &wgpu::ShaderModule {
-        let Looks { device, label, src, modules } = &*self.0;
-        modules[usize::from(target.recorded)].get_or_init(|| device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(layer_shader(src, target.recorded).into()),
-        }))
+        let Looks { device, layer, modules } = &*self.0;
+        let recorded = target.recorded;
+        modules[usize::from(recorded)].get_or_init(|| shader::compile(device, shader::Source::Layer { layer: *layer, recorded }))
     }
 }
 
@@ -78,15 +55,14 @@ impl Kit {
         if self.anisotropic { samples } else { 1 }
     }
 
-    /// scene.wgsl + env_common.wgsl + `src`. Layer bindings use group 1
-    /// from binding 8 up (model.wgsl declares the material's 0–3).
-    pub fn module(&self, label: &str, src: &str) -> Shader {
-        Shader(Rc::new(Looks { device: self.device.clone(), label: label.into(), src: src.into(), modules: Default::default() }))
+    /// `layer`, compiled once a pipeline needs it.
+    pub fn module(&self, layer: Wgsl) -> Shader {
+        Shader(Rc::new(Looks { device: self.device.clone(), layer, modules: Default::default() }))
     }
 
     /// Four painters use different entry points in this same module.
     pub fn paint_module(&self) -> Shader {
-        self.res.paint.get_or_init(|| self.module("paint", include_str!("../shaders/paint.wgsl"))).clone()
+        self.res.paint.get_or_init(|| self.module(Wgsl::Paint)).clone()
     }
 
     /// A group-1 layout from (binding, kind) entries visible to both stages.
@@ -155,8 +131,9 @@ impl Kit {
         filled_buffer(&self.device, &self.queue, label, bytemuck::cast_slice(data), wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST)
     }
 
+    #[track_caller]
     pub fn write<T: bytemuck::Pod>(&self, buffer: &wgpu::Buffer, value: &T) {
-        self.queue.write_buffer(buffer, 0, bytemuck::bytes_of(value));
+        crate::render::gpu::write_buffer(&self.queue, buffer, 0, bytemuck::bytes_of(value));
     }
 
     /// Repeat in u, clamp or repeat in v, trilinear.
@@ -213,17 +190,19 @@ impl Kit {
         texture
     }
 
+    #[track_caller]
     pub fn write_mask(&self, texture: &wgpu::Texture, bytes: &[u8]) {
         self.write_part(texture, 0, bytes);
     }
 
     /// Part `i` of a texture of equal ones, one below the other.
+    #[track_caller]
     pub fn write_part(&self, texture: &wgpu::Texture, i: u32, bytes: &[u8]) {
         let row = texture.width() * texture.format().block_copy_size(None).unwrap();
         let height = bytes.len() as u32 / row;
         let mut to = texture.as_image_copy();
         to.origin.y = i * height;
-        self.queue.write_texture(
+        crate::render::gpu::write_texture(&self.queue,
             to,
             bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
@@ -272,77 +251,4 @@ pub fn canvas(width: u32, height: u32) -> Option<(web_sys::HtmlCanvasElement, we
 pub fn fill(ctx: &web_sys::CanvasRenderingContext2d, color: &str, x: f64, y: f64, w: f64, h: f64) {
     ctx.set_fill_style_str(color);
     ctx.fill_rect(x, y, w, h);
-}
-
-/// The browser only reports a broken shader as a panic at startup.
-#[cfg(all(test, feature = "native"))]
-mod tests {
-    use super::{layer_shader, model_shader};
-    use wgpu::naga::{front::wgsl, valid, ShaderStage};
-
-    macro_rules! shaders {
-        ($($label:literal: $($file:literal)+;)+) => { [$(($label, concat!($(include_str!(concat!("../shaders/", $file, ".wgsl")), "\n"),+))),+] };
-    }
-
-    /// Lines that mix `||` with `&&` outside parentheses. Naga and WebGL take
-    /// them. Chrome's WebGPU rejects the whole shader.
-    fn mixed(src: &str) -> impl Iterator<Item = &str> {
-        let mut seen = vec![[false; 2]];
-        src.lines().filter(move |line| {
-            let code = line.split("//").next().unwrap_or("").as_bytes();
-            let mut bad = false;
-            for (i, c) in code.iter().enumerate() {
-                match c {
-                    b'(' | b'[' => seen.push([false; 2]),
-                    b')' | b']' if seen.len() > 1 => { seen.pop(); }
-                    b',' | b';' | b'{' | b'}' => *seen.last_mut().unwrap() = [false; 2],
-                    b'|' | b'&' if code.get(i + 1) == Some(c) => {
-                        let ops = seen.last_mut().unwrap();
-                        ops[usize::from(*c == b'&')] = true;
-                        bad |= *ops == [true; 2];
-                    }
-                    _ => {}
-                }
-            }
-            bad
-        })
-    }
-
-    #[test]
-    fn mixed_logic_needs_parentheses() {
-        assert_eq!(mixed("if (a || b && c) {").count(), 1);
-        assert_eq!(mixed("let x = a &&\n    b || c;").count(), 1);
-        assert_eq!(mixed("if (a || (b && c)) {\nlet x = f(a || b, c && d); // a || b && c\nlet y = e && g;").count(), 0);
-    }
-
-    #[test]
-    fn every_layer_shader_validates() {
-        let shaders = shaders! {
-            "aerial": "aerial" "ground"; "bridges": "ortho_sample" "bridges"; "buildings": "ortho_sample" "buildings" "buildings_map";
-            "canopy": "canopy"; "env sky": "env_sky"; "glow": "glow"; "heavens": "heavens"; "hedges": "hedges"; "horizon": "horizon";
-            "lamps": "lamps"; "meadow": "meadow"; "paint": "paint"; "park": "park"; "road": "road"; "street paint": "street_paint";
-            "town": "town"; "valley": "env_sky" "valley";
-        };
-        let mut broken = Vec::new();
-        let layers = shaders.into_iter().flat_map(|(label, src)| [false, true].map(|recorded| (label, layer_shader(src, recorded))));
-        for (label, src) in std::iter::once(("model", model_shader())).chain(layers) {
-            let src = src.replace("REPLAY: bool = false", "REPLAY: bool = true");
-            let checked = wgsl::parse_str(&src).map_err(|e| e.emit_to_string(&src)).and_then(|m| {
-                // The pipeline descriptors refer to these by name, so a
-                // missing shared entry still leaves a valid WGSL module.
-                for (name, stage) in [("vs_sky", ShaderStage::Vertex), ("fs_shadow", ShaderStage::Fragment)] {
-                    if !m.entry_points.iter().any(|p| p.name == name && p.stage == stage) {
-                        return Err(format!("missing shared entry point {name}"));
-                    }
-                }
-                let mut validator = valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
-                validator.validate(&m).map_err(|e| e.emit_to_string(&src))
-            });
-            if let Err(e) = checked {
-                broken.push(format!("{label}: {e}"));
-            }
-            broken.extend(mixed(&src).map(|line| format!("{label}: WebGPU wants parentheses: {line}")));
-        }
-        assert!(broken.is_empty(), "{}", broken.join("\n"));
-    }
 }

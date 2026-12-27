@@ -1,6 +1,7 @@
 //! The recorded sky (render/daylight.rs): cumulus under thin cirrus, stars,
 //! all turned with the compass, the sun and the moon in its phase. One screen triangle
 //! behind the scene, replay only. Fast keeps the renderer's gradient.
+use crate::render::shader::Wgsl;
 use super::env_gpu::{Kit, Pipe};
 use crate::render::frame::{Frame, SceneLayer};
 use crate::render::quality::Quality;
@@ -17,7 +18,7 @@ struct Sky {
 
 impl Sky {
     fn new(kit: &Kit) -> Self {
-        let module = kit.module("heavens", include_str!("../shaders/heavens.wgsl"));
+        let module = kit.module(Wgsl::Heavens);
         let layout = kit.layout("heavens", &[]);
         let pipeline = kit.pipeline(&Pipe {
             label: "heavens", module: &module, vs: "vs_sky", fs: "fs_heavens", buffers: &[],

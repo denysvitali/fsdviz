@@ -2,6 +2,7 @@
 //! every lit surface ([`crate::render::street_light`]). Replay's 3D map
 //! only. One instance buffer, rebuilt when the car has moved on or a tile
 //! arrived; each frame just places it.
+use crate::render::shader::Wgsl;
 use super::aerial::RoadMask;
 use super::env_gpu::{floats, Binding, Kit, Pipe};
 use super::env_mesh::to_world;
@@ -64,7 +65,7 @@ const MAST_VERTICES: u32 = 108;
 impl Masts {
     fn new(r: &Renderer) -> Self {
         let kit = Kit::new(r);
-        let module = kit.module("lamps", include_str!("../shaders/lamps.wgsl"));
+        let module = kit.module(Wgsl::Lamps);
         let layout = kit.layout("lamps", &[(8, Binding::Uniform), (9, Binding::Texture), (10, Binding::Sampler)]);
         let sampler = kit.sampler(false);
         let uniform = kit.uniform("lamps", &Uniform::zeroed());
@@ -255,7 +256,7 @@ impl SceneLayer for StreetLamps {
             bake(&self.lamps, &mut self.texels);
             r.street_light.write(&p.kit.queue, &self.texels);
             p.count = self.lamps.len() as u32;
-            p.kit.queue.write_buffer(&p.lamps, 0, bytemuck::cast_slice(&self.lamps));
+            crate::render::gpu::write_buffer(&p.kit.queue, &p.lamps, 0, bytemuck::cast_slice(&self.lamps));
             r.request_redraw();
         }
         let Some(anchor) = self.anchor else { return };

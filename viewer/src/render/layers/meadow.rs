@@ -91,7 +91,7 @@ mod gpu {
     impl Meadow {
         pub fn new(kit: &Kit) -> Meadow {
             let layout = kit.layout("meadow", &[(8, Binding::Uniform)]);
-            let module = kit.module("meadow", include_str!("../shaders/meadow.wgsl"));
+            let module = kit.module(crate::render::shader::Wgsl::Meadow);
             let pipeline = pipeline(kit, &module, &layout);
             // The bind group only needs a placeholder uniform (emissive tint).
             let uniform = kit.uniform("meadow", &[linear(0x49512c).extend(0.0).to_array()]);
@@ -175,7 +175,7 @@ mod gpu {
                         mapped_at_creation: false,
                     })
                 });
-                kit.queue.write_buffer(buffer, 0, bytemuck::cast_slice(&data[..self.count as usize]));
+                crate::render::gpu::write_buffer(&kit.queue, buffer, 0, bytemuck::cast_slice(&data[..self.count as usize]));
             }
             true
         }

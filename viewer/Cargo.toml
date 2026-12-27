@@ -93,6 +93,11 @@ lto = false
 codegen-units = 1
 panic = "abort"
 
+# Tests play whole scenes (ui/scene/rehearsal.rs), and most of that is Naga and
+# wgpu checking them. Our own crate stays unoptimised: rustc needs 4 GB for it.
+[profile.test.package."*"]
+opt-level = 2
+
 # The on-car renderer.
 [profile.apviz]
 inherits = "release"

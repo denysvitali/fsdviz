@@ -21,7 +21,7 @@ use std::{
 mod benchmark;
 mod health;
 mod input;
-mod recording;
+pub(super) mod recording;
 pub use benchmark::benchmark;
 
 /// Follows QtCar's pane animation (about half a second) instead of
@@ -252,23 +252,7 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
 mod tests {
     use super::*;
     use crate::render::{ledger, quality::LiveDetail, renderer::Renderer, Gpu};
-    use crate::scenery::{Fetched, TileKey};
-
-    /// A controller with a town for its map and a hillside for its terrain.
-    struct Hillside(Vec<(TileKey, Fetched)>);
-
-    impl crate::scenery::TileSource for Hillside {
-        fn fetch(&mut self, key: TileKey) {
-            use crate::scenery::Source;
-            let answer = match key.source {
-                Source::OpenFreeMap => Fetched::Ok(include_bytes!("../scenery/testdata/14-8549-5810.pbf").to_vec()),
-                Source::Mapterhorn => Fetched::Ok(crate::scenery::elevation::tests::encoded(|x, y| 500. + 0.1 * (x + 512 * (key.tile.x as usize % 8)) as f32 + 6. * (y as f32 / 40.).sin())),
-                _ => Fetched::Missing,
-            };
-            self.0.push((key, answer));
-        }
-        fn poll(&mut self, done: &mut Vec<(TileKey, Fetched)>) { done.append(&mut self.0); }
-    }
+    use crate::ui::scene::rehearsal::Town;
 
     /// The controller hands back to stock after a second without a frame. A
     /// driver may compile a shader only as something is first drawn with it.
@@ -282,7 +266,7 @@ mod tests {
         let ready = ledger::take();
         assert!(ready.compiled.len() > 40, "{:?}", ready.compiled);
         assert_eq!(scene.renderer().never_drawn(&ready), [""; 0]);
-        scene.set_scenery(Box::new(Hillside(vec![])));
+        scene.set_scenery(Box::new(Town::default()));
 
         // Half a minute of the demo, in every look the controller can ask for,
         // then up a hill on the map: switching looks starts it over.

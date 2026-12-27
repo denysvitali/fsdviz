@@ -13,15 +13,16 @@ import palazzo from "../assets/landscape/palazzo.webp?url";
 import sunset from "../assets/landscape/sunset.webp?url";
 import turf from "../assets/landscape/turf.webp?url";
 import Decoder from "./block.worker?worker";
+import type { Photo } from "../viewer/pkg/fsd_viewer.js";
 import { fileLoader, startViewer } from "./viewer";
 
 // The car's host reads these two from the car instead.
 Object.assign(globalThis, { __FSDVIZ_MODEL__: fileLoader({ Generic: car, walking_ped: pedestrian }) });
 
 // The viewer itself comes first. Every replay needs these two right after it.
-const photo = fileLoader({ asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf }, { priority: "low" });
-const early = new Map(["asphalt", "turf"].map((name) => [name, photo(name).catch(() => undefined)]));
-const take = async (name: string) => {
+const photo = fileLoader<Photo>({ asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf }, { priority: "low" });
+const early = new Map((["asphalt", "turf"] as const).map((name) => [name as Photo, photo(name).catch(() => undefined)]));
+const take = async (name: Photo) => {
   const bytes = await early.get(name);
   early.delete(name);
   return bytes ?? photo(name);

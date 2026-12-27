@@ -170,8 +170,8 @@ fn road_air(world: vec3f, coords: vec2f) -> vec3f {
     }
     let warmth = road.look.x;
     let indoor = frame.ground.w;
-    let facing = max(dot(normalize(world - frame.camera.xyz), frame.to_sun.xyz), 0.0);
-    let s = pow(facing, 6.0) * mix(0.38, 0.94, warmth) * road.mode.z * (1.0 - indoor);
+    let facing = dot(normalize(world - frame.camera.xyz), frame.to_sun.xyz);
+    let s = pow(max(facing, 0.0), 6.0) * mix(0.38, 0.94, warmth) * road.mode.z * (1.0 - indoor);
     var tint = mix(mix(rgb(0xa5b6c3u), rgb(0x9c9badu), warmth), rgb(0xffdfacu), s);
     let range = length(world.xz);
     let distance = max(range, abs(world.x) * 2.1 - 8.0);

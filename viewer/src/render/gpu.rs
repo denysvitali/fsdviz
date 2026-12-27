@@ -44,6 +44,7 @@ pub struct Shown {
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Every pipeline comes from here, so that tests know of it.
+#[allow(clippy::disallowed_methods)] // the one place
 pub fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor) -> wgpu::RenderPipeline {
     #[cfg(all(test, feature = "native"))]
     super::ledger::compiled(desc.label);
@@ -152,6 +153,23 @@ impl<T> std::ops::Deref for OnDemand<T> {
     }
 }
 
+/// Every upload comes from here, so that tests can tell what is on the GPU.
+#[allow(clippy::disallowed_methods)] // the one place
+#[track_caller]
+pub fn write_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    #[cfg(all(test, feature = "native"))]
+    super::ledger::wrote((0, offset as u32), data);
+    queue.write_buffer(buffer, offset, data);
+}
+
+#[allow(clippy::disallowed_methods)] // the one place
+#[track_caller]
+pub fn write_texture(queue: &wgpu::Queue, to: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
+    #[cfg(all(test, feature = "native"))]
+    super::ledger::wrote((to.origin.x, to.origin.y), data);
+    queue.write_texture(to, data, layout, size);
+}
+
 /// A buffer holding `contents`. In the browser, not `create_buffer_init`:
 /// on a lost device its mapped buffer throws, which panics inside wgpu.
 pub fn filled_buffer(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -173,12 +191,12 @@ pub fn filled_buffer(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, co
         });
         let (words, rest) = contents.split_at(contents.len() / WORD * WORD);
         if !words.is_empty() {
-            queue.write_buffer(&buffer, 0, words);
+            write_buffer(queue, &buffer, 0, words);
         }
         if !rest.is_empty() {
             let mut last = [0; WORD];
             last[..rest.len()].copy_from_slice(rest);
-            queue.write_buffer(&buffer, words.len() as u64, &last);
+            write_buffer(queue, &buffer, words.len() as u64, &last);
         }
         buffer
     }

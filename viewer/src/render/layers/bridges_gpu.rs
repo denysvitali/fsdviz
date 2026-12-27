@@ -1,4 +1,5 @@
 //! One static mesh for every deck around the car, placed each frame.
+use crate::render::shader::Wgsl;
 use super::bridges::{mesh::Vertex, Overpasses, LIMIT};
 use super::env_gpu::{Binding, Kit, Pipe};
 use super::orthophoto::{self, Orthophoto};
@@ -37,10 +38,7 @@ pub struct Bridges {
 
 impl Bridges {
     pub fn new(kit: &Kit, photo: &Orthophoto) -> Self {
-        let module = kit.module(
-            "bridges",
-            concat!(include_str!("../shaders/ortho_sample.wgsl"), include_str!("../shaders/bridges.wgsl")),
-        );
+        let module = kit.module(Wgsl::Bridges);
         let mut bindings = vec![(8, Binding::Uniform)];
         bindings.extend(orthophoto::BINDINGS);
         let layout = kit.layout("bridges", &bindings);

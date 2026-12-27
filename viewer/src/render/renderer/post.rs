@@ -5,6 +5,7 @@
 //! the shadows.
 use super::{Gpu, Renderer};
 use crate::render::quality::LiveLighting;
+use crate::render::shader;
 use crate::render::gpu::{color_target, filled_buffer, layout_entry, linear, pipeline_layout, render_pipeline, texture_2d, triangles, SAMPLER, TEXTURE, UNIFORM};
 
 /// A quarter of the resolution to a sixteenth. Wider halos cost little more,
@@ -44,7 +45,7 @@ pub(super) struct Post {
 impl Post {
     fn new(gpu: &Gpu) -> Self {
         let device = &gpu.device;
-        let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/post.wgsl"));
+        let module = shader::compile(device, shader::Source::Plain(shader::Plain::Post));
         let entries = [(0, UNIFORM), (1, TEXTURE), (3, SAMPLER), (2, TEXTURE)].map(|(binding, ty)| layout_entry(binding, wgpu::ShaderStages::FRAGMENT, ty));
         let layouts = [3, 4].map(|count| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("post"), entries: &entries[..count] }));
         let pipeline = |entry, format, blend| {
@@ -149,7 +150,7 @@ impl Renderer {
         // bright as a lamp, so by day next to nothing blooms.
         let grade = [0.14 + 0.24 * night, 0.98 - 0.26 * night, 0.04 + 0.04 * night, night];
         if std::mem::replace(&mut post.grade.1, grade) != grade {
-            gpu.queue.write_buffer(&post.grade.0, 0, bytemuck::bytes_of(&grade));
+            crate::render::gpu::write_buffer(&gpu.queue, &post.grade.0, 0, bytemuck::bytes_of(&grade));
         }
         true
     }

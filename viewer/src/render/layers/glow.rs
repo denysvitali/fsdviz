@@ -126,7 +126,7 @@ mod gpu {
     impl Lamps {
         fn new(r: &Renderer) -> Self {
             let kit = Kit::new(r);
-            let module = kit.module("glow", include_str!("../shaders/glow.wgsl"));
+            let module = kit.module(crate::render::shader::Wgsl::Glow);
             let layout = kit.layout("glow", &[]);
             let attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
             let pipeline = kit.pipeline(&Pipe {
@@ -200,7 +200,7 @@ mod gpu {
             if p.drawn != self.quads {
                 std::mem::swap(&mut p.drawn, &mut self.quads);
                 if !p.drawn.is_empty() {
-                    p.kit.queue.write_buffer(&p.buffer, 0, bytemuck::cast_slice(&p.drawn));
+                    crate::render::gpu::write_buffer(&p.kit.queue, &p.buffer, 0, bytemuck::cast_slice(&p.drawn));
                 }
                 r.request_redraw();
             }

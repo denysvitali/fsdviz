@@ -11,6 +11,7 @@ import palazzo from "../assets/landscape/palazzo.webp?inline";
 import sunset from "../assets/landscape/sunset.webp?inline";
 import turf from "../assets/landscape/turf.webp?inline";
 import worker from "./block.worker?worker&url";
+import type { Photo } from "../viewer/pkg/fsd_viewer.js";
 import { startViewer } from "./viewer";
 
 export { LiveScene } from "../viewer/pkg/fsd_viewer.js";
@@ -23,7 +24,7 @@ class Decoder extends Worker {
 }
 // The contract (docs/car.md) doesn't oblige a dashboard to serve new files,
 // and its CSP may not let `fetch` read a data URL.
-const photos: Record<string, string> = { asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf };
-const photo = async (name: string) =>
-  photos[name] ? Uint8Array.from(atob(photos[name].split(",")[1]), (c) => c.charCodeAt(0)).buffer : undefined;
+const photos: Record<Photo, string> = { asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf };
+const photo = async (name: Photo) =>
+  Uint8Array.from(atob(photos[name].split(",")[1]), (c) => c.charCodeAt(0)).buffer;
 export const start = () => startViewer(wasm, Decoder, photo);
