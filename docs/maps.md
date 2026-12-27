@@ -101,7 +101,7 @@ The goal is a photo, not a model. The reference is the [waterfront pilot](surfac
 
 - **Pictures**: leaves, bark, asphalt, rooms, turf and the sky, about 1.4 MB, listed in [texture.rs](../crates/map-render/src/texture.rs). The host decodes them and hands them to `MapRenderer::new`.
 - **Walls**: the compiler says how a building looks (`Run.front`), how many storeys it has, and which walls have shops or neighbours. [facade.rs](../crates/map-render/src/facade.rs) fits bays and storeys to each wall. The shader paints them, and [trim.rs](../crates/map-render/src/trim.rs) puts sills, shutters and balconies in front of those within 75 m. Both read the same `Design`.
-- **Light**: two squares of sun shadows and one seen from straight above, which tells how much of the sky a place sees. The exposure rises in narrow streets.
+- **Light**: the host fills [`Light`](../crates/map-render/src/light.rs): sun or moon, sky, haze, exposure and lit lamps, for the day and the night. Two squares of sun shadows and one seen from straight above, which tells how much of the sky a place sees. The shaders map the tones themselves, so no pass follows.
 - **Shaders** must also compile in Chrome, which is stricter than naga. Compile and draw every pipeline in `warm`.
 
 ## Levels

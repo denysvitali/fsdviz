@@ -56,6 +56,8 @@ struct Look {
     // What the glass mirrors, and how much of it.
     mirror: vec3f,
     shine: f32,
+    // Lamps behind it.
+    glow: vec3f,
 }
 
 fn facade(in: FacadeOut) -> Look {
@@ -143,7 +145,7 @@ fn facade(in: FacadeOut) -> Look {
     }
     c *= 1.0 - 0.16 * (1.0 - smoothstep(0.0, 1.1, h));
     c *= 0.7 + 0.3 * smoothstep(0.0, 1.5, in.floors.w - h);
-    var out = Look(c, outward, vec3f(0.0), 0.0);
+    var out = Look(c, outward, vec3f(0.0), 0.0, vec3f(0.0));
     if (!real) { return out; }
 
     var hole = boxed(q, vec2f(-half, 0.0), vec2f(half, size.y), px);
@@ -227,8 +229,11 @@ fn facade(in: FacadeOut) -> Look {
         let r = reflect(ray, tilt);
         // Below the horizon it mirrors the houses across the street.
         let clouds = sky(r, 2.0);
-        out.mirror = mix(vec3f(0.09, 0.095, 0.10), mix(clouds, vec3f(luma(clouds)), 0.35), smoothstep(-0.02, 0.03, r.y));
+        out.mirror = mix(vec3f(0.15, 0.155, 0.15) * frame.skylight.rgb, mix(clouds, vec3f(luma(clouds)), 0.35), smoothstep(-0.02, 0.03, r.y));
         out.shine = clear * hole * (select(0.17, 0.34, glazed) + 0.83 * pow(1.0 - clamp(dot(-ray, tilt), 0.0, 1.0), 4.0));
+        // In the evening some are at home, and shops keep their lights on.
+        let lit_up = frame.sunlight.w * select(step(0.62, hash(cell + 7.3)), 1.0, store);
+        out.glow = inside * vec3f(1.9, 1.32, 0.74) * lit_up * hole * (0.6 + 0.8 * luck);
         inside *= 1.0 - out.shine;
     }
     out.normal = normalize(mix(outward, facing, hole));
@@ -239,5 +244,5 @@ fn facade(in: FacadeOut) -> Look {
 @fragment
 fn fs_facade(in: FacadeOut) -> @location(0) vec4f {
     let look = facade(in);
-    return finished(lit(look.albedo, look.normal, in.rel, 1.0) + look.mirror * look.shine, in.rel);
+    return finished(lit(look.albedo, look.normal, in.rel, 1.0) + look.mirror * look.shine + look.glow, in.rel);
 }

@@ -25,6 +25,16 @@ struct Frame {
     cover: mat4x4f,
     // Its depth in metres, 0 without one, its radius, and the exposure.
     canopy: vec4f,
+    // The host's light (light.rs): of the sun and how many lamps are lit, of
+    // the sky and one over the reach of sight, from below, and what walls
+    // send into the shade.
+    sunlight: vec4f,
+    skylight: vec4f,
+    groundlight: vec4f,
+    bounce: vec4f,
+    haze: vec4f,
+    // Tints the sky's photo.
+    dome: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -41,13 +51,6 @@ struct Frame {
 @group(1) @binding(2) var cover_map: texture_depth_2d;
 
 const PI: f32 = 3.14159265;
-// A white surface facing the sun, the sky and the ground in turn.
-const SUN: vec3f = vec3f(1.18, 1.01, 0.79);
-const SKY_FILL: vec3f = vec3f(0.60, 0.62, 0.66);
-const GROUND_FILL: vec3f = vec3f(0.36, 0.29, 0.21);
-// What walls and ground nearby send into the shade.
-const BOUNCE: vec3f = vec3f(0.42, 0.40, 0.37);
-const HAZE: vec3f = vec3f(0.42, 0.53, 0.64);
 const EARTH: f32 = 6371000.0;
 
 // Value noise in four channels, 0..1. Whole numbers of `p` are its texels.
@@ -110,17 +113,17 @@ fn sky(d: vec3f, blur: f32) -> vec3f {
     let up = asin(clamp(sqrt(d.y * d.y + 0.034), 0.0, 1.0)) / (0.5 * PI);
     let turn = atan2(d.z, d.x) - atan2(frame.sun.z, frame.sun.x);
     let edge = 0.6 * exp2(blur) / 512.0;
-    return textureSampleLevel(sky_map, tiled, vec2f(0.6 + turn / (2.0 * PI), clamp(1.0 - up, edge, 1.0 - edge)), blur).rgb;
+    return textureSampleLevel(sky_map, tiled, vec2f(0.6 + turn / (2.0 * PI), clamp(1.0 - up, edge, 1.0 - edge)), blur).rgb * frame.dome.rgb;
 }
 
 fn haze_colour(d: vec3f) -> vec3f {
     let toward = 0.5 + 0.5 * dot(d, frame.sun.xyz);
-    return HAZE + vec3f(0.13, 0.09, 0.04) * toward * toward * toward;
+    return frame.haze.rgb + vec3f(0.11, 0.09, 0.05) * frame.sunlight.rgb * toward * toward * toward;
 }
 
 // The share of the air's colour over `d` metres.
 fn haze(d: f32) -> f32 {
-    return 1.0 - exp(-pow(d * 0.000115, 1.25));
+    return 1.0 - exp(-pow(d * frame.skylight.w, 1.25));
 }
 
 fn shadow_at(c: u32, rel: vec3f, n: vec3f) -> vec4f {
@@ -162,7 +165,7 @@ fn sunlit(rel: vec3f, n: vec3f) -> f32 {
 }
 
 fn ambient(n: vec3f) -> vec3f {
-    return mix(GROUND_FILL, SKY_FILL, n.y * 0.5 + 0.5);
+    return mix(frame.groundlight.rgb, frame.skylight.rgb, n.y * 0.5 + 0.5);
 }
 
 const SPIRAL = array<vec2f, 8>(
@@ -174,7 +177,7 @@ const SPIRAL = array<vec2f, 8>(
 // send back instead.
 fn skylight(rel: vec3f, n: vec3f, open: f32) -> vec3f {
     let o = openness(rel, n);
-    return (ambient(n) * o.x + BOUNCE * (1.0 - o.x)) * o.y * open;
+    return (ambient(n) * o.x + frame.bounce.rgb * (1.0 - o.x)) * o.y * open;
 }
 
 // The share of the sky seen from here past walls and crowns, 1 for all, and
@@ -202,7 +205,7 @@ fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
     let facing = dot(n, frame.sun.xyz);
     var sun = 0.0;
     if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (SUN * sun + skylight(rel, n, open));
+    return albedo * (frame.sunlight.rgb * sun + skylight(rel, n, open));
 }
 
 // ------------------------------------------------------------------ output

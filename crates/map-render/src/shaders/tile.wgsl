@@ -227,12 +227,12 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     mirror = normalize(mirror);
     // Hills and houses on the far shore stand before the lowest sky.
     let ridge = 0.10 + 0.05 * noise(mirror.xz * 9.0 + 3.0, 0.0);
-    let seen = mix(vec3f(0.085, 0.115, 0.115) + HAZE * 0.12, sky(mirror, 3.5), smoothstep(ridge - 0.09, ridge + 0.16, mirror.y));
+    let seen = mix(vec3f(0.14, 0.185, 0.175) * frame.skylight.rgb + frame.haze.rgb * 0.12, sky(mirror, 3.5), smoothstep(ridge - 0.09, ridge + 0.16, mirror.y));
     let glance = 1.0 - max(dot(-view, n), 0.0);
     let fresnel = min(0.02 + 0.98 * pow(glance, 5.0), 0.72);
     let sun = sunlit(in.rel, vec3f(0.0, 1.0, 0.0));
     let glint = pow(max(dot(mirror, frame.sun.xyz), 0.0), 350.0) * 2.5 * sun;
-    return mix(colour * (0.7 + 0.3 * sun), seen, fresnel) + vec3f(1.0, 0.93, 0.8) * glint;
+    return mix(colour * (frame.skylight.rgb + 0.4 * frame.sunlight.rgb * sun), seen, fresnel) + frame.sunlight.rgb * glint;
 }
 
 // Land coloured from an aerial photo, metres to a pixel. Crowns grow where it
@@ -337,7 +337,7 @@ fn fs_ground(in: TileOut) -> @location(0) vec4f {
     }
     // Even rough ground mirrors a little of the sky at a low angle.
     let glance = 1.0 - max(dot(-normalize(in.rel), n), 0.0);
-    return finished(c + vec3f(0.08, 0.095, 0.115) * pow(glance, 5.0), in.rel);
+    return finished(c + vec3f(0.14, 0.155, 0.175) * frame.skylight.rgb * pow(glance, 5.0), in.rel);
 }
 
 // --------------------------------------------------------------- buildings

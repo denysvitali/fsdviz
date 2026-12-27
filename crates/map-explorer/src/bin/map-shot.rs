@@ -15,7 +15,7 @@ mod native {
     use map_explorer::camera::{Camera, Input};
     use map_explorer::place::Place;
     use map_explorer::scene::Scene;
-    use map_render::{MapRenderer, Quality};
+    use map_render::{Light, MapRenderer, Quality};
     use map_runtime::{Budget, Decoder, Folder, Map, Select, State};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ map-shot --maps DIR --at LAT,LON,HEIGHT[,HEADING,PITCH] [--at ...] --out PICTURE
   --above-ground   HEIGHT is above the ground, not above sea level
   --size WxH       default 960x540
   --low            without shadows, and coarser models
+  --night          under a moon, with lamps lit
   --bench [N]      fly N frames (900) ahead from the first --at, 60 a second
                    and at first with nothing loaded. Reports the processor
                    time of each step, without a GPU, its driver or drawing
@@ -41,11 +42,12 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         size: [u32; 2],
         out: Option<PathBuf>,
         low: bool,
+        night: bool,
         bench: Option<usize>,
     }
 
     fn options() -> Result<Options> {
-        let mut o = Options { maps: PathBuf::new(), at: vec![], above: false, size: [960, 540], out: None, low: false, bench: None };
+        let mut o = Options { maps: PathBuf::new(), at: vec![], above: false, size: [960, 540], out: None, low: false, night: false, bench: None };
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -61,6 +63,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
                 }
                 "--out" => o.out = Some(value()?.into()),
                 "--low" => o.low = true,
+                "--night" => o.night = true,
                 "--bench" => o.bench = Some(args.next_if(|a| !a.starts_with('-')).map_or(Ok(900), |n| n.parse())?),
                 _ => return Err(USAGE.into()),
             }
@@ -162,6 +165,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             let map = Map::new(Box::new(Folder::new(&o.maps)), Select::Channel(map_explorer::CHANNEL.into()), budget, Decoder::threads(2));
             let mut scene = Scene::new(&gpu.device, &gpu.queue, MapRenderer::new(&gpu.device, &gpu.queue, FORMAT, 4, &pictures), map, camera);
             if o.low { scene.renderer.quality = Quality::LOW; }
+            if o.night { scene.renderer.light = Light::NIGHT; }
             scene
         };
         let mut scene = new_scene(camera(&o.at[0]));

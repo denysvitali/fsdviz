@@ -141,7 +141,7 @@ fn solid(in: ModelOut) -> vec3f {
             albedo *= textureSampleGrad(bark_map, tiled, in.uv, dpdx(in.uv), dpdy(in.uv)).r / 0.22;
         }
         case METAL: { gloss = 0.16; }
-        case LENS: { return albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))); }
+        case LENS: { return albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))) * (1.0 + 2.0 * frame.sunlight.w); }
         case SIGN: { albedo = crossing_sign(in.uv * 2.0 - 1.0, aa * 2.0); gloss = 0.05; }
         case WOOD: { albedo *= 0.88 + 0.5 * (noise(vec2f((site.x + site.z) * 3.0, site.y * 40.0), foot * 20.0) - 0.5); }
         default: {}
@@ -178,7 +178,7 @@ fn holed(in: ModelOut) -> vec4f {
         // Light seeps through the leaves above.
         let sun = mix(0.40, 1.0, sunlit(in.spot, frame.sun.xyz));
         // Averaging thins out small leaves in the distance.
-        return vec4f(albedo * in.open * (SUN * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) + 0.12), leaf.a * (1.0 + mip * 0.28));
+        return vec4f(albedo * in.open * (frame.sunlight.rgb * sun * (1.35 * light + vec3f(1.25, 1.2, 0.45) * through) + ambient(n) * 1.2), leaf.a * (1.0 + mip * 0.28));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);

@@ -1,4 +1,5 @@
 use crate::batch::{Copies, Instance, Lists, Scale, Site};
+use crate::light::Light;
 use crate::models::{Library, Part, LODS, MODELS};
 use crate::pack::Packed;
 use crate::pipelines::{Pipelines, DEPTH};
@@ -127,6 +128,7 @@ struct Frame {
     look: [f32; 4],
     cover: Mat4,
     canopy: [f32; 4],
+    light: [[f32; 4]; 6],
 }
 
 #[repr(C)]
@@ -157,8 +159,6 @@ struct Pass {
 
 /// Uniforms start at multiples of this on every device.
 const SLOT: u64 = 256;
-/// The way to the sun: a clear morning.
-const SUN: Vec3 = Vec3::new(0.66, 0.68, 0.31);
 /// Texels along the square of the sky: its softness is wanted.
 const SKYWARD: u32 = 512;
 /// Metres from which roofs have edges, walls their trims and railings bars,
@@ -179,6 +179,10 @@ pub struct MapRenderer {
     format: TextureFormat,
     samples: u32,
     pub quality: Quality,
+    /// Set it before a frame. The picture needs no pass after this one.
+    pub light: Light,
+    /// Where the light came from when shadows were drawn.
+    lit: Vec3,
     pipelines: Pipelines,
     tiles: HashMap<TileId, GpuTile>,
     /// Being uploaded: vertices, indices and the bytes written.
@@ -404,7 +408,7 @@ impl MapRenderer {
             wireframe: false,
             #[cfg(feature = "inspector")]
             lines: (vec![], filled(device, queue, "lines", &[0; 32], BufferUsages::VERTEX)),
-            device: device.clone(), queue: queue.clone(), format, samples, quality, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
+            device: device.clone(), queue: queue.clone(), format, samples, quality, light: Light::DAY, lit: Vec3::ZERO, pipelines, tiles: HashMap::new(), coming: None, passes, slots, slot_group,
             lists: Lists::default(), cascades: [None; CASCADES + 1], stale: true, anchor: None, stats: Stats::default(), settled: false, exposure: (1., None),
         }
     }
@@ -535,7 +539,9 @@ impl MapRenderer {
                 *self.anchor.insert(Pose::new(lat, lon, 0.))
             }
         };
-        let sun = SUN.normalize();
+        let sun = self.light.toward.normalize_or(Vec3::Y);
+        // Shadows that lag by less than this don't show.
+        if self.lit.dot(sun) < 0.99996 { (self.lit, self.stale) = (sun, true); }
         self.approach(view, &tiles);
         self.adapt(view, &tiles, sun);
         if self.shadow.side != self.quality.shadows.min(self.device.limits().max_texture_dimension_2d / CASCADES as u32) {
@@ -558,6 +564,7 @@ impl MapRenderer {
 
         let clip = view.clip();
         let shadowed = self.cascades.iter().all(Option::is_some);
+        let exposure = self.exposure.0 * self.light.exposure;
         let frame = Frame {
             clip,
             unclip: clip.inverse(),
@@ -570,7 +577,8 @@ impl MapRenderer {
                 [t(0), t(1), 1. / (side.max(1) * CASCADES as u32) as f32, self.cascades[1].map_or(1., |c| c.radius * 1.35).max(view.above * 1.6)]
             },
             cover: self.cascades[COVER].map_or(Mat4::ZERO, |c| c.atlas(COVER, Vec3::Y, &view.pose)),
-            canopy: self.cascades[COVER].map_or([0., 0., self.exposure.0, 0.], |c| [c.depth(), c.radius, self.exposure.0, 0.]),
+            canopy: self.cascades[COVER].map_or([0., 0., exposure, 0.], |c| [c.depth(), c.radius, exposure, 0.]),
+            light: self.light.uniform(),
             look: [view.above, if self.format.has_srgb_suffix() { 0. } else { 1. }, 1. / view.focal(), self.debug_mode()],
         };
         self.queue.write_buffer(&self.passes[0].uniform, 0, bytemuck::bytes_of(&frame));
@@ -734,6 +742,7 @@ impl MapRenderer {
     /// Opens up in narrow streets and courtyards, as eyes do.
     fn adapt(&mut self, view: &View, tiles: &[TileId], sun: Vec3) {
         const WAYS: usize = 16;
+        if !self.light.adapt { return self.exposure = (1., None); }
         if self.exposure.1.is_some_and(|p| p.distance(view.pose.origin) < 0.5) && !self.stale { return; }
         let start = sun.z.atan2(sun.x);
         let ways: [Vec2; WAYS] = std::array::from_fn(|i| Vec2::from_angle(start + i as f32 / WAYS as f32 * std::f32::consts::TAU));
