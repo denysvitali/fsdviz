@@ -51,10 +51,22 @@ impl Builder {
             self.out.vertices.push(vertex);
             match self.out.runs.last_mut() {
                 Some(run) if run.rgb == rgb => run.vertices += 1,
-                _ => self.out.runs.push(Run { vertices: 1, rgb }),
+                _ => self.out.runs.push(Run { vertices: 1, rgb, ..Default::default() }),
             }
             self.out.vertices.len() as u32 - 1
         })
+    }
+
+    /// What comes next is another feature, looking like `run`.
+    pub fn begin(&mut self, run: Run) {
+        self.seen.clear();
+        self.out.runs.push(run);
+    }
+
+    /// Starts another wall with these bits of `Run::walls`.
+    pub fn wall(&mut self, bits: u32) {
+        self.seen.clear();
+        if let Some(run) = self.out.runs.last_mut() { run.walls.push(bits); }
     }
 
     pub fn edge(&mut self) {

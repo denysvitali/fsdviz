@@ -2,9 +2,21 @@
 // `?explore` is for everyone, `?inspect` the same with the map's innards.
 import type { Explorer } from "../../crates/map-explorer/pkg/map_explorer";
 import { storeUrl } from "./store";
+import leaves from "../../assets/landscape/leaves.webp?url";
+import bark from "../../assets/landscape/bark.webp?url";
+import rooms from "../../assets/landscape/facades.webp?url";
+import turf from "../../assets/landscape/turf.webp?url";
+import sky from "../../assets/landscape/hills.webp?url";
 import "./explore.css";
 
 type Bindings = typeof import("../../crates/map-explorer/pkg/map_explorer");
+/** In the order of PICTURES in crates/map-render. */
+const pictures = Promise.all([leaves, bark, "./riva/asphalt.webp", rooms, turf, sky].map(async (url) => {
+  const r = await fetch(url);
+  if (!r.ok) throw Error(`${url}: ${r.status}`);
+  return new Uint8Array(await r.arrayBuffer());
+}));
+pictures.catch(() => {});
 const params = new URLSearchParams(location.search);
 const inspecting = params.has("inspect");
 const root = document.getElementById("root")!;
@@ -272,7 +284,7 @@ async function open(link: string) {
   canvas.setAttribute("aria-label", "Map. Drag to look around, W A S D to move.");
   stage.replaceChildren(canvas);
   size();
-  explorer = await bindings.Explorer.open(canvas, storeUrl(params.get("maps"), location.href), link, chosen === "low", new Worker(new URL("./decoder.ts", import.meta.url), { type: "module" }));
+  explorer = await bindings.Explorer.open(canvas, storeUrl(params.get("maps"), location.href), link, chosen === "low", new Worker(new URL("./decoder.ts", import.meta.url), { type: "module" }), await pictures);
   if (chosen === "high") explorer.setQuality(true);
   if (explorer.status().software && !chosen) sharp = Math.min(sharp, 0.75);
   informed = false;

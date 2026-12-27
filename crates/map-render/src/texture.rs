@@ -1,7 +1,24 @@
-//! The two pictures the shaders look things up in. Made here, not loaded.
-use wgpu::{Device, Queue, TextureView};
+//! What the shaders look things up in: noise made here, and photographs the
+//! host decodes.
+use wgpu::{Device, Queue, TextureFormat, TextureView};
 
-pub const SIZE: usize = 256;
+/// Four bytes a pixel, sRGB and coverage, from the top left.
+pub struct Picture {
+    pub size: [u32; 2],
+    pub rgba: Vec<u8>,
+}
+
+/// Where the pictures are in the repository, in the order [`Pictures`] takes.
+/// Together about 1.2 MB.
+pub const PICTURES: [&str; 6] = [
+    "assets/landscape/leaves.webp", "assets/landscape/bark.webp", "public/riva/asphalt.webp",
+    "assets/landscape/facades.webp", "assets/landscape/turf.webp", "assets/landscape/hills.webp",
+];
+pub type Pictures = [Picture; PICTURES.len()];
+
+const NOISE: usize = 256;
+/// The sky's half of the panorama, as large as WebGL2 always takes.
+const SKY: [usize; 2] = [2048, 512];
 
 /// Repeatable numbers from 0 to 1 (SplitMix64).
 pub struct Random(pub u64);
@@ -20,96 +37,130 @@ impl Random {
     }
 }
 
-/// Four independent channels of white noise. Interpolated it is value noise,
-/// and its mips fade to the average by themselves.
-fn noise() -> Vec<[f32; 4]> {
-    let mut random = Random(7);
-    (0..SIZE * SIZE).map(|_| [0; 4].map(|_: i32| random.next())).collect()
+/// Texels in linear light.
+struct Level {
+    size: [usize; 2],
+    texels: Vec<[f32; 4]>,
 }
 
-/// A spray of leaves on transparent ground: brightness, warmth, depth and
-/// coverage.
-fn leaves() -> Vec<[f32; 4]> {
-    let mut random = Random(23);
-    let mut out = vec![[0.45, 0.5, 0., 0.]; SIZE * SIZE];
-    let middle = SIZE as f32 / 2.;
-    const COUNT: usize = 620;
-    for i in 0..COUNT {
-        // From the back of the spray to its front.
-        let depth = i as f32 / COUNT as f32;
-        let (angle, r) = (random.range(0., std::f32::consts::TAU), random.next().sqrt() * (0.94 - 0.16 * depth));
-        let ragged = 0.86 + 0.05 * (angle * 3.).sin() + 0.09 * (angle * 8. + 1.).sin();
-        let centre = [middle + angle.cos() * r * ragged * (middle - 17.), middle + angle.sin() * r * ragged * (middle - 17.)];
-        let turn = angle + random.range(-1.1, 1.1);
-        let (s, c) = turn.sin_cos();
-        let (long, wide) = (random.range(9.5, 15.5), random.range(4.4, 7.2));
-        let tone = 0.30 + 0.48 * depth + random.range(-0.13, 0.17);
-        let warm = random.next();
-        for y in (centre[1] - long) as usize..=(centre[1] + long) as usize {
-            for x in (centre[0] - long) as usize..=(centre[0] + long) as usize {
-                let d = [x as f32 + 0.5 - centre[0], y as f32 + 0.5 - centre[1]];
-                let (u, v) = ((d[0] * c + d[1] * s) / long, (d[1] * c - d[0] * s) / wide);
-                // Two arcs meeting in a point at either end.
-                let edge = 1. - u * u - v.abs();
-                if edge <= 0. || x >= SIZE || y >= SIZE { continue; }
-                let rib = 1. - 0.24 * (1. - (v.abs() * 6.).min(1.));
-                let half = if v > 0. { 1.1 } else { 0.92 };
-                out[y * SIZE + x] = [(tone * rib * half).min(1.), warm, depth, 1.];
-            }
+impl Level {
+    /// Four independent channels of white noise. Interpolated it is value
+    /// noise, and its mips fade to the average by themselves.
+    fn noise() -> Self {
+        let mut random = Random(7);
+        Self { size: [NOISE; 2], texels: (0..NOISE * NOISE).map(|_| [0; 4].map(|_: i32| random.next())).collect() }
+    }
+
+    fn photo(p: &Picture) -> Self {
+        let linear: Vec<f32> = (0..=255u8).map(|v| {
+            let v = f32::from(v) / 255.;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        }).collect();
+        let light = |v: u8| linear[v as usize];
+        Self {
+            size: p.size.map(|s| s as usize),
+            texels: p.rgba.chunks_exact(4).map(|c| [light(c[0]), light(c[1]), light(c[2]), f32::from(c[3]) / 255.]).collect(),
         }
     }
-    out
-}
 
-/// Averages by halves. With `cover` the last channel is coverage: it weighs
-/// the others, and is raised so that distant sprays don't thin out.
-fn levels(mut level: Vec<[f32; 4]>, cover: bool) -> Vec<Vec<u8>> {
-    let mut size = SIZE;
-    let mut out = vec![];
-    loop {
-        out.push(level.iter().flatten().map(|v| (v.clamp(0., 1.) * 255.).round() as u8).collect());
-        if size == 1 { return out; }
-        size /= 2;
-        let wide = size * 2;
-        level = (0..size * size).map(|i| {
-            let (x, y) = (i % size * 2, i / size * 2);
-            let four = [level[y * wide + x], level[y * wide + x + 1], level[(y + 1) * wide + x], level[(y + 1) * wide + x + 1]];
-            let mean = |f: &dyn Fn(&[f32; 4]) -> f32| four.iter().map(f).sum::<f32>() / 4.;
-            if !cover { return [0, 1, 2, 3].map(|c| mean(&|p| p[c])); }
-            let weight = mean(&|p| p[3] + 1e-4);
-            let [a, b, c] = [0, 1, 2].map(|c| mean(&|p| p[c] * (p[3] + 1e-4)) / weight);
-            [a, b, c, (mean(&|p| p[3]) * 1.06).min(1.)]
+    /// The average over the texels each new one covers.
+    fn resized(&self, size: [usize; 2], rows: usize) -> Self {
+        let share = |i: usize, n: usize, of: usize| (i * of / n)..((i + 1) * of).div_ceil(n);
+        Self {
+            size,
+            texels: (0..size[0] * size[1]).map(|i| {
+                let (xs, ys) = (share(i % size[0], size[0], self.size[0]), share(i / size[0], size[1], rows));
+                let count = (xs.len() * ys.len()) as f32;
+                let mut sum = [0.; 4];
+                for y in ys { for c in &self.texels[y * self.size[0]..][xs.clone()] { for k in 0..4 { sum[k] += c[k] / count; } } }
+                sum
+            }).collect(),
+        }
+    }
+
+    /// Averages by halves, weighted by coverage: what is see-through has no
+    /// colour.
+    fn half(&self) -> Self {
+        let [wide, high] = self.size;
+        let size = self.size.map(|s| (s / 2).max(1));
+        let at = |x: usize, y: usize| self.texels[y.min(high - 1) * wide + x.min(wide - 1)];
+        Self {
+            size,
+            texels: (0..size[0] * size[1]).map(|i| {
+                let (x, y) = (i % size[0] * 2, i / size[0] * 2);
+                let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+                let cover: f32 = four.iter().map(|c| c[3] + 1e-4).sum();
+                let mean = |k: usize| four.iter().map(|c| c[k] * (c[3] + 1e-4)).sum::<f32>() / cover;
+                [mean(0), mean(1), mean(2), four.iter().map(|c| c[3]).sum::<f32>() / 4.]
+            }).collect(),
+        }
+    }
+
+    /// Gives what is see-through the colour of what is near, as filters mix it
+    /// into the edges.
+    fn bleed(&mut self) {
+        let small = (0..3).fold(self.half(), |l, _| l.half());
+        let [wide, _] = self.size;
+        for (i, c) in self.texels.iter_mut().enumerate() {
+            let near = small.texels[(i / wide / 16).min(small.size[1] - 1) * small.size[0] + (i % wide / 16).min(small.size[0] - 1)];
+            for k in 0..3 { c[k] = near[k] + (c[k] - near[k]) * c[3]; }
+        }
+    }
+
+    fn bytes(&self, srgb: bool) -> Vec<u8> {
+        // Finer than a byte's steps near black, where the curve is steep.
+        const FINE: usize = 4096;
+        let curve: Vec<u8> = (0..=FINE).map(|i| {
+            let v = i as f32 / FINE as f32;
+            let v = if !srgb { v } else if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+            (v * 255.).round() as u8
         }).collect();
+        let byte = |v: f32| curve[(v.clamp(0., 1.) * FINE as f32 + 0.5) as usize];
+        self.texels.iter().flat_map(|c| [byte(c[0]), byte(c[1]), byte(c[2]), (c[3].clamp(0., 1.) * 255.).round() as u8]).collect()
     }
 }
 
-fn upload(device: &Device, queue: &Queue, label: &str, levels: &[Vec<u8>]) -> TextureView {
-    let extent = |size: u32| wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: extent(SIZE as u32),
-        mip_level_count: levels.len() as u32,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    for (i, texels) in levels.iter().enumerate() {
-        let size = SIZE as u32 >> i;
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: i as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            texels,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 4), rows_per_image: None },
-            extent(size),
-        );
-    }
-    texture.create_view(&Default::default())
+pub struct Textures {
+    /// The noise, then in the order of [`PICTURES`].
+    pub views: Vec<TextureView>,
+    pub bytes: u64,
 }
 
-pub fn noise_and_leaves(device: &Device, queue: &Queue) -> [TextureView; 2] {
-    [upload(device, queue, "noise", &levels(noise(), false)), upload(device, queue, "leaves", &levels(leaves(), true))]
+impl Textures {
+    pub fn new(device: &Device, queue: &Queue, pictures: &Pictures) -> Self {
+        let mut out = Self { views: vec![], bytes: 0 };
+        out.add(device, queue, "noise", Level::noise(), false, 9);
+        for (i, (p, label)) in pictures.iter().zip(PICTURES).enumerate() {
+            let mut level = Level::photo(p);
+            if i == 5 { level = level.resized(SKY, level.size[1] / 2); }
+            if i == 0 { level.bleed(); }
+            // Cells of an atlas must not run into each other.
+            out.add(device, queue, label, level, true, if i == 0 { 6 } else { 12 });
+        }
+        out
+    }
+
+    fn add(&mut self, device: &Device, queue: &Queue, label: &str, mut level: Level, srgb: bool, most: u32) {
+        let extent = |s: [usize; 2]| wgpu::Extent3d { width: s[0] as u32, height: s[1] as u32, depth_or_array_layers: 1 };
+        let count = (level.size[0].max(level.size[1]).ilog2() + 1).min(most);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label), size: extent(level.size), mip_level_count: count, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[], texture_binding_view_dimension: None,
+        });
+        for mip_level in 0..count {
+            if mip_level > 0 { level = level.half(); }
+            let bytes = level.bytes(srgb);
+            self.bytes += bytes.len() as u64;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(level.size[0] as u32 * 4), rows_per_image: None },
+                extent(level.size),
+            );
+        }
+        self.views.push(texture.create_view(&Default::default()));
+    }
 }
 
 #[cfg(test)]
@@ -117,11 +168,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sprays_keep_their_cover_and_their_rim_clear() {
-        let all = levels(leaves(), true);
-        assert_eq!(all.len(), 9);
-        let cover = |l: &Vec<u8>| l.chunks(4).map(|p| f32::from(p[3])).sum::<f32>() / l.len() as f32 * 4. / 255.;
-        assert!((0.3..0.8).contains(&cover(&all[0])) && cover(&all[5]) >= cover(&all[0]), "{} {}", cover(&all[0]), cover(&all[5]));
-        assert!((0..SIZE).all(|x| all[0][x * 4 + 3] == 0 && all[0][x * SIZE * 4 + 3] == 0));
+    fn mips_average_light_and_ignore_what_is_see_through() {
+        let p = Picture { size: [2, 2], rgba: [[255, 255, 255, 255], [0, 0, 0, 255], [9, 200, 9, 0], [9, 200, 9, 0]].concat() };
+        let half = Level::photo(&p).half();
+        assert_eq!(half.bytes(true), [188, 188, 188, 128]);
+        assert_eq!(Level::photo(&p).bytes(true), p.rgba);
+        let wide = Level { size: [6, 4], texels: (0..24).map(|i| [(i / 6) as f32, (i % 6) as f32, 0., 1.]).collect() };
+        // The upper two rows, by threes.
+        assert_eq!(wide.resized([2, 1], 2).texels[1][..2], [0.5, 4.]);
     }
 }

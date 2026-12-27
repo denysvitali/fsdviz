@@ -1,11 +1,15 @@
 //! A tile's meshes as the vertex shader reads them. Pure, so it can run
 //! before the frame that uploads.
-use crate::batch::Copies;
+use crate::batch::{Copies, Site};
+use crate::facade::{facades, Facade};
+use crate::trim::Fronts;
 use crate::wire::{put, take};
 use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};
 use map_format::{geo::TileId, RENDER_EXTENT};
+use std::collections::HashMap;
+use std::f32::consts::PI;
 use std::ops::Range;
 
 /// 20 bytes, unpacked by `place` and `vs_tile` in tile.wgsl:
@@ -13,9 +17,9 @@ use std::ops::Range;
 /// | word | low bits first |
 /// |---|---|
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
-/// | 2 | normal: 10 + 10 bits octahedral, material: 5, seed of the building: 7 |
-/// | 3 | rgb: 24, storeys: 6, blind wall: 1 |
-/// | 4 | facades: 16 bits of 1/256 bay along, 16 of 1/1024 storey up |
+/// | 2 | normal: 10 + 10 bits octahedral, material: 5 |
+/// | 3 | rgb. Facades: their number in the tile |
+/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: the street's way in 1/65536 of half a turn |
 pub type Vertex = [u32; 5];
 
 /// Tile units west and north of the tile that still fit, and metres below its
@@ -23,10 +27,10 @@ pub type Vertex = [u32; 5];
 const WEST: i32 = 7 << 16 | 1 << 15;
 const DEEP: i32 = 1 << 22;
 
-/// Drawn before the ground, which they mostly hide.
+/// Drawn before the ground, which they mostly hide. Facades come first.
 fn built(material: Material) -> bool {
     use Material::*;
-    matches!(material, Facade | Wall | RoofTile | RoofFlat | Concrete | Rail | TunnelLining | Metal)
+    matches!(material, Wall | RoofTile | RoofFlat | Concrete | Rail | TunnelLining | Metal)
 }
 
 /// A tile ready for [`crate::MapRenderer::upload`].
@@ -34,34 +38,41 @@ pub struct Packed {
     pub(crate) id: TileId,
     pub(crate) base: f64,
     /// Holds, as the GPU wants them, [`Vertex`] by [`Vertex`] and the indices:
-    /// buildings first, then from the `ground`th on what lies on the ground.
+    /// facades first, from the `built`th on other solids, from the `ground`th
+    /// on what lies on the ground.
     pub(crate) blob: Vec<u8>,
     pub(crate) vertices: Range<usize>,
     pub(crate) indices: Range<usize>,
+    pub(crate) built: u32,
     pub(crate) ground: u32,
     /// Lowest and highest corner in tile units and millimetres.
     pub(crate) bounds: [[i32; 3]; 2],
     pub(crate) copies: Option<Copies>,
+    pub(crate) fronts: Option<Fronts>,
 }
 
 impl Packed {
     pub fn new(id: TileId, base_cm: i32, meshes: &[(Material, Triangles)], instances: &[(Model, Vec<Copy>)]) -> Self {
         let metres = (id.metres() / RENDER_EXTENT) as f32;
-        let mut out = Vertices { all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]] };
+        let lanes = Lanes::new(meshes.iter().filter(|m| m.0 == Material::Kerb).map(|m| &m.1), metres);
+        let mut out = Vertices { lanes, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
         let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|m| m.1.indices.len()).sum());
-        let mut ground = 0;
-        for pass in [true, false] {
-            for (material, mesh) in meshes.iter().filter(|m| built(m.0) == pass) {
+        let (mut solids, mut ground) = (0, 0);
+        for pass in 0..3 {
+            let turn = |m| if m == Material::Facade { 0 } else if built(m) { 1 } else { 2 };
+            for (material, mesh) in meshes.iter().filter(|m| turn(m.0) == pass) {
                 let first = out.all.len() as u32;
                 out.mesh(*material, mesh, metres);
                 indices.extend(mesh.indices.iter().map(|i| first + i));
             }
-            if pass { ground = indices.len() as u32; }
+            if pass == 0 { solids = indices.len() as u32; }
+            if pass < 2 { ground = indices.len() as u32; }
         }
         let base = f64::from(base_cm) * 0.01;
+        let site = Site::new(id, base);
         let blob = [bytemuck::cast_slice(&out.all), bytemuck::cast_slice(&indices)].concat();
         let middle = out.all.len() * size_of::<Vertex>();
-        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, ground, bounds: out.bounds, copies: Copies::new(id, base, instances) }
+        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
     }
 
     pub fn id(&self) -> TileId {
@@ -70,15 +81,16 @@ impl Packed {
 
     /// What it takes on the GPU, and of memory but for a little.
     pub fn bytes(&self) -> u64 {
-        (self.vertices.len() + self.indices.len()) as u64 + self.copies.as_ref().map_or(0, Copies::bytes)
+        (self.vertices.len() + self.indices.len()) as u64 + self.copies.as_ref().map_or(0, Copies::bytes) + self.fronts.as_ref().map_or(0, Fronts::bytes)
     }
 
     /// For [`Self::read`], in another memory of the same program.
     pub fn write(&self, out: &mut Vec<u8>) {
-        put(out, &[u32::from(self.id.z), self.id.x, self.id.y, self.ground, self.copies.is_some().into(), self.vertices.len() as u32, self.indices.len() as u32]);
+        put(out, &[u32::from(self.id.z), self.id.x, self.id.y, self.built, self.ground, u32::from(self.copies.is_some()) | u32::from(self.fronts.is_some()) << 1, self.vertices.len() as u32, self.indices.len() as u32]);
         put(out, &[self.base]);
         put(out, &self.bounds);
         if let Some(copies) = &self.copies { copies.write(out); }
+        if let Some(fronts) = &self.fronts { fronts.write(out); }
         out.extend_from_slice(&self.blob[self.vertices.clone()]);
         out.extend_from_slice(&self.blob[self.indices.clone()]);
     }
@@ -86,26 +98,30 @@ impl Packed {
     /// Keeps the bytes, in which it starts at `at` and ends at the end.
     pub fn read(blob: Vec<u8>, at: usize) -> Option<Self> {
         let mut rest = blob.get(at..)?;
-        let [z, x, y, ground, copies, vertices, indices] = take(&mut rest)?.try_into().ok()?;
+        let [z, x, y, built, ground, more, vertices, indices] = take(&mut rest)?.try_into().ok()?;
         let [base] = take(&mut rest)?.try_into().ok()?;
         let bounds = take(&mut rest)?.try_into().ok()?;
-        let copies = if copies == 1 { Some(Copies::read(&mut rest)?) } else { None };
+        let copies = if more & 1 != 0 { Some(Copies::read(&mut rest)?) } else { None };
+        let fronts = if more & 2 != 0 { Some(Fronts::read(&mut rest)?) } else { None };
         let start = blob.len() - rest.len();
         let middle = start + vertices as usize;
         (rest.len() == vertices as usize + indices as usize).then_some(())?;
-        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, ground, bounds, copies })
+        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, built, ground, bounds, copies, fronts })
     }
 }
 
 struct Vertices {
+    lanes: Lanes,
     all: Vec<Vertex>,
     bounds: [[i32; 3]; 2],
+    facades: Vec<Facade>,
 }
 
 impl Vertices {
     fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) {
-        let normals = normals(mesh, metres, !built(material) && material != Material::Kerb);
-        let walls = if material == Material::Facade { walls(mesh) } else { vec![] };
+        let normals = normals(mesh, metres, !built(material) && !matches!(material, Material::Facade | Material::Kerb));
+        let first = self.facades.len() as u32;
+        let (mut fronts, of) = if material == Material::Facade { facades(mesh) } else { Default::default() };
         let mut runs = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize));
         for (i, v) in mesh.vertices.iter().enumerate() {
             for (k, at) in v.at.iter().enumerate() {
@@ -114,15 +130,75 @@ impl Vertices {
             }
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
             let h = v.at[2].saturating_add(DEEP).clamp(0, (1 << 24) - 1) as u32;
-            let wall = walls.get(i).copied().unwrap_or_default();
+            let rgb = runs.next().unwrap_or_default();
+            let lane = if matches!(material, Material::Paving | Material::Kerb) { self.lanes.at([v.at[0], v.at[1]]) } else { 0 };
+            let (look, along) = of.get(i).map_or((rgb, lane), |&f| {
+                let front = &fronts[f as usize];
+                let cm = |v: i32| v.clamp(0, 0xffff) as u32;
+                (first + f, cm(v.uv[0] - front.path[0].0) | cm(v.uv[1] - front.base + 1000) << 16)
+            });
             self.all.push([
                 x | h << 20,
                 y | (h >> 12) << 20,
-                octahedral(normals[i]) | (material as u32) << 20 | wall.seed << 25,
-                runs.next().unwrap_or_default() | wall.storeys << 24 | u32::from(wall.blind) << 30,
-                u32::from(wall.uv[0]) | u32::from(wall.uv[1]) << 16,
+                octahedral(normals[i]) | (material as u32) << 20,
+                look,
+                along,
             ]);
         }
+        self.facades.append(&mut fronts);
+    }
+}
+
+/// Which way the kerbs run, so that slabs follow the street.
+struct Lanes {
+    /// Of a few directions, in 1/65536 of half a turn from east to south, that
+    /// of the kerbs through each cell.
+    cells: HashMap<[i32; 2], Vec<([f32; 2], u32)>>,
+    metres: f32,
+}
+
+impl Lanes {
+    /// Metres of a cell, and between the points kept of a kerb.
+    const CELL: f32 = 8.;
+    const STEP: f32 = 2.;
+
+    fn new<'a>(kerbs: impl Iterator<Item = &'a Triangles>, metres: f32) -> Self {
+        // The upright faces, by their longest edge: where from, how, how far.
+        let mut edges: Vec<([f32; 2], f32, f32)> = kerbs.flat_map(|mesh| mesh.indices.chunks_exact(3).filter_map(move |t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].at);
+            let d = |p: [i32; 3], q: [i32; 3]| [(q[0] - p[0]) as f32 * metres, (q[1] - p[1]) as f32 * metres];
+            let (u, v) = (d(a, b), d(a, c));
+            let (from, d) = [(a, u), (a, v), (b, d(b, c))].into_iter().max_by(|a, b| a.1[0].hypot(a.1[1]).total_cmp(&b.1[0].hypot(b.1[1])))?;
+            let long = d[0].hypot(d[1]);
+            ((u[0] * v[1] - u[1] * v[0]).abs() < 0.02 * long && long > 0.3).then(|| ([from[0] as f32 * metres, from[1] as f32 * metres], d[1].atan2(d[0]), long))
+        })).collect();
+        // One bend of a curve would shift the slabs beyond it. The longest
+        // kerbs name the few directions that all others take.
+        edges.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)));
+        let mut ways: Vec<f32> = vec![];
+        let mut cells: HashMap<[i32; 2], Vec<([f32; 2], u32)>> = HashMap::new();
+        for (from, angle, long) in edges {
+            let off = |w: &f32| (angle - w).sin().abs();
+            let way = match ways.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))) {
+                Some(w) if off(&w) < 0.12 => w,
+                _ => { ways.push(angle); angle }
+            };
+            let name = ((way / PI).rem_euclid(1.) * 65536.) as u32 & 0xffff;
+            let (sin, cos) = angle.sin_cos();
+            for k in 0..=(long / Self::STEP) as i32 {
+                let p = [from[0] + cos * k as f32 * Self::STEP, from[1] + sin * k as f32 * Self::STEP];
+                cells.entry(p.map(|v| (v / Self::CELL).floor() as i32)).or_default().push((p, name));
+            }
+        }
+        Self { cells, metres }
+    }
+
+    fn at(&self, at: [i32; 2]) -> u32 {
+        let p = at.map(|v| v as f32 * self.metres);
+        let [x, y] = p.map(|v| (v / Self::CELL).floor() as i32);
+        // The nearest within two cells.
+        (-2..=2).flat_map(|i| (-2..=2).map(move |j| [x + i, y + j])).filter_map(|c| self.cells.get(&c)).flatten()
+            .map(|(q, name)| ((q[0] - p[0]).hypot(q[1] - p[1]), *name)).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |n| n.1)
     }
 }
 
@@ -147,67 +223,6 @@ fn octahedral(n: Vec3) -> u32 {
     let (x, z) = if n.y < 0. { ((1. - n.z.abs()) * sign(n.x), (1. - n.x.abs()) * sign(n.z)) } else { (n.x, n.z) };
     let bits = |v: f32| ((v * 0.5 + 0.5) * 1023.).round() as u32;
     bits(x) | bits(z) << 10
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Wall {
-    uv: [u16; 2],
-    seed: u32,
-    storeys: u32,
-    blind: bool,
-}
-
-const BAY: f32 = 2.9;
-const STOREY: f32 = 3.05;
-
-/// Fits whole bays and storeys into each wall, so that no window is cut by a
-/// corner or the eaves. A wall is what shares vertices, a building a run.
-fn walls(mesh: &Triangles) -> Vec<Wall> {
-    let mut root: Vec<u32> = (0..mesh.vertices.len() as u32).collect();
-    fn find(root: &mut [u32], mut i: u32) -> u32 {
-        while root[i as usize] != i {
-            root[i as usize] = root[root[i as usize] as usize];
-            i = root[i as usize];
-        }
-        i
-    }
-    for t in mesh.indices.chunks_exact(3) {
-        for i in [t[1], t[2]] {
-            let (a, b) = (find(&mut root, t[0]), find(&mut root, i));
-            root[a.max(b) as usize] = a.min(b);
-        }
-    }
-    // The reach of u and v per wall, at the index of its root.
-    let mut reach = vec![[i32::MAX, i32::MIN, i32::MAX, i32::MIN]; root.len()];
-    for (i, v) in mesh.vertices.iter().enumerate() {
-        let r = &mut reach[find(&mut root, i as u32) as usize];
-        *r = [r[0].min(v.uv[0]), r[1].max(v.uv[0]), r[2].min(v.uv[1]), r[3].max(v.uv[1])];
-    }
-    let mut out = Vec::with_capacity(root.len());
-    let mut first = 0;
-    for run in &mesh.runs {
-        let range = first..first + run.vertices as usize;
-        first = range.end;
-        if range.is_empty() { continue; }
-        // The lowest wall that starts at the foot ends at the eaves. Higher
-        // ones are gables.
-        let tops = range.clone().filter(|&i| root[i] == i as u32).map(|i| reach[i]).filter(|r| r[2] < 100 && r[1] - r[0] > 150);
-        let eaves = tops.map(|r| r[3]).min().unwrap_or_else(|| range.clone().map(|i| mesh.vertices[i].uv[1]).max().unwrap()).max(1) as f32 * 0.01;
-        let storeys = (eaves / STOREY).round().clamp(1., 63.);
-        let at = mesh.vertices[range.start].at;
-        let seed = (at[0] as u32).wrapping_mul(0x9e37_79b1) ^ (at[1] as u32).wrapping_mul(0x85eb_ca77) ^ run.rgb.wrapping_mul(0xc2b2_ae3d);
-        let seed = (seed ^ seed >> 15) & 127;
-        for i in range {
-            let [left, right, ..] = reach[find(&mut root, i as u32) as usize];
-            let (along, long) = ((mesh.vertices[i].uv[0] - left) as f32 * 0.01, (right - left) as f32 * 0.01);
-            let bays = (long / BAY).round().max(1.);
-            out.push(Wall {
-                uv: [(along / long.max(0.01) * bays * 256.) as u16, (mesh.vertices[i].uv[1] as f32 * 0.01 / eaves * storeys * 1024.).max(0.) as u16],
-                seed, storeys: storeys as u32, blind: long < 1.7 || eaves < 2.1,
-            });
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -254,11 +269,23 @@ mod tests {
         assert_eq!(at, [-300, 70_000, -1500]);
         assert!(n.distance(Vec3::Z) < 0.01, "{n}");
         assert_eq!(vertices[0][2] >> 20 & 31, Material::Facade as u32);
-        // Three bays of 3.3 m and three storeys of 3 m.
-        assert_eq!((vertices[2][4], vertices[2][3] >> 24), (3 * 256 + 3 * 1024 * 65536, 3));
+        assert_eq!((p.built, vertices[2][3], vertices[2][4]), (6, 0, 990 | 1900 << 16));
         let (at, n) = unpack(vertices[4 + 2]);
         assert_eq!(at, [9000, 0, 4000]);
         assert!(n.y > 0.9 && n.x < -0.04 && n.z.abs() < 0.01, "{n}");
+    }
+
+    #[test]
+    fn slabs_follow_the_nearest_kerb() {
+        // Along x, then at 45 degrees with a bend of a degree.
+        let mut mesh = Triangles::default();
+        for (a, b) in [([0, 0], [4000, 0]), ([20_000, 20_000], [24_000, 24_000]), ([24_000, 24_000], [26_000, 26_060])] {
+            let first = mesh.vertices.len() as u32;
+            mesh.vertices.extend([(a, 0), (b, 0), (b, 120)].map(|(p, h)| vertex(p[0], p[1], h, [0; 2])));
+            mesh.indices.extend([first, first + 1, first + 2]);
+        }
+        let lanes = Lanes::new([&mesh].into_iter(), 0.0065);
+        assert_eq!([[2000, 700], [21_000, 20_500], [25_900, 26_300], [60_000, 0]].map(|p| lanes.at(p)), [0, 16384, 16384, 0]);
     }
 
     #[test]
@@ -277,18 +304,5 @@ mod tests {
         assert!(ridge(true)[0].distance(Vec3::Y) < 1e-3);
         let split = ridge(false);
         assert!(split[0].x > 0.5 && split[4].x < -0.5);
-    }
-
-    #[test]
-    fn gables_do_not_raise_the_eaves() {
-        let quad = |top: i32| [[0, 0], [600, 0], [600, top], [0, top]].map(|uv| vertex(uv[0], 0, uv[1] * 10, uv));
-        let mesh = Triangles {
-            vertices: [quad(610), quad(990)].concat(),
-            indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
-            runs: vec![Run { vertices: 8, rgb: 1, ..Default::default() }],
-        };
-        let w = walls(&mesh);
-        assert!(w.iter().all(|w| w.storeys == 2 && !w.blind));
-        assert_eq!((w[2].uv, w[6].uv[1] / 1024), ([512, 2048], 3));
     }
 }

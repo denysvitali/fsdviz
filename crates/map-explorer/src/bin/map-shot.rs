@@ -157,9 +157,10 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             c
         };
         let budget = Budget { cpu: 256 << 20, ..Default::default() };
+        let pictures = map_explorer::pictures::local()?;
         let new_scene = |camera| {
             let map = Map::new(Box::new(Folder::new(&o.maps)), Select::Channel(map_explorer::CHANNEL.into()), budget, Decoder::threads(2));
-            let mut scene = Scene::new(&gpu.device, &gpu.queue, MapRenderer::new(&gpu.device, &gpu.queue, FORMAT, 4), map, camera);
+            let mut scene = Scene::new(&gpu.device, &gpu.queue, MapRenderer::new(&gpu.device, &gpu.queue, FORMAT, 4, &pictures), map, camera);
             if o.low { scene.renderer.quality = Quality::LOW; }
             scene
         };

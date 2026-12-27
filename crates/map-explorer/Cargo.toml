@@ -19,6 +19,7 @@ map-format.workspace = true
 map-render.workspace = true
 map-runtime.workspace = true
 glam.workspace = true
+image-webp = "0.2"
 
 # map-shot
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -43,6 +43,7 @@ pub struct World<'a> {
     layers: BTreeMap<TileId, Layers>,
     cuttings: Vec<Shape>,
     trams: Vec<Tram>,
+    around: solid::Around<'a>,
     /// Those at ground level, for props.
     walks: Shape,
 }
@@ -85,7 +86,7 @@ impl<'a> World<'a> {
                 (t, layers.iter().map(|(m, raise, s)| (*m, *raise, area.and(s))).collect())
             }).collect();
         }
-        Self { inputs, roads, ground, markings, environment, layers, cuttings, trams: trams(inputs), walks }
+        Self { inputs, roads, ground, markings, environment, layers, cuttings, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]), walks }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -128,7 +129,7 @@ impl<'a> World<'a> {
             }
         }
         for b in &self.environment.buildings {
-            if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, b); }
+            if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
         }
         for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b); }
         self.skirt(&mut meshes, &local, &surface, 1.5);
@@ -149,7 +150,7 @@ impl<'a> World<'a> {
             cells(&deck.outline.and(&local.shape()), local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, deck.height(p))));
         }
         for b in &self.environment.buildings {
-            if b.polygon.area() > 25. && local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, b); }
+            if b.polygon.area() > 25. && local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
         }
         self.skirt(&mut meshes, &local, &surface, 8.);
         // Fewer but wider trees keep the look of a wood.
@@ -282,6 +283,7 @@ impl<'a> World<'a> {
                     id: b.id.0, polygon: Some(polygon), height_cm: (b.height * 100.).round() as u32, min_height_cm: (b.min_height * 100.).round() as u32,
                     levels: b.levels, roof: b.roof as i32, roof_height_cm: (b.roof_height * 100.).round() as u32, wall_rgb: b.wall_rgb,
                     roof_rgb: b.roof_rgb, r#use: b.usage.clone(), height_evidence: b.height_evidence as i32,
+                    ..Default::default()
                 });
             }
         }

@@ -26,17 +26,20 @@ pub struct Vertex {
 
 // Parts, as in model.wgsl.
 const SOLID: u8 = 0;
+/// The coordinates count [`AROUND`] and [`METRE`].
 const BARK: u8 = 1;
-/// Leaves without gaps, for the inside of a crown and from afar.
-const FOLIAGE: u8 = 2;
 const METAL: u8 = 3;
 const LENS: u8 = 4;
 const SIGN: u8 = 5;
 const WOOD: u8 = 6;
 // From here on with holes, drawn by the second pipeline.
+/// The first of eight cells of the leaves' picture.
 const LEAVES: u8 = 8;
-const FROND: u8 = 9;
-const GLASS: u8 = 10;
+const GLASS: u8 = 16;
+
+/// Steps of a byte per picture of bark around a limb, and per metre along.
+const AROUND: f32 = 60.;
+const METRE: f32 = 10.;
 
 /// Every model but `Unspecified`, by its number.
 pub const MODELS: [Model; 33] = [
@@ -46,10 +49,38 @@ pub const MODELS: [Model; 33] = [
     Model::Fountain, Model::DrinkingFountain, Model::Kiosk, Model::PostBox, Model::StreetCabinet, Model::Drain, Model::Manhole,
     Model::LampSuspended, Model::LampWall, Model::Lantern, Model::Mast, Model::BusStop, Model::AdvertisingColumn, Model::ParkingMeter,
 ];
+/// How many forms each comes in, so that neighbours differ.
+const FORMS: [usize; MODELS.len()] = {
+    let mut out = [1; MODELS.len()];
+    out[Model::TreeBroadleaf as usize - 1] = 4;
+    out[Model::TreeConifer as usize - 1] = 3;
+    out[Model::Shrub as usize - 1] = 2;
+    out[Model::TreePalm as usize - 1] = 2;
+    out
+};
+pub const COUNT: usize = {
+    let (mut i, mut sum) = (0, 0);
+    while i < FORMS.len() {
+        sum += FORMS[i];
+        i += 1;
+    }
+    sum
+};
 pub const LODS: usize = 4;
 /// A model gives way to the next coarser one below this many pixels of its
 /// height, and disappears below the last.
-pub const PIXELS: [f32; LODS] = [110., 38., 13., 1.3];
+pub const PIXELS: [f32; LODS] = [130., 44., 15., 1.3];
+
+/// Which form a copy takes, by its size in metres and a random number.
+pub fn form(model: usize, width: f32, seed: u32) -> usize {
+    let first: usize = FORMS[..model].iter().sum();
+    first + match MODELS[model] {
+        // Leaves don't grow with the tree: a large one has more.
+        Model::TreeBroadleaf if width > 9. => 3,
+        Model::TreeBroadleaf => seed as usize % 3,
+        _ => seed as usize % FORMS[model],
+    }
+}
 
 /// Height and width in metres where the map gives none.
 pub fn usual(model: Model) -> [f32; 2] {
@@ -101,17 +132,17 @@ pub struct Part {
 pub struct Library {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
-    /// By model number minus one.
+    /// By [`form`].
     pub parts: Vec<[Part; LODS]>,
 }
 
 impl Library {
     pub fn new() -> Self {
         let mut out = Self { vertices: vec![], indices: vec![], parts: vec![] };
-        for model in MODELS {
+        for (model, form) in MODELS.into_iter().zip(FORMS).flat_map(|(m, n)| (0..n).map(move |i| (m, i))) {
             out.parts.push(std::array::from_fn(|lod| {
                 let mut m = Mesh::default();
-                m.build(model, lod);
+                m.build(model, form, lod);
                 let part = Part { first: out.indices.len() as u32, solid: m.solid.len() as u32, holed: m.holed.len() as u32 };
                 // Not a base vertex per draw: WebGL2 has none with instances.
                 let base = out.vertices.len() as u32;
@@ -220,81 +251,67 @@ impl Mesh {
         for i in 0..12 { self.solid.extend([hub, hub + 1 + i, hub + 1 + (i + 1) % 12]); }
     }
 
-    /// An octahedron, split `splits` times and rounded, with lumps.
-    fn blob(&mut self, lobe: &Lobe, crown: &Lobe, splits: usize, lumps: f32, rgb: u32) {
-        let mut points = vec![Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z, Vec3::Y, Vec3::NEG_Y];
-        let mut faces: Vec<[usize; 3]> = (0..4).flat_map(|i| [[i, 4, (i + 1) % 4], [(i + 1) % 4, 5, i]]).collect();
-        for _ in 0..splits {
-            let mut middles = std::collections::HashMap::new();
-            faces = faces.iter().flat_map(|&[a, b, c]| {
-                let [ab, bc, ca] = [(a, b), (b, c), (c, a)].map(|(i, j)| *middles.entry((i.min(j), i.max(j))).or_insert_with(|| {
-                    points.push((points[i] + points[j]).normalize());
-                    points.len() - 1
-                }));
-                [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
-            }).collect();
-        }
-        let first = self.vertices.len() as u32;
-        for &d in &points {
-            let bump = 1. + lumps * ((d.x * 5.1 + 1.).sin() * (d.z * 4.7 + 2.).sin() + (d.y * 6.3).sin() * 0.5);
-            let p = lobe.at + d * lobe.r * bump;
-            let up = ((p.y - crown.at.y) / crown.r.y * 0.5 + 0.5).clamp(0., 1.);
-            self.vertex(At(Vec3::ZERO, p), d / lobe.r, rgb, FOLIAGE, [0.5, up], 0.25 + 0.75 * up);
-        }
-        self.solid.extend(faces.iter().flatten().map(|&i| first + i as u32));
-    }
-
-    /// Sprays of leaves that turn to the eye.
-    fn card(&mut self, at: Vec3, n: Vec3, size: f32, turn: f32, rgb: u32, open: f32) {
+    /// A spray of leaves that turns to the eye. `size` is a share of the width,
+    /// `cell` one of the leaves' picture.
+    fn spray(&mut self, c: &Spray, cell: u8, rgb: u32) {
         let ids = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|uv| {
-            let i = self.vertex(At(Vec3::ZERO, at), n, rgb, LEAVES, uv, open);
+            let i = self.vertex(At(Vec3::ZERO, c.at), c.out, rgb, LEAVES + cell, uv, c.open);
             let v = &mut self.vertices[i as usize];
-            v.share[3] = (size * 32767.) as i16;
-            v.normal[3] = (turn * 254. - 127.) as i8;
+            v.share[3] = (c.size.min(0.99) * 32767.) as i16;
+            v.normal[3] = (c.roll * 254. - 127.) as i8;
             i
         });
         self.holed.extend([0, 1, 2, 0, 2, 3].map(|i| ids[i]));
     }
 
-    fn crown(&mut self, lobes: &[Lobe], whole: &Lobe, cards: usize, size: f32, rgb: u32, random: &mut Random) {
-        let area: f32 = lobes.iter().map(|l| l.r.x * l.r.x).sum();
-        for lobe in lobes {
-            let n = (cards as f32 * lobe.r.x * lobe.r.x / area).round() as usize;
-            for i in 0..n {
-                let y = 1. - 2. * (i as f32 + 0.5) / n as f32;
-                let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-                let flat = (1. - y * y).sqrt();
-                let d = Vec3::new(cos * flat, y, sin * flat);
-                let p = lobe.at + d * lobe.r * random.range(0.68, 0.95);
-                // What lies inside another lobe is never seen.
-                if lobes.iter().any(|o| o.at != lobe.at && ((p - o.at) / o.r).length() < 0.6) { continue; }
-                let out = (p - whole.at) / whole.r;
-                let up = (out.y * 0.5 + 0.5).clamp(0., 1.);
-                let open = (0.22 + 0.5 * up + 0.38 * out.length().min(1.)).min(1.);
-                self.card(p, (out.normalize_or(Vec3::Y) + d * 0.7 + Vec3::Y * 0.25).normalize(), size * random.range(0.85, 1.15), random.next(), rgb, open);
+    /// A tapered tube of bark through points in shares, with radii in shares
+    /// of the width.
+    fn limb(&mut self, points: &[Vec3], radii: &[f32], sides: usize, rgb: u32) {
+        let turns = (radii[0] * 6. * 7.).round().clamp(1., 4.);
+        let mut run = 0.;
+        let mut last: Option<u32> = None;
+        for (i, p) in points.iter().enumerate() {
+            let along = ((points[(i + 1).min(points.len() - 1)] - points[i.max(1) - 1]) * SIZE).normalize_or(Vec3::Y);
+            let across = if along.y.abs() > 0.95 { Vec3::X } else { Vec3::Y }.cross(along).normalize();
+            let other = along.cross(across);
+            if i > 0 { run += ((*p - points[i - 1]) * SIZE).length(); }
+            let first = self.vertices.len() as u32;
+            for k in 0..=sides {
+                let share = k as f32 / sides as f32;
+                let (sin, cos) = (share * TAU).sin_cos();
+                let n = across * cos + other * sin;
+                // A tube is as thick upwards as sideways, whatever the height.
+                let r = n * radii[i] * Vec3::new(1., SIZE.x / SIZE.y, 1.);
+                self.vertex(At(Vec3::ZERO, *p + r), n, rgb, BARK, [share * turns * AROUND / 255., run * METRE / 255.], 1.);
             }
+            if let Some(l) = last {
+                for k in 0..sides as u32 { self.solid.extend([l + k, l + k + 1, first + k + 1, l + k, first + k + 1, first + k]); }
+            }
+            last = Some(first);
         }
     }
 
-    fn build(&mut self, model: Model, lod: usize) {
-        let mut random = Random(model as u64 * 31);
+    /// A branch that leaves in its own direction and bends up to its leaves.
+    fn branch(&mut self, [from, to]: [Vec3; 2], [thick, thin]: [f32; 2], sag: f32, sides: usize, rgb: u32, random: &mut Random) -> [Vec3; 4] {
+        let long = ((to - from) * SIZE).length();
+        let mut at = |f: f32| from.lerp(to, f) + Vec3::new(random.range(-0.07, 0.07), sag, random.range(-0.07, 0.07)) * long / SIZE;
+        let path = [from, at(0.33), at(0.67), to];
+        self.limb(&path, &[0., 0.4, 0.75, 1.].map(|f| thick + (thin - thick) * f), sides, rgb);
+        path
+    }
+
+    fn build(&mut self, model: Model, form: usize, lod: usize) {
+        let mut random = Random(model as u64 * 31 + form as u64 * 7);
         let fine = lod == 0;
         if self.street(model, lod) { return; }
         match model {
-            Model::TreeBroadleaf => self.broadleaf(lod, &mut random),
-            Model::TreeConifer => self.conifer(lod, &mut random),
-            Model::TreePalm => self.palm(lod, &mut random),
+            Model::TreeBroadleaf => self.broadleaf(form, lod, &mut random),
+            Model::TreeConifer if form == 1 => self.pine(lod, &mut random),
+            Model::TreeConifer => self.conifer(form, lod, &mut random),
+            Model::TreePalm => self.palm(form, lod, &mut random),
             Model::Shrub => {
-                let whole = Lobe::new([0., 0.45, 0.], [0.5, 0.5, 0.5]);
-                let lobes = [Lobe::new([-0.16, 0.42, 0.05], [0.33, 0.42, 0.33]), Lobe::new([0.17, 0.5, -0.08], [0.3, 0.46, 0.3]), Lobe::new([0.02, 0.36, 0.2], [0.3, 0.36, 0.28])];
-                match lod {
-                    0 | 1 => {
-                        for l in &lobes { self.blob(&l.scaled(0.72), &whole, 1, 0.05, LEAF_DARK); }
-                        self.crown(&lobes, &whole, [54, 20][lod], [0.17, 0.27][lod], LEAF, &mut random);
-                    }
-                    2 => for l in &lobes { self.blob(&l.scaled(1.05), &whole, 1, 0.12, LEAF); },
-                    _ => self.blob(&whole.scaled(0.92), &whole, 0, 0.08, LEAF),
-                }
+                let crown = Crown { low: -0.1, wide: 0.42, lumps: 0.12, size: 0.42 };
+                for c in crown.sprays([34, 16, 8, 3][lod], 34, &mut random) { self.spray(&c, (random.next() * 4.) as u8, shaded(LEAF, &mut random)); }
             }
             Model::Lamp => {
                 let sides = [10, 6, 3, 3][lod];
@@ -383,127 +400,174 @@ impl Mesh {
         }
     }
 
-    fn broadleaf(&mut self, lod: usize, random: &mut Random) {
-        let whole = Lobe::new([0., 0.63, 0.], [0.5, 0.37, 0.5]);
-        let lobes = [
-            Lobe::new([0.02, 0.79, 0.01], [0.29, 0.21, 0.29]),
-            Lobe::new([0.22, 0.65, 0.07], [0.27, 0.22, 0.27]),
-            Lobe::new([-0.2, 0.67, 0.13], [0.28, 0.21, 0.28]),
-            Lobe::new([-0.09, 0.61, -0.23], [0.27, 0.22, 0.26]),
-            Lobe::new([0.14, 0.47, -0.17], [0.25, 0.17, 0.25]),
-            Lobe::new([-0.21, 0.46, -0.06], [0.25, 0.16, 0.25]),
-            Lobe::new([0.07, 0.45, 0.23], [0.25, 0.16, 0.24]),
-        ];
-        let sides = [9, 5, 3, 0][lod];
-        if sides > 0 {
-            let fork = s(0.01, 0.36, 0.);
-            self.bar(m(0., -0.3, 0.), s(0., 0.1, 0.), [0.21, 0.15], sides, TRUNK, BARK);
-            self.bar(s(0., 0.1, 0.), fork, [0.15, 0.12], sides, TRUNK, BARK);
-            if lod < 2 {
-                for l in &lobes[..5] { self.bar(fork + s(0., -0.03, 0.), At(Vec3::ZERO, l.at), [0.085, 0.03], sides.min(5), TRUNK, BARK); }
-            }
-        }
-        match lod {
-            0 | 1 => {
-                for l in &lobes { self.blob(&l.scaled(0.7), &whole, 1, 0.06, LEAF_DARK); }
-                self.crown(&lobes, &whole, [200, 84][lod], [0.105, 0.178][lod], LEAF, random);
-            }
-            2 => for l in &lobes[..4] { self.blob(&l.scaled(1.08), &whole, 1, 0.1, LEAF); },
-            _ => self.blob(&whole.scaled(0.95), &whole, 1, 0.12, LEAF),
-        }
-    }
-
-    /// Tiers of drooping boughs about a dark core.
-    fn conifer(&mut self, lod: usize, random: &mut Random) {
-        let sides = [8, 5, 3, 0][lod];
-        if sides > 0 { self.bar(m(0., -0.3, 0.), s(0., 0.55, 0.), [0.2, 0.09], sides, 0x5d4a3a, BARK); }
-        let tiers = [9, 6, 3, 1][lod];
-        for t in 0..tiers {
-            let f = t as f32 / tiers as f32;
-            let (low, high) = (0.1 + 0.86 * f, (0.1 + 0.86 * (f + 1.75 / tiers as f32)).min(1.));
-            let r = 0.5 * (1. - f).powf(0.85) * if lod < 2 { 0.74 } else { 0.98 };
-            let around = [9, 7, 6, 5][lod];
-            let tip = self.vertex(s(0., high, 0.), Vec3::Y, NEEDLES, FOLIAGE, [0.5, high], 0.9);
-            for i in 0..=around {
-                let (sin, cos) = ((i % around) as f32 / around as f32 * TAU + f * 9.).sin_cos();
-                let r = r * (0.88 + 0.2 * ((i % around) as f32 * 2.7 + t as f32).sin());
-                self.vertex(s(cos * r, low - 0.012, sin * r), Vec3::new(cos, 0.5, sin), NEEDLES, FOLIAGE, [0.5, low], 0.3 + 0.35 * f);
-            }
-            for i in 0..around as u32 { self.solid.extend([tip, tip + 2 + i, tip + 1 + i]); }
-            if lod < 2 {
-                let n = (([15., 8.][lod]) * (1.12 - f)).ceil() as usize;
-                for i in 0..n {
-                    let (sin, cos) = ((i as f32 + random.range(0., 0.6)) / n as f32 * TAU + f * 5.).sin_cos();
-                    let r = 0.5 * (1. - f).powf(0.85) * random.range(0.62, 0.9);
-                    let y = low + random.range(0., 0.06);
-                    self.card(Vec3::new(cos * r, y, sin * r), Vec3::new(cos, 0.45, sin), [0.13, 0.19][lod] * (1.12 - 0.62 * f), random.next(), NEEDLES, 0.5 + 0.45 * f);
-                }
-            }
+    fn broadleaf(&mut self, form: usize, lod: usize, random: &mut Random) {
+        let large = form == 3;
+        let crown = [
+            Crown { low: 0.30, wide: 0.42, lumps: 0.13, size: 0.31 }, Crown { low: 0.36, wide: 0.41, lumps: 0.19, size: 0.31 },
+            Crown { low: 0.26, wide: 0.40, lumps: 0.16, size: 0.33 }, Crown { low: 0.24, wide: 0.43, lumps: 0.20, size: 0.215 },
+        ][form];
+        let count = if large { 170 } else { 72 };
+        let sprays = crown.sprays([count, count * 4 / 9, count / 5, if large { 9 } else { 6 }][lod], count, random);
+        for (i, c) in sprays.iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAF, random)); }
+        let sides = [9, 6, 4, 3][lod];
+        let bark = BARKS[form];
+        let girth = if large { 0.026 } else { 0.03 };
+        let fork = Vec3::new(random.range(-0.03, 0.03), crown.low * 0.86, random.range(-0.03, 0.03));
+        let bend = Vec3::new(random.range(-0.02, 0.02), 0., random.range(-0.02, 0.02));
+        let spine = [Vec3::Y * -0.03, Vec3::Y * 0.012, fork * 0.25 + bend, fork * 0.6 + bend, fork, fork + Vec3::Y * girth * 0.5];
+        let taper = [1.5, 1.15, 0.97, 0.9, 0.86, 0.5].map(|k| k * girth);
+        if lod > 1 { return self.limb(&[spine[0], spine[2], spine[4], fork + Vec3::Y * 0.2], &[taper[0], taper[2], taper[4], 0.01], sides, bark); }
+        self.limb(&spine, &taper, sides, bark);
+        // A few heavy limbs carry the crown, each with branches of its own.
+        let main = [if large { 7 } else { 5 }, 4][lod];
+        let paths: Vec<[Vec3; 4]> = sprays[..main].iter().map(|c| {
+            let to = Vec3::new(c.at.x * 0.7, fork.y + (c.at.y - fork.y) * 0.85, c.at.z * 0.7);
+            self.branch([fork - Vec3::Y * girth * 0.5, to], [girth * 0.66, girth * 0.17], -0.05, sides * 2 / 3, bark, random)
+        }).collect();
+        if lod > 0 { return; }
+        for c in &sprays[main..main * 4] {
+            let to = Vec3::new(c.at.x * 0.86, fork.y + (c.at.y - fork.y) * 0.95, c.at.z * 0.86);
+            let from = paths.iter().flat_map(|p| [p[1], p[2]]).min_by(|a, b| a.distance(to).total_cmp(&b.distance(to))).unwrap();
+            self.branch([from, to], [girth * 0.24, 0.003], 0.03, 4, bark, random);
         }
     }
 
-    fn palm(&mut self, lod: usize, random: &mut Random) {
-        let sides = [9, 6, 3, 3][lod];
-        self.bar(m(0., -0.3, 0.), s(0., 0.45, 0.), [0.17, 0.13], sides, 0x7a6a55, BARK);
-        self.bar(s(0., 0.45, 0.), s(0., 0.86, 0.), [0.13, 0.15], sides, 0x6b5a45, BARK);
-        let top = Vec3::new(0., 0.86, 0.);
-        if lod == 3 {
-            let crown = Lobe::new([0., 0.86, 0.], [0.42, 0.14, 0.42]);
-            return self.blob(&crown, &crown, 0, 0., 0x5d7a3a);
-        }
-        let (fronds, steps) = [(26, 6), (18, 4), (11, 2)][lod];
-        for i in 0..fronds {
-            // From the upright young ones to those that hang.
-            let age = (i as f32 + 0.5) / fronds as f32;
+    /// A stem to the top with whorls of level boughs.
+    fn conifer(&mut self, form: usize, lod: usize, random: &mut Random) {
+        let low = [0.09, 0., 0.16][form];
+        let count = [150, 62, 26, 9][lod];
+        let sides = [8, 5, 4, 3][lod];
+        self.limb(&[Vec3::Y * -0.02, Vec3::Y * 0.02, Vec3::Y * 0.5, Vec3::Y * 0.95], &[0.045, 0.036, 0.022, 0.003], sides, 0x6c6159);
+        let grown = (150. / count as f32).powf(0.42);
+        for i in 0..count {
+            // More of them low, where the tree is wide.
+            let up = 1. - (1. - halton(i + 1, 2)).sqrt();
+            let whorl = (up * 11.).floor();
+            let up = if lod < 2 { (whorl + 0.5 + (up * 11. - whorl - 0.5) * 0.55) / 11. } else { up };
+            let reach = 0.5 * (1. - up).powf(0.8) + 0.02;
             let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
-            let out = Vec3::new(cos, 0., sin);
-            let side = Vec3::new(-sin, 0., cos);
-            let lift = 1.25 - 1.9 * age + random.range(-0.1, 0.1);
-            let long = random.range(0.42, 0.5);
-            let mut last: Option<[u32; 3]> = None;
-            for k in 0..=steps {
-                let t = k as f32 / steps as f32;
-                // The width's share stands for metres here: a crown is as deep
-                // as half its width whatever the trunk's height.
-                let a = lift - 1.5 * t * t;
-                let rise = (lift * t - 0.5 * t * t * t) * 0.17;
-                let p = top + out * (long * t * a.cos().max(0.35)) + Vec3::Y * rise;
-                let wide = 0.105 * (t * (1.08 - t) * 3.6).sqrt() + 0.004;
-                let n = (Vec3::Y * a.cos().max(0.2) - out * a.sin() * 0.6).normalize();
-                let rgb = if age > 0.85 { 0x8a7a48 } else { 0x5f8040 };
-                let ids = [-1f32, 0., 1.].map(|e| {
-                    let at = p + side * (wide * e) - Vec3::Y * (0.012 * e.abs());
-                    self.vertex(At(Vec3::ZERO, at), n + side * (0.5 * e), rgb, FROND, [e * 0.5 + 0.5, t], 0.45 + 0.55 * (1. - age))
-                });
-                if let Some(l) = last {
-                    for j in 0..2 { self.holed.extend([l[j], l[j + 1], ids[j + 1], l[j], ids[j + 1], ids[j]]); }
-                }
-                last = Some(ids);
+            let away = random.range(0.42, 0.86).max(if i % 3 == 0 { 0.8 } else { 0. });
+            let y = low + (1. - low) * up * 0.97 - 0.03 * away * (1. - up);
+            let at = Vec3::new(cos * reach * away, y, sin * reach * away);
+            let open = (0.55 + 0.45 * away) * (0.82 + 0.18 * up);
+            let size = 0.26 * grown * (1.08 - 0.72 * up);
+            self.spray(&Spray { at, out: Vec3::new(cos, 0.35, sin), size, roll: 0.5 + random.range(-0.05, 0.05), open }, 6, shaded(NEEDLES, random));
+            if lod == 0 && i < 26 && reach > 0.12 {
+                let from = Vec3::Y * (y + 0.01);
+                self.branch([from, at * Vec3::new(1.1, 1., 1.1)], [0.009, 0.002], -0.01, 4, 0x6c6159, random);
             }
+        }
+    }
+
+    /// An open crown on a tall bare stem.
+    fn pine(&mut self, lod: usize, random: &mut Random) {
+        let crown = Crown { low: 0.52, wide: 0.42, lumps: 0.24, size: 0.22 };
+        let sprays = crown.sprays([120, 52, 22, 8][lod], 120, random);
+        for (i, c) in sprays.iter().enumerate() { self.spray(c, 4 + (i % 2) as u8, shaded(NEEDLES, random)); }
+        let sides = [9, 6, 4, 3][lod];
+        let bend = Vec3::new(random.range(-0.03, 0.03), 0., random.range(-0.03, 0.03));
+        let spine = [Vec3::Y * -0.02, Vec3::Y * 0.02, Vec3::Y * 0.3 + bend, Vec3::Y * 0.62 + bend * 0.4, Vec3::Y * 0.9];
+        self.limb(&spine, &[0.052, 0.042, 0.036, 0.026, 0.006], sides, 0x866752);
+        if lod > 1 { return; }
+        for c in &sprays[..[18, 8][lod]] {
+            let away = Vec3::new(c.at.x, 0., c.at.z).length();
+            let share = ((c.at.y - away * 0.36 - 0.3) / 0.6).clamp(0.3, 0.95);
+            let from = if share < 0.53 { spine[2].lerp(spine[3], share / 0.53) } else { spine[3].lerp(spine[4], (share - 0.53) / 0.47) };
+            self.branch([from, c.at * Vec3::new(0.8, 0.985, 0.8)], [0.014, 0.003], 0.04, sides / 2 + 1, 0x866752, random);
+        }
+    }
+
+    fn palm(&mut self, form: usize, lod: usize, random: &mut Random) {
+        let bark = 0x7b6b58;
+        let bend = Vec3::new(0.04 * form as f32, 0., 0.02);
+        let heart = Vec3::Y * 0.80 + bend;
+        self.limb(&[Vec3::Y * -0.02, Vec3::Y * 0.03, Vec3::Y * 0.4 + bend * 0.7, heart, heart + Vec3::Y * 0.05], &[0.06, 0.048, 0.042, 0.048, 0.02], [9, 6, 4, 3][lod], bark);
+        let count = [30, 18, 11, 6][lod];
+        for i in 0..count {
+            // From the upright young ones to those that hang.
+            let age = (i as f32 + 0.5) / count as f32;
+            let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
+            let lift = 1.3 - 2.1 * age + random.range(-0.12, 0.12);
+            let out = Vec3::new(cos * lift.cos(), lift.sin(), sin * lift.cos());
+            let at = heart + Vec3::Y * 0.03 + out * Vec3::new(0.24, 0.085, 0.24);
+            let rgb = if age > 0.9 { 0x7a6c48 } else { 0x546344 };
+            let size = 0.5 * (30. / count as f32).powf(0.3);
+            self.spray(&Spray { at, out, size, roll: 0.5, open: 0.62 + 0.38 * (1. - age) }, 7, shaded(rgb, random));
         }
     }
 }
 
-const LEAF: u32 = 0x5a7a42;
-const LEAF_DARK: u32 = 0x34492a;
-const NEEDLES: u32 = 0x3a6240;
-const TRUNK: u32 = 0x6f6152;
+const LEAF: u32 = 0x566d46;
+const NEEDLES: u32 = 0x4b5a43;
 const STEEL: u32 = 0x7b8387;
+const BARKS: [u32; 4] = [0x625b54, 0x69625a, 0x6c6159, 0x625b54];
+/// A usual tree in metres, for what must keep its shape.
+const SIZE: Vec3 = Vec3::new(6.5, 9., 6.5);
 
-/// An ellipsoid in shares of the copy's size.
-struct Lobe {
-    at: Vec3,
-    r: Vec3,
+/// The same colour a little lighter or darker.
+fn shaded(rgb: u32, random: &mut Random) -> u32 {
+    let k = random.range(0.93, 1.07);
+    let warm = random.range(0.97, 1.03);
+    [(16, warm), (8, 1.), (0, 1.)].into_iter().fold(0, |out, (shift, f)| out | (((rgb >> shift & 255) as f32 * k * f).min(255.) as u32) << shift)
 }
 
-impl Lobe {
-    fn new(at: [f32; 3], r: [f32; 3]) -> Self {
-        Self { at: at.into(), r: r.into() }
+/// Even numbers from 0 to 1 whose first few are already spread out.
+fn halton(mut i: usize, base: usize) -> f32 {
+    let (mut f, mut out) = (1., 0.);
+    while i > 0 {
+        f /= base as f32;
+        out += f * (i % base) as f32;
+        i /= base;
     }
+    out
+}
 
-    fn scaled(&self, by: f32) -> Self {
-        Self { at: self.at, r: self.r * by }
+/// A card of leaves, in shares of the copy's size.
+struct Spray {
+    at: Vec3,
+    /// Away from the middle of the crown.
+    out: Vec3,
+    size: f32,
+    /// Turns, from 0 to 1.
+    roll: f32,
+    open: f32,
+}
+
+/// An ellipsoid of leaves with lumps, from `low` to the top.
+#[derive(Clone, Copy)]
+struct Crown {
+    low: f32,
+    /// To the middle of the outer sprays.
+    wide: f32,
+    lumps: f32,
+    size: f32,
+}
+
+impl Crown {
+    /// The first of `full` sprays, larger so that the gaps still close. Any
+    /// number of them covers the crown.
+    fn sprays(&self, count: usize, full: usize, random: &mut Random) -> Vec<Spray> {
+        let size = self.size * (full as f32 / count as f32).powf(0.42);
+        let middle = Vec3::new(0., (1. + self.low) / 2., 0.);
+        let phase = random.range(0., TAU);
+        (0..count).map(|i| {
+            let y = 1. - 2. * halton(i + 1, 2);
+            let (sin, cos) = (i as f32 * 2.399_963 + phase).sin_cos();
+            let flat = (1. - y * y).sqrt();
+            let d = Vec3::new(cos * flat, y, sin * flat);
+            let lump = 1. + self.lumps * ((d.x * 4.1 + phase).sin() * (d.z * 3.7 + phase).cos() + 0.6 * (d.y * 5.3 + phase).sin());
+            // Most hang near the surface.
+            let away = if i % 4 == 3 { random.range(0.35, 0.7) } else { random.range(0.8, 1.) };
+            let reach = Vec3::new(self.wide, (1. - self.low) / 2. - size * 0.27, self.wide);
+            let open = (0.62 + 0.38 * smooth((away - 0.2) / 0.8)) * (0.86 + 0.14 * y);
+            Spray { at: middle + d * reach * away * lump, out: d, size: size * random.range(0.9, 1.15), roll: random.next(), open }
+        }).collect()
     }
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 #[cfg(test)]
@@ -514,13 +578,13 @@ mod tests {
     #[test]
     fn every_model_has_every_level_and_keeps_its_size() {
         let lib = Library::new();
-        assert_eq!(lib.parts.len(), MODELS.len());
-        for (model, lods) in MODELS.into_iter().zip(&lib.parts) {
-            assert_eq!(lib.parts.len(), MODELS.len());
+        assert_eq!(lib.parts.len(), COUNT);
+        let models = MODELS.into_iter().zip(FORMS).flat_map(|(m, n)| std::iter::repeat_n(m, n));
+        for (model, lods) in models.zip(&lib.parts) {
             let [height, width] = usual(model);
             let counts = lods.map(|p| p.solid + p.holed);
             assert!(counts.iter().all(|c| *c > 0 && c % 3 == 0) && counts[0] >= counts[3], "{model:?} {counts:?}");
-            assert!(counts[0] / 3 < 1200 && counts[3] / 3 <= 60, "{model:?} {counts:?}");
+            assert!(counts[0] / 3 < 1600 && counts[2] / 3 < 160 && counts[3] / 3 <= 70, "{model:?} {counts:?}");
             for p in lods {
                 let ids = &lib.indices[p.first as usize..(p.first + p.solid + p.holed) as usize];
                 let points: Vec<Vec3> = ids.iter().map(|&i| {
@@ -528,8 +592,9 @@ mod tests {
                     let share = Vec3::new(f32::from(v.share[0]), f32::from(v.share[1]), f32::from(v.share[2])) / 32767.;
                     Vec3::from(v.metres) + share * Vec3::new(width, height, width)
                 }).collect();
-                let top = points.iter().map(|p| p.y).fold(0., f32::max);
-                assert!((top / height - 1.).abs() < 0.2, "{model:?} {top}");
+                // Sprays of leaves reach past their middles.
+                let top = ids.iter().zip(&points).map(|(&i, p)| p.y + f32::from(lib.vertices[i as usize].share[3]) / 32767. * width * 0.4).fold(0., f32::max);
+                assert!((0.8..1.25).contains(&(top / height)), "{model:?} {top}");
                 assert!(points.iter().all(|p| p.xz().length() < width.max(1.) * 0.8 + 0.6), "{model:?}");
             }
         }
@@ -541,8 +606,8 @@ mod tests {
     fn faces_wind_outward() {
         let mut mesh = Mesh::default();
         mesh.cuboid(m(0., 0., 0.), m(1., 2., 3.), 0, SOLID);
-        mesh.blob(&Lobe::new([0.; 3], [0.5; 3]), &Lobe::new([0.; 3], [0.5; 3]), 1, 0., 0);
         mesh.bar(m(0., -1., 0.), m(0., 1., 0.), [1., 1.], 8, 0, SOLID);
+        mesh.limb(&[Vec3::NEG_Y * 0.5, Vec3::Y * 0.5], &[0.2, 0.1], 7, 0);
         for t in mesh.solid.chunks(3) {
             let [a, b, c] = [t[0], t[1], t[2]].map(|i| {
                 let v = &mesh.vertices[i as usize];

@@ -136,6 +136,10 @@ message Run {
   uint32 levels = 3;
   uint32 built = 4;
   GroundFloor ground = 5;
+  Front front = 6;
+  // Of each wall in the order of its vertices, which it shares with no other.
+  // Bits: 1 for shops at street level, 2 for a neighbour that covers it.
+  repeated uint32 walls = 7;
 }
 
 enum GroundFloor {
@@ -145,6 +149,25 @@ enum GroundFloor {
   FOOD = 2;
   // Banks, offices, doctors and the like.
   SERVICE = 3;
+}
+
+// How a building's walls look, by its use, age and country.
+enum Front {
+  FRONT_UNSPECIFIED = 0;
+  // Rusticated base, stone trims, shutters.
+  PALACE = 1;
+  // Plain plaster with shutters.
+  STUCCO = 2;
+  // Bands of wide windows.
+  MODERN = 3;
+  // Punched windows without trims.
+  PLAIN = 4;
+  // A curtain of glass.
+  GLASS = 5;
+  // Industrial and sports halls.
+  HALL = 6;
+  // Masonry without windows: churches, towers.
+  STONE = 7;
 }
 
 // Copies of one of the renderer's own models. Columns hold differences.

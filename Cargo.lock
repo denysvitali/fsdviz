@@ -935,6 +935,7 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "glam",
+ "image-webp",
  "js-sys",
  "map-format",
  "map-render",

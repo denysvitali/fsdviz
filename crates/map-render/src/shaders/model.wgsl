@@ -20,17 +20,17 @@ struct ModelOut {
     @location(5) @interpolate(flat) part: vec2f,
     // Where to ask for shade.
     @location(6) spot: vec3f,
+    @location(7) cell: vec2f,
 }
 
 const BARK = 1u;
-const FOLIAGE = 2u;
 const METAL = 3u;
 const LENS = 4u;
 const SIGN = 5u;
 const WOOD = 6u;
+// Eight cells of the picture.
 const LEAVES = 8u;
-const FROND = 9u;
-const GLASS = 10u;
+const GLASS = 16u;
 
 @vertex
 fn vs_model(in: ModelIn) -> ModelOut {
@@ -39,13 +39,10 @@ fn vs_model(in: ModelIn) -> ModelOut {
     let width = f32(in.size.y & 0xffffu) * 0.001;
     let seed = f32(in.size.y >> 16u) / 65536.0;
     let part = in.style.x;
-    let living = part == FOLIAGE || part == LEAVES;
+    let leaves = part >= LEAVES && part < GLASS;
     var share = in.share.xyz;
-    if (living) {
-        // No two crowns are alike: lean and swell them a little.
-        let up = share.y * 6.0 + seed * 40.0;
-        share += vec3f(sin(up), 0.35 * sin(share.x * 7.0 + seed * 90.0), cos(up * 1.3)) * 0.035;
-    }
+    // No two crowns are alike: swell them a little.
+    if (leaves) { share += vec3f(sin(share.y * 6.0 + seed * 40.0), 0.3 * sin(share.x * 7.0 + seed * 90.0), cos(share.y * 7.8 + seed * 52.0)) * 0.025; }
     let p = in.metres + share * vec3f(width, height, width);
     let c = cos(yaw);
     let s = sin(yaw);
@@ -56,29 +53,45 @@ fn vs_model(in: ModelIn) -> ModelOut {
     out.uv = vec2f(in.style.yz) / 255.0;
     out.open = f32(in.style.w) / 255.0;
     out.rgb = linear(in.rgb.rgb);
-    if (living || part == FROND) {
-        // Hues drift from blue-green to olive between neighbours, some are
-        // darker.
-        let warm = fract(seed * 7.31);
-        out.rgb *= mix(vec3f(0.80, 0.94, 1.02), vec3f(1.22, 1.05, 0.78), warm) * (0.78 + 0.40 * fract(seed * 31.7));
-    }
     out.spot = out.rel;
-    if (part == LEAVES) {
-        // Asked at one place per card, clear of its neighbours: flat cards
-        // would shade each other along straight lines.
-        out.spot += frame.sun.xyz * 0.16 * width;
+    if (part == BARK) {
+        out.uv = vec2f(in.style.yz) / vec2f(60.0, 16.0);
+        out.rgb *= 0.85 + 0.3 * fract(seed * 5.7);
+    }
+    if (leaves) {
+        // Some trees are darker, some yellower.
+        out.rgb *= mix(vec3f(0.90, 0.97, 1.04), vec3f(1.16, 1.05, 0.84), fract(seed * 7.31)) * (0.84 + 0.36 * fract(seed * 31.7));
         // One direction for the whole crown: parallel cards don't cut each
         // other in straight lines.
-        let toward = select(-normalize(in.foot + vec3f(0.0, 0.6 * height, 0.0)), frame.facing.xyz, frame.facing.w > 0.5);
+        let shaded = frame.facing.w > 0.5;
+        let toward = select(-normalize(in.foot + vec3f(0.0, 0.6 * height, 0.0)), frame.facing.xyz, shaded);
         let right = normalize(vec3f(toward.z, 0.0, -toward.x) + vec3f(1e-4, 0.0, 0.0));
         let up = cross(toward, right);
-        let turn = in.normal.w * PI + seed * 6.0;
-        let q = (out.uv * 2.0 - 1.0) * in.share.w * width;
-        let r = vec2f(q.x * cos(turn) - q.y * sin(turn), q.x * sin(turn) + q.y * cos(turn));
+        let cell = part - LEAVES;
+        var along = vec2f(-sin(in.normal.w * PI), cos(in.normal.w * PI));
+        var long = 1.0;
+        if (cell == 7u) {
+            // A palm's leaf points away from the trunk and shortens as it
+            // turns to us.
+            let stalk = vec2f(dot(out.normal, right), dot(out.normal, up));
+            long = max(length(stalk), 0.45);
+            along = normalize(stalk + vec2f(1e-4, 1e-4));
+        } else if (cell == 6u) {
+            // Boughs lie level.
+            long = 0.62;
+        }
+        let corner = vec2f(in.style.yz) / 255.0 - 0.5;
+        let across = vec2f(along.y, -along.x);
+        let size = in.share.w * width;
+        // Smaller ones let spots of sun through.
+        let r = (across * corner.x + along * corner.y * long) * size * select(1.0, 0.72, shaded);
         out.rel += right * r.x + up * r.y;
+        // Asked well in front of the crown: its own leaves would cover it
+        // with noise.
+        out.spot = out.rel + frame.sun.xyz * (0.10 * width + 0.6 * size);
         // Each spray is a cushion, not a plate.
-        let bulge = (right * r.x + up * r.y) / max(in.share.w * width, 0.01);
-        out.normal = normalize(out.normal + bulge * 0.85 + toward * 0.25);
+        out.normal = out.normal + (right * r.x + up * r.y) / max(size, 0.01) * 1.3 + toward * 0.25;
+        out.cell = (vec2f(f32(cell % 4u), f32(cell / 4u)) + vec2f(corner.x, -corner.y) * 0.99 + 0.5) * vec2f(0.25, 0.5);
     }
     out.part = vec2f(f32(part), seed);
     out.clip = frame.clip * vec4f(out.rel, 1.0);
@@ -126,15 +139,7 @@ fn fs_model(in: ModelOut) -> @location(0) vec4f {
     let foot = length(fwidth(in.rel));
     switch part {
         case BARK: {
-            albedo *= 0.85 + 0.9 * (noise(vec2f(in.uv.x * 22.0, site.y * 2.6), foot * 9.0) - 0.5) + 0.15;
-        }
-        case FOLIAGE: {
-            // Clumps of leaves catching light, for crowns too far for cards.
-            let q = vec2f(site.x + site.z * 0.6, site.y * 1.2 + site.z * 0.7);
-            let clumps = patches(q, 0.9, foot) + 0.7 * patches(q, 0.33, foot);
-            n = normalize(n + vec3f(patches(q + 5.0, 0.8, foot), 0.3 * clumps, patches(q + 9.0, 0.8, foot)) * 1.3);
-            albedo *= 1.0 + 0.95 * clumps;
-            return finished(leaf_light(albedo, n, in.rel, in.spot, open), in.rel);
+            albedo *= textureSampleGrad(bark_map, tiled, in.uv, dpdx(in.uv), dpdy(in.uv)).r / 0.22;
         }
         case METAL: { gloss = 0.16; }
         case LENS: { return finished(albedo * (0.55 + 0.5 * (1.0 - length(in.uv - 0.5))), in.rel); }
@@ -146,66 +151,55 @@ fn fs_model(in: ModelOut) -> @location(0) vec4f {
     var c = lit(albedo, n, in.rel, open);
     if (gloss > 0.0) {
         let mirror = reflect(normalize(in.rel), n);
-        c += sky(vec3f(mirror.x, abs(mirror.y), mirror.z)) * gloss;
+        let seen = sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 4.0);
+        c += mix(seen, vec3f(luma(seen)), 0.6) * gloss;
     }
     return finished(c, in.rel);
 }
 
-// Leaves scatter light round the crown and let some through.
-fn leaf_light(albedo: vec3f, n: vec3f, rel: vec3f, spot: vec3f, open: f32) -> vec3f {
-    let facing = dot(n, frame.sun.xyz);
-    let through = pow(max(dot(normalize(rel), frame.sun.xyz), 0.0), 3.0) * 0.45;
-    let wrap = max((facing + 0.35) / 1.35, 0.0);
-    var sun = 0.0;
-    if (wrap + through > 0.0) { sun = mix(0.22, 1.0, sunlit(spot, frame.sun.xyz)); }
-    return albedo * (SUN * wrap * sun * (0.45 + 0.55 * open) + SUN * vec3f(1.05, 1.05, 0.5) * through * sun * open + ambient(n) * open * 1.05);
-}
-
 fn holed(in: ModelOut) -> vec4f {
-    let part = u32(in.part.x + 0.5);
-    let rate = max(length(dpdx(in.uv)), length(dpdy(in.uv)));
-    if (part == LEAVES) {
-        let leaf = textureSampleLevel(leaf_map, tiled, in.uv, log2(max(rate * 256.0, 1.0)) - 0.3);
-        let albedo = in.rgb * (0.30 + 1.45 * leaf.r) * mix(vec3f(0.93, 1.0, 1.05), vec3f(1.12, 1.03, 0.82), leaf.g);
-        let n = normalize(normalize(in.normal) + vec3f(leaf.g - 0.5, 0.0, leaf.r - 0.5) * 0.6);
-        return vec4f(leaf_light(albedo, n, in.rel, in.spot, in.open * (0.72 + 0.28 * leaf.b)), leaf.a);
-    }
-    if (part == FROND) {
-        // Leaflets either side of a rib.
-        let across = abs(in.uv.x * 2.0 - 1.0);
-        let q = in.uv.y * 24.0 + across * 2.4;
-        let gap = abs(fract(q) - 0.5) * 2.0;
-        let soft = fwidth(q) * 2.0;
-        let cut = mix(0.62, 1.0 - smoothstep(0.66 - soft, 0.72 + soft, gap * (0.35 + 0.75 * across)), 1.0 - smoothstep(0.5, 1.6, soft));
-        let shade = 0.80 + 0.35 * (1.0 - gap) - 0.12 * across;
-        return vec4f(leaf_light(in.rgb * shade, normalize(in.normal), in.rel, in.spot, in.open), max(cut, 1.0 - smoothstep(0.05, 0.09, across)));
+    if (in.part.x < 15.5) {
+        let texel = in.cell * vec2f(1024.0, 512.0);
+        let mip = 0.5 * log2(max(max(dot(dpdx(texel), dpdx(texel)), dot(dpdy(texel), dpdy(texel))), 1.0));
+        let leaf = textureSampleLevel(leaf_map, tiled, in.cell, max(mip - 0.4, 0.0));
+        // The picture averages 22 % grey, so that the tree's colour tints it.
+        let albedo = mix(leaf.rgb, vec3f(0.22), 0.25) / 0.22 * in.rgb;
+        let n = normalize(in.normal);
+        let facing = dot(n, frame.sun.xyz);
+        // Thin leaves glow when the sun stands behind them.
+        let behind = max(dot(normalize(in.rel), frame.sun.xyz), 0.0);
+        var light = clamp(facing * 0.62 + 0.38, 0.0, 1.0);
+        light = min(light + (1.0 - light) * behind * behind * behind * 0.55, 1.0);
+        // Light seeps through the leaves above.
+        if (light > 0.0) { light *= mix(0.42, 1.0, sunlit(in.spot, frame.sun.xyz)); }
+        // Averaging thins out small leaves in the distance.
+        return vec4f(albedo * in.open * (SUN * light + ambient(n)), leaf.a * (1.0 + mip * 0.28));
     }
     let n = normalize(select(in.normal, -in.normal, dot(in.normal, in.rel) > 0.0));
     let view = normalize(in.rel);
     let mirror = reflect(view, n);
     let glance = 1.0 - abs(dot(view, n));
-    return vec4f(in.rgb * 0.5 + sky(vec3f(mirror.x, abs(mirror.y), mirror.z)) * 0.5, 0.22 + 0.5 * glance * glance);
+    return vec4f(in.rgb * 0.4 + sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 2.0) * 0.5, 0.22 + 0.5 * glance * glance);
 }
 
 // Coverage from alpha, or a hard edge without multisampling.
 @fragment
 fn fs_cover(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
-    if (c.a < 0.06) { discard; }
+    if (c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
     var a = c.a;
-    if (in.part.x < 9.5) { a = clamp((c.a - 0.45) / max(fwidth(c.a), 0.15) + 0.5, 0.0, 1.0); }
+    if (in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
     return vec4f(finished(c.rgb, in.rel).rgb, a);
 }
 
 @fragment
 fn fs_cut(in: ModelOut) -> @location(0) vec4f {
     let c = holed(in);
-    if (c.a < 0.45) { discard; }
+    if (c.a < 0.42) { discard; }
     return finished(c.rgb, in.rel);
 }
 
 @fragment
 fn fs_model_shadow(in: ModelOut) {
-    if (in.part.x > 9.5) { discard; }
-    if (in.part.x < 8.5 && textureSampleLevel(leaf_map, tiled, in.uv, 2.0).a < 0.45) { discard; }
+    if (in.part.x > 15.5 || textureSampleLevel(leaf_map, tiled, in.cell, 2.0).a < 0.42) { discard; }
 }

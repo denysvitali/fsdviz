@@ -6,6 +6,7 @@ pub mod ground;
 #[cfg(feature = "inspector")]
 pub mod inspect;
 pub mod piece;
+pub mod pictures;
 pub mod place;
 pub mod roads;
 pub mod scene;

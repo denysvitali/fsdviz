@@ -1,7 +1,7 @@
 //! The generated world of one unit, before it is cut into tiles.
 use crate::frame::P;
 use crate::geom::{Polygon, Shape};
-use map_format::proto::{Evidence, Marking, Material, Model, Roof, Structure};
+use map_format::proto::{Evidence, Front, Marking, Material, Model, Roof, Structure};
 
 /// Stable across builds: the kind of object in the top byte, its number at
 /// the source below.
@@ -224,6 +224,7 @@ pub struct Building {
     /// 0xRRGGBB.
     pub wall_rgb: u32,
     pub roof_rgb: u32,
+    pub front: Front,
     pub usage: String,
     pub height_evidence: Evidence,
 }

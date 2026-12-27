@@ -126,14 +126,16 @@ pub struct Explorer {
 impl Explorer {
     /// `maps` is the store's URL. `link` a place as in the page's hash. The
     /// worker answers each message with `decode`, and ends with this.
-    pub async fn open(canvas: HtmlCanvasElement, maps: String, link: String, low: bool, worker: Worker) -> Result<Explorer, JsValue> {
+    /// `pictures` are the files of `map_render::PICTURES`.
+    pub async fn open(canvas: HtmlCanvasElement, maps: String, link: String, low: bool, worker: Worker, pictures: Vec<js_sys::Uint8Array>) -> Result<Explorer, JsValue> {
         console_error_panic_hook::set_once();
+        let pictures = crate::pictures::decode(&pictures.iter().map(js_sys::Uint8Array::to_vec).collect::<Vec<_>>())?;
         let gpu = Gpu::open(&canvas).await?;
         let place = Place::parse(&link);
         let (at, drop) = place.unwrap_or((Place { lat: 0., lon: 0., height: 2e4, heading: 0., pitch: -4. }, false));
         let budget = Budget { gpu: if low { 160 } else { 320 } << 20, ..Default::default() };
         let map = Map::new(Box::new(Http::new(&maps)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker, !cfg!(feature = "inspector")));
-        let renderer = MapRenderer::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples);
+        let renderer = MapRenderer::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples, &pictures);
         let mut scene = Scene::new(&gpu.device, &gpu.queue, renderer, map, Camera::new(&at, drop));
         if low || gpu.software { scene.renderer.quality = Quality::LOW; }
         Ok(Self {

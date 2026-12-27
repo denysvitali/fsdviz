@@ -1,15 +1,17 @@
 //! Draws map tiles (docs/maps.md). Knows nothing of files or windows: hand
-//! [`MapRenderer`] a device, tiles and a [`View`].
+//! [`MapRenderer`] a device, decoded [`Pictures`], tiles and a [`View`].
 //!
 //! Everything is placed relative to the eye in f64 before it becomes f32.
 //! The axes at the eye are x east, y up, z south.
 mod batch;
+mod facade;
 mod models;
 mod pack;
 mod pipelines;
 mod renderer;
 mod shadow;
 mod texture;
+mod trim;
 mod view;
 pub mod wire;
 
@@ -17,6 +19,7 @@ pub mod wire;
 pub use renderer::{Debug, Segment};
 pub use pack::Packed;
 pub use pipelines::DEPTH;
+pub use texture::{Picture, Pictures, PICTURES};
 pub use renderer::{MapRenderer, Quality, Stats, Target};
 pub use view::{Pose, View};
 

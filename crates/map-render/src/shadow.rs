@@ -1,10 +1,12 @@
 //! Shadows of the sun in two squares about the viewer, a sharp one and a wide
-//! one. Nothing moves in a map, so they are drawn again only once the viewer
+//! one, and in a third what hides the sky, seen from straight above. Nothing moves in a map, so they are drawn again only once the viewer
 //! has left the middle.
 use crate::view::{Pose, View};
 use glam::{DVec3, Mat4, Vec3, Vec4};
 
 pub const CASCADES: usize = 2;
+/// The square of the sky, after those of the sun.
+pub const COVER: usize = CASCADES;
 /// No longer worth it from up there, metres.
 const CEILING: f32 = 2500.;
 /// How far up-sun a roof or tree may still throw a shadow into the square.
@@ -30,7 +32,7 @@ impl Cascade {
     pub fn new(view: &View, index: usize, anchor: &Pose, sun: Vec3, size: u32) -> Option<Self> {
         if view.above > CEILING { return None; }
         let above = view.above.max(1.);
-        let radius = [(above * 0.75).max(34.), (above * 2.6).max(210.)][index];
+        let radius = [(above * 0.75).max(34.), (above * 2.6).max(210.), (above * 1.5).max(80.)][index];
         // Steps, so that climbing doesn't redraw them each frame.
         let radius = 1.25f32.powf(radius.log(1.25).ceil());
         let forward = view.forward();
@@ -52,10 +54,15 @@ impl Cascade {
         self.radius == want.radius && self.pose.axes == want.pose.axes && self.pose.origin.distance(want.pose.origin) < f64::from(self.radius) * 0.2
     }
 
+    /// Metres between depth 0 and 1.
+    pub fn depth(&self) -> f32 {
+        2. * self.radius + TALL
+    }
+
     /// From places relative to the middle to clip space. Depth 0 is sunward.
     pub fn light(&self, sun: Vec3) -> Mat4 {
         let [right, up, toward] = light_axes(sun);
-        let depth = 2. * self.radius + TALL;
+        let depth = self.depth();
         Mat4::from_cols_array_2d(&[
             (right / self.radius).extend(0.).to_array(),
             (up / self.radius).extend(0.).to_array(),
@@ -65,10 +72,11 @@ impl Cascade {
     }
 
     /// From places relative to the eye to the atlas, where the squares lie
-    /// side by side.
+    /// side by side. That of the sky has a picture of its own.
     pub fn atlas(&self, index: usize, sun: Vec3, eye: &Pose) -> Mat4 {
+        let (at, count) = if index == COVER { (0., 1.) } else { (index as f32, CASCADES as f32) };
         let into = Mat4::from_cols_array_2d(&[
-            [0.5 / CASCADES as f32, 0., 0., (index as f32 + 0.5) / CASCADES as f32],
+            [0.5 / count, 0., 0., (at + 0.5) / count],
             [0., -0.5, 0., 0.5],
             [0., 0., 1., 0.],
             [0., 0., 0., 1.],

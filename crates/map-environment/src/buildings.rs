@@ -3,7 +3,7 @@
 use crate::index::{between, chance, hash, Blocks, Points, Segments};
 use crate::tags::{channels, colour, hidden, length, metres, one_of, pack, plausible};
 use map_core::geom::{bounds, overlaps, ring_area, simplify, stroke, Cap};
-use map_core::{Building, Country, Evidence, Feature, Geometry, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
+use map_core::{Building, Country, Evidence, Feature, Front, Geometry, Id, Inputs, Note, Photo, Polygon, Road, Roads, Roof, Shape, Tags, MARGIN, P};
 use std::collections::BTreeMap;
 
 /// Whether a volume leaves room to walk below.
@@ -329,7 +329,29 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     let (wall_rgb, roof_rgb) = colours(v, usage, [south, sloped, church], country, photo, seed);
     Building {
         id: v.id, polygon: v.polygon.clone(), height: total, min_height: base, levels: levels.round() as u32, roof: if rise < 0.3 { Roof::Flat } else { roof },
-        roof_height: if rise < 0.3 { 0. } else { rise }, wall_rgb, roof_rgb, usage: usage.into(), height_evidence: evidence,
+        roof_height: if rise < 0.3 { 0. } else { rise }, wall_rgb, roof_rgb, front: front(v, usage, [south, rise >= 0.3, church], levels, seed), usage: usage.into(), height_evidence: evidence,
+    }
+}
+
+/// What people built for this use, then and there. Without a year a pitched
+/// roof speaks for an old house.
+fn front(v: &Volume, usage: &str, [south, sloped, church]: [bool; 3], levels: f64, seed: u64) -> Front {
+    let year = v.tag("start_date").and_then(|y| y.get(..4)?.parse::<i32>().ok());
+    let old = year.map_or(sloped, |y| y < 1945);
+    let modern = |glass: f64| if chance(seed, 8) < glass { Front::Glass } else if chance(seed, 9) < 0.6 { Front::Modern } else { Front::Plain };
+    match v.tag("building:material") {
+        Some("glass") => return Front::Glass,
+        Some("stone" | "sandstone" | "limestone") if levels < 3. => return Front::Stone,
+        _ => {}
+    }
+    match usage {
+        _ if church => Front::Stone,
+        "tower" | "castle" | "city_gate" | "ruins" => Front::Stone,
+        "industrial" | "warehouse" | "manufacture" | "hangar" | "sports_hall" | "sports_centre" | "stadium" | "grandstand" | "barn" | "supermarket" => Front::Hall,
+        _ if is_house(usage) || levels < 3. => if old || chance(seed, 9) < 0.55 { Front::Stucco } else { Front::Plain },
+        "office" | "commercial" if !old => modern(if year.is_some_and(|y| y > 1985) { 0.45 } else { 0.18 }),
+        _ if old => if chance(seed, 8) < if south { 0.6 } else { 0.4 } { Front::Palace } else { Front::Stucco },
+        _ => modern(0.04),
     }
 }
 

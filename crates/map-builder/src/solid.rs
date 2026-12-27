@@ -1,10 +1,10 @@
 //! Things that stand up: walls, buildings, bridges and tunnels.
 use crate::drape::{cells, stations, Builder, Local, Surface};
 use map_core::geom::{self, bounds, length, offset};
-use map_core::{Barrier, Building, Deck, Polygon, Roof, Shape, Structure, P};
+use map_core::{Barrier, Building, Deck, Geometry, Inputs, Polygon, Roof, Shape, Structure, P};
 use map_format::mesh::Vertex;
-use map_format::proto::Material;
-use std::collections::BTreeMap;
+use map_format::proto::{Material, Run};
+use std::collections::{BTreeMap, HashMap};
 
 pub type Meshes = BTreeMap<i32, Builder>;
 
@@ -95,7 +95,65 @@ fn half_plane(g: P, c: f64, near: P) -> Shape {
     Polygon::quad([foot - t, foot + t, foot + t - far, foot - t - far]).into()
 }
 
-pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Building) {
+/// What stands around a wall and decides on its windows.
+pub struct Around<'a> {
+    buildings: &'a [Building],
+    /// By cells of [`CELL`] metres.
+    near: HashMap<[i32; 2], Vec<u32>>,
+    shops: HashMap<[i32; 2], Vec<P>>,
+    /// Where people walk or drive.
+    streets: [&'a Shape; 2],
+}
+
+const CELL: f64 = 24.;
+
+fn cell(p: P) -> [i32; 2] {
+    (p / CELL).floor().to_array().map(|v| v as i32)
+}
+
+impl<'a> Around<'a> {
+    pub fn new(inputs: &Inputs, buildings: &'a [Building], streets: [&'a Shape; 2]) -> Self {
+        let mut near: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, b) in buildings.iter().enumerate() {
+            let [lo, hi] = b.polygon.bounds().map(cell);
+            for x in lo[0]..=hi[0] { for y in lo[1]..=hi[1] { near.entry([x, y]).or_default().push(i as u32); } }
+        }
+        let mut shops: HashMap<_, Vec<_>> = HashMap::new();
+        for f in &inputs.features {
+            let Geometry::Point(p) = f.geometry else { continue };
+            let open = f.tag("shop").is_some_and(|s| s != "vacant")
+                || f.tag("amenity").is_some_and(|a| matches!(a, "restaurant" | "cafe" | "bar" | "pub" | "fast_food" | "bank" | "pharmacy" | "ice_cream" | "post_office"));
+            if open { shops.entry(cell(p)).or_default().push(p); }
+        }
+        Self { buildings, near, shops, streets }
+    }
+
+    /// The bits of `Run::walls`.
+    fn wall(&self, b: &Building, a: P, c: P, eaves: f64) -> u32 {
+        let n = a.distance(c);
+        if n < 0.3 { return 0; }
+        let along = (c - a) / n;
+        let out = -along.perp();
+        let covered = |t: f64| {
+            let p = a.lerp(c, t) + out * 0.5;
+            self.near.get(&cell(p)).is_some_and(|l| l.iter().map(|&i| &self.buildings[i as usize])
+                .any(|o| o.min_height < 0.5 && o.height - o.roof_height > eaves * 0.75 && o.polygon.contains(p)))
+        };
+        if [0.2, 0.5, 0.8].iter().filter(|t| covered(**t)).count() > 1 { return 2; }
+        if b.min_height > 0. || n < 2.5 { return 0; }
+        let p = a.lerp(c, 0.5);
+        if ![2.5, 6., 11.].iter().any(|d| self.streets.iter().any(|s| s.contains(p + out * *d))) { return 0; }
+        let retail = matches!(b.usage.as_str(), "retail" | "commercial" | "supermarket" | "kiosk" | "hotel");
+        let [x, y] = cell(p);
+        let sells = |s: &P| {
+            let q = *s - a;
+            (-1. ..n + 1.).contains(&q.dot(along)) && (-9. ..3.).contains(&q.dot(out))
+        };
+        u32::from(retail || (-1..2).any(|i| (-1..2).any(|j| self.shops.get(&[x + i, y + j]).is_some_and(|l| l.iter().any(sells)))))
+    }
+}
+
+pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &Around, b: &Building) {
     let Some(ring) = b.polygon.rings.first().filter(|r| r.len() > 2) else { return };
     let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
     let planes = planes(b);
@@ -107,6 +165,8 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Build
     // Canopies and sheds have no windows.
     let material = if b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
     let walls = mesh(meshes, material);
+    let facade = material == Material::Facade;
+    walls.begin(Run { rgb: b.wall_rgb, front: if facade { b.front as i32 } else { 0 }, levels: if facade { b.levels } else { 0 }, ..Default::default() });
     for ring in &b.polygon.rings {
         let mut along = 0.;
         for i in 0..ring.len() {
@@ -121,7 +181,7 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Build
                 }
             }
             at.sort_by(f64::total_cmp);
-            walls.edge();
+            if facade { walls.wall(around.wall(b, a, c, eaves - foot)); } else { walls.edge(); }
             for w in at.windows(2) {
                 let corner = |t: f64, height: f64| Vertex {
                     at: local.at(a.lerp(c, t), height),
@@ -317,7 +377,7 @@ mod tests {
     fn house(roof: Roof) -> Building {
         Building {
             id: Id(1), polygon: Polygon::rectangle([P::new(10., 10.), P::new(30., 20.)]), height: 12., min_height: 0., levels: 3,
-            roof, roof_height: 4., wall_rgb: 0xd0c0a0, roof_rgb: 0x904030, usage: "house".into(), height_evidence: Evidence::Mapped,
+            roof, roof_height: 4., wall_rgb: 0xd0c0a0, roof_rgb: 0x904030, front: map_core::Front::Stucco, usage: "house".into(), height_evidence: Evidence::Mapped,
         }
     }
 
@@ -346,7 +406,7 @@ mod tests {
             (Roof::Hipped, 1600. + 400. - 2. * (5. * 10. * 4. / 6.)), (Roof::Pyramidal, 1600. + 800. / 3.),
         ] {
             let mut meshes = Meshes::new();
-            building(&mut meshes, &local, &surface, &house(roof));
+            building(&mut meshes, &local, &surface, &Around::new(&Inputs { features: vec![], ..map_core::fixture::town() }, &[], [&Shape::default(); 2]), &house(roof));
             // The walls start 0.3 m below the ground, where the open bottom
             // leaves out a third of that slab.
             let v = volume(meshes, scale) + 200. * 0.3 / 3.;

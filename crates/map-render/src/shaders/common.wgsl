@@ -1,3 +1,6 @@
+// Slopes are wanted where a surface has them, whatever the ones beside it do.
+diagnostic(off, derivative_uniformity);
+
 // Shared by every pipeline (pipelines.rs prepends it). Places are relative to
 // the eye: x east, y up, z south.
 struct Frame {
@@ -17,22 +20,32 @@ struct Frame {
     // Metres from the eye down to the land beyond the tiles, 1 to encode
     // sRGB here, radians a pixel covers, debug mode.
     look: vec4f,
+    // To the map of what hides the sky, drawn from straight above. Depth is 0
+    // at the top.
+    cover: mat4x4f,
+    // Its depth in metres, 0 without one, and its radius.
+    canopy: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
-@group(0) @binding(1) var noise_map: texture_2d<f32>;
-@group(0) @binding(2) var leaf_map: texture_2d<f32>;
-@group(0) @binding(3) var tiled: sampler;
+@group(0) @binding(1) var tiled: sampler;
+@group(0) @binding(2) var noise_map: texture_2d<f32>;
+@group(0) @binding(3) var leaf_map: texture_2d<f32>;
+@group(0) @binding(4) var bark_map: texture_2d<f32>;
+@group(0) @binding(5) var grain_map: texture_2d<f32>;
+@group(0) @binding(6) var room_map: texture_2d<f32>;
+@group(0) @binding(7) var turf_map: texture_2d<f32>;
+@group(0) @binding(8) var sky_map: texture_2d<f32>;
 @group(1) @binding(0) var shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_sampler: sampler_comparison;
+@group(1) @binding(2) var cover_map: texture_depth_2d;
 
 const PI: f32 = 3.14159265;
-const SUN: vec3f = vec3f(2.55, 2.36, 2.04);
-const SKY_FILL: vec3f = vec3f(0.62, 0.74, 0.95);
-const GROUND_FILL: vec3f = vec3f(0.36, 0.33, 0.28);
-const ZENITH: vec3f = vec3f(0.075, 0.215, 0.52);
-const HORIZON: vec3f = vec3f(0.47, 0.64, 0.83);
-const HAZE: vec3f = vec3f(0.43, 0.575, 0.745);
+// A white surface facing the sun, the sky and the ground in turn.
+const SUN: vec3f = vec3f(1.18, 1.01, 0.79);
+const SKY_FILL: vec3f = vec3f(0.54, 0.56, 0.60);
+const GROUND_FILL: vec3f = vec3f(0.36, 0.29, 0.21);
+const HAZE: vec3f = vec3f(0.42, 0.53, 0.64);
 const EARTH: f32 = 6371000.0;
 
 // Value noise in four channels, 0..1. Whole numbers of `p` are its texels.
@@ -57,7 +70,7 @@ fn patches(p: vec2f, size: f32, foot: f32) -> f32 {
 
 fn hash(p: vec2f) -> f32 {
     let i = vec2u(vec2i(floor(p)));
-    var h = i.x * 0x9e3779b1u ^ i.y * 0x85ebca77u;
+    var h = (i.x * 0x9e3779b1u) ^ (i.y * 0x85ebca77u);
     h = (h ^ (h >> 15u)) * 0xc2b2ae3du;
     return f32((h ^ (h >> 13u)) & 0xffffffu) / 16777215.0;
 }
@@ -89,19 +102,18 @@ fn boxed(p: vec2f, lo: vec2f, hi: vec2f, aa: vec2f) -> f32 {
 
 // ------------------------------------------------------------------- light
 
-fn sky(d: vec3f) -> vec3f {
-    let up = max(d.y, 0.0);
-    let toward = 0.5 + 0.5 * dot(d, frame.sun.xyz);
-    let t2 = toward * toward;
-    let t8 = t2 * t2 * t2 * t2;
-    var c = mix(ZENITH, HORIZON, exp2(-up * 4.4));
-    c = mix(c, HORIZON * vec3f(1.14, 1.10, 1.06), exp2(-up * 16.0) * 0.8);
-    return c + vec3f(1.0, 0.86, 0.66) * (0.05 * t2 + 0.13 * t8 * t8 + 0.20 * pow(toward, 160.0));
+// The photographed sky, turned so that its sun is ours. `blur` counts halvings
+// of the picture. Its hills lie below what is looked up.
+fn sky(d: vec3f, blur: f32) -> vec3f {
+    let up = asin(clamp(sqrt(d.y * d.y + 0.034), 0.0, 1.0)) / (0.5 * PI);
+    let turn = atan2(d.z, d.x) - atan2(frame.sun.z, frame.sun.x);
+    let edge = 0.6 * exp2(blur) / 512.0;
+    return textureSampleLevel(sky_map, tiled, vec2f(0.6 + turn / (2.0 * PI), clamp(1.0 - up, edge, 1.0 - edge)), blur).rgb;
 }
 
 fn haze_colour(d: vec3f) -> vec3f {
     let toward = 0.5 + 0.5 * dot(d, frame.sun.xyz);
-    return HAZE + vec3f(0.17, 0.12, 0.05) * toward * toward * toward;
+    return HAZE + vec3f(0.13, 0.09, 0.04) * toward * toward * toward;
 }
 
 // The share of the air's colour over `d` metres.
@@ -121,7 +133,7 @@ fn inside(q: vec3f, c: u32) -> bool {
 
 fn penumbra(q: vec3f) -> f32 {
     let s = frame.texel.z;
-    let e = vec2f(s, 2.0 * s) * 0.75;
+    let e = vec2f(s, 2.0 * s) * 1.1;
     return 0.25 * (textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(-0.4, -1.0), q.z)
         + textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(1.0, -0.4), q.z)
         + textureSampleCompareLevel(shadow_map, shadow_sampler, q.xy + e * vec2f(0.4, 1.0), q.z)
@@ -144,14 +156,36 @@ fn sunlit(rel: vec3f, n: vec3f) -> f32 {
 }
 
 fn ambient(n: vec3f) -> vec3f {
-    return mix(GROUND_FILL, SKY_FILL, n.y * 0.5 + 0.5) * 0.92;
+    return mix(GROUND_FILL, SKY_FILL, n.y * 0.5 + 0.5);
+}
+
+const SPIRAL = array<vec2f, 8>(
+    vec2f(0.5, 0.1), vec2f(-0.45, 0.75), vec2f(-0.55, -1.1), vec2f(1.35, -0.9),
+    vec2f(1.5, 1.7), vec2f(-2.6, 0.9), vec2f(-1.2, -3.1), vec2f(3.7, 0.6),
+);
+
+// The share of the sky seen from here past walls and crowns, 1 for all.
+fn openness(rel: vec3f, n: vec3f) -> f32 {
+    let depth = frame.canopy.x;
+    if (depth <= 0.0) { return 1.0; }
+    let at = (frame.cover * vec4f(rel + n * 0.3, 1.0)).xyz;
+    let rim = max(abs(at.x - 0.5), abs(at.y - 0.5)) * 2.0;
+    if (rim > 0.96) { return 1.0; }
+    var seen = 0.0;
+    for (var i = 0u; i < 8u; i++) {
+        let step = SPIRAL[i];
+        // What is farther away must be higher to hide as much.
+        let off = (step + n.xz * length(step)) * vec2f(0.5, 0.5) / frame.canopy.y;
+        seen += textureSampleCompareLevel(cover_map, shadow_sampler, at.xy + off, at.z - (0.35 + 0.7 * length(step)) / depth);
+    }
+    return mix(0.36 + 0.64 * seen / 8.0, 1.0, smoothstep(0.8, 0.96, rim));
 }
 
 fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
     let facing = dot(n, frame.sun.xyz);
     var sun = 0.0;
     if (facing > 0.0) { sun = facing * sunlit(rel, n); }
-    return albedo * (SUN * sun + ambient(n) * open);
+    return albedo * (SUN * sun + ambient(n) * open * openness(rel, n));
 }
 
 // ------------------------------------------------------------------ output
@@ -159,17 +193,21 @@ fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
 // Keeps colours and rolls only the brightest off (Khronos PBR Neutral).
 fn tone(c: vec3f) -> vec3f {
     let low = min(c.r, min(c.g, c.b));
-    let x = c - select(0.04, low - 6.25 * low * low, low < 0.08) * 0.5;
+    let x = c - select(0.04, low - 6.25 * low * low, low < 0.08);
     let peak = max(x.r, max(x.g, x.b));
-    if (peak < 0.72) { return x; }
-    let top = 1.0 - 0.0784 / (peak + 0.28 - 0.72);
+    if (peak < 0.76) { return x; }
+    let top = 1.0 - 0.0576 / (peak + 0.24 - 0.76);
     return mix(x * (top / peak), vec3f(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
 }
 
-fn encoded(c: vec3f) -> vec4f {
-    let t = clamp(tone(c * 0.92), vec3f(0.0), vec3f(1.0));
+fn written(c: vec3f) -> vec4f {
+    let t = clamp(c, vec3f(0.0), vec3f(1.0));
     if (frame.look.y < 0.5) { return vec4f(t, 1.0); }
     return vec4f(select(1.055 * pow(t, vec3f(1.0 / 2.4)) - 0.055, t * 12.92, t <= vec3f(0.0031308)), 1.0);
+}
+
+fn encoded(c: vec3f) -> vec4f {
+    return written(tone(c));
 }
 
 fn finished(c: vec3f, rel: vec3f) -> vec4f {

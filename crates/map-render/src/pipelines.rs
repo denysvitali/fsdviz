@@ -1,5 +1,5 @@
 //! Bind groups and pipelines.
-use crate::models;
+use crate::{models, texture, trim};
 use wgpu::*;
 
 /// 1 at the near plane, 0 infinitely far.
@@ -9,12 +9,16 @@ pub struct Pipelines {
     pub frame: BindGroupLayout,
     pub shadow: BindGroupLayout,
     pub tile: BindGroupLayout,
+    pub designs: BindGroupLayout,
     pub sky: RenderPipeline,
+    pub facade: RenderPipeline,
+    pub trim: RenderPipeline,
     pub built: RenderPipeline,
     pub ground: RenderPipeline,
     pub solid: RenderPipeline,
     pub holed: RenderPipeline,
     pub tile_shadow: RenderPipeline,
+    pub trim_shadow: RenderPipeline,
     pub solid_shadow: RenderPipeline,
     pub holed_shadow: RenderPipeline,
     #[cfg(feature = "inspector")]
@@ -35,6 +39,12 @@ const MODEL: VertexBufferLayout = VertexBufferLayout {
 const COPY: VertexBufferLayout = VertexBufferLayout {
     array_stride: 20, step_mode: VertexStepMode::Instance, attributes: &vertex_attr_array![5 => Float32x3, 6 => Uint32x2],
 };
+const CORNER: VertexBufferLayout = VertexBufferLayout {
+    array_stride: 8, step_mode: VertexStepMode::Vertex, attributes: &vertex_attr_array![0 => Snorm8x4, 1 => Snorm8x4],
+};
+const SLAB: VertexBufferLayout = VertexBufferLayout {
+    array_stride: size_of::<trim::Slab>() as u64, step_mode: VertexStepMode::Instance, attributes: &vertex_attr_array![2 => Sint16x4, 3 => Uint16x4, 4 => Uint8x4],
+};
 #[cfg(feature = "inspector")]
 const LINE: VertexBufferLayout = VertexBufferLayout {
     array_stride: 32, step_mode: VertexStepMode::Instance, attributes: &vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Unorm8x4],
@@ -43,6 +53,8 @@ const LINE: VertexBufferLayout = VertexBufferLayout {
 const COMMON: &str = include_str!("shaders/common.wgsl");
 const SKY_WGSL: &str = include_str!("shaders/sky.wgsl");
 const TILE_WGSL: &str = include_str!("shaders/tile.wgsl");
+const FACADE_WGSL: &str = include_str!("shaders/facade.wgsl");
+const TRIM_WGSL: &str = include_str!("shaders/trim.wgsl");
 const MODEL_WGSL: &str = include_str!("shaders/model.wgsl");
 #[cfg(feature = "inspector")]
 const INSPECT_WGSL: &str = include_str!("shaders/inspect.wgsl");
@@ -58,28 +70,33 @@ impl Pipelines {
         let uniform = |has_dynamic_offset| BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset, min_binding_size: None };
         let picture = |sample_type| BindingType::Texture { sample_type, view_dimension: TextureViewDimension::D2, multisampled: false };
         let filtered = picture(TextureSampleType::Float { filterable: true });
-        let frame = layout(device, "frame", &[
+        let mut entries = vec![
             (ShaderStages::VERTEX_FRAGMENT, uniform(false)),
-            (ShaderStages::FRAGMENT, filtered),
-            (ShaderStages::FRAGMENT, filtered),
             (ShaderStages::FRAGMENT, BindingType::Sampler(SamplerBindingType::Filtering)),
-        ]);
+        ];
+        entries.extend([(ShaderStages::FRAGMENT, filtered); 1 + texture::PICTURES.len()]);
+        let frame = layout(device, "frame", &entries);
         let shadow = layout(device, "shadow", &[
             (ShaderStages::FRAGMENT, picture(TextureSampleType::Depth)),
             (ShaderStages::FRAGMENT, BindingType::Sampler(SamplerBindingType::Comparison)),
+            (ShaderStages::FRAGMENT, picture(TextureSampleType::Depth)),
         ]);
+        let designs = layout(device, "designs", &[(ShaderStages::VERTEX, picture(TextureSampleType::Float { filterable: false }))]);
         let tile = layout(device, "tile", &[(ShaderStages::VERTEX_FRAGMENT, uniform(true))]);
         let module = |label: &str, parts: &[&str]| device.create_shader_module(ShaderModuleDescriptor {
             label: Some(label), source: ShaderSource::Wgsl(parts.concat().into()),
         });
         let sky_module = module("sky", &[COMMON, SKY_WGSL]);
         let tile_module = module("tile", &[COMMON, TILE_WGSL]);
+        let facade_module = module("facade", &[COMMON, TILE_WGSL, FACADE_WGSL]);
+        let trim_module = module("trim", &[COMMON, TRIM_WGSL]);
         let model_module = module("model", &[COMMON, MODEL_WGSL]);
         let groups = |label: &str, groups: &[Option<&BindGroupLayout>]| device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some(label), bind_group_layouts: groups, immediate_size: 0,
         });
         let model_layout = groups("model", &[Some(&frame), Some(&shadow)]);
         let tile_layout = groups("tile", &[Some(&frame), Some(&shadow), Some(&tile)]);
+        let facade_layout = groups("facade", &[Some(&frame), Some(&shadow), Some(&tile), Some(&designs)]);
         let model_shadow = groups("model shadow", &[Some(&frame)]);
         let tile_shadow = groups("tile shadow", &[Some(&frame), None, Some(&tile)]);
 
@@ -92,11 +109,14 @@ impl Pipelines {
             cover: bool,
         }
         let surface = |l: Look, topology, write, blend| {
+            // Alpha is only coverage. In the picture it would let the page behind
+            // shine through leaves and glass.
+            let write_mask = if l.cover { ColorWrites::COLOR } else { ColorWrites::ALL };
             device.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(l.label),
                 layout: Some(l.layout),
                 vertex: VertexState { module: l.module, entry_point: Some(l.entries[0]), compilation_options: Default::default(), buffers: l.buffers },
-                fragment: Some(FragmentState { module: l.module, entry_point: Some(l.entries[1]), compilation_options: Default::default(), targets: &[Some(ColorTargetState { format, blend, write_mask: ColorWrites::ALL })] }),
+                fragment: Some(FragmentState { module: l.module, entry_point: Some(l.entries[1]), compilation_options: Default::default(), targets: &[Some(ColorTargetState { format, blend, write_mask })] }),
                 primitive: PrimitiveState { topology, ..Default::default() },
                 depth_stencil: Some(DepthStencilState {
                     format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(CompareFunction::GreaterEqual),
@@ -111,7 +131,7 @@ impl Pipelines {
         #[cfg(feature = "inspector")]
         let over = |l: Look, topology| surface(l, topology, false, Some(BlendState::ALPHA_BLENDING));
 
-        let (tiles, copies) = ([Some(TILE)], [Some(MODEL), Some(COPY)]);
+        let (tiles, copies, slabs) = ([Some(TILE)], [Some(MODEL), Some(COPY)], [Some(CORNER), Some(SLAB)]);
         // Only depth. A lone vertex stage where nothing has holes.
         let cast = |label: &str, layout: &PipelineLayout, module: &ShaderModule, vertex: &str, fragment: Option<&str>, buffers: &[Option<VertexBufferLayout>]| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -134,6 +154,8 @@ impl Pipelines {
         Self {
             // Writing depth 0 changes nothing.
             sky: make(Look { label: "sky", layout: &model_layout, module: &sky_module, entries: ["vs_sky", "fs_sky"], buffers: &[], cover: false }),
+            facade: make(Look { label: "facade", layout: &facade_layout, module: &facade_module, entries: ["vs_facade", "fs_facade"], buffers: &tiles, cover: false }),
+            trim: make(Look { label: "trim", layout: &tile_layout, module: &trim_module, entries: ["vs_trim", "fs_trim"], buffers: &slabs, cover: false }),
             built: make(Look { label: "built", layout: &tile_layout, module: &tile_module, entries: ["vs_tile", "fs_built"], buffers: &tiles, cover: false }),
             ground: make(Look { label: "ground", layout: &tile_layout, module: &tile_module, entries: ["vs_tile", "fs_ground"], buffers: &tiles, cover: false }),
             solid: make(Look { label: "solid", layout: &model_layout, module: &model_module, entries: ["vs_model", "fs_model"], buffers: &copies, cover: false }),
@@ -142,6 +164,7 @@ impl Pipelines {
                 entries: ["vs_model", if samples > 1 { "fs_cover" } else { "fs_cut" }], buffers: &copies, cover: samples > 1,
             }),
             tile_shadow: cast("tile shadow", &tile_shadow, &tile_module, "vs_tile_shadow", None, &tiles),
+            trim_shadow: cast("trim shadow", &tile_shadow, &trim_module, "vs_trim", None, &slabs),
             solid_shadow: cast("solid shadow", &model_shadow, &model_module, "vs_model", None, &copies),
             holed_shadow: cast("holed shadow", &model_shadow, &model_module, "vs_model", Some("fs_model_shadow"), &copies),
             #[cfg(feature = "inspector")]
@@ -153,6 +176,7 @@ impl Pipelines {
             frame,
             shadow,
             tile,
+            designs,
         }
     }
 }

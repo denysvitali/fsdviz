@@ -133,7 +133,7 @@ mod tests {
         Triangles {
             vertices: vec![v(-40, 70_000, 0, 0), v(-40, 70_000, 9000, 0), v(300, 12, 9000, 500), v(300, 12, 0, 500)],
             indices: vec![0, 1, 2, 0, 2, 3],
-            runs: vec![Run { vertices: 4, rgb: 0xc0b0a0 }],
+            runs: vec![Run { vertices: 4, rgb: 0xc0b0a0, ..Default::default() }],
         }
     }
 

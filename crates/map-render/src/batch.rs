@@ -1,6 +1,6 @@
-//! Copies of models: which level of detail each needs, in one list per model
-//! and level for the whole view.
-use crate::models::{usual, LODS, MODELS, PIXELS};
+//! Copies of models: which level of detail each needs, in one list per form of
+//! a model and level for the whole view.
+use crate::models::{form, usual, COUNT, LODS, MODELS, PIXELS};
 use crate::view::{Frustum, Pose};
 use crate::wire::{put, take};
 use glam::{DVec3, Vec3};
@@ -30,6 +30,27 @@ struct Chunk {
     copies: Range<usize>,
 }
 
+/// A tile's own place, and where its units lie about it.
+#[derive(Clone, Copy)]
+pub struct Site {
+    pub pose: Pose,
+    corners: [(DVec3, DVec3); 4],
+}
+
+impl Site {
+    /// `base` in metres above sea level.
+    pub fn new(id: TileId, base: f64) -> Self {
+        let (lat, lon) = id.at(0.5, 0.5);
+        Self { pose: Pose { origin: geo::ecef(lat, lon, base), axes: geo::axes(lat, lon) }, corners: id.corners().map(|(p, up)| (p + up * base, up)) }
+    }
+
+    pub fn relative(&self, at: [i32; 3]) -> Vec3 {
+        let [u, v] = [at[0], at[1]].map(|v| f64::from(v) / RENDER_EXTENT);
+        let c = self.corners.map(|(p, up)| p + up * (f64::from(at[2]) * 1e-3));
+        self.pose.relative(c[0].lerp(c[1], u).lerp(c[2].lerp(c[3], u), v))
+    }
+}
+
 /// The copies of one tile, relative to its middle.
 #[derive(Clone)]
 pub struct Copies {
@@ -41,18 +62,11 @@ pub struct Copies {
 }
 
 impl Copies {
-    pub fn new(id: TileId, base: f64, groups: &[(Model, Vec<Copy>)]) -> Option<Self> {
-        let (lat, lon) = id.at(0.5, 0.5);
-        let pose = Pose { origin: geo::ecef(lat, lon, base), axes: geo::axes(lat, lon) };
-        let corners = id.corners().map(|(p, up)| (p + up * base, up));
-        let place = |c: &Copy| {
-            let [u, v] = [c.at[0], c.at[1]].map(|v| f64::from(v) / RENDER_EXTENT);
-            let c = corners.map(|(p, up)| p + up * (f64::from(c.at[2]) * 1e-3));
-            c[0].lerp(c[1], u).lerp(c[2].lerp(c[3], u), v)
-        };
-        let mut out = Self { pose, centre: Vec3::ZERO, radius: 0., chunks: vec![], all: vec![] };
+    pub fn new(site: &Site, groups: &[(Model, Vec<Copy>)]) -> Option<Self> {
+        let mut out = Self { pose: site.pose, centre: Vec3::ZERO, radius: 0., chunks: vec![], all: vec![] };
         for (model, copies) in groups {
             let Some(index) = MODELS.iter().position(|m| m == model) else { continue };
+            let plant = matches!(model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm | Model::Shrub);
             // Along a Z-order curve neighbours stay together.
             let mut order: Vec<&Copy> = copies.iter().collect();
             order.sort_by_cached_key(|c| interleave(c.at[0]) | interleave(c.at[1]) << 1);
@@ -61,10 +75,12 @@ impl Copies {
                 let first = out.all.len();
                 out.all.extend(part.iter().map(|c| {
                     let mm = |v: i32, usual: i32| (if v > 0 { v } else { usual }).min(0xffff) as u32;
-                    let yaw = (f64::from(c.yaw) * 1e-3 / std::f64::consts::TAU).rem_euclid(1.);
                     let seed = (c.at[0] as u32).wrapping_mul(0x9e37_79b1) ^ (c.at[1] as u32).wrapping_mul(0xc2b2_ae3d);
+                    // A plant's own heading isn't known.
+                    let turned = if plant { f64::from(seed >> 8) * 1e-3 } else { 0. };
+                    let yaw = ((f64::from(c.yaw) * 1e-3 + turned) / std::f64::consts::TAU).rem_euclid(1.);
                     Instance {
-                        foot: pose.relative(place(c)).to_array(),
+                        foot: site.relative(c.at).to_array(),
                         turn: (yaw * 65536.) as u32 & 0xffff | mm(c.height, height) << 16,
                         width: mm(c.width, width) | (seed ^ seed >> 15) << 16,
                     }
@@ -119,7 +135,7 @@ fn sphere(copies: &[Instance]) -> (Vec3, f32) {
 
 /// The lists of one pass.
 pub struct Lists {
-    pub lists: [[Vec<Instance>; LODS]; MODELS.len()],
+    pub lists: [[Vec<Instance>; LODS]; COUNT],
 }
 
 /// How large a metre looks.
@@ -160,7 +176,7 @@ impl Lists {
                 let size = (copy.turn >> 16).max(copy.width & 0xffff) as f32 * 1e-3;
                 let seen = pixels(size, foot.length().max(0.1));
                 let Some(lod) = PIXELS.iter().position(|p| seen >= *p) else { continue };
-                self.lists[*model][lod].push(Instance { foot: foot.to_array(), ..*copy });
+                self.lists[form(*model, (copy.width & 0xffff) as f32 * 1e-3, copy.width >> 16)][lod].push(Instance { foot: foot.to_array(), ..*copy });
             }
         }
     }
@@ -176,23 +192,23 @@ mod tests {
         let id = TileId { z: 16, x: 34397, y: 23314 };
         let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0 };
         let copies: Vec<_> = (0..100).map(|i| copy(i * 650, 60_000 - i * 590)).collect();
-        let tile = Copies::new(id, 270., &[(Model::TreeBroadleaf, copies.clone())]).unwrap();
+        let tile = Copies::new(&Site::new(id, 270.), &[(Model::TreeBroadleaf, copies.clone())]).unwrap();
         assert_eq!((tile.all.len(), tile.chunks.len()), (100, 3));
         let exact = id.place(0., 60_000. / 65536., 272.5);
         assert!(tile.all.iter().any(|c| (tile.pose.world(Vec3::from(c.foot).as_dvec3()) - exact).length() < 1e-3));
-        assert_eq!((tile.all[0].turn & 0xffff, tile.all[0].turn >> 16, tile.all[0].width & 0xffff), (16386, 9000, 6500));
+        assert_eq!((tile.all[0].turn >> 16, tile.all[0].width & 0xffff), (9000, 6500));
 
         let (lat, lon) = id.at(-0.01, 0.95);
         let view = View { pose: Pose::new(lat, lon, 274.), heading: 0.75, pitch: 0., fov: 1., size: [800, 600], above: 1.6 };
         let mut lists = Lists::default();
         lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()));
-        let counts: Vec<_> = lists.lists[0].iter().map(Vec::len).collect();
+        let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
         // Turned away, and far enough for whole chunks to be behind.
         let (lat, lon) = id.at(-0.5, 1.5);
         let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };
         lists.clear();
         lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()));
-        assert!(lists.lists[0].iter().all(Vec::is_empty));
+        assert!(lists.lists[..4].iter().flatten().all(Vec::is_empty));
     }
 }
