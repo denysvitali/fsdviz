@@ -5,6 +5,12 @@ use crate::log::model::{ObsPoint, Scan};
 const ORANGE: u32 = 0xffa500;
 const SPEED: f64 = 5.;
 
+/// North at `SPEED`, on a road that ends 6 m to the right. Every 1.2 s the
+/// returns off what stands within 25 m, `(east, north, height)`.
+fn drive(seconds: f64, returns: &[(f64, f64, f32)], also: impl FnMut(&mut Log, f64)) -> Log {
+    drive_lit(seconds, returns, 2., also)
+}
+
 /// One literal run is a valid block.
 fn pack(raster: impl Iterator<Item = u8>) -> Vec<u8> {
     let mut packed = vec![0xf0];
@@ -14,19 +20,18 @@ fn pack(raster: impl Iterator<Item = u8>) -> Vec<u8> {
     packed
 }
 
-/// North at `SPEED`, on a road that ends 6 m to the right. Every 1.2 s the
-/// returns off what stands within 25 m, `(east, north, height)`.
-fn drive(seconds: f64, returns: &[(f64, f64, f32)], mut also: impl FnMut(&mut Log, f64)) -> Log {
+/// The dense edge raster shows only what is more than `lit` metres right.
+fn drive_lit(seconds: f64, returns: &[(f64, f64, f32)], lit: f64, mut also: impl FnMut(&mut Log, f64)) -> Log {
     let mut log = Log::default();
-    // Road up to 6 m right.
-    let area = pack((0..COUNT).map(|i| if (i % WIDTH) as f64 > COL + 6. * SCALE { 240 } else { 0 }));
+    let from = |right: f64, value: u8| pack((0..COUNT).map(move |i| if (i % WIDTH) as f64 > COL + right * SCALE { value } else { 0 }));
+    let (dense, area) = (from(lit, 200), from(6., 240));
     for i in 0..(seconds * 50.) as usize {
         let t = i as f64 * 0.02;
         let north = SPEED * t;
         add_pose(&mut log.poses, t, 1, 0., north as f32, std::f32::consts::FRAC_PI_2);
         if i % 10 == 5 {
-            let area = log.blobs.add(&area);
-            log.raster.push(t, Scan { frame: 0, value: area, area: Some(area), feature: None });
+            let (value, area) = (log.blobs.add(&dense), log.blobs.add(&area));
+            log.raster.push(t, Scan { frame: 0, value, area: Some(area), feature: None });
         }
         if i % 60 == 20 {
             also(&mut log, t);
@@ -58,7 +63,7 @@ fn seen(log: &Log, time: f64) -> Vec<Thing> {
 fn a_row_of_posts_stands_where_it_was_seen() {
     let row: Vec<_> = [16., 20., 24.].into_iter().flat_map(|y| post(2.2, y)).collect();
     let log = drive(8., &row, |_, _| {});
-    // One packet will do.
+    // One packet will do if the raster has it all along.
     assert!(seen(&log, 0.4).is_empty());
     assert_eq!(seen(&log, 0.6).len(), 3);
     let things = seen(&log, 3.);
@@ -67,6 +72,28 @@ fn a_row_of_posts_stands_where_it_was_seen() {
         assert!(t.centre.distance(DVec2::new(north - 15., -2.2)) < 0.15, "{t:?}");
         assert!(t.size[0] < 0.6 && (0.9..1.2).contains(&t.size[2]), "{t:?}");
     }
+}
+
+#[test]
+fn what_only_some_rasters_show_takes_two_packets() {
+    let row = post(2.2, 31.);
+    let mut log = drive(5., &row, |_, _| {});
+    let mut scans = Log::default().raster;
+    let blank = log.blobs.add(&pack((0..COUNT).map(|_| 0)));
+    for j in 0..log.raster.len() {
+        let scan = *log.raster.value(j);
+        scans.push(log.raster.time(j), Scan { value: if j % 3 == 0 { blank } else { scan.value }, ..scan });
+    }
+    log.raster = scans;
+    assert!(seen(&log, 2.7).is_empty());
+    assert_eq!(seen(&log, 3.).len(), 1);
+}
+
+#[test]
+fn what_the_dense_raster_never_shows_is_nothing() {
+    let row = post(2.2, 16.);
+    assert_eq!(seen(&drive_lit(4., &row, 1., |_, _| {}), 3.).len(), 1);
+    assert!(seen(&drive_lit(4., &row, 4., |_, _| {}), 3.).is_empty());
 }
 
 #[test]
@@ -119,7 +146,7 @@ fn a_vehicle_tracked_now_and_then_is_no_thing() {
 
 #[test]
 fn what_the_car_drove_through_was_not_there() {
-    let log = drive(9., &post(0., 26.), |_, _| {});
+    let log = drive_lit(9., &post(0., 26.), -2., |_, _| {});
     assert_eq!(seen(&log, 4.).len(), 1);
     for t in [5., 5.5, 6.3, 6.6, 8.] { assert!(seen(&log, t).is_empty(), "{t}"); }
 }

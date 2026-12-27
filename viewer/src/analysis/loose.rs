@@ -28,6 +28,14 @@ const LOW: f32 = 0.15;
 const CELL: f64 = 0.4;
 /// Returns it takes.
 const RETURNS: usize = 8;
+/// The dense edge raster comes six times as often as packets, so it tells
+/// sooner what stays. This share of the rasters has to show a thing: nearly
+/// all of them if only one packet has it so far.
+const SEEN: f32 = 0.25;
+const SURE: f32 = 0.95;
+/// From this value on, and this many cells around, a raster shows something.
+const LIT: u8 = 32;
+const SPREAD: usize = 2;
 /// So much of a group has to stand on the road: the rest is the roadside's.
 const ON_ROAD: f64 = 0.7;
 /// Longer ones are fences, metres.
@@ -72,6 +80,10 @@ struct Return {
     height: f32,
     road: bool,
     near: bool,
+    /// The share of the rasters since the packet before that show it.
+    seen: f32,
+    /// The number of its packet.
+    packet: usize,
 }
 
 /// Where a road user is: the middle, its direction and half its size.
@@ -134,7 +146,8 @@ pub struct Loose {
 
 impl Loose {
     /// The things to draw at `time`, in the car frame of `now`. Not where a
-    /// road user is by now, nor where the car itself is or was.
+    /// road user is by now, nor where the car itself is or was. What stands
+    /// on the planned path shows.
     pub fn around(&mut self, log: &Log, time: f64, now: &PoseSample) -> Vec<Thing> {
         let turn = DVec2::from_angle(-now.heading);
         self.at(log, time);
@@ -208,9 +221,28 @@ impl Loose {
         packet.returns.extend(near.iter().map(|p| {
             let at = plane(&pose, DVec2::new(p.x.into(), p.y.into()));
             let road = pixel(local(&taken, at)).is_some_and(|[u, v]| self.pixels[v * WIDTH + u] < 120);
-            Return { at, height: p.z, road, near: p.x.hypot(p.y) < NEAR }
+            Return { at, height: p.z, road, near: p.x.hypot(p.y) < NEAR, seen: 0., packet: i }
         }));
+        let mut looks = 0.;
+        for j in (0..=scan).rev().take_while(|&j| log.raster.time(j) > time - GONE) {
+            match unpack_channel(log, j, ScanChannel::Pixels, &mut self.pixels) {
+                Ok(true) => {}
+                Err(RasterError::Pending) => return None,
+                Ok(false) | Err(RasterError::Malformed) => continue,
+            }
+            let Some(taken) = pose_at(poses, log.raster.time(j) - LAG).filter(|p| p.heading.is_finite()) else { continue };
+            looks += 1.;
+            for r in &mut packet.returns { r.seen += f32::from(self.lit(local(&taken, r.at))); }
+        }
+        for r in &mut packet.returns { r.seen /= f32::max(looks, 1.); }
         Some(packet)
+    }
+
+    /// Whether the dense edge raster shows something at `p`.
+    fn lit(&self, p: DVec2) -> bool {
+        let Some([u, v]) = pixel(p) else { return false };
+        let columns = u.saturating_sub(SPREAD)..(u + SPREAD + 1).min(WIDTH);
+        (v.saturating_sub(SPREAD)..(v + SPREAD + 1).min(HEIGHT)).any(|v| self.pixels[v * WIDTH..][columns.clone()].iter().any(|&x| x >= LIT))
     }
 
     /// Groups the returns so far into things.
@@ -269,10 +301,13 @@ fn cell(p: DVec2) -> [i32; 2] {
     (p / CELL).floor().to_array().map(|v| v as i32)
 }
 
-/// Whether returns are off something on the road. One packet will do.
+/// Whether returns are off something that stays, on the road.
 fn stands(found: &[Return]) -> bool {
     let n = found.len();
-    n >= RETURNS && found.iter().filter(|r| r.road).count() as f64 >= ON_ROAD * n as f64
+    let road = found.iter().filter(|r| r.road).count();
+    let seen: f32 = found.iter().map(|r| r.seen).sum();
+    let least = if found.iter().any(|r| r.packet != found[0].packet) { SEEN } else { SURE };
+    n >= RETURNS && road as f64 >= ON_ROAD * n as f64 && seen >= least * n as f32
 }
 
 /// The boxes that a group of returns fills, halved at most `times` times.
