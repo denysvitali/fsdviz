@@ -1,13 +1,16 @@
-//! Compare road edges at the same place in the pose plane. The previous
-//! two *unfiltered* fits vote with the new one. A corrected edge is never
+//! Compare road edges at the same place in the pose plane. Only raw
+//! fits vote with the latest observation. A corrected edge is never
 //! fed back as evidence, so a seek can reproduce the whole decision.
 use super::evidence::{CELL, SIZE};
 use super::outline::Lip;
+use crate::analysis::geometry::smoothstep;
 use glam::Vec2;
 use std::collections::VecDeque;
 
-/// The two states used for drawing and the two preceding the first.
-pub(super) const SCANS: usize = 4;
+/// Retain a second of fits at scan rate. A seek also needs both states
+/// being drawn, including the complete history of the older one.
+const HISTORY: usize = 5;
+pub(super) const SCANS: usize = HISTORY + 2;
 /// Don't borrow from across a break in the scans, or from the far side
 /// of a narrow island. Metres, seconds.
 const REACH: f32 = 1.5;
@@ -85,9 +88,10 @@ pub(super) struct Recent(VecDeque<Profile>);
 impl Recent {
     pub fn update(&mut self, corner: [i32; 2], time: f64, lines: &mut [Vec<Lip>]) {
         let latest = Profile::new(corner, time, lines);
-        if self.0.len() == 2 {
-            let a = self.0.pop_front().unwrap();
-            let b = &self.0[0];
+        let n = self.0.len();
+        if n >= 2 {
+            let a = &self.0[n - 2];
+            let b = &self.0[n - 1];
             if time - a.time <= AGE {
                 let mut shifts = vec![];
                 for line in lines.iter_mut().filter(|l| l.len() >= 3) {
@@ -106,18 +110,33 @@ impl Recent {
                         let offset = |q: Lip| (q.at - p.at).dot(normal);
                         let close = |q: Lip| offset(q).abs() <= CLOSE;
                         let low = |q: Lip| q.height <= 0.3;
-                        // A genuine step reaches its new position on the
-                        // third fit. A single bad fit is shared across the
-                        // three, even if the oldest cannot see the edge yet.
+                        // Only low edges share the longer window. A clear
+                        // raised lip, like a wall, settles on the third fit.
                         if low(p) && low(last) {
-                            let shift = match first.filter(|&q| low(q)) {
-                                Some(q) => (offset(last) + offset(q)) / 3.,
-                                None => offset(last) / 2.,
-                            };
+                            let mut sum = offset(last);
+                            let mut weight = 2.;
                             // The summed grid is centred on the rear axle.
                             // Beside the body, prioritise the current fit:
                             // an old curb must not slide under the vehicle.
                             let far = ((p.at.length() - 4.) / 4.).clamp(0., 1.);
+                            if let Some(q) = first.filter(|&q| low(q)) {
+                                sum += offset(q);
+                                weight += 1.;
+                                // The drivable outline can rock for several
+                                // scans before a raised lip pins it down.
+                                // Fade the older votes, stopping at a break.
+                                let support = far * (1. - smoothstep(p.height, 0., 0.1));
+                                for (k, state) in self.0.iter().rev().enumerate().skip(2) {
+                                    let age = (time - state.time) as f32;
+                                    let w = support * (1. - smoothstep(k as f32, 1., HISTORY as f32))
+                                        * (1. - smoothstep(age, 1., AGE as f32));
+                                    if w <= 0. { break; }
+                                    let Some(older) = state.sample(corner, p.at, along).filter(|&q| low(q)) else { break };
+                                    sum += w * offset(older);
+                                    weight += w;
+                                }
+                            }
+                            let shift = sum / weight;
                             let limit = 0.15 + 0.5 * far;
                             shifts[i] = normal * shift.clamp(-limit, limit);
                         }
@@ -150,6 +169,7 @@ impl Recent {
                 }
             }
         }
+        if n == HISTORY { self.0.pop_front(); }
         self.0.push_back(latest);
     }
 }
@@ -221,6 +241,26 @@ mod tests {
         assert!(measured.windows(2).all(|w| (w[0] - w[1]).abs() < 0.36));
         assert!(measured[..6].iter().all(|&x| x < 0.36));
         assert_eq!(measured[8], 1.);
+    }
+
+    #[test]
+    fn a_low_edge_forgets_the_same_fits_after_a_seek() {
+        let play = |from| {
+            let mut recent = Recent::default();
+            let mut positions = vec![];
+            for i in from..13 {
+                let (_, mut line) = edge(i, 0.);
+                for p in &mut line { p.at = Vec2::new(if i < 6 { 0. } else { 0.6 }, p.at.y + 12.); }
+                let mut lines = [line];
+                recent.update([0; 2], f64::from(i) * 0.2, &mut lines);
+                positions.push(lines[0][12].at.x);
+            }
+            positions
+        };
+        let all = play(0);
+        assert!(all[8] > 0.3 && all[8] < 0.6);
+        assert_eq!(all[11], 0.6);
+        assert_eq!(all[8..], play(3)[HISTORY..]);
     }
 
     #[test]

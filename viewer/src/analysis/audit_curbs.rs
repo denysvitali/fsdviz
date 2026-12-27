@@ -21,6 +21,8 @@ pub struct Curbs {
     peak_time: Option<f64>,
     jumps: Vec<f64>,
     reversals: Vec<f64>,
+    traces: Vec<Value>,
+    peak_trace: Option<Value>,
 }
 
 struct Probe {
@@ -31,6 +33,7 @@ struct Probe {
     low: f64,
     high: f64,
     direction: i8,
+    samples: Vec<[f64; 2]>,
 }
 
 type States = [Option<(Rc<Roadside>, f32)>; 2];
@@ -107,21 +110,48 @@ impl Curbs {
             x.abs() <= 14. && (-30. ..=3.).contains(&z)
         };
         let mut peak: f64 = 0.;
-        let mut reversal = false;
+        let mut retained = 0;
+        let mut jump = None;
+        let mut turn = None;
         self.probes.retain_mut(|probe| {
             if !near(probe.at) { return false; }
             let Some(x) = probe.sample(&states) else { return false };
             self.comparisons += 1;
-            peak = peak.max((probe.offset - x).abs());
-            reversal |= probe.moved(x);
+            let step = (probe.offset - x).abs();
+            let back = probe.moved(x);
+            probe.samples.push([time, x]);
+            if step > peak { jump = Some(retained); }
+            if back && turn.is_none() { turn = Some(retained); }
+            peak = peak.max(step);
+            retained += 1;
             true
         });
+        // The largest jump and the first reversal can be on different
+        // edges. Capture each section once, through the event only.
+        // Keep the peak even below the flag threshold for comparisons.
+        if peak > self.peak { self.peak_trace = None; }
+        let jump = jump.filter(|_| peak >= CHANGE || peak > self.peak);
+        for i in jump.into_iter().chain(turn.filter(|&i| Some(i) != jump)) {
+            let p = &self.probes[i];
+            let point = p.at + p.tangent.perp() * p.offset;
+            let [right, behind] = car.to_scene([point.x, -point.y]);
+            let step = (p.offset - p.samples[p.samples.len() - 2][1]).abs();
+            let trace = json!({
+                "time_s": time, "right_m": right, "ahead_m": -behind,
+                "reversal": turn == Some(i), "step_m": step, "samples": p.samples,
+            });
+            if step >= CHANGE || turn == Some(i) {
+                self.traces.push(trace);
+            } else {
+                self.peak_trace = Some(trace);
+            }
+        }
         if peak > self.peak {
             self.peak = peak;
             self.peak_time = Some(time);
         }
         if peak >= CHANGE { self.jumps.push(time); }
-        if reversal { self.reversals.push(time); }
+        if turn.is_some() { self.reversals.push(time); }
 
         // Add sections as the car drives into view. Initialise at the
         // blended position so a probe born mid-transition has no fake jump.
@@ -130,9 +160,10 @@ impl Curbs {
                 let at = (a + b) * 0.5;
                 if !near(at) || self.probes.iter().any(|p| p.at.distance_squared(at) < 4.) { continue; }
                 let Some(tangent) = (b - a).try_normalize() else { continue };
-                let mut p = Probe { at, tangent, offset: 0., low: 0., high: 0., direction: 0 };
+                let mut p = Probe { at, tangent, offset: 0., low: 0., high: 0., direction: 0, samples: vec![] };
                 if let Some(x) = p.sample(&states) {
                     (p.offset, p.low, p.high) = (x, x, x);
+                    p.samples.push([time, x]);
                     self.probes.push(p);
                 }
             }
@@ -140,8 +171,10 @@ impl Curbs {
         self.frames += usize::from(!self.probes.is_empty());
     }
 
-    pub fn finish(self) -> Value {
+    pub fn finish(mut self) -> Value {
+        self.traces.extend(self.peak_trace);
         json!({
+            "traces": self.traces,
             "frames": self.frames, "comparisons": self.comparisons,
             "peak_m": (self.comparisons > 0).then_some(self.peak), "peak_time_s": self.peak_time,
             "jumps": self.jumps.len(), "jump_times_s": self.jumps,
@@ -174,6 +207,18 @@ mod tests {
     }
 
     #[test]
+    fn small_steps_keep_one_peak_without_a_flag() {
+        let mut c = Curbs::default();
+        for (i, x) in [4., 4.1, 4.4, 4.5].into_iter().enumerate() {
+            c.frame(i as f64 * 0.1, PoseSample { heading: std::f64::consts::FRAC_PI_2, ..PoseSample::default() }, [None, Some((edge(x, 0.), 1.))]);
+        }
+        let summary = c.finish();
+        assert_eq!(summary["jumps"], 0);
+        assert_eq!(summary["traces"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["traces"][0]["time_s"], 0.2);
+    }
+
+    #[test]
     fn gradual_reversal_jump_then_gap() {
         let car = PoseSample { heading: std::f64::consts::FRAC_PI_2, ..PoseSample::default() };
         let mut c = Curbs::default();
@@ -186,6 +231,14 @@ mod tests {
         assert_eq!(c.jumps.len(), 1);
         assert_eq!(c.reversals.len(), 2);
         assert_eq!(c.peak, 0.5);
+        let event = &c.traces[0];
+        assert_eq!(event["reversal"], true);
+        assert!((event["right_m"].as_f64().unwrap() - 4.5).abs() < 1e-8);
+        let samples = event["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 7);
+        assert_eq!(samples[0][1], 0.);
+        assert_eq!(samples[6][1].as_f64().unwrap().abs(), 0.5);
+        assert!(c.traces.iter().all(|e| e["time_s"].as_f64().unwrap() < 0.8));
         assert!(Curbs::default().finish()["peak_m"].is_null());
     }
 }

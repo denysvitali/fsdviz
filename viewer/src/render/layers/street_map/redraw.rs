@@ -46,6 +46,7 @@ pub(super) struct Redraw {
     route: Vec<Vec2>,
     /// The decks above the ground, and the bridges at its level.
     overhead: [Vec<Vec<Vec2>>; 2],
+    tunnels: Vec<([Vec2; 2], f32)>,
     highways: Vec<raster::Segment>,
     roads: Option<raster::Drawing>,
     walks: Vec<Piece>,
@@ -77,6 +78,7 @@ impl Redraw {
         Self {
             grid, anchor, source, networks,
             overhead: overhead.about(anchor),
+            tunnels: overhead.tunnels(anchor),
             pixels: vec![0; SIZE * SIZE],
             islands: vec![0; SIZE * SIZE],
             refuges: vec![],
@@ -245,7 +247,8 @@ impl Redraw {
             }
             if s.class >= Class::Trunk { self.highways.extend_from_slice(&segments[first..]); }
         }
-        let decks = Decks::new(joined.into_iter().filter(|s| s.on_grid(self.grid)).map(|s| ([s.a, s.b], s.half)));
+        let spans = joined.into_iter().filter(|s| s.on_grid(self.grid)).map(|s| ([s.a, s.b], s.half));
+        let decks = Decks::new(spans.chain(self.tunnels.drain(..)));
         for tile in &mut self.networks {
             let back = model(tile.id).inverse();
             tile.cuts = cuts.placed(|p| point(&back, p));

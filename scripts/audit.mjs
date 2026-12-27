@@ -101,6 +101,27 @@ function timeline({ frames, curbs, start }) {
     }</g>`).join("")}</svg>`;
 }
 
+// A section stays fixed in world coordinates. Show the movement from its
+// first observation and the car-relative location at the flagged frame.
+function curbTrace({ samples, time_s, right_m, ahead_m, reversal, step_m }) {
+  const [[first, origin]] = samples;
+  const values = samples.map(([, x]) => x - origin);
+  const span = Math.max(0.5, ...values.map(Math.abs));
+  const points = samples.map(([t], i) => {
+    const u = 6 + (t - first) / (time_s - first) * 246;
+    return [u.toFixed(1), (48 - values[i] * 40 / span).toFixed(1)];
+  });
+  const location = (n, positive, negative) => Math.abs(n).toFixed(1) + " m " + (n >= 0 ? positive : negative);
+  const events = [step_m >= 0.5 && "Jump", reversal && "Reversal"].filter(Boolean).join(" + ") || "Peak step";
+  return `<figure style="margin:1em 0"><figcaption><b>${events} at ${time_s.toFixed(2)} s</b><br>
+    ${location(right_m, "right", "left")} · ${location(ahead_m, "ahead", "behind")}</figcaption>
+    <svg width="258" viewBox="0 0 258 96" role="img" aria-label="Lateral movement from first observation">
+      <path d="M6 48H252" stroke="#acbfc9" stroke-dasharray="4 2"/>
+      <polyline points="${points.join(" ")}" fill="none" stroke="${reversal ? "#b12757" : "#cd6200"}" stroke-width="2"/>
+      <circle cx="252" cy="${points.at(-1)[1]}" r="3" fill="#183344"/>
+    </svg><br>${(time_s - first).toFixed(2)} s · ±${span.toFixed(2)} m scale · ${step_m.toFixed(2)} m last step</figure>`;
+}
+
 export function review(report, links) {
   const rows = report.drives.flatMap(d => (d.windows ?? []).map(w => ({ ...w, file: d.file + (d.status === "partial" ? " (partial)" : "") })));
   rows.sort((a, b) => b.curbs.reversals - a.curbs.reversals || flags(b).length - flags(a).length || b.curbs.jumps - a.curbs.jumps);
@@ -115,11 +136,12 @@ export function review(report, links) {
     const event = c.reversal_times_s[0] ?? c.jump_times_s[0] ?? m.evidence?.find(e => ["footprint", "unmarked", "nearby-marked", "unmatched"].includes(e.kind))?.t ?? w.start + 2.5;
     const fix = frames.filter(f => Number.isFinite(f.lat)).sort((a,b) => Math.abs(a.t-event) - Math.abs(b.t-event))[0];
     const link = links && fix ? mapLinks([fix.lat, fix.lon, fix.heading], { compare: false }) : "";
-    const evidence = { curbs: c, map: m };
+    const { traces = [], ...curbs } = c;
+    const evidence = { curbs, map: m };
     return `<tr><td>${escape(w.file)}<br>${w.start.toFixed(3)}–${(w.start+5).toFixed(3)} s<br>${link}
       <td>${c.comparisons ? `${c.reversals} reversals · ${c.jumps} jumps<br>${c.peak_m.toFixed(2)} m peak` : "No curb comparison"}
       <td>${timeline(w)}<br>${c.frames} curb · ${frames.filter(f => f.crossingCoverage).length} paint · ${m.gpsFrames} GPS<br>OSM ${m.status}
-      <td><details><summary>${flags(w).join(", ") || "Details"}</summary><pre>${escape(JSON.stringify(evidence, null, 2))}</pre></details>`;
+      <td><details><summary>${flags(w).join(", ") || "Details"}</summary>${traces.map(curbTrace).join("")}<pre>${escape(JSON.stringify(evidence, null, 2))}</pre></details>`;
   }).join("");
   return `<!doctype html><meta charset="utf-8"><meta name="${marker}"><meta name="referrer" content="no-referrer">
 <title>Drive audit</title><style>section{display:flex;flex-wrap:wrap;gap:1em;background:#eef7f6;padding:1em}strong{display:block;font-size:1.4em;color:#17665f}body{font:15px/1.5 system-ui;margin:3%;color:#183344}th{background:#edf1f4}td:first-child{overflow-wrap:anywhere;max-width:28em}tr:hover{background:#fafafa}table{border-collapse:collapse;width:100%}td,th{padding:.7em;border-bottom:1px solid #ccc;text-align:left;vertical-align:top}summary{cursor:pointer;color:#07668d}pre{max-width:36em;overflow:auto}</style>

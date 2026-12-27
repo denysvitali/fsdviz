@@ -497,6 +497,11 @@ fn a_refuge_is_kerbed_and_a_speck_is_not_drawn() {
     let refuge = island(Vec2::new(0.9, 2.5));
     assert!(refuge.lines.len() == 1 && refuge.lines[0].iter().all(|p| p.sure > 0.9 && p.kerb > 0.9));
     assert!(island(Vec2::new(0.35, 2.5)).lines.iter().flatten().all(|p| p.sure < 0.1 && p.kerb < 0.1));
+    // Wide enough in the original raster, but the fitted loop collapses
+    // below the minimum footprint. Do not show its tip as a moving curb.
+    let narrow = island(Vec2::new(0.6, 2.5));
+    assert_eq!(narrow.lines.len(), 1);
+    assert!(narrow.lines[0].iter().all(|p| p.sure == 0. && p.kerb == 0.));
     // A large one is planted unless its own returns show a kerb.
     assert!(island(Vec2::splat(4.)).lines[0].iter().any(|p| p.kerb > 0.9));
 }

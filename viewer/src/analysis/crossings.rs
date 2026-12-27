@@ -56,6 +56,22 @@ impl Stripe {
         [-0.5, 0.5].map(|k| k * self.span).map(|v| [self.x - self.s * v, self.z + self.c * v])
     }
 
+    /// A mapped width can extend onto a pavement or across a refuge.
+    /// Require a confident return at two places along the same edge of
+    /// the bar so one noisy cell cannot break up a row.
+    fn off_road(&self, area: &[u8]) -> bool {
+        let off = |[x, z]: [f64; 2]| {
+            let (u, v) = (js_round(COL + x * SCALE), js_round(ROW + z * SCALE));
+            (0. ..WIDTH as f64).contains(&u) && (0. ..HEIGHT as f64).contains(&v)
+                && area.get(v as usize * WIDTH + u as usize).is_some_and(|&n| n >= super::surface::CERTAIN)
+        };
+        let [a, b, c, d] = self.corners();
+        [[a, b], [c, d]].into_iter().any(|[p, q]| {
+            let middle = [(p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5];
+            [p, middle, q].into_iter().filter(|&v| off(v)).count() >= 2
+        })
+    }
+
     /// The four corners (u−v−, u−v+, u+v−, u+v+; triangles 0-1-2, 2-1-3).
     pub fn corners(&self) -> [[f64; 2]; 4] {
         let at = |u: f64, v: f64| [self.x + self.c * u - self.s * v, self.z + self.s * u + self.c * v];
@@ -363,7 +379,7 @@ impl Crossings {
 
     /// Mapped paint on the approach lane only. Keep it out of the scan
     /// votes: the first confirmed observation always replaces the map.
-    pub fn fill_mapped(&mut self, zebras: &[Zebra], car: &PoseSample, scan: &PoseSample, out: &mut Vec<Stripe>) {
+    pub fn fill_mapped(&mut self, zebras: &[Zebra], car: &PoseSample, scan: &PoseSample, area: Option<&[u8]>, out: &mut Vec<Stripe>) {
         let mut next = Vec::new();
         let to_scan = relative(Some(car), Some(scan));
         let observed = out.len();
@@ -390,15 +406,26 @@ impl Crossings {
             // Allow GPS error against a measured row. Overlapping tiles
             // repeat the same map point much more precisely.
             if out.iter().enumerate().any(|(i, b)| {
-                let depth = (centre.x - b.x) * centre.s - (centre.z - b.z) * centre.c;
-                depth.abs() < if i < observed { 8. } else { 4. }
+                let (dx, dz) = (centre.x - b.x, centre.z - b.z);
+                let depth = (dx * centre.s - dz * centre.c).abs();
+                let across = (dx * centre.c + dz * centre.s).abs();
+                // A held crossing can be on a side street after a turn.
+                // Reserve only its actual footprint if the axes disagree.
+                let aligned = (centre.c * b.c + centre.s * b.s).abs() >= 0.7;
+                if !aligned { return depth < 2. && across < z.half + 0.5 * b.span; }
+                across < z.half + HALF_STRIPE && depth < if i < observed { 8. } else { 4. }
             }) { continue; }
-            next.push((*car, Zebra { at, along, ..z }));
+            let start = out.len();
             let count = (2. * z.half - 0.5) as i32;
             out.extend((0..count).map(|i| {
                 let u = f64::from(i) - 0.5 * f64::from(count - 1);
                 Stripe { x: centre.x + u * centre.c, z: centre.z + u * centre.s, ..centre }
-            }));
+            }).filter(|bar| area.is_none_or(|mask| !bar.off_road(mask))));
+            if out.len() - start < 3 {
+                out.truncate(start);
+            } else {
+                next.push((*car, Zebra { at, along, ..z }));
+            }
         }
         self.mapped = next;
     }
@@ -770,23 +797,72 @@ mod tests {
             Zebra { at: [5., -4.], ..z }, Zebra { along: [1., 0.], at: [0., -4.], ..z },
             Zebra { at: [0., 10.], ..z },
         ];
-        crossings.fill_mapped(&other, &car, &scan, &mut bars);
+        crossings.fill_mapped(&other, &car, &scan, None, &mut bars);
         assert!(bars.is_empty());
-        crossings.fill_mapped(&[z, z], &car, &scan, &mut bars);
+        crossings.fill_mapped(&[z, z], &car, &scan, None, &mut bars);
         assert_eq!(bars.len(), 6);
         assert_eq!(mid(&bars), [1.5, -14.]);
         let next = test_pose(0.4, 4., 0., 0., false);
         let jitter = Zebra { at: [1.7, -10.4], along: [0., 1.], ..z };
         bars.clear();
-        crossings.fill_mapped(&[jitter], &next, &car, &mut bars);
+        crossings.fill_mapped(&[jitter], &next, &car, None, &mut bars);
         assert_eq!(mid(&bars), [1.5, -12.]);
         let observed = Stripe { x: 0., z: -16., c: 1., s: 0., span: 3. };
         bars = vec![observed];
-        crossings.fill_mapped(&[jitter], &next, &car, &mut bars);
+        crossings.fill_mapped(&[jitter], &next, &car, None, &mut bars);
         assert_eq!(bars, [observed]);
         bars.clear();
-        crossings.fill_mapped(&[], &next, &car, &mut bars);
+        crossings.fill_mapped(&[], &next, &car, None, &mut bars);
         assert!(bars.is_empty());
+    }
+
+    #[test]
+    fn side_street_paint_only_blocks_a_mapped_row_where_they_overlap() {
+        let p = PoseSample::default();
+        let z = Zebra { at: [0., -12.], along: [0., -1.], half: 3.6 };
+        let side = Stripe { x: 7., z: -12., c: 0., s: 1., span: 3. };
+        for other in [side, Stripe { x: 2., z: -7., ..side }, Stripe { c: 1., s: 0., ..side }] {
+            let mut bars = vec![other];
+            Crossings::default().fill_mapped(&[z], &p, &p, None, &mut bars);
+            assert_eq!(bars.len(), 7);
+            assert_eq!(bars[0], other);
+        }
+        let mut bars = vec![Stripe { x: 4., ..side }];
+        Crossings::default().fill_mapped(&[z], &p, &p, None, &mut bars);
+        assert_eq!(bars.len(), 1);
+    }
+
+    #[test]
+    fn a_single_scan_row_cannot_trim_a_mapped_bar() {
+        let mut area = vec![0; COUNT];
+        let bar = Stripe { x: 0., z: -10., c: 1., s: 0., span: 3. };
+        let y = js_round(ROW - 11.5 * SCALE) as usize;
+        blob(&mut area, 124..131, y..y + 1);
+        assert!(!bar.off_road(&area));
+        area[js_round(ROW - 10. * SCALE) as usize * WIDTH + 128] = 220;
+        assert!(bar.off_road(&area));
+    }
+
+    #[test]
+    fn clip_mapped_bars_in_the_scan_frame_without_erasing_measured_paint() {
+        let scan = PoseSample::default();
+        let car = PoseSample { east: 3., ..scan };
+        let z = Zebra { at: [0., -12.], along: [0., -1.], half: 3.6 };
+        let mut area = vec![0; COUNT];
+        // The right kerb is only visible at the scan depth of 15 m.
+        let y = js_round(ROW - 15. * SCALE) as usize;
+        blob(&mut area, COL as usize + 5..WIDTH, y - 6..y + 7);
+        // A single contrary cell beside the leftmost stripe.
+        area[y * WIDTH + COL as usize - 8] = 240;
+        let mut bars = vec![];
+        let mut crossings = Crossings::default();
+        crossings.fill_mapped(&[z], &car, &scan, Some(&area), &mut bars);
+        assert_eq!(bars.iter().map(|s| s.x).collect::<Vec<_>>(), [-2.5, -1.5, -0.5, 0.5]);
+        area.fill(240);
+        let observed = Stripe { x: 0., z: 0., c: 1., s: 0., span: 3. };
+        bars = vec![observed];
+        crossings.fill_mapped(&[z], &car, &scan, Some(&area), &mut bars);
+        assert_eq!(bars, [observed]);
     }
 
     #[test]

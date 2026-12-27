@@ -538,17 +538,21 @@ impl PaintSlot {
         if let (Some(k), Some(scan)) = (key, key_scan) {
             if confirm {
                 bars = crossings.live(log, tl, k, &lines, scratch);
-                if let Some(p) = fitted {
-                    crossings.fill_mapped(p.zebras, p.car, &p.fit.origin, &mut bars);
-                }
-                for stripe in &bars {
-                    bar(&mut out, stripe, rules);
-                }
             } else if log.raster.value(scan.raster as usize).feature.is_some() && averages.read(ScanChannel::Feature, log, tl, k, scratch).is_ok() {
                 for stripe in crossings.stripes(scratch, &lines) {
                     bar(&mut out, &stripe, rules);
                 }
             }
+        }
+        // The fit and its kerb mask share a frame. Decode the mask once
+        // for both mapped crossings and lane paint, after the feature mask.
+        let area = scan_of.filter(|s| unpack_channel(log, s.raster as usize, ScanChannel::Area, scratch) == Ok(true))
+            .map(|_| &scratch[..]);
+        if let Some(p) = fitted.filter(|_| confirm && key.is_some()) {
+            crossings.fill_mapped(p.zebras, p.car, &p.fit.origin, area, &mut bars);
+        }
+        for stripe in &bars {
+            bar(&mut out, stripe, rules);
         }
         let matcher = other.and_then(|o| {
             let p = tl.scan(o).points?;
@@ -566,8 +570,7 @@ impl PaintSlot {
         if points.is_some() {
             let meters = origin.map_or(0.0, |o| o.meters);
             let mut strokes = if let Some(p) = fitted {
-                let area = scan_of.is_some_and(|s| unpack_channel(log, s.raster as usize, ScanChannel::Area, scratch) == Ok(true));
-                p.strokes(rules, motorway, area.then_some(&scratch[..]))
+                p.strokes(rules, motorway, area)
             } else {
                 strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live)
             };

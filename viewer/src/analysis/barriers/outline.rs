@@ -501,7 +501,14 @@ fn front(mut line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) 
 /// Third, what is high farther behind.
 fn fit(line: Vec<Vec2>, returns: &Hash, sure: impl Fn(Vec2, Vec2) -> f32) -> [Vec<Lip>; 3] {
     let looped = closed(&line);
-    let Front { line, normal, rise: kerb, lip } = front(line, returns, sure);
+    let Front { line, normal, rise: kerb, mut lip } = front(line, returns, sure);
+    // Straightening can collapse a plausible island into a sliver. Its
+    // moving tip then looks like a confident curb. Apply the same minimum
+    // footprint to the fitted outline as to the original contour.
+    if looped && speck(&line) {
+        for p in &mut lip { (p.sure, p.height, p.kerb) = (0., 0., 0.); }
+        return [lip, vec![], vec![]];
+    }
     let face = set_back(&line, |i| {
         let (p, out) = (line[i], normal[i]);
         let mut row = Spread::over(0.4, BACK);

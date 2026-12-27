@@ -160,7 +160,7 @@ fn a_slip_road_we_pass_stays_on_our_level_unless_it_passes_over_us() {
 
 #[test]
 fn the_ground_map_leaves_out_the_decks_above_us_only() {
-    let over = Overhead { anchor: (0.8, 0.1), lines: vec![vec![Vec2::new(0., -100.), Vec2::new(0., 100.)]], level: vec![], version: 0 };
+    let over = Overhead { anchor: (0.8, 0.1), lines: vec![vec![Vec2::new(0., -100.), Vec2::new(0., 100.)]], level: vec![], ..Default::default() };
     let (lat, lon) = crate::analysis::route::geographic(over.anchor, 50., 0.);
     let [lines, _] = over.about((lat, lon));
     let at = |x: f32, y: f32| Vec2::new(x - 50., y);
@@ -411,4 +411,28 @@ fn every_face_looks_outwards_and_an_interchange_fits() {
     let mesh = plan(&ways, &[], &[]).mesh();
     assert!(mesh.vertices.len() <= mesh::MAX_VERTICES && mesh.vertices.len() > 20_000, "{}", mesh.vertices.len());
     assert!(mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()));
+}
+
+#[test]
+fn surface_rails_stop_at_the_driven_tunnel_even_at_a_panel_joint() {
+    use crate::render::layers::underpass::Decks;
+    let roads = [Road { structure: true, tunnel: true, ..road(&NORTH) }];
+    let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
+    let parallel = drive(&[[20., -100.], [20., 100.]]);
+    for (route, inside) in [(drive(&NORTH), true), (parallel, false)] {
+        let works = Works::plan(std::slice::from_ref(&source), &route, true);
+        let anchor = (0.8, 0.1);
+        let over = Overhead { anchor, tunnels: works.tunnel_spans(), ..Default::default() };
+        let decks = Decks::new(over.tunnels(anchor).into_iter());
+        let rail = [Vec2::new(-20., 0.), Vec2::new(20., 0.)];
+        let mut kept = vec![];
+        decks.outside(rail, |range| kept.push(range));
+        if inside {
+            assert_eq!(kept.len(), 2);
+            assert!(kept[0][1] < 0.4 && kept[1][0] > 0.6);
+            assert!(!decks.cover(rail.map(|p| p + 210. * Vec2::Y)));
+        } else {
+            assert_eq!(kept, [[0., 1.]]);
+        }
+    }
 }

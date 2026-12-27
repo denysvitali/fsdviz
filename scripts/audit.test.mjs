@@ -47,3 +47,17 @@ test("only a complete prefix can be recovered from a truncated final block", asy
     rmSync(dir, { recursive: true });
   }
 });
+
+test("curb evidence shows a fixed section until the flagged frame", () => {
+  const curbs = { comparisons: 2, frames: 3, peak_m: 0.75, jumps: 1, reversals: 1,
+    jump_times_s: [1.2], reversal_times_s: [1.2], traces: [{
+      time_s: 1.2, right_m: -4, ahead_m: 12, step_m: 0.75, reversal: true,
+      samples: [[1, 0], [1.1, 0.5], [1.2, -0.25]],
+    }] };
+  const w = { curbs, start: 1, frames: [], map: { status: "offline", gpsFrames: 0 } };
+  const page = review({ drives: [{ file: "sample", windows: [w] }] }, false);
+  expect(page).toContain("Jump + Reversal at 1.20 s");
+  expect(page).toContain("4.0 m left · 12.0 m ahead");
+  expect(page).toContain("0.20 s · ±0.50 m scale · 0.75 m last step");
+  expect(page).toContain('points="6.0,48.0 129.0,8.0 252.0,68.0"');
+});

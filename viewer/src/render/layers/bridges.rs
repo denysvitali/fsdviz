@@ -268,6 +268,17 @@ impl Works {
         self.ours.iter().map(|&k| &self.tubes[k])
     }
 
+    /// Surface tracks must clear the actual tunnel even if the paint
+    /// network lacks it, or the short route used to draw the map misses it.
+    fn tunnel_spans(&self) -> Vec<([Vec2; 2], f32)> {
+        self.tunnels().flat_map(|tube| tube.line.windows(2).filter_map(move |w| {
+            // Overlap adjacent rectangles at bends and leave room for the
+            // width of a railway stroke at a joint.
+            let along = (w[1] - w[0]).try_normalize()?;
+            Some(([w[0] - along * 1.5, w[1] + along * 1.5], tube.room()))
+        })).collect()
+    }
+
     pub fn linings(&self) -> impl Iterator<Item = &tunnel::Tunnel> {
         self.tunnels().filter(|_| self.lined)
     }
@@ -325,7 +336,8 @@ pub struct Overhead {
     anchor: (f64, f64),
     lines: Vec<Vec<Vec2>>,
     level: Vec<Vec<Vec2>>,
-    /// Bumps when a deck becomes ours, or no longer is.
+    tunnels: Vec<([Vec2; 2], f32)>,
+    /// Bumps when a deck or tunnel becomes ours, or no longer is.
     pub version: u64,
 }
 
@@ -334,6 +346,12 @@ impl Overhead {
     pub fn about(&self, anchor: (f64, f64)) -> [Vec<Vec<Vec2>>; 2] {
         let (e, n) = local_position(anchor, self.anchor);
         [&self.lines, &self.level].map(|lines| lines.iter().map(|l| l.iter().map(|&p| p + Vec2::new(e as f32, n as f32)).collect()).collect())
+    }
+
+    pub fn tunnels(&self, anchor: (f64, f64)) -> Vec<([Vec2; 2], f32)> {
+        let (e, n) = local_position(anchor, self.anchor);
+        let by = Vec2::new(e as f32, n as f32);
+        self.tunnels.iter().map(|&(line, half)| (line.map(|p| p + by), half)).collect()
     }
 
     /// Whether the map already leaves out the decks the land is sunk below.
@@ -474,6 +492,7 @@ impl Overpasses {
         }
         // A recording knows its route from the start.
         let read = live && self.read.is_none_or(|t| !(0.0..0.25).contains(&(pose.time - t)));
+        let mut tunnel_change = false;
         if plan || read {
             self.read = Some(pose.time);
             if live {
@@ -485,6 +504,7 @@ impl Overpasses {
             if !plan {
                 let ours = tunnel::ours(&self.works.tubes, &self.works.streets, &self.route);
                 if ours != self.works.ours {
+                    tunnel_change = true;
                     self.works.ours = ours;
                     self.revision += 1;
                 }
@@ -494,12 +514,13 @@ impl Overpasses {
         if plan || read || (meters - self.asked).abs() > 2. {
             let goals = self.works.stands(&self.route, &self.owned, meters);
             let turned = !plan && goals.iter().zip(&self.goals).zip(&self.works.decks).any(|((a, b), d)| d.sunk.is_none() && a.presence != b.presence);
-            if plan || turned {
+            if plan || turned || tunnel_change {
+                let tunnels = self.works.tunnel_spans();
                 let (up, down): (Vec<_>, Vec<_>) = self.works.decks.iter().zip(&goals).partition(|(d, s)| s.presence > 0. || d.sunk.is_some());
-                let turned = turned || !self.overhead.knows(self.anchor, &self.works.decks);
+                let turned = turned || self.overhead.tunnels != tunnels || !self.overhead.knows(self.anchor, &self.works.decks);
                 let lines = up.into_iter().map(|(d, _)| d.line()).collect();
                 let level = self.works.level.iter().cloned().chain(down.into_iter().filter(|(d, _)| d.ours).map(|(d, _)| d.line())).collect();
-                self.overhead = std::rc::Rc::new(Overhead { anchor: self.anchor, lines, level, version: self.overhead.version + u64::from(turned) });
+                self.overhead = std::rc::Rc::new(Overhead { anchor: self.anchor, lines, level, tunnels, version: self.overhead.version + u64::from(turned) });
             }
             (self.goals, self.asked) = (goals, meters);
         }
