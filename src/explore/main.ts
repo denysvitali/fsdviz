@@ -36,7 +36,9 @@ root.innerHTML = `
   </section>
   <button id="forward" class="bar" aria-label="Move forward">▲</button>
   <details id="help" class="bar"><summary aria-label="Controls">?</summary>
-    <dl><dt>Drag</dt><dd>look around</dd><dt>W A S D</dt><dd>move</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
+    <dl class="touch"><dt>One finger</dt><dd>look around</dd><dt>Two fingers</dt><dd>move, pinch to come closer</dd>
+    <dt>▲</dt><dd>go ahead</dd><dt>Double-tap</dt><dd>go there</dd></dl>
+    <dl class="keys"><dt>Drag</dt><dd>look around</dd><dt>W A S D</dt><dd>move</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
     <dt>Wheel</dt><dd>speed, or zoom from above</dd><dt>Double-click</dt><dd>go there</dd><dt>Space</dt><dd>stay at eye height, on or off</dd>
     <dt>R</dt><dd>level the view</dd><dt>1–4</dt><dd>drive, street, fly, aerial</dd></dl></details>
   <footer id="credits"></footer>`;
@@ -128,7 +130,10 @@ stage.addEventListener("pointermove", (e) => {
     // Two fingers move the map and pinch. Each brings half.
     const spread = (p: { x: number; y: number }) => Math.max(20, Math.hypot(p.x - other.x, p.y - other.y));
     explorer.drag(-dx / 2 / stage.clientHeight, dy / 2 / stage.clientHeight);
-    explorer.zoom(spread(from) / spread({ x: e.clientX, y: e.clientY }));
+    // Only the aerial view zooms. Elsewhere spreading them goes ahead.
+    const closer = spread(from) / spread({ x: e.clientX, y: e.clientY });
+    if (explorer.status().mode === 4) explorer.zoom(closer);
+    else explorer.drag(0, -Math.log(closer));
   } else {
     // The world follows the finger: a drag over the height turns by the view.
     const turn = 1.05 / stage.clientHeight;

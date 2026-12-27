@@ -41,9 +41,42 @@ To add a region write its TOML file and check each provider's coverage and licen
 - **Explore Map**: `?explore` on the site, `pnpm run dev` locally with the store linked or served at `?maps=URL`.
 - **Map Inspector**: `?inspect`, a developer tool with tile borders, provenance and notes. No car build contains it.
 - **Without a window**: `cargo run --release -p map-explorer --bin map-shot`.
+- **As CI does**: `node scripts/check-explore.mjs STORE` opens the built site with the store of `map fixture`, and without any.
 - **In the car's view**: `pnpm run capture FILE --offline --maps DIR`, or `FSDVIZ_MAPS=DIR` for the native pane ([car.md](car.md)).
 
 Before publishing a new region compare it with Street View from both approaches of its main crossings and junctions. Write down the panorama's date and what differs. Street View is for looking only: nothing from it may enter a source, a rule or a test.
+
+### Controls
+
+| | Keys and mouse | Touch |
+| --- | --- | --- |
+| Look around, orbit in Aerial | drag | one finger |
+| Move | W A S D or arrows, Q E for down and up, Shift for faster | two fingers, or hold ▲ to go ahead |
+| Speed. In Aerial the distance | wheel | pinch: the distance, elsewhere goes ahead |
+| Go to a point | double-click | double-tap |
+| Drive, Street, Fly, Aerial | 1 2 3 4 | the buttons |
+| Stay at eye height, on or off | Space | |
+| Level the view, usual speed | R | |
+
+In Drive the car follows the road, and A and D choose the turn. The address keeps the place.
+
+### Performance
+
+The browser unpacks tiles in a Web Worker ([decoder.ts](../src/explore/decoder.ts)): checking, decoding, packing for the GPU and the ground's heights. The page copies the result and uploads it in parts of 256 KB, for up to 2 and 1.5 ms per frame. If the worker breaks, the page does it all itself, slower. Building the inspector's wireframe is not split.
+
+`map-shot --bench` measures processor time only. It flies 15 s at 12 m with Shift held, at first with nothing loaded, on a stand-in for the GPU that draws nothing. So these say nothing about frame rates, and a real driver's share is missing. AMD Ryzen 7 5825U limited to 4 threads, 960×540, December 2026, p50 / p95 / p99:
+
+| | ch-zurich | ch-lugano |
+| --- | --- | --- |
+| Update, ms | 0.14 / 0.22 / 0.35 | 0.12 / 0.18 / 0.39 |
+| Upload, ms | 0 / 1.6 / 7.4 | 0 / 0 / 4.3 |
+| Encode, ms | 0.44 / 0.76 / 1.0 | 0.29 / 0.50 / 0.71 |
+| All, ms | 0.61 / 2.0 / 8.0 | 0.43 / 0.83 / 4.7 |
+| Draw calls | 84 / 126 / 130 | 45 / 89 / 93 |
+| Triangles, millions | 2.1 / 3.9 / 4.6 | 0.6 / 1.7 / 1.9 |
+| Tiles on the GPU, MB | 164 | 61 |
+
+Fixed buffers and targets take another 51 MB. The upload peaks (up to 30 ms) come from the stand-in, which clears each new buffer. Writing a part takes about 0.1 ms.
 
 ## Levels
 

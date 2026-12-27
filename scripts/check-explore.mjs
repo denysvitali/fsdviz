@@ -71,18 +71,34 @@ try {
   await page.keyboard.down("w");
   await page.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, before.split(" · ")[0]);
   await page.keyboard.up("w");
+  await page.keyboard.press("Space");
+  await page.getByText("free height").waitFor();
   await page.keyboard.press("4");
   await page.locator("[data-mode='4'][aria-pressed=true]").waitFor();
   await page.waitForTimeout(1200);
   await drawn(page, "aerial");
   await page.close();
 
-  const phone = await open("?explore", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+  const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
   await drawn(phone, "phone");
-  assert(await phone.locator("#forward").isVisible());
+  const was = await place(phone);
+  const { x, y } = await phone.locator("#forward").boundingBox();
+  const touch = await phone.context().newCDPSession(phone);
+  const send = (type, ...touchPoints) => touch.send("Input.dispatchTouchEvent", { type, touchPoints });
+  await send("touchStart", { x: x + 20, y: y + 20 });
+  await phone.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, was.split(" · ")[0]);
+  await send("touchEnd");
+  // A finger to the left turns to the right.
+  await send("touchStart", { x: 200, y: 400 });
+  for (const x of [180, 140, 100]) await send("touchMove", { x, y: 400 });
+  await send("touchEnd");
+  await phone.waitForFunction((was) => Number(/(\d+)°/.exec(document.querySelector("#where").textContent)[1]) > was, Number(/(\d+)°/.exec(was)[1]));
+  await phone.locator("#help summary").tap();
+  await phone.getByText("Double-tap").waitFor();
+  await shoot(phone, "touch");
   await phone.close();
 
-  const inspector = await open("?inspect", { viewport: { width: 900, height: 600 } });
+  const inspector = await open("?inspect&quality=low", { viewport: { width: 900, height: 600 } });
   await inspector.getByText("Tile borders and ids").click();
   await inspector.locator("#labels span").first().waitFor();
   await drawn(inspector, "inspector");
