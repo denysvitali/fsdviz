@@ -115,8 +115,11 @@ pub fn items(cache: &Path, region: &str, units: &[TileId]) -> Result<Vec<Item>, 
         }
         let &[e, n, height, width, foot, shine] = &v[..] else { return Err(bad()) };
         let at = place(e, n);
+        let leaves = leaves(height, width, shine);
+        // Of two crowns grown into one the scan shows a slice.
+        let width = if leaves == Some("needleleaved") { width } else { width.max((height / 3.2 * 10.).round() / 10.) };
         let mut all = vec![("natural", "tree".to_string()), ("scan", "yes".into()), ("height", height.to_string()), ("diameter_crown", width.to_string()), ("scan:foot", foot.to_string())];
-        if let Some(leaves) = leaves(height, width, shine) { all.push(("leaf_type", leaves.into())); }
+        if let Some(leaves) = leaves { all.push(("leaf_type", leaves.into())); }
         Ok(Item::new(Id::derived("scanned tree", at[0], at[1]), tags(&all), Shape::Point(at)))
     }).collect()
 }
@@ -344,7 +347,8 @@ fn extent(mask: &[bool], height: &[f32], width: usize, x: usize, y: usize, reach
         let (mut low, mut s) = (f32::INFINITY, 0.);
         while s < 1.5 * reach + 1. {
             let j = (y as f32 + dy * s).round() as usize * width + (x as f32 + dx * s).round() as usize;
-            if !mask[j] || height[j] > low + 0.35 { break; }
+            // A crown has dips of its own, more so a big one.
+            if !mask[j] || height[j] > low + 0.4 + 0.06 * height[y * width + x] { break; }
             low = low.min(height[j]);
             s += 1.;
         }
@@ -353,7 +357,7 @@ fn extent(mask: &[bool], height: &[f32], width: usize, x: usize, y: usize, reach
     let thin = (0..8).map(|k| rays[k] + rays[k + 8]).fold(f32::INFINITY, f32::min);
     let long = (0..8).map(|k| rays[k] + rays[k + 8]).fold(0., f32::max);
     if thin < 0.25 * long { return None; }
-    percentile(&mut rays, 0.6).filter(|r| *r >= 1.8)
+    percentile(&mut rays, 0.75).filter(|r| *r >= 1.8)
 }
 
 /// Metres to the edge of the mask, up to 7 or so.

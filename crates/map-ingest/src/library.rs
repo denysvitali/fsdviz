@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 1;
 /// The coarsest tiles that viewers draw.
