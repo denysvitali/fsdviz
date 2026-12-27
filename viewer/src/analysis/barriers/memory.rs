@@ -217,9 +217,11 @@ impl Memory {
         if self.fitting.is_some() { self.fit(log, POINTS); } else { self.advance(log, received + SCAN_CLOSE, received); }
     }
 
-    /// How many states were known at `time`.
+    /// Keep both sides of the current blend through the layout lead
+    /// of the incoming scan. Otherwise the last part of the blend snaps
+    /// to full weight as soon as the next scan is available.
     fn count(&self, time: f64) -> usize {
-        self.states.partition_point(|s| s.received <= time - SCAN_CLOSE)
+        self.states.partition_point(|s| s.received <= time - SCAN_CLOSE - LEAD)
     }
 
     /// The state that comes after `time`, if it's [prepared](Self::prepare).
@@ -361,7 +363,17 @@ impl Memory {
     pub fn at(&self, time: f64, passed: f64) -> [Option<(Rc<Roadside>, f32)>; 2] {
         let count = self.count(time);
         let [old, new] = [2, 1].map(|back| count.checked_sub(back).map(|i| self.states[i].clone()));
-        let t = new.as_ref().map_or(0., |n| smoothstep(time - (n.received + SCAN_CLOSE + LEAD), 0., passed)) as f32;
+        let t = new.as_ref().map_or(0., |n| {
+            let age = time - (n.received + SCAN_CLOSE + LEAD);
+            // At scan cadence a cubic fade packs most of the movement
+            // into the middle two frames. Share it evenly across the scan.
+            // Keep the eased entrance and variable-speed replay fades.
+            if old.is_some() && (passed - EASE).abs() <= 1e-6 {
+                (age / passed).clamp(0., 1.)
+            } else {
+                smoothstep(age, 0., passed)
+            }
+        }) as f32;
         [old.filter(|_| t < 1.).map(|r| (r, 1. - t)), new.map(|r| (r, t))]
     }
 }

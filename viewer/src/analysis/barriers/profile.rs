@@ -8,9 +8,9 @@ use glam::Vec2;
 use std::collections::VecDeque;
 
 /// Retain a second of fits at scan rate. A seek also needs both states
-/// being drawn, including the complete history of the older one.
+/// being drawn and the incoming scan during its layout lead time.
 const HISTORY: usize = 5;
-pub(super) const SCANS: usize = HISTORY + 2;
+pub(super) const SCANS: usize = HISTORY + 3;
 /// Don't borrow from across a break in the scans, or from the far side
 /// of a narrow island. Metres, seconds.
 const REACH: f32 = 1.5;
@@ -45,6 +45,10 @@ impl Profile {
     /// usually resamples the line at a different phase. The direction is
     /// significant because land always lies on the same side.
     fn sample(&self, corner: [i32; 2], at: Vec2, along: Vec2) -> Option<Lip> {
+        self.intersection(corner, at, along, 0.8)
+    }
+
+    fn intersection(&self, corner: [i32; 2], at: Vec2, along: Vec2, alignment: f32) -> Option<Lip> {
         let shift = Vec2::from([0, 1].map(|i| (corner[i] - self.corner[i]) as f32 * CELL));
         let p = at + shift;
         let [x, y] = bucket(p);
@@ -56,7 +60,7 @@ impl Profile {
                     let d = b.at - a.at;
                     let len = d.length_squared();
                     let span = d.dot(along);
-                    if len < 1e-5 || span < 0.8 * len.sqrt() { continue; }
+                    if len < 1e-5 || span < alignment * len.sqrt() { continue; }
                     // Projecting onto each old segment leaves holes at
                     // bends: neither perpendicular foot lies on its segment.
                     let t = (p - a.at).dot(along) / span;
@@ -104,9 +108,22 @@ impl Recent {
                         let along = (line[i + 1].at - start).normalize_or_zero();
                         start = p.at;
                         if p.sure < 0.5 { continue; }
-                        let Some(last) = b.sample(corner, p.at, along) else { continue };
-                        let first = a.sample(corner, p.at, along);
                         let normal = along.perp();
+                        let far = ((p.at.length() - 4.) / 4.).clamp(0., 1.);
+                        let limit = 0.15 + 0.5 * far;
+                        let Some(last) = b.sample(corner, p.at, along) else {
+                            // A bend can rotate an unraised edge past the angle
+                            // gate. Only resist motion toward the car, for one
+                            // fit. Never borrow a face or a classification.
+                            if p.height == 0. && p.at.dot(normal) > 0. {
+                                if let Some(q) = b.intersection(corner, p.at, along, 0.65).filter(|q| q.height <= 0.3) {
+                                    let away = (q.at - p.at).dot(normal);
+                                    shifts[i] = normal * (0.5 * away).clamp(0., limit);
+                                }
+                            }
+                            continue;
+                        };
+                        let first = a.sample(corner, p.at, along);
                         let offset = |q: Lip| (q.at - p.at).dot(normal);
                         let close = |q: Lip| offset(q).abs() <= CLOSE;
                         let low = |q: Lip| q.height <= 0.3;
@@ -118,14 +135,16 @@ impl Recent {
                             // The summed grid is centred on the rear axle.
                             // Beside the body, prioritise the current fit:
                             // an old curb must not slide under the vehicle.
-                            let far = ((p.at.length() - 4.) / 4.).clamp(0., 1.);
                             if let Some(q) = first.filter(|&q| low(q)) {
                                 sum += offset(q);
                                 weight += 1.;
                                 // The drivable outline can rock for several
                                 // scans before a raised lip pins it down.
                                 // Fade the older votes, stopping at a break.
-                                let support = far * (1. - smoothstep(p.height, 0., 0.1));
+                                // Let the extra history fade out before the
+                                // near-car correction limit tightens further.
+                                let support = smoothstep(p.at.length(), 6., 10.)
+                                    * (1. - smoothstep(p.height, 0., 0.1));
                                 for (k, state) in self.0.iter().rev().enumerate().skip(2) {
                                     let age = (time - state.time) as f32;
                                     let w = support * (1. - smoothstep(k as f32, 1., HISTORY as f32))
@@ -137,7 +156,6 @@ impl Recent {
                                 }
                             }
                             let shift = sum / weight;
-                            let limit = 0.15 + 0.5 * far;
                             shifts[i] = normal * shift.clamp(-limit, limit);
                         }
                         let Some(first) = first.filter(|&q| close(q) && close(last)) else { continue };
@@ -245,22 +263,47 @@ mod tests {
 
     #[test]
     fn a_low_edge_forgets_the_same_fits_after_a_seek() {
-        let play = |from| {
+        let play = |from, distance| {
             let mut recent = Recent::default();
             let mut positions = vec![];
             for i in from..13 {
                 let (_, mut line) = edge(i, 0.);
-                for p in &mut line { p.at = Vec2::new(if i < 6 { 0. } else { 0.6 }, p.at.y + 12.); }
+                for p in &mut line { p.at = Vec2::new(if i < 6 { 0. } else { 0.6 }, p.at.y + distance); }
                 let mut lines = [line];
                 recent.update([0; 2], f64::from(i) * 0.2, &mut lines);
                 positions.push(lines[0][12].at.x);
             }
             positions
         };
-        let all = play(0);
+        let all = play(0, 12.);
+        assert_eq!(play(0, 5.)[8], 0.6);
         assert!(all[8] > 0.3 && all[8] < 0.6);
         assert_eq!(all[11], 0.6);
-        assert_eq!(all[8..], play(3)[HISTORY..]);
+        assert_eq!(all[8..], play(3, 12.)[HISTORY..]);
+    }
+
+    #[test]
+    fn a_turning_unraised_edge_only_borrows_outward() {
+        let play = |dx: f32, height: f32| {
+            let mut recent = Recent::default();
+            for i in 0..2 {
+                let mut line: Vec<_> = (-5..=5).map(|k| {
+                    let y = -k as f32 * 0.5;
+                    Lip { at: Vec2::new(3. + dx + y, y), sure: 1., ..Default::default() }
+                }).collect();
+                recent.update([0; 2], i as f64 * 0.2, std::slice::from_mut(&mut line));
+            }
+            let mut line: Vec<_> = (-5..=5).map(|k| Lip {
+                at: Vec2::new(3., k as f32 * 0.5), height, sure: 1., ..Default::default()
+            }).collect();
+            // The normal faces land, away from the car on the right.
+            line.reverse();
+            recent.update([0; 2], 0.4, std::slice::from_mut(&mut line));
+            line[5].at.x
+        };
+        assert!(play(0.6, 0.) > 3.);
+        assert_eq!(play(-0.6, 0.), 3.);
+        assert_eq!(play(0.6, 0.2), 3.);
     }
 
     #[test]

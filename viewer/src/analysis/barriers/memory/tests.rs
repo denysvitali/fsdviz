@@ -680,9 +680,27 @@ fn a_new_state_eases_in_on_the_viewers_clock() {
     let (began, ahead) = (10., |t: f64| further(&poses, t, 16.));
     let state = |since: f64| Rc::new(Roadside { origin: pose_at(&poses, 0.).unwrap(), outline: Outline::default(), axle: Vec2::ZERO, facing: Vec2::NEG_Y, received: since - SCAN_CLOSE - LEAD });
     let memory = Memory { states: [0., ahead(began)].map(state).into(), ..Default::default() };
-    let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref().unwrap().1;
+    let weight = |t: f64| memory.at(ahead(t), ahead(t) - ahead(t - EASE))[1].as_ref()
+        .filter(|(s, _)| Rc::ptr_eq(s, &memory.states[1])).map_or(0., |(_, w)| *w);
     assert!(ahead(began + EASE) - ahead(began) < 0.03);
     assert!(weight(began - 0.01) == 0. && (weight(began + EASE / 2.) - 0.5).abs() < 0.05 && weight(began + EASE + 0.01) == 1.);
+}
+
+#[test]
+fn incoming_layout_does_not_cut_short_the_current_blend() {
+    let mut memory = Memory::default();
+    for received in [0., EASE, 2. * EASE] {
+        let mut side = test_roadside(PoseSample::default(), Outline::default());
+        side.received = received;
+        memory.states.push_back(Rc::new(side));
+    }
+    let start = EASE + SCAN_CLOSE + LEAD;
+    for i in 1..10 {
+        let f = f64::from(i) / 10.;
+        let [Some((_, a)), Some((s, b))] = memory.at(start + f * EASE, EASE) else { panic!() };
+        assert_eq!(s.received, EASE);
+        assert!((b - f as f32).abs() < 1e-5 && (a + b - 1.).abs() < 1e-5);
+    }
 }
 
 #[test]
@@ -711,7 +729,8 @@ fn a_late_area_waits_but_a_damaged_one_cannot_block_the_road() {
     let damaged = log.clone();
     log.raster_cache.insert(offset, &bytes);
     waiting.follow(&log, stop);
-    assert_eq!(known(&waiting, stop).1.received, at);
+    assert_eq!(waiting.next(stop).unwrap().received, at);
+    assert_eq!(known(&waiting, stop + LEAD).1.received, at);
 
     damaged.raster_cache.insert(offset, &[0xff]);
     let mut memory = Memory::default();
