@@ -6,6 +6,7 @@
 //! and choices from hashes of ids and lattice cells. Nothing is counted across
 //! a unit.
 mod buildings;
+mod edges;
 mod index;
 mod land;
 mod plants;
@@ -20,15 +21,17 @@ const CLEAR: f64 = 0.62;
 
 /// Props are inside the unit, so each belongs to one. Buildings and barriers
 /// are whole or cut a little beyond its edge.
-pub fn build(inputs: &Inputs, roads: &Roads, ground: &Ground) -> Environment {
+/// Shapes the ground at the water's edge.
+pub fn build(inputs: &Inputs, roads: &Roads, ground: &mut Ground) -> Environment {
     compile(inputs, roads, ground, 0.)
 }
 
-fn compile(inputs: &Inputs, roads: &Roads, ground: &Ground, reach: f64) -> Environment {
+fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> Environment {
     let frame = &inputs.frame;
     let asphalt = Segments::of(frame, &roads.asphalt);
     let (buildings, mut notes) = buildings::build(inputs, roads, &asphalt, &Blocks::new(frame, &roads.asphalt), reach);
     let water = land::water(inputs, ground);
+    edges::banks(inputs, &water, ground);
     let land = land::land(inputs, roads);
     let mut solids = Segments::new(frame);
     for (i, b) in buildings.iter().enumerate() { solids.area(&b.polygon.rings, i as u32); }
@@ -36,20 +39,25 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &Ground, reach: f64) -> Envir
         wet: land::wet(frame, &water, &land),
         keep: keep_free(frame, roads),
         lines: road_lines(frame, roads),
-        inputs, roads, asphalt, solids, land,
+        walks: Segments::of(frame, &roads.sidewalk),
+        water: &water,
+        inputs, roads, ground, asphalt, solids, land,
         roofs: buildings.iter().map(|b| if b.min_height > 0. { b.min_height } else { 0. }).collect(),
         half: frame.side / 2. + reach,
     };
     let mut props = street::props(&site);
     plants::props(&site, &mut props);
-    let barriers = street::barriers(&site);
+    let mut barriers = street::barriers(&site, &mut props);
+    let (platforms, strips) = edges::build(&site, &mut props, &mut barriers);
+    props.retain(|p| site.owns(p.at));
     let mut layers = land::unmapped(inputs, &site.land, &site.lines, &site.solids);
+    layers.push((map_core::Material::Paving, strips));
     layers.extend(site.land.layers);
     notes.retain(|n| n.at.abs().max_element() <= frame.side / 2.);
     let edge = Shape::from(Polygon::rectangle([P::splat(-frame.side / 2. - 60.), P::splat(frame.side / 2. + 60.)]));
     let layers = layers.into_iter().map(|(m, s)| (m, s.and(&edge))).filter(|l| !l.1.is_empty()).collect();
     let water = water.into_iter().map(|(s, h)| (s.and(&edge), h)).filter(|w| !w.0.is_empty()).collect();
-    Environment { buildings, props, barriers, land: layers, water, notes }
+    Environment { buildings, props, barriers, platforms, wires: vec![], land: layers, water, notes }
 }
 
 /// Crossings with room to walk up to them, and bridges: a prop stands on the
@@ -82,7 +90,12 @@ fn road_lines(frame: &Frame, roads: &Roads) -> Segments {
 struct Site<'a> {
     inputs: &'a Inputs,
     roads: &'a Roads,
+    ground: &'a Ground,
     asphalt: Segments,
+    /// Raised by a kerb.
+    walks: Segments,
+    /// With the height of each.
+    water: &'a [(Shape, f64)],
     /// Buildings, by index into `roofs`: the height of their undersides.
     solids: Segments,
     roofs: Vec<f64>,
@@ -111,6 +124,16 @@ impl Site<'_> {
         self.solids.nearest_of(p, radius, low).is_some() || self.solids.containing(p).into_iter().any(low)
     }
 
+    /// The surface of the water there.
+    fn level(&self, p: P) -> Option<f64> {
+        self.wet.containing(p).iter().find_map(|&i| Some(self.water.get(i as usize)?.1))
+    }
+
+    /// Whether people walk or drive there.
+    fn paved(&self, p: P) -> bool {
+        self.walks.contains(p) || self.asphalt.contains(p) || matches!(self.land.at(p), Some(map_core::Material::Paving | map_core::Material::Asphalt))
+    }
+
     /// The place itself, or the nearest one `gap` beside the asphalt if that
     /// is within `limit`: widths are often estimates, mapped points better.
     fn beside(&self, p: P, gap: f64, limit: f64) -> Option<P> {
@@ -136,7 +159,7 @@ impl Site<'_> {
 }
 
 fn prop(model: map_core::Model, at: P, yaw: f64, [height, width]: [f64; 2], evidence: map_core::Evidence) -> Prop {
-    Prop { model, at, yaw, height, width, evidence }
+    Prop { model, at, yaw, height, width, evidence, foot: None }
 }
 
 #[cfg(test)]

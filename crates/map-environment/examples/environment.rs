@@ -59,14 +59,14 @@ fn main() {
         let library = map_ingest::Library::open(&region, Path::new(&args[2])).unwrap();
         library.inputs(region.units[args[3].parse::<usize>().unwrap()]).unwrap()
     };
-    let (roads, ground) = map_roads::build(&inputs);
+    let (roads, mut ground) = map_roads::build(&inputs);
     let clock = Instant::now();
-    let env = map_environment::build(&inputs, &roads, &ground);
+    let env = map_environment::build(&inputs, &roads, &mut ground);
     let count = |m: Model| env.props.iter().filter(|p| p.model == m).count();
     eprintln!("{} in {:.2?}: {} buildings, {} barriers, {} layers of land, {} of water", inputs.frame.tile, clock.elapsed(), env.buildings.len(), env.barriers.len(), env.land.len(), env.water.len());
-    for m in [Model::TreeBroadleaf, Model::TreeConifer, Model::TreePalm, Model::Shrub, Model::Lamp, Model::TrafficLight, Model::SignCrossing, Model::Bollard, Model::Bench, Model::BusShelter, Model::BicycleRack] {
-        eprintln!("  {m:?}: {}", count(m));
-    }
+    let known = (1..).map_while(|i| Model::try_from(i).ok()).filter(|&m| count(m) > 0).map(|m| format!("{m:?} {}", count(m)));
+    eprintln!("  {}", known.collect::<Vec<_>>().join(", "));
+    eprintln!("  {} platforms, {} wires", env.platforms.len(), env.wires.len());
     for (shape, h) in env.water.iter().filter(|w| w.0.area() > 400.) { eprintln!("  water {:.0} m² at {h:.2} m", shape.area()); }
     for n in env.notes.iter().take(25) { eprintln!("  {:.0} {}", n.at, n.text); }
     for (i, view) in numbers.chunks_exact(3).enumerate() {
@@ -93,16 +93,32 @@ fn draw(inputs: &Inputs, roads: &Roads, env: &Environment, middle: P, half: f64,
         c.fill(&b.polygon.rings, b.roof_rgb);
         for r in &b.polygon.rings { c.line(&r.iter().chain(r.first()).copied().collect::<Vec<_>>(), 0.3, if b.min_height > 0. { 0x2040ff } else { 0x402018 }); }
     }
+    for p in &env.platforms { c.fill(&p.polygon.rings, if p.piles.is_some() { 0xa07850 } else { 0xc0a890 }); }
+    for w in &env.wires { c.line(&w.line, 0.1, if w.contact { 0x101010 } else { 0x6060a0 }); }
     for b in &env.barriers { c.line(&b.line, b.thickness, if b.material == Material::Woodland { 0x2f6a20 } else { 0xb03090 }); }
-    for p in &env.props {
+    let flat = |m: Model| matches!(m, Model::TreeGrate | Model::TreePit);
+    let mut props: Vec<_> = env.props.iter().collect();
+    props.sort_by_key(|p| !flat(p.model));
+    for p in props {
         let tree = match p.model { Model::TreeBroadleaf => 0x4f9a3a, Model::TreeConifer => 0x1f5a40, Model::TreePalm => 0xa8c020, Model::Shrub => 0x7ab050, _ => 0 };
         let round = |r: f64| vec![(0..14).map(|i| p.at + P::from_angle(f64::from(i) * 0.449) * r).collect::<Vec<P>>()];
         if tree != 0 {
-            c.fill(&round(p.width / 2.), tree);
+            c.line(&(0..15).map(|i| p.at + P::from_angle(f64::from(i) * 0.449) * p.width / 2.).collect::<Vec<_>>(), 0.25, tree);
             c.fill(&round(0.3), 0x3a2010);
             continue;
         }
-        let rgb = match p.model { Model::Lamp => 0xffe000, Model::TrafficLight => 0xff2010, Model::SignCrossing => 0x1040ff, Model::Bollard => 0xff8000, Model::BusShelter => 0x00d0d0, _ => 0xe000e0 };
+        // Along it.
+        let along = P::new(p.yaw.cos(), -p.yaw.sin()) * p.width / 2.;
+        if matches!(p.model, Model::Railing | Model::Chain) {
+            c.line(&[p.at - along, p.at + along], 0.25, 0xd01020);
+            c.fill(&round(0.15), 0x400000);
+            continue;
+        }
+        if matches!(p.model, Model::TreeGrate | Model::TreePit | Model::CafeSet | Model::CafeTable | Model::Bicycle | Model::Drain | Model::Manhole) {
+            c.fill(&round(p.width / 2.), match p.model { Model::TreeGrate => 0x504038, Model::TreePit => 0x8a7060, Model::Bicycle => 0x2060a0, Model::Drain | Model::Manhole => 0x101010, _ => 0xf08030 });
+            continue;
+        }
+        let rgb = match p.model { Model::Lamp => 0xffe000, Model::TrafficLight => 0xff2010, Model::SignCrossing => 0x1040ff, Model::Lantern | Model::LampSuspended | Model::LampWall => 0xffb000, Model::Mast => 0x4040a0, Model::Bollard => 0xff8000, Model::BusShelter => 0x00d0d0, _ => 0xe000e0 };
         c.fill(&round(0.7), rgb);
         c.line(&[p.at, p.at + P::new(p.yaw.sin(), p.yaw.cos()) * 2.5], 0.35, rgb);
     }

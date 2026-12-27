@@ -330,6 +330,7 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     Building {
         id: v.id, polygon: v.polygon.clone(), height: total, min_height: base, levels: levels.round() as u32, roof: if rise < 0.3 { Roof::Flat } else { roof },
         roof_height: if rise < 0.3 { 0. } else { rise }, wall_rgb, roof_rgb, front: front(v, usage, [south, rise >= 0.3, church], levels, seed), usage: usage.into(), height_evidence: evidence,
+        levels_evidence: Evidence::Inferred, ground_use: String::new(), built: [0; 2],
     }
 }
 

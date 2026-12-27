@@ -38,8 +38,8 @@ fn roads(inputs: &Inputs) -> Roads {
 
 fn build_town(inputs: &Inputs, reach: f64) -> (Roads, Environment) {
     let roads = roads(inputs);
-    let ground = Ground::new(&inputs.frame, &inputs.terrain);
-    let env = compile(inputs, &roads, &ground, reach);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let env = compile(inputs, &roads, &mut ground, reach);
     (roads, env)
 }
 
@@ -164,6 +164,10 @@ fn neighbouring_units_agree() {
     add(&mut inputs, 2030, &[("highway", "residential"), ("lit", "yes")], Geometry::Line(street));
     let street = [(200., half - 150.), (240., half + 180.)].iter().enumerate().map(|(i, p)| (87 + i as u64, P::new(p.0, p.1))).collect();
     add(&mut inputs, 2031, &[("highway", "residential"), ("lit", "yes")], Geometry::Line(street));
+    // A promenade with a pier.
+    add(&mut inputs, 2040, &[("natural", "water"), ("water", "lake")], area(half - 260., -760., 520., 80.));
+    add(&mut inputs, 2041, &[("highway", "pedestrian")], area(half - 260., -680., 520., 12.));
+    add(&mut inputs, 2042, &[("man_made", "pier")], area(half + 10., -690., 2., 12.));
     let (_, here) = build_town(&inputs, 60.);
     for (dx, dy) in [(1, 0), (0, -1)] {
         let frame = next(&inputs.frame, dx, dy);
@@ -180,6 +184,8 @@ fn neighbouring_units_agree() {
             let twin = theirs.iter().find(|q| q.at.distance(p.at) < 0.02).unwrap_or_else(|| panic!("{p:?} is missing next door"));
             assert!(twin.model == p.model && (twin.height - p.height).abs() < 0.01 && (twin.width - p.width).abs() < 0.03 && (twin.yaw - p.yaw).abs() < 0.01, "{p:?} {twin:?}");
         }
+        let rails = |all: &[Prop]| all.iter().filter(|p| p.model == Model::Railing).count();
+        assert!(dx == 0 || rails(&mine) > 20, "{}", rails(&mine));
         for (shape, h) in &here.water {
             for q in shape.0.iter().map(buildings::interior).filter(|&p| strip(p)) {
                 let (lat, lon) = inputs.frame.unproject(q);
@@ -210,6 +216,36 @@ fn a_lake_is_level_and_a_river_steps_down() {
     let river = [-800., -400., 0., 400., 800.].map(|x| level(P::new(x, 310.)));
     assert!(river.windows(2).all(|w| w[1] > w[0]));
     for (x, h) in [-800., -400., 0., 400., 800.].into_iter().zip(river) { assert!((h - (410. + 0.01 * x)).abs() < 0.5, "{x} {h}"); }
+}
+
+#[test]
+fn a_promenade_ends_in_a_quay_with_a_railing() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let n = inputs.terrain.columns;
+    for (i, h) in inputs.terrain.heights.iter_mut().enumerate() {
+        let y = inputs.terrain.origin.y + (i / n) as f64 * inputs.terrain.step;
+        *h = if y < 0. { 400. } else { 401.6 };
+    }
+    // The shore is off the grid of the ground, the pier has a gap to itself.
+    add(&mut inputs, 1, &[("natural", "water"), ("water", "lake")], area(-300., -300., 600., 299.));
+    add(&mut inputs, 2, &[("highway", "pedestrian")], area(-100., -1., 200., 9.));
+    let pier = vec![(1, P::new(20., 1.)), (2, P::new(20., -30.))];
+    add(&mut inputs, 3, &[("man_made", "pier"), ("width", "3")], Geometry::Line(pier));
+    add(&mut inputs, 4, &[("man_made", "pier"), ("floating", "yes")], area(40., -40., 10., 3.));
+    let roads = roads(&inputs);
+    let mut ground = Ground::new(&inputs.frame, &inputs.terrain);
+    let env = build(&inputs, &roads, &mut ground);
+    assert!([-80., -31.3, 5., 66.].iter().all(|&x| (ground.at(P::new(x, -0.9)) - 401.6).abs() < 0.02));
+    let mut rails: Vec<_> = env.props.iter().filter(|p| p.model == Model::Railing).collect();
+    rails.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+    assert!(rails.iter().all(|p| (p.at.y + 0.78).abs() < 0.01 && p.at.x.abs() < 101.5 && p.evidence == Evidence::Inferred));
+    // Panels touch, but for the way onto the pier.
+    let gaps: Vec<_> = rails.windows(2).map(|w| (w[0].at.x + w[0].width / 2., w[1].at.x - w[1].width / 2.)).filter(|g| g.1 - g.0 > 0.01).collect();
+    assert!(gaps.len() == 1 && gaps[0].0 < 18.5 && gaps[0].1 > 21.5 && gaps[0].1 - gaps[0].0 < 9., "{gaps:?}");
+    let [fixed, floating] = &env.platforms[..] else { panic!("{:?}", env.platforms) };
+    assert!((fixed.top - 401.6).abs() < 0.1 && (floating.top - 400.45).abs() < 0.1);
+    assert!(env.barriers.iter().any(|b| b.height < 0.2 && map_core::geom::length(&b.line) > 190.));
 }
 
 #[test]

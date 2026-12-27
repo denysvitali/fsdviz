@@ -57,11 +57,11 @@ fn spread<T: Sync, R: Send>(threads: usize, items: &[T], work: impl Fn(&T) -> Re
 pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> Result<(Vec<TileEntry>, String)> {
     let mut clock = Instant::now();
     let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed().as_secs_f32();
-    let (roads, ground) = map_roads::build(inputs);
+    let (roads, mut ground) = map_roads::build(inputs);
     let t_roads = lap();
     let markings = map_markings::build(inputs, &roads);
     let t_paint = lap();
-    let environment = map_environment::build(inputs, &roads, &ground);
+    let environment = map_environment::build(inputs, &roads, &mut ground);
     let t_env = lap();
     let world = World::new(inputs, &roads, &ground, &markings, &environment);
     let entry = |tile: RenderTile| -> Result<TileEntry> {

@@ -28,3 +28,5 @@ pub use world::*;
 
 /// How far inputs reach beyond a unit, metres.
 pub const MARGIN: f64 = 250.;
+/// A sidewalk above the road, metres.
+pub const RAISED: f64 = 0.12;

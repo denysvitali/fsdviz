@@ -247,6 +247,34 @@ pub fn stations(frame: &Frame, line: &[P], spacing: f64) -> Vec<f64> {
     (0..n).map(|i| (i as f64 + 0.5) / n as f64 * length).collect()
 }
 
+/// A line in straight pieces of about `size` true metres that meet at its
+/// corners. Counted anew from places that any unit finds again, as lengths
+/// over kilometres differ a little between them.
+pub fn panels(frame: &Frame, line: &[P], closed: bool, size: f64) -> Vec<[P; 2]> {
+    let mut points: Vec<P> = vec![];
+    for &p in line { if points.last().is_none_or(|q| q.distance(p) > 0.05) { points.push(p); } }
+    if closed && points.len() > 2 && points[0].distance(points[points.len() - 1]) < 0.05 { points.pop(); }
+    let n = points.len();
+    if n < 2 { return vec![]; }
+    let mark = |i: usize| { let (lat, lon) = frame.unproject(points[i]); map_core::Id::derived("panel", lat, lon).0 };
+    let anchor = |i: usize| {
+        let (a, b) = (points[i] - points[(i + n - 1) % n], points[(i + 1) % n] - points[i]);
+        a.angle_to(b).abs() > 0.45 || mark(i) % 5 == 0
+    };
+    let mut at: Vec<usize> = (0..n).filter(|&i| !closed && (i == 0 || i == n - 1) || anchor(i)).collect();
+    if at.is_empty() { at.push((0..n).min_by_key(|&i| mark(i)).unwrap_or(0)); }
+    if closed { at.push(at[0] + n); }
+    let mut out = vec![];
+    for w in at.windows(2) {
+        let run: Vec<P> = (w[0]..=w[1]).map(|i| points[i % n]).collect();
+        let length = geom::length(&run);
+        let count = (length * frame.scale(run[0]) / size).round().max(1.);
+        let ends: Vec<P> = (0..=count as u32).filter_map(|k| Some(geom::at(&run, length * f64::from(k) / count)?.0)).collect();
+        out.extend(ends.windows(2).map(|e| [e[0], e[1]]));
+    }
+    out
+}
+
 /// Clockwise from north.
 pub fn yaw(d: P) -> f64 {
     d.x.atan2(d.y).rem_euclid(std::f64::consts::TAU)

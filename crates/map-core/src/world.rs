@@ -227,6 +227,11 @@ pub struct Building {
     pub front: Front,
     pub usage: String,
     pub height_evidence: Evidence,
+    pub levels_evidence: Evidence,
+    /// The OSM value of what is on the ground floor. Empty if unknown.
+    pub ground_use: String,
+    /// The first and last year it may be from. 0 if unknown.
+    pub built: [u32; 2],
 }
 
 /// A copy of one of the renderer's models.
@@ -239,9 +244,11 @@ pub struct Prop {
     pub height: f64,
     pub width: f64,
     pub evidence: Evidence,
+    /// Its foot, metres above sea level. On the ground if none.
+    pub foot: Option<f64>,
 }
 
-/// A wall, fence or railing.
+/// A wall, fence or the coping of a quay.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Barrier {
     pub id: Id,
@@ -249,6 +256,37 @@ pub struct Barrier {
     pub line: Vec<P>,
     pub height: f64,
     pub thickness: f64,
+    /// Its top at each point of the line, metres above sea level. Follows the
+    /// ground at `height` if empty.
+    pub tops: Vec<f64>,
+}
+
+/// Something level to stand on: a pier, a pontoon, a step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Platform {
+    pub id: Id,
+    pub material: Material,
+    /// 0xRRGGBB. 0 for the material's own.
+    pub rgb: u32,
+    pub polygon: Polygon,
+    /// Metres above sea level.
+    pub top: f64,
+    pub bottom: f64,
+    /// How far down the piles go that carry it.
+    pub piles: Option<f64>,
+}
+
+/// Overhead, straight between its points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wire {
+    pub line: Vec<P>,
+    /// At each point, above the street or the bridge there.
+    pub heights: Vec<f64>,
+    /// Vehicles touch it. Otherwise it only carries others.
+    pub contact: bool,
+    pub evidence: Evidence,
+    /// Index into [`Roads::decks`].
+    pub deck: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +294,8 @@ pub struct Environment {
     pub buildings: Vec<Building>,
     pub props: Vec<Prop>,
     pub barriers: Vec<Barrier>,
+    pub platforms: Vec<Platform>,
+    pub wires: Vec<Wire>,
     /// Ground cover, later ones over earlier. Roads, sidewalks and islands go
     /// over all of it. Water is level: see `water`.
     pub land: Vec<(Material, Shape)>,

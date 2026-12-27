@@ -1,7 +1,7 @@
 //! Things that stand up: walls, buildings, bridges and tunnels.
 use crate::drape::{cells, stations, Builder, Local, Surface};
 use map_core::geom::{self, bounds, length, offset};
-use map_core::{Barrier, Building, Deck, Geometry, Inputs, Polygon, Roof, Shape, Structure, P};
+use map_core::{Barrier, Building, Deck, Geometry, Inputs, Platform, Polygon, Roof, Shape, Structure, P};
 use map_format::mesh::Vertex;
 use map_format::proto::{Material, Run};
 use std::collections::{BTreeMap, HashMap};
@@ -223,14 +223,56 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
 pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier) {
     let half = b.thickness.max(0.04) / 2.;
     let out = mesh(meshes, b.material);
+    let top = |p: P| {
+        let (station, _) = geom::project(&b.line, p);
+        let mut along = 0.;
+        for (w, h) in b.line.windows(2).zip(b.tops.windows(2)) {
+            let n = w[0].distance(w[1]);
+            if station <= along + n && n > 0. { return h[0] + (h[1] - h[0]) * (station - along) / n; }
+            along += n;
+        }
+        b.tops[b.tops.len() - 1]
+    };
     for part in local.shape().clip(&b.line, true) {
         for w in part.windows(2) {
             let side = (w[1] - w[0]).normalize_or_zero().perp() * half;
             if side == P::ZERO { continue; }
             for s in stations(surface, w[0], w[1]).windows(2) {
                 let low = [s[0], s[1]].map(|p| surface.at(p) - 0.1);
-                block(out, local, [s[0], s[1]], side, low, low.map(|h| h + 0.1 + b.height));
+                let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [s[0], s[1]].map(top) };
+                block(out, local, [s[0], s[1]], side, low, high);
             }
+        }
+    }
+}
+
+/// Whole, by its middle: it may overhang the tile.
+pub fn platform(meshes: &mut Meshes, local: &Local, p: &Platform) {
+    let out = mesh(meshes, p.material);
+    let (points, faces) = p.polygon.triangulate();
+    out.edge();
+    for f in faces { out.face(f.map(|i| local.at(points[i as usize], p.top)), p.rgb); }
+    for ring in &p.polygon.rings {
+        let mut left = 0.;
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            out.edge();
+            wall(out, local, [a, b], [p.bottom; 2], [p.top; 2], p.rgb);
+            let Some(foot) = p.piles else { continue };
+            // A pile about every four metres, inside the edge.
+            let n = a.distance(b);
+            let along = (b - a) / n.max(1e-9);
+            while left < n {
+                let middle = a + along * left + along.perp() * 0.2;
+                left += 4.;
+                let (u, v) = (along * 0.11, along.perp() * 0.11);
+                let corners = [middle - u - v, middle + u - v, middle + u + v, middle - u + v];
+                for k in 0..4 {
+                    out.edge();
+                    wall(out, local, [corners[k], corners[(k + 1) % 4]], [foot; 2], [p.bottom; 2], 0x4d453c);
+                }
+            }
+            left -= n;
         }
     }
 }
@@ -378,6 +420,7 @@ mod tests {
         Building {
             id: Id(1), polygon: Polygon::rectangle([P::new(10., 10.), P::new(30., 20.)]), height: 12., min_height: 0., levels: 3,
             roof, roof_height: 4., wall_rgb: 0xd0c0a0, roof_rgb: 0x904030, front: map_core::Front::Stucco, usage: "house".into(), height_evidence: Evidence::Mapped,
+            levels_evidence: Evidence::Mapped, ground_use: String::new(), built: [0; 2],
         }
     }
 

@@ -1,0 +1,217 @@
+//! Where paving ends at water: quays, railings and piers. And steps.
+use crate::index::{panels, yaw, Blocks, Segments};
+use crate::land::{path, water_area};
+use crate::tags::{hidden, length, one_of, yes};
+use crate::{prop, Site, CLEAR};
+use map_core::geom::{at, offset, stroke, Cap};
+use map_core::{Barrier, Evidence, Feature, Geometry, Ground, Inputs, Material, Model, Platform, Polygon, Prop, Shape, P, RAISED};
+
+/// A panel of a railing, metres.
+const PANEL: f64 = 2.1;
+/// The least drop that has one, and that ends in a coping.
+const DROP: f64 = 0.8;
+const STEP: f64 = 0.45;
+/// From the edge to a railing's posts.
+const INSET: f64 = 0.22;
+const PLANKS: u32 = 0x8b7a67;
+
+/// Lifts the ground just off a shore to the height of its bank: the grid is
+/// coarser than a quay, which would become a slope.
+pub fn banks(inputs: &Inputs, water: &[(Shape, f64)], ground: &mut Ground) {
+    let all = Shape::union(water.iter().flat_map(|w| w.0.0.iter().cloned()));
+    if all.is_empty() { return; }
+    let shore = Segments::of(&inputs.frame, &all);
+    let reach = ground.step * 1.5;
+    for i in 0..ground.heights.len() {
+        let p = ground.node(i);
+        let Some((q, _, d)) = shore.nearest(p, reach) else { continue };
+        let wet = shore.contains(p);
+        if !wet && d > 2.5 { continue; }
+        let Some(land) = (if wet { q - p } else { p - q }).try_normalize() else { continue };
+        let [near, far] = [2.5, 4.5].map(|s| inputs.terrain.at(q + land * s));
+        let (Some(near), Some(far)) = (near, far) else { continue };
+        // A beach goes on down to the water.
+        let bank = near - ((far - near) * 1.25).max(0.);
+        ground.heights[i] = ground.heights[i].max(bank);
+    }
+}
+
+fn line_of(f: &Feature) -> Option<Vec<P>> {
+    let Geometry::Line(nodes) = &f.geometry else { return None };
+    Some(nodes.iter().map(|n| n.1).collect())
+}
+
+/// Piers and pontoons: where they are over water, and a little of the shore.
+fn piers(site: &Site) -> Vec<(Platform, Shape)> {
+    let blocks: Vec<(Blocks, f64)> = site.water.iter().filter(|w| w.0.area() > 200.).map(|(s, h)| (Blocks::new(&site.inputs.frame, s), *h)).collect();
+    let mut out = vec![];
+    for f in site.inputs.features.iter().filter(|f| f.is("man_made", "pier") && !hidden(f)) {
+        let floating = yes(f, "floating");
+        let whole = match &f.geometry {
+            Geometry::Area(a) => Shape::from(a.clone()),
+            Geometry::Line(_) => stroke(&line_of(f).unwrap_or_default(), length(f, "width").unwrap_or(if floating { 2.4 } else { 2. }).clamp(0.8, 20.), Cap::Butt),
+            Geometry::Point(_) => continue,
+        };
+        let [lo, hi] = whole.bounds();
+        if (lo.max(-hi)).max_element() > site.half + 60. || whole.is_empty() { continue; }
+        for (water, level) in &blocks {
+            let near = water.near([lo - 2., hi + 2.]);
+            let shape = whole.and(&near.buffer(0.7));
+            if shape.area() < 1.5 { continue; }
+            // As high as the bank it starts from.
+            let mut banks: Vec<f64> = shape.0.iter().flat_map(|p| &p.rings[0]).filter(|&&p| !near.contains(p)).map(|&p| site.ground.at(p)).collect();
+            banks.sort_by(f64::total_cmp);
+            let top = if floating { level + 0.45 } else { banks.get(banks.len() / 2).map_or(level + 0.8, |b| b.clamp(level + 0.35, level + 2.4)) } + 0.03;
+            for polygon in &shape.0 {
+                let platform = Platform { id: f.id, material: Material::Concrete, rgb: PLANKS, polygon: polygon.clone(), top, bottom: top - 0.32, piles: Some(level - 0.6) };
+                out.push((platform, whole.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Each step of a flight on the ground, as deep as the terrain has it rise.
+fn steps(site: &Site, out: &mut Vec<Platform>) {
+    for f in site.inputs.features.iter().filter(|f| f.is("highway", "steps") && !yes(f, "conveying")) {
+        let (Some((_, width)), Some(line)) = (path(f), line_of(f)) else { continue };
+        let total = map_core::geom::length(&line);
+        if !(0.6..=200.).contains(&total) || line.iter().all(|p| p.abs().max_element() > site.half + 30.) { continue; }
+        let height = |s: f64| at(&line, s).map_or(0., |a| site.ground.at(a.0));
+        // By stretches: a landing or a slope between two flights has no steps.
+        let parts = (total / 4.).ceil();
+        for k in 0..parts as u32 {
+            let [from, to] = [0., 1.].map(|i| (f64::from(k) + i) / parts * total);
+            let rise = (height(to) - height(from)).abs();
+            let n = (rise / 0.16).round().min((to - from) / 0.26);
+            for i in 0..n as u32 {
+                let [a, b] = [0., 1.].map(|j| from + (to - from) * (f64::from(i) + j) / n);
+                let Some((p, along)) = at(&line, (a + b) / 2.) else { continue };
+                if !site.owns(p) || site.asphalt.within(p, 0.3) || site.wet.contains(p) || site.built(p, 0., 2.) { continue; }
+                let (u, v) = (along * (b - a) / 2., along.perp() * width / 2.);
+                let corners = [p - u - v, p + u - v, p + u + v, p - u + v];
+                let ground = corners.map(|q| site.ground.at(q));
+                let (low, high) = (ground.into_iter().fold(f64::INFINITY, f64::min), ground.into_iter().fold(f64::NEG_INFINITY, f64::max));
+                out.push(Platform { id: f.id, material: Material::Concrete, rgb: 0, polygon: Polygon::quad(corners), top: high + 0.015 + if site.walks.contains(p) { RAISED } else { 0. }, bottom: low - 0.05, piles: None });
+            }
+        }
+    }
+}
+
+/// Gaps in a railing.
+struct Openings {
+    piers: Segments,
+    ways: Segments,
+    fences: Segments,
+}
+
+impl Openings {
+    fn new(site: &Site, piers: &[(Platform, Shape)]) -> Self {
+        let new = || Segments::new(&site.inputs.frame);
+        let mut out = Self { piers: new(), ways: new(), fences: new() };
+        for (_, shape) in piers { out.piers.area(shape.0.iter().flat_map(|p| &p.rings), 0); }
+        for f in &site.inputs.features {
+            let line = line_of(f).or_else(|| match &f.geometry { Geometry::Area(a) => Some(a.rings[0].clone()), _ => None });
+            let Some(line) = line.filter(|_| !hidden(f)) else { continue };
+            if f.is("highway", "steps") || f.is("leisure", "slipway") || f.tags.contains_key("highway") && yes(f, "bridge") { out.ways.line(&line, 0); }
+            if f.is("barrier", "wall") || f.is("barrier", "hedge") || is_railing(f) || f.is("barrier", "fence") { out.fences.line(&line, 0); }
+        }
+        out
+    }
+
+    fn at(&self, p: P) -> bool {
+        self.piers.within(p, 0.9) || self.ways.nearest(p, 1.7).is_some()
+    }
+}
+
+pub fn is_railing(f: &Feature) -> bool {
+    one_of(f, "barrier", &["railing", "handrail"]) || f.is("barrier", "fence") && one_of(f, "fence_type", &["railing", "handrail"])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rail {
+    Yes,
+    No,
+    Open,
+}
+
+/// Also the paving nobody mapped between a promenade and its edge.
+pub fn build(site: &Site, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) -> (Vec<Platform>, Shape) {
+    let piers = piers(site);
+    let openings = Openings::new(site, &piers);
+    let mut strips = vec![];
+    for f in &site.inputs.features {
+        let Geometry::Area(area) = &f.geometry else { continue };
+        if water_area(f, area).is_none() || f.is("leisure", "swimming_pool") || f.is("amenity", "fountain") { continue; }
+        for ring in &area.rings { shore(site, f, ring, &openings, props, barriers, &mut strips); }
+    }
+    let mut out: Vec<Platform> = piers.into_iter().map(|p| p.0).collect();
+    steps(site, &mut out);
+    (out, Shape::union(strips))
+}
+
+/// How far from a shore the paving begins: where lawns or the like lie
+/// between, not far. Maps draw shores and kerbs from different sources.
+fn paving(site: &Site, m: P, land: P) -> Option<f64> {
+    let mut bare = true;
+    (1..=20).map(|i| f64::from(i) * 0.4).take_while(|&s| {
+        bare &= site.land.at(m + land * s).is_none();
+        s < 3.6 || bare || site.paved(m + land * s)
+    }).find(|&s| site.paved(m + land * s))
+}
+
+fn shore(site: &Site, f: &Feature, ring: &[P], openings: &Openings, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>, strips: &mut Vec<Polygon>) {
+    let panels = panels(&site.inputs.frame, ring, true, PANEL);
+    let near = |p: P| p.abs().max_element() < site.half + 30.;
+    // Towards land where the edge has a coping, how far the paving is, and
+    // whether there is a railing.
+    let seen: Vec<Option<(P, f64, Rail)>> = panels.iter().map(|&[a, b]| {
+        let m = (a + b) / 2.;
+        if !near(m) { return None; }
+        let n = (b - a).try_normalize()?.perp();
+        let land = match [n, -n].map(|n| site.wet.contains(m + n * 0.6)) { [false, true] => n, [true, false] => -n, _ => return None };
+        let level = site.level(m - land * 0.6)?;
+        let drop = site.ground.at(m + land * 0.3) - level;
+        if drop < STEP || site.keep.within(m, 0.5) || site.built(m + land * 0.4, 0.3, 2.) { return None; }
+        let gap = paving(site, m, land)?;
+        let rail = if openings.at(m) { Rail::Open } else if drop < DROP || site.asphalt.within(m + land * INSET, 0.15) || openings.fences.nearest(m, 3.).is_some() { Rail::No } else { Rail::Yes };
+        Some((land, gap, rail))
+    }).collect();
+    let n = panels.len();
+    let rail = |i: usize| seen[i % n].map_or(Rail::No, |s| s.2);
+    for i in 0..n {
+        let Some((land, gap, _)) = seen[i] else { continue };
+        let [a, b] = panels[i];
+        if gap > 0.5 { strips.push(Polygon::quad([a, b, b + land * (gap + 0.2), a + land * (gap + 0.2)])); }
+        // Neither a lone panel nor a lone gap.
+        let on = match rail(i) {
+            Rail::Open => false,
+            Rail::Yes => rail(i + 1) == Rail::Yes || rail(i + n - 1) == Rail::Yes,
+            Rail::No => rail(i + 1) == Rail::Yes && rail(i + n - 1) == Rail::Yes && !site.asphalt.within((a + b) / 2. + land * INSET, 0.15),
+        };
+        let m = (a + b) / 2. + land * INSET;
+        if on && site.owns(m) { props.push(prop(Model::Railing, m, yaw(land), [1.05, a.distance(b)], Evidence::Inferred)); }
+    }
+    // Stones along the edge, over what the paving leaves open.
+    let mut i = 0;
+    while i < n {
+        let Some((land, ..)) = seen[i] else { i += 1; continue };
+        let mut line = vec![panels[i][0], panels[i][1]];
+        let left = land.dot((line[1] - line[0]).perp()) > 0.;
+        i += 1;
+        while i < n && seen[i].is_some() && panels[i][0].distance(line[line.len() - 1]) < 0.01 { line.push(panels[i][1]); i += 1; }
+        let line = offset(&line, if left { 0.2 } else { -0.2 });
+        if line.len() > 1 { barriers.push(Barrier { id: f.id, material: Material::Concrete, line, height: 0.15, thickness: 0.44, tops: vec![] }); }
+    }
+}
+
+/// Railings that someone mapped, panel by panel.
+pub fn mapped(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
+    let Some(line) = line_of(f) else { return };
+    let height = length(f, "height").unwrap_or(1.05).clamp(0.6, 2.);
+    for [a, b] in panels(&site.inputs.frame, &line, false, PANEL) {
+        let m = (a + b) / 2.;
+        if !site.free(m, CLEAR.min(0.25), 0.05, height) { continue; }
+        out.push(prop(Model::Railing, m, yaw((b - a).perp()), [height, a.distance(b)], f.evidence));
+    }
+}

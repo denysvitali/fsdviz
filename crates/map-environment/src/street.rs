@@ -1,7 +1,7 @@
 //! Lamps, signs, benches and whatever else stands beside a road, and barriers.
 use crate::index::{chance, hash, stations, yaw, Points};
 use crate::tags::{direction, hidden, length, one_of, yes};
-use crate::{prop, Site, CLEAR};
+use crate::{edges, prop, Site, CLEAR};
 use map_core::geom::{at, project, simplify, slice};
 use map_core::{Barrier, Evidence, Feature, Geometry, Material, Model, Prop, Road, Structure, P};
 
@@ -265,7 +265,6 @@ fn barrier(f: &Feature) -> Option<(Material, f64, f64)> {
     let (material, height, thickness) = match f.tag("barrier")? {
         "hedge" => (Material::Woodland, 1.4, 0.8),
         "fence" if one_of(f, "fence_type", &["wood", "split_rail", "pole"]) => (Material::Wall, 1.2, 0.06),
-        "fence" if one_of(f, "fence_type", &["railing", "handrail"]) => (Material::Metal, 1., 0.05),
         "fence" => (Material::Metal, 1.4, 0.04),
         "wall" if one_of(f, "wall", &["noise_barrier"]) => (Material::Concrete, 3., 0.2),
         "wall" => (Material::Wall, 1.5, 0.25),
@@ -273,16 +272,19 @@ fn barrier(f: &Feature) -> Option<(Material, f64, f64)> {
         "city_wall" => (Material::Wall, 6., 1.4),
         "guard_rail" => (Material::Metal, 0.75, 0.12),
         "jersey_barrier" => (Material::Concrete, 0.85, 0.45),
-        "handrail" | "railing" => (Material::Metal, 1., 0.05),
         _ => return None,
     };
     Some((material, length(f, "height").unwrap_or(height).clamp(0.3, 14.), length(f, "width").unwrap_or(thickness).clamp(0.04, 3.)))
 }
 
-pub fn barriers(site: &Site) -> Vec<Barrier> {
+pub fn barriers(site: &Site, props: &mut Vec<Prop>) -> Vec<Barrier> {
     let mut out = vec![];
     for f in &site.inputs.features {
         if hidden(f) || yes(f, "bridge") || yes(f, "tunnel") { continue; }
+        if edges::is_railing(f) {
+            edges::mapped(site, f, props);
+            continue;
+        }
         let Some((material, height, thickness)) = barrier(f) else { continue };
         let lines: Vec<Vec<P>> = match &f.geometry {
             Geometry::Line(nodes) => vec![nodes.iter().map(|n| n.1).collect()],
@@ -305,7 +307,7 @@ pub fn barriers(site: &Site) -> Vec<Barrier> {
                     (true, None) => start = Some(i),
                     (false, Some(from)) => {
                         let part = simplify(&slice(&line, f64::from(from) / n * total, f64::from(i) / n * total), 0.04);
-                        if part.len() > 1 && map_core::geom::length(&part) > 0.6 { out.push(Barrier { id: f.id, material, line: part, height, thickness }); }
+                        if part.len() > 1 && map_core::geom::length(&part) > 0.6 { out.push(Barrier { id: f.id, material, line: part, height, thickness, tops: vec![] }); }
                         start = None;
                     }
                     _ => {}

@@ -2,15 +2,13 @@
 use crate::drape::{cells, Builder, Local, Surface};
 use crate::solid::{self, mesh, Meshes};
 use map_core::geom::{offset, stroke, Cap};
-use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P};
+use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P, RAISED};
 use map_format::mesh::Copy;
 use map_format::proto::{self, Instances, Line, RenderTile};
 use map_format::{TileId, SEMANTIC_EXTENT};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
-/// A sidewalk above the road.
-const RAISED: f64 = 0.12;
 /// Paint above what it is on: enough to survive rounding to millimetres.
 const PAINT: f64 = 0.012;
 
@@ -132,6 +130,9 @@ impl<'a> World<'a> {
             if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
         }
         for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b); }
+        for p in &self.environment.platforms {
+            if local.owns(p.polygon.centroid()) { solid::platform(&mut meshes, &local, p); }
+        }
         self.skirt(&mut meshes, &local, &surface, 1.5);
         let props = self.environment.props.iter().filter(|p| local.owns(p.at));
         self.finish(&local, meshes, props, &surface)
@@ -228,7 +229,7 @@ impl<'a> World<'a> {
         for p in props {
             let raise = if surface.stride == 1 && walks.contains(p.at) { RAISED } else { 0. };
             copies.entry(p.model as i32).or_default().push(Copy {
-                at: local.at(p.at, surface.at(p.at) + raise), yaw: (p.yaw * 1000.).round() as i32,
+                at: local.at(p.at, p.foot.unwrap_or_else(|| surface.at(p.at) + raise)), yaw: (p.yaw * 1000.).round() as i32,
                 height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32,
             });
         }
@@ -256,7 +257,9 @@ impl<'a> World<'a> {
             }
         }
         // Broad land first, as the decoder paints later areas over earlier.
-        let land = self.environment.land.iter().map(|(m, s)| (*m, s)).chain(self.environment.water.iter().map(|w| (Material::Water, &w.0)));
+        let piers = Shape::union(self.environment.platforms.iter().filter(|p| p.piles.is_some()).map(|p| p.polygon.clone()));
+        let land = self.environment.land.iter().map(|(m, s)| (*m, s)).chain(self.environment.water.iter().map(|w| (Material::Water, &w.0)))
+            .chain([(Material::Paving, &piers)]);
         let paved = [(Material::Paving, &self.roads.sidewalk), (Material::Kerb, &self.roads.island), (Material::Asphalt, &self.roads.asphalt)];
         for (material, shape) in land.chain(paved) {
             out.areas.extend(polygons(&simplified(&shape.and(&area), 0.05)).into_iter().map(|p| proto::Area { material: material as i32, polygon: Some(p) }));
@@ -282,8 +285,8 @@ impl<'a> World<'a> {
                 out.buildings.push(proto::Building {
                     id: b.id.0, polygon: Some(polygon), height_cm: (b.height * 100.).round() as u32, min_height_cm: (b.min_height * 100.).round() as u32,
                     levels: b.levels, roof: b.roof as i32, roof_height_cm: (b.roof_height * 100.).round() as u32, wall_rgb: b.wall_rgb,
-                    roof_rgb: b.roof_rgb, r#use: b.usage.clone(), height_evidence: b.height_evidence as i32,
-                    ..Default::default()
+                    roof_rgb: b.roof_rgb, r#use: b.usage.clone(), height_evidence: b.height_evidence as i32, levels_evidence: b.levels_evidence as i32,
+                    ground_use: b.ground_use.clone(), built_from: b.built[0], built_to: b.built[1],
                 });
             }
         }

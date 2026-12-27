@@ -239,7 +239,7 @@ pub fn tone(photo: &Photo, p: P) -> Option<[f32; 3]> {
 }
 
 /// A closed body with one level, or something that flows.
-fn water_area(f: &Feature, polygon: &Polygon) -> Option<bool> {
+pub fn water_area(f: &Feature, polygon: &Polygon) -> Option<bool> {
     if hidden(f) || yes(f, "covered") { return None; }
     let water = f.is("natural", "water") || one_of(f, "waterway", &["riverbank", "dock"]) || one_of(f, "landuse", &["reservoir", "basin"])
         || f.is("leisure", "swimming_pool") && polygon.area() > 12. || f.is("amenity", "fountain") && polygon.area() > 6.;
