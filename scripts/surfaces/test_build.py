@@ -156,6 +156,75 @@ class StreetTests(unittest.TestCase):
             start += count
         self.assertEqual((path / "relief.bin").stat().st_size, 385 * 385 * 2)
 
+    def test_published_markings(self):
+        import gzip
+
+        import numpy as np
+        from markings import crossings, sample_road
+        from riva import K, OX, OZ, stations, survey
+
+        public = Path(__file__).resolve().parents[2] / "public"
+        road = survey(next((public / "surfaces").glob("*/8599-5828.pbf")))
+        d, p, n, edges, _ = stations(np.zeros((2400, 2400), np.float32), road)
+        photo = sample_road(public / "ortho", d, p, n, (OX, OZ), K)
+        stripes = crossings(photo, d[0], edges)
+        self.assertEqual([c.count for c in stripes], [7, 7, 11, 11])
+        np.testing.assert_allclose(
+            [c.station for c in stripes], [126, 282.7, 466.5, 580.9], atol=0.3
+        )
+
+        # Check the actual published triangles, including the direction of
+        # the through lane after it passes the hatched island.
+        path = public / "riva"
+        header = json.loads((path / "street.json").read_text())
+        data = np.frombuffer(
+            gzip.decompress((path / "street.bin").read_bytes()), dtype="<f4"
+        ).reshape(-1, 5)
+        layers = {}
+        start = 0
+        for name, count in header["meshes"].items():
+            if name in ("white", "yellow", "asphalt"):
+                xyz = data[start : start + count][:, [0, 2]].reshape(-1, 3, 2)
+                layers[name] = geo.union_all(geo.polygons(xyz), grid_size=0.0001)
+            start += count
+        # Float32 endpoints and the overlay grid can leave submillimetre slivers.
+        asphalt = layers["asphalt"].buffer(0.001)
+        for color in ("white", "yellow"):
+            self.assertTrue(asphalt.covers(layers[color]))
+        self.assertLess(layers["white"].intersection(layers["yellow"]).area, 0.003)
+
+        def sample(station, offset):
+            j = station - d[0]
+            return geo.Point(p[j] + n[j] * offset)
+
+        for t, white, yellow in [
+            (421, 0.21, 3.74),
+            (450, -0.71, 2.9),
+            (460, -0.56, 2.82),
+            (540, 2.75, -0.4),
+        ]:
+            self.assertLess(sample(t, white).distance(layers["white"]), 0.10)
+            self.assertLess(sample(t, yellow).distance(layers["yellow"]), 0.10)
+        for t, count in [
+            (126, 7),
+            (283, 7),
+            (466, 11),
+            (581, 11),
+            (154, 0),
+            (307, 0),
+            (444, 0),
+            (662, 0),
+        ]:
+            line = geo.LineString([sample(t, -6.5), sample(t, 6.5)])
+            bars = geo.get_parts(line.intersection(layers["yellow"]))
+            self.assertEqual(sum(0.44 < bar.length < 0.56 for bar in bars), count, t)
+            if count:
+                self.assertFalse(line.intersects(layers["white"]))
+        route = np.array(header["route"])[:, [0, 2]]
+        lateral = np.sum((route - p) * n, axis=1)
+        self.assertTrue(np.all(lateral[(d >= 410) & (d <= 460)] > 1))
+        self.assertTrue(np.all(lateral[(d >= 515) & (d <= 658)] > 3.75))
+
     def test_published_materials(self):
         import gzip
         import hashlib

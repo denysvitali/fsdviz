@@ -20,11 +20,24 @@ The offline build samples the 2020 [swissSURFACE3D](https://www.swisstopo.admin.
 
 The route follows © OpenStreetMap contributors via OpenFreeMap, [ODbL 1.0](https://www.openstreetmap.org/copyright). The derived route and street data are available under that licence in [public/riva](../public/riva/). The distant terrain uses [Mapterhorn](https://mapterhorn.com/attribution) and SWISSIMAGE © swisstopo. See below for the building and street polygon sources.
 
-To rebuild, generate the building packs below first. Extract sheets 2716-1095 and 2717-1095 from the [laser scan collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d) into a temporary folder. Run in the Python environment below.
+Road paint comes from [SWISSIMAGE](https://www.swisstopo.admin.ch/en/orthoimage-swissimage-10) © swisstopo. The compiler samples the published 2024 orthophoto at 10 cm intervals across the route. It detects transverse yellow stripes and estimates each crossing's position, angle, spacing and extent. A shift of over a metre from a reviewed crossing stops the build. The lane transitions, bay outlines and symbols in `riva_paint.py` are hand-measured approximations from sheet 2717-1095, using 2021 imagery where the 2024 view was obscured. These control points use distance along the route and lateral offset in metres. They need a new survey for another road. The camera follows the through lane.
+
+**Required visual check.** Open the built scene and use **Google Street View** to check the position, heading and approach on both sides of each crossing. Compare solid and broken lines, bus lane changes, markings through the bend, and starts and ends of hatching. Check the date and the actual panorama returned. Record unmatched views and any remaining differences. Keep Google imagery out of generation and publication.
+
+| Slider position | Check |
+|---|---|
+| 65, reversed | Southern signal, stop line and zigzag. Street View can snap to the promenade here. |
+| 181 and 219 reversed | Seven yellow bars and the change from broken to solid white |
+| [333](https://denysvitali.github.io/fsdviz/?map&street#333) | White dashes on the left, yellow boundary on the right, bicycle and BUS beyond it |
+| [375](https://denysvitali.github.io/fsdviz/?map&street#375) and 400 reversed | Eleven bars, white taper and yellow dashes beyond the crossing |
+| 430, 488 and 525 reversed | Hatching gives way to the central BUS CITY lane and the signal crossing |
+
+To rebuild, generate the building packs and ground pyramid below first. Extract sheets 2716-1095 and 2717-1095 from the [laser scan collection](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swisssurface3d) into a temporary folder. Run in the Python environment below. Rebuild the foliage pack after changes to the tree sites, then run the tests.
 
 ```sh
 python scripts/surfaces/riva.py /tmp/laser/*.las --survey public/surfaces/*/8599-5828.pbf --out public/riva
 python scripts/surfaces/horizon.py --cache /tmp/relief --out public/riva
+# Regenerate foliage as described under Lugano aerial detail.
 python -m unittest discover scripts/surfaces
 ```
 
@@ -46,7 +59,7 @@ The building index maps zoom 16 XYZ tile coordinates to content hashes. Each gzi
 
 ### Lugano aerial detail
 
-The waterfront pilot uses 2024 [SWISSIMAGE DOP10](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10) © swisstopo. Download the 10 cm LV95 GeoTIFFs as `2716-1095.tif` and `2717-1095.tif`. After building the street and building data, run the following in the Python environment below, using fresh output directories.
+The waterfront pilot uses 2024 [SWISSIMAGE DOP10](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissimage-dop10) © swisstopo. Download the 10 cm LV95 GeoTIFFs as `2716-1095.tif` and `2717-1095.tif`. Use fresh output directories. Build the ground pyramid before the street mesh, roof detail after the building packs, and foliage after the street mesh.
 
 ```sh
 python scripts/surfaces/ortho.py /tmp/dop/*.tif --out public/ortho \

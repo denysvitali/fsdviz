@@ -11,7 +11,7 @@ export type Track = [number, number, number, number, number][];
 type Layout = { meshes: Record<string, number>; props: Prop[]; route: Track };
 
 async function file(name: string) {
-  const r = await fetch("./riva/" + name);
+  const r = await fetch("./riva/" + name, { cache: "no-cache" });
   if (!r.ok) throw Error("Missing scene file " + name);
   return r;
 }
@@ -137,7 +137,21 @@ function shadeGround(mat: T.MeshStandardMaterial, key: string, atlas: T.Texture,
           float marble=fract(sin(dot(floor(stone),vec2(85.17,51.82)))*917.32);
           diffuseColor.rgb*=(.62+detail*1.55+marble*.15)*(1.-.28*max(mask.x,mask.y));
         `
-            : `
+            : key === "asphalt"
+              ? `
+          // Blend out the repeating seam in the longitudinal texture.
+          vec3 aggregate=texture2D(grain,site*.088).rgb;
+          diffuseColor.rgb=mix(diffuseColor.rgb,aggregate,.36)*1.09+.034;
+        `
+              : key === "white" || key === "yellow"
+                ? `
+          // Weather both colours with the same aggregate and repaired cracks
+          // as the asphalt underneath, in road coordinates.
+          float base=texture2D(grain,vBumpMapUv).r;
+          float wear=smoothstep(.025,.17,base)*smoothstep(.025,.14,detail);
+          diffuseColor.rgb*=mix(.41,.95,wear)+detail*.3;
+        `
+                : `
           diffuseColor.rgb*=.84+detail*.8;
         `
         }
@@ -179,8 +193,8 @@ export async function loadScene(scene: T.Scene) {
     gutter: 0x68635e,
     stone: 0xc4bcaf,
     roof: 0x9c634b,
-    white: 0xfffdf0,
-    yellow: 0xefbb40,
+    white: 0xf4f4ec,
+    yellow: 0xeec46a,
     wall0: 0xfff9ed,
     wall1: 0xfffafa,
     wall2: 0xffeac1,

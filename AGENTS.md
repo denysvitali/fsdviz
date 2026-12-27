@@ -29,6 +29,7 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 ## Viewer changes
 
 - For visual changes run `mise exec -- pnpm run check:phone` first. Inspect both zoom levels in the [phone replay](docs/viewer.md#screenshots) (3D map, Car camera).
+- Before calling street changes done, visually compare the rendered scene with Google Street View at matching positions and headings, including both approaches to changed markings. Check lane layout, paint colours, gaps and crossing placement. Report differences or missing coverage. Use Street View only for validation.
 - Judge roads with **Smooth with later data** off or use `pnpm run capture`. When `Frame::live_edge` is true, ignore future reports even in a seekable replay. See [Replay timing](docs/viewer.md#replay-timing).
 - Keep real drives and exports outside the checkout. Map requests reveal the area. Use `pnpm run capture <file> --offline` for local validation. For [Street View comparisons](docs/viewer.md#capture-the-car-view), `--streetview` sends sampled positions to Google.
 - Use `project` in vertex shaders. Direct use of `frame.view_proj` skips [road slope](docs/scenery.md#hillsides).

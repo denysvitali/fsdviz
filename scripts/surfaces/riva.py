@@ -7,10 +7,12 @@ from pathlib import Path
 
 import laspy
 import mapbox_vector_tile as mvt
+import markings
 import numpy as np
+import riva_paint
+import shapely as geo
 from pyproj import Transformer
 from scipy import ndimage
-import shapely as geo
 from shapely.affinity import affine_transform
 
 # Local east/south in metres. Origin at z14 (8599,5828) plus (1280,3032)/4096.
@@ -271,6 +273,16 @@ def ground_light(out, meshes, trees, paths, props):
 
 def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     d, p, n, e, h = stations(terrain, road)
+    rgb = markings.sample_road(Path("public/ortho"), d, p, n, (OX, OZ), K)
+    zebras = markings.crossings(rgb, d[0], e)
+    crossings = [cross.station for cross in zebras]
+    print("Crossings", [round(float(t), 1) for t in crossings])
+    # An imagery revision can invalidate the manually reviewed lane transitions.
+    if len(crossings) != 4 or not np.allclose(
+        crossings, [126, 283, 466.5, 581], atol=1
+    ):
+        raise ValueError("Review Riva lane transitions against the new crossing survey")
+    clearance = np.min(abs(d[:, None] - crossings), axis=1)
     h = h.astype(float) - 272.0
     left, right = e.T
     shore = right + np.interp(d, [80, 135, 175, 197, 680], [35, 15, 9, 7.8, 7.8])
@@ -299,7 +311,7 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     # Infill gaps in the observed promenade rows only where both road
     # tests pass. Never shift a rejected trunk onto the carriageway.
     for j, t in enumerate(d):
-        if t < 171 or t > 658 or t % 9:
+        if t < 171 or t > 658 or t % 9 or clearance[j] < 7:
             continue
         for w in [right[j] + 1.55, shore[j] - 1.25]:
             x, z = p[j] + n[j] * w
@@ -323,7 +335,7 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     meshes = {}
 
     # Bake triangle strips with metric UVs, including vertical curb faces.
-    def ribbon(material, a, b, ya, yb, repeat, mask=None):
+    def ribbon(material, a, b, ya, yb, repeat):
         x, z = path(a).T
         u, v = path(b).T
         width = np.hypot(np.asarray(b) - a, np.asarray(yb) - ya)
@@ -331,12 +343,13 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         second = np.stack(
             [u, h + yb, v, np.broadcast_to(width / repeat, d.shape), d / repeat], axis=1
         )
+        if material == "asphalt":
+            # UVs follow the road frame, so the cracks stay straight across bays.
+            first[:, 3], second[:, 3] = a / repeat, b / repeat
         faces = np.stack(
             [first[:-1], second[:-1], first[1:], second[:-1], second[1:], first[1:]],
             axis=1,
         )
-        if mask is not None:
-            faces = faces[mask[:-1]]
         meshes.setdefault(material, []).append(faces.astype("<f4").tobytes())
 
     ribbon("asphalt", left, right, 0, 0, 7)
@@ -362,40 +375,8 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         ribbon("stone", edge, edge, 0, 0.145, 1)
         ribbon("stone", edge, edge + sign * 0.28, 0.145, 0.145, 1)
         ribbon("gutter", edge, edge - sign * 0.19, 0.005, 0.005, 1)
-    crossings = [154, 279, 307, 444, 581, 662]
-    clear = np.min(abs(d[:, None] - crossings), axis=1) > 3
-    middle = (left + right) / 2
-    ribbon(
-        "white",
-        middle - 0.065,
-        middle + 0.065,
-        0.018,
-        0.018,
-        2,
-        clear & ((d % 9 < 3) | (d >= 430)),
-    )
-    ribbon(
-        "yellow",
-        middle + 0.10,
-        middle + 0.23,
-        0.02,
-        0.02,
-        2,
-        clear & (d >= 430) & (d <= 585),
-    )
-    ribbon("white", right - 3.28, right - 3.15, 0.018, 0.018, 2, clear & (d > 450))
-    for crossing in crossings:
-        j = crossing - d[0]
-        for x in np.arange(left[j] + 0.5, right[j] - 0.6, 1.05):
-            ribbon(
-                "yellow",
-                x,
-                x + 0.52,
-                0.02,
-                0.02,
-                2,
-                (d >= crossing - 2) & (d < crossing + 2),
-            )
+    markings.drape(meshes, d, p, n, e, h, riva_paint.paint(d), zebras)
+    clear = clearance > 3
     # A compact binary stream. The JSON header gives each material's
     # vertex count. Vertices are little-endian interleaved XYZ, UV.
     buildings(folder, meshes)
@@ -425,7 +406,7 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     for i, t in enumerate(d):
         if t % 2 == 0:
             place("rail", i, shore[i] - 0.18)
-        if t % 23 == 2:
+        if t % 23 == 2 and clearance[i] > 6:
             place("lamp", i, right[i] + 0.72)
         if t % 15 == 4 and clear[i]:
             place("bench", i, shore[i] - 1.45)
@@ -433,10 +414,14 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
             place("post", i, left[i] - 0.58)
         if t % 6 == 2:
             place("drain", i, right[i] - 0.22, 0.012)
-        if t in crossings:
-            place("crossing", i, right[i] + 0.58)
-        if t == 579:
-            place("signal", i, right[i] + 0.52)
+    for t in crossings:
+        if 560 < t < 590 or t < 150:
+            j = round(t - d[0] - 3)
+            place("signal", j, right[j] + 0.52)
+        else:
+            j = round(t - d[0] - 2)
+            place("crossing", j, right[j] + 0.58)
+            place("crossing", j, left[j] - 0.58)
     for j in (176, 183, 457, 463, 469, 475, 481):
         place("cafe", j, left[j] - 6)
     for x, z, height in keep:
@@ -444,11 +429,14 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         if np.linalg.norm(p[j] - [x, z]) < 16:
             props.append(["grate", x, round(h[j] + 0.15, 3), z, 0])
     ground_light(out, meshes, keep, [path(left), path(right), path(shore)], props)
-    data = dict(
-        meshes=header,
-        props=props,
-        route=np.column_stack([p[:, 0], h, p[:, 1], n]).round(5).tolist(),
-    )
+    camera, normal = riva_paint.ride_path(d, p, n, e)
+    data = {
+        "meshes": header,
+        "props": props,
+        "route": np.column_stack([camera[:, 0], h, camera[:, 1], normal])
+        .round(5)
+        .tolist(),
+    }
     (out / "street.json").write_text(json.dumps(data, separators=(",", ":")) + "\n")
 
 

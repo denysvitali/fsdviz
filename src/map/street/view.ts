@@ -53,15 +53,19 @@ function draw(time: number) {
   const f = Number(slider.value),
     i = Math.floor(f);
   const [x, y, z, nx, nz] = route[i].map((v, k) => T.MathUtils.lerp(v, route[i + 1][k], f - i));
-  camera.position.set(x + nx * 1.6, y + 2.35, z + nz * 1.6);
+  // The compiled camera path already follows the through lane.
+  camera.position.set(x, y + 2.35, z);
   camera.rotation.set(pitch, Math.atan2(-nz, nx) + yaw, 0, "YXZ");
   const [u, v] = toTile(camera.position.x, camera.position.z);
   const lng = (u / 65536) * 360 - 180;
   const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * v) / 65536))) * 180) / Math.PI;
   const bearing = Math.round((-camera.rotation.y * 180) / Math.PI + 360) % 360;
+  // Street View takes the horizontal field of view. Three.js gives the vertical one.
+  const halfHeight = Math.tan(T.MathUtils.degToRad(camera.fov / 2));
+  const fov = Math.round(T.MathUtils.radToDeg(2 * Math.atan(halfHeight * camera.aspect)));
   compare.href =
     "https://www.google.com/maps/@?api=1&map_action=pano" +
-    `&viewpoint=${lat.toFixed(7)},${lng.toFixed(7)}&heading=${bearing}&pitch=${Math.round((pitch * 180) / Math.PI)}&fov=90`;
+    `&viewpoint=${lat.toFixed(7)},${lng.toFixed(7)}&heading=${bearing}&pitch=${Math.round((pitch * 180) / Math.PI)}&fov=${T.MathUtils.clamp(fov, 10, 100)}`;
   update(camera);
   renderer.render(scene, camera);
   if (riding || keys.size) request();
