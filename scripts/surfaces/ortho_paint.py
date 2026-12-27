@@ -7,7 +7,7 @@ alone. No imagery is needed by the street viewer.
 """
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -15,6 +15,7 @@ import rasterio
 import shapely as geo
 from markings import stroke
 from pyproj import Transformer
+from pyproj.enums import TransformDirection
 from rasterio.windows import Window
 from scipy import ndimage
 
@@ -33,6 +34,7 @@ class Pattern:
     slope: float  # lateral drift of each bar per metre along the road
     skew: float  # longitudinal shift of the crossing across the road
     length: float
+    red: bool = False
 
     def bars(self, at, direction, normal):
         for i in range(self.count):
@@ -162,6 +164,49 @@ def match(rgb, half, yellow):
     if abs((across + far) * 0.5) > max(0.86, half * 0.22):
         return None
     return Pattern(distance, across, int(count), pitch, slope, skew, length)
+
+
+def red_backing(rgb, pattern):
+    """Compare the gaps between bars with asphalt at both ends of each gap.
+
+    Shade can leave even red paint with a blue cast. Require a consistent
+    increase in red relative to *both* other channels across the crossing.
+    """
+    if pattern.count < 5:
+        return False
+    x = pattern.across + (np.arange(pattern.count - 1) + 0.5) * pattern.spacing
+    half = pattern.length / 2
+    outside = half + np.linspace(0.75, 1.85, 9)
+    offsets = np.stack([-outside, np.linspace(0.4 - half, half - 0.4, 9), outside])
+    y = offsets[:, :, None] + pattern.skew * x
+    u = (x + pattern.slope * y) / STEP + (rgb.shape[1] - 1) / 2
+    v = (pattern.distance + y - DISTANCE[0]) / STEP
+    if v.min() < 0 or v.max() >= len(rgb):
+        return False
+    r, g, b = [
+        np.median(ndimage.map_coordinates(c, (v, u), order=1), axis=1)
+        for c in np.moveaxis(rgb.astype(np.float32), -1, 0)
+    ]
+
+    def redder(channel):
+        before, middle, after = (r - channel) / np.maximum(channel, 55)
+        return middle > np.maximum(before, after) + 0.04
+
+    valid = (g.min(axis=0) > 20) & redder(g) & redder(b)
+    return valid.mean() >= 0.7
+
+
+def italian_crossing(rgb, half):
+    pattern = match(rgb, half, False)
+    candidate = pattern
+    if candidate is None and 25 < np.median(rgb[35:-35]) < 105:
+        # Test low-contrast bars again under a shadow. Never accept this
+        # weaker detection without independent colour evidence in the gaps.
+        bright = np.clip((rgb.astype(np.float32) - 60) * 3 + 50, 0, 255)
+        candidate = match(bright, half, False)
+    if candidate and red_backing(rgb, candidate):
+        return replace(candidate, red=True)
+    return pattern
 
 
 @dataclass(frozen=True)
@@ -318,6 +363,7 @@ class Aerial:
         self.city = city
         self.folder = folder
         self.datasets = {}
+        self.extra = []
         self.detected = 0
         self.checked = 0
         self.stops = 0
@@ -327,6 +373,8 @@ class Aerial:
             self.crs = ds.crs
 
     def close(self):
+        for source in self.extra:
+            source.close()
         for ds in self.datasets.values():
             if ds is not None:
                 ds.close()
@@ -391,6 +439,24 @@ class Aerial:
         return length + distance[0]
 
     def pixels(self, pixels):
+        rgb = self._sample(pixels)
+        for source in self.extra:
+            missing = ~rgb.any(axis=2)
+            if not missing.any():
+                break
+            # Keep the patch in its original orientation, even across a
+            # national border between different projected survey grids.
+            # Reuse the exact transformations used for each grid. A direct
+            # LV95 -> RDN2008 conversion can omit the Swiss datum shift.
+            lon, lat = self.project.transform(
+                *pixels[missing].T, direction=TransformDirection.INVERSE
+            )
+            u, v = source.project.transform(lon, lat)
+            projected = np.stack([u, v], axis=-1).reshape(-1, 1, 2)
+            rgb[missing] = source._sample(projected)[:, 0]
+        return rgb
+
+    def _sample(self, pixels):
         rgb = np.zeros((*pixels.shape[:2], 3), np.uint8)
         lo = np.floor(pixels.min(axis=(0, 1)) / 1000).astype(int)
         hi = np.floor(pixels.max(axis=(0, 1)) / 1000).astype(int)
@@ -432,16 +498,33 @@ class Aerial:
         rgb = self.patch(at, direction, normal, half)
         # Allow small offsets of the centreline relative to a survey.
         # The original road envelope still clips every final polygon.
-        result = match(rgb, half + 0.48, (country or self.city.country) == "CH")
+        country = country or self.city.country
+        result = (
+            italian_crossing(rgb, half + 0.48)
+            if country == "IT"
+            else match(rgb, half + 0.48, country == "CH")
+        )
         if result:
             self.detected += 1
         return result
 
 
 def open_survey(city, directory):
-    if directory and any((directory / city.id).glob("*.tif")):
-        return Aerial(city, directory / city.id)
-    return None
+    if not directory:
+        return None
+    folder = directory / city.id
+    # The primary survey (e.g. 10 cm SWISSIMAGE) wins where it has data.
+    # Each supplementary national grid lives in its own subdirectory.
+    aerial = None
+    for grid in [folder, *sorted(folder.glob("*/"))]:
+        if not any(grid.glob("*.tif")):
+            continue
+        layer = Aerial(city, grid)
+        if aerial is None:
+            aerial = layer
+        else:
+            aerial.extra.append(layer)
+    return aerial
 
 
 @contextmanager

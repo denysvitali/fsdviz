@@ -17,8 +17,9 @@ import zstandard
 EXTENT = 1 << 17
 Z = 1 << 14
 COURTS = ("court_green", "court_red", "court_white")
+PAINT = ("white", "yellow", "red")
 COVER = ("park", "grass", "wood", "paving")
-FITTINGS = ("post", "bench", "rail")
+FITTINGS = ("post", "bench", "rail", "rack")
 
 
 def tiles(city):
@@ -117,8 +118,8 @@ class Live:
         for key, shape in (("road", asphalt), ("walk", pavement), ("island", safety)):
             if not shape.is_empty:
                 self.shapes[key].append(shape.simplify(0.085))
-        for key in ("white", "yellow"):
-            if not paint[key].is_empty:
+        for key in PAINT:
+            if key in paint and not paint[key].is_empty:
                 self.shapes[key].append(
                     paint[key].intersection(asphalt).simplify(0.012)
                 )
@@ -138,10 +139,15 @@ class Live:
             return
         if kind not in ("tree", "lamp"):
             return
+        tags = {}
+        if kind == "tree":
+            tags["height"] = round(float(size), 1)
+        elif self.scenery.has_lamp((x, z), distance=0.01):
+            # Reserve yaw for mapped masts. Regularly spaced fallback lamps
+            # still contribute to replay lighting, never to live furniture.
+            tags["yaw"] = round(float(angle) * 1000)
         self.points.append(geo.Point(x, z))
-        self.info.append(
-            (kind, {"height": round(float(size), 1)} if kind == "tree" else {})
-        )
+        self.info.append((kind, tags))
 
     def local_context(self, bounds):
         """Static roadside objects and land parcels, separate from lane paint."""
@@ -198,7 +204,10 @@ class Live:
 
             add("coverage", zone)
             for track, line in roads.traction.clipped(zone):
-                add("tram", line, {"gauge": round(track.gauge * 1000)})
+                tags = {"gauge": round(track.gauge * 1000)}
+                if track.bridge:
+                    tags["bridge"] = True
+                add("tram", line, tags)
             for k in sorted(points.query(zone)):
                 p = self.points[k]
                 name, tags = self.info[k]
@@ -252,7 +261,7 @@ class Live:
                     # Keep the graphics decoder simple. Holes in lettering
                     # become a few solid faces. Ground retains parcel holes.
                     for part in polygons(tree.geometries[i].intersection(zone)):
-                        if key in ("white", "yellow") and part.interiors:
+                        if key in PAINT and part.interiors:
                             for triangle in geo.get_parts(
                                 geo.constrained_delaunay_triangles(part)
                             ):

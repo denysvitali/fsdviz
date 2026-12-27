@@ -106,10 +106,21 @@ pub struct Piece {
     pub root: Root,
 }
 
+/// Distance from the fixture axis to a kerb, including the projecting
+/// seat or stand and a margin for the road raster.
+pub fn fixture_gap(kind: Item) -> f32 {
+    match kind {
+        Item::Bench => 0.48,
+        Item::Rack => 0.64,
+        _ => 0.24,
+    }
+}
+
 /// The water mask includes a one-cell fringe on the bank. A railing
 /// stands in that fringe (26 cm from the quay in Lugano). Check for a
 /// dry bank on either side, outside the mask's 3x3 cells at 0.75 m.
 pub fn on_water(kind: Item, [a, b]: [Vec2; 2], wet: impl Fn(Vec2) -> bool) -> bool {
+    if kind == Item::Rack && (wet(a) || wet(b)) { return true; }
     let mid = (a + b) * 0.5;
     if !wet(mid) { return false; }
     if kind != Item::Railing { return true; }
@@ -664,7 +675,7 @@ fn pieces(site: &Site, ground: &Ground, roads: &[Road], plants: &mut Vec<Plant>)
             if !ground.holds(mid) { continue; }
             let half = Vec2::from(fixture.half);
             let (a, b) = (mid - half, mid + half);
-            let margin = if fixture.kind == Item::Bench { 0.40 } else { 0.16 };
+            let margin = fixture_gap(fixture.kind) - 0.08;
             let blocked = |p: Vec2| roads.iter().any(|r| r.sidewalk > 1. && r.beyond(p) < margin)
                 || site.plan.clearance(p.to_array(), margin) < margin;
             if blocked(mid) || fixture.kind != Item::Bollard && (blocked(a) || blocked(b)) { continue; }

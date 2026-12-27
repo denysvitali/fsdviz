@@ -119,7 +119,7 @@ pub fn gather(sources: &[Source]) -> Gathered {
             }
         }
         // Trams run in the street.
-        for track in s.land.tracks.iter().filter(|t| t.ballast) {
+        for track in s.land.tracks.iter().filter(|t| t.bed == crate::scenery::mvt::ground::TrackBed::Ballast) {
             let line: Vec<Vec2> = s.land.points[track.line.clone()].iter().map(|&p| p.into()).collect();
             let [lo, hi] = bounds(&line);
             if outside(lo, hi) { continue; }

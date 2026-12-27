@@ -227,7 +227,7 @@ def decode(data, origin, capture=None):
             raise ValueError(f"Invalid {key} triangle indices")
         if capture is not None:
             capture(key, vertex, index, base)
-        if key in ("asphalt", "white", "yellow"):
+        if key in ("asphalt", "white", "yellow", "red"):
             xyz = vertex[:3].T * [2, 1, 2] + [origin[0], base, origin[1]]
             surfaces[key] = xyz[index].reshape(-1, 3, 3)
     if offset != len(data):
@@ -353,7 +353,7 @@ def check(city, directory):
             if (abs(elevation[ids] - y) > 3).any():
                 raise ValueError(f"Road step across tile {i},{j}")
             elevation[ids] = y
-            for name in ("white", "yellow"):
+            for name in ("white", "yellow", "red"):
                 if name not in layers:
                     continue
                 paint = layers[name].mean(axis=1)

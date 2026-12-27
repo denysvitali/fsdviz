@@ -3,7 +3,7 @@
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
@@ -130,6 +130,21 @@ cities = {
         City("vienna", "Vienna", "AT", 48.2083, 16.3732),
     ]
 }
+
+# Keep the public destination ID on the block containing its starting road.
+# Other blocks use the same identifiers and core grid as atlas.py.
+for _place, _left, _top, _home in (
+    ("zurich", 8578, 5734, (8580, 5736)),
+    ("bern", 8528, 5764, (8530, 5766)),
+    ("berlin", 8798, 5370, (8800, 5374)),
+):
+    _centre = cities[_place]
+    for _y in range(_top, _top + 6, 2):
+        for _x in range(_left, _left + 6, 2):
+            _p = block(_place, _centre.name, _centre.country, _x, _y)
+            if (_x, _y) == _home:
+                _p = replace(_p, id=_place)
+            cities[_p.id] = _p
 
 # The two original centres keep their camera origins, public links and wider
 # overlap. These neighbours follow the lakeshore and the Mendrisiotto.

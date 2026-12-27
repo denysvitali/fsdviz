@@ -202,7 +202,7 @@ mod tests {
         let base = Details { roads: vec![road(Class::Primary, false, &line)], ..Default::default() };
         let region = crate::scenery::region::Region {
             bounds: [[-40., -40.], [40., 40.]],
-            paint: vec![crate::scenery::region::Paint { points: vec![[2., -1.], [4., -1.], [4., 1.], [2., 1.]], yellow: true }],
+            paint: vec![crate::scenery::region::Paint { points: vec![[2., -1.], [4., -1.], [4., 1.], [2., 1.]], colour: crate::scenery::region::Colour::Yellow }],
             ..Default::default()
         };
         let street = road(Class::Secondary, false, &[[-40., 0.], [40., 0.]]);

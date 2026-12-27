@@ -9,6 +9,7 @@ import numpy as np
 import osmium
 import shapely as geo
 from city import cities
+from city_roads import stop_paint
 from network import (
     background_road,
     bay_places,
@@ -24,6 +25,45 @@ from network import (
 
 
 class NetworkTests(unittest.TestCase):
+    def test_separate_cycle_crossing_is_not_a_second_vehicle_zebra(self):
+        city = cities["zurich"]
+        signal = {"highway": "crossing", "crossing": "traffic_signals"}
+        zebra = {**signal, "crossing:markings": "zebra"}
+        points = [
+            (-20, 0, {}),
+            (-5, 0, {**signal, "foot": "no", "bicycle": "yes"}),
+            (0, 0, {**zebra, "bicycle": "no"}),
+            (20, 0, {}),
+            (-20, 6, {}),
+            (0, 6, zebra),
+            (20, 6, {}),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "paths.osm.pbf"
+            with osmium.SimpleWriter(str(path)) as writer:
+                for i, (x, z, tags) in enumerate(points, start=1):
+                    writer.add_node(
+                        osmium.osm.mutable.Node(
+                            id=i, location=city.inverse(x, z), tags=tags
+                        )
+                    )
+                for key, highway, nodes in [
+                    (1, "primary", [1, 2, 3, 4]),
+                    (2, "cycleway", [5, 6, 7]),
+                ]:
+                    writer.add_way(
+                        osmium.osm.mutable.Way(
+                            id=key, nodes=nodes, tags={"highway": highway}
+                        )
+                    )
+            paths = []
+            (road,) = read(path, city, cycleways=paths)
+        self.assertEqual(road.crossing_types, ["zebra"])
+        self.assertEqual(road.signals, road.crossings)
+        np.testing.assert_allclose(road.crossings, [[0, 0]], atol=0.02)
+        self.assertEqual(len(paths), 1)
+        np.testing.assert_allclose(paths[0][1], [0, 6], atol=0.02)
+
     def test_clipped_bridge_grade_uses_the_original_heads(self):
         from dataclasses import replace
 
@@ -32,7 +72,7 @@ class NetworkTests(unittest.TestCase):
 
         # This scene cuts the span over a valley. The adjoining one sees
         # both real bridgeheads on the plateau 25 metres above the cut.
-        city = replace(cities["zurich"], radius=256)
+        city = replace(cities["zurich"], radius=256, core=None, group=None)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "bridge.osm.pbf"
             with osmium.SimpleWriter(str(path)) as writer:
@@ -277,6 +317,46 @@ class NetworkTests(unittest.TestCase):
         self.assertEqual(local["divider"], "none")
         self.assertGreater(local["width"], 0)
 
+    def test_stop_markings_require_a_reserved_lane_and_a_clear_platform(self):
+        city = cities["ljubljana"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "stops.osm.pbf"
+            with osmium.SimpleWriter(str(path)) as writer:
+                for i, x in enumerate((-60, 60), 1):
+                    writer.add_node(
+                        osmium.osm.mutable.Node(id=i, location=city.inverse(x, 0))
+                    )
+                for i, x, z in [(3, 20, 4), (4, -20, -4), (5, 21, 4.5)]:
+                    writer.add_node(
+                        osmium.osm.mutable.Node(
+                            id=i,
+                            location=city.inverse(x, z),
+                            tags={"highway": "bus_stop"},
+                        )
+                    )
+                writer.add_way(
+                    osmium.osm.mutable.Way(
+                        id=1,
+                        nodes=[1, 2],
+                        tags={
+                            "highway": "secondary",
+                            "lanes": "2",
+                            "lanes:psv": "1",
+                            "oneway": "yes",
+                        },
+                    )
+                )
+            (edge,) = read(path, city)
+        line = geo.LineString(edge.points)
+        marks = list(stop_paint(edge, line))
+        self.assertEqual(len(marks), 5)
+        self.assertTrue(geo.box(4, 0, 25, 3.1).covers(geo.union_all(marks)))
+        edge.crossings = [(5, 0)]
+        self.assertFalse(list(stop_paint(edge, line)))
+        edge.crossings = []
+        edge.bus = (False, False)
+        self.assertFalse(list(stop_paint(edge, line)))
+
     def test_french_busways_preserve_explicit_vehicle_lanes(self):
         legacy = {
             "highway": "secondary",
@@ -438,7 +518,10 @@ class NetworkTests(unittest.TestCase):
             route = geo.LineString(np.array(xyz).reshape(-1, 3)[:, ::2] / 100)
             self.assertEqual(forward, reverse)
             self.assertGreaterEqual(forward, 117)
-            self.assertEqual(route.distance(geo.Point(edge.chokers[0])), 0)
+            # Exported XY is rounded to centimetres on both axes.
+            self.assertLessEqual(
+                route.distance(geo.Point(edge.chokers[0])), np.sqrt(2) / 200
+            )
             self.assertGreater(route.distance(edge.bay), 2.4)
             spaces = parked(path, city, [edge])
             self.assertGreater(len(spaces), 0)

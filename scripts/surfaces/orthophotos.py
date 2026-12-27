@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from zipfile import ZipFile
 import numpy as np
 import rasterio
 import requests
+import shapely as geo
 from city import select
 from PIL import Image
 from pyproj import Transformer
@@ -32,6 +34,7 @@ class Survey:
     license: str
     pixels_per_metre: int = 5
     parts: int = 2
+    partial: bool = False
 
     def image(self, session, folder, x, y, size):
         """Only use projected, easting-first WMS layers in metric coordinates."""
@@ -48,21 +51,38 @@ class Survey:
             "HEIGHT": pixels,
             "BBOX": f"{x},{y},{x + size},{y + size}",
         }
+        if self.partial:
+            params["TRANSPARENT"] = "TRUE"
         response = session.get(self.url, params=params, timeout=(15, 120))
         response.raise_for_status()
         with Image.open(BytesIO(response.content)) as image:
             if image.size != (pixels, pixels):
                 raise ValueError(f"Unexpected orthophoto size at {x}, {y}")
             values = np.asarray(image.convert("RGB"))
-            if np.ptp(values) == 0:
+            if self.partial and (
+                "A" in image.getbands() or "transparency" in image.info
+            ):
+                # A border sheet can be mostly outside this flight. Zero
+                # denotes a hole, including a completely empty quadrant.
+                values = values.copy()
+                values[np.asarray(image.convert("RGBA").getchannel("A")) == 0] = 0
+            elif np.ptp(values) == 0:
                 raise ValueError(f"No orthophoto coverage at {x}, {y}")
             return values.transpose(2, 0, 1)
 
-    def tiles(self, city):
+    def tiles(self, city, boundary=None):
         grid = Transformer.from_crs(4326, self.epsg, always_xy=True)
         x0, y0, x1, y1 = grid.transform_bounds(*city.bounds(60))
+        if boundary is not None:
+            boundary = geo.box(x0, y0, x1, y1).intersection(boundary)
+            geo.prepare(boundary)
         for y in range(floor(y0 / 1000), ceil(y1 / 1000)):
             for x in range(floor(x0 / 1000), ceil(x1 / 1000)):
+                if boundary is not None and not geo.intersects(
+                    boundary,
+                    geo.box(x * 1000, y * 1000, (x + 1) * 1000, (y + 1) * 1000),
+                ):
+                    continue
                 yield x, y
 
     def stage(self, session, folder, x, y):
@@ -184,6 +204,14 @@ class Vienna(Survey):
 
 
 SURVEYS = {
+    "lombardy": Survey(
+        "https://www.cartografia.servizirl.it/arcgis5/services/BaseMap/Ortofoto2024/ImageServer/WMSServer",
+        "0",
+        7791,
+        "Ortofoto 2024 © MASAF, AgEA / Regione Lombardia",
+        "https://creativecommons.org/licenses/by/4.0/",
+        partial=True,
+    ),
     "berlin": Survey(
         "https://gdi.berlin.de/services/wms/truedop_2026",
         "truedop_2026",
@@ -313,12 +341,36 @@ def stage_swiss(city, session, folder, verified=None):
         link_sheet(shared, path)
 
 
+def coverage(path, country, survey):
+    """Restrict optional surveys to kilometre sheets touching the country."""
+    shapes = [
+        geo.geometry.shape(f["geometry"])
+        for f in json.loads(path.read_bytes())["features"]
+        if f["properties"]["country"] == country
+    ]
+    if not shapes:
+        raise ValueError(f"Missing country {country} in {path}")
+    grid = Transformer.from_crs(4326, survey.epsg, always_xy=True)
+    result = geo.transform(geo.union_all(shapes), grid.transform, interleaved=False)
+    geo.prepare(result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("cities", nargs="+")
     parser.add_argument("--config", type=Path)
+    parser.add_argument(
+        "--lombardy",
+        type=Path,
+        metavar="COUNTRIES",
+        help="Stage Italian 2024 sheets as a second grid using countries.geojson",
+    )
     args = parser.parse_args()
+    boundary = (
+        coverage(args.lombardy, "IT", SURVEYS["lombardy"]) if args.lombardy else None
+    )
     with requests.Session() as session, rasterio.Env(GDAL_CACHEMAX=32 * 1024 * 1024):
         session.mount(
             "https://",
@@ -336,17 +388,29 @@ def main():
             # Border shards can straddle Switzerland even when their centre
             # is in another country. Use STAC for coverage near its envelope.
             west, south, east, north = city.bounds(100)
-            if city.country == "CH" or (
+            group = city.group or city.id
+            if boundary is not None:
+                group = "lombardy"
+                folder = folder / group
+            elif city.country == "CH" or (
                 west < 10.6 and east > 5.9 and south < 47.9 and north > 45.7
             ):
                 stage_swiss(city, session, folder, verified)
                 continue
-            if city.id not in SURVEYS:
+            if group not in SURVEYS:
                 parser.error(f"Provide local orthophotos for {city.id}")
-            survey = SURVEYS[city.id]
+            survey = SURVEYS[group]
             folder.mkdir(parents=True, exist_ok=True)
-            for x, y in survey.tiles(city):
-                survey.stage(session, folder, x, y)
+            for x, y in survey.tiles(city, boundary):
+                # Overlapping regions share the same projected kilometre
+                # sheets. The stored CRS and layer identify reusable files.
+                shared = args.out / ".sheets" / group
+                shared.mkdir(parents=True, exist_ok=True)
+                name = f"{x}-{y}.tif"
+                if not (shared / name).exists() and (folder / name).exists():
+                    link_sheet(folder / name, shared / name)
+                survey.stage(session, shared, x, y)
+                link_sheet(shared / name, folder / name)
 
 
 if __name__ == "__main__":

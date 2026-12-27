@@ -4,8 +4,8 @@
 use super::network::{cell, exits, turn, Cells, Nodes, Ring, Way};
 use crate::analysis::crossings::Zebra;
 use crate::scenery::details::{Class, Crossing};
-use crate::scenery::mvt::ground::Areas;
-use crate::scenery::region::Paint;
+use crate::scenery::mvt::ground::{Areas, TrackBed};
+use crate::scenery::region::{Colour, Paint};
 use crate::render::layers::underpass::Decks;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec2;
@@ -47,15 +47,31 @@ pub struct Stroke {
 pub struct Ink(f32);
 
 impl Ink {
+    /// Coloured ground underneath a measured crossing, disjoint from its bars.
+    pub const RED: Self = Self(-1.);
     pub const WHITE: Self = Self(0.);
     pub const YELLOW: Self = Self(1.);
     /// Rails on sleepers.
     pub const SLEEPERS: Self = Self(2.);
     /// Rails let into a street.
     pub const FLUSH: Self = Self(3.);
+    /// Flush with a bridge deck. Ground-level rails are hidden below it.
+    pub const BRIDGE: Self = Self(4.);
+
+    pub fn below_deck(self) -> bool {
+        self.is_rail() && self != Self::BRIDGE
+    }
 
     pub fn is_rail(self) -> bool {
         self.0 >= Self::SLEEPERS.0
+    }
+
+    fn surveyed(colour: Colour) -> Self {
+        match colour {
+            Colour::White => Self::WHITE,
+            Colour::Yellow => Self::YELLOW,
+            Colour::Red => Self::RED,
+        }
     }
 
     fn paint(yellow: bool) -> Self {
@@ -113,7 +129,7 @@ impl Sweep {
     fn polygon(&mut self, paint: &Paint, out: &mut Vec<Stroke>) -> Option<()> {
         let points = &paint.points;
         if let Ok(quad) = points.as_slice().try_into() {
-            if let Some(s) = Stroke::quad(quad, Ink::paint(paint.yellow)) {
+            if let Some(s) = Stroke::quad(quad, Ink::surveyed(paint.colour)) {
                 if out.len() == MAX_STROKES { return None; }
                 out.push(s);
                 return Some(());
@@ -164,7 +180,7 @@ impl Sweep {
                     out.push(Stroke {
                         ends: ts.map(|t| a.lerp(b, t)), sides: [side; 2],
                         along: [0., sweep], half: dash[0].max(dash[1]), taper: 0.,
-                        dash, span: [start - s, last], ink: Ink::paint(paint.yellow), sweep,
+                        dash, span: [start - s, last], ink: Ink::surveyed(paint.colour), sweep,
                     });
                 }
             }
@@ -454,7 +470,8 @@ impl Painter<'_> {
             // By the middle of each step. No sleeper reaches into the street.
             let laid = |k: usize| {
                 let [from, to] = [k, k + 1].map(|k| track.frame(at(k)).0);
-                if !t.ballast { return Some(Ink::FLUSH); }
+                if t.bed == TrackBed::Bridge { return Some(Ink::BRIDGE); }
+                if t.bed == TrackBed::Street { return Some(Ink::FLUSH); }
                 if !self.index.covered((from + to) * 0.5, 0.7, |_| false) { return Some(Ink::SLEEPERS); }
                 (!decks.cover([from, to])).then_some(Ink::FLUSH)
             };
@@ -468,7 +485,7 @@ impl Painter<'_> {
                 // The bridge and the lanes on it never match exactly.
                 let edge = [i.wrapping_sub(1), i + 1].iter().any(|&i| runs.get(i).is_some_and(|run| run[0].is_none()));
                 if ink == Ink::FLUSH && edge && stop - start < EDGE { continue; }
-                let half = 0.5 * t.gauge + if ink == Ink::FLUSH { 0.12 } else { 0.58 };
+                let half = 0.5 * t.gauge + if ink == Ink::SLEEPERS { 0.58 } else { 0.12 };
                 self.run(&track, Line { offset: 0., half, taper: 0.5 * t.gauge + 0.035, dash: [0.; 2], ink, major: false }, start, stop);
             }
         }
@@ -650,12 +667,20 @@ mod tests {
     }
 
     #[test]
+    fn coloured_crossing_uses_paint_coverage_and_never_draws_as_a_rail() {
+        let red = Paint { points: vec![[0., 0.], [4., 0.], [4., 0.5], [0., 0.5]], colour: Colour::Red };
+        let strokes = measured(&[red]).unwrap();
+        assert!(!strokes.is_empty());
+        assert!(strokes.iter().all(|s| s.ink == Ink::RED && !s.ink.is_rail() && s.sweep > 0.));
+    }
+
+    #[test]
     fn regional_paint_keeps_the_outline_in_both_windings() {
         // Rotated fork with a long unpainted slot between two narrow arms.
         let rotate = |[x, y]: [f32; 2]| [100. + 0.6 * x - 0.8 * y, -31. + 0.8 * x + 0.6 * y];
         let mut points = [[0., 0.], [20., 0.], [20., 1.], [4., 1.], [4., 3.], [20., 3.], [20., 4.], [0., 4.]].map(rotate);
         for _ in 0..2 {
-            let strokes = measured(&[Paint { points: points.to_vec(), yellow: true }]).unwrap();
+            let strokes = measured(&[Paint { points: points.to_vec(), colour: Colour::Yellow }]).unwrap();
             let area: f32 = strokes.iter().map(|s| s.sweep * (s.dash[0] + s.dash[1])).sum();
             assert!((area - 48.).abs() < 0.001);
             assert!(strokes.iter().all(|s| s.ink == Ink::YELLOW && s.sweep > 0. && s.ends[0].distance(s.ends[1]) < PIECE + 0.01));
@@ -668,7 +693,7 @@ mod tests {
             assert!(painted([2., 2.]) && painted([9., 0.5]) && painted([9., 3.5]) && !painted([9., 2.]));
             points.reverse();
         }
-        let triangle = Paint { points: vec![[0., 0.], [5., 0.], [2., 1.]], yellow: false };
+        let triangle = Paint { points: vec![[0., 0.], [5., 0.], [2., 1.]], colour: Colour::White };
         let teeth = measured(&[triangle]).unwrap();
         assert_eq!(teeth.len(), 2);
         assert_eq!([teeth[0].dash, teeth[1].dash], [[0., 0.5], [0.5, 0.]]);
@@ -712,10 +737,11 @@ mod tests {
     #[test]
     fn rails_lie_on_sleepers_but_for_streets_and_trams() {
         let mut land = Areas::default();
-        land.track(vec![[-50., 0.], [50., 0.]], 1.435, true, 1.);
-        land.track(vec![[-50., 30.], [50., 30.]], 1.435, false, 1.);
+        land.track(vec![[-50., 0.], [50., 0.]], 1.435, TrackBed::Ballast, 1.);
+        land.track(vec![[-50., 30.], [50., 30.]], 1.435, TrackBed::Street, 1.);
+        land.track(vec![[-50., -26.], [50., -26.]], 1., TrackBed::Bridge, 1.);
         // A bridge a little off the lanes it belongs to.
-        land.track(vec![[-50., -30.], [50., -30.]], 1.435, true, 1.);
+        land.track(vec![[-50., -30.], [50., -30.]], 1.435, TrackBed::Ballast, 1.);
         let decks = Decks::new(std::iter::once(([Vec2::new(2.5, -38.), Vec2::new(2.5, -22.)], 3.)));
         let street = road(Class::Residential, false, &[[0., -60.], [0., 60.]]);
         let style = Style { yellow_crossings: false, yellow_lines: false, teeth: false, left: false };
@@ -732,6 +758,8 @@ mod tests {
         let all: Vec<_> = rail.iter().take_while(|s| s[0] < 0.).chain(&crossing).chain(rail.iter().skip_while(|s| s[0] < 0.)).collect();
         assert!(all.windows(2).all(|w| w[0][1] == w[1][0]) && all[0][0] < -33. && all[all.len() - 1][1] > 33.);
         assert!(run(Ink::SLEEPERS, 30.).is_empty() && run(Ink::FLUSH, 30.).len() > 5);
+        assert!(Ink::SLEEPERS.below_deck() && Ink::FLUSH.below_deck() && !Ink::BRIDGE.below_deck());
+        assert_eq!(run(Ink::BRIDGE, -26.), run(Ink::FLUSH, 30.));
         assert!(run(Ink::SLEEPERS, -30.).len() >= rail.len() - 1 && run(Ink::FLUSH, -30.).is_empty());
     }
 

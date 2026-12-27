@@ -7,6 +7,10 @@ const POST = 6.0;
 const SEAT = 7.0;
 const BACK = 8.0;
 const RAILING = 10.0;
+const MAST = 11.0;
+const ARM = 12.0;
+const LANTERN = 13.0;
+const RACK = 14.0;
 
 struct Strip {
     @builtin(position) clip: vec4f,
@@ -39,7 +43,12 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
     let span = max(length(run), 0.01);
     let along = run / span;
     let side = vec2f(-along.y, along.x);
-    let p = profile(point, hedge);
+    var p = profile(point, hedge);
+    // The two elevated profiles have a visible underside. Close the
+    // rectangle using the spare shoulder vertices of the hedge template.
+    if (size.z >= ARM && point >= 4u) {
+        p = vec2f(select(-1.0, 1.0, point == 4u), 0.0);
+    }
     // Overlap at the corners of the line.
     let past = select(-size.y, size.y, end == 1u) * select(0.8, 0.0, size.z >= POST);
     let ground = select(ends.xy, ends.zw, end == 1u) + along * past + side * (p.x * size.y);
@@ -50,7 +59,12 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
         // No clipping is level. By place and gently, so pieces of a line meet.
         height *= 0.94 + 0.12 * cloud_noise(ground_enu(ground - side * (p.x * size.y)) * 0.14);
     }
-    out.world = vec3f(ground.x, lift_at(ground) + p.y * height, ground.y);
+    // A lamp is level above its foot even where the street drops away.
+    var foot = ground;
+    if (size.z == MAST) { foot = (ends.xy + ends.zw) * 0.5; }
+    if (size.z == ARM) { foot = ends.xy; }
+    if (size.z == LANTERN) { foot = ends.xy - along * 2.46; }
+    out.world = vec3f(ground.x, lift_at(foot) + p.y * height, ground.y);
     if (size.z >= POST) { out.world.y += size.w; }
     let face = i >> 2u;
     // Flat faces, rounded at the shoulders only.
@@ -59,6 +73,8 @@ fn strip_vertex(i: u32, ends: vec4f, size: vec4f, shown: f32) -> Strip {
     if (!hedge) {
         across = select(vec2f(select(-1.0, 1.0, face > 2u), 0.0), vec2f(0.0, 1.0), face >= 1u && face <= 3u);
     }
+    if (size.z >= ARM && face == 3u) { across = vec2f(1.0, 0.0); }
+    if (size.z >= ARM && face == 4u) { across = vec2f(0.0, -1.0); }
     out.normal = normalize(vec3f(side.x * across.x, across.y, side.y * across.x));
     if (cap) {
         out.normal = vec3f(along.x, 0.0, along.y) * select(-1.0, 1.0, end == 1u);
@@ -133,6 +149,12 @@ fn solid_strip(in: Strip) -> vec4f {
         if (in.look.x == POST) {
             // Matte paint and a pale collar, no warning lights.
             base = mix(base, vec3f(0.68, 0.66, 0.60), band(y, 0.72, 0.76, px) * min(1.0, 0.04 / px));
+        } else if (in.look.x == MAST || in.look.x == ARM) {
+            base = vec3f(0.29, 0.32, 0.33);
+        } else if (in.look.x == LANTERN) {
+            // Pale diffuser, lit only by the environment. No emission.
+            let glass = max(step(0.5, -n.y), 1.0 - smoothstep(0.04 - px, 0.04 + px, y));
+            base = mix(base, vec3f(0.76, 0.71, 0.61), glass);
         } else if (in.look.x == SEAT || in.look.x == BACK) {
             let across = select(y, in.at.x, in.look.x == SEAT);
             let pitch = select(0.086, 0.104, in.look.x == SEAT);
@@ -214,7 +236,14 @@ fn fs_rail(in: Strip) -> @location(0) vec4f {
     var alpha = 0.0;
     var colour = vec3f(0.30, 0.31, 0.32);
     var bent = n;
-    if (in.look.x == RAILING) {
+    if (in.look.x == RACK) {
+        // A bent steel tube, open at the pavement. The strip is 84 cm
+        // across the row, with both legs reaching the local ground.
+        let corner = vec2f(abs(in.at.x - 0.42) - 0.23, y - 0.72);
+        let tube = length(max(corner, vec2f(0.0))) + min(max(corner.x, corner.y), 0.0) - 0.15;
+        alpha = band(tube, -0.017, 0.017, max(px.x, px.y));
+        colour = vec3f(0.29, 0.32, 0.33);
+    } else if (in.look.x == RAILING) {
         // Waterfront and pavement railings. Open between the iron bars.
         let post = bars(in.at.x, 2.1, 0.074, px.x);
         let picket = bars(in.at.x, 0.25, 0.020, px.x) * band(y, 0.16, 0.88, px.y);

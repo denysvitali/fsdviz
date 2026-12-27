@@ -9,7 +9,7 @@ TRANSPORT = "DBGT_Strato01_Viabilità_mobilità_e_trasporti"
 VEGETATION = "DBGT_Strato06_Vegetazione"
 
 
-def features(city, dataset, layer, fields, source=None):
+def features(city, dataset, layer, fields, source=None, *, heights=False):
     """Query a bounded ArcGIS layer in stable object order or read a saved export."""
     if source:
         yield from json.loads(source.read_bytes())["features"]
@@ -27,6 +27,8 @@ def features(city, dataset, layer, fields, source=None):
         "resultRecordCount": 1000,
         "resultOffset": 0,
     }
+    if heights:
+        params["returnZ"] = "true"
     url = f"{BASE}{dataset}/MapServer/{layer}/query"
     with requests.Session() as session:
         while True:

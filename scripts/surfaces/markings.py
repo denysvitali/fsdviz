@@ -114,6 +114,33 @@ def stroke(points, width=0.13):
     )
 
 
+# Condensed paint stencils in a 4 by 8 cell grid. Separate strokes keep
+# the counters open even at the shallow angle of the street camera.
+LETTERS = {
+    "B": ["00 08 38 47 45 34 04", "34 43 41 30 00"],
+    "U": ["08 01 10 30 41 48"],
+    "S": ["47 38 18 07 05 14 34 43 41 30 10 01"],
+    "C": ["47 38 18 07 01 10 30 41"],
+    "I": ["20 28"],
+    "T": ["08 48", "28 20"],
+    "Y": ["08 24 48", "24 20"],
+}
+
+
+def stencil(text, base, x, scale=0.17):
+    """Paint text from a baseline along the road, with x positive to the right."""
+    for i, letter in enumerate(text):
+        offset = x + 0.51 * (i - (len(text) - 1) / 2)
+        for path in LETTERS[letter]:
+            yield stroke(
+                [
+                    (base + scale * int(b), offset + 0.085 * (int(a) - 2))
+                    for a, b in path.split()
+                ],
+                0.105,
+            )
+
+
 def drape(meshes, d, p, n, edges, ground, paint, zebras):
     """Clip paint to asphalt, cut out crossings and tessellate on the grade grid."""
     left, right = edges.T

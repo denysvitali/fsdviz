@@ -112,7 +112,7 @@ fn ballast_lies_along_the_tracks_on_the_ground() {
     field(&mut tile, 3, &layer);
     let land = ground::decode(&tile, 1024.);
     // A layer alone lifts no railway, but a negative one is underground.
-    let tracks: Vec<_> = land.tracks.iter().map(|t| ((land.points[t.line.start][1] * 4096.).round(), t.line.len(), t.gauge, t.ballast)).collect();
+    let tracks: Vec<_> = land.tracks.iter().map(|t| ((land.points[t.line.start][1] * 4096.).round(), t.line.len(), t.gauge, t.bed == super::ground::TrackBed::Ballast)).collect();
     assert_eq!(tracks, [(1000., 3, 1.435, true), (1100., 3, 1., true), (1400., 3, 1.435, false)]);
     assert_eq!(land.patches.iter().map(|p| p.surface).collect::<Vec<_>>(), [ground::Surface::Ballast; 2]);
     let ring = &land.points[land.rings[0].clone()];

@@ -47,7 +47,7 @@ impl Strips {
     }
 
     /// Reuse the extruded profiles and transparent rail pass. These kinds
-    /// follow the six Fence variants in hedges.wgsl. A bench gets room for
+    /// follow the six Fence variants in hedges.wgsl. A fixture gets room for
     /// all four parts or none, after everything measured by the car.
     pub fn furniture(&mut self, a: Vec2, b: Vec2, item: Item, shown: f32) {
         const POST: f32 = 6.;
@@ -55,8 +55,16 @@ impl Strips {
         const BACK: f32 = 8.;
         const LEG: f32 = 9.;
         const RAILING: f32 = 10.;
-        let list = &mut self.0[usize::from(item == Item::Railing)];
-        let count = if item == Item::Bench { 4 } else { 1 };
+        const MAST: f32 = 11.;
+        const ARM: f32 = 12.;
+        const LANTERN: f32 = 13.;
+        const RACK: f32 = 14.;
+        let list = &mut self.0[usize::from(matches!(item, Item::Railing | Item::Rack))];
+        let count = match item {
+            Item::Rack => 5,
+            Item::Bench | Item::Lamp => 4,
+            _ => 1,
+        };
         if shown <= 0.005 || list.len() + count > LIMIT { return; }
         let mut part = |p: Vec2, q: Vec2, base, height, width, kind| {
             list.push([p.x, p.y, q.x, q.y, height, width, kind, base, shown]);
@@ -64,6 +72,25 @@ impl Strips {
         match item {
             Item::Bollard => part(a, b, 0., 0.82, 0.04, POST),
             Item::Railing => part(a, b, 0., 1.08, 0., RAILING),
+            Item::Rack => {
+                // One transparent profile per hoop in the rail pass.
+                let Some(axis) = (b - a).try_normalize() else { return };
+                let half = axis.perp() * 0.42;
+                for j in 0..5 {
+                    let at = a.lerp(b, j as f32 / 4.);
+                    part(at - half, at + half, 0., 0.91, 0., RACK);
+                }
+            }
+            Item::Lamp => {
+                // Same 8 m mast and 3 m reach as street/furniture.ts.
+                // Static geometry only. No light, glow or signal state.
+                let foot = (a + b) * 0.5;
+                let Some(arm) = (b - a).try_normalize() else { return };
+                part(a, b, 0., 0.9, 0.09, LEG);
+                part(foot - arm * 0.063, foot + arm * 0.063, 0.89, 7.11, 0.063, MAST);
+                part(foot, foot + arm * 2.95, 7.8975, 0.065, 0.0385, ARM);
+                part(foot + arm * 2.46, foot + arm * 3.46, 7.79, 0.16, 0.145, LANTERN);
+            }
             Item::Bench => {
                 let back = -(b - a).normalize_or_zero().perp();
                 part(a, b, 0.45, 0.06, 0.26, SEAT);
@@ -182,6 +209,42 @@ impl Hedges {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn five_bicycle_stands_are_perpendicular_to_the_row() {
+        use super::{Item, Strips, Vec2, LIMIT};
+        let mut strips = Strips::default();
+        let a = -1.24 * Vec2::Y;
+        strips.furniture(a, -a, Item::Rack, 0.8);
+        assert!(strips.0[0].is_empty());
+        assert_eq!(strips.0[1].len(), 5);
+        for (n, part) in strips.0[1].iter().enumerate() {
+            assert!((part[1] + 1.24 - n as f32 * 0.62).abs() < 0.001);
+            assert_eq!(part[1], part[3]);
+            assert!((part[0] - part[2] - 0.84).abs() < 0.001);
+        }
+        strips.0[1].resize(LIMIT - 4, [0.; 9]);
+        strips.furniture(a, -a, Item::Rack, 1.);
+        assert_eq!(strips.0[1].len(), LIMIT - 4);
+    }
+
+    #[test]
+    fn an_unlit_lamp_keeps_its_foot_on_the_kerb_and_arm_over_the_road() {
+        use super::{Item, Strips, Vec2, LIMIT};
+        let mut strips = Strips::default();
+        let at = Vec2::new(-4., -30.);
+        let ends = [at - Vec2::X * 0.09, at + Vec2::X * 0.09];
+        strips.furniture(ends[0], ends[1], Item::Lamp, 0.8);
+        let parts = &strips.0[0];
+        assert_eq!(parts.len(), 4);
+        assert!(parts.iter().all(|p| p[8] == 0.8));
+        assert!((parts[1][4] + parts[1][7] - 8.).abs() < 0.001);
+        assert_eq!(&parts[2][..2], &at.to_array());
+        assert!((parts[3][0] + 1.54).abs() < 0.001 && (parts[3][2] + 0.54).abs() < 0.001);
+        strips.0[0].resize(LIMIT - 3, [0.; 9]);
+        strips.furniture(ends[0], ends[1], Item::Lamp, 1.);
+        assert_eq!(strips.0[0].len(), LIMIT - 3);
+    }
+
     #[test]
     fn a_bench_follows_the_recorded_axis_and_never_displaces_an_observation() {
         use super::{Item, Strips, Vec2, LIMIT};

@@ -211,7 +211,8 @@ fn fs_street(in: Stroke) -> @location(0) vec4f {
     cover *= mix(0.60, 0.94, smoothstep(0.28, 0.64, worn));
     // The recorded paint's albedo and light (paint.wgsl), or a line would
     // change colour where one takes over from the other.
-    let ink = mix(vec3f(0.49, 0.48, 0.445), vec3f(0.56, 0.33, 0.036), in.dash.z) * (0.90 + 0.2 * worn);
+    let line = mix(vec3f(0.49, 0.48, 0.445), vec3f(0.56, 0.33, 0.036), max(0.0, in.dash.z));
+    let ink = select(line, vec3f(0.31, 0.052, 0.042), in.dash.z < -0.5) * (0.90 + 0.2 * worn);
     var lit = ink * adapted(env_lit(vec3f(1.0), vec3f(0.0, 1.0, 0.0), in.world), 0.75);
     // Glass beads return the beam.
     lit += ink * headlights(in.world, vec3f(0.0, 1.0, 0.0)) * 0.6;

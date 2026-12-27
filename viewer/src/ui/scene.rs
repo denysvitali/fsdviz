@@ -42,6 +42,8 @@ use crate::render::trace;
 mod capture;
 mod camera;
 mod ego;
+#[cfg(feature = "native")]
+mod offline;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod rest;
 
@@ -556,6 +558,17 @@ impl Scene {
             .map_or_else(Default::default, |p| crate::analysis::parking_objects::parked(&log, f.time, p, &tracks, !f.live_edge && !raw));
         let standing = pose.as_ref().filter(|p| !p.gap && f.layers.has(frame::Toggle::Tracks) && !raw && !studio)
             .map(|p| parked.standing(&log, f.time, p, &tracks).collect::<Vec<_>>()).unwrap_or_default();
+        let layers = f.layers;
+        #[cfg(feature = "native")]
+        let layers = if f.live_edge && !studio && !raw {
+            // Decide once before the road allocates its scan mask. Every
+            // subsequent layer must agree about which ground is visible.
+            offline::layers(layers, r.scenery_detail(), &mut r.scenery, |scenery| {
+                let pose = pose.as_ref().filter(|p| !p.gap && p.heading.is_finite())?;
+                let geo = scenery.geo(&log.route, poses, Some(pose), f.time)?;
+                (geo.presence > 0.).then(|| geo.car())
+            })
+        } else { layers };
         let frame = frame::Frame {
             time: f.time,
             log: &log,
@@ -567,7 +580,7 @@ impl Scene {
             footprint: placed.footprint,
             body_lamps: placed.lamps,
             records: f.records,
-            layers: f.layers,
+            layers,
             quality: r.quality(),
             view,
             moving: f.moving,

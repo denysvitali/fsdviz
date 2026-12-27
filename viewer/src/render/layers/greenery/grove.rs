@@ -309,7 +309,7 @@ impl Grove {
                             covered(at, gap) || recorded(at, kind, look.rails)
                         }
                         PieceKind::Furniture(kind) => {
-                            let gap = if kind == Item::Bench { 0.48 } else { 0.24 };
+                            let gap = super::plant::fixture_gap(kind);
                             covered(at, gap) || recorded(at, Fence::Fence, look.rails)
                                 || kind != Item::Bollard && [p.a, p.b].iter().any(|q| covered(place(&model, *q), gap))
                         }

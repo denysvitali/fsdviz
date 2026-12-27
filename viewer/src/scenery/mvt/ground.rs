@@ -49,14 +49,17 @@ impl Patch {
     }
 }
 
-/// Rails at ground level: a range of points, unlike a ring open at the ends.
+/// Only a tramway explicitly mapped on a deck can cross its mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackBed { Ballast, Street, Bridge }
+
+/// A range of rail centre points, unlike a ring open at the ends.
 #[derive(Clone, Debug)]
 pub struct Track {
     pub line: Range<usize>,
     /// Between the rails, metres. The map only tells narrow from other.
     pub gauge: f32,
-    /// On sleepers. Without, the rails lie flush in the street.
-    pub ballast: bool,
+    pub bed: TrackBed,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,19 +148,19 @@ impl Areas {
 
     /// The rails of a line, and its ballast unless it runs in a street.
     /// `metres` is the length of a unit.
-    pub fn track(&mut self, mut line: Vec<[f32; 2]>, gauge: f32, ballast: bool, metres: f32) {
+    pub fn track(&mut self, mut line: Vec<[f32; 2]>, gauge: f32, bed: TrackBed, metres: f32) {
         line.dedup();
         if line.len() < 2 || self.tracks.len() == RINGS || self.points.len() + line.len() > POINTS { return; }
         let start = self.points.len();
         self.points.extend(&line);
-        self.tracks.push(Track { line: start..self.points.len(), gauge, ballast });
-        if ballast { self.path(line, BALLAST / metres, Surface::Ballast); }
+        self.tracks.push(Track { line: start..self.points.len(), gauge, bed });
+        if bed == TrackBed::Ballast { self.path(line, BALLAST / metres, Surface::Ballast); }
     }
 
     /// Each straight piece of the tracks and half its width.
     pub fn tracks(&self) -> impl Iterator<Item = (Vec2, Vec2, f32)> + '_ {
         self.tracks.iter().flat_map(|t| {
-            let half = if t.ballast { BALLAST } else { t.gauge };
+            let half = if t.bed == TrackBed::Ballast { BALLAST } else { t.gauge };
             self.points[t.line.clone()].windows(2).map(move |w| (w[0].into(), w[1].into(), half))
         })
     }
@@ -165,13 +168,13 @@ impl Areas {
 
 /// What lies along a line.
 #[derive(Clone, Copy)]
-enum Laid { Paving { half: f32 }, Track { gauge: f32, ballast: bool }, Water { half: f32 } }
+enum Laid { Paving { half: f32 }, Track { gauge: f32, bed: TrackBed }, Water { half: f32 } }
 
 fn laid(class: &[u8], sub: &[u8], surface: &[u8]) -> Option<Laid> {
     Some(match (class, sub, surface) {
-        (b"rail", b"rail" | b"preserved", _) => Laid::Track { gauge: 1.435, ballast: true },
-        (b"rail", b"narrow_gauge", _) => Laid::Track { gauge: 1., ballast: true },
-        (b"transit", b"tram" | b"light_rail", _) => Laid::Track { gauge: 1.435, ballast: false },
+        (b"rail", b"rail" | b"preserved", _) => Laid::Track { gauge: 1.435, bed: TrackBed::Ballast },
+        (b"rail", b"narrow_gauge", _) => Laid::Track { gauge: 1., bed: TrackBed::Ballast },
+        (b"transit", b"tram" | b"light_rail", _) => Laid::Track { gauge: 1.435, bed: TrackBed::Street },
         (b"path", b"footway", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Laid::Paving { half: 1.15 },
         (b"path", b"cycleway" | b"pedestrian", b"paved" | b"asphalt" | b"concrete" | b"paving_stones") => Laid::Paving { half: 1.65 },
         _ => return None,
@@ -237,7 +240,7 @@ pub fn decode(tile: &[u8], width_m: f32) -> Areas {
             let _ = lines(geom, layer.scale, &mut remaining, |line| {
                 match laid {
                     Laid::Paving { half } => out.path(line, half / metres, Surface::Paving),
-                    Laid::Track { gauge, ballast } => out.track(line, gauge, ballast, metres),
+                    Laid::Track { gauge, bed } => out.track(line, gauge, bed, metres),
                     Laid::Water { half } => out.path(line, half / metres, Surface::Water),
                 }
                 Ok(())

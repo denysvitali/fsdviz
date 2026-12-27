@@ -492,7 +492,7 @@ pub mod tests {
     fn regional_paint_replaces_lines_but_keeps_tracks_and_crossing_records() {
         let bounds = [Vec2::splat(-80.), Vec2::splat(80.)];
         let mut land = Areas::default();
-        land.track(vec![[-60., 10.], [60., 10.]], 1., false, 1.);
+        land.track(vec![[-60., 10.], [60., 10.]], 1., crate::scenery::mvt::ground::TrackBed::Street, 1.);
         let crossing = Crossing { at: [0.; 2], signals: false, zebra: true, yellow: true, island: true };
         let street = road(Class::Primary, false, &[[-70., 0.], [70., 0.]]);
         let mut n = Network::build(std::iter::once(street), &[crossing], &land, &Decks::default(), bounds, STYLE);
@@ -500,7 +500,7 @@ pub mod tests {
         assert!(!rails.is_empty() && rails.len() < n.strokes.len());
         let mut region = Region { bounds: bounds.map(|p| p.to_array()), ..Default::default() };
         let long = 1_000_000.;
-        region.paint.push(crate::scenery::region::Paint { points: vec![[0., 0.], [long, 0.], [long, 1.], [0., 1.]], yellow: false });
+        region.paint.push(crate::scenery::region::Paint { points: vec![[0., 0.], [long, 0.], [long, 1.], [0., 1.]], colour: crate::scenery::region::Colour::White });
         let before = n.strokes.clone();
         n.regional(&region, bounds);
         assert_eq!(n.region, [0.; 4]);

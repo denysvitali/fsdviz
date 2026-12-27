@@ -28,7 +28,12 @@ def surface(terrain, folder):
     target = from_bounds(x - radius, y - radius, x + radius, y + radius, size, size)
     image = np.ascontiguousarray(rgb.transpose(2, 0, 1))
     with rasterio.Env(GDAL_CACHEMAX=24 * 1024 * 1024):
-        for path in sorted(photos.glob("*.tif")):
+        # Low-priority secondary grids first. Reproject each sheet in its
+        # own CRS and keep prior imagery wherever the primary has no data.
+        for path in [
+            *sorted(photos.glob("*/*.tif"), reverse=True),
+            *sorted(photos.glob("*.tif")),
+        ]:
             with rasterio.open(path) as source:
                 side = 1000 // STEP
                 data = source.read(

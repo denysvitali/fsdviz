@@ -376,7 +376,7 @@ fn cut(all: &Details, id: TileId, car: (f64, f64)) -> Details {
         out.regional = Some(super::region::Region {
             bounds: [[a[0], b[1]], [b[0], a[1]]],
             paint: region.paint.iter().filter(|p| w.touches(&p.points)).map(|p| super::region::Paint {
-                points: line(&p.points), yellow: p.yellow,
+                points: line(&p.points), colour: p.colour,
             }).collect(),
             furniture: region.furniture.iter().filter(|p| w.holds(p.at)).map(|p| super::region::Fixture {
                 at: place(p.at), ..*p
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn measured_bounds_and_paint_project_to_the_same_local_frame() {
-        use super::super::region::{Fixture, Item, Paint, Region};
+        use super::super::region::{Colour, Fixture, Item, Paint, Region};
         for lat in [0., 46., 52., 80.] {
             let (lat, lon) = at(lat, 8.);
             let id = TileId::containing(lat, lon, 14);
@@ -559,7 +559,7 @@ mod tests {
             let seat = Fixture { at: [0.5, 0.5], half: [0.6, -0.8], kind: Item::Bench };
             let region = Region {
                 bounds: [corners[0], corners[2]],
-                paint: vec![Paint { points: corners.to_vec(), yellow: true }],
+                paint: vec![Paint { points: corners.to_vec(), colour: Colour::Yellow }],
                 furniture: vec![seat],
                 buildings: None,
             };
@@ -568,7 +568,7 @@ mod tests {
             let [lo, hi] = local.bounds;
             assert_eq!(local.furniture, [Fixture { at: [0., 0.], ..seat }]);
             assert!(lo[0] < 0. && lo[1] < 0. && hi[0] > 0. && hi[1] > 0.);
-            assert!(local.paint[0].yellow);
+            assert_eq!(local.paint[0].colour, Colour::Yellow);
             for (p, [u, v]) in local.paint[0].points.iter().zip(corners) {
                 let (e, n) = id.local(u.into(), v.into());
                 assert!((e - f64::from(p[0])).hypot(n - f64::from(p[1])) < 0.0002);

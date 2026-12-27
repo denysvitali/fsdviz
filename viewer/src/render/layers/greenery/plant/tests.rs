@@ -68,7 +68,7 @@ fn bushes_grow_on_railway_land_clear_of_the_trains() {
     let mut plan = wood();
     plan.roads.clear();
     plan.land.patches[0].surface = Surface::Railway;
-    plan.land.track(vec![[-300., -50.], [300., -50.]], 1.435, true, 1.);
+    plan.land.track(vec![[-300., -50.], [300., -50.]], 1.435, crate::scenery::mvt::ground::TrackBed::Ballast, 1.);
     let (plants, _) = plant(CHUNK, &Site { plan: &plan, details: &[], canopy: None }, &Photo::default());
     assert!((20..80).contains(&plants.len()), "{}", plants.len());
     assert!(plants.iter().filter(|p| p.species == Species::Bush).count() * 5 > plants.len() * 4);
@@ -159,6 +159,11 @@ fn furniture_belongs_to_one_chunk_and_both_ends_clear_the_street() {
         Fixture { at: [25., -20.], half: [0., -0.04], kind: Item::Bollard },
         Fixture { at: [50., -45.], half: [1., 0.], kind: Item::Bench },
         Fixture { at: [70., -60.], half: [0., -1.05], kind: Item::Railing },
+        Fixture { at: [60., -45.], half: [0., -0.09], kind: Item::Lamp },
+        Fixture { at: [31., -46.8], half: [0., -0.09], kind: Item::Lamp },
+        Fixture { at: [64., -36.], half: [1.24, 0.], kind: Item::Rack },
+        // The supporting line clears the kerb but a hoop would extend over it.
+        Fixture { at: [48., -46.74], half: [1.24, 0.], kind: Item::Rack },
         // The centre clears the road at -47 m but one end overlaps it.
         Fixture { at: [32., -46.3], half: [0., 1.], kind: Item::Bench },
         Fixture { at: [26., -50.], half: [0., -0.04], kind: Item::Bollard },
@@ -169,7 +174,7 @@ fn furniture_belongs_to_one_chunk_and_both_ends_clear_the_street() {
     let site = Site { plan: &plan, details: &details, canopy: None };
     let (_, pieces) = plant(CHUNK, &site, &Photo::default());
     assert_eq!(pieces.iter().map(|p| p.kind).collect::<Vec<_>>(),
-        [Item::Bollard, Item::Bench, Item::Railing].map(PieceKind::Furniture));
+        [Item::Bollard, Item::Bench, Item::Railing, Item::Lamp, Item::Rack].map(PieceKind::Furniture));
     assert_eq!((pieces[1].a, pieces[1].b), (Vec2::new(49., -45.), Vec2::new(51., -45.)));
     assert!((pieces[2].a.distance(pieces[2].b) - 2.1).abs() < 1e-5);
 }

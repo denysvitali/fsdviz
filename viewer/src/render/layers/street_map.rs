@@ -505,7 +505,7 @@ mod tests {
         let again = land.clone();
         let mut plan = Plan::new(id, &Default::default());
         plan.land = land;
-        plan.land.track(vec![[-90., 20.], [90., 20.]], 1.435, true, 1.);
+        plan.land.track(vec![[-90., 20.], [90., 20.]], 1.435, crate::scenery::mvt::ground::TrackBed::Ballast, 1.);
         let details = Nearby { tiles: vec![(id, std::rc::Rc::new(Details { land: again, ..Default::default() }))], revision: 1, ..Default::default() };
         let mut field = StreetMap::default();
         field.update(&geo, |_| vec![], loaded([&plan]), &details, || true);

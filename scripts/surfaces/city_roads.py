@@ -3,9 +3,11 @@
 from collections import Counter, defaultdict
 
 import approach_arrows
+import bridge_decks
 import cycle_paint
 import numpy as np
 import parking_marks
+import road_grades
 import shapely as geo
 from crossings import (
     TABLE_END,
@@ -20,9 +22,10 @@ from crossings import (
     transverse_lines,
     turn_arrows,
 )
-from markings import stroke
+from markings import stencil, stroke
 from network import carriageway, signal_posts
 from scipy import ndimage
+from shapely.affinity import affine_transform
 from traction import Traction
 
 
@@ -38,10 +41,54 @@ def frame(line, station):
     return xy[1], tangent, tangent[::-1] * [-1, 1]
 
 
+def stop_paint(edge, line):
+    """Slovenian 5333-3, for a platform on a dedicated public transport lane."""
+    left, right = carriageway(edge)
+    width = (right - left) / edge.lanes
+    if not 2.65 <= width <= 4.2 or edge.bridge or edge.junction == "roundabout":
+        return
+    blocked = [line.project(geo.Point(p)) for p in (*edge.crossings, *edge.signals)]
+    for platform in edge.platforms:
+        station = line.project(geo.Point(platform))
+        at, _, normal = frame(line, station)
+        offset = (platform - at) @ normal
+        side = int(offset > 0)
+        sign = 1 if side else -1
+        kerb = right if side else left
+        if (
+            not edge.bus[side]
+            or edge.shared_bus[side]
+            or edge.parking[side]
+            or edge.cycle[side]
+            or (not side and edge.oneway)
+            or not 0.1 <= sign * (offset - kerb) <= 3
+        ):
+            continue
+        # Leave space upstream for the stopped vehicle. Never cross a
+        # junction, another stop or a raised pedestrian crossing.
+        center = station - sign * 6
+        if min(center, line.length - center) < 12 or any(
+            abs(d - center) < 16 for d in blocked
+        ):
+            continue
+        point, tangent, normal = frame(line, center)
+        point += normal * (kerb - sign * width / 2)
+        u, v = tangent * sign, normal * sign
+        transform = [u[0], v[0], u[1], v[1], *point]
+        marks = [affine_transform(s, transform) for s in stencil("BUS", -2, 0, 0.5)]
+        if not line.buffer(edge.width / 2 - 0.1).covers(geo.union_all(marks)):
+            continue
+        yield from marks
+        yield from stripe(line, kerb - 0.16 * sign, center - 9, center + 9, None, 0.15)
+        blocked.append(center)
+
+
 def markings(edge, line, degree, country):
     start = edge.width * 0.56 if degree[edge.a] > 2 else 0
     end = line.length - (edge.width * 0.56 if degree[edge.b] > 2 else 0)
     a, b = carriageway(edge)
+    if country == "SI" and edge.platforms:
+        yield "yellow", stop_paint(edge, line)
     for k in range(2):
         if edge.parking[k] and not edge.separate_bays:
             at = -edge.width / 2 + 2 if k == 0 else edge.width / 2 - 2
@@ -109,7 +156,7 @@ def areas(shape):
     return shape.buffer(0) if isinstance(shape, geo.GeometryCollection) else shape
 
 
-def kerb(mesh, lines, level):
+def kerb(mesh, lines, level, low=-0.22, high=0.13):
     if lines is None:
         return
     pts, which = geo.get_coordinates(
@@ -119,7 +166,7 @@ def kerb(mesh, lines, level):
         return
     start = np.where(which[:-1] == which[1:])[0]
     i = start[:, None] + np.array([0, 1, 0, 1, 1, 0])
-    y = level(pts)[i] + np.array([-0.22, -0.22, 0.13, -0.22, 0.13, 0.13])
+    y = level(pts)[i] + np.array([low, low, high, low, high, high])
     material(mesh, "stone", pts[i.ravel()], y.ravel())
 
 
@@ -146,6 +193,19 @@ def drape(mesh, layers, tri, y):
         )
         height = v[:, :1] + ((xy - t[:, :1]) @ gradient)[:, :, 0]
         material(mesh, name, xy.reshape(-1, 2), height.ravel() + 0.021)
+
+
+def overpass(mesh, tile, deck):
+    asphalt = areas(deck.asphalt.intersection(tile))
+    tri, y = surface(mesh, "asphalt", asphalt, deck.level, 0)
+    if len(tri):
+        layers = {name: geo.union_all(items) for name, items in deck.paint.items()}
+        drape(mesh, layers, tri, y)
+    slab = areas(deck.slab.intersection(tile))
+    if not slab.is_empty:
+        surface(mesh, "gutter", slab, deck.level, -0.65)
+        surface(mesh, "paving", slab.difference(asphalt), deck.level, 0.13)
+        kerb(mesh, deck.sides.intersection(tile), deck.level, -0.65, 0.93)
 
 
 def bus_lanes(edges, lines, asphalt, paint, white):
@@ -282,6 +342,8 @@ class Roads:
         detail=None,
         aerial=None,
         countries=None,
+        grades=None,
+        cycleways=(),
     ):
         self.edges = edges
         self.detail = detail
@@ -301,6 +363,8 @@ class Roads:
         self.lines = lines
         self.paint = {"white": [], "yellow": [], "gap": [], "refuge": []}
         self.traction = Traction(tracks, self.paint)
+        self.decks = bridge_decks.elevated(edges, lines, terrain, self.traction.lines)
+        self.spans, self.beds = geo.STRtree([]), geo.STRtree([])
         paired = bus_lanes(
             edges,
             lines,
@@ -329,9 +393,12 @@ class Roads:
                 if countries and countries.areas
                 else city.country
             )
+            paint = self.decks[i].paint if i in self.decks else self.paint
             for color, items in markings(edge, line, degree, country):
-                self.paint[color].extend(items)
-            self.paint["white"].extend(turn_arrows(edge, line))
+                paint[color].extend(items)
+            paint["white"].extend(turn_arrows(edge, line))
+            if i in self.decks:
+                continue
             if aerial and getattr(edge, "corridor", None) is not None:
                 marks, spaces = parking_marks.measured(aerial, line, edge.bay)
                 if spaces:
@@ -491,9 +558,12 @@ class Roads:
                     crossing_road = self.asphalt[i]
                     adjusted = True
                 if bars is not None:
-                    self.paint["gap"].append(
-                        geo.union_all(bars).convex_hull.buffer(0.35)
-                    )
+                    footprint = geo.union_all(bars).convex_hull
+                    self.paint["gap"].append(footprint.buffer(0.35))
+                    if measured and measured.red:
+                        self.paint.setdefault("red", []).append(
+                            footprint.buffer(0.32, join_style="mitre")
+                        )
                     if measured and country == "CH" and i not in paired:
                         self.solid_lines(
                             aerial, edge, line, station + measured.distance
@@ -647,11 +717,29 @@ class Roads:
         if survey:
             survey.repair_junctions(edges, self.asphalt, self.verge)
         self.index = geo.STRtree(self.asphalt)
+        self.cycleways = []
+        for line, location in cycleways:
+            if location in crossings:
+                continue
+            crossings.add(location)
+            point = geo.Point(location)
+            if not len(self.index.query(point, predicate="dwithin", distance=16)):
+                continue
+            if detail and detail.area.intersects(point):
+                continue
+            country = countries.at(location) if countries else city.country
+            found = cycle_paint.path_crossing(
+                aerial, survey, line, *frame(line, line.project(point)), country
+            )
+            if found:
+                path, bars = found
+                self.cycleways.append(path)
+                self.paint["yellow" if country == "CH" else "white"].extend(bars)
         self.cross_color = "yellow" if city.country == "CH" else "white"
         self.paints = {name: geo.STRtree(items) for name, items in self.paint.items()}
         self.refuges = geo.STRtree([geo.Point(p) for p, _ in self.island_signs])
         self.prop_index = geo.STRtree([geo.Point(p) for _, p, _ in self.props])
-        self._grades()
+        self._grades(grades)
         if detail:
             detail.fit(self)
 
@@ -692,6 +780,10 @@ class Roads:
         the building. Clip these footprints to the existing solids instead
         of cutting buildings or water to fit an estimated access width.
         """
+        self.spans, beds = bridge_decks.water_spans(self, scenery)
+        self.beds = geo.STRtree(
+            beds + self.cycleways + self.traction.survey_beds(self.survey)
+        )
         if not paths:
             return
         lines, widths = zip(*paths)
@@ -707,7 +799,7 @@ class Roads:
         self.verge = np.concatenate((self.verge, footprints))
         self.index = geo.STRtree(self.asphalt)
 
-    def _grades(self):
+    def _grades(self, survey=None):
         """Blend out sharp crossfall and span the river between bridgeheads."""
         terrain = self.terrain
         weights = np.zeros_like(terrain.grid)
@@ -715,7 +807,11 @@ class Roads:
         # Road samples on a common grid let different incoming streets share
         # an elevation without flattening whole blocks on steep hills.
         for bridge in [False, True]:
-            selected = [i for i, e in enumerate(self.edges) if e.bridge == bridge]
+            selected = [
+                i
+                for i, e in enumerate(self.edges)
+                if e.bridge == bridge and i not in self.decks
+            ]
             if not selected:
                 continue
             paths = self.lines[selected]
@@ -740,11 +836,17 @@ class Roads:
                 h = (1 - f) * h[offset[ids]] + f * h[offset[ids] + count[ids] - 1]
             u, v = np.rint((points + terrain.radius) / terrain.step).astype(int).T
             weight = 5 if bridge else 1
+            if not bridge and survey is not None and len(survey):
+                structures = self.lines[[e.bridge for e in self.edges]]
+                h, weight = road_grades.fit(
+                    terrain, survey, points, ids, h, self.edges, selected, structures
+                )
             np.add.at(weights, (v, u), weight)
             np.add.at(grades, (v, u), weight * h)
         k = ndimage.gaussian_filter(weights, 1.55)
         y = ndimage.gaussian_filter(grades, 1.55) / np.maximum(k, 0.001)
         terrain.grid += np.minimum(k * 8, 1) * (y - terrain.grid)
+        bridge_decks.clearance(terrain, self.decks)
 
     def widen(self, i, at, direction, normal, span, measured, walk, local=None):
         """Blend surveyed kerbs and any wider visible bars into a through road."""
@@ -796,7 +898,20 @@ class Roads:
         ids = self.index.query(outer)
         if not len(ids):
             return geo.Polygon()
-        paved = areas(geo.union_all(self.asphalt[ids], grid_size=0.00001))
+        decks = [self.decks[i] for i in ids if i in self.decks]
+        if decks:
+            # The live car renderer needs ground outlines and paint. It
+            # already gets the elevated way separately as a structure.
+            for deck in decks:
+                overpass(mesh, tile, deck)
+            ids = np.array([i for i in ids if i not in self.decks], dtype=int)
+            if not len(ids):
+                return geo.Polygon()
+        asphalt = self.asphalt[ids]
+        beds = self.beds.query(outer)
+        if len(beds):
+            asphalt = np.concatenate((asphalt, self.beds.geometries[beds]))
+        paved = areas(geo.union_all(asphalt, grid_size=0.00001))
         # Buffer joins at forks sometimes leave a tiny enclosed sliver. A
         # raised pavement there would create a bollard in the driving lane.
         holes = [
@@ -821,19 +936,31 @@ class Roads:
                     paths.buffer(1.65, quad_segs=2)
                 )
                 wider = geo.union_all([wider, paths, seam], grid_size=0.00001)
+        spans = self.spans.query(outer)
+        if len(spans):
+            wider = geo.union_all(
+                [wider, *self.spans.geometries[spans]], grid_size=0.00001
+            )
         # Make all polygons share the very same clipped boundary at a tile edge.
         wider = areas(wider)
         asphalt = areas(paved.intersection(tile))
         pavement = areas(wider.difference(paved).intersection(tile))
+        inner = paved.boundary.intersection(tile)
+        outside = wider.boundary.intersection(tile).difference(paved)
+        if decks:
+            ends = geo.union_all([d.entrances for d in decks])
+            pavement = pavement.difference(ends)
+            inner = inner.difference(ends)
+            outside = outside.difference(ends)
         level = self.terrain.level
         tables = [t for t in self.raised if geo.contains_xy(outer, *t[0])]
         deck, height = raised_surface(asphalt, level, tables)
         tri, y = surface(mesh, "asphalt", deck, height, 0)
         surface(mesh, "paving", pavement, level, 0.13)
-        kerb(mesh, paved.boundary.intersection(tile), level)
+        kerb(mesh, inner, level)
         # A fitted bay or detailed survey can extend beyond the original
         # verge. Only build the outer wall where a sidewalk still exists.
-        kerb(mesh, wider.boundary.intersection(tile).difference(paved), level)
+        kerb(mesh, outside, level)
         if len(tri):
             layers = {}
             for key, index in self.paints.items():
@@ -874,6 +1001,13 @@ class Roads:
             if not safety.is_empty:
                 for color in ("white", "yellow"):
                     layers[color] = layers[color].difference(safety)
+            if "red" in layers and not layers["red"].is_empty:
+                # All inks share the same draped height. Keep the bars,
+                # medians and rail grooves out of the coloured background.
+                occupied = geo.union_all(
+                    [safety, *(s for k, s in layers.items() if k != "red")]
+                )
+                layers["red"] = layers["red"].difference(occupied)
             if live:
                 live.ground(asphalt, pavement, safety, layers)
             drape(mesh, layers, tri, y)

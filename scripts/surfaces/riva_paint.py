@@ -6,7 +6,7 @@ Control points measured on SWISSIMAGE DOP10 sheet 2717-1095 © swisstopo,
 
 import numpy as np
 import shapely as geo
-from markings import stroke
+from markings import stencil, stroke
 from scipy import ndimage
 
 # Signed offset from the OSM reference curve. The bus lane starts on
@@ -264,35 +264,11 @@ def arrow(parts, t, x, left=False, reverse=False):
     parts.append(geo.Polygon([(t + sign * a, x + sign * b) for a, b in points]))
 
 
-# Condensed paint stencils in a 4 by 8 cell grid. Separate strokes keep
-# the counters open even at the shallow angle of the street camera.
-LETTERS = {
-    "B": ["00 08 38 47 45 34 04", "34 43 41 30 00"],
-    "U": ["08 01 10 30 41 48"],
-    "S": ["47 38 18 07 05 14 34 43 41 30 10 01"],
-    "C": ["47 38 18 07 01 10 30 41"],
-    "I": ["20 28"],
-    "T": ["08 48", "28 20"],
-    "Y": ["08 24 48", "24 20"],
-}
-
-
 def bus(parts, t, x, city=True, arrow_first=False):
     for text, base in [("BUS", t + 3.25 if city else t + 1.8), ("CITY", t + 1.25)][
         : 2 if city else 1
     ]:
-        for i, letter in enumerate(text):
-            offset = x + 0.51 * (i - (len(text) - 1) / 2)
-            for path in LETTERS[letter]:
-                parts.append(
-                    stroke(
-                        [
-                            (base + 0.17 * int(b), offset + 0.085 * (int(a) - 2))
-                            for a, b in path.split()
-                        ],
-                        0.105,
-                    )
-                )
+        parts.extend(stencil(text, base, x))
     # Bicycle symbol below the words, or below the arrow at the signal.
     y = t + 0.42 if not arrow_first else t - 7.45
     for side in [-0.48, 0.48]:

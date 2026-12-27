@@ -117,7 +117,8 @@ pub struct Served {
     pub terrain: bool,
 }
 
-/// `scenery`: the controller answers tile requests. None: no scenery.
+/// `scenery`: the controller answers tile requests. Without it only
+/// preinstalled street regions can supply a map.
 pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Served>) -> Result<(), String> {
     let (mut scene, mut clock) = prepare(pollster::block_on(Scene::native(window))?, model, finish)?;
     let (tiles, outbox) = if let Some(served) = &scenery {
@@ -159,7 +160,8 @@ pub fn run(window: x11::Window, model: &str, finish: &str, scenery: Option<Serve
             scene.resize(batch.width.into(), batch.height.into());
             scene.set_night(batch.night);
             collapsed = batch.collapsed;
-            // The map is made of tiles.
+            // Without a controller tile service the scene selects the map
+            // only inside successfully decoded local coverage.
             layers = layers.show(if online { batch.background } else { DisplayMode::Satellite });
             let parked = batch.parked;
             clock.set_parked(parked);

@@ -385,7 +385,7 @@ def load(city, folder):
         layers["walk"],
         layers["island"],
         layers["parking"],
-        max_change=0.15 if city.id == "berlin" else None,
+        max_change=0.15 if (city.group or city.id) == "berlin" else None,
         rails=layers["rail"],
         lakes=layers["lake"],
     )
@@ -908,9 +908,10 @@ def main(argv=None):
         type=Path,
         help="Directory of saved pvp-*, dbgt-* or berlin-*.geojson exports or FMZK_WIEN_GP.gpkg",
     )
+    parser.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
     try:
-        targets = select(args.city)
+        targets = select(args.city, args.config)
     except (KeyError, ValueError) as err:
         parser.error(f"Unknown survey target: {err}")
     for city in targets:
@@ -924,16 +925,20 @@ def main(argv=None):
         )
     cache = args.cache or args.out / "cache"
     borders = args.out / "countries.geojson"
-    if any(c.group and c.id != c.group for c in targets) and not borders.exists():
+    if (
+        any(c.group in ("lugano", "como") and c.id != c.group for c in targets)
+        and not borders.exists()
+    ):
         countries.stage(args.out, cache)
     for city in targets:
+        group = city.group or city.id
         if city.group in ("lugano", "como") and borders.exists() and not args.source:
             path = stage_lakes(city, args.out, cache)
-        elif city.id in SWISS:
+        elif group in SWISS:
             path = stage_swiss(city, args.out, cache)
         elif city.id == "como":
             path = stage_lombardy(city, args.out, args.source)
-        elif city.id == "berlin":
+        elif group == "berlin":
             path = stage_berlin(city, args.out, args.source)
         elif city.id == "vienna":
             path = stage_vienna(city, args.out, cache, args.source)

@@ -163,7 +163,7 @@ impl Paint {
                     if want.decks != Decks::default() {
                         let mut kept = Vec::with_capacity(strokes.len());
                         for s in strokes.iter() {
-                            if s.ink.is_rail() { want.decks.outside(s.ends, |part| kept.push(s.part(part))) } else { kept.push(*s) }
+                            if s.ink.below_deck() { want.decks.outside(s.ends, |part| kept.push(s.part(part))) } else { kept.push(*s) }
                         }
                         strokes = kept.into();
                     }

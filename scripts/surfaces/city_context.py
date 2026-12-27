@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import bike_stands
 import canopy as canopy_data
 import frontage
 import ground
@@ -62,6 +63,8 @@ def area_kind(tags):
         )
     ):
         return None
+    if tags.get("man_made") == "bridge":
+        return "span"
     if tags.get("building:part") not in (None, "no", "viaduct", "bridge"):
         return "part"
     if tags.get("building") not in (
@@ -228,6 +231,21 @@ def scan(path, city, limit):
                     )
                 )
         elif obj.is_way():
+            if (
+                obj.tags.get("amenity") == "bicycle_parking"
+                and obj.tags.get("bicycle_parking") == "stands"
+                and obj.tags.get("indoor", "no") == "no"
+                and obj.tags.get("location", "surface") == "surface"
+                and obj.tags.get("level", "0") == "0"
+                and len(obj.nodes) >= 4
+                and obj.is_closed()
+                and all(n.location.valid() for n in obj.nodes)
+            ):
+                points_xz = [city.project(n.lon, n.lat) for n in obj.nodes]
+                layers["stands"].extend(
+                    bike_stands.rows(points_xz, obj.tags.get("capacity"))
+                )
+                continue
             passage = obj.tags.get("tunnel") == "building_passage" or obj.tags.get(
                 "covered"
             ) in ("arcade", "colonnade")
@@ -681,9 +699,11 @@ class Context:
             for k in ("lake", "water")
         ]
         self.water = geo.STRtree(lakes + rivers)
+        self.spans = geo.STRtree(layers["span"])
         self.lakes = len(lakes)
         self.heights = {}
         self.objects = list(layers["point"])
+        self.stands = geo.STRtree(layers["stands"])
         self.lamps = geo.STRtree(
             [geo.Point(pt) for pt, kind, *_ in self.objects if kind == "lamp"]
         )
@@ -898,6 +918,7 @@ class Context:
                 5,
             )
         self.furniture(bounds, tile, areas, roads, level, prop)
+        bike_stands.emit(self, bounds, tile, roads, level, prop)
         if not roads.is_empty:
             self.boundaries(bounds, tile, roads, level, prop)
 
@@ -932,7 +953,11 @@ class Context:
             dist = geo.distance(footprint, roads)
             margin = 0.62 if kind == "hedge" else 0.32
             keep &= (dist > margin) & (dist <= 16)
-            for tree in (self.solids, self.water):
+            # Bridge sides are clipped to water in bridge_decks. All
+            # ordinary roadside furniture must stay clear of the water.
+            for tree in (
+                (self.solids,) if kind == "parapet" else (self.solids, self.water)
+            ):
                 keep[tree.query(footprint, predicate="intersects")[0]] = False
             # A mapped trunk takes precedence over inferred post spacing.
             keep[
@@ -940,11 +965,19 @@ class Context:
             ] = False
             if not keep.any():
                 continue
-            height = level(center) + np.where(self.walk_surface(pts, dist), 0.13, -0.32)
+            raised = kind == "parapet" or self.walk_surface(pts, dist)
+            height = level(center) + np.where(raised, 0.13, -0.32)
             for j in np.flatnonzero(keep):
                 angle = np.arctan2(delta[j, 0], delta[j, 1])
                 size = 1 if kind == "post" else length[j] / 2.1
-                prop(kind, x[j], height[j], z[j], angle, size)
+                prop(
+                    "rail" if kind == "parapet" else kind,
+                    x[j],
+                    height[j],
+                    z[j],
+                    angle,
+                    size,
+                )
 
     def inferred(self, bounds, area, spacing):
         """Jitter a shared grid, then clip, so tile boundaries leave no gaps."""

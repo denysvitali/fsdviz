@@ -58,17 +58,32 @@ fn region_without_basemap_registers_roads_and_places_land_in_tile_metres() {
 }
 
 #[test]
+fn regional_bridge_trams_survive_a_base_network_without_duplication() {
+    use crate::scenery::mvt::ground::TrackBed;
+    let id = zurich();
+    let mut region = surveyed(Buildings::default());
+    region.land.track(vec![[0.15, 0.55], [0.35, 0.55]], 1., TrackBed::Bridge, 1.);
+    let mut base = Plan::new(id, &Buildings::default());
+    base.land.track(vec![[10., 20.], [12., 20.]], 1.435, TrackBed::Street, 1.);
+    for _ in 0..2 {
+        base = Plan::regional(id, Some(base), &region).unwrap();
+        let beds: Vec<_> = base.land.tracks.iter().map(|t| t.bed).collect();
+        assert_eq!(beds, [TrackBed::Street, TrackBed::Bridge]);
+    }
+}
+
+#[test]
 fn regional_trams_fill_missing_tracks_once_and_preserve_base_rails() {
     let id = zurich();
     let frame = TileFrame::new(id);
     let mut region = surveyed(Buildings::default());
-    region.land.track(vec![[0.15, 0.55], [0.35, 0.55]], 1., false, 1.);
+    region.land.track(vec![[0.15, 0.55], [0.35, 0.55]], 1., crate::scenery::mvt::ground::TrackBed::Street, 1.);
     for with_track in [false, true] {
         let mut base = Plan::new(id, &Buildings::default());
         base.land.points.extend([[0., 0.], [0., 8.], [8., 0.]]);
         base.land.rings.push(0..3);
         base.land.patches.push(Patch::new(0..1, Surface::Water));
-        if with_track { base.land.track(vec![[10., 20.], [12., 20.]], 1.435, false, 1.); }
+        if with_track { base.land.track(vec![[10., 20.], [12., 20.]], 1.435, crate::scenery::mvt::ground::TrackBed::Street, 1.); }
         let mut ground = None;
         for _ in 0..2 {
             base = Plan::regional(id, Some(base), &region).unwrap();

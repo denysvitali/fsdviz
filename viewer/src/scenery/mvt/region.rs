@@ -17,22 +17,31 @@ pub struct Region {
 
 /// Static map scenery. Never entered into a list of detected objects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Item { Bollard, Bench, Railing }
+pub enum Item { Bollard, Bench, Railing, Lamp, Rack }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fixture {
     /// Tile coordinates until cut, like the trees and street lamps.
     pub at: [f32; 2],
-    /// Centre to one end, always in east/north metres.
+    /// Centre to one end, always in east/north metres. For a lamp this
+    /// spans the foot of the mast, pointing toward its lantern.
     pub half: [f32; 2],
     pub kind: Item,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Colour {
+    #[default]
+    White,
+    Yellow,
+    Red,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Paint {
     /// One simple polygon, without a repeated closing vertex.
     pub points: Vec<[f32; 2]>,
-    pub yellow: bool,
+    pub colour: Colour,
 }
 
 fn checked(points: &[[f32; 2]]) -> Result<()> {
@@ -68,7 +77,7 @@ fn coverage(tile: &[u8]) -> Result<[[f32; 2]; 2]> {
 fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
     let mut paint = Vec::new();
     let mut remaining = 1 << 18;
-    for (name, yellow) in [(b"white" as &[u8], false), (b"yellow", true)] {
+    for (name, colour) in [(b"white" as &[u8], Colour::White), (b"yellow", Colour::Yellow), (b"red", Colour::Red)] {
         let Some(layer) = layer(tile, name)? else { continue };
         for f in layer.features {
             let (3, _, geom) = feature(f)? else { return Err(Error::Malformed("paint polygon")) };
@@ -78,14 +87,14 @@ fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
             checked(&points)?;
             if rings.len() == 1 {
                 if points.first() == points.last() { points.pop(); }
-                paint.push(Paint { points, yellow });
+                paint.push(Paint { points, colour });
                 continue;
             }
             // Quantization can split a feature or collapse it entirely.
             for (range, _) in rings {
                 let mut ring = points[range].to_vec();
                 if ring.first() == ring.last() { ring.pop(); }
-                paint.push(Paint { points: ring, yellow });
+                paint.push(Paint { points: ring, colour });
             }
         }
     }
@@ -95,7 +104,7 @@ fn markings(tile: &[u8]) -> Result<Vec<Paint>> {
 fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
     let mut remaining = 1 << 16;
     let mut furniture = Vec::new();
-    for name in [b"tree" as &[u8], b"lamp", b"crossing", b"post", b"bench", b"rail"] {
+    for name in [b"tree" as &[u8], b"lamp", b"crossing", b"post", b"bench", b"rail", b"rack"] {
         let Some(layer) = layer(tile, name)? else { continue };
         if layer.features.len() > remaining { return Err(Error::TooLarge); }
         remaining -= layer.features.len();
@@ -123,16 +132,27 @@ fn props(tile: &[u8], out: &mut Details) -> Result<Vec<Fixture>> {
             })?;
             match name {
                 b"tree" => out.trees.push(Tree { at, height, conifer: false }),
-                b"lamp" => out.lamps.push(at),
+                b"lamp" => {
+                    // Only inventoried positions carry an orientation.
+                    // Keep all the points for the recorded light layer.
+                    out.lamps.push(at);
+                    if let Some(yaw) = yaw {
+                        // The explorer arm runs down local -X.
+                        let (sin, cos) = yaw.sin_cos();
+                        furniture.push(Fixture { at, half: [-cos * 0.09, -sin * 0.09], kind: Item::Lamp });
+                    }
+                }
                 b"crossing" => out.crossings.push(crossing),
                 b"post" => furniture.push(Fixture { at, half: [0., -0.04], kind: Item::Bollard }),
                 _ => {
-                    // Both the bench and the panel run along the explorer's
+                    // The bench, panel and stands run along the explorer's
                     // local +Z axis (south before rotation about +Y).
                     let Some(yaw) = yaw else { continue };
                     let (kind, span) = match (name, length) {
                         (b"bench", _) => (Item::Bench, 2.),
                         (b"rail", Some(length)) => (Item::Railing, length),
+                        // Four 62 cm gaps between the five hoops.
+                        (b"rack", _) => (Item::Rack, 2.48),
                         _ => continue,
                     };
                     let (sin, cos) = yaw.sin_cos();
@@ -184,7 +204,9 @@ fn trams(tile: &[u8], out: &mut Details) -> Result<()> {
     for &f in &layer.features {
         let (2, tags, geom) = feature(f)? else { return Err(Error::Malformed("regional tram")) };
         let mut gauge = None;
+        let mut bed = super::ground::TrackBed::Street;
         layer.tags(tags, |key, v| match (key, v) {
+            (b"bridge", Value::Bool(true)) => bed = super::ground::TrackBed::Bridge,
             (b"gauge", Value::Number(mm)) if (600.0..=2000.0).contains(&mm) && mm.fract() == 0.0 => {
                 gauge = Some(mm as f32 / 1000.)
             }
@@ -193,7 +215,7 @@ fn trams(tile: &[u8], out: &mut Details) -> Result<()> {
         let Some(gauge) = gauge else { continue };
         lines(geom, layer.scale, &mut remaining, |line| {
             checked(&line)?;
-            out.land.track(line, gauge, false, 1.);
+            out.land.track(line, gauge, bed, 1.);
             Ok(())
         })?;
     }
@@ -258,13 +280,34 @@ mod tests {
         tile.extend(one(b"post", 1, AT, &[]));
         tile.extend(one(b"bench", 1, AT, &[(b"yaw", &west)]));
         tile.extend(one(b"rail", 1, AT, &[(b"yaw", &[40, 0]), (b"length", &span)]));
+        tile.extend(one(b"rack", 1, AT, &[(b"yaw", &west)]));
         let details = read(&tile).unwrap();
         assert!(details.crossings.is_empty() && details.lamps.is_empty() && details.trees.is_empty());
         let f = details.regional.unwrap().furniture;
-        assert_eq!(f.iter().map(|p| p.kind).collect::<Vec<_>>(), [Item::Bollard, Item::Bench, Item::Railing]);
+        assert_eq!(f.iter().map(|p| p.kind).collect::<Vec<_>>(), [Item::Bollard, Item::Bench, Item::Railing, Item::Rack]);
         assert_eq!(f[0].at, [0.25, 0.5]);
         assert!((f[1].half[0] + 1.).abs() < 0.001 && f[1].half[1].abs() < 0.001);
         assert_eq!(f[2].half, [0., -1.05]);
+        assert!((f[3].half[0] + 1.24).abs() < 0.001 && f[3].half[1].abs() < 0.001);
+    }
+
+    #[test]
+    fn only_oriented_lamp_points_stand_as_static_masts() {
+        let angle = [vec![48], varint(3141)].concat(); // -1.571 rad
+        let invalid = [vec![40], varint(6285)].concat();
+        for (yaw, mapped) in [(angle, true), (invalid, false)] {
+            let mut tile = one(b"coverage", 3, RECT, &[]);
+            tile.extend(one(b"lamp", 1, AT, &[(b"yaw", &yaw)]));
+            let details = read(&tile).unwrap();
+            assert_eq!(details.lamps, [[0.25, 0.5]]);
+            let f = details.regional.unwrap().furniture;
+            assert_eq!(f.len(), usize::from(mapped));
+            if mapped {
+                assert_eq!(f[0].kind, Item::Lamp);
+                assert_eq!(f[0].at, [0.25, 0.5]);
+                assert!(f[0].half[0].abs() < 0.001 && (f[0].half[1] - 0.09).abs() < 0.001);
+            }
+        }
     }
 
     #[test]
@@ -272,6 +315,7 @@ mod tests {
         let mut tile = one(b"coverage", 3, RECT, &[]);
         tile.extend(one(b"rail", 1, AT, &[(b"yaw", &[40, 0]), (b"length", &[40, 0])]));
         tile.extend(one(b"bench", 1, AT, &[]));
+        tile.extend(one(b"rack", 1, AT, &[]));
         tile.extend(one(b"lamp", 1, AT, &[]));
         let details = read(&tile).unwrap();
         assert!(details.regional.unwrap().furniture.is_empty());
@@ -311,6 +355,7 @@ mod tests {
         let mut tile = one(b"coverage", 3, RECT, &[]);
         tile.extend(one(b"yellow", 3, RECT, &[]));
         tile.extend(one(b"white", 3, RECT, &[]));
+        tile.extend(one(b"red", 3, RECT, &[]));
         tile.extend(one(b"walk", 3, RECT, &[]));
         tile.extend(one(b"building", 3, RECT, &[(b"height", &[40, 12])]));
         tile.extend(one(b"lamp", 1, AT, &[]));
@@ -333,8 +378,7 @@ mod tests {
         assert!(road.oneway && road.link && road.structure && !road.roundabout);
         let region = out.regional.unwrap();
         assert_eq!(region.bounds, [[0., 0.], [0.5, 1.]]);
-        assert_eq!(region.paint.len(), 2);
-        assert!(!region.paint[0].yellow && region.paint[1].yellow);
+        assert_eq!(region.paint.iter().map(|p| p.colour).collect::<Vec<_>>(), [Colour::White, Colour::Yellow, Colour::Red]);
         assert_eq!(region.paint[0].points, [[0., 0.], [0.5, 0.], [0.5, 1.], [0., 1.]]);
         assert_eq!(region.paint[1].points, out.land.points);
         assert_eq!(out.land.patches[0].surface, Surface::Sidewalk);
@@ -353,6 +397,16 @@ mod tests {
     }
 
     #[test]
+    fn bridge_trams_remain_on_the_road_deck() {
+        let mut tile = one(b"coverage", 3, RECT, &[]);
+        tile.extend(one(b"tram", 2, &[9, 0, 0, 10, 65536, 131072], &[
+            (b"gauge", &[40, 232, 7]), (b"bridge", &[56, 1]),
+        ]));
+        let land = read(&tile).unwrap().land;
+        assert_eq!(land.tracks[0].bed, crate::scenery::mvt::ground::TrackBed::Bridge);
+    }
+
+    #[test]
     fn tram_gauge_uses_millimetres_and_shares_the_land_point_buffer() {
         for mm in [599, 600, 1000, 1435, 2000, 2001] {
             let mut tile = one(b"coverage", 3, RECT, &[]);
@@ -363,7 +417,7 @@ mod tests {
             if (600..=2000).contains(&mm) {
                 let track = &land.tracks[0];
                 assert_eq!(track.gauge, mm as f32 / 1000.);
-                assert!(!track.ballast);
+                assert_eq!(track.bed, crate::scenery::mvt::ground::TrackBed::Street);
                 assert_eq!(land.points[track.line.clone()], [[0., 0.], [0.25, 0.5]]);
                 assert_eq!(land.rings[0], 2..6);
             } else {

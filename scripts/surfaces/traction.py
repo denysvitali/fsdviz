@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import shapely as geo
+from road_survey import clipped
 
 
 @dataclass(frozen=True)
@@ -11,6 +12,7 @@ class Track:
     line: geo.LineString
     gauge: float
     contact: bool
+    bridge: bool = False
 
 
 def _ribbon(mesh, points, y, width):
@@ -51,6 +53,45 @@ class Traction:
             for line in geo.get_parts(track.line.intersection(zone)):
                 if line.geom_type == "LineString" and line.length > 0.1:
                     yield track, line
+
+    def survey_beds(self, survey):
+        """Recover paved tram reservations without widening the driving lanes.
+
+        Track pairs often run on measured asphalt between independently
+        mapped carriageways. Use the same axes as the heads and wire. A
+        nearby road along an unpaved right of way is insufficient evidence.
+        """
+        if not survey or not survey.roads:
+            return []
+        beds = []
+        for track in self.tracks:
+            if track.bridge:
+                continue
+            # Round ends meet the next way even when the tangent changes.
+            axis = track.line
+            bed = axis.buffer(1.72, quad_segs=4)
+            reach = axis.buffer(3.6, quad_segs=4) if survey.rails else bed
+            paved = survey.asphalt(reach)
+            if paved.is_empty:
+                continue
+            if survey.rails:
+                # Some surveys split out narrow embedded rails. As for
+                # junctions, require asphalt on both sides of the strip.
+                strip = clipped(survey.rails, bed)
+                if not strip.is_empty:
+                    embedded = paved.buffer(1.8).buffer(-1.8)
+                    paved = paved.union(strip.intersection(embedded))
+            # Close centimetre seams between independently surveyed parts
+            # before cutting out the measured platforms and refuge islands.
+            paved = paved.buffer(0.04, quad_segs=2).buffer(-0.04, quad_segs=2)
+            paved = paved.intersection(bed)
+            for tree in (survey.sidewalks, survey.islets, survey.parking):
+                if tree:
+                    paved = paved.difference(clipped(tree, bed))
+            for part in geo.get_parts(paved):
+                if part.area > 0.1 and part.intersection(axis).length > 0.1:
+                    beds.append(part)
+        return beds
 
     def overhead(self, bounds, level, paved, mesh):
         """Only explicitly electrified tramways where the rail pair is draped."""

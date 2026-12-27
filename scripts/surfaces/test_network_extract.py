@@ -21,7 +21,7 @@ class ExtractTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name)
-        self.place = cities["zurich"]
+        self.place = replace(cities["zurich"], core=None, group=None)
         self.outer = replace(self.place, id="zurich-north", lat=self.place.lat + 0.1)
 
     def pbf(self, filename="source.osm.pbf", broken=False, timestamp=None):

@@ -18,6 +18,30 @@ from scipy.signal import find_peaks, peak_widths
 OFFSETS = np.arange(-68, 69) * STEP
 
 
+def path_crossing(aerial, survey, line, point, direction, normal, country):
+    """Verify a separate path's own zebra against imagery and cadastral edges."""
+    if not aerial or not survey or not survey.roads:
+        return None
+    pattern = aerial.crossing(point, direction, normal, 2.0, country)
+    if pattern is None or abs(pattern.distance) > 1.8 or pattern.count > 5:
+        return None
+    # Trace only the paved strip connected to this point. Parallel
+    # carriageways on the far side of an island have their own crossings.
+    corridor = line.intersection(geo.Point(point).buffer(55)).buffer(2.1, quad_segs=4)
+    for part in geo.get_parts(survey.asphalt(corridor)):
+        if not geo.contains_xy(part, *point):
+            continue
+        stripes = []
+        for bar in pattern.bars(point, direction, normal):
+            visible = bar.intersection(part)
+            if visible.area < 0.5 * bar.area:
+                break
+            stripes.append(visible)
+        else:
+            return part, stripes
+    return None
+
+
 def ridge(data):
     """A paint-width feature should stand out from both flanks."""
     narrow = ndimage.uniform_filter1d(data, 2, axis=1)

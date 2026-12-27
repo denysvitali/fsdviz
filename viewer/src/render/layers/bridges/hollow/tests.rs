@@ -2,14 +2,14 @@ use super::super::tests::{drive, road, way, BOX, NORTH};
 use super::super::{Source, Way, Works};
 use super::*;
 use crate::scenery::details::Road;
-use crate::scenery::mvt::ground::{Areas, Track};
+use crate::scenery::mvt::ground::{Areas, Track, TrackBed};
 
 fn tracks(lines: &[&[[f32; 2]]]) -> Areas {
     let mut land = Areas::default();
     for line in lines {
         let from = land.points.len();
         land.points.extend_from_slice(line);
-        land.tracks.push(Track { line: from..land.points.len(), gauge: 1.435, ballast: true });
+        land.tracks.push(Track { line: from..land.points.len(), gauge: 1.435, bed: TrackBed::Ballast });
     }
     land
 }

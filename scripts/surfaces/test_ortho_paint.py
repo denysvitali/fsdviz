@@ -10,6 +10,7 @@ from ortho_paint import (
     STEP,
     Pattern,
     continuous,
+    italian_crossing,
     match,
     obscured_line,
     stop_line,
@@ -34,6 +35,54 @@ def rows(paint, asphalt, hidden=(), angle=0.0):
 
 
 class AerialTests(unittest.TestCase):
+    def test_two_country_grids_keep_the_primary_and_fill_only_missing_pixels(self):
+        city = cities["zurich"]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / city.id
+            for root, epsg, colour in [(base, 2056, 140), (base / "extra", 7791, 87)]:
+                root.mkdir(parents=True)
+                x, y = Transformer.from_crs(4326, epsg, always_xy=True).transform(
+                    city.lon, city.lat
+                )
+                i, j = int(x // 1000), int(y // 1000)
+                with rasterio.open(
+                    root / f"{i}-{j}.tif",
+                    "w",
+                    driver="GTiff",
+                    width=5000,
+                    height=5000,
+                    dtype="uint8",
+                    count=3,
+                    crs=f"EPSG:{epsg}",
+                    tiled=True,
+                    sparse_ok=True,
+                    transform=from_origin(i * 1000, (j + 1) * 1000, 0.2, 0.2),
+                ) as ds:
+                    u, v = ~ds.transform * (x, y)
+                    block = np.full((3, 160, 160), colour, np.uint8)
+                    if root == base:
+                        block[:, :, 80:] = 0
+                    ds.write(
+                        block,
+                        window=rasterio.windows.Window(
+                            int(u) - 80, int(v) - 80, 160, 160
+                        ),
+                    )
+            with survey(city, Path(tmp)) as detector:
+                patch = detector.patch(
+                    np.zeros(2), np.array([0, -1]), np.array([1, 0]), 3.5
+                )
+                self.assertTrue((patch[:, 1] == 140).all())
+                self.assertTrue((patch[:, -2] == 87).all())
+                readers = list(detector.extra[0].datasets.values())
+            self.assertTrue(all(r.closed for r in readers))
+            next(base.glob("*.tif")).unlink()
+            with survey(city, Path(tmp)) as detector:
+                patch = detector.patch(
+                    np.zeros(2), np.array([0, -1]), np.array([1, 0]), 3.5
+                )
+                self.assertTrue((patch == 87).all())
+
     def test_occlusion_needs_a_broad_shadow_and_a_long_following_ridge(self):
         image = np.full((110, 41, 3), 146, np.uint8)
         image[35:, 11:13] = 216
@@ -102,6 +151,24 @@ class AerialTests(unittest.TestCase):
                 fit = match(rows(paint, road), 3.7, yellow)
                 self.assertIsNotNone(fit)
                 self.assertEqual(fit.count, 7)
+
+    def test_red_background_requires_repeated_gaps_and_two_neutral_approaches(self):
+        bright = rows([204, 202, 204], [75, 78, 80])
+        self.assertFalse(italian_crossing(bright, 3.7).red)
+        local = abs(DISTANCE[:, None] - 0.8) < 2.3
+        gaps = local & (bright[:, :, 0] == 75)
+        bright[gaps] = [126, 61, 55]
+        self.assertTrue(italian_crossing(bright, 3.7).red)
+        bright[DISTANCE > 3.1] = [126, 61, 55]
+        self.assertFalse(italian_crossing(bright, 3.7).red)
+
+    def test_weak_zebra_needs_independent_colour_evidence(self):
+        dim = rows([79, 84, 90], [71, 74, 82])
+        self.assertIsNone(italian_crossing(dim, 3.7))
+        dim[abs(DISTANCE - 0.8) > 2.3] = [55, 63, 71]
+        self.assertTrue(italian_crossing(dim, 3.7).red)
+        dim[:, :, 0] = dim[:, :, 1]
+        self.assertIsNone(italian_crossing(dim, 3.7))
 
     def test_rejects_featureless_or_incoherent_patches(self):
         blank = np.full((len(DISTANCE), 111, 3), 130, np.uint8)

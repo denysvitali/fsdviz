@@ -9,6 +9,7 @@ import zstandard
 from city import City
 from city_context import Context
 from live import Live
+from road_survey import Survey
 from traction import Track, Traction
 
 
@@ -44,6 +45,55 @@ class TractionTests(unittest.TestCase):
         self.assertEqual((x.min(), x.max()), (-15, 8))
         self.assertLess(max(abs(z)), 0.02)
         np.testing.assert_allclose(y - x * 0.05, 7.5, atol=0.02)
+
+    def test_recover_only_surveyed_beds_under_ground_tracks(self):
+        self.assertEqual(self.trams.survey_beds(None), [])
+        self.assertEqual(self.trams.survey_beds(Survey([], [], [])), [])
+        survey = Survey(
+            [
+                geo.box(-20, -2, -0.03, 2),
+                geo.box(0.03, -2, 20, 2),
+                geo.box(-20, 6, 20, 10),
+            ],
+            [],
+            [],
+            walks=[geo.box(-12, -3, -9, 3)],
+            islands=[geo.box(4, 0.9, 9, 2)],
+            parking=[geo.box(12, -2, 17, -1)],
+        )
+        bed = geo.union_all(self.trams.survey_beds(survey))
+        # The two surveyed parts meet, including both rail heads.
+        self.assertTrue(bed.covers(geo.box(-8, -0.85, 3, 0.85)))
+        self.assertFalse(bed.contains(geo.Point(-10, 0)))
+        self.assertFalse(bed.contains(geo.Point(6, 1)))
+        self.assertFalse(bed.contains(geo.Point(13, -1.2)))
+        self.assertFalse(bed.contains(geo.Point(21, 0)))
+        # The second track is on a verge beside a road.
+        self.assertLess(bed.bounds[3], 2)
+        over = Track(self.trams.tracks[0].line, 1.435, True, bridge=True)
+        self.assertEqual(Traction([over], {}).survey_beds(survey), [])
+
+    def test_paved_strip_supports_rails_but_dedicated_tracks_stay_separate(self):
+        rail = geo.box(-25, -0.8, 25, 0.8)
+        a = geo.box(-25, 0.8, 25, 4)
+        b = geo.box(-25, -4, 25, -0.8)
+        two_sides = Survey([a, b], [], [], rails=[rail])
+        one_side = Survey([a], [], [], rails=[rail])
+        self.assertEqual(self.trams.survey_beds(one_side), [])
+        bed = geo.union_all(self.trams.survey_beds(two_sides))
+        self.assertTrue(bed.covers(geo.box(-22, -1.4, 22, 1.4)))
+
+    def test_turning_track_joint_has_no_seam(self):
+        turns = Traction(
+            [
+                Track(geo.LineString([(-5, 0), (0, 0)]), 1, True),
+                Track(geo.LineString([(0, 0), (5, 2)]), 1, True),
+            ],
+            {},
+        )
+        survey = Survey([geo.box(-8, -3, 8, 5)], [], [])
+        bed = geo.union_all(turns.survey_beds(survey))
+        self.assertTrue(bed.covers(geo.Point(0, 0).buffer(1.2)))
 
     def test_live_tiles_store_metres_as_millimetres(self):
         city = City("test", "Test", "CH", 47.3769, 8.5417, radius=256)

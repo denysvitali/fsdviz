@@ -13,7 +13,7 @@ from city import cities
 
 
 class BlendedCanopyTests(unittest.TestCase):
-    city = replace(cities["zurich"], radius=256)
+    city = replace(cities["zurich"], radius=256, core=None, group=None)
     r = city.radius + 12
 
     def test_fill_only_nodata_and_keep_sources_separate(self):

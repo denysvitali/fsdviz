@@ -207,16 +207,19 @@ impl Plan {
         let mut previous = previous;
         let mut land = previous.as_mut().map(|p| std::mem::take(&mut p.land)).unwrap_or_default();
         let surveyed_land = land.patches.is_empty() && land.tracks.is_empty() && !details.land.patches.is_empty();
-        let surveyed_tracks = land.tracks.is_empty() && !details.land.tracks.is_empty();
+        let mut surveyed_tracks = land.tracks.is_empty() && !details.land.tracks.is_empty();
         if land.patches.is_empty() && land.tracks.is_empty() {
             land = details.land.clone();
             land.points.iter_mut().for_each(|p| *p = local(p));
-        } else if land.tracks.is_empty() {
-            // Some base tiles have land and no rails. Supply the local
-            // tram survey once, keeping the base polygons in metres.
+        } else if !previous.as_ref().is_some_and(|p| p.ground_key.survey_tracks) {
+            // The base omits bridge tracks, even when it includes the
+            // surface network. Supply each missing set only once.
+            let all = land.tracks.is_empty();
             for track in &details.land.tracks {
+                if !all && track.bed != mvt::ground::TrackBed::Bridge { continue; }
+                surveyed_tracks = true;
                 let line = details.land.points[track.line.clone()].iter().map(local).collect();
-                land.track(line, track.gauge, track.ballast, 1.);
+                land.track(line, track.gauge, track.bed, 1.);
             }
         }
         let shops = previous.as_mut().map(|p| std::mem::take(&mut p.shops))

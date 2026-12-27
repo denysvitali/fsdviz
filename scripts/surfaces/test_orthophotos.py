@@ -150,6 +150,19 @@ class SwissTests(unittest.TestCase):
 class OrthophotoTests(unittest.TestCase):
     survey = Survey("https://example.org/wms", "photo", 25832, "test", "example", 1)
 
+    def test_partial_border_sheets_zero_transparent_pixels(self):
+        survey = replace(self.survey, partial=True)
+        image = Image.new("RGBA", (500, 500), (213, 198, 164, 255))
+        image.paste((255, 255, 255, 0), (0, 0, 250, 500))
+        data = BytesIO()
+        image.save(data, "PNG")
+        session = Mock()
+        session.get.return_value.content = data.getvalue()
+        values = survey.image(session, None, 0, 0, 500)
+        self.assertFalse(values[:, :, :250].any())
+        self.assertEqual(list(values[:, 200, 400]), [213, 198, 164])
+        self.assertEqual(session.get.call_args.kwargs["params"]["TRANSPARENT"], "TRUE")
+
     def test_quadrant_sheet_alignment_and_coverage_across_seams(self):
         survey = Vienna("https://example.org", "op", 31256, "test", "example", 1)
         self.assertEqual(survey.sheet(0, 137), "35_1")

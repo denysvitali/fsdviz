@@ -71,9 +71,9 @@ function shadeGround(
           vec3 aggregate=texture2D(grain,site*.088).rgb;
           diffuseColor.rgb=mix(diffuseColor.rgb,aggregate,.36)*1.09+.034;
         `
-              : key === "white" || key === "yellow"
+              : key === "white" || key === "yellow" || key === "red"
                 ? `
-          // Weather both colours with the same aggregate and repaired cracks
+          // Weather painted surfaces with the same aggregate and repaired cracks
           // as the asphalt underneath, in road coordinates.
           float base=texture2D(grain,vBumpMapUv).r;
           float wear=smoothstep(.025,.17,base)*smoothstep(.025,.14,detail);
@@ -266,6 +266,7 @@ export async function environment(
     roof: 0x9c634b,
     white: 0xf4f4ec,
     yellow: 0xeec46a,
+    red: 0x9c4040,
   };
   function material(key: string) {
     const known = materials.get(key);
@@ -293,7 +294,7 @@ export async function environment(
       mat.emissive.set(0x475264);
     } else if (
       key.startsWith("court_") ||
-      ["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow"].includes(key)
+      ["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow", "red"].includes(key)
     ) {
       shadeGround(mat, key, shade, ground, bounds, cover);
       mat.bumpMap = ground;

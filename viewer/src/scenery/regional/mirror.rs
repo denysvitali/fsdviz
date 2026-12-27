@@ -154,7 +154,7 @@ mod tests {
         let mirror = f.open(json!([[x, y, KEY]])).unwrap();
         let installed = worker::read(id, Some(&mirror)).unwrap().regional.unwrap();
         assert_eq!(installed.paint.len(), 1);
-        assert!(installed.paint[0].yellow);
+        assert_eq!(installed.paint[0].colour, crate::scenery::region::Colour::Yellow);
         let mut changed = DATA.to_vec();
         changed[0] ^= 1;
         fs::write(f.file(), changed).unwrap();

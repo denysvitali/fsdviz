@@ -8,6 +8,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
+import bike_stands
 import canopy
 import city_context as context
 import frontage
@@ -522,6 +523,7 @@ class ContextTests(unittest.TestCase):
         )
         live.prop("bench", 4, 0, 1, 1.57)
         live.prop("rail", 2, 0, 0.8, -1.12)
+        live.prop("rack", 12, 3, 1, -2.852)
         live.prop("car", 8, 0, 1)
         features = defaultdict(list)
         for _, _, data in live.packs():
@@ -529,11 +531,59 @@ class ContextTests(unittest.TestCase):
                 zstandard.ZstdDecompressor().decompress(data)
             ).items():
                 features[key].extend(layer["features"])
-        self.assertEqual(set(features), {"coverage", "water", "park", "bench", "rail"})
+        self.assertEqual(
+            set(features), {"coverage", "water", "park", "bench", "rail", "rack"}
+        )
         self.assertEqual(
             [f["properties"] for f in features["rail"]], [{"yaw": -1120, "length": 168}]
         )
         self.assertEqual([f["properties"] for f in features["bench"]], [{"yaw": 1570}])
+        self.assertEqual([f["properties"] for f in features["rack"]], [{"yaw": -2852}])
+
+    def test_racks_follow_the_mapped_row_and_clear_the_kerb_at_both_ends(self):
+        shape = geo.box(-2, 0.1, 2, 1.7)
+        (row,) = bike_stands.rows(shape.exterior.coords, "8")
+        self.assertAlmostEqual(row.length, 2.6)
+        self.assertEqual(list(bike_stands.rows(shape.exterior.coords, "2")), [])
+        scene = context.Context([], defaultdict(list, stands=[row]))
+        road = geo.box(-8, -8, 8, 0)
+        west = (-8, -8, 0, 8)
+        east = (0, -8, 8, 8)
+        self.assertFalse(render(scene, west, road)[1])
+        (rack,) = render(scene, east, road)[1]
+        self.assertEqual(rack[0], "rack")
+        np.testing.assert_allclose(rack[1:4], [0, 0.13, 0.9])
+        self.assertAlmostEqual(abs(rack[4]), np.pi / 2)
+        flare = road.union(geo.box(1.2, 0, 3.5, 0.7))
+        self.assertFalse(render(scene, east, flare)[1])
+
+    def test_area_rack_does_not_duplicate_a_mapped_point(self):
+        shape = geo.box(-2, 1, 2, 3)
+        stands = list(bike_stands.rows(shape.exterior.coords, "12"))
+        point = (np.array([0, 2]), "rack", 42, None)
+        scene = context.Context([], defaultdict(list, stands=stands, point=[point]))
+        road = geo.box(-8, -8, 8, 0.15)
+        (_, props) = render(scene, (-8, -8, 8, 8), road)
+        self.assertEqual([p[0] for p in props], ["rack"])
+
+    def test_only_mapped_lamps_get_a_static_mast(self):
+        scene = context.Context(
+            [], defaultdict(list, point=[((4, 0), "lamp", 1, None)])
+        )
+        roads = SimpleNamespace(
+            lines=[], crossings=[], traction=SimpleNamespace(clipped=lambda zone: [])
+        )
+        live = Live(
+            replace(cities["zurich"], radius=256, core=None, group=None), roads, scene
+        )
+        live.prop("lamp", 4, 0, 1, -1.5712)
+        live.prop("lamp", 36, 0, 1, 1.5)
+        lamps = []
+        for _, _, data in live.packs():
+            tile = mvt.decode(zstandard.ZstdDecompressor().decompress(data))
+            if "lamp" in tile:
+                lamps.extend(f["properties"] for f in tile["lamp"]["features"])
+        self.assertCountEqual(lamps, [{"yaw": -1571}, {}])
 
     def test_canopy_quadkeys_match_map_extent(self):
         # A small grid around central Zurich fits within one or two COGs.

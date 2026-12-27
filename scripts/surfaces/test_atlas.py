@@ -25,6 +25,16 @@ def plan(shape):
 
 
 class AtlasTests(unittest.TestCase):
+    def test_urban_coverage_has_one_owner_per_tile_and_keeps_city_links(self):
+        for name in ("zurich", "bern", "berlin"):
+            group = select(["@" + name])
+            self.assertEqual(group[0].id, name)
+            tiles = [(x, y) for place in group for x, y, _ in live.tiles(place)]
+            self.assertEqual(len(tiles), 36)
+            self.assertEqual(len(set(tiles)), len(tiles))
+            xs, ys = zip(*tiles)
+            self.assertEqual((max(xs) - min(xs), max(ys) - min(ys)), (5, 5))
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -141,7 +151,7 @@ class AtlasTests(unittest.TestCase):
         self.assertEqual(len(plan(atlas.area(None, self.path))), 9)
 
     def test_legacy_city_unchanged_and_invalid_ownership_rejected(self):
-        city = cities["zurich"]
+        city = cities["paris"]
         self.assertNotIn("core", city.metadata())
         self.assertNotIn("group", city.metadata())
         self.assertEqual(city, City(**city.metadata()))

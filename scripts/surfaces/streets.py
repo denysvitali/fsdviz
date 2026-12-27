@@ -19,6 +19,7 @@ import land_colour
 import network
 import numpy as np
 import ortho_paint
+import road_grades
 import road_survey
 import shapely as geo
 import skyline
@@ -234,16 +235,19 @@ def build(
     detail = city_detail.read(city, detail_folder)
     countries = Countries(city, survey_folder)
     background = []
+    cycleways = []
     with ortho_paint.survey(city, photos) as aerial:
         roads = Roads(
             city,
-            network.read(path, city, survey, background),
+            network.read(path, city, survey, background, cycleways),
             terrain,
             network.trams(path, city),
             survey,
             detail,
             aerial,
             countries,
+            road_grades.read(city, survey_folder),
+            cycleways,
         )
         if aerial:
             print(

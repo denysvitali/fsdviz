@@ -5,9 +5,42 @@ from types import SimpleNamespace
 
 import numpy as np
 import shapely as geo
-from cycle_paint import OFFSETS, continuations, hatch_paint, hatching, match, shoulders
+from cycle_paint import (
+    OFFSETS,
+    continuations,
+    hatch_paint,
+    hatching,
+    match,
+    path_crossing,
+    shoulders,
+)
 from network import properties
+from ortho_paint import Pattern
 from road_survey import Survey
+
+
+class CyclePathTests(unittest.TestCase):
+    def test_paint_only_the_separate_cadastral_strip_with_measured_bars(self):
+        path = geo.LineString([(-12, 0), (15, 0)])
+        point = np.array([0, 0])
+        pattern = Pattern(0, -1, 3, 1, 0, 0, 3.5)
+        aerial = SimpleNamespace(crossing=lambda *_: pattern)
+        strip = geo.box(-15, -1.2, 15, 1.2)
+        road = geo.box(-15, 1.8, 15, 8)
+
+        def detect(aerial, survey):
+            return path_crossing(
+                aerial, survey, path, point, np.array([1, 0]), np.array([0, 1]), "CH"
+            )
+
+        survey = Survey([strip, road], [], [])
+        paved, bars = detect(aerial, survey)
+        self.assertEqual(len(bars), 3)
+        self.assertFalse(paved.intersects(road))
+        self.assertTrue(all(strip.covers(b) for b in bars))
+        self.assertIsNone(detect(None, survey))
+        self.assertIsNone(detect(aerial, Survey([road], [], [])))
+        self.assertIsNone(detect(aerial, Survey([geo.box(-12, -1, 12, 0.7)], [], [])))
 
 
 def road():

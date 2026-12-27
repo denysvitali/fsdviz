@@ -24,6 +24,8 @@ mod layer {
     use super::grove::{cards, growth, spread, Look, PHOTO_REACH, REACH};
     use super::hedges::{Hedges, Strips};
     use super::{plant::{PieceKind, Plant, Species}, planting::{occupied, Growing, Retaining}, Link};
+    use crate::analysis::obstacles::Obstacle;
+    use crate::log::model::{Landmark, Signal};
     use crate::render::camera::Frustum;
     use crate::render::frame::{Frame, SceneLayer, Toggle};
     use crate::render::quality::{Quality, BROWSER_DETAIL};
@@ -55,6 +57,54 @@ mod layer {
             let clear = radius + 0.5 * t.width.hypot(t.length).max(0.8);
             mid.distance_squared(Vec2::new(-t.y, -t.x)) < clear * clear
         })
+    }
+
+    /// A live traffic signal or an observed pole takes precedence over a
+    /// mapped street lamp. Reports are in forward/left car coordinates.
+    fn observed_mast(at: Vec2, signals: &[Signal], fixed: &[Landmark]) -> bool {
+        let near = |x, y| at.distance_squared(-Vec2::new(y, x)) < 2. * 2.;
+        signals.iter().any(|s| near(s.x, s.y))
+            || fixed.iter().any(|p| Obstacle::from_class(p.kind) == Some(Obstacle::Pole) && near(p.x, p.y))
+    }
+
+    type Fixture = (Vec2, Vec2, Item, f32);
+
+    /// Chunks arrive nearest first, but a full row of posts in one of
+    /// them must not exhaust the next one's allowance for rails or lamps.
+    #[derive(Default)]
+    struct Allocation {
+        lamps: usize,
+        rails: usize,
+        racks: usize,
+    }
+
+    impl Allocation {
+        fn priority(&self, kind: Item, limit: usize) -> bool {
+            match kind {
+                Item::Lamp => self.lamps < limit / 4,
+                Item::Railing => self.rails < limit / 4,
+                _ => false,
+            }
+        }
+
+        fn accepts(&self, kind: Item, used: usize, limit: usize) -> bool {
+            (kind != Item::Rack || self.racks < limit / 8) && (used < limit || self.priority(kind, limit))
+        }
+
+        fn add(&mut self, out: &mut Vec<Fixture>, fixture: Fixture, limit: usize) {
+            let kind = fixture.2;
+            if !self.accepts(kind, out.len(), limit) { return; }
+            if self.priority(kind, limit) {
+                // Keep the protected part at the front. The furthest
+                // unreserved item yields its place when the batch is full.
+                if out.len() == limit && out.pop().is_some_and(|p| p.2 == Item::Rack) { self.racks -= 1; }
+                out.insert(self.lamps + self.rails, fixture);
+                if kind == Item::Lamp { self.lamps += 1; } else { self.rails += 1; }
+            } else {
+                self.racks += usize::from(kind == Item::Rack);
+                out.push(fixture);
+            }
+        }
     }
 
     struct GreeneryPainter {
@@ -116,7 +166,7 @@ mod layer {
         next: (Trees, Strips),
         drawn: (Trees, Strips),
         /// Submitted last, so a crowded pavement cannot displace measured rails.
-        furniture: Vec<(Vec2, Vec2, Item, f32)>,
+        furniture: Vec<Fixture>,
     }
 
     impl Greenery {
@@ -200,26 +250,44 @@ mod layer {
                 };
                 let raised = r.lift.placement[0][3];
                 let furniture = &mut self.furniture;
+                let mut allocation = Allocation::default();
                 let furnishings = map && !fast && !f.layers.has(Toggle::SignalsOnly);
+                // Recorded lighting draws its own masts, day and night.
+                let lamps = (furnishings && r.recorded.is_none()).then(|| (
+                    f.log.signals.sample(f.time).map_or(&[][..], |i| f.log.signals.items(i)),
+                    f.log.landmarks.sample(f.time).map_or(&[][..], |i| f.log.landmarks.items(i)),
+                ));
                 let (distance_limit, count_limit) = if r.live.is_some() { (55., 64) } else { (95., 192) };
                 let rows = r.street_map.placement(&geo);
                 let pieces = |a: Vec2, b: Vec2, p: &super::plant::Piece, shown: f32| {
                     let middle = (a + b) * 0.5;
                     let distance = middle.length();
                     if matches!(p.kind, PieceKind::Border(Fence::Wall | Fence::Hedge)) && distance < FENCES + 6. { borders.push([a, b]); }
-                    if !map || distance >= FENCES || (distance >= SHADOW && !screen.visible(r.lift.grade.bend(Vec3::new(middle.x, 0.7, middle.y)), 4.)) { return; }
+                    let lamp = p.kind == PieceKind::Furniture(Item::Lamp);
+                    let (height, radius) = if lamp { (4., 5.4) } else { (0.7, 4.) };
+                    if !map || distance >= FENCES || (distance >= SHADOW && !screen.visible(r.lift.grade.bend(Vec3::new(middle.x, height, middle.y)), radius)) { return; }
                     match p.kind {
                         PieceKind::Border(kind) => strips.push(a, b, kind, p.along, growth(0., distance, FENCES) * shown),
                         PieceKind::Furniture(item) => {
-                            if !furnishings || distance >= distance_limit || furniture.len() >= count_limit { return; }
+                            let reach = if item == Item::Rack { 0.65 * distance_limit } else { distance_limit };
+                            if !furnishings || distance >= reach || !allocation.accepts(item, furniture.len(), count_limit) { return; }
+                            let opacity = growth(0., distance, reach) * shown;
+                            if opacity <= 0.005 { return; }
+                            if lamp {
+                                let Some((signals, fixed)) = lamps else { return };
+                                if observed_mast(middle, signals, fixed) { return; }
+                            }
+                            if matches!(item, Item::Lamp | Item::Rack)
+                                && furniture.iter().any(|&(u, v, kind, _)| kind == item && middle.distance_squared((u + v) * 0.5) < 1.)
+                            { return; }
                             // A partial tile can arrive before the road below
                             // it. Require the drawn kerb before adding detail.
-                            let gap = if item == Item::Bench { 0.48 } else { 0.24 };
+                            let gap = super::plant::fixture_gap(item);
                             let dry = |p: Vec2| r.street_map.beyond_kerb(rows, p.to_array()).is_some_and(|d| d >= gap);
                             if !dry(middle) || (item != Item::Bollard && (!dry(a) || !dry(b))) { return; }
                             if super::plant::on_water(item, [a, b], |p| r.street_map.wet(rows, p.to_array())) { return; }
-                            if occupied_by_traffic(f, middle, a.distance(middle) + 0.24) { return; }
-                            furniture.push((a, b, item, growth(0., distance, distance_limit) * shown));
+                            if occupied_by_traffic(f, middle, a.distance(middle) + gap) { return; }
+                            allocation.add(furniture, (a, b, item, opacity), count_limit);
                         }
                     }
                 };
@@ -280,5 +348,32 @@ mod layer {
                 r.request_redraw();
             }
         }
+    }
+
+    #[test]
+    fn crowded_pavements_keep_room_for_lights_and_rails_without_growing() {
+        let mut list = vec![];
+        let mut budget = Allocation::default();
+        for kind in [Item::Rack, Item::Bollard, Item::Railing, Item::Lamp] {
+            for _ in 0..96 {
+                budget.add(&mut list, (Vec2::X, Vec2::Y, kind, 1.), 64);
+                assert!(list.len() <= 64);
+            }
+        }
+        assert_eq!(list.len(), 64);
+        let count = |kind| list.iter().filter(|p| p.2 == kind).count();
+        assert_eq!((count(Item::Rack), count(Item::Railing), count(Item::Lamp)), (8, 16, 16));
+        assert!(list[..32].iter().all(|p| matches!(p.2, Item::Lamp | Item::Railing)));
+    }
+
+    #[test]
+    fn static_lamps_yield_to_live_signals_and_poles() {
+        let at = Vec2::new(6., -18.);
+        let signal = Signal { x: 18., y: -5., height: 3., state: 1, right_arrow: false };
+        let pole = Landmark { dimensions: [0.; 3], x: 17., y: -6., height: 0., yaw: 0., value: 0, id: 1, kind: 45 };
+        assert!(observed_mast(at, &[signal], &[]));
+        assert!(observed_mast(at, &[], &[pole]));
+        assert!(!observed_mast(-at, &[signal], &[pole]));
+        assert!(!observed_mast(at, &[], &[Landmark { kind: 34, ..pole }]));
     }
 }

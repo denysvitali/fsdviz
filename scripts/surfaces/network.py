@@ -78,6 +78,7 @@ class Edge:
     fixed_width: bool = False
     corridor: Corridor | None = None
     bridge_span: geo.LineString | None = None
+    platforms: tuple[Point, ...] = ()
 
 
 def surface_road(tags):
@@ -469,7 +470,7 @@ def connected(edges, radius=None, core=None):
     return [edges[i] for i in sorted(best | continuing)]
 
 
-def read(path, city, survey=None, background=None):
+def read(path, city, survey=None, background=None, cycleways=None):
     """Read a pre-clipped regional .osm.pbf with an apron around the city."""
     ways = []
     usage = Counter()
@@ -519,6 +520,11 @@ def read(path, city, survey=None, background=None):
                 stops.append(
                     geo.Point(city.project(feature.location.lon, feature.location.lat))
                 )
+            # A bicycle-only signal crossing may share a vehicle lane and
+            # sit immediately beside a pedestrian crossing. It provides no
+            # evidence of a second zebra, island or pedestrian signal.
+            if highway == "crossing" and tags.get("foot") == "no":
+                continue
             if (
                 tags.get("crossing:island") == "yes"
                 or tags.get("traffic_calming") == "island"
@@ -556,6 +562,28 @@ def read(path, city, survey=None, background=None):
                         "zebra" if tags.get("crossing_ref") == "zebra" else crossing
                     )
         if not feature.is_way() or len(feature.nodes) < 2:
+            continue
+        if (
+            cycleways is not None
+            and tags.get("highway") == "cycleway"
+            and tags.get("area") != "yes"
+            and tags.get("bridge", "no") == tags.get("tunnel", "no") == "no"
+            and number(tags.get("layer")) == 0
+        ):
+            # Separate paths are background geometry only. Record the
+            # location along the path, never a drivable graph edge.
+            ids = [
+                i
+                for i, n in enumerate(feature.nodes)
+                if crossings.get(n.ref) == "zebra"
+            ]
+            if ids and all(n.location.valid() for n in feature.nodes):
+                xy = [city.project(n.lon, n.lat) for n in feature.nodes]
+                line = geo.LineString(xy)
+                if line.length > 1:
+                    for i in ids:
+                        if max(map(abs, xy[i])) <= city.radius:
+                            cycleways.append((line, xy[i]))
             continue
         drive = street(tags)
         if not drive and (background is None or not background_road(tags)):
@@ -660,6 +688,17 @@ def read(path, city, survey=None, background=None):
             if id(e) not in selected and not e.bridge and e.layer == 0
         )
     edges = active
+    if city.country == "SI" and len(stops):
+        for edge in edges:
+            if any(edge.bus):
+                nearby = stops.query(
+                    geo.LineString(edge.points),
+                    predicate="dwithin",
+                    distance=edge.width / 2 + 3,
+                )
+                edge.platforms = tuple(
+                    stops.geometries[j].coords[0] for j in sorted(nearby)
+                )
     if survey is not None:
         # Mapped diagonal spaces already have their own parking candidates.
         survey.bays = [e.bay for e in edges if e.bay is not None and e.corridor is None]
@@ -734,7 +773,12 @@ def trams(path, city):
         for line in geo.get_parts(path_xy.intersection(limit)):
             if line.length > 0.1:
                 tracks.append(
-                    Track(line, gauge / 1000, tags.get("electrified") == "contact_line")
+                    Track(
+                        line,
+                        gauge / 1000,
+                        tags.get("electrified") == "contact_line",
+                        tags.get("bridge", "no") != "no",
+                    )
                 )
     return tracks
 
