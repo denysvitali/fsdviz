@@ -119,7 +119,7 @@ fn dump(log: &Log) -> J {
                 closing += v.closing.unwrap_or(0.0);
                 ground += v.speed.unwrap_or(0.0);
             }
-            let bodies = traffic_bodies(&tracks, false);
+            let bodies = traffic_bodies(&tracks);
             let tl = trails(&log.tracks, route, t, None);
             let sum = |f: &dyn Fn(&crate::log::Track) -> f64| tracks.iter().map(f).sum::<f64>();
             json!([t, tracks.len(), sum(&|x| x.x as f64), sum(&|x| x.y as f64), sum(&|x| x.yaw as f64), closing, ground,

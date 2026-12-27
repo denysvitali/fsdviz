@@ -8,7 +8,7 @@
 #[cfg(any(test, target_arch = "wasm32", feature = "native"))]
 use super::lettering::{F, NUMERALS, P, S};
 use super::traffic_mesh::{hex, v3, Mesh};
-use crate::analysis::signs::{road_symbols, speed_face, FaceShape, Symbol, ARROW_SIZE};
+use crate::analysis::signs::{road_symbols, speed_face, FaceShape, Symbol};
 use crate::render::uniforms::Instance;
 use crate::log::model::Landmark;
 use glam::{Mat4, Vec2, Vec3};
@@ -80,9 +80,8 @@ pub struct SignParts {
 }
 
 impl SignParts {
-    /// The reported centres of two opposing lane markings can coincide.
-    /// Defer to visible paint and skip overlapping illustrative shapes
-    /// in Realism. Keep separated markings and raw observations intact.
+    /// Every reported sign and marking. In Realism a marking that shows as
+    /// recorded paint is left to the paint.
     pub fn collect(&mut self, items: &[(Landmark, f32)], signals_only: bool, mut painted: impl FnMut(&Symbol) -> bool) {
         let symbols = road_symbols(&items.iter().map(|i| i.0).collect::<Vec<_>>());
         // Two reports of one marking became one symbol between them.
@@ -91,19 +90,7 @@ impl SignParts {
             items.iter().filter(|(i, _)| i.kind == s.kind).min_by(|a, b| off(&a.0).total_cmp(&off(&b.0))).map_or(1., |i| i.1)
         };
         for a in &symbols {
-            if !signals_only && a.marking() {
-                let conflict = symbols.iter().any(|b| {
-                    if !b.marking() || (a.yaw - b.yaw).cos() > -0.94 {
-                        return false;
-                    }
-                    // Average the two axes so both candidates use the
-                    // same threshold even when their headings differ.
-                    let (s, c) = ((a.yaw + b.yaw + std::f64::consts::PI) * 0.5).sin_cos();
-                    let (x, y) = (a.x - b.x, a.y - b.y);
-                    (c * x + s * y).abs() < ARROW_SIZE[1] * 0.7 && (c * y - s * x).abs() < ARROW_SIZE[0] * 0.5
-                });
-                if conflict || painted(a) { continue; }
-            }
+            if !signals_only && a.marking() && painted(a) { continue; }
             self.add(a, shows(a));
         }
     }
@@ -355,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn opposing_lanes_do_not_create_double_heads() {
+    fn only_recorded_paint_stands_in_for_a_reported_marking() {
         let arrow = |x, y, yaw: f32| Landmark { dimensions: [0.; 3], x, y, yaw: yaw.to_radians(), height: 0., kind: 49, value: 0, id: 0 };
         let items = [
             arrow(-5.8, -0.3, -178.), arrow(-4.7, -0.6, -1.),
@@ -365,7 +352,7 @@ mod tests {
         for signals_only in [false, true] {
             let mut parts = SignParts::default();
             parts.collect(&items, signals_only, |_| false);
-            assert_eq!(parts.markings.len(), if signals_only { 4 } else { 2 });
+            assert_eq!(parts.markings.len(), 4);
             assert_eq!(parts.faces.len(), 1);
             let mut mask = SignParts::default();
             mask.collect(&items, signals_only, |_| true);

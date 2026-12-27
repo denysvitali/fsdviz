@@ -108,7 +108,6 @@ pub fn following_gap(t: &Track) -> Option<f64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Reported,
-    Joined(u16),
     Stationary,
     /// Between two reports (continuity.rs).
     Bridged,
@@ -131,10 +130,10 @@ impl Body {
 }
 
 /// Reconstructed silhouettes are display-only. A recycled ID still belongs
-/// to its live report, including the rear of a joined truck. Retain the
+/// to its live report. Retain the
 /// original paint independently of the unused slot chosen for this frame.
 pub(super) fn add_reconstruction(bodies: &mut Vec<Body>, mut body: Body) {
-    let free = |id| bodies.iter().all(|b| b.track.id != id && b.source != Source::Joined(id));
+    let free = |id| bodies.iter().all(|b| b.track.id != id);
     if !free(body.track.id) {
         let Some(id) = (0..=u16::MAX).rev().find(|&id| free(id)) else { return };
         body.track.id = id;
@@ -142,68 +141,9 @@ pub(super) fn add_reconstruction(bodies: &mut Vec<Body>, mut body: Body) {
     bodies.push(body);
 }
 
-/// APE can split a long truck across two aligned, physically overlapping
-/// boxes. Only the rendered silhouette is combined: both IDs stay
-/// pickable, and inspection and motion estimation use the raw tracks.
-/// `inspect` (a track is selected) leaves every track separate.
-pub fn traffic_bodies(tracks: &[Track], inspect: bool) -> Vec<Body> {
-    let plain = || tracks.iter().map(|&track| Body::new(track, Source::Reported, track.id)).collect();
-    if inspect {
-        return plain();
-    }
-    let trucks: Vec<usize> = (0..tracks.len())
-        .filter(|&i| {
-            let t = &tracks[i];
-            shape(t) == Shape::LargeTruck && t.indicator.is_none() && !t.alert.lead && t.alert.headway == 0 && !matches!(t.alert.state, 4 | 7)
-                && t.width >= 2.3 && t.height >= 2.5 && t.length >= 5.6
-        })
-        .collect();
-    if trucks.len() < 2 {
-        return plain();
-    }
-    // Per track: None untouched, Some(None) dropped (a rear), Some(Some(b)) joined.
-    let mut joined: Vec<Option<Option<Body>>> = vec![None; tracks.len()];
-    for &fi in &trucks {
-        let front = &tracks[fi];
-        if front.kind != 4 || joined[fi].is_some() {
-            continue;
-        }
-        let (fyaw, (s, c)) = (front.yaw as f64, (front.yaw as f64).sin_cos());
-        for &ri in &trucks {
-            let rear = &tracks[ri];
-            if ri == fi || joined[ri].is_some() || (fyaw - rear.yaw as f64).cos() < 0.99 {
-                continue;
-            }
-            let (fl, rl) = (front.length as f64, rear.length as f64);
-            let (dx, dy) = (front.x as f64 - rear.x as f64, front.y as f64 - rear.y as f64);
-            let along = dx * c - dy * s;
-            let cross = dx * s + dy * c;
-            let overlap = (fl + rl) / 2.0 - along;
-            if cross.abs() > 0.5 * front.width.min(rear.width) as f64 || along < (fl - rl).abs() / 2.0 || overlap < 0.9 {
-                continue;
-            }
-            let offset = (fl - rl) / 4.0;
-            let track = Track {
-                x: ((front.x as f64 + rear.x as f64) / 2.0 + c * offset) as f32,
-                y: ((front.y as f64 + rear.y as f64) / 2.0 - s * offset) as f32,
-                width: front.width.max(rear.width),
-                height: front.height.max(rear.height),
-                length: (fl + rl - overlap) as f32,
-                ..*front
-            };
-            joined[fi] = Some(Some(Body::new(track, Source::Joined(rear.id), track.id)));
-            joined[ri] = Some(None);
-            break;
-        }
-    }
-    tracks
-        .iter()
-        .zip(joined)
-        .filter_map(|(&track, j)| match j {
-            None => Some(Body::new(track, Source::Reported, track.id)),
-            Some(b) => b,
-        })
-        .collect()
+/// One body per reported track: none is merged or left out, however they overlap.
+pub fn traffic_bodies(tracks: &[Track]) -> Vec<Body> {
+    tracks.iter().map(|&track| Body::new(track, Source::Reported, track.id)).collect()
 }
 
 /// Share of `a`'s footprint inside `b`'s.
@@ -218,36 +158,6 @@ pub(super) fn covered(a: &Track, b: &Track) -> f32 {
         (x * bc - y * bs).abs() < b.length / 2. && (x * bs + y * bc).abs() < b.width / 2.
     });
     hits.count() as f32 / (N * N) as f32
-}
-
-/// Removes bodies that stand inside another: people reported in a vehicle or
-/// on the two-wheeler they ride, whose heads would poke through the roof, and
-/// the second box while the APE hands a vehicle over to a new ID. Whatever
-/// the car warns about or follows stays.
-pub fn drop_doubles(bodies: &mut Vec<Body>) {
-    let two_wheeler = |s| matches!(s, Shape::Bicycle | Shape::Motorcycle);
-    let solid = |s: Shape| s.vehicle().is_some() || two_wheeler(s);
-    let gone: Vec<bool> = bodies.iter().enumerate().map(|(i, body)| {
-        let a = &body.track;
-        let kind = shape(a);
-        if a.alert.lead || a.alert.headway != 0 || matches!(a.alert.state, 4 | 7) || !(solid(kind) || kind == Shape::Pedestrian) {
-            return false;
-        }
-        bodies.iter().enumerate().any(|(j, other)| {
-            let b = &other.track;
-            if i == j || !solid(shape(b)) || (a.x - b.x).hypot(a.y - b.y) > (a.length + b.length) / 2. {
-                return false;
-            }
-            if kind == Shape::Pedestrian { return covered(a, b) > 0.6; }
-            // One of the two has to stay, and the same one in every frame:
-            // the larger by far, else the lower ID.
-            let (size, others) = (a.length * a.width, b.length * b.width);
-            let smaller = if size.max(others) > 1.5 * size.min(others) { size < others } else { a.id > b.id };
-            smaller && covered(a, b) > 0.5
-        })
-    }).collect();
-    let mut gone = gone.into_iter();
-    bodies.retain(|_| !gone.next().unwrap_or(false));
 }
 
 /// Wheel rotation (radians about the axle) after rolling `meters`, for a
@@ -370,46 +280,10 @@ mod tests {
     }
 
     #[test]
-    fn joins_overlapping_truck_sections_only_for_display_and_preserves_separate_adjacent_tracks() {
-        // A track at a junction still reports passenger car.
-        let front = boxed(24, 4, [18.93, 8.11, -2.02], [2.77, 3.52, 9.27]);
-        let rear = boxed(11, 1, [21.57, 4.21, -2.01], [2.68, 3.25, 8.55]);
-        let raw = [rear, front];
-        assert_eq!(traffic_bodies(&raw, true).len(), 2);
-        let bodies = traffic_bodies(&raw, false);
-        assert_eq!(bodies.len(), 1);
-        assert_eq!((bodies[0].track.id, bodies[0].source, bodies[0].track.kind), (24, Source::Joined(11), 4));
-        assert!((bodies[0].track.length - 13.57).abs() < 0.05);
-        for change in [
-            Track { x: 25.0, ..rear },
-            Track { yaw: 1.0, ..rear },
-            Track { y: -4.0, ..rear },
-            Track { indicator: Some(Indicator::Right), ..rear },
-        ] {
-            assert_eq!(traffic_bodies(&[front, change], false).len(), 2);
-        }
-    }
-
-    #[test]
-    fn drops_people_in_vehicles_and_second_boxes_but_never_what_the_car_reacts_to() {
+    fn every_report_is_drawn_however_they_overlap() {
         let car = boxed(9, 1, [12., 3., 0.4], [1.9, 1.5, 4.8]);
-        let person = boxed(4, 7, [12.5, 2.8, 0.], [0.6, 1.7, 0.5]);
-        let left = |tracks: &[Track]| {
-            let mut bodies = traffic_bodies(tracks, false);
-            drop_doubles(&mut bodies);
-            bodies.iter().map(|b| b.track.id).collect::<Vec<_>>()
-        };
-        assert_eq!(left(&[person, car]), [9]);
-        assert_eq!(left(&[Track { y: 5., ..person }, car]), [4, 9], "beside the car");
-        let twin = Track { id: 14, x: 12.8, ..car };
-        assert_eq!(left(&[twin, car]), [9]);
-        assert_eq!(left(&[car, twin]), [9]);
-        assert_eq!(left(&[car, Track { x: 16.5, ..twin }]), [9, 14], "bumper to bumper");
-        let truck = boxed(20, 4, [13., 3., 0.4], [2.6, 3.4, 9.]);
-        assert_eq!(left(&[car, truck]), [20]);
-        let mut warned = person;
-        warned.alert.state = 4;
-        assert_eq!(left(&[warned, car]), [4, 9]);
+        let tracks = [car, Track { id: 3, ..car }, boxed(4, 7, [12.5, 2.8, 0.], [0.6, 1.7, 0.5])];
+        assert_eq!(traffic_bodies(&tracks).iter().map(|b| b.track.id).collect::<Vec<_>>(), [9, 3, 4]);
     }
 
     #[test]

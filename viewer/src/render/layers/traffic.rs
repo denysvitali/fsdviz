@@ -10,7 +10,7 @@ use self::pools::{build, load, vehicle, Loaded, Pools, Slot, VehicleModel};
 use super::{glow, indicators};
 use super::riders::Rider;
 use super::traffic_mesh::{self as tm, set_instances, track_matrix};
-use crate::analysis::traffic_body::{drop_doubles, following_gap, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
+use crate::analysis::traffic_body::{following_gap, lamp_lit, model_box, shape, traffic_bodies, wheel_spin, Shape, Source};
 use crate::analysis::parking_objects;
 use crate::analysis::velocity::{velocity, WheelTravel};
 use crate::log::model::{Indicator, Log, Track};
@@ -188,10 +188,10 @@ impl SceneLayer for Traffic {
                 pools.push(pools.shades.0, shadow);
             }
         }
-        // Keep one model per reported track in Signals only, even for split trucks.
+        // Nothing guessed or see-through while one looks at the reports.
         let inspect = signals_only || f.selection.is_some()
             || [Toggle::Boxes, Toggle::Labels, Toggle::Heading, Toggle::Speeds, Toggle::History].iter().any(|&l| f.layers.has(l));
-        let mut bodies = traffic_bodies(tracks, inspect);
+        let mut bodies = traffic_bodies(tracks);
         if !inspect {
             if show && f.layers.has(Toggle::ParkAssist) {
                 if let Some(pose) = f.pose.as_ref() {
@@ -203,9 +203,7 @@ impl SceneLayer for Traffic {
                 if f.seekable { f.parked.present(body); }
                 body.track = model_box(&body.track);
             }
-            // Live, better one road user too many than one too few.
             if !f.live_edge {
-                drop_doubles(&mut bodies);
                 if let (true, Some(c), Some(pose)) = (show, f.continuity, f.pose.as_ref()) {
                     c.complete(f.time, pose, &mut bodies);
                 }
@@ -236,16 +234,11 @@ impl SceneLayer for Traffic {
             }
             let kind = shape(t);
             // The live display never obscures a newly reported object.
-            let opacity = if !f.seekable || inspect { 1. } else { body.presence * clearance(t, eye) };
+            let opacity = if !f.seekable || inspect { 1. } else { body.presence * clearance(t, eye).max(SEE) };
             if opacity < 0.02 { continue; }
             let special = Rider::special(t).is_some();
             let rare = Asset::SERVICE.iter().position(|s| s.0 == t.kind);
             let service = rare.map(|i| VEHICLES + i).filter(|&k| pools.vehicles[k].is_some());
-            // A box truck that turns into a fire engine is worse than a
-            // short wait for the fire engine.
-            if service.is_none() && !f.live_edge && rare.is_some_and(|i| !self.missing.contains(&Asset::SERVICE[i].1.name())) {
-                continue;
-            }
             let vehicle = service.or(kind.vehicle().filter(|&k| !special && pools.vehicles[k].is_some()));
             let mut lit = [false; 2];
             if let Some(direction) = t.indicator {
@@ -446,6 +439,9 @@ fn on_ground(t: &Track, height: impl Fn(Vec2) -> f32) -> Mat4 {
     let contact = Vec3::Y * (lift + 0.02 * lift.abs().min(1.));
     Mat4::from_translation(foot + contact) * Mat4::from_quat(tilt) * Mat4::from_translation(-foot)
 }
+
+/// The faintest a road user in the camera's way gets: it still shows.
+const SEE: f32 = 0.35;
 
 /// How solid a replay draws a road user.
 fn clearance(t: &Track, eye: Vec3) -> f32 {

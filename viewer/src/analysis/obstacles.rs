@@ -87,12 +87,8 @@ impl Placed {
 
 /// Most obstacles drawn per packet (a drive peaked at 6 cones and 17 posts).
 pub const MAX_OBSTACLES: usize = 256;
-/// Farther reports are dropped (cones were seen out to ~110 m, one post
-/// at 470 m was an outlier).
-pub const MAX_RANGE: f64 = 150.0;
-
-/// The obstacles in one Objects packet. Reports must be finite, within
-/// [`MAX_RANGE`] and near road level (|height| ≤ 3 m).
+/// The obstacles in one Objects packet, however far or high. Only a place
+/// that is no number can't be drawn.
 pub fn road_obstacles(items: &[Landmark]) -> Vec<Placed> {
     items
         .iter()
@@ -100,7 +96,7 @@ pub fn road_obstacles(items: &[Landmark]) -> Vec<Placed> {
             let kind = Obstacle::from_class(it.kind)?;
             let (x, y, h, yaw) = (it.x as f64, it.y as f64, it.height as f64, it.yaw as f64);
             let fine = [x, y, h, yaw].iter().all(|v| v.is_finite());
-            (fine && h.abs() <= 3.0 && x.hypot(y) <= MAX_RANGE).then_some(Placed { kind, x, y, yaw, dimensions: it.dimensions, id: it.id })
+            fine.then_some(Placed { kind, x, y, yaw, dimensions: it.dimensions, id: it.id })
         })
         .take(MAX_OBSTACLES)
         .collect()
@@ -144,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_obstacle_classes_near_the_road() {
+    fn keeps_every_obstacle_it_can_place() {
         let items = [
             item(34, 43.75, 3.66, -0.31),
             item(45, 20.0, -6.0, 0.4),
@@ -156,7 +152,7 @@ mod tests {
             item(37, f32::NAN, 0.0, 0.0),
         ];
         let got = road_obstacles(&items);
-        assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [Obstacle::Cone, Obstacle::Pole, Obstacle::Drum]);
+        assert_eq!(got.iter().map(|p| p.kind).collect::<Vec<_>>(), [Obstacle::Cone, Obstacle::Pole, Obstacle::Drum, Obstacle::Pole, Obstacle::Cone]);
         let p = got[0].position();
         assert!((p[0] + 3.66).abs() < 1e-5 && p[1] == 0.0 && (p[2] + 43.75).abs() < 1e-5);
     }

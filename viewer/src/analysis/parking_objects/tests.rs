@@ -35,7 +35,7 @@ fn scene(nearby: &[Track], edges: &[([i16; 2], [i16; 2])]) -> Log {
 }
 
 fn draw(log: &Log, tracks: &[Track]) -> Vec<Body> {
-    let mut bodies = traffic_bodies(tracks, false);
+    let mut bodies = traffic_bodies(tracks);
     reconstruct(log, 0.31, &PoseSample::of(log.poses.last().unwrap()), &mut bodies);
     bodies
 }
@@ -208,7 +208,7 @@ fn appearance(log: &Log, time: f64, replay: bool) -> Vec<Body> {
     let now = interpolate(&log.poses, time).unwrap();
     let tracks = log.tracks.items(log.tracks.sample(time).unwrap());
     let parking = parked(log, time, &now, tracks, replay);
-    let mut bodies = traffic_bodies(tracks, false);
+    let mut bodies = traffic_bodies(tracks);
     parking.keep(&mut bodies);
     for body in &mut bodies { parking.present(body); }
     bodies

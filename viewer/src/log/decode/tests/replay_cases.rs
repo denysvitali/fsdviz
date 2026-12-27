@@ -195,7 +195,7 @@ fn classified_bus_replaces_unknown() {
     let mut continuity = Continuity::default();
     continuity.extend(&log);
     let pose = Sampling::Hindsight.frame(&log, 2., false).1.unwrap();
-    let mut bodies = traffic_bodies(&displayed(&log, 2., false), false);
+    let mut bodies = traffic_bodies(&displayed(&log, 2., false));
     continuity.complete(2., &pose, &mut bodies);
     assert_eq!(shape(&bodies[0].track), Shape::Bus);
 }
@@ -224,8 +224,7 @@ fn bridged_car_does_not_share_the_walkers_id() {
     let pose = Sampling::Hindsight.frame(&log, t, false).1.unwrap();
     let mut continuity = Continuity::default();
     continuity.extend(&log);
-    let mut bodies = traffic_bodies(&displayed(&log, t, false), false);
-    crate::analysis::traffic_body::drop_doubles(&mut bodies);
+    let mut bodies = traffic_bodies(&displayed(&log, t, false));
     continuity.complete(t, &pose, &mut bodies);
     assert_eq!(bodies.len(), 2);
     assert_ne!(bodies[0].track.id, bodies[1].track.id);

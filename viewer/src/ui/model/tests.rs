@@ -242,7 +242,7 @@ fn benchmark_streaming_timeline() {
         let speed = log.speed.sample(t).copied().map(f64::from);
         let yaw = log.motion.sample(t).map(|m| f64::from(m.yaw_rate));
         std::hint::black_box(wheels.update(&tracks, t, speed, yaw));
-        std::hint::black_box(crate::analysis::traffic_body::traffic_bodies(&tracks, false));
+        std::hint::black_box(crate::analysis::traffic_body::traffic_bodies(&tracks));
     }
     eprintln!("{} traffic packets in {:?}", log.tracks.len(), start.elapsed());
 }

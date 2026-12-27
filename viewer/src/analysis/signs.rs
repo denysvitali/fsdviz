@@ -153,13 +153,7 @@ pub fn road_symbols(items: &[Landmark]) -> Vec<Symbol> {
             continue;
         }
         let tall = (0.6..=10.0).contains(&it.height);
-        if it.speed() {
-            if tall && (it.kind != SPEED_SIGN || it.digits() > 0) {
-                symbols.push(it);
-            }
-            continue;
-        }
-        if is_plate(it.kind) {
+        if it.speed() || is_plate(it.kind) {
             if !tall {
                 it.height = DEFAULT_SIGN_HEIGHT;
             }
@@ -214,15 +208,16 @@ mod tests {
     }
 
     #[test]
-    fn keeps_plausible_speed_signs_on_a_pole() {
+    fn keeps_every_speed_sign_on_a_pole() {
         let s = road_symbols(&[
             item(68, 50, 20.0, -4.0, 2.2, 0.0),
             item(68, 0, 20.0, -4.0, 2.2, 0.0),
             item(68, 80, 20.0, -4.0, 0.3, 0.0),
             item(68, 250, 20.0, -4.0, 2.2, 0.0),
         ]);
-        assert_eq!(s.len(), 1);
-        assert_eq!(s[0].digits(), 50);
+        // One without a number, or with one too large, shows none.
+        assert_eq!(s.iter().map(|s| s.digits()).collect::<Vec<_>>(), [50, 0, 80, 0]);
+        assert_eq!(s[2].height, DEFAULT_SIGN_HEIGHT);
         let p = s[0].sign_parts().unwrap();
         assert!((p.face[0] - 4.0).abs() < 1e-6 && (p.face[1] - 2.2).abs() < 1e-6 && (p.face[2] + 20.0).abs() < 1e-6);
         assert!((p.back[2] + 20.03).abs() < 1e-9 && (p.pole[2] + 20.1).abs() < 1e-9);
