@@ -18,6 +18,7 @@ pub struct MountedLight {
     pub height: f64,
     /// 0 unknown (unlit), 1 red, 2 green, 3 amber.
     pub state: u8,
+    pub right_arrow: bool,
     /// Facing, radians in the car frame (Three rotation about Y).
     pub yaw: f64,
 }
@@ -124,6 +125,7 @@ impl SignalMap {
             y: l.y as f64,
             height: l.height as f64,
             state: l.state,
+            right_arrow: l.right_arrow,
             yaw: 0.0,
         }).collect()
     }
@@ -384,6 +386,7 @@ impl SignalMap {
                 height: p.height,
                 yaw: yaw + mount.sin.atan2(mount.cos),
                 state: reading.map_or(frame.states[j], |r| r.state),
+                right_arrow: reading.is_some_and(|r| r.right_arrow),
             });
         }
         lights
@@ -397,7 +400,7 @@ mod tests {
     use crate::analysis::pose::test_lists as packets;
 
     fn light(x: f32, y: f32, state: u8, height: f32) -> Signal {
-        Signal { x, y, height, state }
+        Signal { x, y, height, state, right_arrow: false }
     }
     fn l(x: f32) -> Signal {
         light(x, 2.0, 1, 3.0)
@@ -546,7 +549,7 @@ mod tests {
         let p = packets(&[(0.0, vec![l(4.0)])]);
         let path: Vec<LocalPose> = vec![];
         let mut m = SignalMap::new();
-        assert_eq!(at(&mut m, &p, &path, 0.1), [MountedLight { x: 4.0, y: 2.0, height: 3.0, state: 1, yaw: 0.0 }]);
+        assert_eq!(at(&mut m, &p, &path, 0.1), [MountedLight { x: 4.0, y: 2.0, height: 3.0, state: 1, yaw: 0.0, right_arrow: false }]);
         assert!(at(&mut m, &p, &path, 0.5).is_empty());
     }
 

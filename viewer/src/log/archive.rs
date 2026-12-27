@@ -7,7 +7,7 @@ use bincode::{config, Decode, Encode};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 /// Bump when the layout *or decoder semantics* change.
-pub const VERSION: u64 = 16;
+pub const VERSION: u64 = 17;
 pub const MAX_PAGE: usize = 64 << 20;
 
 fn encode(value: impl Encode, page: &mut Vec<u8>) -> Option<()> {
@@ -71,7 +71,7 @@ macro_rules! read_field {
 }
 
 // The detection points alone can exceed MAX_PAGE. Group their existing
-// chunks into pages of at most 6 MiB. Keep every boundary: a group can
+// chunks into pages of at most 8 MiB of data. Keep every boundary: a group can
 // leave a gap and the indices in PointGroup span those gaps.
 const POINT_CHUNKS: usize = 8;
 
@@ -207,7 +207,7 @@ fn point_pages_preserve_group_offsets_across_gaps() {
     // a whole chunk after the last even when the last has room left.
     for i in 0..=POINT_CHUNKS {
         let len = cap / 2 + i;
-        let p = BevPoint { x: -(i as i16), y: 200, direction: -99 };
+        let p = BevPoint { x: -(i as i16), y: 200, direction: -99, score: 237 };
         cloud.points.chunks.push(vec![p; len]);
         cloud.packets.stage(PointGroup { kind: 2, color: 1, start: (i * cap) as u32, len: len as u32 }).unwrap();
         cloud.packets.commit(i as f64, ());
@@ -236,7 +236,7 @@ fn point_pages_preserve_group_offsets_across_gaps() {
 fn point_chunks_reject_incomplete_and_trailing_data() {
     let mut page = vec![];
     let mut dest = [vec![]];
-    pack_points(&[vec![BevPoint { x: -1, y: 2, direction: 3 }]], &mut page).unwrap();
+    pack_points(&[vec![BevPoint { x: -1, y: 2, direction: 3, score: 0 }]], &mut page).unwrap();
     assert!(restore_points(&mut dest, &page[..page.len() - 1]).is_none());
     page.push(0);
     assert!(restore_points(&mut dest, &page).is_none());

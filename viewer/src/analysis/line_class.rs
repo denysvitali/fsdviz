@@ -171,7 +171,7 @@ mod tests {
 
     /// A line at `x` from `from` metres ahead to the far end, in short pieces.
     fn line(x: f64, ahead: std::ops::Range<i32>, dash: f64) -> Vec<Line> {
-        ahead.map(|i| Line { x, z: -f64::from(i), dx: 0., dz: -1., length: 1., width: 0.13, dash, gap: dash * 2., yellow: false }).collect()
+        ahead.map(|i| Line { x, z: -f64::from(i), dx: 0., dz: -1., length: 1., width: 0.13, dash, gap: dash * 2., yellow: false, weight: 1.0 }).collect()
     }
 
     /// Ten packets, one every 2 m, seen from 20 m along.

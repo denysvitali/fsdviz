@@ -52,7 +52,7 @@ Pick a numeric field and press **+ Plot**. Change types to compare several signa
 
 The 2026.44.3.2 QtCarGUI FsdDestinationBehaviorModel converts the primary, secondary, reason and UI state codes separately. The secondary conversion skips wire codes 8, 9 and 13. Keep these numeric. For example, primary 1 and secondary 4 mean **Park → Park in the driveway**. Reason 3 means a saved user preference. Compare 42.0 with the available lists (1, 2), supported lists (10, 11) and show-all flag (12). A selection does not confirm the maneuver happened.
 
-Slots 6–8 request general, behavior and pose history writes. Slot 9 is the parking pin, 13 the preferred parking pose. Both use degrees and an east-north-up heading in radians. The map uses agreement between the two positions as a heuristic.
+Slots 6–8 request general, behavior and pose history writes. Slot 9 is the parking pin, 13 the preferred parking pose. Both use degrees and an east-north-up heading in radians. The expanded route map shows an inferred target when both positions agree. A lone pin requires a recent GPS fix and a positive route distance long enough to reach the pin within 30 m. Conflicting positions do not supply a target.
 
 ## Vehicle
 
@@ -67,6 +67,8 @@ Slots 6–8 request general, behavior and pose history writes. Slot 9 is the par
 ## Scene
 
 - `2.0` tracks — class, highlight, pose, size, motion, ID. Lights in field 12.
+- The sixth float in `Track.4` predicts clockwise rotation relative to the car. Live vehicle headings advance to the latest received pose by up to 80 ms at measured rates of 0.05–1 rad/s in either direction. Signals only keeps the reported angle.
+- On traffic lights, `Furniture.10` code 2 agrees with right arrows in the static stream. Red, amber and green heads use it only when no nearby same-colour static light supplies the direction. Other codes remain unresolved.
 - Track class and size flicker, and a vehicle's yaw can flip by half a turn. A pedestrian's yaw has only four values.
 - `2.5` closest in-path index is local to the packet. Track state 1 identifies a control target independently of `2.4` headway tint.
 - `2.1` static objects · `3.0` traffic lights · `24.2` parking bays.
@@ -105,7 +107,11 @@ What newer software no longer lists still shows in the edge returns, `20.7` of t
 
 ## Road markings
 
-- Type 23 point groups carry white and yellow paint.
+- Where BEV paint has expired, a shared type 4 edge with style 5 on both sides can indicate a double divider. The registered road requires at least three paired observations and 70% of the weighted votes. Stripe spacing is illustrative.
+- Near an approach, three aligned reports of class 13 can locate a row of yield triangles. Class 11 can extend the row. Class 14 can corroborate both ends of a zebra already visible in the crossing mask.
+- **Signals only** uses the reported colour classes for detection points. Unknown colours stay cyan. The voxel overlay sizes each box from the reported grid and extent.
+- Type 23 point groups report colour classes 1 (white) and 2 (yellow). The same white divider can get either code, so [regional rules](scenery.md) also guide the displayed colour.
+- The fourth word of each point (`23.0[i].4[j]#3`) predicts how often the trace persists. About 35% of points scoring below 140 and 98% scoring at least 240 had a return within 40 cm with a similar tangent about 0.6 s later, after compensating for vehicle motion. This is an observed correlation. The viewer weights the local fit and each scan's position and style votes using the current score. It keeps weak markings and treats zero or values above 255 as unscored.
 - Swiss and Liechtenstein cycle lanes can appear as broken yellow lines.
 - Heuristic — curb distance at speeds below 70 km/h.
 - Speed and border estimates can misclassify shoulders.

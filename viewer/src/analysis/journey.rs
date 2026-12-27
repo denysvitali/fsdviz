@@ -170,7 +170,7 @@ mod tests {
             log.speed.push(t, if i < 25 { 0. } else { i as f32 });
             let yaw_rate = if i < 20 { 0.5 } else { -0.5 };
             log.motion.push(t, Motion { yaw_rate, longitudinal: -2., ..Default::default() });
-            log.signals.stage(Signal { x: 15., y: 0., height: 3., state: 1 }).unwrap();
+            log.signals.stage(Signal { x: 15., y: 0., height: 3., state: 1, right_arrow: false }).unwrap();
             log.signals.commit(t, ());
             index.extend(&log);
             index.extend(&log);
@@ -203,7 +203,7 @@ mod tests {
         let speed: Vec<_> = (0..35).map(|i| (i as f64 / 10.0, if i < 10 { 40.0 - i as f32 } else { 0.0 })).collect();
         let mut log = Log { speed: test_stream(&speed), ..Log::default() };
         for &(time, _) in &speed {
-            log.signals.stage(Signal { x: if time >= 0.5 { 15.0 } else { 100.0 }, y: 1.0, height: 5.0, state: 1 }).unwrap();
+            log.signals.stage(Signal { x: if time >= 0.5 { 15.0 } else { 100.0 }, y: 1.0, height: 5.0, state: 1, right_arrow: false }).unwrap();
             log.signals.commit(time, ());
         }
         let got: Vec<_> = chapters(&log).iter().map(|c| (c.kind, c.time)).collect();

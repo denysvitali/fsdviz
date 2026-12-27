@@ -438,3 +438,53 @@ fn persistent_rails_and_moving_cross_traffic_need_real_support() {
     assert!(s.samples.iter().any(|p| p.opposing[0].is_some_and(|[l, r]| l <= -10. && r < -5.)));
     assert!(s.branches.len() >= 8);
 }
+
+#[test]
+fn double_dividers_need_both_sides_and_repeated_observations() {
+    let classify = |count: usize, style: u8| {
+        let mut log = Log::default();
+        let mut frames = vec![];
+        for packet in 0..count {
+            for side in 0..2 {
+                let start = log.lanes.points.len() as u32;
+                for x in [-10., 10.] {
+                    log.lanes.points.push(LanePoint { x, y: 1.8, dx: 20., dy: 0. });
+                }
+                let (len, styles) = if side == 0 { ([0, 2, 0], [5, 0]) } else { ([0, 0, 2], [0, style]) };
+                log.lanes.packets.stage(Lane { ego: side == 0, start, len, styles }).unwrap();
+            }
+            log.lanes.packets.commit(packet as f64 * 0.1, ());
+            frames.push(Frame { packet, axes: Axes::new(PoseSample::default()) });
+        }
+        let mut station = Station::default();
+        lane_votes(&log, &frames, &frames[0].axes, &mut station, &mut Votes::default());
+        assert_eq!(station.lines.len(), 1);
+        station.lines[0].kind
+    };
+    assert_eq!(classify(2, 5), Kind::Solid);
+    assert_eq!(classify(4, 4), Kind::Solid);
+    assert_eq!(classify(4, 5), Kind::Double);
+}
+
+#[test]
+fn shared_divider_draws_two_separate_strokes_in_both_road_views() {
+    use crate::render::layers::lane_road;
+    let samples = (0..4).map(|i| Station {
+        pose: PoseSample { east: i as f64 * 2., meters: i as f64 * 2., ..Default::default() },
+        lines: vec![Line { x: 1.8, kind: Kind::Double, confidence: 1. }],
+        ..Default::default()
+    }).collect();
+    let section = Section { samples, origin: PoseSample::default(), branches: vec![], revision: 0, through: 0 };
+    let mut segments = vec![];
+    lane_road::markings(&section, |a, b, _| segments.push((a, b)));
+    assert_eq!(segments.len(), 6);
+    let chains = lane_road::lines(&section);
+    assert_eq!(chains.len(), 2);
+    for (i, chain) in chains.iter().enumerate() {
+        assert_eq!(chain.len(), 4);
+        for (j, w) in chain.windows(2).enumerate() {
+            assert_eq!((w[0].0, w[1].0), segments[2 * j + i]);
+        }
+    }
+    assert!((chains[1][0].0[0] - chains[0][0].0[0] - 0.3).abs() < 1e-6);
+}

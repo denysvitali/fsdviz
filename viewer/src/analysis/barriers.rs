@@ -269,7 +269,7 @@ mod tests {
         // A 10 m truck 3 m to the left, turned 30° toward the car's right.
         let yaw = 30f32.to_radians();
         let truck = Track {
-            x: 6.0, y: 3.0, yaw, width: 2.5, height: 3.0, length: 10.0, vx: 0.0, vy: 0.0,
+            x: 6.0, y: 3.0, yaw, width: 2.5, height: 3.0, length: 10.0, vx: 0.0, vy: 0.0, yaw_rate: 0.,
             id: 1, alert: Default::default(), kind: 3, indicator: None,
         };
         let along = |d: f32, side: f32| obs(6.0 + d * yaw.cos() + side * yaw.sin(), 3.0 - d * yaw.sin() + side * yaw.cos(), 0.8);

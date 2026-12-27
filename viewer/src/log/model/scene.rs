@@ -65,6 +65,8 @@ pub struct Track {
     /// Forward/left displacement rates; `vx` is NaN when absent (see `rates`).
     pub vx: f32,
     pub vy: f32,
+    /// Track.4.5, clockwise relative to the car in rad/s. Zero if unavailable.
+    pub yaw_rate: f32,
     pub id: u16,
     pub alert: ObjectAlert,
     /// Object class (`ape::OBJECTS`).
@@ -109,6 +111,8 @@ pub struct Signal {
     pub y: f32,
     pub height: f32,
     pub state: u8,
+    /// Furniture.10 code 2 on this head.
+    pub right_arrow: bool,
 }
 
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq)]
@@ -168,6 +172,8 @@ pub struct BevPoint {
     pub x: i16,
     pub y: i16,
     pub direction: i16,
+    /// Raw fourth word. Higher values predict a more persistent trace.
+    pub score: u16,
 }
 
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, PartialEq, Eq)]

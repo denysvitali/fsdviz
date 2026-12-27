@@ -71,6 +71,7 @@ pub struct Line {
 pub enum Kind {
     Centre,
     Solid,
+    Double,
     Broken,
     Unknown,
 }
@@ -416,7 +417,7 @@ fn resolve(s: &mut Station, votes: &mut Votes) {
         let boundary = |kind| s.lines.iter().any(|l| {
             l.kind == kind && l.confidence >= 0.38 && l.x * sign >= edge - 1.2
         });
-        let marked = boundary(Kind::Solid) || (s.multilane() && !boundary(Kind::Broken));
+        let marked = boundary(Kind::Solid) || boundary(Kind::Double) || (s.multilane() && !boundary(Kind::Broken));
         let parallel = &mut votes.parallel[side];
         if parallel.len() >= 4 {
             let at = parallel.len() - 1 - parallel.len() / 10;

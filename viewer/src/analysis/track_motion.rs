@@ -171,7 +171,22 @@ pub fn display_tracks<'a, P: Pose>(
         }
         _ => a,
     };
-    super::settle::settle(stream, route, i, shown)
+    let mut shown = super::settle::settle(stream, route, i, shown);
+    // Track.4 gives rotation relative to the car, already including the
+    // ego turn. Advance only to a received live pose, never to wall time.
+    let (Sampling::Live, Some(p)) = (sampling, pose) else { return shown };
+    let at = stream.time(i);
+    if p.gap || p.time <= at || p.time > time || crosses_pose_gap(route, route_index(route, at), route_index(route, p.time)) {
+        return shown;
+    }
+    let turning = |t: &Track| (0.05..=1.).contains(&t.yaw_rate.abs()) && super::traffic_body::shape(t).vehicle().is_some();
+    if shown.iter().any(turning) {
+        let dt = (p.time - at).min(0.08);
+        for t in shown.to_mut().iter_mut().filter(|t| turning(t)) {
+            t.yaw = wrap(f64::from(t.yaw) + f64::from(t.yaw_rate) * dt) as f32;
+        }
+    }
+    shown
 }
 
 /// The tracks to draw at `time`, in the car frame of `pose` (the ego pose
@@ -243,6 +258,23 @@ mod tests {
 
     fn car(id: u16, x: f32, y: f32, yaw: f32) -> Track {
         Track { length: 4.0, width: 2.0, height: 1.5, vx: 0.0, ..crate::analysis::velocity::test_track(id, 1, x, y, yaw) }
+    }
+
+    #[test]
+    fn live_heading_uses_relative_rate_once_and_stops_at_the_pose() {
+        let t = Track { yaw_rate: 0.5, ..car(1, 3., 2., 0.2) };
+        let stream = lists(&[(0., vec![t, Track { kind: 7, id: 2, ..t }])]);
+        let path = route();
+        let show = |at, gap, raw| {
+            let pose = test_pose(at, 0., 0., 0.1, gap);
+            display_tracks(&stream, &path, 0.2, Some(&pose), Sampling::Live, raw).into_owned()
+        };
+        let shown = show(0.06, false, false);
+        assert!((shown[0].yaw - 0.23).abs() < 1e-6);
+        assert_eq!(shown[1].yaw, t.yaw);
+        assert!((show(0.2, false, false)[0].yaw - 0.24).abs() < 1e-6);
+        assert_eq!(show(0.06, false, true)[0].yaw, t.yaw);
+        assert_eq!(show(0.06, true, false)[0].yaw, t.yaw);
     }
 
     #[test]

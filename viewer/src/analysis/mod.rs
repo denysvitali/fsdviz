@@ -32,6 +32,8 @@ pub mod lane_history;
 pub mod lane_strokes;
 pub mod line_class;
 pub mod crossings;
+#[cfg(any(test, target_arch = "wasm32", feature = "native"))]
+pub(crate) mod junction_paint;
 pub mod signal_map;
 pub mod signals;
 pub mod signs;

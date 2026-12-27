@@ -5,7 +5,7 @@ const SOLID: Style = Style { dash: 0.0, gap: 0.0, width: 0.13 };
 fn polyline(points: &[[f64; 2]], style: Style) -> Vec<Line> {
     points.windows(2).map(|w| {
         let [dx, dz] = unit(w[0], w[1]);
-        Line { x: w[0][0], z: w[0][1], dx, dz, length: dist(w[0], w[1]), width: style.width, dash: style.dash, gap: style.gap, yellow: false }
+        Line { x: w[0][0], z: w[0][1], dx, dz, length: dist(w[0], w[1]), width: style.width, dash: style.dash, gap: style.gap, yellow: false, weight: 1.0 }
     }).collect()
 }
 
@@ -48,6 +48,26 @@ fn a_noisy_line_becomes_smooth_and_stays_on_the_observations() {
             let (d, _) = field.at(q.p, q.dir, 1.0).expect("on the line");
             assert!(!near || d.abs() <= 0.12, "{radius} {d}");
         }
+    }
+}
+
+#[test]
+fn persistence_weights_location_and_style_without_changing_coverage() {
+    let dashed = Style { dash: 3.0, gap: 6.0, width: 0.13 };
+    let scan = |x, style, weight| {
+        let mut lines = polyline(&[[x, -5.0], [x, -6.0], [x, -7.0]], style);
+        for l in &mut lines { l.weight = weight; }
+        lines
+    };
+    let sources = sources(vec![scan(1.8, SOLID, 0.35), scan(1.88, dashed, 1.0)]);
+    let mut piece = [5., 6., 7.].map(|d| Sample {
+        p: [1.8, -d], seen: 0., by: 0, look: Look { style: SOLID, yellow: false },
+    });
+    pool(&mut piece, &sources);
+    for s in piece {
+        assert_eq!(s.seen, 1.0);
+        assert_eq!(s.look.style, dashed);
+        assert!((1.84..1.88).contains(&s.p[0]));
     }
 }
 

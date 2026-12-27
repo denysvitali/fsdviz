@@ -28,7 +28,8 @@ use self::walks::Walks;
 pub use self::zebras::Map;
 use self::zebras::{agree, rivals, Seen, Zebras, SAME};
 use super::lane_road;
-use crate::analysis::crossings::{framed, upright, Crossings, Stripe, Zebra};
+use crate::analysis::crossings::{edged, framed, upright, Crossings, Stripe, Zebra};
+use crate::analysis::junction_paint::GiveWay;
 use crate::analysis::lane_fit::{lines, moved, turned, Curve, Look, Node};
 use crate::analysis::lane_history::{Fitted, LaneHistory};
 use crate::analysis::lane_strokes::{paint, Setting};
@@ -137,6 +138,7 @@ struct Laying {
     /// Metres paved at least, for paint the car could reach.
     width: Widths,
     strokes: Vec<Stroke>,
+    teeth: Option<GiveWay>,
     stripes: Vec<Stripe>,
     /// Bars only one scan's mask shows.
     doubtful: Vec<Stripe>,
@@ -255,7 +257,7 @@ fn painted(section: &Section) -> Vec<Curve> {
     lane_road::lines(section).into_iter().filter_map(|line| {
         let points: Vec<_> = line.iter().map(|&(p, l, motorway)| {
             let dash = match (l.kind, motorway) {
-                (Kind::Solid, _) => 0.0,
+                (Kind::Solid | Kind::Double, _) => 0.0,
                 (_, true) => 6.0,
                 _ => 3.0,
             };
@@ -525,7 +527,10 @@ impl Laid {
             let masked = self.crossings.stripes(&self.scratch, &painted);
             crossings = masked.chunk_by(|a, b| a.c == b.c && a.s == b.s).filter_map(|bars| {
                 let bars: Vec<_> = bars.iter().filter(|b| !own.iter().flatten().any(|k| k.covers(b))).copied().collect();
-                (!bars.is_empty()).then(|| Crossing { bars: upright(bars, &path), framed: false })
+                if bars.is_empty() { return None; }
+                let bars = upright(bars, &path);
+                let framed = edged(log, scan.and_then(|s| s.points), &bars);
+                Some(Crossing { bars, framed })
             }).collect();
             crossings.extend(own.into_iter().map(|bars| Crossing { bars, framed: true }));
         }
@@ -696,7 +701,13 @@ impl Laid {
             strokes.extend(band.hatch(&whole, area, self.rules, |at| owner(at) == band.index, dashed));
         }
         strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b)));
-        Laying { joined, pending_area, early, width, strokes, stripes, doubtful, court, lined, zebras, streets: band.streets.clone() }
+        let teeth = band.from.scan.and_then(|scan| {
+            let first = self.key(scan).first as usize;
+            GiveWay::observed(&log.points, &self.timeline.scans[..=first])
+        });
+        if let Some(row) = teeth { strokes.retain(|s| !row.overlaps(s)); }
+        let teeth = teeth.filter(|row| owner(band.track.station(to_plane(&band.origin, row.centre.to_array()))) == band.index);
+        Laying { joined, pending_area, early, width, strokes, teeth, stripes, doubtful, court, lined, zebras, streets: band.streets.clone() }
     }
 
     /// The band under the car, whose frame [`Self::paint`] uses.
@@ -723,11 +734,12 @@ impl Laid {
 
     /// Lines, crossing stripes and those in doubt of a band in the frame of
     /// `origin`.
-    pub fn ink(&self, band: u32, origin: &PoseSample) -> (Vec<Stroke>, [Vec<Stripe>; 2]) {
+    pub(super) fn ink(&self, band: u32, origin: &PoseSample) -> (Vec<Stroke>, [Vec<Stripe>; 2], Option<GiveWay>) {
         let Some((band, laid)) = self.bands.iter().find(|b| b.id == band).and_then(|b| Some((b, b.laid.as_ref()?))) else { return Default::default() };
         let r = relative(Some(&band.origin), Some(origin));
         let strokes = laid.strokes.iter().map(|s| Stroke { a: moved(&r, s.a), b: moved(&r, s.b), normals: s.normals.map(|n| turned(&r, n)), ..*s });
-        (strokes.collect(), [&laid.stripes, &laid.doubtful].map(|own| own.iter().map(|s| s.placed(r)).collect()))
+        let bars = [&laid.stripes, &laid.doubtful].map(|own| own.iter().map(|s| s.placed(r)).collect());
+        (strokes.collect(), bars, laid.teeth.map(|row| row.placed(&r)))
     }
 
     /// All of it at once, in the frame of the band under the car.
@@ -737,7 +749,7 @@ impl Laid {
         let (mut strokes, mut stripes) = (vec![], [vec![], vec![]]);
         let mut bands: Vec<_> = self.painted(pose)?.into_iter().filter(|b| *b != 0).collect();
         bands.sort_by_key(|id| self.bands.iter().position(|b| b.id == *id));
-        for (own, bars) in bands.into_iter().map(|b| self.ink(b, &origin)) {
+        for (own, bars, _) in bands.into_iter().map(|b| self.ink(b, &origin)) {
             strokes.extend(own);
             for (all, own) in stripes.iter_mut().zip(bars) { all.extend(own); }
         }

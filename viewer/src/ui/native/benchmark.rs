@@ -47,7 +47,7 @@ fn drive() -> Drive {
                 x: a + 18. * ((id - 1) / 3) as f32 + 3. * phase.sin(),
                 y: [0., 3.6, -3.6][lane as usize],
                 yaw: 0., width: 1.9, height: 1.55, length: 4.8,
-                vx: 1.26 * phase.cos(), vy: 0.,
+                vx: 1.26 * phase.cos(), vy: 0., yaw_rate: 0.,
                 id, kind: if lane == 1 { 8 } else { 1 },
                 alert: Default::default(),
                 indicator: (id == 2 && (12.0..15.0).contains(&t)).then_some(Indicator::Right),

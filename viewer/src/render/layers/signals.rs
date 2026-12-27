@@ -352,9 +352,9 @@ mod tests {
     #[test]
     fn lights_one_lens_per_head_and_supports_low_and_overhead_heads() {
         let lights = [
-            MountedLight { x: 20.0, y: 5.0, height: 3.0, yaw: 0.0, state: 1 },
-            MountedLight { x: 20.0, y: 2.0, height: 6.0, yaw: 0.0, state: 3 },
-            MountedLight { x: 30.0, y: -5.0, height: 3.0, yaw: 0.0, state: 0 },
+            MountedLight { x: 20.0, y: 5.0, height: 3.0, yaw: 0.0, state: 1, right_arrow: false },
+            MountedLight { x: 20.0, y: 2.0, height: 6.0, yaw: 0.0, state: 3, right_arrow: false },
+            MountedLight { x: 30.0, y: -5.0, height: 3.0, yaw: 0.0, state: 0, right_arrow: false },
         ];
         let mut parts = HeadParts::default();
         for h in heads(&lights, &[]) {
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_built_head_hangs_on_its_post_and_clears_its_neighbour() {
-        let light = MountedLight { x: 20., y: 5., height: 2.6, yaw: 0., state: 1 };
+        let light = MountedLight { x: 20., y: 5., height: 2.6, yaw: 0., state: 1, right_arrow: false };
         let mut parts = HeadParts { look: Look::Built, ..Default::default() };
         parts.add(&heads(&[light], &[])[0], 1.);
         let ends = |i: &Instance| [-0.5, 0.5].map(|y| Mat4::from_cols_array_2d(&i.model).transform_point3(Vec3::Y * y));

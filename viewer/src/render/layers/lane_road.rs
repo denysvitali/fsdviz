@@ -206,7 +206,7 @@ fn shoulders(origin: &PoseSample, samples: &[Station]) -> [[Shoulder; 2]; HEIGHT
         let facing = (s.pose.heading - origin.heading).cos().max(0.) as f32;
         let multi = s.multilane();
         for (side, &x) in s.extent.iter().enumerate() {
-            let solid = s.lines.iter().any(|l| l.kind == Kind::Solid && l.confidence >= 0.38 && (l.x - x).abs() < 1.45);
+            let solid = s.lines.iter().any(|l| matches!(l.kind, Kind::Solid | Kind::Double) && l.confidence >= 0.38 && (l.x - x).abs() < 1.45);
             let rail = s.rail[side].is_some_and(|[r, _]| (r - x).abs() < 1.45);
             let evidence = if multi && solid { 1. } else if solid || (rail && multi) { 0.6 } else if multi { 0.24 } else { continue };
             let [u, v] = local(s, origin, x);
@@ -478,7 +478,7 @@ pub fn markings(section: &Section, mut emit: impl FnMut([f64; 2], [f64; 2], f64)
     for (i, w) in section.samples.windows(2).enumerate() {
         let (s, t) = (&w[0], &w[1]);
         for &l in &s.lines {
-            if !matches!(l.kind, Kind::Broken | Kind::Solid) {
+            if !matches!(l.kind, Kind::Broken | Kind::Solid | Kind::Double) {
                 continue;
             }
             let Some(q) = nearest(t, l) else { continue };
@@ -490,7 +490,13 @@ pub fn markings(section: &Section, mut emit: impl FnMut([f64; 2], [f64; 2], f64)
                 continue;
             }
             let (a, b) = (smooth(section, i, l), smooth(section, i + 1, q));
-            if l.kind == Kind::Solid {
+            if l.kind == Kind::Double && q.kind == Kind::Double {
+                for side in [-1., 1.] {
+                    emit(offset(a, a, b, side), offset(b, a, b, side), confidence);
+                }
+                continue;
+            }
+            if matches!(l.kind, Kind::Solid | Kind::Double) {
                 emit(a, b, confidence);
                 continue;
             }
@@ -508,6 +514,14 @@ pub fn markings(section: &Section, mut emit: impl FnMut([f64; 2], [f64; 2], f64)
     }
 }
 
+// The reported spline is the centre of both strokes. Their spacing
+// is illustrative. Offset perpendicular to travel even around a bend.
+fn offset(p: [f64; 2], a: [f64; 2], b: [f64; 2], side: f64) -> [f64; 2] {
+    let (x, z) = (b[0] - a[0], b[1] - a[1]);
+    let d = 0.15 * side / x.hypot(z).max(0.001);
+    [p[0] - d * z, p[1] + d * x]
+}
+
 /// Stations (2 m) without a painted style that a line still runs through.
 const UNSTYLED: usize = 8;
 
@@ -522,6 +536,25 @@ pub fn lines(section: &Section) -> Vec<Vec<([f64; 2], Line, bool)>> {
         nearest(t, l).filter(|&q| edge(&q) && nearest(&section.samples[i], q).is_some_and(|v| v.x == l.x))
     };
     let mut out = vec![];
+    let mut finish = |mut line: Vec<([f64; 2], Line, bool)>| {
+        // Offset the main chain and trace the other stripe only along
+        // consecutive double stations. Keep both ends on the same normal.
+        let mut second = Vec::new();
+        let mut prev = line[0].0;
+        for i in 0..line.len() {
+            let (p, l, m) = line[i];
+            if l.kind == Kind::Double {
+                let next = line.get(i + 1).map_or(p, |q| q.0);
+                second.push((offset(p, prev, next, -1.), l, m));
+                line[i].0 = offset(p, prev, next, 1.);
+            } else if !second.is_empty() {
+                out.push(std::mem::take(&mut second));
+            }
+            prev = p;
+        }
+        if !second.is_empty() { out.push(second); }
+        out.push(line);
+    };
     for (i, s) in section.samples.iter().enumerate() {
         for &l in s.lines.iter().filter(|l| edge(l)) {
             let mut before = i.checked_sub(1).into_iter().flat_map(|j| section.samples[j].lines.iter().map(move |&q| (j, q)));
@@ -539,7 +572,7 @@ pub fn lines(section: &Section) -> Vec<Vec<([f64; 2], Line, bool)>> {
                     let gap = std::mem::take(&mut unstyled);
                     match line.last().map(|p| p.1.kind) {
                         Some(kind) if gap.len() <= UNSTYLED => line.extend(gap.into_iter().map(|(p, l, m)| (p, Line { kind, ..l }, m))),
-                        Some(_) => out.push(std::mem::take(&mut line)),
+                        Some(_) => finish(std::mem::take(&mut line)),
                         None => {}
                     }
                     line.push(point);
@@ -548,7 +581,7 @@ pub fn lines(section: &Section) -> Vec<Vec<([f64; 2], Line, bool)>> {
                 at += 1;
             }
             if !line.is_empty() {
-                out.push(line);
+                finish(line);
             }
         }
     }

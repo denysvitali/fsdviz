@@ -1123,7 +1123,7 @@ mod tests {
         Road::encode(&mut a, &tl, &log, 0, &tl.keys[0]);
         log.tracks.stage(Track {
             x: 13., y: -9., yaw: 0., length: 4.8, width: 1.9, height: 1.5,
-            kind: 1, id: 5, vx: 0., vy: 0., alert: Default::default(), indicator: None,
+            kind: 1, id: 5, vx: 0., vy: 0., yaw_rate: 0., alert: Default::default(), indicator: None,
         }).unwrap();
         log.tracks.commit(0., ());
         Road::encode(&mut a, &tl, &log, 1, &tl.keys[0]);

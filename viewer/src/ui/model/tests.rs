@@ -20,7 +20,7 @@ fn drive() -> Drive {
         height: 1.5,
         length: 4.6,
         vx: -2.0,
-        vy: 0.0,
+        vy: 0.0, yaw_rate: 0.,
         id: 7,
         kind: 1,
         alert: Default::default(), indicator: None,

@@ -127,7 +127,7 @@ impl WheelTravel {
 
 #[cfg(test)]
 pub(crate) fn test_track(id: u16, kind: u8, x: f32, y: f32, yaw: f32) -> Track {
-    Track { x, y, yaw, width: 2.0, height: 1.6, length: 4.8, vx: f32::NAN, vy: 0.0, id, kind, alert: Default::default(), indicator: None }
+    Track { x, y, yaw, width: 2.0, height: 1.6, length: 4.8, vx: f32::NAN, vy: 0.0, yaw_rate: 0., id, kind, alert: Default::default(), indicator: None }
 }
 
 #[cfg(test)]

@@ -139,9 +139,19 @@ pub(super) fn destination<S: Sink>(log: &mut Log, time: f64, t: &Table, s: &mut 
             s.value(label, || Value::U8(codes.to_vec()));
         }
     }
-    if let (Some([lat, lon, _]), Some([x, y, _])) = (pin, preferred) {
-        if lat == x && lon == y {
-            log.targets.push(time, LatLon { lat: lat * std::f64::consts::PI / 180.0, lon: lon * std::f64::consts::PI / 180.0 });
+    if let Some([lat, lon, _]) = pin {
+        let target = LatLon { lat: lat.to_radians(), lon: lon.to_radians() };
+        // A pin can persist after navigation ends. Only use a lone pin
+        // while a recent route estimate could actually reach it.
+        let plausible = match preferred {
+            Some([x, y, _]) => lat == x && lon == y,
+            None => log.route.last().zip(log.remaining.sample(time)).is_some_and(|(fix, &remaining)| {
+                let (e, n) = crate::analysis::route::local_position((fix.lat, fix.lon), (target.lat, target.lon));
+                time - fix.time < 0.5 && remaining > 0. && e.hypot(n) <= f64::from(remaining) + 30.
+            }),
+        };
+        if plausible {
+            log.targets.push(time, target);
         }
     }
     Some(())

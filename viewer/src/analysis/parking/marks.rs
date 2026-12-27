@@ -523,7 +523,7 @@ impl Marks {
                 for k in 0..n {
                     let [p, q] = [k, k + 1].map(|k| to_raster.point(l.at(a + (b - a) * k as f32 / n as f32)).as_dvec2());
                     let d = (q - p).normalize_or_zero();
-                    let style = Segment { x: p.x, z: p.y, dx: d.x, dz: d.y, length: p.distance(q), width: 0.13, dash: 0., gap: 0., yellow: false };
+                    let style = Segment { x: p.x, z: p.y, dx: d.x, dz: d.y, length: p.distance(q), width: 0.13, dash: 0., gap: 0., yellow: false, weight: 1.0 };
                     pieces.push(style);
                     owner.push(i);
                 }

@@ -775,7 +775,7 @@ mod tests {
 
     #[test]
     fn places_tracks_like_the_scene() {
-        let t = Track { x: 20.0, y: 3.5, yaw: 0.0, width: 1.9, height: 1.5, length: 4.8, vx: f32::NAN, vy: 0.0, id: 1, kind: 1, alert: Default::default(), indicator: None };
+        let t = Track { x: 20.0, y: 3.5, yaw: 0.0, width: 1.9, height: 1.5, length: 4.8, vx: f32::NAN, vy: 0.0, yaw_rate: 0., id: 1, kind: 1, alert: Default::default(), indicator: None };
         let m = track_matrix(&t, Vec3::new(1.0, 1.0, 2.0));
         let c = m.transform_point3(Vec3::ZERO);
         assert!((c - Vec3::new(-3.5, 0.012, -20.0)).length() < 1e-5);

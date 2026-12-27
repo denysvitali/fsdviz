@@ -95,7 +95,7 @@ mod tests {
             height: 1.5,
             length: 4.5,
             vx: -10.0,
-            vy: 0.0,
+            vy: 0.0, yaw_rate: 0.,
             id: 0,
             kind,
             alert: Default::default(), indicator: None,

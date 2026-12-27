@@ -18,6 +18,7 @@ struct Point {
     dz: f64,
     px: f64,
     pz: f64,
+    weight: f32,
     id: u32,
     next: Option<u32>,
     previous: Option<u32>,
@@ -25,6 +26,19 @@ struct Point {
 
 const RADIUS: f64 = 2.8;
 const NONE: u32 = u32::MAX;
+
+/// Approximate share of points seen again after 0.6 s, by raw score.
+/// Keep weak observations in the fit, especially transverse markings.
+/// Zero and values outside the observed byte range have no penalty.
+fn persistence(score: u16) -> f32 {
+    match score {
+        1..=139 => 0.35,
+        140..=179 => 0.46,
+        180..=219 => 0.63,
+        220..=239 => 0.88,
+        _ => 1.0,
+    }
+}
 
 /// JavaScript `Math.sign` (0 for ±0, unlike `f64::signum`).
 pub(crate) fn js_sign(x: f64) -> f64 {
@@ -66,7 +80,7 @@ fn key(x: f64, z: f64) -> i64 {
 /// Fits segments `[x, z, x2, z2]` (Three coordinates: x right, z back) along
 /// chains of samples that select one another as neighbours. `points` are
 /// one group's samples (forward/left cm, tangent mrad).
-pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4])) {
+pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4], f32)) {
     let mut cells: Cells<Vec<u32>> = Cells::default();
     let mut samples: Vec<Point> = Vec::with_capacity(points.len());
     for (i, p) in points.iter().enumerate() {
@@ -81,7 +95,8 @@ pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4])) {
             continue;
         }
         bucket.push(samples.len() as u32);
-        samples.push(Point { x, z, dx: a.sin(), dz: a.cos(), px: x, pz: z, id: i as u32, next: None, previous: None });
+        let weight = persistence(p.score);
+        samples.push(Point { x, z, dx: a.sin(), dz: a.cos(), px: x, pz: z, weight, id: i as u32, next: None, previous: None });
     }
     for pi in 0..samples.len() {
         let p = samples[pi];
@@ -154,7 +169,7 @@ pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4])) {
     let links = |q: &Point, other: u32| q.next == Some(other) || q.previous == Some(other);
     for pi in 0..samples.len() {
         let p = samples[pi];
-        let (mut offset, mut weight) = (0.0, 1.0);
+        let (mut offset, mut weight) = (0.0, f64::from(p.weight));
         for first in [p.previous, p.next] {
             let (mut q, mut last) = (first.unwrap_or(NONE), pi as u32);
             let mut i = 0;
@@ -176,7 +191,7 @@ pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4])) {
                     break;
                 }
                 let fade = 1.0 - (along * along) / (RADIUS * RADIUS);
-                let w = fade * fade * (1.0 - residual * residual);
+                let w = fade * fade * (1.0 - residual * residual) * f64::from(s.weight);
                 weight += w;
                 offset += w * residual;
                 let next = if s.next == Some(last) { s.previous } else { s.next };
@@ -198,11 +213,8 @@ pub fn markings(points: &[BevPoint], mut segment: impl FnMut([f64; 4])) {
             if p.id >= q.id || !links(q, pi as u32) {
                 continue;
             }
-            if Some(qi) == p.next {
-                segment([p.px, p.pz, q.px, q.pz]);
-            } else {
-                segment([q.px, q.pz, p.px, p.pz]);
-            }
+            let (a, b) = if Some(qi) == p.next { (p, q) } else { (q, p) };
+            segment([a.px, a.pz, b.px, b.pz], (a.weight + b.weight) * 0.5);
         }
     }
 }
@@ -242,7 +254,7 @@ pub struct Style {
 }
 
 /// The inferred style of a point group class; `None` for groups that don't
-/// seed lane lines (13, 14: crosswalk boundaries). Group 10 uses the common
+/// seed lane lines (13: yield rows, 14: crossing boundaries). Group 10 uses the common
 /// 1:2 rhythm (3 m and 6 m measured on Swiss centre lines; German towns use
 /// the same); group 11 occurs on short merge/exit dividers.
 pub fn line_style(kind: u8) -> Option<Style> {
@@ -271,6 +283,8 @@ pub struct Line {
     pub gap: f64,
     /// APE's colour class (field 2 == 2).
     pub yellow: bool,
+    /// Mean persistence of the two samples, used when pooling scans.
+    pub weight: f32,
 }
 
 impl Line {
@@ -284,13 +298,13 @@ pub fn trace_lines<'a>(groups: impl IntoIterator<Item = (u8, u8, &'a [BevPoint])
     let mut lines = vec![];
     for (kind, color, points) in groups {
         let Some(style) = line_style(kind) else { continue };
-        markings(points, |[x, z, x2, z2]| {
+        markings(points, |[x, z, x2, z2], weight| {
             let length = (x2 - x).hypot(z2 - z);
             if length < 0.01 {
                 return;
             }
             let (dx, dz) = ((x2 - x) / length, (z2 - z) / length);
-            lines.push(Line { x, z, dx, dz, length, width: style.width, dash: style.dash, gap: style.gap, yellow: color == 2 });
+            lines.push(Line { x, z, dx, dz, length, width: style.width, dash: style.dash, gap: style.gap, yellow: color == 2, weight });
         });
     }
     lines

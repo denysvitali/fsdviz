@@ -99,8 +99,11 @@ impl<P: Pose> Sample<'_, P> {
         if layers.has(Volume) {
             let stream = &log.volumes;
             if let Some((i, frame)) = self.packet(stream) {
-                cells(stream.head(i), stream.items(i), |point| {
-                    dot(out, frame, point, 0.22, if point.y > 1. { 0xffad35 } else { 0x49b6ff });
+                cells(stream.head(i), stream.items(i), |point, size| {
+                    if point.length_squared() < 300. * 300. && out.len() < 60_000 {
+                        let m = frame * Mat4::from_translation(point) * Mat4::from_scale(size);
+                        out.push(Instance::new(m).with_tint(if point.y > 1. { 0xffad35 } else { 0x49b6ff }));
+                    }
                 });
             }
         }
@@ -115,10 +118,11 @@ fn dot(out: &mut Vec<Instance>, frame: Mat4, point: Vec3, size: f32, color: u32)
 }
 
 // Columns go right, rows back, layers up.
-fn cells(head: &VolumeHead, runs: &[u16], mut emit: impl FnMut(Vec3)) {
+fn cells(head: &VolumeHead, runs: &[u16], mut emit: impl FnMut(Vec3, Vec3)) {
     let [rows, cols, depth] = head.grid.map(usize::from);
     if rows == 0 || cols == 0 || depth == 0 { return; }
     let step = Vec3::from_array(head.extent_cm.map(f32::from)) / Vec3::new(cols as f32, rows as f32, depth as f32);
+    let size = Vec3::new(step.x, step.z, step.y) * 0.01;
     let origin = Vec3::from_array(head.origin_cm.map(f32::from));
     let mut at = 0usize;
     let mut remaining = 20_000;
@@ -128,7 +132,7 @@ fn cells(head: &VolumeHead, runs: &[u16], mut emit: impl FnMut(Vec3)) {
             if remaining == 0 { return; }
             let cell = Vec3::new((at % cols) as f32, (at / cols % rows) as f32, (at / cols / rows) as f32);
             let p = ((cell + Vec3::splat(0.5)) * step - origin) * 0.01;
-            emit(Vec3::new(p.x, p.z, p.y));
+            emit(Vec3::new(p.x, p.z, p.y), size);
             remaining -= 1;
             at += 1;
         }
@@ -207,7 +211,10 @@ mod tests {
     fn packed_volume_uses_cell_centres_and_skips() {
         let head = VolumeHead { grid: [2, 2, 2], extent_cm: [200; 3], origin_cm: [100; 3], occupied: 2 };
         let mut points = vec![];
-        cells(&head, &[1, 1, 4, 1], |p| points.push(p));
+        cells(&head, &[1, 1, 4, 1], |p, size| {
+            assert_eq!(size, Vec3::ONE);
+            points.push(p);
+        });
         assert_eq!(points, [Vec3::new(0.5, -0.5, -0.5), Vec3::new(-0.5, 0.5, 0.5)]);
     }
 }

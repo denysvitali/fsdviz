@@ -17,6 +17,7 @@
 use super::env_gpu::{Binding, Kit, Pipe, Shader};
 use super::laid::{self, Laid};
 use super::live_lanes::Fit;
+use crate::analysis::junction_paint::GiveWay;
 use crate::analysis::lane_fit;
 use crate::analysis::lane_strokes::{paint, Setting};
 use crate::analysis::crossings::{Crossings, Stripe};
@@ -190,6 +191,13 @@ fn quad(out: &mut Vec<PaintVertex>, s: &Stroke, join: [Option<f64>; 2]) {
             ink: [ink[0], ink[1], ink[2], (f64::from(ink[3]) * s.alpha[end]).round() as u8],
             seam,
         });
+    }
+}
+
+fn teeth(out: &mut Vec<PaintVertex>, row: &GiveWay) {
+    let (color, ink) = colors(Paint::White);
+    for [x, z] in row.triangles().flatten() {
+        out.push(PaintVertex { position: [x as f32, 0.013, z as f32], shift: [0.; 3], color, edge: [0.; 3], ink, seam: [0.; 3] });
     }
 }
 
@@ -559,6 +567,11 @@ impl PaintSlot {
                 strokes(&lines, cycle.as_deref(), rules, motorway, meters, matcher.as_ref(), kit.live)
             };
             if own { strokes.retain(|s| !bars.iter().any(|b| b.absorbs(s.a, s.b))); }
+            if let Some(row) = fitted.and_then(|p| p.fit.key).or(key.copied())
+                .and_then(|k| GiveWay::observed(&log.points, &tl.scans[..=k.first as usize])) {
+                strokes.retain(|s| !row.overlaps(s));
+                teeth(&mut out, &row);
+            }
             let joins = joint.as_ref().map_or_else(|| vec![[None; 2]; strokes.len()], |j| seams(&strokes, j));
             for (s, join) in strokes.iter().zip(joins) {
                 self.remember(s);
@@ -590,7 +603,8 @@ impl PaintSlot {
         let [lanes, crossings] = shown;
         let draw = |band: u32| {
             let mut out = vec![];
-            let (strokes, [stripes, doubtful]) = laid.ink(band, &state.origin);
+            let (strokes, [stripes, doubtful], row) = laid.ink(band, &state.origin);
+            if let Some(row) = row.filter(|_| lanes) { teeth(&mut out, &row); }
             for stripe in stripes.iter().filter(|_| lanes).chain(doubtful.iter().filter(|_| crossings)) { bar(&mut out, stripe, rules); }
             for stroke in strokes.iter().filter(|_| lanes) { quad(&mut out, stroke, [None; 2]); }
             out.truncate(LaidPaint::MOST);
@@ -633,8 +647,14 @@ impl PaintSlot {
         self.lane_packet = None;
         self.point_packet = Some(packet);
         let mut out = vec![];
-        let color = linear(0x69e1ed).to_array();
         for group in log.points.packets.items(packet) {
+            // Diagnostics expose the reported class even where regional
+            // rules override rendered lane paint. Cyan means unclassified.
+            let (color, ink) = match group.color {
+                1 => colors(Paint::White),
+                2 => colors(Paint::Yellow),
+                _ => (linear(0x69e1ed).to_array(), [0, 127, 159, 255]),
+            };
             for p in log.points.points(group) {
                 if out.len() + 6 > PAINT_CAP {
                     break;
@@ -643,7 +663,7 @@ impl PaintSlot {
                 for k in QUAD {
                     let dx = if k % 2 == 0 { -0.055 } else { 0.055 };
                     let dz = if k < 2 { -0.055 } else { 0.055 };
-                    out.push(PaintVertex { position: [x + dx, 0.018, z + dz], shift: [0.; 3], color, edge: [0.; 3], ink: [0, 127, 159, 255], seam: [0.; 3] });
+                    out.push(PaintVertex { position: [x + dx, 0.018, z + dz], shift: [0.; 3], color, edge: [0.; 3], ink, seam: [0.; 3] });
                 }
             }
         }

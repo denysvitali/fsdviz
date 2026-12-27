@@ -41,7 +41,7 @@ fn set_last_raster(log: &mut Log, bytes: &[u8]) {
 fn points(log: &mut Log, time: f64, kind: Option<u8>) {
     let start = log.points.points.len() as u32;
     if let Some(kind) = kind {
-        log.points.points.push(BevPoint { x: 0, y: 0, direction: 0 });
+        log.points.points.push(BevPoint { x: 0, y: 0, direction: 0, score: 0 });
         log.points.packets.stage(PointGroup { kind, color: 0, start, len: 1 }).unwrap();
     }
     log.points.packets.commit(time, ());

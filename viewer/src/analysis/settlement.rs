@@ -324,7 +324,7 @@ mod tests {
         log.landmarks.stage(Landmark { dimensions: [0.; 3], x: 0.0, y: 0.0, height: 0.0, yaw: 0.0, value: 50, id: 0, kind: 68 }).unwrap();
         log.landmarks.commit(1.0, ());
         for i in 0..50 {
-            log.signals.stage(Signal { x: 0.0, y: 0.0, height: 0.0, state: 0 }).unwrap();
+            log.signals.stage(Signal { x: 0.0, y: 0.0, height: 0.0, state: 0, right_arrow: false }).unwrap();
             log.signals.commit(i as f64, ());
             log.tracks.stage(test_track(i, 7, 5.0, 3.0, 0.0)).unwrap();
             log.tracks.commit(i as f64, ());

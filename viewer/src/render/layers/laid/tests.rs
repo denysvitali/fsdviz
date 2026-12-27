@@ -23,7 +23,7 @@ fn drive_for(scans: i32, left: impl Fn(i32) -> i16) -> Log {
             let start = log.points.points.len() as u32;
             let n = if i % 2 == 0 { 150 } else { 60 };
             for k in 0..n {
-                log.points.points.push(BevPoint { x: k * 33 - 1000, y: y + (i % 3 - 1) as i16 * 4, direction: 0 });
+                log.points.points.push(BevPoint { x: k * 33 - 1000, y: y + (i % 3 - 1) as i16 * 4, direction: 0, score: 0 });
             }
             log.points.packets.stage(PointGroup { kind, color: 1, start, len: n as u32 }).unwrap();
         }
@@ -173,7 +173,7 @@ pub(super) fn line(log: &mut Log, from: [f64; 2], to: [f64; 2]) {
         let ahead = |m: f64| m - i as f64 * 2.6;
         let direction = ((to[1] - from[1]).atan2(to[0] - from[0]) * 1000.) as i16;
         let points: Vec<_> = (0..=n).filter(|&k| ahead(at(k, 0)).abs() < 40.)
-            .map(|k| BevPoint { x: (ahead(at(k, 0)) * 100.) as i16, y: (at(k, 1) * 100.) as i16, direction }).collect();
+            .map(|k| BevPoint { x: (ahead(at(k, 0)) * 100.) as i16, y: (at(k, 1) * 100.) as i16, direction, score: 0 }).collect();
         if points.len() > 2 { stage(&points, 12); }
         log.points.packets.commit(old.packets.time(i), ());
     }

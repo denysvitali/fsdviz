@@ -98,7 +98,7 @@ mod tests {
     use super::*;
 
     fn track(x: f32, y: f32, yaw: f32) -> Track {
-        Track { x, y, yaw, width: 2.0, height: 1.5, length: 4.0, vx: f32::NAN, vy: f32::NAN, id: 7, kind: 1, alert: Default::default(), indicator: None }
+        Track { x, y, yaw, width: 2.0, height: 1.5, length: 4.0, vx: f32::NAN, vy: f32::NAN, yaw_rate: 0., id: 7, kind: 1, alert: Default::default(), indicator: None }
     }
 
     #[test]

@@ -71,8 +71,8 @@ pub struct Traced {
     points: Vec<[f64; 2]>,
     looks: Vec<Look>,
     field: Field,
-    /// The look of each segment in `field`.
-    drawn: Vec<Look>,
+    /// Look and persistence of each segment in `field`.
+    drawn: Vec<(Look, f32)>,
 }
 
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
@@ -133,7 +133,7 @@ impl Traced {
             }
         }
         let field = Field::new(lines.iter().map(|l| Seg { a: [l.x, l.z], dir: [l.dx, l.dz], length: l.length }).collect());
-        Traced { chains, points, looks, field, drawn: lines.iter().map(look).collect() }
+        Traced { chains, points, looks, field, drawn: lines.iter().map(|l| (look(l), l.weight)).collect() }
     }
 }
 
@@ -386,7 +386,7 @@ fn evenly_spaced(min_hits: usize, gaps: impl Iterator<Item = f64>) -> bool {
 fn pool(piece: &mut [Sample], sources: &[Source]) {
     let dirs: Vec<_> = (0..piece.len()).map(|i| tangent(piece, i, over(2.0))).collect();
     for (s, d) in piece.iter_mut().zip(dirs) {
-        let (mut offset, mut hits, mut total) = (0.0, 0.0, 0.0);
+        let (mut offset, mut support, mut hits, mut total) = (0.0, 0.0, 0.0, 0.0);
         let mut votes: Vec<(Look, f64)> = Vec::with_capacity(4);
         let mut newest = None;
         for (age, source) in sources.iter().enumerate() {
@@ -399,21 +399,25 @@ fn pool(piece: &mut [Sample], sources: &[Source]) {
                 if age == 0 {
                     newest = Some(o);
                 }
-                offset += weight * o;
+                // Count every observation. Persistence decides where the
+                // line lies and how it looks, never whether it was seen.
                 hits += weight;
                 s.by |= 1 << age;
+                let (look, persistence) = source.scan.drawn[k];
+                let weight = weight * f64::from(persistence);
+                offset += weight * o;
+                support += weight;
                 // Lines lose their dashes once the car has passed them.
                 let weight = if moved(&source.back, s.p)[1] > PASSED { 0.05 * weight } else { weight };
-                let look = source.scan.drawn[k];
                 match votes.iter_mut().find(|v| v.0 == look) {
                     Some(v) => v.1 += weight,
                     None => votes.push((look, weight)),
                 }
             }
         }
-        if hits > 0.0 {
+        if support > 0.0 {
             let room = POOLED * tolerance(s.p[0].hypot(s.p[1]));
-            let mean = offset / hits;
+            let mean = offset / support;
             let o = newest.map_or(mean, |n: f64| mean.clamp(n - room, n + room));
             s.p = [s.p[0] + d[1] * o, s.p[1] - d[0] * o];
             s.seen = hits / total;
@@ -716,7 +720,7 @@ pub fn lines(curve: &Curve) -> impl Iterator<Item = Line> + '_ {
     curve.windows(2).map(|w| {
         let [dx, dz] = unit(w[0].p, w[1].p);
         let Look { style, yellow } = w[0].look;
-        Line { x: w[0].p[0], z: w[0].p[1], dx, dz, length: dist(w[0].p, w[1].p), width: style.width, dash: style.dash, gap: style.gap, yellow }
+        Line { x: w[0].p[0], z: w[0].p[1], dx, dz, length: dist(w[0].p, w[1].p), width: style.width, dash: style.dash, gap: style.gap, yellow, weight: 1.0 }
     })
 }
 

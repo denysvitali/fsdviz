@@ -221,7 +221,7 @@ mod tests {
         assert!(alpha(0., 0.) == 0 && alpha(0., 0.46) == 0 && alpha(0.45, 0.2) == 0);
         assert!([alpha(-0.5, -0.5), alpha(0.5, -0.5)] == [0; 2]);
         // 20 m ahead and to the left: its bar is behind the car.
-        let track = Track { x: 20., y: 3., yaw: 0., width: 1.9, height: 1.5, length: 4.6, vx: 0., vy: 0., id: 1, kind: 1, alert: Default::default(), indicator: None };
+        let track = Track { x: 20., y: 3., yaw: 0., width: 1.9, height: 1.5, length: 4.6, vx: 0., vy: 0., yaw_rate: 0., id: 1, kind: 1, alert: Default::default(), indicator: None };
         let bar = bracket_pose(&track).transform_point3(Vec3::new(0., -0.5, 0.));
         assert!(bar.distance(Vec3::new(-3., 0.03, -20. + 2.3 + REACH)) < 1e-4, "{bar}");
     }
@@ -300,7 +300,7 @@ mod tests {
         let camera = CameraRig::new(View::Wide, 1.6);
         let mut track = Track {
             id: 1, kind: 1, x: 18., y: 0., yaw: 0., width: 2., height: 1.6, length: 4.5,
-            vx: 0., vy: 0., alert: Default::default(), indicator: Some(Indicator::Left),
+            vx: 0., vy: 0., yaw_rate: 0., alert: Default::default(), indicator: Some(Indicator::Left),
         };
         let pixels = chevrons();
         let alpha = |x, y| pixels[4 * (x + y * EDGE) + 3];

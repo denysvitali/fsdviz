@@ -1,5 +1,5 @@
 //! Signal head layout: which lens
-//! is lit, directional arrows from Objects, and the illustrative supports
+//! is lit, directional arrows from Objects and Furniture, and the illustrative supports
 //! (posts for low heads, arms and hangers for overhead ones). Only the head
 //! positions and states come from UISV. Coordinates are Three's in the
 //! playhead car frame (x right, y up, z back).
@@ -126,9 +126,9 @@ fn mounts(lights: &[MountedLight]) -> Vec<Mount> {
     mounts
 }
 
-/// Objects and Furniture describe overlapping sets of lights. A head gets a
-/// direction (`Landmark::direction`) only when the nearest matching Objects
-/// light agrees on colour and lies within 1.75 m; each matches once.
+/// Prefer a matching Objects light of the same colour within 1.75 m.
+/// Each matches once. Only Furniture code 2 has independent evidence
+/// for a direction, and only use it on conventional coloured lamps.
 pub fn directions(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Option<&'static str>> {
     let mut result = vec![None; lights.len()];
     let mut used = vec![false; fixed.len()];
@@ -154,6 +154,11 @@ pub fn directions(lights: &[MountedLight], fixed: &[Landmark]) -> Vec<Option<&'s
         }
         result[i] = fixed[j].direction();
         used[j] = true;
+    }
+    for (dir, light) in result.iter_mut().zip(lights) {
+        if dir.is_none() && light.right_arrow && matches!(light.state, 1..=3) {
+            *dir = Some("right");
+        }
     }
     result
 }
@@ -246,7 +251,7 @@ mod tests {
 
     #[test]
     fn stacked_lights_keep_both_colours_and_move_with_their_posts() {
-        let low = MountedLight { x: 14., y: -3., height: 2.4, yaw: 0., state: 2 };
+        let low = MountedLight { x: 14., y: -3., height: 2.4, yaw: 0., state: 2, right_arrow: false };
         let high = MountedLight { height: 3., state: 1, ..low };
         let pair = heads(&[low, high], &[]);
         assert_eq!(pair, heads(&[high, low], &[]).into_iter().rev().collect::<Vec<_>>());
@@ -259,7 +264,7 @@ mod tests {
 
     #[test]
     fn a_wide_row_shares_one_arm_and_keeps_the_measured_head_positions() {
-        let light = |x, y, height| MountedLight { x, y, height, yaw: 0., state: 1 };
+        let light = |x, y, height| MountedLight { x, y, height, yaw: 0., state: 1, right_arrow: false };
         let row = [
             light(25., -5.2, 5.3), light(26.6, 0.8, 5.6), light(24.6, -1.9, 5.2),
             light(26.2, 3.7, 5.6), light(27.1, 6.2, 3.5),
@@ -282,7 +287,7 @@ mod tests {
 
     #[test]
     fn does_not_carry_an_arm_to_another_junction_or_facing() {
-        let base = MountedLight { x: 32., y: 5., height: 3.3, yaw: 0., state: 2 };
+        let base = MountedLight { x: 32., y: 5., height: 3.3, yaw: 0., state: 2, right_arrow: false };
         let first = MountedLight { height: 5.5, y: 2., ..base };
         let lights = [
             base, first, MountedLight { x: 39., ..first }, MountedLight { y: -1., yaw: 1.3, ..first },
@@ -308,6 +313,7 @@ mod tests {
                     height: if i == 1 { 6.0 } else { 3.0 },
                     yaw: -heading,
                     state: 1,
+                    right_arrow: false,
                 })
                 .collect();
             let mut out = vec![];
@@ -342,7 +348,7 @@ mod tests {
 
     #[test]
     fn matches_directional_indications_once_to_nearby_heads_of_the_same_colour() {
-        let light = MountedLight { x: 9.0, y: 2.0, height: 3.0, state: 2, yaw: 0.0 };
+        let light = MountedLight { x: 9.0, y: 2.0, height: 3.0, state: 2, yaw: 0.0, right_arrow: false };
         let neighbor = MountedLight { x: 10.0, ..light };
         let matched = directions(&[neighbor, light], &[fixed(GREEN_RIGHT, 9.0, 2.0)]);
         assert_eq!(matched, [None, Some("right")]);
@@ -352,8 +358,16 @@ mod tests {
     }
 
     #[test]
+    fn furniture_only_fills_a_missing_direction_on_a_coloured_head() {
+        let light = MountedLight { x: 9., y: 2., height: 3., state: 2, yaw: 0., right_arrow: true };
+        assert_eq!(directions(&[light], &[]), [Some("right")]);
+        assert_eq!(directions(&[light], &[fixed(5, 9., 2.)]), [Some("left")]);
+        assert_eq!(directions(&[MountedLight { state: 5, ..light }], &[]), [None]);
+    }
+
+    #[test]
     fn lights_one_lens_or_arrow_per_state() {
-        let light = MountedLight { x: 10.0, y: 3.0, height: 3.0, state: 1, yaw: 0.0 };
+        let light = MountedLight { x: 10.0, y: 3.0, height: 3.0, state: 1, yaw: 0.0, right_arrow: false };
         for (state, y, color) in [(1, 0.38, 0xff1030), (3, 0.0, 0xffad00), (2, -0.38, 0x00f778)] {
             let lamp = heads(&[MountedLight { state, ..light }], &[])[0].lamp.unwrap();
             assert_eq!((lamp.y, lamp.color, lamp.lens), (y, color, Lens::Round));

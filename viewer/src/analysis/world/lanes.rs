@@ -63,7 +63,10 @@ fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: i
     if t.c < 0.7 {
         return;
     }
-    for l in log.lanes.packets.items(f.packet).iter().take(10) {
+    // A single style 5 also occurs at ordinary edges. Only a left and
+    // right report from different lanes can describe a shared divider.
+    let mut dividers = [[None; 2]; 10];
+    for (i, l) in log.lanes.packets.items(f.packet).iter().take(10).enumerate() {
         let [mid, left, right] = log.lanes.lines(l);
         if let Some(x) = crossing(mid, t, z) {
             emit(x, Kind::Centre)
@@ -71,8 +74,12 @@ fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: i
         if !EDGES {
             continue;
         }
-        for (edge, style) in [left, right].into_iter().zip(l.styles) {
+        for (side, (edge, style)) in [left, right].into_iter().zip(l.styles).enumerate() {
             if let Some(x) = crossing(edge, t, z) {
+                if style == 5 {
+                    dividers[i][side] = Some(x);
+                    continue;
+                }
                 emit(
                     x,
                     match crate::log::Lane::paint(style) {
@@ -81,6 +88,17 @@ fn lines<const EDGES: bool>(log: &Log, f: &Frame, to: &Axes, z: f64, mut emit: i
                         None => Kind::Unknown,
                     },
                 );
+            }
+        }
+    }
+    if EDGES {
+        for (i, pair) in dividers.iter().enumerate() {
+            for (side, &x) in pair.iter().enumerate() {
+                let Some(x) = x else { continue };
+                let shared = dividers.iter().enumerate().any(|(j, other)| {
+                    i != j && other[1 - side].is_some_and(|u| (x - u).abs() < 0.25)
+                });
+                emit(x, if shared { Kind::Double } else { Kind::Solid });
             }
         }
     }
@@ -143,11 +161,16 @@ pub(super) fn lane_votes(log: &Log, frames: &[Frame], axes: &Axes, s: &mut Stati
     for centre in [false, true] {
         let mut iter = votes.lanes.iter().filter(|v| (v.1 == Kind::Centre) == centre).peekable();
         while let Some(&(start, _, _)) = iter.peek().copied() {
+            let (mut double, mut pairs) = (0., 0);
             let (mut x, mut solid, mut broken, mut n) = (0., 0., 0., 0.);
             while let Some(&(u, k, w)) = iter.next_if(|v| v.0 - start < 0.9) {
                 x += u * w;
                 n += w;
-                if k == Kind::Solid {
+                if k == Kind::Double {
+                    double += w;
+                    pairs += 1;
+                }
+                if matches!(k, Kind::Solid | Kind::Double) {
                     solid += w
                 }
                 if k == Kind::Broken {
@@ -162,6 +185,8 @@ pub(super) fn lane_votes(log: &Log, frames: &[Frame], axes: &Axes, s: &mut Stati
                 Kind::Centre
             } else if solid.max(broken) < 0.5 * n {
                 Kind::Unknown
+            } else if pairs >= 3 && double >= 0.7 * n {
+                Kind::Double
             } else if solid > broken {
                 Kind::Solid
             } else {

@@ -134,7 +134,7 @@ fn a_vehicle_tracked_now_and_then_is_no_thing() {
     let track = |log: &mut Log, t: f64, on: bool| {
         if on {
             log.tracks.stage(Track {
-                x: (18. - SPEED * t) as f32, y: -3.3, yaw: 0., width: 1.8, height: 1.5, length: 4.5, vx: 0., vy: 0.,
+                x: (18. - SPEED * t) as f32, y: -3.3, yaw: 0., width: 1.8, height: 1.5, length: 4.5, vx: 0., vy: 0., yaw_rate: 0.,
                 id: 1, alert: Default::default(), kind: 1, indicator: None,
             }).unwrap();
         }

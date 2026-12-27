@@ -252,7 +252,7 @@ mod tests {
             let views = std::iter::repeat_n((12, -150), solid).chain(std::iter::repeat_n((11, -150), short));
             for (kind, y) in views.chain([(11, 180)]) {
                 let start = points.points.len() as u32;
-                for k in 0..60 { points.points.push(BevPoint { x: k * 33, y, direction: 0 }); }
+                for k in 0..60 { points.points.push(BevPoint { x: k * 33, y, direction: 0, score: 0 }); }
                 points.packets.stage(PointGroup { kind, color: 1, start, len: 60 }).unwrap();
             }
             points.packets.commit(0., ());

@@ -1,11 +1,11 @@
 use super::*;
 
 fn pts(samples: &[[i32; 3]]) -> Vec<BevPoint> {
-    samples.iter().map(|&[x, y, d]| BevPoint { x: x as i16, y: y as i16, direction: d as i16 }).collect()
+    samples.iter().map(|&[x, y, d]| BevPoint { x: x as i16, y: y as i16, direction: d as i16, score: 0 }).collect()
 }
 fn lines(samples: &[[i32; 3]]) -> Vec<[f64; 4]> {
     let mut out = vec![];
-    markings(&pts(samples), |s| out.push(s));
+    markings(&pts(samples), |s, _| out.push(s));
     out
 }
 fn close(a: f64, b: f64) -> bool {
@@ -44,6 +44,25 @@ fn smooths_a_one_cell_lateral_quantization_error() {
     for [x, _, end_x, _] in s {
         assert!((end_x - x).abs() < 0.12);
     }
+}
+
+#[test]
+fn weak_returns_pull_less_without_removing_a_line() {
+    let trace = |score| {
+        let mut samples = pts(&[[0, 0, 0], [33, 10, 0], [66, 0, 0]]);
+        samples[1].score = score;
+        trace_lines([(12, 1, samples.as_slice())])
+    };
+    let neutral = trace(0);
+    assert_eq!(neutral, trace(255));
+    assert_eq!(neutral, trace(u16::MAX));
+    let weak = trace(100);
+    assert_eq!(weak.len(), 2);
+    assert!(weak.iter().zip(neutral).all(|(a, b)| a.x.abs() < b.x.abs() && a.weight < b.weight));
+
+    let mut crossing = pts(&[[0, 34, 1571], [0, 0, 1571], [0, -34, 1571]]);
+    for p in &mut crossing { p.score = 90; }
+    assert_eq!(trace_lines([(12, 1, crossing.as_slice())]).len(), 2);
 }
 
 #[test]
@@ -133,7 +152,7 @@ fn styles_and_colours_independently_and_skips_crossing_boundaries() {
 }
 
 fn line(x: f64, z: f64, dx: f64, dz: f64, length: f64, dash: f64) -> Line {
-    Line { x, z, dx, dz, length, width: 0.13, dash, gap: dash, yellow: false }
+    Line { x, z, dx, dz, length, width: 0.13, dash, gap: dash, yellow: false, weight: 1.0 }
 }
 
 #[test]

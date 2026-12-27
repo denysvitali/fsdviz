@@ -194,7 +194,7 @@ mod tests {
     use crate::analysis::trails::TrailPoint;
 
     fn track(id: u16) -> Track {
-        Track { x: 10.0, y: 0.0, yaw: 0.0, width: 2.0, height: 1.5, length: 4.0, vx: f32::NAN, vy: f32::NAN, id, kind: 1, alert: Default::default(), indicator: None }
+        Track { x: 10.0, y: 0.0, yaw: 0.0, width: 2.0, height: 1.5, length: 4.0, vx: f32::NAN, vy: f32::NAN, yaw_rate: 0., id, kind: 1, alert: Default::default(), indicator: None }
     }
 
     #[test]

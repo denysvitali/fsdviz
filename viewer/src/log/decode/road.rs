@@ -125,7 +125,12 @@ pub(super) fn bev_points<S: Sink>(log: &mut Log, time: f64, t: &Table, s: &mut S
             let mut at = log.points.points.len();
             for i in 0..count {
                 let p = start + i * 8;
-                let point = BevPoint { x: c.i16_at(p)?, y: c.i16_at(p + 2)?, direction: c.i16_at(p + 4)? };
+                let point = BevPoint {
+                    x: c.i16_at(p)?,
+                    y: c.i16_at(p + 2)?,
+                    direction: c.i16_at(p + 4)?,
+                    score: c.u16_at(p + 6)?,
+                };
                 log.points.points.push_group(&mut at, point)?;
             }
             log.points.packets.stage(PointGroup { kind: c.u8(0), color: c.u8(2), start: at as u32, len: count as u32 })?;

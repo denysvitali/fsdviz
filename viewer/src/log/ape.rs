@@ -320,7 +320,7 @@ fn f32s<const N: usize>(t: &Table, ids: &[usize; N]) -> Option<[f64; N]> {
 
 /// Type 8. The two sensor channels do not determine the intervention.
 pub(crate) fn lane_support<S: Sink>(t: &Table, s: &mut S) -> Option<[u8; 2]> {
-    flags(t, &[0, 4, 5, 8], s);
+    flags(t, &[0, 4, 5, 6, 8], s);
     for i in [1, 2] {
         if !t.has(i) {
             continue;

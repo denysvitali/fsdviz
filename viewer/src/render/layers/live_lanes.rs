@@ -113,7 +113,7 @@ mod tests {
         let off = |i: i32| ((f64::from(i) * 12.9898).sin() * 9.).round() as i16;
         for i in 0..24 {
             let start = log.points.points.len() as u32;
-            for k in 0..150 { log.points.points.push(BevPoint { x: k * 33 - 1000, y: 180 + off(i), direction: 0 }); }
+            for k in 0..150 { log.points.points.push(BevPoint { x: k * 33 - 1000, y: 180 + off(i), direction: 0, score: 0 }); }
             log.points.packets.stage(PointGroup { kind: 12, color: 1, start, len: 150 }).unwrap();
             log.points.packets.commit(f64::from(i) * 0.2 + 0.16, ());
         }

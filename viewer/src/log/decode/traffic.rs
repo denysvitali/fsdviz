@@ -140,7 +140,7 @@ fn tracks(log: &mut Log, t: &Table) -> Option<()> {
     let level = level.unwrap_or_default().min(1.);
     for (index, c) in t.try_children(0)?.enumerate() {
         let (p, sz) = (c.field(2)?, c.field(3)?);
-        let (vx, vy) = rates(&c).unwrap_or((f32::NAN, 0.0));
+        let (vx, vy, yaw_rate) = rates(&c).unwrap_or((f32::NAN, 0.0, 0.0));
         let id = c.or_zero(5, Table::u16_at)?;
         // DynamicObject lights: bits 1 and 2 are the left and right lamps.
         let lamp_flags = c.u8(12);
@@ -163,6 +163,7 @@ fn tracks(log: &mut Log, t: &Table) -> Option<()> {
             length: c.f32_at(sz + 8)?,
             vx,
             vy,
+            yaw_rate,
         };
         log.tracks.stage(track)?;
     }
@@ -171,7 +172,7 @@ fn tracks(log: &mut Log, t: &Table) -> Option<()> {
 
 /// Type 2 field 4: a 24-byte struct whose first floats are forward and
 /// left displacement rates. Missing or implausible data yields `None`.
-fn rates(c: &Table) -> Option<(f32, f32)> {
+fn rates(c: &Table) -> Option<(f32, f32, f32)> {
     let start = c.field(4)?;
     let end = c.p + c.inline_size()?;
     if start + 24 > end || end > c.d.len() {
@@ -179,7 +180,9 @@ fn rates(c: &Table) -> Option<(f32, f32)> {
     }
     let (vx, vy) = (c.f32_raw_at(start)?, c.f32_raw_at(start + 4)?);
     let (vx64, vy64) = (vx as f64, vy as f64);
-    (vx64 * vx64 + vy64 * vy64 <= 200.0 * 200.0).then_some((vx, vy))
+    // Reject unverified extremes without losing usable XY motion.
+    let yaw_rate = c.f32_at(start + 20).filter(|rate| rate.abs() <= 1.).unwrap_or_default();
+    (vx64 * vx64 + vy64 * vy64 <= 200.0 * 200.0).then_some((vx, vy, yaw_rate))
 }
 
 pub(super) fn lights<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: &mut S) -> Option<()> {
@@ -215,7 +218,7 @@ pub(super) fn lights<S: Sink>(log: &mut Log, time: f64, b: &[u8], t: &Table, s: 
             let Some(p) = c.field(11).filter(|_| c.u8(0) == 3) else { continue };
             let (x, y, height) = (c.f32_at(p)?, c.f32_at(p + 4)?, c.f32_at(p + 8)?);
             if height > 0.0 && height <= 20.0 {
-                log.signals.stage(Signal { x, y, height, state: c.u8(1) })?;
+                log.signals.stage(Signal { x, y, height, state: c.u8(1), right_arrow: c.u8(10) == 2 })?;
             }
         }
         Some(())

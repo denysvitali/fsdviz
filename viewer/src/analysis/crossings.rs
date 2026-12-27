@@ -149,9 +149,31 @@ pub fn framed(curves: &[Curve], mask: &[u8], path: &[[f64; 2]]) -> Vec<Vec<Strip
     kept
 }
 
+/// Class 14 points trace the ends of zebra bars. Require observations
+/// spread along both edges of the mask before trusting a narrow crossing.
+pub(crate) fn edged(log: &Log, packet: Option<u32>, bars: &[Stripe]) -> bool {
+    let Some(i) = packet else { return false };
+    if bars.len() < 4 { return false; }
+    let [x, z] = mid(bars);
+    let Stripe { c, s, span, .. } = bars[0];
+    if !(2.2..=5.5).contains(&span) { return false; }
+    let mut edges = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
+    for g in log.points.packets.items(i as usize).iter().filter(|g| g.kind == 14) {
+        for p in log.points.points(g) {
+            let (dx, dz) = (-f64::from(p.y) * 0.01 - x, -f64::from(p.x) * 0.01 - z);
+            let (u, v) = (dx * c + dz * s, dz * c - dx * s);
+            if u.abs() > bars.len() as f64 / 2. + 0.5 || (v.abs() - span / 2.).abs() > 0.6 { continue; }
+            let [lo, hi] = &mut edges[usize::from(v > 0.)];
+            *lo = lo.min(u);
+            *hi = hi.max(u);
+        }
+    }
+    edges.iter().all(|[lo, hi]| hi - lo >= 1.5)
+}
+
 /// In the live pane, only show a crossing ahead that also occupies the
 /// same part of a second scan. Keep or reject a row of bars together.
-fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64) -> Vec<Stripe> {
+fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
     let supported = |p: &Stripe| {
         let q = p.placed(to);
         let (u, v) = (js_round(COL + q.x * SCALE), js_round(ROW + q.z * SCALE));
@@ -168,7 +190,7 @@ fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64) -> Vec<Str
         // A long crossing on the exit of a turn is still oblique.
         // Allow that angle only when turning towards its normal.
         let turning = row[0].c >= 0.72 && row[0].s * yaw_rate < -0.1;
-        if row.len() < 5 || (!turning && row[0].c.abs() < 0.8)
+        if (row.len() < 5 && !edges(row)) || (!turning && row[0].c.abs() < 0.8)
             || !row.iter().any(|p| p.x.abs() < 1.8 && (0. ..=45.).contains(&-p.z)) {
             continue;
         }
@@ -279,7 +301,7 @@ impl Crossings {
         if bars.is_empty() || !feature(prev.raster, mask) {
             return self.hold(pose, &[]);
         }
-        let fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time);
+        let fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time, |row| edged(log, scan.points, row));
         self.hold(pose, &fresh)
     }
 
@@ -550,10 +572,13 @@ mod tests {
         let mut other = vec![0u8; COUNT];
         blob(&mut other, 114..141, v - 15..v - 6);
         let shift = Relative { dz: -5., ..Default::default() };
-        assert!(confirmed(&stripes, &other, Relative::default(), 0.2).is_empty());
-        assert_eq!(confirmed(&stripes, &other, shift, 0.2), stripes);
-        assert!(confirmed(&stripes[..4], &other, shift, 0.2).is_empty());
-        assert!(confirmed(&stripes, &[], shift, 0.2).is_empty());
+        assert!(confirmed(&stripes, &other, Relative::default(), 0.2, |_| false).is_empty());
+        assert_eq!(confirmed(&stripes, &other, shift, 0.2, |_| false), stripes);
+        assert!(confirmed(&stripes[..4], &other, shift, 0.2, |_| false).is_empty());
+        let short = &stripes[2..6];
+        assert_eq!(confirmed(short, &other, shift, 0.2, |_| true), short);
+        assert!(confirmed(short, &[], shift, 0.2, |_| true).is_empty());
+        assert!(confirmed(&stripes, &[], shift, 0.2, |_| false).is_empty());
     }
 
     #[test]
@@ -568,10 +593,10 @@ mod tests {
             let q = p.placed(shift);
             other[js_round(ROW + q.z * SCALE) as usize * WIDTH + js_round(COL + q.x * SCALE) as usize] = 128;
         }
-        assert_eq!(confirmed(&bars, &other, shift, 0.2), bars);
-        assert!(confirmed(&bars, &other, shift, -0.2).is_empty());
-        assert!(confirmed(&bars, &other, shift, 0.).is_empty());
-        assert!(confirmed(&bars[..7], &other, shift, 0.2).is_empty());
+        assert_eq!(confirmed(&bars, &other, shift, 0.2, |_| false), bars);
+        assert!(confirmed(&bars, &other, shift, -0.2, |_| false).is_empty());
+        assert!(confirmed(&bars, &other, shift, 0., |_| false).is_empty());
+        assert!(confirmed(&bars[..7], &other, shift, 0.2, |_| false).is_empty());
     }
 
     #[test]
@@ -656,7 +681,7 @@ mod tests {
         let v0 = (ROW - 21.5 * SCALE) as usize;
         blob(&mut mask, 114..141, v0..v0 + 9);
         // A solid line across the street at z = -19.4 (inside the blob's far half).
-        let stop = Line { x: -5.0, z: -19.4, dx: 1.0, dz: 0.0, length: 10.0, width: 0.3, dash: 0.0, gap: 0.0, yellow: false };
+        let stop = Line { x: -5.0, z: -19.4, dx: 1.0, dz: 0.0, length: 10.0, width: 0.3, dash: 0.0, gap: 0.0, yellow: false, weight: 1.0 };
         let s = Crossings::default().stripes(&mask, &[stop]);
         assert!(!s.is_empty());
         for st in &s {

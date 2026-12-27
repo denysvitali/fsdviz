@@ -282,7 +282,7 @@ mod tests {
             for y in [180, -180] {
                 let start = log.points.points.len() as u32;
                 for k in 0..150 {
-                    log.points.points.push(BevPoint { x: k * 33 - 1000, y, direction: 0 });
+                    log.points.points.push(BevPoint { x: k * 33 - 1000, y, direction: 0, score: 0 });
                 }
                 log.points.packets.stage(PointGroup { kind: 12, color: 1, start, len: 150 }).unwrap();
             }

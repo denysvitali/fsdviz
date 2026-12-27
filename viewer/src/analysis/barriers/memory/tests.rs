@@ -148,7 +148,7 @@ impl Hairpin {
             let (sin, cos) = (at.heading.sin() as f32, at.heading.cos() as f32);
             log.tracks.stage(Track {
                 x: cos * d.x - sin * d.y, y: -cos * d.y - sin * d.x, yaw: (at.heading - std::f64::consts::FRAC_PI_2) as f32,
-                width: 1.9, height: 1.5, length: 4.6, vx: -5., vy: 0., id: y as u16, alert: Default::default(), kind: 1, indicator: None,
+                width: 1.9, height: 1.5, length: 4.6, vx: -5., vy: 0., yaw_rate: 0., id: y as u16, alert: Default::default(), kind: 1, indicator: None,
             }).unwrap();
         }
         log.edges.commit(t, ());

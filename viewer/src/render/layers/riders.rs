@@ -624,7 +624,7 @@ mod tests {
     #[test]
     fn special_classes_have_a_body_of_their_size() {
         let of = |kind, length| Rider::of(&Track {
-            kind, length, width: 0.7, height: 1.7, x: 0., y: 0., yaw: 0., vx: 0., vy: 0., id: 1, alert: Default::default(), indicator: None,
+            kind, length, width: 0.7, height: 1.7, x: 0., y: 0., yaw: 0., vx: 0., vy: 0., yaw_rate: 0., id: 1, alert: Default::default(), indicator: None,
         });
         for (kind, length, rider, size) in [
             (21, 2.4, Rider::Cart, v(1.3, 1.9, 2.3)),

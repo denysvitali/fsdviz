@@ -152,9 +152,18 @@ fn f32s(v: &[f32]) -> Vec<u8> {
 }
 
 #[test]
+fn furniture_only_recognizes_the_observed_right_arrow_code() {
+    let lights = [0, 1, 2, 3].into_iter()
+        .map(|code| Tab::new().u8(0, 3).u8(1, 2).u8(10, code).f32s(11, &[10., 2., 3.]))
+        .collect();
+    let log = read(&file(&[(0., uisv(3, Tab::new().tables(0, lights)))]));
+    let flags: Vec<_> = log.signals.items(0).iter().map(|s| s.right_arrow).collect();
+    assert_eq!(flags, [false, false, true, false]);
+}
+
+#[test]
 fn decodes_tracks_rates_lights_and_landmarks() {
-    let mut rates = f32s(&[3.0, -1.0]);
-    rates.extend([0; 16]);
+    let rates = f32s(&[3.0, -1.0, 0., 0., 0., -0.25]);
     let car = Tab::new()
         .u8(0, 1)
         .f32s(2, &[10.0, 2.0, 0.0, 0.0, 0.0, 0.5])
@@ -171,6 +180,7 @@ fn decodes_tracks_rates_lights_and_landmarks() {
     let t = log.tracks.items(0);
     assert_eq!(t.len(), 2);
     assert_eq!((t[0].id, t[0].kind, t[0].indicator, t[0].rates()), (42, 1, Some(Indicator::Left), Some((3.0, -1.0))));
+    assert_eq!((t[0].yaw_rate, t[1].yaw_rate), (-0.25, 0.));
     assert_eq!((t[0].yaw, t[0].length, t[1].rates()), (0.5, 4.5, None));
     let l = log.landmarks.items(0);
     assert_eq!(l[0].label(), "Green light · straight");
@@ -230,7 +240,7 @@ fn repeated_paint_expires_without_losing_inspector_packets() {
 
 #[test]
 fn decodes_points_and_forecasts() {
-    let pts: Vec<u8> = [[100i16, -50, 7, 0], [200, 25, -3, 0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+    let pts: Vec<u8> = [[100i16, -50, 7, 0], [200, 25, -3, 245]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
     let group = Tab::new().u8(0, 2).u8(2, 1).vector(4, 2, pts);
     let (mut path, mut motion) = (vec![], vec![]);
     for i in 0..40i16 {
@@ -249,7 +259,7 @@ fn decodes_points_and_forecasts() {
     assert_eq!(log.forecasts.time(1), 0.6);
     let g = log.points.packets.items(0);
     assert_eq!((g.len(), g[0].kind, g[0].color), (1, 2, 1));
-    assert_eq!(log.points.points(&g[0])[1], BevPoint { x: 200, y: 25, direction: -3 });
+    assert_eq!(log.points.points(&g[0])[1], BevPoint { x: 200, y: 25, direction: -3, score: 245 });
     let f = log.forecasts.value(0);
     assert_eq!((f.duration, f.data[FORECAST_STRIDE + 4]), (1.95, 50));
     let i = log.inspect_file(&bytes, 23, 0).unwrap();
@@ -376,7 +386,7 @@ fn survives_corrupted_payloads() {
 }
 
 #[test]
-fn reads_parking_poses_independently_and_maps_only_agreement() {
+fn rejects_conflicting_or_unsupported_parking_pins() {
     // Pose heading is inline after the doubles.
     let pose = |lon: f64| [45.0f64.to_le_bytes().as_slice(), &lon.to_le_bytes(), &0.25f32.to_le_bytes()].concat();
     let pin = Tab::new().raw(9, &pose(-90.0));
@@ -1247,4 +1257,16 @@ fn file_backed_proximity_warms_cache_and_tracks_misses() {
     let parsed = parse_contour(&payload[start as usize..start as usize + len as usize]).unwrap();
     cold.contour_cache.insert(offset, parsed);
     assert_eq!(cold.with_proximity_sample(0.0, |r, cm| (r[2], cm.unwrap()[1])), Some((2, 50)));
+}
+
+#[test]
+fn lone_pin_needs_a_recent_route_long_enough_to_reach_it() {
+    let gps = |distance| uisv(9, Tab::new().f32(5, distance).f64s(26, &[47.37f64.to_radians(), 8.54f64.to_radians()]));
+    let pin = || uisv(42, Tab::new().f64s(9, &[47.371, 8.54, 0.]));
+    let log = read(&file(&[
+        (0., gps(15.)), (0.1, pin()), (0.2, gps(130.)), (0.3, pin()), (1., pin()),
+    ]));
+    assert_eq!(log.targets.len(), 1);
+    assert_eq!(log.targets.time(0), 0.3);
+    assert!(log.targets.sample(1.).is_none());
 }
