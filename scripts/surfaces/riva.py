@@ -5,13 +5,17 @@ import gzip
 import json
 from pathlib import Path
 
+import facades
+import fixtures
+import frontage
+import ground
 import laspy
 import mapbox_vector_tile as mvt
 import markings
 import numpy as np
+import plantings
 import riva_paint
 import shapely as geo
-from facades import compile_buildings
 from pyproj import Transformer
 from scipy import ndimage
 from shapely.affinity import affine_transform
@@ -48,6 +52,7 @@ ROUTE = [
 ]
 LINE = geo.LineString((np.array(ROUTE) - [1280, 3032]) * K)
 TO_WORLD = Transformer.from_crs(2056, 3857, always_xy=True)
+LOCAL = [COS, 0, 0, -COS, (2**25 - OX) * K, (2**25 - OZ) * K]
 
 
 def survey(path):
@@ -144,7 +149,9 @@ def ground_light(out, meshes, trees, paths, props):
             pen.polygon([xy(x, z) for x, _, z, _, _ in face], fill=255)
     for path in paths:
         pen.line([xy(x, z) for x, z in path], fill=185, width=2)
-    for kind, x, _, z, _ in props:
+    for kind, x, _, z, *_ in props:
+        if kind == "balcony":
+            continue
         u, v = xy(x, z)
         r = 3 if kind == "bench" else 1
         pen.ellipse((u - r, v - r, u + r, v + r), fill=230)
@@ -168,7 +175,50 @@ def ground_light(out, meshes, trees, paths, props):
     )
 
 
-def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
+def railings(props, lake, level):
+    # Resample the actual quay. Follow the changing distance from the road,
+    # leaving openings at the landing stages visible in the aerial survey.
+    result = []
+    lines = lake.buffer(0.26).boundary.intersection(geo.box(-155, -410, 510, 310))
+    for line in geo.get_parts(lines):
+        if line.length < 4:
+            continue
+        edges = np.linspace(0, line.length, round(line.length / 2) + 1)
+        pts = geo.get_coordinates(geo.line_interpolate_point(line, edges))
+        result.append(pts)
+        middle = (pts[1:] + pts[:-1]) / 2
+        directions = pts[1:] - pts[:-1]
+        for (x, z), (dx, dz), y in zip(middle, directions, level(middle)):
+            if (-225 < z < -161 and x < 178) or (92 < z < 127 and x < 26):
+                continue
+            if dx < 0:
+                dx, dz = -dx, -dz
+            angle = np.arctan2(-dx, -dz)
+            props.append(
+                ["rail", round(x, 3), round(y + 0.145, 3), round(z, 3), round(angle, 5)]
+            )
+    return result
+
+
+def waterfront(cache, road, shape, guard, features):
+    extent = geo.box(-405, -484, 705, 412)
+    cover = ground.parcels((8599, 5828), cache, LOCAL, extent)
+    lake = cover["lake"]
+    # Parco Belvedere and the Luini roundabout are still largely pavement
+    # in the cadastral layer. Check the roundabout inset against DOP10.
+    lawn = geo.union_all(features.parks)
+    circle = geo.Point(-78.35, 239.7).buffer(5.55)
+    grass = geo.union_all([cover["grass"], cover["island"], lawn, circle])
+    streets = (
+        road.intersection(extent).difference(guard).difference(lake).difference(circle)
+    )
+    streets = geo.union_all([poly for poly in geo.get_parts(streets) if poly.area > 5])
+    return extent, lake, grass, shape.union(streets), streets
+
+
+def compile_street(
+    terrain, trees, road, out, cache, photos, gwr, osm, folder=Path("public/buildings")
+):
     d, p, n, e, h = stations(terrain, road)
     rgb = markings.sample_road(Path("public/ortho"), d, p, n, (OX, OZ), K)
     zebras = markings.crossings(rgb, d[0], e)
@@ -182,7 +232,7 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     clearance = np.min(abs(d[:, None] - crossings), axis=1)
     h = h.astype(float) - 272.0
     left, right = e.T
-    shore = right + np.interp(d, [80, 135, 175, 197, 680], [35, 15, 9, 7.8, 7.8])
+    level = ground.Elevation(terrain, [-450, -650], 2, 272, p, h)
 
     # Two independent clearance checks. A simplified display mesh may
     # disagree slightly with the legal parcel at a curb or side street.
@@ -190,39 +240,34 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         return p + n * np.broadcast_to(w, len(p))[:, None]
 
     shape = geo.Polygon(np.concatenate([path(left), path(right)[::-1]])).buffer(0)
-    forbidden = road.union(shape).buffer(1.0)
-    geo.prepare(forbidden)
-    keep = []
-    for x, z, height in sorted(trees, key=lambda t: -t[2]):
-        if not (-400 < x < 520 and -590 < z < 390) or geo.contains_xy(forbidden, x, z):
-            continue
-        j = np.argmin(np.sum((p - [x, z]) ** 2, axis=1))
-        offset = n[j] @ ([x, z] - p[j])
-        if offset > shore[j] - 0.4 or height > 33:
-            continue
-        if any(
-            (x - a) ** 2 + (z - b) ** 2 < max(3, height * 0.37) ** 2 for a, b, _ in keep
-        ):
-            continue
-        keep.append([x, z, round(float(height), 2)])
-    # Infill gaps in the observed promenade rows only where both road
-    # tests pass. Never shift a rejected trunk onto the carriageway.
-    for j, t in enumerate(d):
-        if t < 171 or t > 658 or t % 9 or clearance[j] < 7:
-            continue
-        for w in [right[j] + 1.55, shore[j] - 1.25]:
-            x, z = p[j] + n[j] * w
-            if (
-                geo.contains_xy(forbidden, x, z)
-                or min((x - a) ** 2 + (z - b) ** 2 for a, b, _ in keep) < 32
-            ):
-                continue
-            keep.append(
-                [round(x, 2), round(z, 2), round(float(6.3 + 1.4 * np.sin(t)), 2)]
-            )
+    guard = geo.Polygon(np.concatenate([path(-14), path(16)[::-1]])).buffer(0)
+    # The inland kerb flares out into the Albertolli junction.
+    guard = guard.difference(geo.box(242, -345, 316, -287)).union(shape)
+    features = fixtures.read(osm, LINE, LOCAL)
+    extent, lake, grass, asphalt, extensions = waterfront(
+        cache, road, shape, guard, features
+    )
+    forbidden = road.union(asphalt).buffer(1.0)
+    dry = extent.difference(lake).buffer(-0.55)
+    continuation = geo.get_coordinates(LINE.segmentize(6))
+    lakeside = np.vstack(
+        [continuation, [[x, -295 - (x - 263) * 0.14] for x in range(263, 560, 6)]]
+    )
+    inferred = plantings.crowns(photos, (-120, -370, 565, 270), LOCAL, lakeside)
+    # A lateral peak in mature foliage need not be a trunk. Use the mapped
+    # row at Rezzonico and the nearest local canopy height for these gaps.
+    mapped = []
+    for x, z in features.trees:
+        neighbours = trees[np.linalg.norm(trees[:, :2] - [x, z], axis=1) < 13]
+        height = np.percentile(neighbours[:, 2], 75) if len(neighbours) else 6
+        mapped.append([x, z, height])
+    keep = plantings.stems(trees, [*mapped, *inferred], dry, forbidden)
     assert not geo.contains_xy(forbidden, *np.array(keep)[:, :2].T).any()
     out.mkdir(parents=True, exist_ok=True)
-    (out / "trees.json").write_text(json.dumps(keep, separators=(",", ":")) + "\n")
+    trunks = np.column_stack((keep, (level(np.array(keep)[:, :2]) + 0.145).round(3)))
+    (out / "trees.json").write_text(
+        json.dumps(trunks.tolist(), separators=(",", ":")) + "\n"
+    )
     print(
         len(keep),
         "trees, minimum road clearance",
@@ -232,7 +277,7 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
     meshes = {}
 
     # Bake triangle strips with metric UVs, including vertical curb faces.
-    def ribbon(material, a, b, ya, yb, repeat):
+    def ribbon(material, a, b, ya, yb, repeat, end=695):
         x, z = path(a).T
         u, v = path(b).T
         width = np.hypot(np.asarray(b) - a, np.asarray(yb) - ya)
@@ -247,44 +292,31 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
             [first[:-1], second[:-1], first[1:], second[:-1], second[1:], first[1:]],
             axis=1,
         )
+        faces = faces[d[:-1] < end]
         meshes.setdefault(material, []).append(faces.astype("<f4").tobytes())
 
     ribbon("asphalt", left, right, 0, 0, 7)
-    ribbon("paving", left - 46, left - 0.28, 0.145, 0.145, 3)
-    ribbon("paving", right + 0.28, shore, 0.145, 0.145, 3)
-    # Continue the distant urban bank beyond the ends of the ride.
-    for x0, z0, x1, z1 in [
-        (-500, -740, 650, -294),
-        (-500, -300, -44, 480),
-        (-50, 163, 270, 480),
-    ]:
-        corners = np.array(
-            [
-                [x, -0.22, z, x / 4, z / 4]
-                for x, z in [(x0, z0), (x1, z0), (x1, z1), (x0, z1)]
-            ],
-            dtype="<f4",
-        )
-        meshes["paving"].append(corners[[0, 1, 2, 2, 3, 0]].tobytes())
-    ribbon("stone", shore, shore, 0.15, -3, 1)
-    ribbon("stone", shore - 0.42, shore, 0.15, 0.15, 1)
+    ground.publish(meshes, extent, lake, grass, asphalt, extensions, level)
     for edge, sign in [(left, -1), (right, 1)]:
-        ribbon("stone", edge, edge, 0, 0.145, 1)
-        ribbon("stone", edge, edge + sign * 0.28, 0.145, 0.145, 1)
-        ribbon("gutter", edge, edge - sign * 0.19, 0.005, 0.005, 1)
+        end = 676 if sign < 0 else 695
+        ribbon("stone", edge, edge, 0, 0.145, 1, end)
+        ribbon("stone", edge, edge + sign * 0.28, 0.148, 0.148, 1, end)
+        ribbon("gutter", edge, edge - sign * 0.19, 0.005, 0.005, 1, end)
     markings.drape(meshes, d, p, n, e, h, riva_paint.paint(d), zebras)
+    markings.drape_triangles(meshes, meshes["asphalt"][-1], riva_paint.approaches())
     clear = clearance > 3
     # A compact binary stream. The JSON header gives each material's
     # vertex count. Vertices are little-endian interleaved XYZ, UV.
-    buildings, facades = compile_buildings(
-        folder, Path("public/ortho"), (OX, OZ), K, LINE, meshes
+    props = []
+    register = frontage.Register(gwr, TO_WORLD, LOCAL, extent)
+    buildings, walls = facades.compile_buildings(
+        folder, Path("public/ortho"), (OX, OZ), K, LINE, meshes, register
     )
     header = {key: sum(map(len, data)) // 20 for key, data in meshes.items()}
     body = b"".join(chunk for group in meshes.values() for chunk in group)
     (out / "street.bin").write_bytes(gzip.compress(body, 6, mtime=0))
     # Repeated street furniture is baked as instance transforms relative to
     # the kerb, with a gap around each detected trunk.
-    props = []
 
     def place(kind, j, offset, y=0.145):
         x, z = p[j] + n[j] * offset
@@ -303,13 +335,9 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         )
 
     for i, t in enumerate(d):
-        if t % 2 == 0:
-            place("rail", i, shore[i] - 0.18)
         if t % 23 == 2 and clearance[i] > 6:
             place("lamp", i, right[i] + 0.72)
-        if t % 15 == 4 and clear[i]:
-            place("bench", i, shore[i] - 1.45)
-        if t % 3 == 0 and clear[i]:
+        if t % 3 == 0 and clear[i] and t < 676:
             place("post", i, left[i] - 0.58)
         if t % 6 == 2:
             place("drain", i, right[i] - 0.22, 0.012)
@@ -327,13 +355,18 @@ def compile_street(terrain, trees, road, out, folder=Path("public/buildings")):
         j = np.argmin(np.sum((p - [x, z]) ** 2, axis=1))
         if np.linalg.norm(p[j] - [x, z]) < 16:
             props.append(["grate", x, round(h[j] + 0.15, 3), z, 0])
-    ground_light(out, meshes, keep, [path(left), path(right), path(shore)], props)
+    quays = railings(props, lake, level)
+    fixtures.place(features, props, p, n, e, level, lake, asphalt, keep)
+    ground_light(out, meshes, keep, [path(left), path(right), *quays], props)
     camera, normal = riva_paint.ride_path(d, p, n, e)
     data = {
+        # Web Mercator origin (fractions of one world), metres per world,
+        # and vertical datum. The regional compiler can reuse this survey.
+        "frame": [OX / 2**26, OZ / 2**26, K * 2**26, 272],
         "meshes": header,
         "props": props,
         "buildings": buildings,
-        "facades": facades,
+        "facades": walls,
         "route": np.column_stack([camera[:, 0], h, camera[:, 1], normal])
         .round(5)
         .tolist(),
@@ -346,5 +379,17 @@ if __name__ == "__main__":
     parser.add_argument("las", nargs="+", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--survey", type=Path, required=True)
+    parser.add_argument("--photos", type=Path, required=True, nargs="+")
+    parser.add_argument("--ticino", type=Path, required=True)
+    parser.add_argument("--gwr", type=Path, required=True)
+    parser.add_argument("--osm", type=Path, required=True)
     args = parser.parse_args()
-    compile_street(*laser(args.las), survey(args.survey), args.out)
+    compile_street(
+        *laser(args.las),
+        survey(args.survey),
+        args.out,
+        args.ticino,
+        args.photos,
+        args.gwr,
+        args.osm,
+    )

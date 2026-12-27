@@ -7,9 +7,11 @@ steps. All coordinates are local metres: x east, z south, y up.
 
 import gzip
 import io
+import itertools
 import json
 import struct
 
+import frontage
 import numpy as np
 import shapely as geo
 from PIL import Image, ImageDraw
@@ -159,7 +161,7 @@ def elevations(normal, faces, floor, neighbour):
     start = np.maximum(start, np.where(cover > 1.5, cover, GROUND))
     jumps = (abs(np.diff(rows[:, 1])) > 1.5) | (abs(np.diff(start)) > 1.8)
     cuts = [left, *(s[:-1][jumps] + STEP / 2), end]
-    for a, b in zip(cuts, cuts[1:]):
+    for a, b in itertools.pairwise(cuts):
         piece = shape.intersection(geo.box(a, bottom - 1, b, top + 1))
         inside = (s > a) & (s < b)
         if piece.area < 0.005 or not inside.any():
@@ -273,11 +275,11 @@ def roof_colours(folder, roofs, origin, metres):
         )
 
 
-def compile_buildings(folder, photos, origin, metres, line, meshes):
+def compile_buildings(folder, photos, origin, metres, line, meshes, register=None):
     """Append walls and roofs to the street mesh. Return the tables they index."""
     origin = np.array(origin)
     found = list(
-        solids(folder, origin, metres, lambda p: line.distance(geo.Point(p)) < 155)
+        solids(folder, origin, metres, lambda p: line.distance(geo.Point(p)) < 280)
     )
     split = []
     for floor, tris in found:
@@ -296,7 +298,9 @@ def compile_buildings(folder, photos, origin, metres, line, meshes):
             np.cross(tris[up, 1] - tris[up, 0], tris[up, 2] - tris[up, 0]), axis=1
         )
         pitched = area[normals[up, 2] < 0.985].sum() > area.sum() * 0.4
-        buildings.append([int(pitched), colour])
+        entry = register.match(tris[up]) if register else frontage.Building()
+        finish = frontage.finish(entry, tris[:, :, :2].mean(axis=(0, 1)), number)
+        buildings.append([int(pitched), colour, entry.floors, finish])
         # Keep the undersides of overhangs, but not the buried floor.
         cover = ~vertical & (up | (tris[:, :, 2].min(axis=1) > floor + 2))
         faces = tris[cover][:, :, [0, 2, 1]]

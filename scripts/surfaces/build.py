@@ -52,12 +52,30 @@ def tiles(rect):
             yield x, y
 
 
-def swiss(session, cache, rect):
+def swiss(session, cache, rect, kinds=TI, canton="TI"):
     """Request complete windows. Subdivide instead of relying on unstable WFS page order."""
-    path = cache / ("-".join(map(str, rect)) + ".json")
+    # A single-class query only populates that class's own cache.
+    single = next(iter(kinds)) if len(kinds) == 1 and set(kinds) <= TI.keys() else None
+    suffix = f".{TI[single]}.json" if single else ".json"
+    path = cache / ("-".join(map(str, rect)) + suffix)
     if path.exists():
         page = json.loads(path.read_bytes())
     else:
+        crs = "urn:ogc:def:crs:EPSG::2056"
+        query = {"BBOX": ",".join(map(str, rect)) + "," + crs}
+        if single:
+            # Avoid downloading every building and garden in a city.
+            w, s, e, n = rect
+            query = {
+                "FILTER": (
+                    '<Filter xmlns="http://www.opengis.net/fes/2.0" xmlns:gml="http://www.opengis.net/gml/3.2">'
+                    '<And><BBOX><ValueReference>msGeometry</ValueReference>'
+                    f'<gml:Envelope srsName="{crs}"><gml:lowerCorner>{w} {s}</gml:lowerCorner>'
+                    f'<gml:upperCorner>{e} {n}</gml:upperCorner></gml:Envelope></BBOX>'
+                    '<PropertyIsEqualTo><ValueReference>Genere</ValueReference>'
+                    f'<Literal>{single}</Literal></PropertyIsEqualTo></And></Filter>'
+                )
+            }
         response = session.get(
             "https://geodienste.ch/db/av_0/ita",
             timeout=90,
@@ -69,7 +87,7 @@ def swiss(session, cache, rect):
                 "OUTPUTFORMAT": "application/json; subtype=geojson",
                 "SRSNAME": "EPSG:2056",
                 "COUNT": 5000,
-                "BBOX": ",".join(map(str, rect)) + ",urn:ogc:def:crs:EPSG::2056",
+                **query,
             },
         )
         response.raise_for_status()
@@ -85,18 +103,18 @@ def swiss(session, cache, rect):
             raise ValueError("Incomplete WFS response")
         a, b = (w + e) // 2, (s + n) // 2
         for part in [(w, s, a, b), (a, s, e, b), (w, b, a, n), (a, b, e, n)]:
-            yield from swiss(session, cache, part)
+            yield from swiss(session, cache, part, kinds, canton)
         return
     for f in page["features"]:
         p = f["properties"]
-        if p["Cantone"] == "TI" and p["Genere"] in TI:
+        if p["Cantone"] == canton and p["Genere"] in kinds:
             yield (
-                TI[p["Genere"]],
+                kinds[p["Genere"]],
                 geo.transform(shape(f["geometry"]), FROM_SWISS.transform, interleaved=False),
             )
 
 
-def ticino(ids, cache):
+def ticino(ids, cache, kinds=TI):
     cache.mkdir(parents=True, exist_ok=True)
     with requests.Session() as session:
         session.mount(
@@ -106,7 +124,7 @@ def ticino(ids, cache):
         for x, y in sorted(ids):
             w, s, e, n = TO_SWISS.transform_bounds(*bounds(x, y))
             rect = int(w) - 1, int(s) - 1, int(e) + 1, int(n) + 1
-            yield (x, y), swiss(session, cache, rect)
+            yield (x, y), swiss(session, cache, rect, kinds)
 
 
 def polygons(g):

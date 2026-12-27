@@ -58,49 +58,16 @@ def build(lasers, photos, sites, road, out):
     tiles = {}
     stems = {}
     total = 0
-    for (x, z, h), parts in zip(sites, groups):
+    for (x, z, h, base), parts in zip(sites, groups):
         u, v = int((OX + x / K) // 1024), int((OZ + z / K) // 1024)
         tile = tiles.setdefault(f"{u}-{v}", bytearray())
-        stems.setdefault(f"{u}-{v}", bytearray()).extend(
-            struct.pack(
-                "<ffff", (OX + x / K - u * 1024) * 8, (OZ + z / K - v * 1024) * 8, 0, h
-            )
-        )
-        if not parts:
-            continue
-        points = np.concatenate(parts)
-        # Use one sample in each canopy voxel. Reject returns belonging
-        # to objects outside the crown, especially near road edges.
-        dx, dz = (points[:, :2] - [x, z]).T
-        near = np.hypot(dx, dz) < min(6.5, h * 0.44)
-        if not near.any():
-            continue
-        top = np.percentile(points[near, 2], 99)
-        dy = points[:, 2] - top
-        mask = near & (dy > -0.55 * h) & (dy < 0.75)
-        if mask.sum() < 10:
-            continue
-        voxels = np.stack((dx[mask], dz[mask], dy[mask]), axis=1)
-        _, ids = np.unique(
-            np.floor(voxels / max(0.86, h * 0.088)), axis=0, return_index=True
-        )
-        ids = rng.permutation(ids)[:100]
-        selected = points[mask][ids]
-        # Orthophoto shadows and bright paving must not turn a tree black or grey.
-        hue = np.clip(
-            selected[:, 3:] / np.maximum(24, selected[:, 4:5]),
-            [0.60, 1, 0.35],
-            [0.98, 1, 0.83],
-        )
-        brightness = np.clip(selected[:, 4], 64, 146) * (0.92 + 0.4 * dy[mask][ids] / h)
-        rgb = (hue * brightness[:, None]).astype(int)
-        over = geo.contains_xy(road, selected[:, 0], selected[:, 1])
-
-        for (px, pz, py, *_), color, onroad in zip(selected, rgb, over):
-            height = h + py - top
-            radius = min(1.9, h * 0.18)
-            if onroad and height - radius < 4.8:
-                continue
+        # Keep each stem's clusters contiguous. The aerial renderer replaces
+        # the middle four bytes with its own terrain altitude before drawing.
+        trunks = stems.setdefault(f"{u}-{v}", bytearray())
+        start = len(tile)
+        for px, pz, py, height, r, g, b, radius in crown(
+            parts, x, z, h, base, road, rng
+        ):
             tile.extend(
                 struct.pack(
                     "<hhhhBBBB",
@@ -108,11 +75,24 @@ def build(lasers, photos, sites, road, out):
                     round((pz / K + OZ - v * 1024) * 8),
                     round(20 * py),
                     round(20 * height),
-                    *color,
+                    r,
+                    g,
+                    b,
                     round(radius * 80),
                 )
             )
-            total += 1
+        count = (len(tile) - start) // 12
+        trunks.extend(
+            struct.pack(
+                "<ffhHf",
+                (OX + x / K - u * 1024) * 8,
+                (OZ + z / K - v * 1024) * 8,
+                round(base * 100),
+                count,
+                h,
+            )
+        )
+        total += count
     index = {}
     out.mkdir(parents=True, exist_ok=True)
     for key, raw in tiles.items():
@@ -123,6 +103,68 @@ def build(lasers, photos, sites, road, out):
         index[key] = name
     (out / "index.json").write_text(json.dumps(index, sort_keys=True) + "\n")
     print(total, "leaf clusters in", len(index), "tiles")
+
+
+def measurements(parts, x, z, h, rng):
+    if not parts:
+        return
+    points = np.concatenate(parts)
+    # Use one sample in each canopy voxel. Reject returns belonging
+    # to objects outside the crown, especially near road edges.
+    dx, dz = (points[:, :2] - [x, z]).T
+    near = np.hypot(dx, dz) < min(6.5, h * 0.44)
+    if not near.any():
+        return
+    top = np.percentile(points[near, 2], 99)
+    dy = points[:, 2] - top
+    mask = near & (dy > -0.55 * h) & (dy < 0.75)
+    if mask.sum() < 10:
+        return
+    voxels = np.stack((dx[mask], dz[mask], dy[mask]), axis=1)
+    _, ids = np.unique(
+        np.floor(voxels / max(0.86, h * 0.088)), axis=0, return_index=True
+    )
+    ids = rng.permutation(ids)[:100]
+    selected = points[mask][ids]
+    # Orthophoto shadows and bright paving must not turn a tree black or grey.
+    hue = np.clip(
+        selected[:, 3:] / np.maximum(24, selected[:, 4:5]),
+        [0.60, 1, 0.35],
+        [0.98, 1, 0.83],
+    )
+    brightness = np.clip(selected[:, 4], 64, 146) * (0.92 + 0.4 * dy[mask][ids] / h)
+    rgb = (hue * brightness[:, None]).astype(int)
+    for (px, pz, py, *_), color in zip(selected, rgb):
+        yield [px, pz, py, h + py - top, *color, min(1.9, h * 0.15)]
+
+
+def crown(parts, x, z, h, base, road, rng):
+    clusters = list(measurements(parts, x, z, h, rng))
+    if len(clusters) < 12:
+        # Partial scans and saplings planted after the scan. Use a small,
+        # high-pruned crown for these sites, with reproducible variation.
+        for _ in range(28):
+            v = rng.normal(size=3)
+            dx, dz, dy = v / np.linalg.norm(v) * rng.random() ** (1 / 3)
+            height = h * (0.79 + 0.16 * dy)
+            value = round((91 + dy * 18) * rng.uniform(0.85, 1.19))
+            clusters.append(
+                [
+                    x + dx * h * 0.23,
+                    z + dz * h * 0.23,
+                    272 + base + height,
+                    height,
+                    round(value * 0.81),
+                    value,
+                    round(value * 0.49),
+                    h * 0.14,
+                ]
+            )
+    for cluster in clusters:
+        px, pz, _, height, *_, radius = cluster
+        if height - radius < 4.8 and geo.contains_xy(road, px, pz):
+            continue
+        yield cluster
 
 
 if __name__ == "__main__":

@@ -293,3 +293,86 @@ def bus(parts, t, x, city=True, arrow_first=False):
         [(0, 0.48), (0.58, 0.22), (0.6, 0.41)],
     ]:
         parts.append(stroke([(y + a, x + b) for a, b in path], 0.065))
+
+
+def approaches():
+    """DOP10 control lines outside the ride, in the local east/south frame."""
+    white, yellow = [], []
+
+    def bars(origin, step, along, count):
+        direction = np.array(along) / 2
+        for i in range(count):
+            peak = origin + np.array(step) * i
+            yellow.append(stroke([peak - direction, peak + direction], 0.50))
+
+    # Albertolli junction. Parallel stripes across each
+    # arm with separate stop lines and a long, tapering painted island.
+    bars((277.45, -301.65), (0.124, 0.99), (3.98, -0.48), 11)
+    bars((257.05, -304.9), (0.99, -0.093), (0.38, 4.1), 16)
+    white.append(stroke([(259.6, -291.19), (270.55, -293.12)], 0.14))
+    white.append(stroke([(270.55, -293.12), (270.93, -290.82)], 0.5))
+    yellow.append(stroke([(283.0, -302.12), (283.38, -298.23)], 0.50))
+    yellow.append(stroke([(256.3, -310.6), (261.85, -311.18)], 0.5))
+    for x in np.arange(261, 275, 1):
+        z = -301.7 - 0.093 * (x - 261)
+        yellow.append(stroke([(x, z), (x + 0.5, z - 0.047)], 0.15))
+    island = geo.Polygon(
+        [
+            (280.68, -296.35),
+            (281.17, -297.47),
+            (282.13, -297.97),
+            (312, -299.46),
+            (282.38, -294.98),
+            (281.26, -295.28),
+        ]
+    )
+    white.append(island.difference(island.buffer(-0.16)))
+    for x in np.arange(279, 312, 3.1):
+        white.append(stroke([(x, -300), (x + 9, -295)], 0.48).intersection(island))
+    white.append(stroke([(311.9, -299.46), (326.5, -301.72), (370, -308.3)]))
+    white.append(stroke([(287.6, -299.91), (293.53, -300.24)], 0.17))
+    white.append(geo.Polygon([(287.2, -299.88), (289.7, -300.55), (289.7, -299.47)]))
+
+    # Southern continuation into the Luini roundabout. Smooth a few metres
+    # either side of each control point to avoid kinks in the centre line.
+    samples = np.array(
+        [
+            (-16.7, 180.88),
+            (-17.97, 186.2),
+            (-20.17, 191.55),
+            (-23.76, 198.0),
+            (-28.4, 203.66),
+            (-34.7, 209.91),
+            (-40.6, 214.6),
+            (-47.0, 219.0),
+            (-55.1, 224.0),
+            (-63.7, 228.83),
+        ]
+    )
+    t = np.arange(0, len(samples) - 0.99, 0.08)
+    line = np.stack(
+        [np.interp(t, np.arange(len(axis)), axis) for axis in samples.T], axis=1
+    )
+    smooth = ndimage.gaussian_filter1d(line, 5, axis=0)
+    smooth[0], smooth[-1] = samples[[0, -1]]
+    white.append(stroke(smooth))
+    for i in range(7):
+        a = np.deg2rad(290.5 + 3.42 * i)
+        forward = np.array([np.cos(a), np.sin(a)])
+        across = np.array([-forward[1], forward[0]])
+        base = np.array([-78.35, 239.7]) + forward * 13.78
+        white.append(
+            geo.Polygon(
+                [base - across * 0.28, base + across * 0.28, base + forward * 0.51]
+            )
+        )
+    ring = geo.Point(-78.35, 239.7)
+    white.append(ring.buffer(6.49).difference(ring.buffer(6.34)))
+    bars((-101.0, 220.15), (-0.06, 1.03), (3.9, 1.03), 8)
+    for first, count in [
+        ((-98.0, 250.46), 4),
+        ((-94.0, 255.46), 3),
+        ((-90.7, 259.16), 3),
+    ]:
+        bars(first, (0.64, 0.75), (2.54, -2.28), count)
+    return {"white": geo.union_all(white), "yellow": geo.union_all(yellow)}

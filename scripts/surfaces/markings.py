@@ -154,3 +154,34 @@ def drape(meshes, d, p, n, edges, h, paint, zebras):
         y = np.interp(t, d, h) + 0.012
         vertices = np.column_stack([x, y, z, w / 7, t / 7])
         meshes[color] = [vertices.astype("<f4").tobytes()]
+
+
+def drape_triangles(meshes, surface, paint):
+    """Cut markings against the actual road facets and interpolate their heights.
+
+    On a junction a line can run in any direction across several triangles.
+    Sampling the DTM again there would bury paint or leave it floating.
+    """
+    vertices = np.frombuffer(surface, dtype="<f4").reshape(-1, 3, 5)
+    triangles = vertices[:, :, [0, 2]].astype(float)
+    shapes = geo.polygons(triangles)
+    usable = geo.area(shapes) > 1e-7
+    for color, layer in paint.items():
+        selected = np.flatnonzero(usable & geo.intersects(shapes, layer))
+        pieces = geo.intersection(shapes[selected], layer)
+        parts, indices = geo.get_parts(
+            geo.constrained_delaunay_triangles(pieces), return_index=True
+        )
+        if not len(parts):
+            continue
+        xy = geo.get_coordinates(parts).reshape(-1, 4, 2)[:, :3]
+        source = selected[indices]
+        tri = triangles[source]
+        altitude = vertices[source, :, 1].astype(float)
+        slope = np.linalg.solve(
+            tri[:, 1:] - tri[:, :1], (altitude[:, 1:] - altitude[:, :1])[:, :, None]
+        )
+        y = altitude[:, :1] + ((xy - tri[:, :1]) @ slope)[:, :, 0]
+        xy = xy.reshape(-1, 2)
+        data = np.column_stack([xy[:, 0], y.ravel() + 0.012, xy[:, 1], xy / 7])
+        meshes[color].append(data.astype("<f4").tobytes())

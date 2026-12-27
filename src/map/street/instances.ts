@@ -5,7 +5,7 @@ export type Instance = [T.Matrix4, T.Color];
 // One draw per block of the street. The camera and the sun's shadow then
 // skip whatever is out of view instead of drawing the full route.
 export function instances(
-  scene: T.Scene,
+  scene: T.Object3D,
   geometry: T.BufferGeometry,
   material: T.Material,
   items: Instance[],

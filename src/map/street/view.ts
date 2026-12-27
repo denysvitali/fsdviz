@@ -17,7 +17,7 @@ root.innerHTML = `
     <button id="reset">Ahead</button>
   </div>
   <a id="compare" class="glass" target="_blank" rel="noopener noreferrer">Google Street View ↗</a>
-  <div id="credit">© swisstopo · Mapterhorn · MU Cantone Ticino · OpenStreetMap contributors</div>`;
+  <div id="credit">© swisstopo · Mapterhorn · MU Cantone Ticino · UST, Registro federale degli edifici e delle abitazioni · OpenStreetMap contributors</div>`;
 const canvas = document.querySelector("canvas")!;
 const renderer = new T.WebGLRenderer({ canvas, antialias: true });
 renderer.shadowMap.enabled = true;

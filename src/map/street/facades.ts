@@ -2,8 +2,8 @@ import * as T from "three";
 
 // [building, base, eave, level roofline, x and z along the foot of the wall], in metres.
 export type Facade = [number, number, number, number, number[]];
-// [pitched roof, aerial roof colour where a photo covers it]
-export type Building = [number, [number, number, number] | null];
+// [pitched, surveyed roof colour, registered storeys, estimated wall finish]
+export type Building = [number, [number, number, number] | null, number, string];
 
 export const PALAZZO = 0,
   STUCCO = 1,
@@ -31,11 +31,33 @@ export function pick<V>(list: V[], r: number) {
 
 // Fit whole bays and storeys to one surveyed wall. The shader and the
 // geometry in front of it both read this, so they always line up.
-export function design([building, base, eave, , path]: Facade, pitched: boolean, street: boolean) {
+export function design(
+  [building, base, eave, , path]: Facade,
+  pitched: boolean,
+  street: boolean,
+  floors = 0,
+  finish = "",
+) {
   let length = 0;
-  for (let i = 2; i < path.length; i += 2) length += Math.hypot(path[i] - path[i - 2], path[i + 1] - path[i - 1]);
+  for (let i = 2; i < path.length; i += 2)
+    length += Math.hypot(path[i] - path[i - 2], path[i + 1] - path[i - 1]);
   const r = (n: number) => random(building, n);
-  const style = pitched ? (r(1) < 0.55 ? PALAZZO : STUCCO) : r(1) < 0.6 ? MODERN : PLAIN;
+  const stone = finish === "marble" || finish === "masonry";
+  const style = stone
+    ? PLAIN
+    : finish === "office"
+      ? MODERN
+      : finish === "palace" || finish === "hotel"
+        ? PALAZZO
+        : finish === "civic"
+          ? STUCCO
+          : pitched
+            ? r(1) < 0.55
+              ? PALAZZO
+              : STUCCO
+            : r(1) < 0.6
+              ? MODERN
+              : PLAIN;
   const [bay, tall, width, high, sill] = [
     [3.15, 3.7, 1.15, 2.05, 0.75],
     [2.95, 3.25, 1.05, 1.65, 0.8],
@@ -47,10 +69,15 @@ export function design([building, base, eave, , path]: Facade, pitched: boolean,
   // A low annex along the pavement is all ground floor.
   const ground = !grounded ? 0 : height < 5.4 ? Math.max(0, height) : 4.3;
   // Stretch every level a little instead of cutting a window at the roof.
-  const storeys = Math.max(0, Math.round((height - ground) / tall));
+  // A register entry can describe the main building and several annexes.
+  // Use it only when this elevation has room for plausible storeys.
+  const count = floors - Number(ground > 0),
+    step = (height - ground) / count;
+  const storeys =
+    grounded && step >= 2.65 && step <= 4.45 ? count : Math.max(0, Math.round((height - ground) / tall));
   const storey = storeys ? (height - ground) / storeys : tall;
   const margin = Math.min(0.55, length * 0.1);
-  const bays = height < 2.4 || length < 2 ? 0 : Math.max(1, Math.floor((length - 2 * margin) / bay));
+  const bays = stone || height < 2.4 || length < 2 ? 0 : Math.max(1, Math.floor((length - 2 * margin) / bay));
   const pitch = bays ? (length - 2 * margin) / bays : bay;
   const opening = Math.min(high, storey - 0.75);
   return {
@@ -69,7 +96,7 @@ export function design([building, base, eave, , path]: Facade, pitched: boolean,
     high: opening,
     sill: Math.min(sill, storey - opening - 0.3),
     shops: ground > 2.7 && (street || r(2) < 0.35),
-    wall: pick(walls[style], r(3)),
+    wall: finish === "marble" ? 0x48695f : finish === "masonry" ? 0xd5c6b3 : pick(walls[style], r(3)),
     shutter: style === PALAZZO || (style === STUCCO && r(4) < 0.85) ? pick(shutters, r(5)) : undefined,
     seed: r(6),
   };
@@ -257,7 +284,13 @@ vec3 facade(){
 }
 `;
 
-export function facadeMaterial(designs: Design[], rooms: T.Texture, sky: T.Texture, skyTurn: number, sun: T.Vector3) {
+export function facadeMaterial(
+  designs: Design[],
+  rooms: T.Texture,
+  sky: T.Texture,
+  skyTurn: number,
+  sun: T.Vector3,
+) {
   const material = new T.MeshStandardMaterial({ roughness: 0.92 });
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
@@ -286,10 +319,7 @@ export function facadeMaterial(designs: Design[], rooms: T.Texture, sky: T.Textu
           "#include <map_fragment>",
           "wallNormal=vOut; mirror=vec3(0.); shine=0.;\ndiffuseColor.rgb=facade();",
         )
-        .replace(
-          "#include <normal_fragment_maps>",
-          "normal=normalize((viewMatrix*vec4(wallNormal,0.)).xyz);",
-        )
+        .replace("#include <normal_fragment_maps>", "normal=normalize((viewMatrix*vec4(wallNormal,0.)).xyz);")
         .replace("#include <emissivemap_fragment>", "totalEmissiveRadiance+=mirror*shine;");
   };
   return material;

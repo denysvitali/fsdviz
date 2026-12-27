@@ -103,6 +103,7 @@ class BuildingTests(unittest.TestCase):
         import gzip
         import struct
         import zipfile
+
         from buildings import build
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -175,6 +176,7 @@ class FacadeTests(unittest.TestCase):
 class StreetTests(unittest.TestCase):
     def test_published_street(self):
         import gzip
+
         import numpy as np
         from riva import survey
 
@@ -221,7 +223,7 @@ class StreetTests(unittest.TestCase):
 
         import numpy as np
         from markings import crossings, sample_road
-        from riva import K, OX, OZ, stations, survey
+        from riva import OX, OZ, K, stations, survey
 
         public = Path(__file__).resolve().parents[2] / "public"
         road = survey(next((public / "surfaces").glob("*/8599-5828.pbf")))
@@ -245,7 +247,7 @@ class StreetTests(unittest.TestCase):
         for name, count in header["meshes"].items():
             if name in ("white", "yellow", "asphalt"):
                 xyz = data[start : start + count][:, [0, 2]].reshape(-1, 3, 2)
-                layers[name] = geo.union_all(geo.polygons(xyz), grid_size=0.0001)
+                layers[name] = geo.union_all(geo.polygons(xyz))
             start += count
         # Float32 endpoints and the overlay grid can leave submillimetre slivers.
         asphalt = layers["asphalt"].buffer(0.001)
