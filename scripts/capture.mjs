@@ -1,6 +1,6 @@
 // Local, serverless capture of the AP view. Run pnpm run capture --help.
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pwCore from "playwright-core/lib/coreBundle";
@@ -139,6 +139,7 @@ async function capture(o) {
     if (failure) throw failure;
     await page.setInputFiles("input", recording);
     const duration = await page.evaluate((opts) => window.openCapture(opts), {
+      crossings: scenery && process.env.FSDVIZ_CROSSINGS ? readFileSync(process.env.FSDVIZ_CROSSINGS, "utf8") : undefined,
       width, height, view: o.view, driven: o.path === "driven", background: o.background, detail: o.detail, night: o.night, hills: !!o.hills, offline: !scenery, links: !!(o.links || o.streetview),
     });
     const schedule = plan(o, duration);

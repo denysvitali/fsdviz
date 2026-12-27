@@ -16,9 +16,14 @@ async function request(box) {
   requests++;
   await delay(Math.max(0, next - Date.now()));
   next = Date.now() + 2000;
-  const data = `[out:json][timeout:15][bbox:${box}];
-    (node[highway=crossing];way[footway=crossing];way[path=crossing];
-     way[building];rel[building][type=multipolygon];way[highway][tunnel];way[highway][covered];);
+  // Bbox queries can miss a long tunnel with no vertex inside.
+  // The around filter tests the segment too. Use the same rounded area.
+  const [s, w, n, e] = box.split(",").map(Number);
+  const edge = `around:10,${s},${w},${s},${e},${n},${e},${n},${w},${s},${w}`;
+  const data = `[out:json][timeout:15];
+    (node[highway=crossing](${box});way[footway=crossing](${box});way[path=crossing](${box});
+     way[building](${box});rel[building][type=multipolygon](${box});
+     way[highway][tunnel](${box});way[highway][tunnel](${edge});way[highway][covered](${box}););
     out geom;`;
   const response = await fetch("https://overpass-api.de/api/interpreter", {
     method: "POST", body: new URLSearchParams({ data }), headers: { "User-Agent": "fsdviz-audit/1.0" },
@@ -98,31 +103,42 @@ function features(elements, xy, within) {
       incomplete++;
       continue;
     }
-    if (!e.bounds && !parts.some(line => line.some(within))) continue;
+    // A tunnel can cross the entire box between two vertices.
+    if (!e.bounds && !passage && !parts.some(line => line.some(within))) continue;
     const lines = parts.map(line => line.map(xy));
     if (building && e.type !== "node") {
       if (closed(lines)) buildings.push({ id, lines });
       else incomplete++;
     }
     if (crossing) crossings.push({ id, line: lines[0], paint: markings(tags) });
-    if (passage) passages.push(lines[0]);
+    if (passage && !["footway", "cycleway", "path", "steps"].includes(tags.highway))
+      passages.push({ id, line: lines[0], tunnel: tags.tunnel === "yes" });
   }
   return { buildings, passages, crossings, incomplete };
 }
 
 function overlaps(path, buildings, passages, result) {
+  // In a long tunnel the fix can drift onto the buildings above.
+  // Keep evidence of these overlaps, including ambiguous parallel roads.
+  const travel = distance(path[0], path.at(-1));
+  const parallel = passages.filter(c => c.tunnel && travel >= 15 && path.every(p => toLine(p, c.line) <= 10));
   for (const { id, lines } of buildings) {
     const hits = [];
     for (const p of path) {
       if (!inside(p, lines)) continue;
       const depth = Math.min(...lines.map(line => toLine(p, line)));
-      if (depth < 1 || passages.some(line => toLine(p, line) <= 4)) continue;
-      hits.push({ t: p.t, depth });
+      if (depth < 1) continue;
+      const passage = passages.find(c => toLine(p, c.line) <= 4);
+      hits.push({ t: p.t, depth, passage: passage?.id });
     }
     if (!hits.length) continue;
-    const worst = hits.reduce((a, b) => a.depth > b.depth ? a : b);
-    result.buildingHits++;
-    result.evidence.push({ kind: "footprint", id, t: worst.t, depthM: +worst.depth.toFixed(2), samples: hits.length });
+    const open = hits.filter(h => !h.passage);
+    const samples = open.length ? open : hits;
+    const worst = samples.reduce((a, b) => a.depth > b.depth ? a : b);
+    if (open.length) result.buildingHits++;
+    result.evidence.push({ kind: open.length ? "footprint" : "passage", id, t: worst.t,
+      depthM: +worst.depth.toFixed(2), samples: samples.length, passage: worst.passage,
+      parallelTunnel: open.length ? parallel[0]?.id : undefined });
   }
 }
 

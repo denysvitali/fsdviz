@@ -1,7 +1,7 @@
 //! Street-level OSM detail around the car: single trees, lamps, crossings,
 //! hedges, land use and classified roads. Browser only: it comes from the
 //! Overture `base` (z13) and `transportation` (z14) archives. The AP pane
-//! and tiles still loading have none, so every consumer needs a fallback.
+//! can load local crossing nodes. Every consumer needs a fallback.
 //! Coordinates are east/north metres from the tile's centre: place them
 //! with `geo.enu_to_scene(tile.center())`, like the buildings.
 use super::mvt::ground::Areas;
@@ -96,6 +96,8 @@ impl Details {
 /// Decoded tiles near the car, nearest first. `revision` changes with them.
 #[derive(Default)]
 pub struct Nearby {
+    /// Optional local OSM supplement loaded once before the first map.
+    pub marked: std::collections::HashMap<TileId, Rc<Details>>,
     pub tiles: Vec<(TileId, Rc<Details>)>,
     /// Every loaded tile whole, in tile units, also far along the road. None
     /// where there is no data.
@@ -111,4 +113,27 @@ pub struct Nearby {
     /// The tiles at the car are still being fetched or decoded.
     pub pending: bool,
     pub canopy: super::canopy::Canopies,
+}
+
+#[cfg(any(feature = "native", feature = "capture", test))]
+impl Nearby {
+    /// Regional marked crossing nodes in degrees. Roads supply the direction
+    /// and width, just as for a crossing from a street detail tile.
+    pub fn load_marked(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        use crate::analysis::{road_paint::paint_rules, route::local_position};
+        let points: Vec<[f64; 2]> = serde_json::from_slice(data).map_err(|_| "Expected a JSON array of crossing coordinates")?;
+        let mut tiles = std::collections::HashMap::<TileId, Details>::new();
+        for [lat, lon] in points {
+            if lat.abs() > 85. || lon.abs() > 180. { return Err("Crossing outside map bounds"); }
+            let point = (lat.to_radians(), lon.to_radians());
+            let id = TileId::containing(point.0, point.1, 14);
+            let (x, y) = local_position(id.center(), point);
+            tiles.entry(id).or_default().crossings.push(Crossing {
+                at: [x as f32, y as f32], yellow: paint_rules(Some(point)).yellow_crossings,
+                zebra: true, island: false, signals: false,
+            });
+        }
+        self.marked = tiles.into_iter().map(|(id, tile)| (id, Rc::new(tile))).collect();
+        Ok(())
+    }
 }

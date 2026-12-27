@@ -60,8 +60,22 @@ test("one rounded box query per area, with local extracts taking precedence", as
     expect(fetch).not.toHaveBeenCalled();
     await Promise.all([compareMap(frames, { online: true }), compareMap(frames, { online: true })]);
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch.mock.calls[0][1].body.get("data")).toContain("[bbox:47.375,8.539,47.377,8.541]");
+    expect(fetch.mock.calls[0][1].body.get("data")).toContain("(47.375,8.539,47.377,8.541)");
   } finally {
     fetch.mockRestore();
   }
+});
+
+test("long tunnels crossing a box explain overlaps but parallel tunnels only annotate them", async () => {
+  const path = [frame(-10, 0), frame(0, 1), frame(10, 2)];
+  const house = way(1, { building: "yes" }, square(6));
+  const tunnel = y => way(2, { highway: "trunk", tunnel: "yes" }, [point(-300, y), point(300, y)]);
+  expect(await run(path, house, tunnel(2))).toMatchObject({
+    buildingHits: 0, evidence: [{ kind: "passage", passage: "way/2" }],
+  });
+  expect(await run(path, house, tunnel(8))).toMatchObject({
+    buildingHits: 1, evidence: [{ kind: "footprint", parallelTunnel: "way/2" }],
+  });
+  const footway = way(3, { highway: "footway", tunnel: "yes" }, [point(-20), point(20)]);
+  expect((await run(path, house, footway)).buildingHits).toBe(1);
 });

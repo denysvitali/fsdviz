@@ -20,7 +20,7 @@ use super::live_lanes::Fit;
 use crate::analysis::junction_paint::GiveWay;
 use crate::analysis::lane_fit;
 use crate::analysis::lane_strokes::{paint, Setting};
-use crate::analysis::crossings::{Crossings, Stripe};
+use crate::analysis::crossings::{Crossings, Stripe, Zebra};
 use crate::analysis::parking::{marks::Mark, tracer::Trace};
 use crate::analysis::markings::{cycle_lanes, seams, strokes, trace_packet, Line, LineMatch, Paint, Stroke, SEAM_REACH};
 use crate::analysis::line_class::{ShortDashes, Votes, SPAN};
@@ -344,6 +344,8 @@ pub struct PaintSource<'a> {
 /// Lines from `live_lanes`, eased over from the fit before.
 #[derive(Clone, Copy)]
 pub struct Pooled<'a> {
+    pub car: &'a PoseSample,
+    pub zebras: &'a [Zebra],
     pub fit: &'a Fit,
     pub before: Option<&'a Fit>,
     /// The lines seen in short dashes lately.
@@ -536,6 +538,9 @@ impl PaintSlot {
         if let (Some(k), Some(scan)) = (key, key_scan) {
             if confirm {
                 bars = crossings.live(log, tl, k, &lines, scratch);
+                if let Some(p) = fitted {
+                    crossings.fill_mapped(p.zebras, p.car, &p.fit.origin, &mut bars);
+                }
                 for stripe in &bars {
                     bar(&mut out, stripe, rules);
                 }

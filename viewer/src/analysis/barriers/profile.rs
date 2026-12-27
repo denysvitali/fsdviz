@@ -10,7 +10,10 @@ use std::collections::VecDeque;
 pub(super) const SCANS: usize = 4;
 /// Don't borrow from across a break in the scans, or from the far side
 /// of a narrow island. Metres, seconds.
-const REACH: f32 = 0.65;
+const REACH: f32 = 1.5;
+// A nearby low edge can guide the position of the curb. A face or a
+// change of classification still needs a tight match.
+const CLOSE: f32 = 0.65;
 // Fits are a metre apart. Two metres can take several seconds at
 // a junction. Memory separately resets on a break in the pose plane.
 const AGE: f64 = 4.;
@@ -35,7 +38,7 @@ impl Profile {
         Self { corner, time, rows }
     }
 
-    /// Match the perpendicular foot, never the nearest post. A new scan
+    /// Intersect the normal of the new line with the old one. A new scan
     /// usually resamples the line at a different phase. The direction is
     /// significant because land always lies on the same side.
     fn sample(&self, corner: [i32; 2], at: Vec2, along: Vec2) -> Option<Lip> {
@@ -49,8 +52,11 @@ impl Profile {
                 for &[a, b] in &self.rows[row * SIDE + col] {
                     let d = b.at - a.at;
                     let len = d.length_squared();
-                    if len < 1e-5 || d.dot(along) < 0.8 * len.sqrt() { continue; }
-                    let t = (p - a.at).dot(d) / len;
+                    let span = d.dot(along);
+                    if len < 1e-5 || span < 0.8 * len.sqrt() { continue; }
+                    // Projecting onto each old segment leaves holes at
+                    // bends: neither perpendicular foot lies on its segment.
+                    let t = (p - a.at).dot(along) / span;
                     if !(0. ..=1.).contains(&t) { continue; }
                     let foot = a.at + d * t;
                     let off = foot.distance_squared(p);
@@ -83,7 +89,10 @@ impl Recent {
             let a = self.0.pop_front().unwrap();
             let b = &self.0[0];
             if time - a.time <= AGE {
+                let mut shifts = vec![];
                 for line in lines.iter_mut().filter(|l| l.len() >= 3) {
+                    shifts.clear();
+                    shifts.resize(line.len(), Vec2::ZERO);
                     // Keep joints and the closing point of an island intact.
                     let mut start = line[0].at;
                     for i in 1..line.len() - 1 {
@@ -91,13 +100,31 @@ impl Recent {
                         let along = (line[i + 1].at - start).normalize_or_zero();
                         start = p.at;
                         if p.sure < 0.5 { continue; }
-                        let Some(first) = a.sample(corner, p.at, along) else { continue };
                         let Some(last) = b.sample(corner, p.at, along) else { continue };
-                        // Keep a correction small and across the edge. A
-                        // translating or turning car never drags its kerb.
+                        let first = a.sample(corner, p.at, along);
                         let normal = along.perp();
-                        let offset = ((first.at + last.at - 2. * p.at).dot(normal) / 3.).clamp(-0.15, 0.15);
-                        p.at += normal * offset;
+                        let offset = |q: Lip| (q.at - p.at).dot(normal);
+                        let close = |q: Lip| offset(q).abs() <= CLOSE;
+                        let low = |q: Lip| q.height <= 0.3;
+                        // A genuine step reaches its new position on the
+                        // third fit. A single bad fit is shared across the
+                        // three, even if the oldest cannot see the edge yet.
+                        if low(p) && low(last) {
+                            let shift = match first.filter(|&q| low(q)) {
+                                Some(q) => (offset(last) + offset(q)) / 3.,
+                                None => offset(last) / 2.,
+                            };
+                            // The summed grid is centred on the rear axle.
+                            // Beside the body, prioritise the current fit:
+                            // an old curb must not slide under the vehicle.
+                            let far = ((p.at.length() - 4.) / 4.).clamp(0., 1.);
+                            let limit = 0.15 + 0.5 * far;
+                            shifts[i] = normal * shift.clamp(-limit, limit);
+                        }
+                        let Some(first) = first.filter(|&q| close(q) && close(last)) else { continue };
+                        if !low(p) || !low(last) || !low(first) {
+                            shifts[i] = normal * ((offset(first) + offset(last)) / 3.).clamp(-0.15, 0.15);
+                        }
                         // Wait for a second observation before reclassifying
                         // a continuous kerb or erasing a continuous face. An
                         // opening in the outline itself is always respected.
@@ -111,6 +138,14 @@ impl Recent {
                             p.tall = mix(p.tall, first.tall, last.tall);
                         }
                         line[i] = p;
+                    }
+                    // Taper corrections toward corners and openings. Never
+                    // pull an unmatched point or move along the road.
+                    for (p, w) in line[1..].iter_mut().zip(shifts.windows(3)) {
+                        let length = w[1].length_squared();
+                        if length == 0. { continue; }
+                        let mean = w[1] * 0.5 + (w[0] + w[2]) * 0.25;
+                        p.at += w[1] * (mean.dot(w[1]) / length).clamp(0., 1.);
                     }
                 }
             }
@@ -159,6 +194,45 @@ mod tests {
         assert_eq!(seen[7], (true, Face::Wall));
         assert_eq!(seen[11], (false, Face::Edge));
         assert_eq!(seen[8..], play(6, &observations[6..])[2..]);
+    }
+
+    #[test]
+    fn a_bend_has_no_hole_between_the_two_projections() {
+        let line = [(-0.5, 0.6), (0., 0.5), (0.5, 0.6)].map(|(x, y)| Lip {
+            at: Vec2::new(x, y), sure: 1., ..Default::default()
+        });
+        let profile = Profile::new([0; 2], 0., &[line.to_vec()]);
+        let sample = profile.sample([0; 2], Vec2::ZERO, Vec2::X).unwrap();
+        assert_eq!(sample.at, Vec2::new(0., 0.5));
+        assert!(profile.sample([0; 2], Vec2::ZERO, Vec2::NEG_X).is_none());
+    }
+
+    #[test]
+    fn a_one_metre_outlier_is_spread_but_a_confirmed_step_settles() {
+        let mut recent = Recent::default();
+        let mut measured = vec![];
+        for (i, x) in [0., 0., 1., 0., 0., 0., 1., 1., 1.].into_iter().enumerate() {
+            let (_, mut line) = edge(i as i32, 0.1);
+            for p in &mut line { p.at = Vec2::new(x, p.at.y + 12.); }
+            let mut lines = [line];
+            recent.update([0; 2], i as f64 * 0.2, &mut lines);
+            measured.push(lines[0][12].at.x);
+        }
+        assert!(measured.windows(2).all(|w| (w[0] - w[1]).abs() < 0.36));
+        assert!(measured[..6].iter().all(|&x| x < 0.36));
+        assert_eq!(measured[8], 1.);
+    }
+
+    #[test]
+    fn the_latest_edge_dominates_next_to_the_car() {
+        let mut recent = Recent::default();
+        for i in 0..3 {
+            let (_, mut line) = edge(i, 0.1);
+            for p in &mut line { p.at.x = if i == 2 { 1.8 } else { 1. }; }
+            let mut lines = [line];
+            recent.update([0; 2], f64::from(i) * 0.2, &mut lines);
+            if i == 2 { assert!(lines[0][12].at.x >= 1.64); }
+        }
     }
 
     #[test]

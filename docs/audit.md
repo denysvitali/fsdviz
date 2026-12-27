@@ -29,7 +29,18 @@ The seed defaults to a fresh random value. The same seed, sample count and file 
 The worker streams the same live window as capture and measures 50 frames per interval at 10 Hz. No later packets enter the scene. The first second before a sample warms the lane history where available. The worker completes each lane fit without a GPU frame budget. It examines geometry before shading, occlusion and online map alignment.
 
 - **Curbs** measure blended low roadside outlines across fixed sections in local pose coordinates. A jump is a frame with at least 0.5 m lateral change. A reversal counts a return of at least 0.5 m after an excursion of at least 0.5 m. Counts are per frame across all probes. A lost edge, large displacement beyond the 2 m search or pose gap can break tracking. Check the frame and comparison counts.
-- **Footprints** flag the registered axle at least 1 m inside a mapped building away from known passages. GPS drift, indoor parking, bridges and the viewer's wall adjustments can explain a hit. An illustrative house or a wall shifted into the street can escape this test.
+- **Footprints** flag the registered axle at least 1 m inside a mapped building away from known passages. Overlaps within 4 m of a mapped road passage appear as passage evidence. A nearby tunnel within 10 m along at least 15 m of travel is noted separately on remaining hits. GPS drift, indoor parking, bridges and the viewer's wall adjustments can explain a hit. An illustrative house or a wall shifted into the street can escape this test.
 - **Crossings** compare inferred stripe rows with mapped crossings within 8 m. Nearby marked paint supports location only. Check [marking tags](https://wiki.openstreetmap.org/wiki/Key:crossing:markings) for style. A mapped unmarked crossing is stronger counterevidence than an absent tag. Mapped paint within 3 m of the path without a corresponding row is flagged only with mask coverage. The check excludes parking paint and map-added stripes.
 
 Inspect suspicious intervals with [capture](viewer.md#capture-the-car-view), e.g. `mise exec -- pnpm run capture "$file" --video 30:35 --offline`. For mapped buildings use `--background osm` instead of `--offline` if sharing the area is acceptable. Compare the same intervals before and after renderer changes.
+
+## Local crossing detail for the car and capture
+
+OpenFreeMap omits many crossing nodes. The car and capture can supplement its roads with a regional [OpenStreetMap](https://www.openstreetmap.org/copyright) extract. Use the same regional PBF as the audit and a recent Python osmium (4.x). Generate the file outside the checkout.
+
+```sh
+python3 scripts/audit-osm.py --crossings region.osm.pbf > "$HOME/crossings.json"
+FSDVIZ_CROSSINGS="$HOME/crossings.json" mise exec -- pnpm run capture "$file" --background map --at 30
+```
+
+Set the same environment variable to a readable local file when starting the native viewer. The file contains marked crossing nodes as latitude and longitude pairs in degrees. Generate it again after map updates. Use a regional extract small enough to keep in memory. The viewer reads it once at startup and matches the points to loaded vector roads. It cannot supply a missing street or verify the current paint. The browser gets street detail separately from Overture. The audit continues to measure sensor rows on their own, so mapped paint cannot confirm itself.

@@ -101,7 +101,10 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
     let mut changed = false;
     let mut old = std::mem::take(tiles);
     for &plan in &plans {
-        let near = details_of(plan.tile, details);
+        let mut near = details_of(plan.tile, details);
+        if let Some(local) = details.marked.get(&plan.tile) {
+            near.push((plan.tile, Rc::clone(local)));
+        }
         let kept = old.iter().position(|t| t.id == plan.tile).map(|i| old.swap_remove(i));
         let next: Vec<_> = plans.iter().copied().filter(|p| {
             p.tile != plan.tile && p.tile.z == plan.tile.z && p.tile.x.abs_diff(plan.tile.x) < 2 && p.tile.y.abs_diff(plan.tile.y) < 2
@@ -138,6 +141,22 @@ pub fn refresh<'a>(tiles: &mut Vec<Tile>, plans: impl Iterator<Item = &'a Plan>,
 mod tests {
     use super::*;
     use crate::render::layers::street_map::network::tests::road;
+
+    #[test]
+    fn local_crossings_follow_the_coarse_road() {
+        let id = TileId::containing(47.3769_f64.to_radians(), 8.5417_f64.to_radians(), 14);
+        let (lat, lon) = id.center();
+        let mut near = Nearby::default();
+        let data = format!("[[{},{}]]", lat.to_degrees(), lon.to_degrees());
+        near.load_marked(data.as_bytes()).unwrap();
+        assert!(near.load_marked(b"[[99,0]]").is_err());
+        let mut plan = Plan::new(id, &Default::default());
+        plan.roads = vec![road(Class::Residential, false, &[[-50., 0.], [50., 0.]])];
+        let mut tiles = vec![];
+        refresh(&mut tiles, std::iter::once(&plan), &near);
+        assert!(tiles[0].coarse);
+        assert_eq!(tiles[0].network.zebras.len(), 1);
+    }
 
     #[test]
     fn only_new_details_rebuild_a_tile_and_replace_its_roads() {

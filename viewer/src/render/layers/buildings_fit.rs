@@ -645,11 +645,16 @@ impl TileFit {
             for w in line.windows(2) {
                 let [a, b] = [w[0], w[1]].map(Vec2::from);
                 let steps = (a.distance(b) / half).ceil().max(1.);
-                for k in 0..=steps as u32 {
-                    let p = a.lerp(b, k as f32 / steps).to_array();
-                    plan.near(p, half, |id| if !plan.has_passage(id) && plan.distance(id, p) < half {
-                        self.stands.entry(id).or_default().gone = true;
+                let mut start = a;
+                for k in 1..=steps as u32 {
+                    let end = a.lerp(b, k as f32 / steps);
+                    let mid = (start + end) * 0.5;
+                    plan.near(mid.into(), half + start.distance(mid), |id| {
+                        if !plan.has_passage(id) && plan.in_tube(id, start, end, half) {
+                            self.stands.entry(id).or_default().gone = true;
+                        }
                     });
+                    start = end;
                 }
             }
         }

@@ -263,7 +263,13 @@ impl Scene {
     /// Fetch scenery tiles through `source` (the controller's pipe).
     #[cfg(feature = "native")]
     pub fn set_scenery(&self, source: Box<dyn crate::scenery::TileSource>) {
-        self.renderer.borrow_mut().scenery = crate::scenery::Scenery::new(source, crate::scenery::Limits::NATIVE);
+        let mut scenery = crate::scenery::Scenery::new(source, crate::scenery::Limits::NATIVE);
+        if let Some(path) = std::env::var_os("FSDVIZ_CROSSINGS") {
+            let result = std::fs::read(path).map_err(|_| "Cannot read crossing file")
+                .and_then(|data| scenery.details.load_marked(&data));
+            if let Err(error) = result { eprintln!("FSDVIZ_CROSSINGS: {error}"); }
+        }
+        self.renderer.borrow_mut().scenery = scenery;
     }
 
     #[cfg(feature = "native")]

@@ -525,3 +525,19 @@ fn a_lane_correction_survives_passing_the_corner_but_not_a_seek() {
     fit.restart();
     assert_eq!(north(&fit, 1), [0.]);
 }
+
+#[test]
+fn tunnel_clears_a_corner_between_sections_before_the_first_draw() {
+    let plan = plan(&[
+        ([1.9, 3.8], [2.1, 8.], 0.), // outside both end discs
+        ([1.9, -8.], [2.1, -4.1], 0.), // clear of the lining
+        ([-3., -3.], [0., 3.], 0.),
+    ]);
+    let tube = Tube { half: 4., line: vec![[0., 0.], [4., 0.]] };
+    let mut fit = TileFit::default();
+    fit.bury(&plan, &off(0.), 1, &[tube]);
+    fit.ease(Some(1. / 60.));
+    let mut texels = [0; 12];
+    fit.texels(&mut texels);
+    assert_eq!([texels[2], texels[6], texels[10]], [0, 255, 0]);
+}

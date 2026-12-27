@@ -21,6 +21,7 @@ use self::roof::End;
 use crate::scenery::mvt::overture::Use;
 use crate::scenery::mvt::{self, Buildings};
 use crate::scenery::{details::Class, street::Line, TileId};
+use glam::Vec2;
 use std::ops::Range;
 
 /// Chunks per tile side (z14: 70–190 m each).
@@ -380,6 +381,16 @@ impl Plan {
             }
         }
         least.sqrt()
+    }
+
+    /// A tunnel section no longer than its half width. The two end
+    /// discs cover any edge crossing the centreline. A corner can poke
+    /// between the discs, so also test vertices against the whole section.
+    pub fn in_tube(&self, id: u32, a: Vec2, b: Vec2, half: f32) -> bool {
+        self.distance(id, a.into()) < half || self.distance(id, b.into()) < half ||
+            self.rings[self.parts[id as usize].rings.clone()].iter().any(|ring| {
+                self.points[ring.clone()].iter().any(|&p| segment_distance_squared(p, a.into(), b.into()) < half * half)
+            })
     }
 
     /// Distance from `p` to the nearest footprint, `reach` at most.

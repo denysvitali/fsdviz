@@ -31,7 +31,7 @@ use super::road_maps::{self, RoadMaps, SharedCpuMaps, SharedMaps};
 use super::road_wear::WearGpu;
 use crate::analysis::crossings::Crossings;
 use crate::analysis::footprints::footprints;
-use crate::analysis::manoeuvre::manoeuvring;
+use crate::analysis::manoeuvre::{departure_weight, manoeuvring};
 use crate::analysis::pose::{relative, PoseSample};
 use crate::analysis::read_ahead::next_request;
 use crate::analysis::relief::{Frustum, ReliefLayer, ReliefMesh};
@@ -322,7 +322,7 @@ impl Road {
 
     /// The lines at the live edge, pooled from the scans so far. False where
     /// there are none to pool: then the packet's own are drawn.
-    fn live_paint(&mut self, kit: &Kit, p: &mut RoadPainter, f: &Frame, pose: &PoseSample, newest: &Key, changed: &mut bool) -> bool {
+    fn live_paint(&mut self, r: &mut Renderer, p: &mut RoadPainter, f: &Frame, pose: &PoseSample, newest: &Key, changed: &mut bool) -> bool {
         /// Metres of road behind that tell a cycle lane by its dashes.
         const KNOWN: f64 = 80.;
         let (Some(a), log, tl) = (self.analysis.as_mut(), f.log, &self.timeline) else { return false };
@@ -331,17 +331,24 @@ impl Road {
         let fit = fit.clone();
         if new || !front.fitted {
             let explicit = f.layers.has(Toggle::Crossings);
-            let confirm = !explicit && !f.layers.has(Toggle::Parking) && manoeuvring(log, f.time) == 0.;
+            let confirm = !explicit && !f.layers.has(Toggle::Parking) && departure_weight(log, f.time) == 0.;
             let crossing = fit.key.filter(|k| confirm || explicit && log.raster.value(tl.scan(k).raster as usize).feature.is_some());
             let run = crate::analysis::pose::through(&log.poses, f.time);
             let run = &run[run.iter().rposition(|p| p.gap).unwrap_or(0)..];
             let dashes = [laid::short_dashes(log, run, pose.meters - KNOWN..pose.meters)];
+            // Use only detail already fetched for this frame. The street map
+            // hides its generic paint on the scanned road, even on a miss.
+            let zebras = if confirm && crossing.is_some() && f.layers.has(Toggle::RealBuildings) {
+                r.scenery.geo(&log.route, f.poses, Some(pose), f.time)
+                    .filter(|g| g.quality >= 0.5 && g.presence >= 1.)
+                    .map_or_else(Vec::new, |geo| r.street_map.zebras(&geo))
+            } else { vec![] };
             let src = PaintSource {
                 log, tl, averages: &mut a.averages, crossings: &mut a.crossings, confirm, rules: self.rules, scratch: &mut a.scratch, seam: None,
-                fitted: Some(Pooled { fit: &fit, before: self.lanes.before(), dashes: &dashes }),
+                fitted: Some(Pooled { car: pose, zebras: &zebras, fit: &fit, before: self.lanes.before(), dashes: &dashes }),
             };
             let points = fit.key.and_then(|k| tl.scan(&k).points).or(Some(0));
-            front.update(kit, src, points, Some(fit.origin), None, crossing.as_ref());
+            front.update(&p.kit, src, points, Some(fit.origin), None, crossing.as_ref());
             *changed = true;
         }
         front.uniform_value.place = FlatUniform::place(relative(Some(&fit.origin), Some(pose)));
@@ -517,9 +524,10 @@ impl Road {
 
     /// scene.ts's paint half: per slot, the nearer scan's lines (or the
     /// live packet's) and its crossings.
-    fn paint(&mut self, kit: &Kit, p: &mut RoadPainter, f: &Frame, pose: Option<&PoseSample>, pair: Option<Brackets>) -> bool {
+    fn paint(&mut self, r: &mut Renderer, p: &mut RoadPainter, f: &Frame, pose: Option<&PoseSample>, pair: Option<Brackets>) -> bool {
         let log = f.log;
         if f.layers.has(Toggle::SignalsOnly) {
+            let kit = &p.kit;
             // Use separate slots for live splines and unconnected samples.
             // No historical paint, inferred styles, gap filling or dash spacing.
             let lanes = f.layers.has(Toggle::Lanes) || f.layers.has(Toggle::Boundaries);
@@ -548,8 +556,9 @@ impl Road {
         let lanes = f.layers.has(Toggle::Lanes);
         let mut changed = false;
         if let (Some(pose), Some(pair), true) = (pose, pair, f.live_edge && lanes && !f.layers.raw_raster() && !f.layers.has(Toggle::Boundaries)) {
-            if self.live_paint(kit, p, f, pose, &pair.b, &mut changed) { return changed; }
+            if self.live_paint(r, p, f, pose, &pair.b, &mut changed) { return changed; }
         }
+        let kit = &p.kit;
         let Some(a) = self.analysis.as_mut() else { return false };
         let tl = &self.timeline;
         let rear = pair.and_then(|_| tl.rear_window(pose));
@@ -568,7 +577,7 @@ impl Road {
             let confirm = !explicit && f.live_edge && !history && !f.layers.raw_raster()
                 && !f.layers.has(Toggle::Boundaries) && !f.layers.has(Toggle::Parking)
                 && source.is_some_and(|i| !log.points.packets.items(i as usize).is_empty())
-                && manoeuvring(log, f.time) == 0.;
+                && departure_weight(log, f.time) == 0.;
             let crossing = key.filter(|_| confirm || (explicit && scan.is_some_and(|s| log.raster.value(s.raster as usize).feature.is_some())));
             // Never project live paint into an unrelated historical scan.
             let paint_points = source.or(if !history && lanes && crossing.is_none() { points } else { None });
@@ -832,7 +841,7 @@ impl SceneLayer for Road {
             changed |= p.wear.visible && p.wear.update(&kit, f.log, f.time, section, pose.as_ref());
             let drawn = laid.is_some_and(|pose| Self::lay(&self.laid, &kit, &mut p, f, &pose, self.rules, &mut changed));
             if !drawn {
-                changed |= self.paint(&kit, &mut p, f, pose.as_ref(), pair);
+                changed |= self.paint(r, &mut p, f, pose.as_ref(), pair);
             }
             let Some(analysis) = self.analysis.as_ref() else { return };
             self.seen = None;

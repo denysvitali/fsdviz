@@ -602,6 +602,8 @@ impl SceneLayer for RealBuildings {
         };
         // Leave a margin before the next chunk needs to be resident.
         let window_range = if f.quality == Quality::Full { (radius as f32 - 20.).max(300.) } else { 0. };
+        let drawn = fade >= MIN_FADE;
+        let tubes = if drawn { self.overpasses.tubes() } else { vec![] };
         let mut cover = Vec::new();
         for t in &mut self.tiles {
             let model = geo.enu_to_scene(t.id.center());
@@ -612,6 +614,9 @@ impl SceneLayer for RealBuildings {
                 Data::Planned(plan) => {
                     cover.push((t.id, to_local, tile_bounds(t.id)));
                     if f.live_edge { t.fit.follow(plan, &to_local, f.poses, &pose); } else { t.fit.settle(plan, &r.driven, !f.playing); }
+                    // A fresh tile must clear the tunnel before its first
+                    // placement and upload, including on a paused seek.
+                    if !tubes.is_empty() { t.fit.bury(plan, &to_local, self.overpasses.revision, &tubes); }
                     if let Some((vehicles, time, since)) = &traffic {
                         t.fit.traffic(plan, &to_local, vehicles, *time, *since);
                     }
@@ -662,7 +667,6 @@ impl SceneLayer for RealBuildings {
             if t.raised.follow(&r.hillside, plan) | t.raised.sink(&self.overpasses, plan) | std::mem::take(&mut t.fit.changed) { p.stand(t.id, &t.fit, &t.raised); }
         }
         self.busy |= self.tiles.iter_mut().any(|t| matches!(&t.data, Data::Planned(plan) if t.raised.prepare(&r.hillside, plan)));
-        let drawn = fade >= MIN_FADE;
         self.cover.borrow_mut().set(if drawn { cover } else { Vec::new() });
         // For the walls the car measures (barriers.rs).
         let mut facades = vec![];
@@ -674,10 +678,6 @@ impl SceneLayer for RealBuildings {
             facades.extend(near.into_iter().filter_map(|id| t.fit.outline(plan, id)).map(|ring| ring.map(|p| to_plane.apply(p.map(f64::from))).collect::<Vec<_>>()));
         }
         r.built.set(facades, if drawn { self.overpasses.soffits(&pose) } else { vec![] });
-        let tubes = if drawn { self.overpasses.tubes() } else { vec![] };
-        for t in self.tiles.iter_mut().filter(|_| !tubes.is_empty()) {
-            if let (Data::Planned(plan), Some(to_local)) = (&t.data, &t.to_local) { t.fit.bury(plan, to_local, self.overpasses.revision, &tubes); }
-        }
         r.built.enclose(tubes);
 
         self.mesh_nearby(&mut p, &signature, car);

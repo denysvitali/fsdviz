@@ -216,6 +216,9 @@ pub struct Works {
     pub galleries: Vec<gallery::Gallery>,
     /// Every tunnel on the map, and which of them we drive through.
     pub tubes: Vec<tunnel::Tunnel>,
+    /// The 3D map alone draws the lining. All backgrounds need the
+    /// tunnel corridor to keep surface buildings off the driven road.
+    lined: bool,
     pub ours: Vec<usize>,
     /// Columns that a measured wall stands in for.
     spare: Vec<Vec2>,
@@ -243,9 +246,8 @@ impl Works {
         let distance = |d: &Deck| d.stations.iter().map(|s| s.at.length()).fold(f32::MAX, f32::min);
         decks.sort_by(|a, b| distance(a).total_cmp(&distance(b)));
         decks.truncate(LIMIT);
-        let tubes = if sink { tubes } else { vec![] };
         let ours = tunnel::ours(&tubes, &streets, route);
-        let mut works = Self { decks, streets, under, level, tubes, ours, ..Self::default() };
+        let mut works = Self { decks, streets, under, level, tubes, ours, lined: sink, ..Self::default() };
         let owned = works.owned(route);
         let turn = if sink { hollow::settle(&mut works.decks, route, &owned) } else { Default::default() };
         ends::ramps(&mut works.decks, &works.streets, route, &owned);
@@ -264,6 +266,10 @@ impl Works {
     /// The tunnels we drive through.
     pub fn tunnels(&self) -> impl Iterator<Item = &tunnel::Tunnel> {
         self.ours.iter().map(|&k| &self.tubes[k])
+    }
+
+    pub fn linings(&self) -> impl Iterator<Item = &tunnel::Tunnel> {
+        self.tunnels().filter(|_| self.lined)
     }
 }
 
@@ -499,7 +505,7 @@ impl Overpasses {
         }
         self.astray = self.off_at(pose);
         let at = self.here(pose).0;
-        self.enclosed = self.works.tunnels().map(|t| t.depth(at)).fold(0., f32::max);
+        self.enclosed = self.works.linings().map(|t| t.depth(at)).fold(0., f32::max);
         // The deck and the land below it go together.
         self.turned = self.works.hollow.as_ref().map_or(0., |h| h.turn.at(meters));
         self.goals.iter_mut().zip(&self.works.decks).for_each(|(s, d)| s.sink(d, self.works.hollow.as_deref(), self.turned));

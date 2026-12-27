@@ -93,6 +93,11 @@ fn opening_theme(mut data: &[u8]) -> Option<bool> {
 
 #[wasm_bindgen]
 impl Capture {
+    /// Optional local index supplied at startup, before any tiles load.
+    pub fn crossings(&self, data: &[u8]) -> Result<(), JsValue> {
+        self.scene.renderer.borrow_mut().scenery.details.load_marked(data).map_err(JsValue::from_str)
+    }
+
     /// Scan just the headers and the end blocks for the recording length.
     pub async fn open(
         blob: web_sys::Blob, canvas: HtmlCanvasElement, overlay: HtmlCanvasElement,

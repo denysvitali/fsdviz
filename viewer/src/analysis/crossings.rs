@@ -173,12 +173,17 @@ pub(crate) fn edged(log: &Log, packet: Option<u32>, bars: &[Stripe]) -> bool {
 
 /// In the live pane, only show a crossing ahead that also occupies the
 /// same part of a second scan. Keep or reject a row of bars together.
-fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
+fn confirmed(stripes: &[Stripe], other: &[u8], to: Relative, dt: f64, fragmented: bool, edges: impl Fn(&[Stripe]) -> bool) -> Vec<Stripe> {
     let supported = |p: &Stripe| {
         let q = p.placed(to);
         let (u, v) = (js_round(COL + q.x * SCALE), js_round(ROW + q.z * SCALE));
-        (0. ..WIDTH as f64).contains(&u) && (0. ..HEIGHT as f64).contains(&v)
-            && other.get(v as usize * WIDTH + u as usize).is_some_and(|&n| n >= 64)
+        if !(0. ..WIDTH as f64).contains(&u) || !(0. ..HEIGHT as f64).contains(&v) { return false; }
+        let (x, y) = (u as usize, v as usize);
+        let hit = |x: usize, y: usize| other.get(y * WIDTH + x).is_some_and(|&n| n >= 64);
+        // The centre texel can be a hole in a fragmented witness. One
+        // cell is less than half the spacing between adjacent bars.
+        hit(x, y) || fragmented && (y.saturating_sub(1)..=(y + 1).min(HEIGHT - 1))
+            .any(|v| (x.saturating_sub(1)..=(x + 1).min(WIDTH - 1)).any(|u| hit(u, v)))
     };
     // The witness can come before or after this scan. The signed
     // interval gives the same turning direction in either case.
@@ -260,11 +265,14 @@ pub struct Crossings {
     seen: Vec<u8>,
     queue: Vec<u32>,
     rows: Vec<Row>,
+    mapped: Vec<(PoseSample, Zebra)>,
+    /// Last fit in its own scan frame, including its own stop-line clipping.
+    candidate: Option<(PoseSample, Vec<Stripe>)>,
 }
 
 impl Default for Crossings {
     fn default() -> Self {
-        Self { seen: vec![0; COUNT], queue: vec![0; COUNT], rows: vec![] }
+        Self { seen: vec![0; COUNT], queue: vec![0; COUNT], rows: vec![], mapped: vec![], candidate: None }
     }
 }
 
@@ -283,6 +291,7 @@ impl Crossings {
     /// crossing against a different, already received mask.
     pub fn live(&mut self, log: &Log, tl: &Timeline, key: &Key, lines: &[Line], mask: &mut [u8]) -> Vec<Stripe> {
         let scan = tl.scan(key);
+        let previous = self.candidate.take();
         let Some(pose) = scan.pose else {
             self.rows.clear();
             return vec![];
@@ -291,17 +300,26 @@ impl Crossings {
             self.rows.clear();
         }
         let feature = |i, mask: &mut [u8]| unpack_channel(log, i as usize, ScanChannel::Feature, mask) == Ok(true);
-        let Some(prev) = witness(tl, key) else {
-            return self.hold(pose, &[]);
-        };
         if !feature(scan.raster, mask) {
             return self.hold(pose, &[]);
         }
         let bars = self.stripes(mask, lines);
-        if bars.is_empty() || !feature(prev.raster, mask) {
-            return self.hold(pose, &[]);
+        let mut fresh = vec![];
+        if let Some(prev) = witness(tl, key) {
+            if bars.is_empty() {
+                // A broad row can break into islands too small to fit as
+                // the car reaches it. Only the immediately preceding scan
+                // may supply the geometry, never a held row or a later fit.
+                if let Some((origin, row)) = previous.filter(|(p, _)| Some(*p) == prev.pose && prev.time < scan.time) {
+                    let to = relative(Some(&origin), Some(&pose));
+                    fresh = confirmed(&row, mask, to, prev.time - scan.time, true, |bars| edged(log, prev.points, bars));
+                    for bar in &mut fresh { *bar = bar.placed(to); }
+                }
+            } else if feature(prev.raster, mask) {
+                fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time, false, |row| edged(log, scan.points, row));
+            }
         }
-        let fresh = confirmed(&bars, mask, relative(Some(&pose), prev.pose.as_ref()), scan.time - prev.time, |row| edged(log, scan.points, row));
+        if !bars.is_empty() { self.candidate = Some((pose, bars)); }
         self.hold(pose, &fresh)
     }
 
@@ -319,10 +337,14 @@ impl Crossings {
             let a = centre(bars);
             let distance = a.x.hypot(a.z);
             // A wider report moves the centre sideways, sometimes by
-            // several bars. Match the strip across the lane by depth.
+            // several bars. Match by depth but require overlapping rows
+            // facing the same way. A turn can put a different crossing at
+            // that depth on the exit road.
             if let Some(row) = self.rows.iter_mut().find(|r| {
                 let b = centre(&r.bars).placed(transform(r));
-                ((a.z - b.z) * a.c - (a.x - b.x) * a.s).abs() < 4.
+                let (dx, dz) = (a.x - b.x, a.z - b.z);
+                (a.c * b.c + a.s * b.s).abs() > 0.8 && (dx * a.c + dz * a.s).abs() < 0.5 * (bars.len() + r.bars.len()) as f64
+                    && (dz * a.c - dx * a.s).abs() < 4.
             }) {
                 let back = relative(Some(&pose), Some(&row.pose));
                 row.vote(bars.iter().map(|p| p.placed(back)).collect(), distance);
@@ -337,6 +359,48 @@ impl Crossings {
             let to = transform(r);
             r.bars.iter().map(move |p| p.placed(to))
         }).collect()
+    }
+
+    /// Mapped paint on the approach lane only. Keep it out of the scan
+    /// votes: the first confirmed observation always replaces the map.
+    pub fn fill_mapped(&mut self, zebras: &[Zebra], car: &PoseSample, scan: &PoseSample, out: &mut Vec<Stripe>) {
+        let mut next = Vec::new();
+        let to_scan = relative(Some(car), Some(scan));
+        let observed = out.len();
+        for &z in zebras {
+            let [x, back] = z.at;
+            // Road axis is undirected. Require the car's heading to cut
+            // across the mapped stripe row, inside its two kerbs.
+            let [dx, dz] = z.along;
+            if dz.abs() < 0.92 || !(-26. ..=8.).contains(&back) || !(2. ..=8.).contains(&z.half)
+                || x.abs() > (z.half - 0.5) * dz.abs() { continue; }
+            // Pin small changes in GPS registration to the road. Only
+            // keep an anchor while the same map feature remains present.
+            let (anchor, z) = self.mapped.iter().copied().find(|(pose, old)| {
+                let to = relative(Some(pose), Some(car));
+                let [a, b] = super::lane_fit::moved(&to, old.at);
+                let [u, v] = super::lane_fit::turned(&to, old.along);
+                !car.gap && (0. ..0.6).contains(&(car.time - pose.time)) && (a - x).hypot(b - back) < 1.
+                    && (dx * u + dz * v).abs() > 0.98
+            }).unwrap_or((*car, z));
+            let to = relative(Some(&anchor), Some(car));
+            let at = super::lane_fit::moved(&to, z.at);
+            let along = super::lane_fit::turned(&to, z.along);
+            let centre = Stripe { x: at[0], z: at[1], c: -along[1], s: along[0], span: 3. }.placed(to_scan);
+            // Allow GPS error against a measured row. Overlapping tiles
+            // repeat the same map point much more precisely.
+            if out.iter().enumerate().any(|(i, b)| {
+                let depth = (centre.x - b.x) * centre.s - (centre.z - b.z) * centre.c;
+                depth.abs() < if i < observed { 8. } else { 4. }
+            }) { continue; }
+            next.push((*car, Zebra { at, along, ..z }));
+            let count = (2. * z.half - 0.5) as i32;
+            out.extend((0..count).map(|i| {
+                let u = f64::from(i) - 0.5 * f64::from(count - 1);
+                Stripe { x: centre.x + u * centre.c, z: centre.z + u * centre.s, ..centre }
+            }));
+        }
+        self.mapped = next;
     }
 
     /// Stripes for an averaged mask (`COUNT` cells). A solid line in `lines`
@@ -572,13 +636,48 @@ mod tests {
         let mut other = vec![0u8; COUNT];
         blob(&mut other, 114..141, v - 15..v - 6);
         let shift = Relative { dz: -5., ..Default::default() };
-        assert!(confirmed(&stripes, &other, Relative::default(), 0.2, |_| false).is_empty());
-        assert_eq!(confirmed(&stripes, &other, shift, 0.2, |_| false), stripes);
-        assert!(confirmed(&stripes[..4], &other, shift, 0.2, |_| false).is_empty());
+        assert!(confirmed(&stripes, &other, Relative::default(), 0.2, false, |_| false).is_empty());
+        assert_eq!(confirmed(&stripes, &other, shift, 0.2, false, |_| false), stripes);
+        assert!(confirmed(&stripes[..4], &other, shift, 0.2, false, |_| false).is_empty());
         let short = &stripes[2..6];
-        assert_eq!(confirmed(short, &other, shift, 0.2, |_| true), short);
-        assert!(confirmed(short, &[], shift, 0.2, |_| true).is_empty());
-        assert!(confirmed(&stripes, &[], shift, 0.2, |_| false).is_empty());
+        assert_eq!(confirmed(short, &other, shift, 0.2, false, |_| true), short);
+        assert!(confirmed(short, &[], shift, 0.2, false, |_| true).is_empty());
+        assert!(confirmed(&stripes, &[], shift, 0.2, false, |_| false).is_empty());
+    }
+
+    #[test]
+    fn fragments_confirm_only_the_previous_fit_in_its_registered_place() {
+        use crate::analysis::terrain::tests::{push_raster, raster};
+        let mut log = Log::default();
+        let mut mask = raster(0, None);
+        let start = mask.len() - COUNT;
+        let row = (ROW - 13.5 * SCALE) as usize;
+        blob(&mut mask[start..], 114..141, row..row + 9);
+        let mut pattern = Crossings::default();
+        let bars = pattern.stripes(&mask[start..], &[]);
+        assert!(bars.len() >= 5);
+        let mut fragments = raster(0, None);
+        for p in &bars {
+            let x = js_round(COL + p.x * SCALE) as usize;
+            let y = js_round(ROW + (p.z + 3.) * SCALE) as usize;
+            fragments[start + y * WIDTH + x + 1] = 96;
+        }
+        for (i, bytes) in [&mask, &fragments, &fragments].into_iter().enumerate() {
+            let t = 0.2 * i as f64;
+            crate::analysis::route::add_pose(&mut log.poses, t, 0, 3. * i as f32, 0., 0.);
+            push_raster(&mut log, t + 0.16, &raster(0, None), None);
+            log.raster.last_mut().unwrap().1.feature = Some(log.blobs.add(bytes));
+        }
+        let tl = Timeline::new(&log);
+        let mut scratch = vec![0; COUNT];
+        let mut live = Crossings::default();
+        assert!(live.live(&log, &tl, &tl.keys[0], &[], &mut scratch).is_empty());
+        let shown = live.live(&log, &tl, &tl.keys[1], &[], &mut scratch);
+        assert_eq!(shown.len(), bars.len());
+        assert!((shown[0].z - bars[0].z - 3.).abs() < 0.01);
+        let mut skipped = Crossings::default();
+        skipped.live(&log, &tl, &tl.keys[0], &[], &mut scratch);
+        assert!(skipped.live(&log, &tl, &tl.keys[2], &[], &mut scratch).is_empty());
     }
 
     #[test]
@@ -593,10 +692,10 @@ mod tests {
             let q = p.placed(shift);
             other[js_round(ROW + q.z * SCALE) as usize * WIDTH + js_round(COL + q.x * SCALE) as usize] = 128;
         }
-        assert_eq!(confirmed(&bars, &other, shift, 0.2, |_| false), bars);
-        assert!(confirmed(&bars, &other, shift, -0.2, |_| false).is_empty());
-        assert!(confirmed(&bars, &other, shift, 0., |_| false).is_empty());
-        assert!(confirmed(&bars[..7], &other, shift, 0.2, |_| false).is_empty());
+        assert_eq!(confirmed(&bars, &other, shift, 0.2, false, |_| false), bars);
+        assert!(confirmed(&bars, &other, shift, -0.2, false, |_| false).is_empty());
+        assert!(confirmed(&bars, &other, shift, 0., false, |_| false).is_empty());
+        assert!(confirmed(&bars[..7], &other, shift, 0.2, false, |_| false).is_empty());
     }
 
     #[test]
@@ -642,6 +741,52 @@ mod tests {
         assert!(error.abs() < 0.2, "{seen:?}");
         // It settled once instead of following every report.
         assert!(seen.windows(2).filter(|w| w[0].0 != w[1].0 || (w[0].1 - w[1].1).abs() > 1e-6).count() <= 2, "{seen:?}");
+    }
+
+    #[test]
+    fn an_exit_crossing_does_not_vote_on_the_approach_row() {
+        use super::super::pose::test_pose;
+        let mut crossings = Crossings::default();
+        let bar = Stripe { x: 0., z: -4., c: 1., s: 0., span: 3. };
+        let row = |bar: Stripe| (-3..=3).map(|i| Stripe { x: f64::from(i), ..bar }).collect::<Vec<_>>();
+        crossings.hold(test_pose(0., 0., 0., 0., false), &row(bar));
+        // After the turn the first row runs alongside the car. The second
+        // crosses the new road at the same depth.
+        let turn = test_pose(1., 4., 0., std::f64::consts::FRAC_PI_2, false);
+        let shown = crossings.hold(turn, &row(Stripe { z: -2., ..bar }));
+        assert_eq!(shown.len(), 14);
+        assert!(shown[0].s.abs() > 0.99 && shown[7].c.abs() > 0.99);
+    }
+
+    #[test]
+    fn mapped_fallback_stays_in_the_lane_and_yields_to_scans() {
+        use super::super::pose::test_pose;
+        let scan = test_pose(0., 0., 0., 0., false);
+        let car = test_pose(0.2, 2., 0., 0., false);
+        let z = Zebra { at: [1.5, -12.], along: [0., -1.], half: 3.6 };
+        let mut crossings = Crossings::default();
+        let mut bars = vec![];
+        let other = [
+            Zebra { at: [5., -4.], ..z }, Zebra { along: [1., 0.], at: [0., -4.], ..z },
+            Zebra { at: [0., 10.], ..z },
+        ];
+        crossings.fill_mapped(&other, &car, &scan, &mut bars);
+        assert!(bars.is_empty());
+        crossings.fill_mapped(&[z, z], &car, &scan, &mut bars);
+        assert_eq!(bars.len(), 6);
+        assert_eq!(mid(&bars), [1.5, -14.]);
+        let next = test_pose(0.4, 4., 0., 0., false);
+        let jitter = Zebra { at: [1.7, -10.4], along: [0., 1.], ..z };
+        bars.clear();
+        crossings.fill_mapped(&[jitter], &next, &car, &mut bars);
+        assert_eq!(mid(&bars), [1.5, -12.]);
+        let observed = Stripe { x: 0., z: -16., c: 1., s: 0., span: 3. };
+        bars = vec![observed];
+        crossings.fill_mapped(&[jitter], &next, &car, &mut bars);
+        assert_eq!(bars, [observed]);
+        bars.clear();
+        crossings.fill_mapped(&[], &next, &car, &mut bars);
+        assert!(bars.is_empty());
     }
 
     #[test]

@@ -148,8 +148,8 @@ export async function compareRegions(drives, files, out) {
     const points = w.frames.flatMap(f => [f, ...f.crossings]).filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
     if (!points.length) return [];
     const xs = points.map(p => p.lon), ys = points.map(p => p.lat);
-    const pad = 0.002 / Math.max(0.1, Math.cos(ys[0] * Math.PI / 180));
-    return [[Math.min(...xs) - pad, Math.min(...ys) - 0.002, Math.max(...xs) + pad, Math.max(...ys) + 0.002]];
+    const pad = 0.003 / Math.max(0.1, Math.cos(ys[0] * Math.PI / 180));
+    return [[Math.min(...xs) - pad, Math.min(...ys) - 0.003, Math.max(...xs) + pad, Math.max(...ys) + 0.003]];
   });
   const osm = JSON.parse(execFileSync("python3", ["scripts/audit-osm.py", out, ...files.map(f => resolve(f))],
     { input: JSON.stringify(boxes), maxBuffer: 256 << 20, encoding: "utf8" }));

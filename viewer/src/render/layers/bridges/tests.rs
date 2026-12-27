@@ -321,6 +321,18 @@ fn live_knows_the_tunnel_ahead() {
 }
 
 #[test]
+fn aerial_keeps_the_tunnel_clear_without_drawing_a_lining() {
+    let roads = [Road { structure: true, tunnel: true, ..road(&NORTH) }];
+    let source = Source { offset: Vec2::ZERO, bounds: BOX, ways: &[], roads: &roads, land: &Areas::default() };
+    let route = drive(&NORTH);
+    for map in [false, true] {
+        let works = Works::plan(std::slice::from_ref(&source), &route, map);
+        assert_eq!(works.tunnels().count(), 1);
+        assert_eq!(works.linings().count(), usize::from(map));
+    }
+}
+
+#[test]
 fn a_position_astray_in_a_tunnel_is_brought_back_to_the_road_until_it_is() {
     let tube = Road { structure: true, tunnel: true, ..road(&[[0., 0.], [0., 300.]]) };
     // A street above, where the position goes.
