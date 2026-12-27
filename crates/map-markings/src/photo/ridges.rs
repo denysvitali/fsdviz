@@ -16,6 +16,8 @@ const STRONG: f32 = 3.;
 const PAINT: f64 = 0.27;
 /// The longest gap within one line.
 const GAP: f64 = 15.;
+/// The longest stretch out of view between two parts of a solid line.
+const HIDDEN: f64 = 40.;
 /// An unbroken piece from here on is no dash.
 const LONG: f64 = 7.5;
 
@@ -36,6 +38,11 @@ pub struct Line {
     /// Station and offset to the left, along the line.
     pub path: Vec<[f64; 2]>,
     pub confidence: f64,
+    /// Long or regular enough on its own. Others only count as the
+    /// continuation of one that is.
+    sure: bool,
+    /// The darkest asphalt it was seen on.
+    dark: f32,
 }
 
 /// A road's asphalt straightened out: rows along it, columns to the left.
@@ -144,13 +151,112 @@ impl Strip {
         }).count() as f64 * ROW
     }
 
-    /// Whether a yellow line is orange: redder than the asphalt beside it, but
-    /// not greener.
+    /// How much paint a gap shows on average, where noise cancels out. Bare
+    /// asphalt has 0, and from 1 on there is some.
+    fn faint(&self, from: f64, to: f64, yellow: bool, left: &dyn Fn(f64) -> f64) -> f64 {
+        let cells: Vec<_> = (0..((to - from) / ROW).ceil() as usize).filter_map(|k| { let s = from + k as f64 * ROW; self.cell(s, left(s)) }).collect();
+        let mean = |f: &dyn Fn(usize, usize) -> f32| cells.iter().map(|&(r, c)| f(r, c)).sum::<f32>() / cells.len().max(1) as f32;
+        let ridge = |of: &Grid| mean(&|r, c| (of.at(r, c - 1) + of.at(r, c) + of.at(r, c + 1)) / 3. - (of.at(r, c - FLANK) + of.at(r, c + FLANK)) / 2.);
+        f64::from(if yellow {
+            let warm = ridge(&self.warm);
+            ((warm + ridge(&self.green)) / 0.06).min(warm / 0.03)
+        } else {
+            ridge(&self.light) / (0.15 * mean(&|r, c| self.beside((r, c)))).max(1.)
+        })
+    }
+
+    /// Which parts of a chain belong together, by the gap after each.
+    fn joints(&self, spans: &[[f64; 2]], dark: f32, yellow: bool, left: &dyn Fn(f64) -> f64) -> Vec<bool> {
+        let size = |s: &[f64; 2]| s[1] - s[0];
+        // Cars stand on unbroken lines, and trees hang over them. A nick is
+        // worn, or the cross at the end of a bay.
+        let mut out: Vec<bool> = spans.windows(2).map(|w| {
+            let gap = w[1][0] - w[0][1];
+            self.bare(w[0][1], w[1][0], dark, left) < 0.25 + 0.1 * gap || gap < 1.3 && size(&w[0]).min(size(&w[1])) > 3.
+        }).collect();
+        // In deep shade a line falls to pieces. Those between two long ones
+        // are judged together, as a short gap says little.
+        let long: Vec<usize> = (0..spans.len()).filter(|&i| size(&spans[i]) > 2.5).collect();
+        for w in long.windows(2) {
+            let (mut sum, mut all, mut open) = (0., 0., false);
+            for i in (w[0]..w[1]).filter(|&i| !out[i]) {
+                // The ends are blurred.
+                let (from, to) = (spans[i][1] + 0.4, spans[i + 1][0] - 0.4);
+                let steps = ((to - from) / 2.).ceil().max(1.);
+                let step = (to - from).max(ROW) / steps;
+                for k in 0..steps as usize {
+                    let a = from + step * k as f64;
+                    if self.bare(a, a + step, dark, left) < 0.3 * step { continue; }
+                    let v = self.faint(a, a + step, yellow, left);
+                    open |= step > 0.9 && v < 1.;
+                    sum += v * step;
+                    all += step;
+                }
+            }
+            if !open && sum >= all { out[w[0]..w[1]].fill(true); }
+        }
+        out
+    }
+
+    /// Joins solid lines of one kind that disappear under something, such as
+    /// a tent, and come out at the other end.
+    fn bridge(&self, lines: &mut Vec<Line>, ignore: &dyn Fn(f64) -> bool) {
+        let mut i = 0;
+        while i < lines.len() {
+            let a = &lines[i];
+            let next = (0..lines.len()).filter(|&j| j != i && self.continues(a, &lines[j], ignore)).min_by(|&j, &k| lines[j].path[0][0].total_cmp(&lines[k].path[0][0]));
+            let Some(j) = next else { i += 1; continue };
+            let b = lines.remove(j);
+            if j < i { i -= 1; }
+            let a = &mut lines[i];
+            a.pieces.push(Piece { from: a.pieces[a.pieces.len() - 1].to, to: b.pieces[0].from, seen: false });
+            a.pieces.extend(b.pieces);
+            a.path.extend(b.path);
+            a.confidence = a.confidence.min(b.confidence);
+            a.sure = true;
+            a.dark = a.dark.min(b.dark);
+        }
+    }
+
+    fn continues(&self, a: &Line, b: &Line, ignore: &dyn Fn(f64) -> bool) -> bool {
+        let (from, to) = (a.pieces[a.pieces.len() - 1].to, b.pieces[0].from);
+        let (p, q) = (a.path[a.path.len() - 1], b.path[0]);
+        let gap = to - from;
+        if !a.sure && !b.sure || (a.yellow, a.temporary) != (b.yellow, b.temporary) || !(0.0..HIDDEN).contains(&gap) || q[0] <= p[0] { return false; }
+        // A dash ends in view. What disappears again may be as long as it likes.
+        let (l, r) = (a.pieces[a.pieces.len() - 1], b.pieces[0]);
+        let dark = a.dark.min(b.dark);
+        let ends = [solid(a.pieces.iter().rev()), solid(b.pieces.iter())];
+        let gone = [self.bare(l.from - 1.5, l.from, dark, &|s| a.left(s)), self.bare(r.to, r.to + 1.5, dark, &|s| b.left(s))].map(|m| m < 0.5);
+        let solid = |i: usize| ends[i] >= 4.5 || ends[i] >= 1.5 && gone[i];
+        if (p[1] - q[1]).abs() > 0.2 + 0.006 * gap || ends[0].max(ends[1]) < 4.5 || !solid(0) || !solid(1) { return false; }
+        let slope = |path: &mut dyn Iterator<Item = &[f64; 2]>| fit(&path.take(6).map(|p| (p[0], p[1])).collect::<Vec<_>>()).0;
+        if (slope(&mut a.path.iter().rev()) - slope(&mut b.path.iter())).abs() > 0.04 { return false; }
+        // Bare road in view speaks against it.
+        let left = |s: f64| p[1] + (q[1] - p[1]) * (s - p[0]) / (q[0] - p[0]);
+        let mut open = 0.;
+        (0..(gap / ROW) as usize).map(|k| from + (k as f64 + 0.5) * ROW).all(|s| {
+            open = if !ignore(s) && self.bare(s - ROW / 2., s + ROW / 2., dark, &left) > 0. { open + ROW } else { 0. };
+            open < 1.5
+        })
+    }
+
+    /// Whether a yellow line is orange. Yellow has much less blue than the
+    /// asphalt beside it but nearly as much green as red.
     fn orange(&self, points: &[[f64; 3]]) -> bool {
-        let tint = |of: &Grid| median(&mut points.iter().filter_map(|p| self.cell(p[0], p[1])).map(|(r, c)| {
-            f64::from(of.at(r, c) - (of.at(r, c - FLANK) + of.at(r, c + FLANK)) / 2.)
-        }).collect::<Vec<_>>());
-        tint(&self.green) < 0.22 * tint(&self.warm)
+        // Relative to blue.
+        let rgb = |r: usize, c: usize| {
+            let red = self.warm.at(r, c).exp();
+            let rgb = [red, self.green.at(r, c).exp() * (red + 1.) / 2., 1.];
+            rgb.map(|v| f64::from(v / rgb.iter().sum::<f32>() * self.light.at(r, c)))
+        };
+        let gains: Vec<[f64; 3]> = points.iter().filter_map(|p| self.cell(p[0], p[1])).map(|(r, c)| {
+            let (v, a, b) = (rgb(r, c), rgb(r, c - FLANK), rgb(r, c + FLANK));
+            [0, 1, 2].map(|k| 2. * v[k] / (a[k] + b[k]).max(1.))
+        }).collect();
+        let median = |of: &dyn Fn(&[f64; 3]) -> f64| median(&mut gains.iter().map(of).collect::<Vec<_>>());
+        // Yellow has up to 0.5 of it in photos, orange 0.7 to 1.5.
+        median(&|g| g[0] - g[1]) > 0.6 * median(&|g| g[1] - g[2])
     }
 
     /// The sun shines through between two shadows. That is warmer than the
@@ -180,13 +286,15 @@ impl Strip {
         }
         // Worn yellow is also a bit white, and white beside yellow a bit
         // yellow. The stronger one is right.
-        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        found.sort_by(|a, b| b.1.sure.cmp(&a.1.sure).then(b.0.total_cmp(&a.0)));
         let mut out: Vec<Line> = vec![];
         for (_, line) in found {
             let covered = line.path.iter().filter(|p| out.iter().any(|o| o.covers(p[0]) && (o.left(p[0]) - p[1]).abs() < 0.18)).count();
             if covered * 2 < line.path.len() { out.push(line); }
         }
         out.sort_by(|a, b| a.path[0][0].total_cmp(&b.path[0][0]).then(a.path[0][1].total_cmp(&b.path[0][1])));
+        self.bridge(&mut out, ignore);
+        out.retain(|l| l.sure);
         out
     }
 
@@ -235,10 +343,10 @@ impl Strip {
         let path = smooth_path(&points);
         let left = |s: f64| crate::lines::between(&path, s).unwrap_or_default();
         if !yellow && self.sunbeam(&points) { return None; }
-        // Where paint this dark was seen, none is missed.
-        let mut dark: Vec<f64> = points.iter().filter_map(|p| Some(f64::from(self.beside(self.cell(p[0], p[1])?)))).collect();
-        dark.sort_by(f64::total_cmp);
-        let dark = *dark.get(dark.len() / 10)? as f32 * 0.85;
+        // Where asphalt as dark as this showed paint, none is missed.
+        let mut beside: Vec<f64> = points.iter().filter_map(|p| Some(f64::from(self.beside(self.cell(p[0], p[1])?)))).collect();
+        beside.sort_by(f64::total_cmp);
+        let dark = *beside.get(beside.len() / 10)? as f32 * 0.85;
         let bare = |from: f64, to: f64| self.bare(from, to, dark, &left);
         // Specks between a line's parts have been smoothed over.
         let mut spans: Vec<[f64; 2]> = vec![];
@@ -248,8 +356,12 @@ impl Strip {
                 _ => spans.push([m.from() - ROW / 2., m.to() + ROW / 2.]),
             }
         }
-        // Cars stand on unbroken lines, and trees hang over them.
-        let whole: Vec<&[[f64; 2]]> = spans.chunk_by(|a, b| bare(a[1], b[0]) < 0.25 + 0.1 * (b[0] - a[1])).collect();
+        let joints = self.joints(&spans, dark, yellow, &left);
+        let mut whole: Vec<&[[f64; 2]]> = vec![];
+        let mut start = 0;
+        for i in 0..spans.len() {
+            if joints.get(i) != Some(&true) { whole.push(&spans[start..=i]); start = i + 1; }
+        }
         let sum = |s: &[[f64; 2]]| s.iter().map(|s| s[1] - s[0]).sum::<f64>();
         let long = |s: &&[[f64; 2]]| sum(s) >= LONG && sum(s) > 0.4 * (s[s.len() - 1][1] - s[0][0]);
         let strength = points.iter().map(|p| p[2].min(1.)).sum::<f64>() / points.len() as f64;
@@ -291,7 +403,15 @@ impl Strip {
             });
             pieces.extend(dashes.unwrap_or_else(|| group.iter().filter(|s| s[1] - s[0] > 0.65).map(|s| Piece { from: s[0], to: s[1], seen: true }).collect()));
         }
-        if !sure { return None; }
+        if !sure {
+            // Clear, but short.
+            if strength < 0.8 { return None; }
+            pieces = whole.iter().filter(|w| sum(w) >= 4.5).flat_map(|w| {
+                let seen = w.iter().map(|s| Piece { from: s[0], to: s[1], seen: true });
+                seen.chain(w.windows(2).map(|w| Piece { from: w[0][1], to: w[1][0], seen: false }))
+            }).collect();
+            if pieces.is_empty() { return None; }
+        }
         pieces.sort_by(|a, b| a.from.total_cmp(&b.from));
         // Beside a kerb the asphalt ends on one side.
         let mut sides: Vec<f64> = points.iter().filter_map(|p| {
@@ -300,7 +420,7 @@ impl Strip {
             Some((a? / b?.max(1.)).ln())
         }).collect();
         if median(&mut sides).abs() > 0.11 { return None; }
-        Some((strength * points.len() as f64 * if yellow { 1.3 } else { 1. }, Line { yellow, temporary: yellow && self.orange(&points), pieces, path, confidence: 0.4 + 0.6 * strength }))
+        Some((strength * points.len() as f64 * if yellow { 1.3 } else { 1. }, Line { yellow, temporary: yellow && self.orange(&points), pieces, path, confidence: 0.4 + 0.6 * strength, sure, dark }))
     }
 }
 
@@ -312,6 +432,16 @@ impl Line {
     pub fn left(&self, station: f64) -> f64 {
         crate::lines::between(&self.path, station).unwrap_or_default()
     }
+}
+
+/// The metres seen of the solid line that comes first.
+fn solid<'a>(pieces: impl Iterator<Item = &'a Piece>) -> f64 {
+    let mut last: Option<&Piece> = None;
+    pieces.take_while(|p| {
+        let touches = last.is_none_or(|l| (p.from - l.to).abs().min((l.from - p.to).abs()) < 0.1);
+        last = Some(p);
+        touches
+    }).filter(|p| p.seen).map(|p| p.to - p.from).sum()
 }
 
 /// The brightest that a fair share of the even surface has, by stretches of
@@ -331,6 +461,8 @@ fn lit(light: &Grid) -> Vec<f32> {
         let all: usize = bins.iter().sum();
         let near = |i: usize| bins[i - 1] + bins[i] + bins[i + 1];
         let top = (1..BINS - 1).rev().find(|&i| near(i) * 25 > all && near(i) >= near(i - 1));
+        // Beyond 200 it is no asphalt but tents or roofs, up to twice as bright.
+        let top = top.map(|t| if t < 53 { t } else { (t.saturating_sub(8).max(1)..t.saturating_sub(3)).rev().find(|&i| near(i) > 2 * near(t) && near(i) >= near(i - 1)).unwrap_or(t) });
         top.filter(|_| all > 0).map_or(1., |i| ((i as f32 + 0.5) / 10.).exp())
     }).collect();
     (0..light.rows).map(|r| blocks[r / block]).collect()

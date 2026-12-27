@@ -216,7 +216,7 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
         } else if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane };
         let ink = |seen: bool| Ink {
             material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],
-            evidence: if seen { Evidence::Detected } else { Evidence::Inferred }, confidence: if seen { line.confidence } else { 0. },
+            evidence: if seen { Evidence::Detected } else { Evidence::Inferred }, confidence: line.confidence * if seen { 1. } else { 0.5 },
         };
         for p in &line.pieces {
             let (from, to) = (p.from.max(0.), p.to.min(track.length()));

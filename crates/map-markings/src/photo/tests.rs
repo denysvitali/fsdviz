@@ -378,3 +378,48 @@ fn yellow_shows_in_the_shade_and_orange_is_temporary() {
         assert!(lines.len() == 1 && lines[0].temporary, "{resolution}: {lines:?}");
     }
 }
+
+#[test]
+fn a_solid_line_goes_on_where_it_is_hidden() {
+    let mut dice = Dice(51);
+    let solid = |yellow: bool, left: f64| Stroke { yellow, left, drift: 0.002, dash: None };
+    let pair = [solid(false, 1.), solid(true, 0.66)];
+    // The metres guessed and those left out, from 5 m to 75 m.
+    let told = |lines: &[ridges::Line], yellow: bool| {
+        let at = |s: f64| lines.iter().filter(|l| l.yellow == yellow).flat_map(|l| &l.pieces).find(|p| p.from <= s && s <= p.to);
+        let all: Vec<_> = (10..150).map(|i| at(f64::from(i) * 0.5)).collect();
+        [all.iter().flatten().filter(|p| !p.seen).count(), all.iter().filter(|p| p.is_none()).count()].map(|n| n as f64 / 2.)
+    };
+    for resolution in [0.1, 0.2] {
+        // Two tents with some bare road between them.
+        let tents = |a: f64, l: f64, c: Rgb, half: f64| if a.abs() < half { [104., 106., 108.] } else if a.abs() < 13. && (l - 0.8).abs() < 2. { [240., 241., 243.] } else { c };
+        let (_, lines) = drive(&pair, resolution, &mut dice, |a, l, c| tents(a, l, c, 1.5));
+        assert!([false, true].iter().all(|&y| told(&lines, y)[1] > 18.), "{resolution}: {lines:?}");
+        let (_, lines) = drive(&pair, resolution, &mut dice, |a, l, c| tents(a, l, c, 0.5));
+        for yellow in [false, true] {
+            let [guessed, open] = told(&lines, yellow);
+            assert!((20.0..32.).contains(&guessed) && open < 1., "{resolution} {yellow}: {guessed} {open} {lines:?}");
+        }
+        // Bare road in view, and a line that comes out elsewhere.
+        const ROAD: Rgb = [104., 106., 108.];
+        let (_, bare) = drive(&[solid(false, 1.)], resolution, &mut dice, |a, l, c| if a.abs() < 12. && l.abs() < 5. { ROAD } else { c });
+        let (_, shifted) = drive(&[], resolution, &mut dice, |a, l, c| {
+            if a.abs() < 12. && (l - 1.).abs() < 2. { [240., 241., 243.] } else if (l - if a < 0. { 1. } else { 1.6 }).abs() < 0.075 { [206., 206., 204.] } else { c }
+        });
+        for lines in [bare, shifted] {
+            let [guessed, open] = told(&lines, false);
+            assert!(guessed < 2. && open > 18., "{resolution}: {guessed} {open} {lines:?}");
+        }
+    }
+    // Hardly a tint in deep shade. Dashes there stay dashes.
+    for (dash, most) in [(None, 1.5), (Some([3., 6., 1.]), 99.)] {
+        let line = Stroke { dash, ..solid(true, 1.) };
+        let (_, lines) = drive(&[line], 0.1, &mut dice, |a, l, c| {
+            if !(-18.0..18.).contains(&a) || l > 5. { return c; }
+            let faded = [0, 1, 2].map(|k| if (l - 1.).abs() < 0.3 { [104., 106., 108.][k] * 0.55 + c[k] * 0.45 } else { c[k] });
+            [faded[0] * 0.33, faded[1] * 0.37, faded[2] * 0.45]
+        });
+        let [_, open] = told(&lines, true);
+        assert!(open <= most && (dash.is_none() || open > 35.), "{dash:?}: {open} {lines:?}");
+    }
+}
