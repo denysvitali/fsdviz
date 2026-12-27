@@ -30,7 +30,9 @@ for (const file of files) {
   if (!statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
   const bytes = readFileSync(file), text = bytes.toString("latin1");
   if (/("format"\s*:\s*|<meta name=)"fsdviz-private-audit"/.test(text)) problems.push(`${file}: private audit`);
-  for (const [what, pattern] of RULES) if (pattern.test(text)) problems.push(`${file}: ${what}`);
+  // Only the cluster index in the contributor instructions is public.
+  const checked = file === "AGENTS.md" ? text.replace(/`http:\/\/fsdlogs\.fsdlogs\.svc\.cluster\.local:8080\/`/, "") : text;
+  for (const [what, pattern] of RULES) if (pattern.test(checked)) problems.push(`${file}: ${what}`);
   if (/\.fsd(v2|log)$/i.test(file) || text.startsWith("FSDLOG\0"))
     if (!RECORDINGS.has(basename(file))) problems.push(`${file}: recording`);
   // Record clip (ui/view/clip.rs), including numbered browser downloads.

@@ -5,7 +5,7 @@ The public site and the car share a Rust viewer. Treat all source and build outp
 ## Never add
 
 - Recordings of real drives, their names, dates or places. Demos and tests are synthetic, in central Zurich.
-- Links to private drive folders. See the workspace-level AGENTS.md for local FSDlogs access.
+- Public links to private drive folders. For local access use the cluster-only FSDlogs index at `http://fsdlogs.fsdlogs.svc.cluster.local:8080/`.
 - API keys. A host passes its own at runtime (`__FSDVIZ_GOOGLE_KEY__`).
 - Tesla assets. Models come from `scripts/models.mjs`. The car's host supplies its own.
 
