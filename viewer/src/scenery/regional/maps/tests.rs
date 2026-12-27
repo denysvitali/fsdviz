@@ -52,6 +52,7 @@ fn town() -> SemanticTile {
             prop(Model::Lamp, 0, Evidence::Procedural), prop(Model::TrafficLight, 0, Evidence::Inferred),
         ],
         tracks: vec![proto::Track { line: Some(Line::new([[0, HALF], [EDGE, HALF]])), gauge_mm: 1000, bridge: false }],
+        ..Default::default()
     }
 }
 

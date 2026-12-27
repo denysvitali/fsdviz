@@ -411,7 +411,7 @@ impl Mesh {
         for (i, c) in sprays.iter().enumerate() { self.spray(c, (i % 4) as u8, shaded(LEAF, random)); }
         let sides = [9, 6, 4, 3][lod];
         let bark = BARKS[form];
-        let girth = if large { 0.026 } else { 0.03 };
+        let girth = if large { 0.029 } else { 0.037 };
         let fork = Vec3::new(random.range(-0.03, 0.03), crown.low * 0.86, random.range(-0.03, 0.03));
         let bend = Vec3::new(random.range(-0.02, 0.02), 0., random.range(-0.02, 0.02));
         let spine = [Vec3::Y * -0.03, Vec3::Y * 0.012, fork * 0.25 + bend, fork * 0.6 + bend, fork, fork + Vec3::Y * girth * 0.5];
