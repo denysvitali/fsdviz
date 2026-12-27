@@ -9,23 +9,31 @@ use crate::map::What;
 use crate::Build;
 #[cfg(any(test, target_arch = "wasm32"))]
 use map_format::object::Error;
-use map_format::proto::Object;
-use map_format::TileId;
+use map_format::proto::{Object, SemanticTile};
+use map_format::{Message, TileId};
 
 /// Crosses from the worker in a form that is quick to read.
 pub trait Wire: Build {
     fn write(&self, out: &mut Vec<u8>);
     fn read(bytes: Vec<u8>) -> Option<Self>;
+    /// Drops what the host never asks a semantic tile for. A whole one takes
+    /// longer to read than a frame lasts.
+    fn trim(_tile: &mut SemanticTile) {}
 }
 
 /// Size, raw size and tile, then the hash.
 const HEAD: usize = 5 * 4 + 32;
-/// In place of a level: not a render tile.
+/// In place of a level: a message to hand on, or a semantic tile to trim.
 const OTHER: u32 = u32::MAX;
+const TRIM: u32 = OTHER - 1;
 
 #[cfg(any(test, target_arch = "wasm32"))]
-pub fn request(job: &Job) -> Vec<u8> {
-    let [z, x, y] = if let What::Render(id) = job.what { [id.z.into(), id.x, id.y] } else { [OTHER, 0, 0] };
+pub fn request(job: &Job, trim: bool) -> Vec<u8> {
+    let [z, x, y] = match job.what {
+        What::Render(id) => [id.z.into(), id.x, id.y],
+        What::Semantic(_) if trim => [TRIM, 0, 0],
+        _ => [OTHER, 0, 0],
+    };
     let mut out = Vec::with_capacity(HEAD + job.bytes.len());
     for v in [job.object.size, job.object.raw, z, x, y] {
         out.extend(v.to_le_bytes());
@@ -42,6 +50,12 @@ pub fn answer<T: Wire>(request: &[u8]) -> Vec<u8> {
     let object = Object { sha256: head[20..].to_vec(), size: word(0), raw: word(1) };
     if word(2) == OTHER {
         return object.unpack(bytes).unwrap_or_default();
+    }
+    if word(2) == TRIM {
+        return object.open::<SemanticTile>(bytes).map(|mut tile| {
+            T::trim(&mut tile);
+            tile.encode_to_vec()
+        }).unwrap_or_default();
     }
     let tile = u8::try_from(word(2)).ok().and_then(|z| TileId::new(z, word(3), word(4))).and_then(|id| render::<T>(id, &object, bytes).ok());
     let mut out = vec![];
@@ -86,6 +100,7 @@ mod page {
     /// The page's end.
     pub struct Remote {
         worker: Worker,
+        trim: bool,
         /// Asked and not answered, in order. Kept in case the worker breaks.
         jobs: VecDeque<Job>,
         inbox: Rc<RefCell<Inbox>>,
@@ -95,7 +110,7 @@ mod page {
     }
 
     impl Remote {
-        pub fn new(worker: Worker) -> Self {
+        pub fn new(worker: Worker, trim: bool) -> Self {
             let inbox = Rc::<RefCell<Inbox>>::default();
             let (a, b) = (inbox.clone(), inbox.clone());
             let heard = [
@@ -104,11 +119,11 @@ mod page {
             ];
             worker.set_onmessage(Some(heard[0].as_ref().unchecked_ref()));
             worker.set_onerror(Some(heard[1].as_ref().unchecked_ref()));
-            Self { worker, jobs: VecDeque::new(), inbox, part: vec![], _heard: heard }
+            Self { worker, trim, jobs: VecDeque::new(), inbox, part: vec![], _heard: heard }
         }
 
         pub fn push(&mut self, job: Job) {
-            let message = Uint8Array::from(&request(&job)[..]);
+            let message = Uint8Array::from(&request(&job, self.trim)[..]);
             if self.worker.post_message_with_transfer(&message, &Array::of1(&message.buffer())).is_err() {
                 self.inbox.borrow_mut().broken = true;
             }

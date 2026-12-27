@@ -132,7 +132,7 @@ impl Explorer {
         let place = Place::parse(&link);
         let (at, drop) = place.unwrap_or((Place { lat: 0., lon: 0., height: 2e4, heading: 0., pitch: -4. }, false));
         let budget = Budget { gpu: if low { 160 } else { 320 } << 20, ..Default::default() };
-        let map = Map::new(Box::new(Http::new(&maps)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker));
+        let map = Map::new(Box::new(Http::new(&maps)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker, !cfg!(feature = "inspector")));
         let renderer = MapRenderer::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples);
         let mut scene = Scene::new(&gpu.device, &gpu.queue, renderer, map, Camera::new(&at, drop));
         if low || gpu.software { scene.renderer.quality = Quality::LOW; }

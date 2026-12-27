@@ -112,6 +112,10 @@ impl Wire for Tile {
         let tile = RenderTile::decode(&bytes[..]).ok()?;
         Tile::new(TileId::new(tile.z as u8, tile.x, tile.y)?, &tile).ok()
     }
+
+    fn trim(tile: &mut SemanticTile) {
+        tile.props.clear();
+    }
 }
 
 /// A map, and a renderer that checks all it is told.
@@ -497,9 +501,13 @@ fn hostile_indices_and_views_do_no_harm() {
 fn a_worker_answers_like_this_thread() {
     let id = TileId::containing(at(ZURICH).0, at(ZURICH).1, 16);
     let (object, bytes) = map_format::object::seal(&tile(id, 300));
-    let ask = |what, object: &Object, bytes: &[u8]| read::<Tile>(what, answer::<Tile>(&request(&Job { what, object: object.clone(), bytes: bytes.to_vec() })));
+    let ask = |what, object: &Object, bytes: &[u8]| read::<Tile>(what, answer::<Tile>(&request(&Job { what, object: object.clone(), bytes: bytes.to_vec() }, true)));
     let expected = Tile::new(id, &tile(id, 300)).unwrap();
     assert!(matches!(ask(What::Render(id), &object, &bytes), Ok(Done::Render(t)) if t == expected));
+    let unit = TileId { z: 14, x: 5, y: 6 };
+    let full = SemanticTile { x: 5, y: 6, roads: vec![Default::default()], props: vec![Default::default()], ..Default::default() };
+    let (whole, packed) = map_format::object::seal(&full);
+    assert!(matches!(ask(What::Semantic(unit), &whole, &packed), Ok(Done::Semantic(t)) if t.roads.len() == 1 && t.props.is_empty()));
     let mut bad = bytes.clone();
     bad[9] ^= 1;
     assert!(ask(What::Render(id), &object, &bad).is_err());

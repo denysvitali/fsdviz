@@ -111,13 +111,14 @@ impl<T: Build> Decoder<T> {
     }
 
     /// In a Web Worker that answers each message with [`crate::answer`], in
-    /// order. Without it, should it break, inline.
+    /// order. Without it, should it break, inline. With `trim` semantic tiles
+    /// hold no more than [`crate::Wire::trim`] leaves.
     #[cfg(target_arch = "wasm32")]
-    pub fn worker(worker: web_sys::Worker) -> Self
+    pub fn worker(worker: web_sys::Worker, trim: bool) -> Self
     where
         T: crate::Wire,
     {
-        Self(Kind::Worker(crate::remote::Remote::new(worker), crate::remote::read))
+        Self(Kind::Worker(crate::remote::Remote::new(worker, trim), crate::remote::read))
     }
 
     pub(crate) fn push(&mut self, job: Job) {
