@@ -238,12 +238,12 @@ mod tests {
         let wall = Triangles {
             vertices: vec![vertex(-300, 70_000, -1500, [0, 0]), vertex(1200, 70_000, -1500, [990, 0]), vertex(1200, 70_000, 7500, [990, 900]), vertex(-300, 70_000, 7500, [0, 900])],
             indices: vec![0, 1, 2, 0, 2, 3],
-            runs: vec![Run { vertices: 4, rgb: 0xc0b0a0 }],
+            runs: vec![Run { vertices: 4, rgb: 0xc0b0a0, ..Default::default() }],
         };
         let lawn = Triangles {
             vertices: vec![vertex(0, 0, 0, [0; 2]), vertex(0, 9000, 0, [0; 2]), vertex(9000, 0, 4000, [0; 2])],
             indices: vec![0, 1, 2],
-            runs: vec![Run { vertices: 3, rgb: 0 }],
+            runs: vec![Run { vertices: 3, rgb: 0, ..Default::default() }],
         };
         let p = Packed::new(TILE, 27_000, &[(Material::Grass, lawn), (Material::Facade, wall)], &[]);
         let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices.clone()]);
@@ -271,7 +271,7 @@ mod tests {
                 indices[3] = 4;
                 indices[5] = 5;
             }
-            let runs = vec![Run { vertices: vertices.len() as u32, rgb: 0 }];
+            let runs = vec![Run { vertices: vertices.len() as u32, rgb: 0, ..Default::default() }];
             normals(&Triangles { vertices, indices, runs }, 0.0065, false)
         };
         assert!(ridge(true)[0].distance(Vec3::Y) < 1e-3);
@@ -285,7 +285,7 @@ mod tests {
         let mesh = Triangles {
             vertices: [quad(610), quad(990)].concat(),
             indices: vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7],
-            runs: vec![Run { vertices: 8, rgb: 1 }],
+            runs: vec![Run { vertices: 8, rgb: 1, ..Default::default() }],
         };
         let w = walls(&mesh);
         assert!(w.iter().all(|w| w.storeys == 2 && !w.blind));

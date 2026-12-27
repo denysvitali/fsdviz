@@ -131,6 +131,20 @@ message Run {
   uint32 vertices = 1;
   // 0xRRGGBB, sRGB. 0 keeps the material's colour.
   uint32 rgb = 2;
+  // Facades only: what the building is like, 0 for unknown. As in Building:
+  // its storeys and the last year it can be from.
+  uint32 levels = 3;
+  uint32 built = 4;
+  GroundFloor ground = 5;
+}
+
+enum GroundFloor {
+  GROUND_FLOOR_UNKNOWN = 0;
+  SHOP = 1;
+  // Cafes, restaurants and bars.
+  FOOD = 2;
+  // Banks, offices, doctors and the like.
+  SERVICE = 3;
 }
 
 // Copies of one of the renderer's own models. Columns hold differences.
@@ -192,6 +206,38 @@ enum Model {
   BUS_SHELTER = 9;
   BICYCLE_RACK = 10;
   TREE_PALM = 11;
+  // A panel, `width` along it.
+  RAILING = 12;
+  // Around a trunk in paving: an iron grate, or earth within cobbles.
+  TREE_GRATE = 13;
+  TREE_PIT = 14;
+  // Two tables below a parasol, and one for two people.
+  CAFE_SET = 15;
+  CAFE_TABLE = 16;
+  // From one post to the next, `width` along it. The post is on its left.
+  CHAIN = 17;
+  WASTE_BASKET = 18;
+  BICYCLE = 19;
+  // `width` is the basin's diameter.
+  FOUNTAIN = 20;
+  DRINKING_FOUNTAIN = 21;
+  KIOSK = 22;
+  POST_BOX = 23;
+  STREET_CABINET = 24;
+  // Flush with the road.
+  DRAIN = 25;
+  MANHOLE = 26;
+  // Hangs from wires above the middle of a street. Its foot is on the ground.
+  LAMP_SUSPENDED = 27;
+  // On the wall behind it. Its foot is on the ground.
+  LAMP_WALL = 28;
+  // Lantern on a low post, for people on foot.
+  LANTERN = 29;
+  // Carries wires.
+  MAST = 30;
+  BUS_STOP = 31;
+  ADVERTISING_COLUMN = 32;
+  PARKING_METER = 33;
 }
 
 // ---------------------------------------------------------------- semantics
@@ -209,6 +255,7 @@ message SemanticTile {
   repeated Building buildings = 7;
   repeated Prop props = 8;
   repeated Track tracks = 9;
+  repeated Wire wires = 10;
 }
 
 message Line {
@@ -326,6 +373,14 @@ message Building {
   // The OSM building value.
   string use = 10;
   Evidence height_evidence = 11;
+  Evidence levels_evidence = 12;
+  // The ground floor's use where one is known: the OSM value of shop, amenity
+  // or the like, "shop" for one without a kind. Those with windows first.
+  string ground_use = 13;
+  // Years of construction, first and last possible. Equal when known, 0
+  // without any idea.
+  uint32 built_from = 14;
+  uint32 built_to = 15;
 }
 
 enum Roof {
@@ -340,6 +395,16 @@ message Track {
   Line line = 1;
   uint32 gauge_mm = 2;
   bool bridge = 3;
+}
+
+// Above tram and trolleybus lines. Straight between its points.
+message Wire {
+  Line line = 1;
+  // At each point, above the street or the bridge there.
+  repeated uint32 height_cm = 2;
+  // Vehicles touch it. Otherwise it only carries others.
+  bool contact = 3;
+  Evidence evidence = 4;
 }
 
 message Prop {

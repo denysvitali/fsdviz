@@ -21,7 +21,7 @@ fn tile(id: TileId, vertices: usize) -> RenderTile {
     let mesh = Triangles {
         vertices: (0..vertices as i32).map(|i| Vertex { at: [i * 7919 % 65_536, i * 104_729 % 65_536, i * 31 % 9000], uv: [0; 2] }).collect(),
         indices: (0..vertices as u32 / 3 * 3).collect(),
-        runs: vec![Run { vertices: vertices as u32, rgb: 0 }],
+        runs: vec![Run { vertices: vertices as u32, rgb: 0, ..Default::default() }],
     };
     RenderTile { z: id.z.into(), x: id.x, y: id.y, base_cm: 40_000, meshes: vec![mesh.encode(Material::Asphalt)], instances: vec![] }
 }

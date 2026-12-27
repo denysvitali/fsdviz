@@ -8,6 +8,8 @@ use glam::Vec3;
 use map_format::proto::Model;
 use std::f32::consts::{PI, TAU};
 
+mod street;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
@@ -37,9 +39,12 @@ const FROND: u8 = 9;
 const GLASS: u8 = 10;
 
 /// Every model but `Unspecified`, by its number.
-pub const MODELS: [Model; 11] = [
+pub const MODELS: [Model; 33] = [
     Model::TreeBroadleaf, Model::TreeConifer, Model::Shrub, Model::Lamp, Model::TrafficLight, Model::SignCrossing,
     Model::Bollard, Model::Bench, Model::BusShelter, Model::BicycleRack, Model::TreePalm,
+    Model::Railing, Model::TreeGrate, Model::TreePit, Model::CafeSet, Model::CafeTable, Model::Chain, Model::WasteBasket, Model::Bicycle,
+    Model::Fountain, Model::DrinkingFountain, Model::Kiosk, Model::PostBox, Model::StreetCabinet, Model::Drain, Model::Manhole,
+    Model::LampSuspended, Model::LampWall, Model::Lantern, Model::Mast, Model::BusStop, Model::AdvertisingColumn, Model::ParkingMeter,
 ];
 pub const LODS: usize = 4;
 /// A model gives way to the next coarser one below this many pixels of its
@@ -60,6 +65,27 @@ pub fn usual(model: Model) -> [f32; 2] {
         Model::BusShelter => [2.5, 4.],
         Model::BicycleRack => [0.85, 3.],
         Model::TreePalm => [7., 3.8],
+        Model::Railing => [1.05, 2.1],
+        Model::TreeGrate | Model::TreePit => [0.025, 1.6],
+        Model::CafeSet => [2.85, 3.],
+        Model::CafeTable => [0.88, 1.7],
+        Model::Chain => [0.84, 2.],
+        Model::WasteBasket => [1., 0.48],
+        Model::Bicycle => [1., 1.7],
+        Model::Fountain => [1.8, 4.],
+        Model::DrinkingFountain => [1.25, 0.8],
+        Model::Kiosk => [2.6, 3.2],
+        Model::PostBox => [1.35, 0.54],
+        Model::StreetCabinet => [1.2, 1.1],
+        Model::Drain => [0.012, 0.5],
+        Model::Manhole => [0.01, 0.76],
+        Model::LampSuspended => [8., 0.7],
+        Model::LampWall => [5., 1.1],
+        Model::Lantern => [4.2, 0.48],
+        Model::Mast => [8., 0.3],
+        Model::BusStop => [2.9, 0.6],
+        Model::AdvertisingColumn => [3.6, 1.35],
+        Model::ParkingMeter => [1.6, 0.34],
         Model::Unspecified => [1., 1.],
     }
 }
@@ -253,6 +279,7 @@ impl Mesh {
     fn build(&mut self, model: Model, lod: usize) {
         let mut random = Random(model as u64 * 31);
         let fine = lod == 0;
+        if self.street(model, lod) { return; }
         match model {
             Model::TreeBroadleaf => self.broadleaf(lod, &mut random),
             Model::TreeConifer => self.conifer(lod, &mut random),
@@ -352,7 +379,7 @@ impl Mesh {
                     }
                 }
             }
-            Model::Unspecified => {}
+            _ => {}
         }
     }
 

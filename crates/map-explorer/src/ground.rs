@@ -161,7 +161,7 @@ pub(crate) mod tests {
         Triangles {
             vertices: vec![v(x[0], 65536, z[0]), v(x[1], 65536, z[1]), v(x[1], 0, z[2]), v(x[0], 0, z[3])],
             indices: vec![0, 1, 2, 0, 2, 3],
-            runs: vec![Run { vertices: 4, rgb: 0 }],
+            runs: vec![Run { vertices: 4, rgb: 0, ..Default::default() }],
         }
     }
 

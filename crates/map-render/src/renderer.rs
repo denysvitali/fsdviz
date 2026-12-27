@@ -366,7 +366,7 @@ impl MapRenderer {
         let triangle = |i: i32| Triangles {
             vertices: [[0, 0], [0, 20_000], [20_000, 0]].map(|[x, y]| mesh::Vertex { at: [x, y, i * 100], uv: [x / 20, y / 20] }).to_vec(),
             indices: vec![0, 1, 2],
-            runs: vec![Run { vertices: 3, rgb: 0 }],
+            runs: vec![Run { vertices: 3, rgb: 0, ..Default::default() }],
         };
         let meshes = [Material::Asphalt, Material::Facade].map(|m| (m, triangle(m as i32)));
         let copy = |i: i32| mesh::Copy { at: [i * 900, 9000, 0], yaw: 0, height: 0, width: 0 };
