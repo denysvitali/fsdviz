@@ -114,6 +114,21 @@ The goal is a photo, not a model. The reference is the [waterfront pilot](surfac
 
 A tile gives way to its children once all of them are loaded, so a tile either has all its children or none.
 
+## Scale
+
+Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
+
+| z14 unit, 2.8 km² | Road, km | z16 tiles, MB | Mean z16 tile, KB | Build, s |
+| --- | --- | --- | --- | --- |
+| Alpine valley | 13 | 1.9 | 118 | 16 |
+| Motorway in the country | 19 | 2.6 | 160 | 30 |
+| Village | 32 | 3.8 | 240 | 49 |
+| Lugano | 42 | 4.7 | 290 | 60 |
+
+A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store.
+
+A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time.
+
 ## Releases
 
 [maps.yml](../.github/workflows/maps.yml) checks the crates on every push. A run by hand builds the regions it is given. With **publish** it merges them into the store of the GitHub release `maps`, checks the result, moves the rolling channel and redeploys the site. The weekly run only builds and checks.
