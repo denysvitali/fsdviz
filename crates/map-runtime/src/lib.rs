@@ -5,7 +5,13 @@
 //! `ready` (at once or over some frames, telling [`Map::uploaded`]) and draws
 //! `draw`. What a ready tile is, [`Build`] decides: whatever takes long belongs
 //! there, on a thread or in a Web Worker.
+//!
+//! Natively a [`Depot`] supplies it from a folder, a cache and the network. An
+//! [`Ahead`] fetches along the way before the map asks (docs/hosting.md).
+mod ahead;
 mod decode;
+#[cfg(feature = "net")]
+mod depot;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 mod eye;
@@ -19,8 +25,12 @@ pub mod source;
 #[cfg(test)]
 mod tests;
 mod tile;
+mod ways;
 
+pub use ahead::{Ahead, Limits, Progress, Trip};
 pub use decode::{clock, Build, Decoder};
+#[cfg(feature = "net")]
+pub use depot::{Config, Counter, Depot, Traffic};
 pub use map::{Budget, Map, Select, Selection, State, Stats, View};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::Folder;

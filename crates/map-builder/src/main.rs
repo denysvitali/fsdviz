@@ -1,6 +1,7 @@
 //! `map-builder`: see [`USAGE`] and docs/maps.md.
 mod compile;
 mod drape;
+mod remote;
 mod solid;
 mod store;
 mod tiles;
@@ -22,13 +23,21 @@ map-builder inspect [Z/X/Y]              list what a channel holds
 map-builder merge STORE...               take over the regions of other stores
 map-builder point SNAPSHOT               move the channel, also back
 map-builder prune KEEP                   drop all but the latest snapshots
+map-builder pull URL --to DIR            copy the --area or --around parts of a
+                                         store on the web, for a car
+map-builder upload BUCKET[/PREFIX]       put a channel on an S3-compatible host:
+                                         AWS_ENDPOINT_URL, AWS_ACCESS_KEY_ID,
+                                         AWS_SECRET_ACCESS_KEY, AWS_REGION
 
 REGION is ch-lugano for regions/ch/lugano.toml, or a path.
   --store DIR      the map store, default maps/ in the cache
   --cache DIR      sources and earlier work, default $FSDVIZ_MAP_CACHE or
                    ~/.cache/fsdviz-maps
   --channel NAME   default rolling
-  --jobs N         threads, default 4";
+  --jobs N         threads or connections, default 4
+  --area W,S,E,N   degrees, also several times
+  --around LAT,LON,KM
+  --dry-run        only say what pull or upload would transfer";
 
 struct Options {
     words: Vec<String>,
@@ -36,11 +45,15 @@ struct Options {
     cache: PathBuf,
     channel: String,
     jobs: usize,
+    to: Option<Store>,
+    areas: Vec<remote::Area>,
+    dry: bool,
 }
 
 fn options() -> Result<Options> {
     let mut args = std::env::args().skip(1);
-    let (mut words, mut store, mut cache, mut channel, mut jobs) = (vec![], None, None, "rolling".to_string(), 4);
+    let (mut words, mut store, mut cache, mut channel, mut jobs) = (vec![], None, None, "rolling".to_string(), 4usize);
+    let (mut to, mut areas, mut dry) = (None, vec![], false);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -48,6 +61,9 @@ fn options() -> Result<Options> {
             "--cache" => cache = Some(PathBuf::from(value()?)),
             "--channel" => channel = value()?,
             "--jobs" => jobs = value()?.parse()?,
+            "--to" => to = Some(Store::new(value()?)),
+            "--area" | "--around" => areas.push(remote::Area::parse(&arg, &value()?)?),
+            "--dry-run" => dry = true,
             "-h" | "--help" => return Err(USAGE.into()),
             a if a.starts_with('-') => return Err(format!("unknown option {a}\n\n{USAGE}").into()),
             _ => words.push(arg),
@@ -55,7 +71,7 @@ fn options() -> Result<Options> {
     }
     let home = || Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache/fsdviz-maps"));
     let cache = cache.or_else(|| std::env::var_os("FSDVIZ_MAP_CACHE").map(PathBuf::from)).or_else(home).ok_or("no --cache")?;
-    Ok(Options { words, store: Store::new(store.unwrap_or_else(|| cache.join("maps"))), cache, channel, jobs })
+    Ok(Options { words, store: Store::new(store.unwrap_or_else(|| cache.join("maps"))), cache, channel, jobs: jobs.max(1), to, areas, dry })
 }
 
 fn regions(names: &[String]) -> Result<Vec<Region>> {
@@ -119,6 +135,8 @@ fn run() -> Result<()> {
         }
         "point" => o.store.point(&o.channel, rest.first().ok_or("which snapshot?")?)?,
         "prune" => println!("{:.1} MB freed", o.store.prune(rest.first().ok_or("keep how many?")?.parse()?)? as f64 / 1e6),
+        "pull" => remote::pull(rest.first().ok_or("from which address?")?, o.to.as_ref().ok_or("where --to?")?, &o.channel, &o.areas, o.jobs, o.dry)?,
+        "upload" => remote::upload(&o.store, &o.channel, rest.first().ok_or("to which bucket?")?, o.jobs, o.dry)?,
         _ => return Err(USAGE.into()),
     }
     Ok(())

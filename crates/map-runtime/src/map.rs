@@ -2,6 +2,7 @@ use crate::decode::{Build, Decoder, Done, Job};
 use crate::eye::Eye;
 use crate::load::Load;
 use crate::node::{insert, kids, parent, Node, Phase};
+use crate::source::is_id;
 use crate::{Fetched, MapSource, RequestId, Tile};
 use glam::{DVec3, DVec4};
 use map_format::object::{snapshot_id, Error, MAX_SIZE};
@@ -409,6 +410,9 @@ impl<T: Build> Map<T> {
     fn receive(&mut self, now: f64) {
         let mut done = vec![];
         self.source.poll(&mut done);
+        if self.source.returned() {
+            self.back_online(now);
+        }
         let hung: Vec<_> = self.running.iter().filter(|(_, r)| now - r.since > TIMEOUT_MS).map(|(id, _)| *id).collect();
         for request in hung {
             self.source.cancel(request);
@@ -859,8 +863,4 @@ impl<T: Build> Map<T> {
 /// While decoding, both forms are in memory.
 fn reserve(object: &Object) -> u64 {
     u64::from(object.size) + EXPANSION * u64::from(object.raw)
-}
-
-fn is_id(id: &str) -> bool {
-    id.len() == 20 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

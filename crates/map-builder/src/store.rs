@@ -16,7 +16,7 @@ pub struct Store {
 }
 
 /// By rename, so that a reader or a crash never meets half a file.
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::create_dir_all(path.parent().expect("a file in a directory"))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let stage = path.with_file_name(format!(".{name}.{}-{:?}", std::process::id(), std::thread::current().id()));

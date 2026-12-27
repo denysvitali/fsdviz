@@ -905,8 +905,10 @@ dependencies = [
  "map-ingest",
  "map-markings",
  "map-roads",
+ "map-runtime",
  "rayon",
  "sha2",
+ "ureq",
 ]
 
 [[package]]
@@ -1024,9 +1026,11 @@ dependencies = [
  "glam",
  "js-sys",
  "map-format",
+ "ureq",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zstd",
 ]
 
 [[package]]

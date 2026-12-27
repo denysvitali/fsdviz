@@ -15,7 +15,7 @@ impl Folder {
     }
 }
 
-fn read(root: &Path, path: &str, max: u32) -> Fetched {
+pub(crate) fn read(root: &Path, path: &str, max: u32) -> Fetched {
     let mut at = root.to_owned();
     let mut length = None;
     for part in Path::new(path).components() {

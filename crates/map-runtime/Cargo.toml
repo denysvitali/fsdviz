@@ -9,10 +9,15 @@ publish.workspace = true
 [features]
 # Builds stores in memory (fixture.rs). Compressing needs the C library.
 fixture = ["map-format/write"]
+# `Depot`: stores on a web server with a cache, natively. The browser has both.
+net = ["dep:ureq"]
 
 [dependencies]
 map-format.workspace = true
 glam.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # Equal to the CLI pinned in mise.toml.
@@ -20,8 +25,13 @@ wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
-  "AbortController", "AbortSignal", "Headers", "MessageEvent", "ReadableStream", "ReadableStreamDefaultReader", "RequestCache", "RequestInit", "Response", "Worker",
+  "AbortController", "AbortSignal", "Headers", "MessageEvent", "ReadableStream", "ReadableStreamDefaultReader", "ReferrerPolicy", "RequestCache", "RequestCredentials", "RequestInit", "Response", "Worker",
 ] }
 
 [dev-dependencies]
 map-format = { workspace = true, features = ["write"] }
+zstd = { version = "0.13", default-features = false }
+
+[[example]]
+name = "drives"
+required-features = ["fixture", "net"]

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
-use web_sys::{AbortController, ReadableStreamDefaultReader, RequestCache, RequestInit, Response};
+use web_sys::{AbortController, ReadableStreamDefaultReader, ReferrerPolicy, RequestCache, RequestCredentials, RequestInit, Response};
 
 #[wasm_bindgen]
 extern "C" {
@@ -54,9 +54,13 @@ async fn read(url: String, init: RequestInit, max: u32) -> Result<Fetched, JsVal
     }
 }
 
-impl MapSource for Http {
-    fn start(&mut self, request: RequestId, path: &str, max: u32) {
+impl Http {
+    fn ask(&mut self, request: RequestId, path: &str, max: u32, priority: &str) {
         let init = RequestInit::new();
+        // The address of the page is none of the host's business.
+        init.set_credentials(RequestCredentials::Omit);
+        init.set_referrer_policy(ReferrerPolicy::NoReferrer);
+        let _ = Reflect::set(&init, &"priority".into(), &priority.into());
         // Everything but a channel is named by its hash and never changes.
         init.set_cache(if self.damaged.remove(path) {
             RequestCache::Reload
@@ -79,6 +83,17 @@ impl MapSource for Http {
             done.borrow_mut().push((request, fetched));
         });
         self.running.extend(abort.map(|a| (request, a)));
+    }
+}
+
+impl MapSource for Http {
+    fn start(&mut self, request: RequestId, path: &str, max: u32) {
+        self.ask(request, path, max, "auto");
+    }
+
+    /// Reading it to the end is what puts it into the browser's cache.
+    fn warm(&mut self, request: RequestId, path: &str, max: u32) {
+        self.ask(request, path, max, "low");
     }
 
     fn cancel(&mut self, request: RequestId) {

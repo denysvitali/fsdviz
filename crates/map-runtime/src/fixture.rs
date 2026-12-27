@@ -5,6 +5,30 @@ use map_format::proto::{Channel, Object, RenderTile, SemanticTile, Shard, Snapsh
 use map_format::{Message, TileId, FORMAT, SHARD, UNIT};
 use std::collections::BTreeMap;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod server;
+
+/// A directory for one test, gone afterwards.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Temp(pub std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Temp {
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("map-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        Self(dir)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Packs tiles into a store whose channels `stable` and `rolling` name it.
 pub fn store(render: impl IntoIterator<Item = RenderTile>, semantic: impl IntoIterator<Item = SemanticTile>) -> Memory {
     let mut out = Memory::default();
