@@ -433,3 +433,114 @@ fn sidewalks_stop_at_buildings() {
     let (roads, _) = place.build();
     assert!(!roads.sidewalk.contains(P::new(0., 4.2)) && roads.sidewalk.contains(P::new(0., 3.5)) && roads.sidewalk.contains(P::new(0., -4.)));
 }
+
+/// A trench 5 m deep and as wide as its road ends at a tunnel at x = 0.
+fn trench(p: P) -> f64 {
+    400. - if p.y.abs() < 3. { (5. * (1. + p.x / 60.)).clamp(0., 5.) * if p.x > 3. { 0. } else { 1. } } else { 0. }
+}
+
+fn ramp(shift: f64, terrain: fn(P) -> f64) -> Place {
+    let mut place = Place::new(terrain);
+    place.way("highway=tertiary oneway=yes width=4 sidewalk=no name=Down", &[[shift - 150., 0.], [shift - 70., 0.], [shift, 0.]])
+        .way("highway=tertiary oneway=yes width=4 sidewalk=no name=Down tunnel=yes layer=-1", &[[shift, 0.], [shift + 60., 0.]])
+        .way("highway=tertiary oneway=yes width=4 sidewalk=no name=Down", &[[shift + 60., 0.], [shift + 150., 0.]])
+        .way("highway=residential oneway=yes width=4 sidewalk=no name=Beside", &[[shift - 150., 6.5], [shift + 60., 6.5]]);
+    place
+}
+
+#[test]
+fn a_ramp_leaves_the_street_beside_it_alone() {
+    let (roads, ground) = ramp(0., trench).build();
+    for x in (-120..40).step_by(4).map(f64::from) {
+        for y in [4.5, 6.5, 8.5] { assert!((ground.floor(P::new(x, y)) - 400.).abs() < 0.15, "{x} {y}: {}", ground.floor(P::new(x, y))); }
+        if (-48. ..-3.).contains(&x) {
+            // Level across, on the terrain, and full height beside its walls.
+            for y in [-1.5, 0., 1.5] { assert!((ground.floor(P::new(x, y)) - trench(P::new(x, 0.))).abs() < 0.9, "{x} {y}: {}", ground.floor(P::new(x, y))); }
+            for y in [-2.7, 2.7] { assert!((ground.at(P::new(x, y)) - 400.).abs() < 0.4, "{x} {y}: {}", ground.at(P::new(x, y))); }
+        }
+    }
+    let deck = &roads.decks[0];
+    assert!((deck.height(P::ZERO) - ground.floor(P::new(-0.1, 0.))).abs() < 0.05 && deck.height(P::ZERO) < 396.);
+    // One surface where the cut ends.
+    for cut in &ground.cuts {
+        for p in cut.shape.0.iter().flat_map(|s| &s.rings[0]).filter(|p| p.x < -78.) { assert!((cut.at(&ground, *p) - ground.at(*p)).abs() < 1e-9, "{p}"); }
+    }
+}
+
+#[test]
+fn a_ramp_across_an_edge_is_the_same_in_both_units() {
+    fn there(p: P) -> f64 { trench(P::new(p.x - frame().side / 2. - 20., p.y)) }
+    let a = frame();
+    let b = Frame::new(TileId { x: a.tile.x + 1, ..a.tile });
+    let edge = a.side / 2.;
+    let place = ramp(edge + 20., there);
+    let [(_, ga), (_, gb)] = [a, b].map(|f| map_roads::build(&place.inputs_for(f)));
+    let across = |p: P| { let (lat, lon) = a.unproject(p); b.project(lat, lon) };
+    let mut deep = 0;
+    for i in 0..200 {
+        let p = P::new(edge, -10. + f64::from(i) * 0.1);
+        let (ha, hb) = (ga.floor(p), gb.floor(across(p)));
+        let rim = ga.cuts.iter().flat_map(|c| &c.shape.0).flat_map(|s| &s.rings).any(|r| (0..r.len()).any(|k| geom::project(&[r[k], r[(k + 1) % r.len()]], p).1 < 0.1));
+        assert!(rim || (ha - hb).abs() < 0.005 && (ga.at(p) - gb.at(across(p))).abs() < 0.005, "{p}: {ha} {hb}");
+        deep += i32::from(ha < 398.);
+    }
+    assert!(deep > 30, "{deep}");
+}
+
+#[test]
+fn a_wall_beside_a_road_is_not_a_slope() {
+    fn terrace(p: P) -> f64 { if p.y > 6. { 406. } else { 400. } }
+    let mut place = Place::new(terrace);
+    place.way("highway=primary width=8 sidewalk=no name=Below", &[[-120., 0.], [120., 0.]])
+        .way("highway=service width=4 name=Above", &[[-120., 14.], [120., 14.]]);
+    let (_, ground) = place.build();
+    for x in (-90..90).step_by(5).map(f64::from) {
+        assert!((ground.floor(P::new(x, 3.5)) - 400.).abs() < 0.1 && (ground.floor(P::new(x, 14.)) - 406.).abs() < 0.1);
+        // Nodes under the road serve both of its sides.
+        assert!((ground.at(P::new(x, 4.6)) - 406.).abs() < 1.1, "{x}: {}", ground.at(P::new(x, 4.6)));
+    }
+}
+
+#[test]
+fn a_garage_goes_in_level() {
+    let mut place = Place::new(|p| 400. + p.x.max(0.) * 0.4);
+    place.way("highway=residential name=Street", &[[-20., -90.], [-20., 90.]])
+        .way("highway=service", &[[-20., 0.], [0., 0.]])
+        .way("highway=service tunnel=yes layer=-1", &[[0., 0.], [20., 0.]]);
+    let (roads, _) = place.build();
+    let deck = &roads.decks[0];
+    let grade = deck.line.windows(2).zip(deck.heights.windows(2)).map(|(w, h)| (h[1] - h[0]).abs() / w[0].distance(w[1])).fold(0., f64::max);
+    assert!(grade < 0.15, "{grade}: {:?}", deck.heights);
+}
+
+#[test]
+fn decks_of_one_bridge_join() {
+    let mut place = Place::new(flat);
+    for (y, name) in [(0., "A"), (11., "B")] {
+        for (from, to, kind) in [(-200., -40., ""), (-40., 40., "bridge=yes layer=1"), (40., 200., "")] {
+            place.way(&format!("highway=primary width=7 sidewalk=no name={name} {kind}"), &[[from, y], [to, y]]);
+        }
+    }
+    let apart = place.build().0;
+    assert!(!apart.decks.iter().any(|d| d.outline.contains(P::new(0., 5.5))));
+    place.area("man_made=bridge layer=1", &[[-41., -5.], [41., -5.], [41., 16.], [-41., 16.]]);
+    let (roads, _) = place.build();
+    let [a, b] = &roads.decks[..] else { panic!("{} decks", roads.decks.len()) };
+    assert!(a.outline.and(&b.outline).area() < 0.1);
+    let whole = a.outline.or(&b.outline);
+    assert!((whole.area() - 80. * 21.).abs() < 5. && whole.0.len() == 1, "{}", whole.area());
+    // Nothing of it lies on the banks.
+    assert!(whole.bounds()[0].x > -40.1 && whole.bounds()[1].x < 40.1);
+}
+
+#[test]
+fn a_cut_takes_in_all_of_its_asphalt() {
+    let mut place = ramp(0., trench);
+    place.area("survey:surface=road", &[[-60., -4.], [-1., -4.], [-1., 2.], [-60., 2.]]);
+    let (roads, ground) = place.build();
+    for x in [-40., -25., -10.] {
+        let p = P::new(x, -3.6);
+        assert!(roads.asphalt.contains(p) && ground.cuts.iter().any(|c| c.contains(p)), "{p}");
+        assert!(!ground.cuts.iter().any(|c| c.contains(P::new(x, 5.))));
+    }
+}

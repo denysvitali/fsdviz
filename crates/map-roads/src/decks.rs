@@ -3,12 +3,12 @@
 //! A long one can't be known to both units whose edge it crosses. So there are
 //! two profiles: `level` takes all there is, `common` only what every unit
 //! around a place has. On the edge itself the second one counts.
-use crate::grade::Profile;
+use crate::grade::{Profile, EDGE};
 use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
 use crate::surfaces::band;
 use crate::tags;
-use map_core::{geom, Deck, Ground, Inputs, Note, Shape, Structure, P};
+use map_core::{geom, Deck, Geometry, Ground, Inputs, Note, Polygon, Shape, Structure, P};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// From one running surface to the next above it. A truck, its headroom and
@@ -30,6 +30,8 @@ const FOLLOW: f64 = 110.;
 /// And along a single way, as those are known in full. Terrain goes further
 /// than the other inputs.
 const FAR: f64 = 420.;
+/// Between two decks of one bridge at most.
+const SLOT: f64 = 2.;
 /// Over which `common` gives way inside a unit.
 const BLEND: f64 = 80.;
 
@@ -88,6 +90,7 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
     }
     let mut shapes = decks.shapes();
     decks.part(&levels, &mut shapes);
+    decks.join(&levels, &mut shapes);
     let mut heights = vec![];
     let mut out = vec![];
     for ((chain, levels), [outline, asphalt]) in decks.chains.iter().zip(levels).zip(shapes) {
@@ -101,7 +104,7 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         });
     }
     for road in &mut net.roads {
-        if road.structure == Structure::Ground { road.heights = road.line.iter().map(|&p| ground.at(p)).collect(); }
+        if road.structure == Structure::Ground { road.heights = road.line.iter().map(|&p| ground.floor(p)).collect(); }
     }
     for (road, heights) in heights { net.roads[road].heights = heights; }
     (out, ground)
@@ -229,7 +232,7 @@ impl<'a> Decks<'a> {
             // of the line this near to it.
             let near = STEP + 2. + chain.roads.iter().map(|&(r, _)| {
                 let road = &self.net.roads[r];
-                road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + 0.5
+                road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE
             }).fold(0., f64::max);
             for ((p, level), common) in chain.line.iter().zip(levels).zip(common) {
                 let t = ((self.inputs.frame.side / 2. - p.abs().max_element() - near) / BLEND).clamp(0., 1.);
@@ -256,8 +259,15 @@ impl<'a> Decks<'a> {
             let place = left.iter().position(|&c| ready(c)).unwrap_or(0);
             let c = left.remove(place);
             let chain = &self.chains[c];
-            let end = |node: u64, p: P| on.get(&node).copied().filter(|_| !self.heads.contains(&node)).unwrap_or_else(|| ground.at(p));
-            let ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
+            let end = |node: u64, p: P| on.get(&node).copied().filter(|_| !self.heads.contains(&node)).unwrap_or_else(|| ground.floor(p));
+            let mut ends = [end(chain.from, chain.line[0]), end(chain.to, chain.line[chain.line.len() - 1])];
+            // A garage's far end is as deep as its entrance, not at the surface.
+            if self.sign(c) < 0. {
+                let blind = [chain.from, chain.to].map(|n| self.net.arms[&n].len() == 1);
+                for (i, p) in [(0, chain.line[0]), (1, chain.line[chain.line.len() - 1])] {
+                    if blind[i] && !blind[1 - i] { ends[i] = ends[1 - i].min(ground.floor(p) - COVER); }
+                }
+            }
             levels[c] = level(c, ends, &levels);
             for (&(r, _), marks) in chain.roads.iter().zip(&chain.marks) {
                 let road = &self.net.roads[r];
@@ -281,7 +291,7 @@ impl<'a> Decks<'a> {
             let tunnel = self.net.roads[chain.roads[0].0].structure == Structure::Tunnel;
             let sign = if tunnel { -1. } else { 1. };
             let ends = [(chain.from, chain.line[0]), (chain.to, chain.line[chain.line.len() - 1])];
-            let [a, b] = ends.map(|e| ground.at(e.1) * sign);
+            let [a, b] = ends.map(|e| ground.floor(e.1) * sign);
             let mut portals = [(0f64, 0f64); 2];
             for pass in passes.iter().filter(|p| p.line < self.net.roads.len()) {
                 let away = [pass.station, n - pass.station];
@@ -290,7 +300,7 @@ impl<'a> Decks<'a> {
                 let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half).max(0.)).fold(f64::INFINITY, f64::min);
                 // Ends that differ make a short deck steep anyway.
                 if n < 2. * RISE { room = room.max(a + (b - a) * pass.station / n); }
-                let short = ground.at(pass.at) * sign + if tunnel { COVER } else { CLEAR } - room;
+                let short = ground.floor(pass.at) * sign + if tunnel { COVER } else { CLEAR } - room;
                 if short < 0.3 { continue; }
                 // The grid can't hold a cut right beside a road that stays up.
                 let depth = short.min(((away[0].min(away[1]) - pass.half) * 0.6).max(0.));
@@ -363,11 +373,11 @@ impl<'a> Decks<'a> {
             if rise > 0. { humps.push((s, half, rise)); }
         };
         for (&p, &s) in chain.line.iter().zip(&chain.stations) {
-            if sign < 0. { need(s, 0., COVER - ground.at(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.at(p) + 0.05); }
+            if sign < 0. { need(s, 0., COVER - ground.floor(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.floor(p) + 0.05); }
         }
         for pass in &self.passes[c] {
             match pass.line.checked_sub(self.net.roads.len()) {
-                None => need(pass.station, pass.half + ROUND, ground.at(pass.at) * sign + if sign < 0. { COVER } else { CLEAR }),
+                None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { COVER } else { CLEAR }),
                 Some(o) => if let Some(decks) = decks {
                     let line = &self.chains[o];
                     need(pass.station, pass.half + ROUND, sign * interpolate(&line.stations, &decks[o], geom::project(&line.line, pass.at).0) + CLEAR);
@@ -406,14 +416,14 @@ impl<'a> Decks<'a> {
         };
         for (&p, &s) in chain.line.iter().zip(&chain.stations) {
             if tunnel {
-                need(s, 0., COVER - ground.at(p));
+                need(s, 0., COVER - ground.floor(p));
             } else if s.min(n - s) > 10. {
-                need(s, 0., ground.at(p) + 0.05);
+                need(s, 0., ground.floor(p) + 0.05);
             }
         }
         for pass in &self.passes[c] {
             let other = match pass.line.checked_sub(self.net.roads.len()) {
-                None => ground.at(pass.at),
+                None => ground.floor(pass.at),
                 Some(o) => {
                     let line = &self.chains[o];
                     if levels[o].is_empty() { continue; }
@@ -456,6 +466,43 @@ impl<'a> Decks<'a> {
         }
     }
 
+    /// Bridges side by side are one structure if the map says so, or if hardly
+    /// anything is between them: what is left there becomes part of a deck.
+    fn join(&self, levels: &[Vec<f64>], shapes: &mut [[Shape; 2]]) {
+        let mapped: Vec<&Polygon> = self.inputs.features.iter().filter(|f| f.is("man_made", "bridge")).filter_map(|f| match &f.geometry { Geometry::Area(p) => Some(p), _ => None }).collect();
+        let bridges: Vec<usize> = (0..shapes.len()).filter(|&c| self.sign(c) > 0.).collect();
+        let height = |c: usize, p: P| interpolate(&self.chains[c].stations, &levels[c], geom::project(&self.chains[c].line, p).0);
+        // Not beyond a deck's ends, where the ground takes over.
+        let along = |c: usize| geom::stroke(&self.chains[c].line, 60., geom::Cap::Butt);
+        for (k, &c) in bridges.iter().enumerate() {
+            let [lo, hi] = shapes[c][0].bounds();
+            let near: Vec<usize> = bridges.iter().copied().filter(|&o| o != c && geom::overlaps(shapes[o][0].bounds(), [lo - 30., hi + 30.])).collect();
+            let level = |o: usize, p: P| (height(o, p) - height(c, p)).abs() < 1.5;
+            let mut more = vec![];
+            for &o in near.iter().filter(|o| bridges[..k].contains(o)) {
+                let both = shapes[c][0].or(&shapes[o][0]);
+                more.extend(both.buffer(SLOT / 2.).buffer(-SLOT / 2.).minus(&both).0.into_iter().filter(|p| level(o, p.centroid())));
+            }
+            let line = &self.chains[c].line;
+            for area in mapped.iter().filter(|a| geom::overlaps(a.bounds(), [lo, hi])) {
+                let whole = Shape::from((*area).clone());
+                let inside: f64 = whole.clip(line, true).iter().map(|l| geom::length(l)).sum();
+                if inside < geom::length(line) * 0.5 { continue; }
+                more.extend(whole.0);
+            }
+            if more.is_empty() { continue; }
+            let taken = Shape::union(near.iter().flat_map(|&o| shapes[o][0].0.iter().cloned()));
+            let mut part = Shape::union(more).and(&along(c)).minus(&shapes[c][0]).minus(&taken);
+            // Each piece to the nearest deck, the first of two as near.
+            part.0.retain(|p| {
+                let q = p.centroid();
+                let off = |c: usize| geom::project(&self.chains[c].line, q).1;
+                !near.iter().any(|&o| level(o, q) && off(o) < off(c) - 0.01) && p.area() > 0.05
+            });
+            shapes[c][0] = shapes[c][0].or(&part);
+        }
+    }
+
     /// Outline and asphalt of each deck. Where one joins another its share
     /// ends at the other's edge.
     fn shapes(&self) -> Vec<[Shape; 2]> {
@@ -464,7 +511,7 @@ impl<'a> Decks<'a> {
             for &(r, _) in &chain.roads {
                 let road = &self.net.roads[r];
                 let half = road.width / 2.;
-                all[0].extend(band(&road.line, half + road.left.sidewalk + 0.5, half + road.right.sidewalk + 0.5).0);
+                all[0].extend(band(&road.line, half + road.left.sidewalk + EDGE, half + road.right.sidewalk + EDGE).0);
                 all[1].extend(band(&road.line, half, half).0);
             }
             all.map(Shape::union)

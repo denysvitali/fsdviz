@@ -14,10 +14,11 @@ pub fn build(inputs: &Inputs) -> (Roads, Ground) {
     let mut net = graph::build(inputs);
     let mut out = Roads::default();
     let mut profile = grade::Profile::new(&net, inputs, &bare);
-    let (decks, ground) = decks::build(inputs, &mut net, &mut profile, &bare, &mut out.notes);
+    let (decks, mut ground) = decks::build(inputs, &mut net, &mut profile, &bare, &mut out.notes);
     out.decks = decks;
     let sites = sites::build(inputs, &net);
     surfaces::build(inputs, &net, &sites, &mut out);
+    profile.widen(&mut ground, &out.asphalt);
     out.sites = sites;
     out.roads = net.roads;
     (out, ground)

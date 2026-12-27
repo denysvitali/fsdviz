@@ -21,7 +21,7 @@ pub mod world;
 
 pub use frame::{Frame, P};
 pub use geom::{Polygon, Shape};
-pub use ground::Ground;
+pub use ground::{Cut, Ground};
 pub use inputs::{Country, Feature, Geometry, Inputs, Photo, Sheet, Tags, Terrain};
 pub use map_format::proto::{Evidence, Front, Marking, Material, Model, Roof, Structure};
 pub use world::*;

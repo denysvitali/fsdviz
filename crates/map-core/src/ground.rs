@@ -5,9 +5,15 @@
 //! global, so neighbouring units share their nodes. Whatever is draped over it
 //! is cut along the same triangles and lies in them exactly: surfaces that
 //! meet have no cracks, and nothing sinks into the ground between vertices.
+//!
+//! One height per node can't hold two levels side by side. A road that leaves
+//! the level of the ground beside it, as a ramp between walls does, lies on a
+//! [`Cut`]: a sheet of its own on the same nodes, and a hole in the ground.
 use crate::frame::{Frame, P};
+use crate::geom::{overlaps, project, Shape};
 use crate::inputs::Terrain;
 use map_format::UNIT;
+use std::collections::HashMap;
 
 /// The level whose tile corners are the nodes.
 pub const LEVEL: u8 = 22;
@@ -27,6 +33,32 @@ pub struct Ground {
     /// Row by row from the south, [`Self::NODES`] each way. Metres above sea
     /// level.
     pub heights: Vec<f64>,
+    /// Disjoint.
+    pub cuts: Vec<Cut>,
+}
+
+/// Roads below or above the ground beside them.
+#[derive(Clone, Debug)]
+pub struct Cut {
+    /// Among those of its unit.
+    pub id: usize,
+    pub shape: Shape,
+    pub bounds: [P; 2],
+    /// Heights that differ from the ground's, by node.
+    pub heights: HashMap<usize, f64>,
+}
+
+impl Cut {
+    pub fn at(&self, ground: &Ground, p: P) -> f64 {
+        ground.corners(p).iter().map(|&(i, w)| self.heights.get(&i).unwrap_or(&ground.heights[i]) * w).sum()
+    }
+
+    /// With its rim, where roads enter tunnels.
+    pub fn contains(&self, p: P) -> bool {
+        const RIM: f64 = 0.05;
+        let near = |r: &Vec<P>| (0..r.len()).any(|i| project(&[r[i], r[(i + 1) % r.len()]], p).1 < RIM);
+        overlaps(self.bounds, [p - RIM, p + RIM]) && (self.shape.contains(p) || self.shape.0.iter().flat_map(|s| &s.rings).any(near))
+    }
 }
 
 impl Ground {
@@ -46,25 +78,49 @@ impl Ground {
                     .find_map(|(x, y)| known[y.filter(|&y| y < NODES)? * NODES + x.filter(|&x| x < NODES)?])
             }).unwrap_or(0.)
         })).collect();
-        Self { step, origin, heights }
+        Self { step, origin, heights, cuts: vec![] }
     }
 
     pub fn node(&self, i: usize) -> P {
         self.origin + P::new((i % NODES) as f64, (i / NODES) as f64) * self.step
     }
 
-    /// On the triangle above `p`. Clamped at the grid's rim.
-    pub fn at(&self, p: P) -> f64 {
+    /// The nodes within `reach` of a place, with their distances from it.
+    pub fn around(&self, p: P, reach: f64, mut visit: impl FnMut(usize, f64)) {
+        let lo = ((p - reach - self.origin) / self.step).ceil().max(P::ZERO);
+        let hi = ((p + reach - self.origin) / self.step).floor().min(P::splat((NODES - 1) as f64));
+        if !(lo.x <= hi.x && lo.y <= hi.y) { return; }
+        for y in lo.y as usize..=hi.y as usize {
+            for x in lo.x as usize..=hi.x as usize {
+                let i = y * NODES + x;
+                let d = self.node(i).distance(p);
+                if d <= reach { visit(i, d); }
+            }
+        }
+    }
+
+    /// The corners of the triangle around `p` and their weights. Clamped at
+    /// the grid's rim.
+    pub fn corners(&self, p: P) -> [(usize, f64); 3] {
         let q = ((p - self.origin) / self.step).clamp(P::ZERO, P::splat((NODES - 1) as f64));
         let (x, y) = ((q.x as usize).min(NODES - 2), (q.y as usize).min(NODES - 2));
         let (fx, fy) = (q.x - x as f64, q.y - y as f64);
-        let h = |x: usize, y: usize| self.heights[y * NODES + x];
-        let (sw, se, nw, ne) = (h(x, y), h(x + 1, y), h(x, y + 1), h(x + 1, y + 1));
+        let i = y * NODES + x;
         if fx + fy <= 1. {
-            sw + (se - sw) * fx + (nw - sw) * fy
+            [(i, 1. - fx - fy), (i + 1, fx), (i + NODES, fy)]
         } else {
-            ne + (nw - ne) * (1. - fx) + (se - ne) * (1. - fy)
+            [(i + NODES + 1, fx + fy - 1.), (i + NODES, 1. - fx), (i + 1, 1. - fy)]
         }
+    }
+
+    /// The ground itself, also where a cut has taken it away.
+    pub fn at(&self, p: P) -> f64 {
+        self.corners(p).iter().map(|&(i, w)| self.heights[i] * w).sum()
+    }
+
+    /// Where one stands: in a cut on its floor.
+    pub fn floor(&self, p: P) -> f64 {
+        self.cuts.iter().find(|c| c.contains(p)).map_or_else(|| self.at(p), |c| c.at(self, p))
     }
 
     /// Cuts a counterclockwise triangle along the grid. Calls `emit` with

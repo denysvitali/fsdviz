@@ -20,6 +20,7 @@ flowchart LR
 - **Unit of work**: one z14 tile with 250 m around it. Nothing farther away may influence it, so a tile is the same whichever region it was built with. `cargo run --release -p map-roads --example seam REGION.toml CACHE` compares neighbours along their edge.
 - **Placement**: tiles hang on their four corners on the WGS84 ellipsoid ([geo.rs](../crates/map-format/src/geo.rs)). Neighbours share corners, so there is no seam and no drift over any distance.
 - **Ground**: heights on a global z22 grid. All that lies on the ground is cut along its triangles ([ground.rs](../crates/map-core/src/ground.rs)), so surfaces meet without cracks.
+- **Cuts**: one height per node, some 7 m apart, can't hold two levels side by side. A road with a step beside it (a ramp, a terrace, a road under a wall) lies on a sheet of its own on the same nodes, and leaves a hole in the ground ([grade.rs](../crates/map-roads/src/grade.rs)). The builder puts walls between the two. Ask `Ground::floor` where one stands and `Ground::at` for the ground beside.
 - **Dependencies**: `viewer/` keeps its own lockfile and may use `map-format`, `map-runtime` and `map-render`. The compiler's libraries can't reach the car.
 - **Evidence**: every feature says whether it was surveyed, detected, mapped, inferred or made up. Don't show an inferred one as measured.
 

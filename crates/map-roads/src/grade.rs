@@ -3,11 +3,14 @@
 //! Heights follow the terrain along each road, smoothed over some 15 m, and
 //! are level across it. Influence dies off within a few smoothing lengths, so
 //! a node far inside the margin gets the same height in every unit.
+//!
+//! Where the terrain beside a road is too far above or below it, as beside a
+//! ramp or on a terrace, the road leaves the ground: see [`Cut`].
 use crate::graph::{through, Network};
 use crate::tags;
-use map_core::{geom, Ground, Inputs, Structure, P};
+use map_core::{geom, Cut, Ground, Inputs, Shape, Structure, Terrain, P};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Smoothing length, applied twice, metres.
 const SMOOTH: f64 = 8.;
@@ -17,9 +20,26 @@ const STEP: f64 = 4.;
 /// slope back to the terrain beyond.
 const SHOULDER: f64 = 6.5;
 const FADE: f64 = 8.;
+/// From the pavement of a cut to its walls, as in a tunnel.
+pub const EDGE: f64 = 0.5;
+/// The least step beside a road that a wall holds rather than a slope, and
+/// how far from the pavement it is looked for.
+const DROP: f64 = 1.2;
+const BESIDE: f64 = 3.;
+/// The steepest that ground beside a road just goes on.
+const SLOPE: f64 = 0.35;
+/// Not worth a wall, and how far a cut may go on until there.
+const LEVEL: f64 = 0.3;
+const START: f64 = 60.;
+/// How far a cut goes on beyond that, and over which part of that it
+/// has the ground's own nodes: more than a cell's diagonal, so that both
+/// surfaces are one where it ends.
+const RUNOUT: f64 = 18.;
+const SHARED: f64 = 9.5;
 
 struct Sample {
     at: P,
+    along: P,
     terrain: f64,
     /// Half the pavement, and half the carriageway.
     reach: f64,
@@ -32,6 +52,8 @@ struct Sample {
     pair: Option<[(usize, f64); 2]>,
     /// A bridge or tunnel begins at a place, in a direction.
     head: Option<(P, P)>,
+    /// Which is a tunnel's.
+    portal: bool,
 }
 
 /// Ground roads as samples that share those at junctions.
@@ -43,12 +65,28 @@ pub struct Profile {
     nodes: BTreeMap<u64, usize>,
     /// How far the ground has to give way for a bridge or tunnel.
     cuts: Vec<f64>,
+    terrain: Terrain,
+}
+
+/// Where the ground beside a cut has to be.
+struct Bank {
+    at: P,
+    level: f64,
+}
+
+/// Which samples lie apart from the ground, by the cut they are in. `shared`
+/// ones shape both.
+struct Sunk {
+    cut: Vec<Option<usize>>,
+    apart: Vec<bool>,
+    /// The ends of each cut that lead back to the ground.
+    ends: Vec<Vec<P>>,
 }
 
 impl Profile {
     pub fn new(net: &Network, inputs: &Inputs, bare: &Ground) -> Self {
         let height = |p: P| inputs.terrain.at(p).unwrap_or_else(|| bare.at(p));
-        let mut it = Self { samples: vec![], links: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![] };
+        let mut it = Self { samples: vec![], links: vec![], roads: vec![vec![]; net.roads.len()], nodes: BTreeMap::new(), cuts: vec![], terrain: inputs.terrain.clone() };
         for (i, road) in net.roads.iter().enumerate() {
             if road.structure != Structure::Ground { continue; }
             let half = road.width / 2.;
@@ -69,7 +107,7 @@ impl Profile {
                 let id = known.unwrap_or_else(|| {
                     let side = along.perp() * half * 0.6;
                     let terrain = height(at) / 2. + (height(at + side) + height(at - side)) / 4.;
-                    it.samples.push(Sample { at, terrain, reach, half, weight: 0., priority, pair: None, head: None });
+                    it.samples.push(Sample { at, along, terrain, reach, half, weight: 0., priority, pair: None, head: None, portal: false });
                     it.links.push(vec![]);
                     it.samples.len() - 1
                 });
@@ -116,6 +154,7 @@ impl Profile {
     fn head(&mut self, net: &Network, id: usize, ground: &[&crate::graph::Arm], structure: &crate::graph::Arm, height: &impl Fn(P) -> f64) {
         let at = self.samples[id].at;
         self.samples[id].pair = None;
+        self.samples[id].portal = net.roads[structure.road].structure == Structure::Tunnel;
         if let [arm] = ground {
             let line = net.outward(**arm);
             if geom::length(&line) > 16. {
@@ -194,92 +233,308 @@ impl Profile {
         out
     }
 
+    /// Finds roads with a step beside them.
+    fn sunk(&self, levels: &[f64]) -> (Sunk, Vec<Bank>) {
+        let n = self.samples.len();
+        let beside = |i: usize, side: f64, off: f64| {
+            let s = &self.samples[i];
+            self.terrain.at(s.at + s.along.perp() * side * (s.reach + off))
+        };
+        // Up to a wall first: where one road is above another the lower one
+        // has it.
+        let step = |i: usize, side: f64| {
+            let (Some(edge), Some(far)) = (beside(i, side, 0.), beside(i, side, BESIDE)) else { return 0. };
+            // A slope can just go on, unless the road was dug into it.
+            if self.cuts[i] > DROP / 3. || (far - edge).abs() > SLOPE * BESIDE && (far - edge) * (far - levels[i]) > 0. { far - levels[i] } else { 0. }
+        };
+        let above: Vec<bool> = (0..n).map(|i| step(i, 1.).max(step(i, -1.)) > DROP).collect();
+        let index = Nearby::new(self.samples.iter().map(|s| s.at));
+        let lower = |i: usize, p: P| index.within(p, 16.).any(|j| above[j] && j != i && levels[j] < levels[i] - DROP / 2. && self.samples[j].at.distance(p) < self.samples[j].reach + BESIDE + 1.5);
+        let below = |i: usize| [1., -1.].into_iter().any(|side| {
+            let s = &self.samples[i];
+            let p = s.at + s.along.perp() * side * (s.reach + BESIDE);
+            step(i, side) < -DROP && !lower(i, p)
+        });
+        let steep: Vec<bool> = (0..n).map(|i| above[i] || below(i)).collect();
+        // A lone one is noise.
+        let firm: Vec<(usize, f64)> = (0..n).filter(|&i| steep[i] && self.spread(&[(i, 0.)], 10.).keys().filter(|&&j| steep[j]).count() > 2).map(|i| (i, 0.)).collect();
+        // From there on to where the road is as high as its banks, or the shallow
+        // start of a ramp would still pull at the ground.
+        let off = |i: usize| [1., -1.].into_iter().filter_map(|side| Some((beside(i, side, BESIDE)? - levels[i]).abs())).fold(0., f64::max);
+        let start: Vec<(usize, f64)> = self.spread_while(&firm, START, |i| off(i) > LEVEL).into_keys().map(|i| (i, 0.)).collect();
+        let reach = self.spread(&start, RUNOUT);
+        let mut sunk = Sunk { cut: vec![None; n], apart: vec![false; n], ends: vec![] };
+        for (&i, &d) in &reach { sunk.apart[i] = d < RUNOUT - SHARED; }
+        for &first in reach.keys() {
+            if sunk.cut[first].is_some() { continue; }
+            let id = sunk.ends.len();
+            sunk.ends.push(vec![]);
+            let mut queue = vec![first];
+            while let Some(i) = queue.pop() {
+                if sunk.cut[i].replace(id).is_some() { continue; }
+                for &(j, _) in &self.links[i] {
+                    if !reach.contains_key(&j) { sunk.ends[id].push(self.samples[i].at); } else if sunk.cut[j].is_none() { queue.push(j); }
+                }
+            }
+        }
+        let mut banks = vec![];
+        for i in (0..n).filter(|&i| sunk.apart[i]) {
+            let s = &self.samples[i];
+            for side in [1., -1.] {
+                // A wall is sharper than the terrain has it: out to where it
+                // is level again.
+                let profile: Vec<f64> = (1..=6).map_while(|k| beside(i, side, f64::from(k))).collect();
+                let Some(&near) = profile.first() else { continue };
+                let steep = |w: &&[f64]| (w[1] - w[0]).abs() > SLOPE && (w[1] - w[0]) * (w[1] - levels[i]) > 0.;
+                let run = profile.windows(2).skip_while(|w| !steep(w)).take_while(steep).last();
+                let level = run.map_or(near, |w| w[1]);
+                let at = s.at + s.along.perp() * side * (s.reach + EDGE + 0.3);
+                // Not on another road, which has a level of its own.
+                let taken = index.within(at, 12.).any(|j| {
+                    let o = &self.samples[j];
+                    self.links[j].iter().any(|&(k, _)| (sunk.cut[j].is_none() || sunk.cut[j] == sunk.cut[i]) && k != i && j != i && geom::project(&[o.at, self.samples[k].at], at).1 < o.half)
+                });
+                if !taken { banks.push(Bank { at, level }); }
+            }
+        }
+        (sunk, banks)
+    }
+
+    /// Samples along the roads from some with their distances, up to `limit`.
+    fn spread(&self, from: &[(usize, f64)], limit: f64) -> BTreeMap<usize, f64> {
+        self.spread_while(from, limit, |_| true)
+    }
+
+    fn spread_while(&self, from: &[(usize, f64)], limit: f64, pass: impl Fn(usize) -> bool) -> BTreeMap<usize, f64> {
+        let mut seen: BTreeMap<usize, f64> = from.iter().copied().collect();
+        let mut queue: Vec<usize> = seen.keys().copied().collect();
+        while let Some(i) = queue.pop() {
+            for &(j, d) in &self.links[i] {
+                let far = seen[&i] + d;
+                if far <= limit && pass(j) && seen.get(&j).is_none_or(|&s| far < s - 1e-9) {
+                    seen.insert(j, far);
+                    queue.push(j);
+                }
+            }
+        }
+        seen
+    }
+
     /// The terrain with roads let into it.
     pub fn shape(&self, bare: &Ground) -> Ground {
         let levels = self.levels();
+        let (sunk, banks) = self.sunk(&levels);
         let mut ground = bare.clone();
-        let n = Ground::NODES;
-        // Per node the weighted heights, the weights, and the distance from
-        // the nearest pavement.
-        let mut sums = vec![(0., 0., f64::INFINITY); n * n];
-        let mut visit = |at: P, half: f64, reach: f64, weight: f64, head: Option<(P, P)>, level: f64| {
-            let span = reach + SHOULDER + FADE;
-            let lo = ((at - span - ground.origin) / ground.step).ceil().max(P::ZERO);
-            let hi = ((at + span - ground.origin) / ground.step).floor().min(P::splat((n - 1) as f64));
-            if !(lo.x <= hi.x && lo.y <= hi.y) { return; }
-            for y in lo.y as usize..=hi.y as usize {
-                for x in lo.x as usize..=hi.x as usize {
-                    let p = ground.node(y * n + x);
-                    let d = p.distance(at);
-                    if d > span { continue; }
-                    let mut off = d - reach;
-                    let mut k = weight / (1. + (d / half.clamp(2., 7.)).powi(2)).powi(4);
-                    if let Some((end, out)) = head {
-                        let beyond = (p - end).dot(out);
-                        if beyond > 0. {
-                            off = off.max(0.) + 1.3 * beyond;
-                            k *= (1. - beyond / 12.).max(0.).powi(2);
-                        }
-                    }
-                    let sum = &mut sums[y * n + x];
-                    sum.0 += k * level;
-                    sum.1 += k;
-                    sum.2 = sum.2.min(off);
-                }
+        let mut sheet = Sheet::new(&ground);
+        self.press(&mut sheet, &ground, &levels, |i| !sunk.apart[i]);
+        // Under a cut only the banks count.
+        let mut holes = vec![false; ground.heights.len()];
+        for (i, s) in self.samples.iter().enumerate().filter(|s| sunk.apart[s.0]) {
+            for &(j, _) in self.links[i].iter().filter(|l| sunk.apart[l.0]) {
+                if j > i { ground.around((s.at + self.samples[j].at) / 2., s.reach.max(self.samples[j].reach) + EDGE + 1.6 + STEP / 2., |k, _| {
+                    holes[k] |= geom::project(&[s.at, self.samples[j].at], bare.node(k)).1 < s.reach.max(self.samples[j].reach) + EDGE + 1.6;
+                }); }
             }
+        }
+        let mut banks = banks;
+        for (s, level) in self.samples.iter().zip(&levels).enumerate().filter(|s| sunk.apart[s.0] && s.1.0.portal).map(|s| s.1) {
+            let Some((end, out)) = s.head else { continue };
+            // The terrain may show the ramp going on where the map has a roof.
+            let above: Vec<f64> = [4., 6., 8., 10.].iter().filter_map(|d| self.terrain.at(end + out * *d)).collect();
+            let Some(top) = above.iter().copied().find(|h| h - level > 4.5).or(above.iter().copied().reduce(f64::max)) else { continue };
+            for side in [-0.8, 0., 0.8] { banks.push(Bank { at: end + out * 0.5 + out.perp() * side * s.reach, level: top }); }
+            ground.around(end, s.reach + 10., |k, _| holes[k] |= geom::project(&[end, end + out * 8.], bare.node(k)).1 < s.reach + EDGE + 1.6);
+        }
+        let mut near: HashMap<usize, [f64; 2]> = sheet.touched.iter().map(|&k| (k, [f64::INFINITY, f64::NEG_INFINITY])).collect();
+        for b in &banks {
+            ground.around(b.at, SHOULDER + FADE, |k, d| if holes[k] {
+                sheet.add(k, STEP / (1. + (d / 2.).powi(2)).powi(4), b.level, 0.);
+                let [lo, hi] = near.entry(k).or_insert([f64::INFINITY, f64::NEG_INFINITY]);
+                (*lo, *hi) = (lo.min(b.level), hi.max(b.level));
+            });
+        }
+        sheet.lay(&mut ground);
+        self.settle(&mut ground, &sheet, &levels, |i| !sunk.apart[i], &banks, &holes);
+        // Between the banks, not beyond: a node can serve only one side.
+        for &i in sheet.touched.iter().filter(|&&i| holes[i]) {
+            let [lo, hi] = near[&i];
+            if lo <= hi { ground.heights[i] = ground.heights[i].clamp(lo, hi); }
+        }
+        for (id, ends) in sunk.ends.iter().enumerate() {
+            let mine = |i: usize| sunk.cut[i] == Some(id);
+            let mut floor = ground.clone();
+            let mut sheet = Sheet::new(&floor);
+            self.press(&mut sheet, &floor, &levels, mine);
+            sheet.lay(&mut floor);
+            self.settle(&mut floor, &sheet, &levels, mine, &[], &[]);
+            let shape = self.outline(mine);
+            let shape = ground.cuts.iter().fold(shape, |s, c: &Cut| s.minus(&c.shape));
+            if shape.is_empty() { continue; }
+            let heights = sheet.touched.iter().filter_map(|&k| {
+                let p = ground.node(k);
+                let d = ends.iter().map(|e| e.distance(p)).fold(f64::INFINITY, f64::min);
+                let t = ((d - SHARED) / (RUNOUT - SHARED)).clamp(0., 1.);
+                (t > 0.).then(|| (k, ground.heights[k] + (floor.heights[k] - ground.heights[k]) * t * t * (3. - 2. * t)))
+            }).collect::<HashMap<_, _>>();
+            ground.cuts.push(Cut { id, bounds: shape.bounds(), shape, heights });
+        }
+        ground
+    }
+
+    /// Surveyed asphalt can be wider than its road. A cut takes in what
+    /// belongs to it, up to other roads.
+    pub fn widen(&self, ground: &mut Ground, asphalt: &Shape) {
+        let (sunk, _) = self.sunk(&self.levels());
+        for k in 0..ground.cuts.len() {
+            let id = ground.cuts[k].id;
+            let beside = self.bands(|i| sunk.cut[i] == Some(id), BESIDE).and(asphalt).minus(&ground.cuts[k].shape);
+            if beside.is_empty() { continue; }
+            let [lo, hi] = beside.bounds();
+            let near = |i: usize| self.samples[i].at.cmpge(lo - 20.).all() && self.samples[i].at.cmple(hi + 20.).all();
+            let others = self.bands(|i| near(i) && sunk.cut[i] != Some(id), 0.);
+            let more = ground.cuts.iter().enumerate().filter(|c| c.0 != k).fold(beside.minus(&others), |s, c| s.minus(&c.1.shape));
+            let cut = &mut ground.cuts[k];
+            cut.shape = cut.shape.or(&more).buffer(0.02).buffer(-0.02);
+            cut.bounds = cut.shape.bounds();
+        }
+    }
+
+    /// The area between a cut's walls, with the corners of its junctions.
+    fn outline(&self, mine: impl Fn(usize) -> bool) -> Shape {
+        // Kerbs turn around corners.
+        self.bands(mine, 0.).buffer(3.).buffer(-3.)
+    }
+
+    /// Along roads from wall to wall, and `more` on both sides.
+    fn bands(&self, mine: impl Fn(usize) -> bool, more: f64) -> Shape {
+        let mut bands = vec![];
+        for road in &self.roads {
+            for run in road.split(|&i| !mine(i)).filter(|r| r.len() > 1) {
+                // Junctions are as wide as their widest road.
+                let reach = run.iter().map(|&i| self.samples[i].reach).fold(f64::INFINITY, f64::min);
+                let line: Vec<P> = run.iter().map(|&i| self.samples[i].at).collect();
+                bands.extend(geom::stroke(&line, 2. * (reach + EDGE + more), geom::Cap::Butt).0);
+            }
+        }
+        Shape::union(bands)
+    }
+
+    /// Weighs the levels of some samples at the nodes around them.
+    fn press(&self, sheet: &mut Sheet, ground: &Ground, levels: &[f64], mine: impl Fn(usize) -> bool) {
+        let mut visit = |at: P, half: f64, reach: f64, weight: f64, head: Option<(P, P)>, level: f64| {
+            ground.around(at, reach + SHOULDER + FADE, |i, d| {
+                let mut off = d - reach;
+                let mut k = weight / (1. + (d / half.clamp(2., 7.)).powi(2)).powi(4);
+                if let Some((end, out)) = head {
+                    let beyond = (ground.node(i) - end).dot(out);
+                    if beyond > 0. {
+                        off = off.max(0.) + 1.3 * beyond;
+                        k *= (1. - beyond / 12.).max(0.).powi(2);
+                    }
+                }
+                sheet.add(i, k, level, off);
+            });
         };
-        for (id, s) in self.samples.iter().enumerate() {
+        for (id, s) in self.samples.iter().enumerate().filter(|s| mine(s.0)) {
             visit(s.at, s.half, s.reach, s.weight * s.priority, s.head, levels[id]);
             // Halfway to the next, so that the sum hardly depends on where
             // the samples are.
             for &(next, d) in &self.links[id] {
                 let t = &self.samples[next];
-                if next > id { visit((s.at + t.at) / 2., s.half.min(t.half), s.reach.min(t.reach), d * s.priority.min(t.priority), s.head.or(t.head), (levels[id] + levels[next]) / 2.); }
+                if next > id && mine(next) { visit((s.at + t.at) / 2., s.half.min(t.half), s.reach.min(t.reach), d * s.priority.min(t.priority), s.head.or(t.head), (levels[id] + levels[next]) / 2.); }
             }
         }
-        let mut held = vec![0.; n * n];
-        for (i, &(sum, weight, off)) in sums.iter().enumerate() {
-            if weight <= 0. { continue; }
-            let t = ((off - SHOULDER) / FADE).clamp(0., 1.);
-            held[i] = 1. - t * t * (3. - 2. * t);
-            ground.heights[i] += (sum / weight - ground.heights[i]) * held[i];
-        }
-        self.settle(&mut ground, &levels, &held);
-        ground
     }
 
     /// Bends the triangles under each carriageway closer to its profile where
-    /// roads at different heights share grid nodes.
-    fn settle(&self, ground: &mut Ground, levels: &[f64], held: &[f64]) {
-        let n = Ground::NODES;
-        let mut points = vec![];
+    /// roads at different heights share grid nodes, and those beside a cut to
+    /// the top of its walls.
+    fn settle(&self, ground: &mut Ground, sheet: &Sheet, levels: &[f64], mine: impl Fn(usize) -> bool, banks: &[Bank], holes: &[bool]) {
+        let mut points: Vec<(P, f64, f64)> = banks.iter().map(|b| (b.at, b.level, 0.4)).collect();
         for road in &self.roads {
-            for w in road.windows(2) {
+            for w in road.windows(2).filter(|w| mine(w[0]) && mine(w[1])) {
                 let (a, b) = (&self.samples[w[0]], &self.samples[w[1]]);
                 let side = (b.at - a.at).normalize_or_zero().perp() * a.half.min(b.half) * 0.9;
                 for off in [-1., 0., 1.] { points.push(((a.at + b.at) / 2. + side * off, (levels[w[0]] + levels[w[1]]) / 2., a.priority.min(b.priority))); }
             }
         }
-        let corners: Vec<[(usize, f64); 3]> = points.iter().map(|&(p, ..)| {
-            let q = ((p - ground.origin) / ground.step).clamp(P::ZERO, P::splat((n - 1) as f64 - 1e-6));
-            let (x, y) = (q.x as usize, q.y as usize);
-            let (fx, fy) = (q.x - x as f64, q.y - y as f64);
-            let i = y * n + x;
-            if fx + fy <= 1. { [(i, 1. - fx - fy), (i + 1, fx), (i + n, fy)] } else { [(i + n + 1, fx + fy - 1.), (i + n, 1. - fx), (i + 1, 1. - fy)] }
-        }).collect();
-        let mut sums = vec![(0., 0.); n * n];
+        let corners: Vec<[(usize, f64); 3]> = points.iter().map(|p| ground.corners(p.0)).collect();
+        let mut sums = vec![(0., 0.); ground.heights.len()];
         for _ in 0..8 {
-            sums.fill((0., 0.));
-            for (&(_, level, priority), corners) in points.iter().zip(&corners) {
+            for (n, (&(_, level, priority), corners)) in points.iter().zip(&corners).enumerate() {
                 let error = level - corners.iter().map(|&(i, w)| ground.heights[i] * w).sum::<f64>();
-                for &(i, w) in corners {
+                // Banks are where they are. Only what a cut took away moves.
+                for &(i, w) in corners.iter().filter(|c| n >= banks.len() || holes[c.0]) {
                     sums[i].0 += priority * w * error;
                     sums[i].1 += priority * w;
                 }
             }
-            for (i, &(sum, weight)) in sums.iter().enumerate() {
-                if weight > 0.002 { ground.heights[i] += held[i] * sum / weight; }
+            for &i in &sheet.touched {
+                let (sum, weight) = std::mem::take(&mut sums[i]);
+                if weight > 0.002 { ground.heights[i] += sheet.held[&i] * sum / weight; }
             }
+            // What a bank's triangle has beyond the nodes in work.
+            for c in corners.iter().flatten() { sums[c.0] = (0., 0.); }
         }
+    }
+}
+
+/// Levels gathered at the grid's nodes.
+struct Sheet {
+    /// Per node the weighted heights, the weights, and the distance from the
+    /// nearest pavement.
+    sums: Vec<(f64, f64, f64)>,
+    touched: Vec<usize>,
+    /// How far each of those follows, from 0 to 1.
+    held: HashMap<usize, f64>,
+}
+
+impl Sheet {
+    fn new(ground: &Ground) -> Self {
+        Self { sums: vec![(0., 0., f64::INFINITY); ground.heights.len()], touched: vec![], held: HashMap::new() }
+    }
+
+    fn add(&mut self, i: usize, weight: f64, level: f64, off: f64) {
+        let sum = &mut self.sums[i];
+        if weight <= 0. { return; }
+        if sum.1 == 0. { self.touched.push(i); }
+        *sum = (sum.0 + weight * level, sum.1 + weight, sum.2.min(off));
+    }
+
+    /// Moves the ground to them.
+    fn lay(&mut self, ground: &mut Ground) {
+        self.held = self.touched.iter().map(|&i| {
+            let (sum, weight, off) = self.sums[i];
+            let t = ((off - SHOULDER) / FADE).clamp(0., 1.);
+            let held = 1. - t * t * (3. - 2. * t);
+            ground.heights[i] += (sum / weight - ground.heights[i]) * held;
+            (i, held)
+        }).collect();
+    }
+}
+
+/// Points by cells of 16 m.
+struct Nearby {
+    points: Vec<P>,
+    cells: HashMap<[i32; 2], Vec<usize>>,
+}
+
+impl Nearby {
+    const CELL: f64 = 16.;
+
+    fn cell(p: P) -> [i32; 2] {
+        (p / Self::CELL).floor().to_array().map(|v| v as i32)
+    }
+
+    fn new(points: impl Iterator<Item = P>) -> Self {
+        let points: Vec<P> = points.collect();
+        let mut cells: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, &p) in points.iter().enumerate() { cells.entry(Self::cell(p)).or_default().push(i); }
+        Self { points, cells }
+    }
+
+    fn within(&self, p: P, reach: f64) -> impl Iterator<Item = usize> + '_ {
+        let ([x0, y0], [x1, y1]) = (Self::cell(p - reach), Self::cell(p + reach));
+        (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| [x, y])).filter_map(|c| self.cells.get(&c)).flatten().copied().filter(move |&i| self.points[i].distance(p) < reach)
     }
 }
