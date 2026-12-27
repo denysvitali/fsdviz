@@ -156,7 +156,12 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         }
         if nodes.len() < 2 { return None; }
         let middle = nodes[nodes.len() / 2].1;
-        let section = tags::section(&f.tags, inputs.country_at(middle))?;
+        let mut section = tags::section(&f.tags, inputs.country_at(middle))?;
+        // North and south of an edge a frame's metres differ by 0.03 %, which
+        // shows where a kerb runs almost along it. The way's own place decides.
+        let scale = inputs.frame.scale(nodes[0].1);
+        let Road { width, left, right, .. } = &mut section.road;
+        for w in [width, &mut left.sidewalk, &mut left.parking, &mut left.cycle, &mut right.sidewalk, &mut right.parking, &mut right.cycle] { *w /= scale; }
         if section.reverse { nodes.reverse(); }
         let mut ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
         if ids[0] > ids[ids.len() - 1] { ids.reverse(); }

@@ -16,7 +16,7 @@ flowchart LR
 
 - **Two views of one world.** A tile's *render* object is triangles, ready to upload. Its *semantic* object says what they are. The explorer draws the first. The car reads the second, since it must let what it sees right now overrule the map, and it can't tell a mesh to make room. A third, *debug*, has provenance and is only fetched by the inspector.
 - **Format**: [map.proto](../proto/fsdviz/map/v1/map.proto), Protocol Buffers in Zstandard frames, named by their SHA-256. A new snapshot shares every object that didn't change.
-- **Unit of work**: one z14 tile with 250 m around it. Nothing farther away may influence it, so a tile is the same whichever region it was built with.
+- **Unit of work**: one z14 tile with 250 m around it. Nothing farther away may influence it, so a tile is the same whichever region it was built with. `cargo run --release -p map-roads --example seam REGION.toml CACHE` compares neighbours along their edge.
 - **Placement**: tiles hang on their four corners on the WGS84 ellipsoid ([geo.rs](../crates/map-format/src/geo.rs)). Neighbours share corners, so there is no seam and no drift over any distance.
 - **Ground**: heights on a global z22 grid. All that lies on the ground is cut along its triangles ([ground.rs](../crates/map-core/src/ground.rs)), so surfaces meet without cracks.
 - **Dependencies**: `viewer/` keeps its own lockfile and may use `map-format` only. The compiler's libraries can't reach the car.

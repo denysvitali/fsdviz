@@ -1,6 +1,6 @@
 //! Builds pairs of neighbouring units and says where they disagree on their
 //! common edge: `seam <region.toml> <cache>`.
-use map_core::{geom, Frame, Ground, Roads, Shape, P};
+use map_core::{geom, Frame, Ground, Roads, Shape, Side, P};
 use map_core::ground::{APRON, CELLS};
 use map_format::TileId;
 use map_ingest::{Library, Region};
@@ -60,7 +60,8 @@ fn compare(a: &Unit, b: &Unit, east: bool) -> f64 {
             println!("  only in the first: {} {} {:.0} m", r.id.describe(), r.name, geom::length(&r.line));
             continue;
         };
-        if (r.width - s.width).abs() > 1e-3 || r.left != s.left || r.right != s.right { println!("  {}: {} {:?} {:?} and {} {:?} {:?}", r.id.describe(), r.width, r.left, r.right, s.width, s.left, s.right); }
+        let same = |a: Side, b: Side| [(a.sidewalk, b.sidewalk), (a.parking, b.parking), (a.cycle, b.cycle)].iter().all(|(a, b)| (a - b).abs() < 0.01);
+        if (r.width - s.width).abs() > 0.01 || !same(r.left, s.left) || !same(r.right, s.right) { println!("  {}: {} {:?} {:?} and {} {:?} {:?}", r.id.describe(), r.width, r.left, r.right, s.width, s.left, s.right); }
         if r.line.len() != s.line.len() { println!("  {}: {} and {} points", r.id.describe(), r.line.len(), s.line.len()); }
     }
     let mut most = worst[0].0;
@@ -70,7 +71,7 @@ fn compare(a: &Unit, b: &Unit, east: bool) -> f64 {
             most = most.max(1.);
             continue;
         }
-        let off = x.iter().zip(&y).flat_map(|(x, y)| [(x[0] - y[0]).abs(), (x[1] - y[1]).abs()]).fold(0., f64::max);
+        let off = x.iter().zip(&y).flat_map(|(x, y)| [(x[0] - y[0]).abs(), (x[1] - y[1]).abs()]).fold(0., f64::max) * a.frame.side / 1000.;
         println!("  {name}: {} pieces, {:.1} mm", x.len(), off * 1000.);
         for (x, y) in x.iter().zip(y.iter()).filter(|(x, y)| (x[0] - y[0]).abs().max((x[1] - y[1]).abs()) > 0.005) { println!("    {x:.3?} {y:.3?}"); }
         most = most.max(off);

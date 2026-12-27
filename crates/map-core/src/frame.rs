@@ -34,6 +34,12 @@ impl Frame {
         (lat.to_degrees(), lon.to_degrees())
     }
 
+    /// True metres per metre of the frame at `p`. Lengths that units north and
+    /// south of an edge must agree on are divided by it.
+    pub fn scale(&self, p: P) -> f64 {
+        self.unproject(p).0.to_radians().cos() / self.unproject(P::ZERO).0.to_radians().cos()
+    }
+
     /// The fraction of the unit's tile, x east and y south.
     pub fn fraction(&self, p: P) -> [f64; 2] {
         [p.x / self.side + 0.5, 0.5 - p.y / self.side]

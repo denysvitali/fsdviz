@@ -1,5 +1,5 @@
 //! Lamps, signs, benches and whatever else stands beside a road, and barriers.
-use crate::index::{chance, hash, scale, stations, yaw, Points};
+use crate::index::{chance, hash, stations, yaw, Points};
 use crate::tags::{direction, hidden, length, one_of, yes};
 use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, project, simplify, slice};
@@ -292,7 +292,7 @@ pub fn barriers(site: &Site) -> Vec<Barrier> {
         for line in lines {
             // About a metre each, from the line's own start.
             let total = map_core::geom::length(&line);
-            let n = (total * scale(&site.inputs.frame, line[0])).ceil().max(1.);
+            let n = (total * site.inputs.frame.scale(line[0])).ceil().max(1.);
             let ok = |i: u32| {
                 let Some((p, _)) = at(&line, (f64::from(i) + 0.5) / n * total) else { return false };
                 p.abs().max_element() < site.half + 5. && !site.asphalt.within(p, thickness / 2. + 0.2) && !site.keep.within(p, 0.1)

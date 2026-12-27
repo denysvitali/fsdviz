@@ -84,7 +84,9 @@ fn close(all: &Shape, walks: &Shape, [lo, hi]: [P; 2]) -> Vec<Polygon> {
     if walks.is_empty() || all.is_empty() { return vec![]; }
     let size = hi - lo;
     if size.max_element() < 150. {
-        let seams = all.buffer(0.7).buffer(-0.7).minus(all).and(&walks.buffer(1.4));
+        // Without needles, and a little into what they join: a filling that only
+        // touches it may merge in one unit and be a crumb in the next.
+        let seams = all.buffer(0.7).buffer(-0.7).minus(all).buffer(-0.02).buffer(0.04).and(&walks.buffer(1.4));
         return seams.and(&Polygon::rectangle([lo, hi]).into()).0;
     }
     let half = if size.x > size.y { P::new(size.x / 2., size.y) } else { P::new(size.x, size.y / 2.) };

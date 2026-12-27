@@ -190,9 +190,11 @@ impl<'a> World<'a> {
         let [lo, hi] = local.bounds;
         let corners = [lo, P::new(hi.x, lo.y), hi, P::new(lo.x, hi.y)];
         let out = mesh(meshes, Material::Land);
-        // Just under whatever is drawn there.
+        // Just under whatever is drawn there, on either side: a river's steps
+        // end on the edge itself, where rounding would choose one.
         let top = |p: P| {
-            let level = self.environment.water.iter().filter(|w| w.0.contains(p)).map(|w| w.1).fold(f64::INFINITY, f64::min);
+            let beside = [P::new(-0.01, -0.01), P::new(0.01, -0.01), P::new(-0.01, 0.01), P::new(0.01, 0.01)].map(|d| p + d);
+            let level = self.environment.water.iter().filter(|w| beside.iter().any(|&q| w.0.contains(q))).map(|w| w.1).fold(f64::INFINITY, f64::min);
             surface.at(p).min(level) - 0.05
         };
         for i in 0..4 {

@@ -238,18 +238,12 @@ impl Lattice {
     }
 }
 
-/// True metres per metre of the frame at `p`. Whatever is counted along a line
-/// is counted in these, or units north and south of an edge would disagree.
-pub fn scale(frame: &Frame, p: P) -> f64 {
-    frame.unproject(p).0.to_radians().cos() / frame.unproject(P::ZERO).0.to_radians().cos()
-}
-
 /// Evenly spaced stations along a line, about `spacing` true metres apart, from
 /// half a space after its start.
 pub fn stations(frame: &Frame, line: &[P], spacing: f64) -> Vec<f64> {
     let length = geom::length(line);
     let Some(&first) = line.first() else { return vec![] };
-    let n = (length * scale(frame, first) / spacing).round() as usize;
+    let n = (length * frame.scale(first) / spacing).round() as usize;
     (0..n).map(|i| (i as f64 + 0.5) / n as f64 * length).collect()
 }
 
