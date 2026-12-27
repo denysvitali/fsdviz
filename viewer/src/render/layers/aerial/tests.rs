@@ -270,6 +270,24 @@ fn a_short_lane_dropout_preserves_the_bend_in_the_new_pose_only_within_a_run() {
 }
 
 #[test]
+fn a_lane_dropout_cannot_pull_the_kerb_across_an_adjacent_lane() {
+    use crate::log::Lane;
+    let mut log = Log::default();
+    let ego = Lane { ego: true, styles: [4; 2], start: 0, len: [0; 3] };
+    for (t, lanes) in [(0., 1), (0.1, 0), (0.2, 2), (0.3, 1), (0.7, 1)] {
+        for i in 0..lanes {
+            log.lanes.packets.stage(Lane { ego: i == 0, ..ego }).unwrap();
+        }
+        log.lanes.packets.commit(t, ());
+    }
+    assert!(single_lane(&log, 0.1));
+    assert!(!single_lane(&log, 0.16));
+    assert!(!single_lane(&log, 0.2));
+    assert!(!single_lane(&log, 0.3));
+    assert!(single_lane(&log, 0.7));
+}
+
+#[test]
 fn only_moving_oncoming_traffic_can_restore_a_recently_dropped_lane() {
     use crate::analysis::velocity::test_track;
     use crate::log::{Motion, Track};
@@ -284,6 +302,13 @@ fn only_moving_oncoming_traffic_can_restore_a_recently_dropped_lane() {
         }
         log.tracks.commit(t, ());
     }
+    for t in [0., 2., 6.] {
+        log.lanes.packets.stage(crate::log::Lane { ego: true, styles: [4; 2], start: 0, len: [0; 3] }).unwrap();
+        log.lanes.packets.commit(t, ());
+    }
+    assert!(single_lane(&log, 0.));
+    assert!(!single_lane(&log, 2.));
+    assert!(single_lane(&log, 6.));
     assert_eq!(recent_traffic(&log, 0., half), half);
     assert_eq!(recent_traffic(&log, 2., half), [7.55, 2.25]);
     assert_eq!(recent_traffic(&log, 6., half), half);

@@ -570,7 +570,13 @@ impl SceneLayer for RealBuildings {
         r.lift.sink(&r.gpu.queue, &self.overpasses, &geo, crate::analysis::terrain::smoothstep(fade.into(), 0.2, 0.4) as f32);
         let car = [pose.east, pose.north];
         // Even a solved route can differ from the active forecast.
-        let ahead = if f.engaged { buildings_fit::planned(f.log, f.poses, f.time, f.footprint) } else { Default::default() };
+        let ahead = if f.engaged {
+            let pavement = r.pavement.as_ref().filter(|_| f.live_edge);
+            buildings_fit::planned(f.log, f.poses, f.time, f.footprint, |at| {
+                pavement.is_some_and(|p| p.outline.as_ref().is_some_and(|pixels|
+                    super::pavement::stripe_at(pixels, p.placement, &pose, at)))
+            })
+        } else { Default::default() };
         let occupied = buildings_fit::occupied(&pose, f.standing.iter().copied(), |at| r.ground_at(at));
         let packet = f.log.tracks.index_at(f.time).filter(|&i| f.live_edge && self.traffic.is_none_or(|t| t.0 != i));
         let traffic = packet.map(|i| {

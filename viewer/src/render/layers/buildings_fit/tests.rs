@@ -341,7 +341,7 @@ fn an_engaged_plan_moves_a_wall_but_never_removes_it() {
     let plan = plan(&[([16., 0.5], [20., 9.], 0.), ([13., -9.], [15., 9.], 0.), ([27., 0.], [35., 7.], 0.)]);
     let after = |time| {
         let mut fit = TileFit::default();
-        fit.plan(&plan, &off(0.), &planned(&log, Poses::Local(&log.poses), time, None));
+        fit.plan(&plan, &off(0.), &planned(&log, Poses::Local(&log.poses), time, None, |_| false));
         north(&fit, 3)
     };
     let at = after(1.);
@@ -362,7 +362,7 @@ fn a_forward_plan_clears_the_full_bumper_sweep_without_rewriting_the_drive() {
     }
     log.forecasts.push(1., Forecast { duration: 3., data });
     let body = BodySize { front: -4., rear: 1., half_width: 1.1, wheelbase: 3., mirrors: [0.; 2] };
-    let ahead = planned(&log, Poses::Local(&log.poses), 1., Some(body));
+    let ahead = planned(&log, Poses::Local(&log.poses), 1., Some(body), |_| false);
     let plan = plan(&[
         ([25., -1.], [29., 9.], 0.), // beyond 12 m and over the centreline
         ([37., 0.4], [38., 9.], 0.), // only the bumper reaches it
@@ -387,7 +387,7 @@ fn a_forward_plan_clears_the_full_bumper_sweep_without_rewriting_the_drive() {
 fn only_parallel_painted_edges_bracketing_the_plan_widen_it() {
     use crate::log::{Lane, LanePoint};
     let plan = plan(&[([24., -8.], [30., -0.5], 0.)]);
-    let after = |styles, offset: f32, slope: f32, stamp| {
+    let after = |styles, offset: f32, slope: f32, stamp, stripes: [bool; 2]| {
         let mut log = Log::default();
         drive(&mut log, 1);
         for y in [2.4, -2.6] {
@@ -398,15 +398,16 @@ fn only_parallel_painted_edges_bracketing_the_plan_widen_it() {
         log.lanes.packets.stage(Lane { ego: true, start: 0, len: [0, 2, 2], styles }).unwrap();
         log.lanes.packets.commit(stamp, ());
         let mut ahead = Ahead { sweep: vec![Disc { at: [25., 0.], along: [1., 0.], radius: HALF }], ..Default::default() };
-        painted_lane(&log, Poses::Local(&log.poses), 1., &mut ahead);
+        painted_lane(&log, Poses::Local(&log.poses), 1., &mut ahead, |p| stripes[usize::from(p[1] < 0.)]);
         let mut fit = TileFit::default();
         fit.plan(&plan, &off(0.), &ahead);
         north(&fit, 1)[0]
     };
-    assert!((after([4, 4], 0., 0., 1.) + 2.4).abs() < 0.02);
-    assert!((after([4, 6], 0., 0., 1.) + 2.4).abs() < 0.02);
-    for shifted in [after([4, 0], 0., 0., 1.), after([4, 4], 2., 0., 1.),
-                    after([4, 4], 0., 0.5, 1.), after([4, 4], 0., 0., 0.7)] {
+    assert!((after([4, 4], 0., 0., 1., [false; 2]) + 2.4).abs() < 0.02);
+    assert!((after([4, 6], 0., 0., 1., [false; 2]) + 2.4).abs() < 0.02);
+    assert!((after([4, 0], 0., 0., 1., [true; 2]) + 2.4).abs() < 0.02);
+    for shifted in [after([4, 0], 0., 0., 1., [true, false]), after([4, 0], 0., 0., 1., [false; 2]), after([4, 4], 2., 0., 1., [false; 2]),
+                    after([4, 4], 0., 0.5, 1., [false; 2]), after([4, 4], 0., 0., 0.7, [false; 2])] {
         assert!((shifted + 0.8).abs() < 0.02);
     }
 }

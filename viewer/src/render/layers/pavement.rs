@@ -165,6 +165,23 @@ fn protect(pixels: &mut [u8], path: &[[f32; 2]], fit: &Fitted, to_fit: &Relative
     }
 }
 
+const SHOULDER: f32 = 0.6;
+
+/// Does a VisionLanes edge in the pose plane land on a sustained
+/// stripe in the registered BEVPoints pair? Allow one raster cell
+/// for quantisation and the difference between the two observations.
+pub(super) fn stripe_at(pixels: &[u8], [c, s, dx, dz]: [f32; 4], pose: &PoseSample, [e, n]: [f64; 2]) -> bool {
+    let (sin, cos) = pose.heading.sin_cos();
+    let (e, n) = (e - pose.east, n - pose.north);
+    let (x, z) = ((e * sin - n * cos) as f32, (-e * cos - n * sin) as f32);
+    let i = (COL + SCALE * f64::from(x * c + z * s + dx)).round();
+    let j = (ROW + SCALE * f64::from(z * c - x * s + dz)).round();
+    if !(0. ..WIDTH as f64).contains(&i) || !(0. ..HEIGHT as f64).contains(&j) { return false; }
+    let k = 4 * (j as usize * WIDTH + i as usize);
+    let inside = f32::from(pixels[k + 2]) * (5.8 / 255.) - 4.;
+    pixels[k + 3] >= 230 && (inside - SHOULDER).abs() <= 1. / SCALE as f32
+}
+
 /// Blue stores signed distance, compressed beyond 2 m. Alpha tells
 /// the shader where both edges can replace the mapped ones.
 fn strip(pixels: &mut [u8], a: Pair, b: Pair, start: f32, end: f32) {
@@ -174,7 +191,7 @@ fn strip(pixels: &mut [u8], a: Pair, b: Pair, start: f32, end: f32) {
     let q = origin + b.centre * scale;
     let along = q - p;
     let inv = 1. / along.length_squared().max(1e-6);
-    let margin = 0.6;
+    let margin = SHOULDER;
     // Include the old sidewalk too, or it reappears beyond the moved one.
     let outer = if start.max(end) > 0. { 8. } else { 3.8 };
     let reach = Vec2::splat((a.half.max(b.half) + margin + outer) * scale);
@@ -225,6 +242,10 @@ mod tests {
         let fit = Fitted::new(vec![stripe(-1.8, &to_fit), stripe(2.9, &to_fit)]);
         let mut pixels = vec![0; 4 * COUNT];
         protect(&mut pixels, &[[0., 0.], [0., -35.]], &fit, &to_fit, [0., -1., 1., -3.], true);
+        let pose = crate::analysis::pose::test_pose(0., 10., 20., 0., false);
+        let matches = |x: f64| stripe_at(&pixels, [0., -1., 1., -3.], &pose, [35., 20. - x]);
+        assert!(matches(-1.8) && matches(2.9));
+        assert!(!matches(0.) && !matches(4.) && !matches(-200.));
         // The section 25 m ahead is at (26, x - 3) in the scan.
         let past = |x: f64| {
             let texel = (ROW + (x - 3.) * SCALE).round() as usize * WIDTH + (COL + 26. * SCALE) as usize;

@@ -168,7 +168,7 @@ pub struct Ahead {
 /// Reserve the rear axle path and the strip swept by the leading
 /// bumper. Only extend beyond the immediate manoeuvre when timing,
 /// displacement and gear all describe forward travel.
-pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analysis::clearance::Footprint>) -> Ahead {
+pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analysis::clearance::Footprint>, stripe: impl Fn([f64; 2]) -> bool) -> Ahead {
     let Some((stamp, plan)) = current_forecast(log, time) else { return Ahead::default() };
     let at = with_poses!(poses, r => pose_at(r, stamp)).filter(|at| at.heading.is_finite() && (at.time - stamp).abs() <= 0.15);
     let Some(at) = at else { return Ahead::default() };
@@ -189,13 +189,13 @@ pub fn planned(log: &Log, poses: Poses<'_>, time: f64, body: Option<crate::analy
             }
         }
     }
-    if forward { painted_lane(log, poses, time, &mut out); }
+    if forward { painted_lane(log, poses, time, &mut out, stripe); }
     out
 }
 
 /// Only trust painted edges when both follow and bracket the engaged plan.
 /// Append these after the body so the car gets priority under the shift cap.
-fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Ahead) {
+fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Ahead, stripe: impl Fn([f64; 2]) -> bool) {
     let packets = &log.lanes.packets;
     let Some(i) = packets.sample(time) else { return };
     let stamp = packets.time(i);
@@ -230,7 +230,16 @@ fn painted_lane(log: &Log, poses: Poses<'_>, time: f64, ahead: &mut Ahead) {
     let body = ahead.sweep.len();
     for i in 0..body {
         if let Some(disc) = painted(ahead.sweep[i]) {
-            if uncertain { ahead.further.push(disc); } else { ahead.sweep.push(disc); }
+            // A sustained BEV pair can confirm an unclassified edge
+            // inside the bumper sweep. Beyond it always require a street.
+            let [x, y] = disc.at;
+            let [c, s] = disc.along;
+            let r = f64::from(disc.radius);
+            if uncertain && !(stripe([x - s * r, y + c * r]) && stripe([x + s * r, y - c * r])) {
+                ahead.further.push(disc);
+            } else {
+                ahead.sweep.push(disc);
+            }
         }
     }
     // Do not extend a stopped plan or bridge a gap in the observation.

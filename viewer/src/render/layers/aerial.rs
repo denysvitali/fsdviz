@@ -300,6 +300,25 @@ pub fn street_widths(log: &Log, time: f64) -> Option<[f64; 2]> {
     Some(recent_traffic(log, time, half))
 }
 
+/// A momentary loss of the neighbouring lane must not pull the
+/// sidewalk across oncoming traffic. Empty reports may bridge a short
+/// dropout, but any competing lane immediately vetoes narrowing.
+pub(super) fn single_lane(log: &Log, time: f64) -> bool {
+    let packets = &log.lanes.packets;
+    let Some(i) = packets.sample(time) else { return false };
+    let mut seen = false;
+    for j in (i.saturating_sub(32)..=i).rev() {
+        let age = time - packets.time(j);
+        if age > 0.4 { break; }
+        match packets.items(j) {
+            [] => (),
+            [lane] if lane.ego => seen |= age <= 0.15,
+            _ => return false,
+        }
+    }
+    seen && recent_traffic(log, time, [0.; 2]) == [0.; 2]
+}
+
 fn recent_traffic(log: &Log, time: f64, mut half: [f64; 2]) -> [f64; 2] {
     // APE can drop an outer lane on a bend. Keep its width while
     // oncoming traffic has recently crossed the car's cross section.
