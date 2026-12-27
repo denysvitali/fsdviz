@@ -216,6 +216,8 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
             (1, "parking_aisle") => 5.,
             (1, _) if link && matches!(kind.as_str(), "motorway" | "trunk") => 4.,
             (1, _) => if oneway { 3.4 } else { 4.1 },
+            // Half a metre of shoulder on each side, by the norm and in photos.
+            _ if country == Country::IT && matches!(kind.as_str(), "primary" | "secondary" | "tertiary") => f64::from(lanes) * lane + 1.,
             _ => f64::from(lanes) * lane,
         },
     };
@@ -265,6 +267,7 @@ mod tests {
         assert_eq!((r.lanes, r.forward, r.width, r.divider, r.width_evidence), (2, 1, 5.3, Divider::None, Evidence::Inferred));
         assert!(read("highway=primary maxspeed=80", Country::CH).left.sidewalk == 0.);
         assert_eq!(read("highway=tertiary width=4.4", Country::IT).lanes, 1);
+        assert_eq!([Country::IT, Country::CH].map(|c| read("highway=tertiary lanes=2", c).width), [7., 6.]);
         assert_eq!(read("highway=primary maxspeed=DE:rural", Country::DE).speed, 100);
         assert!(section(&tags("highway=footway"), Country::CH).is_none());
     }

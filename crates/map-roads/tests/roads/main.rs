@@ -394,6 +394,25 @@ fn surveyed_kerbs_come_first() {
 }
 
 #[test]
+fn walls_tell_how_wide_an_italian_street_may_be() {
+    let mut place = Place::new(flat);
+    for (y, gap, name) in [(0., 2.2, "Vicolo"), (60., 5., "Via"), (120., 0., "Campo")] {
+        place.way(&format!("highway=residential oneway=yes name={name}"), &[[-60., y], [60., y]]);
+        if gap == 0. { continue; }
+        for side in [-1., 1.] { place.area("building=yes", &[[-60., y + side * gap], [60., y + side * gap], [60., y + side * (gap + 9.)], [-60., y + side * (gap + 9.)]]); }
+    }
+    let width = |country, name| {
+        let (roads, ground) = map_roads::build(&Inputs { country, ..place.inputs_for(place.frame) });
+        check(&roads, &ground);
+        let road = named(&roads, name)[0];
+        assert_eq!(road.width_evidence, Evidence::Inferred);
+        (road.width * 100.).round() / 100.
+    };
+    assert_eq!(["Vicolo", "Via", "Campo"].map(|n| width(Country::IT, n)), [3.4, 5.5, 3.4]);
+    assert_eq!(width(Country::CH, "Via"), 3.4);
+}
+
+#[test]
 fn a_street_goes_on_across_a_surveyed_square() {
     let mut place = Place::new(flat);
     place.way("highway=residential width=5", &[[-60., 0.], [60., 0.]])

@@ -1,7 +1,7 @@
 //! Ways cut into roads between shared nodes, with bends as they are driven.
 use crate::index::Index;
 use crate::tags;
-use map_core::{geom, Evidence, Geometry, Inputs, Polygon, Road, Structure, P};
+use map_core::{geom, Country, Evidence, Geometry, Inputs, Polygon, Road, Structure, P};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Roads shorter than this lie, with all that shapes them, within the inputs
@@ -141,6 +141,7 @@ pub fn build(inputs: &Inputs) -> Network {
         }
     }
     survey(inputs, &mut net);
+    room(inputs, &mut net);
     dual(&mut net, &assumed);
     net
 }
@@ -289,6 +290,42 @@ fn survey(inputs: &Inputs, net: &mut Network) {
             road.width = width;
             road.width_evidence = Evidence::Surveyed;
         }
+    }
+}
+
+/// Italian one-way streets with a single lane are lanes between old walls or
+/// have room to pass a parked car, and tags don't tell which. The buildings on
+/// both sides do. It stays a guess: none of this measures the kerbs.
+fn room(inputs: &Inputs, net: &mut Network) {
+    /// The norm's least width for such a street, shoulders included.
+    const USUAL: f64 = 5.5;
+    let wanted: Vec<usize> = (0..net.roads.len()).filter(|&i| {
+        let road = &net.roads[i];
+        road.oneway && road.lanes == 1 && !road.roundabout && !road.unpaved && road.structure == Structure::Ground && road.width < USUAL
+            && road.width_evidence == Evidence::Inferred && matches!(road.class.as_str(), "tertiary" | "unclassified" | "residential")
+            && geom::length(&road.line) <= WHOLE && inputs.country_at(road.line[0]) == Country::IT
+    }).collect();
+    if wanted.is_empty() { return; }
+    let walls: Vec<Vec<P>> = inputs.features.iter().filter(|f| tags::set(&f.tags, "building")).filter_map(|f| match &f.geometry {
+        Geometry::Area(p) => Some(p.rings.first()?.iter().chain(p.rings[0].first()).copied().collect()),
+        _ => None,
+    }).collect();
+    let index = Index::new(walls.iter().map(|w| &w[..]));
+    for i in wanted {
+        let road = &mut net.roads[i];
+        let n = geom::length(&road.line);
+        let count = (n / 5.).ceil() as usize;
+        let roomy = (0..count).filter(|&k| {
+            let Some((p, along)) = geom::at(&road.line, n * (k as f64 + 0.5) / count as f64) else { return false };
+            let clear = [-1., 1.].map(|side| {
+                let ray = [p, p + along.perp() * side * 20.];
+                index.segments(geom::bounds(&ray)).into_iter().filter_map(|(w, j)| crate::index::cross(ray, [walls[w][j], walls[w][j + 1]]))
+                    .map(|(s, _)| s * 20.).fold(f64::INFINITY, f64::min)
+            });
+            // With a metre for walking on each side.
+            clear.iter().all(|&c| c > USUAL / 2. + 0.3) && (USUAL + 2. ..40.).contains(&(clear[0] + clear[1]))
+        }).count();
+        if roomy * 3 >= count * 2 { road.width = USUAL / inputs.frame.scale(road.line[0]); }
     }
 }
 
