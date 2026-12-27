@@ -19,7 +19,7 @@ import { fileLoader, startViewer } from "./viewer";
 Object.assign(globalThis, { __FSDVIZ_MODEL__: fileLoader({ Generic: car, walking_ped: pedestrian }) });
 
 // The viewer itself comes first. Every replay needs these two right after it.
-const photo = fileLoader({ asphalt, facades, grass, hills, palazzo, sunset, turf }, { priority: "low" });
+const photo = fileLoader({ asphalt, bays, crowns, facades, grass, hills, palazzo, sunset, turf }, { priority: "low" });
 const early = new Map(["asphalt", "turf"].map((name) => [name, photo(name).catch(() => undefined)]));
 const take = async (name: string) => {
   const bytes = await early.get(name);

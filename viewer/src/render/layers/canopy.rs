@@ -80,12 +80,15 @@ pub struct Canopy {
     pipeline: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     contact: wgpu::RenderPipeline,
-    layout: wgpu::BindGroupLayout,
-    leaves: wgpu::TextureView,
     group: wgpu::BindGroup,
-    /// The photo of the sprays on its way. The AP pane has it from the start.
+    /// The photo of the sprays on its way, and what it joins. The AP pane has
+    /// it from the start.
     #[cfg(target_arch = "wasm32")]
     photo: Option<super::env_sky::Slot>,
+    #[cfg(target_arch = "wasm32")]
+    layout: wgpu::BindGroupLayout,
+    #[cfg(target_arch = "wasm32")]
+    leaves: wgpu::TextureView,
     instances: [wgpu::Buffer; 3],
     indices: wgpu::Buffer,
     counts: [(Range<u32>, u32); 3],
@@ -97,10 +100,11 @@ impl Canopy {
         let layout = kit.layout("canopy", &[(8, Binding::Texture), (9, Binding::Sampler), (10, Binding::Texture)]);
         let leaves = leaf_texture(kit, leaves::SIZE, wgpu::TextureFormat::Rgba8Unorm, &leaves::levels());
         #[cfg(feature = "native")]
-        let sprays = crate::render::texture::decode_rgba(SPRAYS, "image/webp", leaves::PHOTO as u32).ok().map(|photo| spray_texture(kit, &photo));
+        let sprays = crate::render::texture::decode_rgba(SPRAYS, "image/webp", leaves::PHOTO as u32)
+            .map_or_else(|_| kit.solid([255; 4]), |photo| spray_texture(kit, &photo));
         #[cfg(target_arch = "wasm32")]
-        let sprays = None;
-        let group = group(kit, &layout, &leaves, &sprays.unwrap_or_else(|| kit.solid([255; 4])));
+        let sprays = kit.solid([255; 4]);
+        let group = group(kit, &layout, &leaves, &sprays);
         let buffers = [Some(floats(8, wgpu::VertexStepMode::Instance, &ATTRS))];
         let pipe = |vs, fs, blend: Option<wgpu::BlendState>| Pipe {
             label: "canopy", module: &module, vs, fs, buffers: &buffers, layout: &layout, depth_write: blend.is_none(), blend, cull: None,
@@ -109,7 +113,11 @@ impl Canopy {
             pipeline: kit.pipeline(&pipe("vs_canopy", "fs_canopy", None)),
             shadow: kit.shadow_pipeline(&pipe("vs_canopy_shadow", "fs_canopy_shadow", None)),
             contact: kit.pipeline(&pipe("vs_contact", "fs_contact", Some(wgpu::BlendState::ALPHA_BLENDING))),
-            layout, leaves, group,
+            group,
+            #[cfg(target_arch = "wasm32")]
+            layout,
+            #[cfg(target_arch = "wasm32")]
+            leaves,
             // The website's recorded light never shows them.
             #[cfg(target_arch = "wasm32")]
             photo: (!kit.target.recorded).then(|| load_sprays(kit)),
