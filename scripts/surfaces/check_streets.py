@@ -4,44 +4,85 @@ import argparse
 import gzip
 import hashlib
 import json
+import re
 import struct
 from collections import defaultdict
+from dataclasses import fields
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import shapely as geo
 import zstandard
-from city import City
-from live import tiles
+from city import TILE, City
+from google.protobuf.message import DecodeError
+from live import EXTENT, Z, tiles
+from mapbox_vector_tile.Mapbox import vector_tile_pb2
+from PIL import Image
+
+
+def catalog(directory):
+    data = json.loads((directory / "index.json").read_bytes())
+    cities = data.get("cities") if isinstance(data, dict) else None
+    if not isinstance(cities, dict) or not cities or data.get("version") != 1:
+        raise ValueError(f"Invalid street catalog in {directory}")
+    for slug, city in cities.items():
+        if (
+            not isinstance(city, dict)
+            or not re.fullmatch(r"[a-z][a-z0-9-]*", slug)
+            or city.get("id") != slug
+        ):
+            raise ValueError(f"Invalid city identifier {slug!r}")
+    return cities
+
+
+def check_coverage(cities):
+    """The native renderer indexes one regional source per z14 tile."""
+    owners = {}
+    for slug, city in cities.items():
+        for x, y, _ in city["live"]:
+            if any(type(n) is not int or not 0 <= n < Z for n in (x, y)):
+                raise ValueError(f"Invalid z14 tile {x},{y} in {slug}")
+            if (x, y) in owners:
+                raise ValueError(
+                    f"Overlapping z14 tile {x},{y}: {owners[x, y]} and {slug}"
+                )
+            owners[x, y] = slug
 
 
 def asset(directory, digest, ext="bin"):
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{20}", digest):
+        raise ValueError(f"Invalid asset digest {digest!r}")
     data = (directory / f"{digest}.{ext}").read_bytes()
     if hashlib.sha256(data).hexdigest()[:20] != digest:
         raise ValueError(f"Corrupt {digest}.{ext}")
     return data
 
 
-def check_live(city, directory):
+def check_live(city, load):
     """Cover the same square in z14 tiles, with frames the car can decode."""
-    region = City(**{key: city[key] for key in City.__dataclass_fields__})
+    region = City(**{f.name: city[f.name] for f in fields(City)})
     expected = {(x, y) for x, y, _ in tiles(region)}
     decoder = zstandard.ZstdDecompressor()
     for x, y, digest in city["live"]:
         if (x, y) not in expected:
             raise ValueError(f"Unexpected regional tile {x},{y}")
         expected.remove((x, y))
-        data = asset(directory, digest, "zst")
+        data = load(digest, "zst")
         if len(data) < 9 or data[4] not in (0x24, 0x64, 0xA4):
             raise ValueError(f"Invalid regional frame {x},{y}")
         try:
             size = zstandard.frame_content_size(data)
-            if (
-                not 0 < size <= 8 << 20
-                or len(decoder.decompress(data, allow_extra_data=False)) != size
-            ):
+            if not 0 < size <= 8 << 20:
                 raise ValueError(f"Invalid regional payload {x},{y}")
-        except zstandard.ZstdError as exc:
+            payload = decoder.decompress(data, allow_extra_data=False)
+            layers = vector_tile_pb2.tile.FromString(payload).layers
+            if len(payload) != size or not any(
+                layer.name == "coverage" and layer.extent == EXTENT and layer.features
+                for layer in layers
+            ):
+                raise ValueError(f"Missing regional coverage {x},{y}")
+        except (zstandard.ZstdError, DecodeError) as exc:
             raise ValueError(f"Corrupt regional tile {x},{y}") from exc
     if expected:
         raise ValueError(f"Missing regional tiles {sorted(expected)}")
@@ -139,12 +180,31 @@ def support(roads, index, xz):
 
 
 def check(city, directory):
-    check_live(city, directory)
-    graph = json.loads(gzip.decompress(asset(directory, city["graph"])))
-    if len(gzip.decompress(asset(directory, city["elevation"]))) != 385 * 385 * 2:
+    """Validate one release and return exactly the objects its clients read."""
+    assets = set()
+
+    def load(digest, ext="bin"):
+        data = asset(directory, digest, ext)
+        assets.add((digest, ext))
+        return data
+
+    if city["tile"] != TILE:
+        raise ValueError(f"Expected {TILE} metre tiles")
+    if not (
+        city["name"].strip()
+        and re.fullmatch("[A-Z]{2}", city["country"])
+        and -180 < city["lon"] < 180
+        and city["km"] >= 0
+        and city["horizon"] >= city["radius"]
+    ):
+        raise ValueError(f"Invalid metadata for {city['id']}")
+    check_live(city, load)
+    graph = json.loads(gzip.decompress(load(city["graph"])))
+    if len(gzip.decompress(load(city["elevation"]))) != 385 * 385 * 2:
         raise ValueError("Bad horizon size")
-    asset(directory, city["photo"], "webp")
-    asset(directory, city["shade"], "webp")
+    for key in ("photo", "shade"):
+        with Image.open(BytesIO(load(city[key], "webp")), formats=["WEBP"]) as image:
+            image.load()
     n = city["radius"] // city["tile"]
     side = city["tile"] * 100
     samples = check_graph(graph, side)
@@ -161,7 +221,7 @@ def check(city, directory):
 
     for ranges in groups.values():
         digest = ranges[0][2]
-        data = asset(directory, digest)
+        data = load(digest)
         end = 0
         for start, size, key, i, j in sorted(ranges):
             if (i, j) in roads or not (-n <= i < n and -n <= j < n):
@@ -225,6 +285,7 @@ def check(city, directory):
         f"{city['id']} · {len(graph['edges'])} connected edges · {len(roads)} tiles · "
         f"{len(samples)} route samples · {seams} seams · {len(trees)} trees"
     )
+    return sorted(assets)
 
 
 def main():
@@ -232,12 +293,13 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("cities", nargs="*")
     args = parser.parse_args()
-    catalog = json.loads((args.directory / "index.json").read_text())
-    if catalog["version"] != 1 or not catalog["cities"]:
-        raise ValueError("Invalid street catalog")
-    for city in args.cities or catalog["cities"]:
+    cities = catalog(args.directory)
+    check_coverage(cities)
+    for city in args.cities or cities:
+        if city not in cities:
+            parser.error(f"Unknown city {city}")
         try:
-            check(catalog["cities"][city], args.directory / city)
+            check(cities[city], args.directory / city)
         except ValueError as exc:
             raise ValueError(f"{city}: {exc}") from exc
 
