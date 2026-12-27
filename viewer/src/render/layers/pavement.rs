@@ -5,16 +5,18 @@ use super::env_gpu::Kit;
 use super::laid::{course::{self, Course}, Laid};
 use super::live_lanes::Fit;
 use super::street_map::seen::{stations, Outline};
+use crate::analysis::geometry::smoothstep;
 use crate::analysis::lane_fit::{moved, turned};
 use crate::analysis::lane_history::Fitted;
 use crate::analysis::pose::{relative, PoseSample, Relative};
 use crate::analysis::surface::Surface;
 use crate::analysis::terrain::{COL, COUNT, HEIGHT, ROW, SCALE, WIDTH};
+use glam::Vec2;
 use std::rc::Rc;
 
 pub struct Paved {
     /// Front slot and its version. The two scan slots count independently.
-    adopted: Option<(usize, u32, Option<f64>)>,
+    adopted: Option<(usize, u32, Option<f64>, bool)>,
     outline: Outline,
     pub pixels: Rc<Vec<u8>>,
     texture: wgpu::Texture,
@@ -68,11 +70,11 @@ impl Paved {
 
     /// Use the same registered scan as the foreground paint. The outline
     /// stays in scan coordinates between uploads, even as the car turns.
-    pub fn adopt(&mut self, kit: &Kit, surface: &Surface, path: impl FnOnce() -> Vec<[f32; 2]>, paint: Option<(&Fit, &PoseSample)>, profile: bool) -> [f32; 4] {
+    pub fn adopt(&mut self, kit: &Kit, surface: &Surface, path: impl FnOnce() -> Vec<[f32; 2]>, paint: Option<(&Fit, &PoseSample, bool)>, profile: bool) -> [f32; 4] {
         let slot = usize::from(surface.front > 0.5);
         let layer = &surface.layers[slot];
         let placement = layer.transform.map(|v| v as f32);
-        let key = (slot, layer.version, paint.map(|(fit, _)| fit.origin.time));
+        let key = (slot, layer.version, paint.map(|(fit, ..)| fit.origin.time), paint.is_some_and(|(_, _, single)| single));
         if self.adopted != Some(key) {
             self.adopted = Some(key);
             let path = path();
@@ -82,9 +84,9 @@ impl Paved {
             let coverage = layer.data.chunks_exact(4).map(|c| if profile { u8::from(c[1] < 4 * 17) * 255 } else { c[0] });
             self.outline.trace(coverage, &placed(placement, &path), pixels, 0);
             pixels.chunks_exact_mut(4).for_each(|p| { (p[1], p[2], p[3]) = (p[0], 0, 0); });
-            if let Some((fit, pose)) = paint {
+            if let Some((fit, pose, single)) = paint {
                 let to_fit = relative(Some(pose), Some(&fit.origin));
-                protect(pixels, &path, &fit.curves, &to_fit, placement);
+                protect(pixels, &path, &fit.curves, &to_fit, placement, single);
             }
             kit.write_mask(&self.texture, &self.pixels);
         }
@@ -97,38 +99,105 @@ fn placed([c, s, dx, dz]: [f32; 4], path: &[[f32; 2]]) -> Vec<[f32; 2]> {
     path.iter().map(|&[x, z]| [x * c + z * s + dx, z * c - x * s + dz]).collect()
 }
 
-/// Reserve asphalt between visible longitudinal stripes bracketing the
-/// current path. A lane estimate alone or a stripe crossing the road cannot
-/// widen it. Blue has the same signed-distance scale as a laid road.
-fn protect(pixels: &mut [u8], path: &[[f32; 2]], fit: &Fitted, to_fit: &Relative, [c, s, dx, dz]: [f32; 4]) {
-    for ([x, z], [nx, nz]) in stations(path) {
-        if !(-50. ..=10.).contains(&z) || x.abs() > 25. { continue; }
-        let dir = turned(to_fit, [f64::from(nz), -f64::from(nx)]);
+/// Centre and half-width between two visible stripes at a station.
+#[derive(Clone, Copy)]
+struct Pair {
+    centre: Vec2,
+    half: f32,
+}
+
+impl Pair {
+    fn follows(&self, next: &Pair) -> bool {
+        self.centre.distance_squared(next.centre) < 4. && (self.half - next.half).abs() < 0.45
+    }
+}
+
+fn protect(pixels: &mut [u8], path: &[[f32; 2]], fit: &Fitted, to_fit: &Relative, [c, s, dx, dz]: [f32; 4], single: bool) {
+    let pair = |at: Vec2, normal: Vec2| {
+        let dir = turned(to_fit, [f64::from(normal.y), -f64::from(normal.x)]);
         // nearest returns the shift to the left of the search point.
         let edge = |side: f32| {
-            let p = moved(to_fit, [f64::from(x + side * nx), f64::from(z + side * nz)]);
+            let p = moved(to_fit, (at + side * normal).to_array().map(f64::from));
             fit.nearest(p, dir, 1.35).map(|d| side - d as f32)
         };
-        let (Some(left), Some(right)) = (edge(-2.4), edge(2.4)) else { continue };
+        let (left, right) = (edge(-2.4)?, edge(2.4)?);
         let mid = (left + right) * 0.5;
         let half = (right - left) * 0.5;
-        if mid.abs() > 0.9 || !(1.35..=3.1).contains(&half) { continue; }
+        (mid.abs() <= 0.9 && (1.35..=3.1).contains(&half)).then_some(Pair { centre: at + mid * normal, half })
+    };
+    let mut pairs: Vec<_> = stations(path).filter_map(|([x, z], n)| {
+        if !(-70. ..=10.).contains(&z) || x.abs() > 25. { return None; }
+        pair(Vec2::new(x, z), n.into())
+    }).collect();
+    // APE can trace stripes beyond the end of its lane estimate. Use
+    // the last few metres only to aim the search. Stop at either gap.
+    if let Some(&[x, z]) = path.last().filter(|p| p[1] < -12.) {
+        let tip = Vec2::new(x, z);
+        if pairs.last().is_some_and(|p| p.centre.distance_squared(tip) < 4.) {
+            for _ in 0..36 {
+                let [.., a, b, c, d] = pairs.as_slice() else { break };
+                if !a.follows(b) || !b.follows(c) || !c.follows(d) || d.centre.y < -70. { break; }
+                let forward = (d.centre - a.centre).normalize_or_zero();
+                let Some(next) = pair(d.centre + forward, forward.perp()) else { break };
+                if !d.follows(&next) { break; }
+                pairs.push(next);
+            }
+        }
+    }
+    // In the scan's frame, join the samples with continuous strips.
+    // Multiple lanes and short fragments can reserve pavement under the
+    // paint but cannot displace the outer road edge.
+    for p in &mut pairs {
+        let Vec2 { x, y } = p.centre;
+        p.centre = Vec2::new(x * c + y * s + dx, y * c - x * s + dz);
+    }
+    for run in pairs.chunk_by(Pair::follows) {
+        let replace = single && run.len() >= 9;
+        // The far map can be several metres to one side. Hand back
+        // gradually, before the last observed station, to avoid a step.
+        let taper = (0.35 * run.len() as f32).clamp(8., 25.);
+        let confidence = |i: usize| if replace {
+            smoothstep(i as f32, 0., 6.) * smoothstep((run.len() - 1 - i) as f32, 0., taper)
+        } else { 0. };
+        for (i, w) in run.windows(2).enumerate() {
+            strip(pixels, w[0], w[1], confidence(i), confidence(i + 1));
+        }
+    }
+}
 
-        // One disc per metre. Leave room for the line and the short
-        // transition between fits. Never touch the underlying scan.
-        let (x, z) = (x + mid * nx, z + mid * nz);
-        let scale = SCALE as f32;
-        let u = (x * c + z * s + dx) * scale + COL as f32;
-        let v = (z * c - x * s + dz) * scale + ROW as f32;
-        let radius = (half + 0.6) * scale;
-        let reach = radius + 2.2 * scale;
-        for j in (v - reach) as usize..((v + reach).ceil() as usize).min(HEIGHT) {
-            for i in (u - reach) as usize..((u + reach).ceil() as usize).min(WIDTH) {
-                let d = (i as f32 - u).powi(2) + (j as f32 - v).powi(2);
-                if d >= reach * reach { continue; }
-                let past = (d.sqrt() - radius) / scale;
-                let blue = &mut pixels[4 * (j * WIDTH + i) + 2];
-                *blue = (*blue).max(((4. - past) * (255. / 5.8) + 0.5) as u8);
+/// Blue stores signed distance, compressed beyond 2 m. Alpha tells
+/// the shader where both edges can replace the mapped ones.
+fn strip(pixels: &mut [u8], a: Pair, b: Pair, start: f32, end: f32) {
+    let scale = SCALE as f32;
+    let origin = Vec2::new(COL as f32, ROW as f32);
+    let p = origin + a.centre * scale;
+    let q = origin + b.centre * scale;
+    let along = q - p;
+    let inv = 1. / along.length_squared().max(1e-6);
+    let margin = 0.6;
+    // Include the old sidewalk too, or it reappears beyond the moved one.
+    let outer = if start.max(end) > 0. { 8. } else { 3.8 };
+    let reach = Vec2::splat((a.half.max(b.half) + margin + outer) * scale);
+    let lo = p.min(q) - reach;
+    let hi = p.max(q) + reach;
+    for j in lo.y as usize..(hi.y.ceil() as usize).min(HEIGHT) {
+        for i in lo.x as usize..(hi.x.ceil() as usize).min(WIDTH) {
+            let offset = Vec2::new(i as f32, j as f32) - p;
+            let t = (offset.dot(along) * inv).clamp(0., 1.);
+            let past = (offset - t * along).length() / scale - (a.half + t * (b.half - a.half) + margin);
+            if past >= outer { continue; }
+            // Preserve the gradient across the old footway as well.
+            // The street probe in map_edge needs it for its direction.
+            let packed = past.min(2.) + (past - 2.).max(0.) / 3.;
+            let blue = ((4. - packed) * (255. / 5.8) + 0.5) as u8;
+            let k = 4 * (j * WIDTH + i);
+            if blue >= pixels[k + 2] {
+                let weight = (start + t * (end - start)) * (1. - smoothstep(past, 5.5, 8.));
+                let alpha = (255. * weight + 0.5) as u8;
+                if blue > pixels[k + 2] || alpha > pixels[k + 3] {
+                    pixels[k + 2] = blue;
+                    pixels[k + 3] = alpha;
+                }
             }
         }
     }
@@ -142,7 +211,7 @@ mod tests {
 
     fn stripe(x: f64, frame: &Relative) -> Curve {
         let style = Style { dash: 0., gap: 0., width: 0.12 };
-        (0..=40).map(|i| Node {
+        (0..=75).map(|i| Node {
             p: moved(frame, [x, -f64::from(i)]),
             dir: turned(frame, [0., -1.]),
             alpha: 1.,
@@ -155,7 +224,7 @@ mod tests {
         let to_fit = Relative { c: 0., s: 1., dx: 7., dz: 4. };
         let fit = Fitted::new(vec![stripe(-1.8, &to_fit), stripe(2.9, &to_fit)]);
         let mut pixels = vec![0; 4 * COUNT];
-        protect(&mut pixels, &[[0., 0.], [0., -35.]], &fit, &to_fit, [0., -1., 1., -3.]);
+        protect(&mut pixels, &[[0., 0.], [0., -35.]], &fit, &to_fit, [0., -1., 1., -3.], true);
         // The section 25 m ahead is at (26, x - 3) in the scan.
         let past = |x: f64| {
             let texel = (ROW + (x - 3.) * SCALE).round() as usize * WIDTH + (COL + 26. * SCALE) as usize;
@@ -163,7 +232,62 @@ mod tests {
         };
         for x in [-1.8, 0., 2.9] { assert!(past(x) < -0.3); }
         for x in [-3., 4.] { assert!(past(x) > 0.2); }
-        assert!(pixels.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0 && p[3] == 0));
+        assert!(pixels.chunks_exact(4).all(|p| p[0] == 0 && p[1] == 0));
+    }
+
+    fn read(pixels: &[u8], x: f64, ahead: f64) -> (f32, u8) {
+        let k = (ROW - ahead * SCALE).round() as usize * WIDTH + (COL + x * SCALE).round() as usize;
+        (4. - f32::from(pixels[4 * k + 2]) * (5.8 / 255.), pixels[4 * k + 3])
+    }
+
+    #[test]
+    fn a_bending_pair_replaces_both_edges_past_the_path_only_while_visible() {
+        let frame = Relative::default();
+        let bend = |x| {
+            let mut nodes = stripe(x, &frame);
+            for n in &mut nodes {
+                n.p[0] += n.p[1].powi(2) / 400.;
+            }
+            nodes
+        };
+        let mut right = bend(2.5);
+        right.truncate(33);
+        let fit = Fitted::new(vec![bend(-2.5), right]);
+        let mut pixels = vec![0; 4 * COUNT];
+        let path = [[0., 0.], [0.25, -10.], [1., -20.]];
+        protect(&mut pixels, &path, &fit, &frame, [1., 0., 0., 0.], true);
+        // At 24 m the road has moved right ~1.4 m. The old straight
+        // street's left edge is now outside, its right edge well inside.
+        let (left, l) = read(&pixels, -2.5, 24.);
+        let (right, r) = read(&pixels, 2.5, 24.);
+        assert!(left > 0.45 && right < -1.4 && l > 65 && r > 65, "{left} {right} {l} {r}");
+        assert!(read(&pixels, 4., 20.).1 > r);
+        assert!(read(&pixels, 5., 30.).1 < r);
+        assert_eq!(read(&pixels, 5., 36.).1, 0);
+    }
+
+    #[test]
+    fn a_long_observed_pair_outlasts_the_lane_spline_and_tapers_to_the_map() {
+        let frame = Relative::default();
+        let fit = Fitted::new(vec![stripe(-2.5, &frame), stripe(2.5, &frame)]);
+        let mut pixels = vec![0; 4 * COUNT];
+        protect(&mut pixels, &[[0., 0.], [0., -37.]], &fit, &frame, [1., 0., 0., 0.], true);
+        let weight = |ahead| read(&pixels, -3., ahead).1;
+        assert_eq!(weight(45.), 255);
+        assert!(weight(50.) > weight(55.) && weight(55.) > weight(60.) && weight(60.) > weight(65.));
+        assert_eq!(weight(72.), 0);
+    }
+
+    #[test]
+    fn multiple_lanes_and_short_fragments_can_only_widen_the_road() {
+        let frame = Relative::default();
+        let fit = Fitted::new(vec![stripe(-2., &frame), stripe(2., &frame)]);
+        for (single, end) in [(false, -25.), (true, -6.)] {
+            let mut pixels = vec![0; 4 * COUNT];
+            protect(&mut pixels, &[[0., 0.], [0., end]], &fit, &frame, [1., 0., 0., 0.], single);
+            assert!(read(&pixels, 2., 3.).0 < 0.);
+            assert!(pixels.chunks_exact(4).all(|p| p[3] == 0));
+        }
     }
 
     #[test]
@@ -173,7 +297,7 @@ mod tests {
         for other in [stripe(1.5, &frame), stripe(-2., &across)] {
             let fit = Fitted::new(vec![stripe(2., &frame), other]);
             let mut pixels = vec![0; 4 * COUNT];
-            protect(&mut pixels, &[[0., 0.], [0., -35.]], &fit, &frame, [1., 0., 0., 0.]);
+            protect(&mut pixels, &[[0., 0.], [0., -35.]], &fit, &frame, [1., 0., 0., 0.], true);
             assert!(pixels.iter().all(|&p| p == 0));
         }
     }

@@ -841,8 +841,14 @@ impl SceneLayer for Road {
             r.pavement = None;
             if shares {
                 let route = || pose.map(|p| super::aerial::RoadMask::route(f.log, f.poses, &p, f.time)).unwrap_or_default();
-                let paint = (f.live_edge && !guessed && p.paint[0].visible && p.paint[0].fitted)
-                    .then(|| self.lanes.shown().zip(pose.as_ref())).flatten();
+                let paint = self.lanes.shown().zip(pose.as_ref())
+                    .filter(|_| f.live_edge && !guessed && p.paint[0].visible && p.paint[0].fitted)
+                    .map(|(fit, pose)| {
+                        let lanes = &f.log.lanes.packets;
+                        let single = lanes.sample(f.time).is_some_and(|i| f.time - lanes.time(i) <= 0.15
+                            && matches!(lanes.items(i), [lane] if lane.ego));
+                        (fit, pose, single)
+                    });
                 let scan = (analysis.live || paint.is_some()) && pair.is_some() && self.shown && pose.is_some();
                 if laid.is_none() && (scan || (analysis.estimate.is_some_and(|(_, landscape)| !landscape) && !guessed)) {
                     let paved = self.paved.get_or_insert_with(|| Paved::new(&kit));

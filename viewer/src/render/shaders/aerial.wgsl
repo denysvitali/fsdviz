@@ -627,6 +627,7 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
     var mapped = vec2f(0.0);
     if (road.known < 1.0 || court || hill > 0.0) { mapped = network_smooth(at); }
     var ink = 4.0;
+    var paired = 0.0;
     var estimate: f32;
     if (settled()) {
         // It has the driven path and holds still. Its outline already includes
@@ -658,17 +659,36 @@ fn map_edge(world: vec2f, at: Place, seen: vec4f, path: vec4f, kerb: f32, reach:
         let taken = abs(path.w) - 1.0;
         let lane = mix(kerb, max(kerb, taken), trusted * (1.0 - still));
         let driven = clamp(lane + mapped.y * mix(1.6, 1.0, trusted), -4.0, 4.0);
-        // Pooled live paint on both sides outranks the map. The
-        // measured kerb still wins below, as it does for other estimates.
-        ink = mix(4.0 - 5.8 * seen.b, 4.0, still);
-        estimate = min(ink, mix(network, rounded_union(network, driven, 1.0), reach));
+        // Unpack the outer part of the live strip (pavement.rs).
+        let packed = 4.0 - 5.8 * seen.b;
+        ink = mix(packed + 2.0 * max(0.0, packed - 2.0), 4.0, still);
+        let prior = mix(network, rounded_union(network, driven, 1.0), reach);
+        // A sustained pair on a single carriageway locates both edges.
+        // Keep a junction open where the network continues a lane past
+        // this stripe. Probe from the stripe so the blend stays constant
+        // across the kerb and its footway.
+        // Paint extends past the lane spline. Its own normal still
+        // locates the outside of the bend there.
+        let dx = dpdx(world);
+        let dy = dpdy(world);
+        let grad = vec2f(dpdx(ink), dpdy(ink));
+        let normal = vec2f(grad.x * dy.y - grad.y * dx.y, grad.y * dx.x - grad.x * dy.x) * sign(dx.x * dy.y - dy.x * dx.y);
+        if (seen.a > 0.0 && ink > -1.8) {
+            let out = normal / max(length(normal), 1e-9);
+            let beyond = network_edge(world + out * max(0.0, 6.5 - ink));
+            paired = seen.a * smoothstep(-0.75, 1.5, beyond) * (1.0 - still) * (1.0 - hill);
+        }
+        // Move the street used for footway materials with the asphalt.
+        // Weak or short traces only protect the paint from a mapped kerb.
+        mapped.x = mix(mapped.x, ink, paired);
+        estimate = mix(min(ink, prior), ink, paired);
     }
     // The estimated lane can swing across a whole traffic island, and the
     // map can be metres off. What the car remembers is neither. Without
     // returns it only adds to the map, such as a yard or the way into it:
     // right at a mapped edge that takes most of a metre.
     let opening = scan.d + 0.8 * (1. - smoothstep(0.5, 2.5, mapped.x));
-    let guess = rounded_union(mix(estimate, mapped.x, hill), mix(4., opening, scan.seen * (1.0 - road.known)), 1.0);
+    let guess = rounded_union(mix(estimate, mapped.x, hill), mix(4., opening, scan.seen * (1.0 - road.known) * (1.0 - paired)), 1.0);
     let d = rounded_union(mix(guess, scan.d, sure), marked, mix(1.35, 0.1, scan.sure));
     let right = dpdx(world);
     let down = dpdy(world);
