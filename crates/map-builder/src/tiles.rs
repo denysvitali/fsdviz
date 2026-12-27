@@ -1,7 +1,7 @@
 //! One unit's world as tiles.
 use crate::drape::{cells, Builder, Local, Surface};
 use crate::solid::{self, mesh, Meshes};
-use map_core::geom::{offset, stroke, Cap};
+use map_core::geom::{offset, stroke, Cap, Rows};
 use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P, RAISED};
 use map_format::mesh::Copy;
 use map_format::proto::{self, Instances, Line, RenderTile};
@@ -148,7 +148,7 @@ impl<'a> World<'a> {
         let mut meshes = Meshes::new();
         self.cover(&mut meshes, &local, &surface, &self.covers[&tile], true);
         let cover = &self.covers[&tile];
-        let walks = Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect());
+        let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, |p| if walks.contains(p) { RAISED } else { 0. });
         for (deck, open) in self.roads.decks.iter().zip(&self.cuttings) {
             solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks);
@@ -193,9 +193,18 @@ impl<'a> World<'a> {
         let mut drape = |part: &Shape, height: &dyn Fn(P) -> f64| cells(part, local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, height(p) + PAINT)));
         if let Some(deck) = deck { return drape(shape, &|p| deck.height(p)); }
         let mut rest = shape.clone();
-        for cut in self.ground.cuts.iter().filter(|c| map_core::geom::overlaps(c.bounds, shape.bounds())) {
-            drape(&rest.and(&cut.shape), &|p| cut.at(self.ground, p));
-            rest = rest.minus(&cut.shape);
+        for (i, layers) in self.covers.get(&local.tile).map_or(&[][..], |c| &c.cuts) {
+            let cut = &self.ground.cuts[*i];
+            let bounds = shape.bounds();
+            if !map_core::geom::overlaps(cut.bounds, bounds) { continue; }
+            // Mostly all of it or nothing.
+            if cut.rows.edges(bounds).next().is_none() {
+                if !cut.rows.contains((bounds[0] + bounds[1]) / 2.) { continue; }
+                return drape(shape, &|p| cut.at(self.ground, p));
+            }
+            let part = &layers[layers.len() - 1].2;
+            drape(&rest.and(part), &|p| cut.at(self.ground, p));
+            rest = rest.minus(part);
         }
         drape(&rest, &|p| surface.at(p));
     }
@@ -230,7 +239,7 @@ impl<'a> World<'a> {
             let height = |p: P| if close { cut.at(self.ground, p) } else { surface.at(p) };
             let mut rest = layers[layers.len() - 1].2.clone();
             for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, if close { *raise } else { 0. }, shape, &height); }
-            if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.shape.contains(p), &height); }
+            if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.rows.contains(p), &height); }
         }
         let layers = &cover.ground;
         let mut rest = cover.cuts.iter().fold(local.shape(), |rest, c| rest.minus(&c.1[c.1.len() - 1].2));
@@ -254,7 +263,7 @@ impl<'a> World<'a> {
             }
         }
         solid::shore(meshes, local, surface, &wet, &self.environment.water);
-        let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].shape).collect();
+        let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].rows).collect();
         if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| !cuts.iter().any(|c| c.contains(p)), &height); }
     }
 
@@ -289,7 +298,7 @@ impl<'a> World<'a> {
                 // Nor may it stand across a road below the ground.
                 let below = |p: P| {
                     let on = |shape: &Shape| [0., 0.5, 1.].iter().any(|&t| shape.contains(w[0].lerp(w[1], t)));
-                    let cuts = self.ground.cuts.iter().filter(|c| map_core::geom::overlaps(c.bounds, [p - 9., p + 9.]) && on(&c.shape)).map(|c| c.at(self.ground, p));
+                    let cuts = self.ground.cuts.iter().filter(|c| map_core::geom::overlaps(c.bounds, [p - 9., p + 9.]) && [0., 0.5, 1.].iter().any(|&t| c.rows.contains(w[0].lerp(w[1], t)))).map(|c| c.at(self.ground, p));
                     let decks = self.roads.decks.iter().zip(&self.cuttings).filter(|d| on(d.1)).map(|d| d.0.height(p));
                     cuts.chain(decks).fold(surface.at(p), f64::min)
                 };

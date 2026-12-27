@@ -376,7 +376,7 @@ impl Profile {
                 let t = ((d - SHARED) / (RUNOUT - SHARED)).clamp(0., 1.);
                 (t > 0.).then(|| (k, ground.heights[k] + (floor.heights[k] - ground.heights[k]) * t * t * (3. - 2. * t)))
             }).collect::<HashMap<_, _>>();
-            ground.cuts.push(Cut { id, bounds: shape.bounds(), shape, heights });
+            ground.cuts.push(Cut::new(id, shape, heights));
         }
         ground
     }
@@ -388,14 +388,17 @@ impl Profile {
         for k in 0..ground.cuts.len() {
             let id = ground.cuts[k].id;
             let beside = self.bands(|i| sunk.cut[i] == Some(id), BESIDE).and(asphalt).minus(&ground.cuts[k].shape);
-            if beside.is_empty() { continue; }
-            let [lo, hi] = beside.bounds();
-            let near = |i: usize| self.samples[i].at.cmpge(lo - 20.).all() && self.samples[i].at.cmple(hi + 20.).all();
-            let others = self.bands(|i| near(i) && sunk.cut[i] != Some(id), 0.);
-            let more = ground.cuts.iter().enumerate().filter(|c| c.0 != k).fold(beside.minus(&others), |s, c| s.minus(&c.1.shape));
+            // Piece by piece: only few other roads are near each.
+            let more = beside.0.into_iter().filter(|p| p.area() > 0.05).flat_map(|piece| {
+                let [lo, hi] = piece.bounds();
+                let near = |i: usize| self.samples[i].at.cmpge(lo - 20.).all() && self.samples[i].at.cmple(hi + 20.).all();
+                let others = self.bands(|i| near(i) && sunk.cut[i] != Some(id), 0.);
+                ground.cuts.iter().enumerate().filter(|c| c.0 != k).fold(Shape::from(piece).minus(&others), |s, c| s.minus(&c.1.shape)).0
+            }).collect::<Vec<_>>();
+            if more.is_empty() { continue; }
+            let more = Shape(more);
             let cut = &mut ground.cuts[k];
-            cut.shape = cut.shape.or(&more).buffer(0.02).buffer(-0.02);
-            cut.bounds = cut.shape.bounds();
+            *cut = Cut::new(id, cut.shape.or(&more).buffer(0.02).buffer(-0.02), std::mem::take(&mut cut.heights));
         }
     }
 

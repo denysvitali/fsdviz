@@ -9,6 +9,7 @@ use i_overlay::mesh::float::outline::offset::OutlineOffset;
 use i_overlay::mesh::float::stroke::offset::StrokeOffset;
 use i_overlay::mesh::float::style::{LineCap, LineJoin, OutlineStyle, StrokeStyle};
 use i_overlay::string::clip::ClipRule;
+use std::collections::HashMap;
 
 /// Overlay cells per metre.
 const GRID: f64 = 4096.;
@@ -204,6 +205,40 @@ impl Shape {
     }
 }
 
+/// The edges of a shape by rows of [`Self::ROW`] metres, for many questions
+/// about small places in a large one.
+#[derive(Clone, Debug, Default)]
+pub struct Rows(HashMap<i32, Vec<[P; 2]>>);
+
+impl Rows {
+    const ROW: f64 = 4.;
+
+    pub fn new(shape: &Shape) -> Self {
+        let mut rows: HashMap<_, Vec<_>> = HashMap::new();
+        for ring in shape.0.iter().flat_map(|p| &p.rings) {
+            for (i, &a) in ring.iter().enumerate() {
+                let b = ring[(i + 1) % ring.len()];
+                for y in Self::row(a.y.min(b.y))..=Self::row(a.y.max(b.y)) { rows.entry(y).or_default().push([a, b]); }
+            }
+        }
+        Self(rows)
+    }
+
+    fn row(y: f64) -> i32 {
+        (y / Self::ROW).floor() as i32
+    }
+
+    pub fn contains(&self, p: P) -> bool {
+        let crossed = |&&[a, b]: &&[P; 2]| (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x;
+        self.0.get(&Self::row(p.y)).is_some_and(|r| r.iter().filter(crossed).count() % 2 == 1)
+    }
+
+    /// Edges whose bounds reach into a box. One may come more than once.
+    pub fn edges(&self, area: [P; 2]) -> impl Iterator<Item = [P; 2]> + '_ {
+        (Self::row(area[0].y)..=Self::row(area[1].y)).filter_map(|y| self.0.get(&y)).flatten().copied().filter(move |e| overlaps(bounds(e), area))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cap {
     Butt,
@@ -342,6 +377,12 @@ mod tests {
         }).sum();
         assert!((total - 91.).abs() < 0.01);
         assert!(a.and(&square(50., 50., 1.)).is_empty());
+        let rows = Rows::new(&ring);
+        for i in 0..400 {
+            let p = P::new(f64::from(i % 20), f64::from(i / 20)) * 0.6 - 0.93;
+            assert_eq!(rows.contains(p), ring.contains(p), "{p}");
+        }
+        assert!(rows.edges([P::splat(1.8), P::splat(2.2)]).count() > 0 && rows.edges([P::splat(3.), P::splat(4.)]).count() == 0);
     }
 
     #[test]

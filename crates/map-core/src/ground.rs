@@ -10,7 +10,7 @@
 //! the level of the ground beside it, as a ramp between walls does, lies on a
 //! [`Cut`]: a sheet of its own on the same nodes, and a hole in the ground.
 use crate::frame::{Frame, P};
-use crate::geom::{overlaps, project, Shape};
+use crate::geom::{overlaps, project, Rows, Shape};
 use crate::inputs::Terrain;
 use map_format::UNIT;
 use std::collections::HashMap;
@@ -44,11 +44,16 @@ pub struct Cut {
     pub id: usize,
     pub shape: Shape,
     pub bounds: [P; 2],
+    pub rows: Rows,
     /// Heights that differ from the ground's, by node.
     pub heights: HashMap<usize, f64>,
 }
 
 impl Cut {
+    pub fn new(id: usize, shape: Shape, heights: HashMap<usize, f64>) -> Self {
+        Self { id, bounds: shape.bounds(), rows: Rows::new(&shape), shape, heights }
+    }
+
     pub fn at(&self, ground: &Ground, p: P) -> f64 {
         ground.corners(p).iter().map(|&(i, w)| self.heights.get(&i).unwrap_or(&ground.heights[i]) * w).sum()
     }
@@ -56,8 +61,8 @@ impl Cut {
     /// With its rim, where roads enter tunnels.
     pub fn contains(&self, p: P) -> bool {
         const RIM: f64 = 0.05;
-        let near = |r: &Vec<P>| (0..r.len()).any(|i| project(&[r[i], r[(i + 1) % r.len()]], p).1 < RIM);
-        overlaps(self.bounds, [p - RIM, p + RIM]) && (self.shape.contains(p) || self.shape.0.iter().flat_map(|s| &s.rings).any(near))
+        let near = [p - RIM, p + RIM];
+        overlaps(self.bounds, near) && (self.rows.contains(p) || self.rows.edges(near).any(|e| project(&e, p).1 < RIM))
     }
 }
 

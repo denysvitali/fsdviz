@@ -361,7 +361,7 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                 for w in stations(surface, a, b).windows(2) {
                     let beyond = (w[0] + w[1]) / 2. + out * 0.1;
                     let floor = w.iter().map(|&p| cut.at(ground, p)).collect::<Vec<_>>();
-                    let other = cuts.iter().find(|c| !std::ptr::eq(**c, *cut) && c.shape.contains(beyond));
+                    let other = cuts.iter().find(|c| !std::ptr::eq(**c, *cut) && c.rows.contains(beyond));
                     let bank = |p: P| other.map_or_else(|| surface.at(p), |c| c.at(ground, p));
                     // The wall between two cuts is the lower one's.
                     if other.is_some_and(|_| floor[0] + floor[1] > bank(w[0]) + bank(w[1])) { continue; }
