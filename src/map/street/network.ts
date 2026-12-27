@@ -1,6 +1,6 @@
 import { radians, degrees, type Position } from "./catalog";
 
-type RecordEdge = [number, number, number, number, number, number[], number?, number?, number?];
+type RecordEdge = [number, number, number, number, number, number[], number?, number?, number?, number?];
 export type Graph = { names: string[]; edges: RecordEdge[]; tiles: Record<string, [string, number, number]> };
 type Sample = Position & { y: number };
 export type Edge = {

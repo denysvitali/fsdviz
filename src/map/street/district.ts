@@ -121,10 +121,11 @@ export function neighborhood({ x, z }: Position, size: number) {
 // Prepare only one adjoining district. Until its graph, backdrop, lighting
 // and closest streets have arrived, the overlap in the current one is live.
 export async function prepare(city: City, where: Location, signal: AbortSignal) {
-  const [graph, horizon, shade] = await Promise.all([
+  const [graph, horizon, shade, cover] = await Promise.all([
     loadGraph(city, signal),
     backdrop(city, signal),
     photo(asset(city, city.shade, "webp")),
+    city.surface ? photo(asset(city, city.surface, "webp")) : null,
   ]);
   signal.throwIfAborted();
   const stream = new Stream(city, graph);
@@ -138,13 +139,18 @@ export async function prepare(city: City, where: Location, signal: AbortSignal) 
     })),
   );
   signal.throwIfAborted();
-  return { stream, network: new Network(graph), horizon, shade, tiles };
+  return { stream, network: new Network(graph), horizon, shade, cover, tiles };
 }
 
 export async function district(scene: T.Scene, stream: Stream, redraw: () => void) {
   const { city } = stream;
   const [palette, park, initial] = await Promise.all([
-    environment(scene, asset(city, city.shade, "webp"), city.radius),
+    environment(
+      scene,
+      asset(city, city.shade, "webp"),
+      city.radius,
+      city.surface && asset(city, city.surface, "webp"),
+    ),
     parking(),
     backdrop(city),
   ]);
@@ -209,7 +215,7 @@ export async function district(scene: T.Scene, stream: Stream, redraw: () => voi
       size = stream.city.tile;
       horizon = next.horizon;
       scene.add(horizon);
-      palette.region(next.shade, stream.city.radius);
+      palette.region(next.shade, stream.city.radius, next.cover);
       for (const { key, i, j, data } of next.tiles) insert(key, i, j, data);
       focus = shadow = "";
       shadowsDirty = true;

@@ -224,7 +224,7 @@ it("uses the owning rectangle for links and a buffer when riding along a border"
     radius: 2048,
   } as City;
   const east = { ...west, id: "area-e", lon: 8.59130859375, core: [8582, 5736, 8584, 5738] } as City;
-  const elsewhere = { ...east, id: "other", group: "separate" };
+  const elsewhere = { ...east, id: "other", group: "separate", core: [8584, 5736, 8586, 5738] } as City;
   const cities = [west, elsewhere, east];
   expect(destinations(cities)).toEqual([west, elsewhere]);
   const edge = { lat: west.lat, lon: 8.5693359375 };
@@ -236,6 +236,8 @@ it("uses the owning rectangle for links and a buffer when riding along a border"
   expect(next({ x: border.x - 110, z: 0 })).toEqual({ city: east, enter: false });
   expect(next({ x: border.x + 4, z: 0 })).toEqual({ city: east, enter: false });
   expect(next({ x: border.x + 10, z: 0 })).toEqual({ city: east, enter: true });
+  const abroad = { ...east, group: "abroad", country: "IT" };
+  expect(neighbors([west, abroad], west)({ x: border.x + 10, z: 0 })).toEqual({ city: abroad, enter: true });
   expect(neighbors(cities, east)({ x: 0, z: 0 })).toBeUndefined();
 });
 

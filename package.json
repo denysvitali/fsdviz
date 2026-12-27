@@ -15,6 +15,7 @@
     "models": "node scripts/models.mjs",
     "demo": "node scripts/zurich.mjs",
     "check:phone": "playwright install chromium-headless-shell && pnpm run wasm && pnpm run build && node scripts/check-phone.mjs",
+    "check:streets": "node scripts/check-streets.mjs",
     "check:private": "node scripts/check-private.mjs"
   },
   "dependencies": {

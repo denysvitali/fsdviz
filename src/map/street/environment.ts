@@ -59,17 +59,19 @@ function shadeGround(
   atlas: T.Texture,
   asphalt: T.Texture,
   bounds: T.Vector4,
+  cover: T.Uniform<T.Texture | null>,
 ) {
   mat.customProgramCacheKey = () => key;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.occlusion = { value: atlas };
     shader.uniforms.bounds = { value: bounds };
+    shader.uniforms.landCover = cover;
     shader.uniforms.grain = { value: asphalt };
     shader.vertexShader =
       "varying vec3 localSite;\n" +
       shader.vertexShader.replace("#include <begin_vertex>", "#include <begin_vertex>\nlocalSite=position;");
     shader.fragmentShader =
-      "varying vec3 localSite; uniform sampler2D occlusion; uniform sampler2D grain; uniform vec4 bounds;\n" +
+      "varying vec3 localSite; uniform sampler2D occlusion; uniform sampler2D grain; uniform sampler2D landCover; uniform vec4 bounds;\n" +
       shader.fragmentShader.replace(
         "#include <color_fragment>",
         `
@@ -104,7 +106,23 @@ function shadeGround(
           float wear=smoothstep(.025,.17,base)*smoothstep(.025,.14,detail);
           diffuseColor.rgb*=mix(.41,.95,wear)+detail*.3;
         `
-                : `
+                : key === "earth" || key === "grass"
+                  ? `
+          // The downsampled image supplies soil and vegetation colour. Use
+          // separate grain and lighting so details hold up close to the road.
+          vec3 ground=texture2D(landCover,vec2(lightUV.x,1.-lightUV.y)).rgb;
+          float colour=smoothstep(.002,.022,max(ground.r,max(ground.g,ground.b)));
+          float green=smoothstep(.004,.043,ground.g-max(ground.r,ground.b));
+          float fine=texture2D(grain,site*.89).r;
+          vec3 pigment=ground*1.06+vec3(.041,.04,.031);
+          ${
+            key === "grass"
+              ? "diffuseColor.rgb=mix(diffuseColor.rgb,pigment*vec3(.75,1.13,.71),colour*.49);"
+              : "diffuseColor.rgb=mix(diffuseColor.rgb,pigment,colour*(.64+.31*green));"
+          }
+          diffuseColor.rgb*=.69+detail*.88+fine*.73;
+        `
+                  : `
           diffuseColor.rgb*=.84+detail*.8;
         `
         }
@@ -232,8 +250,8 @@ function skyDome(scene: T.Scene, image: T.Texture) {
   scene.add(mesh);
 }
 
-export async function environment(scene: T.Scene, shadeUrl?: string, radius?: number) {
-  const [ground, windows, background, leaves, stucco, lawn, bays, shade] = await Promise.all([
+export async function environment(scene: T.Scene, shadeUrl?: string, radius?: number, coverUrl?: string) {
+  const [ground, windows, background, leaves, stucco, lawn, bays, shade, tint] = await Promise.all([
     photo(asphalt),
     photo(facade),
     photo(sky),
@@ -242,7 +260,9 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     photo(turf),
     photo(architectural),
     shadeUrl ? photo(shadeUrl) : new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1),
+    coverUrl ? photo(coverUrl) : null,
   ]);
+  const cover = new T.Uniform<T.Texture | null>(tint);
   skyDome(scene, background);
   scene.backgroundRotation.y = 2.5;
   shade.colorSpace = T.NoColorSpace;
@@ -287,11 +307,15 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     const mat = new T.MeshStandardMaterial({
       color: colors[key] ?? 0xffffff,
       map: wall ? bays : key === "asphalt" ? ground : key === "grass" ? lawn : null,
+      vertexColors: key === "roof_sampled",
       roughness: 0.88,
       side: T.DoubleSide,
     });
     if (wall) {
       frontage(mat, key.slice(5), bays, stucco, windows, ground, background);
+    } else if (key === "roof_sampled") {
+      mat.bumpMap = ground;
+      mat.bumpScale = 0.063;
     } else if (key === "steel") {
       mat.roughness = 0.28;
       mat.metalness = 0.48;
@@ -301,7 +325,7 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
       key.startsWith("court_") ||
       ["asphalt", "earth", "grass", "paving", "gutter", "stone", "white", "yellow"].includes(key)
     ) {
-      shadeGround(mat, key, shade, ground, bounds);
+      shadeGround(mat, key, shade, ground, bounds, cover);
       mat.bumpMap = ground;
       mat.bumpScale = 0.032;
       if (key === "asphalt") mat.color.set(0xf8faff);
@@ -314,6 +338,20 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     const geo = new T.BufferGeometry();
     geo.setAttribute("position", new T.InterleavedBufferAttribute(vertices, 3, 0));
     geo.setAttribute("uv", new T.InterleavedBufferAttribute(vertices, 2, 3));
+    if (key === "roof_sampled") {
+      const colors = new Float32Array(vertices.count * 3);
+      const tint = new T.Color();
+      for (let i = 0; i < vertices.count; i++) {
+        const offset = i * 5;
+        const rg = values[offset + 3] * 64 + 32768;
+        tint
+          .setRGB((rg >> 8) / 255, (rg & 255) / 255, values[offset + 4] / 255, T.SRGBColorSpace)
+          .toArray(colors, i * 3);
+        values[offset + 3] = values[offset] * 0.21;
+        values[offset + 4] = values[offset + 2] * 0.21;
+      }
+      geo.setAttribute("color", new T.BufferAttribute(colors, 3));
+    }
     geo.computeVertexNormals();
     return surface(
       geo,
@@ -338,10 +376,12 @@ export async function environment(scene: T.Scene, shadeUrl?: string, radius?: nu
     sun,
     windows,
     background,
-    region(next: Awaited<ReturnType<typeof photo>>, radius: number) {
+    region(next: Awaited<ReturnType<typeof photo>>, radius: number, tint: T.Texture | null) {
       shade.dispose();
       shade.image = next.image;
       shade.needsUpdate = true;
+      cover.value?.dispose();
+      cover.value = tint;
       bounds.set(radius, radius, radius * 2, radius * 2);
     },
     update(camera: T.Camera) {

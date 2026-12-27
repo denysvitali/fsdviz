@@ -1,8 +1,11 @@
 // Both the overview and the street camera use the compiler's scaled Mercator grid.
+export type RideLink = { to: string; name: string; km:number; start:[number,number,number]; file: string };
 export type City = {
+  rides?: RideLink[];
   id: string;
   name: string;
   country: string;
+  countries?: string[];
   lat: number;
   lon: number;
   radius: number;
@@ -11,6 +14,7 @@ export type City = {
   graph: string;
   horizon: number;
   photo: string;
+  surface?: string;
   shade: string;
   elevation: string;
   core?: [number, number, number, number];
@@ -70,8 +74,12 @@ export function neighbors(cities: City[], current: City) {
   const origin = grid(current);
   const metres = (2 * Math.PI * scale(current)) / 16384;
   const distances = cities.flatMap((city) => {
-    if (!city.core || !current.core || !city.group || city.group !== current.group) return [];
+    if (!city.core || !current.core) return [];
+    // Groups are destinations in the menu. Ownership is global, so a
+    // neighbouring rectangle can be in another city or country.
+    const [x0, y0, x1, y1] = current.core;
     const [l, t, r, b] = city.core;
+    if (x1 < l || x0 > r || y1 < t || y0 > b) return [];
     const left = (l - origin.x) * metres,
       top = (t - origin.z) * metres;
     const right = (r - origin.x) * metres,
