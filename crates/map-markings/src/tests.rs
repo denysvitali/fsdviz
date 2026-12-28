@@ -683,3 +683,54 @@ fn unresolved_paint_in_an_aerial_photo_keeps_motorway_stripes() {
         }
     }
 }
+
+#[test]
+fn toll_channels_reach_every_gate_across_split_approaches() {
+    for (country, lanes) in [(Country::IT, 11), (Country::AT, 6), (Country::SI, 4)] {
+        let mut input = inputs(country);
+        input.features.push(Feature {
+            geometry: Geometry::Point(P::ZERO), id: Id::new(Kind::OsmNode, 22), source: 0,
+            tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+        });
+        let roads = town([-72., -7., 6., 72.].windows(2).map(|w| Road {
+            lanes, forward: lanes, speed: 50, width: f64::from(lanes) * 3.75,
+            ..motorway(&[[w[0], 0.], [w[1], 0.]], false)
+        }).collect(), vec![]);
+        let m = build(&input, &roads);
+        check(&m, &roads);
+        let stripes = of(&m, Marking::Lane);
+        let painted = |x, y| stripes.iter().any(|p| p.polygon.contains(P::new(x, y)));
+        let half = roads.roads[0].width / 2.;
+        for k in 1..lanes {
+            let y = half - f64::from(k) * 3.75;
+            for side in [-1., 1.] {
+                assert!(painted(side * 1., y - 0.375) && painted(side * 1., y + 0.375));
+                assert!(painted(side * 18., y) && painted(side * 32., y));
+                assert!(!painted(side * 1., y) && !painted(side * 30., y));
+            }
+        }
+    }
+}
+
+#[test]
+fn individually_mapped_toll_lanes_keep_both_edges_on_shared_asphalt() {
+    let mut input = inputs(Country::IT);
+    let mut ways = vec![];
+    for (id, y) in [(1, -2.5), (2, 2.5)] {
+        input.features.push(Feature {
+            geometry: Geometry::Point(P::new(0., y)), id: Id::new(Kind::OsmNode, id), source: 0,
+            tags: [("barrier".into(), "toll_booth".into())].into(), evidence: Evidence::Mapped,
+        });
+        ways.push(Road { speed: 30, divider: Divider::None, ..motorway(&[[-30., y], [30., y]], true) });
+    }
+    let mut roads = town(ways, vec![]);
+    roads.asphalt = Shape::from(Polygon::rectangle([P::new(-30., -8.), P::new(30., 8.)]));
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    for y in [-2.5, 2.5] {
+        for side in [-1., 1.] {
+            assert!(of(&m, Marking::Edge).iter().any(|p| p.polygon.contains(P::new(5., y + side * 1.78))));
+        }
+    }
+    assert!(of(&m, Marking::Lane).is_empty());
+}

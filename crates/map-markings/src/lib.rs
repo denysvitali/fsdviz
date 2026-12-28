@@ -14,6 +14,7 @@ mod photo;
 mod rules;
 mod stops;
 mod symbols;
+mod tolls;
 mod track;
 
 use canvas::{Canvas, Ink};
@@ -133,6 +134,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
     for (roads, zone) in &scene.junctions.zones {
         for deck in [scene.decks[roads[0]], scene.decks[roads[1]]] { canvas.block(deck, zone.clone()); }
     }
+    tolls::paint(&scene, &mut canvas);
     for (i, road) in roads.roads.iter().enumerate() {
         let Some(track) = &scene.tracks[i] else { continue };
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
