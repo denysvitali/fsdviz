@@ -491,3 +491,25 @@ fn lamps_stand_on_bridges_and_hang_in_tunnels() {
     assert!(above > 2 && below > 4, "{above} on bridges, {below} in tunnels");
     assert_eq!(env.props.iter().filter(|p| p.foot.is_some() && p.model == Model::Lamp && p.evidence == Evidence::Mapped).count(), 1);
 }
+
+#[test]
+fn motorway_rails_leave_the_ramp_open() {
+    let mut inputs = fixture::town();
+    inputs.features.clear();
+    let line = |points: &[(u64, f64, f64)]| Geometry::Line(points.iter().map(|&(id, x, y)| (id, P::new(x, y))).collect());
+    let tags = [("highway", "motorway"), ("lanes", "2")];
+    add(&mut inputs, 1, &tags, line(&[(1, -150., 0.), (2, 0., 0.), (3, 150., 0.)]));
+    add(&mut inputs, 2, &tags, line(&[(4, 150., 12.), (5, -150., 12.)]));
+    add(&mut inputs, 3, &[("highway", "motorway_link")], line(&[(2, 0., 0.), (6, 100., -30.)]));
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = build(&inputs, &roads, &mut ground);
+    let rails: Vec<_> = env.barriers.iter().filter(|b| b.material == Material::Metal).collect();
+    for y in [-7., 4.75, 7.25, 19.] {
+        assert!(rails.iter().any(|r| map_core::geom::project(&r.line, P::new(-60., y)).1 < 0.2), "missing rail at {y}");
+    }
+    for rail in rails {
+        for w in rail.line.windows(2) {
+            for i in 0..=10 { assert!(!roads.asphalt.contains(w[0].lerp(w[1], f64::from(i) / 10.))); }
+        }
+    }
+}

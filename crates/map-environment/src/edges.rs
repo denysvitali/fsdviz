@@ -151,6 +151,7 @@ pub fn build(site: &Site, props: &mut Vec<Prop>, barriers: &mut Vec<Barrier>) ->
         for ring in &area.rings { shore(site, f, ring, &openings, props, barriers, &mut strips); }
     }
     slopes(site, &openings, props, barriers);
+    motorway_rails(site, &openings, barriers);
     let mut out: Vec<Platform> = piers.into_iter().map(|p| p.0).collect();
     steps(site, &mut out);
     (out, Shape::union(strips))
@@ -300,6 +301,41 @@ fn slopes(site: &Site, openings: &Openings, props: &mut Vec<Prop>, barriers: &mu
                     let line = part.iter().map(|p| p.0[0]).chain(part.last().map(|p| p.0[1])).collect();
                     barriers.push(Barrier { id: f.id, material: Material::Metal, line, height: 0.75, thickness: 0.1, tops: vec![] });
                 }
+            }
+        }
+    }
+}
+
+/// On divided motorways, follow the strip beside each carriageway. Require
+/// pavement on the inside and clear ground along the rail, so a slip road,
+/// a change of width or a mapped barrier breaks the run.
+fn motorway_rails(site: &Site, openings: &Openings, barriers: &mut Vec<Barrier>) {
+    let mainline = |r: &map_core::Road| r.class == "motorway" && r.oneway && r.lanes >= 2
+        && !r.unpaved && (r.speed == 0 || r.speed >= 80) && r.structure == map_core::Structure::Ground;
+    for road in site.roads.roads.iter().filter(|r| mainline(r)) {
+        let m = site.inputs.frame.metre(road.line[0]);
+        for (side, by) in [(1., 1.), (-1., 3.2)] {
+            let edge = offset(&road.line, side * (road.width / 2. + by * m));
+            let parts = panels(&site.inputs.frame, &edge, false, PANEL);
+            let clear = |p: P| !site.asphalt.within(p, 0.28) && !site.walks.contains(p)
+                && !site.keep.within(p, 0.4) && !site.wet.contains(p) && !site.built(p, 0.25, 1.)
+                && openings.fences.nearest(p, 1.7).is_none() && !openings.at(p);
+            let free: Vec<_> = parts.iter().map(|&[a, b]| {
+                let p = (a + b) / 2.;
+                if p.abs().max_element() > site.half + 15. { return false; }
+                let left = (b - a).normalize_or_zero().perp();
+                if !site.asphalt.contains(p - left * (side * 1.7 * m)) || ![a, p, b].into_iter().all(clear) { return false; }
+                let origin = p - left * side * (road.width / 2. + by * m);
+                let Some((q, _, d)) = site.lines.nearest_of(origin, 30. * m, |i| {
+                    let other = site.road(i);
+                    other.id != road.id && mainline(other) && other.layer == road.layer
+                }) else { return false };
+                (q - origin).dot(left) > 0.95 * d && d > road.width + 2.2 * m
+            }).collect();
+            for range in runs(&free) {
+                let run = &parts[range];
+                let line = run.iter().map(|p| p[0]).chain(run.last().map(|p| p[1])).collect();
+                barriers.push(Barrier { id: road.id, material: Material::Metal, line, height: 0.75, thickness: 0.12, tops: vec![] });
             }
         }
     }

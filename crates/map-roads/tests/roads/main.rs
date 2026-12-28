@@ -743,3 +743,30 @@ fn a_multi_lane_split_tapers_and_fills_its_gores() {
     // Farther out, where the carriageways have separated, space between them is open.
     assert!(!roads.asphalt.contains(P::new(10., 40.)));
 }
+
+#[test]
+fn motorway_shoulders_do_not_widen_lanes_or_pave_a_toll_fan() {
+    let mut place = Place::new(flat);
+    place.way("highway=motorway lanes=2 ref=A2", &[[-100., 0.], [100., 0.]])
+        .way("highway=motorway lanes=2 shoulder=no", &[[-100., 25.], [100., 25.]])
+        .way("highway=motorway lanes=2 oneway=-1 shoulder:left:width=3", &[[-100., 50.], [100., 50.]])
+        .way("highway=motorway lanes=2 maxspeed=30", &[[-100., 75.], [100., 75.]])
+        .way("highway=motorway_link lanes=1", &[[-100., 100.], [100., 100.]]);
+    let (roads, _) = place.build();
+    let paved = |y| roads.asphalt.contains(P::new(0., y));
+    assert!(paved(-6.) && !paved(5.));
+    assert!(paved(56.5) && !paved(45.));
+    assert!(!paved(20.) && !paved(70.) && !paved(97.));
+    assert!((named(&roads, "A2")[0].width - 7.5).abs() < 0.01);
+}
+
+#[test]
+fn a_reversed_duplicate_cannot_hide_a_motorway_bridge() {
+    let mut place = Place::new(flat);
+    place.way("highway=service", &[[80., 0.], [0., 0.], [-80., 0.]])
+        .way("highway=motorway ref=A1 lanes=2 bridge=yes", &[[-80., 0.], [0., 0.], [80., 0.]]);
+    let (roads, _) = place.build();
+    assert_eq!(roads.roads.len(), 1);
+    assert_eq!(roads.roads[0].class, "motorway");
+    assert_eq!(roads.decks.len(), 1);
+}

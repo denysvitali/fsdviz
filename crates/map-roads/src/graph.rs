@@ -155,17 +155,19 @@ pub fn build(inputs: &Inputs) -> Network {
 }
 
 fn ways(inputs: &Inputs) -> Vec<Cut> {
-    let mut seen = HashSet::new();
-    inputs.features.iter().filter_map(|f| {
-        let Geometry::Line(line) = &f.geometry else { return None };
-        if !tags::drivable(&f.tags) { return None; }
+    // Rank coincident ways before counting shared nodes. Otherwise an
+    // earlier service way can erase a motorway, or split it at every point.
+    let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
+    let mut ways: Vec<Cut> = vec![];
+    for f in inputs.features.iter().filter(|f| tags::drivable(&f.tags)) {
+        let Geometry::Line(line) = &f.geometry else { continue };
         let mut nodes: Vec<(u64, P)> = vec![];
         for &(id, p) in line {
             if p.is_finite() && nodes.last().is_none_or(|n| n.0 != id) { nodes.push((id, p)); }
         }
-        if nodes.len() < 2 { return None; }
+        if nodes.len() < 2 { continue; }
         let middle = nodes[nodes.len() / 2].1;
-        let mut section = tags::section(&f.tags, inputs.country_at(middle))?;
+        let Some(mut section) = tags::section(&f.tags, inputs.country_at(middle)) else { continue };
         // North and south of an edge a frame's metres differ by 0.03 %, which
         // shows where a kerb runs almost along it. The way's own place decides.
         let scale = inputs.frame.scale(nodes[0].1);
@@ -174,9 +176,15 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         if section.reverse { nodes.reverse(); }
         let mut ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
         if ids[0] > ids[ids.len() - 1] { ids.reverse(); }
-        if !seen.insert(ids) { return None; }
-        Some(Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known, lanes_known: section.lanes_known })
-    }).collect()
+        let cut = Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known, lanes_known: section.lanes_known };
+        let index = *seen.entry(ids).or_insert(ways.len());
+        if index == ways.len() {
+            ways.push(cut);
+        } else if tags::rank(&cut.road.class) < tags::rank(&ways[index].road.class) {
+            ways[index] = cut;
+        }
+    }
+    ways
 }
 
 /// A straight continuation one lane wider, with its lane split seen
