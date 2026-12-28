@@ -14,6 +14,12 @@ pub fn drivable(road: &Road) -> bool {
     !NOT.contains(&road.class.as_str())
 }
 
+/// From the centre line to the middle of the rightmost lane, metres.
+pub fn lane(road: &Road) -> f64 {
+    let (width, lanes) = (f64::from(road.width_cm.max(300)) * 0.01, f64::from(road.lanes.max(1)));
+    if !road.oneway && road.lanes != 1 { width / lanes.max(2.) / 2. } else if road.lanes > 1 { width / lanes / 2. } else { 0. }
+}
+
 /// The point of a road about `ahead` metres away that needs the least turn.
 /// `wish` in radians, positive to the right, prefers a turn at junctions.
 pub fn aim<'a>(tiles: impl Iterator<Item = &'a SemanticTile>, (lat, lon): (f64, f64), heading: f64, ahead: f64, wish: f64) -> Option<Aim> {
@@ -49,9 +55,7 @@ pub fn aim<'a>(tiles: impl Iterator<Item = &'a SemanticTile>, (lat, lon): (f64, 
                     let wrong = if road.oneway && !forward { 0.9 } else { 0. };
                     let cost = (turn - wish).abs() + 0.45 * across + wrong;
                     if best.as_ref().is_some_and(|b| b.0 <= cost) { continue; }
-                    let width = f64::from(road.width_cm.max(300)) * 0.01;
-                    let lanes = f64::from(road.lanes.max(1));
-                    let offset = if road.oneway || road.lanes == 1 { if road.lanes > 1 { width / lanes / 2. } else { 0. } } else { width / lanes.max(2.) / 2. };
+                    let offset = lane(road);
                     let (x, y) = (x + direction.cos() * offset, y + direction.sin() * offset);
                     best = Some((cost, Aim { heading: x.atan2(-y), offset }));
                 }

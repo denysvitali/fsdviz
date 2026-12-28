@@ -289,6 +289,14 @@ impl<T: Build> Map<T> {
         }
     }
 
+    /// Whether a semantic tile may still come.
+    pub fn expects(&self, unit: TileId) -> bool {
+        let shard = self.shards.get(&unit.ancestor(SHARD));
+        if shard.is_some_and(|s| !s.indexed && !s.load.dead) { return true; }
+        let known = self.units.get(&unit).is_some_and(|u| u[0].is_some());
+        known && self.details.get(&What::Semantic(unit)).is_none_or(|d| d.value.is_none() && !d.load.dead)
+    }
+
     fn detail(&mut self, what: What, unit: TileId, kind: usize) -> Option<&Value> {
         if !self.details.contains_key(&what) {
             let object = self.units.get(&unit)?[kind].clone()?;

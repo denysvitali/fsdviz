@@ -1,5 +1,5 @@
 //! What src/explore/ calls. The page owns the buttons, this owns the canvas.
-use crate::camera::{Camera, Input, Mode};
+use crate::camera::{Camera, Input, BIRD, EYE};
 use crate::piece::Piece;
 use crate::place::Place;
 use crate::scene::Scene;
@@ -117,7 +117,6 @@ pub struct Explorer {
     cpu: f64,
     /// The longest one lately.
     peak: f64,
-    settled: bool,
     #[cfg(feature = "inspector")]
     inspector: inspector::Inspector,
 }
@@ -137,9 +136,10 @@ impl Explorer {
         let map = Map::new(Box::new(Http::new(&maps)), Select::Channel(CHANNEL.into()), budget, Decoder::worker(worker, !cfg!(feature = "inspector")));
         let renderer = MapRenderer::new(&gpu.device, &gpu.queue, gpu.config.format, gpu.samples, &pictures);
         let mut scene = Scene::new(&gpu.device, &gpu.queue, renderer, map, Camera::new(&at, drop));
+        scene.camera.size = [gpu.config.width, gpu.config.height];
         if low || gpu.software { scene.renderer.quality = Quality::LOW; }
         Ok(Self {
-            gpu, scene, input: Input::default(), last: None, pace: 16., cpu: 0., peak: 0., settled: place.is_none() || drop,
+            gpu, scene, input: Input::default(), last: None, pace: 16., cpu: 0., peak: 0.,
             #[cfg(feature = "inspector")]
             inspector: Default::default(),
         })
@@ -152,18 +152,13 @@ impl Explorer {
         let begun = clock();
         self.scene.update(now, dt, &self.input);
         let due = self.scene.upload();
-        if !self.settled && self.scene.grounded() {
-            let above = self.scene.above();
-            self.scene.camera.settle(above);
-            self.settled = true;
-        }
         #[cfg(feature = "inspector")]
         let due = self.inspect() || due;
         let mut moving = false;
         if due {
             if let Some(frame) = self.gpu.frame() {
                 let view = frame.texture.create_view(&Default::default());
-                self.scene.draw(&view, [self.gpu.config.width, self.gpu.config.height]);
+                self.scene.draw(&view);
                 self.gpu.queue.present(frame);
                 self.cpu += (clock() - begun - self.cpu) * 0.1;
                 if self.last.is_some() && dt < 1. { self.pace += (dt * 1000. - self.pace) * 0.1; }
@@ -182,6 +177,7 @@ impl Explorer {
         if (width, height) == (self.gpu.config.width, self.gpu.config.height) { return; }
         (self.gpu.config.width, self.gpu.config.height) = (width, height);
         self.gpu.surface.configure(&self.gpu.device, &self.gpu.config);
+        self.scene.camera.size = [width, height];
         self.scene.touch();
     }
 
@@ -195,55 +191,64 @@ impl Explorer {
         self.input = Input { right, up, ahead, fast };
     }
 
+    /// A finger or button went down: whatever still moves, stops.
+    pub fn grab(&mut self) {
+        self.scene.camera.grab();
+    }
+
+    /// The last one went up. The map glides on for a moment.
+    pub fn release(&mut self) {
+        self.scene.camera.release();
+    }
+
     /// Radians.
     pub fn look(&mut self, right: f64, up: f64) {
-        self.scene.camera.look(right, up);
-        self.scene.touch();
+        self.scene.act(|c, world| c.look(right, up, world));
     }
 
-    pub fn drag(&mut self, right: f64, ahead: f64) {
-        let above = self.scene.above();
-        self.scene.camera.drag(right, ahead, above);
-        self.scene.touch();
+    /// What lay at one point of the canvas comes to another, both -1 to 1
+    /// right and up. `spread` is above 1 for closer, `twist` clockwise.
+    pub fn pinch(&mut self, x: f64, y: f64, to_x: f64, to_y: f64, spread: f64, twist: f64) {
+        self.scene.act(|c, world| c.pinch([x, y], [to_x, to_y], spread.max(1e-3).ln(), twist, world));
     }
 
-    pub fn zoom(&mut self, by: f64) {
-        self.scene.camera.zoom(by);
-        self.scene.touch();
+    /// The wheel at a point, or a trackpad's pinch: farther above 0.
+    pub fn wheel(&mut self, x: f64, y: f64, by: f64) {
+        self.scene.act(|c, _| c.wheel([x, y], by));
     }
 
-    /// Goes to what lies at a point of the canvas, -1 to 1 right and up.
+    /// One step closer to a point, on the street along it.
     pub fn approach(&mut self, x: f64, y: f64) -> bool {
-        let hit = self.scene.hit([self.gpu.config.width, self.gpu.config.height], [x, y]);
-        if let Some(hit) = hit { self.scene.camera.approach(hit); }
-        hit.is_some()
+        self.scene.act(|c, world| c.approach([x, y], world))
     }
 
-    #[wasm_bindgen(js_name = setMode)]
-    pub fn set_mode(&mut self, mode: u32) {
-        if let Some(mode) = Mode::ALL.into_iter().find(|m| *m as u32 == mode) {
-            let Scene { camera, ground, .. } = &mut self.scene;
-            camera.set_mode(mode, ground);
-            self.scene.touch();
-        }
+    /// Down to the street.
+    pub fn street(&mut self) {
+        self.scene.act(|c, world| {
+            c.set_ride(false, world);
+            c.reach(EYE, world);
+        });
     }
 
-    pub fn follow(&mut self) {
-        let camera = &mut self.scene.camera;
-        if matches!(camera.mode, Mode::Street | Mode::Drive | Mode::Fly) { camera.follow = !camera.follow; }
+    /// To so many metres above the ground, 0 for a bird's view.
+    pub fn rise(&mut self, height: f64) {
+        self.scene.act(|c, world| c.reach(if height > 0. { height } else { BIRD }, world));
+    }
+
+    /// Along the nearest street, from any height. False if there is none.
+    pub fn ride(&mut self, on: bool) -> bool {
+        self.scene.act(|c, world| c.set_ride(on, world))
     }
 
     pub fn level(&mut self) {
-        self.scene.camera.level();
-        self.scene.touch();
+        self.scene.act(|c, world| c.level(world));
     }
 
     /// To a place as in a link or typed coordinates.
     pub fn go(&mut self, link: &str) -> bool {
         let Some((place, drop)) = Place::parse(link) else { return false };
         self.scene.camera.go(&place, drop);
-        if drop { (self.scene.camera.mode, self.scene.camera.follow) = (Mode::Street, true); }
-        self.settled = drop;
+        self.scene.touch();
         true
     }
 
@@ -266,10 +271,8 @@ impl Explorer {
     }
 
     pub fn status(&self) -> JsValue {
-        let c = &self.scene.camera;
         object(&[
-            ("mode", (c.mode as u32).into()),
-            ("follow", c.follow.into()),
+            ("riding", self.scene.camera.riding().into()),
             ("state", match self.scene.map.state() {
                 State::Loading => "loading",
                 State::Ready => "ready",
@@ -294,7 +297,7 @@ impl Explorer {
             let start = r.start?;
             Some(object(&[
                 ("id", r.id.as_str().into()), ("name", r.name.as_str().into()),
-                ("link", format!("#{:.7},{:.7}", start.latitude, start.longitude).into()), ("heading", f64::from(start.heading).into()),
+                ("link", format!("#{:.7},{:.7},-,{:.1}", start.latitude, start.longitude, start.heading).into()),
             ]))
         }).collect()
     }
@@ -374,7 +377,7 @@ mod inspector {
 
         /// `[{x, y, text}]` in the picture, -1 to 1 right and up.
         pub fn labels(&self) -> Array {
-            let view = self.scene.view([self.gpu.config.width, self.gpu.config.height]);
+            let view = self.scene.view();
             let clip = view.clip();
             self.inspector.labels.iter().filter_map(|l| {
                 let p = clip * view.pose.relative(l.at).extend(1.);
@@ -384,8 +387,7 @@ mod inspector {
 
         /// What is at a point of the picture, or null.
         pub fn pick(&mut self, x: f64, y: f64) -> JsValue {
-            let view = self.scene.view([self.gpu.config.width, self.gpu.config.height]);
-            let ray = self.scene.camera.ray(&view, [x, y]);
+            let ray = self.scene.camera.ray([x, y]);
             let found = inspect::pick(self.scene.camera.eye(), ray, &self.scene.ground, &self.inspector.semantic, &self.inspector.debug);
             self.inspector.again = true;
             self.inspector.picked = found.as_ref().map(|f| f.outline.clone()).unwrap_or_default();

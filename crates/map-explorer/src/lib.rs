@@ -10,6 +10,7 @@ pub mod pictures;
 pub mod place;
 pub mod roads;
 pub mod scene;
+pub mod town;
 #[cfg(target_arch = "wasm32")]
 mod web;
 

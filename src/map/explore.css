@@ -75,3 +75,5 @@
 #picking:not([hidden]){top:79px;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 24px);display:flex;align-items:center;gap:6px;padding:2px 2px 2px 15px}
 #picking button{font-size:22px}
 .survey-link{display:inline-flex;align-items:center;min-height:44px;color:#9bd4ff;text-decoration:none}
+#explorer { display:grid; place-items:center; min-height:42px; padding:0 11px; color:inherit; font-weight:620; text-decoration:none; }
+#explorer[hidden] { display:none; }

@@ -1,7 +1,9 @@
 //! The map as seen by one camera: loads, uploads, draws.
-use crate::camera::{Camera, Input, Mode};
+use crate::camera::{Camera, Input, World};
 use crate::ground::Ground;
 use crate::roads::{aim, Aim};
+use crate::town::Town;
+#[cfg(feature = "inspector")]
 use map_format::proto::SemanticTile;
 use map_format::{geo, TileId, UNIT};
 use crate::piece::Piece;
@@ -14,6 +16,7 @@ pub struct Scene {
     pub map: Map<Piece>,
     pub renderer: MapRenderer,
     pub ground: Ground,
+    town: Town,
     pub camera: Camera,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -22,25 +25,27 @@ pub struct Scene {
     draw: Vec<TileId>,
     /// Something changed since the last picture.
     dirty: bool,
+    /// Milliseconds after which no other part of a tile starts in this frame.
+    spare: f64,
 }
-
-/// No other part starts in this frame after so long.
-const UPLOAD_MS: f64 = 1.5;
 
 impl Scene {
     /// The renderer's device and queue.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, mut renderer: MapRenderer, map: Map<Piece>, camera: Camera) -> Self {
         renderer.warm();
         Self {
-            map, renderer, ground: Ground::default(), camera,
-            device: device.clone(), queue: queue.clone(), target: None, waiting: VecDeque::new(), draw: vec![], dirty: true,
+            map, renderer, ground: Ground::default(), town: Town::default(), camera,
+            device: device.clone(), queue: queue.clone(), target: None, waiting: VecDeque::new(), draw: vec![], dirty: true, spare: 1.5,
         }
     }
 
     /// Moves and loads. `now` in milliseconds. [`Self::upload`] comes next.
     pub fn update(&mut self, now: f64, dt: f64, input: &Input) {
+        // Where frames take long anyway, tiles would else come too slowly.
+        self.spare = (dt * 80.).clamp(1.5, 25.);
+        self.learn();
         let aim = self.road(input);
-        if self.camera.update(dt, input, &self.ground, aim) { self.dirty = true; }
+        if self.camera.update(dt, input, World { ground: &self.ground, town: &self.town }, aim) { self.dirty = true; }
         let above = self.above();
         let mut view = map_runtime::View::new(self.camera.eye(), self.camera.direction());
         // The horizon from a hill, but not all of it from an airliner.
@@ -72,7 +77,7 @@ impl Scene {
             }
             // Else the parts would all go with the next picture.
             self.queue.submit([]);
-            if clock() - start >= UPLOAD_MS { break; }
+            if clock() - start >= self.spare { break; }
         }
         self.dirty
     }
@@ -92,28 +97,45 @@ impl Scene {
         self.map.state() == State::Loading || s.waiting + s.indexing + s.requests > 0 || !self.waiting.is_empty()
     }
 
+    #[cfg(feature = "inspector")]
     pub fn semantic(&mut self) -> Vec<Arc<SemanticTile>> {
         let (lat, lon) = (self.camera.lat, self.camera.lon);
         around(lat, lon).into_iter().filter_map(|id| self.map.semantic(id)).collect()
     }
 
-    fn road(&mut self, input: &Input) -> Option<Aim> {
-        if self.camera.mode != Mode::Drive { return None; }
-        let tiles = self.semantic();
+    /// Loads what the streets are where the camera is, or will come down.
+    fn learn(&mut self) {
         let c = &self.camera;
-        let ahead = (c.speed(1.5, input.fast) * 0.7).clamp(7., 30.);
-        aim(tiles.iter().map(|t| &**t), (c.lat, c.lon), c.heading, ahead, input.right * 0.9)
+        let mut units = if self.above() < 1500. { around(c.lat, c.lon) } else { vec![] };
+        for id in c.goal().into_iter().flat_map(|(lat, lon)| around(lat, lon)) {
+            if !units.contains(&id) { units.push(id); }
+        }
+        let tiles: Vec<_> = units.iter().filter_map(|id| self.map.semantic(*id)).collect();
+        units.retain(|id| self.map.expects(*id));
+        self.town.follow(&tiles, units);
     }
 
-    pub fn view(&self, size: [u32; 2]) -> map_render::View {
-        let c = &self.camera;
-        c.view(size, self.ground.below(c.lat, c.lon, c.height + 0.7))
+    fn road(&self, input: &Input) -> Option<Aim> {
+        let (lat, lon, heading, speed) = self.camera.course()?;
+        aim(self.town.tiles(), (lat, lon), heading, (speed * 0.9).clamp(7., 30.), input.right * 0.9)
     }
 
-    /// Draws into a texture of `size`.
-    pub fn draw(&mut self, canvas: &wgpu::TextureView, size: [u32; 2]) {
+    /// Lets the camera do something in its world. The picture changes.
+    pub fn act<T>(&mut self, f: impl FnOnce(&mut Camera, World) -> T) -> T {
+        self.dirty = true;
+        f(&mut self.camera, World { ground: &self.ground, town: &self.town })
+    }
+
+    pub fn view(&self) -> map_render::View {
+        let c = &self.camera;
+        c.view(self.ground.below(c.lat, c.lon, c.height + 0.7))
+    }
+
+    /// Draws into a texture of the camera's size.
+    pub fn draw(&mut self, canvas: &wgpu::TextureView) {
+        let size = self.camera.size;
         if self.target.as_ref().is_none_or(|t| t.size() != size) { self.target = Some(self.renderer.target(size)); }
-        let view = self.view(size);
+        let view = self.view();
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.renderer.render(&mut encoder, self.target.as_ref().unwrap(), canvas, &view, &self.draw);
         self.queue.submit([encoder.finish()]);
@@ -121,8 +143,8 @@ impl Scene {
     }
 
     /// Makes at once what else comes over some pictures.
-    pub fn settle(&mut self, size: [u32; 2]) {
-        let view = self.view(size);
+    pub fn settle(&mut self) {
+        let view = self.view();
         loop {
             self.renderer.approach(&view, &self.draw);
             if self.renderer.settled() { break; }
@@ -135,13 +157,6 @@ impl Scene {
 
     pub fn fixed_bytes(&self) -> u64 {
         self.target.as_ref().map_or(0, |t| self.renderer.fixed_bytes(t))
-    }
-
-    /// Where a point of the picture lies on the ground, from -1 to 1 right
-    /// and up.
-    pub fn hit(&self, size: [u32; 2], at: [f64; 2]) -> Option<(f64, f64, f64)> {
-        let ray = self.camera.ray(&self.view(size), at);
-        self.ground.hit(self.camera.eye(), ray, 30_000.)
     }
 
     /// Everything the camera's own ground needs has come.

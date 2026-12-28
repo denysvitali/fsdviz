@@ -15,6 +15,7 @@ import {
   type City,
   type Position,
 } from "./catalog";
+import { coverage, covers, explorerLink } from "../../explore/coverage";
 import { dragView, panorama } from "./controls";
 import { district, prepare } from "./district";
 import { minimap } from "./minimap";
@@ -53,6 +54,7 @@ root.innerHTML = `
   <div class="actions glass">
     <button id="turn" title="Reverse direction" aria-label="Reverse direction">↻ 180°</button>
     <button id="reset" title="Face the road">Ahead</button>
+    <a id="explorer" title="The same place on the new map, up to a bird's eye view" hidden>New map</a>
   </div>
   <a id="compare" class="glass" target="_blank" rel="noopener noreferrer">Google Street View ↗</a>
   <aside id="radar" class="glass">
@@ -148,6 +150,9 @@ const compare = el<HTMLAnchorElement>("compare"),
 const play = el("play"),
   panel = el("destinations"),
   choices = el("choices");
+const explorer = el<HTMLAnchorElement>("explorer");
+let published = new Set<string>();
+void coverage().then((units) => ((published = units), redraw()));
 const search = el<HTMLInputElement>("find");
 const tour = el("tour");
 let guide: Ride | undefined;
@@ -453,6 +458,8 @@ function draw(time: number) {
   const bearing = heading * degrees;
   compare.href = panorama(here, camera);
   overview.href = `?map#17/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/${bearing.toFixed(1)}/55`;
+  explorer.hidden = !covers(published, here.lat, here.lon);
+  explorer.href = explorerLink({ ...here, heading: bearing });
   el<HTMLAnchorElement>("pick-map").href = `?map&pick#14/${here.lat.toFixed(6)}/${here.lon.toFixed(6)}/0/0`;
   if (!guide && ((!cruise && !moving) || time - savedAt > 800)) {
     const target = point(here, bearing, p.bearing);

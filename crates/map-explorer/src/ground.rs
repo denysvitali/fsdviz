@@ -121,6 +121,11 @@ impl Ground {
         self.below(lat, lon, f64::INFINITY)
     }
 
+    /// Whether something else lies well below the highest surface there.
+    pub fn storeys(&self, lat: f64, lon: f64) -> bool {
+        self.top(lat, lon).is_some_and(|top| self.below(lat, lon, top - f64::from(STOREY)).is_some_and(|low| top - low > f64::from(STOREY)))
+    }
+
     /// Where a ray from `eye` first meets the ground, as latitude, longitude
     /// and height. Directions are Earth-centred.
     pub fn hit(&self, eye: glam::DVec3, ray: glam::DVec3, reach: f64) -> Option<(f64, f64, f64)> {

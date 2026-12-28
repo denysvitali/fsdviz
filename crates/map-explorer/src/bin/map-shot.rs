@@ -24,6 +24,8 @@ mod native {
 map-shot --maps DIR --at LAT,LON,HEIGHT[,HEADING,PITCH] [--at ...] --out PICTURE.png
   --above-ground   HEIGHT is above the ground, not above sea level
   --size WxH       default 960x540
+  --zoom M[,M...]  from the first --at to these heights above the ground, as
+                   a pinch goes there. With --bench up to the first and back
   --low            without shadows, and coarser models
   --night          under a moon, with lamps lit
   --bench [N]      fly N frames (900) ahead from the first --at, 60 a second
@@ -44,10 +46,11 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         low: bool,
         night: bool,
         bench: Option<usize>,
+        zoom: Vec<f64>,
     }
 
     fn options() -> Result<Options> {
-        let mut o = Options { maps: PathBuf::new(), at: vec![], above: false, size: [960, 540], out: None, low: false, night: false, bench: None };
+        let mut o = Options { maps: PathBuf::new(), at: vec![], above: false, size: [960, 540], out: None, low: false, night: false, bench: None, zoom: vec![] };
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -62,6 +65,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
                     if o.size.iter().any(|s| !(1..=8192).contains(s)) { return Err("--size from 1x1 to 8192x8192".into()); }
                 }
                 "--out" => o.out = Some(value()?.into()),
+                "--zoom" => o.zoom = value()?.split(',').map(str::parse).collect::<std::result::Result<_, _>>()?,
                 "--low" => o.low = true,
                 "--night" => o.night = true,
                 "--bench" => o.bench = Some(args.next_if(|a| !a.starts_with('-')).map_or(Ok(900), |n| n.parse())?),
@@ -156,7 +160,7 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
         let camera = |p: &Place| {
             let mut c = Camera::new(p, false);
-            c.settle(100.);
+            c.size = o.size;
             c
         };
         let budget = Budget { cpu: 256 << 20, ..Default::default() };
@@ -176,16 +180,28 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
         if let Some(frames) = o.bench {
             // Where the ground is only the loaded map knows.
             load(&mut scene, start, o.above.then_some(o.at[0].height))?;
-            return bench(&mut new_scene(scene.camera), &canvas, o.size, frames.max(20), start);
+            return bench(&mut new_scene(scene.camera), &canvas, frames.max(20), o.zoom.first().copied(), start);
         }
-        for (i, place) in o.at.iter().enumerate() {
+        for i in 0..o.at.len().max(o.zoom.len()) {
             let begun = Instant::now();
-            scene.camera = camera(place);
-            load(&mut scene, start, o.above.then_some(place.height))?;
-            scene.settle(o.size);
+            if i == 0 || o.zoom.is_empty() {
+                scene.camera = camera(&o.at[i]);
+                load(&mut scene, start, o.above.then_some(o.at[i].height))?;
+            }
+            if let Some(&height) = o.zoom.get(i) {
+                scene.act(|c, world| c.reach(height, world));
+                while scene.camera.moving() {
+                    if begun.elapsed() > PATIENCE { return Err("the camera doesn't arrive".into()); }
+                    scene.update(start.elapsed().as_secs_f64() * 1e3, 1. / 60., &Input::default());
+                    scene.upload();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                load(&mut scene, start, None)?;
+            }
+            scene.settle();
             let loaded = ms(begun);
             let begun = Instant::now();
-            scene.draw(&canvas, o.size);
+            scene.draw(&canvas);
             let cpu = ms(begun);
             gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
             let drawn = ms(begun);
@@ -197,26 +213,31 @@ Several --at write PICTURE-0.png and so on. Prints JSON.";
             );
             if let Some(out) = &o.out {
                 let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-                let path = if o.at.len() > 1 { out.with_file_name(format!("{stem}-{i}.png")) } else { out.clone() };
+                let path = if o.at.len().max(o.zoom.len()) > 1 { out.with_file_name(format!("{stem}-{i}.png")) } else { out.clone() };
                 save(&gpu, &texture, &path)?;
             }
         }
         Ok(())
     }
 
-    /// Flies ahead through the finest level, as fast as with Shift held.
-    fn bench(scene: &mut Scene, canvas: &wgpu::TextureView, size: [u32; 2], frames: usize, start: Instant) -> Result {
-        let input = Input { ahead: 1., fast: true, ..Default::default() };
+    /// Flies ahead through the finest level, as fast as with Shift held, or
+    /// zooms up to a height and back down.
+    fn bench(scene: &mut Scene, canvas: &wgpu::TextureView, frames: usize, zoom: Option<f64>, start: Instant) -> Result {
+        let input = if zoom.is_some() { Input::default() } else { Input { ahead: 1., fast: true, ..Default::default() } };
         let from = scene.camera.eye();
         let mut steps: [Vec<f64>; 4] = Default::default();
         let (mut draws, mut triangles, mut gpu) = (vec![], vec![], vec![]);
-        for _ in 0..frames {
+        for i in 0..frames {
             let frame = Instant::now();
+            if let Some(height) = zoom {
+                if i == 0 { scene.act(|c, world| c.reach(height, world)); }
+                if i == frames / 2 { scene.act(|c, world| c.reach(map_explorer::camera::EYE, world)); }
+            }
             scene.update(start.elapsed().as_secs_f64() * 1e3, 1. / 60., &input);
             let updated = frame.elapsed();
             scene.upload();
             let uploaded = frame.elapsed();
-            scene.draw(canvas, size);
+            scene.draw(canvas);
             let done = frame.elapsed();
             for (step, time) in steps.iter_mut().zip([updated, uploaded - updated, done - uploaded, done]) { step.push(time.as_secs_f64() * 1e3); }
             let s = scene.renderer.stats();

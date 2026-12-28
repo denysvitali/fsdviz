@@ -1,6 +1,6 @@
 import {listRides} from "./street/ride";
 import { streetPicker } from "./street/pick";
-import { catalog as districts, destinations, link, region, type City } from "./street/catalog";
+import { catalog as districts, destinations, link, region, starts, type City } from "./street/catalog";
 import { architecture } from "./buildings";
 import { aerial } from "./imagery";
 import { trees } from "./trees";
@@ -10,6 +10,7 @@ import "maplibre-gl/dist/maplibre-gl.css";
 import { coordinates, flight, places, viewpoint } from "./camera";
 import { buildings, labels, landscape, surveyLayers } from "./style";
 import { loadCatalog, readSurface } from "./surfaces";
+import { coverage, covers, explorerLink, toEye } from "../explore/coverage";
 import "./explore.css";
 
 document.title = "Map explorer · FSD Replay";
@@ -99,16 +100,33 @@ const tilt = el("tilt");
 tilt.classList.add("maplibregl-ctrl");
 map.addControl({ onAdd: () => tilt, onRemove: () => tilt.remove() }, "bottom-right");
 map.addControl(new ScaleControl({ maxWidth: 100 }));
-let coverage: City[] = [];
+let streets: City[] = [];
+// Where the new map covers a place, it draws both the street and the flight.
+let published = new Set<string>();
+void coverage().then(units => { published = units; });
+function opened(city: City) {
+  const [lat, lon, heading] = starts[city.id] ?? [city.lat, city.lon, 0];
+  return covers(published, lat, lon) ? explorerLink({ lat, lon, heading }) : link(city.id);
+}
+/** To the new map with the view of this one, if it has the place. */
+function takeOver(street: boolean) {
+  const { lat, lng: lon } = map.getCenter().wrap();
+  if (!covers(published, lat, lon)) return false;
+  const eye = toEye({ lat, lon, zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() }, map.getContainer().clientHeight);
+  const ground = map.queryTerrainElevation([lon, lat]);
+  // The map's own terrain is as high as the ground. Without it, on the street.
+  location.assign(explorerLink(eye, ground ?? undefined, street));
+  return true;
+}
 let pick: ReturnType<typeof streetPicker> | undefined;
 const styleReady = map.once("style.load");
 void districts().then(list=>{
-  coverage=list;
+  streets=list;
   listRides(el("map-rides"),list);
   for(const place of destinations(list)){
     const button=document.createElement("button");
     button.textContent=place.name;
-    button.onclick=()=>location.assign(link(place.id));
+    button.onclick=()=>location.assign(opened(place));
     el("street-list").append(button);
     if(!places.some(([name])=>name===place.name))addPlace([place.name,place.lon,place.lat,16,0]);
   }
@@ -116,18 +134,22 @@ void districts().then(list=>{
   refresh();
   void styleReady.then(()=>{
     const button=el<HTMLButtonElement>("pick-road");
-    pick=streetPicker(map,coverage,el("picking"),button);
+    pick=streetPicker(map,streets,el("picking"),button);
     button.onclick=()=>{ closeMenus(); stop(); pick?.(true); };
     if(new URLSearchParams(location.search).has("pick")) button.click();
   });
 }).catch(()=>{el("streets-info").textContent="Street coverage could not be loaded. The waterfront survey is still available.";});
 const stop = flight(map, el("fly"));
-el("fly").addEventListener("click",()=>pick?.(false));
+el("fly").addEventListener("click", e => {
+  pick?.(false);
+  if (takeOver(false)) e.stopImmediatePropagation();
+}, { capture: true });
 const menus = ["places", "street", "layers", "help"].map(id => {
   const button = el(id);
   const panel = el(button.getAttribute("aria-controls")!);
   button.onclick = () => {
     pick?.(false);
+    if (id === "street" && takeOver(true)) return;
     const open = panel.hidden;
     closeMenus();
     if (open) {
@@ -181,13 +203,13 @@ function refresh() {
   const center = map.getCenter().wrap();
   const local = places.find(place => center.distanceTo(new LngLat(place[1], place[2])) < 3400);
   const position={lat:center.lat,lon:center.lng};
-  const here=region(coverage,position);
+  const here=region(streets,position);
   const name=here?.name ?? local?.[0] ?? "Explore";
   const enter=el("center-road");
   enter.hidden=!here;
   if(here){
     enter.textContent="Enter "+here.name+" at map centre";
-    enter.onclick=()=>location.assign(link(here.id,position,map.getBearing()));
+    enter.onclick=()=>takeOver(true)||location.assign(link(here.id,position,map.getBearing()));
   }
   if (el("here").textContent !== name) el("here").textContent = name;
   const mode = map.getPitch() < 10 ? "3D" : "2D";

@@ -1,6 +1,7 @@
 // The page around the map explorer (crates/map-explorer, docs/maps.md).
 // `?explore` is for everyone, `?inspect` the same with the map's innards.
 import type { Explorer } from "../../crates/map-explorer/pkg/map_explorer";
+import { flatLink, toFlat } from "./coverage";
 import { storeUrl } from "./store";
 import leaves from "../../assets/landscape/leaves.webp?url";
 import bark from "../../assets/landscape/bark.webp?url";
@@ -26,12 +27,11 @@ document.documentElement.classList.add("explorer");
 root.innerHTML = `
   <div id="stage"></div>
   <div id="labels" aria-hidden="true"></div>
-  <header class="bar"><h1></h1><a href="./">Replay</a></header>
+  <header class="bar"><h1></h1><a id="map" href="./?map">Map</a><a href="./">Replay</a></header>
   <nav class="bar modes" aria-label="View">
-    <button data-mode="1" title="Drive along the roads (1)">Drive</button>
-    <button data-mode="2" title="Walk (2)">Street</button>
-    <button data-mode="3" title="Fly (3)">Fly</button>
-    <button data-mode="4" title="From above (4)">Aerial</button>
+    <button id="ride" title="Ride along the street, from any height (1 or Space)">Ride</button>
+    <button id="street" title="Down to the street (2)">Street</button>
+    <button id="bird" title="The city from above (4)">Bird's eye</button>
   </nav>
   <form class="bar go">
     <select aria-label="Region" hidden></select>
@@ -48,11 +48,12 @@ root.innerHTML = `
   </section>
   <button id="forward" class="bar" aria-label="Move forward">▲</button>
   <details id="help" class="bar"><summary aria-label="Controls">?</summary>
-    <dl class="touch"><dt>One finger</dt><dd>look around</dd><dt>Two fingers</dt><dd>move, pinch to come closer</dd>
-    <dt>▲</dt><dd>go ahead</dd><dt>Double-tap</dt><dd>go there</dd></dl>
-    <dl class="keys"><dt>Drag</dt><dd>look around</dd><dt>W A S D</dt><dd>move</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
-    <dt>Wheel</dt><dd>speed, or zoom from above</dd><dt>Double-click</dt><dd>go there</dd><dt>Space</dt><dd>stay at eye height, on or off</dd>
-    <dt>R</dt><dd>level the view</dd><dt>1–4</dt><dd>drive, street, fly, aerial</dd></dl></details>
+    <dl class="touch"><dt>Pinch</dt><dd>from the street up to a bird's eye view, and down to the street you point at</dd>
+    <dt>One finger</dt><dd>look around</dd><dt>Two fingers</dt><dd>above the roofs: move and turn the map</dd>
+    <dt>▲</dt><dd>go ahead</dd><dt>Double-tap</dt><dd>a step closer</dd></dl>
+    <dl class="keys"><dt>Wheel, pinch</dt><dd>from the street up to a bird's eye view, and down to the street you point at</dd><dt>Drag</dt><dd>look around</dd>
+    <dt>Right-drag</dt><dd>move the map, above the roofs</dd><dt>W A S D</dt><dd>move, or pick the turn on a ride</dd><dt>Q E</dt><dd>down, up</dd><dt>Shift</dt><dd>faster</dd>
+    <dt>Double-click</dt><dd>a step closer</dd><dt>Space</dt><dd>ride, stop</dd><dt>R</dt><dd>usual view</dd><dt>1–4</dt><dd>ride, street, roofs, bird's eye</dd></dl></details>
   <footer id="credits"></footer>`;
 const find = <E extends HTMLElement>(selector: string) => root.querySelector<E>(selector)!;
 find("h1").textContent = TITLE;
@@ -98,14 +99,27 @@ function steer() {
   );
   wake();
 }
+/** The same camera goes there, it only moves by itself. */
+const shortcuts = [
+  () => {
+    stopped = true;
+    if (explorer && !explorer.ride(!riding())) say(explorer.status().loading ? "The streets are still loading" : "No street nearby");
+  },
+  () => ((stopped = true), explorer?.street()),
+  () => explorer?.rise(60),
+  () => explorer?.rise(0),
+];
+const riding = () => !!explorer?.status().riding;
 const typing = (e: Event) => e.target instanceof HTMLElement && !!e.target.closest("input,select,textarea");
 addEventListener("keydown", (e) => {
   if (!explorer || typing(e) || e.ctrlKey || e.metaKey || e.altKey) return;
   const digit = /^Digit([1-4])$/.exec(e.code);
-  if (digit) explorer.setMode(Number(digit[1]));
+  // Going back ends a ride.
+  if (/^(KeyS|ArrowDown)$/.test(e.code)) stopped = true;
+  if (digit) shortcuts[Number(digit[1]) - 1]();
   else if (e.code === "Space") {
     if (e.target instanceof HTMLElement && e.target.closest("button,summary,a")) return;
-    if (!e.repeat) explorer.follow();
+    if (!e.repeat) shortcuts[0]();
   } else if (e.code === "KeyR") explorer.level();
   else if (/^(Key[WASDQE]|Arrow\w+|Shift\w+)$/.test(e.code)) held.add(e.code);
   else return;
@@ -123,39 +137,64 @@ const point = (e: { clientX: number; clientY: number }) => {
   return [((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2] as const;
 };
 
-const fingers = new Map<number, { x: number; y: number }>();
+type Point = { x: number; y: number };
+const fingers = new Map<number, Point>();
 let pressed = { x: 0, y: 0, at: 0 };
 let tapped = { x: 0, y: 0, at: 0 };
+/** After a pinch the finger that stays doesn't turn the view. */
+let pinched = false;
+/** Radians the fingers must turn before the map does. */
+const TWIST = 0.14;
+let twisted = 0;
+
+stage.addEventListener("contextmenu", (e) => e.preventDefault());
 stage.addEventListener("pointerdown", (e) => {
-  if (e.button) return;
+  if (e.button && e.button !== 2) return;
   (document.activeElement as HTMLElement | null)?.blur();
   stage.setPointerCapture(e.pointerId);
   fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   pressed = fingers.size === 1 ? { x: e.clientX, y: e.clientY, at: e.timeStamp } : { ...pressed, at: 0 };
+  pinched = fingers.size > 1 || e.button === 2;
+  twisted = 0;
+  explorer?.grab();
+  wake();
 });
+/** What two points of the page do to the map: middle, spread and angle. */
+function pair([a, b]: Point[]) {
+  const [x, y] = point({ clientX: (a.x + b.x) / 2, clientY: (a.y + b.y) / 2 });
+  return { x, y, spread: Math.max(24, Math.hypot(a.x - b.x, a.y - b.y)), angle: Math.atan2(a.y - b.y, a.x - b.x) };
+}
 stage.addEventListener("pointermove", (e) => {
   const from = fingers.get(e.pointerId);
   if (!from || !explorer) return;
-  const [dx, dy] = [e.clientX - from.x, e.clientY - from.y];
-  const other = [...fingers].find(([id]) => id !== e.pointerId)?.[1];
-  if (other) {
-    // Two fingers move the map and pinch. Each brings half.
-    const spread = (p: { x: number; y: number }) => Math.max(20, Math.hypot(p.x - other.x, p.y - other.y));
-    explorer.drag(-dx / 2 / stage.clientHeight, dy / 2 / stage.clientHeight);
-    // Only the aerial view zooms. Elsewhere spreading them goes ahead.
-    const closer = spread(from) / spread({ x: e.clientX, y: e.clientY });
-    if (explorer.status().mode === 4) explorer.zoom(closer);
-    else explorer.drag(0, -Math.log(closer));
-  } else {
+  const to = { x: e.clientX, y: e.clientY };
+  if (fingers.size > 1) {
+    const before = pair([...fingers.values()]);
+    fingers.set(e.pointerId, to);
+    if (![...fingers.keys()].slice(0, 2).includes(e.pointerId)) return;
+    const after = pair([...fingers.values()]);
+    const turn = Math.atan2(Math.sin(after.angle - before.angle), Math.cos(after.angle - before.angle));
+    // Fingers never pinch quite straight.
+    const free = Math.abs(twisted) > TWIST;
+    if (!free) twisted += turn;
+    explorer.pinch(before.x, before.y, after.x, after.y, after.spread / before.spread, free ? turn : 0);
+  } else if (e.buttons & 2) {
+    const [a, b] = [point({ clientX: from.x, clientY: from.y }), point(e)];
+    explorer.pinch(...a, ...b, 1, 0);
+  } else if (!pinched) {
     // The world follows the finger: a drag over the height turns by the view.
     const turn = 1.05 / stage.clientHeight;
-    explorer.look(-dx * turn, dy * turn);
+    explorer.look(-(to.x - from.x) * turn, (to.y - from.y) * turn);
   }
-  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  fingers.set(e.pointerId, to);
   wake();
 });
 const lift = (e: PointerEvent) => {
-  if (!fingers.delete(e.pointerId) || e.type !== "pointerup") return;
+  if (!fingers.delete(e.pointerId)) return;
+  // The second last ends a pinch.
+  if (fingers.size === (pinched && e.pointerType === "touch" ? 1 : 0)) explorer?.release();
+  wake();
+  if (e.type !== "pointerup" || e.button) return;
   const still = (p: typeof pressed, ms: number) => e.timeStamp - p.at < ms && Math.hypot(e.clientX - p.x, e.clientY - p.y) < 12;
   if (!still(pressed, 350)) return;
   if (still(tapped, 420)) {
@@ -165,12 +204,14 @@ const lift = (e: PointerEvent) => {
     tapped = { x: e.clientX, y: e.clientY, at: e.timeStamp };
     inspector?.pick(...point(e));
   }
-  wake();
 };
 for (const type of ["pointerup", "pointercancel"] as const) stage.addEventListener(type, lift);
 stage.addEventListener("wheel", (e) => {
   e.preventDefault();
-  explorer?.zoom(Math.exp(Math.max(-120, Math.min(120, e.deltaY * (e.deltaMode ? 30 : 1))) * 0.0016));
+  if (fingers.size) return;
+  // A trackpad's pinch comes as a wheel with Ctrl, in small steps.
+  const turn = Math.max(-120, Math.min(120, e.deltaY * (e.deltaMode ? 30 : 1)));
+  explorer?.wheel(...point(e), turn * (e.ctrlKey ? 0.01 : 0.0022));
   wake();
 }, { passive: false });
 const forward = find("#forward");
@@ -183,8 +224,10 @@ for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) forward
 
 // --------------------------------------------------------------- controls
 
-for (const button of root.querySelectorAll<HTMLElement>("[data-mode]"))
-  button.onclick = () => (explorer?.setMode(Number(button.dataset.mode)), button.blur(), wake());
+for (const [id, i] of [["#ride", 0], ["#street", 1], ["#bird", 3]] as const) {
+  const button = find(id);
+  button.onclick = () => (shortcuts[i](), button.blur(), describe(performance.now(), true), wake());
+}
 function go(link: string) {
   if (!explorer?.go(link)) return say("Enter latitude and longitude, like 46.0008, 8.9525");
   coordinates.blur();
@@ -207,11 +250,12 @@ addEventListener("hashchange", () => (explorer?.go(location.hash), wake()));
 let linked = 0;
 let shownAt = 0;
 let informed = false;
+let [rode, stopped] = [false, false];
 
 /** Fills in what the snapshot says, once it is there. */
 function introduce() {
   if (!explorer || informed) return;
-  const [places, sources] = [explorer.regions(), explorer.credits()] as [{ name: string; link: string; heading: number }[], { text: string; url: string }[]];
+  const [places, sources] = [explorer.regions(), explorer.credits()] as [{ name: string; link: string }[], { text: string; url: string }[]];
   if (!places.length && !sources.length) return;
   informed = true;
   regions.replaceChildren(new Option("Places", "", true, true), ...places.map((p) => new Option(p.name, p.link)));
@@ -224,22 +268,32 @@ function introduce() {
     return i ? [" · ", link] : [link];
   }), ". Reconstructed from open data, partly guessed. Not for navigation.");
   if (!location.hash && places.length) {
-    // The third number is a height, which only the ground knows.
     explorer.go(places[0].link);
-    explorer.look((places[0].heading * Math.PI) / 180, 0);
+    wake();
+  } else if (params.has("street")) {
+    // From the flat map: down from the same view.
+    params.delete("street");
+    history.replaceState(null, "", `?${params}${location.hash}`.replace("explore=", "explore"));
+    explorer.street();
     wake();
   }
 }
 
-function describe(now: number) {
-  if (!explorer || now - shownAt < 150) return;
+function describe(now: number, always = false) {
+  if (!explorer || (!always && now - shownAt < 150)) return;
   shownAt = now;
   introduce();
   const s = explorer.status();
   const [lat, lon, above, heading, speed] = explorer.whereabouts();
   const metres = (v: number) => (v < 1000 ? `${v.toFixed(v < 10 ? 1 : 0)} m` : `${(v / 1000).toFixed(1)} km`);
-  where.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)} · ${metres(above)} up · ${Math.round(heading) % 360}° · ${speed < 30 ? `${speed.toFixed(1)} m/s` : `${metres(speed)}/s`}${s.follow ? "" : " · free height"}`;
-  for (const button of root.querySelectorAll<HTMLElement>("[data-mode]")) button.setAttribute("aria-pressed", String(Number(button.dataset.mode) === s.mode));
+  where.textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)} · ${metres(above)} up · ${Math.round(heading) % 360}°${s.riding ? ` · ${Math.round(speed * 3.6)} km/h` : ""}`;
+  if (rode && !s.riding && !stopped) say("The street ends here");
+  [rode, stopped] = [s.riding, false];
+  find("#ride").textContent = s.riding ? "Stop" : "Ride";
+  find("#ride").setAttribute("aria-pressed", String(s.riding));
+  find("#street").setAttribute("aria-pressed", String(!s.riding && above < 5));
+  find("#bird").setAttribute("aria-pressed", String(above > 300));
+  find<HTMLAnchorElement>("#map").href = flatLink(toFlat({ lat, lon, above, heading, pitch: Number(explorer.link().split(",")[4]) }, stage.clientHeight));
   absent.hidden = s.state !== "absent";
   root.classList.toggle("empty", !absent.hidden);
   if (!absent.hidden) say("");

@@ -1,5 +1,6 @@
 import * as T from "three";
 import { link } from "./catalog";
+import { coverage, covers, explorerLink } from "../../explore/coverage";
 import { panorama, dragView } from "./controls";
 import { loadScene } from "./scene";
 import { toTile } from "../riva";
@@ -13,7 +14,7 @@ root.innerHTML = `
   <div id="status" class="glass" role="status">Loading Riva Vincenzo Vela…</div>
   <nav class="places glass"><a href="?map" title="Back to map">← Map</a><strong>Riva Vincenzo Vela</strong></nav>
   <a class="glass" id="more-roads">Explore roads →</a>
-  <div class="glass actions"><button id="turn" title="Look the other way">↻ 180°</button></div>
+  <div class="glass actions"><button id="turn" title="Look the other way">↻ 180°</button><a id="explorer" title="The same place on the new map, up to a bird's eye view" hidden>New map</a></div>
   <div class="glass ride">
     <button id="play">Ride</button>
     <input type="range" step="0.1" aria-label="Position on the waterfront">
@@ -40,6 +41,9 @@ let yaw = 0,
   last = 0,
   moved = 0,
   frame = 0;
+const explorer = document.getElementById("explorer") as HTMLAnchorElement;
+let published = new Set<string>();
+void coverage().then((units) => ((published = units), request()));
 const more = document.getElementById("more-roads") as HTMLAnchorElement;
 function continueOnRoads() {
   // Continue along the nearest published road when the survey runs out.
@@ -72,6 +76,8 @@ function draw(time: number) {
   const lat = (Math.atan(Math.sinh(Math.PI * (1 - (2 * v) / 65536))) * 180) / Math.PI;
   const bearing = Math.round((-camera.rotation.y * 180) / Math.PI + 360) % 360;
   more.href = link("lugano", { lat, lon: lng }, bearing);
+  explorer.hidden = !covers(published, lat, lng);
+  explorer.href = explorerLink({ lat, lon: lng, heading: bearing });
   compare.href = panorama({ lat, lon: lng }, camera);
   if (movement > Number(slider.max) || movement < Number(slider.min)) return continueOnRoads();
   // Traffic and waves stand still while the view does, like in a photo.

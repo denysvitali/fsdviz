@@ -58,7 +58,7 @@ To add a region write its TOML file and check each provider's coverage and licen
 
 - **Explore Map**: `?explore` on the site, `pnpm run dev` locally with the store linked or served at `?maps=URL`.
 - **Map Inspector**: `?inspect`, a developer tool with tile borders, provenance and notes. No car build contains it.
-- **Without a window**: `cargo run --release -p map-explorer --bin map-shot`.
+- **Without a window**: `cargo run --release -p map-explorer --bin map-shot`. `--zoom 5,20,60,400,3000` takes a picture at each height of one zoom.
 - **As CI does**: `node scripts/check-explore.mjs STORE` opens the built site with the store of `map fixture`, and without any.
 - **In the car's view**: `pnpm run capture FILE --offline --maps DIR`, or `FSDVIZ_MAPS=DIR` for the native pane ([car.md](car.md)).
 
@@ -68,21 +68,33 @@ Before publishing a new region compare it with Street View from both approaches 
 
 | | Keys and mouse | Touch |
 | --- | --- | --- |
-| Look around, orbit in Aerial | drag | one finger |
-| Move | W A S D or arrows, Q E for down and up, Shift for faster | two fingers, or hold ▲ to go ahead |
-| Speed. In Aerial the distance | wheel | pinch: the distance, elsewhere goes ahead |
-| Go to a point | double-click | double-tap |
-| Drive, Street, Fly, Aerial | 1 2 3 4 | the buttons |
-| Stay at eye height, on or off | Space | |
-| Level the view, usual speed | R | |
+| Zoom between the street and a bird's eye view | wheel, trackpad pinch, Q E | pinch |
+| Look around, from above around the middle | drag | one finger |
+| Move and turn the map, above the roofs | right-drag moves it | two fingers |
+| Move | W A S D or arrows, Shift for faster | hold ▲ to go ahead |
+| A step closer. On the street, go there | double-click | double-tap |
+| Ride along the street, stop | 1 or Space, A D choose the turn | Ride |
+| Down to the street, roofs, bird's eye | 2 3 4 | Street, Bird's eye |
+| Usual view | R | |
 
-In Drive the car follows the road, and A and D choose the turn. The address keeps the place.
+There are no modes. [camera.rs](../crates/map-explorer/src/camera.rs) is one camera, and buttons and keys only move it as fingers would:
+
+- **Height decides the pitch**: level on the street, steeper above. What a drag chose besides wears off while zooming.
+- **Above 90 m** the ground sticks to the fingers. **Below** it trades that for the nearest street to the point ([town.rs](../crates/map-explorer/src/town.rs)) and is above it at 22 m, clear of roofs. From there it goes straight down, turning along the street. It waits at 22 m until the streets are loaded.
+- Zooming out remembers the spot on the street. Zooming back in without moving the map returns there.
+- On a ride, the camera follows the car from any height.
+
+The address keeps the whole camera: `#latitude,longitude,height above sea level,heading,pitch`. Without a height, or with `-` for it, one stands on the ground.
+
+### Older pages
+
+Where the rolling map has streets (`Region.units` in its snapshot), `?map`'s **Street**, **Fly** and list of cities open the explorer with the same view, and the street page links to it ([coverage.ts](../src/explore/coverage.ts)). Elsewhere, and without a published map, they stay as they are. The explorer's **Map** leads back.
 
 ### Performance
 
-The browser unpacks tiles in a Web Worker ([decoder.ts](../src/explore/decoder.ts)): checking, decoding, packing for the GPU and the ground's heights. The page copies the result and uploads it in parts of 256 KB, for up to 2 and 1.5 ms per frame. If the worker breaks, the page does it all itself, slower. Building the inspector's wireframe is not split.
+The browser unpacks tiles in a Web Worker ([decoder.ts](../src/explore/decoder.ts)): checking, decoding, packing for the GPU and the ground's heights. The page copies the result and uploads it in parts of 256 KB, for up to 2 and 1.5 ms per frame, or 8 % of slow frames. If the worker breaks, the page does it all itself, slower. Building the inspector's wireframe is not split.
 
-`map-shot --bench` measures processor time only. It flies 15 s at 12 m with Shift held, at first with nothing loaded, on a stand-in for the GPU that draws nothing. So these say nothing about frame rates, and a real driver's share is missing. AMD Ryzen 7 5825U limited to 4 threads, 960×540, December 2026, p50 / p95 / p99:
+`map-shot --bench` measures processor time only. With `--zoom M` it goes up to M metres and back. Otherwise it flies 15 s at 12 m with Shift held, at first with nothing loaded, on a stand-in for the GPU that draws nothing. So these say nothing about frame rates, and a real driver's share is missing. AMD Ryzen 7 5825U limited to 4 threads, 960×540, December 2026, p50 / p95 / p99:
 
 | | ch-zurich | ch-lugano |
 | --- | --- | --- |

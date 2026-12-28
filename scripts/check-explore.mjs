@@ -57,6 +57,24 @@ async function drawn(page, name) {
 
 const place = (page) => page.locator("#where").textContent();
 
+/** Metres above the ground, as shown. */
+const height = async (page) => {
+  const [, value, unit] = / · ([\d.]+) (k?m) up/.exec(await place(page));
+  return value * (unit === "km" ? 1000 : 1);
+};
+
+/** Waits until the camera rests at such a height. Software draws slowly. */
+async function rests(page, least, most) {
+  let last;
+  for (let i = 0; i < 60; i++) {
+    const [now, up] = [await place(page), await height(page)];
+    if (now === last && up >= least && up <= most && !now.includes("loading")) return;
+    last = now;
+    await page.waitForTimeout(500);
+  }
+  assert.fail(`The camera didn't come to ${least} to ${most} m: ${last}`);
+}
+
 try {
   // As on a site whose map isn't published. It appears without a reload.
   const page = await open("?explore", { viewport: { width: 640, height: 400 } });
@@ -72,12 +90,21 @@ try {
   await page.keyboard.down("w");
   await page.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, before.split(" · ")[0]);
   await page.keyboard.up("w");
-  await page.keyboard.press("Space");
-  await page.getByText("free height").waitFor();
   await page.keyboard.press("4");
-  await page.locator("[data-mode='4'][aria-pressed=true]").waitFor();
-  await page.waitForTimeout(1200);
-  await drawn(page, "aerial");
+  await rests(page, 500, 1000);
+  await drawn(page, "bird");
+  // A trackpad's pinch comes down on a street, and a ride goes on up there.
+  await page.mouse.move(320, 230);
+  await page.keyboard.down("Control");
+  for (let i = 0; i < 8; i++) await page.mouse.wheel(0, -80);
+  await page.keyboard.up("Control");
+  await rests(page, 1.4, 1.8);
+  await page.keyboard.press("Space");
+  await page.locator("#ride[aria-pressed=true]").waitFor();
+  await page.keyboard.press("3");
+  await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40);
+  await page.locator("#ride[aria-pressed=true]").waitFor();
+  await drawn(page, "ride");
   await page.close();
 
   const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
@@ -94,6 +121,32 @@ try {
   for (const x of [180, 140, 100]) await send("touchMove", { x, y: 400 });
   await send("touchEnd");
   await phone.waitForFunction((was) => Number(/(\d+)°/.exec(document.querySelector("#where").textContent)[1]) > was, Number(/(\d+)°/.exec(was)[1]));
+
+  // One zoom from the street to a bird's view and back, with two fingers.
+  const pinch = async (from, to) => {
+    const at = (d) => [{ x: 195 - d / 2, y: 330 - d / 4, id: 1 }, { x: 195 + d / 2, y: 330 + d / 4, id: 2 }];
+    await send("touchStart", ...at(from));
+    for (let i = 1; i <= 8; i++) await send("touchMove", ...at(from + ((to - from) * i) / 8));
+    await send("touchEnd");
+    // Until it no longer glides.
+    for (let last; last !== (last = await place(phone)); ) await phone.waitForTimeout(700);
+  };
+  await rests(phone, 1.4, 1.8);
+  let up = 1.6;
+  for (let i = 0; i < 12 && up < 500; i++) {
+    await pinch(300, 100);
+    const now = await height(phone);
+    assert(now > up, `A pinch went from ${up} to ${now} m`);
+    up = now;
+  }
+  assert(up >= 500, `Only ${up} m up`);
+  await drawn(phone, "bird-touch");
+  for (let i = 0; i < 16 && up > 2; i++) {
+    await pinch(100, 300);
+    up = await height(phone);
+  }
+  await rests(phone, 1.4, 1.8);
+  await drawn(phone, "landed");
   await phone.locator("#help summary").tap();
   await phone.getByText("Double-tap").waitFor();
   await shoot(phone, "touch");
