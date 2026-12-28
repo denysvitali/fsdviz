@@ -309,6 +309,16 @@ impl<T: Build> Map<T> {
             || self.nodes.get(&id).is_some_and(|n| !n.dead() && !n.uploaded())
     }
 
+    /// Whether a unit has tiles of the finest level, or only land. None until
+    /// that is known.
+    pub fn detailed(&self, unit: TileId) -> Option<bool> {
+        self.snapshot.as_ref()?;
+        match self.shards.get(&unit.ancestor(SHARD)) {
+            Some(s) if !s.indexed && !s.load.dead => None,
+            _ => Some(unit.descendants(LEVELS[LEVELS.len() - 1]).any(|id| self.nodes.contains_key(&id))),
+        }
+    }
+
     /// Whether a semantic tile may still come.
     pub fn expects(&self, unit: TileId) -> bool {
         let shard = self.shards.get(&unit.ancestor(SHARD));
