@@ -373,16 +373,18 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     let step = (high[0] + high[1] - floor[0] - floor[1]) / 2.;
                     if step.abs() + mine + theirs < 0.02 || low[0].is_infinite() { continue; }
                     // Whoever walks or drives above a wall is kept from falling.
-                    let lip = if step.abs() > DROP { PARAPET } else { 0. };
+                    // It rises with the drop.
+                    let lip = [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET);
+                    let some = lip[0] + lip[1] > 0.02;
                     let concrete = mesh(meshes, Material::Concrete);
                     if step > 0. {
                         let high = high.map(|h| h + theirs);
-                        wall(concrete, local, [w[1], w[0]], [low[1], low[0]], [high[1].max(low[1]) + lip, high[0].max(low[0]) + lip], 0);
-                        if lip > 0. { coping(concrete, local, [w[1], w[0]], out * THICK, [high[1].max(low[1]), high[0].max(low[0])]); }
+                        wall(concrete, local, [w[1], w[0]], [low[1], low[0]], [high[1].max(low[1]) + lip[1], high[0].max(low[0]) + lip[0]], 0);
+                        if some { coping(concrete, local, [w[1], w[0]], out * THICK, [high[1].max(low[1]), high[0].max(low[0])], [lip[1], lip[0]]); }
                     } else {
                         let floor = [floor[0] + mine, floor[1] + mine];
-                        wall(concrete, local, [w[0], w[1]], [high[0] - 0.1, high[1] - 0.1], [floor[0] + lip, floor[1] + lip], 0);
-                        if lip > 0. { coping(concrete, local, [w[0], w[1]], -out * THICK, [floor[0], floor[1]]); }
+                        wall(concrete, local, [w[0], w[1]], [high[0] - 0.1, high[1] - 0.1], [floor[0] + lip[0], floor[1] + lip[1]], 0);
+                        if some { coping(concrete, local, [w[0], w[1]], -out * THICK, floor, lip); }
                     }
                 }
             }
@@ -390,14 +392,15 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     }
 }
 
+/// Has a full parapet.
 const DROP: f64 = 0.9;
 const PARAPET: f64 = 0.85;
 const THICK: f64 = 0.22;
 
 /// The top and the far side of a parapet whose near side is a wall seen from
 /// the right of a → b.
-fn coping(out: &mut Builder, local: &Local, [a, b]: [P; 2], away: P, foot: [f64; 2]) {
-    let top = foot.map(|h| h + PARAPET);
+fn coping(out: &mut Builder, local: &Local, [a, b]: [P; 2], away: P, foot: [f64; 2], lip: [f64; 2]) {
+    let top = [foot[0] + lip[0], foot[1] + lip[1]];
     out.edge();
     let [p, q, r, s] = [local.at(a, top[0]), local.at(b, top[1]), local.at(b + away, top[1]), local.at(a + away, top[0])];
     out.face([p, q, r], 0);

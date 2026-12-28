@@ -544,3 +544,18 @@ fn a_cut_takes_in_all_of_its_asphalt() {
         assert!(!ground.cuts.iter().any(|c| c.contains(P::new(x, 5.))));
     }
 }
+
+#[test]
+fn a_ramp_and_the_quay_it_leaves_have_surfaces_of_their_own() {
+    // As `trench`, and past the road beside it the ground drops to a river.
+    fn quay(p: P) -> f64 { if p.y > 11. { 396. } else { trench(p) } }
+    let mut place = Place::new(quay);
+    place.way("highway=tertiary oneway=yes width=4 sidewalk=no name=Quay", &[[-200., 6.5], [-110., 6.5], [60., 6.5]])
+        .way("highway=tertiary oneway=yes width=4 sidewalk=no name=Down", &[[-110., 6.5], [-75., 0.], [0., 0.]])
+        .way("highway=tertiary oneway=yes width=4 sidewalk=no name=Down tunnel=yes layer=-1", &[[0., 0.], [60., 0.]]);
+    let (_, ground) = place.build();
+    for x in (-100..40).step_by(4).map(f64::from) {
+        for y in [5., 6.5, 8.] { assert!((ground.floor(P::new(x, y)) - 400.).abs() < 0.2, "{x} {y}: {}", ground.floor(P::new(x, y))); }
+        if (-40. ..-4.).contains(&x) { for y in [-1.5, 1.5] { assert!(ground.floor(P::new(x, y)) < trench(P::new(x, 0.)) + 0.9, "{x} {y}: {}", ground.floor(P::new(x, y))); } }
+    }
+}

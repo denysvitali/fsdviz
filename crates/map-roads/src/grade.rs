@@ -249,22 +249,27 @@ impl Profile {
         };
         let above: Vec<bool> = (0..n).map(|i| step(i, 1.).max(step(i, -1.)) > DROP).collect();
         let index = Nearby::new(self.samples.iter().map(|s| s.at));
-        let lower = |i: usize, p: P| index.within(p, 16.).any(|j| above[j] && j != i && levels[j] < levels[i] - DROP / 2. && self.samples[j].at.distance(p) < self.samples[j].reach + BESIDE + 1.5);
-        let below = |i: usize| [1., -1.].into_iter().any(|side| {
-            let s = &self.samples[i];
-            let p = s.at + s.along.perp() * side * (s.reach + BESIDE);
-            step(i, side) < -DROP && !lower(i, p)
-        });
-        let steep: Vec<bool> = (0..n).map(|i| above[i] || below(i)).collect();
-        // A lone one is noise.
-        let firm: Vec<(usize, f64)> = (0..n).filter(|&i| steep[i] && self.spread(&[(i, 0.)], 10.).keys().filter(|&&j| steep[j]).count() > 2).map(|i| (i, 0.)).collect();
-        // From there on to where the road is as high as its banks, or the shallow
-        // start of a ramp would still pull at the ground.
+        // A lone step is noise. From the others on to where the road is as high
+        // as its banks, or the shallow start of a ramp would still pull at the
+        // ground.
         let off = |i: usize| [1., -1.].into_iter().filter_map(|side| Some((beside(i, side, BESIDE)? - levels[i]).abs())).fold(0., f64::max);
-        let start: Vec<(usize, f64)> = self.spread_while(&firm, START, |i| off(i) > LEVEL).into_keys().map(|i| (i, 0.)).collect();
-        let reach = self.spread(&start, RUNOUT);
+        let run = |steep: &[bool], pass: &dyn Fn(usize) -> bool| {
+            let firm: Vec<(usize, f64)> = (0..n).filter(|&i| steep[i] && self.spread(&[(i, 0.)], 10.).keys().filter(|&&j| steep[j]).count() > 2).map(|i| (i, 0.)).collect();
+            self.spread_while(&firm, START, |i| off(i) > LEVEL && pass(i))
+        };
+        let ramps = run(&above, &|_| true);
+        // Beside a ramp the ground has to stay with the higher road: one sheet
+        // can't hold both either, and they may meet further on.
+        let upper: Vec<bool> = (0..n).map(|i| !ramps.contains_key(&i) && {
+            let s = &self.samples[i];
+            index.within(s.at, 30.).any(|j| ramps.contains_key(&j) && levels[j] < levels[i] - LEVEL && self.samples[j].at.distance(s.at) < self.samples[j].reach + s.reach + SHOULDER)
+        }).collect();
+        let below: Vec<bool> = (0..n).map(|i| !upper[i] && step(i, 1.).min(step(i, -1.)) < -DROP).collect();
+        let start: Vec<(usize, f64)> = ramps.into_keys().chain(run(&below, &|i| !upper[i]).into_keys()).map(|i| (i, 0.)).collect();
+        let reach = self.spread_while(&start, RUNOUT, |i| !upper[i]);
+        let mut last = vec![];
         let mut sunk = Sunk { cut: vec![None; n], apart: vec![false; n], ends: vec![] };
-        for (&i, &d) in &reach { sunk.apart[i] = d < RUNOUT - SHARED; }
+        for (&i, &d) in &reach { sunk.apart[i] = d < RUNOUT - SHARED - STEP; }
         for &first in reach.keys() {
             if sunk.cut[first].is_some() { continue; }
             let id = sunk.ends.len();
@@ -273,10 +278,14 @@ impl Profile {
             while let Some(i) = queue.pop() {
                 if sunk.cut[i].replace(id).is_some() { continue; }
                 for &(j, _) in &self.links[i] {
-                    if !reach.contains_key(&j) { sunk.ends[id].push(self.samples[i].at); } else if sunk.cut[j].is_none() { queue.push(j); }
+                    if !reach.contains_key(&j) {
+                        sunk.ends[id].push(self.samples[i].at);
+                        last.push((i, 0.));
+                    } else if sunk.cut[j].is_none() { queue.push(j); }
                 }
             }
         }
+        for i in self.spread(&last, SHARED + STEP).into_keys() { sunk.apart[i] = false; }
         let mut banks = vec![];
         for i in (0..n).filter(|&i| sunk.apart[i]) {
             let s = &self.samples[i];
@@ -345,6 +354,10 @@ impl Profile {
             for side in [-0.8, 0., 0.8] { banks.push(Bank { at: end + out * 0.5 + out.perp() * side * s.reach, level: top }); }
             ground.around(end, s.reach + 10., |k, _| holes[k] |= geom::project(&[end, end + out * 8.], bare.node(k)).1 < s.reach + EDGE + 1.6);
         }
+        // What is under other roads is theirs.
+        for (i, s) in self.samples.iter().enumerate().filter(|s| !sunk.apart[s.0]) {
+            if !self.links[i].is_empty() { ground.around(s.at, s.reach + SHOULDER / 2., |k, _| holes[k] = false); }
+        }
         let mut near: HashMap<usize, [f64; 2]> = sheet.touched.iter().map(|&k| (k, [f64::INFINITY, f64::NEG_INFINITY])).collect();
         for b in &banks {
             ground.around(b.at, SHOULDER + FADE, |k, d| if holes[k] {
@@ -372,9 +385,8 @@ impl Profile {
             if shape.is_empty() { continue; }
             let heights = sheet.touched.iter().filter_map(|&k| {
                 let p = ground.node(k);
-                let d = ends.iter().map(|e| e.distance(p)).fold(f64::INFINITY, f64::min);
-                let t = ((d - SHARED) / (RUNOUT - SHARED)).clamp(0., 1.);
-                (t > 0.).then(|| (k, ground.heights[k] + (floor.heights[k] - ground.heights[k]) * t * t * (3. - 2. * t)))
+                // The same samples shape both near an end.
+                ends.iter().all(|e| e.distance(p) > SHARED).then(|| (k, floor.heights[k]))
             }).collect::<HashMap<_, _>>();
             ground.cuts.push(Cut::new(id, shape, heights));
         }
