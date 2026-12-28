@@ -1,0 +1,11 @@
+id = "it-a9-grandate"
+name = "A9 · Como Grandate"
+country = "IT"
+start = [45.77483, 9.04925, 193.0]
+bbox = [9.043, 45.768, 9.0525, 45.7815]
+photo = ["lombardy"]
+survey = []
+
+[osm]
+url = "https://download.geofabrik.de/europe/italy/nord-ovest-261226.osm.pbf"
+md5 = "35fdf8e83aa80095dc4f67c4da026759"
