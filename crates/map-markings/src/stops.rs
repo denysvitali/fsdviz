@@ -1,5 +1,5 @@
 //! Where one stops or gives way, and the arrows before it.
-use crate::photo::{stop, Patch};
+use crate::photo::{arrow, stop, Patch};
 use crate::{canvas::Canvas, canvas::Ink, rules, symbols, track::Spot, Scene};
 use map_core::{Country, Evidence, Feature, Geometry, Marking, Material, Structure};
 
@@ -46,11 +46,14 @@ pub fn seen(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, spot: Sp
     // To the kerb: cyclists stop too. The middle may be painted elsewhere
     // than expected, and this side of the place is for this direction only.
     let span = if sign > 0. { [-r.width / 2., a] } else { [b, r.width / 2.] }.map(|x| x - middle);
-    let wide = [-r.width / 2. - middle, r.width / 2. - middle];
-    let patch = Patch::of(photo, spot, [stop::ALONG, r.width / 2. + middle.abs() + 0.5]);
+    // The approach may flare into a turn lane before the tags change.
+    // Search beyond the nominal kerbs, then require support inside them.
+    let half = r.width / 2. + 1.2;
+    let wide = [-half - middle, half - middle];
+    let patch = Patch::of(photo, spot, [stop::ALONG, half + middle.abs() + 0.5]);
     if patch.known() < 0.9 { return false; }
     let mut found = stop::find(&patch, wide, before);
-    let opposite = wide[1] - wide[0] - (span[1] - span[0]);
+    let opposite = r.width - (span[1] - span[0]);
     found.retain(|s| {
         let own = s.span[1].min(span[1]) - s.span[0].max(span[0]);
         let beyond = s.span[1] - s.span[0] - own;
@@ -60,7 +63,12 @@ pub fn seen(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, spot: Sp
     for s in &found {
         let end = |left: f64, by: f64| [s.along + s.skew * left + by * s.thickness / 2., left];
         let ink = Ink { material: if s.yellow { Material::PaintYellow } else { Material::PaintWhite }, confidence: s.confidence, ..ink(scene, road, Marking::Stop, Evidence::Detected) };
-        canvas.put(ink, spot.polygon(&[end(s.span[0], -1.), end(s.span[1], -1.), end(s.span[1], 1.), end(s.span[0], 1.)]), 0.3);
+        if !canvas.put(ink, spot.polygon(&[end(s.span[0], -1.), end(s.span[1], -1.), end(s.span[1], 1.), end(s.span[0], 1.)]), 0.3) { continue; }
+        let centre = (s.span[0] + s.span[1]) / 2.;
+        let width = s.span[1] - s.span[0];
+        let bar = spot.point(s.along + s.skew * centre, centre);
+        let frame = Spot { at: bar - spot.along * sign * 8., along: spot.along * sign };
+        measured_arrows(scene, canvas, road, frame, width, s.yellow);
     }
     !found.is_empty() || stop::clear(&patch, span, before) > 0.6
 }
@@ -143,6 +151,20 @@ fn facing(scene: &Scene, f: &Feature, kind: &str, at: map_core::P) -> Vec<(usize
     }).collect()
 }
 
+fn measured_arrows(scene: &Scene, canvas: &mut Canvas, road: usize, frame: Spot, width: f64, yellow: bool) {
+    let (Some(photo), Some(track)) = (&scene.inputs.photo, &scene.tracks[road]) else { return };
+    let patch = Patch::of(photo, frame, [7., width / 2. + 2.]);
+    for a in arrow::find(&patch, width, yellow) {
+        let at = frame.point(a.along, a.left);
+        let along = (frame.along + frame.along.perp() * a.slope).normalize();
+        let material = if yellow { Material::PaintYellow } else { Material::PaintWhite };
+        let paint = Ink { material, confidence: a.confidence, ..ink(scene, road, Marking::Arrow, Evidence::Detected) };
+        let surface = crate::crossings::Surface::new(scene, road, track.locate(at).0, track.length());
+        let symbol = if scene.countries[road] == Country::CH { symbols::swiss_arrow } else { symbols::arrow };
+        for p in symbol(a.turns, Spot { at, along }) { surface.put(canvas, paint, p, 0.9); }
+    }
+}
+
 /// One row of arrows where the lanes are tagged with their turns.
 pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64, bool)]) {
     let r = &scene.roads.roads[road];
@@ -150,6 +172,21 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
     let borders = crate::lines::borders(r);
     if borders[0] - borders[1] < 2.1 { return; }
     let lanes = r.lanes as usize;
+    // Reserved lanes repeat their arrows beyond the signals. Overlap
+    // patches by a whole arrow so that even a symbol at the seam fits.
+    if scene.inputs.photo.is_some() && r.structure != Structure::Tunnel && rules::bus_ink(scene.countries[road]) == Material::PaintYellow {
+        for (bus, lane, sign) in [(r.left.bus, 0, if r.oneway { 1. } else { -1. }), (r.right.bus, lanes - 1, 1.)] {
+            if !bus { continue; }
+            let width = borders[lane] - borders[lane + 1];
+            let left = (borders[lane] + borders[lane + 1]) / 2.;
+            let steps = (track.length() / 7.).ceil() as usize;
+            for k in 0..steps {
+                let s = (k as f64 + 0.5) * track.length() / steps as f64;
+                let at = track.at(s, left);
+                if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, width, true); }
+            }
+        }
+    }
     for (sign, turns) in [(1., &r.turns), (-1., &r.turns_back)] {
         if turns.is_empty() || turns.len() > lanes { continue; }
         // Metres before the end, for this direction.
@@ -167,6 +204,10 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
             let i = if sign > 0. { lanes - turns.len() + j } else { turns.len() - 1 - j };
             if i == 0 && r.left.bus || i == lanes - 1 && r.right.bus { continue; }
             let spot = Spot { at: track.at(station, (borders[i] + borders[i + 1]) / 2.), along: track.along(station) * sign };
+            if canvas.paint.iter().any(|p| p.kind == Marking::Arrow && p.deck == scene.decks[road] && p.evidence == Evidence::Detected && {
+                let d = p.polygon.centroid() - spot.at;
+                d.dot(spot.along).abs() < 9. && d.perp_dot(spot.along).abs() < 1.6
+            }) { continue; }
             for p in symbols::arrow(text, spot) { canvas.put(ink(scene, road, Marking::Arrow, Evidence::Mapped), p, 0.8); }
         }
     }

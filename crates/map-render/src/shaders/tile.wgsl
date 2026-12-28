@@ -22,7 +22,7 @@ struct TileOut {
     @location(3) rgb: vec3f,
     // Material, and 1 for a colour of its own.
     @location(4) @interpolate(flat) kind: vec2u,
-    // The way of the street, for asphalt, paving and kerbs.
+    // The way of the street, for paving and kerbs.
     @location(5) @interpolate(flat) lane: vec2f,
     // Metres to the kerb, and for paving and kerbs those along it.
     @location(6) aside: f32,
@@ -98,8 +98,7 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     out.site = (frame.ground * vec4f(out.rel, 1.0)).xyz;
     out.normal = unpack_normal(a.z);
     out.rgb = unpack_rgb(a.w);
-    let paved = material == PAVING || material == KERB;
-    let way = select(f32(b & 0xffffu) / 65536.0, f32(a.w >> 24u) / 256.0, paved) * PI;
+    let way = f32(a.w >> 24u) / 256.0 * PI;
     out.along = f32(b & 0xffffu) * 0.02;
     out.lane = vec2f(cos(way), sin(way));
     out.aside = f32(b >> 16u) * 0.01;
@@ -160,12 +159,10 @@ fn asphalt(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
     relief = stones(p, 3.5);
     var tone = 1.0 + 0.30 * patches(p, 7.3, foot) + 0.16 * patches(p.yx, 1.9, foot) + 0.18 * patches(p, 31.0, foot) + 0.14 * patches(p, 0.45, foot);
-    let q = vec2f(dot(p, in.lane), dot(p, vec2f(-in.lane.y, in.lane.x)));
-    // Wheels polish two tracks in each lane, and oil drips between them.
-    let lane = abs(fract(in.aside / 3.3) - 0.5) * 3.3;
-    let worn = (0.4 + noise(vec2f(q.x / 23.0, q.y / 9.0), foot / 9.0)) * smoothstep(0.6, 1.2, in.aside) * (1.0 - smoothstep(8.0, 12.0, in.aside));
-    let track = worn * (1.0 - smoothstep(0.10, 0.42, abs(lane - 0.75)));
-    tone *= 1.0 - 0.06 * track - 0.05 * worn * (1.0 - smoothstep(0.05, 0.35, lane));
+    // The nearest kerb switches sides at medians and side streets. Its
+    // distance is useful in the gutter only. Keep repairs in ground space
+    // so they continue unbroken across the triangles of a junction.
+    let q = mat2x2f(0.96, 0.28, -0.28, 0.96) * p;
     // Where pipes were laid the surface is younger.
     let cell = floor(q / vec2f(19.0, 5.3));
     let luck = hash(cell);
@@ -183,7 +180,7 @@ fn asphalt(in: TileOut, foot: f32) -> vec3f {
     // Dust and damp gather in the gutter, in the corner of the kerb.
     let gutter = (1.0 - smoothstep(0.0, 0.45, in.aside)) * (0.6 + 0.8 * noise(p / 1.3, foot / 1.3));
     tone *= (1.0 - 0.6 * crack) * (1.0 - 0.28 * gutter) * (1.0 - 0.35 * (1.0 - smoothstep(0.0, 0.07, in.aside)));
-    return vec3f(0.106, 0.107, 0.110) * (0.80 + (4.9 - 1.6 * track) * relief) * tone;
+    return vec3f(0.106, 0.107, 0.110) * (0.80 + 4.9 * relief) * tone;
 }
 
 // Joints between slabs, and a tone for each.

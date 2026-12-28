@@ -1,6 +1,7 @@
 //! Reading paint off an aerial photo. Everything here works on small patches
 //! aligned with the road, sampled every 10 cm whatever the photo's resolution,
 //! and returns nothing rather than a guess.
+pub mod arrow;
 pub mod grid;
 pub mod ridges;
 pub mod stop;

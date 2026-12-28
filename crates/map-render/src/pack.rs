@@ -19,7 +19,7 @@ use std::ops::Range;
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
 /// | 2 | normal: 10 + 10 bits octahedral, material: 5, the sixteenth it goes with ([`Site::part`]): 4 |
 /// | 3 | rgb, for paving and kerbs then the street's way in 1/256 of half a turn. Facades: their number in the tile |
-/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: how far along its kerb, in steps of [`ALONG`], then centimetres to it. Asphalt: the street's way in 1/65536 of half a turn, and the same |
+/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: how far along its kerb, in steps of [`ALONG`], then centimetres to it. Asphalt and paint: centimetres to the kerb in the high half |
 pub type Vertex = [u32; 5];
 
 /// Metres along a kerb.
@@ -210,8 +210,8 @@ impl Vertices {
                     (rgb | (way >> 8) << 24, along | aside << 16)
                 }
                 Material::Asphalt | Material::PaintWhite | Material::PaintYellow | Material::PaintRed => {
-                    let (way, _, aside) = self.lanes.at([v.at[0], v.at[1]]);
-                    (rgb, way | aside << 16)
+                    let (_, _, aside) = self.lanes.at([v.at[0], v.at[1]]);
+                    (rgb, aside << 16)
                 }
                 _ => (rgb, 0),
             };

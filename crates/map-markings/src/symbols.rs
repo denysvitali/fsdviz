@@ -28,6 +28,31 @@ pub fn arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
     Shape::union(parts).0
 }
 
+/// Swiss arrows have open heads. A turn alone bends at the end of
+/// the shaft, while an optional turn branches off halfway along it.
+pub fn swiss_arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
+    let straight = turns.split(';').any(|t| t == "through");
+    let mut parts = vec![];
+    if straight {
+        parts.push(spot.polygon(&[
+            [-3., -0.09], [1.98, -0.09], [0.95, -0.30], [0.95, -0.46], [3., 0.],
+            [0.95, 0.46], [0.95, 0.30], [1.98, 0.09], [-3., 0.09],
+        ]));
+    }
+    for t in turns.split(';') {
+        let side = match t { "left" => 1., "right" => -1., _ => continue };
+        let points = if straight {
+            [[-1.7, 0.], [-1.35, 0.], [0.4, 0.78], [-0.1, 0.23], [0.27, 0.39], [1.38, 1.30],
+             [-0.48, 0.91], [-0.73, 0.72], [0.28, 0.88]]
+        } else {
+            [[-3., -0.09], [1., -0.09], [2.35, 0.22], [1.86, -0.38], [2.86, 0.48],
+             [1.05, 0.48], [2.03, 0.31], [0.98, 0.09], [-3., 0.09]]
+        };
+        parts.push(spot.polygon(&points.map(|[x, y]| [x, y * side])));
+    }
+    Shape::union(parts).0
+}
+
 /// Across the lanes from `left[0]` to `left[1]`, for whoever gives way. The
 /// spot looks along the traffic and the paint ends there.
 pub fn give_way(country: Country, spot: Spot, left: [f64; 2]) -> Vec<Polygon> {

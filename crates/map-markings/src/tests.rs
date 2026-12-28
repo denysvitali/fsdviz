@@ -134,3 +134,34 @@ fn a_signal_before_a_crossing_does_not_cancel_the_give_way_after_it() {
     assert_eq!(of(&m, Marking::Stop).len(), 1);
     assert!(!of(&m, Marking::GiveWay).is_empty());
 }
+
+#[test]
+fn separate_bus_and_turn_lanes_before_a_signal() {
+    let street = Road { oneway: true, forward: 2, ..road(&[[-30., 0.], [30., 0.]]) };
+    let roads = town(vec![street], vec![Site { signals: true, zebra: false, ..site(0, 30.) }]);
+    let mut input = inputs(Country::CH);
+    let pixels: Vec<_> = (0..400 * 400).map(|i| {
+        let x = (f64::from(i % 400) - 199.5) * 0.1;
+        let y = (199.5 - f64::from(i / 400)) * 0.1;
+        let bus = y > 0.;
+        let stop = (x + 4.).abs() < 0.25 && (0.15..3.05).contains(&y.abs());
+        let off = y.abs() - 1.6;
+        let t = (x + 14.) / 6.;
+        let stem = (0.0..0.68).contains(&t) && off.abs() < 0.11;
+        let head = (0.65..1.).contains(&t) && if bus {
+            (off.abs() - 1.2 * (1. - t)).abs() < 0.12
+        } else {
+            (off - (t - 0.65) * 2.5).abs() < 0.12 || (0.3..0.9).contains(&off) && (0.73..0.95).contains(&t)
+        };
+        if !stop && !stem && !head { [130; 3] } else if bus { [220, 190, 75] } else { [220; 3] }
+    }).collect();
+    input.photo = Some(map_core::Photo::new(400, &pixels, P::splat(200.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    for kind in [Marking::Stop, Marking::Arrow] {
+        let marks = of(&m, kind);
+        for material in [Material::PaintWhite, Material::PaintYellow] {
+            assert!(marks.iter().any(|p| p.material == material && p.evidence == Evidence::Detected), "{kind:?} {marks:?}");
+        }
+    }
+}

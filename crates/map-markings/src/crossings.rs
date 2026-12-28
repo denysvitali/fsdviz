@@ -27,7 +27,7 @@ pub struct Layout {
     pub skew: f64,
 }
 
-/// A crossing at a bridge end can lie partly on the approach. Only join
+/// Paint at a bridge end can lie partly on the approach. Only join
 /// surfaces connected at that node, never a street below the bridge.
 pub struct Surface {
     deck: Option<usize>,
@@ -35,10 +35,9 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn new(scene: &Scene, site: &Site, length: f64) -> Self {
-        let i = site.road;
+    pub fn new(scene: &Scene, i: usize, station: f64, length: f64) -> Self {
         let road = &scene.roads.roads[i];
-        for (node, distance) in [(road.from, site.station), (road.to, length - site.station)] {
+        for (node, distance) in [(road.from, station), (road.to, length - station)] {
             if distance > HALF + 1. { continue; }
             for &(j, _) in &scene.junctions.arms[&node] {
                 use map_core::Structure::{Bridge, Ground};
@@ -70,7 +69,7 @@ impl Surface {
         self.deck.filter(|_| self.split.as_ref().is_none_or(|outline| outline.contains(p)))
     }
 
-    fn put(&self, canvas: &mut Canvas, ink: Ink, polygon: Polygon, least: f64) -> bool {
+    pub fn put(&self, canvas: &mut Canvas, ink: Ink, polygon: Polygon, least: f64) -> bool {
         let Some(outline) = &self.split else { return canvas.put(ink, polygon, least) };
         let shape = Shape::from(polygon);
         let mut painted = false;

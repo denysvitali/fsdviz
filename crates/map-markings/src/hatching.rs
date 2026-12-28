@@ -50,6 +50,21 @@ fn bars(patch: &Patch) -> Vec<[P; 2]> {
             }
         }
     }
+    // Paint to a common pitch between two straight borders. A shadow
+    // can shorten a measured bar without changing the shape of the gore.
+    if best.is_empty() { return best; }
+    let fit = |values: Vec<f64>| {
+        crate::photo::grid::fit(&values.into_iter().enumerate().map(|(i, y)| (i as f64, y)).collect::<Vec<_>>())
+    };
+    let borders = [0, 1].map(|side| fit(best.iter().map(|line| line[side].y).collect()));
+    let slope = (best[0][1].x - best[0][0].x) / (best[0][1].y - best[0][0].y);
+    let (pitch, start) = fit(best.iter().map(|[a, _]| a.x - slope * a.y).collect());
+    for (i, line) in best.iter_mut().enumerate() {
+        *line = borders.map(|(rate, offset)| {
+            let y = offset + rate * i as f64;
+            P::new(start + pitch * i as f64 + slope * y, y)
+        });
+    }
     best
 }
 

@@ -63,6 +63,15 @@ impl Track {
             stops.sort_by(f64::total_cmp);
         }
         stops.push(to);
+        // Sub-pixel errors in adjacent photo samples make long stripes
+        // kink. Keep the endpoints shared by successive pieces and use
+        // their chord only if it stays within half a stripe of the trace.
+        let centre = |s| self.at(s, left(s));
+        let a = centre(from);
+        let chord = centre(to) - a;
+        if stops.len() > 2 && chord.length() > 0.98 * (to - from) && stops.iter().all(|&s| {
+            centre(s).distance(a + chord * ((s - from) / (to - from))) < (0.5 * width).min(0.09)
+        }) { stops = vec![from, to]; }
         let side = |by: f64| stops.iter().map(move |&s| self.at(s, left(s) + by)).collect::<Vec<_>>();
         let mut ring = side(-width / 2.);
         ring.extend(side(width / 2.).into_iter().rev());
@@ -99,6 +108,14 @@ impl Spot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_real_bends_but_ignores_centimetres_of_jitter() {
+        let stripe = |y| Track::new(&[P::ZERO, P::new(5., y), P::new(10., 0.)]).unwrap()
+            .ribbon(0., 10., 0.14, &|_| 0.).rings[0].len();
+        assert_eq!(stripe(0.05), 4);
+        assert_eq!(stripe(0.25), 6);
+    }
 
     #[test]
     fn follows_bends() {

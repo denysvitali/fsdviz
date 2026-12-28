@@ -147,7 +147,7 @@ fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &m
             continue;
         };
         let road = &scene.roads.roads[site.road];
-        let surface = crossings::Surface::new(scene, site, track.length());
+        let surface = crossings::Surface::new(scene, site.road, site.station, track.length());
         let spot = Spot { at: track.at(site.station, 0.), along: track.along(site.station) };
         let (middle, half) = crossings::width(scene, site);
         let spans = if scene.near(spot.at) { crossings::spans(canvas, &surface, spot, road.width / 2. + 0.5) } else { vec![] };
