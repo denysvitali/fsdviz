@@ -178,7 +178,8 @@ impl<'a> World<'a> {
         for b in &self.environment.buildings {
             if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
         }
-        for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b); }
+        let roofs: Vec<_> = self.roads.decks.iter().zip(&self.hoods).filter(|r| !r.1.is_empty()).collect();
+        for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b, &roofs); }
         for p in &self.environment.platforms {
             if map_core::geom::overlaps(p.polygon.bounds(), local.bounds) { solid::platform(&mut meshes, &local, p); }
         }

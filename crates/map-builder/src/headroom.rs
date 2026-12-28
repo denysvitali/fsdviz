@@ -97,7 +97,7 @@ fn runs(marks: &[bool]) -> Vec<[usize; 2]> {
 
 pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
     let (ground, roof) = (Lid::new(tile, earth), Lid::new(tile, |m| matches!(m, Material::TunnelLining | Material::Concrete)));
-    let walls = Lid::new(tile, |m| earth(m) || matches!(m, Material::TunnelLining | Material::Concrete));
+    let walls = Lid::new(tile, |m| earth(m) || matches!(m, Material::TunnelLining | Material::Concrete | Material::Wall | Material::Metal));
     let inside = |p: P| local.owns(p);
     // Of the frame, which is near enough to tell what is upright.
     let metre = (local.bounds[1].x - local.bounds[0].x) / RENDER_EXTENT;
@@ -210,6 +210,12 @@ mod tests {
             ("highway=secondary name=Under tunnel=yes layer=-1", &[[-12., 0.], [12., 0.]]),
             ("highway=secondary lanes=2 name=Under", &[[12., 0.], [200., 0.]]),
             ("railway=rail", &[[0., -140.], [0., 140.]]),
+            // No room for a ramp, so that the roof shows. A wall stands on it.
+            ("highway=residential name=Side", &[[-360., 40.], [-360., 90.], [-360., 125.]]),
+            ("highway=residential name=Low", &[[-360., 90.], [-348., 90.]]),
+            ("highway=residential name=Low tunnel=yes layer=-1", &[[-348., 90.], [-318., 92.]]),
+            ("highway=residential name=Low", &[[-318., 92.], [-240., 96.]]),
+            ("barrier=wall", &[[-345., 75.], [-347., 105.]]),
             ("highway=residential name=Above", &[[-300., 160.], [100., 160.], [300., 160.]]),
             ("highway=footway tunnel=yes layer=-1", &[[250., 130.], [250., 190.]]),
             ("highway=service covered=yes layer=-1", &[[-100., 240.], [-60., 240.]]),
@@ -218,14 +224,15 @@ mod tests {
             ("highway=service tunnel=yes layer=-1", &[[100., 190.], [100., 240.]]),
         ];
         type Heights = fn(P) -> f64;
-        let grounds: [(&str, Heights); 4] = [
+        let grounds: [(&str, Heights); 5] = [
             ("flat", |_| 400.), ("along a slope", |p| 400. + 0.07 * p.x), ("across a slope", |p| 400. + 0.12 * p.y),
+            ("into a bank", |p| 400. + (0.7 * (p.x + 347.)).clamp(0., 9.)),
             ("hills", |p| 420. + 7. * (p.x / 45.).sin() * (p.y / 60.).cos()),
         ];
         for (ground, height) in grounds {
             let flaws = built(&place(height, ways), |roads, over| {
                 let tunnels: Vec<_> = roads.decks.iter().filter(|d| d.structure == Structure::Tunnel).collect();
-                assert_eq!(tunnels.len(), 5, "{ground}");
+                assert_eq!(tunnels.len(), 6, "{ground}");
                 for d in &tunnels {
                     let road = &roads.roads[d.roads[0]];
                     if road.name == "Under" { assert_eq!((road.lanes, road.forward), (3, 2), "{ground}"); }

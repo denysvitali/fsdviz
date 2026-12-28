@@ -247,16 +247,26 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
 }
 
 /// A wall or fence with some thickness, cut at the tile's edge.
-pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier) {
+/// One above a tunnel stands on its roof where that shows.
+pub fn barrier(meshes: &mut Meshes, local: &Local, surface: &Surface, b: &Barrier, roofs: &[(&Deck, &Shape)]) {
     let half = b.thickness.max(0.04) / 2.;
     let out = mesh(meshes, b.material);
-    for part in local.shape().clip(&b.line, true) {
+    let mut parts: Vec<(Vec<P>, Option<&Deck>)> = local.shape().clip(&b.line, true).into_iter().map(|l| (l, None)).collect();
+    let bounds = geom::bounds(&b.line);
+    for (deck, hood) in roofs.iter().filter(|r| geom::overlaps(r.1.bounds(), bounds)) {
+        parts = parts.into_iter().flat_map(|(l, on)| {
+            let split = |inside| hood.clip(&l, inside).into_iter().map(move |l| (l, if inside { Some(*deck) } else { on })).collect::<Vec<_>>();
+            [split(true), split(false)].concat()
+        }).collect();
+    }
+    for (part, on) in parts {
+        let foot = |p: P| { let h = surface.at(p); on.map_or(h, |d| h.max(d.ceiling(p, h) + Bore::COVER)) };
         for w in part.windows(2) {
             let side = (w[1] - w[0]).normalize_or_zero().perp() * half;
             if side == P::ZERO { continue; }
             for s in stations(surface, w[0], w[1]).windows(2) {
-                let low = [s[0], s[1]].map(|p| surface.at(p) - 0.1);
-                let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [s[0], s[1]].map(|p| geom::value(&b.line, &b.tops, p)) };
+                let low = [s[0], s[1]].map(|p| foot(p) - 0.1);
+                let high = if b.tops.is_empty() { low.map(|h| h + 0.1 + b.height) } else { [0, 1].map(|k| geom::value(&b.line, &b.tops, s[k]).max(low[k])) };
                 block(out, local, [s[0], s[1]], side, low, high);
             }
         }
@@ -339,31 +349,34 @@ const SLAB: f64 = 0.9;
 const KERB: f64 = 0.12;
 
 /// Where the roof of a shallow tunnel shows above the ground. Ground surfaces
-/// leave this out, or they would cross the road.
+/// leave this out, or they would cross the road. On a slope it may show on one
+/// side only.
 pub fn hood(deck: &Deck, surface: &Surface) -> Shape {
     if deck.structure != Structure::Tunnel { return Shape::default(); }
+    /// Metres between two places that are looked at, across the tunnel.
+    const ASIDE: f64 = 1.5;
     let total = length(&deck.line);
     let steps = (total / 2.).ceil().max(1.) as usize;
-    let shallow = |s: f64| geom::at(&deck.line, s).is_none_or(|(p, _)| !deck.buried(p, surface.at(p)));
-    let mut open = Shape::default();
-    let mut start = None;
-    for i in 0..=steps {
-        let s = total * i as f64 / steps as f64;
-        match (shallow(s), start) {
-            (true, None) => start = Some(s),
-            (false, Some(from)) => {
-                open = open.or(&across(deck, from, s));
-                start = None;
-            }
-            _ => {}
+    // From the outline's farthest corner, which of a bend is no wider.
+    let reach = deck.outline.0.iter().flat_map(|p| &p.rings[0]).map(|p| geom::project(&deck.line, *p).1).fold(0., f64::max);
+    let sides = (reach / ASIDE).ceil() as i32;
+    let rows: Vec<Vec<(P, bool)>> = (0..=steps).filter_map(|i| {
+        let (p, along) = geom::at(&deck.line, total * i as f64 / steps as f64)?;
+        Some((-sides..=sides).map(|k| { let q = p + along.perp() * (f64::from(k) * ASIDE); (q, !deck.buried(q, surface.at(q))) }).collect())
+    }).collect();
+    let mut open = vec![];
+    for w in rows.windows(2) {
+        // As long as they are open side by side, one piece.
+        let shows = |k: usize| [w[0][k], w[0][k + 1], w[1][k], w[1][k + 1]].iter().any(|c| c.1);
+        let mut k = 0;
+        while k + 1 < w[0].len() {
+            if !shows(k) { k += 1; continue; }
+            let from = k;
+            while k + 1 < w[0].len() && shows(k) { k += 1; }
+            open.push(Polygon::new(vec![vec![w[0][from].0, w[0][k].0, w[1][k].0, w[1][from].0]]));
         }
     }
-    if let Some(from) = start { open = open.or(&across(deck, from, total)); }
-    open.and(&deck.outline)
-}
-
-fn across(deck: &Deck, from: f64, to: f64) -> Shape {
-    geom::stroke(&geom::slice(&deck.line, from, to), 60., geom::Cap::Butt)
+    Shape::union(open).and(&deck.outline)
 }
 
 /// What a wall keeps back: beyond it, the ground or another cut. `raised` says
@@ -542,8 +555,9 @@ fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood
             if on_rim(local, a, b) || mouth((a + b) / 2.) { continue; }
             for w in stations(surface, a, b).windows(2) {
                 out.edge();
+                // Up to the ground, where that takes over.
                 let foot = |p: P| surface.at(p).min(top(p)) - 0.1;
-                wall(out, local, [w[0], w[1]], [foot(w[0]), foot(w[1])], [top(w[0]), top(w[1])], 0);
+                wall(out, local, [w[0], w[1]], [foot(w[0]), foot(w[1])], [w[0], w[1]].map(|p| top(p).max(surface.at(p))), 0);
             }
         }
     }
@@ -655,6 +669,42 @@ mod tests {
             }
         }
         assert!((top - 8. * 720.).abs() < 1., "{top}");
+    }
+
+    #[test]
+    fn a_hill_on_one_side_only_leaves_the_road_open() {
+        let frame = map_core::Frame::new(TileId { z: 14, x: 8580, y: 5737 });
+        let mut ground = Ground::new(&frame, &Terrain::default());
+        // Into a hill that drops to a lake on one side.
+        for i in 0..ground.heights.len() {
+            let p = ground.node(i);
+            ground.heights[i] = (p.x - 20.) * 0.4 + ((p.y - 30.) * 2.).clamp(-12., 12.);
+        }
+        let surface = Surface { ground: &ground, stride: 1 };
+        let tile = frame.tile.descendants(16).find(|t| frame.bounds(*t)[0].cmple(P::splat(5.)).all() && frame.bounds(*t)[1].cmpge(P::splat(60.)).all()).unwrap();
+        let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0., grain: [1.; 2] };
+        let line = vec![P::new(20., 30.), P::new(60., 30.)];
+        let outline = geom::stroke(&line, 9., geom::Cap::Butt);
+        let tunnel = Deck { structure: Structure::Tunnel, layer: -1, heights: vec![0.; 2], asphalt: outline.clone(), outline, line, roads: vec![0], bore: Bore::STREET };
+        let open = hood(&tunnel, &surface);
+        for i in 0..40 * 9 {
+            let p = P::new(20.5 + f64::from(i % 40), 26. + f64::from(i / 40));
+            assert!(open.contains(p) || surface.at(p) > tunnel.ceiling(p, surface.at(p)), "the hill goes through the tunnel at {p}");
+            // Up the hill it is buried.
+            assert!(p.x < 40. || p.y < 32. || !open.contains(p), "{p}");
+        }
+        let mut meshes = Meshes::new();
+        deck(&mut meshes, &local, &surface, &tunnel, &open, std::slice::from_ref(&tunnel));
+        let concrete = meshes.remove(&(Material::Concrete as i32)).unwrap().finish();
+        let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
+        for v in &concrete.vertices {
+            let [x, y, h] = v.at.map(f64::from);
+            let off = ((local.bounds[1].y - y * scale) - 30.).abs().min((local.bounds[0].y + y * scale - 30.).abs());
+            assert!(off > 4.3 || h > 4200., "{:.1} {off:.1} {h}", local.bounds[0].x + x * scale);
+        }
+        // Where the roof ends under the hill, a wall closes the gap up to it.
+        let highest = concrete.vertices.iter().filter(|v| (22. ..58.).contains(&(local.bounds[0].x + f64::from(v.at[0]) * scale))).map(|v| v.at[2]).max().unwrap();
+        assert!(f64::from(highest) > (Bore::STREET.inside + Bore::COVER) * 1000. + 50., "{highest}");
     }
 
     #[test]
