@@ -48,8 +48,8 @@ async function shoot(page, name) {
 
 /** Waits until all is drawn, then checks that it isn't one flat colour. */
 async function drawn(page, name) {
-  await page.waitForFunction(() => Number(document.querySelector("#stage")?.dataset.tiles) > 0 && !document.querySelector("#root.loading"));
-  await page.waitForTimeout(300);
+  await page.waitForFunction(() => Number(document.querySelector("#stage")?.dataset.tiles) > 0 && document.querySelector("#root.shown:not(.loading)"));
+  await page.waitForTimeout(700);
   const { width, height } = page.viewportSize();
   const ground = await sharp(await shoot(page, name)).extract({ left: width >> 2, top: height >> 1, width: width >> 1, height: height >> 2 }).stats();
   assert(ground.entropy > 2, `${name} is nearly empty: entropy ${ground.entropy.toFixed(2)}`);
@@ -84,6 +84,8 @@ try {
   published = true;
   await page.locator("#absent").waitFor({ state: "hidden", timeout: 45_000 });
   await drawn(page, "town");
+  // It began above and came down by itself.
+  await rests(page, 1.4, 1.8);
   assert.equal(page.workers().length, 1, "Tiles are decoded in a worker");
 
   const before = await place(page);
@@ -108,7 +110,9 @@ try {
   await page.close();
 
   const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+  await phone.getByText("Loading the map…").waitFor();
   await drawn(phone, "phone");
+  await rests(phone, 1.4, 1.8);
   const was = await place(phone);
   const { x, y } = await phone.locator("#forward").boundingBox();
   const touch = await phone.context().newCDPSession(phone);

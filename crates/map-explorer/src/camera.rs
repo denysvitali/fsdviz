@@ -47,6 +47,9 @@ const SKY: f64 = 90.;
 pub const BIRD: f64 = 700.;
 const TOP: f64 = 12_000.;
 const CEILING: f64 = 40_000.;
+/// Where a link to a street begins, and how far ahead one looks there.
+const OVERLOOK: f64 = 350.;
+const GAZE: f64 = 48.;
 /// Never closer to the ground than this.
 const CLEARANCE: f64 = 0.6;
 /// The WGS84 ellipsoid.
@@ -149,6 +152,8 @@ pub struct Camera {
     glide: Option<Glide>,
     /// The height is still to come from the ground below.
     drop: bool,
+    /// Waits above its street for the details of it.
+    arriving: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -162,24 +167,54 @@ impl Camera {
     pub fn new(place: &Place, drop: bool) -> Self {
         let mut camera = Self {
             lat: 0., lon: 0., height: 0., heading: 0., pitch: 0., size: [960, 540], velocity: [0.; 2], floor: 0., owed: 0.,
-            touch: Touch::default(), home: None, ride: None, glide: None, drop: false,
+            touch: Touch::default(), home: None, ride: None, glide: None, drop: false, arriving: false,
         };
         camera.go(place, drop);
         camera
     }
 
+    /// To a place. With `drop` it is a street's, seen from above until
+    /// [`Self::arrive`].
     pub fn go(&mut self, p: &Place, drop: bool) {
         (self.lat, self.lon, self.height) = (p.lat.to_radians(), p.lon.to_radians(), p.height);
         (self.heading, self.pitch) = (p.heading.to_radians(), p.pitch.to_radians().clamp(-FRAC_PI_2, FRAC_PI_2));
         (self.touch, self.ride, self.glide, self.home, self.owed, self.drop) = (Touch::default(), None, None, None, 0., drop);
         self.velocity = [0.; 2];
-        // Without knowing the ground, high enough to be above any.
-        if drop { self.height = 9000.; }
+        self.arriving = false;
+        // Until the ground is known, near enough to want all it will need.
+        if drop { self.height = 1500.; }
         self.floor = self.height - 50.;
     }
 
     pub fn waiting(&self) -> bool {
         self.drop
+    }
+
+    /// The street it is about to come down to.
+    pub fn destination(&self) -> Option<(f64, f64)> {
+        if self.drop { return Some((self.lat, self.lon)); }
+        self.home.filter(|_| self.arriving).map(|h| (h.lat, h.lon))
+    }
+
+    /// Glides down to it.
+    pub fn arrive(&mut self, world: World) {
+        if !self.arriving { return; }
+        self.reach(EYE, world);
+        self.touch.haste = 1.6;
+    }
+
+    /// Where a street begins to be seen: above and behind it, so that what is
+    /// ahead of it is in the middle.
+    fn overlook(&mut self, ground: f64, world: World) {
+        self.home = Some(Site { lat: self.lat, lon: self.lon, heading: self.heading });
+        let back = OVERLOOK / tilt(OVERLOOK).tan();
+        let (s, c) = self.heading.sin_cos();
+        self.step(s * (GAZE - back), -c * (GAZE - back));
+        // A hill may stand behind.
+        self.floor = world.ground.top(self.lat, self.lon).unwrap_or(ground);
+        self.height = (ground + OVERLOOK).max(self.floor + SKY);
+        self.pitch = -((self.height - ground) / back).atan();
+        (self.drop, self.arriving) = (false, true);
     }
 
     pub fn riding(&self) -> bool {
@@ -280,6 +315,7 @@ impl Camera {
     pub fn grab(&mut self) {
         self.touch = Touch { down: true, ..Default::default() };
         self.velocity = [0.; 2];
+        self.arriving = false;
     }
 
     /// Fingers went from one point to another, both -1 to 1 right and up,
@@ -300,6 +336,7 @@ impl Camera {
 
     /// A wheel's turn at a point: out above 0.
     pub fn wheel(&mut self, at: [f64; 2], ln: f64) {
+        self.arriving = false;
         let t = &mut self.touch;
         // The other way, or elsewhere: a new zoom.
         if t.pull * ln <= 0. || (t.at[0] - at[0]).hypot(t.at[1] - at[1]) > 0.02 { *t = Touch { at, ..Default::default() }; }
@@ -310,6 +347,7 @@ impl Camera {
     /// To a height, by the same way as fingers would.
     pub fn reach(&mut self, height: f64, world: World) {
         self.glide = None;
+        self.arriving = false;
         self.velocity = [0.; 2];
         let pull = apart(self.over(world).max(EYE), height);
         self.touch = Touch { pull, target: Some(height), haste: 2.6, settles: true, ..Default::default() };
@@ -466,7 +504,7 @@ impl Camera {
         if let Some(home) = self.home {
             let [x, y] = Self { lat: home.lat, lon: home.lon, ..self.clone() }.to(lat, lon);
             let (s, c) = home.heading.sin_cos();
-            let ahead = if over <= ROOFS { 0. } else { 48. };
+            let ahead = if over <= ROOFS { 0. } else { GAZE };
             if (x - s * ahead).hypot(y + c * ahead) < 30. { return Some(home); }
         }
         if !world.town.knows(lat, lon) { return None; }
@@ -531,6 +569,7 @@ impl Camera {
         if on == self.riding() { return true; }
         self.touch = Touch::default();
         self.glide = None;
+        self.arriving = false;
         self.velocity = [0.; 2];
         if !on {
             self.ride = None;
@@ -645,9 +684,10 @@ impl Camera {
         let dt = dt.clamp(0., 0.1);
         if self.drop {
             let Some(g) = world.ground.top(self.lat, self.lon) else { return false };
-            (self.height, self.floor, self.drop) = (g + EYE, g, false);
+            self.overlook(g, world);
             return true;
         }
+        if !input.idle() { self.arriving = false; }
         self.over(world);
         self.flow(dt, world);
         if input.up != 0. { self.lift(input.up * dt, world); }
@@ -929,13 +969,20 @@ mod tests {
     }
 
     #[test]
-    fn waits_for_the_ground_then_stands_on_it() {
+    fn arrives_from_above_once_the_street_is_there() {
         let p = Place3::new();
         let mut c = camera(0.8, 0.5, 0.);
         c.go(&c.place(), true);
         assert!(!c.update(0.1, &STILL, World { ground: &Ground::default(), town: &p.1 }, None) && c.waiting());
         assert!(c.update(0.1, &STILL, p.world(), None) && !c.waiting());
-        assert!((c.height - 279.6).abs() < 1e-3);
+        assert!((c.height - 278. - OVERLOOK).abs() < 1e-6 && c.destination().is_some());
+        p.run(&mut c, 1., STILL);
+        assert!(c.height > 278. + OVERLOOK - 1.);
+        c.arrive(p.world());
+        p.run(&mut c, 8., STILL);
+        let [x, y] = c.to(TILE.at(0.8, 0.5).0, TILE.at(0.8, 0.5).1);
+        assert!((c.height - 279.6).abs() < 0.02 && x.hypot(y) < 0.3, "{} m, off by {x} {y}", c.height);
+        assert!(wrap(c.heading - FRAC_PI_2).abs() < 0.02 && !c.moving());
     }
 
     #[test]

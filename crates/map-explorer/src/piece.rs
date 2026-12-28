@@ -1,6 +1,5 @@
 //! What the explorer makes of a tile, away from the thread that draws.
 use map_runtime::ground::Raster;
-use crate::roads::drivable;
 use map_format::proto::SemanticTile;
 use map_format::TileId;
 use map_render::Packed;
@@ -38,12 +37,8 @@ impl Wire for Piece {
         Some(Self { ground, packed: Packed::read(bytes, at)? })
     }
 
-    /// Only driving asks, and only for the way.
     fn trim(tile: &mut SemanticTile) {
-        let mut roads = std::mem::take(&mut tile.roads);
-        roads.retain(drivable);
-        roads.iter_mut().for_each(|r| r.name.clear());
-        *tile = SemanticTile { x: tile.x, y: tile.y, roads, ..Default::default() };
+        crate::town::trim(tile);
     }
 }
 

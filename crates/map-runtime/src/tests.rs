@@ -235,6 +235,28 @@ impl Drive {
 }
 
 #[test]
+fn what_is_wanted_first_comes_first() {
+    let files = world(&[ZURICH], 1);
+    let mut d = Drive::new(&files, budget(), ZURICH);
+    let (lat, lon) = at(ZURICH);
+    // Two z16 tiles to the side, where others are nearer.
+    let there = TileId::containing(lat, lon, 16);
+    let there = TileId { x: there.x + 2, ..there };
+    let place = there.at(0.5, 0.5);
+    d.view.first = vec![place];
+    let mut order = vec![];
+    for _ in 0..4000 {
+        d.frame();
+        for z in LEVELS { if !d.map.awaits(place.0, place.1, z) && !order.contains(&z) { order.push(z); } }
+        if d.map.awaits(place.0, place.1, 16) { assert_ne!(d.finest(), 16, "another came first"); } else { break; }
+    }
+    assert_eq!(order, LEVELS);
+    d.settle();
+    let s = d.map.stats();
+    assert!(s.needed > 20 && s.waiting == 0);
+}
+
+#[test]
 fn a_parked_car_loads_once_and_rests() {
     let files = world(&[ZURICH], 1);
     let mut d = Drive::new(&files, budget(), ZURICH);

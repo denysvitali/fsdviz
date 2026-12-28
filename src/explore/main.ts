@@ -27,6 +27,7 @@ document.documentElement.classList.add("explorer");
 root.innerHTML = `
   <div id="stage"></div>
   <div id="labels" aria-hidden="true"></div>
+  <div id="veil" role="status"><p>Loading the map…</p><progress aria-label="Tiles loaded"></progress></div>
   <header class="bar"><h1></h1><a id="map" href="./?map">Map</a><a href="./">Replay</a></header>
   <nav class="bar modes" aria-label="View">
     <button id="ride" title="Ride along the street, from any height (1 or Space)">Ride</button>
@@ -59,6 +60,7 @@ const find = <E extends HTMLElement>(selector: string) => root.querySelector<E>(
 find("h1").textContent = TITLE;
 const [stage, message, where, credits] = ["#stage", "#message", "#where", "#credits"].map((s) => find(s));
 const absent = find("#absent");
+const progress = find<HTMLProgressElement>("#veil progress");
 const [coordinates, regions] = [find<HTMLInputElement>(".go input"), find<HTMLSelectElement>(".go select")];
 
 function say(text: string, sticky = false) {
@@ -294,14 +296,20 @@ function describe(now: number, always = false) {
   find("#street").setAttribute("aria-pressed", String(!s.riding && above < 5));
   find("#bird").setAttribute("aria-pressed", String(above > 300));
   find<HTMLAnchorElement>("#map").href = flatLink(toFlat({ lat, lon, above, heading, pitch: Number(explorer.link().split(",")[4]) }, stage.clientHeight));
+  // Nothing half-made: bare land would look like a broken map.
+  root.classList.toggle("shown", s.shown);
+  if (!s.shown && s.needed) {
+    find("#veil p").textContent = `Loading the map… ${s.loaded} of ${s.needed} tiles`;
+    [progress.max, progress.value] = [s.needed, s.loaded];
+  }
+  where.dataset.loading = s.loading && s.needed > s.loaded ? ` · loading ${s.loaded} of ${s.needed}` : "";
   absent.hidden = s.state !== "absent";
   root.classList.toggle("empty", !absent.hidden);
   if (!absent.hidden) say("");
   else if (s.state === "unavailable") say("The map can't be reached. Trying again…", true);
   else if (s.state === "incompatible") say("This map needs a newer page. Reload to update.", true);
-  else if (s.state === "loading") say("Loading the map…", true);
   else if (s.outside) say("There is no map here yet. Pick one of the places.", true);
-  else if (message.textContent && /^(Loading|The map|There is)/.test(message.textContent)) say("");
+  else if (message.textContent && /^(The map|There is)/.test(message.textContent)) say("");
   root.classList.toggle("loading", s.loading);
   stage.dataset.tiles = s.tiles;
   // Slow while everything is there: fewer pixels first, then no shadows.
@@ -351,7 +359,6 @@ new ResizeObserver(() => (size(), wake())).observe(stage);
 // The page can't draw while the tab was asleep.
 addEventListener("focus", wake);
 setInterval(() => /^(absent|unavailable)$/.test(explorer?.status().state) && wake(), 2000);
-say("Loading the map…", true);
 // A crash in WebAssembly reaches no promise.
 addEventListener("error", (e) => explorer || say(`The map can't be shown: ${e.message}`, true));
 if (inspecting) bindings = (await import("../../crates/map-explorer/pkg/inspector/map_explorer")) as unknown as Bindings;

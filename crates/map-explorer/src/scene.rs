@@ -5,7 +5,8 @@ use crate::roads::{aim, Aim};
 use crate::town::Town;
 #[cfg(feature = "inspector")]
 use map_format::proto::SemanticTile;
-use map_format::{geo, TileId, UNIT};
+use map_format::{geo, TileId, LEVELS, UNIT};
+use crate::place::Place;
 use crate::piece::Piece;
 use map_render::{MapRenderer, Target};
 use map_runtime::{clock, Map, State};
@@ -27,6 +28,9 @@ pub struct Scene {
     dirty: bool,
     /// Milliseconds after which no other part of a tile starts in this frame.
     spare: f64,
+    /// Whether the picture is worth a look: no bare plain before the first
+    /// buildings.
+    shown: bool,
 }
 
 impl Scene {
@@ -35,7 +39,7 @@ impl Scene {
         renderer.warm();
         Self {
             map, renderer, ground: Ground::default(), town: Town::default(), camera,
-            device: device.clone(), queue: queue.clone(), target: None, waiting: VecDeque::new(), draw: vec![], dirty: true, spare: 1.5,
+            device: device.clone(), queue: queue.clone(), target: None, waiting: VecDeque::new(), draw: vec![], dirty: true, spare: 1.5, shown: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl Scene {
         // The horizon from a hill, but not all of it from an airliner.
         view.far = (above * 14.).clamp(15_000., 60_000.);
         view.detail = f64::from(self.renderer.quality.models.max(0.7));
+        view.first = self.ahead(&[0., 90.]);
         // No planes: what is behind the viewer can throw a shadow into view.
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {
@@ -63,6 +68,34 @@ impl Scene {
             self.draw.clone_from(&selection.draw);
             self.dirty = true;
         }
+    }
+
+    /// Where the camera is or will come down, and so many metres ahead.
+    fn ahead(&self, metres: &[f64]) -> Vec<(f64, f64)> {
+        let c = &self.camera;
+        let (lat, lon) = c.destination().unwrap_or((c.lat, c.lon));
+        let (s, k) = c.heading.sin_cos();
+        metres.iter().map(|m| (lat + k * m / 6.37e6, lon + s * m / 6.37e6 / lat.cos())).collect()
+    }
+
+    /// Lifts the curtain, then lets the camera down to a street that is there.
+    fn present(&mut self) {
+        let owes = |z: &u8, scene: &Self| scene.ahead(&[0., 90.]).iter().any(|p| scene.map.awaits(p.0, p.1, *z));
+        let done = !self.loading();
+        if !self.shown { self.shown = !self.camera.waiting() && !LEVELS[..2].iter().any(|z| owes(z, self)) || done && self.map.state() == State::Ready; }
+        if self.shown && self.camera.destination().is_some() && (done || !LEVELS.iter().any(|z| owes(z, self))) {
+            self.act(|c, world| c.arrive(world));
+        }
+    }
+
+    pub fn shown(&self) -> bool {
+        self.shown
+    }
+
+    /// To a place, behind the curtain until something is there.
+    pub fn go(&mut self, place: &Place, drop: bool) {
+        self.camera.go(place, drop);
+        (self.shown, self.dirty) = (false, true);
     }
 
     /// Gives tiles to the GPU. Returns whether a new picture is due.
@@ -79,6 +112,7 @@ impl Scene {
             self.queue.submit([]);
             if clock() - start >= self.spare { break; }
         }
+        self.present();
         self.dirty
     }
 

@@ -2,7 +2,7 @@
 //! walls and crowns to keep out of.
 use map_runtime::ground::Ground;
 use crate::roads::{drivable, lane, wrap};
-use map_format::proto::{Model, SemanticTile, Structure};
+use map_format::proto::{Building, Model, Prop, Road, SemanticTile, Structure};
 use map_format::{TileId, SEMANTIC_EXTENT, UNIT};
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -62,12 +62,32 @@ fn away(rings: &[Vec<P>], p: P) -> f64 {
     }).fold(f64::INFINITY, f64::min)
 }
 
+/// One may come down there.
+fn open(road: &Road) -> bool {
+    road.structure() != Structure::Tunnel && (drivable(road) || road.class == "pedestrian")
+}
+
+fn tree(prop: &Prop) -> bool {
+    matches!(prop.model(), Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm)
+}
+
+/// Leaves what [`Block`] and a ride need. A whole tile takes longer to read
+/// than a frame lasts.
+pub fn trim(tile: &mut SemanticTile) {
+    let all = std::mem::take(tile);
+    let roads = all.roads.into_iter().filter(|r| drivable(r) || open(r)).map(|r| Road { name: String::new(), ..r }).collect();
+    let buildings = all.buildings.into_iter()
+        .map(|b| Building { polygon: b.polygon, height_cm: b.height_cm, min_height_cm: b.min_height_cm, ..Default::default() }).collect();
+    let props = all.props.into_iter().filter(tree).map(|p| Prop { model: p.model, x: p.x, y: p.y, width_mm: p.width_mm, ..Default::default() }).collect();
+    *tile = SemanticTile { x: all.x, y: all.y, roads, buildings, props, ..Default::default() };
+}
+
 impl Block {
     pub fn new(tile: &SemanticTile) -> Self {
         let id = TileId { z: UNIT, x: tile.x, y: tile.y };
         let metres = id.metres();
         let at = |[x, y]: [i32; 2]| [x, y].map(|v| f64::from(v) / SEMANTIC_EXTENT * metres);
-        let streets = tile.roads.iter().filter(|r| r.structure() != Structure::Tunnel && (drivable(r) || r.class == "pedestrian")).filter_map(|r| {
+        let streets = tile.roads.iter().filter(|r| open(r)).filter_map(|r| {
             Some(Street { line: r.line.as_ref()?.points().map(at).collect(), lane: if drivable(r) { lane(r) } else { 0. }, oneway: r.oneway, bridge: r.structure() == Structure::Bridge })
         }).collect();
         let houses = tile.buildings.iter().filter_map(|b| {
@@ -77,8 +97,7 @@ impl Block {
             let bounds = [[0, 1].map(|k| bound(k, f64::min, f64::INFINITY)), [0, 1].map(|k| bound(k, f64::max, f64::NEG_INFINITY))];
             Some(House { bounds, from: f64::from(b.min_height_cm) * 0.01, to: f64::from(b.height_cm) * 0.01, rings })
         }).collect();
-        let tree = |m: Model| matches!(m, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm);
-        let crowns = tile.props.iter().filter(|p| tree(p.model())).map(|p| (at([p.x, p.y]), f64::from(p.width_mm) * 0.5e-3 + 0.6)).collect();
+        let crowns = tile.props.iter().filter(|p| tree(p)).map(|p| (at([p.x, p.y]), f64::from(p.width_mm) * 0.5e-3 + 0.6)).collect();
         Self { id, metres, streets, houses, crowns }
     }
 
@@ -185,7 +204,7 @@ impl Town {
 pub(crate) mod tests {
     use super::*;
     use map_runtime::ground::sample::slope;
-    use map_format::proto::{Building, Line, Polygon, Prop, Road};
+    use map_format::proto::{Line, Polygon};
 
     /// The unit around the tests' ground: a street eastward through its
     /// middle, a house to the north of it and a tree on the lane.
@@ -197,13 +216,15 @@ pub(crate) mod tests {
         };
         let ring = [[0.4, 0.3], [0.6, 0.3], [0.6, 0.45], [0.4, 0.45]].map(|[u, v]| at(u, v));
         let [x, y] = at(0.7, 0.505);
-        let tile = SemanticTile {
+        let mut tile = SemanticTile {
             x: unit.x, y: unit.y,
             roads: vec![Road { class: "residential".into(), line: Some(Line::new([at(0.02, 0.5), at(0.98, 0.5)])), width_cm: 800, lanes: 2, ..Default::default() }],
             buildings: vec![Building { polygon: Some(Polygon { rings: vec![Line::new(ring)] }), height_cm: 3000, ..Default::default() }],
             props: vec![Prop { model: Model::TreeBroadleaf as i32, x, y, width_mm: 7000, height_mm: 9000, ..Default::default() }],
             ..Default::default()
         };
+        // As the browser gets it.
+        trim(&mut tile);
         let mut town = Town::default();
         town.follow(&[Arc::new(tile)], vec![]);
         town

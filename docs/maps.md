@@ -84,7 +84,11 @@ There are no modes. [camera.rs](../crates/map-explorer/src/camera.rs) is one cam
 - Zooming out remembers the spot on the street. Zooming back in without moving the map returns there.
 - On a ride, the camera follows the car from any height.
 
-The address keeps the whole camera: `#latitude,longitude,height above sea level,heading,pitch`. Without a height, or with `-` for it, one stands on the ground.
+The address keeps the whole camera: `#latitude,longitude,height above sea level,heading,pitch`. Without a height, or with `-` for it, it is a place on the ground.
+
+### The first seconds
+
+A link to a street without a height, and the page without a link, begin 350 m above it. A plain curtain with the count of tiles hides the page until the z14 tiles there have come. Then the camera glides down as soon as the street's own z16 tiles are there too, unless someone touches it. Those tiles are asked for before any others (`View.first`).
 
 ### Older pages
 

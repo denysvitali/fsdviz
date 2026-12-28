@@ -58,11 +58,13 @@ pub struct View {
     pub far: f64,
     /// 1 refines a tile closer than its own size, 2 at twice that.
     pub detail: f64,
+    /// Places in radians whose tiles come before all others, coarse to fine.
+    pub first: Vec<(f64, f64)>,
 }
 
 impl View {
     pub fn new(eye: DVec3, forward: DVec3) -> Self {
-        Self { eye, forward, planes: vec![], far: 15_000., detail: 1. }
+        Self { eye, forward, planes: vec![], far: 15_000., detail: 1., first: vec![] }
     }
 }
 
@@ -104,6 +106,8 @@ pub struct Stats {
     pub drawn: usize,
     /// Tiles this view needs that aren't uploaded yet.
     pub waiting: usize,
+    /// All the tiles this view needs.
+    pub needed: usize,
     /// Nearby indices not read yet. With `waiting`, 0 once all is there.
     pub indexing: usize,
     pub requests: usize,
@@ -287,6 +291,14 @@ impl<T: Build> Map<T> {
             Value::Semantic(tile) => Some(tile.clone()),
             Value::Debug(_) => None,
         }
+    }
+
+    /// Whether the tile of a level at a place, or the index that knows it, is
+    /// still to come.
+    pub fn awaits(&self, lat: f64, lon: f64, z: u8) -> bool {
+        let id = TileId::containing(lat, lon, z);
+        self.snapshot.is_none() || self.shards.get(&id.ancestor(SHARD)).is_some_and(|s| !s.indexed && !s.load.dead)
+            || self.nodes.get(&id).is_some_and(|n| !n.dead() && !n.uploaded())
     }
 
     /// Whether a semantic tile may still come.
@@ -542,6 +554,8 @@ impl<T: Build> Map<T> {
         let per_raw = self.learnt[0] / self.learnt[1];
         let mut left = self.budget.gpu;
         let mut wanted = vec![];
+        self.stats.needed = 0;
+        let first: Vec<TileId> = eye.view.first.iter().flat_map(|&(lat, lon)| LEVELS.iter().map(move |&z| TileId::containing(lat, lon, z))).collect();
         // Distance in tile sizes, and whether it is about the tile or its children.
         let mut heap = BinaryHeap::new();
         let key = |d: f64, id: TileId| (d / eye.metres(id.z)).to_bits();
@@ -588,10 +602,12 @@ impl<T: Build> Map<T> {
                 if node.kids != 0 && (near || node.dead()) {
                     heap.push(Reverse((key(d, id), id, true)));
                 }
+                self.stats.needed += usize::from(!node.dead());
                 if !node.dead() && !node.uploaded() {
                     let c = node.corners(id);
                     let hidden = if eye.sees(c) { 0. } else { 0.5 };
-                    wanted.push((d / eye.metres(id.z) + 0.5 * eye.aside(c) * f64::from(d > 0.) + hidden, id));
+                    let urgent = if first.contains(&id) { f64::from(id.z) - 100. } else { 0. };
+                    wanted.push((d / eye.metres(id.z) + 0.5 * eye.aside(c) * f64::from(d > 0.) + hidden + urgent, id));
                 }
             }
         }

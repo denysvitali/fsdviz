@@ -247,8 +247,7 @@ impl Explorer {
     /// To a place as in a link or typed coordinates.
     pub fn go(&mut self, link: &str) -> bool {
         let Some((place, drop)) = Place::parse(link) else { return false };
-        self.scene.camera.go(&place, drop);
-        self.scene.touch();
+        self.scene.go(&place, drop);
         true
     }
 
@@ -271,6 +270,7 @@ impl Explorer {
     }
 
     pub fn status(&self) -> JsValue {
+        let tiles = self.scene.map.stats();
         object(&[
             ("riding", self.scene.camera.riding().into()),
             ("state", match self.scene.map.state() {
@@ -281,6 +281,9 @@ impl Explorer {
                 State::Unavailable => "unavailable",
             }.into()),
             ("loading", self.scene.loading().into()),
+            ("shown", self.scene.shown().into()),
+            ("needed", (tiles.needed as u32).into()),
+            ("loaded", (tiles.needed.saturating_sub(tiles.waiting) as u32).into()),
             ("tiles", (self.scene.drawn().len() as u32).into()),
             // Nothing to stand on, though all has loaded.
             ("outside", (!self.scene.loading() && !self.scene.grounded()).into()),

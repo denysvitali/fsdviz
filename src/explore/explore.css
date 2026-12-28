@@ -3,6 +3,11 @@
 #stage { touch-action:none; cursor:grab; user-select:none; -webkit-user-select:none; }
 #stage:active { cursor:grabbing; }
 #stage canvas { width:100%; height:100%; display:block; }
+#veil { position:fixed; inset:0; display:grid; place-content:center; justify-items:center; gap:12px; background:#dde4e8; color:#22313f; font:500 15px/1.4 system-ui,sans-serif; font-variant-numeric:tabular-nums; transition:opacity .5s, visibility .5s; }
+.shown #veil { opacity:0; visibility:hidden; }
+#root:has(#message:not([hidden])) #veil * { visibility:hidden; }
+#veil p { margin:0; }
+#veil progress { width:min(240px,60vw); height:6px; accent-color:#2178ea; }
 #labels { pointer-events:none; overflow:hidden; }
 #labels span { position:absolute; transform:translate(-50%,-100%); padding:1px 5px; border-radius:4px; background:#0d1722c9; color:#fff; font:11px/1.4 ui-monospace,monospace; white-space:nowrap; }
 .bar { position:fixed; z-index:1; box-sizing:border-box; color:#f4f9ff; background:#101b28e0; border:1px solid #ffffff1f; border-radius:12px; box-shadow:0 3px 18px #0e203437; font:500 14px/1.4 system-ui,sans-serif; }
@@ -22,13 +27,13 @@ header.bar a { text-decoration:none; }
 .go input { width:190px; }
 .go select { max-width:150px; }
 #where { left:12px; bottom:34px; padding:5px 10px; font-size:12px; font-variant-numeric:tabular-nums; }
-.loading #where::after { content:" · loading…"; color:#9ad4ff; }
+.loading #where::after { content:attr(data-loading); color:#9ad4ff; }
 #message { top:50%; left:50%; transform:translate(-50%,-50%); padding:12px 18px; max-width:80vw; pointer-events:none; }
 #absent { top:50%; left:50%; transform:translate(-50%,-50%); padding:20px 26px; width:min(380px,88vw); font-size:15px; }
 #absent h2 { margin:0 0 6px; font-size:19px; }
 #absent p { margin:0 0 12px; }
 #absent p:last-child { display:flex; gap:20px; margin:0; }
-.empty :is(.modes,.go,#where,#help,#credits,#forward,#inspector) { display:none; }
+.empty :is(#veil *,.modes,.go,#where,#help,#credits,#forward,#inspector) { display:none; }
 #forward { display:none; right:18px; bottom:84px; width:68px; height:68px; border-radius:50%; font-size:22px; touch-action:none; user-select:none; -webkit-user-select:none; }
 #help { right:12px; bottom:34px; padding:7px 13px; }
 #help summary { cursor:pointer; list-style:none; text-align:right; }
