@@ -117,8 +117,13 @@ jobs:
   explore:
     needs: build
     concurrency:
-      group: site-explore-${{ github.ref }}
+      group: site-explore-${{ github.ref }}-${{ matrix.part }}
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+    # Software drawing is slow, so each part gets a machine.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [desktop, phone, inspector, cache]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -134,7 +139,7 @@ jobs:
       - run: pnpm exec playwright install --with-deps chromium-headless-shell
       - run: cargo run --locked --release -p map-builder -- fixture --cache "$RUNNER_TEMP/town"
       - name: Explore a made-up town, and a site without a map
-        run: node scripts/check-explore.mjs "$RUNNER_TEMP/town/maps"
+        run: node scripts/check-explore.mjs "$RUNNER_TEMP/town/maps" --only=${{ matrix.part }}
 
   test:
     concurrency:

@@ -1,6 +1,6 @@
 // Opens `?explore` and `?inspect` in real Chromium, without a map and with
 // the made-up town of `map-builder fixture` (docs/maps.md § Look at it).
-//   node scripts/check-explore.mjs STORE [--site=URL]
+//   node scripts/check-explore.mjs STORE [--site=URL] [--only=desktop|phone|inspector|cache]
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -12,7 +12,10 @@ import { mapFile } from "./capture-plan.mjs";
 import { flags, launchWith } from "./replay-page.mjs";
 
 const [store] = process.argv.slice(2).filter((a) => !a.startsWith("--"));
-if (!store) throw Error("Usage: node scripts/check-explore.mjs STORE [--site=URL]");
+if (!store) throw Error("Usage: node scripts/check-explore.mjs STORE [--site=URL] [--only=PART]");
+const PARTS = ["desktop", "phone", "inspector", "cache"], only = flags(process.argv)("only");
+if (only && !PARTS.includes(only)) throw Error(`--only is one of ${PARTS.join(", ")}`);
+const part = (name) => !only || only === name;
 const at = flags(process.argv)("site");
 const server = at ? undefined : await preview({ preview: { host: "127.0.0.1", port: 0 } });
 const site = at ?? server.resolvedUrls.local[0];
@@ -77,141 +80,156 @@ async function rests(page, least, most) {
 }
 
 try {
-  // As on a site whose map isn't published. It appears without a reload.
-  const page = await open("?map", { viewport: { width: 640, height: 400 } });
-  await page.getByText("No map here yet").waitFor();
-  assert.equal(new URL(page.url()).search, "?explore");
-  assert(!(await page.locator("#message").isVisible()) && !(await page.locator(".modes").isVisible()));
-  await shoot(page, "absent");
+  if (part("desktop")) {
+    // As on a site whose map isn't published. It appears without a reload.
+    const page = await open("?map", { viewport: { width: 640, height: 400 } });
+    await page.getByText("No map here yet").waitFor();
+    assert.equal(new URL(page.url()).search, "?explore");
+    assert(!(await page.locator("#message").isVisible()) && !(await page.locator(".modes").isVisible()));
+    await shoot(page, "absent");
+    published = true;
+    await page.locator("#absent").waitFor({ state: "hidden", timeout: 45_000 });
+    await drawn(page, "town");
+    // It began above and came down by itself.
+    await rests(page, 1.4, 1.8);
+    assert.equal(page.workers().length, 1, "Tiles are decoded in a worker");
+
+    const before = await place(page);
+    await page.keyboard.down("w");
+    await page.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, before.split(" · ")[0]);
+    await page.keyboard.up("w");
+    await page.keyboard.press("4");
+    await rests(page, 500, 1000);
+    await drawn(page, "bird");
+    // A trackpad's pinch comes down on a street, and a ride goes on up there.
+    await page.mouse.move(320, 230);
+    await page.keyboard.down("Control");
+    for (let i = 0; i < 8; i++) await page.mouse.wheel(0, -80);
+    await page.keyboard.up("Control");
+    await rests(page, 1.4, 1.8);
+    await page.keyboard.press("Space");
+    await page.locator("#ride[aria-pressed=true]").waitFor();
+    await page.keyboard.press("3");
+    await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40);
+    await page.locator("#ride[aria-pressed=true]").waitFor();
+    await drawn(page, "ride");
+    if (await page.locator("#ride[aria-pressed=true]").count()) await page.keyboard.press("Space");
+    // Keep aerial imagery offline. The fixture supplies the street coverage.
+    await page.route(url => url.origin !== new URL(site).origin, route => route.fulfill({ status: 204 }));
+    const [lat, lon] = before.split(" · ")[0].split(", ");
+
+    await page.keyboard.press("4");
+    await rests(page, 500, 1000);
+    await page.keyboard.down("Control");
+    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, 80);
+    await page.keyboard.up("Control");
+    await page.waitForURL(url => url.search === "?map" && url.hash.includes("/"));
+    await page.locator("#terrain canvas").first().waitFor();
+    assert.equal(await page.locator("#fly").count(), 0);
+    // A saved aerial view stays there until the user zooms in.
+    await page.goto(new URL(`?map&maps=./maps/#16/${lat}/${lon}/0/0`, site).href);
+    await page.locator("#terrain canvas").first().waitFor();
+    await page.mouse.move(320, 200);
+    await page.mouse.wheel(0, -180);
+    await page.waitForURL(url => url.searchParams.has("explore") && url.searchParams.get("maps") === "./maps/" && url.hash.includes(","));
+    await page.close();
+  }
+
   published = true;
-  await page.locator("#absent").waitFor({ state: "hidden", timeout: 45_000 });
-  await drawn(page, "town");
-  // It began above and came down by itself.
-  await rests(page, 1.4, 1.8);
-  assert.equal(page.workers().length, 1, "Tiles are decoded in a worker");
-
-  const before = await place(page);
-  await page.keyboard.down("w");
-  await page.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, before.split(" · ")[0]);
-  await page.keyboard.up("w");
-  await page.keyboard.press("4");
-  await rests(page, 500, 1000);
-  await drawn(page, "bird");
-  // A trackpad's pinch comes down on a street, and a ride goes on up there.
-  await page.mouse.move(320, 230);
-  await page.keyboard.down("Control");
-  for (let i = 0; i < 8; i++) await page.mouse.wheel(0, -80);
-  await page.keyboard.up("Control");
-  await rests(page, 1.4, 1.8);
-  await page.keyboard.press("Space");
-  await page.locator("#ride[aria-pressed=true]").waitFor();
-  await page.keyboard.press("3");
-  await page.waitForFunction(() => Number(/ · (\d+)[\d.]* m up/.exec(document.querySelector("#where").textContent)?.[1]) > 40);
-  await page.locator("#ride[aria-pressed=true]").waitFor();
-  await drawn(page, "ride");
-  if (await page.locator("#ride[aria-pressed=true]").count()) await page.keyboard.press("Space");
-  // Keep aerial imagery offline. The fixture supplies the street coverage.
-  await page.route(url => url.origin !== new URL(site).origin, route => route.fulfill({ status: 204 }));
-  const [lat, lon] = before.split(" · ")[0].split(", ");
-
-  await page.keyboard.press("4");
-  await rests(page, 500, 1000);
-  await page.keyboard.down("Control");
-  for (let i = 0; i < 3; i++) await page.mouse.wheel(0, 80);
-  await page.keyboard.up("Control");
-  await page.waitForURL(url => url.search === "?map" && url.hash.includes("/"));
-  await page.locator("#terrain canvas").first().waitFor();
-  assert.equal(await page.locator("#fly").count(), 0);
-  // A saved aerial view stays there until the user zooms in.
-  await page.goto(new URL(`?map&maps=./maps/#16/${lat}/${lon}/0/0`, site).href);
-  await page.locator("#terrain canvas").first().waitFor();
-  await page.mouse.move(320, 200);
-  await page.mouse.wheel(0, -180);
-  await page.waitForURL(url => url.searchParams.has("explore") && url.searchParams.get("maps") === "./maps/" && url.hash.includes(","));
-  await page.close();
-
-  const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
-  await phone.getByText("Loading the map…").waitFor();
-  await drawn(phone, "phone");
-  await rests(phone, 1.4, 1.8);
-  const was = await place(phone);
-  const { x, y } = await phone.locator("#forward").boundingBox();
-  const touch = await phone.context().newCDPSession(phone);
-  const send = (type, ...touchPoints) => touch.send("Input.dispatchTouchEvent", { type, touchPoints });
-  await send("touchStart", { x: x + 20, y: y + 20 });
-  await phone.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, was.split(" · ")[0]);
-  await send("touchEnd");
-  // A finger to the left turns to the right.
-  await send("touchStart", { x: 200, y: 400 });
-  for (const x of [180, 140, 100]) await send("touchMove", { x, y: 400 });
-  await send("touchEnd");
-  await phone.waitForFunction((was) => Number(/(\d+)°/.exec(document.querySelector("#where").textContent)[1]) > was, Number(/(\d+)°/.exec(was)[1]));
-
-  // One zoom from the street to a bird's view and back, with two fingers.
-  const pinch = async (from, to) => {
-    const at = (d) => [{ x: 195 - d / 2, y: 330 - d / 4, id: 1 }, { x: 195 + d / 2, y: 330 + d / 4, id: 2 }];
-    await send("touchStart", ...at(from));
-    for (let i = 1; i <= 8; i++) await send("touchMove", ...at(from + ((to - from) * i) / 8));
+  if (part("phone")) {
+    const phone = await open("?explore&quality=low", { viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+    await phone.getByText("Loading the map…").waitFor();
+    await drawn(phone, "phone");
+    await rests(phone, 1.4, 1.8);
+    const was = await place(phone);
+    const { x, y } = await phone.locator("#forward").boundingBox();
+    const touch = await phone.context().newCDPSession(phone);
+    const send = (type, ...touchPoints) => touch.send("Input.dispatchTouchEvent", { type, touchPoints });
+    await send("touchStart", { x: x + 20, y: y + 20 });
+    await phone.waitForFunction((was) => document.querySelector("#where").textContent.split(" · ")[0] !== was, was.split(" · ")[0]);
     await send("touchEnd");
-    // Until it no longer glides.
-    for (let last; last !== (last = await place(phone)); ) await phone.waitForTimeout(700);
-  };
-  await rests(phone, 1.4, 1.8);
-  let up = 1.6;
-  for (let i = 0; i < 12 && up < 500; i++) {
-    await pinch(300, 100);
-    const now = await height(phone);
-    assert(now > up, `A pinch went from ${up} to ${now} m`);
-    up = now;
-  }
-  assert(up >= 500, `Only ${up} m up`);
-  await drawn(phone, "bird-touch");
-  for (let i = 0; i < 16 && up > 2; i++) {
-    await pinch(100, 300);
-    up = await height(phone);
-  }
-  await rests(phone, 1.4, 1.8);
-  await drawn(phone, "landed");
-  await phone.locator("#help summary").tap();
-  await phone.getByText("Double-tap").waitFor();
-  await shoot(phone, "touch");
-  await phone.close();
+    // A finger to the left turns to the right.
+    await send("touchStart", { x: 200, y: 400 });
+    for (const x of [180, 140, 100]) await send("touchMove", { x, y: 400 });
+    await send("touchEnd");
+    await phone.waitForFunction((was) => Number(/(\d+)°/.exec(document.querySelector("#where").textContent)[1]) > was, Number(/(\d+)°/.exec(was)[1]));
 
-  const inspector = await open("?inspect&quality=low", { viewport: { width: 900, height: 600 } });
-  await inspector.getByText("Tile borders and ids").click();
-  await inspector.locator("#labels span").first().waitFor();
-  await drawn(inspector, "inspector");
-  await inspector.close();
-
-  // A plain host that says nothing about caching (docs/hosting.md). Routes
-  // like the one above would turn the browser's cache off.
-  let asked = [];
-  const { origin, pathname } = new URL(site);
-  const host = createServer(async (request, response) => {
-    const { pathname: path } = new URL(request.url, origin);
-    if (path.startsWith(`${pathname}maps/`)) {
-      const file = path.slice(pathname.length + 5);
-      asked.push(file);
-      const body = mapFile(store, file);
-      return response.writeHead(body ? 200 : 404).end(body);
+    // One zoom from the street to a bird's view and back, with two fingers.
+    const pinch = async (from, to) => {
+      const at = (d) => [{ x: 195 - d / 2, y: 330 - d / 4, id: 1 }, { x: 195 + d / 2, y: 330 + d / 4, id: 2 }];
+      await send("touchStart", ...at(from));
+      for (let i = 1; i <= 8; i++) await send("touchMove", ...at(from + ((to - from) * i) / 8));
+      await send("touchEnd");
+      // Until it no longer glides.
+      for (let last; last !== (last = await place(phone)); ) await phone.waitForTimeout(700);
+    };
+    await rests(phone, 1.4, 1.8);
+    let up = 1.6;
+    for (let i = 0; i < 12 && up < 500; i++) {
+      // Gently from the roofs up: a glide past 2.5 km would open the aerial map.
+      await pinch(300, up < 150 ? 100 : 200);
+      const now = await height(phone);
+      assert(now > up, `A pinch went from ${up} to ${now} m`);
+      up = now;
     }
-    const page = await fetch(origin + request.url);
-    response.writeHead(page.status, { "Content-Type": page.headers.get("Content-Type") ?? "" }).end(Buffer.from(await page.arrayBuffer()));
-  });
-  await new Promise((ready) => host.listen(0, "127.0.0.1", ready));
-  const visitor = await browser.newPage({ viewport: { width: 640, height: 400 } });
-  const address = `http://127.0.0.1:${host.address().port}${pathname}?explore`;
-  await visitor.goto(address);
-  await drawn(visitor, "elsewhere");
-  await rests(visitor, 1.4, 1.8);
-  assert(asked.some((path) => path.startsWith("objects/")));
-  asked = [];
-  await visitor.goto(address);
-  await drawn(visitor, "again");
-  await rests(visitor, 1.4, 1.8);
-  assert.deepEqual([...new Set(asked)], ["channels/rolling.pb"], "The browser keeps what never changes");
-  await visitor.close();
-  host.close();
+    assert(up >= 500, `Only ${up} m up`);
+    await drawn(phone, "bird-touch");
+    for (let i = 0; i < 16 && up > 2; i++) {
+      await pinch(100, 300);
+      up = await height(phone);
+    }
+    await rests(phone, 1.4, 1.8);
+    await drawn(phone, "landed");
+    await phone.locator("#help summary").tap();
+    await phone.getByText("Double-tap").waitFor();
+    await shoot(phone, "touch");
+    await phone.close();
+  }
+
+  if (part("inspector")) {
+    const inspector = await open("?inspect&quality=low", { viewport: { width: 900, height: 600 } });
+    await inspector.getByText("Tile borders and ids").click();
+    await inspector.locator("#labels span").first().waitFor();
+    await drawn(inspector, "inspector");
+    await inspector.close();
+  }
+
+  if (part("cache")) {
+    // A plain host that says nothing about caching (docs/hosting.md). Routes
+    // like the one above would turn the browser's cache off.
+    let asked = [];
+    const { origin, pathname } = new URL(site);
+    const host = createServer(async (request, response) => {
+      const { pathname: path } = new URL(request.url, origin);
+      if (path.startsWith(`${pathname}maps/`)) {
+        const file = path.slice(pathname.length + 5);
+        asked.push(file);
+        const body = mapFile(store, file);
+        return response.writeHead(body ? 200 : 404).end(body);
+      }
+      const page = await fetch(origin + request.url);
+      response.writeHead(page.status, { "Content-Type": page.headers.get("Content-Type") ?? "" }).end(Buffer.from(await page.arrayBuffer()));
+    });
+    await new Promise((ready) => host.listen(0, "127.0.0.1", ready));
+    const visitor = await browser.newPage({ viewport: { width: 640, height: 400 } });
+    const kept = new Set();
+    visitor.on("requestfinished", (request) => kept.add(new URL(request.url()).pathname.split("/maps/")[1]));
+    const address = `http://127.0.0.1:${host.address().port}${pathname}?explore`;
+    await visitor.goto(address);
+    await drawn(visitor, "elsewhere");
+    await rests(visitor, 1.4, 1.8);
+    // Which tiles a visit gets to depends on its pace, so only those it had count.
+    const had = new Set([...kept].filter((path) => path?.startsWith("objects/")));
+    assert(had.size && asked.some((path) => had.has(path)));
+    asked = [];
+    await visitor.goto(address);
+    await drawn(visitor, "again");
+    await rests(visitor, 1.4, 1.8);
+    assert(asked.includes("channels/rolling.pb"));
+    assert.deepEqual(asked.filter((path) => had.has(path)), [], "The browser keeps what never changes");
+    await visitor.close();
+    host.close();
+  }
   console.log("The explorer and the inspector work.");
 } finally {
   await browser.close();
