@@ -164,7 +164,7 @@ impl Store {
 
     /// Without listing it.
     pub fn download<D: Digest>(&self, full: &Path, url: &str, check: Check) -> Result<Option<(String, u64)>, Error> {
-        self.request(url, |body| {
+        self.request(url, None, |body| {
             let (pending, mut file) = Pending::new(full)?;
             let (digest, bytes) = copy::<D>(body, &mut file).map_err(Error::at(url))?;
             match check {
@@ -182,18 +182,31 @@ impl Store {
     }
 
     pub fn json(&self, url: &str) -> Result<serde_json::Value, Error> {
-        self.request(url, |body| serde_json::from_reader(body).map_err(Error::at(url)))?.ok_or_else(|| Error(format!("{url}: not found")))
+        self.request(url, None, |body| serde_json::from_reader(body).map_err(Error::at(url)))?.ok_or_else(|| Error(format!("{url}: not found")))
+    }
+
+    /// A slice of a large published archive. Never read the whole file
+    /// into memory if the server ignores the Range header.
+    pub fn range(&self, url: &str, range: &str) -> Result<Vec<u8>, Error> {
+        self.request(url, Some(range), |body| {
+            let mut bytes = Vec::new();
+            body.read_to_end(&mut bytes).map_err(Error::at(url))?;
+            Ok(bytes)
+        })?.ok_or_else(|| Error(format!("{url}: not found")))
     }
 
     /// None for a 404. Outages and broken transfers are tried again.
-    fn request<T>(&self, url: &str, mut read: impl FnMut(&mut dyn Read) -> Result<T, Error>) -> Result<Option<T>, Error> {
+    fn request<T>(&self, url: &str, range: Option<&str>, mut read: impl FnMut(&mut dyn Read) -> Result<T, Error>) -> Result<Option<T>, Error> {
+        let expected = if range.is_some() { 206 } else { 200 };
         let mut last = Error(String::new());
         for attempt in 0..TRIES {
             if attempt > 0 { std::thread::sleep(PAUSE * (1 << (attempt - 1))); }
-            match self.agent.get(url).call() {
+            let mut request = self.agent.get(url);
+            if let Some(range) = range { request = request.header("Range", range); }
+            match request.call() {
                 Err(e) => last = Error(format!("{url}: {e}")),
                 Ok(response) => match response.status().as_u16() {
-                    200 => match read(&mut response.into_body().into_reader()) {
+                    code if code == expected => match read(&mut response.into_body().into_reader()) {
                         Ok(value) => return Ok(Some(value)),
                         Err(e) => last = e,
                     },

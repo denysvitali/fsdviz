@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extracts, plan } from "./maps-plan.mjs";
+import { plan } from "./maps-plan.mjs";
 
 const parts = (name) => ({ "ch-big": 3, "ch-lugano": 1 })[name] ?? (() => { throw Error(`No ${name}`); })();
 const says = (...messages) => plan({ messages }, parts);
@@ -29,19 +29,4 @@ describe("maps-plan", () => {
   it("refuses what could end up in a shell or doesn't exist", () => {
     for (const line of ["publish ch-lugano;id", "publish $(id)", "publish ../x", "rollback x", "publish ch-nowhere", "erase ch-big"]) expect(() => says(`Maps: ${line}`)).toThrow();
   });
-});
-
-it("pins one survey download for all parts and regions of a canton", () => {
-  const asset = { href: "https://geodienste.ch/downloads/shapefile/av/TI/deu/av_TI_shp_lv95.zip", md5: "a".repeat(32) };
-  let calls = 0;
-  const catalogue = (url) => {
-    calls++;
-    expect(url).toBe("https://geodienste.ch/stac/collections/av/items/av-TI");
-    return { assets: { shapefile_zip: asset } };
-  };
-  const files = extracts(["ch-lugano", "ch-ticino-south@1/12", "ch-ticino-south@2/12"], catalogue);
-  expect(calls).toBe(1);
-  expect(files).toContain(`${asset.md5} ${asset.href}`);
-  asset.href = "https://example.org/another.zip";
-  expect(() => extracts(["ch-lugano"], catalogue)).toThrow("Invalid land survey");
 });

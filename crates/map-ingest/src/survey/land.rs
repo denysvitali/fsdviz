@@ -1,6 +1,6 @@
-//! The cantonal MOpublic land cover layer, distributed as one shapefile.
+//! Swiss cadastral surveys (DM.01-AV-CH), one ZIP per municipality.
 //! Keep only the polygons around this region's roads in the offline lock.
-use super::{area, unzip, window};
+use super::{archive, area, window};
 use crate::areas::{Item, Place};
 use crate::cache::{self, Check, Store};
 use crate::crs::Crs;
@@ -8,54 +8,107 @@ use crate::{Error, SourceInfo};
 use map_core::Frame;
 use map_format::TileId;
 use sha2::{Digest, Sha256};
-use shapefile::{dbase, Polygon, PolygonRing};
-use std::io::{Cursor, Read};
+use shapefile::{dbase, Polygon, PolygonRing, PolygonZ};
+use std::collections::BTreeSet;
+use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
 type Area = (String, Vec<Vec<Place>>);
+type Window = ([i64; 4], (f64, f64));
+
+const BOUNDARIES: &str = "https://data.geo.admin.ch/ch.swisstopo.swissboundaries3d/swissboundaries3d_2026-01/swissboundaries3d_2026-01_2056_5728.shp.zip";
+const SHA: &str = "a467d7eec8395d746253c68095c75a2540b52064bc83a6b35cf101efb625733d";
+const SURVEY: &str = "https://api3.geo.admin.ch/featureattachments/ch.swisstopo-vd.amtliche-vermessung/DM01AVCH24D/SHP";
 
 fn path(region: &str, id: &str) -> String {
     format!("regions/{region}/{id}.json")
 }
 
-pub(super) fn fetch(store: &Store, id: &str, credit: &str, region: &str, units: &[TileId]) -> Result<SourceInfo, Error> {
-    let canton = id[3..].to_ascii_uppercase();
-    let name = format!("av_{canton}_shp_lv95.zip");
-    let url = format!("https://geodienste.ch/downloads/shapefile/av/{canton}/deu/{name}");
-    let archive = store.root.join("archives").join(name);
-    if !archive.exists() && store.download::<Sha256>(&archive, &url, Check::Starts(b"PK"))?.is_none() {
-        return Err(Error(format!("{url}: not found")));
+fn nearby(windows: &[Window], left: f64, bottom: f64, right: f64, top: f64) -> Option<(f64, f64)> {
+    windows.iter().find(|([w, s, e, n], _)| {
+        left <= *e as f64 && bottom <= *n as f64 && right >= *w as f64 && top >= *s as f64
+    }).map(|&(_, near)| near)
+}
+
+/// The boundary layer supplies the identifiers, including any municipalities
+/// that only touch a unit's margin. No addresses or parcel queries.
+fn municipalities(store: &Store, canton: &str, windows: &[Window]) -> Result<BTreeSet<u32>, Error> {
+    let number = match canton {
+        "ZH" => 1, "BE" => 2, "TI" => 21,
+        _ => return Err(Error(format!("Unknown canton {canton}"))),
+    };
+    let path = store.root.join("survey/swissboundaries3d-2026-01.zip");
+    if !cache::hash::<Sha256>(&path).is_ok_and(|h| h.0 == SHA) && store.download::<Sha256>(&path, BOUNDARIES, Check::Sha256(SHA))?.is_none() {
+        return Err(Error(format!("{BOUNDARIES}: not found")));
     }
-    let data = std::fs::read(&archive).map_err(Error::at(&archive))?;
+    let data = std::fs::read(&path).map_err(Error::at(&path))?;
     let layer = |suffix| {
-        let name = format!("shapefiles/av/lcsf.{suffix}");
-        let mut file = unzip(&data, &name).ok_or_else(|| Error(format!("{}: missing {name}", archive.display())))?;
+        let name = format!("swissBOUNDARIES3D_1_5_TLM_HOHEITSGEBIET.{suffix}");
+        let mut file = archive::unzip(&data, &name).ok_or_else(|| Error(format!("{}: missing {name}", path.display())))?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(Error::at(&archive))?;
+        file.read_to_end(&mut bytes).map_err(Error::at(&path))?;
         Ok::<_, Error>(Cursor::new(bytes))
     };
-    let shapes = shapefile::ShapeReader::new(layer("shp")?).map_err(Error::at(&archive))?;
-    let fields = dbase::Reader::new(layer("dbf")?).map_err(Error::at(&archive))?;
-    drop(data);
+    let shapes = shapefile::ShapeReader::new(layer("shp")?).map_err(Error::at(&path))?;
+    let fields = dbase::Reader::new(layer("dbf")?).map_err(Error::at(&path))?;
     let mut reader = shapefile::Reader::new(shapes, fields);
-    let windows: Vec<_> = units.iter().map(|&u| (window(u), Frame::new(u).unproject(map_core::P::ZERO))).collect();
-    let mut areas = vec![];
-    for row in reader.iter_shapes_and_records_as::<Polygon, dbase::Record>() {
-        let (shape, record) = row.map_err(Error::at(&archive))?;
-        let Some(dbase::FieldValue::Character(Some(class))) = record.get("Art") else { continue };
+    let mut ids = BTreeSet::new();
+    for entry in reader.iter_shapes_and_records_as::<PolygonZ, dbase::Record>() {
+        let (shape, record) = entry.map_err(Error::at(&path))?;
+        let b = shape.bbox();
+        if nearby(windows, b.min.x, b.min.y, b.max.x, b.max.y).is_none() { continue; }
+        if !matches!(record.get("OBJEKTART"), Some(dbase::FieldValue::Character(Some(kind))) if kind == "Gemeindegebiet") { continue; }
+        if !matches!(record.get("KANTONSNUM"), Some(dbase::FieldValue::Numeric(Some(n))) if *n == f64::from(number)) { continue; }
+        let Some(dbase::FieldValue::Numeric(Some(id))) = record.get("BFS_NUMMER") else { return Err(Error("Missing municipality number".into())) };
+        ids.insert(*id as u32);
+    }
+    Ok(ids)
+}
+
+/// Read only ART_TXT. A blank polygon can have "-" in the numeric
+/// QUALITAET column, which is invalid as a number even for an empty row.
+struct LandCover(Option<String>);
+const CLASS: usize = 7;
+
+impl dbase::ReadableRecord for LandCover {
+    fn read_using<R: Read + Seek, M: Read + Seek>(fields: &mut dbase::FieldIterator<R, M>) -> Result<Self, dbase::FieldError> {
+        for _ in 0..CLASS { fields.skip_next_field()?; }
+        Ok(Self(fields.read_next_field_as()?.value))
+    }
+}
+
+fn collect(store: &Store, url: &str, windows: &[Window], areas: &mut Vec<Area>) -> Result<(), Error> {
+    let [shp, dbf] = archive::layer(store, url, "de/Bo_BoFlaeche_A")?;
+    let shapes = shapefile::ShapeReader::new(shp).map_err(Error::at(url))?;
+    let fields = dbase::Reader::new(dbf).map_err(Error::at(url))?;
+    if fields.fields().get(CLASS).map(|f| f.name()) != Some("ART_TXT") {
+        return Err(Error(format!("{url}: unexpected land cover fields")));
+    }
+    let mut reader = shapefile::Reader::new(shapes, fields);
+    for row in reader.iter_shapes_and_records_as::<Polygon, LandCover>() {
+        let (shape, LandCover(class)) = row.map_err(Error::at(url))?;
+        let Some(class) = class else { continue };
         let surface = match class.as_str() {
-            "Strasse_Weg" => "road",
-            "Trottoir" => "walk",
-            "Verkehrsinsel" => "island",
-            "Gewaesser_stehendes" => "lake",
+            "befestigt.Strasse_Weg" => "road",
+            "befestigt.Trottoir" => "walk",
+            "befestigt.Verkehrsinsel" => "island",
+            "Gewaesser.stehendes" => "lake",
             _ => continue,
         };
         let b = shape.bbox();
-        if let Some(&(_, near)) = windows.iter().find(|([w, s, e, n], _)| {
-            b.min.x <= *e as f64 && b.max.x >= *w as f64 && b.min.y <= *n as f64 && b.max.y >= *s as f64
-        }) {
-            polygons(&mut areas, surface, &shape, near)?;
+        if let Some(near) = nearby(windows, b.min.x, b.min.y, b.max.x, b.max.y) {
+            polygons(areas, surface, &shape, near)?;
         }
+    }
+    Ok(())
+}
+
+pub(super) fn fetch(store: &Store, id: &str, credit: &str, region: &str, units: &[TileId]) -> Result<SourceInfo, Error> {
+    let canton = id[3..].to_ascii_uppercase();
+    let windows: Vec<_> = units.iter().map(|&u| (window(u), Frame::new(u).unproject(map_core::P::ZERO))).collect();
+    let mut areas = vec![];
+    for bfs in municipalities(store, &canton, &windows)? {
+        collect(store, &format!("{SURVEY}/{canton}/{bfs}.zip"), &windows, &mut areas)?;
     }
     if !units.is_empty() && !areas.iter().any(|(kind, _)| kind == "road") {
         return Err(Error(format!("{region}: {id} has no road polygons")));
@@ -65,8 +118,9 @@ pub(super) fn fetch(store: &Store, id: &str, credit: &str, region: &str, units: 
     cache::write(&store.root.join(&path), &bytes)?;
     store.made(&path)?;
     Ok(SourceInfo {
-        id: id.into(), version: cache::hex(&Sha256::digest(&bytes)[..6]), credit: format!("{credit}, via geodienste.ch"),
-        license: "https://geodienste.ch/services/av/info".into(), url,
+        id: id.into(), version: cache::hex(&Sha256::digest(&bytes)[..6]), credit: format!("{credit}, swissBOUNDARIES3D © swisstopo"),
+        license: "https://data.geo.admin.ch/ch.swisstopo-vd.amtliche-vermessung/data.zip".into(),
+        url: "https://data.geo.admin.ch/ch.swisstopo-vd.amtliche-vermessung/meta.txt".into(),
     })
 }
 

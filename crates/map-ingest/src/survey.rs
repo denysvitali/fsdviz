@@ -9,9 +9,10 @@ use map_format::TileId;
 use md5::Md5;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::Path;
 
+mod archive;
 mod land;
 
 const CANTONS: [(&str, &str); 3] = [
@@ -141,7 +142,7 @@ fn fetch_register(store: &Store, id: &str, canton: &str, region: &str, units: &[
         return Err(Error(format!("{url}: not found")));
     }
     let bytes = std::fs::read(&archive).map_err(Error::at(&archive))?;
-    let table = unzip(&bytes, "gebaeude_batiment_edificio.csv").ok_or_else(|| Error(format!("{}: unexpected content", archive.display())))?;
+    let table = archive::unzip(&bytes, "gebaeude_batiment_edificio.csv").ok_or_else(|| Error(format!("{}: unexpected content", archive.display())))?;
     let windows: Vec<_> = units.iter().map(|u| window(*u)).collect();
     let (rows, date) = select(std::io::BufReader::new(table), |e, n| {
         windows.iter().any(|w| (w[0] as f64..w[2] as f64).contains(&e) && (w[1] as f64..w[3] as f64).contains(&n))
@@ -153,29 +154,6 @@ fn fetch_register(store: &Store, id: &str, canton: &str, region: &str, units: &[
         id: id.into(), version: date, credit: "Federal Register of Buildings and Dwellings © Federal Statistical Office".into(),
         license: "https://www.housing-stat.ch/en/data/supply/public.html".into(), url,
     })
-}
-
-/// A file within a ZIP archive.
-fn unzip<'a>(zip: &'a [u8], name: &str) -> Option<Box<dyn Read + 'a>> {
-    let short = |at: usize| Some(usize::from(u16::from_le_bytes(zip.get(at..at + 2)?.try_into().ok()?)));
-    let long = |at: usize| Some(u32::from_le_bytes(zip.get(at..at + 4)?.try_into().ok()?) as usize);
-    // The directory is at the end, before a comment.
-    let end = (0..zip.len().saturating_sub(21)).rev().take(1 << 16).find(|&i| zip[i..].starts_with(b"PK\x05\x06"))?;
-    let mut at = long(end + 16)?;
-    for _ in 0..short(end + 10)? {
-        let (method, size, length, start) = (short(at + 10)?, long(at + 20)?, short(at + 28)?, long(at + 42)?);
-        if zip.get(at + 46..at + 46 + length)? == name.as_bytes() {
-            let data = start + 30 + short(start + 26)? + short(start + 28)?;
-            let data = zip.get(data..data + size)?;
-            return match method {
-                0 => Some(Box::new(data)),
-                8 => Some(Box::new(flate2::read::DeflateDecoder::new(data))),
-                _ => None,
-            };
-        }
-        at += 46 + length + short(at + 30)? + short(at + 32)?;
-    }
-    None
 }
 
 const COLUMNS: [&str; 7] = ["EGID", "GKODE", "GKODN", "GASTW", "GBAUJ", "GSTAT", "GBAUP"];
@@ -274,24 +252,5 @@ mod tests {
         let items = read_register(&temp.0.join("a.tsv")).unwrap();
         assert_eq!(items[1].id, Id::new(Kind::Survey, 9));
         assert_eq!((items[1].tags["building:levels"].as_str(), items[1].tags["start_date"].as_str()), ("5", "1931"));
-    }
-
-    #[test]
-    fn finds_a_file_in_an_archive() {
-        // Stored, with an empty name before it.
-        let entry = |name: &str, data: &str, at: u32| {
-            let (n, d) = (name.len() as u16, data.len() as u32);
-            let local = [b"PK\x03\x04", &[0; 14][..], &d.to_le_bytes(), &d.to_le_bytes(), &n.to_le_bytes(), &[0; 2], name.as_bytes(), data.as_bytes()].concat();
-            let central = [b"PK\x01\x02", &[0; 16][..], &d.to_le_bytes(), &d.to_le_bytes(), &n.to_le_bytes(), &[0; 12], &at.to_le_bytes(), name.as_bytes()].concat();
-            (local, central)
-        };
-        let (a, ca) = entry("a", "xx", 0);
-        let (b, cb) = entry("b.csv", "hello", a.len() as u32);
-        let start = (a.len() + b.len()) as u32;
-        let zip = [a, b, ca, cb, b"PK\x05\x06".to_vec(), vec![0; 4], vec![2, 0, 2, 0], vec![0; 4], start.to_le_bytes().to_vec(), vec![0; 2]].concat();
-        let mut text = String::new();
-        unzip(&zip, "b.csv").unwrap().read_to_string(&mut text).unwrap();
-        assert_eq!(text, "hello");
-        assert!(unzip(&zip, "c").is_none());
     }
 }

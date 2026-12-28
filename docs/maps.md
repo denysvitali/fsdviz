@@ -37,7 +37,7 @@ map inspect 16/34397/23314
 
 Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP_CACHE`. Never keep them in the checkout. `map fixture` builds a made-up town without any download. A build redoes a unit when its sources or the compiler changed.
 
-Configured road surveys and aerial photos are required. A failed fetch stops publication and leaves the last snapshot online. The Swiss survey comes from the [cantonal MOpublic downloads](https://geodienste.ch/services/av/info). The workflow checks the archive against the catalogue once per canton. Each region keeps only the nearby land cover polygons in its offline cache.
+Configured road surveys and aerial photos are required. A failed fetch stops publication and leaves the last snapshot online. For Swiss roads, swissBOUNDARIES3D identifies the municipalities around each unit. The importer reads the land cover layer from their [official survey archives](https://data.geo.admin.ch/ch.swisstopo-vd.amtliche-vermessung/meta.txt) with HTTP range requests and checks both files against the ZIP directory. Each region keeps only the nearby land cover polygons in its offline cache.
 
 OpenStreetMap supplies the road graph and lane tags. Surveyed polygons locate the kerbs, including the full curve at a junction. A wide street alone cannot add a lane. For a Swiss bus lane continuing into the middle of a street, the compiler checks the adjoining way, consistent kerb widths and both dividers in the aerial photo. At crossings it traces painted islands and rows of give-way triangles before looking for arrows and stop lines.
 
