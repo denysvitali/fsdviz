@@ -19,6 +19,8 @@ mod terraces;
 mod tolls;
 mod wires;
 
+pub use street::is_noise_screen;
+
 use crowd::Crowd;
 use index::{Blocks, Segments};
 use map_core::{Environment, Frame, Ground, Inputs, Polygon, Prop, Road, Roads, Shape, Structure, P};

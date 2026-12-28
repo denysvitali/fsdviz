@@ -197,6 +197,22 @@ fn racks(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
     }
 }
 
+/// Explicit acoustic screen tags shared by placement and the mesh builder.
+/// Some ways have just the wall subtype. A gate in such a wall can carry
+/// the same subtype, and a noise tag on a road doesn't locate a screen.
+pub fn is_noise_screen(f: &Feature) -> bool {
+    let acoustic = |key| one_of(f, key, &["noise_barrier", "sound_barrier", "noise_wall", "sound_wall", "noise_protection", "acoustic_barrier"]);
+    if acoustic("barrier") { return true; }
+    match f.tag("barrier") {
+        None => acoustic("wall") && f.tag("highway").is_none() && f.tag("railway").is_none() && !yes(f, "building"),
+        Some("wall" | "retaining_wall" | "jersey_barrier" | "fence" | "yes") => {
+            acoustic("wall") || f.is("noise_barrier", "yes") || f.is("man_made", "noise_reduction")
+                || f.is("barrier", "fence") && acoustic("fence_type")
+        }
+        _ => false,
+    }
+}
+
 /// Material, height and thickness.
 fn barrier(f: &Feature) -> Option<(Material, f64, f64)> {
     let (material, height, thickness) = match f.tag("barrier")? {
@@ -262,4 +278,27 @@ pub fn barriers(site: &Site, props: &mut Vec<Prop>) -> Vec<Barrier> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_screens_need_their_own_geometry_and_leave_the_gate_open() {
+        let screen = |tags: &str| crate::is_noise_screen(&Feature {
+            id: map_core::Id::new(map_core::Kind::OsmWay, 1), source: 0, evidence: Evidence::Mapped,
+            tags: tags.split_whitespace().filter_map(|t| t.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect(),
+            geometry: Geometry::Line(vec![(1, P::ZERO), (2, P::X * 20.)]),
+        });
+        for tags in ["barrier=wall wall=noise_barrier", "barrier=noise_barrier", "wall=noise_barrier", "barrier=sound_barrier",
+            "wall=noise_protection", "barrier=retaining_wall wall=noise_barrier", "barrier=fence fence_type=sound_barrier",
+            "barrier=wall noise_barrier=yes", "barrier=wall man_made=noise_reduction"] {
+            assert!(screen(tags), "{tags}");
+        }
+        for tags in ["barrier=wall", "noise_barrier=hedge_bank", "barrier=gate wall=noise_barrier", "barrier=construction wall=noise_barrier",
+            "highway=motorway noise_barrier=yes", "highway=motorway wall=noise_barrier", "barrier=no wall=noise_barrier"] {
+            assert!(!screen(tags), "{tags}");
+        }
+    }
 }
