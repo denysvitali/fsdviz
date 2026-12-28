@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run by maps.yml in a fresh checkout. Only the channel and the Pages copy
+# Run by maps.yml beside the map-builder binary. Only the channel and the Pages copy
 # move. An inventory named by the channel lets the next build retrieve both
 # snapshots without also downloading abandoned uploads.
 set -euo pipefail
