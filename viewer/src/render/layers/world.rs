@@ -1,10 +1,12 @@
 //! Opens the map's world and keeps it around the car (render/world.rs). The
 //! first layer: the others ask [`Renderer::mapped`] whether they are needed.
+use crate::analysis::forecast::{current_forecast, samples};
 use crate::render::camera::Lens;
 use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
 use crate::render::quality::{Quality, SceneryDetail};
 use crate::render::renderer::Renderer;
 use crate::render::world::{Moment, Opening};
+use glam::Vec2;
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
@@ -31,6 +33,15 @@ impl Patience {
             (self.level, self.since) = ((self.level + 1).min(2), None);
         }
     }
+}
+
+/// The planned path 40 m on, or where it ends before, in the scene. A path too
+/// short to be hidden doesn't count.
+fn planned(f: &Frame) -> Option<Vec2> {
+    let (_, plan) = current_forecast(f.log, f.time)?;
+    let path = samples(plan);
+    let p = path.iter().find(|p| p.meters >= 40.).or(path.last()).filter(|p| p.meters > 8.)?;
+    Some(Vec2::new(p.x as f32, p.z as f32))
 }
 
 #[derive(Default)]
@@ -86,6 +97,7 @@ impl SceneLayer for WorldLayer {
         if let (Some(geo), Some(pose)) = (&geo, f.pose.as_ref().filter(|p| p.heading.is_finite())) {
             changed |= world.watch(r, geo, f.log, f.time, pose);
         }
+        changed |= world.heads(planned(f), !f.playing);
         #[cfg(target_arch = "wasm32")]
         STATUS.with_borrow_mut(|s| if crate::render::trace::on() { *s = world.status(); });
         changed |= r.camera.see(if world.shown() { Lens::HILLS } else { Lens::FAR });

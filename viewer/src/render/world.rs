@@ -62,6 +62,9 @@ const BELOW: f32 = 0.12;
 /// Places are looked up in Mercator coordinates of this level.
 const LAID: u8 = 16;
 
+/// How far leaves open that hide the planned path. The tree stays.
+const PARTED: f32 = 0.8;
+
 /// No road is steeper.
 const STEEP: f32 = 0.3;
 
@@ -323,6 +326,9 @@ pub struct World {
     now: f64,
     /// Milliseconds since the frame before.
     passed: f64,
+    /// Where the car plans to be, x and z of the scene, and how far the leaves
+    /// above the way there have opened, 0 to 1.
+    pub path: Vec3,
     /// The samples its pipelines were made for.
     samples: u32,
 }
@@ -340,7 +346,7 @@ impl World {
         Self {
             watch: Default::default(), estimate: None, seen: (seen.clone(), seen.create_view(&Default::default())), seen_at: [[0.; 4]; 2], stripes: 0,
             map, renderer, ground: Ground::default(), waiting: VecDeque::new(), draw: vec![], field: None, laying: None, stale: false,
-            place: None, source: None, ahead: None, towns: Default::default(), matched: None, trail: Trail::new(), hidden: false, buried_since: None, ends: false, went: None, fine_since: None, looked: f64::NAN, shown: false, dressed: false, now: 0., passed: 0., samples: target.samples,
+            place: None, source: None, ahead: None, towns: Default::default(), matched: None, trail: Trail::new(), hidden: false, buried_since: None, ends: false, went: None, fine_since: None, looked: f64::NAN, shown: false, dressed: false, now: 0., passed: 0., path: Vec3::ZERO, samples: target.samples,
         }
     }
 
@@ -731,6 +737,19 @@ impl World {
         }).to_string()
     }
 
+    /// Where the car plans to be. Leaves open and close over some frames, or at
+    /// once where nobody watches. True if that changed.
+    pub fn heads(&mut self, to: Option<Vec2>, at_once: bool) -> bool {
+        /// Milliseconds.
+        const EASE: f64 = 400.;
+        let step = if at_once { 1. } else { (self.passed / EASE) as f32 };
+        let to = match to {
+            Some(p) => p.extend((self.path.z + step).min(1.)),
+            None => self.path.truncate().extend((self.path.z - step).max(0.)),
+        };
+        std::mem::replace(&mut self.path, to) != to
+    }
+
     /// Whether this picture isn't finished.
     pub fn unfinished(&self) -> bool {
         self.shown() && !self.renderer.settled()
@@ -768,6 +787,7 @@ impl World {
             seen: self.seen_at,
             sight: scene.focus.map_or(glam::Vec4::ZERO, |(at, reach)| back.transform_vector3(at - eye).extend(reach)),
             cut: [if scene.focus.is_some() { (self.enclosed() * 4.).min(1.) } else { 0. }, 2.7, 30.],
+            path: if scene.focus.is_some() { glam::vec4(self.path.x, scene.climb, self.path.y, self.path.z * PARTED) } else { glam::Vec4::ZERO },
             sky: uniform.solar[3] > 0.5,
         });
         let above = (eye.y - scene.ground).max(0.5);
@@ -821,6 +841,8 @@ pub struct Seen {
     pub ground: f32,
     /// What nothing may hide, and how wide a gap it needs.
     pub focus: Option<(Vec3, f32)>,
+    /// The road at [`World::path`] lies so much higher than at the car.
+    pub climb: f32,
 }
 
 /// The scene's light, as the map's materials take it. [`Light::DAY`] is what they

@@ -41,7 +41,7 @@ struct Frame {
     pool: vec4f,
     // Of a host (host.rs): to its scene, to its map of shadows from there, its
     // car's front, rear, headlamps and brakes, its picture of what its car saw,
-    // where nothing may stand in the way, and a texel of its shadows, how far
+    // where nothing may stand in the way, where it is going, and a texel of its shadows, how far
     // the ground lies lower, 1 with a host or 2 with its sky, the depth of the
     // sky.
     scene: mat4x4f,
@@ -51,6 +51,7 @@ struct Frame {
     sight: vec4f,
     // How far what is above the car opens, from which height, and how far around.
     cut: vec4f,
+    path: vec4f,
     host: vec4f,
 }
 
@@ -116,6 +117,26 @@ fn opened(rel: vec3f, wide: f32) -> f32 {
         share = max(share, over * frame.cut.x * smoothstep(0.0, 0.5, at.y - frame.cut.y - 0.12 * away) * (1.0 - smoothstep(0.8, 1.0, away / frame.cut.z)));
     }
     return share;
+}
+
+// How far leaves open to show the road that the host's car is about to take:
+// those between it and the eye, well above it. It leaves the car straight on
+// and bends towards `path`.
+fn parted(rel: vec3f) -> f32 {
+    if (frame.path.w <= 0.0) { return 0.0; }
+    let to = frame.path.xyz;
+    let far = length(to.xz);
+    let slope = to.y * to.xz / (far * far);
+    let eye = frame.scene[3].xyz;
+    let at = (frame.scene * vec4f(rel, 1.0)).xyz;
+    // Above the road, as that climbs.
+    let up = at.y - dot(slope, at.xz);
+    let above = eye.y - dot(slope, eye.xz);
+    if (up < 2.5 || above <= up + 0.01) { return 0.0; }
+    let p = mix(eye.xz, at.xz, above / (above - up));
+    let s = -p.y / max(-to.z, 0.5 * far);
+    let off = abs(p.x - to.x * s * s);
+    return frame.path.w * (1.0 - smoothstep(3.0, 5.0, off)) * smoothstep(-0.1, 0.05, s) * (1.0 - smoothstep(0.9, 1.1, s)) * smoothstep(2.5, 3.5, up);
 }
 
 // Even grain without a pattern (interleaved gradient noise).

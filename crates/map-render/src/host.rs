@@ -56,6 +56,9 @@ pub struct Host {
     /// How far to open what lies above its car, 0 to 1, from which height on, and
     /// how far around, metres of its scene.
     pub cut: [f32; 3],
+    /// Where its car is about to be, some 40 m on in its scene, and how far leaves
+    /// that hide the road up to there open, 0 to 1.
+    pub path: Vec4,
     /// The host draws the sky above the horizon, after the map: the land below
     /// it lies a hair in front of the farthest depth.
     pub sky: bool,
@@ -111,6 +114,7 @@ pub(crate) struct Uniform {
     seen: [[f32; 4]; 2],
     sight: [f32; 4],
     cut: [f32; 4],
+    path: [f32; 4],
     /// A texel of its shadows, metres the ground lies lower, whether there is a host
     /// and draws its sky, depth of the sky.
     misc: [f32; 4],
@@ -120,10 +124,10 @@ impl Uniform {
     pub fn new(host: Option<&Host>, depth: Depth) -> Self {
         let zero = [0.; 4];
         let Some(h) = host else {
-            return Self { scene: Mat4::ZERO, throws: Mat4::ZERO, beam: zero, seen: [zero; 2], sight: zero, cut: zero, misc: [0., 0., 0., depth.far()] };
+            return Self { scene: Mat4::ZERO, throws: Mat4::ZERO, beam: zero, seen: [zero; 2], sight: zero, cut: zero, path: zero, misc: [0., 0., 0., depth.far()] };
         };
         Self {
-            scene: h.scene, throws: h.cast.map_or(Mat4::ZERO, |c| c.0 * h.scene), beam: h.beam, seen: h.seen, sight: h.sight.to_array(), cut: [h.cut[0], h.cut[1], h.cut[2], 0.],
+            scene: h.scene, throws: h.cast.map_or(Mat4::ZERO, |c| c.0 * h.scene), beam: h.beam, seen: h.seen, sight: h.sight.to_array(), cut: [h.cut[0], h.cut[1], h.cut[2], 0.], path: h.path.to_array(),
             misc: [h.cast.map_or(0., |c| c.1), h.below, if h.sky { 2. } else { 1. }, (depth.far() - 1e-6).max(0.)],
         }
     }

@@ -198,12 +198,17 @@ fn holed(in: ModelOut) -> vec4f {
     return vec4f(in.rgb * 0.4 + sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 2.0) * 0.5, 0.22 + 0.5 * glance * glance);
 }
 
+fn opens(in: ModelOut) -> f32 {
+    if (in.part.x < 7.5 || in.part.x > 15.5) { return 0.0; }
+    return parted(in.rel);
+}
+
 // Coverage from alpha, or a hard edge without multisampling.
 @fragment
 fn fs_cover(in: ModelOut) -> @location(0) vec4f {
     dithered(in.clip);
     let c = holed(in);
-    let gone = yields(in.rel);
+    let gone = max(yields(in.rel), opens(in));
     if (gone > 0.99 || c.a < select(0.06, 0.42, in.part.x < 15.5)) { discard; }
     var a = c.a;
     if (in.part.x > 7.5 && in.part.x < 15.5) { a = clamp((c.a - 0.42) / max(fwidth(c.a), 0.05), 0.0, 1.0); }
@@ -216,7 +221,7 @@ fn fs_cover(in: ModelOut) -> @location(0) vec4f {
 fn fs_cut(in: ModelOut) -> @location(0) vec4f {
     dithered(in.clip);
     let c = holed(in);
-    if (c.a < 0.42 || in_the_way(in.rel, in.clip.xy)) { discard; }
+    if (c.a < 0.42 || max(yields(in.rel), opens(in)) > grainy(in.clip.xy)) { discard; }
     return finished(c.rgb, in.rel);
 }
 

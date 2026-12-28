@@ -234,6 +234,7 @@ impl Renderer {
             size: [self.draw_size.0, self.draw_size.1],
             ground: self.lift.grade.at(glam::Vec2::new(eye.x, eye.z)),
             focus: self.camera.subject().map(|at| (at, 2.6)),
+            climb: self.world.as_ref().map_or(0., |w| self.lift.grade.at(glam::Vec2::new(w.path.x, w.path.y))),
         };
         let Some(world) = &mut self.world else { return };
         world.prepare(encoder, &seen, self.lift.grade.tilt(), uniform);
