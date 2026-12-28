@@ -42,12 +42,22 @@ const read = (name) => {
   const [country, ...place] = name.split("-");
   return readFileSync(`regions/${country}/${place.join("-")}.toml`, "utf8");
 };
-const partsOf = (name) => Number(/^parts *= *(\d+)/m.exec(read(name))?.[1] ?? 1);
-/** The big extracts the jobs share, for `curl` and `md5sum`. */
-const extracts = (jobs) => [...new Set(jobs.map((job) => {
-  const text = read(job.split("@")[0]);
-  return `${/^md5 *= *"([0-9a-f]{32})"/m.exec(text)[1]} ${/^url *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/m.exec(text)[1]}`;
-}))].sort();
+
+/** Resolve each region once, sharing its extract across all parts. */
+export function buildPlan(wish) {
+  const extracts = new Set();
+  const result = plan(wish, (name) => {
+    const text = read(name);
+    const md5 = /^md5 *= *"([0-9a-f]{32})"/m.exec(text)?.[1];
+    const url = /^url *= *"(https:\/\/[\w./-]+\.osm\.pbf)"/m.exec(text)?.[1];
+    if (!md5 || !url) throw Error(`Invalid OSM extract for ${name}`);
+    extracts.add(`${md5} ${url}`);
+    const parts = Number(/^parts *= *(\d+)/m.exec(text)?.[1] ?? 1);
+    if (!parts) throw Error(`No build parts for ${name}`);
+    return parts;
+  });
+  return { ...result, extracts: [...extracts].sort() };
+}
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const { GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: path, GITHUB_OUTPUT: output, GITHUB_REF: ref } = process.env;
@@ -56,7 +66,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     ? { regions: inputs.rollback ? [] : JSON.parse(inputs.regions), publish: String(inputs.publish) === "true", rollback: inputs.rollback }
     : event === "schedule" ? { regions: ["ch-lugano"] }
     : event === "push" && ref === "refs/heads/main" ? { messages: payload.commits.map((c) => c.message) } : {};
-  const result = plan(wish, partsOf);
+  const result = buildPlan(wish);
   console.log(result);
-  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${extracts(result.jobs).join(";")}\n`);
+  appendFileSync(output, `jobs=${JSON.stringify(result.jobs)}\ndrop=${result.drop.join(" ")}\npublish=${result.publish}\nrollback=${result.rollback}\nextracts=${result.extracts.join(";")}\n`);
 }
