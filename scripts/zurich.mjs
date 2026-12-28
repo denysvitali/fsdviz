@@ -47,15 +47,17 @@ const between = (table, x) => {
 const dice = (i) => { const v = sin(i * 127.1 + 11.7) * 43758.5453; return 2 * (v - floor(v)) - 1; };
 
 // ── Route: one point per metre in east/north metres, corners rounded. ──
-/** Lane centre to the left of STREETS, in metres. The OSM way through
- * Quaibrücke runs along the divider of the two eastbound lanes. The
- * opposite carriageway is on the far side of the tram reservation. */
+/** Lane centre to the left of STREETS, in metres, between the lane lines of
+ * the map (regions/ch/zurich.toml). The OSM way through Quaibrücke runs along
+ * the divider of the two eastbound lanes. The opposite carriageway is on the
+ * far side of the tram reservation. */
 const BESIDE = [
-  [0, 1.4], [365, 1.4], [396, 0], [445, 0], // left lane past the parked cars
-  [480, -1.6], [585, -1.6], [611, 1.1], [621, 1.1], // the middle lane at the lights
-  [639, 0.1], [661, -1.45], [680, -1.12], [700, -1.45], [755, -1.45],
-  [783, -0.08], [804, -1.5], [903, -1.5], [925, -0.5], [940, -0.8], [951, -0.46], // Quaibrücke
-  [976, -1.5], [1025, -1.5], [1065, -3.35], [1165, -3.35], [1210, -3.2],
+  [0, 1.4], [365, 1.4], [396, -1.5], [445, -1.5], // right lane, beside the parked cars
+  [480, -1.6], [545, -1.6], [568, -1], [584, -1.3], [608, 1.5], [622, 1.5], // the middle lane at the lights
+  [639, 0.1], [661, -1.45], [680, -0.9], [700, -1.45], [755, -1.45],
+  [783, -0.05], [808, -1.15], [848, -1.05], [903, -1.15], [925, -0.4], [940, -0.8], [951, -0.46], // Quaibrücke
+  [976, -1.85], [998, -1.85], [1014, -1.1], [1025, -1.1], [1065, -2.5], [1165, -2.5], [1184, -2.17],
+  [1208, -2], [1224, -1.8], [1240, -1.53], [1264, -1.4], [1296, -1.6], [1344, -1.75], [1392, -2], [1464, -2.4], [1488, -2.52],
 ];
 const [LAT, LON] = STREETS[0].map((v) => v * RAD);
 const line = STREETS.map(([lat, lon]) => [(lon * RAD - LON) * RADIUS * cos(LAT), (lat * RAD - LAT) * RADIUS]);
@@ -207,7 +209,7 @@ add(25, (t) => [...at(max(281, min(302, 288 + 0.6 * (t - when(288)))), -3.1), 1]
 // Offsets measured across the open street polygons, in metres to our left.
 const TAL = [[486, 3.2], [581, 3.2]];
 const QUAY = [[673, 14], [700, 12.5], [737, 14], [768, 12], [798, 11.9], [905, 12.4]];
-const LAKE = [[955, 14.5], [964, 14.6], [980, 16], [998, 18], [1010, 18], [1020, 16], [1030, 12], [1040, 8.5], [1060, 6.7], [LENGTH, 6.4]];
+const LAKE = [[955, 14.5], [964, 14.6], [980, 16], [998, 18], [1010, 18], [1020, 16], [1030, 12], [1040, 8.5], [1060, 6.6], [LENGTH, 6.1]];
 const oncoming = (s, carriageway) => {
   const along = max(carriageway[0][0], min(s, carriageway.at(-1)[0]));
   const point = (m) => at(m, between(carriageway, m));
@@ -279,9 +281,9 @@ const SIDEWAYS = { turn: PI / 2 };
 for (const [s, left, turn = 0] of [
   [71.8, -1.5, -0.06], [83.9, -1.5, 0.03], [131.5, -1.3], [150.8, -1.3],
   [207.8, -1], [223.7, -0.9], [308, -1.3, -0.1], [323.4, -0.6, -0.03], [366.3, -0.8],
-  [449.5, 0, 0.09], [470.8, 1.1], [533.7, 1.1, -0.04], [631, -0.5, -0.03], [658.7, 0.4, 0.05],
-  [774.2, 0.9, -0.14], [935.4, 1.2, -0.14], [964.7, 1.3, 0.04],
-  [1029.6, 1.7], [1177, -1.1, -0.03], [1284.8, -0.6],
+  [449.5, 1.3, 0.09], [470.8, 1.5], [533.7, 1.1, -0.04], [631, -0.7, -0.03], [658.7, 0.4, 0.05],
+  [774.2, 0.9, -0.14], [935.4, 1.2, -0.14], [964.7, 1.5, 0.04],
+  [1029.6, 1.25], [1177, -2.1, -0.03], [1284.8, -2.3],
 ]) put(29, s, left, { turn });
 // Dreikönigstrasse: a yard's boom, crossings with their stop lines, the 30 zone and its speed bump, a gateway.
 sign(68, 9, 50); put(38, 34, -7, SIDEWAYS);
@@ -298,7 +300,7 @@ sign(33, 364.4); sign(71, 369, 30); put(28, 446, -5.8, { height: 2.2 }); put(30,
 // Talstrasse: arrows, the stop line and the crossing.
 put(31, 476, 0); put(32, 505, 3.2); put(49, 590, 0); put(50, 612, 2.7);
 sign(69, 480); sign(73, 510, 30); sign(1, 540); sign(44, 570);
-for (const left of [-3.65, -1.5, 0.7]) put(43, STOP + 2.7, left);
+for (const left of [-4.05, -1.9, 0.3]) put(43, STOP + 2.7, left);
 put(33, STOP + 6, -6.6, { height: 2.2 });
 // Roadworks at Bürkliplatz, in full view from the red light.
 put(82, 641, -6.6, { value: 30, height: 2.2 }); put(39, 644, -3); put(42, 642.6, -3.4); put(42, 642.6, -4.3);
@@ -417,20 +419,20 @@ const lane = (me, s, left, styles, { ego, half, from, to }) => {
   })));
   return [{ 3: edge(0), 4: edge(half), 5: edge(-half), 6: u8(ego), 9: u8(styles[0]), 10: u8(styles[1]) }];
 };
-// Synthetic lane reports fitted to the open regional road polygons. Each
+// Synthetic lane reports fitted to the lane lines of the map. Each
 // row is [from, to, lane width, our lane from the left, edges left to right].
 // Boundaries stop short of crossings and junctions. Zero is an unpainted
 // edge, 4 a solid line, 5 a solid divider and 6 a dashed line.
 const LANES = [
   [4, 68, 2.9, 0, [0, 6, 0]], [88, 128, 2.8, 0, [0, 6, 0]],
-  [155, 204, 2.65, 0, [0, 6, 0]], [228, 304, 2.65, 0, [0, 6, 0]], [328, 362, 2.6, 0, [0, 6, 0]],
-  [388, 437, 3, 1, [0, 6, 6, 0]], // three one-way lanes before the turn
-  [476, 530, 3.2, 1, [0, 6, 0]], [538, 585, 3.2, 1, [0, 6, 0]], // two-way Talstrasse
-  [610, 616, 2.7, 1, [0, 4, 4, 0]], [616, 625, 2.7, 0, [4, 4, 0]], // the refuge cuts off the left lane
-  [675, 758, 2.65, 1, [0, 6, 0]], [779, 932, 2.8, 1, [0, 6, 0]],
+  [155, 204, 2.65, 0, [0, 6, 0]], [228, 292, 2.84, 0, [0, 6, 0]], [328, 362, 2.6, 0, [0, 6, 0]],
+  [388, 437, 3, 1, [0, 6, 6]], // two one-way lanes before the turn
+  [476, 530, 3.2, 1, [0, 6, 0]], [538, 585, 3.4, 1, [0, 6, 0]], // two-way Talstrasse
+  [610, 616, 2.7, 1, [0, 4, 4, 0]], [616, 625, 2.7, 0, [4, 0, 0]], // the refuge cuts off the left lane
+  [675, 732, 2.95, 1, [0, 6, 0]], [736, 756, 3.2, 1, [0, 0, 6]], [779, 932, 2.85, 1, [0, 6, 4]],
   [974, 1002, 3.1, 2, [0, 6, 6, 6, 0]], [1011, 1025, 3, 1, [0, 6, 0]],
-  [1067, 1170, 3.35, 1, [6, 4, 6, 0]], // two through lanes beside opposing traffic
-  [1184, 1267, 3, 1, [5, 6, 6, 0]], [1291, LENGTH, 3, 1, [5, 6, 6, 0]],
+  [1067, 1170, 3.28, 1, [6, 4, 6, 0]], // two through lanes beside opposing traffic
+  [1184, 1267, 3.27, 1, [5, 6, 6, 0]], [1291, LENGTH, 2.97, 1, [5, 6, 6, 0]],
 ];
 function lanes(me, s) {
   const out = [];
