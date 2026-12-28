@@ -161,14 +161,21 @@ try {
   // A plain host that says nothing about caching (docs/hosting.md). Routes
   // like the one above would turn the browser's cache off.
   let asked = [];
-  const host = createServer((request, response) => {
-    asked.push(request.url.slice(1));
-    const body = mapFile(store, request.url.slice(1));
-    response.writeHead(body ? 200 : 404, { "Access-Control-Allow-Origin": "*" }).end(body);
+  const { origin, pathname } = new URL(site);
+  const host = createServer(async (request, response) => {
+    const { pathname: path } = new URL(request.url, origin);
+    if (path.startsWith(`${pathname}maps/`)) {
+      const file = path.slice(pathname.length + 5);
+      asked.push(file);
+      const body = mapFile(store, file);
+      return response.writeHead(body ? 200 : 404).end(body);
+    }
+    const page = await fetch(origin + request.url);
+    response.writeHead(page.status, { "Content-Type": page.headers.get("Content-Type") ?? "" }).end(Buffer.from(await page.arrayBuffer()));
   });
   await new Promise((ready) => host.listen(0, "127.0.0.1", ready));
   const visitor = await browser.newPage({ viewport: { width: 640, height: 400 } });
-  const address = new URL(`?explore&maps=http://127.0.0.1:${host.address().port}`, site).href;
+  const address = `http://127.0.0.1:${host.address().port}${pathname}?explore`;
   await visitor.goto(address);
   await drawn(visitor, "elsewhere");
   assert(asked.some((path) => path.startsWith("objects/")));
