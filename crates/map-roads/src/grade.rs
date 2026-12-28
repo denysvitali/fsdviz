@@ -164,22 +164,40 @@ impl Profile {
         self.samples[id].pair = None;
         self.samples[id].portal = net.roads[structure.road].structure == Structure::Tunnel;
         if let [arm] = ground {
-            let line = net.outward(**arm);
+            // A change of way (often just a lane count) needn't end the
+            // approach. Follow the ground samples up to the first junction.
+            let mut approach = vec![(id, 0.)];
+            let mut current = **arm;
+            let mut distance = 0.;
+            while distance < 20. {
+                let samples = &self.roads[current.road];
+                for i in 1..samples.len() {
+                    let k = samples[if current.start { i } else { samples.len() - 1 - i }];
+                    distance += self.apart(approach.last().unwrap().0, k);
+                    approach.push((k, distance));
+                    if distance >= 20. { break; }
+                }
+                let road = &net.roads[current.road];
+                let node = if current.start { road.to } else { road.from };
+                let [a, b] = net.arms[&node][..] else { break };
+                current = if a.road == current.road { b } else { a };
+                if net.roads[current.road].structure != Structure::Ground { break; }
+            }
+            let line: Vec<_> = approach.iter().map(|&(k, _)| self.samples[k].at).collect();
             if geom::length(&line) > 16. * m {
                 let [a, b] = [8., 16.].map(|s| geom::at(&line, s * m).map_or(0., |q| height(q.0)));
                 let level = a + (a - b).clamp(-0.8, 0.8);
                 let bridge = net.roads[structure.road].structure == Structure::Bridge;
                 let off = level - self.samples[id].terrain;
                 if bridge && off > 0.3 || !bridge && off < -0.3 {
-                    for &k in &self.roads[arm.road] {
-                        let d = self.samples[k].at.distance(at) / m;
+                    for &(k, d) in &approach {
                         if d < 8. { self.samples[k].terrain = level + (a - level) * d / 8.; }
                     }
                 }
             }
             // Ground beyond the end isn't the road's.
-            for &k in &self.roads[arm.road] {
-                if self.samples[k].at.distance(at) < 20. * m { self.samples[k].head = Some((at, -arm.away)); }
+            for &(k, d) in &approach {
+                if d < 20. { self.samples[k].head = Some((at, -arm.away)); }
             }
         }
     }

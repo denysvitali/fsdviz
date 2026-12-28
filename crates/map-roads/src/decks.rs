@@ -238,15 +238,26 @@ impl<'a> Decks<'a> {
         let common = self.solve(|c, ends, _| self.common(c, ends, ground, Some(&alone)), ground);
         let mut levels = self.solve(|c, ends, levels| self.level(c, ends, ground, levels), ground);
         for ((chain, levels), common) in self.chains.iter().zip(&mut levels).zip(common) {
-            // Whatever of the deck lies on the edge takes its height from points
-            // of the line this near to it.
-            let near = STEP + 2. + chain.roads.iter().map(|&(r, _)| {
-                let road = &self.net.roads[r];
+            // Use one blend weight at a fork, even for a narrow exit off a
+            // wide carriageway. Between nodes allow for the whole road width.
+            let reach = |node: u64| self.net.arms[&node].iter().map(|arm| {
+                let road = &self.net.roads[arm.road];
                 road.width / 2. + road.left.sidewalk.max(road.right.sidewalk) + EDGE
             }).fold(0., f64::max);
-            for ((p, level), common) in chain.line.iter().zip(levels).zip(common) {
-                let t = ((self.inputs.frame.side / 2. - p.abs().max_element() - near) / BLEND).clamp(0., 1.);
-                *level = common + (*level - common) * t * t * (3. - 2. * t);
+            for (&(r, forward), marks) in chain.roads.iter().zip(&chain.marks) {
+                let road = &self.net.roads[r];
+                let (a, b) = if forward { (road.from, road.to) } else { (road.to, road.from) };
+                let (a, b) = (reach(a), reach(b));
+                let last = marks[marks.len() - 1];
+                let (start, end) = (marks[0].min(last), marks[0].max(last));
+                let length = chain.stations[end] - chain.stations[start];
+                // Blend the shared sample only once.
+                for k in start + usize::from(start != 0)..=end {
+                    let f = (chain.stations[k] - chain.stations[start]) / length;
+                    let near = STEP + 2. + a + (b - a) * f;
+                    let t = ((self.inputs.frame.side / 2. - chain.line[k].abs().max_element() - near) / BLEND).clamp(0., 1.);
+                    levels[k] = common[k] + (levels[k] - common[k]) * t * t * (3. - 2. * t);
+                }
             }
         }
         levels
@@ -434,7 +445,10 @@ impl<'a> Decks<'a> {
             base + humps[from..].iter().take_while(|h| h.0 < s + 2. * RISE).map(|&(at, half, rise)| {
                 let free = if s < at { at } else { n - at };
                 let half = half.min(free / 2.);
-                rise * (1. - ((s - at).abs() - half).max(0.) / RISE.min(free - half).max(1e-6)).max(0.)
+                // A wide crossing leaves less room for the climb. Limit the
+                // rise at every sample, including the approach to the plateau.
+                let hump = rise * (1. - ((s - at).abs() - half).max(0.) / RISE.min(free - half).max(1e-6)).max(0.);
+                hump.min(GRADE * s.min(n - s))
             }).fold(0., f64::max)
         }).collect();
         rounded(&chain.stations, &chain.stations, &risen).map(|h| sign * h).collect()
@@ -647,4 +661,75 @@ fn interpolate(at: &[f64], values: &[f64], x: f64) -> f64 {
     let i = at.partition_point(|&a| a <= x).clamp(1, at.len() - 1);
     let t = ((x - at[i - 1]) / (at[i] - at[i - 1]).max(1e-9)).clamp(0., 1.);
     values[i - 1] + (values[i] - values[i - 1]) * t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use map_core::{fixture, Evidence, Feature, Id, Kind};
+
+    fn roads(ways: &[(&str, &[[i32; 2]])]) -> Inputs {
+        let mut inputs = fixture::town();
+        inputs.terrain.heights.fill(400.);
+        inputs.features = ways.iter().enumerate().map(|(i, (tags, line))| {
+            let nodes = line.iter().map(|&[x, y]| {
+                let id = (x + 2000) as u64 * 10000 + (y + 2000) as u64;
+                (id, P::new(x.into(), y.into()))
+            }).collect();
+            Feature {
+                id: Id::new(Kind::OsmWay, i as u64 + 1), source: 0, evidence: Evidence::Mapped,
+                geometry: Geometry::Line(nodes),
+                tags: tags.split_whitespace().map(|t| t.split_once('=').unwrap()).map(|(k, v)| (k.into(), v.into())).collect(),
+            }
+        }).collect();
+        inputs
+    }
+
+    const BRIDGE: &str = "highway=motorway lanes=3 bridge=yes layer=1";
+
+    #[test]
+    fn split_approach_continues_over_a_drop_at_the_abutment() {
+        let mut inputs = roads(&[
+            ("highway=motorway", &[[-100, 0], [-4, 0]]),
+            ("highway=motorway", &[[-4, 0], [0, 0]]),
+            (BRIDGE, &[[0, 0], [100, 0]]),
+        ]);
+        let t = &mut inputs.terrain;
+        for row in t.heights.chunks_mut(t.columns) { row[t.columns / 2..t.columns / 2 + 10].fill(392.); }
+        let (roads, ground) = crate::build(&inputs);
+        let h = roads.decks[0].height(P::ZERO);
+        assert!((h - 400.).abs() < 0.2, "{h}");
+        assert!((h - ground.floor(P::ZERO)).abs() < 0.01);
+    }
+
+    #[test]
+    fn short_bridge_at_unit_edge_respects_the_grade_up_to_the_crossing() {
+        let y = (fixture::town().frame.side / 2.).round() as i32;
+        let inputs = roads(&[
+            (BRIDGE, &[[-36, y], [36, y]]),
+            ("highway=secondary", &[[0, y - 100], [0, y + 100]]),
+        ]);
+        let (roads, _) = crate::build(&inputs);
+        let deck = &roads.decks[0];
+        assert!(deck.height(deck.line[0] + P::X * 36.) > 403.);
+        for (w, h) in deck.line.windows(2).zip(deck.heights.windows(2)) {
+            let slope = (h[1] - h[0]).abs() / w[0].distance(w[1]);
+            assert!(slope < GRADE + 0.001, "{slope}");
+        }
+    }
+
+    #[test]
+    fn wide_bridge_and_exit_share_the_same_height_in_the_edge_blend() {
+        let y = (fixture::town().frame.side / 2.).round() as i32 - 50;
+        let inputs = roads(&[
+            (BRIDGE, &[[-200, y], [0, y], [200, y]]),
+            ("highway=motorway_link lanes=1 bridge=yes layer=1", &[[0, y], [120, y - 60]]),
+            ("highway=secondary", &[[-90, y - 100], [-90, y + 100]]),
+        ]);
+        let (roads, _) = crate::build(&inputs);
+        assert_eq!(roads.decks.len(), 2);
+        let p = P::new(0., y.into());
+        let step = roads.decks[0].height(p) - roads.decks[1].height(p);
+        assert!(step.abs() < 1e-6, "{step}");
+    }
 }
