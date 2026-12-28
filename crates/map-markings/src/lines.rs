@@ -150,6 +150,35 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
         houses.iter().any(|h| geom::overlaps(h.1, [p, p]) && h.0.contains(p))
     });
     let mut lines = strip.lines(&ignore, &|s, left, yellow| roof(s, left) || steel(s, left) || !yellow && kerb(s, left));
+    // A solid lane line hidden just before a crossing (e.g. by a tent, tree or
+    // waiting queue) continues up to the crossing rather than stopping dead.
+    for l in &mut lines {
+        if l.temporary { continue; }
+        if let Some(last) = l.pieces.last() {
+            let end = last.to;
+            if end - l.pieces[0].from >= 6. && last.to - last.from >= 2. {
+                if let Some(&(cx, _)) = crossings.iter().find(|&&(cx, _)| cx > end + 2.5 && cx - end < 16.) {
+                    let to = cx - 2.2;
+                    let left = l.left(end);
+                    if to - end > 0.5 && strip.clear(end, to, left, l.yellow) < 0.35 {
+                        l.pieces.push(ridges::Piece { from: end, to, seen: false });
+                    }
+                }
+            }
+        }
+        if let Some(first) = l.pieces.first() {
+            let start = first.from;
+            if l.pieces[l.pieces.len() - 1].to - start >= 6. && first.to - first.from >= 2. {
+                if let Some(&(cx, _)) = crossings.iter().find(|&&(cx, _)| start > cx + 2.5 && start - cx < 16.) {
+                    let from = cx + 2.2;
+                    let left = l.left(start);
+                    if start - from > 0.5 && strip.clear(from, start, left, l.yellow) < 0.35 {
+                        l.pieces.insert(0, ridges::Piece { from, to: start, seen: false });
+                    }
+                }
+            }
+        }
+    }
     lines.retain(|l| l.pieces.iter().any(|p| p.to > 0. && p.from < length));
     let (sites, lines) = lines.into_iter().partition(|l| l.temporary);
     Some(Sight { strip, lines, sites })

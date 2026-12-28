@@ -36,10 +36,11 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                 let at = |x: f64, y: f64| ink.between(r as f64 + x, c as f64 + slope * x + y);
                 // Reject a thin continuous line (lane divider or kerb) behind the tail,
                 // while still allowing a wide car bumper parked behind a real arrow.
-                let thin_at = |x: f64, span: i32| (-span..=span).any(|dy| {
-                    let y = f64::from(dy);
+                let thin_at_y = |x: f64, y0: f64, span: i32| (-span..=span).any(|dy| {
+                    let y = y0 + f64::from(dy);
                     at(x, y) - at(x, y - 4.).max(at(x, y + 4.)) > 0.35
                 });
+                let thin_at = |x: f64, span: i32| thin_at_y(x, 0., span);
                 if thin_at(-5., 2) { continue; }
                 // A real painted arrow sits on asphalt, not on a kerb or barrier flanked by pitch-black shadow.
                 let on_shadow = [0., 8., 16.].into_iter().any(|x| {
@@ -58,26 +59,29 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                     if r + length as usize >= patch.rows { break; }
                     let sample = |x: f64, y| at(length * x, y);
                     let body = [0.38, 0.46, 0.54, 0.62].map(|x| sample(x, 0.)).into_iter().sum::<f32>() / 4.;
+                    // Arrowheads have a fixed physical size (~1.8 m), even when a car or
+                    // tent clips the back of the shaft.
+                    let head_len = (length * 0.34).clamp(17., 21.);
                     let wing = |side: f64| {
                         let mut sum = 0.;
                         for i in 0..4 {
-                            let x = 0.68 + f64::from(i) * 0.07;
-                            let y = side * (1. - x) * 12.;
-                            sum += sample(x, y) - sample(x, y + side * 4.);
+                            let back = head_len * (1. - f64::from(i) * 0.22);
+                            let y = side * (back / head_len) * 3.8;
+                            sum += at(length - back, y) - at(length - back, y + side * 4.);
                         }
                         sum / 4.
                     };
                     let base_wing = |side: f64| {
-                        (sample(0.72, side * 3.2) - sample(0.72, side * 7.))
-                            .max(sample(0.76, side * 2.7) - sample(0.76, side * 6.5))
+                        (at(length - head_len * 0.88, side * 3.2) - at(length - head_len * 0.88, side * 7.))
+                            .max(at(length - head_len * 0.72, side * 2.7) - at(length - head_len * 0.72, side * 6.5))
                     };
                     let head = wing(-1.).min(wing(1.));
                     // A continuous barrier, railing or gore line keeps going past the head.
                     if r + length as usize + 5 < patch.rows && thin_at(length + 5., 2) { continue; }
                     let through = body > 0.62 && head > 0.46 && base_wing(-1.) > 0.3 && base_wing(1.) > 0.3
-                        && sample(0.95, 0.) > 0.35;
+                        && at(length - 2.5, 0.) > 0.35;
                     // A branch leaves the stem, then flares at the tip.
-                    let branch = |side: f64, start: f64| {
+                    let branch = |side: f64, start: f64, combined: bool| {
                         let mut best = 0f32;
                         // A slowly drifting dash can line up with a diagonal,
                         // but never widens across the head.
@@ -89,7 +93,17 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                             })
                         });
                         if !broad { return 0.; }
-                        for (reach, run) in [(5., 0.31), (8., 0.31), (11., 0.31), (13., 0.45)] {
+                        let shapes: &[(f64, f64)] = if combined {
+                            &[(8., 0.31), (11., 0.31), (13., 0.45)]
+                        } else {
+                            &[(5., 0.31), (8., 0.31), (11., 0.31), (13., 0.45)]
+                        };
+                        for &(reach, run) in shapes {
+                            // A parallel lane line running continuously beside the arrow is no branch.
+                            let tip_x = (start + run) * length;
+                            if combined && thin_at_y(tip_x - 18., side * reach, 2) && thin_at_y(tip_x + 10., side * reach, 2) {
+                                continue;
+                            }
                             let mut sum = 0.;
                             for k in 1..=5 {
                                 let t = f64::from(k) / 5.;
@@ -102,8 +116,10 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         }
                         best
                     };
-                    let turn = |side| if through { [0.14, 0.20, 0.26, 0.32, 0.38].into_iter().map(|x| branch(side, x)).fold(0f32, f32::max) }
-                        else if body > 0.54 && sample(0.96, 0.) < 0.35 { [0.58, 0.63, 0.68].into_iter().map(|x| branch(side, x)).fold(0f32, f32::max) } else { 0. };
+                    let turn = |side| if through { [0.14, 0.20, 0.26, 0.32, 0.38].into_iter().map(|x| branch(side, x, true)).fold(0f32, f32::max) }
+                        else if body > 0.54 && stem(length * 0.42) > 0.35 && sample(0.96, 0.) < 0.35 {
+                            [0.58, 0.63, 0.68].into_iter().map(|x| branch(side, x, false)).fold(0f32, f32::max)
+                        } else { 0. };
                     let (l, right) = (turn(1.), turn(-1.));
                     let turns = match (through, l > 0.69, right > 0.69) {
                         (true, true, false) => "through;left",
@@ -207,5 +223,17 @@ mod tests {
         let hits = find(&left_turn, 3.5, false);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].turns, "left", "{hits:?}");
+
+        // A parallel lane line beside a straight arrow must not hallucinate a turn branch,
+        // and a tail-clipped straight arrow (4.2 m visible) still classifies as "through".
+        let beside_line = Patch::sample([8., 5.], |x, y| {
+            let line = (y - 1.3).abs() < 0.09;
+            let shaft = (-2.0..0.4).contains(&x) && y.abs() < 0.11;
+            let tip = (0.4..2.2).contains(&x) && (y.abs() - (2.2 - x) * 0.22).abs() < 0.12;
+            Some([if line || shaft || tip { 225. } else { 115. }; 3])
+        });
+        let hits = find(&beside_line, 4.5, false);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].turns, "through", "{hits:?}");
     }
 }

@@ -336,15 +336,34 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
     // patches by a whole arrow so that even a symbol at the seam fits.
     if scene.inputs.photo.is_some() && r.structure != Structure::Tunnel && !r.unpaved && !rules::access(r) {
         if rules::bus_ink(scene.countries[road]) == Material::PaintYellow {
-            for (bus, lane, sign) in [(r.left.bus, 0, if r.oneway { 1. } else { -1. }), (r.right.bus, lanes - 1, 1.)] {
-                if !bus { continue; }
-                let width = base[lane] - base[lane + 1];
-                let left = (base[lane] + base[lane + 1]) / 2.;
-                let steps = (track.length() / 7.).ceil() as usize;
-                for k in 0..steps {
-                    let s = (k as f64 + 0.5) * track.length() / steps as f64;
-                    let at = track.at(s, left);
-                    if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, 7., width, true, 0., Some(sights)); }
+            let has_yellow_line = sights[road].as_ref().is_some_and(|s| s.lines.iter().any(|l| l.yellow));
+            if r.left.bus || r.right.bus {
+                for (bus, lane, sign) in [(r.left.bus, 0, if r.oneway { 1. } else { -1. }), (r.right.bus, lanes - 1, 1.)] {
+                    if !bus { continue; }
+                    let width = base[lane] - base[lane + 1];
+                    let left = (base[lane] + base[lane + 1]) / 2.;
+                    let steps = (track.length() / 7.).ceil() as usize;
+                    for k in 0..steps {
+                        let s = (k as f64 + 0.5) * track.length() / steps as f64;
+                        let at = track.at(s, left);
+                        if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, 7., width, true, 0., Some(sights)); }
+                    }
+                }
+            } else if has_yellow_line && !r.roundabout {
+                // Even if OSM omitted bus:lanes, a detected yellow bus line marks a bus lane.
+                for sign in [1., -1.] {
+                    if sign < 0. && r.oneway { continue; }
+                    let Some([a, b]) = scene.approach(road, sign) else { continue };
+                    let width = a - b;
+                    let mid = (a + b) / 2.;
+                    let steps = (track.length() / 9.).ceil().max(1.) as usize;
+                    let step = track.length() / steps as f64;
+                    let reach = (step / 2. + 4.5).min(10.5);
+                    for k in 0..steps {
+                        let s = (k as f64 + 0.5) * step;
+                        let at = track.at(s, mid);
+                        if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, reach, width, true, 0.74, Some(sights)); }
+                    }
                 }
             }
         }
@@ -358,8 +377,9 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
                 let end_cut = scene.junctions.cuts[road][usize::from(sign > 0.)];
                 let multi = a - b >= 4.5 && (end_cut > 0. || !crossings.is_empty());
                 if !has_turns && !multi { continue; }
-                let pad = if r.oneway { 1.2 } else { 0. };
-                let (lo, hi) = (b - pad, a + pad);
+                // Pad slightly toward the kerb (never across the centre line on two-way
+                // roads) so arrows in an outer lane stay inside the search margin.
+                let (lo, hi) = if r.oneway { (b - 1.2, a + 1.2) } else if sign > 0. { (b - 0.6, a) } else { (b, a + 0.6) };
                 let width = hi - lo;
                 let mid = (lo + hi) / 2.;
                 let len = track.length();

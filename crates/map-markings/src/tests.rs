@@ -284,3 +284,37 @@ fn detected_row_suppresses_duplicates_and_aligns_occluded_lane() {
     assert!((det.polygon.centroid().x - 15.).abs() < 1.0, "{det:?}");
     assert!((map.polygon.centroid().x - det.polygon.centroid().x).abs() < 1.5, "mapped arrow should align with detected row: det={det:?} map={map:?}");
 }
+
+#[test]
+fn solid_line_hidden_before_crossing_continues_to_it() {
+    // A 2-lane road with a solid white line visible from x = 5..28, then hidden
+    // by a bright tent from x = 28..38 right before a zebra crossing at x = 40.
+    let mut r = road(&[[0., 0.], [50., 0.]]);
+    r.lanes = 2;
+    r.forward = 1;
+    r.width = 7.0;
+    let roads = town(vec![r], vec![site(0, 40.)]);
+    let (res, n) = (0.1_f64, 600usize);
+    let mut pixels = vec![[115u8; 3]; n * n];
+    for row in 0..n {
+        let y = 30. - (row as f64 + 0.5) * res;
+        for col in 0..n {
+            let x = (col as f64 + 0.5) * res - 5.;
+            if (28. ..38.).contains(&x) && y.abs() < 2.0 {
+                pixels[row * n + col] = [245; 3]; // white market tent covering the line
+            } else if (5. ..28.).contains(&x) && (y - 1.4).abs() < 0.09 {
+                pixels[row * n + col] = [225; 3]; // solid white divider offset from nominal centre
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(1. / res, -1. / res));
+    let photo = map_core::Photo::new(n, &pixels, P::new(50., 300.), matrix, res, 0);
+    let m = build(&Inputs { photo: Some(photo), ..inputs(Country::CH) }, &roads);
+    check(&m, &roads);
+    // The offset white line at y = 1.4 must continue past x = 35 right up to the crossing.
+    let max_x = of(&m, Marking::Lane).iter()
+        .filter(|p| (p.polygon.centroid().y - 1.4).abs() < 0.4)
+        .map(|p| p.polygon.bounds()[1].x)
+        .fold(0., f64::max);
+    assert!(max_x > 36., "expected occluded solid line to reach crossing, stopped at {max_x:.1}");
+}

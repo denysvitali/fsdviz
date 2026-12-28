@@ -266,7 +266,7 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
                 // Along the narrower road, on its side of the corner.
                 let (line, sign) = if from < to { (&a.2, 1.) } else { (&b.2, -1.) };
                 let (narrow, wide) = (from.min(to), from.max(to));
-                let n = ((wide - narrow) * 8.).min(16. * m).min(geom::length(line) * 0.8);
+                let n = ((wide - narrow) * 12.).min(24. * m).min(geom::length(line) * 0.8);
                 if wide - narrow < 0.1 || n < 0.5 { return; }
                 let run = geom::slice(line, 0., n);
                 let mut along = 0.;
