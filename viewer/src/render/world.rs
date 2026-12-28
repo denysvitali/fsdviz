@@ -589,9 +589,9 @@ impl World {
         }
         let Some(laying) = &mut self.laying else { return };
         let start = super::now_ms();
-        // The first shows at once.
-        let first = self.field.is_none();
-        if laying.lay(&self.ground, || first || super::now_ms() - start < FIELD_MS) { self.field = self.laying.take(); }
+        // The map waits for the first. On another storey it must not go.
+        let time = if self.field.is_some() { FIELD_MS } else if self.shown { f64::INFINITY } else { 6. * FIELD_MS };
+        if laying.lay(&self.ground, || super::now_ms() - start < time) { self.field = self.laying.take(); }
     }
 
     /// For scripts: whether it is the world, still loads, and what it draws.
