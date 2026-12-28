@@ -116,6 +116,7 @@ const ALIKE: f64 = 1.1;
 
 /// What the photo shows of a road's lines.
 pub struct Sight {
+    mainline: bool,
     strip: Strip,
     pub lines: Vec<ridges::Line>,
     /// Lines of building sites. They hide what is usually there.
@@ -196,7 +197,8 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
     }
     lines.retain(|l| l.pieces.iter().any(|p| p.to > 0. && p.from < length));
     let (sites, lines) = lines.into_iter().partition(|l| l.temporary);
-    Some(Sight { strip, lines, sites })
+    let mainline = road.class == "motorway" && road.oneway && road.lanes >= 2 && (road.speed == 0 || road.speed >= 80);
+    Some(Sight { strip, lines, sites, mainline })
 }
 
 /// What the photo says about an expected line at one place.
@@ -214,7 +216,10 @@ impl Sight {
         if self.lines.iter().filter(near).any(|l| l.yellow == yellow && (l.left((from + to) / 2.) - left).abs() < ALIKE) { return Answer::Like; }
         let taken = self.lines.iter().filter(near).any(|l| (l.left((from + to) / 2.) - left).abs() < LANE);
         if self.sites.iter().any(|l| l.covers((from + to) / 2.)) { return Answer::Unknown; }
-        if taken || self.strip.clear(from, to, left, yellow) > 0.6 { Answer::None } else { Answer::Unknown }
+        // Narrow white stripes can disappear across an entire carriageway
+        // in an orthophoto. Prefer measured paint wherever it was resolved.
+        let fallback = self.mainline && matches!(line.kind, Marking::Lane | Marking::Edge);
+        if taken || (!fallback && self.strip.clear(from, to, left, yellow) > 0.6) { Answer::None } else { Answer::Unknown }
     }
 
     /// The offsets of the measured line that an expected one stands for.

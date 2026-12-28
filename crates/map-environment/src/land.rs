@@ -196,7 +196,8 @@ fn stream(f: &Feature) -> Option<f64> {
 }
 
 /// Ground nobody mapped, near roads, as an aerial photo shows it.
-pub fn unmapped(inputs: &Inputs, land: &Land, roads: &Segments, solids: &Segments) -> Vec<(Material, Shape)> {
+pub fn unmapped(site: &crate::Site) -> Vec<(Material, Shape)> {
+    let inputs = site.inputs;
     let Some(photo) = &inputs.photo else { return vec![] };
     let lattice = Lattice { frame: inputs.frame, n: 512 };
     let half = P::splat(inputs.frame.side / 2.);
@@ -204,7 +205,8 @@ pub fn unmapped(inputs: &Inputs, land: &Land, roads: &Segments, solids: &Segment
     let mut rows: BTreeMap<(i64, bool), Vec<i64>> = BTreeMap::new();
     for (x, y) in lattice.cells([-half, half], 12.) {
         let p = lattice.middle(x, y);
-        if photo.at(p).is_none() || roads.nearest(p, 60.).is_none() || land.at(p).is_some() || solids.contains(p) { continue; }
+        if photo.at(p).is_none() || site.land.at(p).is_some() || site.solids.contains(p) { continue; }
+        let Some((_, i, distance)) = site.lines.nearest(p, 60.) else { continue };
         let mut sum = [0f32; 3];
         let mut n = 0.;
         for (i, j) in [(0., 0.), (-1., -1.), (1., -1.), (-1., 1.), (1., 1.)] {
@@ -217,7 +219,11 @@ pub fn unmapped(inputs: &Inputs, land: &Land, roads: &Segments, solids: &Segment
         let green = leafy(sum.map(|v| v / n));
         let [r, g, b] = sum.map(|v| v / n);
         let grey = r.max(g).max(b) - r.min(g).min(b) < 22. && r + g + b > 210.;
-        if green || grey { rows.entry((y, green)).or_default().push(x); }
+        // A mixed cell on the edge of a motorway often sees shoulder
+        // asphalt. Do not extend it into patches of guessed sidewalk.
+        let road = site.road(i);
+        let verge = road.class == "motorway" && distance <= road.width / 2. + 2. * step;
+        if green || (grey && !verge) { rows.entry((y, green)).or_default().push(x); }
     }
     let shape = |green: bool| {
         let cells = rows.iter().filter(|r| r.0.1 == green).flat_map(|(&(y, _), xs)| xs.chunk_by(|a, b| a + 1 == *b).map(move |run| {

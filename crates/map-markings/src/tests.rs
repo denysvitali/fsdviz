@@ -665,3 +665,21 @@ fn motorway_phase_stops_at_ambiguous_forks_and_country_rules_are_local() {
     assert!(starts_with_dash(Country::DE, vec![incoming.clone(), onward.clone()]));
     assert!(starts_with_dash(Country::CH, vec![incoming, onward, branch]));
 }
+
+#[test]
+fn unresolved_paint_in_an_aerial_photo_keeps_motorway_stripes() {
+    let pixels = vec![[104u8, 106, 108]; 600 * 600];
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    let photo = map_core::Photo::new(600, &pixels, P::splat(300.), matrix, 0.1, 0);
+    let input = Inputs { photo: Some(photo), ..inputs(Country::CH) };
+    let mut road = motorway(&[[-24., 0.], [24., 0.]], false);
+    for marked in [true, false] {
+        if !marked { road.divider = Divider::None; }
+        let roads = town(vec![road.clone()], vec![]);
+        let m = build(&input, &roads);
+        assert_eq!(!of(&m, Marking::Lane).is_empty(), marked);
+        for side in [-1., 1.] {
+            assert!(of(&m, Marking::Edge).iter().any(|p| p.polygon.contains(P::new(1., side * 3.45))));
+        }
+    }
+}

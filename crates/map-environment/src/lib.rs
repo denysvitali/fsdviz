@@ -71,7 +71,7 @@ fn compile(inputs: &Inputs, roads: &Roads, ground: &mut Ground, reach: f64) -> E
     fixtures::streets(&site, &mut crowd);
     let mut props = crowd.all;
     props.retain(|p| site.owns(p.at));
-    let mut layers = land::unmapped(inputs, &site.land, &site.lines, &site.solids);
+    let mut layers = land::unmapped(&site);
     layers.push((map_core::Material::Paving, strips));
     layers.extend(site.land.layers);
     notes.retain(|n| n.at.abs().max_element() <= frame.side / 2.);
