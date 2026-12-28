@@ -245,9 +245,12 @@ fn what_is_wanted_first_comes_first() {
     let there = TileId { x: there.x + 2, ..there };
     let place = there.at(0.5, 0.5);
     d.view.first = vec![place];
+    d.script.borrow_mut().latency = 200.;
     let mut order = vec![];
     for _ in 0..4000 {
         d.frame();
+        // Alone on the line.
+        if d.map.stats().indexing == 0 && d.map.awaits(place.0, place.1, 14) { assert!(d.map.stats().requests <= 1, "{:?}", d.map.stats()); }
         for z in LEVELS { if !d.map.awaits(place.0, place.1, z) && !order.contains(&z) { order.push(z); } }
         if d.map.awaits(place.0, place.1, 16) { assert_ne!(d.finest(), 16, "another came first"); } else { break; }
     }

@@ -714,7 +714,7 @@ impl<T: Build> Map<T> {
         self.start_details(now);
         let [_, mut fetched, mut cpu] = self.usage();
         // Side by side they would share the line, and all come late.
-        let held = self.running.values().filter_map(|r| match r.what { What::Render(id) if self.first.contains(&id) => Some(id.z), _ => None }).min();
+        let mut held = self.running.values().filter_map(|r| match r.what { What::Render(id) if self.first.contains(&id) => Some(id.z), _ => None }).min();
         for id in self.queue.clone() {
             if self.running.len() >= self.budget.requests || held.is_some_and(|z| id.z > z || !self.first.contains(&id)) {
                 return;
@@ -737,6 +737,7 @@ impl<T: Build> Map<T> {
             (fetched, cpu) = (fetched + size, cpu + size);
             let (path, max) = (object.path(), object.size);
             let request = self.request(What::Render(id), &path, max, now);
+            if held.is_none() && self.first.contains(&id) { held = Some(id.z); }
             self.nodes.get_mut(&id).unwrap().load.request = Some(request);
             self.live.insert(id);
         }
