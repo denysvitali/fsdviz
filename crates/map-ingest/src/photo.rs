@@ -310,10 +310,27 @@ pub fn roads(frame: &Frame, features: &[Feature]) -> Vec<(P, f64)> {
     let reach = frame.side / 2. + BEYOND;
     let mut out = vec![];
     for f in features {
+        // One point can stand for an entire bank. Include both approaches
+        // even when the width/lanes are missing or change at the roof.
+        if let Geometry::Point(p) = f.geometry {
+            if f.is("barrier", "toll_booth") && !f.is("location", "underground") && p.abs().max_element() <= reach + 66. {
+                out.push((p, 96.));
+            }
+            continue;
+        }
         let Geometry::Line(line) = &f.geometry else { continue };
         let class = f.tag("highway").unwrap_or_default();
         let near = match class.trim_end_matches("_link") {
-            "motorway" | "trunk" | "primary" | "secondary" | "tertiary" | "busway" => 16.,
+            "motorway" | "trunk" => {
+                // The ordinary 16 m strip leaves holes between the two
+                // carriageways of a wide plaza. Include its outer stripes.
+                let lanes = f.tag("lanes").and_then(|s| s.trim().parse::<u32>().ok()).filter(|&n| n <= 24).unwrap_or(0);
+                let width = ["width:carriageway", "width"].iter().find_map(|key| {
+                    f.tag(key)?.trim().trim_end_matches('m').trim().replace(',', ".").parse::<f64>().ok().filter(|w| (1.8..=120.).contains(w))
+                });
+                (width.unwrap_or(5. * f64::from(lanes)) * 0.5 + 5.).max(16.)
+            }
+            "primary" | "secondary" | "tertiary" | "busway" => 16.,
             "unclassified" | "residential" | "living_street" | "road" => 12.,
             "service" if !f.is("service", "driveway") => 8.,
             _ => continue,
@@ -547,6 +564,26 @@ mod tests {
     use tiff::encoder::{colortype, Compression, TiffEncoder};
 
     const UNIT: TileId = TileId { z: 14, x: 8580, y: 5737 };
+
+    #[test]
+    fn wide_plazas_load_the_outer_lanes() {
+        let frame = Frame::new(UNIT);
+        let mut way = Feature {
+            id: Default::default(), source: 0, evidence: map_core::Evidence::Mapped,
+            tags: map_core::Tags::from([("highway".into(), "motorway_link".into())]),
+            geometry: Geometry::Line(vec![(1, -100. * P::X), (2, 100. * P::X)]),
+        };
+        let coverage = |f| roads(&frame, &[f]);
+        assert!(coverage(way.clone()).iter().all(|&(_, r)| r == 16.));
+        way.tags.insert("lanes".into(), "22".into());
+        assert!(coverage(way.clone()).iter().all(|&(_, r)| r >= 60.));
+        way.tags.insert("width".into(), "112 m".into());
+        assert!(coverage(way.clone()).iter().all(|&(_, r)| r >= 61.));
+        way.geometry = Geometry::Point(P::ZERO);
+        way.tags = map_core::Tags::from([("barrier".into(), "toll_booth".into())]);
+        let corner = P::new(66., 55.);
+        assert!(coverage(way).iter().any(|&(p, r)| p.distance(corner) <= r));
+    }
 
     #[test]
     fn places_pixels_to_a_centimetre() {
