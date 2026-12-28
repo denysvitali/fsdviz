@@ -12,13 +12,34 @@ use std::sync::Arc;
 pub fn trim(tile: &mut SemanticTile) {
     tile.roads.retain(|r| drivable(&r.class));
     tile.roads.iter_mut().for_each(|r| r.name.clear());
-    tile.paint.retain(|p| matches!(p.kind(), Marking::Lane | Marking::Edge));
+    tile.paint.retain(|p| lane(p.kind()) || mark(p.kind()).is_some());
     tile.props.retain(|p| p.model() == Model::Lamp);
     *tile = SemanticTile { x: tile.x, y: tile.y, roads: std::mem::take(&mut tile.roads), paint: std::mem::take(&mut tile.paint), props: std::mem::take(&mut tile.props), ..Default::default() };
 }
 
 fn drivable(class: &str) -> bool {
     matches!(class.trim_end_matches("_link"), "motorway" | "trunk" | "primary" | "secondary" | "tertiary" | "unclassified" | "residential" | "living_street" | "service" | "road" | "pedestrian")
+}
+
+fn lane(kind: Marking) -> bool {
+    matches!(kind, Marking::Lane | Marking::Edge)
+}
+
+/// Paint that the car also reports as a thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Crossing,
+    Stop,
+    Arrow,
+}
+
+fn mark(kind: Marking) -> Option<Mark> {
+    match kind {
+        Marking::Zebra => Some(Mark::Crossing),
+        Marking::Stop | Marking::GiveWay => Some(Mark::Stop),
+        Marking::Arrow => Some(Mark::Arrow),
+        _ => None,
+    }
 }
 
 /// A closed outline and its bounds, metres east and north.
@@ -32,7 +53,10 @@ pub struct Outline {
 pub struct Town {
     pub id: TileId,
     pub ways: Vec<Way>,
+    /// Lane lines.
     pub paint: Vec<Outline>,
+    /// Other paint, by the middle of each piece.
+    pub marks: Vec<(Vec2, Mark)>,
     /// Roundabouts and junctions: places, and how far around.
     pub busy: Vec<(Vec2, f32)>,
 }
@@ -59,11 +83,16 @@ impl Town {
             if r.roundabout { busy.extend(w.line.iter().map(|p| (p.as_vec2(), 20.))); }
         }
         busy.extend(ends.into_values().filter(|e| e.0 > 2).map(|e| (e.1.as_vec2(), 14.)));
-        let paint = tile.paint.iter().filter_map(|p| {
+        let marks = tile.paint.iter().filter_map(|p| {
+            let ring = p.polygon.as_ref()?.rings.first()?;
+            let (sum, count) = ring.points().fold((DVec2::ZERO, 0.), |(sum, n), q| (sum + place(q), n + 1.));
+            Some(((sum / f64::max(count, 1.)).as_vec2(), mark(p.kind())?))
+        }).collect();
+        let paint = tile.paint.iter().filter(|p| lane(p.kind())).filter_map(|p| {
             let ring: Vec<Vec2> = p.polygon.as_ref()?.rings.first()?.points().map(|q| place(q).as_vec2()).collect();
             Some(Outline { lo: ring.iter().copied().reduce(Vec2::min)?, hi: ring.iter().copied().reduce(Vec2::max)?, ring })
         }).collect();
-        Self { id, ways, paint, busy }
+        Self { id, ways, paint, marks, busy }
     }
 
     pub fn middle(&self) -> (f64, f64) {

@@ -213,6 +213,7 @@ pub fn LayersPanel(
                 (!missing.is_empty())
                     .then(|| view! { <small role="status">{format!("Could not load {missing}. Using simplified scenery.")}</small> })
             }}
+            {move || status.with(|st| st.without_map).map(|why| view! { <small role="status">{why}</small> })}
         </aside>
     }
 }

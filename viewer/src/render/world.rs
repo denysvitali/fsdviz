@@ -32,6 +32,7 @@ mod track;
 #[cfg(target_arch = "wasm32")]
 pub use files::{decode_map, decode_picture};
 pub use files::Opening;
+pub use town::Mark;
 
 /// Fetches along the way before the map asks. Only downloads count.
 type Ahead = map_runtime::Ahead<Tile>;
@@ -480,6 +481,19 @@ impl World {
         };
         if self.shown { return has(0., 0., FINEST) || has(0., 0., UNIT); }
         [(0., 0.), (AROUND, 0.), (-AROUND, 0.), (0., AROUND), (0., -AROUND)].into_iter().all(|(e, n)| has(e, n, FINEST))
+    }
+
+    /// Whether the map has painted there what the car reports at a scene (x, z).
+    pub fn painted(&self, at: Vec2, mark: Mark) -> bool {
+        let Some(place) = self.place.as_ref().filter(|_| self.shown) else { return false };
+        let p = place.scene.inverse().transform_point3(Vec3::new(at.x, 0., at.y));
+        let (lat, lon, _) = geo::geographic(place.pose.origin);
+        // A crossing is as long as the road is wide.
+        let reach = if mark == Mark::Crossing { 3.5 } else { 2.5 };
+        self.towns.0.iter().any(|t| {
+            let p = Vec2::new(p.x, -p.z) + DVec2::from(local_position(t.middle(), (lat, lon))).as_vec2();
+            t.marks.iter().any(|m| m.1 == mark && m.0.distance(p) < reach)
+        })
     }
 
     /// Of the ground under the car, on its storey.

@@ -136,6 +136,10 @@ pub struct Status {
     pub loading_surface: bool,
     /// The map around the car is on its way (render/world.rs).
     pub loading_map: bool,
+    /// And it doesn't show at all yet.
+    pub awaits_map: bool,
+    /// Why there is no map although one could be shown.
+    pub without_map: Option<&'static str>,
     /// Traffic models that failed to load ("Unavailable traffic assets").
     pub missing: Vec<&'static str>,
     /// Scenery images that failed to decode ("sunset" disables Golden hour).

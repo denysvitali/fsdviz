@@ -66,6 +66,11 @@ async fn pictures() -> Option<Vec<Ready>> {
 }
 
 impl Opening {
+    /// Whether the page brings what it takes. Not whether there is a map here.
+    pub fn possible() -> bool {
+        address().is_some() && hook("worker").is_some()
+    }
+
     pub fn pending(&self) -> bool {
         self.pending
     }

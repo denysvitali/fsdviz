@@ -183,6 +183,7 @@ mod gpu {
     use crate::render::quality::BROWSER_DETAIL;
     use crate::render::renderer::{ModelId, Renderer};
     use crate::render::sight;
+    use crate::render::world::Mark;
 
     const SHAPES: [FaceShape; 3] = [FaceShape::Disc, FaceShape::Square, FaceShape::Diamond];
 
@@ -283,7 +284,17 @@ mod gpu {
                 }
                 let mut paint = self.parking.borrow_mut();
                 paint.arrows.clear();
-                parts.collect(&items, signals_only, |s| paint.shows(s));
+                let world = r.world.as_ref().filter(|_| r.mapped());
+                let mapped = |s: &Symbol| world.is_some_and(|w| {
+                    let mark = match s.kind {
+                        crate::analysis::signs::CROSSWALK => Mark::Crossing,
+                        43 => Mark::Stop,
+                        k if crate::analysis::signs::is_arrow(k) => Mark::Arrow,
+                        _ => return false,
+                    };
+                    w.painted(glam::DVec2::new(-s.y, -s.x).as_vec2(), mark)
+                });
+                parts.collect(&items, signals_only, |s| paint.shows(s) || mapped(s));
             } else {
                 self.parking.borrow_mut().arrows.clear();
             }

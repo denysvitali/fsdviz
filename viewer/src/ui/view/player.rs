@@ -313,6 +313,7 @@ pub fn Player(
     let wall_overlap = RwSignal::new(false);
     let mut caption = crate::ui::forecast::OverlapCaption::default();
     let mut polled = 0.0;
+    let mut held = None;
     let mut preview_at = None;
     let mut file_updates = FileUpdates::default();
     schedule(move |t| {
@@ -337,6 +338,14 @@ pub fn Player(
             playback.update_value(Playback::reset);
             s.first_frame.set_value(false);
             seconds = 0.0;
+        }
+        // A drive starts on its map, if that comes within a moment.
+        const MOMENT: f64 = 4000.;
+        if playing && s.time.get_untracked() < 0.05 {
+            let since = *held.get_or_insert(t);
+            if t - since < MOMENT && scene.with_value(|sc| sc.as_ref().is_some_and(|sc| sc.status().awaits_map)) { seconds = 0.; }
+        } else {
+            held = None;
         }
         if t - polled >= 500.0 {
             polled = t;

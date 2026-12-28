@@ -25,12 +25,16 @@ pub struct Opening(bool);
 impl Opening {
     pub fn poll(&mut self, r: &Renderer, _car: Option<(f64, f64)>) -> Option<World> {
         if std::mem::replace(&mut self.0, true) { return None; }
-        let config = Config::from_env();
-        if config.folder.is_none() && config.url.is_none() { return None; }
-        let depot = Depot::open(config).inspect_err(|e| eprintln!("Map: {e}")).ok()?;
+        if !Self::possible() { return None; }
+        let depot = Depot::open(Config::from_env()).inspect_err(|e| eprintln!("Map: {e}")).ok()?;
         let budget = Budget { gpu: 192 << 20, cpu: 96 << 20, requests: 8 };
         let map = Map::new(Box::new(depot.source()), Select::Channel(CHANNEL.into()), budget, Decoder::threads(1));
         Some(World::new(r, map, pictures()).fetching(Source(depot)))
+    }
+
+    pub fn possible() -> bool {
+        static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SET.get_or_init(|| { let c = Config::from_env(); c.folder.is_some() || c.url.is_some() })
     }
 
     pub fn pending(&self) -> bool {

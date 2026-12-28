@@ -38,6 +38,9 @@ pub struct WorldLayer {
     opening: Opening,
     /// The map covers the car and isn't all there yet.
     coming: bool,
+    /// And doesn't show yet.
+    awaited: bool,
+    without: Option<&'static str>,
     patience: Patience,
 }
 
@@ -47,7 +50,7 @@ impl SceneLayer for WorldLayer {
     }
 
     fn status(&self, out: &mut Status) {
-        out.loading_map = self.coming;
+        (out.loading_map, out.awaits_map, out.without_map) = (self.coming, self.awaited, self.without);
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
@@ -65,6 +68,12 @@ impl SceneLayer for WorldLayer {
             if let Some(world) = self.opening.poll(r, geo.as_ref().map(|g| g.car())) { r.set_world(world); }
         }
         self.coming = on && self.opening.pending();
+        self.awaited = self.coming;
+        self.without = if !r.display_mode.uses_map() || !Opening::possible() { None } else if f.quality != Quality::Full {
+            Some("The detailed map needs a graphics card and Fast rendering off.")
+        } else if self.patience.level > 1 {
+            Some("The detailed map was too slow here. Reload the page to try again.")
+        } else { None };
         let Some(mut world) = r.world.take() else { return };
         world.lean(self.patience.level > 0);
         let astray = r.scenery.astray();
@@ -80,6 +89,7 @@ impl SceneLayer for WorldLayer {
         STATUS.with_borrow_mut(|s| if crate::render::trace::on() { *s = world.status(); });
         changed |= r.camera.see(if world.shown() { Lens::HILLS } else { Lens::FAR });
         self.coming = on && world.busy();
+        self.awaited = self.coming && !world.shown();
         r.world = Some(world);
         if changed { r.request_redraw(); }
     }
