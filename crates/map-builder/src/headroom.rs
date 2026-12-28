@@ -157,6 +157,48 @@ pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
     out
 }
 
+/// A centreline in the graph is no guarantee that a lane got a floor.
+/// Check the actual triangles at each lane centre, at the right elevation
+/// so the road under a viaduct cannot stand in for its missing deck.
+pub fn pavement(roads: &Roads, ground: &map_core::Ground, local: &Local, tile: &RenderTile) -> Vec<Note> {
+    let mut asphalt = None;
+    let mut out = vec![];
+    for road in roads.roads.iter().filter(|r| matches!(r.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") && !r.unpaved) {
+        let margin = P::splat(road.width);
+        if !geom::overlaps(geom::bounds(&road.line), [local.bounds[0] - margin, local.bounds[1] + margin]) { continue; }
+        let floor = asphalt.get_or_insert_with(|| Lid::new(tile, |m| m == Material::Asphalt));
+        let lanes = f64::from(road.lanes);
+        for lane in 0..road.lanes {
+            let offset = road.width * (0.5 - (f64::from(lane) + 0.5) / lanes);
+            let mut gap = 0.;
+            let mut worst = (0., P::ZERO);
+            for (w, h) in road.line.windows(2).zip(road.heights.windows(2)) {
+                let delta = w[1] - w[0];
+                let length = delta.length();
+                let n = (length / STEP).ceil().max(1.);
+                let side = delta.normalize_or_zero().perp() * offset;
+                for k in 0..n as usize {
+                    let t = (k as f64 + 0.5) / n;
+                    let p = w[0] + delta * t + side;
+                    if !local.owns(p) { gap = 0.; continue; }
+                    let height = if road.structure == Structure::Ground { ground.floor(p) } else { h[0] + (h[1] - h[0]) * t };
+                    if floor.over(local.at(p, height)).any(|up| up.abs() < ABOVE) {
+                        gap = 0.;
+                    } else {
+                        gap += length / n;
+                        if gap > worst.0 { worst = (gap, p); }
+                    }
+                }
+            }
+            if worst.0 >= STEP * FEWEST as f64 {
+                out.push(Note { at: worst.1, stage: "pavement", text: format!("{} {} ({}), {:?} lane {}: {:.0} m without asphalt",
+                    road.class, road.name, road.id.describe(), road.structure, lane + 1, worst.0) });
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,6 +231,30 @@ mod tests {
             Lid::new(tile, |m| of.contains(&m)).over(world.frame_of(*t).at(p, h)).collect()
         });
         tiles.iter().flat_map(|(t, tile)| world.headroom(*t, tile)).collect()
+    }
+
+    #[test]
+    fn missing_bridge_pavement_cannot_hide_above_another_road() {
+        let inputs = place(|_| 400., &[
+            ("highway=motorway lanes=2 ref=A1", &[[-380., -150.], [-280., -150.]]),
+            ("highway=motorway lanes=2 ref=A1 bridge=yes", &[[-280., -150.], [-100., -150.]]),
+            ("highway=motorway lanes=2 ref=A1", &[[-100., -150.], [-20., -150.]]),
+            ("highway=motorway_link lanes=1", &[[-180., -300.], [-180., -20.]]),
+        ]);
+        let (mut roads, mut ground) = map_roads::build(&inputs);
+        let marks = map_markings::build(&inputs, &roads);
+        let mut env = map_environment::build(&inputs, &roads, &mut ground);
+        let world = World::new(&inputs, &roads, &ground, &marks, &mut env);
+        let tile = inputs.frame.tile.descendants(16).find(|&t| world.frame_of(t).owns(P::new(-180., -150.))).unwrap();
+        let local = world.frame_of(tile);
+        let made = world.detail(tile);
+        assert!(pavement(&roads, &ground, &local, &made).is_empty());
+        // Move only the expected deck. Asphalt is still present in plan.
+        let bridge = roads.roads.iter_mut().find(|r| r.structure == Structure::Bridge).unwrap();
+        for h in &mut bridge.heights { *h += 5.; }
+        let notes = pavement(&roads, &ground, &local, &made);
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.text.contains("Bridge")));
     }
 
     const ROOF: [Material; 2] = [Material::TunnelLining, Material::Concrete];

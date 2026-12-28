@@ -19,6 +19,9 @@ pub struct Report {
     pub bytes: BTreeMap<&'static str, [u64; 2]>,
     pub area: f64,
     pub road: f64,
+    /// Clipped pieces and centreline metres, including both carriageways.
+    highways: BTreeMap<(String, String), (usize, f64)>,
+    pavement: Vec<String>,
 }
 
 /// Along a tile's edge: position to heights of the ground there, in mm above
@@ -71,6 +74,9 @@ pub fn check(store: &Store, snapshot: &Snapshot) -> Result<Report> {
     }
     let close = tiles.keys().filter(|t| t.z == 16).count();
     if r.flaws.len() > (close / 100).max(3) { r.problems.push(format!("{} flaws in {close} tiles are too many", r.flaws.len())); }
+    if !r.pavement.is_empty() {
+        r.problems.push(format!("{} highway lanes missing pavement", r.pavement.len()));
+    }
     if r.shut.len() > (close / 4).max(4) { r.problems.push(format!("{} roads without headroom in {close} tiles are too many", r.shut.len())); }
     Ok(r)
 }
@@ -149,10 +155,11 @@ fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut
     if let Some(o) = &entry.debug {
         let d: DebugTile = store.get(o)?;
         if (d.x, d.y) != (id.x, id.y) { r.problems.push("debug tile of another place".into()); }
-        r.shut.extend(d.notes.iter().filter(|n| n.stage == crate::headroom::STAGE).map(|n| {
+        for n in d.notes.iter().filter(|n| matches!(n.stage.as_str(), crate::headroom::STAGE | "pavement")) {
             let (lat, lon) = id.at(f64::from(n.x) / SEMANTIC_EXTENT, f64::from(n.y) / SEMANTIC_EXTENT);
-            format!("{:.6}, {:.6}: {}", lat.to_degrees(), lon.to_degrees(), n.text)
-        }));
+            let list = if n.stage == "pavement" { &mut r.pavement } else { &mut r.shut };
+            list.push(format!("{:.6}, {:.6}: {}", lat.to_degrees(), lon.to_degrees(), n.text));
+        }
     }
     if id.z == 14 && entry.semantic.is_some() { r.area += (id.metres() / 1000.).powi(2); }
     debug_assert!(objects(entry).count() > 0);
@@ -177,7 +184,16 @@ fn semantic(t: &SemanticTile, id: TileId, r: &mut Report) {
             continue;
         };
         let points: Vec<_> = line.points().collect();
-        r.road += points.windows(2).map(|w| f64::from(w[1][0] - w[0][0]).hypot(f64::from(w[1][1] - w[0][1]))).sum::<f64>() * metres;
+        let length = points.windows(2).map(|w| f64::from(w[1][0] - w[0][0]).hypot(f64::from(w[1][1] - w[0][1]))).sum::<f64>() * metres;
+        r.road += length;
+        if matches!(road.class.as_str(), "motorway" | "motorway_link" | "trunk" | "trunk_link") {
+            let total = r.highways.entry((road.class.clone(), format!("{:?}", road.structure()))).or_default();
+            total.0 += 1;
+            total.1 += length;
+            if road.lanes_forward > road.lanes || road.oneway && road.lanes_forward != road.lanes {
+                *bad.entry("highway lane directions").or_default() += 1;
+            }
+        }
         if !(100..=8000).contains(&road.width_cm) || road.lanes == 0 { *bad.entry("road width").or_default() += 1; }
         for n in [road.from, road.to] { *ends.entry(n).or_default() += 1; }
     }
@@ -195,7 +211,10 @@ impl Report {
         println!("{} triangles, {} props, {:.1} km² of streets, {:.1} km of road", self.triangles, self.copies, self.area, self.road / 1000.);
         for (name, [size, raw]) in &self.bytes { println!("{name:>9}: {:.2} MB stored, {:.2} MB raw", *size as f64 / 1e6, *raw as f64 / 1e6); }
         if self.area > 0. { println!("   render: {:.2} MB per km²", render as f64 / 1e6 / self.area); }
-        for list in [&self.flaws, &self.shut] {
+        for ((class, structure), (pieces, metres)) in &self.highways {
+            println!("   {class} {structure}: {pieces} pieces, {:.2} km", metres / 1000.);
+        }
+        for list in [&self.pavement, &self.flaws, &self.shut] {
             for f in list.iter().take(LISTED) { println!("△ {f}"); }
             if list.len() > LISTED { println!("△ … {} more", list.len() - LISTED); }
         }
