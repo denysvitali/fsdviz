@@ -112,7 +112,8 @@ fn facade(in: FacadeOut) -> Look {
     let fine = 1.0 - smoothstep(0.01, 0.05, px.y);
     let at = in.at + seed;
     var c = in.wall.rgb;
-    c *= 0.93 + 0.1 * noise(at * 0.31, foot * 0.31) + 0.05 * noise(at * vec2f(2.7, 0.22), foot * 2.7) + fine * 0.07 * (noise(in.at * 38.0, foot * 38.0) - 0.5);
+    let grit = textureSampleGrad(grain_map, tiled, at / 2.8, gx / 2.8, gy / 2.8).r;
+    c *= 1.0 + 0.16 * patches(at, 3.3, foot) + 0.09 * (noise(at * vec2f(2.7, 0.22), foot * 2.7) - 0.5) + 1.55 * (grit - 0.04);
     let edge = min(in.at.x, in.window.w - in.at.x);
     if (front == STONE) {
         let course = floor(h / 0.42);
@@ -227,10 +228,10 @@ fn facade(in: FacadeOut) -> Look {
         // Panes never sit quite flat, so neighbours reflect different clouds.
         let tilt = normalize(outward + along * (luck - 0.5) * 0.05 + vec3f(0.0, (luck2 - 0.5) * 0.035, 0.0));
         let r = reflect(ray, tilt);
-        // Below the horizon it mirrors the houses across the street.
-        let clouds = sky(r, 2.0);
-        out.mirror = mix(vec3f(0.15, 0.155, 0.15) * frame.skylight.rgb, mix(clouds, vec3f(luma(clouds)), 0.35), smoothstep(-0.02, 0.03, r.y));
-        out.shine = clear * hole * (select(0.17, 0.34, glazed) + 0.83 * pow(1.0 - clamp(dot(-ray, tilt), 0.0, 1.0), 4.0));
+        let surroundings = reflected(in.rel, r, 2.0);
+        out.mirror = mix(surroundings, vec3f(luma(surroundings)), 0.24);
+        let base = select(0.17, 0.34, glazed);
+        out.shine = clear * hole * mix(base, 1.0, pow(1.0 - clamp(dot(-ray, tilt), 0.0, 1.0), 5.0));
         // In the evening some are at home, and shops keep their lights on.
         let lit_up = frame.sunlight.w * select(step(0.62, hash(cell + 7.3)), 1.0, store);
         out.glow = inside * vec3f(1.75, 1.36, 0.92) * lit_up * hole * (0.6 + 0.8 * luck);

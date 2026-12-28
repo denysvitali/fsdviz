@@ -31,8 +31,8 @@ pub struct Light {
 impl Light {
     /// A clear morning.
     pub const DAY: Self = Self {
-        toward: Vec3::new(0.66, 0.68, 0.31), sun: Vec3::new(1.18, 1.01, 0.79), sky: Vec3::new(0.60, 0.62, 0.66), ground: Vec3::new(0.36, 0.29, 0.21),
-        bounce: Vec3::new(0.42, 0.40, 0.37), haze: Vec3::new(0.42, 0.53, 0.64), sight: 8700., dome: Vec3::ONE, exposure: 1., adapt: true, lamps: 0., dark: 0.,
+        toward: Vec3::new(0.66, 0.68, 0.31), sun: Vec3::new(1.16, 1.055, 0.94), sky: Vec3::new(0.515, 0.62, 0.755), ground: Vec3::new(0.32, 0.285, 0.252),
+        bounce: Vec3::new(0.315, 0.32, 0.33), haze: Vec3::new(0.42, 0.53, 0.64), sight: 8700., dome: Vec3::ONE, exposure: 1., adapt: true, lamps: 0., dark: 0.,
     };
     /// A town under a moon.
     pub const NIGHT: Self = Self {

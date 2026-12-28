@@ -1,18 +1,19 @@
 //! The distinctive parts of a place, in metres in its own footprint.
 //! They travel as ordinary compressed meshes to all three viewers.
-use super::{Finish, Model};
+use super::{Model, Paint};
 use glam::DVec3 as V;
 use map_core::{Building, P};
+use map_format::proto::Finish::{Ashlar, Frosted, Unspecified as Plain};
 use map_format::proto::Material::{Concrete, Metal, RoofFlat, Wall};
 
-const STEEL: Finish = (Metal, 0x8d989e);
-const RIM: Finish = (Metal, 0xe1e0d8);
-const DARK: Finish = (Metal, 0x434d53);
+const STEEL: Paint = (Metal, 0x8d989e, Plain);
+const RIM: Paint = (Metal, 0xe1e0d8, Plain);
+const DARK: Paint = (Metal, 0x434d53, Plain);
 
 impl Model<'_> {
     /// Rectangular section, in any direction. The first two axes span
     /// the cross section, the third runs from end to end.
-    fn beam(&mut self, finish: Finish, from: V, to: V, width: f64, height: f64) {
+    fn beam(&mut self, finish: Paint, from: V, to: V, width: f64, height: f64) {
         let d = (to - from).normalize();
         let across = if d.z.abs() > 0.999 { V::X } else { V::Z.cross(d).normalize() };
         let u = across * (width / 2.);
@@ -26,7 +27,7 @@ impl Model<'_> {
         }
     }
 
-    fn block(&mut self, finish: Finish, middle: [f64; 3], [length, width, height]: [f64; 3]) {
+    fn block(&mut self, finish: Paint, middle: [f64; 3], [length, width, height]: [f64; 3]) {
         let p = V::from(middle);
         let r = V::X * (length / 2.);
         self.beam(finish, p - r, p + r, width, height);
@@ -39,16 +40,16 @@ impl Model<'_> {
         let high = b.height;
         let low = b.min_height + 0.25;
         let girder = w * 0.55;
-        let panel = (Wall, b.wall_rgb);
+        let panel = (Wall, b.wall_rgb, Frosted);
         for side in [-1., 1.] {
             let y = side * girder;
             // Inner polycarbonate screen, low wing fascia and silver channels.
             self.block(panel, [0., y, (high + 2.85) / 2.], [2. * l, 0.24, high - 2.85]);
-            self.block((Wall, 0xcfd3c8), [0., y + side * 0.47, (low + 2.85) / 2.], [2. * l, 0.7, low - 2.85]);
+            self.block((Wall, 0xcfd3c8, Frosted), [0., y + side * 0.47, (low + 2.85) / 2.], [2. * l, 0.7, low - 2.85]);
             for (inside, outside, z) in [(0.33, girder + 0.12, high), (girder + 0.72, w, low)] {
                 let centre = side * (inside + outside) / 2.;
                 let width = outside - inside;
-                self.block((Metal, b.roof_rgb), [0., centre, z - 0.11], [2. * l, width, 0.22]);
+                self.block((Metal, b.roof_rgb, Frosted), [0., centre, z - 0.11], [2. * l, width, 0.22]);
                 if self.part != 0 { continue; }
                 for edge in [inside, outside] {
                     self.block(RIM, [0., side * edge, z - 0.12], [2. * l + 0.12, 0.095, 0.32]);
@@ -60,13 +61,13 @@ impl Model<'_> {
                 // Fine ribs show on both faces of the translucent roof.
                 for i in -34..=34 {
                     let x = l * f64::from(i) / 35.;
-                    let metal = if i % 5 == 0 { STEEL } else { (Metal, 0xabb2af) };
+                    let metal = if i % 5 == 0 { STEEL } else { (Metal, 0xabb2af, Plain) };
                     self.block(metal, [x, centre, z - 0.12], [0.045, width, 0.27]);
                 }
             }
             for k in [-3., -1., 1., 3.] {
                 let x = l * k / 4.;
-                self.block((Concrete, 0x999993), [x, y, 1.1], [0.65, 0.72, 3.9]);
+                self.block((Concrete, 0x999993, Plain), [x, y, 1.1], [0.65, 0.72, 3.9]);
                 if self.part != 0 { continue; }
                 self.block(STEEL, [x, y, 2.77], [0.95, 1.08, 0.17]);
                 self.block(DARK, [x, y, 0.29], [0.73, 0.78, 0.35]);
@@ -77,8 +78,8 @@ impl Model<'_> {
             self.block(RIM, [0., y - side * 0.12, 5.05], [2. * l, 0.1, 0.085]);
             for i in -35..=35 {
                 let x = l * f64::from(i) / 35.;
-                self.block((Metal, 0x9da6a6), [x, y - side * 0.13, 4.95], [0.045, 0.05, high - 3.12]);
-                self.block((Metal, 0xb2b6ae), [x, y + side * 0.82, 3.89], [0.04, 0.05, 2.14]);
+                self.block((Metal, 0x9da6a6, Plain), [x, y - side * 0.13, 4.95], [0.045, 0.05, high - 3.12]);
+                self.block((Metal, 0xb2b6ae, Plain), [x, y + side * 0.82, 3.89], [0.04, 0.05, 2.14]);
             }
             // Open grille at the ends of each girder.
             for k in [-1., 1.] {
@@ -93,7 +94,7 @@ impl Model<'_> {
                 for k in [-1., 1.] {
                     self.block(STEEL, [x + k * 1.14, y, 0.34], [0.12, 0.46, 0.53]);
                 }
-                self.block((Metal, 0xb1b6b5), [x, y, 0.62], [3., 0.54, 0.11]);
+                self.block((Metal, 0xb1b6b5, Plain), [x, y, 0.62], [3., 0.54, 0.11]);
                 self.block(STEEL, [x, y + side * 0.22, 0.84], [3., 0.07, 0.41]);
             }
         }
@@ -110,11 +111,11 @@ impl Model<'_> {
         let x = x + 0.87;
         self.block(DARK, [x, y, 1.51], [1.09, 0.26, 2.55]);
         for face in [-1., 1.] {
-            self.block((Wall, 0xe6e5d9), [x, y + face * 0.14, 1.51], [0.98, 0.035, 2.38]);
-            self.block((Wall, 0x284760), [x, y + face * 0.17, 2.45], [0.98, 0.035, 0.25]);
+            self.block((Wall, 0xe6e5d9, Plain), [x, y + face * 0.14, 1.51], [0.98, 0.035, 2.38]);
+            self.block((Wall, 0x284760, Plain), [x, y + face * 0.17, 2.45], [0.98, 0.035, 0.25]);
             for (i, rgb) in [0x964463, 0xd57e36, 0x286798].into_iter().enumerate() {
                 let h = 2.05 - 0.24 * i as f64;
-                self.block((Wall, rgb), [x - 0.31 * face, y + face * 0.17, h], [0.16, 0.035, 0.16]);
+                self.block((Wall, rgb, Plain), [x - 0.31 * face, y + face * 0.17, h], [0.16, 0.035, 0.16]);
                 self.block(STEEL, [x + 0.11 * face, y + face * 0.17, h], [0.54, 0.035, 0.055]);
             }
         }
@@ -145,9 +146,9 @@ impl Model<'_> {
         }
         let top = b.height;
         let soffit = b.min_height;
-        let concrete = (Concrete, b.wall_rgb);
-        let stone = (Concrete, 0xd5bd9d);
-        let red = (Wall, 0xa02f23);
+        let concrete = (Concrete, b.wall_rgb, Plain);
+        let stone = (Concrete, 0xd5bd9d, Ashlar);
+        let red = (Wall, 0xa02f23, Plain);
         let inset = |p: P| p - (p + P::X * 3.2).normalize_or_zero() * 0.14;
         let pier = |i: usize| {
             let x = edge[i % edge.len()].midpoint(edge[(i + 1) % edge.len()]).x;
@@ -157,7 +158,7 @@ impl Model<'_> {
             let (p, q) = (edge[i], edge[(i + 1) % edge.len()]);
             let (u, v) = (inset(p), inset(q));
             self.face(concrete, [p.extend(soffit), q.extend(soffit), q.extend(top), p.extend(top)]);
-            self.face((RoofFlat, b.roof_rgb), [V::Z * (top - 0.06), u.extend(top), v.extend(top)]);
+            self.face((RoofFlat, b.roof_rgb, Plain), [V::Z * (top - 0.06), u.extend(top), v.extend(top)]);
             self.face(concrete, [p.extend(top), q.extend(top), v.extend(top), u.extend(top)]);
             self.face(red, [V::Z * soffit, q.extend(soffit), p.extend(soffit)]);
             // Curved bearing walls continue the line of the outer fascia.
@@ -192,12 +193,12 @@ impl Model<'_> {
             let x = -1.08 + side * 1.38;
             self.block(DARK, [x, 0.67, 1.35], [0.08, 1.85, 2.58]);
             for k in [-1., 1.] {
-                self.block((Metal, 0xb1aca4), [x + side * 0.05, 0.67 + 0.4 * k, 1.34], [0.065, 0.77, 2.35]);
+                self.block((Metal, 0xb1aca4, Plain), [x + side * 0.05, 0.67 + 0.4 * k, 1.34], [0.065, 0.77, 2.35]);
             }
             self.block(DARK, [x, -0.55, 1.38], [0.068, 0.18, 0.37]);
-            self.block((Wall, 0xf3cb8c), [x + side * 0.04, -0.55, 1.42], [0.035, 0.09, 0.09]);
+            self.block((Wall, 0xf3cb8c, Plain), [x + side * 0.04, -0.55, 1.42], [0.035, 0.09, 0.09]);
             for i in 1..7 {
-                self.block((Wall, 0xad9273), [-1.08, 0.67 + side * 1.58, f64::from(i) * 0.59], [2.70, 0.018, 0.018]);
+                self.block((Wall, 0xad9273, Plain), [-1.08, 0.67 + side * 1.58, f64::from(i) * 0.59], [2.70, 0.018, 0.018]);
             }
         }
         // Guardrail around the curved end of the stairwell.

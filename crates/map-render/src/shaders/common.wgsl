@@ -313,7 +313,8 @@ fn openness(rel: vec3f, n: vec3f) -> vec2f {
         seen += free;
         if (i < 4u) { near += free; }
     }
-    return mix(vec2f(1.0), vec2f(seen / 8.0, 0.72 + 0.28 * near / 4.0), (1.0 - smoothstep(0.8, 0.96, rim)) * frame.sun.w);
+    let contact = mix(mix(0.60, 0.72, frame.dome.w), 1.0, near / 4.0);
+    return mix(vec2f(1.0), vec2f(seen / 8.0, contact), (1.0 - smoothstep(0.8, 0.96, rim)) * frame.sun.w);
 }
 
 fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {
@@ -412,17 +413,21 @@ fn street_lamps(rel: vec3f, n: vec3f) -> vec3f {
 
 // ------------------------------------------------------------------ output
 
-// Keeps colours and rolls only the brightest off (Khronos PBR Neutral). What
-// it takes from every channel would leave nothing of a night, and of grass only
-// yellow: there the toe scales all three by their brightness.
+// Scale the toe by luminance so even dark tinted glass keeps its hues.
+// Start the shoulder sooner in daylight, where pale stone faces the sun.
+// As in PBR Neutral, compress all channels together then ease toward white.
 fn tone(c: vec3f) -> vec3f {
-    let low = min(c.r, min(c.g, c.b));
-    let toe = 1.0 - 0.009 / (max(luma(c), 0.0) + 0.05);
-    let x = mix(c - select(0.04, low - 6.25 * low * low, low < 0.08), c * toe, frame.dome.w);
+    let y = max(luma(c), 0.0);
+    let day = mix(c, vec3f(y), 0.055) * (1.0 - 0.029 / (y + 0.14));
+    let night = c * (1.0 - 0.009 / (y + 0.05));
+    let x = mix(day, night, frame.dome.w);
     let peak = max(x.r, max(x.g, x.b));
-    if (peak < 0.76) { return x; }
-    let top = 1.0 - 0.0576 / (peak + 0.24 - 0.76);
-    return mix(x * (top / peak), vec3f(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+    let knee = mix(0.57, 0.76, frame.dome.w);
+    if (peak < knee) { return x; }
+    let range = 1.0 - knee;
+    let top = 1.0 - range * range / (peak + range - knee);
+    let white = mix(0.36, 0.15, frame.dome.w);
+    return mix(x * (top / peak), vec3f(top), 1.0 - 1.0 / (white * (peak - top) + 1.0));
 }
 
 // Of the pixel. Every entry point that writes a colour sets it.

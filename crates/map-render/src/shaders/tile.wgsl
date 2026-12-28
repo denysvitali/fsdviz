@@ -20,8 +20,8 @@ struct TileOut {
     @location(2) normal: vec3f,
     // Blends between runs that share a face, as distant land does.
     @location(3) rgb: vec3f,
-    // Material, and 1 for a colour of its own.
-    @location(4) @interpolate(flat) kind: vec2u,
+    // Material, 1 for a colour of its own, surface finish for solids.
+    @location(4) @interpolate(flat) kind: vec3u,
     // The way of the street, for paving and kerbs.
     @location(5) @interpolate(flat) lane: vec2f,
     // Metres to the kerb, and for paving and kerbs those along it.
@@ -52,6 +52,12 @@ const BALLAST = 21u;
 const PITCH = 22u;
 const TUNNEL_LINING = 23u;
 const METAL = 24u;
+
+// Finish in map.proto. Unknown finishes fall back to the base material.
+const ASHLAR = 1u;
+const GLASS = 2u;
+const MARBLE = 3u;
+const FROSTED = 4u;
 
 // As TileId::place in map-format.
 fn place(a: vec4u) -> vec3f {
@@ -102,7 +108,7 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     out.along = f32(b & 0xffffu) * 0.02;
     out.lane = vec2f(cos(way), sin(way));
     out.aside = f32(b >> 16u) * 0.01;
-    out.kind = vec2u(material, select(0u, 1u, (a.w & 0xffffffu) != 0u && material != FACADE));
+    out.kind = vec3u(material, select(0u, 1u, (a.w & 0xffffffu) != 0u && material != FACADE), a.w >> 24u);
     return out;
 }
 
@@ -406,10 +412,73 @@ fn tiles(in: TileOut, n: vec3f, foot: f32) -> vec3f {
     let id = vec2f(floor(column), floor(row));
     let round = 1.0 - abs(fract(column) - 0.5) * 2.0;
     let lap = smoothstep(0.0, 0.22, fract(row));
+    // Keep the broader colour variation after adjacent ridges share a pixel.
+    relief = (1.0 - smoothstep(0.025, 0.085, foot)) * (0.32 * round + 0.27 * lap);
     let shade = mix(1.0, (0.78 + 0.30 * sqrt(round)) * (0.70 + 0.34 * lap), seen);
     let burnt = (hash(id) - 0.5) * 0.34 * seen;
     let moss = patches(p, 2.9, foot) + 0.5 * patches(p, 0.7, foot);
-    return mix(base, base * vec3f(0.72, 0.80, 0.78), clamp(0.3 + moss, 0.0, 1.0)) * shade * (1.0 + burnt + 0.18 * patches(p, 6.0, foot));
+    return mix(base, base * vec3f(0.72, 0.80, 0.78), clamp(0.3 + moss, 0.0, 1.0)) * shade * (1.0 + burnt + 0.27 * patches(p, 6.0, foot) + 0.17 * patches(p, 1.4, foot));
+}
+
+// Looking out from a window. Trace a few points in the existing overhead
+// depth map so buildings and trees across the street break up the skyline.
+// At low quality or beyond its edge use the horizon alone.
+fn reflected(rel: vec3f, ray: vec3f, blur: f32) -> vec3f {
+    var clear = smoothstep(-0.08, 0.09, ray.y);
+    if (frame.canopy.x > 0.0 && clear > 0.0 && ray.y < 0.9) {
+        let start = (frame.cover * vec4f(rel, 1.0)).xyz;
+        let step = (frame.cover * vec4f(ray, 0.0)).xyz;
+        for (var d = 7.0; d <= 56.0; d *= 2.0) {
+            let p = start + step * d;
+            let rim = max(abs(p.x - 0.5), abs(p.y - 0.5));
+            let free = textureSampleCompareLevel(cover_map, shadow_sampler, p.xy, p.z);
+            clear *= mix(1.0, free, frame.sun.w * (1.0 - smoothstep(0.40, 0.49, rim)));
+        }
+    }
+    let clouds = sky(ray, blur);
+    let street = mix(frame.groundlight.rgb, frame.skylight.rgb, smoothstep(-0.6, 0.6, ray.y)) * 0.22;
+    return mix(street, clouds, clear);
+}
+
+// Project onto the dominant axis. A slightly different packed normal
+// on the next triangle must not move joints across a long wall.
+fn surface_uv(p: vec3f, n: vec3f) -> vec2f {
+    let side = select(p.x, p.z, abs(n.x) > abs(n.z));
+    return select(vec2f(side, p.y), p.xz, abs(n.y) > 0.7);
+}
+
+// The room sits back from the plane of the glass. Its projection slides
+// behind the actual mullions as the eye moves past an entrance.
+fn glazing(in: TileOut, n: vec3f, uv: vec2f, foot: f32) -> vec3f {
+    let ray = normalize(in.rel);
+    let facing = clamp(-dot(ray, n), 0.0, 1.0);
+    let slide = surface_uv(ray + n * facing, n);
+    let pane = hash(floor(uv / vec2f(1.65, 3.6))) - 0.5;
+    let tilt = normalize(n + vec3f(-n.z, 0.55, n.x) * (0.026 * pane));
+    let mirror = reflect(ray, tilt);
+    let fresnel = 0.19 + 0.79 * pow(1.0 - facing, 5.0);
+    let scene = reflected(in.rel, mirror, 1.7 + smoothstep(0.04, 0.25, foot) * 2.5);
+    let room = uv + slide * (1.3 / max(facing, 0.28));
+    let at = room / vec2f(4.5, 4.2);
+    let spot = vec2f(fract(at.x), 1.0 - fract(at.y));
+    let box = vec2f(0.042 + 0.25 * floor(hash(at) * 4.0), 0.79) + spot * vec2f(0.166, 0.195);
+    let inside = textureSampleLevel(room_map, tiled, box, clamp(log2(foot * 36.0), 0.0, 5.0)).rgb;
+    let light = mix(0.22 * frame.skylight.rgb, vec3f(1.45, 1.04, 0.60), frame.sunlight.w);
+    let colour = tint(in, vec3f(0.05, 0.08, 0.09));
+    let behind = inside * light + colour * (frame.skylight.rgb * 0.54 + lamplight(in.rel, n));
+    return mix(behind, scene * vec3f(0.79, 0.92, 0.96), fresnel) * (1.0 + 0.14 * pane);
+}
+
+// Veins follow the folds in the stone, from broad beds down to pale hairs.
+// Fade the fine calcite first as the projected width approaches a pixel.
+fn marble(uv: vec2f, foot: f32, base: vec3f) -> vec3f {
+    let bed = vec2f(uv.x, dot(uv, vec2f(0.47, 1.0)));
+    let fold = patches(bed, 1.8, foot) + 0.32 * patches(bed, 0.42, foot) + 0.11 * patches(bed, 0.12, foot);
+    let p = vec2f(bed.x * 0.53, bed.y + fold * 1.45);
+    let grain = speckle(p, 0.045, foot);
+    let seam = patches(p, 0.74, foot) + 0.11 * grain;
+    let veins = (1.0 - smoothstep(0.004, 0.029 + foot * 0.4, abs(seam))) * min(1.0, 0.028 / foot);
+    return base * (0.92 + 0.72 * fold + 0.54 * seam + 0.44 * grain) + vec3f(0.11, 0.135, 0.12) * veins;
 }
 
 @fragment
@@ -420,37 +489,67 @@ fn fs_built(in: TileOut) -> @location(0) vec4f {
     if (opened(in.rel, 0.35 * frame.sight.w) > grainy(in.clip.xy) || driven_through(in.rel)) { discard; }
     let n = upright(in);
     let p = in.site;
-    // Walls are textured across and up, the rest from above.
-    let wide = normalize(vec2f(-n.z, n.x) + vec2f(1e-4, 0.0));
-    let flat_uv = select(vec2f(dot(p.xz, wide), p.y), p.xz, abs(n.y) > 0.7);
-    let streak = noise(vec2f(flat_uv.x * 1.1, flat_uv.y * 0.12), foot) - 0.5;
+    let uv = surface_uv(p, n);
+    let finish = in.kind.z;
+    if (finish == GLASS) { return finished(glazing(in, n, uv, foot), in.rel); }
+    across = dpdx(uv);
+    down = dpdy(uv);
+    relief = 0.0;
+    let streak = noise(uv * vec2f(1.1, 0.12), foot) - 0.5;
     var out = Front(vec3f(0.5), vec3f(0.0));
     var open = 1.0;
     var gloss = 0.0;
-    switch in.kind.x {
-        case ROOF_TILE: { out.albedo = tiles(in, n, foot); }
-        case ROOF_FLAT: {
-            out.albedo = tint(in, vec3f(0.27, 0.265, 0.255)) * (1.0 + 0.16 * patches(p.xz, 5.0, foot) + 0.35 * speckle(p.xz, 0.04, foot) + 0.08 * patches(p.xz, 0.9, foot));
+    if (finish == ASHLAR) {
+        let block = slabs(uv, vec2f(1.10, 0.48), foot);
+        let flecks = grain(uv, 2.6) - 0.04;
+        relief = 0.7 * flecks - 0.32 * block.x;
+        let weather = 0.20 * streak + 0.18 * patches(uv, 2.4, foot) + 0.16 * speckle(uv, 0.17, foot);
+        let tone = 0.79 + 0.31 * block.y + weather + 2.2 * flecks;
+        out.albedo = tint(in, vec3f(0.47, 0.42, 0.35)) * tone * (1.0 - 0.50 * block.x);
+    } else if (finish == MARBLE) {
+        out.albedo = marble(uv, foot, tint(in, vec3f(0.04, 0.09, 0.075)));
+        gloss = 0.07 + 0.025 * streak;
+    } else if (finish == FROSTED) {
+        // Diffusing panels transmit some daylight even on the underside.
+        let ribs = (1.0 - smoothstep(0.01, 0.06, foot)) * cos(uv.x * 70.0);
+        let panel = tint(in, vec3f(0.6, 0.63, 0.61));
+        out.albedo = panel * (0.72 + 0.14 * streak + 0.04 * ribs);
+        out.glow = panel * frame.skylight.rgb * (0.18 + 0.31 * max(-n.y, 0.0));
+        gloss = 0.065;
+    } else {
+        switch in.kind.x {
+            case ROOF_TILE: { out.albedo = tiles(in, n, foot); }
+            case ROOF_FLAT: {
+                relief = grain(uv, 3.4);
+                out.albedo = tint(in, vec3f(0.27, 0.265, 0.255)) * (0.90 + 2.4 * relief + 0.24 * patches(uv, 5.0, foot) + 0.16 * patches(uv, 0.9, foot));
+            }
+            case CONCRETE: {
+                let form = abs(fract(uv.y / 1.25) - 0.5) * 1.25;
+                let seam = smoothstep(0.608 - foot, 0.618, form) * min(1.0, 0.02 / foot) * (1.0 - smoothstep(0.05, 0.2, foot));
+                relief = grain(uv, 2.6) - 0.18 * seam;
+                out.albedo = tint(in, vec3f(0.42, 0.41, 0.39)) * (0.91 + 2.0 * relief + 0.26 * streak + 0.21 * patches(uv, 1.9, foot) + 0.16 * speckle(uv, 0.07, foot));
+            }
+            case RAIL: { out.albedo = vec3f(0.30, 0.27, 0.25) * (1.0 + 0.2 * patches(p.xz, 0.4, foot)); gloss = select(0.1, 0.5, n.y > 0.8); }
+            case TUNNEL_LINING: {
+                // Lamps in a row would need the road's line: an even dim light.
+                out.albedo = tint(in, vec3f(0.36, 0.355, 0.33)) * (1.0 + 0.2 * streak);
+                out.glow = out.albedo * vec3f(0.34, 0.31, 0.24);
+                open = 0.35;
+            }
+            case METAL: { out.albedo = tint(in, vec3f(0.30, 0.32, 0.33)) * (0.9 + 0.14 * streak); gloss = 0.16; }
+            default: {
+                relief = grain(uv, 2.4) * 0.48;
+                out.albedo = tint(in, vec3f(0.52, 0.48, 0.42)) * (0.94 + 2.4 * relief + 0.22 * streak + 0.14 * patches(uv, 0.8, foot));
+            }
         }
-        case CONCRETE: {
-            let form = abs(fract(flat_uv.y / 1.25) - 0.5) * 1.25;
-            let seam = smoothstep(0.608 - foot, 0.618, form) * min(1.0, 0.02 / foot) * (1.0 - smoothstep(0.05, 0.2, foot));
-            out.albedo = tint(in, vec3f(0.42, 0.41, 0.39)) * (1.0 + 0.22 * streak + 0.12 * patches(flat_uv, 1.9, foot) + 0.15 * speckle(flat_uv, 0.02, foot)) * (1.0 - 0.3 * seam);
-        }
-        case RAIL: { out.albedo = vec3f(0.30, 0.27, 0.25) * (1.0 + 0.2 * patches(p.xz, 0.4, foot)); gloss = select(0.1, 0.5, n.y > 0.8); }
-        case TUNNEL_LINING: {
-            // Lamps in a row would need the road's line: an even dim light.
-            out.albedo = tint(in, vec3f(0.36, 0.355, 0.33)) * (1.0 + 0.2 * streak);
-            out.glow = out.albedo * vec3f(0.34, 0.31, 0.24);
-            open = 0.35;
-        }
-        case METAL: { out.albedo = tint(in, vec3f(0.30, 0.32, 0.33)) * (1.0 + 0.1 * streak); gloss = 0.25; }
-        default: { out.albedo = tint(in, vec3f(0.52, 0.48, 0.42)) * (1.0 + 0.18 * streak + 0.08 * patches(flat_uv, 0.8, foot) + 0.10 * speckle(flat_uv, 0.03, foot)); }
     }
-    var c = lit(out.albedo, n, in.rel, open) + out.glow;
+    var c = lit(out.albedo, embossed(n, in.rel), in.rel, open) + out.glow;
     if (gloss > 0.0) {
-        let mirror = reflect(normalize(in.rel), n);
-        c += sky(vec3f(mirror.x, abs(mirror.y), mirror.z), 4.0) * gloss * 0.35;
+        let ray = normalize(in.rel);
+        let mirror = reflect(ray, n);
+        let glance = pow(1.0 - clamp(-dot(n, ray), 0.0, 1.0), 5.0);
+        let shine = gloss + (1.0 - gloss) * 0.32 * glance;
+        c = mix(c, reflected(in.rel, mirror, select(4.0, 2.5, finish == MARBLE)), shine);
     }
     return finished(c, in.rel);
 }

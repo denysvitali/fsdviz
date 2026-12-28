@@ -1,10 +1,11 @@
 //! Deliberately small Wavefront subset for checked-in models. Reject
 //! unsupported records instead of quietly dropping faces or materials.
-use super::{Finish, Material, Model, P, V};
+use super::{Material, Model, Paint, P, V};
+use map_format::proto::Finish;
 
 pub(super) struct Geometry {
     vertices: Vec<V>,
-    faces: Vec<([usize; 3], Finish)>,
+    faces: Vec<([usize; 3], Paint)>,
     shell: usize,
 }
 
@@ -29,15 +30,20 @@ impl Geometry {
                 }
                 "usemtl" => {
                     let (name, rgb) = next()?.split_once('_').ok_or(n)?;
-                    let kind = match name {
-                        "wall" => Material::Wall,
-                        "roof" => Material::RoofFlat,
-                        "metal" => Material::Metal,
-                        "stone" => Material::Concrete,
+                    let (kind, surface) = match name {
+                        "wall" => (Material::Wall, Finish::Unspecified),
+                        "roof" => (Material::RoofFlat, Finish::Unspecified),
+                        "metal" => (Material::Metal, Finish::Unspecified),
+                        "stone" => (Material::Concrete, Finish::Unspecified),
+                        "tiles" => (Material::RoofTile, Finish::Unspecified),
+                        "ashlar" => (Material::Wall, Finish::Ashlar),
+                        "glass" => (Material::Wall, Finish::Glass),
+                        "marble" => (Material::Wall, Finish::Marble),
+                        "frosted" => (Material::Wall, Finish::Frosted),
                         _ => return Err(n),
                     };
                     if rgb.len() != 6 { return Err(n); }
-                    finish = Some((kind, u32::from_str_radix(rgb, 16).map_err(|_| n)?));
+                    finish = Some((kind, u32::from_str_radix(rgb, 16).map_err(|_| n)?, surface));
                 }
                 "f" => {
                     let mut index = || next()?.parse::<usize>().ok().filter(|i| (1..=vertices.len()).contains(i)).map(|i| i - 1).ok_or(n);

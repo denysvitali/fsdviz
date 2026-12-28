@@ -9,7 +9,7 @@ use Part::{Relation, Way};
 mod canopies;
 mod obj;
 
-type Finish = (Material, u32);
+type Paint = (Material, u32, proto::Finish);
 
 #[derive(Clone, Copy)]
 enum Part {
@@ -164,12 +164,12 @@ impl Model<'_> {
         self.local.at(self.centre + self.along * p.x + self.along.perp() * p.y, self.foot + p.z)
     }
 
-    fn face<const N: usize>(&mut self, (material, rgb): Finish, points: [V; N]) {
-        let v = points.map(|p| self.at(p));
+    fn face<const N: usize>(&mut self, (material, rgb, finish): Paint, points: [V; N]) {
+        let v = points.map(|p| map_format::mesh::Vertex { at: self.at(p), uv: [0; 2] });
         let out = mesh(self.meshes, material);
         out.part(self.part);
         out.edge();
-        for i in 1..N - 1 { out.face([v[0], v[i], v[i + 1]], rgb); }
+        for i in 1..N - 1 { out.finished([v[0], v[i], v[i + 1]], rgb, finish); }
     }
 }
 
@@ -243,6 +243,25 @@ mod tests {
                 assert!(Landmarks::place(&frame, &mut shop).0.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn adjoining_faces_with_one_tint_keep_their_own_finishes() {
+        use proto::Finish::*;
+        let mut text = String::from("v 0 0 0\nv 1 0 0\nv 1 0 1\n");
+        for name in ["ashlar", "glass", "marble", "frosted", "wall"] {
+            text.push_str(&format!("usemtl {name}_abcded\nf 1 2 3\n"));
+        }
+        let tile = TileId::containing(0., 0., UNIT);
+        let bounds = Frame::new(tile).bounds(tile);
+        let local = Local { tile, bounds, rim: bounds, base: 0., grain: [1.; 2] };
+        let mut meshes = Meshes::new();
+        obj::Geometry::read(&text).unwrap().draw(&mut Model {
+            meshes: &mut meshes, local: &local, part: 0, centre: P::ZERO, along: P::X, foot: 0.,
+        });
+        let wall = meshes.remove(&(Material::Wall as i32)).unwrap().finish();
+        assert_eq!(wall.runs.iter().map(|r| r.finish()).collect::<Vec<_>>(), [Ashlar, Glass, Marble, Frosted, Unspecified]);
+        assert!(wall.runs.iter().all(|r| r.vertices == 3 && r.rgb == 0xabcded));
     }
 
     #[test]

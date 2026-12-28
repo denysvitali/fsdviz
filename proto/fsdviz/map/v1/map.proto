@@ -146,6 +146,17 @@ message Run {
   // Which sixteenth of the tile what stands here belongs to and goes with, by
   // rows from 1. 0 for what is cut along them.
   uint32 part = 8;
+  // Optional surface treatment. Material and rgb alone describe the
+  // underlying surface for clients that do not know the finish.
+  Finish finish = 9;
+}
+
+enum Finish {
+  FINISH_UNSPECIFIED = 0;
+  FINISH_ASHLAR = 1;
+  FINISH_GLASS = 2;
+  FINISH_MARBLE = 3;
+  FINISH_FROSTED = 4;
 }
 
 enum GroundFloor {

@@ -18,7 +18,7 @@ use std::ops::Range;
 /// |---|---|
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
 /// | 2 | normal: 10 + 10 bits octahedral, material: 5, the sixteenth it goes with ([`Site::part`]): 4 |
-/// | 3 | rgb, for paving and kerbs then the street's way in 1/256 of half a turn. Facades: their number in the tile |
+/// | 3 | rgb, then the finish for solids or the street's way in 1/256 of half a turn for paving and kerbs. Facades: their number in the tile |
 /// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: how far along its kerb, in steps of [`ALONG`], then centimetres to it. Asphalt and paint: centimetres to the kerb in the high half |
 pub type Vertex = [u32; 5];
 
@@ -190,7 +190,10 @@ impl Vertices {
         let normals = normals(mesh, metres, !built(material) && !matches!(material, Material::Facade | Material::Kerb));
         let first = self.facades.len() as u32;
         let (mut fronts, of) = if material == Material::Facade { facades(mesh) } else { Default::default() };
-        let mut colours: Vec<u32> = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize)).collect();
+        let mut colours: Vec<u32> = mesh.runs.iter().flat_map(|r| {
+            let finish = if built(material) { r.finish() as u32 } else { 0 };
+            std::iter::repeat_n((r.rgb & 0xff_ffff) | (finish << 24), r.vertices as usize)
+        }).collect();
         if let Some(p) = &paved { for &i in &p.parents { colours.push(colours.get(i as usize).copied().unwrap_or_default()); } }
         let (sent, indices) = parted(material, mesh, &self.site, metres);
         for (i, part, down) in sent {
@@ -662,6 +665,23 @@ mod tests {
         let (at, n) = unpack(vertices[4 + 2]);
         assert_eq!(at, [9000, 0, 4000]);
         assert!(n.y > 0.9 && n.x < -0.04 && n.z.abs() < 0.01, "{n}");
+    }
+
+    #[test]
+    fn finishes_leave_the_base_colour_and_vertex_stride_intact() {
+        use map_format::proto::Finish;
+        for (finish, byte) in [(0, 0), (Finish::Ashlar as i32, 1), (Finish::Glass as i32, 2),
+            (Finish::Marble as i32, 3), (Finish::Frosted as i32, 4), (i32::MAX, 0)] {
+            let mesh = Triangles {
+                vertices: vec![vertex(0, 0, 0, [0; 2]), vertex(500, 0, 0, [0; 2]), vertex(0, 0, 9000, [0; 2])],
+                indices: vec![0, 1, 2],
+                runs: vec![Run { vertices: 3, rgb: 0x123456, finish, ..Default::default() }],
+            };
+            let p = Packed::new(TILE, 0, vec![(Material::Wall, mesh)], &[]);
+            let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices]);
+            assert_eq!(vertices.len(), 3);
+            assert!(vertices.iter().all(|v| v[3] == (byte << 24) | 0x123456));
+        }
     }
 
     #[test]

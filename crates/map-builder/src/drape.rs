@@ -2,7 +2,7 @@
 use map_core::geom::{bounds, overlaps};
 use map_core::{Ground, Polygon, Shape, P};
 use map_format::mesh::{Triangles, Vertex};
-use map_format::proto::Run;
+use map_format::proto::{Finish, Run};
 use map_format::{TileId, LEVELS, RENDER_EXTENT};
 use std::collections::HashMap;
 
@@ -55,11 +55,15 @@ pub struct Builder {
 
 impl Builder {
     pub fn vertex(&mut self, vertex: Vertex, rgb: u32) -> u32 {
+        self.coloured(vertex, rgb, Finish::Unspecified)
+    }
+
+    fn coloured(&mut self, vertex: Vertex, rgb: u32, finish: Finish) -> u32 {
         *self.seen.entry(vertex).or_insert_with(|| {
             self.out.vertices.push(vertex);
             match self.out.runs.last_mut() {
-                Some(run) if run.rgb == rgb && run.part == self.part => run.vertices += 1,
-                _ => self.out.runs.push(Run { vertices: 1, rgb, part: self.part, ..Default::default() }),
+                Some(run) if run.rgb == rgb && run.finish == finish as i32 && run.part == self.part => run.vertices += 1,
+                _ => self.out.runs.push(Run { vertices: 1, rgb, finish: finish as i32, part: self.part, ..Default::default() }),
             }
             self.out.vertices.len() as u32 - 1
         })
@@ -91,13 +95,17 @@ impl Builder {
         self.textured([a, b, c].map(|at| Vertex { at, uv: [0; 2] }), rgb);
     }
 
-    pub fn textured(&mut self, [a, b, c]: [Vertex; 3], rgb: u32) {
+    pub fn textured(&mut self, points: [Vertex; 3], rgb: u32) {
+        self.finished(points, rgb, Finish::Unspecified);
+    }
+
+    pub fn finished(&mut self, [a, b, c]: [Vertex; 3], rgb: u32, finish: Finish) {
         let area = [(0, 1), (1, 2), (2, 0)].map(|(i, j)| {
             let d = |v: Vertex, k: usize| i64::from(v.at[k] - a.at[k]);
             d(b, i) * d(c, j) - d(b, j) * d(c, i)
         });
         if area == [0; 3] { return; }
-        let ids = [a, b, c].map(|v| self.vertex(v, rgb));
+        let ids = [a, b, c].map(|v| self.coloured(v, rgb, finish));
         self.out.indices.extend(ids);
     }
 
