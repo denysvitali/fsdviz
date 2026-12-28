@@ -225,12 +225,9 @@ impl<'a> World<'a> {
             if b.polygon.area() > 25. && local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
         }
         self.skirt(&mut meshes, &local, &surface, 8.);
-        // Fewer but wider trees keep the look of a wood.
-        let trees: Vec<Prop> = self.environment.props.iter()
-            .filter(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm) && local.owns(p.at))
-            .filter(|p| scatter(self.inputs.frame.unproject(p.at)).is_multiple_of(4))
-            .map(|p| Prop { width: p.width * 1.7, ..p.clone() }).collect();
-        self.finish(&local, meshes, trees.iter(), &surface)
+        // Every tree: one that came or went while zooming would be seen.
+        let trees = self.environment.props.iter().filter(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer | Model::TreePalm) && local.owns(p.at));
+        self.finish(&local, meshes, trees, &surface)
     }
 
     fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, cover: &Cover, close: bool) {
@@ -517,11 +514,6 @@ pub fn relief(tile: TileId, relief: &map_ingest::Relief, cells: usize) -> Render
 
 fn percent(v: f64) -> u32 {
     (v.clamp(0., 1.) * 100.).round() as u32
-}
-
-/// Even, but independent of the unit.
-fn scatter((lat, lon): (f64, f64)) -> u64 {
-    map_core::Id::derived("thin", lat, lon).number() >> 7
 }
 
 fn simplified(shape: &Shape, tolerance: f64) -> Shape {

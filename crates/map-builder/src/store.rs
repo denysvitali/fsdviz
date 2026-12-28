@@ -131,9 +131,11 @@ impl Store {
         let used: BTreeSet<&String> = regions.iter().flat_map(|r| &r.1).collect();
         let ids: Vec<&String> = used.into_iter().collect();
         let mut tiles: BTreeMap<TileId, TileEntry> = BTreeMap::new();
+        let mut units: BTreeMap<&str, Vec<u32>> = BTreeMap::new();
         for (region, _) in &regions {
             for entry in self.get::<TileIndex>(region.index.as_ref().ok_or("region without index")?)?.tiles {
                 let id = tile(&entry).ok_or("bad tile")?;
+                if entry.semantic.is_some() { units.entry(&region.id).or_default().extend([id.x, id.y]); }
                 let old = tiles.get(&id);
                 if old.is_none_or(|old| old.semantic.is_none() && entry.semantic.is_some()) { tiles.insert(id, entry); }
             }
@@ -146,7 +148,8 @@ impl Store {
         let shards = shards.into_iter().map(|((x, y), tiles)| Ok(Shard { x, y, index: Some(self.put(&TileIndex { tiles })?) })).collect::<Result<_>>()?;
         let sources_out = ids.iter().map(|id| sources.get(*id).cloned().ok_or_else(|| format!("unknown source {id}").into())).collect::<Result<_>>()?;
         let regions = regions.iter().map(|(r, s)| Region {
-            sources: ids.iter().enumerate().filter(|(_, id)| s.contains(id)).map(|(i, _)| i as u32).collect(), ..r.clone()
+            sources: ids.iter().enumerate().filter(|(_, id)| s.contains(id)).map(|(i, _)| i as u32).collect(),
+            units: units.remove(r.id.as_str()).unwrap_or_default(), ..r.clone()
         }).collect();
         Ok(Snapshot { format: FORMAT, regions, shards, sources: sources_out })
     }
@@ -253,6 +256,7 @@ mod tests {
         let snapshot = main.snapshot(&both).unwrap();
         assert_eq!(snapshot.regions.len(), 2);
         assert_eq!(snapshot.sources.len(), 1);
+        assert_eq!(snapshot.regions.iter().map(|r| r.units.clone()).collect::<Vec<_>>(), [[8599, 5828], [8600, 5828]]);
         let tiles = main.tiles(&snapshot).unwrap();
         assert_eq!(tiles.len(), 3);
         // Como's streets win over Lugano's bare terrain there.

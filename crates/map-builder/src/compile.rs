@@ -170,7 +170,7 @@ impl Job<'_> {
     pub fn listed(&self, id: &str, name: &str, start: (f64, f64, f32), tiles: Vec<TileEntry>) -> Result<Listed> {
         let index: Object = self.store.put(&TileIndex { tiles })?;
         Ok(Listed {
-            id: id.into(), name: name.into(), index: Some(index), sources: vec![],
+            id: id.into(), name: name.into(), units: vec![], index: Some(index), sources: vec![],
             start: Some(map_format::proto::Place { latitude: start.0, longitude: start.1, heading: start.2 }),
         })
     }

@@ -39,6 +39,9 @@ message Region {
   // A TileIndex of the region's own tiles, for combining snapshots. Viewers
   // use the shards.
   Object index = 5;
+  // The z14 tiles with streets, x and y in turn: where a page that can't read
+  // indices may send its visitors.
+  repeated uint32 units = 6;
 }
 
 message Place {
