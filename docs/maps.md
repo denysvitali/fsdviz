@@ -138,13 +138,18 @@ To measure how well the map lies on the demo's lanes run `lanes_on_the_map` in [
 
 ## Levels
 
-| Level | Edge at 46° N | Holds |
-| --- | --- | --- |
-| z12 | 6.8 km | Terrain with colours from the air, also around the units |
-| z14 | 1.7 km | Roads, land, buildings, some trees. Plain terrain outside the units |
-| z16 | 425 m | Everything |
+| Level | Edge at 46° N | Shows from | Holds |
+| --- | --- | --- | --- |
+| z12 | 6.8 km | 2.5 km, 5 km from high above | Terrain with colours from the air, also around the units |
+| z14 | 1.7 km | 300 m | Streets, land, buildings and trees, as far as they show from there (`overview` in [tiles.rs](../crates/map-builder/src/tiles.rs)): outlines within 0.9 m, no kerbs, rails, paint or furniture. Plain terrain outside the units |
+| z16 | 425 m | 0 | Everything |
 
-Each child replaces its part of a tile as soon as it has loaded: triangles are sorted by the child they lie in ([pack.rs](../crates/map-render/src/pack.rs)). A tile has all its children or none.
+Each child replaces its sixteenth of a tile, for itself and as soon as it has loaded. The map holds a tile, its parents and nothing else of their families. It loads those at the camera first, level by level, then full detail outward, then the rest.
+
+- The renderer leaves out what finer tiles in its list fill, without more draws. Every vertex carries the sixteenth it goes with ([pack.rs](../crates/map-render/src/pack.rs)), and the vertex shader drops those that are gone, also from the shadows.
+- What lies on the ground is cut along the sixteenths. A building goes whole, with the one its middle is in (`Run.part`), and a tree with its foot. In both levels the same tile owns it, so it neither vanishes nor stands twice.
+- Along the sixteenths the ground of a coarse tile goes down 13 m, made while packing, for the finer one beside it can lie lower.
+- `validate` still asks for all children of a tile: one that is lost for good is filled by them.
 
 ## Scale
 
@@ -159,7 +164,7 @@ Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
 
 A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
 
-A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time. That is the strip alone: tiles come by whole families, and [measured drives](hosting.md#measured) need more.
+A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time. [Measured drives](hosting.md#measured) add the coarse tiles around it.
 
 ## Releases
 

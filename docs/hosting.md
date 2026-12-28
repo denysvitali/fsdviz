@@ -66,7 +66,7 @@ depot.cached_only(roaming);
 - **Cache**: a file per object, named by its hash and checked whenever it is read. Files appear by renaming and aren't synced, except for the few a start needs: after a power cut a damaged one is dropped and loaded again. The least recently used go first, to a day. Processes may share it.
 - **Offline**: after two failures nothing is asked for a second, then for longer, up to 16 s. Then a single request tries. What is cached isn't held up by that. `cached_only` asks for nothing at all, for roaming.
 - **Look-ahead**: along the route, or along the roads of the semantic tiles, where each junction shares out the chance by class, name and angle. Coarse tiles 5 minutes ahead, full detail 2.5 minutes and near the road only. It takes 2 of the 4 connections and 400 KB/s at most, one request at a time while the map itself waits, and gives up what is no longer likely.
-- **Coarser, never empty**: the map shows a tile until all its finer ones are there. So full detail comes in whole z14 tiles, and `View::detail` decides how many: 0.15 is enough from a car, 0.06 on a motorway. At 1 the map asks for several times as much.
+- **Coarser, never empty**: a tile shows until a finer one takes the place of its sixteenth ([Levels](maps.md#levels)). `View::detail` decides how far finer ones reach: at 1 full detail 300 m, and the houses of z14 2.5 km. Half of that is enough on a motorway.
 - **Updates**: a map stays pinned while the viewer runs. The next start gets a newer one once its snapshot and its index nearby are in the cache. Unchanged objects are shared.
 
 ### In the car

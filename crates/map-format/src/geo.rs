@@ -76,6 +76,11 @@ impl TileId {
         Self { z, x: self.x >> d, y: self.y >> d }
     }
 
+    /// Its bit among the 16 of the tile two levels up, row by row.
+    pub fn slot(self) -> u16 {
+        1 << ((self.y & 3) << 2 | self.x & 3)
+    }
+
     /// The tiles of a finer level within this one, row by row.
     pub fn descendants(self, z: u8) -> impl Iterator<Item = Self> {
         let d = z - self.z;

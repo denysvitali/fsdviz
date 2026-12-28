@@ -14,8 +14,7 @@ const JUMP: f64 = 150.;
 /// How soon each level counts as needed, as a share of the time until one is
 /// there: coarse tiles come first and reach farther.
 const HASTE: [f64; 3] = [0.15, 0.4, 1.];
-/// Metres to the sides for the two coarse levels. A tile only gives way to
-/// all of its children, so each finer level comes by whole families.
+/// Metres to the sides for the two coarse levels.
 const AROUND: [f64; 2] = [4000., 1000.];
 /// Below this only the coarsest tiles are fetched, and full detail only for
 /// what is more likely than the second.
@@ -235,14 +234,13 @@ impl<T: Build> Ahead<T> {
             let when = (spot.seconds + 1.) / spot.chance.max(0.01);
             for id in within(spot.at, UNIT, side, around) {
                 want(What::Semantic(id), HASTE[0] * when);
-                if spot.seconds <= self.limits.fine && spot.chance >= FINE_CHANCE {
-                    id.descendants(LEVELS[2]).for_each(|id| want(What::Render(id), HASTE[2] * when));
-                }
+            }
+            if spot.seconds <= self.limits.fine && spot.chance >= FINE_CHANCE {
+                within(spot.at, LEVELS[2], side, around).for_each(|id| want(What::Render(id), HASTE[2] * when));
             }
             within(spot.at, LEVELS[0], AROUND[0], around).for_each(|id| want(What::Render(id), HASTE[0] * when));
             if spot.chance >= CHANCE {
-                let families = within(spot.at, LEVELS[0], AROUND[1], around);
-                families.flat_map(|id| id.descendants(LEVELS[1])).for_each(|id| want(What::Render(id), HASTE[1] * when));
+                within(spot.at, LEVELS[1], AROUND[1], around).for_each(|id| want(What::Render(id), HASTE[1] * when));
             }
         }
         let mut indices: HashMap<TileId, f64> = HashMap::new();

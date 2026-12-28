@@ -20,7 +20,7 @@ fn fs_debug(in: TileOut) -> @location(0) vec4f {
 fn vs_wire(@location(0) a: vec4u) -> @builtin(position) vec4f {
     var clip = frame.clip * vec4f(place(a), 1.0);
     clip.z *= 1.0008;
-    return clip;
+    return unless_finer(clip, a.z);
 }
 
 @fragment

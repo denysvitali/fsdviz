@@ -55,7 +55,7 @@ impl Scene {
         // The horizon from a hill, but not all of it from an airliner.
         view.far = (above * 14.).clamp(15_000., 60_000.);
         view.detail = f64::from(self.renderer.quality.models.max(0.7));
-        view.first = self.ahead(&[0., 90.]);
+        if self.camera.destination().is_some() { view.first = self.ahead(&[0., 90.]); }
         // No planes: what is behind the viewer can throw a shadow into view.
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {

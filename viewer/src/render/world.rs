@@ -44,8 +44,6 @@ const SPACING: f32 = 1.5;
 const SPAN: f32 = (FIELD - 1) as f32 * SPACING;
 /// The field is laid anew this far from its middle, metres.
 const LEASH: f32 = 36.;
-/// Finer tiles come this near, in their own widths: all that a car sees well.
-const DETAIL: f64 = 0.15;
 /// The level with everything on it.
 const FINEST: u8 = map_format::LEVELS[map_format::LEVELS.len() - 1];
 /// Milliseconds a frame may spend on the field, and on uploading tiles: more
@@ -500,7 +498,7 @@ impl World {
             let ahead = turn.inverse().transform_vector3(r.camera.forward());
             (pose.axes[0] * f64::from(ahead.x) + pose.axes[1] * f64::from(ahead.y) + pose.axes[2] * f64::from(ahead.z)).normalize()
         });
-        view.detail = DETAIL * f64::from(self.renderer.quality.models.max(0.7));
+        view.detail = f64::from(self.renderer.quality.models.max(0.7));
         let selection = self.map.update(&view, now);
         for id in &selection.evicted {
             self.waiting.retain(|t| t.packed.id() != *id);

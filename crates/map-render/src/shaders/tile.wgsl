@@ -7,6 +7,7 @@ struct Tile {
     look: vec4f,
     // x: the tile's base above that height, millimetres. Neighbours add it to
     // theirs in whole numbers, so that they meet without a rounding between.
+    // y: which sixteenths finer tiles fill, a bit for each.
     base: vec4i,
 }
 
@@ -65,6 +66,13 @@ fn place(a: vec4u) -> vec3f {
     return (nw * (1.0 - u) + ne * u) * (1.0 - v) + (sw * (1.0 - u) + se * u) * v;
 }
 
+// Nowhere at all, if a finer tile is drawn in place of the vertex's sixteenth.
+// All corners of a triangle have the same.
+fn unless_finer(clip: vec4f, bits: u32) -> vec4f {
+    let gone = ((u32(tile.base.y) >> ((bits >> 25u) & 15u)) & 1u) != 0u;
+    return select(clip, vec4f(0.0, 0.0, 2.0, 1.0), gone);
+}
+
 fn unpack_normal(bits: u32) -> vec3f {
     let e = vec2f(f32(bits & 1023u), f32((bits >> 10u) & 1023u)) / 511.5 - 1.0;
     var n = vec3f(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
@@ -85,7 +93,7 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     // Paint lies a hair above the asphalt. Bring it nearer by a share of the
     // distance, which works at every distance and on every backend.
     if (material >= PAINT_WHITE && material <= PAINT_RED) { by *= 0.9996; }
-    out.clip = deeper(out.rel, by);
+    out.clip = unless_finer(deeper(out.rel, by), a.z);
     out.site = (frame.ground * vec4f(out.rel, 1.0)).xyz;
     out.normal = unpack_normal(a.z);
     out.rgb = unpack_rgb(a.w);
@@ -98,7 +106,7 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
 
 @vertex
 fn vs_tile_shadow(@location(0) a: vec4u) -> @builtin(position) vec4f {
-    return frame.clip * vec4f(place(a), 1.0);
+    return unless_finer(frame.clip * vec4f(place(a), 1.0), a.z);
 }
 
 // The pixel's size on the surface, metres: its longer side, tamed so that

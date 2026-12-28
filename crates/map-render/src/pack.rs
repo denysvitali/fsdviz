@@ -7,7 +7,7 @@ use map_format::wire::{put, take};
 use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};
-use map_format::{geo::TileId, LEVELS, RENDER_EXTENT};
+use map_format::{geo::TileId, RENDER_EXTENT};
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::ops::Range;
@@ -17,7 +17,7 @@ use std::ops::Range;
 /// | word | low bits first |
 /// |---|---|
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
-/// | 2 | normal: 10 + 10 bits octahedral, material: 5 |
+/// | 2 | normal: 10 + 10 bits octahedral, material: 5, the sixteenth it goes with ([`Site::part`]): 4 |
 /// | 3 | rgb. Facades: their number in the tile |
 /// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Asphalt, paving and kerbs: the street's way in 1/65536 of half a turn, then centimetres to its kerb |
 pub type Vertex = [u32; 5];
@@ -26,9 +26,6 @@ pub type Vertex = [u32; 5];
 /// base.
 const WEST: i32 = 7 << 16 | 1 << 15;
 const DEEP: i32 = 1 << 22;
-
-/// A tile's children in the next level.
-pub const CELLS: usize = 16;
 
 /// Drawn before the ground, which they mostly hide. Facades come first.
 fn built(material: Material) -> bool {
@@ -48,9 +45,6 @@ pub struct Packed {
     pub(crate) indices: Range<usize>,
     pub(crate) built: u32,
     pub(crate) ground: u32,
-    /// Where each of the three ends in each of the next level's tiles, row by
-    /// row, so that finer ones can replace a part. Empty at the finest.
-    pub(crate) cells: Vec<u32>,
     /// Lowest and highest corner in tile units and millimetres.
     pub(crate) bounds: [[i32; 3]; 2],
     pub(crate) copies: Option<Copies>,
@@ -61,45 +55,29 @@ impl Packed {
     pub fn new(id: TileId, base_cm: i32, meshes: Vec<(Material, Triangles)>, instances: &[(Model, Vec<Copy>)]) -> Self {
         let metres = (id.metres() / RENDER_EXTENT) as f32;
         let lanes = Lanes::new(meshes.iter().filter(|m| m.0 == Material::Kerb).map(|m| &m.1), metres);
-        let mut out = Vertices { lanes, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
+        let base = f64::from(base_cm) * 0.01;
+        let site = Site::new(id, base);
+        let mut out = Vertices { lanes, site, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
         let mut indices: Vec<u32> = Vec::with_capacity(meshes.iter().map(|m| m.1.indices.len()).sum());
         let (mut solids, mut ground) = (0, 0);
-        let mut cells = vec![];
         for pass in 0..3 {
             let turn = |m| if m == Material::Facade { 0 } else if built(m) { 1 } else { 2 };
-            let begun = indices.len();
             for (material, mesh) in meshes.iter().filter(|m| turn(m.0) == pass) {
                 let first = out.all.len() as u32;
-                out.mesh(*material, mesh, metres);
-                indices.extend(mesh.indices.iter().map(|i| first + i));
-            }
-            if Some(&id.z) != LEVELS.last() {
-                let mut parts: [Vec<u32>; CELLS] = Default::default();
-                for t in indices[begun..].chunks_exact(3) {
-                    // Thrice the middle of the triangle, west and north of the tile too.
-                    let cell = [0, 1].map(|k| t.iter().map(|&i| i64::from(out.all[i as usize][k] & 0xf_ffff) - i64::from(WEST)).sum::<i64>().div_euclid(3 << 14).clamp(0, 3) as usize);
-                    parts[cell[1] * 4 + cell[0]].extend(t);
-                }
-                indices.truncate(begun);
-                for part in parts {
-                    indices.extend(part);
-                    cells.push(indices.len() as u32);
-                }
+                indices.extend(out.mesh(*material, mesh, metres).iter().map(|i| first + i));
             }
             if pass == 0 { solids = indices.len() as u32; }
             if pass < 2 { ground = indices.len() as u32; }
         }
         // Tens of megabytes: gone before the next as large.
         drop(meshes);
-        let base = f64::from(base_cm) * 0.01;
-        let site = Site::new(id, base);
         let middle = out.all.len() * size_of::<Vertex>();
         let mut blob: Vec<u8> = Vec::with_capacity(middle + indices.len() * 4);
         blob.extend_from_slice(bytemuck::cast_slice(&out.all));
         out.all = vec![];
         blob.extend_from_slice(bytemuck::cast_slice(&indices));
         drop(indices);
-        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, cells, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
+        Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
     }
 
     pub fn id(&self) -> TileId {
@@ -116,7 +94,6 @@ impl Packed {
         put(out, &[u32::from(self.id.z), self.id.x, self.id.y, self.built, self.ground, u32::from(self.copies.is_some()) | u32::from(self.fronts.is_some()) << 1, self.vertices.len() as u32, self.indices.len() as u32]);
         put(out, &[self.base]);
         put(out, &self.bounds);
-        put(out, &self.cells);
         if let Some(copies) = &self.copies { copies.write(out); }
         if let Some(fronts) = &self.fronts { fronts.write(out); }
         // Growing by itself would double tens of megabytes.
@@ -131,37 +108,91 @@ impl Packed {
         let [z, x, y, built, ground, more, vertices, indices] = take(&mut rest)?.try_into().ok()?;
         let [base] = take(&mut rest)?.try_into().ok()?;
         let bounds = take(&mut rest)?.try_into().ok()?;
-        let cells = take(&mut rest)?;
         let copies = if more & 1 != 0 { Some(Copies::read(&mut rest)?) } else { None };
         let fronts = if more & 2 != 0 { Some(Fronts::read(&mut rest)?) } else { None };
         let start = blob.len() - rest.len();
         let middle = start + vertices as usize;
         (rest.len() == vertices as usize + indices as usize).then_some(())?;
-        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, built, ground, cells, bounds, copies, fronts })
+        Some(Self { id: TileId::new(u8::try_from(z).ok()?, x, y)?, base, vertices: start..middle, indices: middle..blob.len(), blob, built, ground, bounds, copies, fronts })
     }
 }
 
 struct Vertices {
     lanes: Lanes,
+    site: Site,
     all: Vec<Vertex>,
     bounds: [[i32; 3]; 2],
     facades: Vec<Facade>,
 }
 
+/// A vertex to send: which of the mesh, its sixteenth and millimetres down.
+type Sent = (u32, u32, i32);
+
+/// What to send of a mesh so that each sixteenth can go: a vertex on the edge
+/// between two is sent for either.
+fn parted(material: Material, mesh: &Triangles, site: &Site, metres: f32) -> (Vec<Sent>, Vec<u32>) {
+    if !site.coarse { return ((0..mesh.vertices.len() as u32).map(|i| (i, 0, 0)).collect(), mesh.indices.clone()); }
+    let middle = |all: &mut dyn ExactSizeIterator<Item = [i32; 3]>| {
+        let n = all.len().max(1) as i64;
+        site.part(all.fold([0; 2], |s, at| [s[0] + i64::from(at[0]), s[1] + i64::from(at[1])]).map(|v| (v / n) as i32))
+    };
+    let mut first = 0;
+    let homes: Vec<Option<u32>> = mesh.runs.iter().flat_map(|r| {
+        let all = &mesh.vertices[first..first + r.vertices as usize];
+        first += all.len();
+        // Older maps don't say. There each run of walls is a building.
+        let walls = matches!(material, Material::Facade | Material::Wall);
+        let home = r.part.checked_sub(1).or_else(|| walls.then(|| middle(&mut all.iter().map(|v| v.at))));
+        std::iter::repeat_n(home, all.len())
+    }).collect();
+    let (mut out, mut indices) = (vec![], Vec::with_capacity(mesh.indices.len()));
+    // Where each vertex was sent last.
+    let mut sent = vec![(u32::MAX, 0); mesh.vertices.len()];
+    let ground = !built(material) && material != Material::Facade;
+    let drop = (metres * RENDER_EXTENT as f32 / 128. * 1000.) as i32;
+    for t in mesh.indices.chunks_exact(3) {
+        let at = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].at);
+        let part = homes[t[0] as usize].unwrap_or_else(|| middle(&mut at.into_iter())) & 15;
+        let ids = [t[0], t[1], t[2]].map(|i| {
+            let last = &mut sent[i as usize];
+            if last.0 != part {
+                *last = (part, out.len() as u32);
+                out.push((i, part, 0));
+            }
+            last.1
+        });
+        indices.extend(ids);
+        // Along the edges between sixteenths it goes down a little, or one saw
+        // through where the finer tile next to it lies lower.
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let inner = |k: usize| at[i][k] == at[j][k] && at[i][k] & 0x3fff == 0 && (1..4).contains(&(at[i][k] >> 14));
+            if !ground || !inner(0) && !inner(1) { continue; }
+            let low = out.len() as u32;
+            out.extend([i, j].map(|k| (t[k], part, drop)));
+            indices.extend([ids[i], low, low + 1, ids[i], low + 1, ids[j]]);
+        }
+    }
+    (out, indices)
+}
+
 impl Vertices {
-    fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) {
+    /// Returns the indices, from its own first vertex on.
+    fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) -> Vec<u32> {
         let normals = normals(mesh, metres, !built(material) && !matches!(material, Material::Facade | Material::Kerb));
         let first = self.facades.len() as u32;
         let (mut fronts, of) = if material == Material::Facade { facades(mesh) } else { Default::default() };
-        let mut runs = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize));
-        for (i, v) in mesh.vertices.iter().enumerate() {
+        let colours: Vec<u32> = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize)).collect();
+        let (sent, indices) = parted(material, mesh, &self.site, metres);
+        for (i, part, down) in sent {
+            let i = i as usize;
+            let v = &mesh.vertices[i];
             for (k, at) in v.at.iter().enumerate() {
                 self.bounds[0][k] = self.bounds[0][k].min(*at);
                 self.bounds[1][k] = self.bounds[1][k].max(*at);
             }
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
-            let h = v.at[2].saturating_add(DEEP).clamp(0, (1 << 24) - 1) as u32;
-            let rgb = runs.next().unwrap_or_default();
+            let h = v.at[2].saturating_add(DEEP).saturating_sub(down).clamp(0, (1 << 24) - 1) as u32;
+            let rgb = colours.get(i).copied().unwrap_or_default();
             let lane = if matches!(material, Material::Asphalt | Material::Paving | Material::Kerb | Material::PaintWhite | Material::PaintYellow | Material::PaintRed) { self.lanes.at([v.at[0], v.at[1]]) } else { 0 };
             let (look, along) = of.get(i).map_or((rgb, lane), |&f| {
                 let front = &fronts[f as usize];
@@ -171,12 +202,13 @@ impl Vertices {
             self.all.push([
                 x | h << 20,
                 y | (h >> 12) << 20,
-                octahedral(normals[i]) | (material as u32) << 20,
+                octahedral(normals[i]) | (material as u32) << 20 | part << 25,
                 look,
                 along,
             ]);
         }
         self.facades.append(&mut fronts);
+        indices
     }
 }
 
@@ -317,17 +349,35 @@ mod tests {
     }
 
     #[test]
-    fn a_coarse_tile_is_sorted_by_its_children() {
-        let flat = |x: i32, y: i32| [vertex(x, y, 0, [0; 2]), vertex(x, y + 900, 0, [0; 2]), vertex(x + 900, y, 0, [0; 2])];
-        // The last, the first, the second of the second row, and a skirt outside.
-        let vertices: Vec<_> = [[60_000, 60_000], [100, 100], [17_000, 17_000], [-3000, 100]].into_iter().flat_map(|[x, y]| flat(x, y)).collect();
-        let mesh = Triangles { indices: (0..12).collect(), runs: vec![Run { vertices: 12, rgb: 0, ..Default::default() }], vertices };
-        let p = Packed::new(TILE.ancestor(14), 27_000, vec![(Material::Grass, mesh.clone())], &[]);
-        assert_eq!(p.cells[..32], [0; 32]);
-        assert_eq!(p.cells[32..], [6, 6, 6, 6, 6, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 12]);
-        let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
-        assert_eq!(indices, [3, 4, 5, 9, 10, 11, 6, 7, 8, 0, 1, 2]);
-        assert!(Packed::new(TILE, 27_000, vec![(Material::Grass, mesh)], &[]).cells.is_empty());
+    fn a_coarse_tile_comes_apart_in_sixteenths() {
+        const Q: i32 = 1 << 14;
+        // Ground over the edge between two of them, cut there. A house of the
+        // left one hangs over, and an older map doesn't say whose one is.
+        let ground = Triangles {
+            vertices: vec![vertex(Q - 900, 0, 0, [0; 2]), vertex(Q, 0, 0, [0; 2]), vertex(Q, 900, 0, [0; 2]), vertex(Q + 900, 0, 0, [0; 2])],
+            indices: vec![0, 2, 1, 1, 2, 3],
+            runs: vec![Run { vertices: 4, ..Default::default() }],
+        };
+        let wall = |part| Triangles {
+            vertices: vec![vertex(Q - 100, 50, 0, [0, 0]), vertex(Q + 500, 50, 0, [600, 0]), vertex(Q + 500, 50, 9000, [600, 900])],
+            indices: vec![0, 1, 2],
+            runs: vec![Run { vertices: 3, part, ..Default::default() }],
+        };
+        let coarse = TILE.ancestor(14);
+        let parts = |id, wall| {
+            let p = Packed::new(id, 0, vec![(Material::Grass, ground.clone()), (Material::Facade, wall)], &[]);
+            let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices.clone()]);
+            let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
+            indices.chunks(3).map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| vertices[i as usize][2] >> 25);
+                assert!(a == b && b == c);
+                a
+            }).collect::<Vec<_>>()
+        };
+        // The house, then each side with what goes down along the edge.
+        assert_eq!(parts(coarse, wall(1)), [0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(parts(coarse, wall(0))[0], 1);
+        assert_eq!(parts(TILE, wall(0)), [0; 3]);
     }
 
     #[test]

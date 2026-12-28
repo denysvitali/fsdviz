@@ -1,6 +1,7 @@
 use crate::View;
 use glam::DVec3;
 use map_format::geo::{geographic, mercator, TileId};
+use map_format::LEVELS;
 
 /// Geometry reaches this far out of its tile's box, metres.
 const OVERHANG: f64 = 60.;
@@ -46,13 +47,34 @@ impl Eye {
     }
 
     pub fn distance(&self, id: TileId, range: Option<[f32; 2]>) -> f64 {
+        let [flat, up] = self.apart(id, range);
+        flat.hypot(up)
+    }
+
+    /// Metres to its nearest edge, 0 above it, and down to its highest point.
+    fn apart(&self, id: TileId, range: Option<[f32; 2]>) -> [f64; 2] {
         let n = f64::from(1u32 << id.z);
         let outside = |v: f64| (v - 1.).max(-v).max(0.);
         let x = self.at[0] * n - f64::from(id.x);
         let x = x - n * ((x - 0.5) / n).round();
         let flat = outside(x).hypot(outside(self.at[1] * n - f64::from(id.y))) * self.metres(id.z);
         let up = range.map_or(0., |[low, high]| (f64::from(low) - self.height).max(self.height - f64::from(high)).max(0.));
-        flat.hypot(up)
+        [flat, up]
+    }
+
+    /// How far full detail reaches, metres.
+    pub fn sharp(&self) -> f64 {
+        0.7 * self.metres(LEVELS[2]) * self.view.detail
+    }
+
+    /// Whether a tile is near enough to be drawn instead of a coarser one, and
+    /// how near, from 0 to 1. `slack` of 1 is the rule. Full detail shows from
+    /// the street, a unit's houses also from a bird's eye view.
+    pub fn close(&self, id: TileId, range: [f32; 2], slack: f64) -> Option<f64> {
+        let ([flat, up], size) = (self.apart(id, Some(range)), self.metres(id.z));
+        let reach = if id.z == LEVELS[2] { self.sharp() } else { (1.5 * (size + up)).min(3. * size) * self.view.detail } * slack;
+        let d = flat.hypot(up);
+        (d < reach).then(|| d / reach)
     }
 
     pub fn sees(&self, corners: &Corners) -> bool {

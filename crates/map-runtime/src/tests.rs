@@ -298,6 +298,46 @@ fn town_and_motorway_have_no_holes() {
 }
 
 #[test]
+fn full_detail_comes_first_and_without_its_neighbours() {
+    let files = world(&[ZURICH], 1);
+    let mut d = Drive::new(&files, budget(), ZURICH);
+    let here = TileId::containing(at(ZURICH).0, at(ZURICH).1, 16);
+    let path = &paths(&files)[&here];
+    (0..200).find(|_| { d.frame(); d.script.borrow().asked.contains_key(path) }).expect("full detail");
+    // Alone but for channel, snapshot, index and the two above it.
+    d.frame();
+    assert_eq!(d.map.stats().started, 6);
+    (0..200).find(|_| { d.frame(); d.draw.contains(&here) }).expect("full detail");
+    assert_eq!(d.draw, [here, here.ancestor(14), here.ancestor(12)]);
+    d.settle();
+    d.unculled();
+    d.frame();
+    // Around the camera and not by families.
+    let fine: Vec<_> = d.draw.iter().filter(|id| id.z == 16).collect();
+    assert!((4..=9).contains(&fine.len()) && fine.iter().all(|id| d.view.eye.distance(id.place(0.5, 0.5, 400.)) < 650.), "{fine:?}");
+    // From high above no street is worth it, but houses are.
+    d.view.eye = ecef(at(ZURICH).0, at(ZURICH).1, 1450.);
+    d.settle();
+    d.frame();
+    assert_eq!(d.finest(), 14);
+}
+
+#[test]
+fn a_budget_that_is_full_does_not_churn() {
+    let files = world(&[ZURICH], 2);
+    let one = Tile::new(TileId { z: 12, x: 0, y: 0 }, tile(TileId { z: 12, x: 0, y: 0 }, 60)).unwrap().bytes();
+    let count = |gpu| {
+        let mut d = Drive::new(&files, Budget { gpu, ..budget() }, ZURICH);
+        d.settle();
+        d.go(14., 60.);
+        let most = d.script.borrow().asked.values().copied().max().unwrap();
+        (d.map.stats().decoded, most)
+    };
+    let (tight, roomy) = (count(34 * one), count(1 << 28));
+    assert!(tight.0 <= roomy.0 + 8 && tight.1 <= 2, "{tight:?} {roomy:?}");
+}
+
+#[test]
 fn turning_around_needs_nothing_new() {
     let files = world(&[ZURICH], 1);
     let mut d = Drive::new(&files, budget(), ZURICH);
@@ -399,6 +439,10 @@ fn lost_and_damaged_files_leave_the_next_best() {
         let d = drive(&|s| [14, 12].iter().for_each(|z| broken(s, &paths[&tile(*z)])));
         assert!(d.draw.contains(&tile(16)));
     }
+    // All sixteen have to be there for it, so only close by.
+    let away = TileId { y: tile(14).y - 1, ..tile(14) };
+    let d = drive(&|s| s.damage(&paths[&away]));
+    assert!(d.view.eye.distance(away.place(0.5, 1., 400.)) > 500. && d.held.keys().all(|id| id.z < 16 || id.ancestor(14) != away));
     // A stale cache costs one more request.
     let d = drive(&|s| { s.cached.insert(paths[&tile(14)].clone()); });
     assert_eq!((d.map.stats().corrupt, d.script.borrow().asked[&paths[&tile(14)]]), (1, 2));

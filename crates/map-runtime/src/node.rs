@@ -35,13 +35,14 @@ pub struct Node<T> {
     /// The last frames it was planned and drawn in.
     pub wanted: u64,
     pub used: u64,
-    pub refined: bool,
+    /// When to load it, 0 at once.
+    pub rank: f64,
 }
 
 impl<T> Node<T> {
     fn new(range: [f32; 2]) -> Self {
         Self {
-            object: None, kids: 0, range, corners: OnceCell::new(), load: Load::default(), phase: Phase::Unloaded, gpu: None, wanted: 0, used: 0, refined: false,
+            object: None, kids: 0, range, corners: OnceCell::new(), load: Load::default(), phase: Phase::Unloaded, gpu: None, wanted: 0, used: 0, rank: 0.,
         }
     }
 
@@ -52,6 +53,11 @@ impl<T> Node<T> {
 
     pub fn uploaded(&self) -> bool {
         matches!(self.phase, Phase::Uploaded)
+    }
+
+    /// With the renderer, or on its way there.
+    pub fn held(&self) -> bool {
+        matches!(self.phase, Phase::Uploading(_) | Phase::Uploaded)
     }
 
     pub fn idle(&self) -> bool {
@@ -79,12 +85,8 @@ pub fn parent(id: TileId) -> Option<TileId> {
     LEVELS.iter().rev().find(|l| **l < id.z).map(|l| id.ancestor(*l))
 }
 
-pub fn kids(id: TileId, mask: u16) -> impl Iterator<Item = TileId> + Clone {
-    let at = finer(id.z).map(|z| (z, z - id.z));
-    (0..16u32).filter(move |i| mask >> i & 1 != 0).filter_map(move |i| {
-        let (z, d) = at?;
-        Some(TileId { z, x: (id.x << d) + (i & ((1 << d) - 1)), y: (id.y << d) + (i >> d) })
-    })
+pub fn kids(id: TileId, mask: u16) -> impl Iterator<Item = TileId> {
+    finer(id.z).into_iter().flat_map(move |z| id.descendants(z)).filter(move |k| mask & k.slot() != 0)
 }
 
 /// Adds a shard's tiles that are where they claim to be.
@@ -103,11 +105,9 @@ pub fn insert<T>(nodes: &mut HashMap<TileId, Node<T>>, shard: TileId, entries: V
         node.range = join(node.range, range);
         node.object = Some(object);
         while let Some(up) = parent(id) {
-            let d = id.z - up.z;
-            let bit = 1 << ((id.y & ((1 << d) - 1)) << d | id.x & ((1 << d) - 1));
             let node = nodes.entry(up).or_insert_with(|| Node::new(range));
             node.range = join(node.range, range);
-            node.kids |= bit;
+            node.kids |= id.slot();
             id = up;
         }
     }

@@ -150,7 +150,7 @@ fn a_route_overrules_the_roads_and_a_turn_cancels() {
     // A jump while much is on its way.
     let mut d = Drive::new(fast());
     let mut trip = Trip { place: at(-4., 0.5), heading: EAST, speed: 14., route: None };
-    for _ in 0..5 {
+    for _ in 0..3 {
         d.now += 100.;
         d.ahead.update(&trip, false, d.now);
     }

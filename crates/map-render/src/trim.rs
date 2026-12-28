@@ -117,6 +117,8 @@ impl Fronts {
         if facades.is_empty() { return None; }
         let mut texels: Vec<[f32; 4]> = facades.iter().flat_map(|f| f.design.texels(f.eaves)).collect();
         texels.resize(texels.len().next_multiple_of(ROW), [0.; 4]);
+        // Nobody comes near enough to a coarse tile to see its trims.
+        if site.coarse { return Some(Self { centre: Vec3::ZERO, radius: f32::NEG_INFINITY, texels, crown: Slabs::new(Vec3::ZERO, 1.), blocks: vec![], walls: vec![], pieces: vec![] }); }
         let mut pieces: Vec<Piece> = vec![];
         let (mut starts, mut ends) = (HashMap::new(), HashMap::new());
         let corner = |f: &Facade, i: usize| (f.building, f.path[i].1[0], f.path[i].1[1]);

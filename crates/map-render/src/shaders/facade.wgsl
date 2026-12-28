@@ -31,7 +31,7 @@ const STONE = 7.0;
 fn vs_facade(@location(0) a: vec4u, @location(1) b: u32) -> FacadeOut {
     var out: FacadeOut;
     out.rel = place(a);
-    out.clip = frame.clip * vec4f(out.rel, 1.0);
+    out.clip = unless_finer(frame.clip * vec4f(out.rel, 1.0), a.z);
     out.at = vec2f(f32(b & 0xffffu), f32(b >> 16u) - 1000.0) * 0.01;
     out.normal = unpack_normal(a.z);
     let row = i32(a.w / 100u);

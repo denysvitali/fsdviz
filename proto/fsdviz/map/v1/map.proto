@@ -97,8 +97,8 @@ message TileEntry {
 
 // ---------------------------------------------------------------- rendering
 
-// One Web Mercator tile, ready to upload. A tile replaces its parent once all
-// the parent's children are resident.
+// One Web Mercator tile, ready to upload. It replaces a sixteenth of its
+// parent, which a viewer then draws without what belongs there.
 //
 // x runs east and y south from the north-west corner in 1/65536 of the tile,
 // h is up from base_cm in millimetres. Geometry may overhang the tile. Every
@@ -143,6 +143,9 @@ message Run {
   // Of each wall in the order of its vertices, which it shares with no other.
   // Bits: 1 for shops at street level, 2 for a neighbour that covers it.
   repeated uint32 walls = 7;
+  // Which sixteenth of the tile what stands here belongs to and goes with, by
+  // rows from 1. 0 for what is cut along them.
+  uint32 part = 8;
 }
 
 enum GroundFloor {

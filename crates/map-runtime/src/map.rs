@@ -10,15 +10,18 @@ use map_format::proto::{Channel, DebugTile, Object, SemanticTile, Snapshot};
 use map_format::{Message, TileId, FORMAT, LEVELS, SHARD, UNIT};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Indices held at once, nearest first. About half a megabyte each.
 const MAX_SHARDS: usize = 64;
 const MAX_CHANNEL: u32 = 64 << 10;
 const TIMEOUT_MS: f64 = 60_000.;
+/// Those that come first may keep the others waiting for so long.
+const ALONE_MS: f64 = 4000.;
 /// Failures in a row that mean the connection is gone.
 const OFFLINE: u32 = 3;
-/// A refined tile stays so up to this much farther away.
+/// A finer tile stays up to this much farther away.
 const HYSTERESIS: f64 = 1.15;
 /// Memory a decoded object may take, relative to its raw size.
 const EXPANSION: u64 = 8;
@@ -56,9 +59,10 @@ pub struct View {
     pub planes: Vec<DVec4>,
     /// Draw nothing beyond, metres.
     pub far: f64,
-    /// 1 refines a tile closer than its own size, 2 at twice that.
+    /// 1 shows full detail up to 300 m away and houses 2.5 km, 2 twice as far.
     pub detail: f64,
-    /// Places in radians whose tiles come before all others, coarse to fine.
+    /// Places in radians whose tiles come before all others, coarse to fine and
+    /// however far. Without any, those at the camera.
     pub first: Vec<(f64, f64)>,
 }
 
@@ -76,7 +80,7 @@ pub struct Selection<T = Tile> {
     /// Upload these. Each comes once.
     pub ready: Vec<Arc<T>>,
     /// Draw these, nearest first. They were all uploaded. Where one lies in
-    /// another, the finer one replaces that part.
+    /// another, the finer one replaces that sixteenth.
     pub draw: Vec<TileId>,
 }
 
@@ -260,7 +264,7 @@ impl<T: Build> Map<T> {
     /// The graphics device and all it held are gone: load everything again.
     pub fn device_lost(&mut self) {
         for id in &self.live {
-            if let Some(node) = self.nodes.get_mut(id).filter(|n| matches!(n.phase, Phase::Uploading(_) | Phase::Uploaded)) {
+            if let Some(node) = self.nodes.get_mut(id).filter(|n| n.held()) {
                 node.phase = Phase::Unloaded;
             }
         }
@@ -536,7 +540,7 @@ impl<T: Build> Map<T> {
             let Some(node) = self.nodes.remove(&id) else { continue };
             self.live.remove(&id);
             requests.extend(node.load.request);
-            if matches!(node.phase, Phase::Uploading(_) | Phase::Uploaded) {
+            if node.held() {
                 self.selection.evicted.push(id);
             }
         }
@@ -551,75 +555,61 @@ impl<T: Build> Map<T> {
         }
     }
 
-    /// Chooses what to hold: coarse tiles all around, refined where that
-    /// matters most for as long as the budget lasts. Never looks at the
-    /// direction of view, so that turning around needs nothing new.
+    /// Chooses what to hold: coarse tiles all around and finer ones where they
+    /// matter most, each for itself, for as long as the budget lasts. Never looks
+    /// at the direction of view, so that turning around needs nothing new.
     fn plan(&mut self, eye: &Eye) {
         let per_raw = self.learnt[0] / self.learnt[1];
         let mut left = self.budget.gpu;
-        let mut wanted = vec![];
-        self.stats.needed = 0;
-        self.first = eye.view.first.iter().flat_map(|&(lat, lon)| LEVELS.iter().map(move |&z| TileId::containing(lat, lon, z))).collect();
-        // Distance in tile sizes, and whether it is about the tile or its children.
         let mut heap = BinaryHeap::new();
-        let key = |d: f64, id: TileId| (d / eye.metres(id.z)).to_bits();
-        for shard in &self.near {
-            for id in shard.descendants(LEVELS[0]) {
-                if let Some(node) = self.nodes.get(&id) {
-                    let d = eye.distance(id, Some(node.range));
-                    if d <= eye.view.far {
-                        heap.push(Reverse((key(d, id), id, false)));
-                    }
-                }
-            }
+        for id in self.near.iter().flat_map(|shard| shard.descendants(LEVELS[0])) {
+            let Some(node) = self.nodes.get(&id) else { continue };
+            let d = eye.distance(id, Some(node.range));
+            if d <= eye.view.far { heap.push(Reverse(((d / eye.metres(id.z) / 3.).to_bits(), id))); }
         }
-        let mut chosen = vec![];
-        while let Some(Reverse((_, id, refine))) = heap.pop() {
-            chosen.clear();
-            if refine {
-                let node = &self.nodes[&id];
-                // One lost for good would keep this tile on screen anyway.
-                let whole = node.dead() || kids(id, node.kids).all(|k| self.nodes.get(&k).is_some_and(|n| !n.dead() || n.kids != 0));
-                if !whole {
-                    continue;
-                }
-                chosen.extend(kids(id, node.kids));
-            } else {
-                chosen.push(id);
-            }
-            let cost = chosen.iter().filter_map(|k| self.nodes.get(k)).map(|n| n.cost(per_raw)).sum::<u64>();
-            // The first is worth a try when its size is only a guess.
-            let guess = left == self.budget.gpu && !refine && self.nodes.get(&id).is_some_and(|n| n.gpu.is_none());
-            if cost > left && !guess {
-                continue;
-            }
-            left = left.saturating_sub(cost);
-            if refine {
-                self.nodes.get_mut(&id).unwrap().refined = true;
-            }
-            for &id in &chosen {
-                let Some(node) = self.nodes.get_mut(&id) else { continue };
-                let d = eye.distance(id, Some(node.range));
-                let near = d < eye.metres(id.z) * eye.view.detail * if node.refined { HYSTERESIS } else { 1. };
-                node.refined = false;
-                node.wanted = self.frame;
-                if node.kids != 0 && (near || node.dead()) {
-                    heap.push(Reverse((key(d, id), id, true)));
-                }
-                self.stats.needed += usize::from(!node.dead());
-                if !node.dead() && !node.uploaded() {
-                    let c = node.corners(id);
-                    let hidden = if eye.sees(c) { 0. } else { 0.5 };
-                    let urgent = if self.first.contains(&id) { f64::from(id.z) - 100. } else { 0. };
-                    wanted.push((d / eye.metres(id.z) + 0.5 * eye.aside(c) * f64::from(d > 0.) + hidden + urgent, id));
-                }
-            }
-        }
-        // Ties go to the coarser tile.
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         self.queue.clear();
-        self.queue.extend(wanted.iter().map(|w| w.1));
-        self.stats.waiting = wanted.len();
+        self.stats.needed = 0;
+        let first = if eye.view.first.is_empty() { std::slice::from_ref(&eye.place) } else { &eye.view.first[..] };
+        self.first = first.iter().flat_map(|&(lat, lon)| LEVELS.map(|z| TileId::containing(lat, lon, z))).collect();
+        while let Some(Reverse((close, id))) = heap.pop() {
+            let node = &self.nodes[&id];
+            let cost = node.cost(per_raw);
+            // What just fits would soon have to go again. The first is worth a
+            // try when its size is only a guess.
+            let first = left == self.budget.gpu;
+            let spare = if first || !node.idle() { 0 } else { self.budget.gpu / 16 };
+            if cost + spare > left && !(first && node.gpu.is_none()) { continue; }
+            left = left.saturating_sub(cost);
+            // One lost for good, or too large, is filled by all the finer ones.
+            // Those of a unit are many: only close by.
+            let whole = node.dead() && (id.z == LEVELS[0] || eye.distance(id, Some(node.range)) < eye.sharp());
+            for k in kids(id, node.kids) {
+                let kid = &self.nodes[&k];
+                let near = eye.close(k, kid.range, if kid.wanted + 1 == self.frame { HYSTERESIS } else { 1. });
+                if near.is_some() || whole || !eye.view.first.is_empty() && self.first.contains(&k) { heap.push(Reverse((near.unwrap_or(1.).to_bits(), k))); }
+            }
+            let node = self.nodes.get_mut(&id).unwrap();
+            node.wanted = self.frame;
+            self.stats.needed += usize::from(!node.dead());
+            if node.dead() || node.uploaded() { continue; }
+            // Full detail outward, then the rest.
+            let close = f64::from_bits(close);
+            let c = node.corners(id);
+            let hidden = if eye.sees(c) { 0. } else { 0.5 };
+            node.rank = if self.first.contains(&id) { 0. } else { close + 0.5 * eye.aside(c) + hidden + if id.z == LEVELS[2] { 0. } else { 2. } };
+            self.queue.push(id);
+        }
+        // Nothing shows before its parent.
+        for i in (0..self.queue.len()).rev() {
+            let (rank, mut id) = (self.nodes[&self.queue[i]].rank, self.queue[i]);
+            while let Some(up) = parent(id) {
+                if let Some(node) = self.nodes.get_mut(&up) { node.rank = node.rank.min(rank); }
+                id = up;
+            }
+        }
+        let nodes = &self.nodes;
+        self.queue.sort_by(|a, b| nodes[a].rank.total_cmp(&nodes[b].rank).then(a.cmp(b)));
+        self.stats.waiting = self.queue.len();
 
         let mut requests = vec![];
         for id in &self.live {
@@ -637,43 +627,33 @@ impl<T: Build> Map<T> {
 
     fn draw(&mut self, eye: &Eye) {
         let mut drawn = vec![];
-        for shard in &self.near {
-            for id in shard.descendants(LEVELS[0]) {
-                if self.nodes.get(&id).is_some_and(|n| eye.distance(id, Some(n.range)) <= eye.view.far) {
-                    self.visit(id, eye, &mut drawn);
-                }
-            }
+        for id in self.near.iter().flat_map(|shard| shard.descendants(LEVELS[0])) {
+            if self.nodes.get(&id).is_some_and(|n| eye.distance(id, Some(n.range)) <= eye.view.far) { self.visit(id, eye, &mut drawn); }
         }
         for (_, id) in &drawn {
             self.nodes.get_mut(id).unwrap().used = self.frame;
         }
         drawn.retain(|(_, id)| eye.sees(self.nodes[id].corners(*id)));
-        drawn.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        // Of those here the finest first: it hides the others.
+        drawn.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
         self.selection.draw.clear();
         self.selection.draw.extend(drawn.into_iter().map(|d| d.1));
     }
 
     /// Whether the tile or finer ones can fill all of its area.
     fn covered(&self, id: TileId) -> bool {
-        self.nodes.get(&id).is_some_and(|n| n.uploaded() || self.kids_cover(id, n))
-    }
-
-    fn kids_cover(&self, id: TileId, node: &Node<T>) -> bool {
-        node.kids != 0 && kids(id, node.kids).all(|k| self.covered(k))
+        self.nodes.get(&id).is_some_and(|n| n.uploaded() || n.kids == u16::MAX && kids(id, n.kids).all(|k| self.covered(k)))
     }
 
     fn visit(&self, id: TileId, eye: &Eye, out: &mut Vec<(f64, TileId)>) {
         let Some(node) = self.nodes.get(&id) else { return };
-        let d = eye.distance(id, Some(node.range));
-        let near = d < eye.metres(id.z) * eye.view.detail * if node.refined { HYSTERESIS } else { 1. };
-        if node.uploaded() && !(near && self.kids_cover(id, node)) {
-            out.push((d, id));
-            // Each finer one takes its place as soon as it can.
-            if near { kids(id, node.kids).filter(|k| self.covered(*k)).for_each(|k| self.visit(k, eye, out)); }
-        } else {
-            // Without this one, some of the finer is better than nothing.
-            kids(id, node.kids).for_each(|k| self.visit(k, eye, out));
+        // Without this one, some of the finer is better than nothing.
+        let mut finer = node.kids;
+        if node.uploaded() {
+            finer = kids(id, node.kids).filter(|k| self.nodes[k].wanted == self.frame && self.covered(*k)).fold(0, |all, k| all | k.slot());
+            if finer != u16::MAX { out.push((eye.distance(id, Some(node.range)), id)); }
         }
+        kids(id, finer).for_each(|k| self.visit(k, eye, out));
     }
 
     /// GPU bytes, downloaded and awaited bytes, all CPU bytes.
@@ -711,12 +691,22 @@ impl<T: Build> Map<T> {
                 self.shards.get_mut(&id).unwrap().load.request = Some(request);
             }
         }
+        // Side by side they would share the line, and all come late. So what
+        // comes first has it for itself, level by level, but not for ever.
+        for z in LEVELS {
+            let first = self.queue.partition_point(|id| self.nodes[id].rank == 0. && id.z <= z);
+            self.start_tiles(0..first, now);
+            if self.queue[..first].iter().filter_map(|id| self.nodes[id].load.request).any(|r| now - self.running[&r].since < ALONE_MS) { return; }
+        }
         self.start_details(now);
+        self.start_tiles(0..self.queue.len(), now);
+    }
+
+    fn start_tiles(&mut self, which: Range<usize>, now: f64) {
         let [_, mut fetched, mut cpu] = self.usage();
-        // Side by side they would share the line, and all come late.
-        let mut held = self.running.values().filter_map(|r| match r.what { What::Render(id) if self.first.contains(&id) => Some(id.z), _ => None }).min();
-        for id in self.queue.clone() {
-            if self.running.len() >= self.budget.requests || held.is_some_and(|z| id.z > z || !self.first.contains(&id)) {
+        for i in which {
+            let id = self.queue[i];
+            if self.running.len() >= self.budget.requests {
                 return;
             }
             let above = parent(id).and_then(|p| self.nodes.get(&p)).is_none_or(|p| p.dead() || !p.idle());
@@ -737,7 +727,6 @@ impl<T: Build> Map<T> {
             (fetched, cpu) = (fetched + size, cpu + size);
             let (path, max) = (object.path(), object.size);
             let request = self.request(What::Render(id), &path, max, now);
-            if held.is_none() && self.first.contains(&id) { held = Some(id.z); }
             self.nodes.get_mut(&id).unwrap().load.request = Some(request);
             self.live.insert(id);
         }
@@ -856,7 +845,7 @@ impl<T: Build> Map<T> {
         let mut gpu = self.usage()[0];
         let mut spare: Vec<_> = self.live.iter().filter_map(|id| {
             let node = &self.nodes[id];
-            let held = matches!(node.phase, Phase::Uploading(_) | Phase::Uploaded) && node.wanted != self.frame;
+            let held = node.held() && node.wanted != self.frame;
             // Children before their parent.
             held.then_some((Reverse(node.used), id.z, *id))
         }).collect();

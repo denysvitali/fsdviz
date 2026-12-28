@@ -7,7 +7,7 @@ use glam::{DVec3, Vec3};
 use map_format::geo::{self, TileId};
 use map_format::mesh::Copy;
 use map_format::proto::Model;
-use map_format::RENDER_EXTENT;
+use map_format::{LEVELS, RENDER_EXTENT};
 use std::ops::Range;
 
 #[repr(C)]
@@ -25,6 +25,8 @@ const CHUNK: usize = 48;
 /// Neighbours, culled together.
 #[derive(Clone)]
 struct Chunk {
+    /// The tile's sixteenth they stand in.
+    part: u32,
     centre: Vec3,
     radius: f32,
     copies: Range<usize>,
@@ -35,13 +37,21 @@ struct Chunk {
 pub struct Site {
     pub pose: Pose,
     corners: [(DVec3, DVec3); 4],
+    /// Finer tiles can take the place of its sixteenths.
+    pub coarse: bool,
 }
 
 impl Site {
     /// `base` in metres above sea level.
     pub fn new(id: TileId, base: f64) -> Self {
         let (lat, lon) = id.at(0.5, 0.5);
-        Self { pose: Pose { origin: geo::ecef(lat, lon, base), axes: geo::axes(lat, lon) }, corners: id.corners().map(|(p, up)| (p + up * base, up)) }
+        Self { pose: Pose { origin: geo::ecef(lat, lon, base), axes: geo::axes(lat, lon) }, corners: id.corners().map(|(p, up)| (p + up * base, up)), coarse: id.z < LEVELS[2] }
+    }
+
+    /// The sixteenth a place is in, row by row, or the nearest.
+    pub fn part(&self, at: [i32; 2]) -> u32 {
+        let [x, y] = at.map(|v| (v >> 14).clamp(0, 3) as u32);
+        if self.coarse { y << 2 | x } else { 0 }
     }
 
     pub fn relative(&self, at: [i32; 3]) -> Vec3 {
@@ -69,9 +79,10 @@ impl Copies {
             let plant = grows(*model);
             // Along a Z-order curve neighbours stay together.
             let mut order: Vec<&Copy> = copies.iter().collect();
-            order.sort_by_cached_key(|c| interleave(c.at[0]) | interleave(c.at[1]) << 1);
+            let home = |c: &Copy| site.part([c.at[0], c.at[1]]);
+            order.sort_by_cached_key(|c| (home(c), interleave(c.at[0]) | interleave(c.at[1]) << 1));
             let [height, width] = usual(*model).map(|m| (m * 1000.) as i32);
-            for part in order.chunks(CHUNK) {
+            for part in order.chunk_by(|a, b| home(a) == home(b)).flat_map(|p| p.chunks(CHUNK)) {
                 let first = out.all.len();
                 out.all.extend(part.iter().map(|c| {
                     let mm = |v: i32, usual: i32| (if v > 0 { v } else { usual }).min(0xffff) as u32;
@@ -87,7 +98,7 @@ impl Copies {
                 }));
                 let copies = first..out.all.len();
                 let (centre, radius) = sphere(&out.all[copies.clone()]);
-                out.chunks.push((index, Chunk { centre, radius, copies }));
+                out.chunks.push((index, Chunk { part: home(part[0]), centre, radius, copies }));
             }
         }
         if out.all.is_empty() { return None; }
@@ -102,7 +113,7 @@ impl Copies {
     pub fn write(&self, out: &mut Vec<u8>) {
         put(out, &[self.pose.origin.to_array(), self.pose.axes[0].to_array(), self.pose.axes[1].to_array(), self.pose.axes[2].to_array()]);
         put(out, &[self.centre.extend(self.radius).to_array()]);
-        put(out, &self.chunks.iter().map(|(model, c)| [*model as u32, c.copies.start as u32, c.copies.end as u32]).collect::<Vec<_>>());
+        put(out, &self.chunks.iter().map(|(model, c)| [*model as u32, c.part, c.copies.start as u32, c.copies.end as u32]).collect::<Vec<_>>());
         put(out, &self.chunks.iter().map(|(_, c)| c.centre.extend(c.radius).to_array()).collect::<Vec<_>>());
         put(out, &self.all);
     }
@@ -110,9 +121,9 @@ impl Copies {
     pub fn read(bytes: &mut &[u8]) -> Option<Self> {
         let [origin, x, y, z]: [[f64; 3]; 4] = take(bytes)?.try_into().ok()?;
         let [[cx, cy, cz, radius]]: [[f32; 4]; 1] = take(bytes)?.try_into().ok()?;
-        let (ranges, spheres): (Vec<[u32; 3]>, Vec<[f32; 4]>) = (take(bytes)?, take(bytes)?);
-        let chunks = ranges.into_iter().zip(spheres).map(|([model, start, end], [x, y, z, radius])| {
-            (model as usize, Chunk { centre: Vec3::new(x, y, z), radius, copies: start as usize..end as usize })
+        let (ranges, spheres): (Vec<[u32; 4]>, Vec<[f32; 4]>) = (take(bytes)?, take(bytes)?);
+        let chunks = ranges.into_iter().zip(spheres).map(|([model, part, start, end], [x, y, z, radius])| {
+            (model as usize, Chunk { part, centre: Vec3::new(x, y, z), radius, copies: start as usize..end as usize })
         }).collect();
         let pose = Pose { origin: DVec3::from_array(origin), axes: [x, y, z].map(DVec3::from_array) };
         Some(Self { pose, centre: Vec3::new(cx, cy, cz), radius, chunks, all: take(bytes)? })
@@ -158,12 +169,11 @@ impl Lists {
         self.lists.iter_mut().flatten().for_each(Vec::clear);
     }
 
-    /// Not those in the `hidden` sixteenths, row by row, of a tile of `size`
-    /// metres.
-    pub fn add(&mut self, tile: &Copies, pose: &Pose, frustum: &Frustum, scale: Scale, (hidden, size): (u16, f32)) {
+    /// Not those in the `hidden` sixteenths, a bit for each [`Site::part`].
+    pub fn add(&mut self, tile: &Copies, pose: &Pose, frustum: &Frustum, scale: Scale, hidden: u16) {
         let to = tile.pose.to(pose);
         if !frustum.sphere(to.transform_point3(tile.centre), tile.radius) { return; }
-        for (model, chunk) in &tile.chunks {
+        for (model, chunk) in tile.chunks.iter().filter(|c| hidden >> c.1.part & 1 == 0) {
             let centre = to.transform_point3(chunk.centre);
             if !frustum.sphere(centre, chunk.radius) { continue; }
             // Nothing in it shows from here on.
@@ -174,10 +184,6 @@ impl Lists {
             };
             if pixels(chunk.radius.min(40.), nearest) < PIXELS[LODS - 1] { continue; }
             for copy in &tile.all[chunk.copies.clone()] {
-                if hidden != 0 {
-                    let [x, y] = [copy.foot[0], copy.foot[2]].map(|v| ((v / size + 0.5) * 4.).clamp(0., 3.) as u32);
-                    if hidden >> (y * 4 + x) & 1 != 0 { continue; }
-                }
                 let foot = to.transform_point3(copy.foot.into());
                 let size = (copy.turn >> 16).max(copy.width & 0xffff) as f32 * 1e-3;
                 let seen = pixels(size, foot.length().max(0.1));
@@ -207,19 +213,26 @@ mod tests {
         let (lat, lon) = id.at(-0.01, 0.95);
         let view = View { pose: Pose::new(lat, lon, 274.), heading: 0.75, pitch: 0., fov: 1., size: [800, 600], above: 1.6 };
         let mut lists = Lists::default();
-        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), (0, 1.));
+        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), 0);
         let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
-        // Finer tiles took over the northern half.
-        lists.clear();
-        lists.add(&tile, &view.pose, &Frustum::new(view.clip()), Scale::Eye(view.focal()), (0xff, id.metres() as f32));
-        let left: usize = lists.lists[..4].iter().flatten().map(Vec::len).sum();
-        assert!(left > 20 && left < counts.iter().sum(), "{left}");
         // Turned away, and far enough for whole chunks to be behind.
         let (lat, lon) = id.at(-0.5, 1.5);
         let behind = View { pose: Pose::new(lat, lon, 274.), heading: 0.75 + std::f32::consts::PI, ..view };
         lists.clear();
-        lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()), (0, 1.));
+        lists.add(&tile, &behind.pose, &Frustum::new(behind.clip()), Scale::Eye(view.focal()), 0);
         assert!(lists.lists[..4].iter().flatten().all(Vec::is_empty));
+
+        // Those of a coarse tile go with the sixteenth they stand in.
+        let coarse = Copies::new(&Site::new(id.ancestor(14), 270.), &[(Model::TreeBroadleaf, copies)]).unwrap();
+        let count = |hidden| {
+            let mut lists = Lists::default();
+            let above = View { pose: Pose::new(lat, lon, 3000.), pitch: -1.57, fov: 2.8, ..view };
+            lists.add(&coarse, &above.pose, &Frustum::new(above.clip()), Scale::Flat(100.), hidden);
+            lists.lists.iter().flatten().map(Vec::len).sum::<usize>()
+        };
+        let parts: Vec<_> = (0..16).map(|i| 100 - count(1 << i)).collect();
+        assert_eq!((count(0), count(u16::MAX), parts.iter().sum::<usize>()), (100, 0, 100));
+        assert!(parts[12] > 15 && parts[0] == 0, "{parts:?}");
     }
 }

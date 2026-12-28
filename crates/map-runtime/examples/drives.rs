@@ -49,12 +49,13 @@ fn put(files: &mut Memory, message: &impl Message) -> Object {
     object
 }
 
-/// Bytes of a tile at z12, z14 and z16, and of a semantic one. The first two
-/// after docs/maps.md § Scale, the third as Zurich was published in December 2026.
+/// Bytes of a tile at z12, z14 and z16, and of a semantic one: a motorway in
+/// the country, a town and central Zurich, as built in December 2026. The first
+/// is from before z14 got lighter.
 const MAPS: [(u32, [usize; 4]); 3] = [
     (4, [55_000, 400_000, 160_000, 300_000]),
-    (4, [55_000, 900_000, 290_000, 500_000]),
-    (2, [55_000, 2_900_000, 500_000, 900_000]),
+    (4, [55_000, 750_000, 290_000, 500_000]),
+    (2, [55_000, 1_000_000, 500_000, 900_000]),
 ];
 
 /// So many tiles of z12 in a row.
@@ -111,12 +112,13 @@ struct Plan {
 
 const TOWN: Plan = Plan { name: "town, 14 m/s", map: 1, speed: 14., ahead: true, tunnel: [2., 2.], jump: 0., rate: 1_250_000. };
 const ROAD: Plan = Plan { name: "motorway, 36 m/s", map: 0, speed: 36., ..TOWN };
-const PLANS: [Plan; 14] = [
+const PLANS: [Plan; 15] = [
     TOWN,
     Plan { name: "town, no look-ahead", ahead: false, ..TOWN },
     Plan { name: "town, teleport of 13 km", jump: 8., ..TOWN },
-    Plan { name: "city as published, 14 m/s", map: 2, ..TOWN },
-    Plan { name: "city as published, no look-ahead", map: 2, ahead: false, ..TOWN },
+    Plan { name: "city, 14 m/s", map: 2, ..TOWN },
+    Plan { name: "city, no look-ahead", map: 2, ahead: false, ..TOWN },
+    Plan { name: "city, 36 m/s", map: 2, speed: 36., ..TOWN },
     ROAD,
     Plan { name: "motorway, no look-ahead", ahead: false, ..ROAD },
     Plan { name: "motorway, tunnel", tunnel: [0.4, 0.73], ..ROAD },
@@ -128,7 +130,7 @@ const PLANS: [Plan; 14] = [
     Plan { name: "motorway, second time, offline", tunnel: [-1., 2.], ..ROAD },
 ];
 /// Which of the drives before left its cache.
-const AGAIN: [(usize, usize); 3] = [(11, 0), (12, 5), (13, 6)];
+const AGAIN: [(usize, usize); 3] = [(12, 0), (13, 6), (14, 7)];
 
 /// In a process of its own, for its memory.
 fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
@@ -156,12 +158,12 @@ fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
         }
         let (lat, lon) = unmercator([f64::from(tile.x) + x, f64::from(tile.y) + ROW], 14);
         let mut view = View::new(ecef(lat, lon, 402.), axes(lat, lon)[0]);
-        // What a view from the road needs in full detail.
-        view.detail = if plan.speed > 25. { 0.06 } else { 0.15 };
+        // As the viewer in full quality, less at speed.
+        view.detail = if plan.speed > 25. { 0.5 } else { 1. };
         let s = map.update(&view, now);
         let ready: Vec<_> = s.ready.iter().map(|t| (t.id, t.bytes())).collect();
         let place = TileId::containing(lat, lon, 16);
-        let level = s.draw.iter().find(|id| place.ancestor(id.z) == **id).map_or(0, |id| id.z);
+        let level = s.draw.iter().filter(|id| place.ancestor(id.z) == **id).map(|id| id.z).max().unwrap_or(0);
         ready.into_iter().for_each(|(id, bytes)| map.uploaded(id, bytes));
         let busy = map.stats().waiting > 0;
         if let Some(snapshot) = map.snapshot().filter(|_| plan.ahead) {
@@ -170,7 +172,7 @@ fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
         }
         updates.push(clock() - start - now);
         if level > 0 { first.get_or_insert(now); }
-        if level == 16 { full.get_or_insert(now); }
+        if level == 16 { full.get_or_insert((now, depot.traffic().bytes)); }
         if full.is_some() {
             frames += 1;
             sharp += usize::from(level == 16);
@@ -189,9 +191,9 @@ fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
     updates.sort_by(f64::total_cmp);
     let of = |share: f64| updates[((updates.len() - 1) as f64 * share) as usize];
     println!(
-        "| {} | {:.1} | {:.1} | {:.1} | {:.0} % | {:.0} % | {coarser} | {:.0} % | {} | {} | {:.1} / {:.1} / {:.0} | {peak} |",
+        "| {} | {:.1} | {:.1} | {:.1} | {:.0} % | {:.0} % | {coarser} | {:.0} % | {} | {} | {:.1} | {:.1} / {:.1} / {:.0} | {peak} |",
         plan.name, metres / 1000., t.bytes as f64 / 1e6, (t.bytes - filled.1) as f64 / 1e3 / (metres - filled.0), share(sharp), share(hole),
-        100. * t.hits as f64 / (t.hits + t.fetched).max(1) as f64, ms(first), ms(full), of(0.5), of(0.99), of(1.),
+        100. * t.hits as f64 / (t.hits + t.fetched).max(1) as f64, ms(first), ms(full.map(|f| f.0)), full.map_or(0., |f| f.1 as f64 / 1e6), of(0.5), of(0.99), of(1.),
     );
 }
 
@@ -223,9 +225,9 @@ fn main() {
         }
         child.wait().unwrap();
     };
-    println!("| Drive | km | MB | MB/km after a third | Full detail | Hole | Got coarser | Cache hits | First picture | Full detail after | Update p50 / p99 / max, ms | Peak memory, MB |");
-    println!("|{}", " --- |".repeat(12));
-    for round in [0..11, 11..14] {
+    println!("| Drive | km | MB | MB/km after a third | Full detail | Hole | Got coarser | Cache hits | First picture | Full detail after | MB by then | Update p50 / p99 / max, ms | Peak memory, MB |");
+    println!("|{}", " --- |".repeat(13));
+    for round in [0..12, 12..15] {
         std::thread::scope(|s| round.filter(|i| only.is_none_or(|o| PLANS[*i].name.contains(o))).for_each(|i| drop(s.spawn({ let run = &run; move || run(i) }))));
     }
 }
