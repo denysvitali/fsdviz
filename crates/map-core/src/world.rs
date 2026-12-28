@@ -62,6 +62,9 @@ pub struct Side {
     pub cycle: f64,
     /// The outermost lane is reserved for buses.
     pub bus: bool,
+    /// On a two-way street, a bus lane by the centre line with another
+    /// lane for the same direction between it and the kerb.
+    pub inner_bus: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

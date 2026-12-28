@@ -164,6 +164,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     let shared_bus = cycleway.map(|v| v == "share_busway");
     let reserved = get("psv") == "designated" || get("bus") == "designated";
     let mut bus = [0, 1].map(|i| matches!(painted("busway", i), "lane" | "opposite_lane") || shared_bus[i] || reserved && (!oneway || i == 1));
+    let mut inner_bus = [false; 2];
     for (heading, i) in [(along, 1), (against, 0)] {
         if oneway && i == 0 { continue; }
         let only = |v: &String| v == "designated" || v == "only";
@@ -172,6 +173,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
             let values = columns(vehicle, heading);
             mapped |= !values.is_empty();
             bus[i] |= values.last().is_some_and(only);
+            if !oneway && values.len() > 1 { inner_bus[i] |= only(&values[0]); }
             if oneway && values.len() > 1 { bus[0] |= only(&values[0]); }
         }
         if !mapped {
@@ -245,7 +247,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     };
     let forward = if oneway { lanes } else if 0 < forward && forward < lanes { forward } else { (lanes / 2).max(1) };
     let layer = get("layer").parse().unwrap_or(match structure { Structure::Bridge => 1, Structure::Tunnel => -1, _ => 0 });
-    let [left, right] = [0, 1].map(|i| Side { sidewalk: walks[i], parking: parking[i], cycle: cycle[i], bus: bus[i] });
+    let [left, right] = [0, 1].map(|i| Side { sidewalk: walks[i], parking: parking[i], cycle: cycle[i], bus: bus[i], inner_bus: inner_bus[i] });
     let road = Road {
         id: Default::default(), from: 0, to: 0, line: vec![], heights: vec![],
         name: ["name", "ref"].iter().find_map(|k| tags.get(*k)).cloned().unwrap_or_default(),
@@ -303,6 +305,8 @@ mod tests {
         assert_eq!((r.left.bus, r.right.bus), (false, true));
         let r = read("highway=secondary lanes=3 lanes:forward=2 motor_vehicle:backward=no bus:backward=designated", Country::CH);
         assert!(r.left.bus && !r.right.bus);
+        let r = read("highway=secondary lanes=3 lanes:forward=2 bus:lanes:forward=designated|yes", Country::CH);
+        assert!(r.right.inner_bus && !r.right.bus && !r.left.bus);
         let bus = "highway=primary lanes=2 busway=lane cycleway:both=share_busway";
         assert_eq!((read(bus, Country::FR).lanes, read(bus, Country::DE).lanes), (4, 2));
     }

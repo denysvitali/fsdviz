@@ -419,6 +419,58 @@ fn crossings_are_sites_once() {
 }
 
 #[test]
+fn surveyed_kerbs_can_flare_outside_both_approaches() {
+    let mut place = Place::new(flat);
+    place.way("highway=secondary width=6", &[[-80., 0.], [0., 0.], [80., 0.]])
+        .way("highway=secondary width=6", &[[0., 0.], [0., 80.]])
+        .area("survey:surface=road", &[[-80., -3.], [80., -3.], [80., 3.], [15., 3.], [3., 15.], [3., 80.], [-3., 80.], [-3., 3.], [-80., 3.]])
+        .area("survey:surface=walk", &[[7., 8.], [10., 8.], [10., 10.], [7., 10.]])
+        .area("survey:surface=road", &[[20., 10.], [40., 10.], [40., 20.], [20., 20.]]);
+    let (roads, _) = place.build();
+    assert!(roads.asphalt.contains(P::new(8., 7.)));
+    assert!(!roads.asphalt.contains(P::new(8., 9.)));
+    assert!(!roads.asphalt.contains(P::new(25., 15.)));
+}
+
+#[test]
+fn a_third_lane_needs_the_continuation_kerbs_and_both_dividers() {
+    let build = |bus: bool, width: f64, outside: bool, reverse: bool| {
+        let mut place = Place::new(flat);
+        let tags = if bus { "cycleway:right=share_busway" } else { "" };
+        let mut line = [[0., 0.], [80., 0.]];
+        if reverse { line.reverse(); }
+        let h = width / 2.;
+        place.way(&format!("highway=secondary name=Main lanes=3 lanes:forward=2 {tags}"), &[[-80., 0.], [0., 0.]])
+            .way("highway=secondary name=Main lanes=2", &line)
+            .area("survey:surface=road", &[[-85., -h], [85., -h], [85., h], [-85., h]]);
+        let mut inputs = place.inputs_for(place.frame);
+        let pixels: Vec<_> = (0..160).flat_map(|y| {
+            let c = match y {
+                79..=80 => [240, 210, 80],
+                82..=83 => [225; 3],
+                47..=48 if outside => [225; 3],
+                _ => [110; 3],
+            };
+            std::iter::repeat_n(c, 800)
+        }).collect();
+        inputs.photo = Some(Photo::new(800, &pixels, P::new(0., 80.), glam::DMat2::from_diagonal(P::splat(10.)), 0.1, 0));
+        let (roads, _) = map_roads::build(&inputs);
+        roads.roads.into_iter().find(|r| r.id.number() == 2).unwrap()
+    };
+    for reverse in [false, true] {
+        let r = build(true, 12.5, true, reverse);
+        assert_eq!((r.lanes, r.forward), (3, if reverse { 1 } else { 2 }));
+        assert_eq!(r.width_evidence, Evidence::Surveyed);
+        assert!((r.width - 12.5).abs() < 0.01);
+        assert!(!r.left.bus && !r.right.bus);
+        assert_eq!((r.left.inner_bus, r.right.inner_bus), (reverse, !reverse));
+    }
+    assert_eq!(build(false, 12.5, true, false).lanes, 2);
+    assert_eq!(build(true, 7., true, false).lanes, 2);
+    assert_eq!(build(true, 12.5, false, false).lanes, 2);
+}
+
+#[test]
 fn surveyed_kerbs_come_first() {
     let mut place = Place::new(flat);
     place.way("highway=residential name=S sidewalk=both", &[[-90., 0.], [90., 0.]])

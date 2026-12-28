@@ -47,6 +47,7 @@ jobs:
       rollback: ${{ steps.plan.outputs.rollback }}
       changed: ${{ steps.changed.outputs.changed }}
       extracts: ${{ steps.plan.outputs.extracts }}
+      extract_key: ${{ steps.plan.outputs.extract_key }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -108,14 +109,18 @@ jobs:
       - &extracts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .maps/osm
-          key: osm-${{ needs.plan.outputs.extracts }}
+          path: |
+            .maps/osm
+            .maps/archives
+          key: extracts-${{ needs.plan.outputs.extract_key }}
       - env:
           EXTRACTS: ${{ needs.plan.outputs.extracts }}
         run: |
-          mkdir -p .maps/osm && cd .maps/osm
+          mkdir -p .maps/{osm,archives} && cd .maps
           tr ';' '\n' <<< "$EXTRACTS" | while read -r md5 url; do
-            file="${url##*/}"
+            folder=osm
+            if [[ $url == *.zip ]]; then folder=archives; fi
+            file="$folder/${url##*/}"
             echo "$md5  $file" | md5sum --check --status 2>/dev/null && continue
             curl -fsSL --retry 10 --retry-all-errors --retry-max-time 1800 -o "$file" "$url"
             echo "$md5  $file" | md5sum --check
@@ -146,6 +151,7 @@ jobs:
           path: |
             .maps
             !.maps/osm
+            !.maps/archives
             !.maps/photo
             !.maps/registers
           key: maps-${{ matrix.region }}-${{ github.run_id }}
@@ -154,7 +160,7 @@ jobs:
           chmod +x map-builder
           # What it got so far stays, so another try only does the rest.
           for pause in 60 300 0; do
-            # A source that doesn't answer is left out. The run says so.
+            # Road surveys and aerial photos are required. Other layers can warn.
             ./map-builder fetch "$REGION" 2>&1 | sed -u "s|^Without |::warning title=$REGION::&|" && break
             [ "$pause" -gt 0 ] && sleep "$pause" || exit 1
           done

@@ -11,5 +11,6 @@ map-core.workspace = true
 rayon = "1"
 
 [dev-dependencies]
+glam.workspace = true
 map-format.workspace = true
 map-ingest.workspace = true

@@ -179,6 +179,21 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
     }).collect()
 }
 
+/// A straight continuation one lane wider, with its lane split seen
+/// in the direction of this way (OSM may reverse the next way).
+fn wider(net: &Network, i: usize, width: f64) -> Option<(&Road, u32)> {
+    let road = &net.roads[i];
+    [road.from, road.to].into_iter().find_map(|node| {
+        let arms = &net.arms[&node];
+        if arms.len() != 2 || arms[0].away.dot(arms[1].away) > -0.94 { return None; }
+        let next = arms.iter().find(|a| a.road != i)?;
+        let r = &net.roads[next.road];
+        (r.structure == Structure::Ground && r.class == road.class && r.oneway == road.oneway
+            && r.lanes == road.lanes + 1 && (width - r.width).abs() < 3. * net.frame.metre(road.line[0]))
+            .then_some((r, if next.start == (node == road.to) { r.forward } else { r.lanes - r.forward }))
+    })
+}
+
 /// On a short bridge the turn lane can start before the lane count changes.
 /// A mapped kerb-to-kerb crossing gives the width independently of the tags.
 /// Require a wider continuation as well, so a long path across a median or
@@ -203,16 +218,7 @@ fn bridge_crossings(inputs: &Inputs, net: &mut Network) {
             (a * b < 0. && (a + b).abs() < 1.5 * m && width > road.width + 1.8 * m
                 && (ends[1] - ends[0]).length() < width * 1.1).then_some(width)
         }) else { continue };
-        let other = [road.from, road.to].into_iter().find_map(|node| {
-            let arms = &net.arms[&node];
-            if arms.len() != 2 || arms[0].away.dot(arms[1].away) > -0.94 { return None; }
-            let next = arms.iter().find(|a| a.road != i)?;
-            let r = &net.roads[next.road];
-            (r.structure == Structure::Ground && r.class == road.class && r.oneway == road.oneway
-                && r.lanes == road.lanes + 1 && (width - r.width).abs() < 3. * m)
-                .then_some(if next.start == (node == road.to) { r.forward } else { r.lanes - r.forward })
-        });
-        if let Some(forward) = other {
+        if let Some((_, forward)) = wider(net, i, width) {
             let road = &mut net.roads[i];
             road.width = width;
             road.lanes += 1;
@@ -335,6 +341,35 @@ fn smooth(raw: &[P], ends: [Option<P>; 2], round: bool) -> (Vec<P>, Vec<f64>) {
     (line, stations)
 }
 
+/// A Swiss bus lane can move into the middle of the road while a
+/// general traffic lane continues beside it. Look for the paired white
+/// and yellow paint and a separate white stripe on the expected side.
+/// They need not be visible in the same places (trees, tents, traffic).
+fn extra_lane(inputs: &Inputs, road: &Road, forward: u32, width: f64) -> bool {
+    let Some(photo) = &inputs.photo else { return false };
+    if inputs.country_at(road.line[0]) != Country::CH || photo.resolution > 0.15 { return false; }
+    let m = inputs.frame.metre(road.line[0]);
+    let side = if forward == 2 { -m } else { m };
+    let mut paired = 0;
+    let mut outer = 0;
+    for k in 5..(geom::length(&road.line) / m) as usize - 5 {
+        let Some((p, along)) = geom::at(&road.line, k as f64 * m) else { continue };
+        let rgb = |d: f64| photo.at(p + along.perp() * d * side).unwrap_or_default();
+        let white = |d| { let [r, g, b] = rgb(d); r.min(g).min(b) };
+        if (-10..=10).any(|i| {
+            let d = f64::from(i) / 10.;
+            let [r, g, b] = rgb(d);
+            r.min(g) > 140. && r.min(g) - b > 20. && white(d - 0.25) > 160. && white(d + 0.4) < 150.
+        }) { paired += 1; }
+        if (25..=38).any(|i| {
+            let d = f64::from(i) / 10.;
+            let v = white(d);
+            width / 2. - d >= 2.4 && v > 155. && v > white(d - 0.4).max(white(d + 0.4)) + 20.
+        }) { outer += 1; }
+    }
+    paired >= 10 && outer >= 6
+}
+
 /// Untagged widths from surveyed kerbs. Only for roads that
 /// are known [`WHOLE`] in every unit.
 fn survey(inputs: &Inputs, net: &mut Network) {
@@ -343,7 +378,8 @@ fn survey(inputs: &Inputs, net: &mut Network) {
         _ => None,
     }).collect();
     if kerbs.is_empty() { return; }
-    for road in &mut net.roads {
+    let mut wide = vec![];
+    for (i, road) in net.roads.iter_mut().enumerate() {
         let m = inputs.frame.metre(road.line[0]);
         let n = geom::length(&road.line) / m;
         if road.width_evidence == Evidence::Mapped || road.structure != Structure::Ground || !(20. ..=WHOLE).contains(&n) { continue; }
@@ -368,10 +404,35 @@ fn survey(inputs: &Inputs, net: &mut Network) {
         if widths.len() * 2 <= count { continue; }
         let width = widths[widths.len() / 2];
         let strips = (road.left.parking + road.left.cycle + road.right.parking + road.right.cycle) / m;
+        // Width alone could be parking or a junction flare. Check for an
+        // omitted lane only on consistently wide, unsplit carriageways.
+        if road.lanes == 2 && !road.oneway && !road.name.is_empty() && strips == 0. && !road.left.bus && !road.right.bus
+            && road.turns.is_empty() && road.turns_back.is_empty() && (9. ..=13.5).contains(&width)
+            && widths.len() >= 7 && widths[widths.len() * 3 / 4] - widths[widths.len() / 4] < 1. {
+            wide.push((i, width, m));
+        }
         if width - strips >= 2.3 && width / f64::from(road.lanes) >= 2.1 && (width * m / road.width).ln().abs() < 0.7 {
             road.width = width * m;
             road.width_evidence = Evidence::Surveyed;
         }
+    }
+    // Compare only to pre-existing three-lane roads, never propagate a guess.
+    let corrections: Vec<_> = wide.into_iter().filter_map(|(i, width, m)| {
+        let r = &net.roads[i];
+        let (next, forward) = wider(net, i, width * m)?;
+        let side = if next.forward == 2 { &next.right } else { &next.left };
+        (next.name == r.name && (side.bus || side.inner_bus) && (1..=2).contains(&forward)
+            && next.width_evidence != Evidence::Inferred && (next.width / m - width).abs() < 1.
+            && extra_lane(inputs, r, forward, width)).then_some((i, width * m, forward))
+    }).collect();
+    for (i, width, forward) in corrections {
+        let road = &mut net.roads[i];
+        road.width = width;
+        road.width_evidence = Evidence::Surveyed;
+        road.lanes = 3;
+        road.forward = forward;
+        let side = if forward == 2 { &mut road.right } else { &mut road.left };
+        side.inner_bus = true;
     }
 }
 

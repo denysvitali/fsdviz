@@ -1,11 +1,12 @@
 //! Road paint. What a photo shows, or else what tags and local rules ask for.
 //!
 //! Paint is laid in order of importance and never overlaps: a zebra's bars,
-//! their background, stop lines, arrows, then the lines along the road, which
-//! keep out of crossings and junctions.
+//! their background, measured islands and give-way teeth, stop lines, arrows,
+//! then the lines along the road, which keep out of crossings and junctions.
 mod canvas;
 mod crossings;
 mod hatching;
+mod islands;
 mod junctions;
 mod lines;
 mod photo;
@@ -148,6 +149,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
 
 fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &mut Vec<Note>) -> Vec<Crossing> {
     let mut done: Vec<(Spot, P)> = vec![];
+    let mut approaches = vec![];
     let mut out = vec![];
     for site in &scene.roads.sites {
         let Some(track) = &scene.tracks[site.road] else {
@@ -174,10 +176,20 @@ fn sites(scene: &Scene, canvas: &mut Canvas, stops: &mut stops::Stops, notes: &m
             }
             done.push((spot, layout.crossing.at));
             crossings::table(scene, canvas, site, spot);
-            if site.signals || layout.crossing.evidence == Evidence::Detected { signals(scene, canvas, stops, site, track.locate(layout.crossing.at).0, &layout); }
-            if site.island { wedges(scene, canvas, site.road, site.station); }
+            out.push(layout.crossing.clone());
+            approaches.push((site, spot, track.locate(layout.crossing.at).0, layout));
+        } else {
+            out.push(layout.crossing);
         }
-        out.push(layout.crossing);
+    }
+    // Neighbouring crossings can see the same paint from different angles.
+    // Lay down all the measured islands before looking for stop bars.
+    for (site, spot, _, layout) in &approaches {
+        if layout.crossing.evidence == Evidence::Detected { islands::paint(scene, canvas, site.road, *spot); }
+    }
+    for (site, _, station, layout) in approaches {
+        if site.signals || layout.crossing.evidence == Evidence::Detected { signals(scene, canvas, stops, site, station, &layout); }
+        if site.island { wedges(scene, canvas, site.road, site.station); }
     }
     out
 }

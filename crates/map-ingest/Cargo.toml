@@ -20,6 +20,7 @@ rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+shapefile = "0.9.0"
 tiff = "0.11"
 toml = "1"
 ureq = "3"

@@ -12,10 +12,7 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 use std::path::Path;
 
-/// The land cover classes used, and their `survey:surface`.
-const LAND_COVER: [(&str, &str); 4] = [("strada_sentiero", "road"), ("marciapiede", "walk"), ("spartitraffico", "island"), ("specchio_acqua", "lake")];
-/// A request that returns this many is cut off.
-const LIMIT: usize = 5000;
+mod land;
 
 const CANTONS: [(&str, &str); 3] = [
     ("BE", "Amtliche Vermessung vereinfacht © Amt für Geoinformation des Kantons Bern"),
@@ -91,29 +88,11 @@ impl SurveySource {
         };
         if let Some(canton) = register(id) { return fetch_register(store, id, &canton, region, units); }
         let (_, credit) = Self::canton(id, "av-").ok_or_else(|| Error(format!("Unknown survey provider {id}")))?;
-        let mut hash = Sha256::new();
-        for &unit in units {
-            for (class, surface) in LAND_COVER {
-                let path = land_cover(id, unit, surface);
-                if !store.get(&path, &land_cover_url(unit, class), Check::Starts(b"{"))? { return Err(Error("geodienste.ch: not found".into())); }
-                let full = store.root.join(&path);
-                let count = features(&full).map(|f| f.len());
-                if !count.as_ref().is_ok_and(|n| *n < LIMIT) {
-                    // Don't let the next attempt find it.
-                    let _ = std::fs::remove_file(&full);
-                    return Err(count.err().unwrap_or_else(|| Error(format!("{path}: too many features in one unit"))));
-                }
-                hash.update(crate::cache::hash::<Sha256>(&full).map_err(Error::at(&full))?.0);
-            }
-        }
-        Ok(SourceInfo {
-            id: id.clone(), version: crate::cache::hex(&hash.finalize()[..6]), credit: format!("{credit}, via geodienste.ch"),
-            license: "https://geodienste.ch/services/av/info".into(), url: "https://geodienste.ch/services/av".into(),
-        })
+        land::fetch(store, id, credit, region, units)
     }
 
     /// What of it concerns these units, once each.
-    pub fn items(&self, cache: &Path, region: &str, units: &[TileId]) -> Result<Vec<Item>, Error> {
+    pub fn items(&self, cache: &Path, region: &str) -> Result<Vec<Item>, Error> {
         let mut items = vec![];
         match self {
             Self::File(file) => {
@@ -124,29 +103,12 @@ impl SurveySource {
                 }
             }
             Self::Named(id) if register(id).is_some() => items = read_register(&cache.join(register_path(region, id)))?,
-            Self::Named(id) => {
-                let canton = &id[3..];
-                for &unit in units {
-                    let near = Frame::new(unit).unproject(P::ZERO);
-                    for (_, surface) in LAND_COVER {
-                        for f in features(&cache.join(land_cover(id, unit, surface)))? {
-                            // A neighbour has a survey of its own.
-                            if !f["properties"]["Cantone"].as_str().is_some_and(|c| c.eq_ignore_ascii_case(canton)) { continue; }
-                            let place = |en| { let (lat, lon) = Crs::Lv95.unproject(en, near); [lat, lon] };
-                            items.extend(polygons(&f["geometry"], place).into_iter().filter_map(|p| area(surface, p)));
-                        }
-                    }
-                }
-            }
+            Self::Named(id) => items = land::read(cache, region, id)?,
         }
         items.sort_by_key(|i| i.id);
         items.dedup_by_key(|i| i.id);
         Ok(items)
     }
-}
-
-fn land_cover(id: &str, unit: TileId, surface: &str) -> String {
-    format!("survey/{id}/{}-{}-{surface}.json", unit.x, unit.y)
 }
 
 /// Whole metres around a unit and its margin: west, south, east, north.
@@ -159,26 +121,6 @@ pub fn window(unit: TileId) -> [i64; 4] {
     });
     let [lo, hi] = map_core::geom::bounds(&corners);
     [lo.x.floor() as i64, lo.y.floor() as i64, hi.x.ceil() as i64, hi.y.ceil() as i64]
-}
-
-fn land_cover_url(unit: TileId, class: &str) -> String {
-    let [w, s, e, n] = window(unit);
-    let filter = format!(
-        "<Filter xmlns=\"http://www.opengis.net/fes/2.0\" xmlns:gml=\"http://www.opengis.net/gml/3.2\"><And><BBOX>\
-        <ValueReference>msGeometry</ValueReference><gml:Envelope srsName=\"urn:ogc:def:crs:EPSG::2056\"><gml:lowerCorner>{w} {s}</gml:lowerCorner>\
-        <gml:upperCorner>{e} {n}</gml:upperCorner></gml:Envelope></BBOX><PropertyIsEqualTo><ValueReference>Genere</ValueReference>\
-        <Literal>{class}</Literal></PropertyIsEqualTo></And></Filter>"
-    );
-    // Italian is the language in which the classes have these names.
-    format!(
-        "https://geodienste.ch/db/av_0/ita?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=ms:LCSF\
-        &OUTPUTFORMAT={}&SRSNAME=EPSG:2056&COUNT={LIMIT}&FILTER={}",
-        encode("application/json; subtype=geojson"), encode(&filter)
-    )
-}
-
-fn encode(text: &str) -> String {
-    text.bytes().map(|b| if b.is_ascii_alphanumeric() { char::from(b).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// "gwr-ti" is the federal register of buildings, for Ticino.
@@ -304,27 +246,6 @@ impl LocalFile {
 mod tests {
     use super::*;
 
-    const UNIT: TileId = TileId { z: 14, x: 8580, y: 5737 };
-
-    #[test]
-    fn land_cover_becomes_tagged_areas() {
-        let temp = crate::cache::tests::Temp::new("survey");
-        let square = |x: f64, d: f64| serde_json::json!([[2683000. + x, 1248000.], [2683000. + x + d, 1248000.], [2683000. + x + d, 1248000. + d], [2683000. + x, 1248000.]]);
-        let feature = |canton: &str, x| serde_json::json!({ "properties": { "Cantone": canton }, "geometry": { "type": "Polygon", "coordinates": [square(x, 10.)] } });
-        for (_, surface) in LAND_COVER {
-            let list = if surface == "road" { vec![feature("ZH", 0.), feature("ZH", 0.), feature("AG", 90.)] } else { vec![] };
-            let page = serde_json::json!({ "features": list });
-            crate::cache::write(&temp.0.join(land_cover("av-zh", UNIT, surface)), page.to_string().as_bytes()).unwrap();
-        }
-        let items = SurveySource::Named("av-zh".into()).items(&temp.0, "x", &[UNIT]).unwrap();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].tags["survey:surface"], "road");
-        assert_eq!(items[0].tags["area:highway"], "road");
-        let feature = items[0].feature(&Frame::new(UNIT), 1, map_core::Evidence::Surveyed).unwrap();
-        let map_core::Geometry::Area(polygon) = feature.geometry else { panic!() };
-        assert!((polygon.area() - 50.).abs() < 0.5, "{}", polygon.area());
-    }
-
     #[test]
     fn local_surveys() {
         let temp = crate::cache::tests::Temp::new("geojson");
@@ -336,7 +257,7 @@ mod tests {
         let file = LocalFile { path: temp.0.join("town.geojson"), credit: String::new(), license: String::new() };
         std::fs::write(&file.path, page.to_string()).unwrap();
         crate::photo::adopt(&Store::new(&temp.0), &file, "survey").unwrap();
-        let items = SurveySource::File(file).items(&temp.0, "x", &[UNIT]).unwrap();
+        let items = SurveySource::File(file).items(&temp.0, "x").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].tags["area:highway"], "traffic_island");
     }

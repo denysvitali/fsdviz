@@ -37,7 +37,18 @@ impl Survey {
         let walk = walk.minus(&island);
         // Surveys count footpaths and yards as roads too.
         let driven = net.roads.iter().filter(|r| r.structure == Structure::Ground).flat_map(|r| stroke(&r.line, r.width + 6., Cap::Round).0);
-        let road = if road.is_empty() { road } else { road.and(&Shape::union(driven)) };
+        // A kerb can flare well outside both approach widths. In the turn
+        // keep the survey's curve all the way to the adjoining sidewalks.
+        let returns = net.arms.values().filter_map(|arms| {
+            let mut ground = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground);
+            if ground.clone().count() < 3 { return None; }
+            let arm = ground.find(|a| net.roads[a.road].class != "service")?;
+            let line = &net.roads[arm.road].line;
+            let node = if arm.start { *line.first()? } else { *line.last()? };
+            let radius = RETURN * net.frame.metre(node);
+            Some(Polygon::new(vec![(0..24).map(|i| node + P::from_angle(TAU * f64::from(i) / 24.) * radius).collect()]))
+        });
+        let road = if road.is_empty() { road } else { road.and(&Shape::union(driven.chain(returns))) };
         Self { road: road.minus(&walk).minus(&island), walk, island }
     }
 }

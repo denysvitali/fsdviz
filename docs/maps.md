@@ -37,6 +37,10 @@ map inspect 16/34397/23314
 
 Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP_CACHE`. Never keep them in the checkout. `map fixture` builds a made-up town without any download. A build redoes a unit when its sources or the compiler changed.
 
+Configured road surveys and aerial photos are required. A failed fetch stops publication and leaves the last snapshot online. The Swiss survey comes from the [cantonal MOpublic downloads](https://geodienste.ch/services/av/info). The workflow checks the archive against the catalogue once per canton. Each region keeps only the nearby land cover polygons in its offline cache.
+
+OpenStreetMap supplies the road graph and lane tags. Surveyed polygons locate the kerbs, including the full curve at a junction. A wide street alone cannot add a lane. For a Swiss bus lane continuing into the middle of a street, the compiler checks the adjoining way, consistent kerb widths and both dividers in the aerial photo. At crossings it traces painted islands and rows of give-way triangles before looking for arrows and stop lines.
+
 Trees come from laser scans where `scan` in the region file names one: [scan.rs](../crates/map-ingest/src/scan.rs) keeps a half-metre raster of each square kilometre and finds the crowns in it. Along the Lugano waterfront four in five of the hand-checked pilot's trees have one within 2.5 m, with a median height error of 0.4 m. What a scan covers gets no guessed trees. A tree that is green in winter with a wide, shallow crown on a bare trunk becomes an umbrella pine (`umbrella` in [plants.rs](../crates/map-environment/src/plants.rs)), some 250 of 42,000 around Lugano. That goes by shape alone: no mapped species confirms it there. Such a copy is a conifer with `Instances.crown`, so older viewers still show a tree.
 
 [map-environment](../crates/map-environment/src/lib.rs) furnishes streets by rule, the same in every town:

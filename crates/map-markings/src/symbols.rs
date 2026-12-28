@@ -60,6 +60,10 @@ pub fn swiss_arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
     Shape::union(parts).0
 }
 
+pub fn tooth(spot: Spot, left: f64) -> Polygon {
+    spot.polygon(&[[0., left - 0.3], [0., left + 0.3], [-0.7, left]])
+}
+
 /// Across the lanes from `left[0]` to `left[1]`, for whoever gives way. The
 /// spot looks along the traffic and the paint ends there.
 pub fn give_way(country: Country, spot: Spot, left: [f64; 2]) -> Vec<Polygon> {
@@ -69,7 +73,7 @@ pub fn give_way(country: Country, spot: Spot, left: [f64; 2]) -> Vec<Polygon> {
     (0..count as usize).map(|i| {
         let x = (lo + hi) / 2. + (i as f64 - (count - 1.) / 2.) * pitch;
         if rules::teeth(country) {
-            spot.polygon(&[[0., x - 0.3], [0., x + 0.3], [-0.7, x]])
+            tooth(spot, x)
         } else {
             spot.rectangle([-0.5, 0.], [x - pitch / 3., x + pitch / 3.])
         }

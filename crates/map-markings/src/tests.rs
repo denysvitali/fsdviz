@@ -136,6 +136,35 @@ fn a_signal_before_a_crossing_does_not_cancel_the_give_way_after_it() {
 }
 
 #[test]
+fn a_splitter_and_teeth_after_a_zebra_leave_the_approach_intact() {
+    let street = Road { width: 11., lanes: 3, forward: 2, ..road(&[[-30., 0.], [15., 0.]]) };
+    let roads = town(vec![street], vec![site(0, 30.)]);
+    let pixels: Vec<_> = (0..400 * 400).map(|i| {
+        let x = (f64::from(i % 400) - 199.5) * 0.1;
+        let y = (199.5 - f64::from(i / 400)) * 0.1;
+        let zebra = x.abs() < 2. && y.abs() < 5.4 && (y - y.round()).abs() < 0.24;
+        let bar = (x + 3.5).abs() < 0.25 && (-5.3..1.5).contains(&y);
+        let s = x - 3.;
+        let d = -y - 1.;
+        let island = (0. ..=10.).contains(&s) && (0. ..=s * 0.32).contains(&d)
+            && (d < 0.22 || s * 0.32 - d < 0.22 || s > 9.7 || (s - 0.6 * d - 5.).abs() < 0.3);
+        let teeth = (3.5..4.2).contains(&x) && [2.5, 3.25, 4., 4.75].iter().any(|at| (y - at).abs() < 0.3 * (4.2 - x) / 0.7);
+        if zebra { [230, 195, 70] } else if bar || island || teeth { [230; 3] } else { [110; 3] }
+    }).collect();
+    let mut input = inputs(Country::CH);
+    input.photo = Some(map_core::Photo::new(400, &pixels, P::splat(200.), glam::DMat2::from_diagonal(P::new(10., -10.)), 0.1, 0));
+    let m = build(&input, &roads);
+    check(&m, &roads);
+    assert_eq!(m.crossings[0].evidence, Evidence::Detected);
+    assert_eq!(of(&m, Marking::Hatch).len(), 1);
+    assert_eq!(of(&m, Marking::GiveWay).len(), 4);
+    assert!(of(&m, Marking::Arrow).is_empty());
+    let bars = of(&m, Marking::Stop);
+    assert_eq!(bars.len(), 1);
+    assert!(bars[0].polygon.centroid().x < 0.);
+}
+
+#[test]
 fn separate_bus_and_turn_lanes_before_a_signal() {
     let street = Road { oneway: true, forward: 2, ..road(&[[-30., 0.], [30., 0.]]) };
     let roads = town(vec![street], vec![Site { signals: true, zebra: false, ..site(0, 30.) }]);

@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Raise it when the same files give different inputs than before.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Raise it when an [`Extract`] holds something else than before.
 const EXTRACT: u32 = 1;
 /// The coarsest tiles that viewers draw.
@@ -96,39 +96,42 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
     ];
     let mut missing = vec![];
     let mut optional = |id: &str, result: Result<SourceInfo, Error>| match result {
-        Ok(info) => sources.push(info),
+        Ok(info) => Some(info),
         Err(e) => {
             eprintln!("Without {id}: {e}");
             missing.push(id.to_owned());
+            None
         }
     };
     let far: BTreeSet<TileId> = distant(region).into_iter().flat_map(dem::relief_tiles).collect();
     let near: BTreeSet<TileId> = region.units.iter().flat_map(|u| dem::terrain_tiles(*u)).collect();
     Layer::Terrain.fetch(&store, &near.union(&far).copied().collect())?;
-    optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution")));
+    sources.extend(optional("imagery", Layer::Imagery.fetch(&store, &far).map(|()| mapterhorn("imagery", "https://mapterhorn.com/attribution"))));
     let units: Vec<_> = region.units.iter().map(|&u| {
         let frame = Frame::new(u);
         let features: Vec<_> = items.iter().filter_map(|i| i.feature(&frame, 0, Evidence::Mapped)).collect();
         (frame, photo::roads(&frame, &features))
     }).collect();
+    // Kerbs and paint must survive a refresh. A failed download leaves the
+    // previous lock in place and lets the caller retry.
     for source in &region.photo {
         match source {
-            crate::PhotoSource::Named(id) => optional(id, Provider::named(id).and_then(|p| p.fetch(&store, &units))),
+            crate::PhotoSource::Named(id) => sources.push(Provider::named(id)?.fetch(&store, &units)?),
             // The user's own file must be there.
             crate::PhotoSource::File(file) => {
                 let info = photo::adopt(&store, file, "photo")?;
                 Provider::local(cache, file)?;
-                optional("", Ok(info));
+                sources.push(info);
             }
         }
     }
     for source in &region.survey {
         match source {
-            crate::SurveySource::Named(id) => optional(id, source.fetch(&store, &region.id, &region.units)),
-            crate::SurveySource::File(_) => optional("", Ok(source.fetch(&store, &region.id, &region.units)?)),
+            crate::SurveySource::Named(id) if id.starts_with("gwr-") => sources.extend(optional(id, source.fetch(&store, &region.id, &region.units))),
+            _ => sources.push(source.fetch(&store, &region.id, &region.units)?),
         }
     }
-    for id in &region.scan { optional(id, scan::fetch(&store, &region.id, &region.units)); }
+    for id in &region.scan { sources.extend(optional(id, scan::fetch(&store, &region.id, &region.units))); }
     let files = store.files();
     // Its tiles have no version: say which these are.
     for source in &mut sources {
@@ -248,8 +251,11 @@ impl Library {
         let mut items: Vec<_> = found.into_iter().map(|i| (0, Evidence::Mapped, i)).collect();
         for survey in &region.survey {
             let id = match survey { crate::SurveySource::Named(id) => id.clone(), crate::SurveySource::File(f) => f.id()? };
-            let Some(source) = source(&id) else { continue };
-            items.extend(survey.items(cache, &region.id, &region.units)?.into_iter().map(|i| (source, Evidence::Surveyed, i)));
+            let Some(source) = source(&id) else {
+                if id.starts_with("gwr-") { continue; }
+                return Err(Error(format!("{}: missing survey {id}", region.id)));
+            };
+            items.extend(survey.items(cache, &region.id)?.into_iter().map(|i| (source, Evidence::Surveyed, i)));
         }
         for id in &region.scan {
             let Some(source) = source(id) else { continue };
@@ -260,7 +266,8 @@ impl Library {
         let mut photos = vec![];
         for photo in &region.photo {
             let id = match photo { crate::PhotoSource::Named(id) => id.clone(), crate::PhotoSource::File(f) => f.id()? };
-            if let Some(source) = source(&id) { photos.push((source, Provider::read(cache, photo)?)); }
+            let source = source(&id).ok_or_else(|| Error(format!("{}: missing aerial photos {id}", region.id)))?;
+            photos.push((source, Provider::read(cache, photo)?));
         }
         Ok(Self { region: region.clone(), cache: cache.into(), lock, items, photos, backdrop: backdrop(region), distant: distant(region) })
     }
@@ -402,6 +409,28 @@ mod tests {
         let mut other = region.clone();
         other.backdrop = 1.;
         assert!(Library::open(&other, &temp.0).is_err());
+    }
+
+    #[test]
+    fn a_partial_lock_cannot_replace_roads_or_paint_with_guesses() {
+        let temp = Temp::new("incomplete");
+        let mut region = stage(&temp);
+        let path = Lock::path(&temp.0, "town");
+        let mut lock = Lock::read(&path).unwrap();
+        let mut check = |region: &Region, id: &str| {
+            lock.config = config(region);
+            lock.missing = vec![id.into()];
+            lock.write(&path).unwrap();
+            Library::open(region, &temp.0)
+        };
+        region.survey.push(crate::SurveySource::Named("av-zh".into()));
+        assert!(check(&region, "av-zh").err().unwrap().0.contains("av-zh"));
+        region.survey.clear();
+        region.photo.push(crate::PhotoSource::Named("swissimage".into()));
+        assert!(check(&region, "swissimage").err().unwrap().0.contains("swissimage"));
+        region.photo.clear();
+        region.survey.push(crate::SurveySource::Named("gwr-zh".into()));
+        assert!(check(&region, "gwr-zh").is_ok());
     }
 
     #[test]

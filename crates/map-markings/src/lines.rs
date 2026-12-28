@@ -258,7 +258,8 @@ pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Trac
         lefts.sort_by(f64::total_cmp);
         let left = lefts[lefts.len() / 2];
         let kind = if line.yellow {
-            if road.left.bus || road.right.bus { Marking::Bus } else { Marking::Cycle }
+            let inner = (road.left.inner_bus || road.right.inner_bus) && left.abs() < road.width / 2. - 2.;
+            if inner || road.left.bus || road.right.bus { Marking::Bus } else { Marking::Cycle }
         } else if left.abs() > road.width / 2. - 1.2 { Marking::Edge } else { Marking::Lane };
         let ink = |seen: bool| Ink {
             material: if line.yellow { Material::PaintYellow } else { Material::PaintWhite }, kind, deck: scene.decks[index],
