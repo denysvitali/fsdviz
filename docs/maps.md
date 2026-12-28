@@ -168,7 +168,7 @@ Measured in December 2026 with full detail (photo, laser scan, survey), 4 cores:
 | Village | 32 | 3.8 | 240 | 49 |
 | Lugano | 42 | 6.6 | 410 | 60 |
 
-Of central Zurich all render tiles take 3.5 MB per km², z14 alone 0.35, and of Lugano 3.0 and 0.26. A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. GitHub Pages holds 1 GB for the whole site, so more than a few cities need an object store: [hosting.md](hosting.md).
+Of central Zurich all render tiles take 3.5 MB per km², z14 alone 0.35, and of Lugano 3.0 and 0.26. A unit takes about 0.9 MB + 0.125 MB per km of road, all levels. Applied to every unit with a public road in OpenStreetMap: Switzerland 9,800 units and 22 GB, north-west Italy 15,300 and 35 GB, Slovenia 6,700 and 13 GB, the Stuttgart district 4,300 and 9 GB. By the size of its extract Europe comes to 1.5 to 2 TB. These are estimates, good to about a third. A [seekable release](hosting.md#seekable-releases) can serve a country to the car. GitHub Pages holds 1 GB for the whole site, so broader browser coverage needs a separate host.
 
 A drive needs only a strip. With one z16 tile on either side of the road that is 1 to 2 MB per km, 3.5 in a dense city: under 0.5 Mbit/s at any legal speed, and nothing the second time. [Measured drives](hosting.md#measured) add the coarse tiles around it.
 
@@ -180,14 +180,16 @@ A drive needs only a strip. With one z16 tile on either side of the road that is
 Maps: publish ch-ticino-south ch-zurich
 Maps: drop ch-lugano
 Maps: rollback 2a80fc209963c844e354
+Maps: pack
 ```
 
 It builds the regions, joins them with the published ones, checks the result, moves the rolling channel and redeploys the site. A mistake in the line fails the run, and nothing changes. So does a broken tile. Local flaws (△ in the run's summary), such as a small step between two tiles, are only listed, up to one in a hundred tiles. So are roads with something in the way (`headroom`), up to one in four. [maps-plan.mjs](../scripts/maps-plan.mjs) reads it. A run by hand does the same. The weekly run only builds and checks.
 
 - `parts = 12` in a region's file cuts it into as many jobs. `map build ch-ticino-south@3/12` builds one of them.
-- Regions that weren't rebuilt keep their objects. The last two snapshots stay, as a release file may not pass 2 GB.
+- `Maps: pack` publishes the existing store without rebuilding regions. The first run imports the legacy `maps.tar`. Later runs restore the packs for the latest two snapshots.
+- [maps-release.sh](../scripts/maps-release.sh) reuses unchanged shards, checks asset digests and probes a range in the largest pack through the public redirect before moving `rolling.fsdmap`. It retires files from the previous inventory only when neither retained snapshot needs them. Allow disk space on the publishing runner for the store and its packs.
 - In a store of your own `map point ID` rolls back.
-- GitHub serves release files without CORS, so the site carries a copy of the store in `maps/`. Any static host works: [hosting.md](hosting.md).
+- GitHub serves release files without CORS, so Pages still serves individual objects from `site.tar`. If the new snapshot exceeds its 700 MB budget, Pages keeps the last fitting copy. The car can still receive the new map. See [hosting.md](hosting.md).
 
 ## Migration
 

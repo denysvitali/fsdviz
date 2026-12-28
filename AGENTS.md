@@ -29,7 +29,7 @@ Run `mise exec -- pnpm run check:private` on sources. It skips ignored files. Ex
 - `(cd viewer && mise exec -- cargo test --locked --features native)`, plus native and wasm Clippy checks (including `capture`) in [site.yml](.github/workflows/site.yml).
 - For the map platform `mise exec -- cargo test --workspace` and Clippy as in [maps.yml](.github/workflows/maps.yml), then `map-builder fixture` and `validate`. Test the viewer too after a change of `map-format`.
 - `mise exec -- pnpm run wasm && mise exec -- pnpm test && mise exec -- pnpm run build`. Check the built site with `mise exec -- pnpm run check:private dist`.
-- `Maps: publish REGION...` on a line of a commit message builds and publishes maps (docs/maps.md § Releases).
+- `Maps: publish REGION...` on a commit line builds and publishes maps. `Maps: pack` repackages the current snapshots (docs/maps.md § Releases).
 - Main deploys itself, so push only what passes. `pnpm run check:shaders` (all WGSL in Chrome), `check:car` (the bundle under the dashboard's CSP, after `build:car`) and `test:surfaces` (Python) also run in CI.
 
 ## Guardrails

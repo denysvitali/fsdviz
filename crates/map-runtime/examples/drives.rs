@@ -1,7 +1,7 @@
 //! Drives over a made-up map on a server of this machine, in real time, and
 //! tells what the cache and the look-ahead are worth (docs/hosting.md).
 //! Seconds per drive, and a part of the names of those to do:
-//! `--example drives -- 240 motorway`.
+//! `--example drives -- 240 motorway`. Add `--packed` to test release assets.
 use map_format::geo::{axes, ecef, unmercator};
 use map_format::mesh::{Triangles, Vertex};
 use map_format::object::hash;
@@ -165,7 +165,7 @@ fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
         let place = TileId::containing(lat, lon, 16);
         let level = s.draw.iter().filter(|id| place.ancestor(id.z) == **id).map(|id| id.z).max().unwrap_or(0);
         ready.into_iter().for_each(|(id, bytes)| map.uploaded(id, bytes));
-        let busy = map.stats().waiting > 0;
+        let busy = map.stats().busy();
         if let Some(snapshot) = map.snapshot().filter(|_| plan.ahead) {
             ahead.get_or_insert_with(|| Ahead::new(Box::new(depot.source()), Decoder::threads(1), snapshot, Limits::default()))
                 .update(&Trip { place: (lat, lon), heading: std::f64::consts::FRAC_PI_2, speed: plan.speed, route: None }, busy, now);
@@ -198,36 +198,47 @@ fn drive(plan: &Plan, url: String, cache: PathBuf, seconds: f64) {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let packed = args.iter().any(|a| a == "--packed");
+    args.retain(|a| a != "--packed");
     if let [_, plan, url, cache, seconds] = &args[..] {
         return drive(&PLANS[plan.parse::<usize>().unwrap()], url.clone(), cache.into(), seconds.parse().unwrap());
     }
     let seconds: f64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(60.);
     let only = args.get(2);
-    let maps = MAPS.map(|m| Arc::new(world(m)));
+    let include = |i: usize| only.is_none_or(|o| PLANS[i].name.contains(o));
+    let maps: Vec<_> = MAPS.iter().enumerate().map(|(map, &m)| {
+        if !(0..PLANS.len()).any(|i| include(i) && PLANS[i].map == map) { return Arc::default(); }
+        let files = world(m);
+        let files = if packed { map_runtime::fixture::packed(&files, "stable") } else { files };
+        Arc::new(files.files.into_iter().map(|(k, v)| (k, Arc::<[u8]>::from(v))).collect::<BTreeMap<_, _>>())
+    }).collect();
     let dir = Temp::new("drives");
     let run = |i: usize| {
         let (plan, files) = (&PLANS[i], maps[PLANS[i].map].clone());
         let cache = AGAIN.iter().find(|a| a.0 == i).map_or(i, |a| a.1);
-        let server = Server::new(move |path| files.files.get(path).cloned());
+        let server = Server::shared(move |path| files.get(path).cloned());
         {
             let mut s = server.script();
             // One request in 50 is lost.
             (s.latency, s.rate, s.lose) = (Duration::from_millis(80), Some(plan.rate), Some(50));
             s.hung = plan.tunnel[0] < 0.;
         }
-        let args = [i.to_string(), server.url.clone(), dir.0.join(cache.to_string()).display().to_string(), seconds.to_string()];
+        let url = if packed { format!("{}/stable.fsdmap", server.url) } else { server.url.clone() };
+        let args = [i.to_string(), url, dir.0.join(cache.to_string()).display().to_string(), seconds.to_string()];
         let started = Instant::now();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap()).args(args).spawn().unwrap();
         for (at, hung) in plan.tunnel.into_iter().zip([true, false]).filter(|t| (0. ..1.).contains(&t.0)) {
             std::thread::sleep(Duration::from_secs_f64(seconds * at).saturating_sub(started.elapsed()));
             server.script().hung = hung;
         }
-        child.wait().unwrap();
+        assert!(child.wait().unwrap().success());
+        let s = server.script();
+        eprintln!("{}: {} GETs, {} ranges, {} bytes", plan.name, s.asked.values().sum::<u32>(), s.ranges.len(), s.sent);
     };
     println!("| Drive | km | MB | MB/km after a third | Full detail | Hole | Got coarser | Cache hits | First picture | Full detail after | MB by then | Update p50 / p99 / max, ms | Peak memory, MB |");
     println!("|{}", " --- |".repeat(13));
     for round in [0..12, 12..15] {
-        std::thread::scope(|s| round.filter(|i| only.is_none_or(|o| PLANS[*i].name.contains(o))).for_each(|i| drop(s.spawn({ let run = &run; move || run(i) }))));
+        std::thread::scope(|s| round.filter(|i| include(*i)).for_each(|i| drop(s.spawn({ let run = &run; move || run(i) }))));
     }
 }

@@ -2,6 +2,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,11 @@ pub struct Script {
     pub offline: bool,
     pub missing: HashSet<String>,
     pub truncated: HashSet<String>,
+    pub cut_once: HashSet<String>,
+    pub ignore_range: bool,
+    pub shift_range: bool,
+    pub ranges: Vec<(String, Range<usize>)>,
+    pub redirect: HashMap<String, String>,
     pub tampered: HashSet<String>,
     /// Requests by path, answered or not.
     pub asked: HashMap<String, u32>,
@@ -28,7 +34,7 @@ pub struct Script {
     free: Option<Instant>,
 }
 
-type Files = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+type Files = dyn Fn(&str) -> Option<Arc<[u8]>> + Send + Sync;
 
 pub struct Server {
     pub url: String,
@@ -37,6 +43,10 @@ pub struct Server {
 
 impl Server {
     pub fn new(files: impl Fn(&str) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        Self::shared(move |path| files(path).map(Arc::from))
+    }
+
+    pub fn shared(files: impl Fn(&str) -> Option<Arc<[u8]>> + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
         let url = format!("http://{}/maps", listener.local_addr().expect("an address"));
         let script = Arc::<Mutex<Script>>::default();
@@ -73,6 +83,12 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>, files: &Files) -> Option
             }
         }
         let path = request.split(' ').nth(1)?.strip_prefix("/maps/")?.to_owned();
+        let range = request.lines().find_map(|l| {
+            let (name, value) = l.split_once(": ")?;
+            if !name.eq_ignore_ascii_case("Range") { return None; }
+            let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+            Some(a.parse::<usize>().ok()?..b.parse::<usize>().ok()?.checked_add(1)?)
+        });
         let (latency, lost) = {
             let mut s = lock(script);
             s.request = request;
@@ -87,18 +103,28 @@ fn serve(mut stream: TcpStream, script: &Mutex<Script>, files: &Files) -> Option
         if lost {
             return None;
         }
-        let (missing, truncated, tampered) = {
-            let s = lock(script);
-            (s.missing.contains(&path), s.truncated.contains(&path), s.tampered.contains(&path))
+        let (missing, truncated, tampered, range, shift) = {
+            let mut s = lock(script);
+            if let Some(to) = s.redirect.get(&path) {
+                stream.write_all(format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n").as_bytes()).ok()?;
+                continue;
+            }
+            if let Some(r) = &range { s.ranges.push((path.clone(), r.clone())); }
+            (s.missing.contains(&path), s.truncated.contains(&path) || s.cut_once.remove(&path), s.tampered.contains(&path),
+             range.filter(|_| !s.ignore_range), usize::from(s.shift_range))
         };
-        let Some(mut body) = files(&path).filter(|_| !missing) else {
+        let Some(file) = files(&path).filter(|_| !missing) else {
             stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnone").ok()?;
             continue;
+        };
+        let (status, mut body) = match range {
+            Some(r) => (format!("206 Partial Content\r\nContent-Range: bytes {}-{}/{}", r.start + shift, r.end - 1, file.len()), file.get(r)?.to_vec()),
+            None => ("200 OK".into(), file.to_vec()),
         };
         if tampered {
             *body.last_mut()? ^= 1;
         }
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).ok()?;
+        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes()).ok()?;
         for part in body[..if truncated { body.len() / 2 } else { body.len() }].chunks(8 << 10) {
             // All share one line.
             let until = {

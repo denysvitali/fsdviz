@@ -34,6 +34,7 @@ struct Log {
     cancelled: usize,
     /// So many are answered per poll.
     pace: usize,
+    rate: Option<u32>,
 }
 
 struct Fake(Memory, Rc<RefCell<Log>>);
@@ -43,6 +44,10 @@ impl MapSource for Fake {
         let mut log = self.1.borrow_mut();
         log.asked.push(path.into());
         log.running.push((request, path.into()));
+    }
+
+    fn rate(&self) -> Option<u32> {
+        self.1.borrow().rate
     }
 
     fn cancel(&mut self, request: RequestId) {
@@ -201,4 +206,20 @@ fn it_keeps_to_its_budget_and_yields() {
     for bad in [f64::NAN, f64::INFINITY] {
         d.ahead.update(&Trip { place: (bad, 0.), heading: bad, speed: bad, route: Some(&[(bad, bad)]) }, false, d.now);
     }
+}
+
+#[test]
+fn on_a_slow_link_the_map_goes_first_and_ahead_uses_only_spare_time() {
+    let mut d = Drive::new(fast());
+    let trip = Trip { place: at(0.1, 0.5), heading: EAST, speed: 14., route: None };
+    d.log.borrow_mut().rate = Some(125_000);
+    d.ahead.update(&trip, true, 0.);
+    assert!(d.log.borrow().asked.is_empty());
+    d.ahead.update(&trip, false, 100.);
+    assert_eq!(d.log.borrow().asked.len(), 1);
+    d.ahead.update(&trip, true, 200.);
+    assert_eq!(d.log.borrow().asked.len(), 1);
+    d.log.borrow_mut().rate = Some(4_000_000);
+    d.ahead.update(&trip, false, 300.);
+    assert!(d.log.borrow().running.len() > 1);
 }

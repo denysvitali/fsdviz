@@ -20,7 +20,7 @@ on:
   schedule:
     - cron: "17 3 * * 1"
   pull_request:
-    paths: ["crates/**", "proto/**", "regions/**", "Cargo.*", ".github/workflows/maps.yml"]
+    paths: ["scripts/maps-*", "crates/**", "proto/**", "regions/**", "Cargo.*", ".github/workflows/maps.yml"]
   push:
     branches: [main]
 
@@ -62,7 +62,7 @@ jobs:
         run: |
           changed=true
           if [ "$GITHUB_EVENT_NAME" = push ] && files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RANGE" --jq '.files[].filename')"; then
-            grep -qE '^(crates/|proto/|regions/|Cargo\.|\.github/workflows/maps\.yml|scripts/maps-plan)' <<< "$files" || changed=false
+            grep -qE '^(crates/|proto/|regions/|Cargo\.|\.github/workflows/maps\.yml|scripts/maps-)' <<< "$files" || changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
 
@@ -78,10 +78,8 @@ jobs:
       cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
     steps:
       - *checkout
-      - &mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - &rust-cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --locked --workspace
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked -p map-explorer --lib --target wasm32-unknown-unknown --features inspector -- -D warnings
@@ -91,6 +89,9 @@ jobs:
           for run in a b; do target/release/map-builder fixture --cache "$RUNNER_TEMP/$run"; done
           target/release/map-builder validate --cache "$RUNNER_TEMP/a"
           diff -r "$RUNNER_TEMP/a/maps" "$RUNNER_TEMP/b/maps"
+          target/release/map-builder pack --cache "$RUNNER_TEMP/a" --to "$RUNNER_TEMP/packs"
+          target/release/map-builder unpack "$RUNNER_TEMP/packs" --cache "$RUNNER_TEMP/c"
+          diff -r "$RUNNER_TEMP/a/maps" "$RUNNER_TEMP/c/maps"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: map-builder
@@ -178,7 +179,7 @@ jobs:
     needs: [plan, check, region]
     concurrency: maps-publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 90
     permissions:
       contents: write
       actions: write
@@ -188,6 +189,7 @@ jobs:
       ROLLBACK: ${{ needs.plan.outputs.rollback }}
       DROP: ${{ needs.plan.outputs.drop }}
     steps:
+      - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: map-builder
@@ -201,33 +203,21 @@ jobs:
       - name: Move the rolling channel
         run: |
           chmod +x ./map-builder
-          mkdir -p store
-          if gh release view maps >/dev/null 2>&1; then
-            gh release download maps --pattern maps.tar --dir .
-            tar -xf maps.tar && rm -rf store && mv maps store
-          else
-            gh release create maps --prerelease --title "Map snapshots" --notes "Built by maps.yml. See docs/maps.md."
-          fi
+          bash scripts/maps-release.sh restore
           if [ -n "$ROLLBACK" ]; then
-            ./map-builder point "$ROLLBACK" --store store --cache .
-          else
+            ./map-builder point "$ROLLBACK" --store maps
+          elif [ -n "$DROP" ] || [ -d in ]; then
             shopt -s nullglob
             for file in in/region-*.tar; do
               mkdir "${file%.tar}"
               tar -C "${file%.tar}" -xf "$file"
               rm "$file"
             done
-            ./map-builder merge in/region-*/maps ${DROP:+--drop "$DROP"} --store store --cache . | tee -a "$GITHUB_STEP_SUMMARY"
-            # Two always fit: a release file may have 2 GB, a snapshot 700 MB.
-            ./map-builder prune 2 --store store --cache .
+            ./map-builder merge in/region-*/maps ${DROP:+--drop "$DROP"} --store maps | tee -a "$GITHUB_STEP_SUMMARY"
+            ./map-builder prune 2 --store maps
           fi
-          ./map-builder validate --store store --cache .
-          mv store maps
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf maps.tar maps
-          # The site has room for the current snapshot only.
-          ./map-builder prune 1 --store maps --cache .
-          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf site.tar maps
-          du -h maps.tar site.tar | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$(stat -c %s site.tar)" -lt 700000000 || { echo "::error::Too big for GitHub Pages"; exit 1; }
-          gh release upload maps maps.tar site.tar --clobber
-      - run: gh workflow run site.yml --ref main
+          ./map-builder validate --store maps
+          bash scripts/maps-release.sh publish
+      # A pack-only push already builds the site with the same snapshot.
+      - if: needs.plan.outputs.jobs != '[]' || needs.plan.outputs.rollback != '' || needs.plan.outputs.drop != ''
+        run: gh workflow run site.yml --ref main

@@ -3,7 +3,8 @@
 use crate::store::{objects, tile, write, Result, Store};
 use map_format::object::{hash, hex, snapshot_id, MAX_SIZE};
 use map_format::proto::{Channel, Object, Snapshot, TileIndex};
-use map_format::{Message, TileId, FORMAT, SHARD, UNIT};
+use map_format::{Message, TileId, FORMAT, SHARD};
+use map_runtime::{Config, Depot, Fetched};
 use rayon::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,14 +114,33 @@ fn each<'a>(jobs: usize, all: &[&'a Object], work: impl Fn(&'a Object) -> Result
 pub fn pull(url: &str, to: &Store, channel: &str, areas: &[Area], jobs: usize, dry: bool) -> Result<()> {
     if areas.is_empty() { return Err("which part? --area or --around, also several".into()); }
     let (base, agent) = (url.trim_end_matches('/'), agent(jobs));
-    let id = Channel::decode(&get(&agent, base, &format!("channels/{channel}.pb"))?[..])?.snapshot;
-    let bytes = get(&agent, base, &format!("snapshots/{id}.pb"))?;
+    // Always ask the host for today's channel, even when the destination
+    // already contains one. Read cached indices through the depot so their
+    // offsets are known after an interruption.
+    let (depot, head) = if base.ends_with(".fsdmap") {
+        let parent = base.strip_suffix(&format!("/{channel}.fsdmap")).ok_or("URL doesn't match --channel")?;
+        let depot = Depot::open(Config { folder: Some(to.root.clone()), url: Some(base.into()), ..Default::default() })?;
+        (Some(depot), get(&agent, parent, &format!("{channel}.fsdmap"))?)
+    } else {
+        (None, get(&agent, base, &format!("channels/{channel}.pb"))?)
+    };
+    let read = |path: &str, max| match &depot {
+        None => get(&agent, base, path),
+        Some(depot) => retry(path, || match depot.get(path, max) {
+            Fetched::Bytes(bytes) => Ok(bytes),
+            Fetched::Missing => Err((false, "not found".into())),
+            Fetched::Failed => Err((true, "failed to fetch packed object".into())),
+        }),
+    };
+    let id = Channel::decode(&head[..])?.snapshot;
+    let bytes = read(&format!("snapshots/{id}.pb"), MAX_SIZE)?;
     if snapshot_id(&bytes) != id { return Err(format!("snapshot {id} is damaged").into()); }
     let snapshot = Snapshot::decode(&bytes[..])?;
     if snapshot.format != FORMAT { return Err(format!("the store has format {}, not {FORMAT}", snapshot.format).into()); }
     let load = |object: &Object| -> Result<()> {
-        if to.has(object) { return Ok(()); }
-        let bytes = get(&agent, base, &object.path())?;
+        if depot.is_none() && to.has(object) { return Ok(()); }
+        if !object.valid() { return Err("invalid object".into()); }
+        let bytes = read(&object.path(), object.size)?;
         if hash(&bytes)[..] != object.sha256[..] { return Err(format!("{} arrived damaged", object.path()).into()); }
         Ok(write(&to.root.join(object.path()), &bytes)?)
     };
@@ -132,15 +152,26 @@ pub fn pull(url: &str, to: &Store, channel: &str, areas: &[Area], jobs: usize, d
         for mut entry in to.get::<TileIndex>(index)?.tiles {
             // The inspector's part is of no use to a car.
             entry.debug = None;
-            // Fine tiles are only shown with all their siblings.
-            if tile(&entry).is_some_and(|t| touches(t.ancestor(t.z.min(UNIT)))) { wanted.extend(objects(&entry).cloned()); }
+            // Each fine tile replaces its own sixteenth independently.
+            if tile(&entry).is_some_and(touches) { wanted.extend(objects(&entry).cloned()); }
         }
     }
     if wanted.is_empty() { return Err("the store has nothing there".into()); }
     let missing: Vec<&Object> = wanted.iter().filter(|o| !to.has(o)).collect();
     println!("{id}: {} objects there, {} to load, {:.1} MB", wanted.len(), missing.len(), size(&missing));
     if dry { return Ok(()); }
-    each(jobs, &missing, load)?;
+    if let Some(depot) = &depot {
+        for (object, fetched) in depot.get_many(&missing, jobs) {
+            // The depot checked each frame separately. Retry failures on
+            // their own so a damaged neighbour never costs a second copy.
+            match fetched {
+                Fetched::Bytes(bytes) => write(&to.root.join(object.path()), &bytes)?,
+                _ => load(object)?,
+            }
+        }
+    } else {
+        each(jobs, &missing, load)?;
+    }
     write(&to.root.join(format!("snapshots/{id}.pb")), &bytes)?;
     // The one before only helps if this one is damaged.
     let old = to.channel(channel)?.map(|c| c.snapshot).filter(|old| *old != id);

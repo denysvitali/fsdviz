@@ -66,3 +66,23 @@ pub fn publish(store: &mut Memory, snapshot: &Snapshot) -> String {
     }
     id
 }
+
+/// The seekable form of a fixture, without the builder's region data.
+pub fn packed(files: &Memory, channel: &str) -> Memory {
+    let mut out = Memory::default();
+    let bytes = &files.files[&format!("channels/{channel}.pb")];
+    out.files.insert(format!("{channel}.fsdmap"), bytes.clone());
+    let id = Channel::decode(&bytes[..]).unwrap().snapshot;
+    let bytes = &files.files[&format!("snapshots/{id}.pb")];
+    out.files.insert(format!("snapshot-{id}.pb"), bytes.clone());
+    for shard in Snapshot::decode(&bytes[..]).unwrap().shards {
+        let index = shard.index.unwrap();
+        let tiles = index.open(&files.files[&index.path()]).unwrap();
+        for (at, object) in map_format::pack::layout(&index, &tiles).unwrap() {
+            let asset = out.files.entry(at.file(&index)).or_default();
+            assert_eq!(asset.len(), at.offset as usize);
+            asset.extend(&files.files[&object.path()]);
+        }
+    }
+    out
+}

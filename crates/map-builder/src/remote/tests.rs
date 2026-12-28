@@ -39,14 +39,15 @@ fn pulls_a_part_and_goes_on_after_an_interruption() {
     // One tile never arrives: no channel yet.
     let all = Store::new(dir.0.join("all"));
     let tiles = all.tiles(&all.snapshot(&all.channel("rolling").unwrap().unwrap().snapshot).unwrap()).unwrap();
-    let bad = tiles[&LUGANO.descendants(16).next().unwrap()].render.clone().unwrap().path();
+    let bad = tiles[&LUGANO.descendants(16).nth(5).unwrap()].render.clone().unwrap().path();
     server.script().missing.insert(bad.clone());
     assert!(pull(&near, false).unwrap_err().to_string().contains(&bad) && to.channel("rolling").unwrap().is_none());
     server.script().missing.clear();
     pull(&near, false).unwrap();
     to.snapshot(&to.channel("rolling").unwrap().unwrap().snapshot).unwrap();
     let there: Vec<_> = tiles.into_iter().filter(|(_, e)| to.has(e.render.as_ref().unwrap())).map(|t| t.0).collect();
-    assert_eq!(there.len(), 18, "all levels of one place: {there:?}");
+    assert_eq!(there.len(), 14, "the two parents and twelve children: {there:?}");
+    assert!(there.iter().all(|id| near[0].touches(*id)));
     assert!(server.script().asked.iter().filter(|(p, _)| p.starts_with("objects/") && **p != bad).all(|(_, n)| *n == 1), "nothing twice");
     assert!(pull(&[Area::Box([0., 0., 1., 1.])], false).is_err());
     let parse = |kind, value| Area::parse(kind, value).is_ok();
@@ -130,4 +131,48 @@ fn uploads_only_what_is_missing_and_the_channel_last() {
     assert_eq!((channel.snapshot, channel.previous), (store.channel("rolling").unwrap().unwrap().snapshot, vec![first]));
     let other = |endpoint| s3::Bucket::new("b", agent(1), endpoint, "auto".into(), ["k".into(), "s".into()], None).is_err();
     assert!(other("http://example.com") && other("example.com") && other("https://example.com/path"));
+}
+
+#[test]
+fn release_assets_restore_both_snapshots_and_pull_only_the_requested_area() {
+    use crate::archive::{transfer, Direction::*};
+    let dir = Temp::new("packed-pull");
+    let all = build(dir.0.join("all"), 1);
+    let old = all.channel("rolling").unwrap().unwrap().snapshot;
+    let all = build(all.root, 2);
+    let channel = all.channel("rolling").unwrap().unwrap();
+    assert_eq!(channel.previous, std::slice::from_ref(&old));
+    let assets = dir.0.join("assets");
+    transfer(Pack, &all, &assets, "rolling").unwrap();
+    let copy = Store::new(dir.0.join("restored"));
+    transfer(Unpack, &copy, &assets, "rolling").unwrap();
+    assert_eq!(copy.channel("rolling").unwrap().unwrap(), channel);
+    for id in [&old, &channel.snapshot] {
+        for object in copy.reachable(&copy.snapshot(id).unwrap()).unwrap() {
+            assert_eq!(std::fs::read(copy.root.join(object.path())).unwrap(), std::fs::read(all.root.join(object.path())).unwrap());
+        }
+    }
+    copy.point("rolling", &old).unwrap();
+
+    let serve = assets.clone();
+    let server = Server::new(move |path| std::fs::read(serve.join(path)).ok());
+    let url = format!("{}/rolling.fsdmap", server.url);
+    let car = Store::new(dir.0.join("car"));
+    let (lat, lon) = LUGANO.at(0.5, 0.5);
+    let near = [Area::Around([lat.to_degrees(), lon.to_degrees(), 0.5])];
+    pull(&url, &car, "rolling", &near, 4, true).unwrap();
+    assert_eq!(server.script().ranges.len(), 1, "only the nearby index");
+    pull(&url, &car, "rolling", &near, 4, false).unwrap();
+    let snapshot = car.snapshot(&channel.snapshot).unwrap();
+    let tiles = all.tiles(&snapshot).unwrap();
+    assert_eq!(tiles.values().filter(|e| car.has(e.render.as_ref().unwrap())).count(), 14);
+    let ranges = server.script().ranges.clone();
+    assert!(ranges.iter().all(|(asset, _)| asset.starts_with("tiles-v1-")));
+    pull(&url, &car, "rolling", &near, 4, false).unwrap();
+    assert_eq!(server.script().ranges, ranges);
+    let file = assets.join(&ranges[0].0);
+    std::fs::write(file, b"cut").unwrap();
+    let broken = Store::new(dir.0.join("broken"));
+    assert!(transfer(Unpack, &broken, &assets, "rolling").is_err());
+    assert!(broken.channel("rolling").unwrap().is_none());
 }

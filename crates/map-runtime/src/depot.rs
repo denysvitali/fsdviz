@@ -4,10 +4,11 @@
 //! needed now goes before what may be needed later.
 use crate::source::cache::{genuine, Cache};
 use crate::source::net::{Answer, Net};
+use crate::source::packs::Span;
 use crate::source::{is_id, read_folder};
 use crate::{Fetched, MapSource, RequestId};
 use map_format::object::MAX_SIZE;
-use map_format::proto::{Channel, Snapshot};
+use map_format::proto::{Channel, Object, Snapshot};
 use map_format::{Message, TileId, FORMAT, SHARD};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ pub struct Config {
     pub cache: Option<PathBuf>,
     /// The cache's size.
     pub bytes: u64,
-    /// The address of a store: `https://…`.
+    /// An HTTPS store root or the full URL of a `<channel>.fsdmap` asset.
     pub url: Option<String>,
 }
 
@@ -84,7 +85,24 @@ struct Job {
     /// Those that only want it at hand.
     warming: Vec<Waiter>,
     running: bool,
+    stage: Stage,
+    span: Option<Span>,
     stop: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Stage {
+    #[default]
+    Disk,
+    Net,
+}
+
+struct Task {
+    path: String,
+    max: u32,
+    wanted: bool,
+    stop: Arc<AtomicBool>,
+    span: Option<Span>,
 }
 
 impl Job {
@@ -92,12 +110,11 @@ impl Job {
     fn rank(&self) -> usize {
         usize::from(self.waiters.is_empty())
     }
-}
 
-#[derive(Clone, Copy, PartialEq)]
-enum Stage {
-    Disk,
-    Net,
+    fn take(&mut self, path: String) -> Task {
+        self.running = true;
+        Task { path, max: self.max, wanted: self.rank() == 0, stop: self.stop.clone(), span: self.span.clone() }
+    }
 }
 
 #[derive(Default)]
@@ -110,6 +127,35 @@ struct Queue {
     /// When to look for a newer map.
     check: Option<Instant>,
     closed: bool,
+}
+
+impl Queue {
+    fn quarantined(&self, path: &str) -> bool {
+        self.wrong.get(path).is_some_and(|w| w.0 >= WRONG && Instant::now() < w.1)
+    }
+
+    /// Only join neighbours already missing from disk, with the same
+    /// priority. Never wait for a neighbour or buy bytes between two tiles.
+    fn neighbours(&mut self, span: &mut Span, wanted: bool, limit: u32) -> Vec<Task> {
+        let rank = usize::from(!wanted);
+        let mut group = Vec::new();
+        while span.bytes.len() < limit as usize && (wanted || self.ahead < AHEAD) {
+            let lane = &self.lanes[Stage::Net as usize][rank];
+            let Some(i) = lane.iter().position(|path| {
+                let Some(job) = self.jobs.get(path).filter(|j| j.stage == Stage::Net && !j.running && j.rank() == rank) else { return false };
+                let Some(other) = &job.span else { return false };
+                other.bytes.len() <= job.max as usize && span.asset == other.asset && (span.bytes.end == other.bytes.start || span.bytes.start == other.bytes.end)
+                    && span.bytes.len() + other.bytes.len() <= limit as usize && !self.quarantined(path)
+            }) else { break };
+            let path = self.lanes[Stage::Net as usize][rank].remove(i).unwrap();
+            let task = self.jobs.get_mut(&path).unwrap().take(path);
+            let other = &task.span.as_ref().unwrap().bytes;
+            span.bytes = span.bytes.start.min(other.start)..span.bytes.end.max(other.end);
+            self.ahead += rank;
+            group.push(task);
+        }
+        group
+    }
 }
 
 struct Shared {
@@ -173,9 +219,38 @@ impl Depot {
     }
 
     /// Blocks, up to a minute or two on a bad connection. Not for a thread
-    /// that draws.
+    /// that draws. For packs, read the snapshot and local index before
+    /// the objects they reference, even if the index is already on disk.
     pub fn get(&self, path: &str, max: u32) -> Fetched {
         self.0 .0.get(path, max)
+    }
+
+    /// Blocking bulk reads for offline installation. Queue nearby frames
+    /// together so workers can combine them, bounding answers waiting in RAM.
+    /// Dropping the iterator cancels the unfinished requests.
+    pub fn get_many<'a>(&self, objects: &[&'a Object], connections: usize) -> impl Iterator<Item = (&'a Object, Fetched)> {
+        let mut order = objects.to_vec();
+        if let Some(packs) = self.0 .0.net.as_ref().and_then(|net| net.packs.as_ref()) {
+            order.sort_by_cached_key(|o| packs.span(&o.path()).map(|s| (s.asset, s.bytes.start)));
+        }
+        let window = if connections < CONNECTIONS { connections.max(1) } else { 32 };
+        let mut source = self.source();
+        let mut next = 0;
+        let mut pending = 0u64;
+        std::iter::from_fn(move || {
+            while next < order.len() && source.running.len() < window && pending < 16 << 20 {
+                let o = order[next];
+                source.start(next as u64, &o.path(), o.size);
+                pending += u64::from(o.size);
+                next += 1;
+            }
+            if source.running.is_empty() { return None; }
+            let (request, answer) = source.done.recv().ok()?;
+            source.running.remove(&request);
+            let object = order[request as usize];
+            pending -= u64::from(object.size);
+            Some((object, answer))
+        })
     }
 
     /// For roaming: asks the network for nothing, whatever is missing.
@@ -246,10 +321,9 @@ impl Shared {
         let (new, before) = (job.waiters.is_empty() && job.warming.is_empty() && !job.running, job.rank());
         job.max = job.max.max(waiter.max);
         if warm { job.warming.push(waiter) } else { job.waiters.push(waiter) }
-        // One that runs stays with its thread. One that waits for the
-        // network passes the disk again, which costs nothing.
+        // A promotion keeps its place in the pipeline.
         if new || !job.running && job.rank() < before {
-            queue.lanes[Stage::Disk as usize][job.rank()].push_back(path.to_owned());
+            queue.lanes[job.stage as usize][job.rank()].push_back(path.to_owned());
             self.wake.notify_all();
         }
     }
@@ -267,13 +341,13 @@ impl Shared {
                 queue.jobs.remove(path);
             }
         } else if !job.running && job.rank() != before {
-            queue.lanes[Stage::Disk as usize][job.rank()].push_back(path.to_owned());
+            queue.lanes[job.stage as usize][job.rank()].push_back(path.to_owned());
             self.wake.notify_all();
         }
     }
 
     /// The next job of a stage, with whether somebody wants its bytes.
-    fn next(&self, stage: Stage) -> Option<(String, u32, bool, Arc<AtomicBool>)> {
+    fn next(&self, stage: Stage) -> Option<Task> {
         let mut queue = self.lock();
         loop {
             if queue.closed {
@@ -284,9 +358,8 @@ impl Shared {
                     continue;
                 }
                 while let Some(path) = queue.lanes[stage as usize][rank].pop_front() {
-                    let Some(job) = queue.jobs.get_mut(&path).filter(|j| !j.running && j.rank() == rank) else { continue };
-                    job.running = true;
-                    let found = (path, job.max, rank == 0, job.stop.clone());
+                    let Some(job) = queue.jobs.get_mut(&path).filter(|j| j.stage == stage && !j.running && j.rank() == rank) else { continue };
+                    let found = job.take(path);
                     queue.ahead += usize::from(stage == Stage::Net && rank == 1);
                     return Some(found);
                 }
@@ -296,16 +369,24 @@ impl Shared {
     }
 
     fn work(&self, stage: Stage) {
-        while let Some((path, max, wanted, stop)) = self.next(stage) {
-            let fetched = match stage {
-                Stage::Disk => self.on_disk(&path, max, wanted),
-                Stage::Net => self.download(&path, max, &stop),
-            };
-            self.finish(stage, &path, wanted, &stop, fetched);
+        while let Some(task) = self.next(stage) {
+            match stage {
+                Stage::Disk => {
+                    let fetched = self.on_disk(&task.path, task.max, task.wanted);
+                    self.finish(stage, task, fetched);
+                }
+                Stage::Net => self.download(task),
+            }
         }
     }
 
-    fn finish(&self, stage: Stage, path: &str, wanted: bool, stop: &AtomicBool, fetched: Option<Fetched>) {
+    fn finish(&self, stage: Stage, task: Task, fetched: Option<Fetched>) {
+        let Task { ref path, wanted, stop, .. } = task;
+        let packs = self.net.as_ref().and_then(|n| n.packs.as_ref());
+        if let (Some(packs), Some(Fetched::Bytes(bytes))) = (packs, &fetched) {
+            if !bytes.is_empty() { packs.observe(path, bytes); }
+        }
+        let span = if fetched.is_none() { packs.and_then(|p| p.span(path)) } else { task.span };
         let mut queue = self.lock();
         let queue = &mut *queue;
         queue.ahead -= usize::from(stage == Stage::Net && !wanted);
@@ -322,8 +403,9 @@ impl Shared {
         let again = stop.swap(false, Ordering::Relaxed) && stage == Stage::Net && matches!(fetched, Some(Fetched::Failed));
         let empty = !job.waiters.is_empty() && fetched.as_ref().is_some_and(|f| matches!(f, Fetched::Bytes(b) if b.is_empty()));
         let Some(fetched) = fetched.filter(|_| !again && !empty) else {
-            let next = if empty { Stage::Disk } else { Stage::Net };
-            queue.lanes[next as usize][job.rank()].push_back(path.to_owned());
+            job.stage = if empty { Stage::Disk } else { Stage::Net };
+            job.span = span;
+            queue.lanes[job.stage as usize][job.rank()].push_back(path.to_owned());
             return;
         };
         let job = queue.jobs.remove(path).unwrap_or_default();
@@ -361,16 +443,45 @@ impl Shared {
     }
 
     /// From the network into the cache.
-    fn download(&self, path: &str, max: u32, stop: &AtomicBool) -> Option<Fetched> {
-        let now = Instant::now();
-        if self.cached_only.load(Ordering::Relaxed) || self.lock().wrong.get(path).is_some_and(|w| w.0 >= WRONG && now < w.1) {
-            return Some(Fetched::Failed);
+    fn download(&self, task: Task) {
+        let net = self.net.as_ref().expect("network worker");
+        if self.cached_only.load(Ordering::Relaxed) || self.lock().quarantined(&task.path)
+            || task.span.as_ref().is_some_and(|span| span.bytes.len() > task.max as usize) {
+            return self.finish(Stage::Net, task, Some(Fetched::Failed));
         }
-        let answer = self.net.as_ref()?.get(path, max, stop);
+        let Some(mut span) = task.span.clone() else {
+            let answer = net.get(&task.path, task.max, &task.stop);
+            let result = self.accept(&task.path, answer);
+            return self.finish(Stage::Net, task, Some(result));
+        };
+        let mut group = self.lock().neighbours(&mut span, task.wanted, net.batch_limit());
+        group.push(task);
+        let answer = net.range(&span, || self.cached_only.load(Ordering::Relaxed) || group.iter().all(|t| t.stop.load(Ordering::Relaxed)));
+        if group.len() == 1 {
+            let task = group.pop().unwrap();
+            let result = self.accept(&task.path, answer);
+            return self.finish(Stage::Net, task, Some(result));
+        }
+        for task in group {
+            let frame = match &answer {
+                Answer::Bytes(bytes) => {
+                    let bounds = &task.span.as_ref().unwrap().bytes;
+                    let relative = |at: u32| (at - span.bytes.start) as usize;
+                    Answer::Bytes(bytes[relative(bounds.start)..relative(bounds.end)].to_vec())
+                }
+                _ => answer.clone(),
+            };
+            let result = self.accept(&task.path, frame);
+            self.finish(Stage::Net, task, Some(result));
+        }
+    }
+
+    fn accept(&self, path: &str, answer: Answer) -> Fetched {
+        let now = Instant::now();
         if let Answer::Bytes(bytes) = &answer {
             self.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
-        Some(match answer {
+        match answer {
             Answer::Bytes(bytes) if genuine(path, &bytes) => {
                 self.fetched.fetch_add(1, Ordering::Relaxed);
                 if let Some(cache) = &self.cache {
@@ -388,7 +499,7 @@ impl Shared {
                 Fetched::Failed
             }
             Answer::Down | Answer::Stopped => Fetched::Failed,
-        })
+        }
     }
 
     fn get(&self, path: &str, max: u32) -> Fetched {
@@ -459,6 +570,15 @@ impl MapSource for Counter {
             self.running.remove(&result.0);
             done.push(result);
         }
+    }
+
+    fn rate(&self) -> Option<u32> {
+        let shared = &self.depot.0 .0;
+        // Warming a tile without anywhere to keep it would just fetch it twice.
+        if shared.cache.is_none() || shared.cached_only.load(Ordering::Relaxed) {
+            return Some(0);
+        }
+        shared.net.as_ref().and_then(Net::rate)
     }
 
     fn returned(&mut self) -> bool {

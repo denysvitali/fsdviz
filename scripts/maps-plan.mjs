@@ -1,6 +1,7 @@
 // maps-plan: what the Maps workflow does for an event. A line of its own in a
 // commit message starts a publication, so nobody has to click:
 //
+//   Maps: pack
 //   Maps: publish ch-ticino-south ch-zurich
 //   Maps: drop ch-lugano
 //   Maps: rollback 2a80fc209963c844e354
@@ -13,6 +14,10 @@ const REGION = /^[a-z]{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/, SNAPSHOT = /^[0-9a-f]{20}$
 export function plan({ messages = [], regions = [], publish = false, rollback = "" }, partsOf) {
   const out = { regions: [...regions], drop: [], publish, rollback };
   for (const line of messages.join("\n").split(/\r?\n/)) {
+    if (/^Maps: *pack *$/.test(line)) {
+      out.publish = true;
+      continue;
+    }
     const [, verb, rest] = /^Maps: *(\w+) +(\S.*?) *$/.exec(line) ?? [];
     if (!verb) continue;
     const words = rest.split(/ +/);

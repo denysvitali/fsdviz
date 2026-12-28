@@ -245,3 +245,150 @@ fn closing_never_waits() {
     assert!(start.elapsed() < Duration::from_millis(100));
     p.server.script().hung = false;
 }
+
+#[test]
+fn release_ranges_survive_redirects_interruptions_and_a_warm_restart() {
+    use map_format::pack::{layout, Position};
+    let dir = Temp::new("ranges");
+    let files = town(1);
+    let packed = crate::fixture::packed(&files, "stable");
+    let server = Server::new(move |path| packed.files.get(path.strip_prefix("cdn/")?).cloned());
+    let config = Config { cache: Some(dir.0.join("cache")), url: Some(format!("{}/stable.fsdmap", server.url)), ..Default::default() };
+    let id = Channel::decode(&files.files["channels/stable.pb"][..]).unwrap().snapshot;
+    let snapshot = format!("snapshots/{id}.pb");
+    let index = Snapshot::decode(&files.files[&snapshot][..]).unwrap().shards[0].index.clone().unwrap();
+    let tiles = index.open::<TileIndex>(&files.files[&index.path()]).unwrap();
+    let frames = layout(&index, &tiles).unwrap();
+    let asset = Position::default().file(&index);
+    let cdn = format!("cdn/{asset}");
+    for file in ["stable.fsdmap".to_owned(), format!("snapshot-{id}.pb"), asset] {
+        server.script().redirect.insert(file.clone(), format!("{}/cdn/{file}", server.url));
+    }
+    let open = || {
+        let depot = Depot::open(config.clone()).unwrap();
+        for path in ["channels/stable.pb", &snapshot, &index.path()] {
+            assert_eq!(depot.get(path, MAX_SIZE), Fetched::Bytes(files.files[path].clone()));
+        }
+        depot
+    };
+    let get = |depot: &Depot, i: usize| depot.get(&frames[i].1.path(), frames[i].1.size);
+    let bytes = |i: usize| Fetched::Bytes(files.files[&frames[i].1.path()].clone());
+    let expected = |i: usize| {
+        let (at, o) = frames[i];
+        at.offset as usize..(at.offset + o.size) as usize
+    };
+    let depot = open();
+    server.script().cut_once.insert(cdn.clone());
+    let before = server.script().sent;
+    assert_eq!(get(&depot, 7), bytes(7));
+    let mut rest = expected(7);
+    rest.start += rest.len() / 2;
+    assert_eq!(server.script().ranges, [(cdn.clone(), expected(0)), (cdn.clone(), expected(7)), (cdn.clone(), rest)]);
+    assert_eq!(server.script().sent - before, frames[7].1.size as u64);
+    drop(depot);
+    // The snapshot and index are now local. A different tile still needs
+    // exactly one range, even if the caller doesn't know its precise size.
+    let depot = open();
+    assert_eq!(get(&depot, 7), bytes(7));
+    assert_eq!(server.script().sent - before, frames[7].1.size as u64);
+    assert_eq!(depot.get(&frames[3].1.path(), MAX_SIZE), bytes(3));
+    assert_eq!(server.script().ranges.last(), Some(&(cdn, expected(3))));
+    server.script().offline = true;
+    let before = server.script().asked.clone();
+    let depot = open();
+    assert_eq!(get(&depot, 3), bytes(3));
+    assert_eq!(server.script().asked, before);
+}
+
+#[test]
+fn never_keeps_an_ignored_shifted_or_corrupt_range() {
+    let p = Place::new("lying-ranges");
+    let files = p.files.lock().unwrap().clone();
+    *p.files.lock().unwrap() = crate::fixture::packed(&files, "stable");
+    let depot = Depot::open(Config { url: Some(format!("{}/stable.fsdmap", p.server.url)), ..p.config() }).unwrap();
+    let snapshot = files.files.keys().find(|p| p.starts_with("snapshots/")).unwrap();
+    let index = Snapshot::decode(&files.files[snapshot][..]).unwrap().shards[0].index.clone().unwrap();
+    assert!(is(&depot.get(snapshot, MAX_SIZE)));
+    let asset = map_format::pack::Position::default().file(&index);
+    let fetch = || depot.get(&index.path(), index.size);
+    p.server.script().ignore_range = true;
+    assert_eq!(fetch(), Fetched::Failed);
+    p.server.script().ignore_range = false;
+    p.server.script().shift_range = true;
+    assert_eq!(fetch(), Fetched::Failed);
+    p.server.script().shift_range = false;
+    p.server.script().tampered.insert(asset);
+    assert_eq!(fetch(), Fetched::Failed);
+    assert!(!p.dir.0.join("cache").join(index.path()).exists());
+    assert_eq!(p.server.script().ranges.len(), 3);
+}
+
+#[test]
+fn adjacent_misses_share_a_range_without_crossing_gaps_priorities_or_files() {
+    let mut q = Queue::default();
+    for (i, (asset, start, rank)) in [("a", 30, 0), ("a", 0, 0), ("a", 20, 0), ("a", 50, 0), ("b", 40, 0), ("a", 40, 1)].into_iter().enumerate() {
+        let mut job = Job { stage: Stage::Net, max: 10, span: Some(Span { asset: asset.into(), bytes: start..start+10 }), ..Default::default() };
+        let w = Waiter { ticket: 0, request: 0, max: 10, done: mpsc::channel().0 };
+        if rank == 0 { job.waiters.push(w); } else { job.warming.push(w); }
+        q.jobs.insert(i.to_string(), job);
+        q.lanes[Stage::Net as usize][rank].push_back(i.to_string());
+    }
+    let mut range = Span { asset: "a".into(), bytes: 10..20 };
+    assert!(q.neighbours(&mut range, true, 0).is_empty());
+    assert_eq!(q.neighbours(&mut range, true, 30).len(), 2);
+    assert_eq!(range.bytes, 0..30);
+    assert_eq!(q.neighbours(&mut range, true, 100).len(), 1);
+    assert_eq!(range.bytes, 0..40);
+}
+
+#[test]
+fn a_batch_seeks_past_cached_frames_and_splits_the_response_by_hash() {
+    let p = Place::new("batch");
+    let files = p.files.lock().unwrap().clone();
+    *p.files.lock().unwrap() = crate::fixture::packed(&files, "stable");
+    let depot = Depot::open(Config { url: Some(format!("{}/stable.fsdmap", p.server.url)), ..p.config() }).unwrap();
+    let snapshot = files.files.keys().find(|p| p.starts_with("snapshots/")).unwrap();
+    let index = Snapshot::decode(&files.files[snapshot][..]).unwrap().shards[0].index.clone().unwrap();
+    let tiles = index.open(&files.files[&index.path()]).unwrap();
+    let frames = map_format::pack::layout(&index, &tiles).unwrap();
+    assert!(is(&depot.get(snapshot, MAX_SIZE)));
+    for i in [0, 10] {
+        assert!(is(&depot.get(&frames[i].1.path(), MAX_SIZE)));
+    }
+    let mut source = depot.source();
+    // Occupy all connections while two consecutive runs are queued.
+    p.server.script().hung = true;
+    for (i, (_, o)) in frames.iter().enumerate().skip(1).take(CONNECTIONS) {
+        source.start(i as u64, &o.path(), o.size);
+        eventually("occupied", || p.asked() as usize == 3 + i);
+    }
+    for (i, (_, o)) in frames.iter().enumerate().skip(1 + CONNECTIONS) {
+        source.start(i as u64, &o.path(), o.size);
+    }
+    eventually("disk checked", || depot.0 .0.lock().jobs.values().all(|j| j.stage == Stage::Net));
+    p.server.script().hung = false;
+    let mut done = Vec::new();
+    eventually("all frames", || {
+        source.poll(&mut done);
+        done.len() == frames.len() - 1
+    });
+    for (i, fetched) in done {
+        assert_eq!(fetched, Fetched::Bytes(files.files[&frames[i as usize].1.path()].clone()));
+    }
+    let start = |i: usize| frames[i].0.offset as usize;
+    let mut ranges: Vec<_> = p.server.script().ranges.iter().skip(2).map(|r| r.1.clone()).collect();
+    ranges.sort_by_key(|r| r.start);
+    let (last, o) = frames.last().unwrap();
+    assert_eq!(ranges[CONNECTIONS..], [start(1 + CONNECTIONS)..start(10), start(11)..(last.offset + o.size) as usize]);
+}
+
+#[test]
+fn without_storage_or_while_roaming_there_is_no_speculative_traffic() {
+    let p = Place::new("no-prefetch");
+    let depot = Depot::open(Config { cache: None, ..p.config() }).unwrap();
+    assert_eq!(depot.source().rate(), Some(0));
+    let cached = Depot::open(p.config()).unwrap();
+    assert_eq!(cached.source().rate(), None);
+    cached.cached_only(true);
+    assert_eq!(cached.source().rate(), Some(0));
+}

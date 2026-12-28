@@ -1,4 +1,5 @@
 //! `map-builder`: see [`USAGE`] and docs/maps.md.
+mod archive;
 mod compile;
 mod drape;
 mod headroom;
@@ -24,6 +25,8 @@ map-builder inspect [Z/X/Y]              list what a channel holds
 map-builder merge STORE...               take over the regions of other stores
 map-builder point SNAPSHOT               move the channel, also back
 map-builder prune KEEP                   drop all but the latest snapshots
+map-builder pack --to DIR                write seekable assets into an empty folder
+map-builder unpack DIR                   restore a store from release assets
 map-builder pull URL --to DIR            copy the --area or --around parts of a
                                          store on the web, for a car
 map-builder upload BUCKET[/PREFIX]       put a channel on an S3-compatible host:
@@ -149,6 +152,8 @@ fn run() -> Result<()> {
         }
         "point" => o.store.point(&o.channel, rest.first().ok_or("which snapshot?")?)?,
         "prune" => println!("{:.1} MB freed", o.store.prune(rest.first().ok_or("keep how many?")?.parse()?)? as f64 / 1e6),
+        "pack" => archive::transfer(archive::Direction::Pack, &o.store, &o.to.as_ref().ok_or("where --to?")?.root, &o.channel)?,
+        "unpack" => archive::transfer(archive::Direction::Unpack, &o.store, std::path::Path::new(rest.first().ok_or("which folder?")?), &o.channel)?,
         "pull" => remote::pull(rest.first().ok_or("from which address?")?, o.to.as_ref().ok_or("where --to?")?, &o.channel, &o.areas, o.jobs, o.dry)?,
         "upload" => remote::upload(&o.store, &o.channel, rest.first().ok_or("to which bucket?")?, o.jobs, o.dry)?,
         _ => return Err(USAGE.into()),

@@ -9,6 +9,8 @@ mod folder;
 mod http;
 #[cfg(feature = "net")]
 pub(crate) mod net;
+#[cfg(feature = "net")]
+pub(crate) mod packs;
 #[cfg(not(target_arch = "wasm32"))]
 pub use folder::Folder;
 #[cfg(feature = "net")]
@@ -39,6 +41,11 @@ pub trait MapSource {
     /// Its result may still arrive.
     fn cancel(&mut self, request: RequestId);
     fn poll(&mut self, done: &mut Vec<(RequestId, Fetched)>);
+    /// Estimated shared network capacity in bytes per second, when measured.
+    /// Zero disables speculative downloads.
+    fn rate(&self) -> Option<u32> {
+        None
+    }
     /// True once after a lost connection has come back.
     fn returned(&mut self) -> bool {
         false

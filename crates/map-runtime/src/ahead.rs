@@ -125,7 +125,11 @@ impl<T: Build> Ahead<T> {
     pub fn update(&mut self, trip: &Trip, busy: bool, now: f64) -> Progress {
         let passed = (now - self.updated).clamp(0., 1000.);
         self.updated = now;
-        self.credit = (self.credit + self.limits.rate * passed / 1000.).min(self.limits.rate);
+        let capacity = self.source.rate();
+        // Leave the visible map most of the link. Until measured, don't
+        // compete with the very first picture.
+        let rate = capacity.map_or(self.limits.rate, |r| self.limits.rate.min(f64::from(r) / 3.));
+        self.credit = (self.credit + rate * passed / 1000.).min(rate);
         let learnt = self.receive(now);
         let sane = [trip.place.0, trip.place.1, trip.heading, trip.speed].iter().all(|v| v.is_finite());
         if sane {
@@ -139,7 +143,14 @@ impl<T: Build> Ahead<T> {
                 self.plan(trip, at, around);
             }
         }
-        self.start(busy, now);
+        let most = match capacity {
+            Some(0) => 0,
+            None if busy => 0,
+            Some(r) if r < 256 << 10 => usize::from(!busy),
+            _ if busy => 1,
+            _ => self.limits.requests,
+        };
+        self.start(most.min(self.limits.requests), now);
         self.progress
     }
 
@@ -281,8 +292,7 @@ impl<T: Build> Ahead<T> {
         self.wants.extend(order.into_iter().map(|w| w.0));
     }
 
-    fn start(&mut self, busy: bool, now: f64) {
-        let most = if busy { 1 } else { self.limits.requests };
+    fn start(&mut self, most: usize, now: f64) {
         for i in 0..self.wants.len() {
             if self.running.len() >= most || self.credit <= 0. {
                 break;

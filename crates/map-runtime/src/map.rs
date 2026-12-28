@@ -125,6 +125,13 @@ pub struct Stats {
     pub downloaded_bytes: u64,
 }
 
+impl Stats {
+    /// Before the first index arrives the tile queue is still empty.
+    pub fn busy(&self) -> bool {
+        self.waiting > 0 || self.indexing > 0 || self.requests > 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum What {
     Channel,

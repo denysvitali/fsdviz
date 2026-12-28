@@ -2,6 +2,7 @@
 //! WebAssembly and the car: no GIS, no I/O.
 pub mod geo;
 pub mod object;
+pub mod pack;
 pub mod mesh;
 pub mod wire;
 

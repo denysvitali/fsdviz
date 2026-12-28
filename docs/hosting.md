@@ -1,8 +1,33 @@
 # Hosting and fetching maps
 
-A map store ([maps.md](maps.md)) is a folder of files, and any static host can serve it. A viewer loads only the part around its drive. Nothing here depends on a provider: a host is one base address.
+A viewer loads only the part of a [map](maps.md) around its drive. A static host can serve the files individually. The native viewer and `map pull` can also read compressed packs from GitHub Releases or any HTTPS host with byte ranges.
 
-## Host
+## Seekable releases
+
+Point the native renderer at the channel file and give it a persistent cache. Without a URL it stays offline. Without a writable cache configured it skips speculative downloads.
+
+```sh
+export FSDVIZ_MAPS_URL=https://github.com/denysvitali/fsdviz/releases/download/maps/rolling.fsdmap
+export FSDVIZ_MAPS_CACHE=/var/cache/fsdviz/maps
+```
+
+This URL covers all published regions. GitHub [limits each asset to less than 2 GiB and each release to 1,000 assets](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas). A country can span many assets. The car reads only the local indices and the frames it needs.
+
+- `rolling.fsdmap` contains the same channel message as `channels/rolling.pb`. It names `snapshot-<id>.pb`, also unchanged. Only the channel moves.
+- For each z10 shard (about 27 km across in Switzerland), the first frame of `tiles-v1-<index SHA-256>-0.zst` is its compressed index. The snapshot gives the exact size. Adding the sizes in [pack.rs](../crates/map-format/src/pack.rs) gives the other offsets. Render tiles are grouped by level and ordered spatially in Morton order. Semantic and inspector frames follow. A frame that would exceed 512 MiB starts the next numbered part at offset zero.
+- Each object is already a Zstandard frame. Preserve these bytes and serve files without HTTP content encoding. Specify both ends of a range, as in `Range: bytes=100-199`. GitHub's CDN has returned `501` for suffix ranges such as `bytes=-100`. The reader requires `206` with matching `Content-Range`, checks the length and verifies each object's SHA-256 before caching it. It rejects a whole-file `200` immediately. A cut transfer can resume once from the first missing byte. Redirect URLs are reused in memory for up to ten minutes.
+- A worker can join consecutive requested frames of equal priority, up to roughly a second of data or 2 MiB. It never fills gaps or waits for a neighbour. Below 256 KiB/s it requests one object at a time. The disk cache still holds individual objects shared across versions and hosts.
+- `regions-v1-*.zst` preserves the builder's region indices and objects hidden at overlaps. Only a full restore needs these. The release workflow also writes an inventory of checksums named by the channel hash.
+
+To make or restore the assets locally, use the [map-builder commands](maps.md#build-a-region). Pack into an empty directory.
+
+```sh
+map pack --to /tmp/fsdviz-assets
+map unpack /tmp/fsdviz-assets --store /tmp/fsdviz-restored
+map validate --store /tmp/fsdviz-restored
+```
+
+## Host individual files
 
 | Path | Changes | `Cache-Control` |
 | --- | --- | --- |
@@ -29,11 +54,11 @@ It deletes nothing. Before removing old objects from a host remember that a runn
 ## Fill a car at home
 
 ```sh
-map pull https://maps.example/ch --to /media/usb/maps --around 46.0,8.95,30 --around 47.37,8.54,20
+map pull "$FSDVIZ_MAPS_URL" --to /media/usb/maps --around 46.0,8.95,30 --around 47.37,8.54,20
 map pull https://maps.example/ch --to /media/usb/maps --area 8.8,45.8,9.1,46.1 --dry-run
 ```
 
-The result is a folder for `FSDVIZ_MAPS`. It loads only what is missing and can be interrupted. Its snapshot also names tiles that it lacks, so `validate`, `merge` and `prune` don't work on it.
+The result is a folder for `FSDVIZ_MAPS`. It loads missing objects whose tiles intersect the requested area and can be interrupted. Include a margin if you also want detail outside the area. Its snapshot also names tiles that it lacks, so `validate`, `merge` and `prune` don't work on it.
 
 ## In a viewer
 
@@ -48,16 +73,16 @@ The result is a folder for `FSDVIZ_MAPS`. It loads only what is missing and can 
 
 ```rust
 let depot = Depot::open(Config::from_env())?;
-let mut map = Map::new(Box::new(depot.source()), Select::Channel("stable".into()), Budget { requests: 16, ..Default::default() }, Decoder::threads(2));
+let mut map = Map::new(Box::new(depot.source()), Select::Channel("rolling".into()), Budget { requests: 16, ..Default::default() }, Decoder::threads(2));
 let mut ahead = None;
 // Each frame. Angles are radians. A replay passes the rest of its path as `route`.
 map.update(&view, now);
-let busy = map.stats().waiting > 0;
+let busy = map.stats().busy();
 if let Some(snapshot) = map.snapshot() {
     ahead.get_or_insert_with(|| Ahead::<Tile>::new(Box::new(depot.source()), Decoder::threads(1), snapshot, Limits::default()))
         .update(&Trip { place, heading, speed, route: None }, busy, now);
 }
-depot.refresh("stable", place, false); // looks for a new map at most once a day
+depot.refresh("rolling", place, false); // looks for a new map at most once a day
 depot.cached_only(roaming);
 ```
 
@@ -65,7 +90,7 @@ depot.cached_only(roaming);
 
 - **Cache**: a file per object, named by its hash and checked whenever it is read. Files appear by renaming and aren't synced, except for the few a start needs: after a power cut a damaged one is dropped and loaded again. The least recently used go first, to a day. Processes may share it.
 - **Offline**: after two failures nothing is asked for a second, then for longer, up to 16 s. Then a single request tries. What is cached isn't held up by that. `cached_only` asks for nothing at all, for roaming.
-- **Look-ahead**: along the route, or along the roads of the semantic tiles, where each junction shares out the chance by class, name and angle. Coarse tiles 5 minutes ahead, full detail 2.5 minutes and near the road only. It takes 2 of the 4 connections and 400 KB/s at most, one request at a time while the map itself waits, and gives up what is no longer likely.
+- **Look-ahead**: along the route, or along the roads of the semantic tiles, where each junction shares out the chance by class, name and angle. Coarse tiles 5 minutes ahead, full detail 2.5 minutes and near the road only. It gives up unlikely turns. It can use two of four connections and at most 400 KB/s on average. Once measured, a third of the shared download rate is the upper bound. On a slow connection it runs one request at a time and starts none while the visible map or its index is waiting.
 - **Coarser, never empty**: a tile shows until a finer one takes the place of its sixteenth ([Levels](maps.md#levels)). `View::detail` decides how far finer ones reach: at 1 full detail 300 m, and the houses of z14 2.5 km. Half of that is enough on a motorway.
 - **Updates**: a map stays pinned while the viewer runs. The next start gets a newer one once its snapshot and its index nearby are in the cache. Unchanged objects are shared.
 
@@ -81,11 +106,23 @@ All of that is optional and leaves the [contract](car.md#contract) as it is.
 
 ## Privacy
 
-Whoever runs the host sees the address of the car's connection and which tiles it asks for, so roughly where it is and, from the look-ahead, where it may be going. There is no position, trip or device identifier in a request, no cookie and no referrer. What is cached or installed isn't asked for.
+Whoever runs the host sees the address of the car's connection and which objects or ranges it asks for, so roughly where it is and, from the look-ahead, where it may be going. There is no position, trip or device identifier in a request, no cookie and no referrer. What is cached or installed isn't asked for.
 
 The cache tells whoever can read the disk where the car has been, so only its owner may open it. `Depot::clear` or deleting the directory forgets it, also while a viewer runs.
 
 ## Measured
+
+Run `cargo run --release -p map-runtime --features net,fixture --example drives -- 240 motorway --packed` for the range server. Two four-minute runs on the synthetic motorway at 1 Mbit/s, including the adaptive prefetch budget, gave these results.
+
+| With look-ahead | Earlier reader | Packed reader |
+| --- | ---: | ---: |
+| Completed downloads | 25.2 MB | 16.8–17.1 MB |
+| First full detail | 8.4 s | 6.0 s |
+| Frames at full detail after that | 93% | 95–96% |
+
+The server sent 17.4–17.8 MB including interrupted requests. On a 10 Mbit/s link with an 80-second outage, the packed reader kept full detail for 100% of frames after the first detailed view, compared with 64% without look-ahead. Real outages, redirects and map density vary.
+
+The following table is the earlier baseline with individual files.
 
 `cargo run --release -p map-runtime --features net,fixture --example drives -- 240` drives in real time over a made-up map on a straight road, from a server with 80 ms latency and 10 Mbit/s that loses one request in 50. The sizes of the tiles: for a city those of central Zurich as built in December 2026, 1000 KB at z14 and 500 KB at z16. For a town 750 KB as in Lugano, with 290 KB at z16, now 410 there. The motorway's are from before z14 got lighter. Full detail reaches 300 m, on the motorway 150. Four minutes each, 3.4 km in town and 8.6 km on the motorway:
 
@@ -111,6 +148,6 @@ The cache tells whoever can read the disk where the car has been, so only its ow
 - No drive ever had a hole, and none fell back to a coarser tile in one place.
 - MB includes what the look-ahead fetched for the way not driven yet. A tunnel takes 80 s, 2.9 km.
 - The memory is without tiles on the GPU, which this only counts.
-- At 1 Mbit/s a motorway with these tiles takes more than the connection gives. The look-ahead helps, but can't make up for it.
+- At 1 Mbit/s a competing look-ahead can delay the first picture. The current reader yields to the map on slow links.
 - Before each tile came for itself, and with z14 three to four times as large, the city took 44 s and 46 MB until full detail and 26.7 MB/km with the look-ahead.
 - In Chromium at 10 Mbit/s the explorer has central Zurich's first street after 5 s, of which 1.5 s go to the index, and 1.7 MB.

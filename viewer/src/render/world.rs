@@ -554,7 +554,7 @@ impl World {
                 far
             }).map(|f| (f.lat, f.lon)).collect()
         });
-        let busy = self.map.stats().waiting > 0;
+        let busy = self.map.stats().busy();
         ahead.update(&map_runtime::Trip { place: car, heading, speed, route: route.as_deref().filter(|r| r.len() > 1) }, busy, now);
     }
 
@@ -802,7 +802,7 @@ impl World {
     pub fn busy(&self) -> bool {
         let s = self.map.stats();
         !self.dressed || matches!(self.map.state(), State::Loading) || !self.waiting.is_empty() || self.laying.is_some() || self.stale
-            || s.waiting + s.indexing + s.requests > 0
+            || s.busy()
     }
 
     /// Shadows and the draw list. `uniform` is the scene's own, and learns

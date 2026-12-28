@@ -25,7 +25,7 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// Channel names and snapshot ids end up in paths.
-fn named(name: &str) -> Result<&str> {
+pub fn named(name: &str) -> Result<&str> {
     let ok = (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     ok.then_some(name).ok_or_else(|| format!("bad name {name:?}").into())
 }

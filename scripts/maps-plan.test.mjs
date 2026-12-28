@@ -16,6 +16,11 @@ describe("maps-plan", () => {
     for (const text of ["Fix maps", "Say how Maps: publish works", "  Maps: publish ch-lugano", ""]) expect(says(text)).toMatchObject({ jobs: [], publish: false });
   });
 
+  it("packs an existing release without rebuilding a region", () => {
+    expect(says("Repackage the current snapshot\n\nMaps: pack")).toEqual({ jobs: [], drop: [], publish: true, rollback: "" });
+    expect(() => says("Maps: pack ch-test")).toThrow();
+  });
+
   it("rolls back alone", () => {
     expect(says("Maps: rollback 2a80fc209963c844e354")).toEqual({ jobs: [], drop: [], publish: true, rollback: "2a80fc209963c844e354" });
     expect(() => says("Maps: rollback 2a80fc209963c844e354\nMaps: publish ch-lugano")).toThrow();

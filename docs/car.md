@@ -46,7 +46,9 @@ unavailable or corrupt tile falls back to the embedded coverage.
 On the 3D map the pane [draws it](maps.md#in-the-replay-and-the-car), channel
 `rolling`, and pins the snapshot until it restarts. `FSDVIZ_MAPS_URL` and
 `FSDVIZ_MAPS_CACHE` add a host and a cache, with a look-ahead along the road
-([hosting.md](hosting.md)). Where it has no streets, or drawing
+([hosting.md](hosting.md)). For [GitHub Releases](hosting.md#seekable-releases),
+set the URL to the full `rolling.fsdmap` address and allow HTTPS to GitHub and
+its release asset CDN. Where it has no streets, or drawing
 it takes too long, the pane looks as without it. This is scenery:
 what the car sees still comes first.
 
