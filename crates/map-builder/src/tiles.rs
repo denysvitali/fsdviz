@@ -1,6 +1,6 @@
 //! One unit's world as tiles.
 use crate::drape::{cells, Builder, Local, Surface};
-use crate::solid::{self, landmarks::Landmarks, mesh, Meshes};
+use crate::solid::{self, landmarks::{Landmarks, Pools}, mesh, Meshes};
 use map_core::geom::{offset, stroke, Cap, Rows};
 use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P, RAISED};
 use map_format::mesh::Copy;
@@ -64,6 +64,7 @@ pub struct World<'a> {
     trams: Vec<Tram>,
     around: solid::Around<'a>,
     pub landmarks: Landmarks,
+    pub pools: Pools,
 }
 
 /// Narrower than anyone plants: where a surveyed kerb and a road's assumed
@@ -104,6 +105,7 @@ fn planted(inputs: &Inputs, roads: &Roads) -> Shape {
 
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
+        let pools = Pools::place(inputs, environment);
         let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
         let surface = Surface { ground, stride: 1 };
         let hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
@@ -156,7 +158,7 @@ impl<'a> World<'a> {
             }));
             (t, Cover { ground: layers, cuts })
         }).collect();
-        Self { inputs, roads, ground, markings, environment, covers, hoods, planted, landmarks, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, planted, landmarks, pools, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -195,6 +197,7 @@ impl<'a> World<'a> {
                 }
             }
         }
+        self.pools.draw(&mut meshes, &local, self.environment);
         self.landmarks.draw(&mut meshes, &local, &surface, &self.environment.buildings);
         for b in &self.environment.buildings {
             if local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
@@ -252,6 +255,7 @@ impl<'a> World<'a> {
             let out = mesh(&mut meshes, Material::Asphalt);
             cells(&deck.outline.and(&local.shape()), local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, deck.height(p))));
         }
+        self.pools.draw(&mut meshes, &local, self.environment);
         self.landmarks.draw(&mut meshes, &local, &surface, &self.environment.buildings);
         let mut buildings: Vec<_> = self.environment.buildings.iter().filter(|b| b.polygon.area() > 25. && local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b))
             .map(|b| (local.part(b.polygon.centroid()), b)).collect();
@@ -333,19 +337,19 @@ impl<'a> World<'a> {
         // Water lies under roads but over any land.
         for (material, raise, shape) in &layers[2..=WALKS] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
-        for (shape, level) in &self.environment.water {
+        for (index, (shape, level)) in self.environment.water.iter().enumerate() {
             let part = lay(meshes, Material::Unspecified, 0., shape);
-            if !part.is_empty() { wet.push((part, *level)); }
+            if part.is_empty() { continue; }
+            let out = mesh(meshes, Material::Water);
+            let rgb = self.pools.tint(index);
+            for piece in &part.0 {
+                let (points, faces) = piece.triangulate();
+                for f in faces { out.tinted_fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, *level), rgb); }
+            }
+            wet.push((part, *level));
         }
         for (material, raise, shape) in &layers[WALKS + 1..] { lay(meshes, *material, *raise, shape); }
         lay(meshes, Material::Land, 0., &local.shape());
-        for (part, level) in &wet {
-            let out = mesh(meshes, Material::Water);
-            for piece in &part.0 {
-                let (points, faces) = piece.triangulate();
-                for f in faces { out.fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, *level)); }
-            }
-        }
         solid::shore(meshes, local, surface, &wet, &self.environment.water, &height);
         let cuts: Vec<_> = cover.cuts.iter().map(|c| &self.ground.cuts[c.0].rows).collect();
         if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| !cuts.iter().any(|c| c.contains(p)), &height); }
@@ -393,10 +397,10 @@ impl<'a> World<'a> {
         // Under the hairline between two tiles lies more water.
         let rim = Shape::from(Polygon::rectangle([lo - SEAM, hi + SEAM])).minus(&Polygon::rectangle([lo + SEAM, hi - SEAM]).into());
         let out = mesh(meshes, Material::Water);
-        for (shape, level) in &self.environment.water {
+        for (index, (shape, level)) in self.environment.water.iter().enumerate() {
             for piece in &shape.and(&rim).0 {
                 let (points, faces) = piece.triangulate();
-                for f in faces { out.fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, level - 0.01)); }
+                for f in faces { out.tinted_fan(true, &f.map(|i| points[i as usize]), |p| local.at(p, level - 0.01), self.pools.tint(index)); }
             }
         }
     }

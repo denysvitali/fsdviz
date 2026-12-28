@@ -124,8 +124,8 @@ fn run() -> Result<()> {
             publish(&o, listed, &sources)?;
         }
         "fixture" => {
-            let inputs = map_core::fixture::town();
-            let (mut tiles, report) = compile::unit(&o.store, &inputs, &[0], o.jobs)?;
+            let mut inputs = map_core::fixture::town();
+            let (mut tiles, report) = compile::unit(&o.store, &mut inputs, &[0], o.jobs)?;
             println!("{report}");
             tiles.extend(compile::surroundings(&o.store, inputs.frame)?);
             tiles.sort_by_key(|t| (t.z, t.x, t.y));

@@ -1,0 +1,113 @@
+credit {
+  id: "swissbuildings3d" version: "3.0" credit: "© swisstopo"
+  url: "https://www.swisstopo.admin.ch/en/landscape-model-swissbuildings3d-3-0-beta"
+  license: "https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices"
+}
+
+# Ticino
+poi {
+  name: "Viale Carlo Cattaneo" lat: 46.0054575 lon: 8.9558743 way: 309758717
+  building {
+    obj: "ch-ti/cattaneo.obj" paved: true
+    canopy { height: 5 clearance: 4.22 wall_rgb: 0xc5a67b roof_rgb: 0x565558 min_area: 120 max_area: 180 min_vertices: 12 }
+  }
+}
+poi {
+  name: "Lugano Centro" lat: 46.0059005 lon: 8.9523806 way: 33137695
+  building {
+    obj: "ch-ti/centro.obj"
+    canopy { height: 7.2 clearance: 4.95 wall_rgb: 0xbec9c6 roof_rgb: 0xdddcd1 min_area: 1100 max_area: 1400 }
+  }
+}
+poi {
+  name: "LAC Lugano Arte e Cultura" lat: 45.99947535 lon: 8.94842451 way: 259338174
+  building { obj: "ch-ti/lac.obj" altitude: 273 credit: "swissbuildings3d" paved: true }
+}
+poi {
+  name: "Lido di Lugano · pool house" lat: 46.00411824 lon: 8.96158963 way: 1417665702
+  building { obj: "ch-ti/pool-house.obj" ground_height: 6.7 }
+}
+poi {
+  name: "Lido di Lugano · changing cabins" lat: 46.00498448 lon: 8.96281265 way: 1420101422
+  building { obj: "ch-ti/cabins.obj" ground_height: 3.25 }
+}
+poi {
+  name: "Lido di Lugano · Olympic" lat: 46.004265 lon: 8.962065 way: 39165359
+  pool {
+    area: 1225 rgb: 0x2485b2 seasonal_cover: true
+    apron: [-35,-28,31,18.8]
+    lanes { count: 10 ropes: true blocks: true rope_rgb: 0x144b85 end_rgb: 0xc72735 }
+    shape: "ch-ti/stands.textproto"
+    props {
+      obj: "ch-ti/planter.obj"
+      at { x: -5.8 y: -21.7 z: 3.32 }
+      at { x: 0 y: -21.7 z: 3.32 degrees: 70 }
+      at { x: 5.8 y: -21.7 z: 3.32 degrees: 145 }
+    }
+    props {
+      obj: "ch-ti/lifeguard.obj"
+      at { x: -19 y: 15 degrees: 180 }
+      at { x: 19 y: -16 }
+    }
+    props {
+      obj: "ch-ti/palm.obj"
+      at { x: -23.5 y: 19.5 degrees: 10 scale: 1.1 }
+      at { x: -16.5 y: 19.3 degrees: 50 scale: 0.89 }
+      at { x: -9.5 y: 19.7 degrees: 130 scale: 1.15 }
+      at { x: -2.5 y: 19.3 degrees: 84 scale: 1.06 }
+      at { x: 4.5 y: 19.6 degrees: 45 scale: 0.94 }
+      at { x: 11.5 y: 19.3 degrees: 125 scale: 1.08 }
+      at { x: 18.5 y: 19.2 degrees: 77 scale: 0.87 }
+      at { x: 25.5 y: 19.1 degrees: 142 }
+    }
+  }
+}
+poi {
+  name: "Lido di Lugano · teaching" lat: 46.004374 lon: 8.962547 way: 216460335
+  pool { area: 346 rgb: 0x459bbc apron: [-27,-14,18.7,10]
+    shape: "ch-ti/teaching.textproto"
+    props { obj: "ch-ti/lifeguard.obj" at { x: 15 y: 7 degrees: 90 } at { x: -15 y: -9 degrees: -90 } }
+    props { obj: "ch-ti/palm.obj" at { x: 19.2 y: 6 } at { x: 19.2 y: -1 scale: 0.91 } at { x: 19.2 y: -8 degrees: 125 } } }
+}
+poi {
+  name: "Lido di Lugano · diving" lat: 46.004449 lon: 8.962768 way: 39165367
+  pool { area: 212 rgb: 0x1c80b0 apron: [-24,-15,16,6] shape: "ch-ti/diving.textproto" }
+}
+poi {
+  name: "Lido di Lugano · children" lat: 46.004749 lon: 8.962579 way: 216468667
+  pool { area: 168 rgb: 0x65bace deck: 2.2 }
+}
+poi {
+  name: "Lido Comunale Bissone · swimming" lat: 45.951780 lon: 8.963651 way: 102491296
+  pool { area: 611 rgb: 0x389dc4 deck: 3.6 lanes { count: 7 } }
+}
+poi {
+  name: "Lido Comunale Bissone · children" lat: 45.952010 lon: 8.963627 way: 102491297
+  pool { area: 77 rgb: 0x67bdcd deck: 1.8 }
+}
+
+# Zürich
+poi {
+  name: "Landesmuseum Zürich" lat: 47.37925678 lon: 8.54016103 relation: 4281153
+  building { obj: "ch-zh/landesmuseum.obj" altitude: 407 credit: "swissbuildings3d" }
+}
+poi {
+  name: "Zürich HB" lat: 47.37786205 lon: 8.54021166 relation: 5708936 way: [492505576, 492505591, 492505593, 492505606]
+  building { obj: "ch-zh/zuerich-hb.obj" altitude: 408 credit: "swissbuildings3d" }
+}
+poi {
+  name: "Letzigraben · swimming" lat: 47.379368 lon: 8.499614 way: 14390292
+  pool { area: 1322 rgb: 0x389dc4 deck: 3.6 lanes { count: 4 edge_inset: 0.7 width: 2.5 } }
+}
+poi {
+  name: "Letzigraben · waves" lat: 47.378678 lon: 8.498531 way: 14390255
+  pool { area: 924 rgb: 0x3dbdc9 deck: 3.6 }
+}
+poi {
+  name: "Letzigraben · learners" lat: 47.379487 lon: 8.498226 way: 14390320
+  pool { area: 1331 rgb: 0x67bdcd deck: 1.8 }
+}
+poi {
+  name: "Letzigraben · children" lat: 47.380251 lon: 8.498950 way: 89809339
+  pool { area: 100 rgb: 0x67bdcd deck: 1.8 }
+}

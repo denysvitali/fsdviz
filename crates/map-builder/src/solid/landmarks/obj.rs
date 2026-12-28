@@ -74,7 +74,11 @@ impl Geometry {
     }
 
     pub fn draw(&self, m: &mut Model<'_>) {
+        self.draw_scaled(m, 1.);
+    }
+
+    pub fn draw_scaled(&self, m: &mut Model<'_>, scale: f64) {
         let count = if m.part == 0 { self.faces.len() } else { self.shell };
-        for &(indices, finish) in &self.faces[..count] { m.face(finish, indices.map(|i| self.vertices[i])); }
+        for &(indices, finish) in &self.faces[..count] { m.face(finish, indices.map(|i| self.vertices[i] * scale)); }
     }
 }

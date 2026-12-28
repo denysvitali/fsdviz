@@ -270,7 +270,18 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     // Waves too small to see from up there spread it.
     let spread = smoothstep(0.1, 2.5, foot);
     let glint = pow(max(dot(mirror, frame.sun.xyz), 0.0), mix(350.0, 110.0, spread)) * mix(2.5, 0.4, spread) * sun;
-    return mix(colour * (frame.skylight.rgb + 0.4 * frame.sunlight.rgb * sun), seen, fresnel) + frame.sunlight.rgb * glint;
+    var body = colour;
+    // In clear shallow water, refracted sunlight gathers in fine
+    // ridges on the floor. Fade them before they become subpixel noise.
+    if (in.kind.x == WATER && in.kind.y != 0u) {
+        let q = p + 1.35 * slope;
+        let waves = noise(q * 1.85, foot * 1.85) + 0.32 * patches(q.yx, 0.23, foot);
+        let ridge_light = 1.0 - smoothstep(0.01, 0.11 + foot * 0.16, abs(waves - 0.51));
+        let caustic = (ridge_light - 0.28) * (1.0 - smoothstep(0.04, 0.27, foot));
+        body = colour * (1.0 + 0.30 * patches(q, 2.8, foot) + 0.25 * caustic * sun)
+            + vec3f(0.075, 0.095, 0.11) * max(caustic, 0.0) * sun;
+    }
+    return mix(body * (frame.skylight.rgb + 0.4 * frame.sunlight.rgb * sun), seen, fresnel) + frame.sunlight.rgb * glint;
 }
 
 // Land coloured from an aerial photo, metres to a pixel. Crowns grow where it

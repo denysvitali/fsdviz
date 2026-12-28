@@ -4,123 +4,87 @@ use super::{frame, mesh, Local, Meshes, Surface};
 use glam::DVec3 as V;
 use map_core::{Building, Evidence, Frame, Id, Kind, Roof, Shape, P};
 use map_format::{proto::{self, Material}, TileId, UNIT};
-use Part::{Relation, Way};
+use catalog::{building::Anchor, poi::Feature, Site, LIBRARY};
 
-mod canopies;
+mod catalog;
 mod obj;
+mod pools;
+pub use catalog::digest;
+pub use pools::Pools;
 
 type Paint = (Material, u32, proto::Finish);
 
-#[derive(Clone, Copy)]
-enum Part {
-    Way(u64),
-    Relation(u64),
-}
-
-impl Part {
-    fn id(self) -> Id {
-        match self {
-            Way(n) => Id::new(Kind::OsmWay, n),
-            Relation(n) => Id::new(Kind::OsmRelation, n),
-        }
-    }
-}
-
-enum Source {
-    Pavilion,
-    Terminal,
-    Obj(&'static str, &'static Credit),
-}
-
-struct Credit {
-    id: &'static str,
-    version: &'static str,
-    credit: &'static str,
-    url: &'static str,
-    license: &'static str,
-}
-
-struct Site {
-    name: &'static str,
-    origin: [f64; 3],
-    parts: &'static [Part],
-    paved: bool,
-    source: Source,
-}
-
-include!("../../../../assets/landmarks/catalog.rs");
-
 struct Placed {
     site: &'static Site,
+    building: &'static catalog::Building,
     centre: P,
     first: usize,
-    geometry: Option<obj::Geometry>,
+    geometry: obj::Geometry,
 }
 
 pub struct Landmarks(Vec<Placed>);
 
+fn buildings() -> impl Iterator<Item = (&'static Site, &'static catalog::Building)> {
+    LIBRARY.sites.iter().filter_map(|site| match &site.poi.feature {
+        Some(Feature::Building(b)) => Some((site, b)),
+        _ => None,
+    })
+}
+
 impl Landmarks {
-    /// Credit only providers represented in the region.
     pub fn sources(units: &[TileId]) -> impl Iterator<Item = proto::Source> + '_ {
-        CATALOG.iter().filter_map(|s| {
-            let Source::Obj(_, c) = s.source else { return None };
-            let [lat, lon, _] = s.origin;
-            units.contains(&TileId::containing(lat.to_radians(), lon.to_radians(), UNIT)).then(|| proto::Source {
-                id: c.id.into(), version: c.version.into(), credit: c.credit.into(), url: c.url.into(), license: c.license.into(),
-            })
-        })
+        LIBRARY.credits.iter().filter(|c| buildings().any(|(s, b)| b.credit == c.id
+            && units.contains(&TileId::containing(s.poi.lat.to_radians(), s.poi.lon.to_radians(), UNIT))))
+            .map(|c| proto::Source { id: c.id.clone(), version: c.version.clone(), credit: c.credit.clone(), url: c.url.clone(), license: c.license.clone() })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.0.iter().map(|l| l.site.name)
+        self.0.iter().map(|l| l.site.poi.name.as_str())
     }
 
-    pub fn place(frame: &Frame, buildings: &mut [Building]) -> Self {
+    pub fn place(frame: &Frame, volumes: &mut [Building]) -> Self {
         let mut placed = vec![];
-        for site in CATALOG {
-            let [lat, lon, _] = site.origin;
-            let centre = frame.project(lat, lon);
-            if centre.abs().max_element() > frame.side / 2. + map_core::MARGIN { continue; }
-            let Some(first) = buildings.iter().position(|b| b.id == site.parts[0].id()) else { continue };
-            // Don't suppress any part if the others disappeared, moved
-            // or were remapped. Keep all ordinary volumes in that case.
-            if !site.parts.iter().all(|p| buildings.iter().any(|b| b.id == p.id())) { continue; }
-            let matches = |b: &Building| site.parts.iter().any(|p| p.id() == b.id);
-            let geometry = if let Source::Obj(data, _) = site.source {
-                let model = obj::Geometry::read(data).unwrap_or_else(|line| panic!("{}: invalid OBJ at line {line}", site.name));
-                let bounds = map_core::geom::bounds(buildings.iter().filter(|b| matches(b)).flat_map(|b| &b.polygon.rings[0]));
-                if !model.fits(bounds.map(|p| p - centre)) { continue; }
-                Some(model)
-            } else {
-                if buildings.iter().filter(|b| matches(b)).count() != 1 { continue; }
-                let b = &mut buildings[first];
-                if b.usage != "roof" || b.polygon.rings.len() != 1 || b.polygon.centroid().distance(centre) > 5. { continue; }
-                let area = b.polygon.area();
-                // Measured canopy elevations and clearance above the passage
-                // from swissSURFACE3D. Retain the mapped outline at both LODs.
-                (b.height, b.min_height, b.wall_rgb, b.roof_rgb) = match site.source {
-                    Source::Pavilion if (120. ..180.).contains(&area) && b.polygon.rings[0].len() >= 12 => (5., 4.22, 0xc5a67b, 0x565558),
-                    Source::Terminal if (1100. ..1400.).contains(&area) => (7.2, 4.95, 0xbec9c6, 0xdddcd1),
-                    _ => continue,
-                };
+        for (site, building) in buildings() {
+            if !site.nearby(frame) { continue; }
+            let centre = site.centre(frame);
+            let Some(first) = volumes.iter().position(|b| b.id == site.parts[0]) else { continue };
+            if !site.parts.iter().all(|p| volumes.iter().any(|b| b.id == *p)) { continue; }
+            let geometry = obj::Geometry::read(site.data()).unwrap_or_else(|line| panic!("{}: invalid OBJ at line {line}", building.obj));
+            let matches = |b: &Building| site.parts.contains(&b.id);
+            let bounds = map_core::geom::bounds(volumes.iter().filter(|b| matches(b)).flat_map(|b| &b.polygon.rings[0]));
+            if !geometry.fits(bounds.map(|p| p - centre)) { continue; }
+            if let Some(Anchor::Canopy(c)) = building.anchor {
+                if volumes.iter().filter(|b| matches(b)).count() != 1 { continue; }
+                let b = &mut volumes[first];
+                if b.usage != "roof" || b.polygon.rings.len() != 1 || b.polygon.centroid().distance(centre) > 5.
+                    || !(c.min_area..c.max_area).contains(&b.polygon.area()) || b.polygon.rings[0].len() < c.min_vertices as usize { continue; }
+                (b.height, b.min_height, b.wall_rgb, b.roof_rgb) = (c.height, c.clearance, c.wall_rgb, c.roof_rgb);
                 b.height_evidence = Evidence::Measured;
                 b.roof = Roof::Flat;
                 b.roof_height = 0.;
                 b.levels = 0;
-                None
-            };
-            placed.push(Placed { site, centre, first, geometry });
+            }
+            if let Some(Anchor::GroundHeight(height)) = building.anchor {
+                if volumes.iter().filter(|b| matches(b)).count() != 1 || volumes[first].min_height > 0. { continue; }
+                let b = &mut volumes[first];
+                b.height = height;
+                b.height_evidence = Evidence::Procedural;
+                b.roof = Roof::Flat;
+                b.roof_height = 0.;
+                b.levels = 0;
+            }
+            placed.push(Placed { site, building, centre, first, geometry });
         }
         Self(placed)
     }
 
     pub fn replaces(&self, b: &Building) -> bool {
-        self.0.iter().any(|l| l.site.parts.iter().any(|p| b.id == p.id()))
+        self.0.iter().any(|l| l.site.parts.contains(&b.id))
     }
 
     pub fn paving(&self, mut paved: Shape, buildings: &[Building]) -> Shape {
         for l in &self.0 {
-            if l.site.paved {
+            if l.building.paved {
                 paved = paved.or(&buildings[l.first].polygon.clone().into());
             }
         }
@@ -130,22 +94,11 @@ impl Landmarks {
     pub fn draw(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, buildings: &[Building]) {
         for l in &self.0 {
             if !local.owns(l.centre) { continue; }
-            let part = local.part(l.centre);
-            if let Some(obj) = &l.geometry {
-                obj.draw(&mut Model { meshes, local, part, centre: l.centre, along: P::X, foot: l.site.origin[2] });
-                continue;
-            }
-            let b = &buildings[l.first];
-            let ring = &b.polygon.rings[0];
-            let (centre, d, half) = frame(ring);
-            let along = if d.x < 0. { -d } else { d };
-            let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
-            let mut m = Model { meshes, local, centre, along, foot, part };
-            match l.site.source {
-                Source::Pavilion => m.pavilion(b),
-                Source::Terminal => m.terminal(b, half),
-                Source::Obj(..) => unreachable!(),
-            }
+            let foot = match l.building.anchor.unwrap() {
+                Anchor::Altitude(h) => h,
+                Anchor::Canopy(_) | Anchor::GroundHeight(_) => buildings[l.first].polygon.rings[0].iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min),
+            };
+            l.geometry.draw(&mut Model { meshes, local, part: local.part(l.centre), centre: l.centre, along: P::X, foot });
         }
     }
 }
@@ -160,6 +113,40 @@ struct Model<'a> {
 }
 
 impl Model<'_> {
+    fn shape(&mut self, shape: &catalog::Shape, x: f64) {
+        for b in &shape.beam {
+            if self.part != 0 && b.detail { continue; }
+            let paint = (if b.metal { Material::Metal } else { Material::Concrete }, b.rgb, proto::Finish::Unspecified);
+            let step = if b.step.is_empty() { V::ZERO } else { V::from_slice(&b.step) };
+            for i in 0..b.copies.max(1) {
+                let offset = V::X * x + step * f64::from(i);
+                self.beam(paint, V::from_slice(&b.from) + offset, V::from_slice(&b.to) + offset, b.width, b.height);
+            }
+        }
+    }
+
+    /// Rectangular section, in any direction. The first two axes span
+    /// the cross section, the third runs from end to end.
+    fn beam(&mut self, finish: Paint, from: V, to: V, width: f64, height: f64) {
+        let d = (to - from).normalize();
+        let across = if d.z.abs() > 0.999 { V::X } else { V::Z.cross(d).normalize() };
+        let u = across * (width / 2.);
+        let v = d.cross(across) * (height / 2.);
+        let side = [-u - v, u - v, u + v, -u + v];
+        self.face(finish, side.map(|p| to + p));
+        self.face(finish, [side[3], side[2], side[1], side[0]].map(|p| from + p));
+        for i in 0..4 {
+            let (a, b) = (side[i], side[(i + 1) % 4]);
+            self.face(finish, [from + a, from + b, to + b, to + a]);
+        }
+    }
+
+    fn block(&mut self, finish: Paint, middle: [f64; 3], [length, width, height]: [f64; 3]) {
+        let p = V::from(middle);
+        let r = V::X * (length / 2.);
+        self.beam(finish, p - r, p + r, width, height);
+    }
+
     fn at(&self, p: V) -> [i32; 3] {
         self.local.at(self.centre + self.along * p.x + self.along.perp() * p.y, self.foot + p.z)
     }
@@ -181,27 +168,33 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn footprints(site: &Site, centre: P) -> Vec<Building> {
-        let polygon = match site.source {
-            Source::Pavilion => Polygon::new(vec![(0..24).map(|i| centre + P::from_angle(f64::from(i) * std::f64::consts::TAU / 24.) * P::new(8.5, 5.5)).collect()]),
-            Source::Terminal => Polygon::rectangle([centre - P::new(34., 9.), centre + P::new(34., 9.)]),
-            Source::Obj(s, _) => Polygon::rectangle(obj::Geometry::read(s).unwrap().bounds().map(|p| centre + p)),
+        let [lo, hi] = obj::Geometry::read(site.data()).unwrap().bounds();
+        let polygon = match &site.poi.feature {
+            Some(Feature::Building(catalog::Building { anchor: Some(Anchor::Canopy(c)), .. })) => {
+                // A synthetic footprint with the model's bounds and a valid area.
+                let half = (hi - lo) / 2.;
+                let n = c.min_vertices.max(4).next_multiple_of(4);
+                let points = (0..n).map(|i| centre + P::from_angle(f64::from(i) * std::f64::consts::TAU / f64::from(n)) * half).collect();
+                Polygon::new(vec![points])
+            }
+            _ => Polygon::rectangle([lo + centre, hi + centre]),
         };
-        site.parts.iter().map(|p| Building { id: p.id(), polygon: polygon.clone(), usage: "roof".into(), ..house(Roof::Flat) }).collect()
+        site.parts.iter().map(|p| Building { id: *p, polygon: polygon.clone(), usage: "roof".into(), ..house(Roof::Flat) }).collect()
     }
 
     #[test]
     fn every_model_has_one_owner_at_each_resolution() {
         let mut ids = BTreeSet::new();
-        for site in CATALOG {
-            let [lat, lon, _] = site.origin;
+        for (site, model) in buildings() {
+            let (lat, lon) = (site.poi.lat, site.poi.lon);
             let frame = Frame::new(TileId::containing(lat.to_radians(), lon.to_radians(), UNIT));
             let ground = Ground::new(&frame, &Terrain::default());
             let surface = Surface { ground: &ground, stride: 1 };
             let centre = frame.project(lat, lon);
             let mut buildings = footprints(site, centre);
-            for b in &buildings { assert!(ids.insert(b.id), "duplicate at {}", site.name); }
+            for b in &buildings { assert!(ids.insert(b.id), "duplicate at {}", site.poi.name.as_str()); }
             let placed = Landmarks::place(&frame, &mut buildings);
-            assert_eq!(placed.names().collect::<Vec<_>>(), [site.name]);
+            assert_eq!(placed.names().collect::<Vec<_>>(), [site.poi.name.as_str()]);
             assert!(buildings.iter().all(|b| placed.replaces(b)));
             assert!(!placed.replaces(&house(Roof::Flat)));
             let render = |tile| {
@@ -219,7 +212,7 @@ mod tests {
             let detail: Vec<_> = frame.tile.descendants(16).map(render).filter(|&n| n > 0).collect();
             assert_eq!(detail.len(), 1);
             assert!(overview > 0 && detail[0] >= overview);
-            if matches!(site.source, Source::Pavilion | Source::Terminal) {
+            if matches!(model.anchor, Some(Anchor::Canopy(_))) {
                 assert_eq!(buildings[0].height_evidence, Evidence::Measured);
                 assert!(buildings[0].min_height > 4.);
             }
@@ -228,16 +221,16 @@ mod tests {
 
     #[test]
     fn a_partial_match_never_erases_the_original() {
-        for site in CATALOG {
-            let [lat, lon, _] = site.origin;
+        for (site, model) in buildings() {
+            let (lat, lon) = (site.poi.lat, site.poi.lon);
             let frame = Frame::new(TileId::containing(lat.to_radians(), lon.to_radians(), UNIT));
             let centre = frame.project(lat, lon);
             let mut wrong = footprints(site, centre + P::splat(50.));
             assert!(Landmarks::place(&frame, &mut wrong).0.is_empty());
             let mut missing = footprints(site, centre);
-            missing.last_mut().unwrap().id = Id::new(Kind::Survey, site.parts[0].id().number());
+            missing.last_mut().unwrap().id = Id::new(Kind::Survey, site.parts[0].number());
             assert!(Landmarks::place(&frame, &mut missing).0.is_empty());
-            if matches!(site.source, Source::Pavilion | Source::Terminal) {
+            if matches!(model.anchor, Some(Anchor::Canopy(_))) {
                 let mut shop = footprints(site, centre);
                 shop[0].usage = "retail".into();
                 assert!(Landmarks::place(&frame, &mut shop).0.is_empty());

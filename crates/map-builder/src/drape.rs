@@ -112,12 +112,16 @@ impl Builder {
     /// A convex piece of something flat, seen from above or below. Rounding can
     /// turn a sliver over. Those are left out.
     pub fn fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> [i32; 3]) {
+        self.tinted_fan(up, piece, at, 0);
+    }
+
+    pub fn tinted_fan(&mut self, up: bool, piece: &[P], at: impl Fn(P) -> [i32; 3], rgb: u32) {
         for i in 1..piece.len() - 1 {
             let [a, b, c] = [piece[0], piece[i], piece[i + 1]].map(&at);
             let side = |p: [i32; 3], k: usize| i64::from(p[k] - a[k]);
             // y runs south.
             if side(b, 0) * side(c, 1) >= side(b, 1) * side(c, 0) { continue; }
-            self.face(if up { [a, b, c] } else { [a, c, b] }, 0);
+            self.face(if up { [a, b, c] } else { [a, c, b] }, rgb);
         }
     }
 

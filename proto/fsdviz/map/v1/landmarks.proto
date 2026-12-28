@@ -1,0 +1,107 @@
+syntax = "proto3";
+package fsdviz.landmarks;
+
+// Compiler resources only. Coordinates in WGS84 degrees, distances in metres.
+message Catalog {
+  repeated Poi poi = 1;
+  repeated Credit credit = 2;
+}
+
+message Credit {
+  string id = 1;
+  string version = 2;
+  string credit = 3;
+  string url = 4;
+  string license = 5;
+}
+
+message Poi {
+  string name = 1;
+  double lat = 2;
+  double lon = 3;
+  repeated uint64 way = 4;
+  repeated uint64 relation = 5;
+  oneof feature {
+    Building building = 6;
+    Pool pool = 7;
+  }
+}
+
+message Building {
+  string obj = 1;
+  string credit = 2;
+  bool paved = 3;
+  oneof anchor {
+    double altitude = 4;
+    Canopy canopy = 5;
+    // Height of a ground-based model above its footprint.
+    double ground_height = 6;
+  }
+}
+
+message Canopy {
+  double height = 1;
+  double clearance = 2;
+  uint32 wall_rgb = 3;
+  uint32 roof_rgb = 4;
+  double min_area = 5;
+  double max_area = 6;
+  uint32 min_vertices = 7;
+}
+
+message Pool {
+  double area = 1;
+  uint32 rgb = 2;
+  double deck = 3;
+  bool seasonal_cover = 4;
+  Lanes lanes = 5;
+  string shape = 6;
+  // Optional rectangular apron in basin coordinates, xmin ymin xmax ymax.
+  repeated double apron = 7;
+  repeated Instances props = 8;
+}
+
+message Lanes {
+  uint32 count = 1;
+  bool ropes = 2;
+  bool blocks = 3;
+  // When specified, align to the longest edge instead of the bounding box.
+  optional double edge_inset = 4;
+  double width = 5;
+  uint32 rope_rgb = 6;
+  uint32 end_rgb = 7;
+}
+
+message Instances {
+  string obj = 1;
+  repeated Placement at = 2;
+}
+
+message Placement {
+  double x = 1;
+  double y = 2;
+  double z = 3;
+  double degrees = 4;
+  optional double scale = 5;
+}
+
+// Local x follows the long axis towards north, y points left and z up.
+// An end anchor moves the origin to the negative x end of the basin.
+message Shape {
+  enum Origin { CENTRE = 0; END = 1; }
+  Origin origin = 1;
+  repeated Beam beam = 2;
+}
+
+message Beam {
+  repeated double from = 1;
+  repeated double to = 2;
+  double width = 3;
+  double height = 4;
+  uint32 rgb = 5;
+  bool metal = 6;
+  bool detail = 7;
+  // A linear array, e.g. ladder rungs or rows of seats.
+  uint32 copies = 8;
+  repeated double step = 9;
+}

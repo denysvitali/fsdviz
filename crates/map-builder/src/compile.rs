@@ -54,8 +54,9 @@ fn spread<T: Sync, R: Send>(threads: usize, items: &[T], work: impl Fn(&T) -> Re
 }
 
 /// The tiles of one unit: 16 in detail and one from afar.
-pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> Result<(Vec<TileEntry>, String)> {
+pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize) -> Result<(Vec<TileEntry>, String)> {
     let mut clock = Instant::now();
+    crate::solid::landmarks::Pools::summer(inputs);
     let mut lap = || std::mem::replace(&mut clock, Instant::now()).elapsed().as_secs_f32();
     let (roads, mut ground) = map_roads::build(inputs);
     let t_roads = lap();
@@ -64,7 +65,7 @@ pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> 
     let mut environment = map_environment::build(inputs, &roads, &mut ground);
     let t_env = lap();
     let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
-    for name in world.landmarks.names() { eprintln!("{}: {name}", inputs.frame.tile); }
+    for name in world.landmarks.names().chain(world.pools.names()) { eprintln!("{}: {name}", inputs.frame.tile); }
     let entry = |tile: RenderTile| -> Result<TileEntry> {
         let [min_cm, max_cm] = tiles::range(&tile);
         Ok(TileEntry { z: tile.z, x: tile.x, y: tile.y, render: Some(store.put(&tile)?), min_cm, max_cm, ..Default::default() })
@@ -142,6 +143,7 @@ impl Job<'_> {
             // Debug tiles point into the region's list of sources.
             let mut key = Sha256::new();
             key.update(compiler);
+            if kind == 0 { crate::solid::landmarks::digest(&map_core::Frame::new(tile), &mut key); }
             key.update([kind, tile.z]);
             key.update(tile.x.to_le_bytes());
             key.update(tile.y.to_le_bytes());
@@ -154,10 +156,10 @@ impl Job<'_> {
             let tiles = match *task {
                 Task::Unit(t) => {
                     let start = Instant::now();
-                    let inputs = library.inputs(t)?;
+                    let mut inputs = library.inputs(t)?;
                     let read = start.elapsed().as_secs_f32();
                     let dataset: Vec<u32> = inputs.sources.iter().map(|s| ids.iter().position(|i| i == s).unwrap_or_default() as u32).collect();
-                    let (tiles, report) = unit(self.store, &inputs, &dataset, threads)?;
+                    let (tiles, report) = unit(self.store, &mut inputs, &dataset, threads)?;
                     println!("{report}, inputs {read:.1} s");
                     tiles
                 }

@@ -97,17 +97,47 @@ doesn't imply a physical booth.
 
 ## Landmarks
 
-The [catalogue](../assets/landmarks/catalog.rs) holds the location, OSM parts and model of each landmark. Ordinary buildings still use the façade generator. Each model goes into one z16 tile and the matching part of the z14 overview. The replay, car and explorer read the same compressed triangles. No client needs the source assets.
+The [protobuf text catalogue](../assets/landmarks/catalog.textproto) holds the location, OSM parts and model of each landmark. Ordinary buildings still use the façade generator. Each model goes into one z16 tile and the matching part of the z14 overview. The replay, car and explorer read the same compressed triangles. No client needs the source assets.
 
-- The Cattaneo lift pavilion and Lugano Centro bus station use [custom geometry](../crates/map-builder/src/solid/landmarks/canopies.rs) fitted to the mapped roof. Their heights and clearances use swissSURFACE3D. The [architect’s description](https://botta.ch/it/CITT%C3%80%20E%20TERRITORIO?idx=3) informs the structure of the terminal.
+The [schema](../proto/fsdviz/map/v1/landmarks.proto) belongs to the compiler. Run the builder from the repo root with `assets/landmarks/` present. It reads the index once per process and opens OBJ or shape files only for units within reach. Restart the builder after editing assets. No Rust rebuild is needed. Keep names, IDs, matching limits, placement and site geometry in the assets. Rust handles shared primitives and fitting rules.
+
+- The Cattaneo lift pavilion and Lugano Centro bus station use [OBJ models](../assets/landmarks/ch-ti/) fitted to the mapped roof. Their heights and clearances use swissSURFACE3D. The [architect’s description](https://botta.ch/it/CITT%C3%80%20E%20TERRITORIO?idx=3) informs the structure of the terminal.
 - LAC, Zürich HB and the Landesmuseum use edited [swissBUILDINGS3D 3.0](https://www.swisstopo.admin.ch/en/landscape-model-swissbuildings3d-3-0-beta) surfaces from [CityGML](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissbuildings3d_3_0), [© swisstopo](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices). The OBJ headers identify each sheet, year and building. The roofs and walls follow the survey. Colours, glazing and smaller architectural details are interpretations. The render mesh replaces the generated exterior. The semantic map keeps the individual OSM footprints and passages.
+
+### Outdoor baths
+
+Use one catalogue entry per basin. The compiler takes the outline and water height from the map. [Shared fittings](../crates/map-builder/src/solid/landmarks/pools.rs) use metres relative to that surface. The close tile adds ropes, blocks and railings. The overview retains the coloured water, lane lines and silhouette. Each basin has one owner for its fittings, even if several tiles cut its water. No POI list or model library ships to clients.
+
+Use `apron` for a rectangular deck or `deck` for a uniform surround. Use `props` to repeat local OBJ models with different positions, rotations in degrees and uniform scales. The deck, props and shape share the same axes. Each basin has its own orientation, even within a single facility.
+
+For a straight pool specify the number of lanes. For an irregular one set `edge_inset` and `width` to mark lanes along its longest edge. Only set `seasonal_cover` after confirming the cover comes off in summer. For custom geometry reference a shape file such as [the diving platforms](../assets/landmarks/ch-ti/diving.textproto). Each beam runs between two points, with an optional linear array and a close-only detail flag. Positions are in metres from the water surface, with x along the long axis toward north, y to the left. `origin: END` starts at the opposite end from positive x.
+
+| Region | Site and reference | Treatment |
+| --- | --- | --- |
+| ch-ticino-south | [Lido di Lugano](https://www.lugano.ch/vivere-lugano/cultura-e-tempo-libero/lidi-e-piscine/lido-lugano/) | Summer layout with the seasonal dome off, Olympic lanes, stepped stand, teaching and children's pools, diving boards at 1, 3, 5 and 10 m |
+| ch-ticino-south | [Lido Comunale Bissone](https://bissone.ch/lido-comunale/) | Seven lanes beside a small polygonal children's pool |
+| ch-zurich-area | [Freibad Letzigraben](https://www.stadt-zuerich.ch/de/stadtleben/sport-und-erholung/sport-und-badeanlagen/sommerbaeder/letzigraben.html) | Four lanes along the straight edge of the L, wave pool and two shallow basins |
+| ch-zurich-area | [Dolder](https://www.openstreetmap.org/way/37380208) | Candidate. Check the tapered swimming basin and separate paddling pools |
+| ch-bern | [Marzili](https://www.openstreetmap.org/way/520255741) | Candidate on the southern edge. Verify the renovations and region coverage first |
+
+To find candidates, zoom to a region in [Overpass Turbo](https://overpass-turbo.eu/) and run the following query. Look for clusters of basins around a named facility, especially a 50 m rectangle beside a plunge pool. Check access, seasonal covers and nearby buildings. Confirm the layout with open imagery before adding a way. Pool centres are bounding box midpoints in degrees. The compiler checks the ID, tags, centre within 5 m and area within 12%. A mismatch leaves the ordinary map in place.
+
+```overpass
+[out:json][timeout:60];
+way["leisure"="swimming_pool"]["access"!="private"]["indoor"!="yes"]["location"!~"^(roof|indoor|underground)$"]({{bbox}})->.pools;
+nwr(around.pools:100)["name"]["leisure"~"^(sports_centre|water_park|beach_resort|swimming_area)$"]->.sites;
+(.sites; way.pools(around.sites:100););
+out geom;
+```
+
+Outlines and IDs © OpenStreetMap contributors. Layout references [SWISSIMAGE © swisstopo](https://www.swisstopo.admin.ch/en/orthoimage-swissimage). The [poolside gallery](https://www.badi-info.ch/ti/lugano-lido-piscina.html) and the city photographs informed the stepped stands, timber pool house, red cabins, guard chairs and diving tower. No photos ship with these models. Fittings, deck widths, paint, building heights and colours are interpretations.
 
 ### Add a model
 
-1. Put a redistributable, triangulated OBJ in `assets/landmarks/`. Use local metres east, north, up. Record the source and edition in the header. For a Swiss survey, transform LV95 to WGS84 and account for grid north before subtracting the origin in the map frame.
+1. Put a redistributable, triangulated OBJ in the appropriate regional folder under `assets/landmarks/`. Use local metres east, north, up. Record the source and edition in the header. For a Swiss survey, transform LV95 to WGS84 and account for grid north before subtracting the origin in the map frame.
 2. Export plain `v x y z` and counterclockwise `f a b c` triangles with positive, one-based position indices. Select a finish with `usemtl ashlar_ceba9b`. Choose `wall`, `stone`, `metal`, `roof`, `tiles`, `ashlar` (cut blocks), `glass`, `frosted` or `marble` and six sRGB hex digits. Textures use dimensions in metres. The colour also serves as a fallback on older clients. Put the full silhouette first. Optional `g detail` starts the close-up faces, such as windows and trim. Omit normals, UVs and library references. The [reader](../crates/map-builder/src/solid/landmarks/obj.rs) rejects unsupported records.
-3. Add a catalogue entry with the origin in degrees latitude, longitude and metres above sea level, all OSM way or relation IDs to replace, and a credit for the snapshot. Set `paved` only for a paved space under the footprint. Check the semantic volumes in the inspector. A station may have several parts and a separate platform roof. Missing parts or a mismatched extent leave the generated buildings in place.
-4. Run `cargo test -p map-builder landmarks`, rebuild the region and check the landmark names in the build log. Inspect both resolutions and the street approaches. Changes to the catalogue or included models invalidate the compiler cache. Publish the affected regions as in [Releases](#releases).
+3. Add a catalogue entry with the origin in degrees latitude, longitude and metres above sea level, all OSM way or relation IDs to replace, and a credit for the snapshot. For an estimated building on the ground set `ground_height` instead of `altitude`. Ground-relative canopy models use the lowest terrain point on the perimeter and declare their height and clearance. Set `paved` only for a paved space under the footprint. Check the semantic volumes in the inspector. A station may have several parts and a separate platform roof. Missing parts or a mismatched extent leave the generated buildings in place.
+4. Run `cargo test -p map-builder landmarks`, rebuild the region and check the landmark names in the build log. Inspect both resolutions and the street approaches. The cache key for each unit includes the nearby POIs and the contents of their referenced files. Publish the affected regions as in [Releases](#releases).
 
 ## Look at it
 

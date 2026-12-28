@@ -1,0 +1,14 @@
+
+# Shallow-end entry rails and divider fence.
+beam { from: [-10,7,0.96] to: [-10,4.2,0.51] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [-10,7,0.1] to: [-10,7,0.96] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 2 step: [0,-2.8,-0.45] }
+beam { from: [-5,7,0.96] to: [-5,4.2,0.51] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [-5,7,0.1] to: [-5,7,0.96] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 2 step: [0,-2.8,-0.45] }
+beam { from: [0,7,0.96] to: [0,4.2,0.51] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [0,7,0.1] to: [0,7,0.96] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 2 step: [0,-2.8,-0.45] }
+beam { from: [5,7,0.96] to: [5,4.2,0.51] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [5,7,0.1] to: [5,7,0.96] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 2 step: [0,-2.8,-0.45] }
+beam { from: [10,7,0.96] to: [10,4.2,0.51] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [10,7,0.1] to: [10,7,0.96] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 2 step: [0,-2.8,-0.45] }
+beam { from: [-12,-9.5,1.06] to: [12,-9.5,1.06] width: 0.055 height: 0.055 rgb: 0xe1e1da metal: true detail: true }
+beam { from: [-12,-9.5,0] to: [-12,-9.5,1.06] width: 0.055 height: 0.055 rgb: 0xa9b8bc metal: true detail: true copies: 14 step: [1.846,0,0] }
