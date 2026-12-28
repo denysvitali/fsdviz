@@ -24,6 +24,8 @@ pub type Vertex = [u32; 5];
 
 /// Metres along a kerb.
 const ALONG: f32 = 0.02;
+/// Of a slab and a kerb stone, as tile.wgsl lays them.
+const SLAB: f32 = 1.25;
 
 /// Tile units west and north of the tile that still fit, and metres below its
 /// base.
@@ -245,6 +247,14 @@ struct Piece {
 /// An upright face of a kerb from above: tile units.
 type Edge = [[i32; 2]; 2];
 
+/// A kerb that leaves the tile: where, which way, and its count there and on.
+struct Beyond {
+    from: [i32; 2],
+    way: [f32; 2],
+    run: f32,
+    sign: f32,
+}
+
 /// Where asphalt ends. Sidewalks have upright faces toward gardens and houses
 /// too, which no slab follows.
 struct Rim {
@@ -337,8 +347,16 @@ fn joined(edges: Vec<Edge>, metres: f32) -> Vec<Edge> {
 
 /// Follows kerbs from edge to edge: metres along at both ends of each. A new
 /// count starts where none goes on, and before the steps of [`ALONG`] run out.
-fn along(edges: &[Edge], metres: f32) -> Vec<[f32; 2]> {
+///
+/// The next tile sees another part of the same kerb. What both know is where it
+/// crosses their border: there the count is a whole number of slabs, for which
+/// it stretches in between. Returns also how kerbs go on beyond.
+fn along(edges: &[Edge], metres: f32) -> (Vec<[f32; 2]>, Vec<Beyond>) {
     const LONGEST: f32 = 1200.;
+    /// Slabs before a count begins, for what lies beyond the border.
+    const FIRST: f32 = 8. * SLAB;
+    let border = |p: [i32; 2]| p.iter().any(|v| [0, RENDER_EXTENT as i32].iter().any(|b| (v - b).abs() as f32 * metres < 0.2));
+    let mut beyond = vec![];
     let mut at: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
     for (i, e) in edges.iter().enumerate() { for p in e { at.entry(*p).or_default().push(i); } }
     let mut nodes: Vec<_> = at.iter().map(|(p, all)| (all.len() == 2, *p)).collect();
@@ -348,6 +366,8 @@ fn along(edges: &[Edge], metres: f32) -> Vec<[f32; 2]> {
     for (_, start) in nodes {
         for &first in &at[&start] {
             let (mut i, mut from, mut run) = (first, start, 0.);
+            let mut chain: Vec<(usize, usize)> = vec![];
+            let mut path = vec![(start, 0.)];
             while out[i][0].is_nan() {
                 let e = edges[i];
                 let back = usize::from(e[0] != from);
@@ -356,6 +376,8 @@ fn along(edges: &[Edge], metres: f32) -> Vec<[f32; 2]> {
                 out[i][back] = run;
                 out[i][1 - back] = run + long;
                 run += long;
+                chain.push((i, back));
+                path.push((to, run));
                 if run > LONGEST { break; }
                 // Straight on where kerbs meet.
                 let way = [to[0] - from[0], to[1] - from[1]].map(|v| v as f32);
@@ -368,9 +390,28 @@ fn along(edges: &[Edge], metres: f32) -> Vec<[f32; 2]> {
                 if at[&to].len() > 2 && turn < 0.5 { break; }
                 (i, from) = (next, to);
             }
+            if chain.is_empty() { continue; }
+            let ends = [path[0], path[path.len() - 1]].map(|p| border(p.0));
+            let whole = (run / SLAB).round().max(1.) * SLAB;
+            let (scale, shift) = match ends {
+                [true, true] => (whole / run, 0.),
+                [false, true] => (1., (run / SLAB).ceil() * SLAB - run),
+                _ => (1., 0.),
+            };
+            let count = |v: f32| FIRST + shift + v * scale;
+            for &(i, _) in &chain { out[i] = out[i].map(count); }
+            for (at_end, _) in ends.iter().enumerate().filter(|e| *e.1) {
+                let (at, sign) = if at_end == 1 { (path.len() - 1, 1.) } else { (0, -1.) };
+                // The way of its last metre or two: single edges can be short.
+                let back = |k: &&([i32; 2], f32)| (k.1 - path[at].1).abs() > 1.5;
+                let far = if at_end == 1 { path.iter().rev().find(back) } else { path.iter().find(back) }.unwrap_or(&path[path.len() - 1 - at]);
+                let d = [0, 1].map(|k| (path[at].0[k] - far.0[k]) as f32);
+                let long = d[0].hypot(d[1]);
+                beyond.push(Beyond { from: path[at].0, way: d.map(|v| v / long), run: count(path[at].1), sign });
+            }
         }
     }
-    out
+    (out, beyond)
 }
 
 /// Which way the kerbs run, so that slabs follow the street.
@@ -406,12 +447,14 @@ impl Lanes {
         let rim = Rim::new(asphalt, metres);
         faces.retain(|e| rim.meets(e));
         let faces = joined(faces, metres);
-        let runs = along(&faces, metres);
+        let (runs, beyond) = along(&faces, metres);
         // Where from, how, how far, and metres along at both ends.
         let mut edges: Vec<([f32; 2], f32, f32, [f32; 2])> = faces.iter().zip(runs).map(|([a, b], run)| {
             let d = [(b[0] - a[0]) as f32 * metres, (b[1] - a[1]) as f32 * metres];
             (a.map(|v| v as f32 * metres), d[1].atan2(d[0]), d[0].hypot(d[1]), run)
         }).collect();
+        // Straight on for as far as slabs follow a kerb.
+        edges.extend(beyond.iter().map(|b| (b.from.map(|v| v as f32 * metres), b.way[1].atan2(b.way[0]), 6. * SLAB, [b.run, b.run + b.sign * 6. * SLAB])));
         // One bend of a curve would shift the slabs beyond it. The longest
         // kerbs name the few directions that all others take.
         edges.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)));
@@ -700,6 +743,37 @@ mod tests {
         assert!(fine.ways.iter().all(|w| *w == fine.ways[0]));
     }
 
+    /// Slabs on both sides of a border fit, whatever else of a kerb each tile
+    /// knows, and also where the nearest kerb is in the other one.
+    #[test]
+    fn slabs_go_on_across_a_border() {
+        const M: f32 = 0.0065;
+        const E: i32 = RENDER_EXTENT as i32;
+        // A bent kerb that crosses the border at (E, 30 000), seen by the tile
+        // west of it and by the one east.
+        let line = [[E - 9000, 24_000], [E - 5000, 27_000], [E, 30_000], [E + 4000, 32_400], [E + 7000, 36_000], [E + 11_000, 36_500]];
+        let kerb = |points: &[[i32; 2]], by: i32| {
+            let mut mesh = Triangles::default();
+            for w in points.windows(2) {
+                let first = mesh.vertices.len() as u32;
+                mesh.vertices.extend([(w[0], 0), (w[1], 0), (w[1], 120)].map(|(p, h)| vertex(p[0] - by, p[1], h, [0; 2])));
+                mesh.indices.extend([first, first + 1, first + 2]);
+            }
+            Lanes::new([&mesh].into_iter(), [].into_iter(), M)
+        };
+        let (west, east) = (kerb(&line[..3], 0), kerb(&line[2..], E));
+        for y in [29_000, 29_500, 30_000, 30_300] {
+            let (a, b) = (west.at([E, y]), east.at([0, y]));
+            // The same row, and as far from a joint.
+            assert!(a.2.abs_diff(b.2) <= 3, "{y}: {} and {} cm", a.2, b.2);
+            let joint = |v: u32| { let t = (v as f32 * ALONG / SLAB).fract(); t.min(1. - t) * SLAB };
+            assert!((joint(a.1) - joint(b.1)).abs() < 0.05, "{y}: {} and {} m", joint(a.1), joint(b.1));
+        }
+        // One that crosses the tile has a joint at both ends.
+        let across = kerb(&[[0, 500], [20_000, 900], [E, 300]], 0);
+        for x in [0, E] { let v = across.at([x, if x == 0 { 500 } else { 300 }]).1 as f32 * ALONG / SLAB; assert!((v - v.round()).abs() < 0.02, "{v}"); }
+    }
+
     #[test]
     fn slivers_and_gaps_between_kerbs_are_closed() {
         // 10 m, on from 3 cm beside its end, and 4 m that lie on the first.
@@ -711,9 +785,9 @@ mod tests {
     fn a_ring_of_kerbs_is_counted_once_around() {
         let ring = [[0, 0], [1000, 0], [1000, 1000], [0, 1000]];
         let edges: Vec<Edge> = (0..4).map(|i| [ring[i], ring[(i + 1) % 4]]).collect();
-        let mut runs = along(&edges, 0.01).concat();
+        let mut runs = along(&edges, 0.01).0.concat();
         runs.sort_by(f32::total_cmp);
-        assert_eq!(runs, [0., 10., 10., 20., 20., 30., 30., 40.]);
+        assert_eq!(runs, [0., 10., 10., 20., 20., 30., 30., 40.].map(|v| v + 8. * SLAB));
     }
 
     #[test]

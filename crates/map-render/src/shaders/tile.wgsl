@@ -210,6 +210,8 @@ fn follows(along: f32) -> bool {
 // Rows of slabs follow the kerb round every bend. Farther from it than a
 // sidewalk is wide, a square has rows of its own.
 const WALK: f32 = 3.32;
+// Their length, and that of a kerb stone (pack.rs).
+const SLAB: f32 = 1.25;
 
 fn paving(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
@@ -217,7 +219,7 @@ fn paving(in: TileOut, foot: f32) -> vec3f {
     relief = detail;
     let bent = follows(in.along) && in.aside < WALK;
     let plain = vec2f(dot(p, in.lane), dot(p, vec2f(-in.lane.y, in.lane.x)));
-    let s = slabs(select(plain, vec2f(in.along, in.aside), bent), vec2f(1.25, 0.83), foot);
+    let s = slabs(select(plain, vec2f(in.along, in.aside), bent), vec2f(SLAB, 0.83), foot);
     let stain = 0.20 * patches(p, 2.7, foot) + 0.14 * patches(p, 0.6, foot) + 0.16 * patches(p, 11.0, foot);
     return vec3f(0.262, 0.257, 0.250) * (0.80 + 1.3 * detail + 0.17 * s.y) * (1.0 + stain) * (1.0 - 0.42 * s.x);
 }
@@ -295,8 +297,8 @@ fn ground_albedo(in: TileOut, foot: f32) -> vec3f {
             // Blocks of a metre, each a little different.
             let detail = grain(p, 2.4);
             relief = detail;
-            let along = select(dot(p, in.lane), in.along, follows(in.along)) / 1.05;
-            let joint = (1.0 - smoothstep(0.006, 0.012 + foot, (0.5 - abs(fract(along) - 0.5)) * 1.05)) * min(1.0, 0.02 / foot);
+            let along = select(dot(p, in.lane), in.along, follows(in.along)) / SLAB;
+            let joint = (1.0 - smoothstep(0.006, 0.012 + foot, (0.5 - abs(fract(along) - 0.5)) * SLAB)) * min(1.0, 0.02 / foot);
             return tint(in, vec3f(0.50, 0.455, 0.385)) * (0.72 + 1.3 * detail + 0.14 * hash(vec2f(along, 3.0))) * (1.0 - 0.45 * joint);
         }
         case GRASS: { return grass(p, foot) * select(vec3f(1.0), in.rgb / 0.14, in.kind.y != 0u); }
