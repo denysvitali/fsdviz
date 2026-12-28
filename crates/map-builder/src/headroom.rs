@@ -66,7 +66,10 @@ impl Lid {
         let bin = |v: i32| (v * BINS).div_euclid(RENDER_EXTENT as i32).clamp(0, BINS - 1);
         let place = |p: [i32; 3]| glam::DVec3::new(f64::from(p[0] - from[0]) * metre, f64::from(p[1] - from[1]) * metre, f64::from(p[2] - from[2]) * 1e-3);
         let way = place(to);
-        [from, to].iter().any(|p| self.bins[(bin(p[1]) * BINS + bin(p[0])) as usize].iter().any(|t| {
+        // A diagonal can cross a third bin even when both endpoints
+        // are close together. Include every bin in the probe's bounds.
+        let span = |axis: usize| bin(from[axis].min(to[axis]))..=bin(from[axis].max(to[axis]));
+        span(1).flat_map(|y| span(0).map(move |x| y * BINS + x)).any(|i| self.bins[i as usize].iter().any(|t| {
             let [a, b, c] = t.map(place);
             let (u, v) = (b - a, c - a);
             let n = u.cross(v);
@@ -95,7 +98,7 @@ fn runs(marks: &[bool]) -> Vec<[usize; 2]> {
     out
 }
 
-pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
+pub fn check(roads: &Roads, terrain: &map_core::Ground, local: &Local, tile: &RenderTile) -> Vec<Note> {
     let (ground, roof) = (Lid::new(tile, earth), Lid::new(tile, |m| matches!(m, Material::TunnelLining | Material::Concrete)));
     let walls = Lid::new(tile, |m| earth(m) || matches!(m, Material::TunnelLining | Material::Concrete | Material::Wall | Material::Metal));
     let inside = |p: P| local.owns(p);
@@ -106,7 +109,10 @@ pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
         let length = geom::length(line);
         let places: Vec<(P, P, f64)> = (0..(length / STEP) as usize).filter_map(|k| {
             let (p, along) = geom::at(line, (k as f64 + 0.5) * STEP)?;
-            Some((p, along, geom::value(line, heights, p)))
+            // A sparse line may have both vertices on the banks of a
+            // cutting. Between them the surface follows the cut floor.
+            let h = if tunnel { geom::value(line, heights, p) } else { terrain.floor(p) };
+            Some((p, along, h))
         }).collect();
         let mut worst: BTreeMap<usize, f64> = BTreeMap::new();
         let marks: Vec<bool> = places.iter().enumerate().map(|(k, &(p, along, h))| inside(p) && {
@@ -130,8 +136,18 @@ pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
         for w in all.windows(2) {
             let ((p, along, h), (q, _, g)) = (w[0], w[1]);
             if !inside(p) || !inside(q) { continue; }
-            let shut = [-0.3, 0., 0.3].iter().filter(|side| { let off = along.perp() * (**side * width(p)); walls.between(local.at(p + off, h + EYE), local.at(q + off, g + EYE), metre) }).count();
-            if shut > 1 { out.push(Note { at: p, stage: STAGE, text: format!("{name}: a wall stands across the road") }); }
+            let blocked = |side: f64| {
+                let off = along.perp() * (side * width(p));
+                walls.between(local.at(p + off, h + EYE), local.at(q + off, g + EYE), metre)
+            };
+            // A toll island belongs between lanes. On wide motorways
+            // generic probes can hit two such islands and miss every car.
+            let shut = if !tunnel && road.class == "motorway" && road.lanes >= 3 {
+                (0..road.lanes).any(|k| blocked(0.5 - (f64::from(k) + 0.5) / f64::from(road.lanes)))
+            } else {
+                [-0.3, 0., 0.3].into_iter().filter(|&side| blocked(side)).count() > 1
+            };
+            if shut { out.push(Note { at: p, stage: STAGE, text: format!("{name}: a wall stands across the road") }); }
         }
         if tunnel {
             let tight: Vec<bool> = places.iter().map(|&(p, along, h)| [-0.5, 0.5].iter().any(|side| {
@@ -260,6 +276,23 @@ mod tests {
         assert!(notes.iter().all(|n| n.text.contains("Bridge")));
     }
 
+    #[test]
+    fn a_sparse_road_passes_under_the_bridge_at_floor_height() {
+        let inputs = place(|_| 400., &[("highway=primary", &[[4., 32.], [60., 32.]])]);
+        let (mut roads, terrain) = map_roads::build(&inputs);
+        // Endpoints alone would put the car at the height of the parapet.
+        roads.roads[0].heights.fill(405.);
+        let bounds = [P::ZERO, P::splat(64.)];
+        let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
+        let wall = |height| {
+            let mut concrete = crate::drape::Builder::default();
+            crate::solid::wall(&mut concrete, &local, [P::new(32., 24.), P::new(32., 40.)], [height; 2], [height + 2.; 2], 0);
+            RenderTile { meshes: vec![concrete.finish().encode(Material::Concrete)], ..Default::default() }
+        };
+        assert!(check(&roads, &terrain, &local, &wall(405.)).is_empty());
+        assert!(!check(&roads, &terrain, &local, &wall(400.)).is_empty());
+    }
+
     const ROOF: [Material; 2] = [Material::TunnelLining, Material::Concrete];
 
     #[test]
@@ -267,7 +300,7 @@ mod tests {
         let inputs = place(|_| 400., &[
             ("highway=motorway lanes=3 oneway=yes tunnel=yes", &[[10., 32.], [54., 32.]]),
         ]);
-        let (mut roads, _) = map_roads::build(&inputs);
+        let (mut roads, terrain) = map_roads::build(&inputs);
         roads.decks[0].heights.fill(400.);
         let bounds = [P::ZERO, P::splat(64.)];
         let local = Local { tile: inputs.frame.tile, bounds, rim: bounds, base: 400., grain: [1.; 2] };
@@ -275,7 +308,7 @@ mod tests {
         let strip = [P::new(10., 30.), P::new(54., 30.), P::new(54., 34.), P::new(10., 34.)];
         lining.fan(false, &strip, |p| local.at(p, 405.));
         let tile = RenderTile { meshes: vec![lining.finish().encode(Material::TunnelLining)], ..Default::default() };
-        let notes = check(&roads, &local, &tile);
+        let notes = check(&roads, &terrain, &local, &tile);
         assert!(notes.iter().any(|n| n.text.contains("44 m of tunnel without a roof")), "{notes:?}");
     }
 

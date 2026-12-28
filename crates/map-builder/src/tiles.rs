@@ -428,7 +428,7 @@ impl<'a> World<'a> {
     /// What is wrong above the roads of a finished tile of the finest level.
     pub fn headroom(&self, tile: TileId, made: &RenderTile) -> Vec<map_core::Note> {
         let local = self.local(tile, &Surface { ground: self.ground, stride: 1 });
-        let mut notes = crate::headroom::check(self.roads, &local, made);
+        let mut notes = crate::headroom::check(self.roads, self.ground, &local, made);
         notes.extend(crate::headroom::pavement(self.roads, self.ground, &local, made));
         notes
     }
