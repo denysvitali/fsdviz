@@ -9,6 +9,7 @@ mod hatching;
 mod islands;
 mod junctions;
 mod lines;
+mod motorway;
 mod photo;
 mod rules;
 mod stops;
@@ -29,6 +30,7 @@ struct Scene<'a> {
     roads: &'a Roads,
     tracks: Vec<Option<Track>>,
     junctions: Junctions,
+    motorway: motorway::Network,
     /// Of each road.
     decks: Vec<Option<usize>>,
     countries: Vec<Country>,
@@ -40,7 +42,7 @@ struct Scene<'a> {
 
 impl<'a> Scene<'a> {
     fn new(inputs: &'a Inputs, roads: &'a Roads) -> Self {
-        let tracks: Vec<Option<Track>> = roads.roads.iter().map(|r| Track::new(&r.line)).collect();
+        let mut tracks: Vec<Option<Track>> = roads.roads.iter().map(|r| Track::new(&r.line)).collect();
         let junctions = Junctions::new(&roads.roads, &tracks);
         let mut decks = vec![None; roads.roads.len()];
         for (i, deck) in roads.decks.iter().enumerate() {
@@ -48,7 +50,8 @@ impl<'a> Scene<'a> {
                 if roads.roads[r].structure != Structure::Ground { decks[r] = Some(i); }
             }
         }
-        let countries = tracks.iter().map(|t| t.as_ref().map_or(inputs.country, |t| inputs.country_at(t.at(t.length() / 2., 0.)))).collect();
+        let countries: Vec<_> = tracks.iter().map(|t| t.as_ref().map_or(inputs.country, |t| inputs.country_at(t.at(t.length() / 2., 0.)))).collect();
+        let motorway = motorway::Network::new(&roads.roads, &countries, &junctions, &mut tracks);
         let [lo, hi] = inputs.frame.bounds(inputs.frame.tile);
         let rails = inputs.features.iter().filter(|f| f.tag("railway").is_some()).filter_map(|f| match &f.geometry {
             Geometry::Line(line) => Some(line.iter().map(|n| n.1).collect()),
@@ -58,7 +61,7 @@ impl<'a> Scene<'a> {
             Geometry::Area(area) => Some((area, area.bounds())),
             _ => None,
         }).collect();
-        Self { inputs, roads, rails, houses, tracks, junctions, decks, countries, within: [lo - APRON, hi + APRON] }
+        Self { inputs, roads, rails, houses, tracks, motorway, junctions, decks, countries, within: [lo - APRON, hi + APRON] }
     }
 
     fn near(&self, p: P) -> bool {
@@ -138,7 +141,8 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);
             let path = sight.map_or(vec![], |s| s.like(&line));
-            let left = |s: f64| lines::between(&path, s).unwrap_or(line.left);
+            let left = |s: f64| lines::between(&path, s).unwrap_or_else(|| scene.motorway.offset(i, &line, s));
+            scene.motorway.trim(i, &line, &mut runs);
             if let Some(sight) = sight { runs = sight.open(&line, track.length(), runs, &left); }
             lines::paint(&mut canvas, &scene, i, track, &line, &runs, &left);
         }

@@ -41,6 +41,12 @@ pub fn borders(road: &Road) -> Vec<f64> {
     (0..=road.lanes.max(1)).map(|i| first - lane * f64::from(i)).collect()
 }
 
+/// Leave at least 30 cm between each edge stripe and the asphalt boundary.
+pub fn edges(road: &Road, borders: &[f64]) -> [f64; 2] {
+    let outer = road.width / 2. - 0.3;
+    [outer.min(borders[0]), (-outer).max(borders[borders.len() - 1])]
+}
+
 /// The border between opposite directions, counted from the left.
 pub fn middle(road: &Road) -> Option<u32> {
     (!road.oneway && road.lanes > 1).then(|| if road.forward > 0 { road.lanes.saturating_sub(road.forward) } else { road.lanes / 2 })
@@ -63,8 +69,7 @@ pub fn expected(country: Country, road: &Road) -> Vec<Line> {
     }
     if road.roundabout || borders[0] - borders[1] < 2. { return lines; }
     if rules::fast(road) {
-        let inset = |outer: f64, border: f64| if outer - border < 0.3 { outer - 0.3 } else { border };
-        for left in [inset(road.width / 2., borders[0]), -inset(road.width / 2., -borders[borders.len() - 1])] {
+        for left in edges(road, &borders) {
             lines.push(Line { kind: Marking::Edge, left, dash: None, ..white });
         }
     }
@@ -287,20 +292,23 @@ pub fn between(lefts: &[[f64; 2]], station: f64) -> Option<f64> {
 pub fn paint(canvas: &mut Canvas, scene: &Scene, road: usize, track: &Track, line: &Line, runs: &[Run], left: &dyn Fn(f64) -> f64) {
     let mut runs: Vec<&Run> = runs.iter().collect();
     runs.sort_by_key(|r| r.dash.is_some());
+    let motorway = scene.motorway.origin(road).filter(|_| matches!(line.kind, Marking::Edge | Marking::Lane));
+    let minimum = if motorway.is_some() { 0.05 } else { 0.3 };
     for run in runs {
         let ink = Ink { material: line.material, kind: line.kind, evidence: line.evidence, confidence: 0., deck: scene.decks[road] };
-        // Whole numbers of pieces from the road's start, wherever the run is.
         let (piece, pitch) = run.dash.map_or((PIECE, PIECE), |[on, off]| (on, on + off));
-        for k in (run.from / pitch).floor() as i64..=(run.to / pitch).ceil() as i64 {
-            let start = k as f64 * pitch;
-            let (from, to) = if run.dash.is_some() {
-                // Whole, by the run its middle is in.
+        let phase = if run.dash.is_some() { motorway.unwrap_or_default().rem_euclid(pitch) } else { 0. };
+        for k in ((run.from + phase) / pitch).floor() as i64..=((run.to + phase) / pitch).ceil() as i64 {
+            let start = k as f64 * pitch - phase;
+            // Keep ordinary dashes whole. On a motorway the midpoint may
+            // belong to an adjoining piece, so each paints its own part.
+            let (from, to) = if run.dash.is_some() && motorway.is_none() {
                 if !(run.from..run.to).contains(&(start + piece / 2.)) { continue; }
                 (start.max(0.), (start + piece).min(track.length()))
             } else {
                 (start.max(run.from), (start + piece).min(run.to))
             };
-            if to - from < 0.3 || !scene.near(track.at((from + to) / 2., 0.)) { continue; }
+            if to - from < minimum || !scene.near(track.at((from + to) / 2., 0.)) { continue; }
             let least = if run.dash.is_some() { 0.35 } else { 0. };
             canvas.put(ink, track.ribbon(from, to, line.width, left), least);
         }

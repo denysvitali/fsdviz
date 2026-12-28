@@ -409,3 +409,85 @@ fn bus_arrow_follows_the_outer_kerb_on_a_wide_approach() {
     assert_eq!(arrows[0].material, Material::PaintYellow);
     assert!((arrows[0].polygon.centroid().y - 6.2).abs() < 0.25);
 }
+
+fn motorway(line: &[[f64; 2]], link: bool) -> Road {
+    let (class, lanes, width) = if link { ("motorway_link", 1, 4.) } else { ("motorway", 2, 7.5) };
+    Road { class: class.into(), lanes, forward: lanes, width, oneway: true, speed: 100, ..road(line) }
+}
+
+#[test]
+fn swiss_motorway_dashes_survive_cuts_in_paint_and_in_gaps() {
+    // Start in the middle of the chain in storage order. The first dash
+    // spans three pieces and the last ends just inside a new piece.
+    let mut pieces: Vec<_> = [0., 2., 4., 11., 23.8, 45.].windows(2)
+        .map(|w| motorway(&[[w[0], 0.], [w[1], 0.]], false)).collect();
+    pieces.rotate_left(2);
+    let roads = town(pieces, vec![]);
+    let m = build(&inputs(Country::CH), &roads);
+    check(&m, &roads);
+    let lanes = of(&m, Marking::Lane);
+    for k in 0..450 {
+        let x = (f64::from(k) + 0.5) / 10.;
+        assert_eq!(lanes.iter().any(|p| p.polygon.contains(P::new(x, 0.))), x % 18. < 6., "at {x}");
+    }
+}
+
+#[test]
+fn split_motorway_and_link_edges_meet_on_bends() {
+    for link in [false, true] {
+        let a = motorway(&[[-24.15, 0.], [0., 0.]], link);
+        let mut b = motorway(&[[0., 0.], [36., 9.]], link);
+        b.width += 0.4;
+        let roads = town(vec![a, b], vec![]);
+        let m = build(&inputs(Country::CH), &roads);
+        check(&m, &roads);
+        let edges = of(&m, Marking::Edge);
+        for sign in [-1., 1.] {
+            let y = sign * if link { 1.7 } else { 3.45 };
+            let x = -y * 9. / (36. + 36_f64.hypot(9.));
+            for d in [-0.08, 0.08] {
+                assert!(edges.iter().any(|p| p.polygon.contains(P::new(x + d, y))), "{link} {sign} {d}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ramp_edges_stop_at_the_motorway_on_entry_and_exit() {
+    for direction in [-1., 1.] {
+        for side in [-1., 1.] {
+            let main = |a, b| motorway(&[[direction * a, 0.], [direction * b, 0.]], false);
+            let link = |a, b| motorway(&[[direction * a, side * a / 4.], [direction * b, side * b / 4.]], true);
+            let mut pieces = vec![main(-20., 0.), main(0., 12.), main(12., 60.), link(0., 10.), link(10., 60.)];
+            if direction < 0. {
+                for piece in &mut pieces {
+                    piece.line.reverse();
+                    std::mem::swap(&mut piece.from, &mut piece.to);
+                }
+            }
+            let roads = town(pieces, vec![]);
+            let m = build(&inputs(Country::CH), &roads);
+            check(&m, &roads);
+            let at = |kind, x, y| of(&m, kind).iter().any(|p| p.polygon.contains(P::new(direction * x, side * y)));
+            assert!(at(Marking::Edge, 3., 3.45) && at(Marking::Edge, 26., 3.45));
+            assert!(!at(Marking::Edge, 14., 3.45) && at(Marking::Edge, 14., -3.45));
+            assert!(!at(Marking::Edge, 4., 1. + 1.7 * 1.0625_f64.sqrt()));
+            for sign in [-1., 1.] { assert!(at(Marking::Edge, 30., 7.5 + sign * 1.7 * 1.0625_f64.sqrt())); }
+            assert!(at(Marking::Lane, 1., 0.) && !at(Marking::Lane, 9., 0.));
+        }
+    }
+}
+
+#[test]
+fn motorway_phase_stops_at_ambiguous_forks_and_country_rules_are_local() {
+    let incoming = motorway(&[[-10., 0.], [0., 0.]], false);
+    let onward = motorway(&[[0., 0.], [40., 0.]], false);
+    let branch = motorway(&[[0., 0.], [40., -16.]], false);
+    let starts_with_dash = |country, roads| {
+        let m = build(&inputs(country), &town(roads, vec![]));
+        of(&m, Marking::Lane).iter().any(|p| p.polygon.contains(P::new(1., 0.)))
+    };
+    assert!(!starts_with_dash(Country::CH, vec![incoming.clone(), onward.clone()]));
+    assert!(starts_with_dash(Country::DE, vec![incoming.clone(), onward.clone()]));
+    assert!(starts_with_dash(Country::CH, vec![incoming, onward, branch]));
+}

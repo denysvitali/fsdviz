@@ -27,6 +27,18 @@ impl Track {
         Some(Self { points, stations, mitres })
     }
 
+    /// Share the mitre an unsplit bend would have had.
+    pub fn join(&mut self, next: &mut Self) -> bool {
+        let end = self.points.len() - 1;
+        let a = self.mitres[end];
+        let b = next.mitres[0];
+        if a.dot(b) < 0.85 || self.points[end].distance(next.points[0]) > 0.01 { return false; }
+        let m = (a + b) / (1. + a.dot(b));
+        self.mitres[end] = m;
+        next.mitres[0] = m;
+        true
+    }
+
     pub fn bounds(&self) -> [P; 2] {
         map_core::geom::bounds(&self.points)
     }
