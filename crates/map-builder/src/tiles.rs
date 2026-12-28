@@ -1,6 +1,6 @@
 //! One unit's world as tiles.
 use crate::drape::{cells, Builder, Local, Surface};
-use crate::solid::{self, mesh, Meshes};
+use crate::solid::{self, landmarks::Landmarks, mesh, Meshes};
 use map_core::geom::{offset, stroke, Cap, Rows};
 use map_core::{Environment, Evidence, Geometry, Ground, Inputs, Markings, Marking, Material, Model, Polygon, Prop, Roads, Shape, Structure, P, RAISED};
 use map_format::mesh::Copy;
@@ -60,6 +60,7 @@ pub struct World<'a> {
     hoods: Vec<Shape>,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
+    pub landmarks: Landmarks,
 }
 
 /// Narrower than anyone plants: where a surveyed kerb and a road's assumed
@@ -87,13 +88,15 @@ fn gaps(paved: &Shape, taken: &Shape) -> Shape {
 }
 
 impl<'a> World<'a> {
-    pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a Environment) -> Self {
+    pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a mut Environment) -> Self {
+        let landmarks = Landmarks::place(&inputs.frame, &mut environment.buildings);
         let surface = Surface { ground, stride: 1 };
         let hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
         let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
+        let paved = landmarks.paving(paved, &environment.buildings);
         let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
         // By quarters, and only then anything slow: overlays and buffers take
         // much longer the more there is.
@@ -136,7 +139,7 @@ impl<'a> World<'a> {
             }));
             (t, Cover { ground: layers, cuts })
         }).collect();
-        Self { inputs, roads, ground, markings, environment, covers, hoods, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, landmarks, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -175,8 +178,9 @@ impl<'a> World<'a> {
                 }
             }
         }
+        self.landmarks.draw(&mut meshes, &local, &surface, &self.environment.buildings);
         for b in &self.environment.buildings {
-            if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
+            if local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
         }
         let roofs: Vec<_> = self.roads.decks.iter().zip(&self.hoods).filter(|r| !r.1.is_empty()).collect();
         for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b, &roofs); }
@@ -231,7 +235,8 @@ impl<'a> World<'a> {
             let out = mesh(&mut meshes, Material::Asphalt);
             cells(&deck.outline.and(&local.shape()), local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, deck.height(p))));
         }
-        let mut buildings: Vec<_> = self.environment.buildings.iter().filter(|b| b.polygon.area() > 25. && local.owns(b.polygon.centroid()))
+        self.landmarks.draw(&mut meshes, &local, &surface, &self.environment.buildings);
+        let mut buildings: Vec<_> = self.environment.buildings.iter().filter(|b| b.polygon.area() > 25. && local.owns(b.polygon.centroid()) && !self.landmarks.replaces(b))
             .map(|b| (local.part(b.polygon.centroid()), b)).collect();
         buildings.sort_by_key(|b| b.0);
         for (part, b) in buildings {
@@ -636,8 +641,8 @@ mod tests {
     fn build(inputs: &Inputs) -> (Roads, Ground, Environment, Vec<(TileId, Faces)>) {
         let (roads, mut ground) = map_roads::build(inputs);
         let markings = map_markings::build(inputs, &roads);
-        let environment = map_environment::build(inputs, &roads, &mut ground);
-        let world = World::new(inputs, &roads, &ground, &markings, &environment);
+        let mut environment = map_environment::build(inputs, &roads, &mut ground);
+        let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
         let tiles = inputs.frame.tile.descendants(16).map(|id| {
             let (tile, [lo, hi]) = (world.detail(id), inputs.frame.bounds(id));
             let scale = (hi.x - lo.x) / map_format::RENDER_EXTENT;
@@ -726,8 +731,8 @@ mod tests {
         }
         let (roads, mut ground) = map_roads::build(&town);
         let markings = map_markings::build(&town, &roads);
-        let environment = map_environment::build(&town, &roads, &mut ground);
-        let world = World::new(&town, &roads, &ground, &markings, &environment);
+        let mut environment = map_environment::build(&town, &roads, &mut ground);
+        let world = World::new(&town, &roads, &ground, &markings, &mut environment);
         // Shares of the unit, seen from above.
         let areas = |tile: &RenderTile, share: f64| -> BTreeMap<Material, f64> {
             tile.meshes.iter().filter(|m| !matches!(m.kind(), Material::Facade | Material::RoofTile | Material::RoofFlat | Material::Concrete | Material::Wall)).map(|m| {

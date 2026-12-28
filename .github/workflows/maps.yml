@@ -20,7 +20,7 @@ on:
   schedule:
     - cron: "17 3 * * 1"
   pull_request:
-    paths: ["scripts/maps-*", "crates/**", "proto/**", "regions/**", "Cargo.*", ".github/workflows/maps.yml"]
+    paths: ["scripts/maps-*", "assets/landmarks/**", "crates/**", "proto/**", "regions/**", "Cargo.*", ".github/workflows/maps.yml"]
   push:
     branches: [main]
 
@@ -62,7 +62,7 @@ jobs:
         run: |
           changed=true
           if [ "$GITHUB_EVENT_NAME" = push ] && files="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RANGE" --jq '.files[].filename')"; then
-            grep -qE '^(crates/|proto/|regions/|Cargo\.|\.github/workflows/maps\.yml|scripts/maps-)' <<< "$files" || changed=false
+            grep -qE '^(crates/|assets/landmarks/|proto/|regions/|Cargo\.|\.github/workflows/maps\.yml|scripts/maps-)' <<< "$files" || changed=false
           fi
           echo "changed=$changed" | tee -a "$GITHUB_OUTPUT"
 

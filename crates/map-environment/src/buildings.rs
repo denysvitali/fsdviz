@@ -85,6 +85,10 @@ fn is_house(usage: &str) -> bool {
     matches!(usage, "house" | "detached" | "semidetached_house" | "bungalow" | "villa" | "cabin" | "farm" | "terrace")
 }
 
+fn is_canopy(usage: &str) -> bool {
+    matches!(usage, "roof" | "carport" | "canopy")
+}
+
 fn is_small(usage: &str) -> bool {
     matches!(usage, "garage" | "garages" | "shed" | "hut" | "kiosk" | "service" | "toilets" | "container" | "carport" | "bunker" | "sty" | "boathouse" | "transformer_tower")
 }
@@ -187,6 +191,9 @@ fn register(inputs: &Inputs, volumes: &mut [Volume]) {
         if let (Geometry::Point(p), true) = (&f.geometry, f.is("survey:register", "building")) { entries.push(*p, i as u32); }
     }
     for v in volumes.iter_mut().filter(|v| v.under.is_none() && !v.tags.contains_key("building:part")) {
+        // A register point under a canopy belongs to the structure
+        // below it. Its storey count says nothing about the canopy.
+        if is_canopy(v.usage()) { continue; }
         let [lo, hi] = v.polygon.bounds();
         let mut inside: Vec<&Feature> = entries.within((lo + hi) / 2., lo.distance(hi) / 2.).filter(|e| v.polygon.contains(e.0))
             .map(|e| &inputs.features[e.1 as usize]).collect();
@@ -274,7 +281,7 @@ fn describe(inputs: &Inputs, v: &Volume, near: Option<f64>) -> Building {
     let compact = v.polygon.rings.len() == 1 && ring_area(&v.polygon.rings[0]) > 0.7 * size.x * size.y;
     let base = v.base();
     let church = matches!(usage, "church" | "chapel" | "cathedral" | "monastery" | "bell_tower" | "campanile" | "mosque" | "synagogue" | "temple");
-    let canopy = matches!(usage, "roof" | "carport" | "canopy");
+    let canopy = is_canopy(usage);
     let small = is_small(usage) || area < 28.;
     let storey = match usage {
         "retail" | "supermarket" | "commercial" | "office" | "school" | "university" | "hospital" | "civic" | "public" | "government" => 3.5,
@@ -576,6 +583,16 @@ mod tests {
         assert_eq!((b[1].height, b[1].wall_rgb, b[1].roof), (31., 0x808080, Roof::Flat));
         assert!(b[2].min_height >= HEADROOM && b[2].levels == 0 && b[2].height > b[2].min_height);
         assert_eq!(b[2].height_evidence, Evidence::Inferred);
+    }
+
+    #[test]
+    fn the_storeys_of_a_register_entry_do_not_raise_its_canopy() {
+        let mut entry = feature(2, &[("survey:register", "building"), ("building:levels", "5")], [0.; 4]);
+        entry.geometry = Geometry::Point(P::new(8., 4.));
+        let roof = feature(1, &[("building", "roof")], [0., 0., 16., 8.]);
+        let b = run(vec![roof, entry], Shape::default());
+        assert_eq!(b[0].height, 3.2);
+        assert_eq!(b[0].height_evidence, Evidence::Inferred);
     }
 
     #[test]

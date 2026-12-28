@@ -61,9 +61,10 @@ pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> 
     let t_roads = lap();
     let markings = map_markings::build(inputs, &roads);
     let t_paint = lap();
-    let environment = map_environment::build(inputs, &roads, &mut ground);
+    let mut environment = map_environment::build(inputs, &roads, &mut ground);
     let t_env = lap();
-    let world = World::new(inputs, &roads, &ground, &markings, &environment);
+    let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
+    for name in world.landmarks.names() { eprintln!("{}: {name}", inputs.frame.tile); }
     let entry = |tile: RenderTile| -> Result<TileEntry> {
         let [min_cm, max_cm] = tiles::range(&tile);
         Ok(TileEntry { z: tile.z, x: tile.x, y: tile.y, render: Some(store.put(&tile)?), min_cm, max_cm, ..Default::default() })
@@ -81,7 +82,7 @@ pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> 
     let [measured, zebras] = world.zebras();
     let report = format!(
         "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {} roads without headroom · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
-        roads.roads.len(), world.marks(Marking::Lane), environment.buildings.len(), environment.props.len(), flaws.len(), lap(),
+        roads.roads.len(), world.marks(Marking::Lane), world.environment.buildings.len(), world.environment.props.len(), flaws.len(), lap(),
     );
     Ok((out, report))
 }
@@ -117,7 +118,12 @@ impl Job<'_> {
             });
             ids.push(s.id.clone());
         }
+        for s in crate::solid::landmarks::Landmarks::sources(library.units()) {
+            ids.push(s.id.clone());
+            sources.insert(s.id.clone(), s);
+        }
         ids.sort();
+        ids.dedup();
         let units: BTreeSet<TileId> = library.units().iter().copied().collect();
         let mut tasks: Vec<Task> = units.iter().map(|&u| Task::Unit(u)).collect();
         for &far in library.backdrop() {

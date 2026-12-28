@@ -7,6 +7,7 @@ flowchart LR
   P[providers] --> I[map-ingest] --> R[map-roads]
   R --> M[map-markings] --> B[map-builder]
   R --> E[map-environment] --> B
+  L[landmark catalogue] --> B
   B --> S[(objects + snapshot)]
   S --> T[map-runtime] --> D[map-render] --> X[Explore, Inspector, native]
   D --> C[replay, car pane]
@@ -58,6 +59,20 @@ Trees come from laser scans where `scan` in the region file names one: [scan.rs]
 What a rule derives from mapped things is `INFERRED`, what is merely plausible `PROCEDURAL`: the car leaves that out. To see it from above run `cargo run --release -p map-environment --example environment`.
 
 To add a region write its TOML file and check each provider's coverage and licence. City names and coordinates don't belong in code.
+
+## Landmarks
+
+The [catalogue](../assets/landmarks/catalog.rs) holds the location, OSM parts and model of each landmark. Ordinary buildings still use the façade generator. Each model goes into one z16 tile and the matching part of the z14 overview. The replay, car and explorer read the same compressed triangles. No client needs the source assets.
+
+- The Cattaneo lift pavilion and Lugano Centro bus station use [custom geometry](../crates/map-builder/src/solid/landmarks/canopies.rs) fitted to the mapped roof. Their heights and clearances use swissSURFACE3D. The [architect’s description](https://botta.ch/it/CITT%C3%80%20E%20TERRITORIO?idx=3) informs the structure of the terminal.
+- LAC, Zürich HB and the Landesmuseum use edited [swissBUILDINGS3D 3.0](https://www.swisstopo.admin.ch/en/landscape-model-swissbuildings3d-3-0-beta) surfaces from [CityGML](https://data.geo.admin.ch/api/stac/v0.9/collections/ch.swisstopo.swissbuildings3d_3_0), [© swisstopo](https://www.swisstopo.admin.ch/en/terms-of-use-free-geodata-and-geoservices). The OBJ headers identify each sheet, year and building. The roofs and walls follow the survey. Colours, glazing and smaller architectural details are interpretations. The render mesh replaces the generated exterior. The semantic map keeps the individual OSM footprints and passages.
+
+### Add a model
+
+1. Put a redistributable, triangulated OBJ in `assets/landmarks/`. Use local metres east, north, up. Record the source and edition in the header. For a Swiss survey, transform LV95 to WGS84 and account for grid north before subtracting the origin in the map frame.
+2. Export plain `v x y z` and counterclockwise `f a b c` triangles with positive, one-based position indices. Select a finish with `usemtl wall_ceba9b`, using `wall`, `stone`, `metal` or `roof` and six sRGB hex digits. Put the full silhouette first. Optional `g detail` starts the close-up faces, such as windows and trim. Omit normals, UVs and library references. The [reader](../crates/map-builder/src/solid/landmarks/obj.rs) rejects unsupported records.
+3. Add a catalogue entry with the origin in degrees latitude, longitude and metres above sea level, all OSM way or relation IDs to replace, and a credit for the snapshot. Set `paved` only for a paved space under the footprint. Check the semantic volumes in the inspector. A station may have several parts and a separate platform roof. Missing parts or a mismatched extent leave the generated buildings in place.
+4. Run `cargo test -p map-builder landmarks`, rebuild the region and check the landmark names in the build log. Inspect both resolutions and the street approaches. Changes to the catalogue or included models invalidate the compiler cache. Publish the affected regions as in [Releases](#releases).
 
 ## Look at it
 

@@ -181,8 +181,8 @@ mod tests {
     fn built(inputs: &Inputs, look: impl Fn(&Roads, &dyn Fn(P, f64, &[Material]) -> Vec<f64>)) -> Vec<Note> {
         let (roads, mut ground) = map_roads::build(inputs);
         let markings = map_markings::build(inputs, &roads);
-        let environment = map_environment::build(inputs, &roads, &mut ground);
-        let world = World::new(inputs, &roads, &ground, &markings, &environment);
+        let mut environment = map_environment::build(inputs, &roads, &mut ground);
+        let world = World::new(inputs, &roads, &ground, &markings, &mut environment);
         let tiles: Vec<_> = inputs.frame.tile.descendants(16).map(|t| (t, world.detail(t))).collect();
         look(&roads, &|p, h, of| {
             let (t, tile) = tiles.iter().find(|(t, _)| world.frame_of(*t).owns(p)).expect("in the unit");

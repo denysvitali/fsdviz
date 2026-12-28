@@ -121,7 +121,9 @@ fn furniture(site: &Site, out: &mut Vec<Prop>) {
     let stop = |f: &Feature| yes(f, "shelter") && (f.is("highway", "bus_stop") || f.is("public_transport", "platform"));
     for f in features.iter().filter(|f| shelter(f)).chain(features.iter().filter(|f| stop(f))) {
         let Some(p) = place(f).filter(|_| !hidden(f)) else { continue };
-        if shelters.any(p, 14.) { continue; }
+        // A covered platform already has its shelter. Do not put a
+        // second, freestanding one underneath the mapped roof.
+        if shelters.any(p, 14.) || site.solids.containing(p).into_iter().any(|i| site.buildings[i as usize].usage == "roof") { continue; }
         let Some(q) = site.beside(p, 1.6, 3.5) else { continue };
         let d = f.tag("direction").and_then(direction).map(|a| P::new(a.sin(), a.cos())).or_else(|| site.to_road(q, 25.));
         let Some(d) = d.filter(|&d| fits(site, q, d, 3.2, 1.4, 2.5)) else { continue };

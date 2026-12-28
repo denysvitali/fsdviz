@@ -6,6 +6,8 @@ use map_format::mesh::Vertex;
 use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
 
+pub mod landmarks;
+
 pub type Meshes = BTreeMap<i32, Builder>;
 
 pub fn mesh(meshes: &mut Meshes, material: Material) -> &mut Builder {
@@ -640,7 +642,7 @@ mod tests {
     use map_core::{Evidence, Ground, Id, Terrain};
     use map_format::TileId;
 
-    fn house(roof: Roof) -> Building {
+    pub(super) fn house(roof: Roof) -> Building {
         Building {
             id: Id(1), polygon: Polygon::rectangle([P::new(10., 10.), P::new(30., 20.)]), height: 12., min_height: 0., levels: 3,
             roof, roof_height: 4., wall_rgb: 0xd0c0a0, roof_rgb: 0x904030, front: map_core::Front::Stucco, usage: "house".into(), height_evidence: Evidence::Mapped,
