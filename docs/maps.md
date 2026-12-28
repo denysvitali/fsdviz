@@ -21,6 +21,7 @@ flowchart LR
 - **Placement**: tiles hang on their four corners on the WGS84 ellipsoid ([geo.rs](../crates/map-format/src/geo.rs)). Neighbours share corners, so there is no seam and no drift over any distance.
 - **Ground**: heights on a global z22 grid. All that lies on the ground is cut along its triangles ([ground.rs](../crates/map-core/src/ground.rs)), so surfaces meet without cracks.
 - **Cuts**: one height per node, some 7 m apart, can't hold two levels side by side. A road with a step beside it (a ramp, a terrace, a road under a wall) lies on a sheet of its own on the same nodes, and leaves a hole in the ground ([grade.rs](../crates/map-roads/src/grade.rs)). The builder puts walls between the two. Ask `Ground::floor` where one stands and `Ground::at` for the ground beside.
+- **Tunnels**: whatever OpenStreetMap calls one (`tunnel`, `covered` below ground, `location=underground`) has a roof from mouth to mouth, unless `cutting` says open. A negative `layer` alone doesn't make one: it is often on the open road below a bridge. [`Bore`](../crates/map-core/src/world.rs) alone knows the room in a tunnel and what lies on it, for the roads as for the builder. Where the depth it asks for has no room, the ceiling comes down and then the roof shows above the ground. [headroom.rs](../crates/map-builder/src/headroom.rs) looks along every road of a finished tile for ground on it, missing roofs and walls in its way.
 - **Dependencies**: `viewer/` keeps its own lockfile and may use `map-format`, `map-runtime` and `map-render`. The compiler's libraries can't reach the car.
 - **Evidence**: every feature says whether it was surveyed, detected, mapped, inferred or made up. Don't show an inferred one as measured.
 
@@ -178,7 +179,7 @@ Maps: drop ch-lugano
 Maps: rollback 2a80fc209963c844e354
 ```
 
-It builds the regions, joins them with the published ones, checks the result, moves the rolling channel and redeploys the site. A mistake in the line fails the run, and nothing changes. So does a broken tile. Local flaws (△ in the run's summary), such as a small step between two tiles, are only listed, up to one in a hundred tiles. [maps-plan.mjs](../scripts/maps-plan.mjs) reads it. A run by hand does the same. The weekly run only builds and checks.
+It builds the regions, joins them with the published ones, checks the result, moves the rolling channel and redeploys the site. A mistake in the line fails the run, and nothing changes. So does a broken tile. Local flaws (△ in the run's summary), such as a small step between two tiles, are only listed, up to one in a hundred tiles. So are roads with something in the way (`headroom`), up to one in four. [maps-plan.mjs](../scripts/maps-plan.mjs) reads it. A run by hand does the same. The weekly run only builds and checks.
 
 - `parts = 12` in a region's file cuts it into as many jobs. `map build ch-ticino-south@3/12` builds one of them.
 - Regions that weren't rebuilt keep their objects. The last two snapshots stay, as a release file may not pass 2 GB.

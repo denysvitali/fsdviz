@@ -57,7 +57,7 @@ pub struct World<'a> {
     pub environment: &'a Environment,
     /// For each z16 tile.
     covers: BTreeMap<TileId, Cover>,
-    cuttings: Vec<Shape>,
+    hoods: Vec<Shape>,
     trams: Vec<Tram>,
     around: solid::Around<'a>,
 }
@@ -89,10 +89,10 @@ fn gaps(paved: &Shape, taken: &Shape) -> Shape {
 impl<'a> World<'a> {
     pub fn new(inputs: &'a Inputs, roads: &'a Roads, ground: &'a Ground, markings: &'a Markings, environment: &'a Environment) -> Self {
         let surface = Surface { ground, stride: 1 };
-        let cuttings: Vec<Shape> = roads.decks.iter().map(|d| solid::cutting(d, &surface)).collect();
+        let hoods: Vec<Shape> = roads.decks.iter().map(|d| solid::hood(d, &surface)).collect();
         let solid = environment.buildings.iter().filter(|b| b.min_height < 0.5).map(|b| &b.polygon);
         let taken = Shape(solid.chain(environment.water.iter().flat_map(|w| &w.0.0)).cloned().collect());
-        let open = Shape(cuttings.iter().flat_map(|c| c.0.iter().cloned()).collect());
+        let open = Shape(hoods.iter().flat_map(|c| c.0.iter().cloned()).collect());
         let paved = Shape(roads.sidewalk.0.iter().chain(&roads.island.0).cloned().collect());
         let whole: Vec<Shape> = [open, taken, paved, roads.asphalt.clone()].into_iter().chain(environment.land.iter().rev().map(|l| l.1.clone())).collect();
         // By quarters, and only then anything slow: overlays and buffers take
@@ -114,7 +114,7 @@ impl<'a> World<'a> {
             let kerbs = walks.and(&asphalt.buffer(0.15));
             let within = |area: &Shape| -> Layers {
                 vec![
-                    // The cuttings themselves: nothing, so that the tunnel shows.
+                    // The hoods themselves: nothing, so that the tunnel shows.
                     (Material::Unspecified, 0., open.and(area)),
                     (Material::Asphalt, 0., asphalt.minus(open).and(area)),
                     (Material::Kerb, RAISED, kerbs.and(area)),
@@ -136,7 +136,7 @@ impl<'a> World<'a> {
             }));
             (t, Cover { ground: layers, cuts })
         }).collect();
-        Self { inputs, roads, ground, markings, environment, covers, cuttings, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
+        Self { inputs, roads, ground, markings, environment, covers, hoods, trams: trams(inputs), around: solid::Around::new(inputs, &environment.buildings, [&roads.asphalt, &roads.sidewalk]) }
     }
 
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
@@ -154,7 +154,7 @@ impl<'a> World<'a> {
         let cover = &self.covers[&tile];
         let walks = Rows::new(&Shape(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground]).flat_map(|l| l[WALKS].2.0.iter().cloned()).collect()));
         solid::retain(&mut meshes, &local, &surface, self.roads, |p| if walks.contains(p) { RAISED } else { 0. });
-        for (deck, open) in self.roads.decks.iter().zip(&self.cuttings) {
+        for (deck, open) in self.roads.decks.iter().zip(&self.hoods) {
             solid::deck(&mut meshes, &local, &surface, deck, open, &self.roads.decks);
         }
         let area = local.shape();
@@ -344,7 +344,7 @@ impl<'a> World<'a> {
                 let below = |p: P| {
                     let on = |shape: &Shape| [0., 0.5, 1.].iter().any(|&t| shape.contains(w[0].lerp(w[1], t)));
                     let cuts = self.ground.cuts.iter().filter(|c| map_core::geom::overlaps(c.bounds, [p - 9., p + 9.]) && [0., 0.5, 1.].iter().any(|&t| c.rows.contains(w[0].lerp(w[1], t)))).map(|c| c.at(self.ground, p));
-                    let decks = self.roads.decks.iter().zip(&self.cuttings).filter(|d| on(d.1)).map(|d| d.0.height(p));
+                    let decks = self.roads.decks.iter().zip(&self.hoods).filter(|d| on(d.1)).map(|d| d.0.height(p));
                     cuts.chain(decks).fold(surface.at(p), f64::min)
                 };
                 let h = [0, 1].map(|k| below(w[k]).min(levels[k]) - 0.05);
@@ -375,6 +375,16 @@ impl<'a> World<'a> {
             });
         }
         pack(local, meshes, copies)
+    }
+
+    #[cfg(test)]
+    pub fn frame_of(&self, tile: TileId) -> Local {
+        self.local(tile, &Surface { ground: self.ground, stride: 1 })
+    }
+
+    /// What is wrong above the roads of a finished tile of the finest level.
+    pub fn headroom(&self, tile: TileId, made: &RenderTile) -> Vec<map_core::Note> {
+        crate::headroom::check(self.roads, &self.local(tile, &Surface { ground: self.ground, stride: 1 }), made)
     }
 
     /// What the car reads.
@@ -456,7 +466,7 @@ impl<'a> World<'a> {
 
     /// Where it came from. `dataset` maps the inputs' sources to the
     /// snapshot's.
-    pub fn debug(&self, dataset: &[u32]) -> proto::DebugTile {
+    pub fn debug(&self, dataset: &[u32], flaws: &[map_core::Note]) -> proto::DebugTile {
         let frame = &self.inputs.frame;
         let unit = |p: P| frame.fraction(p).map(|v| (v * SEMANTIC_EXTENT).round() as i32);
         let inside = |p: P| frame.fraction(p).iter().all(|v| (0. ..1.).contains(v));
@@ -474,7 +484,7 @@ impl<'a> World<'a> {
         for r in &self.roads.roads { add(r.id, &r.line, r.width_evidence, 0.); }
         for (site, c) in self.roads.sites.iter().zip(&self.markings.crossings) { add(site.id, &[c.at], c.evidence, c.confidence); }
         for b in &self.environment.buildings { add(b.id, &b.polygon.rings[0], b.height_evidence, 0.); }
-        let notes = self.roads.notes.iter().chain(&self.markings.notes).chain(&self.environment.notes);
+        let notes = self.roads.notes.iter().chain(&self.markings.notes).chain(&self.environment.notes).chain(flaws);
         out.notes = notes.filter(|n| inside(n.at)).map(|n| {
             let [x, y] = unit(n.at);
             proto::Note { x, y, stage: n.stage.into(), text: n.text.clone() }

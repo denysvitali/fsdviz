@@ -1,0 +1,255 @@
+//! Looks up from every road in a finished tile: nothing of the ground may lie
+//! on a road in the open, every tunnel has a roof and room for its lanes, and
+//! nothing stands across a road. Whatever stage went wrong, it shows here.
+use crate::drape::Local;
+use map_core::{geom, Note, Road, Roads, Structure, P};
+use map_format::proto::{Material, RenderTile};
+use map_format::RENDER_EXTENT;
+use std::collections::BTreeMap;
+
+pub const STAGE: &str = "headroom";
+
+/// Metres between two places on a road, and how many of them in a row count.
+const STEP: f64 = 2.;
+const FEWEST: usize = 3;
+/// Ground this far above a road lies on it, metres.
+const ABOVE: f64 = 0.5;
+/// Where the ceiling of a tunnel can be.
+const CEILING: [f64; 2] = [1.9, 9.];
+/// Where a wall across a road is looked for, metres above it.
+const EYE: f64 = 1.4;
+/// Bins along a tile's edge.
+const BINS: i32 = 64;
+
+fn earth(m: Material) -> bool {
+    use Material::*;
+    matches!(m, Land | Grass | Woodland | Farmland | Sand | Rock | Gravel | Ballast | Pitch)
+}
+
+/// Triangles by where they lie, in the tile's units.
+struct Lid {
+    bins: Vec<Vec<[[i32; 3]; 3]>>,
+}
+
+impl Lid {
+    fn new(tile: &RenderTile, of: impl Fn(Material) -> bool) -> Self {
+        let mut bins = vec![vec![]; (BINS * BINS) as usize];
+        let bin = |v: i32| (v * BINS).div_euclid(RENDER_EXTENT as i32).clamp(0, BINS - 1);
+        for mesh in tile.meshes.iter().filter(|m| of(m.kind())) {
+            let Ok(t) = mesh.decode() else { continue };
+            for f in t.indices.chunks_exact(3) {
+                let corners = [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at);
+                let [lo, hi] = [0, 1].map(|side| [0, 1].map(|k| { let v = corners.map(|c| c[k]); bin(if side == 0 { v.into_iter().min().unwrap_or(0) } else { v.into_iter().max().unwrap_or(0) }) }));
+                for y in lo[1]..=hi[1] { for x in lo[0]..=hi[0] { bins[(y * BINS + x) as usize].push(corners); } }
+            }
+        }
+        Self { bins }
+    }
+
+    /// Metres from a place up to each triangle above or below it.
+    fn over(&self, [x, y, h]: [i32; 3]) -> impl Iterator<Item = f64> + '_ {
+        let bin = |v: i32| (v * BINS).div_euclid(RENDER_EXTENT as i32).clamp(0, BINS - 1);
+        self.bins[(bin(y) * BINS + bin(x)) as usize].iter().filter_map(move |t| {
+            let [a, b, c] = t.map(|c| [f64::from(c[0] - x), f64::from(c[1] - y), f64::from(c[2] - h)]);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            // Upright ones hide nothing.
+            if area.abs() < 40. { return None; }
+            let w = [b[0] * c[1] - b[1] * c[0], c[0] * a[1] - c[1] * a[0], a[0] * b[1] - a[1] * b[0]].map(|v| v / area);
+            w.iter().all(|w| *w >= 0.).then(|| (w[0] * a[2] + w[1] * b[2] + w[2] * c[2]) * 1e-3)
+        })
+    }
+}
+
+impl Lid {
+    /// Whether a triangle stands between two places near each other.
+    fn between(&self, from: [i32; 3], to: [i32; 3], metre: f64) -> bool {
+        let bin = |v: i32| (v * BINS).div_euclid(RENDER_EXTENT as i32).clamp(0, BINS - 1);
+        let place = |p: [i32; 3]| glam::DVec3::new(f64::from(p[0] - from[0]) * metre, f64::from(p[1] - from[1]) * metre, f64::from(p[2] - from[2]) * 1e-3);
+        let way = place(to);
+        [from, to].iter().any(|p| self.bins[(bin(p[1]) * BINS + bin(p[0])) as usize].iter().any(|t| {
+            let [a, b, c] = t.map(place);
+            let (u, v) = (b - a, c - a);
+            let n = u.cross(v);
+            // Upright: floors and ceilings are looked for elsewhere.
+            if n.z.abs() > 0.5 * n.length() { return false; }
+            let slant = n.dot(way);
+            if slant.abs() < 1e-9 { return false; }
+            let s = n.dot(a) / slant;
+            if !(0. ..=1.).contains(&s) { return false; }
+            let q = way * s - a;
+            let area = n.length_squared();
+            let (i, j) = (q.cross(v).dot(n) / area, u.cross(q).dot(n) / area);
+            i >= 0. && j >= 0. && i + j <= 1.
+        }))
+    }
+}
+
+/// Runs of `true` that are long enough, by their first and last place.
+fn runs(marks: &[bool]) -> Vec<[usize; 2]> {
+    let mut out = vec![];
+    let mut at = 0;
+    for part in marks.chunk_by(|a, b| a == b) {
+        if part[0] && part.len() >= FEWEST { out.push([at, at + part.len() - 1]); }
+        at += part.len();
+    }
+    out
+}
+
+pub fn check(roads: &Roads, local: &Local, tile: &RenderTile) -> Vec<Note> {
+    let (ground, roof) = (Lid::new(tile, earth), Lid::new(tile, |m| matches!(m, Material::TunnelLining | Material::Concrete)));
+    let walls = Lid::new(tile, |m| earth(m) || matches!(m, Material::TunnelLining | Material::Concrete));
+    let inside = |p: P| local.owns(p);
+    // Of the frame, which is near enough to tell what is upright.
+    let metre = (local.bounds[1].x - local.bounds[0].x) / RENDER_EXTENT;
+    let mut out = vec![];
+    let mut look = |line: &[P], heights: &[f64], road: &Road, width: &dyn Fn(P) -> f64, tunnel: bool| {
+        let length = geom::length(line);
+        let places: Vec<(P, P, f64)> = (0..(length / STEP) as usize).filter_map(|k| {
+            let (p, along) = geom::at(line, (k as f64 + 0.5) * STEP)?;
+            Some((p, along, geom::value(line, heights, p)))
+        }).collect();
+        let mut worst: BTreeMap<usize, f64> = BTreeMap::new();
+        let marks: Vec<bool> = places.iter().enumerate().map(|(k, &(p, along, h))| inside(p) && {
+            let across = [-0.4, 0., 0.4].map(|side| p + along.perp() * (side * width(p)));
+            if tunnel {
+                !roof.over(local.at(p, h)).any(|up| (CEILING[0]..CEILING[1]).contains(&up))
+            } else {
+                let up = across.iter().filter(|q| inside(**q)).flat_map(|&q| ground.over(local.at(q, h))).fold(0., f64::max);
+                worst.insert(k, up);
+                up > ABOVE
+            }
+        }).collect();
+        let name = format!("{} {} ({})", road.class, road.name, road.id.describe());
+        // A tunnel from before its first metre to beyond its last, as its mouths
+        // are there. A road that ends below a bank ends at a wall.
+        let ends = [(0., -1.), (length, 1.)].into_iter().filter(|_| tunnel).filter_map(|(s, side)| geom::at(line, s).map(|(p, along)| (p + along * side, along, geom::value(line, heights, p))));
+        let mut all: Vec<_> = ends.collect();
+        all.splice(all.len().min(1)..all.len().min(1), places.iter().copied());
+        for w in all.windows(2) {
+            let ((p, along, h), (q, _, g)) = (w[0], w[1]);
+            if !inside(p) || !inside(q) { continue; }
+            let shut = [-0.3, 0., 0.3].iter().filter(|side| { let off = along.perp() * (**side * width(p)); walls.between(local.at(p + off, h + EYE), local.at(q + off, g + EYE), metre) }).count();
+            if shut > 1 { out.push(Note { at: p, stage: STAGE, text: format!("{name}: a wall stands across the road") }); }
+        }
+        if tunnel {
+            let tight: Vec<bool> = places.iter().map(|&(p, along, h)| [-0.5, 0.5].iter().any(|side| {
+                let q = p + along.perp() * (*side * width(p));
+                inside(p) && inside(q) && walls.between(local.at(p, h + EYE), local.at(q, h + EYE), metre)
+            })).collect();
+            for [a, b] in runs(&tight) { out.push(Note { at: places[(a + b) / 2].0, stage: STAGE, text: format!("{name}: a wall in a lane for {:.0} m of tunnel", (b - a + 1) as f64 * STEP) }); }
+        }
+        for [a, b] in runs(&marks) {
+            let metres = (b - a + 1) as f64 * STEP;
+            let text = if tunnel { format!("{name}: {metres:.0} m of tunnel without a roof") } else {
+                format!("{name}: ground up to {:.1} m above {metres:.0} m of road", worst.range(a..=b).map(|w| *w.1).fold(0., f64::max))
+            };
+            out.push(Note { at: places[(a + b) / 2].0, stage: STAGE, text });
+        }
+    };
+    for road in roads.roads.iter().filter(|r| r.structure == Structure::Ground) { look(&road.line, &road.heights, road, &|_| road.width, false); }
+    for deck in roads.decks.iter().filter(|d| d.structure == Structure::Tunnel) {
+        let parts: Vec<&Road> = deck.roads.iter().map(|&r| &roads.roads[r]).collect();
+        let Some(road) = parts.first() else { continue };
+        // Of the part that is there, the narrower where two meet.
+        let width = |p: P| parts.iter().filter(|r| geom::project(&r.line, p).1 < 1.).map(|r| r.width).fold(f64::INFINITY, f64::min);
+        look(&deck.line, &deck.heights, road, &|p| if width(p).is_finite() { width(p) } else { road.width }, true);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiles::World;
+    use map_core::{fixture, Evidence, Feature, Geometry, Id, Inputs, Kind, Terrain};
+
+    fn place(height: fn(P) -> f64, ways: &[(&str, &[[f64; 2]])]) -> Inputs {
+        let mut inputs = fixture::town();
+        let node = |[x, y]: [f64; 2]| ((x * 10.) as i64 + 100_000) as u64 * 1_000_000 + ((y * 10.) as i64 + 100_000) as u64;
+        inputs.features = ways.iter().enumerate().map(|(i, (tags, line))| Feature {
+            id: Id::new(Kind::OsmWay, i as u64 + 1), source: 0, evidence: Evidence::Mapped,
+            tags: tags.split_whitespace().filter_map(|t| t.split_once('=')).map(|(k, v)| (k.into(), v.into())).collect(),
+            geometry: Geometry::Line(line.iter().map(|&p| (node(p), P::from(p))).collect()),
+        }).collect();
+        let Terrain { origin, step, columns, heights } = &mut inputs.terrain;
+        for (i, h) in heights.iter_mut().enumerate() { *h = height(*origin + P::new((i % *columns) as f64, (i / *columns) as f64) * *step) as f32; }
+        inputs
+    }
+
+    /// Everything about the roads, and what lies above a place on one, looked up
+    /// in the tile it is in.
+    fn built(inputs: &Inputs, look: impl Fn(&Roads, &dyn Fn(P, f64, &[Material]) -> Vec<f64>)) -> Vec<Note> {
+        let (roads, mut ground) = map_roads::build(inputs);
+        let markings = map_markings::build(inputs, &roads);
+        let environment = map_environment::build(inputs, &roads, &mut ground);
+        let world = World::new(inputs, &roads, &ground, &markings, &environment);
+        let tiles: Vec<_> = inputs.frame.tile.descendants(16).map(|t| (t, world.detail(t))).collect();
+        look(&roads, &|p, h, of| {
+            let (t, tile) = tiles.iter().find(|(t, _)| world.frame_of(*t).owns(p)).expect("in the unit");
+            Lid::new(tile, |m| of.contains(&m)).over(world.frame_of(*t).at(p, h)).collect()
+        });
+        tiles.iter().flat_map(|(t, tile)| world.headroom(*t, tile)).collect()
+    }
+
+    const ROOF: [Material; 2] = [Material::TunnelLining, Material::Concrete];
+
+    /// Long and short, below a railway or a hill, for cars or on foot: a tunnel
+    /// has its roof and room for its lanes, and what leads there stays open.
+    #[test]
+    fn every_tunnel_has_a_roof_on_any_ground() {
+        let ways: &[(&str, &[[f64; 2]])] = &[
+            ("highway=motorway oneway=yes lanes=2 name=East", &[[-420., -300.], [-150., -300.]]),
+            // Bent, and close to the other.
+            ("highway=motorway oneway=yes lanes=2 name=East tunnel=yes layer=-1", &[[-150., -300.], [-80., -304.], [0., -309.], [80., -304.], [150., -300.]]),
+            ("highway=motorway oneway=yes lanes=2 name=East", &[[150., -300.], [420., -300.]]),
+            ("highway=motorway oneway=yes lanes=3 name=West", &[[420., -284.], [150., -284.]]),
+            ("highway=motorway oneway=yes lanes=3 name=West tunnel=yes layer=-1", &[[150., -284.], [80., -288.], [0., -293.], [-80., -288.], [-150., -284.]]),
+            ("highway=motorway oneway=yes lanes=3 name=West", &[[-150., -284.], [-420., -284.]]),
+            ("highway=secondary lanes=3 lanes:forward=2 lanes:backward=1 name=Under", &[[-200., 0.], [-12., 0.]]),
+            // Its lanes only follow from the street.
+            ("highway=secondary name=Under tunnel=yes layer=-1", &[[-12., 0.], [12., 0.]]),
+            ("highway=secondary lanes=2 name=Under", &[[12., 0.], [200., 0.]]),
+            ("railway=rail", &[[0., -140.], [0., 140.]]),
+            ("highway=residential name=Above", &[[-300., 160.], [100., 160.], [300., 160.]]),
+            ("highway=footway tunnel=yes layer=-1", &[[250., 130.], [250., 190.]]),
+            ("highway=service covered=yes layer=-1", &[[-100., 240.], [-60., 240.]]),
+            ("highway=service", &[[-180., 240.], [-100., 240.]]),
+            ("highway=service", &[[100., 160.], [100., 190.]]),
+            ("highway=service tunnel=yes layer=-1", &[[100., 190.], [100., 240.]]),
+        ];
+        type Heights = fn(P) -> f64;
+        let grounds: [(&str, Heights); 4] = [
+            ("flat", |_| 400.), ("along a slope", |p| 400. + 0.07 * p.x), ("across a slope", |p| 400. + 0.12 * p.y),
+            ("hills", |p| 420. + 7. * (p.x / 45.).sin() * (p.y / 60.).cos()),
+        ];
+        for (ground, height) in grounds {
+            let flaws = built(&place(height, ways), |roads, over| {
+                let tunnels: Vec<_> = roads.decks.iter().filter(|d| d.structure == Structure::Tunnel).collect();
+                assert_eq!(tunnels.len(), 5, "{ground}");
+                for d in &tunnels {
+                    let road = &roads.roads[d.roads[0]];
+                    if road.name == "Under" { assert_eq!((road.lanes, road.forward), (3, 2), "{ground}"); }
+                    let long = geom::length(&d.line);
+                    for k in 1..10 {
+                        let (p, along) = geom::at(&d.line, long * f64::from(k) / 10.).unwrap();
+                        for side in [-0.48, 0., 0.48] {
+                            let q = p + along.perp() * side * road.width;
+                            let (h, low) = (d.height(p), d.bore.low);
+                            assert!(over(q, h, &ROOF).iter().any(|up| (low - 0.1..low + 1.5).contains(up) || (low..d.bore.inside + 0.1).contains(up)), "{ground}: {} at {q:.0} has no roof: {:?}", road.name, over(q, h, &ROOF));
+                            assert!(over(q, h, &[Material::Asphalt]).iter().any(|up| up.abs() < 0.3), "{ground}: {} at {q:.0} has no floor", road.name);
+                        }
+                    }
+                }
+                for road in roads.roads.iter().filter(|r| r.structure == Structure::Ground) {
+                    let long = geom::length(&road.line);
+                    for k in 1..(long / 4.) as usize {
+                        let (p, _) = geom::at(&road.line, k as f64 * 4.).unwrap();
+                        let up = over(p, geom::value(&road.line, &road.heights, p), &ROOF);
+                        assert!(!up.iter().any(|u| (0.5..9.).contains(u)), "{ground}: {} {} at {p:.0} is not open: {up:?}", road.class, road.name);
+                    }
+                }
+            });
+            assert!(flaws.is_empty(), "{ground}: {:?}", flaws.iter().map(|f| &f.text).collect::<Vec<_>>());
+        }
+    }
+}

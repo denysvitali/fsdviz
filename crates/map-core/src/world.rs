@@ -141,9 +141,58 @@ pub struct Deck {
     pub asphalt: Shape,
     /// Which of [`Roads::roads`] it carries.
     pub roads: Vec<usize>,
+    /// Of a tunnel.
+    pub bore: Bore,
+}
+
+/// The room in a tunnel. The road stage digs as deep as this needs and the
+/// builder closes it: a tunnel always has a roof.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Bore {
+    /// Clear height where there is room for it, and at least.
+    pub inside: f64,
+    pub low: f64,
+}
+
+impl Bore {
+    /// What covers it, metres.
+    pub const COVER: f64 = 0.6;
+    /// A raised walkway on both sides of a street in a tunnel, at least.
+    pub const WALK: f64 = 0.9;
+    /// Trucks fit, with room for signs and lamps where it can be.
+    pub const STREET: Self = Self { inside: 5.2, low: 4.3 };
+    /// Of garages and yards.
+    pub const SERVICE: Self = Self { inside: 3., low: 2.4 };
+
+    /// Below the ground.
+    pub fn depth(&self) -> f64 {
+        self.inside + Self::COVER
+    }
+
+    /// From the road to the ceiling, where the ground is so far above it. It
+    /// comes down rather than show above the ground, but not below `low`.
+    pub fn height(&self, ground: f64) -> f64 {
+        (ground - Self::COVER).clamp(self.low, self.inside)
+    }
+
+    /// Whether the ground goes on above it.
+    pub fn buried(&self, ground: f64) -> bool {
+        ground > self.low + Self::COVER - 1e-6
+    }
 }
 
 impl Deck {
+    /// The ceiling of a tunnel at a place where the ground has this height.
+    pub fn ceiling(&self, p: P, ground: f64) -> f64 {
+        let road = self.height(p);
+        road + self.bore.height(ground - road)
+    }
+
+    /// Whether the ground goes on above a tunnel. Else its roof shows.
+    pub fn buried(&self, p: P, ground: f64) -> bool {
+        self.bore.buried(ground - self.height(p))
+    }
+
     /// The surface beside the nearest point of the line.
     pub fn height(&self, p: P) -> f64 {
         crate::geom::value(&self.line, &self.heights, p)
@@ -320,8 +369,12 @@ mod tests {
     fn decks_slope_between_their_ends() {
         let deck = Deck {
             structure: Structure::Bridge, layer: 1, line: vec![P::ZERO, P::new(10., 0.), P::new(20., 0.)], heights: vec![0., 5., 5.],
-            outline: Shape::default(), asphalt: Shape::default(), roads: vec![],
+            outline: Shape::default(), asphalt: Shape::default(), roads: vec![], bore: Bore::STREET,
         };
+        // Under 9, 5.5, 4 and 0 metres of ground.
+        let bore = Bore::STREET;
+        assert_eq!([9., 5.5, 4., 0.].map(|g| bore.height(g)), [5.2, 4.9, 4.3, 4.3]);
+        assert_eq!([9., 5.5, 4., 0.].map(|g| bore.buried(g)), [true, true, false, false]);
         assert_eq!([-3., 5., 15., 40.].map(|x| deck.height(P::new(x, 3.))), [0., 2.5, 5., 5.]);
     }
 }

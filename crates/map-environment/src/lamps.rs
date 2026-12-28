@@ -9,7 +9,7 @@ use crate::tags::{direction, hidden, length, one_of};
 use crate::wires::{between_walls, hanger};
 use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, project};
-use map_core::{Deck, Evidence, Feature, Geometry, Model, Prop, Structure, Wire, COVER, INSIDE, P, RAISED};
+use map_core::{Deck, Evidence, Feature, Geometry, Model, Prop, Structure, Wire, P, RAISED};
 
 /// Who maps a street's lamps maps those around, metres.
 const MAPPED: f64 = 50.;
@@ -149,9 +149,9 @@ fn covered(site: &Site, p: P) -> bool {
     site.roads.decks.iter().any(|d| d.structure == Structure::Bridge && d.outline.contains(p))
 }
 
-/// Whether the ground is open there, down to a road that goes below it.
+/// Whether the roof of a tunnel takes the place of the ground there.
 fn trench(site: &Site, p: P) -> bool {
-    site.roads.decks.iter().any(|d| d.structure == Structure::Tunnel && d.outline.contains(p) && site.ground.at(p) - d.height(p) < INSIDE + COVER)
+    site.roads.decks.iter().any(|d| d.structure == Structure::Tunnel && d.outline.contains(p) && !d.buried(p, site.ground.at(p)))
 }
 
 /// Where a mast stands on a bridge, from a place on it to one side: just within
@@ -183,11 +183,11 @@ fn below_ground(site: &Site, f: &Feature, out: &mut Vec<Prop>) {
     let (Geometry::Line(nodes), Some(_)) = (&f.geometry, f.tag("highway")) else { return };
     if f.tag("tunnel").is_none_or(|t| matches!(t, "no" | "building_passage")) || path(f).is_some() { return; }
     let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
-    let roofed = |d: &Deck, p: P| d.outline.contains(p) && site.ground.at(p) - d.height(p) > INSIDE + COVER + 0.1;
+    let roofed = |d: &Deck, p: P| d.outline.contains(p) && d.buried(p, site.ground.at(p));
     let lights: Vec<Prop> = stations(&site.inputs.frame, &line, APART).into_iter().filter_map(|s| {
         let (p, along) = at(&line, s)?;
         let deck = deck_of(site, f, p, Structure::Tunnel).filter(|d| carries_street(site, d))?;
-        [p, p + along * 2., p - along * 2.].iter().all(|&q| roofed(deck, q)).then(|| Prop { foot: Some(deck.height(p)), ..prop(Model::LampSuspended, p, yaw(along), [INSIDE - 0.02, 0.7], Evidence::Inferred) })
+        [p, p + along * 2., p - along * 2.].iter().all(|&q| roofed(deck, q)).then(|| Prop { foot: Some(deck.height(p)), ..prop(Model::LampSuspended, p, yaw(along), [deck.ceiling(p, site.ground.at(p)) - deck.height(p) - 0.02, 0.7], Evidence::Inferred) })
     }).collect();
     if lights.len() >= FEWEST { out.extend(lights); }
 }

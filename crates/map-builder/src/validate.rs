@@ -11,6 +11,9 @@ pub struct Report {
     /// Seen at one place only. A few in a whole district don't keep the rest
     /// from being published.
     pub flaws: Vec<String>,
+    /// Roads that ground, a wall or a missing roof is in the way of, from the
+    /// compiler. Garages below a city have some whatever the rules do.
+    pub shut: Vec<String>,
     pub triangles: usize,
     pub copies: usize,
     pub bytes: BTreeMap<&'static str, [u64; 2]>,
@@ -68,6 +71,7 @@ pub fn check(store: &Store, snapshot: &Snapshot) -> Result<Report> {
     }
     let close = tiles.keys().filter(|t| t.z == 16).count();
     if r.flaws.len() > (close / 100).max(3) { r.problems.push(format!("{} flaws in {close} tiles are too many", r.flaws.len())); }
+    if r.shut.len() > (close / 4).max(4) { r.problems.push(format!("{} roads without headroom in {close} tiles are too many", r.shut.len())); }
     Ok(r)
 }
 
@@ -145,6 +149,10 @@ fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut
     if let Some(o) = &entry.debug {
         let d: DebugTile = store.get(o)?;
         if (d.x, d.y) != (id.x, id.y) { r.problems.push("debug tile of another place".into()); }
+        r.shut.extend(d.notes.iter().filter(|n| n.stage == crate::headroom::STAGE).map(|n| {
+            let (lat, lon) = id.at(f64::from(n.x) / SEMANTIC_EXTENT, f64::from(n.y) / SEMANTIC_EXTENT);
+            format!("{:.6}, {:.6}: {}", lat.to_degrees(), lon.to_degrees(), n.text)
+        }));
     }
     if id.z == 14 && entry.semantic.is_some() { r.area += (id.metres() / 1000.).powi(2); }
     debug_assert!(objects(entry).count() > 0);
@@ -187,10 +195,13 @@ impl Report {
         println!("{} triangles, {} props, {:.1} km² of streets, {:.1} km of road", self.triangles, self.copies, self.area, self.road / 1000.);
         for (name, [size, raw]) in &self.bytes { println!("{name:>9}: {:.2} MB stored, {:.2} MB raw", *size as f64 / 1e6, *raw as f64 / 1e6); }
         if self.area > 0. { println!("   render: {:.2} MB per km²", render as f64 / 1e6 / self.area); }
-        for f in self.flaws.iter().take(LISTED) { println!("△ {f}"); }
+        for list in [&self.flaws, &self.shut] {
+            for f in list.iter().take(LISTED) { println!("△ {f}"); }
+            if list.len() > LISTED { println!("△ … {} more", list.len() - LISTED); }
+        }
         for p in self.problems.iter().take(LISTED) { println!("✗ {p}"); }
         if self.problems.len() > LISTED { println!("✗ … {} more", self.problems.len() - LISTED); }
-        match (self.problems.len(), self.flaws.len()) {
+        match (self.problems.len(), self.flaws.len() + self.shut.len()) {
             (0, 0) => println!("✓ valid"),
             (0, n) => println!("✓ usable, {n} flaws to fix"),
             _ => {}

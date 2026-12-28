@@ -70,12 +70,18 @@ pub fn unit(store: &Store, inputs: &Inputs, dataset: &[u32], threads: usize) -> 
     };
     let id = inputs.frame.tile;
     let all: Vec<TileId> = [id].into_iter().chain(id.descendants(16)).collect();
-    let mut out = spread(threads, &all, |&t| entry(if t == id { world.overview() } else { world.detail(t) }))?;
-    (out[0].semantic, out[0].debug) = (Some(store.put(&world.semantic())?), Some(store.put(&world.debug(dataset))?));
+    let made = spread(threads, &all, |&t| {
+        let tile = if t == id { world.overview() } else { world.detail(t) };
+        let flaws = if t == id { vec![] } else { world.headroom(t, &tile) };
+        Ok((entry(tile)?, flaws))
+    })?;
+    let (mut out, flaws): (Vec<_>, Vec<_>) = made.into_iter().unzip();
+    let flaws = flaws.concat();
+    (out[0].semantic, out[0].debug) = (Some(store.put(&world.semantic())?), Some(store.put(&world.debug(dataset, &flaws))?));
     let [measured, zebras] = world.zebras();
     let report = format!(
-        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
-        roads.roads.len(), world.marks(Marking::Lane), environment.buildings.len(), environment.props.len(), lap(),
+        "{id}: {} roads, {zebras} zebras ({measured} measured), {} lane lines, {} buildings, {} props, {} roads without headroom · roads {t_roads:.1} s, paint {t_paint:.1} s, environment {t_env:.1} s, tiles {:.1} s",
+        roads.roads.len(), world.marks(Marking::Lane), environment.buildings.len(), environment.props.len(), flaws.len(), lap(),
     );
     Ok((out, report))
 }

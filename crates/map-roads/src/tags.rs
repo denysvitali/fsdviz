@@ -40,7 +40,11 @@ pub fn drivable(tags: &Tags) -> bool {
 /// Passages through a building and galleries stay on the ground.
 pub fn structure(tags: &Tags) -> Structure {
     let through = matches!(tags.get("tunnel").map(String::as_str), Some("building_passage" | "avalanche_protector" | "covered"));
-    if set(tags, "tunnel") && !through || tags.get("location").is_some_and(|l| l == "underground") {
+    // Below something and covered. A negative layer alone is often the open
+    // road under a bridge.
+    let below = tags.get("covered").is_some_and(|c| c == "yes") && tags.get("layer").and_then(|l| l.parse::<i32>().ok()).is_some_and(|l| l < 0);
+    let open = set(tags, "cutting") && !set(tags, "tunnel");
+    if (set(tags, "tunnel") && !through || tags.get("location").is_some_and(|l| l == "underground") || below) && !open {
         Structure::Tunnel
     } else if set(tags, "bridge") {
         Structure::Bridge
@@ -88,6 +92,8 @@ pub struct Section {
     pub reverse: bool,
     /// The sidewalks are tagged, not assumed.
     pub walks_known: bool,
+    /// So is how many lanes there are, or how wide it is.
+    pub lanes_known: bool,
 }
 
 pub fn section(tags: &Tags, country: Country) -> Option<Section> {
@@ -182,6 +188,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
     let backward = if oneway { 0 } else { some(count(&format!("lanes:{against}")), &turns_back) };
     let shared = count("lanes:both_ways");
     let mut lanes = count("lanes");
+    let lanes_known = lanes > 0 || forward + backward > 0 || ["width:carriageway", "width"].iter().any(|k| tags.contains_key(*k));
     let tagged = ["width:carriageway", "width"].iter().find_map(|k| metres(get(k), 1.8, 45.));
     let mut width = tagged.or_else(|| metres(get("est_width"), 1.8, 45.));
     if lanes == 0 {
@@ -242,7 +249,7 @@ pub fn section(tags: &Tags, country: Country) -> Option<Section> {
         class, width, width_evidence: if tagged.is_some() { Evidence::Mapped } else { Evidence::Inferred },
         lanes, forward, oneway, roundabout, layer, structure, speed, unpaved, divider, left, right, turns, turns_back,
     };
-    Some(Section { road, reverse, walks_known })
+    Some(Section { road, reverse, walks_known, lanes_known })
 }
 
 #[cfg(test)]

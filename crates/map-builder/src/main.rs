@@ -1,6 +1,7 @@
 //! `map-builder`: see [`USAGE`] and docs/maps.md.
 mod compile;
 mod drape;
+mod headroom;
 mod remote;
 mod solid;
 mod store;

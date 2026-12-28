@@ -188,6 +188,46 @@ fn a_short_underpass_digs_its_ramps() {
 }
 
 #[test]
+fn a_tunnel_mapped_in_parts_has_no_gap_at_a_bend() {
+    let mut place = Place::new(|_| 400.);
+    let around = [P::new(-120., 0.), P::ZERO, P::new(120., 60.)];
+    place.way("highway=motorway oneway=yes lanes=2 name=Bore tunnel=yes layer=-1", &[[-120., 0.], [0., 0.]])
+        // Mapped wider, so that nothing makes one road of the two.
+        .way("highway=motorway oneway=yes lanes=3 name=Bore tunnel=yes layer=-1", &[[0., 0.], [120., 60.]]);
+    let (roads, _) = place.build();
+    let [deck] = &roads.decks[..] else { panic!("{} decks", roads.decks.len()) };
+    assert_eq!((deck.outline.0.len(), deck.outline.0[0].rings.len()), (1, 1));
+    let wide = 2. * 3.;
+    for i in 0..=80 {
+        let (p, along) = geom::at(&around, 100. + f64::from(i) / 2.).unwrap();
+        for side in [-0.5, 0., 0.5] {
+            let q = p + along.perp() * side * wide;
+            assert!(deck.outline.contains(q) && deck.asphalt.contains(q), "{q}");
+        }
+    }
+}
+
+#[test]
+fn tunnels_side_by_side_share_the_room_between_them() {
+    let mut place = Place::new(|_| 400.);
+    let bend = |x: f64, y: f64| [x, y + x * x / 900.];
+    for y in [0., 7.] { place.way("highway=primary oneway=yes lanes=2 width=5.8 tunnel=yes layer=-1", &[-120., -70., -30., 0., 40., 80., 120.].map(|x| bend(x, y))); }
+    let (roads, _) = place.build();
+    let [a, b] = &roads.decks[..] else { panic!("{} decks", roads.decks.len()) };
+    assert!(a.outline.and(&b.outline).area() < 0.1);
+    for (deck, other) in [(a, b), (b, a)] {
+        assert!(deck.outline.0.iter().all(|p| p.area() > 1.) && deck.outline.0.len() == 1);
+        for i in 1..40 {
+            let (p, along) = geom::at(&deck.line, f64::from(i) * 6.).unwrap();
+            for off in [-3.1, 3.1] { assert!(deck.outline.contains(p + along.perp() * off), "{p} {off}"); }
+            // Nor any edge of the other's in the lanes.
+            let across = [-2.9, 2.9].map(|off| p + along.perp() * off);
+            assert!(other.outline.clip(&across, true).is_empty() && other.outline.0.iter().flat_map(|p| &p.rings).flatten().all(|q| geom::project(&across, *q).1 > 0.05 || geom::project(&deck.line, *q).1 > 2.9));
+        }
+    }
+}
+
+#[test]
 fn a_garage_does_not_undermine_the_street() {
     let mut place = Place::new(flat);
     place.way("highway=primary lanes=2 maxspeed=50 name=Street", &[[0., -120.], [0., 120.]])

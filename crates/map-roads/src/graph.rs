@@ -39,6 +39,7 @@ struct Cut {
     road: Road,
     nodes: Vec<(u64, P)>,
     walks_known: bool,
+    lanes_known: bool,
 }
 
 /// Away from the first node, looking past its immediate neighbour.
@@ -85,7 +86,7 @@ pub fn build(inputs: &Inputs) -> Network {
             for part in far.map_or(vec![run], |f| vec![&run[..=f], &run[f..]]) {
                 if part.windows(2).map(|w| w[0].1.distance(w[1].1)).sum::<f64>() < 0.05 { continue; }
                 let road = Road { from: part[0].0, to: part[part.len() - 1].0, ..way.road.clone() };
-                cuts.push(Cut { road, nodes: part.to_vec(), walks_known: way.walks_known });
+                cuts.push(Cut { road, nodes: part.to_vec(), walks_known: way.walks_known, lanes_known: way.lanes_known });
             }
         }
     }
@@ -126,6 +127,7 @@ pub fn build(inputs: &Inputs) -> Network {
         }
     }
     let mut assumed = vec![];
+    let known: Vec<bool> = cuts.iter().map(|c| c.lanes_known).collect();
     for (cut, ends) in cuts.into_iter().zip(ends) {
         // In true metres, so that every unit bends it alike.
         let m = inputs.frame.metre(cut.nodes[0].1);
@@ -144,6 +146,7 @@ pub fn build(inputs: &Inputs) -> Network {
             if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
         }
     }
+    bores(&mut net, &known);
     survey(inputs, &mut net);
     room(inputs, &mut net);
     dual(&mut net, &assumed);
@@ -171,8 +174,39 @@ fn ways(inputs: &Inputs) -> Vec<Cut> {
         let mut ids: Vec<u64> = nodes.iter().map(|n| n.0).collect();
         if ids[0] > ids[ids.len() - 1] { ids.reverse(); }
         if !seen.insert(ids) { return None; }
-        Some(Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known })
+        Some(Cut { road: Road { id: f.id, ..section.road }, nodes, walks_known: section.walks_known, lanes_known: section.lanes_known })
     }).collect()
+}
+
+/// A tunnel or bridge without a word about its lanes has room for those of the
+/// street that it is a part of: the most that a way of this street has nearby.
+/// Too wide does less harm than walls where there is a lane.
+fn bores(net: &mut Network, known: &[bool]) {
+    const NEARBY: f64 = 60.;
+    let found: Vec<(usize, Road)> = (0..net.roads.len()).filter(|&i| net.roads[i].structure != Structure::Ground && !known[i]).filter_map(|i| {
+        let me = &net.roads[i];
+        let mut best: Option<(u32, bool, usize)> = None;
+        for forward in [true, false] {
+            let (mut road, mut ahead, mut far) = (i, forward, 0.);
+            while far < NEARBY {
+                let node = if ahead { net.roads[road].to } else { net.roads[road].from };
+                // On along the same street, also past where another joins.
+                let same = |a: &&Arm| a.road != road && { let o = &net.roads[a.road]; o.class == me.class && o.name == me.name && o.oneway == me.oneway };
+                let mut next = net.arms[&node].iter().filter(same);
+                let (Some(arm), None) = (next.next(), next.next()) else { break };
+                far += geom::length(&net.roads[arm.road].line) / net.frame.metre(net.roads[arm.road].line[0]);
+                (road, ahead) = (arm.road, arm.start);
+                if road == i { break; }
+                if known[road] && best.is_none_or(|b| net.roads[road].lanes > b.0) { best = Some((net.roads[road].lanes, ahead == forward, road)); }
+            }
+        }
+        let (lanes, along, from) = best.filter(|b| b.0 > me.lanes)?;
+        let from = &net.roads[from];
+        let strips = |r: &Road| r.left.parking + r.left.cycle + r.right.parking + r.right.cycle;
+        let forward = if me.oneway { lanes } else if along { from.forward } else { lanes.saturating_sub(from.forward).max(1) };
+        Some((i, Road { lanes, forward, width: from.width - strips(from) + strips(me), ..me.clone() }))
+    }).collect();
+    for (i, road) in found { net.roads[i] = road; }
 }
 
 /// Of the circle through three points, at the middle one.

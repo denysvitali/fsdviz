@@ -8,16 +8,19 @@ use crate::graph::{through, Arm, Network};
 use crate::index::{cross, Index};
 use crate::surfaces::band;
 use crate::tags;
-use map_core::{geom, Deck, Geometry, Ground, Inputs, Note, Polygon, Shape, Structure, P};
+use map_core::{geom, Bore, Deck, Geometry, Ground, Inputs, Note, Polygon, Shape, Structure, P};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// From one running surface to the next above it. A truck, its headroom and
 /// the structure, a little more than the 4.7 m that must be left.
 const CLEAR: f64 = 5.;
-/// Of ground over a tunnel's running surface.
-const COVER: f64 = 5.6;
 /// The steepest that clearance may make a deck.
 const GRADE: f64 = 0.1;
+/// How a ramp goes down to a tunnel: its depth by length, as `Profile::cut`
+/// lets it fade, the level stretch at the mouth and the longest there is.
+const RAMP: f64 = 0.07;
+const LANDING: f64 = 10.;
+const LONGEST: f64 = 96.;
 /// Half the length over which a crest is rounded.
 const ROUND: f64 = 8.;
 const STEP: f64 = 4.;
@@ -61,6 +64,8 @@ struct Decks<'a> {
     passes: Vec<Vec<Pass>>,
     /// Nodes where a deck meets the ground.
     heads: BTreeSet<u64>,
+    /// The room in each that is a tunnel.
+    bores: Vec<Bore>,
     /// The arm that a deck goes on to at the end of a road.
     next: HashMap<(usize, bool), Arm>,
     inputs: &'a Inputs,
@@ -100,7 +105,7 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
         }
         out.push(Deck {
             structure: first.structure, layer: first.layer, line: chain.line.clone(), heights: levels, outline, asphalt,
-            roads: chain.roads.iter().map(|r| r.0).collect(),
+            roads: chain.roads.iter().map(|r| r.0).collect(), bore: decks.bores[out.len()],
         });
     }
     for (road, heights) in heights { net.roads[road].heights = heights; }
@@ -181,7 +186,15 @@ impl<'a> Decks<'a> {
             (road.structure == Structure::Tunnel, if road.structure == Structure::Tunnel { -road.layer } else { road.layer }, road.id, c.from)
         };
         chains.sort_by_key(order);
-        let mut it = Self { net, chains, passes: vec![], heads, next, inputs };
+        let known: HashMap<_, _> = inputs.features.iter().map(|f| (f.id, f)).collect();
+        // The lowest sign counts, the largest of its roads else.
+        let bores = chains.iter().map(|c| {
+            let roads = || c.roads.iter().map(|r| &net.roads[r.0]);
+            let usual = if roads().all(|r| r.class == "service") { Bore::SERVICE } else { Bore::STREET };
+            let sign = roads().filter_map(|r| tags::metres(known.get(&r.id)?.tag("maxheight")?, 1.6, 9.)).reduce(f64::min);
+            sign.map_or(usual, |h| { let low = (h + 0.2).min(usual.inside.max(Bore::STREET.low)); Bore { inside: low.max(usual.inside.min(h + 0.8)), low } })
+        }).collect();
+        let mut it = Self { net, chains, passes: vec![], heads, bores, next, inputs };
         it.passes = it.passes();
         it
     }
@@ -262,7 +275,7 @@ impl<'a> Decks<'a> {
             if self.sign(c) < 0. {
                 let blind = [chain.from, chain.to].map(|n| self.net.arms[&n].len() == 1);
                 for (i, p) in [(0, chain.line[0]), (1, chain.line[chain.line.len() - 1])] {
-                    if blind[i] && !blind[1 - i] { ends[i] = ends[1 - i].min(ground.floor(p) - COVER); }
+                    if blind[i] && !blind[1 - i] { ends[i] = ends[1 - i].min(ground.floor(p) - self.bores[c].depth()); }
                 }
             }
             levels[c] = level(c, ends, &levels);
@@ -283,7 +296,8 @@ impl<'a> Decks<'a> {
     /// what passes near them, so that it is the same in every unit.
     fn wants(&self, ground: &Ground) -> Vec<Want> {
         let mut wants = vec![];
-        for (chain, passes) in self.chains.iter().zip(&self.passes) {
+        for (c, (chain, passes)) in self.chains.iter().zip(&self.passes).enumerate() {
+            let cover = self.bores[c].depth();
             let n = chain.stations[chain.stations.len() - 1];
             let tunnel = self.net.roads[chain.roads[0].0].structure == Structure::Tunnel;
             let sign = if tunnel { -1. } else { 1. };
@@ -298,23 +312,55 @@ impl<'a> Decks<'a> {
                 let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half / m).max(0.)).fold(f64::INFINITY, f64::min);
                 // Ends that differ make a short deck steep anyway.
                 if n < 2. * RISE * m { room = room.max(a + (b - a) * pass.station / n); }
-                let short = ground.floor(pass.at) * sign + if tunnel { COVER } else { CLEAR } - room;
+                let short = ground.floor(pass.at) * sign + if tunnel { cover } else { CLEAR } - room;
                 if short < 0.3 { continue; }
                 // The grid can't hold a cut right beside a road that stays up.
                 let depth = short.min(((away[0].min(away[1]) - pass.half / m) * 0.6).max(0.));
                 if tunnel {
                     for i in 0..2 {
-                        if near[i] { portals[i] = (portals[i].0.max(depth.min(COVER)), portals[i].1.max(short)); }
+                        if near[i] { portals[i] = (portals[i].0.max(depth.min(cover)), portals[i].1.max(short)); }
                     }
                 } else {
                     wants.push(Want { at: pass.at, depth: depth.min(CLEAR), short, flat: 8., what: "bridge", road: Some(pass.line), node: 0 });
                 }
             }
+            // Its road is as deep where it begins: what leads down is the ramp
+            // before it, as long as that has room.
+            if tunnel {
+                for (i, portal) in portals.iter_mut().enumerate() {
+                    if !self.heads.contains(&ends[i].0) { continue; }
+                    let m = self.net.frame.metre(ends[i].1);
+                    let above = [4., 6., 8., 10.].iter().filter(|d| **d < n / m).filter_map(|d| {
+                        self.inputs.terrain.at(geom::at(&chain.line, if i == 0 { d * m } else { n - d * m })?.0)
+                    }).fold(f64::NEG_INFINITY, f64::max);
+                    let short = cover - (above - ground.floor(ends[i].1));
+                    if !short.is_finite() || short < 0.3 { continue; }
+                    let depth = short.min(RAMP * (self.ramp(ends[i].0) - LANDING).max(0.));
+                    *portal = (portal.0.max(depth.min(cover)), portal.1.max(short));
+                }
+            }
             for ((node, at), (depth, short)) in ends.into_iter().zip(portals) {
-                if short > 0. { wants.push(Want { at, depth, short, flat: 10., what: "tunnel", road: None, node }); }
+                if short > 0. { wants.push(Want { at, depth, short, flat: LANDING, what: "tunnel", road: None, node }); }
             }
         }
         wants
+    }
+
+    /// Metres of road before a tunnel that nothing else joins, as far as a ramp
+    /// can need them.
+    fn ramp(&self, mut node: u64) -> f64 {
+        let roads = &self.net.roads;
+        let mut far = 0.;
+        let mut last = None;
+        while far < LONGEST {
+            let arms: Vec<&Arm> = self.net.arms[&node].iter().filter(|a| Some(a.road) != last && (last.is_some() || roads[a.road].structure == Structure::Ground)).collect();
+            let [arm] = arms[..] else { break };
+            let road = &roads[arm.road];
+            if road.structure != Structure::Ground { break; }
+            far += geom::length(&road.line) / self.net.frame.metre(road.line[0]);
+            (node, last) = (if arm.start { road.to } else { road.from }, Some(arm.road));
+        }
+        far.min(LONGEST)
     }
 
     /// The way along a deck from a place on the `i`th of its roads, `left`
@@ -371,11 +417,11 @@ impl<'a> Decks<'a> {
             if rise > 0. { humps.push((s, half, rise)); }
         };
         for (&p, &s) in chain.line.iter().zip(&chain.stations) {
-            if sign < 0. { need(s, 0., COVER - ground.floor(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.floor(p) + 0.05); }
+            if sign < 0. { need(s, 0., self.bores[c].depth() - ground.floor(p)); } else if s.min(n - s) > 10. { need(s, 0., ground.floor(p) + 0.05); }
         }
         for pass in &self.passes[c] {
             match pass.line.checked_sub(self.net.roads.len()) {
-                None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { COVER } else { CLEAR }),
+                None => need(pass.station, pass.half + ROUND, ground.floor(pass.at) * sign + if sign < 0. { self.bores[c].depth() } else { CLEAR }),
                 Some(o) => if let Some(decks) = decks {
                     let line = &self.chains[o];
                     need(pass.station, pass.half + ROUND, sign * interpolate(&line.stations, &decks[o], geom::project(&line.line, pass.at).0) + CLEAR);
@@ -414,7 +460,7 @@ impl<'a> Decks<'a> {
         };
         for (&p, &s) in chain.line.iter().zip(&chain.stations) {
             if tunnel {
-                need(s, 0., COVER - ground.floor(p));
+                need(s, 0., self.bores[c].depth() - ground.floor(p));
             } else if s.min(n - s) > 10. {
                 need(s, 0., ground.floor(p) + 0.05);
             }
@@ -428,7 +474,7 @@ impl<'a> Decks<'a> {
                     interpolate(&line.stations, &levels[o], geom::project(&line.line, pass.at).0)
                 }
             };
-            let height = other * sign + if tunnel && pass.line < self.net.roads.len() { COVER } else { CLEAR };
+            let height = other * sign + if tunnel && pass.line < self.net.roads.len() { self.bores[c].depth() } else { CLEAR };
             need(pass.station, pass.half, height);
         }
         // The string pulled tight over all of it, its kinks rounded.
@@ -457,9 +503,21 @@ impl<'a> Decks<'a> {
                 let level = Shape(shared.0.into_iter().filter(|s| { let p = s.centroid(); (height(c, p) - height(o, p)).abs() < 1.5 }).collect());
                 if level.is_empty() { continue; }
                 let kept = shapes[c][1].minus(&shapes[o][1]);
-                let mine = level.and(&kept);
-                shapes[c] = [shapes[c][0].minus(&level.minus(&mine)), shapes[c][1].minus(&level.minus(&mine))];
-                shapes[o][0] = shapes[o][0].minus(&mine);
+                let mut mine = level.and(&kept);
+                let bores = self.sign(c) < 0. && self.sign(o) < 0.;
+                if bores {
+                    // Each has as much room beside its lanes as the other: what
+                    // is nearer to its own.
+                    let [lo, hi] = level.bounds();
+                    let around = Shape::from(Polygon::rectangle([lo - 4., hi + 4.]));
+                    let [a, b] = [&kept, &shapes[o][1]].map(|s| s.and(&around));
+                    for near in [0.2, 0.4, 0.6, 0.8, 1., 1.2] { mine = mine.or(&level.and(&a.buffer(near)).minus(&b.buffer(near))); }
+                }
+                // A hair left at an edge would be a wall in a tunnel.
+                let clean = |s: Shape| if bores { s.buffer(0.02) } else { s };
+                let theirs = clean(level.minus(&mine)).minus(&mine);
+                shapes[c] = [shapes[c][0].minus(&theirs), shapes[c][1].minus(&theirs)];
+                shapes[o][0] = shapes[o][0].minus(&clean(mine));
             }
         }
     }
@@ -504,13 +562,26 @@ impl<'a> Decks<'a> {
     /// Outline and asphalt of each deck. Where one joins another its share
     /// ends at the other's edge.
     fn shapes(&self) -> Vec<[Shape; 2]> {
-        let whole: Vec<[Shape; 2]> = self.chains.iter().map(|chain| {
+        let whole: Vec<[Shape; 2]> = self.chains.iter().zip(&self.bores).map(|(chain, bore)| {
             let mut all = [vec![], vec![]];
-            for &(r, _) in &chain.roads {
+            // The way it runs, then what is beside it on the left and right.
+            let runs: Vec<_> = chain.roads.iter().map(|&(r, forward)| {
                 let road = &self.net.roads[r];
+                // Never a wall right beside a lane.
+                let least = if road.structure == Structure::Tunnel && bore.inside > Bore::SERVICE.inside { Bore::WALK * self.net.frame.metre(road.line[0]) } else { 0. };
                 let half = road.width / 2.;
-                all[0].extend(band(&road.line, half + road.left.sidewalk + EDGE, half + road.right.sidewalk + EDGE).0);
-                all[1].extend(band(&road.line, half, half).0);
+                let sides = [&road.left, &road.right].map(|s| half + s.sidewalk.max(least) + EDGE);
+                if forward { (road.line.clone(), sides, half) } else { (road.line.iter().rev().copied().collect(), [sides[1], sides[0]], half) }
+            }).collect();
+            let mut add = |line: &[P], sides: [f64; 2], half: f64| {
+                all[0].extend(band(line, sides[0], sides[1]).0);
+                all[1].extend(band(line, half, half).0);
+            };
+            for (line, sides, half) in &runs { add(line, *sides, *half); }
+            // Two that meet in a bend leave a gap outside of it.
+            for w in runs.windows(2) {
+                let [(a, wide, half), (b, other, slim)] = w else { continue };
+                add(&[a[a.len() - 2], b[0], b[1]], [wide[0].min(other[0]), wide[1].min(other[1])], half.min(*slim));
             }
             all.map(Shape::union)
         }).collect();

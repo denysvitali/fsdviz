@@ -1,7 +1,7 @@
 //! Things that stand up: walls, buildings, bridges and tunnels.
 use crate::drape::{cells, stations, Builder, Local, Surface};
 use map_core::geom::{self, bounds, length, offset};
-use map_core::{Barrier, Building, COVER, Cut, Deck, Geometry, Inputs, INSIDE, P, Platform, Polygon, Roads, Roof, Shape, Structure, Wire};
+use map_core::{Barrier, Building, Bore, Cut, Deck, Geometry, Inputs, P, Platform, Polygon, Roads, Roof, Shape, Structure, Wire};
 use map_format::mesh::Vertex;
 use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
@@ -338,13 +338,13 @@ fn block(out: &mut Builder, local: &Local, [a, b]: [P; 2], side: P, low: [f64; 2
 const SLAB: f64 = 0.9;
 const KERB: f64 = 0.12;
 
-/// Where a tunnel is too shallow for a roof, so the ground is open above it.
-/// Ground surfaces leave this out.
-pub fn cutting(deck: &Deck, surface: &Surface) -> Shape {
+/// Where the roof of a shallow tunnel shows above the ground. Ground surfaces
+/// leave this out, or they would cross the road.
+pub fn hood(deck: &Deck, surface: &Surface) -> Shape {
     if deck.structure != Structure::Tunnel { return Shape::default(); }
     let total = length(&deck.line);
     let steps = (total / 2.).ceil().max(1.) as usize;
-    let shallow = |s: f64| geom::at(&deck.line, s).is_none_or(|(p, _)| surface.at(p) - deck.height(p) < INSIDE + COVER);
+    let shallow = |s: f64| geom::at(&deck.line, s).is_none_or(|(p, _)| !deck.buried(p, surface.at(p)));
     let mut open = Shape::default();
     let mut start = None;
     for i in 0..=steps {
@@ -373,6 +373,7 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
     let area = [local.rim[0] - 1., local.rim[1] + 1.];
     let decks: Vec<&Deck> = roads.decks.iter().filter(|d| geom::overlaps(d.outline.bounds(), area)).collect();
     let cuts: Vec<&Cut> = ground.cuts.iter().filter(|c| geom::overlaps(c.bounds, area)).collect();
+    let tunnels: Vec<(&Deck, Vec<[P; 2]>)> = decks.iter().filter(|d| d.structure == Structure::Tunnel).map(|d| (*d, ends_of(d).collect())).collect();
     for cut in &cuts {
         for ring in cut.shape.and(&local.shape()).0.iter().flat_map(|p| &p.rings) {
             for i in 0..ring.len() {
@@ -388,12 +389,16 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                     // The wall between two cuts is the lower one's.
                     if other.is_some_and(|_| floor[0] + floor[1] > bank(w[0]) + bank(w[1])) { continue; }
                     // Over the mouth of a tunnel only.
-                    let under = |p: P| decks.iter().find(|d| d.structure == Structure::Tunnel && d.outline.contains(beyond)).map(|d| if solid_above(d, surface, beyond) { d.height(p) + INSIDE } else { f64::INFINITY });
+                    // A bend there leaves the two outlines a little apart.
+                    let middle = (w[0] + w[1]) / 2.;
+                    let mouth = |d: &Deck, ends: &[[P; 2]]| ends.iter().any(|e| geom::project(e, middle).1 < 1.3) && (cut.at(ground, middle).min(bank(middle)) - d.height(middle)).abs() < 1.5;
+                    let below = tunnels.iter().find(|(d, ends)| mouth(d, ends) || d.outline.contains(beyond)).map(|t| t.0);
+                    let under = |p: P| below.map(|d| d.ceiling(p, surface.at(beyond)));
                     let low = [0, 1].map(|k| under(w[k]).map_or(floor[k], |h| h.max(floor[k])));
                     let high = [0, 1].map(|k| bank(w[k]));
                     let [mine, theirs] = [-0.1, 0.1].map(|d| raised((w[0] + w[1]) / 2. + out * d));
                     let step = (high[0] + high[1] - floor[0] - floor[1]) / 2.;
-                    if step.abs() + mine + theirs < 0.02 || low[0].is_infinite() { continue; }
+                    if step.abs() + mine + theirs < 0.02 { continue; }
                     // Whoever walks or drives above a wall is kept from falling.
                     // It rises with the drop.
                     let lip = [0, 1].map(|k| ((high[k] - floor[k]).abs() / DROP - 0.5).clamp(0., 1.) * PARAPET);
@@ -405,7 +410,9 @@ pub fn retain(meshes: &mut Meshes, local: &Local, surface: &Surface, roads: &Roa
                         if some { coping(concrete, local, [w[1], w[0]], out * THICK, [high[1].max(low[1]), high[0].max(low[0])], [lip[1], lip[0]]); }
                     } else {
                         let floor = [floor[0] + mine, floor[1] + mine];
-                        wall(concrete, local, [w[0], w[1]], [high[0] - 0.1, high[1] - 0.1], [floor[0] + lip[0], floor[1] + lip[1]], 0);
+                        // A street over the mouth of a tunnel has its road down there.
+                        let foot = [0, 1].map(|k| under(w[k]).map_or(high[k] - 0.1, |h| h.max(high[k] - 0.1)).min(floor[k]));
+                        wall(concrete, local, [w[0], w[1]], foot, [floor[0] + lip[0], floor[1] + lip[1]], 0);
                         if some { coping(concrete, local, [w[0], w[1]], -out * THICK, floor, lip); }
                     }
                 }
@@ -430,11 +437,6 @@ fn coping(out: &mut Builder, local: &Local, [a, b]: [P; 2], away: P, foot: [f64;
     out.edge();
     wall(out, local, [b + away, a + away], [foot[1] - 0.1, foot[0] - 0.1], [top[1], top[0]], 0);
     out.edge();
-}
-
-/// Whether a tunnel has its roof there.
-fn solid_above(deck: &Deck, surface: &Surface, p: P) -> bool {
-    surface.at(p) - deck.height(p) >= INSIDE + COVER
 }
 
 /// Banks around water, seen from it, and the steps between a river's levels.
@@ -468,6 +470,85 @@ pub fn shore(meshes: &mut Meshes, local: &Local, surface: &Surface, wet: &[(Shap
     }
 }
 
+/// Edges of a deck's outline, and whether one closes an end of it.
+fn rim(deck: &Deck) -> impl Iterator<Item = ([P; 2], bool)> + '_ {
+    let total = length(&deck.line);
+    deck.outline.0.iter().flat_map(|p| &p.rings).flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]])).map(move |[a, b]| {
+        let (s, _) = geom::project(&deck.line, (a + b) / 2.);
+        let along = geom::at(&deck.line, s).map_or(P::X, |a| a.1);
+        ([a, b], (s < 0.3 || s > total - 0.3) && (b - a).normalize_or_zero().dot(along).abs() <= 0.7)
+    })
+}
+
+/// Whether one of two decks begins or ends on the other.
+fn meet(a: &Deck, b: &Deck) -> bool {
+    let on = |a: &Deck, b: &Deck| [a.line[0], a.line[a.line.len() - 1]].iter().any(|p| geom::project(&b.line, *p).1 < 1.);
+    on(a, b) || on(b, a)
+}
+
+fn ends_of(deck: &Deck) -> impl Iterator<Item = [P; 2]> + '_ {
+    rim(deck).filter(|e| e.1).map(|e| e.0)
+}
+
+/// Walls and ceiling of a tunnel, all the way, and from outside whatever of it
+/// the ground doesn't cover (`hood`).
+#[expect(clippy::too_many_arguments)]
+fn bore(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, hood: &Shape, decks: &[Deck], outline: &Shape, sides: &[[P; 2]]) {
+    let tile = local.shape();
+    let ceiling = |p: P| deck.ceiling(p, surface.at(p));
+    let top = |p: P| ceiling(p) + Bore::COVER;
+    let run = |edges: &[[P; 2]], emit: &mut dyn FnMut(P, P)| {
+        for [a, b] in edges {
+            for part in tile.clip(&[*a, *b], true) {
+                for w in part.windows(2) { for s in stations(surface, w[0], w[1]).windows(2) { emit(s[0], s[1]); } }
+            }
+        }
+    };
+    // Where another joins it there is no wall between them. Two bores side by
+    // side have one.
+    let bounds = deck.outline.bounds();
+    let near: Vec<&Deck> = decks.iter().filter(|o| !std::ptr::eq(*o, deck) && o.structure == Structure::Tunnel && geom::overlaps(o.outline.bounds(), bounds) && meet(deck, o)).collect();
+    let joined = |a: P, b: P| {
+        let p = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.15;
+        near.iter().any(|o| (o.height(p) - deck.height(p)).abs() < 1.5 && o.outline.contains(p))
+    };
+    let lining = mesh(meshes, Material::TunnelLining);
+    run(sides, &mut |a, b| {
+        if joined(a, b) { return; }
+        lining.edge();
+        wall(lining, local, [b, a], [deck.height(b), deck.height(a)], [ceiling(b), ceiling(a)], 0);
+    });
+    lining.edge();
+    cells(outline, local.rim, surface.step(), &mut |piece| lining.fan(false, piece, |p| local.at(p, ceiling(p))));
+    // The face above each mouth, from the ceiling up. Not where it goes on.
+    let out = mesh(meshes, Material::Concrete);
+    let ends: Vec<[P; 2]> = ends_of(deck).collect();
+    let open: Vec<[P; 2]> = ends.iter().copied().filter(|[a, b]| { let beyond = (*a + *b) / 2. - (*b - *a).normalize_or_zero().perp() * 0.3; !decks.iter().any(|d| d.structure == Structure::Tunnel && d.outline.contains(beyond)) }).collect();
+    run(&open, &mut |a, b| {
+        // A hair inside, as a cut may have a wall there too.
+        let inward = (b - a).normalize_or_zero().perp() * 0.03;
+        out.edge();
+        wall(out, local, [a + inward, b + inward], [ceiling(a), ceiling(b)], [top(a).max(surface.at(a)), top(b).max(surface.at(b))], 0);
+    });
+    let hood = hood.and(&tile);
+    if hood.is_empty() { return; }
+    out.edge();
+    cells(&hood, local.rim, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, top(p))));
+    for ring in hood.0.iter().flat_map(|p| &p.rings) {
+        for i in 0..ring.len() {
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            // The mouths have their faces.
+            let mouth = |p: P| ends.iter().any(|e| geom::project(e, p).1 < 0.05);
+            if on_rim(local, a, b) || mouth((a + b) / 2.) { continue; }
+            for w in stations(surface, a, b).windows(2) {
+                out.edge();
+                let foot = |p: P| surface.at(p).min(top(p)) - 0.1;
+                wall(out, local, [w[0], w[1]], [foot(w[0]), foot(w[1])], [top(w[0]), top(w[1])], 0);
+            }
+        }
+    }
+}
+
 pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, open: &Shape, decks: &[Deck]) {
     let tile = local.shape();
     let outline = deck.outline.and(&tile);
@@ -484,16 +565,8 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
     flat(mesh(meshes, Material::Asphalt), &asphalt, 0., true);
     flat(mesh(meshes, Material::Paving), &walk, KERB, true);
     curtain(mesh(meshes, Material::Kerb), local, surface, &walk, |_, _| true, |p| [deck.height(p), deck.height(p) + KERB]);
-    let total = length(&deck.line);
     // The ends stay open for traffic.
-    let sides: Vec<[P; 2]> = deck.outline.0.iter().flat_map(|p| &p.rings).flat_map(|r| (0..r.len()).map(|i| [r[i], r[(i + 1) % r.len()]]))
-        .filter(|[a, b]| {
-            let middle = (*a + *b) / 2.;
-            let (s, _) = geom::project(&deck.line, middle);
-            let along = geom::at(&deck.line, s).map_or(P::X, |a| a.1);
-            let end = s < 0.3 || s > total - 0.3;
-            !end || (*b - *a).normalize_or_zero().dot(along).abs() > 0.7
-        }).collect();
+    let sides: Vec<[P; 2]> = rim(deck).filter(|e| !e.1).map(|e| e.0).collect();
     let run = |emit: &mut dyn FnMut(P, P)| {
         for [a, b] in &sides {
             for part in tile.clip(&[*a, *b], true) {
@@ -503,39 +576,7 @@ pub fn deck(meshes: &mut Meshes, local: &Local, surface: &Surface, deck: &Deck, 
             }
         }
     };
-    if deck.structure == Structure::Tunnel {
-        let inside = |p: P| {
-            let road = deck.height(p);
-            if open.contains(p) { [road, surface.at(p).max(road)] } else { [road, road + INSIDE] }
-        };
-        let lining = mesh(meshes, Material::TunnelLining);
-        run(&mut |a, b| {
-            lining.edge();
-            // A wall belongs to the stretch its middle is in.
-            let middle = inside((a + b) / 2. + (b - a).normalize_or_zero().perp() * 0.3);
-            let covered = middle[1] - middle[0] == INSIDE;
-            let height = |p: P| if covered { deck.height(p) + INSIDE } else { surface.at(p).max(deck.height(p)) };
-            wall(lining, local, [b, a], [deck.height(b), deck.height(a)], [height(b), height(a)], 0);
-        });
-        let covered = outline.minus(open);
-        flat(mesh(meshes, Material::TunnelLining), &covered, INSIDE, false);
-        // The front above the mouth.
-        let front = mesh(meshes, Material::Concrete);
-        for part in &open.and(&tile).0 {
-            for i in 0..part.rings[0].len() {
-                let (a, b) = (part.rings[0][i], part.rings[0][(i + 1) % part.rings[0].len()]);
-                let beyond = (a + b) / 2. - (b - a).normalize_or_zero().perp() * 0.3;
-                if on_rim(local, a, b) || !covered.contains(beyond) { continue; }
-                front.edge();
-                for w in stations(surface, a, b).windows(2) {
-                    let low = [w[1], w[0]].map(|p| deck.height(p) + INSIDE);
-                    let high = [w[1], w[0]].map(|p| surface.at(p) + 0.6);
-                    wall(front, local, [w[1], w[0]], low, [high[0].max(low[0]), high[1].max(low[1])], 0);
-                }
-            }
-        }
-        return;
-    }
+    if deck.structure == Structure::Tunnel { return bore(meshes, local, surface, deck, open, decks, &outline, &sides); }
     flat(mesh(meshes, Material::Concrete), &outline, -SLAB, false);
     // One bridge has no edge where its decks meet.
     let bounds = deck.outline.bounds();
