@@ -60,6 +60,41 @@ What a rule derives from mapped things is `INFERRED`, what is merely plausible `
 
 To add a region write its TOML file and check each provider's coverage and licence. City names and coordinates don't belong in code.
 
+## Motorway coverage
+
+`ch-transit` follows Swiss A1 and A2 mainlines, common stretches such as
+`A1;A4`, and connected motorway and trunk ramps. The region lists inclusive
+z14 columns `[x, first_y, last_y]` so it can cross the country without
+importing the entire rectangle. Both the route audit and the importer trace
+segments between nodes, including tiles crossed by a long tunnel or bridge.
+The importer splits the corridor into local groups **before** extracting OSM.
+For a local build pick a part, for example `map fetch ch-transit@1/48`
+followed by `map build ch-transit@1/48` and `map validate`.
+
+Check the columns against the pinned country extract after updating its
+URL and checksum. Add `--emit` to print replacement columns for review.
+
+```sh
+mise exec -- uv run scripts/maps-highways.py regions/ch/transit.toml \
+  ~/.cache/fsdviz-maps/osm/switzerland-261226.osm.pbf A1 A2
+```
+
+The audit counts OSM ways with matching `ref` values and follows links to
+their ends. A shared way counts once in the combined total. Unnumbered
+mainlines and roads outside the extract need separate review. The audit
+checks source coverage. Use `map validate` on the compiled store to see
+clipped pieces and carriageway kilometres per road class and structure.
+Both directions count. New builds sample the asphalt under each moving
+lane at intervals of at most two metres. A run of six metres without a
+surface within half a metre of the expected height in one detail tile
+blocks publication. Debug notes give the location, way, structure and lane.
+
+For real toll approaches use `it-a9-grandate`, `at-bosruck` and `si-hrusica`.
+The build log counts mapped booth nodes with room for a cabin. A node on a
+multi-lane way can represent the entire plaza. Check the canopy, islands,
+lane count and clearance visually in both directions. A toll fee alone
+doesn't imply a physical booth.
+
 ## Landmarks
 
 The [catalogue](../assets/landmarks/catalog.rs) holds the location, OSM parts and model of each landmark. Ordinary buildings still use the façade generator. Each model goes into one z16 tile and the matching part of the z14 overview. The replay, car and explorer read the same compressed triangles. No client needs the source assets.

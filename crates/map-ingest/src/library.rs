@@ -25,7 +25,7 @@ const CONNECTIONS: usize = 6;
 
 /// Of all that decides which files a region needs.
 fn config(region: &Region) -> String {
-    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan, neighbour, part } = region;
+    let Region { id, name: _, country: _, start: _, units, backdrop, osm, photo, survey, scan, neighbour, part, corridor: _ } = region;
     hex(&Sha256::digest(format!("{VERSION} {EXTRACT} {id} {units:?} {backdrop} {osm:?} {photo:?} {survey:?} {scan:?} {neighbour:?} {part:?}")))
 }
 
@@ -33,6 +33,9 @@ fn config(region: &Region) -> String {
 /// Sources a region can do without are left out if they fail, with a word on
 /// stderr, and tried again the next time.
 pub fn fetch(region: &Region, cache: &Path) -> Result<Vec<SourceInfo>, Error> {
+    if region.corridor && region.units.len() > 64 {
+        return Err(Error(format!("{}: fetch the corridor in parts (REGION@I/N) to bound the OSM extract", region.id)));
+    }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(CONNECTIONS).build().map_err(Error::at(cache))?;
     pool.install(|| {
         let path = Lock::path(cache, &region.id);
@@ -107,7 +110,11 @@ fn resolve(region: &Region, cache: &Path) -> Result<Lock, Error> {
     let extract = fetch_osm(region, &store)?;
     let (items, _) = extract.items();
     let config = config(region);
-    let region = &settled(region, &items);
+    let local = settled(region, &items);
+    if region.corridor && local.units != region.units {
+        return Err(Error(format!("{}: a corridor unit lost its road, regenerate the columns", region.id)));
+    }
+    let region = &local;
     let mut sources = vec![
         SourceInfo {
             id: "osm".into(), version: region.osm.url.rsplit('/').next().unwrap_or_default().trim_end_matches(".osm.pbf").into(),

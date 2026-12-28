@@ -87,6 +87,8 @@ pub struct Region {
     survey: Vec<SurveySource>,
     scan: Vec<String>,
     neighbour: Option<Country>,
+    /// Corridors are split before extraction, ordinary boxes after settlement.
+    corridor: bool,
     /// The first is 1, of how many.
     part: Option<(usize, usize)>,
 }
@@ -130,7 +132,9 @@ struct RegionFile {
     country: String,
     start: (f64, f64, f32),
     /// West, south, east, north.
-    bbox: [f64; 4],
+    bbox: Option<[f64; 4]>,
+    /// Sparse z14 columns [x, first y, last y], inclusive.
+    columns: Option<Vec<[u32; 3]>>,
     #[serde(default = "backdrop")]
     backdrop: f64,
     osm: OsmSource,
@@ -168,7 +172,29 @@ impl Region {
     /// A share of its units, as a region with a cache of its own.
     pub fn part(self, i: usize, n: usize) -> Result<Self, Error> {
         if !(1..=n).contains(&i) { return Err(Error(format!("part {i} of {n}"))); }
-        Ok(Self { id: format!("{}.{i}-{n}", self.id), part: Some((i, n)), ..self })
+        let id = format!("{}.{i}-{n}", self.id);
+        if !self.corridor { return Ok(Self { id, part: Some((i, n)), ..self }); }
+        if n > self.units.len() { return Err(Error("more parts than corridor units".into())); }
+        // A country-wide extract won't fit in a region job. Split along
+        // the longer axis until only this job's local box remains.
+        let mut units = self.units;
+        let (mut i, mut n) = (i, n);
+        while n > 1 {
+            let span = |axis: fn(&TileId) -> u32| units.iter().map(axis).max().unwrap() - units.iter().map(axis).min().unwrap();
+            if span(|t| t.x) >= span(|t| t.y) { units.sort(); } else { units.sort_by_key(|t| (t.y, t.x)); }
+            let half = n / 2;
+            let cut = units.len() * half / n;
+            if i <= half {
+                units.truncate(cut);
+                n = half;
+            } else {
+                units = units.split_off(cut);
+                i -= half;
+                n -= half;
+            }
+        }
+        units.sort();
+        Ok(Self { id, units, ..self })
     }
 
     fn parse(text: &str, folder: &Path) -> Result<Self, Error> {
@@ -184,17 +210,29 @@ impl Region {
         let neighbour = file.neighbour.as_deref().map(country).transpose()?;
         let country = country(&file.country)?;
         if neighbour.is_some() && country != Country::CH { return bad("neighbour: only the Swiss border is known"); }
-        let [west, south, east, north] = file.bbox;
-        if !(-180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.) {
-            return bad("bbox: west, south, east, north in degrees");
-        }
         if !(0. ..=60.).contains(&file.backdrop) { return bad("backdrop: 0 to 60 km"); }
         let tile = |lat: f64, lon: f64| TileId::containing(lat.to_radians(), lon.to_radians(), UNIT);
-        let (nw, se) = (tile(north, west), tile(south, east));
-        if (se.x - nw.x + 1) * (se.y - nw.y + 1) > 4096 { return bad("bbox: more than 4096 units"); }
-        let mut units: Vec<_> = (nw.x..=se.x).flat_map(|x| (nw.y..=se.y).map(move |y| TileId { z: UNIT, x, y })).collect();
+        let corridor = file.columns.is_some();
+        let columns = match (file.bbox, file.columns) {
+            (Some([west, south, east, north]), None) => {
+                if !(-180. <= west && west < east && east <= 180. && -85. < south && south < north && north < 85.) {
+                    return bad("bbox: west, south, east, north in degrees");
+                }
+                let (nw, se) = (tile(north, west), tile(south, east));
+                (nw.x..=se.x).map(|x| [x, nw.y, se.y]).collect()
+            }
+            (None, Some(columns)) => columns,
+            _ => return bad("give either bbox or columns"),
+        };
+        let mut units = vec![];
+        for [x, first, last] in columns {
+            if first > last || TileId::new(UNIT, x, last).is_none() { return bad("invalid z14 column"); }
+            if units.len() + (last - first + 1) as usize > 4096 { return bad("more than 4096 units"); }
+            units.extend((first..=last).map(|y| TileId { z: UNIT, x, y }));
+        }
         units.sort();
-        if !units.contains(&tile(file.start.0, file.start.1)) { return bad("start: outside the bbox"); }
+        if units.windows(2).any(|w| w[0] == w[1]) { return bad("overlapping columns"); }
+        if !units.contains(&tile(file.start.0, file.start.1)) { return bad("start: outside the region"); }
         for source in &mut file.photo {
             match source {
                 PhotoSource::Named(id) => { photo::Provider::named(id)?; }
@@ -207,7 +245,7 @@ impl Region {
         }
         if let Some(id) = file.scan.iter().find(|id| !scan::known(id)) { return bad(&format!("Unknown scan {id}")); }
         Ok(Self {
-            id: file.id, name: file.name, country, start: file.start, units,
+            id: file.id, name: file.name, country, start: file.start, units, corridor,
             backdrop: file.backdrop, osm: file.osm, photo: file.photo, survey: file.survey, scan: file.scan, neighbour, part: None,
         })
     }
@@ -247,6 +285,17 @@ mod tests {
         for (from, to) in [("swissimage", "nowhere"), ("av-zh", "av-xx"), ("\"CH\"", "\"ch\""), ("8.54, 90", "9.54, 90"), ("name", "nam"), ("47.378", "47.3")] {
             assert!(Region::parse(&REGION.replace(from, to), Path::new("")).is_err(), "{from} {to}");
         }
+    }
+
+    #[test]
+    fn corridor_parts_are_disjoint_and_exhaustive() {
+        let input = REGION.replace("bbox = [8.53, 47.375, 8.54, 47.378]", "columns = [[8580,5735,5739],[8581,5736,5737]]");
+        let region = Region::parse(&input, Path::new("")).unwrap();
+        let mut pieces: Vec<_> = (1..=3).flat_map(|i| region.clone().part(i, 3).unwrap().units).collect();
+        pieces.sort();
+        assert_eq!(pieces, region.units);
+        assert!(region.part(1, 8).is_err());
+        assert!(Region::parse(&input.replace("8581", "8580"), Path::new("")).is_err());
     }
 
     #[test]
