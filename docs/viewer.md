@@ -52,6 +52,10 @@ With no download flag, the utility prints links locally. Add `-open` to open Map
 
 How well a drive stands on the detailed map, second by second and in all, without a GPU and without a place or a date in the output: `(cd viewer && FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_MAPS=DIR mise exec -- cargo test --locked --features native --lib how_the_map_lies -- --ignored --nocapture)`. `FSDVIZ_MAPS_URL` with `FSDVIZ_MAPS_CACHE` takes the maps from a host. It takes about half as long as the drive.
 
+## Whether it is the right road
+
+A judge that shares no code with the viewer's matcher ([matching.rs](../viewer/src/ui/scene/rehearsal/matching.rs)): it matches the whole drive at once to the store's roads, later records included, and holds what the viewer shows each second against that, where it is at least 95 % sure. `(cd viewer && FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_MAPS=DIR mise exec -- cargo test --locked --features native --lib the_right_road -- --ignored --nocapture)`, maps as above. Without a drive it makes one up. **The score** is the share of sure seconds that show the map with the car on the right road, in the right direction and on the right storey, where one in a wrong lane counts half. `FSDVIZ_MATCHING=after.json` keeps the result, `FSDVIZ_MATCHING_BEFORE=before.json` prints before → after and fails if the score fell by half a point, and `FSDVIZ_MATCHING_TABLE=1` lists every second. The output has no places, names or dates.
+
 ## Replay timing
 
 - During visible playback the Car camera can draw on every display refresh, including above 60 Hz. Repeated missed refreshes at 60 Hz lower resolution, on WebGPU only when the GPU caused them. Fewer pixels don't help a busy main thread. Live input and paused camera motion keep their 60 Hz limit.

@@ -11,6 +11,7 @@ use crate::scenery::{elevation, Fetched, Source, TileKey, TileSource};
 use crate::ui::layers::{DisplayMode, Layer};
 
 mod hills;
+mod matching;
 mod placement;
 
 /// A town for a map and a hillside for the terrain.
@@ -221,7 +222,7 @@ fn slope(has: impl Fn(map_format::TileId) -> bool) -> map_runtime::Memory {
 
 impl Stage {
     fn lay(&self, store: map_runtime::Memory) {
-        let world = crate::render::world::World::made_up(&self.scene.renderer(), store);
+        let world = crate::render::world::World::made_up(&self.scene.renderer(), store, 0);
         self.scene.renderer.borrow_mut().set_world(world);
     }
 }

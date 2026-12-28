@@ -10,16 +10,25 @@ const RATE: u32 = 4;
 /// How many places are sought again out of the blue.
 const JUMPS: usize = 20;
 
-struct Ride {
-    stage: Stage,
+pub(super) struct Ride {
+    pub(super) stage: Stage,
     /// It had to wait for tiles since last asked.
     late: bool,
 }
 
 impl Ride {
+    pub(super) fn new(log: Log, depot: &map_runtime::Depot) -> Self {
+        let mut stage = Stage::new(log, looks()[0]);
+        // The others say nothing of where the car stands, and take their time.
+        stage.scene.layers.retain(|l| ["map", "buildings", "aerial"].contains(&l.name()));
+        let world = World::made_up(&stage.scene.renderer(), depot.source(), 4);
+        stage.scene.renderer.borrow_mut().set_world(world);
+        Self { stage, late: false }
+    }
+
     /// `all` waits for everything around, else only for what the map needs to
     /// show: tiles from a network come when they come.
-    fn frame(&mut self, time: f64, playing: bool, all: bool) {
+    pub(super) fn frame(&mut self, time: f64, playing: bool, all: bool) {
         self.stage.frame(time, playing);
         let start = Instant::now();
         while self.stage.scene.renderer().world.as_ref().is_some_and(|w| { let [busy, needed] = w.lacks(); busy && (all || needed) }) {
@@ -51,12 +60,8 @@ fn how_the_map_lies() {
         b.finish().unwrap()
     });
     let end = log.duration as usize;
-    let mut d = Ride { stage: Stage::new(log, looks()[0]), late: false };
-    // The others say nothing of where the car stands, and take their time.
-    d.stage.scene.layers.retain(|l| ["map", "buildings", "aerial"].contains(&l.name()));
     let depot = map_runtime::Depot::open(map_runtime::Config::from_env()).expect("FSDVIZ_MAPS, or FSDVIZ_MAPS_URL and FSDVIZ_MAPS_CACHE");
-    let world = World::made_up(&d.stage.scene.renderer(), depot.source());
-    d.stage.scene.renderer.borrow_mut().set_world(world);
+    let mut d = Ride::new(log, &depot);
 
     println!("   s  look   storey  below  aside  lines  sure  moved r/a    others off wall  buried");
     let mut all: Vec<Option<Survey>> = vec![];

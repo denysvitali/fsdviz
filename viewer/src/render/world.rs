@@ -344,10 +344,12 @@ impl World {
         }
     }
 
-    /// Of a store in memory, without photographs.
+    /// Of a store in memory or elsewhere, without photographs. Decodes on so
+    /// many threads, or within the frame.
     #[cfg(all(test, feature = "native"))]
-    pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static) -> Self {
-        let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), Decoder::inline(1e3));
+    pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static, threads: usize) -> Self {
+        let decoder = if threads > 0 { Decoder::threads(threads) } else { Decoder::inline(1e3) };
+        let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), decoder);
         Self { dressed: true, ..Self::new(r, map) }
     }
 
@@ -355,6 +357,12 @@ impl World {
     #[cfg(all(test, feature = "native"))]
     pub fn standing(&self) -> Option<(f64, f64, f64)> {
         self.place.map(|p| geo::geographic(p.pose.origin))
+    }
+
+    /// The lowest and the highest ground at a place, both in the same units.
+    #[cfg(all(test, feature = "native"))]
+    pub fn surfaces(&self, (lat, lon): (f64, f64)) -> Option<[f64; 2]> {
+        self.ground.both(geo::mercator(lat, lon, LAID), LAID)
     }
 
     /// The scene's pictures that the map looks things up in, whenever they are
