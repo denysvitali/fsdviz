@@ -283,7 +283,7 @@ fn drive(strokes: &[Stroke], resolution: f64, dice: &mut Dice, over: impl Fn(f64
         over(a, l, c)
     });
     let strip = ridges::Strip::new(0., 80., 6.3, |s, l| photo.at(spot.point(s - 40., l)));
-    let lines = strip.lines(&|_| false, &|_, _, _| false);
+    let lines = strip.lines(&|_, _, _| false, &|_| false, &|_, _, _| false);
     (strip, lines)
 }
 
@@ -431,4 +431,18 @@ fn drifting_lane_lines_are_detected() {
     let (_, lines) = drive(&[line], 0.1, &mut dice, |_, _, c| c);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!((lines[0].left(40.) - 0.).abs() < 0.15 && (lines[0].left(60.) - 3.4).abs() < 0.35, "{:?}", lines[0].path);
+}
+
+#[test]
+fn centre_line_between_differently_surfaced_lanes() {
+    let strip = ridges::Strip::new(0., 40., 6., |_, left| {
+        let v = if (left + 1.5).abs() < 0.09 { 215. } else if left < -1.5 { 104. } else { 120. };
+        Some([v; 3])
+    });
+    let lines = |split: Option<f64>| strip.lines(&|_, l, _| split.is_some_and(|d| (l - d).abs() < 0.6), &|_| false, &|_, _, _| false);
+    assert!(lines(None).is_empty());
+    assert!(lines(Some(1.5)).is_empty());
+    let found = lines(Some(-1.5));
+    assert_eq!(found.len(), 1);
+    assert!(found[0].covers(20.));
 }

@@ -120,7 +120,11 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         let track = scene.tracks[i].as_ref()?;
         geom::overlaps(geom::bounds(&road.line), scene.within).then(|| lines::look(&scene, &canvas, i, track, &on[i])).flatten()
     }).collect();
-    for (i, crossings) in on.iter().enumerate() { stops::arrows(&scene, &mut canvas, i, crossings, &sights); }
+    let arrow_rows: Vec<_> = on.iter().enumerate().map(|(i, crossings)| {
+        let start = canvas.paint.len();
+        stops::arrows(&scene, &mut canvas, i, crossings, &sights);
+        start..canvas.paint.len()
+    }).collect();
     for (roads, zone) in &scene.junctions.zones {
         for deck in [scene.decks[roads[0]], scene.decks[roads[1]]] { canvas.block(deck, zone.clone()); }
     }
@@ -128,7 +132,7 @@ pub fn build(inputs: &Inputs, roads: &Roads) -> Markings {
         let Some(track) = &scene.tracks[i] else { continue };
         if !geom::overlaps(geom::bounds(&road.line), scene.within) { continue; }
         let sight = sights[i].as_ref();
-        if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight); }
+        if let Some(sight) = sight { lines::paint_seen(&mut canvas, &scene, i, track, sight, arrow_rows[i].clone()); }
         for line in lines::expected(scene.countries[i], road) {
             let solid = lines::approaches(scene.countries[i], road, &line, &on[i], track.length());
             let mut runs = lines::runs(&line, track.length(), &solid);

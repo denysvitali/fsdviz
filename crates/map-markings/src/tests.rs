@@ -249,9 +249,9 @@ fn swiss_mapped_arrows_clear_stop_lines_and_use_open_heads() {
 }
 
 #[test]
-fn detected_row_suppresses_duplicates_and_aligns_occluded_lane() {
+fn detected_rows_suppress_duplicates_and_align_occluded_lane() {
     // 2-lane one-way road tagged with turn:lanes, NO stop bar.
-    // The photo shows a crisp through arrow in the right lane (y = -1.6) at x = 15,
+    // The photo shows a crisp through arrow in the right lane (y = -1.6) at x = 12 and 28,
     // while the left lane (y = +1.6) is occluded by a car.
     let mut r = road(&[[0., 0.], [40., 0.]]);
     r.oneway = true;
@@ -266,7 +266,7 @@ fn detected_row_suppresses_duplicates_and_aligns_occluded_lane() {
         let y = 25. - (row as f64 + 0.5) * res;
         for col in 0..n {
             let x = (col as f64 + 0.5) * res - 5.;
-            let lx = x - 15.;
+            let lx = x - if x < 20. { 12. } else { 28. };
             let ly = y + 1.6;
             let shaft = (-2.6..0.8).contains(&lx) && ly.abs() < 0.11;
             let tip = (0.8..2.6).contains(&lx) && (ly.abs() - (2.6 - lx) * 0.22).abs() < 0.12;
@@ -278,11 +278,13 @@ fn detected_row_suppresses_duplicates_and_aligns_occluded_lane() {
     let m = build(&Inputs { photo: Some(photo), ..inputs(Country::CH) }, &roads);
     check(&m, &roads);
     let arrows = of(&m, Marking::Arrow);
-    assert_eq!(arrows.len(), 2, "expected 1 detected + 1 mapped arrow: {arrows:?}");
-    let det = arrows.iter().find(|p| p.evidence == Evidence::Detected).expect("detected right-lane arrow");
-    let map = arrows.iter().find(|p| p.evidence == Evidence::Mapped).expect("mapped left-lane fallback");
-    assert!((det.polygon.centroid().x - 15.).abs() < 1.0, "{det:?}");
-    assert!((map.polygon.centroid().x - det.polygon.centroid().x).abs() < 1.5, "mapped arrow should align with detected row: det={det:?} map={map:?}");
+    assert_eq!(arrows.len(), 4, "{arrows:?}");
+    for x in [12., 28.] {
+        let row: Vec<_> = arrows.iter().filter(|p| (p.polygon.centroid().x - x).abs() < 1.5).collect();
+        assert_eq!(row.len(), 2, "{row:?}");
+        assert!(row.iter().any(|p| p.evidence == Evidence::Detected && p.polygon.centroid().y < 0.));
+        assert!(row.iter().any(|p| p.evidence == Evidence::Mapped && p.polygon.centroid().y > 0.));
+    }
 }
 
 #[test]
@@ -350,4 +352,31 @@ fn roads_without_survey_align_to_painted_lane_lines() {
     // and left kerb no longer extends 1.2 m onto the north sidewalk (+4.2 m).
     assert!(roads.asphalt.contains(P::new(40., -5.3)));
     assert!(!roads.asphalt.contains(P::new(40., 4.2)));
+}
+
+#[test]
+fn bus_arrow_follows_the_outer_kerb_on_a_wide_approach() {
+    let mut r = road(&[[0., 0.], [40., 0.]]);
+    r.left.bus = true;
+    r.lanes = 3;
+    r.width = 9.3;
+    let mut roads = town(vec![r], vec![]);
+    roads.asphalt = Polygon::rectangle([P::new(0., -5.), P::new(40., 7.8)]).into();
+    let mut pixels = vec![[115u8; 3]; 500 * 500];
+    for (i, rgb) in pixels.iter_mut().enumerate() {
+        // The bus travels against the way. Its shaft is outside the tagged width.
+        let x = 25. - (i % 500) as f64 * 0.1;
+        let y = 25. - (i / 500) as f64 * 0.1 - 6.2;
+        if (-3. ..1.).contains(&x) && y.abs() < 0.11
+            || (1. ..3.).contains(&x) && (y.abs() - (3. - x) * 0.2).abs() < 0.12 {
+            *rgb = [235, 200, 70];
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(10., -10.));
+    let photo = map_core::Photo::new(500, &pixels, P::new(50., 250.), matrix, 0.1, 0);
+    let m = build(&Inputs { photo: Some(photo), ..inputs(Country::CH) }, &roads);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 1, "{arrows:?}");
+    assert_eq!(arrows[0].material, Material::PaintYellow);
+    assert!((arrows[0].polygon.centroid().y - 6.2).abs() < 0.25);
 }

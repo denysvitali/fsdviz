@@ -275,13 +275,13 @@ impl Strip {
 
     /// `ignore` names places that carry other paint, by station. `other` tells
     /// of what is no line, by station and offset, and whether it is yellow.
-    pub fn lines(&self, ignore: &dyn Fn(f64) -> bool, other: &dyn Fn(f64, f64, bool) -> bool) -> Vec<Line> {
+    pub fn lines(&self, expected: &dyn Fn(f64, f64, bool) -> bool, ignore: &dyn Fn(f64) -> bool, other: &dyn Fn(f64, f64, bool) -> bool) -> Vec<Line> {
         let mut found: Vec<(f64, Line)> = vec![];
         for (yellow, score) in [(true, &self.yellow), (false, &self.white)] {
             for chain in chains(self.marks(score, ignore)) {
                 let others = chain.iter().flat_map(|m| &m.points).filter(|p| other(p[0], p[1], yellow)).count();
                 if others * 2 > chain.iter().map(|m| m.points.len()).sum() { continue; }
-                found.extend(self.judge(&chain, yellow));
+                found.extend(self.judge(&chain, yellow, expected));
             }
         }
         // Worn yellow is also a bit white, and white beside yellow a bit
@@ -338,7 +338,7 @@ impl Strip {
 
     /// Whether a chain is a line, and its paint. The number ranks it among
     /// others at the same place.
-    fn judge(&self, chain: &[Mark], yellow: bool) -> Option<(f64, Line)> {
+    fn judge(&self, chain: &[Mark], yellow: bool, expected: &dyn Fn(f64, f64, bool) -> bool) -> Option<(f64, Line)> {
         let points: Vec<[f64; 3]> = chain.iter().flat_map(|m| &m.points).copied().collect();
         let path = smooth_path(&points);
         let left = |s: f64| crate::lines::between(&path, s).unwrap_or_default();
@@ -419,7 +419,16 @@ impl Strip {
             let (a, b): (Option<f64>, Option<f64>) = (at(-0.55), at(0.55));
             Some((a? / b?.max(1.)).ln())
         }).collect();
-        if median(&mut sides).abs() > 0.11 { return None; }
+        // A resurfaced lane can leave a shade change along its divider.
+        // Require sustained paint where the lane layout supports it. Yellow
+        // uses a colour score, often weaker than white on faded bus lanes.
+        let contrast = median(&mut sides).abs();
+        if contrast > 0.11 {
+            let (minimum, metres) = if yellow { (0.45, 12.) } else { (0.9, 15.) };
+            if contrast > 0.18 || !sure || strength < minimum { return None; }
+            let supported = points.iter().filter(|p| expected(p[0], p[1], yellow)).count();
+            if supported as f64 * ROW < metres { return None; }
+        }
         Some((strength * points.len() as f64 * if yellow { 1.3 } else { 1. }, Line { yellow, temporary: yellow && self.orange(&points), pieces, path, confidence: 0.4 + 0.6 * strength, sure, dark }))
     }
 }

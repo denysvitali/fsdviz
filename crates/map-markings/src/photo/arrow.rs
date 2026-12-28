@@ -120,7 +120,18 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         else if body > 0.54 && stem(length * 0.42) > 0.35 && sample(0.96, 0.) < 0.35 {
                             [0.58, 0.63, 0.68].into_iter().map(|x| branch(side, x, false)).fold(0f32, f32::max)
                         } else { 0. };
-                    let (l, right) = (turn(1.), turn(-1.));
+                    let (mut l, mut right) = (turn(1.), turn(-1.));
+                    // A shadow across a bus arrow can cut the branch off
+                    // the visible shaft. Look back only if the stem resumes
+                    // and a second, flared head joins it across the gap.
+                    let mut tail = 0.;
+                    if yellow && through && length < 50. && r >= 24 && l.max(right) <= 0.69
+                        && stem(-21.) > 0.35 && stem(-23.) > 0.35 {
+                        let behind = |side| [15., 17., 19.].into_iter()
+                            .map(|back| branch(side, -back / length, true)).fold(0f32, f32::max);
+                        (l, right) = (behind(1.), behind(-1.));
+                        if (l > 0.69) != (right > 0.69) { tail = 60. - length; }
+                    }
                     let turns = match (through, l > 0.69, right > 0.69) {
                         (true, true, false) => "through;left",
                         (true, false, true) => "through;right",
@@ -130,7 +141,8 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         _ => continue,
                     };
                     let score = shaft + body + if through { head + 0.4 + 0.35 * l.max(right) } else { l.max(right) };
-                    hits.push(Arrow { along: metres(r, patch.rows) + length * STEP / 2., left: left + slope * length * STEP / 2.,
+                    let centre = (length - tail) * STEP / 2.;
+                    hits.push(Arrow { along: metres(r, patch.rows) + centre, left: left + slope * centre,
                         slope, turns, confidence: (f64::from(score) / 3.4).min(1.) });
                 }
             }
@@ -247,5 +259,23 @@ mod tests {
         let hits = find(&narrow_bus, 4.5, true);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].turns, "through", "{hits:?}");
+    }
+
+    #[test]
+    fn interrupted_bus_arrow_keeps_its_turn() {
+        for side in [-1., 0., 1.] {
+            let patch = Patch::sample([7., 4.], |x, y| {
+                let shaft = ((-3.6..-2.7).contains(&x) || (-1.25..1.2).contains(&x)) && y.abs() < 0.11;
+                let tip = (1.2..3.).contains(&x) && (y.abs() - (3. - x) * 0.22).abs() < 0.12;
+                let u = (x + 2.9) / 1.3;
+                let branch = side != 0. && (0. ..1.05).contains(&u)
+                    && ((y * side - 1.1 * u).abs() < 0.15 || u > 0.25 && (y * side - 1.).abs() < 0.13);
+                Some(if shaft || tip || branch { [230., 195., 70.] } else { [115.; 3] })
+            });
+            let hits = find(&patch, 3.5, true);
+            let expected = if side < 0. { "through;right" } else if side > 0. { "through;left" } else { "through" };
+            assert_eq!(hits.len(), 1, "{hits:?}");
+            assert_eq!(hits[0].turns, expected);
+        }
     }
 }

@@ -149,7 +149,14 @@ pub fn look(scene: &Scene, canvas: &Canvas, index: usize, track: &Track, crossin
         let p = track.at(s, left + by);
         houses.iter().any(|h| geom::overlaps(h.1, [p, p]) && h.0.contains(p))
     });
-    let mut lines = strip.lines(&ignore, &|s, left, yellow| roof(s, left) || steel(s, left) || !yellow && kerb(s, left));
+    let divider = middle(road).filter(|_| road.divider != Divider::None).map(|i| borders(road)[i as usize]);
+    let expected = |s: f64, left: f64, yellow: bool| {
+        if !yellow { return divider.is_some_and(|d| (left - d).abs() < 0.6); }
+        // A bus divider must have room for traffic on both sides.
+        let bus = if left > 0. { road.left.bus } else { road.right.bus };
+        bus && paved(s, left + 2.) && paved(s, left - 2.)
+    };
+    let mut lines = strip.lines(&expected, &ignore, &|s, left, yellow| roof(s, left) || steel(s, left) || !yellow && kerb(s, left));
     // A solid lane line hidden just before a crossing (e.g. by a tent, tree or
     // waiting queue) continues up to the crossing rather than stopping dead.
     for l in &mut lines {
@@ -233,9 +240,19 @@ impl Sight {
 }
 
 /// Paints the lines as measured.
-pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, sight: &Sight) {
+pub fn paint_seen(canvas: &mut Canvas, scene: &Scene, index: usize, track: &Track, sight: &Sight, arrows: std::ops::Range<usize>) {
     let road = &scene.roads.roads[index];
+    // Roof edges can look like another white line through a turn lane.
+    // Reject one only where a neighbouring divider and an arrow agree.
+    let arrows: Vec<_> = canvas.paint[arrows].iter().filter(|p| p.evidence == Evidence::Mapped)
+        .map(|p| track.locate(p.polygon.centroid())).collect();
     for line in &sight.lines {
+        if !line.yellow && arrows.iter().any(|&(s, off)| {
+            line.covers(s) && (line.left(s) - off).abs() < 0.7 && sight.lines.iter().any(|other| {
+                !other.yellow && other.covers(s) && (1. ..1.6).contains(&(other.left(s) - line.left(s)).abs())
+                    && (other.left(s) - off).abs() > 1.2
+            })
+        }) { continue; }
         // At its median place.
         let mut lefts: Vec<f64> = line.path.iter().map(|p| p[1]).collect();
         lefts.sort_by(f64::total_cmp);
