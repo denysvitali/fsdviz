@@ -62,17 +62,24 @@ pub fn check(store: &Store, snapshot: &Snapshot) -> Result<Report> {
     for (id, _) in tiles.iter().filter(|t| t.0.z == 16) {
         for (mine, theirs, next) in [('e', 'w', TileId { x: id.x + 1, ..*id }), ('s', 'n', TileId { y: id.y + 1, ..*id })] {
             let (Some(a), Some(b)) = (rims.get(&(*id, mine)), rims.get(&(next, theirs))) else { continue };
-            let gap = a.iter().filter(|(k, _)| b.contains_key(k)).filter_map(|(k, ha)| {
-                // A wall that crosses the edge has two heights a hair apart.
-                let hb = (k - 2..=k + 2).filter_map(|k| b.get(&k)).flatten();
-                hb.flat_map(|y| ha.iter().map(move |x| (x - y).abs())).min()
-            }).max().unwrap_or(0);
+            let gap = step(a, b);
             if gap > 20 { r.flaws.push(format!("{id} and {next} are {gap} mm apart in height")); }
         }
     }
     let close = tiles.keys().filter(|t| t.z == 16).count();
     if r.flaws.len() > (close / 100).max(3) { r.problems.push(format!("{} flaws in {close} tiles are too many", r.flaws.len())); }
     Ok(r)
+}
+
+/// The most that two tiles differ in height along their common edge.
+fn step(a: &Rim, b: &Rim) -> i32 {
+    // A wall that crosses the edge or has a corner there has two heights a
+    // hair apart, and the two tiles may round them to different places.
+    let near = |rim: &Rim, k: i32| -> Vec<i32> { (k - 2..=k + 2).filter_map(|k| rim.get(&k)).flatten().copied().collect() };
+    a.keys().filter(|k| b.contains_key(k)).filter_map(|&k| {
+        let theirs = near(b, k);
+        near(a, k).into_iter().flat_map(|x| theirs.iter().map(move |y| (x - y).abs())).min()
+    }).max().unwrap_or(0)
 }
 
 fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut HashMap<(TileId, char), Rim>) -> Result<()> {
@@ -188,5 +195,21 @@ impl Report {
             (0, n) => println!("✓ usable, {n} flaws to fix"),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wall_on_the_edge_is_no_gap_but_a_step_between_tiles_is() {
+        let rim = |points: &[(i32, i32)]| { let mut r = Rim::new(); for &(k, h) in points { r.entry(k).or_default().push(h); } r };
+        // The wall's foot and top, in one tile a unit further on.
+        let one = rim(&[(0, 100), (400, 104), (401, 3900), (900, 3910)]);
+        let other = rim(&[(0, 100), (401, 104), (402, 3900), (900, 3910)]);
+        assert_eq!([step(&one, &other), step(&other, &one)], [0, 0]);
+        assert_eq!(step(&one, &rim(&[(0, 130), (400, 134), (401, 3930), (900, 3940)])), 30);
+        assert_eq!(step(&one, &rim(&[(0, 100), (900, 104)])), 3806);
     }
 }
