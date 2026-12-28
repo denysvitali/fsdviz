@@ -5,12 +5,12 @@ fn the_camera_stays_above_a_crest_and_flat_roads_leave_it_alone() {
     for view in [View::Follow, View::Chase, View::Wide, View::Orbit] {
         let mut rig = CameraRig::new(view, 0.6);
         let level = (rig.eye(), rig.target());
-        assert!(!rig.climb(|_| 0.) && (rig.eye(), rig.target()) == level);
+        assert!(!rig.climb(0., |_| 0.) && (rig.eye(), rig.target()) == level);
         // The road behind the car is higher than the car.
         let hill = |p: Vec2| 0.5 * p.y;
-        rig.climb(hill);
+        rig.climb(0., hill);
         assert!(rig.eye().y > hill(rig.eye().xz()) + 1., "{view:?}");
-        rig.climb(|_| 0.);
+        rig.climb(0., |_| 0.);
         assert_eq!((rig.eye(), rig.target()), level);
     }
 }
@@ -707,4 +707,22 @@ fn rig_aims_once_per_time_and_keeps_driver_fixed() {
     assert!(rig.aim(5.1, |lens| Some(director(&drive, 5.1, lens.aspect))));
     let vp = rig.view_projection();
     assert!(vp.is_finite());
+}
+
+#[test]
+fn follow_keeps_below_the_ceiling_and_returns_to_its_framing() {
+    for aspect in [0.5, 1., 1.8] {
+        let mut rig = CameraRig::new(View::Follow, aspect).on_page();
+        rig.frame_live(aspect);
+        rig.frame_junction(JunctionView { pull: 0.8, aim: Vec2::new(0., -12.) });
+        let home = (rig.eye(), rig.target());
+        for grade in [-0.1, 0., 0.1] {
+            let road = |p: Vec2| grade * p.y;
+            rig.climb(1., road);
+            assert!((1.5..3.3).contains(&(rig.eye().y - road(rig.eye().xz()))));
+            assert!(!rig.climb(1., road));
+        }
+        rig.climb(0., |_| 0.);
+        assert_eq!((rig.eye(), rig.target()), home);
+    }
 }

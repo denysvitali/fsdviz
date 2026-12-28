@@ -75,6 +75,14 @@ struct Piece {
     way: usize,
 }
 
+impl Piece {
+    /// Measure across the road. A small heading error measured from the
+    /// start of a long piece would otherwise put us several lanes away.
+    fn right(&self, forward: bool) -> DVec2 {
+        if forward { -self.along.perp() } else { self.along.perp() }
+    }
+}
+
 pub struct Roads<'a> {
     ways: &'a [Way],
     pieces: Vec<Piece>,
@@ -87,6 +95,8 @@ pub struct Storey {
     /// Over how many of the last places the map has nothing there.
     pub torn: usize,
     pub tunnel: bool,
+    /// Sideways correction to leave room for the body beside a tunnel wall.
+    pub inset: DVec2,
 }
 
 /// Where on a way a place lies.
@@ -96,6 +106,7 @@ struct Spot {
     at: DVec2,
     /// Beside it in the middle of the way, the farthest from walls.
     middle: DVec2,
+    inset: DVec2,
     cost: f64,
 }
 
@@ -123,10 +134,15 @@ impl<'a> Roads<'a> {
             let turn = p.along.dot(along);
             if turn.abs() < 0.8 { continue; }
             // Metres right of the middle, for the driver.
-            let (cost, off) = way.lane(turn > 0., to.dot(DVec2::new(along.y, -along.x)), seen);
+            let right = p.right(turn > 0.);
+            let across = to.dot(right);
+            let (cost, off) = way.lane(turn > 0., across, seen);
             let cost = cost + 2. * (1. - turn.abs());
             if cost > LOST { continue; }
-            let spot = Spot { way: p.way, middle: p.a + p.along * s.clamp(0., p.length), at: at - DVec2::new(along.y, -along.x) * (off - off.clamp(-0.5, 0.5)), cost };
+            // Keep the whole car on the pavement without resisting lane changes.
+            let room = (way.half - 1.5).max(0.);
+            let inset = right * (across.clamp(-room, room) - across);
+            let spot = Spot { way: p.way, inset, middle: p.a + p.along * s.clamp(0., p.length), at: at - right * (off - off.clamp(-0.5, 0.5)), cost };
             match out.iter_mut().find(|o| o.way == p.way) {
                 Some(o) if o.cost > cost => *o = spot,
                 Some(_) => {}
@@ -157,31 +173,34 @@ impl<'a> Roads<'a> {
         let held = last.unwrap_or(DVec2::ZERO);
         // Along a straight tunnel nothing tells, so it stays.
         let usual = if places.last().is_some_and(|p| p.fix) || last.is_none() { (DVec2::ZERO, 0.012) } else { (held, 0.3) };
+        // A seek can start in a tunnel, with no earlier correction to hold.
+        // Allow one more grid step there, including on a fabricated GPS fix.
+        let reach = if last.is_none() && self.pieces.iter().any(|p| self.ways[p.way].kind == Kind::Tunnel) { ASTRAY + 2. } else { ASTRAY };
         let mut starts = vec![(self.misfit(places, held, usual, &mut scratch), held)];
         if last.is_none() || starts[0].0 > 0.25 * LOST {
             // Each lane is a valley of its own: from the bottom of every one.
-            const N: i32 = (ASTRAY / 2.) as i32 + 1;
-            const SIDE: i32 = 2 * N + 1;
-            let by = |i: i32| usual.0 + DVec2::new(f64::from(i % SIDE - N), f64::from(i / SIDE - N)) * 2.;
-            let costs: Vec<f64> = (0..SIDE * SIDE).map(|i| self.misfit(places, by(i), usual, &mut scratch)).collect();
-            starts.extend((0..SIDE * SIDE).filter(|i| (1..SIDE - 1).contains(&(i % SIDE)) && (1..SIDE - 1).contains(&(i / SIDE))).filter_map(|i| {
+            let n = (reach / 2.) as i32 + 1;
+            let side = 2 * n + 1;
+            let by = |i: i32| usual.0 + DVec2::new(f64::from(i % side - n), f64::from(i / side - n)) * 2.;
+            let costs: Vec<f64> = (0..side * side).map(|i| self.misfit(places, by(i), usual, &mut scratch)).collect();
+            starts.extend((0..side * side).filter(|i| (1..side - 1).contains(&(i % side)) && (1..side - 1).contains(&(i / side))).filter_map(|i| {
                 let cost = costs[i as usize];
-                [1, -1, SIDE, -SIDE].iter().all(|k| costs[(i + k) as usize] >= cost).then(|| (cost, by(i)))
+                [1, -1, side, -side].iter().all(|k| costs[(i + k) as usize] >= cost).then(|| (cost, by(i)))
             }));
             starts.sort_by(|a, b| a.0.total_cmp(&b.0));
             starts.truncate(8);
         }
-        let (cost, best) = starts.into_iter().map(|start| self.settle(places, start, usual, &mut scratch)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (cost, best) = starts.into_iter().map(|start| self.settle(places, start, usual, reach, &mut scratch)).min_by(|a, b| a.0.total_cmp(&b.0))?;
         (cost < 0.6 * LOST).then_some(best)
     }
 
     /// Down to the lowest misfit nearby.
-    fn settle(&self, places: &[Place], (mut cost, mut best): (f64, DVec2), usual: (DVec2, f64), scratch: &mut Vec<Spot>) -> (f64, DVec2) {
+    fn settle(&self, places: &[Place], (mut cost, mut best): (f64, DVec2), usual: (DVec2, f64), reach: f64, scratch: &mut Vec<Spot>) -> (f64, DVec2) {
         for step in [1., 0.5, 0.25] {
             loop {
                 let next = [DVec2::X, DVec2::Y, DVec2::NEG_X, DVec2::NEG_Y].map(|d| best + d * step).into_iter()
                     .map(|by| (self.misfit(places, by, usual, scratch), by)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-                if next.0 > cost - 1e-6 || next.1.distance(usual.0) > ASTRAY + 2. { break; }
+                if next.0 > cost - 1e-6 || next.1.distance(usual.0) > reach + 2. { break; }
                 (cost, best) = next;
             }
         }
@@ -245,9 +264,12 @@ impl<'a> Roads<'a> {
             for s in &mut now { s.cost -= least; }
             (before, last) = (now, Some(at));
         }
-        before.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|s| Storey {
-            height: s.height, torn: s.torn, tunnel: s.way.is_some_and(|w| self.ways[w].kind == Kind::Tunnel),
-        })
+        let best = before.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost))?;
+        let tunnel = best.way.is_some_and(|w| self.ways[w].kind == Kind::Tunnel);
+        let inset = if tunnel && last == places.last().map(|p| p.at + by) {
+            spots.iter().find(|s| Some(s.way) == best.way).map_or(DVec2::ZERO, |s| s.inset)
+        } else { DVec2::ZERO };
+        Some(Storey { height: best.height, torn: best.torn, tunnel, inset })
     }
 }
 
@@ -279,7 +301,8 @@ pub fn aside(ways: &[Way], along: DVec2, seen: [u8; 2]) -> Option<f64> {
     roads.pieces.iter().filter_map(|p| {
         let (s, turn) = (-p.a.dot(p.along), p.along.dot(along));
         if !(-2. ..p.length + 2.).contains(&s) || turn.abs() < 0.8 { return None; }
-        Some(ways[p.way].lane(turn > 0., -p.a.dot(DVec2::new(along.y, -along.x)), seen).1)
+        let way = &ways[p.way];
+        (way.lanes[usize::from(turn < 0.)] > 0).then(|| way.lane(turn > 0., -p.a.dot(p.right(turn > 0.)), seen).1)
     }).min_by(|a, b| a.abs().total_cmp(&b.abs())).filter(|off| off.abs() < 20.)
 }
 

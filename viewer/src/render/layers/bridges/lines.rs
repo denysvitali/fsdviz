@@ -341,13 +341,13 @@ pub fn smooth(line: &[Vec2]) -> Vec<Vec2> {
 
 /// From `at` on along the lines, turning as little as possible where one
 /// ends, for `metres`. Also which lines it used. None without a line there.
-pub fn follow<'a>(lines: impl Iterator<Item = &'a [Vec2]> + Clone, at: Vec2, dir: Vec2, metres: f32) -> Option<(Vec<Vec2>, Vec<usize>)> {
+pub fn follow<'a>(lines: impl Iterator<Item = (&'a [Vec2], Flow)> + Clone, at: Vec2, dir: Vec2, metres: f32) -> Option<(Vec<Vec2>, Vec<usize>)> {
     let (mut here, mut dir, mut left) = (at, dir, metres);
     let (mut path, mut used) = (vec![at], vec![]);
     while left > 0. {
-        let next = lines.clone().enumerate().filter(|(i, _)| !used.contains(i)).flat_map(|(i, l)| {
+        let next = lines.clone().enumerate().filter(|(i, _)| !used.contains(i)).flat_map(|(i, (l, flow))| {
             let last = l.len() - 1;
-            [(i, l, 0, 1), (i, l, last, last - 1)]
+            [(i, l, 0, 1), (i, l, last, last - 1)].into_iter().filter(move |c| flow.allows(if c.2 == 0 { 1. } else { -1. }))
         }).filter(|(_, l, e, _)| l[*e].distance(here) < SAME)
             .map(|c| ((c.1[c.3] - c.1[c.2]).normalize_or_zero().dot(dir), c))
             .filter(|c| c.0 > BEND).max_by(|a, b| a.0.total_cmp(&b.0));

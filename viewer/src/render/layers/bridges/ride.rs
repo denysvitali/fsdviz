@@ -87,7 +87,7 @@ impl Works {
         for (i, s) in route.iter().enumerate() {
             let mut here = vec![(nowhere, ASTRAY / LASTING, 0)];
             for w in (0..areas.len()).filter(|&w| !apart([s.at, s.at], areas[w], LIMITS[0])) {
-                let flow = if w < n { self.decks[w].flow } else if w < m { streets[w - n].flow } else { Flow::Both };
+                let flow = if w < n { self.decks[w].flow } else if w < m { streets[w - n].flow } else { self.tubes[w - m].flow };
                 let best = line(w).windows(2).filter_map(|e| {
                     let dir = (e[1] - e[0]).normalize_or_zero();
                     let askew = dir.perp_dot(s.heading).abs();
@@ -164,8 +164,10 @@ impl Works {
     /// nearest one we are facing, if any.
     pub fn ahead(&self, at: Vec2, heading: Vec2, metres: f32, on: Option<usize>) -> Vec<Vec2> {
         let decks: Vec<Vec<Vec2>> = self.decks.iter().map(Deck::line).collect();
-        let lines = decks.iter().map(|l| &l[..]).chain(self.streets.iter().chain(&self.under).map(|s| &s.points[..])).chain(self.tubes.iter().map(|t| &t.line[..]));
-        let beside = |l| foot(at, l).filter(|f| f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE).map(|f| (f, l));
+        let lines = decks.iter().zip(&self.decks).map(|(l, d)| (&l[..], d.flow))
+            .chain(self.streets.iter().chain(&self.under).map(|s| (&s.points[..], s.flow)))
+            .chain(self.tubes.iter().map(|t| (&t.line[..], t.flow)));
+        let beside = |(l, flow): (_, Flow)| foot(at, l).filter(|f| flow.allows(f.2.dot(heading)) && f.0 < LIMITS[0] * 0.6 && f.2.perp_dot(heading).abs() < ALONGSIDE).map(|f| (f, l));
         let mine = on.and_then(|w| lines.clone().nth(w)).and_then(beside)
             .or_else(|| lines.clone().filter_map(beside).min_by(|a, b| a.0.0.total_cmp(&b.0.0)));
         let Some(((_, q, dir, done), line)) = mine else { return vec![] };
@@ -198,14 +200,13 @@ impl Works {
         /// From the edge of the road at least, metres.
         const EDGE: f32 = 2.;
         let mut out = vec![Vec2::ZERO; route.len()];
-        let tube = |s: &Sample| self.tubes.iter().enumerate().filter(|(_, t)| !apart([s.at; 2], t.bounds, STRAYS)).filter_map(|(k, t)| foot(s.at, &t.line).map(|f| (f, k)))
-            .filter(|(f, _)| f.0 < STRAYS && f.2.perp_dot(s.heading).abs() < ALONGSIDE).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        let tube = |s: &Sample| self.tubes.iter().enumerate().filter(|(_, t)| !apart([s.at; 2], t.bounds, STRAYS)).filter_map(|(k, t)| tunnel::beside(s, &t.line, t.flow).map(|f| (f, k)))
+            .filter(|(f, _)| f.0 < STRAYS).min_by(|a, b| a.0.0.total_cmp(&b.0.0));
         let near: Vec<_> = route.iter().map(tube).collect();
         if near.iter().all(Option::is_none) { return out; }
         let inside = tunnel::inside(route.iter().zip(&near).map(|(s, tube)| {
-            let along = |line: &[Vec2]| foot(s.at, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
             Beside {
-                ground: self.streets.iter().filter(|o| !apart([s.at; 2], o.bounds, STRAYS)).filter_map(|o| along(&o.points)).fold(f32::INFINITY, f32::min),
+                ground: self.streets.iter().filter(|o| !apart([s.at; 2], o.bounds, STRAYS)).filter_map(|o| tunnel::beside(s, &o.points, o.flow).map(|f| f.0)).fold(f32::INFINITY, f32::min),
                 tunnel: tube.map_or(f32::INFINITY, |t| t.0.0),
                 portal: self.tubes.iter().any(|t| t.portals().any(|p| p.distance(s.at) < STRAYS)),
             }

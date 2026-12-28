@@ -338,9 +338,8 @@ pub struct CameraRig {
     glide: f32,
     /// Nothing farther is drawn.
     far: f32,
-    /// Metres up from the level scene to the slope it is drawn on: what the
-    /// camera looks at, and the camera.
-    slope: [f32; 2],
+    /// Adjustments for the road and ceiling to the target and eye.
+    slope: [Vec3; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -372,7 +371,7 @@ impl CameraRig {
             junction: JunctionView::default(),
             glide: 0.,
             far: Lens::FAR,
-            slope: [0.; 2],
+            slope: [Vec3::ZERO; 2],
         }
     }
 
@@ -790,12 +789,27 @@ impl CameraRig {
     /// Follows the slope of the road, `height` at a scene (x, z), to whatever
     /// the camera looks at away from the car, and keeps the road out of the
     /// line of sight. Returns whether the camera moved.
-    pub fn climb(&mut self, height: impl Fn(Vec2) -> f32) -> bool {
+    pub fn climb(&mut self, cover: f32, height: impl Fn(Vec2) -> f32) -> bool {
         /// Metres the line of sight keeps clear of the road, at the camera.
         const CLEAR: f32 = 1.5;
         let was = std::mem::take(&mut self.slope);
         if self.fixed.is_none() {
-            let (eye, target) = (self.eye(), self.target());
+            let (start, aim) = (self.eye(), self.target());
+            // A junction can lift the automatic camera through a tunnel roof.
+            // Keep it near the car and below even a shallow street bore (4.3 m).
+            // Leave deliberate overhead and orbit views to the map cutaway.
+            let under = if matches!(self.view, View::Follow | View::Chase | View::Wide) && !self.gliding() {
+                cover * (1. - (self.orbit.scale - 1.).max(0.) * 4.).max(0.)
+            } else { 0. };
+            let mut eye = start;
+            let mut target = aim;
+            if under > 0. {
+                let back = start.xz().clamp_length_max(10.);
+                let ahead = aim.xz().clamp_length_max(6.);
+                let low = (height(back) + 3.2).min(start.y);
+                eye = start.lerp(back.extend(low).xzy(), under);
+                target = aim.lerp(ahead.extend(height(ahead) + 0.8).xzy(), under);
+            }
             let away = target.xz().length();
             let share = ((away - 10.) / 20.).clamp(0., 1.);
             let share = share * share * (3. - 2. * share);
@@ -807,13 +821,13 @@ impl CameraRig {
                 let p = from.lerp(to, t);
                 (height(p.xz()) + CLEAR * t - p.y) / t
             }).fold(0., f32::max);
-            self.slope = [up, up + over];
+            self.slope = [target - aim + Vec3::Y * up, eye - start + Vec3::Y * (up + over)];
         }
         self.slope != was
     }
 
     pub fn eye(&self) -> Vec3 {
-        self.level_eye() + Vec3::Y * self.slope[1]
+        self.level_eye() + self.slope[1]
     }
 
     fn level_eye(&self) -> Vec3 {
@@ -827,7 +841,7 @@ impl CameraRig {
     }
 
     pub fn target(&self) -> Vec3 {
-        self.level_target() + Vec3::Y * self.slope[0]
+        self.level_target() + self.slope[0]
     }
 
     fn level_target(&self) -> Vec3 {

@@ -220,6 +220,7 @@ struct Matched {
     /// Metres above the ellipsoid.
     level: Option<f64>,
     enclosed: f32,
+    cover: f32,
     /// Nothing to drive on ([`track::lost`]).
     lost: bool,
 }
@@ -258,9 +259,12 @@ fn places(scene: &Moment, bends: &[(f64, DVec2, bool)], place: impl Fn(f64, f64)
     const LOST: f64 = 2.5;
     let mut out: Vec<track::Place> = vec![];
     let (Poses::Local(poses), Some(pose)) = (scene.poses, &scene.pose) else { return out };
+    // A seekable replay can prefetch past the portal. The first fix outside
+    // must not restore GPS while the car is still in the tunnel.
+    let route = &scene.route[..scene.route.partition_point(|f| f.time <= pose.time)];
     let near = |t: f64| {
-        let i = scene.route.partition_point(|f| f.time <= t);
-        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| scene.route.get(i)).any(|f| (f.time - t).abs() < LOST)
+        let i = route.partition_point(|f| f.time <= t);
+        [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| route.get(i)).any(|f| (f.time - t).abs() < LOST)
     };
     let fix = near(pose.time) && !bends.last().is_some_and(|b| b.2);
     let bent = |metres: f64, seen: bool| match bends.get(bends.partition_point(|b| b.0 < metres)) {
@@ -286,6 +290,27 @@ fn places(scene: &Moment, bends: &[(f64, DVec2, bool)], place: impl Fn(f64, f64)
     }
     out.reverse();
     out
+}
+
+#[test]
+fn a_fix_past_the_portal_cannot_end_an_outage_early() {
+    use crate::analysis::{geo::Registration, route::{add_fix, add_pose}};
+    let mut log = Log::default();
+    for i in 0..=60 {
+        let t = f64::from(i) / 10.;
+        add_pose(&mut log.poses, t, 1, i as f32, 0., 0.);
+        if i <= 20 || i == 60 {
+            let (lat, lon) = geographic((0.826_878, 0.149_051), f64::from(i), 0.);
+            add_fix(&mut log.route, t, lat, lon, 0.);
+        }
+    }
+    let poses = Poses::Local(&log.poses);
+    let pose = PoseSample::of(&log.poses[50]);
+    let geo = Registration::default().at(&log.route, poses, Some(&pose), pose.time).unwrap();
+    let scene = Moment { geo: &geo, poses, route: &log.route, pose: Some(pose), astray: Vec2::ZERO, speed: None, lanes: &log.lanes, known: true };
+    let path = places(&scene, &[], DVec2::new);
+    assert!(path.first().unwrap().fix);
+    assert!(!path.last().unwrap().fix);
 }
 
 pub struct World {
@@ -414,6 +439,11 @@ impl World {
     /// How far below something the car is, 0 to 1.
     pub fn enclosed(&self) -> f32 {
         self.matched.as_ref().filter(|_| self.shown).map_or(0., |m| m.enclosed)
+    }
+
+    /// Lower the following camera before the portal and until the eye is out.
+    pub fn cover(&self) -> f32 {
+        self.matched.as_ref().filter(|_| self.shown).map_or(0., |m| m.cover)
     }
 
     /// Loads around the car, and brings the scene's slope up to date. Returns
@@ -558,14 +588,27 @@ impl World {
         };
         let ground = &self.ground;
         let storey = roads.storey(&places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID));
+        // The long fit can lag a bend. Honour the current bore's width
+        // before testing whether the road below us has disappeared.
+        let off = off.map(|by| by + storey.map_or(DVec2::ZERO, |s| s.inset));
         let level = storey.map(|s| s.height).or_else(|| last.and_then(|m| m.level));
         // Something above, before, here and behind.
         let along = places.last().map_or(DVec2::Y, |p| p.along);
-        let covered = level.map_or(0, |level| (-4..=4i32).filter(|k| {
-            let p = off.unwrap_or(DVec2::ZERO) + along * (f64::from(*k) * 6.);
-            // On the way down or up it is still our road.
-            ground.both(at16(p), LAID).is_some_and(|[low, high]| high - low > 2.4 && (low - level).abs() < 1. + 1.2 * f64::from(k.abs()))
-        }).count());
+        let mut cover = 0_f32;
+        let mut covered = 0;
+        if let Some(level) = level {
+            for k in -18..=12 {
+                let distance = f64::from(k) * 2.;
+                let p = off.unwrap_or(DVec2::ZERO) + along * distance;
+                // On the way down or up it is still our road.
+                if ground.both(at16(p), LAID).is_some_and(|[low, high]| high - low > 2.4 && (low - level).abs() < 1. + 0.2 * distance.abs()) {
+                    if k >= -12 && k % 3 == 0 { covered += 1; }
+                    // The eye follows some ten metres behind the car.
+                    let away = (distance + 6.).abs();
+                    cover = cover.max(1. - crate::analysis::terrain::smoothstep(away, 10., 30.) as f32);
+                }
+            }
+        }
         let lost = storey.is_some_and(|s| s.torn >= 4) || track::lost(&roads, &places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID), |p| ground.paved(at16(p), LAID));
         if let Some(off) = off {
             let found = place(here[0], here[1]) + off;
@@ -573,7 +616,7 @@ impl World {
             self.trail.push_back((pose.meters, here, geographic(middle, found.x, found.y), under));
             while self.trail.front().is_some_and(|t| t.0 < pose.meters - track::BACK) { self.trail.pop_front(); }
         }
-        self.matched = Some(Matched { lost, at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
+        self.matched = Some(Matched { lost, at: here, time: pose.time, off, level, cover, enclosed: covered as f32 / 9. });
         // The field continues one storey. If that was the wrong one, another
         // is due before anyone sees it.
         let stands = if self.shown { scene.geo.car() } else { off.map_or(middle, |o| geographic(middle, o.x, o.y)) };
@@ -786,7 +829,8 @@ impl World {
             beam: [uniform.beam[0], uniform.beam[1], uniform.glow[3], uniform.beam[3]],
             seen: self.seen_at,
             sight: scene.focus.map_or(glam::Vec4::ZERO, |(at, reach)| back.transform_vector3(at - eye).extend(reach)),
-            cut: [if scene.focus.is_some() { (self.enclosed() * 4.).min(1.) } else { 0. }, 2.7, 30.],
+            // Opening the roof from inside exposes the underside of the city.
+            cut: [if scene.focus.is_some() && eye.y - scene.ground > 3.6 { self.cover() } else { 0. }, 2.7, 30.],
             path: if scene.focus.is_some() { glam::vec4(self.path.x, scene.climb, self.path.y, self.path.z * PARTED) } else { glam::Vec4::ZERO },
             sky: uniform.solar[3] > 0.5,
         });

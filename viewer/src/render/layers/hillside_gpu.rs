@@ -346,7 +346,8 @@ impl SceneLayer for Ground {
         if r.mapped() {
             // The map's own ground bends the scene.
             let grade = &r.lift.grade;
-            if r.camera.climb(|p| grade.at(p)) || old != r.lift.placement { r.request_redraw(); }
+            let cover = r.world.as_ref().map_or(0., |w| w.cover());
+            if r.camera.climb(cover, |p| grade.at(p)) || old != r.lift.placement { r.request_redraw(); }
             return;
         }
         let draped = r.lift.grade.draped();
@@ -370,7 +371,7 @@ impl SceneLayer for Ground {
             }
         }
         let grade = &r.lift.grade;
-        if r.camera.climb(|p| grade.at(p)) { r.request_redraw(); }
+        if r.camera.climb(0., |p| grade.at(p)) { r.request_redraw(); }
         if !on { (self.tiles, self.decoding, self.spots) = Default::default(); }
         if r.lift.placement != old { r.request_redraw(); }
     }

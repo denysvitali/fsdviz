@@ -28,6 +28,7 @@ const STEP: f32 = 8.;
 const SLOT: u32 = 3 * LIMIT as u32 + 2;
 
 pub struct Tunnel {
+    pub flow: Flow,
     pub half: f32,
     stations: Vec<Station>,
     pub line: Vec<Vec2>,
@@ -61,9 +62,14 @@ pub fn find(sources: &[Source]) -> (Vec<Tunnel>, Vec<Street>) {
     let (long, short): (Vec<_>, Vec<_>) = lines::chains(pieces).into_iter().partition(|t| length(&t.points) >= LONG);
     let tubes = long.into_iter().map(|t| {
         let line = steady(even(&lines::smooth(&t.points)));
-        Tunnel { half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), bounds: bounds(&line), line, cut: t.cut }
+        Tunnel { flow: t.flow, half: t.half, stations: lines::stations(&line, t.half + VERGE, 0.), bounds: bounds(&line), line, cut: t.cut }
     }).collect();
     (tubes, short.into_iter().map(|l| Street { bounds: bounds(&l.points), points: l.points, half: l.half, flow: l.flow }).collect())
+}
+
+/// GPS drift can put us closer to the opposing bore than our own.
+pub(super) fn beside(s: &Sample, line: &[Vec2], flow: Flow) -> Option<(f32, Vec2, Vec2, f32)> {
+    foot(s.at, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE && flow.allows(f.2.dot(s.heading)))
 }
 
 /// Which of `tubes` the route runs through. `streets` are on the ground.
@@ -72,14 +78,14 @@ pub fn ours(tubes: &[Tunnel], streets: &[Street], route: &[Sample]) -> Vec<usize
         let tube = &tubes[k];
         if !lines::driven(&tube.line, tube.half, route) { return false; }
         // A street can run right above it, and a second tube beside it.
-        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (t.bounds, &t.line))
-            .chain(streets.iter().map(|s| (s.bounds, &s.points))).collect();
+        let others: Vec<_> = tubes.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, t)| (t.bounds, &t.line, t.flow))
+            .chain(streets.iter().map(|s| (s.bounds, &s.points, s.flow))).collect();
         let (mut on, mut lost) = (0, 0);
         for s in route {
-            let along = |line: &[Vec2]| foot(s.at, line).filter(|f| f.2.perp_dot(s.heading).abs() < ALONGSIDE).map(|f| f.0);
-            let Some(off) = along(&tube.line).filter(|d| *d < tube.half + 4.) else { continue };
+            let along = |line: &[Vec2], flow: Flow| beside(s, line, flow).map(|f| f.0);
+            let Some(off) = along(&tube.line, tube.flow).filter(|d| *d < tube.half + 4.) else { continue };
             on += 1;
-            lost += usize::from(others.iter().any(|(area, line)| !apart(*area, [s.at; 2], off) && along(line).is_some_and(|d| d < off)));
+            lost += usize::from(others.iter().any(|(area, line, flow)| !apart(*area, [s.at; 2], off) && along(line, *flow).is_some_and(|d| d < off)));
         }
         lost * 3 < on
     }).collect()

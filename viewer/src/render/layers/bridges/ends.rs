@@ -47,7 +47,7 @@ fn exit(deck: &Deck, e: usize, streets: &[Street]) -> Exit {
     let n = deck.stations.len();
     let (at, before) = if e == 0 { (deck.stations[0].at, deck.stations[1].at) } else { (deck.stations[n - 1].at, deck.stations[n - 2].at) };
     let dir = (at - before).normalize_or(Vec2::Y);
-    let road = (deck.kind == Kind::Road).then(|| follow(streets.iter().map(|s| &s.points[..]), at, dir, SEEK)).flatten();
+    let road = (deck.kind == Kind::Road).then(|| follow(streets.iter().map(|s| (&s.points[..], super::Flow::Both)), at, dir, SEEK)).flatten();
     let (mut path, used) = road.unwrap_or((vec![at], vec![]));
     let done = super::length(&path);
     if used.is_empty() && done < SEEK {

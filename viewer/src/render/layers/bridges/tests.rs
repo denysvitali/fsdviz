@@ -456,3 +456,33 @@ fn surface_rails_stop_at_the_driven_tunnel_even_at_a_panel_joint() {
         }
     }
 }
+
+#[test]
+fn drift_towards_the_opposing_bore_keeps_our_tunnel() {
+    let roads = [
+        Road { structure: true, tunnel: true, oneway: true, ..road(&NORTH) },
+        Road { structure: true, tunnel: true, oneway: true, ..road(&[[10., 200.], [10., -200.]]) },
+    ];
+    for (heading, centre, drift) in [(1., 0., 6.), (-1., 10., 4.)] {
+        let route = drive(&[[drift, -100. * heading], [drift, 100. * heading]]);
+        let works = plan(&[], &roads, &route);
+        let ours = works.ours[0];
+        assert_eq!(works.ours.len(), 1);
+        assert_eq!(works.tubes[ours].line[0].x, centre);
+        assert!(works.ridden(&route).iter().all(|&w| w == ours));
+        let ahead = works.ahead(route[0].at, route[0].heading, 40., None);
+        assert_eq!(ahead[0].x, centre);
+        for (s, by) in route.iter().zip(works.astray(&route, |_| None)) {
+            assert!(((s.at - by).x - centre).abs() <= 1.5);
+        }
+    }
+}
+
+#[test]
+fn a_tunnel_approach_cannot_continue_against_traffic() {
+    let approach = road(&[[0., -100.], [0., 0.]]);
+    let exit = Road { oneway: true, structure: true, tunnel: true, ..road(&[[0., 200.], [0., 0.]]) };
+    let works = plan(&[], &[approach, exit], &[]);
+    let path = works.ahead(Vec2::new(0., -20.), Vec2::Y, 80., None);
+    assert_eq!(path.last(), Some(&Vec2::ZERO));
+}

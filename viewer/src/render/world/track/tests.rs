@@ -105,7 +105,7 @@ fn off_the_map_nothing_moves() {
     let ways = [way(&[(0., 300.), (400., 300.)], 3.5, false, Kind::Ground)];
     let places = drive(&[DVec2::ZERO, DVec2::new(200., 0.)], 0., DVec2::ZERO, |_| false);
     assert_eq!(Roads::new(&ways, &places).astray(&places, None), None);
-    assert_eq!(Roads::new(&ways, &places).storey(&places, DVec2::ZERO, |_| Some([4., 4.])), Some(Storey { height: 4., torn: 0, tunnel: false }));
+    assert_eq!(Roads::new(&ways, &places).storey(&places, DVec2::ZERO, |_| Some([4., 4.])), Some(Storey { height: 4., torn: 0, tunnel: false, inset: DVec2::ZERO }));
 }
 
 #[test]
@@ -153,4 +153,37 @@ fn no_car_climbs_the_hill_above_its_tunnel() {
     let seen = &places[..70];
     let Storey { height: level, torn, .. } = Roads::new(&ways, seen).storey(seen, DVec2::ZERO, filled).unwrap();
     assert!(level.abs() < 0.1 && torn > 10, "{level} {torn}");
+}
+
+#[test]
+fn steering_on_a_long_piece_does_not_change_the_lane_or_storey() {
+    for sign in [-1., 1.] {
+        let ways = [way(&[(-300., 0.), (300., 0.)], 3.5, false, Kind::Tunnel)];
+        let place = Place { at: DVec2::new(0., -1.75 * sign), along: DVec2::from_angle(0.04) * sign, fix: false, seen: [0; 2] };
+        let roads = Roads::new(&ways, &[place]);
+        let mut spots = vec![];
+        roads.spots(place.at, place.along, place.seen, &mut spots);
+        assert_eq!(spots[0].at, place.at);
+        assert!(roads.storey(&[place], DVec2::ZERO, |_| Some([-6., 0.])).unwrap().tunnel);
+    }
+}
+
+#[test]
+fn a_seek_can_start_ten_metres_beside_a_tunnel() {
+    let ways = [way(&[(-200., 0.), (200., 0.)], 2., true, Kind::Tunnel)];
+    let drift = DVec2::new(0., 10.);
+    let places = drive(&ways[0].line, 0., drift, |_| true);
+    let by = Roads::new(&ways, &places).astray(&places, None).unwrap();
+    assert!(by.distance(drift) < 0.5, "{by}");
+}
+
+#[test]
+fn only_the_outer_edges_of_a_tunnel_limit_sideways_drift() {
+    let ways = [Way { lanes: [2, 0], ..way(&[(-100., 0.), (100., 0.)], 3.5, true, Kind::Tunnel) }];
+    for y in [-3.6_f64, -1.75, 0., 1.75, 3.6] {
+        let p = Place { at: DVec2::new(0., y), along: DVec2::X, fix: false, seen: [0; 2] };
+        let roads = Roads::new(&ways, &[p]);
+        let on = roads.storey(&[p], DVec2::ZERO, |_| Some([0., 6.])).unwrap();
+        assert_eq!(p.at + on.inset, DVec2::new(0., y.clamp(-2., 2.)));
+    }
 }
