@@ -12,20 +12,22 @@ const JUMPS: usize = 20;
 
 struct Ride {
     stage: Stage,
-    /// How long it may still wait for tiles in all.
-    patience: Duration,
+    /// It had to wait for tiles since last asked.
+    late: bool,
 }
 
 impl Ride {
-    fn frame(&mut self, time: f64, playing: bool) {
+    /// `all` waits for everything around, else only for what the map needs to
+    /// show: tiles from a network come when they come.
+    fn frame(&mut self, time: f64, playing: bool, all: bool) {
         self.stage.frame(time, playing);
-        // Tiles from a network come when they come.
         let start = Instant::now();
-        while self.stage.scene.renderer().world.as_ref().is_some_and(World::lacks) && start.elapsed() < self.patience.min(Duration::from_secs(8)) {
+        while self.stage.scene.renderer().world.as_ref().is_some_and(|w| { let [busy, needed] = w.lacks(); busy && (all || needed) }) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the tiles don't come: {}", self.stage.scene.renderer().world.as_ref().unwrap().status());
+            self.late |= start.elapsed() > Duration::from_millis(500);
             std::thread::sleep(Duration::from_millis(2));
-            self.stage.frame(time, playing);
+            self.stage.frame(time, false);
         }
-        self.patience = self.patience.saturating_sub(start.elapsed());
     }
 
     fn survey(&self, time: f64) -> Option<Survey> {
@@ -49,26 +51,28 @@ fn how_the_map_lies() {
         b.finish().unwrap()
     });
     let end = log.duration as usize;
-    let mut d = Ride { stage: Stage::new(log, looks()[0]), patience: Duration::from_secs(60) };
+    let mut d = Ride { stage: Stage::new(log, looks()[0]), late: false };
     // The others say nothing of where the car stands, and take their time.
     d.stage.scene.layers.retain(|l| ["map", "buildings", "aerial"].contains(&l.name()));
     let depot = map_runtime::Depot::open(map_runtime::Config::from_env()).expect("FSDVIZ_MAPS, or FSDVIZ_MAPS_URL and FSDVIZ_MAPS_CACHE");
     let world = World::made_up(&d.stage.scene.renderer(), depot.source());
     d.stage.scene.renderer.borrow_mut().set_world(world);
 
-    println!("   s  look   storey  below  aside  lines  moved r/a    others off wall  buried");
+    println!("   s  look   storey  below  aside  lines  sure  moved r/a    others off wall  buried");
     let mut all: Vec<Option<Survey>> = vec![];
     let mut first = None;
+    let mut late = 0;
     for second in 0..end {
-        for i in 0..RATE { d.frame(second as f64 + f64::from(i) / f64::from(RATE), true); }
+        for i in 0..RATE { d.frame(second as f64 + f64::from(i) / f64::from(RATE), true, second == 0); }
+        late += usize::from(std::mem::take(&mut d.late));
         let s = d.survey(second as f64 + f64::from(RATE - 1) / f64::from(RATE));
         if let Some(s) = s.filter(|s| s.covered) {
             // Heights count from the first, which says nothing of where.
             let level = s.level.map(|l| l - *first.get_or_insert(l));
             let some = |v: Option<f64>| v.map_or("    -".into(), |v| format!("{v:5.1}"));
             let moved = s.moved.map_or("    -     -".into(), |m| format!("{:5.1} {:5.1}", m.x, m.y));
-            println!("{second:4}  {:5} {:>7}  {:5.2}  {}  {}  {moved}  {:6} {:3} {:4}  {:6.1}", if s.shown { "map" } else if s.lost { "lost" } else { "older" },
-                some(level), s.enclosed, some(s.aside), some(s.gap.map(f64::from)), s.others[0], s.others[1], s.others[2], s.buried);
+            println!("{second:4}  {:5} {:>7}  {:5.2}  {}  {}  {:4.2}  {moved}  {:6} {:3} {:4}  {:6.1}", if s.shown { "map" } else if s.lost { "lost" } else { "older" },
+                some(level), s.enclosed, some(s.aside), some(s.gap.map(f64::from)), s.sure, s.others[0], s.others[1], s.others[2], s.buried);
         }
         all.push(s);
     }
@@ -77,9 +81,13 @@ fn how_the_map_lies() {
     let (mut sought, mut differ) = (0, [0; 3]);
     for second in (0..end).rev().step_by((end / JUMPS).max(1)) {
         let time = second as f64 + f64::from(RATE - 1) / f64::from(RATE);
-        for _ in 0..12 { d.frame(time, false); }
+        for _ in 0..12 { d.frame(time, false, true); }
         let (Some(a), Some(b)) = (all[second].filter(|s| s.covered), d.survey(time)) else { continue };
         sought += 1;
+        if a.shown != b.shown || a.level.zip(b.level).is_some_and(|(a, b)| (a - b).abs() > 1.5) {
+            let of = |s: Survey| if s.shown { "map" } else if s.lost { "lost" } else { "older" };
+            println!("{second:4}  {} after a jump, not {}, {:.1} m higher", of(b), of(a), b.level.zip(a.level).map_or(0., |(b, a)| b - a));
+        }
         differ[0] += usize::from(a.shown != b.shown);
         let (Some(m), Some(n)) = (a.moved, b.moved) else { continue };
         differ[1] += usize::from((m.x - n.x).abs() > 0.5);
@@ -96,7 +104,8 @@ fn how_the_map_lies() {
         format!("median {:.2} m, nine in ten {:.2} m, over 1 m {}", at(0.5), at(0.9), part(v.iter().filter(|v| **v > 1.).count(), v.len()))
     };
     let jumps = all.windows(2).filter_map(|w| Some((w[0]?.moved?, w[1]?.moved?))).map(|(a, b): (DVec2, DVec2)| (a.x - b.x).abs()).collect::<Vec<_>>();
-    println!("seconds on the map      {}", part(on.len(), end));
+    println!("seconds with streets    {}", part(on.len(), end));
+    println!("  waited for tiles      {}", part(late, end));
     println!("  it shows              {}", part(shown.len(), on.len()));
     println!("  it lacks the road     {}", part(on.iter().filter(|s| s.lost).count(), on.len()));
     println!("off the lane's middle   {}", spread(shown.iter().filter_map(|s| s.aside).collect()));

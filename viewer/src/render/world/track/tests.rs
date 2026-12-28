@@ -26,7 +26,7 @@ fn heights(ways: &[Way], places: &[Place], surfaces: impl Fn(DVec2) -> Option<[f
         let seen = &places[n.saturating_sub((BACK / STEP) as usize)..n];
         let roads = Roads::new(ways, seen);
         let by = roads.astray(seen, None).expect("on a road");
-        roads.storey(seen, by, surfaces).expect("ground")
+        roads.storey(seen, by, surfaces).expect("ground").height
     }).collect()
 }
 
@@ -105,7 +105,7 @@ fn off_the_map_nothing_moves() {
     let ways = [way(&[(0., 300.), (400., 300.)], 3.5, false, Kind::Ground)];
     let places = drive(&[DVec2::ZERO, DVec2::new(200., 0.)], 0., DVec2::ZERO, |_| false);
     assert_eq!(Roads::new(&ways, &places).astray(&places, None), None);
-    assert_eq!(Roads::new(&ways, &places).storey(&places, DVec2::ZERO, |_| Some([4., 4.])), Some(4.));
+    assert_eq!(Roads::new(&ways, &places).storey(&places, DVec2::ZERO, |_| Some([4., 4.])), Some(Storey { height: 4., torn: 0, tunnel: false }));
 }
 
 #[test]
@@ -125,4 +125,32 @@ fn stands_in_a_lane_of_a_wide_road_not_at_its_kerb() {
         let by = Roads::new(&ways, &places).astray(&places, None).unwrap();
         assert!((by.y - off).abs() < 0.3, "{by} instead of {off}");
     }
+}
+
+#[test]
+fn no_car_climbs_the_hill_above_its_tunnel() {
+    // Underground the wheels stray sideways, by a metre every 40, out of the
+    // tube and past what GPS is ever off.
+    let ways = [way(&[(0., 0.), (150., 0.)], 3.5, false, Kind::Ground), way(&[(150., 0.), (900., 0.)], 3.5, false, Kind::Tunnel)];
+    let ground = |p: DVec2| Some(if p.x < 150. { [0.; 2] } else { [if p.y.abs() < 4. { 0. } else { 60. }, 60.] });
+    let mut places = drive(&[DVec2::ZERO, DVec2::new(700., 0.)], 1.6, DVec2::ZERO, |p| p.x > 150.);
+    for p in &mut places { p.at.y += (p.at.x - 150.).max(0.) / 40.; }
+    let mut off = None;
+    let mut was = vec![DVec2::ZERO; places.len()];
+    for n in 40..=places.len() {
+        // The older ones where the car was found then (world.rs).
+        let seen: Vec<Place> = (n.saturating_sub((BACK / STEP) as usize)..n).map(|i| Place { at: places[i].at + was[i.min(n - 2)] - was[n - 2], ..places[i] }).collect();
+        let seen = &seen[..];
+        let roads = Roads::new(&ways, seen);
+        off = roads.astray(seen, off);
+        was[n - 1] = off.unwrap();
+        let Storey { height: level, torn, .. } = roads.storey(seen, off.unwrap(), ground).unwrap();
+        assert!(level.abs() < 0.1 && torn == 0, "{level} at {}", seen.last().unwrap().at);
+    }
+    assert!((off.unwrap().y + 13.7).abs() < 2., "{off:?}");
+    // Where nobody dug the tube, it is nowhere, and not on top.
+    let filled = |p: DVec2| Some(if p.x < 150. { [0.; 2] } else { [60.; 2] });
+    let seen = &places[..70];
+    let Storey { height: level, torn, .. } = Roads::new(&ways, seen).storey(seen, DVec2::ZERO, filled).unwrap();
+    assert!(level.abs() < 0.1 && torn > 10, "{level} {torn}");
 }

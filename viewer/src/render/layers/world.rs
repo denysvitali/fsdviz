@@ -89,6 +89,7 @@ impl SceneLayer for WorldLayer {
         #[cfg(target_arch = "wasm32")]
         STATUS.with_borrow_mut(|s| if crate::render::trace::on() { *s = world.status(); });
         changed |= r.camera.see(if world.shown() { Lens::HILLS } else { Lens::FAR });
+        if on && world.ends() { self.without = Some("The detailed map ends here."); }
         self.coming = on && world.busy();
         self.awaited = self.coming && !world.shown();
         r.world = Some(world);

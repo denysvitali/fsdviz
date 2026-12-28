@@ -9,6 +9,7 @@ use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{PoseSample, Poses};
 use crate::analysis::route::{geographic, local_position, Fix};
 use crate::log::{model::Lanes, Log};
+use crate::render::camera;
 use crate::render::lift::{Grade, FIELD};
 use crate::render::light::Lighting;
 use crate::render::renderer::Renderer;
@@ -236,8 +237,20 @@ fn beside(lanes: &Lanes, time: f64) -> [u8; 2] {
     [at.len() - right, right].map(|n| n.min(4) as u8)
 }
 
-/// The way here, [`track::STEP`] apart, without what came before a gap.
-fn places(scene: &Moment, place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place> {
+/// Where the car was found, by the metres it had driven: in the plane of its
+/// poses, and on the map. And whether it was below ground.
+type Trail = VecDeque<(f64, [f64; 2], (f64, f64), bool)>;
+
+/// How far the wheels had strayed at each place, against now.
+fn bends(trail: &Trail, place: impl Fn(f64, f64) -> DVec2, middle: (f64, f64)) -> Vec<(f64, DVec2, bool)> {
+    let off = |at: [f64; 2], found: (f64, f64)| DVec2::from(local_position(middle, found)) - place(at[0], at[1]);
+    let Some(now) = trail.back().map(|t| off(t.1, t.2)) else { return vec![] };
+    trail.iter().map(|t| (t.0, off(t.1, t.2) - now, t.3)).collect()
+}
+
+/// The way here, [`track::STEP`] apart, without what came before a gap. Without
+/// GPS it is where the car was found then.
+fn places(scene: &Moment, bends: &[(f64, DVec2, bool)], place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place> {
     /// Seconds after which a fix no longer counts, while driving.
     const LOST: f64 = 2.5;
     let mut out: Vec<track::Place> = vec![];
@@ -246,17 +259,23 @@ fn places(scene: &Moment, place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place
         let i = scene.route.partition_point(|f| f.time <= t);
         [i.checked_sub(1), Some(i)].into_iter().flatten().filter_map(|i| scene.route.get(i)).any(|f| (f.time - t).abs() < LOST)
     };
+    let fix = near(pose.time) && !bends.last().is_some_and(|b| b.2);
+    let bent = |metres: f64, seen: bool| match bends.get(bends.partition_point(|b| b.0 < metres)) {
+        Some((_, by, under)) if !fix || !seen || *under => (*by, false),
+        _ => (DVec2::ZERO, seen),
+    };
     let end = poses.partition_point(|p| p.time <= pose.time);
     let mut metres = pose.meters;
     let mut last = place(pose.east, pose.north);
     let (s, c) = (pose.heading - scene.geo.map_rotation()).sin_cos();
-    out.push(track::Place { at: last, along: DVec2::new(c, s), fix: near(pose.time), seen: beside(scene.lanes, pose.time) });
+    out.push(track::Place { at: last, along: DVec2::new(c, s), fix, seen: beside(scene.lanes, pose.time) });
     for p in poses[..end].iter().rev() {
         if pose.meters - p.meters > track::BACK { break; }
         if metres - p.meters >= track::STEP {
             let at = place(p.east, p.north);
             if (last - at).length() > 0.5 {
-                out.push(track::Place { at, along: (last - at).normalize(), fix: near(p.time), seen: beside(scene.lanes, p.time) });
+                let (by, fix) = bent(p.meters, near(p.time));
+                out.push(track::Place { at: at + by, along: (last - at).normalize(), fix, seen: beside(scene.lanes, p.time) });
                 (metres, last) = (p.meters, at);
             }
         }
@@ -287,6 +306,17 @@ pub struct World {
     ahead: Option<Ahead>,
     towns: town::Towns,
     matched: Option<Matched>,
+    trail: Trail,
+    /// Ground lies between the car and who looks at it, since when.
+    hidden: bool,
+    buried_since: Option<f64>,
+    /// Only land from here.
+    ends: bool,
+    /// By the drive's time, when it last had to go, since when it could be back,
+    /// and the last look.
+    went: Option<f64>,
+    fine_since: Option<f64>,
+    looked: f64,
     shown: bool,
     /// Its pictures are there.
     pub dressed: bool,
@@ -310,7 +340,7 @@ impl World {
         Self {
             watch: Default::default(), estimate: None, seen: (seen.clone(), seen.create_view(&Default::default())), seen_at: [[0.; 4]; 2], stripes: 0,
             map, renderer, ground: Ground::default(), waiting: VecDeque::new(), draw: vec![], field: None, laying: None, stale: false,
-            place: None, source: None, ahead: None, towns: Default::default(), matched: None, shown: false, dressed: false, now: 0., passed: 0., samples: target.samples,
+            place: None, source: None, ahead: None, towns: Default::default(), matched: None, trail: Trail::new(), hidden: false, buried_since: None, ends: false, went: None, fine_since: None, looked: f64::NAN, shown: false, dressed: false, now: 0., passed: 0., samples: target.samples,
         }
     }
 
@@ -362,6 +392,11 @@ impl World {
         self.shown
     }
 
+    /// Whether it has no streets here.
+    pub fn ends(&self) -> bool {
+        self.ends
+    }
+
     /// How far below something the car is, 0 to 1.
     pub fn enclosed(&self) -> f32 {
         self.matched.as_ref().filter(|_| self.shown).map_or(0., |m| m.enclosed)
@@ -373,21 +408,31 @@ impl World {
         self.passed = (now - std::mem::replace(&mut self.now, now)).clamp(0., 400.);
         let was = (self.place, self.shown);
         let Some(scene) = scene.filter(|s| s.geo.presence > 0.) else {
-            (self.place, self.shown) = (None, false);
+            (self.place, self.shown, self.looked) = (None, false, f64::NAN);
             return was.1;
         };
         let geo_frame = scene.geo;
         let car = geo_frame.car();
         // What is known of the ground, however coarse: tiles load by distance.
-        let height = self.height(geo_frame).or_else(|| self.ground.top(car.0, car.1));
+        let height = self.height(car).or_else(|| self.ground.top(car.0, car.1));
         let mut changed = self.load(&Place::new(geo_frame, height.unwrap_or(0.)), r, now);
         self.hurry(&scene, car, now);
         let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
         if known { self.track(&scene, came); }
-        self.follow(car);
+        // Before it shows, nothing has moved the car onto its road.
+        let stands = match self.matched.as_ref().and_then(|m| m.off).filter(|_| !self.shown) {
+            Some(off) => geo_frame.corrected(0., 0., 0.).moved(-off.x - f64::from(scene.astray.x), -off.y - f64::from(scene.astray.y)).car(),
+            None => car,
+        };
+        self.follow(stands);
         // Better the older look than a car in the meadow above its road.
         let lost = self.matched.as_ref().is_some_and(|m| m.lost);
-        self.shown = self.dressed && known && !lost && self.height(geo_frame).is_some() && self.covers(car);
+        let time = scene.pose.map_or(self.looked, |p| p.time);
+        let along = scene.pose.map_or(DVec2::Y, |p| DVec2::from_angle(p.heading - geo_frame.map_rotation()));
+        self.hidden = self.hides(time, along, stands);
+        self.ends = !self.goes_on(stands, along);
+        let fine = self.dressed && known && !lost && !self.hidden && !self.ends && self.height(stands).is_some() && self.covers(car);
+        self.take_over(fine, time);
         if self.shown {
             let field = self.field.as_ref().expect("covered");
             r.lift.grade.drape(&r.gpu.queue, field.of(), &field.heights);
@@ -398,6 +443,55 @@ impl World {
         }
         changed |= was != (self.place, self.shown);
         changed
+    }
+
+    /// Whether ground hides the car: whatever is wrong then, with the map or
+    /// with where the car is, the older look is better.
+    fn hides(&mut self, time: f64, along: DVec2, car: (f64, f64)) -> bool {
+        /// Metres in the ground that a wall or a ridge may take, and for how
+        /// many seconds more.
+        const RIDGE: f64 = 4.;
+        const PASSES: f64 = 0.4;
+        let bad = self.height(car).is_some_and(|here| self.buried(car, along, here) > RIDGE);
+        if !bad { self.buried_since = None; }
+        bad && { let since = *self.buried_since.get_or_insert(time); !self.shown || time - since >= PASSES }
+    }
+
+    /// Whether the map goes on from here: beyond its streets it has only land.
+    /// Looks ahead, farther to begin with than to go on.
+    fn goes_on(&self, car: (f64, f64), along: DVec2) -> bool {
+        let ahead = if self.shown { 50. } else { 200. };
+        [0., ahead].into_iter().all(|far| {
+            let (lat, lon) = geographic(car, along.x * far, along.y * far);
+            self.map.detailed(TileId::containing(lat, lon, UNIT)) != Some(false)
+        })
+    }
+
+    /// Takes over at once, but once it had to go it returns only for good: two
+    /// looks in turn are worse than either. Paused nobody waits.
+    fn take_over(&mut self, fine: bool, time: f64) {
+        /// Seconds of the drive.
+        const STEADY: f64 = 4.;
+        let still = std::mem::replace(&mut self.looked, time) == time;
+        if self.shown && !fine { self.went = Some(time); }
+        if !fine || self.went.is_some_and(|t| time < t) { self.fine_since = None; }
+        let since = if fine { *self.fine_since.get_or_insert(time) } else { time };
+        self.shown = fine && (self.shown || still || self.went.is_none_or(|t| !(0. ..60.).contains(&(time - t))) || time - since >= STEADY);
+    }
+
+    /// Metres in the ground on the way from the usual camera, behind a car that
+    /// stands at `here` and looks `along`, to the car.
+    fn buried(&self, car: (f64, f64), along: DVec2, here: f64) -> f64 {
+        const STEP: f64 = 0.5;
+        let eye = camera::CameraRig::new(camera::View::Follow, 1.).eye().as_dvec3();
+        let (from, to) = (here + eye.y, here + 1.);
+        let eye = DVec2::new(along.y, -along.x) * eye.x - along * eye.z;
+        let steps = (eye.length() / STEP) as i32;
+        (0..steps).filter(|i| {
+            let left = 1. - f64::from(*i) / f64::from(steps);
+            let (lat, lon) = geographic(car, eye.x * left, eye.y * left);
+            self.ground.both(geo::mercator(lat, lon, LAID), LAID).is_some_and(|[low, _]| to + (from - to) * left < low - 0.3)
+        }).count() as f64 * STEP
     }
 
     /// Fetches what the car will need: along a recording's own way, else along
@@ -431,7 +525,9 @@ impl World {
         // By GPS alone: what moves the map now isn't evidence.
         let by_gps = scene.geo.corrected(0., 0., 0.).moved(-f64::from(scene.astray.x), -f64::from(scene.astray.y));
         let middle = by_gps.car();
-        let places = places(scene, |e, n| DVec2::from(local_position(middle, by_gps.ground(e, n))));
+        if jumped { self.trail.clear(); }
+        let place = |e, n| DVec2::from(local_position(middle, by_gps.ground(e, n)));
+        let places = places(scene, &bends(&self.trail, place, middle), place);
         let ways = self.towns.ways(middle, track::BACK);
         let roads = track::Roads::new(&ways, &places);
         let last = self.matched.as_ref().filter(|_| !jumped);
@@ -439,7 +535,7 @@ impl World {
         // Settles instead of following every fix.
         let off = match (last.and_then(|m| m.off), found) {
             // The lanes in sight say it better, and count from here.
-            (Some(a), Some(b)) => Some(a.lerp(b, if self.watch.estimate.is_some_and(|e| e.confidence > 0.45) { 0.02 } else { 0.25 })),
+            (Some(a), Some(b)) => Some(a.lerp(b, if self.watch.estimate.is_some_and(|e| e.confidence > 0.45 && e.right.abs() < 0.5) { 0.02 } else { 0.25 })),
             (_, b) => b,
         };
         let at16 = |p: DVec2| {
@@ -447,8 +543,8 @@ impl World {
             geo::mercator(lat, lon, LAID)
         };
         let ground = &self.ground;
-        let level = roads.storey(&places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID))
-            .or_else(|| last.and_then(|m| m.level));
+        let storey = roads.storey(&places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID));
+        let level = storey.map(|s| s.height).or_else(|| last.and_then(|m| m.level));
         // Something above, before, here and behind.
         let along = places.last().map_or(DVec2::Y, |p| p.along);
         let covered = level.map_or(0, |level| (-4..=4i32).filter(|k| {
@@ -456,14 +552,21 @@ impl World {
             // On the way down or up it is still our road.
             ground.both(at16(p), LAID).is_some_and(|[low, high]| high - low > 2.4 && (low - level).abs() < 1. + 1.2 * f64::from(k.abs()))
         }).count());
-        let lost = track::lost(&roads, &places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID), |p| ground.paved(at16(p), LAID));
+        let lost = storey.is_some_and(|s| s.torn >= 4) || track::lost(&roads, &places, off.unwrap_or(DVec2::ZERO), |p| ground.both(at16(p), LAID), |p| ground.paved(at16(p), LAID));
+        if let Some(off) = off {
+            let found = place(here[0], here[1]) + off;
+            let under = covered > 2 || storey.is_some_and(|s| s.tunnel || s.torn > 0 && self.trail.back().is_some_and(|t| t.3));
+            self.trail.push_back((pose.meters, here, geographic(middle, found.x, found.y), under));
+            while self.trail.front().is_some_and(|t| t.0 < pose.meters - track::BACK) { self.trail.pop_front(); }
+        }
         self.matched = Some(Matched { lost, at: here, time: pose.time, off, level, enclosed: covered as f32 / 9. });
         // The field continues one storey. If that was the wrong one, another
         // is due before anyone sees it.
-        if let (Some(level), Some(held)) = (level, self.height(scene.geo)) {
+        let stands = if self.shown { scene.geo.car() } else { off.map_or(middle, |o| geographic(middle, o.x, o.y)) };
+        if let (Some(level), Some(held)) = (level, self.height(stands)) {
             // GPS alone may put the car beside the road, where no surface is as
             // high: compare with the one nearest to it.
-            let (lat, lon) = scene.geo.car();
+            let (lat, lon) = stands;
             let there = self.ground.beside(geo::mercator(lat, lon, LAID), LAID, level);
             if there.is_some_and(|there| (held - there).abs().min((held - level).abs()) > 1.) { (self.field, self.laying) = (None, None); }
         }
@@ -542,9 +645,8 @@ impl World {
         })
     }
 
-    /// Of the ground under the car, on its storey.
-    fn height(&self, geo_frame: &GeoFrame) -> Option<f64> {
-        let (lat, lon) = geo_frame.car();
+    /// Of the ground where the car stands, on its storey.
+    fn height(&self, (lat, lon): (f64, f64)) -> Option<f64> {
         let field = self.field.as_ref()?;
         let (e, n) = local_position(field.middle, (lat, lon));
         // Within what was laid.
@@ -617,7 +719,7 @@ impl World {
             "waiting": s.waiting, "requests": s.requests, "indexing": s.indexing, "uploading": self.waiting.len(),
             "tiles": self.draw.iter().map(|t| format!("{}/{}/{}", t.z, t.x, t.y)).collect::<Vec<_>>(),
             "draws": d.draws, "triangles": d.triangles, "gpuMB": s.gpu_bytes >> 20, "cpuMB": s.cpu_bytes >> 20,
-            "lost": self.matched.as_ref().is_some_and(|m| m.lost), "level": self.matched.as_ref().and_then(|m| m.level), "enclosed": self.enclosed(), "field": self.field.is_some(), "towns": self.towns.0.len(), "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
+            "hidden": self.hidden, "ends": self.ends, "lost": self.matched.as_ref().is_some_and(|m| m.lost), "level": self.matched.as_ref().and_then(|m| m.level), "enclosed": self.enclosed(), "field": self.field.is_some(), "towns": self.towns.0.len(), "off": self.watch.estimate.map(|e| [e.right, e.yaw, e.confidence]), "gap": self.watch.gap, "stripes": self.stripes, "exposure": self.renderer.exposure(),
         }).to_string()
     }
 

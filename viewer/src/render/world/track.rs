@@ -9,13 +9,17 @@ pub const STEP: f64 = 3.;
 pub const BACK: f64 = 330.;
 /// Metres back in which GPS strays by about the same.
 const DRIFT: f64 = 110.;
-/// Metres that GPS may be off.
+/// Metres that GPS may be off. Without it the car goes by its wheels, and what
+/// they are off has no limit but grows slowly.
 const ASTRAY: f64 = 8.;
 /// Steeper than this no road climbs, and noise of the map's heights.
 const STEEP: f64 = 0.2;
 const ROUGH: f64 = 0.25;
 /// What a place costs that no road explains.
 const LOST: f64 = 9.;
+/// What a place costs where the map has no surface that the car could have come
+/// to. Less than a leap up a cliff, more than a wall taken for the road.
+const TORN: f64 = 5.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -57,7 +61,7 @@ pub struct Place {
     pub at: DVec2,
     /// Unit vector the way it drove.
     pub along: DVec2,
-    /// Whether GPS had a fix there.
+    /// Whether GPS had a fix there. Below ground it makes them up.
     pub fix: bool,
     /// Lanes the car saw to its left and right.
     pub seen: [u8; 2],
@@ -74,6 +78,15 @@ struct Piece {
 pub struct Roads<'a> {
     ways: &'a [Way],
     pieces: Vec<Piece>,
+}
+
+/// Where the last place is, of a way driven.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Storey {
+    pub height: f64,
+    /// Over how many of the last places the map has nothing there.
+    pub torn: usize,
+    pub tunnel: bool,
 }
 
 /// Where on a way a place lies.
@@ -122,8 +135,9 @@ impl<'a> Roads<'a> {
         }
     }
 
-    /// How badly the way fits where GPS is off by `by`.
-    fn misfit(&self, places: &[Place], by: DVec2, scratch: &mut Vec<Spot>) -> f64 {
+    /// How badly the way fits where GPS is off by `by`, which is most likely
+    /// about `usual`, and how likely.
+    fn misfit(&self, places: &[Place], by: DVec2, usual: (DVec2, f64), scratch: &mut Vec<Spot>) -> f64 {
         let (mut sum, mut weight) = (0., 0.);
         for (i, p) in places.iter().rev().enumerate().step_by(2) {
             let w = (-(i as f64) * STEP / DRIFT).exp();
@@ -132,7 +146,7 @@ impl<'a> Roads<'a> {
             sum += w * scratch.iter().map(|s| s.cost).fold(LOST, f64::min);
             weight += w;
         }
-        sum / f64::max(weight, 1e-9) + 0.012 * by.length_squared()
+        sum / f64::max(weight, 1e-9) + usual.1 * by.distance_squared(usual.0)
     }
 
     /// What to add to GPS to be on the road, and what is left of the misfit.
@@ -141,13 +155,15 @@ impl<'a> Roads<'a> {
         if places.len() < 6 { return last; }
         let mut scratch = vec![];
         let held = last.unwrap_or(DVec2::ZERO);
-        let mut starts = vec![(self.misfit(places, held, &mut scratch), held)];
-        if last.is_none() || starts[0].0 > 0.5 * LOST {
+        // Along a straight tunnel nothing tells, so it stays.
+        let usual = if places.last().is_some_and(|p| p.fix) || last.is_none() { (DVec2::ZERO, 0.012) } else { (held, 0.3) };
+        let mut starts = vec![(self.misfit(places, held, usual, &mut scratch), held)];
+        if last.is_none() || starts[0].0 > 0.25 * LOST {
             // Each lane is a valley of its own: from the bottom of every one.
             const N: i32 = (ASTRAY / 2.) as i32 + 1;
             const SIDE: i32 = 2 * N + 1;
-            let by = |i: i32| DVec2::new(f64::from(i % SIDE - N), f64::from(i / SIDE - N)) * 2.;
-            let costs: Vec<f64> = (0..SIDE * SIDE).map(|i| self.misfit(places, by(i), &mut scratch)).collect();
+            let by = |i: i32| usual.0 + DVec2::new(f64::from(i % SIDE - N), f64::from(i / SIDE - N)) * 2.;
+            let costs: Vec<f64> = (0..SIDE * SIDE).map(|i| self.misfit(places, by(i), usual, &mut scratch)).collect();
             starts.extend((0..SIDE * SIDE).filter(|i| (1..SIDE - 1).contains(&(i % SIDE)) && (1..SIDE - 1).contains(&(i / SIDE))).filter_map(|i| {
                 let cost = costs[i as usize];
                 [1, -1, SIDE, -SIDE].iter().all(|k| costs[(i + k) as usize] >= cost).then(|| (cost, by(i)))
@@ -155,17 +171,17 @@ impl<'a> Roads<'a> {
             starts.sort_by(|a, b| a.0.total_cmp(&b.0));
             starts.truncate(8);
         }
-        let (cost, best) = starts.into_iter().map(|start| self.settle(places, start, &mut scratch)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (cost, best) = starts.into_iter().map(|start| self.settle(places, start, usual, &mut scratch)).min_by(|a, b| a.0.total_cmp(&b.0))?;
         (cost < 0.6 * LOST).then_some(best)
     }
 
     /// Down to the lowest misfit nearby.
-    fn settle(&self, places: &[Place], (mut cost, mut best): (f64, DVec2), scratch: &mut Vec<Spot>) -> (f64, DVec2) {
+    fn settle(&self, places: &[Place], (mut cost, mut best): (f64, DVec2), usual: (DVec2, f64), scratch: &mut Vec<Spot>) -> (f64, DVec2) {
         for step in [1., 0.5, 0.25] {
             loop {
                 let next = [DVec2::X, DVec2::Y, DVec2::NEG_X, DVec2::NEG_Y].map(|d| best + d * step).into_iter()
-                    .map(|by| (self.misfit(places, by, scratch), by)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
-                if next.0 > cost - 1e-6 || next.1.length() > ASTRAY + 2. { break; }
+                    .map(|by| (self.misfit(places, by, usual, scratch), by)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                if next.0 > cost - 1e-6 || next.1.distance(usual.0) > ASTRAY + 2. { break; }
                 (cost, best) = next;
             }
         }
@@ -174,9 +190,10 @@ impl<'a> Roads<'a> {
 
     /// The height of the road under the last place, of a car that drove
     /// through all of them. `surfaces` are the lowest and the highest one.
-    pub fn storey(&self, places: &[Place], by: DVec2, surfaces: impl Fn(DVec2) -> Option<[f64; 2]>) -> Option<f64> {
-        /// A place, on a way or none, and on one of its surfaces.
-        struct State { way: Option<usize>, at: DVec2, height: f64, cost: f64 }
+    pub fn storey(&self, places: &[Place], by: DVec2, surfaces: impl Fn(DVec2) -> Option<[f64; 2]>) -> Option<Storey> {
+        /// A place, on a way or none for so many places, and on one of its
+        /// surfaces or none for so many.
+        struct State { way: Option<usize>, at: DVec2, height: f64, cost: f64, away: usize, torn: usize }
         let mut before: Vec<State> = vec![];
         let mut spots = vec![];
         let mut last: Option<DVec2> = None;
@@ -202,25 +219,35 @@ impl<'a> Roads<'a> {
                         _ => if upper == tunnel { 0. } else { 3. },
                     };
                     let blind = if two && upper && !p.fix { 4. } else { 0. };
-                    now.push(State { way, at, height, cost: cost + odd + blind });
+                    now.push(State { way, at, height, cost: cost + odd + blind, away: 0, torn: 0 });
                 }
             }
             if now.is_empty() { continue; }
             let moved = last.map_or(f64::INFINITY, |l| at.distance(l));
             if moved < 40. && !before.is_empty() {
                 for s in &mut now {
-                    s.cost += before.iter().map(|b| {
+                    let (cost, away) = before.iter().map(|b| {
                         let jump = ((s.height - b.height).abs() - STEEP * moved - ROUGH).max(0.);
                         let aside = (s.at.distance(b.at) - moved).max(0.);
-                        b.cost + 30. * jump + 1.5 * aside + if s.way == b.way { 0. } else { 0.6 }
-                    }).fold(f64::INFINITY, f64::min);
+                        // Back on a road, wherever it was in between. Over a
+                        // tunnel that nobody dug there is none.
+                        let road = s.way.is_some_and(|w| self.ways[w].kind != Kind::Tunnel);
+                        let leap = if road && b.away > 3 { (30. * jump).min(40.) } else { 30. * jump };
+                        (b.cost + leap + 1.5 * aside + if s.way == b.way { 0. } else { 0.6 }, b.away)
+                    }).min_by(|a, b| a.0.total_cmp(&b.0)).expect("some");
+                    (s.cost, s.away) = (s.cost + cost, if s.way.is_some() { 0 } else { away + 1 });
                 }
+                // The best of all to have come from, whatever is here.
+                let stays = before.iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("some");
+                now.push(State { way: None, at, cost: stays.cost + LOST * 0.7 + TORN, away: stays.away + 1, torn: stays.torn + 1, ..*stays });
             }
             let least = now.iter().map(|s| s.cost).fold(f64::INFINITY, f64::min);
             for s in &mut now { s.cost -= least; }
             (before, last) = (now, Some(at));
         }
-        before.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|s| s.height)
+        before.into_iter().min_by(|a, b| a.cost.total_cmp(&b.cost)).map(|s| Storey {
+            height: s.height, torn: s.torn, tunnel: s.way.is_some_and(|w| self.ways[w].kind == Kind::Tunnel),
+        })
     }
 }
 

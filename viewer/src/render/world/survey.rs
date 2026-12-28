@@ -2,15 +2,14 @@
 //! map lies).
 use super::*;
 use crate::analysis::velocity::ground_velocity;
-use crate::render::camera::{CameraRig, View};
 
 /// Of one moment.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Survey {
-    /// There is a map here at all.
+    /// The map has streets here.
     pub covered: bool,
     pub shown: bool,
-    /// It has no road here ([`track::lost`]).
+    /// It has no road here ([`track::lost`]), or ground in the way.
     pub lost: bool,
     /// Metres above the ellipsoid.
     pub level: Option<f64>,
@@ -19,6 +18,8 @@ pub struct Survey {
     pub aside: Option<f64>,
     /// Metres between the lines the car sees and the map's.
     pub gap: Option<f32>,
+    /// How sure it is of where they belong, 0 to 1.
+    pub sure: f64,
     /// How far the map was moved from where GPS has it, metres to the right and
     /// ahead of the car.
     pub moved: Option<DVec2>,
@@ -30,18 +31,18 @@ pub struct Survey {
 }
 
 impl World {
-    /// Waits for what the place at the playhead needs.
-    pub fn lacks(&self) -> bool {
-        !self.shown && self.busy() && !self.matched.as_ref().is_some_and(|m| m.lost)
+    /// Whether it waits for something here, and couldn't show without.
+    pub fn lacks(&self) -> [bool; 2] {
+        [self.busy() && !self.looked.is_nan(), !self.shown && !self.ends]
     }
 
     pub fn survey(&self, geo_frame: &GeoFrame, astray: Vec2, log: &Log, pose: &PoseSample) -> Survey {
         let car = geo_frame.car();
-        let shard = TileId::containing(car.0, car.1, map_format::SHARD);
+        let unit = TileId::containing(car.0, car.1, UNIT);
         let matched = self.matched.as_ref();
         let mut out = Survey {
-            covered: self.map.snapshot().is_some_and(|s| s.shards.iter().any(|s| (s.x, s.y) == (shard.x, shard.y))),
-            shown: self.shown, lost: matched.is_some_and(|m| m.lost), level: matched.and_then(|m| m.level), enclosed: self.enclosed(),
+            covered: self.map.detailed(unit).unwrap_or(true),
+            shown: self.shown, lost: self.hidden || matched.is_some_and(|m| m.lost), level: matched.and_then(|m| m.level), enclosed: self.enclosed(),
             ..Default::default()
         };
         let Some(field) = self.field.as_ref().filter(|_| self.shown) else { return out };
@@ -70,20 +71,8 @@ impl World {
             let level = self.ground.beside(at16(p), LAID, here);
             out.others[2] += usize::from(level.is_some_and(|h| (h - here).abs() > 1. + 0.2 * p.length()));
         }
-        let eye = CameraRig::new(View::Follow, 1.).eye().as_dvec3();
-        out.buried = self.buried(car, right * eye.x - along * eye.z, [here + eye.y, here + 1.]);
+        out.buried = self.buried(car, along, here);
+        out.sure = self.watch.estimate.map_or(0., |e| e.confidence);
         out
-    }
-
-    /// Metres that lie in the ground, on the way from an eye so far east and
-    /// north of the car, at these heights, to the car.
-    fn buried(&self, car: (f64, f64), eye: DVec2, [from, to]: [f64; 2]) -> f64 {
-        const STEP: f64 = 0.5;
-        let steps = (eye.length() / STEP) as i32;
-        (0..steps).filter(|i| {
-            let left = 1. - f64::from(*i) / f64::from(steps);
-            let (lat, lon) = geographic(car, eye.x * left, eye.y * left);
-            self.ground.both(geo::mercator(lat, lon, LAID), LAID).is_some_and(|[low, _]| to + (from - to) * left < low - 0.3)
-        }).count() as f64 * STEP
     }
 }
