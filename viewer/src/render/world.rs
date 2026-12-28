@@ -27,6 +27,8 @@ use std::sync::Arc;
 #[cfg_attr(not(target_arch = "wasm32"), path = "world/native.rs")]
 mod files;
 pub mod live;
+#[cfg(all(test, feature = "native"))]
+pub mod survey;
 mod town;
 mod track;
 #[cfg(target_arch = "wasm32")]

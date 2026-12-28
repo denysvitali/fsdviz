@@ -48,6 +48,10 @@ go test scripts/streetview*.go
 
 With no download flag, the utility prints links locally. Add `-open` to open Maps for coordinates or the raw tile for a panorama ID. Downloads use undocumented Google endpoints that may change. JPEG output requires a new file. Keep images and HTML outside the repo.
 
+## How the map lies
+
+How well a drive stands on the detailed map, second by second and in all, without a GPU and without a place or a date in the output: `(cd viewer && FSDVIZ_FSDLOG=drive.fsdv2 FSDVIZ_MAPS=DIR mise exec -- cargo test --locked --features native --lib how_the_map_lies -- --ignored --nocapture)`. `FSDVIZ_MAPS_URL` with `FSDVIZ_MAPS_CACHE` takes the maps from a host. It takes about half as long as the drive.
+
 ## Replay timing
 
 - During visible playback the Car camera can draw on every display refresh, including above 60 Hz. Repeated missed refreshes at 60 Hz lower resolution, on WebGPU only when the GPU caused them. Fewer pixels don't help a busy main thread. Live input and paused camera motion keep their 60 Hz limit.

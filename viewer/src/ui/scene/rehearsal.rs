@@ -11,6 +11,7 @@ use crate::scenery::{elevation, Fetched, Source, TileKey, TileSource};
 use crate::ui::layers::{DisplayMode, Layer};
 
 mod hills;
+mod placement;
 
 /// A town for a map and a hillside for the terrain.
 #[derive(Clone, Default)]
