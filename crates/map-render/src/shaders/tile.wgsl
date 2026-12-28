@@ -24,8 +24,9 @@ struct TileOut {
     @location(4) @interpolate(flat) kind: vec2u,
     // The way of the street, for asphalt, paving and kerbs.
     @location(5) @interpolate(flat) lane: vec2f,
-    // Metres to the kerb.
+    // Metres to the kerb, and for paving and kerbs those along it.
     @location(6) aside: f32,
+    @location(7) along: f32,
 }
 
 const GRASS = 2u;
@@ -97,7 +98,9 @@ fn vs_tile(@location(0) a: vec4u, @location(1) b: u32) -> TileOut {
     out.site = (frame.ground * vec4f(out.rel, 1.0)).xyz;
     out.normal = unpack_normal(a.z);
     out.rgb = unpack_rgb(a.w);
-    let way = f32(b & 0xffffu) / 65536.0 * PI;
+    let paved = material == PAVING || material == KERB;
+    let way = select(f32(b & 0xffffu) / 65536.0, f32(a.w >> 24u) / 256.0, paved) * PI;
+    out.along = f32(b & 0xffffu) * 0.02;
     out.lane = vec2f(cos(way), sin(way));
     out.aside = f32(b >> 16u) * 0.01;
     out.kind = vec2u(material, select(0u, 1u, (a.w & 0xffffffu) != 0u && material != FACADE));
@@ -194,10 +197,27 @@ fn slabs(p: vec2f, size: vec2f, foot: f32) -> vec2f {
     return vec2f(joint, hash(vec2f(floor(along), row)) * seen + 0.5 * (1.0 - seen));
 }
 
-fn paving(p: vec2f, lane: vec2f, foot: f32) -> vec3f {
+// Whether metres along the kerb are about that on the ground in this triangle.
+// Not where its corners belong to different kerbs.
+fn follows(along: f32) -> bool {
+    let gx = dpdx(along);
+    let gy = dpdy(along);
+    let area = across.x * down.y - across.y * down.x;
+    let slope = length(vec2f(gx * down.y - gy * across.y, gy * across.x - gx * down.x));
+    return slope > 0.5 * abs(area) && slope < 3.0 * abs(area);
+}
+
+// Rows of slabs follow the kerb round every bend. Farther from it than a
+// sidewalk is wide, a square has rows of its own.
+const WALK: f32 = 3.32;
+
+fn paving(in: TileOut, foot: f32) -> vec3f {
+    let p = in.site.xz;
     let detail = grain(p, 2.4);
     relief = detail;
-    let s = slabs(vec2f(dot(p, lane), dot(p, vec2f(-lane.y, lane.x))), vec2f(1.25, 0.83), foot);
+    let bent = follows(in.along) && in.aside < WALK;
+    let plain = vec2f(dot(p, in.lane), dot(p, vec2f(-in.lane.y, in.lane.x)));
+    let s = slabs(select(plain, vec2f(in.along, in.aside), bent), vec2f(1.25, 0.83), foot);
     let stain = 0.20 * patches(p, 2.7, foot) + 0.14 * patches(p, 0.6, foot) + 0.16 * patches(p, 11.0, foot);
     return vec3f(0.262, 0.257, 0.250) * (0.80 + 1.3 * detail + 0.17 * s.y) * (1.0 + stain) * (1.0 - 0.42 * s.x);
 }
@@ -270,12 +290,12 @@ fn ground_albedo(in: TileOut, foot: f32) -> vec3f {
     let p = in.site.xz;
     switch in.kind.x {
         case ASPHALT: { return asphalt(in, foot) * select(vec3f(1.0), in.rgb / 0.12, in.kind.y != 0u); }
-        case PAVING: { return paving(p, in.lane, foot) * select(vec3f(1.0), in.rgb / 0.33, in.kind.y != 0u); }
+        case PAVING: { return paving(in, foot) * select(vec3f(1.0), in.rgb / 0.33, in.kind.y != 0u); }
         case KERB: {
             // Blocks of a metre, each a little different.
             let detail = grain(p, 2.4);
             relief = detail;
-            let along = dot(p, in.lane) / 1.05;
+            let along = select(dot(p, in.lane), in.along, follows(in.along)) / 1.05;
             let joint = (1.0 - smoothstep(0.006, 0.012 + foot, (0.5 - abs(fract(along) - 0.5)) * 1.05)) * min(1.0, 0.02 / foot);
             return tint(in, vec3f(0.50, 0.455, 0.385)) * (0.72 + 1.3 * detail + 0.14 * hash(vec2f(along, 3.0))) * (1.0 - 0.45 * joint);
         }

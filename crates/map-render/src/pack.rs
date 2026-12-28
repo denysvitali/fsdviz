@@ -8,7 +8,7 @@ use glam::Vec3;
 use map_format::mesh::{Copy, Triangles};
 use map_format::proto::{Material, Model};
 use map_format::{geo::TileId, RENDER_EXTENT};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::ops::Range;
 
@@ -18,9 +18,12 @@ use std::ops::Range;
 /// |---|---|
 /// | 0, 1 | x and y: 20 bits each in tile units from [`WEST`], then 12 bits each of h |
 /// | 2 | normal: 10 + 10 bits octahedral, material: 5, the sixteenth it goes with ([`Site::part`]): 4 |
-/// | 3 | rgb. Facades: their number in the tile |
-/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Asphalt, paving and kerbs: the street's way in 1/65536 of half a turn, then centimetres to its kerb |
+/// | 3 | rgb, for paving and kerbs then the street's way in 1/256 of half a turn. Facades: their number in the tile |
+/// | 4 | facades: 16 bits of centimetres along, 16 of those from 10 m below its base. Paving and kerbs: how far along its kerb, in steps of [`ALONG`], then centimetres to it. Asphalt: the street's way in 1/65536 of half a turn, and the same |
 pub type Vertex = [u32; 5];
+
+/// Metres along a kerb.
+const ALONG: f32 = 0.02;
 
 /// Tile units west and north of the tile that still fit, and metres below its
 /// base.
@@ -54,7 +57,8 @@ pub struct Packed {
 impl Packed {
     pub fn new(id: TileId, base_cm: i32, meshes: Vec<(Material, Triangles)>, instances: &[(Model, Vec<Copy>)]) -> Self {
         let metres = (id.metres() / RENDER_EXTENT) as f32;
-        let lanes = Lanes::new(meshes.iter().filter(|m| m.0 == Material::Kerb).map(|m| &m.1), metres);
+        let of = |material| meshes.iter().filter(move |m| m.0 == material).map(|m| &m.1);
+        let lanes = Lanes::new(of(Material::Kerb), of(Material::Asphalt), metres);
         let base = f64::from(base_cm) * 0.01;
         let site = Site::new(id, base);
         let mut out = Vertices { lanes, site, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
@@ -178,10 +182,14 @@ fn parted(material: Material, mesh: &Triangles, site: &Site, metres: f32) -> (Ve
 impl Vertices {
     /// Returns the indices, from its own first vertex on.
     fn mesh(&mut self, material: Material, mesh: &Triangles, metres: f32) -> Vec<u32> {
+        // Slabs are only looked at from nearby.
+        let paved = (material == Material::Paving && !self.site.coarse).then(|| self.lanes.paved(mesh));
+        let mesh = paved.as_ref().map_or(mesh, |p| &p.mesh);
         let normals = normals(mesh, metres, !built(material) && !matches!(material, Material::Facade | Material::Kerb));
         let first = self.facades.len() as u32;
         let (mut fronts, of) = if material == Material::Facade { facades(mesh) } else { Default::default() };
-        let colours: Vec<u32> = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize)).collect();
+        let mut colours: Vec<u32> = mesh.runs.iter().flat_map(|r| std::iter::repeat_n(r.rgb & 0xff_ffff, r.vertices as usize)).collect();
+        if let Some(p) = &paved { for &i in &p.parents { colours.push(colours.get(i as usize).copied().unwrap_or_default()); } }
         let (sent, indices) = parted(material, mesh, &self.site, metres);
         for (i, part, down) in sent {
             let i = i as usize;
@@ -193,7 +201,18 @@ impl Vertices {
             let [x, y] = [v.at[0], v.at[1]].map(|c| (c.saturating_add(WEST)).clamp(0, (1 << 20) - 1) as u32);
             let h = v.at[2].saturating_add(DEEP).saturating_sub(down).clamp(0, (1 << 24) - 1) as u32;
             let rgb = colours.get(i).copied().unwrap_or_default();
-            let lane = if matches!(material, Material::Asphalt | Material::Paving | Material::Kerb | Material::PaintWhite | Material::PaintYellow | Material::PaintRed) { self.lanes.at([v.at[0], v.at[1]]) } else { 0 };
+            let (rgb, lane) = match material {
+                Material::Paving | Material::Kerb => {
+                    let (way, along, aside) = self.lanes.at([v.at[0], v.at[1]]);
+                    let way = paved.as_ref().map_or(way, |p| p.ways[i]);
+                    (rgb | (way >> 8) << 24, along | aside << 16)
+                }
+                Material::Asphalt | Material::PaintWhite | Material::PaintYellow | Material::PaintRed => {
+                    let (way, _, aside) = self.lanes.at([v.at[0], v.at[1]]);
+                    (rgb, way | aside << 16)
+                }
+                _ => (rgb, 0),
+            };
             let (look, along) = of.get(i).map_or((rgb, lane), |&f| {
                 let front = &fronts[f as usize];
                 let cm = |v: i32| v.clamp(0, 0xffff) as u32;
@@ -212,66 +231,320 @@ impl Vertices {
     }
 }
 
-/// A place on a kerb, its own way, and the name of the street's.
+/// A straight piece of a kerb, its own way, and the name of the street's.
 #[derive(Clone, Copy)]
-struct Point {
-    at: [f32; 2],
+struct Piece {
+    from: [f32; 2],
     way: [f32; 2],
+    long: f32,
     name: u32,
+    /// Metres along the kerb at both ends.
+    run: [f32; 2],
+}
+
+/// An upright face of a kerb from above: tile units.
+type Edge = [[i32; 2]; 2];
+
+/// Where asphalt ends. Sidewalks have upright faces toward gardens and houses
+/// too, which no slab follows.
+struct Rim {
+    cells: HashMap<[i32; 2], Vec<Edge>>,
+    metres: f32,
+}
+
+impl Rim {
+    const CELL: f32 = 4.;
+    /// A kerb is this wide at most, metres.
+    const KERB: f32 = 0.25;
+
+    fn new<'a>(asphalt: impl Iterator<Item = &'a Triangles>, metres: f32) -> Self {
+        let mut out = Self { cells: HashMap::new(), metres };
+        for mesh in asphalt {
+            let plan = |i: u32| { let p = mesh.vertices[i as usize].at; [p[0], p[1]] };
+            let mut edges: Vec<Edge> = mesh.indices.chunks_exact(3).flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])]).map(|(a, b)| [plan(a).min(plan(b)), plan(a).max(plan(b))]).collect();
+            edges.sort_unstable();
+            for e in edges.chunk_by(|a, b| a == b).filter(|c| c.len() == 1).map(|c| c[0]) {
+                let [lo, hi] = [0, 1].map(|side| [0, 1].map(|k| {
+                    let v = if side == 0 { e[0][k].min(e[1][k]) as f32 * metres - Self::KERB } else { e[0][k].max(e[1][k]) as f32 * metres + Self::KERB };
+                    (v / Self::CELL).floor() as i32
+                }));
+                for x in lo[0]..=hi[0] { for y in lo[1]..=hi[1] { out.cells.entry([x, y]).or_default().push(e); } }
+            }
+        }
+        out
+    }
+
+    /// Whether a face stands along it.
+    fn meets(&self, face: &Edge) -> bool {
+        if self.cells.is_empty() { return true; }
+        let p = [0, 1].map(|k| (face[0][k] + face[1][k]) as f32 * 0.5 * self.metres);
+        self.cells.get(&p.map(|v| (v / Self::CELL).floor() as i32)).into_iter().flatten().any(|e| {
+            let [a, b] = e.map(|q| q.map(|v| v as f32 * self.metres));
+            let (d, u) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+            let t = ((u[0] * d[0] + u[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-9)).clamp(0., 1.);
+            (u[0] - d[0] * t).hypot(u[1] - d[1] * t) < Self::KERB
+        })
+    }
+}
+
+/// The same edges without the slivers and gaps that cutting along the ground
+/// leaves: points a few centimetres apart are one, and an edge ends where
+/// another begins on it.
+fn joined(edges: Vec<Edge>, metres: f32) -> Vec<Edge> {
+    const NEAR: f32 = 0.07;
+    const CELL: f32 = 4.;
+    let away = |p: [i32; 2], q: [i32; 2]| ((p[0] - q[0]) as f32).hypot((p[1] - q[1]) as f32) * metres;
+    let cell = |p: [i32; 2], size: f32| p.map(|v| (v as f32 * metres / size).floor() as i32);
+    let around = |c: [i32; 2]| (-1..=1).flat_map(move |x| (-1..=1).map(move |y| [c[0] + x, c[1] + y]));
+    let mut kept: HashMap<[i32; 2], Vec<[i32; 2]>> = HashMap::new();
+    let mut weld = |p: [i32; 2]| {
+        let home = cell(p, NEAR);
+        if let Some(q) = around(home).filter_map(|c| kept.get(&c)).flatten().find(|q| away(p, **q) < NEAR) { return *q; }
+        kept.entry(home).or_default().push(p);
+        p
+    };
+    let mut edges: Vec<Edge> = edges.into_iter().map(|[a, b]| [weld(a), weld(b)]).filter(|e| e[0] != e[1]).map(|[a, b]| [a.min(b), a.max(b)]).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut nodes: HashMap<[i32; 2], Vec<[i32; 2]>> = HashMap::new();
+    let mut points: Vec<[i32; 2]> = edges.iter().flatten().copied().collect();
+    points.sort_unstable();
+    points.dedup();
+    for p in points { nodes.entry(cell(p, CELL)).or_default().push(p); }
+    let mut out = vec![];
+    for [a, b] in edges {
+        let long = away(a, b);
+        let way = [0, 1].map(|k| (b[k] - a[k]) as f32 * metres / long);
+        let mut cells: Vec<[i32; 2]> = (0..=(long / CELL).ceil() as i32).flat_map(|k| {
+            let at = (k as f32 * CELL).min(long);
+            around([0, 1].map(|i| ((a[i] as f32 * metres + way[i] * at) / CELL).floor() as i32))
+        }).collect();
+        cells.sort_unstable();
+        cells.dedup();
+        let mut on: Vec<(f32, [i32; 2])> = cells.iter().filter_map(|c| nodes.get(c)).flatten().filter_map(|&p| {
+            let d = [0, 1].map(|k| (p[k] - a[k]) as f32 * metres);
+            let at = d[0] * way[0] + d[1] * way[1];
+            (at > NEAR && at < long - NEAR && (d[0] * way[1] - d[1] * way[0]).abs() < NEAR * 0.7).then_some((at, p))
+        }).collect();
+        on.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let stops: Vec<[i32; 2]> = [a].into_iter().chain(on.into_iter().map(|o| o.1)).chain([b]).collect();
+        out.extend(stops.windows(2).map(|w| [w[0].min(w[1]), w[0].max(w[1])]));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Follows kerbs from edge to edge: metres along at both ends of each. A new
+/// count starts where none goes on, and before the steps of [`ALONG`] run out.
+fn along(edges: &[Edge], metres: f32) -> Vec<[f32; 2]> {
+    const LONGEST: f32 = 1200.;
+    let mut at: HashMap<[i32; 2], Vec<usize>> = HashMap::new();
+    for (i, e) in edges.iter().enumerate() { for p in e { at.entry(*p).or_default().push(i); } }
+    let mut nodes: Vec<_> = at.iter().map(|(p, all)| (all.len() == 2, *p)).collect();
+    // Ends and meetings first, then what is left of rings.
+    nodes.sort_unstable();
+    let mut out = vec![[f32::NAN; 2]; edges.len()];
+    for (_, start) in nodes {
+        for &first in &at[&start] {
+            let (mut i, mut from, mut run) = (first, start, 0.);
+            while out[i][0].is_nan() {
+                let e = edges[i];
+                let back = usize::from(e[0] != from);
+                let to = e[1 - back];
+                let long = ((e[1][0] - e[0][0]) as f32).hypot((e[1][1] - e[0][1]) as f32) * metres;
+                out[i][back] = run;
+                out[i][1 - back] = run + long;
+                run += long;
+                if run > LONGEST { break; }
+                // Straight on where kerbs meet.
+                let way = [to[0] - from[0], to[1] - from[1]].map(|v| v as f32);
+                let ahead = |j: usize| {
+                    let far = edges[j][usize::from(edges[j][0] == to)];
+                    let d = [far[0] - to[0], far[1] - to[1]].map(|v| v as f32);
+                    (way[0] * d[0] + way[1] * d[1]) / (way[0].hypot(way[1]) * d[0].hypot(d[1]))
+                };
+                let Some((next, turn)) = at[&to].iter().filter(|&&j| out[j][0].is_nan()).map(|&j| (j, ahead(j))).max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+                if at[&to].len() > 2 && turn < 0.5 { break; }
+                (i, from) = (next, to);
+            }
+        }
+    }
+    out
 }
 
 /// Which way the kerbs run, so that slabs follow the street.
 struct Lanes {
     /// Of a few directions, in 1/65536 of half a turn from east to south, that
     /// of the kerbs through each cell.
-    cells: HashMap<[i32; 2], Vec<Point>>,
+    cells: HashMap<[i32; 2], Vec<Piece>>,
     metres: f32,
 }
 
 impl Lanes {
-    /// Metres of a cell, and between the points kept of a kerb.
+    /// Metres of a cell, and of a step along a kerb to find those it passes.
     const CELL: f32 = 8.;
     const STEP: f32 = 2.;
 
-    fn new<'a>(kerbs: impl Iterator<Item = &'a Triangles>, metres: f32) -> Self {
-        // The upright faces, by their longest edge: where from, how, how far.
-        let mut edges: Vec<([f32; 2], f32, f32)> = kerbs.flat_map(|mesh| mesh.indices.chunks_exact(3).filter_map(move |t| {
-            let [a, b, c] = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].at);
-            let d = |p: [i32; 3], q: [i32; 3]| [(q[0] - p[0]) as f32 * metres, (q[1] - p[1]) as f32 * metres];
-            let (u, v) = (d(a, b), d(a, c));
-            let (from, d) = [(a, u), (a, v), (b, d(b, c))].into_iter().max_by(|a, b| a.1[0].hypot(a.1[1]).total_cmp(&b.1[0].hypot(b.1[1])))?;
-            let long = d[0].hypot(d[1]);
-            ((u[0] * v[1] - u[1] * v[0]).abs() < 0.02 * long && long > 0.3).then(|| ([from[0] as f32 * metres, from[1] as f32 * metres], d[1].atan2(d[0]), long))
+    fn new<'a>(kerbs: impl Iterator<Item = &'a Triangles>, asphalt: impl Iterator<Item = &'a Triangles>, metres: f32) -> Self {
+        // The upright faces, by their longest edge.
+        let mut faces: Vec<Edge> = kerbs.flat_map(|mesh| mesh.indices.chunks_exact(3).filter_map(move |t| {
+            let all = [t[0], t[1], t[2]].map(|i| mesh.vertices[i as usize].at);
+            // Not a sliver of its top, however low the kerb.
+            let [p, q] = [1, 2].map(|i| Vec3::new((all[i][0] - all[0][0]) as f32 * metres, (all[i][1] - all[0][1]) as f32 * metres, (all[i][2] - all[0][2]) as f32 * 1e-3));
+            let n = p.cross(q);
+            if n.z.abs() > 0.3 * n.length() { return None; }
+            let [a, b, c] = all.map(|p| [p[0], p[1]]);
+            let d = |p: [i32; 2], q: [i32; 2]| [(q[0] - p[0]) as f32 * metres, (q[1] - p[1]) as f32 * metres];
+            let long = |e: &Edge| { let d = d(e[0], e[1]); d[0].hypot(d[1]) };
+            let edge = [[a, b], [a, c], [b, c]].into_iter().max_by(|a, b| long(a).total_cmp(&long(b)))?;
+            (edge[0] != edge[1]).then(|| [edge[0].min(edge[1]), edge[0].max(edge[1])])
         })).collect();
+        // Each is two triangles.
+        faces.sort_unstable();
+        faces.dedup();
+        let rim = Rim::new(asphalt, metres);
+        faces.retain(|e| rim.meets(e));
+        let faces = joined(faces, metres);
+        let runs = along(&faces, metres);
+        // Where from, how, how far, and metres along at both ends.
+        let mut edges: Vec<([f32; 2], f32, f32, [f32; 2])> = faces.iter().zip(runs).map(|([a, b], run)| {
+            let d = [(b[0] - a[0]) as f32 * metres, (b[1] - a[1]) as f32 * metres];
+            (a.map(|v| v as f32 * metres), d[1].atan2(d[0]), d[0].hypot(d[1]), run)
+        }).collect();
         // One bend of a curve would shift the slabs beyond it. The longest
         // kerbs name the few directions that all others take.
         edges.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)));
         let mut ways: Vec<f32> = vec![];
-        let mut cells: HashMap<[i32; 2], Vec<Point>> = HashMap::new();
-        for (from, angle, long) in edges {
+        let mut cells: HashMap<[i32; 2], Vec<Piece>> = HashMap::new();
+        for (from, angle, long, run) in edges {
             let off = |w: &f32| (angle - w).sin().abs();
             let way = match ways.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))) {
-                Some(w) if off(&w) < 0.12 => w,
+                Some(w) if off(&w) < 0.12 || long < 0.3 => w,
                 _ => { ways.push(angle); angle }
             };
             let name = ((way / PI).rem_euclid(1.) * 65536.) as u32 & 0xffff;
             let (sin, cos) = angle.sin_cos();
-            for k in 0..=(long / Self::STEP) as i32 {
-                let p = [from[0] + cos * k as f32 * Self::STEP, from[1] + sin * k as f32 * Self::STEP];
-                cells.entry(p.map(|v| (v / Self::CELL).floor() as i32)).or_default().push(Point { at: p, way: [cos, sin], name });
+            // In every cell that it passes.
+            let mut last = None;
+            for k in 0..=(long / Self::STEP).ceil() as i32 {
+                let at = (k as f32 * Self::STEP).min(long);
+                let cell = [from[0] + cos * at, from[1] + sin * at].map(|v| (v / Self::CELL).floor() as i32);
+                if last.replace(cell) == Some(cell) { continue; }
+                cells.entry(cell).or_default().push(Piece { from, way: [cos, sin], long, name, run });
             }
         }
         Self { cells, metres }
     }
 
-    fn at(&self, at: [i32; 2]) -> u32 {
+    /// The way of the nearest kerb, how far along it and centimetres to it.
+    fn at(&self, at: [i32; 2]) -> (u32, u32, u32) {
         let p = at.map(|v| v as f32 * self.metres);
         let [x, y] = p.map(|v| (v / Self::CELL).floor() as i32);
-        // The nearest within two cells.
-        (-2..=2).flat_map(|i| (-2..=2).map(move |j| [x + i, y + j])).filter_map(|c| self.cells.get(&c)).flatten()
-            .map(|q| ([p[0] - q.at[0], p[1] - q.at[1]], q)).min_by(|a, b| a.0[0].hypot(a.0[1]).total_cmp(&b.0[0].hypot(b.0[1])))
-            // Beside the line, not to the point.
-            .map_or(0xffff << 16, |(d, q)| q.name | (((d[0] * q.way[1] - d[1] * q.way[0]).abs() * 100.).min(65535.) as u32) << 16)
+        // The nearest within two cells. Of equals the first, whatever the order.
+        let mut best: Option<(f32, f32, &Piece)> = None;
+        for c in (-2..=2).flat_map(|i| (-2..=2).map(move |j| [x + i, y + j])) {
+            for q in self.cells.get(&c).into_iter().flatten() {
+                let d = [p[0] - q.from[0], p[1] - q.from[1]];
+                let on = (d[0] * q.way[0] + d[1] * q.way[1]).clamp(0., q.long);
+                let away = (d[0] - on * q.way[0]).hypot(d[1] - on * q.way[1]);
+                if best.is_none_or(|b| away < b.0 - 1e-4) { best = Some((away, on, q)); }
+            }
+        }
+        best.map_or((0, 0, 0xffff), |(away, on, q)| {
+            let along = q.run[0] + (q.run[1] - q.run[0]) * on / q.long;
+            (q.name, (along / ALONG).round().min(65535.) as u32, (away * 100.).min(65535.) as u32)
+        })
+    }
+}
+
+/// Paving fine enough for its slabs to follow the kerb.
+struct Paved {
+    mesh: Triangles,
+    /// Of each vertex added at the end, one that it lies between.
+    parents: Vec<u32>,
+    /// The way of the slabs farther from the kerb, the same for all that hangs
+    /// together, by vertex.
+    ways: Vec<u32>,
+}
+
+impl Lanes {
+    /// Splits triangles where the kerb bends too much for one. Only edges that
+    /// two of them share: what lies beside paving keeps its corners, so no
+    /// crack opens.
+    fn paved(&self, mesh: &Triangles) -> Paved {
+        /// Metres that a slab may be off its row, how short an edge is left
+        /// alone, and how far from the kerb rows follow it (tile.wgsl).
+        const OFF: f32 = 0.10;
+        const SHORT: f32 = 1.;
+        const WALK: f32 = 3.4;
+        const ROUNDS: usize = 3;
+        let mut out = Triangles { vertices: mesh.vertices.clone(), indices: mesh.indices.clone(), runs: mesh.runs.clone() };
+        let mut parents = vec![];
+        let place = |v: &map_format::mesh::Vertex| {
+            let (way, along, aside) = self.at([v.at[0], v.at[1]]);
+            (way, along as f32 * ALONG, aside as f32 * 0.01)
+        };
+        let mut places: Vec<_> = out.vertices.iter().map(place).collect();
+        let key = |a: u32, b: u32| (a.min(b), a.max(b));
+        for _ in 0..ROUNDS {
+            let mut shared: HashMap<(u32, u32), u32> = HashMap::new();
+            for t in out.indices.chunks_exact(3) { for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] { *shared.entry(key(a, b)).or_default() += 1; } }
+            let mut edges: Vec<(u32, u32)> = shared.into_iter().filter(|e| e.1 == 2).map(|e| e.0).collect();
+            edges.sort_unstable();
+            let mut split: HashMap<(u32, u32), u32> = HashMap::new();
+            for (a, b) in edges {
+                let (p, q) = (places[a as usize], places[b as usize]);
+                if p.2.min(q.2) > WALK { continue; }
+                let [u, v] = [a, b].map(|i| out.vertices[i as usize]);
+                let long = ((v.at[0] - u.at[0]) as f32).hypot((v.at[1] - u.at[1]) as f32) * self.metres;
+                // Nor between two kerbs.
+                if long < SHORT || (p.1 - q.1).abs() > 3. * long { continue; }
+                let half = |i: usize| i32::midpoint(u.at[i], v.at[i]);
+                let middle = map_format::mesh::Vertex { at: [half(0), half(1), half(2)], uv: u.uv };
+                let m = place(&middle);
+                if (m.1 - (p.1 + q.1) / 2.).abs().max((m.2 - (p.2 + q.2) / 2.).abs()) < OFF { continue; }
+                split.insert((a, b), out.vertices.len() as u32);
+                out.vertices.push(middle);
+                places.push(m);
+                parents.push(a);
+            }
+            if split.is_empty() { break; }
+            let mut indices = Vec::with_capacity(out.indices.len() * 2);
+            for t in out.indices.chunks_exact(3) {
+                let m = [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])].map(|(a, b)| split.get(&key(a, b)).copied());
+                // Begin at an edge that is split, after one that isn't.
+                let k = (0..3).find(|&k| m[k].is_some() && m[(k + 2) % 3].is_none()).unwrap_or(0);
+                let ([a, b, c], [ab, bc, ca]) = ([0, 1, 2].map(|i| t[(k + i) % 3]), [0, 1, 2].map(|i| m[(k + i) % 3]));
+                match (ab, bc, ca) {
+                    (Some(ab), Some(bc), Some(ca)) => indices.extend([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca]),
+                    (Some(ab), Some(bc), None) => indices.extend([ab, b, bc, a, ab, bc, a, bc, c]),
+                    (Some(ab), None, None) => indices.extend([a, ab, c, ab, b, c]),
+                    _ => indices.extend([a, b, c]),
+                }
+            }
+            out.indices = indices;
+        }
+        // What hangs together, and the way that most of it is near to.
+        let mut root: Vec<u32> = (0..out.vertices.len() as u32).collect();
+        fn find(root: &mut [u32], mut i: u32) -> u32 {
+            while root[i as usize] != i { root[i as usize] = root[root[i as usize] as usize]; i = root[i as usize]; }
+            i
+        }
+        for t in out.indices.chunks_exact(3) {
+            for &i in &t[1..] { let (a, b) = (find(&mut root, t[0]), find(&mut root, i)); root[a.max(b) as usize] = a.min(b); }
+        }
+        let mut area: BTreeMap<(u32, u32), f64> = BTreeMap::new();
+        for t in out.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| out.vertices[i as usize].at.map(f64::from));
+            if places[t[0] as usize].2 >= 600. { continue; }
+            // Across the street is the same as along it.
+            *area.entry((find(&mut root, t[0]), (places[t[0] as usize].0 >> 8) % 128)).or_default() += ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+        }
+        let mut best: HashMap<u32, (f64, u32)> = HashMap::new();
+        for ((part, way), size) in area { let b = best.entry(part).or_default(); if size > b.0 { *b = (size, way << 8); } }
+        let ways = (0..out.vertices.len() as u32).map(|i| best.get(&find(&mut root, i)).map_or(0, |b| b.1)).collect();
+        Paved { mesh: out, parents, ways }
     }
 }
 
@@ -389,9 +662,58 @@ mod tests {
             mesh.vertices.extend([(a, 0), (b, 0), (b, 120)].map(|(p, h)| vertex(p[0], p[1], h, [0; 2])));
             mesh.indices.extend([first, first + 1, first + 2]);
         }
-        let lanes = Lanes::new([&mesh].into_iter(), 0.0065);
-        assert_eq!([[2000, 700], [21_000, 20_500], [25_900, 26_300], [60_000, 0]].map(|p| lanes.at(p) & 0xffff), [0, 16384, 16384, 0]);
-        assert_eq!([[2000, 700], [60_000, 0]].map(|p| lanes.at(p) >> 16), [455, 0xffff]);
+        let lanes = Lanes::new([&mesh].into_iter(), [].into_iter(), 0.0065);
+        assert_eq!([[2000, 700], [21_000, 20_500], [25_900, 26_300], [60_000, 0]].map(|p| lanes.at(p).0), [0, 16384, 16384, 0]);
+        assert_eq!([[2000, 700], [60_000, 0]].map(|p| lanes.at(p).2), [455, 0xffff]);
+        // On through the bend, 37 m to the corner and 19 beyond it.
+        let along = |x, y| lanes.at([x, y]).1 as f32 * ALONG;
+        let (a, corner, b) = (along(20_000, 20_000), along(24_000, 24_000), along(26_000, 26_060));
+        assert!(((a - corner).abs() - 36.77).abs() < 0.1 && ((b - corner).abs() - 18.66).abs() < 0.1 && (a < corner) == (corner < b), "{a} {corner} {b}");
+    }
+
+    #[test]
+    fn paving_is_split_where_the_kerb_bends() {
+        // A quarter of a circle of 5 m, and coarse paving within it.
+        let round = |i: usize, r: f32| { let (s, c) = (i as f32 / 16. * PI / 2.).sin_cos(); [(c * r / 0.0065) as i32, (s * r / 0.0065) as i32] };
+        let mut kerb = Triangles::default();
+        for i in 0..16 {
+            let first = kerb.vertices.len() as u32;
+            kerb.vertices.extend([(round(i, 5.), 0), (round(i + 1, 5.), 0), (round(i + 1, 5.), 120)].map(|(p, h)| vertex(p[0], p[1], h, [0; 2])));
+            kerb.indices.extend([first, first + 1, first + 2]);
+        }
+        let lanes = Lanes::new([&kerb].into_iter(), [].into_iter(), 0.0065);
+        let corner = |i: usize, r: f32| { let p = round(i, r); vertex(p[0], p[1], 0, [0; 2]) };
+        let mut mesh = Triangles { vertices: vec![corner(0, 2.), corner(16, 2.)], indices: vec![], runs: vec![] };
+        mesh.vertices.extend((0..=16).map(|i| corner(i, 5.)));
+        for i in 0..16u32 { mesh.indices.extend([if i < 8 { 0 } else { 1 }, 2 + i, 3 + i]); }
+        mesh.indices.extend([0, 10, 1]);
+        let fine = lanes.paved(&mesh);
+        let area = |m: &Triangles| m.indices.chunks_exact(3).map(|t| {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize].at.map(i64::from));
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        }).collect::<Vec<_>>();
+        let (before, after) = (area(&mesh), area(&fine.mesh));
+        // Covers the same, all of it still facing up, and the rim as it was.
+        assert!(after.iter().all(|a| *a > 0) && (before.iter().sum::<i64>() - after.iter().sum::<i64>()).abs() < 9000);
+        assert!(after.len() > 30 && after.len() < 400 && fine.parents.len() + 19 == fine.mesh.vertices.len(), "{}", after.len());
+        assert!(fine.mesh.vertices[19..].iter().all(|v| (v.at[0] as f32).hypot(v.at[1] as f32) * 0.0065 < 4.99));
+        assert!(fine.ways.iter().all(|w| *w == fine.ways[0]));
+    }
+
+    #[test]
+    fn slivers_and_gaps_between_kerbs_are_closed() {
+        // 10 m, on from 3 cm beside its end, and 4 m that lie on the first.
+        let edges = joined(vec![[[0, 0], [1000, 0]], [[1002, 2], [2000, 0]], [[1000, 0], [1002, 2]], [[300, 1], [700, 1]]], 0.01);
+        assert_eq!(edges, [[[0, 0], [300, 1]], [[300, 1], [700, 1]], [[700, 1], [1000, 0]], [[1000, 0], [2000, 0]]]);
+    }
+
+    #[test]
+    fn a_ring_of_kerbs_is_counted_once_around() {
+        let ring = [[0, 0], [1000, 0], [1000, 1000], [0, 1000]];
+        let edges: Vec<Edge> = (0..4).map(|i| [ring[i], ring[(i + 1) % 4]]).collect();
+        let mut runs = along(&edges, 0.01).concat();
+        runs.sort_by(f32::total_cmp);
+        assert_eq!(runs, [0., 10., 10., 20., 20., 30., 30., 40.]);
     }
 
     #[test]
