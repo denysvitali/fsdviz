@@ -14,10 +14,17 @@ pub struct Arrow {
 /// where the lane count changes or the last few metres are a separate way.
 pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
     let light = patch.map(|[r, g, b]| if yellow { (r.min(g) - b).max(0.) * 1.8 } else { r.min(g).min(b) });
-    let base = light.smooth_across(19);
+    // Compare against the brighter of the left and right flanks (0.5–0.9 m out)
+    // so step edges beside dark cars, shadows, barriers or white bus roofs drop to 0.
+    let flank = light.smooth_across(5);
     let mut ink = light.clone();
-    for ((v, &bg), rgb) in ink.v.iter_mut().zip(&base.v).zip(&patch.rgb) {
-        *v = if rgb[0].min(rgb[1]) < 75. { 0. } else { ((*v - bg - 6.) / 28.).clamp(0., 1.) };
+    for r in 0..patch.rows {
+        for c in 0..patch.cols {
+            let i = r * patch.cols + c;
+            let rgb = patch.rgb[i];
+            let bg = flank.at(r, c.saturating_sub(7)).max(flank.at(r, (c + 7).min(patch.cols - 1)));
+            ink.v[i] = if rgb[0].min(rgb[1]) < 75. { 0. } else { ((light.v[i] - bg - 6.) / 28.).clamp(0., 1.) };
+        }
     }
     let mut hits = vec![];
     for c in 0..patch.cols {
@@ -27,10 +34,20 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
             if ink.at(r, c) < 0.55 { continue; }
             for slope in [-0.20, -0.16, -0.12, -0.08, -0.04, 0., 0.04, 0.08, 0.12, 0.16, 0.20] {
                 let at = |x: f64, y: f64| ink.between(r as f64 + x, c as f64 + slope * x + y);
-                // Real arrows sit alone on bare asphalt, never on a continuous line or kerb.
-                let line_behind = (-2..=2).any(|dy| at(-5., f64::from(dy)) > 0.45)
-                    && (-3..=3).any(|dy| at(-10., f64::from(dy)) > 0.45);
-                if at(-4., 0.) > 0.35 || at(-8., 0.) > 0.35 || line_behind { continue; }
+                // Reject a thin continuous line (lane divider or kerb) behind the tail,
+                // while still allowing a wide car bumper parked behind a real arrow.
+                let thin_at = |x: f64, span: i32| (-span..=span).any(|dy| {
+                    let y = f64::from(dy);
+                    at(x, y) - at(x, y - 4.).max(at(x, y + 4.)) > 0.35
+                });
+                if thin_at(-5., 2) { continue; }
+                // A real painted arrow sits on asphalt, not on a kerb or barrier flanked by pitch-black shadow.
+                let on_shadow = [0., 8., 16.].into_iter().any(|x| {
+                    let rr = (r as f64 + x).round() as usize;
+                    let cc = (c as f64 + slope * x).round().clamp(0., (patch.cols - 1) as f64) as usize;
+                    flank.at(rr, cc.saturating_sub(5)).min(flank.at(rr, (cc + 5).min(patch.cols - 1))) < 55.
+                });
+                if !yellow && on_shadow { continue; }
                 // A thin stem with bare asphalt on either side. A dash
                 // alone won't pass the separate arrowhead test below.
                 let stem = |x| at(x, 0.) - at(x, -4.).max(at(x, 4.));
@@ -50,9 +67,15 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         }
                         sum / 4.
                     };
+                    let base_wing = |side: f64| {
+                        (sample(0.72, side * 3.2) - sample(0.72, side * 7.))
+                            .max(sample(0.76, side * 2.7) - sample(0.76, side * 6.5))
+                    };
                     let head = wing(-1.).min(wing(1.));
-                    let clear_tip = r + length as usize + 5 >= patch.rows || at(length + 5., 0.) < 0.35;
-                    let through = body > 0.62 && head > 0.46 && sample(0.92, 0.) > 0.35 && clear_tip;
+                    // A continuous barrier, railing or gore line keeps going past the head.
+                    if r + length as usize + 5 < patch.rows && thin_at(length + 5., 2) { continue; }
+                    let through = body > 0.62 && head > 0.46 && base_wing(-1.) > 0.3 && base_wing(1.) > 0.3
+                        && sample(0.95, 0.) > 0.35;
                     // A branch leaves the stem, then flares at the tip.
                     let branch = |side: f64, start: f64| {
                         let mut best = 0f32;
@@ -80,7 +103,7 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         best
                     };
                     let turn = |side| if through { [0.14, 0.20, 0.26, 0.32, 0.38].into_iter().map(|x| branch(side, x)).fold(0f32, f32::max) }
-                        else if body > 0.54 && sample(0.92, 0.) < 0.35 { branch(side, 0.63).max(branch(side, 0.68)) } else { 0. };
+                        else if body > 0.54 && sample(0.96, 0.) < 0.35 { [0.58, 0.63, 0.68].into_iter().map(|x| branch(side, x)).fold(0f32, f32::max) } else { 0. };
                     let (l, right) = (turn(1.), turn(-1.));
                     let turns = match (through, l > 0.69, right > 0.69) {
                         (true, true, false) => "through;left",
@@ -100,7 +123,7 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
     hits.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let mut out: Vec<Arrow> = vec![];
     for h in hits {
-        if out.iter().all(|a| (a.left - h.left).abs() > 1.9) { out.push(h); }
+        if out.iter().all(|a| (a.left - h.left).abs() > 1.9 || (a.along - h.along).abs() > 6.5) { out.push(h); }
     }
     out
 }
@@ -150,5 +173,39 @@ mod tests {
         let hits = find(&curved, 3.5, false);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].turns, "through");
+
+        // Plain grey asphalt beside a dark car/shadow must never trigger as an arrow.
+        let car_edge = Patch::sample([8., 4.], |x, y| {
+            let dark = x.abs() < 2.5 && (-1.8..0.).contains(&y);
+            Some([if dark { 40. } else { 135. }; 3])
+        });
+        assert!(find(&car_edge, 3.5, false).is_empty());
+
+        // Two rows of through arrows in the same lane (and a wide car bumper behind one) are both found.
+        let two_rows = Patch::sample([10., 4.], |x, y| {
+            let arrow = |cx: f64| {
+                let lx = x - cx;
+                let shaft = (-2.6..0.8).contains(&lx) && y.abs() < 0.11;
+                let tip = (0.8..2.6).contains(&lx) && (y.abs() - (2.6 - lx) * 0.22).abs() < 0.12;
+                shaft || tip
+            };
+            let bumper = (-7.6..-7.1).contains(&x) && y.abs() < 0.8;
+            Some([if arrow(-4.5) || arrow(4.5) || bumper { 225. } else { 115. }; 3])
+        });
+        let hits = find(&two_rows, 3.5, false);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|a| a.turns == "through"), "{hits:?}");
+
+        // A Swiss left-turn arrow with its bent head and inner barb classifies as "left", not "through".
+        let left_turn = Patch::sample([8., 4.], |x, y| {
+            let stem = (-2.8..0.4).contains(&x) && y.abs() < 0.11;
+            let bend = (0.4..2.4).contains(&x) && (y - (x - 0.4) * 0.45).abs() < 0.14;
+            let outer_barb = (0.4..1.4).contains(&x) && (y - 0.55).abs() < 0.15;
+            let inner_barb = (1.6..2.0).contains(&x) && (-0.25..0.8).contains(&y);
+            Some([if stem || bend || outer_barb || inner_barb { 225. } else { 115. }; 3])
+        });
+        let hits = find(&left_turn, 3.5, false);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].turns, "left", "{hits:?}");
     }
 }

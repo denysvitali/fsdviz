@@ -64,11 +64,14 @@ pub fn seen(scene: &Scene, canvas: &mut Canvas, road: usize, sign: f64, spot: Sp
         let end = |left: f64, by: f64| [s.along + s.skew * left + by * s.thickness / 2., left];
         let ink = Ink { material: if s.yellow { Material::PaintYellow } else { Material::PaintWhite }, confidence: s.confidence, ..ink(scene, road, Marking::Stop, Evidence::Detected) };
         if !canvas.put(ink, spot.polygon(&[end(s.span[0], -1.), end(s.span[1], -1.), end(s.span[1], 1.), end(s.span[0], 1.)]), 0.3) { continue; }
-        let centre = (s.span[0] + s.span[1]) / 2.;
-        let width = s.span[1] - s.span[0];
+        // A parked car may occlude part of the stop bar; search across the full
+        // approach width for white arrows while keeping yellow bus bars tight.
+        let search = if s.yellow { s.span } else { [s.span[0].min(span[0]), s.span[1].max(span[1])] };
+        let centre = (search[0] + search[1]) / 2.;
+        let width = search[1] - search[0];
         let bar = spot.point(s.along + s.skew * centre, centre);
         let frame = Spot { at: bar - spot.along * sign * 10.5, along: spot.along * sign };
-        measured_arrows(scene, canvas, road, frame, 10.5, width, s.yellow);
+        measured_arrows(scene, canvas, road, frame, 10.5, width, s.yellow, 0., None);
     }
     !found.is_empty() || stop::clear(&patch, span, before) > 0.6
 }
@@ -151,16 +154,42 @@ fn facing(scene: &Scene, f: &Feature, kind: &str, at: map_core::P) -> Vec<(usize
     }).collect()
 }
 
-fn measured_arrows(scene: &Scene, canvas: &mut Canvas, road: usize, frame: Spot, reach: f64, width: f64, yellow: bool) {
+#[allow(clippy::too_many_arguments)]
+fn measured_arrows(
+    scene: &Scene,
+    canvas: &mut Canvas,
+    road: usize,
+    frame: Spot,
+    reach: f64,
+    width: f64,
+    yellow: bool,
+    min_conf: f64,
+    sights: Option<&[Option<crate::lines::Sight>]>,
+) {
     let (Some(photo), Some(track)) = (&scene.inputs.photo, &scene.tracks[road]) else { return };
     let patch = Patch::of(photo, frame, [reach, width / 2. + 2.]);
+    let deck = scene.decks[road];
+    let symbol = if scene.countries[road] == Country::CH { symbols::swiss_arrow } else { symbols::arrow };
     for a in arrow::find(&patch, width, yellow) {
+        if a.confidence < min_conf { continue; }
         let at = frame.point(a.along, a.left);
         let along = (frame.along + frame.along.perp() * a.slope).normalize();
+        // Overlapping patches can spot the same arrow twice; skip near-duplicates.
+        if canvas.paint.iter().any(|p| p.kind == Marking::Arrow && p.deck == deck && p.evidence == Evidence::Detected && {
+            let d = p.polygon.centroid() - at;
+            d.dot(along).abs() < 5.5 && d.perp_dot(along).abs() < 1.6
+        }) { continue; }
+        // Never place a detected arrow directly on top of a detected lane divider or tram rail.
+        let (s, off) = track.locate(at);
+        if let Some(sight) = sights.and_then(|all| all[road].as_ref()) {
+            if sight.lines.iter().any(|l| {
+                l.path[0][0] <= s + 2. && l.path[l.path.len() - 1][0] >= s - 2. && (l.left(s) - off).abs() < 0.45
+            }) { continue; }
+        }
+        if scene.rails(track).iter().any(|rail| map_core::geom::project(rail, at).1 < 1.2) { continue; }
         let material = if yellow { Material::PaintYellow } else { Material::PaintWhite };
         let paint = Ink { material, confidence: a.confidence, ..ink(scene, road, Marking::Arrow, Evidence::Detected) };
-        let surface = crate::crossings::Surface::new(scene, road, track.locate(at).0, track.length());
-        let symbol = if scene.countries[road] == Country::CH { symbols::swiss_arrow } else { symbols::arrow };
+        let surface = crate::crossings::Surface::new(scene, road, s, track.length());
         for p in symbol(a.turns, Spot { at, along }) { surface.put(canvas, paint, p, 0.9); }
     }
 }
@@ -241,6 +270,14 @@ fn aligned_borders(scene: &Scene, canvas: &Canvas, road: usize, sign: f64, stati
     let ahead_s = station + sign * 14.;
     let check_ahead = canvas.paved(deck, track.at(ahead_s, 0.));
     let through_lanes: Vec<usize> = lane_indices.iter().copied().filter(|&i| lane_turn[i].split(';').any(|t| t.trim() == "through")).collect();
+    // Detected white arrows already sitting in this row give direct lane-centre evidence.
+    let row_arrows: Vec<f64> = canvas.paint.iter()
+        .filter(|p| p.kind == Marking::Arrow && p.deck == deck && p.evidence == Evidence::Detected && p.material == Material::PaintWhite)
+        .filter_map(|p| {
+            let (s, off) = track.locate(p.polygon.centroid());
+            ((s - station).abs() < 6. && (off - (base[0] + base[lanes]) / 2.).abs() < r.width / 2. + 4.).then_some(off)
+        })
+        .collect();
     let base_mid = (base[0] + base[lanes]) / 2.;
 
     let max_shift = (r.width * 0.25).max(2.6);
@@ -256,12 +293,13 @@ fn aligned_borders(scene: &Scene, canvas: &Canvas, road: usize, sign: f64, stati
             g[0] = g[1] + lane_w;
             g[lanes] = g[lanes - 1] - lane_w;
             let shift = ((g[0] + g[lanes]) / 2. - base_mid).abs();
-            // A large shift needs strong evidence (at least two matched dividers
-            // or a matched solid split), so one stray line can't pull a road
-            // sideways onto a neighbouring tramway or plaza.
+            // A large shift needs strong evidence (at least two matched dividers,
+            // a matched solid split, or detected arrows in this row), so one stray
+            // line can't pull a road sideways onto a neighbouring tramway or plaza.
             let matches = (1..lanes).filter(|&k| seen.iter().any(|&(s, _)| (s - g[k]).abs() < 0.45)).count();
             let solid = (1..lanes).any(|k| split(k) && seen.iter().any(|&(s, sol)| sol && (s - g[k]).abs() < 0.45));
-            if shift <= if matches >= 2 || solid { max_shift } else { 1.2 } { candidates.push(g); }
+            let arrow_fits = row_arrows.iter().filter(|&&a| lane_indices.iter().any(|&i| (a - (g[i] + g[i + 1]) / 2.).abs() < 1.1)).count();
+            if shift <= if matches >= 2 || solid || arrow_fits >= 2 { max_shift } else { 1.2 } { candidates.push(g); }
         }
     }
 
@@ -275,6 +313,7 @@ fn aligned_borders(scene: &Scene, canvas: &Canvas, road: usize, sign: f64, stati
         } else {
             0
         };
+        let arrow_fits = row_arrows.iter().filter(|&&a| lane_indices.iter().any(|&i| (a - (g[i] + g[i + 1]) / 2.).abs() < 1.1)).count() as i32;
         let hits = lane_indices.iter().filter(|&&i| {
             let c = (g[i] + g[i + 1]) / 2.;
             seen.iter().any(|&(s, _)| (s - c).abs() < 0.75)
@@ -282,32 +321,70 @@ fn aligned_borders(scene: &Scene, canvas: &Canvas, road: usize, sign: f64, stati
         let matches = (1..lanes).filter(|&k| seen.iter().any(|&(s, _)| (s - g[k]).abs() < 0.45)).count() as i32;
         let solid_matches = (1..lanes).filter(|&k| split(k) && seen.iter().any(|&(s, sol)| sol && (s - g[k]).abs() < 0.45)).count() as i32;
         let shift = (((g[0] + g[lanes]) / 2. - base_mid).abs() * 100.).round() as i32;
-        (paved_now + paved_borders, paved_ahead, matches + solid_matches - hits, -hits, -shift)
+        (paved_now + paved_borders, arrow_fits, paved_ahead, matches + solid_matches - hits, -hits, -shift)
     }).unwrap_or(base)
 }
 
 /// One row of arrows where the lanes are tagged with their turns.
 pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64, bool)], sights: &[Option<crate::lines::Sight>]) {
     let r = &scene.roads.roads[road];
-    let Some(track) = scene.tracks[road].as_ref().filter(|t| t.length() >= 15.) else { return };
+    let Some(track) = scene.tracks[road].as_ref().filter(|t| t.length() >= 8.) else { return };
     let base = crate::lines::borders(r);
     if base[0] - base[1] < 2.1 { return; }
     let lanes = r.lanes as usize;
     // Reserved lanes repeat their arrows beyond the signals. Overlap
     // patches by a whole arrow so that even a symbol at the seam fits.
-    if scene.inputs.photo.is_some() && r.structure != Structure::Tunnel && rules::bus_ink(scene.countries[road]) == Material::PaintYellow {
-        for (bus, lane, sign) in [(r.left.bus, 0, if r.oneway { 1. } else { -1. }), (r.right.bus, lanes - 1, 1.)] {
-            if !bus { continue; }
-            let width = base[lane] - base[lane + 1];
-            let left = (base[lane] + base[lane + 1]) / 2.;
-            let steps = (track.length() / 7.).ceil() as usize;
-            for k in 0..steps {
-                let s = (k as f64 + 0.5) * track.length() / steps as f64;
-                let at = track.at(s, left);
-                if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, 7., width, true); }
+    if scene.inputs.photo.is_some() && r.structure != Structure::Tunnel && !r.unpaved && !rules::access(r) {
+        if rules::bus_ink(scene.countries[road]) == Material::PaintYellow {
+            for (bus, lane, sign) in [(r.left.bus, 0, if r.oneway { 1. } else { -1. }), (r.right.bus, lanes - 1, 1.)] {
+                if !bus { continue; }
+                let width = base[lane] - base[lane + 1];
+                let left = (base[lane] + base[lane + 1]) / 2.;
+                let steps = (track.length() / 7.).ceil() as usize;
+                for k in 0..steps {
+                    let s = (k as f64 + 0.5) * track.length() / steps as f64;
+                    let at = track.at(s, left);
+                    if scene.near(at) { measured_arrows(scene, canvas, road, Spot { at, along: track.along(s) * sign }, 7., width, true, 0., Some(sights)); }
+                }
+            }
+        }
+        // Scan multi-lane or turn-tagged approaches along the track for white arrows
+        // (catching pre-sorting rows, curved approaches, and lanes beyond a partial stop bar).
+        if !r.roundabout {
+            for (sign, turns) in [(1., &r.turns), (-1., &r.turns_back)] {
+                if sign < 0. && r.oneway { continue; }
+                let Some([a, b]) = scene.approach(road, sign) else { continue };
+                let has_turns = !turns.is_empty();
+                let end_cut = scene.junctions.cuts[road][usize::from(sign > 0.)];
+                let multi = a - b >= 4.5 && (end_cut > 0. || !crossings.is_empty());
+                if !has_turns && !multi { continue; }
+                let pad = if r.oneway { 1.2 } else { 0. };
+                let (lo, hi) = (b - pad, a + pad);
+                let width = hi - lo;
+                let mid = (lo + hi) / 2.;
+                let len = track.length();
+                let span_len = if has_turns { len } else { len.min(36.) };
+                // At a fork or lane-count split (cut == 0), real arrows often sit a few
+                // metres past the split node while still aligned with the incoming road.
+                let over = if end_cut == 0. { 10. } else { 0. };
+                let from = if sign > 0. { len - span_len } else { -over };
+                let total = span_len + over;
+                let steps = (total / 9.).ceil().max(1.) as usize;
+                let step = total / steps as f64;
+                let reach = (step / 2. + 4.5).min(10.5);
+                for k in 0..steps {
+                    let s = from + (k as f64 + 0.5) * step;
+                    let clamped = s.clamp(0., len);
+                    let along = track.along(clamped);
+                    let at = track.at(clamped, mid) + along * (s - clamped);
+                    if scene.near(at) {
+                        measured_arrows(scene, canvas, road, Spot { at, along: along * sign }, reach, width, false, 0.74, Some(sights));
+                    }
+                }
             }
         }
     }
+    if track.length() < 15. { return; }
     let symbol = if scene.countries[road] == Country::CH { symbols::swiss_arrow } else { symbols::arrow };
     for (sign, turns) in [(1., &r.turns), (-1., &r.turns_back)] {
         if turns.is_empty() || turns.len() > lanes { continue; }
@@ -334,7 +411,27 @@ pub fn arrows(scene: &Scene, canvas: &mut Canvas, road: usize, crossings: &[(f64
             .fold(0f64, f64::max);
         let back = last.map_or(cut + 6., |m| m + 9.).max(if stop_back > 0. { stop_back + 8.5 } else { 0. });
         if track.length() - back < 5. || marks.iter().any(|m| (m - back).abs() < 7.) { continue; }
-        let station = if sign > 0. { track.length() - back } else { back };
+        let mut station = if sign > 0. { track.length() - back } else { back };
+        // If aerial detection already found a row of arrows on this road, align
+        // mapped fallback arrows (for car-occluded lanes) to that detected row
+        // rather than painting a second staggered row nearby.
+        if let Some([a, b]) = scene.approach(road, sign) {
+            let pad = if r.oneway { 2.5 } else { 0.5 };
+            let mut seen_s: Vec<f64> = canvas.paint.iter()
+                .filter(|p| p.kind == Marking::Arrow && p.deck == scene.decks[road] && p.evidence == Evidence::Detected && p.material == Material::PaintWhite)
+                .filter_map(|p| {
+                    let (s, off) = track.locate(p.polygon.centroid());
+                    (s > 2. && s < track.length() - 2. && off >= b - pad && off <= a + pad).then_some(s)
+                })
+                .collect();
+            if !seen_s.is_empty() {
+                // Pick the detected row furthest downstream (nearest the junction/stop).
+                seen_s.sort_by(|x, y| (x * sign).total_cmp(&(y * sign)));
+                let lead = *seen_s.last().unwrap();
+                let row: Vec<f64> = seen_s.into_iter().filter(|&s| (s - lead).abs() < 6.).collect();
+                station = row.iter().sum::<f64>() / row.len() as f64;
+            }
+        }
         if !scene.near(track.at(station, 0.)) || track.at(station - 3., 0.).distance(track.at(station + 3., 0.)) < 5.9 { continue; }
         let borders = aligned_borders(scene, canvas, road, sign, station, turns, sights);
         for (j, text) in turns.iter().enumerate() {

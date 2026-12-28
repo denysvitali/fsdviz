@@ -247,3 +247,40 @@ fn swiss_mapped_arrows_clear_stop_lines_and_use_open_heads() {
     let max_len = arrows.iter().map(|a| a.polygon.bounds()[1].x - a.polygon.bounds()[0].x).fold(0., f64::max);
     assert!(max_len > 5.8, "expected Swiss 6 m arrow, got {max_len:.2}");
 }
+
+#[test]
+fn detected_row_suppresses_duplicates_and_aligns_occluded_lane() {
+    // 2-lane one-way road tagged with turn:lanes, NO stop bar.
+    // The photo shows a crisp through arrow in the right lane (y = -1.6) at x = 15,
+    // while the left lane (y = +1.6) is occluded by a car.
+    let mut r = road(&[[0., 0.], [40., 0.]]);
+    r.oneway = true;
+    r.lanes = 2;
+    r.forward = 2;
+    r.width = 6.4;
+    r.turns = ["left", "through"].map(Into::into).to_vec();
+    let roads = town(vec![r], vec![]);
+    let (res, n) = (0.1_f64, 500usize);
+    let mut pixels = vec![[115u8; 3]; n * n];
+    for row in 0..n {
+        let y = 25. - (row as f64 + 0.5) * res;
+        for col in 0..n {
+            let x = (col as f64 + 0.5) * res - 5.;
+            let lx = x - 15.;
+            let ly = y + 1.6;
+            let shaft = (-2.6..0.8).contains(&lx) && ly.abs() < 0.11;
+            let tip = (0.8..2.6).contains(&lx) && (ly.abs() - (2.6 - lx) * 0.22).abs() < 0.12;
+            if shaft || tip { pixels[row * n + col] = [225; 3]; }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(1. / res, -1. / res));
+    let photo = map_core::Photo::new(n, &pixels, P::new(50., 250.), matrix, res, 0);
+    let m = build(&Inputs { photo: Some(photo), ..inputs(Country::CH) }, &roads);
+    check(&m, &roads);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 2, "expected 1 detected + 1 mapped arrow: {arrows:?}");
+    let det = arrows.iter().find(|p| p.evidence == Evidence::Detected).expect("detected right-lane arrow");
+    let map = arrows.iter().find(|p| p.evidence == Evidence::Mapped).expect("mapped left-lane fallback");
+    assert!((det.polygon.centroid().x - 15.).abs() < 1.0, "{det:?}");
+    assert!((map.polygon.centroid().x - det.polygon.centroid().x).abs() < 1.5, "mapped arrow should align with detected row: det={det:?} map={map:?}");
+}
