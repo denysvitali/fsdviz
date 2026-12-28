@@ -95,6 +95,13 @@ multi-lane way can represent the entire plaza. Check the canopy, islands,
 lane count and clearance visually in both directions. A toll fee alone
 doesn't imply a physical booth.
 
+At a mapped booth, inferred white lane guides extend up to 66 m along
+each approach and exit. They follow continuous ways with the same width
+and lane count, stopping at ambiguous forks. Short dashes become solid
+near the booth. A covered multi-lane motorway can have an island at each
+divider where the geometry leaves room. Separately mapped single lanes
+get edge lines. The guides don't identify payment methods or open gates.
+
 ## Landmarks
 
 The [protobuf text catalogue](../assets/landmarks/catalog.textproto) holds the location, OSM parts and model of each landmark. Ordinary buildings still use the façade generator. Each model goes into one z16 tile and the matching part of the z14 overview. The replay, car and explorer read the same compressed triangles. No client needs the source assets.
