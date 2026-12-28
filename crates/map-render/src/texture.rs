@@ -1,5 +1,6 @@
 //! What the shaders look things up in: noise made here, and photographs the
 //! host decodes.
+use map_format::wire::{put, take};
 use wgpu::{Device, Queue, TextureFormat, TextureView};
 
 /// Four bytes a pixel, sRGB and coverage, from the top left.
@@ -34,6 +35,50 @@ impl Random {
 
     pub fn range(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * self.next()
+    }
+}
+
+/// One of [`PICTURES`] as the GPU takes it, with all its mips. Making it needs
+/// many times its size, on a page better in a worker.
+pub struct Ready {
+    size: [u32; 2],
+    mips: Vec<Vec<u8>>,
+}
+
+impl Ready {
+    /// `index` in [`PICTURES`].
+    pub fn new(index: usize, picture: &Picture) -> Self {
+        let mut level = Level::photo(picture);
+        if index == 5 { level = level.resized(SKY, level.size[1] / 2); }
+        if index == 0 { level.bleed(); }
+        // Cells of an atlas must not run into each other.
+        Self::mipped(level, true, if index == 0 { 6 } else { 12 })
+    }
+
+    fn mipped(mut level: Level, srgb: bool, most: u32) -> Self {
+        let size = level.size.map(|s| s as u32);
+        let count = (size[0].max(size[1]).ilog2() + 1).min(most);
+        let mips = (0..count).map(|i| {
+            if i > 0 { level = level.half(); }
+            level.bytes(srgb)
+        }).collect();
+        Self { size, mips }
+    }
+
+    /// For [`Self::read`], in another memory of the same program.
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = vec![];
+        put(&mut out, &self.size);
+        for m in &self.mips { put(&mut out, m); }
+        out
+    }
+
+    pub fn read(mut bytes: &[u8]) -> Option<Self> {
+        let size: [u32; 2] = take(&mut bytes)?.try_into().ok()?;
+        let mut mips: Vec<Vec<u8>> = vec![];
+        while !bytes.is_empty() { mips.push(take(&mut bytes)?); }
+        let whole = |(i, m): (usize, &Vec<u8>)| m.len() as u64 == size.iter().map(|s| u64::from((s >> i).max(1))).product::<u64>() * 4;
+        (!mips.is_empty() && mips.len() < 16 && mips.iter().enumerate().all(whole)).then_some(Self { size, mips })
     }
 }
 
@@ -127,36 +172,28 @@ pub struct Textures {
 }
 
 impl Textures {
-    pub fn new(device: &Device, queue: &Queue, pictures: &Pictures) -> Self {
+    /// Each picture is let go once the GPU has it.
+    pub fn new(device: &Device, queue: &Queue, pictures: impl Iterator<Item = Ready>) -> Self {
         let mut out = Self { views: vec![], bytes: 0 };
-        out.add(device, queue, "noise", Level::noise(), false, 9);
-        for (i, (p, label)) in pictures.iter().zip(PICTURES).enumerate() {
-            let mut level = Level::photo(p);
-            if i == 5 { level = level.resized(SKY, level.size[1] / 2); }
-            if i == 0 { level.bleed(); }
-            // Cells of an atlas must not run into each other.
-            out.add(device, queue, label, level, true, if i == 0 { 6 } else { 12 });
-        }
+        out.add(device, queue, "noise", Ready::mipped(Level::noise(), false, 9), false);
+        for (picture, label) in pictures.zip(PICTURES) { out.add(device, queue, label, picture, true); }
         out
     }
 
-    fn add(&mut self, device: &Device, queue: &Queue, label: &str, mut level: Level, srgb: bool, most: u32) {
-        let extent = |s: [usize; 2]| wgpu::Extent3d { width: s[0] as u32, height: s[1] as u32, depth_or_array_layers: 1 };
-        let count = (level.size[0].max(level.size[1]).ilog2() + 1).min(most);
+    fn add(&mut self, device: &Device, queue: &Queue, label: &str, picture: Ready, srgb: bool) {
+        let extent = |i: u32| wgpu::Extent3d { width: (picture.size[0] >> i).max(1), height: (picture.size[1] >> i).max(1), depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label), size: extent(level.size), mip_level_count: count, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            label: Some(label), size: extent(0), mip_level_count: picture.mips.len() as u32, sample_count: 1, dimension: wgpu::TextureDimension::D2,
             format: if srgb { TextureFormat::Rgba8UnormSrgb } else { TextureFormat::Rgba8Unorm },
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[], texture_binding_view_dimension: None,
         });
-        for mip_level in 0..count {
-            if mip_level > 0 { level = level.half(); }
-            let bytes = level.bytes(srgb);
+        for (bytes, mip_level) in picture.mips.iter().zip(0..) {
             self.bytes += bytes.len() as u64;
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &texture, mip_level, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(level.size[0] as u32 * 4), rows_per_image: None },
-                extent(level.size),
+                bytes,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent(mip_level).width * 4), rows_per_image: None },
+                extent(mip_level),
             );
         }
         self.views.push(texture.create_view(&Default::default()));
@@ -174,6 +211,10 @@ mod tests {
         assert_eq!(half.bytes(true), [188, 188, 188, 128]);
         assert_eq!(Level::photo(&p).bytes(true), p.rgba);
         let wide = Level { size: [6, 4], texels: (0..24).map(|i| [(i / 6) as f32, (i % 6) as f32, 0., 1.]).collect() };
+        let ready = Ready::new(1, &p);
+        let sent = ready.write();
+        assert_eq!(Ready::read(&sent).unwrap().mips, ready.mips);
+        assert!(ready.mips.len() == 2 && Ready::read(&sent[..sent.len() - 1]).is_none() && Ready::read(&[]).is_none());
         // The upper two rows, by threes.
         assert_eq!(wide.resized([2, 1], 2).texels[1][..2], [0.5, 4.]);
     }

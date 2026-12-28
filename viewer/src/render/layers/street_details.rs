@@ -77,8 +77,7 @@ impl SceneLayer for StreetDetails {
         #[cfg(not(target_arch = "wasm32"))]
         let waiting = false;
         #[cfg(target_arch = "wasm32")]
-        let waiting = general && details.canopy.update(car, &road, crate::render::now_ms(), |id| r.scenery.optional(Source::Canopy, id))
-            || self.loader.loading();
+        let waiting = general && details.canopy.update(car, &road, crate::render::now_ms(), |id| r.scenery.optional(Source::Canopy, id));
         let changed = (details.revision, details.loaded, details.pending) != old;
         r.scenery.details = details;
         if changed { r.turn.take(); }

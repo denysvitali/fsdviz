@@ -110,7 +110,7 @@ impl Wire for Tile {
 
     fn read(bytes: Vec<u8>) -> Option<Self> {
         let tile = RenderTile::decode(&bytes[..]).ok()?;
-        Tile::new(TileId::new(tile.z as u8, tile.x, tile.y)?, &tile).ok()
+        Tile::new(TileId::new(tile.z as u8, tile.x, tile.y)?, tile).ok()
     }
 
     fn trim(tile: &mut SemanticTile) {
@@ -458,7 +458,7 @@ fn only_a_readable_snapshot_is_pinned() {
 #[test]
 fn a_tiny_budget_still_draws_and_is_kept() {
     let files = world(&[ZURICH], 2);
-    let one = Tile::new(TileId { z: 12, x: 0, y: 0 }, &tile(TileId { z: 12, x: 0, y: 0 }, 60)).unwrap().bytes();
+    let one = Tile::new(TileId { z: 12, x: 0, y: 0 }, tile(TileId { z: 12, x: 0, y: 0 }, 60)).unwrap().bytes();
     // `frame` checks the limits.
     for (gpu, cpu) in [(one, 40_000), (3 * one, 20_000), (20 * one, 12_000), (45 * one, 1 << 20)] {
         let mut d = Drive::new(&files, Budget { gpu, cpu, ..budget() }, ZURICH);
@@ -528,7 +528,7 @@ fn a_worker_answers_like_this_thread() {
     let id = TileId::containing(at(ZURICH).0, at(ZURICH).1, 16);
     let (object, bytes) = map_format::object::seal(&tile(id, 300));
     let ask = |what, object: &Object, bytes: &[u8]| read::<Tile>(what, answer::<Tile>(&request(&Job { what, object: object.clone(), bytes: bytes.to_vec() }, true)));
-    let expected = Tile::new(id, &tile(id, 300)).unwrap();
+    let expected = Tile::new(id, tile(id, 300)).unwrap();
     assert!(matches!(ask(What::Render(id), &object, &bytes), Ok(Done::Render(t)) if t == expected));
     let unit = TileId { z: 14, x: 5, y: 6 };
     let full = SemanticTile { x: 5, y: 6, roads: vec![Default::default()], props: vec![Default::default()], ..Default::default() };
@@ -579,10 +579,10 @@ fn benchmark() {
     let (object, bytes) = map_format::object::seal(&raw);
     let start = Instant::now();
     for _ in 0..10 {
-        Tile::new(id, &object.open::<RenderTile>(&bytes).unwrap()).unwrap();
+        Tile::new(id, object.open::<RenderTile>(&bytes).unwrap()).unwrap();
     }
     let seconds = start.elapsed().as_secs_f64() / 10.;
-    let decoded = Tile::new(id, &raw).unwrap().bytes();
+    let decoded = Tile::new(id, raw).unwrap().bytes();
     println!("decode: {} KB stored, {} KB raw, {} KB decoded in {:.1} ms, {:.0} MB/s raw", object.size / 1024, object.raw / 1024, decoded / 1024, seconds * 1e3, f64::from(object.raw) / 1e6 / seconds);
 
     let mut d = Drive::new(&world(&[ZURICH], 2), budget(), ZURICH);

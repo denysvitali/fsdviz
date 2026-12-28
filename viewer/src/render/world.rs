@@ -17,7 +17,7 @@ use crate::scenery::snap::Estimate;
 use glam::{DVec2, DVec3, Mat4, Vec2, Vec3, Vec3Swizzles};
 use map_format::proto::SemanticTile;
 use map_format::{geo, TileId, UNIT};
-use map_render::{Depth, Host, HostViews, Light, MapRenderer, Packed, Pictures, Pose, View};
+use map_render::{Depth, Host, HostViews, Light, MapRenderer, Packed, Pose, Ready, View};
 use map_runtime::ground::{Ground, Raster};
 use map_runtime::{Budget, Build, Decoder, Map, Select, State, Tile, Wire};
 use std::collections::VecDeque;
@@ -33,13 +33,19 @@ mod track;
 pub use files::{decode_map, decode_picture};
 pub use files::Opening;
 
+/// Fetches along the way before the map asks. Only downloads count.
+type Ahead = map_runtime::Ahead<Tile>;
+
+/// What every store publishes to.
+const CHANNEL: &str = "rolling";
+
 /// Metres between two heights of the field, and across all of it.
 const SPACING: f32 = 1.5;
 const SPAN: f32 = (FIELD - 1) as f32 * SPACING;
 /// The field is laid anew this far from its middle, metres.
 const LEASH: f32 = 36.;
 /// Finer tiles come this near, in their own widths: all that a car sees well.
-const DETAIL: f64 = 0.25;
+const DETAIL: f64 = 0.15;
 /// The level with everything on it.
 const FINEST: u8 = map_format::LEVELS[map_format::LEVELS.len() - 1];
 /// Milliseconds a frame may spend on the field, and on uploading tiles: more
@@ -62,7 +68,7 @@ pub struct Piece {
 
 impl Build for Piece {
     fn build(tile: Tile) -> Self {
-        Self { ground: Raster::new(&tile), packed: Packed::new(tile.id, tile.base_cm, &tile.meshes, &tile.instances) }
+        Self { ground: Raster::new(&tile), packed: Packed::new(tile.id, tile.base_cm, tile.meshes, &tile.instances) }
     }
 
     fn id(&self) -> TileId {
@@ -181,6 +187,10 @@ pub struct Moment<'a> {
     pub pose: Option<PoseSample>,
     /// What moves the map now ([`World::off`]).
     pub astray: Vec2,
+    /// Metres per second.
+    pub speed: Option<f64>,
+    /// `route` goes on: tiles may come early, though nothing else may tell.
+    pub known: bool,
 }
 
 /// Where the car is on the map.
@@ -242,6 +252,8 @@ pub struct World {
     seen: (wgpu::Texture, wgpu::TextureView),
     seen_at: [[f32; 4]; 2],
     stripes: usize,
+    source: Option<files::Source>,
+    ahead: Option<Ahead>,
     towns: town::Towns,
     matched: Option<Matched>,
     shown: bool,
@@ -254,9 +266,9 @@ pub struct World {
 
 impl World {
     /// `source` has a store of the map platform.
-    fn new(r: &Renderer, map: Map<Piece>, pictures: &Pictures) -> Self {
+    fn new(r: &Renderer, map: Map<Piece>, pictures: Vec<Ready>) -> Self {
         let target = r.target();
-        let mut renderer = MapRenderer::within(&r.gpu.device, &r.gpu.queue, target.format, target.samples, Depth::Usual, pictures);
+        let mut renderer = MapRenderer::within(&r.gpu.device, &r.gpu.queue, target.format, target.samples, Depth::Usual, pictures.into_iter());
         // Before any tile, so that no visible frame waits for the driver.
         renderer.warm();
         let seen = r.gpu.device.create_texture(&super::gpu::texture_2d(
@@ -265,7 +277,7 @@ impl World {
         Self {
             watch: Default::default(), estimate: None, seen: (seen.clone(), seen.create_view(&Default::default())), seen_at: [[0.; 4]; 2], stripes: 0,
             map, renderer, ground: Ground::default(), waiting: VecDeque::new(), draw: vec![], field: None, laying: None, stale: false,
-            place: None, towns: Default::default(), matched: None, shown: false, now: 0., passed: 0., samples: target.samples,
+            place: None, source: None, ahead: None, towns: Default::default(), matched: None, shown: false, now: 0., passed: 0., samples: target.samples,
         }
     }
 
@@ -273,7 +285,7 @@ impl World {
     #[cfg(all(test, feature = "native"))]
     pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static) -> Self {
         let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), Decoder::inline(1e3));
-        Self::new(r, map, &std::array::from_fn(|_| map_render::Picture { size: [4, 4], rgba: vec![99; 64] }))
+        Self::new(r, map, (0..map_render::PICTURES.len()).map(|i| Ready::new(i, &map_render::Picture { size: [4, 4], rgba: vec![99; 64] })).collect())
     }
 
     /// Where on the map the car stands: radians, and metres above the ellipsoid.
@@ -300,6 +312,12 @@ impl World {
         self.renderer.quality = if lean { Quality { shadows: 1024, ..Quality::LOW } } else { Quality::HIGH };
     }
 
+    /// Loads along the way too.
+    fn fetching(mut self, source: files::Source) -> Self {
+        self.source = Some(source);
+        self
+    }
+
     /// Whether the map is the world now.
     pub fn shown(&self) -> bool {
         self.shown
@@ -324,6 +342,7 @@ impl World {
         // What is known of the ground, however coarse: tiles load by distance.
         let height = self.height(geo_frame).or_else(|| self.ground.top(car.0, car.1));
         let mut changed = self.load(&Place::new(geo_frame, height.unwrap_or(0.)), r, now);
+        self.hurry(&scene, car, now);
         let (known, came) = self.towns.follow(car, |id| self.map.semantic(id));
         if known { self.track(&scene, came); }
         self.follow(car);
@@ -338,6 +357,26 @@ impl World {
         }
         changed |= was != (self.place, self.shown);
         changed
+    }
+
+    /// Fetches what the car will need: along a recording's own way, else along
+    /// the roads ahead.
+    fn hurry(&mut self, scene: &Moment, car: (f64, f64), now: f64) {
+        let (Some(source), Some(snapshot), Some(pose)) = (&self.source, self.map.snapshot(), &scene.pose) else { return };
+        let ahead = self.ahead.get_or_insert_with(|| source.ahead(snapshot));
+        source.refresh(car);
+        let heading = std::f64::consts::FRAC_PI_2 - (pose.heading - scene.geo.map_rotation());
+        let speed = scene.speed.unwrap_or(0.);
+        let route: Option<Vec<(f64, f64)>> = scene.known.then(|| {
+            let mut last = f64::NEG_INFINITY;
+            scene.route.iter().filter(|f| f.time >= pose.time && f.time < pose.time + 400.).filter(|f| {
+                let far = f.meters - last >= 40.;
+                if far { last = f.meters; }
+                far
+            }).map(|f| (f.lat, f.lon)).collect()
+        });
+        let busy = self.map.stats().waiting > 0;
+        ahead.update(&map_runtime::Trip { place: car, heading, speed, route: route.as_deref().filter(|r| r.len() > 1) }, busy, now);
     }
 
     /// Finds the road the car came along, and its storey: every two metres, and
@@ -528,11 +567,11 @@ impl World {
         self.shown() && !self.renderer.settled()
     }
 
-    /// Whether another frame would bring more without anything moving.
+    /// Whether more is on its way without anything moving.
     pub fn busy(&self) -> bool {
         let s = self.map.stats();
         matches!(self.map.state(), State::Loading) || !self.waiting.is_empty() || self.laying.is_some() || self.stale
-            || s.waiting + s.indexing + s.requests > 0 || self.unfinished()
+            || s.waiting + s.indexing + s.requests > 0
     }
 
     /// Shadows and the draw list. `uniform` is the scene's own, and learns
@@ -565,6 +604,9 @@ impl World {
         });
         let above = (eye.y - scene.ground).max(0.5);
         let view = View::toward(pose, toward(scene.forward), scene.fov, scene.size, above);
+        // A still has no later frame to bring the rest.
+        #[cfg(feature = "capture")]
+        while { self.renderer.approach(&view, &self.draw); !self.renderer.settled() } {}
         self.renderer.prepare(encoder, &view, &self.draw);
         uniform.world = [[0.; 4]; 9];
         if let Some((squares, texels)) = self.renderer.sunlight(&pose) {
@@ -661,13 +703,12 @@ fn asphalt_is_grey_in_any_daylight() {
 }
 
 
-/// Width, height, then four bytes a pixel.
-fn decoded(webp: &[u8]) -> Option<Vec<u32>> {
+/// One of [`map_render::PICTURES`] from its file.
+fn ready(index: usize, webp: &[u8]) -> Option<Ready> {
     let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).ok()?;
     let (width, height) = decoder.dimensions();
     let mut bytes = vec![0; decoder.output_buffer_size()?];
     decoder.read_image(&mut bytes).ok()?;
-    let size = if decoder.has_alpha() { 4 } else { 3 };
-    let pixel = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c.get(3).copied().unwrap_or(255)]);
-    Some([width, height].into_iter().chain(bytes.chunks_exact(size).map(pixel)).collect())
+    let rgba = if decoder.has_alpha() { bytes } else { bytes.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
+    Some(Ready::new(index, &map_render::Picture { size: [width, height], rgba }))
 }

@@ -60,7 +60,6 @@ pub fn answer<T: Wire>(request: &[u8]) -> Vec<u8> {
     let tile = u8::try_from(word(2)).ok().and_then(|z| TileId::new(z, word(3), word(4))).and_then(|id| render::<T>(id, &object, bytes).ok());
     let mut out = vec![];
     if let Some(tile) = tile {
-        out.reserve(tile.bytes() as usize);
         tile.write(&mut out);
     }
     out
@@ -145,7 +144,11 @@ mod page {
                 self.part.resize(to, 0);
                 answer.subarray(from as u32, to as u32).copy_to(&mut self.part[from..]);
             }
-            inbox.answers.pop_front();
+            if let Some(answer) = inbox.answers.pop_front() {
+                // Else tens of megabytes wait for the garbage collector. Older
+                // browsers without transfer() leave them to it.
+                let _ = answer.buffer().transfer_with_length(0);
+            }
             Some((self.jobs.pop_front()?.what, std::mem::take(&mut self.part)))
         }
 

@@ -29,6 +29,9 @@ pub struct Capture {
     initial_night: bool,
     overview: Option<(f64, Vec3)>,
     trace: Option<trace::Trace>,
+    /// Since when the map keeps us waiting, ms, and whether we gave up.
+    waiting: Option<f64>,
+    without: bool,
 }
 
 /// A steep, heading-up view for inspecting the layout of a junction. Leave
@@ -161,7 +164,7 @@ impl Capture {
         // `osm` is the map with its requests limited to OpenFreeMap (capture.mjs).
         let background = if background == "osm" { "map" } else { background };
         let layers = Layers::default().show(DisplayMode::background(background).ok_or("Unknown background")?);
-        Ok(Self { scene, live: Window::default(), layers, file, blocks, data, cursor: 0, start, previous: start, duration, night, initial_night, overview: None, trace: None })
+        Ok(Self { scene, live: Window::default(), layers, file, blocks, data, cursor: 0, start, previous: start, duration, night, initial_night, overview: None, trace: None, waiting: None, without: false })
     }
 
     /// The hills and the slope of the road. Asks for terrain.
@@ -230,14 +233,32 @@ impl Capture {
         self.scene.fps_meter = None;
         self.scene.renderer.borrow_mut().request_redraw();
         let frame = Frame { layers: self.layers, ..Frame::live(drive, time) };
-        if self.scene.lost() || !self.scene.update(&frame, drive, now_ms, present) {
+        // Only load while the map is coming: a picture of the rest is no use.
+        let shows = present && (self.waiting.is_none() || self.without);
+        if self.scene.lost() || !self.scene.update(&frame, drive, now_ms, shows) {
             return Err("Could not render the live scene".into());
         }
         let status = self.scene.status();
         if !status.missing.is_empty() {
             return Err("Could not load traffic models".into());
         }
-        Ok(!status.loading_traffic && !status.loading_surface)
+        // The page's own clock stands still.
+        const PATIENCE: f64 = 60_000.;
+        let coming = status.loading_map && {
+            let now = js_sys::Date::now();
+            let since = *self.waiting.get_or_insert(now);
+            self.without = now - since > PATIENCE;
+            !self.without
+        };
+        if !status.loading_map { (self.waiting, self.without) = (None, false); }
+        Ok(!status.loading_traffic && !status.loading_surface && !coming && shows == present)
+    }
+
+    /// What the last picture shows of the map: "shown", "late" when it took too
+    /// long, or "none".
+    #[wasm_bindgen(js_name = mapState)]
+    pub fn map_state(&self) -> String {
+        if self.scene.renderer.borrow().mapped() { "shown" } else if self.without { "late" } else { "none" }.into()
     }
 
     /// Opt-in reference links only. Never point at a stale fix after a gap.

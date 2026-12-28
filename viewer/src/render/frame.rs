@@ -134,6 +134,8 @@ pub struct Status {
     pub loading_traffic: bool,
     /// More scans to process, or waiting for the parking worker.
     pub loading_surface: bool,
+    /// The map around the car is on its way (render/world.rs).
+    pub loading_map: bool,
     /// Traffic models that failed to load ("Unavailable traffic assets").
     pub missing: Vec<&'static str>,
     /// Scenery images that failed to decode ("sunset" disables Golden hour).

@@ -5,7 +5,7 @@ use crate::models::{Library, Part, LODS, MODELS};
 use crate::pack::{Packed, CELLS};
 use crate::pipelines::{Pipelines, DEPTH};
 use crate::shadow::{strength, Cascade, CASCADES, COVER};
-use crate::texture::{Pictures, Textures};
+use crate::texture::{Pictures, Ready, Textures};
 use crate::trim::{Fronts, Slab, Slabs, ROW};
 use crate::view::{Frustum, Pose, View};
 use glam::{DVec3, Mat4, Vec2, Vec3};
@@ -349,7 +349,7 @@ impl Trim {
 }
 
 impl GpuFronts {
-    fn new(device: &Device, queue: &Queue, layout: &BindGroupLayout, walls: &Fronts, pose: Pose) -> Self {
+    fn new(device: &Device, queue: &Queue, layout: &BindGroupLayout, walls: &Fronts, pose: Pose, near: bool) -> Self {
         let size = Extent3d { width: ROW as u32, height: (walls.texels.len() / ROW) as u32, depth_or_array_layers: 1 };
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("designs"), size, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format: TextureFormat::Rgba32Float,
@@ -359,7 +359,7 @@ impl GpuFronts {
         let designs = device.create_bind_group(&BindGroupDescriptor {
             label: Some("designs"), layout, entries: &[BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&texture.create_view(&Default::default())) }],
         });
-        Self { pose, designs, crown: Trim::new(device, queue, &walls.crown, &walls.crown.all, &[]), near: vec![None; walls.blocks.len()], close: None, walls: walls.clone() }
+        Self { pose, designs, crown: Trim::new(device, queue, &walls.crown, &walls.crown.all, &[]), near: vec![None; if near { walls.blocks.len() } else { 0 }], close: None, walls: walls.kept(near) }
     }
 
     /// Makes what the viewer comes near to, `count` blocks at most, and drops
@@ -425,11 +425,11 @@ impl GpuTile {
 impl MapRenderer {
     /// `samples` is 1 or 4. The device needs [`crate::limits`].
     pub fn new(device: &Device, queue: &Queue, format: TextureFormat, samples: u32, pictures: &Pictures) -> Self {
-        Self::within(device, queue, format, samples, Depth::Reversed, pictures)
+        Self::within(device, queue, format, samples, Depth::Reversed, pictures.iter().enumerate().map(|(i, p)| Ready::new(i, p)))
     }
 
     /// For [`Self::draw`] in a pass whose depth grows like this.
-    pub fn within(device: &Device, queue: &Queue, format: TextureFormat, samples: u32, depth: Depth, pictures: &Pictures) -> Self {
+    pub fn within(device: &Device, queue: &Queue, format: TextureFormat, samples: u32, depth: Depth, pictures: impl Iterator<Item = Ready>) -> Self {
         let pipelines = Pipelines::new(device, format, samples, depth);
         let textures = Textures::new(device, queue, pictures);
         let tiled = device.create_sampler(&SamplerDescriptor {
@@ -559,7 +559,7 @@ impl MapRenderer {
             edges.dedup();
             (filled(&self.device, &self.queue, "tile edges", bytemuck::cast_slice(&edges), BufferUsages::INDEX), edges.len() as u32 * 2)
         };
-        let fronts = tile.fronts.as_ref().map(|f| GpuFronts::new(&self.device, &self.queue, &self.pipelines.designs, f, Site::new(tile.id, tile.base).pose));
+        let fronts = tile.fronts.as_ref().map(|f| GpuFronts::new(&self.device, &self.queue, &self.pipelines.designs, f, Site::new(tile.id, tile.base).pose, tile.id.z == map_format::LEVELS[map_format::LEVELS.len() - 1]));
         let bytes = tile.bytes();
         let old = self.tiles.insert(tile.id, GpuTile {
             vertices, indices, built: tile.built, ground: tile.ground, end: tile.indices.len() as u32 / 4, cells: tile.cells.clone(), base: tile.base,
@@ -618,7 +618,7 @@ impl MapRenderer {
         let meshes = [Material::Asphalt, Material::Wall, Material::Facade].map(|m| (m, triangle(m as i32)));
         let copy = |i: i32| mesh::Copy { at: [i * 900, 9000, 0], yaw: 0, height: 0, width: 0 };
         let copies: Vec<_> = MODELS.iter().map(|m| (*m, (0..9).map(copy).collect())).collect();
-        let tile = Packed::new(id, 0, &meshes, &copies);
+        let tile = Packed::new(id, 0, meshes.to_vec(), &copies);
         while self.upload(&tile).is_none() {}
         let (lat, lon) = id.at(0.07, 0.17);
         let view = View { pose: Pose::new(lat, lon, 4.), heading: 0., pitch: -0.2, fov: 1.2, size: [16, 16], above: 4. };
@@ -1036,7 +1036,7 @@ mod tests {
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_limits: crate::limits(adapter.limits()), ..Default::default()
         })).unwrap();
-        let mut r = MapRenderer::within(&device, &queue, TextureFormat::Rgba8Unorm, 4, Depth::Usual, &std::array::from_fn(|_| crate::Picture { size: [4, 4], rgba: vec![99; 64] }));
+        let mut r = MapRenderer::within(&device, &queue, TextureFormat::Rgba8Unorm, 4, Depth::Usual, (0..6).map(|i| Ready::new(i, &crate::Picture { size: [4, 4], rgba: vec![99; 64] })));
         let zero = [[0.; 4]; 2];
         r.host = Some(Host { clip: Mat4::IDENTITY, scene: Mat4::IDENTITY, cast: None, below: 0.1, beam: [0.; 4], lamps: zero, seen: zero, sight: glam::Vec4::ZERO, cut: [0.; 3], sky: true });
         let (lat, lon) = TileId { z: 16, x: 34_000, y: 23_000 }.at(0.07, 0.17);

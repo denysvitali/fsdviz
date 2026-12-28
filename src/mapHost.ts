@@ -15,11 +15,63 @@ const files = fileLoader<string>({
   "assets/landscape/facades.webp": facades, "assets/landscape/turf.webp": turf, "assets/landscape/hills.webp": hills,
 }, { priority: "low" });
 
-const worker = (module: WebAssembly.Module) => {
+const open = (module: WebAssembly.Module) => {
   const made = new Unpacker();
   made.postMessage(module);
   return made;
 };
+
+/** Bytes unpacked after which a worker has grown for good. */
+const HEAVY = 60 << 20;
+
+/** Looks like one worker that unpacks tiles. Its memory only grows, so an idle
+ * one goes, and the next message gets another. */
+class Resting extends EventTarget {
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  #module: WebAssembly.Module;
+  #inner?: Worker;
+  #open = 0;
+  #bytes = 0;
+  #idle?: ReturnType<typeof setTimeout>;
+
+  constructor(module: WebAssembly.Module) {
+    super();
+    this.#module = module;
+  }
+
+  postMessage(message: Uint8Array, transfer: Transferable[]) {
+    clearTimeout(this.#idle);
+    if (!this.#inner) {
+      this.#inner = open(this.#module);
+      this.#inner.onmessage = (event) => {
+        this.#bytes += event.data?.length ?? 0;
+        if (--this.#open === 0) {
+          // After much work at once, else when nothing comes for a while.
+          if (this.#bytes > HEAVY) this.#drop();
+          else this.#idle = setTimeout(() => this.#drop(), 1500);
+        }
+        this.onmessage?.(event);
+      };
+      this.#inner.onerror = (event) => this.onerror?.(event);
+    }
+    this.#open++;
+    this.#inner.postMessage(message, transfer);
+  }
+
+  terminate() {
+    clearTimeout(this.#idle);
+    this.#drop();
+  }
+
+  #drop() {
+    this.#inner?.terminate();
+    this.#inner = undefined;
+    this.#open = this.#bytes = 0;
+  }
+}
+
+const worker = (module: WebAssembly.Module) => new Resting(module) as unknown as Worker;
 
 let queue: Promise<unknown> = Promise.resolve();
 let unpacking: Worker | undefined;
@@ -28,10 +80,10 @@ const picture: MapHost["picture"] = async (module, name) => {
   const file = await files(name);
   if (!file) return;
   const reply = queue.then(() => new Promise<Uint8Array>((resolve, reject) => {
-    const to = (unpacking ??= worker(module));
+    const to = (unpacking ??= open(module));
     to.onmessage = ({ data }) => resolve(data);
     to.onerror = reject;
-    to.postMessage({ picture: new Uint8Array(file) }, [file]);
+    to.postMessage({ name, picture: new Uint8Array(file) }, [file]);
   }));
   const last = (queue = reply.catch(() => {}).then(() => {
     if (queue !== last) return;

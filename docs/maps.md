@@ -123,13 +123,18 @@ The goal is a photo, not a model. The reference is the [waterfront pilot](surfac
 
 ## In the replay and the car
 
-[world.rs](../viewer/src/render/world.rs) draws the map in the viewer's own pass, as soon as it has the ground around the car. Then it is the world: painters of the same things (`Painter::scenery`) rest. Outside the map, and in Satellite and Signals only, everything stays as without one.
+[world.rs](../viewer/src/render/world.rs) draws the map in the viewer's own pass, as soon as it has the streets around the car. Then it is the world: painters of the same things (`Painter::scenery`) rest. Outside the map, and in Satellite and Signals only, everything stays as without one: the older layers never read a store.
 
 - **Camera and depth**: the viewer hands over its own matrix and depth ([host.rs](../crates/map-render/src/host.rs)). [`GeoFrame`](../viewer/src/analysis/geo.rs) says where the scene lies on the ellipsoid.
-- **Ground**: a field of the map's heights around the car, 336 m wide, takes the place of the guessed slope (`Grade` in [lift.rs](../viewer/src/render/lift.rs)). So all that the car reports stands on the map without knowing of it. The field grows outward from the car's storey: below a bridge it stays below. The map's ground lies 12 cm deeper in the depth buffer, for ribbons and decals to stay in sight.
-- **Light**: the viewer's sun, sky, haze and lamps. Each side has its own shadow map and looks into the other's.
-- **The car knows better**: [live.rs](../viewer/src/render/world/live.rs) lays the map's lane lines onto those the car sees, by a shift and a turn. A line it sees where the map has none is painted, and a mapped line beside it that it doesn't see goes. Nothing mapped stands where the car drove.
-- **In the way**: what hides the car from the camera leaves pixel by pixel.
+- **Which road, which storey**: [track.rs](../viewer/src/render/world/track.rs) lays the last 330 m driven onto the mapped roads. That tells how far GPS is off with no lane line in sight, and, from the last place with a single surface on, whether the car is on the bridge or below it. A car can't jump. [hills.rs](../viewer/src/ui/scene/rehearsal/hills.rs) has made-up drives of that kind: add one after a mistake.
+- **Ground**: a field of the map's heights around the car, 336 m wide, takes the place of the guessed slope (`Grade` in [lift.rs](../viewer/src/render/lift.rs)). So all that the car reports stands on the map without knowing of it. The map's ground lies 12 cm deeper in the depth buffer, for ribbons and decals to stay in sight.
+- **Light**: the viewer's sun, sky, haze and lamps, counted against `Light::DAY`, which is warm already. Each side has its own shadow map and looks into the other's.
+- **The car knows better**: [live.rs](../viewer/src/render/world/live.rs) lays the map's lane lines onto those the car sees. A line it keeps seeing where the map has none is painted, but never in a junction. A mapped one in the middle of its lane goes, and so does whatever stands where the car drove.
+- **In the way**: what hides the car from the camera leaves pixel by pixel, and below something all that is above opens.
+- **Slow devices**: a recording first gets fewer details, then the older layers, and keeps them. The pane has the older layers from the first step of its budget on. Software graphics never show the map.
+- **Memory**: CI allows the page 500 MB. A heavy tile takes several times its size while a worker unpacks it, so the page skips coarse ones that are too large and shows their children.
+
+To measure how well the map lies on the demo's lanes run `lanes_on_the_map` in [rehearsal.rs](../viewer/src/ui/scene/rehearsal.rs).
 
 ## Levels
 

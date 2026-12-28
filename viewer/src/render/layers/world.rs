@@ -1,7 +1,7 @@
 //! Opens the map's world and keeps it around the car (render/world.rs). The
 //! first layer: the others ask [`Renderer::mapped`] whether they are needed.
 use crate::render::camera::Lens;
-use crate::render::frame::{Frame, SceneLayer, Toggle};
+use crate::render::frame::{Frame, SceneLayer, Status, Toggle};
 use crate::render::quality::{Quality, SceneryDetail};
 use crate::render::renderer::Renderer;
 use crate::render::world::{Moment, Opening};
@@ -36,12 +36,18 @@ impl Patience {
 #[derive(Default)]
 pub struct WorldLayer {
     opening: Opening,
+    /// The map covers the car and isn't all there yet.
+    coming: bool,
     patience: Patience,
 }
 
 impl SceneLayer for WorldLayer {
     fn name(&self) -> &'static str {
         "map"
+    }
+
+    fn status(&self, out: &mut Status) {
+        out.loading_map = self.coming;
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
@@ -58,10 +64,11 @@ impl SceneLayer for WorldLayer {
         if r.world.is_none() && (on || cfg!(feature = "native")) {
             if let Some(world) = self.opening.poll(r, geo.as_ref().map(|g| g.car())) { r.set_world(world); }
         }
+        self.coming = on && self.opening.pending();
         let Some(mut world) = r.world.take() else { return };
         world.lean(self.patience.level > 0);
         let astray = r.scenery.astray();
-        let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray });
+        let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
         let mut changed = world.update(r, scene, now);
         // Paused, or where the map just came, nobody watches it move.
         if let Some(off) = world.off() { changed |= r.scenery.steer(off, !f.playing && f.seekable || !r.mapped_before); }
@@ -72,6 +79,7 @@ impl SceneLayer for WorldLayer {
         #[cfg(target_arch = "wasm32")]
         STATUS.with_borrow_mut(|s| if crate::render::trace::on() { *s = world.status(); });
         changed |= r.camera.see(if world.shown() { Lens::HILLS } else { Lens::FAR });
+        self.coming = on && world.busy();
         r.world = Some(world);
         if changed { r.request_redraw(); }
     }

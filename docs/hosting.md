@@ -61,7 +61,7 @@ depot.refresh("stable", place, false); // looks for a new map at most once a day
 depot.cached_only(roaming);
 ```
 
-`depot.get(path, max)` is the blocking form, for a thread that decodes. **`fsd-apviz` doesn't use a depot yet**: it only reads `FSDVIZ_MAPS`.
+`depot.get(path, max)` is the blocking form, for a thread that decodes. `fsd-apviz` opens its depot in [native.rs](../viewer/src/render/world/native.rs).
 
 - **Cache**: a file per object, named by its hash and checked whenever it is read. Files appear by renaming and aren't synced, except for the few a start needs: after a power cut a damaged one is dropped and loaded again. The least recently used go first, to a day. Processes may share it.
 - **Offline**: after two failures nothing is asked for a second, then for longer, up to 16 s. Then a single request tries. What is cached isn't held up by that. `cached_only` asks for nothing at all, for roaming.

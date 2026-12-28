@@ -42,9 +42,9 @@ window.openCapture = async ({ width, height, view, driven, background, detail, n
     do { await sleep(4); } while (pending && realNow() < until);
   }
   async function draw(present) {
-    const until = realNow() + 30000;
+    const until = realNow() + 120000;
     while (live.draw(display, present) === false) {
-      if (realNow() > until) throw Error("Timed out loading traffic models or a surface scan");
+      if (realNow() > until) throw Error("Timed out loading traffic models, a surface scan or the map");
       await sleep(5);
     }
     if (present) {
@@ -81,7 +81,7 @@ window.openCapture = async ({ width, height, view, driven, background, detail, n
     await live.advance(time);
     display = 3000 + time * 1000;
     await draw(true);
-    const result = {};
+    const result = { map: live.mapState() };
     if (png) result.png = image(frame, "png");
     if (video) {
       result.jpeg = image(frame, "jpeg");

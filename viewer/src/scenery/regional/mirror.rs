@@ -138,15 +138,15 @@ mod tests {
         let ((x, y), _, _) = TILES[0];
         let id = TileId { z: 14, x, y };
         let mirror = f.open(json!([[x, y, KEY]])).unwrap();
-        let installed = worker::read(id, None, Some(&mirror)).unwrap().regional.unwrap();
+        let installed = worker::read(id, Some(&mirror)).unwrap().regional.unwrap();
         assert_eq!(installed.paint.len(), 1);
         assert_eq!(installed.paint[0].colour, crate::scenery::region::Colour::Yellow);
         let mut changed = DATA.to_vec();
         changed[0] ^= 1;
         fs::write(f.file(), changed).unwrap();
         assert!(mirror.read(id).is_none());
-        let fallback = worker::read(id, None, Some(&mirror)).unwrap().regional.unwrap();
-        let embedded = worker::read(id, None, None).unwrap().regional.unwrap();
+        let fallback = worker::read(id, Some(&mirror)).unwrap().regional.unwrap();
+        let embedded = worker::read(id, None).unwrap().regional.unwrap();
         assert_eq!(fallback.paint.len(), embedded.paint.len());
         assert_eq!(fallback.bounds, embedded.bounds);
     }

@@ -12,7 +12,7 @@ pub struct Piece {
 
 impl Build for Piece {
     fn build(tile: Tile) -> Self {
-        Self { ground: Raster::new(&tile), packed: Packed::new(tile.id, tile.base_cm, &tile.meshes, &tile.instances) }
+        Self { ground: Raster::new(&tile), packed: Packed::new(tile.id, tile.base_cm, tile.meshes, &tile.instances) }
     }
 
     fn id(&self) -> TileId {

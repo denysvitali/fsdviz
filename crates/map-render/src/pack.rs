@@ -58,7 +58,7 @@ pub struct Packed {
 }
 
 impl Packed {
-    pub fn new(id: TileId, base_cm: i32, meshes: &[(Material, Triangles)], instances: &[(Model, Vec<Copy>)]) -> Self {
+    pub fn new(id: TileId, base_cm: i32, meshes: Vec<(Material, Triangles)>, instances: &[(Model, Vec<Copy>)]) -> Self {
         let metres = (id.metres() / RENDER_EXTENT) as f32;
         let lanes = Lanes::new(meshes.iter().filter(|m| m.0 == Material::Kerb).map(|m| &m.1), metres);
         let mut out = Vertices { lanes, all: Vec::with_capacity(meshes.iter().map(|m| m.1.vertices.len()).sum()), bounds: [[i32::MAX; 3], [i32::MIN; 3]], facades: vec![] };
@@ -89,10 +89,16 @@ impl Packed {
             if pass == 0 { solids = indices.len() as u32; }
             if pass < 2 { ground = indices.len() as u32; }
         }
+        // Tens of megabytes: gone before the next as large.
+        drop(meshes);
         let base = f64::from(base_cm) * 0.01;
         let site = Site::new(id, base);
-        let blob = [bytemuck::cast_slice(&out.all), bytemuck::cast_slice(&indices)].concat();
         let middle = out.all.len() * size_of::<Vertex>();
+        let mut blob: Vec<u8> = Vec::with_capacity(middle + indices.len() * 4);
+        blob.extend_from_slice(bytemuck::cast_slice(&out.all));
+        out.all = vec![];
+        blob.extend_from_slice(bytemuck::cast_slice(&indices));
+        drop(indices);
         Self { id, base, vertices: 0..middle, indices: middle..blob.len(), blob, built: solids, ground, cells, bounds: out.bounds, copies: Copies::new(&site, instances), fronts: Fronts::new(&out.facades, &site) }
     }
 
@@ -113,6 +119,8 @@ impl Packed {
         put(out, &self.cells);
         if let Some(copies) = &self.copies { copies.write(out); }
         if let Some(fronts) = &self.fronts { fronts.write(out); }
+        // Growing by itself would double tens of megabytes.
+        out.reserve_exact(self.vertices.len() + self.indices.len());
         out.extend_from_slice(&self.blob[self.vertices.clone()]);
         out.extend_from_slice(&self.blob[self.indices.clone()]);
     }
@@ -293,7 +301,7 @@ mod tests {
             indices: vec![0, 1, 2],
             runs: vec![Run { vertices: 3, rgb: 0, ..Default::default() }],
         };
-        let p = Packed::new(TILE, 27_000, &[(Material::Grass, lawn), (Material::Facade, wall)], &[]);
+        let p = Packed::new(TILE, 27_000, vec![(Material::Grass, lawn), (Material::Facade, wall)], &[]);
         let vertices: Vec<Vertex> = bytemuck::pod_collect_to_vec(&p.blob[p.vertices.clone()]);
         let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
         assert_eq!((p.ground, indices.len(), indices[6]), (6, 9, 4));
@@ -314,12 +322,12 @@ mod tests {
         // The last, the first, the second of the second row, and a skirt outside.
         let vertices: Vec<_> = [[60_000, 60_000], [100, 100], [17_000, 17_000], [-3000, 100]].into_iter().flat_map(|[x, y]| flat(x, y)).collect();
         let mesh = Triangles { indices: (0..12).collect(), runs: vec![Run { vertices: 12, rgb: 0, ..Default::default() }], vertices };
-        let p = Packed::new(TILE.ancestor(14), 27_000, &[(Material::Grass, mesh.clone())], &[]);
+        let p = Packed::new(TILE.ancestor(14), 27_000, vec![(Material::Grass, mesh.clone())], &[]);
         assert_eq!(p.cells[..32], [0; 32]);
         assert_eq!(p.cells[32..], [6, 6, 6, 6, 6, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 12]);
         let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&p.blob[p.indices.clone()]);
         assert_eq!(indices, [3, 4, 5, 9, 10, 11, 6, 7, 8, 0, 1, 2]);
-        assert!(Packed::new(TILE, 27_000, &[(Material::Grass, mesh)], &[]).cells.is_empty());
+        assert!(Packed::new(TILE, 27_000, vec![(Material::Grass, mesh)], &[]).cells.is_empty());
     }
 
     #[test]

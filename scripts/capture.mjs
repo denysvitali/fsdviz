@@ -115,7 +115,7 @@ async function capture(o) {
   let encoder;
   try {
     const page = await browser.newPage({ viewport: { width, height } });
-    let failure, tiles = 0, vectors = 0, streets = 0;
+    let failure, tiles = 0, vectors = 0;
     page.on("pageerror", (e) => { failure ??= e; });
     page.on("console", (line) => {
       if (/^wgpu error|Error while parsing WGSL|GPUValidationError|panicked at/.test(line.text())) failure ??= Error(line.text());
@@ -134,7 +134,6 @@ async function capture(o) {
       }
       if (o.maps && url.pathname.startsWith("/maps/")) {
         const body = mapFile(o.maps, url.pathname.slice(6));
-        if (body && url.pathname.startsWith("/maps/objects/")) streets++;
         return route.fulfill(body ? { contentType: "application/octet-stream", body } : { status: 404 });
       }
       const asset = assets.get(url.pathname);
@@ -151,12 +150,14 @@ async function capture(o) {
     console.log(`${duration.toFixed(3)} s recording · ${schedule.stills} PNGs · ${schedule.frames} video frames`);
     const partial = join(out, "clip.partial.webm");
     const shots = [], jumps = [], points = [];
+    const missing = { none: [], late: [] }, list = (times) => times.slice(0, 6).map((t) => `${t.toFixed(2)} s`).join(", ") + (times.length > 6 ? ` and ${times.length - 6} more` : "");
     let frames = 0;
     let progress = performance.now();
     for (const step of schedule.steps()) {
       const result = await page.evaluate((step) => window.capture(step), step);
       if (failure) throw failure;
       const { time } = step;
+      missing[result.map]?.push(time);
       const png = step.png && Buffer.from(result.png, "base64");
       const jpeg = step.video && Buffer.from(result.jpeg, "base64");
       if (jpeg) {
@@ -182,8 +183,8 @@ async function capture(o) {
       }
     }
     if (jumps.length) console.log("Largest changes at", jumps.map(({ time }) => time.toFixed(3) + " s").join(", "));
-    // The first is an index.
-    if (o.maps && streets < 2) console.warn("The map store has nothing here. The other streets stand in.");
+    if (o.maps && missing.none.length) console.warn(`No map around the car at ${list(missing.none)}. Those pictures show the old streets.`);
+    if (o.maps && missing.late.length) console.warn(`The map took more than a minute at ${list(missing.late)}. Those pictures show the old streets.`);
     if (scenery && o.background === "osm" && !vectors) console.warn("No open map tiles received. Check GPS, coverage or the network.");
     if (scenery && ["hybrid", "satellite"].includes(o.background) && !tiles) console.warn("No aerial imagery received. Check GPS, coverage or the network.");
     await review(out, o, schedule, shots, jumps, points);

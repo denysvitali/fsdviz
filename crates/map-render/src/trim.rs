@@ -191,6 +191,15 @@ impl Fronts {
         }
     }
 
+    /// What is still needed once the GPU has its part. The walls themselves only
+    /// for a tile that a viewer can be `near`: finer ones replace the others
+    /// long before.
+    pub fn kept(&self, near: bool) -> Self {
+        let crown = Slabs { origin: self.crown.origin, step: self.crown.step, all: vec![] };
+        let (blocks, walls, pieces) = if near { (self.blocks.clone(), self.walls.clone(), self.pieces.clone()) } else { Default::default() };
+        Self { centre: self.centre, radius: self.radius, texels: vec![], crown, blocks, walls, pieces }
+    }
+
     /// What it takes on the GPU while the viewer is far.
     pub fn bytes(&self) -> u64 {
         (self.texels.len() * 16 + self.crown.all.len() * size_of::<Slab>()) as u64

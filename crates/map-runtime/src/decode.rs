@@ -46,7 +46,9 @@ pub enum Done<T> {
 type Outcome<T> = (What, Result<Done<T>, Error>);
 
 pub fn render<T: Build>(id: TileId, object: &Object, bytes: &[u8]) -> Result<T, Error> {
-    Ok(T::build(Tile::new(id, &object.open::<RenderTile>(bytes)?)?))
+    // One form at a time: a heavy tile takes tens of megabytes in each.
+    let tile = Tile::new(id, object.open::<RenderTile>(bytes)?)?;
+    Ok(T::build(tile))
 }
 
 fn decode<T: Build>(Job { what, object, bytes }: &Job) -> Result<Done<T>, Error> {

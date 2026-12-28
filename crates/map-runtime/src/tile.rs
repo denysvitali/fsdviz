@@ -15,11 +15,11 @@ pub struct Tile {
 }
 
 impl Tile {
-    pub fn new(id: TileId, tile: &RenderTile) -> Result<Self, Error> {
+    pub fn new(id: TileId, tile: RenderTile) -> Result<Self, Error> {
         if (tile.z, tile.x, tile.y) != (u32::from(id.z), id.x, id.y) {
             return Err(Error::Content("tile address"));
         }
-        let meshes = tile.meshes.iter().map(|m| Ok((m.kind(), m.decode()?))).collect::<Result<_, Error>>()?;
+        let meshes = tile.meshes.into_iter().map(|m| Ok((m.kind(), m.decode()?))).collect::<Result<_, Error>>()?;
         // A newer model than this build knows can't be drawn.
         let instances = tile.instances.iter().filter(|i| i.model() != Model::Unspecified)
             .map(|i| Ok((i.model(), i.decode()?))).collect::<Result<_, Error>>()?;

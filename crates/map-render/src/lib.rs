@@ -23,7 +23,7 @@ pub use host::{Depth, Host, HostViews, Stripe};
 pub use light::Light;
 pub use pack::Packed;
 pub use pipelines::DEPTH;
-pub use texture::{Picture, Pictures, PICTURES};
+pub use texture::{Picture, Pictures, Ready, PICTURES};
 pub use renderer::{MapRenderer, Quality, Stats, Target};
 pub use view::{Pose, View};
 
