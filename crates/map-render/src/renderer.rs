@@ -661,7 +661,10 @@ impl MapRenderer {
     pub fn prepare(&mut self, encoder: &mut CommandEncoder, view: &View, tiles: &[TileId]) {
         self.count(|s| *s = Stats { gpu_bytes: s.gpu_bytes, ..Default::default() });
         let tiles: Vec<TileId> = tiles.iter().copied().filter(|t| self.tiles.contains_key(t)).collect();
-        if self.drawn != tiles { (self.stale, self.drawn) = (true, tiles.clone()); }
+        // In any order: that by distance changes all the time.
+        let mut all = tiles.clone();
+        all.sort_unstable();
+        if self.drawn != all { (self.stale, self.drawn) = (true, all); }
         let hidden = hidden(&tiles);
         let hides = |id: &TileId| hidden.get(id).copied().unwrap_or(0);
         let anchor = match self.anchor {

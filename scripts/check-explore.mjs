@@ -66,9 +66,10 @@ const height = async (page) => {
 /** Waits until the camera rests at such a height. Software draws slowly. */
 async function rests(page, least, most) {
   let last;
-  for (let i = 0; i < 60; i++) {
+  for (let still = 0; still < 12; ) {
     const [now, up] = [await place(page), await height(page)];
-    if (now === last && up >= least && up <= most && !now.includes("loading")) return;
+    still = now === last ? still + 1 : 0;
+    if (still && up >= least && up <= most) return;
     last = now;
     await page.waitForTimeout(500);
   }
