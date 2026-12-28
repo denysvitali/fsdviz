@@ -80,8 +80,14 @@ fn v4(v: Vec3, w: f32) -> [f32; 4] {
 }
 
 impl FrameUniform {
+    #[cfg(test)]
     pub fn live(camera: &CameraRig, night: bool, budget: &Budget, encode_srgb: bool) -> Self {
-        let mut frame = Self::new(camera, &Lighting::live(night), budget, encode_srgb);
+        Self::display(camera, &Lighting::live(night), night, budget, encode_srgb)
+    }
+
+    /// The live look under `light`.
+    pub fn display(camera: &CameraRig, light: &Lighting, night: bool, budget: &Budget, encode_srgb: bool) -> Self {
+        let mut frame = Self::new(camera, light, budget, encode_srgb);
         frame.zenith[3] = if night { 1. } else { -1. };
         frame
     }

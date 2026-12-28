@@ -2,7 +2,7 @@
 //! first layer: the others ask [`Renderer::mapped`] whether they are needed.
 use crate::render::camera::Lens;
 use crate::render::frame::{Frame, SceneLayer, Toggle};
-use crate::render::quality::SceneryDetail;
+use crate::render::quality::{Quality, SceneryDetail};
 use crate::render::renderer::Renderer;
 use crate::render::world::Opening;
 
@@ -12,9 +12,31 @@ thread_local! {
     pub static STATUS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// What a recording gives up where frames stay slow even with fewer pixels. It
+/// never takes it back: a world that comes and goes is worse.
+#[derive(Default)]
+struct Patience {
+    /// 0 for everything, 1 for a leaner map, 2 for none.
+    level: u8,
+    since: Option<f64>,
+}
+
+impl Patience {
+    /// Milliseconds of slow frames before the next step.
+    const SLOW: f64 = 2500.;
+
+    fn watch(&mut self, slow: bool, now: f64) {
+        self.since = if slow { self.since.or(Some(now)) } else { None };
+        if self.since.is_some_and(|s| now - s >= Self::SLOW) {
+            (self.level, self.since) = ((self.level + 1).min(2), None);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct WorldLayer {
     opening: Opening,
+    patience: Patience,
 }
 
 impl SceneLayer for WorldLayer {
@@ -23,17 +45,22 @@ impl SceneLayer for WorldLayer {
     }
 
     fn update(&mut self, r: &mut Renderer, f: &Frame) {
-        let on = r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly) && r.parked.is_none();
-        // The first thing a slow car gives up (`LiveBudget`): the layers it
-        // stands in for cost less.
-        let on = on && r.live.is_none_or(|d| d.replay || r.scenery_detail() == SceneryDetail::Full);
+        let now = crate::render::now_ms();
+        self.patience.watch(f.seekable && f.playing && r.mapped() && r.constrained(), now);
+        // Software draws the plain layers of Fast, or nothing would move. The
+        // pane decides anew with every step of its budget: the map is the first
+        // thing it gives up (`LiveBudget`).
+        let able = f.quality == Quality::Full && if f.seekable { self.patience.level < 2 } else { r.scenery_detail() == SceneryDetail::Full };
+        let on = able && r.display_mode.uses_map() && f.layers.has(Toggle::RealBuildings) && !f.layers.has(Toggle::SignalsOnly) && r.parked.is_none();
         if r.world.as_ref().is_some_and(|w| !w.fits(r)) { (r.world, self.opening) = Default::default(); }
-        if r.world.is_none() && on {
-            if let Some(world) = self.opening.poll(r) { r.set_world(world); }
+        // The pane compiles everything before it shows, whatever it shows first.
+        let geo = if on { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
+        if r.world.is_none() && (on || cfg!(feature = "native")) {
+            if let Some(world) = self.opening.poll(r, geo.as_ref().map(|g| g.car())) { r.set_world(world); }
         }
         let Some(mut world) = r.world.take() else { return };
-        let geo = if on { r.scenery.geo(&f.log.route, f.poses, f.pose.as_ref(), f.time) } else { None };
-        let mut changed = world.update(r, geo.as_ref(), crate::render::now_ms());
+        world.lean(self.patience.level > 0);
+        let mut changed = world.update(r, geo.as_ref(), now);
         if let (Some(geo), Some(pose)) = (&geo, f.pose.as_ref().filter(|p| p.heading.is_finite())) {
             changed |= world.watch(r, geo, f.log, f.time, pose);
         }
@@ -43,4 +70,16 @@ impl SceneLayer for WorldLayer {
         r.world = Some(world);
         if changed { r.request_redraw(); }
     }
+}
+
+#[test]
+fn only_lasting_slowness_costs_detail() {
+    let mut p = Patience::default();
+    for t in 0..100 { p.watch(t % 20 != 0, f64::from(t) * 100.); }
+    assert_eq!(p.level, 0);
+    for t in 100..130 { p.watch(true, f64::from(t) * 100.); }
+    assert_eq!(p.level, 1);
+    for t in 130..300 { p.watch(true, f64::from(t) * 100.); }
+    p.watch(false, 40_000.);
+    assert_eq!(p.level, 2);
 }

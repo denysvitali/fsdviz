@@ -37,6 +37,9 @@ pub fn maps_address() -> Option<std::rc::Rc<str>> {
     maps::web::base()
 }
 
+#[cfg(target_arch = "wasm32")]
+pub use maps::web::covered as maps_covered;
+
 pub(super) fn known(id: TileId) -> bool {
     #[cfg(feature = "native")]
     if maps::folder::known(id) || mirror::known(id) {

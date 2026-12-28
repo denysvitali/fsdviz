@@ -224,6 +224,12 @@ impl World {
         self.samples == r.target().samples
     }
 
+    /// Fewer details, for slow devices.
+    pub fn lean(&mut self, lean: bool) {
+        use map_render::Quality;
+        self.renderer.quality = if lean { Quality { shadows: 1024, ..Quality::LOW } } else { Quality::HIGH };
+    }
+
     /// Whether the map is the world now.
     pub fn shown(&self) -> bool {
         self.shown >= 1.
@@ -314,7 +320,6 @@ impl World {
 
     fn load(&mut self, place: &Place, r: &Renderer, now: f64) -> bool {
         let (pose, turn) = place.from(r.camera.eye());
-        self.renderer.quality = if r.budget().shadow_map > 0 { map_render::Quality::HIGH } else { map_render::Quality::LOW };
         let mut view = map_runtime::View::new(pose.origin, {
             let ahead = turn.inverse().transform_vector3(r.camera.forward());
             (pose.axes[0] * f64::from(ahead.x) + pose.axes[1] * f64::from(ahead.y) + pose.axes[2] * f64::from(ahead.z)).normalize()

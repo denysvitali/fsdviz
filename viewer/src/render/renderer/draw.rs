@@ -263,7 +263,7 @@ impl Renderer {
             }
             FrameUniform::recorded(&self.camera, &day, lamps, time, self.live.is_some(), budget, self.gpu.encode_srgb)
         } else if self.live.is_some() && !parked {
-            FrameUniform::live(&self.camera, self.night, budget, self.gpu.encode_srgb)
+            FrameUniform::display(&self.camera, &self.live_light(), self.night, budget, self.gpu.encode_srgb)
         } else {
             FrameUniform::new(&self.camera, &light, budget, self.gpu.encode_srgb)
         };

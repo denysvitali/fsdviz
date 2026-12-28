@@ -6,17 +6,36 @@
 //!   The worker answers each message with `decodeMap`, a picture went through
 //!   `decodePicture` (src/map.worker.ts).
 use super::{Budget, Decoder, Map, Piece, Pictures, Renderer, Select, World};
+use map_format::TileId;
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use map_render::{Picture, PICTURES};
 use std::cell::RefCell;
+use std::future::Future;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
-type Slot = Rc<RefCell<Option<Pictures>>>;
+type Slot<T> = Rc<RefCell<Option<T>>>;
 
+/// Memory for a map only where there is one: pictures, a worker and shaders
+/// wait until the store turns out to cover the car.
 #[derive(Default)]
-pub struct Opening(Option<Slot>);
+pub struct Opening {
+    covered: Option<Slot<Vec<(u32, u32)>>>,
+    pictures: Option<Slot<Pictures>>,
+}
+
+fn ask<T: 'static>(slot: &mut Option<Slot<T>>, reply: impl Future<Output = Option<T>> + 'static) -> Slot<T> {
+    slot.get_or_insert_with(|| {
+        let slot = Slot::default();
+        let to = slot.clone();
+        spawn_local(async move {
+            let found = reply.await;
+            *to.borrow_mut() = found;
+        });
+        slot
+    }).clone()
+}
 
 fn hook(name: &str) -> Option<(JsValue, Function)> {
     let host = Reflect::get(&js_sys::global(), &"__FSDVIZ_MAP__".into()).ok().filter(|h| h.is_object())?;
@@ -25,8 +44,8 @@ fn hook(name: &str) -> Option<(JsValue, Function)> {
 }
 
 async fn pictures() -> Option<Pictures> {
-    let (host, ask) = hook("picture")?;
-    let asked: Vec<_> = PICTURES.iter().map(|name| Some(JsFuture::from(Promise::resolve(&ask.call2(&host, &wasm_bindgen::module(), &(*name).into()).ok()?)))).collect::<Option<_>>()?;
+    let (host, picture) = hook("picture")?;
+    let asked: Vec<_> = PICTURES.iter().map(|name| Some(JsFuture::from(Promise::resolve(&picture.call2(&host, &wasm_bindgen::module(), &(*name).into()).ok()?)))).collect::<Option<_>>()?;
     let mut out = vec![];
     for reply in asked {
         let bytes: Uint8Array = reply.await.ok()?.dyn_into().ok()?;
@@ -38,19 +57,14 @@ async fn pictures() -> Option<Pictures> {
 }
 
 impl Opening {
-    /// Call each frame until there is a world.
-    pub fn poll(&mut self, r: &Renderer) -> Option<World> {
+    /// Call each frame until there is a world. `car` is in radians.
+    pub fn poll(&mut self, r: &Renderer, car: Option<(f64, f64)>) -> Option<World> {
         let base = crate::scenery::regional::maps_address()?;
-        let slot = self.0.get_or_insert_with(|| {
-            let slot = Slot::default();
-            let to = slot.clone();
-            spawn_local(async move {
-                let found = pictures().await;
-                *to.borrow_mut() = found;
-            });
-            slot
-        });
-        let pictures = slot.borrow_mut().take()?;
+        let covered = ask(&mut self.covered, async { Some(crate::scenery::regional::maps_covered().await) });
+        let (lat, lon) = car?;
+        let here = TileId::containing(lat, lon, map_format::SHARD);
+        if !covered.borrow().as_ref()?.contains(&(here.x, here.y)) { return None; }
+        let pictures = ask(&mut self.pictures, pictures()).borrow_mut().take()?;
         let (host, worker) = hook("worker")?;
         let worker = worker.call1(&host, &wasm_bindgen::module()).ok()?.dyn_into().ok()?;
         let budget = Budget { gpu: 224 << 20, cpu: 96 << 20, requests: 6 };

@@ -67,6 +67,12 @@ pub fn direction(b: Bearing, heading: f64) -> Vec3 {
     Vec3::new((-sin * flat) as f32, b.altitude.sin() as f32, (-cos * flat) as f32)
 }
 
+/// Where the display light comes from on the map, a late morning in the
+/// south-east, for a car heading there.
+pub fn over_town(heading: f64) -> Vec3 {
+    direction(Bearing { azimuth: 2.27, altitude: 0.72 }, heading)
+}
+
 fn lifted(d: Vec3, floor: f32) -> Vec3 {
     let flat = Vec3::new(d.x, 0., d.z).normalize_or(Vec3::NEG_Z);
     let altitude = d.y.clamp(-1., 1.).asin().max(floor);

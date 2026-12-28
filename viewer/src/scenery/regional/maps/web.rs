@@ -24,6 +24,12 @@ pub fn configured() -> bool {
     base().is_some()
 }
 
+/// Asks the store what it covers: the shards that have anything.
+pub async fn covered() -> Vec<(u32, u32)> {
+    let Some(base) = base() else { return vec![] };
+    Store::open(Server(base)).await.map_or(vec![], |s| s.shards.into_keys().collect())
+}
+
 struct Server(Rc<str>);
 
 impl Files for Server {

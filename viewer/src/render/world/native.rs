@@ -26,7 +26,7 @@ fn pictures() -> Pictures {
 pub struct Opening(bool);
 
 impl Opening {
-    pub fn poll(&mut self, r: &Renderer) -> Option<World> {
+    pub fn poll(&mut self, r: &Renderer, _car: Option<(f64, f64)>) -> Option<World> {
         if std::mem::replace(&mut self.0, true) { return None; }
         let folder = crate::scenery::regional::maps_folder()?;
         // The car's tiles: nothing far, and little to hold.

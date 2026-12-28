@@ -590,10 +590,18 @@ impl Renderer {
         if self.draw_budget().shadow_map == 0 { return None; }
         let light = match self.recorded {
             Some(Recorded { day, .. }) => day.lighting,
-            None if self.live.is_some() => Lighting::live(self.night),
+            None if self.live.is_some() => self.live_light(),
             None => self.lighting,
         };
         Some(Frustum::new(light.shadow_matrix()))
+    }
+
+    /// Of the live look. Among houses its sun stands still over the town, or
+    /// their shadows would swing around with the car.
+    fn live_light(&self) -> Lighting {
+        let mut light = Lighting::live(self.night);
+        if self.mapped() { light.sun_position = crate::render::daylight::over_town(self.anchor[2].into()) * light.sun_position.length(); }
+        light
     }
 
     pub fn request_redraw(&mut self) {
