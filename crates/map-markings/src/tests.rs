@@ -318,3 +318,36 @@ fn solid_line_hidden_before_crossing_continues_to_it() {
         .fold(0., f64::max);
     assert!(max_x > 36., "expected occluded solid line to reach crossing, stopped at {max_x:.1}");
 }
+
+#[test]
+fn roads_without_survey_align_to_painted_lane_lines() {
+    // 3-lane two-way road (1 backward, 2 forward) whose OSM centreline sits 1.2 m
+    // too far left of the real painted lane lines (+0.35 and -2.75 instead of +1.55 and -1.55).
+    let mut inp = inputs(Country::CH);
+    inp.features.push(Feature {
+        id: Id(1),
+        source: 0,
+        evidence: Evidence::Mapped,
+        tags: [("highway", "secondary"), ("lanes", "3"), ("lanes:forward", "2"), ("lanes:backward", "1")]
+            .into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        geometry: Geometry::Line(vec![(1, P::new(0., 0.)), (2, P::new(80., 0.))]),
+    });
+    let (res, n) = (0.1_f64, 900usize);
+    let mut pixels = vec![[115u8; 3]; n * n];
+    for row in 0..n {
+        let y = 45. - (row as f64 + 0.5) * res;
+        for col in 0..n {
+            let x = (col as f64 + 0.5) * res - 5.;
+            if (2. ..78.).contains(&x) && ((y - 0.35).abs() < 0.09 || (y + 2.75).abs() < 0.09) {
+                pixels[row * n + col] = [230; 3];
+            }
+        }
+    }
+    let matrix = glam::DMat2::from_diagonal(P::new(1. / res, -1. / res));
+    inp.photo = Some(map_core::Photo::new(n, &pixels, P::new(50., 450.), matrix, res, 0));
+    let (roads, _) = map_roads::build(&inp);
+    // Shifted right by ~1.2 m: right kerb covers the real outer lane (-5.3 m),
+    // and left kerb no longer extends 1.2 m onto the north sidewalk (+4.2 m).
+    assert!(roads.asphalt.contains(P::new(40., -5.3)));
+    assert!(!roads.asphalt.contains(P::new(40., 4.2)));
+}

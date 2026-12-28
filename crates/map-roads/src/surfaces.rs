@@ -221,7 +221,7 @@ fn radius(class: &str) -> f64 {
 }
 
 /// Kerb returns, the outside of bends, and tapers where a width changes.
-fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
+fn junction(net: &Network, edges: &[[f64; 2]], arms: &[Arm], out: &mut Corner) {
     let mut arms: Vec<(f64, Arm, Vec<P>)> = arms.iter().filter(|a| net.roads[a.road].structure == Structure::Ground)
         .map(|&a| {
             let r = &net.roads[a.road];
@@ -236,8 +236,11 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
         let mut gap = b.0 - a.0;
         if gap <= 0. { gap += TAU; }
         let (ra, rb) = (&net.roads[a.1.road], &net.roads[b.1.road]);
-        let half = [ra.width / 2., rb.width / 2.];
         // The corner is to the left of `a` and to the right of `b`.
+        let half = [
+            edges[a.1.road][usize::from(!a.1.start)],
+            edges[b.1.road][usize::from(b.1.start)],
+        ];
         let walks = [if a.1.start { ra.left } else { ra.right }.sidewalk, if b.1.start { rb.right } else { rb.left }.sidewalk];
         let both = walks[0] > 0. && walks[1] > 0.;
         let node = a.2[0];
@@ -257,7 +260,7 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
                 let ring = (0..=n).map(|k| node + (from - node).rotate(P::from_angle((gap - PI) * f64::from(k) / f64::from(n))));
                 Polygon::new(vec![std::iter::once(node).chain(ring).collect()])
             };
-            let r = half[0].min(half[1]);
+            let r = if arms.len() == 2 && straight { half[0].max(half[1]) } else { half[0].min(half[1]) };
             out.asphalt.push(pie(r));
             if both { out.sidewalk.push(pie(r + walks[0].min(walks[1]))); }
         }
@@ -417,30 +420,151 @@ fn tidy(shape: Shape, thin: f64, frame: &Frame) -> Shape {
     }).collect())
 }
 
+/// Without a land survey, OpenStreetMap centrelines can sit 1–2.5 m off the
+/// painted lanes. For whole roads (<= 200 m, identical in neighbouring units),
+/// align asymmetric `[left_half, right_half]` edges to clear painted lane
+/// dividers in the aerial photo so kerbs match the real lanes.
+fn photo_edges(inputs: &Inputs, net: &Network, survey: &Survey) -> Vec<[f64; 2]> {
+    const WHOLE: f64 = 200.;
+    const STEP: f64 = 0.1;
+    const FLANK: usize = 5;
+    let mut edges: Vec<[f64; 2]> = net.roads.iter().map(|r| [r.width / 2., r.width / 2.]).collect();
+    let Some(photo) = &inputs.photo else { return edges };
+    let buildings: Vec<([P; 2], &Polygon)> = inputs.features.iter().filter_map(|f| {
+        let raised = ["min_height", "building:min_level", "layer"].iter().any(|k| f.tag(k).is_some_and(|v| v != "0"));
+        match &f.geometry {
+            Geometry::Area(p) if tags::set(&f.tags, "building") && !raised && !matches!(f.tag("building"), Some("roof" | "carport")) => Some((p.bounds(), p)),
+            _ => None,
+        }
+    }).collect();
+
+    for (i, road) in net.roads.iter().enumerate() {
+        let m = net.frame.metre(road.line[0]);
+        let len_m = geom::length(&road.line) / m;
+        if road.structure != Structure::Ground || road.unpaved || road.roundabout || road.lanes < 2
+            || matches!(road.class.as_str(), "service" | "track" | "footway" | "cycleway" | "path" | "pedestrian")
+            || !(20. ..=WHOLE).contains(&len_m)
+        { continue; }
+        let Some((mid_p, _)) = at(&road.line, geom::length(&road.line) / 2.) else { continue };
+        if survey.road.contains(mid_p) { continue; }
+
+        let [a, b] = road.carriageway();
+        let n_lanes = road.lanes as usize;
+        let lane_w = (a - b) / n_lanes as f64;
+        if lane_w < 2.2 { continue; }
+        let borders: Vec<f64> = (0..=n_lanes).map(|k| a - lane_w * k as f64).collect();
+        let middle = (!road.oneway).then(|| {
+            if road.forward > 0 { road.lanes.saturating_sub(road.forward) as usize } else { n_lanes / 2 }
+        });
+        let half = road.width / 2.;
+        let max_shift = (road.width * 0.25).min(2.6 * m);
+        let span = half + max_shift + 1.0 * m;
+        let cols = (2. * span / (STEP * m)).ceil() as usize + 1 + 2 * FLANK;
+        let mid_col = (cols - 1) as f64 / 2.;
+        let offset_of = |c: usize| (c as f64 - mid_col) * STEP * m;
+        let col_of = |off: f64| (off / (STEP * m) + mid_col).round() as isize;
+
+        let sample_step = 1.5 * m;
+        let start = 6. * m;
+        let end = geom::length(&road.line) - 6. * m;
+        if end <= start + 6. * m { continue; }
+        let mut prof = vec![0f64; cols];
+        let mut rows = 0usize;
+        let mut s = start;
+        let mut row_l = vec![0f32; cols];
+        let mut row_w = vec![0f32; cols];
+        let mut row_y = vec![0f32; cols];
+        while s <= end {
+            if let Some((p, along)) = at(&road.line, s) {
+                let mut ok = true;
+                for c in 0..cols {
+                    let Some([r, g, b]) = photo.at(p + along.perp() * offset_of(c)) else { ok = false; break };
+                    row_l[c] = (r + g + b) / 3.;
+                    row_w[c] = r.min(g).min(b);
+                    row_y[c] = (r.min(g) - b - 4. - g * 0.043).max(0.);
+                }
+                if ok {
+                    rows += 1;
+                    for c in FLANK..cols - FLANK {
+                        let (la, lb) = (row_l[c - FLANK], row_l[c + FLANK]);
+                        let (low, high) = (la.min(lb), la.max(lb));
+                        // Even asphalt on both sides: kerbs, cars, shadows and roofs fail here.
+                        if low < 18. || high - low > 4. + 0.2 * high { continue; }
+                        let wing_w = row_w[c - FLANK].max(row_w[c + FLANK]);
+                        let wr = if row_w[c] > 28. { ((row_w[c] - wing_w * 1.05) / (6. + 0.16 * wing_w)).clamp(0., 1.) } else { 0. };
+                        let wing_y = row_y[c - FLANK].max(row_y[c + FLANK]);
+                        let yr = ((row_y[c] - wing_y) / 22.).clamp(0., 1.);
+                        prof[c] += f64::from(wr.max(yr));
+                    }
+                }
+            }
+            s += sample_step;
+        }
+        if rows < 6 { continue; }
+        for v in &mut prof { *v /= rows as f64; }
+        let peak = |off: f64| -> f64 {
+            let c = col_of(off);
+            (-2..=2).filter_map(|d| usize::try_from(c + d).ok().and_then(|u| prof.get(u)).copied()).fold(0., f64::max)
+        };
+        let eval = |dx: f64| -> (f64, f64) {
+            let mut div_score = 0.;
+            for (k, &b) in borders.iter().enumerate().take(n_lanes).skip(1) {
+                let w = if middle == Some(k) { 2. } else { 1. };
+                div_score += w * peak(b + dx);
+            }
+            let ctr_pen: f64 = borders.windows(2).map(|w| peak((w[0] + w[1]) / 2. + dx)).sum();
+            (div_score, div_score - 1.2 * ctr_pen - 0.03 * (dx / m).abs())
+        };
+
+        let (_, base_score) = eval(0.);
+        let mut best = (0., 0., base_score);
+        let steps = (max_shift / (0.1 * m)).floor() as i32;
+        for step in -steps..=steps {
+            let dx = f64::from(step) * 0.1 * m;
+            let (left_h, right_h) = (half + dx, half - dx);
+            if left_h < 1.2 * m || right_h < 1.2 * m { continue; }
+            let (div_s, score) = eval(dx);
+            if score > best.2 { best = (dx, div_s, score); }
+        }
+        let (dx, div_s, score) = best;
+        if dx.abs() < 0.35 * m || div_s < 0.35 || score < base_score + 0.18 { continue; }
+        let (left_h, right_h) = (half + dx, half - dx);
+        // Never shift a road's kerb into a building.
+        let hits_building = (1..=5).any(|k| {
+            let Some((p, along)) = at(&road.line, geom::length(&road.line) * f64::from(k) / 6.) else { return false };
+            let edge = p + along.perp() * if dx > 0. { left_h } else { -right_h };
+            buildings.iter().any(|(bb, poly)| geom::overlaps(*bb, [edge, edge]) && poly.contains(edge))
+        });
+        if !hits_building { edges[i] = [left_h, right_h]; }
+    }
+    edges
+}
+
 pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let survey = Survey::new(inputs, net);
+    let edges = photo_edges(inputs, net, &survey);
     let mut paved = Corner { asphalt: vec![], sidewalk: vec![] };
     let (kerbs, squares) = (Kerbs::new(&survey.road), Kerbs::new(&survey.walk));
     let (kerbs_index, squares_index) = (kerbs.index(), squares.index());
     // Where one drives across a square or a long sidewalk.
     let mut lanes = vec![];
-    for road in net.roads.iter().filter(|r| r.structure == Structure::Ground) {
-        let half = road.width / 2.;
+    for (i, road) in net.roads.iter().enumerate().filter(|(_, r)| r.structure == Structure::Ground) {
+        let [left_h, right_h] = edges[i];
         // Surveyed kerbs replace those guessed from the width.
         for (_, line) in kerbs.split(&kerbs_index, &road.line).into_iter().filter(|part| !part.0) {
             for (inside, part) in squares.split(&squares_index, &line) {
                 // A driveway crosses a sidewalk without interrupting it.
-                if inside && (road.class != "service" || geom::length(&part) > 6. * net.frame.metre(road.line[0])) { lanes.extend(band(&part, half, half).0); }
+                if inside && (road.class != "service" || geom::length(&part) > 6. * net.frame.metre(road.line[0])) { lanes.extend(band(&part, left_h, right_h).0); }
             }
-            paved.asphalt.extend(band(&line, half, half).0);
-            if road.left.sidewalk > 0. { paved.sidewalk.extend(band(&line, half + road.left.sidewalk, 0.).0); }
-            if road.right.sidewalk > 0. { paved.sidewalk.extend(band(&line, 0., half + road.right.sidewalk).0); }
+            paved.asphalt.extend(band(&line, left_h, right_h).0);
+            if road.left.sidewalk > 0. { paved.sidewalk.extend(band(&line, left_h + road.left.sidewalk, 0.).0); }
+            if road.right.sidewalk > 0. { paved.sidewalk.extend(band(&line, 0., right_h + road.right.sidewalk).0); }
         }
     }
     for arms in net.arms.values() {
         let road = &net.roads[arms[0].road];
         let node = if arms[0].start { road.line[0] } else { road.line[road.line.len() - 1] };
-        if !survey.road.contains(node) { junction(net, arms, &mut paved); }
+        if !survey.road.contains(node) { junction(net, &edges, arms, &mut paved); }
     }
     for f in &inputs.features {
         match &f.geometry {

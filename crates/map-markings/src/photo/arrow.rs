@@ -66,14 +66,14 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         let mut sum = 0.;
                         for i in 0..4 {
                             let back = head_len * (1. - f64::from(i) * 0.22);
-                            let y = side * (back / head_len) * 3.8;
+                            let y = side * (back / head_len) * 3.0;
                             sum += at(length - back, y) - at(length - back, y + side * 4.);
                         }
                         sum / 4.
                     };
                     let base_wing = |side: f64| {
-                        (at(length - head_len * 0.88, side * 3.2) - at(length - head_len * 0.88, side * 7.))
-                            .max(at(length - head_len * 0.72, side * 2.7) - at(length - head_len * 0.72, side * 6.5))
+                        (at(length - head_len * 0.88, side * 2.6) - at(length - head_len * 0.88, side * 6.5))
+                            .max(at(length - head_len * 0.72, side * 2.2) - at(length - head_len * 0.72, side * 6.0))
                     };
                     let head = wing(-1.).min(wing(1.));
                     // A continuous barrier, railing or gore line keeps going past the head.
@@ -233,6 +233,18 @@ mod tests {
             Some([if line || shaft || tip { 225. } else { 115. }; 3])
         });
         let hits = find(&beside_line, 4.5, false);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].turns, "through", "{hits:?}");
+
+        // A narrow (~0.6 m head) straight yellow bus arrow on a gentle curve still classifies as "through".
+        let narrow_bus = Patch::sample([8., 5.], |x, y| {
+            let line = (y - 1.5).abs() < 0.12;
+            let yy = y - 0.04 * x;
+            let shaft = (-2.8..1.0).contains(&x) && yy.abs() < 0.14;
+            let tip = (1.0..2.9).contains(&x) && yy.abs() < (2.9 - x) * 0.18;
+            Some(if line || shaft || tip { [225., 190., 70.] } else { [120.; 3] })
+        });
+        let hits = find(&narrow_bus, 4.5, true);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].turns, "through", "{hits:?}");
     }
