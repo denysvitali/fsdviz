@@ -1,5 +1,6 @@
-//! Street lamps: the mapped ones, and plausible ones where a street has none
-//! on the map. On masts, on walls, on wires between houses, or as lanterns.
+//! Street lamps: the mapped ones, and inferred ones where a lit or built-up
+//! street has none on the map. On masts at the kerb, on walls, on wires between
+//! houses, or as lanterns.
 use crate::index::{chance, hash, stations, yaw, Points};
 use crate::land::path;
 use crate::street::is_street;
@@ -9,13 +10,19 @@ use crate::{prop, Site, CLEAR};
 use map_core::geom::{at, project};
 use map_core::{Evidence, Feature, Geometry, Model, Prop, Wire, P};
 
+/// Who maps a street's lamps maps those around, metres.
+const MAPPED: f64 = 50.;
+/// One that lights something else, such as a park, only this near.
+const OTHER: f64 = 18.;
+
 pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
     let mut wires = vec![];
-    let mut mapped = Points::default();
+    let (mut mapped, mut serving) = (Points::default(), Points::default());
     for f in &site.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
         if !f.is("highway", "street_lamp") || hidden(f) { continue; }
         mapped.push(p, 0);
+        if site.lines.nearest(p, 20.).is_some_and(|(_, i, d)| { let r = site.road(i); is_street(r) && r.class != "service" && d < r.width / 2. + 5. }) { serving.push(p, 0); }
         let hung = |values: &[&str]| one_of(f, "support", values) || one_of(f, "lamp_mount", values);
         if hung(&["ceiling"]) { continue; }
         if hung(&["wall", "wall_mounted"]) {
@@ -47,6 +54,7 @@ pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
     for f in &site.inputs.features {
         let (Geometry::Line(nodes), Some(class)) = (&f.geometry, f.tag("highway")) else { continue };
         if hidden(f) { continue; }
+        let class = class.trim_end_matches("_link");
         let lit = f.tag("lit");
         if class == "pedestrian" && lit != Some("no") || lit == Some("yes") && path(f).is_some() {
             on_foot(site, f, &mapped, &mut placed, out, &mut wires);
@@ -57,7 +65,11 @@ pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
         let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
         let height = mast(class);
         let coin = chance(hash(f.id.0, 40), 0) < 0.5;
-        for (i, s) in stations(&site.inputs.frame, &line, height * 4.2).into_iter().enumerate() {
+        let mut along_it = stations(&site.inputs.frame, &line, height * 4.2);
+        // At junctions streets are cut into pieces shorter than that.
+        if along_it.is_empty() { along_it.push(map_core::geom::length(&line) / 2.); }
+        let real = |p: P| serving.any(p, MAPPED) || mapped.any(p, OTHER);
+        for (i, s) in along_it.into_iter().enumerate() {
             // Between houses they hang above the middle.
             let above = at(&line, s).and_then(|(p, along)| {
                 let (_, i_road, _) = site.lines.nearest_of(p, 1., |r| site.road(r).id == f.id)?;
@@ -66,10 +78,10 @@ pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
                 Some((p, along, between_walls(site, p, along, 11.).filter(|e| e.iter().all(|w| w.1 > 7.))?))
             });
             if let Some((p, along, ends)) = above {
-                if mapped.any(p, 60.) || placed.any(p, 16.) { continue; }
+                if real(p) || placed.any(p, 16.) { continue; }
                 placed.push(p, 0);
                 wires.push(hanger(ends, p, 7.));
-                out.push(prop(Model::LampSuspended, p, yaw(along), [7., 0.7], Evidence::Procedural));
+                out.push(prop(Model::LampSuspended, p, yaw(along), [7., 0.7], Evidence::Inferred));
                 continue;
             }
             let found = [0., 2.5, -2.5, 5., -5.].into_iter().find_map(|shift| {
@@ -83,14 +95,17 @@ pub fn build(site: &Site, out: &mut Vec<Prop>) -> Vec<Wire> {
                 let left = match (left.sidewalk > 0., right.sidewalk > 0.) { (true, false) => true, (false, true) => false, _ => coin };
                 // Wide roads have them on both sides in turn.
                 let left = left != (road.width > 11. && i % 2 == 1);
-                let q = site.beside(p + along.perp() * if left { 1. } else { -1. } * (road.width / 2. + CLEAR + 0.1), CLEAR, 1.2)?;
-                site.free(q, CLEAR - 0.01, 0.3, height).then(|| (q, (p - q).normalize_or_zero()))
+                // On the other one where the first has no room for a mast.
+                [left, !left].into_iter().find_map(|left| {
+                    let q = site.beside(p + along.perp() * if left { 1. } else { -1. } * (road.width / 2. + CLEAR + 0.1), CLEAR, 1.2)?;
+                    site.free(q, CLEAR - 0.01, 0.3, height).then(|| (q, (p - q).normalize_or_zero()))
+                })
             });
             let Some((q, d)) = found else { continue };
             let urban = lit.is_some() || site.solids.nearest(q, 35.).is_some();
-            if !urban || mapped.any(q, 60.) || placed.any(q, height * 2.2) { continue; }
+            if !urban || real(q) || placed.any(q, height * 2.2) { continue; }
             placed.push(q, 0);
-            out.push(prop(Model::Lamp, q, yaw(d), [height, height * 0.2], Evidence::Procedural));
+            out.push(prop(Model::Lamp, q, yaw(d), [height, height * 0.2], Evidence::Inferred));
         }
     }
     wires
@@ -111,17 +126,18 @@ fn on_foot(site: &Site, f: &Feature, mapped: &Points, placed: &mut Points, out: 
     let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
     let coin = if chance(hash(f.id.0, 41), 0) < 0.5 { 1. } else { -1. };
     let half = path(f).map_or(2., |p| p.1 / 2.);
+    let evidence = if f.is("lit", "yes") { Evidence::Inferred } else { Evidence::Procedural };
     for s in stations(&site.inputs.frame, &line, 23.) {
         let Some((p, along)) = at(&line, s) else { continue };
         if mapped.any(p, 40.) || placed.any(p, 15.) || site.lines.nearest(p, 9.).is_some() || site.built(p, 0., 5.) || site.wet.contains(p) { continue; }
         if let Some(ends) = between_walls(site, p, along, 7.) {
             wires.push(hanger(ends, p, 6.));
-            out.push(prop(Model::LampSuspended, p, yaw(along), [6., 0.7], Evidence::Procedural));
+            out.push(prop(Model::LampSuspended, p, yaw(along), [6., 0.7], evidence));
         } else if let Some((q, d)) = beside_wall(site, p, 4.) {
-            out.push(prop(Model::LampWall, q, yaw(d), [4.6, 1.1], Evidence::Procedural));
+            out.push(prop(Model::LampWall, q, yaw(d), [4.6, 1.1], evidence));
         } else {
             let Some(q) = [coin, -coin].iter().map(|side| p + along.perp() * *side * (half + 0.4)).find(|&q| site.free(q, CLEAR, 0.3, 4.2)) else { continue };
-            out.push(prop(Model::Lantern, q, yaw(along), [4.2, 0.48], Evidence::Procedural));
+            out.push(prop(Model::Lantern, q, yaw(along), [4.2, 0.48], evidence));
         }
         placed.push(p, 0);
     }

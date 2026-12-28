@@ -138,7 +138,7 @@ fn props_keep_clear() {
     }
     // Mapped ones stay about where they are, others say they are made up.
     assert!(env.props.iter().filter(|p| p.model == Model::Lamp && p.evidence == Evidence::Mapped).count() == 5);
-    assert!(env.props.iter().any(|p| p.model == Model::Lamp && p.evidence == Evidence::Procedural));
+    assert!(env.props.iter().any(|p| p.model == Model::Lamp && p.evidence == Evidence::Inferred));
 }
 
 #[test]
@@ -421,4 +421,26 @@ fn a_scan_replaces_guesses_and_sizes_mapped_trees() {
     // The mapped forest stays bare where the scan saw no trees.
     let trees = env.props.iter().filter(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer));
     assert!(trees.filter(|p| (60. ..180.).contains(&p.at.x) && (200. ..290.).contains(&p.at.y)).count() == 0);
+}
+
+#[test]
+fn a_street_without_lamps_on_the_map_gets_a_row() {
+    let street = |inputs: &Inputs| {
+        let (_, env) = build_town(inputs, 0.);
+        let mut out: Vec<Prop> = env.props.into_iter().filter(|p| p.model == Model::Lamp && (-300. ..300.).contains(&p.at.x) && p.at.y.abs() < 30.).collect();
+        out.sort_by(|a, b| a.at.x.total_cmp(&b.at.x));
+        out
+    };
+    let town = fixture::town();
+    let real: Vec<P> = town.features.iter().filter(|f| f.is("highway", "street_lamp")).filter_map(|f| if let Geometry::Point(p) = f.geometry { Some(p) } else { None }).collect();
+    let made = |all: &[Prop]| all.iter().filter(|p| p.evidence == Evidence::Inferred).map(|p| p.at).collect::<Vec<P>>();
+    let beside = made(&street(&town));
+    assert!(!beside.is_empty() && beside.iter().all(|p| real.iter().all(|q| p.distance(*q) > 45.)), "{beside:?}");
+    let mut dark = town.clone();
+    dark.features.retain(|f| !f.is("highway", "street_lamp"));
+    let row = made(&street(&dark));
+    assert!(row.len() > beside.len() && row.windows(2).all(|w| w[0].distance(w[1]) > 12.), "{row:?}");
+    // Lanterns away from the road light something else.
+    for (i, x) in [-200., -160., -120.].into_iter().enumerate() { add(&mut dark, 2000 + i as u64, &[("highway", "street_lamp")], Geometry::Point(P::new(x, 25.))); }
+    assert_eq!(made(&street(&dark)), row);
 }
