@@ -3,7 +3,7 @@ use map_core::geom::{bounds, overlaps};
 use map_core::{Ground, Polygon, Shape, P};
 use map_format::mesh::{Triangles, Vertex};
 use map_format::proto::Run;
-use map_format::{TileId, RENDER_EXTENT};
+use map_format::{TileId, LEVELS, RENDER_EXTENT};
 use std::collections::HashMap;
 
 /// A render tile's own units about its place in the unit's frame.
@@ -16,16 +16,16 @@ pub struct Local {
     pub rim: [P; 2],
     /// Metres above sea level of h = 0.
     pub base: f64,
+    /// Coordinates are multiples of these: tile units along, millimetres up.
+    /// The first divides a sixteenth of the tile.
+    pub grain: [f64; 2],
 }
 
 impl Local {
     pub fn at(&self, p: P, height: f64) -> [i32; 3] {
         let scale = RENDER_EXTENT / (self.bounds[1].x - self.bounds[0].x);
-        [
-            ((p.x - self.bounds[0].x) * scale).round() as i32,
-            ((self.bounds[1].y - p.y) * scale).round() as i32,
-            ((height - self.base) * 1000.).round() as i32,
-        ]
+        let round = |v: f64, k: usize| ((v / self.grain[k]).round() * self.grain[k]) as i32;
+        [round((p.x - self.bounds[0].x) * scale, 0), round((self.bounds[1].y - p.y) * scale, 0), round((height - self.base) * 1000., 1)]
     }
 
     pub fn owns(&self, p: P) -> bool {
@@ -35,6 +35,13 @@ impl Local {
     pub fn shape(&self) -> Shape {
         Polygon::rectangle(self.rim).into()
     }
+
+    /// `Run::part` of what stands there, 0 in the finest tiles.
+    pub fn part(&self, p: P) -> u32 {
+        if self.tile.z == LEVELS[2] { return 0; }
+        let at = ((p - self.bounds[0]) / (self.bounds[1] - self.bounds[0]) * 4.).floor().clamp(P::ZERO, P::splat(3.));
+        (3 - at.y as u32) * 4 + at.x as u32 + 1
+    }
 }
 
 /// Collects triangles. Vertices with equal coordinates are shared, so smooth
@@ -43,6 +50,7 @@ impl Local {
 pub struct Builder {
     out: Triangles,
     seen: HashMap<Vertex, u32>,
+    part: u32,
 }
 
 impl Builder {
@@ -50,8 +58,8 @@ impl Builder {
         *self.seen.entry(vertex).or_insert_with(|| {
             self.out.vertices.push(vertex);
             match self.out.runs.last_mut() {
-                Some(run) if run.rgb == rgb => run.vertices += 1,
-                _ => self.out.runs.push(Run { vertices: 1, rgb, ..Default::default() }),
+                Some(run) if run.rgb == rgb && run.part == self.part => run.vertices += 1,
+                _ => self.out.runs.push(Run { vertices: 1, rgb, part: self.part, ..Default::default() }),
             }
             self.out.vertices.len() as u32 - 1
         })
@@ -60,7 +68,12 @@ impl Builder {
     /// What comes next is another feature, looking like `run`.
     pub fn begin(&mut self, run: Run) {
         self.seen.clear();
-        self.out.runs.push(run);
+        self.out.runs.push(Run { part: self.part, ..run });
+    }
+
+    /// What comes next belongs to this sixteenth ([`Local::part`]).
+    pub fn part(&mut self, part: u32) {
+        self.part = part;
     }
 
     /// Starts another wall with these bits of `Run::walls`.

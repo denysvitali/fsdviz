@@ -72,6 +72,10 @@ const AROUND: f64 = 10.;
 const POCKET: f64 = 12.;
 /// Between two tracks that share their ballast at most.
 const TRACKS: f64 = 2.5;
+/// From some hundred metres an outline may be off by this much, metres, and
+/// a patch so small doesn't show, m².
+const AFAR: f64 = 0.9;
+const SPECK: f64 = 30.;
 /// How far water goes on under a tile's edge.
 const SEAM: f64 = 0.5;
 
@@ -138,7 +142,7 @@ impl<'a> World<'a> {
     fn local(&self, tile: TileId, surface: &Surface) -> Local {
         let bounds = self.inputs.frame.bounds(tile);
         let base = surface.at((bounds[0] + bounds[1]) / 2.).round();
-        Local { tile, bounds, rim: bounds, base }
+        Local { tile, bounds, rim: bounds, base, grain: [1.; 2] }
     }
 
     /// The finest level: everything.
@@ -172,7 +176,7 @@ impl<'a> World<'a> {
             }
         }
         for b in &self.environment.buildings {
-            if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
+            if local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b, 0); }
         }
         for b in &self.environment.barriers { solid::barrier(&mut meshes, &local, &surface, b); }
         for p in &self.environment.platforms {
@@ -212,17 +216,26 @@ impl<'a> World<'a> {
     /// A unit seen from some hundred metres and farther.
     pub fn overview(&self) -> RenderTile {
         let surface = Surface { ground: self.ground, stride: 4 };
-        let local = self.local(self.inputs.frame.tile, &surface);
+        // 0.2 m and 5 cm.
+        let local = Local { grain: [8., 50.], ..self.local(self.inputs.frame.tile, &surface) };
         let mut meshes = Meshes::new();
         for (&tile, cover) in &self.covers {
-            self.cover(&mut meshes, &Local { rim: self.inputs.frame.bounds(tile), ..local }, &surface, cover, false);
+            let local = Local { rim: self.inputs.frame.bounds(tile), ..local };
+            self.cover(&mut meshes, &local, &surface, &self.afar(cover, &local), false);
+            for p in self.environment.platforms.iter().filter(|p| p.polygon.area() > SPECK && map_core::geom::overlaps(p.polygon.bounds(), local.rim)) {
+                solid::platform(&mut meshes, &local, &map_core::Platform { piles: None, ..p.clone() });
+            }
         }
         for deck in self.roads.decks.iter().filter(|d| d.structure == Structure::Bridge) {
             let out = mesh(&mut meshes, Material::Asphalt);
             cells(&deck.outline.and(&local.shape()), local.bounds, surface.step(), &mut |piece| out.fan(true, piece, |p| local.at(p, deck.height(p))));
         }
-        for b in &self.environment.buildings {
-            if b.polygon.area() > 25. && local.owns(b.polygon.centroid()) { solid::building(&mut meshes, &local, &surface, &self.around, b); }
+        let mut buildings: Vec<_> = self.environment.buildings.iter().filter(|b| b.polygon.area() > 25. && local.owns(b.polygon.centroid()))
+            .map(|b| (local.part(b.polygon.centroid()), b)).collect();
+        buildings.sort_by_key(|b| b.0);
+        for (part, b) in buildings {
+            let polygon = simplified(&b.polygon.clone().into(), AFAR).0.swap_remove(0);
+            solid::building(&mut meshes, &local, &surface, &self.around, &map_core::Building { polygon, ..b.clone() }, part);
         }
         self.skirt(&mut meshes, &local, &surface, 8.);
         // Every tree: one that came or went while zooming would be seen.
@@ -230,19 +243,54 @@ impl<'a> World<'a> {
         self.finish(&local, meshes, trees, &surface)
     }
 
+    /// The layers as they show from some hundred metres: kerbs with the paving,
+    /// smooth outlines, no rails, and the ground goes on under houses.
+    fn afar(&self, cover: &Cover, local: &Local) -> Cover {
+        let all = |which: std::ops::Range<usize>| Shape::union(cover.cuts.iter().map(|c| &c.1).chain([&cover.ground])
+            .flat_map(|l| &l[which.clone()]).flat_map(|l| l.2.0.iter().cloned()));
+        // A cutting is open only where its road shows, and whatever else a cut
+        // holds is paved.
+        let walks = Shape::union(all(2..4).0.into_iter().chain(cover.cuts.iter().flat_map(|c| c.1[4].2.0.iter().cloned())));
+        let mut layers: Layers = [(Material::Asphalt, 0., all(0..2)), (Material::Paving, 0., walks)].into_iter()
+            .chain(cover.ground[4..].iter().filter(|l| l.0 != Material::Rail).cloned()).collect();
+        let rows: Vec<Rows> = layers.iter().map(|l| Rows::new(&l.2)).collect();
+        for b in self.environment.buildings.iter().filter(|b| b.min_height < 0.5 && map_core::geom::overlaps(b.polygon.bounds(), local.rim)) {
+            let ring = &b.polygon.rings[0];
+            // What most of its walls face, 0 for plain land.
+            let mut beside = vec![0.; layers.len() + 1];
+            for (i, a) in ring.iter().enumerate() {
+                let d = ring[(i + 1) % ring.len()] - a;
+                let p = a + d / 2. - d.normalize_or_zero().perp() * 0.6;
+                beside[rows.iter().position(|r| r.contains(p)).map_or(0, |k| k + 1)] += d.length();
+            }
+            let most = (0..beside.len()).max_by(|&a, &b| beside[a].total_cmp(&beside[b])).unwrap_or(0);
+            if most > 0 { layers[most - 1].2.0.push(b.polygon.clone()); }
+        }
+        let area = local.shape();
+        for l in &mut layers {
+            let whole = Shape::union(std::mem::take(&mut l.2.0)).close(GAP).and(&area);
+            let large = |ring: &[P]| map_core::geom::ring_area(ring).abs() > SPECK;
+            l.2 = Shape::union(simplified(&whole, AFAR).0.into_iter().filter(|p| large(&p.rings[0]))
+                .map(|p| Polygon { rings: p.rings.into_iter().filter(|r| large(r)).collect() }));
+        }
+        let nothing = |m| (m, 0., Shape::default());
+        layers.insert(0, nothing(Material::Unspecified));
+        layers.insert(2, nothing(Material::Kerb));
+        Cover { ground: layers, cuts: vec![] }
+    }
+
     fn cover(&self, meshes: &mut Meshes, local: &Local, surface: &Surface, cover: &Cover, close: bool) {
         for (i, layers) in &cover.cuts {
             let cut = &self.ground.cuts[*i];
-            let height = |p: P| if close { cut.at(self.ground, p) } else { surface.at(p) };
+            let height = |p: P| cut.at(self.ground, p);
             let mut rest = layers[layers.len() - 1].2.clone();
-            for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, if close { *raise } else { 0. }, shape, &height); }
-            if close { self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.rows.contains(p), &height); }
+            for (material, raise, shape) in layers { spread(meshes, local, surface, &mut rest, *material, *raise, shape, &height); }
+            self.kerb(meshes, local, surface, &layers[WALKS].2, |p| cut.rows.contains(p), &height);
         }
         let layers = &cover.ground;
         let mut rest = cover.cuts.iter().fold(local.shape(), |rest, c| rest.minus(&c.1[c.1.len() - 1].2));
         let height = |p: P| surface.at(p);
-        // Nothing is raised from afar.
-        let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, if close { raise } else { 0. }, shape, &height);
+        let mut lay = |meshes: &mut Meshes, material, raise, shape: &Shape| spread(meshes, local, surface, &mut rest, material, raise, shape, &height);
         // Water lies under roads but over any land.
         for (material, raise, shape) in &layers[..4] { lay(meshes, *material, *raise, shape); }
         let mut wet = vec![];
@@ -476,7 +524,7 @@ fn slope(piece: &[P], height: &dyn Fn(P) -> f64) -> f64 {
 pub fn relief(tile: TileId, relief: &map_ingest::Relief, cells: usize) -> RenderTile {
     let base = f64::from(relief.heights[relief.heights.len() / 2]).round();
     // Only the tile's own units matter here, so a unit square will do.
-    let local = Local { tile, bounds: [P::ZERO, P::ONE], rim: [P::ZERO, P::ONE], base };
+    let local = Local { tile, bounds: [P::ZERO, P::ONE], rim: [P::ZERO, P::ONE], base, grain: [1.; 2] };
     let mut out = Builder::default();
     let at = |x: usize, y: usize, down: f64| {
         let i = y * (cells + 1) + x;
@@ -638,6 +686,43 @@ mod tests {
             assert!(*material != Material::Land, "a skirt under water at {middle:.0}");
         }
         assert!(water > 4);
+    }
+
+    #[test]
+    fn from_afar_the_ground_is_whole_and_of_the_same_stuff() {
+        let mut town = map_core::fixture::town();
+        // A basin in a square: the paving of land lies under water.
+        for (i, (kind, side)) in [(("natural", "water"), 40.), (("place", "square"), 60.)].into_iter().enumerate() {
+            let area = Polygon::rectangle([P::new(300. - side, -300. - side), P::new(300. + side, -300. + side)]);
+            let tags = [(kind.0.into(), kind.1.into())].into();
+            town.features.push(map_core::Feature { id: map_core::Id::new(map_core::Kind::OsmWay, (1 << 40) + i as u64), source: 0, evidence: Evidence::Mapped, tags, geometry: Geometry::Area(area) });
+        }
+        let (roads, mut ground) = map_roads::build(&town);
+        let markings = map_markings::build(&town, &roads);
+        let environment = map_environment::build(&town, &roads, &mut ground);
+        let world = World::new(&town, &roads, &ground, &markings, &environment);
+        // Shares of the unit, seen from above.
+        let areas = |tile: &RenderTile, share: f64| -> BTreeMap<Material, f64> {
+            tile.meshes.iter().filter(|m| !matches!(m.kind(), Material::Facade | Material::RoofTile | Material::RoofFlat | Material::Concrete | Material::Wall)).map(|m| {
+                let t = m.decode().unwrap();
+                let sum: f64 = t.indices.chunks(3).map(|f| {
+                    let [a, b, c] = [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at.map(f64::from));
+                    ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs() / 2.
+                }).sum();
+                (m.kind(), sum / map_format::RENDER_EXTENT.powi(2) * share)
+            }).collect()
+        };
+        let far = world.overview();
+        let from_afar = areas(&far, 1.);
+        let mut close: BTreeMap<Material, f64> = BTreeMap::new();
+        for id in town.frame.tile.descendants(16) { for (m, a) in areas(&world.detail(id), 1. / 16.) { *close.entry(m).or_default() += a; } }
+        let whole: f64 = from_afar.values().sum();
+        assert!((whole - 1.).abs() < 0.003, "{whole}");
+        assert!(close[&Material::Water] > 0.001 && (from_afar[&Material::Water] / close[&Material::Water] - 1.).abs() < 0.03, "{from_afar:?} {close:?}");
+        assert!((from_afar[&Material::Asphalt] / close[&Material::Asphalt] - 1.).abs() < 0.1, "{from_afar:?} {close:?}");
+        // Houses say which sixteenth they go with.
+        let runs = far.meshes.iter().filter(|m| matches!(m.kind(), Material::Facade | Material::RoofTile | Material::RoofFlat)).flat_map(|m| &m.runs);
+        assert!(runs.clone().count() > 3 && runs.clone().all(|r| (1..=16).contains(&r.part)));
     }
 
     #[test]

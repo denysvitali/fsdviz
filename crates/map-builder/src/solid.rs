@@ -128,18 +128,24 @@ impl<'a> Around<'a> {
         Self { buildings, near, shops, streets }
     }
 
+    /// At how many of three places along a wall another building stands before
+    /// it and is so high at least.
+    fn covered(&self, a: P, c: P, high: f64) -> usize {
+        let out = -(c - a).normalize_or_zero().perp();
+        [0.2, 0.5, 0.8].into_iter().filter(|&t| {
+            let p = a.lerp(c, t) + out * 0.5;
+            self.near.get(&cell(p)).is_some_and(|l| l.iter().map(|&i| &self.buildings[i as usize])
+                .any(|o| o.min_height < 0.5 && o.height - o.roof_height > high && o.polygon.contains(p)))
+        }).count()
+    }
+
     /// The bits of `Run::walls`.
     fn wall(&self, b: &Building, a: P, c: P, eaves: f64) -> u32 {
         let n = a.distance(c);
         if n < 0.3 { return 0; }
         let along = (c - a) / n;
         let out = -along.perp();
-        let covered = |t: f64| {
-            let p = a.lerp(c, t) + out * 0.5;
-            self.near.get(&cell(p)).is_some_and(|l| l.iter().map(|&i| &self.buildings[i as usize])
-                .any(|o| o.min_height < 0.5 && o.height - o.roof_height > eaves * 0.75 && o.polygon.contains(p)))
-        };
-        if [0.2, 0.5, 0.8].iter().filter(|t| covered(**t)).count() > 1 { return 2; }
+        if self.covered(a, c, eaves * 0.75) > 1 { return 2; }
         if b.min_height > 0. || n < 2.5 { return 0; }
         let p = a.lerp(c, 0.5);
         if ![2.5, 6., 11.].iter().any(|d| self.streets.iter().any(|s| s.contains(p + out * *d))) { return 0; }
@@ -163,7 +169,9 @@ fn ground(usage: &str) -> GroundFloor {
     }
 }
 
-pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &Around, b: &Building) {
+/// `part` is [`Local::part`] of its middle. Where there is one it is only seen
+/// from afar: walls between neighbours aren't.
+pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &Around, b: &Building, part: u32) {
     let Some(ring) = b.polygon.rings.first().filter(|r| r.len() > 2) else { return };
     let foot = ring.iter().map(|&p| surface.at(p)).fold(f64::INFINITY, f64::min);
     let planes = planes(b);
@@ -176,6 +184,9 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     let material = if b.levels == 0 || b.height - b.min_height < 2.4 { Material::Wall } else { Material::Facade };
     let walls = mesh(meshes, material);
     let facade = material == Material::Facade;
+    walls.part(part);
+    // Centimetres.
+    let grain = if part > 0 { 10. } else { 1. };
     let looks = Run { rgb: b.wall_rgb, ..Default::default() };
     walls.begin(if facade { Run { front: b.front as i32, levels: b.levels, built: b.built[1], ground: ground(&b.ground_use) as i32, ..looks } } else { looks });
     for ring in &b.polygon.rings {
@@ -183,6 +194,10 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
         for i in 0..ring.len() {
             let (a, c) = (ring[i], ring[(i + 1) % ring.len()]);
             let n = a.distance(c);
+            if part > 0 && around.covered(a, c, [a, a.lerp(c, 0.5), c].map(top).into_iter().fold(0., f64::max) - foot - 0.2) == 3 {
+                along += n;
+                continue;
+            }
             // The roof line bends where two planes cross.
             let mut at = vec![0., 1.];
             for (i, p) in planes.iter().enumerate() {
@@ -196,7 +211,7 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
             for w in at.windows(2) {
                 let corner = |t: f64, height: f64| Vertex {
                     at: local.at(a.lerp(c, t), height),
-                    uv: [((along + n * t) * 100.).round() as i32, ((height - foot) * 100.).round() as i32],
+                    uv: [along + n * t, height - foot].map(|v| (v * 100. / grain).round() as i32 * grain as i32),
                 };
                 let (p, q) = (a.lerp(c, w[0]), a.lerp(c, w[1]));
                 let quad = [corner(w[0], floor), corner(w[1], floor), corner(w[1], top(q)), corner(w[0], top(p))];
@@ -208,6 +223,7 @@ pub fn building(meshes: &mut Meshes, local: &Local, surface: &Surface, around: &
     }
 
     let roof = mesh(meshes, if planes.len() > 1 { Material::RoofTile } else { Material::RoofFlat });
+    roof.part(part);
     let near = b.polygon.centroid();
     for (i, p) in planes.iter().enumerate() {
         let mut part = Shape::from(b.polygon.clone());
@@ -587,7 +603,7 @@ mod tests {
         let pier = Platform { id: Id(1), material: Material::Concrete, rgb: 1, polygon: Polygon::rectangle([P::new(-3., -700.), P::new(5., 20.)]), top: 2., bottom: 1.5, piles: Some(0.) };
         let mut top = 0.;
         for tile in frame.tile.descendants(16) {
-            let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0. };
+            let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0., grain: [1.; 2] };
             let mut meshes = Meshes::new();
             platform(&mut meshes, &local, &pier);
             for t in meshes.into_values().map(Builder::finish) {
@@ -609,7 +625,7 @@ mod tests {
         let ground = Ground::new(&frame, &Terrain::default());
         let surface = Surface { ground: &ground, stride: 1 };
         let tile = frame.tile.descendants(16).find(|t| frame.bounds(*t)[0].cmple(P::splat(5.)).all() && frame.bounds(*t)[1].cmpge(P::splat(40.)).all()).unwrap();
-        let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0. };
+        let local = Local { tile, bounds: frame.bounds(tile), rim: frame.bounds(tile), base: 0., grain: [1.; 2] };
         let scale = (local.bounds[1].x - local.bounds[0].x) / 65536.;
         for (roof, expected) in [
             (Roof::Flat, 2400.), (Roof::Gabled, 1600. + 400.),
@@ -617,7 +633,7 @@ mod tests {
             (Roof::Hipped, 1600. + 400. - 2. * (5. * 10. * 4. / 6.)), (Roof::Pyramidal, 1600. + 800. / 3.),
         ] {
             let mut meshes = Meshes::new();
-            building(&mut meshes, &local, &surface, &Around::new(&Inputs { features: vec![], ..map_core::fixture::town() }, &[], [&Shape::default(); 2]), &house(roof));
+            building(&mut meshes, &local, &surface, &Around::new(&Inputs { features: vec![], ..map_core::fixture::town() }, &[], [&Shape::default(); 2]), &house(roof), 0);
             // The walls start 0.3 m below the ground, where the open bottom
             // leaves out a third of that slab.
             let v = volume(meshes, scale) + 200. * 0.3 / 3.;
