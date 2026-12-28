@@ -70,8 +70,19 @@ impl Town {
         };
         let ways = tile.roads.iter().map(|r| {
             let half = if r.width_cm > 0 { f64::from(r.width_cm) / 200. } else { 2.7 };
+            let half = half.clamp(1.2, 12.);
+            let [all, along] = [r.lanes, r.lanes_forward.min(r.lanes)].map(|n| n.min(10) as u8);
+            let guess = (half / 1.7).round().clamp(1., 6.) as u8;
+            let lanes = match (r.oneway || r.roundabout, all) {
+                (true, 0) => [guess, 0],
+                (true, n) => [n, 0],
+                // Room to pass each other, marked or not.
+                (false, 0 | 1) => [1, 1],
+                (false, n) if along == 0 => [n.div_ceil(2), n.div_ceil(2)],
+                (false, n) => [along, (n - along).max(1)],
+            };
             Way {
-                line: r.line.iter().flat_map(|l| l.points()).map(place).collect(), half: half.clamp(1.2, 12.), oneway: r.oneway || r.roundabout,
+                line: r.line.iter().flat_map(|l| l.points()).map(place).collect(), half, lanes,
                 kind: match r.structure() { Structure::Ground => Kind::Ground, Structure::Bridge => Kind::Bridge, Structure::Tunnel => Kind::Tunnel },
             }
         }).collect::<Vec<Way>>();

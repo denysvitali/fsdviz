@@ -8,7 +8,7 @@ fn drive(line: &[DVec2], lane: f64, off: DVec2, lost: impl Fn(DVec2) -> bool) ->
         let (length, along) = (w[0].distance(w[1]), (w[1] - w[0]).normalize());
         while left < length {
             let at = w[0] + along * left + DVec2::new(along.y, -along.x) * lane;
-            out.push(Place { at: at - off, along, fix: !lost(at) });
+            out.push(Place { at: at - off, along, fix: !lost(at), seen: [0; 2] });
             left += STEP;
         }
         left -= length;
@@ -17,7 +17,7 @@ fn drive(line: &[DVec2], lane: f64, off: DVec2, lost: impl Fn(DVec2) -> bool) ->
 }
 
 fn way(line: &[(f64, f64)], half: f64, oneway: bool, kind: Kind) -> Way {
-    Way { line: line.iter().map(|p| DVec2::new(p.0, p.1)).collect(), half, oneway, kind }
+    Way { line: line.iter().map(|p| DVec2::new(p.0, p.1)).collect(), half, lanes: if oneway { [1, 0] } else { [1, 1] }, kind }
 }
 
 /// Heights along the way, and whether the storey is right at every place.
@@ -106,4 +106,23 @@ fn off_the_map_nothing_moves() {
     let places = drive(&[DVec2::ZERO, DVec2::new(200., 0.)], 0., DVec2::ZERO, |_| false);
     assert_eq!(Roads::new(&ways, &places).astray(&places, None), None);
     assert_eq!(Roads::new(&ways, &places).storey(&places, DVec2::ZERO, |_| Some([4., 4.])), Some(4.));
+}
+
+#[test]
+fn stands_in_a_lane_of_a_wide_road_not_at_its_kerb() {
+    // Three lanes one way, GPS some metres towards the kerb or away from it.
+    let ways = [Way { lanes: [3, 0], ..way(&[(-300., 0.), (400., 0.)], 5.1, true, Kind::Ground) }];
+    let lanes = [3.4, 0., -3.4];
+    for (lane, off) in [(0, 1.2), (0, -1.4), (1, 1.4), (1, -1.3), (2, 1.3), (2, -1.4)] {
+        let places = drive(&[DVec2::new(-200., 0.), DVec2::new(100., 0.)], lanes[lane], DVec2::new(0., off), |_| false);
+        let by = Roads::new(&ways, &places).astray(&places, None).unwrap();
+        assert!((by.y - off).abs() < 0.25, "{by} instead of {off}");
+    }
+    // Farther off it takes what the car sees: a lane to either side.
+    for off in [3., -3.] {
+        let mut places = drive(&[DVec2::new(-200., 0.), DVec2::new(100., 0.)], 0., DVec2::new(0., off), |_| false);
+        places.iter_mut().for_each(|p| p.seen = [1, 1]);
+        let by = Roads::new(&ways, &places).astray(&places, None).unwrap();
+        assert!((by.y - off).abs() < 0.3, "{by} instead of {off}");
+    }
 }

@@ -29,8 +29,26 @@ pub struct Way {
     pub line: Vec<DVec2>,
     /// From the middle to the kerb.
     pub half: f64,
-    pub oneway: bool,
+    /// Along the line and against it. Nobody drives against a one-way street.
+    pub lanes: [u8; 2],
     pub kind: Kind,
+}
+
+impl Way {
+    /// How badly a place fits its best lane, and how far right of the middle of
+    /// that lane it is. `right` is from the middle of the road, for a driver
+    /// along the line or against it, who sees so many lanes left and right.
+    fn lane(&self, along: bool, right: f64, seen: [u8; 2]) -> (f64, f64) {
+        let [own, other] = if along { self.lanes } else { [self.lanes[1], self.lanes[0]] }.map(f64::from);
+        // What is wider has parked cars, or a verge.
+        let wide = (2. * self.half / (own + other)).min(3.6);
+        (0..own as i32).map(f64::from).map(|i| {
+            let off = right - wide * ((other - own) / 2. + i + 0.5);
+            let beside = [i + other, own - 1. - i];
+            let more: f64 = [0, 1].map(|k| (f64::from(seen[k]) - beside[k]).clamp(0., 2.)).iter().sum();
+            (0.6 * off * off + (off.abs() - wide / 2.).max(0.).powi(2) + more, off)
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or((LOST + 1., 0.))
+    }
 }
 
 /// A place the car came through, by GPS alone.
@@ -41,6 +59,8 @@ pub struct Place {
     pub along: DVec2,
     /// Whether GPS had a fix there.
     pub fix: bool,
+    /// Lanes the car saw to its left and right.
+    pub seen: [u8; 2],
 }
 
 /// A way's straight piece.
@@ -80,7 +100,7 @@ impl<'a> Roads<'a> {
     }
 
     /// The nearest place in a lane of each way that runs like `along`.
-    fn spots(&self, at: DVec2, along: DVec2, out: &mut Vec<Spot>) {
+    fn spots(&self, at: DVec2, along: DVec2, seen: [u8; 2], out: &mut Vec<Spot>) {
         out.clear();
         for p in &self.pieces {
             let to = at - p.a;
@@ -88,16 +108,12 @@ impl<'a> Roads<'a> {
             if s < -2. || s > p.length + 2. { continue; }
             let way = &self.ways[p.way];
             let turn = p.along.dot(along);
-            if turn.abs() < 0.8 || way.oneway && turn < 0. { continue; }
+            if turn.abs() < 0.8 { continue; }
             // Metres right of the middle, for the driver.
-            let right = to.dot(DVec2::new(along.y, -along.x));
-            let room = (way.half - 1.).max(0.);
-            let (want, slack) = if way.oneway { (0., room) } else { ((way.half / 2.).min(1.9), (room / 2.).min(0.9)) };
-            let off = right - want;
-            let miss = (off.abs() - slack).max(0.);
-            let cost = miss * miss + 0.02 * off * off + 2. * (1. - turn.abs());
+            let (cost, off) = way.lane(turn > 0., to.dot(DVec2::new(along.y, -along.x)), seen);
+            let cost = cost + 2. * (1. - turn.abs());
             if cost > LOST { continue; }
-            let spot = Spot { way: p.way, middle: p.a + p.along * s.clamp(0., p.length), at: at - DVec2::new(along.y, -along.x) * (off - off.clamp(-slack, slack)), cost };
+            let spot = Spot { way: p.way, middle: p.a + p.along * s.clamp(0., p.length), at: at - DVec2::new(along.y, -along.x) * (off - off.clamp(-0.5, 0.5)), cost };
             match out.iter_mut().find(|o| o.way == p.way) {
                 Some(o) if o.cost > cost => *o = spot,
                 Some(_) => {}
@@ -112,7 +128,7 @@ impl<'a> Roads<'a> {
         for (i, p) in places.iter().rev().enumerate().step_by(2) {
             let w = (-(i as f64) * STEP / DRIFT).exp();
             if w < 0.05 { break; }
-            self.spots(p.at + by, p.along, scratch);
+            self.spots(p.at + by, p.along, p.seen, scratch);
             sum += w * scratch.iter().map(|s| s.cost).fold(LOST, f64::min);
             weight += w;
         }
@@ -124,25 +140,36 @@ impl<'a> Roads<'a> {
     pub fn astray(&self, places: &[Place], last: Option<DVec2>) -> Option<DVec2> {
         if places.len() < 6 { return last; }
         let mut scratch = vec![];
-        let mut best = last.unwrap_or(DVec2::ZERO);
-        let mut cost = self.misfit(places, best, &mut scratch);
-        if last.is_none() || cost > 0.5 * LOST {
-            let n = (ASTRAY / 2.) as i32;
-            for (x, y) in (-n..=n).flat_map(|y| (-n..=n).map(move |x| (x, y))) {
-                let by = DVec2::new(f64::from(x), f64::from(y)) * 2.;
-                let c = self.misfit(places, by, &mut scratch);
-                if c < cost - 1e-9 { (best, cost) = (by, c); }
-            }
+        let held = last.unwrap_or(DVec2::ZERO);
+        let mut starts = vec![(self.misfit(places, held, &mut scratch), held)];
+        if last.is_none() || starts[0].0 > 0.5 * LOST {
+            // Each lane is a valley of its own: from the bottom of every one.
+            const N: i32 = (ASTRAY / 2.) as i32 + 1;
+            const SIDE: i32 = 2 * N + 1;
+            let by = |i: i32| DVec2::new(f64::from(i % SIDE - N), f64::from(i / SIDE - N)) * 2.;
+            let costs: Vec<f64> = (0..SIDE * SIDE).map(|i| self.misfit(places, by(i), &mut scratch)).collect();
+            starts.extend((0..SIDE * SIDE).filter(|i| (1..SIDE - 1).contains(&(i % SIDE)) && (1..SIDE - 1).contains(&(i / SIDE))).filter_map(|i| {
+                let cost = costs[i as usize];
+                [1, -1, SIDE, -SIDE].iter().all(|k| costs[(i + k) as usize] >= cost).then(|| (cost, by(i)))
+            }));
+            starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            starts.truncate(8);
         }
+        let (cost, best) = starts.into_iter().map(|start| self.settle(places, start, &mut scratch)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (cost < 0.6 * LOST).then_some(best)
+    }
+
+    /// Down to the lowest misfit nearby.
+    fn settle(&self, places: &[Place], (mut cost, mut best): (f64, DVec2), scratch: &mut Vec<Spot>) -> (f64, DVec2) {
         for step in [1., 0.5, 0.25] {
             loop {
                 let next = [DVec2::X, DVec2::Y, DVec2::NEG_X, DVec2::NEG_Y].map(|d| best + d * step).into_iter()
-                    .map(|by| (self.misfit(places, by, &mut scratch), by)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                    .map(|by| (self.misfit(places, by, scratch), by)).min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
                 if next.0 > cost - 1e-6 || next.1.length() > ASTRAY + 2. { break; }
                 (cost, best) = next;
             }
         }
-        (cost < 0.6 * LOST).then_some(best)
+        (cost, best)
     }
 
     /// The height of the road under the last place, of a car that drove
@@ -155,7 +182,7 @@ impl<'a> Roads<'a> {
         let mut last: Option<DVec2> = None;
         for p in places {
             let at = p.at + by;
-            self.spots(at, p.along, &mut spots);
+            self.spots(at, p.along, p.seen, &mut spots);
             let tunnel = self.pieces.iter().any(|q| self.ways[q.way].kind == Kind::Tunnel && {
                 let to = at - q.a;
                 (to - q.along * to.dot(q.along).clamp(0., q.length)).length() < 9.
@@ -211,10 +238,22 @@ pub fn lost(roads: &Roads, places: &[Place], by: DVec2, surfaces: impl Fn(DVec2)
         let at = p.at + by;
         let across = DVec2::new(p.along.y, -p.along.x) * ASIDE;
         if [at, at - across, at + across].into_iter().all(|q| paved(q) == Some(false)) { return true; }
-        roads.spots(at, p.along, &mut spots);
+        roads.spots(at, p.along, p.seen, &mut spots);
         !spots.is_empty() && spots.iter().all(|s| roads.ways[s.way].kind == Kind::Tunnel && surfaces(s.middle).is_some_and(|[low, high]| high - low < 2.))
     }).count();
     last.len() >= LAST / 2 && bad * 5 > last.len() * 4
+}
+
+/// Metres right of the middle of the nearest lane, for a car at the origin that
+/// drives `along`.
+#[cfg(test)]
+pub fn aside(ways: &[Way], along: DVec2, seen: [u8; 2]) -> Option<f64> {
+    let roads = Roads::new(ways, &[Place { at: DVec2::ZERO, along, fix: true, seen }]);
+    roads.pieces.iter().filter_map(|p| {
+        let (s, turn) = (-p.a.dot(p.along), p.along.dot(along));
+        if !(-2. ..p.length + 2.).contains(&s) || turn.abs() < 0.8 { return None; }
+        Some(ways[p.way].lane(turn > 0., -p.a.dot(DVec2::new(along.y, -along.x)), seen).1)
+    }).min_by(|a, b| a.abs().total_cmp(&b.abs())).filter(|off| off.abs() < 20.)
 }
 
 #[cfg(test)]

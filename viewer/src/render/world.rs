@@ -8,7 +8,7 @@
 use crate::analysis::geo::GeoFrame;
 use crate::analysis::pose::{PoseSample, Poses};
 use crate::analysis::route::{geographic, local_position, Fix};
-use crate::log::Log;
+use crate::log::{model::Lanes, Log};
 use crate::render::lift::{Grade, FIELD};
 use crate::render::light::Lighting;
 use crate::render::renderer::Renderer;
@@ -199,6 +199,7 @@ pub struct Moment<'a> {
     pub astray: Vec2,
     /// Metres per second.
     pub speed: Option<f64>,
+    pub lanes: &'a Lanes,
     /// `route` goes on: tiles may come early, though nothing else may tell.
     pub known: bool,
 }
@@ -217,6 +218,22 @@ struct Matched {
     lost: bool,
 }
 
+/// How many lanes the car sees to its left and right.
+fn beside(lanes: &Lanes, time: f64) -> [u8; 2] {
+    let Some(i) = lanes.packets.index_at(time).filter(|i| time - lanes.packets.time(*i) < 1.) else { return [0; 2] };
+    /// Metres ahead, where all of them are in sight.
+    const AHEAD: f32 = 6.;
+    let mut at: Vec<f32> = lanes.packets.items(i).iter().filter_map(|l| {
+        let w = lanes.lines(l)[0].windows(2).find(|w| (w[0].x..=w[1].x).contains(&AHEAD))?;
+        Some(-(w[0].y + (w[1].y - w[0].y) * (AHEAD - w[0].x) / (w[1].x - w[0].x).max(1e-3)))
+    }).filter(|x| x.abs() > 2. && x.abs() < 12.).collect();
+    at.sort_by(f32::total_cmp);
+    // Reported twice where one splits.
+    at.dedup_by(|b, a| *b - *a < 2. && (*b > 0.) == (*a > 0.));
+    let right = at.iter().filter(|x| **x > 0.).count();
+    [at.len() - right, right].map(|n| n.min(4) as u8)
+}
+
 /// The way here, [`track::STEP`] apart, without what came before a gap.
 fn places(scene: &Moment, place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place> {
     /// Seconds after which a fix no longer counts, while driving.
@@ -231,13 +248,13 @@ fn places(scene: &Moment, place: impl Fn(f64, f64) -> DVec2) -> Vec<track::Place
     let mut metres = pose.meters;
     let mut last = place(pose.east, pose.north);
     let (s, c) = (pose.heading - scene.geo.map_rotation()).sin_cos();
-    out.push(track::Place { at: last, along: DVec2::new(c, s), fix: near(pose.time) });
+    out.push(track::Place { at: last, along: DVec2::new(c, s), fix: near(pose.time), seen: beside(scene.lanes, pose.time) });
     for p in poses[..end].iter().rev() {
         if pose.meters - p.meters > track::BACK { break; }
         if metres - p.meters >= track::STEP {
             let at = place(p.east, p.north);
             if (last - at).length() > 0.5 {
-                out.push(track::Place { at, along: (last - at).normalize(), fix: near(p.time) });
+                out.push(track::Place { at, along: (last - at).normalize(), fix: near(p.time), seen: beside(scene.lanes, p.time) });
                 (metres, last) = (p.meters, at);
             }
         }
@@ -300,15 +317,6 @@ impl World {
     pub fn made_up(r: &Renderer, store: impl map_runtime::MapSource + 'static) -> Self {
         let map = Map::new(Box::new(store), Select::Channel("rolling".into()), Budget::default(), Decoder::inline(1e3));
         Self { dressed: true, ..Self::new(r, map) }
-    }
-
-    /// What it knows of the car's place, to read.
-    #[cfg(all(test, feature = "native"))]
-    pub fn tell(&self) -> String {
-        let s = self.map.stats();
-        let m = self.matched.as_ref();
-        format!("GPS off {:.1?} m  level {:.1?}  field {}  covered {:.2}  towns {}  waiting {} of {:?}", m.and_then(|m| m.off).map(|o| [o.x, o.y]), m.and_then(|m| m.level),
-            self.field.is_some(), self.enclosed(), self.towns.0.len(), s.waiting, self.draw.iter().map(|t| t.z).max())
     }
 
     /// Where on the map the car stands: radians, and metres above the ellipsoid.

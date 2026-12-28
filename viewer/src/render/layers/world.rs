@@ -78,7 +78,7 @@ impl SceneLayer for WorldLayer {
         self.opening.dress(&mut world);
         world.lean(self.patience.level > 0);
         let astray = r.scenery.astray();
-        let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
+        let scene = geo.as_ref().map(|geo| Moment { geo, poses: f.poses, route: &f.log.route, pose: f.pose.filter(|p| p.heading.is_finite()), astray, lanes: &f.log.lanes, speed: f.log.speed.sample(f.time).map(|v| f64::from(*v) / 3.6), known: f.seekable && !cfg!(feature = "capture") });
         let mut changed = world.update(r, scene, now);
         // Paused, or where the map just came, nobody watches it move.
         if let Some(off) = world.off() { changed |= r.scenery.steer(off, !f.playing && f.seekable || !r.mapped_before); }

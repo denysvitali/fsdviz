@@ -152,9 +152,9 @@ impl Course {
             assert!(up.abs() < 1.2, "{up:.1} m too high at {t} s, {miss:.1} off");
             let side = r.lift.grade.tilt()[2][1];
             assert!(side.abs() < 0.15, "leans by {side:.2} at {t} s");
-            // Along a straight road nothing says how far.
+            // Along a straight road nothing says how far, and a bend shows it.
             let aside = miss.dot(DVec2::new(along.y, -along.x));
-            assert!(!settled || aside.abs() < 1.9, "{aside:.1} m to the right at {t} s");
+            assert!(!settled || aside.abs() < if self.line.len() > 2 { 2. } else { 0.8 }, "{aside:.1} m to the right at {t} s");
         };
         stage.rest(4.);
         let last = self.length() / 10. - 2.;
