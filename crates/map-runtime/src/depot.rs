@@ -105,6 +105,13 @@ struct Task {
     span: Option<Span>,
 }
 
+enum Work {
+    Disk(Task),
+    Rejected(Task),
+    Download(Task),
+    Range(Span, Vec<Task>),
+}
+
 impl Job {
     /// 0 for what is needed now.
     fn rank(&self) -> usize {
@@ -346,8 +353,10 @@ impl Shared {
         }
     }
 
-    /// The next job of a stage, with whether somebody wants its bytes.
-    fn next(&self, stage: Stage) -> Option<Task> {
+    /// Claim a whole range under the queue lock. If a worker took just
+    /// the first frame, a second one could take its neighbour before the
+    /// first got back to the queue, splitting an already contiguous run.
+    fn next(&self, stage: Stage) -> Option<Work> {
         let mut queue = self.lock();
         loop {
             if queue.closed {
@@ -359,9 +368,18 @@ impl Shared {
                 }
                 while let Some(path) = queue.lanes[stage as usize][rank].pop_front() {
                     let Some(job) = queue.jobs.get_mut(&path).filter(|j| j.stage == stage && !j.running && j.rank() == rank) else { continue };
-                    let found = job.take(path);
-                    queue.ahead += usize::from(stage == Stage::Net && rank == 1);
-                    return Some(found);
+                    let task = job.take(path);
+                    if stage == Stage::Disk { return Some(Work::Disk(task)); }
+                    queue.ahead += rank;
+                    if self.cached_only.load(Ordering::Relaxed) || queue.quarantined(&task.path)
+                        || task.span.as_ref().is_some_and(|span| span.bytes.len() > task.max as usize) {
+                        return Some(Work::Rejected(task));
+                    }
+                    let Some(mut span) = task.span.clone() else { return Some(Work::Download(task)) };
+                    let limit = self.net.as_ref().expect("network worker").batch_limit();
+                    let mut group = queue.neighbours(&mut span, task.wanted, limit);
+                    group.push(task);
+                    return Some(Work::Range(span, group));
                 }
             }
             queue = self.wake.wait(queue).unwrap_or_else(PoisonError::into_inner);
@@ -369,13 +387,20 @@ impl Shared {
     }
 
     fn work(&self, stage: Stage) {
-        while let Some(task) = self.next(stage) {
-            match stage {
-                Stage::Disk => {
+        while let Some(work) = self.next(stage) {
+            match work {
+                Work::Disk(task) => {
                     let fetched = self.on_disk(&task.path, task.max, task.wanted);
                     self.finish(stage, task, fetched);
                 }
-                Stage::Net => self.download(task),
+                Work::Rejected(task) => self.finish(stage, task, Some(Fetched::Failed)),
+                Work::Download(task) => {
+                    let net = self.net.as_ref().expect("network worker");
+                    let answer = net.get(&task.path, task.max, &task.stop);
+                    let result = self.accept(&task.path, answer);
+                    self.finish(stage, task, Some(result));
+                }
+                Work::Range(span, group) => self.download(span, group),
             }
         }
     }
@@ -442,20 +467,9 @@ impl Shared {
         self.cached_only.load(Ordering::Relaxed).then_some(Fetched::Failed)
     }
 
-    /// From the network into the cache.
-    fn download(&self, task: Task) {
+    /// Fetch outside the queue lock and verify each frame independently.
+    fn download(&self, span: Span, mut group: Vec<Task>) {
         let net = self.net.as_ref().expect("network worker");
-        if self.cached_only.load(Ordering::Relaxed) || self.lock().quarantined(&task.path)
-            || task.span.as_ref().is_some_and(|span| span.bytes.len() > task.max as usize) {
-            return self.finish(Stage::Net, task, Some(Fetched::Failed));
-        }
-        let Some(mut span) = task.span.clone() else {
-            let answer = net.get(&task.path, task.max, &task.stop);
-            let result = self.accept(&task.path, answer);
-            return self.finish(Stage::Net, task, Some(result));
-        };
-        let mut group = self.lock().neighbours(&mut span, task.wanted, net.batch_limit());
-        group.push(task);
         let answer = net.range(&span, || self.cached_only.load(Ordering::Relaxed) || group.iter().all(|t| t.stop.load(Ordering::Relaxed)));
         if group.len() == 1 {
             let task = group.pop().unwrap();
