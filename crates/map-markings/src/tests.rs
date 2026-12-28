@@ -214,3 +214,36 @@ fn arrows_align_with_detected_lane_lines() {
         assert!((got - want).abs() < 0.45, "got {ys:?}, want ~{want}");
     }
 }
+
+#[test]
+fn swiss_mapped_arrows_clear_stop_lines_and_use_open_heads() {
+    let mut r = road(&[[0., 0.], [50., 0.]]);
+    r.oneway = true;
+    r.lanes = 2;
+    r.forward = 2;
+    r.width = 6.4;
+    r.turns = ["through", "right"].map(Into::into).to_vec();
+    let roads = town(vec![r], vec![Site { signals: true, zebra: true, ..site(0, 42.) }]);
+    let mut inp = inputs(Country::CH);
+    // Add a mapped traffic signal stop bar well upstream of the crossing (at x = 35).
+    inp.features.push(Feature {
+        id: Id(10),
+        source: 0,
+        evidence: Evidence::Mapped,
+        tags: [("highway", "traffic_signals")].into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        geometry: Geometry::Point(P::new(35., 0.)),
+    });
+    let m = build(&inp, &roads);
+    check(&m, &roads);
+    let stop_x = of(&m, Marking::Stop).iter().map(|p| p.polygon.bounds()[0].x).fold(f64::INFINITY, f64::min);
+    let arrows = of(&m, Marking::Arrow);
+    assert_eq!(arrows.len(), 2, "{arrows:?}");
+    for a in &arrows {
+        let [_, hi] = a.polygon.bounds();
+        // Arrow tip must sit cleanly upstream of the stop bar, never overlapping it.
+        assert!(hi.x < stop_x - 3.5, "arrow {hi:?} too close to stop {stop_x}");
+    }
+    // Swiss mapped through arrow is 6.0 m long (vs 5.4 m non-CH arrow).
+    let max_len = arrows.iter().map(|a| a.polygon.bounds()[1].x - a.polygon.bounds()[0].x).fold(0., f64::max);
+    assert!(max_len > 5.8, "expected Swiss 6 m arrow, got {max_len:.2}");
+}

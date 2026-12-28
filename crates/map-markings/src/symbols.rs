@@ -4,34 +4,35 @@ use map_core::{geom, Country, Polygon, Shape};
 
 /// One lane arrow of 5.4 m, seen in the direction of travel. `turns` as tagged.
 pub fn arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
-    let quad = |a: [f64; 2], b: [f64; 2]| {
-        let (d, n) = ([b[0] - a[0], b[1] - a[1]], (b[0] - a[0]).hypot(b[1] - a[1]));
-        let side = [-d[1] / n * 0.095, d[0] / n * 0.095];
-        spot.polygon(&[[a[0] + side[0], a[1] + side[1]], [a[0] - side[0], a[1] - side[1]], [b[0] - side[0], b[1] - side[1]], [b[0] + side[0], b[1] + side[1]]])
-    };
+    let straight = turns.split(';').any(|t| t.trim() == "through");
     let mut parts = vec![];
+    if straight {
+        parts.push(spot.rectangle([-2.65, 0.85], [-0.095, 0.095]));
+        parts.push(spot.polygon(&[[2.75, 0.], [0.78, 0.43], [0.78, -0.43]]));
+    }
     for turn in turns.split(';') {
-        let left = match turn.trim() {
-            "through" => {
-                parts.push(quad([-2.65, 0.], [0.8, 0.]));
-                parts.push(spot.polygon(&[[2.75, 0.], [0.78, 0.43], [0.78, -0.43]]));
-                continue;
-            }
+        let side = match turn.trim() {
             t if t.ends_with("left") => 1.,
             t if t.ends_with("right") => -1.,
             _ => continue,
         };
-        parts.push(quad([-2.65, 0.], [-0.55, 0.]));
-        parts.push(quad([-0.62, 0.], [0.36, 0.24 * left]));
-        parts.push(spot.polygon(&[[1.61, 0.94 * left], [0.92, -0.07 * left], [-0.12, 0.53 * left]]));
+        let (stem, head): (&[[f64; 2]], [[f64; 2]; 3]) = if straight {
+            (&[[-0.95, 0.], [-0.62, 0.], [0.36, 0.56], [0.22, 0.69]],
+             [[1.25, 0.94], [0.56, 0.16], [-0.04, 0.78]])
+        } else {
+            (&[[-2.65, -0.095], [-0.55, -0.095], [0.55, 0.19], [0.43, 0.36], [-0.58, 0.095], [-2.65, 0.095]],
+             [[1.61, 0.94], [0.81, 0.03], [0.16, 0.65]])
+        };
+        parts.push(spot.polygon(&stem.iter().map(|&[x, y]| [x, y * side]).collect::<Vec<_>>()));
+        parts.push(spot.polygon(&head.map(|[x, y]| [x, y * side])));
     }
     Shape::union(parts).0
 }
 
-/// Swiss arrows have open heads. A turn alone bends at the end of
+/// Swiss arrows have open heads. A turn alone bends smoothly at the end of
 /// the shaft, while an optional turn branches off halfway along it.
 pub fn swiss_arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
-    let straight = turns.split(';').any(|t| t == "through");
+    let straight = turns.split(';').any(|t| t.trim() == "through");
     let mut parts = vec![];
     if straight {
         parts.push(spot.polygon(&[
@@ -40,15 +41,21 @@ pub fn swiss_arrow(turns: &str, spot: Spot) -> Vec<Polygon> {
         ]));
     }
     for t in turns.split(';') {
-        let side = match t { "left" => 1., "right" => -1., _ => continue };
-        let points = if straight {
-            [[-1.7, 0.], [-1.35, 0.], [0.4, 0.78], [-0.1, 0.23], [0.27, 0.39], [1.38, 1.30],
-             [-0.48, 0.91], [-0.73, 0.72], [0.28, 0.88]]
-        } else {
-            [[-3., -0.09], [1., -0.09], [2.35, 0.22], [1.86, -0.38], [2.86, 0.48],
-             [1.05, 0.48], [2.03, 0.31], [0.98, 0.09], [-3., 0.09]]
+        let side = match t.trim() {
+            t if t.ends_with("left") => 1.,
+            t if t.ends_with("right") => -1.,
+            _ => continue,
         };
-        parts.push(spot.polygon(&points.map(|[x, y]| [x, y * side])));
+        let points: &[[f64; 2]] = if straight {
+            &[[-0.80, 0.], [-0.50, 0.], [0.55, 0.80], [0.11, 0.26], [0.21, 0.15],
+              [1.10, 1.35], [-0.30, 0.77], [-0.20, 0.65], [0.43, 0.94]]
+        } else {
+            &[[-3., -0.09], [-0.50, -0.09], [0.55, 0.08], [1.46, 0.59],
+              [1.20, 0.07], [1.32, -0.02], [2.15, 1.25],
+              [0.64, 0.69], [0.76, 0.58], [1.34, 0.73],
+              [0.45, 0.24], [-0.54, 0.09], [-3., 0.09]]
+        };
+        parts.push(spot.polygon(&points.iter().map(|&[x, y]| [x, y * side]).collect::<Vec<_>>()));
     }
     Shape::union(parts).0
 }
@@ -111,6 +118,18 @@ mod tests {
         assert_eq!(reach("slight_right")[2], -0.94);
         assert_eq!(reach("through;right")[1..3], [2.75, -0.94]);
         assert!(arrow("none", EAST).is_empty());
+    }
+
+    #[test]
+    fn swiss_arrows_cover_turn_variants_with_one_stem() {
+        for turns in ["through", "left", "right", "slight_left", "slight_right", "through;left", "through;right", "left;right", "slight_left;right"] {
+            let polys = swiss_arrow(turns, EAST);
+            assert_eq!(polys.len(), 1, "{turns}: expected one connected polygon, got {}", polys.len());
+            assert!(polys[0].area() > 1.0, "{turns}: area {}", polys[0].area());
+        }
+        let [lo, hi] = Shape(swiss_arrow("slight_left;right", EAST)).bounds();
+        assert!((lo.y + hi.y).abs() < 1e-6, "symmetric fork: lo={lo} hi={hi}");
+        assert!(hi.y > 1.0 && lo.y < -1.0, "fork reaches both sides: lo={lo} hi={hi}");
     }
 
     #[test]

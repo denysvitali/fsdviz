@@ -23,10 +23,14 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
     for c in 0..patch.cols {
         let left = metres(c, patch.cols);
         if left.abs() > width / 2. - 0.45 { continue; }
-        for r in 3..patch.rows.saturating_sub(43) {
+        for r in 10..patch.rows.saturating_sub(43) {
             if ink.at(r, c) < 0.55 { continue; }
-            for slope in [-0.12, -0.08, -0.04, 0., 0.04, 0.08, 0.12] {
+            for slope in [-0.20, -0.16, -0.12, -0.08, -0.04, 0., 0.04, 0.08, 0.12, 0.16, 0.20] {
                 let at = |x: f64, y: f64| ink.between(r as f64 + x, c as f64 + slope * x + y);
+                // Real arrows sit alone on bare asphalt, never on a continuous line or kerb.
+                let line_behind = (-2..=2).any(|dy| at(-5., f64::from(dy)) > 0.45)
+                    && (-3..=3).any(|dy| at(-10., f64::from(dy)) > 0.45);
+                if at(-4., 0.) > 0.35 || at(-8., 0.) > 0.35 || line_behind { continue; }
                 // A thin stem with bare asphalt on either side. A dash
                 // alone won't pass the separate arrowhead test below.
                 let stem = |x| at(x, 0.) - at(x, -4.).max(at(x, 4.));
@@ -47,7 +51,8 @@ pub fn find(patch: &Patch, width: f64, yellow: bool) -> Vec<Arrow> {
                         sum / 4.
                     };
                     let head = wing(-1.).min(wing(1.));
-                    let through = body > 0.62 && head > 0.46 && sample(0.92, 0.) > 0.35;
+                    let clear_tip = r + length as usize + 5 >= patch.rows || at(length + 5., 0.) < 0.35;
+                    let through = body > 0.62 && head > 0.46 && sample(0.92, 0.) > 0.35 && clear_tip;
                     // A branch leaves the stem, then flares at the tip.
                     let branch = |side: f64, start: f64| {
                         let mut best = 0f32;
@@ -122,5 +127,28 @@ mod tests {
         }
         let dash = Patch::sample([7., 4.], |x, y| Some([if x.abs() < 3. && y.abs() < 0.11 { 225. } else { 115. }; 3]));
         let hits = find(&dash, 3., false); assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn continuous_lines_are_not_arrows_and_curved_approaches_are_found() {
+        // A continuous solid lane divider meeting a branching white stop bar must not fire.
+        let line = Patch::sample([8., 4.], |x, y| {
+            let divider = y.abs() < 0.09;
+            let bar = (x - 1.5).abs() < 0.35 && (0. ..1.5).contains(&y);
+            Some([if divider || bar { 225. } else { 115. }; 3])
+        });
+        let hits = find(&line, 3.5, false);
+        assert!(hits.is_empty(), "continuous line fired: {hits:?}");
+
+        // A through arrow on a gently curving approach (~10 deg / slope 0.16) is detected.
+        let curved = Patch::sample([8., 4.], |x, y| {
+            let y = y - 0.16 * x;
+            let shaft = (-2.6..0.8).contains(&x) && y.abs() < 0.11;
+            let tip = (0.8..2.6).contains(&x) && (y.abs() - (2.6 - x) * 0.22).abs() < 0.12;
+            Some([if shaft || tip { 225. } else { 115. }; 3])
+        });
+        let hits = find(&curved, 3.5, false);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].turns, "through");
     }
 }
