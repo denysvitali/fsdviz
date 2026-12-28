@@ -635,7 +635,7 @@ impl MapRenderer {
             runs: vec![Run { vertices: 3, rgb: 0, ..Default::default() }],
         };
         let meshes = [Material::Asphalt, Material::Wall, Material::Facade].map(|m| (m, triangle(m as i32)));
-        let copy = |i: i32| mesh::Copy { at: [i * 900, 9000, 0], yaw: 0, height: 0, width: 0 };
+        let copy = |i: i32| mesh::Copy { at: [i * 900, 9000, 0], yaw: 0, height: 0, width: 0, crown: 0 };
         let copies: Vec<_> = MODELS.iter().map(|m| (*m, (0..9).map(copy).collect())).collect();
         let tile = Packed::new(id, 0, meshes.to_vec(), &copies);
         while self.upload(&tile).is_none() {}

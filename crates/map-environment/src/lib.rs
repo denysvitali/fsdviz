@@ -183,7 +183,7 @@ impl Site<'_> {
 }
 
 fn prop(model: map_core::Model, at: P, yaw: f64, [height, width]: [f64; 2], evidence: map_core::Evidence) -> Prop {
-    Prop { model, at, yaw, height, width, evidence, foot: None }
+    Prop { model, at, yaw, height, width, evidence, foot: None, crown: 0. }
 }
 
 #[cfg(test)]

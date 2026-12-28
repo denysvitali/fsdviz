@@ -51,7 +51,7 @@ mod tests {
 
     #[test]
     fn a_tile_survives_the_way_from_the_worker() {
-        let copies = vec![Copy { at: [500, 900, 0], yaw: 0, height: 0, width: 0 }; 60];
+        let copies = vec![Copy { at: [500, 900, 0], yaw: 0, height: 0, width: 0, crown: 0 }; 60];
         for instances in [vec![], vec![(Model::Lamp, copies)]] {
             let meshes = vec![(Material::Grass, quad([0, 10_000, 10_000, 0], [0, 65536]))];
             let piece = Piece::build(Tile { id: TILE, base_cm: 27_000, meshes, instances });

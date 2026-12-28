@@ -36,7 +36,7 @@ map inspect 16/34397/23314
 
 Sources, earlier work and the store go to `~/.cache/fsdviz-maps`, or `FSDVIZ_MAP_CACHE`. Never keep them in the checkout. `map fixture` builds a made-up town without any download. A build redoes a unit when its sources or the compiler changed.
 
-Trees come from laser scans where `scan` in the region file names one: [scan.rs](../crates/map-ingest/src/scan.rs) keeps a half-metre raster of each square kilometre and finds the crowns in it. Along the Lugano waterfront four in five of the hand-checked pilot's trees have one within 2.5 m, with a median height error of 0.4 m. What a scan covers gets no guessed trees.
+Trees come from laser scans where `scan` in the region file names one: [scan.rs](../crates/map-ingest/src/scan.rs) keeps a half-metre raster of each square kilometre and finds the crowns in it. Along the Lugano waterfront four in five of the hand-checked pilot's trees have one within 2.5 m, with a median height error of 0.4 m. What a scan covers gets no guessed trees. A tree that is green in winter with a wide, shallow crown on a bare trunk becomes an umbrella pine (`umbrella` in [plants.rs](../crates/map-environment/src/plants.rs)), some 250 of 42,000 around Lugano. That goes by shape alone: no mapped species confirms it there. Such a copy is a conifer with `Instances.crown`, so older viewers still show a tree.
 
 [map-environment](../crates/map-environment/src/lib.rs) furnishes streets by rule, the same in every town:
 

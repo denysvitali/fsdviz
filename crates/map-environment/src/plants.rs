@@ -49,6 +49,16 @@ fn size(f: &Feature, model: Model, genus: &str, seed: u64) -> [f64; 2] {
     [height, crown.unwrap_or(height * ratio).clamp(0.6, 26.)]
 }
 
+/// Up to the leaves of a tree that a scan shows as an umbrella: green in winter,
+/// with a wide and shallow crown on a bare trunk, as stone pines grow.
+fn umbrella(f: &Feature, [height, width]: [f64; 2]) -> Option<f64> {
+    /// Returns of the laser, which bare planes don't reach and conifers mostly do.
+    const EVERGREEN: f64 = 55.;
+    let foot = length(f, "scan:foot")?;
+    let deep = height - foot;
+    (f.tag("scan:shine")?.parse::<f64>().ok()? >= EVERGREEN && height > 9. && foot > 0.5 * height && width > 0.5 * height && deep < 0.75 * width).then_some(foot)
+}
+
 fn scanned(f: &Feature) -> bool {
     f.is("scan", "yes")
 }
@@ -110,6 +120,7 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         out.push(prop(model, at, chance(seed, 9) * TAU, [height, room], evidence));
     };
     let scan = Scan::new(site);
+    let mut umbrellas: Vec<(P, f64)> = vec![];
     let mut rows = Points::default();
     for f in &site.inputs.features {
         let Geometry::Point(p) = f.geometry else { continue };
@@ -125,9 +136,18 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
             place(at, seed, Model::Shrub, [h, h * 1.15], f.evidence);
             continue;
         }
-        let (model, genus) = kind(f).unwrap_or((Model::TreeBroadleaf, String::new()));
+        let known = kind(f);
+        let (mut model, genus) = known.clone().unwrap_or((Model::TreeBroadleaf, String::new()));
         // The map knows the species, the scan how it has grown.
-        let grown = scan.trees.within(p, 2.5).min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p))).filter(|_| f.tag("height").is_none()).map(|(_, i)| scan.size(i));
+        let found = scan.trees.within(p, 2.5).min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p))).filter(|_| f.tag("height").is_none()).map(|(_, i)| i);
+        let grown = found.map(|i| scan.size(i));
+        if let (Some(i), Some(size)) = (found, grown) {
+            // Unless the map says it is something else.
+            if let Some(crown) = umbrella(scan.features[i as usize], size).filter(|_| known.as_ref().is_none_or(|k| k.0 == Model::TreeConifer)) {
+                model = Model::TreeConifer;
+                umbrellas.push((at, crown));
+            }
+        }
         place(at, seed, model, grown.unwrap_or_else(|| size(f, model, &genus, seed)), f.evidence);
     }
     for (i, f) in scan.features.iter().enumerate() {
@@ -146,8 +166,10 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         if chance(seed, 3) >= thin { continue; }
         rows.push(at, 0);
         if !site.owns_near(at) || taken.any(at, 0.7) { continue; }
-        let model = kind(f).map_or(Model::TreeBroadleaf, |k| k.0);
+        let crown = umbrella(f, [height, width]);
+        let model = if crown.is_some() { Model::TreeConifer } else { kind(f).map_or(Model::TreeBroadleaf, |k| k.0) };
         place(at, seed, model, [height, width * (1. + 0.5 * (1. - thin))], Evidence::Measured);
+        umbrellas.extend(crown.map(|c| (at, c)));
     }
     for f in &site.inputs.features {
         let Geometry::Line(nodes) = &f.geometry else { continue };
@@ -166,6 +188,9 @@ pub fn props(site: &Site, out: &mut Vec<Prop>) {
         }
     }
     fill(site, &scan, |p, r| mapped.any(p, r) || rows.any(p, r), |p, r| taken.any(p, r), &mut place);
+    for (at, crown) in umbrellas {
+        if let Some(p) = out.iter_mut().find(|p| p.at == at && p.model == Model::TreeConifer) { p.crown = crown; }
+    }
 }
 
 /// What grows in an area, and its share of the lattice's cells beside a road.

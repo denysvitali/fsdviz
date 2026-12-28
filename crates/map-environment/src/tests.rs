@@ -410,6 +410,10 @@ fn a_scan_replaces_guesses_and_sizes_mapped_trees() {
     for (i, (p, h)) in [([-119., -131.], "16.5"), ([-190., -60.], "9.5"), ([60., 0.], "8")].into_iter().enumerate() {
         add(&mut inputs, 1000 + i as u64, &tree(h), Geometry::Point(P::from(p)));
     }
+    // Bare in winter, with leaves almost to the ground, and a stone pine.
+    for (i, (x, foot, shine)) in [(-210., "7.5", "28"), (-220., "2", "70"), (-230., "7.5", "70")].into_iter().enumerate() {
+        add(&mut inputs, 1020 + i as u64, &[("natural", "tree"), ("scan", "yes"), ("height", "12"), ("diameter_crown", "9"), ("scan:foot", foot), ("scan:shine", shine)], Geometry::Point(P::new(x, -60.)));
+    }
     add(&mut inputs, 1010, &[("scan:coverage", "tree")], area(-500., -500., 1000., 1000.));
     let (_, env) = build_town(&inputs, 0.);
     let near = |x, y| env.props.iter().filter(|p| p.at.distance(P::new(x, y)) < 2. && p.height > 3.).collect::<Vec<_>>();
@@ -418,6 +422,8 @@ fn a_scan_replaces_guesses_and_sizes_mapped_trees() {
     let [measured] = near(-190., -60.)[..] else { panic!("{:?}", near(-190., -60.)) };
     assert_eq!((measured.height, measured.evidence), (9.5, Evidence::Measured));
     assert!(near(60., 0.).is_empty());
+    let pines: Vec<_> = env.props.iter().filter(|p| p.crown > 0.).collect();
+    assert!(matches!(pines[..], [p] if p.at.distance(P::new(-230., -60.)) < 2. && p.crown == 7.5 && p.model == Model::TreeConifer), "{pines:?}");
     // The mapped forest stays bare where the scan saw no trees.
     let trees = env.props.iter().filter(|p| matches!(p.model, Model::TreeBroadleaf | Model::TreeConifer));
     assert!(trees.filter(|p| (60. ..180.).contains(&p.at.x) && (200. ..290.).contains(&p.at.y)).count() == 0);

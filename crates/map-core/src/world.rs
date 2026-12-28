@@ -237,6 +237,8 @@ pub struct Prop {
     pub evidence: Evidence,
     /// Its foot, metres above sea level. On the ground if none.
     pub foot: Option<f64>,
+    /// Up to the leaves of an umbrella-shaped tree, else 0.
+    pub crown: f64,
 }
 
 /// A wall, fence or the coping of a quay.

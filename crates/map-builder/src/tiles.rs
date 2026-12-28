@@ -371,7 +371,7 @@ impl<'a> World<'a> {
             let raise = if walks.is_some_and(|w| w.contains(p.at)) { RAISED } else { 0. } + cut.map_or(0., |c| self.ground.cuts[c.0].at(self.ground, p.at) - surface.at(p.at));
             copies.entry(p.model as i32).or_default().push(Copy {
                 at: local.at(p.at, p.foot.unwrap_or_else(|| surface.at(p.at) + raise)), yaw: (p.yaw * 1000.).round() as i32,
-                height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32,
+                height: (p.height * 1000.).round() as i32, width: (p.width * 1000.).round() as i32, crown: (p.crown * 1000.).round() as i32,
             });
         }
         pack(local, meshes, copies)

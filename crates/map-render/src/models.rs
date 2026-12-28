@@ -49,13 +49,16 @@ pub const MODELS: [Model; 33] = [
     Model::Fountain, Model::DrinkingFountain, Model::Kiosk, Model::PostBox, Model::StreetCabinet, Model::Drain, Model::Manhole,
     Model::LampSuspended, Model::LampWall, Model::Lantern, Model::Mast, Model::BusStop, Model::AdvertisingColumn, Model::ParkingMeter,
 ];
+/// Follows them: a conifer whose copy says that its crown is an umbrella.
+pub const UMBRELLA: usize = MODELS.len();
 /// How many forms each comes in, so that neighbours differ.
-const FORMS: [usize; MODELS.len()] = {
-    let mut out = [1; MODELS.len()];
+const FORMS: [usize; UMBRELLA + 1] = {
+    let mut out = [1; UMBRELLA + 1];
     out[Model::TreeBroadleaf as usize - 1] = 4;
     out[Model::TreeConifer as usize - 1] = 3;
     out[Model::Shrub as usize - 1] = 2;
     out[Model::TreePalm as usize - 1] = 2;
+    out[UMBRELLA] = 2;
     out
 };
 pub const COUNT: usize = {
@@ -78,10 +81,10 @@ pub const PIXELS: [f32; LODS] = [130., 44., 15., 1.3];
 /// Which form a copy takes, by its size in metres and a random number.
 pub fn form(model: usize, width: f32, seed: u32) -> usize {
     let first: usize = FORMS[..model].iter().sum();
-    first + match MODELS[model] {
+    first + match MODELS.get(model) {
         // Leaves don't grow with the tree: a large one has more.
-        Model::TreeBroadleaf if width > 9. => 3,
-        Model::TreeBroadleaf => seed as usize % 3,
+        Some(Model::TreeBroadleaf) if width > 9. => 3,
+        Some(Model::TreeBroadleaf) => seed as usize % 3,
         _ => seed as usize % FORMS[model],
     }
 }
@@ -143,10 +146,11 @@ pub struct Library {
 impl Library {
     pub fn new() -> Self {
         let mut out = Self { vertices: vec![], indices: vec![], parts: vec![] };
-        for (model, form) in MODELS.into_iter().zip(FORMS).flat_map(|(m, n)| (0..n).map(move |i| (m, i))) {
+        for (index, form) in FORMS.into_iter().enumerate().flat_map(|(m, n)| (0..n).map(move |i| (m, i))) {
+            let model = MODELS.get(index).copied().unwrap_or(Model::TreeConifer);
             out.parts.push(std::array::from_fn(|lod| {
                 let mut m = Mesh::default();
-                m.build(model, form, lod);
+                if index == UMBRELLA { m.umbrella(form, lod); } else { m.build(model, form, lod); }
                 // Trees in one draw rather than two.
                 if grows(model) { m.holed = std::mem::take(&mut m.solid).into_iter().chain(std::mem::take(&mut m.holed)).collect(); }
                 let part = Part { first: out.indices.len() as u32, solid: m.solid.len() as u32, holed: m.holed.len() as u32 };
@@ -485,6 +489,24 @@ impl Mesh {
         }
     }
 
+    /// A flat cushion of needles on limbs that fan out from a bare trunk.
+    fn umbrella(&mut self, form: usize, lod: usize) {
+        let random = &mut Random(977 + form as u64);
+        let crown = [Crown { low: 0.63, wide: 0.44, lumps: 0.12, size: 0.115 }, Crown { low: 0.59, wide: 0.43, lumps: 0.17, size: 0.125 }][form];
+        let sprays = crown.sprays([300, 110, 40, 12][lod], 300, random);
+        for (i, c) in sprays.iter().enumerate() { self.spray(c, 4 + (i % 2) as u8, shaded(PINE, random)); }
+        let sides = [9, 6, 4, 3][lod];
+        let bark = 0x775c4b;
+        let bend = Vec3::new(random.range(-0.05, 0.05), 0., random.range(-0.05, 0.05));
+        let fork = Vec3::Y * (crown.low * 0.78) + bend;
+        self.limb(&[Vec3::Y * -0.02, Vec3::Y * 0.02, Vec3::Y * 0.28 + bend * 0.8, fork, fork + Vec3::Y * 0.14], &[0.05, 0.041, 0.035, 0.031, 0.008], sides, bark);
+        if lod > 1 { return; }
+        for c in &sprays[..[16, 7][lod]] {
+            let to = Vec3::new(c.at.x * 0.8, c.at.y.min(0.86) * 0.97, c.at.z * 0.8);
+            self.branch([fork - Vec3::Y * random.range(0., 0.06), to], [0.017, 0.004], -0.035, sides / 2 + 1, bark, random);
+        }
+    }
+
     fn palm(&mut self, form: usize, lod: usize, random: &mut Random) {
         let bark = 0x7b6b58;
         let bend = Vec3::new(0.04 * form as f32, 0., 0.02);
@@ -509,6 +531,7 @@ const LEAF: u32 = 0x566d46;
 /// By form of broadleaf: plane, lime, chestnut and an old plane.
 const LEAVES_OF: [u32; 4] = [0x566d46, 0x5d6f3f, 0x49643f, 0x5a6d49];
 const NEEDLES: u32 = 0x4b5a43;
+const PINE: u32 = 0x46593c;
 const STEEL: u32 = 0x7b8387;
 const BARKS: [u32; 4] = [0x625b54, 0x69625a, 0x6c6159, 0x625b54];
 /// A usual tree in metres, for what must keep its shape.
@@ -604,7 +627,7 @@ mod tests {
     fn every_model_has_every_level_and_keeps_its_size() {
         let lib = Library::new();
         assert_eq!(lib.parts.len(), COUNT);
-        let models = MODELS.into_iter().zip(FORMS).flat_map(|(m, n)| std::iter::repeat_n(m, n));
+        let models = MODELS.into_iter().chain([Model::TreeConifer]).zip(FORMS).flat_map(|(m, n)| std::iter::repeat_n(m, n));
         for (model, lods) in models.zip(&lib.parts) {
             let [height, width] = usual(model);
             let counts = lods.map(|p| p.solid + p.holed);

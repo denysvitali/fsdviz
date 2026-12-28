@@ -187,6 +187,9 @@ message Instances {
   // Millimetres.
   repeated sint32 height = 6;
   repeated sint32 width = 7;
+  // Up to the lowest leaves of a tree whose crown is an umbrella on a bare
+  // trunk, 0 for others. Empty where all are 0.
+  repeated sint32 crown = 8;
 }
 
 enum Material {

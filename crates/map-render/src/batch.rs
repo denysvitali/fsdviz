@@ -1,6 +1,6 @@
 //! Copies of models: which level of detail each needs, in one list per form of
 //! a model and level for the whole view.
-use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS};
+use crate::models::{form, grows, usual, COUNT, LODS, MODELS, PIXELS, UMBRELLA};
 use crate::lamps::{Kind, Light, REACH};
 use crate::view::{Frustum, Pose};
 use map_format::wire::{put, take};
@@ -80,7 +80,7 @@ impl Copies {
             let plant = grows(*model);
             // Along a Z-order curve neighbours stay together.
             let mut order: Vec<&Copy> = copies.iter().collect();
-            let home = |c: &Copy| site.part([c.at[0], c.at[1]]);
+            let home = |c: &Copy| (*model == Model::TreeConifer && c.crown > 0, site.part([c.at[0], c.at[1]]));
             order.sort_by_cached_key(|c| (home(c), interleave(c.at[0]) | interleave(c.at[1]) << 1));
             let [height, width] = usual(*model).map(|m| (m * 1000.) as i32);
             for part in order.chunk_by(|a, b| home(a) == home(b)).flat_map(|p| p.chunks(CHUNK)) {
@@ -99,7 +99,8 @@ impl Copies {
                 }));
                 let copies = first..out.all.len();
                 let (centre, radius) = sphere(&out.all[copies.clone()]);
-                out.chunks.push((index, Chunk { part: home(part[0]), centre, radius, copies }));
+                let (umbrella, home) = home(part[0]);
+                out.chunks.push((if umbrella { UMBRELLA } else { index }, Chunk { part: home, centre, radius, copies }));
             }
         }
         if out.all.is_empty() { return None; }
@@ -117,11 +118,11 @@ impl Copies {
         for (model, chunk) in self.chunks.iter().filter(|c| hidden >> c.1.part & 1 == 0) {
             // How far the lens is in front of the foot and below the top, as
             // models.rs builds it.
-            let (kind, [metres, share], below) = match MODELS[*model] {
-                Model::Lamp => (Kind::Street, [0.1, 0.8], 0.),
-                Model::LampSuspended => (Kind::Street, [0., 0.], 0.27),
-                Model::LampWall => (Kind::Wall, [0.87, 0.], 0.08),
-                Model::Lantern => (Kind::Lantern, [0., 0.], 0.4),
+            let (kind, [metres, share], below) = match MODELS.get(*model) {
+                Some(Model::Lamp) => (Kind::Street, [0.1, 0.8], 0.),
+                Some(Model::LampSuspended) => (Kind::Street, [0., 0.], 0.27),
+                Some(Model::LampWall) => (Kind::Wall, [0.87, 0.], 0.08),
+                Some(Model::Lantern) => (Kind::Lantern, [0., 0.], 0.4),
                 _ => continue,
             };
             if to.transform_point3(chunk.centre).xz().length() - chunk.radius > REACH { continue; }
@@ -227,7 +228,7 @@ mod tests {
     #[test]
     fn copies_stand_where_the_format_says_and_get_coarser_afar() {
         let id = TileId { z: 16, x: 34397, y: 23314 };
-        let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0 };
+        let copy = |x: i32, y: i32| Copy { at: [x, y, 2500], yaw: 1571, height: 9000, width: 0, crown: 0 };
         let copies: Vec<_> = (0..100).map(|i| copy(i * 650, 60_000 - i * 590)).collect();
         let tile = Copies::new(&Site::new(id, 270.), &[(Model::TreeBroadleaf, copies.clone())]).unwrap();
         assert_eq!((tile.all.len(), tile.chunks.len()), (100, 3));
@@ -242,7 +243,9 @@ mod tests {
         let counts: Vec<_> = (0..LODS).map(|l| lists.lists[..4].iter().map(|f| f[l].len()).sum::<usize>()).collect();
         assert!(counts[0] > 2 && counts[1] > counts[0] && counts.iter().sum::<usize>() > 80, "{counts:?}");
         // A lamp reaches over the street it looks at, west here.
-        let lamp = Copies::new(&Site::new(id, 270.), &[(Model::Lamp, vec![Copy { at: [30_000, 30_000, 2500], yaw: 4712, height: 8000, width: 2000 }])]).unwrap();
+        let lamp = Copies::new(&Site::new(id, 270.), &[(Model::Lamp, vec![Copy { at: [30_000, 30_000, 2500], yaw: 4712, height: 8000, width: 2000, crown: 0 }])]).unwrap();
+        let pines = Copies::new(&Site::new(id, 270.), &[(Model::TreeConifer, vec![copy(0, 0), Copy { crown: 6000, ..copy(900, 0) }])]).unwrap();
+        assert_eq!(pines.chunks.iter().map(|c| c.0).collect::<Vec<_>>(), [Model::TreeConifer as usize - 1, UMBRELLA]);
         let mut lit = vec![];
         lamp.lamps(&tile.pose, 0, &mut lit);
         let off = lit[0].at - Vec3::from(lamp.all[0].foot);

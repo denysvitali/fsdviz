@@ -98,6 +98,8 @@ pub struct Copy {
     /// Millimetres.
     pub height: i32,
     pub width: i32,
+    /// Up to the leaves of an umbrella-shaped tree, else 0.
+    pub crown: i32,
 }
 
 impl Instances {
@@ -111,16 +113,18 @@ impl Instances {
             yaw: column(|c| c.yaw),
             height: column(|c| c.height),
             width: column(|c| c.width),
+            crown: if copies.iter().any(|c| c.crown != 0) { column(|c| c.crown) } else { vec![] },
         }
     }
 
     pub fn decode(&self) -> Result<Vec<Copy>, Error> {
         let n = self.x.len();
-        if [&self.y, &self.h, &self.yaw, &self.height, &self.width].iter().any(|c| c.len() != n) {
+        if [&self.y, &self.h, &self.yaw, &self.height, &self.width].iter().any(|c| c.len() != n) || !self.crown.is_empty() && self.crown.len() != n {
             return Err(Error::Content("instance columns"));
         }
         Ok(sums(&self.x).zip(sums(&self.y)).zip(sums(&self.h)).zip(sums(&self.yaw)).zip(sums(&self.height)).zip(sums(&self.width))
-            .map(|(((((x, y), h), yaw), height), width)| Copy { at: [x, y, h], yaw, height, width }).collect())
+            .zip(sums(&self.crown).chain(std::iter::repeat(0)))
+            .map(|((((((x, y), h), yaw), height), width), crown)| Copy { at: [x, y, h], yaw, height, width, crown }).collect())
     }
 }
 
@@ -160,8 +164,10 @@ mod tests {
 
     #[test]
     fn copies_and_lines_round_trip() {
-        let copies = [Copy { at: [5, 9, -20], yaw: -1571, height: 8000, width: 5000 }, Copy { at: [i32::MAX, i32::MIN, 0], yaw: 0, height: 1, width: 1 }];
+        let copies = [Copy { at: [5, 9, -20], yaw: -1571, height: 8000, width: 5000, crown: 4100 }, Copy { at: [i32::MAX, i32::MIN, 0], yaw: 0, height: 1, width: 1, crown: 0 }];
         assert_eq!(Instances::new(Model::Lamp, &copies).decode().unwrap(), copies);
+        let plain = Instances::new(Model::Lamp, &copies[1..]);
+        assert!(plain.crown.is_empty() && plain.decode().unwrap() == copies[1..]);
         let points = [[0, 0], [262_144, -4], [7, 7]];
         assert_eq!(Line::new(points).points().collect::<Vec<_>>(), points);
     }

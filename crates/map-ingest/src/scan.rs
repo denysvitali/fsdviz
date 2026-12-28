@@ -128,7 +128,7 @@ pub fn items(cache: &Path, region: &str, units: &[TileId]) -> Result<Vec<Item>, 
         let leaves = leaves(height, width, shine);
         // Of two crowns grown into one the scan shows a slice.
         let width = if leaves == Some("needleleaved") { width } else { width.max((height / 3.2 * 10.).round() / 10.) };
-        let mut all = vec![("natural", "tree".to_string()), ("scan", "yes".into()), ("height", height.to_string()), ("diameter_crown", width.to_string()), ("scan:foot", foot.to_string())];
+        let mut all = vec![("natural", "tree".to_string()), ("scan", "yes".into()), ("height", height.to_string()), ("diameter_crown", width.to_string()), ("scan:foot", foot.to_string()), ("scan:shine", shine.to_string())];
         if let Some(leaves) = leaves { all.push(("leaf_type", leaves.into())); }
         Ok(Item::new(Id::derived("scanned tree", at[0], at[1]), tags(&all), Shape::Point(at)))
     }).collect()
