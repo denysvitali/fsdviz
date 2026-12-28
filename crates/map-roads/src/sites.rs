@@ -73,7 +73,7 @@ pub fn build(inputs: &Inputs, net: &Network) -> Vec<Site> {
     sites.sort_by(|a, b| (a.road, !a.zebra, a.id).cmp(&(b.road, !b.zebra, b.id)));
     let mut out: Vec<Site> = vec![];
     for site in sites {
-        match out.iter_mut().rev().take_while(|s| s.road == site.road).find(|s| (s.station - site.station).abs() < 4.) {
+        match out.iter_mut().rev().take_while(|s| s.road == site.road).find(|s| (s.station - site.station).abs() < 4. * net.frame.metre(net.roads[site.road].line[0])) {
             Some(twin) => {
                 twin.signals |= site.signals;
                 twin.island |= site.island;

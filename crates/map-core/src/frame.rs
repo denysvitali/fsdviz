@@ -40,6 +40,14 @@ impl Frame {
         self.unproject(p).0.to_radians().cos() / self.unproject(P::ZERO).0.to_radians().cos()
     }
 
+    /// A true metre there in those of the frame. Units north and south of an
+    /// edge differ by 0.02 %. That is little, but where a length decides, as
+    /// on how many samples a road has or whether a wall begins, they must
+    /// decide the same: multiply it by this.
+    pub fn metre(&self, p: P) -> f64 {
+        1. / self.scale(p)
+    }
+
     /// The fraction of the unit's tile, x east and y south.
     pub fn fraction(&self, p: P) -> [f64; 2] {
         [p.x / self.side + 0.5, 0.5 - p.y / self.side]

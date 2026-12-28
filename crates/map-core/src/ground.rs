@@ -123,9 +123,9 @@ impl Ground {
         self.corners(p).iter().map(|&(i, w)| self.heights[i] * w).sum()
     }
 
-    /// Where one stands: in a cut on its floor.
+    /// Where one stands: in a cut on its floor, the lower one between two.
     pub fn floor(&self, p: P) -> f64 {
-        self.cuts.iter().find(|c| c.contains(p)).map_or_else(|| self.at(p), |c| c.at(self, p))
+        self.cuts.iter().filter(|c| c.contains(p)).map(|c| c.at(self, p)).reduce(f64::min).unwrap_or_else(|| self.at(p))
     }
 
     /// Cuts a counterclockwise triangle along the grid. Calls `emit` with

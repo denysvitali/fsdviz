@@ -195,6 +195,12 @@ impl Shape {
         raw(self).outline_fixed_scale(&style, GRID).map(cooked).unwrap_or_default()
     }
 
+    /// Fills what is narrower than `gap`. Never takes anything away, as growing
+    /// and shrinking alone may where many edges meet.
+    pub fn close(&self, gap: f64) -> Self {
+        self.buffer(gap / 2.).buffer(-gap / 2.).or(self)
+    }
+
     /// The parts of a line inside, or outside.
     pub fn clip(&self, line: &[P], inside: bool) -> Vec<Vec<P>> {
         if self.is_empty() { return if inside { vec![] } else { vec![line.to_vec()] }; }
@@ -390,6 +396,10 @@ mod tests {
         let grown = square(0., 0., 10.).buffer(1.);
         assert!((grown.area() - (100. + 40. + std::f64::consts::PI)).abs() < 0.2, "{}", grown.area());
         assert!((square(0., 0., 10.).buffer(-1.).area() - 64.).abs() < 0.05);
+        let two = square(0., 0., 4.).or(&square(5., 0., 4.));
+        // Round, so the ends of the slot stay a little open.
+        assert!((35. ..36.).contains(&two.close(1.5).area()) && (two.close(0.5).area() - 32.).abs() < 0.05);
+        assert!(two.minus(&two.close(1.5)).is_empty());
         let road = stroke(&[P::ZERO, P::new(20., 0.), P::new(20., 20.)], 6., Cap::Butt);
         assert!((road.area() - (240. - 9. + 9. * std::f64::consts::FRAC_PI_4)).abs() < 0.3, "{}", road.area());
         assert!(road.contains(P::new(10., 2.9)) && !road.contains(P::new(10., 3.1)));

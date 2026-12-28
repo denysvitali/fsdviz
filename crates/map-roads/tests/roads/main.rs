@@ -559,3 +559,63 @@ fn a_ramp_and_the_quay_it_leaves_have_surfaces_of_their_own() {
         if (-40. ..-4.).contains(&x) { for y in [-1.5, 1.5] { assert!(ground.floor(P::new(x, y)) < trench(P::new(x, 0.)) + 0.9, "{x} {y}: {}", ground.floor(P::new(x, y))); } }
     }
 }
+
+/// Slopes of 60 % and more, terraces, and a gorge along the edge between two
+/// rows of tiles, where a metre isn't quite the same on both sides.
+#[test]
+fn steep_ground_is_the_same_north_and_south_of_an_edge() {
+    fn alp(p: P) -> f64 {
+        let terrace = ((p.x + p.y * 0.4) / 23.).floor() * 5.;
+        900. + p.x * 0.6 + terrace + 30. * (p.y / 60.).sin() + if (p.x / 170.).sin() > 0.9 { -9. } else { 0. }
+    }
+    let a = frame();
+    let b = Frame::new(TileId { y: a.tile.y + 1, ..a.tile });
+    let edge = -a.side / 2.;
+    let mut place = Place::new(alp);
+    let mut dice = 1u64;
+    let mut roll = |lo: f64, hi: f64| {
+        dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        lo + (hi - lo) * (dice >> 40) as f64 / f64::from(1 << 24)
+    };
+    for i in 0..26 {
+        let x = -780. + 60. * f64::from(i);
+        let class = ["tertiary", "residential", "service", "primary"][i as usize % 4];
+        // Some known as a whole, some just about, some not.
+        let (up, down) = (roll(30., 240.), if i % 5 == 0 { 100. } else { roll(30., 240.) });
+        let up = if i % 5 == 0 { 100. + roll(-0.03, 0.03) } else { up };
+        let line = [[x + roll(-9., 9.), edge + up], [x + roll(-15., 15.), edge + roll(5., 25.)], [x + roll(-15., 15.), edge - roll(5., 25.)], [x + roll(-9., 9.), edge - down]];
+        place.way(&format!("highway={class} name=R{i}"), &line);
+        if i % 3 == 0 { place.way("highway=service", &[line[1], [x + 28., edge + roll(-12., 12.)]]); }
+        if i % 4 == 1 { place.way("highway=tertiary bridge=yes layer=1", &[line[2], [x + 26., edge - 4.], [x + 31., edge + 30.]]); }
+        place.area("survey:surface=road", &[[x - 3.4, edge - 60.], [x + 3.4, edge - 60.], [x + 3.4, edge + 60.], [x - 3.4, edge + 60.]]);
+    }
+    let [(ra, ga), (rb, gb)] = [a, b].map(|f| map_roads::build(&place.inputs_for(f)));
+    check(&ra, &ga);
+    assert!(ga.cuts.len() > 5);
+    let there = |p: P| { let (lat, lon) = a.unproject(p); b.project(lat, lon) };
+    let rim = |g: &Ground, p: P| g.cuts.iter().any(|c| c.rows.edges([p - 0.06, p + 0.06]).any(|e| geom::project(&e, p).1 < 0.05));
+    let mut cut = 0;
+    for i in 0..=16_000 {
+        let p = P::new(-800. + f64::from(i) * 0.1, edge);
+        let q = there(p);
+        assert!((ga.at(p) - gb.at(q)).abs() < 0.001, "{p}: ground {} {}", ga.at(p), gb.at(q));
+        if rim(&ga, p) || rim(&gb, q) { continue; }
+        assert!((ga.floor(p) - gb.floor(q)).abs() < 0.001, "{p}: floor {} {}", ga.floor(p), gb.floor(q));
+        cut += i32::from(ga.cuts.iter().any(|c| c.contains(p)));
+    }
+    assert!(cut > 500, "{cut}");
+    for r in &ra.roads {
+        let Some(s) = rb.roads.iter().find(|s| s.id == r.id && s.from == r.from && s.to == r.to) else { continue };
+        if !r.line.iter().any(|p| (p.y - edge).abs() < 30.) { continue; }
+        let widths = [r.width / a.metre(r.line[0]), s.width / b.metre(s.line[0])];
+        for w in r.line.windows(2) {
+            // Decks need only agree on the edge itself.
+            let on = w[0].lerp(w[1], ((edge - w[0].y) / (w[1].y - w[0].y)).clamp(0., 1.));
+            for p in if r.structure == Structure::Ground { vec![w[0], w[1], on] } else { vec![on] } {
+                if (p.y - edge).abs() > if r.structure == Structure::Ground { 30. } else { 1e-6 } { continue; }
+                assert!((height(r, p) - height(s, there(p))).abs() < 0.003, "{} {:?} {p}: {} {}", r.name, r.structure, height(r, p), height(s, there(p)));
+            }
+        }
+        assert!((widths[0] - widths[1]).abs() < 1e-3 && r.width_evidence == s.width_evidence, "{}: {widths:?}", r.name);
+    }
+}

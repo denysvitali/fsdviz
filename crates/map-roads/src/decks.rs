@@ -103,9 +103,6 @@ pub fn build(inputs: &Inputs, net: &mut Network, profile: &mut Profile, bare: &G
             roads: chain.roads.iter().map(|r| r.0).collect(),
         });
     }
-    for road in &mut net.roads {
-        if road.structure == Structure::Ground { road.heights = road.line.iter().map(|&p| ground.floor(p)).collect(); }
-    }
     for (road, heights) in heights { net.roads[road].heights = heights; }
     (out, ground)
 }
@@ -294,16 +291,17 @@ impl<'a> Decks<'a> {
             let [a, b] = ends.map(|e| ground.floor(e.1) * sign);
             let mut portals = [(0f64, 0f64); 2];
             for pass in passes.iter().filter(|p| p.line < self.net.roads.len()) {
-                let away = [pass.station, n - pass.station];
+                let m = self.net.frame.metre(pass.at);
+                let away = [pass.station, n - pass.station].map(|d| d / m);
                 let near = [0, 1].map(|i| self.heads.contains(&ends[i].0) && away[i] < RISE);
                 if near == [false; 2] { continue; }
-                let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half).max(0.)).fold(f64::INFINITY, f64::min);
+                let mut room = (0..2).filter(|&i| near[i]).map(|i| [a, b][i] + GRADE * (away[i] - pass.half / m).max(0.)).fold(f64::INFINITY, f64::min);
                 // Ends that differ make a short deck steep anyway.
-                if n < 2. * RISE { room = room.max(a + (b - a) * pass.station / n); }
+                if n < 2. * RISE * m { room = room.max(a + (b - a) * pass.station / n); }
                 let short = ground.floor(pass.at) * sign + if tunnel { COVER } else { CLEAR } - room;
                 if short < 0.3 { continue; }
                 // The grid can't hold a cut right beside a road that stays up.
-                let depth = short.min(((away[0].min(away[1]) - pass.half) * 0.6).max(0.));
+                let depth = short.min(((away[0].min(away[1]) - pass.half / m) * 0.6).max(0.));
                 if tunnel {
                     for i in 0..2 {
                         if near[i] { portals[i] = (portals[i].0.max(depth.min(COVER)), portals[i].1.max(short)); }
@@ -481,7 +479,7 @@ impl<'a> Decks<'a> {
             let mut more = vec![];
             for &o in near.iter().filter(|o| bridges[..k].contains(o)) {
                 let both = shapes[c][0].or(&shapes[o][0]);
-                more.extend(both.buffer(SLOT / 2.).buffer(-SLOT / 2.).minus(&both).0.into_iter().filter(|p| level(o, p.centroid())));
+                more.extend(both.close(SLOT).minus(&both).0.into_iter().filter(|p| level(o, p.centroid())));
             }
             let line = &self.chains[c].line;
             for area in mapped.iter().filter(|a| geom::overlaps(a.bounds(), [lo, hi])) {
@@ -546,7 +544,7 @@ impl Chain {
                 let k = if forward { k } else { points.len() - 1 - k };
                 let p = points[k];
                 if let Some(&q) = line.last() {
-                    let n = (q.distance(p) / STEP).ceil() as usize;
+                    let n = (q.distance(p) / (STEP * net.frame.metre(q.min(p)))).ceil() as usize;
                     line.extend((1..n).map(|i| q.lerp(p, i as f64 / n as f64)));
                 }
                 if line.last().is_none_or(|q| q.distance(p) > 1e-6) { line.push(p); }

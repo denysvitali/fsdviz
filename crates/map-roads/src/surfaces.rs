@@ -3,7 +3,7 @@ use crate::graph::{opposite, Arm, Network};
 use crate::index::{cross, Index};
 use crate::tags;
 use map_core::geom::{at, offset, stroke, Cap};
-use map_core::{geom, Feature, Geometry, Inputs, Polygon, Roads, Shape, Site, Structure, P};
+use map_core::{geom, Feature, Frame, Geometry, Inputs, Polygon, Roads, Shape, Site, Structure, P};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
@@ -86,7 +86,7 @@ fn close(all: &Shape, walks: &Shape, [lo, hi]: [P; 2]) -> Vec<Polygon> {
     if size.max_element() < 150. {
         // Without needles, and a little into what they join: a filling that only
         // touches it may merge in one unit and be a crumb in the next.
-        let seams = all.buffer(0.7).buffer(-0.7).minus(all).buffer(-0.02).buffer(0.04).and(&walks.buffer(1.4));
+        let seams = all.close(1.4).minus(all).buffer(-0.02).buffer(0.04).and(&walks.buffer(1.4));
         return seams.and(&Polygon::rectangle([lo, hi]).into()).0;
     }
     let half = if size.x > size.y { P::new(size.x / 2., size.y) } else { P::new(size.x, size.y / 2.) };
@@ -115,16 +115,16 @@ struct Corner {
 
 /// One corner of a junction: `a` is the arm clockwise of it, `b` the other.
 /// Lines run away from the node. Widths are half the road's and the sidewalk's.
-fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64) -> Option<Corner> {
-    let short = |line: &[P]| geom::slice(line, 0., 45.);
+fn corner(a: &[P], b: &[P], [ha, hb]: [f64; 2], [wa, wb]: [f64; 2], radius: f64, m: f64) -> Option<Corner> {
+    let short = |line: &[P]| geom::slice(line, 0., 45. * m);
     let (a, b) = (short(a), short(b));
-    let mut r = radius;
-    while r > 0.6 {
+    let mut r = radius * m;
+    while r > 0.6 * m {
         let (u, v) = (offset(&a, ha + r), offset(&b, -hb - r));
         let hit = u.windows(2).find_map(|p| v.windows(2).find_map(|q| cross([p[0], p[1]], [q[0], q[1]]).map(|(s, _)| p[0].lerp(p[1], s))));
         if let Some(o) = hit {
             let ((sa, _), (sb, _)) = (geom::project(&a, o), geom::project(&b, o));
-            let reach = |line: &[P], half: f64| (half + RETURN).min(geom::length(line) * 0.95);
+            let reach = |line: &[P], half: f64| (half + RETURN * m).min(geom::length(line) * 0.95);
             if sa < reach(&a, hb) && sb < reach(&b, ha) {
                 let (foot, other) = (at(&a, sa)?.0, at(&b, sb)?.0);
                 let ring = |r: f64| {
@@ -172,7 +172,7 @@ fn junction(net: &Network, arms: &[Arm], out: &mut Corner) {
         let node = a.2[0];
         let straight = (gap - PI).abs() < 0.3;
         if gap < PI - 0.12 && !(straight && arms.len() == 2) {
-            let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class))) else { continue };
+            let Some(c) = corner(&a.2, &b.2, half, walks, radius(&ra.class).min(radius(&rb.class)), net.frame.metre(node)) else { continue };
             out.asphalt.extend(c.asphalt);
             out.sidewalk.extend(c.sidewalk);
         } else if gap > PI + 0.02 {
@@ -225,19 +225,20 @@ fn between(net: &Network) -> Between {
         let mut before: Option<(P, P, f64)> = None;
         // By segment, so that it doesn't matter where a unit sees it end.
         let steps = road.line.windows(2).flat_map(|w| {
-            let count = (w[0].distance(w[1]) / 3.).ceil().max(1.) as usize;
+            let count = (w[0].distance(w[1]) / net.frame.metre(w[0]) / 3.).ceil().max(1.) as usize;
             let along = (w[1] - w[0]).normalize_or_zero();
             (0..=count).map(move |k| (w[0].lerp(w[1], k as f64 / count as f64), along))
         });
         for (p, along) in steps {
             let here = Some((p, along)).and_then(|(p, along)| {
-                let twin = opposite(&net.roads, &index, i, p, along, 12.).map(|(_, q, gap)| (p, q, gap));
+                let m = net.frame.metre(p);
+                let twin = opposite(net, &index, i, p, along, 12.).map(|(_, q, gap)| (p, q, gap));
                 // Parallel lanes split off for buses or a turn.
-                twin.or_else(|| index.near(p, road.width / 2. + 12.).into_iter().find_map(|m| {
-                    let other = &net.roads[m.line];
-                    let gap = m.distance - (road.width + other.width) / 2.;
-                    let same = m.line != i && other.oneway && other.structure == Structure::Ground && !road.name.is_empty() && other.name == road.name;
-                    (same && gap < 0.8 && m.along.dot(along) > 0.95 && along.dot(m.at - p).abs() < 0.2).then_some((p, m.at, 0.))
+                twin.or_else(|| index.near(p, road.width / 2. + 12. * m).into_iter().find_map(|n| {
+                    let other = &net.roads[n.line];
+                    let gap = (n.distance - (road.width + other.width) / 2.) / m;
+                    let same = n.line != i && other.oneway && other.structure == Structure::Ground && !road.name.is_empty() && other.name == road.name;
+                    (same && gap < 0.8 && n.along.dot(along) > 0.95 && along.dot(n.at - p).abs() < 0.2).then_some((p, n.at, 0.))
                 }))
             });
             if let (Some(a), Some(b)) = (before, here) {
@@ -316,17 +317,17 @@ fn refuge(p: P, along: P) -> Vec<Polygon> {
 }
 
 /// Small enough to be known in full wherever a part of it is.
-fn whole(p: &Polygon) -> bool {
+fn whole(p: &Polygon, frame: &Frame) -> bool {
     let [lo, hi] = p.bounds();
-    (hi - lo).max_element() < 100.
+    (hi - lo).max_element() < 100. * frame.metre(lo)
 }
 
 /// Drops crumbs and needles left between edges that nearly coincide.
-fn tidy(shape: Shape, thin: f64) -> Shape {
+fn tidy(shape: Shape, thin: f64, frame: &Frame) -> Shape {
     Shape(shape.0.into_iter().filter(|p| {
         let around: f64 = p.rings.iter().map(|r| geom::length(r) + r[0].distance(r[r.len() - 1])).sum();
         let area = p.area();
-        !whole(p) || area > 0.8 && 2. * area / around > thin
+        { let m = frame.metre(p.rings[0][0]); !whole(p, frame) || area > 0.8 * m * m && 2. * area / around > thin * m }
     }).collect())
 }
 
@@ -343,7 +344,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         for (_, line) in kerbs.split(&kerbs_index, &road.line).into_iter().filter(|part| !part.0) {
             for (inside, part) in squares.split(&squares_index, &line) {
                 // A driveway crosses a sidewalk without interrupting it.
-                if inside && (road.class != "service" || geom::length(&part) > 6.) { lanes.extend(band(&part, half, half).0); }
+                if inside && (road.class != "service" || geom::length(&part) > 6. * net.frame.metre(road.line[0])) { lanes.extend(band(&part, half, half).0); }
             }
             paved.asphalt.extend(band(&line, half, half).0);
             if road.left.sidewalk > 0. { paved.sidewalk.extend(band(&line, half + road.left.sidewalk, 0.).0); }
@@ -375,7 +376,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     // Crumbs of a guessed width that stick out behind surveyed sidewalks.
     let roads = Index::new(net.roads.iter().map(|r| if r.structure == Structure::Ground { &r.line[..] } else { &[] }));
     let mut asphalt = Shape(asphalt.0.into_iter().filter(|p| {
-        p.area() > 60. || !whole(p) || roads.segments(p.bounds()).into_iter().any(|(r, j)| {
+        p.area() > 60. * net.frame.metre(p.rings[0][0]).powi(2) || !whole(p, &net.frame) || roads.segments(p.bounds()).into_iter().any(|(r, j)| {
             let w = [net.roads[r].line[j], net.roads[r].line[j + 1]];
             let ring = &p.rings[0];
             p.contains(w[0]) || p.contains(w[1]) || (0..ring.len()).any(|i| cross(w, [ring[i], ring[(i + 1) % ring.len()]]).is_some())
@@ -389,16 +390,17 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         let outer = polygon.rings.remove(0);
         polygon.rings.retain(|hole| {
             let solid = Polygon::new(vec![hole.clone()]);
-            let area = solid.area();
+            let m = net.frame.metre(hole[0]);
+            let area = solid.area() / (m * m);
             if survey.island.contains(solid.centroid()) || survey.walk.contains(solid.centroid()) { return true; }
-            if !whole(&solid) { return true; }
-            if area < 4. || 2. * area / (geom::length(hole) + hole[0].distance(hole[hole.len() - 1])) < 0.35 { return false; }
+            if !whole(&solid, &net.frame) { return true; }
+            if area < 4. || 2. * area / (geom::length(hole) + hole[0].distance(hole[hole.len() - 1])) * m < 0.35 { return false; }
             if area < 3000. && centres.iter().any(|&c| solid.contains(c)) { islands.push(solid); }
             true
         });
         polygon.rings.insert(0, outer);
     }
-    let medians = tidy(Shape::union(between.island).minus(&asphalt), 0.3);
+    let medians = tidy(Shape::union(between.island).minus(&asphalt), 0.3, &net.frame);
     islands.extend(medians.0);
     let mut refuges = vec![];
     for site in sites.iter().filter(|s| s.island) {
@@ -406,7 +408,7 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
         let [left, right] = road.carriageway();
         // Without room beside it the refuge is between two carriageways, or
         // only painted.
-        if road.oneway || road.structure != Structure::Ground || left - right < 6.4 { continue; }
+        if road.oneway || road.structure != Structure::Ground || left - right < 6.4 * net.frame.metre(road.line[0]) { continue; }
         let n = geom::length(&road.line);
         if site.station < 5. || site.station > n - 5. { continue; }
         let Some((p, along)) = at(&road.line, site.station) else { continue };
@@ -434,6 +436,6 @@ pub fn build(inputs: &Inputs, net: &Network, sites: &[Site], out: &mut Roads) {
     let taken = Shape(asphalt.0.iter().chain(&island.0).chain(buildings).cloned().collect());
     let sidewalk = Shape(walks.0.into_iter().chain(seams).collect()).minus(&taken);
     out.asphalt = asphalt;
-    out.sidewalk = tidy(sidewalk, 0.2);
+    out.sidewalk = tidy(sidewalk, 0.2, &net.frame);
     out.island = island;
 }

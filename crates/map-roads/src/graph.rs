@@ -1,7 +1,7 @@
 //! Ways cut into roads between shared nodes, with bends as they are driven.
 use crate::index::Index;
 use crate::tags;
-use map_core::{geom, Country, Evidence, Geometry, Inputs, Polygon, Road, Structure, P};
+use map_core::{geom, Country, Evidence, Frame, Geometry, Inputs, Polygon, Road, Structure, P};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Roads shorter than this lie, with all that shapes them, within the inputs
@@ -18,8 +18,8 @@ pub struct Arm {
     pub away: P,
 }
 
-#[derive(Default)]
 pub struct Network {
+    pub frame: Frame,
     pub roads: Vec<Road>,
     /// Per road the map's nodes on it and their stations.
     pub nodes: Vec<Vec<(u64, f64)>>,
@@ -42,9 +42,9 @@ struct Cut {
 }
 
 /// Away from the first node, looking past its immediate neighbour.
-fn heading(nodes: &[(u64, P)]) -> P {
+fn heading(nodes: &[(u64, P)], metre: f64) -> P {
     let line: Vec<P> = nodes.iter().map(|n| n.1).collect();
-    geom::at(&line, 6.).map_or(P::ZERO, |(p, _)| (p - line[0]).normalize_or_zero())
+    geom::at(&line, 6. * metre).map_or(P::ZERO, |(p, _)| (p - line[0]).normalize_or_zero())
 }
 
 /// Indices of two of `arms` that continue one another, the straightest and
@@ -101,11 +101,11 @@ pub fn build(inputs: &Inputs) -> Network {
     let mut i = 0;
     cuts.retain(|_| { i += 1; keep.contains(&(i - 1)) });
 
-    let mut net = Network::default();
+    let mut net = Network { frame: inputs.frame, roads: vec![], nodes: vec![], arms: BTreeMap::new() };
     for (i, cut) in cuts.iter().enumerate() {
         let back: Vec<_> = cut.nodes.iter().rev().copied().collect();
         for (start, nodes) in [(true, &cut.nodes), (false, &back)] {
-            net.arms.entry(nodes[0].0).or_default().push(Arm { road: i, start, away: heading(nodes) });
+            net.arms.entry(nodes[0].0).or_default().push(Arm { road: i, start, away: heading(nodes, inputs.frame.metre(nodes[0].1)) });
         }
     }
     // Per road the direction of travel at both ends.
@@ -116,27 +116,31 @@ pub fn build(inputs: &Inputs) -> Network {
         let next = |arm: Arm| {
             let nodes = &cuts[arm.road].nodes;
             let at = |k: usize| nodes[if arm.start { k } else { nodes.len() - 1 - k }].1;
-            (1..nodes.len()).map(at).find(|p| p.distance(at(0)) > 0.3).unwrap_or(at(nodes.len() - 1))
+            (1..nodes.len()).map(at).find(|p| p.distance(at(0)) > 0.3 * inputs.frame.metre(at(0))).unwrap_or(at(nodes.len() - 1))
         };
         let node = if arms[i].start { cuts[arms[i].road].nodes[0].1 } else { cuts[arms[i].road].nodes.last().unwrap().1 };
-        let Some(tangent) = tangent(next(arms[i]), node, next(arms[j])) else { continue };
+        let m = inputs.frame.metre(node);
+        let Some(tangent) = tangent(next(arms[i]) / m, node / m, next(arms[j]) / m) else { continue };
         for (arm, forward) in [(arms[i], false), (arms[j], true)] {
             ends[arm.road][usize::from(!arm.start)] = Some(if forward == arm.start { tangent } else { -tangent });
         }
     }
     let mut assumed = vec![];
     for (cut, ends) in cuts.into_iter().zip(ends) {
-        let points: Vec<P> = cut.nodes.iter().map(|n| n.1).collect();
+        // In true metres, so that every unit bends it alike.
+        let m = inputs.frame.metre(cut.nodes[0].1);
+        let points: Vec<P> = cut.nodes.iter().map(|n| n.1 / m).collect();
         let (line, stations) = smooth(&points, ends, cut.road.roundabout);
-        net.nodes.push(cut.nodes.iter().map(|n| n.0).zip(stations).collect());
-        net.roads.push(Road { line, ..cut.road });
+        net.nodes.push(cut.nodes.iter().map(|n| n.0).zip(stations.into_iter().map(|s| s * m)).collect());
+        net.roads.push(Road { line: line.into_iter().map(|p| p * m).collect(), ..cut.road });
         assumed.push(!cut.walks_known);
     }
     for arms in net.arms.values_mut() {
         for arm in arms.iter_mut() {
             let road = &net.roads[arm.road];
             let n = geom::length(&road.line);
-            let (end, inner) = if arm.start { (0., n.min(4.)) } else { (n, (n - 4.).max(0.)) };
+            let reach = 4. * inputs.frame.metre(road.line[0]);
+            let (end, inner) = if arm.start { (0., n.min(reach)) } else { (n, (n - reach).max(0.)) };
             if let (Some(a), Some(b)) = (geom::at(&road.line, end), geom::at(&road.line, inner)) { arm.away = (b.0 - a.0).normalize_or_zero(); }
         }
     }
@@ -263,19 +267,20 @@ fn survey(inputs: &Inputs, net: &mut Network) {
     }).collect();
     if kerbs.is_empty() { return; }
     for road in &mut net.roads {
-        let n = geom::length(&road.line);
+        let m = inputs.frame.metre(road.line[0]);
+        let n = geom::length(&road.line) / m;
         if road.width_evidence == Evidence::Mapped || road.structure != Structure::Ground || !(20. ..=WHOLE).contains(&n) { continue; }
         let count = ((n - 14.) / 5.) as usize;
         let mut widths = vec![];
         for k in 0..=count {
-            let Some((p, along)) = geom::at(&road.line, 7. + (n - 14.) * k as f64 / count.max(1) as f64) else { continue };
+            let Some((p, along)) = geom::at(&road.line, (7. + (n - 14.) * k as f64 / count.max(1) as f64) * m) else { continue };
             let Some((_, polygon)) = kerbs.iter().find(|(b, s)| geom::overlaps(*b, [p, p]) && s.contains(p)) else { continue };
             let ray = [p - along.perp() * 20., p + along.perp() * 20.];
             let mut sides = [f64::INFINITY; 2];
             for ring in &polygon.rings {
                 for (i, &a) in ring.iter().enumerate() {
                     let Some((s, _)) = crate::index::cross(ray, [a, ring[(i + 1) % ring.len()]]) else { continue };
-                    let d = s * 40. - 20.;
+                    let d = (s * 40. - 20.) / m;
                     sides[usize::from(d > 0.)] = sides[usize::from(d > 0.)].min(d.abs());
                 }
             }
@@ -285,9 +290,9 @@ fn survey(inputs: &Inputs, net: &mut Network) {
         widths.sort_by(f64::total_cmp);
         if widths.len() * 2 <= count { continue; }
         let width = widths[widths.len() / 2];
-        let strips = road.left.parking + road.left.cycle + road.right.parking + road.right.cycle;
-        if width - strips >= 2.3 && width / f64::from(road.lanes) >= 2.1 && (width / road.width).ln().abs() < 0.7 {
-            road.width = width;
+        let strips = (road.left.parking + road.left.cycle + road.right.parking + road.right.cycle) / m;
+        if width - strips >= 2.3 && width / f64::from(road.lanes) >= 2.1 && (width * m / road.width).ln().abs() < 0.7 {
+            road.width = width * m;
             road.width_evidence = Evidence::Surveyed;
         }
     }
@@ -303,7 +308,7 @@ fn room(inputs: &Inputs, net: &mut Network) {
         let road = &net.roads[i];
         road.oneway && road.lanes == 1 && !road.roundabout && !road.unpaved && road.structure == Structure::Ground && road.width < USUAL
             && road.width_evidence == Evidence::Inferred && matches!(road.class.as_str(), "tertiary" | "unclassified" | "residential")
-            && geom::length(&road.line) <= WHOLE && inputs.country_at(road.line[0]) == Country::IT
+            && geom::length(&road.line) <= WHOLE * inputs.frame.metre(road.line[0]) && inputs.country_at(road.line[0]) == Country::IT
     }).collect();
     if wanted.is_empty() { return; }
     let walls: Vec<Vec<P>> = inputs.features.iter().filter(|f| tags::set(&f.tags, "building")).filter_map(|f| match &f.geometry {
@@ -314,30 +319,32 @@ fn room(inputs: &Inputs, net: &mut Network) {
     for i in wanted {
         let road = &mut net.roads[i];
         let n = geom::length(&road.line);
-        let count = (n / 5.).ceil() as usize;
+        let m = inputs.frame.metre(road.line[0]);
+        let count = (n / m / 5.).ceil() as usize;
         let roomy = (0..count).filter(|&k| {
             let Some((p, along)) = geom::at(&road.line, n * (k as f64 + 0.5) / count as f64) else { return false };
             let clear = [-1., 1.].map(|side| {
                 let ray = [p, p + along.perp() * side * 20.];
                 index.segments(geom::bounds(&ray)).into_iter().filter_map(|(w, j)| crate::index::cross(ray, [walls[w][j], walls[w][j + 1]]))
-                    .map(|(s, _)| s * 20.).fold(f64::INFINITY, f64::min)
+                    .map(|(s, _)| s * 20. / m).fold(f64::INFINITY, f64::min)
             });
             // With a metre for walking on each side.
             clear.iter().all(|&c| c > USUAL / 2. + 0.3) && (USUAL + 2. ..40.).contains(&(clear[0] + clear[1]))
         }).count();
-        if roomy * 3 >= count * 2 { road.width = USUAL / inputs.frame.scale(road.line[0]); }
+        if roomy * 3 >= count * 2 { road.width = USUAL * m; }
     }
 }
 
 /// The other half of a dual carriageway to the left of a point: its nearest
-/// point, and the gap between the kerbs.
-pub fn opposite(roads: &[Road], index: &Index, i: usize, p: P, along: P, reach: f64) -> Option<(usize, P, f64)> {
+/// point, and the gap between the kerbs, like `reach` in true metres.
+pub fn opposite(net: &Network, index: &Index, i: usize, p: P, along: P, reach: f64) -> Option<(usize, P, f64)> {
+    let (roads, m) = (&net.roads, net.frame.metre(p));
     let road = &roads[i];
-    index.near(p, reach + road.width / 2. + 8.).into_iter().filter_map(|n| {
+    index.near(p, (reach + 8.) * m + road.width / 2.).into_iter().filter_map(|n| {
         let other = &roads[n.line];
         let twin = n.line != i && other.oneway && !other.roundabout && other.structure == road.structure && other.layer == road.layer
             && (other.class == road.class || !road.name.is_empty() && other.name == road.name);
-        let gap = n.distance - (road.width + other.width) / 2.;
+        let gap = (n.distance - (road.width + other.width) / 2.) / m;
         let beside = along.perp_dot(n.at - p) > 0.97 * n.distance && n.along.dot(along) < -0.9;
         (twin && beside && gap < reach).then_some((n.line, n.at, gap))
     }).min_by(|a, b| a.2.total_cmp(&b.2))
@@ -349,9 +356,9 @@ fn dual(net: &mut Network, assumed: &[bool]) {
     let bare: Vec<usize> = (0..net.roads.len()).filter(|&i| {
         let road = &net.roads[i];
         let n = geom::length(&road.line);
-        if !assumed[i] || !road.oneway || road.roundabout || road.left.sidewalk == 0. || n > WHOLE { return false; }
+        if !assumed[i] || !road.oneway || road.roundabout || road.left.sidewalk == 0. || n > WHOLE * net.frame.metre(road.line[0]) { return false; }
         let hits = [0.25, 0.5, 0.75].into_iter().filter(|f| {
-            geom::at(&road.line, n * f).is_some_and(|(p, along)| opposite(&net.roads, &index, i, p, along, 12.).is_some())
+            geom::at(&road.line, n * f).is_some_and(|(p, along)| opposite(net, &index, i, p, along, 12.).is_some())
         }).count();
         hits >= 2
     }).collect();
