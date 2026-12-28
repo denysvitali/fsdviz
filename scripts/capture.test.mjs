@@ -37,7 +37,8 @@ test("a map store serves its own files and nothing else", () => {
     writeFileSync(join(root, "channels/rolling.pb"), "x");
     writeFileSync(join(root, "secret"), "x");
     symlinkSync(join(root, "secret"), join(root, "channels/stable.pb"));
-    expect(options("--maps", root, "--offline").scenery).toBe(false);
+    expect(options("--maps", root, "--offline")).toMatchObject({ scenery: false, background: "map" });
+    expect(options("--offline").background).toBe("satellite");
     expect(mapFile(root, "channels/rolling.pb")?.toString()).toBe("x");
     for (const path of ["channels/stable.pb", "channels/none.pb", "secret", "channels/../secret", "../secret", "channels", `objects/ab/${"0".repeat(64)}`])
       expect(mapFile(root, path)).toBeUndefined();

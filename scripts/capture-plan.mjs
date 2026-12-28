@@ -13,12 +13,12 @@ Without --at or --video, capture nine frames across an FSDLOG v2 file.
   --size 714x1080    Even dimensions from 200 to 4096, up to 2,304,000 pixels
   --view camera      car (default) or overview for a higher view of turns
   --path style       forecast (default) or driven for the actual path in overview
-  --background mode  satellite (default), map, hybrid or osm (open vector tiles only)
+  --background mode  satellite (default), map (default with --maps), hybrid or osm (open vector tiles only)
   --detail level     full (default), compact, unshadowed or fast
   --hills            Raise the ground beside the road (terrain tiles from Mapterhorn)
   --day, --night     Force a theme (default: estimate from GPS and clock)
   --offline          Disable all map requests
-  --maps directory   Streets from a local map store (docs/maps.md), also with --offline
+  --maps directory   Draw the map of a local store (docs/maps.md), also with --offline. Waits for it
   --links            Include GPS-based Street View and satellite links in index.html
   --streetview       Send still positions to Google for side-by-side camera views
   --out directory    Empty directory outside this checkout (default: private temp folder)
@@ -63,7 +63,7 @@ export function parse(args) {
     at: { type: "string", multiple: true }, video: { type: "string" },
     fps: { type: "string", default: "10" }, size: { type: "string", default: "714x1080" },
     view: { type: "string" }, path: { type: "string", default: "forecast" },
-    background: { type: "string", default: "satellite" }, out: { type: "string" },
+    background: { type: "string" }, out: { type: "string" },
     detail: { type: "string", default: "full" },
     offline: { type: "boolean" }, night: { type: "boolean" }, day: { type: "boolean" }, links: { type: "boolean" },
     streetview: { type: "boolean" }, hills: { type: "boolean" }, maps: { type: "string" },
@@ -81,6 +81,7 @@ export function parse(args) {
   const [width, height] = values.size.split("x").map(Number);
   if (!/^\d+x\d+$/.test(values.size) || ![width, height].every((n) => n >= 200 && n <= 4096 && n % 2 === 0) || width * height > 2304000)
     throw Error("Use even dimensions from 200 to 4096 with at most 2,304,000 pixels, e.g. --size 714x1080");
+  values.background ??= values.maps != null ? "map" : "satellite";
   if (!["satellite", "map", "hybrid", "osm"].includes(values.background)) throw Error("Choose --background satellite, map, hybrid or osm");
   if (!["forecast", "driven"].includes(values.path)) throw Error("Choose --path forecast or driven");
   values.view ??= values.path === "driven" ? "overview" : "car";
@@ -89,6 +90,7 @@ export function parse(args) {
   if (!["full", "compact", "unshadowed", "fast"].includes(values.detail)) throw Error("Choose --detail full, compact, unshadowed or fast");
   if (values.night && values.day) throw Error("Choose one of --day and --night");
   if (values.streetview && values.offline) throw Error("--streetview needs network access. Remove --offline or use --links instead.");
+  if (values.maps != null && values.background === "satellite") throw Error("--maps needs --background map, hybrid or osm");
   if (values.maps != null && !existsSync(join(values.maps, "channels"))) throw Error("Use --maps with a map store, a directory with channels in it");
   if (values.out === "") throw Error("Use --out with a directory");
   const night = values.day ? false : values.night;
