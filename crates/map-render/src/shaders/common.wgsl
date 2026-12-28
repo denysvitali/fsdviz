@@ -198,7 +198,7 @@ fn openness(rel: vec3f, n: vec3f) -> vec2f {
         seen += free;
         if (i < 4u) { near += free; }
     }
-    return mix(vec2f(seen / 8.0, 0.72 + 0.28 * near / 4.0), vec2f(1.0), smoothstep(0.8, 0.96, rim));
+    return mix(vec2f(1.0), vec2f(seen / 8.0, 0.72 + 0.28 * near / 4.0), (1.0 - smoothstep(0.8, 0.96, rim)) * frame.sun.w);
 }
 
 fn lit(albedo: vec3f, n: vec3f, rel: vec3f, open: f32) -> vec3f {

@@ -9,6 +9,11 @@ pub const CASCADES: usize = 2;
 pub const COVER: usize = CASCADES;
 /// No longer worth it from up there, metres.
 const CEILING: f32 = 2500.;
+/// How dark shadows are from so far up: they fade before they end.
+pub fn strength(above: f32) -> f32 {
+    (2. - above * 2. / CEILING).clamp(0., 1.)
+}
+
 /// How far up-sun a roof or tree may still throw a shadow into the square.
 const TALL: f32 = 350.;
 

@@ -3,7 +3,7 @@ use crate::light::Light;
 use crate::models::{Library, Part, LODS, MODELS};
 use crate::pack::Packed;
 use crate::pipelines::{Pipelines, DEPTH};
-use crate::shadow::{Cascade, CASCADES, COVER};
+use crate::shadow::{strength, Cascade, CASCADES, COVER};
 use crate::texture::{Pictures, Textures};
 use crate::trim::{Fronts, Slab, Slabs, ROW};
 use crate::view::{Frustum, Pose, View};
@@ -570,7 +570,7 @@ impl MapRenderer {
             unclip: clip.inverse(),
             shadow: std::array::from_fn(|i| self.cascades[i].map_or(Mat4::ZERO, |c| c.atlas(i, sun, &view.pose))),
             ground: view.pose.to(&anchor),
-            sun: sun.extend(if shadowed { 1. } else { 0. }).to_array(),
+            sun: sun.extend(if shadowed { strength(view.above) } else { 0. }).to_array(),
             facing: [0.; 4],
             texel: {
                 let t = |i: usize| self.cascades[i].map_or(0., |c| 2. * c.radius / side as f32);
@@ -578,7 +578,7 @@ impl MapRenderer {
             },
             cover: self.cascades[COVER].map_or(Mat4::ZERO, |c| c.atlas(COVER, Vec3::Y, &view.pose)),
             canopy: self.cascades[COVER].map_or([0., 0., exposure, 0.], |c| [c.depth(), c.radius, exposure, 0.]),
-            light: self.light.uniform(),
+            light: self.light.uniform(view.above),
             look: [view.above, if self.format.has_srgb_suffix() { 0. } else { 1. }, 1. / view.focal(), self.debug_mode()],
         };
         self.queue.write_buffer(&self.passes[0].uniform, 0, bytemuck::bytes_of(&frame));

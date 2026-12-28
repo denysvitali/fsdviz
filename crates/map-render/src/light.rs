@@ -38,10 +38,13 @@ impl Light {
         bounce: Vec3::new(0.085, 0.066, 0.046), haze: Vec3::new(0.016, 0.021, 0.034), sight: 5000., dome: Vec3::new(0.030, 0.040, 0.066), exposure: 1.4, adapt: false, lamps: 1.,
     };
 
-    /// As `Frame` in common.wgsl ends.
-    pub(crate) fn uniform(&self) -> [[f32; 4]; 6] {
+    /// As `Frame` in common.wgsl ends, for an eye so many metres up: most of
+    /// the haze lies on the ground, so a town is clear also from far above.
+    pub(crate) fn uniform(&self, above: f32) -> [[f32; 4]; 6] {
+        let up = above.max(1.) / 2500.;
+        let thin = (1. - (-up).exp()) / up;
         [
-            self.sun.extend(self.lamps), self.sky.extend(1. / self.sight.max(1.)), self.ground.extend(0.), self.bounce.extend(0.), self.haze.extend(0.), self.dome.extend(0.),
+            self.sun.extend(self.lamps), self.sky.extend(thin / self.sight.max(1.)), self.ground.extend(0.), self.bounce.extend(0.), self.haze.extend(0.), self.dome.extend(0.),
         ].map(|v| v.to_array())
     }
 }

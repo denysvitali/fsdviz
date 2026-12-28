@@ -231,14 +231,17 @@ fn water(in: TileOut, colour: vec3f, foot: f32) -> vec3f {
     let glance = 1.0 - max(dot(-view, n), 0.0);
     let fresnel = min(0.02 + 0.98 * pow(glance, 5.0), 0.72);
     let sun = sunlit(in.rel, vec3f(0.0, 1.0, 0.0));
-    let glint = pow(max(dot(mirror, frame.sun.xyz), 0.0), 350.0) * 2.5 * sun;
+    // Waves too small to see from up there spread it.
+    let spread = smoothstep(0.1, 2.5, foot);
+    let glint = pow(max(dot(mirror, frame.sun.xyz), 0.0), mix(350.0, 110.0, spread)) * mix(2.5, 0.4, spread) * sun;
     return mix(colour * (frame.skylight.rgb + 0.4 * frame.sunlight.rgb * sun), seen, fresnel) + frame.sunlight.rgb * glint;
 }
 
 // Land coloured from an aerial photo, metres to a pixel. Crowns grow where it
 // is dark green, more so on slopes too steep to farm.
 fn distant(in: TileOut, p: vec2f, foot: f32) -> vec3f {
-    let c = in.rgb;
+    // The air under the plane took colour away that the town beside it has.
+    let c = max(mix(vec3f(luma(in.rgb)), in.rgb, 1.3), vec3f(0.0)) * vec3f(0.98, 0.94, 0.80);
     let green = smoothstep(0.02, 0.35, (c.g - max(c.r, c.b)) / max(c.g, 0.01));
     let wood = clamp(green * (1.0 - smoothstep(0.10, 0.24, luma(c))) + 0.7 * smoothstep(0.10, 0.35, 1.0 - in.normal.y) * green, 0.0, 1.0);
     let q = vec2f(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y);
@@ -246,7 +249,10 @@ fn distant(in: TileOut, p: vec2f, foot: f32) -> vec3f {
     // From the side a wood is darker than the photo from above, and the
     // conifers in it darker still.
     let wooded = mix(vec3f(0.62, 0.76, 0.66), vec3f(1.02, 1.03, 0.82), clamp(0.5 + 0.8 * crowns, 0.0, 1.0)) * (1.0 + 1.1 * crowns);
-    return c * mix(vec3f(1.0 + 0.35 * meadow(p, foot)), wooded, wood);
+    // Houses, gardens and yards between the pixels of the photo.
+    let built = (1.0 - green) * (1.0 - wood);
+    let plots = 1.0 + 0.35 * meadow(p, foot) + built * (0.9 * patches(q, 14.0, foot) + 0.6 * patches(p, 29.0, foot));
+    return c * mix(vec3f(plots), wooded, wood);
 }
 
 fn ground_albedo(in: TileOut, foot: f32) -> vec3f {
