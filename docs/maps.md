@@ -180,7 +180,7 @@ Maps: rollback 2a80fc209963c844e354
 It builds the regions, joins them with the published ones, checks the result, moves the rolling channel and redeploys the site. A mistake in the line fails the run, and nothing changes. So does a broken tile. Local flaws (△ in the run's summary), such as a small step between two tiles, are only listed, up to one in a hundred tiles. [maps-plan.mjs](../scripts/maps-plan.mjs) reads it. A run by hand does the same. The weekly run only builds and checks.
 
 - `parts = 12` in a region's file cuts it into as many jobs. `map build ch-ticino-south@3/12` builds one of them.
-- Regions that weren't rebuilt keep their objects. The last four snapshots stay.
+- Regions that weren't rebuilt keep their objects. The last two snapshots stay, as a release file may not pass 2 GB.
 - In a store of your own `map point ID` rolls back.
 - GitHub serves release files without CORS, so the site carries a copy of the store in `maps/`. Any static host works: [hosting.md](hosting.md).
 

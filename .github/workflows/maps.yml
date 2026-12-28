@@ -207,7 +207,8 @@ jobs:
               tar -C "$dir" -xf "$file" && rm "$file"
             done
             in/map-builder/map-builder merge in/region-*/maps ${DROP:+--drop "$DROP"} --store store --cache . | tee -a "$GITHUB_STEP_SUMMARY"
-            in/map-builder/map-builder prune 4 --store store --cache .
+            # Two always fit: a release file may have 2 GB, a snapshot 700 MB.
+            in/map-builder/map-builder prune 2 --store store --cache .
           fi
           in/map-builder/map-builder validate --store store --cache .
           mv store maps
