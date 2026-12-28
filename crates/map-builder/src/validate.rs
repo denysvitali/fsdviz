@@ -22,6 +22,8 @@ pub struct Report {
     /// Clipped pieces and centreline metres, including both carriageways.
     highways: BTreeMap<(String, String), (usize, f64)>,
     pavement: Vec<String>,
+    booths: usize,
+    missing_booths: Vec<String>,
 }
 
 /// Along a tile's edge: position to heights of the ground there, in mm above
@@ -151,19 +153,45 @@ fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut
     let [lo, hi] = crate::tiles::range(&render);
     if [lo, hi] != [entry.min_cm, entry.max_cm] { r.problems.push("the index has other heights".into()); }
     if hi - lo > 500_000 || lo < -50_000 { r.problems.push(format!("heights from {lo} to {hi} cm")); }
-    if let Some(o) = &entry.semantic { semantic(&store.get(o)?, id, r); }
+    let roads = entry.semantic.as_ref().map(|o| store.get::<SemanticTile>(o)).transpose()?;
+    if let Some(t) = &roads { semantic(t, id, r); }
     if let Some(o) = &entry.debug {
         let d: DebugTile = store.get(o)?;
         if (d.x, d.y) != (id.x, id.y) { r.problems.push("debug tile of another place".into()); }
-        for n in d.notes.iter().filter(|n| matches!(n.stage.as_str(), crate::headroom::STAGE | "pavement")) {
+        if let Some(t) = &roads { check_lanes(t, &d, r); }
+        r.booths += d.features.iter().filter(|f| f.tags.get("barrier").is_some_and(|s| s == "toll_booth")).count();
+        for n in &d.notes {
+            let list = match n.stage.as_str() {
+                "pavement" => &mut r.pavement,
+                crate::headroom::STAGE => &mut r.shut,
+                "toll" => &mut r.missing_booths,
+                _ => continue,
+            };
             let (lat, lon) = id.at(f64::from(n.x) / SEMANTIC_EXTENT, f64::from(n.y) / SEMANTIC_EXTENT);
-            let list = if n.stage == "pavement" { &mut r.pavement } else { &mut r.shut };
             list.push(format!("{:.6}, {:.6}: {}", lat.to_degrees(), lon.to_degrees(), n.text));
         }
     }
     if id.z == 14 && entry.semantic.is_some() { r.area += (id.metres() / 1000.).powi(2); }
     debug_assert!(objects(entry).count() > 0);
     Ok(())
+}
+
+/// Pavement probes only see the lanes that survived compilation. Cross-check
+/// each piece of a wide carriageway against the original total as well.
+fn check_lanes(t: &SemanticTile, debug: &DebugTile, r: &mut Report) {
+    let declared: HashMap<_, _> = debug.features.iter().filter_map(|f| {
+        let class = f.tags.get("highway")?.as_str();
+        if !matches!(class, "motorway" | "motorway_link" | "trunk" | "trunk_link") { return None; }
+        let lanes = f.tags.get("lanes")?.trim().parse::<u32>().ok()?;
+        (4..=24).contains(&lanes).then_some((f.id, (lanes, &f.source)))
+    }).collect();
+    for road in &t.roads {
+        if let Some(&(lanes, source)) = declared.get(&road.id) {
+            if road.lanes != lanes {
+                r.problems.push(format!("{source} has {lanes} tagged lanes but a piece has {}", road.lanes));
+            }
+        }
+    }
 }
 
 fn semantic(t: &SemanticTile, id: TileId, r: &mut Report) {
@@ -216,13 +244,16 @@ impl Report {
         for ((class, structure), (pieces, metres)) in &self.highways {
             println!("   {class} {structure}: {pieces} pieces, {:.2} km", metres / 1000.);
         }
-        for list in [&self.pavement, &self.flaws, &self.shut] {
+        if self.booths > 0 {
+            println!("   {} toll nodes, {} without a cabin", self.booths, self.missing_booths.len());
+        }
+        for list in [&self.pavement, &self.flaws, &self.shut, &self.missing_booths] {
             for f in list.iter().take(LISTED) { println!("△ {f}"); }
             if list.len() > LISTED { println!("△ … {} more", list.len() - LISTED); }
         }
         for p in self.problems.iter().take(LISTED) { println!("✗ {p}"); }
         if self.problems.len() > LISTED { println!("✗ … {} more", self.problems.len() - LISTED); }
-        match (self.problems.len(), self.flaws.len() + self.shut.len()) {
+        match (self.problems.len(), self.flaws.len() + self.shut.len() + self.missing_booths.len()) {
             (0, 0) => println!("✓ valid"),
             (0, n) => println!("✓ usable, {n} flaws to fix"),
             _ => {}
@@ -233,6 +264,19 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_catches_a_lost_toll_bank_even_when_the_remaining_lane_is_paved() {
+        let mut source = map_format::proto::Feature { id: 7, source: "way 7".into(), ..Default::default() };
+        source.tags.insert("highway".into(), "motorway_link".into());
+        source.tags.insert("lanes".into(), "22".into());
+        let d = DebugTile { features: vec![source], ..Default::default() };
+        let road = |lanes| map_format::proto::Road { id: 7, lanes, ..Default::default() };
+        let t = SemanticTile { roads: vec![road(22), road(1), road(22)], ..Default::default() };
+        let mut r = Report::default();
+        check_lanes(&t, &d, &mut r);
+        assert_eq!(r.problems, ["way 7 has 22 tagged lanes but a piece has 1"]);
+    }
 
     #[test]
     fn a_wall_on_the_edge_is_no_gap_but_a_step_between_tiles_is() {

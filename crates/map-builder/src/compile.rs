@@ -75,7 +75,9 @@ pub fn unit(store: &Store, inputs: &mut Inputs, dataset: &[u32], threads: usize)
         if environment.platforms.iter().any(|part| part.id == f.id) {
             placed += 1;
         } else {
-            eprintln!("{}: no cabin placed at {}", inputs.frame.tile, f.id.describe());
+            let text = format!("no cabin placed at {}", f.id.describe());
+            eprintln!("{}: {text}", inputs.frame.tile);
+            environment.notes.push(map_core::Note { at: p, stage: "toll", text });
         }
     }
     let world = World::new(inputs, &roads, &ground, &markings, &mut environment);

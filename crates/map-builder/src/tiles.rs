@@ -589,6 +589,9 @@ impl<'a> World<'a> {
             });
         };
         for r in &self.roads.roads { add(r.id, &r.line, r.width_evidence, 0.); }
+        for f in self.inputs.features.iter().filter(|f| f.is("barrier", "toll_booth")) {
+            if let map_core::Geometry::Point(p) = f.geometry { add(f.id, &[p], f.evidence, 0.); }
+        }
         for (site, c) in self.roads.sites.iter().zip(&self.markings.crossings) { add(site.id, &[c.at], c.evidence, c.confidence); }
         for b in &self.environment.buildings { add(b.id, &b.polygon.rings[0], b.height_evidence, 0.); }
         let notes = self.roads.notes.iter().chain(&self.markings.notes).chain(&self.environment.notes).chain(flaws);
