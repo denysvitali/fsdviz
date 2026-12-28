@@ -28,6 +28,8 @@ pub enum Kind {
     Wall,
     /// All around.
     Lantern,
+    /// Below the ceiling of a tunnel.
+    Tunnel,
     /// A few metres of shop window.
     Shop,
 }
@@ -56,6 +58,7 @@ impl Light {
             Kind::Street => (0.50 + h * 0.035, (h * 3.2).min(24.), [1.2, 0.5]),
             Kind::Wall => (0.55, (h * 3.2).min(18.), [0.9, 0.7]),
             Kind::Lantern => (0.55, (h * 3.4).min(16.), [0.85, 0.85]),
+            Kind::Tunnel => (0.45, 13., [1., 0.7]),
             Kind::Shop => (0.17, 6.5, [1., 0.6]),
         };
         let foot = self.at.xz();
@@ -155,12 +158,13 @@ impl Lamps {
         self.coming.is_none()
     }
 
-    /// How built up a place is, 0 in the open country to 1, by its lamps.
+    /// How built up a place is, 0 in the open country to 1, by its lamps above
+    /// the ground.
     /// Smooth along any way.
     pub fn town(&self, place: &Pose) -> f32 {
         let Some((at, all)) = &self.shown else { return 0. };
         let here = at.relative(place.origin).xz();
-        let near: f32 = all.iter().filter(|l| l.kind != Kind::Shop).map(|l| (1. - l.at.xz().distance_squared(here) / (130. * 130.)).max(0.).powi(2)).sum();
+        let near: f32 = all.iter().filter(|l| !matches!(l.kind, Kind::Shop | Kind::Tunnel)).map(|l| (1. - l.at.xz().distance_squared(here) / (130. * 130.)).max(0.).powi(2)).sum();
         1. - (-near / 7.).exp()
     }
 

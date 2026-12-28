@@ -1,7 +1,7 @@
 //! Things that stand up: walls, buildings, bridges and tunnels.
 use crate::drape::{cells, stations, Builder, Local, Surface};
 use map_core::geom::{self, bounds, length, offset};
-use map_core::{Barrier, Building, Cut, Deck, Geometry, Inputs, Platform, Polygon, Roads, Roof, Shape, Structure, Wire, P};
+use map_core::{Barrier, Building, COVER, Cut, Deck, Geometry, Inputs, INSIDE, P, Platform, Polygon, Roads, Roof, Shape, Structure, Wire};
 use map_format::mesh::Vertex;
 use map_format::proto::{GroundFloor, Material, Run};
 use std::collections::{BTreeMap, HashMap};
@@ -335,9 +335,6 @@ fn block(out: &mut Builder, local: &Local, [a, b]: [P; 2], side: P, low: [f64; 2
     out.face([p, r, s], 0);
 }
 
-/// Clear height inside a tunnel, and what covers it at least.
-const INSIDE: f64 = 5.2;
-const COVER: f64 = 0.6;
 const SLAB: f64 = 0.9;
 const KERB: f64 = 0.12;
 

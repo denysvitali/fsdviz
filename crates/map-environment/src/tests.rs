@@ -450,3 +450,50 @@ fn a_street_without_lamps_on_the_map_gets_a_row() {
     for (i, x) in [-200., -160., -120.].into_iter().enumerate() { add(&mut dark, 2000 + i as u64, &[("highway", "street_lamp")], Geometry::Point(P::new(x, 25.))); }
     assert_eq!(made(&street(&dark)), row);
 }
+
+/// Lamps of bridges and tunnels, on the decks that the road stage makes.
+#[test]
+fn lamps_stand_on_bridges_and_hang_in_tunnels() {
+    let mut inputs = fixture::town();
+    inputs.features.retain(|f| !f.is("highway", "street_lamp"));
+    for f in &mut inputs.features {
+        if f.is("name", "Hochbahn") || f.is("name", "Tief") { f.tags.insert("lit".into(), "yes".into()); }
+        if f.is("name", "Hochbahn") { f.tags.insert("sidewalk".into(), "both".into()); }
+    }
+    // One that a mapper put on the bridge, and one on the street below it.
+    let node = |inputs: &mut Inputs, id, layer: &str, p: [f64; 2]| add(inputs, id, &[("highway", "street_lamp"), ("layer", layer)], Geometry::Point(P::from(p)));
+    node(&mut inputs, 3000, "1", [40., 150.]);
+    // A hill above the tunnel.
+    let (origin, step, columns) = (inputs.terrain.origin, inputs.terrain.step, inputs.terrain.columns);
+    for (i, h) in inputs.terrain.heights.iter_mut().enumerate() {
+        let p = origin + P::new((i % columns) as f64, (i / columns) as f64) * step;
+        *h += (9. * (1. - (p.x + 225.).abs() / 90.).clamp(0., 1.).min((1. - (p.y + 197.).abs() / 90.).clamp(0., 1.)).sqrt()) as f32;
+    }
+    let (roads, mut ground) = map_roads::build(&inputs);
+    let env = build(&inputs, &roads, &mut ground);
+    let decks = |s: Structure| roads.decks.iter().filter(move |d| d.structure == s);
+    let (mut above, mut below) = (0, 0);
+    for p in env.props.iter().filter(|p| matches!(p.model, Model::Lamp | Model::LampSuspended | Model::Lantern | Model::LampWall)) {
+        let around = |r: f64| (0..16).map(move |k| P::from_angle(f64::from(k) * std::f64::consts::TAU / 16.) * r).map(|d| p.at + d);
+        match (p.foot, p.model) {
+            (Some(foot), Model::Lamp) => {
+                above += 1;
+                assert!(decks(Structure::Bridge).any(|d| d.outline.contains(p.at) && (d.height(p.at) + map_core::RAISED - foot).abs() < 1e-6), "{p:?} beside its deck");
+                assert!(around(0.3).all(|q| decks(Structure::Bridge).all(|d| !d.asphalt.contains(q))), "{p:?} in a lane");
+            }
+            (Some(foot), Model::LampSuspended) => {
+                below += 1;
+                let deck = decks(Structure::Tunnel).find(|d| d.outline.contains(p.at)).unwrap_or_else(|| panic!("{p:?} in no tunnel"));
+                assert!(foot == deck.height(p.at) && p.height < map_core::INSIDE && ground.at(p.at) > foot + map_core::INSIDE + map_core::COVER, "{p:?} through its ceiling");
+            }
+            (None, model) => {
+                assert!(!decks(Structure::Bridge).any(|d| d.outline.contains(p.at)), "{p:?} under a bridge");
+                assert!(!decks(Structure::Tunnel).any(|d| d.outline.contains(p.at) && ground.at(p.at) < d.height(p.at) + map_core::INSIDE), "{p:?} above an open cutting");
+                assert!(model == Model::LampSuspended || around(0.3).all(|q| !roads.asphalt.contains(q)), "{p:?} in the road");
+            }
+            _ => panic!("{p:?}"),
+        }
+    }
+    assert!(above > 2 && below > 4, "{above} on bridges, {below} in tunnels");
+    assert_eq!(env.props.iter().filter(|p| p.foot.is_some() && p.model == Model::Lamp && p.evidence == Evidence::Mapped).count(), 1);
+}

@@ -30,3 +30,6 @@ pub use world::*;
 pub const MARGIN: f64 = 250.;
 /// A sidewalk above the road, metres.
 pub const RAISED: f64 = 0.12;
+/// Clear height inside a tunnel, and what covers it at least.
+pub const INSIDE: f64 = 5.2;
+pub const COVER: f64 = 0.6;

@@ -129,6 +129,8 @@ impl Copies {
             for c in &self.all[chunk.copies.clone()] {
                 let (sin, cos) = ((c.turn & 0xffff) as f32 / 65536. * std::f32::consts::TAU).sin_cos();
                 let (toward, high) = (Vec2::new(sin, -cos), (c.turn >> 16) as f32 * 1e-3 - below);
+                // Nothing else hangs so low above a road.
+                let kind = if MODELS[*model] == Model::LampSuspended && high < 5. { Kind::Tunnel } else { kind };
                 let reach = toward * (metres + share * (c.width & 0xffff) as f32 * 1e-3);
                 let lens = to.transform_point3(Vec3::from(c.foot) + Vec3::new(reach.x, high, reach.y));
                 if lens.xz().length() < REACH { out.push(Light { at: lens, high, toward: to.transform_vector3(Vec3::new(toward.x, 0., toward.y)).xz(), kind }); }

@@ -46,7 +46,7 @@ Trees come from laser scans where `scan` in the region file names one: [scan.rs]
 | Railing or crash barrier | on retaining walls below a walkway, and where the terrain drops 1.3 m within 3 m of a street |
 | Tables | cafes and the like tagged `outdoor_seating`, at the wall towards paving, with 1.5 m to walk past. Mapped seating areas |
 | Contact wires | above trams, and ways with `trolley_wire`. Spans about every 27 m, to walls or else masts |
-| Lamps | mapped ones. Elsewhere on wires between houses, on walls, on masts at the kerb or as lanterns. A street with mapped lamps gets no others within 50 m of them. Lamps of a park or square only count up to 18 m |
+| Lamps | mapped ones. Elsewhere on wires between houses, on walls, on masts at the kerb or as lanterns. A street with mapped lamps gets no others within 50 m of them. Lamps of a park or square only count up to 18 m. On a bridge at the railing of its deck, never within reach of a lane, below the ceiling of tunnels from about 70 m that have ground above them |
 | Grates, drains, covers | trunks in paving, kerbs and lanes. Always made up |
 | Bollards | mapped, at the mouth of pedestrian streets, and along squares without parking or trams |
 

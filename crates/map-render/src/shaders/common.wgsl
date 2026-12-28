@@ -381,7 +381,7 @@ fn street_lamps(rel: vec3f, n: vec3f) -> vec3f {
     // How far the lamps are above: they shine down, and not on what lies below
     // their bridge.
     let above = (t.g - 0.5) * 128.0 - dot(p, frame.lamps[2]);
-    let down = mix(0.06, 1.0, smoothstep(-1.5, 0.8, above)) * (1.0 - smoothstep(12.0, 18.0, above));
+    let down = mix(0.06, 1.0, smoothstep(-1.5, 0.8, above)) * (1.0 - smoothstep(11.0, 14.0, above));
     let facing = 0.80 * max(n.y, 0.0) + 0.95 * max(dot(n.xz, t.ba * 2.0 - 1.0), 0.0) + 0.06;
     // Low over the ground it is a shop window.
     let warm = (1.0 - smoothstep(2.4, 4.2, above)) * max(n.y, 0.0);
