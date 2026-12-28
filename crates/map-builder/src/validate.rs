@@ -6,7 +6,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
 pub struct Report {
+    /// The map must not be published with these.
     pub problems: Vec<String>,
+    /// Seen at one place only. A few in a whole district don't keep the rest
+    /// from being published.
+    pub flaws: Vec<String>,
     pub triangles: usize,
     pub copies: usize,
     pub bytes: BTreeMap<&'static str, [u64; 2]>,
@@ -63,9 +67,11 @@ pub fn check(store: &Store, snapshot: &Snapshot) -> Result<Report> {
                 let hb = (k - 2..=k + 2).filter_map(|k| b.get(&k)).flatten();
                 hb.flat_map(|y| ha.iter().map(move |x| (x - y).abs())).min()
             }).max().unwrap_or(0);
-            if gap > 20 { r.problems.push(format!("{id} and {next} are {gap} mm apart in height")); }
+            if gap > 20 { r.flaws.push(format!("{id} and {next} are {gap} mm apart in height")); }
         }
     }
+    let close = tiles.keys().filter(|t| t.z == 16).count();
+    if r.flaws.len() > (close / 100).max(3) { r.problems.push(format!("{} flaws in {close} tiles are too many", r.flaws.len())); }
     Ok(r)
 }
 
@@ -95,7 +101,7 @@ fn tile(store: &Store, id: TileId, entry: &TileEntry, r: &mut Report, rims: &mut
             }
         };
         r.triangles += t.indices.len() / 3;
-        if t.vertices.iter().any(|v| far(v.at[0]) || far(v.at[1])) { r.problems.push(format!("{kind:?} strays from the tile")); }
+        if t.vertices.iter().any(|v| far(v.at[0]) || far(v.at[1])) { r.flaws.push(format!("{id}: {kind:?} strays from the tile")); }
         let up = t.indices.chunks(3).map(|f| {
             let [a, b, c] = [f[0], f[1], f[2]].map(|i| t.vertices[i as usize].at.map(i64::from));
             // y runs south.
@@ -174,8 +180,13 @@ impl Report {
         println!("{} triangles, {} props, {:.1} km² of streets, {:.1} km of road", self.triangles, self.copies, self.area, self.road / 1000.);
         for (name, [size, raw]) in &self.bytes { println!("{name:>9}: {:.2} MB stored, {:.2} MB raw", *size as f64 / 1e6, *raw as f64 / 1e6); }
         if self.area > 0. { println!("   render: {:.2} MB per km²", render as f64 / 1e6 / self.area); }
+        for f in self.flaws.iter().take(LISTED) { println!("△ {f}"); }
         for p in self.problems.iter().take(LISTED) { println!("✗ {p}"); }
         if self.problems.len() > LISTED { println!("✗ … {} more", self.problems.len() - LISTED); }
-        if self.problems.is_empty() { println!("✓ valid"); }
+        match (self.problems.len(), self.flaws.len()) {
+            (0, 0) => println!("✓ valid"),
+            (0, n) => println!("✓ usable, {n} flaws to fix"),
+            _ => {}
+        }
     }
 }
