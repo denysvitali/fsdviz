@@ -155,7 +155,7 @@ impl Cache {
             .map(|(_, m, path)| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), path)).collect()
     }
 
-    /// Deletes the least recently used down to 90 % of the budget, or of what
+    /// Deletes the least recently used down to 85 % of the budget, or of what
     /// there is on a `full` disk. Four processes that each write 2 % more
     /// before they look again stay within it.
     fn trim(&self, full: bool) {
@@ -180,7 +180,7 @@ impl Cache {
             .flat_map(|c| std::iter::once(c.snapshot).chain(c.previous.into_iter().take(1))).map(|id| self.root.join(format!("snapshots/{id}.pb"))).collect();
         files.sort_by_key(|f| if f.0 > now + DAY { SystemTime::UNIX_EPOCH } else { f.0 });
         for (_, size, path) in files.iter().filter(|f| !pinned.contains(&f.2)) {
-            if total <= most / 10 * 9 {
+            if total <= most / 20 * 17 {
                 break;
             }
             if fs::remove_file(path).is_ok() {
@@ -302,7 +302,8 @@ mod tests {
             }
         });
         let cache = Cache::new(root, 400_000).unwrap();
-        assert!(cache.files().iter().map(|f| f.1).sum::<u64>() <= 400_000);
+        let left = cache.files().iter().map(|f| f.1).sum::<u64>();
+        assert!(left <= 400_000, "{left}");
     }
 
     #[test]
